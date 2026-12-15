@@ -1194,4 +1194,309 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err)
     }
 }
 
+namespace {
+static MlOperatorSpec g_op_registry[ML_MAX_OPERATORS];
+static int            g_num_operators = 0;
+static int            g_next_slot_base = 0;
+} /* anonymous namespace */
+
+void ml_engine_reset_registry(void)
+{
+    g_num_operators = 0;
+    g_next_slot_base = 0;
+    memset(g_op_registry, 0, sizeof(g_op_registry));
+}
+
+int ml_engine_num_operators(void)
+{
+    return g_num_operators;
+}
+
+bool ml_engine_get_operator_spec(int op_id, MlOperatorSpec &out)
+{
+    if(op_id < 0 || op_id >= g_num_operators) {return false;}
+    out = g_op_registry[op_id];
+    return true;
+}
+
+int ml_engine_register_operator(const MlOperatorSpec &spec_in, bool allow_export_capacity)
+{
+    if(g_num_operators >= ML_MAX_OPERATORS) {return -1;}
+    if(spec_in.name[0] == '\0' || memchr(spec_in.name, '\0', sizeof(spec_in.name)) == nullptr) {return -1;}
+    if(spec_in.n_slots < 1 || spec_in.n_slots > ML_MAX_SLOTS_PER_OP ||
+       spec_in.n_slots > ML_MAX_SLOTS_TOTAL - g_next_slot_base) {return -1;}
+    for(int k = 0; k < g_num_operators; k++) {
+        if(strncmp(g_op_registry[k].name, spec_in.name, sizeof(spec_in.name)) == 0) {return -1;}
+    }
+
+    MlOperatorSpec spec = spec_in;
+    if(!ml_arch_finalize(spec.arch, allow_export_capacity)) {return -1;}
+
+    if(!std::isfinite(spec.loss.val_weight) || !std::isfinite(spec.loss.grad_weight)) {return -1;}
+    if(spec.loss.val_weight < 0.0 || spec.loss.grad_weight < 0.0) {return -1;}
+    if(spec.loss.val_weight > 0.0 && spec.arch.val_target_dim <= 0) {return -1;}
+    if(spec.loss.grad_weight > 0.0 && spec.arch.grad_target_dim <= 0) {return -1;}
+    if(spec.arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL &&
+       spec.arch.grad_target_dim != 0 && spec.arch.grad_target_dim != 3) {return -1;}
+
+    const int stride = spec.arch.in_dim + spec.arch.val_target_dim + spec.arch.grad_target_dim + 1;
+    if(!allow_export_capacity && stride > ML_MAX_ONLINE_SAMPLE_STRIDE) {return -1;}
+
+    spec.op_id         = g_num_operators;
+    spec.slot_base     = g_next_slot_base;
+    spec.sample_stride = stride;
+    g_op_registry[g_num_operators] = spec;
+    g_next_slot_base += spec.n_slots;
+    g_num_operators++;
+    return spec.op_id;
+}
+
+bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
+                                          double &max_hess_err,
+                                          double &max_param_grad_err,
+                                          double &max_phys_err)
+{
+    max_grad_err       = 0.0;
+    max_hess_err       = 0.0;
+    max_param_grad_err = 0.0;
+    max_phys_err       = 0.0;
+
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    auto rand_u = [&rng]() -> double {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+    };
+
+    const double eps_list[3] = {1.0e-5, 1.0e-6, 1.0e-7};
+
+    /* 1. Conservative 3D->1D mixed chain: FOURIER_POS(n_freq=2, 3->15) -> AFFINE_NORM(15) ->
+     *    DENSE(15->12, act) -> RESIDUAL(12->12, act2) -> DENSE(12->1, LINEAR), sweeping tanh/silu/gelu. */
+    const int act_pairs[3][2] = {
+        {ML_ACT_TANH,      ML_ACT_SILU},
+        {ML_ACT_SILU,      ML_ACT_GELU_TANH},
+        {ML_ACT_GELU_TANH, ML_ACT_TANH}
+    };
+    for(int ap = 0; ap < 3; ap++) {
+        MlArchSpec arch{};
+        arch.in_dim          = 3;
+        arch.raw_out_dim     = 1;
+        arch.val_target_dim  = 1;
+        arch.grad_target_dim = 3;
+        arch.head_kind       = ML_HEAD_CONSERVATIVE_POTENTIAL;
+        arch.n_layers        = 5;
+        arch.layers[0] = {ML_LAYER_FOURIER_POS, 3,  15, ML_ACT_LINEAR,     0, 0, 0, 2};
+        arch.layers[1] = {ML_LAYER_AFFINE_NORM, 15, 15, ML_ACT_LINEAR,     0, 0, 0, 30};
+        arch.layers[2] = {ML_LAYER_DENSE,       15, 12, act_pairs[ap][0],  0, 0, 0, 0};
+        arch.layers[3] = {ML_LAYER_RESIDUAL,    12, 12, act_pairs[ap][1],  0, 0, 0, 0};
+        arch.layers[4] = {ML_LAYER_DENSE,       12,  1, ML_ACT_LINEAR,     0, 0, 0, 0};
+        if(!ml_arch_finalize(arch, false)) {return false;}
+
+        std::vector<double> params(arch.n_params), aux(arch.n_aux);
+        for(uint32_t p = 0; p < arch.n_params; p++) {params[p] = 0.25 * rand_u();}
+        for(int i = 0; i < 15; i++) {aux[i] = 0.1 * rand_u(); aux[15 + i] = 0.8 + 0.4 * fabs(rand_u());}
+
+        std::vector<double> buf_a(10 * arch.max_width), buf_b(10 * arch.max_width);
+        std::vector<double> fwd_a(arch.max_width), fwd_b(arch.max_width);
+        const double u0[3] = {0.23, -0.31, 0.17};
+        double phi0 = 0.0, phi_fwd = 0.0, g0[3] = {0, 0, 0}, H0[3][3] = {{0}};
+        ml_eval_conservative_grad_hess(arch, params.data(), aux.data(), u0, phi0, g0, H0, buf_a.data(), buf_b.data());
+        ml_eval_forward(arch, params.data(), aux.data(), u0, &phi_fwd, fwd_a.data(), fwd_b.data());
+        if(!(fabs(phi0 - phi_fwd) < 1.0e-13)) {return false;}
+
+        /* Verify saturated GELU & negative-tail SiLU stay strictly finite (no 0*inf NaN) */
+        {
+            double a0_t, a1_t, a2_t;
+            ml_act_eval_d012(ML_ACT_GELU_TANH, 1.0e80, a0_t, a1_t, a2_t);
+            if(!std::isfinite(a0_t) || !std::isfinite(a1_t) || !std::isfinite(a2_t)) {return false;}
+            ml_act_eval_d012(ML_ACT_GELU_TANH, -1.0e80, a0_t, a1_t, a2_t);
+            if(!std::isfinite(a0_t) || !std::isfinite(a1_t) || !std::isfinite(a2_t)) {return false;}
+            ml_act_eval_d012(ML_ACT_SILU, -1000.0, a0_t, a1_t, a2_t);
+            if(!std::isfinite(a0_t) || !std::isfinite(a1_t) || !std::isfinite(a2_t)) {return false;}
+        }
+
+        for(int d = 0; d < 3; d++) {
+            double best_g = 1.0e30;
+            for(int ie = 0; ie < 3; ie++) {
+                const double eps = eps_list[ie];
+                double up[3] = {u0[0], u0[1], u0[2]}; up[d] += eps;
+                double um[3] = {u0[0], u0[1], u0[2]}; um[d] -= eps;
+                double pp = 0.0, pm = 0.0;
+                ml_eval_forward(arch, params.data(), aux.data(), up, &pp, fwd_a.data(), fwd_b.data());
+                ml_eval_forward(arch, params.data(), aux.data(), um, &pm, fwd_a.data(), fwd_b.data());
+                best_g = std::min(best_g, fabs(g0[d] - (pp - pm) / (2.0 * eps)));
+            }
+            max_grad_err = std::max(max_grad_err, best_g);
+            for(int d2 = 0; d2 < 3; d2++) {
+                double best_h = 1.0e30;
+                for(int ie = 0; ie < 3; ie++) {
+                    const double eps = eps_list[ie];
+                    double up[3] = {u0[0], u0[1], u0[2]}; up[d] += eps;
+                    double um[3] = {u0[0], u0[1], u0[2]}; um[d] -= eps;
+                    double pp = 0.0, pm = 0.0, gp[3], gm[3], Hp[3][3], Hm[3][3];
+                    ml_eval_conservative_grad_hess(arch, params.data(), aux.data(), up, pp, gp, Hp, buf_a.data(), buf_b.data());
+                    ml_eval_conservative_grad_hess(arch, params.data(), aux.data(), um, pm, gm, Hm, buf_a.data(), buf_b.data());
+                    best_h = std::min(best_h, fabs(H0[d][d2] - (gp[d2] - gm[d2]) / (2.0 * eps)));
+                }
+                max_hess_err = std::max(max_hess_err, best_h);
+            }
+        }
+
+        /* Physical-coordinate derivative check with non-diagonal invertible A_coord & nonzero a0 */
+        MlModelMeta meta{};
+        meta.A_coord[0][0] = 0.7;  meta.A_coord[0][1] = 0.15; meta.A_coord[0][2] = -0.05;
+        meta.A_coord[1][0] = -0.1; meta.A_coord[1][1] = 0.85; meta.A_coord[1][2] = 0.12;
+        meta.A_coord[2][0] = 0.08; meta.A_coord[2][1] = -0.1; meta.A_coord[2][2] = 0.9;
+        meta.phi_scale = 2.3;
+        meta.a0[0] = 0.4; meta.a0[1] = -0.7; meta.a0[2] = 0.25;
+        const double dx0[3] = {0.35, -0.22, 0.19};
+        double p_phys = 0.0, a_phys[3], T_phys[3][3];
+        ml_eval_conservative_phys(arch, meta, params.data(), aux.data(), dx0, p_phys, a_phys, T_phys, buf_a.data(), buf_b.data());
+        for(int d = 0; d < 3; d++) {
+            double best_pa = 1.0e30;
+            for(int ie = 0; ie < 3; ie++) {
+                const double eps = eps_list[ie];
+                double xp[3] = {dx0[0], dx0[1], dx0[2]}; xp[d] += eps;
+                double xm[3] = {dx0[0], dx0[1], dx0[2]}; xm[d] -= eps;
+                double pp, pm, ap_v[3], am_v[3], Tp[3][3], Tm[3][3];
+                ml_eval_conservative_phys(arch, meta, params.data(), aux.data(), xp, pp, ap_v, Tp, buf_a.data(), buf_b.data());
+                ml_eval_conservative_phys(arch, meta, params.data(), aux.data(), xm, pm, am_v, Tm, buf_a.data(), buf_b.data());
+                best_pa = std::min(best_pa, fabs(a_phys[d] - (-(pp - pm) / (2.0 * eps))));
+            }
+            max_phys_err = std::max(max_phys_err, best_pa);
+            for(int d2 = 0; d2 < 3; d2++) {
+                double best_pt = 1.0e30;
+                for(int ie = 0; ie < 3; ie++) {
+                    const double eps = eps_list[ie];
+                    double xp[3] = {dx0[0], dx0[1], dx0[2]}; xp[d] += eps;
+                    double xm[3] = {dx0[0], dx0[1], dx0[2]}; xm[d] -= eps;
+                    double pp, pm, ap_v[3], am_v[3], Tp[3][3], Tm[3][3];
+                    ml_eval_conservative_phys(arch, meta, params.data(), aux.data(), xp, pp, ap_v, Tp, buf_a.data(), buf_b.data());
+                    ml_eval_conservative_phys(arch, meta, params.data(), aux.data(), xm, pm, am_v, Tm, buf_a.data(), buf_b.data());
+                    best_pt = std::min(best_pt, fabs(T_phys[d][d2] - (ap_v[d2] - am_v[d2]) / (2.0 * eps)));
+                }
+                max_phys_err = std::max(max_phys_err, best_pt);
+            }
+        }
+
+        /* Reverse-mode parameter gradient with BOTH value and gradient seeds */
+        const double bar_y[1]  = {0.73};
+        const double bar_gy[3] = {-0.41, 0.89, -0.27};
+        const int stride_n = 4 * arch.max_width;
+        std::vector<double> x_hist(arch.n_layers * stride_n), z_hist(arch.n_layers * stride_n);
+        std::vector<double> adj_a(stride_n), adj_b(stride_n), g_an(arch.n_params, 0.0);
+        double y_chk[1] = {0.0}, gy_chk[3] = {0, 0, 0};
+        ml_eval_param_grad(arch, params.data(), aux.data(), u0, true, bar_y, bar_gy,
+                           y_chk, gy_chk, g_an.data(), x_hist.data(), z_hist.data(), adj_a.data(), adj_b.data());
+        if(!(fabs(y_chk[0] - phi0) < 1.0e-13)) {return false;}
+        for(int d = 0; d < 3; d++) {
+            if(!(fabs(gy_chk[d] - g0[d]) < 1.0e-13)) {return false;}
+        }
+
+        auto eval_obj = [&](const std::vector<double> &pv) -> double {
+            double ph, gv[3], Hv[3][3];
+            ml_eval_conservative_grad_hess(arch, pv.data(), aux.data(), u0, ph, gv, Hv, buf_a.data(), buf_b.data());
+            return bar_y[0] * ph + bar_gy[0] * gv[0] + bar_gy[1] * gv[1] + bar_gy[2] * gv[2];
+        };
+        for(uint32_t p = 0; p < arch.n_params; p++) {
+            double best_pg = 1.0e30;
+            for(int ie = 0; ie < 3; ie++) {
+                const double eps = eps_list[ie];
+                std::vector<double> pp = params, pm = params;
+                pp[p] += eps; pm[p] -= eps;
+                best_pg = std::min(best_pg, fabs(g_an[p] - (eval_obj(pp) - eval_obj(pm)) / (2.0 * eps)));
+            }
+            max_param_grad_err = std::max(max_param_grad_err, best_pg);
+        }
+    }
+
+    /* 2. Symmetric tensor head (4D -> 6D packed 3x3 symmetric tensor) with AFFINE_NORM + RESIDUAL + GELU */
+    {
+        MlArchSpec arch{};
+        arch.in_dim         = 4;
+        arch.raw_out_dim    = 6;
+        arch.val_target_dim = 6;
+        arch.head_kind      = ML_HEAD_SYMMETRIC_TENSOR;
+        arch.n_layers       = 4;
+        arch.layers[0] = {ML_LAYER_AFFINE_NORM, 4,  4,  ML_ACT_LINEAR,    0, 0, 0, 8};
+        arch.layers[1] = {ML_LAYER_DENSE,       4,  10, ML_ACT_GELU_TANH, 0, 0, 0, 0};
+        arch.layers[2] = {ML_LAYER_RESIDUAL,    10, 10, ML_ACT_SILU,      0, 0, 0, 0};
+        arch.layers[3] = {ML_LAYER_DENSE,       10, 6,  ML_ACT_LINEAR,    0, 0, 0, 0};
+        if(!ml_arch_finalize(arch, false)) {return false;}
+
+        std::vector<double> params(arch.n_params), aux(arch.n_aux);
+        for(uint32_t p = 0; p < arch.n_params; p++) {params[p] = 0.3 * rand_u();}
+        for(int i = 0; i < 4; i++) {aux[i] = 0.2 * rand_u(); aux[4 + i] = 0.7 + 0.5 * fabs(rand_u());}
+        const double x0[4] = {0.41, -0.27, 0.13, -0.55};
+        const double bar_y[6] = {0.5, -0.3, 0.2, 0.8, -0.6, 0.4};
+        std::vector<double> buf_a(arch.max_width), buf_b(arch.max_width);
+        double raw_y[6] = {0}, T[3][3] = {{0}};
+        ml_eval_forward(arch, params.data(), aux.data(), x0, raw_y, buf_a.data(), buf_b.data());
+        ml_unpack_symmetric_tensor3(raw_y, T);
+        /* Verify exact component placement for both 2x2 and 3x3 symmetric tensor unpackers */
+        {
+            const double k2[3] = {1.1, 2.2, 3.3};
+            double T2[2][2] = {{0}};
+            ml_unpack_symmetric_tensor2(k2, T2);
+            if(T2[0][0] != 1.1 || T2[0][1] != 2.2 || T2[1][0] != 2.2 || T2[1][1] != 3.3) {return false;}
+            const double k3[6] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+            double T3[3][3] = {{0}};
+            ml_unpack_symmetric_tensor3(k3, T3);
+            if(T3[0][0] != 1.0 || T3[0][1] != 2.0 || T3[1][0] != 2.0 || T3[0][2] != 3.0 || T3[2][0] != 3.0 ||
+               T3[1][1] != 4.0 || T3[1][2] != 5.0 || T3[2][1] != 5.0 || T3[2][2] != 6.0) {return false;}
+        }
+        if(T[0][1] != T[1][0] || T[0][2] != T[2][0] || T[1][2] != T[2][1]) {return false;}
+
+        std::vector<double> x_hist(arch.n_layers * arch.max_width), z_hist(arch.n_layers * arch.max_width);
+        std::vector<double> adj_a(arch.max_width), adj_b(arch.max_width), g_an(arch.n_params, 0.0);
+        double y_chk[6] = {0};
+        ml_eval_param_grad(arch, params.data(), aux.data(), x0, false, bar_y, nullptr,
+                           y_chk, nullptr, g_an.data(), x_hist.data(), z_hist.data(), adj_a.data(), adj_b.data());
+        auto eval_vec_obj = [&](const std::vector<double> &pv) -> double {
+            double yv[6];
+            ml_eval_forward(arch, pv.data(), aux.data(), x0, yv, buf_a.data(), buf_b.data());
+            double s = 0.0;
+            for(int k = 0; k < 6; k++) {s += bar_y[k] * yv[k];}
+            return s;
+        };
+        for(uint32_t p = 0; p < arch.n_params; p++) {
+            double best_pg = 1.0e30;
+            for(int ie = 0; ie < 3; ie++) {
+                const double eps = eps_list[ie];
+                std::vector<double> pp = params, pm = params;
+                pp[p] += eps; pm[p] -= eps;
+                best_pg = std::min(best_pg, fabs(g_an[p] - (eval_vec_obj(pp) - eval_vec_obj(pm)) / (2.0 * eps)));
+            }
+            max_param_grad_err = std::max(max_param_grad_err, best_pg);
+        }
+    }
+
+    /* 3. Analytic linear-layer physical fixture distinguishing A from A^T and checking phi_scale + a0 independently */
+    {
+        MlArchSpec arch{};
+        arch.in_dim = 3; arch.raw_out_dim = 1; arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+        arch.n_layers = 1;
+        arch.layers[0] = {ML_LAYER_DENSE, 3, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+        if(!ml_arch_finalize(arch, false)) {return false;}
+        const double p_lin[4] = {1.0, 2.0, 3.0, 0.5}; /* Phi_hat(u) = w . u + 0.5, g_u = [1, 2, 3] */
+        MlModelMeta meta{};
+        /* Asymmetric A so A^T * g_u != A * g_u */
+        meta.A_coord[0][0] = 1.0; meta.A_coord[0][1] = 2.0; meta.A_coord[0][2] = 0.0;
+        meta.A_coord[1][0] = 0.0; meta.A_coord[1][1] = 1.0; meta.A_coord[1][2] = 3.0;
+        meta.A_coord[2][0] = 4.0; meta.A_coord[2][1] = 0.0; meta.A_coord[2][2] = 1.0;
+        meta.phi_scale = 2.5;
+        meta.a0[0] = 0.3; meta.a0[1] = -0.4; meta.a0[2] = 0.5;
+        const double dx[3] = {0.2, -0.1, 0.3};
+        double buf_a[30], buf_b[30], phi_p = 0.0, a_p[3], T_p[3][3];
+        ml_eval_conservative_phys(arch, meta, p_lin, nullptr, dx, phi_p, a_p, T_p, buf_a, buf_b);
+        /* Expected A^T * [1, 2, 3] = [1*1 + 0*2 + 4*3, 2*1 + 1*2 + 0*3, 0*1 + 3*2 + 1*3] = [13, 4, 9] */
+        const double exp_a[3] = {-2.5 * 13.0 + 0.3, -2.5 * 4.0 - 0.4, -2.5 * 9.0 + 0.5};
+        for(int i = 0; i < 3; i++) {
+            max_phys_err = std::max(max_phys_err, fabs(a_p[i] - exp_a[i]));
+        }
+    }
+
+    return (max_grad_err < 1.0e-8 && max_hess_err < 1.0e-7 &&
+            max_param_grad_err < 1.0e-8 && max_phys_err < 1.0e-7);
+}
+
 #endif /* ML_NEURAL_POTENTIAL */

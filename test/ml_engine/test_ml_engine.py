@@ -69,12 +69,61 @@ int main(int argc, char **argv)
 
     int local_rc = 0;
     if(ThisTask == 0) {
-        /* 1. Verify exact analytic forward-mode grad/Hess vs FD */
+        /* 1. Verify exact analytic forward-mode grad/Hess AND generic modular autodiff + registry vs FD */
         double g_err = 1.0, h_err = 1.0;
         ml_engine_self_test_autodiff(g_err, h_err);
+        double gg_err = 1.0, gh_err = 1.0, gpg_err = 1.0, gphys_err = 1.0;
+        bool gen_ok = ml_engine_self_test_generic_autodiff(gg_err, gh_err, gpg_err, gphys_err);
+        /* Verify registry positive + negative (fail-closed) cases */
+        ml_engine_reset_registry();
+        MlOperatorSpec op_a{};
+        snprintf(op_a.name, sizeof(op_a.name), "conservative_pot");
+        op_a.n_slots = 16;
+        op_a.arch.in_dim = 3; op_a.arch.raw_out_dim = 1;
+        op_a.arch.val_target_dim = 0; op_a.arch.grad_target_dim = 3;
+        op_a.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+        op_a.arch.n_layers = 3;
+        op_a.arch.layers[0] = {ML_LAYER_DENSE, 3, 16, ML_ACT_TANH, 0, 0, 0, 0};
+        op_a.arch.layers[1] = {ML_LAYER_RESIDUAL, 16, 16, ML_ACT_SILU, 0, 0, 0, 0};
+        op_a.arch.layers[2] = {ML_LAYER_DENSE, 16, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+        op_a.loss = {ML_LOSS_HUBER_REL, 1.0, 0.1, 0.0, 1.0};
+        int id_a = ml_engine_register_operator(op_a, false);
+        MlOperatorSpec op_bad_val = op_a;
+        snprintf(op_bad_val.name, sizeof(op_bad_val.name), "bad_val_weight");
+        op_bad_val.loss.val_weight = 1.0; /* val_target_dim == 0 -> must reject */
+        int id_bad1 = ml_engine_register_operator(op_bad_val, false);
+        int id_dup  = ml_engine_register_operator(op_a, false); /* duplicate name -> must reject */
+        MlOperatorSpec op_b{};
+        snprintf(op_b.name, sizeof(op_b.name), "sym_tensor_op");
+        op_b.n_slots = 16;
+        op_b.arch.in_dim = 4; op_b.arch.raw_out_dim = 6; op_b.arch.val_target_dim = 6;
+        op_b.arch.head_kind = ML_HEAD_SYMMETRIC_TENSOR;
+        op_b.arch.n_layers = 2;
+        op_b.arch.layers[0] = {ML_LAYER_DENSE, 4, 16, ML_ACT_GELU_TANH, 0, 0, 0, 0};
+        op_b.arch.layers[1] = {ML_LAYER_DENSE, 16, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
+        op_b.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 1.0, 0.0};
+        int id_b = ml_engine_register_operator(op_b, false);
+        MlOperatorSpec op_over = op_b;
+        snprintf(op_over.name, sizeof(op_over.name), "slot_overflow");
+        op_over.n_slots = 1; /* 16 + 16 + 1 > 32 -> must reject */
+        int id_over = ml_engine_register_operator(op_over, false);
+        MlOperatorSpec op_intmax = op_b;
+        snprintf(op_intmax.name, sizeof(op_intmax.name), "slot_intmax");
+        op_intmax.n_slots = 2147483647; /* INT_MAX overflow -> must reject */
+        int id_intmax = ml_engine_register_operator(op_intmax, false);
+        MlOperatorSpec op_nan = op_b;
+        snprintf(op_nan.name, sizeof(op_nan.name), "nan_weight");
+        op_nan.n_slots = 1;
+        op_nan.loss.val_weight = NAN;
+        int id_nan = ml_engine_register_operator(op_nan, false);
+        bool reg_ok = (id_a == 0 && id_b == 1 && id_bad1 == -1 && id_dup == -1 &&
+                       id_over == -1 && id_intmax == -1 && id_nan == -1 && ml_engine_num_operators() == 2);
+        ml_engine_reset_registry();
         printf("AUTODIFF max_grad_err=%.3e max_hess_err=%.3e\n", g_err, h_err);
-        if(!(g_err < 1e-8) || !(h_err < 1e-7)) {
-            fprintf(stderr, "FAIL: autodiff parity exceeded tolerance\n");
+        printf("GENERIC_AUTODIFF ok=%d reg=%d g=%.3e h=%.3e pg=%.3e phys=%.3e\n",
+               gen_ok ? 1 : 0, reg_ok ? 1 : 0, gg_err, gh_err, gpg_err, gphys_err);
+        if(!(g_err < 1e-8) || !(h_err < 1e-7) || !gen_ok || !reg_ok) {
+            fprintf(stderr, "FAIL: autodiff or registry parity exceeded tolerance\n");
             local_rc = 1;
         }
 
@@ -380,6 +429,7 @@ def test_ml_engine_autodiff_and_async_training():
         assert r_run.returncode == 0, f"Run failed:\n{r_run.stdout}\n{r_run.stderr}"
         print("\n" + r_run.stdout)
         assert "AUTODIFF" in r_run.stdout
+        assert "GENERIC_AUTODIFF ok=1 reg=1" in r_run.stdout
         assert "TRAIN valid=1 gen=1" in r_run.stdout
         assert "WARM_START valid=1 gen=2" in r_run.stdout
         assert "PERSIST_CAND published=1" in r_run.stdout

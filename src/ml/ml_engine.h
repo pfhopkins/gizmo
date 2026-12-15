@@ -302,6 +302,688 @@ Kokkos::View<const MLNeuralPotential*, Kokkos::DefaultExecutionSpace> ml_engine_
 /* Standalone exact-gradient self-test (returns max finite-difference discrepancies). */
 void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
 
+/* ============================================================================
+ * Generic Modular Operator Registry, Composable Layers, & Autodiff Core
+ * ============================================================================ */
+
+constexpr int ML_MAX_OPERATORS           = 16;
+constexpr int ML_MAX_SLOTS_PER_OP        = 16;
+constexpr int ML_MAX_SLOTS_TOTAL         = 32;
+constexpr int ML_MAX_LAYERS              = 8;
+constexpr int ML_MAX_WIDTH               = 64;
+constexpr int ML_MAX_ONLINE_WIDTH        = 32;
+constexpr int ML_MAX_DIM                 = 32;
+constexpr int ML_MAX_ONLINE_PARAMS       = 1536;
+constexpr int ML_MAX_EXPORT_PARAMS       = 4096;
+constexpr int ML_MAX_AUX_PER_MODEL       = 128;
+constexpr int ML_MAX_ONLINE_SAMPLE_STRIDE = 16;
+
+enum MlLayerKind : int {
+    ML_LAYER_DENSE       = 0, /* y = act(W * x + b) */
+    ML_LAYER_RESIDUAL    = 1, /* y = x + act(W * x + b), requires in_dim == out_dim */
+    ML_LAYER_FOURIER_POS = 2, /* layer-0 [x, sin(2^k pi x), cos(2^k pi x)], 0 trainable params */
+    ML_LAYER_AFFINE_NORM = 3  /* y[i] = (x[i] - mean[i]) * inv_scale[i] from aux buffer */
+};
+
+enum MlActKind : int {
+    ML_ACT_LINEAR    = 0,
+    ML_ACT_TANH      = 1,
+    ML_ACT_SILU      = 2, /* x * sigmoid(x), C^inf smooth */
+    ML_ACT_GELU_TANH = 3  /* 0.5 * x * (1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))), C^inf smooth */
+};
+
+enum MlHeadKind : int {
+    ML_HEAD_VECTOR                 = 0, /* general D_in -> D_out vector output */
+    ML_HEAD_CONSERVATIVE_POTENTIAL = 1, /* 3D -> scalar Phi(u) with exact (-grad Phi, -hess Phi) */
+    ML_HEAD_SYMMETRIC_TENSOR       = 2  /* D*(D+1)/2 raw outputs -> symmetric D x D tensor (D=2,3) */
+};
+
+/* Exact C^2 activation value, 1st derivative, and 2nd derivative. */
+KOKKOS_INLINE_FUNCTION
+static void ml_act_eval_d012(int act_kind, double z, double &a0, double &a1, double &a2)
+{
+    if(act_kind == ML_ACT_TANH) {
+        const double t = tanh(z);
+        const double s = 1.0 - t * t;
+        a0 = t;
+        a1 = s;
+        a2 = -2.0 * t * s;
+    } else if(act_kind == ML_ACT_SILU) {
+        double sig, om;
+        if(z >= 0.0) {
+            const double ez = exp(-z);
+            sig = 1.0 / (1.0 + ez);
+            om  = ez * sig;
+        } else {
+            const double ez = exp(z);
+            sig = ez / (1.0 + ez);
+            om  = 1.0 / (1.0 + ez);
+        }
+        a0 = z * sig;
+        a1 = sig * (1.0 + z * om);
+        a2 = sig * om * (2.0 + z * (1.0 - 2.0 * sig));
+    } else if(act_kind == ML_ACT_GELU_TANH) {
+        if(z > 20.0) {
+            a0 = z; a1 = 1.0; a2 = 0.0;
+        } else if(z < -20.0) {
+            a0 = 0.0; a1 = 0.0; a2 = 0.0;
+        } else {
+            constexpr double c_sqrt2pi = 0.79788456080286535588; /* sqrt(2/pi) */
+            constexpr double k_gelu    = 0.044715;
+            const double z2  = z * z;
+            const double u   = c_sqrt2pi * (z + k_gelu * z2 * z);
+            const double up  = c_sqrt2pi * (1.0 + 3.0 * k_gelu * z2);
+            const double upp = 6.0 * c_sqrt2pi * k_gelu * z;
+            const double t   = tanh(u);
+            const double s   = 1.0 - t * t;
+            const double tp  = s * up;
+            const double tpp = s * (upp - 2.0 * t * up * up);
+            a0 = 0.5 * z * (1.0 + t);
+            a1 = 0.5 * (1.0 + t) + 0.5 * z * tp;
+            a2 = tp + 0.5 * z * tpp;
+        }
+    } else {
+        a0 = z;
+        a1 = 1.0;
+        a2 = 0.0;
+    }
+}
+
+struct MlLayerDesc
+{
+    int      kind;         /* MlLayerKind */
+    int      in_dim;
+    int      out_dim;
+    int      act_kind;     /* MlActKind (used by DENSE / RESIDUAL) */
+    uint32_t param_offset; /* offset in flat params[] */
+    uint32_t param_count;  /* number of trainable parameters */
+    uint32_t aux_offset;   /* offset in flat aux[] (AFFINE_NORM) */
+    uint32_t aux_count;    /* AFFINE_NORM: 2*in_dim; FOURIER_POS: n_freq */
+};
+
+struct MlArchSpec
+{
+    int         n_layers;
+    int         in_dim;
+    int         raw_out_dim;
+    int         val_target_dim;
+    int         grad_target_dim;
+    int         head_kind;    /* MlHeadKind */
+    int         max_width;
+    uint32_t    n_params;
+    uint32_t    n_aux;
+    MlLayerDesc layers[ML_MAX_LAYERS];
+};
+
+struct MlLossSpec
+{
+    int    loss_kind;   /* ML_LOSS_HUBER_ABS | ML_LOSS_HUBER_REL */
+    double huber_delta;
+    double rel_floor;
+    double val_weight;
+    double grad_weight;
+};
+
+struct MlOptSpec
+{
+    int    opt_kind; /* MlOptimizerKind */
+    double lr;
+    double weight_decay;
+    double grad_clip;
+};
+
+struct MlGateSpec
+{
+    double tol_med;
+    double tol_p95;
+    double tol_max;
+    double min_samples_per_param;
+    double ood_pad_frac;
+};
+
+/* Frame, physical scaling, and OOD envelope bound to a published model generation. */
+struct MlModelMeta
+{
+    double   ctr[3];       /* moving frame center at ti_ref */
+    double   v_ctr[3];     /* frame center velocity */
+    double   a0[3];        /* uniform background acceleration (subtracted in Phi_phys = s*Phi_hat - a0.dx) */
+    double   omega[3];     /* rotating frame angular velocity (0 if non-rotating) */
+    double   A_coord[3][3]; /* linear coordinate map u = A_coord * dx (defaults to diag(1/r_scale)) */
+    double   phi_scale;    /* potential scale s = a_scale * r_scale */
+    double   in_min[ML_MAX_DIM];
+    double   in_max[ML_MAX_DIM];
+    double   ood_max_norm;
+    int64_t  ti_ref;       /* integer timeline tick at which ctr was captured */
+    uint64_t generation;
+    uint64_t content_hash;
+    uint64_t topology_epoch;
+    int      valid;
+};
+
+struct MlOperatorSpec
+{
+    int        op_id;
+    int        slot_base;
+    int        n_slots;
+    int        sample_stride; /* in_dim + val_target_dim + grad_target_dim + 1 (weight) */
+    char       name[32];
+    MlArchSpec arch;
+    MlLossSpec loss;
+    MlOptSpec  opt;
+    MlGateSpec gate;
+};
+
+/* Compute deterministic parameter & auxiliary offsets and validate an MlArchSpec.
+ * Returns true iff the architecture satisfies all dimension, layer, head, and capacity invariants. */
+KOKKOS_INLINE_FUNCTION
+static bool ml_arch_finalize(MlArchSpec &arch, bool allow_export_capacity = false)
+{
+    if(arch.n_layers < 1 || arch.n_layers > ML_MAX_LAYERS) {return false;}
+    if(arch.in_dim < 1 || arch.in_dim > ML_MAX_DIM) {return false;}
+    if(arch.raw_out_dim < 1 || arch.raw_out_dim > ML_MAX_DIM) {return false;}
+    if(arch.val_target_dim < 0 || arch.val_target_dim > ML_MAX_DIM) {return false;}
+    if(arch.grad_target_dim < 0 || arch.grad_target_dim > ML_MAX_DIM) {return false;}
+
+    const uint32_t max_params = allow_export_capacity ? (uint32_t)ML_MAX_EXPORT_PARAMS
+                                                      : (uint32_t)ML_MAX_ONLINE_PARAMS;
+    uint32_t p_off = 0;
+    uint32_t a_off = 0;
+    int cur_dim = arch.in_dim;
+    int max_w   = arch.in_dim;
+
+    for(int l = 0; l < arch.n_layers; l++) {
+        MlLayerDesc &L = arch.layers[l];
+        if(L.in_dim != cur_dim) {return false;}
+        if(L.out_dim < 1 || L.out_dim > ML_MAX_WIDTH) {return false;}
+        if(L.kind == ML_LAYER_DENSE || L.kind == ML_LAYER_RESIDUAL) {
+            if(L.kind == ML_LAYER_RESIDUAL && L.in_dim != L.out_dim) {return false;}
+            if(L.act_kind < ML_ACT_LINEAR || L.act_kind > ML_ACT_GELU_TANH) {return false;}
+            const uint32_t cnt = (uint32_t)L.out_dim * (uint32_t)L.in_dim + (uint32_t)L.out_dim;
+            L.param_offset = p_off;
+            L.param_count  = cnt;
+            L.aux_offset   = 0;
+            L.aux_count    = 0;
+            p_off += cnt;
+        } else if(L.kind == ML_LAYER_FOURIER_POS) {
+            if(l != 0) {return false;} /* Fourier positional encoding is restricted to layer 0 */
+            if(L.aux_count < 1u || L.aux_count > 8u) {return false;}
+            const int expected_out = L.in_dim * (1 + 2 * (int)L.aux_count);
+            if(L.out_dim != expected_out) {return false;}
+            L.param_offset = 0;
+            L.param_count  = 0;
+            L.aux_offset   = 0;
+        } else if(L.kind == ML_LAYER_AFFINE_NORM) {
+            if(L.in_dim != L.out_dim) {return false;}
+            const uint32_t acnt = (uint32_t)(2 * L.in_dim);
+            L.param_offset = 0;
+            L.param_count  = 0;
+            L.aux_offset   = a_off;
+            L.aux_count    = acnt;
+            a_off += acnt;
+        } else {
+            return false;
+        }
+        cur_dim = L.out_dim;
+        if(cur_dim > max_w) {max_w = cur_dim;}
+    }
+
+    if(cur_dim != arch.raw_out_dim) {return false;}
+    if(!allow_export_capacity && max_w > ML_MAX_ONLINE_WIDTH) {return false;}
+    if(p_off > max_params || a_off > (uint32_t)ML_MAX_AUX_PER_MODEL) {return false;}
+
+    if(arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL) {
+        if(arch.in_dim != 3 || arch.raw_out_dim != 1) {return false;}
+    } else if(arch.head_kind == ML_HEAD_SYMMETRIC_TENSOR) {
+        if(arch.raw_out_dim != 3 && arch.raw_out_dim != 6) {return false;}
+    } else if(arch.head_kind != ML_HEAD_VECTOR) {
+        return false;
+    }
+
+    arch.max_width = max_w;
+    arch.n_params  = p_off;
+    arch.n_aux     = a_off;
+    return true;
+}
+
+/* Unpack 3 raw outputs [T00, T01, T11] into a symmetric 2x2 tensor. */
+KOKKOS_INLINE_FUNCTION
+static void ml_unpack_symmetric_tensor2(const double raw[3], double T[2][2])
+{
+    T[0][0] = raw[0]; T[0][1] = raw[1];
+    T[1][0] = raw[1]; T[1][1] = raw[2];
+}
+
+/* Unpack 6 raw outputs [T00, T01, T02, T11, T12, T22] into a symmetric 3x3 tensor. */
+KOKKOS_INLINE_FUNCTION
+static void ml_unpack_symmetric_tensor3(const double raw[6], double T[3][3])
+{
+    T[0][0] = raw[0]; T[0][1] = raw[1]; T[0][2] = raw[2];
+    T[1][0] = raw[1]; T[1][1] = raw[3]; T[1][2] = raw[4];
+    T[2][0] = raw[2]; T[2][1] = raw[4]; T[2][2] = raw[5];
+}
+
+/* Generic forward evaluation for any finalized MlArchSpec.
+ * Caller provides ping-pong scratch buf_a[max_width], buf_b[max_width]. */
+KOKKOS_INLINE_FUNCTION
+static void ml_eval_forward(const MlArchSpec &arch,
+                            const double * __restrict__ params,
+                            const double * __restrict__ aux,
+                            const double * __restrict__ x_in,
+                            double * __restrict__ y_out,
+                            double * __restrict__ buf_a,
+                            double * __restrict__ buf_b)
+{
+    double *cur = buf_a;
+    double *nxt = buf_b;
+    for(int i = 0; i < arch.in_dim; i++) {cur[i] = x_in[i];}
+
+    for(int l = 0; l < arch.n_layers; l++) {
+        const MlLayerDesc &L = arch.layers[l];
+        if(L.kind == ML_LAYER_AFFINE_NORM) {
+            const double *mean  = aux + L.aux_offset;
+            const double *inv_s = mean + L.in_dim;
+            for(int i = 0; i < L.in_dim; i++) {
+                nxt[i] = (cur[i] - mean[i]) * inv_s[i];
+            }
+        } else if(L.kind == ML_LAYER_FOURIER_POS) {
+            constexpr double pi_val = 3.14159265358979323846;
+            const int n_freq = (int)L.aux_count;
+            int o = 0;
+            for(int d = 0; d < L.in_dim; d++) {nxt[o++] = cur[d];}
+            for(int f = 0; f < n_freq; f++) {
+                const double wf = (double)(1 << f) * pi_val;
+                for(int d = 0; d < L.in_dim; d++) {
+                    const double arg = wf * cur[d];
+                    nxt[o++] = sin(arg);
+                    nxt[o++] = cos(arg);
+                }
+            }
+        } else {
+            const double *W = params + L.param_offset;
+            const double *b = W + (size_t)L.out_dim * (size_t)L.in_dim;
+            const bool is_res = (L.kind == ML_LAYER_RESIDUAL);
+            for(int o = 0; o < L.out_dim; o++) {
+                double z = b[o];
+                const double *row = W + (size_t)o * (size_t)L.in_dim;
+                for(int i = 0; i < L.in_dim; i++) {z += row[i] * cur[i];}
+                double a0, a1, a2;
+                ml_act_eval_d012(L.act_kind, z, a0, a1, a2);
+                nxt[o] = is_res ? (cur[o] + a0) : a0;
+            }
+        }
+        double *tmp = cur; cur = nxt; nxt = tmp;
+    }
+    for(int o = 0; o < arch.raw_out_dim; o++) {y_out[o] = cur[o];}
+}
+
+/* Exact forward-mode (Phi_hat, grad_u Phi_hat, hess_u Phi_hat) for any 3D->1D conservative MlArchSpec.
+ * Caller provides ping-pong scratch: each of buf_a, buf_b holds 10 * max_width doubles per layer
+ * packed per neuron i as [val, gx, gy, gz, hxx, hxy, hxz, hyy, hyz, hzz]. */
+KOKKOS_INLINE_FUNCTION
+static void ml_eval_conservative_grad_hess(const MlArchSpec &arch,
+                                           const double * __restrict__ params,
+                                           const double * __restrict__ aux,
+                                           const double u[3],
+                                           double &phi_hat,
+                                           double g_u[3],
+                                           double H_u[3][3],
+                                           double * __restrict__ buf_a,
+                                           double * __restrict__ buf_b)
+{
+    double *cur = buf_a;
+    double *nxt = buf_b;
+    for(int d = 0; d < 3; d++) {
+        double *s = cur + 10 * d;
+        s[0] = u[d];
+        s[1] = (d == 0) ? 1.0 : 0.0;
+        s[2] = (d == 1) ? 1.0 : 0.0;
+        s[3] = (d == 2) ? 1.0 : 0.0;
+        for(int k = 4; k < 10; k++) {s[k] = 0.0;}
+    }
+
+    for(int l = 0; l < arch.n_layers; l++) {
+        const MlLayerDesc &L = arch.layers[l];
+        if(L.kind == ML_LAYER_AFFINE_NORM) {
+            const double *mean  = aux + L.aux_offset;
+            const double *inv_s = mean + L.in_dim;
+            for(int i = 0; i < L.in_dim; i++) {
+                const double *si = cur + 10 * i;
+                double *so = nxt + 10 * i;
+                const double isc = inv_s[i];
+                so[0] = (si[0] - mean[i]) * isc;
+                for(int k = 1; k < 10; k++) {so[k] = si[k] * isc;}
+            }
+        } else if(L.kind == ML_LAYER_FOURIER_POS) {
+            constexpr double pi_val = 3.14159265358979323846;
+            const int n_freq = (int)L.aux_count;
+            int o = 0;
+            for(int d = 0; d < 3; d++) {
+                const double *si = cur + 10 * d;
+                double *so = nxt + 10 * o++;
+                for(int k = 0; k < 10; k++) {so[k] = si[k];}
+            }
+            constexpr int diag_h[3] = {4, 7, 9};
+            for(int f = 0; f < n_freq; f++) {
+                const double wf  = (double)(1 << f) * pi_val;
+                const double wf2 = wf * wf;
+                for(int d = 0; d < 3; d++) {
+                    const double arg = wf * u[d];
+                    const double sv  = sin(arg);
+                    const double cv  = cos(arg);
+                    double *so_s = nxt + 10 * o++;
+                    double *so_c = nxt + 10 * o++;
+                    for(int k = 0; k < 10; k++) {so_s[k] = 0.0; so_c[k] = 0.0;}
+                    so_s[0] = sv;
+                    so_s[1 + d] = wf * cv;
+                    so_s[diag_h[d]] = -wf2 * sv;
+                    so_c[0] = cv;
+                    so_c[1 + d] = -wf * sv;
+                    so_c[diag_h[d]] = -wf2 * cv;
+                }
+            }
+        } else {
+            const double *W = params + L.param_offset;
+            const double *b = W + (size_t)L.out_dim * (size_t)L.in_dim;
+            const bool is_res = (L.kind == ML_LAYER_RESIDUAL);
+            for(int o = 0; o < L.out_dim; o++) {
+                const double *row = W + (size_t)o * (size_t)L.in_dim;
+                double z = b[o];
+                double gz[3] = {0.0, 0.0, 0.0};
+                double hz[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                for(int i = 0; i < L.in_dim; i++) {
+                    const double woi = row[i];
+                    const double *si = cur + 10 * i;
+                    z += woi * si[0];
+                    gz[0] += woi * si[1]; gz[1] += woi * si[2]; gz[2] += woi * si[3];
+                    hz[0] += woi * si[4]; hz[1] += woi * si[5]; hz[2] += woi * si[6];
+                    hz[3] += woi * si[7]; hz[4] += woi * si[8]; hz[5] += woi * si[9];
+                }
+                double a0, a1, a2;
+                ml_act_eval_d012(L.act_kind, z, a0, a1, a2);
+                double *so = nxt + 10 * o;
+                so[0] = a0;
+                so[1] = a1 * gz[0];
+                so[2] = a1 * gz[1];
+                so[3] = a1 * gz[2];
+                so[4] = a1 * hz[0] + a2 * gz[0] * gz[0];
+                so[5] = a1 * hz[1] + a2 * gz[0] * gz[1];
+                so[6] = a1 * hz[2] + a2 * gz[0] * gz[2];
+                so[7] = a1 * hz[3] + a2 * gz[1] * gz[1];
+                so[8] = a1 * hz[4] + a2 * gz[1] * gz[2];
+                so[9] = a1 * hz[5] + a2 * gz[2] * gz[2];
+                if(is_res) {
+                    const double *si = cur + 10 * o;
+                    for(int k = 0; k < 10; k++) {so[k] += si[k];}
+                }
+            }
+        }
+        double *tmp = cur; cur = nxt; nxt = tmp;
+    }
+
+    phi_hat = cur[0];
+    g_u[0]  = cur[1]; g_u[1] = cur[2]; g_u[2] = cur[3];
+    H_u[0][0] = cur[4]; H_u[0][1] = cur[5]; H_u[0][2] = cur[6];
+    H_u[1][0] = cur[5]; H_u[1][1] = cur[7]; H_u[1][2] = cur[8];
+    H_u[2][0] = cur[6]; H_u[2][1] = cur[8]; H_u[2][2] = cur[9];
+}
+
+/* Physical-coordinate conservative potential evaluation from periodic displacement dx = NEAREST_XYZ(x - x_ctr(t)):
+ *   u = A_coord * dx
+ *   Phi_phys = phi_scale * Phi_hat(u) - a0 . dx
+ *   a_phys   = -phi_scale * A_coord^T * g_u + a0
+ *   T_phys   = -phi_scale * A_coord^T * H_u * A_coord */
+KOKKOS_INLINE_FUNCTION
+static void ml_eval_conservative_phys(const MlArchSpec &arch,
+                                      const MlModelMeta &meta,
+                                      const double * __restrict__ params,
+                                      const double * __restrict__ aux,
+                                      const double dx[3],
+                                      double &phi_phys,
+                                      double a_phys[3],
+                                      double T_phys[3][3],
+                                      double * __restrict__ buf_a,
+                                      double * __restrict__ buf_b)
+{
+    double u[3];
+    for(int i = 0; i < 3; i++) {
+        u[i] = meta.A_coord[i][0] * dx[0] + meta.A_coord[i][1] * dx[1] + meta.A_coord[i][2] * dx[2];
+    }
+    double phi_hat = 0.0, g_u[3] = {0, 0, 0}, H_u[3][3] = {{0}};
+    ml_eval_conservative_grad_hess(arch, params, aux, u, phi_hat, g_u, H_u, buf_a, buf_b);
+
+    const double s = meta.phi_scale;
+    phi_phys = s * phi_hat - (meta.a0[0] * dx[0] + meta.a0[1] * dx[1] + meta.a0[2] * dx[2]);
+    for(int i = 0; i < 3; i++) {
+        const double ATg = meta.A_coord[0][i] * g_u[0] + meta.A_coord[1][i] * g_u[1] + meta.A_coord[2][i] * g_u[2];
+        a_phys[i] = -s * ATg + meta.a0[i];
+    }
+    double HA[3][3];
+    for(int p = 0; p < 3; p++) {
+        for(int j = 0; j < 3; j++) {
+            HA[p][j] = H_u[p][0] * meta.A_coord[0][j] + H_u[p][1] * meta.A_coord[1][j] + H_u[p][2] * meta.A_coord[2][j];
+        }
+    }
+    for(int i = 0; i < 3; i++) {
+        for(int j = 0; j < 3; j++) {
+            const double ATHA = meta.A_coord[0][i] * HA[0][j] + meta.A_coord[1][i] * HA[1][j] + meta.A_coord[2][i] * HA[2][j];
+            T_phys[i][j] = -s * ATHA;
+        }
+    }
+}
+
+/* Exact reverse-mode parameter gradient for any finalized MlArchSpec, supporting both value seeds
+ * (bar_y) and conservative input-gradient seeds (bar_gy when has_grad_seed is true).
+ * Accumulates (+=) into grad_params[0..arch.n_params-1].
+ * Caller provides workspace:
+ *   x_hist[n_layers * stride_n]  and z_hist[n_layers * stride_n] where stride_n = (has_grad_seed ? 4 : 1) * max_width,
+ *   adj_a[stride_n], adj_b[stride_n]. */
+KOKKOS_INLINE_FUNCTION
+static void ml_eval_param_grad(const MlArchSpec &arch,
+                               const double * __restrict__ params,
+                               const double * __restrict__ aux,
+                               const double * __restrict__ x_in,
+                               bool has_grad_seed,
+                               const double * __restrict__ bar_y_in,
+                               const double * __restrict__ bar_gy_in,
+                               double * __restrict__ y_out,
+                               double * __restrict__ gy_out,
+                               double * __restrict__ grad_params,
+                               double * __restrict__ x_hist,
+                               double * __restrict__ z_hist,
+                               double * __restrict__ adj_a,
+                               double * __restrict__ adj_b)
+{
+    const int k_per_n  = has_grad_seed ? 4 : 1;
+    const int stride_n = k_per_n * arch.max_width;
+
+    /* Forward pass saving layer inputs (x_hist) and pre-activations (z_hist). */
+    double *cur = x_hist;
+    for(int i = 0; i < arch.in_dim; i++) {
+        double *s = cur + k_per_n * i;
+        s[0] = x_in[i];
+        if(has_grad_seed) {
+            s[1] = (i == 0) ? 1.0 : 0.0;
+            s[2] = (i == 1) ? 1.0 : 0.0;
+            s[3] = (i == 2) ? 1.0 : 0.0;
+        }
+    }
+
+    for(int l = 0; l < arch.n_layers; l++) {
+        const MlLayerDesc &L = arch.layers[l];
+        const double *in_buf = x_hist + (size_t)l * (size_t)stride_n;
+        double *z_buf        = z_hist + (size_t)l * (size_t)stride_n;
+        double *out_buf      = (l + 1 < arch.n_layers) ? (x_hist + (size_t)(l + 1) * (size_t)stride_n) : adj_a;
+
+        if(L.kind == ML_LAYER_AFFINE_NORM) {
+            const double *mean  = aux + L.aux_offset;
+            const double *inv_s = mean + L.in_dim;
+            for(int i = 0; i < L.in_dim; i++) {
+                const double *si = in_buf + k_per_n * i;
+                double *so = out_buf + k_per_n * i;
+                const double isc = inv_s[i];
+                so[0] = (si[0] - mean[i]) * isc;
+                if(has_grad_seed) {
+                    so[1] = si[1] * isc; so[2] = si[2] * isc; so[3] = si[3] * isc;
+                }
+            }
+        } else if(L.kind == ML_LAYER_FOURIER_POS) {
+            constexpr double pi_val = 3.14159265358979323846;
+            const int n_freq = (int)L.aux_count;
+            int o = 0;
+            for(int d = 0; d < L.in_dim; d++) {
+                const double *si = in_buf + k_per_n * d;
+                double *so = out_buf + k_per_n * o++;
+                for(int k = 0; k < k_per_n; k++) {so[k] = si[k];}
+            }
+            for(int f = 0; f < n_freq; f++) {
+                const double wf = (double)(1 << f) * pi_val;
+                for(int d = 0; d < L.in_dim; d++) {
+                    const double arg = wf * x_in[d];
+                    const double sv = sin(arg), cv = cos(arg);
+                    double *so_s = out_buf + k_per_n * o++;
+                    double *so_c = out_buf + k_per_n * o++;
+                    so_s[0] = sv; so_c[0] = cv;
+                    if(has_grad_seed) {
+                        so_s[1] = so_s[2] = so_s[3] = 0.0;
+                        so_c[1] = so_c[2] = so_c[3] = 0.0;
+                        if(d < 3) {so_s[1 + d] = wf * cv; so_c[1 + d] = -wf * sv;}
+                    }
+                }
+            }
+        } else {
+            const double *W = params + L.param_offset;
+            const double *b = W + (size_t)L.out_dim * (size_t)L.in_dim;
+            const bool is_res = (L.kind == ML_LAYER_RESIDUAL);
+            for(int o = 0; o < L.out_dim; o++) {
+                const double *row = W + (size_t)o * (size_t)L.in_dim;
+                double z = b[o];
+                double gz[3] = {0.0, 0.0, 0.0};
+                for(int i = 0; i < L.in_dim; i++) {
+                    const double woi = row[i];
+                    const double *si = in_buf + k_per_n * i;
+                    z += woi * si[0];
+                    if(has_grad_seed) {
+                        gz[0] += woi * si[1]; gz[1] += woi * si[2]; gz[2] += woi * si[3];
+                    }
+                }
+                double *sz = z_buf + k_per_n * o;
+                sz[0] = z;
+                if(has_grad_seed) {sz[1] = gz[0]; sz[2] = gz[1]; sz[3] = gz[2];}
+                double a0, a1, a2;
+                ml_act_eval_d012(L.act_kind, z, a0, a1, a2);
+                double *so = out_buf + k_per_n * o;
+                so[0] = a0;
+                if(has_grad_seed) {so[1] = a1 * gz[0]; so[2] = a1 * gz[1]; so[3] = a1 * gz[2];}
+                if(is_res) {
+                    const double *si = in_buf + k_per_n * o;
+                    for(int k = 0; k < k_per_n; k++) {so[k] += si[k];}
+                }
+            }
+        }
+    }
+
+    /* Copy forward outputs before reusing adj_a for backward adjoints. */
+    if(y_out) {
+        for(int o = 0; o < arch.raw_out_dim; o++) {y_out[o] = adj_a[k_per_n * o];}
+    }
+    if(has_grad_seed && gy_out) {
+        for(int o = 0; o < arch.raw_out_dim; o++) {
+            gy_out[3 * o + 0] = adj_a[k_per_n * o + 1];
+            gy_out[3 * o + 1] = adj_a[k_per_n * o + 2];
+            gy_out[3 * o + 2] = adj_a[k_per_n * o + 3];
+        }
+    }
+
+    /* Seed output adjoints into bar_cur = adj_a. */
+    double *bar_cur = adj_a;
+    double *bar_nxt = adj_b;
+    for(int o = 0; o < arch.raw_out_dim; o++) {
+        bar_cur[k_per_n * o] = bar_y_in ? bar_y_in[o] : 0.0;
+        if(has_grad_seed) {
+            bar_cur[k_per_n * o + 1] = bar_gy_in ? bar_gy_in[3 * o + 0] : 0.0;
+            bar_cur[k_per_n * o + 2] = bar_gy_in ? bar_gy_in[3 * o + 1] : 0.0;
+            bar_cur[k_per_n * o + 3] = bar_gy_in ? bar_gy_in[3 * o + 2] : 0.0;
+        }
+    }
+
+    /* Backward pass l = n_layers-1 .. 0 */
+    for(int l = arch.n_layers - 1; l >= 0; l--) {
+        const MlLayerDesc &L = arch.layers[l];
+        if(L.kind == ML_LAYER_FOURIER_POS) {
+            break; /* layer 0, zero trainable params */
+        } else if(L.kind == ML_LAYER_AFFINE_NORM) {
+            const double *inv_s = aux + L.aux_offset + L.in_dim;
+            for(int i = 0; i < L.in_dim; i++) {
+                const double isc = inv_s[i];
+                for(int k = 0; k < k_per_n; k++) {
+                    bar_nxt[k_per_n * i + k] = bar_cur[k_per_n * i + k] * isc;
+                }
+            }
+        } else {
+            const double *W = params + L.param_offset;
+            double *gW      = grad_params + L.param_offset;
+            double *gb      = gW + (size_t)L.out_dim * (size_t)L.in_dim;
+            const double *in_buf = x_hist + (size_t)l * (size_t)stride_n;
+            const double *z_buf  = z_hist + (size_t)l * (size_t)stride_n;
+            const bool is_res = (L.kind == ML_LAYER_RESIDUAL);
+
+            for(int i = 0; i < L.in_dim; i++) {
+                for(int k = 0; k < k_per_n; k++) {
+                    bar_nxt[k_per_n * i + k] = is_res ? bar_cur[k_per_n * i + k] : 0.0;
+                }
+            }
+            for(int o = 0; o < L.out_dim; o++) {
+                const double *sz = z_buf + k_per_n * o;
+                double a0, a1, a2;
+                ml_act_eval_d012(L.act_kind, sz[0], a0, a1, a2);
+                const double *by = bar_cur + k_per_n * o;
+                double bar_z = a1 * by[0];
+                double bar_gz[3] = {0.0, 0.0, 0.0};
+                if(has_grad_seed) {
+                    const double dot_bg = by[1] * sz[1] + by[2] * sz[2] + by[3] * sz[3];
+                    bar_z += a2 * dot_bg;
+                    bar_gz[0] = a1 * by[1];
+                    bar_gz[1] = a1 * by[2];
+                    bar_gz[2] = a1 * by[3];
+                }
+                gb[o] += bar_z;
+                const double *row = W + (size_t)o * (size_t)L.in_dim;
+                double *grow      = gW + (size_t)o * (size_t)L.in_dim;
+                for(int i = 0; i < L.in_dim; i++) {
+                    const double *si = in_buf + k_per_n * i;
+                    double dw = bar_z * si[0];
+                    if(has_grad_seed) {
+                        dw += bar_gz[0] * si[1] + bar_gz[1] * si[2] + bar_gz[2] * si[3];
+                    }
+                    grow[i] += dw;
+                    const double woi = row[i];
+                    double *bn = bar_nxt + k_per_n * i;
+                    bn[0] += woi * bar_z;
+                    if(has_grad_seed) {
+                        bn[1] += woi * bar_gz[0];
+                        bn[2] += woi * bar_gz[1];
+                        bn[3] += woi * bar_gz[2];
+                    }
+                }
+            }
+        }
+        double *tmp = bar_cur; bar_cur = bar_nxt; bar_nxt = tmp;
+    }
+}
+
+/* Host operator registry API (validates MlArchSpec, target dimensions, and slot capacity). */
+int  ml_engine_register_operator(const MlOperatorSpec &spec, bool allow_export_capacity = false);
+bool ml_engine_get_operator_spec(int op_id, MlOperatorSpec &out);
+int  ml_engine_num_operators(void);
+void ml_engine_reset_registry(void);
+
+/* Generalized finite-difference self-test sweeping activations, layer kinds, heads, and physical transforms.
+ * Returns true iff all max discrepancies pass tolerances across eps = 1e-5, 1e-6, 1e-7. */
+bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
+                                          double &max_hess_err,
+                                          double &max_param_grad_err,
+                                          double &max_phys_err);
+
 #endif /* ML_NEURAL_POTENTIAL */
 
 #endif /* GIZMO_ML_ENGINE_H */
