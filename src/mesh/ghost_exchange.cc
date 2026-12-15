@@ -288,12 +288,13 @@ static struct ghost_local_tree_cache_t g_glt_cache = {
  * wrapper; never replicate the `#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE`
  * here. */
 static inline double gx_policy_scaled_h(int j,
+                                        const HostWalkShadowParticle *leaf,
                                         mode_b_radius_policy_t radius_policy,
                                         double j_radius_scale,
                                         double safety_factor)
 {
-    return nlr_particle_symmetric_radius(P[j], radius_policy)
-           * j_radius_scale * safety_factor;
+    return (leaf ? host_walk_shadow_symmetric_radius(*leaf, radius_policy)
+                 : nlr_particle_symmetric_radius(P[j], radius_policy)) * j_radius_scale * safety_factor;
 }
 
 /* Diagnostic counters. */
@@ -347,6 +348,11 @@ struct ghost_send_set {
     int   npart_bound;
 };
 static struct ghost_send_set g_send_set = {NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, -1, -1, 0, NULL, 0};
+
+bool gx_send_set_can_decline(const struct ghost_send_set *send_set)
+{
+    return send_set->used == 0 && send_set->peer < 0;
+}
 
 /* Sort the finished peer's run into pool order and clear its marks.
  * When a peer exports a dense fraction of the supply pool (>= 1/16 of num_pool)
@@ -696,11 +702,14 @@ static int gx_drift_distinct_begin(void)
 
 static int gx_drift_distinct_add(const int *idx, int n, integertime t_now)
 {
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     try {
         for(int k = 0; k < n; k++) {
             const int j = idx[k];
             if(j < 0 || j >= NumPart) {continue;}
-            if(P[j].Ti_current == t_now) {continue;}
+            const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j);
+            if((leaf ? leaf->Ti_current : P[j].Ti_current) == t_now) {continue;}
             if(gx_behind_seen[(size_t)j] == gx_behind_seen_gen) {continue;}
             gx_behind_seen[(size_t)j] = gx_behind_seen_gen;
             gx_behind_list.push_back(j);
@@ -765,6 +774,9 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         return 1;
     }
 
+    int shadow_n = 0;
+    const auto *walk_shadow = host_walk_shadow_ptr(&shadow_n);
+
     /* Every candidate must be a particle of this set with a supply-pool slot (above).  The rows are tested on all
        threads; only a failure rescans them in order, so the message names the first bad candidate. */
     const int rows_threaded = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n_rows);
@@ -819,7 +831,9 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
                     const int cnt = rows[r].count;
                     for(int k = 0; k < cnt; k++) {
                         const int j = idx[k];
-                        if(j < 0 || j >= NumPart || P[j].Ti_current == t_now) {continue;}
+                        if(j < 0 || j >= NumPart) {continue;}
+                        const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j);
+                        if((leaf ? leaf->Ti_current : P[j].Ti_current) == t_now) {continue;}
                         if(__atomic_load_n(&seen[(size_t)j], __ATOMIC_RELAXED) == gen) {continue;}
                         if(__atomic_exchange_n(&seen[(size_t)j], gen, __ATOMIC_RELAXED) != gen) {
                             try {mine.push_back(j);} catch(const std::bad_alloc &) {__atomic_store_n(&alloc_fail, 1, __ATOMIC_RELAXED); break;}
@@ -844,6 +858,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
             }
         }
         if(gx_drift_distinct_to_time(t_now) != 0) {s->failed = 1; return 1;}
+        walk_shadow = host_walk_shadow_ptr(&shadow_n);
     }
 
     /* Exact acceptance at current positions; accepted pool slots replace the
@@ -862,11 +877,13 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         int n_accepted = 0;
         for(int c = 0; c < row->count; c++) {
             const int j = row->local_index[c];
-            if(!(P[j].Mass > 0)) {continue;}
-            const double hj = gx_policy_scaled_h(j, radius_policy, j_radius_scale, safety_factor);
-            if(gx_pair_accept_wrap_and_test(e->pos[0] - (double)P[j].Pos[0],
-                                            e->pos[1] - (double)P[j].Pos[1],
-                                            e->pos[2] - (double)P[j].Pos[2],
+            const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, j, radius_policy);
+            if(leaf && leaf->Ti_current != t_now) {leaf = nullptr;}
+            if(!((leaf ? leaf->Mass : P[j].Mass) > 0)) {continue;}
+            const double hj = gx_policy_scaled_h(j, leaf, radius_policy, j_radius_scale, safety_factor);
+            if(gx_pair_accept_wrap_and_test(e->pos[0] - (leaf ? leaf->Pos[0] : (double)P[j].Pos[0]),
+                                            e->pos[1] - (leaf ? leaf->Pos[1] : (double)P[j].Pos[1]),
+                                            e->pos[2] - (leaf ? leaf->Pos[2] : (double)P[j].Pos[2]),
                                             e->h, hj, search_mode)) {
                 row->local_index[n_accepted++] = s->j_to_pool[j];
             }
@@ -1006,9 +1023,37 @@ struct GxMpiBuffers {
     size_t d_send_cap = 0;
     char *d_recv_buf = nullptr;
     size_t d_recv_cap = 0;
+    int *d_send_slots = nullptr;
+    size_t d_send_slots_cap = 0;
+    int *d_recv_slots = nullptr;
+    size_t d_recv_slots_cap = 0;
 };
 static GxMpiBuffers g_forward_mpi_bufs;
+static GxMpiBuffers g_forward_coherent_bufs;
 static int g_ghost_mpi_buffers_in_use = 0;
+
+static int gx_coherent_grow(char *&buf, size_t &cap, size_t need, const char *label)
+{
+    if(need == 0 || (buf && cap >= need)) {return 1;}
+    if(!gizmo_device_has_room(need, 0.5)) {return 0;}
+    if(buf) {try {gizmo_gpu_fence_device();} catch(...) {return 0;} gizmo_gpu_free_device_unfenced(buf); buf = nullptr; cap = 0;}
+    buf = (char *)gizmo_gpu_alloc_device(need, label); cap = buf ? need : 0;
+    return buf != nullptr;
+}
+
+static int gx_slot_grow(int *&buf, size_t &cap, size_t need, const char *label)
+{
+    if(need == 0 || (buf && cap >= need)) {return 1;}
+    if(!gizmo_device_has_room(need, 0.5)) {return 0;}
+    if(buf) {
+        try {gizmo_gpu_fence_device();} catch(...) {return 0;}
+        gizmo_gpu_free_device_unfenced(buf);
+        buf = nullptr; cap = 0;
+    }
+    buf = (int *)gizmo_gpu_alloc_device(need, label);
+    cap = buf ? need : 0;
+    return buf != nullptr;
+}
 
 struct GxMpiBufferUse {
     GxMpiBufferUse() {++g_ghost_mpi_buffers_in_use;}
@@ -1260,12 +1305,21 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 && round_send_count[ThisTask] == 0 && round_recv_count[ThisTask] == 0
                 && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)staged + (long long)staged_total));
 
-            bool use_dev_send = (gpu_direct_elig && staged > 0
+            const bool gpu_host_stage_elig = (rec->pack_device != nullptr && rec->unpack_device != nullptr
+                && rec->unpack_batch == nullptr && rec->prepare_host_pack == nullptr
+                && gizmo_particle_storage_is_device_resident() != 0
+                && gizmo_gpu_is_host_backend() == 0
+                && gizmo_gpu_memory_is_host_coherent() != 0
+                && round_send_count[ThisTask] == 0 && round_recv_count[ThisTask] == 0
+                && ((long long)staged + (long long)staged_total) >= 512);
+
+            bool use_dev_send = ((gpu_direct_elig || gpu_host_stage_elig) && staged > 0
                                  && rec->pack_device(nullptr, nullptr, 0, rb) != 0);
-            bool use_dev_recv = (gpu_direct_elig && staged_total > 0
+            bool use_dev_recv = ((gpu_direct_elig || gpu_host_stage_elig) && staged_total > 0
                                  && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0);
             bool pack_aborted = false;
             const GxMpiBufferUse wire_use;
+            GxMpiBuffers *const wire_bufs = gpu_host_stage_elig ? &g_forward_coherent_bufs : &g_forward_mpi_bufs;
 
             char *d_sbuf = nullptr, *d_rbuf = nullptr;
             int *d_send_slots = nullptr, *d_recv_slots = nullptr;
@@ -1274,14 +1328,19 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 const size_t sbytes = (size_t)staged * rb;
                 const size_t sidx_b = (size_t)staged * sizeof(int);
                 const size_t rbytes = (size_t)staged_total * rb;
-                const size_t fresh_s = sbytes > g_forward_mpi_bufs.d_send_cap ? sbytes : 0;
-                const size_t fresh_r = rbytes > g_forward_mpi_bufs.d_recv_cap ? rbytes : 0;
-                const size_t need_r_est = use_dev_recv ? fresh_r + (size_t)staged_total * sizeof(int) : 0;
-                if(gizmo_device_has_room(fresh_s + sidx_b + need_r_est, 0.5)
-                   && gizmo_gpu_grow_mpi_direct(g_forward_mpi_bufs.d_send_buf, g_forward_mpi_bufs.d_send_cap,
-                                                 sbytes, "gx_fwd_dev_sbuf")) {
-                    d_sbuf       = g_forward_mpi_bufs.d_send_buf;
-                    d_send_slots = (int *)  gizmo_gpu_alloc_device(sidx_b, "gx_fwd_dev_sidx");
+                const size_t ridx_b = (size_t)staged_total * sizeof(int);
+                const size_t fresh_s = sbytes > wire_bufs->d_send_cap ? sbytes : 0;
+                const size_t fresh_r = rbytes > wire_bufs->d_recv_cap ? rbytes : 0;
+                const size_t fresh_sidx = sidx_b > wire_bufs->d_send_slots_cap ? sidx_b : 0;
+                const size_t fresh_ridx = ridx_b > wire_bufs->d_recv_slots_cap ? ridx_b : 0;
+                const size_t need_r_est = use_dev_recv ? fresh_r + fresh_ridx : 0;
+                if(gizmo_device_has_room(fresh_s + fresh_sidx + need_r_est, 0.5)
+                   && (gpu_host_stage_elig ? gx_coherent_grow(wire_bufs->d_send_buf, wire_bufs->d_send_cap, sbytes, "gx_fwd_coherent_sbuf")
+                                           : gizmo_gpu_grow_mpi_direct(wire_bufs->d_send_buf, wire_bufs->d_send_cap, sbytes, "gx_fwd_dev_sbuf"))) {
+                    d_sbuf       = wire_bufs->d_send_buf;
+                    if(gx_slot_grow(wire_bufs->d_send_slots, wire_bufs->d_send_slots_cap, sidx_b, "gx_fwd_dev_sidx")) {
+                        d_send_slots = wire_bufs->d_send_slots;
+                    }
                 }
                 if(!d_sbuf || !d_send_slots) {
                     use_dev_send = false;
@@ -1324,12 +1383,15 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             if(use_dev_recv) {
                 const size_t rbytes = (size_t)staged_total * rb;
                 const size_t ridx_b = (size_t)staged_total * sizeof(int);
-                const size_t fresh_r = rbytes > g_forward_mpi_bufs.d_recv_cap ? rbytes : 0;
-                if(gizmo_device_has_room(fresh_r + ridx_b, 0.5)
-                   && gizmo_gpu_grow_mpi_direct(g_forward_mpi_bufs.d_recv_buf, g_forward_mpi_bufs.d_recv_cap,
-                                                 rbytes, "gx_fwd_dev_rbuf")) {
-                    d_rbuf       = g_forward_mpi_bufs.d_recv_buf;
-                    d_recv_slots = (int *)  gizmo_gpu_alloc_device(ridx_b, "gx_fwd_dev_ridx");
+                const size_t fresh_r = rbytes > wire_bufs->d_recv_cap ? rbytes : 0;
+                const size_t fresh_ridx = ridx_b > wire_bufs->d_recv_slots_cap ? ridx_b : 0;
+                if(gizmo_device_has_room(fresh_r + fresh_ridx, 0.5)
+                   && (gpu_host_stage_elig ? gx_coherent_grow(wire_bufs->d_recv_buf, wire_bufs->d_recv_cap, rbytes, "gx_fwd_coherent_rbuf")
+                                           : gizmo_gpu_grow_mpi_direct(wire_bufs->d_recv_buf, wire_bufs->d_recv_cap, rbytes, "gx_fwd_dev_rbuf"))) {
+                    d_rbuf       = wire_bufs->d_recv_buf;
+                    if(gx_slot_grow(wire_bufs->d_recv_slots, wire_bufs->d_recv_slots_cap, ridx_b, "gx_fwd_dev_ridx")) {
+                        d_recv_slots = wire_bufs->d_recv_slots;
+                    }
                 }
                 if(!d_rbuf || !d_recv_slots) {
                     use_dev_recv = false;
@@ -1380,9 +1442,15 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 
             char *send_rec = nullptr;
             char *recv_rec = nullptr;
-            if(!use_dev_send) {
+            if(!use_dev_send || gpu_host_stage_elig) {
                 send_rec = (char *) mymalloc("gx_fwd_sR", staging_slots * rb);
-                if(pack_aborted) {
+                if(gpu_host_stage_elig && use_dev_send) {
+                    if(!gizmo_gpu_copy_from_device_staged(send_rec, d_sbuf, (size_t)staged * rb)) {
+                        use_dev_send = false; pack_aborted = true; local_exchange_ok = false;
+                        memset(send_rec, 0, staging_slots * rb);
+                        if(gizmo_controlled_stop_local_reason() == NULL) {gizmo_request_controlled_stop(90009001, "gx_pack_and_forward_particle_exchange: coherent staging copy failed", __FILE__, __LINE__, __FUNCTION__);}
+                    }
+                } else if(pack_aborted) {
                     memset(send_rec, 0, staging_slots * rb);
                 } else if(staged > 0) {
 #ifdef _OPENMP
@@ -1406,17 +1474,40 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     }
                 }
             }
-            if(!use_dev_recv) {
+            if(!use_dev_recv || gpu_host_stage_elig) {
                 recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t) (staged_total > 0 ? staged_total : 1) * rb);
             }
 
-            gizmo_mpi_alltoallv_p2p(use_dev_send ? (const void *)d_sbuf : (const void *)send_rec,
+            gizmo_mpi_alltoallv_p2p((gpu_direct_elig && use_dev_send) ? (const void *)d_sbuf : (const void *)send_rec,
                                     round_send_count, round_send_disp,
-                                    use_dev_recv ? (void *)d_rbuf : (void *)recv_rec,
+                                    (gpu_direct_elig && use_dev_recv) ? (void *)d_rbuf : (void *)recv_rec,
                                     round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
+
+            if(piggyback_home && recv_rec && staged_total > 0) {
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged_total))
+#endif
+                for(int t = 0; t < NTask; t++)
+                {
+                    if(round_recv_count[t] <= 0) {continue;}
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                    for(int k = 0; k < round_recv_count[t]; k++) {
+                        const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
+                        memcpy(&recv_home_idx_out[round_recv_disp[t] + k], src, sizeof(int));
+                    }
+                }
+            }
 
             if(use_dev_recv) {
                 if(staged_total > 0) {
+                    if(gpu_host_stage_elig && !gizmo_gpu_copy_to_device_staged(d_rbuf, recv_rec, (size_t)staged_total * rb)) {
+                        use_dev_recv = false; all_rounds_unpacked_on_device = false; local_exchange_ok = false;
+                        if(gizmo_controlled_stop_local_reason() == NULL) {gizmo_request_controlled_stop(90009001, "gx_pack_and_forward_particle_exchange: coherent receive staging copy failed", __FILE__, __LINE__, __FUNCTION__);}
+                    }
+                }
+                if(use_dev_recv && staged_total > 0) {
                     /* First-touch bulk prefetch of newly-reached ghost tail slots prevents
                      * 4-KiB demand XNACK page-fault storms on Step 0 after host tail zeroing. */
                     if(!recv_target_slots && slot_base >= 0) {
@@ -1469,7 +1560,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                     const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
                                     const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
                                                                            : (slot_base + round_recv_disp[t] + k);
-                                    rec->unpack(dst_slot, src);
+                                    rec->unpack(dst_slot, src + payload_off);
                                 }
                             }
                         } else {
@@ -1497,7 +1588,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     for(int k = 0; k < round_recv_count[t]; k++)
                     {
                         const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
-                        if(piggyback_home) {memcpy(&recv_home_idx_out[round_recv_disp[t] + k], src, sizeof(int));}
                         const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
                                                                : (slot_base + round_recv_disp[t] + k);
                         rec->unpack(dst_slot, src + payload_off);
@@ -1522,8 +1612,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     all_rounds_unpacked_on_device = false;
                     local_exchange_ok = false;
                 }
-                if(d_recv_slots) {gizmo_gpu_free_device_unfenced(d_recv_slots);}
-                if(d_send_slots) {gizmo_gpu_free_device_unfenced(d_send_slots);}
             }
             continue;
         }
@@ -1985,8 +2073,8 @@ static void gx_walk_export_discover(
     int receiver_ok = (gx_send_set_begin(send_set, g_glt_cache.mark, num_pool,
                                          g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built) == 0);
     int receiver_done_on_device = 0;
-    /* Symmetric queries use the threaded host receiver. */
-    if(receiver_ok && tot_r > 0 && search_mode == NGB_SEARCH_ONEWAY) {
+    const bool device_receiver_allowed = (search_mode == NGB_SEARCH_ONEWAY);
+    if(receiver_ok && tot_r > 0 && device_receiver_allowed) {
         std::vector<int> envelope_peer;
         int ep_ok = 1;
         try {
@@ -2006,7 +2094,7 @@ static void gx_walk_export_discover(
                                         num_pool, send_set);
             if(device_outcome == GX_RECEIVER_COMPLETED) {
                 receiver_done_on_device = 1;
-            } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
+            } else if(device_outcome != GX_RECEIVER_DECLINED || !gx_send_set_can_decline(send_set)) {
                 receiver_ok = 0;
             }
         }
@@ -2229,9 +2317,14 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                 &local_queries, &n_local_queries, &q_bad);
         }
         if(!gpu_q_ok) {
+            int shadow_n = 0;
+            const HostWalkShadowParticle *shadow = host_walk_shadow_ptr(&shadow_n);
             auto requests = [&](long kk) {
                 const int i = ActiveParticleList[kk];
-                return i >= 0 && i < NumPart && P[i].Mass > 0 && ghost_type_passes((int)P[i].Type, request_mask);
+                if(i < 0 || i >= NumPart) {return false;}
+                const HostWalkShadowParticle *sh = host_walk_shadow_mode_b_leaf(shadow, shadow_n, i);
+                if(sh) {return sh->Mass > 0 && ghost_type_passes((int)sh->Type, request_mask);}
+                return P[i].Mass > 0 && ghost_type_passes((int)P[i].Type, request_mask);
             };
             GizmoOrderedSelection selection;
             n_local_queries = (int) selection.count((long) ActiveParticleList.size(), HOST_THREAD_BOOKKEEPING, requests);
@@ -2245,12 +2338,21 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             } else {
                 q_bad = (int) selection.fill(requests, [&](long kk, long q) {
                     const int i = ActiveParticleList[kk];
-                    local_queries[q].pos[0] = P[i].Pos[0];
-                    local_queries[q].pos[1] = P[i].Pos[1];
-                    local_queries[q].pos[2] = P[i].Pos[2];
-                    double h = (double)P[i].KernelRadius;
-                    local_queries[q].h    = h * safety_factor;
-                    local_queries[q].type = (int)P[i].Type;
+                    const HostWalkShadowParticle *sh = host_walk_shadow_mode_b_leaf(shadow, shadow_n, i);
+                    if(sh) {
+                        local_queries[q].pos[0] = sh->Pos[0];
+                        local_queries[q].pos[1] = sh->Pos[1];
+                        local_queries[q].pos[2] = sh->Pos[2];
+                        local_queries[q].h      = sh->KernelRadius * safety_factor;
+                        local_queries[q].type   = (int)sh->Type;
+                    } else {
+                        local_queries[q].pos[0] = P[i].Pos[0];
+                        local_queries[q].pos[1] = P[i].Pos[1];
+                        local_queries[q].pos[2] = P[i].Pos[2];
+                        double h = (double)P[i].KernelRadius;
+                        local_queries[q].h    = h * safety_factor;
+                        local_queries[q].type = (int)P[i].Type;
+                    }
                     local_queries[q]._pad = 0;
                     return gx_query_nonfinite(local_queries[q].pos[0]) || gx_query_nonfinite(local_queries[q].pos[1]) ||
                            gx_query_nonfinite(local_queries[q].pos[2]) || gx_query_nonfinite(local_queries[q].h);
@@ -3621,13 +3723,48 @@ static void gx_plan_release_single(GhostStridePlan &plan, int &dev_fenced)
     std::vector<MPI_Status>().swap(plan.statuses);
 }
 
-int ghost_mpi_buffers_trim_if_idle(void)
+extern "C" int ghost_device_staging_trim_if_idle(void)
 {
     if(g_ghost_mpi_buffers_in_use) {return 0;}
     int dev_fenced = 0, trimmed = 0;
+    auto ensure_fenced = [&]() -> bool {
+        if(dev_fenced) {return true;}
+        try {gizmo_gpu_fence_device();}
+        catch(...) {
+            gizmo_request_controlled_stop(7711, "ghost_device_staging_trim_if_idle: device fence failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return false;
+        }
+        dev_fenced = 1;
+        return true;
+    };
+    /* Only reclaim plain device buffers (never MPI-exposed wire buffers mid-run:
+     * Cray GTL caches intra-node IPC mappings by VA). */
+    for(GxMpiBuffers *pool : {&g_forward_mpi_bufs, &g_forward_coherent_bufs, static_cast<GxMpiBuffers *>(&g_plan_bufs)}) {
+        if(pool == &g_plan_bufs && (g_stride_plan.async_prepared || g_stride_plan.async_pending)) {continue;}
+        if(pool == &g_forward_coherent_bufs && (pool->d_send_buf || pool->d_recv_buf)) {
+            if(!ensure_fenced()) {return trimmed;}
+            trimmed = 1;
+            if(pool->d_send_buf) {gizmo_gpu_free_device_unfenced(pool->d_send_buf); pool->d_send_buf = nullptr; pool->d_send_cap = 0;}
+            if(pool->d_recv_buf) {gizmo_gpu_free_device_unfenced(pool->d_recv_buf); pool->d_recv_buf = nullptr; pool->d_recv_cap = 0;}
+        }
+        if(pool->d_send_slots || pool->d_recv_slots) {
+            if(!ensure_fenced()) {return trimmed;}
+            trimmed = 1;
+            if(pool->d_send_slots) {gizmo_gpu_free_device_unfenced(pool->d_send_slots); pool->d_send_slots = nullptr; pool->d_send_slots_cap = 0;}
+            if(pool->d_recv_slots) {gizmo_gpu_free_device_unfenced(pool->d_recv_slots); pool->d_recv_slots = nullptr; pool->d_recv_slots_cap = 0;}
+        }
+    }
+    return trimmed;
+}
+
+int ghost_mpi_buffers_trim_if_idle(void)
+{
+    if(g_ghost_mpi_buffers_in_use) {return 0;}
+    int dev_fenced = 0, trimmed = ghost_device_staging_trim_if_idle();
     for(GxMpiBuffers *pool : {&g_forward_mpi_bufs, static_cast<GxMpiBuffers *>(&g_plan_bufs)}) {
         if(pool == &g_plan_bufs && (g_stride_plan.async_prepared || g_stride_plan.async_pending)) {continue;}
-        trimmed |= (pool->d_send_buf || pool->d_recv_buf);
+        trimmed |= (pool->d_send_buf || pool->d_recv_buf) ? 1 : 0;
         gx_stride_free_dev_buf(pool->d_send_buf, pool->d_send_cap, dev_fenced);
         gx_stride_free_dev_buf(pool->d_recv_buf, pool->d_recv_cap, dev_fenced);
     }
@@ -4592,14 +4729,16 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
             d_sbuf = g_plan_bufs.d_send_buf;
         } else {
             const size_t fresh_s = sbytes > g_forward_mpi_bufs.d_send_cap ? sbytes : 0;
-            if(gizmo_device_has_room(fresh_s + sidx_b, 0.5)
+            const size_t fresh_sidx = sidx_b > g_forward_mpi_bufs.d_send_slots_cap ? sidx_b : 0;
+            if(gizmo_device_has_room(fresh_s + fresh_sidx, 0.5)
                && gizmo_gpu_grow_mpi_direct(g_forward_mpi_bufs.d_send_buf, g_forward_mpi_bufs.d_send_cap,
                                              sbytes, "gx_unfilt_dev_sbuf")) {
                 d_sbuf = g_forward_mpi_bufs.d_send_buf;
             }
         }
-        if(d_sbuf && gizmo_device_has_room(sidx_b, 0.5)) {
-            d_send_slots = (int *) gizmo_gpu_alloc_device(sidx_b, "gx_unfilt_dev_sidx");
+        if(d_sbuf && gx_slot_grow(g_forward_mpi_bufs.d_send_slots, g_forward_mpi_bufs.d_send_slots_cap,
+                                  sidx_b, "gx_unfilt_dev_sidx")) {
+            d_send_slots = g_forward_mpi_bufs.d_send_slots;
         }
         if(!d_sbuf || !d_send_slots
            || !gizmo_gpu_copy_to_device_staged(d_send_slots, ghost_send_home_idx, sidx_b)) {
@@ -4614,14 +4753,16 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
             d_rbuf = g_plan_bufs.d_recv_buf;
         } else {
             const size_t fresh_r = rbytes > g_forward_mpi_bufs.d_recv_cap ? rbytes : 0;
-            if(gizmo_device_has_room(fresh_r + ridx_b, 0.5)
+            const size_t fresh_ridx = ridx_b > g_forward_mpi_bufs.d_recv_slots_cap ? ridx_b : 0;
+            if(gizmo_device_has_room(fresh_r + fresh_ridx, 0.5)
                && gizmo_gpu_grow_mpi_direct(g_forward_mpi_bufs.d_recv_buf, g_forward_mpi_bufs.d_recv_cap,
                                              rbytes, "gx_unfilt_dev_rbuf")) {
                 d_rbuf = g_forward_mpi_bufs.d_recv_buf;
             }
         }
-        if(d_rbuf && gizmo_device_has_room(ridx_b, 0.5)) {
-            d_recv_slots = (int *) gizmo_gpu_alloc_device(ridx_b, "gx_unfilt_dev_ridx");
+        if(d_rbuf && gx_slot_grow(g_forward_mpi_bufs.d_recv_slots, g_forward_mpi_bufs.d_recv_slots_cap,
+                                  ridx_b, "gx_unfilt_dev_ridx")) {
+            d_recv_slots = g_forward_mpi_bufs.d_recv_slots;
         }
         if(!d_rbuf || !d_recv_slots
            || !gizmo_gpu_fill_iota(d_recv_slots, tot_recv, NumPart_before_ghost, /*fence=*/false)) {
@@ -4738,8 +4879,6 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
         int dev_fenced = 0;
         if(!gx_stride_fence_device_safe(dev_fenced)) {exch_ok = false;}
     }
-    if(d_recv_slots) {gizmo_gpu_free_device_unfenced(d_recv_slots);}
-    if(d_send_slots) {gizmo_gpu_free_device_unfenced(d_send_slots);}
     return (exch_ok && gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0;
 }
 
