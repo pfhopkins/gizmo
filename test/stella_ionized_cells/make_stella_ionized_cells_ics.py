@@ -6,13 +6,18 @@ import numpy as np
 BOX, NG = 0.1, 40
 
 
-def make_stella_ionized_cells_ics(path, stars, seed=7):
-    """stars: list of dicts with id, M [Msun], Z, tform [code time], pos [kpc], vel [km/s]"""
+def make_stella_ionized_cells_ics(path, stars, seed=7, clump=None):
+    """stars: list of dicts with id, M [Msun], Z, tform [code time], pos [kpc], vel [km/s]; clump: (centre, width) [kpc] of a dense cube of 20^3 more cells"""
     rng = np.random.default_rng(seed)
     a = BOX / NG
     g1 = (np.arange(NG) + 0.5) * a
     gpos = np.stack(np.meshgrid(g1, g1, g1, indexing="ij"), -1).reshape(-1, 3)
     gpos += rng.uniform(-0.2, 0.2, gpos.shape) * a
+    if clump:
+        b = clump[1] / 20
+        g2 = (np.arange(20) - 9.5) * b
+        cpos = np.stack(np.meshgrid(g2, g2, g2, indexing="ij"), -1).reshape(-1, 3) + rng.uniform(-0.2, 0.2, (8000, 3)) * b + clump[0]
+        gpos = np.concatenate([gpos[np.abs(gpos - clump[0]).max(axis=1) > 0.5 * clump[1]], cpos])
     ngas, n = len(gpos), len(stars)
     with h5py.File(path, "w") as F:
         npart = np.array([ngas, 0, 0, 0, n, 0])

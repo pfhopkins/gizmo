@@ -10,6 +10,9 @@ DomainBuild_ActiveFraction 0.5 keeps the short steps (a fifth of the box active)
 - cells the moving star has left behind are unmarked;
 - time steps of marked and unmarked cells in the snapshot;
 - HIIheating.txt: a row for every step, three stars, recombinations / photon rate of each star, the marked cells of the snapshot.
+Second run, same binary: a 20 Msun star at 2500 km/s enters a cube of 2 pc with n_H ~ 3e4 (20^3 more cells of 1 Msun) while inactive, so its search
+starts from the thin gas, about 20 pc wide. One cell there uses up a direction: the nearest cell of each of the 12 directions is marked, nothing
+else, in two search passes (one to find the cells, one in the sphere around them).
 Tables: STELLA_TABLES_FILE, or the install of scripts/get_stella_tables.sh, which the test runs when none is found."""
 import os
 import re
@@ -21,7 +24,7 @@ import h5py
 import numpy as np
 import pytest
 
-from gizmo.test import build_and_run_test, default_omp_threads
+from gizmo.test import build_and_run_test, default_omp_threads, run_test
 
 TEST_NAME = "stella_ionized_cells"
 TEST_DIR = Path(__file__).resolve().parent
@@ -32,6 +35,9 @@ BOX, Z, T_END = 0.1, 0.01, 6.4e-5
 DT_LONG, DT_SHORT, DT_MAX = 8.0e-6, 1.0e-6, 1500 * YR / UT
 STARS = [dict(id=1001, M=25.0, pos=(0.025, 0.030, 0.030), vel=(400.0, 0, 0)), dict(id=1002, M=20.0, pos=(0.070, 0.075, 0.075), vel=(0, 0, 0)),
          dict(id=1003, M=20.0, pos=(0.072, 0.075, 0.075), vel=(0, 0, 0))]
+CLUMP = ((0.05, 0.05, 0.05), 0.002)              # centre and width of the dense cube; the star is at its centre at 1.2e-5, the snapshot follows
+RUNAWAY = [dict(id=1001, M=20.0, pos=(0.020, 0.050, 0.050), vel=(2500.0, 0, 0))]
+CLUMP_RUN = dict(clump=CLUMP, TimeMax=1.6e-5, TimeBetSnapshot=1.25e-5)
 
 
 class Table:
@@ -71,8 +77,8 @@ def tables_file():
     return prefix / "stellar_tables_unified.hdf5"
 
 
-def run_box(name, stars, **params):
-    """builds and runs test/name with these stars (age at t = 0 in yr: a0, default 1 Myr); a stopped run is returned, not raised"""
+def run_box(name, stars, clump=None, build=True, **params):
+    """builds (or not) and runs test/name with these stars (age at t = 0 in yr: a0, default 1 Myr); a stopped run is returned, not raised"""
     tab_file = tables_file().resolve()
     tab, d = Table(tab_file), TEST_DIR.parent / name
     stars = [dict(dict(a0=1.0e6, Z=Z), **s) for s in stars]
@@ -80,21 +86,27 @@ def run_box(name, stars, **params):
         s["tform"] = -s["a0"] * YR / UT
     sys.path.insert(0, str(TEST_DIR))
     from make_stella_ionized_cells_ics import make_stella_ionized_cells_ics
-    make_stella_ionized_cells_ics(str(d / f"{name}_ics.hdf5"), stars)
+    make_stella_ionized_cells_ics(str(d / f"{name}_ics.hdf5"), stars, clump=clump)
     cwd, err = os.getcwd(), None
     try:
-        build_and_run_test(name, 4, default_omp_threads(), param_overrides=dict(params, StellarTablesFile=str(tab_file)))
+        params["StellarTablesFile"] = str(tab_file)
+        if build:
+            build_and_run_test(name, 4, default_omp_threads(), param_overrides=params)
+        else:
+            os.chdir(d)
+            run_test(name, 4, default_omp_threads(), param_overrides=params, log_suffix="_clump")
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
     finally:
         os.chdir(cwd)
     r = dict(err=err, tab=tab, stars=stars, snaps=[], rows=np.zeros((0, 10)))
-    for f in sorted((d / "output").glob("snapshot_*.hdf5")):
+    out = d / params.get("OutputDir", "output")
+    for f in sorted(out.glob("snapshot_*.hdf5")):
         with h5py.File(f, "r") as F:
             g, order = F["PartType0"], np.argsort(F["PartType0/ParticleIDs"][:])
             r["snaps"].append(dict(t=float(F["Header"].attrs["Time"]), **{k: g[k][:].astype(float)[order] for k in
                                    ("Coordinates", "Masses", "Density", "Photoionized", "TimeStep") if k in g}))
-    log = d / "output" / "HIIheating.txt"
+    log = out / "HIIheating.txt"
     if log.exists():
         r["rows"] = np.array([[float(x) for x in ln.split()] for ln in log.read_text().splitlines() if ln and ln.lstrip()[0].isdigit()]).reshape(-1, 10)
     return r
@@ -167,6 +179,20 @@ def check_log(r, nstar):
     assert row[3] == on.sum() and abs(row[4] / (s["Masses"][on].sum() * 1.0e10) - 1) < 1e-5, f"LOG: {row[3]:.0f} cells, snapshot {on.sum()}"
 
 
+def check_clump(r):
+    assert r["err"] is None, f"RUN STOPPED: {r['err'][-3000:]}"
+    s = next(x for x in r["snaps"] if x["t"] > 1.0e-5)
+    row, ((pos, Q),) = last_solve(dict(r, snaps=[s]))
+    d = offsets(s, pos); rad = np.linalg.norm(d, axis=1); pix = direction(d)
+    first = np.array([c[np.argmin(rad[c])] for c in (np.flatnonzero(pix == k) for k in range(12))])
+    bill = ALPHA_B * X_H**2 / M_P**2 * (s["Density"] * s["Masses"])[first] * UM**2 / UL**3
+    assert np.linalg.norm(pos - CLUMP[0]) < 1.0e-4 and bill.min() > Q / 12, f"SET-UP: star at {pos}, a cell uses {bill.min() * 12 / Q:.2g} of a direction"
+    on = np.flatnonzero(s["Photoionized"] > 0.5)
+    print(f"RESULT clump: {len(on)} cells marked, {len(np.setxor1d(on, first))} not as expected, {row[9]:.0f} passes; a cell uses {bill.min() * 12 / Q:.0f} times the photons of a direction")
+    assert np.array_equal(on, np.sort(first)), f"CLUMP: {len(on)} cells marked, {len(np.setdiff1d(first, on))} of the 12 nearest are not"
+    assert row[9] == 2, f"CLUMP: {row[9]:.0f} search passes, expected 2"
+
+
 @pytest.fixture(scope="module")
 def run():
     return run_box(TEST_NAME, STARS)
@@ -218,3 +244,8 @@ def test_time_step(run):
 def test_log(run):
     finished(run)
     check_log(run, 3)
+
+
+def test_clump(run):
+    finished(run)   # its binary is used again
+    check_clump(run_box(TEST_NAME, RUNAWAY, build=False, OutputDir="output_clump", **CLUMP_RUN))
