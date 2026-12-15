@@ -92,6 +92,9 @@ void do_first_halfstep_kick(void)
             }
         }
         cbe_drift_kick_evaluate_gpu(P, cbe_active, k, cbe_dt);
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_indices(cbe_active, k);
+#endif
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
@@ -123,6 +126,9 @@ void do_second_halfstep_kick(void)
             }
         }
         cbe_drift_kick_evaluate_gpu(P, cbe_active, k, cbe_dt);
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_indices(cbe_active, k);
+#endif
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
@@ -228,6 +234,7 @@ void do_hermite_prediction(void)
             }
 #endif
             P[i].Pos = P[i].OldPos + (P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/3)) * (dt_grav/2)) * dt_grav;
+            host_walk_shadow_update_particle(i);
             P[i].Vel = P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/2)) * dt_grav;
 		}}} // for (int _apl : ActiveParticleList)
     mark_hermite_positions_written();
@@ -252,6 +259,7 @@ void do_hermite_correction(void) // corrector step
                     double dt_grav = get_gravkick_factor(tstart, tend, i, 0);
                     P[i].Vel = P[i].OldVel + (P[i].Hermite_OldAcc + P[i].GravAccel) * (dt_grav * 0.5) + (P[i].OldJerk - P[i].GravJerk) * (dt_grav * dt_grav / 12);
                     P[i].Pos = P[i].OldPos + (P[i].Vel + P[i].OldVel) * (dt_grav * 0.5) + (P[i].Hermite_OldAcc - P[i].GravAccel) * (dt_grav * dt_grav / 12);
+                    host_walk_shadow_update_particle(i);
 #ifdef PMGRID
                     //Add the long-range kick from the second half-step, if necessary (since we are overwriting the previous kick operations with the Hermite scheme)
                     if(All.PM_Ti_endstep == All.Ti_Current)	/* need to do long-range kick */
@@ -300,6 +308,9 @@ void apply_long_range_kick(integertime tstart, integertime tend)
             }
 #endif
             P[i].Vel += dvel;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+            host_walk_shadow_update_particle(i);
+#endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
             if(P[i].Type == 4) {
                 P[i].vel_of_nearest_special += dvel;
@@ -338,6 +349,9 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
     struct DriftKickTableView tables = drift_kick_table_view_host();
     struct EosTableView eos_tables = eos_tables_view();
     do_the_kick_impl(i, tstart, tend, tcurrent, mode, P, CellP, TimeBinActive, &tables, &eos_tables, regular_closing_kick);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    host_walk_shadow_update_particle(i);
+#endif
 }
 
 void set_predicted_quantities_for_extra_physics(int i)
@@ -351,4 +365,4 @@ void do_kick_for_extra_physics(int i, integertime tstart, integertime tend, doub
     do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, P, CellP);
 }
 
-void apply_special_boundary_conditions(int i, double mass_for_dp, int mode) { apply_special_boundary_conditions_P(i, mass_for_dp, mode, All.Ti_Current, P, CellP); }
+void apply_special_boundary_conditions(int i, double mass_for_dp, int mode) { apply_special_boundary_conditions_P(i, mass_for_dp, mode, All.Ti_Current, P, CellP); host_walk_shadow_update_particle(i); }

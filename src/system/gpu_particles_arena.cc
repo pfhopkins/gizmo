@@ -1297,6 +1297,8 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= gpu_pm_pool_trim_if_idle();
+        trimmed |= gx_device_receiver_trim_if_idle();
+        trimmed |= ghost_device_staging_trim_if_idle();
         trimmed |= device_cache_drain_any();
         if(trimmed)
         {
@@ -1398,6 +1400,8 @@ static int trim_device_pools_if_idle(void)
     trimmed |= transport_substep_geom_pool_trim_if_idle();
     trimmed |= gpu_let_install_ring_trim_if_idle();
     trimmed |= gpu_pm_pool_trim_if_idle();
+    trimmed |= gx_device_receiver_trim_if_idle();
+    trimmed |= ghost_device_staging_trim_if_idle();
     trimmed |= device_cache_drain_any();
     return trimmed;
 }
@@ -1497,6 +1501,8 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) transport_substep_geom_pool_trim_if_idle();
             (void) gpu_let_install_ring_trim_if_idle();
             (void) gpu_pm_pool_trim_if_idle();
+            (void) gx_device_receiver_trim_if_idle();
+            (void) ghost_device_staging_trim_if_idle();
             gizmo_gpu_device_cache_drain();
             p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         }
@@ -1519,6 +1525,8 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) transport_substep_geom_pool_trim_if_idle();
         (void) gpu_let_install_ring_trim_if_idle();
         (void) gpu_pm_pool_trim_if_idle();
+        (void) gx_device_receiver_trim_if_idle();
+        (void) ghost_device_staging_trim_if_idle();
         gizmo_gpu_device_cache_drain();
         p = device_alloc_plain(nbytes, label);
     }
@@ -2183,6 +2191,14 @@ extern "C" int gizmo_gpu_get_pci_bus_id(char *buf, int len)
     if(hipDeviceGetPCIBusId(buf, len, dev) != hipSuccess) { (void)hipGetLastError(); buf[0] = '\0'; return 0; }
     buf[len - 1] = '\0';
     return (buf[0] != '\0') ? 1 : 0;
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(!buf || len <= 1) {return 0;}
+    buf[0] = '\0';
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) {(void)cudaGetLastError(); return 0;}
+    if(cudaDeviceGetPCIBusId(buf, len, dev) != cudaSuccess) {(void)cudaGetLastError(); buf[0] = '\0'; return 0;}
+    buf[len - 1] = '\0';
+    return (buf[0] != '\0') ? 1 : 0;
 #else
     if(buf && len > 0) {buf[0] = '\0';}
     return 0;
@@ -2290,6 +2306,18 @@ extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int coun
 #else
     (void)start; (void)count; (void)include_cellp;
 #endif
+}
+
+extern "C" void gpu_particles_arena_prefetch_after_rearrange(int device_only_append)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    /* The device touched the swapped records and scanned for dead slots.
+       Let later consumers migrate individual pages after a device-only append. */
+    if(device_only_append && gizmo_particle_storage_is_device_resident()) {return;}
+#else
+    (void)device_only_append;
+#endif
+    gpu_particles_arena_prefetch_to_device();
 }
 
 extern "C" void gpu_particles_arena_prefetch_to_device(void)
