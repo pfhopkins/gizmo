@@ -48,6 +48,9 @@ static bool single_star_row(int i, int s, int kind, int remnant_type, double M_d
     return true;
 }
 
+/* not dead (a pending death included); i has a record */
+int single_star_is_alive(int i) {return SingleStars.event_bits[single_star_slot(P[i].StarIdx)] == 0;}
+
 /* time since birth [yr], without the floor of evaluate_stellar_age_Gyr */
 static inline double single_star_age_yr(int i) {return DMAX(evaluate_time_since_t_initial_in_Gyr(P[i].StellarAge), 0.) * 1.e9;}
 
