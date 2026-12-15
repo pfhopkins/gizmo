@@ -2084,7 +2084,13 @@ int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &g, void *density,
 {
     auto &p = pm_rocfft;
     const PmFftExec exec;
+#if defined(CRAY_MPICH_VERSION)
+    /* Cray MPICH 9.1.0 GTL GPU-IPC Alltoall triggers intermittent S291 HSA faults on device FFT slabs;
+     * pinned-host staging costs ~5 ms/PM-step (~0.05 s/run) while keeping full rocFFT speedup & global IPC. */
+    const bool direct = false;
+#else
     const bool direct = gizmo_mpi_gpu_direct_enabled() != 0;
+#endif
     times = {};
     const double start = ThisTask == 0 ? MPI_Wtime() : 0;
     double phase[pm_init_phase_count] = {};
