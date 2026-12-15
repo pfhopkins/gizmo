@@ -126,9 +126,10 @@
 #define HEALPIX_NPIX  12
 /* radial bins of the per-pixel cumulative recombination-cost histogram;
  * bin width = SearchRadius/PI_NBIN. Each direction keeps the front of the
- * smallest sphere that closed it, and spheres are refined until every closed
- * front lies beyond half of its sphere: bins of at most 3% of the front
- * radius (plus in-bin linear interpolation), in every direction. */
+ * smallest sphere that closed it, and spheres are refined until the farthest
+ * front lies beyond half of its sphere and every other closed one beyond a
+ * quarter: bins of at most 3% (farthest) and 6% of the front radius, plus
+ * in-bin linear interpolation. */
 #define PI_NBIN 64
 #define PI_MAX_SEARCHES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the cap, 50 of them give x7e4; each refinement takes the sphere of a direction to 0.65 or less */
 
@@ -741,7 +742,8 @@ void resolvedism_photoionize(void)
             double *front = &PIFrontRadius[i * HEALPIX_NPIX], *fmark = &PIFrontMark[i * HEALPIX_NPIX], *dsph = &pi_dsph[PISlot[i] * HEALPIX_NPIX];
             char *closed = &pi_closed[PISlot[i] * HEALPIX_NPIX];
             double cum_min = MAX_REAL_NUMBER, R_refine = 0;
-            int n_open = 0; /* pixels with >1% of their budget unspent, sphere below the cap */
+            int n_open = 0, far = 0; /* pixels with >1% of their budget unspent, sphere below the cap; pixel with the farthest mark */
+            auto holds = [&](int m) {return DMAX(1.3 * fmark[m], front[m] + dsph[m] / PI_NBIN);}; /* sphere with the marked cell and the whole crossing bin of pixel m, so it closes again */
             for(k = 0; k < HEALPIX_NPIX; k++) {
                 double cum = 0, f = -1, fm = -1; int b;
                 for(b = 0; b < PI_NBIN; b++) {
@@ -766,8 +768,10 @@ void resolvedism_photoionize(void)
                     if(!closed[k] && cum < cum_min) {cum_min = cum;}
                 }
                 if(!closed[k] && !(max_r > 0 && dsph[k] >= 0.999 * max_r)) {n_open++;}
-                if(closed[k] && fmark[k] < 0.5 * dsph[k]) {R_refine = DMAX(R_refine, DMAX(1.3 * fmark[k], front[k] + dsph[k] / PI_NBIN));} /* holds the marked cell and the whole crossing bin, so the pixel closes again */
+                if(closed[k] && fmark[k] < 0.25 * dsph[k]) {R_refine = DMAX(R_refine, holds(k));}
+                if(fmark[k] > fmark[far]) {far = k;}
             }
+            if(closed[far] && fmark[far] < 0.5 * dsph[far]) {R_refine = DMAX(R_refine, holds(far));}
             if(n_open > 0 && allow_iter) {
                 /* expand: volumetric extrapolation from the worst pixel, clipped [1.25, 2.5] */
                 double grow = 2.0;
