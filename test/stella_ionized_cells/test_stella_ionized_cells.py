@@ -1,6 +1,6 @@
 """stella_ionized_cells: the cells ionised by single stars (GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION) are marked, released and kept on short steps.
 
-A periodic 0.1 kpc box of 40^3 gas cells of 1 Msun (n_H ~ 2 cm^-3, hydro frozen, no gravity) holds a 25 Msun star that moves at 400 km/s and
+A periodic 0.1 kpc box of 40^3 gas cells of 1 Msun (n_H ~ 2 cm^-3, 100 K, no gravity) holds a 25 Msun star that moves at 400 km/s and
 two 20 Msun stars 2 pc apart, whose regions overlap almost fully. Unmarked cells and the stars step by 8e-6, marked cells by at most
 PhotoionMaxTimestep (1500 yr = 1.5e-6, so 1e-6): the stars are inactive on seven of eight steps, and still solve on every one. Checked:
 - marked mass of the moving star and of the pair: within 3 % of the Stromgren mass Q m_p^2 / (alpha_B X_H^2 rho) of their photon rates;

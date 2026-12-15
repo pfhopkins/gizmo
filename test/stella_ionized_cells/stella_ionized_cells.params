@@ -49,7 +49,7 @@ ErrTolForceAcc                     0.001
 ErrTolIntAccuracy                  0.01
 CourantFac                         0.2
 MaxRMSDisplacementFac              0.1
-InitGasTemp                        1.0e4
+InitGasTemp                        100
 MinGasTemp                         10
 CritPhysDensity                    1e10
 SfEffPerFreeFall                   1
