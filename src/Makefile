@@ -1639,7 +1639,7 @@ compile_time_info.cc: $(CONFIG) declarations/precompiler_logic.h Template_Config
 
 clean:
 	find . -name '*.o' -type f -delete
-	rm -f $(EXEC) *.oo *.c~ compile_time_info.cc GIZMO_config.h
+	rm -f $(EXEC) *.oo *.c~ compile_time_info.cc GIZMO_config.h gravity/ketju/ketju_install_used.txt
 ## NOTE: nuke ALL object files generically (not just $(OBJS)/$(GPU_OBJS)/$(FOBJS)
 ## for the active Config). The OBJS lists depend on the current Config.sh, so a
 ## Config-scoped clean leaves stale .o behind when switching between Configs
