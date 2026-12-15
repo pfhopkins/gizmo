@@ -1,6 +1,8 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
-/* KETJU: parameters and the start values of the per-particle fields */
+/* KETJU: parameters and the start values of the per-particle fields.
+   KetjuRegionRadius, KetjuUseStarStarSoftening and KetjuIntegrationTolerance follow the Ketju module of GADGET-4 (Copyright (C) 2022
+   Matias Mannerkoski and contributors, GPLv3). Changed: the names of the first and the last, defaults, range checks. */
 #include <stdio.h>
 #include <string.h>
 #include "../../declarations/allvars.h"
