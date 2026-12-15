@@ -73,10 +73,13 @@ void sink_accretion(void)
 #if defined(SINK_GRAVCAPTURE_NONGAS)
     {
         const long n_part = (long) NumPart;
+        if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+        {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
 #endif
-        for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* zero out accretion */ // This zero-out loop is effectively performed in density.c now, only on -gas- particles that are actually going to be looked at this timestep, to reduce overhead when only a few particles are active. But it still needs to be done for non-gas particles.
+            for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
+        }
     }
 #endif
 
@@ -113,10 +116,13 @@ void sink_accretion(void)
 #if defined(SINK_GRAVCAPTURE_NONGAS)
     {
         const long n_part = (long) NumPart;
+        if(!(gpu_domain_takes(NumPart) && gpu_domain_zero_swallow_id(NumPart)))
+        {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_part))
 #endif
-        for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;} /* re-zero accretion */
+            for(long i = 0; i < n_part; i++) {P[i].SwallowID = 0;}
+        }
     }
 #endif
 }
@@ -486,6 +492,7 @@ void set_sink_new_mass(int i, int n, double dt)
     if(dm_reservoir < -P[n].Sink_Mass_Reservoir) {dm_reservoir=-P[n].Sink_Mass_Reservoir; P[n].Sink_Mass_Reservoir=0;} else {P[n].Sink_Mass_Reservoir += dm_reservoir;}
     if(P[n].Sink_Mass_Reservoir<0) {P[n].Sink_Mass_Reservoir=0;}
     if(P[n].Mass<0) {P[n].Mass=0;} if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+    host_walk_shadow_update_particle(n);
     dMSINK_continuous_accretion += dm_reservoir;
 #else // #ifdef SINK_ALPHADISK_ACCRETION
 #if defined(SINK_WIND_SPAWN)
@@ -737,6 +744,7 @@ void sink_final_operations(void)
         if(All.SinkRadiativeEfficiency > 0 && All.SinkRadiativeEfficiency < 1 && P[n].ProtoStellarStage != 7) {radiation_loss = 0;} // negligible radiation loss term unless the object is actually a compact relic
 #endif
         P[n].dp -= P[n].Vel * radiation_loss; P[n].Mass -= radiation_loss; P[n].Sink_Mass -= radiation_loss; if(P[n].Type==0) {CellP[n].Mass = P[n].Mass;}
+        host_walk_shadow_update_particle(n);
 
 
 #if defined(SINGLE_STAR_TIMESTEPPING)

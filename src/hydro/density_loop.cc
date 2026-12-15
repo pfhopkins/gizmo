@@ -438,50 +438,6 @@ namespace {
 DensityHbmGasMirror *g_density_hbm_gas = nullptr;
 int                  g_density_hbm_gas_cap = 0;
 
-KOKKOS_INLINE_FUNCTION
-static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
-                                         const struct particle_data &p,
-                                         const struct gas_cell_data &c)
-{
-    gm.is_gas = (p.Type == 0) ? (unsigned char)1 : (unsigned char)0;
-    if(!gm.is_gas) {
-        gm.Mass = 0.0;
-        gm.delay_pos = 0;
-        gm.timebin_eff = TIMEBINS;
-#ifdef SINGLE_STAR_TIMESTEPPING
-        gm.part_size = 0.0;
-#endif
-        return;
-    }
-    gm.Pos[0] = (double)p.Pos[0];
-    gm.Pos[1] = (double)p.Pos[1];
-    gm.Pos[2] = (double)p.Pos[2];
-    gm.Mass   = (double)p.Mass;
-    gm.VelPred[0] = (double)c.VelPred[0];
-    gm.VelPred[1] = (double)c.VelPred[1];
-    gm.VelPred[2] = (double)c.VelPred[2];
-#ifdef GALSF_SUBGRID_WINDS
-    gm.delay_pos = (c.DelayTime > 0) ? (unsigned char)1 : (unsigned char)0;
-#else
-    gm.delay_pos = 0;
-#endif
-#ifdef SINK_PARTICLES
-    {
-        short int tb = p.TimeBin;
-        if(tb < 0) { tb = -tb - 1; }
-        const integertime dt_j = p.integertime_step();
-        if(dt_j > 0) {
-            while(tb > 1 && GET_INTEGERTIME_FROM_TIMEBIN(tb) > dt_j) { tb--; }
-        }
-        gm.timebin_eff = tb;
-    }
-#else
-    gm.timebin_eff = 0;
-#endif
-#ifdef SINGLE_STAR_TIMESTEPPING
-    gm.part_size = p.Get_Particle_Size();
-#endif
-}
 } /* anonymous namespace */
 #endif
 
@@ -545,7 +501,7 @@ void DensitySpec::mode_d_prepare(DeviceContext& ctx, int n_active_total)
     const struct gas_cell_data *c_src = ctx.CellP;
     Kokkos::parallel_for("density_hbm_gas_mirror_build", Kokkos::RangePolicy<>(0, ngas),
         KOKKOS_LAMBDA(int j) {
-            density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+            density_pack_gas_mirror_slot(dst[j], p_src[j], c_src, j);
         });
     Kokkos::fence();
     ctx.gas_mirror   = g_density_hbm_gas;
@@ -567,7 +523,7 @@ void DensitySpec::mode_d_on_drifted(const DeviceContext& ctx, const int *drifted
         KOKKOS_LAMBDA(int k) {
             const int j = drifted_idx[k];
             if(j >= 0 && j < ngas) {
-                density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
+                density_pack_gas_mirror_slot(dst[j], p_src[j], c_src, j);
             }
         });
     Kokkos::fence();
@@ -1912,6 +1868,8 @@ void density(void)
         }
     }
 
+    host_walk_shadow_update_indices(active_list_concat.data(), (int)active_list_concat.size());
+
     /* (3) Persistent Aux state: host per_active_final_* buffers are allocated lazily in
      *     DensitySpec::prepare_host_writeback() only when host writeback actually runs. On the
      *     Mode-D zero-round-trip device-finalize path they are never allocated or zero-filled. */
@@ -1961,6 +1919,7 @@ void density(void)
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
      * reaches before its next walk. Skip on finalize failure so unconditioned state is not published. */
     if (runner_completed && finalize_ok) {
+        host_walk_shadow_update_indices(active_list_concat.data(), (int)active_list_concat.size());
         gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
     }
 
