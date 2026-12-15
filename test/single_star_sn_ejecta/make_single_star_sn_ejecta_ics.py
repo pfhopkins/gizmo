@@ -1,12 +1,13 @@
 """Initial conditions of test/single_star_sn_ejecta: a lattice of 8^3 gas cells of 1 Msun at rest in a 20 pc box (units pc,
-Msun, km/s) and one single star at its centre, given its drawn mass, birth metallicity and formation time."""
+Msun, km/s) and one single star near its centre, given its drawn mass, birth metallicity, formation time and velocity."""
 import h5py
 import numpy as np
 
 N_SIDE, BOX = 8, 20.0
+STAR_POS = (10.9, 10.3, 9.5)   # off the centre, so that the cells lie at many distances
 
 
-def make_single_star_sn_ejecta_ics(path, m_drawn, z_birth, t_form):
+def make_single_star_sn_ejecta_ics(path, m_drawn, z_birth, t_form, vel):
     g = (np.arange(N_SIDE) + 0.5) * BOX / N_SIDE
     pos = np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
     n = len(pos)
@@ -24,8 +25,8 @@ def make_single_star_sn_ejecta_ics(path, m_drawn, z_birth, t_form):
         p["Masses"] = np.ones(n)
         p["InternalEnergy"] = np.ones(n)
         s = f.create_group("PartType4")
-        s["Coordinates"] = np.full((1, 3), 0.5 * BOX)
-        s["Velocities"] = np.zeros((1, 3))
+        s["Coordinates"] = np.array([STAR_POS])
+        s["Velocities"] = np.array([vel], dtype=float)
         s["ParticleIDs"] = np.array([1001], dtype=np.uint64)
         s["Masses"] = np.array([m_drawn])
         s["StellarFormationTime"] = np.array([t_form])
