@@ -5,6 +5,7 @@
    Calls the GPLv3 library ketju-integrator (Copyright (C) 2026 Ulrich Steinwandel), which derives from the KETJU integrator library
    (Copyright (C) 2019-2022 Antti Rantala, Matias Mannerkoski, and contributors, GPLv3). */
 #include <mpi.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -102,14 +103,16 @@ static int ketju_integrate_here(struct ketju_system *R, mstar::System &S, double
     q.team_rows_max_n = KETJU_TEAM_ROWS_MAX_N_HOST; q.team_rows_max_n_device = KETJU_TEAM_ROWS_MAX_N_DEVICE;
     q.enable_sdar = false; /* no slow-down of tight pairs: it changes their orbital phase */
 
-    S.time = ps->time;
+    S.time = ps->time; double mtot = 0, size = 0;
     for(int i = 0; i < n; i++)
     {
-        S.mass[i] = ps->mass[i];
-        for(int k = 0; k < 3; k++) {S.pos[3*i+k] = ps->pos[i][k]; S.vel[3*i+k] = ps->vel[i][k]; if(i < npn) {S.spin[3*i+k] = ps->spin[i][k];}}
+        S.mass[i] = ps->mass[i]; mtot += ps->mass[i];
+        for(int k = 0; k < 3; k++) {S.pos[3*i+k] = ps->pos[i][k]; S.vel[3*i+k] = ps->vel[i][k]; if(i < npn) {S.spin[3*i+k] = ps->spin[i][k];}
+            size += fabs(ps->pos[i][k]) + fabs(ps->vel[i][k]);}
     }
     const char *why = NULL;
-    if(R->collision_radius) {why = "collisions are not supported";}
+    if(!(mtot > 0) || !std::isfinite(mtot + size)) {why = "no mass, or a mass, position or velocity that is not finite";} /* MSTAR finds no root of its tree then */
+    else if(R->collision_radius) {why = "collisions are not supported";}
     else if(o->mst_algorithm != KETJU_MST_PRIM) {why = "the only mst_algorithm of this MSTAR is KETJU_MST_PRIM";}
     else try {if(!S.run(time_interval)) {why = "more steps than KetjuMaxStepCount";}}
     catch(const std::exception &e) {fprintf(stderr, "KETJU: MSTAR: %s\n", e.what()); why = "MSTAR reported an error";}
