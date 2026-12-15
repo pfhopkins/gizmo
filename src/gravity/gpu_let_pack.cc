@@ -706,8 +706,7 @@ extern "C" size_t gpu_let_pack_pinned_bytes(void) {return let_send_stage_cap;}
 extern "C" int gpu_let_pack_trim_if_idle(void)
 {
     if(let_send_lease || !let_send_stage) {return 0;}
-    /* Native HBM allocations are scoped to the pack call. The only retained
-     * slab is pinned, and staging is fenced before publishing a lease. */
+    /* Staging is fenced before publishing a lease. */
     gizmo_gpu_free_pinned_host(let_send_stage);
     let_send_stage = nullptr;
     let_send_stage_cap = 0;
@@ -745,12 +744,13 @@ extern "C" int gpu_let_pack_native_available(void)
 #if GIZMO_GPU_LET_NATIVE_ENABLED
 namespace {
 static_assert(sizeof(LETSubtreeHeader) == 16, "LET header wire ABI");
-constexpr size_t let_producer_hbm_cap = 1024ULL * 1024 * 1024;
-constexpr size_t let_wire_bytes_cap = 256ULL * 1024 * 1024;
+constexpr size_t let_producer_hbm_cap = 1280ULL * 1024 * 1024;
+constexpr size_t let_wire_bytes_cap = 384ULL * 1024 * 1024;
 constexpr int let_task_cap = 1 << 23;
 constexpr int let_level_cap = 1 << 21;
 constexpr int let_record_cap = 1 << 22;
 constexpr double let_producer_hbm_fraction = 0.40;
+using LetPinned = GIZMO_KOKKOS_PINNED_HOST_SPACE;
 using LetNativeRange = Kokkos::RangePolicy<LetExSpace, Kokkos::LaunchBounds<256, 4>>;
 
 struct LetNativeRunLayout {
@@ -893,11 +893,12 @@ struct LetNativeScratch {
     }
 };
 
-template<class T> static void let_native_upload(const LetExSpace &ex, T *to, const T *from, size_t n)
+template<class HostSpace = Kokkos::HostSpace, class T>
+static void let_native_upload(const LetExSpace &ex, T *to, const T *from, size_t n)
 {
     if(!n) {return;}
     Kokkos::deep_copy(ex, Kokkos::View<T *, LetDevSpace, LetUnmanaged>(to, n),
-        Kokkos::View<const T *, Kokkos::HostSpace, LetUnmanaged>(from, n));
+        Kokkos::View<const T *, HostSpace, LetUnmanaged>(from, n));
 }
 template<class T> static void let_native_read(const LetExSpace &ex, T *to, const T *from, size_t n)
 {
@@ -929,8 +930,37 @@ static bool let_native_check_error(const char *stage)
 
 static std::vector<GpuLetPeerStream> let_send_peers;
 static std::vector<uint64_t> let_send_open_tests;
-static std::vector<int> let_native_cover_int;
-static std::vector<double> let_native_cover_real;
+/* This pool serves H2D only and has its own cap outside the wire staging
+ * budget. Both growth attempts are checked against shared node RAM. */
+struct LetNativeHostCover {
+    double *real = nullptr;
+    int *integer = nullptr;
+    size_t capacity = 0;
+    bool borrowed = false;
+
+    void clear()
+    {
+        gizmo_gpu_free_pinned_host(real);
+        gizmo_gpu_free_pinned_host(integer);
+        real = nullptr;
+        integer = nullptr;
+        capacity = 0;
+    }
+    bool allocate(size_t n)
+    {
+        using Cover = GpuLetCoverLayout;
+        if(!gizmo_tree_speculative_grow_fits(n * Cover::BytesPerNode, 0)) {return false;}
+        real = static_cast<double *>(gizmo_gpu_alloc_pinned_host(n * Cover::RealFields * sizeof(double),
+                                                               "let_native_host_cover_real"));
+        if(!real) {return false;}
+        integer = static_cast<int *>(gizmo_gpu_alloc_pinned_host(n * Cover::IntFields * sizeof(int),
+                                                               "let_native_host_cover_int"));
+        if(!integer) {clear(); return false;}
+        capacity = n;
+        return true;
+    }
+};
+static LetNativeHostCover let_native_host_cover;
 }
 #endif
 
@@ -943,24 +973,55 @@ extern "C" size_t gpu_let_pack_native_device_bytes(void)
 #endif
 }
 
+extern "C" int gpu_let_pack_cover_acquire(size_t ncover, double **real, int **integer)
+{
+    *real = nullptr;
+    *integer = nullptr;
+    if(!ncover) {return 1;}
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    constexpr size_t max_nodes = GIZMO_LET_HOST_COVER_CAP / GpuLetCoverLayout::BytesPerNode;
+    auto &cover = let_native_host_cover;
+    if(cover.borrowed || ncover > max_nodes) {return 0;}
+    if(ncover > cover.capacity) {
+        cover.clear();
+        const size_t want = std::min(max_nodes, ncover + ncover / 4);
+        if(!cover.allocate(want) && (want == ncover || !cover.allocate(ncover))) {return 0;}
+    }
+    cover.borrowed = true;
+    *real = cover.real;
+    *integer = cover.integer;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" void gpu_let_pack_cover_release(void)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    let_native_host_cover.borrowed = false;
+#endif
+}
+
 extern "C" int gpu_let_pack_native_trim_if_idle(void)
 {
+    int trimmed = 0;
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     if(!let_native_active && let_native_device.resident) {
         let_native_device.clear();
-        return 1;
+        trimmed = 1;
+    }
+    if(!let_native_host_cover.borrowed && let_native_host_cover.capacity) {
+        let_native_host_cover.clear();
+        trimmed = 1;
     }
 #endif
-    return 0;
+    return trimmed;
 }
 
 extern "C" void gpu_let_pack_native_shutdown(void)
 {
     gpu_let_pack_native_trim_if_idle();
-#if GIZMO_GPU_LET_NATIVE_ENABLED
-    std::vector<int>().swap(let_native_cover_int);
-    std::vector<double>().swap(let_native_cover_real);
-#endif
 }
 
 extern "C" size_t gpu_let_install_pinned_bytes(void);
@@ -1032,57 +1093,17 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
             layout[r].root_end = roots;
         }
         if(!roots) {
-            out->prep_s = timediff(t_select, my_second());
-            out->select_s = out->prep_s;
+            out->h2d_s = timediff(t_select, my_second());
+            out->select_s = out->h2d_s;
             out->decline = GpuLetDeclineNone;
             out->peers = let_send_peers.data();
             out->open_tests = let_send_open_tests.data();
             return 1;
         }
 
-        /* The host-built cover has preorder indices. Each right child
-         * inherits its parent's escape and each left child skips to the right. */
-        using Cover = GpuLetCoverViews;
         const size_t ncover = input.ncover;
-        const size_t real_count = Cover::RealFields * ncover, int_count = Cover::IntFields * ncover;
-        auto &cover_real = let_native_cover_real;
-        auto &cover_int = let_native_cover_int;
-        if(cover_real.size() < real_count) {cover_real.resize(real_count);}
-        else if(cover_real.capacity() > (8ULL << 20) && real_count < cover_real.capacity() / 2) {
-            std::vector<double>(real_count).swap(cover_real);
-        }
-        if(cover_int.size() < int_count) {cover_int.resize(int_count);}
-        else if(cover_int.capacity() > (8ULL << 20) && int_count < cover_int.capacity() / 2) {
-            std::vector<int>(int_count).swap(cover_int);
-        }
-        auto *escape = ncover ? cover_int.data() + Cover::Escape * ncover : nullptr;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) num_threads(in->cover_workers)
-#endif
-        for(int p = 0; p < input.nranks; ++p) {
-            const auto &c = in->peers[p];
-            if(!c.spatial_count) {continue;}
-            escape[c.offset] = -1;
-            if(c.median_offset >= 0) {escape[c.offset + c.median_offset] = -1;}
-            const int n = c.spatial_count * (c.median_offset >= 0 ? 2 : 1);
-            for(int i = c.offset; i < c.offset + n; ++i) {
-                const auto &node = in->cover[i];
-                for(int d = 0; d < 3; ++d) {
-                    cover_real[(Cover::Center + d) * ncover + i] = node.cen[d];
-                    cover_real[(Cover::Half + d) * ncover + i] = node.half[d];
-                }
-                cover_real[Cover::MaxSoft * ncover + i] = node.max_soft;
-                cover_real[Cover::MinSoft * ncover + i] = node.min_soft;
-                cover_real[Cover::OldAcc * ncover + i] = node.aold_min;
-                cover_int[Cover::Left * ncover + i] = node.c0;
-                cover_int[Cover::Right * ncover + i] = node.c1;
-                cover_int[Cover::HasSink * ncover + i] = node.has_sink;
-                if(node.c0 >= 0) {
-                    escape[c.offset + node.c0] = node.c1;
-                    escape[c.offset + node.c1] = escape[i];
-                }
-            }
-        }
+        const size_t real_count = GpuLetCoverLayout::RealFields * ncover;
+        const size_t int_count = GpuLetCoverLayout::IntFields * ncover;
         auto *d_top = buffers.alloc<GpuLetTopLeaf>(input.ntop, "let_native_top");
         auto *d_runs = buffers.alloc<GpuLetRun>(input.nruns, "let_native_runs");
         auto *d_peers = buffers.alloc<GpuLetPeerCover>(input.nranks, "let_native_covers");
@@ -1110,15 +1131,16 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         input.top = d_top;
         input.runs = d_runs;
         input.peers = d_peers;
-        input.cover = nullptr;
+        input.cover_real = nullptr;
+        input.cover_int = nullptr;
         input.ranges = d_ranges;
         diag = {INT_MAX, INT_MAX, INT_MAX, 0, 0, 0};
         let_native_upload(ex, d_diag, &diag, 1);
         let_native_upload(ex, d_top, in->top, input.ntop);
         let_native_upload(ex, d_runs, in->runs, input.nruns);
         let_native_upload(ex, d_peers, in->peers, input.nranks);
-        let_native_upload(ex, d_cover_real, cover_real.data(), real_count);
-        let_native_upload(ex, d_cover_int, cover_int.data(), int_count);
+        let_native_upload<LetPinned>(ex, d_cover_real, in->cover_real, real_count);
+        let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
         let_native_upload(ex, d_ranges, in->ranges, nrange);
         let_native_upload(ex, d_layout, layout.data(), layout.size());
         Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_replay, replay.size()), 0);
@@ -1130,11 +1152,11 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
          * fit in the 32-bit reservation cursor before capacity checks. */
         constexpr uint32_t max_contributors = UINT32_MAX / gpu_let_child_visits;
         if(uint32_t(roots) > max_contributors) {return 0;}
-        GpuLetFrontierSelect select = {input, source, d_tasks, {d_cover_real, d_cover_int, input.ncover},
+        GpuLetFrontierSelect select = {input, source, d_tasks, {{}, d_cover_real, d_cover_int, input.ncover},
                                       d_replay, d_tests, d_diag, d_cursor, capacity};
         const int nruns = input.nruns;
         const double t_seed = my_second();
-        out->prep_s = timediff(t_select, t_seed);
+        out->h2d_s = timediff(t_select, t_seed);
         Kokkos::parallel_for("gpu_let_seed", LetNativeRange(ex, 0, roots), KOKKOS_LAMBDA(int i) {
             int lo = 0, hi = nruns;
             while(lo < hi) {
@@ -1367,7 +1389,7 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
             return 0;
         }
         const size_t stage_bytes = stream_bytes + header_bytes;
-        if(stream_bytes > let_wire_bytes_cap || stage_bytes > 272ULL * 1024 * 1024) {
+        if(stream_bytes > let_wire_bytes_cap || stage_bytes > 400ULL * 1024 * 1024) {
             out->decline = GpuLetDeclineHbmCap;
             return 0;
         }
@@ -1395,19 +1417,27 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         out->encode_s = timediff(t_encode, my_second());
 
         const double t_stage = my_second();
-        if(let_send_stage_cap > GIZMO_LET_TOTAL_PIN_CAP - receive_pinned) {gpu_let_pack_release();}
+        const size_t allowed_pin = GIZMO_LET_TOTAL_PIN_CAP - receive_pinned;
+        if(let_send_stage_cap > allowed_pin) {gpu_let_pack_release();}
         if(stage_bytes > let_send_stage_cap) {
             gpu_let_pack_release();
-            if(!gizmo_tree_speculative_grow_fits(stage_bytes, 0)) {out->decline = GpuLetDeclineAlloc; return 0;}
-            let_send_stage = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(stage_bytes, "let_native_send"));
-            if(!let_send_stage) {out->decline = GpuLetDeclineAlloc; return 0;}
-            let_send_stage_cap = stage_bytes;
+            const size_t want = std::min(allowed_pin, stage_bytes + stage_bytes / 4);
+            if(want > stage_bytes && gizmo_tree_speculative_grow_fits(want, 0)) {
+                let_send_stage = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(want, "let_native_send"));
+                if(let_send_stage) {let_send_stage_cap = want;}
+            }
+            if(!let_send_stage) {
+                if(gizmo_tree_speculative_grow_fits(stage_bytes, 0)) {
+                    let_send_stage = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(stage_bytes, "let_native_send"));
+                }
+                if(!let_send_stage) {out->decline = GpuLetDeclineAlloc; return 0;}
+                let_send_stage_cap = stage_bytes;
+            }
         }
         auto *h_headers = reinterpret_cast<LETSubtreeHeader *>(let_send_stage + stream_bytes);
-        using Pinned = GIZMO_KOKKOS_PINNED_HOST_SPACE;
-        Kokkos::deep_copy(ex, Kokkos::View<unsigned char *, Pinned, LetUnmanaged>(let_send_stage, stream_bytes),
+        Kokkos::deep_copy(ex, Kokkos::View<unsigned char *, LetPinned, LetUnmanaged>(let_send_stage, stream_bytes),
             Kokkos::View<const unsigned char *, LetDevSpace, LetUnmanaged>(d_stream, stream_bytes));
-        Kokkos::deep_copy(ex, Kokkos::View<LETSubtreeHeader *, Pinned, LetUnmanaged>(h_headers, headers),
+        Kokkos::deep_copy(ex, Kokkos::View<LETSubtreeHeader *, LetPinned, LetUnmanaged>(h_headers, headers),
             Kokkos::View<const LETSubtreeHeader *, LetDevSpace, LetUnmanaged>(d_packed_headers, headers));
         ex.fence(g_lbl_let_cover_fence);
         if(let_native_check_error("gpu_let_native_stage")) {return 0;}

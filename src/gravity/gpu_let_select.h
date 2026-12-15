@@ -167,9 +167,7 @@ KOKKOS_INLINE_FUNCTION uint32_t gpu_let_reserve(uint32_t *cursor, unsigned count
 
 /* Field-major device cover. The host retains the CPU builders' shared
  * layout and the two original BVH partitions. Child indices are peer-local. */
-struct GpuLetCoverViews {
-    enum {Center = 0, Half = 3, MaxSoft = 6, MinSoft, OldAcc, RealFields};
-    enum {Left = 0, Right, HasSink, Escape, IntFields};
+struct GpuLetCoverViews : GpuLetCoverLayout {
     const double *real;
     const int *integer;
     int stride;

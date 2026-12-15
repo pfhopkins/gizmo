@@ -29,8 +29,10 @@ struct LETOrphanRecord;
 struct LETSubtreeHeader;
 
 /* Shared by the pinned send slab, MPI receive slab and asynchronous install arenas. */
-inline constexpr size_t GIZMO_LET_TOTAL_PIN_CAP = 512ULL * 1024 * 1024;
+inline constexpr size_t GIZMO_LET_TOTAL_PIN_CAP = 1536ULL * 1024 * 1024;
 inline constexpr size_t GIZMO_LET_TOTAL_DEV_CAP = 2ULL * 1024 * 1024 * 1024;
+
+inline constexpr size_t GIZMO_LET_HOST_COVER_CAP = 512ULL * 1024 * 1024;
 
 /* Cover-tree BVH node (shared SSOT layout between host let_pack.cc and device
  * gpu_let_pack.cc).  Carries both box geometry (center/half-widths) and conservative
@@ -42,6 +44,13 @@ struct LETCoverNode {
     double aold_min;                /* min_OldAcc scaled by All.ErrTolForceAcc */
     double min_soft;                /* node-softening open: min over subtree */
     int    has_sink;                /* sink-direct: OR over subtree */
+};
+
+/* Field-major host/device cover layout. Child and escape links are peer-local. */
+struct GpuLetCoverLayout {
+    enum {Center = 0, Half = 3, MaxSoft = 6, MinSoft, OldAcc, RealFields};
+    enum {Left = 0, Right, HasSink, Escape, IntFields};
+    static constexpr size_t BytesPerNode = RealFields * sizeof(double) + IntFields * sizeof(int);
 };
 
 struct LETSourceBounds {
@@ -82,7 +91,8 @@ struct GpuLetPackInput {
     const GpuLetTopLeaf *top;
     const GpuLetRun *runs;
     const GpuLetPeerCover *peers;
-    const LETCoverNode *cover;
+    const double *cover_real;
+    const int *cover_int;
     const LETSourceRange *ranges;
     int ntop, nruns, nranks, ncover;
     int64_t ti_build, lifetime_dti;
@@ -90,7 +100,6 @@ struct GpuLetPackInput {
     double periodic_half[3], cover_half_limit;
     int first_step, bounds_enabled;
     int particle_slots, node_base, max_nodes, max_foreign, live_nodes, npart, ngas;
-    int cover_workers;
 };
 
 enum GpuLetDecline {
@@ -108,7 +117,7 @@ struct GpuLetPackOutput {
     int malformed, invalid, kicked;
     uint64_t malformed_count, invalid_count, kicked_count;
     double select_s, encode_s, stage_s;
-    double prep_s, seed_s, bfs_s, cert_s, order_s;
+    double h2d_s, seed_s, bfs_s, cert_s, order_s;
     GpuLetDecline decline;
     int levels, tasks, replayed, replay_hint, replay_lazy, replay_depth, replay_topology;
     uint64_t tests, cert_tests;
@@ -186,6 +195,10 @@ int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                   long long *unbucketable_first_id_out);
 
 int gpu_let_pack_native_available(void);
+/* Rank-local borrow of pinned H2D scratch. A nonempty successful borrow stays
+ * live through gpu_let_pack_native(), which fences uploads before returning. */
+int gpu_let_pack_cover_acquire(size_t ncover, double **real, int **integer);
+void gpu_let_pack_cover_release(void);
 size_t gpu_let_pack_native_device_bytes(void);
 int gpu_let_pack_native_trim_if_idle(void);
 void gpu_let_pack_native_shutdown(void);

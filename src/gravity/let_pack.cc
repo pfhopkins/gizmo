@@ -42,7 +42,6 @@
 #include <float.h>
 #include <limits.h>
 #include <new>
-#include <memory>
 #include <numeric>
 #include <atomic>
 #include <vector>
@@ -3659,8 +3658,8 @@ static int let_native_decline(GpuLetDecline reason)
 }
 
 #ifdef LET_GPU_VERIFY_BITWISE
-/* Replay each run from the same cover state, with peer-relative links and
- * the production CPU codec. The diagnostic build verifies all padding too. */
+/* Rebuild each cover independently of the pinned SoA scatter, then replay
+ * with the production CPU codec and compare headers, payloads and padding. */
 static bool let_verify_native_pack(const GpuLetPackInput &input, const GpuLetPackOutput &gpu,
                                    const int *own_topleaves)
 {
@@ -3768,7 +3767,12 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     std::vector<GpuLetRun> runs;
     std::vector<GpuLetPeerCover> peers;
     std::vector<int> peer_flags;
-    std::unique_ptr<LETCoverNode[]> cover;
+    using Cover = GpuLetCoverLayout;
+    struct CoverBorrow {
+        double *real = nullptr;
+        int *integer = nullptr;
+        ~CoverBorrow() {if(real) {gpu_let_pack_cover_release();}}
+    } cover;
     int ncover = 0;
     try
     {
@@ -3810,7 +3814,6 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
                 }
             }
         }
-        const size_t max_cover_bytes = 512ULL * 1024 * 1024;
         size_t cover_capacity = 0;
         for(int r = 0; r < NTask; r++)
         {
@@ -3829,7 +3832,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
             const size_t spatial_nodes = nleaf ? 2 * nleaf - 1 : 0;
             const bool median = source_root && nleaf > 1 && nleaf <= (1 << 20);
             const size_t peer_capacity = spatial_nodes * (median ? 2 : 1);
-            if(peer_capacity > max_cover_bytes / sizeof(LETCoverNode) - cover_capacity)
+            if(peer_capacity > GIZMO_LET_HOST_COVER_CAP / Cover::BytesPerNode - cover_capacity)
             {
                 return let_native_decline(GpuLetDeclineCoverCap);
             }
@@ -3846,10 +3849,10 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
             }
         }
         if(runs.empty() || runs.size() > INT_MAX) {return let_native_decline(GpuLetDeclineFrontier);}
-        if(cover_capacity) {
-            cover.reset(new (std::nothrow) LETCoverNode[cover_capacity]);
-            if(!cover) {return let_native_decline(GpuLetDeclineCoverOom);}
-        }
+        ncover = (int) cover_capacity;
+        if(!gpu_let_pack_cover_acquire(cover_capacity, &cover.real, &cover.integer))
+            {return let_native_decline(GpuLetDeclineCoverOom);}
+        int *escape = ncover ? cover.integer + size_t(Cover::Escape) * ncover : nullptr;
 
         /* Covers are the same CPU-built trees used by the reference packer. A
          * logically lazy run also starts with its original aggregate stub. */
@@ -3872,23 +3875,41 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
             peer.max_depth = pk->cover_max_depth;
             peer.median_offset = pk->cover_balanced_off > 0 ? pk->cover_balanced_off : -1;
             /* The CPU uses a median tree whenever this optional allocation succeeds. */
-            cover_oom |= pk->pack_oom || (source_root && nleaf > 1 && nleaf <= (1 << 20)
-                                         && peer.max_depth < 62 && peer.median_offset < 0);
+            const bool failed = pk->pack_oom || (source_root && nleaf > 1 && nleaf <= (1 << 20)
+                                                && peer.max_depth < 62 && peer.median_offset < 0);
             pk->pack_oom = 0;
+            if(failed) {cover_oom = 1; continue;}
+            if(!peer.spatial_count) {continue;}
+
+            /* Reserved peer offsets and the field stride stay fixed for this
+             * build. Links stay inside the built partition, even when space for
+             * a median tree was reserved but the spatial tree reached depth 62. */
+            escape[peer.offset] = -1;
+            if(peer.median_offset >= 0) {escape[peer.offset + peer.median_offset] = -1;}
             const int nodes = peer.spatial_count * (peer.median_offset >= 0 ? 2 : 1);
-            if(nodes > 0) {memcpy(cover.get() + peer.offset, pk->cover, (size_t) nodes * sizeof(LETCoverNode));}
+            for(int j = 0; j < nodes; ++j)
+            {
+                const auto &node = pk->cover[j];
+                const int i = peer.offset + j;
+                for(int d = 0; d < 3; ++d) {
+                    cover.real[size_t(Cover::Center + d) * ncover + i] = node.cen[d];
+                    cover.real[size_t(Cover::Half + d) * ncover + i] = node.half[d];
+                }
+                cover.real[size_t(Cover::MaxSoft) * ncover + i] = node.max_soft;
+                cover.real[size_t(Cover::MinSoft) * ncover + i] = node.min_soft;
+                cover.real[size_t(Cover::OldAcc) * ncover + i] = node.aold_min;
+                cover.integer[size_t(Cover::Left) * ncover + i] = node.c0;
+                cover.integer[size_t(Cover::Right) * ncover + i] = node.c1;
+                cover.integer[size_t(Cover::HasSink) * ncover + i] = node.has_sink;
+                /* Preorder visits parents before children. Left skips to
+                 * right, and right inherits the parent's continuation. */
+                if(node.c0 >= 0) {
+                    escape[peer.offset + node.c0] = node.c1;
+                    escape[peer.offset + node.c1] = escape[i];
+                }
+            }
         }
         if(cover_oom) {return let_native_decline(GpuLetDeclineCoverOom);}
-        for(int r = 0; r < NTask; r++)
-        {
-            if(r == ThisTask || !payloads[r].has_cover) {continue;}
-            auto &peer = peers[(size_t) r];
-            const int nodes = peer.spatial_count * (peer.median_offset >= 0 ? 2 : 1);
-            if(nodes > 0 && ncover != peer.offset)
-                {memmove(cover.get() + ncover, cover.get() + peer.offset, (size_t) nodes * sizeof(LETCoverNode));}
-            peer.offset = ncover;
-            ncover += nodes;
-        }
     }
     catch(const std::bad_alloc &)
     {
@@ -3897,7 +3918,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
 
     GpuLetPackInput input = {};
     input.top = top.data(); input.runs = runs.data(); input.peers = peers.data();
-    input.cover = cover.get(); input.ranges = source_root;
+    input.cover_real = cover.real; input.cover_int = cover.integer; input.ranges = source_root;
     input.ntop = n_own; input.nruns = (int) runs.size(); input.nranks = NTask; input.ncover = ncover;
     input.ti_build = All.Ti_Current; input.lifetime_dti = tree_lifetime_dti(); input.lifetime_drift = tree_lifetime_drift();
     input.rcut = g_let_open.rcut; input.rcut2 = g_let_open.rcut2;
@@ -3905,10 +3926,8 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     std::copy_n(g_let_open.periodic_half, 3, input.periodic_half);
     input.cover_half_limit = g_let_open.cover_half_limit;
     input.first_step = g_let_open.is_first_step; input.bounds_enabled = g_let_open.cover_bounds_enabled;
-    input.cover_workers = n_workers;
-
+    const double build_s = timediff(begin, my_second());
     force_exchange_pseudodata_progress();
-    const double metadata_s = timediff(begin, my_second());
     const int rc = gpu_let_pack_native(&input, output);
     force_exchange_pseudodata_progress();
 #ifdef LET_GPU_VERIFY_BITWISE
@@ -3925,16 +3944,16 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
 #endif
     if(ThisTask == 0)
     {
-        g_let_native_select_s += metadata_s + output->select_s;
+        g_let_native_select_s += build_s + output->select_s;
         g_let_native_encode_s += output->encode_s;
         g_let_native_stage_s += output->stage_s;
         if(rc == 1) {g_let_native_ok++;}
         if(rc == 0) {let_native_decline(output->decline);}
-        printf("..LET Wave61B-v2 rc=%d prep_ms=%.3f seed_ms=%.3f bfs_ms=%.3f cert_ms=%.3f order_ms=%.3f enc_ms=%.3f d2h_ms=%.3f "
+        printf("..LET Wave61B-v3 rc=%d build_ms=%.3f h2d_ms=%.3f seed_ms=%.3f bfs_ms=%.3f cert_ms=%.3f order_ms=%.3f enc_ms=%.3f d2h_ms=%.3f "
                "cover_bytes=%zu levels=%d tasks=%d tests=%llu cert_tests=%llu replay_peers=%d hint=%d lazy=%d depth=%d topology=%d\n",
-               rc, 1e3 * (metadata_s + output->prep_s), 1e3 * output->seed_s, 1e3 * output->bfs_s,
+               rc, 1e3 * build_s, 1e3 * output->h2d_s, 1e3 * output->seed_s, 1e3 * output->bfs_s,
                1e3 * output->cert_s, 1e3 * output->order_s, 1e3 * output->encode_s,
-               1e3 * output->stage_s, (size_t)ncover * sizeof(LETCoverNode), output->levels, output->tasks,
+               1e3 * output->stage_s, size_t(ncover) * Cover::BytesPerNode, output->levels, output->tasks,
                (unsigned long long) output->tests, (unsigned long long) output->cert_tests, output->replayed,
                output->replay_hint, output->replay_lazy, output->replay_depth, output->replay_topology);
     }
