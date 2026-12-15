@@ -475,6 +475,7 @@ struct global_data_all_processes
   double MaxSfrTimescale;
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
   double IMFSampleMinMass;           /*!< lower end of the sampled IMF [Msun] (0.08 = full IMF) */
+  double IMFSampleMaxMass;           /*!< upper end of the sampled IMF [Msun] (default 350) */
   int SingleStarsRNGRealisation;     /*!< folded into the keys of the IMF draws: another value gives another realisation */
 #ifdef GALSF_RESOLVEDISM_SF_CRITERION
   double FacSfThreshMJ;              /*!< SF only where the Jeans mass is below FacSfThreshMJ x DesNumNgb x cell mass */

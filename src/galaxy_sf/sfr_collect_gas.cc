@@ -50,7 +50,7 @@ struct ssc_birth_row {double time; unsigned long long id, child; int generation,
 
 static double ssc_mu(void) /* the mass quantum: a power of two, so that ulp(m) <= mu for every star and donor mass */
 {
-    double M_ref = DMAX(SINGLE_STAR_IMF_MASS_MAX / UNIT_MASS_IN_SOLAR, 2. * All.MaxMassForParticleSplit);
+    double M_ref = DMAX(All.IMFSampleMaxMass / UNIT_MASS_IN_SOLAR, 2. * All.MaxMassForParticleSplit);
     return ldexp(1.0, (int)ceil(log2(M_ref)) - 52);
 }
 
