@@ -4,7 +4,7 @@ ICFormat                           3
 SnapFormat                         3
 TimeBegin                          0.0
 TimeMax                            2.5e-4
-TimeBetSnapshot                    2.5e-4
+TimeBetSnapshot                    2.34375e-4
 TimeBetStatistics                  2.5e-4
 BoxSize                            20.0
 HubbleParam                        1.0

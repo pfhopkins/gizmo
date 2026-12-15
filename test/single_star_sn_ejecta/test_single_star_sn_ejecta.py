@@ -2,7 +2,8 @@
 
 One core-collapse star at a grid point of the stellar tables sits at the centre of a lattice of 8^3 gas cells of 1 Msun at
 rest. In the event run it dies half a step before the last step, so its supernova is the last step's; in the twin run it
-dies three steps after the end. The final snapshots differ by the supernova alone. Checked against the table file, read
+dies three steps after the end. The final snapshots differ by the supernova alone (TimeBetSnapshot is 15 steps: an output
+scheduled at TimeMax would be written before the last step's feedback and replace the one at the end of the run). Checked against the table file, read
 here with h5py (ejecta of element k = the supernova table's plus the lifetime wind total, as a fraction of their sum plus
 the remnant mass, times the star's mass at death; the rule of the table reader, src/galaxy_sf/stellar_evolution_tables.h):
 the gas gains the ejecta mass and their metal mass (C to Zn), the star keeps the remnant mass, the total mass is
