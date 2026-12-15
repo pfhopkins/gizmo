@@ -410,6 +410,10 @@ void begrun(void)
       All.TurbDynamicDiffMax = all.TurbDynamicDiffMax;
       All.TurbDynamicDiffSmoothing = all.TurbDynamicDiffSmoothing;
 #endif
+#ifdef KETJU_REGULARIZATION
+      All.KetjuIntegrationTolerance = all.KetjuIntegrationTolerance;
+      All.KetjuMaxStepCount = all.KetjuMaxStepCount;
+#endif
 #ifdef NUCLEAR_NETWORK
       All.NuclearBurningFloor_T = all.NuclearBurningFloor_T;
       All.NuclearBurningFloor_rho = all.NuclearBurningFloor_rho;

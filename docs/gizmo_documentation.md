@@ -4110,7 +4110,7 @@ Here Column (1) is scale factor ($a=1/(1+z)$). Column (2) is the Dark Energy equ
     KetjuIntegrationTolerance  1e-9     % relative tolerance of the MSTAR integration (default 1e-9)
     KetjuMaxStepCount          100000   % largest number of steps of one MSTAR integration, 0: no limit (default 100000)
 
-A region is the set of stars (and black holes) within `KetjuRegionRadius` of a centre, which MSTAR integrates together. The parameters are read and checked; as no particle is integrated with MSTAR (see [`KETJU_REGULARIZATION`](#config-gravity-numerics)), they do not change a run.
+A region is the set of stars (and black holes) within `KetjuRegionRadius` of a centre, which MSTAR integrates together. The parameters are read and checked; as no particle is integrated with MSTAR (see [`KETJU_REGULARIZATION`](#config-gravity-numerics)), they do not change a run. On a restart from restart files `KetjuIntegrationTolerance` and `KetjuMaxStepCount` are taken from the parameter file, like other accuracy settings; the others keep the values the run was started with.
 
 
 <a name="params-optional-impact"></a>

@@ -31,7 +31,6 @@ Softening_Type4_MaxPhysLimit       1e-3
 Softening_Type5_MaxPhysLimit       1e-3
 
 KetjuRegionRadius                  5e-6
-KetjuMinStarMass                   5e-12
 
 ErrTolIntAccuracy                  0.005
 ErrTolTheta                        0.5
