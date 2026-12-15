@@ -742,7 +742,7 @@ void resolvedism_photoionize(void)
                     else {f = R; n_uncrossed++; if(cum < cum_min) cum_min = cum;}
                     fm = f; /* no crossing bin: marking front == fractional front */
                 }
-                front[k] = f; fmark[k] = fm; if(f > front_max) front_max = f;
+                front[k] = f; fmark[k] = fm; if(fm > front_max) front_max = fm; /* the shrunk sphere must hold the marked cells */
             }
             if(n_uncrossed > 0 && allow_iter && !(max_r > 0 && R >= 0.999 * max_r)) {
                 /* expand: volumetric extrapolation from the worst pixel, clipped [1.25, 2.5] */
