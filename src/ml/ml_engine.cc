@@ -2401,14 +2401,17 @@ bool ml_engine_release_frozen_samples_raw(int op_id, int slot_id, const void *tr
     if(gslot < 0) {return false;}
     MlGenericSlotState &st = g_gen_slots[gslot];
     st.frozen_meta.held_by_train = 0;
-    const ExecSpace *texec = train_exec_space ? static_cast<const ExecSpace *>(train_exec_space) : g_train_space;
-    if(texec != nullptr) {
+    if(train_exec_space != nullptr) {
+        const ExecSpace *texec = static_cast<const ExecSpace *>(train_exec_space);
         if(!st.frozen_rel_ev_created) {st.frozen_rel_ev_created = (st.frozen_rel_ev.create() == 0);}
         if(!st.frozen_rel_ev_created || st.frozen_rel_ev.record(*texec) != 0) {
             st.frozen_rel_sticky = true;
             return false;
         }
         st.frozen_rel_ev_recorded = true;
+    } else {
+        /* Host-synchronized release (caller already fenced): avoid enqueuing a spurious ROCm HIP AQL barrier packet */
+        st.frozen_rel_ev_recorded = false;
     }
     return true;
 }
