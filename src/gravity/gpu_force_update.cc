@@ -1531,6 +1531,12 @@ struct PmRocfftPool {
 };
 
 static PmRocfftPool pm_rocfft;
+/* MPI-direct FFT transpose slabs live outside HIP's hipMallocAsync pool and are
+ * never freed mid-run so Cray GTL intra-node IPC VA mappings never go stale. */
+static char *pm_rocfft_mpi_buf_a = nullptr;
+static char *pm_rocfft_mpi_buf_b = nullptr;
+static size_t pm_rocfft_mpi_buf_a_cap = 0;
+static size_t pm_rocfft_mpi_buf_b_cap = 0;
 static bool pm_rocfft_initialized = false;
 enum class PmRocfftCacheMode { unchecked, local, memory };
 static PmRocfftCacheMode pm_rocfft_cache_mode = PmRocfftCacheMode::unchecked;
@@ -1545,14 +1551,14 @@ static int pm_rocfft_release_pool()
 {
     auto &p = pm_rocfft;
     if(p.grid == 0) {return 0;}
-    // Every successful convolution and upload has completed its stream before returning.
+    Kokkos::fence("pm_rocfft_release_pool");
     for(auto event : p.stage_start) {if(event) {(void) hipEventDestroy(event);}}
     for(auto event : p.stage_end) {if(event) {(void) hipEventDestroy(event);}}
     if(p.info) {rocfft_execution_info_destroy(p.info);}
     for(auto plan : p.plans) {if(plan) {rocfft_plan_destroy(plan);}}
     gizmo_gpu_free_device_unfenced(p.work);
-    gizmo_gpu_free_device_unfenced(p.buf_a);
-    gizmo_gpu_free_device_unfenced(p.buf_b);
+    /* buf_a and buf_b alias pm_rocfft_mpi_buf_{a,b} (GTL-safe MPI-direct slabs)
+     * and stay allocated until pm_rocfft_shutdown() so peer IPC caches remain valid. */
     gizmo_gpu_free_device_unfenced(p.y_owners);
     for(void *spectrum : p.green) {gizmo_gpu_free_device_unfenced(spectrum);}
     if(p.send_pin) {gizmo_gpu_free_pinned_host(p.send_pin);}
@@ -1564,6 +1570,8 @@ static int pm_rocfft_release_pool()
 static void pm_rocfft_shutdown()
 {
     pm_rocfft_release_pool();
+    if(pm_rocfft_mpi_buf_a) {gizmo_gpu_free_mpi_direct(pm_rocfft_mpi_buf_a); pm_rocfft_mpi_buf_a = nullptr; pm_rocfft_mpi_buf_a_cap = 0;}
+    if(pm_rocfft_mpi_buf_b) {gizmo_gpu_free_mpi_direct(pm_rocfft_mpi_buf_b); pm_rocfft_mpi_buf_b = nullptr; pm_rocfft_mpi_buf_b_cap = 0;}
     if(pm_rocfft_initialized) {
         rocfft_cleanup();
         pm_rocfft_initialized = false;
@@ -1717,10 +1725,15 @@ static bool pm_rocfft_setup_pool(const GpuPmFftGeometry &g, size_t real_bytes, i
         }
     }
     // Supply valid MPI pointers even on ranks with no local x or y planes.
+    // Allocate via gizmo_gpu_grow_mpi_direct() outside HIP's hipMallocAsync pool
+    // so Cray GTL GPU-IPC VA caches stay valid across pool trims and PM steps.
     const size_t bytes = std::max(2, std::max(p.x_elements, p.y_elements)) * real_bytes;
-    p.buf_a = gizmo_gpu_alloc_device(bytes, "pm_rocfft_a");
-    p.buf_b = gizmo_gpu_alloc_device(bytes, "pm_rocfft_b");
-    if(!p.buf_a || !p.buf_b) {return false;}
+    if(!gizmo_gpu_grow_mpi_direct(pm_rocfft_mpi_buf_a, pm_rocfft_mpi_buf_a_cap, bytes, "pm_rocfft_a") ||
+       !gizmo_gpu_grow_mpi_direct(pm_rocfft_mpi_buf_b, pm_rocfft_mpi_buf_b_cap, bytes, "pm_rocfft_b")) {
+        return false;
+    }
+    p.buf_a = pm_rocfft_mpi_buf_a;
+    p.buf_b = pm_rocfft_mpi_buf_b;
     if(!direct) {
         p.send_pin = gizmo_gpu_alloc_pinned_host(bytes, "pm_rocfft_send");
         p.recv_pin = gizmo_gpu_alloc_pinned_host(bytes, "pm_rocfft_recv");
