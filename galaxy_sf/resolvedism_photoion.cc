@@ -635,27 +635,6 @@ void resolvedism_photoionize(void)
     int iter = 0, nstopped = 0, nstopped_tot = 0; std::vector<char> pi_searches(NumPart, 0); /* growth and refinement also take passes: the limit counts per star */
     int incomplete_total = 0;
     do {
-        /* --- sweep A: cost histograms for all unfinished ionizing stars --- */
-        int nwalk_local = 0;
-        for(i = 0; i < NumPart; i++)  /* ALL sources every call (2026-07-31 fix; bodies gate on PISlot/Type) */ {
-            PIDoWalk[i] = 0;
-            if(PISlot[i] >= 0 && pi_final[i] == 0) {
-                PIDoWalk[i] = 1; nwalk_local++;
-                memset(&PIBinCost[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN], 0, HEALPIX_NPIX * PI_NBIN * sizeof(double));
-                memset(&PIBinRmin[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN], 0, HEALPIX_NPIX * PI_NBIN * sizeof(double));
-            }
-        }
-        int nwalk_total = 0;
-        MPI_Allreduce(&nwalk_local, &nwalk_total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        PIWalkMode = 0;
-        if(nwalk_total > 0)
-        {
-            #include "../system/code_block_xchange_perform_ops_malloc.h"
-            #include "../system/code_block_xchange_perform_ops.h"
-            #include "../system/code_block_xchange_perform_ops_demalloc.h"
-            pi_return_partials();
-        }
-
         /* --- v4 serialization gather: (ID, pos, R) of every still-unfinalized
          * ionizing star, for the deterministic finalize-order gate below --- */
         int npi_unfin_local = 0;
@@ -689,12 +668,11 @@ void resolvedism_photoionize(void)
             myfree(sdat); myfree(sid);
         }
 
-        /* --- analysis: solve the discrete Stromgren condition per pixel --- */
-        int incomplete_local = 0, newfinal_local = 0;
+        /* --- sweep A: cost histograms of the unfinished stars that need not wait --- */
+        int nwalk_local = 0, incomplete_local = 0, newfinal_local = 0;
         for(i = 0; i < NumPart; i++)  /* ALL sources every call (2026-07-31 fix; bodies gate on PISlot/Type) */ {
+            PIDoWalk[i] = 0;
             if(PISlot[i] < 0 || pi_final[i]) continue;
-            double S_ly = compute_single_star_S_ly(i);
-            if(S_ly <= 0) {pi_final[i] = 1; newfinal_local++; continue;}
             /* v4 finalize-order gate: defer this star if any still-unfinalized
              * star with a SMALLER ID has an overlapping search sphere — that
              * star finalizes and claims its cells first; we re-sweep next
@@ -711,8 +689,31 @@ void resolvedism_photoionize(void)
                     double rsum = PISearchRadius[i] + pi_gdat[4*m+3];
                     if(gdx*gdx + gdy*gdy + gdz*gdz < rsum * rsum) {gated = 1; break;}
                 }
-                if(gated) {incomplete_local++; continue;}
+                if(gated) {incomplete_local++; continue;} /* waits: no sweep */
             }
+            PIDoWalk[i] = 1; nwalk_local++;
+            memset(&PIBinCost[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN], 0, HEALPIX_NPIX * PI_NBIN * sizeof(double));
+            memset(&PIBinRmin[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN], 0, HEALPIX_NPIX * PI_NBIN * sizeof(double));
+        }
+        /* v4: release the serialization-gather arrays (LIFO) */
+        myfree(pi_gdat); myfree(pi_gid);
+        myfree(pi_gdsp4); myfree(pi_gcnt4); myfree(pi_gdsp); myfree(pi_gcnt);
+        int nwalk_total = 0;
+        MPI_Allreduce(&nwalk_local, &nwalk_total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        PIWalkMode = 0;
+        if(nwalk_total > 0)
+        {
+            #include "../system/code_block_xchange_perform_ops_malloc.h"
+            #include "../system/code_block_xchange_perform_ops.h"
+            #include "../system/code_block_xchange_perform_ops_demalloc.h"
+            pi_return_partials();
+        }
+
+        /* --- analysis: solve the discrete Stromgren condition per pixel --- */
+        for(i = 0; i < NumPart; i++)  /* ALL sources every call (2026-07-31 fix; bodies gate on PISlot/Type) */ {
+            if(!PIDoWalk[i]) continue;
+            double S_ly = compute_single_star_S_ly(i);
+            if(S_ly <= 0) {pi_final[i] = 1; newfinal_local++; continue;}
             int allow_iter = (++pi_searches[i] < PI_MAX_SEARCHES);
             double S_pix = S_ly / HEALPIX_NPIX;
             double *bins = &PIBinCost[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN];
@@ -771,10 +772,6 @@ void resolvedism_photoionize(void)
                 PIFrontMark[i * HEALPIX_NPIX + k] = fmark[k];
             }
         }
-
-        /* v4: release the serialization-gather arrays (LIFO) */
-        myfree(pi_gdat); myfree(pi_gid);
-        myfree(pi_gdsp4); myfree(pi_gcnt4); myfree(pi_gdsp); myfree(pi_gcnt);
 
         /* --- sweep B: mark cells inside newly-finalized fronts --- */
         for(i = 0; i < NumPart; i++)  /* ALL sources every call (2026-07-31 fix; bodies gate on PISlot/Type) */ {
