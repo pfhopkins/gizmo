@@ -109,7 +109,9 @@ static int ketju_integrate_here(struct ketju_system *R, mstar::System &S, double
         for(int k = 0; k < 3; k++) {S.pos[3*i+k] = ps->pos[i][k]; S.vel[3*i+k] = ps->vel[i][k]; if(i < npn) {S.spin[3*i+k] = ps->spin[i][k];}}
     }
     const char *why = NULL;
-    try {if(R->collision_radius) {why = "collisions are not supported";} else if(!S.run(time_interval)) {why = "more steps than KetjuMaxStepCount";}}
+    if(R->collision_radius) {why = "collisions are not supported";}
+    else if(o->mst_algorithm != KETJU_MST_PRIM) {why = "the only mst_algorithm of this MSTAR is KETJU_MST_PRIM";}
+    else try {if(!S.run(time_interval)) {why = "more steps than KetjuMaxStepCount";}}
     catch(const std::exception &e) {fprintf(stderr, "KETJU: MSTAR: %s\n", e.what()); why = "MSTAR reported an error";}
     if(!why && S.num_particles != n) {why = "black holes merged, which is not handled";}
     if(why) {fprintf(stderr, "KETJU: integration of %d bodies failed on task %d: %s\n", n, ThisTask, why); fflush(stderr); endrun(7812); return 7812;}
@@ -122,7 +124,9 @@ static int ketju_integrate_here(struct ketju_system *R, mstar::System &S, double
     }
     R->perf->successful_steps += (int)S.perf.successful_steps; /* the counters add up over the calls */
     R->perf->failed_steps += (int)S.perf.failed_steps;
+    R->perf->kink_landings += (int)S.perf.kink_landings;
     R->perf->total_work += S.perf.total_work;
+    R->perf->time_mst += S.perf.t_mst;
     R->perf->time_total += S.perf.t_total;
     R->perf->relative_energy_error = S.perf.relative_energy_error;
     return 0;
