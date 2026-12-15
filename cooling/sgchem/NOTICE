@@ -1,11 +1,9 @@
 Third-party code and data in cooling/sgchem
 
-SGChem Fortran (cooling/sgchem/*.F, *.h, except where noted)
-  Written by Simon Glover (ITA Heidelberg), with contributions credited in the file headers.
-  GNU GPL, as distributed in Arepo (the version is not stated there).
-
-SGChem C++ implementation (cooling/sgchem/cxx, sgchem.cc and hooks)
-  Ulrich Steinwandel (uli@mpa-garching.mpg.de), 2026. GPL, as the Fortran code it is based on.
+SGChem networks (cooling/sgchem)
+  Ulrich Steinwandel (uli@mpa-garching.mpg.de), 2026. GPL. A rewrite in C++ of the SGChem Fortran networks by Simon Glover
+  (ITA Heidelberg) and the authors credited there (G. Suttner, M. D. Smith, G. Pavlovski). The Fortran is not part of this
+  repository.
 
 Network 18 (cooling/sgchem/cxx/chem_cool_net18.cc, chem_net18*.h)
   Built on RTZ, released under the MIT licence:

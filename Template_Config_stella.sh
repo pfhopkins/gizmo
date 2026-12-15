@@ -78,7 +78,6 @@ NEED_HEALPIX                             % HEALPix support
 COOLING                                  % cooling master switch  [auto by SGCHEM]
 COOLING_OPERATOR_SPLIT                   % operator-split cooling
 SGCHEM                                 % non-equilibrium chemistry (C++/CVODE backend by default)  [excl CHIMES]
-#SGCHEM_FORTRAN                          % legacy Fortran DVODE backend (SGCHEM alone = C++/CVODE)
 CHEMISTRYNETWORK=5                       % 5 = default reduced network (cloud/tallbox/wlm); 17 = full network with He+/CO (zoom)
 #SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS % H- photodetachment from the stellar band fields in the upstream bins RT_FREQ_BIN_OPTICAL_NIR (0.4133-3.444 eV), RT_FREQ_BIN_NUV less FUV_6_8EV (3.444-6 eV), FUV_6_8EV + PHOTOELECTRIC (6-13.6 eV) (Shapiro & Kang 1987 cross-section, 3e4 K in-band shape) instead of 4.2e-7 G0; ISRF floor/UVB part keeps 4.2e-7 G0; CMB terms unchanged  [req C++ backend, G0_VARIABLE with RT_NUV + RT_OPTICAL_NIR (or RADPRESSURE)] [excl TREE_RAY, RADTRANSFER] [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #SGCHEM_PRIMORDIAL_HELIUM                % He/H = 0.079 by number (Y = 0.24) in the chemistry and X_H = 0.76 for the gas (as net 1); cosmological zooms. Default nets 5/17: He/H 0.1, X_H 0.7065  [excl ABHE in Config] [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]

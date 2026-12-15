@@ -31,7 +31,6 @@ GALSF_RESOLVEDISM_SF_CRITERION      % Stella star-formation criterion: Jeans mas
 ## -- Cooling & chemistry --
 COOLING
 SGCHEM
-SGCHEM_FORTRAN                % legacy Fortran backend (SGCHEM alone = C++/CVODE)
 CHEMISTRYNETWORK=3
 CO_SHIELDING
 WSS_CIE_COOL

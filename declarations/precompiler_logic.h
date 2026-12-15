@@ -6,10 +6,10 @@
 #error "CHEMCOOL was renamed to SGCHEM"
 #endif
 #ifdef CHEMCOOL_CXX
-#error "CHEMCOOL_CXX was removed: SGCHEM uses the C++ backend by default (SGCHEM_FORTRAN selects the legacy Fortran backend)"
+#error "CHEMCOOL_CXX was removed: SGCHEM uses the C++ backend"
 #endif
 #ifdef SGCHEM_CXX
-#error "C++ is now the default; drop SGCHEM_CXX (use SGCHEM_FORTRAN for the legacy backend)"
+#error "C++ is now the default; drop SGCHEM_CXX"
 #endif
 #ifdef CHEMCOOL_DGR_INDEPENDENT_OF_METALLICITY
 #error "CHEMCOOL_DGR_INDEPENDENT_OF_METALLICITY was renamed to SGCHEM_DGR_INDEPENDENT_OF_METALLICITY"

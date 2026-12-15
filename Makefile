@@ -1079,25 +1079,19 @@ OBJS    += cooling/chimes/chimes.o cooling/chimes/chimes_cooling.o cooling/chime
 INCL    += cooling/chimes/chimes_interpol.h cooling/chimes/chimes_proto.h cooling/chimes/chimes_vars.h
 endif
 
-# sgchem non-equilibrium chemistry: C++ backend by default (no .F files); SGCHEM_FORTRAN selects the legacy Fortran backend
+# sgchem non-equilibrium chemistry: C++ backend
 ifneq (,$(findstring SGCHEM_CXX,$(CONFIGVARS)))
-$(error C++ is now the default; drop SGCHEM_CXX (use SGCHEM_FORTRAN for the legacy backend))
+$(error C++ is now the default; drop SGCHEM_CXX)
 endif
 ifeq (SGCHEM,$(findstring SGCHEM,$(CONFIGVARS)))
 OBJS    += cooling/sgchem/sgchem.o cooling/sgchem/chem_interface.o
 INCL    += cooling/sgchem/chem_interface.h
-ifeq (SGCHEM_FORTRAN,$(findstring SGCHEM_FORTRAN,$(CONFIGVARS)))
-FOBJS   += cooling/sgchem/coolinmo.o cooling/sgchem/cheminmo.o cooling/sgchem/spline.o cooling/sgchem/cool_func.o cooling/sgchem/photoinit_ism.o \
-           cooling/sgchem/dvode.o cooling/sgchem/evolve_abundances.o cooling/sgchem/rate_eq_simple.o cooling/sgchem/rate_eq_ulli.o \
-           cooling/sgchem/rate_eq_mol.o cooling/sgchem/rate_eq_nl99.o cooling/sgchem/rate_eq_gong17.o \
-           cooling/sgchem/jac.o cooling/sgchem/cool_util.o \
-           cooling/sgchem/const_rates.o cooling/sgchem/validate_rates.o cooling/sgchem/calc_photo.o cooling/sgchem/calc_temp.o \
-           cooling/sgchem/compute_gamma.o cooling/sgchem/wss_z_collis.o
+ifneq (,$(findstring SGCHEM_FORTRAN,$(CONFIGVARS)))
+$(error SGCHEM_FORTRAN: the Fortran network is not part of this repository; SGCHEM alone builds the C++ backend)
 endif
 
 # C++/CVODE chemistry backend (cooling/sgchem/cxx/): the SGCHEM default.
 # Init, tables and solve are C++; no .F object and no Fortran runtime is linked.
-# With SGCHEM_FORTRAN the Fortran DVODE path above is built instead.
 #
 # SUNDIALS: point SUNDIALS_DIR at a local static build (CVODE >= 6.x).  Build it
 # once with:
