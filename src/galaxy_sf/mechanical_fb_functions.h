@@ -146,9 +146,6 @@ struct MechFBOut
 {
     MyFloat M_coupled;
     MyFloat Area_weighted_sum[AREA_WEIGHTED_SUM_ELEMENTS];
-#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
-    MyDouble p_to_gas[3]; /* sum of the kicks given to the gas (physical, code units) */
-#endif
 };
 
 /* Per-source per-mode precomputed state. Built in the lambda once per star-mode. */
@@ -539,8 +536,8 @@ static void mechanical_fb_pair_kernel(
     pnorm *= m.pnorm_sum;
     for(int k = 0; k < 3; k++) pvec[k] *= m.pnorm_sum;
 #ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
-    if((double)local.Area_weighted_sum[10] < 1.0e-6) { /* all gas along one ray: no balance exists; radial, and the star recoils */
-        pnorm = wk_local_norm; for(int k = 0; k < 3; k++) {pvec[k] = -wk_local_norm * dp[k] / r;}
+    if((double)local.Area_weighted_sum[10] < 1.0e-6) { /* all gas along one ray, no balance exists: plain shares and no kick; the cell's closure below makes the energy heat */
+        pnorm = wk_local_norm; for(int k = 0; k < 3; k++) {pvec[k] = 0;}
     }
 #endif
 #ifdef GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
@@ -620,9 +617,6 @@ static void mechanical_fb_pair_kernel(
         if(mom_prefactor > 0) {
 #endif
             for(int k = 0; k < 3; k++) {
-#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
-                myout.p_to_gas[k] += m.momentum_to_couple_term_units * pvec[k];
-#endif
                 double d_vel = mom_prefactor * pvec[k] + massratio_ejecta * ((double)local.Vel[k] - Vel_j[k]);
                 KE_initial += Vel_j_0[k] * Vel_j_0[k];
                 Vel_j[k] += d_vel;
