@@ -237,13 +237,10 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
 /* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
 size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 
-#if !defined(GENERAL_RELATIVITY) && \
-    !defined(HYDRO_SPH) && \
+#if !defined(HYDRO_SPH) && \
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
     !defined(TURB_DIFF_DYNAMIC) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
-    !defined(MHD_NON_IDEAL_EVOLVED_FLUX) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
     !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
@@ -285,6 +282,9 @@ struct corridor_import_payload {
     decltype(gas_cell_data::ConditionNumber) ConditionNumber;
     decltype(gas_cell_data::MaxSignalVel) MaxSignalVel;
     decltype(gas_cell_data::Gradients) Gradients;
+#ifdef GENERAL_RELATIVITY
+    decltype(gas_cell_data::gr) gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     decltype(gas_cell_data::FaceClosureError) FaceClosureError;
 #endif
@@ -343,6 +343,14 @@ struct corridor_import_payload {
 #ifdef DIVBCLEANING_DEDNER
     decltype(gas_cell_data::PhiPred) PhiPred;
 #endif
+#endif
+#ifdef MHD_NON_IDEAL
+    decltype(gas_cell_data::Eta_MHD_OhmicResistivity_Coeff) Eta_MHD_OhmicResistivity_Coeff;
+    decltype(gas_cell_data::Eta_MHD_HallEffect_Coeff) Eta_MHD_HallEffect_Coeff;
+    decltype(gas_cell_data::Eta_MHD_AmbiPolarDiffusion_Coeff) Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    decltype(gas_cell_data::NonIdealMHDFluxPred) NonIdealMHDFluxPred;
 #endif
 #ifdef TURB_DIFFUSION
     decltype(gas_cell_data::TD_DiffCoeff) TD_DiffCoeff;
@@ -446,6 +454,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.ConditionNumber = c.ConditionNumber;
     dst.MaxSignalVel    = c.MaxSignalVel;
     memcpy(&dst.Gradients, &c.Gradients, sizeof(dst.Gradients));
+#ifdef GENERAL_RELATIVITY
+    dst.gr = c.gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     dst.FaceClosureError = c.FaceClosureError;
 #endif
@@ -505,6 +516,14 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
 #ifdef DIVBCLEANING_DEDNER
     dst.PhiPred = c.PhiPred;
 #endif
+#endif
+#ifdef MHD_NON_IDEAL
+    dst.Eta_MHD_OhmicResistivity_Coeff = c.Eta_MHD_OhmicResistivity_Coeff;
+    dst.Eta_MHD_HallEffect_Coeff = c.Eta_MHD_HallEffect_Coeff;
+    dst.Eta_MHD_AmbiPolarDiffusion_Coeff = c.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    dst.NonIdealMHDFluxPred = c.NonIdealMHDFluxPred;
 #endif
 #ifdef TURB_DIFFUSION
     dst.TD_DiffCoeff = c.TD_DiffCoeff;
@@ -608,6 +627,9 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
     c.ConditionNumber = src.ConditionNumber;
     c.MaxSignalVel    = src.MaxSignalVel;
     memcpy(&c.Gradients, &src.Gradients, sizeof(c.Gradients));
+#ifdef GENERAL_RELATIVITY
+    c.gr = src.gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     c.FaceClosureError = src.FaceClosureError;
 #endif
@@ -667,6 +689,14 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #ifdef DIVBCLEANING_DEDNER
     c.PhiPred = src.PhiPred;
 #endif
+#endif
+#ifdef MHD_NON_IDEAL
+    c.Eta_MHD_OhmicResistivity_Coeff = src.Eta_MHD_OhmicResistivity_Coeff;
+    c.Eta_MHD_HallEffect_Coeff = src.Eta_MHD_HallEffect_Coeff;
+    c.Eta_MHD_AmbiPolarDiffusion_Coeff = src.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    c.NonIdealMHDFluxPred = src.NonIdealMHDFluxPred;
 #endif
 #ifdef TURB_DIFFUSION
     c.TD_DiffCoeff = src.TD_DiffCoeff;

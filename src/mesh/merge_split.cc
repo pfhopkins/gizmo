@@ -776,16 +776,36 @@ void merge_and_split_particles(void)
     }
 
     // actual merge-splitting loop loop. No tree-walk is allowed below here
+    std::vector<int> shadow_touched;
+    int shadow_count = 0;
+    host_walk_shadow_ptr(&shadow_count);
+    auto note_shadow_change = [&](int index) {
+        if(shadow_count == 0) {return;}
+        if(shadow_touched.size() + 1 >= (size_t)(shadow_count / 4)) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+            return;
+        }
+        try {shadow_touched.push_back(index);}
+        catch(const std::bad_alloc &) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+        }
+    };
     int failed_splits = 0; /* record failed splits to output warning message */
     for (size_t aa_apply = 0; aa_apply < ms_flagged.size(); aa_apply++) {
         i = ms_flagged[aa_apply];
         if (Ptmp[i].flag == 1) { // merge this particle
-            int did_merge = merge_particles_ij(i, Ptmp[i].target_index, Ptmp[i].target_share);
+            const int j_merge = Ptmp[i].target_index;
+            int did_merge = merge_particles_ij(i, j_merge, Ptmp[i].target_share);
+            /* Even a rejected merge can normalize a nonpositive mass to zero. */
+            note_shadow_change(i);
+            note_shadow_change(j_merge);
             if(did_merge == 1) {n_particles_merged++;}
         }
         if (Ptmp[i].flag == 2) {
             int did_split = split_particle_i(i, n_particles_split, ms_split_nearest_distance[aa_apply]);
-            if(did_split == 1) {n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
+            if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
     if(failed_splits) {printf ("On Task=%d with NumPart=%d we tried and failed to split %d elements, after running out of space (REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart=%d, REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas=%d ).\n We did split %d total (%d gas) elements. Try using more nodes, or raising PartAllocFac, or changing the split conditions to avoid this.\n", ThisTask, NumPart, failed_splits, (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart), (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas), n_particles_split, n_particles_gas_split); fflush(stdout);}
@@ -795,8 +815,12 @@ void merge_and_split_particles(void)
      because we only do splits in the beginning of a domain decomposition step, where this will be called as soon as
      the particle re-order is completed. but it is still useful to keep here in case this changes (and to note what needs
      to be done for any more complicated splitting operations */
-    do_box_wrapping();
+    do_box_wrapping(false);
 #endif
+    if(shadow_count > 0) {
+        host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
+                                                NumPart + n_particles_split);
+    }
     myfree(Ptmp);
     
     {
@@ -2167,7 +2191,7 @@ void remove_particle_from_treewalk(int i){
     'deletion', the standard procedure should be to set the deleted particle mass to zero, and then let this routine
     (when it is called in standard sequence) do its job and 'clean up' the particle
  */
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail)
 {
     /* Under MAINTAIN_TREE_IN_REARRANGE every slot move repairs the standing tree's walk links, and finding the links into
        one slot means walking the whole tree -- so a call that moves many particles costs that many full-tree walks. When
@@ -2207,6 +2231,17 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
 
     const int orig_numpart = NumPart;
+#ifdef CHIMES
+    (void)gas_appended_at_tail;
+#else
+    gas_appended_at_tail = gas_appended_at_tail && Gas_split > 0;
+#ifdef GALSF
+    gas_appended_at_tail = gas_appended_at_tail && Stars_converted == 0;
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+    gas_appended_at_tail = gas_appended_at_tail && Grains_promoted == 0;
+#endif
+#endif
     int do_loop_check = 0;
     if(Gas_split>0)
     {
@@ -2244,6 +2279,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
     int post_launch_gpu_err = 0;
+    bool append_ordered_on_device = false;
     if(do_loop_check)
     {
         int gpu_loop_handled = 0;
@@ -2279,6 +2315,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 const int n_pairs = (n_gas_bad < n_ng_gas) ? n_gas_bad : n_ng_gas;
                 const int rc_swap = (n_pairs > 0) ? gpu_domain_swap_records(gas_bad.data(), ng_gas.data(), n_pairs, 1) : 1;
                 if(rc_swap > 0) {
+                    append_ordered_on_device = gas_appended_at_tail && n_pairs > 0;
                     const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
                     for(int q = 0; q < n_pairs; q++) {
                         const int a = gas_bad[q], b = ng_gas[q];
@@ -2797,7 +2834,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
      * point independently, so a collective here would be both wrong and a
      * deadlock risk. The consumer decides what to rebuild; nothing is freed from
      * here. */
-    if(identity_changed) {ghost_exchange_supply_identity_changed("rearrange_particle_sequence"); gpu_sidx_notify_owned_changed(); gpu_leaf_mirror_note_slots_moved(); mg_note_gas_slots_changed();}
+    if(identity_changed) {host_walk_shadow_invalidate(); ghost_exchange_supply_identity_changed("rearrange_particle_sequence"); gpu_sidx_notify_owned_changed(); gpu_leaf_mirror_note_slots_moved(); mg_note_gas_slots_changed();}
 
     MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */
@@ -2817,7 +2854,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(flag || identity_changed) {nlr_mode_b_sym_step_cache_invalidate();}
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
     wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);
-    if((flag || identity_changed) && !tree_rebuilt_before_next_walk) {gpu_particles_arena_prefetch_to_device();}
+    if((flag || identity_changed) && !tree_rebuilt_before_next_walk) {
+        const bool device_only_append = append_ordered_on_device && gpu_scanned_dead && count_elim == 0;
+        gpu_particles_arena_prefetch_after_rearrange(device_only_append);
+    }
 }
 
 

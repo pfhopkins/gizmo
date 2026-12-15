@@ -514,9 +514,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * ========================================================================== */
 #if !defined(CHIMES_TURB_DIFF_IONS) \
     && !defined(GALSF_ISMDUSTCHEM_MODEL) \
-    && !defined(MHD_NON_IDEAL_EVOLVED_FLUX) \
-    && !defined(CBE_INTEGRATOR_ON_GAS_MESH) \
-    && !defined(GENERAL_RELATIVITY)
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
 #define HYDRO_FORCE_GPU_ACTIVE_SUPPORTED 1
 #else
 #define HYDRO_FORCE_GPU_ACTIVE_SUPPORTED 0
@@ -617,6 +615,9 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 
         kc[i].HydroAccel       += out.Acc;
         kc[i].DtInternalEnergy += out.DtInternalEnergy;
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtVolume         += out.DtVolume;
+#endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction += out.DtInternalEnergy_FromConduction;
 #endif
@@ -752,6 +753,9 @@ int hydro_force_preloop_gpu(void)
     Kokkos::parallel_for("hf_preloop_gpu", Kokkos::RangePolicy<>(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
         const int i = d_act[idx];
         if(kp[i].Type != 0) { return; }
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+        nonideal_mhd_predict_for_hydro_force(i, kp, kc);
+#endif
         kc[i].MaxSignalVel = MIN_REAL_NUMBER;
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
         kc[i].ShockMachNumber = 0;
@@ -760,6 +764,11 @@ int hydro_force_preloop_gpu(void)
         kc[i].MaxKineticEnergyNgb = MIN_REAL_NUMBER;
 #endif
         kc[i].DtInternalEnergy = 0;
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtMomentum = {};
+        kc[i].DtEnergy = 0;
+        kc[i].DtVolume = 0;
+#endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction = 0;
 #endif
@@ -865,8 +874,14 @@ int hydro_force_final_gpu(void)
 
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         {
+#ifdef GENERAL_RELATIVITY
+            kc[i].MaxSignalVel *= kc[i].gr.alpha;
+#endif
             double v2_p = kc[i].MaxSignalVel * kc[i].MaxSignalVel + (kc[i].VelPred - kc[i].ParticleVel).norm_sq();
             kc[i].MaxSignalVel = sqrt(v2_p);
+#ifdef GENERAL_RELATIVITY
+            kc[i].MaxSignalVel /= kc[i].gr.alpha;
+#endif
         }
 #endif
 
@@ -915,6 +930,10 @@ int hydro_force_final_gpu(void)
 #endif
 #endif /* MAGNETIC */
 
+#ifdef GENERAL_RELATIVITY
+        kc[i].DtMomentum = kc[i].HydroAccel;
+        kc[i].DtEnergy = kc[i].DtInternalEnergy;
+#else
         {
             Vec3<double> vel_phys = kc[i].VelPred / All.cf_atime;
             kc[i].DtInternalEnergy -= dot(vel_phys, kc[i].HydroAccel);
@@ -936,6 +955,7 @@ int hydro_force_final_gpu(void)
         kc[i].DtInternalEnergy /= kp[i].Mass;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction /= kp[i].Mass;
+#endif
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].GravWorkTerm /= kp[i].Mass;
@@ -1079,33 +1099,7 @@ int hydro_force_final_gpu(void)
         }
 #endif
 #if defined(MAGNETIC)
-        {
-            double vA_eff = Get_Gas_ion_Alfven_speed_i(i, kp, kc), vol_i = kc[i].Density * All.cf_a3inv / kp[i].Mass;
-            Vec3<double> bhat = kc[i].BPred;
-            double Bmag = bhat.norm_sq();
-            if(Bmag > 0) { Bmag = sqrt(Bmag); bhat /= Bmag; }
-            if(Bmag > 0) {
-                for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-                    const int target_for_cr_betagamma = -1;
-                    double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i, k, kc);
-                    double e0_cr = kc[i].CosmicRayEnergyPred[k] * vol_i, p0_cr = (GAMMA_COSMICRAY(k) - 1.) * e0_cr;
-                    double vA_k = DMIN(DMAX(vA_eff, 0.), CRFLUID_REDUCED_C_CODE(k)) * return_CRbin_nuplusminus_asymmetry(i, k, kc);
-                    double beta_fac = return_CRbin_beta_factor(target_for_cr_betagamma, k, kc);
-                    Vec3<double> gradpcr = kc[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv / All.cf_atime);
-                    double grad_P_dot_B = dot(bhat, gradpcr), F_dot_B = dot(bhat, kc[i].CosmicRayFluxPred[k]) * vol_i;
-                    if(F_dot_B < 0) { vA_k *= -1; }
-                    double gamma_0 = return_CRbin_gamma_factor(target_for_cr_betagamma, k, kc), gamma_fac = gamma_0 / (gamma_0 - 1.);
-                    if(beta_fac < 0.1) { gamma_fac = 2. / (beta_fac * beta_fac) - 0.5 - 0.125 * beta_fac * beta_fac; }
-                    double scattering_term = 0;
-                    if(kc[i].CosmicRayDiffusionCoeff[k] > 0) {
-                        scattering_term = (gamma_fac * (F_dot_B / cosmicrayfluid_rsol_corrfac(k)) - three_chi * vA_k * (gamma_fac * e0_cr + p0_cr)) * (beta_fac * beta_fac) / (3. * kc[i].CosmicRayDiffusionCoeff[k]);
-                    }
-                    Vec3<double> fcorr = bhat * (grad_P_dot_B + scattering_term) / (kc[i].Density * All.cf_a3inv);
-                    fcorr += (1. - three_chi) * (gradpcr - bhat * grad_P_dot_B) / (kc[i].Density * All.cf_a3inv);
-                    kc[i].HydroAccel += fcorr;
-                }
-            }
-        }
+        kc[i].HydroAccel += CR_gas_pressure_force_correction(i, kp, kc);
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         if((kc[i].DtCREgyNewInjectionFromShocks <= 0) || (kc[i].DtInternalEnergy <= 0) || (kp[i].Mass <= 0)) { kc[i].DtCREgyNewInjectionFromShocks = 0; }
@@ -1133,6 +1127,11 @@ int hydro_force_final_gpu(void)
 
 #ifdef BOX_BND_PARTICLES
         if(kp[i].ID == 0) {
+#ifdef GENERAL_RELATIVITY
+            kc[i].DtMomentum = {};
+            kc[i].DtEnergy = 0;
+            kc[i].DtVolume = 0;
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             kc[i].DtMass = 0;
             kc[i].dMass = 0;
@@ -1386,6 +1385,9 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
 #define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
 struct pre_hydro_force_ghost_payload {
     decltype(CellP[0].Gradients) Gradients;
+#ifdef GENERAL_RELATIVITY
+    decltype(CellP[0].gr) gr;
+#endif
     MyFloat MaxSignalVel;
     int     wakeup;
 #ifdef EOS_ELASTIC
@@ -1480,6 +1482,9 @@ static void pre_hydro_force_pack_one(const struct particle_data *P_d, const stru
         p = {};
     } else {
         p.Gradients    = C_d[index].Gradients;
+#ifdef GENERAL_RELATIVITY
+        p.gr           = C_d[index].gr;
+#endif
         p.MaxSignalVel = C_d[index].MaxSignalVel;
         p.wakeup       = P_d[index].wakeup;
 #ifdef EOS_ELASTIC
@@ -1573,6 +1578,9 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
 {
     if(index < 0 || index >= max_gas || P_d[index].Type != 0) { return; }
     C_d[index].Gradients    = p.Gradients;
+#ifdef GENERAL_RELATIVITY
+    C_d[index].gr           = p.gr;
+#endif
     C_d[index].MaxSignalVel = p.MaxSignalVel;
     P_d[index].wakeup       = p.wakeup;
 #ifdef EOS_ELASTIC
