@@ -94,7 +94,7 @@ static int pi_analyse(pi_src& s, const PiHistOut& h, int allow_iter, double max_
             else if((double)(S - cum) <= PI_TOLERANCE * (double)S) {f = R;}
             else {f = R; s.st[k] = 2; n_uncrossed++; if((double)cum < cum_min) {cum_min = (double)cum;}}
         }
-        s.front[k] = f; s.mark[k] = DMAX(f, rm); if(f > front_max) {front_max = f;}
+        s.front[k] = f; s.mark[k] = DMAX(f, rm); if(s.mark[k] > front_max) {front_max = s.mark[k];} /* the refined sphere must hold the marked cells */
     }
     if(n_uncrossed > 0 && allow_iter && !(max_r > 0 && R >= 0.999 * max_r)) { /* grow from the worst pixel, [1.25, 2.5] */
         double grow = 2.0;
