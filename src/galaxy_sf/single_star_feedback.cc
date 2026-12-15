@@ -198,7 +198,7 @@ void single_star_feedback_finish(void)
         const int gone = (ev.remnant_type == REM_PISN);
         const double x[6] = {removed, gone ? 0 : M_now, (removed > 0) ? ev.E : 0., z, M_now - ev.M_rem, (double)SingleStars.no_deposit_count[s]};
         if(!single_star_row(i, s, SINGLE_STAR_EVENT_SN_DONE, ev.remnant_type, ev.M_death, x)) {continue;} /* no row: the state stays, the run stops */
-        if(gone) {P[i].Mass = 0;} /* pair instability: nothing is left */
+        if(gone) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} /* pair instability: nothing is left */
         SingleStars.event_bits[s] = SINGLE_STAR_EVENT_SN_DONE; SingleStars.M_at_SN_trigger[s] = 0; SingleStars.no_deposit_count[s] = 0;
         P[i].SNe_ThisTimeStep = 0;
     }

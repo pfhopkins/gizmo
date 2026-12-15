@@ -106,7 +106,7 @@ static ssc_scratch *ssc_now = nullptr; /* the collection running, for the Specs'
 static void ssc_take_from_donor(int j, long long G, double mu)
 {
     const double m_old = (double)P[j].Mass, dm = (double)G * mu, m_new = m_old - dm; /* exact */
-    P[j].Mass = m_new; CellP[j].Mass = m_new;
+    P[j].Mass = m_new; CellP[j].Mass = m_new; host_walk_shadow_update_particle(j);
     CellP[j].Density *= m_new / m_old;
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
     CellP[j].Density_ExplicitInt *= m_new / m_old;
@@ -350,9 +350,10 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
             const double c = 2. * single_star_random_number(t.i, BIRTH_OFFSET_RNG_SALT, (uint64_t)All.Ti_Current, 2 * (uint64_t)t.sibling) - 1., s = sqrt(DMAX(0., 1. - c * c));
             const double phi = 2. * M_PI * single_star_random_number(t.i, BIRTH_OFFSET_RNG_SALT, (uint64_t)All.Ti_Current, 2 * (uint64_t)t.sibling + 1), d[3] = {s * cos(phi), s * sin(phi), c};
             for(int k = 0; k < 3; k++) {P[t.i].Pos[k] += h * d[k];}
+            host_walk_shadow_update_particle(t.i); /* mass and position */
             kept.push_back(t.i); M_collected_here += M;
         } else {
-            P[t.i].Mass = 0; /* removed with the next rearrangement */
+            P[t.i].Mass = 0; host_walk_shadow_update_particle(t.i); /* removed with the next rearrangement */
             single_star_record_free(P[t.i].StarIdx); P[t.i].StarIdx = 0;
         }
         if(!any_bad[0]) {
