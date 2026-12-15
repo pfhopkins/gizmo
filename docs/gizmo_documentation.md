@@ -2009,7 +2009,7 @@ Note there are many sub-flags not explicitly listed in the template Config file,
 
 **GALSF\_RESOLVEDISM\_WINDS**: Stellar winds of single stars with a drawn mass of 8 Msun or more. Requires GALSF\_RESOLVEDISM, GALSF\_RESOLVEDISM\_STELLAR\_TABLES and GALSF\_FB\_MECHANICAL, and switches on GALSF\_RESOLVEDISM\_TABLES\_PHASE\_MATCHED\_LOOKUP. In development (developer: Ulrich Steinwandel, GitHub Ulli1991).
 
-+ *Mass*: on each of its own timesteps a star returns the wind it owes: the table's cumulative wind mass at its age since the pre-main sequence (the tables start at 100 yr) less what it has returned, its birth mass less its mass. So the total returned follows the table whatever was skipped in between (deliveries below 1e-10 Msun wait), and a star that finds no gas keeps owing. The star's timestep is not limited for its wind: a long step delivers its wind at once, at the end of the step.
++ *Mass*: on each of its own timesteps a star returns the wind it owes: the table's cumulative wind mass at its age since the pre-main sequence (the tables start at 100 yr) less what it has returned, its birth mass less its mass. So the total returned follows the table whatever was skipped in between (deliveries below 1e-10 Msun wait), and a star that finds no gas keeps owing. A step delivers its wind at once, at its end; `MaxStellarTimestep` limits it (default 50 kyr).
 
 + *Momentum and energy*: the wind leaves at the table's wind speed v at that age (at least 10 km/s), through the mass-return pass of the mechanical feedback loop: each cell takes its share of the mass dM, of the momentum dM v (balanced over the directions as for an AGB death, none if all gas lies along one ray) and, as heat, the part of 1/2 dM v^2 it does not gain as kinetic energy.
 
