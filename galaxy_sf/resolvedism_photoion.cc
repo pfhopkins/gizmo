@@ -129,8 +129,9 @@
  * smallest sphere that closed it, and spheres are refined until the farthest
  * front lies beyond half of its sphere and every other closed one beyond a
  * quarter: bins of at most 3% (farthest) and 6% of the front radius, plus
- * in-bin linear interpolation. */
+ * in-bin linear interpolation. A front in the innermost cell needs no bins. */
 #define PI_NBIN 64
+#define PI_NHIST (HEALPIX_NPIX * (PI_NBIN + 1)) /* the bins of all pixels, then the innermost cell of every pixel */
 #define PI_MAX_SEARCHES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the cap, 50 of them give x7e4; each refinement takes the sphere of a direction to 0.65 or less */
 
 /* case B recombination coefficient at T=10^4 K [cm^3/s] */
@@ -196,7 +197,7 @@ static double compute_stromgren_radius_cgs(double S_ly, double nH_cgs)
  * PISlot         : star index -> compact histogram slot (-1 = not ionizing).
  * PIDoWalk       : per-star participation flag for the current tree sweep.
  * PIBinCost      : per-slot per-pixel radial recombination-cost histogram
- *                  [nslots * HEALPIX_NPIX * PI_NBIN], MPI-summed via
+ *                  [nslots * PI_NHIST, the last HEALPIX_NPIX hold the innermost cells], MPI-summed via
  *                  pi_return_partials (order-independent).
  * PIBinRmin      : per-slot per-pixel per-bin minimum cell radius [code units]
  *                  (0 = empty bin), min-combined via pi_return_partials; locates the
@@ -304,11 +305,18 @@ struct OUTPUT_STRUCT_NAME
 
 void out2particle_resolvedismPI(struct OUTPUT_STRUCT_NAME *out, int i, int mode, int loop_iteration) {}
 
+/* the innermost cell of a pixel: its cost and radius (order-independent) */
+static inline void pi_innermost(double *cost, double *rmin, double c, double r)
+{
+    if(r > 0 && (*rmin <= 0 || r < *rmin || (r == *rmin && c > *cost))) {*cost = c; *rmin = r;}
+}
+
 /* add one histogram bin to a slot: cost summed, minimum radius min-combined (order-independent) */
 static inline void pi_add_bin(int slot, int k, double cost, double rmin)
 {
-    PIBinCost[(size_t)slot * HEALPIX_NPIX * PI_NBIN + k] += cost;
-    double *rm = &PIBinRmin[(size_t)slot * HEALPIX_NPIX * PI_NBIN + k];
+    double *rm = &PIBinRmin[(size_t)slot * PI_NHIST + k], *bc = &PIBinCost[(size_t)slot * PI_NHIST + k];
+    if(k >= PI_NHIST - HEALPIX_NPIX) {pi_innermost(bc, rm, cost, rmin); return;}
+    *bc += cost;
     if(rmin > 0 && (*rm <= 0 || rmin < *rm)) {*rm = rmin;}
 }
 
@@ -320,7 +328,7 @@ static std::vector<double> PIPartialBins;
 static void pi_store_partial(int task, int slot, int seq, const double *cost, const double *rmin)
 {
     int k, nnz = 0;
-    for(k = 0; k < HEALPIX_NPIX * PI_NBIN; k++) {if(cost[k] != 0 || rmin[k] > 0) {nnz++;}}
+    for(k = 0; k < PI_NHIST; k++) {if(cost[k] != 0 || rmin[k] > 0) {nnz++;}}
     if(nnz == 0) return;
 #ifdef _OPENMP
 #pragma omp critical(pi_partials)
@@ -328,7 +336,7 @@ static void pi_store_partial(int task, int slot, int seq, const double *cost, co
     {
         pi_partial r = {task, slot, seq, nnz, PIPartialBins.size()};
         PIPartials.push_back(r);
-        for(k = 0; k < HEALPIX_NPIX * PI_NBIN; k++) {if(cost[k] != 0 || rmin[k] > 0) {PIPartialBins.push_back(k); PIPartialBins.push_back(cost[k]); PIPartialBins.push_back(rmin[k]);}}
+        for(k = 0; k < PI_NHIST; k++) {if(cost[k] != 0 || rmin[k] > 0) {PIPartialBins.push_back(k); PIPartialBins.push_back(cost[k]); PIPartialBins.push_back(rmin[k]);}}
     }
 }
 
@@ -394,7 +402,7 @@ int resolvedismPI_evaluate(int target, int mode, int *exportflag, int *exportnod
     struct INPUT_STRUCT_NAME local;
     struct OUTPUT_STRUCT_NAME out;
     memset(&out, 0, sizeof(struct OUTPUT_STRUCT_NAME));
-    double BinCost[HEALPIX_NPIX * PI_NBIN], BinRmin[HEALPIX_NPIX * PI_NBIN]; /* this walk's histogram [photons/s], per-bin minimum radius [code units] */
+    double BinCost[PI_NHIST], BinRmin[PI_NHIST]; /* this walk's histogram [photons/s], per-bin minimum radius [code units] */
     if(PIWalkMode == 0) {memset(BinCost, 0, sizeof(BinCost)); memset(BinRmin, 0, sizeof(BinRmin));}
 
     if(mode == 0) {particle2in_resolvedismPI(&local, target, loop_iteration);} else {local = DATAGET_NAME[target];}
@@ -452,6 +460,7 @@ int resolvedismPI_evaluate(int target, int mode, int *exportflag, int *exportnod
 #endif
                     BinCost[ipix * PI_NBIN + b] += recomb;
                     if(BinRmin[ipix * PI_NBIN + b] <= 0 || r < BinRmin[ipix * PI_NBIN + b]) {BinRmin[ipix * PI_NBIN + b] = r;} /* v6: innermost cell of each bin */
+                    pi_innermost(&BinCost[PI_NHIST - HEALPIX_NPIX + ipix], &BinRmin[PI_NHIST - HEALPIX_NPIX + ipix], recomb, r);
                 }
                 else
                 {
@@ -482,7 +491,7 @@ int resolvedismPI_evaluate(int target, int mode, int *exportflag, int *exportnod
     }
 
     if(PIWalkMode == 0) {
-        if(mode == 0) {if(PIBinCost != NULL && PISlot != NULL && PISlot[target] >= 0) {for(k = 0; k < HEALPIX_NPIX * PI_NBIN; k++) {pi_add_bin(PISlot[target], k, BinCost[k], BinRmin[k]);}}}
+        if(mode == 0) {if(PIBinCost != NULL && PISlot != NULL && PISlot[target] >= 0) {for(k = 0; k < PI_NHIST; k++) {pi_add_bin(PISlot[target], k, BinCost[k], BinRmin[k]);}}}
         else if(local.SrcSlot >= 0) {pi_store_partial(local.SrcTask, local.SrcSlot, target, BinCost, BinRmin);}
     }
     if(mode == 0) {out2particle_resolvedismPI(&out, target, 0, loop_iteration);} else {DATARESULT_NAME[target] = out;}
@@ -607,8 +616,8 @@ void resolvedism_photoionize(void)
         if(max_r > 0 && h > max_r) h = max_r;
         PISearchRadius[i] = h;
     }
-    PIBinCost = (double *) mymalloc("PIBinCost", (size_t)(nslots > 0 ? nslots : 1) * HEALPIX_NPIX * PI_NBIN * sizeof(double));
-    PIBinRmin = (double *) mymalloc("PIBinRmin", (size_t)(nslots > 0 ? nslots : 1) * HEALPIX_NPIX * PI_NBIN * sizeof(double));
+    PIBinCost = (double *) mymalloc("PIBinCost", (size_t)(nslots > 0 ? nslots : 1) * PI_NHIST * sizeof(double));
+    PIBinRmin = (double *) mymalloc("PIBinRmin", (size_t)(nslots > 0 ? nslots : 1) * PI_NHIST * sizeof(double));
 
     /* per slot and direction: radius of the sphere the kept front was read from (0: none yet), and whether the budget was used up in it */
     std::vector<double> pi_dsph((size_t)nslots * HEALPIX_NPIX, 0.0); std::vector<char> pi_closed((size_t)nslots * HEALPIX_NPIX, 0);
@@ -712,8 +721,8 @@ void resolvedism_photoionize(void)
                 }
             }
             PIDoWalk[i] = 1; nwalk_local++;
-            memset(&PIBinCost[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN], 0, HEALPIX_NPIX * PI_NBIN * sizeof(double));
-            memset(&PIBinRmin[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN], 0, HEALPIX_NPIX * PI_NBIN * sizeof(double));
+            memset(&PIBinCost[(size_t)PISlot[i] * PI_NHIST], 0, PI_NHIST * sizeof(double));
+            memset(&PIBinRmin[(size_t)PISlot[i] * PI_NHIST], 0, PI_NHIST * sizeof(double));
         }
         /* v4: release the serialization-gather arrays (LIFO) */
         myfree(pi_gdat); myfree(pi_gid);
@@ -736,8 +745,8 @@ void resolvedism_photoionize(void)
             if(S_ly <= 0) {pi_final[i] = 1; newfinal_local++; continue;}
             int allow_iter = (++pi_searches[i] < PI_MAX_SEARCHES);
             double S_pix = S_ly / HEALPIX_NPIX;
-            double *bins = &PIBinCost[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN];
-            double *rmins = &PIBinRmin[(size_t)PISlot[i] * HEALPIX_NPIX * PI_NBIN];
+            double *bins = &PIBinCost[(size_t)PISlot[i] * PI_NHIST];
+            double *rmins = &PIBinRmin[(size_t)PISlot[i] * PI_NHIST];
             double R = PISearchRadius[i], dr = R / PI_NBIN;
             double *front = &PIFrontRadius[i * HEALPIX_NPIX], *fmark = &PIFrontMark[i * HEALPIX_NPIX], *dsph = &pi_dsph[PISlot[i] * HEALPIX_NPIX];
             char *closed = &pi_closed[PISlot[i] * HEALPIX_NPIX];
@@ -760,7 +769,10 @@ void resolvedism_photoionize(void)
                     }
                     cum += c;
                 }
-                if(f >= 0) { /* the smallest sphere has the finest bins: its front is kept */
+                const double r_in = rmins[PI_NHIST - HEALPIX_NPIX + k];
+                if(r_in > 0 && bins[PI_NHIST - HEALPIX_NPIX + k] >= S_pix) { /* the innermost cell uses up the budget: the front is known, no finer sphere is needed */
+                    front[k] = r_in; fmark[k] = dsph[k] = r_in * (1.0 + 1.0e-9); closed[k] = 1;
+                } else if(f >= 0) { /* the smallest sphere has the finest bins: its front is kept */
                     if(!closed[k] || R < dsph[k]) {front[k] = f; fmark[k] = fm; dsph[k] = R; closed[k] = 1;}
                 } else if(!closed[k] && R > dsph[k]) { /* budget not exhausted within the search sphere; marking front == fractional front */
                     dsph[k] = R; front[k] = fmark[k] = (cum > 0) ? R : 0; /* empty pixel: nothing marked; still drives expansion toward the cap */
