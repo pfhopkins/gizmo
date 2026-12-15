@@ -1137,26 +1137,27 @@
 #endif
 #endif
 
-/* Optional convenience wrapper for N-body surrogate/ML acceleration modules (all remain individually selectable).
+/* Optional convenience wrapper for classical N-body field/orbit acceleration modules
+ * (all remain individually selectable; does NOT enable ML_NEURAL_POTENTIAL or ml_engine).
  * Mirrored in src/Makefile CONFIGVARS object selection. GRAVITY_FEWBODY_MULTIPLES remains opt-in. */
-#ifdef ML_NBODY_ACCELERATION
-#ifndef ML_SHARED_FIELD_PATCHES
-#define ML_SHARED_FIELD_PATCHES
+#ifdef GRAVITY_NBODY_ACCELERATION
+#ifndef GRAVITY_SHARED_FIELD_PATCHES
+#define GRAVITY_SHARED_FIELD_PATCHES
 #endif
-#ifndef ML_SFP_SPARSE_POISSON
-#define ML_SFP_SPARSE_POISSON
+#ifndef GRAVITY_SFP_SPARSE_POISSON
+#define GRAVITY_SFP_SPARSE_POISSON
 #endif
-#ifndef ML_DEEP_ORBIT
-#define ML_DEEP_ORBIT
+#ifndef GRAVITY_DEEP_ORBIT
+#define GRAVITY_DEEP_ORBIT
 #endif
 #endif
 
-/* Enforce parent-module dependencies for sub-flags (Codex Stage-0 P1-f). */
-#if defined(ML_SFP_SPARSE_POISSON) && !defined(ML_SHARED_FIELD_PATCHES)
-#error "ML_SFP_SPARSE_POISSON requires ML_SHARED_FIELD_PATCHES (or ML_NBODY_ACCELERATION)"
+/* Enforce parent-module dependencies for sub-flags. */
+#if defined(GRAVITY_SFP_SPARSE_POISSON) && !defined(GRAVITY_SHARED_FIELD_PATCHES)
+#error "GRAVITY_SFP_SPARSE_POISSON requires GRAVITY_SHARED_FIELD_PATCHES (or GRAVITY_NBODY_ACCELERATION)"
 #endif
-#if defined(ML_NEURAL_POTENTIAL) && !defined(ML_DEEP_ORBIT)
-#error "ML_NEURAL_POTENTIAL requires ML_DEEP_ORBIT (or ML_NBODY_ACCELERATION)"
+#if defined(ML_NEURAL_POTENTIAL) && !defined(GRAVITY_DEEP_ORBIT)
+#error "ML_NEURAL_POTENTIAL requires GRAVITY_DEEP_ORBIT (or GRAVITY_NBODY_ACCELERATION)"
 #endif
 
 /* Deterministic 4th-order Hermite few-body multiples sub-integrator (opt-in; requires Type-5 Hermite bit 32). */

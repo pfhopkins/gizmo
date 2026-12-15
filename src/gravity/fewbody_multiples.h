@@ -74,6 +74,9 @@ void ml_fewbody_after_domain_decomp(void);
 void ml_fewbody_snapshot_begin(void);
 void ml_fewbody_snapshot_end(void);
 
+/* Non-collective device-pool release (called before gizmo_kokkos_finalize() on controlled stop and finalize). */
+void ml_fewbody_release_device_pools(void);
+
 /* Called at end of run in main.cc to print telemetry. */
 void ml_fewbody_finalize(void);
 

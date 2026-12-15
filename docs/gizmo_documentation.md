@@ -1550,6 +1550,14 @@ These options all pertain to the gravity solver in the code. They determine how 
 <a name="config-gravity-numerics"></a>
 ### _Numerical Solvers & Optimization_
 
+**Classical N-Body & Neural-Potential Accelerators (experimental; 0 bytes added to `particle_data`):**
+- **GRAVITY\_NBODY\_ACCELERATION**: Convenience wrapper enabling the three classical N-body accelerators (`GRAVITY_SHARED_FIELD_PATCHES`, `GRAVITY_SFP_SPARSE_POISSON`, `GRAVITY_DEEP_ORBIT`); does **not** enable `ML_NEURAL_POTENTIAL` or `ml_engine`.
+- **GRAVITY\_SHARED\_FIELD\_PATCHES**: Classical quartic spatial gravitational field patch accelerator for dense softening-overlapping clusters (requires `COMPUTE_TIDAL_TENSOR_IN_GRAVTREE`, e.g., `OUTPUT_TIDAL_TENSOR` or `ADAPTIVE_TREEFORCE_UPDATE`).
+- **GRAVITY\_SFP\_SPARSE\_POISSON**: Classical sparse Poisson-aware smooth spatial patch accelerator and curl-free B-spline/spherical-harmonic halo surrogate for large collisionless steps (requires `GRAVITY_SHARED_FIELD_PATCHES`).
+- **GRAVITY\_DEEP\_ORBIT**: Classical multi-center fitted-potential deep-rung orbit sub-integrator for collisionless particles (Types 1–4); do not use for rotating-bar secular torque studies.
+- **GRAVITY\_FEWBODY\_MULTIPLES**: Opt-in deterministic adaptive 4th-order Hermite PECEC few-body sub-integrator for Type-5 sink multiples (non-cosmological; requires `HERMITE_INTEGRATION` with Type-5 bit 32).
+- **ML\_NEURAL\_POTENTIAL**: Device-resident asynchronous Kokkos neural-potential backend inside `src/ml/ml_engine.{h,cc}` (requires `GRAVITY_DEEP_ORBIT` or `GRAVITY_NBODY_ACCELERATION`). See `docs/ml_nbody_acceleration.md` for details.
+
 ```bash
 # --------------------------------------- TreePM Options (recommended for cosmological sims)
 #PMGRID=512                     # adds Particle-Mesh grid for faster (but less accurate) long-range gravitational forces: value sets resolution (e.g. a PMGRID^3 grid will overlay the box, as the 'top level' grid)

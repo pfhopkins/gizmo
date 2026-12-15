@@ -1,4 +1,4 @@
-/* Shared Softened-Field Spatial Patches (ML_SHARED_FIELD_PATCHES).
+/* Shared Softened-Field Spatial Patches (GRAVITY_SHARED_FIELD_PATCHES).
  *
  * Rank-local, zero-particle_data-overhead gravity tree-walk accelerator.
  * Runs the 34-parameter curl-free quartic potential solve, holdout validation,
@@ -35,12 +35,12 @@
 #include "../gravity/pm_highres_region.h"
 #endif
 
-#ifdef ML_SHARED_FIELD_PATCHES
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
 
 #include "ml_solvers.h"
 #include "ml_device_arena.h"
 #include "shared_field_patches.h"
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
 #include "sfp_sparse_poisson.h"
 #endif
 
@@ -230,7 +230,7 @@ static std::vector<SfpKeyIdx>  g_keys;
 static std::vector<SfpKeyIdx>  g_leftover;
 static std::vector<PatchEntry> g_patches;
 static std::vector<int>        g_synthesized_indices;
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
 static std::vector<int>        g_sp_candidates;
 #endif
 static long long g_stat_elig_walks    = 0;
@@ -1070,13 +1070,13 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) && !defined(ADAPTIVE_GRAVSOFT_FORALL)
     g_ags_leaf_step = -1;
 #endif
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
     g_sp_candidates.clear();
 #endif
     g_pending = SfpPendingAttempt{};
 
     if(All.NumCurrentTiStep == 0) {
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
         return;
@@ -1084,7 +1084,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
 
     const int n_act = (int)ActiveParticleList.size();
     if(n_act < ML_SFP_MIN_POP) {
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         ml_sfp_sparse_select(g_sp_candidates, processed_flag);
 #endif
         return;
@@ -1102,7 +1102,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     if((!grav_patch_gas_compile_eligible || grav_patch_gas_uses_ags_near_split) &&
        g_consec_zero_patch_steps >= 8 && ((g_sel_calls + 1) & skip_probe_mask) != 0 &&
        (g_max_zero_elig <= 0 || n_act <= 2 * g_max_zero_elig)) {
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         const bool skip_s1 = ml_sfp_sparse_should_skip_step(n_act);
         if(!skip_s1) {
             for(int ii = 0; ii < n_act; ii++) {
@@ -1120,7 +1120,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         }
 #endif
         g_pending.t_sel = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         if(!skip_s1) {ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/true);}
 #endif
         return;
@@ -1237,7 +1237,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     if(!has_gas && !elig_surge && g_consec_zero_patch_steps >= 8 &&
        ((g_sel_calls + 1) & skip_probe_mask) != 0) {
         g_pending.unpatched = (long long)n_elig;
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         const bool skip_s1 = ml_sfp_sparse_should_skip_step(n_elig);
         if(!skip_s1) {
             for(const auto &k : g_keys) {
@@ -1246,7 +1246,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         }
 #endif
         g_pending.t_sel = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         if(!skip_s1) {ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/true);}
 #endif
         return;
@@ -1292,7 +1292,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                     for(int k = run_start; k < run_end; k++) {g_leftover.push_back(g_keys[k]);}
                 } else {
                     g_pending.unpatched += (long long)np;
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
                     for(int k = run_start; k < run_end; k++) {
                         if(P[g_keys[k].pidx].Type != 0 || grav_patch_gas_uses_ags_near_split) {g_sp_candidates.push_back(g_keys[k].pidx);}
                     }
@@ -1306,7 +1306,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
                g_ema_seen[ptype][lvl] >= 12 && g_ema_acc[ptype][lvl] < ML_SFP_THROTTLE_EMA) {
                 if(!probe_step || probe_used[ptype][lvl]) {
                     g_pending.unpatched += (long long)np;
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
                     for(int k = run_start; k < run_end; k++) {
                         if(P[g_keys[k].pidx].Type != 0 || grav_patch_gas_uses_ags_near_split) {g_sp_candidates.push_back(g_keys[k].pidx);}
                     }
@@ -1368,7 +1368,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
     }
     if(!g_keys.empty()) {
         g_pending.unpatched += (long long)g_keys.size();
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         for(const auto &k : g_keys) {
             if(P[k.pidx].Type != 0 || grav_patch_gas_uses_ags_near_split) {g_sp_candidates.push_back(k.pidx);}
         }
@@ -1389,7 +1389,7 @@ void ml_sfp_select_and_mask(unsigned char *processed_flag)
         g_max_zero_elig = 0;
     }
     g_pending.t_sel = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
     ml_sfp_sparse_select(g_sp_candidates, processed_flag, /*throttle_checked=*/false, /*l0_active=*/!g_patches.empty());
 #endif
 }
@@ -1398,7 +1398,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
 {
     const int n_patches = (int)g_patches.size();
     if(n_patches == 0) {
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
         return ml_sfp_sparse_fit_and_fill(processed_flag);
 #else
         return 0;
@@ -1550,6 +1550,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     const size_t shmem_bytes = ScratchMat::shmem_size() + ScratchBuf::shmem_size(VEC_SCR_N);
     TeamPolicy policy(exec, n_patches, Kokkos::AUTO);
     policy.set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
+    GIZMO_GPU_ENSURE_ALL_FRESH();
 
     Kokkos::parallel_for("ml_sfp_team_fit_and_synth", policy, KOKKOS_LAMBDA(const TeamMember &team) {
         const int p = team.league_rank();
@@ -2092,7 +2093,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     g_patches.clear();
     if(s_saved > 0) {gpu_particles_arena_invalidate();}
     g_pending.t_fit = timediff(t0, my_second());
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
     n_fallback += ml_sfp_sparse_fit_and_fill(processed_flag);
 #endif
     return n_fallback;
@@ -2123,14 +2124,14 @@ static void ml_sfp_print_summary(void)
     double tmax[3] = {0.0, 0.0, 0.0};
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0)) {
-        printf("ML_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld [gas=%lld jguard=%lld] rej=%lld [nan=%lld sink=%lld svd=%lld phi=%lld jerk=%lld acc=%lld tid=%lld]) "
+        printf("GRAVITY_SHARED_FIELD_PATCHES summary: patches=%lld (acc=%lld [gas=%lld jguard=%lld] rej=%lld [nan=%lld sink=%lld svd=%lld phi=%lld jerk=%lld acc=%lld tid=%lld]) "
                "walks(elig=%lld unpatch=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) maxrank_s(sel=%.2f fit=%.2f fb=%.2f)\n",
                glob[0], glob[1], glob[16], glob[15], glob[2],
                glob[8], glob[9], glob[10], glob[11], glob[12], glob[13], glob[14],
                glob[6], glob[7], glob[4], glob[3], glob[17], glob[5],
                tmax[0], tmax[1], tmax[2]);
         if(glob[0] > 0) {
-            printf("ML_SHARED_FIELD_PATCHES levels(acc/rej):");
+            printf("GRAVITY_SHARED_FIELD_PATCHES levels(acc/rej):");
             for(int l = 0; l < ML_SFP_MAX_LEVELS; l++) {
                 printf(" L%d=%lld/%lld", l, glob[18 + l], glob[18 + ML_SFP_MAX_LEVELS + l]);
             }
@@ -2190,7 +2191,7 @@ void ml_sfp_post_finalize(void)
     if(g_sfp_post_calls == 1 || (g_sfp_post_calls % 250) == 0) {
         ml_sfp_print_summary();
     }
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
     ml_sfp_sparse_post_finalize();
 #endif
 }
@@ -2207,7 +2208,7 @@ void ml_sfp_finalize(void)
 {
     ml_sfp_print_summary();
     ml_sfp_release_device_pools();
-#if defined(ML_SFP_SPARSE_POISSON)
+#if defined(GRAVITY_SFP_SPARSE_POISSON)
     ml_sfp_sparse_finalize();
 #endif
 }
@@ -2222,10 +2223,10 @@ void ml_sfp_release_device_pools(void) {}
 void ml_sfp_finalize(void)
 {
     if(ThisTask == 0) {
-        printf("ML_SHARED_FIELD_PATCHES: inactive (requires COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)\n");
+        printf("GRAVITY_SHARED_FIELD_PATCHES: inactive (requires COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)\n");
         fflush(stdout);
     }
 }
 
 #endif /* COMPUTE_TIDAL_TENSOR_IN_GRAVTREE */
-#endif /* ML_SHARED_FIELD_PATCHES */
+#endif /* GRAVITY_SHARED_FIELD_PATCHES */

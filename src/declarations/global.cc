@@ -6,7 +6,7 @@
 
 #include "allvars.h"
 #include "../core/proto.h"
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -59,7 +59,7 @@ void compute_global_quantities_of_system(void)
         dt_gravkick = get_gravkick_factor((P[i].Ti_begstep + dt_integerstep / 2), All.Ti_Current, i, 0);
 
         bool vel_already_at_current = false;
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         if(ml_deep_orbit_is_inflight_member(i) || ml_deep_orbit_is_closing_member(i)) {vel_already_at_current = true;}
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES

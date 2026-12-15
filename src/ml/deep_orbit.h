@@ -1,7 +1,7 @@
-#ifndef GIZMO_ML_DEEP_ORBIT_H
-#define GIZMO_ML_DEEP_ORBIT_H
+#ifndef GIZMO_GRAVITY_DEEP_ORBIT_H
+#define GIZMO_GRAVITY_DEEP_ORBIT_H
 
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 
 
 /* Called at the start of find_timesteps() before individual particle bins are assigned. */
@@ -60,6 +60,6 @@ void ml_deep_orbit_snapshot_end(void);
 void ml_deep_orbit_release_device_pools(void);
 void ml_deep_orbit_finalize(void);
 
-#endif /* ML_DEEP_ORBIT */
+#endif /* GRAVITY_DEEP_ORBIT */
 
-#endif /* GIZMO_ML_DEEP_ORBIT_H */
+#endif /* GIZMO_GRAVITY_DEEP_ORBIT_H */

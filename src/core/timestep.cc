@@ -12,7 +12,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -115,7 +115,7 @@ void find_timesteps(void)
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin || dt_displacement == 0)
         find_dt_displacement_constraint(All.cf_hubble_a * All.cf_atime * All.cf_atime);
 
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
     ml_deep_orbit_prepare_step(dt_displacement);
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -301,7 +301,7 @@ void find_timesteps(void)
             }
         }
         if(All.Ti_Current < TIMEBASE) {
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
             {
                 const int do_bin = ml_deep_orbit_maybe_promote_bin(i, bin);
                 if(do_bin > 0 && do_bin < TIMEBINS && TimeBinActive[do_bin])
@@ -1914,7 +1914,7 @@ void process_wake_ups(void)
 #if !defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
 	    if(P[idx_p].Type != 0) {return;} // only gas particles can be awakened
 #endif
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 	    if(P[idx_p].Type != 0 && ml_deep_orbit_is_inflight_member(idx_p)) {
 		P[idx_p].wakeup = 0;
 		if(WakeupDirty) {WakeupDirty[idx_p] = 0;}

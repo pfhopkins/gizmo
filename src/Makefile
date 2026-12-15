@@ -1317,28 +1317,28 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
-# SSOT device-resident asynchronous Kokkos ML engine (shared by all ML_* modules)
-ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_SFP_SPARSE_POISSON ML_DEEP_ORBIT ML_NEURAL_POTENTIAL ML_NBODY_ACCELERATION,$(CONFIGVARS)))
-GPU_OBJS += ml/ml_engine.o ml/ml_halo_surrogate.o
-INCL     += ml/ml_engine.h ml/ml_solvers.h ml/ml_halo_surrogate.h ml/ml_backend.h
+# Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
+ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
+GPU_OBJS += ml/ml_engine.o
+INCL     += ml/ml_engine.h ml/ml_solvers.h ml/ml_backend.h
 endif
 
-# shared softened-field spatial patches (ML_SHARED_FIELD_PATCHES or ML_NBODY_ACCELERATION): gravity walk accelerator
-ifneq (,$(filter ML_SHARED_FIELD_PATCHES ML_NBODY_ACCELERATION,$(CONFIGVARS)))
+# classical shared softened-field spatial patches (GRAVITY_SHARED_FIELD_PATCHES or GRAVITY_NBODY_ACCELERATION)
+ifneq (,$(filter GRAVITY_SHARED_FIELD_PATCHES GRAVITY_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/shared_field_patches.o
-INCL     += ml/shared_field_patches.h
+INCL     += ml/shared_field_patches.h ml/ml_solvers.h ml/ml_device_arena.h
 endif
 
-# sparse Poisson-aware smooth field patches (ML_SFP_SPARSE_POISSON or ML_NBODY_ACCELERATION)
-ifneq (,$(filter ML_SFP_SPARSE_POISSON ML_NBODY_ACCELERATION,$(CONFIGVARS)))
-GPU_OBJS += ml/sfp_sparse_poisson.o
-INCL     += ml/sfp_sparse_poisson.h
+# classical sparse Poisson-aware smooth field patches + B-spline/harmonic halo surrogate
+ifneq (,$(filter GRAVITY_SFP_SPARSE_POISSON GRAVITY_NBODY_ACCELERATION,$(CONFIGVARS)))
+GPU_OBJS += ml/sfp_sparse_poisson.o ml/ml_halo_surrogate.o
+INCL     += ml/sfp_sparse_poisson.h ml/ml_halo_surrogate.h ml/ml_solvers.h ml/ml_device_arena.h
 endif
 
-# multi-center deep-rung orbit sub-integrator (ML_DEEP_ORBIT or ML_NBODY_ACCELERATION)
-ifneq (,$(filter ML_DEEP_ORBIT ML_NBODY_ACCELERATION,$(CONFIGVARS)))
+# classical multi-center deep-rung orbit sub-integrator (GRAVITY_DEEP_ORBIT or GRAVITY_NBODY_ACCELERATION)
+ifneq (,$(filter GRAVITY_DEEP_ORBIT GRAVITY_NBODY_ACCELERATION,$(CONFIGVARS)))
 GPU_OBJS += ml/deep_orbit.o
-INCL     += ml/deep_orbit.h
+INCL     += ml/deep_orbit.h ml/ml_solvers.h ml/ml_device_arena.h
 endif
 
 # 0-byte deterministic 4th-order Hermite few-body multiples sub-integrator (GRAVITY_FEWBODY_MULTIPLES)

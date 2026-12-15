@@ -1993,10 +1993,15 @@ void ml_fewbody_snapshot_end(void)
     g_snap_saved.clear();
 }
 
-void ml_fewbody_finalize(void)
+void ml_fewbody_release_device_pools(void)
 {
     g_dev_excl_keys = Kokkos::View<FewbodyExcludedKey*, Kokkos::SharedSpace>();
     g_dev_excl_n = 0;
+}
+
+void ml_fewbody_finalize(void)
+{
+    ml_fewbody_release_device_pools();
     long long loc[2] = {g_stat_members_tot, g_stat_substeps_tot};
     long long glob[2] = {0, 0};
     MPI_Reduce(loc, glob, 2, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -2031,6 +2036,7 @@ void ml_fewbody_before_domain_decomp(void) {}
 void ml_fewbody_after_domain_decomp(void) {}
 void ml_fewbody_snapshot_begin(void) {}
 void ml_fewbody_snapshot_end(void) {}
+void ml_fewbody_release_device_pools(void) {}
 void ml_fewbody_finalize(void) {}
 
 #endif /* GRAVITY_FEWBODY_MULTIPLES */

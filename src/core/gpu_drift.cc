@@ -49,7 +49,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "drift_particle_functions.h"
 #include "kick_functions.h"
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -590,7 +590,7 @@ static int gpu_kicks_stage_skip_(const int *active_list, int n_active, int mode)
     for(int k = 0; k < n_active; k++) {
         const int i = active_list ? active_list[k] : k;
         uint8_t s = 0;
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         if((mode == 0 && ml_deep_orbit_is_opening_member(i)) ||
            (mode == 1 && ml_deep_orbit_is_closing_member(i))) {s = 1;}
 #endif
@@ -663,7 +663,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     }
     const uint8_t *kskip = NULL;
     bool need_skip_stage = false;
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
     if(ml_deep_orbit_has_kick_suppression(mode)) {need_skip_stage = true;}
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES

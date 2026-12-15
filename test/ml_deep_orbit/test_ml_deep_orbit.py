@@ -1,8 +1,8 @@
-"""ml_deep_orbit: validate 0-byte ML_DEEP_ORBIT and UNION (ML_DEEP_ORBIT + L0 + S1) on a
+"""ml_deep_orbit: validate 0-byte GRAVITY_DEEP_ORBIT and UNION (GRAVITY_DEEP_ORBIT + L0 + S1) on a
 deep-timestep-hierarchy galaxy + off-center orbiting satellite.
 
 Checks:
-1. Both ML_DEEP_ORBIT and UNION actively trigger multi-peak discovery (bulge + satellite)
+1. Both GRAVITY_DEEP_ORBIT and UNION actively trigger multi-peak discovery (bulge + satellite)
    and reduce global sync-points by >= 3x vs baseline (fails on silent no-op).
 2. Synchronized snapshot physics matches baseline: DM halo r50/KE, dense bulge r50/KE,
    and orbiting 400-particle satellite orbit (dCoM) and internal bound structure (r50/KE).
@@ -95,10 +95,10 @@ def test_ml_deep_orbit(num_mpi_ranks, num_omp_threads):
     steps_base = _last_step_from_cpu(Path(snap_base).parent / "cpu.txt")
     b = _load_snap(snap_base)
 
-    # 2. ML_DEEP_ORBIT alone and UNION (ML_DEEP_ORBIT + L0 + S1)
+    # 2. GRAVITY_DEEP_ORBIT alone and UNION (GRAVITY_DEEP_ORBIT + L0 + S1)
     variants = [
-        ("ML_DEEP_ORBIT",),
-        ("ML_DEEP_ORBIT", "ML_SHARED_FIELD_PATCHES", "ML_SFP_SPARSE_POISSON"),
+        ("GRAVITY_DEEP_ORBIT",),
+        ("GRAVITY_DEEP_ORBIT", "GRAVITY_SHARED_FIELD_PATCHES", "GRAVITY_SFP_SPARSE_POISSON"),
     ]
     for flags in variants:
         build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, flags)
@@ -112,12 +112,12 @@ def test_ml_deep_orbit(num_mpi_ranks, num_omp_threads):
         )
         out_logs = sorted(TEST_DIR.glob(f"test_{TEST_NAME}*.out"), key=lambda p: p.stat().st_mtime)
         log_txt = out_logs[-1].read_text() if out_logs else ""
-        m_do = re.search(r"ML_DEEP_ORBIT summary:\s+windows=(\d+)\s+avg_peaks=([\d.]+)", log_txt)
-        assert m_do is not None, f"{flags}: missing ML_DEEP_ORBIT summary in {out_logs[-1] if out_logs else 'none'}"
+        m_do = re.search(r"GRAVITY_DEEP_ORBIT summary:\s+windows=(\d+)\s+avg_peaks=([\d.]+)", log_txt)
+        assert m_do is not None, f"{flags}: missing GRAVITY_DEEP_ORBIT summary in {out_logs[-1] if out_logs else 'none'}"
         assert int(m_do.group(1)) >= 4, f"{flags}: too few windows ({m_do.group(1)})"
         assert float(m_do.group(2)) >= 1.5, f"{flags}: failed multi-peak discovery (avg_peaks={m_do.group(2)})"
-        if "ML_SFP_SPARSE_POISSON" in flags:
-            m_s1 = re.search(r"ML_SFP_SPARSE_POISSON summary:.*saved=(\d+)", log_txt)
+        if "GRAVITY_SFP_SPARSE_POISSON" in flags:
+            m_s1 = re.search(r"GRAVITY_SFP_SPARSE_POISSON summary:.*saved=(\d+)", log_txt)
             assert m_s1 is not None and int(m_s1.group(1)) > 0, f"{flags}: S1 saved 0 walks"
 
         # Verify synchronized snapshot physics

@@ -23,16 +23,16 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
-#ifdef ML_SHARED_FIELD_PATCHES
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
 #include "../ml/shared_field_patches.h"
 #endif
 #include "../system/mpi_allgatherv_chunked.h"
@@ -272,16 +272,17 @@ int main(int argc, char **argv)
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
   mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
-#ifdef ML_SHARED_FIELD_PATCHES
+  gizmo_kokkos_drain_device();    /* guarded device drain before releasing accelerator/ML pools */
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
   ml_sfp_finalize();
 #endif
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
   ml_deep_orbit_finalize();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
   ml_fewbody_finalize();
 #endif
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#ifdef ML_NEURAL_POTENTIAL
   ml_engine_finalize();
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS

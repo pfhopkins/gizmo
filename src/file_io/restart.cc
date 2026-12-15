@@ -17,7 +17,7 @@
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/mode_b_local_walker.h"
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #endif
 
@@ -741,7 +741,7 @@ void restart(int modus)
 		}
 	    }
 
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
+#ifdef ML_NEURAL_POTENTIAL
           if(fd && gizmo_controlled_stop_local_reason() == NULL)
             {
               if(modus == 0)

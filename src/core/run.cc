@@ -19,7 +19,13 @@
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
+#include "../ml/shared_field_patches.h"
+#endif
+#ifdef GRAVITY_SFP_SPARSE_POISSON
+#include "../ml/sfp_sparse_poisson.h"
+#endif
+#ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
 #ifdef ML_NEURAL_POTENTIAL
@@ -114,6 +120,22 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
 #endif
+    gizmo_kokkos_drain_device();     /* guarded device drain before releasing accelerator/ML pools */
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
+    ml_sfp_release_device_pools();
+#endif
+#ifdef GRAVITY_SFP_SPARSE_POISSON
+    ml_sfp_sparse_release_device_pools();
+#endif
+#ifdef GRAVITY_DEEP_ORBIT
+    ml_deep_orbit_release_device_pools();
+#endif
+#ifdef GRAVITY_FEWBODY_MULTIPLES
+    ml_fewbody_release_device_pools();
+#endif
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_release_device_pools();
+#endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
     if(status == 0 && (gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL))
     {
@@ -201,7 +223,7 @@ void run(void)
         set_non_standard_physics_for_current_time();
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_apply_closing_com_kick();
 #endif
 
@@ -293,8 +315,8 @@ void run(void)
         {
             if(ThisTask == 0) {printf("\nFinal time=%g reached. Simulation ends.\n", All.TimeMax);}
             gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: restart + final snapshot need all-particle predicted state */
-#ifdef ML_DEEP_ORBIT
-            ml_deep_orbit_before_domain_decomp(); /* ensure no open ML_DEEP_ORBIT window is written to final restart */
+#ifdef GRAVITY_DEEP_ORBIT
+            ml_deep_orbit_before_domain_decomp(); /* ensure no open GRAVITY_DEEP_ORBIT window is written to final restart */
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_force_close_now(); /* ensure no open GRAVITY_FEWBODY_MULTIPLES window is written to final restart */
@@ -380,7 +402,7 @@ void run(void)
         HermiteOnlyFlag = 0;
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_open_windows();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -411,7 +433,7 @@ void run(void)
                                              * If needed, this function will also write an output file
                                              * at the desired time.
                                              */
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_close_due_windows();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -477,7 +499,7 @@ void run(void)
          * decomposition across several tree builds; the startup notice in begrun() says so. */
         if(TreeReconstructFlag || domain_cadence_reached) {DomainReconstructFlag = 1;}
 #endif
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_on_tree_step((domain_cadence_reached || DomainReconstructFlag || TreeReconstructFlag) ? 1 : 0);
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -504,7 +526,7 @@ void run(void)
                 cpu_charge_child(CPU_DRIFT,
                                  cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
             }
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
             ml_deep_orbit_before_domain_decomp();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -528,7 +550,7 @@ void run(void)
 #ifdef ML_NEURAL_POTENTIAL
             ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
 #endif
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
             ml_deep_orbit_after_domain_decomp();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -604,7 +626,7 @@ void run(void)
         gizmo_exit_bad_stop_if_requested("run:after_tree_update");
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_apply_closing_com_kick();
 #endif
 
@@ -679,7 +701,7 @@ void run(void)
         /* Check whether we need to interrupt the run */
         int stopflag = 0;
         if(ThisTask == 0
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
            && !ml_deep_orbit_is_window_open()
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -738,7 +760,7 @@ void run(void)
         {
             /* is it time to write one of the regularly space restart-files? */
             if((CPUThisRun - All.TimeLastRestartFile) >= All.CpuTimeBetRestartFile
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
                && !ml_deep_orbit_is_window_open()
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -1738,7 +1760,7 @@ void put_symbol(double t0, double t1, char c)
 void energy_statistics(void)
 {
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
   ml_deep_orbit_snapshot_begin();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -1748,7 +1770,7 @@ void energy_statistics(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
   ml_fewbody_snapshot_end();
 #endif
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
   ml_deep_orbit_snapshot_end();
 #endif
 

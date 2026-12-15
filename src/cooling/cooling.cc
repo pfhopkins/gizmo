@@ -4642,9 +4642,8 @@ static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_final
 
 extern void density_hbm_gas_mirror_release(void);
 extern "C" void gpu_let_install_ring_release(void);
-void gizmo_kokkos_finalize(void)
+void gizmo_kokkos_drain_device(void)
 {
-    /* Idempotent: safe even if an early exit reaches here before init or twice. */
     if(!Kokkos::is_initialized() || Kokkos::is_finalized()) { return; }
 
     /* Drain all in-flight asynchronous device work before releasing any events,
@@ -4677,6 +4676,14 @@ void gizmo_kokkos_finalize(void)
         gizmo_request_controlled_stop(90009005, "gizmo_kokkos_finalize: device fence failed",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
+}
+
+void gizmo_kokkos_finalize(void)
+{
+    /* Idempotent: safe even if an early exit reaches here before init or twice. */
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) { return; }
+
+    gizmo_kokkos_drain_device();
 
     /* Persistent device-side state is handed back before Kokkos is torn down;
        finalizing with allocations still tracked is what this ordering avoids.
@@ -4739,32 +4746,6 @@ void gizmo_kokkos_finalize(void)
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();
-#endif
-#if defined(ML_SHARED_FIELD_PATCHES) || defined(ML_SFP_SPARSE_POISSON) || defined(ML_DEEP_ORBIT) || defined(ML_NEURAL_POTENTIAL) || defined(ML_NBODY_ACCELERATION)
-    {
-        extern void ml_engine_release_device_pools(void);
-        extern void ml_halo_surrogate_release_device_pools(void);
-        ml_engine_release_device_pools();
-        ml_halo_surrogate_release_device_pools();
-    }
-#endif
-#ifdef ML_SHARED_FIELD_PATCHES
-    {
-        extern void ml_sfp_release_device_pools(void);
-        ml_sfp_release_device_pools();
-    }
-#endif
-#if defined(ML_SHARED_FIELD_PATCHES) && defined(ML_SFP_SPARSE_POISSON)
-    {
-        extern void ml_sfp_sparse_release_device_pools(void);
-        ml_sfp_sparse_release_device_pools();
-    }
-#endif
-#ifdef ML_DEEP_ORBIT
-    {
-        extern void ml_deep_orbit_release_device_pools(void);
-        ml_deep_orbit_release_device_pools();
-    }
 #endif
     Kokkos::finalize();
 }

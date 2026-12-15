@@ -1,11 +1,11 @@
 """Consolidated N-Body Validation Suite for the GIZMO-ML Unified Framework.
 
 Validates all three production N-body modules running TOGETHER in a single union binary
-(ML_SHARED_FIELD_PATCHES L0 + ML_DEEP_ORBIT + GRAVITY_FEWBODY_MULTIPLES) against matched
+(GRAVITY_SHARED_FIELD_PATCHES L0 + GRAVITY_DEEP_ORBIT + GRAVITY_FEWBODY_MULTIPLES) against matched
 BASE builds across five distinct physical regimes:
 
   1. Dense softening-overlapping star clusters (L0 target, FIRE-big analog)
-  2. Galilean-boosted deep-rung cusp + halo hierarchy (ML_DEEP_ORBIT target, m13z0 analog)
+  2. Galilean-boosted deep-rung cusp + halo hierarchy (GRAVITY_DEEP_ORBIT target, m13z0 analog)
   3. Violent equal-mass major galaxy merger (non-equilibrium safety & remnant fidelity)
   4. Collisional STARFORGE mini-cluster with binaries, triples, quadruples & ambient gas
      (GRAVITY_FEWBODY_MULTIPLES target, STARFORGE analog)
@@ -70,7 +70,7 @@ def collisionless_bins():
         "GRAVITY_NOT_PERIODIC",
         "IO_SUPPRESS_TIMEBIN_STDOUT=15",
     ]) + "\n"
-    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
+    union_cfg = base_cfg + "GRAVITY_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_nbody_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_nbody_union"))
     try:
@@ -88,7 +88,7 @@ def starforge_bins():
     bdir.mkdir(parents=True, exist_ok=True)
     with open(os.path.join(REPO_ROOT, "test", "fewbody", "Config.sh"), "r") as f:
         base_cfg = f.read().rstrip("\n") + "\n"
-    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nGRAVITY_FEWBODY_MULTIPLES\n"
+    union_cfg = base_cfg + "GRAVITY_NBODY_ACCELERATION\nGRAVITY_FEWBODY_MULTIPLES\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_sf_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_sf_union"))
     try:
@@ -249,7 +249,7 @@ def _kepler_rel(m_tot, a_pc, e, rng):
 
 
 def test_regime1_dense_softened_clusters_L0(collisionless_bins, tmp_path):
-    """Regime 1: Dense softening-overlapping star clusters (ML_SHARED_FIELD_PATCHES L0 target)."""
+    """Regime 1: Dense softening-overlapping star clusters (GRAVITY_SHARED_FIELD_PATCHES L0 target)."""
     base_bin, union_bin = collisionless_bins
     rng = np.random.default_rng(101)
     # 8 dense clusters of 1000 stars each (r_core = 0.008 << h_soft = 0.15) orbiting a smooth halo
@@ -282,7 +282,7 @@ def test_regime1_dense_softened_clusters_L0(collisionless_bins, tmp_path):
         _write_nbody_params(pf, tmp_path / "r1_ics", od, 100.0, 0.02, 0.01, 0.002, soft4=0.15, soft1=0.5)
         wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
         if tag == "union":
-            m_sfp = re.search(r"ML_SHARED_FIELD_PATCHES summary: patches=\d+ \(acc=(\d+) .*? rej=(\d+) .*?saved=(\d+)", out)
+            m_sfp = re.search(r"GRAVITY_SHARED_FIELD_PATCHES summary: patches=\d+ \(acc=(\d+) .*? rej=(\d+) .*?saved=(\d+)", out)
             assert m_sfp is not None, f"Missing SFP summary:\n{out[-1200:]}"
             acc, rej, saved = map(int, m_sfp.groups())
             assert acc > 0 and saved >= 2500, f"L0 did not fire meaningfully: acc={acc} rej={rej} saved={saved}"
@@ -325,7 +325,7 @@ def _sample_plummer_exact(n, m_tot, a, rng, G=43007.1):
 
 
 def test_regime2_deep_rung_cusp_boosted_deep_orbit(collisionless_bins, tmp_path):
-    """Regime 2: Galilean-boosted equilibrium deep-rung Plummer core + halo (ML_DEEP_ORBIT target)."""
+    """Regime 2: Galilean-boosted equilibrium deep-rung Plummer core + halo (GRAVITY_DEEP_ORBIT target)."""
     base_bin, union_bin = collisionless_bins
     rng = np.random.default_rng(202)
     boost = np.array([45.0, -30.0, 20.0])
@@ -349,10 +349,10 @@ def test_regime2_deep_rung_cusp_boosted_deep_orbit(collisionless_bins, tmp_path)
         walls[tag] = wall
         syncs[tag] = len(re.findall(r"Sync-Point", out))
         if tag == "union":
-            m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+) avg_peaks=[0-9.]+ promoted_parts=(\d+) stragglers=(\d+) early_close=(\d+)", out)
-            assert m_do is not None, f"Missing ML_DEEP_ORBIT summary:\n{out[-1200:]}"
+            m_do = re.search(r"GRAVITY_DEEP_ORBIT summary: windows=(\d+) avg_peaks=[0-9.]+ promoted_parts=(\d+) stragglers=(\d+) early_close=(\d+)", out)
+            assert m_do is not None, f"Missing GRAVITY_DEEP_ORBIT summary:\n{out[-1200:]}"
             win, prom, strag, early = map(int, m_do.groups())
-            assert win >= 5 and prom >= 1000, f"ML_DEEP_ORBIT barely triggered: win={win} prom={prom}"
+            assert win >= 5 and prom >= 1000, f"GRAVITY_DEEP_ORBIT barely triggered: win={win} prom={prom}"
             assert early == 0
             print(f"\n[Regime 2 DEEP_ORBIT] BASE={walls['base']:.2f}s UNION={wall:.2f}s ({walls['base']/wall:.2f}x) win={win} prom={prom} strag={strag} ({100*strag/max(prom,1):.2f}%)")
 
@@ -584,7 +584,7 @@ def test_regime5_null_control_gas_floor(collisionless_bins, tmp_path):
         _write_nbody_params(pf, tmp_path / "r5_ics", od, 50.0, 0.01, 0.005, 0.002, soft4=0.1, soft0=0.1)
         wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
         if tag == "union":
-            assert "ML_DEEP_ORBIT summary: windows=0" in out
+            assert "GRAVITY_DEEP_ORBIT summary: windows=0" in out
             print(f"\n[Regime 5 NULL_CONTROL] UNION wall={wall:.2f}s (all deep/fewbody windows=0)")
 
     sb = sorted(glob.glob(str(tmp_path / "out_base/snapshot_*.hdf5")))[-1]
@@ -626,7 +626,7 @@ def test_regime6_diffuse_gas_in_dense_star_cluster(collisionless_bins, tmp_path)
         wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
         if tag == "union":
             m_sfp = re.search(
-                r"ML_SHARED_FIELD_PATCHES summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+).*saved=(\d+) \[gas=(\d+)\]",
+                r"GRAVITY_SHARED_FIELD_PATCHES summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+).*saved=(\d+) \[gas=(\d+)\]",
                 out,
             )
             assert m_sfp is not None and int(m_sfp.group(2)) > 0 and int(m_sfp.group(4)) > 0, (
@@ -660,7 +660,7 @@ def test_regime6_diffuse_gas_in_dense_star_cluster(collisionless_bins, tmp_path)
 def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
     """Regime 7 (Rows a & h): Verifies Galilean-invariant GravJerk synthesis under
     ADAPTIVE_TREEFORCE_UPDATE + COMPUTE_JERK_IN_GRAVTREE + TIDAL_TIMESTEP_CRITERION
-    for both ML_SHARED_FIELD_PATCHES and ML_SFP_SPARSE_POISSON, and confirms gas tidal
+    for both GRAVITY_SHARED_FIELD_PATCHES and GRAVITY_SFP_SPARSE_POISSON, and confirms gas tidal
     timestep limiters remain intact without velocity-tail widening."""
     bdir = tmp_path / "bins_atfu"
     bdir.mkdir()
@@ -677,7 +677,7 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         "GRAVITY_NOT_PERIODIC",
         "IO_SUPPRESS_TIMEBIN_STDOUT=15",
     ]) + "\n"
-    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
+    union_cfg = base_cfg + "GRAVITY_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_atfu_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_atfu_union"))
 
@@ -704,14 +704,14 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         wall, out = _run_gizmo(bpath, pf, tmp_path, nproc=2)
         if tag == "union":
             m_spp = re.search(
-                r"ML_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+).*jerk=(\d+)\).*saved=(\d+)",
+                r"GRAVITY_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+).*jerk=(\d+)\).*saved=(\d+)",
                 out,
             )
             assert m_spp is not None and int(m_spp.group(1)) > 0 and int(m_spp.group(3)) > 0, (
                 f"Regime 7: expected S1 patches evaluated and noisy sparse flyby patches rejected by V12.6 ATFU jerk_ok gate, got:\n{out[-1200:]}"
             )
             m_sfp = re.search(
-                r"ML_SHARED_FIELD_PATCHES summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+) jguard=(\d+)\].*saved=(\d+) \[gas=(\d+)\]",
+                r"GRAVITY_SHARED_FIELD_PATCHES summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+) jguard=(\d+)\].*saved=(\d+) \[gas=(\d+)\]",
                 out,
             )
             assert m_sfp is not None and int(m_sfp.group(3)) > 0 and int(m_sfp.group(6)) > 0, (
@@ -731,7 +731,7 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         assert tb > 0.0 and abs(tu - tb) <= 1e-6 * max(tb, 1.0), (
             f"Regime 7 mismatched snapshot times: base={tb} union={tu}"
         )
-        # Gas: not promoted by ML_DEEP_ORBIT, so check tight pointwise velocity, KE, and TidalTensor parity
+        # Gas: not promoted by GRAVITY_DEEP_ORBIT, so check tight pointwise velocity, KE, and TidalTensor parity
         idb0 = fb["PartType0/ParticleIDs"][:]
         idu0 = fu["PartType0/ParticleIDs"][:]
         ob0 = np.argsort(idb0)
@@ -762,7 +762,7 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
         assert dtid_med < 0.05, f"Regime 7 gas TidalTensor median drift too large: {dtid_med:.3e}"
         assert dtid_p95 < 0.25, f"Regime 7 gas TidalTensor p95 drift too large: {dtid_p95:.3e}"
 
-        # Stars: ML_DEEP_ORBIT promotes inner cusp across ~3-4 orbits; verify bulk KE and r50 structure
+        # Stars: GRAVITY_DEEP_ORBIT promotes inner cusp across ~3-4 orbits; verify bulk KE and r50 structure
         idb4 = fb["PartType4/ParticleIDs"][:]
         idu4 = fu["PartType4/ParticleIDs"][:]
         ob4 = np.argsort(idb4)
@@ -785,7 +785,7 @@ def test_regime7_atfu_jerk_and_tidal_gas_limiters(tmp_path):
 
 def test_regime7b_fail_closed_refusal_ags_tidal_criterion(tmp_path):
     """Regime 7b (Row h): Verifies fail-closed compile+runtime refusal of both
-    ML_SHARED_FIELD_PATCHES (L0) and ML_SFP_SPARSE_POISSON (S1) when
+    GRAVITY_SHARED_FIELD_PATCHES (L0) and GRAVITY_SFP_SPARSE_POISSON (S1) when
     ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION is enabled (0 patches, 0 saved walks)."""
     bdir = tmp_path / "bins_ags_tidal"
     bdir.mkdir()
@@ -800,7 +800,7 @@ def test_regime7b_fail_closed_refusal_ags_tidal_criterion(tmp_path):
         "KERNEL_FUNCTION=3",
         "GRAVITY_NOT_PERIODIC",
         "IO_SUPPRESS_TIMEBIN_STDOUT=15",
-        "ML_NBODY_ACCELERATION",
+        "GRAVITY_NBODY_ACCELERATION",
         "ML_NEURAL_POTENTIAL",
     ]) + "\n"
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_ags_tidal_union"))
@@ -826,10 +826,10 @@ def test_regime7b_fail_closed_refusal_ags_tidal_criterion(tmp_path):
     assert "Final time=" in out, f"Regime 7b did not finish cleanly:\n{out[-1200:]}"
     # Both L0 and S1 print summaries iff (patches > 0 || elig/cand > 0); under
     # ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION every particle must be refused fail-closed.
-    assert "ML_SHARED_FIELD_PATCHES summary:" not in out, (
+    assert "GRAVITY_SHARED_FIELD_PATCHES summary:" not in out, (
         f"Regime 7b expected L0 fail-closed refusal (0 eligible walks/patches), got:\n{out[-1200:]}"
     )
-    assert "ML_SFP_SPARSE_POISSON summary:" not in out, (
+    assert "GRAVITY_SFP_SPARSE_POISSON summary:" not in out, (
         f"Regime 7b expected S1 fail-closed refusal (0 candidate walks/patches), got:\n{out[-1200:]}"
     )
     print(f"\n[Regime 7b AGS_TIDAL_REFUSAL] wall={wall:.2f}s L0=refused(0 elig) S1=refused(0 cand)")
@@ -866,7 +866,7 @@ def _sample_plummer(n, m_tot, a, rng, G=43007.1):
 
 def test_regime8_idealized_deep_cusp_multi_orbit(collisionless_bins, tmp_path):
     """Regime 8: Multi-orbit gravity-dominated deep-hierarchy Hernquist cusp with
-    ML_NBODY_ACCELERATION + ML_NEURAL_POTENTIAL on 2 MPI ranks (matched physical time & accuracy)."""
+    GRAVITY_NBODY_ACCELERATION + ML_NEURAL_POTENTIAL on 2 MPI ranks (matched physical time & accuracy)."""
     base_bin, union_bin = collisionless_bins
     rng = np.random.default_rng(108)
     x_c, v_c, m_c = _sample_hernquist(2000, 1.0, 0.05, rng)
@@ -889,9 +889,9 @@ def test_regime8_idealized_deep_cusp_multi_orbit(collisionless_bins, tmp_path):
         walls[tag] = wall
         outs[tag] = out
 
-    m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+)", outs["union"])
+    m_do = re.search(r"GRAVITY_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+)", outs["union"])
     assert m_do is not None and int(m_do.group(1)) >= 10 and int(m_do.group(2)) > 0, (
-        f"ML_DEEP_ORBIT did not promote particles:\n{outs['union'][-1000:]}"
+        f"GRAVITY_DEEP_ORBIT did not promote particles:\n{outs['union'][-1000:]}"
     )
     assert int(m_do.group(3)) == 0, f"Expected 0 stragglers, got {m_do.group(3)}"
     speedup = walls["base"] / max(walls["union"], 1e-6)
@@ -971,7 +971,7 @@ def test_regime10_adaptive_gas_softening_in_dense_star_cluster(tmp_path):
         "GRAVITY_NOT_PERIODIC",
         "IO_SUPPRESS_TIMEBIN_STDOUT=15",
     ]) + "\n"
-    union_cfg = base_cfg + "ML_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
+    union_cfg = base_cfg + "GRAVITY_NBODY_ACCELERATION\nML_NEURAL_POTENTIAL\n"
     base_bin = _build_variant(base_cfg, str(bdir / "GIZMO_ags_base"))
     union_bin = _build_variant(union_cfg, str(bdir / "GIZMO_ags_union"))
 
@@ -1001,10 +1001,10 @@ def test_regime10_adaptive_gas_softening_in_dense_star_cluster(tmp_path):
         outs[tag] = out
 
     m_spp_all = re.findall(
-        r"ML_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+)\].*saved=(\d+) \[gas=(\d+)\]",
+        r"GRAVITY_SFP_SPARSE_POISSON summary: patches=(\d+) \(acc=(\d+) \[gas=(\d+)\].*saved=(\d+) \[gas=(\d+)\]",
         outs["union"],
     )
-    assert len(m_spp_all) > 0, f"Regime 10: missing ML_SFP_SPARSE_POISSON summary:\n{outs['union'][-1200:]}"
+    assert len(m_spp_all) > 0, f"Regime 10: missing GRAVITY_SFP_SPARSE_POISSON summary:\n{outs['union'][-1200:]}"
     m_spp = m_spp_all[-1]
     gas_acc_tot = int(m_spp[2])
     gas_saved_tot = int(m_spp[4])
@@ -1125,7 +1125,7 @@ def test_regime11_softening_halo_surrogate_dense_cluster(collisionless_bins, tmp
 def test_regime12_rotating_bar_corotating_frame(collisionless_bins, tmp_path):
     """Regime 12 (Row #5 rotating bar): Self-gravitating rotating m=2 triaxial bar (b/a=0.45,
     c/a=0.35, pattern speed Omega_p around z) embedded in a spherical DM halo on 2 MPI ranks.
-    Verifies that ML_DEEP_ORBIT's co-rotating frame (omega_p + ml_rodrigues_rotate_dev) preserves
+    Verifies that GRAVITY_DEEP_ORBIT's co-rotating frame (omega_p + ml_rodrigues_rotate_dev) preserves
     m=2 bar amplitude A_2, bar phase, half-mass radius, and kinetic energy without bar damping."""
     base_bin, union_bin = collisionless_bins
     rng = np.random.default_rng(1012)
@@ -1160,9 +1160,9 @@ def test_regime12_rotating_bar_corotating_frame(collisionless_bins, tmp_path):
         walls[tag] = wall
         outs[tag] = out
 
-    m_do = re.search(r"ML_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+).*rot_wins=(\d+)", outs["union"])
+    m_do = re.search(r"GRAVITY_DEEP_ORBIT summary: windows=(\d+).*promoted_parts=(\d+) stragglers=(\d+).*rot_wins=(\d+)", outs["union"])
     assert m_do is not None and int(m_do.group(1)) >= 5 and int(m_do.group(2)) > 0, (
-        f"Regime 12: ML_DEEP_ORBIT did not open windows on rotating bar:\n{outs['union'][-1000:]}"
+        f"Regime 12: GRAVITY_DEEP_ORBIT did not open windows on rotating bar:\n{outs['union'][-1000:]}"
     )
     assert int(m_do.group(3)) == 0, f"Regime 12: expected 0 stragglers, got {m_do.group(3)}"
     assert int(m_do.group(4)) > 0, f"Regime 12: expected nonzero co-rotating bar windows (rot_wins > 0), got {m_do.group(4)}"

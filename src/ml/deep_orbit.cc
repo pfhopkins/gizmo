@@ -1,4 +1,4 @@
-/* Multi-Center On-the-Fly Learned Potential Deep-Rung Orbit Accelerator (ML_DEEP_ORBIT).
+/* Multi-Center On-the-Fly Learned Potential Deep-Rung Orbit Accelerator (GRAVITY_DEEP_ORBIT).
  *
  * Zero bytes added to particle_data. Eliminates deep-rung tiny-step global sync-points
  * by promoting deep-rung collisionless particles (Type 1..4, native_bin < B_cut) to B_cut,
@@ -25,11 +25,13 @@
 #include "../system/gpu_particles_arena.h"
 #include "../core/proto.h"
 
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 
 #include "deep_orbit.h"
 #include "ml_device_arena.h"
+#ifdef ML_NEURAL_POTENTIAL
 #include "ml_engine.h"
+#endif
 #include "ml_solvers.h"
 
 namespace {
@@ -2480,6 +2482,7 @@ void ml_deep_orbit_open_windows(void)
             auto d_in    = g_do_in.d;
             auto d_meta  = g_do_meta.d;
             auto d_out   = g_do_out.d;
+            GIZMO_GPU_ENSURE_ALL_FRESH();
 #ifdef ML_NEURAL_POTENTIAL
             if(any_neural_active) {
                 const int n_pk_copy = std::min(n_peaks, DO_MAX_PEAKS);
@@ -2851,7 +2854,7 @@ void ml_deep_orbit_finalize(void)
     double tloc[2] = {g_time_fit, g_time_sub}, tmax[2] = {0.0, 0.0};
     MPI_Reduce(tloc, tmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        printf("ML_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld rej_r=%lld rej_rel=%lld maxrank_s(fit=%.2f sub=%.2f) rot_wins=%lld fit(att=%lld ok=%lld rej_med=%lld)\n",
+        printf("GRAVITY_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld rej_r=%lld rej_rel=%lld maxrank_s(fit=%.2f sub=%.2f) rot_wins=%lld fit(att=%lld ok=%lld rej_med=%lld)\n",
                g_stat_windows, (double)g_stat_peaks_fit / std::max(g_stat_windows, 1LL),
                glob[1], glob[3], glob[4], glob[5], glob[6], tmax[0], tmax[1], g_stat_rot_windows, glob[7], glob[8], glob[9]);
         fflush(stdout);
@@ -2877,4 +2880,4 @@ void ml_deep_orbit_snapshot_end(void) {}
 void ml_deep_orbit_release_device_pools(void) {}
 void ml_deep_orbit_finalize(void) {}
 
-#endif /* ML_DEEP_ORBIT */
+#endif /* GRAVITY_DEEP_ORBIT */

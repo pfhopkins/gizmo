@@ -1,13 +1,13 @@
-/* Sparse Poisson-Aware Smooth Field Patches (ML_SFP_SPARSE_POISSON).
+/* Sparse Poisson-Aware Smooth Field Patches (GRAVITY_SFP_SPARSE_POISSON).
  *
- * Companion tier to dense softening-overlapping patches (ML_SHARED_FIELD_PATCHES)
+ * Companion tier to dense softening-overlapping patches (GRAVITY_SHARED_FIELD_PATCHES)
  * targeting sparse d_nn > h_soft collisionless regions where discrete N-body tidal
  * tensors have large Poisson shot noise. Uses Huber-IRLS curl-free Ridge-Phi_3
  * (19 params, K_fit=24 + K_hold=8 = 32 anchors, N_min=64) in Kokkos::TeamPolicy
  * with shared ml_solvers.h Cholesky and an all-source device octree clump veto.
  */
-#ifndef GIZMO_ML_SFP_SPARSE_POISSON_H
-#define GIZMO_ML_SFP_SPARSE_POISSON_H
+#ifndef GIZMO_GRAVITY_SFP_SPARSE_POISSON_H
+#define GIZMO_GRAVITY_SFP_SPARSE_POISSON_H
 
 #include <vector>
 
@@ -19,4 +19,4 @@ void ml_sfp_sparse_post_finalize(void);
 void ml_sfp_sparse_release_device_pools(void);
 void ml_sfp_sparse_finalize(void);
 
-#endif /* GIZMO_ML_SFP_SPARSE_POISSON_H */
+#endif /* GIZMO_GRAVITY_SFP_SPARSE_POISSON_H */

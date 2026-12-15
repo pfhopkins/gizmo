@@ -9,7 +9,7 @@
 #include <sys/types.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -216,7 +216,7 @@ void savepositions(int num)
         ngroups = All.NumFilesPerSnapshot / All.NumFilesWrittenInParallel;
         if((All.NumFilesPerSnapshot % All.NumFilesWrittenInParallel)) {ngroups++;}
 
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_snapshot_begin();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -236,7 +236,7 @@ void savepositions(int num)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_snapshot_end();
 #endif
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_snapshot_end();
 #endif
 

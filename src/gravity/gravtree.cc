@@ -491,7 +491,7 @@ gravity_walk_attempt:
         #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
 #endif
         for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
-#ifdef ML_SHARED_FIELD_PATCHES
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
         if(Ewald_iter == 0) {ml_sfp_select_and_mask(ProcessedFlag);}
 #endif
         BufferCollisionFlag = 0; /* set to zero before operations begin */
@@ -534,7 +534,7 @@ gravity_walk_attempt:
             }
         }
         gravity_walk_workspace_allocate(host_candidates);
-#ifdef ML_SHARED_FIELD_PATCHES
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
         bool sfp_fit_done = (Ewald_iter != 0);
 #endif
 
@@ -602,7 +602,7 @@ gravity_walk_attempt:
              * point, the GIZMO_GPU_ARENA_DEBUG=1 byte-compare guard will abort
              * with the site name -- rely on that trip wire instead of a
              * cargo-cult invalidate. */
-#ifdef ML_SHARED_FIELD_PATCHES
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
             if(!sfp_fit_done && NextParticle >= GravPrimaryLoopLen)
             {
                 sfp_fit_done = true;
@@ -1047,7 +1047,7 @@ gravity_walk_attempt:
 #endif
 
     } /* end of loop over active particles*/
-#ifdef ML_SHARED_FIELD_PATCHES
+#ifdef GRAVITY_SHARED_FIELD_PATCHES
     ml_sfp_post_finalize();
 #endif
 

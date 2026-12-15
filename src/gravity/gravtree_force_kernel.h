@@ -244,7 +244,7 @@ int grav_apply_foreign_leaf_identity(int leaf_tag, int leaf_type, double leaf_ze
 
 
 /* Single-Source-of-Truth (SSOT) adaptive-softening zeta pair acceleration correction
- * (shared by grav_force_pair and ML_SHARED_FIELD_PATCHES AGS near/far split). */
+ * (shared by grav_force_pair and GRAVITY_SHARED_FIELD_PATCHES AGS near/far split). */
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
 KOKKOS_INLINE_FUNCTION double
 grav_ags_zeta_pair_corr(double r, double pmass, double mass,

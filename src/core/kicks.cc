@@ -7,7 +7,7 @@
 #include "../core/proto.h"
 #undef KOKKOS_INLINE_FUNCTION
 #include "kick_functions.h" /* do_the_kick_impl, do_kick_for_extra_physics_impl, set_predicted_quantities_for_extra_physics_impl */
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
@@ -344,7 +344,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
     struct DriftKickTableView tables = drift_kick_table_view_host();
     struct EosTableView eos_tables = eos_tables_view();
     bool skip_grav_kick = false;
-#ifdef ML_DEEP_ORBIT
+#ifdef GRAVITY_DEEP_ORBIT
     if((mode == 0 && ml_deep_orbit_is_opening_member(i)) ||
        (mode == 1 && ml_deep_orbit_is_closing_member(i))) {skip_grav_kick = true;}
 #endif

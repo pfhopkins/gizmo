@@ -1,6 +1,6 @@
-/* Sparse Poisson-Aware Smooth Field Patches (ML_SFP_SPARSE_POISSON / ML_SFP_SPARSE_SHADOW).
+/* Sparse Poisson-Aware Smooth Field Patches (GRAVITY_SFP_SPARSE_POISSON).
  *
- * Unified SSOT companion to ML_SHARED_FIELD_PATCHES targeting sparse d_nn >> h_soft
+ * Unified SSOT companion to GRAVITY_SHARED_FIELD_PATCHES targeting sparse d_nn >> h_soft
  * collisionless galaxies. Zero bytes added to particle_data.
  *
  * Device execution (Kokkos::DefaultExecutionSpace):
@@ -39,7 +39,7 @@
 #include "../gravity/pm_highres_region.h"
 #endif
 
-#if defined(ML_SHARED_FIELD_PATCHES) && defined(ML_SFP_SPARSE_POISSON) && defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
+#if defined(GRAVITY_SHARED_FIELD_PATCHES) && defined(GRAVITY_SFP_SPARSE_POISSON) && defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
 
 #include "ml_solvers.h"
 #include "ml_device_arena.h"
@@ -128,7 +128,7 @@ static void print_startup_banner_once(const char *status_msg)
     if(g_banner_printed) {return;}
     g_banner_printed = true;
     if(ThisTask == 0) {
-        printf("ML_SFP_SPARSE (%s): %s\n", SPP_SHADOW_ONLY ? "SHADOW-ONLY" : "LIVE", status_msg);
+        printf("GRAVITY_SFP_SPARSE (%s): %s\n", SPP_SHADOW_ONLY ? "SHADOW-ONLY" : "LIVE", status_msg);
         fflush(stdout);
     }
 }
@@ -640,7 +640,7 @@ static void print_spp_summary(void)
     double tloc[3] = {g_time_sel, g_time_fit, g_stat_sh_max}, tmax[3] = {0.0, 0.0, 0.0};
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[1] > 0)) {
-        printf("ML_SFP_SPARSE_%s summary: patches=%lld (acc=%lld [gas=%lld] rej=%lld | pre_rej: oct=%lld vox=%lld 3d=%lld | oct_path: dev=%lld host=%lld | "
+        printf("GRAVITY_SFP_SPARSE_%s summary: patches=%lld (acc=%lld [gas=%lld] rej=%lld | pre_rej: oct=%lld vox=%lld 3d=%lld | oct_path: dev=%lld host=%lld | "
                "gate_ovlp: nan=%lld fit=%lld med=%lld gen=%lld bias=%lld coh=%lld var=%lld untrim=%lld phi=%lld tid=%lld sink=%lld jerk=%lld) "
                "walks(cand=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) halo(acc=%lld rej=%lld skip=%lld) rej(pre/sink/chol/oob/frc/phi/tid/jerk)=%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld crit_rank(%lld->%lld, %.2fx) maxrank_s(sel=%.2f fit=%.2f)\n",
                SPP_SHADOW_ONLY ? "SHADOW" : "POISSON",
@@ -652,7 +652,7 @@ static void print_spp_summary(void)
                (double)g_stat_crit_cand / std::max(g_stat_crit_after, 1LL),
                tmax[0], tmax[1]);
         if(glob[1] > 0) {
-            printf("ML_SFP_SPARSE_%s levels(acc/rej):", SPP_SHADOW_ONLY ? "SHADOW" : "POISSON");
+            printf("GRAVITY_SFP_SPARSE_%s levels(acc/rej):", SPP_SHADOW_ONLY ? "SHADOW" : "POISSON");
             for(int l = 0; l < SPP_N_LEVELS; l++) {
                 printf(" L%d(%.0fh)=%lld/%lld", l, SPP_BASE_MULT * (double)(1 << l),
                        glob[N_BASE + l], glob[N_BASE + SPP_N_LEVELS + l]);
@@ -1098,6 +1098,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 const integertime        ti_now     = All.Ti_Current;
                 const bool               all_curr   = tree_all_current;
                 const DriftKickTableView dtab_snap  = drift_tables;
+                GIZMO_GPU_ENSURE_ALL_FRESH();
 
                 Kokkos::parallel_for("ml_spp_dev_octree_clump", Kokkos::RangePolicy<SppExecSpace>(exec, 0, n_runs),
                 KOKKOS_LAMBDA(const int ri) {
@@ -2827,6 +2828,7 @@ void ml_sfp_sparse_release_device_pools(void)
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_spp_drift_table_dev);
         g_spp_drift_table_dev = nullptr;
     }
+    ml_halo_surrogate_release_device_pools();
 }
 
 void ml_sfp_sparse_finalize(void)
@@ -2844,4 +2846,4 @@ void ml_sfp_sparse_post_finalize(void) {}
 void ml_sfp_sparse_release_device_pools(void) {}
 void ml_sfp_sparse_finalize(void) {}
 
-#endif /* ML_SHARED_FIELD_PATCHES && (ML_SFP_SPARSE_POISSON || ML_SFP_SPARSE_SHADOW) */
+#endif /* GRAVITY_SHARED_FIELD_PATCHES && GRAVITY_SFP_SPARSE_POISSON */
