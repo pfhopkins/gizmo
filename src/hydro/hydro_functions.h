@@ -26,6 +26,7 @@
 #endif
 
 #include "../core/wakeup_sidecar.h"
+#include "../mesh/ghost_writeback.h"
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
 /* Pair-core adapters may perform the same wakeup atomics as the outer pair
@@ -112,7 +113,8 @@ void hydro_accumulate_neighbor(
     const WakeupDirtyDeviceView &WakeupDirty_view, int substep_mode, double *substep_vsig,
     const struct hydro_row_precomp &precomp,
     struct transport_substep_pair_geom *substep_geom = nullptr,
-    struct particle_data *P_write = nullptr)
+    struct particle_data *P_write = nullptr,
+    const HydroGhostTouches &ghost_touches = {})
 {
     int k;
     if(substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin])) return;
@@ -416,7 +418,7 @@ void hydro_accumulate_neighbor(
                                          face_vel_i, face_vel_j, face_area_dot_vel,
                                          mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out,
                                          substep_first_no_riemann ? HYDRO_PAIR_SUBSTEP_LATER : substep_mode,
-                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view, P_write);
+                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view, P_write, ghost_touches);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
@@ -680,9 +682,11 @@ void hydro_accumulate_neighbor(
         if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {
             /* i has shorter timestep: both sides get full flux */
             HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(-dmass_holder));
+            hydro_ghost_touch(ghost_touches, j);
         } else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {
             /* equal timesteps: each side applies half so the pair sums to full */
             HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(-0.5 * dmass_holder));
+            hydro_ghost_touch(ghost_touches, j);
         }
         /* if dt_i > dt_j: j will handle this pair when it's active */
     }
@@ -698,6 +702,7 @@ void hydro_accumulate_neighbor(
             HYDRO_ATOMIC_MAX(&P_wakeup[j].wakeup, wakeup_val);
             if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
             wakeup_sidecar_mark_device(WakeupDirty_view, j);
+            hydro_ghost_touch(ghost_touches, j);
         }
     }
 

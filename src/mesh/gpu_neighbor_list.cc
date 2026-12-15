@@ -3430,7 +3430,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *a
                            int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
                            double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
                            const char *caller_label, double j_kernel_radius_scale, mode_b_radius_policy_t radius_policy,
-                           int64_t max_pairs, int *fit_sources, bool recycle_csr = false);
+                           int64_t max_pairs, int *fit_sources, bool recycle_csr = false, bool canonical_query_rows = false);
 void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         int *active_indices_host, int num_active,
                         int search_mode, int type_bitmask,
@@ -3460,7 +3460,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                            double j_kernel_radius_scale,
                            mode_b_radius_policy_t radius_policy,
                            int64_t max_pairs,
-                           int *fit_sources, bool recycle_csr)
+                           int *fit_sources, bool recycle_csr, bool canonical_query_rows)
 {
     if(fit_sources) {*fit_sources = num_active;}
 
@@ -3811,6 +3811,28 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
      * read its stored position, and a prediction here would put the list in a frame of its own.  A source at
      * any other position passes it (source_positions_host). */
     long queries_not_current = 0;
+    if(canonical_query_rows) {
+        using namespace particle_arena;
+        auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "ngl_build_query_rows");
+        const auto *p = phase.p;
+        const int *rows = gnl->d_active;
+        const bool require_current = !callers_array;
+        try {
+            Kokkos::parallel_reduce("ngl_build_query_rows", num_active,
+                KOKKOS_LAMBDA(int aa, long &bad) {
+                    const int i = rows[aa];
+                    d_radii[aa] = (double)p[i].KernelRadius;
+                    const size_t off = (size_t)aa * 3;
+                    for(int k = 0; k < 3; ++k) {d_source_pos[off + k] = p[i].Pos[k];}
+                    if(require_current && p[i].Ti_current != t_now) {++bad;}
+                }, queries_not_current);
+            if(gizmo_gpu_check_last_error("ngl_build_query_rows", num_active)) {queries_not_current = num_active;}
+        } catch(...) {
+            Kokkos::fence("ngl_build_query_rows_recover");
+            queries_not_current = num_active;
+        }
+        device_end(phase);
+    } else {
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(+:queries_not_current)
 #endif
@@ -3823,6 +3845,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             if(!callers_array && P_shared[i].Ti_current != t_now) {queries_not_current++;}
             for(int k = 0; k < 3; k++) {d_source_pos[aa*3 + k] = (double)P_shared[i].Pos[k];}
         }
+    }
     }
     if(queries_not_current > 0) {
         if(host_ngl) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos); Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);}
@@ -4476,7 +4499,12 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
      * RADIUS SEMANTICS: pass EXPLICIT raw per-active radii (P[i].KernelRadius)
      * so search_radius_factor multiplies the RAW kernel radius, as the runner
      * Spec path does with its explicit fac*raw radii. */
+    const bool canonical_query_rows = !copy_host_neighbors && keep_device
+        && !gizmo_gpu_default_space_is_host() && gizmo_particle_storage_device_reads_in_place();
     std::vector<double> symlist_raw_radii;
+    if(canonical_query_rows) {
+        raw_radii_out = nullptr;
+    } else {
     if(!raw_radii_out) {
         symlist_raw_radii.resize((num_active > 0) ? (size_t)num_active : 1);
         raw_radii_out = symlist_raw_radii.data();
@@ -4487,11 +4515,12 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
     for(int aa = 0; aa < num_active; aa++) {
         raw_radii_out[aa] = (double)P_shared[active_indices[aa]].KernelRadius;
     }
+    }
     gpu_neighbor_list_t gpu_nl;
     ngl_build_impl(P_shared, num_total, active_indices, num_active,
                    NGB_SEARCH_SYMMETRIC, 1, &gpu_nl, gpu_step_sidx_ptr(),
                    search_radius_factor, raw_radii_out, nullptr, "symlist",
-                   search_radius_factor, MODE_B_RADIUS_DEFAULT, -1, nullptr, keep_device != nullptr);
+                   search_radius_factor, MODE_B_RADIUS_DEFAULT, -1, nullptr, keep_device != nullptr, canonical_query_rows);
 
 
     out->num_active = num_active;

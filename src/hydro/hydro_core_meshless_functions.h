@@ -86,9 +86,11 @@ void hydro_core_meshless_compute_pair(
     int *TimeBinActive_arr,
     int *NeedToWakeup_flag,
     const WakeupDirtyDeviceView &WakeupDirty_view,
-    struct particle_data *P_write = nullptr)
+    struct particle_data *P_write = nullptr,
+    const HydroGhostTouches &ghost_touches = {})
 {
 #ifndef HYDRO_SPH
+    (void)ghost_touches;
     int k;
     double s_star_ij, s_i, s_j, dummy_pressure;
     double distance_from_i[3], distance_from_j[3];
@@ -270,6 +272,7 @@ void hydro_core_meshless_compute_pair(
             HYDRO_ATOMIC_MAX(&P_wakeup[j].wakeup, wakeup_val);
             if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
             wakeup_sidecar_mark_device(WakeupDirty_view, j);
+            hydro_ghost_touch(ghost_touches, j);
         }
     }
 #endif

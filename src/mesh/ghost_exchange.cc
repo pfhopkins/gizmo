@@ -35,9 +35,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <Kokkos_Core.hpp>
+#include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_error_check.h"
+#include "../core/timestep_control.h"
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_alltoallv_typed.h"
 #include "gpu_neighbor_list.h" /* gpu_sidx_ghost_pool_cleanup */
@@ -93,6 +97,9 @@ struct GxCorridorDiag {
     double accept_rows = 0, payload_mpi = 0;
     double query_build = 0, supply_cache = 0, walk_pro = 0, env_prep = 0;
     double post_disc = 0, post_pay = 0;
+    long long refresh_device_send = 0, refresh_device_recv = 0;
+    long long refresh_host_send = 0, refresh_host_recv = 0;
+    long long refresh_payload_copy = 0;
 };
 static GxCorridorDiag g_gx_corridor_diag;
 
@@ -128,12 +135,28 @@ static void gx_corridor_diag_report()
     if(d.calls % 100 != 0) {return;}
     const double local_times[4] = {d.sender_walk, d.env_prep, d.recv_gpu, d.post_pay};
     const long long local_counts[4] = {d.gpu_sender_ok, d.gpu_sender_declined, d.gpu_sender_fb_q, d.vol_aborts};
+    const long long local_wire[5] = {d.refresh_device_send, d.refresh_device_recv,
+        d.refresh_host_send, d.refresh_host_recv, d.refresh_payload_copy};
+    long long sum_wire[5], max_wire[5];
     double sum_times[4], max_times[4];
     long long max_counts[4];
     MPI_Reduce(local_times, sum_times, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(local_times, max_times, 4, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(local_counts, max_counts, 4, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+#ifdef OTH_P0_SCOREBOARD
+    MPI_Reduce(local_wire, sum_wire, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(local_wire, max_wire, 5, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+#else
+    (void)local_wire; (void)sum_wire; (void)max_wire;
+#endif
     if(ThisTask != 0) {return;}
+#ifdef OTH_P0_SCOREBOARD
+    printf("..gi_corridor_refresh_bytes (cumulative rank mean/max): device_send=%.1f/%lld device_recv=%.1f/%lld "
+           "host_send=%.1f/%lld host_recv=%.1f/%lld payload_copy=%.1f/%lld\n",
+           (double)sum_wire[0] / NTask, max_wire[0], (double)sum_wire[1] / NTask, max_wire[1],
+           (double)sum_wire[2] / NTask, max_wire[2], (double)sum_wire[3] / NTask, max_wire[3],
+           (double)sum_wire[4] / NTask, max_wire[4]);
+#endif
     printf("..gi_corridor split (rank0, cum s, calls=%lld): sender_walk=%.6f env_mpi=%.6f recv_gpu=%.6f recv_host_walk=%.6f accept_rows=%.6f payload_mpi=%.6f recv_gpu_ok=%lld recv_gpu_dec_small=%lld recv_gpu_dec_undrift=%lld recv_gpu_dec_other=%lld\n",
            g_gx_corridor_diag.calls,
            g_gx_corridor_diag.sender_walk, g_gx_corridor_diag.env_mpi,
@@ -1077,8 +1100,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
     return 0;
 }
 
-/* Forward import owns this wire pool. Unfiltered refresh can also use it when
- * the stride pool is occupied or its capacity limit is too small. */
+/* Forward import owns this wire pool. */
 struct GxMpiBuffers {
     char *d_send_buf = nullptr;
     size_t d_send_cap = 0;
@@ -1384,13 +1406,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
              * peers interoperate transparently over gizmo_mpi_alltoallv_p2p. */
             const bool gpu_direct_elig = (!piggyback_home
                 && rec->pack_device != nullptr && rec->unpack_device != nullptr
-                && rec->unpack_batch == nullptr && rec->prepare_host_pack == nullptr
+                && rec->unpack_batch == nullptr && (rec->native_hydro || rec->prepare_host_pack == nullptr)
                 && gizmo_particle_storage_device_reads_in_place() != 0
                 && gizmo_gpu_is_host_backend() == 0
-                && gizmo_gpu_memory_is_host_coherent() == 0
+                && (rec->native_hydro || gizmo_gpu_memory_is_host_coherent() == 0)
                 && gizmo_mpi_gpu_direct_enabled() != 0
                 && round_send_count[ThisTask] == 0 && round_recv_count[ThisTask] == 0
-                && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)staged + (long long)staged_total));
+                && (rec->native_hydro || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)staged + (long long)staged_total)));
 
             bool use_dev_send = (gpu_direct_elig && staged > 0
                                  && rec->pack_device(nullptr, nullptr, 0, rb) != 0);
@@ -1602,6 +1624,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                 "gx_pack_and_forward_particle_exchange: device unpack failed",
                                 __FILE__, __LINE__, __FUNCTION__);
                         }
+                    } else if(unp_rc == 0 && rec->native_hydro) {
+                        local_exchange_ok = false;
+                        all_rounds_unpacked_on_device = false;
+                        gizmo_request_controlled_stop(90009001, "native corridor receive declined device unpack",
+                                                      __FILE__, __LINE__, __FUNCTION__);
                     } else if(unp_rc == 0) {
                         all_rounds_unpacked_on_device = false;
                         recv_rec = (char *) mymalloc("gx_fwd_rR_fb", (size_t)staged_total * rb);
@@ -2503,13 +2530,23 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         }
     } else {
         int gpu_q_ok = 0;
-        if(ActiveParticleList.size() <= (size_t)INT_MAX) {
+        StepActiveDeviceView active;
+        if(import_rec && import_rec->native_hydro && step_borrow_active_device(active)) {
+            if(active.count == 0) {
+                gpu_q_ok = 1;
+            } else {
+                gpu_q_ok = gizmo_gpu_build_queries_from_active(active.ids, active.count, request_mask, safety_factor,
+                                                               &local_queries, &n_local_queries, &q_bad, true);
+            }
+            OTH_HOT_DEP_IF(gpu_q_ok && n_local_queries > 0);
+        } else if(ActiveParticleList.size() <= (size_t)INT_MAX) {
             gpu_q_ok = gizmo_gpu_build_queries_from_active(
                 ActiveParticleList.data(), (int)ActiveParticleList.size(),
                 request_mask, safety_factor,
                 &local_queries, &n_local_queries, &q_bad);
         }
         if(!gpu_q_ok) {
+            step_materialize_active();
             OTH_HOST_ACQ_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
             OTH_HOT_DEP_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
             auto requests = [&](long kk) {
@@ -2858,7 +2895,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         if(s_gpu_direct_any_cached < 0) {
             int gpu_direct_local = (gizmo_particle_storage_device_reads_in_place() != 0
                 && gizmo_gpu_is_host_backend() == 0
-                && gizmo_gpu_memory_is_host_coherent() == 0
+                && (import_rec->native_hydro || gizmo_gpu_memory_is_host_coherent() == 0)
                 && gizmo_mpi_gpu_direct_enabled() != 0) ? 1 : 0;
             int gpu_direct_any = 0;
             MPI_Allreduce(&gpu_direct_local, &gpu_direct_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -3381,10 +3418,9 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
             const size_t peer_bytes = 5 * gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
             /* Limit unfiltered GPU-direct exchange to synchronous records that do not rely on
              * h_slots/unpack_batch/prepare_host_pack (excludes the substep flux record) and when
-             * no async stride exchange owns g_plan_bufs. Pre-allocate host metadata BEFORE the
+             * the corridor wire owner is idle. Pre-allocate host metadata BEFORE the
              * collective vote so no rank can throw std::bad_alloc mid-exchange. */
             const bool allow_unfilt_gpu_direct = (!pred
-                && ghost_refresh_stride_plan_has_pending_async() == 0
                 && (rec->pack_device != nullptr || rec->unpack_device != nullptr)
                 && rec->unpack_batch == nullptr
                 && rec->prepare_host_pack == nullptr);
@@ -3608,10 +3644,11 @@ struct GhostStridePeer {
 struct GhostStridePlan {
     int valid = 0;
     int n_classes = 0;
+    bool device_maps = false;
     unsigned long long epoch = 0;
+    particle_arena::LayoutStamp layout{};
     integertime built_ti = -1; /* collectively agreed All.Ti_Current at build admission */
     size_t max_rec_bytes = 0;
-    unsigned int seq = 0;
     std::vector<GhostStridePeer> peers;
     std::vector<int> send_slots;
     std::vector<int> recv_slots;
@@ -3627,8 +3664,6 @@ struct GhostStridePlan {
     size_t d_send_flat_cap[16] = {0};
     int   *d_recv_flat[16] = {nullptr};
     size_t d_recv_flat_cap[16] = {0};
-    std::vector<MPI_Request> reqs;
-    std::vector<MPI_Status>  statuses;
     /* One round in flight. Receives can be posted before the producer kernels. */
     int    async_prepared = 0;
     int    async_tag = 0;
@@ -3643,9 +3678,15 @@ struct GhostStridePlan {
     int    async_local_aborted = 0;
     int    async_testall_complete = 0;
 };
-/* Shared retained pinned host & device wire staging buffers (capped at 64 MiB each; shared
- * across g_stride_plan and g_corridor_plan so pinned/HBM wire memory is never duplicated). */
-struct GhostPlanBufPool : GxMpiBuffers {
+/* Stable wire ownership. Parking a corridor plan moves only its maps and stamps. */
+struct GhostPlanBuffers : GxMpiBuffers {
+    GhostPlanBuffers() = default;
+    GhostPlanBuffers(const GhostPlanBuffers &) = delete;
+    GhostPlanBuffers &operator=(const GhostPlanBuffers &) = delete;
+    unsigned int seq = 0;
+    unsigned int unfiltered_seq = 0;
+    std::vector<MPI_Request> reqs;
+    std::vector<MPI_Status> statuses;
     char  *send_buf = nullptr;
     size_t send_cap = 0;
     int    send_pinned = 0;
@@ -3660,7 +3701,7 @@ struct GhostPlanBufPool : GxMpiBuffers {
     } recv[2];
     int next_slot = 0;
 };
-static GhostPlanBufPool g_plan_bufs;
+static GhostPlanBuffers g_stride_bufs, g_corridor_bufs;
 static GhostStridePlan  g_stride_plan;
 static GhostStridePlan  g_corridor_plan, g_parked_corridor_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
@@ -3870,7 +3911,14 @@ static int gx_stride_ensure_dev_buf(char *&buf, size_t &cap, size_t need, const 
     return gizmo_gpu_grow_mpi_direct(buf, cap, need, label);
 }
 
-static int gx_plan_recv_slot_wait(GhostPlanBufPool::RecvSlot &slot)
+static bool gx_plan_grow_wire(GhostPlanBuffers &wire, char *&buf, size_t &cap, size_t need, const char *label)
+{
+    if(&wire == &g_stride_bufs) {return gx_stride_ensure_dev_buf(buf, cap, need, label);}
+    if(need <= cap) {return true;}
+    return gizmo_device_has_room(need, 0.5) && gizmo_gpu_grow_mpi_direct(buf, cap, need, label);
+}
+
+static int gx_plan_recv_slot_wait(GhostPlanBuffers::RecvSlot &slot)
 {
     if(!slot.in_use) {return 1;}
     if(slot.reader_done && gizmo_gpu_stream_event_sync(slot.reader_done) != 0) {return 0;}
@@ -3878,7 +3926,7 @@ static int gx_plan_recv_slot_wait(GhostPlanBufPool::RecvSlot &slot)
     return 1;
 }
 
-static int gx_plan_recv_slot_poll(GhostPlanBufPool::RecvSlot &slot)
+static int gx_plan_recv_slot_poll(GhostPlanBuffers::RecvSlot &slot)
 {
     if(!slot.in_use || !slot.reader_done) {return 1;}
     const int status = gizmo_gpu_stream_event_query(slot.reader_done);
@@ -3890,26 +3938,43 @@ static int gx_plan_recv_slot_poll(GhostPlanBufPool::RecvSlot &slot)
     return 1;
 }
 
-static int gx_plan_recv_acquire(size_t need, int &slot_idx, const char *label)
+static int gx_plan_recv_acquire(GhostPlanBuffers &wire, size_t need, int &slot_idx, const char *label)
 {
     for(int i = 0; i < 2; i++) {
-        if(!gx_plan_recv_slot_poll(g_plan_bufs.recv[i])) {return 0;}
+        if(!gx_plan_recv_slot_poll(wire.recv[i])) {return 0;}
     }
-    const int preferred = (g_plan_bufs.next_slot & 1);
+    const int preferred = (wire.next_slot & 1);
     int chosen = -1;
     for(int pass = 0; pass < 2; pass++) {
         const int i = (pass == 0) ? preferred : (1 - preferred);
-        if(!g_plan_bufs.recv[i].in_use) {chosen = i; break;}
+        if(!wire.recv[i].in_use) {chosen = i; break;}
+    }
+    if(&wire == &g_corridor_bufs && (chosen < 0 || wire.recv[chosen].cap < need)) {
+        for(int i = 0; i < 2; ++i) {
+            if(wire.recv[i].cap >= need && !wire.recv[i].in_use) {
+                chosen = i;
+                break;
+            }
+        }
+        if(chosen < 0 || wire.recv[chosen].cap < need) {
+            for(int i = 0; i < 2; ++i) {
+                if(wire.recv[i].cap >= need) {
+                    if(!gx_plan_recv_slot_wait(wire.recv[i])) {return 0;}
+                    chosen = i;
+                    break;
+                }
+            }
+        }
     }
     if(chosen < 0) {
         chosen = preferred;
-        if(!gx_plan_recv_slot_wait(g_plan_bufs.recv[chosen])) {return 0;}
+        if(!gx_plan_recv_slot_wait(wire.recv[chosen])) {return 0;}
     }
-    GhostPlanBufPool::RecvSlot &slot = g_plan_bufs.recv[chosen];
+    GhostPlanBuffers::RecvSlot &slot = wire.recv[chosen];
     if(slot.cap < need) {
         if(slot.in_use && !gx_plan_recv_slot_wait(slot)) {return 0;}
         /* Retain prior MPI-exposed VA until shutdown via gizmo_gpu_grow_mpi_direct (Cray GTL IPC safety). */
-        if(!gx_stride_ensure_dev_buf(slot.buf, slot.cap, need, label)) {return 0;}
+        if(!gx_plan_grow_wire(wire, slot.buf, slot.cap, need, label)) {return 0;}
     }
     if(!slot.reader_done) {
         slot.reader_done = gizmo_gpu_stream_event_create();
@@ -3919,10 +3984,10 @@ static int gx_plan_recv_acquire(size_t need, int &slot_idx, const char *label)
     return 1;
 }
 
-static int gx_plan_recv_slot_record(int slot_idx)
+static int gx_plan_recv_slot_record(GhostPlanBuffers &wire, int slot_idx)
 {
     if(slot_idx < 0 || slot_idx >= 2) {return 0;}
-    GhostPlanBufPool::RecvSlot &slot = g_plan_bufs.recv[slot_idx];
+    GhostPlanBuffers::RecvSlot &slot = wire.recv[slot_idx];
     if(!slot.reader_done) {
         slot.reader_done = gizmo_gpu_stream_event_create();
         if(!slot.reader_done) {return 0;}
@@ -3932,15 +3997,18 @@ static int gx_plan_recv_slot_record(int slot_idx)
         return gx_stride_fence_device_safe(fenced);
     }
     slot.in_use = 1;
-    g_plan_bufs.next_slot = 1 - slot_idx;
+    wire.next_slot = 1 - slot_idx;
     return 1;
 }
 
-static void gx_plan_recv_slots_release(void)
+static void gx_plan_recv_slots_release(GhostPlanBuffers &wire)
 {
     for(int i = 0; i < 2; i++) {
-        GhostPlanBufPool::RecvSlot &slot = g_plan_bufs.recv[i];
-        if(slot.in_use) {(void)gx_plan_recv_slot_wait(slot);}
+        GhostPlanBuffers::RecvSlot &slot = wire.recv[i];
+        if(!gx_plan_recv_slot_wait(slot)) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "ghost receive slot did not drain at shutdown",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         if(slot.reader_done) {gizmo_gpu_stream_event_destroy(slot.reader_done); slot.reader_done = nullptr;}
         if(slot.buf) {
             gizmo_gpu_free_mpi_direct(slot.buf);
@@ -3949,7 +4017,7 @@ static void gx_plan_recv_slots_release(void)
         }
         slot.in_use = 0;
     }
-    g_plan_bufs.next_slot = 0;
+    wire.next_slot = 0;
 }
 
 static int gx_plan_ensure_dev_flat(GhostStridePlan &plan, int c_idx, const int *sflat, int tot_send, const int *rflat, int tot_recv)
@@ -3964,18 +4032,19 @@ static int gx_plan_ensure_dev_flat(GhostStridePlan &plan, int c_idx, const int *
     const size_t proj_s_bytes = (need_s_bytes > cur_s_bytes) ? need_s_bytes : cur_s_bytes;
     const size_t proj_r_bytes = (need_r_bytes > cur_r_bytes) ? need_r_bytes : cur_r_bytes;
     const size_t cur_c_bytes = cur_s_bytes + cur_r_bytes;
-    size_t other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
+    auto plan_dev_flat_bytes = [](const GhostStridePlan &p) -> size_t {
+        size_t total = 0;
+        for(int c = 0; c < 16; c++) {total += (p.d_send_flat_cap[c] + p.d_recv_flat_cap[c]) * sizeof(int);}
+        return total;
+    };
+    size_t other_bytes = plan_dev_flat_bytes(plan) - cur_c_bytes;
     int fenced = 0;
     if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
         for(int c = 0; c < 16; c++) {
-            if(&plan == &g_stride_plan && c == c_idx) {continue;}
-            if(!g_stride_plan.dev_flat_built[c]) {if(!gx_plan_free_dev_flat_class(g_stride_plan, c, fenced)) {return 0;}}
+            if(c == c_idx) {continue;}
+            if(!plan.dev_flat_built[c]) {if(!gx_plan_free_dev_flat_class(plan, c, fenced)) {return 0;}}
         }
-        for(int c = 0; c < 16; c++) {
-            if(&plan == &g_corridor_plan && c == c_idx) {continue;}
-            if(!g_corridor_plan.dev_flat_built[c]) {if(!gx_plan_free_dev_flat_class(g_corridor_plan, c, fenced)) {return 0;}}
-        }
-        other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
+        other_bytes = plan_dev_flat_bytes(plan) - cur_c_bytes;
     }
     if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return 0;}
     const size_t add_s = (ns > plan.d_send_flat_cap[c_idx]) ? need_s_bytes : 0;
@@ -4067,8 +4136,9 @@ double ghost_refresh_subcycle_work_scale(void)
 
 void ghost_plan_device_recv_fenced(void)
 {
-    g_plan_bufs.recv[0].in_use = 0;
-    g_plan_bufs.recv[1].in_use = 0;
+    for(auto *wire : {&g_stride_bufs, &g_corridor_bufs}) {
+        for(auto &slot : wire->recv) {slot.in_use = 0;}
+    }
 }
 
 static size_t gx_plan_flat_class_cap_bytes(const GhostStridePlan &plan, int c)
@@ -4096,14 +4166,14 @@ static void gx_plan_flat_release_class(GhostStridePlan &plan, int c)
     std::vector<int>().swap(plan.recv_peer_off[c]);
 }
 
-static void gx_plan_clear_single(GhostStridePlan &plan, int &dev_fenced)
+static void gx_plan_clear_single(GhostStridePlan &plan, GhostPlanBuffers &wire, int &dev_fenced)
 {
     if(plan.async_prepared) {
         (void)ghost_refresh_stride_plan_begin_async(plan.async_c_idx, plan.async_rb, 1);
     }
     if(plan.async_pending) {
-        if(plan.async_n_req > 0 && !plan.reqs.empty()) {
-            MPI_Waitall(plan.async_n_req, plan.reqs.data(), plan.statuses.data());
+        if(plan.async_n_req > 0 && !wire.reqs.empty()) {
+            MPI_Waitall(plan.async_n_req, wire.reqs.data(), wire.statuses.data());
         }
         plan.async_pending = 0;
         plan.async_n_req = 0;
@@ -4112,12 +4182,19 @@ static void gx_plan_clear_single(GhostStridePlan &plan, int &dev_fenced)
         plan.async_local_aborted = 0;
         plan.async_testall_complete = 0;
     }
+    for(auto &slot : wire.recv) {
+        if(!gx_plan_recv_slot_wait(slot)) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "ghost plan reader drain failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
     plan.valid = 0;
     plan.n_classes = 0;
+    plan.device_maps = false;
     plan.epoch = 0;
     plan.built_ti = -1;
+    plan.layout = {};
     plan.max_rec_bytes = 0;
-    plan.seq = 0;
     plan.peers.clear();
     plan.send_slots.clear();
     plan.recv_slots.clear();
@@ -4133,7 +4210,8 @@ static void gx_plan_clear_single(GhostStridePlan &plan, int &dev_fenced)
             plan.recv_peer_off[c].clear();
         }
     }
-    const size_t dev_flat_cap_bytes = gx_stride_dev_flat_total_cap_bytes();
+    size_t dev_flat_cap_bytes = 0;
+    for(int c = 0; c < 16; c++) {dev_flat_cap_bytes += (plan.d_send_flat_cap[c] + plan.d_recv_flat_cap[c]) * sizeof(int);}
     for(int c = 0; c < 16; c++) {
         if(dev_flat_cap_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
             gx_plan_free_dev_flat_class(plan, c, dev_fenced);
@@ -4143,33 +4221,28 @@ static void gx_plan_clear_single(GhostStridePlan &plan, int &dev_fenced)
     }
 }
 
+static void gx_plan_trim_host(GhostPlanBuffers &wire, bool shutdown)
+{
+    if(shutdown || wire.send_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
+        gx_stride_free_buf(wire.send_buf, wire.send_cap, wire.send_pinned);
+    }
+    if(shutdown || wire.recv_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
+        gx_stride_free_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned);
+    }
+}
+
 void ghost_corridor_plan_clear(void)
 {
     int dev_fenced = 0;
-    gx_plan_clear_single(g_corridor_plan, dev_fenced);
-    if(!g_stride_plan.valid && !g_parked_corridor_plan.valid) {
-        if(g_plan_bufs.send_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
-            gx_stride_free_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned);
-        }
-        if(g_plan_bufs.recv_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
-            gx_stride_free_buf(g_plan_bufs.recv_buf, g_plan_bufs.recv_cap, g_plan_bufs.recv_pinned);
-        }
-    }
+    gx_plan_clear_single(g_corridor_plan, g_corridor_bufs, dev_fenced);
+    gx_plan_trim_host(g_corridor_bufs, false);
 }
 
 void ghost_refresh_stride_plan_clear(void)
 {
     int dev_fenced = 0;
-    gx_plan_clear_single(g_stride_plan, dev_fenced);
-    /* Keep host staging while the corridor plan is active across level_assign. */
-    if(!g_corridor_plan.valid && !g_parked_corridor_plan.valid) {
-        if(g_plan_bufs.send_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
-            gx_stride_free_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned);
-        }
-        if(g_plan_bufs.recv_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
-            gx_stride_free_buf(g_plan_bufs.recv_buf, g_plan_bufs.recv_cap, g_plan_bufs.recv_pinned);
-        }
-    }
+    gx_plan_clear_single(g_stride_plan, g_stride_bufs, dev_fenced);
+    gx_plan_trim_host(g_stride_bufs, false);
 }
 
 int ghost_refresh_stride_plan_gpu_direct_ready(void)
@@ -4186,8 +4259,6 @@ static void gx_plan_release_single(GhostStridePlan &plan, int &dev_fenced)
     std::vector<int>().swap(plan.send_slots);
     std::vector<int>().swap(plan.recv_slots);
     for(int c = 0; c < 16; c++) {gx_plan_flat_release_class(plan, c);}
-    std::vector<MPI_Request>().swap(plan.reqs);
-    std::vector<MPI_Status>().swap(plan.statuses);
 }
 
 static void gx_corridor_plan_park()
@@ -4209,6 +4280,7 @@ void ghost_corridor_plan_restore_parked(bool matching_layout)
        && g_parked_corridor_plan.built_ti == All.Ti_Current) {
         std::swap(g_corridor_plan, g_parked_corridor_plan);
         g_corridor_plan.epoch = g_ghost_provenance_epoch;
+        g_corridor_plan.layout = particle_arena::layout_stamp();
     }
     gx_corridor_plan_discard_parked();
 }
@@ -4217,8 +4289,9 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
 {
     if(g_ghost_mpi_buffers_in_use) {return 0;}
     int dev_fenced = 0, trimmed = 0;
-    for(GxMpiBuffers *pool : {&g_forward_mpi_bufs, static_cast<GxMpiBuffers *>(&g_plan_bufs)}) {
-        if(pool == &g_plan_bufs && (g_stride_plan.async_prepared || g_stride_plan.async_pending)) {continue;}
+    for(GxMpiBuffers *pool : {&g_forward_mpi_bufs, static_cast<GxMpiBuffers *>(&g_stride_bufs),
+                              static_cast<GxMpiBuffers *>(&g_corridor_bufs)}) {
+        if(pool == &g_stride_bufs && (g_stride_plan.async_prepared || g_stride_plan.async_pending)) {continue;}
         trimmed |= (pool->d_send_slots || pool->d_recv_slots);
         /* GTL may cache HIP IPC mappings after MPI and local readers complete. */
         if(shutdown) {
@@ -4236,9 +4309,10 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
             gizmo_gpu_free_device_unfenced(pool->d_recv_slots);
             pool->d_recv_slots = nullptr; pool->d_recv_slots_cap = 0;
         }
-        if(shutdown && pool == static_cast<GxMpiBuffers *>(&g_plan_bufs)) {
-            trimmed |= (g_plan_bufs.recv[0].buf != nullptr || g_plan_bufs.recv[1].buf != nullptr);
-            gx_plan_recv_slots_release();
+        if(shutdown && pool != &g_forward_mpi_bufs) {
+            auto &wire = *static_cast<GhostPlanBuffers *>(pool);
+            trimmed |= (wire.recv[0].buf != nullptr || wire.recv[1].buf != nullptr);
+            gx_plan_recv_slots_release(wire);
         }
     }
     return trimmed;
@@ -4253,8 +4327,11 @@ void ghost_refresh_stride_plan_release_all(void)
 {
     ghost_refresh_stride_plan_clear();
     ghost_corridor_plan_clear();
-    gx_stride_free_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned);
-    gx_stride_free_buf(g_plan_bufs.recv_buf, g_plan_bufs.recv_cap, g_plan_bufs.recv_pinned);
+    for(auto *wire : {&g_stride_bufs, &g_corridor_bufs}) {
+        gx_plan_trim_host(*wire, true);
+        std::vector<MPI_Request>().swap(wire->reqs);
+        std::vector<MPI_Status>().swap(wire->statuses);
+    }
     int dev_fenced = 0;
     gx_mpi_buffers_trim_if_idle(true);
     gx_corridor_plan_discard_parked();
@@ -4340,12 +4417,11 @@ static int gx_plan_build_host_flat_class(GhostStridePlan &plan, int c_idx)
     return gx_plan_build_host_flat_range(plan, c_idx, 0, c_idx);
 }
 
-static void gx_plan_preupload_device(GhostStridePlan &plan)
+static void gx_plan_preupload_device(GhostStridePlan &plan, GhostPlanBuffers &wire)
 {
     if(!plan.valid || plan.peers.empty() || gizmo_mpi_gpu_direct_enabled() == 0
        || gizmo_gpu_is_host_backend()
-       || plan.async_prepared || plan.async_pending
-       || g_stride_plan.async_prepared || g_stride_plan.async_pending) {return;}
+       || plan.async_prepared || plan.async_pending) {return;}
     if(gizmo_controlled_stop_local_reason() != NULL) {return;}
     const int n_cls = plan.n_classes;
     const int n_peers = (int)plan.peers.size();
@@ -4444,12 +4520,12 @@ static void gx_plan_preupload_device(GhostStridePlan &plan)
             if(nr > max_recv) {max_recv = nr;}
         }
         if(max_send > 0) {
-            (void)gx_stride_ensure_dev_buf(g_plan_bufs.d_send_buf, g_plan_bufs.d_send_cap,
+            (void)gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap,
                                            (size_t)max_send * plan.max_rec_bytes, "gx_stride_dev_sbuf");
         }
         if(max_recv > 0 && gizmo_controlled_stop_local_reason() == NULL) {
             int recv_slot_idx = -1;
-            (void)gx_plan_recv_acquire((size_t)max_recv * plan.max_rec_bytes,
+            (void)gx_plan_recv_acquire(wire, (size_t)max_recv * plan.max_rec_bytes,
                                        recv_slot_idx, "gx_stride_dev_rbuf");
         }
     }
@@ -4457,7 +4533,7 @@ static void gx_plan_preupload_device(GhostStridePlan &plan)
 
 void ghost_refresh_stride_plan_preupload_device(void)
 {
-    gx_plan_preupload_device(g_stride_plan);
+    gx_plan_preupload_device(g_stride_plan, g_stride_bufs);
 }
 
 int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
@@ -4595,12 +4671,12 @@ int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
                 if(sb + rb > cap_lim) {
                     local_ok = 0;
                 } else {
-                    if(!gx_stride_ensure_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned, sb, "gx_stride_send_buf")
-                       || !gx_stride_ensure_buf(g_plan_bufs.recv_buf, g_plan_bufs.recv_cap, g_plan_bufs.recv_pinned, rb, "gx_stride_recv_buf")) {
+                    if(!gx_stride_ensure_buf(g_stride_bufs.send_buf, g_stride_bufs.send_cap, g_stride_bufs.send_pinned, sb, "gx_stride_send_buf")
+                       || !gx_stride_ensure_buf(g_stride_bufs.recv_buf, g_stride_bufs.recv_cap, g_stride_bufs.recv_pinned, rb, "gx_stride_recv_buf")) {
                         local_ok = 0;
                     } else {
-                        g_stride_plan.reqs.resize(2 * peers.size() + 1);
-                        g_stride_plan.statuses.resize(2 * peers.size() + 1);
+                        g_stride_bufs.reqs.resize(2 * peers.size() + 1);
+                        g_stride_bufs.statuses.resize(2 * peers.size() + 1);
                     }
                 }
             }
@@ -4623,23 +4699,143 @@ int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
     g_stride_plan.n_classes = n_classes;
     g_stride_plan.epoch = g_ghost_provenance_epoch;
     g_stride_plan.built_ti = All.Ti_Current;
+    g_stride_plan.layout = particle_arena::layout_stamp();
+    g_stride_bufs.seq = 0;
     g_stride_plan.max_rec_bytes = max_rec_bytes;
-    g_stride_plan.seq = 0;
     return 1;
 }
 
-static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_record *rec,
+/* The corridor's admitted compact records use the canonical device arrays.
+ * A failure here is fatal across the communicator: peers may already have
+ * posted this round and there is no collective retry on the refresh path. */
+static void gx_corridor_wire_require(bool success, const char *reason)
+{
+    if(!success) {
+        gizmo_fatal_hard_exit_reviewed(90009004, reason, __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
+                                  const ghost_compact_record &rec, int lo, int hi, int flat_idx, int tag)
+{
+    const GxMpiBufferUse wire_use;
+    const size_t rb = rec.bytes;
+    const int peers = (int)plan.peers.size();
+    if(!plan.flat_built[flat_idx]) {
+        gx_corridor_wire_require(gx_plan_build_host_flat_range(plan, flat_idx, lo, hi),
+                                 "corridor could not flatten the GPU-direct slot map");
+    }
+    const auto &soff = plan.send_peer_off[flat_idx];
+    const auto &roff = plan.recv_peer_off[flat_idx];
+    const int ns = soff.back(), nr = roff.back();
+    const int *sflat = plan.send_flat[flat_idx].data(), *rflat = plan.recv_flat[flat_idx].data();
+    gx_corridor_wire_require(gizmo_controlled_stop_local_reason() == nullptr
+                             && gx_plan_ensure_dev_flat(plan, flat_idx, sflat, ns, rflat, nr),
+                             "corridor could not prepare the GPU-direct slot map");
+
+    int slot = -1;
+    if(ns) {
+        gx_corridor_wire_require(rec.pack_device && rec.pack_device(nullptr, nullptr, 0, rb) > 0
+                                 && gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, (size_t)ns * rb,
+                                                             "gx_corridor_direct_send"),
+                                 "corridor could not reserve the GPU-direct send slab");
+    }
+    if(nr) {
+        gx_corridor_wire_require(rec.unpack_device && rec.unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) > 0
+                                 && gx_plan_recv_acquire(wire, (size_t)nr * rb, slot, "gx_corridor_direct_recv"),
+                                 "corridor could not reserve the GPU-direct receive slab");
+    }
+    // Build admission checks every peer extent at max_rec_bytes.
+    MPI_Request *requests = wire.reqs.data();
+    MPI_Status *statuses = wire.statuses.data();
+    int n_req = 0;
+    char *recv = nr ? wire.recv[slot].buf : nullptr;
+    for(int peer = 0; peer < peers; ++peer) {
+        const int count = roff[peer + 1] - roff[peer];
+        if(!count) {continue;}
+        gx_corridor_wire_require(
+            MPI_Irecv(recv + (size_t)roff[peer] * rb, (int)((size_t)count * rb), MPI_BYTE,
+                      plan.peers[peer].peer, tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+            "corridor device receive could not be posted");
+        if(rec.native_hydro) {g_gx_corridor_diag.refresh_device_recv += (long long)count * rb;}
+    }
+    if(ns) {
+        gx_corridor_wire_require(rec.pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb) > 0
+                                 && gizmo_controlled_stop_local_reason() == nullptr,
+                                 "corridor GPU-direct pack failed after receive posting");
+        for(int peer = 0; peer < peers; ++peer) {
+            const int count = soff[peer + 1] - soff[peer];
+            if(!count) {continue;}
+            gx_corridor_wire_require(
+                MPI_Isend(wire.d_send_buf + (size_t)soff[peer] * rb, (int)((size_t)count * rb), MPI_BYTE,
+                          plan.peers[peer].peer, tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                "corridor device send could not be posted");
+            if(rec.native_hydro) {g_gx_corridor_diag.refresh_device_send += (long long)count * rb;}
+        }
+    }
+    if(n_req) {
+        gx_corridor_wire_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS,
+                                 "corridor device payload completion failed");
+    }
+    for(int peer = 0, r = 0; peer < peers; ++peer) {
+        const int count = roff[peer + 1] - roff[peer];
+        if(!count) {continue;}
+        int bytes = 0;
+        gx_corridor_wire_require(MPI_Get_count(&statuses[r], MPI_BYTE, &bytes) == MPI_SUCCESS
+                                 && statuses[r].MPI_SOURCE == plan.peers[peer].peer
+                                 && statuses[r].MPI_TAG == tag && bytes == (int)((size_t)count * rb),
+                                 "corridor received an invalid device payload");
+        ++r;
+    }
+    if(nr) {
+        gx_corridor_wire_require(rec.unpack_device(plan.d_recv_flat[flat_idx], recv, nr, rb, rflat, flat_idx) > 0
+                                 && gizmo_controlled_stop_local_reason() == nullptr
+                                 && gx_plan_recv_slot_record(wire, slot),
+                                 "corridor GPU-direct unpack failed");
+    }
+    return 1;
+}
+
+static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const struct ghost_compact_record *rec,
                             int lo, int hi, int flat_idx, int tag_base)
 {
-    if(!plan.valid || g_stride_plan.async_prepared || g_stride_plan.async_pending || !rec || rec->bytes == 0
+    if(!plan.valid || plan.async_prepared || plan.async_pending || !rec || rec->bytes == 0
        || rec->bytes > plan.max_rec_bytes
        || plan.epoch != g_ghost_provenance_epoch
+       || plan.layout.generation != particle_arena::layout_stamp().generation
        || plan.built_ti != All.Ti_Current) {
         return 0;
     }
     if(&plan == &g_stride_plan) {g_tsub_diag_sync_calls++;}
     const int n_peers = (int)plan.peers.size();
-    const int tag = tag_base + (int)(plan.seq++ & 63u);
+    const int tag = tag_base + (int)(wire.seq++ & 63u);
+    if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled() && rec->native_hydro) {
+        return n_peers ? gx_corridor_run_direct(plan, wire, *rec, lo, hi, flat_idx, tag) : 1;
+    }
+    if(plan.device_maps) {
+        // Transport records may decline device pack on a rank. Their host fallback
+        // borrows these maps on demand and retains the same peer and slot order.
+        const int ns = plan.send_peer_off[flat_idx].back();
+        const int nr = plan.recv_peer_off[flat_idx].back();
+        try {
+            auto &send = plan.send_flat[flat_idx];
+            auto &recv = plan.recv_flat[flat_idx];
+            if((int)send.size() != ns) {
+                send.resize(ns);
+                gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(send.data(), plan.d_send_flat[flat_idx],
+                                                                          (size_t)ns * sizeof(int)),
+                                         "legacy transport could not read its corridor export slots");
+            }
+            if((int)recv.size() != nr) {
+                recv.resize(nr);
+                gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(recv.data(), plan.d_recv_flat[flat_idx],
+                                                                          (size_t)nr * sizeof(int)),
+                                         "legacy transport could not read its corridor receive slots");
+            }
+        } catch(const std::bad_alloc &) {
+            gx_corridor_wire_require(false, "legacy transport could not reserve corridor slots");
+        }
+    }
     if(n_peers == 0) {
         if(rec->unpack_batch && rec->unpack_batch(NULL, NULL, 0, rec->bytes)) {return 1;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
@@ -4648,8 +4844,8 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
     const size_t rb = rec->bytes;
     const int *sslots = plan.send_slots.data();
     const int *rslots = plan.recv_slots.data();
-    MPI_Request *reqs = plan.reqs.data();
-    MPI_Status *statuses = plan.statuses.data();
+    MPI_Request *reqs = wire.reqs.data();
+    MPI_Status *statuses = wire.statuses.data();
     int n_req = 0;
     int n_recv_req = 0;
     bool local_aborted = (gizmo_controlled_stop_local_reason() != NULL);
@@ -4659,6 +4855,12 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
         (void)gx_plan_build_host_flat_range(plan, flat_idx, lo, hi);
     }
 
+    if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled()) {
+        gx_corridor_wire_require(
+            gx_stride_ensure_buf(wire.send_buf, wire.send_cap, wire.send_pinned, (plan.device_maps ? (size_t)ghost_send_home_count : plan.send_slots.size()) * rb, "gx_corridor_legacy_send")
+            && gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, (plan.device_maps ? (size_t)NumGhostParticles : plan.recv_slots.size()) * rb, "gx_corridor_legacy_recv"),
+            "corridor could not reserve wire storage for its legacy record");
+    }
     if(plan.flat_built[flat_idx]) {
         const GxMpiBufferUse wire_use;
         const auto &soff = plan.send_peer_off[flat_idx];
@@ -4681,7 +4883,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
             use_dev_recv = false;
         }
         if(use_dev_send
-           && !gx_stride_ensure_dev_buf(g_plan_bufs.d_send_buf, g_plan_bufs.d_send_cap,
+           && !gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap,
                                         (size_t)tot_send * rb, "gx_stride_dev_sbuf")) {
             use_dev_send = false;
         }
@@ -4692,7 +4894,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
         }
         int recv_slot_idx = -1;
         if(use_dev_recv
-           && !gx_plan_recv_acquire((size_t)tot_recv * rb, recv_slot_idx, "gx_stride_dev_rbuf")) {
+           && !gx_plan_recv_acquire(wire, (size_t)tot_recv * rb, recv_slot_idx, "gx_stride_dev_rbuf")) {
             use_dev_recv = false;
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {
@@ -4700,21 +4902,25 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
             use_dev_send = false;
             use_dev_recv = false;
         }
+        if(rec->native_hydro) {
+            g_gx_corridor_diag.refresh_host_send += (long long)tot_send * rb;
+            g_gx_corridor_diag.refresh_host_recv += (long long)tot_recv * rb;
+        }
         /* Host staging buffers were pre-reserved at collective build admission for
          * tot_send * max_rec_bytes and tot_recv * max_rec_bytes, so they are always valid
          * and sized for rb <= plan.max_rec_bytes even if a rank aborts locally. */
-        char *sbuf = g_plan_bufs.send_buf;
-        char *rbuf = g_plan_bufs.recv_buf;
+        char *sbuf = wire.send_buf;
+        char *rbuf = wire.recv_buf;
 
         /* Keep the established synchronous small-transfer host staging path. */
         const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
-        const bool stage_send_host = use_dev_send && discrete_gpu && (g_plan_bufs.send_pinned != 0)
+        const bool stage_send_host = use_dev_send && discrete_gpu && (wire.send_pinned != 0)
                                      && (sbuf != nullptr)
                                      && ((size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
-        const bool stage_recv_host = use_dev_recv && discrete_gpu && (g_plan_bufs.recv_pinned != 0)
+        const bool stage_recv_host = use_dev_recv && discrete_gpu && (wire.recv_pinned != 0)
                                      && (rbuf != nullptr)
                                      && ((size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
-        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? g_plan_bufs.recv[recv_slot_idx].buf : rbuf;
+        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? wire.recv[recv_slot_idx].buf : rbuf;
         const auto post_receives = [&]() {
             for(int p = 0; p < n_peers; p++) {
                 const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
@@ -4729,14 +4935,14 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
          * GPU is still producing its sends. Delay only for a live buffer reader. */
         post_receives();
         if(use_dev_send) {
-            const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], g_plan_bufs.d_send_buf, tot_send, rb);
+            const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, tot_send, rb);
             if(pack_rc < 0) {
                 use_dev_send = false;
                 local_aborted = true;
             } else if(pack_rc == 0) {
                 use_dev_send = false;
             } else if(stage_send_host) {
-                if(!gizmo_gpu_copy_from_device_staged(sbuf, g_plan_bufs.d_send_buf, (size_t)tot_send * rb)) {
+                if(!gizmo_gpu_copy_from_device_staged(sbuf, wire.d_send_buf, (size_t)tot_send * rb)) {
                     use_dev_send = false;
                     local_aborted = true;
                 }
@@ -4762,7 +4968,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
                 }
             }
             static char abort_dummy = 0;
-            char *const send_mpi_buf = (!local_aborted && use_dev_send && !stage_send_host) ? g_plan_bufs.d_send_buf : sbuf;
+            char *const send_mpi_buf = (!local_aborted && use_dev_send && !stage_send_host) ? wire.d_send_buf : sbuf;
             for(int p = 0; p < n_peers; p++) {
                 const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
                 if(ns > 0) {
@@ -4791,15 +4997,23 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
             return 1;
         }
         if(use_dev_recv) {
-            char *const recv_buf = g_plan_bufs.recv[recv_slot_idx].buf;
+            char *const recv_buf = wire.recv[recv_slot_idx].buf;
             if(stage_recv_host) {
                 if(!gizmo_gpu_copy_to_device_staged(recv_buf, rbuf, (size_t)tot_recv * rb)) {
                     return 1;
                 }
             }
-            if(rec->unpack_device(plan.d_recv_flat[flat_idx], recv_buf,
-                                  tot_recv, rb, rflat, flat_idx)) {
-                if(!gx_plan_recv_slot_record(recv_slot_idx)) {return 1;}
+            const int urc = rec->unpack_device(plan.d_recv_flat[flat_idx], recv_buf,
+                                               tot_recv, rb, rflat, flat_idx);
+            if(urc > 0) {
+                if(!gx_plan_recv_slot_record(wire, recv_slot_idx)) {return 1;}
+                return 1;
+            }
+            if(urc < 0) {
+                if(gizmo_controlled_stop_local_reason() == NULL) {
+                    gizmo_request_controlled_stop(90009001, "ghost_refresh_plan: device unpack failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
                 return 1;
             }
             if(!stage_recv_host
@@ -4826,8 +5040,8 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
             tot_send += (pe.send_end[hi] - sb);
             tot_recv_fb += (pe.recv_end[hi] - rb_i);
         }
-        char *sbuf = g_plan_bufs.send_buf;
-        char *rbuf = g_plan_bufs.recv_buf;
+        char *sbuf = wire.send_buf;
+        char *rbuf = wire.recv_buf;
         size_t r_off_b = 0;
         std::vector<int> recv_exp_bytes_fb;
         recv_exp_bytes_fb.reserve((size_t)n_peers);
@@ -4933,7 +5147,7 @@ int ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int ma
     if(!g_stride_plan.valid) {return 0;}
     const int c_idx = (max_class < 0) ? 0 : ((max_class >= g_stride_plan.n_classes) ? (g_stride_plan.n_classes - 1) : max_class);
     const double t0 = my_second();
-    const int result = gx_plan_run_impl(g_stride_plan, rec, 0, c_idx, c_idx, 27400);
+    const int result = gx_plan_run_impl(g_stride_plan, g_stride_bufs, rec, 0, c_idx, c_idx, 27400);
     g_tsub_diag_sync_s += timediff(t0, my_second());
     return result;
 }
@@ -4943,9 +5157,143 @@ int ghost_corridor_plan_is_valid(void)
     /* Strictly symmetric across all ranks: valid, epoch, and built_ti are set only after
      * ghost_corridor_plan_build()'s collective vote succeeds and cleared only collectively. */
     return (g_corridor_plan.valid
-            && !g_stride_plan.async_pending
             && g_corridor_plan.epoch == g_ghost_provenance_epoch
+            && g_corridor_plan.layout.generation == particle_arena::layout_stamp().generation
             && g_corridor_plan.built_ti == All.Ti_Current) ? 1 : 0;
+}
+
+using GxPlanExec = Kokkos::DefaultExecutionSpace;
+template<class T> using GxPlanDevice = Kokkos::View<T *, GIZMO_KOKKOS_DEVICE_SPACE>;
+using GxPlanHostInts = Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, size_t max_bytes,
+                                          const GxPlanExec &exec, const particle_data *particles,
+                                          uint64_t active_bins)
+{
+    const int n = sending ? ghost_send_home_count : NumGhostParticles;
+    const int first = NumPart_before_ghost;
+    const int n_peers = (int)plan.peers.size();
+    const int *peer_disp = sending ? ghost_wb_send_disp : ghost_wb_recv_disp;
+    const int *peer_count = sending ? ghost_wb_send_count : ghost_wb_recv_count;
+    auto &offsets = sending ? plan.send_peer_off : plan.recv_peer_off;
+    auto &slots = sending ? plan.d_send_flat : plan.d_recv_flat;
+    auto &caps = sending ? plan.d_send_flat_cap : plan.d_recv_flat_cap;
+    if(!gizmo_device_has_room((size_t)n * (2 * sizeof(int) + sizeof(unsigned char)), 0.5)) {return false;}
+    auto raw = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_export_slots"), sending ? n : 0);
+    if(sending && n && !gizmo_gpu_copy_to_device_staged(raw.data(), ghost_send_home_idx, (size_t)n * sizeof(int))) {
+        return false;
+    }
+    auto classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), n);
+    int invalid = 0;
+    if(n) {
+        Kokkos::parallel_reduce("corridor_classify_wire_slots", Kokkos::RangePolicy<>(exec, 0, n),
+            KOKKOS_LAMBDA(int k, int &bad) {
+                const int i = sending ? raw[k] : first + k;
+                if(i < 0 || (sending && i >= first)) {++bad; return;}
+                if(particles[i].Type != 0) {classes[k] = 2; return;}
+                const int bin = particles[i].TimeBin;
+                if(bin < 0 || bin >= TIMEBINS) {++bad; return;}
+                classes[k] = (active_bins & (uint64_t{1} << bin)) ? 0 : 1;
+            }, invalid);
+    }
+    if(invalid) {return false;}
+    auto prefix = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_prefix"), (size_t)n + 1);
+    std::vector<int> boundary(n_peers + 1);
+    int pos = 0;
+    for(int k = 0; k < n_peers; ++k) {
+        const int peer = plan.peers[k].peer;
+        if(peer_count[peer] && peer_disp[peer] != pos) {return false;}
+        boundary[k] = pos;
+        pos += peer_count[peer];
+    }
+    if(pos != n) {return false;}
+    boundary[n_peers] = n;
+    auto d_boundary = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_boundaries"), n_peers + 1);
+    auto d_offsets = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_offsets"), n_peers + 1);
+    Kokkos::deep_copy(exec, d_boundary, GxPlanHostInts(boundary.data(), n_peers + 1));
+    for(int range = GHOST_CORRIDOR_ACTIVE_GAS; range <= GHOST_CORRIDOR_INACTIVE_GAS; ++range) {
+        const int lo = range == GHOST_CORRIDOR_INACTIVE_GAS ? 1 : 0;
+        const int hi = range == GHOST_CORRIDOR_INACTIVE_GAS ? 1 : range;
+        int count = 0;
+        if(n) {
+            Kokkos::parallel_scan("corridor_wire_prefix", Kokkos::RangePolicy<>(exec, 0, n),
+                KOKKOS_LAMBDA(int k, int &sum, bool final) {
+                    if(final) {prefix[k] = sum;}
+                    const int cls = classes[k];
+                    sum += (cls >= lo && cls <= hi);
+                    if(final && k == n - 1) {prefix[n] = sum;}
+                }, count);
+        } else {
+            Kokkos::deep_copy(exec, prefix, 0);
+        }
+        offsets[range].resize(n_peers + 1);
+        Kokkos::parallel_for("corridor_wire_peer_offsets", Kokkos::RangePolicy<>(exec, 0, n_peers + 1),
+            KOKKOS_LAMBDA(int p) {d_offsets[p] = prefix[d_boundary[p]];});
+        Kokkos::deep_copy(exec, GxPlanHostInts(offsets[range].data(), n_peers + 1), d_offsets);
+        exec.fence("corridor wire offsets ready");
+        for(int p = 0; p < n_peers; ++p) {
+            if((size_t)(offsets[range][p + 1] - offsets[range][p]) > INT_MAX / max_bytes) {return false;}
+        }
+        if(caps[range] < (size_t)count) {
+            const size_t bytes = (size_t)count * sizeof(int);
+            if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
+            auto *fresh = (int *)gizmo_gpu_alloc_device(bytes, "corridor_compact_slot_map");
+            if(!fresh) {return false;}
+            if(slots[range]) {gizmo_gpu_free_device_unfenced(slots[range]);}
+            slots[range] = fresh;
+            caps[range] = count;
+        }
+        if(count) {
+            int *dest = slots[range];
+            Kokkos::parallel_for("corridor_compact_wire_slots", Kokkos::RangePolicy<>(exec, 0, n),
+                KOKKOS_LAMBDA(int k) {
+                    const int cls = classes[k];
+                    if(cls >= lo && cls <= hi) {dest[prefix[k]] = sending ? raw[k] : first + k;}
+                });
+        }
+    }
+    exec.fence("corridor device maps ready");
+    return !gizmo_gpu_check_last_error("corridor_device_maps", n, 0);
+}
+
+static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffers &wire, size_t max_bytes)
+{
+    if(!g_active_peers_valid) {return false;}
+    plan.peers.reserve(g_active_peers.size());
+    for(int peer : g_active_peers) {
+        GhostStridePeer entry{};
+        entry.peer = peer;
+        plan.peers.push_back(entry);
+    }
+    wire.reqs.resize(2 * plan.peers.size() + 1);
+    wire.statuses.resize(wire.reqs.size());
+
+    static_assert(TIMEBINS <= 64, "device corridor uses a 64-bit active-bin mask");
+    uint64_t active_bins = 0;
+    for(int bin = 0; bin < TIMEBINS; ++bin) {
+        if(TimeBinActive[bin]) {active_bins |= uint64_t{1} << bin;}
+    }
+    const GxPlanExec exec;
+    using namespace particle_arena;
+    auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "corridor_wire_maps");
+    bool ready = false;
+    try {
+        ready = gx_corridor_build_device_side(plan, true, max_bytes, exec, phase.p, active_bins)
+             && gx_corridor_build_device_side(plan, false, max_bytes, exec, phase.p, active_bins);
+    } catch(...) {
+        int fenced = 0;
+        gx_stride_fence_device_safe(fenced);
+    }
+    device_end(phase);
+    if(!ready) {return false;}
+    for(int c = GHOST_CORRIDOR_ACTIVE_GAS; c <= GHOST_CORRIDOR_INACTIVE_GAS; ++c) {
+        plan.flat_built[c] = plan.dev_flat_built[c] = 1;
+    }
+    const size_t send_bytes = (size_t)ghost_send_home_count * max_bytes;
+    const size_t recv_bytes = (size_t)NumGhostParticles * max_bytes;
+    int slot = -1;
+    return gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, send_bytes, "gx_corridor_direct_send")
+        && (!recv_bytes || gx_plan_recv_acquire(wire, recv_bytes, slot, "gx_corridor_direct_recv"));
 }
 
 int ghost_corridor_plan_build(size_t max_rec_bytes)
@@ -4954,13 +5302,33 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
     ghost_corridor_plan_clear();
     if(NTask <= 1) {return 0;}
     int local_ok = 1;
-    if(max_rec_bytes == 0 || g_stride_plan.async_pending || NumPart_before_ghost < 0 || !ghost_send_home_idx
+    if(max_rec_bytes == 0 || NumPart_before_ghost < 0 || !ghost_send_home_idx
        || !ghost_wb_send_count || !ghost_wb_send_disp
        || !ghost_wb_recv_count || !ghost_wb_recv_disp
        || g_ghost_pool_current_ti != All.Ti_Current) {
         local_ok = 0;
     } else if(NumPart != NumPart_before_ghost + NumGhostParticles) {
         local_ok = 0;
+    }
+
+    if(gizmo_mpi_gpu_direct_enabled()) {
+        if((ghost_send_home_count || NumGhostParticles) && !gizmo_particle_storage_device_reads_in_place()) {local_ok = 0;}
+        if(max_rec_bytes > INT_MAX || (size_t)ghost_send_home_count > SIZE_MAX / std::max(max_rec_bytes, size_t{1})
+           || (size_t)NumGhostParticles > SIZE_MAX / std::max(max_rec_bytes, size_t{1})) {local_ok = 0;}
+        try {
+            if(local_ok) {local_ok = gx_corridor_admit_device_maps(g_corridor_plan, g_corridor_bufs, max_rec_bytes);}
+        } catch(const std::bad_alloc &) {local_ok = 0;}
+        int all_ok = 0;
+        MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!all_ok) {ghost_corridor_plan_clear(); return 0;}
+        g_corridor_plan.valid = 1;
+        g_corridor_plan.device_maps = true;
+        g_corridor_plan.n_classes = 3;
+        g_corridor_plan.epoch = g_ghost_provenance_epoch;
+        g_corridor_plan.built_ti = All.Ti_Current;
+        g_corridor_plan.layout = particle_arena::layout_stamp();
+        g_corridor_plan.max_rec_bytes = max_rec_bytes;
+        return 1;
     }
 
     std::vector<GhostStridePeer> peers;
@@ -5122,12 +5490,13 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
                 const size_t cap_lim = (FreeBytes > 0) ? (size_t)(FreeBytes / 2) : (size_t)(256ULL << 20);
                 if(sb + rb_need > cap_lim) {
                     local_ok = 0;
-                } else if(!gx_stride_ensure_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned, sb, "gx_stride_send_buf")
-                          || !gx_stride_ensure_buf(g_plan_bufs.recv_buf, g_plan_bufs.recv_cap, g_plan_bufs.recv_pinned, rb_need, "gx_stride_recv_buf")) {
+                } else if(!gizmo_mpi_gpu_direct_enabled()
+                          && (!gx_stride_ensure_buf(g_corridor_bufs.send_buf, g_corridor_bufs.send_cap, g_corridor_bufs.send_pinned, sb, "gx_stride_send_buf")
+                          || !gx_stride_ensure_buf(g_corridor_bufs.recv_buf, g_corridor_bufs.recv_cap, g_corridor_bufs.recv_pinned, rb_need, "gx_corridor_recv_buf"))) {
                     local_ok = 0;
                 } else {
-                    g_corridor_plan.reqs.resize(2 * peers.size() + 1);
-                    g_corridor_plan.statuses.resize(2 * peers.size() + 1);
+                    g_corridor_bufs.reqs.resize(2 * peers.size() + 1);
+                    g_corridor_bufs.statuses.resize(2 * peers.size() + 1);
                 }
             }
         } catch(const std::bad_alloc &) {
@@ -5148,22 +5517,22 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
     g_corridor_plan.n_classes = 3;
     g_corridor_plan.epoch = g_ghost_provenance_epoch;
     g_corridor_plan.built_ti = All.Ti_Current;
+    g_corridor_plan.layout = particle_arena::layout_stamp();
     g_corridor_plan.max_rec_bytes = max_rec_bytes;
-    g_corridor_plan.seq = 0;
-    gx_plan_preupload_device(g_corridor_plan);
+    gx_plan_preupload_device(g_corridor_plan, g_corridor_bufs);
     return 1;
 }
 
 int ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id)
 {
-    if(!g_corridor_plan.valid) {return 0;}
+    if(!ghost_corridor_plan_is_valid()) {return 0;}
     int lo = 0, hi = 2;
     if(range_id == GHOST_CORRIDOR_ACTIVE_GAS)        {lo = 0; hi = 0;}
     else if(range_id == GHOST_CORRIDOR_ALL_GAS)      {lo = 0; hi = 1;}
     else if(range_id == GHOST_CORRIDOR_ALL_GHOSTS)   {lo = 0; hi = 2;}
     else if(range_id == GHOST_CORRIDOR_INACTIVE_GAS) {lo = 1; hi = 1;}
     else {return 0;}
-    return gx_plan_run_impl(g_corridor_plan, rec, lo, hi, range_id, 27464);
+    return gx_plan_run_impl(g_corridor_plan, g_corridor_bufs, rec, lo, hi, range_id, 27464);
 }
 
 /* Pure P2P GPU-direct unfiltered 1-round compact ghost exchange (used by ghost_refresh_values_with
@@ -5179,7 +5548,6 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
     const int tot_send = ghost_send_home_count;
     const int tot_recv = NumGhostParticles;
     const bool gpu_mpi_on = (gizmo_mpi_gpu_direct_enabled() != 0);
-    const bool pool_busy = (g_stride_plan.async_prepared || g_stride_plan.async_pending);
     bool local_aborted = (gizmo_controlled_stop_local_reason() != NULL);
 
     const int n_peers = (int)act_peers.size();
@@ -5197,8 +5565,8 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
     if(use_dev_send) {
         const size_t sbytes = (size_t)tot_send * rb;
         const size_t sidx_b = (size_t)tot_send * sizeof(int);
-        if(!pool_busy && gx_stride_ensure_dev_buf(g_plan_bufs.d_send_buf, g_plan_bufs.d_send_cap, sbytes, "gx_stride_dev_sbuf")) {
-            d_sbuf = g_plan_bufs.d_send_buf;
+        if(gx_stride_ensure_dev_buf(g_corridor_bufs.d_send_buf, g_corridor_bufs.d_send_cap, sbytes, "gx_stride_dev_sbuf")) {
+            d_sbuf = g_corridor_bufs.d_send_buf;
         } else {
             const size_t fresh_s = sbytes > g_forward_mpi_bufs.d_send_cap ? sbytes : 0;
             if(gizmo_device_has_room(fresh_s + sidx_b, 0.5)
@@ -5222,8 +5590,8 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
     if(use_dev_recv) {
         const size_t rbytes = (size_t)tot_recv * rb;
         const size_t ridx_b = (size_t)tot_recv * sizeof(int);
-        if(!pool_busy && gx_plan_recv_acquire(rbytes, recv_slot_idx, "gx_stride_dev_rbuf")) {
-            d_rbuf = g_plan_bufs.recv[recv_slot_idx].buf;
+        if(gx_plan_recv_acquire(g_corridor_bufs, rbytes, recv_slot_idx, "gx_stride_dev_rbuf")) {
+            d_rbuf = g_corridor_bufs.recv[recv_slot_idx].buf;
             recv_slot_owned = true;
         } else {
             const size_t fresh_r = rbytes > g_forward_mpi_bufs.d_recv_cap ? rbytes : 0;
@@ -5273,8 +5641,7 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
         h_rbuf = (char *) mymalloc("gx_unfilt_hrbuf", (size_t)tot_recv * rb);
     }
 
-    static unsigned int unfilt_seq = 0;
-    const int tag = 27490 + (int)(unfilt_seq++ & 31u);
+    const int tag = 27664 + (int)(g_corridor_bufs.unfiltered_seq++ & 31u);
     int n_req = 0;
     char *const recv_mpi_buf = use_dev_recv ? d_rbuf : h_rbuf;
     for(int p = 0; p < n_peers; p++) {
@@ -5320,15 +5687,23 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
     } else if(tot_recv > 0) {
         bool unpacked = false;
         if(use_dev_recv) {
-            if(rec->unpack_device(d_recv_slots, d_rbuf, tot_recv, rb, nullptr, -1)) {
+            const int urc = rec->unpack_device(d_recv_slots, d_rbuf, tot_recv, rb, nullptr, -1);
+            if(urc > 0) {
                 unpacked = true;
                 if(recv_slot_owned) {
-                    if(!gx_plan_recv_slot_record(recv_slot_idx)) {exch_ok = false;}
+                    if(!gx_plan_recv_slot_record(g_corridor_bufs, recv_slot_idx)) {exch_ok = false;}
                 } else {
                     int dev_fenced = 0;
                     if(!gx_stride_fence_device_safe(dev_fenced)) {exch_ok = false;}
                 }
                 if(gizmo_controlled_stop_local_reason() != NULL) {exch_ok = false;}
+            } else if(urc < 0) {
+                unpacked = true;
+                exch_ok = false;
+                if(gizmo_controlled_stop_local_reason() == NULL) {
+                    gizmo_request_controlled_stop(90009001, "gx_compact_unfiltered_gpu_direct_exchange: device unpack failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
             } else {
                 if(!h_rbuf) {h_rbuf = (char *) mymalloc("gx_unfilt_hrbuf_fb", (size_t)tot_recv * rb);}
                 if(!gizmo_gpu_copy_from_device_staged(h_rbuf, d_rbuf, (size_t)tot_recv * rb)) {
@@ -5375,25 +5750,25 @@ int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
     if(!g_stride_plan.flat_built[c_idx] || !g_stride_plan.dev_flat_built[c_idx]) {return decline();}
     const int tot_send = g_stride_plan.send_peer_off[c_idx][(size_t)n_peers];
     const int tot_recv = g_stride_plan.recv_peer_off[c_idx][(size_t)n_peers];
-    if(tot_send > 0 && (!g_plan_bufs.d_send_buf || g_plan_bufs.d_send_cap < (size_t)tot_send * rb
+    if(tot_send > 0 && (!g_stride_bufs.d_send_buf || g_stride_bufs.d_send_cap < (size_t)tot_send * rb
                         || !g_stride_plan.d_send_flat[c_idx])) {
         return decline();
     }
     int recv_slot_idx = -1;
-    if(tot_recv > 0 && (!gx_plan_recv_acquire((size_t)tot_recv * rb, recv_slot_idx,
+    if(tot_recv > 0 && (!gx_plan_recv_acquire(g_stride_bufs, (size_t)tot_recv * rb, recv_slot_idx,
                                               "gx_stride_dev_rbuf")
                         || !g_stride_plan.d_recv_flat[c_idx])) {
         return decline();
     }
-    char *recv_buf = (tot_recv > 0) ? g_plan_bufs.recv[recv_slot_idx].buf : nullptr;
+    char *recv_buf = (tot_recv > 0) ? g_stride_bufs.recv[recv_slot_idx].buf : nullptr;
     char *const recv_mpi_buf = recv_buf;
     if(d_send_slots_out) {*d_send_slots_out = g_stride_plan.d_send_flat[c_idx];}
-    if(d_send_buf_out)   {*d_send_buf_out   = g_plan_bufs.d_send_buf;}
+    if(d_send_buf_out)   {*d_send_buf_out   = g_stride_bufs.d_send_buf;}
     if(tot_send_out)     {*tot_send_out     = tot_send;}
 
     const auto &roff = g_stride_plan.recv_peer_off[c_idx];
-    const int tag = 27400 + (int)(g_stride_plan.seq++ & 63u);
-    MPI_Request *reqs = g_stride_plan.reqs.data();
+    const int tag = 27400 + (int)(g_stride_bufs.seq++ & 63u);
+    MPI_Request *reqs = g_stride_bufs.reqs.data();
     int n_req = 0;
     for(int p = 0; p < n_peers; p++) {
         const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
@@ -5433,7 +5808,7 @@ int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_ab
     const int n_peers = (int)g_stride_plan.peers.size();
     const auto &soff = g_stride_plan.send_peer_off[c_idx];
     const int tot_send = soff[(size_t)n_peers];
-    MPI_Request *reqs = g_stride_plan.reqs.data();
+    MPI_Request *reqs = g_stride_bufs.reqs.data();
     int n_req = g_stride_plan.async_n_recv_req;
     if(tot_send > 0) {
         static char abort_dummy_byte = 0;
@@ -5443,7 +5818,7 @@ int ghost_refresh_stride_plan_begin_async(int max_class, size_t rb, int local_ab
                 const int nbytes = local_aborted ? 0 : (int)((size_t)ns * record_bytes);
                 void *const send_ptr = local_aborted
                     ? (void *)&abort_dummy_byte
-                    : (void *)(g_plan_bufs.d_send_buf + (size_t)soff[(size_t)p] * record_bytes);
+                    : (void *)(g_stride_bufs.d_send_buf + (size_t)soff[(size_t)p] * record_bytes);
                 MPI_Isend(send_ptr, nbytes, MPI_BYTE,
                           g_stride_plan.peers[(size_t)p].peer, tag, MPI_COMM_WORLD, &reqs[n_req++]);
             }
@@ -5464,8 +5839,8 @@ void ghost_refresh_stride_plan_progress_async(void)
     if(!g_stride_plan.async_pending || g_stride_plan.async_n_req <= 0
        || g_stride_plan.async_testall_complete) {return;}
     int flag = 0;
-    MPI_Testall(g_stride_plan.async_n_req, g_stride_plan.reqs.data(), &flag,
-                g_stride_plan.statuses.data());
+    MPI_Testall(g_stride_plan.async_n_req, g_stride_bufs.reqs.data(), &flag,
+                g_stride_bufs.statuses.data());
     if(flag) {g_stride_plan.async_testall_complete = 1;}
 }
 
@@ -5499,8 +5874,8 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
     g_stride_plan.async_local_aborted = 0;
     g_stride_plan.async_testall_complete = 0;
 
-    MPI_Request *reqs     = g_stride_plan.reqs.data();
-    MPI_Status  *statuses = g_stride_plan.statuses.data();
+    MPI_Request *reqs     = g_stride_bufs.reqs.data();
+    MPI_Status  *statuses = g_stride_bufs.statuses.data();
     const double waitall_t0 = my_second();
     if(n_req > 0 && !testall_complete) {MPI_Waitall(n_req, reqs, statuses);}
     g_tsub_diag_waitall_s += timediff(waitall_t0, my_second());
@@ -5528,12 +5903,12 @@ int ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *re
     if(rec->unpack_device
        && rec->unpack_device(g_stride_plan.d_recv_flat[c_idx], recv_buf,
                              tot_recv, rb, rflat, c_idx)) {
-        if(!gx_plan_recv_slot_record(recv_slot_idx)) {finish_unpack_diag(); return 1;}
+        if(!gx_plan_recv_slot_record(g_stride_bufs, recv_slot_idx)) {finish_unpack_diag(); return 1;}
         finish_unpack_diag();
         return 1;
     }
     /* Device unpack declined after MPI_Waitall landed into d_recv_buf: stage D2H safely. */
-    char *rbuf = g_plan_bufs.recv_buf;
+    char *rbuf = g_stride_bufs.recv_buf;
     if(!gizmo_gpu_copy_from_device_staged(rbuf, recv_buf, (size_t)tot_recv * rb)) {
         finish_unpack_diag();
         return 1;

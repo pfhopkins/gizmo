@@ -774,6 +774,8 @@ StepIndices current_kick, next_drift, next_force;
 particle_arena::LayoutStamp candidate_layout{}, active_layout{};
 integertime candidate_time = -1;
 bool active_on_device = false, active_on_host = true;
+integertime published_active_time = -1;
+long long published_active_step = -1;
 
 // Fixed-size pages keep every bin logically contiguous without relocating its
 // existing entries on append. Only page numbers pass through the free stack.
@@ -1161,7 +1163,19 @@ void step_invalidate_active()
 {
     active_on_device = false;
     active_on_host = true;
+    published_active_step = -1;
     candidate_layout = {};
+}
+
+bool step_borrow_active_device(StepActiveDeviceView &view)
+{
+    view = {};
+    if(!active_on_device || published_active_time != All.Ti_Current
+       || published_active_step != All.NumCurrentTiStep
+       || active_layout.generation != particle_arena::layout_stamp().generation) {return false;}
+    view = {current_kick.count ? current_kick.ids : nullptr, current_kick.count,
+            active_layout, published_active_time, published_active_step};
+    return true;
 }
 
 const int *step_active_device_ids()
@@ -1243,6 +1257,8 @@ bool step_publish_active()
     active_layout = particle_arena::layout_stamp();
     active_on_device = true;
     active_on_host = false;
+    published_active_time = All.Ti_Current;
+    published_active_step = All.NumCurrentTiStep;
     return true;
 }
 

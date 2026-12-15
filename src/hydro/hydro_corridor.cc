@@ -12,6 +12,7 @@
 #include <vector>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #include <climits>
 #include "../mesh/neighbor_list.h"            /* gizmo_sym_* globals */
 #include "../mesh/neighbor_loop_runner.h"     /* nlr_external_csr */
@@ -50,17 +51,27 @@ static void
 global_active_gas_counts(long long *out_sum, int *out_max, long long *out_sum_all_gas)
 {
     long long n_gas_with_mass = 0, n_gas = 0;
-    const long n_act = (long) ActiveParticleList.size();
-    const int *act = ActiveParticleList.data();
-    if(!hydro_corridor_count_active_gas_gpu(act, (int)n_act, &n_gas_with_mass, &n_gas)) {
+    StepActiveDeviceView active;
+    if(step_borrow_active_device(active)) {
+        if(active.count > 0 && !hydro_corridor_count_active_gas_gpu(
+                active.ids, active.count, &n_gas_with_mass, &n_gas, true)) {
+            gizmo_fatal_hard_exit_reviewed(90009001, "corridor device active count failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+    } else {
+        step_materialize_active();
+        const int n_act = (int) ActiveParticleList.size();
+        const int *act = ActiveParticleList.data();
+        if(!hydro_corridor_count_active_gas_gpu(act, n_act, &n_gas_with_mass, &n_gas, false)) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:n_gas_with_mass,n_gas) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act))
 #endif
-        for(long k = 0; k < n_act; k++) {
-            const int ii = act[k];
-            if(P[ii].Type != 0) continue;
-            n_gas++;
-            if(P[ii].Mass > 0) n_gas_with_mass++;
+            for(int k = 0; k < n_act; k++) {
+                const int ii = act[k];
+                if(P[ii].Type != 0) continue;
+                n_gas++;
+                if(P[ii].Mass > 0) n_gas_with_mass++;
+            }
         }
     }
     long long local_sums[2] = {n_gas_with_mass, n_gas};   /* active gas with mass, all active gas */
@@ -148,7 +159,8 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
                 corridor_import_unpack,
                 NULL, NULL,
                 corridor_import_pack_device,
-                corridor_import_unpack_device
+                corridor_import_unpack_device,
+                true
             };
             ghost_exchange_hydro_compact(safety, &corridor_rec);
             return;
@@ -305,11 +317,14 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
                                  std::vector<double> *unscaled_radii)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
-    query_radii.resize((size_t)n_rows);
+    const bool native_rows = n_rows > 0 && unscaled_radii && device && device->num_active == n_rows
+        && device->d_active && device->d_radii && gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_is_host_backend();
+    query_radii.resize(native_rows ? 0 : (size_t)n_rows);
     const double *unscaled_ptr = nullptr;
     if(unscaled_radii) {
         unscaled_ptr = device && device->d_radii ? device->d_radii : unscaled_radii->data();
-        for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}
+        if(!native_rows) {for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}}
     } else {
         OTH_HOST_ACQ_IF(n_rows > 0);
         OTH_HOT_DEP_IF(n_rows > 0);
@@ -327,7 +342,9 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
     csr->search_mode           = MODE_B_SEARCH_SYMMETRIC;
     csr->radius_policy         = MODE_B_RADIUS_DEFAULT;
     csr->neighbor_radius_scale = gsl_safety;
-    csr->query_radii           = query_radii.data();
+    csr->query_radii           = native_rows ? nullptr : query_radii.data();
+    csr->device_active_indices = native_rows ? device->d_active : nullptr;
+    csr->layout                = particle_arena::layout_stamp();
     csr->unscaled_radii        = unscaled_ptr;
     csr->device                = device;
     csr->pool_epoch            = ghost_provenance_epoch();
@@ -436,22 +453,9 @@ static void corridor_refresh(const char *stage, bool values_current,
     const double gsl_safety = gizmo_ghost_safety_factor();
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
                                     &gizmo_sym_neighbor_list_device, 0, g_corridor_unscaled_radii.data());
-    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
-        g_corridor_query_radii[aa] = gsl_safety * g_corridor_unscaled_radii[aa];
-    }
-
-    /* Republish. The active set is frozen across the corridor span, so
-     * active_indices/num_active are pointer-stable; only the CSR arrays
-     * moved. Re-stamp the pool epoch: subsequent refreshes may fast-path
-     * off this fresh import. */
-    g_corridor_csr.offsets     = gizmo_sym_csr_offsets();
-    g_corridor_csr.neighbors   = gizmo_sym_neighbor_list.neighbors;
-    g_corridor_csr.total_pairs = gizmo_sym_neighbor_list.total_pairs;
-    g_corridor_csr.device      = &gizmo_sym_neighbor_list_device;
-    g_corridor_csr.unscaled_radii = gizmo_sym_neighbor_list_device.d_radii
-        ? gizmo_sym_neighbor_list_device.d_radii : g_corridor_unscaled_radii.data();
-    g_corridor_pool_epoch      = ghost_provenance_epoch();
-    g_corridor_csr.pool_epoch  = g_corridor_pool_epoch;
+    gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro",
+                                &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
+    g_corridor_pool_epoch = g_corridor_csr.pool_epoch;
     if(NTask > 1 && ghost_pool_is_live()) {(void)ghost_corridor_plan_build(corridor_plan_max_rec_bytes());}
 
 }

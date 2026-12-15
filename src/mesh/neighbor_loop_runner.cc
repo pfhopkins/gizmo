@@ -2996,6 +2996,19 @@ nlr_external_csr_mismatch(const nlr_external_csr *ec, const int *rows, int n,
                 : !(ec->neighbor_radius_scale == scale)) {return "built with another neighbour-radius scale";}
     if(ec->num_active != n)                           {*code = 7301; return "num_active mismatch";}
     if(!ec->active_indices)                           {*code = 7302; return "null active_indices";}
+    if(!ec->query_radii && n > 0 && ec->device_active_indices) {
+        if(ec->layout.generation != particle_arena::layout_stamp().generation
+           || !nlr_external_csr_has_valid_device_backing(ec)
+           || ec->device_active_indices != ec->device->d_active || rows != ec->active_indices
+           || !nlr_spec_search_radius_is_kernel_radius_v<Spec> || radii != ec->device->d_radii
+           || (wider_ok ? ec->neighbor_radius_scale < 1.0 : ec->neighbor_radius_scale != 1.0)) {
+            *code = 7302; return "invalid device CSR query view";
+        }
+        if(NTask > 1 && ec->pool_epoch != ghost_provenance_epoch()) {
+            *code = 7313; return "built against another ghost import";
+        }
+        return nullptr;
+    }
     if(!ec->query_radii)                              {*code = 7302; return "null query_radii";}
     if(!ec->offsets)                                  {*code = 7303; return "null offsets";}
     if(ec->total_pairs < 0)                           {*code = 7304; return "negative total_pairs";}
@@ -4256,6 +4269,27 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
          * same stream and owns the fence + device error check. Catch Kokkos launch/fence
          * exceptions so cleanup and caller-side collective ghost hooks always execute. */
         int launch_exc = 0;
+        particle_arena::DevicePhase pair_phase{};
+        if constexpr (std::is_same_v<Spec, HydroForceSpec> || std::is_same_v<Spec, GradientsSpec>
+#ifdef MHD_CONSTRAINED_GRADIENT
+                      || std::is_same_v<Spec, GradientsIterSpec>
+#endif
+                      ) {
+            if(ctx.P == P) {
+                using namespace particle_arena;
+                FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_GRAD)
+                    | fields(FG_TIMEBIN) | fields(FG_THERM_COOL);
+                FieldMask writes = 0;
+                if constexpr (std::is_same_v<Spec, HydroForceSpec>) {
+                    reads |= fields(FG_HYDRO_ACCUM);
+                    writes |= fields(FG_HYDRO_ACCUM) | fields(FG_TIMEBIN);
+                }
+#ifdef RADTRANSFER
+                reads |= fields(FG_RT);
+#endif
+                pair_phase = device_begin(reads, writes, Spec::loop_name);
+            }
+        }
         try {
             Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
                 const int aa = c0 + kk;
@@ -4333,6 +4367,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             gizmo_request_controlled_stop(7711, "run_mode_a: device staging or pair kernel launch failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
+        if(pair_phase.p) {particle_arena::device_end(pair_phase);}
         if(launch_exc || gizmo_controlled_stop_local_reason() != NULL) {
             break;
         }
@@ -5195,9 +5230,9 @@ public:
     {
 #if defined(CRAY_MPICH_VERSION)
         /* Cray MPICH requires MPI_ANY_SOURCE for Mode-D rendezvous progress (MPI_Improbe deadlocks),
-         * while MPI_ANY_SOURCE slot reuse on raw hipMalloc rings triggers Cray GTL IPC=1 faults on
-         * full-domain steps and adds +3,865 per-segment pack launches for only ~0.2 s. Use the
-         * rock-solid pinned host ModeDSegmentStream on Cray MPICH. */
+         * while slot reuse on raw hipMalloc rings triggers Cray GTL IPC=1 faults on full-domain steps
+         * (re-confirmed on Climb A2 S331 job 6185773) and adds +3,865 per-segment pack launches for
+         * ~0.2 s. Use the rock-solid pinned host ModeDSegmentStream on Cray MPICH. */
         (void)query_bytes; (void)reply_bytes; (void)segment_records;
         return false;
 #endif
@@ -5317,8 +5352,21 @@ public:
                 if(slot.state != Posted) {continue;}
                 int done = 0;
                 MPI_Status status;
-                MPI_Test(&slot.request, &done, &status);
+                if(MPI_Test(&slot.request, &done, &status) != MPI_SUCCESS) {
+                    broken("Mode D GPU-direct MPI completion failed");
+                }
                 if(!done) {continue;}
+#ifdef CRAY_MPICH_VERSION
+                if(!is_inbound(role)) {
+                    int notice_done = 0;
+                    if(MPI_Test(&slot.notice, &notice_done, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+                        broken("Mode D GPU-direct ready notice failed");
+                    }
+                    if(!notice_done) {continue;}
+                } else if(status.MPI_SOURCE != slot.source || status.MPI_TAG != tag(role)) {
+                    broken("Mode D GPU-direct receive returned the wrong peer or tag");
+                }
+#endif
                 n_posted_requests_--;
                 if(!is_inbound(role)) {slot.state = Free; continue;}
                 slot.source = status.MPI_SOURCE;
@@ -5400,6 +5448,9 @@ private:
     enum State {Free, Posted, ReadingHeader, Ready, Held};
     struct Slot {
         MPI_Request request = MPI_REQUEST_NULL;
+#ifdef CRAY_MPICH_VERSION
+        MPI_Request notice = MPI_REQUEST_NULL;
+#endif
         State state = Free;
         int source = -1, bytes = 0;
     };
@@ -5427,6 +5478,9 @@ private:
 
     static bool is_inbound(int role) {return role == QUERIES_IN || role == REPLIES_IN;}
     static int tag(int role) {return role <= QUERIES_IN ? TAG_MODE_D_QUERY_SEGMENT : TAG_MODE_D_REPLY_SEGMENT;}
+#ifdef CRAY_MPICH_VERSION
+    static int notice_tag(int role) {return role <= QUERIES_IN ? TAG_MODE_D_QUERY_READY : TAG_MODE_D_REPLY_READY;}
+#endif
     static size_t slot_stride(size_t record_bytes, int segment_records)
     {
         const size_t message_bytes = sizeof(ModeDSegmentHeader) + (size_t) segment_records * record_bytes;
@@ -5452,7 +5506,21 @@ private:
             Slot &slot = ring.slots[k];
             if(slot.state != Free) {continue;}
 #if defined(CRAY_MPICH_VERSION)
-            MPI_Irecv(message(role, k), (int) ring.stride, MPI_BYTE, MPI_ANY_SOURCE, tag(role), MPI_COMM_WORLD, &slot.request);
+            // Probe only the eager host notice. The GTL payload is posted
+            // with the exact announced source, without probing device data.
+            MPI_Status notice;
+            int found = 0;
+            if(MPI_Iprobe(MPI_ANY_SOURCE, notice_tag(role), MPI_COMM_WORLD, &found, &notice) != MPI_SUCCESS) {
+                broken("Mode D GPU-direct ready probe failed");
+            }
+            if(!found) {break;}
+            slot.source = notice.MPI_SOURCE;
+            char empty = 0;
+            if(MPI_Recv(&empty, 0, MPI_BYTE, slot.source, notice_tag(role), MPI_COMM_WORLD, MPI_STATUS_IGNORE) != MPI_SUCCESS
+               || MPI_Irecv(message(role, k), (int)ring.stride, MPI_BYTE, slot.source, tag(role),
+                            MPI_COMM_WORLD, &slot.request) != MPI_SUCCESS) {
+                broken("Mode D GPU-direct exact receive could not be posted");
+            }
 #else
             MPI_Message matched;
             int found = 0;
@@ -5484,7 +5552,15 @@ private:
             broken("REVIEWED_HARD_MID_PROTOCOL: an outgoing Mode D device segment has the wrong order or size");
         }
         /* The progress loop has observed the pack event on copy_space before posting here. */
-        MPI_Isend(message(role, k), (int) bytes, MPI_BYTE, dest, tag(role), MPI_COMM_WORLD, &slot.request);
+        if(MPI_Isend(message(role, k), (int)bytes, MPI_BYTE, dest, tag(role), MPI_COMM_WORLD, &slot.request) != MPI_SUCCESS) {
+            broken("Mode D GPU-direct send could not be posted");
+        }
+#ifdef CRAY_MPICH_VERSION
+        static const char empty = 0;
+        if(MPI_Isend(&empty, 0, MPI_BYTE, dest, notice_tag(role), MPI_COMM_WORLD, &slot.notice) != MPI_SUCCESS) {
+            broken("Mode D GPU-direct ready send could not be posted");
+        }
+#endif
         slot.state = Posted; ring.posted++; n_posted_requests_++; ring.cursor[dest]++;
     }
 
@@ -5945,15 +6021,17 @@ enum class ModeDAdmission { Admitted, StorageRefused, TreeRefused };
  * latch is the same on every rank, so that refusal needs no vote); likewise a refused map, until the next build. */
 static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, size_t active_bytes, size_t accum_bytes,
                                    size_t query_bytes, size_t reply_bytes, const char *caller,
-                                   bool iterates_on_device, size_t scratch_bytes, int num_subgroups, int host_ok)
+                                   bool iterates_on_device, size_t scratch_bytes, int num_subgroups, int host_ok, bool native_density)
 {
     if(gx_mode_d_staging_unavailable()) {return ModeDAdmission::StorageRefused;}
     NlrSplitPhase lease_split(g_nlr_split.admit_lease_s, ThisTask == 0);
     const char *why = nullptr;
     int tree_ok = 1, staging_ok = 1, map_granted = 1, map_wellformed = 1;
 #if defined(CRAY_MPICH_VERSION)
+    (void)native_density;
     const bool vote_device = false;
 #else
+    (void)native_density;
     const bool vote_device = NTask > 1 && gizmo_mpi_gpu_direct_enabled() != 0;
 #endif
     int ok = (mode_d_workspace_plan(num_active, query_bytes, reply_bytes, &lease->plan, &why) == 0);
@@ -6010,7 +6088,9 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
         NlrSplitPhase vote_split(g_nlr_split.admit_vote_s, ThisTask == 0);
         MPI_Allreduce(local, all, vote_device ? 6 : 5, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     }
-    if(vote_device && !all[5]) {lease->stream.release_device();}
+    if(vote_device && !all[5]) {
+        lease->stream.release_device();
+    }
     if(!all[4]) {
         /* Every rank is here, in step.  Nothing of Mode D is held across the stop, which drains at once. */
         lease->release();
@@ -6079,7 +6159,7 @@ static ModeDAdmission mode_d_admit_for(ModeDCallLease *lease, int num_active, in
     return mode_d_admit(lease, num_active, sizeof(typename Spec::ActiveData), sizeof(typename Spec::AccumData),
                         sizeof(NlrQueryEnvelope<typename Spec::ActiveData>),
                         sizeof(NlrReplyEnvelope<typename Spec::AccumData>), Spec::loop_name,
-                        nlr_mode_d_iterates_on_device_v<Spec>, scratch_bytes, num_subgroups, host_ok);
+                        nlr_mode_d_iterates_on_device_v<Spec>, scratch_bytes, num_subgroups, host_ok, std::is_same_v<Spec, DensitySpec>);
 }
 
 template <typename Spec>
@@ -6479,6 +6559,31 @@ static void nlr_iter_stop_no_host_state(int n)
         (size_t) n * (sizeof(typename Spec::IterScratch) + sizeof(typename Spec::AccumData) + sizeof(double) + sizeof(int)));
 }
 
+static void nlr_materialize_iter_active_rows(neighbor_loop_args_iterative &args)
+{
+    if(!args.active_host_storage || args.num_active == 0 || args.active_list) {return;}
+    try {
+        auto &storage = *args.active_host_storage;
+        storage.resize(args.num_active);
+        if(!args.device_active_list || args.active_layout.generation != particle_arena::layout_stamp().generation
+           || !gizmo_gpu_copy_from_device_staged(storage.data(), args.device_active_list,
+                                                (size_t)args.num_active * sizeof(int))) {
+            gizmo_fatal_hard_exit_reviewed(7713, "iterative host dispatch could not materialize device rows",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        args.active_list = storage.data();
+        int offset = 0;
+        for(int sg = 0; sg < args.num_subgroups; ++sg) {
+            args.subgroups[sg].active_indices = args.active_list + offset;
+            offset += args.subgroups[sg].num_active_local;
+        }
+        OTH_HOT_DEP_IF(args.num_active > 0);
+    } catch(const std::bad_alloc &) {
+        gizmo_fatal_hard_exit_reviewed(7713, "iterative host dispatch could not reserve active row storage",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
 template <typename Spec>
 NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
                                    const typename Spec::CallScalars& s,
@@ -6527,7 +6632,10 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         bool consistent = (base == args.num_active);
         for (int sg = 0; consistent && sg < args.num_subgroups; sg++) {
             const NlrSubgroup& sgr = args.subgroups[sg];
-            if (sgr.num_active_local <= 0 || sgr.active_indices == args.active_list + call_slot_base[sg]) {continue;}
+            if (sgr.num_active_local <= 0) {continue;}
+            if(!args.active_list && !sgr.active_indices && args.device_active_list && !host_radii_seeded) {continue;}
+            if(!args.active_list || !sgr.active_indices) {consistent = false; break;}
+            if(sgr.active_indices == args.active_list + call_slot_base[sg]) {continue;}
             for (int k = 0; k < sgr.num_active_local; k++) {
                 if (args.active_list[call_slot_base[sg] + k] != sgr.active_indices[k]) {consistent = false; break;}
             }
@@ -9994,7 +10102,14 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
     for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
         const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
         if(m <= 0) {continue;}
-        mode_d_copy_async_to_device(copy_space, L.iter_slot_index + base, drv.args.subgroups[sg].active_indices, (size_t) m * sizeof(int));
+        if(drv.args.device_active_list && drv.args.active_layout.generation == particle_arena::layout_stamp().generation) {
+            using DeviceIds = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            using ConstDeviceIds = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+            Kokkos::deep_copy(copy_space, DeviceIds(L.iter_slot_index + base, m),
+                              ConstDeviceIds(drv.args.device_active_list + base, m));
+        } else {
+            mode_d_copy_async_to_device(copy_space, L.iter_slot_index + base, drv.args.subgroups[sg].active_indices, (size_t) m * sizeof(int));
+        }
         if(drv.host_radii_seeded) {
             mode_d_copy_async_to_device(copy_space, L.iter_slot_radius + base, drv.radii_uvm[sg], (size_t) m * sizeof(double));
         }
@@ -10011,7 +10126,8 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
     int *live0 = L.iter_live[0];
     int *live1 = L.iter_live[1];
     auto subgroup_is_unsorted = [](const int *act_idx, int m) -> bool {
-        if(m <= 1 || !act_idx) {return false;}
+        if(m <= 1) {return false;}
+        if(!act_idx) {return true;}
         for(int k = 1; k < m; k++) {
             if(act_idx[k] < act_idx[k - 1]) {return true;}
         }
@@ -10124,7 +10240,7 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         const int *act_idx = drv.args.subgroups[sg].active_indices;
         if(!subgroup_is_unsorted(act_idx, m)) {continue;}
         int sorted_ok = 0;
-        if(m >= dev_sort_min && live1 != nullptr && L.iter_slot_index != nullptr) {
+        if((m >= dev_sort_min || !act_idx) && live1 != nullptr && L.iter_slot_index != nullptr) {
             try {
                 const int *slot_idx_dev = L.iter_slot_index + base;
                 int *key_scratch = live1 + base;
@@ -10143,6 +10259,10 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
             }
         }
         if(!sorted_ok) {
+            if(!act_idx) {
+                nlr_materialize_iter_active_rows(drv.args);
+                act_idx = drv.args.subgroups[sg].active_indices;
+            }
             int host_ok = 0;
             try {
                 live_host_buf.resize((size_t) m);
@@ -10229,6 +10349,7 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
         }
     }
 
+    nlr_materialize_iter_active_rows(drv.args);
     NlrSplitPhase materialize_split(handoff ? g_nlr_split.handoff_s : g_nlr_split.host_wb_s, ThisTask == 0);
     slot_state.assign((size_t) n_all, 0);
     for(int sg = 0; sg < n_sg; sg++) {
@@ -11010,6 +11131,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         && (NTask > 1)
         && gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host();
+    if(!skip_host_radii_seed) {nlr_materialize_iter_active_rows(args);}
     NlrIterDriver<Spec> drv(args, cs, path == DispatchPath::ModeA_GPU_NGL, skip_host_radii_seed);
 
     /* ===== Path-specific DeviceContext init =====
@@ -11630,6 +11752,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         if (path == DispatchPath::ModeD_DeviceFused && busiest_rank_actives < nlr_mode_d_cont_rank_bound() &&
             nlr_mode_b_switched_on<Spec>()) {
             mode_d_handed_off = true;
+            nlr_materialize_iter_active_rows(args);
             after_iter_split.finish();
             NlrSplitPhase handoff_split(g_nlr_split.writeback_s, measure_mode_d);
             bool deferred_ok = false;
@@ -11671,6 +11794,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     if (!iter_stopped && !(drv.mode_d_lease && drv.mode_d_lease->stopped) &&
         drv.iter_index >= Spec::max_iters && drv.global_active_total > 0) {
         if constexpr (nlr_spec_has_on_max_iter_exceeded_v<Spec>) {
+            nlr_materialize_iter_active_rows(args);
             Spec::on_max_iter_exceeded(drv);
         } else {
             nlr_default_on_max_iter_exceeded<Spec>(drv);

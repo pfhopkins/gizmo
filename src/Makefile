@@ -1168,7 +1168,7 @@ CORE_OBJS =	core/main.o core/accel.o core/timestep.o core/init.o file_io/restart
 			core/predict.o declarations/global.o core/begrun.o core/run.o core/gizmo_fatal.o declarations/allvars.o \
 			declarations/lifecycle_counters.o \
 			file_io/read_ic.o file_io/hdf5_deflate_filter.o domain/domain.o core/driftfac.o core/kicks.o \
-			mesh/ghost_exchange.o mesh/ghost_writeback.o mesh/neighbor_list.o mesh/sfc_tiles.o mesh/gpu_dirty_tracker.o mesh/mode_b_local_walker.o mesh/source_reach_map.o mesh/mode_b_p2p_transport.o compile_time_info.o mesh/merge_split.o \
+			mesh/neighbor_list.o mesh/sfc_tiles.o mesh/gpu_dirty_tracker.o mesh/mode_b_local_walker.o mesh/source_reach_map.o mesh/mode_b_p2p_transport.o compile_time_info.o mesh/merge_split.o \
 			core/transport_subcycle.o
 
 SYSTEM_OBJS =   system/system.o \
@@ -1206,7 +1206,7 @@ HYDRO_OBJS = 	hydro/hydro_toplevel.o \
 ## Must NOT also appear in OBJS/EOSCOOL_OBJS or the pattern rule will create duplicate symbols.
 ## eos/eos.o is here because it contains yhelium/Get_Gas_Mean_Molecular_Weight_mu/
 ## Get_Gas_Molecular_Mass_Fraction which are called from device cooling functions.
-GPU_OBJS = core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o radiation/rt_source_injection_loop.o radiation/cbe_rad_packet_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o domain/gpu_domain.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_let_pack.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
+GPU_OBJS = mesh/ghost_exchange.o mesh/ghost_writeback.o core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o radiation/rt_source_injection_loop.o radiation/cbe_rad_packet_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o domain/gpu_domain.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_let_pack.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
 ## Nuclear network files are added to GPU_OBJS below (conditional on NUCLEAR_NETWORK)
 EOSCOOL_OBJS =  \
 				cooling/grackle.o \
@@ -1493,6 +1493,8 @@ hydro/density_gpu.o: hydro/density_gpu.cc hydro/density_gpu.h $(INCL) $(CONFIG) 
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/mg_gradient_correction.o: hydro/mg_gradient_correction.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+mesh/ghost_writeback.o: mesh/ghost_writeback.cc mesh/ghost_writeback.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 mesh/gpu_neighbor_list.o: mesh/gpu_neighbor_list.cc mesh/source_reach_map.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 mesh/neighbor_loop_runner.o: mesh/neighbor_loop_runner.cc gravity/gpu_gravity_tree.h $(INCL) $(CONFIG) compile_time_info.cc
@@ -1629,7 +1631,8 @@ $(OBJS): %.o: %.cc $(INCL) $(CONFIG) compile_time_info.cc
 gravity/pm_nonperiodic.o: gravity/gpu_force_update.h
 mesh/source_reach_map.o: mesh/source_reach_map.h
 mesh/mode_b_local_walker.o: gravity/gpu_gravity_tree.h mesh/source_reach_map.h
-mesh/ghost_exchange.o: mesh/source_reach_map.h
+mesh/ghost_exchange.o: mesh/ghost_exchange.cc mesh/source_reach_map.h $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 domain/domain.o: system/gpu_particles_arena.h mesh/source_reach_map.h
 
 # Vista NVC++ 25.5 ICE workaround: gen_llvm_expr() unknown opcode at -O2 inside

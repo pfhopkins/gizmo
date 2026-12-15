@@ -220,7 +220,6 @@ void run(void)
 
         set_non_standard_physics_for_current_time();
 
-        step_materialize_active(); /* legacy gravity, density and source consumers share this mirror */
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
 #ifdef TRANSPORT_SUBCYCLE
@@ -579,7 +578,6 @@ void run(void)
            drain the request here instead of carrying a broken tree into the force computation. */
         gizmo_exit_bad_stop_if_requested("run:after_tree_update");
 
-        step_materialize_active(); /* legacy gravity, density and source consumers share this mirror */
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE

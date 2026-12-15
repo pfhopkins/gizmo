@@ -33,6 +33,7 @@
 
 void compute_grav_accelerations(void)
 {
+  step_materialize_active();
   cpu_charge(CPU_MISC, measure_time());
   PRINT_STATUS("Start gravity force computation...");
 

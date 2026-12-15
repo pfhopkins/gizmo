@@ -203,6 +203,33 @@ static inline void ghost_write_detector_register_writeback(void) {}
 static inline void ghost_write_detector_resnapshot_after_lazy_drift(void) {}
 #endif
 
+/* Native hydro marks actual ghost writes; one generation covers the pair pass. */
+struct HydroGhostTouches {
+    unsigned int *seen = nullptr;
+    int *rows = nullptr;
+    int *count = nullptr;
+    int first = 0;
+    int size = 0;
+    unsigned int generation = 0;
+};
+
+#if defined(KOKKOS_VERSION)
+KOKKOS_INLINE_FUNCTION
+void hydro_ghost_touch(const HydroGhostTouches &touches, int index)
+{
+    const int g = index - touches.first;
+    if(g < 0 || g >= touches.size) {return;}
+    if(Kokkos::atomic_exchange(&touches.seen[g], touches.generation) != touches.generation) {
+        touches.rows[Kokkos::atomic_fetch_add(touches.count, 1)] = g;
+    }
+}
+#endif
+
+void ghost_writeback_hydro_device_begin();
+HydroGhostTouches ghost_writeback_hydro_device_view();
+void ghost_writeback_hydro_device_end(bool extract_wakeups);
+void ghost_writeback_hydro_device_release();
+
 /* Accessors from ghost_exchange.cc */
 int ghost_get_num_ghosts(void);
 int ghost_get_num_local(void);

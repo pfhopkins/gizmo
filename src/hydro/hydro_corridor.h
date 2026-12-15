@@ -229,7 +229,7 @@ void gizmo_hydro_corridor_end(void);
  * Implemented in hydro_force_loop.cc (a GPU TU); returns 1 if computed on GPU. */
 int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
                                         long long *out_gas_with_mass,
-                                        long long *out_gas_all);
+                                        long long *out_gas_all, bool active_on_device);
 
 /* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
 size_t hydro_corridor_pre_hydro_force_payload_bytes(void);

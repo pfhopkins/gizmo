@@ -19,6 +19,8 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
+#include "../mesh/gpu_dirty_tracker.h"
 #if defined(GALSF) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)
 #define GRAVTREE_SOURCE_DEVICE_TU
 #include "../galaxy_sf/stellar_evolution_functions.h"
@@ -325,9 +327,14 @@ extern "C" int density_active_scratch_pool_trim_if_idle(void)
     return trimmed;
 }
 
-std::vector<int> density_build_active_list(void)
+static std::vector<int> density_build_active_list(const int *&resident, int &resident_count)
 {
-    const long n_act = (long) ActiveParticleList.size();
+    resident = nullptr;
+    resident_count = 0;
+    StepActiveDeviceView step_active;
+    const bool native = step_borrow_active_device(step_active);
+    if(!native) {step_materialize_active();}
+    const long n_act = native ? step_active.count : (long)ActiveParticleList.size();
     std::vector<int> active_list_concat;
     if (n_act <= 0) { return active_list_concat; }
 
@@ -335,19 +342,22 @@ std::vector<int> density_build_active_list(void)
     const bool hbm_discrete = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host()
         && !gizmo_gpu_memory_is_host_coherent();
-    if (hbm_discrete && (n_act >= 256 || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)))
+    if (native || (hbm_discrete && (n_act >= 256 || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))))
     {
         const struct global_data_all_processes *host_all = nlr_host_all_ptr();
         if (g_density_act_pool.ensure((size_t) n_act)) {
             g_density_act_pool.in_use = true;
-            int           *d_in    = g_density_act_pool.d_in;
+            const int     *d_in    = native ? step_active.ids : g_density_act_pool.d_in;
             int           *d_out   = g_density_act_pool.d_out;
             unsigned char *d_flags = g_density_act_pool.d_flags;
             int           *d_count = g_density_act_pool.d_count;
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace exec;
-            struct particle_data *kp = P;
-            const struct gas_cell_data *kc = CellP;
+            using namespace particle_arena;
+            auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM)
+                                      | fields(FG_THERM_COOL), 0, "density_active_filter");
+            auto *kp = phase.p;
+            const auto *kc = phase.cell;
             const integertime k_ti_current = host_all->Ti_Current;
             const int k_comoving = host_all->ComovingIntegrationOn;
             const int k_flag_fullstep = Flag_FullStep;
@@ -355,9 +365,9 @@ std::vector<int> density_build_active_list(void)
             (void)k_ti_current; (void)k_comoving; (void)k_flag_fullstep;
             bool gpu_ok = false;
             try {
-                Kokkos::deep_copy(exec,
-                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_in, (size_t)n_i),
-                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_i));
+                if(!native) {Kokkos::deep_copy(exec,
+                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_density_act_pool.d_in, (size_t)n_i),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t)n_i));}
                 Kokkos::parallel_for("density_active_filter_eval", Kokkos::RangePolicy<>(exec, 0, n_i),
                                      KOKKOS_LAMBDA(const int k) {
                     const int n = d_in[k];
@@ -432,22 +442,27 @@ std::vector<int> density_build_active_list(void)
                                   Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&h_count),
                                   Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_count));
                 exec.fence("density_active_filter_count");
-                if (h_count >= 0 && h_count <= n_i) {
-                    active_list_concat.resize((size_t) h_count);
-                    if (h_count > 0) {
+                if (h_count >= 0 && h_count <= n_i && !gizmo_gpu_check_last_error("density_active_filter", n_i, 0)) {
+                    if(native) {
+                        resident_count = h_count;
+                    } else if(h_count > 0) {
+                        active_list_concat.resize((size_t)h_count);
                         Kokkos::deep_copy(exec,
                                           Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)h_count),
                                           Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, (size_t)h_count));
                         exec.fence("density_active_filter_d2h");
                     }
-                    if (!gizmo_gpu_check_last_error("density_active_filter", n_i, 0)) {
-                        gpu_ok = true;
-                    }
+                    gpu_ok = true;
                 }
             } catch (const std::exception &) {
                 try { exec.fence("density_active_filter_err"); }
                 catch (const std::exception &) {}
                 gpu_ok = false;
+            }
+            device_end(phase);
+            if(gpu_ok && native && resident_count > 0) {
+                resident = d_out;
+                return active_list_concat;
             }
             g_density_act_pool.in_use = false;
             if (g_density_act_pool.cap > DENSITY_ACT_POOL_MAX_CAP) { g_density_act_pool.release(); }
@@ -457,6 +472,7 @@ std::vector<int> density_build_active_list(void)
     }
 #endif
 
+    if(native) {step_materialize_active();}
     OTH_HOST_ACQ_IF(n_act > 0);
     OTH_HOT_DEP_IF(n_act > 0);
     if(!gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act)) {
@@ -1296,8 +1312,22 @@ int DensitySpec::apply_active_writeback_iterative_device(
         return 0;
     }
 
-    struct particle_data *kp = args.P;
-    struct gas_cell_data *kc = args.CellP;
+    using namespace particle_arena;
+    const FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_TIMEBIN) | fields(FG_THERM_COOL);
+    const FieldMask writes = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL)
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+        | fields(FG_GRAD)
+#endif
+#ifdef SINK_PARTICLES
+        | fields(FG_TIMEBIN)
+#endif
+#ifdef RT_SOURCE_INJECTION
+        | fields(FG_RT)
+#endif
+        ;
+    auto phase = device_begin(reads, writes, "density_finalize_mode_d_gpu");
+    auto *kp = phase.p;
+    auto *kc = phase.cell;
     const double k_cf_a2inv = host_all->cf_a2inv;
     const double k_cf_atime = host_all->cf_atime;
     const double k_time = host_all->Time;
@@ -1344,6 +1374,7 @@ int DensitySpec::apply_active_writeback_iterative_device(
         }
         launch_ok = false;
     }
+    device_end(phase);
     if (!launch_ok) {
         aux->device_finalize_failed = 1;
         gizmo_request_controlled_stop(90009001, "density_finalize_mode_d_gpu: device launch or D2H failed", __FILE__, __LINE__, __FUNCTION__);
@@ -1363,6 +1394,21 @@ int DensitySpec::apply_active_writeback_iterative_device(
     if (gizmo_gpu_check_last_error("density_finalize_mode_d_gpu", n_all, 0)) {
         aux->device_finalize_failed = 1;
         return -1;
+    }
+    if (!d_still_iterating) {
+        const auto dirty = gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_RADIUS);
+        try {
+            Kokkos::parallel_for("density_mark_final_radii", Kokkos::RangePolicy<>(exec, 0, n_all),
+                                 KOKKOS_LAMBDA(int slot) {gpu_dirty_mark_device(dirty, d_index[slot]);});
+            exec.fence("density_mark_final_radii");
+        } catch(...) {
+            aux->device_finalize_failed = 1;
+            gizmo_request_controlled_stop(90009001, "density device radius publication failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return -1;
+        }
+        gizmo_note_device_geometry_write();
+        nlr_mode_b_sym_step_cache_invalidate();
     }
     if (d_still_iterating == nullptr) {
         aux->all_finalized_on_device = 1;
@@ -2052,7 +2098,10 @@ void density(void)
     const double gsl_safety = gizmo_ghost_safety_factor();
 
     /* (2) Build active list. */
-    std::vector<int> active_list_concat = density_build_active_list();
+    const int *resident = nullptr;
+    int resident_count = 0;
+    std::vector<int> active_list_concat = density_build_active_list(resident, resident_count);
+    const int active_count = resident ? resident_count : (int)active_list_concat.size();
     const double split_pre_t0 = my_second();
 
     /* (2.5) Legacy pre-iteration active prepass — port of density.cc:183-205.
@@ -2069,7 +2118,7 @@ void density(void)
     gpu_particles_arena_invalidate();
     nlr_mode_b_sym_step_cache_invalidate();
     {
-        const long n_act_pre = (long) active_list_concat.size();
+        const long n_act_pre = active_count;
         bool prepass_done_gpu = false;
         const bool pre_hbm_discrete = gizmo_particle_storage_device_reads_in_place()
             && !gizmo_gpu_default_space_is_host()
@@ -2077,14 +2126,20 @@ void density(void)
         if (n_act_pre > 0
             && gizmo_particle_storage_device_reads_in_place()
             && !gizmo_gpu_default_space_is_host()
-            && ((pre_hbm_discrete && n_act_pre >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre)))
+            && (resident || (pre_hbm_discrete && n_act_pre >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre)))
         {
-            if (g_density_act_pool.ensure((size_t) n_act_pre)) {
+            if (resident || g_density_act_pool.ensure((size_t) n_act_pre)) {
                 g_density_act_pool.in_use = true;
-                int *d_idx = g_density_act_pool.d_in;
+                const int *d_idx = resident ? resident : g_density_act_pool.d_in;
                 GIZMO_GPU_ENSURE_ALL_FRESH();
                 const Kokkos::DefaultExecutionSpace exec;
-                struct particle_data *kp = P;
+                using namespace particle_arena;
+                FieldMask writes = fields(FG_GEOM);
+#ifdef SINK_PARTICLES
+                writes |= fields(FG_THERM_COOL);
+#endif
+                auto phase = device_begin(fields(FG_GEOM), writes, "density_prepass_gpu");
+                auto *kp = phase.p;
                 const double k_max_kr = host_all->MaxKernelRadius;
                 const double k_atime = host_all->cf_atime;
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
@@ -2095,9 +2150,9 @@ void density(void)
 #endif
                 (void)k_atime;
                 try {
-                    Kokkos::deep_copy(exec,
-                                      Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t)n_act_pre),
-                                      Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)n_act_pre));
+                    if(!resident) {Kokkos::deep_copy(exec,
+                                      Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_density_act_pool.d_in, (size_t)n_act_pre),
+                                      Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)n_act_pre));}
                     Kokkos::parallel_for("density_prepass_gpu", Kokkos::RangePolicy<>(exec, 0, (int)n_act_pre), KOKKOS_LAMBDA(const int idx_a) {
                         const int i = d_idx[idx_a];
 #ifdef SINK_PARTICLES
@@ -2132,9 +2187,16 @@ void density(void)
                     catch (const std::exception &) {}
                     prepass_done_gpu = false;
                 }
-                g_density_act_pool.in_use = false;
-                if (g_density_act_pool.cap > DENSITY_ACT_POOL_MAX_CAP) { g_density_act_pool.release(); }
+                device_end(phase);
+                if(!resident) {
+                    g_density_act_pool.in_use = false;
+                    if (g_density_act_pool.cap > DENSITY_ACT_POOL_MAX_CAP) { g_density_act_pool.release(); }
+                }
             }
+        }
+        if (!prepass_done_gpu && resident) {
+            gizmo_fatal_hard_exit_reviewed(90009001, "density resident prepass failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
         }
         if (!prepass_done_gpu) {
             OTH_HOST_ACQ_IF(n_act_pre > 0);
@@ -2185,7 +2247,7 @@ void density(void)
      *     Mode-D zero-round-trip device-finalize path they are never allocated or zero-filled. */
     static DensitySpec::Aux s_aux;
     DensitySpec::Aux &aux = s_aux;
-    aux.num_active_total           = (int)active_list_concat.size();
+    aux.num_active_total           = active_count;
     aux.all_finalized_on_device    = 0;
     aux.partial_finalized_on_device = 0;
     aux.device_finalize_failed     = 0;
@@ -2194,7 +2256,7 @@ void density(void)
 
     /* (4) Single gas-only subgroup (design §1b). */
     std::vector<NlrSubgroup> subgroups = density_build_subgroups(
-        active_list_concat.data(), (int)active_list_concat.size());
+        resident ? nullptr : active_list_concat.data(), active_count);
 
     /* (5) Build args + drive runner. */
     neighbor_loop_args_iterative args{};
@@ -2202,8 +2264,11 @@ void density(void)
     args.P                   = P;
     args.CellP               = (host_all->TotN_gas > 0) ? CellP : nullptr;
     args.num_total           = NumPart;
-    args.active_list         = active_list_concat.data();
-    args.num_active          = (int)active_list_concat.size();
+    args.active_list         = resident ? nullptr : active_list_concat.data();
+    args.device_active_list  = resident;
+    args.active_layout       = particle_arena::layout_stamp();
+    args.active_host_storage = resident ? &active_list_concat : nullptr;
+    args.num_active          = active_count;
     args.aux                 = &aux;
     args.num_subgroups       = (int)subgroups.size();
     args.subgroups           = subgroups.data();
@@ -2211,6 +2276,10 @@ void density(void)
     args.ghost_safety_factor = gsl_safety;
     args.completed_out       = &runner_completed;
     run_neighbor_loop_iterative<DensitySpec>(args);
+    if(resident) {
+        g_density_act_pool.in_use = false;
+        if(g_density_act_pool.cap > DENSITY_ACT_POOL_MAX_CAP) {g_density_act_pool.release();}
+    }
     const double split_fin_t0 = my_second();
 
     /* (6) Post-runner finalize: per-active normalization + NV_T inversion
@@ -2231,7 +2300,7 @@ void density(void)
     }
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
      * reaches before its next walk. Skip on finalize failure so unconditioned state is not published. */
-    if (runner_completed && finalize_ok) {
+    if (runner_completed && finalize_ok && !aux.all_finalized_on_device) {
         gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
     }
 

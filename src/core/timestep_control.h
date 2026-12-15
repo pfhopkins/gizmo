@@ -1,6 +1,19 @@
 #ifndef GIZMO_TIMESTEP_CONTROL_H
 #define GIZMO_TIMESTEP_CONTROL_H
 
+#include "../system/gpu_particles_arena.h"
+
+struct StepActiveDeviceView {
+    const int *ids = nullptr;
+    int count = 0;
+    particle_arena::LayoutStamp layout{};
+    integertime time = -1;
+    long long step = -1;
+};
+
+// The view borrows the native publication until active lists or local slots change.
+bool step_borrow_active_device(StepActiveDeviceView &view);
+
 // The device updates the MPI-facing counters independently of the legacy links.
 struct TimestepBinState {
     int count[TIMEBINS], gas[TIMEBINS], first[TIMEBINS], last[TIMEBINS];

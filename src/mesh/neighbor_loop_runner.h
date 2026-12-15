@@ -164,6 +164,8 @@
 #ifndef GIZMO_NEIGHBOR_LOOP_RUNNER_H
 #define GIZMO_NEIGHBOR_LOOP_RUNNER_H
 
+#include "../system/gpu_particles_arena.h"
+
 #include <cstdint>
 #include <vector>
 #include <type_traits>
@@ -1680,6 +1682,8 @@ struct nlr_external_csr {
     const double          *query_radii;            /* len num_active; row aa's search radius (scaled by safety) */
     const double          *unscaled_radii = nullptr; /* optional len num_active; exact (double)P[active_indices[aa]].KernelRadius */
     unsigned long long     pool_epoch;             /* ghost_provenance_epoch() it was built against */
+    const int *device_active_indices = nullptr;   /* Identity row-to-caller mapping for this view. */
+    particle_arena::LayoutStamp layout{};
     const gpu_neighbor_list_t *device = nullptr;
                                  /* optional: the same CSR already in device memory. Borrowed, read
                                   * in place and never freed by the runner; nullptr => the runner
@@ -1700,6 +1704,8 @@ struct neighbor_loop_args {
      * k. nullptr means this list IS the caller's list and position k is slot k.
      * Set by the runner when it narrows a list; a caller leaves it null. */
     const int *active_call_slot;
+    const int *device_active_list = nullptr; /* Same layout and order as active_list. */
+    particle_arena::LayoutStamp active_layout{};
     void  *aux;                  /* spec-defined POD for per-active side arrays;
                                   * recover the typed pointer with nlr_aux<Spec>(args). */
     const struct ghost_compact_record *extra_ghost_record = nullptr;
@@ -1780,6 +1786,8 @@ struct neighbor_loop_args_iterative : neighbor_loop_args {
     /* Optional output flag (nullptr = ignored): set true iff the call ran to
      * completion and executed final writeback for every subgroup with actives. */
     bool        *completed_out;
+    /* Optional output backing for device-only rows if a host dispatch needs them. */
+    std::vector<int> *active_host_storage = nullptr;
 };
 
 /* ============================================================================

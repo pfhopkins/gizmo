@@ -131,6 +131,7 @@ static double fac_magnetic_pressure;
 void hydro_final_operations_and_cleanup(void)
 {
     if(!hydro_force_final_gpu()) {
+    step_materialize_active();
     OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
     OTH_HOT_DEP_IF(!ActiveParticleList.empty());
 #ifdef _OPENMP
@@ -495,6 +496,7 @@ void hydro_force_initial_operations_preloop(void)
 #endif
 
     if(hydro_force_preloop_gpu()) {return;}
+    step_materialize_active();
     OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
     OTH_HOT_DEP_IF(!ActiveParticleList.empty());
 

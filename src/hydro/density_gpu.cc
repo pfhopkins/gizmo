@@ -5368,26 +5368,27 @@ static KOKKOS_INLINE_FUNCTION int gx_query_nonfinite_dev(double v)
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
-                                                   int *q_bad_out)
+                                                   int *q_bad_out, bool active_on_device)
 {
     if(gizmo_particle_storage_device_reads_in_place() == 0
        || gizmo_gpu_default_space_is_host() != 0
-       || gizmo_gpu_memory_is_host_coherent() != 0
+       || (!active_on_device && gizmo_gpu_memory_is_host_coherent() != 0)
        || n_act <= 0 || !active_list || !queries_out || !n_queries_out || !q_bad_out
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act)) {
+       || (!active_on_device && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act))) {
         return 0;
     }
-    const size_t act_b = (size_t)n_act * sizeof(int);
+    const size_t act_b = active_on_device ? 0 : (size_t)n_act * sizeof(int);
     const size_t pos_b = (size_t)n_act * sizeof(int);
     if(!gizmo_device_has_room(act_b + pos_b, 0.5)) {return 0;}
-    int *d_act = (int *) gizmo_gpu_alloc_device(act_b, "gx_qbuild_act");
+    int *staged_act = act_b ? (int *)gizmo_gpu_alloc_device(act_b, "gx_qbuild_act") : nullptr;
+    const int *d_act = active_on_device ? active_list : staged_act;
     int *d_pos = (int *) gizmo_gpu_alloc_device(pos_b, "gx_qbuild_pos");
     if(!d_act || !d_pos) {
         if(d_pos) {gizmo_gpu_free_device_unfenced(d_pos);}
-        if(d_act) {gizmo_gpu_free_device_unfenced(d_act);}
+        if(staged_act) {gizmo_gpu_free_device_unfenced(staged_act);}
         return 0;
     }
-    bool ok = gizmo_gpu_copy_to_device_staged(d_act, active_list, act_b) != 0;
+    bool ok = active_on_device || gizmo_gpu_copy_to_device_staged(staged_act, active_list, act_b) != 0;
     int n_q = 0;
     const struct particle_data *P_d = P;
     const int num_part_k = NumPart;
@@ -5418,18 +5419,18 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
     }
     if(!ok) {
         gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
+        gizmo_gpu_free_device_unfenced(staged_act);
         return 0;
     }
     struct gx_query_t *h_q = (struct gx_query_t *) malloc((size_t)(n_q > 0 ? n_q : 1) * sizeof(struct gx_query_t));
     if(!h_q) {
         gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
+        gizmo_gpu_free_device_unfenced(staged_act);
         return 0;
     }
     if(n_q == 0) {
         gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
+        gizmo_gpu_free_device_unfenced(staged_act);
         *queries_out = h_q;
         *n_queries_out = 0;
         *q_bad_out = -1;
@@ -5441,7 +5442,7 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
     if(!d_q) {
         free(h_q);
         gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(d_act);
+        gizmo_gpu_free_device_unfenced(staged_act);
         return 0;
     }
     int any_nonfin = 0;
@@ -5478,7 +5479,7 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
     if(ok && !gizmo_gpu_copy_from_device_staged(h_q, d_q, q_b)) {ok = false;}
     gizmo_gpu_free_device_unfenced(d_q);
     gizmo_gpu_free_device_unfenced(d_pos);
-    gizmo_gpu_free_device_unfenced(d_act);
+    gizmo_gpu_free_device_unfenced(staged_act);
     if(!ok) {
         free(h_q);
         return 0;

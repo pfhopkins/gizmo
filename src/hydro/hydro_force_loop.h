@@ -109,6 +109,7 @@ struct HydroForceNeighborData
     struct particle_data *P_write;              /* canonical live P for atomic wakeup writes */
     int                  *TimeBinActive_ptr;    /* evaluating ctx UVM */
     int                  *need_wakeup_ptr;      /* evaluating ctx UVM */
+    HydroGhostTouches ghost_touches;
     WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar */
 };
 
@@ -120,6 +121,7 @@ struct HydroForceDeviceContext : NeighborLoopDeviceContextBase
 {
     int  *TimeBinActive_uvm;   /* UVM int[TIMEBINS]; populate copies from host */
     int  *need_wakeup_uvm;     /* UVM int[1]; populate inits to 0 */
+    HydroGhostTouches ghost_touches;
     WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar (global UVM) */
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* UVM double[num_active * NUM_ISMDUSTCHEM_PASSIVE_SCALARS]; host-precomputed
@@ -517,6 +519,7 @@ struct HydroForceSpec
         nb.TimeBinActive_ptr  = ctx.TimeBinActive_uvm;
         nb.need_wakeup_ptr    = ctx.need_wakeup_uvm;
         nb.wakeup_dirty       = ctx.wakeup_dirty;
+        nb.ghost_touches      = ctx.ghost_touches;
         return nb;
     }
 
@@ -563,7 +566,7 @@ struct HydroForceSpec
             neighbor.TimeBinActive_ptr,
             neighbor.need_wakeup_ptr,
             neighbor.wakeup_dirty, HYDRO_PAIR_HYDRO_PASS, nullptr,
-            active.precomp, nullptr, neighbor.P_write);
+            active.precomp, nullptr, neighbor.P_write, neighbor.ghost_touches);
     }
 
     /* Host writebacks (post-dispatch). Body in hydro_force_loop.cc.

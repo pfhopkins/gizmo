@@ -79,7 +79,13 @@ constexpr Member members[] = {
 #ifdef TRANSPORT_SUBCYCLE
     CMEMBER(FG_TIMEBIN, Transport_Dt_Subcycle),
 #endif
+    PMEMBER(FG_HYDRO_PRIM, NumNgb), PMEMBER(FG_HYDRO_PRIM, DrkernNgbFactor),
     CMEMBER(FG_HYDRO_PRIM, Density), CMEMBER(FG_HYDRO_PRIM, Pressure),
+    CMEMBER(FG_HYDRO_PRIM, NV_T), CMEMBER(FG_HYDRO_PRIM, NV_T_face_weights),
+    CMEMBER(FG_HYDRO_PRIM, recent_refinement_flag), CMEMBER(FG_HYDRO_PRIM, FaceClosureError),
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    PMEMBER(FG_HYDRO_PRIM, AGS_zeta),
+#endif
     CMEMBER(FG_HYDRO_PRIM, ConditionNumber), CMEMBER(FG_HYDRO_PRIM, Gamma),
     CMEMBER(FG_HYDRO_PRIM, MeanMolecularWeight),
 #ifdef EOS_GENERAL
@@ -92,6 +98,21 @@ constexpr Member members[] = {
     CMEMBER(FG_HYDRO_PRIM, Volume_0), CMEMBER(FG_HYDRO_PRIM, Volume_1),
 #endif
     CMEMBER(FG_GRAD, Gradients),
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    PMEMBER(FG_GRAD, GradRho),
+#endif
+#ifdef MHD_CONSTRAINED_GRADIENT
+    CMEMBER(FG_GRAD, FlagForConstrainedGradients),
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    CMEMBER(FG_GRAD, Gradients_CBE_prev_rho), CMEMBER(FG_GRAD, Gradients_CBE_basis_moments),
+#endif
+#ifdef CONDUCTION
+    CMEMBER(FG_GRAD, Kappa_Conduction),
+#endif
+#ifdef VISCOSITY
+    CMEMBER(FG_GRAD, Eta_ShearViscosity), CMEMBER(FG_GRAD, Zeta_BulkViscosity),
+#endif
 #ifdef TURB_DIFFUSION
     CMEMBER(FG_GRAD, TD_DiffCoeff),
 #endif
@@ -119,6 +140,16 @@ constexpr Member members[] = {
 #endif
 #ifdef SINK_PARTICLES
     PMEMBER(FG_THERM_COOL, Sink_Mass), PMEMBER(FG_THERM_COOL, Sink_Mdot),
+    PMEMBER(FG_THERM_COOL, SwallowID), PMEMBER(FG_TIMEBIN, Sink_TimeBinGasNeighbor),
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+    PMEMBER(FG_THERM_COOL, SwallowTime),
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 8)
+    PMEMBER(FG_THERM_COOL, Sink_Ngb_Flag),
+#endif
+#if defined(SINK_INTERACT_ON_GAS_TIMESTEP)
+    PMEMBER(FG_TIMEBIN, do_gas_search_this_timestep),
+#endif
 #endif
 #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
     CMEMBER(FG_RT, Rad_E_gamma),

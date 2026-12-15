@@ -1278,6 +1278,7 @@ struct ghost_compact_record {
     void (*prepare_host_pack)(void);
     int (*pack_device)(const int *d_slots, char *d_buf, int n, size_t rb);
     int (*unpack_device)(const int *d_slots, const char *d_buf, int n, size_t rb, const int *h_slots, int class_id);
+    bool native_hydro = false;  /* On GTL, admit both device callbacks or fail the protocol. */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
@@ -1342,7 +1343,7 @@ extern "C" int gizmo_gpu_fill_iota(int *d_out, int n, int base, bool fence = tru
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
-                                                   int *q_bad_out);
+                                                   int *q_bad_out, bool active_on_device = false);
 /* Reverse writeback peer topology over the live ghost pool (for zero-Allreduce P2P writeback). */
 int  ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
                             const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out);

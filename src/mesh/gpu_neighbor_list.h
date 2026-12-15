@@ -662,10 +662,13 @@ void nlr_mode_b_sym_step_cache_release(void);
  * appends it, however many pairs reach it; an index outside the owned range
  * (a ghost copy) is not this rank's to raise and is ignored. */
 KOKKOS_INLINE_FUNCTION
-void gx_motion_target_mark(const struct GxMotionTargetSet &ts, int j)
+void gx_motion_target_mark(const struct GxMotionTargetSet &ts, int j, bool unique = false)
 {
-    if(!ts.seen || j < 0 || j >= ts.capacity) {return;}
-    if(Kokkos::atomic_exchange(&ts.seen[j], ts.gen) == ts.gen) {return;}
+    if(j < 0) {return;}
+    if(!unique) {
+        if(!ts.seen || j >= ts.capacity) {return;}
+        if(Kokkos::atomic_exchange(&ts.seen[j], ts.gen) == ts.gen) {return;}
+    }
     const int slot = Kokkos::atomic_fetch_add(ts.counter, 1);
     if(slot < ts.capacity) {ts.list[slot] = j;}
 }
