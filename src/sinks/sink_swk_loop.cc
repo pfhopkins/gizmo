@@ -368,6 +368,7 @@ static void apply_fn(void *vctx, const void *in_delta)
         P[idx].Vel[k] += d->dVel[k];
         P[idx].dp[k]  += d->ddp[k];
     }
+    host_walk_shadow_update_particle(idx);
     P[idx].Sink_Mass += d->dSink_Mass;
     if(P[idx].Sink_Mass < 0 || P[idx].Sink_Mass != P[idx].Sink_Mass) P[idx].Sink_Mass = 0;
     P[idx].Sink_Mdot += d->dSink_Mdot;
