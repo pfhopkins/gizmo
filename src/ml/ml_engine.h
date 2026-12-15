@@ -79,41 +79,40 @@ struct MLNeuralPotential
         const double *W3 = w + 336;
         const double  b3 = w[352];
 
-        double h1[ML_MLP_H1], dh1[ML_MLP_H1];
+        /* Spill-free single-array evaluation (only h1[16] live; eliminates dh1/dh2/s1 stack spills on sm_100) */
+        double h1[ML_MLP_H1];
         for(int i = 0; i < ML_MLP_H1; i++) {
             const double z = W1[i * 3 + 0] * u[0] + W1[i * 3 + 1] * u[1] + W1[i * 3 + 2] * u[2] + b1[i];
-            const double t = tanh(z);
-            h1[i]  = t;
-            dh1[i] = 1.0 - t * t;
+            h1[i] = tanh(z);
         }
 
-        double dh2[ML_MLP_H2];
         double out = b3;
+        double g0 = 0.0, g1 = 0.0, g2 = 0.0;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll 1
+#endif
         for(int j = 0; j < ML_MLP_H2; j++) {
             double z = b2[j];
             const double *row = W2 + j * ML_MLP_H1;
-            for(int i = 0; i < ML_MLP_H1; i++) {z += row[i] * h1[i];}
-            const double t = tanh(z);
-            dh2[j] = 1.0 - t * t;
+            double q0 = 0.0, q1 = 0.0, q2 = 0.0;
+            for(int i = 0; i < ML_MLP_H1; i++) {
+                const double hi   = h1[i];
+                const double wij  = row[i];
+                const double wdhi = wij * (1.0 - hi * hi);
+                z  += wij * hi;
+                q0 += wdhi * W1[i * 3 + 0];
+                q1 += wdhi * W1[i * 3 + 1];
+                q2 += wdhi * W1[i * 3 + 2];
+            }
+            const double t  = tanh(z);
+            const double cj = W3[j] * (1.0 - t * t);
             out += W3[j] * t;
+            g0  += cj * q0;
+            g1  += cj * q1;
+            g2  += cj * q2;
         }
         phi_hat = out;
-
-        /* Exact reverse-mode spatial gradient g_u = d(phi_hat)/du */
-        double s1[ML_MLP_H1];
-        for(int i = 0; i < ML_MLP_H1; i++) {
-            double acc = 0.0;
-            for(int j = 0; j < ML_MLP_H2; j++) {
-                acc += (W3[j] * dh2[j]) * W2[j * ML_MLP_H1 + i];
-            }
-            s1[i] = acc * dh1[i];
-        }
-        g_u[0] = 0.0; g_u[1] = 0.0; g_u[2] = 0.0;
-        for(int i = 0; i < ML_MLP_H1; i++) {
-            g_u[0] += s1[i] * W1[i * 3 + 0];
-            g_u[1] += s1[i] * W1[i * 3 + 1];
-            g_u[2] += s1[i] * W1[i * 3 + 2];
-        }
+        g_u[0] = g0; g_u[1] = g1; g_u[2] = g2;
     }
 
     /* Exact analytic forward pass for Phi_hat, grad_u (3), and symmetric Hessian H_u (3x3).

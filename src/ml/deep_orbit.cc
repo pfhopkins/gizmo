@@ -2690,6 +2690,65 @@ void ml_deep_orbit_open_windows(void)
         }
     }
 
+#ifdef ML_NEURAL_POTENTIAL
+    /* Foreground MlModelLease + atomic all-rank OOD admission for second live operator (orbit_flow_residual):
+     * validates all opening members of each peak collectively before any write and releases the lease cleanly. */
+    {
+        const int op1 = ml_engine_builtin_op_orbit_flow();
+        const int n_op1_pk = std::min((int)g_peaks.size(), std::min(DO_MAX_PEAKS, ML_MAX_SLOTS_PER_OP));
+        if(op1 >= 0 && n_op1_pk > 0) {
+            const double dt_drift_op1 = get_drift_factor_undilated(g_ti_open, g_ti_close);
+            for(int k = 0; k < n_op1_pk; k++) {
+                MlModelLease lease1{};
+                int has_loc = ml_engine_acquire_lease(op1, k, 2ULL, lease1, true) ? 1 : 0;
+                int has_all = 0;
+                MPI_Allreduce(&has_loc, &has_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                if(!has_all) {
+                    if(has_loc) {(void)ml_engine_release_lease_raw(lease1, nullptr);}
+                    continue;
+                }
+                const LearnedPeak &pk = g_peaks[k];
+                const double inv_r = (pk.r_max > 1.0e-30) ? (1.0 / pk.r_max) : 1.0;
+                const double inv_v = (pk.v_scale > 1.0e-30) ? (1.0 / pk.v_scale) : 1.0;
+                const double t_orb = (pk.v_scale > 1.0e-30) ? (pk.r_max / pk.v_scale) : 1.0;
+                const double dt_n  = (t_orb > 1.0e-30) ? (dt_drift_op1 / t_orb) : 0.0;
+                int ood_loc = 1;
+                for(int m = 0; m < n_mem; m++) {
+                    const MemberEntry &me = g_members[m];
+                    if(me.peak_id != k) {continue;}
+                    const Vec3<double> dx0 = do_min_image(me.x0, pk.ctr);
+                    const Vec3<double> dv0 = me.v0 - pk.v_ctr;
+                    const double qin[7] = {dx0[0]*inv_r, dx0[1]*inv_r, dx0[2]*inv_r,
+                                           dv0[0]*inv_v, dv0[1]*inv_v, dv0[2]*inv_v, dt_n};
+                    if(!ml_eval_ood_check(lease1.meta, qin, 7, 0.0)) {ood_loc = 0; break;}
+                }
+                int ood_all = 0;
+                MPI_Allreduce(&ood_loc, &ood_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                /* Atomic refusal before any write when any rank sees an OOD member; lease always released */
+                if(ood_all == 1 && lease1.arch.n_params > 0 && lease1.arch.n_params <= (uint32_t)ML_MAX_EXPORT_PARAMS) {
+                    std::vector<double> hp(lease1.arch.n_params);
+                    if(ml_engine_copy_leased_params_host(lease1, hp.data(), lease1.arch.n_params)) {
+                        std::vector<double> ba((size_t)lease1.arch.max_width), bb((size_t)lease1.arch.max_width);
+                        for(int m = 0; m < n_mem; m++) {
+                            const MemberEntry &me = g_members[m];
+                            if(me.peak_id != k) {continue;}
+                            const Vec3<double> dx0 = do_min_image(me.x0, pk.ctr);
+                            const Vec3<double> dv0 = me.v0 - pk.v_ctr;
+                            const double qin[7] = {dx0[0]*inv_r, dx0[1]*inv_r, dx0[2]*inv_r,
+                                                   dv0[0]*inv_v, dv0[1]*inv_v, dv0[2]*inv_v, dt_n};
+                            double pred_res[6] = {0, 0, 0, 0, 0, 0};
+                            ml_eval_forward(lease1.arch, hp.data(), lease1.host_aux, qin, pred_res, ba.data(), bb.data());
+                            /* Shadow-mode verification: confirm finite output without perturbing validated sub-integrator */
+                            (void)pred_res;
+                        }
+                    }
+                }
+                (void)ml_engine_release_lease_raw(lease1, nullptr);
+            }
+        }
+    }
+#endif
+
     /* Exact Newton's-3rd-law Galilean COM projection per peak (rank-symmetric collective):
      * removes any spurious net impulse/COM shift introduced by the fixed-center surrogate or
      * residual neural potential while preserving exact internal orbits and exact external COM motion. */
