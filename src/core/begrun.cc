@@ -1519,9 +1519,15 @@ void gizmo_gpu_offload_report(void)
         }
         printf("   %-46s %10d   (%s)\n", rule.what, count, source);
     }
-    printf("   %-46s %10d   (TreeUpdateHostBelowActive, independent of the anchors; below it the dynamic tree update runs on the host%s)\n",
-           "gravity tree update", All.TreeUpdateHostBelowActive,
-           (All.TreeUpdateHostBelowActive == INT_MAX) ? " -- host OpenMP default on host-resident tree arrays" : "");
+    if(g_tree_update_host_below_omitted && gpu_force_update_backend_is_device()) {
+        printf("   %-46s %10d   (TreeUpdateHostBelowActive omitted; previous-step kicks per rank with discrete in-place particle storage and a valid tree mirror; legacy cutoff %d otherwise)\n",
+               "gravity tree update", FORCE_UPDATE_DEVICE_DEFAULT, All.TreeUpdateHostBelowActive);
+    } else {
+        printf("   %-46s %10d   (TreeUpdateHostBelowActive%s)\n",
+               "gravity tree update", All.TreeUpdateHostBelowActive,
+               All.TreeUpdateHostBelowActive == INT_MAX ? "; host only" :
+               (All.TreeUpdateHostBelowActive == 0 ? "; count gate disabled" : "; rank-local cutoff"));
+    }
     const int nthreads = gizmo_host_thread_count();
     printf("Host loops run on all %d OpenMP threads at or above these counts per MPI task%s:\n", nthreads, (nthreads > 1) ? "" : " (one thread: never)");
     for(int site = 0; site < HOST_THREAD_NUM_SITES; site++)
@@ -3386,11 +3392,10 @@ void read_parameter_file(char *fname)
                 if(strcmp("GravityHostWalkMaxWork",tag[i])==0) {*((int *)addr[i])=16384; continue;} /* unset -> 16384 interactions/particle heavy-straggler GPU override (0 disables) */
                 if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
                 if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {
+                    g_tree_update_host_below_omitted = 1;
 #if (!defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)) && !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
                     if(gpu_force_update_backend_is_device()) {
                         *((int *)addr[i])=INT_MAX;
-                        g_tree_update_host_below_default_intmax = 1;
-                        printf("Tag %s (%s) not set in parameter file: defaulting to host OpenMP (%d) on GPU builds with host-resident tree node arrays (set 0 for always-device or a positive rank-local element threshold to override). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive);
                         continue;
                     }
 #endif
@@ -3653,7 +3658,7 @@ void read_parameter_file(char *fname)
 
     /* now communicate the relevant parameters to the other processes */
     MPI_Bcast(&All, sizeof(struct global_data_all_processes), MPI_BYTE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(&g_tree_update_host_below_default_intmax, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&g_tree_update_host_below_omitted, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #ifdef CHIMES
     if(ThisTask == 0)
     {

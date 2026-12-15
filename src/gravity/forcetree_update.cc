@@ -66,12 +66,10 @@ integertime force_host_lazy_drift_ti(void)
  *  is the one whose kicks have just been closed out — the correct set for this point in
  *  the KDK sequence, and the quantity that sizes the work here.
  *
- *  Whenever the active Kokkos backend is a device (gpu_force_update_backend_is_device()),
- *  the route keys on the larger of the kicks being propagated (the step just closed,
- *  ActiveParticleList.size()) and the coming step's count (NumForceUpdateAtSyncPoint),
- *  keeping large->tiny step transitions parallel on the device instead of falling back to
- *  single-threaded host kicks over XNACK. Pure-host builds keep keying on
- *  NumForceUpdateAtSyncPoint. */
+ *  Wave 65A routes on the previous step's kicks (ActiveParticleList.size()).
+ *  The legacy device route uses the larger of that count and the coming step's
+ *  NumForceUpdateAtSyncPoint to keep large-to-tiny transitions parallel.
+ *  Pure-host builds use NumForceUpdateAtSyncPoint. */
 /* Host-side lock-free floating-point atomic add and max helpers (supporting both float and double)
  * used by force_update_tree_local_host_omp() on host-resident AoS trees. */
 template <typename T>
@@ -321,28 +319,38 @@ static constexpr long long FORCE_UPDATE_HOST_OMP_MIN_KICKS = 256;
 
 void force_update_tree(void)
 {
-    /* Two tests.  The count: small updates stay on the host to avoid device launch overhead,
-     * while updates above TreeUpdateHostBelowActive (using the placement-dependent count below)
-     * run on the device using chain-only drift or a full sweep.  And once any node has been drifted lazily at this time the update
-     * stays on the host whatever the count says: the device path's full-tree sweep skips nodes
-     * already at its target time, so it cannot bring their mirror up to date and refuses to run
-     * (gpu_force_drift_nodes). A tree built after that drift is exempt: the build rewrote every
-     * node and every mirror.
-     * On GPU builds with host-resident AoS trees (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2) and
-     * GPU_TREE_PASSES_ON_DEVICE off (e.g. Frontier MI250X), TreeUpdateHostBelowActive defaults
-     * to INT_MAX in begrun.cc so default runs use host OpenMP while honoring any explicit user
-     * TreeUpdateHostBelowActive value (0 or positive). */
-    const int host_drifted_nodes_now = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
-                                       && (force_host_lazy_drift_ti() == All.Ti_Current);
+    const bool host_lazy = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
+                           && force_host_lazy_drift_ti() == All.Ti_Current;
+    const bool wave65a = force_update_tree_wave65a_storage() && gpu_gravity_tree_valid();
+    if(ThisTask == 0 && wave65a && g_tree_update_host_below_omitted) {
+        static bool reported = false;
+        if(!reported) {
+            printf(" ..gravity tree update uses the omitted-tag device cutoff of %d previous-step kicks per rank\n",
+                   FORCE_UPDATE_DEVICE_DEFAULT);
+            reported = true;
+        }
+    }
     const long long n_kicks = (long long) ActiveParticleList.size();
-    const long long n_update = (gpu_force_update_backend_is_device() && n_kicks > (long long) NumForceUpdateAtSyncPoint)
-                               ? n_kicks : (long long) NumForceUpdateAtSyncPoint;
-    const int few_updates = All.TreeUpdateHostBelowActive > 0 && n_update < All.TreeUpdateHostBelowActive;
-    const int to_host = host_drifted_nodes_now || few_updates;
-
-    if(!to_host) {gpu_force_update_tree();}
-    else
-    {
+    const long long n_update = wave65a ? n_kicks :
+        (gpu_force_update_backend_is_device() ? std::max(n_kicks, (long long) NumForceUpdateAtSyncPoint)
+                                              : (long long) NumForceUpdateAtSyncPoint);
+    const int cutoff = wave65a && g_tree_update_host_below_omitted
+                       ? FORCE_UPDATE_DEVICE_DEFAULT : All.TreeUpdateHostBelowActive;
+    const bool device_backend = gpu_force_update_backend_is_device();
+    const bool device_candidate = device_backend && cutoff != INT_MAX && n_update >= cutoff;
+    bool on_gpu = false;
+    if(device_candidate && !host_lazy) {
+        if(wave65a) {
+            if(n_kicks > 0) {on_gpu = gpu_force_update_tree_wave65a();}
+        } else {
+            gpu_force_update_tree();
+            on_gpu = true;
+        }
+    }
+    if(!on_gpu && wave65a && n_kicks == 0) {
+        DomainNumChanged = 0;
+        force_finish_kick_nodes();
+    } else if(!on_gpu) {
         PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree");
         GlobFlag++;
         DomainNumChanged = 0;
@@ -366,7 +374,7 @@ void force_update_tree(void)
         PRINT_STATUS(" ..Tree has been updated dynamically");
     }
     mode_b_tree_note_bound_change();
-
+    gpu_force_update_diag(on_gpu, !wave65a && on_gpu, device_candidate && host_lazy && n_kicks > 0);
 }
 
 
@@ -605,15 +613,6 @@ inline void kick_accumulate(struct TopNodeKick& into, const struct TopNodeKick& 
 #endif
   if(into.vmax < from.vmax) {into.vmax = from.vmax;}
 }
-
-/* One changed top-level node as it crosses the fused Allgatherv. Fixed layout is
- * identical on every rank, so an MPI_BYTE exchange is field-equivalent (any
- * padding bytes are transmitted but ignored). */
-struct DomainKickPacked
-{
-  int node;
-  struct TopNodeKick kick;
-};
 
 /* The apply below keeps per-node scratch indexed by a node's offset within the
  * replicated top-level tree, so every node it handles must lie in that range:
@@ -1244,7 +1243,7 @@ void gravity_flush_pending_motion_bounds(void)
     gravity_clear_pending_motion_bounds();
 }
 
-void force_finish_kick_nodes(void)
+void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
 {
   int i, no, ta, totDomainNumChanged;
   int *counts, *offset_dp;
@@ -1278,33 +1277,38 @@ void force_finish_kick_nodes(void)
    * field Allgathervs (fewer collective latencies / skew-absorption points).
    * Field-equivalent apply. */
   {
-    struct DomainKickPacked *rec_loc = (struct DomainKickPacked *)
-        mymalloc("fut_rec_loc", DomainNumChanged * sizeof(struct DomainKickPacked));
+    DomainKickPacked *packed_host = nullptr;
+    if(!rec_loc && DomainNumChanged > 0) {
+        packed_host = (DomainKickPacked *) mymalloc("fut_rec_loc", DomainNumChanged * sizeof(DomainKickPacked));
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(DomainNumChanged >= 1024)
 #endif
-    for(i = 0; i < DomainNumChanged; i++)
-      {
-        const int no_i = DomainList[i];
-        rec_loc[i].node = no_i;
-        rec_loc[i].kick.dp[0] = Extnodes[no_i].dp[0];
-        rec_loc[i].kick.dp[1] = Extnodes[no_i].dp[1];
-        rec_loc[i].kick.dp[2] = Extnodes[no_i].dp[2];
+      for(int i = 0; i < DomainNumChanged; i++)
+        {
+          const int no_i = DomainList[i];
+          packed_host[i].node = no_i;
+          packed_host[i].kick.dp[0] = Extnodes[no_i].dp[0];
+          packed_host[i].kick.dp[1] = Extnodes[no_i].dp[1];
+          packed_host[i].kick.dp[2] = Extnodes[no_i].dp[2];
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        rec_loc[i].kick.rt_dp[0] = Extnodes[no_i].rt_source_lum_dp[0];
-        rec_loc[i].kick.rt_dp[1] = Extnodes[no_i].rt_source_lum_dp[1];
-        rec_loc[i].kick.rt_dp[2] = Extnodes[no_i].rt_source_lum_dp[2];
+          packed_host[i].kick.rt_dp[0] = Extnodes[no_i].rt_source_lum_dp[0];
+          packed_host[i].kick.rt_dp[1] = Extnodes[no_i].rt_source_lum_dp[1];
+          packed_host[i].kick.rt_dp[2] = Extnodes[no_i].rt_source_lum_dp[2];
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-        rec_loc[i].kick.dp_dm[0] = Extnodes[no_i].dp_dm[0];
-        rec_loc[i].kick.dp_dm[1] = Extnodes[no_i].dp_dm[1];
-        rec_loc[i].kick.dp_dm[2] = Extnodes[no_i].dp_dm[2];
+          packed_host[i].kick.dp_dm[0] = Extnodes[no_i].dp_dm[0];
+          packed_host[i].kick.dp_dm[1] = Extnodes[no_i].dp_dm[1];
+          packed_host[i].kick.dp_dm[2] = Extnodes[no_i].dp_dm[2];
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-        for(int k = 0; k < 3; k++) {rec_loc[i].kick.sink_dp[k] = Extnodes[no_i].sink_dp[k];}
+          for(int k = 0; k < 3; k++) {packed_host[i].kick.sink_dp[k] = Extnodes[no_i].sink_dp[k];}
 #endif
-        rec_loc[i].kick.vmax = Extnodes[no_i].vmax;
-      }
+          packed_host[i].kick.vmax = Extnodes[no_i].vmax;
+        }
+      rec_loc = packed_host;
+    }
+    const DomainKickPacked empty_record{};
+    if(!rec_loc) {rec_loc = &empty_record;}
     /* element offsets for the fixed-size records */
     offset_dp[0] = 0;
     for(ta = 1; ta < NTask; ta++)
@@ -1315,6 +1319,14 @@ void force_finish_kick_nodes(void)
     gizmo_mpi_allgatherv_typed(rec_loc, DomainNumChanged,
                                rec_all, counts, offset_dp,
                                sizeof(struct DomainKickPacked), MPI_COMM_WORLD);
+    if(!apply) {
+        /* A local device error still participates in the full wire exchange. */
+        myfree(rec_all);
+        if(packed_host) {myfree(packed_host);}
+        myfree(offset_dp);
+        myfree(counts);
+        return;
+    }
     /* Apply every rank's records to this rank's copy of the top-level tree. A
      * node's total is its own records plus everything its children received, so
      * each record is added once at its own node and the sums are carried upward
@@ -1338,7 +1350,7 @@ void force_finish_kick_nodes(void)
         myfree(node_slot);
         myfree(uniq);
         myfree(rec_all);
-        myfree(rec_loc);
+        if(packed_host) {myfree(packed_host);}
         myfree(offset_dp);
         myfree(counts);
         return;
@@ -1466,7 +1478,7 @@ void force_finish_kick_nodes(void)
     myfree(node_slot);
     myfree(uniq);
     myfree(rec_all);
-    myfree(rec_loc);
+    if(packed_host) {myfree(packed_host);}
   }
   myfree(offset_dp);
   myfree(counts);
@@ -1818,7 +1830,7 @@ static int force_update_hmax_on_device(void)
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
   /* Avoid preparing the device reach records for a lazy tree the device path cannot raise. */
   if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {return 0;}
-  if(gizmo_particle_storage_device_reads_in_place() && g_tree_update_host_below_default_intmax && All.TreeUpdateHostBelowActive == INT_MAX)
+  if(gizmo_particle_storage_device_reads_in_place() && g_tree_update_host_below_omitted && All.TreeUpdateHostBelowActive == INT_MAX)
   {
     return gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act) ? 1 : 0;
   }

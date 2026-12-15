@@ -927,7 +927,35 @@ extern "C" int gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_
     return 0;
 }
 
-extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes)
+/* Both compact streams are unique and disjoint. The caller fenced their producer. */
+extern "C" int gpu_mode_b_host_tree_publish_unique_kicks(ModeBHostNode *dst, int base, int num_nodes,
+                                                        const int *full, int nfull,
+                                                        const ModeBNodeKickPatch *patches, int npatch)
+{
+    if(dst != s_mbht_nodes || !Nodes_base || !Extnodes_base || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
+    const NODE *src_nodes = Nodes_base;
+    const extNODE *src_ext = Extnodes_base;
+    try {
+        Kokkos::parallel_for("gpu_mode_b_publish_unique_kicks", nfull + npatch, KOKKOS_LAMBDA(int k) {
+            if(k < nfull) {
+                const int off = full[k] - base;
+                gpu_mode_b_pack_one_node(dst[off], src_nodes[off], src_ext[off]);
+            } else {
+                const ModeBNodeKickPatch patch = patches[k - nfull];
+                ModeBHostNode &out = dst[patch.node - base];
+                out.bitflags = patch.bitflags;
+                out.vmax = patch.vmax;
+            }
+        });
+        Kokkos::fence("gpu_mode_b_publish_unique_kicks");
+    } catch(...) {
+        try {Kokkos::fence();} catch(...) {}
+        return -1;
+    }
+    return gizmo_gpu_check_last_error("gpu_mode_b_publish_unique_kicks", nfull + npatch, -1, false);
+}
+
+extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes, bool optional)
 {
     if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return -1;}
     if(!dst_nodes || dst_nodes != s_mbht_nodes || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
@@ -965,14 +993,15 @@ extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_
             });
         }
         exec_space.fence();
-    } catch(const std::exception &e) {
-        (void) topo_finalize_handle_exception("gpu_mode_b_refresh_nodes", e.what());
-        return -1;
     } catch(...) {
-        (void) topo_finalize_handle_exception("gpu_mode_b_refresh_nodes", "unknown");
+        if(optional) {
+            try {Kokkos::fence();} catch(...) {}
+        } else {
+            (void) topo_finalize_handle_exception("gpu_mode_b_refresh_nodes", "refresh failed");
+        }
         return -1;
     }
-    if(gizmo_gpu_check_last_error("gpu_mode_b_refresh_nodes", num_nodes) != 0) {return -1;}
+    if(gizmo_gpu_check_last_error("gpu_mode_b_refresh_nodes", num_nodes, -1, !optional) != 0) {return -1;}
     return 0;
 }
 

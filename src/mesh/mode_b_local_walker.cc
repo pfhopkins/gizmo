@@ -570,6 +570,12 @@ const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void)
     return &g_host_tree.view;
 }
 
+bool mode_b_host_tree_has_pinned_nodes(void)
+{
+    const auto *view = mode_b_host_tree_view_if_ready();
+    return view && view->nodes != g_host_tree.nodes.data();
+}
+
 int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out)
 {
     if(!out || mode_b_host_tree_view_if_ready() == nullptr) {return 0;}
@@ -658,12 +664,35 @@ void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, co
     }
 }
 
-void mode_b_host_tree_refresh_nodes_from_device(void)
+void mode_b_host_tree_publish_unique_kicks(const int *full, int nfull,
+                                          const ModeBNodeKickPatch *patches, int npatch)
+{
+    mode_b_host_tree_note_bound_change();
+    if(nfull + npatch == 0 || !mode_b_host_tree_view_if_ready()) {return;}
+    if(gpu_mode_b_host_tree_publish_unique_kicks(g_host_tree.m_nodes, g_host_tree.view.tree_base,
+                                                g_host_tree.view.num_nodes, full, nfull, patches, npatch) != 0) {
+        mode_b_host_tree_invalidate();
+    }
+}
+
+void mode_b_host_tree_refresh_nodes_from_host(void)
+{
+    mode_b_host_tree_note_bound_change();
+    if(!mode_b_host_tree_view_if_ready()) {return;}
+    const int base = g_host_tree.view.tree_base;
+    const int n = g_host_tree.view.num_nodes;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n))
+#endif
+    for(int k = 0; k < n; k++) {host_tree_fill_node_from_canonical(g_host_tree.m_nodes[k], base + k);}
+}
+
+void mode_b_host_tree_refresh_nodes_from_device(bool optional)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(mode_b_host_tree_view_if_ready() == nullptr) {return;}
-    if(gpu_mode_b_host_tree_refresh_all_nodes(g_host_tree.m_nodes, g_host_tree.view.num_nodes) != 0)
+    if(gpu_mode_b_host_tree_refresh_all_nodes(g_host_tree.m_nodes, g_host_tree.view.num_nodes, optional) != 0)
     {
         mode_b_host_tree_invalidate();
     }

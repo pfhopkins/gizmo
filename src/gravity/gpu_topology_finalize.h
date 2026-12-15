@@ -106,7 +106,11 @@ int   gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode
                                 int num_nodes, int tree_slots, int ntopleaves, int n_part_copy);
 int   gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_nodes, const int *node_list_dev,
                                              int n, int tree_base, int num_nodes);
-int   gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes);
+struct ModeBNodeKickPatch;
+int gpu_mode_b_host_tree_publish_unique_kicks(struct ModeBHostNode *dst, int base, int num_nodes,
+                                            const int *full, int nfull,
+                                            const struct ModeBNodeKickPatch *patches, int npatch);
+int   gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes, bool optional);
 void  gpu_mode_b_host_tree_free(void);
 
 #ifdef __cplusplus

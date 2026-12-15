@@ -220,8 +220,9 @@ void particle_staging_unpack_host(struct ParticleStagingBatch *batch,
  *
  * `storage` is the caller's own pointer, zero-initialised before first use and left
  * owned by the caller. Returns nonzero if the mirror could not be provided, in which
- * case the caller must not launch; a controlled stop has already been requested. */
-int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view);
+ * case the caller must not launch. Allocation failure requests a controlled stop
+ * only when stop_on_oom is true. */
+int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view, bool stop_on_oom = true);
 
 /* Free all SharedSpace storage. Called at shutdown. */
 void gpu_particles_arena_release(void);

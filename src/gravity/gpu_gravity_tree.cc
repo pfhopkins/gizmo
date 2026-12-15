@@ -806,8 +806,11 @@ extern "C" int gpu_tree_uses_staged_aos_writeback(void)
 #endif
 }
 
+void gpu_force_kick_trim_children(int n);
+
 extern "C" void gpu_gravity_tree_release(void)
 {
+    gpu_force_kick_trim_children(0);
     (void) gpu_let_install_soa_async_drain_all();
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */
     gpu_gravity_tree_seed_host_release_();
@@ -820,6 +823,7 @@ extern "C" void gpu_gravity_tree_release(void)
 
 extern "C" void gpu_gravity_tree_retire(void)
 {
+    gpu_force_kick_trim_children(0);
     gpu_gravity_soa_invalidate_drift_stamp_();
     gpu_gravity_soa_invalidate_born_stamp_();
     soa_valid_  = 0;
@@ -841,6 +845,7 @@ extern "C" void gpu_gravity_soa_mark_drift_certified(integertime ti)
  * generation a consumer will compare against. */
 extern "C" void gpu_gravity_tree_mark_born_current(integertime ti)
 {
+    gpu_force_kick_trim_children(Numnodestree);
     g_soa_born_ti  = ti;
     g_soa_born_gen = force_treebuild_generation();
     /* The build rewrote both representations, so nothing is outstanding and the

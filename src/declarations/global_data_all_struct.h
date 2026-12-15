@@ -269,7 +269,7 @@ struct global_data_all_processes
 					   only if the rank-local fraction of elements being updated is at least this; below it, it brings current just the chains of nodes the kick touches. 0 = always sweep every node; above 1 = chains only, with the sweep kept as the answer to a chain list that overflows. Default 2. */
   int TreeUpdateHostBelowActive;	/*!< below this many RANK-LOCAL elements due a force update at the sync point, the dynamic tree update runs on the host, which drifts nodes lazily as it
 					   touches them instead of sweeping every node up front. 0 disables the count-based routing; the host still owns the rest of any time step in which a node has already been drifted lazily, since the device sweep
-					   cannot refresh those nodes' mirror. Default 1000. */
+					   cannot refresh those nodes' mirror. INT_MAX explicitly selects host only. Omitted on discrete GPUs with in-place particles and a valid tree mirror: 8192 previous-step kicks per rank. */
   double CourantFac;		/*!< Courant factor */
 #ifdef CBE_INTEGRATOR
   double CBEMassEffFloor;	/*!< CBE m_eff floor fraction: m_eff = max(m_b, CBEMassEffFloor*m_cell) in the per-basis mass-depletion + moment-accel timestep criteria (and, under CBE_INTEGRATOR_HEATFLUX, the low-mass wing floor below which central q~ is frozen to 0 while preserving m/p/T). Default 0.1. */

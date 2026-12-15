@@ -221,7 +221,7 @@ int gpu_gravity_tree_mirror_slot(int no);
    touching its mirror, so those two can disagree; the ordinary sweep skips
    such nodes and preserves the disagreement. Pass nonzero to pay for a full
    mirror rewrite instead of declining. */
-int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_already_current);
+int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_already_current, bool *canonical_apply_started = nullptr);
 int gpu_force_drift_nodes(integertime time1);
 void gpu_force_drift_release(void);
 void gpu_gravtree_tables_release(void);   /* frees the drift/gravkick table mirror the walk TU keeps */
@@ -311,6 +311,11 @@ void gpu_node_dirty_repair_diag(long long *calls, long long *nodes, double *fenc
  * caller must sweep instead.  Called only by the device tree update, with the claim list it wrote on the
  * device in its own scratch block -- never with the host's node dirty set, which the host answers above. */
 int  gpu_device_node_list_bring_current(const int *list, int n, int base, int cap, integertime time1);
+/* Unique device-only list. Optional drifted[i] selects full Mode-B publication.
+ * Marks canonical_apply_started before launching drift, which can fold pending kicks.
+ * Returns 1 for a preflight refusal and 2 for invalid state or a device error. */
+int gpu_device_node_list_bring_current_device(const int *list, int n, integertime time1,
+                                              unsigned char *drifted, bool certified, bool &canonical_apply_started);
 /* Publish the listed nodes' mirrors again from their canonical state, without drifting: for a caller that changed the
  * canonical fields of a list it brought current above.  0 = done, 1 = no mirror or an index outside it. */
 int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);

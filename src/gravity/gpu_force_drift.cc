@@ -13,11 +13,8 @@
  * of DriftTable and GravKickTable, refreshed from the host on each top-level call.
  * The mirror is 2 x DRIFT_TABLE_LENGTH doubles so the refresh cost is in the noise.
  *
- * Timestep dilation: under USE_TIMESTEP_DILATION_FOR_ZOOMS the dispatcher below
- * fills a per-node dilation_dev cache on the host before the launch; all other
- * configs are provably dilation==1 and skip the cache entirely. Note the node
- * factor itself has a standing gap under SPECIAL_POINT_WEIGHTED_MOTION, where
- * nodes drift undilated -- see return_node_timestep_dilation_factor_P.
+ * Device sweeps and device-only lists evaluate the node dilation directly.
+ * The legacy subset entry retains its host-accessible list contract.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
@@ -46,12 +43,6 @@
 #include "forcetree.h"
 #include "gravtree_moment_kernel.h"   /* the shared node-motion arithmetic */
 
-
-/* USE_TIMESTEP_DILATION_FOR_ZOOMS: node-indexed dilation is supported via a
- * per-call host-pre-compute cache. The dispatcher below allocates a SharedSpace
- * `dilation_dev` array of length n_local_nodes + n_foreign_nodes, populates it
- * on the host using return_node_timestep_dilation_factor(no), then the GPU
- * drift kernel reads the cached value. */
 
 /* --- Drift/GravKick table mirror (cosmological only) ---------------------
  * The storage is per-TU because a device symbol cannot be shared between
@@ -284,8 +275,16 @@ gpu_node_mirror_publish(const gpu_node_mirror_ptrs_t &m, int k, int no,
     gpu_node_mirror_scatter(m, r);
 }
 
-extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_already_current)
+static KOKKOS_INLINE_FUNCTION bool kick_node_time_valid(const NODE &node, const extNODE &ext,
+                                                       integertime target)
 {
+    return node.Ti_current <= target &&
+           (!(node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) || ext.Ti_lastkicked == node.Ti_current);
+}
+
+extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_already_current, bool *canonical_apply_started)
+{
+    const bool kick_preflight = canonical_apply_started != nullptr;
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     if(Numnodestree <= 0) {return 0;}
@@ -303,7 +302,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
     }
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->len || !soa->s || !soa->node_vs || !soa->bitflags
+    if(!soa || !soa->len || !soa->node_ti || !soa->s || !soa->node_vs || !soa->bitflags
             || !soa->hmax || !soa->vmax) {
         printf("gpu_force_drift_nodes: SoA mirrors not ready\n");
         return 1;
@@ -313,7 +312,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
      * bounds from current All.*, so a restart that moved TimeMax cannot leave the
      * mirror describing the old span. */
     struct DriftKickTableView table_view;
-    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &table_view) != 0) {return 1;}   /* soft bad-stop propagated: no kernel launch without the tables */
+    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &table_view, !kick_preflight) != 0) {return 1;}   /* soft bad-stop propagated: no kernel launch without the tables */
 
     int      tree_base        = All.TreeNodeIndexBase;
     int      n_local_nodes  = Numnodestree;
@@ -339,18 +338,23 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
 #else
     const int foreign_in_mirror_only = 0;
 #endif
+    if(kick_preflight && (!Nodes_uvm || !Extnodes_uvm ||
+        n_local_nodes > gpu_gravity_tree_capacity() ||
+        (n_foreign_nodes > 0 && maxNodes_snap + n_foreign_nodes > gpu_gravity_tree_capacity()))) {return 1;}
 #if LET_FOREIGN_NODES_DEVICE_RESIDENT
     if(foreign_in_mirror_only) {
-        int *bad = node_bound_invalid_flag();
-        if(!bad) {return 1;}
+        if(kick_preflight) {*canonical_apply_started = true;}
+        int bad = 0;
         const struct gpu_gravity_tree_soa_t m = *soa;
         const long max_nodes_l = (long)MaxNodes;
-        Kokkos::parallel_for("gpu_force_drift_foreign_in_mirror", n_foreign_nodes, KOKKOS_LAMBDA(int slot) {
-            if(gpu_foreign_node_drift_in_mirror(m, max_nodes_l + slot, ti_target, &table_view, refresh_all, max_kernel_radius))
-                Kokkos::atomic_store(bad, 1);
-        });
-        Kokkos::fence();
-        node_bound_invalid_report(bad, "gpu_force_drift_foreign_in_mirror");
+        Kokkos::parallel_reduce("gpu_force_drift_foreign_in_mirror", n_foreign_nodes, KOKKOS_LAMBDA(int slot, int &invalid) {
+            const long k = max_nodes_l + slot;
+            if(kick_preflight && m.node_ti[k] > ti_target) {invalid |= 1; return;}
+            invalid |= gpu_foreign_node_drift_in_mirror(m, k, ti_target, &table_view, refresh_all, max_kernel_radius);
+        }, Kokkos::BOr<int>(bad));
+        node_bound_invalid_report(&bad, "gpu_force_drift_foreign_in_mirror");
+        if(kick_preflight &&
+           (gizmo_gpu_check_last_error("gpu_force_drift_foreign_in_mirror", n_foreign_nodes) != 0 || bad)) {return 2;}
     }
 #endif
 
@@ -359,6 +363,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
      * in-place on host OpenMP and stream write-only mirror stores into the SoA, avoiding bulk
      * H2D prefetch/migration of hundreds of MB of AoS pages that host walks would fault back. */
     {
+        if(kick_preflight) {*canonical_apply_started = true;}
         int bound_invalid_host = 0;
         const int n_host_nodes = foreign_in_mirror_only ? n_local_nodes : n_nodes;
 #ifdef _OPENMP
@@ -367,6 +372,10 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
         for(int kk = 0; kk < n_host_nodes; kk++) {
             const int k  = (kk < n_local_nodes) ? kk : (maxNodes_snap + (kk - n_local_nodes));
             const int no = tree_base + k;
+            if(kick_preflight && !kick_node_time_valid(Nodes_uvm[no], Extnodes_uvm[no], ti_target)) {
+                bound_invalid_host |= 1;
+                continue;
+            }
             const bool node_already_current = (Nodes_uvm[no].Ti_current == ti_target);
             if(node_already_current && !refresh_all) {continue;}
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
@@ -381,35 +390,13 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
             gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
         }
         node_bound_invalid_report(&bound_invalid_host, "gpu_force_drift_nodes");
+        if(kick_preflight && bound_invalid_host) {return 2;}
         gpu_gravity_soa_mark_drift_certified(time1);
         if(refresh_mirrors_already_current) {gpu_node_dirty_begin_epoch();}
         return 0;
     }
 #else
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    /* Pre-compute per-node dilation factors on the host (cheap O(n_nodes) loop
-     * with one All.SpecialParticle_Position_ForRefinement comparison per node
-     * for SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM). The GPU kernel then just reads
-     * dilation_dev[kk] -- no GPU-side host-only field access required. */
-    double *dilation_dev = (double *) gizmo_gpu_alloc_shared((size_t)n_nodes * sizeof(double), NULL);
-    if(!dilation_dev) {printf("gpu_force_drift_nodes: dilation_dev alloc failed\n"); endrun(929702); return 1;}   /* soft bad-stop: skip the dilation omp loop on NULL; drains at next poll */
-#pragma omp parallel for schedule(static)
-    for(int kk = 0; kk < n_nodes; kk++) {
-        int no_kk;
-        if(kk < n_local_nodes) no_kk = tree_base + kk;
-        else                   no_kk = tree_base + maxNodes_snap + (kk - n_local_nodes);
-        dilation_dev[kk] = return_node_timestep_dilation_factor(no_kk);
-    }
-#endif
-
-    int *bound_invalid = node_bound_invalid_flag();
-    if(!bound_invalid) {
-        printf("gpu_force_drift_nodes: flag alloc failed\n");
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dilation_dev);
-#endif
-        endrun(929702); return 1;
-    }
+    int bound_invalid = 0;
 
     /* The sweep reads and writes every live node record. Any of those pages the host touched since
      * the last device pass -- a tree build, a LET install, a host walk or host tree update, or the
@@ -422,7 +409,8 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
         gizmo_gpu_prefetch_shared_to_device(4, ranges, lengths, "gravity tree nodes");
     }
 
-    Kokkos::parallel_for("gpu_force_drift_nodes", n_nodes, KOKKOS_LAMBDA(int kk) {
+    if(kick_preflight) {*canonical_apply_started = true;}
+    Kokkos::parallel_reduce("gpu_force_drift_nodes", n_nodes, KOKKOS_LAMBDA(int kk, int &invalid) {
         /* kk in [0, n_local_nodes) drives local nodes; kk in
          * [n_local_nodes, n_local_nodes + n_foreign_nodes) drives foreign
          * nodes installed by LET unpack (slot index in [0, Numforeignnodes)).
@@ -448,15 +436,11 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
          * by a forward drift), and the tail rewrites the mirror from the node's
          * current values.  Cost is a full mirror rewrite; there is no other
          * effect. */
+        if(kick_preflight && !kick_node_time_valid(Nodes_uvm[no], Extnodes_uvm[no], ti_target)) {invalid |= 1; return;}
         const bool node_already_current = (Nodes_uvm[no].Ti_current == ti_target);
         if(node_already_current && !refresh_all) {return;}
 
-        /* Per-node dilation factor (host-pre-computed, see dispatcher above). */
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-        double dilation = dilation_dev[kk];
-#else
-        double dilation = 1.0;
-#endif
+        const double dilation = return_node_timestep_dilation_factor_P(no, Nodes_uvm);
 
         /* Same value as the host get_drift_factor(.., .., no, 1): one interpolator, one view. */
         double dt_drift = 0.0, dt_widen = 0.0;
@@ -464,17 +448,13 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
 
         /* A pending kick is folded only when the node moves forward, as the host drift and the walk's
            read-only prediction both do: a node already at the target time keeps it pending. */
-        if(gpu_node_drift_apply(Nodes_uvm, Extnodes_uvm, no, ti_target,
-                                dt_drift, dt_widen, /*fold_kick=*/!node_already_current, max_kernel_radius)) {Kokkos::atomic_store(bound_invalid, 1);}
-
+        invalid |= gpu_node_drift_apply(Nodes_uvm, Extnodes_uvm, no, ti_target,
+                                       dt_drift, dt_widen, /*fold_kick=*/!node_already_current, max_kernel_radius);
         gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
-    });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("gpu_force_drift_nodes", n_nodes);
-    node_bound_invalid_report(bound_invalid, "gpu_force_drift_nodes");
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dilation_dev);
-#endif
+    }, Kokkos::BOr<int>(bound_invalid));
+    const int drift_error = gizmo_gpu_check_last_error("gpu_force_drift_nodes", n_nodes);
+    node_bound_invalid_report(&bound_invalid, "gpu_force_drift_nodes");
+    if(kick_preflight && (drift_error || bound_invalid)) {return 2;}
     /* The sweep drifted every node's AoS + SoA geometry to time1 → record
      * certification so a consumer can confirm the tree is current at time1
      * without re-sweeping. */
@@ -485,7 +465,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
        discard them without the repair they were recorded for -- and the mirror
        would stay behind with nothing left to say so. */
     if(refresh_mirrors_already_current) {gpu_node_dirty_begin_epoch();}
-    mode_b_host_tree_refresh_nodes_from_device();
+    if(!kick_preflight) {mode_b_host_tree_refresh_nodes_from_device();}
     return 0;
 #endif
 }
@@ -569,6 +549,51 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dilation_dev);
 #endif
     return (*index_outside) ? 1 : 0;   /* an index outside the mirror: nothing listed may be relied on */
+}
+
+/* The list and drift mask may live in HIPSpace. The device reads the current
+ * refinement centers through this translation unit's All mirror. */
+extern "C" int gpu_device_node_list_bring_current_device(const int *list, int n, integertime time1,
+                                                        unsigned char *drifted, bool certified, bool &canonical_apply_started)
+{
+    if(n == 0) {return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto *soa = gpu_gravity_tree_soa();
+    const int base = All.TreeNodeIndexBase, count = Numnodestree;
+    if(!list || !Nodes || !Extnodes || n < 0 || count > gpu_gravity_tree_capacity() ||
+       !soa || !soa->len || !soa->node_ti || !soa->s || !soa->node_vs ||
+       !soa->bitflags || !soa->hmax || !soa->vmax) {return 1;}
+    NODE *nodes = Nodes;
+    extNODE *ext = Extnodes;
+    const auto mirror = gpu_node_mirror_ptrs(soa);
+    int invalid = 0;
+    Kokkos::parallel_reduce("gpu_node_device_list_validate", n, KOKKOS_LAMBDA(int i, int &bad) {
+        const int no = list[i];
+        if(no < base || no - base >= count || !kick_node_time_valid(nodes[no], ext[no], time1) ||
+           (certified && (nodes[no].Ti_current != time1 || mirror.node_ti[no - base] != time1))) {bad |= 1;}
+    }, Kokkos::BOr<int>(invalid));
+    if(gizmo_gpu_check_last_error("gpu_node_device_list_validate", n, -1, canonical_apply_started) != 0 || invalid) {return 2;}
+    if(certified) {return 0;}
+
+    DriftKickTableView table_view;
+    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &table_view, false) != 0) {return 1;}
+    const double max_radius = All.MaxKernelRadius;
+    canonical_apply_started = true;
+    Kokkos::parallel_reduce("gpu_node_device_list_drift", n, KOKKOS_LAMBDA(int i, int &bad) {
+        const int no = list[i];
+        const int k = no - base;
+        const bool advance = nodes[no].Ti_current != time1;
+        if(drifted) {drifted[i] = advance || mirror.node_ti[k] != time1;}
+        if(advance) {
+            const double dilation = return_node_timestep_dilation_factor_P(no, nodes);
+            double dt_drift, dt_widen;
+            node_motion_intervals(nodes[no].Ti_current, time1, dilation, &table_view, dt_drift, dt_widen);
+            bad |= gpu_node_drift_apply(nodes, ext, no, time1, dt_drift, dt_widen, 1, max_radius);
+        }
+        gpu_node_mirror_publish(mirror, k, no, nodes, ext);
+    }, Kokkos::BOr<int>(invalid));
+    if(gizmo_gpu_check_last_error("gpu_node_device_list_drift", n) != 0 || invalid) {return 2;}
+    return 0;
 }
 
 /* Publish the mirror of every listed node again, from its canonical state as it stands now (no drift).  For a caller that

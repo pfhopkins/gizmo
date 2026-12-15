@@ -516,7 +516,7 @@ extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
 #define GPU_TREE_STORAGE_PLACEMENT 0
 #endif
 
-extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view)
+extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view, bool stop_on_oom)
 {
     if(!storage || !view) {return 1;}
 
@@ -529,8 +529,8 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
     if(!*storage) {
         *storage = (double *) gizmo_gpu_alloc_shared(bytes, NULL);
         if(!*storage) {
-            gizmo_request_controlled_stop(929701, "drift/gravkick table mirror allocation failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
+            if(stop_on_oom) {gizmo_request_controlled_stop(929701, "drift/gravkick table mirror allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);}
             return 1;
         }
         gizmo_gpu_place_shared(*storage, bytes, GPU_TREE_STORAGE_PLACEMENT, "drift_kick_table");

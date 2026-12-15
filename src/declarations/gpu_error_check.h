@@ -37,7 +37,7 @@ extern void gizmo_request_controlled_stop(int code, const char *reason,
    drains it to a clean finalize (no MPI_Abort). NOTE: this only runs if host
    control returns after Kokkos::fence() following a trapped kernel; that
    behavior is the Vista-CUDA runtime validation gate. */
-static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_start = -1)
+static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_start = -1, bool stop_on_error = true)
 {
     int dev_code = 0, dev_line = 0;
     int have_sentinel = gizmo_gpu_consume_device_error(&dev_code, &dev_line);
@@ -57,7 +57,7 @@ static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_s
                  tag, N, batch_start, rt_msg, dev_code, dev_line);
         fflush(stdout); printf("[GPU] %s\n", reason); fflush(stdout);
         int route_code = have_sentinel ? dev_code : 90009001;  /* generic GPU runtime error if no sentinel */
-        gizmo_request_controlled_stop(route_code, reason, __FILE__, __LINE__, "gizmo_gpu_check_last_error");
+        if(stop_on_error) {gizmo_request_controlled_stop(route_code, reason, __FILE__, __LINE__, "gizmo_gpu_check_last_error");}
         return 1;
     }
     return 0;
@@ -65,9 +65,9 @@ static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_s
 
 #else  /* !GIZMO_GPU_COMPILER */
 
-static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_start = -1)
+static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_start = -1, bool stop_on_error = true)
 {
-    (void)tag; (void)N; (void)batch_start;
+    (void)tag; (void)N; (void)batch_start; (void)stop_on_error;
     return 0;
 }
 

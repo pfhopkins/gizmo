@@ -1022,6 +1022,6 @@ extern struct extNODE
 }
  *Extnodes, *Extnodes_base;
 
-extern int g_tree_update_host_below_default_intmax; /* 1 iff TreeUpdateHostBelowActive was defaulted to INT_MAX in begrun.cc (not user-set) */
+extern int g_tree_update_host_below_omitted; /* 1 iff TreeUpdateHostBelowActive was omitted in the parameter file */
 
 #endif  /* ALLVARS_H  - please do not put anything below this line */

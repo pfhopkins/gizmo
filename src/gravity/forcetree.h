@@ -125,7 +125,6 @@ void force_dynamic_update(void);
 void force_dynamic_update_node(int no, int mode, MyFloat *minbound, MyFloat *maxbound);
 void force_update_hmax(void);
 void force_update_hmax_of_node(int no, int mode);
-void force_finish_kick_nodes(void);
 void force_kick_top_shadow_on_treebuild(void);
 /* This rank's split of its latest LET exchange (let_pack.cc): microseconds in payload + cover exchange, pack, and node
  * exchange + install, then the opening tests its host pack evaluated.  Zeros for a build that imported nothing. */
@@ -145,6 +144,19 @@ struct TopNodeKick
 #endif
     MyFloat vmax;
 };
+
+/* Host MPI exchange and device packing share this wire layout. */
+struct DomainKickPacked
+{
+    int node;
+    struct TopNodeKick kick;
+};
+
+void force_finish_kick_nodes(const struct DomainKickPacked *rec_loc = nullptr, bool apply = true);
+constexpr int FORCE_UPDATE_DEVICE_DEFAULT = 8192;
+int force_update_tree_wave65a_storage(void);
+bool gpu_force_update_tree_wave65a(void);
+void gpu_force_update_diag(bool on_gpu, bool legacy_gpu, bool host_lazy_refusal);
 
 #ifdef __cplusplus
 extern "C" {

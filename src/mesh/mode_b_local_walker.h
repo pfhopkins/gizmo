@@ -143,6 +143,13 @@ struct alignas(64) ModeBHostNode {
 static_assert(sizeof(ModeBHostNode) == 128, "ModeBHostNode must span exactly two 64-byte cache lines");
 static_assert(offsetof(ModeBHostNode, divVmax) == 64, "ModeBHostNode symmetric fields must start on cache line 1");
 
+struct ModeBNodeKickPatch {
+    int node;
+    unsigned int bitflags;
+    double vmax;
+};
+static_assert(sizeof(ModeBNodeKickPatch) == 16, "Mode-B kick patch must be 16 bytes");
+
 struct ModeBHostTreeView {
     const ModeBHostNode *nodes;
     const int *nextnode;
@@ -174,6 +181,7 @@ void mode_b_host_tree_ensure_for_host_fallback(void);
 void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count);
 /* Returns non-NULL iff the host-DRAM view is active and valid for the standing tree. */
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);
+bool mode_b_host_tree_has_pinned_nodes(void);
 /* Populates *out and returns 1 iff the host-DRAM view is active and valid for in-place
  * standing-tree pointer maintenance (TreeRearrangeBatch); otherwise returns 0. */
 int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out);
@@ -183,7 +191,10 @@ void mode_b_host_tree_free(void);
 void mode_b_host_tree_sync_node(int no);
 void mode_b_host_tree_sync_nodes(const int *nodes, int n);
 void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host = nullptr);
-void mode_b_host_tree_refresh_nodes_from_device(void);
+void mode_b_host_tree_refresh_nodes_from_device(bool optional = false);
+void mode_b_host_tree_refresh_nodes_from_host(void);
+void mode_b_host_tree_publish_unique_kicks(const int *full, int nfull,
+                                          const ModeBNodeKickPatch *patches, int npatch);
 void mode_b_host_tree_swap_father(int a, int b);
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
                                 int father, int ptype, double htmp, double new_hmax);

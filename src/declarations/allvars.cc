@@ -406,7 +406,7 @@ int *Father;			/*!< gives parent node in tree (Prenodes array) */
 
 
 int maxThreads = 1;
-int g_tree_update_host_below_default_intmax = 0;
+int g_tree_update_host_below_omitted = 0;
 
 #if defined(DM_SIDM)
 #endif
