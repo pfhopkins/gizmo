@@ -3135,12 +3135,15 @@ static struct {
     ghost_send_set_t send_home_set;
 } g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, {NULL, 0u, NULL, 0, 0, 0}};
 
+static void gx_corridor_plan_park();
+static void gx_corridor_plan_discard_parked();
+
 int ghost_pool_park(void)
 {
     if(NumPart_before_ghost < 0 || g_parked_pool.parked) {return 0;}
     gpu_sidx_ghost_pool_cleanup();
     ghost_refresh_stride_plan_clear();
-    ghost_corridor_plan_clear();
+    gx_corridor_plan_park();
     if(NumGhostParticles > GhostEpochHighWater) {GhostEpochHighWater = NumGhostParticles;}
     g_parked_pool.parked = 1;
     g_parked_pool.num_local = NumPart_before_ghost;    g_parked_pool.num_gas_live = N_gas;
@@ -3189,6 +3192,7 @@ int ghost_pool_restore(void)
 
 void ghost_pool_discard_parked(void)
 {
+    gx_corridor_plan_discard_parked();
     if(!g_parked_pool.parked) {return;}
     free(g_parked_pool.home_rank); free(g_parked_pool.home_index);
     free(g_parked_pool.recv_count); free(g_parked_pool.recv_disp);
@@ -3654,7 +3658,7 @@ struct GhostPlanBufPool : GxMpiBuffers {
 };
 static GhostPlanBufPool g_plan_bufs;
 static GhostStridePlan  g_stride_plan;
-static GhostStridePlan  g_corridor_plan;
+static GhostStridePlan  g_corridor_plan, g_parked_corridor_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES   = 16ULL * 1024ULL * 1024ULL;
 static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES       = 128ULL * 1024ULL;
@@ -3793,7 +3797,8 @@ static size_t gx_plan_dev_flat_total_cap_bytes(const GhostStridePlan &plan)
 }
 static size_t gx_stride_dev_flat_total_cap_bytes(void)
 {
-    return gx_plan_dev_flat_total_cap_bytes(g_stride_plan) + gx_plan_dev_flat_total_cap_bytes(g_corridor_plan);
+    return gx_plan_dev_flat_total_cap_bytes(g_stride_plan) + gx_plan_dev_flat_total_cap_bytes(g_corridor_plan)
+        + gx_plan_dev_flat_total_cap_bytes(g_parked_corridor_plan);
 }
 
 static int gx_stride_fence_device_safe(int &fenced)
@@ -3918,7 +3923,10 @@ static int gx_plan_recv_slot_record(int slot_idx)
         slot.reader_done = gizmo_gpu_stream_event_create();
         if(!slot.reader_done) {return 0;}
     }
-    if(gizmo_gpu_stream_event_record(slot.reader_done) != 0) {return 0;}
+    if(gizmo_gpu_stream_event_record(slot.reader_done) != 0) {
+        int fenced = 0;
+        return gx_stride_fence_device_safe(fenced);
+    }
     slot.in_use = 1;
     g_plan_bufs.next_slot = 1 - slot_idx;
     return 1;
@@ -4069,7 +4077,8 @@ static size_t gx_stride_flat_total_cap_bytes(void)
 {
     size_t tot = 0;
     for(int c = 0; c < 16; c++) {
-        tot += gx_plan_flat_class_cap_bytes(g_stride_plan, c) + gx_plan_flat_class_cap_bytes(g_corridor_plan, c);
+        tot += gx_plan_flat_class_cap_bytes(g_stride_plan, c) + gx_plan_flat_class_cap_bytes(g_corridor_plan, c)
+            + gx_plan_flat_class_cap_bytes(g_parked_corridor_plan, c);
     }
     return tot;
 }
@@ -4134,7 +4143,7 @@ void ghost_corridor_plan_clear(void)
 {
     int dev_fenced = 0;
     gx_plan_clear_single(g_corridor_plan, dev_fenced);
-    if(!g_stride_plan.valid) {
+    if(!g_stride_plan.valid && !g_parked_corridor_plan.valid) {
         if(g_plan_bufs.send_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
             gx_stride_free_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned);
         }
@@ -4149,7 +4158,7 @@ void ghost_refresh_stride_plan_clear(void)
     int dev_fenced = 0;
     gx_plan_clear_single(g_stride_plan, dev_fenced);
     /* Keep host staging while the corridor plan is active across level_assign. */
-    if(!g_corridor_plan.valid) {
+    if(!g_corridor_plan.valid && !g_parked_corridor_plan.valid) {
         if(g_plan_bufs.send_cap > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {
             gx_stride_free_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned);
         }
@@ -4177,15 +4186,42 @@ static void gx_plan_release_single(GhostStridePlan &plan, int &dev_fenced)
     std::vector<MPI_Status>().swap(plan.statuses);
 }
 
-int ghost_mpi_buffers_trim_if_idle(void)
+static void gx_corridor_plan_park()
+{
+    if(ghost_corridor_plan_is_valid()) {std::swap(g_corridor_plan, g_parked_corridor_plan);}
+    else {ghost_corridor_plan_clear();}
+}
+
+static void gx_corridor_plan_discard_parked()
+{
+    int fenced = 0;
+    gx_plan_release_single(g_parked_corridor_plan, fenced);
+    g_parked_corridor_plan = {};
+}
+
+void ghost_corridor_plan_restore_parked(bool matching_layout)
+{
+    if(matching_layout && g_parked_corridor_plan.valid
+       && g_parked_corridor_plan.built_ti == All.Ti_Current) {
+        std::swap(g_corridor_plan, g_parked_corridor_plan);
+        g_corridor_plan.epoch = g_ghost_provenance_epoch;
+    }
+    gx_corridor_plan_discard_parked();
+}
+
+static int gx_mpi_buffers_trim_if_idle(bool shutdown)
 {
     if(g_ghost_mpi_buffers_in_use) {return 0;}
     int dev_fenced = 0, trimmed = 0;
     for(GxMpiBuffers *pool : {&g_forward_mpi_bufs, static_cast<GxMpiBuffers *>(&g_plan_bufs)}) {
         if(pool == &g_plan_bufs && (g_stride_plan.async_prepared || g_stride_plan.async_pending)) {continue;}
-        trimmed |= (pool->d_send_buf || pool->d_recv_buf || pool->d_send_slots || pool->d_recv_slots);
-        gx_stride_free_dev_buf(pool->d_send_buf, pool->d_send_cap, dev_fenced);
-        gx_stride_free_dev_buf(pool->d_recv_buf, pool->d_recv_cap, dev_fenced);
+        trimmed |= (pool->d_send_slots || pool->d_recv_slots);
+        /* GTL may cache HIP IPC mappings after MPI and local readers complete. */
+        if(shutdown) {
+            trimmed |= (pool->d_send_buf || pool->d_recv_buf);
+            gx_stride_free_dev_buf(pool->d_send_buf, pool->d_send_cap, dev_fenced);
+            gx_stride_free_dev_buf(pool->d_recv_buf, pool->d_recv_cap, dev_fenced);
+        }
         if(pool->d_send_slots) {
             gx_stride_fence_device_safe(dev_fenced);
             gizmo_gpu_free_device_unfenced(pool->d_send_slots);
@@ -4196,12 +4232,17 @@ int ghost_mpi_buffers_trim_if_idle(void)
             gizmo_gpu_free_device_unfenced(pool->d_recv_slots);
             pool->d_recv_slots = nullptr; pool->d_recv_slots_cap = 0;
         }
-        if(pool == static_cast<GxMpiBuffers *>(&g_plan_bufs)) {
+        if(shutdown && pool == static_cast<GxMpiBuffers *>(&g_plan_bufs)) {
             trimmed |= (g_plan_bufs.recv[0].buf != nullptr || g_plan_bufs.recv[1].buf != nullptr);
             gx_plan_recv_slots_release();
         }
     }
     return trimmed;
+}
+
+int ghost_mpi_buffers_trim_if_idle(void)
+{
+    return gx_mpi_buffers_trim_if_idle(false);
 }
 
 void ghost_refresh_stride_plan_release_all(void)
@@ -4211,7 +4252,8 @@ void ghost_refresh_stride_plan_release_all(void)
     gx_stride_free_buf(g_plan_bufs.send_buf, g_plan_bufs.send_cap, g_plan_bufs.send_pinned);
     gx_stride_free_buf(g_plan_bufs.recv_buf, g_plan_bufs.recv_cap, g_plan_bufs.recv_pinned);
     int dev_fenced = 0;
-    ghost_mpi_buffers_trim_if_idle();
+    gx_mpi_buffers_trim_if_idle(true);
+    gx_corridor_plan_discard_parked();
     gx_plan_release_single(g_stride_plan, dev_fenced);
     gx_plan_release_single(g_corridor_plan, dev_fenced);
 }
@@ -4901,6 +4943,7 @@ int ghost_corridor_plan_is_valid(void)
 
 int ghost_corridor_plan_build(size_t max_rec_bytes)
 {
+    if(ghost_corridor_plan_is_valid() && g_corridor_plan.max_rec_bytes >= max_rec_bytes) {return 1;}
     ghost_corridor_plan_clear();
     if(NTask <= 1) {return 0;}
     int local_ok = 1;

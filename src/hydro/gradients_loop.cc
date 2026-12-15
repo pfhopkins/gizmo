@@ -1302,10 +1302,10 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
     if(n_rows > 0) {
         const int64_t csr_pairs_now = (n_rows == gizmo_sym_num_active)
             ? gizmo_sym_neighbor_list.total_pairs
-            : gizmo_sym_neighbor_list.offsets[n_rows];
+            : gizmo_sym_csr_offsets()[n_rows];
         transport_gradients_evaluate_gpu(P, CellP, NumPart,
                                          gizmo_sym_active_indices, n_rows,
-                                         gizmo_sym_neighbor_list.offsets,
+                                         gizmo_sym_csr_offsets(),
                                          gizmo_sym_neighbor_list.neighbors,
                                          csr_pairs_now, transport_sub,
                                          grad_weights, grad_weight_pairs,
@@ -1343,6 +1343,7 @@ void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
         gradient_transport_zero(gizmo_sym_active_indices[aa]);
     }
 
+    if(!gizmo_sym_ensure_host_csr()) {return;}
     nlr_external_csr csr;
     gizmo_sym_external_csr_view(&csr, g_transport_grad_query_radii, "transport sub-steps", nullptr, n_rows);
     TransportGradientsAux aux;

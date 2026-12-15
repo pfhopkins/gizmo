@@ -54,6 +54,16 @@
 #include "hydro_force_loop.h"
 
 
+#if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
+    && !defined(HYDRO_SPH) && !defined(COSMIC_RAY_FLUID) \
+    && !defined(SOLID_OWN_VELOCITY_GRADIENT) && !defined(EOS_ELASTIC) \
+    && !defined(KERNEL_CRK_FACES) \
+    && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
+    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
+    && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+#define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
+#endif
+
 /* External symbol exposed by the legacy hydro_force toplevel that the new
  * toplevel below replaces. NeedToWakeupParticles_local is the global
  * call-level event flag; cleanup_device_context OR's the device-side
@@ -107,6 +117,8 @@ static int *g_hf_tb_uvm  = nullptr;
 static int *g_hf_nw_uvm  = nullptr;
 static int *g_hf_act_dev = nullptr;
 static int  g_hf_act_cap = 0;
+static void *g_hf_final_done = nullptr;
+static bool g_hf_final_pending = false;
 static const int HF_ACT_DEV_RETAIN_CAP = 2 * 1024 * 1024; /* 8 MiB retention cap */
 static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by cleanup_device_context when *need_wakeup_uvm==0 */
 
@@ -121,6 +133,8 @@ static void hf_trim_oversized_act_dev(void)
 
 void hydro_force_device_ctx_pool_release(void)
 {
+    gizmo_gpu_stream_event_destroy(g_hf_final_done);
+    g_hf_final_done = nullptr;
     if(g_hf_act_dev) { gizmo_gpu_free_device(g_hf_act_dev); g_hf_act_dev = nullptr; g_hf_act_cap = 0; }
     if(g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_nw_uvm); g_hf_nw_uvm = nullptr; }
     if(g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_tb_uvm); g_hf_tb_uvm = nullptr; }
@@ -240,6 +254,24 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 
 /* ghost_write_detector_begin/end: runner default (loop_name = "hydro_force"). */
 
+static bool hf_ghost_zero_on_device(int num_ghosts)
+{
+    return gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_default_space_is_host()
+        && ((!gizmo_gpu_memory_is_host_coherent() && num_ghosts >= 256)
+            || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts));
+}
+
+static bool hf_can_queue_ghost_zero(int num_ghosts)
+{
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(GIZMO_GPU_ARENA_DEBUG)
+    return !gizmo_gpu_memory_is_host_coherent() && hf_ghost_zero_on_device(num_ghosts);
+#else
+    (void)num_ghosts;
+    return false;
+#endif
+}
+
 void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                                             const NeighborLoopPlan& /*plan*/)
 {
@@ -250,10 +282,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     int num_local  = ghost_get_num_local();
     if(num_ghosts > 0) {
         bool zero_done_gpu = false;
-        if(gizmo_particle_storage_device_reads_in_place()
-           && !gizmo_gpu_default_space_is_host()
-           && ((!gizmo_gpu_memory_is_host_coherent() && num_ghosts >= 256)
-               || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts)))
+        if(hf_ghost_zero_on_device(num_ghosts))
         {
             struct particle_data *kp = P;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -269,7 +298,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 #endif
                     kp[j].wakeup = 0;
                 });
-                exec.fence("hf_ghost_wb_zero");
+                if(args.num_active == 0 || !hf_can_queue_ghost_zero(num_ghosts)) {exec.fence("hf_ghost_wb_zero");}
                 gizmo_gpu_check_last_error("hf_ghost_wb_zero", num_ghosts, 0);
                 zero_done_gpu = true;
             } catch(const std::exception &) {
@@ -734,13 +763,17 @@ int hydro_force_preloop_gpu(void)
         return 0;
     }
     const Kokkos::DefaultExecutionSpace exec;
-    const int *d_act = hf_stage_active_list_dev(exec, ActiveParticleList.data(), n_act);
+    const auto *csr = gizmo_hydro_corridor_external_csr();
+    const bool borrowed = csr && csr->device && csr->device->d_active && gizmo_sym_all_active_gas_eligible;
+    const int rows = borrowed ? csr->num_active : n_act;
+    const int *d_act = borrowed ? csr->device->d_active
+                               : hf_stage_active_list_dev(exec, ActiveParticleList.data(), n_act);
     if(!d_act) { return 0; }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct particle_data *kp = P;
     struct gas_cell_data *kc = CellP;
     try {
-    Kokkos::parallel_for("hf_preloop_gpu", Kokkos::RangePolicy<>(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
+    Kokkos::parallel_for("hf_preloop_gpu", Kokkos::RangePolicy<>(exec, 0, rows), KOKKOS_LAMBDA(const int idx) {
         const int i = d_act[idx];
         if(kp[i].Type != 0) { return; }
         kc[i].MaxSignalVel = MIN_REAL_NUMBER;
@@ -812,9 +845,17 @@ int hydro_force_preloop_gpu(void)
 #endif
         kp[i].wakeup = 0;
     });
-    exec.fence("hf_preloop_gpu");
+    /* The planned device pack is ordered after this reset on the default stream.
+     * A host pack or a full reimport calls the host-pack preparation first. */
+#ifdef HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
+    const bool queue = csr && csr->num_active > 0 &&
+                       (NTask == 1 || ghost_corridor_plan_is_valid());
+#else
+    const bool queue = csr && csr->num_active > 0 && NTask == 1;
+#endif
+    if(!queue) {exec.fence("hf_preloop_gpu");}
     gizmo_gpu_check_last_error("hf_preloop_gpu", n_act, 0);
-    hf_trim_oversized_act_dev();
+    if(!queue) {hf_trim_oversized_act_dev();}
     return 1;
     } catch(const std::exception &) {
         try { exec.fence("hf_preloop_gpu_err"); }
@@ -838,7 +879,11 @@ int hydro_force_final_gpu(void)
         return 0;
     }
     const Kokkos::DefaultExecutionSpace exec;
-    const int *d_act = hf_stage_active_list_dev(exec, ActiveParticleList.data(), n_act);
+    const auto *csr = gizmo_hydro_corridor_external_csr();
+    const bool borrowed = csr && csr->device && csr->device->d_active;
+    const int rows = borrowed ? csr->num_active : n_act;
+    const int *d_act = borrowed ? csr->device->d_active
+                               : hf_stage_active_list_dev(exec, ActiveParticleList.data(), n_act);
     if(!d_act) { return 0; }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct particle_data *kp = P;
@@ -849,7 +894,7 @@ int hydro_force_final_gpu(void)
 #else
     using HfFinalPolicy = Kokkos::RangePolicy<>;
 #endif
-    Kokkos::parallel_for("hf_final_gpu", HfFinalPolicy(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
+    Kokkos::parallel_for("hf_final_gpu", HfFinalPolicy(exec, 0, rows), KOKKOS_LAMBDA(const int idx) {
         const int i = d_act[idx];
         if(kp[i].Type != 0 || !(kp[i].Mass > 0)) { return; }
         const double dt = get_particle_timestep_in_physical(i, kp);
@@ -1150,7 +1195,15 @@ int hydro_force_final_gpu(void)
         }
 #endif
     });
-    exec.fence("hf_final_gpu");
+#ifndef TURB_DRIVING
+    /* The next host user is after corridor cleanup. Reuse any completion
+     * already supplied by parking or releasing the CSR at that boundary. */
+    if(borrowed) {
+        if(!g_hf_final_done) {g_hf_final_done = gizmo_gpu_stream_event_create();}
+        g_hf_final_pending = g_hf_final_done && gizmo_gpu_stream_event_record(g_hf_final_done) == 0;
+    }
+#endif
+    if(!g_hf_final_pending) {exec.fence("hf_final_gpu");}
     gizmo_gpu_check_last_error("hf_final_gpu", n_act, 0);
     hf_trim_oversized_act_dev();
     return 1;
@@ -1200,69 +1253,6 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
     *out_gas_with_mass = (long long)(packed & 0xFFFFFFFFULL);
     *out_gas_all       = (long long)(packed >> 32);
     return 1;
-}
-
-int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev_active,
-                                          int n_rows, double safety, double *out_radii,
-                                          double *out_unscaled_radii)
-{
-    if(n_rows <= 0 || !out_radii || (!active_list && !dev_active)) { return 0; }
-    if(!gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()
-       || gizmo_gpu_memory_is_host_coherent()
-       || (n_rows < 256 && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_rows))) {
-        return 0;
-    }
-    const Kokkos::DefaultExecutionSpace exec;
-    const size_t rad_b = (size_t)n_rows * sizeof(double);
-    const bool want_unscaled = (out_unscaled_radii != nullptr);
-    const size_t total_b = want_unscaled ? (2u * rad_b) : rad_b;
-    if(!gizmo_device_has_room(total_b, 0.5)) { return 0; }
-    double *d_rad = (double *) gizmo_gpu_alloc_device(total_b, "corridor_qrad_dev");
-    if(!d_rad) { return 0; }
-    double *d_unscaled = want_unscaled ? (d_rad + n_rows) : nullptr;
-    const int *d_act = dev_active ? dev_active : hf_stage_active_list_dev(exec, active_list, n_rows);
-    if(!d_act) {
-        gizmo_gpu_free_device_unfenced(d_rad);
-        return 0;
-    }
-    const struct particle_data *kp = P;
-    bool ok = true;
-    try {
-        Kokkos::parallel_for("corridor_gather_qrad", Kokkos::RangePolicy<>(exec, 0, n_rows),
-            KOKKOS_LAMBDA(const int aa) {
-                const double h = (double)kp[d_act[aa]].KernelRadius;
-                d_rad[aa] = safety * h;
-                if(d_unscaled) { d_unscaled[aa] = h; }
-            });
-        exec.fence("corridor_gather_qrad_fence");
-        if(gizmo_gpu_check_last_error("corridor_gather_qrad", n_rows, 0)) { ok = false; }
-    } catch(...) {
-        try { exec.fence("corridor_gather_qrad_recover"); }
-        catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009003,
-                "hydro_corridor_gather_query_radii_gpu: recovery fence failed",
-                __FILE__, __LINE__, __FUNCTION__);
-        }
-        ok = false;
-    }
-    if(ok) {
-        if(want_unscaled) {
-            std::vector<double> host_radii;
-            try { host_radii.resize((size_t)2 * (size_t)n_rows); }
-            catch(const std::bad_alloc &) { ok = false; }
-            if(ok && !gizmo_gpu_copy_from_device_staged(host_radii.data(), d_rad, total_b)) { ok = false; }
-            if(ok) {
-                memcpy(out_radii, host_radii.data(), rad_b);
-                memcpy(out_unscaled_radii, host_radii.data() + n_rows, rad_b);
-            }
-        } else if(!gizmo_gpu_copy_from_device_staged(out_radii, d_rad, rad_b)) {
-            ok = false;
-        }
-    }
-    gizmo_gpu_free_device_unfenced(d_rad);
-    if(!dev_active) { hf_trim_oversized_act_dev(); }
-    return ok ? 1 : 0;
 }
 
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
@@ -1381,14 +1371,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
  * MHD coefficients, RT kappa/flux-limiter, UV self-shielding, MaxSignalVel,
  * wakeup). Builds with exotic post-gradient writers fall back to the full
  * particle+cell refresh. */
-#if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
-    && !defined(HYDRO_SPH) && !defined(COSMIC_RAY_FLUID) \
-    && !defined(SOLID_OWN_VELOCITY_GRADIENT) && !defined(EOS_ELASTIC) \
-    && !defined(KERNEL_CRK_FACES) \
-    && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
-    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
-    && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
-#define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
+#ifdef HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
 struct pre_hydro_force_ghost_payload {
     decltype(CellP[0].Gradients) Gradients;
     MyFloat MaxSignalVel;
@@ -1646,6 +1629,15 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
     pre_hydro_force_unpack_one(P, CellP, All.MaxPartGas, index, p);
 }
 
+static void pre_hydro_force_prepare_host_pack()
+{
+    try {Kokkos::DefaultExecutionSpace().fence("pre_hydro_force_host_pack");}
+    catch(...) {
+        gizmo_request_controlled_stop(90009001, "Hydro preloop completion before host pack failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
 static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
@@ -1656,13 +1648,14 @@ static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, in
     const int ngas = N_gas;
     auto *dst_arr = reinterpret_cast<struct pre_hydro_force_ghost_payload *>(d_buf);
     try {
-        Kokkos::parallel_for("pre_hydro_force_pack_dev", Kokkos::RangePolicy<>(0, n),
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("pre_hydro_force_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
             KOKKOS_LAMBDA(const int k) {
                 struct pre_hydro_force_ghost_payload rec;
                 pre_hydro_force_pack_one(P_d, C_d, ngas, d_slots[k], rec);
                 dst_arr[k] = rec;
             });
-        Kokkos::fence();
+        exec.fence("pre_hydro_force_pack_mpi");
     } catch(...) {
         gizmo_request_controlled_stop(90009001, "pre_hydro_force_ghost_pack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
         return -1;
@@ -1671,10 +1664,10 @@ static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, in
 }
 
 static int pre_hydro_force_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
-                                               const int * /*h_slots*/, int /*class_id*/)
+                                               const int * /*h_slots*/, int class_id)
 {
     if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
-    if(n == -2) {return 1;} /* unpack_device fences before returning, so no async work remains */
+    if(n == -2) {return 1;} /* Unfiltered unpack is synchronous. */
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     struct particle_data *P_d = P;
@@ -1682,11 +1675,14 @@ static int pre_hydro_force_ghost_unpack_device(const int *d_slots, const char *d
     const int max_gas = All.MaxPartGas;
     const auto *src_arr = reinterpret_cast<const struct pre_hydro_force_ghost_payload *>(d_buf);
     try {
-        Kokkos::parallel_for("pre_hydro_force_unpack_dev", Kokkos::RangePolicy<>(0, n),
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("pre_hydro_force_unpack_dev", Kokkos::RangePolicy<>(exec, 0, n),
             KOKKOS_LAMBDA(const int k) {
                 pre_hydro_force_unpack_one(P_d, C_d, max_gas, d_slots[k], src_arr[k]);
             });
-        Kokkos::fence();
+        if(class_id < 0 || gizmo_sym_num_active == 0 || !hf_can_queue_ghost_zero(ghost_get_num_ghosts())) {
+            exec.fence("pre_hydro_force_unpack_fallback");
+        }
     } catch(...) {
         gizmo_request_controlled_stop(90009001, "pre_hydro_force_ghost_unpack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
         return 1;
@@ -1725,7 +1721,7 @@ void hydro_force(void)
             sizeof(struct pre_hydro_force_ghost_payload),
             pre_hydro_force_ghost_pack,
             pre_hydro_force_ghost_unpack,
-            NULL, NULL,
+            NULL, pre_hydro_force_prepare_host_pack,
             pre_hydro_force_ghost_pack_device,
             pre_hydro_force_ghost_unpack_device
         };
@@ -1777,6 +1773,14 @@ void hydro_force(void)
     (void)t_postloop;
 
     gizmo_hydro_cleanup_symlist_and_ghosts();
+    if(g_hf_final_pending) {
+        if(gizmo_gpu_stream_event_query(g_hf_final_done) != 1 && gizmo_gpu_stream_event_sync(g_hf_final_done) != 0) {
+            gizmo_gpu_fence_device();
+            gizmo_request_controlled_stop(90009001, "Hydro finalization event failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        g_hf_final_pending = false;
+    }
+    hf_trim_oversized_act_dev();
 
     double t1 = my_second(); cpu_chain_sync(t1);
     (void)t1; (void)t00_truestart;

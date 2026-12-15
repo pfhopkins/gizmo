@@ -11,6 +11,7 @@
 #ifndef GHOST_SYMLIST_LIFECYCLE_H
 #define GHOST_SYMLIST_LIFECYCLE_H
 
+#include <atomic>
 #include "neighbor_list.h"
 #include "sfc_tiles.h"
 #include "ghost_exchange_spec.h"
@@ -246,37 +247,54 @@ static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safet
    here; only the active-index list is built. */
 static inline void gizmo_gradients_prep_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
                                                 gpu_neighbor_list_t *keep_device,   /* the list's device copy, for device consumers; or NULL */
-                                                int copy_host_neighbors = 1)
+                                                int copy_host_neighbors = 1, std::vector<double> *raw_radii = nullptr)
 {
     /* active-index allocation (persists across gradients + hydro; used by the
        request-driven Mode B walkers as their active list) */
     {
         const long n_ap = (long) ActiveParticleList.size();
         int n_gas_gpu = 0;
-        int *gpu_tmp = NULL;
+        int *gpu_tmp = nullptr;
         bool filtered_on_gpu = false;
+        const auto alloc_rows = [keep_for_substeps](size_t count) -> int * {
+            const size_t bytes = (count > 0 ? count : 1) * sizeof(int);
+            int *rows = keep_for_substeps ? (int *)malloc(bytes) : nullptr;
+            gizmo_sym_active_indices_on_heap = rows != nullptr;
+            gizmo_sym_active_heap_bytes = rows ? bytes : 0;
+            if(rows) {gizmo_kept_list_grow((long long)bytes);}
+            return rows ? rows : (int *)mymalloc("sym_active", bytes);
+        };
         if(n_ap >= 256 && gizmo_particle_storage_device_reads_in_place()
            && gizmo_gpu_is_host_backend() == 0 && !gizmo_gpu_memory_is_host_coherent())
         {
-            gpu_tmp = (int *) mymalloc("sym_active", (size_t) n_ap * sizeof(int));
-            if(gpu_domain_filter_active_gas(ActiveParticleList.data(), (int) n_ap, gpu_tmp, &n_gas_gpu)) {
+            gpu_tmp = alloc_rows((size_t)n_ap);
+            if(gpu_domain_filter_active_gas(ActiveParticleList.data(), (int) n_ap, gpu_tmp, &n_gas_gpu, &gizmo_sym_all_active_gas_eligible)) {
                 gizmo_sym_num_active = n_gas_gpu;
-                gizmo_sym_active_indices_on_heap = 0;
                 gizmo_sym_active_indices = gpu_tmp;
                 filtered_on_gpu = true;
             } else {
-                myfree(gpu_tmp);
-                gpu_tmp = NULL;
+                if(gizmo_sym_active_indices_on_heap) {
+                    gizmo_kept_list_grow(-(long long)gizmo_sym_active_heap_bytes);
+                    free(gpu_tmp);
+                } else {
+                    myfree(gpu_tmp);
+                }
             }
         }
         if(!filtered_on_gpu) {
-            auto active_gas = [](long k) {const int ii = ActiveParticleList[k]; return P[ii].Type == 0 && P[ii].Mass > 0;};
+            std::atomic<bool> all_active_gas_eligible{true};
+            auto active_gas = [&all_active_gas_eligible](long k) {
+                const int i = ActiveParticleList[k];
+                if(P[i].Type != 0) {return false;}
+                if(P[i].Mass > 0) {return true;}
+                all_active_gas_eligible.store(false, std::memory_order_relaxed);
+                return false;
+            };
             GizmoOrderedSelection selection;
             gizmo_sym_num_active = (int) selection.count(n_ap, HOST_THREAD_BOOKKEEPING, active_gas);
-            gizmo_sym_active_indices_on_heap = 0;
-            gizmo_sym_active_indices = (int *) mymalloc("sym_active",
-                (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int));
+            gizmo_sym_active_indices = alloc_rows((size_t)gizmo_sym_num_active);
             selection.fill(active_gas, [](long k, long aa) {gizmo_sym_active_indices[aa] = ActiveParticleList[k]; return 0;});
+            gizmo_sym_all_active_gas_eligible = all_active_gas_eligible.load(std::memory_order_relaxed);
         }
     }
 
@@ -325,8 +343,9 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
 
     /* build the symmetric CSR list (max(h_i,h_j) search radius) */
     double t_sym = my_second();
+    if(raw_radii) {raw_radii->resize((size_t)gizmo_sym_num_active);}
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
-                                      keep_for_substeps, keep_device, copy_host_neighbors);
+                                      keep_for_substeps, keep_device, copy_host_neighbors, raw_radii ? raw_radii->data() : nullptr);
     if(ThisTask == 0) {PRINT_STATUS("Symmetric neighbor list: %d active, %lld pairs (%.4f s)",
                                     gizmo_sym_num_active, (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_sym, my_second()));}
 }
@@ -340,7 +359,7 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
    size-1 backstop symlist from prep stays valid for the (no-op) kernels. */
 static inline void gizmo_gradients_refresh_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
                                                    gpu_neighbor_list_t *keep_device,   /* as for gizmo_gradients_prep_symlist */
-                                                   int copy_host_neighbors = 1)
+                                                   int copy_host_neighbors = 1, double *raw_radii = nullptr)
 {
     if(!gizmo_sym_any_active_global) return;
     if(is_mode_b) {
@@ -355,7 +374,7 @@ static inline void gizmo_gradients_refresh_symlist(double safety, double search_
         gizmo_hydro_corridor_import_gas_ghosts(safety, /*allow_compact=*/0); /* fail-closed full P+CellP re-import */
         cpu_charge_child(CPU_GHOSTIMPORT_SYMM, cpu_minus_children(timediff(t_gi_symm, my_second()), child0_gi_symm));
         gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
-                                          keep_for_substeps, keep_device, copy_host_neighbors);
+                                          keep_for_substeps, keep_device, copy_host_neighbors, raw_radii);
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh + CSR rebuild after gradients: %lld pairs (%.4f s)",
                                         (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_refresh, my_second()));}
     }
@@ -371,7 +390,6 @@ static inline void gizmo_hydro_cleanup_symlist_and_ghosts(void)
 #ifdef TRANSPORT_SUBCYCLE
     if(transport_subcycle_keep_topology()) {return;}   /* the transport sub-steps take the list, device CSR, and pool over */
 #endif
-    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
     gizmo_sym_neighbor_list_free();
     ghost_exchange_cleanup();
 }

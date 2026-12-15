@@ -271,13 +271,8 @@ void gizmo_hydro_corridor_begin(void)
 #ifdef TRANSPORT_SUBCYCLE
     g_corridor_keep_for_substeps = transport_subcycle_keep_wanted();
 #endif
-    /* Skip host neighbor D2H copy when only device consumers read the corridor CSR:
-     * keep host neighbors when subcycling retains the list or on MG steps (host MG
-     * solver reads gizmo_sym_neighbor_list.neighbors); gpu_build_symmetric_neighbor_list
-     * also forces host neighbors on host-only builds. */
-    const int need_host_neighbors = (g_corridor_keep_for_substeps || g_mg_step) ? 1 : 0;
     gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
-                                 &gizmo_sym_neighbor_list_device, need_host_neighbors);
+                                 &gizmo_sym_neighbor_list_device, 0, &g_corridor_unscaled_radii);
 
     /* Publish the corridor's view ONLY when the runner's caller-owned-pool
      * contract can be satisfied: at NTask>1 that requires a LIVE ghost pool
@@ -308,34 +303,20 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
     query_radii.resize((size_t)n_rows);
-    double *unscaled_ptr = nullptr;
-    if(unscaled_radii != nullptr) {
-        if(gsl_safety == 1.0) {
-            unscaled_radii->clear();
-            unscaled_ptr = query_radii.data();
-        } else {
-            unscaled_radii->resize((size_t)n_rows);
-            unscaled_ptr = unscaled_radii->data();
-        }
-    }
-    const int *dev_act = (device && device->d_active && device->num_active >= n_rows)
-        ? device->d_active : nullptr;
-    double *gpu_unscaled_arg = (unscaled_radii != nullptr && gsl_safety != 1.0) ? unscaled_ptr : nullptr;
-    if(!hydro_corridor_gather_query_radii_gpu(gizmo_sym_active_indices, dev_act, n_rows, gsl_safety, query_radii.data(), gpu_unscaled_arg)) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
-#endif
+    const double *unscaled_ptr = nullptr;
+    if(unscaled_radii) {
+        unscaled_ptr = device && device->d_radii ? device->d_radii : unscaled_radii->data();
+        for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}
+    } else {
         for(int aa = 0; aa < n_rows; aa++) {
-            const double h = (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
-            query_radii[aa] = gsl_safety * h;
-            if(gpu_unscaled_arg) { gpu_unscaled_arg[aa] = h; }
+            query_radii[aa] = gsl_safety * (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
         }
     }
     csr->active_indices        = gizmo_sym_active_indices;
     csr->num_active            = n_rows;
-    csr->offsets               = gizmo_sym_neighbor_list.offsets;
+    csr->offsets               = gizmo_sym_csr_offsets();
     csr->neighbors             = gizmo_sym_neighbor_list.neighbors;
-    csr->total_pairs           = (n_rows == gizmo_sym_num_active) ? gizmo_sym_neighbor_list.total_pairs : gizmo_sym_neighbor_list.offsets[n_rows];
+    csr->total_pairs           = (n_rows == gizmo_sym_num_active) ? gizmo_sym_neighbor_list.total_pairs : gizmo_sym_csr_offsets()[n_rows];
     csr->owner_name            = owner_name;
     csr->type_mask             = 1u;
     csr->search_mode           = MODE_B_SEARCH_SYMMETRIC;
@@ -357,7 +338,7 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
 {
     if(!g_corridor_csr_valid) {return false;}
     *rows = g_corridor_csr.active_indices; *n_rows = g_corridor_csr.num_active;
-    *offsets = g_corridor_csr.offsets; *neighbors = g_corridor_csr.neighbors;
+    *offsets = g_corridor_csr.offsets; *neighbors = gizmo_sym_neighbor_list.neighbors;
     *device = g_corridor_csr.device;
     return true;
 }
@@ -416,6 +397,7 @@ static void corridor_refresh(const char *stage, bool values_current,
         if(ghost_corridor_plan_run(rec, range_id)) {return;}
     }
 
+    if(rec && rec->prepare_host_pack) {rec->prepare_host_pack();}
     int same_pool = (ghost_pool_is_live() && ghost_provenance_epoch() == g_corridor_pool_epoch) ? 1 : 0;
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
@@ -441,20 +423,22 @@ static void corridor_refresh(const char *stage, bool values_current,
      * on) happen inside the re-import itself, so no side-effect list is
      * maintained here. */
     const double gsl_safety = gizmo_ghost_safety_factor();
-    /* Only a list that was admitted to the heap at prep tries again (the same answer, once per step). */
-    g_corridor_keep_for_substeps = gizmo_sym_neighbor_list.on_heap;
-    const int need_host_neighbors = (g_corridor_keep_for_substeps || g_mg_step) ? 1 : 0;
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
-                                    &gizmo_sym_neighbor_list_device, need_host_neighbors);
+                                    &gizmo_sym_neighbor_list_device, 0, g_corridor_unscaled_radii.data());
+    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
+        g_corridor_query_radii[aa] = gsl_safety * g_corridor_unscaled_radii[aa];
+    }
 
     /* Republish. The active set is frozen across the corridor span, so
      * active_indices/num_active are pointer-stable; only the CSR arrays
      * moved. Re-stamp the pool epoch: subsequent refreshes may fast-path
      * off this fresh import. */
-    g_corridor_csr.offsets     = gizmo_sym_neighbor_list.offsets;
+    g_corridor_csr.offsets     = gizmo_sym_csr_offsets();
     g_corridor_csr.neighbors   = gizmo_sym_neighbor_list.neighbors;
     g_corridor_csr.total_pairs = gizmo_sym_neighbor_list.total_pairs;
     g_corridor_csr.device      = &gizmo_sym_neighbor_list_device;
+    g_corridor_csr.unscaled_radii = gizmo_sym_neighbor_list_device.d_radii
+        ? gizmo_sym_neighbor_list_device.d_radii : g_corridor_unscaled_radii.data();
     g_corridor_pool_epoch      = ghost_provenance_epoch();
     g_corridor_csr.pool_epoch  = g_corridor_pool_epoch;
     if(NTask > 1 && ghost_pool_is_live()) {(void)ghost_corridor_plan_build(corridor_plan_max_rec_bytes());}

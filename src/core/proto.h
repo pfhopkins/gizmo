@@ -842,6 +842,7 @@ extern "C" int  gpu_gravtree_hbm_trim_if_idle(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
 extern "C" int  density_active_scratch_pool_trim_if_idle(void);
 extern "C" int  gx_device_receiver_pool_trim_if_idle(void);
+int gpu_ngb_csr_trim_if_idle();
 extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
@@ -1158,7 +1159,7 @@ int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *
                                       int max_meta, int *n_meta_out);
 int  gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out);
 int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
-int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out);
+int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible);
 int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count);
 int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
 int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
@@ -1333,6 +1334,7 @@ int  hydro_evaluate_gpu_last_call_had_wakeup(void);
  * collectively. */
 int ghost_pool_park(void);
 int ghost_pool_restore(void);
+void ghost_corridor_plan_restore_parked(bool matching_layout);
 void ghost_pool_discard_parked(void);
 /* Monotonic count of completed ghost imports. Read by the hydro corridor, which
  * fast-paths a value-refresh only when the live pool's epoch matches the one its

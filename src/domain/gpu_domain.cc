@@ -1049,10 +1049,11 @@ int gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *
 }
 
 
-int gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out)
+int gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible)
 {
     if(!n_gas_out) {return 0;}
     *n_gas_out = 0;
+    *all_gas_eligible = true;
     if(n_cand <= 0) {return 1;}
     if(!cand || !gas_out) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()
@@ -1074,22 +1075,23 @@ int gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int 
     const struct particle_data *pp = P;
     if(!dd_for("gpu_domain_filter_active_gas_eval", Kokkos::RangePolicy<DdExec>(0, n_cand), KOKKOS_LAMBDA(const int k) {
         const int ii = d_cand[k];
-        d_flags[k] = (pp[ii].Type == 0 && pp[ii].Mass > 0) ? (unsigned char) 1 : (unsigned char) 0;
+        d_flags[k] = pp[ii].Type == 0 ? (pp[ii].Mass > 0 ? 1 : 2) : 0;
     }, n_cand)) {return 0;}
-    int64_t total = 0;
+    uint64_t total = 0;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::parallel_scan("gpu_domain_filter_active_gas_scan", Kokkos::RangePolicy<DdExec>(0, n_cand),
-            KOKKOS_LAMBDA(const int k, int64_t &update, const bool final_pass) {
-                const int64_t f = (int64_t) d_flags[k];
-                if(final_pass && f) {d_out[update] = d_cand[k];}
-                update += f;
+            KOKKOS_LAMBDA(const int k, uint64_t &update, const bool final_pass) {
+                const unsigned char flag = d_flags[k];
+                if(final_pass && flag == 1) {d_out[(uint32_t)update] = d_cand[k];}
+                update += flag == 2 ? (1ULL << 32) : (uint64_t)flag;
             }, total);
-        Kokkos::fence("gpu_domain_filter_active_gas_scan");
     } catch(...) {dd_recover(); return 0;}
-    if(gizmo_gpu_check_last_error("gpu_domain_filter_active_gas_scan", n_cand) || total < 0 || total > (int64_t) n_cand) {return 0;}
-    if(total > 0 && !gizmo_gpu_copy_from_device_staged(gas_out, d_out, (size_t) total * sizeof(int))) {return 0;}
-    *n_gas_out = (int) total;
+    const uint32_t kept = (uint32_t)total;
+    if(gizmo_gpu_check_last_error("gpu_domain_filter_active_gas_scan", n_cand) || kept > (uint32_t)n_cand) {return 0;}
+    if(kept > 0 && !gizmo_gpu_copy_from_device_staged(gas_out, d_out, (size_t)kept * sizeof(int))) {return 0;}
+    *n_gas_out = (int)kept;
+    *all_gas_eligible = (total >> 32) == 0;
     return 1;
 }
 

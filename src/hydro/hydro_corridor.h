@@ -231,11 +231,6 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
                                         long long *out_gas_with_mass,
                                         long long *out_gas_all);
 
-/* Query-radius gather (gsl_safety * P[active[aa]].KernelRadius) on GPU in HBM. */
-int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev_active,
-                                          int n_rows, double safety, double *out_radii,
-                                          double *out_unscaled_radii = nullptr);
-
 /* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
 size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 

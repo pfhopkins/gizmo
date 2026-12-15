@@ -24,7 +24,7 @@
 #endif
 
 /* GPU-resident neighbor list: CSR arrays.
-   offsets: SharedSpace (host writes offsets[num_active]=total after scan).
+   offsets: SharedSpace (the terminal offset is the pair count).
    neighbors: DeviceSpace (GPU HBM on CUDA; never host-accessed directly).
    The list owns only these three arrays; it holds no part of the spatial index
    it was searched from. */
@@ -36,6 +36,10 @@ struct gpu_neighbor_list_t {
     int *d_active;      /* [num_active] in SharedSpace: the active particle of each row */
     int num_active;
     int64_t total_pairs;
+    /* Allocation capacities for the recyclable symmetric CSR. */
+    int row_capacity = 0;
+    int64_t pair_capacity = 0;
+    double *d_radii = nullptr;  /* Raw symmetric query radii, in SharedSpace. */
 };
 
 
@@ -267,23 +271,29 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                          * doesn't matter for caching. */
                         mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT);
 
-/* Free the list's three arrays and clear them.  Safe on a list that was never
+/* Release or recycle the list's storage and clear the handle.  Safe on a list that was never
    built, or built empty.  The spatial index is not the list's to free. */
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl);
+/* Release storage after all readers and writers have completed. */
+void gpu_ngb_list_free_unfenced(gpu_neighbor_list_t &csr);
+size_t gpu_ngb_list_storage_bytes(const gpu_neighbor_list_t &csr);
 extern "C" void gpu_ngb_scratch_release(void);
 
 /* Build the symmetric gas list (max(h_i,h_j) search) for active_indices into the host list `out`.  With
    try_heap the host copy may go on the plain heap so it can outlive the working pool (collective; see the
    definition).  The search produces the list in device memory; with keep_device non-null that list is
    moved there (whatever keep_device held is freed first), so device consumers can read it without another
-   upload; with keep_device null it is freed.  When copy_host_neighbors is 0 (and keep_device != NULL with
-   try_heap == 0), only out->offsets is populated on the host and out->neighbors is left NULL, skipping the
-   large pageable D2H neighbor copy for device-only corridor consumers. */
+   upload; with keep_device null it is freed. On GPU, copy_host_neighbors == 0 with a non-null
+   keep_device returns only the CSR counts in out. The offsets are directly readable in SharedSpace. */
 void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_total, int *active_indices, int num_active,
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,
-                                       gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1);
+                                       gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1,
+                                       double *raw_radii_out = nullptr);
 /* The device-resident twin of gizmo_sym_neighbor_list: the same rows and pairs, built and freed with it. */
 extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
+#ifdef TRANSPORT_SUBCYCLE
+uint64_t gizmo_sym_geometry_epoch();
+#endif
 
 /* Copy gnl->neighbors (DEVICE_SPACE / CudaSpace) into a caller-allocated host
    buffer. Use when host code needs to index gnl.neighbors[] directly (e.g.

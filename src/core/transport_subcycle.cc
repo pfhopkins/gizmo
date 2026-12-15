@@ -31,7 +31,7 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
                                int, int);
 extern int  hydro_substep_default_space_is_host(void);
-extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int64_t, size_t);
+extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int *, int64_t, size_t);
 extern int  hydro_substep_dev_cache_can_run_first_compact(int, int64_t);
 extern int  hydro_substep_dev_cache_pack_first(struct particle_data *, struct gas_cell_data *, int, int, int,
                                                const int *, int, const int64_t *, const int *);
@@ -151,13 +151,14 @@ GHOST_WRITEBACK_BUNDLE_END(transport_substep)
  * A new routine placed in that window must be added here and signalled, or the kept topology
  * is unsafe.
  *
- * The list lives on the plain heap (it must outlive the working pool's last-in-first-out
- * scope), admitted only when every node has the headroom; otherwise everything behaves as
- * before: freed after hydro_force, rebuilt here. */
+ * The CSR owns its device storage across the park window. Host fallback lists and active
+ * row IDs use heap storage so they can outlive the working pool's stack discipline. */
 static struct {
     int kept, parked, num_local, num_gas_local;
     long long identity_epoch, eligibility_epoch;
-} g_kept_topology = {0, 0, 0, 0, 0, 0};
+    uint64_t geometry_epoch;
+    integertime time;
+} g_kept_topology = {};
 
 /* Logical CSR offsets index pair caches. The optional row starts index the
  * unchanged canonical neighbor array. */
@@ -233,49 +234,50 @@ int transport_subcycle_keep_wanted(void)
     return 1;
 }
 
+static int *transport_device_csr_neighbors()
+{
+    const auto &dev = gizmo_sym_neighbor_list_device;
+    return (dev.num_active == gizmo_sym_num_active && dev.total_pairs == gizmo_sym_neighbor_list.total_pairs)
+        ? dev.neighbors : nullptr;
+}
+
 /* End of hydro_force: take over the shared list and the pool instead of freeing them.
  * Collective (every rank reaches the hydro epilogue). Returns 1 if kept. */
 int transport_subcycle_keep_topology(void)
 {
-    if(!gizmo_sym_neighbor_list.on_heap) {return 0;}   /* admission is collective, so this is too */
-    /* Ghosts are expected wherever the corridor imported (NTask > 1 with active gas anywhere);
-       then every rank must hold a live pool to park, or none keeps. The active list was built in
-       the working pool; it moves to the heap with the list. One collective decides both. */
+    if(!transport_subcycle_keep_wanted() || !gizmo_sym_active_indices) {return 0;}
+    /* Lazy lists own their offsets and pairs in the device CSR. Eager fallback
+     * lists must have made the collective heap admission at build time. */
+    const auto &dev = gizmo_sym_neighbor_list_device;
+    const bool lazy = !gizmo_sym_neighbor_list.offsets && dev.offsets;
+    const bool device_fits = gpu_ngb_list_storage_bytes(dev) <= 256ULL * 1024 * 1024;
     const int need_pool = (NTask > 1 && gizmo_sym_any_active_global) ? 1 : 0;
     const size_t active_bytes = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int);
-    int *active_heap = (int *) malloc(active_bytes);
-    int got = (active_heap && (!need_pool || ghost_pool_is_live())) ? 1 : 0, all_got = 0;
+    int *active_heap = gizmo_sym_active_indices_on_heap ? gizmo_sym_active_indices : (int *)malloc(active_bytes);
+    const int got = active_heap && device_fits && (lazy || gizmo_sym_neighbor_list.on_heap)
+                   && (!need_pool || ghost_pool_is_live());
+    int all_got = 0;
     MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!all_got) {
-        free(active_heap);
-        gizmo_kept_list_note_refused((long long)((size_t)(gizmo_sym_neighbor_list.num_active + 1) * sizeof(int64_t)
-            + (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1) * sizeof(int)) + (long long)active_bytes);
+        if(!gizmo_sym_active_indices_on_heap) {free(active_heap);}
+        gizmo_kept_list_note_refused((long long)active_bytes);
         return 0;
     }
-    if(gizmo_sym_num_active > 0) {memcpy(active_heap, gizmo_sym_active_indices, (size_t)gizmo_sym_num_active * sizeof(int));}
-    if(gizmo_sym_active_indices_on_heap) {free(gizmo_sym_active_indices);} else {myfree(gizmo_sym_active_indices);}
-    gizmo_sym_active_indices = active_heap; gizmo_sym_active_indices_on_heap = 1;
-    gizmo_kept_list_grow((long long)active_bytes);
-    if(need_pool) {ghost_pool_park();}   /* every rank has a live pool here, so every rank parks */
+    if(!gizmo_sym_active_indices_on_heap) {
+        if(gizmo_sym_num_active > 0) {memcpy(active_heap, gizmo_sym_active_indices, active_bytes);}
+        myfree(gizmo_sym_active_indices);
+        gizmo_sym_active_indices = active_heap;
+        gizmo_sym_active_indices_on_heap = 1;
+        gizmo_sym_active_heap_bytes = active_bytes;
+        gizmo_kept_list_grow((long long)active_bytes);
+    }
+    if(need_pool) {ghost_pool_park();}
     g_kept_topology.parked = need_pool;
     g_kept_topology.num_local = NumPart; g_kept_topology.num_gas_local = N_gas;
     ghost_exchange_topology_stamp(&g_kept_topology.identity_epoch, &g_kept_topology.eligibility_epoch);
+    g_kept_topology.geometry_epoch = gizmo_sym_geometry_epoch();
+    g_kept_topology.time = All.Ti_Current;
     g_kept_topology.kept = 1;
-    /* Keep the hydro corridor's device CSR (DeviceSpace neighbors[]) alive across the short
-     * hydro -> transport_subcycle gap so transport_level_gpu_begin() can D2D-copy it in HBM
-     * instead of re-uploading tens of MB over PCIe; drop immediately if mismatched, oversized,
-     * or when TRANSPORT_SUBCYCLE_CELL_LEVELS is disabled. */
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    if(gizmo_sym_neighbor_list_device.neighbors != NULL) {
-        const size_t dev_ngb_bytes = (size_t)(gizmo_sym_neighbor_list_device.total_pairs > 0 ? gizmo_sym_neighbor_list_device.total_pairs : 0) * sizeof(int);
-        const int match = (gizmo_sym_neighbor_list_device.num_active == gizmo_sym_num_active
-                           && gizmo_sym_neighbor_list_device.total_pairs == gizmo_sym_neighbor_list.total_pairs
-                           && dev_ngb_bytes <= (256ULL * 1024ULL * 1024ULL)) ? 1 : 0;
-        if(!match) {gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);}
-    }
-#else
-    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
-#endif
     return 1;
 }
 
@@ -296,6 +298,8 @@ static int transport_subcycle_reuse_kept_topology(void)
     long long identity = 0, eligibility = 0;
     ghost_exchange_topology_stamp(&identity, &eligibility);
     int ok = (identity == g_kept_topology.identity_epoch)
+          && g_kept_topology.geometry_epoch == gizmo_sym_geometry_epoch()
+          && g_kept_topology.time == All.Ti_Current
           && (NumPart == g_kept_topology.num_local) && (N_gas == g_kept_topology.num_gas_local) && !ghost_pool_is_live();
     int local_pruned = 0;
     if(ok) {   /* surviving active gas rows must be an exact subsequence of gizmo_sym_active_indices, with only Mass<=0 rows dropped */
@@ -366,6 +370,7 @@ static int transport_subcycle_reuse_kept_topology(void)
     const int any_elig_changed = flags_out[1];
     const int any_has_inactive = flags_out[2];
     const int any_need_full    = flags_out[3];
+    ghost_corridor_plan_restore_parked(all_ok && g_kept_topology.parked && !any_elig_changed);
     if(all_ok && g_kept_topology.parked) {
         if(any_need_full) {
             const double full_ref_t0 = my_second();
@@ -414,6 +419,7 @@ static int transport_subcycle_reuse_kept_topology(void)
     g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
     int all_ok = (flags_out[0] == 0);
     const int any_elig_changed = flags_out[1];
+    ghost_corridor_plan_restore_parked(all_ok && g_kept_topology.parked && !any_elig_changed);
     if(all_ok && g_kept_topology.parked && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}   /* collective outcome */
 #endif
     if(!all_ok) {
@@ -439,17 +445,22 @@ static int transport_subcycle_reuse_kept_topology(void)
             }
         }
         int new_n_act = gizmo_sym_num_active;
+        bool prune_ok = true;
         if(need_local_prune) {
             const int old_n_act = gizmo_sym_num_active;
             const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
             int64_t new_pairs = 0;
-            int64_t *offsets = gizmo_sym_neighbor_list.offsets;
+            int64_t *offsets = gizmo_sym_csr_offsets();
             int *neighbors = gizmo_sym_neighbor_list.neighbors;
             int pruned_gpu_or_fast = transport_subcycle_prune_csr_gpu(
                 NumPart, old_n_act, old_pairs, gizmo_sym_active_indices, offsets, neighbors,
                 &gizmo_sym_neighbor_list_device, &new_n_act, &new_pairs);
             if(!pruned_gpu_or_fast) {
-                gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
+                prune_ok = !gizmo_controlled_stop_local_reason() && gizmo_sym_ensure_host_csr();
+            }
+            if(!pruned_gpu_or_fast && prune_ok) {
+                neighbors = gizmo_sym_neighbor_list.neighbors;
+                gizmo_sym_neighbor_list_device.num_active = -1;  /* host pairs become authoritative */
                 new_n_act = 0;
                 new_pairs = 0;
                 if(old_n_act > 0 && offsets && (old_pairs == 0 || neighbors)) {
@@ -470,26 +481,31 @@ static int transport_subcycle_reuse_kept_topology(void)
                     offsets[new_n_act] = new_pairs;
                 }
             }
+            if(!prune_ok) {new_n_act = old_n_act; new_pairs = old_pairs;}
             /* Keep memory_ledger kept-list accounting exact against free_neighbor_list / gizmo_sym_neighbor_list_free */
             if(gizmo_sym_neighbor_list.on_heap) {
-                const long long old_csr_bytes = (long long)((size_t)(old_n_act + 1) * sizeof(int64_t)
-                                                + (size_t)(old_pairs > 0 ? old_pairs : 1) * sizeof(int));
-                const long long new_csr_bytes = (long long)((size_t)(new_n_act + 1) * sizeof(int64_t)
-                                                + (size_t)(new_pairs > 0 ? new_pairs : 1) * sizeof(int));
+                const long long old_csr_bytes = (gizmo_sym_neighbor_list.offsets ? (long long)(old_n_act + 1) * sizeof(int64_t) : 0)
+                    + (long long)(old_pairs > 0 ? old_pairs : 1) * sizeof(int);
+                const long long new_csr_bytes = (gizmo_sym_neighbor_list.offsets ? (long long)(new_n_act + 1) * sizeof(int64_t) : 0)
+                    + (long long)(new_pairs > 0 ? new_pairs : 1) * sizeof(int);
                 if(new_csr_bytes != old_csr_bytes) {gizmo_kept_list_grow(new_csr_bytes - old_csr_bytes);}
-            }
-            if(gizmo_sym_active_indices_on_heap) {
-                const long long old_act_bytes = (long long)((size_t)(old_n_act > 0 ? old_n_act : 1) * sizeof(int));
-                const long long new_act_bytes = (long long)((size_t)(new_n_act > 0 ? new_n_act : 1) * sizeof(int));
-                if(new_act_bytes != old_act_bytes) {gizmo_kept_list_grow(new_act_bytes - old_act_bytes);}
             }
             gizmo_sym_num_active = new_n_act;
             gizmo_sym_neighbor_list.num_active = new_n_act;
             gizmo_sym_neighbor_list.total_pairs = new_pairs;
         }
-        int has_act = (new_n_act > 0) ? 1 : 0;
+        const int prune_flags[2] = {new_n_act > 0, !prune_ok || gizmo_controlled_stop_local_reason() != nullptr};
+        int all_prune_flags[2] = {};
         const double allred_active_t0 = my_second();
-        MPI_Allreduce(&has_act, &gizmo_sym_any_active_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(prune_flags, all_prune_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        gizmo_sym_any_active_global = all_prune_flags[0];
+        if(all_prune_flags[1]) {
+            g_substep_ghosts_compact_only = 0;
+            ghost_exchange_cleanup();
+            gizmo_sym_neighbor_list_free();
+            gizmo_request_controlled_stop(7724, "Transport CSR eligibility pruning failed", __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
         g_tsub_reuse_diag.allred += timediff(allred_active_t0, my_second());
         g_tsub_reuse_diag.prune += timediff(prune_t0, my_second());
     }
@@ -517,7 +533,7 @@ void transport_subcycle_prepare_topology(void)
         const double gsl_safety = gizmo_ghost_safety_factor();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         const double fresh_t0 = my_second();
-        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, &gizmo_sym_neighbor_list_device);
+        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, &gizmo_sym_neighbor_list_device, 0);
         g_tsub_reuse_diag.fresh += timediff(fresh_t0, my_second());
 #else
         const double fresh_t0 = my_second();
@@ -529,7 +545,6 @@ void transport_subcycle_prepare_topology(void)
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(gizmo_controlled_stop_local_reason() == NULL) {transport_level_assign();}
 #endif
-    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);   /* consumed by transport_level_assign (or unused when cell levels off) */
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
     transport_subcycle_gpu_finish_setup();
 #endif
@@ -931,7 +946,7 @@ static void transport_substep_cache_acquire(void)
                              && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) ? 1 : 0;
     long long total_later_rows = 0;
     const int n_rows_later = transport_substep_later_row_limit(&total_later_rows);
-    const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_later] : 0;
+    const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_csr_offsets()[n_rows_later] : 0;
     const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
     const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
     const size_t max_sz = std::numeric_limits<size_t>::max();
@@ -1081,9 +1096,9 @@ static void transport_substep_cache_acquire(void)
                                         gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs,
                                         n_rows_later,
                                         gizmo_sym_active_indices,
-                                        gizmo_sym_neighbor_list.offsets,
+                                        gizmo_sym_csr_offsets(),
                                         gizmo_sym_neighbor_list.neighbors,
-                                        n_pairs_later, prior_cache_bytes);
+                                        transport_device_csr_neighbors(), n_pairs_later, prior_cache_bytes);
     }
 }
 
@@ -1102,8 +1117,8 @@ static void transport_substep_rebuild_topology(void)
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
     gizmo_exit_bad_stop_if_requested("transport_substep:after_kick_flush");
     const double gsl_safety = gizmo_ghost_safety_factor();
+    transport_substep_cache_release();   /* drains the last reader of the borrowed CSR */
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
-    transport_substep_cache_release();   /* the rebuilt list indexes different pairs */
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
 }
 
@@ -1296,7 +1311,7 @@ static bool transport_level_sort_rows(int n_classes, int *row_order,
         }
     }
 
-    int64_t *offsets = gizmo_sym_neighbor_list.offsets;
+    int64_t *offsets = gizmo_sym_csr_offsets();
     int *neighbors = gizmo_sym_neighbor_list.neighbors;
     memcpy(old_offsets, offsets, ((size_t)n_rows + 1) * sizeof(int64_t));
     int64_t block_pairs[129] = {};
@@ -1336,6 +1351,7 @@ static bool transport_level_sort_rows(int n_classes, int *row_order,
         }
     }
     if(gradient_neighbors) {
+        gizmo_sym_neighbor_list_device.num_active = -1;
         memcpy(neighbors, gradient_neighbors, (size_t)offsets[n_rows] * sizeof(int));
     }
     return false;
@@ -1457,10 +1473,9 @@ static void transport_level_assign(void)
     const int64_t n_pairs = gizmo_sym_neighbor_list.total_pairs;
     const double level_begin_start = my_second();
     int gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
-        gizmo_sym_neighbor_list.offsets, gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
+        gizmo_sym_csr_offsets(), gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
         IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()),
         &gizmo_sym_neighbor_list_device);
-    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
     std::vector<double> own_step, hydro_dt;
     if(!gpu_levels) {
         own_step.resize((size_t)n_rows);
@@ -1503,14 +1518,18 @@ static void transport_level_assign(void)
             transport_level_gpu_end(nullptr, 0);
             gpu_levels = 0;
         }
+        if(n_rows > 0 && !gizmo_sym_ensure_host_csr()) {need_failed = 1;}
         need.resize((size_t)n_rows);
+        const int64_t *offsets = gizmo_sym_csr_offsets();
+        const int *neighbors = gizmo_sym_neighbor_list.neighbors;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(max:need_max_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
         for(int aa = 0; aa < n_rows; aa++) {
+            if(need_failed) {continue;}
             double tdt = own_step[aa];
-            for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
-                const int j = gizmo_sym_neighbor_list.neighbors[q];
+            for(int64_t q = offsets[aa]; q < offsets[aa + 1]; q++) {
+                const int j = neighbors[q];
                 if(P[j].Type == 0 && CellP[j].Transport_Dt_Subcycle > 0) {
                     tdt = DMIN(tdt, CellP[j].Transport_Dt_Subcycle);
                 }
@@ -1542,7 +1561,7 @@ static void transport_level_assign(void)
 #endif
     if(n_sub <= 1 || need_out[2]) {
         g_level_touched_rows.clear();
-        transport_level_gpu_end(keep_gpu_csr ? gizmo_sym_neighbor_list.neighbors : nullptr, n_pairs);
+        transport_level_gpu_end(keep_gpu_csr ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
         if(need_out[2] && n_sub > 1 && ThisTask == 0) {
             printf("Transport sub-step levels: touched-row scratch OOM; every cell takes every sub-step this step\n");
         }
@@ -1589,7 +1608,7 @@ static void transport_level_assign(void)
         const int *stride_ro = g_level_slot_stride.data();
         int *stride_rw = g_level_slot_stride.data();
         const int *act_p = gizmo_sym_active_indices;
-        const int64_t *off_p = gizmo_sym_neighbor_list.offsets;
+        const int64_t *off_p = gizmo_sym_csr_offsets();
         const int *ngb_p = gizmo_sym_neighbor_list.neighbors;
         if(gpu_levels) {
             const bool import_host_gh = (g_level_host_ghosts_dirty.exchange(0, std::memory_order_relaxed) != 0);
@@ -1725,7 +1744,7 @@ static void transport_level_assign(void)
                             g_level_gradient_neighbors_cap = n_pairs;
                         }
                     }
-                    sort_alloc_ok = (gradient_neighbors != nullptr);
+                    sort_alloc_ok = (gradient_neighbors != nullptr && gizmo_sym_ensure_host_csr());
                 }
 #else
                 g_transport_pair_starts.resize((size_t)n_rows_now);
@@ -1805,7 +1824,8 @@ static void transport_level_assign(void)
         }
 #endif
     }
-    transport_level_gpu_end(keep_gpu_csr && strides_ok && !gradient_neighbors ? gizmo_sym_neighbor_list.neighbors : nullptr, n_pairs);
+    transport_level_gpu_end(keep_gpu_csr && strides_ok && !gradient_neighbors
+        ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
 #if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     if(gradient_neighbors != g_level_gradient_neighbors) {free(gradient_neighbors);}
 #endif
@@ -1994,7 +2014,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     int64_t csr_pairs_now = (n_rows_now == gizmo_sym_num_active)
         ? gizmo_sym_neighbor_list.total_pairs
-        : gizmo_sym_neighbor_list.offsets[n_rows_now];
+        : gizmo_sym_csr_offsets()[n_rows_now];
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
     if(g_substep_geom_active && transport_sub > 0 && csr_pairs_now > g_substep_geom_pairs) {later_ok = 0;}
 #ifdef GALSF
@@ -2017,7 +2037,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        && hydro_substep_dev_cache_can_run_first_compact(n_rows_now, csr_pairs_now)) {
         if(hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts(),
                                               gizmo_sym_active_indices, n_rows_now,
-                                              gizmo_sym_neighbor_list.offsets,
+                                              gizmo_sym_csr_offsets(),
                                               gizmo_sym_neighbor_list.neighbors)) {
             direct_substep_out = 1;
             /* Prepare pure-HBM GPU kick state (O(n_rows_now)) when multi-substep loop runs in HBM;
@@ -2046,7 +2066,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             later_ok = 0;
             csr_pairs_now = (n_rows_now == gizmo_sym_num_active)
                 ? gizmo_sym_neighbor_list.total_pairs
-                : gizmo_sym_neighbor_list.offsets[n_rows_now];
+                : gizmo_sym_csr_offsets()[n_rows_now];
         }
     }
     /* On unified-memory GPU or host-default builds where CellP_gpu aliases CellP_host,
@@ -2133,7 +2153,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(!g_transport_substep_flush_failed && !queued_with_kick && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             hydro_evaluate_gpu(P, CellP, NumPart,
                                gizmo_sym_active_indices, n_rows_now,
-                               gizmo_sym_neighbor_list.offsets,
+                               gizmo_sym_csr_offsets(),
                                gizmo_sym_neighbor_list.neighbors,
                                csr_pairs_now,
                                (void *)hydro_out, substep_mode, g_substep_vsig,

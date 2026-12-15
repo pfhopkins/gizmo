@@ -345,13 +345,47 @@ void free_neighbor_list(neighbor_list_t *list)
 neighbor_list_t gizmo_sym_neighbor_list = {NULL, NULL, 0, 0, 0};
 int *gizmo_sym_active_indices = NULL;
 int gizmo_sym_active_indices_on_heap = 0;
+size_t gizmo_sym_active_heap_bytes = 0;
 int gizmo_sym_num_active = 0;
+bool gizmo_sym_all_active_gas_eligible = false;
 int gizmo_sym_any_active_global = 0; /* 1 if any rank has active gas; set in gizmo_gradients_prep_symlist, reused by refresh */
 
 gpu_neighbor_list_t gizmo_sym_neighbor_list_device = {NULL, NULL, NULL, 0, 0};
 
+int64_t *gizmo_sym_csr_offsets(void)
+{
+    return gizmo_sym_neighbor_list.offsets ? gizmo_sym_neighbor_list.offsets
+                                          : gizmo_sym_neighbor_list_device.offsets;
+}
+
+bool gizmo_sym_ensure_host_csr(void)
+{
+    auto &host = gizmo_sym_neighbor_list;
+    const auto &device = gizmo_sym_neighbor_list_device;
+    if(host.neighbors) {return true;}
+    if(!device.offsets || (host.total_pairs > 0 && !device.neighbors)) {return false;}
+    const size_t bytes = (size_t)(host.total_pairs > 0 ? host.total_pairs : 1) * sizeof(int);
+    int *neighbors = (int *)malloc(bytes);
+    if(!neighbors) {
+        gizmo_request_controlled_stop(7714, "Unable to materialize symmetric CSR on host",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return false;
+    }
+    if(host.total_pairs > 0 && !gizmo_gpu_copy_from_device_staged(neighbors, device.neighbors, bytes)) {
+        free(neighbors);
+        return false;
+    }
+    host.neighbors = neighbors;
+    host.on_heap = 1;
+    gizmo_kept_list_grow((long long)bytes);
+    return true;
+}
+
 void gizmo_sym_csr_free(void) {
-    if(gizmo_sym_neighbor_list.offsets) { free_neighbor_list(&gizmo_sym_neighbor_list); }
+    if(gizmo_sym_neighbor_list.offsets || gizmo_sym_neighbor_list.neighbors) {
+        free_neighbor_list(&gizmo_sym_neighbor_list);
+    }
+    gizmo_sym_neighbor_list = {};
     gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
 }
 
@@ -359,11 +393,12 @@ void gizmo_sym_neighbor_list_free(void) {
     gizmo_sym_csr_free();
     if(gizmo_sym_active_indices) {
         if(gizmo_sym_active_indices_on_heap) {
-            gizmo_kept_list_grow(-(long long)((size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int)));
+            gizmo_kept_list_grow(-(long long)gizmo_sym_active_heap_bytes);
             free(gizmo_sym_active_indices);
         } else {myfree(gizmo_sym_active_indices);}
         gizmo_sym_active_indices = NULL;
     }
     gizmo_sym_active_indices_on_heap = 0;
+    gizmo_sym_active_heap_bytes = 0;
     gizmo_sym_num_active = 0;
 }

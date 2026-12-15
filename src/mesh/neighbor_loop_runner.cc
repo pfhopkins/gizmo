@@ -3030,7 +3030,7 @@ nlr_stage_external_csr_into_gnl(const nlr_external_csr *ext,
                                 const char *loop_name)
 {
     /* zero-init everything; we touch only what we own */
-    memset(gnl, 0, sizeof(*gnl));
+    *gnl = {};
 
     gnl->num_active  = ext->num_active;
     gnl->total_pairs = ext->total_pairs;
@@ -3743,14 +3743,20 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * (call-lifetime only); we copy into shared/UVM so gpu_ngb_list_build
      * and the device pair kernel can read the per-active values. */
     const size_t radii_uvm_bytes = (size_t) N * sizeof(double);
+    const auto *external = args.external_csr;
+    const bool borrow_radii = external && nlr_external_csr_has_valid_device_backing(external)
+                            && external->device->d_radii && radii == external->device->d_radii;
     bool radii_uvm_pooled = false;
-    double *radii_uvm = nlr_modea_acquire_radii_uvm(radii_uvm_bytes, &radii_uvm_pooled);
-    if(radii_uvm == NULL) {
-        /* Nothing has been acquired yet, so there is nothing to release. */
+    double *radii_uvm = borrow_radii ? external->device->d_radii
+                                    : nlr_modea_acquire_radii_uvm(radii_uvm_bytes, &radii_uvm_pooled);
+    if(!radii_uvm) {
         nlr_stop_no_staging_memory(Spec::loop_name, "the per-active search radii", radii_uvm_bytes);
         return;
     }
-    memcpy(radii_uvm, radii, radii_uvm_bytes);
+    if(!borrow_radii) {memcpy(radii_uvm, radii, radii_uvm_bytes);}
+    const auto release_radii = [&]() {
+        if(!borrow_radii) {nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);}
+    };
 
     /* (2) Host, pre-arena: capture per-call scalar globals into a POD. */
     CallScalars cs = Spec::populate_call_scalars(args);
@@ -3790,7 +3796,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             fflush(stderr);
             endrun(csr_code);
             gpu_particles_arena_release();
-            nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
+            release_radii();
             return;
         }
         if(nlr_external_csr_has_valid_device_backing(ec)) {
@@ -3798,7 +3804,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             gnl_borrowed = true;
         } else if(!nlr_stage_external_csr_into_gnl(ec, &gnl, Spec::loop_name)) {
             gpu_ngb_list_free(&gnl);
-            nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
+            release_radii();
             gpu_particles_arena_release();
             return;
         }
@@ -3817,7 +3823,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * without the row index the kernel reads first, and has already asked for the stop. Release
      * this call's own buffers and return; no MPI has been issued here. */
     if(gnl.d_active == nullptr) {
-        nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
+        release_radii();
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         return;
@@ -3938,7 +3944,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             }
         }
         nlr_active_stage_free_unfenced(d_actives);
-        nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
+        release_radii();
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         gizmo_request_controlled_stop(7710,
@@ -3982,7 +3988,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
         }
         nlr_active_stage_free_unfenced(d_actives);
-        nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
+        release_radii();
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         return;
@@ -4475,7 +4481,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
     }
     nlr_active_stage_free_unfenced(d_actives);
-    nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
+    release_radii();
     if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
     gpu_particles_arena_mark_clean_after_scatter(Spec::loop_name);
 }

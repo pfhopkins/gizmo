@@ -1302,7 +1302,10 @@ void mg_gradient_correction_calc(void)
     gpu_neighbor_list_t private_device = {NULL, NULL, NULL, 0, 0};
     int *private_rows = NULL;
     const gpu_neighbor_list_t *device_list = corridor_device;
-    if(!reuse_all) {
+    if(reuse_all) {
+        if(!gizmo_sym_ensure_host_csr()) {MG_DeviceAllocFailed = 1;}
+        csr.neighbors = gizmo_sym_neighbor_list.neighbors;
+    } else {
         private_rows = (int *) mymalloc("mg_allgas_rows", (size_t)DMAX(n_eligible, 1) * sizeof(int));
         csr.n_rows = 0;
         for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0 && P[i].Mass > 0) {private_rows[csr.n_rows++] = i;}}

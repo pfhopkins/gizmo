@@ -5580,7 +5580,7 @@ struct TransportKickSplitTimer {
         boundary_flux_s += flux; rt_kick_s += kick; wire_pack_s += pack;
         if(split_flux) {
             flux_samples++;
-            const int64_t *offsets = gizmo_sym_neighbor_list.offsets;
+            const int64_t *offsets = gizmo_sym_csr_offsets();
             if(offsets && n_exp > 0) {
                 const int last_row = n_int == 0 ? n_exp - 1 : g_kick_export_rows[n_exp - 1];
                 if(last_row < gizmo_sym_neighbor_list.num_active) {
