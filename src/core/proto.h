@@ -549,6 +549,9 @@ void gizmo_let_wire_note_failed(long long bytes);
 void report_memory_ledger(const char *when);
 void report_memory_ledger_on_growth(const char *when);
 int gizmo_memory_preflight(void);
+#ifdef ML_NEURAL_POTENTIAL
+void ml_engine_preflight_bytes(long long *device_bytes, long long *pinned_host_bytes);
+#endif
 void gizmo_nlr_report_dispatch_thresholds(void);   /* rank 0 prints the resolved neighbour-loop Mode B/D thresholds */
 /* The work a device takes over from the host is chosen by a per-MPI-task count: below it the work stays on the host,
  * at or above it the device takes it (0: the device whenever there is any work).  gizmo_gpu_offload_min_count resolves each from the

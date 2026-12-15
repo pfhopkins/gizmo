@@ -1320,7 +1320,7 @@ GPU_OBJS += system/timing_breakdown.o
 # Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
 GPU_OBJS += ml/ml_engine.o
-INCL     += ml/ml_engine.h ml/ml_solvers.h ml/ml_backend.h
+INCL     += ml/ml_engine.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h
 endif
 
 # classical shared softened-field spatial patches (GRAVITY_SHARED_FIELD_PATCHES or GRAVITY_NBODY_ACCELERATION)

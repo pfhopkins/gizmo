@@ -746,7 +746,7 @@ void restart(int modus)
             {
               if(modus == 0)
                 {
-                  if(!ml_engine_save_state(fd))
+                  if(!ml_engine_save_state(fd) || !ml_engine_save_gml2(fd))
                     {
                       gizmo_request_controlled_stop(7885, "restart: failed to write ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
                     }
@@ -762,6 +762,26 @@ void restart(int modus)
                         {
                           gizmo_request_controlled_stop(7886, "restart: corrupted or incompatible ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
                         }
+                      else
+                        {
+                          const int peek2 = fgetc(fd);
+                          if(peek2 != EOF)
+                            {
+                              ungetc(peek2, fd);
+                              if(!ml_engine_load_gml2_staged(fd, false))
+                                {
+                                  gizmo_request_controlled_stop(7886, "restart: corrupted or incompatible ML_ENGINE GML2 state", __FILE__, __LINE__, __FUNCTION__);
+                                }
+                            }
+                          else
+                            {
+                              (void)ml_engine_load_gml2_staged(fd, true);
+                            }
+                        }
+                    }
+                  else
+                    {
+                      (void)ml_engine_load_gml2_staged(fd, true);
                     }
                 }
             }
@@ -808,6 +828,16 @@ void restart(int modus)
         domain_Decomposition(0, 0, 0, 0);
       }
   }
+#ifdef ML_NEURAL_POTENTIAL
+  if(modus != 0)
+    {
+      if(!ml_engine_after_restart_read(MPI_COMM_WORLD))
+        {
+          gizmo_request_controlled_stop(7887, "restart: collective ML_ENGINE GML2 validation failed", __FILE__, __LINE__, __FUNCTION__);
+          gizmo_exit_bad_stop_if_requested("restart:ml_engine_after_restart_read");
+        }
+    }
+#endif
 }
 
 

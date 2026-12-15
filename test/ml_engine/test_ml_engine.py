@@ -366,6 +366,34 @@ int main(int argc, char **argv)
         }
     }
 
+    /* 10. S0-05 collective data-plane, disjoint split, reader leases, & preflight self-test */
+    {
+        bool s05_ok = ml_engine_self_test_s05_dataplane(MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("S05_DATAPLANE ok=%d\n", s05_ok ? 1 : 0);}
+        if(!s05_ok && local_rc == 0) {local_rc = 17;}
+    }
+
+    /* 11. S0-06 128-task DAG runtime, anti-starvation coalescing, & contention self-test */
+    {
+        bool s06_ok = ml_engine_self_test_s06_dag(MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("S06_DAG ok=%d\n", s06_ok ? 1 : 0);}
+        if(!s06_ok && local_rc == 0) {local_rc = 18;}
+    }
+
+    /* 12. S0-07 tail-aware admission gates (5 positive-failure tests) + GML2 collective restart */
+    {
+        bool s07_ok = ml_engine_self_test_s07_gates_and_gml2(MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("S07_GATES_GML2 ok=%d\n", s07_ok ? 1 : 0);}
+        if(!s07_ok && local_rc == 0) {local_rc = 19;}
+    }
+
+    /* 13. S0-08 team-tiled SMEM 2-operator end-to-end training, holdout gating, & device parity */
+    {
+        bool s08_ok = ml_engine_self_test_s08_team_kernels(MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("S08_TEAM_KERNELS ok=%d\n", s08_ok ? 1 : 0);}
+        if(!s08_ok && local_rc == 0) {local_rc = 20;}
+    }
+
     int global_rc = 0;
     MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ml_engine_finalize();
@@ -430,6 +458,10 @@ def test_ml_engine_autodiff_and_async_training():
         print("\n" + r_run.stdout)
         assert "AUTODIFF" in r_run.stdout
         assert "GENERIC_AUTODIFF ok=1 reg=1" in r_run.stdout
+        assert "S05_DATAPLANE ok=1" in r_run.stdout
+        assert "S06_DAG ok=1" in r_run.stdout
+        assert "S07_GATES_GML2 ok=1" in r_run.stdout
+        assert "S08_TEAM_KERNELS ok=1" in r_run.stdout
         assert "TRAIN valid=1 gen=1" in r_run.stdout
         assert "WARM_START valid=1 gen=2" in r_run.stdout
         assert "PERSIST_CAND published=1" in r_run.stdout

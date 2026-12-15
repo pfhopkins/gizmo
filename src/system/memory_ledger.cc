@@ -1039,7 +1039,19 @@ int gizmo_memory_preflight(void)
                             * ((long long) sizeof(struct NODE) + (long long) sizeof(struct extNODE)
                                + (long long) gpu_gravity_tree_bytes_per_node());
 
-    long long per_rank = arena_per_rank + particles_per_rank + tree_per_rank;
+    long long ml_host_per_rank = 0;
+#ifdef ML_NEURAL_POTENTIAL
+    long long ml_device_per_rank = 0;
+    long long ml_pinned_per_rank = 0;
+    ml_engine_preflight_bytes(&ml_device_per_rank, &ml_pinned_per_rank);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    ml_host_per_rank = ml_pinned_per_rank;
+#else
+    /* On CPU/OpenMP builds, device-space allocations reside in host RAM. */
+    ml_host_per_rank = ml_device_per_rank + ml_pinned_per_rank;
+#endif
+#endif
+    long long per_rank = arena_per_rank + particles_per_rank + tree_per_rank + ml_host_per_rank;
     long long node_persistent = 0;
     MPI_Allreduce(&per_rank, &node_persistent, 1, MPI_LONG_LONG, MPI_SUM, GizmoNodeComm);
 
@@ -1136,5 +1148,13 @@ int gizmo_memory_preflight(void)
                sort_buffers / 1.0e6, sort_workspace_estimate / 1.0e6);
         fflush(stdout);
     }
+#ifdef ML_NEURAL_POTENTIAL
+    if((ml_device_per_rank > 0 || ml_pinned_per_rank > 0) && ThisTask == 0)
+    {
+        printf("MEMORY PREFLIGHT: ML engine simultaneous high-water budget per rank: %.2f MiB device, %.2f MiB pinned host.\n",
+               (double)ml_device_per_rank / (1024.0 * 1024.0), (double)ml_pinned_per_rank / (1024.0 * 1024.0));
+        fflush(stdout);
+    }
+#endif
     return 0;
 }

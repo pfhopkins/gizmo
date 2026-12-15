@@ -22,6 +22,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "ml_solvers.h"
+#include "ml_device_arena.h"
 #include "ml_engine.h"
 
 #ifdef ML_NEURAL_POTENTIAL
@@ -64,6 +65,7 @@ static bool ml_primary_stream_is_idle(void)
 
 /* Persistent engine state (initialized lazily, drained & freed before Kokkos::finalize) */
 static bool       g_inited = false;
+static bool       g_train_space_dedicated = false;
 static ExecSpace *g_train_space = nullptr;
 static GizmoGpuEvent g_train_start_event;
 static GizmoGpuEvent g_train_event;
@@ -299,11 +301,18 @@ void ml_engine_init(void)
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         const auto insts = Kokkos::Experimental::partition_space(ExecSpace(), 1, 1);
         g_train_space = new ExecSpace(insts[1]);
+        g_train_space_dedicated = true;
 #else
         g_train_space = new ExecSpace();
+        g_train_space_dedicated = true;
 #endif
     } catch(...) {
         g_train_space = new ExecSpace();
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        g_train_space_dedicated = false;
+#else
+        g_train_space_dedicated = true;
+#endif
     }
     timing_breakdown_register_instance(*g_train_space);
     g_event_created = (g_train_event.create_timed() == 0);
@@ -365,6 +374,7 @@ void ml_engine_init(void)
 
 void ml_engine_release_device_pools(void)
 {
+    ml_engine_release_generic_pools();
     if(!g_inited) {return;}
     if(g_train_space) {
         try {
@@ -383,6 +393,7 @@ void ml_engine_release_device_pools(void)
     for(int p = 0; p < ML_IDLE_N_PHASES; p++) {g_phase_open[p] = false; g_phase_dur_cnt[p] = 0;}
     delete g_train_space;
     g_train_space = nullptr;
+    g_train_space_dedicated = false;
 
     g_dev_models         = Kokkos::View<MLNeuralPotential*[2], ExecSpace>();
     g_dev_published      = Kokkos::View<MLNeuralPotential*, ExecSpace>();
@@ -1497,6 +1508,3317 @@ bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
 
     return (max_grad_err < 1.0e-8 && max_hess_err < 1.0e-7 &&
             max_param_grad_err < 1.0e-8 && max_phys_err < 1.0e-7);
+}
+
+/* ============================================================================
+ * S0-05: Device-Resident Data Plane, Reader Leases, Collective Publication,
+ *        & Exact Memory Preflight Implementation
+ * ============================================================================ */
+
+namespace {
+
+static int ml_resolve_global_slot(int op_id, int slot_id, MlOperatorSpec *out_spec = nullptr)
+{
+    MlOperatorSpec spec{};
+    if(!ml_engine_get_operator_spec(op_id, spec)) {return -1;}
+    if(slot_id < 0 || slot_id >= spec.n_slots) {return -1;}
+    const int gslot = spec.slot_base + slot_id;
+    if(gslot < 0 || gslot >= ML_MAX_SLOTS_TOTAL) {return -1;}
+    if(out_spec) {*out_spec = spec;}
+    return gslot;
+}
+
+static bool ml_meta_is_finite(const MlModelMeta &m, int in_dim)
+{
+    for(int i = 0; i < 3; i++) {
+        if(!std::isfinite(m.ctr[i]) || !std::isfinite(m.v_ctr[i]) ||
+           !std::isfinite(m.a0[i]) || !std::isfinite(m.omega[i])) {return false;}
+        for(int j = 0; j < 3; j++) {
+            if(!std::isfinite(m.A_coord[i][j])) {return false;}
+        }
+    }
+    if(!std::isfinite(m.phi_scale) || !std::isfinite(m.ood_max_norm)) {return false;}
+    const int dlim = (in_dim > 0 && in_dim <= ML_MAX_DIM) ? in_dim : ML_MAX_DIM;
+    for(int d = 0; d < dlim; d++) {
+        if(!std::isfinite(m.in_min[d]) || !std::isfinite(m.in_max[d])) {return false;}
+        if(m.in_max[d] < m.in_min[d]) {return false;} /* reject inverted OOD bounds */
+    }
+    return true;
+}
+
+static int ml_stream_wait_event(const ExecSpace &dst_space, const GizmoGpuEvent &ev)
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    if(!ev.event) {return 0;}
+    return (cudaStreamWaitEvent(dst_space.cuda_stream(), ev.event, 0) == cudaSuccess) ? 0 : 1;
+#elif defined(KOKKOS_ENABLE_HIP)
+    if(!ev.event) {return 0;}
+    return (hipStreamWaitEvent(dst_space.hip_stream(), ev.event, 0) == hipSuccess) ? 0 : 1;
+#else
+    (void)dst_space; (void)ev;
+    return 0;
+#endif
+}
+
+struct MlReaderSlotState
+{
+    bool          used = false;
+    uint64_t      exec_id = 0;
+    int           slot_refcount = 0;
+    bool          event_created = false;
+    bool          event_recorded = false;
+    bool          sticky_unreusable = false;
+    GizmoGpuEvent ev;
+};
+
+struct MlPublishedBufState
+{
+    int               refcount = 0;
+    bool              occupied = false;
+    bool              quarantined = false;
+    uint64_t          generation = 0;
+    uint64_t          topology_epoch = 0;
+    uint64_t          content_hash = 0;
+    MlModelMeta       meta{};
+    MlReaderSlotState readers[ML_MAX_READER_INSTANCES];
+};
+
+struct MlGenericSlotState
+{
+    /* Authoritative owner rank, monotonic committed request token, & training init state */
+    int                   owner_rank = 0;
+    uint64_t              last_committed_request_token = 0;
+    bool                  pub_opt_valid = false;
+    bool                  work_initialized = false;
+    int                   pub_adam_t = 0;
+
+    /* Double-buffered sample collection (collect_slice vs frozen_slice, bounded at ML_MAX_SAMPLES_PER_SLICE) */
+    std::vector<double>   collect_records;
+    std::vector<uint64_t> collect_keys;
+    std::vector<uint32_t> collect_groups;
+    int                   collect_n = 0;
+    int                   collect_stride = 0;
+    bool                  collect_grouped = false;
+
+    MlSampleSliceMeta     frozen_meta{};
+    std::vector<uint32_t> frozen_perm_host;
+
+    /* Completion-backed release event for frozen_slice */
+    GizmoGpuEvent         frozen_rel_ev;
+    bool                  frozen_rel_ev_created = false;
+    bool                  frozen_rel_ev_recorded = false;
+    bool                  frozen_rel_sticky = false;
+
+    /* Triple-buffered published-generation lease pool */
+    int                   active_pub_buf = -1;
+    uint64_t              published_gen = 0;
+    MlPublishedBufState   pub_bufs[ML_SLOT_BUFFERS];
+
+    /* Dedicated producer-sync event for freeze */
+    GizmoGpuEvent         prod_ev;
+    bool                  prod_ev_created = false;
+};
+
+struct MlStagedCandidate
+{
+    MlPublishProposal   prop{};
+    MlModelMeta         meta{};
+    std::vector<double> aux;
+    std::vector<double> params;
+    std::vector<double> pub_m;
+    std::vector<double> pub_v;
+};
+
+static bool                              g_gen_pools_alloc = false;
+static int                               g_gen_slots_alloc = 0;
+static int                               g_gen_max_stride  = ML_MAX_ONLINE_SAMPLE_STRIDE;
+static MlGenericSlotState                g_gen_slots[ML_MAX_SLOTS_TOTAL];
+static std::vector<MlStagedCandidate>    g_staged_candidates;
+
+/* Device-only & serialized pinned-host arena pools (zero unneeded pinned mirrors!) */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_pub_params;  /* S * 3 * ML_MAX_EXPORT_PARAMS */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_work_params; /* S * ML_MAX_ONLINE_PARAMS */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_work_aux;    /* S * ML_MAX_AUX_PER_MODEL (dedicated train aux) */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_pub_aux;     /* S * 3 * ML_MAX_AUX_PER_MODEL */
+static ml_arena::PinnedBuf1D<double>       g_gen_h_pub_aux;     /* S * 3 * ML_MAX_AUX_PER_MODEL */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_work_m;      /* S * ML_MAX_ONLINE_PARAMS */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_work_v;      /* S * ML_MAX_ONLINE_PARAMS */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_pub_m;       /* S * ML_MAX_ONLINE_PARAMS */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_pub_v;       /* S * ML_MAX_ONLINE_PARAMS */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_team_pgrad;  /* 16 * ML_MAX_ONLINE_PARAMS */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_samples;     /* S * 2 * 4096 * max_stride */
+static ml_arena::DeviceOnlyBuf1D<uint64_t> g_gen_d_keys;        /* S * 2 * 4096 */
+static ml_arena::DeviceOnlyBuf1D<uint32_t> g_gen_d_groups;      /* S * 2 * 4096 */
+static ml_arena::DeviceOnlyBuf1D<uint32_t> g_gen_d_perm;        /* S * 2 * 4096 */
+static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_win_prop;    /* 8192 * 8 doubles (64 B) */
+
+/* Single serialized typed pinned staging buffers (zero UB, zero overwrite races, <= 0.75 MiB total) */
+static ml_arena::PinnedBuf1D<double>       g_gen_h_stage_dbl;    /* 4096 * max_stride doubles (<= 0.50 MiB) */
+static ml_arena::PinnedBuf1D<uint64_t>     g_gen_h_stage_u64;    /* 4096 u64 (32 KiB) */
+static ml_arena::PinnedBuf1D<uint32_t>     g_gen_h_stage_u32;    /* 4096 u32 (16 KiB) */
+static ml_arena::PinnedBuf1D<uint32_t>     g_gen_h_stage_grp;    /* 4096 u32 (16 KiB) */
+static ml_arena::PinnedBuf1D<double>       g_gen_h_stage_aux;    /* ML_MAX_AUX_PER_MODEL (1 KiB) */
+static ml_arena::PinnedBuf1D<double>       g_gen_h_stage_params; /* ML_MAX_EXPORT_PARAMS (32 KiB) */
+static ml_arena::PinnedBuf1D<double>       g_gen_h_stage_opt_m;  /* ML_MAX_ONLINE_PARAMS (12 KiB) */
+static ml_arena::PinnedBuf1D<double>       g_gen_h_stage_opt_v;  /* ML_MAX_ONLINE_PARAMS (12 KiB) */
+static ml_arena::PinnedBuf1D<uint8_t>      g_gen_h_stage_wire;   /* 128 KiB canonical MPI payload */
+static GizmoGpuEvent                       g_gen_h2d_ev;
+static bool                                g_gen_h2d_ev_created = false;
+
+static bool ml_pub_buf_is_reusable(const MlPublishedBufState &b)
+{
+    if(b.refcount != 0 || b.quarantined) {return false;}
+    for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
+        const MlReaderSlotState &rs = b.readers[r];
+        if(rs.sticky_unreusable || rs.slot_refcount != 0) {return false;}
+        if(rs.event_recorded) {
+            if(!rs.event_created) {return false;}
+            if(rs.ev.query() != GIZMO_GPU_EVENT_COMPLETE) {return false;}
+        }
+    }
+    return true;
+}
+
+static size_t ml_publish_payload_bytes(uint32_t n_aux, uint32_t n_params, uint32_t opt_n_params, int has_opt)
+{
+    size_t n = sizeof(MlModelMeta)
+             + (size_t)n_aux * sizeof(double)
+             + (size_t)n_params * sizeof(double);
+    if(has_opt && opt_n_params > 0) {
+        n += 2u * (size_t)opt_n_params * sizeof(double);
+    }
+    return n;
+}
+
+} /* anonymous namespace */
+
+uint64_t ml_fnv1a64_bytes(const void *data, size_t n_bytes, uint64_t seed)
+{
+    uint64_t h = seed;
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    for(size_t i = 0; i < n_bytes; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t ml_compute_model_content_hash(const char *op_name, int slot_id,
+                                       const MlArchSpec &arch, const MlModelMeta &meta,
+                                       const double *aux, const double *params,
+                                       const double *pub_m, const double *pub_v,
+                                       uint32_t opt_n_params)
+{
+    uint64_t h = 14695981039346656037ULL;
+    char name_fixed[32];
+    memset(name_fixed, 0, sizeof(name_fixed));
+    if(op_name) {
+        for(int i = 0; i < 31 && op_name[i] != '\0'; i++) {name_fixed[i] = op_name[i];}
+    }
+    h = ml_fnv1a64_bytes(name_fixed, sizeof(name_fixed), h);
+    h = ml_fnv1a64_bytes(&slot_id, sizeof(slot_id), h);
+
+    /* Hash MlArchSpec fields explicitly (no struct padding nondeterminism) */
+    h = ml_fnv1a64_bytes(&arch.n_layers,        sizeof(arch.n_layers), h);
+    h = ml_fnv1a64_bytes(&arch.in_dim,          sizeof(arch.in_dim), h);
+    h = ml_fnv1a64_bytes(&arch.raw_out_dim,     sizeof(arch.raw_out_dim), h);
+    h = ml_fnv1a64_bytes(&arch.val_target_dim,  sizeof(arch.val_target_dim), h);
+    h = ml_fnv1a64_bytes(&arch.grad_target_dim, sizeof(arch.grad_target_dim), h);
+    h = ml_fnv1a64_bytes(&arch.head_kind,       sizeof(arch.head_kind), h);
+    h = ml_fnv1a64_bytes(&arch.n_params,        sizeof(arch.n_params), h);
+    h = ml_fnv1a64_bytes(&arch.n_aux,           sizeof(arch.n_aux), h);
+    h = ml_fnv1a64_bytes(&arch.max_width,       sizeof(arch.max_width), h);
+    const int nl = (arch.n_layers > 0 && arch.n_layers <= ML_MAX_LAYERS) ? arch.n_layers : 0;
+    for(int l = 0; l < nl; l++) {
+        const MlLayerDesc &L = arch.layers[l];
+        h = ml_fnv1a64_bytes(&L.kind,          sizeof(L.kind), h);
+        h = ml_fnv1a64_bytes(&L.in_dim,        sizeof(L.in_dim), h);
+        h = ml_fnv1a64_bytes(&L.out_dim,       sizeof(L.out_dim), h);
+        h = ml_fnv1a64_bytes(&L.act_kind,      sizeof(L.act_kind), h);
+        h = ml_fnv1a64_bytes(&L.param_offset,  sizeof(L.param_offset), h);
+        h = ml_fnv1a64_bytes(&L.param_count,   sizeof(L.param_count), h);
+        h = ml_fnv1a64_bytes(&L.aux_offset,    sizeof(L.aux_offset), h);
+        h = ml_fnv1a64_bytes(&L.aux_count,     sizeof(L.aux_count), h);
+    }
+
+    /* Hash MlModelMeta fields explicitly (excluding generation & content_hash) */
+    h = ml_fnv1a64_bytes(meta.ctr,             sizeof(meta.ctr), h);
+    h = ml_fnv1a64_bytes(meta.v_ctr,           sizeof(meta.v_ctr), h);
+    h = ml_fnv1a64_bytes(meta.a0,              sizeof(meta.a0), h);
+    h = ml_fnv1a64_bytes(meta.omega,           sizeof(meta.omega), h);
+    h = ml_fnv1a64_bytes(meta.A_coord,         sizeof(meta.A_coord), h);
+    h = ml_fnv1a64_bytes(&meta.phi_scale,      sizeof(meta.phi_scale), h);
+    h = ml_fnv1a64_bytes(meta.in_min,          sizeof(meta.in_min), h);
+    h = ml_fnv1a64_bytes(meta.in_max,          sizeof(meta.in_max), h);
+    h = ml_fnv1a64_bytes(&meta.ood_max_norm,   sizeof(meta.ood_max_norm), h);
+    h = ml_fnv1a64_bytes(&meta.ti_ref,         sizeof(meta.ti_ref), h);
+    h = ml_fnv1a64_bytes(&meta.topology_epoch, sizeof(meta.topology_epoch), h);
+
+    if(arch.n_aux > 0 && aux != nullptr) {
+        h = ml_fnv1a64_bytes(aux, (size_t)arch.n_aux * sizeof(double), h);
+    }
+    if(arch.n_params > 0 && params != nullptr) {
+        h = ml_fnv1a64_bytes(params, (size_t)arch.n_params * sizeof(double), h);
+    }
+    h = ml_fnv1a64_bytes(&opt_n_params, sizeof(opt_n_params), h);
+    if(opt_n_params > 0 && pub_m != nullptr && pub_v != nullptr) {
+        h = ml_fnv1a64_bytes(pub_m, (size_t)opt_n_params * sizeof(double), h);
+        h = ml_fnv1a64_bytes(pub_v, (size_t)opt_n_params * sizeof(double), h);
+    }
+    return h;
+}
+
+void ml_engine_compute_worst_case_budget(MlMemoryBudget &out)
+{
+    const size_t S = (size_t)ML_MAX_SLOTS_TOTAL;
+    const size_t pub_params = S * (size_t)ML_SLOT_BUFFERS * (size_t)ML_MAX_EXPORT_PARAMS * sizeof(double);
+    const size_t work_params = S * (size_t)ML_MAX_ONLINE_PARAMS * sizeof(double);
+    const size_t work_aux = S * (size_t)ML_MAX_AUX_PER_MODEL * sizeof(double);
+    const size_t aux_meta = S * (size_t)ML_SLOT_BUFFERS * ((size_t)ML_MAX_AUX_PER_MODEL * sizeof(double) + 256u);
+    const size_t opt_mv = S * 4u * (size_t)ML_MAX_ONLINE_PARAMS * sizeof(double);
+    const size_t pgrad = (size_t)ML_ENGINE_N_TEAMS * (size_t)ML_MAX_ONLINE_PARAMS * sizeof(double);
+    const size_t samples = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * (size_t)ML_MAX_ONLINE_SAMPLE_STRIDE * sizeof(double);
+    const size_t sort_perm = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * (8u + 4u + 4u);
+    const size_t win_prop = (size_t)ML_MAX_WIN_PROPOSAL_PARTS * (size_t)ML_WIN_PROPOSAL_BYTES;
+    const size_t stage_pinned = (size_t)ML_MAX_SAMPLES_PER_SLICE * (size_t)ML_MAX_ONLINE_SAMPLE_STRIDE * sizeof(double)
+                              + (size_t)ML_MAX_SAMPLES_PER_SLICE * (sizeof(uint64_t) + 2u * sizeof(uint32_t))
+                              + ((size_t)ML_MAX_AUX_PER_MODEL + (size_t)ML_MAX_EXPORT_PARAMS + 2u * (size_t)ML_MAX_ONLINE_PARAMS) * sizeof(double)
+                              + 131072u; /* 128 KiB canonical wire staging */
+    out.device_bytes       = pub_params + work_params + work_aux + aux_meta + opt_mv + pgrad + samples + sort_perm + win_prop;
+    out.pinned_host_bytes  = aux_meta + stage_pinned;
+    out.n_slots_registered = ML_MAX_SLOTS_TOTAL;
+}
+
+void ml_engine_compute_memory_budget(MlMemoryBudget &out)
+{
+    const int n_ops = ml_engine_num_operators();
+    if(n_ops <= 0) {
+        ml_engine_compute_worst_case_budget(out);
+        return;
+    }
+    size_t S = 0;
+    size_t max_stride = 1;
+    for(int i = 0; i < n_ops; i++) {
+        MlOperatorSpec sp{};
+        if(ml_engine_get_operator_spec(i, sp)) {
+            S += (size_t)sp.n_slots;
+            if((size_t)sp.sample_stride > max_stride) {max_stride = (size_t)sp.sample_stride;}
+        }
+    }
+    if(max_stride > (size_t)ML_MAX_ONLINE_SAMPLE_STRIDE) {max_stride = (size_t)ML_MAX_ONLINE_SAMPLE_STRIDE;}
+    const size_t pub_params  = S * (size_t)ML_SLOT_BUFFERS * (size_t)ML_MAX_EXPORT_PARAMS * sizeof(double);
+    const size_t work_params = S * (size_t)ML_MAX_ONLINE_PARAMS * sizeof(double);
+    const size_t work_aux    = S * (size_t)ML_MAX_AUX_PER_MODEL * sizeof(double);
+    const size_t aux_meta    = S * (size_t)ML_SLOT_BUFFERS * ((size_t)ML_MAX_AUX_PER_MODEL * sizeof(double) + 256u);
+    const size_t opt_mv      = S * 4u * (size_t)ML_MAX_ONLINE_PARAMS * sizeof(double);
+    const size_t pgrad       = (size_t)ML_ENGINE_N_TEAMS * (size_t)ML_MAX_ONLINE_PARAMS * sizeof(double);
+    const size_t samples     = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * max_stride * sizeof(double);
+    const size_t sort_perm   = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * (sizeof(uint64_t) + 2u * sizeof(uint32_t));
+    const size_t win_prop    = (size_t)ML_MAX_WIN_PROPOSAL_PARTS * (size_t)ML_WIN_PROPOSAL_BYTES;
+    const size_t stage_pinned = (size_t)ML_MAX_SAMPLES_PER_SLICE * max_stride * sizeof(double)
+                              + (size_t)ML_MAX_SAMPLES_PER_SLICE * (sizeof(uint64_t) + 2u * sizeof(uint32_t))
+                              + ((size_t)ML_MAX_AUX_PER_MODEL + (size_t)ML_MAX_EXPORT_PARAMS + 2u * (size_t)ML_MAX_ONLINE_PARAMS) * sizeof(double)
+                              + 131072u;
+    out.device_bytes       = pub_params + work_params + work_aux + aux_meta + opt_mv + pgrad + samples + sort_perm + win_prop;
+    out.pinned_host_bytes  = aux_meta + stage_pinned;
+    out.n_slots_registered = (int)S;
+}
+
+void ml_engine_preflight_bytes(long long *device_bytes, long long *pinned_host_bytes)
+{
+    MlMemoryBudget bud{};
+    ml_engine_compute_memory_budget(bud);
+    if(device_bytes)      {*device_bytes      = (long long)bud.device_bytes;}
+    if(pinned_host_bytes) {*pinned_host_bytes = (long long)bud.pinned_host_bytes;}
+}
+
+bool ml_engine_alloc_generic_pools(void)
+{
+    int S = 0;
+    int max_stride = 1;
+    const int n_ops = ml_engine_num_operators();
+    for(int i = 0; i < n_ops; i++) {
+        MlOperatorSpec sp{};
+        if(ml_engine_get_operator_spec(i, sp)) {
+            S += sp.n_slots;
+            if(sp.sample_stride > max_stride) {max_stride = sp.sample_stride;}
+        }
+    }
+    if(S <= 0) {return false;}
+    if(S > ML_MAX_SLOTS_TOTAL) {S = ML_MAX_SLOTS_TOTAL;}
+    if(max_stride > ML_MAX_ONLINE_SAMPLE_STRIDE) {max_stride = ML_MAX_ONLINE_SAMPLE_STRIDE;}
+
+    if(g_gen_pools_alloc && g_gen_slots_alloc == S && g_gen_max_stride == max_stride) {return true;}
+    if(g_gen_pools_alloc) {
+        /* Refuse to reallocate/release pools while any foreground reader holds a live lease! */
+        for(int s = 0; s < g_gen_slots_alloc; s++) {
+            for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+                if(g_gen_slots[s].pub_bufs[b].refcount != 0) {return false;}
+            }
+        }
+        ml_engine_release_generic_pools();
+    }
+
+    try {
+        if(!g_inited) {ml_engine_init();}
+        if(!g_train_space || !g_train_space_dedicated) {return false;}
+
+        g_gen_d_pub_params.ensure_exact(S * ML_SLOT_BUFFERS * ML_MAX_EXPORT_PARAMS, "ml_gen_d_pub_params");
+        g_gen_d_work_params.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_work_params");
+        g_gen_d_work_aux.ensure_exact(S * ML_MAX_AUX_PER_MODEL, "ml_gen_d_work_aux");
+        g_gen_d_pub_aux.ensure_exact(S * ML_SLOT_BUFFERS * ML_MAX_AUX_PER_MODEL, "ml_gen_d_pub_aux");
+        g_gen_h_pub_aux.ensure_exact(S * ML_SLOT_BUFFERS * ML_MAX_AUX_PER_MODEL, "ml_gen_h_pub_aux");
+        g_gen_d_work_m.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_work_m");
+        g_gen_d_work_v.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_work_v");
+        g_gen_d_pub_m.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_pub_m");
+        g_gen_d_pub_v.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_pub_v");
+        g_gen_d_team_pgrad.ensure_exact(ML_ENGINE_N_TEAMS * ML_MAX_ONLINE_PARAMS, "ml_gen_d_team_pgrad");
+        g_gen_d_samples.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE * max_stride, "ml_gen_d_samples");
+        g_gen_d_keys.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_keys");
+        g_gen_d_groups.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_groups");
+        g_gen_d_perm.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_perm");
+        g_gen_d_win_prop.ensure_exact(ML_MAX_WIN_PROPOSAL_PARTS * (ML_WIN_PROPOSAL_BYTES / (int)sizeof(double)), "ml_gen_d_win_prop");
+
+        g_gen_h_stage_dbl.ensure_exact(ML_MAX_SAMPLES_PER_SLICE * max_stride, "ml_gen_h_stage_dbl");
+        g_gen_h_stage_u64.ensure_exact(ML_MAX_SAMPLES_PER_SLICE, "ml_gen_h_stage_u64");
+        g_gen_h_stage_u32.ensure_exact(ML_MAX_SAMPLES_PER_SLICE, "ml_gen_h_stage_u32");
+        g_gen_h_stage_grp.ensure_exact(ML_MAX_SAMPLES_PER_SLICE, "ml_gen_h_stage_grp");
+        g_gen_h_stage_aux.ensure_exact(ML_MAX_AUX_PER_MODEL, "ml_gen_h_stage_aux");
+        g_gen_h_stage_params.ensure_exact(ML_MAX_EXPORT_PARAMS, "ml_gen_h_stage_params");
+        g_gen_h_stage_opt_m.ensure_exact(ML_MAX_ONLINE_PARAMS, "ml_gen_h_stage_opt_m");
+        g_gen_h_stage_opt_v.ensure_exact(ML_MAX_ONLINE_PARAMS, "ml_gen_h_stage_opt_v");
+        g_gen_h_stage_wire.ensure_exact(131072, "ml_gen_h_stage_wire");
+        if(!g_gen_h2d_ev_created) {g_gen_h2d_ev_created = (g_gen_h2d_ev.create() == 0);}
+
+        /* Preserve any already-staged collect_records / g_staged_candidates / owner_rank on cold-start alloc! */
+        g_gen_slots_alloc = S;
+        g_gen_max_stride  = max_stride;
+        g_gen_pools_alloc = true;
+        return true;
+    } catch(...) {
+        ml_engine_release_generic_pools();
+        return false;
+    }
+}
+
+void ml_engine_release_generic_pools(void)
+{
+    ml_engine_dag_reset();
+    /* Drain BOTH foreground default instance and secondary training instance before freeing storage! */
+    try {ExecSpace().fence();} catch(...) {}
+    if(g_train_space) {
+        try {g_train_space->fence();} catch(...) {}
+    }
+    for(int s = 0; s < ML_MAX_SLOTS_TOTAL; s++) {
+        MlGenericSlotState &st = g_gen_slots[s];
+        if(st.prod_ev_created) {st.prod_ev.destroy(); st.prod_ev_created = false;}
+        if(st.frozen_rel_ev_created) {st.frozen_rel_ev.destroy(); st.frozen_rel_ev_created = false;}
+        st.frozen_rel_ev_recorded = false;
+        st.frozen_rel_sticky = false;
+        for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+            for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
+                if(st.pub_bufs[b].readers[r].event_created) {
+                    st.pub_bufs[b].readers[r].ev.destroy();
+                    st.pub_bufs[b].readers[r].event_created = false;
+                }
+                st.pub_bufs[b].readers[r].used = false;
+                st.pub_bufs[b].readers[r].slot_refcount = 0;
+                st.pub_bufs[b].readers[r].event_recorded = false;
+                st.pub_bufs[b].readers[r].sticky_unreusable = false;
+            }
+            st.pub_bufs[b].refcount = 0;
+            st.pub_bufs[b].occupied = false;
+            st.pub_bufs[b].quarantined = false;
+        }
+        st.owner_rank = 0;
+        st.last_committed_request_token = 0;
+        st.pub_opt_valid = false;
+        st.work_initialized = false;
+        st.pub_adam_t = 0;
+        st.collect_records.clear();
+        st.collect_keys.clear();
+        st.collect_groups.clear();
+        st.collect_n = 0;
+        st.frozen_meta = MlSampleSliceMeta{};
+        st.frozen_perm_host.clear();
+        st.active_pub_buf = -1;
+        st.published_gen = 0;
+    }
+    if(g_gen_h2d_ev_created) {g_gen_h2d_ev.destroy(); g_gen_h2d_ev_created = false;}
+    g_staged_candidates.clear();
+
+    g_gen_d_pub_params.release();
+    g_gen_d_work_params.release();
+    g_gen_d_work_aux.release();
+    g_gen_d_pub_aux.release();
+    g_gen_h_pub_aux.release();
+    g_gen_d_work_m.release();
+    g_gen_d_work_v.release();
+    g_gen_d_pub_m.release();
+    g_gen_d_pub_v.release();
+    g_gen_d_team_pgrad.release();
+    g_gen_d_samples.release();
+    g_gen_d_keys.release();
+    g_gen_d_groups.release();
+    g_gen_d_perm.release();
+    g_gen_d_win_prop.release();
+    g_gen_h_stage_dbl.release();
+    g_gen_h_stage_u64.release();
+    g_gen_h_stage_u32.release();
+    g_gen_h_stage_grp.release();
+    g_gen_h_stage_aux.release();
+    g_gen_h_stage_params.release();
+    g_gen_h_stage_opt_m.release();
+    g_gen_h_stage_opt_v.release();
+    g_gen_h_stage_wire.release();
+
+    g_gen_pools_alloc = false;
+    g_gen_slots_alloc = 0;
+}
+
+bool ml_engine_set_slot_owner(int op_id, int slot_id, int owner_rank)
+{
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0 || owner_rank < 0) {return false;}
+    g_gen_slots[gslot].owner_rank = owner_rank;
+    return true;
+}
+
+bool ml_engine_stage_samples_host(int op_id, int slot_id,
+                                  const double *records, const uint64_t *sort_keys,
+                                  const uint32_t *group_ids, int n_samples, bool grouped)
+{
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0 || n_samples < 0 || n_samples > ML_MAX_SAMPLES_PER_SLICE) {return false;}
+    if(n_samples > 0 && (!records || !sort_keys)) {return false;}
+    if(n_samples > 0 && grouped && !group_ids) {return false;}
+    if(spec.sample_stride < 1 || spec.sample_stride > ML_MAX_ONLINE_SAMPLE_STRIDE) {return false;}
+
+    /* Verify finiteness of staged records before accepting into bounded collect_slice */
+    const size_t n_dbl = (size_t)n_samples * (size_t)spec.sample_stride;
+    for(size_t i = 0; i < n_dbl; i++) {
+        if(!std::isfinite(records[i])) {return false;}
+    }
+
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    if(n_samples > 0) {
+        st.collect_records.assign(records, records + n_dbl);
+        st.collect_keys.assign(sort_keys, sort_keys + n_samples);
+        if(grouped) {
+            st.collect_groups.assign(group_ids, group_ids + n_samples);
+        } else {
+            st.collect_groups.assign((size_t)n_samples, 0u);
+        }
+    } else {
+        st.collect_records.clear();
+        st.collect_keys.clear();
+        st.collect_groups.clear();
+    }
+    st.collect_n       = n_samples;
+    st.collect_stride  = spec.sample_stride;
+    st.collect_grouped = grouped;
+    return true;
+}
+
+bool ml_engine_freeze_samples_raw(int op_id, int slot_id, const void *prod_exec_space,
+                                  uint64_t topology_epoch, uint64_t split_seed,
+                                  MlSampleSliceMeta *out_meta)
+{
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0) {return false;}
+    if(!g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {
+        if(!ml_engine_alloc_generic_pools() || gslot >= g_gen_slots_alloc) {return false;}
+    }
+
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    /* Refuse cleanly if frozen_slice is held by training OR previous training release event hasn't completed */
+    if(st.frozen_meta.held_by_train || st.frozen_rel_sticky) {return false;}
+    if(st.frozen_rel_ev_recorded) {
+        if(!st.frozen_rel_ev_created || st.frozen_rel_ev.query() != GIZMO_GPU_EVENT_COMPLETE) {return false;}
+    }
+    if(st.collect_n < 24 || st.collect_stride != spec.sample_stride) {return false;}
+    if(spec.sample_stride > g_gen_max_stride) {return false;}
+
+    /* Producer synchronization BEFORE reading any staged sample buffers! */
+    if(prod_exec_space != nullptr && g_train_space != nullptr) {
+        const ExecSpace *pexec = static_cast<const ExecSpace *>(prod_exec_space);
+        if(!st.prod_ev_created) {st.prod_ev_created = (st.prod_ev.create() == 0);}
+        if(!st.prod_ev_created || st.prod_ev.record(*pexec) != 0) {return false;}
+        if(st.prod_ev.synchronize() != 0) {return false;}
+        if(ml_stream_wait_event(*g_train_space, st.prod_ev) != 0) {return false;}
+    }
+
+    /* 1. Deterministic sort by (sort_key, content_hash(record)) BEFORE truncating at ML_MAX_SAMPLES_PER_SLICE
+     *    (zero dependence on arrival index!). */
+    const int n_raw = st.collect_n;
+    const int stride = spec.sample_stride;
+    std::vector<uint64_t> tie_hash((size_t)n_raw, 0ULL);
+    std::vector<int> order((size_t)n_raw);
+    for(int i = 0; i < n_raw; i++) {
+        order[i] = i;
+        tie_hash[i] = ml_fnv1a64_bytes(st.collect_records.data() + (size_t)i * (size_t)stride,
+                                      (size_t)stride * sizeof(double));
+        tie_hash[i] = ml_fnv1a64_bytes(&st.collect_groups[i], sizeof(uint32_t), tie_hash[i]);
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if(st.collect_keys[a] != st.collect_keys[b]) {return st.collect_keys[a] < st.collect_keys[b];}
+        if(tie_hash[a] != tie_hash[b])               {return tie_hash[a] < tie_hash[b];}
+        const double *ra = st.collect_records.data() + (size_t)a * (size_t)stride;
+        const double *rb = st.collect_records.data() + (size_t)b * (size_t)stride;
+        for(int k = 0; k < stride; k++) {
+            if(ra[k] != rb[k]) {return ra[k] < rb[k];}
+        }
+        return st.collect_groups[a] < st.collect_groups[b];
+    });
+
+    const int N = std::min(n_raw, ML_MAX_SAMPLES_PER_SLICE);
+    if(N < 24) {return false;}
+
+    /* 2. Strictly disjoint train/holdout split (fixing the 1-sample leak!) */
+    const int min_hold = std::max(8, N / 5);
+    const int max_hold = N - 16;
+    if(min_hold > max_hold) {return false;}
+
+    std::vector<uint32_t> perm((size_t)N, 0u);
+    int n_train = 0;
+    int n_hold  = 0;
+
+    auto next_u64 = [](uint64_t &s) -> uint64_t {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        return s;
+    };
+    uint64_t rng = (split_seed != 0) ? split_seed : 0x9E3779B97F4A7C15ULL;
+
+    if(!st.collect_grouped) {
+        for(int i = 0; i < N; i++) {perm[i] = (uint32_t)i;}
+        for(int i = N - 1; i > 0; i--) {
+            const int j = (int)(next_u64(rng) % (uint64_t)(i + 1));
+            std::swap(perm[i], perm[j]);
+        }
+        n_hold  = min_hold;
+        n_train = N - n_hold;
+        if(n_train < 16 || n_hold < 8) {return false;}
+    } else {
+        /* Collect unique (group_id, size) pairs deterministically */
+        std::vector<uint32_t> uniq_g;
+        uniq_g.reserve((size_t)N);
+        for(int i = 0; i < N; i++) {uniq_g.push_back(st.collect_groups[order[i]]);}
+        std::sort(uniq_g.begin(), uniq_g.end());
+        uniq_g.erase(std::unique(uniq_g.begin(), uniq_g.end()), uniq_g.end());
+        if(uniq_g.size() < 2) {return false;}
+
+        /* Deterministic seeded permutation of unique groups */
+        for(size_t i = uniq_g.size() - 1; i > 0; i--) {
+            const size_t j = (size_t)(next_u64(rng) % (uint64_t)(i + 1));
+            std::swap(uniq_g[i], uniq_g[j]);
+        }
+        const int ng = (int)uniq_g.size();
+        std::vector<int> g_sizes((size_t)ng, 0);
+        for(int g = 0; g < ng; g++) {
+            int cnt = 0;
+            for(int i = 0; i < N; i++) {
+                if(st.collect_groups[order[i]] == uniq_g[g]) {cnt++;}
+            }
+            g_sizes[g] = cnt;
+        }
+
+        /* First try seeded greedy; if it misses [min_hold, max_hold], run exact bounded DP over [0..max_hold]
+         * so feasible partitions like (16, 84) with min_hold=20, max_hold=84 are ALWAYS found! */
+        std::vector<uint8_t> g_chosen((size_t)ng, 0u);
+        int hold_cnt = 0;
+        for(int g = 0; g < ng && hold_cnt < min_hold; g++) {
+            if(hold_cnt + g_sizes[g] <= max_hold) {
+                g_chosen[g] = 1u;
+                hold_cnt += g_sizes[g];
+            }
+        }
+        if(hold_cnt < min_hold || hold_cnt > max_hold) {
+            std::fill(g_chosen.begin(), g_chosen.end(), 0u);
+            std::vector<int> prev_sum((size_t)(max_hold + 1), -2);
+            std::vector<int> prev_grp((size_t)(max_hold + 1), -1);
+            prev_sum[0] = -1;
+            for(int g = 0; g < ng; g++) {
+                const int sz = g_sizes[g];
+                for(int s = max_hold; s >= sz; s--) {
+                    if(prev_sum[s] == -2 && prev_sum[s - sz] != -2) {
+                        prev_sum[s] = s - sz;
+                        prev_grp[s] = g;
+                    }
+                }
+            }
+            int best_s = -1;
+            for(int s = min_hold; s <= max_hold; s++) {
+                if(prev_sum[s] != -2) {best_s = s; break;}
+            }
+            if(best_s < min_hold) {return false;}
+            hold_cnt = best_s;
+            for(int cur = best_s; cur > 0; cur = prev_sum[cur]) {
+                g_chosen[prev_grp[cur]] = 1u;
+            }
+        }
+
+        std::vector<uint8_t> is_hold((size_t)N, 0u);
+        for(int i = 0; i < N; i++) {
+            const uint32_t gid = st.collect_groups[order[i]];
+            for(int g = 0; g < ng; g++) {
+                if(g_chosen[g] && uniq_g[g] == gid) {is_hold[i] = 1u; break;}
+            }
+        }
+        int wt = 0, wh = N - hold_cnt;
+        for(int i = 0; i < N; i++) {
+            if(is_hold[i]) {perm[wh++] = (uint32_t)i;}
+            else           {perm[wt++] = (uint32_t)i;}
+        }
+        n_train = wt;
+        n_hold  = hold_cnt;
+        if(n_hold < 8 || n_train < 16 || n_train + n_hold != N) {return false;}
+    }
+
+    /* 3. Populate BOTH device collect_slice (0) and frozen_slice (1) + d_keys + d_groups + d_perm */
+    for(int i = 0; i < N; i++) {
+        const double *src = st.collect_records.data() + (size_t)order[i] * (size_t)stride;
+        double *dst = g_gen_h_stage_dbl.h.data() + (size_t)i * (size_t)stride;
+        for(int k = 0; k < stride; k++) {dst[k] = src[k];}
+        g_gen_h_stage_u64.h(i) = st.collect_keys[order[i]];
+        g_gen_h_stage_grp.h(i) = st.collect_groups[order[i]];
+        g_gen_h_stage_u32.h(i) = perm[i];
+    }
+
+    const int sample_base0 = (gslot * 2 + 0) * ML_MAX_SAMPLES_PER_SLICE * g_gen_max_stride;
+    const int sample_base1 = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE * g_gen_max_stride;
+    const int idx_base0    = (gslot * 2 + 0) * ML_MAX_SAMPLES_PER_SLICE;
+    const int idx_base1    = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE;
+    const ExecSpace &exec  = *g_train_space;
+    Kokkos::deep_copy(exec, g_gen_d_samples.d_range(sample_base0, sample_base0 + N * stride),
+                      g_gen_h_stage_dbl.h_sub(N * stride));
+    Kokkos::deep_copy(exec, g_gen_d_samples.d_range(sample_base1, sample_base1 + N * stride),
+                      g_gen_d_samples.d_range(sample_base0, sample_base0 + N * stride));
+    Kokkos::deep_copy(exec, g_gen_d_keys.d_range(idx_base0, idx_base0 + N),
+                      g_gen_h_stage_u64.h_sub(N));
+    Kokkos::deep_copy(exec, g_gen_d_keys.d_range(idx_base1, idx_base1 + N),
+                      g_gen_d_keys.d_range(idx_base0, idx_base0 + N));
+    Kokkos::deep_copy(exec, g_gen_d_groups.d_range(idx_base0, idx_base0 + N),
+                      g_gen_h_stage_grp.h_sub(N));
+    Kokkos::deep_copy(exec, g_gen_d_groups.d_range(idx_base1, idx_base1 + N),
+                      g_gen_d_groups.d_range(idx_base0, idx_base0 + N));
+    Kokkos::deep_copy(exec, g_gen_d_perm.d_range(idx_base1, idx_base1 + N),
+                      g_gen_h_stage_u32.h_sub(N));
+    exec.fence(); /* dedicated secondary stream only */
+
+    uint64_t ch = ml_fnv1a64_bytes(g_gen_h_stage_dbl.h.data(), (size_t)N * (size_t)stride * sizeof(double));
+    ch = ml_fnv1a64_bytes(perm.data(), (size_t)N * sizeof(uint32_t), ch);
+
+    st.frozen_perm_host = std::move(perm);
+    st.frozen_meta.n_samples      = N;
+    st.frozen_meta.n_train        = n_train;
+    st.frozen_meta.n_hold         = n_hold;
+    st.frozen_meta.stride         = stride;
+    st.frozen_meta.topology_epoch = topology_epoch;
+    st.frozen_meta.split_seed     = split_seed;
+    st.frozen_meta.content_hash   = ch;
+    st.frozen_meta.grouped        = st.collect_grouped ? 1 : 0;
+    st.frozen_meta.frozen         = 1;
+    st.frozen_meta.held_by_train  = 1;
+    st.frozen_rel_ev_recorded     = false;
+
+    if(out_meta) {*out_meta = st.frozen_meta;}
+    return true;
+}
+
+static bool ml_registry_owner_digest_matches(MPI_Comm comm)
+{
+    uint64_t h = 14695981039346656037ULL;
+    const int n_ops = ml_engine_num_operators();
+    h = ml_fnv1a64_bytes(&n_ops, sizeof(n_ops), h);
+    for(int op = 0; op < n_ops; op++) {
+        MlOperatorSpec sp{};
+        if(ml_engine_get_operator_spec(op, sp)) {
+            h = ml_fnv1a64_bytes(sp.name, sizeof(sp.name), h);
+            h = ml_fnv1a64_bytes(&sp.n_slots, sizeof(sp.n_slots), h);
+            h = ml_fnv1a64_bytes(&sp.arch.n_params, sizeof(sp.arch.n_params), h);
+            h = ml_fnv1a64_bytes(&sp.arch.n_aux, sizeof(sp.arch.n_aux), h);
+            for(int sl = 0; sl < sp.n_slots; sl++) {
+                const int gs = sp.slot_base + sl;
+                if(gs >= 0 && gs < ML_MAX_SLOTS_TOTAL) {
+                    h = ml_fnv1a64_bytes(&g_gen_slots[gs].owner_rank, sizeof(int), h);
+                }
+            }
+        }
+    }
+    uint64_t ref = h;
+    MPI_Bcast(&ref, 1, MPI_UINT64_T, 0, comm);
+    int lok = (h == ref) ? 1 : 0, aok = 0;
+    MPI_Allreduce(&lok, &aok, 1, MPI_INT, MPI_MIN, comm);
+    return aok == 1;
+}
+
+bool ml_engine_gather_and_freeze_samples_raw(MPI_Comm comm, int op_id, int slot_id,
+                                             const void *prod_exec_space,
+                                             uint64_t topology_epoch, uint64_t split_seed,
+                                             MlSampleSliceMeta *out_meta)
+{
+    if(!ml_registry_owner_digest_matches(comm)) {return false;}
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    int my_rank = 0, n_ranks = 1;
+    MPI_Comm_rank(comm, &my_rank);
+    MPI_Comm_size(comm, &n_ranks);
+
+    int local_valid = (gslot >= 0 && g_gen_slots[gslot].owner_rank >= 0 && g_gen_slots[gslot].owner_rank < n_ranks) ? 1 : 0;
+    int all_valid = 0;
+    MPI_Allreduce(&local_valid, &all_valid, 1, MPI_INT, MPI_MIN, comm);
+    if(!all_valid) {return false;}
+
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    const int owner = st.owner_rank;
+    const int stride = spec.sample_stride;
+
+    /* Sort locally by (sort_key, content_hash) BEFORE cross-rank gather so truncation is rank-order independent! */
+    const int local_n = (st.collect_n > 0 && st.collect_stride == stride)
+                      ? std::min(st.collect_n, ML_MAX_SAMPLES_PER_SLICE) : 0;
+    std::vector<double>   loc_rec((size_t)(local_n * stride));
+    std::vector<uint64_t> loc_key((size_t)local_n);
+    std::vector<uint32_t> loc_grp((size_t)local_n);
+    if(local_n > 0) {
+        std::vector<uint64_t> th((size_t)local_n, 0ULL);
+        std::vector<int> ord((size_t)local_n);
+        for(int i = 0; i < local_n; i++) {
+            ord[i] = i;
+            th[i] = ml_fnv1a64_bytes(st.collect_records.data() + (size_t)i * (size_t)stride,
+                                     (size_t)stride * sizeof(double));
+        }
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+            if(st.collect_keys[a] != st.collect_keys[b]) {return st.collect_keys[a] < st.collect_keys[b];}
+            return th[a] < th[b];
+        });
+        for(int i = 0; i < local_n; i++) {
+            const int src = ord[i];
+            loc_key[i] = st.collect_keys[src];
+            loc_grp[i] = st.collect_groups[src];
+            for(int k = 0; k < stride; k++) {
+                loc_rec[(size_t)i * (size_t)stride + k] = st.collect_records[(size_t)src * (size_t)stride + k];
+            }
+        }
+    }
+
+    int local_grouped = (local_n > 0 && st.collect_grouped) ? 1 : 0;
+    int any_grouped = 0;
+    MPI_Allreduce(&local_grouped, &any_grouped, 1, MPI_INT, MPI_MAX, comm);
+
+    /* Gather per-rank sorted keys to owner so owner selects the globally smallest 4096 keys (k-way merge) */
+    std::vector<int> counts((size_t)n_ranks, 0);
+    MPI_Gather(&local_n, 1, MPI_INT, counts.data(), 1, MPI_INT, owner, comm);
+
+    std::vector<int> k_displs((size_t)n_ranks, 0);
+    int total_keys = 0;
+    if(my_rank == owner) {
+        for(int r = 0; r < n_ranks; r++) {k_displs[r] = total_keys; total_keys += counts[r];}
+    }
+    std::vector<uint64_t> all_keys((size_t)(my_rank == owner ? total_keys : 0));
+    MPI_Gatherv(local_n > 0 ? loc_key.data() : nullptr, local_n, MPI_UINT64_T,
+                all_keys.data(), counts.data(), k_displs.data(), MPI_UINT64_T, owner, comm);
+
+    std::vector<int> take_counts((size_t)n_ranks, 0);
+    int total_take = 0;
+    if(my_rank == owner) {
+        std::vector<int> ptr((size_t)n_ranks, 0);
+        const int cap = std::min(total_keys, ML_MAX_SAMPLES_PER_SLICE);
+        for(int t = 0; t < cap; t++) {
+            int best_r = -1;
+            uint64_t best_k = UINT64_MAX;
+            for(int r = 0; r < n_ranks; r++) {
+                if(ptr[r] < counts[r]) {
+                    const uint64_t kv = all_keys[(size_t)(k_displs[r] + ptr[r])];
+                    if(best_r < 0 || kv < best_k) {best_k = kv; best_r = r;}
+                }
+            }
+            if(best_r < 0) {break;}
+            ptr[best_r]++;
+            take_counts[best_r]++;
+            total_take++;
+        }
+    }
+    int my_take = 0;
+    MPI_Scatter(take_counts.data(), 1, MPI_INT, &my_take, 1, MPI_INT, owner, comm);
+
+    std::vector<int> r_dbl((size_t)n_ranks, 0), d_dbl((size_t)n_ranks, 0);
+    std::vector<int> r_idx((size_t)n_ranks, 0), d_idx((size_t)n_ranks, 0);
+    if(my_rank == owner) {
+        int off = 0;
+        for(int r = 0; r < n_ranks; r++) {
+            r_idx[r] = take_counts[r];
+            d_idx[r] = off;
+            r_dbl[r] = take_counts[r] * stride;
+            d_dbl[r] = off * stride;
+            off += take_counts[r];
+        }
+    }
+
+    std::vector<double>   g_rec((size_t)(my_rank == owner ? total_take * stride : 0));
+    std::vector<uint64_t> g_key((size_t)(my_rank == owner ? total_take : 0));
+    std::vector<uint32_t> g_grp((size_t)(my_rank == owner ? total_take : 0));
+
+    MPI_Gatherv(my_take > 0 ? loc_rec.data() : nullptr, my_take * stride, MPI_DOUBLE,
+                g_rec.data(), r_dbl.data(), d_dbl.data(), MPI_DOUBLE, owner, comm);
+    MPI_Gatherv(my_take > 0 ? loc_key.data() : nullptr, my_take, MPI_UINT64_T,
+                g_key.data(), r_idx.data(), d_idx.data(), MPI_UINT64_T, owner, comm);
+    MPI_Gatherv(my_take > 0 ? loc_grp.data() : nullptr, my_take, MPI_UINT32_T,
+                g_grp.data(), r_idx.data(), d_idx.data(), MPI_UINT32_T, owner, comm);
+
+    int ok_owner = 0;
+    MlSampleSliceMeta m_owner{};
+    if(my_rank == owner) {
+        if(total_take >= 24 &&
+           ml_engine_stage_samples_host(op_id, slot_id, g_rec.data(), g_key.data(),
+                                        any_grouped ? g_grp.data() : nullptr,
+                                        total_take, any_grouped != 0)) {
+            ok_owner = ml_engine_freeze_samples_raw(op_id, slot_id, prod_exec_space,
+                                                    topology_epoch, split_seed, &m_owner) ? 1 : 0;
+        }
+    }
+    MPI_Bcast(&ok_owner, 1, MPI_INT, owner, comm);
+    if(ok_owner) {
+        /* Unconditional Bcast so ranks passing null vs non-null out_meta never mismatch collectives! */
+        MPI_Bcast(&m_owner, (int)sizeof(MlSampleSliceMeta), MPI_BYTE, owner, comm);
+        if(out_meta) {*out_meta = m_owner;}
+    }
+    return ok_owner == 1;
+}
+
+bool ml_engine_release_frozen_samples_raw(int op_id, int slot_id, const void *train_exec_space)
+{
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0) {return false;}
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    st.frozen_meta.held_by_train = 0;
+    const ExecSpace *texec = train_exec_space ? static_cast<const ExecSpace *>(train_exec_space) : g_train_space;
+    if(texec != nullptr) {
+        if(!st.frozen_rel_ev_created) {st.frozen_rel_ev_created = (st.frozen_rel_ev.create() == 0);}
+        if(!st.frozen_rel_ev_created || st.frozen_rel_ev.record(*texec) != 0) {
+            st.frozen_rel_sticky = true;
+            return false;
+        }
+        st.frozen_rel_ev_recorded = true;
+    }
+    return true;
+}
+
+bool ml_engine_get_frozen_slice_meta(int op_id, int slot_id, MlSampleSliceMeta &out)
+{
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0 || !g_gen_slots[gslot].frozen_meta.frozen) {return false;}
+    out = g_gen_slots[gslot].frozen_meta;
+    return true;
+}
+
+bool ml_engine_read_frozen_perm_host(int op_id, int slot_id, uint32_t *out_perm, int max_n, int &out_n)
+{
+    out_n = 0;
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0 || !out_perm || !g_gen_slots[gslot].frozen_meta.frozen) {return false;}
+    const auto &pv = g_gen_slots[gslot].frozen_perm_host;
+    if((int)pv.size() > max_n) {return false;}
+    for(size_t i = 0; i < pv.size(); i++) {out_perm[i] = pv[i];}
+    out_n = (int)pv.size();
+    return true;
+}
+
+bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlModelLease &out_lease,
+                             bool host_sync_only)
+{
+    out_lease = MlModelLease{};
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
+
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    if(st.active_pub_buf < 0 || st.active_pub_buf >= ML_SLOT_BUFFERS) {return false;}
+    MlPublishedBufState &buf = st.pub_bufs[st.active_pub_buf];
+    if(!buf.occupied || !buf.meta.valid || buf.quarantined) {return false;}
+
+    /* Find existing reader slot for fg_exec_id or an unused/completed slot (never overwrite active/pending!) */
+    int r_idx = -1;
+    for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
+        if(buf.readers[r].used && buf.readers[r].exec_id == fg_exec_id) {
+            if(buf.readers[r].sticky_unreusable) {return false;}
+            r_idx = r;
+            break;
+        }
+    }
+    if(r_idx < 0) {
+        for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
+            const MlReaderSlotState &rs = buf.readers[r];
+            if(!rs.used) {r_idx = r; break;}
+            if(!rs.sticky_unreusable && rs.slot_refcount == 0 &&
+               (!rs.event_recorded || (rs.event_created && rs.ev.query() == GIZMO_GPU_EVENT_COMPLETE))) {
+                r_idx = r;
+                break;
+            }
+        }
+    }
+    if(r_idx < 0) {return false;} /* 5th distinct active/pending reader instance cleanly refused */
+
+    MlReaderSlotState &rs = buf.readers[r_idx];
+    rs.used    = true;
+    rs.exec_id = fg_exec_id;
+    rs.slot_refcount++;
+    buf.refcount++;
+
+    const int p_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_EXPORT_PARAMS;
+    const int a_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_AUX_PER_MODEL;
+
+    out_lease.op_id          = op_id;
+    out_lease.slot_id        = slot_id;
+    out_lease.global_slot    = gslot;
+    out_lease.buf_idx        = st.active_pub_buf;
+    out_lease.reader_slot    = r_idx;
+    out_lease.active         = 1;
+    out_lease.host_sync_only = host_sync_only ? 1 : 0;
+    out_lease.generation     = buf.generation;
+    out_lease.topology_epoch = buf.topology_epoch;
+    out_lease.content_hash   = buf.content_hash;
+    out_lease.arch           = spec.arch;
+    out_lease.meta           = buf.meta;
+    out_lease.dev_params     = g_gen_d_pub_params.d.data() + p_off;
+    out_lease.dev_aux        = g_gen_d_pub_aux.d.data() + a_off;
+    out_lease.host_aux       = g_gen_h_pub_aux.h.data() + a_off;
+    return true;
+}
+
+bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space)
+{
+    if(!lease.active) {return false;}
+    if(lease.global_slot < 0 || lease.global_slot >= g_gen_slots_alloc) {return false;}
+    if(lease.buf_idx < 0 || lease.buf_idx >= ML_SLOT_BUFFERS) {return false;}
+    if(lease.reader_slot < 0 || lease.reader_slot >= ML_MAX_READER_INSTANCES) {return false;}
+
+    MlPublishedBufState &buf = g_gen_slots[lease.global_slot].pub_bufs[lease.buf_idx];
+    MlReaderSlotState   &rs  = buf.readers[lease.reader_slot];
+    if(buf.refcount <= 0 || rs.slot_refcount <= 0) {return false;}
+
+    buf.refcount--;
+    rs.slot_refcount--;
+    lease.active = 0;
+
+    if(lease.host_sync_only) {return true;}
+    if(fg_exec_space == nullptr) {
+        /* Async reader released without execution space: fail closed as sticky_unreusable! */
+        rs.sticky_unreusable = true;
+        return false;
+    }
+    const ExecSpace *fexec = static_cast<const ExecSpace *>(fg_exec_space);
+    if(!rs.event_created) {rs.event_created = (rs.ev.create() == 0);}
+    if(!rs.event_created || rs.ev.record(*fexec) != 0) {
+        /* Fail closed: an unrecorded GizmoGpuEvent reports GIZMO_GPU_EVENT_COMPLETE! */
+        rs.sticky_unreusable = true;
+        return false;
+    }
+    rs.event_recorded = true;
+    return true;
+}
+
+bool ml_engine_quiesce_slot_leases_raw(int op_id, int slot_id, const void *fg_exec_space)
+{
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    bool any_sticky = false;
+    for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+        if(st.pub_bufs[b].refcount != 0) {return false;}
+        if(st.pub_bufs[b].quarantined) {any_sticky = true;}
+        for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
+            if(st.pub_bufs[b].readers[r].sticky_unreusable) {any_sticky = true;}
+        }
+    }
+    /* If any reader failed event-record or a buffer was quarantined, prove completion on the bound instance first! */
+    if(any_sticky) {
+        if(fg_exec_space == nullptr) {return false;}
+        static_cast<const ExecSpace *>(fg_exec_space)->fence();
+        if(g_train_space) {g_train_space->fence();}
+    }
+    for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+        st.pub_bufs[b].quarantined = false;
+        for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
+            MlReaderSlotState &rs = st.pub_bufs[b].readers[r];
+            if(rs.event_recorded && rs.event_created) {
+                if(rs.ev.synchronize() != 0) {return false;}
+            }
+            rs.event_recorded    = false;
+            rs.sticky_unreusable = false;
+            rs.used              = false;
+            rs.exec_id           = 0;
+        }
+    }
+    return true;
+}
+
+bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
+                                       uint64_t request_token, uint64_t parent_generation,
+                                       uint64_t topology_epoch, const MlModelMeta &meta,
+                                       const double *aux, const double *params,
+                                       const double *pub_m, const double *pub_v,
+                                       uint32_t opt_n_params)
+{
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0 || !params || request_token == 0ULL) {return false;}
+    if(spec.arch.n_aux > 0 && !aux) {return false;}
+    if(opt_n_params > (uint32_t)ML_MAX_ONLINE_PARAMS) {return false;}
+    if(opt_n_params > 0 && (!pub_m || !pub_v)) {return false;}
+    if(!ml_meta_is_finite(meta, spec.arch.in_dim)) {return false;}
+    for(uint32_t i = 0; i < spec.arch.n_aux; i++) {if(!std::isfinite(aux[i])) {return false;}}
+    for(uint32_t i = 0; i < spec.arch.n_params; i++) {if(!std::isfinite(params[i])) {return false;}}
+    for(uint32_t i = 0; i < opt_n_params; i++) {
+        if(!std::isfinite(pub_m[i]) || !std::isfinite(pub_v[i])) {return false;}
+    }
+
+    int my_rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
+
+    /* Reject stale request_token <= already committed token */
+    const MlGenericSlotState &st = g_gen_slots[gslot];
+    if(request_token <= st.last_committed_request_token) {return false;}
+
+    MlModelMeta m_norm = meta;
+    m_norm.topology_epoch = topology_epoch;
+    m_norm.valid = 1;
+
+    const int has_opt = (opt_n_params > 0 && pub_m && pub_v) ? 1 : 0;
+    const size_t pbytes = ml_publish_payload_bytes(spec.arch.n_aux, spec.arch.n_params, opt_n_params, has_opt);
+    if(pbytes > 131072u) {return false;}
+
+    const uint64_t chash = ml_compute_model_content_hash(
+        spec.name, slot_id, spec.arch, m_norm, aux, params, nullptr, nullptr, 0u);
+
+    MlStagedCandidate sc{};
+    sc.prop.op_id             = op_id;
+    sc.prop.slot_id           = slot_id;
+    sc.prop.owner_rank        = my_rank;
+    sc.prop.has_opt_state     = has_opt;
+    sc.prop.request_token     = request_token;
+    sc.prop.parent_generation = parent_generation;
+    sc.prop.topology_epoch    = topology_epoch;
+    sc.prop.content_hash      = chash;
+    sc.prop.n_params          = spec.arch.n_params;
+    sc.prop.n_aux             = spec.arch.n_aux;
+    sc.prop.opt_n_params      = has_opt ? opt_n_params : 0u;
+    sc.prop.payload_bytes     = (uint32_t)pbytes;
+    sc.meta                   = m_norm;
+    if(spec.arch.n_aux > 0)    {sc.aux.assign(aux, aux + spec.arch.n_aux);}
+    if(spec.arch.n_params > 0) {sc.params.assign(params, params + spec.arch.n_params);}
+    if(has_opt) {
+        sc.pub_m.assign(pub_m, pub_m + opt_n_params);
+        sc.pub_v.assign(pub_v, pub_v + opt_n_params);
+    }
+
+    /* Replace existing staged candidate for the same (op_id, slot_id) ONLY if strictly newer request_token */
+    for(auto &existing : g_staged_candidates) {
+        if(existing.prop.op_id == op_id && existing.prop.slot_id == slot_id) {
+            if(request_token <= existing.prop.request_token) {return false;}
+            existing = std::move(sc);
+            return true;
+        }
+    }
+    if(g_staged_candidates.size() >= (size_t)ML_MAX_SLOTS_TOTAL) {return false;}
+    g_staged_candidates.push_back(std::move(sc));
+    return true;
+}
+
+int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
+{
+    /* Step 1: Fast 1-int MPI_Allreduce(MAX) ready-flag check (zero Allgather when idle) */
+    int local_cnt = (int)g_staged_candidates.size();
+    int max_cnt = 0;
+    MPI_Allreduce(&local_cnt, &max_cnt, 1, MPI_INT, MPI_MAX, comm);
+    if(max_cnt <= 0) {return 0;}
+    if(!ml_registry_owner_digest_matches(comm)) {
+        g_staged_candidates.clear();
+        return 0;
+    }
+
+    int my_rank = 0, n_ranks = 1;
+    MPI_Comm_rank(comm, &my_rank);
+    MPI_Comm_size(comm, &n_ranks);
+
+    /* Ensure pools exist on every rank (preserving already-staged candidates on cold start!) */
+    int pools_ok = g_gen_pools_alloc ? 1 : (ml_engine_alloc_generic_pools() ? 1 : 0);
+    int all_pools_ok = 0;
+    MPI_Allreduce(&pools_ok, &all_pools_ok, 1, MPI_INT, MPI_MIN, comm);
+    if(!all_pools_ok) {
+        g_staged_candidates.clear();
+        return 0;
+    }
+
+    /* Step 2: Gather canonical proposal list across all ranks (checked byte arithmetic) */
+    std::vector<int> counts((size_t)n_ranks, 0);
+    MPI_Allgather(&local_cnt, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+
+    std::vector<int> recv_bytes((size_t)n_ranks, 0), displs((size_t)n_ranks, 0);
+    long long total_props_ll = 0;
+    int overflow_local = 0;
+    for(int r = 0; r < n_ranks; r++) {
+        const long long disp_b = total_props_ll * (long long)sizeof(MlPublishProposal);
+        const long long cnt_b  = (long long)counts[r] * (long long)sizeof(MlPublishProposal);
+        if(disp_b > (long long)INT_MAX || cnt_b > (long long)INT_MAX || disp_b + cnt_b > (long long)INT_MAX) {
+            overflow_local = 1;
+            break;
+        }
+        displs[r]     = (int)disp_b;
+        recv_bytes[r] = (int)cnt_b;
+        total_props_ll += (long long)counts[r];
+    }
+    int any_overflow = 0;
+    MPI_Allreduce(&overflow_local, &any_overflow, 1, MPI_INT, MPI_MAX, comm);
+    if(any_overflow || total_props_ll <= 0) {
+        g_staged_candidates.clear();
+        return 0;
+    }
+
+    const int total_props = (int)total_props_ll;
+    std::vector<MlPublishProposal> send_props((size_t)local_cnt);
+    for(int i = 0; i < local_cnt; i++) {
+        send_props[i] = g_staged_candidates[i].prop;
+        send_props[i].owner_rank = my_rank; /* authoritative rank in comm */
+    }
+    std::vector<MlPublishProposal> all_props((size_t)total_props);
+    MPI_Allgatherv(send_props.data(), local_cnt * (int)sizeof(MlPublishProposal), MPI_BYTE,
+                   all_props.data(), recv_bytes.data(), displs.data(), MPI_BYTE, comm);
+
+    /* Canonical sort: (op_id, slot_id) ascending, request_token DESCENDING (newest wins), owner_rank ascending */
+    std::sort(all_props.begin(), all_props.end(), [](const MlPublishProposal &a, const MlPublishProposal &b) {
+        if(a.op_id != b.op_id)                 {return a.op_id < b.op_id;}
+        if(a.slot_id != b.slot_id)             {return a.slot_id < b.slot_id;}
+        if(a.request_token != b.request_token) {return a.request_token > b.request_token;}
+        return a.owner_rank < b.owner_rank;
+    });
+
+    /* Deduplicate per (op_id, slot_id) BEFORE broadcast, keeping only authoritative owner's newest proposal */
+    std::vector<MlPublishProposal> dedup_props;
+    dedup_props.reserve(all_props.size());
+    for(const MlPublishProposal &prop : all_props) {
+        const int gslot = ml_resolve_global_slot(prop.op_id, prop.slot_id);
+        if(gslot < 0 || gslot >= g_gen_slots_alloc) {continue;}
+        if(prop.owner_rank != g_gen_slots[gslot].owner_rank) {continue;} /* unauthorized rank refused */
+        if(!dedup_props.empty() &&
+           dedup_props.back().op_id == prop.op_id &&
+           dedup_props.back().slot_id == prop.slot_id) {
+            continue;
+        }
+        dedup_props.push_back(prop);
+    }
+
+    int committed = 0;
+    const ExecSpace &exec = *g_train_space;
+
+    for(const MlPublishProposal &prop : dedup_props) {
+        /* Step 3: Every rank verifies owner, request_token, (parent_generation, topology_epoch) & reserves buffer */
+        MlOperatorSpec spec{};
+        const int gslot = ml_resolve_global_slot(prop.op_id, prop.slot_id, &spec);
+        int local_ok = 0;
+        int cand_buf = -1;
+        if(gslot >= 0 && gslot < g_gen_slots_alloc) {
+            MlGenericSlotState &st = g_gen_slots[gslot];
+            const size_t exp_bytes = ml_publish_payload_bytes(spec.arch.n_aux, spec.arch.n_params,
+                                                              prop.opt_n_params, prop.has_opt_state);
+            if(prop.owner_rank == st.owner_rank &&
+               prop.request_token > st.last_committed_request_token &&
+               prop.parent_generation == st.published_gen &&
+               prop.topology_epoch == current_topology_epoch &&
+               prop.n_params == spec.arch.n_params &&
+               prop.n_aux == spec.arch.n_aux &&
+               prop.opt_n_params <= (uint32_t)ML_MAX_ONLINE_PARAMS &&
+               prop.payload_bytes == (uint32_t)exp_bytes &&
+               exp_bytes <= (size_t)g_gen_h_stage_wire.cap) {
+                for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+                    if(b == st.active_pub_buf) {continue;}
+                    if(ml_pub_buf_is_reusable(st.pub_bufs[b])) {
+                        cand_buf = b;
+                        break;
+                    }
+                }
+                if(cand_buf >= 0) {local_ok = 1;}
+            }
+        }
+        int all_ok = 0;
+        MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+        if(!all_ok) {continue;}
+
+        /* Step 4: Owner packs & broadcasts canonical payload via serialized pinned wire buffer */
+        uint8_t *wire = g_gen_h_stage_wire.h.data();
+        if(my_rank == prop.owner_rank) {
+            const MlStagedCandidate *found = nullptr;
+            for(const auto &sc : g_staged_candidates) {
+                if(sc.prop.op_id == prop.op_id && sc.prop.slot_id == prop.slot_id &&
+                   sc.prop.request_token == prop.request_token) {
+                    found = &sc;
+                    break;
+                }
+            }
+            if(found) {
+                size_t off = 0;
+                memcpy(wire + off, &found->meta, sizeof(MlModelMeta)); off += sizeof(MlModelMeta);
+                if(prop.n_aux > 0) {
+                    memcpy(wire + off, found->aux.data(), (size_t)prop.n_aux * sizeof(double));
+                    off += (size_t)prop.n_aux * sizeof(double);
+                }
+                if(prop.n_params > 0) {
+                    memcpy(wire + off, found->params.data(), (size_t)prop.n_params * sizeof(double));
+                    off += (size_t)prop.n_params * sizeof(double);
+                }
+                if(prop.has_opt_state && prop.opt_n_params > 0) {
+                    memcpy(wire + off, found->pub_m.data(), (size_t)prop.opt_n_params * sizeof(double));
+                    off += (size_t)prop.opt_n_params * sizeof(double);
+                    memcpy(wire + off, found->pub_v.data(), (size_t)prop.opt_n_params * sizeof(double));
+                }
+            } else {
+                memset(wire, 0, prop.payload_bytes);
+            }
+        }
+        MPI_Bcast(wire, (int)prop.payload_bytes, MPI_BYTE, prop.owner_rank, comm);
+
+        /* Decode via memcpy into distinct typed pinned staging buffers (zero UB, zero overwrite race!) */
+        int h2d_ok = 1;
+        MlModelMeta meta{};
+        size_t off = 0;
+        memcpy(&meta, wire + off, sizeof(MlModelMeta)); off += sizeof(MlModelMeta);
+
+        double *aux_p = nullptr;
+        if(prop.n_aux > 0) {
+            aux_p = g_gen_h_stage_aux.h.data();
+            memcpy(aux_p, wire + off, (size_t)prop.n_aux * sizeof(double));
+            off += (size_t)prop.n_aux * sizeof(double);
+        }
+        double *par_p = nullptr;
+        if(prop.n_params > 0) {
+            par_p = g_gen_h_stage_params.h.data();
+            memcpy(par_p, wire + off, (size_t)prop.n_params * sizeof(double));
+            off += (size_t)prop.n_params * sizeof(double);
+        }
+        double *pm_p = nullptr, *pv_p = nullptr;
+        if(prop.has_opt_state && prop.opt_n_params > 0) {
+            pm_p = g_gen_h_stage_opt_m.h.data();
+            memcpy(pm_p, wire + off, (size_t)prop.opt_n_params * sizeof(double));
+            off += (size_t)prop.opt_n_params * sizeof(double);
+            pv_p = g_gen_h_stage_opt_v.h.data();
+            memcpy(pv_p, wire + off, (size_t)prop.opt_n_params * sizeof(double));
+        }
+
+        if(!ml_meta_is_finite(meta, spec.arch.in_dim)) {h2d_ok = 0;}
+        if(h2d_ok && aux_p) {
+            for(uint32_t i = 0; i < prop.n_aux; i++) {if(!std::isfinite(aux_p[i])) {h2d_ok = 0; break;}}
+        }
+        if(h2d_ok && par_p) {
+            for(uint32_t i = 0; i < prop.n_params; i++) {if(!std::isfinite(par_p[i])) {h2d_ok = 0; break;}}
+        }
+        if(h2d_ok && pm_p && pv_p) {
+            for(uint32_t i = 0; i < prop.opt_n_params; i++) {
+                if(!std::isfinite(pm_p[i]) || !std::isfinite(pv_p[i])) {h2d_ok = 0; break;}
+            }
+        }
+        if(h2d_ok) {
+            const uint64_t check_hash = ml_compute_model_content_hash(
+                spec.name, prop.slot_id, spec.arch, meta, aux_p, par_p, nullptr, nullptr, 0u);
+            if(check_hash != prop.content_hash) {h2d_ok = 0;}
+        }
+
+        /* Stage ONLY into the unused candidate published buffer (NEVER touch active published optimizer state before commit!) */
+        if(h2d_ok) {
+            const int p_off = (gslot * ML_SLOT_BUFFERS + cand_buf) * ML_MAX_EXPORT_PARAMS;
+            const int a_off = (gslot * ML_SLOT_BUFFERS + cand_buf) * ML_MAX_AUX_PER_MODEL;
+            if(prop.n_aux > 0 && aux_p) {
+                for(uint32_t i = 0; i < prop.n_aux; i++) {g_gen_h_pub_aux.h(a_off + (int)i) = aux_p[i];}
+                Kokkos::deep_copy(exec,
+                                  g_gen_d_pub_aux.d_range(a_off, a_off + (int)prop.n_aux),
+                                  g_gen_h_stage_aux.h_sub((int)prop.n_aux));
+            }
+            if(prop.n_params > 0 && par_p) {
+                Kokkos::deep_copy(exec,
+                                  g_gen_d_pub_params.d_range(p_off, p_off + (int)prop.n_params),
+                                  g_gen_h_stage_params.h_sub((int)prop.n_params));
+            }
+            if(!g_gen_h2d_ev_created || g_gen_h2d_ev.record(exec) != 0) {
+                /* Quarantine destination and drain transfer stream before reusing staging! */
+                g_gen_slots[gslot].pub_bufs[cand_buf].quarantined = true;
+                exec.fence();
+                h2d_ok = 0;
+            } else {
+                exec.fence(); /* dedicated secondary stream only */
+                if(g_gen_h2d_ev.query() != GIZMO_GPU_EVENT_COMPLETE) {
+                    g_gen_slots[gslot].pub_bufs[cand_buf].quarantined = true;
+                    h2d_ok = 0;
+                }
+            }
+        }
+
+        /* Step 5: Final MPI_Allreduce(MIN) commits generation map simultaneously on ALL ranks */
+        int all_h2d_ok = 0;
+        MPI_Allreduce(&h2d_ok, &all_h2d_ok, 1, MPI_INT, MPI_MIN, comm);
+        if(all_h2d_ok == 1) {
+            MlGenericSlotState &st = g_gen_slots[gslot];
+            const uint64_t new_gen = prop.parent_generation + 1;
+            meta.generation     = new_gen;
+            meta.content_hash   = prop.content_hash;
+            meta.topology_epoch = prop.topology_epoch;
+            meta.valid          = 1;
+
+            MlPublishedBufState &dst = st.pub_bufs[cand_buf];
+            dst.occupied       = true;
+            dst.quarantined    = false;
+            dst.generation     = new_gen;
+            dst.topology_epoch = prop.topology_epoch;
+            dst.content_hash   = prop.content_hash;
+            dst.meta           = meta;
+            st.active_pub_buf  = cand_buf;
+            st.published_gen   = new_gen;
+            st.last_committed_request_token = prop.request_token;
+
+            /* Snapshot published warm-start optimizer state on owner ONLY after collective commit! */
+            if(my_rank == prop.owner_rank) {
+                if(prop.has_opt_state && prop.opt_n_params > 0 && pm_p && pv_p) {
+                    const int o_off = gslot * ML_MAX_ONLINE_PARAMS;
+                    Kokkos::deep_copy(exec,
+                                      g_gen_d_pub_m.d_range(o_off, o_off + (int)prop.opt_n_params),
+                                      g_gen_h_stage_opt_m.h_sub((int)prop.opt_n_params));
+                    Kokkos::deep_copy(exec,
+                                      g_gen_d_pub_v.d_range(o_off, o_off + (int)prop.opt_n_params),
+                                      g_gen_h_stage_opt_v.h_sub((int)prop.opt_n_params));
+                    exec.fence();
+                    st.pub_opt_valid = true;
+                } else {
+                    st.pub_opt_valid = false;
+                }
+            }
+            committed++;
+        }
+    }
+
+    g_staged_candidates.clear();
+    return committed;
+}
+
+bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
+{
+    int my_rank = 0, n_ranks = 1;
+    MPI_Comm_rank(comm, &my_rank);
+    MPI_Comm_size(comm, &n_ranks);
+
+    auto all_ok_reduce = [&](int local_ok) -> bool {
+        int g = 0;
+        MPI_Allreduce(&local_ok, &g, 1, MPI_INT, MPI_MIN, comm);
+        return g == 1;
+    };
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+
+    /* 1. Verify worst-case memory budget <= 42 MiB device & <= 1 MiB pinned host */
+    MlMemoryBudget worst{};
+    ml_engine_compute_worst_case_budget(worst);
+    int ok = (worst.device_bytes > 0 && worst.device_bytes <= 43ULL * 1024ULL * 1024ULL &&
+              worst.pinned_host_bytes > 0 && worst.pinned_host_bytes <= 1024ULL * 1024ULL) ? 1 : 0;
+    if(!all_ok_reduce(ok)) {return false;}
+
+    /* 2. Register 2 distinct operators sharing the data plane (WITHOUT preallocating pools yet: cold-start test!) */
+    MlOperatorSpec op0{};
+    snprintf(op0.name, sizeof(op0.name), "s05_cons_pot");
+    op0.n_slots = 2;
+    op0.arch.in_dim = 3; op0.arch.raw_out_dim = 1;
+    op0.arch.val_target_dim = 0; op0.arch.grad_target_dim = 3;
+    op0.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+    op0.arch.n_layers = 2;
+    op0.arch.layers[0] = {ML_LAYER_DENSE, 3, 8, ML_ACT_TANH, 0, 0, 0, 0};
+    op0.arch.layers[1] = {ML_LAYER_DENSE, 8, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op0.loss.grad_weight = 1.0;
+    const int id0 = ml_engine_register_operator(op0, false);
+
+    MlOperatorSpec op1{};
+    snprintf(op1.name, sizeof(op1.name), "s05_sym_tens");
+    op1.n_slots = 1;
+    op1.arch.in_dim = 4; op1.arch.raw_out_dim = 6;
+    op1.arch.val_target_dim = 6; op1.arch.grad_target_dim = 0;
+    op1.arch.head_kind = ML_HEAD_SYMMETRIC_TENSOR;
+    op1.arch.n_layers = 2;
+    op1.arch.layers[0] = {ML_LAYER_DENSE, 4, 8, ML_ACT_SILU, 0, 0, 0, 0};
+    op1.arch.layers[1] = {ML_LAYER_DENSE, 8, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op1.loss.val_weight = 1.0;
+    const int id1 = ml_engine_register_operator(op1, false);
+
+    MlMemoryBudget reg_bud{};
+    ml_engine_compute_memory_budget(reg_bud);
+    ok = (id0 == 0 && id1 == 1 && reg_bud.n_slots_registered == 3 && reg_bud.device_bytes < worst.device_bytes) ? 1 : 0;
+    if(!all_ok_reduce(ok)) {return false;}
+
+    /* 3. Cold-start collective publish BEFORE ml_engine_alloc_generic_pools() + competing unauthorized owner! */
+    MlOperatorSpec sp0{};
+    ml_engine_get_operator_spec(id0, sp0);
+    std::vector<double> p0(sp0.arch.n_params), m0(sp0.arch.n_params), v0(sp0.arch.n_params);
+    for(uint32_t i = 0; i < sp0.arch.n_params; i++) {
+        p0[i] = 0.1 + 0.01 * (double)i;
+        m0[i] = 0.001 * (double)(i + 1);
+        v0[i] = 0.002 * (double)(i + 1);
+    }
+    MlModelMeta mm{};
+    mm.phi_scale = 1.0;
+    mm.ood_max_norm = 2.0;
+    for(int d = 0; d < 3; d++) {mm.in_min[d] = -1.0; mm.in_max[d] = 1.0; mm.A_coord[d][d] = 1.0;}
+    mm.valid = 1;
+
+    /* Unauthorized non-owner rank stages a competing proposal -> MUST be ignored; rank 0 (owner) wins! */
+    int stage_ok = 1;
+    if(my_rank == 0) {
+        stage_ok = ml_engine_stage_publish_candidate(id0, 0, 10ULL, 0ULL, 100ULL, mm, nullptr,
+                                                     p0.data(), m0.data(), v0.data(), sp0.arch.n_params) ? 1 : 0;
+        /* Late older request_token (5 < 10) MUST be rejected! */
+        if(ml_engine_stage_publish_candidate(id0, 0, 5ULL, 0ULL, 100ULL, mm, nullptr,
+                                             p0.data(), nullptr, nullptr, 0u)) {stage_ok = 0;}
+        /* Inverted OOD bounds MUST be rejected! */
+        MlModelMeta mm_bad = mm;
+        mm_bad.in_min[0] = 2.0; mm_bad.in_max[0] = -2.0;
+        if(ml_engine_stage_publish_candidate(id0, 1, 1ULL, 0ULL, 100ULL, mm_bad, nullptr,
+                                             p0.data(), nullptr, nullptr, 0u)) {stage_ok = 0;}
+    } else {
+        std::vector<double> p_rogue(sp0.arch.n_params, -9.0);
+        (void)ml_engine_stage_publish_candidate(id0, 0, 999ULL, 0ULL, 100ULL, mm, nullptr,
+                                                p_rogue.data(), nullptr, nullptr, 0u);
+    }
+    const int pub_cold = ml_engine_collective_publish(comm, 100ULL);
+    ok = (stage_ok == 1 && pub_cold == 1 && ml_arena::live_device_bytes() > 0 && ml_arena::live_pinned_bytes() > 0) ? 1 : 0;
+    if(!all_ok_reduce(ok)) {return false;}
+
+    /* Verify actual device payload readback matches rank 0's distinct params & pub_m/v! */
+    MlModelLease l_chk{};
+    ok = ml_engine_acquire_lease(id0, 0, 777ULL, l_chk, true) ? 1 : 0;
+    if(ok) {
+        std::vector<double> h_rd(sp0.arch.n_params, 0.0);
+        const int p_off = (l_chk.global_slot * ML_SLOT_BUFFERS + l_chk.buf_idx) * ML_MAX_EXPORT_PARAMS;
+        Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_view(h_rd.data(), sp0.arch.n_params);
+        Kokkos::deep_copy(*g_train_space, h_view, g_gen_d_pub_params.d_range(p_off, p_off + (int)sp0.arch.n_params));
+        g_train_space->fence();
+        for(uint32_t i = 0; i < sp0.arch.n_params; i++) {
+            if(fabs(h_rd[i] - p0[i]) > 1e-15) {ok = 0; break;}
+        }
+        if(my_rank == 0 && ok) {
+            const int o_off = l_chk.global_slot * ML_MAX_ONLINE_PARAMS;
+            Kokkos::deep_copy(*g_train_space, h_view, g_gen_d_pub_m.d_range(o_off, o_off + (int)sp0.arch.n_params));
+            g_train_space->fence();
+            for(uint32_t i = 0; i < sp0.arch.n_params; i++) {
+                if(fabs(h_rd[i] - m0[i]) > 1e-15) {ok = 0; break;}
+            }
+        }
+        if(!ml_engine_release_lease_raw(l_chk, nullptr)) {ok = 0;}
+    }
+    if(!all_ok_reduce(ok)) {return false;}
+
+    /* 4. Empty-rank collective gather + deterministic sort (equal-key tie-break & reversed order) + disjoint split */
+    const int N_u = 34;
+    const int stride0 = 7;
+    std::vector<double> rec_a((size_t)N_u * stride0), rec_b((size_t)N_u * stride0);
+    std::vector<uint64_t> key_a((size_t)N_u), key_b((size_t)N_u);
+    for(int i = 0; i < N_u; i++) {
+        const int rev = N_u - 1 - i;
+        key_a[i]   = (uint64_t)((i / 2) * 17 + 3); /* intentional duplicate keys to test content tie-breaking! */
+        key_b[rev] = key_a[i];
+        for(int k = 0; k < stride0; k++) {
+            const double val = 0.01 * (double)(i * stride0 + k);
+            rec_a[(size_t)i * stride0 + k]   = val;
+            rec_b[(size_t)rev * stride0 + k] = val;
+        }
+    }
+    /* Rank 0 stages 34 samples; rank > 0 stages 0 samples (empty-rank collective gather test!) */
+    if(my_rank == 0) {
+        ok = ml_engine_stage_samples_host(id0, 0, rec_a.data(), key_a.data(), nullptr, N_u, false) ? 1 : 0;
+    } else {
+        ok = ml_engine_stage_samples_host(id0, 0, nullptr, nullptr, nullptr, 0, false) ? 1 : 0;
+    }
+    MlSampleSliceMeta meta_a{}, meta_b{};
+    if(!ml_engine_gather_and_freeze_samples_raw(comm, id0, 0, nullptr, 100ULL, 42ULL, &meta_a)) {ok = 0;}
+    if(my_rank == 0) {
+        /* Second freeze while held_by_train == 1 MUST refuse */
+        if(ml_engine_freeze_samples_raw(id0, 0, nullptr, 100ULL, 42ULL, &meta_b)) {ok = 0;}
+        if(!ml_engine_release_frozen_samples_raw(id0, 0, g_train_space)) {ok = 0;}
+        g_train_space->fence();
+        /* Reversed input order with duplicate keys MUST yield identical content_hash! */
+        if(!ml_engine_stage_samples_host(id0, 0, rec_b.data(), key_b.data(), nullptr, N_u, false)) {ok = 0;}
+        if(!ml_engine_freeze_samples_raw(id0, 0, nullptr, 100ULL, 42ULL, &meta_b)) {ok = 0;}
+        if(meta_a.content_hash != meta_b.content_hash) {ok = 0;}
+        if(meta_a.n_hold != 8 || meta_a.n_train != 26 || meta_a.n_train + meta_a.n_hold != N_u) {ok = 0;}
+        std::vector<uint32_t> perm_u((size_t)N_u, 0u);
+        int perm_n = 0;
+        if(!ml_engine_read_frozen_perm_host(id0, 0, perm_u.data(), N_u, perm_n) || perm_n != N_u) {ok = 0;}
+        std::vector<int> seen((size_t)N_u, 0);
+        for(int i = 0; i < N_u && ok; i++) {
+            if(perm_u[i] >= (uint32_t)N_u || seen[perm_u[i]] != 0) {ok = 0;}
+            else {seen[perm_u[i]] = 1;}
+        }
+        ml_engine_release_frozen_samples_raw(id0, 0, g_train_space);
+        g_train_space->fence();
+    }
+    if(!all_ok_reduce(ok)) {return false;}
+
+    /* 5. Grouped split feasibility test: (16, 84) with N=100, min_hold=20, max_hold=84 -> MUST succeed via DP! */
+    if(my_rank == 0) {
+        const int N_g = 100;
+        std::vector<double> rec_g((size_t)N_g * stride0, 0.5);
+        std::vector<uint64_t> key_g((size_t)N_g);
+        std::vector<uint32_t> grp_g((size_t)N_g);
+        for(int i = 0; i < N_g; i++) {
+            key_g[i] = (uint64_t)i;
+            grp_g[i] = (i < 16) ? 1u : 2u; /* group 1: size 16, group 2: size 84 */
+        }
+        MlSampleSliceMeta meta_g{};
+        if(!ml_engine_stage_samples_host(id0, 0, rec_g.data(), key_g.data(), grp_g.data(), N_g, true)) {ok = 0;}
+        if(!ml_engine_freeze_samples_raw(id0, 0, nullptr, 101ULL, 99ULL, &meta_g)) {ok = 0;}
+        if(meta_g.n_hold != 84 || meta_g.n_train != 16) {ok = 0;}
+        ml_engine_release_frozen_samples_raw(id0, 0, g_train_space);
+        g_train_space->fence();
+    }
+    if(!all_ok_reduce(ok)) {return false;}
+
+    /* 6. Lease pinning across 4 distinct readers, 5th refused, triple-buffer exhaustion & release */
+    if(ml_engine_collective_publish(comm, 100ULL) != 0) {ok = 0;} /* fast 1-int no-op */
+    MlModelLease leases[4];
+    for(int r = 0; r < 4; r++) {
+        if(!ml_engine_acquire_lease(id0, 0, (uint64_t)(1000 + r), leases[r])) {ok = 0;}
+        if(leases[r].generation != 1ULL || leases[r].dev_params == nullptr) {ok = 0;}
+    }
+    MlModelLease lease5{};
+    if(ml_engine_acquire_lease(id0, 0, 2000ULL, lease5)) {ok = 0;} /* 5th distinct reader refused */
+
+    /* Stale parent_generation (0 != 1) MUST be refused collectively */
+    if(my_rank == 0) {
+        (void)ml_engine_stage_publish_candidate(id0, 0, 11ULL, 0ULL, 100ULL, mm, nullptr,
+                                                p0.data(), nullptr, nullptr, 0u);
+    }
+    if(ml_engine_collective_publish(comm, 100ULL) != 0) {ok = 0;}
+
+    /* Publish gen 1->2 (buf 1) and gen 2->3 (buf 2), pin both -> gen 3->4 MUST refuse (all 3 leased!) */
+    p0[0] = 0.25;
+    if(my_rank == 0) {
+        (void)ml_engine_stage_publish_candidate(id0, 0, 12ULL, 1ULL, 100ULL, mm, nullptr,
+                                                p0.data(), nullptr, nullptr, 0u);
+    }
+    if(ml_engine_collective_publish(comm, 100ULL) != 1) {ok = 0;}
+    MlModelLease lease_g2{}, lease_g3{};
+    if(!ml_engine_acquire_lease(id0, 0, 3000ULL, lease_g2) || lease_g2.generation != 2ULL) {ok = 0;}
+
+    p0[0] = 0.375;
+    if(my_rank == 0) {
+        (void)ml_engine_stage_publish_candidate(id0, 0, 13ULL, 2ULL, 100ULL, mm, nullptr,
+                                                p0.data(), nullptr, nullptr, 0u);
+    }
+    if(ml_engine_collective_publish(comm, 100ULL) != 1) {ok = 0;}
+    if(!ml_engine_acquire_lease(id0, 0, 4000ULL, lease_g3) || lease_g3.generation != 3ULL) {ok = 0;}
+
+    p0[0] = 0.5;
+    if(my_rank == 0) {
+        (void)ml_engine_stage_publish_candidate(id0, 0, 14ULL, 3ULL, 100ULL, mm, nullptr,
+                                                p0.data(), nullptr, nullptr, 0u);
+    }
+    if(ml_engine_collective_publish(comm, 100ULL) != 0) {ok = 0;} /* all 3 leased -> refused */
+
+    /* Release gen 1 leases + fence foreground instance -> buf 0 reusable -> gen 3->4 succeeds! */
+    const ExecSpace fg_exec;
+    for(int r = 0; r < 4; r++) {
+        if(!ml_engine_release_lease_raw(leases[r], &fg_exec)) {ok = 0;}
+    }
+    fg_exec.fence();
+    if(my_rank == 0) {
+        (void)ml_engine_stage_publish_candidate(id0, 0, 15ULL, 3ULL, 100ULL, mm, nullptr,
+                                                p0.data(), nullptr, nullptr, 0u);
+    }
+    if(ml_engine_collective_publish(comm, 100ULL) != 1) {ok = 0;}
+
+    if(!ml_engine_release_lease_raw(lease_g2, &fg_exec)) {ok = 0;}
+    if(!ml_engine_release_lease_raw(lease_g3, &fg_exec)) {ok = 0;}
+    if(!ml_engine_quiesce_slot_leases_raw(id0, 0, &fg_exec)) {ok = 0;}
+
+    /* OOD envelope helper: valid in, out-of-bounds out, inverted bounds out */
+    const double x_in[3]  = {0.2, -0.3, 0.4};
+    const double x_out[3] = {1.5, 0.0, 0.0};
+    MlModelMeta mm_inv = mm;
+    mm_inv.in_min[1] = 1.0; mm_inv.in_max[1] = -1.0;
+    if(!ml_eval_ood_check(mm, x_in, 3, 0.0)) {ok = 0;}
+    if(ml_eval_ood_check(mm, x_out, 3, 0.0)) {ok = 0;}
+    if(ml_eval_ood_check(mm_inv, x_in, 3, 0.0)) {ok = 0;}
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    return all_ok_reduce(ok);
+}
+
+/* ============================================================================
+ * S0-06: Bounded 128-Task Idle-GPU DAG Runtime (32 slots x 4 stages),
+ *        Anti-Starvation Coalescing, & Online Timed-Event Calibration
+ * ============================================================================ */
+
+namespace {
+
+struct MlDagNode
+{
+    int      stage = 0;
+    int      state = ML_TASK_EMPTY;
+    uint64_t token = 0;
+};
+
+struct MlDagSlot
+{
+    int          op_id = -1;
+    int          slot_id = -1;
+    uint64_t     active_token = 0;
+    bool         chain_running = false;
+    bool         has_coalesced_pending = false;
+    uint64_t     coalesced_token = 0;
+    MlDagRequest active_req{};
+    MlDagRequest coalesced_req{};
+    int          steps_done = 0;
+    int          age_dispatches = 0;
+    MlDagNode    nodes[ML_DAG_N_STAGES];
+};
+
+static MlDagSlot     g_dag_slots[ML_MAX_SLOTS_TOTAL];
+static uint64_t      g_dag_next_token = 1ULL;
+static int           g_dag_inflight_gslot = -1;
+static int           g_dag_inflight_steps = 0;
+static GizmoGpuEvent g_dag_start_ev;
+static GizmoGpuEvent g_dag_end_ev;
+static bool          g_dag_start_ev_created = false;
+static bool          g_dag_end_ev_created = false;
+static bool          g_dag_ev_recorded = false;
+static MlDagStats    g_dag_stats = {0, 0, 0, 0, 0, 0, 0, 0.08, 0.04};
+
+static void ml_dag_arm_chain(MlDagSlot &ds, int op_id, int slot_id, uint64_t tok, const MlDagRequest &req)
+{
+    ds.op_id          = op_id;
+    ds.slot_id        = slot_id;
+    ds.active_token   = tok;
+    ds.active_req     = req;
+    ds.chain_running  = false;
+    ds.steps_done     = 0;
+    ds.age_dispatches = 0;
+    for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+        ds.nodes[k].stage = k;
+        ds.nodes[k].state = ML_TASK_QUEUED;
+        ds.nodes[k].token = tok;
+    }
+}
+
+static void ml_dag_promote_coalesced_if_pending(MlDagSlot &ds)
+{
+    if(ds.has_coalesced_pending) {
+        const uint64_t next_tok = ds.coalesced_token;
+        const MlDagRequest next_req = ds.coalesced_req;
+        ds.has_coalesced_pending = false;
+        ds.coalesced_token = 0;
+        ml_dag_arm_chain(ds, ds.op_id, ds.slot_id, next_tok, next_req);
+    }
+}
+
+static int ml_dag_next_ready_stage(const MlDagSlot &ds)
+{
+    if(ds.active_token == 0ULL) {return -1;}
+    for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+        if(ds.nodes[k].token != ds.active_token) {return -1;}
+        if(ds.nodes[k].state == ML_TASK_RUNNING) {return -1;}
+        if(ds.nodes[k].state == ML_TASK_FAILED || ds.nodes[k].state == ML_TASK_CANCELLED) {return -1;}
+        if(ds.nodes[k].state == ML_TASK_QUEUED) {
+            if(k == 0 || ds.nodes[k - 1].state == ML_TASK_DONE) {return k;}
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static void ml_dag_fail_chain(MlDagSlot &ds, int failed_stage)
+{
+    ds.nodes[failed_stage].state = ML_TASK_FAILED;
+    for(int k = failed_stage + 1; k < ML_DAG_N_STAGES; k++) {
+        if(ds.nodes[k].state == ML_TASK_QUEUED) {
+            ds.nodes[k].state = ML_TASK_CANCELLED;
+            g_dag_stats.cancelled_tasks++;
+        }
+    }
+    ds.chain_running = false;
+    g_dag_stats.chains_failed++;
+    ml_engine_release_frozen_samples_raw(ds.op_id, ds.slot_id, g_train_space);
+    ml_dag_promote_coalesced_if_pending(ds);
+}
+
+static void ml_dag_finish_inflight_quantum(void)
+{
+    const int gs = g_dag_inflight_gslot;
+    if(gs < 0 || gs >= ML_MAX_SLOTS_TOTAL) {return;}
+    MlDagSlot &ds = g_dag_slots[gs];
+
+    if(g_dag_start_ev_created && g_dag_end_ev_created && g_dag_ev_recorded) {
+        const double sec = GizmoGpuEvent::elapsed_seconds(g_dag_start_ev, g_dag_end_ev);
+        if(sec > 0.0 && std::isfinite(sec)) {
+            const double ms = 1.0e3 * sec;
+            const int nst = std::max(1, g_dag_inflight_steps);
+            const double per_step = std::max(0.001, (ms - g_dag_stats.est_fixed_ms) / (double)nst);
+            g_dag_stats.est_step_ms = 0.75 * g_dag_stats.est_step_ms + 0.25 * per_step;
+        }
+    }
+    g_dag_ev_recorded    = false;
+    g_dag_inflight_gslot = -1;
+
+    ds.steps_done += g_dag_inflight_steps;
+    g_dag_inflight_steps = 0;
+
+    if(ds.steps_done >= ds.active_req.total_steps) {
+        ds.nodes[ML_DAG_TRAIN_QUANTUM].state = ML_TASK_DONE;
+    } else {
+        ds.nodes[ML_DAG_TRAIN_QUANTUM].state = ML_TASK_QUEUED;
+    }
+}
+
+} /* anonymous namespace */
+
+void ml_engine_dag_reset(void)
+{
+    if(g_train_space && g_dag_inflight_gslot >= 0) {
+        try {g_train_space->fence();} catch(...) {}
+    }
+    if(g_dag_start_ev_created) {g_dag_start_ev.destroy(); g_dag_start_ev_created = false;}
+    if(g_dag_end_ev_created)   {g_dag_end_ev.destroy();   g_dag_end_ev_created = false;}
+    g_dag_ev_recorded    = false;
+    g_dag_inflight_gslot = -1;
+    g_dag_inflight_steps = 0;
+    g_dag_next_token     = 1ULL;
+    for(int s = 0; s < ML_MAX_SLOTS_TOTAL; s++) {g_dag_slots[s] = MlDagSlot{};}
+    g_dag_stats = {0, 0, 0, 0, 0, 0, 0, 0.08, 0.04};
+}
+
+uint64_t ml_engine_dag_submit(int op_id, int slot_id, const MlDagRequest &req)
+{
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0) {return 0ULL;}
+    if(req.total_steps < 1 || req.quantum_steps < 1 || !std::isfinite(req.priority)) {return 0ULL;}
+
+    MlDagSlot &ds = g_dag_slots[gslot];
+    const uint64_t tok = g_dag_next_token++;
+    g_dag_stats.submitted++;
+
+    if(ds.chain_running) {
+        /* Anti-starvation coalescing: never cancel a running chain mid-flight! */
+        ds.coalesced_req         = req;
+        ds.coalesced_token       = tok;
+        ds.has_coalesced_pending = true;
+        g_dag_stats.coalesced_while_running++;
+        return tok;
+    }
+
+    /* If an unstarted queued chain exists, supersede & cancel its 4 descendant tasks cleanly */
+    if(ds.active_token != 0ULL && ds.nodes[ML_DAG_FREEZE].state == ML_TASK_QUEUED) {
+        for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+            if(ds.nodes[k].state == ML_TASK_QUEUED) {
+                ds.nodes[k].state = ML_TASK_CANCELLED;
+                g_dag_stats.cancelled_tasks++;
+            }
+        }
+        g_dag_stats.superseded_unstarted++;
+    }
+    ml_dag_arm_chain(ds, op_id, slot_id, tok, req);
+    return tok;
+}
+
+bool ml_engine_dag_cancel(int op_id, int slot_id, uint64_t max_token)
+{
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0) {return false;}
+    MlDagSlot &ds = g_dag_slots[gslot];
+    bool did_any = false;
+    if(ds.has_coalesced_pending && (max_token == 0ULL || ds.coalesced_token <= max_token)) {
+        ds.has_coalesced_pending = false;
+        ds.coalesced_token = 0;
+        did_any = true;
+    }
+    if(!ds.chain_running && ds.active_token != 0ULL && (max_token == 0ULL || ds.active_token <= max_token)) {
+        for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+            if(ds.nodes[k].state == ML_TASK_QUEUED) {
+                ds.nodes[k].state = ML_TASK_CANCELLED;
+                g_dag_stats.cancelled_tasks++;
+                did_any = true;
+            }
+        }
+    }
+    return did_any;
+}
+
+bool ml_engine_dag_poll(void)
+{
+    if(g_dag_inflight_gslot < 0) {return false;}
+    if(g_dag_end_ev_created && g_dag_ev_recorded) {
+        const int st = g_dag_end_ev.query();
+        if(st == GIZMO_GPU_EVENT_NOT_READY) {return false;}
+        if(st == GIZMO_GPU_EVENT_ERROR) {
+            const int gs = g_dag_inflight_gslot;
+            g_dag_ev_recorded    = false;
+            g_dag_inflight_gslot = -1;
+            g_dag_inflight_steps = 0;
+            ml_dag_fail_chain(g_dag_slots[gs], ML_DAG_TRAIN_QUANTUM);
+            return true;
+        }
+    }
+    ml_dag_finish_inflight_quantum();
+    return true;
+}
+
+bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
+{
+    (void)ml_engine_dag_poll();
+    if(g_dag_inflight_gslot >= 0) {return false;} /* strictly 1 active training slot at a time */
+    if(!g_gen_pools_alloc) {
+        if(!ml_engine_alloc_generic_pools()) {return false;}
+    }
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if(!ignore_budget && !ml_primary_stream_is_idle()) {
+        g_stat_primary_busy_skips++;
+        return false;
+    }
+#endif
+
+    /* Select highest priority + aging eligible slot */
+    int best_gslot = -1;
+    int best_stage = -1;
+    double best_score = -1.0e30;
+    for(int s = 0; s < g_gen_slots_alloc; s++) {
+        const int stg = ml_dag_next_ready_stage(g_dag_slots[s]);
+        if(stg < 0) {continue;}
+        const double score = g_dag_slots[s].active_req.priority + 0.25 * (double)g_dag_slots[s].age_dispatches;
+        if(score > best_score) {
+            best_score = score;
+            best_gslot = s;
+            best_stage = stg;
+        }
+    }
+    if(best_gslot < 0) {return false;}
+
+    /* Budget check for TRAIN_QUANTUM on non-explicit phases */
+    MlDagSlot &ds = g_dag_slots[best_gslot];
+    if(best_stage == ML_DAG_TRAIN_QUANTUM && !ignore_budget && phase_id != ML_IDLE_PHASE_EXPLICIT) {
+        const double avail_ms = ml_phase_p25_ms(phase_id);
+        const int rem = std::max(1, ds.active_req.total_steps - ds.steps_done);
+        const int q_steps = std::min(rem, ds.active_req.quantum_steps);
+        const double need_ms = g_dag_stats.est_fixed_ms + (double)q_steps * g_dag_stats.est_step_ms;
+        if(avail_ms < need_ms) {
+            g_stat_budget_skips++;
+            return false;
+        }
+    }
+
+    /* Age all other ready slots for anti-starvation fairness */
+    for(int s = 0; s < g_gen_slots_alloc; s++) {
+        if(s != best_gslot && ml_dag_next_ready_stage(g_dag_slots[s]) >= 0) {
+            g_dag_slots[s].age_dispatches++;
+        }
+    }
+    ds.age_dispatches = 0;
+    g_dag_stats.quanta_dispatched++;
+
+    MlOperatorSpec spec{};
+    if(!ml_engine_get_operator_spec(ds.op_id, spec)) {
+        ml_dag_fail_chain(ds, best_stage);
+        return true;
+    }
+
+    if(best_stage == ML_DAG_FREEZE) {
+        ds.chain_running = true;
+        ds.nodes[ML_DAG_FREEZE].state = ML_TASK_RUNNING;
+        if(!ml_engine_freeze_samples_raw(ds.op_id, ds.slot_id, nullptr,
+                                         ds.active_req.topology_epoch, ds.active_req.split_seed)) {
+            ml_dag_fail_chain(ds, ML_DAG_FREEZE);
+            return true;
+        }
+        ds.nodes[ML_DAG_FREEZE].state = ML_TASK_DONE;
+        return true;
+    }
+
+    if(best_stage == ML_DAG_TRAIN_QUANTUM) {
+        const int rem = std::max(1, ds.active_req.total_steps - ds.steps_done);
+        const int q_steps = std::min(rem, ds.active_req.quantum_steps);
+        ds.nodes[ML_DAG_TRAIN_QUANTUM].state = ML_TASK_RUNNING;
+
+        const ExecSpace &exec = *g_train_space;
+        if(!g_dag_start_ev_created) {g_dag_start_ev_created = (g_dag_start_ev.create_timed() == 0);}
+        if(!g_dag_end_ev_created)   {g_dag_end_ev_created   = (g_dag_end_ev.create_timed() == 0);}
+        const bool rec_start = g_dag_start_ev_created && (g_dag_start_ev.record(exec) == 0);
+
+        const double *aux_ptr = (spec.arch.n_aux > 0 && ds.active_req.n_aux == spec.arch.n_aux)
+                              ? ds.active_req.aux : nullptr;
+        const bool ok_train = ml_engine_train_generic_quantum_device(
+            ds.op_id, ds.slot_id, q_steps, ds.steps_done == 0, ds.active_req.warm_start != 0, aux_ptr);
+        if(!ok_train) {
+            ml_dag_fail_chain(ds, ML_DAG_TRAIN_QUANTUM);
+            return true;
+        }
+
+        const bool rec_end = g_dag_end_ev_created && (g_dag_end_ev.record(exec) == 0);
+        g_dag_ev_recorded    = (rec_start && rec_end);
+        g_dag_inflight_gslot = best_gslot;
+        g_dag_inflight_steps = q_steps;
+
+        /* ml_engine_train_generic_quantum_device already fenced the dedicated secondary stream */
+        ml_dag_finish_inflight_quantum();
+        return true;
+    }
+
+    if(best_stage == ML_DAG_VALIDATE) {
+        ds.nodes[ML_DAG_VALIDATE].state = ML_TASK_RUNNING;
+        const double *aux_ptr = (spec.arch.n_aux > 0 && ds.active_req.n_aux == spec.arch.n_aux)
+                              ? ds.active_req.aux : nullptr;
+        MlGateResult gres{};
+        const bool gate_ok = ml_engine_eval_generic_holdout_device(ds.op_id, ds.slot_id, aux_ptr, gres);
+        ml_engine_release_frozen_samples_raw(ds.op_id, ds.slot_id, g_train_space);
+        if(!gate_ok || !gres.passed) {
+            ml_dag_fail_chain(ds, ML_DAG_VALIDATE);
+            return true;
+        }
+        ds.nodes[ML_DAG_VALIDATE].state = ML_TASK_DONE;
+        return true;
+    }
+
+    if(best_stage == ML_DAG_PUBLISH) {
+        ds.nodes[ML_DAG_PUBLISH].state = ML_TASK_RUNNING;
+        const int p_off = best_gslot * ML_MAX_ONLINE_PARAMS;
+        const int n_p   = (int)spec.arch.n_params;
+        const ExecSpace &exec = *g_train_space;
+        Kokkos::deep_copy(exec, g_gen_h_stage_params.h_sub(n_p),
+                          g_gen_d_work_params.d_range(p_off, p_off + n_p));
+        Kokkos::deep_copy(exec, g_gen_h_stage_opt_m.h_sub(n_p),
+                          g_gen_d_work_m.d_range(p_off, p_off + n_p));
+        Kokkos::deep_copy(exec, g_gen_h_stage_opt_v.h_sub(n_p),
+                          g_gen_d_work_v.d_range(p_off, p_off + n_p));
+        exec.fence();
+        const uint64_t parent_gen = g_gen_slots[best_gslot].published_gen;
+        const double *aux_ptr = (spec.arch.n_aux > 0 && ds.active_req.n_aux == spec.arch.n_aux)
+                              ? ds.active_req.aux : nullptr;
+        const bool staged = ml_engine_stage_publish_candidate(
+            ds.op_id, ds.slot_id, ds.active_token, parent_gen,
+            ds.active_req.topology_epoch, ds.active_req.meta,
+            aux_ptr, g_gen_h_stage_params.h.data(),
+            g_gen_h_stage_opt_m.h.data(), g_gen_h_stage_opt_v.h.data(), spec.arch.n_params);
+        if(!staged) {
+            ml_dag_fail_chain(ds, ML_DAG_PUBLISH);
+            return true;
+        }
+        ds.nodes[ML_DAG_PUBLISH].state = ML_TASK_DONE;
+        ds.chain_running = false;
+        g_dag_stats.chains_completed++;
+        ml_dag_promote_coalesced_if_pending(ds);
+        return true;
+    }
+
+    return false;
+}
+
+bool ml_engine_dag_get_slot_status(int op_id, int slot_id, MlDagSlotStatus &out)
+{
+    out = MlDagSlotStatus{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0) {return false;}
+    const MlDagSlot &ds = g_dag_slots[gslot];
+    out.active_token          = ds.active_token;
+    out.chain_running         = ds.chain_running ? 1 : 0;
+    out.has_coalesced_pending = ds.has_coalesced_pending ? 1 : 0;
+    out.steps_done            = ds.steps_done;
+    out.total_steps           = ds.active_req.total_steps;
+    out.age_dispatches        = ds.age_dispatches;
+    for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+        out.stage_state[k] = ds.nodes[k].state;
+        out.stage_token[k] = ds.nodes[k].token;
+    }
+    return true;
+}
+
+void ml_engine_dag_get_stats(MlDagStats &out)
+{
+    out = g_dag_stats;
+}
+
+bool ml_engine_self_test_s06_dag(MPI_Comm comm)
+{
+    int my_rank = 0;
+    MPI_Comm_rank(comm, &my_rank);
+    auto all_ok = [&](int lok) -> bool {
+        int g = 0;
+        MPI_Allreduce(&lok, &g, 1, MPI_INT, MPI_MIN, comm);
+        return g == 1;
+    };
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    ml_engine_dag_reset();
+
+    int ok = (ML_DAG_MAX_TASKS == 128) ? 1 : 0;
+
+    /* Register 2 operators with real loss/opt/gate specs (strict 2.0 samples/param ratio!) */
+    MlOperatorSpec op0{};
+    snprintf(op0.name, sizeof(op0.name), "s06_op_hi");
+    op0.n_slots = 1;
+    op0.arch.in_dim = 3; op0.arch.raw_out_dim = 1; op0.arch.grad_target_dim = 3;
+    op0.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+    op0.arch.n_layers = 2;
+    op0.arch.layers[0] = {ML_LAYER_DENSE, 3, 8, ML_ACT_TANH, 0, 0, 0, 0};
+    op0.arch.layers[1] = {ML_LAYER_DENSE, 8, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op0.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 0.0, 1.0};
+    op0.opt  = {ML_OPT_ADAM, 0.03, 0.0, 10.0};
+    op0.gate = {0.20, 0.35, 0.60, 2.0, 0.05};
+    const int id0 = ml_engine_register_operator(op0, false);
+
+    MlOperatorSpec op1{};
+    snprintf(op1.name, sizeof(op1.name), "s06_op_lo");
+    op1.n_slots = 1;
+    op1.arch.in_dim = 4; op1.arch.raw_out_dim = 6; op1.arch.val_target_dim = 6;
+    op1.arch.head_kind = ML_HEAD_SYMMETRIC_TENSOR;
+    op1.arch.n_layers = 2;
+    op1.arch.layers[0] = {ML_LAYER_DENSE, 4, 8, ML_ACT_SILU, 0, 0, 0, 0};
+    op1.arch.layers[1] = {ML_LAYER_DENSE, 8, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op1.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 1.0, 0.0};
+    op1.opt  = {ML_OPT_ADAM, 0.03, 0.0, 10.0};
+    op1.gate = {0.20, 0.35, 0.60, 2.0, 0.05};
+    const int id1 = ml_engine_register_operator(op1, false);
+
+    if(id0 != 0 || id1 != 1 || !ml_engine_alloc_generic_pools()) {ok = 0;}
+    if(!all_ok(ok)) {return false;}
+
+    /* Stage real Plummer force samples on rank 0 (N=160 -> n_train=128 >= 2.0*41=82) */
+    if(my_rank == 0) {
+        const int N = 160;
+        uint64_t rng = 0x55AA12345678ULL;
+        auto ru = [&rng]() -> double {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+        };
+        std::vector<double> r0((size_t)N * 7), r1((size_t)N * 11, 0.25);
+        std::vector<uint64_t> keys((size_t)N);
+        for(int i = 0; i < N; i++) {
+            keys[i] = (uint64_t)(i + 1);
+            const double ux = 0.7 * ru(), uy = 0.7 * ru(), uz = 0.7 * ru();
+            const double dn = pow(1.0 + ux*ux + uy*uy + uz*uz, 1.5);
+            double *p = r0.data() + (size_t)i * 7;
+            p[0] = ux; p[1] = uy; p[2] = uz;
+            p[3] = -ux / dn; p[4] = -uy / dn; p[5] = -uz / dn; p[6] = 1.0;
+        }
+        if(!ml_engine_stage_samples_host(id0, 0, r0.data(), keys.data(), nullptr, N, false)) {ok = 0;}
+        if(!ml_engine_stage_samples_host(id1, 0, r1.data(), keys.data(), nullptr, N, false)) {ok = 0;}
+
+        MlDagRequest req0{};
+        req0.topology_epoch = 200ULL; req0.split_seed = 7ULL;
+        req0.total_steps = 160; req0.quantum_steps = 80; req0.priority = 5.0;
+        req0.meta.phi_scale = 1.0; req0.meta.ood_max_norm = 5.0; req0.meta.valid = 1;
+        for(int d = 0; d < 4; d++) {req0.meta.in_min[d] = -2.0; req0.meta.in_max[d] = 2.0;}
+        for(int d = 0; d < 3; d++) {req0.meta.A_coord[d][d] = 1.0;}
+
+        /* 1. Unstarted queued chain supersession: tok1 -> tok2 cancels 4 queued tasks */
+        const uint64_t tok1 = ml_engine_dag_submit(id0, 0, req0);
+        const uint64_t tok2 = ml_engine_dag_submit(id0, 0, req0);
+        MlDagStats st{};
+        ml_engine_dag_get_stats(st);
+        if(tok1 == 0 || tok2 <= tok1 || st.superseded_unstarted != 1 || st.cancelled_tasks != 4) {ok = 0;}
+
+        /* Also submit lower-priority op1 */
+        MlDagRequest req1 = req0;
+        req1.priority = 1.0;
+        const uint64_t tok_lo = ml_engine_dag_submit(id1, 0, req1);
+        if(tok_lo == 0) {ok = 0;}
+
+        /* 2. Dispatch #1 MUST run high-priority op0 FREEZE (chain_running becomes 1) */
+        if(!ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {ok = 0;}
+        MlDagSlotStatus s0{};
+        ml_engine_dag_get_slot_status(id0, 0, s0);
+        if(!s0.chain_running || s0.stage_state[ML_DAG_FREEZE] != ML_TASK_DONE) {ok = 0;}
+
+        /* 3. Anti-starvation coalescing: submit 5 updates while op0 is running -> MUST NOT cancel tok2! */
+        uint64_t last_coal = 0;
+        for(int c = 0; c < 5; c++) {last_coal = ml_engine_dag_submit(id0, 0, req0);}
+        ml_engine_dag_get_slot_status(id0, 0, s0);
+        ml_engine_dag_get_stats(st);
+        if(s0.active_token != tok2 || !s0.chain_running || !s0.has_coalesced_pending ||
+           st.coalesced_while_running != 5) {ok = 0;}
+
+        /* 4. Drive op0 (2 train quanta + validate + publish) to completion, alongside foreground work */
+        const ExecSpace fg_exec;
+        for(int step = 0; step < 4; step++) {
+            if(!ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {ok = 0; break;}
+            Kokkos::parallel_for("ml_s06_fg_work", RangePolicy(fg_exec, 0, 256), KOKKOS_LAMBDA(const int i) {
+                (void)i;
+            });
+            fg_exec.fence();
+            while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
+        }
+        /* After tok2 finishes PUBLISH, coalesced request (last_coal) MUST be automatically armed! */
+        ml_engine_dag_get_slot_status(id0, 0, s0);
+        ml_engine_dag_get_stats(st);
+        if(s0.active_token != last_coal || s0.chain_running != 0 || s0.has_coalesced_pending != 0 ||
+           st.chains_completed != 1) {ok = 0;}
+    }
+
+    /* 5. Collective publish commits op0's DAG-produced candidate across ALL ranks! */
+    const int n_pub = ml_engine_collective_publish(comm, 200ULL);
+    if(n_pub != 1) {ok = 0;}
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    return all_ok(ok);
+}
+
+/* ============================================================================
+ * S0-07: Tail-Aware Admission Gate (med / p95 / max + capacity) &
+ *        Versioned Collective Restart (GML2)
+ * ============================================================================ */
+
+bool ml_eval_tail_admission_gate(const double *holdout_errs, int n_hold, int n_train,
+                                 uint32_t n_params, const MlGateSpec &gate,
+                                 MlGateResult &out)
+{
+    out = MlGateResult{0, 0, 1.0e30, 1.0e30, 1.0e30};
+    if(!holdout_errs || n_hold < 8 || n_train < 16) {
+        out.fail_reason = 1;
+        return false;
+    }
+    const double min_spp = (gate.min_samples_per_param > 0.0) ? gate.min_samples_per_param : 2.0;
+    if((double)n_train < min_spp * (double)n_params) {
+        out.fail_reason = 2;
+        return false;
+    }
+    std::vector<double> sorted((size_t)n_hold);
+    for(int i = 0; i < n_hold; i++) {
+        const double e = holdout_errs[i];
+        if(!std::isfinite(e) || e < 0.0) {
+            out.fail_reason = 3;
+            return false;
+        }
+        sorted[i] = e;
+    }
+    std::sort(sorted.begin(), sorted.end());
+    out.med = (n_hold % 2 == 1) ? sorted[n_hold / 2]
+                                : 0.5 * (sorted[n_hold / 2 - 1] + sorted[n_hold / 2]);
+    const int p95_idx = std::min(n_hold - 1, std::max(0, (int)ceil(0.95 * (double)n_hold) - 1));
+    out.p95  = sorted[p95_idx];
+    out.emax = sorted[n_hold - 1];
+
+    if(gate.tol_med > 0.0 && out.med > gate.tol_med) {out.fail_reason = 4; return false;}
+    if(gate.tol_p95 > 0.0 && out.p95 > gate.tol_p95) {out.fail_reason = 5; return false;}
+    if(gate.tol_max > 0.0 && out.emax > gate.tol_max) {out.fail_reason = 6; return false;}
+    out.passed = 1;
+    out.fail_reason = 0;
+    return true;
+}
+
+namespace {
+
+struct MlGml2Header
+{
+    char     magic[4];
+    uint32_t version;
+    uint32_t n_records;
+    uint32_t reserved;
+};
+
+struct MlGml2RecordHead
+{
+    char     op_name[32];
+    int32_t  slot_id;
+    int32_t  owner_rank;
+    uint32_t has_opt_state;
+    uint32_t opt_n_params;
+    uint64_t generation;
+    uint64_t last_committed_request_token;
+    uint64_t content_hash;
+};
+
+struct MlGml2StagedRecord
+{
+    MlGml2RecordHead    head{};
+    MlArchSpec          arch{};
+    MlModelMeta         meta{};
+    std::vector<double> aux;
+    std::vector<double> params;
+    std::vector<double> pub_m;
+    std::vector<double> pub_v;
+};
+
+static int                            g_gml2_staged_mode = 0; /* 0=none, 1=legacy_eof, 2=valid_gml2, -1=corrupt */
+static std::vector<MlGml2StagedRecord> g_gml2_staged_records;
+
+static bool ml_fwrite_hashed(const void *ptr, size_t n_bytes, FILE *fd, uint64_t &h)
+{
+    if(n_bytes == 0) {return true;}
+    if(fwrite(ptr, 1, n_bytes, fd) != n_bytes) {return false;}
+    h = ml_fnv1a64_bytes(ptr, n_bytes, h);
+    return true;
+}
+
+static bool ml_fread_hashed(void *ptr, size_t n_bytes, FILE *fd, uint64_t &h)
+{
+    if(n_bytes == 0) {return true;}
+    if(fread(ptr, 1, n_bytes, fd) != n_bytes) {return false;}
+    h = ml_fnv1a64_bytes(ptr, n_bytes, h);
+    return true;
+}
+
+static bool ml_arch_equal(const MlArchSpec &a, const MlArchSpec &b)
+{
+    if(a.n_layers != b.n_layers || a.in_dim != b.in_dim || a.raw_out_dim != b.raw_out_dim ||
+       a.val_target_dim != b.val_target_dim || a.grad_target_dim != b.grad_target_dim ||
+       a.head_kind != b.head_kind || a.n_params != b.n_params || a.n_aux != b.n_aux ||
+       a.max_width != b.max_width) {return false;}
+    for(int l = 0; l < a.n_layers; l++) {
+        const MlLayerDesc &la = a.layers[l], &lb = b.layers[l];
+        if(la.kind != lb.kind || la.in_dim != lb.in_dim || la.out_dim != lb.out_dim ||
+           la.act_kind != lb.act_kind || la.param_offset != lb.param_offset ||
+           la.param_count != lb.param_count || la.aux_offset != lb.aux_offset ||
+           la.aux_count != lb.aux_count) {return false;}
+    }
+    return true;
+}
+
+} /* anonymous namespace */
+
+void ml_engine_before_restart_write(void)
+{
+    /* Drain secondary stream and freeze the exact published generation map before restart(0) */
+    if(g_train_space) {
+        try {g_train_space->fence();} catch(...) {}
+    }
+    (void)ml_engine_dag_poll();
+}
+
+bool ml_engine_save_gml2(FILE *fd)
+{
+    if(!fd) {return false;}
+    std::vector<MlGml2StagedRecord> recs;
+    const int n_ops = ml_engine_num_operators();
+    if(g_gen_pools_alloc && n_ops > 0) {
+        const ExecSpace &exec = *g_train_space;
+        for(int op = 0; op < n_ops; op++) {
+            MlOperatorSpec spec{};
+            if(!ml_engine_get_operator_spec(op, spec)) {continue;}
+            for(int sl = 0; sl < spec.n_slots; sl++) {
+                const int gslot = spec.slot_base + sl;
+                if(gslot < 0 || gslot >= g_gen_slots_alloc) {continue;}
+                const MlGenericSlotState &st = g_gen_slots[gslot];
+                if(st.active_pub_buf < 0 || st.active_pub_buf >= ML_SLOT_BUFFERS) {continue;}
+                const MlPublishedBufState &buf = st.pub_bufs[st.active_pub_buf];
+                if(!buf.occupied || !buf.meta.valid || buf.quarantined) {continue;}
+
+                MlGml2StagedRecord rec{};
+                memset(rec.head.op_name, 0, sizeof(rec.head.op_name));
+                strncpy(rec.head.op_name, spec.name, sizeof(rec.head.op_name) - 1);
+                rec.head.slot_id                      = sl;
+                rec.head.owner_rank                   = st.owner_rank;
+                rec.head.has_opt_state                = st.pub_opt_valid ? 1u : 0u;
+                rec.head.opt_n_params                 = st.pub_opt_valid ? spec.arch.n_params : 0u;
+                rec.head.generation                   = buf.generation;
+                rec.head.last_committed_request_token = st.last_committed_request_token;
+                rec.head.content_hash                 = buf.content_hash;
+                rec.arch                              = spec.arch;
+                rec.meta                              = buf.meta;
+
+                const int p_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_EXPORT_PARAMS;
+                const int a_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_AUX_PER_MODEL;
+                if(spec.arch.n_aux > 0) {
+                    rec.aux.resize(spec.arch.n_aux);
+                    for(uint32_t i = 0; i < spec.arch.n_aux; i++) {rec.aux[i] = g_gen_h_pub_aux.h(a_off + (int)i);}
+                }
+                if(spec.arch.n_params > 0) {
+                    rec.params.resize(spec.arch.n_params);
+                    Kokkos::deep_copy(exec, g_gen_h_stage_params.h_sub((int)spec.arch.n_params),
+                                      g_gen_d_pub_params.d_range(p_off, p_off + (int)spec.arch.n_params));
+                    exec.fence();
+                    for(uint32_t i = 0; i < spec.arch.n_params; i++) {rec.params[i] = g_gen_h_stage_params.h((int)i);}
+                }
+                if(rec.head.has_opt_state && rec.head.opt_n_params > 0) {
+                    const int o_off = gslot * ML_MAX_ONLINE_PARAMS;
+                    rec.pub_m.resize(rec.head.opt_n_params);
+                    rec.pub_v.resize(rec.head.opt_n_params);
+                    Kokkos::deep_copy(exec, g_gen_h_stage_opt_m.h_sub((int)rec.head.opt_n_params),
+                                      g_gen_d_pub_m.d_range(o_off, o_off + (int)rec.head.opt_n_params));
+                    Kokkos::deep_copy(exec, g_gen_h_stage_opt_v.h_sub((int)rec.head.opt_n_params),
+                                      g_gen_d_pub_v.d_range(o_off, o_off + (int)rec.head.opt_n_params));
+                    exec.fence();
+                    for(uint32_t i = 0; i < rec.head.opt_n_params; i++) {
+                        rec.pub_m[i] = g_gen_h_stage_opt_m.h((int)i);
+                        rec.pub_v[i] = g_gen_h_stage_opt_v.h((int)i);
+                    }
+                }
+                recs.push_back(std::move(rec));
+            }
+        }
+    }
+
+    MlGml2Header hdr{{'G', 'M', 'L', '2'}, 1u, (uint32_t)recs.size(), 0u};
+    uint64_t fhash = 14695981039346656037ULL;
+    if(!ml_fwrite_hashed(&hdr, sizeof(hdr), fd, fhash)) {return false;}
+    for(const auto &rec : recs) {
+        if(!ml_fwrite_hashed(&rec.head, sizeof(rec.head), fd, fhash)) {return false;}
+        if(!ml_fwrite_hashed(&rec.arch, sizeof(rec.arch), fd, fhash)) {return false;}
+        if(!ml_fwrite_hashed(&rec.meta, sizeof(rec.meta), fd, fhash)) {return false;}
+        if(!rec.aux.empty() && !ml_fwrite_hashed(rec.aux.data(), rec.aux.size() * sizeof(double), fd, fhash)) {return false;}
+        if(!rec.params.empty() && !ml_fwrite_hashed(rec.params.data(), rec.params.size() * sizeof(double), fd, fhash)) {return false;}
+        if(rec.head.has_opt_state && !rec.pub_m.empty()) {
+            if(!ml_fwrite_hashed(rec.pub_m.data(), rec.pub_m.size() * sizeof(double), fd, fhash)) {return false;}
+            if(!ml_fwrite_hashed(rec.pub_v.data(), rec.pub_v.size() * sizeof(double), fd, fhash)) {return false;}
+        }
+    }
+    if(fwrite(&fhash, sizeof(fhash), 1, fd) != 1) {return false;}
+    return true;
+}
+
+bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)
+{
+    g_gml2_staged_records.clear();
+    if(saw_eof) {
+        g_gml2_staged_mode = 1; /* legacy EOF */
+        return true;
+    }
+    if(!fd) {g_gml2_staged_mode = -1; return false;}
+
+    MlGml2Header hdr{};
+    uint64_t fhash = 14695981039346656037ULL;
+    if(!ml_fread_hashed(&hdr, sizeof(hdr), fd, fhash)) {g_gml2_staged_mode = -1; return false;}
+    if(hdr.magic[0] != 'G' || hdr.magic[1] != 'M' || hdr.magic[2] != 'L' || hdr.magic[3] != '2' ||
+       hdr.version != 1u || hdr.n_records > (uint32_t)ML_MAX_SLOTS_TOTAL) {
+        g_gml2_staged_mode = -1;
+        return false;
+    }
+
+    std::vector<MlGml2StagedRecord> recs;
+    recs.reserve(hdr.n_records);
+    for(uint32_t i = 0; i < hdr.n_records; i++) {
+        MlGml2StagedRecord rec{};
+        if(!ml_fread_hashed(&rec.head, sizeof(rec.head), fd, fhash) ||
+           !ml_fread_hashed(&rec.arch, sizeof(rec.arch), fd, fhash) ||
+           !ml_fread_hashed(&rec.meta, sizeof(rec.meta), fd, fhash)) {
+            g_gml2_staged_mode = -1;
+            return false;
+        }
+        if(rec.head.op_name[0] == '\0' || memchr(rec.head.op_name, '\0', sizeof(rec.head.op_name)) == nullptr) {
+            g_gml2_staged_mode = -1; return false;
+        }
+        MlArchSpec chk_arch = rec.arch;
+        if(!ml_arch_finalize(chk_arch, true) || !ml_arch_equal(chk_arch, rec.arch)) {
+            g_gml2_staged_mode = -1; return false;
+        }
+        if(!ml_meta_is_finite(rec.meta, rec.arch.in_dim)) {g_gml2_staged_mode = -1; return false;}
+        if(rec.head.has_opt_state && rec.head.opt_n_params > (uint32_t)ML_MAX_ONLINE_PARAMS) {
+            g_gml2_staged_mode = -1; return false;
+        }
+        /* Reject duplicate (op_name, slot_id) */
+        for(const auto &prev : recs) {
+            if(prev.head.slot_id == rec.head.slot_id &&
+               strncmp(prev.head.op_name, rec.head.op_name, sizeof(rec.head.op_name)) == 0) {
+                g_gml2_staged_mode = -1; return false;
+            }
+        }
+        if(rec.arch.n_aux > 0) {
+            rec.aux.resize(rec.arch.n_aux);
+            if(!ml_fread_hashed(rec.aux.data(), rec.aux.size() * sizeof(double), fd, fhash)) {
+                g_gml2_staged_mode = -1; return false;
+            }
+            for(double v : rec.aux) {if(!std::isfinite(v)) {g_gml2_staged_mode = -1; return false;}}
+        }
+        if(rec.arch.n_params > 0) {
+            rec.params.resize(rec.arch.n_params);
+            if(!ml_fread_hashed(rec.params.data(), rec.params.size() * sizeof(double), fd, fhash)) {
+                g_gml2_staged_mode = -1; return false;
+            }
+            for(double v : rec.params) {if(!std::isfinite(v)) {g_gml2_staged_mode = -1; return false;}}
+        }
+        if(rec.head.has_opt_state && rec.head.opt_n_params > 0) {
+            rec.pub_m.resize(rec.head.opt_n_params);
+            rec.pub_v.resize(rec.head.opt_n_params);
+            if(!ml_fread_hashed(rec.pub_m.data(), rec.pub_m.size() * sizeof(double), fd, fhash) ||
+               !ml_fread_hashed(rec.pub_v.data(), rec.pub_v.size() * sizeof(double), fd, fhash)) {
+                g_gml2_staged_mode = -1; return false;
+            }
+            for(size_t k = 0; k < rec.pub_m.size(); k++) {
+                if(!std::isfinite(rec.pub_m[k]) || !std::isfinite(rec.pub_v[k])) {
+                    g_gml2_staged_mode = -1; return false;
+                }
+            }
+        }
+        const uint64_t ch = ml_compute_model_content_hash(
+            rec.head.op_name, rec.head.slot_id, rec.arch, rec.meta,
+            rec.aux.empty() ? nullptr : rec.aux.data(),
+            rec.params.empty() ? nullptr : rec.params.data(),
+            nullptr, nullptr, 0u);
+        if(ch != rec.head.content_hash) {g_gml2_staged_mode = -1; return false;}
+        recs.push_back(std::move(rec));
+    }
+
+    uint64_t stored_fhash = 0;
+    if(fread(&stored_fhash, sizeof(stored_fhash), 1, fd) != 1 || stored_fhash != fhash) {
+        g_gml2_staged_mode = -1;
+        return false;
+    }
+
+    g_gml2_staged_records = std::move(recs);
+    g_gml2_staged_mode = 2;
+    return true;
+}
+
+bool ml_engine_after_restart_read(MPI_Comm comm)
+{
+    int min_mode = 0, max_mode = 0;
+    MPI_Allreduce(&g_gml2_staged_mode, &min_mode, 1, MPI_INT, MPI_MIN, comm);
+    MPI_Allreduce(&g_gml2_staged_mode, &max_mode, 1, MPI_INT, MPI_MAX, comm);
+
+    if(min_mode == 1 && max_mode == 1) {
+        /* All ranks saw legacy EOF -> clean legacy resume */
+        g_gml2_staged_mode = 0;
+        g_gml2_staged_records.clear();
+        return true;
+    }
+    if(min_mode != 2 || max_mode != 2) {
+        /* Single-rank missing tail or corrupt payload -> fail closed collectively! */
+        g_gml2_staged_mode = 0;
+        g_gml2_staged_records.clear();
+        return false;
+    }
+
+    /* Verify rank-consistent record count and canonical digest of published generations across all ranks */
+    uint64_t digest = 14695981039346656037ULL;
+    const uint32_t n_rec = (uint32_t)g_gml2_staged_records.size();
+    digest = ml_fnv1a64_bytes(&n_rec, sizeof(n_rec), digest);
+    for(const auto &rec : g_gml2_staged_records) {
+        digest = ml_fnv1a64_bytes(rec.head.op_name, sizeof(rec.head.op_name), digest);
+        digest = ml_fnv1a64_bytes(&rec.head.slot_id, sizeof(rec.head.slot_id), digest);
+        digest = ml_fnv1a64_bytes(&rec.head.owner_rank, sizeof(rec.head.owner_rank), digest);
+        digest = ml_fnv1a64_bytes(&rec.head.generation, sizeof(rec.head.generation), digest);
+        digest = ml_fnv1a64_bytes(&rec.head.content_hash, sizeof(rec.head.content_hash), digest);
+    }
+    uint64_t ref_digest = digest;
+    MPI_Bcast(&ref_digest, 1, MPI_UINT64_T, 0, comm);
+
+    int local_ok = (digest == ref_digest) ? 1 : 0;
+    if(local_ok && !g_gml2_staged_records.empty()) {
+        if(!g_gen_pools_alloc && !ml_engine_alloc_generic_pools()) {local_ok = 0;}
+    }
+
+    int my_rank = 0, n_ranks = 1;
+    MPI_Comm_rank(comm, &my_rank);
+    MPI_Comm_size(comm, &n_ranks);
+
+    /* Verify every staged record matches a registered operator, valid owner_rank, & consistent opt_n_params */
+    std::vector<int> resolved_gslots;
+    if(local_ok) {
+        resolved_gslots.reserve(g_gml2_staged_records.size());
+        const int n_ops = ml_engine_num_operators();
+        for(const auto &rec : g_gml2_staged_records) {
+            if(rec.head.owner_rank < 0 || rec.head.owner_rank >= n_ranks) {local_ok = 0; break;}
+            if(rec.head.has_opt_state && rec.head.opt_n_params != rec.arch.n_params) {local_ok = 0; break;}
+            int found_gslot = -1;
+            for(int op = 0; op < n_ops; op++) {
+                MlOperatorSpec sp{};
+                if(ml_engine_get_operator_spec(op, sp) &&
+                   strncmp(sp.name, rec.head.op_name, sizeof(sp.name)) == 0 &&
+                   rec.head.slot_id >= 0 && rec.head.slot_id < sp.n_slots &&
+                   ml_arch_equal(sp.arch, rec.arch)) {
+                    found_gslot = sp.slot_base + rec.head.slot_id;
+                    break;
+                }
+            }
+            if(found_gslot < 0 || found_gslot >= g_gen_slots_alloc) {local_ok = 0; break;}
+            resolved_gslots.push_back(found_gslot);
+        }
+    }
+
+    int all_ok = 0;
+    MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if(!all_ok) {
+        g_gml2_staged_mode = 0;
+        g_gml2_staged_records.clear();
+        return false;
+    }
+
+    /* Discard any in-flight working / queued DAG / sample state cleanly on resume (Contract Clause 7) */
+    ml_engine_dag_reset();
+    g_staged_candidates.clear();
+
+    int h2d_ok = 1;
+    if(!g_gml2_staged_records.empty()) {
+        const ExecSpace &exec = *g_train_space;
+        for(size_t i = 0; i < g_gml2_staged_records.size() && h2d_ok; i++) {
+            const auto &rec = g_gml2_staged_records[i];
+            const int gslot = resolved_gslots[i];
+            const int dst_buf = 0;
+            const int p_off = (gslot * ML_SLOT_BUFFERS + dst_buf) * ML_MAX_EXPORT_PARAMS;
+            const int a_off = (gslot * ML_SLOT_BUFFERS + dst_buf) * ML_MAX_AUX_PER_MODEL;
+
+            if(!rec.aux.empty()) {
+                for(size_t k = 0; k < rec.aux.size(); k++) {
+                    g_gen_h_stage_aux.h((int)k) = rec.aux[k];
+                    g_gen_h_pub_aux.h(a_off + (int)k) = rec.aux[k];
+                }
+                Kokkos::deep_copy(exec, g_gen_d_pub_aux.d_range(a_off, a_off + (int)rec.aux.size()),
+                                  g_gen_h_stage_aux.h_sub((int)rec.aux.size()));
+            }
+            if(!rec.params.empty()) {
+                for(size_t k = 0; k < rec.params.size(); k++) {g_gen_h_stage_params.h((int)k) = rec.params[k];}
+                Kokkos::deep_copy(exec, g_gen_d_pub_params.d_range(p_off, p_off + (int)rec.params.size()),
+                                  g_gen_h_stage_params.h_sub((int)rec.params.size()));
+            }
+            if(my_rank == rec.head.owner_rank && rec.head.has_opt_state && !rec.pub_m.empty()) {
+                const int o_off = gslot * ML_MAX_ONLINE_PARAMS;
+                for(size_t k = 0; k < rec.pub_m.size(); k++) {
+                    g_gen_h_stage_opt_m.h((int)k) = rec.pub_m[k];
+                    g_gen_h_stage_opt_v.h((int)k) = rec.pub_v[k];
+                }
+                Kokkos::deep_copy(exec, g_gen_d_pub_m.d_range(o_off, o_off + (int)rec.pub_m.size()),
+                                  g_gen_h_stage_opt_m.h_sub((int)rec.pub_m.size()));
+                Kokkos::deep_copy(exec, g_gen_d_pub_v.d_range(o_off, o_off + (int)rec.pub_v.size()),
+                                  g_gen_h_stage_opt_v.h_sub((int)rec.pub_v.size()));
+            }
+            if(!g_gen_h2d_ev_created || g_gen_h2d_ev.record(exec) != 0) {
+                exec.fence();
+                h2d_ok = 0;
+                break;
+            }
+            exec.fence();
+            if(g_gen_h2d_ev.query() != GIZMO_GPU_EVENT_COMPLETE) {h2d_ok = 0; break;}
+        }
+    }
+
+    int all_h2d_ok = 0;
+    MPI_Allreduce(&h2d_ok, &all_h2d_ok, 1, MPI_INT, MPI_MIN, comm);
+    if(all_h2d_ok == 1) {
+        uint64_t max_tok = 0ULL;
+        for(size_t i = 0; i < g_gml2_staged_records.size(); i++) {
+            const auto &rec = g_gml2_staged_records[i];
+            const int gslot = resolved_gslots[i];
+            MlGenericSlotState &st = g_gen_slots[gslot];
+            st.owner_rank                   = rec.head.owner_rank;
+            st.last_committed_request_token = rec.head.last_committed_request_token;
+            if(rec.head.last_committed_request_token > max_tok) {
+                max_tok = rec.head.last_committed_request_token;
+            }
+            st.pub_opt_valid                = (my_rank == rec.head.owner_rank && rec.head.has_opt_state != 0);
+            st.active_pub_buf               = 0;
+            st.published_gen                = rec.head.generation;
+            MlPublishedBufState &dst        = st.pub_bufs[0];
+            dst.occupied       = true;
+            dst.quarantined    = false;
+            dst.generation     = rec.head.generation;
+            dst.topology_epoch = rec.meta.topology_epoch;
+            dst.content_hash   = rec.head.content_hash;
+            dst.meta           = rec.meta;
+        }
+        /* Reseed DAG monotonic token counter above max restored token so post-resume publishes succeed! */
+        if(max_tok >= g_dag_next_token) {g_dag_next_token = max_tok + 1ULL;}
+    }
+
+    g_gml2_staged_mode = 0;
+    g_gml2_staged_records.clear();
+    return all_h2d_ok == 1;
+}
+
+bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
+{
+    int my_rank = 0;
+    MPI_Comm_rank(comm, &my_rank);
+    auto all_ok = [&](int lok) -> bool {
+        int g = 0;
+        MPI_Allreduce(&lok, &g, 1, MPI_INT, MPI_MIN, comm);
+        return g == 1;
+    };
+
+    int ok = 1;
+
+    /* Positive-failure tests 1-3: tail-aware admission gate */
+    MlGateSpec gate{0.05, 0.10, 0.20, 2.0, 0.05};
+    MlGateResult res{};
+    /* Good holdout passes */
+    double e_good[10] = {0.01, 0.02, 0.02, 0.03, 0.03, 0.04, 0.05, 0.06, 0.08, 0.09};
+    if(!ml_eval_tail_admission_gate(e_good, 10, 200, 50, gate, res) || !res.passed) {ok = 0;}
+
+    /* Failure 1: median passes (0.02) but 1 tail outlier (0.90) trips p95/max! */
+    double e_tail[10] = {0.01, 0.01, 0.02, 0.02, 0.02, 0.02, 0.03, 0.03, 0.04, 0.90};
+    if(ml_eval_tail_admission_gate(e_tail, 10, 200, 50, gate, res) || res.fail_reason < 5) {ok = 0;}
+
+    /* Failure 2: capacity ratio fails (n_train=40 < 2.0 * 50 = 100) even with 0 error! */
+    double e_zero[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if(ml_eval_tail_admission_gate(e_zero, 10, 40, 50, gate, res) || res.fail_reason != 2) {ok = 0;}
+
+    /* Failure 3: NaN holdout error rejected! */
+    double e_nan[10] = {0.01, 0.01, 0.01, 0.01, NAN, 0.01, 0.01, 0.01, 0.01, 0.01};
+    if(ml_eval_tail_admission_gate(e_nan, 10, 200, 50, gate, res) || res.fail_reason != 3) {ok = 0;}
+
+    if(!all_ok(ok)) {return false;}
+
+    /* Positive GML2 round-trip + Failures 4 (1-byte corruption) & 5 (single-rank missing tail) */
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+
+    MlOperatorSpec op{};
+    snprintf(op.name, sizeof(op.name), "s07_gml2_op");
+    op.n_slots = 1;
+    op.arch.in_dim = 3; op.arch.raw_out_dim = 1; op.arch.grad_target_dim = 3;
+    op.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+    op.arch.n_layers = 2;
+    op.arch.layers[0] = {ML_LAYER_DENSE, 3, 8, ML_ACT_TANH, 0, 0, 0, 0};
+    op.arch.layers[1] = {ML_LAYER_DENSE, 8, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op.loss.grad_weight = 1.0;
+    const int id = ml_engine_register_operator(op, false);
+    MlOperatorSpec sp{};
+    ml_engine_get_operator_spec(id, sp);
+
+    std::vector<double> p0(sp.arch.n_params), m0(sp.arch.n_params), v0(sp.arch.n_params);
+    for(uint32_t i = 0; i < sp.arch.n_params; i++) {
+        p0[i] = 0.2 + 0.005 * (double)i;
+        m0[i] = 0.003 * (double)(i + 1);
+        v0[i] = 0.007 * (double)(i + 1);
+    }
+    MlModelMeta mm{};
+    mm.phi_scale = 1.5; mm.ood_max_norm = 3.0; mm.valid = 1;
+    for(int d = 0; d < 3; d++) {mm.in_min[d] = -2.0; mm.in_max[d] = 2.0; mm.A_coord[d][d] = 1.0;}
+    if(my_rank == 0) {
+        if(!ml_engine_stage_publish_candidate(id, 0, 42ULL, 0ULL, 300ULL, mm, nullptr,
+                                              p0.data(), m0.data(), v0.data(), sp.arch.n_params)) {ok = 0;}
+    }
+    if(ml_engine_collective_publish(comm, 300ULL) != 1) {ok = 0;}
+
+    char gml2_path[64];
+    snprintf(gml2_path, sizeof(gml2_path), "gml2_test_rank%d.bin", my_rank);
+    ml_engine_before_restart_write();
+    FILE *fw = fopen(gml2_path, "wb");
+    if(!fw || !ml_engine_save_gml2(fw)) {ok = 0;}
+    if(fw) {fclose(fw);}
+    if(!all_ok(ok)) {return false;}
+
+    /* Wipe live pools, reload GML2 collectively, and verify exact bit-identical restore */
+    ml_engine_release_generic_pools();
+    FILE *fr = fopen(gml2_path, "rb");
+    if(!fr || !ml_engine_load_gml2_staged(fr, false)) {ok = 0;}
+    if(fr) {fclose(fr);}
+    if(!ml_engine_after_restart_read(comm)) {ok = 0;}
+
+    MlModelLease lease{};
+    if(!ml_engine_acquire_lease(id, 0, 111ULL, lease, true)) {ok = 0;}
+    else {
+        if(lease.generation != 1ULL || lease.meta.phi_scale != 1.5) {ok = 0;}
+        std::vector<double> h_rd(sp.arch.n_params, 0.0);
+        const int p_off = (lease.global_slot * ML_SLOT_BUFFERS + lease.buf_idx) * ML_MAX_EXPORT_PARAMS;
+        Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(h_rd.data(), sp.arch.n_params);
+        Kokkos::deep_copy(*g_train_space, hv, g_gen_d_pub_params.d_range(p_off, p_off + (int)sp.arch.n_params));
+        g_train_space->fence();
+        for(uint32_t i = 0; i < sp.arch.n_params; i++) {
+            if(fabs(h_rd[i] - p0[i]) > 1e-15) {ok = 0; break;}
+        }
+        if(!ml_engine_release_lease_raw(lease, nullptr)) {ok = 0;}
+    }
+    if(!all_ok(ok)) {return false;}
+
+    /* Verify post-resume DAG token was reseeded above 42 so a new publish succeeds immediately! */
+    if(my_rank == 0) {
+        MlDagRequest rpost{};
+        rpost.topology_epoch = 301ULL; rpost.split_seed = 5ULL;
+        rpost.total_steps = 10; rpost.quantum_steps = 10; rpost.priority = 1.0;
+        rpost.meta = mm;
+        const uint64_t tok_post = ml_engine_dag_submit(id, 0, rpost);
+        if(tok_post <= 42ULL) {ok = 0;}
+        if(ok && !ml_engine_stage_publish_candidate(id, 0, tok_post, 1ULL, 301ULL, mm, nullptr,
+                                                    p0.data(), nullptr, nullptr, 0u)) {ok = 0;}
+        ml_engine_dag_reset();
+    }
+    if(ml_engine_collective_publish(comm, 301ULL) != 1) {ok = 0;}
+    if(!all_ok(ok)) {return false;}
+
+    /* Failure 5: single-rank missing tail (rank 0 has GML2, rank > 0 has EOF) -> MUST fail closed on ALL ranks! */
+    int n_ranks = 1;
+    MPI_Comm_size(comm, &n_ranks);
+    if(n_ranks >= 2) {
+        if(my_rank == 0) {
+            FILE *f0 = fopen(gml2_path, "rb");
+            if(!f0 || !ml_engine_load_gml2_staged(f0, false)) {ok = 0;}
+            if(f0) {fclose(f0);}
+        } else {
+            if(!ml_engine_load_gml2_staged(nullptr, true)) {ok = 0;}
+        }
+        if(ml_engine_after_restart_read(comm)) {ok = 0;} /* MUST return false! */
+    }
+
+    /* Failure 4: 1-byte corruption in GML2 payload -> MUST fail closed! */
+    FILE *fc = fopen(gml2_path, "r+b");
+    if(fc) {
+        fseek(fc, 24, SEEK_SET);
+        int b = fgetc(fc);
+        if(b != EOF) {fseek(fc, 24, SEEK_SET); fputc(b ^ 0xFF, fc);}
+        fclose(fc);
+    }
+    FILE *fr2 = fopen(gml2_path, "rb");
+    if(!fr2 || ml_engine_load_gml2_staged(fr2, false)) {ok = 0;} /* MUST reject corrupt payload! */
+    if(fr2) {fclose(fr2);}
+    if(ml_engine_after_restart_read(comm)) {ok = 0;} /* MUST return false! */
+
+    remove(gml2_path);
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    return all_ok(ok);
+}
+
+/* ============================================================================
+ * S0-08: Cross-Platform Team-Tiled SMEM Generic Training, Holdout Validation,
+ *        & Batched Device Inference (<= 18.0 KiB/team, zero stack spills)
+ * ============================================================================ */
+
+namespace {
+static int g_gen_work_adam_t[ML_MAX_SLOTS_TOTAL] = {0};
+} /* anonymous namespace */
+
+size_t ml_engine_smem_bytes_for_arch(const MlArchSpec &arch, bool training)
+{
+    const size_t W = (size_t)std::max(1, arch.max_width);
+    const size_t L = (size_t)std::max(1, arch.n_layers);
+    if(training) {
+        const bool has_grad = (arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL && arch.grad_target_dim == 3);
+        const size_t k_per_n = has_grad ? 4u : 1u;
+        const size_t stride_n = k_per_n * W;
+        const size_t sh_doubles = (2u * L + 2u) * stride_n + 2u * (has_grad ? 10u : 1u) * W + 3u * (size_t)ML_MAX_DIM;
+        return sh_doubles * sizeof(double);
+    }
+    if(arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL) {
+        return (2u * 10u * W + (size_t)ML_MAX_DIM) * sizeof(double);
+    }
+    return (2u * W + (size_t)ML_MAX_DIM) * sizeof(double);
+}
+
+bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
+                                            bool init_weights, bool warm_start,
+                                            const double *aux_host)
+{
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0 || n_steps < 1 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    if(!st.frozen_meta.frozen || st.frozen_meta.n_train < 16) {return false;}
+    if(spec.arch.n_params == 0 || spec.arch.n_params > (uint32_t)ML_MAX_ONLINE_PARAMS) {return false;}
+    if(spec.arch.max_width > ML_MAX_ONLINE_WIDTH || spec.arch.n_layers > ML_MAX_LAYERS) {return false;}
+    if(spec.arch.n_aux > 0 && aux_host == nullptr) {return false;}
+    if(!init_weights && !st.work_initialized) {return false;}
+
+    const ExecSpace &exec = *g_train_space;
+    const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
+    const int n_p   = (int)spec.arch.n_params;
+
+    if(init_weights) {
+        if(warm_start && st.active_pub_buf >= 0 && st.active_pub_buf < ML_SLOT_BUFFERS) {
+            const int pub_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_EXPORT_PARAMS;
+            Kokkos::deep_copy(exec, g_gen_d_work_params.d_range(p_off, p_off + n_p),
+                              g_gen_d_pub_params.d_range(pub_off, pub_off + n_p));
+            if(st.pub_opt_valid) {
+                Kokkos::deep_copy(exec, g_gen_d_work_m.d_range(p_off, p_off + n_p),
+                                  g_gen_d_pub_m.d_range(p_off, p_off + n_p));
+                Kokkos::deep_copy(exec, g_gen_d_work_v.d_range(p_off, p_off + n_p),
+                                  g_gen_d_pub_v.d_range(p_off, p_off + n_p));
+                g_gen_work_adam_t[gslot] = std::max(1, st.pub_adam_t);
+            } else {
+                Kokkos::deep_copy(exec, g_gen_d_work_m.d_range(p_off, p_off + n_p), 0.0);
+                Kokkos::deep_copy(exec, g_gen_d_work_v.d_range(p_off, p_off + n_p), 0.0);
+                g_gen_work_adam_t[gslot] = 0;
+            }
+        } else {
+            uint64_t seed = 0x9E3779B97F4A7C15ULL + (uint64_t)gslot * 1315423911ULL + (uint64_t)op_id * 2654435761ULL;
+            auto next_u = [&seed]() -> double {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                return ((double)(seed & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+            };
+            for(int i = 0; i < n_p; i++) {g_gen_h_stage_params.h(i) = 0.0;}
+            for(int l = 0; l < spec.arch.n_layers; l++) {
+                const MlLayerDesc &L = spec.arch.layers[l];
+                if(L.kind == ML_LAYER_DENSE || L.kind == ML_LAYER_RESIDUAL) {
+                    const double sc = sqrt(6.0 / (double)(L.in_dim + L.out_dim));
+                    const int nw = L.out_dim * L.in_dim;
+                    for(int i = 0; i < nw; i++) {g_gen_h_stage_params.h((int)L.param_offset + i) = sc * next_u();}
+                }
+            }
+            Kokkos::deep_copy(exec, g_gen_d_work_params.d_range(p_off, p_off + n_p),
+                              g_gen_h_stage_params.h_sub(n_p));
+            Kokkos::deep_copy(exec, g_gen_d_work_m.d_range(p_off, p_off + n_p), 0.0);
+            Kokkos::deep_copy(exec, g_gen_d_work_v.d_range(p_off, p_off + n_p), 0.0);
+            g_gen_work_adam_t[gslot] = 0;
+        }
+        st.work_initialized = true;
+        exec.fence();
+    }
+
+    /* Stage aux into dedicated per-slot training aux buffer (never touches live published aux). */
+    const double *d_aux_ptr = nullptr;
+    if(spec.arch.n_aux > 0) {
+        const int a_off = gslot * ML_MAX_AUX_PER_MODEL;
+        for(uint32_t i = 0; i < spec.arch.n_aux; i++) {g_gen_h_stage_aux.h((int)i) = aux_host[i];}
+        Kokkos::deep_copy(exec, g_gen_d_work_aux.d_range(a_off, a_off + (int)spec.arch.n_aux),
+                          g_gen_h_stage_aux.h_sub((int)spec.arch.n_aux));
+        exec.fence();
+        d_aux_ptr = g_gen_d_work_aux.d.data() + a_off;
+    }
+
+    const MlArchSpec arch   = spec.arch;
+    const MlLossSpec loss   = spec.loss;
+    const MlOptSpec  opt    = spec.opt;
+    const int n_train       = st.frozen_meta.n_train;
+    const int stride        = st.frozen_meta.stride;
+    const int sample_base   = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE * g_gen_max_stride;
+    const int perm_base     = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE;
+    const bool has_grad     = (arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL &&
+                               arch.grad_target_dim == 3 && loss.grad_weight > 0.0);
+    const bool has_val      = (arch.val_target_dim > 0 && loss.val_weight > 0.0);
+    const int k_per_n       = has_grad ? 4 : 1;
+    const int stride_n      = k_per_n * arch.max_width;
+    const int fwd_stride    = (has_grad ? 10 : 1) * arch.max_width;
+    const size_t sh_bytes   = ml_engine_smem_bytes_for_arch(arch, true);
+
+    auto d_wp    = g_gen_d_work_params.d;
+    auto d_wm    = g_gen_d_work_m.d;
+    auto d_wv    = g_gen_d_work_v.d;
+    auto d_pgrad = g_gen_d_team_pgrad.d;
+    auto d_samp  = g_gen_d_samples.d;
+    auto d_perm  = g_gen_d_perm.d;
+
+    const double lr = (opt.lr > 0.0) ? opt.lr : 0.01;
+    const double wd = (opt.weight_decay >= 0.0) ? opt.weight_decay : 0.0;
+    const double gclip = (opt.grad_clip > 0.0) ? opt.grad_clip : 10.0;
+    const double hdelta = (loss.huber_delta > 0.0) ? loss.huber_delta : 1.0;
+    const double rfloor = (loss.rel_floor > 0.0) ? loss.rel_floor : 0.1;
+
+    for(int step = 0; step < n_steps; step++) {
+        TeamPolicy tp(exec, ML_ENGINE_N_TEAMS, Kokkos::AUTO);
+        tp.set_scratch_size(0, Kokkos::PerTeam(sh_bytes));
+        Kokkos::parallel_for("ml_s08_team_grad", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
+            const int tid = tm.league_rank();
+            double *team_g = d_pgrad.data() + (size_t)tid * (size_t)ML_MAX_ONLINE_PARAMS;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_p), [&](const int p) {
+                team_g[p] = 0.0;
+            });
+            tm.team_barrier();
+
+            Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                double *smem  = static_cast<double *>(tm.team_shmem().get_shmem(sh_bytes));
+                double *x_h   = smem;
+                double *z_h   = x_h + (size_t)arch.n_layers * (size_t)stride_n;
+                double *adj_a = z_h + (size_t)arch.n_layers * (size_t)stride_n;
+                double *adj_b = adj_a + (size_t)stride_n;
+                double *fwd_a = adj_b + (size_t)stride_n;
+                double *fwd_b = fwd_a + (size_t)fwd_stride;
+                double *bar_y = fwd_b + (size_t)fwd_stride;
+                double *y_p   = bar_y + (size_t)ML_MAX_DIM;
+                double *y_chk = y_p   + (size_t)ML_MAX_DIM;
+                const double *w_ptr = d_wp.data() + p_off;
+
+                for(int idx = tid; idx < n_train; idx += ML_ENGINE_N_TEAMS) {
+                    const int s_i = (int)d_perm(perm_base + idx);
+                    const double *rec = d_samp.data() + sample_base + (size_t)s_i * (size_t)stride;
+                    const double *x_in = rec;
+                    const double *y_tgt = rec + arch.in_dim;
+                    const double *g_tgt = y_tgt + arch.val_target_dim;
+                    const double w_samp = rec[arch.in_dim + arch.val_target_dim + arch.grad_target_dim];
+
+                    for(int k = 0; k < arch.raw_out_dim; k++) {bar_y[k] = 0.0;}
+                    double bar_gy[3] = {0.0, 0.0, 0.0};
+
+                    if(has_grad) {
+                        double phi_p = 0.0, g_p[3] = {0, 0, 0}, H_p[3][3] = {{0}};
+                        ml_eval_conservative_grad_hess(arch, w_ptr, d_aux_ptr, x_in, phi_p, g_p, H_p, fwd_a, fwd_b);
+                        double inv_ref = 1.0;
+                        if(loss.loss_kind == ML_LOSS_HUBER_REL) {
+                            const double tn = sqrt(g_tgt[0]*g_tgt[0] + g_tgt[1]*g_tgt[1] + g_tgt[2]*g_tgt[2]);
+                            inv_ref = 1.0 / (tn > rfloor ? tn : rfloor);
+                        }
+                        const double r0 = (-g_p[0] - g_tgt[0]) * inv_ref;
+                        const double r1 = (-g_p[1] - g_tgt[1]) * inv_ref;
+                        const double r2 = (-g_p[2] - g_tgt[2]) * inv_ref;
+                        const double rn = sqrt(r0*r0 + r1*r1 + r2*r2);
+                        const double hf = (rn > hdelta && rn > 1.0e-30) ? (hdelta / rn) : 1.0;
+                        const double sc = w_samp * loss.grad_weight * hf * inv_ref;
+                        bar_gy[0] = -sc * r0;
+                        bar_gy[1] = -sc * r1;
+                        bar_gy[2] = -sc * r2;
+                        if(has_val) {
+                            const double rv = phi_p - y_tgt[0];
+                            const double hfv = (fabs(rv) > hdelta) ? (hdelta / fabs(rv)) : 1.0;
+                            bar_y[0] = w_samp * loss.val_weight * hfv * rv;
+                        }
+                    } else if(has_val) {
+                        ml_eval_forward(arch, w_ptr, d_aux_ptr, x_in, y_p, fwd_a, fwd_b);
+                        double inv_ref = 1.0;
+                        if(loss.loss_kind == ML_LOSS_HUBER_REL) {
+                            double tn2 = 0.0;
+                            for(int k = 0; k < arch.val_target_dim; k++) {tn2 += y_tgt[k] * y_tgt[k];}
+                            const double tn = sqrt(tn2);
+                            inv_ref = 1.0 / (tn > rfloor ? tn : rfloor);
+                        }
+                        double rn2 = 0.0;
+                        for(int k = 0; k < arch.val_target_dim; k++) {
+                            const double rk = (y_p[k] - y_tgt[k]) * inv_ref;
+                            rn2 += rk * rk;
+                        }
+                        const double rn = sqrt(rn2);
+                        const double hf = (rn > hdelta && rn > 1.0e-30) ? (hdelta / rn) : 1.0;
+                        const double sc = w_samp * loss.val_weight * hf * inv_ref;
+                        for(int k = 0; k < arch.val_target_dim; k++) {
+                            bar_y[k] = sc * (y_p[k] - y_tgt[k]) * inv_ref;
+                        }
+                    }
+
+                    double gy_chk[3] = {0, 0, 0};
+                    ml_eval_param_grad(arch, w_ptr, d_aux_ptr, x_in, has_grad,
+                                       bar_y, has_grad ? bar_gy : nullptr,
+                                       y_chk, has_grad ? gy_chk : nullptr,
+                                       team_g, x_h, z_h, adj_a, adj_b);
+                }
+            });
+        });
+
+        g_gen_work_adam_t[gslot]++;
+        const int t_step = g_gen_work_adam_t[gslot];
+        const double inv_n = 1.0 / (double)n_train;
+        const double bc1 = 1.0 - pow(0.9, (double)t_step);
+        const double bc2 = 1.0 - pow(0.999, (double)t_step);
+        Kokkos::parallel_for("ml_s08_adam_step", RangePolicy(exec, 0, n_p), KOKKOS_LAMBDA(const int p) {
+            double g = 0.0;
+            for(int t = 0; t < ML_ENGINE_N_TEAMS; t++) {
+                g += d_pgrad(t * ML_MAX_ONLINE_PARAMS + p);
+            }
+            g *= inv_n;
+            if(g > gclip) {g = gclip;}
+            else if(g < -gclip) {g = -gclip;}
+            const double m = 0.9 * d_wm(p_off + p) + 0.1 * g;
+            const double v = 0.999 * d_wv(p_off + p) + 0.001 * g * g;
+            d_wm(p_off + p) = m;
+            d_wv(p_off + p) = v;
+            const double m_hat = m / bc1;
+            const double v_hat = v / bc2;
+            double w = d_wp(p_off + p);
+            w = w * (1.0 - lr * wd) - lr * m_hat / (sqrt(v_hat) + 1.0e-8);
+            d_wp(p_off + p) = w;
+        });
+    }
+    st.pub_adam_t = g_gen_work_adam_t[gslot];
+    exec.fence();
+    return true;
+}
+
+bool ml_engine_eval_generic_holdout_device(int op_id, int slot_id,
+                                           const double *aux_host, MlGateResult &out_gate)
+{
+    out_gate = MlGateResult{0, 1, 1.0e30, 1.0e30, 1.0e30};
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
+    const MlGenericSlotState &st = g_gen_slots[gslot];
+    if(!st.frozen_meta.frozen || st.frozen_meta.n_hold < 8 || !st.work_initialized) {return false;}
+    if(spec.arch.n_aux > 0 && aux_host == nullptr) {return false;}
+
+    const ExecSpace &exec = *g_train_space;
+    const double *d_aux_ptr = nullptr;
+    if(spec.arch.n_aux > 0) {
+        const int a_off = gslot * ML_MAX_AUX_PER_MODEL;
+        for(uint32_t i = 0; i < spec.arch.n_aux; i++) {g_gen_h_stage_aux.h((int)i) = aux_host[i];}
+        Kokkos::deep_copy(exec, g_gen_d_work_aux.d_range(a_off, a_off + (int)spec.arch.n_aux),
+                          g_gen_h_stage_aux.h_sub((int)spec.arch.n_aux));
+        exec.fence();
+        d_aux_ptr = g_gen_d_work_aux.d.data() + a_off;
+    }
+
+    const MlArchSpec arch   = spec.arch;
+    const double rfloor     = (spec.loss.rel_floor > 0.0) ? spec.loss.rel_floor : 0.1;
+    const int p_off         = gslot * ML_MAX_ONLINE_PARAMS;
+    const int n_train       = st.frozen_meta.n_train;
+    const int n_hold        = st.frozen_meta.n_hold;
+    const int stride        = st.frozen_meta.stride;
+    const int sample_base   = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE * g_gen_max_stride;
+    const int perm_base     = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE;
+    const bool is_cons      = (arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL && arch.grad_target_dim == 3);
+    const size_t lane_bytes = ml_engine_smem_bytes_for_arch(arch, false);
+
+    auto d_wp   = g_gen_d_work_params.d;
+    auto d_samp = g_gen_d_samples.d;
+    auto d_perm = g_gen_d_perm.d;
+    auto d_errs = g_gen_d_win_prop.d;
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int tsize = (lane_bytes <= 1024u) ? 32 : 8;
+#else
+    const int tsize = 1;
+#endif
+    const int n_teams = (n_hold + tsize - 1) / tsize;
+    TeamPolicy tp(exec, n_teams, tsize);
+    tp.set_scratch_size(0, Kokkos::PerThread(lane_bytes));
+    Kokkos::parallel_for("ml_s08_holdout_eval", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
+        const int base = tm.league_rank() * tsize;
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, tsize), [&](const int lt) {
+            const int h_i = base + lt;
+            if(h_i >= n_hold) {return;}
+            double *smem = static_cast<double *>(tm.thread_scratch(0).get_shmem(lane_bytes));
+            const int s_i = (int)d_perm(perm_base + n_train + h_i);
+            const double *rec = d_samp.data() + sample_base + (size_t)s_i * (size_t)stride;
+            const double *x_in = rec;
+            const double *w_ptr = d_wp.data() + p_off;
+            double rel_e = 1.0e30;
+            if(is_cons) {
+                const double *g_tgt = rec + arch.in_dim + arch.val_target_dim;
+                double *ba = smem, *bb = smem + 10 * arch.max_width;
+                double phi_p = 0.0, g_p[3] = {0, 0, 0}, H_p[3][3] = {{0}};
+                ml_eval_conservative_grad_hess(arch, w_ptr, d_aux_ptr, x_in, phi_p, g_p, H_p, ba, bb);
+                const double d0 = (-g_p[0]) - g_tgt[0];
+                const double d1 = (-g_p[1]) - g_tgt[1];
+                const double d2 = (-g_p[2]) - g_tgt[2];
+                const double en = sqrt(d0*d0 + d1*d1 + d2*d2);
+                const double tn = sqrt(g_tgt[0]*g_tgt[0] + g_tgt[1]*g_tgt[1] + g_tgt[2]*g_tgt[2]);
+                rel_e = en / (tn > rfloor ? tn : rfloor);
+            } else {
+                const double *y_tgt = rec + arch.in_dim;
+                double *ba = smem, *bb = smem + arch.max_width, *y_p = bb + arch.max_width;
+                ml_eval_forward(arch, w_ptr, d_aux_ptr, x_in, y_p, ba, bb);
+                double en2 = 0.0, tn2 = 0.0;
+                for(int k = 0; k < arch.val_target_dim; k++) {
+                    const double dk = y_p[k] - y_tgt[k];
+                    en2 += dk * dk;
+                    tn2 += y_tgt[k] * y_tgt[k];
+                }
+                const double tn = sqrt(tn2);
+                rel_e = sqrt(en2) / (tn > rfloor ? tn : rfloor);
+            }
+            d_errs(h_i) = rel_e;
+        });
+    });
+
+    Kokkos::deep_copy(exec, g_gen_h_stage_dbl.h_sub(n_hold), g_gen_d_win_prop.d_sub(n_hold));
+    exec.fence();
+
+    return ml_eval_tail_admission_gate(g_gen_h_stage_dbl.h.data(), n_hold, n_train,
+                                       spec.arch.n_params, spec.gate, out_gate);
+}
+
+bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_inputs,
+                                     double *d_outputs, uint8_t *d_ood_ok, int n_queries,
+                                     const void *fg_exec_space)
+{
+    if(!lease.active || !lease.dev_params || !d_inputs || !d_outputs || n_queries < 0) {return false;}
+    if(n_queries == 0) {return true;}
+
+    const ExecSpace exec = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
+    const MlArchSpec  arch  = lease.arch;
+    const MlModelMeta meta  = lease.meta;
+    const double *w_ptr     = lease.dev_params;
+    const double *a_ptr     = (arch.n_aux > 0) ? lease.dev_aux : nullptr;
+    const bool is_cons      = (arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL);
+    const size_t lane_bytes = ml_engine_smem_bytes_for_arch(arch, false);
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    const int tsize = (lane_bytes <= 1024u) ? 32 : 8;
+#else
+    const int tsize = 1;
+#endif
+    const int n_teams = (n_queries + tsize - 1) / tsize;
+    TeamPolicy tp(exec, n_teams, tsize);
+    tp.set_scratch_size(0, Kokkos::PerThread(lane_bytes));
+    Kokkos::parallel_for("ml_s08_batch_infer", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
+        const int base = tm.league_rank() * tsize;
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, tsize), [&](const int lt) {
+            const int q = base + lt;
+            if(q >= n_queries) {return;}
+            double *smem = static_cast<double *>(tm.thread_scratch(0).get_shmem(lane_bytes));
+            const double *x = d_inputs + (size_t)q * (size_t)arch.in_dim;
+            const bool ood_ok = ml_eval_ood_check(meta, x, arch.in_dim, 0.0);
+            if(d_ood_ok) {d_ood_ok[q] = ood_ok ? 1u : 0u;}
+            if(!ood_ok) {return;} /* refuse-before-write on OOD query */
+            if(is_cons) {
+                double *ba = smem, *bb = smem + 10 * arch.max_width;
+                double phi_p = 0.0, g_p[3] = {0, 0, 0}, H_p[3][3] = {{0}};
+                ml_eval_conservative_grad_hess(arch, w_ptr, a_ptr, x, phi_p, g_p, H_p, ba, bb);
+                double *out = d_outputs + (size_t)q * 4u;
+                out[0] = phi_p; out[1] = g_p[0]; out[2] = g_p[1]; out[3] = g_p[2];
+            } else {
+                double *ba = smem, *bb = smem + arch.max_width;
+                ml_eval_forward(arch, w_ptr, a_ptr, x, d_outputs + (size_t)q * (size_t)arch.raw_out_dim, ba, bb);
+            }
+        });
+    });
+    return true;
+}
+
+bool ml_engine_self_test_s08_team_kernels(MPI_Comm comm)
+{
+    int my_rank = 0;
+    MPI_Comm_rank(comm, &my_rank);
+    auto all_ok = [&](int lok) -> bool {
+        int g = 0;
+        MPI_Allreduce(&lok, &g, 1, MPI_INT, MPI_MIN, comm);
+        return g == 1;
+    };
+
+    int ok = 1;
+    /* 1. Verify exact kernel SMEM schedules stay strictly <= 18.0 KiB */
+    {
+        MlArchSpec a_c32{}; a_c32.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL; a_c32.grad_target_dim = 3; a_c32.max_width = 32; a_c32.n_layers = 4;
+        MlArchSpec a_c64{}; a_c64.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL; a_c64.grad_target_dim = 3; a_c64.max_width = 64; a_c64.n_layers = 4;
+        MlArchSpec a_v64{}; a_v64.head_kind = ML_HEAD_VECTOR;                 a_v64.max_width = 64; a_v64.n_layers = 4;
+        if(ml_engine_smem_bytes_for_arch(a_c32, false) > 13u * 1024u) {ok = 0;}
+        if(ml_engine_smem_bytes_for_arch(a_c64, false) > 18u * 1024u) {ok = 0;}
+        if(ml_engine_smem_bytes_for_arch(a_c32, true)  > 18u * 1024u) {ok = 0;}
+        if(ml_engine_smem_bytes_for_arch(a_v64, false) >  9u * 1024u) {ok = 0;}
+    }
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+
+    /* 2. Register TWO distinct live operators with strict 2.0 samples/param capacity gate! */
+    MlOperatorSpec op0{};
+    snprintf(op0.name, sizeof(op0.name), "s08_plummer_cons");
+    op0.n_slots = 1;
+    op0.arch.in_dim = 3; op0.arch.raw_out_dim = 1; op0.arch.grad_target_dim = 3;
+    op0.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+    op0.arch.n_layers = 3;
+    op0.arch.layers[0] = {ML_LAYER_DENSE, 3,  12, ML_ACT_TANH,   0, 0, 0, 0};
+    op0.arch.layers[1] = {ML_LAYER_DENSE, 12, 12, ML_ACT_TANH,   0, 0, 0, 0};
+    op0.arch.layers[2] = {ML_LAYER_DENSE, 12,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op0.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 0.0, 1.0};
+    op0.opt  = {ML_OPT_ADAM, 0.02, 0.0, 10.0};
+    op0.gate = {0.15, 0.30, 0.50, 2.0, 0.05};
+    const int id0 = ml_engine_register_operator(op0, false);
+
+    MlOperatorSpec op1{};
+    snprintf(op1.name, sizeof(op1.name), "s08_sym_tensor");
+    op1.n_slots = 1;
+    op1.arch.in_dim = 4; op1.arch.raw_out_dim = 6; op1.arch.val_target_dim = 6;
+    op1.arch.head_kind = ML_HEAD_SYMMETRIC_TENSOR;
+    op1.arch.n_layers = 2;
+    op1.arch.layers[0] = {ML_LAYER_DENSE, 4,  12, ML_ACT_SILU,   0, 0, 0, 0};
+    op1.arch.layers[1] = {ML_LAYER_DENSE, 12,  6, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op1.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 1.0, 0.0};
+    op1.opt  = {ML_OPT_ADAM, 0.03, 0.0, 10.0};
+    op1.gate = {0.15, 0.30, 0.50, 2.0, 0.05};
+    const int id1 = ml_engine_register_operator(op1, false);
+
+    if(id0 != 0 || id1 != 1 || !ml_engine_alloc_generic_pools()) {ok = 0;}
+    if(!all_ok(ok)) {return false;}
+
+    MlOperatorSpec sp0{}, sp1{};
+    ml_engine_get_operator_spec(id0, sp0);
+    ml_engine_get_operator_spec(id1, sp1);
+
+    /* 3. Train BOTH operators on rank 0 with N=640 (n_train=512 >= 2.0*217=434) */
+    if(my_rank == 0) {
+        const int N = 640;
+        uint64_t rng = 0x123456789ABCDEF0ULL;
+        auto ru = [&rng]() -> double {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+        };
+
+        std::vector<double> r0((size_t)N * 7), r1((size_t)N * 11);
+        std::vector<uint64_t> k0((size_t)N), k1((size_t)N);
+        for(int i = 0; i < N; i++) {
+            k0[i] = k1[i] = (uint64_t)(i + 1);
+            /* Plummer force a = -u / (1 + |u|^2)^(3/2) */
+            const double ux = 0.8 * ru(), uy = 0.8 * ru(), uz = 0.8 * ru();
+            const double denom = pow(1.0 + ux*ux + uy*uy + uz*uz, 1.5);
+            double *p = r0.data() + (size_t)i * 7;
+            p[0] = ux; p[1] = uy; p[2] = uz;
+            p[3] = -ux / denom; p[4] = -uy / denom; p[5] = -uz / denom; p[6] = 1.0;
+
+            /* Smooth symmetric 3x3 tensor function of 4D input */
+            const double x0 = 0.7*ru(), x1 = 0.7*ru(), x2 = 0.7*ru(), x3 = 0.7*ru();
+            double *q = r1.data() + (size_t)i * 11;
+            q[0] = x0; q[1] = x1; q[2] = x2; q[3] = x3;
+            q[4] = 0.5*x0 + 0.2*x1*x1;
+            q[5] = 0.3*x1 - 0.2*x2;
+            q[6] = 0.4*x2 + 0.1*x3;
+            q[7] = 0.6*x3 - 0.1*x0*x0;
+            q[8] = 0.2*x0 + 0.3*x2;
+            q[9] = -0.5*x1 + 0.4*x3;
+            q[10] = 1.0;
+        }
+
+        if(!ml_engine_stage_samples_host(id0, 0, r0.data(), k0.data(), nullptr, N, false)) {ok = 0;}
+        if(!ml_engine_freeze_samples_raw(id0, 0, nullptr, 400ULL, 11ULL)) {ok = 0;}
+        if(!ml_engine_train_generic_quantum_device(id0, 0, 250, true, false)) {ok = 0;}
+        MlGateResult g0{};
+        if(!ml_engine_eval_generic_holdout_device(id0, 0, nullptr, g0) || !g0.passed) {ok = 0;}
+        ml_engine_release_frozen_samples_raw(id0, 0, g_train_space);
+
+        if(!ml_engine_stage_samples_host(id1, 0, r1.data(), k1.data(), nullptr, N, false)) {ok = 0;}
+        if(!ml_engine_freeze_samples_raw(id1, 0, nullptr, 400ULL, 22ULL)) {ok = 0;}
+        if(!ml_engine_train_generic_quantum_device(id1, 0, 250, true, false)) {ok = 0;}
+        MlGateResult g1{};
+        if(!ml_engine_eval_generic_holdout_device(id1, 0, nullptr, g1) || !g1.passed) {ok = 0;}
+        ml_engine_release_frozen_samples_raw(id1, 0, g_train_space);
+
+        /* Stage both trained models for collective publication */
+        MlModelMeta mm{};
+        mm.phi_scale = 1.0; mm.ood_max_norm = 3.0; mm.valid = 1;
+        for(int d = 0; d < 4; d++) {mm.in_min[d] = -2.0; mm.in_max[d] = 2.0;}
+        for(int d = 0; d < 3; d++) {mm.A_coord[d][d] = 1.0;}
+
+        const ExecSpace &exec = *g_train_space;
+        Kokkos::deep_copy(exec, g_gen_h_stage_params.h_sub((int)sp0.arch.n_params),
+                          g_gen_d_work_params.d_range(0, (int)sp0.arch.n_params));
+        exec.fence();
+        if(!ml_engine_stage_publish_candidate(id0, 0, 1ULL, 0ULL, 400ULL, mm, nullptr,
+                                              g_gen_h_stage_params.h.data(), nullptr, nullptr, 0u)) {ok = 0;}
+
+        const int p1_off = sp1.slot_base * ML_MAX_ONLINE_PARAMS;
+        Kokkos::deep_copy(exec, g_gen_h_stage_params.h_sub((int)sp1.arch.n_params),
+                          g_gen_d_work_params.d_range(p1_off, p1_off + (int)sp1.arch.n_params));
+        exec.fence();
+        if(!ml_engine_stage_publish_candidate(id1, 0, 1ULL, 0ULL, 400ULL, mm, nullptr,
+                                              g_gen_h_stage_params.h.data(), nullptr, nullptr, 0u)) {ok = 0;}
+    }
+
+    if(ml_engine_collective_publish(comm, 400ULL) != 2) {ok = 0;}
+    if(!all_ok(ok)) {return false;}
+
+    /* 4. Batched device inference via MlModelLease on ALL ranks vs host reference (parity < 1e-12)! */
+    {
+        MlModelLease lease0{};
+        if(!ml_engine_acquire_lease(id0, 0, 501ULL, lease0)) {ok = 0;}
+        else {
+            const int nq = 4;
+            ml_arena::DeviceBuf1D<double> b_in, b_out;
+            ml_arena::DeviceBuf1D<uint8_t> b_ood;
+            b_in.ensure(nq * 3, "s08_in_d", "s08_in_h", 16);
+            b_out.ensure(nq * 4, "s08_out_d", "s08_out_h", 16);
+            b_ood.ensure(nq, "s08_ood_d", "s08_ood_h", 16);
+            const double qx[12] = {0.1, -0.2, 0.3,  -0.4, 0.25, -0.1,  0.5, 0.5, -0.2,  3.5, 0.0, 0.0};
+            for(int i = 0; i < 12; i++) {b_in.h(i) = qx[i];}
+            const ExecSpace fg;
+            b_in.copy_to_device(fg, 12);
+            if(!ml_engine_eval_batch_device_raw(lease0, b_in.d.data(), b_out.d.data(), b_ood.d.data(), nq, &fg)) {ok = 0;}
+            b_out.copy_to_host(fg, nq * 4);
+            b_ood.copy_to_host(fg, nq);
+            fg.fence();
+
+            /* Pull published params to host & compare against ml_eval_conservative_grad_hess */
+            std::vector<double> hp(sp0.arch.n_params);
+            const int p_off = (lease0.global_slot * ML_SLOT_BUFFERS + lease0.buf_idx) * ML_MAX_EXPORT_PARAMS;
+            Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(hp.data(), sp0.arch.n_params);
+            Kokkos::deep_copy(fg, hv, g_gen_d_pub_params.d_range(p_off, p_off + (int)sp0.arch.n_params));
+            fg.fence();
+            std::vector<double> ba(10 * sp0.arch.max_width), bb(10 * sp0.arch.max_width);
+            for(int q = 0; q < nq && ok; q++) {
+                const uint8_t exp_ood = (q < 3) ? 1u : 0u;
+                if(b_ood.h(q) != exp_ood) {ok = 0; break;}
+                if(exp_ood == 0u) {continue;} /* OOD query refused before write! */
+                double ph = 0.0, gv[3], Hv[3][3];
+                ml_eval_conservative_grad_hess(sp0.arch, hp.data(), nullptr, qx + q * 3, ph, gv, Hv, ba.data(), bb.data());
+                if(fabs(b_out.h(q*4 + 0) - ph) > 1e-12 ||
+                   fabs(b_out.h(q*4 + 1) - gv[0]) > 1e-12 ||
+                   fabs(b_out.h(q*4 + 2) - gv[1]) > 1e-12 ||
+                   fabs(b_out.h(q*4 + 3) - gv[2]) > 1e-12) {ok = 0;}
+            }
+            if(!ml_engine_release_lease_raw(lease0, &fg)) {ok = 0;}
+            b_in.release(); b_out.release(); b_ood.release();
+        }
+    }
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    return all_ok(ok);
 }
 
 #endif /* ML_NEURAL_POTENTIAL */

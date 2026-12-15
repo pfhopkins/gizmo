@@ -24,6 +24,7 @@
 #endif
 
 #ifdef ML_NEURAL_POTENTIAL
+#include <mpi.h>
 #include "ml_backend.h"
 
 constexpr int ML_MLP_IN      = 3;
@@ -983,6 +984,357 @@ bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
                                           double &max_hess_err,
                                           double &max_param_grad_err,
                                           double &max_phys_err);
+
+/* ============================================================================
+ * S0-05: Device-Resident Data Plane, Reader Leases, Collective Publication,
+ *        OOD Envelope Gate, & Exact Memory Preflight
+ * ============================================================================ */
+
+constexpr int ML_SLOT_BUFFERS           = 3;    /* Triple-buffered immutable published-generation pool per slot */
+constexpr int ML_MAX_READER_INSTANCES   = 4;    /* Distinct foreground execution-instance event slots per buffer */
+constexpr int ML_MAX_SAMPLES_PER_SLICE  = 4096; /* Hard cap per double-buffered sample slice */
+constexpr int ML_MAX_WIN_PROPOSAL_PARTS = 8192; /* Bounded side-effect-free proposal-pass window scratch */
+constexpr int ML_WIN_PROPOSAL_BYTES     = 64;   /* Bytes per particle in window proposal scratch */
+constexpr int ML_ENGINE_N_TEAMS         = 16;   /* Partial team-gradient rows for 1 active training slot */
+
+struct MlSampleSliceMeta
+{
+    int      n_samples;
+    int      n_train;
+    int      n_hold;
+    int      stride;
+    uint64_t topology_epoch;
+    uint64_t split_seed;
+    uint64_t content_hash;
+    int      grouped;
+    int      frozen;
+    int      held_by_train;
+};
+
+/* Non-copyable, move-only reader lease handle (prevents double-release / stale refcount decrements). */
+struct MlModelLease
+{
+    int           op_id          = -1;
+    int           slot_id        = -1;
+    int           global_slot    = -1;
+    int           buf_idx        = -1;
+    int           reader_slot    = -1;
+    int           active         = 0;
+    int           host_sync_only = 0;
+    uint64_t      generation     = 0;
+    uint64_t      topology_epoch = 0;
+    uint64_t      content_hash   = 0;
+    MlArchSpec    arch{};
+    MlModelMeta   meta{};
+    const double *dev_params     = nullptr;
+    const double *dev_aux        = nullptr;
+    const double *host_aux       = nullptr;
+
+    MlModelLease() = default;
+    MlModelLease(const MlModelLease &) = delete;
+    MlModelLease &operator=(const MlModelLease &) = delete;
+    MlModelLease(MlModelLease &&o) noexcept
+        : op_id(o.op_id), slot_id(o.slot_id), global_slot(o.global_slot),
+          buf_idx(o.buf_idx), reader_slot(o.reader_slot), active(o.active),
+          host_sync_only(o.host_sync_only), generation(o.generation),
+          topology_epoch(o.topology_epoch), content_hash(o.content_hash),
+          arch(o.arch), meta(o.meta), dev_params(o.dev_params),
+          dev_aux(o.dev_aux), host_aux(o.host_aux)
+    {
+        o.active = 0;
+        o.dev_params = nullptr;
+        o.dev_aux = nullptr;
+        o.host_aux = nullptr;
+    }
+    MlModelLease &operator=(MlModelLease &&o) noexcept
+    {
+        if(this != &o) {
+            op_id = o.op_id; slot_id = o.slot_id; global_slot = o.global_slot;
+            buf_idx = o.buf_idx; reader_slot = o.reader_slot; active = o.active;
+            host_sync_only = o.host_sync_only; generation = o.generation;
+            topology_epoch = o.topology_epoch; content_hash = o.content_hash;
+            arch = o.arch; meta = o.meta; dev_params = o.dev_params;
+            dev_aux = o.dev_aux; host_aux = o.host_aux;
+            o.active = 0;
+            o.dev_params = nullptr;
+            o.dev_aux = nullptr;
+            o.host_aux = nullptr;
+        }
+        return *this;
+    }
+};
+
+struct MlPublishProposal
+{
+    int      op_id;
+    int      slot_id;
+    int      owner_rank;
+    int      has_opt_state;
+    uint64_t request_token;
+    uint64_t parent_generation;
+    uint64_t topology_epoch;
+    uint64_t content_hash;
+    uint32_t n_params;
+    uint32_t n_aux;
+    uint32_t opt_n_params;
+    uint32_t payload_bytes;
+};
+
+struct MlMemoryBudget
+{
+    size_t device_bytes;
+    size_t pinned_host_bytes;
+    int    n_slots_registered;
+};
+
+/* Portable device-callable OOD / validity envelope check (Contract Clause 3).
+ * Returns true iff x[0..dim-1] is finite, within [in_min, in_max] padded by ood_pad_frac,
+ * and ||x||_2 <= ood_max_norm (when ood_max_norm > 0). */
+KOKKOS_INLINE_FUNCTION
+static bool ml_eval_ood_check(const MlModelMeta &meta, const double *x, int dim, double ood_pad_frac = 0.0)
+{
+    if(!meta.valid || dim < 1 || dim > ML_MAX_DIM || x == nullptr) {return false;}
+    const double pad = (ood_pad_frac > 0.0) ? ood_pad_frac : 0.0;
+    double n2 = 0.0;
+    for(int d = 0; d < dim; d++) {
+        const double v = x[d];
+        if(!(v == v) || fabs(v) > 1.0e100) {return false;} /* NaN / Inf guard */
+        const double lo = meta.in_min[d];
+        const double hi = meta.in_max[d];
+        if(!(lo == lo) || !(hi == hi) || hi < lo) {return false;} /* Reject malformed/inverted envelope */
+        const double span = hi - lo;
+        const double margin = pad * (span > 1.0e-12 ? span : 1.0);
+        if(v < lo - margin || v > hi + margin) {return false;}
+        n2 += v * v;
+    }
+    if(meta.ood_max_norm > 0.0 && n2 > meta.ood_max_norm * meta.ood_max_norm) {return false;}
+    return true;
+}
+
+/* Canonical FNV-1a 64-bit hash and model content hash */
+uint64_t ml_fnv1a64_bytes(const void *data, size_t n_bytes, uint64_t seed = 14695981039346656037ULL);
+uint64_t ml_compute_model_content_hash(const char *op_name, int slot_id,
+                                       const MlArchSpec &arch, const MlModelMeta &meta,
+                                       const double *aux, const double *params,
+                                       const double *pub_m, const double *pub_v,
+                                       uint32_t opt_n_params);
+
+/* Exact simultaneous high-water memory budget & preflight hook */
+void ml_engine_compute_worst_case_budget(MlMemoryBudget &out);
+void ml_engine_compute_memory_budget(MlMemoryBudget &out);
+void ml_engine_preflight_bytes(long long *device_bytes, long long *pinned_host_bytes);
+
+/* Generic arena lifecycle (backed exclusively by ml_arena::DeviceOnlyBuf1D & PinnedBuf1D) */
+bool ml_engine_alloc_generic_pools(void);
+void ml_engine_release_generic_pools(void);
+
+/* Producer-synchronized deterministic sample collector & strictly disjoint train/holdout split */
+bool ml_engine_set_slot_owner(int op_id, int slot_id, int owner_rank);
+bool ml_engine_stage_samples_host(int op_id, int slot_id,
+                                  const double *records, const uint64_t *sort_keys,
+                                  const uint32_t *group_ids, int n_samples, bool grouped);
+bool ml_engine_freeze_samples_raw(int op_id, int slot_id, const void *prod_exec_space,
+                                  uint64_t topology_epoch, uint64_t split_seed,
+                                  MlSampleSliceMeta *out_meta = nullptr);
+bool ml_engine_gather_and_freeze_samples_raw(MPI_Comm comm, int op_id, int slot_id,
+                                             const void *prod_exec_space,
+                                             uint64_t topology_epoch, uint64_t split_seed,
+                                             MlSampleSliceMeta *out_meta = nullptr);
+bool ml_engine_release_frozen_samples_raw(int op_id, int slot_id, const void *train_exec_space = nullptr);
+bool ml_engine_get_frozen_slice_meta(int op_id, int slot_id, MlSampleSliceMeta &out);
+bool ml_engine_read_frozen_perm_host(int op_id, int slot_id, uint32_t *out_perm, int max_n, int &out_n);
+
+/* Host-serialized multi-instance reader leases on triple-buffered published pool */
+bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlModelLease &out_lease,
+                             bool host_sync_only = false);
+bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space);
+bool ml_engine_quiesce_slot_leases_raw(int op_id, int slot_id, const void *fg_exec_space = nullptr);
+
+/* All-rank collective publication boundary (5-step canonical protocol) */
+bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
+                                       uint64_t request_token, uint64_t parent_generation,
+                                       uint64_t topology_epoch, const MlModelMeta &meta,
+                                       const double *aux, const double *params,
+                                       const double *pub_m, const double *pub_v,
+                                       uint32_t opt_n_params);
+int  ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch);
+
+/* Self-test exercising S0-05 data plane, disjoint split, leases, collective publish, & preflight */
+bool ml_engine_self_test_s05_dataplane(MPI_Comm comm);
+
+/* ============================================================================
+ * S0-06: Bounded 128-Task Idle-GPU DAG Runtime (32 slots x 4 stages),
+ *        Anti-Starvation Coalescing, & Online Timed-Event Calibration
+ * ============================================================================ */
+
+constexpr int ML_DAG_N_STAGES  = 4;
+constexpr int ML_DAG_MAX_TASKS = ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES; /* 32 * 4 = 128 */
+
+enum MlDagStage : int {
+    ML_DAG_FREEZE        = 0,
+    ML_DAG_TRAIN_QUANTUM = 1,
+    ML_DAG_VALIDATE      = 2,
+    ML_DAG_PUBLISH       = 3
+};
+
+enum MlDagTaskState : int {
+    ML_TASK_EMPTY     = 0,
+    ML_TASK_QUEUED    = 1,
+    ML_TASK_RUNNING   = 2,
+    ML_TASK_DONE      = 3,
+    ML_TASK_CANCELLED = 4,
+    ML_TASK_FAILED    = 5
+};
+
+struct MlDagRequest
+{
+    uint64_t    topology_epoch;
+    uint64_t    split_seed;
+    int         total_steps;
+    int         quantum_steps;
+    double      priority;
+    int         warm_start;
+    uint32_t    n_aux;
+    double      aux[ML_MAX_AUX_PER_MODEL];
+    MlModelMeta meta;
+};
+
+struct MlDagSlotStatus
+{
+    uint64_t active_token;
+    int      chain_running;
+    int      has_coalesced_pending;
+    int      steps_done;
+    int      total_steps;
+    int      age_dispatches;
+    int      stage_state[ML_DAG_N_STAGES];
+    uint64_t stage_token[ML_DAG_N_STAGES];
+};
+
+struct MlDagStats
+{
+    long long submitted;
+    long long superseded_unstarted;
+    long long coalesced_while_running;
+    long long cancelled_tasks;
+    long long quanta_dispatched;
+    long long chains_completed;
+    long long chains_failed;
+    double    est_fixed_ms;
+    double    est_step_ms;
+};
+
+/* Submit or coalesce a 4-stage DAG chain for (op_id, slot_id).
+ * Returns monotonic request_token (>0) on acceptance, or 0 on refusal. */
+uint64_t ml_engine_dag_submit(int op_id, int slot_id, const MlDagRequest &req);
+
+/* Cancel any queued (or coalesced) chain for (op_id, slot_id) with token <= max_token (0 = all). */
+bool ml_engine_dag_cancel(int op_id, int slot_id, uint64_t max_token = 0ULL);
+
+/* Poll in-flight DAG quantum completion and advance ready stage transitions. */
+bool ml_engine_dag_poll(void);
+
+/* Dispatch at most one eligible DAG quantum onto the secondary execution space (or synchronously on CPU/OpenMP).
+ * Respects priority+aging, foreground idle check, and p25 idle-window duration budget. */
+bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget = false);
+
+/* Query DAG slot state and global runtime stats */
+bool ml_engine_dag_get_slot_status(int op_id, int slot_id, MlDagSlotStatus &out);
+void ml_engine_dag_get_stats(MlDagStats &out);
+void ml_engine_dag_reset(void);
+
+/* Self-test exercising S0-06 128-task DAG, supersession, anti-starvation coalescing, priority+aging, & contention */
+bool ml_engine_self_test_s06_dag(MPI_Comm comm);
+
+/* ============================================================================
+ * S0-07: Tail-Aware Admission Gate (med / p95 / max + capacity) &
+ *        Versioned Collective Restart (GML2)
+ * ============================================================================ */
+
+struct MlGateResult
+{
+    int    passed;
+    int    fail_reason; /* 0=ok, 1=insufficient_holdout, 2=capacity_ratio, 3=nonfinite, 4=med, 5=p95, 6=max */
+    double med;
+    double p95;
+    double emax;
+};
+
+/* Evaluate tail-aware admission gate over per-sample relative holdout errors e[0..n_hold-1]. */
+bool ml_eval_tail_admission_gate(const double *holdout_errs, int n_hold, int n_train,
+                                 uint32_t n_params, const MlGateSpec &gate,
+                                 MlGateResult &out);
+
+/* All-rank restart hooks (Contract Clause 7):
+ *  - ml_engine_before_restart_write(): drains secondary stream and freezes the exact published
+ *    generation map + pub_m/v prior to restart(0) serialization.
+ *  - ml_engine_save_gml2(FILE *fd) / ml_engine_load_gml2_staged(FILE *fd): per-rank I/O payload.
+ *  - ml_engine_after_restart_read(MPI_Comm comm): collective validation of schema, FNV-1a hashes,
+ *    rank consistency, and H2D completion before exposing restored models (discards working/DAG state). */
+void ml_engine_before_restart_write(void);
+bool ml_engine_save_gml2(FILE *fd);
+bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof = false);
+bool ml_engine_after_restart_read(MPI_Comm comm);
+
+/* Self-test exercising S0-07 tail-aware gate (5 positive-failure tests) + GML2 collective restart */
+bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm);
+
+/* ============================================================================
+ * S0-08: Cross-Platform Team-Tiled SMEM Generic Training, Holdout Validation,
+ *        & Batched Device Inference (<= 18.0 KiB/team, zero stack spills)
+ * ============================================================================ */
+
+/* Compute exact team-scratch SMEM bytes for an architecture (strictly <= 18.0 KiB/team). */
+size_t ml_engine_smem_bytes_for_arch(const MlArchSpec &arch, bool training);
+
+/* Run n_steps of generic device batched Adam in team-scratch SMEM over frozen_slice's n_train samples. */
+bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
+                                            bool init_weights, bool warm_start,
+                                            const double *aux_host = nullptr);
+
+/* Evaluate trained work_params on device over frozen_slice's disjoint n_hold samples + tail-aware gate. */
+bool ml_engine_eval_generic_holdout_device(int op_id, int slot_id,
+                                           const double *aux_host, MlGateResult &out_gate);
+
+/* Batched device inference via active MlModelLease (team-tiled SMEM, OOD-checked per query).
+ * Outputs:
+ *  - ML_HEAD_VECTOR / ML_HEAD_SYMMETRIC_TENSOR: raw_out_dim doubles per query
+ *  - ML_HEAD_CONSERVATIVE_POTENTIAL: 4 doubles per query [phi_hat, g_u[0], g_u[1], g_u[2]] */
+bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_inputs,
+                                     double *d_outputs, uint8_t *d_ood_ok, int n_queries,
+                                     const void *fg_exec_space = nullptr);
+
+/* Self-test exercising S0-08 SMEM budgets, 2-operator end-to-end generic device training,
+ * tail-aware holdout gating, collective publish, and batched device-vs-host parity. */
+bool ml_engine_self_test_s08_team_kernels(MPI_Comm comm);
+
+#ifdef KOKKOS_CORE_HPP
+inline bool ml_engine_freeze_samples(int op_id, int slot_id,
+                                     const Kokkos::DefaultExecutionSpace *prod_exec,
+                                     uint64_t topology_epoch, uint64_t split_seed,
+                                     MlSampleSliceMeta *out_meta = nullptr)
+{
+    return ml_engine_freeze_samples_raw(op_id, slot_id, static_cast<const void *>(prod_exec),
+                                        topology_epoch, split_seed, out_meta);
+}
+
+inline bool ml_engine_release_lease(MlModelLease &lease, const Kokkos::DefaultExecutionSpace *fg_exec)
+{
+    return ml_engine_release_lease_raw(lease, static_cast<const void *>(fg_exec));
+}
+
+inline bool ml_engine_release_frozen_samples(int op_id, int slot_id,
+                                             const Kokkos::DefaultExecutionSpace *train_exec = nullptr)
+{
+    return ml_engine_release_frozen_samples_raw(op_id, slot_id, static_cast<const void *>(train_exec));
+}
+
+inline bool ml_engine_quiesce_slot_leases(int op_id, int slot_id,
+                                          const Kokkos::DefaultExecutionSpace *fg_exec = nullptr)
+{
+    return ml_engine_quiesce_slot_leases_raw(op_id, slot_id, static_cast<const void *>(fg_exec));
+}
+#endif
 
 #endif /* ML_NEURAL_POTENTIAL */
 
