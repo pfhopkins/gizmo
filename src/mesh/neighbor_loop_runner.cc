@@ -542,6 +542,7 @@ template <typename Spec>
 static void nlr_apply_active_writebacks(const neighbor_loop_args& args, int first, int n,
                                         const typename Spec::AccumData *accums)
 {
+    OTH_HOST_ACQ_IF(n > 0 && (std::is_same_v<Spec, HydroForceSpec> || std::is_same_v<Spec, DensitySpec>));
     if constexpr (nlr_spec_writeback_writes_only_own_particle_v<Spec>) {
         const bool threaded = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n);
         (void) threaded;
@@ -8682,6 +8683,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         mode_d_copy_async_to_host(copy_space, host_dst, device_src, bytes);
         mode_d_record_copy(metadata_event, copy_space);
         while(mode_d_query_event(metadata_event) != GIZMO_GPU_EVENT_COMPLETE) {}
+        OTH_GPU_DEP();   /* a blocking wait implemented by polling */
         if(measure_split) {metadata_d2h_sync_s += MPI_Wtime() - t0;}
     };
     Kokkos::parallel_for("mode_d_flags_clear", Kokkos::RangePolicy<>(0, MODE_D_FLAGS), KOKKOS_LAMBDA(int k) {flags[k] = 0;});
@@ -8820,6 +8822,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         /* The pinned transport exposes the count Alltoall together with its
          * round setup (per-peer cursors and receive posting). */
         const double count_t0 = measure_split ? MPI_Wtime() : 0.0;
+#ifdef OTH_P0_SCOREBOARD
+        OthSplitScope oth_split_scope(OTH_DENSITY,
+                                      std::is_same_v<Spec, DensitySpec> && oth_split_enabled, true);
+#endif
         const int anomaly_round = X.begin_round(round, counts, S, q, r);
         if(measure_split && nt > 1) {alltoall_s += MPI_Wtime() - count_t0;}
         if(!anomaly_round) {
@@ -11722,6 +11728,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             if (!host_wb_ok) {all_sg_completed = false;}
         }
         if (host_wb_ok) {
+        OTH_HOST_ACQ_IF((std::is_same_v<Spec, DensitySpec>));
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             const NlrSubgroup& sgr = args.subgroups[sg];
             const int n_total = sgr.num_active_local;

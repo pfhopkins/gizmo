@@ -457,6 +457,7 @@ std::vector<int> density_build_active_list(void)
     }
 #endif
 
+    OTH_HOST_ACQ_IF(n_act > 0);
     if(!gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act)) {
         active_list_concat.reserve((size_t) n_act);
         for (int i : ActiveParticleList) {
@@ -2135,6 +2136,7 @@ void density(void)
             }
         }
         if (!prepass_done_gpu) {
+            OTH_HOST_ACQ_IF(n_act_pre > 0);
         const int pre_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_pre);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(pre_threaded)

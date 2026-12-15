@@ -116,6 +116,7 @@ static const int GPU_DRIFT_BATCH_SIZE = 32768;
    is the whole of the argument. */
 static void drift_particles_host_impl_(const int *idx, int n_idx, integertime time1, bool filter_ti)
 {
+    OTH_HOST_ACQ_IF(n_idx > 0);
     struct DriftKickTableView tables = drift_kick_table_view(DriftTable, GravKickTable,
             DriftTable_logTimeBegin, DriftTable_logTimeMax, All.Timebase_interval, All.ComovingIntegrationOn);
     struct EosTableView eos_tables = eos_tables_view();
@@ -530,6 +531,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
         return drift_batch_status_();
     }
     int *slot = needs_drift.data();
+    OTH_HOST_ACQ_IF(n_idx > 0);
     /* Threaded above a handful of indices: the full-drift site hands over every particle, and reading
        Ti_current out of the particle array is a strided pass over the whole of it, which is a large part
        of what running the drift in bulk is meant to remove. */
@@ -659,6 +661,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
         int batch_n = n_need - batch_start;
         if(batch_n > GPU_DRIFT_BATCH_SIZE) {batch_n = GPU_DRIFT_BATCH_SIZE;}
 
+        OTH_HOST_ACQ_IF(batch_n > 0);
         if(!particle_staging_gather(&batch, needs_drift.data() + batch_start, batch_n, P, CellP)) {
             /* The gather staged nothing. These particles still have to be drifted:
                leaving them behind is a wrong position, and the sites that early-return
@@ -684,6 +687,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
            particle whose Ti_current has advanced while its fields have not. On a
            scatter failure, fall back to host drift for this and remaining batches
            and do not reuse the slot for further staged batches. */
+        OTH_HOST_ACQ_IF(batch_n > 0);
         if(!particle_staging_scatter(&batch, P, CellP)) {
             drift_particles_host_(needs_drift.data() + batch_start, n_need - batch_start, time1);
             break;

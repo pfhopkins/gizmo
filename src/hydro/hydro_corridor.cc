@@ -138,6 +138,7 @@ static void corridor_import_unpack(int index, const char *src)
 
 void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
 {
+    OTH_SPLIT_REGION(OTH_CORRIDOR);
     if(!g_mg_needs_all_gas) {
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
         if(allow_compact) {
@@ -160,6 +161,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
     }
     (void)allow_compact;
     drift_local_gas_to_current_time();
+    OTH_HOST_ACQ_IF(N_gas > 0);
     std::vector<double> query_pos, query_h;
     query_pos.reserve(3 * (size_t)N_gas); query_h.reserve((size_t)N_gas);
     for(int i = 0; i < N_gas; i++) {
@@ -308,6 +310,7 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
         unscaled_ptr = device && device->d_radii ? device->d_radii : unscaled_radii->data();
         for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}
     } else {
+        OTH_HOST_ACQ_IF(n_rows > 0);
         for(int aa = 0; aa < n_rows; aa++) {
             query_radii[aa] = gsl_safety * (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
         }
@@ -371,6 +374,7 @@ static void corridor_refresh(const char *stage, bool values_current,
      * refresh. */
     if(!g_corridor_csr_valid) return;
     if(NTask <= 1) return;
+    OTH_SPLIT_REGION(OTH_CORRIDOR);
 
     /* FAST PATH: value-only in-place refresh of the existing ghost pool along
      * the provenance recorded at import (owners re-pack current P/CellP, or
@@ -394,11 +398,15 @@ static void corridor_refresh(const char *stage, bool values_current,
     if(plan_ready && rec) {
         const int range_id = (active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin)
                              ? GHOST_CORRIDOR_ACTIVE_GAS : GHOST_CORRIDOR_ALL_GAS;
+        /* The plan/range selection is collective. Even ranks with no peers
+         * must enter the split before the plan's rank-local early returns. */
+        OTH_SPLIT_START();
         if(ghost_corridor_plan_run(rec, range_id)) {return;}
     }
 
     if(rec && rec->prepare_host_pack) {rec->prepare_host_pack();}
     int same_pool = (ghost_pool_is_live() && ghost_provenance_epoch() == g_corridor_pool_epoch) ? 1 : 0;
+    OTH_SPLIT_START();
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
     if(same_pool) {
@@ -422,6 +430,7 @@ static void corridor_refresh(const char *stage, bool values_current,
      * Import side-effects (the new ghost provenance the neighbour index keys
      * on) happen inside the re-import itself, so no side-effect list is
      * maintained here. */
+    OTH_SPLIT_FINISH();
     const double gsl_safety = gizmo_ghost_safety_factor();
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, g_corridor_keep_for_substeps,
                                     &gizmo_sym_neighbor_list_device, 0, g_corridor_unscaled_radii.data());

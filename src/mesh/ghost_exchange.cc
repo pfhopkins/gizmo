@@ -2082,6 +2082,7 @@ static void gx_walk_export_discover(
     {
         /* Sender-scratch or index-array alloc failure is per-rank; agree collectively before the Alltoall. */
         int a_ok_local = (walk_alloc_ok && sc && sd && rc && rd) ? 1 : 0, a_ok_all = 0;
+        OTH_SPLIT_START();   /* the sender walk and send buffers are ready */
         MPI_Allreduce(&a_ok_local, &a_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(!a_ok_all) {
             gx_clear_and_trim_sender_scratch();
@@ -2508,6 +2509,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                 &local_queries, &n_local_queries, &q_bad);
         }
         if(!gpu_q_ok) {
+            OTH_HOST_ACQ_IF(search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0 && !ActiveParticleList.empty());
             auto requests = [&](long kk) {
                 const int i = ActiveParticleList[kk];
                 return i >= 0 && i < NumPart && P[i].Mass > 0 && ghost_type_passes((int)P[i].Type, request_mask);
@@ -4606,6 +4608,7 @@ int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
     }
 
     int all_ok = 0;
+    OTH_SPLIT_SCOPE(OTH_TSUB);
     MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!all_ok) {
         ghost_refresh_stride_plan_clear();
@@ -4747,6 +4750,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, const struct ghost_compact_re
                     if(gizmo_controlled_stop_local_reason() != NULL) {local_aborted = true;}
                 }
                 if(!local_aborted) {
+                    OTH_HOST_ACQ_IF(&plan == &g_corridor_plan);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, tot_send))
 #endif

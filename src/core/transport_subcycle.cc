@@ -1913,6 +1913,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     /* Always complete any overlapped GPU-direct ghost exchange launched by the previous
      * round's kick BEFORE any stop/flush/release branch so in-flight MPI requests are
      * drained exactly once and received wire payloads unpack into g_substep_dev_cells. */
+#ifdef OTH_P0_SCOREBOARD
+    /* Pending receives and sends can be rank-local. Align at the uniform
+     * substep entrance before testing for a pending exchange. */
+    OthSplitScope oth_split_scope(OTH_TSUB, oth_split_enabled && transport_sub > 0, true);
+#endif
     int async_ghost_completed = 0;
     if(ghost_refresh_stride_plan_has_pending_async()) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
@@ -1955,6 +1960,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+    OTH_SPLIT_FINISH();
     if(refreshed != GHOST_REFRESH_OK) {
         cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
@@ -1978,6 +1984,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
         static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack};
         if(gradient_record.bytes > 0) {
+            OTH_SPLIT_SCOPE(OTH_TSUB);
             int grad_refreshed = GHOST_REFRESH_OK;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
             if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {

@@ -736,6 +736,7 @@ let_build_attempt:
         gpu_fin_s += timediff(t_gpu_fin, my_second());
         const double t_aos_hmax = my_second();
         if(!gizmo_controlled_stop_local_reason()) {
+            OTH_HOST_ACQ_IF(Numnodestree > 0);
             const int hpt_ok = (gpu_refresh_hmax_per_type_soa_device_only(Numnodestree, /*complete=*/0) == 0) ? 1 : 0;
             if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0) == 0) {
                 if(!hpt_ok) {force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);}
@@ -766,6 +767,7 @@ let_build_attempt:
         if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
         gpu_fin_s += timediff(t_gpu_fin, my_second());
         const double t_aos_hmax = my_second();
+        OTH_HOST_ACQ_IF(Numnodestree > 0 && !gizmo_controlled_stop_local_reason());
         if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
         /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
          * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
@@ -796,6 +798,9 @@ let_build_attempt:
     tree_lifetime_compute();   /* the LET plans for it in every build; the source-reach map reuses it */
 #endif
     force_exchange_pseudodata_issue();
+#ifdef OTH_P0_SCOREBOARD
+    const double oth_let_t0 = my_second();
+#endif
     /* LET exchange returns a typed status + (on overflow) the foreign-node capacity the
      * receiver needed. The pseudodata Iallgatherv posted just above must still be
      * completed regardless, so no early return here. */
@@ -804,6 +809,10 @@ let_build_attempt:
     let_exchange_status_t let_status = let_run_exchange(&foreign_needed, mp == NULL && npart == NumPart);
 #else
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
+#endif
+#ifdef OTH_P0_SCOREBOARD
+    static double oth_tree_let_s = 0;
+    oth_tree_let_s += timediff(oth_let_t0, my_second());
 #endif
     gpu_topology_build_release_leaf_chain();
     const double t_pub = my_second();
@@ -1043,6 +1052,14 @@ let_build_attempt:
         printf(" ..Tree pub split (rank0, cum s): pseudo %.2f allred %.2f scatter %.2f fin %.2f resum %.2f shadow %.2f stop=%.2f modeb %.2f srm %.2f other %.2f | lazy_mat=%llu\n",
                g_pub_pseudo_s, g_pub_allred_s, g_pub_scatter_s, g_pub_fin_s, g_pub_resum_s,
                g_pub_shadow_s, g_pub_stop_s, g_pub_modeb_s, g_pub_srm_s, pub_other_s, let_foreign_aos_mat_count());
+#ifdef OTH_P0_SCOREBOARD
+        static long long builds;
+        if(++builds <= 3 || builds % 5 == 0) {
+            printf("W0_TREEBUILD_CUM (rank0, n=%lld): single=%.3f gpu_fin=%.3f wb_aos_hmax=%.3f let=%.3f pseudo=%.3f post=%.3f srm=%.3f\n",
+                   builds, tree_phase_cum[0], tree_phase_cum[1], tree_phase_cum[2], oth_tree_let_s,
+                   g_pub_pseudo_s, tree_phase_cum[3] - g_pub_pseudo_s - g_pub_srm_s, g_pub_srm_s);
+        }
+#endif
         fflush(stdout);
     }
     return Numnodestree;

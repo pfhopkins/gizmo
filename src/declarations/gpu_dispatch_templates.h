@@ -271,6 +271,10 @@ inline void gizmo_gpu_kernel_launch_async(const Kokkos::DefaultExecutionSpace &s
 }
 
 enum GizmoGpuEventStatus {GIZMO_GPU_EVENT_NOT_READY = 0, GIZMO_GPU_EVENT_COMPLETE = 1, GIZMO_GPU_EVENT_ERROR = 2};
+#ifdef OTH_P0_SCOREBOARD
+double timing_breakdown_evt_wait_begin(void);
+void timing_breakdown_evt_wait_end(double t0);
+#endif
 
 struct GizmoGpuEvent {
 #if defined(KOKKOS_ENABLE_CUDA)
@@ -284,7 +288,17 @@ struct GizmoGpuEvent {
         const cudaError_t last = cudaGetLastError();
         return (last == cudaSuccess || last == cudaErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
-    int synchronize() const {return (event && cudaEventSynchronize(event) != cudaSuccess) ? 1 : 0;}
+    int synchronize() const {
+        if(!event) {return 0;}
+#ifdef OTH_P0_SCOREBOARD
+        const double tb_t0 = timing_breakdown_evt_wait_begin();
+        const int rc = (cudaEventSynchronize(event) != cudaSuccess) ? 1 : 0;
+        timing_breakdown_evt_wait_end(tb_t0);
+        return rc;
+#else
+        return (cudaEventSynchronize(event) != cudaSuccess) ? 1 : 0;
+#endif
+    }
     void destroy() {if(event) {cudaEventDestroy(event); event = nullptr;}}
     int create_timed() {return (cudaEventCreate(&event) == cudaSuccess) ? 0 : 1;}
     static int error_pending() {return cudaPeekAtLastError() != cudaSuccess;}
@@ -302,7 +316,17 @@ struct GizmoGpuEvent {
         const hipError_t last = hipGetLastError();
         return (last == hipSuccess || last == hipErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
-    int synchronize() const {return (event && hipEventSynchronize(event) != hipSuccess) ? 1 : 0;}
+    int synchronize() const {
+        if(!event) {return 0;}
+#ifdef OTH_P0_SCOREBOARD
+        const double tb_t0 = timing_breakdown_evt_wait_begin();
+        const int rc = (hipEventSynchronize(event) != hipSuccess) ? 1 : 0;
+        timing_breakdown_evt_wait_end(tb_t0);
+        return rc;
+#else
+        return (hipEventSynchronize(event) != hipSuccess) ? 1 : 0;
+#endif
+    }
     void destroy() {if(event) {(void) hipEventDestroy(event); event = nullptr;}}
     int create_timed() {return (hipEventCreate(&event) == hipSuccess) ? 0 : 1;}
     static int error_pending() {return hipPeekAtLastError() != hipSuccess;}

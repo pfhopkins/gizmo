@@ -5659,6 +5659,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
     {offset_recv[i] = offset_recv[i - 1] + count_recv[i - 1];}
 
 
+  OTH_SPLIT_SCOPE(OTH_DOMAIN);
 #if !defined(CHIMES)
   const unsigned long long cap_min = s_exch_cap_min;
   if(!any_staged)
@@ -5861,6 +5862,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
 #ifdef GALSF_RESOLVEDISM_RECORDS
   single_star_xfer_finish(ssx, P, offset_recv, count_recv); /* the star records, after the particles on either exchange path (non-blocking or the blocking fallback) */
 #endif
+  OTH_SPLIT_FINISH();
   g_domain_phase_diag.exch_mpi += timediff(exch_mpi_t0, my_second());
   const double exch_post_t0 = my_second();
   NumPart += count_get;

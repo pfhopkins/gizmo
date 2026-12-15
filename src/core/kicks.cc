@@ -49,6 +49,11 @@ void do_first_halfstep_kick(void)
     if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0))
 #endif
     {
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    OTH_HOST_ACQ_IF(NumPart > 0);
+#else
+    OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
+#endif
 #ifdef _OPENMP
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
@@ -141,6 +146,11 @@ void do_second_halfstep_kick(void)
     if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1))
 #endif
     {
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    OTH_HOST_ACQ_IF(NumPart > 0);
+#else
+    OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
+#endif
 #ifdef _OPENMP
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
@@ -273,6 +283,7 @@ void apply_long_range_kick(integertime tstart, integertime tend)
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
     if(gpu_pm_kick_run(NumPart, dt_gravkick)) {return;}
+    OTH_HOST_ACQ_IF(NumPart > 0);
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     std::vector<int> pm_dilated_stars;
 #endif

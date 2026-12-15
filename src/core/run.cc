@@ -772,7 +772,7 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s)
 /* These phases are charged to CPU_COOLINGSFR outside the cooling and SF kernels. */
 #if defined(COOLING) || defined(NUCLEAR_NETWORK) || defined(COOL_DISK_BETA) || \
     defined(CBE_INTEGRATOR_COLLISIONS) || defined(COOL_PLANET_HEATING)
-static void poll_cooling_stop_and_charge()
+static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = false)
 {
     static long long calls = 0;
     static double stop_poll_s = 0.0;
@@ -781,8 +781,12 @@ static void poll_cooling_stop_and_charge()
 #else
     const bool time_poll = ThisTask == 0;
 #endif
+#ifdef OTH_P0_SCOREBOARD
+    OthSplitScope oth_split_scope(OTH_COOLING, after_cooling && oth_split_enabled, true);
+#endif
     const double t0 = time_poll ? MPI_Wtime() : 0.0;
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
+    OTH_SPLIT_FINISH();
     if(time_poll) {
         stop_poll_s += MPI_Wtime() - t0;
         if(++calls % 100 == 0) {
@@ -906,7 +910,7 @@ void calculate_non_standard_physics(void)
 #endif
         cooling_parent_routine();
     }
-    poll_cooling_stop_and_charge();
+    poll_cooling_stop_and_charge(true);
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
@@ -946,11 +950,11 @@ void calculate_non_standard_physics(void)
 
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
-    poll_cooling_stop_and_charge(); // finish time calc for SFR+cooling
+    poll_cooling_stop_and_charge(true); // finish time calc for SFR+cooling
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //
-    poll_cooling_stop_and_charge();
+    poll_cooling_stop_and_charge(true);
 #endif
 #ifdef CBE_INTEGRATOR_COLLISIONS
     cbe_collision_parent_routine(); // operator-split intra-cell CBE collision operators (relax basis DF toward local Maxwellian, etc.) //
@@ -1496,17 +1500,23 @@ static int g_cpu_log_force_print = 0;
 extern "C" void gizmo_cpu_log_request_force_print(void) { g_cpu_log_force_print = 1; }
 extern "C" int  gizmo_cpu_log_consume_force_print(void) { int v = g_cpu_log_force_print; g_cpu_log_force_print = 0; return v; }
 
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
 /* Rank 0: per-task means of the breakdown of each bucket since this run started (gpu, wait, omp, launches,
  * fences, and the bucket's wall time as the last field).  Not in the restart files, unlike All.CPU_Sum. */
 static double tb_sum[CPU_PARTS][TIMING_BREAKDOWN_FIELDS + 1];
+#ifdef OTH_P0_SCOREBOARD
+static double oth_max_wall[CPU_PARTS];
+#endif
 #endif
 
 void write_cpu_log(void)
 {
   double max_CPU_Step[CPU_PARTS], avg_CPU_Step[CPU_PARTS], t0, t1, tsum; int i; t0=0; t1=0; tsum=0;
   cpu_charge(CPU_MISC, measure_time());
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#ifdef OTH_P0_SCOREBOARD
+  timing_breakdown_set_mpi_suppress(1);
+#endif
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
   static double tb_step_avg[CPU_PARTS][TIMING_BREAKDOWN_FIELDS];
   {
     double tb_step_local[CPU_PARTS][TIMING_BREAKDOWN_FIELDS];
@@ -1546,8 +1556,68 @@ void write_cpu_log(void)
     wall_prev = wall_now;
   }
 
+#ifdef OTH_P0_SCOREBOARD
+  /* The CPU log closes the interval at the *next* sync point. Retain the
+     active count from the start of that interval and omit the startup sample. */
+  static long long previous_active, intervals = -1;
+  const long long step_active = previous_active;
+  previous_active = GlobNumForceUpdate;
+  const bool report = ++intervals > 0 && intervals % 100 == 0;
+  const bool report_split = report && oth_split_enabled;
+  double local[CPU_PARTS + 2 + OTH_SPLIT_FIELDS], maxima[CPU_PARTS + 2 + OTH_SPLIT_FIELDS],
+         sums[CPU_PARTS + 2 + OTH_SPLIT_FIELDS];
+  memcpy(local, CPU_Step, sizeof(CPU_Step));
+  local[CPU_PARTS] = oth_dep_depth;
+  local[CPU_PARTS + 1] = oth_host_acq;
+  oth_dep_depth = oth_host_acq = 0;
+  if(report_split) {memcpy(local + CPU_PARTS + 2, oth_split_totals, sizeof(oth_split_totals));}
+  const int count = CPU_PARTS + 2 + (report_split ? OTH_SPLIT_FIELDS : 0);
+  MPI_Reduce(local, sums, count, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+  if(report) {oth_mem_peaks(&local[CPU_PARTS], &local[CPU_PARTS + 1]);}
+  MPI_Reduce(local, maxima, (report ? count : CPU_PARTS), MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+  if(ThisTask == 0) {
+      memcpy(max_CPU_Step, maxima, sizeof(max_CPU_Step));
+      memcpy(avg_CPU_Step, sums, sizeof(avg_CPU_Step));
+      static double dep_total, host_total;
+      static struct {long long steps; double dep, host;} bins[4];
+      if(intervals > 0) {
+          const double dep = sums[CPU_PARTS] / NTask, host = sums[CPU_PARTS + 1] / NTask;
+          const int bin = step_active <= 256 ? 0 : step_active <= 4096 ? 1 : step_active <= 65536 ? 2 : 3;
+          ++bins[bin].steps;
+          bins[bin].dep += dep;
+          bins[bin].host += host;
+          dep_total += dep;
+          host_total += host;
+          fprintf(FdCPU, "..oth_step step=%lld nactive=%lld dep_depth=%.2f host_acq=%.2f cum_dep_depth=%.2f cum_host_acq=%.2f\n",
+                  (long long)All.NumCurrentTiStep - 1, step_active, dep, host, dep_total, host_total);
+      }
+      if(report) {
+          static const char *bin_name[] = {"tiny", "small", "med", "large"};
+          printf("..oth_burndown intervals=%lld kokkos_hbm_peak_MiB=%.3f kokkos_pinned_peak_MiB=%.3f [steps,dep_depth/step,host_acq/step]",
+                 intervals, maxima[CPU_PARTS] / 1048576., maxima[CPU_PARTS + 1] / 1048576.);
+          for(int b = 0; b < 4; b++) {
+              const auto &bin = bins[b];
+              printf(" %s=%lld,%.2f,%.2f", bin_name[b], bin.steps,
+                     bin.steps ? bin.dep / bin.steps : 0., bin.steps ? bin.host / bin.steps : 0.);
+          }
+          printf("\n");
+      }
+      if(report_split) {
+          static const char *boundary[] = {"tsub_ghost", "gi_corridor", "density", "treebuild", "domain", "cooling"};
+          printf("..oth_barrier_split intervals=%lld [skew_s(max/mean),comm_s(max/mean)]", intervals);
+          for(int b = 0; b < OTH_SPLIT_COUNT; b++) {
+              const int s = CPU_PARTS + 2 + 2 * b;
+              printf(" %s=%.6f/%.6f,%.6f/%.6f", boundary[b],
+                     maxima[s], sums[s] / NTask, maxima[s+1], sums[s+1] / NTask);
+          }
+          printf("\n");
+      }
+      if(report) {fflush(stdout);}
+  }
+#else
   MPI_Reduce(CPU_Step, max_CPU_Step, CPU_PARTS, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
   MPI_Reduce(CPU_Step, avg_CPU_Step, CPU_PARTS, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+#endif
 
   if(ThisTask == 0)
     {
@@ -1587,16 +1657,19 @@ void write_cpu_log(void)
     if(ThisTask == 0)
     {
         for(i = 0; i < CPU_PARTS; i++) {All.CPU_Sum[i] += avg_CPU_Step[i];}
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
         for(i = 0; i < CPU_PARTS; i++)
         {
             for(int f = 0; f < TIMING_BREAKDOWN_FIELDS; f++) {tb_step_avg[i][f] /= NTask; tb_sum[i][f] += tb_step_avg[i][f];}
             tb_sum[i][TIMING_BREAKDOWN_FIELDS] += avg_CPU_Step[i];
+#ifdef OTH_P0_SCOREBOARD
+            oth_max_wall[i] += max_CPU_Step[i];
+#endif
         }
 #endif
     }
 
-#ifndef OUTPUT_ADDITIONAL_RUNINFO
+#if !defined(OUTPUT_ADDITIONAL_RUNINFO) && !defined(OTH_P0_SCOREBOARD)
     /* Default trigger: fire on global timesteps. Step-15 optimization addition:
      * also fire on steps where domain decomposition just ran (set via
      * gizmo_cpu_log_request_force_print() in the run.cc step loop) — those
@@ -1698,15 +1771,27 @@ void write_cpu_log(void)
           {"tree update",   {CPU_FORCE_UPDATE_TREE, -1}},
           {"misc",          {CPU_MISC, -1}},
       };
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
       {
         double step_total[TIMING_BREAKDOWN_FIELDS] = {0};
         for(i = 1; i < CPU_PARTS; i++) {for(int f = 0; f < TIMING_BREAKDOWN_FIELDS; f++) {step_total[f] += tb_step_avg[i][f];}}
+#ifdef OTH_P0_SCOREBOARD
+        fprintf(FdCPU, "this step: avg_wall %.3f s, max_wall %.3f s, gpu_kern %.3f s, gpu_wait %.3f s, evt_wait %.3f s, mpi_coll %.3f s, mpi_p2p %.3f s, barrier_skew %.3f s, host_omp %.3f s, launches %.0f, fences %.0f\n",
+                avg_CPU_Step[0], max_CPU_Step[0], step_total[TIMING_BREAKDOWN_GPU], step_total[TIMING_BREAKDOWN_WAIT],
+                step_total[TIMING_BREAKDOWN_EVT_WAIT], step_total[TIMING_BREAKDOWN_MPI_COLL], step_total[TIMING_BREAKDOWN_MPI_P2P],
+                step_total[TIMING_BREAKDOWN_BARRIER_SKEW], step_total[TIMING_BREAKDOWN_OMP], step_total[TIMING_BREAKDOWN_LAUNCHES],
+                step_total[TIMING_BREAKDOWN_FENCES]);
+        fprintf(FdCPU, "%-14s%10s  %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %10s %9s\n",
+                "", "cum_wall", "", "max_wall", "step_avg", "step_max", "gpu_kern", "gpu_wait", "evt_wait",
+                "mpi_coll", "mpi_p2p", "barrier", "host_omp", "host_1thr", "launches", "fences");
+        fprintf(FdCPU, "Wall maxima for grouped rows sum the constituent bucket maxima.\n");
+#else
         fprintf(FdCPU, "this step, mean per task: wall %.3f s, gpu_kern %.3f s, gpu_wait %.3f s, host_omp %.3f s, launches %.0f, fences %.0f\n",
                 avg_CPU_Step[0], step_total[TIMING_BREAKDOWN_GPU], step_total[TIMING_BREAKDOWN_WAIT], step_total[TIMING_BREAKDOWN_OMP],
                 step_total[TIMING_BREAKDOWN_LAUNCHES], step_total[TIMING_BREAKDOWN_FENCES]);
         fprintf(FdCPU, "%-14s%10s  %6s %9s %9s %9s %9s %10s %9s   (since this run started)\n",
                 "", "wall", "", "gpu_kern", "gpu_wait", "host_omp", "host_1thr", "launches", "fences");
+#endif
       }
 #endif
       for(size_t r = 0; r < sizeof(rows) / sizeof(rows[0]); r++)
@@ -1714,15 +1799,32 @@ void write_cpu_log(void)
           double wall = 0;
           for(int k = 0; rows[r].bucket[k] >= 0; k++) {wall += All.CPU_Sum[rows[r].bucket[k]];}
           fprintf(FdCPU, "%-14s%10.2f  %5.1f%%", rows[r].label, wall, (rows[r].bucket[0] == CPU_ALL) ? 100.0 : wall / All.CPU_Sum[CPU_ALL] * 100);
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
           double sum[TIMING_BREAKDOWN_FIELDS + 1] = {0};
           for(int k = 0; rows[r].bucket[k] >= 0; k++)
           {
               const int b0 = rows[r].bucket[k], b1 = (b0 == CPU_ALL) ? CPU_PARTS : b0 + 1;   /* CPU_ALL: every bucket */
               for(int b = (b0 == CPU_ALL) ? 1 : b0; b < b1; b++) {for(int f = 0; f <= TIMING_BREAKDOWN_FIELDS; f++) {sum[f] += tb_sum[b][f];}}
           }
+#ifdef OTH_P0_SCOREBOARD
+          double step_avg = 0, step_max = 0, cum_max = 0;
+          for(int k = 0; rows[r].bucket[k] >= 0; k++) {
+              const int b = rows[r].bucket[k];   /* grouped rows sum their constituent bucket maxima */
+              step_avg += avg_CPU_Step[b];
+              step_max += max_CPU_Step[b];
+              cum_max += oth_max_wall[b];
+          }
+          const double host_1thr = sum[TIMING_BREAKDOWN_FIELDS] - sum[TIMING_BREAKDOWN_WAIT] - sum[TIMING_BREAKDOWN_OMP]
+              - sum[TIMING_BREAKDOWN_EVT_WAIT] - sum[TIMING_BREAKDOWN_MPI_COLL] - sum[TIMING_BREAKDOWN_MPI_P2P]
+              - sum[TIMING_BREAKDOWN_BARRIER_SKEW];
+          fprintf(FdCPU, " %9.2f %9.4f %9.4f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %10.0f %9.0f",
+                  cum_max, step_avg, step_max, sum[TIMING_BREAKDOWN_GPU], sum[TIMING_BREAKDOWN_WAIT], sum[TIMING_BREAKDOWN_EVT_WAIT],
+                  sum[TIMING_BREAKDOWN_MPI_COLL], sum[TIMING_BREAKDOWN_MPI_P2P], sum[TIMING_BREAKDOWN_BARRIER_SKEW], sum[TIMING_BREAKDOWN_OMP],
+                  host_1thr, sum[TIMING_BREAKDOWN_LAUNCHES], sum[TIMING_BREAKDOWN_FENCES]);
+#else
           fprintf(FdCPU, " %9.2f %9.2f %9.2f %9.2f %10.0f %9.0f", sum[TIMING_BREAKDOWN_GPU], sum[TIMING_BREAKDOWN_WAIT], sum[TIMING_BREAKDOWN_OMP],
                   sum[TIMING_BREAKDOWN_FIELDS] - sum[TIMING_BREAKDOWN_WAIT] - sum[TIMING_BREAKDOWN_OMP], sum[TIMING_BREAKDOWN_LAUNCHES], sum[TIMING_BREAKDOWN_FENCES]);
+#endif
 #endif
           fprintf(FdCPU, "\n");
       }
@@ -1730,6 +1832,9 @@ void write_cpu_log(void)
     fprintf(FdCPU, "\n");
     fflush(FdCPU);
     }
+#ifdef OTH_P0_SCOREBOARD
+    timing_breakdown_set_mpi_suppress(0);
+#endif
 }
 
 

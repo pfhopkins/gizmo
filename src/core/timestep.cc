@@ -248,6 +248,7 @@ void find_timesteps(void)
     }
 
     /* Now assign new timesteps (preserving exact incremental timebin chain order). */
+    OTH_HOST_ACQ_IF(n_steps > 0);
     for(long k_act = 0; k_act < n_steps; k_act++)
     {
         i = ActiveParticleList[k_act];

@@ -56,6 +56,22 @@
    allocations, and the high-water needs an atomic compare-max. */
 static std::atomic<long long> g_kok_current{0};
 static std::atomic<long long> g_kok_highwater{0};
+#ifdef OTH_P0_SCOREBOARD
+enum {OTH_MEM_HBM, OTH_MEM_PINNED, OTH_MEM_SPACES};
+static std::atomic<long long> oth_mem_current[OTH_MEM_SPACES], oth_mem_highwater[OTH_MEM_SPACES];
+
+static int oth_mem_space(const char *name, int space)
+{
+    if(space == GIZMO_KOKSPACE_DEVICE) {return OTH_MEM_HBM;}
+    return strstr(name, "HostPinned") || strstr(name, "HOST_PINNED") ? OTH_MEM_PINNED : -1;
+}
+
+void oth_mem_peaks(double *hbm, double *pinned)
+{
+    *hbm = oth_mem_highwater[OTH_MEM_HBM].load(std::memory_order_relaxed);
+    *pinned = oth_mem_highwater[OTH_MEM_PINNED].load(std::memory_order_relaxed);
+}
+#endif
 
 /* Bucket x space counters (row-major bucket x space, same layout the accessor emits). */
 static std::atomic<long long> g_bucket_cur[GIZMO_KOKCELL_COUNT];
@@ -115,7 +131,16 @@ static void gizmo_kok_on_alloc(Kokkos::Tools::SpaceHandle space, const char *lab
     long long hw = g_kok_highwater.load(std::memory_order_relaxed);
     while(cur > hw && !g_kok_highwater.compare_exchange_weak(hw, cur, std::memory_order_relaxed)) {}
 
-    int cell = classify_bucket(label) * GIZMO_KOKSPACE_COUNT + classify_space(space.name);
+    const int space_id = classify_space(space.name);
+    int cell = classify_bucket(label) * GIZMO_KOKSPACE_COUNT + space_id;
+#ifdef OTH_P0_SCOREBOARD
+    const int mem = oth_mem_space(space.name, space_id);
+    if(mem >= 0) {
+        const long long cur_bytes = oth_mem_current[mem].fetch_add(size, std::memory_order_relaxed) + size;
+        long long peak = oth_mem_highwater[mem].load(std::memory_order_relaxed);
+        while(cur_bytes > peak && !oth_mem_highwater[mem].compare_exchange_weak(peak, cur_bytes, std::memory_order_relaxed)) {}
+    }
+#endif
     long long bcur = g_bucket_cur[cell].fetch_add((long long) size, std::memory_order_relaxed) + (long long) size;
     long long bhw = g_bucket_hw[cell].load(std::memory_order_relaxed);
     while(bcur > bhw && !g_bucket_hw[cell].compare_exchange_weak(bhw, bcur, std::memory_order_relaxed)) {}
@@ -124,7 +149,12 @@ static void gizmo_kok_on_alloc(Kokkos::Tools::SpaceHandle space, const char *lab
 static void gizmo_kok_on_free(Kokkos::Tools::SpaceHandle space, const char *label, const void *, uint64_t size)
 {
     g_kok_current.fetch_sub((long long) size, std::memory_order_relaxed);
-    int cell = classify_bucket(label) * GIZMO_KOKSPACE_COUNT + classify_space(space.name);
+    const int space_id = classify_space(space.name);
+    int cell = classify_bucket(label) * GIZMO_KOKSPACE_COUNT + space_id;
+#ifdef OTH_P0_SCOREBOARD
+    const int mem = oth_mem_space(space.name, space_id);
+    if(mem >= 0) {oth_mem_current[mem].fetch_sub(size, std::memory_order_relaxed);}
+#endif
     g_bucket_cur[cell].fetch_sub((long long) size, std::memory_order_relaxed);
 }
 
@@ -155,6 +185,9 @@ extern "C" const char *gizmo_kokkos_mem_unknown_space_name(void)
 }
 
 #else  /* callback API unavailable on this backend */
+#ifdef OTH_P0_SCOREBOARD
+void oth_mem_peaks(double *hbm, double *pinned) {*hbm = *pinned = -1;}
+#endif
 
 extern "C" void      gizmo_kokkos_mem_register(void)        {}
 extern "C" int       gizmo_kokkos_mem_available(void)       {return 0;}

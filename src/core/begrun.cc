@@ -3648,7 +3648,15 @@ void read_parameter_file(char *fname)
         if(All.OutputListOn && errorFlag == 0) {errorFlag += read_outputlist(All.OutputListFilename);} else {All.OutputListLength = 0;}
     }
 
+#ifdef OTH_P0_SCOREBOARD
+    const char *split = ThisTask == 0 ? getenv("GIZMO_OTH_BARRIER_SPLIT") : NULL;
+    int status[2] = {errorFlag, split && strcmp(split, "1") == 0};
+    MPI_Bcast(status, 2, MPI_INT, 0, MPI_COMM_WORLD);
+    errorFlag = status[0];
+    oth_split_enabled = status[1] && NTask > 1;
+#else
     MPI_Bcast(&errorFlag, 1, MPI_INT, 0, MPI_COMM_WORLD);
+#endif
 
     if(errorFlag)
     {

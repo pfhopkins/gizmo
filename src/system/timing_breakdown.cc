@@ -27,6 +27,11 @@
  * initialized.  Fences Kokkos adds anyway (a tool library loaded through Kokkos' own options can ask for them)
  * are counted and reported, since they change the timings being measured.
  *
+ * OTH_P0_SCOREBOARD adds raw event waits and outer PMPI calls to the ledger.
+ * Barrier split times residence in a diagnostic barrier as an arrival-skew
+ * proxy and sums time inside MPI calls after release. Progress outside MPI
+ * (including overlapped GPU work) remains outside the communication measure.
+ *
  * Memory: the pending events of one step (emptied at the end of every step) and a fixed pool of
  * TB_SLOTS event pairs; kernels launched while the pool is full are counted but not timed (reported). */
 
@@ -42,7 +47,11 @@
 #include "../core/proto.h"
 #include "../declarations/gpu_dispatch_templates.h"
 
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
+
+#if defined(OTH_P0_SCOREBOARD) && defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #if defined(_OPENMP) && defined(__has_include)
 #if __has_include(<omp-tools.h>)
@@ -53,7 +62,11 @@
 
 namespace KT = Kokkos::Tools::Experimental;
 
-enum {TB_KIND_KERNEL = 0, TB_KIND_FENCE = 1, TB_KIND_COPY = 2, TB_KIND_OMP = 3};
+enum {TB_KIND_KERNEL = 0, TB_KIND_FENCE = 1, TB_KIND_COPY = 2, TB_KIND_OMP = 3
+#ifdef OTH_P0_SCOREBOARD
+    , TB_KIND_EVT_WAIT, TB_KIND_MPI_COLL, TB_KIND_MPI_P2P, TB_KIND_BARRIER_SKEW
+#endif
+};
 struct TbRecord {double t; double dur; int kind; int slot;};   /* host stamp [s], host duration [s], kind, event-pair slot or -1 */
 
 #define TB_SLOTS 4096                       /* event pairs of kernels whose device time is not yet read */
@@ -187,6 +200,10 @@ static void tb_end_fence(const uint64_t handle)
 {
     if(!handle) {return;}
     const double dur = tb_wait_end();
+#ifdef OTH_P0_SCOREBOARD
+    if(dur < 0) {return;}   /* nested fence or OpenMP region */
+    OTH_GPU_DEP();
+#endif
     tb_append(my_second() - (dur > 0 ? dur : 0), (dur > 0 ? dur : 0), TB_KIND_FENCE, -1);
 }
 
@@ -303,10 +320,16 @@ void timing_breakdown_charge(int bucket, double dt)
         double *acc = tb_step[bucket];
         switch(r.kind)
         {
-            case TB_KIND_KERNEL: acc[TIMING_BREAKDOWN_LAUNCHES] += 1; if(r.slot >= 0) {tb_slot[r.slot].bucket = bucket;} break;
-            case TB_KIND_FENCE:  acc[TIMING_BREAKDOWN_FENCES] += 1;   acc[TIMING_BREAKDOWN_WAIT] += r.dur; break;
-            case TB_KIND_COPY:   acc[TIMING_BREAKDOWN_WAIT] += r.dur; break;
-            case TB_KIND_OMP:    acc[TIMING_BREAKDOWN_OMP] += r.dur;  break;
+            case TB_KIND_KERNEL:   acc[TIMING_BREAKDOWN_LAUNCHES] += 1; if(r.slot >= 0) {tb_slot[r.slot].bucket = bucket;} break;
+            case TB_KIND_FENCE:    acc[TIMING_BREAKDOWN_FENCES] += 1;   acc[TIMING_BREAKDOWN_WAIT] += r.dur; break;
+            case TB_KIND_COPY:     acc[TIMING_BREAKDOWN_WAIT] += r.dur; break;
+#ifdef OTH_P0_SCOREBOARD
+            case TB_KIND_EVT_WAIT: acc[TIMING_BREAKDOWN_EVT_WAIT] += r.dur; break;
+            case TB_KIND_MPI_COLL: acc[TIMING_BREAKDOWN_MPI_COLL] += r.dur; break;
+            case TB_KIND_MPI_P2P:  acc[TIMING_BREAKDOWN_MPI_P2P] += r.dur; break;
+            case TB_KIND_BARRIER_SKEW: acc[TIMING_BREAKDOWN_BARRIER_SKEW] += r.dur; break;
+#endif
+            case TB_KIND_OMP:      acc[TIMING_BREAKDOWN_OMP] += r.dur;  break;
         }
     }
     tb_pending.resize(keep);
@@ -343,6 +366,144 @@ void timing_breakdown_end_step(double *step)
         tool_fences_reported = tb_tool_fences;
     }
 }
+
+#ifdef OTH_P0_SCOREBOARD
+static bool tb_mpi_suppress;
+static thread_local int tb_mpi_depth;
+static thread_local int oth_boundary = -1;
+static thread_local bool oth_boundary_started;
+bool oth_split_enabled;
+double oth_split_totals[OTH_SPLIT_FIELDS], oth_dep_depth, oth_host_acq;
+
+void OthSplitScope::begin(OthSplitBoundary boundary, bool start)
+{
+    previous = oth_boundary;
+    previous_started = oth_boundary_started;
+    oth_boundary = boundary;
+    oth_boundary_started = false;
+    if(start) {oth_split_start();}
+}
+void OthSplitScope::end()
+{
+    oth_boundary = previous;
+    oth_boundary_started = previous_started;
+}
+
+void oth_split_start(void)
+{
+    if(oth_boundary < 0 || oth_boundary_started) {return;}
+    const double t0 = my_second();
+    PMPI_Barrier(MPI_COMM_WORLD);
+    const double elapsed = my_second() - t0;
+    oth_split_totals[2 * oth_boundary] += elapsed;
+    oth_boundary_started = true;
+    if(tb_active) {tb_append(t0, elapsed, TB_KIND_BARRIER_SKEW, -1);}
+}
+
+double timing_breakdown_evt_wait_begin(void)
+{
+    if(!tb_active || !tb_is_main || tb_omp_depth > 0 || tb_wait_depth > 0) {return -1.0;}
+    tb_wait_depth++;
+    return my_second();
+}
+
+void timing_breakdown_evt_wait_end(double t0)
+{
+    if(t0 < 0.0) {return;}
+    if(tb_wait_depth > 0) {tb_wait_depth--;}
+    const double t1 = my_second();
+    OTH_GPU_DEP();
+    if(t1 >= t0) {tb_append(t0, t1 - t0, TB_KIND_EVT_WAIT, -1);}
+}
+
+void timing_breakdown_set_mpi_suppress(int suppress)
+{
+    tb_mpi_suppress = suppress;
+}
+
+/* Time only the outer MPI call. FUNNELED calls inside an OpenMP region can
+ * contribute to a split, while that region keeps its exclusive cpu.txt charge. */
+class OthMpiCall {
+    double start = -1;
+    bool serial = false;
+    int kind;
+    bool blocking;
+public:
+    OthMpiCall(int kind_in, bool blocking_in, MPI_Comm comm) : kind(kind_in), blocking(blocking_in)
+    {
+        if(!tb_is_main || !tb_active || tb_mpi_suppress || tb_wait_depth || tb_mpi_depth) {return;}
+        serial = tb_omp_depth == 0;
+#ifdef _OPENMP
+        serial = serial && omp_get_level() == 0;
+#endif
+        const bool split = oth_boundary_started && (comm == MPI_COMM_WORLD || comm == MPI_COMM_NULL);
+        if(!split && !(serial && blocking)) {return;}
+        if(split) {split_boundary = oth_boundary;}
+        ++tb_mpi_depth;
+        start = my_second();
+    }
+    ~OthMpiCall()
+    {
+        if(start < 0) {return;}
+        const double elapsed = my_second() - start;
+        --tb_mpi_depth;
+        if(split_boundary >= 0) {oth_split_totals[2 * split_boundary + 1] += elapsed;}
+        if(serial && blocking) {
+            ++oth_dep_depth;
+            tb_append(start, elapsed, kind, -1);
+        }
+    }
+private:
+    int split_boundary = -1;
+};
+
+#define OTH_MPI(name, kind, blocking, comm, params, args) \
+    extern "C" int MPI_##name params { \
+        OthMpiCall timing(TB_KIND_MPI_##kind, blocking, comm); \
+        return PMPI_##name args; \
+    }
+using MD = MPI_Datatype;
+using MC = MPI_Comm;
+using MR = MPI_Request;
+using MS = MPI_Status;
+using MO = MPI_Op;
+OTH_MPI(Allreduce, COLL, true, c, (const void *s, void *r, int n, MD t, MO o, MC c), (s,r,n,t,o,c))
+OTH_MPI(Reduce, COLL, true, c, (const void *s, void *r, int n, MD t, MO o, int root, MC c), (s,r,n,t,o,root,c))
+OTH_MPI(Scan, COLL, true, c, (const void *s, void *r, int n, MD t, MO o, MC c), (s,r,n,t,o,c))
+OTH_MPI(Exscan, COLL, true, c, (const void *s, void *r, int n, MD t, MO o, MC c), (s,r,n,t,o,c))
+OTH_MPI(Reduce_scatter, COLL, true, c, (const void *s, void *r, const int *n, MD t, MO o, MC c), (s,r,n,t,o,c))
+OTH_MPI(Bcast, COLL, true, c, (void *b, int n, MD t, int root, MC c), (b,n,t,root,c))
+OTH_MPI(Barrier, COLL, true, c, (MC c), (c))
+OTH_MPI(Gather, COLL, true, c, (const void *s, int n, MD t, void *r, int m, MD u, int root, MC c), (s,n,t,r,m,u,root,c))
+OTH_MPI(Gatherv, COLL, true, c, (const void *s, int n, MD t, void *r, const int *m, const int *d, MD u, int root, MC c), (s,n,t,r,m,d,u,root,c))
+OTH_MPI(Scatter, COLL, true, c, (const void *s, int n, MD t, void *r, int m, MD u, int root, MC c), (s,n,t,r,m,u,root,c))
+OTH_MPI(Scatterv, COLL, true, c, (const void *s, const int *n, const int *d, MD t, void *r, int m, MD u, int root, MC c), (s,n,d,t,r,m,u,root,c))
+OTH_MPI(Allgather, COLL, true, c, (const void *s, int n, MD t, void *r, int m, MD u, MC c), (s,n,t,r,m,u,c))
+OTH_MPI(Allgatherv, COLL, true, c, (const void *s, int n, MD t, void *r, const int *m, const int *d, MD u, MC c), (s,n,t,r,m,d,u,c))
+OTH_MPI(Iallgatherv, COLL, false, c, (const void *s, int n, MD t, void *r, const int *m, const int *d, MD u, MC c, MR *q), (s,n,t,r,m,d,u,c,q))
+/* Wave-0 convention: all-to-all and blocking completions belong to exchange time. */
+OTH_MPI(Alltoall, P2P, true, c, (const void *s, int n, MD t, void *r, int m, MD u, MC c), (s,n,t,r,m,u,c))
+OTH_MPI(Alltoallv, P2P, true, c, (const void *s, const int *n, const int *d, MD t, void *r, const int *m, const int *e, MD u, MC c), (s,n,d,t,r,m,e,u,c))
+OTH_MPI(Sendrecv, P2P, true, c, (const void *s, int n, MD t, int dst, int tag, void *r, int m, MD u, int src, int rtag, MC c, MS *st), (s,n,t,dst,tag,r,m,u,src,rtag,c,st))
+OTH_MPI(Sendrecv_replace, P2P, true, c, (void *b, int n, MD t, int dst, int tag, int src, int rtag, MC c, MS *st), (b,n,t,dst,tag,src,rtag,c,st))
+OTH_MPI(Send, P2P, true, c, (const void *b, int n, MD t, int dst, int tag, MC c), (b,n,t,dst,tag,c))
+OTH_MPI(Ssend, P2P, true, c, (const void *b, int n, MD t, int dst, int tag, MC c), (b,n,t,dst,tag,c))
+OTH_MPI(Recv, P2P, true, c, (void *b, int n, MD t, int src, int tag, MC c, MS *st), (b,n,t,src,tag,c,st))
+OTH_MPI(Probe, P2P, true, c, (int src, int tag, MC c, MS *st), (src,tag,c,st))
+OTH_MPI(Isend, P2P, false, c, (const void *b, int n, MD t, int dst, int tag, MC c, MR *q), (b,n,t,dst,tag,c,q))
+OTH_MPI(Irecv, P2P, false, c, (void *b, int n, MD t, int src, int tag, MC c, MR *q), (b,n,t,src,tag,c,q))
+OTH_MPI(Improbe, P2P, false, c, (int src, int tag, MC c, int *flag, MPI_Message *m, MS *s), (src,tag,c,flag,m,s))
+OTH_MPI(Imrecv, P2P, false, MPI_COMM_NULL, (void *b, int n, MD t, MPI_Message *m, MR *q), (b,n,t,m,q))
+OTH_MPI(Test, P2P, false, MPI_COMM_NULL, (MR *q, int *flag, MS *s), (q,flag,s))
+OTH_MPI(Testall, P2P, false, MPI_COMM_NULL, (int n, MR *q, int *flag, MS *s), (n,q,flag,s))
+OTH_MPI(Testsome, P2P, false, MPI_COMM_NULL, (int n, MR *q, int *m, int *i, MS *s), (n,q,m,i,s))
+OTH_MPI(Wait, P2P, true, MPI_COMM_NULL, (MR *q, MS *s), (q,s))
+OTH_MPI(Waitall, P2P, true, MPI_COMM_NULL, (int n, MR *q, MS *s), (n,q,s))
+OTH_MPI(Waitany, P2P, true, MPI_COMM_NULL, (int n, MR *q, int *i, MS *s), (n,q,i,s))
+OTH_MPI(Waitsome, P2P, true, MPI_COMM_NULL, (int n, MR *q, int *m, int *i, MS *s), (n,q,m,i,s))
+#undef OTH_MPI
+
+#endif /* OTH_P0_SCOREBOARD */
 
 #else  /* OUTPUT_TIMING_BREAKDOWN */
 

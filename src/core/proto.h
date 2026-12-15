@@ -1843,16 +1843,62 @@ void cpu_charge(int bucket, double dt);
 void cpu_charge_child(int bucket, double dt);
 double cpu_minus_children(double elapsed, double child0);
 void cpu_chain_sync(double t);
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
 /* What each cpu.txt bucket's wall time was spent on (system/timing_breakdown.cc): device kernel time of the kernels
- * launched in it, host time waiting on the device, host time in OpenMP parallel regions, kernel launches, fences. */
-enum {TIMING_BREAKDOWN_GPU, TIMING_BREAKDOWN_WAIT, TIMING_BREAKDOWN_OMP, TIMING_BREAKDOWN_LAUNCHES, TIMING_BREAKDOWN_FENCES, TIMING_BREAKDOWN_FIELDS};
+ * launched in it, host time waiting on the device, raw event syncs, MPI coll/p2p, host time in OpenMP parallel regions, kernel launches, fences. */
+enum {TIMING_BREAKDOWN_GPU, TIMING_BREAKDOWN_WAIT,
+#ifdef OTH_P0_SCOREBOARD
+    TIMING_BREAKDOWN_EVT_WAIT, TIMING_BREAKDOWN_MPI_COLL, TIMING_BREAKDOWN_MPI_P2P, TIMING_BREAKDOWN_BARRIER_SKEW,
+#endif
+    TIMING_BREAKDOWN_OMP, TIMING_BREAKDOWN_LAUNCHES, TIMING_BREAKDOWN_FENCES, TIMING_BREAKDOWN_FIELDS};
 void timing_breakdown_register_settings(void);
 void timing_breakdown_register(void);
 void timing_breakdown_release(void);
 void timing_breakdown_note_span_start(double t);
 void timing_breakdown_charge(int bucket, double dt);
 void timing_breakdown_end_step(double *step);
+#ifdef OTH_P0_SCOREBOARD
+double timing_breakdown_evt_wait_begin(void);
+void timing_breakdown_evt_wait_end(double t0);
+void timing_breakdown_set_mpi_suppress(int suppress);
+#endif
+#endif
+#ifdef OTH_P0_SCOREBOARD
+enum OthSplitBoundary {OTH_TSUB, OTH_CORRIDOR, OTH_DENSITY, OTH_LET, OTH_DOMAIN, OTH_COOLING, OTH_SPLIT_COUNT};
+extern bool oth_split_enabled;
+enum {OTH_SPLIT_FIELDS = 2 * OTH_SPLIT_COUNT};  /* cumulative barrier residence and MPI time */
+extern double oth_split_totals[OTH_SPLIT_FIELDS];
+extern double oth_dep_depth, oth_host_acq;
+void oth_mem_peaks(double *hbm, double *pinned);
+
+class OthSplitScope {
+    int previous = -1;
+    bool previous_started = false;
+    bool active;
+    void begin(OthSplitBoundary boundary, bool start);
+    void end();
+public:
+    OthSplitScope(OthSplitBoundary boundary, bool measure, bool start) : active(measure)
+    {if(active) {begin(boundary, start);}}
+    ~OthSplitScope() {finish();}
+    void finish() {if(active) {end(); active = false;}}
+    OthSplitScope(const OthSplitScope &) = delete;
+    OthSplitScope &operator=(const OthSplitScope &) = delete;
+};
+void oth_split_start(void);
+#define OTH_SPLIT_SCOPE(boundary) OthSplitScope oth_split_scope(boundary, oth_split_enabled, true)
+#define OTH_SPLIT_REGION(boundary) OthSplitScope oth_split_scope(boundary, oth_split_enabled, false)
+#define OTH_SPLIT_FINISH() oth_split_scope.finish()
+#define OTH_SPLIT_START() do {if(oth_split_enabled) {oth_split_start();}} while(0)
+#define OTH_HOST_ACQ_IF(condition) do {if(condition) {++oth_host_acq;}} while(0)
+#define OTH_GPU_DEP() (++oth_dep_depth)
+#else
+#define OTH_SPLIT_SCOPE(boundary) ((void)0)
+#define OTH_SPLIT_REGION(boundary) ((void)0)
+#define OTH_SPLIT_FINISH() ((void)0)
+#define OTH_SPLIT_START() ((void)0)
+#define OTH_HOST_ACQ_IF(condition) ((void)0)
+#define OTH_GPU_DEP() ((void)0)
 #endif
 double report_time(void);
 

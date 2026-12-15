@@ -6767,6 +6767,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out,
      * local pack OOM (failed ranks carry zero send counts) so the Alltoallv stays
      * matched; the nonzero status drains via the caller after this returns. */
     /* Vote on source corruption before exchanging any streams. */
+    OTH_SPLIT_SCOPE(OTH_LET);
     {
         const long long invalid_count = native_rc < 0 ? (long long) native_output.invalid_count : 0;
         long long local[3] = {g_let_malformed_singleton, g_let_kicked_records, invalid_count};

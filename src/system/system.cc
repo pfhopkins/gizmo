@@ -76,7 +76,7 @@ void cpu_charge_child(int bucket, double dt)
 {
   CPU_Step[bucket] += dt;
   CPU_ChildCharged += dt;
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
   timing_breakdown_charge(bucket, dt);
 #endif
 }
@@ -87,7 +87,7 @@ void cpu_charge_child(int bucket, double dt)
 void cpu_charge(int bucket, double dt)
 {
   CPU_Step[bucket] += dt;
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
   timing_breakdown_charge(bucket, dt);
 #endif
 }
@@ -98,7 +98,7 @@ void cpu_charge(int bucket, double dt)
  * (a child charged time it did not own), so report it rather than hide it. */
 double cpu_minus_children(double elapsed, double child0)
 {
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
   timing_breakdown_note_span_start(my_second() - elapsed);   /* the bracket ends now: its start, for the charge that follows */
 #endif
   double dt = elapsed - (CPU_ChildCharged - child0);
@@ -122,7 +122,7 @@ double measure_time(void)	/* strategy: call this at end of functions to account 
   double t, dt;
 
   t = my_second();
-#ifdef OUTPUT_TIMING_BREAKDOWN
+#if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
   timing_breakdown_note_span_start(WallclockTime);   /* the chain interval, for the charge that follows */
 #endif
   dt = t - WallclockTime - (CPU_ChildCharged - CPU_ChildCharged_at_sync);
