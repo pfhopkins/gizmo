@@ -51,7 +51,7 @@ struct global_data_all_processes
 #endif
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
   double PhotoionMaxSearchRadius; /*!< largest search radius of a source [physical kpc, not code length]; default 0.05 */
-  double PhotoionMaxTimestep;     /*!< largest timestep of a cell ionised by a single star [yr]; default 1e4, 0: no limit */
+  double PhotoionMaxTimestep;     /*!< largest timestep of a cell ionised by a single star [yr]; default 0: no limit */
   integertime Ti_Photoion;        /*!< integer time of the last solve: only cells with a later PhotoionizedUntil are ionised */
 #endif
   long long TotNumPart;		/*!<  total particle numbers (global value) */

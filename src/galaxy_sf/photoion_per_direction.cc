@@ -166,7 +166,7 @@ void photoionization_per_direction(void)
     long long n_loc = (long long) S.size(), n_tot = 0;
     MPI_Allreduce(&n_loc, &n_tot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(n_tot == 0) {return;}
-    if(!behind.empty()) { /* inactive stars are drifted only on demand */
+    if(!behind.empty()) { /* steps without a domain decomposition drift only the active particles */
         drift_particles_batch(behind.data(), (int) behind.size(), All.Ti_Current);
         gizmo_mark_kernel_radius_dirty_indices(behind.data(), (int) behind.size());
     }

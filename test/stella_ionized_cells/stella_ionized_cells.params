@@ -58,5 +58,6 @@ PartAllocFactor                    5.0
 BufferSize                         200
 PhotoionMaxSearchRadius            0.05
 PhotoionMaxTimestep                1500
+DomainBuild_ActiveFraction         0.5
 HIIRegion_fLum_Coupled             1
 StellarTablesFile                  stellar_tables_unified.hdf5
