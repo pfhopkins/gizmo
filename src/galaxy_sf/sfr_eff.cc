@@ -742,7 +742,7 @@ void star_formation_parent_routine(void)
             CellP[idx].Sfr = res.sm / res.dtime * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
             res.sfr_added = CellP[idx].Sfr;
 
-#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (LYRA, Gutcke+21; P may exceed 1 when M_star < m_cell) */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (P may exceed 1 when M_star < m_cell) */
             res.M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, All.IMFSampleMaxMass, gizmo_rng_combine(single_star_draw_rng_key(idx), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
             res.prob = (P[idx].Mass / (res.M_drawn / UNIT_MASS_IN_SOLAR)) * res.pfac;
             res.form_star = 1; /* the event decides how many stars form, none included */
