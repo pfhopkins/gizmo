@@ -2,17 +2,22 @@
 
 A periodic box of 16^3 gas cells 10 pc apart, at rest, hydro frozen (no fluxes, no motion: every star's kernel is the same at every step),
 no gravity; the half x < 80 pc at n = rho / m_p = 7.5 cm^-3 (optically thick for the star's own kernel column), the other half at 0.3 cm^-3.
-Eight stars 80 pc apart: four on their main sequence of at least 2 Msun (20 Msun at Z = 0.3 in each half, dust-to-gas ratio at its cap of
-10; 8 Msun and 40 Msun at Z = 0.014 and 0.006, dust-to-gas ratio Z / 0.02) and four that do not push: 1.5 Msun (below 2 Msun), 3 Msun
+Ten stars at least 60 pc apart: six on their main sequence of at least 2 Msun (20 Msun at Z = 0.3 in each half, dust-to-gas ratio at its cap of
+10; 8, 12, 30 and 40 Msun, dust-to-gas ratio Z / 0.02) and four that do not push: 1.5 Msun (below 2 Msun), 3 Msun
 before its main sequence, 20 Msun after its death, and a Type-4 particle without a single-star record. Checked:
 - the total momentum (gas and stars) stays zero, around each star the kicks and the star's recoil sum to zero, and a radiating star
   stays at rest (each kick is r_hat minus the kernel-weighted mean r_hat, so the kicks cancel among themselves);
 - between the snapshots at T/2 and T (a whole-step lag of the first injection cancels) each radiating star gives the gas in its kernel
-  Sum m |dv| = Integral L_abs (1 + tau_IR) dt / c, with L_abs = Sum_b (1 - exp(-sigma_b DGR N_H)) L_b over the FUV (6-13.6 eV),
-  NUV (3.4-6 eV) and optical (0.4-3.4 eV) table bands (sigma = 2.0, 1.3, 0.5e-21 cm^2), at most L_bol, tau_IR = 5 cm^2/g DGR Sigma,
-  N_H = rho_around h / m_p, Sigma = rho_around h; rho_around is the snapshot's density around the star, and the kernel radius h lies
-  between the farthest kicked cell and the nearest cell left at rest, so the bar is p(h_lo) <= p <= p(h_hi) within 1e-4;
+  p = Integral L_abs (1 + tau_IR) dt / c, with L_abs = Sum_b (1 - exp(-sigma_b DGR N_H)) L_b over the FUV (6-13.6 eV), NUV (3.4-6 eV)
+  and optical (0.4-3.4 eV) table bands (sigma = 2.0, 1.3, 0.5e-21 cm^2), at most L_bol, tau_IR = 5 cm^2/g DGR Sigma,
+  N_H = rho_around h / m_p, Sigma = rho_around h: Sum m |dv| = p within 1e-4;
+- each cell's kick, as a vector, is p q_j / Sum |q|, q_j = w_j (r_hat_j - Sum w r_hat), w_j = m_j W(r_j, h) / Sum m W, within 1e-4 of the
+  star's largest kick, and cells outside the kernel get none. rho_around is the snapshot's density around the star; the kernel radius h is
+  not written out and is solved here from Sum m W(r, h) = rho_around between the farthest kicked cell and the nearest one at rest;
 - the four other stars move no cell and stay at rest.
+The star in the middle of the box touches all eight octants, so its kernel reaches both ranks' cells; the one in the corner reaches across the
+periodic faces too. Two runs: with the default neighbour search (a rank answers for its own cells) and with ghost copies of the other
+rank's cells, whose kicks are sent back (NeighborLoopModeBThresholdSum 0).
 Tables: STELLA_TABLES_FILE, or the install of scripts/get_stella_tables.sh (pinned commit), which the test runs when none is found."""
 import math
 import os
@@ -35,13 +40,15 @@ UT = UL / UV; YR = 3.155e7; C = 2.9979e10; MP = 1.6726e-24   # GIZMO's constants
 Z_SUN = 0.02                                            # All.SolarAbundances[0] of this build (core/init.cc, no FIRE abundances)
 SIGMA = (2.0e-21, 1.3e-21, 0.5e-21); KAPPA_IR = 5.0; DGR_MAX = 10.0
 A = 0.01                                                # cell spacing [kpc]; a star's kernel reaches at most 2.84 cells (96 neighbours)
-REGION = 3.5 * A
+REGION = 3.1 * A
+ROUTES = {"default_search": {}, "ghost_copies": {"NeighborLoopModeBThresholdSum": 0}}
 COLS = ["log_L_FUV_total", "log_L_FUV_M1", "log_L_NUV", "log_L_OPT_NIR", "log_L_bol"]
 # (id, drawn mass [Msun], birth Z, class, table age at t = 0 [yr] or the rule for it, slot [cells], offset [cells])
 STARS = [(2001, 20.0, 0.3, "on", 3.0e6, (4, 4, 4), (-0.18, 0.21, 0.43)), (2003, 8.0, 0.014, "on", 1.0e7, (4, 12, 4), (-0.34, 0.18, -0.2)),
          (2005, 1.5, 0.014, "light", 1.0e8, (4, 4, 12), (0.19, 0.41, -0.22)), (2006, 3.0, 0.014, "pre", "half of t_PMS before", (4, 12, 12), (-0.38, -0.29, 0.14)),
          (2002, 20.0, 0.3, "on", 3.0e6, (12, 4, 4), (0.2, -0.18, -0.34)), (2004, 40.0, 0.006, "on", 1.0e6, (12, 12, 4), (-0.28, 0.1, 0.03)),
-         (2007, 20.0, 0.014, "dead", "1e5 yr after its lifetime", (12, 4, 12), (0.43, 0.18, 0.09)), (999, 0.0, 0.0, "none", None, (12, 12, 12), (-0.21, 0.27, -0.33))]
+         (2007, 20.0, 0.014, "dead", "1e5 yr after its lifetime", (12, 4, 12), (0.43, 0.18, 0.09)), (999, 0.0, 0.0, "none", None, (12, 12, 12), (-0.21, 0.27, -0.33)),
+         (2008, 30.0, 0.014, "on", 2.0e6, (8, 8, 8), (-0.18, 0.05, 0.12)), (2009, 12.0, 0.02, "on", 5.0e6, (0, 0, 0), (0.26, -0.41, -0.14))]
 
 
 def bracket(grid, v):
@@ -99,14 +106,42 @@ def tables_file():
     return prefix / "stellar_tables_unified.hdf5"
 
 
-@pytest.fixture(scope="module")
-def run():
+def kernel(r, h):
+    """the cubic spline W(r, h), zero at r >= h"""
+    u = np.minimum(r / h, 1.0)
+    return 8 / (math.pi * h ** 3) * np.where(u < 0.5, 1 - 6 * u ** 2 + 6 * u ** 3, 2 * (1 - u) ** 3)
+
+
+def kernel_radii(r, m, rho, lo, hi):
+    """the radii h in [lo, hi] with Sum m W(r, h) = rho"""
+    f = lambda h: math.fsum(m * kernel(r, h)) / rho - 1
+    g = np.linspace(lo, hi, 101); v = [f(h) for h in g]; out = []
+    for a, b, fa, fb in zip(g, g[1:], v, v[1:]):
+        if fa * fb <= 0:
+            for _ in range(60):
+                c = 0.5 * (a + b); fc = f(c)
+                a, b, fa = (c, b, fc) if fa * fc > 0 else (a, c, fa)
+            out.append(0.5 * (a + b))
+    return out
+
+
+def kick_shares(dx, m, h):
+    """each cell's share of p, a vector; the lengths sum to 1 (dx: cell - star)"""
+    r = np.linalg.norm(dx, axis=1); inside = (r > 0) & (r < h)
+    rhat = dx / np.where(r > 0, r, 1.0)[:, None]
+    w = np.where(inside, m * kernel(r, h), 0.0); w /= w.sum()
+    q = w[:, None] * (rhat - w @ rhat)
+    return q / np.linalg.norm(q, axis=1).sum()
+
+
+@pytest.fixture(scope="module", params=list(ROUTES))
+def run(request):
     """builds, writes the ICs, runs; returns the run's status instead of raising, so a stopped run fails every test"""
     tab_file = tables_file()
     tab = Table(tab_file)
     stars = []
     for sid, M, Z, cls, a0, slot, off in STARS:
-        s = dict(id=sid, M=M, Z=Z, cls=cls, pos=[(k + d) * A for k, d in zip(slot, off)])
+        s = dict(id=sid, M=M, Z=Z, cls=cls, pos=[(k + d) % 16 * A for k, d in zip(slot, off)])
         if M > 0:
             s["tp"], s["life"] = tab.two_d(tab.tpms, M, Z), tab.two_d(tab.life, M, Z)
             s["a0"] = {"pre": -0.5 * s["tp"], "dead": s["life"] + 1.0e5}.get(cls, a0)
@@ -119,7 +154,7 @@ def run():
     from make_stella_radpressure_ics import make_stella_radpressure_ics
     make_stella_radpressure_ics(str(TEST_DIR / f"{TEST_NAME}_ics.hdf5"), stars)
     try:
-        build_and_run_test(TEST_NAME, default_mpi_ranks(), default_omp_threads(), param_overrides={"StellarTablesFile": str(tab_file.resolve())})
+        build_and_run_test(TEST_NAME, default_mpi_ranks(), default_omp_threads(), param_overrides={"StellarTablesFile": str(tab_file.resolve()), **ROUTES[request.param]})
         err = None
     except Exception as e:   # a failed build or a stopped run
         err = f"{type(e).__name__}: {e}"
@@ -141,9 +176,13 @@ def load(snap):
                     sid=s["ParticleIDs"][:], sx=s["Coordinates"][:], sm=s["Masses"][:], sv=s["Velocities"][:], rho=s["DensityAtParticleLocation"][:])
 
 
+def offsets(d, pos):
+    dx = d["gx"] - np.asarray(pos)
+    return dx - 16 * A * np.round(dx / (16 * A))
+
+
 def near(d, pos):
-    dx = d["gx"] - np.asarray(pos); dx -= 16 * A * np.round(dx / (16 * A))
-    r = np.sqrt(np.sum(dx * dx, axis=1))
+    r = np.linalg.norm(offsets(d, pos), axis=1)
     return r < REGION, r
 
 
@@ -170,31 +209,47 @@ def test_momentum_conserved(run):
             assert ps <= 1e-10 * pa, f"STAR RECOILS: star {s['id']} {ps:.3e} against {pa:.3e}"
 
 
+def kicks(run, s):
+    """the kicks m dv [g cm/s] around a radiating star between the last two snapshots, and for each possible kernel radius their reference"""
+    d1, d2 = (load(x) for x in run["snaps"][1:])
+    k = int(np.where(d2["sid"] == s["id"])[0][0]); rho = d2["rho"][k]
+    assert d1["rho"][k] > 0 and abs(rho / d1["rho"][k] - 1) < 1e-12, f"SET-UP: the density around star {s['id']} changed: {d1['rho'][k]} {rho}"
+    sel, r = near(d2, s["pos"]); dx, r, m = offsets(d2, s["pos"])[sel], r[sel], d2["gm"][sel]
+    moved = np.any(d2["gv"][sel] != 0, axis=1)
+    assert moved.sum() >= 32, f"NO PUSH: star {s['id']} moved {moved.sum()} cells"
+    hs = kernel_radii(r, m, rho, r[moved].max(), r[(~moved) & (r > r[moved].max())].min())
+    assert hs, f"KERNEL MISMATCH: no radius between the farthest cell pushed by star {s['id']} and the next one gives the density around it"
+    ts = np.linspace(d1["t"], d2["t"], 9); w = np.array([1, 4, 2, 4, 2, 4, 2, 4, 1]) * (d2["t"] - d1["t"]) * UT / 24.0
+    p = [sum(wi * push_rate(run["tab"], s["M"], s["Z"], (t - s["tform"]) * UT / YR - s["tp"], rho * UM / UL ** 3, h * UL) for wi, t in zip(w, ts)) for h in hs]
+    return m[:, None] * (d2["gv"][sel] - d1["gv"][sel]) * UM * UV, [(h, ph, ph * kick_shares(dx, m, h)) for h, ph in zip(hs, p)]
+
+
 def test_push_from_tables(run):
     finished(run)
-    tab = run["tab"]
-    d0, d1, d2 = (load(x) for x in run["snaps"])
     bad = []
     for s in run["stars"]:
         if s["cls"] != "on":
             continue
-        k = int(np.where(d2["sid"] == s["id"])[0][0])
-        assert d1["rho"][k] > 0 and abs(d2["rho"][k] / d1["rho"][k] - 1) < 1e-12, f"SET-UP: the density around star {s['id']} changed: {d1['rho'][k]} {d2['rho'][k]}"
-        sel, r = near(d2, s["pos"])
-        v1, v2 = np.linalg.norm(d1["gv"], axis=1), np.linalg.norm(d2["gv"], axis=1)
-        kicked = sel & (v2 > 0)
-        h_lo, h_hi = r[kicked].max(), r[sel & (v2 == 0)].min()
-        assert kicked.sum() >= 32 and h_lo < h_hi and h_hi / h_lo - 1 < 0.02, f"SET-UP: star {s['id']}: {kicked.sum()} cells kicked, kernel between {h_lo} and {h_hi}"
-        p = math.fsum(d2["gm"][kicked] * (v2[kicked] - v1[kicked])) * UM * UV
-        rho = d2["rho"][k] * UM / UL ** 3
-        ts = np.linspace(d1["t"], d2["t"], 9); w = np.array([1, 4, 2, 4, 2, 4, 2, 4, 1]) * (d2["t"] - d1["t"]) * UT / 24.0
-        ref = [sum(wi * push_rate(tab, s["M"], s["Z"], (t - s["tform"]) * UT / YR - s["tp"], rho, h * UL) for wi, t in zip(w, ts)) for h in (h_lo, h_hi)]
-        nh = rho / MP * h_lo * UL; dgr = min(s["Z"] / Z_SUN, DGR_MAX)
-        print(f"RESULT star {s['id']} ({s['M']} Msun, DGR {dgr:.3g}, N_H {nh:.3e}, tau_FUV {SIGMA[0] * dgr * nh:.3g}, tau_IR {KAPPA_IR * dgr * rho * h_lo * UL:.3g}): "
-              f"p {p:.6e} g cm/s, tables {ref[0]:.6e} .. {ref[1]:.6e} (h {h_lo / A:.4f} .. {h_hi / A:.4f} cells, {kicked.sum()} cells)")
-        if not ref[0] * (1 - TOL) <= p <= ref[1] * (1 + TOL):
-            bad.append(f"{s['id']} ({p / ref[0] - 1:+.3g} / {p / ref[1] - 1:+.3g})")
+        got, refs = kicks(run, s)
+        p = math.fsum(np.linalg.norm(got, axis=1)); err, h, ph = min((abs(p / ph - 1), h, ph) for h, ph, _ in refs)
+        print(f"RESULT star {s['id']} ({s['M']} Msun, Z {s['Z']}): p {p:.6e} g cm/s, tables {ph:.6e} ({p / ph - 1:+.2e}), h {h / A:.6f} cells")
+        if not err <= TOL:
+            bad.append(f"{s['id']} ({p / ph - 1:+.3g})")
     assert not bad, "PUSH MISMATCH for stars " + " ".join(bad)
+
+
+def test_kicks_by_cell(run):
+    finished(run)
+    bad = []
+    for s in run["stars"]:
+        if s["cls"] != "on":
+            continue
+        got, refs = kicks(run, s)
+        err = min(np.linalg.norm(got - ref, axis=1).max() / np.linalg.norm(ref, axis=1).max() for _, _, ref in refs)
+        print(f"RESULT star {s['id']}: {np.any(got != 0, axis=1).sum()} cells kicked, largest error of one kick {err:.2e} of the largest kick")
+        if not err <= TOL:
+            bad.append(f"{s['id']} ({err:.3g})")
+    assert not bad, "KICK MISMATCH for stars " + " ".join(bad)
 
 
 def test_dark_stars_push_nothing(run):
