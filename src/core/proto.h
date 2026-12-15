@@ -2103,3 +2103,6 @@ void hbt_fof_member(int p, long long grnr);
 void hbt_fof_subfind(int num, void *groups, int ngroups);
 int hbt_next_catalogue_only_number(double scheduled);
 #endif
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_proto.h"
+#endif

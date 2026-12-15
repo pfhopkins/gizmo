@@ -3208,6 +3208,10 @@ void read_parameter_file(char *fname)
 #endif
 #endif  // CHIMES
 
+#ifdef KETJU_REGULARIZATION
+      nt = ketju_register_params(tag, addr, id, nt, MAXTAGS, REAL, INT);
+#endif
+
         if(nt > MAXTAGS) {printf("Parameter registry overflow: %d tags for room for %d (raise MAXTAGS in begrun.cc)\n", nt, MAXTAGS); errorFlag = 1;}
 
         if((fd = fopen(fname, "r")))
@@ -3639,6 +3643,9 @@ void read_parameter_file(char *fname)
                 if(strcmp("NuclearBurningFloor_rho",tag[i])==0) {*((double *)addr[i])=0; continue;} /* default: no density floor */
                 if(strcmp("NuclearNSE_T_threshold",tag[i])==0) {*((double *)addr[i])=6.0e9; continue;} /* default: 6 GK */
 #endif
+#ifdef KETJU_REGULARIZATION
+                if(ketju_param_default(tag[i])) {continue;}
+#endif
                 printf("ERROR. I miss a required value for tag '%s' (or alternate name '%s') in parameter file '%s'.\n", tag[i], alternate_tag[i], fname);
                 errorFlag = 1;
             }
@@ -3823,6 +3830,9 @@ void read_parameter_file(char *fname)
 #endif
 
     /* now we're going to do a bunch of checks */
+#ifdef KETJU_REGULARIZATION
+    ketju_check_params();
+#endif
 #ifdef CBE_INTEGRATOR_DUST
     if(!(All.Grain_Size_Min > 0) || !(All.Grain_Internal_Density > 0))
     {

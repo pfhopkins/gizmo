@@ -6,7 +6,7 @@ from os import path
 
 import pytest
 
-from gizmo.test import build_and_run_test, variant_suffix
+from gizmo.test import build_and_run_test, parse_params, variant_suffix
 from make_ketju_binary_ics import KPC_UNITS, write_ics
 
 TEST_NAME = "ketju_binary"
@@ -37,3 +37,21 @@ def test_startup_reports_mstar(mstar_commit):
     start, steps, _ = run().partition("Sync-Point 0,")
     assert steps, "no first step in the run log"
     assert re.findall(r"^KETJU: MSTAR commit (\w+) ", start, re.M) == [mstar_commit]
+
+
+def test_parameters(mstar_commit):
+    """the values of the file are used, the others get their defaults, and no KETJU parameter is ignored"""
+    log = run()
+    used = parse_params(path.join(TEST_DIR, "output", "parameters-usedvalues"))
+    assert (float(used["KetjuRegionRadius"]), float(used["KetjuMinStarMass"])) == (5e-6, 5e-12)
+    defaults = dict(re.findall(r"^Tag (Ketju\w+) not set in parameter file: defaulting to (\S+)", log, re.M))
+    assert {k: float(v) for k, v in defaults.items()} == {"KetjuUseStarStarSoftening": 0, "KetjuIntegrationTolerance": 1e-9, "KetjuMaxStepCount": 1e5}
+    assert not re.search(r"Tag 'Ketju\w+' was specified, but it is being ignored", log)
+
+
+def test_region_radius_zero_is_refused(mstar_commit):
+    with pytest.raises(RuntimeError, match="exited with status 1 "):
+        run(params={"KetjuRegionRadius": 0})
+    with open(path.join(TEST_DIR, f"test_{TEST_NAME}.out")) as f:
+        log = f.read()
+    assert "KETJU requires KetjuRegionRadius > 0," in log and "Sync-Point" not in log
