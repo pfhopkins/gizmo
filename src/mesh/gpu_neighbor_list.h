@@ -291,23 +291,63 @@ extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
 void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest);
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-/* Shared host/device HII eligibility predicate (single source of truth for
- * radfb_local.cc and GPU candidate pre-filtering). */
+/* Round the three squares and sum in the same order on both backends.
+ * Packed distances are reused by the host at the exact ionization radius. */
 static KOKKOS_INLINE_FUNCTION
-int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
-                                             const struct particle_data *pp,
-                                             const struct gas_cell_data *cell)
+double hii_distance_squared(const Vec3<double>& dr)
 {
-    if(pp[j].Type != 0 || pp[j].Mass <= 0) {return 0;}
-#ifdef HYDRO_MULTIFLUID_DM
-    if(pp[j].FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    KOKKOS_IF_ON_DEVICE((
+        const double x2 = __dmul_rn(dr[0], dr[0]);
+        const double y2 = __dmul_rn(dr[1], dr[1]);
+        const double z2 = __dmul_rn(dr[2], dr[2]);
+        return __dadd_rn(__dadd_rn(x2, y2), z2);
+    ))
+    KOKKOS_IF_ON_HOST((
 #endif
-    if(cell[j].DelayTimeHII > 0) {return 0;}
-#if !defined(CHIMES_HII_REGIONS)
-    const double u = (cell[j].InternalEnergy < cell[j].InternalEnergyPred)
-                         ? cell[j].InternalEnergy : cell[j].InternalEnergyPred;
+        const volatile double x2 = dr[0] * dr[0];
+        const volatile double y2 = dr[1] * dr[1];
+        const volatile double z2 = dr[2] * dr[2];
+        const volatile double xy2 = x2 + y2;
+        return xy2 + z2;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    ))
+#endif
+}
+
+struct HIIHostCandData {
+    Vec3<MyDouble> Pos;
+    decltype(particle_data::Mass) Mass;
+    decltype(gas_cell_data::Density) Density;
+    decltype(gas_cell_data::DelayTimeHII) DelayTimeHII;
+    decltype(particle_data::Type) Type;
+#ifdef HYDRO_MULTIFLUID_DM
+    decltype(particle_data::FluidType) FluidType;
+#endif
+#ifndef CHIMES_HII_REGIONS
+    decltype(gas_cell_data::InternalEnergy) InternalEnergy;
+    decltype(gas_cell_data::InternalEnergyPred) InternalEnergyPred;
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-    if((cell[j].Ne > 0.8) || (u > 50. * uion)) {return 0;}
+    decltype(gas_cell_data::Ne) Ne;
+#endif
+#endif
+};
+
+/* Shared by canonical particles, the GPU prefilter and the host mirror. */
+template<typename Particle, typename Cell>
+static KOKKOS_INLINE_FUNCTION
+int hii_candidate_is_eligible(double uion, const Particle& p, const Cell& cell, double mass)
+{
+    if(p.Type != 0 || mass <= 0) {return 0;}
+#ifdef HYDRO_MULTIFLUID_DM
+    if(p.FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+#endif
+    if(cell.DelayTimeHII > 0) {return 0;}
+#if !defined(CHIMES_HII_REGIONS)
+    const double u = (cell.InternalEnergy < cell.InternalEnergyPred)
+                         ? cell.InternalEnergy : cell.InternalEnergyPred;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    if((cell.Ne > 0.8) || (u > 50. * uion)) {return 0;}
 #else
     if(u > uion) {return 0;}
 #endif
@@ -315,17 +355,43 @@ int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
     return 1;
 }
 
+static KOKKOS_INLINE_FUNCTION
+int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
+                                             const struct particle_data *pp,
+                                             const struct gas_cell_data *cell,
+                                             double mass)
+{
+    return pp[j].Type == 0 && hii_candidate_is_eligible(uion, pp[j], cell[j], mass);
+}
+
+static KOKKOS_INLINE_FUNCTION
+int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
+                                             const struct particle_data *pp,
+                                             const struct gas_cell_data *cell)
+{
+    return hii_cell_is_eligible_and_un_ionized_impl(j, uion, pp, cell, pp[j].Mass);
+}
+
+/* Borrows the HII pinned buffer until the next gather, trim, or release. */
+HIIHostCandData *gpu_ngb_gather_hii_host_candidates(const int *indices, int n);
+
+struct gpu_hii_cand_t {
+    double r2;
+    double rho;
+    double mass;
+    int j;
+    int pad;
+};
+static_assert(sizeof(gpu_hii_cand_t) == 32, "HII candidate transfer layout");
+
 struct gpu_hii_filtered_cands_t {
-    int64_t *offsets;    /* host [num_src + 1] */
-    int     *cands;      /* host [total_cands] */
-    int64_t  total_cands;
+    int64_t        *offsets; /* host [num_src + 1] */
+    gpu_hii_cand_t *cands;   /* host [total_cands], in original walk order */
+    int64_t         total_cands;
 };
 
-/* GPU pre-filter for HII_heating_singledomain: keeps only local gas cells
- * passing hii_cell_is_eligible_and_un_ionized_impl and conservative r2 <=
- * rmax^2 * (1 + 1e-12), preserving original per-source walk order and copying
- * only surviving candidate indices to host. Returns 1 if filtered on device,
- * 0 if declined (caller falls back to raw host copy). */
+/* Returns 1 for a device-filtered list of local, initially eligible gas cells.
+ * The host applies its final radius cutoff. A return of 0 leaves the original CSR usable. */
 int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                                   const struct particle_data *P_shared,
                                   const struct gas_cell_data *CellP_shared,
@@ -336,6 +402,7 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                                   double uion,
                                   gpu_hii_filtered_cands_t *out);
 void gpu_ngb_filter_hii_free(gpu_hii_filtered_cands_t *out);
+void gpu_ngb_filter_hii_release(void);
 #endif
 
 /* Cross-type high-level wrapper: i-list is caller-supplied active indices of
@@ -367,6 +434,7 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
    when the set could not take the slots; it is then failed, and the caller stops
    emitting and reports the failure rather than trying another backend. */
 struct ghost_send_set;
+bool gx_send_set_can_decline(const struct ghost_send_set *send_set);
 int gx_send_set_emit(struct ghost_send_set *send_set, int peer, const int *pool_slots, int n);
 
 /* One received envelope's candidates: the local particles (P[] indices) its walk
@@ -432,6 +500,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             double j_radius_scale, double safety_factor,
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set);
+void gx_device_receiver_release(void);
+extern "C" int gx_device_receiver_trim_if_idle(void);
 
 /* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its
    reverse map, selected on the device where P[] lives, so the host reads no particle record for it.  Fills
@@ -597,10 +667,11 @@ void gpu_step_sidx_finish_motion_raise(void);
  * by the runner around a loop's reverse writeback so the apply loop knows to
  * mark the deltas' targets. */
 int  gx_motion_target_ensure(int local_particle_slots);
-void gx_motion_target_begin_call(void);
+void gx_motion_target_begin_call(bool refresh_shadow = false);
+bool gx_motion_target_tracks_shadow(void);
 struct GxMotionTargetSet gx_motion_target_view(void);
 void gx_motion_target_mark_host(int j);
-void gx_motion_target_consume(int need_device_fence = 1);
+void gx_motion_target_consume(int need_device_fence = 1, bool raise_motion = true);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);
