@@ -405,6 +405,15 @@ void run(void)
         HermiteOnlyFlag = 0;
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
+#ifdef ML_NEURAL_POTENTIAL
+        /* Synchronized all-rank publication boundary bound to authoritative ghost_exchange topology epoch
+         * (captures domain_Decomposition, gravtree recovery, and rearrange_particle_sequence). */
+        {
+            long long ml_decomps = 0, ml_rearranges = 0;
+            ghost_exchange_topology_stamp(&ml_decomps, &ml_rearranges);
+            (void)ml_engine_collective_publish(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_decomps, ml_rearranges));
+        }
+#endif
 #ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_open_windows();
 #endif

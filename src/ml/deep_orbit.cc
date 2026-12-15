@@ -1862,15 +1862,41 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         const int wx = 0, wy = 0, wz = 0;
         const double bx = 0.0, by = 0.0, bz = 0.0;
 #endif
+        const int op0_id = ml_engine_builtin_op_neural_potential();
         for(int k = 0; k < n_slots; k++) {
             const int owner = k % NTask;
-            if(ThisTask == owner) {
-                ml_engine_poll_and_publish();
-                MLNeuralPotential tmp{};
-                if(!ml_engine_get_active_model_host(k, tmp)) {tmp.valid = 0;}
-                g_active_neural[k] = tmp;
+            bool got_generic = false;
+            if(op0_id >= 0) {
+                MlModelLease lease0{};
+                if(ml_engine_acquire_lease(op0_id, k, 1ULL, lease0, true)) {
+                    MLNeuralPotential tmp{};
+                    if(lease0.arch.n_params == (uint32_t)ML_MLP_NPARAMS &&
+                       ml_engine_copy_leased_params_host(lease0, tmp.w, ML_MLP_NPARAMS)) {
+                        for(int d = 0; d < 3; d++) {
+                            tmp.ctr[d]   = lease0.meta.ctr[d];
+                            tmp.v_ctr[d] = lease0.meta.v_ctr[d];
+                            tmp.a0[d]    = lease0.meta.a0[d];
+                        }
+                        const double inv_r = fabs(lease0.meta.A_coord[0][0]);
+                        tmp.r_scale = (inv_r > 1.0e-30) ? (1.0 / inv_r) : 1.0;
+                        tmp.a_scale = (tmp.r_scale > 1.0e-30) ? (lease0.meta.phi_scale / tmp.r_scale) : 1.0;
+                        tmp.valid = 1;
+                        tmp.generation = (int)lease0.generation;
+                        g_active_neural[k] = tmp;
+                        got_generic = true;
+                    }
+                    (void)ml_engine_release_lease_raw(lease0, nullptr);
+                }
             }
-            MPI_Bcast(&g_active_neural[k], (int)sizeof(MLNeuralPotential), MPI_BYTE, owner, MPI_COMM_WORLD);
+            if(!got_generic) {
+                if(ThisTask == owner) {
+                    ml_engine_poll_and_publish();
+                    MLNeuralPotential tmp{};
+                    if(!ml_engine_get_active_model_host(k, tmp)) {tmp.valid = 0;}
+                    g_active_neural[k] = tmp;
+                }
+                MPI_Bcast(&g_active_neural[k], (int)sizeof(MLNeuralPotential), MPI_BYTE, owner, MPI_COMM_WORLD);
+            }
         }
 
         int need_train[DO_MAX_PEAKS] = {0};
@@ -1959,7 +1985,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
 
                 if(want && (int)pk_idx.size() >= 32) {
                     const int n_pk = (int)pk_idx.size();
-                    const int n_take = std::min(n_pk, 256);
+                    const int n_take = std::min(n_pk, 1024);
                     const double inv_r = 1.0 / std::max(pk.r_max, 1.0e-30);
                     double res_rms2 = 0.0;
                     auto &sbuf = train_samps[k];
@@ -2019,12 +2045,48 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             const double vc0[3] = {g_peaks[k].v_ctr[0], g_peaks[k].v_ctr[1], g_peaks[k].v_ctr[2]};
             const double zero_a0[3] = {0.0, 0.0, 0.0};
             const int n_steps_train = train_warm[k] ? 30 : 60;
+            long long topo_d = 0, topo_r = 0;
+            ghost_exchange_topology_stamp(&topo_d, &topo_r);
+            const uint64_t topo_ep = ml_engine_pack_topology_epoch(topo_d, topo_r);
+            const int min_generic_op0 = (int)ceil((2.0 * (double)ML_MLP_NPARAMS) / 0.80); /* 883 for 2.0*P gate */
             if(owner == 0) {
                 if(ThisTask == 0) {
                     ml_engine_enqueue_train_task(k, train_samps[k].data(), ns,
                                                  c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
                                                  n_steps_train, 0.012, 0.75, train_warm[k] != 0,
                                                  ML_LOSS_HUBER_ABS);
+                    const int op0 = ml_engine_builtin_op_neural_potential();
+                    if(op0 >= 0 && ns >= min_generic_op0) {
+                        std::vector<double> rec((size_t)ns * 7);
+                        std::vector<uint64_t> keys((size_t)ns);
+                        for(int s = 0; s < ns; s++) {
+                            double *dst = rec.data() + (size_t)s * 7;
+                            dst[0] = train_samps[k][s].u[0]; dst[1] = train_samps[k][s].u[1]; dst[2] = train_samps[k][s].u[2];
+                            dst[3] = train_samps[k][s].a_target[0]; dst[4] = train_samps[k][s].a_target[1]; dst[5] = train_samps[k][s].a_target[2];
+                            dst[6] = train_samps[k][s].weight;
+                            keys[s] = ml_fnv1a64_bytes(dst, 6u * sizeof(double), (uint64_t)All.Ti_Current);
+                        }
+                        if(ml_engine_stage_samples_host(op0, k, rec.data(), keys.data(), nullptr, ns, false)) {
+                            MlDagRequest dreq{};
+                            dreq.topology_epoch = topo_ep;
+                            dreq.split_seed     = 0x9E3779B97F4A7C15ULL ^ (uint64_t)k;
+                            dreq.total_steps    = n_steps_train;
+                            dreq.quantum_steps  = std::min(15, n_steps_train);
+                            dreq.priority       = 2.0;
+                            dreq.warm_start     = train_warm[k];
+                            dreq.meta.phi_scale = train_ascale[k] * train_rscale[k];
+                            dreq.meta.ood_max_norm = 1.5;
+                            dreq.meta.ti_ref    = (int64_t)All.Ti_Current;
+                            dreq.meta.valid     = 1;
+                            const double inv_r = (train_rscale[k] > 1.0e-30) ? (1.0 / train_rscale[k]) : 1.0;
+                            for(int d = 0; d < 3; d++) {
+                                dreq.meta.ctr[d] = c0[d]; dreq.meta.v_ctr[d] = vc0[d];
+                                dreq.meta.A_coord[d][d] = inv_r;
+                                dreq.meta.in_min[d] = -1.5; dreq.meta.in_max[d] = 1.5;
+                            }
+                            (void)ml_engine_dag_submit(op0, k, dreq);
+                        }
+                    }
                 }
             } else {
                 if(ThisTask == 0) {
@@ -2036,6 +2098,38 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                                                  c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
                                                  n_steps_train, 0.012, 0.75, train_warm[k] != 0,
                                                  ML_LOSS_HUBER_ABS);
+                    const int op0 = ml_engine_builtin_op_neural_potential();
+                    if(op0 >= 0 && ns >= min_generic_op0) {
+                        std::vector<double> rec((size_t)ns * 7);
+                        std::vector<uint64_t> keys((size_t)ns);
+                        for(int s = 0; s < ns; s++) {
+                            double *dst = rec.data() + (size_t)s * 7;
+                            dst[0] = rbuf[s].u[0]; dst[1] = rbuf[s].u[1]; dst[2] = rbuf[s].u[2];
+                            dst[3] = rbuf[s].a_target[0]; dst[4] = rbuf[s].a_target[1]; dst[5] = rbuf[s].a_target[2];
+                            dst[6] = rbuf[s].weight;
+                            keys[s] = ml_fnv1a64_bytes(dst, 6u * sizeof(double), (uint64_t)All.Ti_Current);
+                        }
+                        if(ml_engine_stage_samples_host(op0, k, rec.data(), keys.data(), nullptr, ns, false)) {
+                            MlDagRequest dreq{};
+                            dreq.topology_epoch = topo_ep;
+                            dreq.split_seed     = 0x9E3779B97F4A7C15ULL ^ (uint64_t)k;
+                            dreq.total_steps    = n_steps_train;
+                            dreq.quantum_steps  = std::min(15, n_steps_train);
+                            dreq.priority       = 2.0;
+                            dreq.warm_start     = train_warm[k];
+                            dreq.meta.phi_scale = train_ascale[k] * train_rscale[k];
+                            dreq.meta.ood_max_norm = 1.5;
+                            dreq.meta.ti_ref    = (int64_t)All.Ti_Current;
+                            dreq.meta.valid     = 1;
+                            const double inv_r = (train_rscale[k] > 1.0e-30) ? (1.0 / train_rscale[k]) : 1.0;
+                            for(int d = 0; d < 3; d++) {
+                                dreq.meta.ctr[d] = c0[d]; dreq.meta.v_ctr[d] = vc0[d];
+                                dreq.meta.A_coord[d][d] = inv_r;
+                                dreq.meta.in_min[d] = -1.5; dreq.meta.in_max[d] = 1.5;
+                            }
+                            (void)ml_engine_dag_submit(op0, k, dreq);
+                        }
+                    }
                 }
             }
         }
@@ -2717,6 +2811,91 @@ void ml_deep_orbit_close_due_windows(void)
     g_closing_this_step = true;
     g_closing_com_kick_applied = false;
     g_window_open = false;
+
+#ifdef ML_NEURAL_POTENTIAL
+    /* Second live N-body operator (orbit_flow_residual, 7->12->12->6, 330 params):
+     * All ranks (including empty ranks) contribute bounded local closing-window deflection residuals
+     * relative to the native-drift ballistic baseline in the periodic moving frame, gathered and
+     * deterministically k-way-merged by stable (ParticleKey, Ti_open) identity on owner (k % NTask). */
+    {
+        const int op1 = ml_engine_builtin_op_orbit_flow();
+        const int n_pk = std::min((int)g_peaks.size(), std::min(DO_MAX_PEAKS, ML_MAX_SLOTS_PER_OP));
+        if(op1 >= 0 && n_pk > 0) {
+            MlOperatorSpec sp1{};
+            ml_engine_get_operator_spec(op1, sp1);
+            const int min_train_op1 = (int)ceil(2.0 * (double)sp1.arch.n_params);
+            const double dt_drift = get_drift_factor_undilated(g_ti_open, g_ti_close);
+            const uint64_t topo_ep = ml_engine_pack_topology_epoch(g_closing_decomps, g_closing_rearranges);
+            for(int k = 0; k < n_pk; k++) {
+                const LearnedPeak &pk = g_peaks[k];
+                const double inv_r = (pk.r_max > 1.0e-30) ? (1.0 / pk.r_max) : 1.0;
+                const double inv_v = (pk.v_scale > 1.0e-30) ? (1.0 / pk.v_scale) : 1.0;
+                const double t_orb = (pk.v_scale > 1.0e-30) ? (pk.r_max / pk.v_scale) : 1.0;
+                const double dt_n  = (t_orb > 1.0e-30) ? (dt_drift / t_orb) : 0.0;
+
+                /* Collect all local closing members for peak k, sorted deterministically before cap */
+                std::vector<double> rec;
+                std::vector<uint64_t> keys;
+                std::vector<int> loc_idx;
+                for(int m = 0; m < n_mem; m++) {
+                    if(g_members[m].peak_id == k) {loc_idx.push_back(m);}
+                }
+                const int n_loc = std::min((int)loc_idx.size(), 1024);
+                rec.reserve((size_t)n_loc * 14u);
+                keys.reserve((size_t)n_loc);
+                for(int u = 0; u < n_loc; u++) {
+                    const MemberEntry &me = g_members[loc_idx[u]];
+                    const Vec3<double> dx0 = do_min_image(me.x0, pk.ctr);
+                    const Vec3<double> dv0 = me.v0 - pk.v_ctr;
+                    const Vec3<double> dx1 = do_min_image(P[me.pidx].Pos, pk.ctr + pk.v_ctr * dt_drift);
+                    const Vec3<double> dv1 = me.v_end - pk.v_ctr;
+                    const Vec3<double> dx_res = dx1 - (dx0 + dv0 * dt_drift);
+                    const Vec3<double> dv_res = dv1 - dv0;
+                    double row[14];
+                    row[0] = dx0[0] * inv_r; row[1] = dx0[1] * inv_r; row[2] = dx0[2] * inv_r;
+                    row[3] = dv0[0] * inv_v; row[4] = dv0[1] * inv_v; row[5] = dv0[2] * inv_v;
+                    row[6] = dt_n;
+                    row[7]  = dx_res[0] * inv_r; row[8]  = dx_res[1] * inv_r; row[9]  = dx_res[2] * inv_r;
+                    row[10] = dv_res[0] * inv_v; row[11] = dv_res[1] * inv_v; row[12] = dv_res[2] * inv_v;
+                    row[13] = 1.0;
+                    rec.insert(rec.end(), row, row + 14);
+                    uint64_t sk = ml_fnv1a64_bytes(&me.key, sizeof(me.key), (uint64_t)g_ti_open);
+                    keys.push_back(sk);
+                }
+                (void)ml_engine_stage_samples_host(op1, k,
+                                                   n_loc > 0 ? rec.data() : nullptr,
+                                                   n_loc > 0 ? keys.data() : nullptr,
+                                                   nullptr, n_loc, false);
+                int loc_cnt = n_loc, tot_cnt = 0;
+                MPI_Allreduce(&loc_cnt, &tot_cnt, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                if(tot_cnt >= (int)ceil((double)min_train_op1 / 0.80)) {
+                    MlSampleSliceMeta fmeta{};
+                    if(ml_engine_gather_and_freeze_samples_raw(MPI_COMM_WORLD, op1, k, nullptr,
+                                                               topo_ep, 0x517CC1B727220A95ULL ^ (uint64_t)k, &fmeta) &&
+                       ThisTask == (k % NTask) && fmeta.n_train >= min_train_op1) {
+                        /* Release pre-frozen slice so DAG FREEZE owns it cleanly on dispatch */
+                        (void)ml_engine_release_frozen_samples_raw(op1, k, nullptr);
+                        MlDagRequest dreq{};
+                        dreq.topology_epoch = topo_ep;
+                        dreq.split_seed     = 0x517CC1B727220A95ULL ^ (uint64_t)k;
+                        dreq.total_steps    = 40;
+                        dreq.quantum_steps  = 10;
+                        dreq.priority       = 1.0;
+                        dreq.warm_start     = 0;
+                        dreq.meta.phi_scale = 1.0;
+                        dreq.meta.ood_max_norm = 4.0;
+                        dreq.meta.ti_ref    = (int64_t)g_ti_open;
+                        dreq.meta.valid     = 1;
+                        for(int d = 0; d < 7; d++) {dreq.meta.in_min[d] = -4.0; dreq.meta.in_max[d] = 4.0;}
+                        for(int d = 0; d < 3; d++) {dreq.meta.A_coord[d][d] = inv_r;}
+                        (void)ml_engine_dag_submit(op1, k, dreq);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     clear_idx_to_slot_sparse();
     g_members.clear();
     gpu_particles_arena_invalidate();

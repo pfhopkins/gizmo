@@ -17,6 +17,9 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 
 
 /*! \file begrun.c
@@ -319,6 +322,16 @@ void begrun(void)
 
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
   if(RestartFlag <= 2) {open_sn_details_log();} /* before init(): a star in the initial conditions already past its lifetime explodes there. The post-processing modes (3 and up) end inside init() and write no log */
+#endif
+#ifdef ML_NEURAL_POTENTIAL
+  /* Register built-in Stage-0 live ML operators deterministically on all ranks BEFORE init()/restart(1)
+   * so GML2 collective resume always finds matching operator schemas. Reconcile stop collectively. */
+  if(!ml_engine_register_builtin_operators(MPI_COMM_WORLD))
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to register built-in ML_ENGINE operators",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+  gizmo_exit_bad_stop_if_requested("begrun:ml_register");
 #endif
   if(RestartFlag == 0 || RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4 || RestartFlag == 5 || RestartFlag == 6)
     {

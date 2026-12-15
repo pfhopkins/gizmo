@@ -1058,7 +1058,33 @@ int gizmo_memory_preflight(void)
     long long mem_total_kb = 0, committed_kb = 0, swaptot_kb = 0, swapfree_kb = 0;
     (void) report_comittable_memory(&mem_total_kb, &committed_kb, &swaptot_kb, &swapfree_kb);
     long long node_phys = mem_total_kb * 1024;
-    if(node_phys <= 0) {return 0;}   /* node memory unknown (e.g. no /proc/meminfo) -- no preflight */
+
+#ifdef ML_NEURAL_POTENTIAL
+    /* Check GPU device capacity BEFORE any host-memory early return, reconciling over MPI_COMM_WORLD
+     * so a single-node failure never strands other nodes in allocate.cc's world collectives. */
+    {
+        size_t gpu_free = 0, gpu_total = 0;
+        int gpu_fail_local = 0;
+        if(ml_device_per_rank > 0 && gizmo_gpu_device_memory(&gpu_free, &gpu_total))
+        {
+            if(gpu_free == 0 || (size_t)ml_device_per_rank > gpu_free) {gpu_fail_local = 1;}
+        }
+        int gpu_fail_world = 0;
+        MPI_Allreduce(&gpu_fail_local, &gpu_fail_world, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(gpu_fail_world)
+        {
+            if(gpu_fail_local && GizmoNodeRankOfTask == 0) {
+                printf("MEMORY PREFLIGHT: ML engine device budget (%.2f MiB) exceeds available GPU memory (%.2f MiB).\n",
+                       (double)ml_device_per_rank / (1024.0 * 1024.0), (double)gpu_free / (1024.0 * 1024.0));
+                fflush(stdout);
+            }
+            gizmo_request_controlled_stop(831, "memory preflight: ML engine device budget exceeds available GPU memory",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 831;
+        }
+    }
+#endif
+    if(node_phys <= 0) {return 0;}   /* node memory unknown (e.g. no /proc/meminfo) -- no host preflight */
 
     /* How much of a node this projection may fill before the run is in trouble. It is well below
      * all of it because the projection covers only what is reserved up front: a run also needs

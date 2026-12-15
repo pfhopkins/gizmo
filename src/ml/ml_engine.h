@@ -1308,6 +1308,25 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
  * tail-aware holdout gating, collective publish, and batched device-vs-host parity. */
 bool ml_engine_self_test_s08_team_kernels(MPI_Comm comm);
 
+/* ============================================================================
+ * S0-09: Production Live-Operator Registration, Topology Epoch, & GPU Preflight
+ * ============================================================================ */
+
+/* Register the built-in Stage-0 live N-body operators deterministically on all ranks:
+ *  - op 0 ("neural_potential_conservative"): 3->16->16->1 conservative potential (353 params, 16 slots)
+ *  - op 1 ("orbit_flow_residual"):           7->12->12->6 dt-conditioned orbit flow residual (330 params, 16 slots)
+ * Must be called before restart(1) in begrun.cc so GML2 resume always finds matching operators. */
+bool ml_engine_register_builtin_operators(MPI_Comm comm);
+int  ml_engine_builtin_op_neural_potential(void);
+int  ml_engine_builtin_op_orbit_flow(void);
+bool ml_engine_copy_leased_params_host(const MlModelLease &lease, double *out_params, uint32_t max_params);
+
+/* Pack authoritative ghost_exchange_topology_stamp(decomps, rearranges) into a canonical 64-bit epoch. */
+inline uint64_t ml_engine_pack_topology_epoch(long long decomps, long long rearranges)
+{
+    return (((uint64_t)(decomps & 0xFFFFFFFFLL)) << 32) | ((uint64_t)(rearranges & 0xFFFFFFFFLL));
+}
+
 #ifdef KOKKOS_CORE_HPP
 inline bool ml_engine_freeze_samples(int op_id, int slot_id,
                                      const Kokkos::DefaultExecutionSpace *prod_exec,

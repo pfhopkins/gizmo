@@ -394,6 +394,86 @@ int main(int argc, char **argv)
         if(!s08_ok && local_rc == 0) {local_rc = 20;}
     }
 
+    /* 14. S0-09 built-in 2-operator end-to-end test (op0 353 params + op1 330 params, empty-rank gather,
+     *     strict 2.0*P capacity gate, DAG train, collective publish, & MlModelLease readback) */
+    {
+        bool s09_ok = ml_engine_register_builtin_operators(MPI_COMM_WORLD) &&
+                      ml_engine_register_builtin_operators(MPI_COMM_WORLD) &&
+                      (ml_engine_num_operators() == 2) &&
+                      (ml_engine_builtin_op_neural_potential() == 0) &&
+                      (ml_engine_builtin_op_orbit_flow() == 1);
+        MlOperatorSpec sp0{}, sp1{};
+        if(s09_ok) {
+            s09_ok = ml_engine_get_operator_spec(0, sp0) && ml_engine_get_operator_spec(1, sp1) &&
+                     (sp0.arch.n_params == 353u) && (sp1.arch.n_params == 330u) &&
+                     (sp0.n_slots == 16) && (sp1.n_slots == 16) &&
+                     ml_engine_alloc_generic_pools();
+        }
+        /* Exercise op1 (orbit_flow_residual, slot 0 owned by rank 0) with empty rank 1 collective gather */
+        const uint64_t ep9 = ml_engine_pack_topology_epoch(1, 2);
+        const int N9 = 850; /* n_train = 680 >= 2.0 * 330 = 660 */
+        if(s09_ok) {
+            if(ThisTask == 0) {
+                uint64_t rng = 0x777712345678ULL;
+                auto ru = [&rng]() -> double {
+                    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                    return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+                };
+                std::vector<double> rec((size_t)N9 * 14);
+                std::vector<uint64_t> keys((size_t)N9);
+                for(int i = 0; i < N9; i++) {
+                    double *r = rec.data() + (size_t)i * 14;
+                    const double x0 = 0.6*ru(), x1 = 0.6*ru(), x2 = 0.6*ru();
+                    const double v0 = 0.5*ru(), v1 = 0.5*ru(), v2 = 0.5*ru();
+                    const double dt = 0.2 + 0.3 * (0.5 + 0.5 * ru());
+                    r[0]=x0; r[1]=x1; r[2]=x2; r[3]=v0; r[4]=v1; r[5]=v2; r[6]=dt;
+                    /* Smooth O(1)-normalized gravitational deflection residual */
+                    r[7]  = -x0 * dt; r[8]  = -x1 * dt; r[9]  = -x2 * dt;
+                    r[10] = -2.0 * x0 * dt + 0.3 * v0 * dt;
+                    r[11] = -2.0 * x1 * dt + 0.3 * v1 * dt;
+                    r[12] = -2.0 * x2 * dt + 0.3 * v2 * dt;
+                    r[13] = 1.0;
+                    keys[i] = (uint64_t)(i + 1);
+                }
+                s09_ok = ml_engine_stage_samples_host(1, 0, rec.data(), keys.data(), nullptr, N9, false);
+            } else {
+                s09_ok = ml_engine_stage_samples_host(1, 0, nullptr, nullptr, nullptr, 0, false);
+            }
+            MlSampleSliceMeta fm{};
+            if(s09_ok) {
+                s09_ok = ml_engine_gather_and_freeze_samples_raw(MPI_COMM_WORLD, 1, 0, nullptr, ep9, 33ULL, &fm) &&
+                         (fm.n_train >= 660);
+            }
+            if(s09_ok && ThisTask == 0) {
+                (void)ml_engine_release_frozen_samples_raw(1, 0, nullptr);
+                MlDagRequest req{};
+                req.topology_epoch = ep9; req.split_seed = 33ULL;
+                req.total_steps = 500; req.quantum_steps = 250; req.priority = 2.0;
+                req.meta.phi_scale = 1.0; req.meta.ood_max_norm = 4.0; req.meta.valid = 1;
+                for(int d = 0; d < 7; d++) {req.meta.in_min[d] = -4.0; req.meta.in_max[d] = 4.0;}
+                for(int d = 0; d < 3; d++) {req.meta.A_coord[d][d] = 1.0;}
+                if(ml_engine_dag_submit(1, 0, req) == 0ULL) {s09_ok = false;}
+                for(int stp = 0; stp < 5 && s09_ok; stp++) {
+                    if(!ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {s09_ok = false;}
+                }
+            }
+            if(ml_engine_collective_publish(MPI_COMM_WORLD, ep9) != 1) {s09_ok = false;}
+            /* All ranks acquire foreground lease & read back leased parameters */
+            MlModelLease l1{};
+            std::vector<double> hp1(330, 0.0);
+            if(!ml_engine_acquire_lease(1, 0, 901ULL, l1, true) || l1.generation != 1ULL ||
+               !ml_engine_copy_leased_params_host(l1, hp1.data(), 330u) ||
+               !ml_engine_release_lease_raw(l1, nullptr)) {s09_ok = false;}
+        }
+        int lok9 = s09_ok ? 1 : 0, gok9 = 0;
+        MPI_Allreduce(&lok9, &gok9, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        s09_ok = (gok9 == 1);
+        ml_engine_release_generic_pools();
+        ml_engine_reset_registry();
+        if(ThisTask == 0) {printf("S09_BUILTINS ok=%d\n", s09_ok ? 1 : 0);}
+        if(!s09_ok && local_rc == 0) {local_rc = 21;}
+    }
+
     int global_rc = 0;
     MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ml_engine_finalize();
@@ -462,6 +542,7 @@ def test_ml_engine_autodiff_and_async_training():
         assert "S06_DAG ok=1" in r_run.stdout
         assert "S07_GATES_GML2 ok=1" in r_run.stdout
         assert "S08_TEAM_KERNELS ok=1" in r_run.stdout
+        assert "S09_BUILTINS ok=1" in r_run.stdout
         assert "TRAIN valid=1 gen=1" in r_run.stdout
         assert "WARM_START valid=1 gen=2" in r_run.stdout
         assert "PERSIST_CAND published=1" in r_run.stdout
