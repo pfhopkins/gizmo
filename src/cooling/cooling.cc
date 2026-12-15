@@ -8012,6 +8012,22 @@ static int transport_substep_kick_overlap_interior_count(int n_act, int n_exp, i
 }
 #endif
 
+#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
+void transport_substep_kick_build_prewait(const transport_level_rows &levels,
+    const int64_t *offsets, const int *neighbors)
+{
+    /* Use the producer's export membership and require its long-row dispatch metadata
+     * so both split and unsplit rounds keep every row's original reduction path. */
+    if(g_kick_hbm_active && g_kick_row_maps_valid && g_kick_long_ids_valid
+       && !g_kick_interior_rows.empty()) {
+        hydro_substep_dev_cache_build_prewait(g_kick_interior_rows, levels, offsets, neighbors);
+    }
+}
+#elif defined(TRANSPORT_SUBSTEP_PREWAIT)
+void transport_substep_kick_build_prewait(const transport_level_rows &, const int64_t *, const int *) {}
+
+#endif
+
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
 int transport_substep_kick_prepare_round(int n_act, int c_max, int is_last_round,
                                         const struct transport_substep_pair_geom *geom, int64_t geom_pairs)
@@ -8203,6 +8219,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 }
                 if(events_ok) {events_ok = g_tsub_kick_split.events[2].record(exec) == 0;}
                 if(tot_send > 0) {
+                    /* The previous send can overlap unpack, boundary flux and boundary
+                     * kick. MPI must release the wire buffer before either pack writes it. */
+                    ghost_refresh_stride_plan_retire_sends_async();
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                     if(defer_boundary_publish) {
                         transport_substep_pack_kicked_boundary(exec, d_send_slots, d_send_buf, tot_send,
@@ -8269,9 +8288,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             try {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(defer_boundary_publish) {
-                    hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
-                                                      pipeline.geom, pipeline.geom_pairs,
-                                                      transport_substep_kick_long_slice(false, n_act));
+#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
+                    if(!hydro_substep_dev_cache_launch_prewait_remainder(exec, /*include_exports=*/false))
+#endif
+                    {
+                        hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
+                                                          pipeline.geom, pipeline.geom_pairs,
+                                                          transport_substep_kick_long_slice(false, n_act));
+                    }
                     ghost_refresh_stride_plan_progress_async();
                 }
 #endif
@@ -8283,6 +8307,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(defer_boundary_publish) {
                     transport_substep_kick_publish_slice(exec, kexp_buf, n_exp_now, kcells, cells_slots);
                 }
+#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
+                /* All local updates are now ordered before the next round on the
+                 * default stream, including deferred publication of export rows. */
+                hydro_substep_dev_cache_note_local_kick_enqueued();
+#endif
                 ghost_refresh_stride_plan_progress_async();
             } catch(...) {
                 try { exec.fence(g_tsub_kick_err_recover_lbl); }
@@ -8332,8 +8361,13 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             if(split_flux) {
                 /* Flux was deferred by the caller. Restore the unsplit
                  * evaluation before the fallback kick consumes its output. */
-                hydro_substep_cached_launch_slice(exec, n_act, nullptr, levels_now,
-                                                  pipeline.geom, pipeline.geom_pairs);
+#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
+                if(!hydro_substep_dev_cache_launch_prewait_remainder(exec, /*include_exports=*/true))
+#endif
+                {
+                    hydro_substep_cached_launch_slice(exec, n_act, nullptr, levels_now,
+                                                      pipeline.geom, pipeline.geom_pairs);
+                }
                 abort_pipeline();
                 gizmo_request_controlled_stop(7717, "transport overlap eligibility changed after deferring flux",
                                               __FILE__, __LINE__, __FUNCTION__);

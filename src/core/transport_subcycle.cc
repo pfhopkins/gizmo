@@ -23,6 +23,7 @@
 #include "../hydro/hydro_structs.h"
 #include "../hydro/compute_finitevol_faces_functions.h"
 #include "../hydro/hydro_pair_types.h"
+#include "../hydro/density_gpu.h"
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
@@ -1890,18 +1891,53 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     };
 #endif
 #endif
-    /* Always complete any overlapped GPU-direct ghost exchange launched by the previous
-     * round's kick BEFORE any stop/flush/release branch so in-flight MPI requests are
-     * drained exactly once and received wire payloads unpack into g_substep_dev_cells. */
+    /* The previous kick posts MPI and enqueues all local cell updates on the default
+     * stream. Only cached rows independent of the received ghosts may follow the kick. */
+    const bool pending_recvs = ghost_refresh_stride_plan_has_pending_recvs_async();
+#ifdef TRANSPORT_SUBSTEP_PREWAIT
+    if(transport_sub > 0 && pending_recvs && n_rows_now > 0 && !g_substep_run_on_host
+       && !gizmo_gpu_is_host_backend()
+       && later_ok && g_substep_geom_active && gizmo_sym_neighbor_list.offsets[n_rows_now] <= g_substep_geom_pairs
+       && hydro_substep_dev_cache_is_cells_active() && transport_substep_kick_hbm_is_active()
+       && !g_transport_substep_flush_failed && gizmo_controlled_stop_local_reason() == NULL) {
+        const int c_max = transport_level_stride_class_for_round(transport_sub);
+        int n_due = hydro_substep_dev_cache_begin_prewait_round(c_max, levels_now, g_substep_geom, g_substep_geom_pairs);
+        int prelaunched = 0;
+        unsigned long long chunks = 0;
+        if(n_due > 0 && !ghost_refresh_stride_plan_test_recvs_async()) {
+            while(prelaunched < n_due) {
+                const int launched = hydro_substep_dev_cache_launch_prewait_noghost_chunk(c_max, prelaunched, 4096, &n_due);
+                if(launched <= 0) {break;}
+                prelaunched += launched;
+                ++chunks;
+                bool recv_ready = false;
+                do {
+                    recv_ready = ghost_refresh_stride_plan_test_recvs_async() != 0;
+                } while(!recv_ready && gizmo_controlled_stop_local_reason() == NULL
+                        && !hydro_substep_dev_cache_prewait_chunk_done());
+                if(recv_ready || gizmo_controlled_stop_local_reason() != NULL) {break;}
+            }
+        }
+        if(ThisTask == 0 && n_due > 0) {ghost_refresh_stride_plan_note_prewait(chunks, prelaunched, n_due);}
+    } else {
+        hydro_substep_dev_cache_reset_prewait_round();
+    }
+#endif
     int async_ghost_completed = 0;
-    if(ghost_refresh_stride_plan_has_pending_async()) {
+    if(pending_recvs) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
-        async_ghost_completed = ghost_refresh_stride_plan_finish_async(&transport_record);
+        async_ghost_completed = ghost_refresh_stride_plan_finish_recvs_async(&transport_record);
 #else
         async_ghost_completed = ghost_refresh_stride_plan_finish_async(NULL);
 #endif
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+    if(g_transport_substep_flush_failed) {
+#ifdef TRANSPORT_SUBSTEP_PREWAIT
+        hydro_substep_dev_cache_reset_prewait_round();
+#endif
+        ghost_refresh_stride_plan_retire_sends_async();
+    }
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     if(transport_sub == 0) {transport_substep_cache_acquire();}
 #endif
@@ -1936,6 +1972,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     if(refreshed != GHOST_REFRESH_OK) {
+#ifdef TRANSPORT_SUBSTEP_PREWAIT
+        hydro_substep_dev_cache_reset_prewait_round();
+#endif
+        ghost_refresh_stride_plan_retire_sends_async();
         cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         transport_level_clear_strides();
@@ -2003,6 +2043,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     else if(transport_sub > 0) {
+        ghost_refresh_stride_plan_retire_sends_async();
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
         if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
         hydro_substep_dev_cache_release();
@@ -2031,6 +2072,12 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 if(enable_direct_gh && ghost_refresh_stride_plan_gpu_direct_ready()
                    && hydro_substep_dev_cache_can_pack_ghosts_device()) {
                     ghost_refresh_stride_plan_preupload_device();
+#ifdef TRANSPORT_SUBSTEP_PREWAIT
+                    if(g_level_overlap_class_mask != 0u) {
+                        transport_substep_kick_build_prewait(levels_now, gizmo_sym_neighbor_list.offsets,
+                                                             gizmo_sym_neighbor_list.neighbors);
+                    }
+#endif
                 }
 #endif
             }
