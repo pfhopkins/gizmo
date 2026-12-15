@@ -6,7 +6,7 @@ SFCooldownFreeFallFraction x their free-fall time (at the density of the draw), 
 step; the step in which it runs out still forms none. A cell above nHcutoffSF forms its star in that step, cool-down or not.
 The cool-down is kept in restart files, not in snapshots: a start from a snapshot has none.
 
-A periodic lattice of 16^3 (quiet cases 32^3) cold 20 Msun cells at n_H ~ 1.1e4 cm^-3 (no gravity) in the converging flow
+A periodic lattice of 16^3 (jeans 24^3, quiet cases 32^3) cold 20 Msun cells at n_H ~ 1.1e4 cm^-3 (no gravity) in the converging flow
 v_x = -A sin(2 pi x / L): every cell starts below the density threshold and the layers cross it one after another, so
 cells nearer x = 0 form stars that take gas from cells still below it. Snapshots half-way between the shortest steps give
 each cell's mass loss (a cool-down event), density and step; the births log gives the births. The cool-down is replayed per
