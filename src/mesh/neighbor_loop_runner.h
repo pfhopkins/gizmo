@@ -62,6 +62,9 @@
  *   NeighborData is DEVICE-CALLABLE (and host-callable in Mode B):
  *     KOKKOS_INLINE_FUNCTION
  *     load_neighbor(ctx, j, id, active) -> NeighborData
+ *       Optional cache_mode_b_neighbor = true declares that load_neighbor is
+ *       side-effect-free, depends only on ctx and j, and that its loaded fields
+ *       remain stable throughout host pair evaluation (including self-pairs).
  *     Receives a DeviceContext containing UVM-resident pointers (P, CellP,
  *     plus spec-specific extension if Spec::DeviceContext extends the
  *     base). Same function called from device (Mode A) and host (Mode B,
@@ -719,6 +722,13 @@ struct nlr_spec_writes_neighbour_motion<Spec, std::void_t<decltype(Spec::writes_
     : std::integral_constant<bool, Spec::writes_neighbour_motion> {};
 template <typename Spec>
 constexpr bool nlr_spec_writes_neighbour_motion_v = nlr_spec_writes_neighbour_motion<Spec>::value;
+
+/* Whether the existing motion-target list must also refresh shadow masses. */
+template <typename Spec, typename = void>
+struct nlr_spec_writes_neighbour_mass : std::false_type {};
+template <typename Spec>
+struct nlr_spec_writes_neighbour_mass<Spec, std::void_t<decltype(Spec::writes_neighbour_mass)>>
+    : std::integral_constant<bool, Spec::writes_neighbour_mass> {};
 
 /* Optional Spec::marks_motion_targets_inline: when true alongside
  * writes_neighbour_motion, pair_kernel calls gx_motion_target_mark itself only

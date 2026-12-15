@@ -776,16 +776,36 @@ void merge_and_split_particles(void)
     }
 
     // actual merge-splitting loop loop. No tree-walk is allowed below here
+    std::vector<int> shadow_touched;
+    int shadow_count = 0;
+    host_walk_shadow_ptr(&shadow_count);
+    auto note_shadow_change = [&](int index) {
+        if(shadow_count == 0) {return;}
+        if(shadow_touched.size() + 1 >= (size_t)(shadow_count / 4)) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+            return;
+        }
+        try {shadow_touched.push_back(index);}
+        catch(const std::bad_alloc &) {
+            host_walk_shadow_invalidate();
+            shadow_count = 0;
+        }
+    };
     int failed_splits = 0; /* record failed splits to output warning message */
     for (size_t aa_apply = 0; aa_apply < ms_flagged.size(); aa_apply++) {
         i = ms_flagged[aa_apply];
         if (Ptmp[i].flag == 1) { // merge this particle
-            int did_merge = merge_particles_ij(i, Ptmp[i].target_index, Ptmp[i].target_share);
+            const int j_merge = Ptmp[i].target_index;
+            int did_merge = merge_particles_ij(i, j_merge, Ptmp[i].target_share);
+            /* Even a rejected merge can normalize a nonpositive mass to zero. */
+            note_shadow_change(i);
+            note_shadow_change(j_merge);
             if(did_merge == 1) {n_particles_merged++;}
         }
         if (Ptmp[i].flag == 2) {
             int did_split = split_particle_i(i, n_particles_split, ms_split_nearest_distance[aa_apply]);
-            if(did_split == 1) {n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
+            if(did_split == 1) {note_shadow_change(i); n_particles_split++; if(P[i].Type==0) {n_particles_gas_split++;}} else {failed_splits++;}
         }
     }
     if(failed_splits) {printf ("On Task=%d with NumPart=%d we tried and failed to split %d elements, after running out of space (REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart=%d, REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas=%d ).\n We did split %d total (%d gas) elements. Try using more nodes, or raising PartAllocFac, or changing the split conditions to avoid this.\n", ThisTask, NumPart, failed_splits, (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPart), (int)(REDUC_FAC_FOR_MEMORY_IN_DOMAIN*All.MaxPartGas), n_particles_split, n_particles_gas_split); fflush(stdout);}
@@ -795,8 +815,12 @@ void merge_and_split_particles(void)
      because we only do splits in the beginning of a domain decomposition step, where this will be called as soon as
      the particle re-order is completed. but it is still useful to keep here in case this changes (and to note what needs
      to be done for any more complicated splitting operations */
-    do_box_wrapping();
+    do_box_wrapping(false);
 #endif
+    if(shadow_count > 0) {
+        host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
+                                                NumPart + n_particles_split);
+    }
     myfree(Ptmp);
     
     {
@@ -2167,7 +2191,7 @@ void remove_particle_from_treewalk(int i){
     'deletion', the standard procedure should be to set the deleted particle mass to zero, and then let this routine
     (when it is called in standard sequence) do its job and 'clean up' the particle
  */
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail)
 {
     /* Under MAINTAIN_TREE_IN_REARRANGE every slot move repairs the standing tree's walk links, and finding the links into
        one slot means walking the whole tree -- so a call that moves many particles costs that many full-tree walks. When
@@ -2207,6 +2231,17 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
 
     const int orig_numpart = NumPart;
+#ifdef CHIMES
+    (void)gas_appended_at_tail;
+#else
+    gas_appended_at_tail = gas_appended_at_tail && Gas_split > 0;
+#ifdef GALSF
+    gas_appended_at_tail = gas_appended_at_tail && Stars_converted == 0;
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+    gas_appended_at_tail = gas_appended_at_tail && Grains_promoted == 0;
+#endif
+#endif
     int do_loop_check = 0;
     if(Gas_split>0)
     {
@@ -2244,11 +2279,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
     int post_launch_gpu_err = 0;
+    bool append_ordered_on_device = false;
     if(do_loop_check)
     {
         int gpu_loop_handled = 0;
 #ifndef CHIMES
-        if(!repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
+        if(gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
         {
             std::vector<int> gas_bad, ng_gas;
             int n_gas_bad = 0, n_ng_gas = 0;
@@ -2279,6 +2315,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 const int n_pairs = (n_gas_bad < n_ng_gas) ? n_gas_bad : n_ng_gas;
                 const int rc_swap = (n_pairs > 0) ? gpu_domain_swap_records(gas_bad.data(), ng_gas.data(), n_pairs, 1) : 1;
                 if(rc_swap > 0) {
+                    append_ordered_on_device = gas_appended_at_tail && n_pairs > 0;
                     const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
                     for(int q = 0; q < n_pairs; q++) {
                         const int a = gas_bad[q], b = ng_gas[q];
@@ -2289,7 +2326,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                             if(wb) {wakeup_sidecar_mark_block_host(a >> WAKEUP_DIRTY_BLOCK_SHIFT);}
                             if(wa) {wakeup_sidecar_mark_block_host(b >> WAKEUP_DIRTY_BLOCK_SHIFT);}
                         }
-                        force_tree_swap_attachment_slots(a, b);
+                        if(repair_walk_links) {tree_batch.swap(a, b);}
+                        else {force_tree_swap_attachment_slots(a, b);}
                     }
                     if(n_pairs > 0) {flag = 1;}
                     for(int q = n_pairs; q < n_gas_bad; q++) {endrun(181170);}
@@ -2399,6 +2437,98 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
     int used_parallel_elim = post_launch_gpu_err ? 1 : 0;
 #ifndef CHIMES
+    if(!used_parallel_elim && gpu_scanned_dead && repair_walk_links && gizmo_controlled_stop_local_reason() == NULL
+       && first_bad < numpart_local && (gpu_n_dead_gas + gpu_n_dead_nongas) > 0)
+    {
+        const int n_dead = (int)(gpu_n_dead_gas + gpu_n_dead_nongas);
+        std::vector<GpuDeadMeta> dead_meta;
+        bool ok = true;
+        try {dead_meta.resize((size_t)n_dead);} catch(const std::bad_alloc &) {ok = false;}
+        int n_meta = 0;
+        if(ok && gpu_domain_rearrange_gather_dead(first_bad, numpart_local, dead_meta.data(), n_dead, &n_meta) && n_meta == n_dead)
+        {
+            int cur_n = numpart_local, cur_g = ngas_local;
+            const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+            const bool host_direct = (gizmo_gpu_memory_is_host_coherent() != 0);
+            auto copy_slot = [&](int dst, int src, int with_cells) -> bool {
+                if(!host_direct) {
+                    const int rc = gpu_domain_move_records(&dst, &src, 1, with_cells);
+                    if(rc > 0) {return true;}
+                    if(rc < 0) {return false;}
+                }
+                P[dst] = P[src];
+                if(with_cells) {CellP[dst] = CellP[src];}
+                return true;
+            };
+            for(int q = n_meta - 1; q >= 0; q--)
+            {
+                const GpuDeadMeta &m = dead_meta[(size_t)q];
+                const int idx = m.idx;
+                if(idx < 0 || idx >= cur_n) {continue;}
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                if(m.star_idx > 0) {single_star_record_free(m.star_idx);}
+#endif
+                if(m.type == 0) {
+                    TimeBinCountGas[m.timebin]--;
+                    count_gaselim++;
+                } else if(m.type == 5) {
+                    count_sink_elim++;
+                }
+                TimeBinCount[m.timebin]--;
+                if(TimeBinActive[m.timebin]) {NumForceUpdate--;}
+                count_elim++;
+                if(m.type == 0 && cur_g > 0)
+                {
+                    const int gas_last = cur_g - 1;
+                    if(idx != gas_last) {
+                        if(!copy_slot(idx, gas_last, 1)) {ok = false; break;}
+                        tree_batch.swap(idx, gas_last);
+                        if(has_wakeup) {
+                            const unsigned char w_gas = WakeupDirty[gas_last];
+                            WakeupDirty[idx] = w_gas;
+                            if(w_gas) {wakeup_sidecar_mark_block_host(idx >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    }
+                    const int tail = cur_n - 1;
+                    if(gas_last != tail) {
+                        if(!copy_slot(gas_last, tail, 0)) {ok = false; break;}
+                        tree_batch.swap(gas_last, tail);
+                        tree_batch.remove(tail);
+                        if(has_wakeup) {
+                            const unsigned char w_end = WakeupDirty[tail];
+                            WakeupDirty[gas_last] = w_end;
+                            WakeupDirty[tail] = 0;
+                            if(w_end) {wakeup_sidecar_mark_block_host(gas_last >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    } else {
+                        tree_batch.remove(tail);
+                        if(has_wakeup) {WakeupDirty[tail] = 0;}
+                    }
+                    cur_g--; cur_n--;
+                }
+                else
+                {
+                    const int tail = cur_n - 1;
+                    if(idx != tail) {
+                        if(!copy_slot(idx, tail, 0)) {ok = false; break;}
+                        tree_batch.swap(idx, tail);
+                        if(has_wakeup) {
+                            const unsigned char w_end = WakeupDirty[tail];
+                            WakeupDirty[idx] = w_end;
+                            WakeupDirty[tail] = 0;
+                            if(w_end) {wakeup_sidecar_mark_block_host(idx >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
+                    } else {
+                        if(has_wakeup) {WakeupDirty[tail] = 0;}
+                    }
+                    tree_batch.remove(tail);
+                    cur_n--;
+                }
+            }
+            if(ok) {ngas_local = cur_g; numpart_local = cur_n; used_parallel_elim = 1;}
+            else {used_parallel_elim = 1;} /* post-launch device failure requested controlled stop */
+        }
+    }
     if(!used_parallel_elim && gpu_scanned_dead && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL
        && first_bad < numpart_local && (gpu_n_dead_gas + gpu_n_dead_nongas) > 0)
     {
@@ -2704,7 +2834,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
      * point independently, so a collective here would be both wrong and a
      * deadlock risk. The consumer decides what to rebuild; nothing is freed from
      * here. */
-    if(identity_changed) {ghost_exchange_supply_identity_changed("rearrange_particle_sequence"); gpu_sidx_notify_owned_changed(); gpu_leaf_mirror_note_slots_moved(); mg_note_gas_slots_changed();}
+    if(identity_changed) {host_walk_shadow_invalidate(); ghost_exchange_supply_identity_changed("rearrange_particle_sequence"); gpu_sidx_notify_owned_changed(); gpu_leaf_mirror_note_slots_moved(); mg_note_gas_slots_changed();}
 
     MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */
@@ -2724,7 +2854,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(flag || identity_changed) {nlr_mode_b_sym_step_cache_invalidate();}
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
     wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);
-    if((flag || identity_changed) && !tree_rebuilt_before_next_walk) {gpu_particles_arena_prefetch_to_device();}
+    if((flag || identity_changed) && !tree_rebuilt_before_next_walk) {
+        const bool device_only_append = append_ordered_on_device && gpu_scanned_dead && count_elim == 0;
+        gpu_particles_arena_prefetch_after_rearrange(device_only_append);
+    }
 }
 
 
