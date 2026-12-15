@@ -1470,6 +1470,11 @@ build: $(EXEC)
 
 .PHONY: all check build clean
 
+# KETJU: the MSTAR library (installed with scripts/get_ketju.sh) and its interface
+ifneq ($(filter KETJU_REGULARIZATION,$(CONFIGVARS)),)
+include gravity/ketju/Makefile.ketju
+endif
+
 $(EXEC): $(OBJS) $(GPU_OBJS)
 	$(CXX) $(OPTIMIZE) $(GPU_LDFLAGS) $(OBJS) $(GPU_OBJS) $(KOKKOS_LIBS) $(LIBS) -o $(EXEC)
 

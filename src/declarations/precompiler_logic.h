@@ -2356,3 +2356,7 @@
 #define EOS_PROVIDES_ENTROPY
 #define EOS_PROVIDES_CV
 #endif
+
+#ifdef KETJU_REGULARIZATION
+#include "../gravity/ketju/ketju_precompiler_logic.h"
+#endif
