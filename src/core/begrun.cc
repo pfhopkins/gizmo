@@ -332,6 +332,10 @@ void begrun(void)
     {
       init();			/* ... read in initial model */
       if(gizmo_poll_controlled_stop()) return; /* initial conditions refused while being set up (e.g. a CompositionType naming no material) */
+#ifdef TEST_KETJU_MSTAR_PAIR
+      ketju_test_mstar_pair();
+      if(gizmo_poll_controlled_stop()) return;
+#endif
     }
   else
     {
