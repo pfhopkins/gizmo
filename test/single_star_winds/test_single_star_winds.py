@@ -121,19 +121,21 @@ def check_delivery(star, t, t_last, before, mej, ev, sev, tw, stw):
     assert float(sev["SingleStarBirthMass"][0]) == star.m and abs(10.0 ** (float(sev["SingleStarLastWindLogAge"][0]) - np.log10(t)) - 1) <= 1e-9, "wind age of the star after the delivery"
 
 
-def check_death(star, t0, gas, s, z0, outdir):
-    """the end of life half a step before step 9: the last wind leaves at step 9, the supernova follows at step 10; z0: the metals of the gas at the start [Msun]"""
+def check_death(star, t0, gas, s, m0, z0, outdir):
+    """the end of life half a step before step 9: the last wind leaves at step 9, the supernova follows at step 10; m0, z0: the mass
+    and the metals of the gas at the start [Msun] (not the number of cells at the end: a cell that gained more than twice its mass is split)"""
     total, since = float(star.wind(star.life).sum()), star.wind(star.life) - star.wind(t0)
     m_death = star.m - total; y = star.death_ejecta(m_death); mej = float(y.sum())
     last = total - float(star.wind(star.life - 0.5 * STEP_YR).sum())
     assert star.rem[0] == star.rem[1] == REM_CCSN and last > 2e-6 and total > 0.1, f"set-up: remnant types {star.rem}, last wind {last}, lifetime wind {total} Msun"
     rows = [ln.split() for ln in (Path(outdir) / "single_star_events.txt").read_text().split("\n") if ln.strip() and not ln.startswith("#")]
-    gained = float(gas["Masses"].sum()) - len(gas["Masses"])                      # the cells start with 1 Msun
+    gained = float(gas["Masses"].sum()) - m0
     gained_z = float((gas["Masses"] * gas["Metallicity"]).sum())
     print(f"death of {star.m:.4g} Msun: lifetime wind {total:.10g} Msun, of it {last:.3g} in the last half step; rows {rows}; expected mass at death {m_death:.12g}, ejecta {mej:.12g}; gas gained {gained:.12g} Msun")
-    assert len(rows) == 1 and int(rows[0][4]) == 1 and abs(float(rows[0][0]) - 10 * STEP) <= 1e-12, f"one supernova at step 10 expected, rows {rows}"
+    assert len(rows) == 1 and int(rows[0][4]) == 1, f"one supernova expected, rows {rows}"
     r = [float(x) for x in rows[0]]
     assert abs(r[7] - m_death) <= 1e-9, f"mass at death {r[7]} Msun, birth mass less the table's lifetime wind {m_death}"
+    assert abs(r[0] - 10 * STEP) <= 1e-12, f"supernova at step {r[0] / STEP}, expected at step 10, after the last wind"
     assert abs(r[8] - mej) <= 1e-9 and abs(r[9] - (m_death - mej)) <= 1e-9, f"ejecta {r[8]} and remnant {r[9]} Msun, tables without wind {mej} and {m_death - mej}"
     assert abs(gained - float(since.sum()) - mej) <= 1e-9 and abs(float(s["Masses"][0]) - (m_death - mej)) <= 1e-9, f"gas gained {gained} Msun, wind {since.sum()} plus ejecta {mej}"
     mz = float((since + y)[ELEM_C:].sum())
@@ -163,5 +165,6 @@ def test_single_star_winds():
         chdir(cwd)
     out, twin, death = (problem_output_dir(TEST_NAME, *a) for a in ((), (f"{TEST_NAME}_twin",), (f"{TEST_NAME}_death",)))
     quiet = final_gas_and_star(twin)
+    m0, z0 = float(quiet[0]["Masses"].sum()), float((quiet[0]["Masses"] * quiet[0]["Metallicity"]).sum())   # the twin's gas gains nothing
+    check_death(old, t0, *final_gas_and_star(death), m0, z0, death)
     check_delivery(mid, t, t_last, before, float(mid.wind(t).sum()) - before, *final_gas_and_star(out), *quiet)
-    check_death(old, t0, *final_gas_and_star(death), float((quiet[0]["Masses"] * quiet[0]["Metallicity"]).sum()), death)
