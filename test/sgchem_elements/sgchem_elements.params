@@ -1,0 +1,22 @@
+% Hot gas at rest in a periodic box of 1 kpc, about one hydrogen nucleus per cm^3 -- see test_sgchem_elements.py
+Initial_Conditions_File            sgchem_elements_ics
+ICFormat                          3
+SnapFormat                        3
+Output_Directory                  output
+UnitLength_in_cm                  3.085678e21
+UnitMass_in_g                     1.989e43
+UnitVelocity_in_cm_per_s          1.0e5
+Box_Size_In_Code_Units            1
+InitMetallicity                   1
+Final_Simulation_Time             1e-5
+TimeBetSnapshot                   1e-5
+TimeBetStatistics                 1e-5
+MaxSizeTimestep                   1e-5
+Effective_Kernel_NeighborNumber   32
+MaxNumNgbDeviation                2
+ErrTolIntAccuracy                 0.01
+CourantFac                        0.2
+ErrTolForceAcc                    0.001
+ErrTolTheta                       0.7
+ResubmitOn                        0
+ResubmitCommand                   none

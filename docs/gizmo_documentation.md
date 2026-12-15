@@ -84,6 +84,7 @@
         + [Built-In Cooling & Thermochemistry Physics](#config-fluids-cooling-builtin)
         + [Grackle Thermochemistry Libraries](#config-fluids-cooling-grackle)
         + [CHIMES Thermochemistry Libraries](#config-fluids-cooling-chimes)        
+        + [SGChem Thermochemistry](#config-fluids-cooling-sgchem)
     + [Radiation Hydrodynamics](#config-rhd)
         + [Radiation Transport Methods](#config-rhd-methods)
         + [Numerical Solvers & Optimization](#config-rhd-numerical)
@@ -2491,7 +2492,24 @@ The CHIMES modules in this code have many additional options, only some of the m
 **CHIMES\_INITIALISE\_IN\_EQM**: By default the initial ion and molecule abundances are read from the ICs (or snapshot). With this enabled they are not read. Instead, at startup (any restart flag except 1), each gas cell's chemistry is evolved at fixed temperature for ten intervals of $\sim(1/n_{\rm H})$ Myr each (capped at 1 Gyr per interval), bringing the abundances close to chemical equilibrium. Stellar fluxes from the gravity tree are not yet available at that point, so the equilibrium includes only the UV background.
 
 
+<a name="config-fluids-cooling-sgchem"></a>
+### _SGChem Thermochemistry (in development)_
 
+```bash
+##-----------------------------------------------------------------------------------------------------
+#SGCHEM                         # top-level switch
+#CHEMISTRYNETWORK=5             # network: 5 (H2, H+, CO) or 17 (also He+, He++, D+, HD)
+#SGCHEM_PRIMORDIAL_HELIUM       # primordial helium abundance
+##-----------------------------------------------------------------------------------------------------
+```
+
+A non-equilibrium network for molecular hydrogen, ionized hydrogen and CO and for the cooling of interstellar gas: a rewrite in C++ of the SGChem networks 5 and 17. Network 17 was written by Simon Glover and Ulrich Steinwandel; network 5 and the common rates, photochemistry and cooling by Simon Glover; Paul Clark tested and debugged many versions of SGChem. Please cite Glover & Clark 2012 (MNRAS 421, 116), Nelson & Langer 1997 (ApJ 482, 796), Glover & Mac Low 2007 (ApJS 169, 239) and Clark et al. 2019 (MNRAS 486, 4622), and for network 17 also Clark et al. 2011 (ApJ 727, 110). The rate coefficients are generated from the Fortran, with the changes listed in the recipe (`src/cooling/sgchem/rates_from_fortran/README.md`, with the rate coefficients); the Fortran is not distributed with GIZMO. It needs no external library. **The module is in development: so far only library layers exist that nothing calls, and with `SGCHEM` set the gas still cools with the default network; the log says so at start-up.** The origin of the networks, their terms and the papers to cite are in `src/cooling/sgchem/NOTICE`.
+
+**SGCHEM**: Top-level switch. Requires `COOLING`, `METALS` and `CHEMISTRYNETWORK`. It carries the 10 element slots of `COOL_METAL_LINES_BY_SPECIES`, filled from the same solar abundances and `InitMetallicity`, without its cooling tables; the helium of a cell comes from its slot. The combinations that are not implemented yet stop the compilation with a message.
+
+**CHEMISTRYNETWORK**: The network. 5 follows H2, H+ and CO; 17 also follows He+, He++, D+ and HD.
+
+**SGCHEM\_PRIMORDIAL\_HELIUM**: Uses 0.079 helium nuclei per hydrogen nucleus (primordial gas, helium mass fraction 0.24) instead of 0.1 (mass fraction 0.286).
 
 
 <a name="config-rhd"></a>
@@ -5904,6 +5922,10 @@ Most of these are short runs of the [isolated galactic disk](#tests-grav-galdisk
 **Poisson Box** (`test/poisson_box`): A periodic 100 pc box of magnetized, cooling gas (`MAGNETIC`, `MHD_B_SET_IN_PARAMS`, `COOLING`, `METALS`, `COOL_METAL_LINES_BY_SPECIES`) at $T\sim10^{4}$ K and mean $n_{\rm H}=1$ cm$^{-3}$, whose cells sit at uniformly random (Poisson) positions -- no lattice and no glass. A random point set is the least regular arrangement the neighbour search, the kernel-radius iteration and the gradient and MHD estimators can be handed: local cell counts fluctuate by order unity on the kernel scale, so every kernel radius must converge from a poor initial guess. Gravity is in the code path but negligible (`GravityConstantInternal`$=10^{-100}$). The test runs a few all-active steps on $50^{3}$ cells and requires: the final time to be reached; gas mass conserved to round-off; finite, positive densities and kernel radii; and the magnetic energy of the uniform seed field to stay constant to $3\times10^{-4}$. `make_poisson_box_ics.py` writes the IC at any resolution and mean density (e.g. `python make_poisson_box_ics.py 30 50 80 100`), which makes the problem a convenient scaling benchmark as well (see the CPU-GPU performance table in [Performance-Portable Heterogeneous Execution](#cpugpu)).
 
 **Binary IC Reading** (`test/read_ic_binary`): A regression test that GIZMO can start from a GADGET-format binary IC (`ICFormat` 1/2) without a Temperature block, even when temperature output (`OUTPUT_TEMPERATURE`, implicit for most `COOLING` runs) is enabled. The 512-cell IC is generated locally. The default variant must read the IC, run, and still write Temperature to its snapshots. A sensitivity variant built with `INPUT_READ_TEMPERATURE` must instead fail with the end-of-file read error the original bug produced, which confirms that the IC still reproduces the condition being guarded.
+
+**SGChem Layout** (`test/sgchem_layout`): Standalone test of the `SGCHEM` species layout, without a GIZMO build or run. For both networks it checks the species slots and sizes, that the element clamps leave allowed states alone and limit the others to the gas-phase abundances, the electron count and the edges of the temperature table. It also checks that every `Config.sh` combination that `SGCHEM` does not support stops the preprocessor with its own message.
+
+**SGChem Element Slots** (`test/sgchem_elements`): Runs 512 cells of hot gas with `SGCHEM` at solar and at zero metallicity and checks the 10 element abundances of the snapshot against the solar values written out in the test, the mean molecular weight against the one of fully ionized gas of that composition, and the start-up line that says that the network does not act yet.
 
 **C++ Unit Tests** (`test/unit`): Standalone C++ tests of low-level code utilities (currently the `Vec3` math type: construction, element access, iteration, arithmetic operators, norms), compiled and run directly by pytest without a GIZMO build or MPI. New `test_*.cc` files in the directory are discovered automatically. (`test/trivial` holds a single always-passing test that checks the pytest installation itself.)
 
