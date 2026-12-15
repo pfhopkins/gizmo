@@ -3899,11 +3899,7 @@ static int gx_plan_recv_acquire(size_t need, int &slot_idx, const char *label)
     GhostPlanBufPool::RecvSlot &slot = g_plan_bufs.recv[chosen];
     if(slot.cap < need) {
         if(slot.in_use && !gx_plan_recv_slot_wait(slot)) {return 0;}
-        if(slot.buf) {
-            gizmo_gpu_free_mpi_direct(slot.buf);
-            slot.buf = nullptr;
-            slot.cap = 0;
-        }
+        /* Retain prior MPI-exposed VA until shutdown via gizmo_gpu_grow_mpi_direct (Cray GTL IPC safety). */
         if(!gx_stride_ensure_dev_buf(slot.buf, slot.cap, need, label)) {return 0;}
     }
     if(!slot.reader_done) {
