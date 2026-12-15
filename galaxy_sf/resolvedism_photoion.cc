@@ -92,8 +92,8 @@
  * 2.0x demanded by the equilibrium theorem. v4 gates finalization on a
  * deterministic global order: each iteration, the (ID,pos,SearchRadius) of
  * every still-unfinalized ionizing star is allgathered, and a star may
- * finalize only if NO unfinalized star with a smaller ID has an
- * overlapping search sphere. The smallest-ID star of each overlap cluster
+ * finalize only if NO unfinalized star with a smaller identity (ID, child
+ * number, generation) has an overlapping search sphere. The smallest star of each overlap cluster
  * finalizes and marks its cells; gated stars re-sweep next iteration, see
  * the claimed cells at zero cost, and the EXISTING budget-aware expansion
  * (>1% unspent budget in any pixel grows the sphere toward the
@@ -635,7 +635,7 @@ void resolvedism_photoionize(void)
     int iter = 0, nstopped = 0, nstopped_tot = 0; std::vector<char> pi_searches(NumPart, 0); /* growth and refinement also take passes: the limit counts per star */
     int incomplete_total = 0;
     do {
-        /* --- v4 serialization gather: (ID, pos, R) of every still-unfinalized
+        /* --- v4 serialization gather: (identity, pos, R) of every still-unfinalized
          * ionizing star, for the deterministic finalize-order gate below --- */
         int npi_unfin_local = 0;
         for(i = 0; i < NumPart; i++)  /* ALL sources every call (2026-07-31 fix; bodies gate on PISlot/Type) */
@@ -650,20 +650,22 @@ void resolvedism_photoionize(void)
             pi_gdsp[j] = npi_unfin_glob; pi_gcnt4[j] = 4 * pi_gcnt[j]; pi_gdsp4[j] = 4 * npi_unfin_glob;
             npi_unfin_glob += pi_gcnt[j];
         }
-        unsigned long long *pi_gid = (unsigned long long *) mymalloc("PIGathID", (size_t)(npi_unfin_glob > 0 ? npi_unfin_glob : 1) * sizeof(unsigned long long));
+        unsigned long long *pi_gid = (unsigned long long *) mymalloc("PIGathID", (size_t)(npi_unfin_glob > 0 ? npi_unfin_glob : 1) * 3 * sizeof(unsigned long long));
         double *pi_gdat = (double *) mymalloc("PIGathDat", (size_t)(npi_unfin_glob > 0 ? npi_unfin_glob : 1) * 4 * sizeof(double));
         {
-            unsigned long long *sid = (unsigned long long *) mymalloc("PIGathSID", (size_t)(npi_unfin_local > 0 ? npi_unfin_local : 1) * sizeof(unsigned long long));
+            unsigned long long *sid = (unsigned long long *) mymalloc("PIGathSID", (size_t)(npi_unfin_local > 0 ? npi_unfin_local : 1) * 3 * sizeof(unsigned long long));
             double *sdat = (double *) mymalloc("PIGathSDat", (size_t)(npi_unfin_local > 0 ? npi_unfin_local : 1) * 4 * sizeof(double));
             int ns = 0;
             for(i = 0; i < NumPart; i++)  /* ALL sources every call (2026-07-31 fix; bodies gate on PISlot/Type) */ {
                 if(!(PISlot[i] >= 0 && pi_final[i] == 0 && PISearchRadius[i] > 0)) continue;
-                sid[ns] = (unsigned long long) P[i].ID;
+                sid[3*ns+0] = P[i].ID; sid[3*ns+1] = P[i].ID_child_number; sid[3*ns+2] = P[i].ID_generation; /* stars born from one cell share P.ID */
                 sdat[4*ns+0] = P[i].Pos[0]; sdat[4*ns+1] = P[i].Pos[1]; sdat[4*ns+2] = P[i].Pos[2];
                 sdat[4*ns+3] = PISearchRadius[i];
                 ns++;
             }
-            MPI_Allgatherv(sid, npi_unfin_local, MPI_UNSIGNED_LONG_LONG, pi_gid, pi_gcnt, pi_gdsp, MPI_UNSIGNED_LONG_LONG, MPI_COMM_WORLD);
+            MPI_Datatype key_type; MPI_Type_contiguous(3, MPI_UNSIGNED_LONG_LONG, &key_type); MPI_Type_commit(&key_type);
+            MPI_Allgatherv(sid, npi_unfin_local, key_type, pi_gid, pi_gcnt, pi_gdsp, key_type, MPI_COMM_WORLD);
+            MPI_Type_free(&key_type);
             MPI_Allgatherv(sdat, 4 * npi_unfin_local, MPI_DOUBLE, pi_gdat, pi_gcnt4, pi_gdsp4, MPI_DOUBLE, MPI_COMM_WORLD);
             myfree(sdat); myfree(sid);
         }
@@ -674,14 +676,15 @@ void resolvedism_photoionize(void)
             PIDoWalk[i] = 0;
             if(PISlot[i] < 0 || pi_final[i]) continue;
             /* v4 finalize-order gate: defer this star if any still-unfinalized
-             * star with a SMALLER ID has an overlapping search sphere — that
+             * star with a SMALLER identity has an overlapping search sphere — that
              * star finalizes and claims its cells first; we re-sweep next
              * iteration with those cells at zero cost (line ~315 skip) and the
              * budget-aware expansion below redeploys the freed budget outward. */
             if(npi_unfin_glob > 1) {
                 int m, gated = 0;
                 for(m = 0; m < npi_unfin_glob; m++) {
-                    if(pi_gid[m] >= (unsigned long long) P[i].ID) continue;
+                    const unsigned long long *g = &pi_gid[3*m], me[3] = {(unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (unsigned long long)P[i].ID_generation};
+                    if(!(g[0] != me[0] ? g[0] < me[0] : (g[1] != me[1] ? g[1] < me[1] : g[2] < me[2]))) continue;
                     double gdx = pi_gdat[4*m+0] - P[i].Pos[0];
                     double gdy = pi_gdat[4*m+1] - P[i].Pos[1];
                     double gdz = pi_gdat[4*m+2] - P[i].Pos[2];
