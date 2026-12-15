@@ -21,6 +21,7 @@ static constexpr uint64_t NEW_SINK_SPIN_RNG_SALT = gizmo_loop_rng_salt("new_sink
 static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_seed_mass"); /* also drawn under this name in fof.cc */
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
+#include "../mesh/mode_b_local_walker.h"
 #define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
 #include "stellar_evolution_functions.h"
 #undef GRAVTREE_SOURCE_HOST_OWNER_TU
@@ -560,6 +561,7 @@ void star_formation_parent_routine(void)
 #endif
                         P[i].Sink_Mdot = 0;
                         P[i].DensityAroundParticle = CellP[i].Density;
+                        host_walk_shadow_update_particle(i);
                     } else {
 #endif /* closes ifdef(SINK_SEED_FROM_LOCALGAS) */
 
@@ -983,6 +985,8 @@ void star_formation_parent_routine(void)
         if(ThisTask==0) printf("SFR: spawned %lld stars, converted %lld gas particles into stars\n", tot_spawned, tot_converted);
         All.TotNumPart += tot_spawned;
         All.TotN_gas -= tot_converted;
+        /* The insertion and type-change hooks already refreshed existing slots. */
+        if(stars_spawned) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + stars_spawned);}
         NumPart += stars_spawned;
         /* Note: N_gas is only reduced once rearrange_particle_sequence is called */
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
@@ -1107,6 +1111,9 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double pvt
         if(norm>0) {norm=sqrt(norm);} else {dir = {0,0,1}; norm=1;}
         dir /= norm;
         {auto dv_kick = v * All.cf_atime * dir; P[i].Vel += dv_kick; P[i].dp += dv_kick * P[i].Mass;}
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_particle(i);
+#endif
         for(j = 0; j < 3; j++)
         {
             CellP[i].VelPred[j] += v * All.cf_atime * dir[j];
