@@ -127,7 +127,7 @@ void compute_stellar_feedback(void);
 void compute_hydro_densities_and_forces(void);
 void compute_grav_accelerations(void);
 
-void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef TURB_DIFFUSION
 void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particle_data *pp = P, struct gas_cell_data *cell = CellP);
@@ -318,7 +318,7 @@ static inline double rsol_correction_factor_for_velocity_terms(int k_freq, struc
  * compute_all_force_softening(). The _P form is the single source of truth and is
  * callable from device code; the host entry point in gravity/forcetree.cc forwards
  * to it so the ~40 existing call sites are unchanged. */
-GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, struct particle_data *pp) {return pp[p].ForceSoftening;}
+GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, const struct particle_data *pp) {return pp[p].ForceSoftening;}
 double ForceSoftening_KernelRadius(int p);
 double compute_force_softening_kernel_radius(int p); /* internal: source-of-truth softening computation */
 void   compute_all_force_softening(int mode);        /* mode=0 active-only; mode=1 all NumPart (init/restart) */
@@ -805,6 +805,11 @@ void test_id_uniqueness(void);
 int compare_densities_for_sort(const void *a, const void *b);
 int io_compare_P_ID(const void *a, const void *b);
 int io_compare_P_GrNr_SubNr(const void *a, const void *b);
+void host_walk_shadow_invalidate(void);
+void host_walk_shadow_ensure_built(void);
+void host_walk_shadow_update_particle(int i);
+void host_walk_shadow_update_indices(const int *idx, int n);
+void host_walk_shadow_release(void);
 void drift_particle(int i, integertime time1);
 /* Drift a list of particles to time1, or the contiguous range [0, n_idx) when idx is
    null. Compacts to those not already there and runs them on the device when there
@@ -847,6 +852,8 @@ extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
 int ghost_mpi_buffers_trim_if_idle(void);
+extern "C" int ghost_device_staging_trim_if_idle(void);
+extern "C" int gx_device_receiver_trim_if_idle(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
@@ -860,6 +867,7 @@ static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 #endif
 }
 void nlr_mode_a_staging_release(void);
+void nlr_mode_b_neighbor_cache_release(void);
 void nlr_mode_a_hbm_mirror_release(void);
 void hydro_force_device_ctx_pool_release(void);
 int  hydro_force_preloop_gpu(void);
@@ -873,6 +881,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode);
 int gpu_gravaccel_set_zeros(const int *active_list, int n_active);
 int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
 int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
+int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int **cands_out, int *n_cands_out);
 int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, int *best_j_out);
 int gpu_pm_kick_run(int n_part, double dt_gravkick);
 void gpu_kicks_release(void);
@@ -1129,19 +1138,6 @@ struct GpuDeadMeta {
     short timebin;
     int   star_idx;
 };
-struct GpuTimeBinRec {
-    short       timebin;
-    short       type;
-    signed char mass_pos;
-#ifdef GALSF
-    double      sfr;
-#endif
-#ifdef SINK_PARTICLES
-    double      sink_mass;
-    double      sink_dynmass;
-    double      sink_mdot;
-#endif
-};
 int  gpu_domain_move_records(const int *dst, const int *src, int n_moves, int with_cells); /* 1=done, 0=declined unmutated, -1=post-launch error */
 int  gpu_domain_swap_records(const int *a, const int *b, int n_swaps, int with_cells);     /* 1=done, 0=declined unmutated, -1=post-launch error */
 int  gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, int n_gas_moves,
@@ -1152,8 +1148,13 @@ int  gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
                                     long long *n_dead_gas_out, long long *n_dead_nongas_out);
 int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *meta_out,
                                       int max_meta, int *n_meta_out);
-int  gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out);
+int  gpu_domain_timebin_compact(int n, uint16_t **tags_out, double *sfr_by_bin,
+                                double *sink_mass_by_bin, double *sink_dynmass_by_bin,
+                                double *sink_mdot_by_bin, double *sink_medd_by_bin);
 int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
+#ifdef SINK_PARTICLES
+int  gpu_domain_zero_swallow_id(int n);
+#endif
 int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
 void gpu_domain_release(void);                                                        /* device scratch, at the end of a decomposition */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
@@ -1631,7 +1632,7 @@ void nuclear_parent_routine(void);
 void InitNuclearNetwork(void);
 #endif
 void density(void);
-void do_box_wrapping(void);
+void do_box_wrapping(bool refresh_unchanged_shadow = true);
 void energy_statistics(void);
 void ensure_neighbours(void);
 
@@ -1713,7 +1714,7 @@ long long peek_total_particles_in_input(const char *fname);   /* particle count 
 void gizmo_register_hdf5_deflate_filter(void);  /* file_io/hdf5_deflate_filter.cc */
 int read_outputlist(char *fname);
 void read_parameter_file(char *fname);
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0);
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0, bool gas_appended_at_tail = false);
 void swap_treewalk_pointers(int i, int j);
 void remove_particle_from_tree(int i);
 void reorder_gas(void);

@@ -17,7 +17,9 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
+#include "../mesh/mode_b_local_walker.h"
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
 #include "../mesh/neighbor_loop_runner.h"
@@ -283,9 +285,17 @@ void spawn_sink_wind_feedback(void)
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
     int n_particles_split = 0, MPI_n_particles_split;
     const size_t original_active_count = ActiveParticleList.size();
-    for (size_t active_index = 0; active_index < original_active_count; ++active_index)
+    int *gpu_spawn_candidates = nullptr;
+    int n_gpu_spawn_candidates = 0;
+    const bool use_gpu_spawn_cands =
+        (original_active_count >= 4096 && gizmo_particle_storage_is_device_resident() &&
+         gizmo_gpu_filter_spawn_candidates(ActiveParticleList.data(), (int)original_active_count,
+                                           &gpu_spawn_candidates, &n_gpu_spawn_candidates));
+    const int *scan_list = use_gpu_spawn_cands ? gpu_spawn_candidates : ActiveParticleList.data();
+    const size_t scan_count = use_gpu_spawn_cands ? (size_t)n_gpu_spawn_candidates : original_active_count;
+    for (size_t active_index = 0; active_index < scan_count; ++active_index)
     {
-        const int i = ActiveParticleList[active_index];
+        const int i = scan_list[active_index];
         long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0; if(P[i].Type == 5) {ptype_can_spawn = 1;}
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
         if(P[i].Type == 4) {ptype_can_spawn = 1;}
@@ -374,6 +384,7 @@ void spawn_sink_wind_feedback(void)
             }
         }
     }
+    if(gpu_spawn_candidates) {free(gpu_spawn_candidates); gpu_spawn_candidates = nullptr;}
     MPI_Allreduce(&n_particles_split, &MPI_n_particles_split, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(MPI_n_particles_split>0) {
 #ifdef MAINTAIN_TREE_IN_REARRANGE
@@ -387,6 +398,8 @@ void spawn_sink_wind_feedback(void)
     /* rearrange_particle_sequence -must- be called immediately after this routine! */
     All.TotNumPart += (long long)MPI_n_particles_split;
     All.TotN_gas   += (long long)MPI_n_particles_split;
+    /* The wind spawner refreshed the donor and tree insertion parents. */
+    if(n_particles_split) {host_walk_shadow_update_or_grow_indices(nullptr, 0, NumPart + n_particles_split);}
     Gas_split       = n_particles_split;                    // specific to the local processor //
 }
 
@@ -639,6 +652,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
                 n_particles_split = SINGLE_STAR_FB_SNE_N_EJECTA; // we are going to spawn a bunch of low mass particles to take the last bit of mass away
                 printf("Spawning last SN ejecta of star %llu with %g mass and %d particles \n",(unsigned long long) P[i].ID,total_mass_in_winds,n_particles_split);
                 P[i].Mass = DMAX(0, m_relic); // set mass to zero so that this sink will get cleaned up (TreeReconstructFlag = 1 should be already set in sink.c) if(P[i].Type==0) {CellP[i].Mass = P[i].Mass;}
+                host_walk_shadow_update_particle(i);
 #ifdef SINK_ALPHADISK_ACCRETION
                 P[i].Sink_Mass_Reservoir = 0; // just to be safe
 #endif
@@ -1153,6 +1167,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         force_add_element_to_tree(i0, j);// (buggy) /* we solve this by only calling the merge/split algorithm when we're doing the new domain decomposition */
     }
     if(drain_ssp_source) {P[i].Mass = 0;}
+    host_walk_shadow_update_particle(i);
     if(drain_ssp_source || drain_ssp_balance || *unspawned_mass_ptr < 0) {*unspawned_mass_ptr=0;}
     return n_particles_split;
 }

@@ -528,6 +528,9 @@ void gravity_tree(void)
     }
     gravity_last_ninter_prepare(NumPart);
 gravity_walk_attempt:
+#ifdef GRAVTREE_STELLAR_SOURCE_CACHE
+    force_treewalk_begin_stellar_source_cache();
+#endif
 
     /* begin main communication and tree-walk loop. note the ewald-iter terms here allow for multiple iterations for periodic-tree corrections if needed */
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
@@ -586,6 +589,7 @@ gravity_walk_attempt:
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
             if(NextParticle < GravPrimaryLoopLen) {
+                host_walk_shadow_ensure_built();
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
@@ -1108,8 +1112,9 @@ gravity_walk_attempt:
      * unattributed. */
     cpu_charge(CPU_TREEWALK1, timeall - timewait2);
     cpu_charge(CPU_TREEWAIT2, timewait2);
+    double gravwork_new = 0.0;
 #ifndef SELFGRAVITY_OFF
-    gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data());
+    gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data(), &gravwork_new);
 #endif
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     /* Everything below feeds only rank 0's timings report, so it is reduced to rank 0, only in builds that
@@ -1159,10 +1164,6 @@ gravity_walk_attempt:
     const int maxnumnodes = (int) packet_fail_max[slot_numnodes];
     /* The real-valued report, one sum and one maximum. The interaction total the walks recorded into GravWork
      * is summed beside Costtotal for the consistency check below. */
-    double gravwork_new = 0;
-#ifndef SELFGRAVITY_OFF
-    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {gravwork_new += (double) P[ActiveParticleList[ii]].GravWork - (double) grav_work_at_call_start[ii];}
-#endif
     const double timetree = timetree1 + timetree2, plb = (NumPart / ((double) All.TotNumPart)) * NTask;
     double sum_local[6] = {timetree, timetree1, timetree2, Costtotal, gravwork_new, Ewaldcount}, sum_tot[6] = {0};
     double max_local[4] = {timetree, timetree1, timetree2, plb}, max_tot[4] = {0};

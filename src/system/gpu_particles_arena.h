@@ -155,6 +155,8 @@ int  transport_substep_kick_pool_trim_if_idle(void);
 int  transport_substep_geom_pool_trim_if_idle(void);
 int  gpu_let_install_ring_trim_if_idle(void);
 int  gpu_pm_pool_trim_if_idle(void);
+int  gx_device_receiver_trim_if_idle(void);
+int  ghost_device_staging_trim_if_idle(void);
 
 /* Release the persistent pinned particle-staging pool before Kokkos::finalize(). */
 void particle_staging_pool_release(void);
@@ -263,6 +265,7 @@ int gizmo_gpu_memory_is_host_coherent(void);
 /* Live-range async prefetch to device HBM on discrete HIP after bulk host writes. */
 void gpu_particles_arena_prefetch_range_to_device(int start, int count, int include_cellp);
 void gpu_particles_arena_prefetch_to_device(void);
+void gpu_particles_arena_prefetch_after_rearrange(int device_only_append);
 
 #ifdef __cplusplus
 }
