@@ -96,9 +96,12 @@ struct GxSenderMirror {
     GxSenderReachEntry *recv;
     GxSenderRemoteLeaf *remote;
     int *fallback_leaves;
+    SourceReachFallbackCluster *fb_l1, *fb_l2;
     float *widen_allowed, *growth_allowed;
     unsigned char *stale;
     int n_top, n_own, n_leaf, n_recv, n_remote, n_fallback;
+    int n_fb_l1, n_fb_l2;
+    int cap_top, cap_own, cap_leaf, cap_recv, cap_remote, cap_fallback, cap_fb_l1, cap_fb_l2;
     long tree_epoch, map_gen;
     uint64_t build_gen, stale_epoch, bound_epoch;
     integertime ti_now;
@@ -137,6 +140,7 @@ static void gx_sender_mirror_release()
     gx_sender_free_ptr(g_gx_sender_ws.mirror.top); gx_sender_free_ptr(g_gx_sender_ws.mirror.own);
     gx_sender_free_ptr(g_gx_sender_ws.mirror.leaf_to_slot); gx_sender_free_ptr(g_gx_sender_ws.mirror.recv);
     gx_sender_free_ptr(g_gx_sender_ws.mirror.remote); gx_sender_free_ptr(g_gx_sender_ws.mirror.fallback_leaves);
+    gx_sender_free_ptr(g_gx_sender_ws.mirror.fb_l1); gx_sender_free_ptr(g_gx_sender_ws.mirror.fb_l2);
     gx_sender_free_ptr(g_gx_sender_ws.mirror.widen_allowed); gx_sender_free_ptr(g_gx_sender_ws.mirror.growth_allowed);
     gx_sender_free_ptr(g_gx_sender_ws.mirror.stale);
     g_gx_sender_ws.mirror = GxSenderMirror{};
@@ -664,6 +668,35 @@ static int gx_sender_count_envelopes_for_pairs(const GxSenderLeafPair *pairs, in
 }
 
 KOKKOS_INLINE_FUNCTION
+static bool gx_sender_collect_fallback_leaves(const GxSenderMirror &m, int first, int count,
+                                             double qx, double qy, double qz, int *leaves, int &n_leaves)
+{
+    if(first < 0 || count < 0 || first > m.n_fallback || count > m.n_fallback - first) {return false;}
+    for(int k = first; k < first + count; k++) {
+        const int l = m.fallback_leaves[k];
+        if(l < 0 || l >= m.n_remote) {return false;}
+        const GxSenderRemoteLeaf &rp = m.remote[l];
+        if(rp.node_h > 0.0
+           && gx_sender_map_overlap_xyz(rp.center[0] - qx, rp.center[1] - qy, rp.center[2] - qz,
+                                        rp.half_len, rp.half_len, rp.half_len, rp.node_h)
+           && !gx_sender_insert_leaf(leaves, n_leaves, l)) {return false;}
+    }
+    return true;
+}
+
+KOKKOS_INLINE_FUNCTION
+static bool gx_sender_cluster_overlaps(const SourceReachFallbackCluster &c, double qx, double qy, double qz)
+{
+    double dx = c.center[0] - qx;
+    double dy = c.center[1] - qy;
+    double dz = c.center[2] - qz;
+    gx_sender_nearest_image(dx, dy, dz);
+    double adx, ady, adz;
+    gx_extended_wrapped_separation(dx, dy, dz, c.half_ext[0], &adx, &ady, &adz);
+    return adx <= c.half_ext[0] && ady <= c.half_ext[1] && adz <= c.half_ext[2];
+}
+
+KOKKOS_INLINE_FUNCTION
 static void gx_sender_walk_one(const gx_query_t &q, const GxDeviceTreeView &tree,
                                const GxTopLeafMapView &leafmap, const GxSenderMirror &m,
                                unsigned int supply_mask, int search_mode,
@@ -710,7 +743,12 @@ static void gx_sender_walk_one(const gx_query_t &q, const GxDeviceTreeView &tree
         const int slot = (qleaf >= 0 && qleaf < m.n_leaf) ? m.leaf_to_slot[qleaf] : -1;
         if(slot < 0 || slot >= m.n_own) {*fallback = 1; return;}
         const GxSenderOwnLeaf &own = m.own[slot];
-        if(own.recv_end - own.recv_first + (int64_t)m.n_fallback > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {*fallback = 1; return;}
+        if(own.recv_first < 0 || own.recv_end < own.recv_first || own.recv_end > m.n_recv) {*fallback = 1; return;}
+        const bool has_fb_hier = (m.n_fb_l2 > 0 && m.fb_l2 != nullptr && m.fb_l1 != nullptr);
+        if(has_fb_hier ? (own.recv_end - own.recv_first > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK)
+                       : (own.recv_end - own.recv_first + (int64_t)m.n_fallback > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK)) {
+            *fallback = 1; return;
+        }
         for(int64_t i = own.recv_first; i < own.recv_end; i++) {
             const GxSenderReachEntry &e = m.recv[i];
             const int l = e.t_leaf;
@@ -721,13 +759,26 @@ static void gx_sender_walk_one(const gx_query_t &q, const GxDeviceTreeView &tree
                                          rp.half_len, rp.half_len, rp.half_len, rp.node_h)
                && !gx_sender_insert_leaf(leaves, *n_leaves, l)) {*fallback = 1; return;}
         }
-        for(int k = 0; k < m.n_fallback; k++) {
-            const int l = m.fallback_leaves[k]; if(l < 0 || l >= m.n_remote) {*fallback = 1; return;}
-            const GxSenderRemoteLeaf &rp = m.remote[l];
-            if(rp.node_h > 0.0
-               && gx_sender_map_overlap_xyz(rp.center[0] - qx, rp.center[1] - qy, rp.center[2] - qz,
-                                            rp.half_len, rp.half_len, rp.half_len, rp.node_h)
-               && !gx_sender_insert_leaf(leaves, *n_leaves, l)) {*fallback = 1; return;}
+        if(!has_fb_hier) {
+            if(!gx_sender_collect_fallback_leaves(m, 0, m.n_fallback, qx, qy, qz, leaves, *n_leaves)) {
+                *fallback = 1; return;
+            }
+        } else {
+            for(int i = 0; i < m.n_fb_l2; i++) {
+                const auto &c2 = m.fb_l2[i];
+                if(!gx_sender_cluster_overlaps(c2, qx, qy, qz)) {continue;}
+                if(c2.first < 0 || c2.count <= 0 || c2.first >= m.n_fb_l1 || c2.count > m.n_fb_l1 - c2.first) {
+                    *fallback = 1; return;
+                }
+                for(int j = c2.first; j < c2.first + c2.count; j++) {
+                    const auto &c1 = m.fb_l1[j];
+                    if(!gx_sender_cluster_overlaps(c1, qx, qy, qz)) {continue;}
+                    if(c1.count <= 0 ||
+                       !gx_sender_collect_fallback_leaves(m, c1.first, c1.count, qx, qy, qz, leaves, *n_leaves)) {
+                        *fallback = 1; return;
+                    }
+                }
+            }
         }
     }
     for(int k = 0; k < *n_leaves; k++) {
@@ -739,39 +790,75 @@ static void gx_sender_walk_one(const gx_query_t &q, const GxDeviceTreeView &tree
     }
 }
 
+template <typename T>
+static bool gx_sender_grow_mirror_buffer(T *&ptr, int capacity, int needed, const char *label)
+{
+    if(needed <= capacity) {return true;}
+    if(ptr) {
+        Kokkos::fence("gx_sender_mirror_grow");
+        gx_sender_free_ptr(ptr);
+    }
+    ptr = static_cast<T *>(gizmo_gpu_alloc_device((size_t) needed * sizeof(T), label));
+    return ptr != nullptr;
+}
+
 static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)
 {
-    gx_sender_mirror_release();
     if(s.n_recv < 0 || s.n_recv > (int64_t)INT_MAX || s.n_top_walk <= 0 || s.n_own <= 0 || s.n_leaf_to_own_slot <= 0 || s.n_remote <= 0) {
         return 0;
     }
     GxSenderMirror &m = g_gx_sender_ws.mirror;
-    m.n_top=s.n_top_walk; m.n_own=s.n_own; m.n_leaf=s.n_leaf_to_own_slot; m.n_recv=(int)s.n_recv;
-    m.n_remote=s.n_remote; m.n_fallback=s.fallback_count; m.build_gen=s.build_gen;
-    m.tree_epoch=force_treebuild_generation(); m.map_gen=force_treebuild_generation();
-    m.stale_epoch=s.stale_epoch; m.bound_epoch=s.bound_epoch; m.ti_now=s.ti_now;
-    m.type_mask=s.type_mask; m.j_reach_scale=s.j_reach_scale;
-    m.top=(GxSenderTopWalkNode*)gizmo_gpu_alloc_device((size_t)m.n_top*sizeof(*m.top),"gx_sender_top");
-    m.own=(GxSenderOwnLeaf*)gizmo_gpu_alloc_device((size_t)m.n_own*sizeof(*m.own),"gx_sender_own");
-    m.leaf_to_slot=(int*)gizmo_gpu_alloc_device((size_t)m.n_leaf*sizeof(int),"gx_sender_leaf_slot");
-    m.recv=m.n_recv ? (GxSenderReachEntry*)gizmo_gpu_alloc_device((size_t)m.n_recv*sizeof(*m.recv),"gx_sender_recv") : nullptr;
-    m.remote=(GxSenderRemoteLeaf*)gizmo_gpu_alloc_device((size_t)m.n_remote*sizeof(*m.remote),"gx_sender_remote");
-    m.fallback_leaves=m.n_fallback ? (int*)gizmo_gpu_alloc_device((size_t)m.n_fallback*sizeof(int),"gx_sender_fallback") : nullptr;
-    m.widen_allowed=(float*)gizmo_gpu_alloc_device((size_t)m.n_remote*sizeof(float),"gx_sender_widen");
-    m.growth_allowed=(float*)gizmo_gpu_alloc_device((size_t)m.n_remote*sizeof(float),"gx_sender_growth");
-    m.stale=(unsigned char*)gizmo_gpu_alloc_device((size_t)m.n_remote,"gx_sender_stale");
-    if(!m.top || !m.own || !m.leaf_to_slot || (m.n_recv && !m.recv) || !m.remote ||
-       (m.n_fallback && !m.fallback_leaves) || !m.widen_allowed || !m.growth_allowed || !m.stale) {gx_sender_mirror_release(); return 0;}
-    gizmo_gpu_copy_to_device(m.top,s.top_walk,(size_t)m.n_top*sizeof(*m.top));
-    gizmo_gpu_copy_to_device(m.own,s.own,(size_t)m.n_own*sizeof(*m.own));
-    gizmo_gpu_copy_to_device(m.leaf_to_slot,s.leaf_to_own_slot,(size_t)m.n_leaf*sizeof(int));
-    if(m.n_recv) gizmo_gpu_copy_to_device(m.recv,s.recv,(size_t)m.n_recv*sizeof(*m.recv));
-    gizmo_gpu_copy_to_device(m.remote,s.remote,(size_t)m.n_remote*sizeof(*m.remote));
-    if(m.n_fallback) gizmo_gpu_copy_to_device(m.fallback_leaves,s.fallback_leaves,(size_t)m.n_fallback*sizeof(int));
-    gizmo_gpu_copy_to_device(m.widen_allowed,s.widen_allowed,(size_t)m.n_remote*sizeof(float));
-    gizmo_gpu_copy_to_device(m.growth_allowed,s.growth_allowed,(size_t)m.n_remote*sizeof(float));
-    gizmo_gpu_copy_to_device(m.stale,s.stale,(size_t)m.n_remote);
-    Kokkos::fence("gx_sender_mirror_upload");
+    const long tree_gen = force_treebuild_generation();
+    const bool static_same = m.top && m.tree_epoch == tree_gen && m.map_gen == tree_gen &&
+        m.build_gen == s.build_gen && m.n_top == s.n_top_walk && m.n_own == s.n_own &&
+        m.n_leaf == s.n_leaf_to_own_slot && m.n_recv == (int)s.n_recv && m.n_remote == s.n_remote;
+    /* Invalidate epochs before mutating buffers; only republish after copies & fence succeed. */
+    m.tree_epoch = -1;
+    m.map_gen = -1;
+    try {
+        if((!static_same &&
+            (!gx_sender_grow_mirror_buffer(m.top, m.cap_top, s.n_top_walk, "gx_sender_top") ||
+             !gx_sender_grow_mirror_buffer(m.own, m.cap_own, s.n_own, "gx_sender_own") ||
+             !gx_sender_grow_mirror_buffer(m.leaf_to_slot, m.cap_leaf, s.n_leaf_to_own_slot, "gx_sender_leaf_slot") ||
+             !gx_sender_grow_mirror_buffer(m.recv, m.cap_recv, (int)s.n_recv, "gx_sender_recv") ||
+             !gx_sender_grow_mirror_buffer(m.widen_allowed, m.cap_remote, s.n_remote, "gx_sender_widen") ||
+             !gx_sender_grow_mirror_buffer(m.growth_allowed, m.cap_remote, s.n_remote, "gx_sender_growth"))) ||
+           !gx_sender_grow_mirror_buffer(m.remote, m.cap_remote, s.n_remote, "gx_sender_remote") ||
+           !gx_sender_grow_mirror_buffer(m.stale, m.cap_remote, s.n_remote, "gx_sender_stale") ||
+           !gx_sender_grow_mirror_buffer(m.fallback_leaves, m.cap_fallback, s.fallback_count, "gx_sender_fallback") ||
+           !gx_sender_grow_mirror_buffer(m.fb_l1, m.cap_fb_l1, s.n_fb_l1, "gx_sender_fb_l1") ||
+           !gx_sender_grow_mirror_buffer(m.fb_l2, m.cap_fb_l2, s.n_fb_l2, "gx_sender_fb_l2")) {
+            gx_sender_mirror_release();
+            return 0;
+        }
+        m.cap_top = std::max(m.cap_top, s.n_top_walk); m.cap_own = std::max(m.cap_own, s.n_own);
+        m.cap_leaf = std::max(m.cap_leaf, s.n_leaf_to_own_slot); m.cap_recv = std::max(m.cap_recv, (int)s.n_recv);
+        m.cap_remote = std::max(m.cap_remote, s.n_remote); m.cap_fallback = std::max(m.cap_fallback, s.fallback_count);
+        m.cap_fb_l1 = std::max(m.cap_fb_l1, s.n_fb_l1); m.cap_fb_l2 = std::max(m.cap_fb_l2, s.n_fb_l2);
+        if(!static_same) {
+            gizmo_gpu_copy_to_device(m.top, s.top_walk, (size_t)s.n_top_walk * sizeof(*m.top));
+            gizmo_gpu_copy_to_device(m.own, s.own, (size_t)s.n_own * sizeof(*m.own));
+            gizmo_gpu_copy_to_device(m.leaf_to_slot, s.leaf_to_own_slot, (size_t)s.n_leaf_to_own_slot * sizeof(*m.leaf_to_slot));
+            if(s.n_recv > 0) gizmo_gpu_copy_to_device(m.recv, s.recv, (size_t)s.n_recv * sizeof(*m.recv));
+            gizmo_gpu_copy_to_device(m.widen_allowed, s.widen_allowed, (size_t)s.n_remote * sizeof(*m.widen_allowed));
+            gizmo_gpu_copy_to_device(m.growth_allowed, s.growth_allowed, (size_t)s.n_remote * sizeof(*m.growth_allowed));
+        }
+        gizmo_gpu_copy_to_device(m.remote, s.remote, (size_t)s.n_remote * sizeof(*m.remote));
+        gizmo_gpu_copy_to_device(m.stale, s.stale, (size_t)s.n_remote * sizeof(*m.stale));
+        if(s.fallback_count > 0) gizmo_gpu_copy_to_device(m.fallback_leaves, s.fallback_leaves, (size_t)s.fallback_count * sizeof(*m.fallback_leaves));
+        if(s.n_fb_l1 > 0) gizmo_gpu_copy_to_device(m.fb_l1, s.fb_l1, (size_t)s.n_fb_l1 * sizeof(*m.fb_l1));
+        if(s.n_fb_l2 > 0) gizmo_gpu_copy_to_device(m.fb_l2, s.fb_l2, (size_t)s.n_fb_l2 * sizeof(*m.fb_l2));
+        Kokkos::fence("gx_sender_mirror_upload");
+    } catch(...) {
+        gx_sender_mirror_release();
+        return 0;
+    }
+    m.n_top = s.n_top_walk; m.n_own = s.n_own; m.n_leaf = s.n_leaf_to_own_slot; m.n_recv = (int)s.n_recv;
+    m.n_remote = s.n_remote; m.n_fallback = s.fallback_count;
+    m.n_fb_l1 = s.n_fb_l1; m.n_fb_l2 = s.n_fb_l2;
+    m.tree_epoch = tree_gen; m.map_gen = tree_gen; m.build_gen = s.build_gen;
+    m.stale_epoch = s.stale_epoch; m.bound_epoch = s.bound_epoch; m.ti_now = s.ti_now;
+    m.type_mask = s.type_mask; m.j_reach_scale = s.j_reach_scale;
     return 1;
 }
 

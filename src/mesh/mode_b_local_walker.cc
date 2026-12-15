@@ -1052,8 +1052,11 @@ void mode_b_walk_and_export_split(const double pos[3],
     }
     const int reach_map_leaf = source_reach_map_query_leaf(pos);
     const long long own_recv_n = (reach_map_leaf >= 0) ? source_reach_map_own_recv_count(reach_map_leaf) : 0;
-    if(reach_map_leaf < 0 ||
-       own_recv_n + (long long) split_prep.fallback_leaves.size() > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK)
+    const bool has_fb_hier = !split_prep.fb_l2.empty();
+    const bool too_much_linear = has_fb_hier
+        ? (own_recv_n > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK)
+        : (own_recv_n + (long long) split_prep.fallback_leaves.size() > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK);
+    if(reach_map_leaf < 0 || too_much_linear)
     {
         mode_b_walk_and_export(pos, h_q, type_mask, search_mode, radius_policy,
                                /*cand_out=*/nullptr, topleaf_map, sink, j_reach_scale);

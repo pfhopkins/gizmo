@@ -65,7 +65,8 @@ int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such
 int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
 int g_off_vol_censored = 0;       /* g_E_off_last came from a volume-aborted probe (never use as measured off-rate) */
 int g_vol_censored_nogain_trees = 0; /* consecutive mapped trees with !(saved > g_B_all) under a volume-censored baseline */
-int g_vol_censored_release_backoff = 2; /* mapped trees before releasing a volume-censored latch; doubles up to 16 on repeat flood */
+int g_vol_censored_release_backoff = 4; /* mapped trees before releasing a volume-censored latch; quadruples up to 1024 on repeat flood */
+int g_vol_censored_released = 0;  /* 1 after releasing a volume-censored latch, until an unmapped tree completes cleanly */
 double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
 integertime g_build_ti = 0;
 double g_lifetime_drift = 0.0;    /* undilated drift factor over the tree's expected lifetime, from the build */
@@ -1320,14 +1321,17 @@ void source_reach_map_build(int usable)
                 if(g_off_vol_censored && g_B_all > DMAX(2.0 * g_tb_all, 4.0)) {
                     /* the map's own cost per tree is beyond twice the tree build and several seconds, which no unmeasured
                        baseline can justify (`saved` is extrapolated from that baseline, so it has no say): release on the
-                       first expensive tree (backoff <= 2), and honor the exponential backoff (4..16) if repeat >256 MiB
+                       first expensive tree (initial backoff of 4), and honor the exponential backoff if repeat >256 MiB
                        floods prove unmapped trees still abort so persistent flooding runs cannot oscillate */
-                    const int cost_thresh = (g_vol_censored_release_backoff <= 2) ? 1 : g_vol_censored_release_backoff;
+                    const int cost_thresh = (g_vol_censored_release_backoff <= 4)
+                                                ? 1
+                                                : std::min(g_vol_censored_release_backoff, 16);
                     g_vol_censored_nogain_trees++;
                     if(g_vol_censored_nogain_trees >= cost_thresh) {
                         g_wanted = 0;
                         g_off_vol_censored = 0;
                         g_vol_censored_nogain_trees = 0;
+                        g_vol_censored_released = 1;
                         g_E_nogain = 0.0;
                         if(ThisTask == 0) {printf("source-reach map: off (cost %g s per tree > twice the tree build %g s, unmeasured baseline)\n", g_B_all, g_tb_all); fflush(stdout);}
                     }
@@ -1338,6 +1342,7 @@ void source_reach_map_build(int usable)
                             g_wanted = 0;
                             g_off_vol_censored = 0;
                             g_vol_censored_nogain_trees = 0;
+                            g_vol_censored_released = 1;
                             g_E_nogain = 0.0;
                             if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree; measuring unmapped baseline)\n", saved, g_B_all); fflush(stdout);}
                         }
@@ -1365,7 +1370,10 @@ void source_reach_map_build(int usable)
             g_unused_mapped_trees = 0;
             g_E_off_last = g_E_tree; g_n_off_last = g_n_tree;
             g_off_censored = g_cur_censored; g_off_vol_censored = g_cur_vol_censored;
-            if(!g_cur_vol_censored) {g_vol_censored_release_backoff = 2;}
+            if(!g_cur_vol_censored) {
+                g_vol_censored_release_backoff = 4;
+                g_vol_censored_released = 0;
+            }
         }
         g_cur_censored = 0;
         g_cur_vol_censored = 0;
@@ -1488,11 +1496,12 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
              * same tree (setting g_map_this_tree = 1), bypassing the unmapped tree-close path.
              * Set g_off_vol_censored here so subsequent mapped trees never drop g_wanted using
              * this truncated (or zero) unmapped baseline until an uncensored off-rate exists.
-             * If a volume abort re-triggers after an earlier release (g_E_nogain >= 0), double
-             * the release backoff (up to 16 trees) so persistent flooding runs do not oscillate. */
-            if(g_E_nogain >= 0.0 && g_vol_censored_release_backoff < 16) {
-                g_vol_censored_release_backoff *= 2;
+             * If a volume abort re-triggers after an earlier release (g_E_nogain >= 0), quadruple
+             * the release backoff (up to 1024 trees) so persistent flooding runs do not oscillate. */
+            if(g_vol_censored_released && g_vol_censored_release_backoff < 1024) {
+                g_vol_censored_release_backoff = std::min(1024, g_vol_censored_release_backoff * 4);
             }
+            g_vol_censored_released = 0;
             g_off_vol_censored = 1;
             g_vol_censored_nogain_trees = 0;
         }
@@ -1586,10 +1595,42 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
     return source_reach_entry_overlaps(*e, center, widen, growth, pos, type_mask, j_reach_scale);
 }
 
+template <typename Bounds>
+static bool source_reach_build_clusters(std::vector<SourceReachFallbackCluster> &clusters, int n, Bounds bounds)
+{
+    const int fanout = SOURCE_REACH_FB_CLUSTER_FANOUT;
+    clusters.reserve((n + fanout - 1) / fanout);
+    for(int first = 0; first < n; first += fanout) {
+        SourceReachFallbackCluster c;
+        c.first = first;
+        c.count = std::min(fanout, n - first);
+        for(int d = 0; d < 3; d++) {
+            double lo, hi;
+            bounds(first, d, lo, hi);
+            if(!std::isfinite(lo) || !std::isfinite(hi)) {return false;}
+            for(int k = first + 1; k < first + c.count; k++) {
+                double child_lo, child_hi;
+                bounds(k, d, child_lo, child_hi);
+                if(!std::isfinite(child_lo) || !std::isfinite(child_hi)) {return false;}
+                lo = DMIN(lo, child_lo);
+                hi = DMAX(hi, child_hi);
+            }
+            c.center[d] = 0.5 * (lo + hi);
+            const double half = DMAX(c.center[d] - lo, hi - c.center[d]);
+            c.half_ext[d] = half + 1.e-12 * (fabs(c.center[d]) + half);
+            if(!std::isfinite(c.center[d]) || !std::isfinite(c.half_ext[d])) {return false;}
+        }
+        clusters.push_back(c);
+    }
+    return true;
+}
+
 void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int type_mask, double j_reach_scale)
 {
     prep.valid = 0;
     prep.fallback_leaves.clear();
+    prep.fb_l1.clear();
+    prep.fb_l2.clear();
     source_reach_map_prepare();
     if(!g_valid || g_now_ti != All.Ti_Current || !(j_reach_scale <= g_scale_max) || NTopleaves <= 0) {return;}
     if((int) g_stale.size() < NTopleaves || (int) g_widen_allowed.size() < NTopleaves || (int) g_growth_allowed.size() < NTopleaves) {return;}
@@ -1604,12 +1645,12 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     const integertime ti_now = All.Ti_Current;
     /* Single-source-of-truth per-leaf read-only bound prediction and fallback eligibility predicate. */
-    auto eval_leaf = [&](int leaf, integertime &last_ti, double &last_dt_widen) -> unsigned char {
+    auto eval_leaf = [&](int leaf, integertime &last_ti, double &last_dt_widen) -> bool {
         SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
         if(DomainTask[leaf] == ThisTask) {
             rp.node_h = 0.0;
             rp.fallback = 0;
-            return (unsigned char) 0;
+            return false;
         }
         const int leaf_node = DomainNodeIndex[leaf];
         double leaf_len = 0.0, leaf_vmax = 0.0, leaf_divvmax = 0.0;
@@ -1622,70 +1663,91 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
         const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
                                   !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
         rp.fallback = fb;
-        return fb;
+        return fb && rp.node_h > 0.0;
     };
+    try {
 #ifdef _OPENMP
-    const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) NTopleaves);
-    int nblk = threaded ? omp_get_max_threads() : 1;
-    if(nblk < 1) {nblk = 1;}
-    if(nblk > 128) {nblk = 128;}
-    if(threaded && nblk > 1) {
-        std::atomic<long long> fb_total(0);
-        int blk_fb_cnt[128] = {0};
-        int blk_fb[128][SOURCE_REACH_SPLIT_MAX_LINEAR_WORK];
-        #pragma omp parallel for schedule(static, 1) num_threads(nblk)
-        for(int blk = 0; blk < nblk; blk++) {
-            const int lo = (int)((long long) NTopleaves * blk / nblk);
-            const int hi = (int)((long long) NTopleaves * (blk + 1) / nblk);
+        const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) NTopleaves);
+        const int nblk = threaded ? std::min(128, omp_get_max_threads()) : 1;
+        if(nblk > 1) {
+            std::atomic<long long> fb_total(0);
+            std::vector<std::vector<int>> blk_fb((size_t) nblk);
+            #pragma omp parallel for schedule(static, 1) num_threads(nblk)
+            for(int blk = 0; blk < nblk; blk++) {
+                const int lo = (int)((long long) NTopleaves * blk / nblk);
+                const int hi = (int)((long long) NTopleaves * (blk + 1) / nblk);
+                integertime last_ti = -1;
+                double last_dt_widen = 0.0;
+                try {
+                    for(int leaf = lo; leaf < hi; leaf++) {
+                        if(fb_total.load(std::memory_order_relaxed) > SOURCE_REACH_SPLIT_MAX_FALLBACK) {break;}
+                        if(eval_leaf(leaf, last_ti, last_dt_widen)) {
+                            const long long tot = fb_total.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if(tot > SOURCE_REACH_SPLIT_MAX_FALLBACK) {break;}
+                            blk_fb[blk].push_back(leaf);
+                        }
+                    }
+                } catch(const std::bad_alloc &) {
+                    /* Exceptions must stay inside the OpenMP block. Use the cap's stop signal. */
+                    fb_total.store(SOURCE_REACH_SPLIT_MAX_FALLBACK + 1, std::memory_order_relaxed);
+                }
+            }
+            const long long final_fb = fb_total.load(std::memory_order_relaxed);
+            if(final_fb > SOURCE_REACH_SPLIT_MAX_FALLBACK) {
+                prep.remote.clear();
+                return;
+            }
+            prep.fallback_leaves.reserve((size_t) final_fb);
+            for(const auto &leaves : blk_fb) {
+                prep.fallback_leaves.insert(prep.fallback_leaves.end(), leaves.begin(), leaves.end());
+            }
+        } else
+#endif
+        {
             integertime last_ti = -1;
             double last_dt_widen = 0.0;
-            int local_cnt = 0;
-            for(int leaf = lo; leaf < hi; leaf++) {
-                if(fb_total.load(std::memory_order_relaxed) > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
+            for(int leaf = 0; leaf < NTopleaves; leaf++) {
                 if(eval_leaf(leaf, last_ti, last_dt_widen)) {
-                    const long long tot = fb_total.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if(tot > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {break;}
-                    if(local_cnt < SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {blk_fb[blk][local_cnt++] = leaf;}
+                    if((long long) prep.fallback_leaves.size() >= SOURCE_REACH_SPLIT_MAX_FALLBACK) {
+                        prep.remote.clear();
+                        prep.fallback_leaves.clear();
+                        return;
+                    }
+                    prep.fallback_leaves.push_back(leaf);
                 }
             }
-            blk_fb_cnt[blk] = local_cnt;
         }
-        const long long final_fb = fb_total.load(std::memory_order_relaxed);
-        if(final_fb > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
-            prep.remote.clear();
-            prep.fallback_leaves.clear();
-            return;
-        }
-        try {
-            prep.fallback_leaves.reserve((size_t) final_fb);
-            for(int blk = 0; blk < nblk; blk++) {
-                for(int j = 0; j < blk_fb_cnt[blk]; j++) {
-                    prep.fallback_leaves.push_back(blk_fb[blk][j]);
-                }
+        if((long long) prep.fallback_leaves.size() > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
+            /* Preserve Peano order and bound each child's expanded box. Nearest-image
+             * overlap with the parent is conservative on both periodic and open axes. */
+            const bool bounded =
+                source_reach_build_clusters(prep.fb_l1, (int) prep.fallback_leaves.size(),
+                    [&](int k, int d, double &lo, double &hi) {
+                        const auto &rp = prep.remote[prep.fallback_leaves[k]];
+                        const double extent = rp.half_len + rp.node_h;
+                        lo = rp.center[d] - extent;
+                        hi = rp.center[d] + extent;
+                    }) &&
+                source_reach_build_clusters(prep.fb_l2, (int) prep.fb_l1.size(),
+                    [&](int k, int d, double &lo, double &hi) {
+                        const auto &c = prep.fb_l1[k];
+                        lo = c.center[d] - c.half_ext[d];
+                        hi = c.center[d] + c.half_ext[d];
+                    });
+            if(!bounded) {
+                prep.remote.clear();
+                prep.fallback_leaves.clear();
+                prep.fb_l1.clear();
+                prep.fb_l2.clear();
+                return;
             }
-        } catch(const std::bad_alloc &) {
-            prep.remote.clear();
-            prep.fallback_leaves.clear();
-            prep.valid = 0;
-            return;
         }
-        prep.valid = 1;
+    } catch(const std::bad_alloc &) {
+        prep.remote.clear();
+        prep.fallback_leaves.clear();
+        prep.fb_l1.clear();
+        prep.fb_l2.clear();
         return;
-    }
-#endif
-    {
-        integertime last_ti = -1;
-        double last_dt_widen = 0.0;
-        for(int leaf = 0; leaf < NTopleaves; leaf++) {
-            if(eval_leaf(leaf, last_ti, last_dt_widen)) {
-                if((long long) prep.fallback_leaves.size() >= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
-                    prep.remote.clear();
-                    prep.fallback_leaves.clear();
-                    return;
-                }
-                try {prep.fallback_leaves.push_back(leaf);} catch(const std::bad_alloc &) {prep.remote.clear(); prep.fallback_leaves.clear(); prep.valid = 0; return;}
-            }
-        }
     }
     prep.valid = 1;
 }
@@ -1746,6 +1808,10 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
     out->remote = prep.remote.data();
     out->fallback_leaves = prep.fallback_leaves.empty() ? nullptr : prep.fallback_leaves.data();
     out->fallback_count = (int) prep.fallback_leaves.size();
+    out->fb_l1 = prep.fb_l1.data();
+    out->n_fb_l1 = (int) prep.fb_l1.size();
+    out->fb_l2 = prep.fb_l2.data();
+    out->n_fb_l2 = (int) prep.fb_l2.size();
     out->widen_allowed = g_widen_allowed.data();
     out->growth_allowed = g_growth_allowed.data();
     out->stale = g_stale.data();
@@ -1784,12 +1850,35 @@ void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query
             out_leaves.push_back(leaf);
         }
     }
-    for(int leaf : prep.fallback_leaves) {
+    const auto collect_fallback_leaf = [&](int leaf) {
         const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
-        if(!(rp.node_h > 0.0)) {continue;}
-        if(map_overlap(rp.center[0] - pos[0], rp.center[1] - pos[1], rp.center[2] - pos[2],
+        if(rp.node_h > 0.0 &&
+           map_overlap(rp.center[0] - pos[0], rp.center[1] - pos[1], rp.center[2] - pos[2],
                        rp.half_len, rp.half_len, rp.half_len, rp.node_h)) {
             out_leaves.push_back(leaf);
+        }
+    };
+    if(prep.fb_l2.empty()) {
+        for(int leaf : prep.fallback_leaves) {collect_fallback_leaf(leaf);}
+    } else {
+        const auto cluster_overlaps = [&](const SourceReachFallbackCluster &c) {
+            double dx = c.center[0] - pos[0];
+            double dy = c.center[1] - pos[1];
+            double dz = c.center[2] - pos[2];
+            nearest_image(dx, dy, dz);
+            double adx, ady, adz;
+            gx_extended_wrapped_separation(dx, dy, dz, c.half_ext[0], &adx, &ady, &adz);
+            return adx <= c.half_ext[0] && ady <= c.half_ext[1] && adz <= c.half_ext[2];
+        };
+        for(const auto &c2 : prep.fb_l2) {
+            if(!cluster_overlaps(c2)) {continue;}
+            for(int j = c2.first; j < c2.first + c2.count; j++) {
+                const auto &c1 = prep.fb_l1[j];
+                if(!cluster_overlaps(c1)) {continue;}
+                for(int k = c1.first; k < c1.first + c1.count; k++) {
+                    collect_fallback_leaf(prep.fallback_leaves[k]);
+                }
+            }
         }
     }
 }

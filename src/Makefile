@@ -1493,7 +1493,7 @@ hydro/density_gpu.o: hydro/density_gpu.cc hydro/density_gpu.h $(INCL) $(CONFIG) 
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/mg_gradient_correction.o: hydro/mg_gradient_correction.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-mesh/gpu_neighbor_list.o: mesh/gpu_neighbor_list.cc $(INCL) $(CONFIG) compile_time_info.cc
+mesh/gpu_neighbor_list.o: mesh/gpu_neighbor_list.cc mesh/source_reach_map.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 mesh/neighbor_loop_runner.o: mesh/neighbor_loop_runner.cc gravity/gpu_gravity_tree.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1622,8 +1622,10 @@ $(OBJS): %.o: %.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(CXX) $(CFLAGS) -c $< -o $@
 
 gravity/pm_nonperiodic.o: gravity/gpu_force_update.h
-mesh/mode_b_local_walker.o: gravity/gpu_gravity_tree.h
-domain/domain.o: system/gpu_particles_arena.h
+mesh/source_reach_map.o: mesh/source_reach_map.h
+mesh/mode_b_local_walker.o: gravity/gpu_gravity_tree.h mesh/source_reach_map.h
+mesh/ghost_exchange.o: mesh/source_reach_map.h
+domain/domain.o: system/gpu_particles_arena.h mesh/source_reach_map.h
 
 # Vista NVC++ 25.5 ICE workaround: gen_llvm_expr() unknown opcode at -O2 inside
 # addFB_evaluate in mechanical_fb.cc. Compile this one CPU-only object at -O1 on

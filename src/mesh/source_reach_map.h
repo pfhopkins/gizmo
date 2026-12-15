@@ -86,12 +86,21 @@ struct SourceReachRemoteLeafPrep {
     unsigned char fallback;
 };
 
+struct SourceReachFallbackCluster {
+    double center[3];
+    double half_ext[3];
+    int first;
+    int count;
+};
+
 struct SourceReachSplitPrep {
     int valid = 0;
     unsigned int type_mask = 0;
     double j_reach_scale = 1.0;
     std::vector<SourceReachRemoteLeafPrep> remote;
     std::vector<int> fallback_leaves;
+    std::vector<SourceReachFallbackCluster> fb_l1;
+    std::vector<SourceReachFallbackCluster> fb_l2;
 };
 
 /* Read-only host snapshot consumed by the GPU sender.  The pointed-to storage is
@@ -130,6 +139,10 @@ struct SourceReachDeviceSnapshot {
     const SourceReachRemoteLeafPrep *remote;
     const int *fallback_leaves;
     int fallback_count;
+    const SourceReachFallbackCluster *fb_l1;
+    int n_fb_l1;
+    const SourceReachFallbackCluster *fb_l2;
+    int n_fb_l2;
     const float *widen_allowed;
     const float *growth_allowed;
     const unsigned char *stale;
@@ -147,6 +160,8 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
                                           double j_reach_scale);
 
 static constexpr long long SOURCE_REACH_SPLIT_MAX_LINEAR_WORK = 64;
+static constexpr long long SOURCE_REACH_SPLIT_MAX_FALLBACK = 16384;
+static constexpr int SOURCE_REACH_FB_CLUSTER_FANOUT = 16;
 
 void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int type_mask, double j_reach_scale);
 int source_reach_map_split_prep_is_cached(unsigned int type_mask, double j_reach_scale);

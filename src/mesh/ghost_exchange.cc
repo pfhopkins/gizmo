@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
@@ -87,6 +88,7 @@ static int NumGhostParticles = 0;
 struct GxCorridorDiag {
     long long calls = 0, recv_gpu_ok = 0, recv_gpu_dec_small = 0;
     long long recv_gpu_dec_undrift = 0, recv_gpu_dec_other = 0;
+    long long gpu_sender_ok = 0, gpu_sender_declined = 0, gpu_sender_fb_q = 0, vol_aborts = 0;
     double sender_walk = 0, env_mpi = 0, recv_gpu = 0, recv_host_walk = 0;
     double accept_rows = 0, payload_mpi = 0;
     double query_build = 0, supply_cache = 0, walk_pro = 0, env_prep = 0;
@@ -122,7 +124,16 @@ static GxCorridorScratch g_gx_corridor_scratch;
 
 static void gx_corridor_diag_report()
 {
-    if(ThisTask != 0 || g_gx_corridor_diag.calls % 100 != 0) {return;}
+    const GxCorridorDiag &d = g_gx_corridor_diag;
+    if(d.calls % 100 != 0) {return;}
+    const double local_times[4] = {d.sender_walk, d.env_prep, d.recv_gpu, d.post_pay};
+    const long long local_counts[4] = {d.gpu_sender_ok, d.gpu_sender_declined, d.gpu_sender_fb_q, d.vol_aborts};
+    double sum_times[4], max_times[4];
+    long long max_counts[4];
+    MPI_Reduce(local_times, sum_times, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(local_times, max_times, 4, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(local_counts, max_counts, 4, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+    if(ThisTask != 0) {return;}
     printf("..gi_corridor split (rank0, cum s, calls=%lld): sender_walk=%.6f env_mpi=%.6f recv_gpu=%.6f recv_host_walk=%.6f accept_rows=%.6f payload_mpi=%.6f recv_gpu_ok=%lld recv_gpu_dec_small=%lld recv_gpu_dec_undrift=%lld recv_gpu_dec_other=%lld\n",
            g_gx_corridor_diag.calls,
            g_gx_corridor_diag.sender_walk, g_gx_corridor_diag.env_mpi,
@@ -134,6 +145,15 @@ static void gx_corridor_diag_report()
            g_gx_corridor_diag.calls, g_gx_corridor_diag.query_build, g_gx_corridor_diag.supply_cache,
            g_gx_corridor_diag.walk_pro, g_gx_corridor_diag.env_prep, g_gx_corridor_diag.post_disc,
            g_gx_corridor_diag.post_pay);
+    printf("..gi_corridor_skew (cum s rank0/mean/max, counts rank0/max, calls=%lld): "
+           "sender_walk=%.6f/%.6f/%.6f env_prep=%.6f/%.6f/%.6f recv_gpu=%.6f/%.6f/%.6f post_pay=%.6f/%.6f/%.6f "
+           "gpu_sender_ok=%lld/%lld gpu_sender_declined=%lld/%lld gpu_sender_fb_q=%lld/%lld vol_aborts=%lld/%lld\n",
+           d.calls, local_times[0], sum_times[0] / NTask, max_times[0],
+           local_times[1], sum_times[1] / NTask, max_times[1],
+           local_times[2], sum_times[2] / NTask, max_times[2],
+           local_times[3], sum_times[3] / NTask, max_times[3],
+           local_counts[0], max_counts[0], local_counts[1], max_counts[1],
+           local_counts[2], max_counts[2], local_counts[3], max_counts[3]);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -1871,7 +1891,7 @@ static void gx_walk_export_discover(
          * already built at the current tree/time/bound epoch. */
         if(search_mode != NGB_SEARCH_ONEWAY &&
            (source_reach_map_split_prep_is_cached(supply_mask, walker_j_reach_scale) ||
-            (n_local_queries >= 4096 && (long long) n_local_queries * 2LL >= (long long) NTopleaves))) {
+            (n_local_queries >= 4096 && (long long) n_local_queries * 16LL >= (long long) NTopleaves))) {
             const SourceReachSplitPrep &cached = source_reach_map_get_split_prep(supply_mask, walker_j_reach_scale);
             if(cached.valid) {split_prep_ptr = &cached;}
         }
@@ -1944,8 +1964,11 @@ static void gx_walk_export_discover(
                                              spec->radius_policy, walker_j_reach_scale, 1.0,
                                              &device_sender_result);
         if(ds == GX_SENDER_COMPLETED) {
+            g_gx_corridor_diag.gpu_sender_ok++;
             device_sender_done = 1;
             if(device_sender_result.fallback_pin != nullptr) {
+                const unsigned char *flags = device_sender_result.fallback_pin;
+                g_gx_corridor_diag.gpu_sender_fb_q += std::count(flags, flags + device_sender_result.n_queries, 1);
                 try {
                     for(int peer = 0; peer < NTask; peer++) {
                         const int count = device_sender_result.send_counts_pin[peer];
@@ -1963,8 +1986,15 @@ static void gx_walk_export_discover(
         } else if(ds == GX_SENDER_FAILED) {
             gizmo_request_controlled_stop(90001024, "gx_device_sender_walk: malformed tree or invalid device traversal",
                                           __FILE__, __LINE__, __FUNCTION__);
+        } else if(ds == GX_SENDER_DECLINED) {
+            g_gx_corridor_diag.gpu_sender_declined++;
         }
     }
+    const bool vol_probe_armed = allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
+    const long long vol_env_limit = vol_probe_armed
+        ? ((probe_budget > 0.0 ? (64LL << 20) : (256LL << 20)) / (long long)sizeof(struct gx_export_envelope_t))
+        : LLONG_MAX;
+    std::atomic<long long> vol_env_accum(0);
     const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback_pin != nullptr);
     if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);
@@ -1974,14 +2004,14 @@ static void gx_walk_export_discover(
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
         for(int qi = 0; qi < n_local_queries; qi++) {
+            if((vol_probe_armed || probe_budget > 0.0) && __atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
             if(!__atomic_load_n(&walk_alloc_ok, __ATOMIC_RELAXED)) {continue;}
             if(device_sender_done && device_sender_result.fallback_pin && !device_sender_result.fallback_pin[qi]) {continue;}
-            if(probe_budget > 0) {
-                if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
-                if((qi & 63) == 0 && gx_probe_elapsed() > probe_budget) {
-                    __atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED);
-                    continue;
-                }
+            if(probe_budget > 0.0 && (qi & 63) == 0 && gx_probe_elapsed() > probe_budget) {
+                int running = 0;
+                /* Keep a concurrent volume stop (2) for the collective gate. */
+                __atomic_compare_exchange_n(&probe_stopped, &running, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                continue;
             }
             try {
 #ifdef _OPENMP
@@ -1999,6 +2029,19 @@ static void gx_walk_export_discover(
                     mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
                                            supply_mask, search_mode, spec->radius_policy,
                                            /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+                }
+                if(vol_probe_armed) {
+                    long long added = 0;
+                    for(int t : sink.sorted_touched_peers()) {
+                        if(t == ThisTask) continue;
+                        const long nn = (long)sink.nodes_per_peer[t].size();
+                        added += (nn + NODELISTLENGTH - 1) / NODELISTLENGTH;
+                    }
+                    if(added > 0 &&
+                       vol_env_accum.fetch_add(added, std::memory_order_relaxed) + added > vol_env_limit) {
+                        __atomic_store_n(&probe_stopped, 2, __ATOMIC_RELAXED);
+                        continue;
+                    }
                 }
                 for(int t : sink.sorted_touched_peers()) {
                     if(t == ThisTask) continue;
@@ -2096,8 +2139,7 @@ static void gx_walk_export_discover(
             if(!env_range_ok || tot_r > max_recv || env_bytes > (64LL << 20)) {
                 probe_stopped = 2;
             }
-        } else if(allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now() &&
-                  (!env_range_ok || env_bytes > (256LL << 20))) {
+        } else if(vol_probe_armed && (!env_range_ok || env_bytes > (256LL << 20))) {
             /* Hard memory-safety net when the time-budget cold probe is disarmed (g_E_nogain >= 0):
              * abort before allocating >256 MiB or overflowing int MPI displacements whenever a map
              * can be built on this step and retried cleanly. */
@@ -2120,6 +2162,7 @@ static void gx_walk_export_discover(
             gate_vote[0] = 0;
             source_reach_map_gate_fill(gate_vote + 1, MPI_Wtime() - gate_t0, probe_stopped, (long long) n_local_queries);
             MPI_Allreduce(gate_vote, gate_all, 1 + SOURCE_REACH_GATE_NVOTE, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+            if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] <= -2) {g_gx_corridor_diag.vol_aborts++;}
             source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
             source_reach_map_build_if_due();
             gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
@@ -2376,6 +2419,7 @@ static void gx_walk_export_discover(
     receiver_ok_all = (int) gate_all[0];
     source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
     if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] < 0) {
+        if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] <= -2) {g_gx_corridor_diag.vol_aborts++;}
         /* some rank stopped its cold walk (only possible while g_wanted==0 && g_E_nogain<0):
            every rank drops its partial send set, the map is built now, and the discovery is
            redone once (the probe is off on the retry: g_valid is now 1, or build_failed cleared g_tree_ti) */
@@ -2943,8 +2987,6 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                      NumPart_before_ghost, NumGhostParticles,
                      n_local_queries, num_pool, t_ghost_total);
     }
-    gx_corridor_diag_report();
-
     /* Diagnostic: ghost composition + import-waste ratio (should be ~0% for
      * the request-driven path by construction since per-particle accept ran
      * before pack — provides direct A/B vs the legacy tile-overlap waste). */
@@ -2961,6 +3003,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         gpu_particles_arena_prefetch_range_to_device(NumPart_before_ghost, NumGhostParticles,
                                                      (supply_mask & GHOST_TYPE_0) != 0);
     }
+    gx_corridor_diag_report();
     return GHOST_EXCHANGE_COMPLETED;
 }
 
