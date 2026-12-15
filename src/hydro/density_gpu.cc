@@ -28,7 +28,6 @@
 #include <vector>
 #include <algorithm>
 #include <type_traits>
-#include <unordered_set>
 #include <Kokkos_Core.hpp>
 
 /* GPU All mirror: per-TU managed pointer to shared UVM allocation. */
@@ -172,51 +171,6 @@ static TransportLongRowSlice hydro_substep_prefix_long_rows(int n_act)
 {
     const auto *ids = hydro_substep_long_row_ids(n_act);
     return ids ? hydro_substep_long_row_slice(*ids, g_substep_dev_long_ids, n_act) : TransportLongRowSlice{};
-}
-#endif
-
-#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
-enum TransportPrewaitRowKind { PREWAIT_NO_GHOST, PREWAIT_GHOST, PREWAIT_EXPORT, PREWAIT_ROW_KINDS };
-
-struct TransportPrewaitRowSlice {
-    const int *device_rows = nullptr;
-    const int *device_long_ids = nullptr;
-    std::vector<int> long_positions;
-    int class_end[TRANSPORT_LEVEL_MAX_CLASSES] = {};
-};
-
-static TransportPrewaitRowSlice g_prewait_slices[PREWAIT_ROW_KINDS];
-static int *g_prewait_device_maps = nullptr;
-static void *g_prewait_event = nullptr;
-static bool g_prewait_local_kick_enqueued = false;
-static int g_prewait_class = -1;
-static int g_prelaunched_noghost_rows = 0;
-static transport_level_rows g_prewait_levels = {};
-static const transport_substep_pair_geom *g_prewait_geom = nullptr;
-static int64_t g_prewait_geom_pairs = 0;
-
-void hydro_substep_dev_cache_note_local_kick_enqueued(void)
-{
-    g_prewait_local_kick_enqueued = (g_prewait_event != nullptr);
-}
-
-void hydro_substep_dev_cache_reset_prewait_round(void)
-{
-    g_prewait_local_kick_enqueued = false;
-    g_prelaunched_noghost_rows = 0;
-    g_prewait_class = -1;
-}
-
-/* Called after the cache's existing stream fence if a slice is in flight. */
-static void hydro_substep_prewait_release(void)
-{
-    hydro_substep_dev_cache_reset_prewait_round();
-    gizmo_gpu_stream_event_destroy(g_prewait_event);
-    g_prewait_event = nullptr;
-    if(g_prewait_device_maps) {gizmo_gpu_free_device_unfenced(g_prewait_device_maps);}
-    g_prewait_device_maps = nullptr;
-    for(auto &slice : g_prewait_slices) {slice = {};}
-    g_prewait_geom = nullptr;
 }
 #endif
 
@@ -800,9 +754,6 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     g_substep_host_dyn_inflight = 0;
     g_substep_dev_recv_inflight = 0;
     g_substep_dev_out_inflight = 0;
-#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
-    hydro_substep_prewait_release();
-#endif
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     g_substep_first_wakeup_live = 0;
     g_substep_first_wakeup_inflight = 0;
@@ -5768,188 +5719,6 @@ void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &exec
 }
 #endif
 
-#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
-void hydro_substep_dev_cache_build_prewait(const std::vector<int> &interior_rows,
-    const transport_level_rows &levels, const int64_t *offsets, const int *neighbors)
-{
-    const int n_rows = g_substep_dev_csr_rows;
-    if(!g_substep_long_ids_valid || n_rows <= 0 || levels.n_classes <= 0
-       || levels.row_end[levels.n_classes - 1] != n_rows
-       || (offsets[n_rows] > 0 && !neighbors)) {return;}
-
-    try {
-        std::vector<int> rows[PREWAIT_ROW_KINDS], long_ids[PREWAIT_ROW_KINDS];
-        const int64_t *pair_starts = transport_subcycle_pair_starts();
-        const int num_local = ghost_get_num_local(), num_ghosts = ghost_get_num_ghosts();
-        /* The sparse pack already deduplicates the whole CSR's ghost slots. Otherwise
-         * count references in this pass, using a bitmap when its cost scales with pairs. */
-        const bool census = (ThisTask == 0 && !g_substep_touch_active && num_ghosts > 0);
-        const size_t ghost_words = ((size_t)num_ghosts + 63) / 64;
-        const bool bitmap_census = census && ghost_words <= (uint64_t)offsets[n_rows];
-        std::vector<uint64_t> ghost_seen(bitmap_census ? ghost_words : 0, 0);
-        std::unordered_set<int> sparse_ghost_seen;
-        int live_ghosts = g_substep_touch_active ? (int)g_substep_touched_ghosts.size() : 0;
-        size_t interior = 0;
-        int row = 0;
-        for(int c = 0; c < levels.n_classes; c++) {
-            for(; row < levels.row_end[c]; row++) {
-                const bool is_interior = interior < interior_rows.size() && interior_rows[interior] == row;
-                interior += is_interior;
-                const int64_t degree = offsets[row + 1] - offsets[row];
-                const int64_t begin = pair_starts ? pair_starts[row] : offsets[row];
-                bool reads_ghosts = false;
-                if(is_interior || census) {
-                    for(int64_t q = begin; q < begin + degree; q++) {
-                        const int j = neighbors[q];
-                        if(j < N_gas) {continue;}
-                        reads_ghosts = true;
-                        if(!census) {break;}
-                        if(j >= num_local && j - num_local < num_ghosts) {
-                            const unsigned int ghost = (unsigned int)(j - num_local);
-                            if(bitmap_census) {
-                                const uint64_t bit = 1ULL << (ghost % 64);
-                                uint64_t &word = ghost_seen[ghost / 64];
-                                live_ghosts += (word & bit) == 0;
-                                word |= bit;
-                            } else {
-                                live_ghosts += sparse_ghost_seen.insert(j).second;
-                            }
-                        }
-                    }
-                }
-                const auto kind = is_interior ? (reads_ghosts ? PREWAIT_GHOST : PREWAIT_NO_GHOST) : PREWAIT_EXPORT;
-                if(degree > transport_flux_serial_degree) {
-                    g_prewait_slices[kind].long_positions.push_back((int)rows[kind].size());
-                    long_ids[kind].push_back(row);
-                }
-                rows[kind].push_back(row);
-            }
-            for(int k = 0; k < PREWAIT_ROW_KINDS; k++) {
-                g_prewait_slices[k].class_end[c] = (int)rows[k].size();
-            }
-        }
-        if(ThisTask == 0) {ghost_refresh_stride_plan_note_csr_ghosts(live_ghosts, num_ghosts);}
-        if(!rows[PREWAIT_NO_GHOST].empty()) {
-            const size_t bytes = ((size_t)n_rows + g_substep_long_ids.size()) * sizeof(int);
-            if(gizmo_device_has_room(bytes, 0.5)) {
-                g_prewait_device_maps = (int *)gizmo_gpu_alloc_device(bytes, "tsub_prewait_rows");
-            }
-            if(g_prewait_device_maps) {
-                gizmo_gpu_copy_region regions[2 * PREWAIT_ROW_KINDS];
-                int n_regions = 0;
-                int *next = g_prewait_device_maps;
-                for(int k = 0; k < PREWAIT_ROW_KINDS; k++) {
-                    auto &slice = g_prewait_slices[k];
-                    if(!rows[k].empty()) {
-                        slice.device_rows = next;
-                        regions[n_regions++] = {next, rows[k].data(), rows[k].size() * sizeof(int)};
-                        next += rows[k].size();
-                    }
-                    if(!long_ids[k].empty()) {
-                        slice.device_long_ids = next;
-                        regions[n_regions++] = {next, long_ids[k].data(), long_ids[k].size() * sizeof(int)};
-                        next += long_ids[k].size();
-                    }
-                }
-                if(gizmo_gpu_copy_to_device_staged_batch(regions, n_regions)) {
-                    g_prewait_event = gizmo_gpu_stream_event_create();
-                }
-            }
-        }
-    } catch(const std::bad_alloc &) {
-        /* Optional overlap metadata. The original dispatch remains available. */
-    }
-    if(!g_prewait_event) {hydro_substep_prewait_release();}
-}
-
-int hydro_substep_dev_cache_begin_prewait_round(int c_max, const transport_level_rows &levels,
-    const transport_substep_pair_geom *geom, int64_t geom_pairs)
-{
-    const bool local_ready = g_prewait_local_kick_enqueued;
-    hydro_substep_dev_cache_reset_prewait_round();
-    if(!local_ready || !g_prewait_event || c_max < 0 || levels.n_classes <= 0
-       || !g_substep_dev_cells_packed || !g_substep_defer_out_dl || g_substep_dirty_prefix_max != 0
-       || g_substep_prepacked_act_rows != 0) {return 0;}
-    g_prewait_class = std::min(c_max, levels.n_classes - 1);
-    g_prewait_levels = levels;
-    g_prewait_geom = geom;
-    g_prewait_geom_pairs = geom_pairs;
-    return g_prewait_slices[PREWAIT_NO_GHOST].class_end[g_prewait_class];
-}
-
-static void hydro_substep_launch_prewait_slice(const Kokkos::DefaultExecutionSpace &exec,
-    TransportPrewaitRowKind kind, int begin, int end)
-{
-    if(begin >= end) {return;}
-    const auto &slice = g_prewait_slices[kind];
-    const auto &positions = slice.long_positions;
-    const auto first = std::lower_bound(positions.begin(), positions.end(), begin);
-    const auto last = std::lower_bound(first, positions.end(), end);
-    const int *long_rows = (first == last) ? nullptr : slice.device_long_ids + (first - positions.begin());
-    hydro_substep_cached_launch_slice(exec, end - begin, slice.device_rows + begin, g_prewait_levels,
-                                     g_prewait_geom, g_prewait_geom_pairs, {long_rows, (int)(last - first)});
-}
-
-bool hydro_substep_dev_cache_launch_prewait_remainder(const Kokkos::DefaultExecutionSpace &exec,
-    bool include_exports)
-{
-    if(g_prelaunched_noghost_rows == 0) {return false;}
-    if(include_exports) {
-        hydro_substep_launch_prewait_slice(exec, PREWAIT_EXPORT, 0, g_prewait_slices[PREWAIT_EXPORT].class_end[g_prewait_class]);
-    }
-    hydro_substep_launch_prewait_slice(exec, PREWAIT_GHOST, 0, g_prewait_slices[PREWAIT_GHOST].class_end[g_prewait_class]);
-    hydro_substep_launch_prewait_slice(exec, PREWAIT_NO_GHOST, g_prelaunched_noghost_rows,
-                                       g_prewait_slices[PREWAIT_NO_GHOST].class_end[g_prewait_class]);
-    g_prelaunched_noghost_rows = 0;
-    return true;
-}
-#elif defined(TRANSPORT_SUBSTEP_PREWAIT)
-void hydro_substep_dev_cache_reset_prewait_round(void) {}
-int hydro_substep_dev_cache_begin_prewait_round(int, const transport_level_rows &,
-    const transport_substep_pair_geom *, int64_t) {return 0;}
-
-#endif
-
-#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-int hydro_substep_dev_cache_launch_prewait_noghost_chunk(int c_max, int row_begin, int max_rows, int *n_due_out)
-{
-    if(n_due_out) {*n_due_out = 0;}
-#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
-    if(g_prewait_class < 0 || c_max < 0 || g_prewait_class != std::min(c_max, g_prewait_levels.n_classes - 1)
-       || row_begin != g_prelaunched_noghost_rows || max_rows <= 0) {return 0;}
-    const int n_due = g_prewait_slices[PREWAIT_NO_GHOST].class_end[g_prewait_class];
-    if(n_due_out) {*n_due_out = n_due;}
-    const int count = std::min(max_rows, n_due - row_begin);
-    if(count <= 0) {return 0;}
-    try {
-        GIZMO_GPU_ENSURE_ALL_FRESH();
-        hydro_substep_launch_prewait_slice(Kokkos::DefaultExecutionSpace(), PREWAIT_NO_GHOST, row_begin, row_begin + count);
-        g_prelaunched_noghost_rows += count;
-        if(gizmo_gpu_stream_event_record(g_prewait_event) == 0) {return count;}
-    } catch(...) {
-        /* The regular cache release fences any partially enqueued flux slice. */
-    }
-    gizmo_request_controlled_stop(7716, "transport pre-wait flux launch or event record failed",
-                                  __FILE__, __LINE__, __FUNCTION__);
-    return g_prelaunched_noghost_rows - row_begin;
-#else
-    (void)c_max; (void)row_begin; (void)max_rows;
-    return 0;
-#endif
-}
-
-int hydro_substep_dev_cache_prewait_chunk_done(void)
-{
-#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
-    const int done = gizmo_gpu_stream_event_query(g_prewait_event);
-    if(done >= 0) {return done;}
-    gizmo_request_controlled_stop(7716, "transport pre-wait flux event query failed",
-                                  __FILE__, __LINE__, __FUNCTION__);
-#endif
-    return 1;
-}
-#endif
-
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
@@ -6732,11 +6501,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(defer_dl) {
                 /* The next kick owns the stream fence and device-error check. */
                 try {
-                    Kokkos::DefaultExecutionSpace exec;
-#ifdef TRANSPORT_SUBSTEP_PREWAIT_GPU
-                    if(hydro_substep_dev_cache_launch_prewait_remainder(exec, /*include_exports=*/true)) {return;}
-#endif
-                    hydro_substep_cached_launch_slice(exec, num_active, nullptr,
+                    hydro_substep_cached_launch_slice(Kokkos::DefaultExecutionSpace(), num_active, nullptr,
                                                       levels, substep_geom, substep_geom_pairs);
                 } catch(...) {
                     recover_cached_substep("hydro_evaluate_gpu: deferred cached substep kernel launch failed");

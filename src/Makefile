@@ -1622,8 +1622,6 @@ $(OBJS): %.o: %.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(CXX) $(CFLAGS) -c $< -o $@
 
 gravity/pm_nonperiodic.o: gravity/gpu_force_update.h
-core/transport_subcycle.o: hydro/density_gpu.h
-cooling/cooling.o: hydro/density_gpu.h
 mesh/source_reach_map.o: mesh/source_reach_map.h
 mesh/mode_b_local_walker.o: gravity/gpu_gravity_tree.h mesh/source_reach_map.h
 mesh/ghost_exchange.o: mesh/source_reach_map.h

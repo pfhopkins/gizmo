@@ -1283,18 +1283,6 @@ double ghost_refresh_stride_plan_wait_cum_s(void);
 void ghost_refresh_stride_plan_report_balance_window(void);
 double ghost_refresh_subcycle_work_scale(void);
 void ghost_refresh_stride_plan_progress_async(void);
-#ifdef __cplusplus
-extern "C" {
-#endif
-int  ghost_refresh_stride_plan_test_recvs_async(void);
-int  ghost_refresh_stride_plan_has_pending_recvs_async(void);
-int  ghost_refresh_stride_plan_finish_recvs_async(const struct ghost_compact_record *rec);
-void ghost_refresh_stride_plan_retire_sends_async(void);
-#ifdef __cplusplus
-}
-#endif
-void ghost_refresh_stride_plan_note_prewait(unsigned long long chunks, int rows, int due);
-void ghost_refresh_stride_plan_note_csr_ghosts(int live, int total);
 int  ghost_refresh_stride_plan_has_pending_async(void);
 int  ghost_refresh_stride_plan_finish_async(const struct ghost_compact_record *rec);
 void ghost_refresh_stride_plan_print_diag(unsigned long long topo_calls,
