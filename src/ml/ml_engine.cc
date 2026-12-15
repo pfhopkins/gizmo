@@ -3677,6 +3677,96 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
     return all_ok(ok);
 }
 
+static void ml_s06_launch_contention_probe(const ExecSpace &space,
+                                           Kokkos::View<double*, ExecSpace> sink, int iters)
+{
+    Kokkos::parallel_for("ml_s06_contention_probe", RangePolicy(space, 0, 64),
+        KOKKOS_LAMBDA(const int i) {
+            double x = 0.1 + 1.0e-3 * (double)i;
+            for(int k = 0; k < iters; k++) {
+                x = tanh(x * 1.000001 + 0.000123);
+            }
+            if(i == 0) {sink(0) = x;}
+        });
+}
+
+bool ml_engine_self_test_s06_contention(MPI_Comm comm, double *out_bg_ms,
+                                        double *out_scoped_fg_ms,
+                                        double *out_global_fg_ms)
+{
+    if(!g_inited) {ml_engine_init();}
+    int ok = (g_train_space != nullptr) ? 1 : 0;
+    double bg_ms = 0.0, scoped_fg_ms = 0.0, global_fg_ms = 0.0;
+
+    if(ok) {
+        const ExecSpace fg_exec;
+        Kokkos::View<double*, ExecSpace> d_bg_sink(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_s06_bg_sink"), 1);
+        Kokkos::View<double*, ExecSpace> d_fg_sink(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_s06_fg_sink"), 1);
+
+        /* Warm up both streams so JIT / context setup is excluded from timings */
+        ml_s06_launch_contention_probe(*g_train_space, d_bg_sink, 64);
+        g_train_space->fence();
+        ml_s06_launch_contention_probe(fg_exec, d_fg_sink, 64);
+        fg_exec.fence();
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        /* Calibrate single-wavefront background kernel to ~5-6 ms on *g_train_space */
+        int bg_iters = 4096;
+        for(int cal = 0; cal < 8; cal++) {
+            const double tc0 = MPI_Wtime();
+            ml_s06_launch_contention_probe(*g_train_space, d_bg_sink, bg_iters);
+            g_train_space->fence();
+            const double cal_ms = (MPI_Wtime() - tc0) * 1000.0;
+            if(cal_ms >= 4.5 && cal_ms <= 15.0) {break;}
+            const double scale = (cal_ms > 1.0e-3) ? (6.0 / cal_ms) : 8.0;
+            double next_it = (double)bg_iters * std::max(0.25, std::min(8.0, scale));
+            if(next_it < 1024.0) {next_it = 1024.0;}
+            if(next_it > 16777216.0) {next_it = 16777216.0;}
+            bg_iters = (int)next_it;
+        }
+
+        /* Case A: scoped fg_exec.fence() MUST NOT stall on the ~5 ms secondary-stream overrun */
+        const double t0 = MPI_Wtime();
+        ml_s06_launch_contention_probe(*g_train_space, d_bg_sink, bg_iters);
+        ml_s06_launch_contention_probe(fg_exec, d_fg_sink, 64);
+        fg_exec.fence();
+        scoped_fg_ms = (MPI_Wtime() - t0) * 1000.0;
+        g_train_space->fence();
+        bg_ms = (MPI_Wtime() - t0) * 1000.0;
+
+        /* Case B: positive-control global Kokkos::fence() MUST stall on the secondary stream */
+        const double t1 = MPI_Wtime();
+        ml_s06_launch_contention_probe(*g_train_space, d_bg_sink, bg_iters);
+        ml_s06_launch_contention_probe(fg_exec, d_fg_sink, 64);
+        Kokkos::fence();
+        global_fg_ms = (MPI_Wtime() - t1) * 1000.0;
+
+        if(!g_train_space_dedicated || bg_ms < 3.0 ||
+           scoped_fg_ms >= 0.5 * bg_ms || scoped_fg_ms >= 2.5 ||
+           global_fg_ms < 0.7 * bg_ms) {
+            ok = 0;
+        }
+#else
+        /* CPU/OpenMP synchronous parity mode */
+        const double t0 = MPI_Wtime();
+        ml_s06_launch_contention_probe(fg_exec, d_fg_sink, 64);
+        fg_exec.fence();
+        scoped_fg_ms = (MPI_Wtime() - t0) * 1000.0;
+        global_fg_ms = scoped_fg_ms;
+        bg_ms = 0.0;
+#endif
+    }
+
+    if(out_bg_ms) {*out_bg_ms = bg_ms;}
+    if(out_scoped_fg_ms) {*out_scoped_fg_ms = scoped_fg_ms;}
+    if(out_global_fg_ms) {*out_global_fg_ms = global_fg_ms;}
+    int gok = 0;
+    MPI_Allreduce(&ok, &gok, 1, MPI_INT, MPI_MIN, comm);
+    return gok == 1;
+}
+
 /* ============================================================================
  * S0-07: Tail-Aware Admission Gate (med / p95 / max + capacity) &
  *        Versioned Collective Restart (GML2)

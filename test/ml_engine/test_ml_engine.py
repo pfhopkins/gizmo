@@ -380,6 +380,17 @@ int main(int argc, char **argv)
         if(!s06_ok && local_rc == 0) {local_rc = 18;}
     }
 
+    /* 11b. S0-06 deliberate ~5 ms secondary-stream overrun contention trace */
+    {
+        double bg_ms = 0.0, scoped_ms = 0.0, global_ms = 0.0;
+        bool c_ok = ml_engine_self_test_s06_contention(MPI_COMM_WORLD, &bg_ms, &scoped_ms, &global_ms);
+        if(ThisTask == 0) {
+            printf("S06_CONTENTION ok=%d bg_ms=%.3f scoped_fg_ms=%.3f global_fg_ms=%.3f\n",
+                   c_ok ? 1 : 0, bg_ms, scoped_ms, global_ms);
+        }
+        if(!c_ok && local_rc == 0) {local_rc = 22;}
+    }
+
     /* 12. S0-07 tail-aware admission gates (5 positive-failure tests) + GML2 collective restart */
     {
         bool s07_ok = ml_engine_self_test_s07_gates_and_gml2(MPI_COMM_WORLD);
@@ -540,6 +551,7 @@ def test_ml_engine_autodiff_and_async_training():
         assert "GENERIC_AUTODIFF ok=1 reg=1" in r_run.stdout
         assert "S05_DATAPLANE ok=1" in r_run.stdout
         assert "S06_DAG ok=1" in r_run.stdout
+        assert "S06_CONTENTION ok=1" in r_run.stdout
         assert "S07_GATES_GML2 ok=1" in r_run.stdout
         assert "S08_TEAM_KERNELS ok=1" in r_run.stdout
         assert "S09_BUILTINS ok=1" in r_run.stdout

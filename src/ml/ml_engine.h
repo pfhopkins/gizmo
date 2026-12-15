@@ -1245,6 +1245,12 @@ void ml_engine_dag_reset(void);
 /* Self-test exercising S0-06 128-task DAG, supersession, anti-starvation coalescing, priority+aging, & contention */
 bool ml_engine_self_test_s06_dag(MPI_Comm comm);
 
+/* Self-test measuring foreground latency under deliberate ~5 ms secondary-stream overrun
+ * (scoped fg_exec.fence() vs global Kokkos::fence() control). */
+bool ml_engine_self_test_s06_contention(MPI_Comm comm, double *out_bg_ms = nullptr,
+                                        double *out_scoped_fg_ms = nullptr,
+                                        double *out_global_fg_ms = nullptr);
+
 /* ============================================================================
  * S0-07: Tail-Aware Admission Gate (med / p95 / max + capacity) &
  *        Versioned Collective Restart (GML2)
