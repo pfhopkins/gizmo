@@ -89,6 +89,9 @@ static void stella_stars_check(void)
     if(n[LOW_A]) {endrun(91608);}
     if(n[BAD_MASS]) {endrun(91609);}
     if(n[BAD_DRAWN]) {endrun(91611);}
+#ifdef GALSF_RESOLVEDISM_WINDS
+    for(int i = 0; i < NumPart; i++) {if(P[i].Type == 4 && P[i].StarIdx > 0) {single_star_wind_state_as_read(i);}}
+#endif
 }
 #endif
 
@@ -668,6 +671,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record; absent = alive */
             for(n = 0; n < pc; n++) {int v = *ip_int++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (v == 1 || v == 2) ? (uint8_t) v : 0;}}
             break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE: /* both fill an existing record; absent = 0: single_star_wind_state_as_read */
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0 && isfinite(v)) {((blocknr == IO_SINGLE_STAR_BIRTH_MASS) ? SingleStars.M_birth : SingleStars.last_wind_log_age)[single_star_slot(P[offset + n].StarIdx)] = v;}}
+            break;
+#endif
 #endif
 #endif
 #endif
@@ -1754,6 +1763,9 @@ int read_file(char *fname, int readTask, int lastTask)
                    && blocknr != IO_SINGLE_STAR_BIRTH_DENSITY
 #ifdef GALSF_FB_MECHANICAL
                    && blocknr != IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+                   && blocknr != IO_SINGLE_STAR_LAST_WIND_LOG_AGE && blocknr != IO_SINGLE_STAR_BIRTH_MASS
+#endif
 #endif
 #endif
                    && blocknr != IO_AGE /* their formation times: init.cc keeps them for the stars with a record */
@@ -1769,6 +1781,9 @@ int read_file(char *fname, int readTask, int lastTask)
                || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
 #ifdef GALSF_FB_MECHANICAL
                || blocknr == IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+               || blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE || blocknr == IO_SINGLE_STAR_BIRTH_MASS
+#endif
 #endif
 #endif
                )) {continue;}

@@ -333,15 +333,15 @@ KOKKOS_INLINE_FUNCTION double stbl_type_ia_yield(const StellarTablesView &T, dou
 }
 
 /* Death ejecta of element k at one grid star as a fraction of its mass at death: ej_k / (rem + sum ej), from the AGB table for
- * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. Without GALSF_RESOLVEDISM_WINDS the star
- * returned no winds during its life, so its mass at death includes them: ej_k adds the table's total lifetime wind of element k */
-KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int inode, double *e)
+ * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. If the star returned no winds during its
+ * life (winds_returned = 0), its mass at death includes them: ej_k adds the table's total lifetime wind of element k */
+KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int inode, double *e, int winds_returned)
 {
     const int rt = T.remnant_type[inode];
     const double *ej = ((rt == REM_WD) ? T.elem_ej_AGB_mass : T.elem_ej_SN_mass) + (size_t)inode * STBL_NELEM;
     double sum = 0;
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0;}
-    if(T.elem_ej_wind_total) {
+    if(T.elem_ej_wind_total && !winds_returned) {
         const double *wt = T.elem_ej_wind_total + (size_t)inode * STBL_NELEM;
         for(int k = 0; k < STBL_NELEM; k++) {if(wt[k] > 0) e[k] += wt[k];}
     }
@@ -353,7 +353,7 @@ KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int
 /* Element ejecta m_k [Msun] of a star holding M_death [Msun] at death; returns the remnant mass, M_death - sum m_k. The fractions
  * of the four corners are interpolated, not the ejecta and the remnant mass one by one, so that ejecta and remnant add up to the
  * star's mass at any (M, Z) and remnant types are not mixed (the nearest corner where the types differ, as the rt-aware bilinear). */
-KOKKOS_INLINE_FUNCTION double stbl_death_ejecta(const StellarTablesView &T, double logM, double logZ, double M_death, double *m_k)
+KOKKOS_INLINE_FUNCTION double stbl_death_ejecta(const StellarTablesView &T, double logM, double logZ, double M_death, double *m_k, int winds_returned = 0)
 {
     int iz, im; double fz, fm, sum = 0, Mej = 0;
     stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
@@ -361,9 +361,9 @@ KOKKOS_INLINE_FUNCTION double stbl_death_ejecta(const StellarTablesView &T, doub
     const int *rtc = T.remnant_type;
     if(rtc[c[0]] == rtc[c[1]] && rtc[c[0]] == rtc[c[2]] && rtc[c[0]] == rtc[c[3]]) {
         double e[4][STBL_NELEM];
-        for(int n = 0; n < 4; n++) {stbl_death_fractions(T, c[n], e[n]);}
+        for(int n = 0; n < 4; n++) {stbl_death_fractions(T, c[n], e[n], winds_returned);}
         for(int k = 0; k < STBL_NELEM; k++) {m_k[k] = (1-fz)*(1-fm)*e[0][k] + (1-fz)*fm*e[1][k] + fz*(1-fm)*e[2][k] + fz*fm*e[3][k];}
-    } else {stbl_death_fractions(T, c[2 * (fz > 0.5) + (fm > 0.5)], m_k);}
+    } else {stbl_death_fractions(T, c[2 * (fz > 0.5) + (fm > 0.5)], m_k, winds_returned);}
     for(int k = 0; k < STBL_NELEM; k++) {m_k[k] = (m_k[k] > 0) ? m_k[k] : 0; sum += m_k[k];}
     const int rt = stbl_remnant_type(T, logM, logZ);
     const double Md = (M_death > 0) ? M_death : 0;
@@ -399,7 +399,7 @@ double stellar_surface_abundance(double logM, double logZ, double log_age, int e
 double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age, int elem); /* [Msun] from birth */
 double stellar_elem_ej_SN(double logM, double logZ, int elem);   /* [Msun], table birth composition */
 double stellar_elem_ej_AGB(double logM, double logZ, int elem);  /* [Msun], table birth composition */
-double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k); /* [Msun]: element ejecta of a death, returns the remnant mass */
+double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k, int winds_returned = 0); /* [Msun]: element ejecta of a death, returns the remnant mass; winds_returned: the lifetime winds have left before */
 double stellar_type_ia_yield(double logZ, int elem);             /* [Msun] per Ia */
 #endif
 

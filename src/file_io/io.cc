@@ -51,6 +51,9 @@ static int block_written_in_snapshot(enum iofields blocknr)
        || blocknr == IO_SINGLE_STAR_BIRTH_DENSITY
 #ifdef GALSF_FB_MECHANICAL
        || blocknr == IO_SINGLE_STAR_EVENT_BITS
+#ifdef GALSF_RESOLVEDISM_WINDS
+       || blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE || blocknr == IO_SINGLE_STAR_BIRTH_MASS
+#endif
 #endif
 #endif
        )) {return 0;}
@@ -1570,6 +1573,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -1577,6 +1584,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     double v = (blocknr == IO_SINGLE_STAR_DRAWN_MASS) ? r.M_drawn : r.Z_birth;
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                     if(blocknr == IO_SINGLE_STAR_BIRTH_DENSITY) {v = r.rho_birth;}
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+                    if(blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE) {v = r.last_wind_log_age;}
+                    if(blocknr == IO_SINGLE_STAR_BIRTH_MASS) {v = r.M_birth;}
 #endif
                     *fp++ = (MyOutputFloat) v;
                     n++;
@@ -2425,6 +2436,10 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
         case IO_LUM_SINGLESTAR:
         case IO_EOSTEMP:
@@ -2862,6 +2877,10 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #ifdef GALSF_FB_MECHANICAL
         case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
 #endif
 #endif
 #endif
@@ -3364,6 +3383,10 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #ifdef GALSF_FB_MECHANICAL
         case IO_SINGLE_STAR_EVENT_BITS:
+#endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
 #endif
 #endif
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
@@ -3948,6 +3971,10 @@ int blockpresent(enum iofields blocknr)
 #ifdef GALSF_FB_MECHANICAL
         case IO_SINGLE_STAR_EVENT_BITS:
 #endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+        case IO_SINGLE_STAR_BIRTH_MASS:
+#endif
 #endif
             return 1;
             break;
@@ -4486,6 +4513,14 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SINGLE_STAR_EVENT_BITS:
             strncpy(label, "SSEB", 4);
             break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+            strncpy(label, "SSWA", 4);
+            break;
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            strncpy(label, "SSMB", 4);
+            break;
+#endif
 #endif
 #endif
 #endif
@@ -5003,6 +5038,14 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_SINGLE_STAR_EVENT_BITS:
             strcpy(buf, "SingleStarEventBits");
             break;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
+            strcpy(buf, "SingleStarLastWindLogAge");
+            break;
+        case IO_SINGLE_STAR_BIRTH_MASS:
+            strcpy(buf, "SingleStarBirthMass");
+            break;
+#endif
 #endif
 #endif
 #endif

@@ -18,7 +18,8 @@
  * supernovae and direct collapse; GALSF_RESOLVEDISM_SN_ENERGY_FROM_TABLES: the table's value per class), all of it heat; what
  * the loop leaves is the remnant. An AGB death is a source of mode 1 (mass return) with the table ejecta at 30 km/s: each cell takes
  * its share of mass and radial momentum, and the kinetic energy it does not gain as heat. A death that deposited nothing stays
- * pending and is counted. A star already past its death in the initial conditions is marked, without an event. Rows of
+ * pending and is counted. GALSF_RESOLVEDISM_WINDS: a star of 8 Msun and up returns the table's winds on each of its steps through
+ * the same mode at the table's wind speed; what it still owes at the end of its life leaves one step before the death. A star already past its death in the initial conditions is marked, without an event. Rows of
  * single_star_events.txt are written at the end of the step. */
 
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
@@ -64,6 +65,74 @@ struct single_star_event {
 
 #define GALSF_RESOLVEDISM_AGB_SPEED_KMS 30. /* ejection speed of the envelope of an AGB star (planetary nebula) */
 
+#ifdef GALSF_RESOLVEDISM_WINDS
+#define GALSF_RESOLVEDISM_WIND_MIN_MASS 8. /* drawn mass [Msun] from which a star returns winds during its life */
+static inline double single_star_wind_log_age(double t) {return (t > 0) ? log10(DMAX(t, 100.)) : 0;} /* t [yr] since the pre-main sequence; the tables start at 100 yr; 0 = no wind yet */
+
+/* the table's cumulative wind [Msun] of the star up to log_age */
+static double single_star_wind_cumulative(double logM, double logZ, double log_age)
+{
+    double c = 0; if(log_age > 0) {for(int k = 0; k < STBL_NELEM; k++) {c += stellar_elem_ej_wind_cumulative(logM, logZ, log_age, k);}}
+    return c;
+}
+
+/* the wind [Msun] star i owes now: the table's cumulative wind less what it has returned (birth mass less mass), so the total
+   follows the table whatever was skipped in between. la: its table age, at most that of its death */
+static double single_star_wind_owed(int i, int s, double *la)
+{
+    const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
+    *la = single_star_wind_log_age(DMIN(single_star_age_yr(i) - stellar_t_PMS(logM, logZ), stellar_lifetime(logM, logZ)));
+    return DMAX(single_star_wind_cumulative(logM, logZ, *la) - (SingleStars.M_birth[s] - P[i].Mass * UNIT_MASS_IN_SOLAR), 0);
+}
+
+/* the delivery of dM [Msun] of wind by star i: element masses and energy. Composition: the table's wind between the last delivery
+   and now (from nothing at the first: the table's first age already holds wind), an element that decreases set to 0 (returns 2);
+   where the table does not resolve the interval, the surface composition (returns 1) */
+static int single_star_wind_of(int i, double dM, struct single_star_event *ev)
+{
+    const int s = single_star_slot(P[i].StarIdx); double la, sum = 0, neg = 0; int how = 0;
+    const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10)), la_from = SingleStars.last_wind_log_age[s];
+    memset(ev, 0, sizeof(*ev)); single_star_wind_owed(i, s, &la);
+    for(int k = 0; k < STBL_NELEM; k++) {
+        const double d = stellar_elem_ej_wind_cumulative(logM, logZ, la, k) - ((la_from > 0) ? stellar_elem_ej_wind_cumulative(logM, logZ, la_from, k) : 0);
+        if(d > 0) {ev->y[k] = d; sum += d;} else {neg -= d;}
+    }
+    if(!(sum > 1.e-6 * dM)) {
+        how = 1; sum = 0; for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] = DMAX(stellar_surface_abundance(logM, logZ, la, k), 0); sum += ev->y[k];}
+    } else if(neg > 1.e-10 * sum) {how = 2;}
+    for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] *= (sum > 0) ? dM / sum : 0;}
+    ev->Mej = dM; ev->E = 0.5 * (dM / UNIT_MASS_IN_SOLAR) * pow(DMAX(stellar_v_wind(logM, logZ, la), 10.) / UNIT_VEL_IN_KMS, 2) * UNIT_ENERGY_IN_CGS;
+    return how;
+}
+
+/* wind state of star i as read from initial conditions or a snapshot: kept if it holds a birth mass (and, in initial conditions, a wind
+   age if the star has an age); else the star is put on its table track: it has returned the table's wind up to now and owes none */
+void single_star_wind_state_as_read(int i)
+{
+    const int s = single_star_slot(P[i].StarIdx); double la;
+    if(SingleStars.M_birth[s] > 0 && (SingleStars.last_wind_log_age[s] > 0 || RestartFlag == 2 || single_star_age_yr(i) <= 0)) {return;}
+    SingleStars.M_birth[s] = P[i].Mass * UNIT_MASS_IN_SOLAR;
+    const double cum = single_star_wind_owed(i, s, &la); /* nothing returned yet: all of it */
+    SingleStars.M_birth[s] += cum; SingleStars.last_wind_log_age[s] = la;
+}
+
+/* end of the step: a wind that left moves the star's wind age to now; one that found no gas at the end of life is counted (after two the star dies) */
+static void single_star_winds_finish(void)
+{
+    static long long n_how[3] = {0, 0, 0};
+    for(int i : ActiveParticleList) {
+        if(P[i].Type != 4 || P[i].StarIdx <= 0 || P[i].MassReturn_ThisTimeStep <= 0) {continue;}
+        const int s = single_star_slot(P[i].StarIdx);
+        if(SingleStars.M_at_SN_trigger[s] > 0 || SingleStars.event_bits[s]) {continue;}
+        const double f = P[i].MassReturn_ThisTimeStep, M = P[i].Mass * UNIT_MASS_IN_SOLAR; double la;
+        if(single_star_wind_owed(i, s, &la) > 0.5 * f * M) {if(SingleStars.no_deposit_count[s] < UINT16_MAX) {SingleStars.no_deposit_count[s]++;} continue;} /* still owed */
+        struct single_star_event ev; const int how = single_star_wind_of(i, f * M, &ev); n_how[how]++;
+        if(how && (n_how[how] & (n_how[how] - 1)) == 0) {printf("single star winds: task %d: %lld deliveries so far (now ID=%llu, %g Msun) %s\n", ThisTask, n_how[how], (unsigned long long)P[i].ID, f * M, (how == 1) ? "with the surface composition (interval not resolved by the table)" : "with an element that decreases in the table set to 0");}
+        SingleStars.last_wind_log_age[s] = la; SingleStars.no_deposit_count[s] = 0;
+    }
+}
+#endif
+
 /* the death of star i, from its record (the mass before the loop) and the tables */
 static void single_star_event_of(int i, struct single_star_event *ev)
 {
@@ -76,7 +145,11 @@ static void single_star_event_of(int i, struct single_star_event *ev)
 #else
     ev->E = (ev->remnant_type == REM_FSN || ev->remnant_type == REM_DBH) ? 0 : 1.e51;
 #endif
+#ifdef GALSF_RESOLVEDISM_WINDS
+    ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_death, ev->y, SingleStars.M_drawn[s] >= GALSF_RESOLVEDISM_WIND_MIN_MASS);
+#else
     ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_death, ev->y);
+#endif
     ev->Mej = 0; for(int k = 0; k < STBL_NELEM; k++) {ev->Mej += ev->y[k];}
     if(ev->remnant_type == REM_WD) {ev->E = 0.5 * (ev->Mej / UNIT_MASS_IN_SOLAR) * pow(GALSF_RESOLVEDISM_AGB_SPEED_KMS / UNIT_VEL_IN_KMS, 2) * UNIT_ENERGY_IN_CGS;}
 }
@@ -86,7 +159,11 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
 {
     in->Msne = 0; in->SNe_v_ejecta = 0;
     if(!(fb_loop_iteration == 0 && P[i].SNe_ThisTimeStep > 0) && !(fb_loop_iteration == 1 && P[i].MassReturn_ThisTimeStep > 0)) {return;}
-    struct single_star_event ev; single_star_event_of(i, &ev);
+    struct single_star_event ev;
+#ifdef GALSF_RESOLVEDISM_WINDS
+    if(!(SingleStars.M_at_SN_trigger[single_star_slot(P[i].StarIdx)] > 0)) {single_star_wind_of(i, P[i].MassReturn_ThisTimeStep * P[i].Mass * UNIT_MASS_IN_SOLAR, &ev);} else
+#endif
+    single_star_event_of(i, &ev);
     if(ev.Mej <= 0) {return;}
     in->Msne = ev.Mej / UNIT_MASS_IN_SOLAR;
     in->SNe_v_ejecta = sqrt(2. * (ev.E / UNIT_ENERGY_IN_CGS) / in->Msne);
@@ -100,6 +177,12 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
 #endif
 }
 
+/* star i was past its death (at age t_end [yr]) when the run started from initial conditions; born at or after the start: age at the start exactly 0 */
+static inline int single_star_past_death_at_start(int i, double age, double t_end)
+{
+    return RestartFlag == 0 && (P[i].StellarAge < All.TimeBegin ? age - evaluate_time_since_t_initial_in_Gyr(All.TimeBegin) * 1.e9 : 0.) > t_end;
+}
+
 /* single-star branch of mechanical_fb_calculate_eventrates (called from a threaded loop): the death of star i, if due.
    Returns the rate that makes one event of this step [1/(Msun Myr)], for the columns of MechFeedbackEvents.txt */
 double single_star_eventrates(int i, double dt)
@@ -109,6 +192,13 @@ double single_star_eventrates(int i, double dt)
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
     const double t_pms = stellar_t_PMS(logM, logZ), t_life = stellar_lifetime(logM, logZ), age = single_star_age_yr(i);
     const int pending = (SingleStars.M_at_SN_trigger[s] > 0), bad = (!(t_life > 0) || !isfinite(t_pms + t_life));
+#ifdef GALSF_RESOLVEDISM_WINDS
+    if(!pending && !bad && SingleStars.M_drawn[s] >= GALSF_RESOLVEDISM_WIND_MIN_MASS && (age <= t_pms + t_life || !single_star_past_death_at_start(i, age, t_pms + t_life))) {
+        double la; const double dM = single_star_wind_owed(i, s, &la);
+        if(age <= t_pms + t_life ? dM > 1.e-10 : (dM > 1.e-6 && SingleStars.no_deposit_count[s] < 2)) {P[i].MassReturn_ThisTimeStep = DMIN(dM / (P[i].Mass * UNIT_MASS_IN_SOLAR), 1); return 0;}
+        SingleStars.no_deposit_count[s] = 0;
+    }
+#endif
     if(!pending && !bad && age <= t_pms + t_life) {return 0;}
     const int remnant_type = stellar_remnant_type(logM, logZ);
     const double M = P[i].Mass * UNIT_MASS_IN_SOLAR, x[6] = {0, M, 0, 0, 0, 0};
@@ -123,7 +213,7 @@ double single_star_eventrates(int i, double dt)
         } else if(bad) { /* not a death */
             if(!ssfb_stop) {printf("single star ID=%llu child=%llu generation=%d (M_drawn=%g Msun, Z_birth=%g): table lifetime %g yr, pre-main sequence %g yr\n", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (int)P[i].ID_generation, SingleStars.M_drawn[s], SingleStars.Z_birth[s], t_life, t_pms);}
             ssfb_stop = 1;
-        } else if(RestartFlag == 0 && (P[i].StellarAge < All.TimeBegin ? age - evaluate_time_since_t_initial_in_Gyr(All.TimeBegin) * 1.e9 : 0.) > t_pms + t_life) { /* born at or after the start: age at the start exactly 0 */
+        } else if(single_star_past_death_at_start(i, age, t_pms + t_life)) {
             /* past its death in the initial conditions: marked, no event (to keep such a star alive instead: no row, no state) */
             if(single_star_row(i, s, SINGLE_STAR_EVENT_PAST_DEATH_AT_START, remnant_type, M, x)) {SingleStars.event_bits[s] = SINGLE_STAR_EVENT_PAST_DEATH_AT_START;}
         } else if(remnant_type != REM_WD) { /* supernova: a source this step */
@@ -174,7 +264,7 @@ void single_star_feedback_prepare(const int *list, int n)
 {
     for(int a = 0; a < n; a++) {
         const int i = list[a];
-        if(P[i].StarIdx > 0 && (P[i].SNe_ThisTimeStep > 0 || P[i].MassReturn_ThisTimeStep > 0)) {SingleStars.M_at_SN_trigger[single_star_slot(P[i].StarIdx)] = P[i].Mass;}
+        if(P[i].StarIdx > 0 && SingleStars.M_at_SN_trigger[single_star_slot(P[i].StarIdx)] > 0) {SingleStars.M_at_SN_trigger[single_star_slot(P[i].StarIdx)] = P[i].Mass;}
     }
 }
 
@@ -182,6 +272,9 @@ void single_star_feedback_prepare(const int *list, int n)
    remnant; one that deposited nothing stays pending; then the step's rows */
 void single_star_feedback_finish(void)
 {
+#ifdef GALSF_RESOLVEDISM_WINDS
+    single_star_winds_finish();
+#endif
     if(!ssfb_step_has_events) {return;}
     ssfb_step_has_events = 0;
     for(int i : ActiveParticleList) {
