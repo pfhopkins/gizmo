@@ -3,7 +3,7 @@
 /* IMF draws for single stars: one initial mass from the mass-weighted Kroupa IMF (M dN/dM, slopes -0.3 below 0.5 Msun and
    -1.3 above, on [IMFSampleMinMass, IMFSampleMaxMass], checked at start-up in begrun.cc), by the exact inverse of its
    cumulative distribution (one uniform), on the keyed counter-based generator of gpu_rng.h. With the star-formation acceptance probability M_cell/M_star the formed
-   stars follow the number-weighted Kroupa IMF (LYRA, Gutcke et al. 2021). Host and device. */
+   stars follow the number-weighted Kroupa IMF. Host and device. */
 #ifndef GALSF_RESOLVEDISM_IMF_H
 #define GALSF_RESOLVEDISM_IMF_H
 #include <math.h>
