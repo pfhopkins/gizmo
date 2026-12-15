@@ -14,7 +14,7 @@
 #include "stellar_evolution_tables.h"
 #include "photoion_per_direction.h"
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
-#define PI_MAX_PASSES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the search limit, 50 of them give x7e4; each refinement takes the sphere of a pixel to 0.65 or less */
+#define PI_MAX_PASSES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the search limit, 50 of them give x7e4; each refinement searches a smaller sphere */
 #define PI_ALPHA_B 2.6e-13   /* case B at 1e4 K [cm^3/s] */
 #define PI_TOLERANCE 0.01    /* a pixel with less than this fraction of its budget unspent counts as converged */
 /* ionising photon rate of single star i [1/s] from the tables: stars of at least 8 Msun, from the end of the pre-main sequence and of
@@ -58,7 +58,7 @@ void PiHistSpec::cleanup_device_context(const neighbor_loop_args&, DeviceContext
 {
     if(ctx.per_active_local) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(const_cast<PiSourceIn *>(ctx.per_active_local)); ctx.per_active_local = nullptr;}
 }
-struct pi_src {int i; double Q, R; int open, passes; double front[PI_NPIX], mark[PI_NPIX], sphere[PI_NPIX]; int st[PI_NPIX]; PiLedgerOut led;}; /* per pixel: fronts and the radius of the sphere they were read from (0: none yet); st: 0 closed, 1 empty, 2 not used up */
+struct pi_src {int i; double Q, R; int open, passes, coarse; double front[PI_NPIX], mark[PI_NPIX], sphere[PI_NPIX]; int st[PI_NPIX]; PiLedgerOut led;}; /* per pixel: fronts and the radius of the sphere they were read from (0: none yet); st: 0 closed, 1 empty, 2 not used up */
 static double pi_reach(const pi_src& s) {double r = s.R; for(double m : s.mark) {r = DMAX(r, m);} return r;} /* gas s may claim: its sphere or, while a smaller one is refined, its farthest kept front */
 static PiSourceIn pi_source_in(const pi_src& s)
 {
@@ -77,7 +77,7 @@ static void pi_run(std::vector<int>& list, const std::vector<PiSourceIn>& in, Pi
 }
 /* per pixel, where the summed bills cross the budget (interpolated inside the crossing bin), and the marking front: the same, or the
    innermost cell of that bin if it lies beyond. A pixel keeps the front of the smallest sphere that closed it. Returns 1 if the source searches
-   again: in a larger sphere while a pixel is open, then in smaller ones until the farthest front lies beyond half of its sphere and every other closed one beyond a quarter; 0 if its fronts are final. */
+   again: in a larger sphere while a pixel is open, then in smaller ones until every closed front lies beyond a quarter of its sphere, and beyond half of it if it is the farthest mark of all 12 (not so if an open pixel reaches farther); 0 if its fronts are final. */
 static int pi_analyse(pi_src& s, const PiHistOut& h, int allow_iter, double max_r)
 {
     const long long S = (long long) PI_BIN_UNIT;
@@ -99,10 +99,10 @@ static int pi_analyse(pi_src& s, const PiHistOut& h, int allow_iter, double max_
             if(s.st[k] && (double)cum < cum_min) {cum_min = (double)cum;}
         }
         if(s.st[k] && !(max_r > 0 && s.sphere[k] >= 0.999 * max_r)) {n_open++;}
-        if(!s.st[k] && s.mark[k] < 0.25 * s.sphere[k]) {refine = DMAX(refine, holds(k));}
+        if(!s.st[k] && s.mark[k] < 0.25 * s.sphere[k] && holds(k) < s.R) {refine = DMAX(refine, holds(k));}
         if(s.mark[k] > s.mark[far]) {far = k;}
     }
-    if(!s.st[far] && s.mark[far] < 0.5 * s.sphere[far]) {refine = DMAX(refine, holds(far));}
+    if(!s.st[far] && s.mark[far] < 0.5 * s.sphere[far] && holds(far) < s.R) {refine = DMAX(refine, holds(far));}
     if(n_open > 0 && allow_iter) { /* grow from the worst pixel, [1.25, 2.5] */
         double grow = 2.0;
         if(cum_min > 0 && cum_min < MAX_REAL_NUMBER) {grow = DMIN(DMAX(pow((double)S / cum_min, 1.0/3.0), 1.25), 2.5);}
@@ -110,7 +110,7 @@ static int pi_analyse(pi_src& s, const PiHistOut& h, int allow_iter, double max_
         s.R = R; return 1;
     }
     if(refine > 0 && allow_iter) {s.R = refine; return 1;}
-    s.R = pi_reach(s); /* marking reaches every kept front */
+    s.coarse = (refine > 0); s.R = pi_reach(s); /* marking reaches every kept front */
     return 0;
 }
 /* unfinished source, as every rank sees it: full identity, position, reach */
@@ -219,8 +219,8 @@ void photoionization_per_direction(void)
         if(PRINT_STATUS_THIS_STEP) {fflush(FdHIIHeating);}
     }
     if(!PRINT_STATUS_THIS_STEP) {return;}
-    long long cnt[4] = {0, 0, 0, 0}, cnt_tot[4]; double ext[2] = {0, -MAX_REAL_NUMBER}, ext_tot[2]; /* pixels closed, empty, open at the search limit, out of passes */
-    for(const pi_src& s : S) {for(int k = 0; k < PI_NPIX; k++) {
+    long long cnt[4] = {0, 0, 0, 0}, cnt_tot[4]; double ext[2] = {0, -MAX_REAL_NUMBER}, ext_tot[2]; /* pixels closed, empty, open at the search limit, out of passes (open ones, and one per star stopped with coarse fronts) */
+    for(const pi_src& s : S) {cnt[3] += s.coarse; for(int k = 0; k < PI_NPIX; k++) {
         const int c = (s.st[k] < 2) ? s.st[k] : ((max_r > 0 && s.sphere[k] >= 0.999 * max_r) ? 2 : 3); cnt[c]++;
         if(c == 0) {ext[0] = DMAX(ext[0], s.front[k]); ext[1] = DMAX(ext[1], -s.front[k]);}}}
     MPI_Reduce(cnt, cnt_tot, 4, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD); MPI_Reduce(ext, ext_tot, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
