@@ -10,14 +10,14 @@ A periodic lattice of 16^3 (jeans 24^3, quiet cases 32^3) cold 20 Msun cells at 
 v_x = -A sin(2 pi x / L): every cell starts below the density threshold and the layers cross it one after another, so
 cells nearer x = 0 form stars that take gas from cells still below it. Snapshots half-way between the shortest steps give
 each cell's mass loss (a cool-down event), density and step; the births log gives the births. The cool-down is replayed per
-cell on its own steps; a merged cell carries the mass-weighted mean of the two cool-downs.
+cell on its own steps; a merged cell carries the longer of the two cool-downs.
 
   flow     nHcutoffSF out of reach. No star forms in a step the cool-down holds; cells form again after a cool-down; and
            some form in a step that a clock stopping below the density threshold would still hold (it runs at every density).
   cut      nHcutoffSF ~1.5 rho0, reached by the inner layers during their cool-downs. Cells above the cut form in steps
            where a cool-down is running (past its first step), and no star forms in a cool-down while clearly below the cut.
   merge    cut (threshold 1.05 rho0), cells merging after their first loss: a merged cell with one part in a cool-down holds
-           for the mass-weighted mean of the two.
+           for the longer cool-down.
   bins     cut, with Courant-limited steps (shortest in the compressing layers): donors on longer steps than their parents
            hold for their cool-down on their own steps.
   restart  flow stopped half-way and continued from its restart files (cool-downs kept) and from its last snapshot (reset).
@@ -119,9 +119,9 @@ def total_mass(snap):
         return sum(f[f"PartType{t}/Masses"][()].sum() for t in (0, 4) if f"PartType{t}" in f)
 
 
-def carried(cd_i, cd_j, m_i, m_j):
-    """remaining cool-down of the merged cell: it belongs to the gas, so the mass-weighted mean"""
-    return (m_i * cd_i + m_j * cd_j) / (m_i + m_j)
+def carried(cd_i, cd_j):
+    """remaining cool-down of the merged cell: the longer of the two"""
+    return np.maximum(cd_i, cd_j)
 
 
 def replay(params, snaps, rows, time_max, reset_after=None, switch=None):
@@ -170,11 +170,11 @@ def replay(params, snaps, rows, time_max, reset_after=None, switch=None):
     set_params(params)
     t_cool = lambda r: frac * np.sqrt(3 * np.pi / (32 * G_CODE * r))
     c = dict.fromkeys(["held_below_cut", "after_event", "frozen_only", "cut_in_cooldown", "merged_one_armed", "merged_held",
-                       "merged_after", "longer_rule_only", "long_donor_events", "long_held", "long_after", "followed", "undecided"], 0)
+                       "merged_after", "mean_would_free", "long_donor_events", "long_held", "long_after", "followed", "undecided"], 0)
     c["density_error"] = 0.0
     surely_held, maybe_held = set(), set()  # (step, ID) of the followed cells at their evaluations
-    # [lower, upper] bound of the remaining cool-down; frozen: a clock that stops below the density threshold; longer: merges keep the longer one
-    clock = {k: np.zeros((2, n_cells)) for k in ("code", "frozen", "longer")}
+    # [lower, upper] bound of the remaining cool-down; frozen: a clock that stops below the density threshold; mean: merges give the mass-weighted mean
+    clock = {k: np.zeros((2, n_cells)) for k in ("code", "frozen", "mean")}
     block, unsure, had_event = (np.zeros(n_cells, bool) for _ in range(3))
     merged, long_donor = np.zeros(n_cells, bool), np.zeros(n_cells, bool)  # since its last event: a one-armed merge; a donor event off its steps
     for n in range(1, n_steps):
@@ -206,8 +206,8 @@ def replay(params, snaps, rows, time_max, reset_after=None, switch=None):
             one_armed = (armed[0][0] and not armed[1][1]) or (armed[1][0] and not armed[0][1])
             unsure[j] |= unsure[i]
             for k in ("code", "frozen"):
-                clock[k][:, j] = carried(clock[k][:, i], clock[k][:, j], m0[i], m0[j])
-            clock["longer"][:, j] = np.maximum(clock["longer"][:, i], clock["longer"][:, j])
+                clock[k][:, j] = carried(clock[k][:, i], clock[k][:, j])
+            clock["mean"][:, j] = (m0[i] * clock["mean"][:, i] + m0[j] * clock["mean"][:, j]) / (m0[i] + m0[j])
             block[j] |= block[i]
             had_event[j] |= had_event[i]
             merged[j], long_donor[j] = merged[j] or one_armed, False
@@ -216,7 +216,7 @@ def replay(params, snaps, rows, time_max, reset_after=None, switch=None):
         # star formation of the cells whose step ends here
         rho_step = rho[n] * expected / m1 * np.exp(divv[n] * tau / 2)
         below_cut, below_thresh = rho_step * (1 + WIDTH) < rho_cut, rho_step * (1 + WIDTH) < rho_thresh
-        (low, high), low_frozen, low_longer = clock["code"].copy(), clock["frozen"][0].copy(), clock["longer"][0].copy()
+        (low, high), low_frozen, high_mean = clock["code"].copy(), clock["frozen"][0].copy(), clock["mean"][1].copy()
         run_ = active & ~block  # past the block step: the clock counts its own step off
         for k in clock:
             count = run_ & ~below_thresh if k == "frozen" else run_
@@ -237,7 +237,7 @@ def replay(params, snaps, rows, time_max, reset_after=None, switch=None):
         c["held_below_cut"] += int(hb.sum())
         c["cut_in_cooldown"] += int((par & run_ & (low > 1.5 * T)).sum())
         c["frozen_only"] += int((free & (low_frozen > 0)).sum())
-        c["longer_rule_only"] += int((free & below_cut & (low_longer > 0)).sum())
+        c["mean_would_free"] += int((active & ~unsure & (low > 0) & (high_mean == 0) & below_cut & (rho_step * (1 - WIDTH) > rho_thresh)).sum())
         c["after_event"] += int((sure & had_event).sum())
         c["merged_held"] += int((hb & merged).sum())
         c["merged_after"] += int((free & merged).sum())
@@ -369,8 +369,8 @@ def test_single_star_sf_cooldown_quiet(problem):
     print(f"RESULT {problem} quiet: births {len(rows)}, " + ", ".join(f"{k} {v}" for k, v in c.items()))
     check_replay(f"{problem} quiet", c)
     if problem == "merge":
-        assert c["longer_rule_only"] >= 10, (f"MERGE RULE: only {c['longer_rule_only']} births in steps that the longer of the two cool-downs "
-                                             f"would hold: the merged cell must get the mass-weighted mean")
+        assert c["mean_would_free"] >= 10, (f"only {c['mean_would_free']} steps above the density threshold held by the longer of the two cool-downs "
+                                            f"but not by their mass-weighted mean: the merge rule is not tested")
         assert c["merged_after"] >= 10, f"only {c['merged_after']} births in merged cells after the carried cool-down"
     else:
         assert c["long_after"] >= 5, f"only {c['long_after']} births in donors on a longer step after their cool-down"
