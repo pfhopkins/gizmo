@@ -120,7 +120,7 @@ void compute_stellar_feedback(void);
 void compute_hydro_densities_and_forces(void);
 void compute_grav_accelerations(void);
 
-void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef TURB_DIFFUSION
 void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particle_data *pp = P, struct gas_cell_data *cell = CellP);
@@ -311,7 +311,7 @@ static inline double rsol_correction_factor_for_velocity_terms(int k_freq, struc
  * compute_all_force_softening(). The _P form is the single source of truth and is
  * callable from device code; the host entry point in gravity/forcetree.cc forwards
  * to it so the ~40 existing call sites are unchanged. */
-GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, struct particle_data *pp) {return pp[p].ForceSoftening;}
+GIZMO_GPU_FUNCTION inline double ForceSoftening_KernelRadius_P(int p, const struct particle_data *pp) {return pp[p].ForceSoftening;}
 double ForceSoftening_KernelRadius(int p);
 double compute_force_softening_kernel_radius(int p); /* internal: source-of-truth softening computation */
 void   compute_all_force_softening(int mode);        /* mode=0 active-only; mode=1 all NumPart (init/restart) */
@@ -798,6 +798,11 @@ void test_id_uniqueness(void);
 int compare_densities_for_sort(const void *a, const void *b);
 int io_compare_P_ID(const void *a, const void *b);
 int io_compare_P_GrNr_SubNr(const void *a, const void *b);
+void host_walk_shadow_invalidate(void);
+void host_walk_shadow_ensure_built(void);
+void host_walk_shadow_update_particle(int i);
+void host_walk_shadow_update_indices(const int *idx, int n);
+void host_walk_shadow_release(void);
 void drift_particle(int i, integertime time1);
 /* Drift a list of particles to time1, or the contiguous range [0, n_idx) when idx is
    null. Compacts to those not already there and runs them on the device when there
@@ -840,6 +845,8 @@ extern "C" void gradients_dev_pool_release_all(void);
 extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
 int ghost_mpi_buffers_trim_if_idle(void);
+extern "C" int ghost_device_staging_trim_if_idle(void);
+extern "C" int gx_device_receiver_trim_if_idle(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
 /* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
@@ -853,6 +860,7 @@ static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
 #endif
 }
 void nlr_mode_a_staging_release(void);
+void nlr_mode_b_neighbor_cache_release(void);
 void nlr_mode_a_hbm_mirror_release(void);
 void hydro_force_device_ctx_pool_release(void);
 int  hydro_force_preloop_gpu(void);
@@ -1613,7 +1621,7 @@ void nuclear_parent_routine(void);
 void InitNuclearNetwork(void);
 #endif
 void density(void);
-void do_box_wrapping(void);
+void do_box_wrapping(bool refresh_unchanged_shadow = true);
 void energy_statistics(void);
 void ensure_neighbours(void);
 
@@ -1695,7 +1703,7 @@ long long peek_total_particles_in_input(const char *fname);   /* particle count 
 void gizmo_register_hdf5_deflate_filter(void);  /* file_io/hdf5_deflate_filter.cc */
 int read_outputlist(char *fname);
 void read_parameter_file(char *fname);
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0);
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk = 0, bool gas_appended_at_tail = false);
 void swap_treewalk_pointers(int i, int j);
 void remove_particle_from_tree(int i);
 void reorder_gas(void);

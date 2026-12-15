@@ -224,6 +224,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                     P[j].Vel[k] += dv; CellP[j].VelPred[k] += dv; P[j].dp[k] += f0*dp[k]*All.cf_atime; /* update velocities, and the momentum the tree nodes carry, in code units */
                 }
             }
+            host_walk_shadow_update_particle(j);
 #if defined(COSMIC_RAY_FLUID)
             /* Apply CR deltas accumulated by the batched GPU kernel. On CPU-only
              * builds, the existing inject_cosmic_rays in the pair loop writes
