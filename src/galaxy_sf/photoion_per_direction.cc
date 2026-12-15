@@ -2,6 +2,7 @@
  * Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 /* galaxy_sf/photoion_per_direction.cc -- host side of the per-direction Stromgren fronts (Spec in photoion_per_direction.h) */
 #include <mpi.h>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 #include "../declarations/gpu_all_mirror.h"  /* before allvars.h */
@@ -13,7 +14,7 @@
 #include "stellar_evolution_tables.h"
 #include "photoion_per_direction.h"
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
-#define PI_MAX_PASSES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the search limit, 50 of them give x7e4; at most two refinements */
+#define PI_MAX_PASSES 300 /* of one star, guard only: each growth is at least x1.25 and ends at the search limit, 50 of them give x7e4; each refinement takes the sphere of a pixel to 0.65 or less */
 #define PI_ALPHA_B 2.6e-13   /* case B at 1e4 K [cm^3/s] */
 #define PI_TOLERANCE 0.01    /* a pixel with less than this fraction of its budget unspent counts as converged */
 /* ionising photon rate of single star i [1/s] from the tables: stars of at least 8 Msun, from the end of the pre-main sequence and of
@@ -57,7 +58,8 @@ void PiHistSpec::cleanup_device_context(const neighbor_loop_args&, DeviceContext
 {
     if(ctx.per_active_local) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(const_cast<PiSourceIn *>(ctx.per_active_local)); ctx.per_active_local = nullptr;}
 }
-struct pi_src {int i; double Q, R; int refine, open, passes; double front[PI_NPIX], mark[PI_NPIX]; int st[PI_NPIX]; PiLedgerOut led;}; /* st: 0 closed, 1 empty, 2 not used up */
+struct pi_src {int i; double Q, R; int open, passes; double front[PI_NPIX], mark[PI_NPIX], sphere[PI_NPIX]; int st[PI_NPIX]; PiLedgerOut led;}; /* per pixel: fronts and the radius of the sphere they were read from (0: none yet); st: 0 closed, 1 empty, 2 not used up */
+static double pi_reach(const pi_src& s) {double r = s.R; for(double m : s.mark) {r = DMAX(r, m);} return r;} /* gas s may claim: its sphere or, while a smaller one is refined, its farthest kept front */
 static PiSourceIn pi_source_in(const pi_src& s)
 {
     PiSourceIn x; x.R = s.R; x.S_pix = s.Q / PI_NPIX;
@@ -74,38 +76,41 @@ static void pi_run(std::vector<int>& list, const std::vector<PiSourceIn>& in, Pi
     run_neighbor_loop<Spec>(args);
 }
 /* per pixel, where the summed bills cross the budget (interpolated inside the crossing bin), and the marking front: the same, or the
-   innermost cell of that bin if it lies beyond. Returns 1 if the source searches
-   again (sphere grown or refined), 0 if its fronts are final. */
+   innermost cell of that bin if it lies beyond. A pixel keeps the front of the smallest sphere that closed it. Returns 1 if the source searches
+   again: in a larger sphere while a pixel is open, then in smaller ones until every closed front lies beyond half of its sphere; 0 if its fronts are final. */
 static int pi_analyse(pi_src& s, const PiHistOut& h, int allow_iter, double max_r)
 {
     const long long S = (long long) PI_BIN_UNIT;
-    double R = s.R, dr = R / PI_NBIN, front_max = 0, cum_min = MAX_REAL_NUMBER;
-    int n_uncrossed = 0;
+    double R = s.R, dr = R / PI_NBIN, refine = 0, cum_min = MAX_REAL_NUMBER;
+    int n_open = 0;
     for(int k = 0; k < PI_NPIX; k++) {
-        long long cum = 0; double f = -1, rm = 0; s.st[k] = 0;
+        long long cum = 0; double f = -1, rm = 0; const int closed = (s.sphere[k] > 0 && s.st[k] == 0);
         for(int b = 0; b < PI_NBIN; b++) {
             long long c = h.cost[k * PI_NBIN + b];
             if(c <= 0) {continue;}
             if(cum + c >= S) {f = ((double)b + (double)(S - cum) / (double)c) * dr; rm = h.rmin[k * PI_NBIN + b] * (1. + 1.e-9); break;}
             cum += c;
         }
-        if(f < 0) { /* budget not used up inside the sphere */
-            if(cum <= 0) {f = 0; s.st[k] = 1; n_uncrossed++; cum_min = 0;}
-            else if((double)(S - cum) <= PI_TOLERANCE * (double)S) {f = R;}
-            else {f = R; s.st[k] = 2; n_uncrossed++; if((double)cum < cum_min) {cum_min = (double)cum;}}
+        if(f >= 0) {if(!closed || R < s.sphere[k]) {s.front[k] = f; s.mark[k] = DMAX(f, rm); s.sphere[k] = R; s.st[k] = 0;}}
+        else if(!closed && R > s.sphere[k]) { /* budget not used up inside the sphere */
+            s.sphere[k] = R; s.front[k] = s.mark[k] = (cum > 0) ? R : 0;
+            s.st[k] = (cum <= 0) ? 1 : (((double)(S - cum) <= PI_TOLERANCE * (double)S) ? 0 : 2);
+            if(s.st[k] && (double)cum < cum_min) {cum_min = (double)cum;}
         }
-        s.front[k] = f; s.mark[k] = DMAX(f, rm); if(s.mark[k] > front_max) {front_max = s.mark[k];} /* the refined sphere must hold the marked cells */
+        if(s.st[k] && !(max_r > 0 && s.sphere[k] >= 0.999 * max_r)) {n_open++;}
+        if(!s.st[k] && s.mark[k] < 0.5 * s.sphere[k]) {refine = DMAX(refine, DMAX(1.3 * s.mark[k], s.front[k] + s.sphere[k] / PI_NBIN));} /* holds the marked cell and the whole crossing bin: the pixel closes again */
     }
-    if(n_uncrossed > 0 && allow_iter && !(max_r > 0 && R >= 0.999 * max_r)) { /* grow from the worst pixel, [1.25, 2.5] */
+    if(n_open > 0 && allow_iter) { /* grow from the worst pixel, [1.25, 2.5] */
         double grow = 2.0;
         if(cum_min > 0 && cum_min < MAX_REAL_NUMBER) {grow = DMIN(DMAX(pow((double)S / cum_min, 1.0/3.0), 1.25), 2.5);}
         R *= grow; if(max_r > 0 && R > max_r) {R = max_r;}
         s.R = R; return 1;
     }
-    if(n_uncrossed == 0 && allow_iter && s.refine < 2 && front_max > 0 && front_max < 0.5 * R) {s.R = 1.3 * front_max; s.refine++; return 1;}
+    if(refine > 0 && allow_iter) {s.R = refine; return 1;}
+    s.R = pi_reach(s); /* marking reaches every kept front */
     return 0;
 }
-/* unfinished source, as every rank sees it: full identity, position, search radius */
+/* unfinished source, as every rank sees it: full identity, position, reach */
 struct pi_sphere {unsigned long long id[3]; double Pos[3], R;};
 static bool pi_before(const std::vector<pi_sphere>& u, int a, int b) /* total order: identity, then place in the list (repeated identities) */
 {
@@ -118,7 +123,7 @@ static int pi_gather_unfinished(const std::vector<pi_src>& S, std::vector<pi_sph
     std::vector<pi_sphere> mine;
     for(const pi_src& s : S) {
         if(!s.open) {continue;}
-        pi_sphere m; m.R = s.R; m.id[0] = P[s.i].ID; m.id[1] = P[s.i].ID_child_number; m.id[2] = P[s.i].ID_generation;
+        pi_sphere m; m.R = pi_reach(s); m.id[0] = P[s.i].ID; m.id[1] = P[s.i].ID_child_number; m.id[2] = P[s.i].ID_generation;
         for(int k = 0; k < 3; k++) {m.Pos[k] = P[s.i].Pos[k];}
         mine.push_back(m);
     }
@@ -130,7 +135,7 @@ static int pi_gather_unfinished(const std::vector<pi_src>& S, std::vector<pi_sph
     return (int)(off[ThisTask] / sizeof(pi_sphere));
 }
 /* every ionising star solves at every step, active or not: the marks hold until the next solve. While two unfinished stars have overlapping
-   search spheres, the later one in the order of their identity waits; cells already marked cost it nothing. Collectives: the source
+   search spheres (or kept fronts beyond them), the later one in the order of their identity waits; cells already marked cost it nothing. Collectives: the source
    count; with sources, per pass the list of unfinished ones, two runner calls and one reduction; the log row; two for the report. */
 void photoionization_per_direction(void)
 {
@@ -171,7 +176,7 @@ void photoionization_per_direction(void)
         gizmo_mark_kernel_radius_dirty_indices(behind.data(), (int) behind.size());
     }
     int passes = 0;
-    for(int any_open = 1; any_open; passes++) { /* ends: the first unfinished star never waits, and its sphere grows to the search limit at most */
+    for(int any_open = 1; any_open; passes++) { /* ends: the first unfinished star never waits, its sphere grows to the search limit at most and shrinks to its nearest cells at most */
         std::vector<pi_sphere> all; int me = pi_gather_unfinished(S, all);
         std::vector<int> list, which; std::vector<PiSourceIn> in;
         for(size_t a = 0; a < S.size(); a++) {
@@ -184,7 +189,7 @@ void photoionization_per_direction(void)
                 wait = (d.norm_sq() < (all[m].R + all[me].R) * (all[m].R + all[me].R));
             }
             me++;
-            if(wait) {continue;}
+            if(wait) {for(double *x : {S[a].front, S[a].mark, S[a].sphere}) {std::fill(x, x + PI_NPIX, 0.);} S[a].passes = 0; continue;} /* the other source may claim cells inside the kept fronts: they are found again */
             list.push_back(S[a].i); in.push_back(pi_source_in(S[a])); which.push_back((int)a);
         }
         std::vector<PiHistOut> H(in.size() + 1); std::vector<PiLedgerOut> L(in.size() + 1);
@@ -213,7 +218,7 @@ void photoionization_per_direction(void)
     if(!PRINT_STATUS_THIS_STEP) {return;}
     long long cnt[4] = {0, 0, 0, 0}, cnt_tot[4]; double ext[2] = {0, -MAX_REAL_NUMBER}, ext_tot[2]; /* pixels closed, empty, open at the search limit, out of passes */
     for(const pi_src& s : S) {for(int k = 0; k < PI_NPIX; k++) {
-        const int c = (s.st[k] < 2) ? s.st[k] : ((max_r > 0 && s.R >= 0.999 * max_r) ? 2 : 3); cnt[c]++;
+        const int c = (s.st[k] < 2) ? s.st[k] : ((max_r > 0 && s.sphere[k] >= 0.999 * max_r) ? 2 : 3); cnt[c]++;
         if(c == 0) {ext[0] = DMAX(ext[0], s.front[k]); ext[1] = DMAX(ext[1], -s.front[k]);}}}
     MPI_Reduce(cnt, cnt_tot, 4, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD); MPI_Reduce(ext, ext_tot, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     PRINT_STATUS(" ..per-direction photoionisation: %lld single stars, %d passes; pixels closed %lld, empty %lld, open at the search limit %lld, out of passes %lld; closed fronts %g to %g kpc", n_tot, passes, cnt_tot[0], cnt_tot[1], cnt_tot[2], cnt_tot[3], (cnt_tot[0] > 0 ? -ext_tot[1] : 0.) * All.cf_atime * UNIT_LENGTH_IN_KPC, ext_tot[0] * All.cf_atime * UNIT_LENGTH_IN_KPC);

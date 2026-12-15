@@ -12,9 +12,12 @@ DomainBuild_ActiveFraction 0.5 keeps the short steps (a fifth of the box active)
 - HIIheating.txt: a row for every step, three stars, recombinations / photon rate of each star, the marked cells of the snapshot.
 Second run, same binary: a 20 Msun star at 2500 km/s enters a cube of 2 pc with n_H ~ 3e4 (20^3 more cells of 1 Msun) while inactive, so its search
 starts from the thin gas, about 20 pc wide. One cell there uses up a direction: the nearest cell of each of the 12 directions is marked, nothing
-else, in two search passes (one to find the cells, one in the sphere around them).
+else, in at most four search passes (the sphere shrinks from the crossing bin onto the nearest cells).
 Third run, same binary: a 20 Msun star in a ball of 0.2 pc that uses about three quarters of the photons of every direction, in an empty hole of 22 pc.
 The search starts at 0.2 pc and grows by 1.25 per pass: it has to go on, for more than 20 passes, until the gas outside the hole has taken the rest.
+Fourth and fifth run, same binary: one and two 20 Msun stars (0.4 pc apart) on the face of a cold slab of n_H 1000 in the thin gas. The fronts lie at about
+0.3 pc in the slab and at about 20 pc above it, where one radial bin of the sphere is wider than the fronts in the slab. Every direction has to use its photons,
+not less and not more, and the marked cells are those of the cell-by-cell solve.
 Tables: STELLA_TABLES_FILE, or the install of scripts/get_stella_tables.sh, which the test runs when none is found."""
 import os
 import re
@@ -41,6 +44,8 @@ CLUMP = ((0.05, 0.05, 0.05), 0.002)              # centre and width of the dense
 RUNAWAY = [dict(id=1001, M=20.0, pos=(0.020, 0.050, 0.050), vel=(2500.0, 0, 0))]
 CLUMP_RUN = dict(clump=CLUMP, TimeMax=1.6e-5, TimeBetSnapshot=1.25e-5)
 LEAK = ((0.05, 0.05, 0.05), 0.0002, 0.022, 2.2)  # centre, radius of the ball and of the hole, mass of the ball [Msun]
+
+SLAB = ((0.05, 0.05, 0.05), 0.0018, 0.0009, 0.005, 34)  # centre of the face, width, depth, mass of a cell [Msun], cells per width
 
 
 class Table:
@@ -80,7 +85,7 @@ def tables_file():
     return prefix / "stellar_tables_unified.hdf5"
 
 
-def run_box(name, stars, clump=None, ball=None, build=True, **params):
+def run_box(name, stars, clump=None, ball=None, slab=None, build=True, **params):
     """builds (or not) and runs test/name with these stars (age at t = 0 in yr: a0, default 1 Myr); a stopped run is returned, not raised"""
     tab_file = tables_file().resolve()
     tab, d = Table(tab_file), TEST_DIR.parent / name
@@ -89,7 +94,7 @@ def run_box(name, stars, clump=None, ball=None, build=True, **params):
         s["tform"] = -s["a0"] * YR / UT
     sys.path.insert(0, str(TEST_DIR))
     from make_stella_ionized_cells_ics import make_stella_ionized_cells_ics
-    make_stella_ionized_cells_ics(str(d / f"{name}_ics.hdf5"), stars, clump=clump, ball=ball)
+    make_stella_ionized_cells_ics(str(d / f"{name}_ics.hdf5"), stars, clump=clump, ball=ball, slab=slab)
     cwd, err = os.getcwd(), None
     try:
         params["StellarTablesFile"] = str(tab_file)
@@ -193,7 +198,7 @@ def check_clump(r):
     on = np.flatnonzero(s["Photoionized"] > 0.5)
     print(f"RESULT clump: {len(on)} cells marked, {len(np.setxor1d(on, first))} not as expected, {row[9]:.0f} passes; a cell uses {bill.min() * 12 / Q:.0f} times the photons of a direction")
     assert np.array_equal(on, np.sort(first)), f"CLUMP: {len(on)} cells marked, {len(np.setdiff1d(first, on))} of the 12 nearest are not"
-    assert row[9] == 2, f"CLUMP: {row[9]:.0f} search passes, expected 2"
+    assert row[9] <= 4, f"CLUMP: {row[9]:.0f} search passes, expected at most 4"
 
 
 def check_leak(r):
@@ -205,6 +210,26 @@ def check_leak(r):
     print(f"RESULT leak: the ball uses {spent:.2f} of the photons, recombinations / photon rate {row[7]:.4f}, {row[9]:.0f} passes")
     assert 0.55 < spent < 0.9, f"SET-UP: the ball uses {spent:.2f} of the photons"
     assert 0.97 < row[7] < 1.03 and row[9] > 20, f"LEAK: recombinations / photon rate {row[7]:.4f} after {row[9]:.0f} passes"
+
+
+def check_dense_side(r):
+    assert r["err"] is None, f"RUN STOPPED: {r['err'][-3000:]}"
+    s = r["snaps"][-1]
+    row, stars = last_solve(r)
+    sol, on = independent_solve(s, stars), s["Photoionized"] > 0.5
+    bill = ALPHA_B * X_H**2 / M_P**2 * s["Density"] * s["Masses"] * UM**2 / UL**3
+    d = offsets(s, stars[0][0]); pix = direction(d)
+    used, cells = np.bincount(pix[on], bill[on], 12) * 12 / stars[0][1], np.bincount(pix[on], minlength=12)   # of one star per direction
+    fronts = [np.array([f[pix_ == k][0] for k in range(12)]) for _, _, f, pix_ in ((*x, direction(offsets(s, p))) for x, (p, _) in zip(sol, stars))]
+    diff = (on != np.any([x[0] for x in sol], axis=0)).sum()
+    print(f"RESULT dense side, {len(stars)} star(s): fronts of the solve in Python {fronts[0].min() * 1e3:.2f} to {fronts[0].max() * 1e3:.1f} pc, at least {cells.min()} cells per direction, "
+          f"recombinations / photon rate of a star {row[7]:.4f} to {row[8]:.4f}" + (f", of a direction {used.min():.4f} to {used.max():.4f}" if len(stars) == 1 else "") +
+          f"; {diff} of {on.sum()} cells differ; {row[9]:.0f} passes")
+    assert fronts[0].min() < 0.001 and fronts[0].max() > 0.015, "SET-UP: no dense and open side"
+    assert 0.97 < row[7] and row[8] < 1.03, f"DENSE SIDE: recombinations / photon rate of a star {row[7]:.4f} to {row[8]:.4f}"
+    if len(stars) == 1:
+        assert 0.95 < used.min() and used.max() < 1.05, f"DENSE SIDE: a direction uses {used.min():.4f} to {used.max():.4f} of its photons"
+    assert diff < 0.02 * on.sum(), f"DENSE SIDE: {diff} of {on.sum()} cells differ from the solve in Python"
 
 
 @pytest.fixture(scope="module")
@@ -269,3 +294,11 @@ def test_leak(run):
     finished(run)   # its binary is used again
     star = dict(id=1001, M=20.0, pos=LEAK[0], vel=(0, 0, 0))
     check_leak(run_box(TEST_NAME, [star], ball=LEAK, build=False, OutputDir="output_leak", TimeMax=1.6e-5))
+
+
+@pytest.mark.parametrize("nstar", (1, 2))
+def test_dense_side(run, nstar):
+    finished(run)   # its binary is used again
+    c = np.array(SLAB[0])
+    stars = [dict(id=1001 + k, M=20.0, pos=tuple(c + np.array(x)), vel=(0, 0, 0)) for k, x in enumerate([(1e-5, 2e-5, -1e-5)] if nstar == 1 else [(-2.0e-4, 1e-5, -1e-5), (2.0e-4, 2e-5, -1e-5)])]
+    check_dense_side(run_box(TEST_NAME, stars, slab=SLAB, build=False, OutputDir=f"output_dense_side_{nstar}", TimeMax=1.6e-5))
