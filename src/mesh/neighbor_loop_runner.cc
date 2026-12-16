@@ -5622,7 +5622,7 @@ struct ModeDCallLease {
     int                stopped = 0;   /* every rank agreed on a stop in an exchange of this call: no exchange follows */
     ModeDWorkspacePlan plan{};
     GizmoLetMpiWindows windows{};
-    int window_quota = 0;
+    int window_records = 0;
     bool window_declined = false;
     int exchange_stop_code = 0;   /* single-subgroup device density hands this to its iteration vote */
     bool iteration_only = false;
@@ -5652,14 +5652,14 @@ struct ModeDCallLease {
     /* Device, per active of the call, when the call iterates on the device (plan.iteration_actives): each active's
      * particle, search radius, iteration scratch and latest result, by its slot in the call; the slots still iterating,
      * twice (this iteration's list and the next one's), each subgroup's entries from its first call slot; a keep flag
-     * per listed slot; the stop code and each subgroup's next length. */
+     * per listed slot; each subgroup's stop code and next length. */
     int       *iter_slot_index      = nullptr;
     double    *iter_slot_radius     = nullptr;
     void      *iter_slot_scratch    = nullptr;
     void      *iter_slot_accum      = nullptr;
     int       *iter_live[2]         = {nullptr, nullptr};
     int       *iter_keep            = nullptr;
-    int       *iter_count           = nullptr;   /* [1 + subgroups]: the iteration's stop code, then each subgroup's next length */
+    int       *iter_count           = nullptr;   /* [2 * subgroups]: each subgroup's stop code and next length */
     int        iter_on = 0, iter_which = 0;      /* host: whether the device holds the state, which list is current */
     std::vector<int> iter_counts_host;           /* host: iter_count read back (reserved at admission) */
     std::vector<unsigned char> iter_keep_flag;   /* host: reusable host after_iter keep flags */
@@ -5716,7 +5716,7 @@ struct ModeDCallLease {
         rows[k++] = {(void **) &iter_live[0],          bytes(ni, (long long) sizeof(int)),        "ngl_moded_iter_live"};
         rows[k++] = {(void **) &iter_live[1],          bytes(ni, (long long) sizeof(int)),        "ngl_moded_iter_live"};
         rows[k++] = {(void **) &iter_keep,             bytes(ni, (long long) sizeof(int)),        "ngl_moded_iter_keep"};
-        rows[k++] = {(void **) &iter_count,            bytes(ni > 0 ? 1 + plan.iteration_subgroups : 0, (long long) sizeof(int)), "ngl_moded_iter_count"};
+        rows[k++] = {(void **) &iter_count,            bytes(ni > 0 ? 2LL * plan.iteration_subgroups : 0, (long long) sizeof(int)), "ngl_moded_iter_count"};
         for(int m = 0; m < 2; m++) {
             rows[k++] = {&group_queries[m],            bytes(s, (long long) query_bytes),         "ngl_moded_group_queries"};
             rows[k++] = {&group_replies[m],            bytes(s, (long long) reply_bytes),         "ngl_moded_group_replies"};
@@ -5876,7 +5876,7 @@ static int mode_d_arena_grow(ModeDCallLease *lease, long long c, size_t query_by
         (void) mode_d_arena_layout(c, query_bytes, reply_bytes, offset);
     }
     else {
-        if(lease->window_quota && !gizmo_device_has_room((size_t) bytes, MODE_D_DEVICE_FREE_FRACTION)) {return 1;}
+        if(lease->window_records && !gizmo_device_has_room((size_t) bytes, MODE_D_DEVICE_FREE_FRACTION)) {return 1;}
         base = (char *) gizmo_gpu_alloc_device((size_t) bytes, "ngl_moded_round_arena");
     }
     if(!base) {return 1;}
@@ -5978,15 +5978,12 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
         mode_d_host_cache_take(lease);
         lease->peer_offsets.resize((size_t) NTask + 1);
         for(int m = 0; m < 2; m++) {lease->batch_segments[m].reserve((size_t) lease->plan.segment_records);}
-        if(lease->plan.iteration_actives > 0) {
-            lease->iter_counts_host.resize((size_t) (1 + lease->plan.iteration_subgroups));
-        }
         if(num_active > 0) {
             lease->iter_keep_flag.reserve((size_t) num_active);
             lease->iter_bad_status.reserve((size_t) num_active);
         }
         const size_t host_metadata_bytes = sizeof(ModeDCallLease::HostRoundMetadata)
-                                         + (size_t) (NTask + MODE_D_ROUND_HOST_INTS) * sizeof(int);
+                                         + (size_t)std::max<long long>(NTask + MODE_D_ROUND_HOST_INTS, 2 * lease->plan.iteration_subgroups) * sizeof(int);
         if(!g_mode_d_round_metadata_in_use) {
             if(g_mode_d_round_metadata_bytes < host_metadata_bytes) {
                 mode_d_round_metadata_trim_if_idle();
@@ -6051,7 +6048,6 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
      * windows and scratch in the existing lease collective before evaluating. */
     const bool vote_windows = NTask > 1 && gizmo_mpi_gpu_direct_enabled();
     const int window_records = GIZMO_LET_WINDOW_BYTES / std::max(query_bytes, reply_bytes);
-    const int window_quota = window_records / std::max(1, NTask - 1);
     int ok = (mode_d_workspace_plan(num_active, query_bytes, reply_bytes, &lease->plan, &why) == 0);
     if(ok && !host_ok) {why = "its host per-slot state could not be allocated"; ok = 0;}
     lease->plan.iteration_actives = iterates_on_device ? num_active : 0;
@@ -6070,7 +6066,7 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {row_bytes[k] = rows[k].bytes;}
         const long long arena_bytes = (lease->plan.arena_min_envelopes > 0) ? mode_d_arena_layout(lease->plan.arena_min_envelopes, query_bytes, reply_bytes, offset) : 0;
         const long long fresh = mode_d_pool_shortfall(row_bytes, arena_bytes);
-        const bool room = fresh >= 0 && gizmo_device_has_room((size_t) fresh, MODE_D_DEVICE_FREE_FRACTION);
+        const bool room = fresh >= 0 && (!fresh || gizmo_device_has_room((size_t) fresh, MODE_D_DEVICE_FREE_FRACTION));
         if(!room) {why = "the device has no room for its workspace"; ok = 0;}
     }
     if(ok && mode_d_lease_allocate(lease, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes) != 0) {why = "its workspace could not be allocated"; ok = 0;}
@@ -6092,7 +6088,7 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
     }
     prep_split.finish();
     int window_ok = 0;
-    if(vote_windows && ok && window_quota > 0 && !gizmo_gpu_default_space_is_host()) {
+    if(vote_windows && ok && window_records > 0 && !gizmo_gpu_default_space_is_host()) {
         NlrSplitPhase device_lease_split(g_nlr_split.admit_lease_s, ThisTask == 0);
         try {
             window_ok = gizmo_gpu_let_mpi_windows(&lease->windows)
@@ -6139,7 +6135,7 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
     }
     if(all[0]) {
         if(vote_windows) {
-            lease->window_quota = all[5] ? window_quota : 0;
+            lease->window_records = all[5] ? window_records : 0;
             lease->window_declined = !all[5];
         }
         return ModeDAdmission::Admitted;
@@ -7399,17 +7395,6 @@ static GxLeafMirrorView nlr_mode_d_leaf_mirror(bool on_device, const GxDeviceTre
     return on_device ? gx_leaf_mirror_current(tree.local_particle_slots) : GxLeafMirrorView{};
 }
 
-/* Run a fused walk's work items: on the device whatever their number when `device_only` (an admitted
- * multi-rank Mode D call, whose queries and replies live in device memory), else where the batch size puts
- * them (nlr_walk_for_sources). */
-template <class F>
-static inline void nlr_mode_d_launch(bool device_only, const char *tag, int n, F &&body)
-{
-    if(n <= 0) {return;}
-    if(device_only) {gizmo_gpu_kernel_launch(tag, n, std::forward<F>(body)); return;}
-    nlr_walk_for_sources(tag, n, std::forward<F>(body));
-}
-
 template <typename Spec, typename = void>
 struct nlr_spec_has_load_neighbor_from_mirror : std::false_type {};
 template <typename Spec>
@@ -7762,7 +7747,7 @@ static void nlr_mode_d_top_tree_depth_first(const GxDeviceTreeView &tree, Visit 
  * host access.  Null when it cannot be had (the batch walks flat). */
 void nlr_mode_d_packet_tree_rebuilt(void) {g_mode_d_packets.top_rank_current = 0;}
 
-static const int *nlr_mode_d_packet_top_rank(const GxDeviceTreeView &tree, int *span_out)
+static const int *nlr_mode_d_packet_top_rank(const GxDeviceTreeView &tree, int *span_out, bool check_hbm = false)
 {
     NlrModeDPacketWorkspace &w = g_mode_d_packets;
     if(w.top_rank_current) {*span_out = w.top_rank_span; return w.top_rank;}
@@ -7771,7 +7756,9 @@ static const int *nlr_mode_d_packet_top_rank(const GxDeviceTreeView &tree, int *
     if(span <= 0) {return nullptr;}
     if(w.top_rank_capacity < span) {
         if(w.top_rank_refused && span >= w.top_rank_refused) {return nullptr;}
-        int *grown = (int *) nlr_shared_alloc_bytes((size_t) span * sizeof(int), "ngl_packet_top_rank");
+        const size_t bytes = (size_t)span * sizeof(int);
+        if(check_hbm && !gizmo_gpu_let_hbm_fits(bytes)) {return nullptr;}
+        int *grown = (int *) nlr_shared_alloc_bytes(bytes, "ngl_packet_top_rank");
         if(!grown) {w.top_rank_refused = span; nlr_mode_d_packet_refused("top-level order", (size_t) span * sizeof(int)); return nullptr;}
         if(w.top_rank) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.top_rank);}
         w.top_rank = grown; w.top_rank_capacity = span;
@@ -7795,17 +7782,13 @@ static bool mode_d_reserve_window_packets(const GxDeviceTreeView &tree, long lon
     const int members = (int) std::min(max_batch, (long long) packet_limit);
     if(members <= 0) {return true;}
     const NlrModeDPacketWorkspace &w = g_mode_d_packets;
+    if(w.failed_by_reason && w.member_capacity >= members && w.top_rank_current) {return true;}
     size_t fresh = 0;
     if(!w.failed_by_reason) {fresh += MODE_D_PACKET_FAIL_REASONS * sizeof(int);}
     if(w.member_capacity < members) {fresh += ((size_t) members + members / 8 + 1) * sizeof(int);}
-    if(!w.top_rank_current) {
-        int span = 0;
-        nlr_mode_d_top_tree_depth_first(tree, [&](int kn) {span = std::max(span, kn + 1);});
-        if(w.top_rank_capacity < span) {fresh += (size_t) span * sizeof(int);}
-    }
     if(fresh && !gizmo_gpu_let_hbm_fits(fresh)) {return false;}
     int span = 0;
-    return nlr_mode_d_packet_workspace_reserve(members) && nlr_mode_d_packet_top_rank(tree, &span);
+    return nlr_mode_d_packet_workspace_reserve(members) && nlr_mode_d_packet_top_rank(tree, &span, true);
 }
 
 /* Where a packet's team keeps its state, in level-0 scratch: each member's query (position and reach) and
@@ -8406,7 +8389,7 @@ static void nlr_record_and_drift(const struct particle_data *P,
             return;
         }
     }
-    nlr_mode_d_launch(device_only, label, n, KOKKOS_LAMBDA(int kk) {
+    auto record = KOKKOS_LAMBDA(int kk) {
         if(replay && !replay[kk]) {return;}   /* only the members of packets that gave up */
         double qx = 0, qy = 0, qz = 0, reach = 0;
         const int *start_nodes = nullptr;
@@ -8423,7 +8406,12 @@ static void nlr_record_and_drift(const struct particle_data *P,
              * skip the evaluating walk makes at the same data. */
             gx_device_tree_walk(qx, qy, qz, reach, start_nodes, n_start, tree, leaf, anomaly, supply_mask);
         }
-    });
+    };
+    if(device_only) {
+        gizmo_gpu_kernel_launch_async(Kokkos::DefaultExecutionSpace{}, label, n, record, __FILE__, __LINE__);
+    } else {
+        nlr_walk_for_sources(label, n, record);
+    }
     gx_touched_set_drift_and_mark(All.Ti_Current, on_drifted, on_drifted_ctx);
 }
 
@@ -8844,7 +8832,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         if(measure_split) {exchange_gpu_wait_s += MPI_Wtime() - t0;}
     };
     if(measure_split) {
-        g_nlr_split.d_win_ok += (L.window_quota != 0);
+        g_nlr_split.d_win_ok += (L.window_records != 0);
         g_nlr_split.d_win_fb += L.window_declined;
     }
     /* A single Density subgroup can defer its terminal error bit to the
@@ -8984,7 +8972,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 mode_d_query_runs(sorted, n_rec, A.scan, A.envelope_of, a_begin, n_round, L.run_offsets, query_runs);
                 int *per_peer = L.per_peer;
                 Kokkos::parallel_for("mode_d_per_peer_clear", Kokkos::RangePolicy<>(0, nt + 1), KOKKOS_LAMBDA(int p) {per_peer[p] = 0;});
-                if(L.window_quota) {
+                if(L.window_records) {
                     const ModeDExportRecord *records = sorted;
                     const int *starts = A.first_record;
                     Kokkos::parallel_for("mode_d_window_count", Kokkos::RangePolicy<>(0, n_rec), KOKKOS_LAMBDA(int e) {
@@ -9024,17 +9012,18 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
 #endif
         int all_round_flags = 0;
         int round_flags = (a_end < N ? MODE_D_MORE_ACTIVES : 0) | (stop_code ? MODE_D_STOP : 0);
-        if(L.window_quota) {
+        if(L.window_records) {
             ModeDWindowExchange &W = g_mode_d_window_exchange;
             auto *query_send = reinterpret_cast<Envelope *>(L.windows.send[0]);
             auto *query_recv = reinterpret_cast<Envelope *>(L.windows.recv[0]);
             auto *reply_send = reinterpret_cast<Reply *>(L.windows.send[1]);
             auto *reply_recv = reinterpret_cast<Reply *>(L.windows.recv[1]);
             bool parked = false;
-            long long first = 0;
+            bool first_slice = true;
             do {
                 const double count_t0 = measure_split ? MPI_Wtime() : 0.0;
-                all_round_flags = W.begin(counts, first, L.window_quota, round_flags);
+                all_round_flags = first_slice ? W.begin(counts, L.window_records, round_flags)
+                                              : W.next(all_round_flags | round_flags);
                 if(measure_split) {alltoall_s += MPI_Wtime() - count_t0;}
                 if(all_round_flags & MODE_D_STOP) {break;}
                 if(measure_split) {
@@ -9044,14 +9033,14 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
 
                 /* The common unsliced case packs one contiguous range. On an
                  * overflow slice each nonempty peer gets its compact window span. */
-                const bool whole_send = first == 0 && W.sent == peer_off[nt];
+                const bool whole_send = first_slice && W.sent == peer_off[nt];
                 if(W.sent && whole_send) {
                     mode_d_window_pack(exec, sorted, A.first_record, n_rec, snapshot, me, 0, W.sent, query_send);
                 }
                 else {
                     for(const auto &s : W.outgoing) {
                         mode_d_window_pack(exec, sorted, A.first_record, n_rec, snapshot, me,
-                                           peer_off[s.peer] + (int) first, s.count, query_send + s.offset);
+                                           peer_off[s.peer] + s.first, s.count, query_send + s.offset);
                     }
                 }
                 if(W.sent) {exchange_fence(exec, "mode_d_window_query_ready");}
@@ -9060,23 +9049,15 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 const int feed = std::max(S, gizmo_gpu_lane_count());
                 constexpr bool chunk_locals = nlr_mode_d_iterates_on_device_v<Spec> &&
                     (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
-                const bool evaluated = W.received || !locals_done;
                 const int with_locals = (!locals_done && (!chunk_locals || N <= feed)) ? N : 0;
-                const double eval_t0 = measure_split ? MPI_Wtime() : 0.0;
-                if(W.received || with_locals) {
+                const bool separate_locals = !locals_done && !with_locals && N;
+                const bool evaluated = W.received || with_locals;
+                const double remote_t0 = measure_split ? MPI_Wtime() : 0.0;
+                if(evaluated) {
                     NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot, with_locals, accums,
                                                   query_recv, W.received, reply_send, flags + MODE_D_FLAG_WALK, &exec);
                 }
-                if(!locals_done && !with_locals) {
-                    for(int c = 0; c < N;) {
-                        const int m = std::min(feed, N - c);
-                        NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot + c, m, accums + c,
-                                                      nullptr, 0, nullptr, flags + MODE_D_FLAG_WALK, &exec);
-                        c += m;
-                    }
-                }
-                locals_done = 1;
-                if(measure_split) {device_eval_walk_s += MPI_Wtime() - eval_t0;}
+                if(measure_split) {device_eval_walk_s += MPI_Wtime() - remote_t0;}
                 if(evaluated) {
                     mode_d_copy_async_to_host(exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
                     exchange_fence(exec, "mode_d_window_reply_ready");
@@ -9093,14 +9074,34 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                         exchange_fence(exec, "mode_d_window_bad_reply_ready");
                     }
                 }
-                W.transfer(reply_send, reply_recv, r, true, measure_split ? &progress_s : nullptr);
+                W.post(reply_send, reply_recv, r, true);
+                /* The reply buffer is ready. Read-only local chunks write
+                 * separate accumulators while MPI progresses the replies. */
+                if(separate_locals && !stop_code) {
+                    const double local_t0 = measure_split ? MPI_Wtime() : 0.0;
+                    for(int c = 0; c < N;) {
+                        const int m = std::min(feed, N - c);
+                        NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot + c, m, accums + c,
+                                                      nullptr, 0, nullptr, flags + MODE_D_FLAG_WALK, &exec);
+                        c += m;
+                    }
+                    if(measure_split) {device_eval_walk_s += MPI_Wtime() - local_t0;}
+                    mode_d_copy_async_to_host(exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
+                }
+                W.wait(r, true, measure_split ? &progress_s : nullptr);
+                if(separate_locals && !stop_code) {
+                    exchange_fence(exec, "mode_d_window_locals_done");
+                    walk_anomaly = host_flags[MODE_D_FLAG_WALK];
+                    if(gizmo_gpu_check_last_error("mode_d_window_locals", N) || walk_anomaly) {stop_code = 90001044;}
+                }
+                locals_done = 1;
 
                 /* When a sender's exports span multiple slices, park replies
                  * at their original envelope offsets and merge once. Thus
                  * slices do not change the per-active floating-point order. */
                 if(W.sent && !whole_send && !stop_code) {
                     for(const auto &s : W.outgoing) {
-                        char *dst = static_cast<char *>(A.replies) + (peer_off[s.peer] + first) * r;
+                        char *dst = static_cast<char *>(A.replies) + (peer_off[s.peer] + s.first) * r;
                         char *src = reinterpret_cast<char *>(L.windows.recv[1]) + (size_t) s.offset * r;
                         const size_t bytes = (size_t) s.count * r;
                         Kokkos::deep_copy(exec, ModeDDeviceBytes(dst, bytes), ModeDDeviceBytes(src, bytes));
@@ -9109,7 +9110,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     parked = true;
                 }
                 if(stop_code) {round_flags |= MODE_D_STOP;}
-                first += L.window_quota;
+                first_slice = false;
             } while(all_round_flags & MODE_D_MORE_SLICES && !(all_round_flags & MODE_D_STOP));
             if(!(all_round_flags & MODE_D_STOP) && !stop_code && n_rec > 0) {
                 const double merge_t0 = measure_split ? MPI_Wtime() : 0.0;
@@ -9124,7 +9125,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         }
         Stream &X = L.stream;
         bool run_staged_round = false;
-        if(!L.window_quota) {
+        if(!L.window_records) {
             /* Count exchange also sets up per-peer cursors and posts receives. */
             const double count_t0 = measure_split ? MPI_Wtime() : 0.0;
             run_staged_round = !X.begin_round(round, counts, S, q, r, round_flags, &all_round_flags);
@@ -10912,6 +10913,28 @@ static void nlr_iter_dispatch_subgroup_mode_d_on_device(NlrIterDriver<Spec>& drv
     mode_d_exchange<Spec>(L, sub, nullptr, drv.cs, drv.ctx, (unsigned int) drv.args.subgroups[sg].j_type_bitmask, nullptr, &dq);
 }
 
+struct ModeDIterCompact {
+    struct value_type {int next, stop;};
+    const int *current;
+    int *next;
+    const unsigned int *status;
+    int *count;
+    int n;
+
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const {v = {0, 0};}
+    KOKKOS_INLINE_FUNCTION void join(value_type &a, const value_type &b) const {
+        a.next += b.next;
+        if(b.stop > a.stop) {a.stop = b.stop;}
+    }
+    KOKKOS_INLINE_FUNCTION void operator()(int k, value_type &v, bool final) const {
+        const int keep = status[k] & 1u;
+        const int stop = (int)(status[k] >> 1);
+        if(final && keep) {next[v.next] = current[k];}
+        join(v, {keep, stop});
+        if(final && k == n - 1) {count[0] = v.stop; count[1] = v.next;}
+    }
+};
+
 /* after_iter for every listed slot, then the slots that iterate again, in order, into their segment of the other list:
  * one launch of each per subgroup with live slots, and one read of the counts.  Returns the iteration's stop code (0:
  * none): the largest any slot raised, for the caller to agree on with every rank. */
@@ -10922,13 +10945,14 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
     using IterScratch = typename Spec::IterScratch;
     ModeDCallLease &L = *drv.mode_d_lease;
     const bool results_by_slot = L.iteration_only && !L.local_device_walk;
-    const int n_sg = drv.args.num_subgroups, n_counts = 1 + n_sg;
+    const int n_sg = drv.args.num_subgroups, n_counts = 2 * n_sg;
     int any = 0, stop_code = 0;
     for(int sg = 0; sg < n_sg; sg++) {any |= (drv.active_set_size[sg] > 0);}
     if(any) {
         const int *cur_all = L.iter_live[L.iter_which];
-        int *next_all = L.iter_live[1 - L.iter_which], *keep_all = L.iter_keep;
-        int *count = L.iter_count;   /* [0] the stop code, [1 + sg] subgroup sg's next length */
+        int *next_all = L.iter_live[1 - L.iter_which];
+        auto *status_all = reinterpret_cast<unsigned int *>(L.iter_keep);
+        int *count = L.iter_count;
         const int *index = L.iter_slot_index;
         double *radius = L.iter_slot_radius;
         IterScratch *scratch = (IterScratch *) L.iter_slot_scratch;
@@ -10939,14 +10963,14 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
         const typename Spec::CallScalars cs = drv.cs;
         const typename Spec::DeviceContext dctx = drv.ctx;
         const int iter = drv.iter_index, this_task = ThisTask;
-        Kokkos::parallel_for("nlr_mode_d_iter_counts_clear", Kokkos::RangePolicy<>(0, n_counts), KOKKOS_LAMBDA(int c) {count[c] = 0;});
+        const Kokkos::DefaultExecutionSpace exec;
         for(int sg = 0; sg < n_sg; sg++) {
             const int n = drv.active_set_size[sg], base = drv.call_slot_base[sg];
             if(n <= 0) {continue;}
             const int *cur = cur_all + base;
-            int *next = next_all + base, *keep = keep_all + base;
+            unsigned int *status = status_all + base;
             const AccumData *accums = results_by_slot ? nullptr : accums_all + base;
-            gizmo_gpu_kernel_launch("nlr_mode_d_after_iter", n, KOKKOS_LAMBDA(int k) {
+            gizmo_gpu_kernel_launch_async(exec, "nlr_mode_d_after_iter", n, KOKKOS_LAMBDA(int k) {
                 const int slot = cur[k];
                 const AccumData acc = results_by_slot ? slot_accum[slot] : accums[k];
                 if(!results_by_slot) {slot_accum[slot] = acc;}
@@ -10955,21 +10979,22 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
                 const IterResult res = Spec::after_iter_device(c, acc);
                 if(res.status == IterStatus::AdjustRadius) {radius[slot] = res.new_h_search;}
                 else if(res.status != IterStatus::Converged && res.status != IterStatus::NeedsMore) {code = 81206;}   /* an unknown status is a Spec defect */
-                if(code) {Kokkos::atomic_max(&count[0], code);}
-                keep[k] = (res.status == IterStatus::NeedsMore || res.status == IterStatus::AdjustRadius) ? 1 : 0;
-            });
-            Kokkos::parallel_scan("nlr_mode_d_compact", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k, int &before, const bool last) {
-                if(last) {
-                    if(keep[k]) {next[before] = cur[k];}
-                    if(k == n - 1) {count[1 + sg] = before + keep[k];}
-                }
-                before += keep[k];
-            });
+                const unsigned int keep = res.status == IterStatus::NeedsMore || res.status == IterStatus::AdjustRadius;
+                status[k] = (static_cast<unsigned int>(code > 0 ? code : 0) << 1) | keep;
+            }, __FILE__, __LINE__);
+            Kokkos::parallel_scan("nlr_mode_d_compact", Kokkos::RangePolicy<>(exec, 0, n),
+                                 ModeDIterCompact{cur, next_all + base, status, count + 2 * sg, n});
         }
-        mode_d_copy_to_host(L.iter_counts_host.data(), count, (size_t) n_counts * sizeof(int));
-        stop_code = L.iter_counts_host[0];
+        int *counts_host = L.host_round_metadata ? L.peer_counts : L.iter_counts_host.data();
+        mode_d_copy_async_to_host(exec, counts_host, count, (size_t) n_counts * sizeof(int));
+        exec.fence("nlr_mode_d_after_iter_counts");
+        for(int sg = 0; sg < n_sg; ++sg) {
+            if(drv.active_set_size[sg] > 0) {
+                stop_code = std::max(stop_code, counts_host[2 * sg]);
+                drv.active_set_size[sg] = counts_host[2 * sg + 1];
+            }
+        }
         if(gizmo_gpu_check_last_error("nlr_device_after_iter", drv.local_active_total) && !stop_code) {stop_code = 90009001;}
-        for(int sg = 0; sg < n_sg; sg++) {if(drv.active_set_size[sg] > 0) {drv.active_set_size[sg] = L.iter_counts_host[1 + sg];}}
     }
     L.iter_which = 1 - L.iter_which;
     drv.local_active_total = 0;

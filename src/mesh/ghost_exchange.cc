@@ -24,6 +24,7 @@
  */
 
 #include <mpi.h>
+#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,7 @@
 #include "../core/timestep_control.h"
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_alltoallv_typed.h"
+#include "mode_b_p2p_transport.h"
 #include "gpu_neighbor_list.h" /* gpu_sidx_ghost_pool_cleanup */
 #include "sfc_tiles.h"           /* build_sfc_supply_pool, sfc_tile_t, tile_bvh_node_t */
 #include "neighbor_list.h"       /* NGB_SEARCH_ONEWAY, NGB_SEARCH_SYMMETRIC */
@@ -119,13 +121,24 @@ static GxCorridorDiag g_gx_corridor_diag;
  * as a whole, so an unusual burst cannot permanently retain an unbounded arena. */
 struct GxCorridorScratch {
     std::vector<int> sc, sd, rc, rd, envelope_peer;
-    std::vector<struct gx_export_envelope_t> sendbuf, recvbuf;
+    struct EnvelopeBuffer {
+        std::unique_ptr<gx_export_envelope_t[]> data;
+        size_t capacity = 0;
+        gx_export_envelope_t *reserve(size_t n) {
+            if(n > capacity) {
+                data.reset(new gx_export_envelope_t[n]);
+                capacity = n;
+            }
+            return data.get();
+        }
+    };
+    EnvelopeBuffer sendbuf, recvbuf;
     std::vector<int> rd_sc, rd_rc, rd_sd, rd_rd;
     std::vector<int> env_hdr_s, env_hdr_r;   /* {count, admission} per peer for the fused count Alltoall */
     size_t bytes() const {
         size_t n = (sc.capacity()+sd.capacity()+rc.capacity()+rd.capacity()+envelope_peer.capacity()
                     +rd_sc.capacity()+rd_rc.capacity()+rd_sd.capacity()+rd_rd.capacity()) * sizeof(int);
-        n += (sendbuf.capacity()+recvbuf.capacity()) * sizeof(gx_export_envelope_t);
+        n += (sendbuf.capacity+recvbuf.capacity) * sizeof(gx_export_envelope_t);
         return n;
     }
     void trim_if_large() {
@@ -133,8 +146,7 @@ struct GxCorridorScratch {
         std::vector<int>().swap(sc); std::vector<int>().swap(sd);
         std::vector<int>().swap(rc); std::vector<int>().swap(rd);
         std::vector<int>().swap(envelope_peer);
-        std::vector<struct gx_export_envelope_t>().swap(sendbuf);
-        std::vector<struct gx_export_envelope_t>().swap(recvbuf);
+        sendbuf = {}; recvbuf = {};
     }
 };
 static GxCorridorScratch g_gx_corridor_scratch;
@@ -1178,24 +1190,6 @@ static size_t g_ghost_home_dev_cap = 0;
 static unsigned long long g_ghost_home_dev_epoch = 0;
 static int g_ghost_home_dev_complete = 0;   /* set by the last import's transport */
 
-/* Largest per-peer slice whose round fits one window in both directions (LLONG_MAX: no cap needed). */
-static long long gx_window_slots_per_peer(const int *send_count, const int *recv_count, size_t rb)
-{
-    const long long cap = (long long)(GIZMO_LET_WINDOW_BYTES / rb);
-    long long longest = 0;
-    for(int t = 0; t < NTask; t++) {longest = std::max(longest, (long long)std::max(send_count[t], recv_count[t]));}
-    auto fits = [&](long long s) {
-        long long a = 0, b = 0;
-        for(int t = 0; t < NTask; t++) {a += std::min((long long)send_count[t], s); b += std::min((long long)recv_count[t], s);}
-        return a <= cap && b <= cap;
-    };
-    if(longest <= 0 || fits(longest)) {return LLONG_MAX;}
-    if(!fits(1)) {return 1;}   /* a round of one slot per peer still overflows: that round host-stages */
-    long long lo = 1, hi = longest;   /* fits(lo) && !fits(hi) */
-    while(hi - lo > 1) {const long long mid = lo + (hi - lo) / 2; if(fits(mid)) {lo = mid;} else {hi = mid;}}
-    return lo;
-}
-
 /* Home tail of n device-packed slots.  Launched before pack_device, whose fence completes both.  A
    source slot outside the sender's particles [0, n_local) goes out as INT_MIN, which the receiver's
    provenance scan rejects (its record is zeroed by the packer), so it can never become an owner. */
@@ -1332,6 +1326,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     const int staging_blocks = (rec ? 1 : 2) + (recv_staged ? 1 : 0) + (recv_cellp ? 1 : 0) + 4 + (recv_staged ? 1 : 0);
 
     int slots_per_peer = INT_MAX;
+    int send_window_slots = 0, recv_window_slots = 0;
+    bool window_greedy = false;
     long long tightest_free = 0;
     int rounds = 1;
     long long heaviest_rank_bytes = 0;
@@ -1373,15 +1369,16 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        exhaust the pool on a 1-round attempt; tight ranks fall back cleanly to multi-round. */
     const long long one_round_tight = (gizmo_alloc_fits_this_rank(one_round_bytes, staging_blocks)
                                        && (long long) one_round_bytes <= (long long) FreeBytes / 2) ? 0 : 1;
-    const long long win_slots = win_capable ? gx_window_slots_per_peer(send_count, recv_count, rec_wire_bytes) : LLONG_MAX;
+    const int window_slots = piggyback_home ? (int)(GIZMO_LET_WINDOW_BYTES / rec_wire_bytes) : 0;
+    const long long wire_slots = piggyback_home ? std::max(carried_send, carried_recv) : carried_send;
     if(home_out_missing && gizmo_controlled_stop_local_reason() == NULL) {
         gizmo_request_controlled_stop(90009004, "gx_pack_and_forward_particle_exchange: no memory for the import provenance",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
     const long long stop_local = (home_out_missing
                                   || (fold_stop_poll_site && gizmo_controlled_stop_local_reason() != NULL)) ? 1 : 0;
-    long long probe_mine[6] = {longest_run, carried_send * (long long) slot_bytes, one_round_tight, -((long long) FreeBytes),
-                               (win_slots == LLONG_MAX) ? LLONG_MIN + 1 : -win_slots, stop_local};
+    long long probe_mine[6] = {longest_run, wire_slots * (long long)slot_bytes, one_round_tight,
+                               -((long long)FreeBytes), win_capable, stop_local};
     long long probe_most[6] = {0, 0, 0, 0, 0, 0};
     MPI_Allreduce(probe_mine, probe_most, 6, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     if(probe_most[5] != 0) {
@@ -1390,7 +1387,9 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         return 0;
     }
     if(probe_most[0] == 0) {return 1;}   /* nothing to send or receive on any rank */
-    const long long win_slots_all = (probe_most[4] == LLONG_MIN + 1) ? LLONG_MAX : -probe_most[4];
+    window_greedy = probe_most[4] && window_slots > 0
+        && (probe_most[1] > (long long)GIZMO_LET_WINDOW_BYTES || probe_most[2] != 0);
+    send_window_slots = recv_window_slots = window_slots;
     heaviest_rank_bytes = probe_most[1];
     tightest_free       = -probe_most[3];
 
@@ -1419,6 +1418,12 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             first_recv_round += (recv_count[t] < slots_per_peer) ? recv_count[t] : slots_per_peer;
         }
         staging_bytes = compute_staging_bytes(first_round, first_recv_round);
+        /* Preserve the host fallback's proven per-direction staging bound on
+         * memory-tight calls, including on ranks without GPU-direct windows. */
+        if(window_greedy) {
+            send_window_slots = (int)std::max(1LL, std::min<long long>(window_slots, first_round));
+            recv_window_slots = (int)std::max(1LL, std::min<long long>(window_slots, first_recv_round));
+        }
         short_local = gizmo_alloc_fits_this_rank(staging_bytes, staging_blocks) ? 0 : 1;
         int short_max = 0;
         MPI_Allreduce(&short_local, &short_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -1426,14 +1431,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         rounds = (int) ((probe_most[0] + slots_per_peer - 1) / slots_per_peer);
         if(rounds < 1) {rounds = 1;}
     }
-    /* Window-capable ranks bound the round so it fits one window each way; every rank applies the
-       same agreed bound, so the per-round counts below stay identical on both ends of each pair. */
-    if(win_slots_all < (long long) slots_per_peer) {
-        slots_per_peer = (int) win_slots_all;
-        rounds = (int) ((probe_most[0] + slots_per_peer - 1) / slots_per_peer);
-        if(rounds < 1) {rounds = 1;}
-    }
-
     if(short_any)
     {
         if(short_local) {
@@ -1484,6 +1481,16 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         }
     }
 
+    static std::vector<int> window_schedule;
+    if(window_greedy) {
+        try {window_schedule.resize(3 * (size_t)NTask);}
+        catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(90009004, "ghost exchange: no host memory for the window schedule",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_exit_bad_stop_if_requested("ghost_exchange:forward_schedule");
+        if(gizmo_controlled_stop_local_reason() != nullptr) {return 0;}
+    }
     int *round_send_count = (int *) mymalloc("gx_fwd_sc", NTask * sizeof(int));
     int *round_send_disp  = (int *) mymalloc("gx_fwd_sd", NTask * sizeof(int));
     int *round_recv_count = (int *) mymalloc("gx_fwd_rc", NTask * sizeof(int));
@@ -1491,7 +1498,15 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     int *staged_disp      = recv_staged ? (int *) mymalloc("gx_fwd_rsd", NTask * sizeof(int)) : NULL;
     void *unpack_done_event = NULL;
 
-    for(int r = 0; r < rounds; r++)
+    int *schedule = window_greedy ? window_schedule.data() : nullptr;
+    int *pending = schedule, *offers = schedule ? schedule + NTask : nullptr;
+    int *recv_taken = offers ? offers + NTask : nullptr;
+    if(window_greedy) {
+        std::copy_n(send_count, NTask, pending);
+        std::fill_n(recv_taken, NTask, 0);
+    }
+    bool more = true;
+    for(long long r = 0; window_greedy ? more : r < rounds; ++r)
     {
         /* A device unpack writes the persistent receive buffer's destinations asynchronously.
          * Drain that work only before the next round can reuse d_rbuf. */
@@ -1514,12 +1529,18 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     __FILE__, __LINE__, __FUNCTION__);
             }
         }
-        const int taken = r * slots_per_peer;
+        const int taken = window_greedy ? 0 : (int)(r * slots_per_peer);
+        if(window_greedy) {
+            more = gizmo_peer_window_step(NTask, send_window_slots, recv_window_slots, pending, offers,
+                                          round_send_count, round_recv_count) == PeerWindowStep::More;
+        }
         int staged = 0;
         for(int t = 0; t < NTask; t++)
         {
-            int s = send_count[t] - taken; if(s < 0) {s = 0;} if(s > slots_per_peer) {s = slots_per_peer;}
-            int v = recv_count[t] - taken; if(v < 0) {v = 0;} if(v > slots_per_peer) {v = slots_per_peer;}
+            const int s = window_greedy ? round_send_count[t] : std::clamp(send_count[t] - taken, 0, slots_per_peer);
+            const int v = window_greedy ? round_recv_count[t] : std::clamp(recv_count[t] - taken, 0, slots_per_peer);
+            const int recv_first = window_greedy ? recv_taken[t] : taken;
+            if(window_greedy) {recv_taken[t] += v;}
             round_send_count[t] = s;
             round_send_disp[t]  = staged;
             staged += s;
@@ -1530,9 +1551,12 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                its run's own start, which is always a real offset: an empty slice must
                still name somewhere inside the buffer, because the transport may form
                the address before it notices the count is zero. */
-            round_recv_disp[t]  = (v > 0) ? (recv_disp[t] + taken) : recv_disp[t];
+            round_recv_disp[t]  = (v > 0) ? (recv_disp[t] + recv_first) : recv_disp[t];
         }
 
+        auto send_first = [&](int t) {
+            return window_greedy ? send_count[t] - pending[t] - round_send_count[t] : taken;
+        };
         const size_t staging_slots = (size_t) (staged > 0 ? staged : 1);
         if(rec) {
             const size_t rb = rec_wire_bytes;
@@ -1607,7 +1631,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                         for(int t = 0; t < NTask; t++) {
                             if(round_send_count[t] <= 0) {continue;}
                             memcpy(h_send_slots.data() + round_send_disp[t],
-                                   send_home_idx + send_disp[t] + taken,
+                                   send_home_idx + send_disp[t] + send_first(t),
                                    (size_t)round_send_count[t] * sizeof(int));
                         }
                     }
@@ -1731,7 +1755,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     for(int t = 0; t < NTask; t++)
                     {
                         if(round_send_count[t] <= 0) {continue;}
-                        const int *home = send_home_idx + send_disp[t] + taken;
+                        const int *home = send_home_idx + send_disp[t] + send_first(t);
 #ifdef _OPENMP
 #pragma omp for schedule(static) nowait
 #endif
@@ -1905,7 +1929,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             /* Only step into the list for a peer this round still has slots for:
                a run that finished in an earlier round would address past its end. */
             if(round_send_count[t] <= 0) {continue;}
-            const int *home = send_home_idx + send_disp[t] + taken;
+            const int *home = send_home_idx + send_disp[t] + send_first(t);
 #ifdef _OPENMP
 #pragma omp for schedule(static) nowait
 #endif
@@ -2332,8 +2356,8 @@ static void gx_walk_export_discover(
     GxCorridorScratch &scratch = g_gx_corridor_scratch;
     int *sc = nullptr, *sd = nullptr, *rc = nullptr, *rd = nullptr;
     try {
-        scratch.sc.assign((size_t)NTask, 0); scratch.sd.assign((size_t)NTask, 0);
-        scratch.rc.assign((size_t)NTask, 0); scratch.rd.assign((size_t)NTask, 0);
+        scratch.sc.resize((size_t)NTask); scratch.sd.resize((size_t)NTask);
+        scratch.rc.resize((size_t)NTask); scratch.rd.resize((size_t)NTask);
         sc = scratch.sc.data(); sd = scratch.sd.data();
         rc = scratch.rc.data(); rd = scratch.rd.data();
     } catch(const std::bad_alloc &) {
@@ -2424,11 +2448,9 @@ static void gx_walk_export_discover(
     if(env_range_ok && !probe_stopped) {
         try {
             if(!direct_device_send) {
-                scratch.sendbuf.resize((size_t)(tot_s > 0 ? tot_s : 1));
-                sendbuf = scratch.sendbuf.data();
+                sendbuf = scratch.sendbuf.reserve((size_t)std::max(1L, tot_s));
             }
-            scratch.recvbuf.resize((size_t)(tot_r > 0 ? tot_r : 1));
-            recv = scratch.recvbuf.data();
+            recv = scratch.recvbuf.reserve((size_t)std::max(1L, tot_r));
         } catch(const std::bad_alloc &) {
             if(!direct_device_send) {sendbuf = nullptr;}
             recv = nullptr;
@@ -2447,7 +2469,6 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.env_prep += MPI_Wtime() - env_prep_t0;
             gx_clear_and_trim_sender_scratch();
             gx_device_sender_result_release(&device_sender_result);
-            scratch.sendbuf.clear(); scratch.recvbuf.clear();
             scratch.trim_if_large();
             long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];
             gate_vote[0] = 0;
@@ -2468,7 +2489,6 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.env_prep += MPI_Wtime() - env_prep_t0;
             gx_clear_and_trim_sender_scratch();
             gx_device_sender_result_release(&device_sender_result);
-            scratch.sendbuf.clear(); scratch.recvbuf.clear();
             scratch.trim_if_large();
             if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE;
             return;
@@ -2477,7 +2497,6 @@ static void gx_walk_export_discover(
         if(!range_probe_all[2]) {
             gx_clear_and_trim_sender_scratch();
             if(direct_device_send) gx_device_sender_result_release(&device_sender_result);
-            scratch.sendbuf.clear(); scratch.recvbuf.clear();
             scratch.trim_if_large();
             if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL;
             return;
@@ -2504,7 +2523,6 @@ static void gx_walk_export_discover(
     gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
                             sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
     g_gx_corridor_diag.env_mpi += MPI_Wtime() - diag_env_t0;
-    if(!direct_device_send) scratch.sendbuf.clear();
     gx_device_sender_result_release(&device_sender_result);
 
     /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
@@ -2675,7 +2693,6 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.accept_rows += MPI_Wtime() - diag_accept_t0;
         }
     }
-    scratch.recvbuf.clear();
     if(receiver_ok) {
         gx_send_set_finish_peer(send_set);
         /* Every peer is finished, so every mark must be cleared again; one left set

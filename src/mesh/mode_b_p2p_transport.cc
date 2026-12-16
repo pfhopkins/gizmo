@@ -253,38 +253,127 @@ void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish
 
 static void mode_d_stream_broken(const char *what, int peer, long long a, long long b);
 
+/* Host-only control for fixed-record windows. The proportional pass keeps a
+ * large stream from taking an entire window from smaller peers. Spend the
+ * integer remainder greedily, in rank order, on whole records. */
+static void gizmo_peer_window_fill(const int *pending, int *granted, int peers, int capacity)
+{
+    long long total = 0;
+    for(int p = 0; p < peers; ++p) {total += pending[p];}
+    if(total <= capacity) {
+        std::copy_n(pending, peers, granted);
+        return;
+    }
+    int spare = capacity;
+    for(int p = 0; p < peers; ++p) {
+        granted[p] = (int)((long long)capacity * pending[p] / total);
+        spare -= granted[p];
+    }
+    for(int p = 0; p < peers && spare; ++p) {
+        const int extra = std::min(spare, pending[p] - granted[p]);
+        granted[p] += extra;
+        spare -= extra;
+    }
+}
+
+/* Each sender offers at most one window and each receiver accepts at most one.
+ * Every nonempty offer set makes progress with positive receive capacities.
+ * The accepted counts give both ends identical message boundaries. */
+PeerWindowStep gizmo_peer_window_step(int peers, int send_capacity, int recv_capacity,
+                                      int *pending, int *offered, int *send, int *recv, bool stop)
+{
+    /* A 64 MiB window cannot hold 2^30 records. The spare bit broadcasts
+     * unoffered and rejected work in the two count exchanges themselves. */
+    constexpr int more_bit = 1 << 30;
+    gizmo_peer_window_fill(pending, send, peers, send_capacity);
+    bool more = false;
+    for(int p = 0; p < peers; ++p) {more |= pending[p] != send[p];}
+    for(int p = 0; p < peers; ++p) {send[p] = stop ? -1 : (send[p] | (more ? more_bit : 0));}
+    MPI_Alltoall(send, 1, MPI_INT, offered, 1, MPI_INT, MPI_COMM_WORLD);
+    for(int p = 0; p < peers; ++p) {
+        if(offered[p] < 0) {return PeerWindowStep::Stopped;}
+        more |= (offered[p] & more_bit) != 0;
+        offered[p] &= ~more_bit;
+    }
+    gizmo_peer_window_fill(offered, recv, peers, recv_capacity);
+    bool rejected = false;
+    for(int p = 0; p < peers; ++p) {rejected |= recv[p] != offered[p];}
+    if(rejected) {
+        for(int p = 0; p < peers; ++p) {recv[p] |= more_bit;}
+    }
+    MPI_Alltoall(recv, 1, MPI_INT, send, 1, MPI_INT, MPI_COMM_WORLD);
+    for(int p = 0; p < peers; ++p) {
+        more |= (send[p] & more_bit) != 0;
+        send[p] &= ~more_bit;
+        recv[p] &= ~more_bit;
+        pending[p] -= send[p];
+    }
+    return more ? PeerWindowStep::More : PeerWindowStep::Done;
+}
+
 bool ModeDWindowExchange::reserve(int ntask)
 {
     if(core.reserve(ntask)) {return false;}
     try {
-        offers.resize(ntask);
+        pending.resize(ntask); offers.resize(ntask);
+        send_slice.resize(ntask); recv_slice.resize(ntask);
         outgoing.reserve(ntask); incoming.reserve(ntask);
         requests.reserve(2 * (size_t) ntask); statuses.reserve(2 * (size_t) ntask);
     } catch(const std::bad_alloc &) {return false;}
     return true;
 }
 
-int ModeDWindowExchange::begin(const int *counts, long long first, int quota, int flags)
+void ModeDWindowExchange::build_slices(const int *send, const int *recv, bool sliced)
 {
     outgoing.clear(); incoming.clear();
     sent = received = 0;
     for(int p = 0; p < NTask; ++p) {
-        const long long remaining = std::max(0LL, counts[p] - first);
-        offers[p] = (int) std::min(remaining, (long long) quota);
-        if(remaining > quota) {flags |= MODE_D_MORE_SLICES;}
+        const int out = send[p], in = recv[p];
+        if(out) {
+            const int first = sliced ? core.sent_counts[p] - pending[p] - out : 0;
+            outgoing.push_back({p, out, sent, first});
+            sent += out;
+        }
+        if(in) {incoming.push_back({p, in, received, 0}); received += in;}
     }
-    int all_flags = 0;
-    core.exchange_counts(offers.data(), nullptr, flags, &all_flags);
-    if(all_flags & MODE_D_STOP) {return all_flags;}
+}
+
+int ModeDWindowExchange::begin(const int *counts, int capacity, int flags)
+{
+    core.exchange_counts(counts, nullptr, flags, &flags);
+    if(flags & MODE_D_STOP) {return flags;}
+    long long sent_total = 0, recv_total = 0;
     for(int p = 0; p < NTask; ++p) {
-        const int out = core.sent_counts[p], in = core.recv_counts[p];
-        if(out) {outgoing.push_back({p, out, sent}); sent += out;}
-        if(in) {incoming.push_back({p, in, received}); received += in;}
+        sent_total += core.sent_counts[p];
+        recv_total += core.recv_counts[p];
     }
-    return all_flags;
+    int overflow = std::max(sent_total, recv_total) > capacity, any = 0;
+    MPI_Allreduce(&overflow, &any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(!any) {
+        build_slices(core.sent_counts.data(), core.recv_counts.data(), false);
+        return flags;
+    }
+    capacity_ = capacity;
+    std::copy(core.sent_counts.begin(), core.sent_counts.end(), pending.begin());
+    return next(flags);
+}
+
+int ModeDWindowExchange::next(int flags)
+{
+    const auto step = gizmo_peer_window_step(NTask, capacity_, capacity_, pending.data(), offers.data(),
+                                             send_slice.data(), recv_slice.data(), (flags & MODE_D_STOP) != 0);
+    if(step == PeerWindowStep::Stopped) {return flags | MODE_D_STOP;}
+    build_slices(send_slice.data(), recv_slice.data(), true);
+    return (flags & ~MODE_D_MORE_SLICES) | (step == PeerWindowStep::More ? MODE_D_MORE_SLICES : 0);
 }
 
 void ModeDWindowExchange::transfer(const void *send, void *recv, size_t record_bytes, bool replies, double *wait_s)
+{
+    post(send, recv, record_bytes, replies);
+    wait(record_bytes, replies, wait_s);
+}
+
+void ModeDWindowExchange::post(const void *send, void *recv, size_t record_bytes, bool replies)
 {
     const auto &rx = replies ? outgoing : incoming;
     const auto &tx = replies ? incoming : outgoing;
@@ -300,6 +389,11 @@ void ModeDWindowExchange::transfer(const void *send, void *recv, size_t record_b
         MPI_Isend((const char *) send + (size_t) s.offset * record_bytes, payload_bytes_as_int(s.count, record_bytes, s.peer),
                   MPI_BYTE, s.peer, tag, MPI_COMM_WORLD, &requests.back());
     }
+}
+
+void ModeDWindowExchange::wait(size_t record_bytes, bool replies, double *wait_s)
+{
+    const auto &rx = replies ? outgoing : incoming;
     if(requests.empty()) {return;}
     statuses.resize(requests.size());
     const double t0 = wait_s ? MPI_Wtime() : 0.0;

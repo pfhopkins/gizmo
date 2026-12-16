@@ -137,25 +137,35 @@ private:
     int next_peer = 0;
 };
 
+/* Host-only offer/accept scheduler for fixed-record windows. */
+enum class PeerWindowStep {Done, More, Stopped};
+PeerWindowStep gizmo_peer_window_step(int peers, int send_capacity, int recv_capacity,
+                                      int *pending, int *offered, int *send, int *recv, bool stop = false);
+
 /* Host control bits shared by the staged and fixed-window Mode D protocols. */
 enum ModeDRoundFlag { MODE_D_MORE_ACTIVES = 1, MODE_D_STOP = 2, MODE_D_MORE_SLICES = 4 };
 
-/* The fixed windows are borrowed from LET. Each peer can contribute at most
- * quota records per slice, bounding both windows even under all-to-one skew.
+/* The fixed windows are borrowed from LET. Each rank can contribute at most one
+ * window of records in either direction.
  * Query and reply phases use the same record offsets in opposite directions. */
 class ModeDWindowExchange {
 public:
-    struct Slice {int peer, count, offset;};
+    struct Slice {int peer, count, offset, first;};
     std::vector<Slice> outgoing, incoming;
     int sent = 0, received = 0;
 
     bool reserve(int ntask);
-    int begin(const int *counts, long long first, int quota, int flags);
+    int begin(const int *counts, int capacity, int flags);
+    int next(int flags);
+    void post(const void *send, void *recv, size_t record_bytes, bool replies);
+    void wait(size_t record_bytes, bool replies, double *wait_s);
     void transfer(const void *send, void *recv, size_t record_bytes, bool replies, double *wait_s);
 
 private:
     BoundedPeerExchangeCore core;
-    std::vector<int> offers;
+    void build_slices(const int *send, const int *recv, bool sliced);
+    int capacity_ = 0;
+    std::vector<int> pending, offers, send_slice, recv_slice;
     std::vector<MPI_Request> requests;
     std::vector<MPI_Status> statuses;
 };
