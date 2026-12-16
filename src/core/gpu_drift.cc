@@ -1715,6 +1715,7 @@ int gpu_kicks_run(bool all_particles, int mode)
     if(!all_particles && !have_device_active) {step_materialize_active();}
     const int n_active = all_particles ? NumPart : have_device_active ? active.count : int(ActiveParticleList.size());
     if(n_active == 0) {return 1;}
+    if(!all_particles && n_active < 256) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
     if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
