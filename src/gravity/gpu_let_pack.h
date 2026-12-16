@@ -132,6 +132,20 @@ struct GpuLetPeerStream {
     int records, units, headers, replay;
 };
 
+struct GizmoLetWindowSlice;
+struct GpuLetEncodePipeline;
+struct LetEncodeSlice {
+    int record, prefix, bytes, offset;
+};
+
+/* One encode can be pending at a time. Finish it before handing the send
+ * slab to MPI or releasing the pipeline and its pinned descriptors. */
+bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline);
+void gpu_let_encode_pipeline_close(GpuLetEncodePipeline *pipeline);
+int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window,
+                          GpuLetEncodePipeline *pipeline = nullptr);
+int gpu_let_encode_window_finish(GpuLetEncodePipeline *pipeline);
+
 /* The host supplies compact metadata in peer and source order. The dispatcher
  * uploads these arrays and supplies the live source extents. */
 struct GpuLetPackInput {

@@ -883,9 +883,6 @@ struct LetNativeProjection {
 };
 
 /* The lease protects these exact device selections until the last MPI round. */
-struct LetEncodeSlice {
-    int record, prefix, bytes, offset;
-};
 struct LetNativeDirectPack {
     LetNativeProjection projection;
     let_wire_kind_sizes sizes;
@@ -2260,13 +2257,96 @@ int gpu_let_direct_chunks(int peer, const int **chunks)
     return 0;
 }
 
-int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window)
+struct GpuLetEncodePipeline {
+    LetExSpace ex;
+    LetEncodeSlice *slices;
+    int *failure;
+};
+
+bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline)
+{
+    *pipeline = nullptr;
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    /* An idle rank still participates in the MPI schedule. Only encoders
+     * need a stream and pinned space. The device slices are already leased. */
+    if(!let_send_lease) {return true;}
+    const size_t bytes = let_direct_pack.slices.size() * sizeof(LetEncodeSlice);
+    if(bytes > 2 * 1024 * 1024 - sizeof(int)) {return false;}
+    auto *host = static_cast<LetEncodeSlice *>(gizmo_gpu_alloc_pinned_host(bytes + sizeof(int), "let_encode_pipeline"));
+    if(!host) {return false;}
+#ifdef KOKKOS_ENABLE_HIP
+    hipStream_t stream;
+    const bool created = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess;
+#else
+    cudaStream_t stream;
+    const bool created = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess;
+#endif
+    if(created) {
+        try {
+            *pipeline = new GpuLetEncodePipeline{LetExSpace(stream), host,
+                reinterpret_cast<int *>(reinterpret_cast<unsigned char *>(host) + bytes)};
+            return true;
+        } catch(...) {
+#ifdef KOKKOS_ENABLE_HIP
+            (void) hipStreamDestroy(stream);
+#else
+            (void) cudaStreamDestroy(stream);
+#endif
+        }
+    }
+    gizmo_gpu_free_pinned_host(host);
+    (void) let_native_check_error("let_encode_pipeline_open");
+    return false;
+#else
+    return false;
+#endif
+}
+
+void gpu_let_encode_pipeline_close(GpuLetEncodePipeline *pipeline)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!pipeline) {return;}
+    auto *slices = pipeline->slices;
+#ifdef KOKKOS_ENABLE_HIP
+    const auto stream = pipeline->ex.hip_stream();
+    delete pipeline;
+    (void) hipStreamDestroy(stream);
+#else
+    const auto stream = pipeline->ex.cuda_stream();
+    delete pipeline;
+    (void) cudaStreamDestroy(stream);
+#endif
+    gizmo_gpu_free_pinned_host(slices);
+#else
+    (void) pipeline;
+#endif
+}
+
+int gpu_let_encode_window_finish(GpuLetEncodePipeline *pipeline)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    try {
+        pipeline->ex.fence(g_lbl_let_cover_fence);
+        return !let_native_check_error("let_encode_window") && !*pipeline->failure;
+    } catch(...) {
+        let_dev_fence_recover(pipeline->ex, g_lbl_let_cover_recover);
+        (void) let_native_check_error("let_encode_window_recover");
+    }
+#else
+    (void) pipeline;
+#endif
+    return 0;
+}
+
+int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window,
+                          GpuLetEncodePipeline *pipeline)
 {
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     if(!nslice) {return 1;}
     auto &plan = let_direct_pack;
     if(!let_send_lease || !let_send_lease_direct || !window || !slices || nslice < 0 ||
        size_t(nslice) >= plan.slices.size()) {return 0;}
+    auto *host_slices = pipeline ? pipeline->slices : plan.slices.data();
     int records = 0, window_end = 0;
     for(int s = 0; s < nslice; ++s) {
         const auto &x = slices[s];
@@ -2274,10 +2354,10 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
            x.end > let_send_peers[x.peer].records || x.offset < window_end ||
            x.bytes < x.end - x.first || x.offset > GIZMO_LET_WINDOW_BYTES - x.bytes) {return 0;}
         window_end = x.offset + x.bytes;
-        plan.slices[s] = {plan.record_prefix[x.peer] + x.first, records, x.bytes, x.offset};
+        host_slices[s] = {plan.record_prefix[x.peer] + x.first, records, x.bytes, x.offset};
         records += x.end - x.first;
     }
-    plan.slices[nslice].prefix = records;
+    host_slices[nslice] = {0, records, 0, 0};
     const auto *device_slices = plan.device_slices;
     auto projection = plan.projection;
     /* Receive-count admission can grow and replace the tree's SoA slabs
@@ -2297,10 +2377,11 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
     const auto *kinds = plan.kinds;
     const auto *offsets = plan.offsets;
     auto *failed = plan.failed;
-    LetExSpace ex;
+    auto ex = pipeline ? pipeline->ex : LetExSpace{};
     int failure = 0;
     try {
-        let_native_upload(ex, plan.device_slices, plan.slices.data(), size_t(nslice) + 1);
+        if(pipeline) {let_native_upload<LetPinned>(ex, plan.device_slices, host_slices, size_t(nslice) + 1);}
+        else {let_native_upload(ex, plan.device_slices, host_slices, size_t(nslice) + 1);}
         Kokkos::parallel_for("let_encode_window", LetProjectionRange(ex, 0, records), KOKKOS_LAMBDA(int r) {
             int lo = 0, hi = nslice;
             while(hi - lo > 1) {
@@ -2325,6 +2406,11 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
                 for(uint64_t p = end; p < uint64_t(slice.bytes); ++p) {buf[p] = 0;}
             }
         });
+        if(pipeline) {
+            Kokkos::deep_copy(ex, Kokkos::View<int *, LetPinned, LetUnmanaged>(pipeline->failure, 1),
+                Kokkos::View<const int *, LetDevSpace, LetUnmanaged>(failed, 1));
+            return 1;
+        }
         let_native_read(ex, &failure, failed, 1);
         ex.fence(g_lbl_let_cover_fence);
         return !let_native_check_error("let_encode_window") && !failure;
@@ -2334,7 +2420,7 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
         return 0;
     }
 #else
-    (void)slices; (void)nslice; (void)window;
+    (void)slices; (void)nslice; (void)window; (void)pipeline;
     return 0;
 #endif
 }
