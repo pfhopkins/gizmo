@@ -10,6 +10,7 @@
 #include "../core/wakeup_sidecar.h"
 #include "../gravity/forcetree.h"
 #include "gpu_particles_arena.h"
+#include "../domain/gpu_domain.h"
 #ifdef SUBFIND
 #include "../structure/subfind/subfind.h"
 #endif
@@ -290,9 +291,19 @@ static void parallel_zero_bytes(void *dst, size_t nbytes)
 }
 
 static int resize_migrate_uvm(void **slot, size_t new_bytes, size_t copy_bytes, const char *label,
-                              size_t particle_arena_bytes)
+                              size_t particle_arena_bytes, bool *device_rows_ready = nullptr)
 {
   const size_t prefix = (*slot && copy_bytes > 0) ? ((copy_bytes < new_bytes) ? copy_bytes : new_bytes) : 0;
+  if(device_rows_ready)
+    {
+      if(void *fresh = gpu_domain_resize_device_rows(*slot, new_bytes, prefix, label, particle_arena_bytes))
+        {
+          gpu_particles_uvm_free(*slot);
+          *slot = fresh;
+          *device_rows_ready = true;
+          return 0;
+        }
+    }
   void *fresh = (new_bytes > 0) ? gpu_particles_uvm_alloc_zero_tail(new_bytes, prefix, label, particle_arena_bytes) : NULL;
   if(new_bytes > 0 && fresh == NULL) {return 1;}
   if(fresh && *slot && prefix > 0)
@@ -321,7 +332,7 @@ static int resize_migrate_host(void **slot, size_t new_bytes, size_t copy_bytes)
   return 0;
 }
 
-int resize_particle_storage(int new_maxpart)
+static int resize_particle_storage_impl(int new_maxpart, bool domain_boundary)
 {
   if(new_maxpart == All.MaxPart) {return 0;}   /* must stay the first statement: the common case is
                                                   a domain boundary asking for the capacity it already
@@ -407,6 +418,8 @@ int resize_particle_storage(int new_maxpart)
   gizmo_gpu_sync_all();
 
   const size_t copy_particles = (size_t) NumPart;
+  const size_t copy_cells = domain_boundary ? (size_t) N_gas : copy_particles;
+  bool particle_rows_ready = false, cell_rows_ready = (new_maxpartgas == 0);
 
   enum {SLOT_P, SLOT_CELLP, SLOT_WAKEUPDIRTY, SLOT_WAKEUPDIRTY_BLOCK, SLOT_WAKEUPDIRTY_QUEUE, SLOT_PROCESSEDFLAG, SLOT_TIMEBIN,
 #ifdef CHIMES
@@ -459,18 +472,20 @@ int resize_particle_storage(int new_maxpart)
           {
             void *slot = P;
             bad = resize_migrate_uvm(&slot, (size_t) new_bytes[s], copy_particles * sizeof(struct particle_data), "particle_soa_P",
-                                     particle_arena_bytes_at(new_maxpart, new_maxpartgas));
+                                     particle_arena_bytes_at(new_maxpart, new_maxpartgas),
+                                     domain_boundary ? &particle_rows_ready : nullptr);
             P = (struct particle_data *) slot;
             failed_what = "P";
           }
           break;
         case SLOT_CELLP:
-          /* The copied range is the particle count, NOT the gas count: with imported ghosts
-           * present a gas record can sit at any index P[] can reach, above the local gas cells. */
+          /* Outside the domain boundary a gas record can sit above the local gas prefix
+           * while ghosts are imported. Full decomposition has only the owned gas prefix. */
           {
             void *slot = CellP;
-            bad = resize_migrate_uvm(&slot, (size_t) new_bytes[s], copy_particles * sizeof(struct gas_cell_data), "particle_soa_CellP",
-                                     particle_arena_bytes_at(new_maxpart, new_maxpartgas));
+            bad = resize_migrate_uvm(&slot, (size_t) new_bytes[s], copy_cells * sizeof(struct gas_cell_data), "particle_soa_CellP",
+                                     particle_arena_bytes_at(new_maxpart, new_maxpartgas),
+                                     domain_boundary ? &cell_rows_ready : nullptr);
             CellP = (struct gas_cell_data *) slot;
             failed_what = "CellP";
           }
@@ -598,6 +613,17 @@ int resize_particle_storage(int new_maxpart)
   All.MaxPartGas = new_maxpartgas;
   gizmo_gpu_sync_all();   /* All is mirrored per GPU translation unit; the capacity must reach
                              those copies before the next kernel reads it */
-  gpu_particles_arena_prefetch_to_device();
+  if(!particle_rows_ready || !cell_rows_ready) {gpu_particles_arena_prefetch_to_device();}
   return 0;
+}
+
+int resize_particle_storage(int new_maxpart)
+{
+  return resize_particle_storage_impl(new_maxpart, false);
+}
+
+int resize_particle_storage_at_domain_boundary(int new_maxpart)
+{
+  if(new_maxpart == All.MaxPart) {return 0;}
+  return resize_particle_storage_impl(new_maxpart, !ghost_pool_is_live() && !force_tree_is_allocated());
 }
