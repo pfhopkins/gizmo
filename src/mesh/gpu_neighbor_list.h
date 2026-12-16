@@ -334,17 +334,25 @@ int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
     return 1;
 }
 
-struct gpu_hii_filtered_cands_t {
-    int64_t *offsets;    /* host [num_src + 1] */
-    int     *cands;      /* host [total_cands] */
-    int64_t  total_cands;
+struct GpuHiiPreparedCand {
+    double r2;
+    double density;
+    double mass;
+    int j;
 };
 
-/* GPU pre-filter for HII_heating_singledomain: keeps only local gas cells
- * passing hii_cell_is_eligible_and_un_ionized_impl and conservative r2 <=
- * rmax^2 * (1 + 1e-12), preserving original per-source walk order and copying
- * only surviving candidate indices to host. Returns 1 if filtered on device,
- * 0 if declined (caller falls back to raw host copy). */
+struct gpu_hii_filtered_cands_t {
+    int64_t            *offsets; /* host [num_src + 1] */
+    GpuHiiPreparedCand *cands;   /* host [total_cands], in provider order */
+    int64_t total_cands;
+    int any_nonfinite_density;
+};
+
+/* Return 1 for a complete device result, 0 to use the legacy provider.
+ * A nonfinite density requires the legacy sweep to retain its per-R_search stop scope. */
+int gpu_hii_walk_and_filter_candidates(int local_count, const double *src_pos_host,
+                                      const double *src_radii_host, int num_src, double uion,
+                                      gpu_hii_filtered_cands_t *out);
 int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                                   const struct particle_data *P_shared,
                                   const struct gas_cell_data *CellP_shared,
