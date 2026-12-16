@@ -794,7 +794,7 @@ static int let_resolve_gpu_orphans(const struct GpuLetOrphanRaw *raw, int n_raw)
 static int g_verify_w1_rc = 0;
 #endif
 
-extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
+static bool let_try_compute_gpu_payload(struct LETPerRankPayload *out)
 {
 #ifdef LET_GPU_VERIFY_BITWISE
     g_verify_w1_rc = -2;
@@ -821,7 +821,7 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
             g_let_unbucketable = 0;
             g_let_unbucketable_first_id = -1;
             g_let_cover_oom = 1;
-            return;
+            return true;
         }
         if(gpu_rc > 0)
         {
@@ -836,7 +836,7 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
                 g_let_unbucketable = 0;
                 g_let_unbucketable_first_id = -1;
                 g_let_cover_oom = 1;
-                return;
+                return true;
             }
             free(gpu_orph);
             gpu_orph = NULL;
@@ -859,7 +859,7 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
                     g_let_unbucketable = 0;
                     g_let_unbucketable_first_id = -1;
                     g_let_cover_oom = 1;
-                    return;
+                    return true;
                 }
             }
             let_compute_local_payload_host(out);
@@ -897,10 +897,10 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
                            ThisTask, gpu_unb, gpu_unb_id, g_let_unbucketable, g_let_unbucketable_first_id);
                     mismatch = 1;
                 }
-                if(mismatch) {fflush(stdout); free(gpu_clus); endrun(90001091); return;}
+                if(mismatch) {fflush(stdout); free(gpu_clus); endrun(90001091); return true;}
             }
             free(gpu_clus);
-            return;
+            return true;
 #else
             *out = gpu_pay;
             g_let_unbucketable = gpu_unb;
@@ -917,10 +917,16 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
                 free(gpu_clus);
                 g_my_clusters_n = 0;
             }
-            return;
+            return true;
 #endif
         }
     }
+    return false;
+}
+
+extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
+{
+    if(let_try_compute_gpu_payload(out)) {return;}
     if(!Nodes_base || !gpu_gravity_tree_ensure_host_aos("let_fallback")) {
         printf("LET cover: rank %d needs host Nodes_base for the staged cover fallback. Stopping.\n", ThisTask);
         fflush(stdout);
@@ -7037,103 +7043,116 @@ void let_phase_report_local(long long out[18])
     }
 }
 
-static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out, int native_eligible, bool allow_direct, bool refreshed)
-{
-    struct LetLeafChainReleaseGuard {
-        ~LetLeafChainReleaseGuard() {
-            gpu_topology_build_release_leaf_chain();
+/* The early setup owns its MPI buffers through the finalize passes. The
+ * blocking path uses the very same admission, payload and cover preparation. */
+struct LetCoverGather {
+    std::vector<int> counts, displs;
+    const void *send = nullptr;
+    void *recv = nullptr;
+    const int *elements = nullptr, *offsets = nullptr;
+    int nsend = 0;
+    size_t extent = 0;
+    bool deferred = false;
+
+    void issue(const void *sb, int ns, void *rb, const int *rc, const int *off,
+               size_t size, bool early, MPI_Request &request)
+    {
+        send = sb; nsend = ns; recv = rb; elements = rc; offsets = off; extent = size;
+        const size_t bytes = size * (size_t) off[NTask];
+        const bool sparse = std::find(rc, rc + NTask, 0) != rc + NTask;
+        const bool power_of_two = (NTask & (NTask - 1)) == 0;
+        /* Keep the existing large/sparse route that works around Cray MPICH's
+         * gather regressions. Its blocking work runs at the normal LET entry. */
+        deferred = !early || bytes > INT_MAX ||
+                   (power_of_two && bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES) ||
+                   (sparse && bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES);
+        if(deferred) {return;}
+        try {
+            counts.resize(NTask);
+            displs.resize(NTask);
+        } catch(const std::bad_alloc &) {
+            /* Allocation must not allow ranks to disagree about the MPI
+             * sequence. Use a record datatype and the existing arrays. */
+            MPI_Datatype record = MPI_DATATYPE_NULL;
+            gizmo_mpi_allgatherv_ensure_elem_type(&record, size);
+            static const char dummy = 0;
+            const int err = MPI_Iallgatherv(ns ? sb : &dummy, ns, record, rb, rc, off,
+                                            record, MPI_COMM_WORLD, &request);
+            if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cover MPI_Iallgatherv");}
+            MPI_Type_free(&record);
+            return;
         }
-    } leaf_chain_release_guard;
-    (void) leaf_chain_release_guard;
+        for(int r = 0; r < NTask; ++r) {
+            counts[r] = (int) (size * rc[r]);
+            displs[r] = (int) (size * off[r]);
+        }
+        static const char dummy = 0;
+        const int err = MPI_Iallgatherv(ns ? sb : &dummy, (int) (size * ns), MPI_BYTE,
+                                        rb, counts.data(), displs.data(), MPI_BYTE, MPI_COMM_WORLD, &request);
+        if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cover MPI_Iallgatherv");}
+    }
 
-#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
-    oth_b0_let_begin();
-#endif
-    for(int k = 0; k < 6; k++) {g_let_phase_t[k] = 0;}
-    g_let_grow_s = 0;
-    for(int k = 0; k < 5; k++) {g_let_inst_build[k] = 0.0;}
-    g_let_open_evals = 0;
-    if(foreign_needed_out) *foreign_needed_out = 0;
-    g_cover_topo_ready = false;   /* owner topologies describe one exchange's clusters */
-    /* Defensive no-op if no foreign-node index range has been established yet -- before the
-     * first tree allocation, or from a restart file that carries none. */
-    if(MaxForeignNodes <= 0 || NTask <= 1) return LET_OK;
-#ifdef LET_GPU_VERIFY_BITWISE
-    const bool try_direct = false;
-    (void)allow_direct;
-    (void)refreshed;
-#else
-    const bool try_direct = allow_direct && NTask > 1 && gizmo_mpi_gpu_direct_enabled();
-#endif
-    const double t_phase_start = my_second();
-    double t_setup_pay_end = t_phase_start, t_setup_meta_end = t_phase_start;
+    void finish() const
+    {
+        if(deferred) {gizmo_mpi_allgatherv_typed(send, nsend, recv, elements, offsets, extent, MPI_COMM_WORLD);}
+    }
+};
 
-    g_let_pack_oom = 0;   /* fresh status for this exchange */
-    g_cover_topo_ready = false;   /* owner topologies describe one exchange's clusters */
-    g_let_export_slot_epoch = g_let_slot_rearrange_epoch;
+struct LetTreeSetup {
+    std::vector<LETPerRankPayload> payloads;
+    LetCoverGather gathers[3];
+    MPI_Request requests[3] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+    let_exchange_status_t status = LET_OK;
+    bool prepared = false, topology_deferred = false, owner_topology = false, issued = false;
+    bool membership_invalid = false;
+    double payload_s = 0, metadata_s = 0;
 
-    /* Reset foreign count -- fresh LET each tree-build cycle */
-    Numforeignnodes = 0;
-    g_let_malformed_singleton = 0; g_let_malformed_singleton_first = -1;
-    g_let_kicked_records = 0;      g_let_kicked_records_first = -1;
-    g_let_leaves_plain = 0; g_let_leaves_rt = 0; g_let_leaves_compact = 0; g_let_leaves_full = 0;
+    void wait()
+    {
+        if(!issued) {return;}
+        const double start = my_second();
+        const int err = MPI_Waitall(3, requests, MPI_STATUSES_IGNORE);
+        if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cover MPI_Waitall");}
+        issued = false;
+        metadata_s += timediff(start, my_second());
+    }
+};
 
-    /* The horizon the import is pruned against: tree_lifetime_compute, once per build in force_treebuild. */
+static LetTreeSetup g_early_let_setup;
 
-    /* The foreign-leaf identity sidecar needs no reset here: it is zeroed when it is allocated
-     * (with the tree, or by force_tree_grow_foreign_storage below for a larger import), the install
-     * writes every slot of this exchange's import, and a slot past the import is reachable from
-     * no node. */
-
-    /* All-local receiver cover (WHICH particles): the payload worst-case scalars
-     * (min_OldAcc/soft/sink) still cover ALL of R's particles, not just active ones,
-     * so inactive / TREECOL / RT consumers stay complete (an active-only cover would
-     * silently drop them).
-     * Note this is ORTHOGONAL to the per-topleaf cover GEOMETRY (how the boxes are
-     * grouped) that the pack now uses: per-topleaf refines min_dist selectivity while
-     * this all-local scalar cover keeps completeness. The shared cell predicate
-     * (conservative + walk-consistent) + the self-sizing foreign arena keep it safe. */
-    struct LETPerRankPayload my_payload = {};
+static let_exchange_status_t let_prepare_tree_setup(LetTreeSetup &setup, int native_eligible,
+                                                    bool try_direct, bool allow_direct, bool early)
+{
+    const double start = my_second();
+    LETPerRankPayload my_payload = {};
     const bool missing_staged_aos = !try_direct &&
         (!gpu_gravity_tree_ensure_host_aos("let_fallback") || !let_has_host_aos());
-    if(!missing_staged_aos) {let_compute_local_payload(&my_payload);}
-
-    /* Collectively verify local cover construction and LET_payloads arena room before
-     * allocating or entering let_exchange_payloads so no rank hard-exits while peers wait.
-     * Distinguish host heap OOM (g_let_cover_oom == 1 -> LET_COVER_OOM) from Base arena
-     * refusal (g_let_cover_oom == 2 or !pay_arena_ok -> LET_ARENA_SHORT). */
-    const size_t pay_bytes = gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(struct LETPerRankPayload));
-    const int pay_arena_ok = gizmo_alloc_fits_this_rank(pay_bytes, 1) ? 1 : 0;
-    int pay_fail_local[] = {g_let_cover_oom == 1, g_let_cover_oom == 2 || !pay_arena_ok, missing_staged_aos};
-    int pay_fail_all[3] = {};
-    MPI_Allreduce(pay_fail_local, pay_fail_all, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    bool declined = false;
+    if(early) {
+        declined = gizmo_controlled_stop_local_reason() || !let_try_compute_gpu_payload(&my_payload);
+    } else if(!missing_staged_aos) {
+        let_compute_local_payload(&my_payload);
+    }
+    int alloc_failed = 0;
+    if(!declined && !missing_staged_aos) {
+        try {setup.payloads.resize(NTask);}
+        catch(const std::bad_alloc &) {alloc_failed = 1;}
+    }
+    int pay_fail_local[] = {!declined && (g_let_cover_oom == 1 || alloc_failed),
+                            !declined && g_let_cover_oom == 2, missing_staged_aos, declined};
+    int pay_fail_all[4] = {};
+    MPI_Allreduce(pay_fail_local, pay_fail_all, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(pay_fail_all[3]) {return LET_OK;}
+    setup.prepared = true;
     if(pay_fail_all[2]) {
         let_stop_missing_host_aos(allow_direct ? "staged exchange" : "capacity-refused retry");
         return LET_UNPACK_INTERNAL;
     }
-    if(pay_fail_all[0] || pay_fail_all[1])
-    {
-        if(g_let_cover_oom == 0 && !pay_arena_ok)
-        {
-            if(pay_bytes > FreeBytes)
-            {
-                printf("LET pack: rank %d cannot allocate LET_payloads (%g MB requested, %g MB arena free).\n",
-                       ThisTask, (double) pay_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
-            }
-            else
-            {
-                printf("LET pack: rank %d lacks a free arena block-table slot for LET_payloads (%g MB requested, %g MB arena free).\n",
-                       ThisTask, (double) pay_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
-            }
-            fflush(stdout);
-        }
-        return pay_fail_all[0] ? LET_COVER_OOM : LET_ARENA_SHORT;
-    }
-
-    struct LETPerRankPayload *all_payloads =
-        (struct LETPerRankPayload *) mymalloc("LET_payloads", NTask * sizeof(struct LETPerRankPayload));
+    if(pay_fail_all[0] || pay_fail_all[1]) {return pay_fail_all[0] ? LET_COVER_OOM : LET_ARENA_SHORT;}
+    auto *all_payloads = setup.payloads.data();
     let_exchange_payloads(&my_payload, all_payloads);
-    t_setup_pay_end = my_second();
+    const double meta_start = my_second();
+    setup.payload_s = timediff(start, meta_start);
 
     /* Agree on cover receive-table allocation, unbucketable particles and arena
      * preflight in one reduction before either cover gather. */
@@ -7225,7 +7244,8 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
             + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
-        const int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
+        const int meta_ok = early ? force_tree_let_metadata_fits(meta_bytes, 7)
+                                  : gizmo_alloc_fits_this_rank(meta_bytes, 7);
 
         /* Owner topologies are optional: a rank that cannot hold them opts every rank out. */
         bool topo_planned = false;
@@ -7243,9 +7263,9 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         long long prep_all[7] = {};
         MPI_Allreduce(prep_local, prep_all, 7, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
         owner_topo = topo_planned && prep_all[5] == 0 && prep_all[6] > 0;
-        if(prep_all[0] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
-        if(prep_all[1] == 2 || prep_all[2] == 2) { myfree(all_payloads); return LET_UNPACK_INTERNAL; }
-        if(prep_all[1] > 0 || prep_all[2] > 0) { myfree(all_payloads); return LET_COVER_OOM; }
+        if(prep_all[0] > 0) { return LET_COVER_OOM; }
+        if(prep_all[1] == 2 || prep_all[2] == 2) { return LET_UNPACK_INTERNAL; }
+        if(prep_all[1] > 0 || prep_all[2] > 0) { return LET_COVER_OOM; }
         if(prep_all[3] > 0)
         {
             if(g_let_unbucketable > 0)
@@ -7253,8 +7273,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                        "reached NO topleaf -- tree-topology corruption. Stopping.\n",
                        ThisTask, g_let_unbucketable, g_let_unbucketable_first_id);
             fflush(stdout);
-            endrun(90000094);
-            myfree(all_payloads);
+            setup.membership_invalid = true;
             return LET_UNPACK_INTERNAL;
         }
         if(prep_all[4] > 0)
@@ -7273,30 +7292,119 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                 }
                 fflush(stdout);
             }
-            myfree(all_payloads);
             return LET_ARENA_SHORT;
         }
     }
+    setup.owner_topology = owner_topo;
     if(total_clusters > 0) {
-        gizmo_mpi_allgatherv_typed(g_my_clusters, g_my_clusters_n,
-                                   g_cluster_all, g_cluster_rc, g_cluster_off,
-                                   sizeof(struct LETClusterWire), MPI_COMM_WORLD);
+        setup.gathers[0].issue(g_my_clusters, g_my_clusters_n, g_cluster_all, g_cluster_rc,
+                               g_cluster_off, sizeof(LETClusterWire), early, setup.requests[0]);
     }
     if(total_orphans > 0) {
-        gizmo_mpi_allgatherv_typed(g_my_orphans, g_my_orphans_n,
-                                   g_orphan_all, g_orphan_rc, g_orphan_off,
-                                   sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
+        setup.gathers[1].issue(g_my_orphans, g_my_orphans_n, g_orphan_all, g_orphan_rc,
+                               g_orphan_off, sizeof(LETOrphanRecord), early, setup.requests[1]);
     }
-    if(owner_topo) {
+    /* Orphan topology uses geometry from the pseudo publication. Its gather
+     * can start here only when no rank needs that geometry. */
+    setup.topology_deferred = owner_topo && early && total_orphans > 0;
+    if(owner_topo && !setup.topology_deferred) {
+        const double t_owner = my_second();
+        let_owner_cover_build();
+        g_let_cover_owner_s += timediff(t_owner, my_second());
+        setup.gathers[2].issue(g_my_cover_topo.data(), (int) g_my_cover_topo.size(),
+                               g_cover_topo_all, g_cover_topo_rc.data(), g_cover_topo_off.data(),
+                               sizeof(int), early, setup.requests[2]);
+    }
+    setup.issued = early;
+    setup.metadata_s = timediff(meta_start, my_second());
+    return LET_OK;
+}
+
+void let_begin_treebuild_setup(int native_eligible)
+{
+#if defined(LET_GPU_VERIFY_BITWISE)
+    (void) native_eligible;
+#else
+    if(NTask <= 1 || MaxForeignNodes <= 0 || gizmo_gpu_is_host_backend() || !gizmo_mpi_gpu_direct_enabled()) {return;}
+    auto &setup = g_early_let_setup;
+    setup = {};
+    setup.status = let_prepare_tree_setup(setup, native_eligible, true, true, true);
+#endif
+}
+
+void let_wait_treebuild_setup()
+{
+    g_early_let_setup.wait();
+}
+
+static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out, int native_eligible, bool allow_direct, bool refreshed)
+{
+    struct LetLeafChainReleaseGuard {
+        ~LetLeafChainReleaseGuard() {
+            gpu_topology_build_release_leaf_chain();
+        }
+    } leaf_chain_release_guard;
+    (void) leaf_chain_release_guard;
+
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    oth_b0_let_begin();
+#endif
+    for(int k = 0; k < 6; k++) {g_let_phase_t[k] = 0;}
+    g_let_grow_s = 0;
+    for(int k = 0; k < 5; k++) {g_let_inst_build[k] = 0.0;}
+    g_let_open_evals = 0;
+    if(foreign_needed_out) *foreign_needed_out = 0;
+    g_cover_topo_ready = false;   /* owner topologies describe one exchange's clusters */
+    /* Defensive no-op if no foreign-node index range has been established yet -- before the
+     * first tree allocation, or from a restart file that carries none. */
+    if(MaxForeignNodes <= 0 || NTask <= 1) return LET_OK;
+#ifdef LET_GPU_VERIFY_BITWISE
+    const bool try_direct = false;
+    (void)allow_direct;
+    (void)refreshed;
+#else
+    const bool try_direct = allow_direct && NTask > 1 && gizmo_mpi_gpu_direct_enabled();
+#endif
+    const double t_phase_start = my_second();
+
+    g_let_pack_oom = 0;   /* fresh status for this exchange */
+    g_cover_topo_ready = false;   /* owner topologies describe one exchange's clusters */
+    g_let_export_slot_epoch = g_let_slot_rearrange_epoch;
+
+    /* Reset foreign count -- fresh LET each tree-build cycle */
+    Numforeignnodes = 0;
+    g_let_malformed_singleton = 0; g_let_malformed_singleton_first = -1;
+    g_let_kicked_records = 0;      g_let_kicked_records_first = -1;
+    g_let_leaves_plain = 0; g_let_leaves_rt = 0; g_let_leaves_compact = 0; g_let_leaves_full = 0;
+
+    /* The horizon the import is pruned against: tree_lifetime_compute, once per build in force_treebuild. */
+
+    /* The foreign-leaf identity sidecar needs no reset here: it is zeroed when it is allocated
+     * (with the tree, or by force_tree_grow_foreign_storage below for a larger import), the install
+     * writes every slot of this exchange's import, and a slot past the import is reachable from
+     * no node. */
+
+    LetTreeSetup setup;
+    if(allow_direct) {std::swap(setup, g_early_let_setup);}
+    if(!setup.prepared) {setup.status = let_prepare_tree_setup(setup, native_eligible, try_direct, allow_direct, false);}
+    if(setup.status != LET_OK) {
+        if(setup.membership_invalid) {endrun(90000094);}
+        return setup.status;
+    }
+    setup.wait();
+    auto *all_payloads = setup.payloads.data();
+    const double meta_start = my_second();
+    for(const auto &gather : setup.gathers) {gather.finish();}
+    if(setup.topology_deferred) {
         const double t_owner = my_second();
         let_owner_cover_build();
         g_let_cover_owner_s += timediff(t_owner, my_second());
         gizmo_mpi_allgatherv_typed(g_my_cover_topo.data(), (int) g_my_cover_topo.size(),
                                    g_cover_topo_all, g_cover_topo_rc.data(), g_cover_topo_off.data(),
                                    sizeof(int), MPI_COMM_WORLD);
-        g_cover_topo_ready = true;
     }
-    t_setup_meta_end = my_second();
+    g_cover_topo_ready = setup.owner_topology;
+    setup.metadata_s += timediff(meta_start, my_second());
     const double t_phase_pack = my_second();
     g_let_phase_t[0] = timediff(t_phase_start, t_phase_pack);
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
@@ -7548,7 +7656,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         myfree(send_payload_bytes);
         myfree(send_kinds_per_rank);
         myfree(send_per_rank);
-        myfree(all_payloads);
+
         return LET_UNPACK_INTERNAL;
     }
 #ifndef SUBFIND
@@ -8023,9 +8131,8 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                        native_rc < 0 ? (long long) native_output.invalid_count : 0, native_output.invalid,
                        direct ? &direct_windows : nullptr, &direct_capacity_refused);
     if(!direct_capacity_refused) {
-        g_let_setup_split[0] += timediff(t_phase_start, t_setup_pay_end);
-        g_let_setup_split[1] += timediff(t_setup_pay_end, t_setup_meta_end);
-        g_let_setup_split[2] += timediff(t_setup_meta_end, t_phase_pack);
+        g_let_setup_split[0] += setup.payload_s;
+        g_let_setup_split[1] += setup.metadata_s;
     }
     if(direct && exch_status == LET_OK && native_output.peers) {
         if(ThisTask == 0) {
@@ -8119,7 +8226,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     myfree(send_payload_bytes);
     myfree(send_kinds_per_rank);
     myfree(send_per_rank);
-    myfree(all_payloads);
+
     /* Worst-status wins: a send-buffer malloc failure (g_let_pack_oom) is not
      * fixable by a larger foreign arena, so it outranks a retryable overflow. */
     g_let_phase_t[2] = timediff(t_phase_xchg, my_second());

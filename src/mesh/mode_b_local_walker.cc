@@ -554,6 +554,10 @@ void mode_b_host_walk_lease(void)
     (void) gpu_gravity_tree_ensure_host_aos("mode_b_walk_prepare");
 }
 
+static unsigned long long g_mode_b_lazy_materializations = 0;
+
+unsigned long long mode_b_host_tree_lazy_materializations(void) {return g_mode_b_lazy_materializations;}
+
 void mode_b_host_tree_ensure_for_host_fallback(void)
 {
     if(mode_b_host_tree_view_if_ready() != nullptr) {return;}
@@ -561,6 +565,7 @@ void mode_b_host_tree_ensure_for_host_fallback(void)
     if(omp_in_parallel()) {return;}
 #endif
     mode_b_host_tree_build();
+    if(mode_b_host_tree_view_if_ready()) {++g_mode_b_lazy_materializations;}
     mode_b_host_walk_lease();
 }
 

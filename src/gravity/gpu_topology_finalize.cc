@@ -741,6 +741,9 @@ extern "C" void gpu_tree_copy_device_bytes(void *dst_shared, const void *src_sha
  * direct GPU streaming writes, and never pollutes neighboring SharedSpace suballocations
  * (where host-preferred cudaMemAdvise breaks .gpu-scope atomics on sm_100).
  * Freed via gpu_mode_b_host_tree_free() from mode_b_host_tree_free() and gizmo_kokkos_finalize(). */
+/* Split prep packs only the top prefix, even when no full host tree is leased. */
+static ModeBHostNode *s_mbht_top_nodes = NULL;
+static size_t         s_mbht_top_cap   = 0;
 static ModeBHostNode *s_mbht_nodes    = NULL;
 static int           *s_mbht_nextnode = NULL;
 static int           *s_mbht_father   = NULL;
@@ -768,8 +771,9 @@ static void mbht_free_pinned(void *ptr)
 
 extern "C" void gpu_mode_b_host_tree_free(void)
 {
-    if(!s_mbht_nodes && !s_mbht_nextnode && !s_mbht_father) {return;}
+    if(!s_mbht_top_nodes && !s_mbht_nodes && !s_mbht_nextnode && !s_mbht_father) {return;}
     Kokkos::fence();
+    if(s_mbht_top_nodes) {mbht_free_pinned(s_mbht_top_nodes); s_mbht_top_nodes = NULL; s_mbht_top_cap = 0;}
     if(s_mbht_nodes)    {mbht_free_pinned(s_mbht_nodes);    s_mbht_nodes    = NULL; s_mbht_nodes_cap = 0;}
     if(s_mbht_nextnode) {mbht_free_pinned(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap  = 0;}
     if(s_mbht_father)   {mbht_free_pinned(s_mbht_father);   s_mbht_father   = NULL; s_mbht_fath_cap  = 0;}
@@ -812,6 +816,42 @@ static KOKKOS_INLINE_FUNCTION void gpu_mode_b_pack_one_node_soa(struct ModeBHost
     const size_t hb = (size_t) k * 6ULL;
     for(int t = 0; t < 6; t++) {dst.hmax_per_type[t] = (double) soa.hmax_per_type[hb + (size_t) t];}
     dst.hmax       = (double) soa.hmax[k];
+}
+
+extern "C" int gpu_mode_b_pack_top_nodes(struct ModeBHostNode *out, int count)
+{
+    const auto *soa = gpu_gravity_tree_soa();
+    if(!out || count <= 0 || count > NTopnodes || !soa || !soa->center || !soa->len ||
+       !soa->node_ti || !soa->vmax || !soa->divVmax || !soa->hmax || !soa->nextnode ||
+       !soa->sibling || !soa->father || !soa->bitflags || !soa->hmax_per_type ||
+       count > soa->hmax_per_type_cap || count > gpu_gravity_tree_capacity() ||
+       !gpu_gravity_tree_valid()) {return -1;}
+    const int chunk = std::min(count, 65536);
+    if((size_t) chunk > s_mbht_top_cap) {
+        auto *grown = static_cast<ModeBHostNode *>(mbht_alloc_pinned((size_t) chunk * sizeof(ModeBHostNode),
+                                                                   "mode_b_top_nodes"));
+        if(!grown) {return -1;}
+        mbht_free_pinned(s_mbht_top_nodes);
+        s_mbht_top_nodes = grown;
+        s_mbht_top_cap = chunk;
+    }
+    ModeBHostNode *const stage = s_mbht_top_nodes;
+    const auto mirror = *soa;
+    const Kokkos::DefaultExecutionSpace exec;
+    int rc = 0;
+    try {
+        for(int first = 0; first < count; first += chunk) {
+            const int n = std::min(chunk, count - first);
+            Kokkos::parallel_for("mode_b_pack_top_nodes",
+                                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n),
+                                KOKKOS_LAMBDA(int i) {gpu_mode_b_pack_one_node_soa(stage[i], mirror, first + i);});
+            exec.fence("mode_b_pack_top_nodes");
+            memcpy(out + first, stage, (size_t) n * sizeof(ModeBHostNode));
+        }
+    } catch(...) {
+        rc = topo_finalize_handle_exception("gpu_mode_b_pack_top_nodes", "compact pack failed");
+    }
+    return rc ? rc : gizmo_gpu_check_last_error("gpu_mode_b_pack_top_nodes", count);
 }
 
 extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
@@ -859,8 +899,10 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
     const int *src_fath = Father;
     const int n_copy = (n_part_copy < 0) ? 0 : ((n_part_copy > tree_slots) ? tree_slots : n_part_copy);
     struct gpu_gravity_tree_soa_t *soa_ptr = gpu_gravity_tree_soa();
-    /* the mirror when the node arrays are host-resident, and always while the host AoS is retired */
-    const bool use_soa = ((!gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale())
+    /* Acquire the current image. Host hmax, kicks and lazy drifts can
+     * change the restored AoS before their dirty SoA slots are published. */
+    const bool aos_stale = gpu_gravity_tree_host_aos_stale();
+    const bool use_soa = (aos_stale
                           && soa_ptr && gpu_gravity_tree_valid()
                           && num_nodes <= gpu_gravity_tree_capacity()
                           && soa_ptr->center && soa_ptr->len && soa_ptr->vmax && soa_ptr->node_ti
@@ -868,7 +910,7 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
                           && soa_ptr->father && soa_ptr->divVmax && soa_ptr->hmax
                           && soa_ptr->hmax_per_type && num_nodes <= soa_ptr->hmax_per_type_cap);
     /* The AoS is unwritten and the mirror cannot serve: decline (the host fallback build takes the lease). */
-    if(!use_soa && gpu_gravity_tree_host_aos_stale()) {return -1;}
+    if(!use_soa && aos_stale) {return -1;}
     const struct gpu_gravity_tree_soa_t soa_v = use_soa ? *soa_ptr : (struct gpu_gravity_tree_soa_t){0};
 
     try {

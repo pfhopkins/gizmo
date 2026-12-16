@@ -103,6 +103,8 @@ void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *
  * streams compact 128 B ModeBHostNode + (Nextnode, Father) directly from HBM into grow-only
  * host-preferred SharedSpace buffers. Returns 0 on success, -1 on non-GPU / OOM fallback. */
 struct ModeBHostNode;
+/* Copy just the replicated top tree for the SRM sender's live-bound preparation. */
+int   gpu_mode_b_pack_top_nodes(struct ModeBHostNode *out, int count);
 int   gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
                                 int num_nodes, int tree_slots, int ntopleaves, int n_part_copy);
 int   gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_nodes, const int *node_list_dev,

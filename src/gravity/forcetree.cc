@@ -386,7 +386,7 @@ static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal
  * via force_bump_hmax_refresh_generation(). */
 static long g_force_treebuild_generation = 0;
 static double g_pub_pseudo_s = 0, g_pub_allred_s = 0, g_pub_scatter_s = 0, g_pub_fin_s = 0;
-static double g_pub_resum_s = 0, g_pub_shadow_s = 0, g_pub_stop_s = 0, g_pub_modeb_s = 0, g_pub_srm_s = 0;
+static double g_pub_resum_s = 0, g_pub_shadow_s = 0, g_pub_stop_s = 0, g_pub_srm_s = 0;
 static long g_force_hmax_refresh_generation = 0;
 long force_treebuild_generation(void)        { return g_force_treebuild_generation; }
 long force_hmax_refresh_generation(void)      { return g_force_hmax_refresh_generation; }
@@ -729,6 +729,10 @@ let_build_attempt:
      * kernels (e.g. leaf_chain_materialize reading unthreaded Nextnode[]),
      * while every rank meets at the single collective treebuild:after_leaf_materialize
      * poll below before any downstream host/pseudo/LET work. */
+    g_tree_lifetime_valid = 0;   /* one rank-uniform horizon per new tree */
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+    tree_lifetime_compute();
+#endif
     const double t_gpu_fin = my_second();
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_finalize_father(Numnodestree, /*complete=*/0) != 0) {endrun(90000065);}
     /* Every further member of a multi-particle leaf takes the same father as its head. Must precede
@@ -739,6 +743,11 @@ let_build_attempt:
      * establishes the particle Father[] links this walks, and the pseudo-particle exchange further
      * down is what carries a grown top-leaf length to the other ranks, so it belongs between them. */
     if(!gizmo_controlled_stop_local_reason() && gpu_topology_grow_retained_paths() != 0) {endrun(90000090);}
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+    /* Payload geometry needs the retained-path lengths and complete Father
+     * chains. Moments, nextnode and leaf threading are independent. */
+    let_begin_treebuild_setup(mp == NULL && npart == NumPart);
+#endif
     /* On discrete non-coherent GPUs (!GPU_TREE_PASSES_ON_DEVICE), keep Nodes_base/Extnodes_base
      * host-resident throughout force_treebuild: skip per-stage GPU AoS writebacks and instead
      * pack all NODE/extNODE fields on device in 65536-node HBM chunks + D2H DMA once at the end. */
@@ -804,14 +813,13 @@ let_build_attempt:
     if(!gizmo_controlled_stop_local_reason()) {
         (void) force_exchange_pseudodata_preflight_local(force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank));
     }
-    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
-    /* Non-blocking overlap: post the pseudo-data Iallgathervs first, then run the
-     * LET MPI round concurrently, then wait/unpack pseudo-data and resum.
-     * LET pack reads local moments independently of the foreign pseudo exchange. */
-    g_tree_lifetime_valid = 0;   /* a new tree: its horizon is computed by its first user (one collective) */
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-    tree_lifetime_compute();   /* the LET plans for it in every build; the source-reach map reuses it */
+    /* A controlled stop can finalize MPI in the poll below. Drain the
+     * already-posted requests on all ranks before entering that poll. */
+    let_wait_treebuild_setup();
 #endif
+    gizmo_exit_bad_stop_if_requested("treebuild:after_leaf_materialize");
+    /* Pseudo-data communication overlaps the LET pack and install. */
     force_exchange_pseudodata_issue();
 #ifdef OTH_P0_SCOREBOARD
     const double oth_let_t0 = my_second();
@@ -995,9 +1003,6 @@ let_build_attempt:
         if(ThisTask == 0) {++oth_b0_counts[OTH_B0_BUILDS];}
 #endif
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        if(!not_whole_tree_any && pseudo_ok) {
-            t_pub_part = my_second(); mode_b_host_tree_build(); g_pub_modeb_s += timediff(t_pub_part, my_second());
-        }
         t_pub_part = my_second();
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
         g_pub_srm_s += timediff(t_pub_part, my_second());
@@ -1078,10 +1083,10 @@ let_build_attempt:
                host_topo_s, gpu_fin_s, aos_hmax_s, pub_s,
                tree_phase_cum[0], tree_phase_cum[1], tree_phase_cum[2], tree_phase_cum[3]);
         const double pub_other_s = tree_phase_cum[3] - (g_pub_pseudo_s + g_pub_allred_s + g_pub_scatter_s
-            + g_pub_fin_s + g_pub_resum_s + g_pub_shadow_s + g_pub_stop_s + g_pub_modeb_s + g_pub_srm_s);
-        printf(" ..Tree pub split (rank0, cum s): pseudo %.2f allred %.2f scatter %.2f fin %.2f resum %.2f shadow %.2f stop=%.2f modeb %.2f srm %.2f other %.2f | lazy_mat=%llu\n",
+            + g_pub_fin_s + g_pub_resum_s + g_pub_shadow_s + g_pub_stop_s + g_pub_srm_s);
+        printf(" ..Tree pub split (rank0, cum s): pseudo %.2f allred %.2f scatter %.2f fin %.2f resum %.2f shadow %.2f stop=%.2f srm %.2f other %.2f | lazy_mat=%llu foreign_aos_mat=%llu\n",
                g_pub_pseudo_s, g_pub_allred_s, g_pub_scatter_s, g_pub_fin_s, g_pub_resum_s,
-               g_pub_shadow_s, g_pub_stop_s, g_pub_modeb_s, g_pub_srm_s, pub_other_s, let_foreign_aos_mat_count());
+               g_pub_shadow_s, g_pub_stop_s, g_pub_srm_s, pub_other_s, mode_b_host_tree_lazy_materializations(), let_foreign_aos_mat_count());
 #ifdef OTH_P0_SCOREBOARD
         static long long builds;
         if(++builds <= 3 || builds % 5 == 0) {
@@ -1770,6 +1775,17 @@ static int force_exchange_pseudodata_total_leaves(int segments)
         }
     }
     return total_leaves;
+}
+
+bool force_tree_let_metadata_fits(size_t bytes, int blocks)
+{
+    /* The early LET check runs before pseudo's four persistent Base-arena
+     * allocations. Reserve their exact rounded sizes in the same check.
+     * Sink count/displacement scratch drains before LET starts packing. */
+    const int leaves = force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank);
+    const size_t pseudo_bytes = gizmo_mymalloc_rounded_size((size_t) std::max(1, leaves) * sizeof(struct DomainNODE))
+                              + 3 * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
+    return gizmo_alloc_fits_this_rank(bytes + pseudo_bytes, blocks + 4);
 }
 
 static int force_exchange_pseudodata_preflight_local(int total_leaves)
@@ -5898,7 +5914,6 @@ void force_refresh_node_moments(void)
             if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088); pseudo_ok = 0;}
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000089); pseudo_ok = 0;}
         }
-        if(pseudo_ok) {mode_b_host_tree_build();}
         source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");
