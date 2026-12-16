@@ -62,17 +62,12 @@
 #include "../mesh/gpu_dirty_tracker.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "drift_particle_functions.h"
-/* Match the host and HIP kick's multiply/add rounding at all active counts. */
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#elif defined(__GNUC__) && !defined(__CUDACC__)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
 #pragma GCC push_options
 #pragma GCC optimize ("fp-contract=off")
 #endif
 #include "kick_functions.h"
-#if defined(__clang__)
-#pragma clang fp contract(on)
-#elif defined(__GNUC__) && !defined(__CUDACC__)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
 #pragma GCC pop_options
 #endif
 #include "../galaxy_sf/sfr_eval_core.h"

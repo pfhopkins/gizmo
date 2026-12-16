@@ -6,17 +6,12 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #undef KOKKOS_INLINE_FUNCTION
-/* Match the host and HIP kick's multiply/add rounding at all active counts. */
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#elif defined(__GNUC__) && !defined(__CUDACC__)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
 #pragma GCC push_options
 #pragma GCC optimize ("fp-contract=off")
 #endif
 #include "kick_functions.h" /* do_the_kick_impl, do_kick_for_extra_physics_impl, set_predicted_quantities_for_extra_physics_impl */
-#if defined(__clang__)
-#pragma clang fp contract(on)
-#elif defined(__GNUC__) && !defined(__CUDACC__)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
 #pragma GCC pop_options
 #endif
 #include "../system/gpu_particles_arena.h"

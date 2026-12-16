@@ -180,6 +180,7 @@ struct ForceKickChildren {
 struct ForceKickClaims {
     int count, top_count, invalid;
 };
+static_assert(sizeof(ForceKickClaims) == 12, "unexpected kick claim transfer size");
 
 struct ForceKickModeB {
     int *counts = nullptr;
@@ -200,6 +201,7 @@ struct ForceKickModeB {
 };
 
 static ForceKickDeviceBuffer<int> kick_work;
+static ForceKickDeviceBuffer<ForceKickClaims> kick_claims;
 static ForceKickDeviceBuffer<TopNodeKick> kick_payload;
 static ForceKickDeviceBuffer<ForceKickChildren> kick_children;
 static ForceKickDeviceBuffer<DomainKickPacked> kick_send;
@@ -211,7 +213,7 @@ static DomainKickPacked *kick_send_host = nullptr;
 static size_t kick_send_host_cap = 0;
 static long kick_children_generation = -1;
 static unsigned int kick_claim_epoch = 0;
-static ForceKickClaims *kick_claims = nullptr;
+static ForceKickClaims *kick_claims_host = nullptr;
 static int kick_children_base = -1, kick_children_n = 0, kick_children_ntop = 0;
 static const int *kick_children_father = nullptr;
 static constexpr size_t FORCE_KICK_RETAIN_CAP = 64ULL * 1024ULL * 1024ULL;
@@ -256,7 +258,7 @@ static_assert(std::is_trivially_copyable<DomainKickPacked>::value, "MPI kick rec
 
 static struct {
     long long gpu_calls, legacy_gpu_calls, host_calls, host_lazy_refusals, stage3_gpu_calls;
-    long long wave65a_attempts, wave65a_local_applies;
+    long long wave65a_attempts, wave65a_local_applies, sparse_table_miss;
     double stage1_s, drift_s, kern_a_s, kern_b_s, kern_c_s, modeb_s, stage3_apply_s;
     size_t hbm_bytes;
 } kick_diag;
@@ -278,11 +280,11 @@ void gpu_force_update_diag(bool on_gpu, bool legacy_gpu, bool host_lazy_refusal)
     if((kick_diag.gpu_calls + kick_diag.host_calls) % 100 != 0) {return;}
 #endif
     printf(" ..fut_gpu_diag rank0 gpu_calls=%lld legacy_gpu_calls=%lld host_calls=%lld host_lazy_refusals=%lld "
-           "wave65a_attempts=%lld wave65a_local_applies=%lld "
+           "wave65a_attempts=%lld wave65a_local_applies=%lld sparse_table_miss=%lld "
            "stage1_s=%.6f drift_s=%.6f kern_a_s=%.6f kern_b_s=%.6f kern_c_s=%.6f modeb_s=%.6f "
            "stage3_gpu_calls=%lld stage3_apply_s=%.6f req_hbm_mb=%.3f\n",
            kick_diag.gpu_calls, kick_diag.legacy_gpu_calls, kick_diag.host_calls, kick_diag.host_lazy_refusals,
-           kick_diag.wave65a_attempts, kick_diag.wave65a_local_applies,
+           kick_diag.wave65a_attempts, kick_diag.wave65a_local_applies, kick_diag.sparse_table_miss,
            kick_diag.stage1_s, kick_diag.drift_s, kick_diag.kern_a_s, kick_diag.kern_b_s,
            kick_diag.kern_c_s, kick_diag.modeb_s, kick_diag.stage3_gpu_calls,
            kick_diag.stage3_apply_s, (double)kick_diag.hbm_bytes / 1.e6);
@@ -291,7 +293,7 @@ void gpu_force_update_diag(bool on_gpu, bool legacy_gpu, bool host_lazy_refusal)
 static void force_kick_hbm_high_water()
 {
     size_t bytes = kick_work.bytes() + kick_payload.bytes() + kick_children.bytes()
-                 + kick_send.bytes() + kick_modeb.bytes();
+                 + kick_send.bytes() + kick_modeb.bytes() + kick_claims.bytes();
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
     bytes += kick_rt.bytes();
 #endif
@@ -596,14 +598,14 @@ bool gpu_force_update_tree_wave65a(void)
             if(!kick_send_host) {return false;}
         }
 
-        const bool children_ready = kick_children_generation == force_treebuild_generation()
+        const long generation = force_treebuild_generation();
+        const bool children_ready = kick_children_generation == generation
                                      && kick_children_base == base && kick_children_n == n
                                      && kick_children_ntop == ntop && kick_children_father == parents;
         if(!children_ready) {
-            /* Tiny updates must never build an all-node table on demand. */
-            if(sparse || !force_kick_prepare_children(base, n, ntop, parents, nodes,
-                                                      in_mirror ? soa->bitflags : nullptr,
-                                                      force_treebuild_generation())) {return false;}
+            if(sparse) {kick_diag.sparse_table_miss++;}
+            if(!force_kick_prepare_children(base, n, ntop, parents, nodes,
+                                            in_mirror ? soa->bitflags : nullptr, generation)) {return false;}
         }
         auto *children = kick_children.data;
         int *direct = kick_work.data;
@@ -613,20 +615,31 @@ bool gpu_force_update_tree_wave65a(void)
         auto *payload = kick_payload.data;
         int nuniq = 0, nsend = 0;
         unsigned int epoch = 0;
+        const Kokkos::DefaultExecutionSpace exec;
         if(sparse) {
-            if(!kick_claims) {
-                kick_claims = static_cast<ForceKickClaims *>(
-                    gizmo_gpu_alloc_shared(sizeof(ForceKickClaims), "force_kick_claims"));
-                if(!kick_claims) {return false;}
+            if(!kick_claims.reserve(1, "force_kick_claims")) {return false;}
+            if(!kick_claims_host) {
+                kick_claims_host = static_cast<ForceKickClaims *>(
+                    gizmo_gpu_alloc_pinned_host(sizeof(ForceKickClaims), "force_kick_claims_host"));
+                if(!kick_claims_host) {return false;}
             }
             if(kick_claim_epoch == UINT_MAX) {
-                Kokkos::parallel_for("gpu_force_kick_recycle_epochs", n, KOKKOS_LAMBDA(int k) {children[k].epoch = 0;});
+                Kokkos::parallel_for("gpu_force_kick_recycle_epochs", Kokkos::RangePolicy<>(exec, 0, n),
+                                     KOKKOS_LAMBDA(int k) {children[k].epoch = 0;});
                 kick_claim_epoch = 0;
             }
             epoch = ++kick_claim_epoch;
-            auto *claims = kick_claims;
-            *claims = {};
-            Kokkos::parallel_for("gpu_force_kick_claim_active_ancestors", nactive, KOKKOS_LAMBDA(int i) {
+            auto *claims = kick_claims.data;
+            using Raw = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            const Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw> host_claims(
+                reinterpret_cast<char *>(kick_claims_host), sizeof(ForceKickClaims));
+            const Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Raw> device_claims(
+                reinterpret_cast<char *>(claims), sizeof(ForceKickClaims));
+            /* The same pinned slot supplies the zeros and receives the counters, in stream order. */
+            *kick_claims_host = {};
+            Kokkos::deep_copy(exec, device_claims, host_claims);
+            Kokkos::parallel_for("gpu_force_kick_claim_active_ancestors", Kokkos::RangePolicy<>(exec, 0, nactive),
+                                 KOKKOS_LAMBDA(int i) {
                 const int p = ids[i];
                 if(p < 0 || p >= np) {Kokkos::atomic_store(&claims->invalid, 1); return;}
                 const int f = father[p];
@@ -642,11 +655,12 @@ bool gpu_force_update_tree_wave65a(void)
                     k = parents[k] - base;
                 }
             });
-            Kokkos::fence("gpu_force_kick_claim_active_ancestors");
+            Kokkos::deep_copy(exec, host_claims, device_claims);
+            exec.fence("gpu_force_kick_claim_active_ancestors");
             if(gizmo_gpu_check_last_error("gpu_force_kick_claim_active_ancestors", nactive, -1, false) != 0 ||
-               claims->invalid) {throw std::runtime_error("invalid active index or direct father");}
-            nuniq = claims->count;
-            nsend = claims->top_count;
+               kick_claims_host->invalid) {throw std::runtime_error("invalid active index or direct father");}
+            nuniq = kick_claims_host->count;
+            nsend = kick_claims_host->top_count;
         } else {
             Kokkos::parallel_for("gpu_force_kick_reset", n, KOKKOS_LAMBDA(int k) {
                 direct[k] = 0;
@@ -784,7 +798,6 @@ bool gpu_force_update_tree_wave65a(void)
         failure = "unique-node kick apply or output transfer failed";
         auto *send = kick_send.data;
         canonical_apply_started = true;
-        const Kokkos::DefaultExecutionSpace exec;
         const int apply_count = std::max(nuniq, nactive);
         Kokkos::parallel_for("gpu_force_kick_apply_pack", Kokkos::RangePolicy<>(exec, 0, apply_count),
                              KOKKOS_LAMBDA(int i) {
@@ -834,7 +847,8 @@ bool gpu_force_update_tree_wave65a(void)
 
 void gpu_force_update_release(void)
 {
-    if(kick_claims) {gizmo_gpu_free_shared(kick_claims); kick_claims = nullptr;}
+    kick_claims.release();
+    if(kick_claims_host) {gizmo_gpu_free_pinned_host(kick_claims_host); kick_claims_host = nullptr;}
     kick_work.release();
     kick_payload.release();
     gpu_force_kick_trim_children(0);

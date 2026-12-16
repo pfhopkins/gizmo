@@ -424,6 +424,7 @@ void run(void)
                        (long long)All.NumCurrentTiStep, All.Time);
                 fflush(stdout);
             }
+            flush_step_logs();
             break;
         }
 
@@ -812,7 +813,7 @@ void run(void)
         if(Flag_FullStep || All.NumCurrentTiStep % 64 == 0) {report_memory_usage(&HighMark_run, "RUN");}
 
     }
-
+    flush_step_logs();
 }
 
 

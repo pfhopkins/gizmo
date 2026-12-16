@@ -6,6 +6,8 @@
  * tables via caller-supplied views so the identical physics executes on host
  * and device without hidden host-global reads.
  *
+ * Clang's function-body pragmas keep multiply/add rounding aligned between
+ * the host and HIP kick bodies. Included helpers retain their own FP settings.
  * Include order: after allvars.h and core/proto.h. */
 #pragma once
 
@@ -45,6 +47,9 @@ KOKKOS_INLINE_FUNCTION
 void do_kick_for_extra_physics_impl(int i, integertime tstart, integertime tend, double dt_entr,
                                     struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
     (void)tstart; (void)tend;
     int j __attribute__((unused)) = 0;
 #ifdef MAGNETIC
@@ -149,6 +154,9 @@ void set_predicted_quantities_for_extra_physics_impl(int i, struct particle_data
                                                      struct gas_cell_data *cell,
                                                      const struct EosTableView *eos_tables)
 {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
     if(pp[i].Type == 0 && pp[i].Mass > 0)
     {
         int k __attribute__((unused)) = 0, kf __attribute__((unused)) = 0;
@@ -225,6 +233,9 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                       const struct EosTableView *eos_tables,
                       bool regular_closing_kick = false)
 {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
     (void)tcurrent;
     (void)regular_closing_kick;
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
