@@ -1717,6 +1717,7 @@ int gpu_kicks_run(bool all_particles, int mode)
 #else
     StepActiveDeviceView active;
     const bool have_device_active = !all_particles && step_borrow_active_device(active);
+    if(!all_particles && !have_device_active) {step_materialize_active();}
     const int n_active = all_particles ? NumPart : have_device_active ? active.count : int(ActiveParticleList.size());
     if(n_active == 0) {return 1;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}

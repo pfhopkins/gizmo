@@ -181,7 +181,9 @@ integertime find_timesteps(void)
 #endif
 
     StepActiveDeviceView active;
-    const int active_count = step_borrow_active_device(active) ? active.count : int(ActiveParticleList.size());
+    const bool have_device_active = step_borrow_active_device(active);
+    if(!have_device_active) {step_materialize_active();}
+    const int active_count = have_device_active ? active.count : int(ActiveParticleList.size());
 #if defined(FORCE_EQUAL_TIMESTEPS) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
     ti_max = 0;
     ti_min = TIMEBASE;
