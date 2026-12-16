@@ -10,9 +10,6 @@
 #include <string>
 #include <vector>
 #include <algorithm>
-#include <cstdint>
-#include <memory>
-#include <type_traits>
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
@@ -303,7 +300,6 @@ struct CoolingFinalState {
     double nHeIII = 0.;
     double lgm = -1.;
     int valid = 0;
-    int solve_work = 0; /* solver iterations of this solve (residual evaluations + u->T trials + n_e iterations); routing record only */
 };
 #if defined(CHIMES) && !defined(COOLING_OPERATOR_SPLIT) && defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
 static double chimes_heating_rate_conversion(double density_cgs)
@@ -311,9 +307,7 @@ static double chimes_heating_rate_conversion(double density_cgs)
     return density_cgs * (HYDROGEN_MASSFRAC / PROTONMASS_CGS);
 }
 #endif
-/* work_out (optional): receives the solver iterations of this call's solve (0 when no solve runs). A routing record only:
-   the cooled state never depends on it. */
-COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, int *work_out = nullptr);
+COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
 COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -435,7 +429,6 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
 
 static constexpr int COOL_IDX_RETAIN_CAP = 2 * 1024 * 1024; /* 8 MiB per index buffer */
 static std::vector<int> g_cool_host_indices;
-static std::vector<int> g_cool_stiff_rows;   /* the host path's predicted-stiff rows, in list order */
 
 static CoolingRankTotals cool_rank_totals = {};
 static double cool_step_start = 0.;
@@ -450,73 +443,13 @@ extern "C" void cooling_get_rank_totals(CoolingRankTotals *totals)
     *totals = cool_rank_totals;
 }
 
-/* Predicted-stiff routing. A cell whose last solve took more than COOL_STIFF_WORK_THRESHOLD solver iterations
- * (its work record, below: residual evaluations + u->T trials + n_e iterations, counted identically on host and device)
- * is solved by host threads while the device solves the rest, so one stiff lane no longer holds a wavefront (or a whole
- * small-N device call) for tens of ms. Routing reads only that stored integer, never a clock, so it is reproducible;
- * the solve itself is the same SSOT do_the_cooling_for_particle wherever it runs. Compile-time constants, not knobs:
- *  - the threshold: the P1 CAAR harness (3M cells) has a mean of ~35-60 such iterations per solve and a worst cell of
- *    ~460, so 256 selects only the multi-hundred-iteration tail;
- *  - at most COOL_STIFF_HOST_MAX_ROWS rows per device call go to the host (they are staged through a bounded pinned
- *    buffer), the rest stay on the device as before;
- *  - below the device offload count, easy rows go to the device beside the host's stiff rows only when there are at
- *    least COOL_STIFF_MIN_DEVICE_EASY of them; otherwise the host solves everything as before.
- * A cell with no record (work 0) routes exactly as before. */
-static constexpr int COOL_STIFF_WORK_THRESHOLD   = 256;
-static constexpr int COOL_STIFF_HOST_MAX_ROWS    = 4096;
-static constexpr int COOL_STIFF_MIN_DEVICE_EASY  = 512;
-
-/* The work records live in rank-local sidecars owned here, indexed by particle row, and never in the gas record (which
- * the raw restart files serialize). Each entry packs the work of the row's last solve, saturated to 16 bits, with the low
- * 16 bits of the particle layout generation it was written in (particle_arena::layout_stamp: bumped by domain
- * decomposition, rearrangement, resize and restart). An entry from another layout reads as no record, so a moved,
- * split or spawned cell starts with none, and no layout change costs more than the rows solved: the sidecar is zeroed
- * only when allocated and once every 65536 layout generations (so a 16-bit tag never aliases). The device sidecar
- * (HBM) serves the native device path, the host sidecar the host path; a cell cooled on the other path since its
- * record was written keeps the older record, which only changes where it is solved. */
-struct CoolWorkSink {
-    uint32_t *row = nullptr;  /* row-indexed records, rows [0, row_cap) */
-    int row_cap = 0;
-    uint32_t tag = 0;         /* low 16 bits of the current layout generation */
-    uint16_t *slot = nullptr; /* slot-indexed saturated work (the host split's easy rows), or null */
-};
-KOKKOS_INLINE_FUNCTION uint16_t cool_work_saturate(int w) {return (uint16_t) (w <= 0 ? 0 : (w >= 0xFFFF ? 0xFFFF : w));}
-KOKKOS_INLINE_FUNCTION uint32_t cool_work_pack(uint32_t tag, int w) {return (tag << 16) | (uint32_t) cool_work_saturate(w);}
-KOKKOS_INLINE_FUNCTION int cool_work_read(const uint32_t *row, int row_cap, uint32_t tag, int i)
-{
-    if(!row || i < 0 || i >= row_cap) {return 0;}
-    const uint32_t r = row[i];
-    return ((r >> 16) == tag) ? (int) (r & 0xFFFFu) : 0;
-}
-static constexpr uint64_t COOL_WORK_TAG_PERIOD = 0x10000u;
-static inline uint32_t cool_work_tag(uint64_t generation) {return (uint32_t) (generation & 0xFFFFu);}
-
-static std::vector<uint32_t> g_cool_work_host;
-static uint64_t g_cool_work_host_clear_gen = 0;   /* every entry is zero or was written at a generation >= this */
-
-/* The host sidecar for this call, or an empty sink when it cannot grow (the call then records nothing). O(1) except
-   when it grows (zero-filled) or the tag period lapses. */
-static CoolWorkSink cooling_work_host_sink(void)
-{
-    CoolWorkSink sink;
-    const uint64_t gen = particle_arena::layout_stamp().generation;
-    try {
-        if(g_cool_work_host.size() < (size_t) N_gas) {g_cool_work_host.resize((size_t) N_gas, 0u);}
-    } catch(const std::bad_alloc &) {return sink;}
-    if(gen - g_cool_work_host_clear_gen >= COOL_WORK_TAG_PERIOD) {
-        std::fill(g_cool_work_host.begin(), g_cool_work_host.end(), 0u);
-        g_cool_work_host_clear_gen = gen;
-    }
-    sink.row = g_cool_work_host.data();
-    sink.row_cap = (int) g_cool_work_host.size();
-    sink.tag = cool_work_tag(gen);
-    return sink;
-}
-
 struct CoolingSplitTimer {
+    bool rank_zero = ThisTask == 0;
     const double enter = my_second();
     double phase_start = enter;
     enum Phase {List, Gpu, Host} phase = List;
+    inline static double list_s = 0.;
+    inline static unsigned long long calls = 0, gpu_calls = 0, host_calls = 0;
 
     void advance(Phase next)
     {
@@ -524,7 +457,7 @@ struct CoolingSplitTimer {
         const double elapsed = timediff(phase_start, now);
         if(phase == Gpu) {cool_rank_totals.cool_gpu_s_cum += elapsed;}
         else if(phase == Host) {cool_rank_totals.cool_host_s_cum += elapsed;}
-        else {cool_rank_totals.cool_list_s_cum += elapsed;}
+        else {list_s += elapsed;}
         phase_start = now;
         phase = next;
     }
@@ -535,28 +468,14 @@ struct CoolingSplitTimer {
         advance(phase);
         cool_rank_totals.cool_total_s_cum += timediff(enter, phase_start);
         cool_rank_totals.pre_cool_s_cum += timediff(cool_step_start, enter);
+        if(rank_zero && ++calls % 100 == 0) {
+            /* The collective stop poll is in run.cc, after this routine returns. */
+            printf("..cool_split (rank0, calls=%llu) list_filter_s=%.6f gpu_launch_wait_s=%.6f "
+                   "host_solve_s=%.6f stop_poll_s=NA n_gpu_calls=%llu n_host_calls=%llu\n",
+                   calls, list_s, cool_rank_totals.cool_gpu_s_cum, cool_rank_totals.cool_host_s_cum, gpu_calls, host_calls);
+        }
     }
 };
-
-/* Host-side tally of solved rows: the rows over the threshold now, how many of those had been predicted (stiff_pred
- * holds the predicted rows, a subset of rows), and the largest work. O(rows). */
-static void cooling_tally_host_rows(const CoolWorkSink &work, const int *rows, int n_rows, const int *stiff_pred, int n_pred)
-{
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    long long now = 0, hit = 0; int wmax = 0;
-    for(int k = 0; k < n_rows; k++) {
-        const int w = cool_work_read(work.row, work.row_cap, work.tag, rows[k]);
-        if(w > COOL_STIFF_WORK_THRESHOLD) {now++;}
-        if(w > wmax) {wmax = w;}
-    }
-    for(int k = 0; k < n_pred; k++) {if(cool_work_read(work.row, work.row_cap, work.tag, stiff_pred[k]) > COOL_STIFF_WORK_THRESHOLD) {hit++;}}
-    cool_rank_totals.n_stiff_now += (double) now;
-    cool_rank_totals.n_stiff_hit += (double) hit;
-    if(wmax > cool_rank_totals.max_cell_work) {cool_rank_totals.max_cell_work = wmax;}
-#else
-    (void) work; (void) rows; (void) n_rows; (void) stiff_pred; (void) n_pred;
-#endif
-}
 
 /* this is the 'parent' loop to do the cell cooling+chemistry. this is now openmp-parallelized, since the semi-implicit iteration can be a non-negligible cost.
    From the device-offload count up, the active cells go to the device in batches: where the device reads the particle storage in
@@ -621,14 +540,12 @@ static void cooling_upload_indices(const Kokkos::DefaultExecutionSpace &exec, in
     }
 }
 
-/* A checked recovery fence: device completion must be established before the managed error sentinel or any queued
-   buffer is consumed; if the fence itself fails, completion is unknown, so fail fast (core/gizmo_fatal.h). */
-static void cooling_drain_index_queue(const Kokkos::DefaultExecutionSpace &exec,
-                                      const char *failure = "cooling index transfer recovery fence failed")
+static void cooling_drain_index_queue(const Kokkos::DefaultExecutionSpace &exec)
 {
     try {exec.fence("cool_index_recovery");}
     catch(...) {
-        gizmo_fatal_hard_exit_reviewed(90009003, failure, __FILE__, __LINE__, __FUNCTION__);
+        gizmo_fatal_hard_exit_reviewed(90009003, "cooling index transfer recovery fence failed",
+                                     __FILE__, __LINE__, __FUNCTION__);
     }
 }
 
@@ -1185,23 +1102,13 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
                                     struct particle_data *kp, struct gas_cell_data *kc,
                                     const int *kmap, double *kdt, struct EosTableView eos_tab,
                                     char *err_buf, size_t err_cap, const char **failed_tag_out,
-                                    const unsigned char *eligible = nullptr, bool run_solve = true,
-                                    const CoolWorkSink work = CoolWorkSink())
+                                    const unsigned char *eligible = nullptr)
 {
     (void) kdt;
-    /* eligible[j] bit 0: the device solves slot j (a row the host solves is 2, see cooling_native_launch).
-       run_solve == false queues the tail alone, for rows the host solved and the device committed.
-       work: where the solve records its work (row-indexed by canonical row, and/or slot-indexed), if anywhere. */
-    if(run_solve) {
     try {
-        const bool record = work.row || work.slot;
         Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
-            if((eligible && !(eligible[j] & 1)) || gizmo_gpu_device_has_error()) { return; }
-            const int i = kmap ? kmap[j] : j;
-            int w = 0;
-            do_the_cooling_for_particle(i, kp, kc, record ? &w : nullptr);
-            if(work.row && i >= 0 && i < work.row_cap) {work.row[i] = cool_work_pack(work.tag, w);}
-            if(work.slot) {work.slot[j] = cool_work_saturate(w);}
+            if((eligible && !eligible[j]) || gizmo_gpu_device_has_error()) { return; }
+            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
         });
     } catch(const std::exception &e) {
         if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
@@ -1209,12 +1116,11 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
         return 0;
     }
     if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
-    }
     /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
      * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
     try {
         Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
-            if((eligible && !(eligible[jslot] & 1)) || gizmo_gpu_device_has_error()) { return; }
+            if((eligible && !eligible[jslot]) || gizmo_gpu_device_has_error()) { return; }
             const int j = kmap ? kmap[jslot] : jslot;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
             cr_shock_finish_cooling(j, kp, kc);
@@ -1266,52 +1172,13 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
 // The mask and scalar buffers are reused only after the outer stop poll.
 static unsigned char *cool_native_mask = nullptr;
 static int cool_native_mask_capacity = 0;
-/* Device scalars of a native call, copied to the pinned host mirror: */
-enum {COOL_NATIVE_ELIGIBLE = 0,  /* rows eligible for cooling */
-      COOL_NATIVE_STIFF_ALL,     /* eligible rows predicted stiff */
-      COOL_NATIVE_STIFF_HOST,    /* ... of which the host solves (at most COOL_STIFF_HOST_MAX_ROWS) */
-      COOL_NATIVE_TALLY,         /* CoolSolveWorkTally: rows over the threshold now, of those predicted, largest work */
-      COOL_NATIVE_SLOTS = COOL_NATIVE_TALLY + 3};
 static int *cool_native_count = nullptr;
 static int *cool_native_count_host = nullptr;
-static GizmoGpuEvent cool_native_start, cool_native_end, cool_native_mid, cool_native_split;
+static GizmoGpuEvent cool_native_start, cool_native_end;
 static int cool_native_pending = 0;
 static bool cool_native_events_ready = false;
 static bool cool_native_end_recorded = false;
 static bool cool_native_solve = false;
-static double cool_native_host_s = 0.;
-/* The predicted-stiff rows of a device call: their row ids (device) and their whole records, staged through a bounded
-   pinned buffer so the host solves a private copy and never touches P/CellP while the device kernel runs. */
-static int *cool_stiff_idx = nullptr;
-static unsigned char *cool_stiff_stage = nullptr;      /* raw pinned storage of the three typed arrays below */
-static struct particle_data *cool_stiff_stage_p = nullptr;
-static struct gas_cell_data *cool_stiff_stage_c = nullptr;
-static uint16_t *cool_stiff_stage_work = nullptr;      /* the host solve's saturated work per staged row */
-static int cool_stiff_ready = 0;  /* 0 not tried, 1 ready, -1 declined (the device keeps every row, as before) */
-static constexpr size_t COOL_STIFF_STAGE_P_BYTES = (size_t) COOL_STIFF_HOST_MAX_ROWS * sizeof(struct particle_data);
-static constexpr size_t COOL_STIFF_STAGE_C_BYTES = (size_t) COOL_STIFF_HOST_MAX_ROWS * sizeof(struct gas_cell_data);
-static constexpr size_t COOL_STIFF_STAGE_BYTES = COOL_STIFF_STAGE_P_BYTES + COOL_STIFF_STAGE_C_BYTES +
-                                                 (size_t) COOL_STIFF_HOST_MAX_ROWS * sizeof(uint16_t);
-static_assert(std::is_trivially_copyable<struct particle_data>::value && std::is_trivially_copyable<struct gas_cell_data>::value,
-              "the stiff-row staging copies records through their object representation");
-static_assert(sizeof(struct particle_data) % sizeof(uint32_t) == 0 && sizeof(struct gas_cell_data) % sizeof(uint32_t) == 0,
-              "the stiff-row staging copies records in 32-bit chunks");
-static_assert(COOL_STIFF_STAGE_P_BYTES % alignof(struct gas_cell_data) == 0,
-              "the staged cell records follow the particle records without padding");
-/* The device work sidecar (see CoolWorkSink): row-indexed, MaxPartGas rows, admitted against HBM. */
-static uint32_t *g_cool_work_dev = nullptr;
-static int g_cool_work_dev_cap = 0;
-static int g_cool_work_dev_declined = 0;          /* the row count last declined: not retried until it changes */
-static uint64_t g_cool_work_dev_clear_gen = 0;
-static bool g_cool_work_dev_zeroed = false;
-/* The host split's slot-indexed easy-row work, written by the device and read once its event completes. */
-static uint16_t *g_cool_work_slot_pin = nullptr;
-static int g_cool_work_slot_cap = 0;
-/* The host path's split (cooling_host_split_with_device): its easy rows and the private copies of its stiff rows. */
-static std::vector<int> g_cool_easy_rows;
-static std::vector<struct particle_data> g_cool_stiff_p;
-static std::vector<struct gas_cell_data> g_cool_stiff_c;
-static std::vector<uint16_t> g_cool_stiff_work;
 
 static bool cooling_native_storage()
 {
@@ -1324,164 +1191,6 @@ static void cooling_native_submit_failure(const char *reason)
 {
     // Preserve the solver's failure code if a later submission sees its error.
     snprintf(cool_native_submit_error, sizeof(cool_native_submit_error), "%s", reason);
-}
-
-static bool cooling_native_events_create(void)
-{
-    if(cool_native_events_ready) {return true;}
-    if(cool_native_start.create_timed() || cool_native_end.create_timed() || cool_native_mid.create_timed() || cool_native_split.create()) {
-        cool_native_start.destroy(); cool_native_end.destroy(); cool_native_mid.destroy(); cool_native_split.destroy();
-        return false;
-    }
-    cool_native_events_ready = true;
-    return true;
-}
-
-static bool cooling_native_scalars_ready(void)
-{
-    if(!cool_native_count) {cool_native_count = static_cast<int *>(gizmo_gpu_alloc_device(COOL_NATIVE_SLOTS * sizeof(int), "cool_native_count"));}
-    if(!cool_native_count_host) {cool_native_count_host = static_cast<int *>(gizmo_gpu_alloc_pinned_host(COOL_NATIVE_SLOTS * sizeof(int), "cool_native_count_host"));}
-    return cool_native_count && cool_native_count_host;
-}
-
-/* Allocated once, on the first device call: COOL_STIFF_HOST_MAX_ROWS ids in HBM and the bounded pinned stage. The
-   stage's records are created as objects here, once (the device then writes only their object representations), so
-   the host solve works on live, properly typed records. */
-static bool cooling_stiff_split_buffers(void)
-{
-    if(cool_stiff_ready) {return cool_stiff_ready > 0;}
-    cool_stiff_ready = -1;
-    const size_t idx_bytes = (size_t) COOL_STIFF_HOST_MAX_ROWS * sizeof(int);
-    if(!gizmo_device_has_room(idx_bytes, 0.5)) {return false;}
-    cool_stiff_idx = static_cast<int *>(gizmo_gpu_alloc_device(idx_bytes, "cool_stiff_idx"));
-    cool_stiff_stage = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(COOL_STIFF_STAGE_BYTES, "cool_stiff_stage"));
-    if(!cool_stiff_idx || !cool_stiff_stage) {
-        if(cool_stiff_idx) {gizmo_gpu_free_device_unfenced(cool_stiff_idx); cool_stiff_idx = nullptr;}
-        if(cool_stiff_stage) {gizmo_gpu_free_pinned_host(cool_stiff_stage); cool_stiff_stage = nullptr;}
-        return false;
-    }
-    cool_stiff_stage_p = reinterpret_cast<struct particle_data *>(cool_stiff_stage);
-    cool_stiff_stage_c = reinterpret_cast<struct gas_cell_data *>(cool_stiff_stage + COOL_STIFF_STAGE_P_BYTES);
-    cool_stiff_stage_work = reinterpret_cast<uint16_t *>(cool_stiff_stage + COOL_STIFF_STAGE_P_BYTES + COOL_STIFF_STAGE_C_BYTES);
-    std::uninitialized_default_construct_n(cool_stiff_stage_p, COOL_STIFF_HOST_MAX_ROWS);
-    std::uninitialized_default_construct_n(cool_stiff_stage_c, COOL_STIFF_HOST_MAX_ROWS);
-    std::uninitialized_value_construct_n(cool_stiff_stage_work, COOL_STIFF_HOST_MAX_ROWS);
-    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) COOL_STIFF_STAGE_BYTES);
-    cool_stiff_ready = 1;
-    return true;
-}
-
-/* The device sidecar for a call on the exec queue, or an empty sink (the call then neither records nor routes) when
-   HBM declines it. O(1) except when it is (re)allocated or the tag period lapses, which zero it on the queue. */
-static CoolWorkSink cooling_work_dev_sink(const Kokkos::DefaultExecutionSpace &exec)
-{
-    CoolWorkSink sink;
-    const int want = std::max(All.MaxPartGas, N_gas);
-    if(want > g_cool_work_dev_cap) {
-        if(want == g_cool_work_dev_declined) {return sink;}
-        const size_t bytes = (size_t) want * sizeof(uint32_t);
-        uint32_t *next = gizmo_device_has_room(bytes, 0.5) ? static_cast<uint32_t *>(gizmo_gpu_alloc_device(bytes, "cool_work_dev")) : nullptr;
-        if(!next) {g_cool_work_dev_declined = want; return sink;}
-        /* Each cooling call has finished its queue before the next one starts. */
-        if(g_cool_work_dev) {gizmo_gpu_free_device_unfenced(g_cool_work_dev);}
-        g_cool_work_dev = next;
-        g_cool_work_dev_cap = want;
-        g_cool_work_dev_zeroed = false;
-    }
-    const uint64_t gen = particle_arena::layout_stamp().generation;
-    if(!g_cool_work_dev_zeroed || gen - g_cool_work_dev_clear_gen >= COOL_WORK_TAG_PERIOD) {
-        using DeviceRows = Kokkos::View<uint32_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        Kokkos::deep_copy(exec, DeviceRows(g_cool_work_dev, g_cool_work_dev_cap), (uint32_t) 0);
-        g_cool_work_dev_clear_gen = gen;
-        g_cool_work_dev_zeroed = true;
-    }
-    sink.row = g_cool_work_dev;
-    sink.row_cap = g_cool_work_dev_cap;
-    sink.tag = cool_work_tag(gen);
-    return sink;
-}
-
-/* Rows over the stiff threshold after the solve, how many of them had been predicted (mask bit 1), and the largest
-   work, over the rows solved (mask != 0; every row when mask is null). Integer sums and a maximum: order-free. */
-struct CoolSolveWorkTally {
-    using value_type = int[];
-    const unsigned value_count = 3;
-    const int *ids;
-    const unsigned char *mask;
-    CoolWorkSink work;
-    KOKKOS_INLINE_FUNCTION void init(value_type v) const {v[0] = 0; v[1] = 0; v[2] = 0;}
-    KOKKOS_INLINE_FUNCTION void join(value_type a, const value_type b) const
-    {
-        a[0] += b[0]; a[1] += b[1];
-        if(b[2] > a[2]) {a[2] = b[2];}
-    }
-    KOKKOS_INLINE_FUNCTION void operator()(const int k, value_type v) const
-    {
-        const unsigned char m = mask ? mask[k] : (unsigned char) 1;
-        if(!m) {return;}
-        const int w = cool_work_read(work.row, work.row_cap, work.tag, ids[k]);
-        if(w > COOL_STIFF_WORK_THRESHOLD) {v[0] += 1; if(m & 2) {v[1] += 1;}}
-        if(w > v[2]) {v[2] = w;}
-    }
-};
-
-static void cooling_tally_device_rows(const Kokkos::DefaultExecutionSpace &exec, const int *ids, const unsigned char *mask,
-                                      const CoolWorkSink &work, int n)
-{
-    using DeviceSlots = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    using HostSlots = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    CoolSolveWorkTally tally;
-    tally.ids = ids; tally.mask = mask; tally.work = work;
-    const DeviceSlots slots(cool_native_count + COOL_NATIVE_TALLY, 3);
-    Kokkos::parallel_reduce("cool_solve_work_tally", Kokkos::RangePolicy<>(exec, 0, n), tally, slots);
-    Kokkos::deep_copy(exec, HostSlots(cool_native_count_host + COOL_NATIVE_TALLY, 3), slots);
-}
-
-static void cooling_tally_note(const int *host_slots)
-{
-    cool_rank_totals.n_stiff_now += (double) host_slots[0];
-    cool_rank_totals.n_stiff_hit += (double) host_slots[1];
-    if(host_slots[2] > cool_rank_totals.max_cell_work) {cool_rank_totals.max_cell_work = host_slots[2];}
-}
-
-/* Copies whole records between the particle storage and the stage, one team per staged row, in 32-bit chunks of their
-   object representations (through unsigned char and memcpy, so no record is accessed through another type; the
-   chunks compile to the same 32-bit loads and stores). to_stage: rows ids[r] -> stage slot r, for r < *n_dev (a device
-   count: the host does not know it yet); otherwise stage slot r -> rows ids[r], for r < n, with the host solve's work
-   recorded in the device sidecar. */
-static void cooling_stiff_stage_copy(const Kokkos::DefaultExecutionSpace &exec, bool to_stage, struct particle_data *kp,
-                                     struct gas_cell_data *kc, const int *ids, const int *n_dev, int n,
-                                     const CoolWorkSink work = CoolWorkSink())
-{
-    constexpr size_t bp = sizeof(struct particle_data), bc = sizeof(struct gas_cell_data), chunk = sizeof(uint32_t);
-    constexpr int wp = (int) (bp / chunk), wc = (int) (bc / chunk);
-    unsigned char *const stage_p = reinterpret_cast<unsigned char *>(cool_stiff_stage_p);
-    unsigned char *const stage_c = reinterpret_cast<unsigned char *>(cool_stiff_stage_c);
-    const uint16_t *const stage_work = cool_stiff_stage_work;
-    unsigned char *const rec_p = reinterpret_cast<unsigned char *>(kp);
-    unsigned char *const rec_c = reinterpret_cast<unsigned char *>(kc);
-    using Team = Kokkos::TeamPolicy<>::member_type;
-    Kokkos::parallel_for(to_stage ? "cool_stiff_gather" : "cool_stiff_scatter", Kokkos::TeamPolicy<>(exec, n, Kokkos::AUTO),
-                         KOKKOS_LAMBDA(const Team &team) {
-        const int r = team.league_rank();
-        if(n_dev && r >= *n_dev) {return;}
-        const int row = ids[r];
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, wp + wc), [&](const int w) {
-            const bool is_p = w < wp;
-            const size_t rec_off = is_p ? ((size_t) row * bp + (size_t) w * chunk) : ((size_t) row * bc + (size_t) (w - wp) * chunk);
-            const size_t stg_off = is_p ? ((size_t) r * bp + (size_t) w * chunk) : ((size_t) r * bc + (size_t) (w - wp) * chunk);
-            unsigned char *const rec = (is_p ? rec_p : rec_c) + rec_off;
-            unsigned char *const stg = (is_p ? stage_p : stage_c) + stg_off;
-            const void *const src = __builtin_assume_aligned(to_stage ? rec : stg, sizeof(uint32_t));
-            void *const dst = __builtin_assume_aligned(to_stage ? stg : rec, sizeof(uint32_t));
-            uint32_t word;
-            memcpy(&word, src, sizeof(word));
-            memcpy(dst, &word, sizeof(word));
-        });
-        if(!to_stage && work.row && row >= 0 && row < work.row_cap) {
-            Kokkos::single(Kokkos::PerTeam(team), [&]() {work.row[row] = cool_work_pack(work.tag, (int) stage_work[r]);});
-        }
-    });
 }
 
 static void cooling_native_launch(const StepActiveDeviceView &active, double enter)
@@ -1502,15 +1211,19 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
         cool_native_mask = mask;
         cool_native_mask_capacity = capacity;
     }
-    if(!cooling_native_scalars_ready()) {
+    if(!cool_native_count) {cool_native_count = static_cast<int *>(gizmo_gpu_alloc_device(sizeof(int), "cool_native_count"));}
+    if(!cool_native_count_host) {cool_native_count_host = static_cast<int *>(gizmo_gpu_alloc_pinned_host(sizeof(int), "cool_native_count_host"));}
+    if(!cool_native_count || !cool_native_count_host) {
         gizmo_request_controlled_stop(7717, "cooling: eligibility count allocation failed", __FILE__, __LINE__, __FUNCTION__);
         return;
     }
-    if(!cooling_native_events_create()) {
-        gizmo_request_controlled_stop(90009001, "cooling: failed to allocate completion events", __FILE__, __LINE__, __FUNCTION__);
-        return;
+    if(!cool_native_events_ready) {
+        if(cool_native_start.create_timed() || cool_native_end.create_timed()) {
+            gizmo_request_controlled_stop(90009001, "cooling: failed to allocate completion events", __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        cool_native_events_ready = true;
     }
-    const bool split_buffers = cooling_stiff_split_buffers();
 
     using namespace particle_arena;
     constexpr FieldMask writes = fields(FG_THERM_COOL) | fields(FG_HYDRO_PRIM) |
@@ -1522,32 +1235,23 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
     auto *kp = phase.p;
     auto *kc = phase.cell;
     const int owned = NumPart;
-    const int n_act = active.count;
     const int *ids = active.ids;
     auto *mask = cool_native_mask;
-    auto *count = cool_native_count;
-    auto *stiff_idx = cool_stiff_idx;
     cool_native_pending = active.count;
     cool_native_solve = true;
     cool_native_end_recorded = false;
-    cool_native_host_s = 0.;
     cool_rank_totals.pre_cool_s_cum += timediff(cool_step_start, enter);
     try {
-        /* The work records route this call's predicted-stiff rows and record this call's work; without them (HBM
-           declined) the device solves every row and records nothing, as before. */
-        const CoolWorkSink work = cooling_work_dev_sink(exec);
-        const bool split = split_buffers && work.row;
         using DeviceCount = Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        using DeviceSlots = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        using HostSlots = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using HostCount = Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         char error[512];
         const char *failed_tag = nullptr;
         if(cool_native_start.record(exec)) {
             cooling_native_submit_failure("cooling: failed to record start event");
         } else {
-            const DeviceCount eligible_count(count + COOL_NATIVE_ELIGIBLE);
+            const DeviceCount eligible_count(cool_native_count);
             Kokkos::parallel_reduce("cool_native_eligibility", Kokkos::RangePolicy<>(exec, 0, active.count),
-                                    KOKKOS_LAMBDA(int k, int &n_eligible) {
+                                    KOKKOS_LAMBDA(int k, int &count) {
                 mask[k] = 0;
                 const int i = ids[k];
                 if(gizmo_gpu_device_has_error() || i < 0 || i >= owned || kp[i].Type != 0 || kp[i].Mass <= 0) {return;}
@@ -1570,81 +1274,14 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
                 }
 #endif
                 mask[k] = 1;
-                ++n_eligible;
+                ++count;
             }, eligible_count);
-            int submitted = peek_gpu_launch_error("cool_native_eligibility", error, sizeof(error), &failed_tag);
-            if(submitted && split) {
-                /* Mark the predicted-stiff eligible rows in list order (deterministic): the first COOL_STIFF_HOST_MAX_ROWS
-                   become host rows (mask 2) with their ids compacted, the rest stay on the device (mask 3). The
-                   predicate reads only mask != 0, which the marking itself never changes. */
-                Kokkos::parallel_scan("cool_native_stiff_scan", Kokkos::RangePolicy<>(exec, 0, n_act),
-                                      KOKKOS_LAMBDA(const int k, int &pos, const bool final) {
-                    const int stiff = (mask[k] != 0 && cool_work_read(work.row, work.row_cap, work.tag, ids[k]) > COOL_STIFF_WORK_THRESHOLD) ? 1 : 0;
-                    if(final) {
-                        if(stiff) {
-                            if(pos < COOL_STIFF_HOST_MAX_ROWS) {mask[k] = 2; stiff_idx[pos] = ids[k];}
-                            else {mask[k] = 3;}
-                        }
-                        if(k == n_act - 1) {
-                            count[COOL_NATIVE_STIFF_ALL] = pos + stiff;
-                            count[COOL_NATIVE_STIFF_HOST] = (pos + stiff < COOL_STIFF_HOST_MAX_ROWS) ? (pos + stiff) : COOL_STIFF_HOST_MAX_ROWS;
-                        }
-                    }
-                    pos += stiff;
-                });
-                submitted = peek_gpu_launch_error("cool_native_stiff_scan", error, sizeof(error), &failed_tag);
-                if(submitted) {
-                    /* One team per possible host row (at most the active count); teams past the device count return at once. */
-                    cooling_stiff_stage_copy(exec, true, kp, kc, stiff_idx, count + COOL_NATIVE_STIFF_HOST, std::min(n_act, COOL_STIFF_HOST_MAX_ROWS));
-                    submitted = peek_gpu_launch_error("cool_stiff_gather", error, sizeof(error), &failed_tag);
-                }
-                if(submitted) {
-                    Kokkos::deep_copy(exec, HostSlots(cool_native_count_host, COOL_NATIVE_TALLY), DeviceSlots(count, COOL_NATIVE_TALLY));
-                    submitted = cool_native_split.record(exec) == 0;
-                    if(!submitted) {snprintf(error, sizeof(error), "cooling: failed to record split event");}
-                }
-            } else if(submitted) {
-                cool_native_count_host[COOL_NATIVE_STIFF_ALL] = 0;
-                cool_native_count_host[COOL_NATIVE_STIFF_HOST] = 0;
-                Kokkos::deep_copy(exec, HostSlots(cool_native_count_host, 1), DeviceSlots(count, 1));
+            if(!peek_gpu_launch_error("cool_native_eligibility", error, sizeof(error), &failed_tag)
+               || !launch_cooling_pair_async(exec, active.count, kp, kc, ids, nullptr, eos, error, sizeof(error), &failed_tag, mask)) {
+                cooling_native_submit_failure(error);
+            } else {
+                Kokkos::deep_copy(exec, HostCount(cool_native_count_host), eligible_count);
             }
-            if(submitted) {
-                submitted = launch_cooling_pair_async(exec, active.count, kp, kc, ids, nullptr, eos, error, sizeof(error), &failed_tag, mask, true, work);
-            }
-            if(submitted) {
-                submitted = cool_native_mid.record(exec) == 0;
-                if(!submitted) {snprintf(error, sizeof(error), "cooling: failed to record device-solve event");}
-            }
-            if(submitted && split) {
-                /* The stage is complete once the split event is: the host solves its private copy of the stiff rows
-                   while the device solves the rest, then the device writes them back and runs their tail in order. */
-                submitted = cool_native_split.synchronize() == 0;
-                if(!submitted) {snprintf(error, sizeof(error), "cooling: stiff-row staging failed");}
-                const int n_host = submitted ? cool_native_count_host[COOL_NATIVE_STIFF_HOST] : 0;
-                if(n_host > 0) {
-                    const double t_host = my_second();
-                    auto *stage_p = cool_stiff_stage_p;
-                    auto *stage_c = cool_stiff_stage_c;
-                    auto *stage_work = cool_stiff_stage_work;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if(n_host > 1)
-#endif
-                    for(int r = 0; r < n_host; r++) {
-                        int w = 0;
-                        do_the_cooling_for_particle(r, stage_p, stage_c, &w);
-                        stage_work[r] = cool_work_saturate(w);
-                    }
-                    cool_native_host_s = timediff(t_host, my_second());
-                    cooling_stiff_stage_copy(exec, false, kp, kc, stiff_idx, nullptr, n_host, work);
-                    submitted = peek_gpu_launch_error("cool_stiff_scatter", error, sizeof(error), &failed_tag)
-                                && launch_cooling_pair_async(exec, n_host, kp, kc, stiff_idx, nullptr, eos, error, sizeof(error), &failed_tag, nullptr, false);
-                }
-            }
-            if(submitted) {
-                cooling_tally_device_rows(exec, ids, mask, work, n_act);
-                submitted = peek_gpu_launch_error("cool_solve_work_tally", error, sizeof(error), &failed_tag);
-            }
-            if(!submitted) {cooling_native_submit_failure(error);}
         }
         cool_native_end_recorded = cool_native_end.record(exec) == 0;
         if(!cool_native_end_recorded) {cooling_native_submit_failure("cooling: failed to record completion event");}
@@ -1658,36 +1295,15 @@ static void cooling_gpu_buffers_release(void)
 {
     cool_native_start.destroy();
     cool_native_end.destroy();
-    cool_native_mid.destroy();
-    cool_native_split.destroy();
-    cool_native_events_ready = false;
-    if(cool_native_mask) {gizmo_gpu_free_device_unfenced(cool_native_mask); cool_native_mask = nullptr; cool_native_mask_capacity = 0;}
-    if(cool_native_count) {gizmo_gpu_free_device_unfenced(cool_native_count); cool_native_count = nullptr;}
-    if(cool_native_count_host) {gizmo_gpu_free_pinned_host(cool_native_count_host); cool_native_count_host = nullptr;}
-    if(cool_stiff_idx) {gizmo_gpu_free_device_unfenced(cool_stiff_idx); cool_stiff_idx = nullptr;}
-    if(cool_stiff_stage) {   /* the staged records are trivially destructible */
-        gizmo_gpu_free_pinned_host(cool_stiff_stage); cool_stiff_stage = nullptr;
-        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) COOL_STIFF_STAGE_BYTES);
-    }
-    cool_stiff_stage_p = nullptr; cool_stiff_stage_c = nullptr; cool_stiff_stage_work = nullptr;
-    cool_stiff_ready = 0;
-    if(g_cool_work_dev) {gizmo_gpu_free_device_unfenced(g_cool_work_dev); g_cool_work_dev = nullptr;}
-    g_cool_work_dev_cap = 0; g_cool_work_dev_declined = 0; g_cool_work_dev_zeroed = false;
-    if(g_cool_work_slot_pin) {gizmo_gpu_free_pinned_host(g_cool_work_slot_pin); g_cool_work_slot_pin = nullptr;}
-    g_cool_work_slot_cap = 0;
-    std::vector<uint32_t>().swap(g_cool_work_host);
-    g_cool_work_host_clear_gen = 0;
+    if(cool_native_mask) {gizmo_gpu_free_device_unfenced(cool_native_mask);}
+    if(cool_native_count) {gizmo_gpu_free_device_unfenced(cool_native_count);}
+    if(cool_native_count_host) {gizmo_gpu_free_pinned_host(cool_native_count_host);}
 #if COOLING_COMPACT_STAGING_SUPPORTED
     cooling_compact_pool_release();
 #endif
     if(g_cool_map_buf)   {gizmo_gpu_free_device_unfenced(g_cool_map_buf); g_cool_map_buf = NULL; g_cool_map_cap = 0;}
     if(g_cool_idx_pin)   {gizmo_gpu_free_pinned_host(g_cool_idx_pin); g_cool_idx_pin = NULL; g_cool_idx_pin_cap = 0;}
     std::vector<int>().swap(g_cool_host_indices);
-    std::vector<int>().swap(g_cool_stiff_rows);
-    std::vector<int>().swap(g_cool_easy_rows);
-    std::vector<struct particle_data>().swap(g_cool_stiff_p);
-    std::vector<struct gas_cell_data>().swap(g_cool_stiff_c);
-    std::vector<uint16_t>().swap(g_cool_stiff_work);
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
 #endif
@@ -1698,9 +1314,14 @@ void cooling_poll_device(void)
 {
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     if(!cool_native_pending) {return;}
-    const bool completed = cool_native_end_recorded && cool_native_end.synchronize() == 0;
-    /* Without a completed end event the queue may still run: establish completion before the sentinel is read. */
-    if(!completed) {cooling_drain_index_queue(Kokkos::DefaultExecutionSpace(), "cooling: native recovery fence failed");}
+    bool completed = false;
+    if(cool_native_end_recorded) {
+        completed = cool_native_end.synchronize() == 0;
+    } else {
+        try {
+            Kokkos::DefaultExecutionSpace().fence("cool_native_failed_submission");
+        } catch(const std::exception &) {}
+    }
     const char *tag = cool_native_solve ? "cooling_native" : "cool_subcycle_zero_dtu";
     const int error = gizmo_gpu_check_last_error(tag, cool_native_pending);
     if(!error) {
@@ -1709,24 +1330,19 @@ void cooling_poll_device(void)
                                            cool_native_submit_error : "cooling: asynchronous device failure",
                                            __FILE__, __LINE__, __FUNCTION__);
         } else if(cool_native_solve) {
-            const int n_stiff_host = cool_native_count_host[COOL_NATIVE_STIFF_HOST];
-            cool_rank_totals.cool_act_cells_cum += cool_native_count_host[COOL_NATIVE_ELIGIBLE];
-            cool_rank_totals.n_gpu_calls += 1;
-            if(n_stiff_host > 0) {cool_rank_totals.n_split_calls += 1; cool_rank_totals.n_stiff_host += n_stiff_host;}
-            cooling_tally_note(cool_native_count_host + COOL_NATIVE_TALLY);
-            cool_rank_totals.cool_host_s_cum += cool_native_host_s;
-            /* gpu_s is the device solve (start to the end of the easy rows); total_s the whole call, which includes
-               the host's stiff solve where that outlasts the device and the stiff rows' write-back. */
-            const double gpu_elapsed = GizmoGpuEvent::elapsed_seconds(cool_native_start, cool_native_mid);
+            cool_rank_totals.cool_act_cells_cum += *cool_native_count_host;
             const double elapsed = GizmoGpuEvent::elapsed_seconds(cool_native_start, cool_native_end);
-            if(gpu_elapsed >= 0) {cool_rank_totals.cool_gpu_s_cum += gpu_elapsed;}
-            if(elapsed >= 0) {cool_rank_totals.cool_total_s_cum += elapsed;}
+            if(elapsed >= 0) {
+                cool_rank_totals.cool_gpu_s_cum += elapsed;
+                cool_rank_totals.cool_total_s_cum += elapsed;
+            }
         }
     }
     cool_native_pending = 0;
     cool_native_submit_error[0] = '\0';
 #endif
 }
+
 #if defined(TRANSPORT_SUBCYCLE_COOLING)
 void cooling_subcycle_finish(void)
 {
@@ -1765,7 +1381,10 @@ void cooling_subcycle_finish(void)
                 cooling_native_submit_failure(error);
             }
             // A nonempty solve may never have run on this rank.
-            cool_native_end_recorded = cooling_native_events_create() && !cool_native_end.record(exec);
+            if(!cool_native_events_ready) {
+                cool_native_events_ready = !cool_native_start.create_timed() && !cool_native_end.create_timed();
+            }
+            cool_native_end_recorded = cool_native_events_ready && !cool_native_end.record(exec);
             if(!cool_native_end_recorded) {cooling_native_submit_failure("cooling finish: failed to record completion event");}
         } catch(const std::exception &e) {
             cooling_native_submit_failure(e.what());
@@ -1793,131 +1412,6 @@ void cooling_subcycle_finish(void)
 #endif /* !COOLING_OPERATOR_SPLIT */
 }
 #endif /* TRANSPORT_SUBCYCLE_COOLING */
-
-/* The host tail of cooled rows: each row's equation of state and dust tail read and write only that row. */
-static void cooling_host_finish_rows(const int *rows, int n_rows)
-{
-#ifdef _OPENMP
-    const int cool_chunk = gizmo_omp_particle_chunk((long long) n_rows);
-#pragma omp parallel for schedule(dynamic, cool_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_rows))
-#endif
-    for(int j = 0; j < n_rows; j++)
-    {
-        int i = rows[j];
-#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
-        cr_shock_finish_cooling(i, P, CellP);
-#endif
-        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
-#if defined(GALSF_ISMDUSTCHEM_MODEL)
-        double dtime = get_particle_timestep_in_physical(i, P);
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-        dtime *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times in the subcycle loop, each with dt/N */
-#endif
-        if((dtime>0)&&(CellP[i].Mass>0)&&(P[i].Type==0)) {finish_cooling_host_deferred_dust_updates(i, dtime, P, CellP);}
-#endif
-    }
-}
-
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-/* Below the device offload count, with the particle storage on the device: when there are predicted-stiff rows (at most
- * COOL_STIFF_HOST_MAX_ROWS, capped by the caller) and at least COOL_STIFF_MIN_DEVICE_EASY easy ones, the device solves
- * the easy rows in place while the host threads solve private copies of the stiff rows, which are written back only
- * once the device has finished (the host never touches P/CellP while the kernel runs). Both halves record their work in
- * the host sidecar (the device's through a slot-indexed pinned buffer). Returns 0, having changed nothing, when the
- * split does not apply or a buffer declines: the caller then solves every row on the host as before. */
-static int cooling_host_split_with_device(const std::vector<int> &rows, const std::vector<int> &stiff, const CoolWorkSink &work)
-{
-    const int n_stiff = (int) stiff.size(), n_easy = (int) rows.size() - n_stiff;
-    if(n_stiff <= 0 || n_stiff > COOL_STIFF_HOST_MAX_ROWS || n_easy < COOL_STIFF_MIN_DEVICE_EASY || cool_native_pending || !work.row) {return 0;}
-    if(!cooling_native_scalars_ready() || !cooling_native_events_create()) {return 0;}
-    if(g_cool_map_cap < n_easy && !gizmo_device_has_room((size_t) cooling_idx_capacity(n_easy) * sizeof(int), 0.5)) {return 0;}
-    if(!cooling_reserve_device_indices(g_cool_map_buf, g_cool_map_cap, n_easy, "cool_map_dev")) {return 0;}
-    if(g_cool_work_slot_cap < n_easy) {
-        const int cap = cooling_idx_capacity(n_easy);
-        auto *next = static_cast<uint16_t *>(gizmo_gpu_alloc_pinned_host((size_t) cap * sizeof(uint16_t), "cool_work_slot_pin"));
-        if(!next) {return 0;}
-        if(g_cool_work_slot_pin) {gizmo_gpu_free_pinned_host(g_cool_work_slot_pin);}   /* no queued use: each split completes before returning */
-        g_cool_work_slot_pin = next;
-        g_cool_work_slot_cap = cap;
-    }
-    auto &easy = g_cool_easy_rows;
-    try {
-        easy.clear();
-        easy.reserve((size_t) n_easy);
-        g_cool_stiff_p.resize((size_t) n_stiff);
-        g_cool_stiff_c.resize((size_t) n_stiff);
-        g_cool_stiff_work.resize((size_t) n_stiff);
-    } catch(const std::bad_alloc &) {return 0;}
-    for(size_t j = 0, k = 0; j < rows.size(); j++) {   /* stiff is an ordered subsequence of rows */
-        if(k < stiff.size() && rows[j] == stiff[k]) {k++;} else {easy.push_back(rows[j]);}
-    }
-    for(int k = 0; k < n_stiff; k++) {g_cool_stiff_p[k] = P[stiff[k]]; g_cool_stiff_c[k] = CellP[stiff[k]];}
-
-    using namespace particle_arena;
-    constexpr FieldMask writes = fields(FG_THERM_COOL) | fields(FG_HYDRO_PRIM) |
-        fields(FG_HYDRO_ACCUM) | fields(FG_RT) | fields(FG_GEOM);
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-    const Kokkos::DefaultExecutionSpace exec;
-    const auto eos = eos_tables_view();
-    char error[512] = "";
-    const char *failed_tag = nullptr;
-    int submitted = 0;
-    CoolWorkSink easy_work;
-    easy_work.slot = g_cool_work_slot_pin;
-    auto phase = device_begin(fields(FG_TIMEBIN) | fields(FG_GRAD), writes, "cooling_host_split");
-    try {
-        cooling_upload_indices(exec, g_cool_map_buf, easy.data(), n_easy);
-        submitted = cool_native_start.record(exec) == 0;
-        if(!submitted) {snprintf(error, sizeof(error), "cooling: failed to record start event");}
-        if(submitted) {
-            submitted = launch_cooling_pair_async(exec, n_easy, phase.p, phase.cell, g_cool_map_buf, nullptr, eos, error, sizeof(error), &failed_tag,
-                                                  nullptr, true, easy_work);
-        }
-        if(submitted) {
-            submitted = cool_native_end.record(exec) == 0;
-            if(!submitted) {snprintf(error, sizeof(error), "cooling: failed to record completion event");}
-        }
-    } catch(const std::exception &e) {
-        snprintf(error, sizeof(error), "cooling: split device submission failed: %s", e.what());
-        submitted = 0;
-    }
-    if(submitted) {
-        auto *stiff_work = g_cool_stiff_work.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if(n_stiff > 1)
-#endif
-        for(int k = 0; k < n_stiff; k++) {
-            int w = 0;
-            do_the_cooling_for_particle(k, g_cool_stiff_p.data(), g_cool_stiff_c.data(), &w);
-            stiff_work[k] = cool_work_saturate(w);
-        }
-    }
-    const bool completed = submitted && cool_native_end.synchronize() == 0;
-    /* Without a completed end event the queue may still run: establish completion before the sentinel is read. */
-    if(!completed) {cooling_drain_index_queue(exec, "cooling: split recovery fence failed");}
-    device_end(phase);
-    const int gpu_error = gizmo_gpu_check_last_error(failed_tag ? failed_tag : "cooling_host_split", n_easy);
-    if(!completed || gpu_error) {
-        if(!gpu_error) {
-            gizmo_request_controlled_stop(90009001, error[0] ? error : "cooling: split device solve failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
-        }
-        return 1;   /* the device may have cooled some easy rows: a host retry would cool them twice; the run stops */
-    }
-    for(int k = 0; k < n_stiff; k++) {P[stiff[k]] = g_cool_stiff_p[k]; CellP[stiff[k]] = g_cool_stiff_c[k];}
-    cooling_host_finish_rows(stiff.data(), n_stiff);
-    for(int j = 0; j < n_easy; j++) {
-        if(easy[j] < work.row_cap) {work.row[easy[j]] = cool_work_pack(work.tag, (int) g_cool_work_slot_pin[j]);}
-    }
-    for(int k = 0; k < n_stiff; k++) {
-        if(stiff[k] < work.row_cap) {work.row[stiff[k]] = cool_work_pack(work.tag, (int) g_cool_stiff_work[k]);}
-    }
-    const double gpu_elapsed = GizmoGpuEvent::elapsed_seconds(cool_native_start, cool_native_end);
-    if(gpu_elapsed >= 0) {cool_rank_totals.cool_gpu_s_cum += gpu_elapsed;}
-    cooling_tally_host_rows(work, rows.data(), (int) rows.size(), stiff.data(), n_stiff);
-    return 1;
-}
-#endif
 
 void cooling_parent_routine(void)
 {
@@ -1965,7 +1459,7 @@ void cooling_parent_routine(void)
         active_ids = ActiveParticleList.data();
         n_act_all = ActiveParticleList.size();
     }
-    CoolingSplitTimer split_timer{enter};
+    CoolingSplitTimer split_timer{ThisTask == 0, enter};
     /* Step 1: Determine indices of active gas particles eligible for cooling. */
     auto &cool_indices = g_cool_host_indices;
     cool_indices.clear();
@@ -2642,63 +2136,45 @@ void cooling_parent_routine(void)
     if(!in_place) {particle_staging_release(&batch[0]);}
     } /* end !ran_compact */
     cooling_trim_oversized_idx_buffers();
-    if(N_active > 0) {cool_rank_totals.n_gpu_calls += 1;}
+    if(N_active > 0 && split_timer.rank_zero) {CoolingSplitTimer::gpu_calls++;}
   }
 #endif
   if(!cool_ran_on_gpu)
   { /* CPU path: OpenMP-parallel dispatch (also used as fallback for small N or in-place OOM on GPU builds) */
     split_timer.advance(CoolingSplitTimer::Host);
+    if(split_timer.rank_zero) {CoolingSplitTimer::host_calls++;}
     N_active = (int) cool_indices.size();
-    auto &stiff_rows = g_cool_stiff_rows;
-    stiff_rows.clear();
-    /* Work records are kept only where the particle storage is on the device, the one place a later call can route on
-       them; there every row solved here records its work, O(N_active). */
-    CoolWorkSink work;
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    if(native_cpu) {work = cooling_work_host_sink();}
-    /* The rows predicted stiff (their last solve exceeded the threshold), in list order and at most
-       COOL_STIFF_HOST_MAX_ROWS of them (the rest stay with the easy rows), scanned only when a split can follow: O(N_active).
-       With the particle storage on the device, the device solves the easy rows in place while the host threads solve
-       the stiff ones beside it; the cooled rows are the same either way. */
-    const bool predict = work.row && N_active > COOL_STIFF_MIN_DEVICE_EASY;
-    int split = 0;
-    if(predict) {
-        try {
-            for(int j = 0; j < N_active && (int) stiff_rows.size() < COOL_STIFF_HOST_MAX_ROWS; j++) {
-                const int i = cool_indices[j];
-                if(cool_work_read(work.row, work.row_cap, work.tag, i) > COOL_STIFF_WORK_THRESHOLD) {stiff_rows.push_back(i);}
-            }
-        } catch(const std::bad_alloc &) {stiff_rows.clear();}   /* no prediction: the host solves every row below */
-        split = cooling_host_split_with_device(cool_indices, stiff_rows, work);
-    }
-#else
-    const bool predict = false;
-    const int split = 0;
-#endif
-    if(split) {
-        cool_rank_totals.n_split_calls += 1;
-        cool_rank_totals.n_gpu_calls += 1;
-        cool_rank_totals.n_stiff_host += (double) stiff_rows.size();
-    } else {
-        cool_rank_totals.n_host_calls += 1;
-        /* Cooled in place. do_the_cooling_for_particle reads and writes only element i
-         * of the arrays it is handed, so the host has nothing to gain from compacting
-         * first: the copy in and the copy back are pure overhead here. The device path
-         * above stages only where the device cannot read the particle storage in place:
-         * there the compaction is what puts the elements somewhere the kernel can read. */
+    /* Cooled in place. do_the_cooling_for_particle reads and writes only element i
+     * of the arrays it is handed, so the host has nothing to gain from compacting
+     * first: the copy in and the copy back are pure overhead here. The device path
+     * above stages only where the device cannot read the particle storage in place:
+     * there the compaction is what puts the elements somewhere the kernel can read. */
 #ifdef _OPENMP
-        const int cool_chunk = gizmo_omp_particle_chunk((long long) N_active);
+    const int cool_chunk = gizmo_omp_particle_chunk((long long) N_active);
 #pragma omp parallel for schedule(dynamic, cool_chunk)
 #endif
-        for(int j = 0; j < N_active; j++)
-        {
-            const int i = cool_indices[j];
-            int w = 0;
-            do_the_cooling_for_particle(i, P, CellP, work.row ? &w : nullptr);
-            if(work.row && i < work.row_cap) {work.row[i] = cool_work_pack(work.tag, w);}
-        }
-        cooling_host_finish_rows(cool_indices.data(), N_active);
-        if(predict) {cooling_tally_host_rows(work, cool_indices.data(), N_active, stiff_rows.data(), (int) stiff_rows.size());}
+    for(int j = 0; j < N_active; j++)
+    {
+        do_the_cooling_for_particle(cool_indices[j], P, CellP);
+    }
+    /* each cell's equation of state and dust tail read and write only that cell, so this runs on all threads too */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, cool_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
+#endif
+    for(int j = 0; j < N_active; j++)
+    {
+        int i = cool_indices[j];
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+        cr_shock_finish_cooling(i, P, CellP);
+#endif
+        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+        double dtime = get_particle_timestep_in_physical(i, P);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+        dtime *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times in the subcycle loop, each with dt/N */
+#endif
+        if((dtime>0)&&(CellP[i].Mass>0)&&(P[i].Type==0)) {finish_cooling_host_deferred_dust_updates(i, dtime, P, CellP);}
+#endif
     }
   } /* end CPU/GPU path selection */
 }
@@ -2713,12 +2189,11 @@ void cooling_parent_routine(void)
 
 /* subroutine which actually sends the particle data to the cooling routine and updates the entropies */
 COOLING_SOLVE_FUNCTION
-void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, int *work_out)
+void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
 #endif
-    if(work_out) {*work_out = 0;} /* no solve below (dark fluid, dt == 0) records no work */
 #ifdef HYDRO_MULTIFLUID_DM
     /* Dark-fluid early return: adiabatic by default. Under HYDRO_MULTIFLUID_DM_COOLING
      * the dispatch runs the consolidated ADM cooling chain in
@@ -2849,7 +2324,6 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         struct CoolingFinalState docooling_state;
         unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state);
         const double u_after_docooling = unew;
-        if(work_out) {*work_out = docooling_state.solve_work;}
 #if defined(GALSF_EFFECTIVE_EQS) || defined(TWO_TEMPERATURE_PLASMA)
         docooling_state.valid = 0;
 #endif
@@ -3095,7 +2569,6 @@ static KOKKOS_FUNCTION double GetCoolingRateWSpeciesCell(double nHcgs, double lo
 #endif
 struct CoolingCRHeatCache {
     int valid;
-    int *solve_work; /* where the rate evaluations add their solver iterations (DoCooling's counter), or null */
     double had_sum;
     double coul_sum;
     /* T-independent cell invariants hoisted once per DoCooling solve (bitwise identical to per-eval computation). */
@@ -3130,7 +2603,7 @@ COOLING_SOLVE_FUNCTION
 double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out)
 {
     double u, du; u=0; du=0;
-    if(final_state_out) { final_state_out->valid = 0; final_state_out->solve_work = 0; }
+    if(final_state_out) { final_state_out->valid = 0; }
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
 
 #ifdef COOL_GRACKLE
@@ -3260,8 +2733,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
     CoolingCRHeatCache cr_heat_cache = {};
-    int solve_work = 0; /* deterministic iteration count of this solve, reported through final_state_out; never read by the solve */
-    cr_heat_cache.solve_work = &solve_work;
     if(target >= 0) {
         cr_heat_cache.cell_valid = 1;
         cr_heat_cache.T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell);
@@ -3341,7 +2812,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     double last_u_eval = -1.0;
     auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
         last_u_eval = u_trial;
-        ++solve_work;
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
 #endif
@@ -3536,7 +3006,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             nullptr;
 #endif
         const double lgm_fin = (cr_heat_cache.cell_valid && target >= 0) ? cr_heat_cache.local_gammamultiplier : -1.0;
-        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin, -1.0, nullptr, &solve_work);
+        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin);
         *ne_eval = ne_final; /* what the caller saves, and what seeds the next step */
         cell[target].Ne = ne_final; cell[target].HI = nHI;
         cell[target].MeanMolecularWeight = mu_final; /* the composition half of the cache: it stays valid as the energy moves */
@@ -3551,7 +3021,6 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             final_state_out->nHeIII      = nHeIII;
             final_state_out->lgm         = lgm_fin;
             final_state_out->valid       = 1;
-            final_state_out->solve_work  = solve_work;
         }
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
         cell[target].u_anchor = u / UNIT_SPECEGY_IN_CGS; /* exact re-anchor at the converged state */
@@ -3716,8 +3185,7 @@ double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne
         nullptr;
 #endif
     const double lgm_u = have_cell_cache ? cr_cache->local_gammamultiplier : -1.0;
-    int *const work_u = cr_cache ? cr_cache->solve_work : nullptr;
-    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, -1.0, nullptr, work_u);
+    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u);
     double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
     return Lambda;
 }
@@ -3808,8 +3276,7 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
 #else
                 nullptr;
 #endif
-            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier,
-                                                     nullptr, cr_cache ? cr_cache->solve_work : nullptr);
+            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier);
         }
         *n_elec_eval = n_elec; /* save this value for the output cycle */
         LambdaCompton = evaluate_Compton_heating_cooling_rate(target,T,nHcgs,n_elec,shieldfac, cell); /* note this can have either sign: heating or cooling */

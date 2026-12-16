@@ -83,7 +83,7 @@ struct GpuLetCoverTopology {int leaf, left_leaves;};
 struct GpuLetCompactCover {
     int nranks, nleaves;
     static constexpr int DepthLimit = 128;
-    static constexpr size_t DeviceCap = 128ULL << 20;
+    static constexpr size_t DeviceCap = 512ULL << 20;
 
     size_t bytes() const
     {

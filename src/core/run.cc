@@ -765,7 +765,7 @@ void set_non_standard_physics_for_current_time(void)
 
 
 #ifdef COOLING
-static constexpr int cool_imbal_metrics = 14;
+static constexpr int cool_imbal_metrics = 5;
 
 static void reduce_cooling_imbalance(void *in, void *inout, int *len, MPI_Datatype *)
 {
@@ -785,11 +785,7 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s)
     CoolingRankTotals cooling;
     cooling_get_rank_totals(&cooling);
     const double local[cool_imbal_metrics] = {cooling.cool_act_cells_cum, cooling.cool_total_s_cum,
-                                              cooling.cool_gpu_s_cum, stop_poll_s, cooling.pre_cool_s_cum,
-                                              cooling.cool_host_s_cum, cooling.cool_list_s_cum,
-                                              cooling.n_gpu_calls, cooling.n_host_calls, cooling.n_split_calls,
-                                              cooling.n_stiff_host, cooling.n_stiff_now, cooling.n_stiff_hit,
-                                              cooling.max_cell_work};
+                                              cooling.cool_gpu_s_cum, stop_poll_s, cooling.pre_cool_s_cum};
     double send[3][cool_imbal_metrics], reduced[3][cool_imbal_metrics];
     for(auto &row : send) {memcpy(row, local, sizeof(local));}
     MPI_Datatype type;
@@ -809,17 +805,6 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s)
                local[2], reduced[1][2] / NTask, reduced[2][2],
                local[3], reduced[1][3] / NTask, reduced[2][3],
                local[4], reduced[1][4] / NTask, reduced[2][4]);
-        /* The split of every rank's cooling calls between device and host, from the same reduction. stiff_hit_rate:
-           of the rows whose solve exceeded the stiff threshold, the share whose previous solve had too (the
-           prediction the routing relies on). */
-        const double stiff_now = reduced[1][11], stiff_hit = reduced[1][12];
-        printf("..cool_split (calls=%lld, all ranks): n_gpu_calls sum/max=%.0f/%.0f n_host_calls sum/max=%.0f/%.0f"
-               " n_split_calls sum/max=%.0f/%.0f n_stiff_host sum/max=%.0f/%.0f stiff_now=%.0f stiff_hit_rate=%.3f"
-               " gpu_s mean/max=%.6f/%.6f host_s mean/max=%.6f/%.6f list_s mean/max=%.6f/%.6f max_cell_work=%.0f\n",
-               calls, reduced[1][7], reduced[2][7], reduced[1][8], reduced[2][8], reduced[1][9], reduced[2][9],
-               reduced[1][10], reduced[2][10], stiff_now, (stiff_now > 0) ? stiff_hit / stiff_now : 0.0,
-               reduced[1][2] / NTask, reduced[2][2], reduced[1][5] / NTask, reduced[2][5],
-               reduced[1][6] / NTask, reduced[2][6], reduced[2][13]);
     }
 }
 #endif

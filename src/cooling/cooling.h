@@ -49,15 +49,6 @@ struct CoolingRankTotals {
     double cool_gpu_s_cum; // Wall time in the GPU path, including completion waits.
     double cool_host_s_cum;
     double pre_cool_s_cum;
-    /* Cumulative per-rank counts, reduced only with the report above (no collective per call). */
-    double cool_list_s_cum;   // host active-list filter
-    double n_gpu_calls;       // calls whose rows (or easy rows) the device solved, native in place included
-    double n_host_calls;      // calls the host solved entirely
-    double n_split_calls;     // calls whose predicted-stiff rows the host solved beside the device
-    double n_stiff_host;      // rows solved on the host because their last solve was stiff
-    double n_stiff_now;       // rows whose solve this call exceeded COOL_STIFF_WORK_THRESHOLD
-    double n_stiff_hit;       // ... of which had been predicted stiff (their previous solve exceeded it too)
-    double max_cell_work;     // largest single-cell solve work seen
 };
 
 extern "C" void cooling_set_step_start(double step_start);
