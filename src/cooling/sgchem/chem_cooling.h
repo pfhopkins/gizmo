@@ -43,7 +43,7 @@ KOKKOS_INLINE_FUNCTION double chem_co_rotation(const ChemCO &r, double n)
     return 1 / ((1 / r.L0) + (n / r.lte) + (1 / r.L0) * (1 - r.n05 * r.L0 / r.lte) * std::pow(n / r.n05, r.alpha));
 }
 
-/* share of the H2 line cooling that escapes from a column density N [cm^-2] */
+/* share of the H2 line cooling that escapes; N: H2 column density per velocity, passed in [cm^-2 (cm/s)^-1] */
 KOKKOS_INLINE_FUNCTION double chem_h2_escape(const ChemTables &T, double temp, double N)
 {
     const double lgN = std::log10(N), lgT = std::log10(temp); const int last = CHEM_NH2OP - 1;
@@ -53,7 +53,10 @@ KOKKOS_INLINE_FUNCTION double chem_h2_escape(const ChemTables &T, double temp, d
     if(j > last - 1) {j = last - 1;}
     const double dN = (lgN - T.h2_opac_column[j]) / (T.h2_opac_column[j+1] - T.h2_opac_column[j]);
     if(lgT >= T.h2_opac_temp[last]) {i = last;}
-    else if(lgT > T.h2_opac_temp[0]) {i = (int)((lgT - 1.5) / (double)0.03f); dT = (lgT - T.h2_opac_temp[i]) / (T.h2_opac_temp[i+1] - T.h2_opac_temp[i]);}
+    else if(lgT > T.h2_opac_temp[0]) {
+        i = (int)((lgT - 1.5) / (double)0.03f);
+        if(i >= last) {i = last;} /* the single-precision step gives the last row just below its temperature: no row after it */
+        else {dT = (lgT - T.h2_opac_temp[i]) / (T.h2_opac_temp[i+1] - T.h2_opac_temp[i]);}}
     const double *a = T.h2_opac + CHEM_NH2OP * j + i, *b = a + CHEM_NH2OP; const int step = (dT > 0) ? 1 : 0;
     const double o1 = a[0] + dT * (a[step] - a[0]), o2 = b[0] + dT * (b[step] - b[0]);
     return std::pow(10.0, o1 + dN * (o2 - o1));
@@ -66,9 +69,10 @@ KOKKOS_INLINE_FUNCTION double chem_metal_cooling(const ChemTables &T, double tem
     const double solar[CHEM_NMETAL] = {(double)2.07e-3f, (double)8.36e-4f, (double)5.49e-3f, (double)1.41e-3f, (double)5.91e-4f,
                                        (double)6.83e-4f, (double)4.09e-4f, (double)6.44e-5f, (double)1.10e-3f};
     const double at = (CHEM_NTMETAL - 1) * (std::log10(temp) - 2.0) / (double)6.98185f;
-    int i = (int)at, k; double d = at - i, sum = 0;
-    if(at < 0) {i = 0; d = 0;}
-    if(i > CHEM_NTMETAL - 3) {i = CHEM_NTMETAL - 3; d = 1;} /* as in the Fortran: constant above the row before the last, 1e9 K */
+    int i = 0, k; double d = 0, sum = 0;
+    if(at != at) {return at;} /* NaN stays NaN */
+    if(at >= CHEM_NTMETAL - 2) {i = CHEM_NTMETAL - 3; d = 1;} /* as in the Fortran: constant above the row before the last, 1e9 K; also +inf */
+    else if(at >= 0) {i = (int)at; d = at - i;}
     for(k = 0; k < CHEM_NMETAL; k++) {const double *t = T.metal_cool + CHEM_NTMETAL * k + i; sum += std::pow(10.0, (1 - d) * t[0] + d * t[1]) * m[k] / solar[k];}
     return sum;
 }
@@ -107,7 +111,7 @@ KOKKOS_INLINE_FUNCTION double chem_oxygen_lines(double temp, double CMB, double 
 
 /* all terms at the gas temperature `temp`: fills rates[CHEM_NRATES] and their sum; length: for the column densities within the cell [cm].
    at_cmb: second call at the CMB temperature, whose sum the caller subtracts: without grains, cosmic rays and photoelectric heating.
-   Returns 0, or 1 for an unphysical temperature and 2 for an unphysical H2 abundance, then also in c.cool_func_failed.
+   Returns 0, or 1 for an unphysical temperature (not positive, NaN or infinite) and 2 for an unphysical H2 abundance, then also in c.cool_func_failed.
    Above 1e8 cm^-3 of dusty gas the grains have the temperature of the gas, and c.tdust is set to it. */
 KOKKOS_INLINE_FUNCTION int chem_cooling(ChemCell &c, const ChemCoolants &x, double temp, double length, int at_cmb, double rates[CHEM_NRATES], double *total)
 {
@@ -115,7 +119,7 @@ KOKKOS_INLINE_FUNCTION int chem_cooling(ChemCell &c, const ChemCoolants &x, doub
     for(k = 0; k < CHEM_NRATES; k++) {rates[k] = 0;}
     *total = 0;
     const ChemTIdx ti = chem_temp_index(temp, T);
-    if(ti.flag_bad) {c.cool_func_failed = 1; return 1;}
+    if(ti.flag_bad || temp == HUGE_VAL) {c.cool_func_failed = 1; return 1;}
     if(!(x.h2 >= 0 && x.h2 <= 0.5 + 1e-6)) {c.cool_func_failed = 1; return 2;}
     const auto CL = [&](int number) {return chem_CL(T, number, ti);};
 

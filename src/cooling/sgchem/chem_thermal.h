@@ -6,11 +6,12 @@
 #include "chem_types.h"
 
 /* temperature [K] and adiabatic index of gas with the energy `ekn` per heavy particle over k [K]; linear in the energy and in the share
-   of the heavy particles that is H2 */
+   of the heavy particles that is H2. An input that is not a number gives NaN, which chem_cooling refuses */
 KOKKOS_INLINE_FUNCTION void chem_temperature(const ChemTables &T, double abh2, double abhe, double ekn, double *temp, double *gamma)
 {
-    if(ekn < 1 || ekn > 5e4 || abh2 <= 0) {*temp = (2.0/3.0) * ekn; *gamma = 5.0/3.0; return;} /* above 5e4 K no H2 is left */
     double x = abh2 / (1.0 + abhe - abh2);
+    if(ekn != ekn || x != x) {*temp = NAN; *gamma = 5.0/3.0; return;} /* no table row for NaN */
+    if(ekn < 1 || ekn > 5e4 || abh2 <= 0) {*temp = (2.0/3.0) * ekn; *gamma = 5.0/3.0; return;} /* above 5e4 K no H2 is left */
     if(x < 0) {x = 0;}
     if(x > 1) {x = 1;}
     x *= CHEM_NENERGY_X - 1;
