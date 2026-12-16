@@ -568,6 +568,30 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier2_unpack_one(
     !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && \
     !defined(HYDRO_MULTIFLUID_DM) && !defined(COOLING_OPERATOR_SPLIT)
 #define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+
+#if (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)) && \
+    defined(RT_EVOLVE_ENERGY) && !defined(RT_EVOLVE_INTENSITIES)
+#define TRANSPORT_SUBSTEP_PAIR_FLUX
+// Same FP64 energy and weighted IR fields as the row output (48 bytes for CAAR).
+
+struct TransportPairFluxView {
+    const transport_substep_out *pairs = nullptr;
+    const int64_t *offsets = nullptr;
+};
+
+struct TransportPairSlice {
+    const int32_t *order = nullptr;
+    int count = -1; // Negative means unavailable; an empty slice still folds to zero.
+};
+
+void hydro_substep_prepare_pair_slices(const int64_t *offsets, const int *export_rows, int n_export);
+bool hydro_substep_pair_slices_available();
+TransportPairSlice hydro_substep_pair_slice(int n_rows, int64_t n_pairs, bool split, bool exported);
+TransportPairFluxView hydro_substep_take_deferred_pairs();
+TransportPairFluxView hydro_substep_launch_pair_flux(
+    const Kokkos::DefaultExecutionSpace &exec, TransportPairSlice slice, transport_level_rows levels,
+    const transport_substep_pair_geom *geom, int64_t geom_pairs);
+#endif
 #if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(RT_EVOLVE_INTENSITIES)
 #define TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE 1
 /* Single-source-of-truth wire layout shared by transport_subcycle.cc, cooling.cc (kick export),
