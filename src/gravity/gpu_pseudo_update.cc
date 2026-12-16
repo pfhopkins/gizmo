@@ -1385,8 +1385,37 @@ struct TopnodeResumPool {
 };
 static TopnodeResumPool g_topnode_resum_pool = {NULL, 0, NULL, 0, NULL, 0, NULL, 0};
 
+/* The bottom-up level schedule (entries by height, their node slots and level offsets) depends only on the
+ * top-tree topology (TopNodes[].Daughter), where each top node sits in the tree (TopNodeNodeIndex), DomainLen,
+ * the index base and the mirror mode -- all fixed between domain decompositions -- so it is kept, with the
+ * copy already uploaded to d_entries, for as long as every one of those inputs compares equal.  The check is
+ * one O(NTopnodes) comparison; any difference rebuilds exactly as before. */
+struct TopnodeResumSchedule {
+    bool valid = false;
+    bool uploaded = false;           /* d_entries holds `entries` (cleared whenever d_entries is replaced or released) */
+    int ntop = 0, tree_base = 0, top_capacity = 0, root_height = 0;
+    bool mirror_only = false;
+    double domain_len = 0.0;
+    std::vector<int> daughter, node_index;
+    std::vector<TopnodeResumLevelEntry> entries;
+    std::vector<int> node_slots, level_offsets;
+};
+static TopnodeResumSchedule g_topnode_resum_schedule;
+
+static bool topnode_resum_schedule_matches_(int tree_base, int top_capacity, bool mirror_only)
+{
+    const TopnodeResumSchedule &c = g_topnode_resum_schedule;
+    if(!c.valid || c.ntop != NTopnodes || c.tree_base != tree_base || c.top_capacity != top_capacity
+       || c.mirror_only != mirror_only || memcmp(&c.domain_len, &DomainLen, sizeof(double)) != 0) {return false;}
+    for(int t = 0; t < NTopnodes; t++) {
+        if(c.daughter[(size_t)t] != TopNodes[t].Daughter || c.node_index[(size_t)t] != TopNodeNodeIndex[t]) {return false;}
+    }
+    return true;
+}
+
 static void topnode_resum_pool_release_(void)
 {
+    g_topnode_resum_schedule.uploaded = false;
     if(g_topnode_resum_pool.d_out) {gizmo_gpu_free_device(g_topnode_resum_pool.d_out); g_topnode_resum_pool.d_out = NULL; g_topnode_resum_pool.out_cap = 0;}
     if(g_topnode_resum_pool.d_excess) {gizmo_gpu_free_device(g_topnode_resum_pool.d_excess); g_topnode_resum_pool.d_excess = NULL; g_topnode_resum_pool.excess_cap = 0;}
     if(g_topnode_resum_pool.d_entries) {gizmo_gpu_free_device(g_topnode_resum_pool.d_entries); g_topnode_resum_pool.d_entries = NULL; g_topnode_resum_pool.entries_cap = 0;}
@@ -1496,15 +1525,19 @@ extern "C" int gpu_topnode_moment_resum_device(void)
 #ifdef DM_SCALARFIELD_SCREENING
     if(!soa->mass_dm || !soa->s_dm || !soa->vs_dm) {return 1;}
 #endif
-    std::vector<TopnodeResumLevelEntry> entries;
-    std::vector<int> node_slots;
-    std::vector<int> level_offsets;
-    int root_height = 0;
     const int tree_base = All.TreeNodeIndexBase;
     const int max_nodes = MaxNodes;
     const bool mirror_only = gpu_gravity_tree_host_aos_stale();
     const int top_capacity = mirror_only ? NTopnodes : max_nodes;
-    try {
+    TopnodeResumSchedule &sched = g_topnode_resum_schedule;
+    if(!topnode_resum_schedule_matches_(tree_base, top_capacity, mirror_only)) try {
+        sched.valid = false;
+        sched.uploaded = false;
+        std::vector<TopnodeResumLevelEntry> &entries = sched.entries;
+        std::vector<int> &node_slots = sched.node_slots;
+        std::vector<int> &level_offsets = sched.level_offsets;
+        entries.clear(); node_slots.clear();
+        int root_height = 0;
         std::vector<int> height((size_t)NTopnodes, -1);
         std::vector<int> level_from_root((size_t)NTopnodes, 0);
         root_height = topnode_depth_and_level_(0, 0, height.data(), level_from_root.data(), NTopnodes);
@@ -1523,9 +1556,20 @@ extern "C" int gpu_topnode_moment_resum_device(void)
             }
             level_offsets[(size_t)h + 1] = (int)entries.size();
         }
+        sched.daughter.resize((size_t)NTopnodes);
+        sched.node_index.resize((size_t)NTopnodes);
+        for(int t = 0; t < NTopnodes; t++) {sched.daughter[(size_t)t] = TopNodes[t].Daughter; sched.node_index[(size_t)t] = TopNodeNodeIndex[t];}
+        sched.ntop = NTopnodes; sched.tree_base = tree_base; sched.top_capacity = top_capacity;
+        sched.mirror_only = mirror_only; sched.domain_len = DomainLen; sched.root_height = root_height;
+        sched.valid = true;
     } catch(const std::bad_alloc &) {
+        sched.valid = false;
         return 1;
     }
+    const std::vector<TopnodeResumLevelEntry> &entries = sched.entries;
+    const std::vector<int> &node_slots = sched.node_slots;
+    const std::vector<int> &level_offsets = sched.level_offsets;
+    const int root_height = sched.root_height;
     if(entries.empty()) {return 0;}
     const size_t nent = entries.size();
     const size_t need_entries = nent * sizeof(TopnodeResumLevelEntry);
@@ -1534,6 +1578,7 @@ extern "C" int gpu_topnode_moment_resum_device(void)
     bool launched = false;
     try {
         if(g_topnode_resum_pool.entries_cap < need_entries) {
+            sched.uploaded = false;
             void *p = gizmo_gpu_alloc_device(need_entries, "topnode_resum_entries");
             if(!p) {return 1;}
             if(g_topnode_resum_pool.d_entries) {gizmo_gpu_free_device(g_topnode_resum_pool.d_entries);}
@@ -1560,7 +1605,10 @@ extern "C" int gpu_topnode_moment_resum_device(void)
         void *d_entries = g_topnode_resum_pool.d_entries;
         void *d_excess  = g_topnode_resum_pool.d_excess;
         void *d_out     = g_topnode_resum_pool.d_out;
-        if(!gizmo_gpu_copy_to_device_staged(d_entries, entries.data(), need_entries)) {return 1;}
+        if(!sched.uploaded) {
+            if(!gizmo_gpu_copy_to_device_staged(d_entries, entries.data(), need_entries)) {return 1;}
+            sched.uploaded = true;
+        }
         TopnodeResumStaged zero = {};
         if(!gizmo_gpu_copy_to_device_staged(d_out, &zero, sizeof(zero))) {return 1;}
         GIZMO_GPU_ENSURE_ALL_FRESH();

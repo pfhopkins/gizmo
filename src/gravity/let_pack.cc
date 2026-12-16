@@ -3663,6 +3663,7 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
 static long long g_let_open_evals = 0;
 static unsigned long long g_let_native_ok, g_let_native_declined[GpuLetDeclineCount], g_let_native_open_tests;
 static double g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s;
+static double g_let_native_cover_s;   /* host run/cover/orphan preparation before the device selector (both paths) */
 
 static int let_native_decline(GpuLetDecline reason)
 {
@@ -4095,6 +4096,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     input.cover_half_limit = g_let_open.cover_half_limit;
     input.first_step = g_let_open.is_first_step; input.bounds_enabled = g_let_open.cover_bounds_enabled;
     const double build_s = timediff(begin, my_second());
+    g_let_native_cover_s += build_s;
     force_exchange_pseudodata_progress();
     const int rc = direct ? gpu_let_pack_direct(&input, output, refreshed) : gpu_let_pack_native(&input, output);
     force_exchange_pseudodata_progress();
@@ -6483,10 +6485,10 @@ void let_phase_report_local(long long out[18])
         const auto *dec = g_let_native_declined;
         const auto total = std::accumulate(dec + 1, dec + GpuLetDeclineCount, 0ULL);
         printf("..let_gpu_pack (rank0, cum): ok=%llu dec=%llu dec_avail=%llu dec_cover_cap=%llu dec_cover_oom=%llu "
-               "dec_hbm_cap=%llu dec_alloc=%llu dec_frontier=%llu open_tests=%llu select_s=%.3f encode_s=%.3f stage_s=%.3f\n",
+               "dec_hbm_cap=%llu dec_alloc=%llu dec_frontier=%llu open_tests=%llu select_s=%.3f encode_s=%.3f stage_s=%.3f cover_s=%.3f\n",
                g_let_native_ok, total, dec[GpuLetDeclineAvail], dec[GpuLetDeclineCoverCap], dec[GpuLetDeclineCoverOom],
                dec[GpuLetDeclineHbmCap], dec[GpuLetDeclineAlloc], dec[GpuLetDeclineFrontier], g_let_native_open_tests,
-               g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s);
+               g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s, g_let_native_cover_s);
         fflush(stdout);
     }
 }
