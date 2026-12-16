@@ -5,6 +5,11 @@
 #include <math.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#define GRAVTREE_SOURCE_HOST_OWNER_TU  /* host-inline stellar-evolution cores ... */
+#define MECHFB_EVENTRATES_TU           /* ... and the event-draw cores, for determine_where_SNe_occur's host loop */
+#include "stellar_evolution_functions.h"
+#undef MECHFB_EVENTRATES_TU
+#undef GRAVTREE_SOURCE_HOST_OWNER_TU
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
 #include <vector>
@@ -50,74 +55,52 @@ int addFB_evaluate_active_check(int i, int fb_loop_iteration)
 void determine_where_SNe_occur(void)
 {
     if(All.Time<=0) return;
-    double npossible,nhosttotal,ntotal,ptotal,dtmean,rmean;
-    npossible=nhosttotal=ntotal=ptotal=dtmean=rmean=0;
     double mpi_npossible,mpi_nhosttotal,mpi_ntotal,mpi_ptotal,mpi_dtmean,mpi_rmean;
-    mpi_npossible=mpi_nhosttotal=mpi_ntotal=mpi_ptotal=mpi_dtmean=mpi_rmean=0;
     /* every particle's events depend only on that particle (its random numbers are keyed on the particle and the
-       timestep), so the loop runs on all threads when there are enough active particles; only the six log-file sums are shared */
-    const long n_act = (long) ActiveParticleList.size();
-    const int *act = ActiveParticleList.data();
-    const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
-#ifdef _OPENMP
-    const int sn_chunk = gizmo_omp_particle_chunk((long long) n_act);
-#pragma omp parallel for schedule(dynamic, sn_chunk) if(threaded) reduction(+:npossible,nhosttotal,ntotal,ptotal,dtmean,rmean)
-#endif
-    for(long k = 0; k < n_act; k++)
+       timestep), so they are drawn on the device over the step's active particles where it can (mechfb_loop.cc),
+       and otherwise on all host threads when there are enough active particles; both run the per-particle cores
+       in stellar_evolution_functions.h, and only the six log-file sums are shared:
+       loc_fb_diag = {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible} */
+    double loc_fb_diag[6] = {0,0,0,0,0,0};
+    long bad_age_bins = 0;
+    if(!mechfb_eventrates_device(loc_fb_diag, &bad_age_bins))
     {
-        const int i = act[k]; double dt, star_age;
-        P[i].SNe_ThisTimeStep=0;
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
-        P[i].MassReturn_ThisTimeStep=0;
-#ifdef GALSF_FB_FIRE_RPROCESS
-        P[i].RProcessEvent_ThisTimeStep=0;
+        double dtmean=0, rmean=0, ptotal=0, nhosttotal=0, ntotal=0, npossible=0;
+        const long n_act = (long) ActiveParticleList.size();
+        const int *act = ActiveParticleList.data();
+        const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
+#ifdef _OPENMP
+        const int sn_chunk = gizmo_omp_particle_chunk((long long) n_act);
+#pragma omp parallel for schedule(dynamic, sn_chunk) if(threaded) reduction(+:npossible,nhosttotal,ntotal,ptotal,dtmean,rmean,bad_age_bins)
 #endif
-#ifdef GALSF_FB_FIRE_AGE_TRACERS
-        P[i].AgeDeposition_ThisTimeStep=0;
-#endif
-#endif
-    
-
-#if defined(SINGLE_STAR_SINK_DYNAMICS)
-        if(P[i].Type == 0) {continue;} // any non-gas type is eligible to be a 'star' here
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-        if(P[i].Type == 5)
-        {   // single sink type, for type 5
-            if((P[i].ProtoStellarStage != 5) && (P[i].ProtoStellarStage != 6)) {continue;} // only MS or SN-tagged particles eligible to have winds or SN in this routine
-        } else { // stellar population type allowed here
-            if(!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) {continue;} // stellar-candidate type (see proto.h)
-        }
-#endif
-#else
-        if(!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) {continue;} // stellar-candidate type (see proto.h)
-#endif
-        if(P[i].Mass<=0) {continue;}
-        dt = get_particle_feedback_timestep_in_physical(i, P);
-#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-        if(P[i].Type == 5) {dt = P[i].dt_since_last_gas_search;}
-#endif
-        if(dt<=0) {continue;} // no time, no events
-        star_age = evaluate_stellar_age_Gyr(i);
-        if(star_age<=0) {continue;} // unphysical age, no events
-        // now use a calculation of mechanical event rates to determine where/when the events actually occur //
-        npossible++;
-        double RSNe = mechanical_fb_calculate_eventrates(i,dt);
-        rmean += RSNe; ptotal += RSNe * (P[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR);
-#ifdef GALSF_SFR_IMF_SAMPLING
-        if(P[i].Type<5) {if(P[i].IMF_NumMassiveStars>0) {P[i].IMF_NumMassiveStars=DMAX(0,P[i].IMF_NumMassiveStars-P[i].SNe_ThisTimeStep);}} // lose an O-star for every SNe //
-#endif
-        if(P[i].SNe_ThisTimeStep>0) {ntotal+=P[i].SNe_ThisTimeStep; nhosttotal++;}
-        dtmean += dt;
-    } // for each active particle //
+        for(long k = 0; k < n_act; k++)
+        {
+            const int i = act[k];
+            mechfb_clear_events_core(i, P);
+            if(!mechfb_event_candidate_core(i, P)) {continue;}
+            double d[6] = {0,0,0,0,0,0};
+            bad_age_bins += mechfb_draw_events_core(i, P, d);
+            dtmean += d[0]; rmean += d[1]; ptotal += d[2]; nhosttotal += d[3]; ntotal += d[4]; npossible += d[5];
+        } // for each active particle //
+        loc_fb_diag[0] = dtmean; loc_fb_diag[1] = rmean; loc_fb_diag[2] = ptotal;
+        loc_fb_diag[3] = nhosttotal; loc_fb_diag[4] = ntotal; loc_fb_diag[5] = npossible;
+    }
+    if(bad_age_bins > 0) {mechfb_age_tracer_bin_failed(bad_age_bins);}
 
     /* The six log-file diagnostics are independent sums to rank 0, so they ride
      * one six-element reduction rather than six single-value ones: same values,
      * one collective latency instead of six. This routine runs on every step
      * that has any feedback-eligible particle, so the five saved collectives
-     * are five fewer places for rank skew to be absorbed. */
-    const double loc_fb_diag[6] = {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible};
-    double glob_fb_diag[6] = {0,0,0,0,0,0};
-    MPI_Reduce(loc_fb_diag, glob_fb_diag, 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+     * are five fewer places for rank skew to be absorbed. A seventh element carries whether
+     * this rank requested a stop (a failed device draw, an age outside the tracer bins): the
+     * event counts may then be partly drawn, so every rank drains the stop here, before
+     * the feedback reads them, at no collective beyond the one the diagnostics already need. */
+    double loc_fb_red[7] = {loc_fb_diag[0], loc_fb_diag[1], loc_fb_diag[2], loc_fb_diag[3], loc_fb_diag[4], loc_fb_diag[5],
+                            gizmo_controlled_stop_local_reason() ? 1.0 : 0.0};
+    double glob_fb_red[7] = {0,0,0,0,0,0,0};
+    MPI_Allreduce(loc_fb_red, glob_fb_red, 7, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if(glob_fb_red[6] > 0) {gizmo_exit_bad_stop_if_requested("mechfb:after_event_draws");}
+    const double *glob_fb_diag = glob_fb_red;
     mpi_dtmean = glob_fb_diag[0]; mpi_rmean = glob_fb_diag[1]; mpi_ptotal = glob_fb_diag[2];
     mpi_nhosttotal = glob_fb_diag[3]; mpi_ntotal = glob_fb_diag[4]; mpi_npossible = glob_fb_diag[5];
 
@@ -152,12 +135,20 @@ void verify_and_assign_local_mechfb_integrals(void)
 {
     int *touched_ptr = NULL;
     int n_touched = 0;
-    const int have_compact = mechfb_take_touched_local_gas(&touched_ptr, &n_touched);
-    if(have_compact && n_touched == 0) {return;}
+    /* The touched list holds each home cell once: a cell is entered on its first deposit of the
+     * call, in the pair kernel or in the reverse fold of ghost deposits, and the list was admitted
+     * with room for every local gas cell before any deposit. A list that is not usable here means
+     * that bound was broken after deposits were made; they cannot be found again without a scan of
+     * every cell, nor replayed, so the run stops. */
+    if(!mechfb_take_touched_local_gas(&touched_ptr, &n_touched))
+    {
+        gizmo_request_controlled_stop(7731, "mechanical feedback: the touched-cell list was lost after deposits were made",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(n_touched == 0) {return;}
 
-    /* Shared per-cell drain body (used by both the O(N_touched) compact path and the
-     * zero-allocation ascending fallback scan when the tracker overflows or could not
-     * allocate). Returns 1 if cell j was kicked and needs its motion bound raised. */
+    /* Per-cell drain body. Returns 1 if cell j was kicked and needs its motion bound raised. */
     auto drain_one_cell = [&](int j, int &local_wakeup) -> int {
         if(j < 0 || j >= N_gas) {return 0;}
         if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return 0;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
@@ -290,10 +281,8 @@ void verify_and_assign_local_mechfb_integrals(void)
     };
 
     /* The cells this pass kicks: their motion bounds are raised so the neighbour
-     * indexes stay valid for the velocities they now have. Both paths avoid heap
-     * allocations so a memory-pressure fallback cannot throw std::bad_alloc. */
+     * indexes stay valid for the velocities they now have. */
     int any_wakeup = 0;
-    if(have_compact)
     {
         int n_kicked = 0;
 #if defined(_OPENMP) && !defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -324,41 +313,6 @@ void verify_and_assign_local_mechfb_integrals(void)
         }
         if(any_wakeup) {NeedToWakeupParticles_local = 1;}
         if(n_kicked > 0) {gizmo_motion_bound_raise(touched_ptr, n_kicked);}
-    }
-    else
-    {
-        int kicked_buf[4096];
-        int n_kicked = 0;
-        int spilled_chunks = 0;
-        for(int j = 0; j < N_gas; j++)
-        {
-            if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;}
-            if(drain_one_cell(j, any_wakeup))
-            {
-                if(n_kicked == 4096)
-                {
-                    gravity_note_motion_bound(kicked_buf, n_kicked);
-                    gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
-                    n_kicked = 0;
-                    spilled_chunks = 1;
-                }
-                kicked_buf[n_kicked++] = j;
-            }
-        }
-        if(any_wakeup) {NeedToWakeupParticles_local = 1;}
-        if(!spilled_chunks)
-        {
-            if(n_kicked > 0) {gizmo_motion_bound_raise(kicked_buf, n_kicked);}
-        }
-        else
-        {
-            if(n_kicked > 0)
-            {
-                gravity_note_motion_bound(kicked_buf, n_kicked);
-                gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
-            }
-            gpu_step_sidx_finish_motion_raise();
-        }
     }
     return;
 }
@@ -441,8 +395,19 @@ void mechanical_fb_calc_toplevel(void)
             if(mode_glob[m]) {active_modes[num_active_modes++] = modes_canonical[m];}
         }
 
+        /* Admission before any deposit: the per-cell buffer and a touched list with room for every
+         * local gas cell, so each deposited cell is listed once and the drain never scans N_gas.
+         * Taking the list here (empty) also confirms it is usable. A rank that cannot have either
+         * stops the run, and every rank skips the deposit together. */
         LocalGasMechFBInfoTemp = mechfb_get_persistent_gas_delta(N_gas);
+        int *admitted_list = NULL, admitted_count = 0;
         int deposit_buffer_missing = (LocalGasMechFBInfoTemp == NULL) ? 1 : 0, any_missing = 0;
+        if(!deposit_buffer_missing && (!mechfb_take_touched_local_gas(&admitted_list, &admitted_count) || admitted_count != 0))
+        {
+            deposit_buffer_missing = 1;
+            gizmo_request_controlled_stop(7731, "mechanical feedback: could not admit a touched-cell list for every local gas cell; "
+                                          "no feedback is deposited", __FILE__, __LINE__, __FUNCTION__);
+        }
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(any_missing) { return; }
         int dummy_active = 0;

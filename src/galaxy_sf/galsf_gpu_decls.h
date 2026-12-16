@@ -45,6 +45,13 @@ void mechfb_run_iterative(int *active_list, int num_active,
                           int n_gas,
                           const int *active_modes = nullptr,
                           int num_active_modes = 0);
+/* determine_where_SNe_occur's event draws over this step's active particles, on the device. Returns 1 when the
+ * device did them (diag = this rank's {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible} sums, *bad_age_bins =
+ * stars whose age had no age-tracer bin) or the run is stopping; 0 when nothing was changed and the caller must
+ * draw them on the host (CPU backend, host-resident particles, a model with host-only rates, or no device memory). */
+int  mechfb_eventrates_device(double diag[6], long *bad_age_bins);
+/* Frees the event-draw scratch it keeps between steps (device teardown; idempotent). */
+void mechfb_eventrates_release(void);
 
 
 /* ---- radfb_local: radiation_pressure_winds — runner-template ported.
