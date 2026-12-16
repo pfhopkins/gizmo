@@ -283,6 +283,16 @@ struct gpu_sink_walk_data_t {
 #endif
 #include "gravtree_moment_sources.h" /* SSOT per-particle source-input fill helper (static-inline host / KOKKOS_INLINE device) */
 
+/* An int gate read from the target's inputs inside the walk (valid_gas_particle_for_rt, source_gravitates)
+ * goes through a volatile local only under nvc++, which constant-propagates the plain gate and
+ * miscompiles the branch.  Everywhere else the volatile would force a private-memory store and reload of
+ * the gate on every use -- scratch traffic on the per-interaction path -- for nothing. */
+#ifdef __NVCOMPILER
+#define GRAV_NVCXX_GATE volatile
+#else
+#define GRAV_NVCXX_GATE
+#endif
+
 /* Ewald periodic-image POTENTIAL correction for the primary walk.  Under
  * pure-tree periodic gravity with EVALPOTENTIAL the CPU walk (forcetree.cc)
  * adds mass*ewald_pot_corr(dr) to the potential of every accepted interaction;
@@ -985,7 +995,7 @@ struct gpu_grav_member_inputs_t {
     double sph_center[3];
 #endif
 #ifdef RT_USE_GRAVTREE
-    int valid_gas_particle_for_rt;   /* read into a volatile local at each use: nvc++ constant-propagates a plain gate inside the walk loop */
+    int valid_gas_particle_for_rt;   /* read into a GRAV_NVCXX_GATE local at each use: nvc++ constant-propagates a plain gate inside the walk loop */
 #if defined(RT_LEBRON) && !defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
     double fac_stellum[N_RT_FREQ_BINS];
 #endif
@@ -1264,7 +1274,7 @@ gpu_grav_member_inputs_init(const gpu_grav_walk_ctx_t &ctx, int target, gpu_grav
 #if defined(RT_USE_GRAVTREE) && defined(RT_LEBRON) && !defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
     {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {in.fac_stellum[kf]=0.0;}}
     {
-        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        GRAV_NVCXX_GATE int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
         if(valid_gas_particle_for_rt) {
             double kappa_eff[N_RT_FREQ_BINS]; int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {kappa_eff[kf] = rt_kappa(-1, kf, P_dev, ctx.CellP_dev);}
             grav_target_rt_fac_stellum(soft, pmass, kappa_eff, in.fac_stellum);
@@ -1313,7 +1323,7 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
     predict_particle_motion(motion, ti, &tables);
     out.pos = motion.pos_; out.vel = motion.vel_;
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-    const volatile int source_gravitates = P_dev[no].GravitatingMass() > 0;
+    const GRAV_NVCXX_GATE int source_gravitates = P_dev[no].GravitatingMass() > 0;
     out.mass = source_gravitates ? motion.mass_ : 0.0;
 #else
     out.mass = motion.mass_;
@@ -1618,7 +1628,7 @@ gpu_grav_evaluate_pair(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inp
 #endif
 #ifdef RT_USE_GRAVTREE
     {
-        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        GRAV_NVCXX_GATE int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
         if(valid_gas_particle_for_rt)
         {
             /* payload formulas in the shared helper; fac_rt computed there from d_stellarlum
@@ -1807,7 +1817,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     pl.mass_sinklumwt_forradfb = 0.0;
 #endif
     {
-        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        GRAV_NVCXX_GATE int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
         if(valid_gas_particle_for_rt)
         {
             pl.d_stellarlum = src.dr;
@@ -2001,7 +2011,7 @@ gpu_grav_evaluate_node(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelu
     pl.mass_sinklumwt_forradfb = 0.0;
 #endif
     {
-        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        GRAV_NVCXX_GATE int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
         if(valid_gas_particle_for_rt)
         {
             int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {
@@ -2095,7 +2105,7 @@ gpu_grav_member_finish(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inp
 #endif
 #ifdef RT_USE_GRAVTREE
     struct gas_cell_data *CellP_dev = ctx.CellP_dev;
-    volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;   /* nvc++ miscompiles raw boolean gates in device code */
+    GRAV_NVCXX_GATE int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;   /* nvc++ miscompiles raw boolean gates in device code */
 #endif
 #ifdef RT_USE_TREECOL_FOR_NH
     {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {P_dev[target].ColumnDensityBins[k] = optional.treecol_angular_bins[k];}}
@@ -2258,6 +2268,47 @@ gpu_gravtree_walk_one(const gpu_grav_walk_ctx_t &ctx, int target, grav_pair_opti
 }
 
 
+/* EVERY device walk kernel is launched with its largest workgroup declared to the compiler
+ * (Kokkos::LaunchBounds<lanes, 1>).  Undeclared, the backend compiles each kernel for 1024-thread
+ * workgroups, which on AMD caps a thread at 128 VGPRs; the walks' live state (target inputs, the sums,
+ * the node being decided) is larger than that, so they spilled to scratch memory on every interaction
+ * (gfx90a, 16N CAAR build: the flat team walk spilled 133 VGPRs, 268 B/lane).  Declared, a thread may
+ * use the whole register file at one wave per SIMD, and the allocator keeps that state in registers.
+ * The packet walks' residency is set mostly by their team scratch, not their registers, so for them
+ * this costs little or nothing; the flat walks trade occupancy for the spills.  MinBlocks = 1 adds no constraint (on HIP it is
+ * the minimum waves per SIMD: 2 or more caps the registers again, and on gfx90a under the FIRE-3 physics
+ * 2 measured strictly worse -- the same one wave per SIMD, with spills).  What the kernels compute is
+ * unchanged. */
+#define GRAV_WALK_LAUNCH_LANES 64
+#define GRAV_WALK_MIN_BLOCKS 1
+template <int MaxLanes> using GravWalkTeamPolicy = Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, GRAV_WALK_MIN_BLOCKS> >;
+using GravWalkRangePolicy = Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>, Kokkos::LaunchBounds<GRAV_WALK_LAUNCH_LANES, GRAV_WALK_MIN_BLOCKS> >;
+
+/* The largest team this backend allows a walk functor under its bound, asking for scratch_bytes of
+ * level-0 scratch per team (the probe carries the same bound and request as the launch, since both
+ * are part of what the backend reports as launchable); 0 when nothing fits (Kokkos 5 on HIP throws). */
+template <int MaxLanes, class F>
+static int gpu_grav_walk_team_size_max(const F &f, size_t scratch_bytes)
+{
+    GravWalkTeamPolicy<MaxLanes> probe(1, 1, 1);
+    probe.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
+    try {
+        const int hw = probe.team_size_max(f, Kokkos::ParallelForTag());
+        return (hw < MaxLanes) ? hw : MaxLanes;
+    }
+    catch(const std::runtime_error &) {return 0;}
+}
+
+template <int MaxLanes, class F>
+static void gpu_grav_walk_team_launch(const char *tag, int league, int team, size_t scratch_bytes, const F &f)
+{
+    GravWalkTeamPolicy<MaxLanes> policy(league, team, 1);
+    policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
+    Kokkos::parallel_for(tag, policy, f);
+    Kokkos::fence();
+    gizmo_gpu_check_last_error(tag, league, -1);
+}
+
 #ifdef GRAV_PAIR_HAS_OPTIONAL_ACC
 static_assert(!std::is_empty<grav_pair_optional_acc_t>::value, "GRAV_PAIR_HAS_OPTIONAL_ACC must match grav_pair_optional_acc_t");
 /* The single-target walk launched as teams: one target per lane, each lane walking the tree on its
@@ -2267,7 +2318,7 @@ static_assert(!std::is_empty<grav_pair_optional_acc_t>::value, "GRAV_PAIR_HAS_OP
  * updates, and the slots of a team must stay small enough not to cap how many teams are resident.
  * No lane reads another lane's slot, so there is no barrier, fold or atomic; lanes past the last
  * target in the final team simply return. */
-#define GRAV_FLAT_TEAM_SIZE 64
+#define GRAV_FLAT_TEAM_SIZE GRAV_WALK_LAUNCH_LANES
 struct GravFlatTeamWalk {
     gpu_grav_walk_ctx_t ctx;
     const int *d_idx; int num_active; int filter_status; int max_steps;
@@ -2304,17 +2355,11 @@ static int gpu_gravtree_walk_flat_teams(const gpu_grav_walk_ctx_t &ctx, const in
     f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot; f.d_failed = d_failed; f.d_strag_count = d_strag_count;
     const int team = GRAV_FLAT_TEAM_SIZE;
     const size_t slot_bytes = (size_t) team * sizeof(grav_pair_optional_acc_t);
-    Kokkos::TeamPolicy<> probe(1, 1, 1);
-    probe.set_scratch_size(0, Kokkos::PerTeam(slot_bytes));
-    team_max_out = probe.team_size_max(f, Kokkos::ParallelForTag());
+    team_max_out = gpu_grav_walk_team_size_max<GRAV_FLAT_TEAM_SIZE>(f, slot_bytes);
     if(team_max_out < team) {return 0;}
     const int league = (num_active + team - 1) / team;
     if(league <= 0) {return team;}
-    Kokkos::TeamPolicy<> policy(league, team, 1);
-    policy.set_scratch_size(0, Kokkos::PerTeam(slot_bytes));
-    Kokkos::parallel_for("gravtree_walk_primary_teams", policy, f);
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("gravtree_walk_primary_teams", league);
+    gpu_grav_walk_team_launch<GRAV_FLAT_TEAM_SIZE>("gravtree_walk_primary_teams", league, team, slot_bytes, f);
     return team;
 }
 #else
@@ -2563,6 +2608,10 @@ struct GpuGravPacketWalk {
        slot of sums per thread; register-sums team policies instead overlay <= team_size/2 post-walk
        fold slots at scratch offset 0). */
     static constexpr bool shares_member_state = Policy::team_evaluates || Policy::sums_in_scratch;
+    /* The launch bound: the widest team this flavour is launched with -- a cooperative row's team
+       (g_grav_coop_rows), or one thread per member of a packet. */
+    static constexpr int launch_lanes = Policy::team_evaluates ? GRAV_WALK_LAUNCH_LANES
+                                      : ((Policy::packet_size < GRAV_PACKET_Q_DEV_MAX) ? Policy::packet_size : GRAV_PACKET_Q_DEV_MAX);
     gpu_grav_walk_ctx_t ctx;
     const int *d_idx;   /* candidates in ActiveParticleList order */
     int n_cand, q_dev;
@@ -2983,7 +3032,7 @@ struct gpu_grav_sched_row_t {
  * They are not reachable from the production criterion, and a team the backend cannot launch falls
  * to GRAV_SCHED_FLAT -- still on the device -- rather than quietly narrowing, which would answer a
  * pricing arm with a shape nobody chose. */
-static const struct gpu_grav_sched_row_t g_grav_coop_rows[] = {
+static constexpr struct gpu_grav_sched_row_t g_grav_coop_rows[] = {
     {GRAV_SCHED_COOPERATIVE, 64, 64, 4, 128, 32},
     {GRAV_SCHED_COOPERATIVE, 32, 32, 4, 256, 64},
     {GRAV_SCHED_COOPERATIVE, 16, 16, 4, 256, 64},
@@ -2992,6 +3041,8 @@ static const struct gpu_grav_sched_row_t g_grav_coop_rows[] = {
     {GRAV_SCHED_COOPERATIVE,  2,  2, 4, 256, 64},
 };
 static const int g_grav_coop_n_rows = (int) (sizeof(g_grav_coop_rows) / sizeof(g_grav_coop_rows[0]));
+static_assert(g_grav_coop_rows[0].team <= GRAV_WALK_LAUNCH_LANES,
+              "a cooperative team wider than the walk launch bound could not be launched");
 
 /* The most lanes worth putting on one target's traversal. Beyond some width the walkers spend
  * more of the round waiting at the barrier and contending for the frontier than they save on the
@@ -3087,9 +3138,10 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy> &f, const struct
         f.plan = gpu_grav_packet_scratch_plan(f.q_dev, f.trav.mask_words, team, f.trav.frontier_cap, f.trav.chunk_cap,
                                               Policy::local_stack, GpuGravPacketWalk<Policy>::shares_member_state,
                                               Policy::sums_in_scratch ? 1 : 0);
-        if(gizmo_gpu_team_size_max(f, f.plan.bytes) < team) {return 1;}   /* this row does not fit this backend */
+        constexpr int max_lanes = GpuGravPacketWalk<Policy>::launch_lanes;
+        if(gpu_grav_walk_team_size_max<max_lanes>(f, f.plan.bytes) < team) {return 1;}   /* this row does not fit this backend */
         const int league = (f.n_cand + f.q_dev - 1) / f.q_dev;
-        gizmo_gpu_team_kernel_launch(kernel_name, league, team, f.plan.bytes, f);
+        gpu_grav_walk_team_launch<max_lanes>(kernel_name, league, team, f.plan.bytes, f);
         if(shape_out) {
             shape_out->mode = (int) r.mode;
             shape_out->team = team; shape_out->q_dev = f.q_dev;
@@ -3311,7 +3363,7 @@ static void gpu_gravtree_run_flat_pass(const gpu_grav_walk_ctx_t &ctx, const int
            Peano-ordered targets leaves most threads waiting on the ones holding dense blocks. Chunk 1 also keeps every thread
            busy at small num_active, and is what nvc++ builds get whatever chunk is set (Kokkos omits the chunk from the
            pragma there). The CUDA and HIP backends ignore both the schedule and the chunk. */
-        Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>> walk_policy(0, num_active, Kokkos::ChunkSize(1));
+        GravWalkRangePolicy walk_policy(0, num_active, Kokkos::ChunkSize(1));
         Kokkos::parallel_for("gravtree_walk_primary", walk_policy, KOKKOS_LAMBDA(int a) {
             if(filter_status && d_failed[a] != filter_status) {return;}
             const int target = d_idx[a];
