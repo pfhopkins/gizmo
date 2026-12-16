@@ -252,9 +252,11 @@ void gpu_gravity_tree_acquire(int min_nodes,
  * acquire() for the one point that runs after the build kernels: the LET exchange, which learns
  * how many foreign nodes this rank receives only once the counts have been exchanged, and must
  * add room for them without disturbing the local tree already in the mirror.  Transactional:
- * on failure the previous arrays are still installed and valid.  Returns 1 on success, 0 on
+ * on failure the previous arrays are still installed and valid.  Only the live ranges move:
+ * the local tree [0, local_live) and the installed foreign slots [MaxNodes, keep_nodes); the
+ * local-only slab is kept in place when MaxNodes is unchanged.  Returns 1 on success, 0 on
  * failure.  Callers: force_tree_grow_foreign_storage only. */
-int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int quiet);
+int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int local_live, int quiet);
 
 /* Nextnode[] is allocated in SharedSpace by force_treeallocate
  * (forcetree.cc).  This setter aliases soa->nextnode_aux to that pointer; no

@@ -41,6 +41,7 @@ static struct gpu_gravity_tree_soa_t soa_ = {0};
 static void  *soa_walk_slab_    = NULL;
 static void  *soa_build_slab_   = NULL;
 static void  *soa_foreign_slab_ = NULL;
+static size_t soa_build_bytes_  = 0;   /* byte length of soa_build_slab_: a foreign-only grow adopts the slab only at this exact layout */
 static int soa_capacity_ = 0;
 static int soa_suns_cap_ = 0;
 static int soa_valid_    = 0;
@@ -252,8 +253,10 @@ static int tree_soa_suns_cap_for(int n)
 /* Role-pure 3-slab SSOT layout for TreeSoA (256-byte internal alignment per field array,
  * separate VMAs for walk-hot, build/drift-only, and foreign-leaf sidecar arrays so zero 2 MB
  * SVM page-straddling occurs between roles and alloc/free drop from ~26 driver calls to 3):
- *   - Slab A (walk_base):    walk-hot fields incl. node_vs & vmax + optional #ifdef walk payloads
- *   - Slab B (build_base):   build/drift-only fields (right-sized suns_backup, father, hmax, divVmax)
+ *   - Slab A (walk_base):    every n-sized field (local + foreign slots): walk-hot fields incl. node_vs & vmax
+ *                            + optional #ifdef walk payloads, then the n-sized build/drift fields (father, hmax, divVmax)
+ *   - Slab B (build_base):   LOCAL-ONLY fields sized by suns_cap = MaxNodes+1 (suns_backup, hmax_per_type, pending kicks).
+ *                            Its layout depends on suns_cap alone, so a foreign-only grow keeps it at a stable address.
  *   - Slab C (foreign_base): foreign_leaf_{tag,type,zeta,soft}[foreign_cap]
  * When out_soa != NULL, populates every field pointer from the provided slab bases.
  * Returns 1 on success, 0 on size_t overflow. */
@@ -351,12 +354,13 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     PLACE_WALK(s_dm,    Vec3<MyGravFloat>, n);
     PLACE_WALK(vs_dm,   Vec3<MyGravFloat>, n);
 #endif
+    /* n-sized build/drift fields: they carry foreign slots too, so they move with the walk slab on a grow. */
+    PLACE_WALK(father,  int,         n);
+    PLACE_WALK(hmax,    MyGravFloat, n);
+    PLACE_WALK(divVmax, MyGravFloat, n);
 
-    /* Slab B: Build/drift-only fields (suns_backup & hmax_per_type right-sized to MaxNodes+1). */
+    /* Slab B: local-only build/drift fields (suns_backup & hmax_per_type right-sized to MaxNodes+1). */
     PLACE_BUILD(suns_backup,   int,         (size_t) suns_cap * 8ULL);
-    PLACE_BUILD(father,        int,         n);
-    PLACE_BUILD(hmax,          MyGravFloat, n);
-    PLACE_BUILD(divVmax,       MyGravFloat, n);
     PLACE_BUILD(hmax_per_type, MyFloat,     (size_t) suns_cap * 6ULL);
     if(out_soa) {out_soa->hmax_per_type_cap = suns_cap;}
     /* Local pending-kick state (canonical while the host AoS is retired; same local bound).  Only a build that
@@ -397,9 +401,15 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     return 1;
 }
 
-static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL)
+/* keep_build_slab: the live slab B (with the suns_cap and byte length it was laid out for) that a
+ * foreign-only grow may adopt instead of allocating a new one.  Slab B's layout depends only on suns_cap
+ * and on whether it holds the pending-kick arrays, so equal suns_cap and equal byte length mean equal
+ * field offsets.  *adopted_out reports an adoption, so the caller never frees the slab twice. */
+static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL,
+                         void *keep_build_slab = NULL, int keep_suns_cap = 0, size_t keep_build_bytes = 0, int *adopted_out = NULL)
 {
     const int suns_cap = tree_soa_suns_cap_for(n);
+    if(adopted_out) {*adopted_out = 0;}
     const int foreign_cap = (AllocatedForeignNodes > 0) ? AllocatedForeignNodes : 0;
     if(suns_cap_out) {*suns_cap_out = suns_cap;}
 
@@ -409,8 +419,11 @@ static int alloc_arrays_(int n, int quiet = 0, int *suns_cap_out = NULL)
         return 0;
     }
 
+    const bool adopt_build = keep_build_slab && keep_suns_cap == suns_cap && keep_build_bytes == b_bytes;
     soa_walk_slab_    = tree_soa_alloc(w_bytes);
-    soa_build_slab_   = soa_walk_slab_ ? tree_soa_alloc(b_bytes) : NULL;
+    soa_build_slab_   = soa_walk_slab_ ? (adopt_build ? keep_build_slab : tree_soa_alloc(b_bytes)) : NULL;
+    if(soa_build_slab_) {soa_build_bytes_ = b_bytes;}
+    if(adopted_out && soa_build_slab_ && adopt_build) {*adopted_out = 1;}
     soa_foreign_slab_ = (soa_walk_slab_ && soa_build_slab_ && f_bytes > 0) ? tree_soa_alloc(f_bytes) : NULL;
     if(!soa_walk_slab_ || !soa_build_slab_ || (f_bytes > 0 && !soa_foreign_slab_)) {
         if(!quiet) {
@@ -516,10 +529,14 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
  * failure to report -- never a half-swapped mirror or a freed pointer.
  *
  * The field list below mirrors alloc_arrays_ entry for entry, including the #ifdef guards; the
- * two are kept adjacent so they can be read side by side.  Only the prefix already in use is
- * copied -- the foreign range is written by the install that follows (gpu_mirror_publish_imported_batch).
+ * two are kept adjacent so they can be read side by side.  Only the live ranges are copied: the
+ * local tree [0, local_live) and the foreign slots already installed [MaxNodes, keep_nodes); the
+ * rest of the foreign range is written by the install that follows (gpu_mirror_publish_imported_batch),
+ * and local slots past the tree are never read.  The local-only slab B (suns_backup, hmax_per_type,
+ * pending kicks) depends only on MaxNodes, so it is adopted in place -- no allocation, copy, migration
+ * or release -- whenever the local capacity is unchanged.
  * Returns 1 on success, 0 on failure. */
-extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int quiet)
+extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int local_live, int quiet)
 {
     const int need_suns = tree_soa_suns_cap_for(min_nodes);
     /* Enough node slots is not enough on its own: the sidecar mirror is sized separately, from
@@ -544,8 +561,13 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     void *const old_build_slab   = soa_build_slab_;
     void *const old_foreign_slab = soa_foreign_slab_;
     const int old_suns_cap = soa_suns_cap_;
+    const size_t old_build_bytes = soa_build_bytes_;
     int n_old = (soa_capacity_ < min_nodes) ? soa_capacity_ : min_nodes;
     if(keep_nodes >= 0 && keep_nodes < n_old) {n_old = keep_nodes;}
+    /* Live ranges: [0, n_loc) and [n_fgn0, n_old).  An implausible local count copies the whole prefix. */
+    const bool live_split = local_live > 0 && MaxNodes > 0 && local_live <= MaxNodes && MaxNodes < n_old;
+    const int n_loc  = live_split ? local_live : n_old;
+    const int n_fgn0 = live_split ? MaxNodes : n_old;
 
     /* Hand alloc_arrays_ a BLANK set and NULL slabs to fill so any rollback only frees
      * slabs newly allocated by this call, leaving old_soa and old slabs completely intact. */
@@ -559,9 +581,17 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         soa_foreign_slab_ = NULL;
     }
     int new_suns_cap = 0;
-    if(!alloc_arrays_(min_nodes, quiet, &new_suns_cap))
+    int build_adopted = 0;
+    const bool alloc_ok = alloc_arrays_(min_nodes, quiet, &new_suns_cap, old_build_slab, old_suns_cap, old_build_bytes, &build_adopted) != 0;
+    /* An adopted slab B is still the live tree's: no rollback or release below may free it. */
+    auto drop_new_slabs = [&]() {
+        if(build_adopted) {soa_build_slab_ = NULL;}
+        free_arrays_(/*invalidate_stamps=*/false);
+        soa_build_bytes_ = old_build_bytes;
+    };
+    if(!alloc_ok)
     {
-        free_arrays_(/*invalidate_stamps=*/false); /* drop the partially-allocated new slabs only */
+        drop_new_slabs();                          /* drop the partially-allocated new slabs only */
         soa_ = old_soa;                            /* the tree's mirror is untouched and still current */
         soa_walk_slab_    = old_walk_slab;
         soa_build_slab_   = old_build_slab;
@@ -585,7 +615,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         soa_walk_slab_    = new_walk_slab;
         soa_build_slab_   = new_build_slab;
         soa_foreign_slab_ = new_foreign_slab;
-        free_arrays_(/*invalidate_stamps=*/false);
+        drop_new_slabs();
         soa_ = old_soa;
         soa_walk_slab_    = old_walk_slab;
         soa_build_slab_   = old_build_slab;
@@ -607,20 +637,31 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> sv((const char *) src_p, nbytes);
         Kokkos::deep_copy(grow_exec, dv, sv);
     };
+    /* GIZMO_SOA_COPY copies the first `count` elements (local-only fields; an adopted slab B is skipped
+     * since source and destination are the same memory); GIZMO_SOA_COPY_LIVE copies the two live node
+     * ranges of an n-sized field with `w` elements per node. */
 #define GIZMO_SOA_COPY(field, count) \
-    do { if(new_soa.field && old_soa.field && (count) > 0) {copy_soa_bytes(new_soa.field, old_soa.field, (size_t)(count) * sizeof(*new_soa.field));} } while(0)
-    GIZMO_SOA_COPY(center,   n_old);
-    GIZMO_SOA_COPY(len,      n_old);
-    GIZMO_SOA_COPY(s,        n_old);
-    GIZMO_SOA_COPY(mass,     n_old);
-    GIZMO_SOA_COPY(sibling,  n_old);
-    GIZMO_SOA_COPY(nextnode, n_old);
-    GIZMO_SOA_COPY(father,   n_old);
-    GIZMO_SOA_COPY(bitflags, n_old);
-    GIZMO_SOA_COPY(maxsoft,  n_old);
-    GIZMO_SOA_COPY(N_part,   n_old);
+    do { if(new_soa.field && old_soa.field && (const void *) new_soa.field != (const void *) old_soa.field && (count) > 0) \
+             {copy_soa_bytes(new_soa.field, old_soa.field, (size_t)(count) * sizeof(*new_soa.field));} } while(0)
+#define GIZMO_SOA_COPY_LIVE_W(field, w) \
+    do { if(new_soa.field && old_soa.field) { \
+             if(n_loc > 0) {copy_soa_bytes(new_soa.field, old_soa.field, (size_t) n_loc * (size_t)(w) * sizeof(*new_soa.field));} \
+             if(n_old > n_fgn0) {copy_soa_bytes(new_soa.field + (size_t) n_fgn0 * (size_t)(w), old_soa.field + (size_t) n_fgn0 * (size_t)(w), \
+                                                (size_t)(n_old - n_fgn0) * (size_t)(w) * sizeof(*new_soa.field));} } } while(0)
+#define GIZMO_SOA_COPY_LIVE(field) GIZMO_SOA_COPY_LIVE_W(field, 1)
+    GIZMO_SOA_COPY_LIVE(center);
+    GIZMO_SOA_COPY_LIVE(len);
+    GIZMO_SOA_COPY_LIVE(s);
+    GIZMO_SOA_COPY_LIVE(mass);
+    GIZMO_SOA_COPY_LIVE(sibling);
+    GIZMO_SOA_COPY_LIVE(nextnode);
+    GIZMO_SOA_COPY_LIVE(father);
+    GIZMO_SOA_COPY_LIVE(bitflags);
+    GIZMO_SOA_COPY_LIVE(maxsoft);
+    GIZMO_SOA_COPY_LIVE(N_part);
     {
         int suns_copy = (MaxNodes < n_old) ? MaxNodes : n_old;
+        if(live_split && n_loc < suns_copy) {suns_copy = n_loc;}   /* local-only: the live tree */
         if(old_suns_cap > 0 && old_suns_cap < suns_copy) {suns_copy = old_suns_cap;}
         if(new_suns_cap < suns_copy) {suns_copy = new_suns_cap;}
         GIZMO_SOA_COPY(suns_backup, (long) suns_copy * 8);
@@ -642,57 +683,59 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
     /* foreign_leaf_* are deliberately NOT copied: they describe the previous import, which the
      * scatter overwrites for every slot it installs. */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    GIZMO_SOA_COPY(gasmass, n_old);
+    GIZMO_SOA_COPY_LIVE(gasmass);
 #endif
 #ifdef RT_USE_GRAVTREE
-    GIZMO_SOA_COPY(stellar_lum, (long) n_old * N_RT_FREQ_BINS);
+    GIZMO_SOA_COPY_LIVE_W(stellar_lum, N_RT_FREQ_BINS);
 #ifdef CHIMES_STELLAR_FLUXES
-    GIZMO_SOA_COPY(chimes_stellar_lum_G0,  (long) n_old * CHIMES_LOCAL_UV_NBINS);
-    GIZMO_SOA_COPY(chimes_stellar_lum_ion, (long) n_old * CHIMES_LOCAL_UV_NBINS);
+    GIZMO_SOA_COPY_LIVE_W(chimes_stellar_lum_G0, CHIMES_LOCAL_UV_NBINS);
+    GIZMO_SOA_COPY_LIVE_W(chimes_stellar_lum_ion, CHIMES_LOCAL_UV_NBINS);
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    GIZMO_SOA_COPY(rt_source_lum_s,  n_old);
-    GIZMO_SOA_COPY(rt_source_lum_vs, n_old);
+    GIZMO_SOA_COPY_LIVE(rt_source_lum_s);
+    GIZMO_SOA_COPY_LIVE(rt_source_lum_vs);
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    GIZMO_SOA_COPY(sink_lum,      n_old);
-    GIZMO_SOA_COPY(sink_lum_grad, n_old);
+    GIZMO_SOA_COPY_LIVE(sink_lum);
+    GIZMO_SOA_COPY_LIVE(sink_lum_grad);
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    GIZMO_SOA_COPY(cr_injection, n_old);
+    GIZMO_SOA_COPY_LIVE(cr_injection);
 #endif
 #ifdef SINK_CALC_DISTANCES
-    GIZMO_SOA_COPY(sink_mass, n_old);
-    GIZMO_SOA_COPY(sink_pos,  n_old);
+    GIZMO_SOA_COPY_LIVE(sink_mass);
+    GIZMO_SOA_COPY_LIVE(sink_pos);
 #if defined(SINK_NODE_MOTION_TRACKED)
-    GIZMO_SOA_COPY(sink_vel, n_old);
+    GIZMO_SOA_COPY_LIVE(sink_vel);
 #endif
 #if defined(SPECIAL_POINT_MOTION)
-    GIZMO_SOA_COPY(sink_acc, n_old);
+    GIZMO_SOA_COPY_LIVE(sink_acc);
 #endif
 #if defined(SINK_NODE_MOTION_TRACKED)
-    GIZMO_SOA_COPY(N_SINK, n_old);
+    GIZMO_SOA_COPY_LIVE(N_SINK);
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    GIZMO_SOA_COPY(MaxFeedbackVel, n_old);
+    GIZMO_SOA_COPY_LIVE(MaxFeedbackVel);
 #endif
 #endif
-    GIZMO_SOA_COPY(node_vs, n_old);
-    GIZMO_SOA_COPY(hmax,    n_old);
-    GIZMO_SOA_COPY(vmax,    n_old);
-    GIZMO_SOA_COPY(divVmax, n_old);
-    GIZMO_SOA_COPY(node_ti, n_old);   /* MUST pair with len across a grow: uninitialised
+    GIZMO_SOA_COPY_LIVE(node_vs);
+    GIZMO_SOA_COPY_LIVE(hmax);
+    GIZMO_SOA_COPY_LIVE(vmax);
+    GIZMO_SOA_COPY_LIVE(divVmax);
+    GIZMO_SOA_COPY_LIVE(node_ti);   /* MUST pair with len across a grow: uninitialised
                                          garbage >= ti_now silently disables widening */
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    GIZMO_SOA_COPY(tidal_tensorps, (long) n_old * 6);
+    GIZMO_SOA_COPY_LIVE_W(tidal_tensorps, 6);
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    GIZMO_SOA_COPY(mass_dm, n_old);
-    GIZMO_SOA_COPY(s_dm,    n_old);
-    GIZMO_SOA_COPY(vs_dm,   n_old);
+    GIZMO_SOA_COPY_LIVE(mass_dm);
+    GIZMO_SOA_COPY_LIVE(s_dm);
+    GIZMO_SOA_COPY_LIVE(vs_dm);
 #endif
 #undef GIZMO_SOA_COPY
+#undef GIZMO_SOA_COPY_LIVE
+#undef GIZMO_SOA_COPY_LIVE_W
 
     /* Fence async D2D copies before releasing old_soa buffers. */
     grow_exec.fence(fence_label);
@@ -719,7 +762,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         soa_walk_slab_    = new_walk_slab;
         soa_build_slab_   = new_build_slab;
         soa_foreign_slab_ = new_foreign_slab;
-        free_arrays_(/*invalidate_stamps=*/false);
+        drop_new_slabs();
         soa_ = old_soa;
         soa_walk_slab_    = old_walk_slab;
         soa_build_slab_   = old_build_slab;
@@ -728,9 +771,9 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         return 0;
     }
 
-    soa_ = old_soa;    /* release the superseded 3 slabs through the one function that knows them */
+    soa_ = old_soa;    /* release the superseded slabs through the one function that knows them */
     soa_walk_slab_    = old_walk_slab;
-    soa_build_slab_   = old_build_slab;
+    soa_build_slab_   = build_adopted ? NULL : old_build_slab;   /* an adopted slab B lives on in new_soa */
     soa_foreign_slab_ = old_foreign_slab;
     free_arrays_();
     soa_ = new_soa;

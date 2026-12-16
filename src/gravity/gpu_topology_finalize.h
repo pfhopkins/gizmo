@@ -77,6 +77,7 @@ void  gpu_tree_free_bytes_batch(void *const *ptrs, int count); /* batch async ho
 int   gpu_tree_node_arrays_on_device(void); /* 1 iff GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 on a non-host default Kokkos space */
 int   gpu_tree_storage_on_device(void);     /* 1 iff GPU_TREE_STORAGE_PLACEMENT == 2 on a non-host default Kokkos space */
 void  gpu_tree_fill_int(int *ptr, size_t count, int value); /* initialize a SharedSpace int array on the default space */
+int   gpu_tree_zero_shared_bytes(int n, void *const *ptrs, const size_t *bytes); /* zero n recorded SharedSpace ranges on the device (bulk prefetch + fill + fence); 0 on success, nonzero -> caller zeroes on the host */
 void  gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes); /* bulk staged DMA copy from SharedSpace to HostSpace */
 void  gpu_tree_copy_device_bytes(void *dst_shared, const void *src_shared, size_t bytes); /* device-side copy between SharedSpace tree allocations */
 

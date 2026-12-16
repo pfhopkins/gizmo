@@ -652,6 +652,35 @@ extern "C" void gpu_tree_fill_int(int *ptr, size_t count, int value)
     gizmo_gpu_check_last_error("gpu_tree_fill_int", (int) (count > (size_t) INT_MAX ? INT_MAX : count));
 }
 
+extern "C" int gpu_tree_zero_shared_bytes(int n, void *const *ptrs, const size_t *bytes)
+{
+    if(n <= 0 || !ptrs || !bytes) {return 0;}
+    if(gizmo_gpu_default_space_is_host()) {return 1;}   /* the caller's host path owns host-resident memory */
+    /* One bulk migration of the destination first (HIP; a no-op elsewhere), so the fill does not
+     * fault fresh pages to the device one at a time. */
+    gizmo_gpu_prefetch_shared_to_device(n, ptrs, bytes, "tree foreign-leaf sidecars");
+    try {
+        Kokkos::DefaultExecutionSpace ex;
+        for(int i = 0; i < n; i++) {
+            if(!ptrs[i] || bytes[i] == 0) {continue;}
+            Kokkos::View<unsigned char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v((unsigned char *) ptrs[i], bytes[i]);
+            Kokkos::deep_copy(ex, v, (unsigned char) 0);
+        }
+        ex.fence("gpu_tree_zero_shared_bytes");
+    } catch(...) {
+        bool fenced = false;
+        try {Kokkos::fence("gpu_tree_zero_shared_bytes_recover"); fenced = true;} catch(...) {}
+        if(!fenced) {
+            gizmo_request_controlled_stop(90009011, "gpu_tree_zero_shared_bytes: device fence failed after exception",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
+        return 1;
+    }
+    (void) gizmo_gpu_check_last_error("gpu_tree_zero_shared_bytes", n);
+    return 0;
+}
+
 extern "C" void gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes)
 {
     if(!dst_host || !src_shared || bytes == 0) {return;}
