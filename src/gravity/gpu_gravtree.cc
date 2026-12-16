@@ -2273,7 +2273,7 @@ static int gpu_gravtree_walk_flat_teams(const gpu_grav_walk_ctx_t &ctx, const in
     Kokkos::TeamPolicy<> policy(league, team, 1);
     policy.set_scratch_size(0, Kokkos::PerTeam(slot_bytes));
     Kokkos::parallel_for("gravtree_walk_primary_teams", policy, f);
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("gravtree_walk_primary_teams", league);
     return team;
 }
@@ -3292,7 +3292,7 @@ static void gpu_gravtree_run_flat_pass(const gpu_grav_walk_ctx_t &ctx, const int
                 d_failed[a] = 1;   /* met a pseudo-particle */
             }
         });
-        Kokkos::fence();
+        Kokkos::DefaultExecutionSpace().fence();
         gizmo_gpu_check_last_error("gravtree_walk_primary", num_active);
     }
 }
@@ -4053,7 +4053,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                         KOKKOS_LAMBDA(const int idx_s) {
                             d_failed[s_pos[idx_s]] = 3;
                         });
-                    Kokkos::fence("grav_straggler_mark_replay");
+                    Kokkos::DefaultExecutionSpace().fence("grav_straggler_mark_replay");
                     n_coop_failed = n_compact;
                 }
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(strag_slab);
@@ -4544,7 +4544,7 @@ extern "C" int gpu_ewald_walk_primary(void)
         if(ok == 1) {d_acc[a] = acc; d_failed[a] = 0;}
         else        {d_failed[a] = 1;}   /* met a pseudo-particle */
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("gpu_ewald_walk_primary", num_active);
     gpu_grav_report_time_fault("gpu_ewald_walk_primary", time_fault, ti_curr_host, 914103);
     /* Import-completeness record, same contract and same ledger as the primary walk: a foreign node

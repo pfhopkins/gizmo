@@ -182,7 +182,7 @@ extern "C" int gpu_nextnode_thread(void)
                 prev_pos = next_pos;
             }
         });
-        Kokkos::fence(g_lbl_nx_fence);
+        Kokkos::DefaultExecutionSpace().fence(g_lbl_nx_fence);
     } catch(const std::exception &e) {
         return nx_handle_exception("nx_thread", e.what());
     } catch(...) {
@@ -198,7 +198,7 @@ extern "C" int gpu_nextnode_thread(void)
         Kokkos::parallel_for(g_lbl_nx_writeback_aos, n, KOKKOS_LAMBDA(int k) {
             Nodes_uvm[k].u.d.nextnode = nextnode_soa[k];
         });
-        Kokkos::fence(g_lbl_nx_fence);
+        Kokkos::DefaultExecutionSpace().fence(g_lbl_nx_fence);
     } catch(const std::exception &e) {
         return nx_handle_exception("nx_writeback_aos", e.what());
     } catch(...) {

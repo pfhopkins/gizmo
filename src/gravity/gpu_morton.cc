@@ -94,7 +94,7 @@ extern "C" int gpu_morton_compute_global_keys(int npart)
         domain_key_integer_coordinates(P_dev[i].Pos[0], P_dev[i].Pos[1], P_dev[i].Pos[2], dc0, dc1, dc2, dlen, bits, c);
         keys[i] = gpu_morton_encode128(c[0], c[1], c[2]);
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("morton_encode_global", npart);
     return 0;
 }

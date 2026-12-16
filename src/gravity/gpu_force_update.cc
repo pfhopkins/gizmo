@@ -248,7 +248,7 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         No[nk].u.d.bitflags |= (int) kick_bit;
         Ex[nk].Ti_lastkicked = ti_now;
     });
-    Kokkos::fence("gpu_force_finish_kick_apply");
+    Kokkos::DefaultExecutionSpace().fence("gpu_force_finish_kick_apply");
     gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq);
     mode_b_host_tree_sync_nodes_from_device(d_uniq, nuniq, uniq_host);
     if(transient) {gizmo_gpu_free_device(dev_buf);}
@@ -469,7 +469,7 @@ extern "C" void gpu_force_update_tree(void)
                     no = No[no].u.d.father;
                 }
             });
-            Kokkos::fence();
+            Kokkos::DefaultExecutionSpace().fence();
             gizmo_gpu_check_last_error("gpu_force_claim_kick_chains", n_active_cap + n_top);
             /* A chain that outran the list, or a list the drift could not take, is answered by the
                full sweep, which brings every node the list would have and more. */
@@ -637,7 +637,7 @@ extern "C" void gpu_force_update_tree(void)
                     no = No[no].u.d.father;
                 }
             });
-        Kokkos::fence();
+        Kokkos::DefaultExecutionSpace().fence();
         gizmo_gpu_check_last_error("gpu_force_kick", num_active);
         if(flags_dev[2]) {
             printf("Task=%d gpu_force_update_tree: a node on a kick chain was not current at the kick time; its kick would be folded over the wrong interval\n", ThisTask);
@@ -820,7 +820,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
                     no = No[no].u.d.father;
                 }
             });
-            Kokkos::fence();
+            Kokkos::DefaultExecutionSpace().fence();
             gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
         }
         if(flags_dev[1]) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
@@ -893,7 +893,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
                 rec[idx].valid = 1;
             }
         });
-        Kokkos::fence();
+        Kokkos::DefaultExecutionSpace().fence();
         gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active);
     }
     /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical
@@ -923,7 +923,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     {
         Kokkos::View<struct gpu_hmax_reach_record *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> to(reach_records, (size_t) n_active);
         Kokkos::View<const struct gpu_hmax_reach_record *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> from(records_dev, (size_t) n_active);
-        Kokkos::deep_copy(to, from);
+        Kokkos::DefaultExecutionSpace copy_exec; Kokkos::deep_copy(copy_exec, to, from); copy_exec.fence();
     }
     return 0;
 }
@@ -957,7 +957,7 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
     Kokkos::parallel_for("gpu_hmax_per_type_zero", n_nodes, KOKKOS_LAMBDA(const int k) {
         for(int t = 0; t < 6; t++) {Ex_base[k].hmax_per_type[t] = 0;}
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     Kokkos::parallel_for("gpu_hmax_per_type_raise", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, nseed, Kokkos::ChunkSize(1)),
                          KOKKOS_LAMBDA(const int i) {
         int no = Fa[i];
@@ -970,7 +970,7 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
             no = No[no].u.d.father;
         }
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("gpu_hmax_per_type_raise", nseed);
     return 0;
 }

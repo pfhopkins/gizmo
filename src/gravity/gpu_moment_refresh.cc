@@ -1018,7 +1018,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
             mr_normalize_payloads_(scr, k, center_soa[k]);
         });
 
-        Kokkos::fence(g_lbl_mr_fence);
+        Kokkos::DefaultExecutionSpace().fence(g_lbl_mr_fence);
     } catch(const std::exception &e) {
         return mr_handle_exception("mr_moment_refresh", e.what());
     } catch(...) {
@@ -1280,7 +1280,7 @@ extern "C" void gpu_moment_writeback_to_aos(int n)
     struct extNODE *extnodes = Extnodes_base;
     try {
         Kokkos::parallel_for(g_lbl_mr_writeback_aos, n, KOKKOS_LAMBDA(int k) {mr_writeback_node_(soa_v, nodes, extnodes, k);});
-        Kokkos::fence(g_lbl_mr_fence);
+        Kokkos::DefaultExecutionSpace().fence(g_lbl_mr_fence);
     } catch(const std::exception &e) {
         (void) mr_handle_exception("moment_writeback_to_aos", e.what());
         gizmo_request_controlled_stop(90000068, "gpu_moment_writeback_to_aos: Kokkos launch/fence exception",

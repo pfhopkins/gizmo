@@ -360,7 +360,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
 
         gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("gpu_force_drift_nodes", n_nodes);
     node_bound_invalid_report(bound_invalid, "gpu_force_drift_nodes");
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
@@ -453,7 +453,7 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
         }
         gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("gpu_node_subset_bring_current", n);
     node_bound_invalid_report(bound_invalid, "gpu_node_subset_bring_current");
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
@@ -491,7 +491,7 @@ extern "C" int gpu_device_node_list_publish(const int *list, int n, int base, in
         if(k < 0 || k >= cap) {Kokkos::atomic_store(index_outside, 1); return;}
         gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("gpu_node_subset_publish", n);
     return (*index_outside) ? 1 : 0;
 }
@@ -565,7 +565,7 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
         } else {
             /* The host now writes node records and mirror slots a kernel launched earlier may still
              * be writing; the device must be idle first. */
-            Kokkos::fence();
+            Kokkos::DefaultExecutionSpace().fence();
             /* The same interpolator the sweep uses, over the host copy of the same tables. */
             const struct DriftKickTableView table_view = drift_kick_table_view_host();
             const struct gpu_node_mirror_ptrs_t mirror = gpu_node_mirror_ptrs(soa);

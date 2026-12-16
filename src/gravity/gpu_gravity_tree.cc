@@ -861,7 +861,7 @@ extern "C" void gpu_nextnode_backup_suns(int n)
         len_soa[k]    = Nodes_uvm[k].len;
         if(ti_soa) {ti_soa[k] = Nodes_uvm[k].Ti_current;}
     });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence();
     gizmo_gpu_check_last_error("seed_topnode_geom", n);
 }
 

@@ -1153,15 +1153,15 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         }
         Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(blk_dev, (size_t) nblocks);
         Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bfrom(blocks_host, (size_t) nblocks);
-        Kokkos::deep_copy(bto, bfrom);
+        Kokkos::DefaultExecutionSpace inst_exec; Kokkos::deep_copy(inst_exec, bto, bfrom);
         const long long none = (long long) nblocks;
         Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bad_v(bad_dev);
-        Kokkos::deep_copy(bad_v, none);
+        Kokkos::deep_copy(inst_exec, bad_v, none);
         if(stage_rid)
         {
             Kokkos::View<size_t *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> odev(rid_off_dev, (size_t) nblocks);
             Kokkos::View<const size_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ohost(rid_off_host.data(), (size_t) nblocks);
-            Kokkos::deep_copy(odev, ohost);
+            Kokkos::deep_copy(inst_exec, odev, ohost);
         }
         struct NODE    *No = Nodes;
         struct extNODE *Ex = Extnodes;
@@ -1222,7 +1222,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
             });
             if(failed) {Kokkos::atomic_min(bad, (long long) team.league_rank());}
         });
-        Kokkos::fence();
+        inst_exec.fence();
         if(gizmo_gpu_check_last_error("let_install_blocks", nblocks) != 0)
         {
             free_dev_bufs_unfenced();
@@ -1231,12 +1231,12 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         {
             Kokkos::View<long long, Kokkos::HostSpace> h("let_install_bad_h");
             Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(bad_dev);
-            Kokkos::deep_copy(h, d); bad_host = h();
+            Kokkos::deep_copy(inst_exec, h, d); inst_exec.fence(); bad_host = h();
             if(stage_rid && bad_host >= (long long) nblocks)
             {
                 Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rhost(rid_stage_host.data(), rid_total_nodes);
                 Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rdev(f_rid_dev, rid_total_nodes);
-                Kokkos::deep_copy(rhost, rdev);
+                Kokkos::deep_copy(inst_exec, rhost, rdev); inst_exec.fence();
                 for(int b = 0; b < nblocks; b++)
                 {
                     const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
