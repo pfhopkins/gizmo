@@ -7551,6 +7551,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         }
     }
 #endif
+#if defined(TRANSPORT_SUBSTEP_PAIR_FLUX) && defined(TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE)
+    if(g_kick_row_maps_valid && n_exp > 0) {
+        hydro_substep_prepare_pair_slices(gizmo_sym_csr_offsets(), g_kick_export_rows.data(), n_exp);
+    }
+#endif
     g_kick_hbm_active = 1;
     g_kick_hbm_rows   = n_rows_all;
     g_kick_hbm_exp_n  = n_exp;
@@ -7571,12 +7576,16 @@ static void transport_substep_kick_launch_slice(
     const struct transport_substep_kick_static *kstat,
     struct transport_substep_kick_dyn *kdyn,
     struct transport_substep_kick_ir_cache *kir_arr,
-    const struct transport_substep_out *kout,
+    struct transport_substep_out *kout,
     struct transport_substep_cell_compact *kcells,
     struct transport_substep_kick_ghost_export *kexp_buf,
     int k_exp_limit, int *kwarn,
     int kcells_slots, struct transport_level_rows klevels,
-    double ksub_frac, int kuse_levels, int k_update_cells)
+    double ksub_frac, int kuse_levels, int k_update_cells
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    , TransportPairFluxView pair_flux
+#endif
+    )
 {
     if(count <= 0) {return;}
     Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(space, 0, count);
@@ -7592,6 +7601,22 @@ static void transport_substep_kick_launch_slice(
             }
             struct transport_substep_kick_dyn &kd = kdyn[aa];
             struct transport_substep_kick_ir_cache &kir = kir_arr[aa];
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+            if(pair_flux.pairs) {
+                // Materialize the CSR sum in the row output so the kick uses its
+                // usual input and the pair pointers and local sum die here.
+                transport_substep_out sum = {};
+                const int64_t end = pair_flux.offsets[aa + 1];
+                for(int64_t p = pair_flux.offsets[aa]; p < end; ++p) {
+                    const auto &pair = pair_flux.pairs[p];
+                    for(int k = 0; k < N_RT_FREQ_BINS; ++k) {
+                        sum.Dt_Rad_E_gamma[k] += pair.Dt_Rad_E_gamma[k];
+                    }
+                    sum.Dt_Rad_E_gamma_T_weighted_IR += pair.Dt_Rad_E_gamma_T_weighted_IR;
+                }
+                kout[aa] = sum;
+            }
+#endif
             const struct transport_substep_out &tout = kout[aa];
 
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -8101,6 +8126,9 @@ int transport_substep_kick_prepare_round(int n_act, int c_max, int is_last_round
                                         const struct transport_substep_pair_geom *geom, int64_t geom_pairs)
 {
     const int n_exp = transport_substep_kick_export_count(n_act, is_last_round);
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    if(n_exp > 0 && n_exp < n_act && !hydro_substep_pair_slices_available()) {return 0;}
+#endif
     if(!geom || transport_substep_kick_overlap_interior_count(n_act, n_exp, c_max, is_last_round, true) < 0) {return 0;}
     if(!ghost_refresh_stride_plan_async_prepare_send(c_max, TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES,
                                                      &g_kick_pipeline.send_slots, &g_kick_pipeline.send_buf,
@@ -8170,6 +8198,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #else
     constexpr bool split_flux = false;
 #endif
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    const auto deferred_pairs = hydro_substep_take_deferred_pairs();
+#endif
     if(!g_kick_hbm_active) {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
         if(split_flux) {
@@ -8230,7 +8261,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     const struct transport_substep_kick_static *kstat = g_kick_dev_static;
     struct transport_substep_kick_dyn *kdyn = g_kick_dev_dyn;
     struct transport_substep_kick_ir_cache *kir_arr = g_kick_dev_ir_cache;
-    const struct transport_substep_out *kout = (const struct transport_substep_out *)dev_out_v;
+    auto *kout = static_cast<transport_substep_out *>(dev_out_v);
     struct transport_substep_cell_compact *kcells = (struct transport_substep_cell_compact *)dev_cells_v;
     struct transport_substep_kick_ghost_export *kexp_buf = (n_exp_now > 0) ? g_kick_dev_exp_buf : nullptr;
     const int k_update_cells = (!is_last_round) ? 1 : 0;
@@ -8267,10 +8298,21 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const bool rank_zero = ThisTask == 0;
             const bool sample = rank_zero && (g_tsub_kick_ov_calls & 31ULL) == 0;
             bool events_ok = false;
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+            auto halo_pairs = deferred_pairs;
+            auto interior_pairs = deferred_pairs;
+#endif
             try {
                 if(sample) {events_ok = g_tsub_kick_split.begin(exec);}
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-                if(split_flux) {
+                if(split_flux && n_exp_now > 0) {
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+                    const auto slice = hydro_substep_pair_slice(n_act, gizmo_sym_csr_offsets()[n_act],
+                                                                halo_rows != nullptr, true);
+                    halo_pairs = hydro_substep_launch_pair_flux(exec, slice, levels_now,
+                                                                pipeline.geom, pipeline.geom_pairs);
+                    if(!halo_pairs.pairs)
+#endif
                     hydro_substep_cached_launch_slice(exec, n_exp_now, halo_rows, levels_now,
                                                       pipeline.geom, pipeline.geom_pairs,
                                                       halo_rows ? transport_substep_kick_long_slice(true, n_act)
@@ -8283,7 +8325,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                         exec, g_tsub_kick_halo_kernel_lbl, n_exp_now, halo_rows,
                         kstat, kdyn, kir_arr, kout, kcells, kexp_buf, n_exp_now,
                         g_kick_dev_warn_flags,
-                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells && !defer_boundary_publish);
+                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells && !defer_boundary_publish
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+                        , halo_pairs
+#endif
+                        );
                 }
                 if(events_ok) {events_ok = g_tsub_kick_split.events[2].record(exec) == 0;}
                 if(tot_send > 0) {
@@ -8353,6 +8399,13 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             try {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(defer_boundary_publish) {
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+                    const auto slice = hydro_substep_pair_slice(n_act, gizmo_sym_csr_offsets()[n_act],
+                                                                n_exp_now > 0, false);
+                    interior_pairs = hydro_substep_launch_pair_flux(exec, slice, levels_now,
+                                                                    pipeline.geom, pipeline.geom_pairs);
+                    if(!interior_pairs.pairs)
+#endif
                     hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
                                                       pipeline.geom, pipeline.geom_pairs,
                                                       transport_substep_kick_long_slice(false, n_act));
@@ -8363,7 +8416,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     exec, g_tsub_kick_int_kernel_lbl, n_int_now, g_kick_dev_int_rows,
                     kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
                     g_kick_dev_warn_flags,
-                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
+                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+                    , interior_pairs
+#endif
+                    );
                 if(defer_boundary_publish) {
                     transport_substep_kick_publish_slice(exec, kexp_buf, n_exp_now, kcells, cells_slots);
                 }
@@ -8427,7 +8484,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 exec, g_tsub_kick_compact_kernel_lbl, n_act, nullptr,
                 kstat, kdyn, kir_arr, kout, kcells, kexp_buf, n_exp_now,
                 g_kick_dev_warn_flags,
-                cells_slots, levels_now, sub_frac, use_levels, k_update_cells);
+                cells_slots, levels_now, sub_frac, use_levels, k_update_cells
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+                , deferred_pairs
+#endif
+                );
         } catch(...) {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
             abort_pipeline();

@@ -432,6 +432,20 @@ static int g_substep_defer_out_dl    = 0;
 static std::string g_substep_cells_release_lbl;
 static const std::string g_substep_cached_kernel_lbl("hydro_substep_cached_compact_kernel");
 static const std::string g_substep_cached_long_lbl("hydro_substep_cached_compact_kernel_long_rows");
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+static void *g_substep_pair_storage = nullptr;
+static size_t g_substep_pair_storage_bytes = 0;
+static transport_substep_out *g_substep_pair_flux = nullptr;
+static int32_t *g_substep_pair_row_idx = nullptr;
+static int32_t *g_substep_pair_order = nullptr;
+static int32_t *g_substep_dev_boundary_prefix = nullptr;
+static std::vector<int32_t> g_substep_boundary_prefix;
+static int g_substep_pair_rows = 0;
+static int g_substep_pair_count = 0;
+static bool g_substep_pair_slices_ready = false;
+static TransportPairFluxView g_substep_deferred_pairs;
+#endif
+
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
 static const std::string g_substep_first_long_lbl("hydro_substep_first_compact_kernel_long_rows");
 #endif
@@ -735,12 +749,147 @@ static size_t hydro_substep_dev_pool_total_bytes(void)
          ;
 }
 
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+static void hydro_substep_free_pair_storage()
+{
+    if(g_substep_pair_storage) {gizmo_gpu_free_device_unfenced(g_substep_pair_storage);}
+    g_substep_pair_storage = nullptr;
+    g_substep_pair_storage_bytes = 0;
+    g_substep_pair_flux = nullptr;
+    g_substep_pair_row_idx = nullptr;
+    g_substep_pair_order = nullptr;
+    g_substep_dev_boundary_prefix = nullptr;
+    std::vector<int32_t>().swap(g_substep_boundary_prefix);
+}
+
+static void hydro_substep_acquire_pair_storage(int rows, int64_t pairs, size_t prior_cache_bytes)
+{
+    // The frozen pair geometry was admitted before this routine. Charge it
+    // along with the compact cells and owned CSR before admitting optional pair buffers.
+    const size_t base_bytes = hydro_substep_dev_pool_total_bytes()
+                            + hydro_substep_dev_csr_pool_bytes() + prior_cache_bytes;
+    const size_t room = base_bytes < GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
+        ? GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES - base_bytes - 1 : 0;
+    const size_t prefix_bytes = ((size_t)rows + 1) * sizeof(int32_t);
+    constexpr size_t bytes_per_pair = sizeof(transport_substep_out) + 2 * sizeof(int32_t);
+    if(rows <= 0 || pairs <= 0 || room < prefix_bytes || (uint64_t)pairs > (room - prefix_bytes) / bytes_per_pair) {
+        if(g_substep_pair_storage_bytes > room) {hydro_substep_free_pair_storage();}
+        return;
+    }
+    const size_t bytes = (size_t)pairs * bytes_per_pair + prefix_bytes;
+    if(g_substep_pair_storage_bytes < bytes || g_substep_pair_storage_bytes > room) {
+        hydro_substep_free_pair_storage();
+        if(!gizmo_device_has_room(bytes, 0.5)) {return;}
+        g_substep_pair_storage = gizmo_gpu_alloc_device(bytes, "tsub_pair_flux_pool");
+        if(!g_substep_pair_storage) {return;}
+        g_substep_pair_storage_bytes = bytes;
+    }
+    auto *flux = static_cast<transport_substep_out *>(g_substep_pair_storage);
+    auto *row_idx = reinterpret_cast<int32_t *>(flux + pairs);
+    g_substep_pair_flux = flux;
+    g_substep_pair_row_idx = row_idx;
+    g_substep_pair_order = row_idx + pairs;
+    g_substep_dev_boundary_prefix = g_substep_pair_order + pairs;
+    const int64_t *offsets = g_substep_dev_offsets;
+    try {
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("tsub_pair_row_index", Kokkos::RangePolicy<>(exec, 0, rows),
+            KOKKOS_LAMBDA(int row) {
+                for(int64_t p = offsets[row]; p < offsets[row + 1]; ++p) {row_idx[p] = row;}
+            });
+    } catch(...) {
+        hydro_substep_release_fence_checked(g_substep_cells_release_lbl, "tsub_pair_row_index");
+        gizmo_request_controlled_stop(7716, "transport pair row indexing failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    g_substep_pair_rows = rows;
+    g_substep_pair_count = (int)pairs;
+}
+
+void hydro_substep_prepare_pair_slices(const int64_t *offsets, const int *export_rows, int n_export)
+{
+    if(g_substep_pair_count == 0) {return;}
+    g_substep_pair_slices_ready = false;
+    const int rows = g_substep_pair_rows;
+    try {
+        g_substep_boundary_prefix.resize((size_t)rows + 1);
+    } catch(const std::bad_alloc &) {
+        return;
+    }
+    int exp = 0;
+    int32_t n_boundary = 0;
+    for(int row = 0; row < rows; ++row) {
+        g_substep_boundary_prefix[row] = n_boundary;
+        if(exp < n_export && export_rows[exp] == row) {
+            n_boundary += (int32_t)(offsets[row + 1] - offsets[row]);
+            ++exp;
+        }
+    }
+    g_substep_boundary_prefix[rows] = n_boundary;
+    if(n_boundary != 0) {
+        const size_t bytes = ((size_t)rows + 1) * sizeof(int32_t);
+        if(!gizmo_gpu_copy_to_device_staged(g_substep_dev_boundary_prefix, g_substep_boundary_prefix.data(),
+                                           bytes)) {return;}
+        const int64_t *device_offsets = g_substep_dev_offsets;
+        const int32_t *prefix = g_substep_dev_boundary_prefix;
+        int32_t *order = g_substep_pair_order;
+        try {
+            const Kokkos::DefaultExecutionSpace exec;
+            Kokkos::parallel_for("tsub_partition_pair_index", Kokkos::RangePolicy<>(exec, 0, rows),
+                KOKKOS_LAMBDA(int row) {
+                    const int32_t start = (int32_t)device_offsets[row];
+                    const int32_t end = (int32_t)device_offsets[row + 1];
+                    const int32_t out = prefix[row] != prefix[row + 1] ? prefix[row]
+                                      : n_boundary + start - prefix[row];
+                    for(int32_t p = start; p < end; ++p) {order[out + p - start] = p;}
+                });
+        } catch(...) {
+            hydro_substep_release_fence_checked(g_substep_cells_release_lbl, "tsub_partition_pair_index");
+            gizmo_request_controlled_stop(7716, "transport pair partition failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+    }
+    g_substep_pair_slices_ready = true;
+}
+
+// Keep the unsplit T2 path available if allocating or uploading the permutation failed.
+bool hydro_substep_pair_slices_available()
+{
+    return g_substep_pair_count == 0 || g_substep_pair_slices_ready;
+}
+
+TransportPairSlice hydro_substep_pair_slice(int n_rows, int64_t n_pairs, bool split, bool exported)
+{
+    if(g_substep_pair_count == 0 || n_rows > g_substep_pair_rows || n_pairs > g_substep_pair_count) {return {};}
+    if(!split) {return {nullptr, (int)n_pairs};}
+    if(!g_substep_pair_slices_ready) {return {};}
+    const int32_t boundary = g_substep_boundary_prefix[n_rows];
+    if(g_substep_boundary_prefix.back() == 0) {return {nullptr, exported ? 0 : (int)n_pairs};}
+    return exported ? TransportPairSlice{g_substep_pair_order, boundary}
+                    : TransportPairSlice{g_substep_pair_order + g_substep_boundary_prefix.back(),
+                                         (int)n_pairs - boundary};
+}
+
+TransportPairFluxView hydro_substep_take_deferred_pairs()
+{
+    const auto view = g_substep_deferred_pairs;
+    g_substep_deferred_pairs = {};
+    return view;
+}
+#endif
+
 static void hydro_substep_cells_release(bool already_fenced = false, bool free_dev_pool = false)
 {
     /* Retain g_substep_dev_{cells,geom_cells,dyn,out} up to GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
      * across non-decomp steps to avoid per-step raw hipMalloc/hipFree; always freed on
      * error/refused alloc, domain decomposition, and teardown. */
-    const size_t dev_pool_b = hydro_substep_dev_pool_total_bytes();
+    const size_t dev_pool_b = hydro_substep_dev_pool_total_bytes()
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+                            + g_substep_pair_storage_bytes
+#endif
+                            ;
     const bool drop_dev_pool = free_dev_pool || (dev_pool_b > GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     const bool drop_wakeup_pool = drop_dev_pool || (hydro_substep_first_wakeup_dev_bytes() > GIZMO_SUBSTEP_WAKEUP_RETAIN_CAP_BYTES);
@@ -761,6 +910,13 @@ static void hydro_substep_cells_release(bool already_fenced = false, bool free_d
     g_substep_host_dyn_inflight = 0;
     g_substep_dev_recv_inflight = 0;
     g_substep_dev_out_inflight = 0;
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    if(drop_dev_pool) {hydro_substep_free_pair_storage();}
+    g_substep_pair_rows = 0;
+    g_substep_pair_count = 0;
+    g_substep_pair_slices_ready = false;
+    g_substep_deferred_pairs = {};
+#endif
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     g_substep_first_wakeup_live = 0;
     g_substep_first_wakeup_inflight = 0;
@@ -1361,6 +1517,9 @@ void hydro_substep_dev_cache_set_defer_out_dl(int defer)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_defer_out_dl = (defer != 0) ? 1 : 0;
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    if(!defer) {g_substep_deferred_pairs = {};}
+#endif
 #else
     (void)defer;
 #endif
@@ -1655,6 +1814,14 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
             alloc_act_b = act_bytes;
             alloc_ngb_b = ngb_bytes;
         }
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+        const size_t csr_growth = csr_inc_bytes(alloc_rows_cap, alloc_pairs_cap);
+        if(g_substep_pair_storage_bytes &&
+           hydro_substep_dev_pool_total_bytes() + kept_b + csr_growth + prior_cache_bytes
+                + g_substep_pair_storage_bytes >= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES) {
+            hydro_substep_free_pair_storage();
+        }
+#endif
         if(!has_room_for_csr(alloc_rows_cap, alloc_pairs_cap, 0.5)) {
             /* Retry with exact non-overallocated size if headroom tipped over device room. */
             alloc_rows_cap  = csr_rows;
@@ -1804,6 +1971,13 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     const bool want_first_compact = false;
     const int first_sparse_only = 0;
 #endif
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    const size_t base_bytes = hydro_substep_dev_pool_total_bytes() + hydro_substep_dev_csr_pool_bytes()
+                            + prior_cache_bytes;
+    if(g_substep_pair_storage_bytes && base_bytes + g_substep_pair_storage_bytes >= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES) {
+        hydro_substep_free_pair_storage();
+    }
+#endif
     if(!want_first_compact && !want_later_compact) {
         return;
     }
@@ -1864,6 +2038,13 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     }
     const size_t cells_bytes = (size_t)cells_alloc_cap * sizeof(struct transport_substep_cell_compact);
     const size_t cells_need_b = reuse_cells ? 0 : cells_bytes;
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    const size_t growth_bytes = cells_need_b + dyn_need_b + out_need_b;
+    if(g_substep_pair_storage_bytes &&
+       base_bytes + growth_bytes + g_substep_pair_storage_bytes >= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES) {
+        hydro_substep_free_pair_storage();
+    }
+#endif
     if(!gizmo_device_has_room(cells_need_b + dyn_need_b + out_need_b, 0.5)) {
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
         /* If an idle geometry pool is held from a prior step, try releasing it first before declining. */
@@ -1965,6 +2146,13 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
         }
         const size_t geom_bytes = (size_t)geom_alloc_cap * sizeof(struct transport_substep_cell_geom);
         const size_t geom_need_b = reuse_geom ? 0 : geom_bytes;
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+        if(g_substep_pair_storage_bytes &&
+           hydro_substep_dev_pool_total_bytes() + hydro_substep_dev_csr_pool_bytes() + prior_cache_bytes
+                + geom_need_b + g_substep_pair_storage_bytes >= GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES) {
+            hydro_substep_free_pair_storage();
+        }
+#endif
         if(reuse_geom || gizmo_device_has_room(geom_need_b, 0.5)) {
             if(!reuse_geom) {
                 g_substep_dev_geom_cells = (struct transport_substep_cell_geom *)
@@ -1989,6 +2177,11 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     }
 #else
     (void)first_sparse_only;
+#endif
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+    if(want_later_compact && n_pairs_later == (int64_t)(prior_cache_bytes / sizeof(transport_substep_pair_geom))) {
+        hydro_substep_acquire_pair_storage(n_rows_later, n_pairs_later, prior_cache_bytes);
+    }
 #endif
 #else
     (void)n_slots; (void)num_ghosts; (void)total_later_rows;
@@ -5703,6 +5896,82 @@ static void hydro_substep_launch_flux_rows(const TransportFluxExec &exec, const 
     }
 }
 
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+TransportPairFluxView hydro_substep_launch_pair_flux(
+    const Kokkos::DefaultExecutionSpace &exec, TransportPairSlice slice, transport_level_rows klevels,
+    const transport_substep_pair_geom *kgeom, int64_t kgeom_pairs)
+{
+    if(slice.count < 0 || !kgeom || kgeom_pairs < g_substep_pair_count) {return {};}
+    if(slice.count == 0) {return {g_substep_pair_flux, g_substep_dev_offsets};}
+    g_substep_dev_out_inflight = 1;
+    const int64_t *offsets = g_substep_dev_offsets;
+    const int64_t *pair_starts = g_substep_dev_pair_starts;
+    const int *neighbors = transport_substep_device_neighbors();
+    const int *active = g_substep_dev_active;
+    const int32_t *pair_row_idx = g_substep_pair_row_idx;
+    const int32_t *pair_order = slice.order;
+    auto *cells = g_substep_dev_cells;
+    auto *flux = g_substep_pair_flux;
+    const double k_inv_a3inv = 1.0 / All.cf_a3inv;
+    const double k_inv_atime = 1.0 / All.cf_atime;
+#ifdef __HIPCC__
+    Kokkos::RangePolicy<TransportFluxExec, Kokkos::LaunchBounds<256, 2>> policy(exec, 0, slice.count);
+#else
+    Kokkos::RangePolicy<TransportFluxExec> policy(exec, 0, slice.count);
+#endif
+    Kokkos::parallel_for("hydro_substep_cached_pair_flux", policy, KOKKOS_LAMBDA(int q) {
+        const int p = pair_order ? pair_order[q] : q;
+        const int aa = pair_row_idx[p];
+        transport_substep_out contribution = {};
+        const int ii = active[aa];
+        const struct transport_substep_cell_compact &ci = cells[ii];
+        struct transport_substep_local local;
+        local.Mass = ci.Mass;
+        const bool valid_i = (local.Mass > 0 && ci.Density > 0);
+        const double V_i = valid_i ? ((double)local.Mass / (double)ci.Density) : 0.0;
+        const double V_i_phys = V_i * k_inv_a3inv;
+        const double inv_V_i_phys = valid_i ? (All.cf_a3inv * (double)ci.Density / (double)local.Mass) : 0.0;
+        local.dt_hydrostep_i = ci.dt_phys * (double)transport_level_span_of_row(klevels, aa);
+#ifdef SHEARING_BOX
+        local.Pos = ci.Pos;
+#endif
+        local.Vel = ci.VelPred;
+#ifdef SINK_WIND_SPAWN
+        local.ConditionNumber = ci.ConditionNumber;
+#endif
+        const double rho_i_phys = (double)ci.Density * All.cf_a3inv;
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+            local.Rad_E_gamma[k] = ci.Rad_E_gamma_Pred[k];
+            local.RT_DiffusionCoeff[k] = ci.flux_limiter(k) * C_LIGHT_CODE_REDUCED
+                / (1.e-45 + ci.Rad_Kappa[k] * rho_i_phys);
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            local.ET[k] = ci.ET[k];
+#endif
+            local.Rad_Flux[k] = ci.Rad_Flux_Pred[k];
+        }
+#ifdef RT_INFRARED
+        local.Radiation_Temperature = ci.Radiation_Temperature;
+#endif
+        const auto &geom = kgeom[p];
+        if(valid_i && geom.Face_Area_Norm > 0.0) {
+#if (NUMDIMS == 3)
+            const double Particle_Size_i = cbrt(V_i) * All.cf_atime;
+#elif (NUMDIMS == 2)
+            const double Particle_Size_i = sqrt(V_i) * All.cf_atime;
+#else
+            const double Particle_Size_i = V_i * All.cf_atime;
+#endif
+            const int64_t j = pair_starts ? p + (pair_starts[aa] - offsets[aa]) : p;
+            hydro_accumulate_neighbor_substep_cached(
+                local, contribution, neighbors[j], V_i, V_i_phys, inv_V_i_phys,
+                k_inv_a3inv, k_inv_atime, Particle_Size_i, geom, cells, cells);
+        }
+        flux[p] = contribution;
+    });
+    return {flux, offsets};
+}
+#endif
+
 void hydro_substep_cached_launch_slice(const Kokkos::DefaultExecutionSpace &exec, int count,
                                        const int *row_map, const struct transport_level_rows klevels,
                                        const struct transport_substep_pair_geom *kgeom, int64_t kgeom_pairs,
@@ -6570,6 +6839,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(defer_dl) {
                 /* The next kick owns the stream fence and device-error check. */
                 try {
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+                    const auto slice = hydro_substep_pair_slice(num_active, csr_total_pairs, false, false);
+                    g_substep_deferred_pairs = hydro_substep_launch_pair_flux(
+                        Kokkos::DefaultExecutionSpace(), slice, levels, substep_geom, substep_geom_pairs);
+                    if(g_substep_deferred_pairs.pairs) {return;}
+#endif
                     hydro_substep_cached_launch_slice(Kokkos::DefaultExecutionSpace(), num_active, nullptr,
                                                       levels, substep_geom, substep_geom_pairs);
                 } catch(...) {
