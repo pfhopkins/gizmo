@@ -58,14 +58,15 @@ static inline double fc_particle_size(double V)
 static inline void fc_invert_sym3(const double M[6], double inv[6])
 {
 #if (NUMDIMS == 1)
-    inv[0] = (M[0] > 1e-30) ? (1.0 / M[0]) : 0.0;
+    inv[0] = (M[0] > 0.0) ? (1.0 / M[0]) : 0.0;
     inv[1] = inv[2] = inv[3] = inv[4] = inv[5] = 0.0;
     return;
 #elif (NUMDIMS == 2)
     const double det2 = M[0] * M[1] - M[3] * M[3];
-    if(fabs(det2) <= 1e-30) {
-        inv[0] = (M[0] > 0) ? (1.0 / M[0]) : 0.0;
-        inv[1] = (M[1] > 0) ? (1.0 / M[1]) : 0.0;
+    const double s2 = fabs(M[0]) + fabs(M[1]);
+    if(s2 <= 0.0 || fabs(det2) <= 1e-24 * s2 * s2) {
+        inv[0] = (M[0] > 0.0) ? (1.0 / M[0]) : 0.0;
+        inv[1] = (M[1] > 0.0) ? (1.0 / M[1]) : 0.0;
         inv[2] = inv[3] = inv[4] = inv[5] = 0.0;
         return;
     }
@@ -79,10 +80,11 @@ static inline void fc_invert_sym3(const double M[6], double inv[6])
     const double det = M[0] * (M[1] * M[2] - M[4] * M[4])
                      - M[3] * (M[3] * M[2] - M[4] * M[5])
                      + M[5] * (M[3] * M[4] - M[1] * M[5]);
-    if(fabs(det) <= 1e-30) {
-        inv[0] = (M[0] > 0) ? (1.0 / M[0]) : 0.0;
-        inv[1] = (M[1] > 0) ? (1.0 / M[1]) : 0.0;
-        inv[2] = (M[2] > 0) ? (1.0 / M[2]) : 0.0;
+    const double s3 = fabs(M[0]) + fabs(M[1]) + fabs(M[2]);
+    if(s3 <= 0.0 || fabs(det) <= 1e-24 * s3 * s3 * s3) {
+        inv[0] = (M[0] > 0.0) ? (1.0 / M[0]) : 0.0;
+        inv[1] = (M[1] > 0.0) ? (1.0 / M[1]) : 0.0;
+        inv[2] = (M[2] > 0.0) ? (1.0 / M[2]) : 0.0;
         inv[3] = inv[4] = inv[5] = 0.0;
         return;
     }
@@ -678,7 +680,7 @@ void face_closure_projection_calc(void)
             /* Regularize degenerate / slotted 3x3 block preconditioner when all faces of a compressed
              * shock cell align along one axis (det(bdiag) -> 0 while tr(bdiag) > 0), preventing
              * 1e+12 preconditioner blow-up in Jacobi / CG! */
-            const double reg_b = DMAX(1e-14, 1e-3 * tr_b / (double)NUMDIMS);
+            const double reg_b = (tr_b > 0.0) ? (1e-3 * tr_b / (double)NUMDIMS) : 1.0;
             for(int kd = 0; kd < NUMDIMS; kd++) bdiag[kd] += reg_b;
             for(int kd = NUMDIMS; kd < 3; kd++) bdiag[kd] += 1.0;
             fc_invert_sym3(bdiag, &binv[6 * i]);

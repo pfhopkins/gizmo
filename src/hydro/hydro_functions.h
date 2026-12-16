@@ -634,9 +634,7 @@ void hydro_accumulate_neighbor(
         {
             const double dt_hydrostep_j_vol = get_particle_timestep_in_physical(j, P);
             const double dt_fac_vol = local.dt_hydrostep_i * All.cf_a3inv;
-            if(local.dt_hydrostep_i < dt_hydrostep_j_vol) {
-                out.dVolume += v_pair_flux * dt_fac_vol;
-            } else if(local.dt_hydrostep_i == dt_hydrostep_j_vol) {
+            if(local.dt_hydrostep_i <= dt_hydrostep_j_vol) {
                 out.dVolume += wt_face_sum * dt_fac_vol;
             }
         }
@@ -752,7 +750,11 @@ void hydro_accumulate_neighbor(
                 }
             }
 #endif
-            const double dvol_j = -v_pair_flux_j * local.dt_hydrostep_i * All.cf_a3inv;
+            /* Apply the exact same Galilean-invariant relative form to j: j's outward normal toward i is
+               +n_unit, so j's relative face velocity is (v_frame - v_j) . n_unit = -v_pair_flux_j/|A| - face_vel_j.
+               Using the relative form on ALL faces (both same-bin and cross-bin) guarantees that -v_j . sum_k A_jk
+               cancels over j's full closed face stencil rather than leaking O(v/h) at timestep-bin boundaries. */
+            const double dvol_j = (-v_pair_flux_j - Face_Area_Norm * face_vel_j) * local.dt_hydrostep_i * All.cf_a3inv;
             HYDRO_ATOMIC_ADD(&CellP[j].dVolume, (MyDouble)dvol_j);
         }
     }
