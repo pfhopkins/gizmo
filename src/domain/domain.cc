@@ -1279,7 +1279,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     b0_geometry_reset();
     (void) gpu_gravity_tree_ensure_host_aos("oth_b0_census_domain");
 #endif
-    const bool time_startup = (ThisTask == 0 && All.Ti_Current == All.TimeBegin);
+    const bool time_startup = (ThisTask == 0 && All.Ti_Current == 0);
     const double startup_begin = time_startup ? my_second() : 0;
     const DomainPhaseDiag startup_phases = time_startup ? g_domain_phase_diag : DomainPhaseDiag{};
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
@@ -1587,9 +1587,12 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 
   /* Reserve host key storage for the lightweight fallback. The next call recomputes all keys. */
   if(PersistentKeySize < All.MaxPart) {
-      if(PersistentKey) {free(PersistentKey);}
-      PersistentKey = (peanokey *) malloc(All.MaxPart * sizeof(peanokey));
-      PersistentKeySize = All.MaxPart;
+      peanokey *next_key = (peanokey *) malloc((size_t) All.MaxPart * sizeof(peanokey));
+      if(next_key) {
+          if(PersistentKey) {free(PersistentKey);}
+          PersistentKey = next_key;
+          PersistentKeySize = All.MaxPart;
+      }
   }
 
   myfree(Key);
@@ -1643,7 +1646,21 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     /* fall back to full decomposition if persistent state is not available, or if
        too many consecutive lightweight repartitions have occurred (top tree may be stale);
        checked before the precondition poll so fallback does not run domain:precondition twice */
-    if(!PersistentKey || !domain_allocated_flag || LightRepartitionCount >= MAX_LIGHT_REPARTITIONS) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1); return;}
+    /* Try transactional growth before the collective light-vs-full decision so a
+       rank-local OOM can never split the MPI collective sequence or leave Key==NULL. */
+    if(PersistentKeySize < All.MaxPart) {
+        peanokey *next_key = (peanokey *) malloc((size_t) All.MaxPart * sizeof(peanokey));
+        if(next_key) {
+            if(PersistentKey) {free(PersistentKey);}
+            PersistentKey = next_key;
+            PersistentKeySize = All.MaxPart;
+        }
+    }
+    int can_light_local = (PersistentKey && PersistentKeySize >= All.MaxPart
+                           && domain_allocated_flag && LightRepartitionCount < MAX_LIGHT_REPARTITIONS) ? 1 : 0;
+    int can_light_all = 0;
+    MPI_Allreduce(&can_light_local, &can_light_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!can_light_all) {domain_Decomposition(UseAllTimeBins, 0, do_particle_mergesplit_key, 1); return;}
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
     particle_arena::layout_drain("domain_Decomposition_light");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
@@ -1735,11 +1752,23 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                 {extent_outgrown_local = 1; break;}
         }
     }
-    int extent_outgrown = 0;
-    MPI_Allreduce(&extent_outgrown_local, &extent_outgrown, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(extent_outgrown)
+    int key_grow_failed = 0;
+    if(PersistentKeySize < All.MaxPart) {
+        peanokey *next_key = (peanokey *) malloc((size_t) All.MaxPart * sizeof(peanokey));
+        if(next_key) {
+            if(PersistentKey) {free(PersistentKey);}
+            PersistentKey = next_key;
+            PersistentKeySize = All.MaxPart;
+        } else {
+            key_grow_failed = 1;
+        }
+    }
+    int light_abort_loc[2] = {extent_outgrown_local, key_grow_failed};
+    int light_abort_all[2] = {0, 0};
+    MPI_Allreduce(light_abort_loc, light_abort_all, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(light_abort_all[0] || light_abort_all[1])
     {
-        if(ThisTask == 0) {printf("Domain: the particles have moved outside the bounds the domain was built on, so the Peano keys the lightweight repartition reuses are no longer valid there; forcing a full decomposition. If this fires often, widen the margin domain_findExtent() puts around the particles.\n"); fflush(stdout);}
+        if(ThisTask == 0 && light_abort_all[0]) {printf("Domain: the particles have moved outside the bounds the domain was built on, so the Peano keys the lightweight repartition reuses are no longer valid there; forcing a full decomposition. If this fires often, widen the margin domain_findExtent() puts around the particles.\n"); fflush(stdout);}
         /* This call re-measures the extent and rebuilds the top tree from it.  Merging and
            splitting is skipped either way: if this call was asked for it, that pass already ran at
            the top of this routine and running it twice in one step would refine twice; if it was
@@ -1761,13 +1790,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
     int multipledomains = All.DomainSegmentsPerRank;
 
-    /* Only a full decomposition sizes this, but All.MaxPart can grow between two of them
-       (resize_particle_storage), and both key loops here write one entry per local particle. */
-    if(PersistentKeySize < All.MaxPart) {
-        if(PersistentKey) {free(PersistentKey);}
-        PersistentKey = (peanokey *) malloc(All.MaxPart * sizeof(peanokey));
-        PersistentKeySize = All.MaxPart;
-    }
+    /* PersistentKey was already transactionally grown & collectively verified >= All.MaxPart above. */
 
     /* recompute keys for particles that may have drifted across cell boundaries */
     Key = PersistentKey; /* reuse persistent key storage directly */
