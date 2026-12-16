@@ -2,6 +2,8 @@
 
 Always: at the 20 states per network of reference_cooling.txt every output agrees with values that the compiled Fortran gave, to 1e-12; the
 dust temperature agrees to 1e-10 with the root of the Fortran's energy balance, from three starting values; unphysical states are refused.
+NaN energy gives NaN temperature and infinite temperature is refused, without a table read; just below the end of the H2 opacity table
+the value of its last row; the states of the file without any field (no Fortran values: finite, no photochemical rate, the rest unchanged).
 Coefficients that the tables do not fill are NaN here, so that a read of one shows.
 
 With SGCHEM_FORTRAN_DIR set to the pinned Fortran source (src/cooling/sgchem/rates_from_fortran/README.md), also: 20000 random states per
@@ -10,6 +12,7 @@ network and helium abundance, with SGCHEM_TABLES_DIR also with the real data fil
 `python3 test_sgchem_cooling.py --write-reference FORTRAN_DIR` rewrites reference_cooling.txt.
 """
 
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -62,9 +65,9 @@ def random_states(n, network, seed):
     return np.array([[float(f"{v:.6g}") for v in s[name]] for name in INPUTS]).T
 
 
-def build(network, tmp):
-    exe = Path(tmp) / f"cooling_eval_{network}"
-    rates.run(["c++", "-std=c++17", "-O2", "-ffp-contract=off", "-Wall", "-Werror", f"-DCHEMISTRYNETWORK={network}", "-DSGCHEM", HERE / "cooling_eval.cc",
+def build(network, tmp, source="cooling_eval.cc", flags=()):
+    exe = Path(tmp) / f"{Path(source).stem}_{network}{'_checked' if flags else ''}"
+    rates.run(["c++", "-std=c++17", "-O2", "-ffp-contract=off", "-Wall", "-Werror", *flags, f"-DCHEMISTRYNETWORK={network}", "-DSGCHEM", HERE / source,
                rates.SGCHEM / "chem_tables_build.cc", rates.SGCHEM / "rates_gen.cc", "-o", exe])
     return exe
 
@@ -167,6 +170,69 @@ def test_unphysical_states_are_refused(executables, files, tmp_path):
     states[:, I["h2"]] = 0.5, 0.1, 0.1, 0.51, -1e-3
     got, text = code_values(executables[17], files, "evolved", states, tmp_path)
     assert got[:, O["refused"]].tolist() == [0, 1, 1, 2, 2] and text.startswith("refused 4 "), f"refusal: {got[:, O['refused']]}"
+
+
+@pytest.fixture(scope="module")
+def checked(tmp_path_factory):
+    """Evaluator that stops where NaN or infinity is converted to an integer, if the compiler has that check."""
+    tmp = tmp_path_factory.mktemp("checked")
+    try:
+        exe = build(17, tmp, flags=("-fsanitize=float-cast-overflow", "-fno-sanitize-recover=all"))
+        assert subprocess.run([str(exe)]).returncode == 2   # starts, and stops for its missing arguments
+        return exe, "conversions checked"
+    except (AssertionError, OSError):
+        return build(17, tmp), "conversions not checked by this compiler"
+
+
+@pytest.mark.parametrize("what", ["nan_energy", "infinite_temperature"])
+def test_not_finite(checked, files, what, tmp_path):
+    """NaN energy: NaN temperature, no table row read. Infinite temperature: refused as an unphysical temperature, like NaN."""
+    exe, how = checked
+    states = np.repeat(random_states(1, 17, 1), 2, axis=0)
+    states[:, I["temp"]], states[:, I["h2"]], states[:, I["energy"]] = 100, 0.1, 300
+    states[1, I["energy" if what == "nan_energy" else "temp"]] = np.nan if what == "nan_energy" else np.inf
+    try:
+        got, text = code_values(exe, files, "evolved", states, tmp_path)
+    except AssertionError as e:
+        raise AssertionError(f"not finite, {what}: the evaluation stopped: {str(e).strip().splitlines()[-1][:200]}") from None
+    print(f"RESULT not finite, {what}: {how}; temperature {got[1, O['temperature']]}, refused {got[1, O['refused']]:.0f}")
+    assert got[0, O["refused"]] == 0 and np.isfinite(got[0, O["temperature"]]), f"not finite, {what}: the valid state: {got[0, [O['temperature'], O['refused']]]}"
+    if what == "nan_energy":
+        assert np.isnan(got[1, O["temperature"]]) and got[1, O["gamma"]] == 5.0 / 3.0, f"not finite, {what}: temperature {got[1, O['temperature']]}, index {got[1, O['gamma']]}"
+    else:
+        assert got[1, O["refused"]] == 1 and text.startswith("refused 1 "), f"not finite, {what}: refused {got[1, O['refused']]}, {text}"
+
+
+def test_h2_escape_below_table_end(files, tmp_path):
+    """Just below the last temperature of the H2 opacity table the single-precision step gives the last row: its value, nothing read after the grid."""
+    exe = build(5, tmp_path, "h2_escape_eval.cc")
+    temperatures, columns = (31622.8, 31622.774, 31622.775, 31622.776), (3e17, 1e20, 5e26)   # the table ends at 10^4.5 K = 31622.7766 K
+    text = rates.run([exe, files, *[repr(v) for n in columns for t in temperatures for v in (t, n)]])
+    values = np.array(text.split(), dtype=float).reshape(len(columns), len(temperatures))
+    print(f"RESULT H2 escape below the table end: {values.tolist()}")
+    assert np.isfinite(values).all() and (values > 0).all(), f"H2 escape below the table end is not finite: {values.tolist()}"
+    assert (np.abs(values[:, 1:] - values[:, :1]) <= 1e-12 * values[:, :1]).all(), f"H2 escape below the table end differs from the end: {values.tolist()}"
+
+
+@pytest.mark.parametrize("network", [5, 17])
+def test_dark_states(executables, files, network, tmp_path):
+    """Without any field. The file holds no values of the Fortran for G0 = 0, so the states of the file are made dark and compared with themselves lit."""
+    lit = np.array([line.split()[1:1 + len(INPUTS)] for line in REFERENCE.read_text().splitlines() if line.startswith(f"{network} ")], dtype=float)
+    dark = lit.copy()
+    dark[:, [I["G0"], I["G0_LW"], I["G0_dust"]]] = 0
+    a, _ = code_values(executables[network], files, "evolved", lit, tmp_path)
+    b, text = code_values(executables[network], files, "evolved", dark, tmp_path)
+    assert len(dark) == NREFERENCE and np.isfinite(b).all() and not b[:, O["refused"]].any(), f"dark states (network {network}): not finite or refused; {text}"
+    zero = [f"photo{k}" for k in range(1, 55)] + ["G_dust", "rate12"]
+    assert not b[:, [O[n] for n in zero]].any(), f"dark states (network {network}): a photochemical rate or the photoelectric heating is not 0"
+    same = ["temperature", "gamma", "h2_heat_share", "chi", "tdust_dense", "cmb_total"] + [f"{p}rate{k}" for p in ("", "cmb_") for k in range(1, 29) if (p, k) != ("", 12)]
+    differ = [n for n in same if not np.array_equal(a[:, O[n]], b[:, O[n]])]
+    assert not differ, f"dark states (network {network}): depend on the field: {differ[:8]}"
+    td = b[:, [O["tdust"], O["tdust_from_1500"], O["tdust_from_0"]]]
+    colder = int((td[:, 0] < a[:, O["tdust"]]).sum())
+    print(f"RESULT network {network}, dark: {len(dark)} states; dust colder than lit in {colder}, as cold in {len(dark) - colder}; {text}")
+    assert (td > 0).all() and (td <= 1500).all() and (np.abs(td - td[:, :1]) <= 2e-10 * td[:, :1]).all(), f"dark states (network {network}): dust temperature {td.tolist()}"
+    assert (td[:, 0] <= a[:, O["tdust"]] * (1 + 2e-10)).all(), f"dark states (network {network}): dust warmer than lit"
 
 
 @tables.needs_fortran
