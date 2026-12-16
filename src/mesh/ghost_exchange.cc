@@ -101,6 +101,7 @@ struct GxCorridorDiag {
     long long gpu_sender_ok = 0, gpu_sender_declined = 0, gpu_sender_fb_q = 0, vol_aborts = 0;
     long long sender_declines[GX_SENDER_DECLINE_COUNT] = {};
     long long fb3_indexed_rows = 0;
+    long long sender_captured_envelopes = 0, sender_capture_overflows = 0;
     long long fullrec_win_ok = 0, fullrec_rounds = 0, lazy_prov_skips = 0;
     double forward_s = 0, reverse_s = 0;
     long long sender_widened = 0, sender_retry = 0, sender_retry_reach = 0;
@@ -170,7 +171,8 @@ static void gx_corridor_diag_report()
     long long sum_wire[5], max_wire[5];
     const long long local_sender[] = {d.sender_declines[GX_SENDER_SETUP], d.sender_declines[GX_SENDER_TREE_VIEW],
         d.sender_declines[GX_SENDER_TREE_TIME], d.sender_declines[GX_SENDER_REACH],
-        d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_widened, d.sender_retry, d.sender_retry_reach};
+        d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_widened, d.sender_retry, d.sender_retry_reach,
+        d.sender_captured_envelopes, d.sender_capture_overflows};
     long long global_sender[sizeof(local_sender) / sizeof(local_sender[0])] = {};
     double sum_times[4], max_times[4];
     long long max_counts[4];
@@ -224,9 +226,11 @@ static void gx_corridor_diag_report()
            local_counts[0], max_counts[0], local_counts[1], max_counts[1],
            local_counts[2], max_counts[2], local_counts[3], max_counts[3]);
     printf("..gi_corridor_sender (cumulative, rank sum except fb3_indexed_rows rank0): setup=%lld tree_view=%lld tree_time=%lld "
-           "reach=%lld reach_upload=%lld widened=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld\n",
+           "reach=%lld reach_upload=%lld widened=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld "
+           "captured_envelopes=%lld capture_overflows=%lld\n",
            global_sender[0], global_sender[1], global_sender[2], global_sender[3],
-           global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows);
+           global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows,
+           global_sender[8], global_sender[9]);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -2752,6 +2756,8 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.sender_retry += device_sender_result.retry_queries;
             g_gx_corridor_diag.sender_retry_reach += device_sender_result.retry_reach_queries;
             g_gx_corridor_diag.fb3_indexed_rows += device_sender_result.fb3_indexed_rows;
+            g_gx_corridor_diag.sender_captured_envelopes += device_sender_result.captured_envelopes;
+            g_gx_corridor_diag.sender_capture_overflows += device_sender_result.capture_overflow;
             device_sender_done = 1;
             if(device_sender_result.fallback_pin != nullptr) {
                 prepare_host_sender();

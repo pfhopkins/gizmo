@@ -440,6 +440,8 @@ struct gx_walk_export_device_result {
     int *send_counts_pin;
     int *send_displs_pin;
     long n_envelopes;
+    long captured_envelopes;
+    bool capture_overflow;
     unsigned char *fallback_pin;
     int fallback_queries;
     int anomaly;

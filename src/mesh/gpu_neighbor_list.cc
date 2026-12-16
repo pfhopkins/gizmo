@@ -120,6 +120,7 @@ struct GxSenderWorkspace {
     int *retry_leaves_d = nullptr;
     GxSenderLeafPair *retry_pairs_d = nullptr;
     gx_export_envelope_t *envelopes_d = nullptr;
+    int *capture_d = nullptr;
     int64_t *peer_counts_d = nullptr, *peer_offsets_d = nullptr, *peer_cursor_d = nullptr;
     int *send_counts_d = nullptr, *send_displs_d = nullptr;
     int cap_queries = 0;
@@ -164,6 +165,7 @@ static void gx_sender_workspace_release()
     gx_sender_free_ptr(g_gx_sender_ws.retry_leaves_d);
     gx_sender_free_ptr(g_gx_sender_ws.retry_pairs_d);
     gx_sender_free_ptr(g_gx_sender_ws.envelopes_d);
+    gx_sender_free_ptr(g_gx_sender_ws.capture_d);
     gx_sender_free_ptr(g_gx_sender_ws.peer_counts_d);
     gx_sender_free_ptr(g_gx_sender_ws.peer_offsets_d);
     gx_sender_free_ptr(g_gx_sender_ws.peer_cursor_d);
@@ -911,33 +913,75 @@ static void gx_sender_walk_one(const gx_query_t &q, const GxDeviceTreeView &tree
     }
 }
 
+static constexpr int GX_SENDER_RETRY_ROWS = 1024;
+static constexpr int GX_SENDER_RETRY_CAP = 256;
+static constexpr size_t GX_SENDER_CAPTURE_BYTES = 64u * 1024u * 1024u;
+static constexpr int GX_SENDER_CAPTURE_PEER_LIMIT = 1 << 16;
+static constexpr int GX_SENDER_CAPTURE_OVERFLOW = 5;
+static constexpr int GX_SENDER_CAPTURE_USED = 6;
+static constexpr int GX_SENDER_STATUS_WORDS = 7;
+// The last scan item can carry the capture flag alongside the envelope count.
+// Even INT_MAX queries with GX_SENDER_RETRY_CAP envelopes each fit below it.
+static constexpr int64_t GX_SENDER_SCAN_OVERFLOW = int64_t{1} << 62;
+
+struct GxSenderCapture {
+    int *row_offsets;
+    int *words;
+    int capacity;
+};
+
+KOKKOS_INLINE_FUNCTION
+static void gx_sender_init_envelope(gx_export_envelope_t &e, const gx_query_t &q, int n_nodes)
+{
+    for(int d = 0; d < 3; d++) {e.pos[d] = q.pos[d];}
+    e.h = q.h;
+    e.n_nodes = n_nodes;
+    e._pad = 0;
+}
+
 KOKKOS_INLINE_FUNCTION
 static void gx_sender_group_pairs(const gx_query_t &q, const GxSenderLeafPair *pairs, int np,
-                                  int64_t *peer_slots, gx_export_envelope_t *envelopes)
+                                  int64_t *peer_slots, gx_export_envelope_t *envelopes,
+                                  GxSenderCapture capture, int qi, int *status)
 {
+    int *saved = nullptr;
+    if(capture.words && np > 0 && !Kokkos::atomic_load(status + GX_SENDER_CAPTURE_OVERFLOW)) {
+        // A run stores a packed peer and node count, its peer-relative slot,
+        // then the sorted node indices. The query already holds pos and h.
+        int words = np + 2;
+        for(int k = 1; k < np; k++) {
+            if(pairs[k].peer != pairs[k - 1].peer) {words += 2;}
+        }
+        const int first = Kokkos::atomic_fetch_add(status + GX_SENDER_CAPTURE_USED, words);
+        if(first <= capture.capacity - words) {
+            capture.row_offsets[qi] = first;
+            saved = capture.words + first;
+        } else {
+            Kokkos::atomic_store(status + GX_SENDER_CAPTURE_OVERFLOW, 1);
+        }
+    }
     for(int k = 0; k < np;) {
         const int peer = pairs[k].peer;
         int end = k + 1;
         while(end < np && pairs[end].peer == peer) {end++;}
-        const int64_t n = 1 + (end - k - 1) / NODELISTLENGTH;
-        const int64_t dst = Kokkos::atomic_fetch_add(peer_slots + peer, n);
+        const int n = 1 + (end - k - 1) / NODELISTLENGTH;
+        const int64_t dst = Kokkos::atomic_fetch_add(peer_slots + peer, (int64_t)n);
         if(envelopes) {
-            for(int64_t b = 0; b < n; b++) {
+            for(int b = 0; b < n; b++) {
                 gx_export_envelope_t &e = envelopes[dst + b];
-                for(int d = 0; d < 3; d++) {e.pos[d] = q.pos[d];}
-                e.h = q.h;
                 const int first = k + b * NODELISTLENGTH;
-                e.n_nodes = Kokkos::min(NODELISTLENGTH, end - first);
-                e._pad = 0;
+                gx_sender_init_envelope(e, q, Kokkos::min(NODELISTLENGTH, end - first));
                 for(int j = 0; j < e.n_nodes; j++) {e.nodes[j] = pairs[first + j].node;}
             }
+        } else if(saved) {
+            *saved++ = ((end - k) << 16) | peer;
+            // Capture admission bounds the total number of nodes below INT_MAX.
+            *saved++ = (int)dst;
+            for(int j = k; j < end; j++) {*saved++ = pairs[j].node;}
         }
         k = end;
     }
 }
-
-static constexpr int GX_SENDER_RETRY_ROWS = 1024;
-static constexpr int GX_SENDER_RETRY_CAP = 256;
 
 template <typename T>
 static bool gx_sender_grow_mirror_buffer(T *&ptr, int capacity, int needed, const char *label)
@@ -1058,7 +1102,7 @@ static bool gx_sender_reserve_queries(int n_queries)
         g_gx_sender_ws.queries_d = (gx_query_t*)gizmo_gpu_alloc_device((size_t)n_queries * sizeof(gx_query_t), "gx_sender_queries");
         g_gx_sender_ws.env_count_d = (int*)gizmo_gpu_alloc_device((size_t)n_queries * sizeof(int), "gx_sender_env_counts");
         g_gx_sender_ws.fallback_d = (unsigned char*)gizmo_gpu_alloc_device((size_t)n_queries, "gx_sender_fallback_flags");
-        g_gx_sender_ws.status_d = (int*)gizmo_gpu_alloc_device(5 * sizeof(int), "gx_sender_status");
+        g_gx_sender_ws.status_d = (int*)gizmo_gpu_alloc_device(GX_SENDER_STATUS_WORDS * sizeof(int), "gx_sender_status");
         g_gx_sender_ws.retry_rows_d = (int *)gizmo_gpu_alloc_device((size_t)n_queries * sizeof(int), "gx_sender_retry_rows");
         if(!g_gx_sender_ws.queries_d || !g_gx_sender_ws.env_count_d || !g_gx_sender_ws.fallback_d ||
            !g_gx_sender_ws.status_d || !g_gx_sender_ws.retry_rows_d) {
@@ -1196,7 +1240,7 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
         g_gx_sender_ws.queries_pin_cap = g_gx_sender_ws.queries_pin ? n_queries : 0;
     }
     if(!g_gx_sender_ws.status_pin)
-        g_gx_sender_ws.status_pin = (int*)gizmo_gpu_alloc_pinned_host(5 * sizeof(int), "gx_sender_status_pin");
+        g_gx_sender_ws.status_pin = (int*)gizmo_gpu_alloc_pinned_host(GX_SENDER_STATUS_WORDS * sizeof(int), "gx_sender_status_pin");
     if(!g_gx_sender_ws.status_pin) return decline(GX_SENDER_SETUP);
     if(!queries_device) {
         if(g_gx_sender_ws.queries_pin && query_bytes <= query_pin_limit) {
@@ -1243,6 +1287,19 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
     int64_t *peer_cursor_d = g_gx_sender_ws.peer_cursor_d;
     int *send_counts_d = g_gx_sender_ws.send_counts_d;
     int *send_displs_d = g_gx_sender_ws.send_displs_d;
+    GxSenderCapture capture{};
+    // Three words per node is the worst case (one node per peer run).
+    // Bound the reservation counter even if every row races past overflow.
+    constexpr int capture_words = GX_SENDER_CAPTURE_BYTES / sizeof(int);
+    if(send_window && ntask <= GX_SENDER_CAPTURE_PEER_LIMIT && n_queries < capture_words
+       && n_queries <= INT_MAX / (3 * GX_SENDER_RETRY_CAP)) {
+        if(!g_gx_sender_ws.capture_d && gizmo_device_has_room(GX_SENDER_CAPTURE_BYTES, 0.5)) {
+            g_gx_sender_ws.capture_d = (int *)gizmo_gpu_alloc_device(GX_SENDER_CAPTURE_BYTES, "gx_sender_capture");
+        }
+        if(g_gx_sender_ws.capture_d) {
+            capture = {g_gx_sender_ws.capture_d, g_gx_sender_ws.capture_d + n_queries, capture_words - n_queries};
+        }
+    }
     Exec exec;
     using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     Kokkos::View<gx_query_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> qdv(qd, (size_t)n_queries);
@@ -1254,7 +1311,7 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                 g_gx_sender_ws.queries_pin, (size_t)n_queries);
             Kokkos::deep_copy(exec, qdv, qhv);
         }
-        Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(statusd, 5), 0);
+        Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(statusd, GX_SENDER_STATUS_WORDS), 0);
         Kokkos::deep_copy(exec, Kokkos::View<int64_t *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(peer_counts_d, (size_t)ntask), (int64_t)0);
         Kokkos::parallel_for("gx_sender_count", policy, KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
             char *base = (char *)team.team_scratch(0).get_shmem(scratch_bytes);
@@ -1280,7 +1337,7 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
             } else {
                 if(indexed) {Kokkos::atomic_inc(statusd + 4);}
                 ecd[qi] = np;
-                gx_sender_group_pairs(qd[qi], pairs, np, peer_counts_d, nullptr);
+                gx_sender_group_pairs(qd[qi], pairs, np, peer_counts_d, nullptr, capture, qi, statusd);
             }
         });
 
@@ -1288,6 +1345,7 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
         // only rows that hit the leaf-capacity limit.
         auto retry_rows_pass = [&](gx_export_envelope_t *envelopes, int64_t *peer_slots) {
             if(!can_retry) {return;}
+            const GxSenderCapture retry_capture = envelopes ? GxSenderCapture{} : capture;
             Kokkos::parallel_for(envelopes ? "gx_sender_retry_emit" : "gx_sender_retry_count",
                 Kokkos::RangePolicy<Exec>(exec, 0, GX_SENDER_RETRY_ROWS), KOKKOS_LAMBDA(const int worker) {
                     int *leaves = retry_leaves + worker * GX_SENDER_RETRY_CAP;
@@ -1307,7 +1365,9 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                             Kokkos::atomic_inc(statusd + 1);
                         } else {
                             if(indexed && !envelopes) {Kokkos::atomic_inc(statusd + 4);}
-                            gx_sender_group_pairs(qd[qi], pairs, np, peer_slots, envelopes);
+                            gx_sender_group_pairs(qd[qi], pairs, np, peer_slots, envelopes, retry_capture, qi, statusd);
+                            // Negative counts identify retry rows to the ordinary emitter.
+                            if(retry_capture.words) {ecd[qi] = -np;}
                         }
                     }
                 });
@@ -1318,7 +1378,10 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
             KOKKOS_LAMBDA(const int i, int64_t &u, const bool final) {
                 if(final) peer_offsets_d[i] = u;
                 if(i < ntask) u += peer_counts_d[i];
+                else if(capture.words && statusd[GX_SENDER_CAPTURE_OVERFLOW]) u += GX_SENDER_SCAN_OVERFLOW;
             }, total_env64);
+        const bool capture_overflow = total_env64 >= GX_SENDER_SCAN_OVERFLOW;
+        if(capture_overflow) {total_env64 -= GX_SENDER_SCAN_OVERFLOW;}
         if(gizmo_gpu_check_last_error("gx_sender_count_scan", n_queries) != 0) {
             exec.fence("gx_sender_err");
             return decline(GX_SENDER_SETUP);
@@ -1360,23 +1423,45 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
             });
         if(total_env > 0) {
             gx_export_envelope_t *envd = emit_to_window ? send_window : g_gx_sender_ws.envelopes_d;
-            Kokkos::parallel_for("gx_sender_emit", policy, KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
-                char *base = (char *)team.team_scratch(0).get_shmem(scratch_bytes);
-                const int lane = team.team_rank();
-                const int qi = team.league_rank() * team_size + lane;
-                if(qi >= n_queries || ecd[qi] == 0) {return;}
-                int *leaves = (int *)base + lane * GX_SENDER_LANE_CAP;
-                GxSenderLeafPair *pairs = (GxSenderLeafPair *)(base + leaves_bytes) + lane * GX_SENDER_LANE_CAP;
-                int nl = 0, np = 0, fb = 0, an = 0;
-                gx_sender_walk_one(qd[qi], tv, lm, mirror, supply_mask, search_mode,
-                                   leaves, &nl, pairs, &np, self, ntask, GX_SENDER_LANE_CAP, false, &fb, &an);
-                if(fb || an || np != ecd[qi]) {
-                    Kokkos::atomic_store(statusd, GX_WALK_ANOMALY_MALFORMED_TREE);
-                } else {
-                    gx_sender_group_pairs(qd[qi], pairs, np, peer_cursor_d, envd);
-                }
-            });
-            retry_rows_pass(envd, peer_cursor_d);
+            if(emit_to_window && capture.words && !capture_overflow) {
+                Kokkos::parallel_for("gx_sender_scatter", Kokkos::RangePolicy<Exec>(exec, 0, n_queries),
+                    KOKKOS_LAMBDA(const int qi) {
+                        int remaining = ecd[qi] < 0 ? -ecd[qi] : ecd[qi];
+                        if(remaining == 0) {return;}
+                        const int *saved = capture.words + capture.row_offsets[qi];
+                        const auto &q = qd[qi];
+                        while(remaining > 0) {
+                            const int header = *saved++;
+                            const int peer = header & (GX_SENDER_CAPTURE_PEER_LIMIT - 1);
+                            const int count = header >> 16;
+                            int64_t dst = peer_offsets_d[peer] + *saved++;
+                            for(int first = 0; first < count; first += NODELISTLENGTH) {
+                                auto &e = envd[dst++];
+                                gx_sender_init_envelope(e, q, Kokkos::min(NODELISTLENGTH, count - first));
+                                for(int j = 0; j < e.n_nodes; j++) {e.nodes[j] = *saved++;}
+                            }
+                            remaining -= count;
+                        }
+                    });
+            } else {
+                Kokkos::parallel_for("gx_sender_emit", policy, KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                    char *base = (char *)team.team_scratch(0).get_shmem(scratch_bytes);
+                    const int lane = team.team_rank();
+                    const int qi = team.league_rank() * team_size + lane;
+                    if(qi >= n_queries || ecd[qi] <= 0) {return;}
+                    int *leaves = (int *)base + lane * GX_SENDER_LANE_CAP;
+                    GxSenderLeafPair *pairs = (GxSenderLeafPair *)(base + leaves_bytes) + lane * GX_SENDER_LANE_CAP;
+                    int nl = 0, np = 0, fb = 0, an = 0;
+                    gx_sender_walk_one(qd[qi], tv, lm, mirror, supply_mask, search_mode,
+                                       leaves, &nl, pairs, &np, self, ntask, GX_SENDER_LANE_CAP, false, &fb, &an);
+                    if(fb || an || np != ecd[qi]) {
+                        Kokkos::atomic_store(statusd, GX_WALK_ANOMALY_MALFORMED_TREE);
+                    } else {
+                        gx_sender_group_pairs(qd[qi], pairs, np, peer_cursor_d, envd, GxSenderCapture{}, qi, statusd);
+                    }
+                });
+                retry_rows_pass(envd, peer_cursor_d);
+            }
             // MPI consumes a host buffer. A failed or over-budget pinned allocation
             // takes a staged copy below instead of discarding the device walk.
             if(!emit_to_window && g_gx_sender_ws.envelopes_pin_cap >= total_env) {
@@ -1422,6 +1507,8 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
                 return decline(GX_SENDER_SETUP);
             }
         }
+        out->capture_overflow = capture_overflow;
+        out->captured_envelopes = emit_to_window && capture.words && !capture_overflow ? (long)total_env : 0;
         out->n_envelopes = (long)total_env;
         out->envelopes_pin = host_envelopes;
         out->envelopes_device = emit_to_window && fb_cnt == 0 ? send_window : nullptr;
