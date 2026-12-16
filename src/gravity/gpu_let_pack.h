@@ -83,7 +83,10 @@ struct GpuLetCoverTopology {int leaf, left_leaves;};
 struct GpuLetCompactCover {
     int nranks, nleaves;
     static constexpr int DepthLimit = 128;
-    static constexpr size_t DeviceCap = 512ULL << 20;
+    /* 6188191 vs 6188268 proved persistent-pinned host OpenMP cover assembly (1.40 s)
+     * beats the serial-forward GPU cover kernel (2.15 s GPU + 1.4 s exchange contention).
+     * Keep compact device assembly disabled (DeviceCap=0) until a fully parallel GPU kernel wins. */
+    static constexpr size_t DeviceCap = 0;
 
     size_t bytes() const
     {
