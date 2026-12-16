@@ -184,6 +184,7 @@ struct LearnedPeak
     double omega_p[3];  /* co-rotating pattern angular velocity (non-comoving bars; {0,0,0} otherwise) */
     int    is_bar;      /* 1 if core triaxiality eta > 0.15 (caps initial jump to <=16x to resolve pattern phase) */
     int    valid;
+    int    rescued_by_op0; /* 1 if peak required op0 neural residual to pass DO_PEAK_REL_MAX */
 
     KOKKOS_INLINE_FUNCTION
     bool has_rotation() const
@@ -855,6 +856,7 @@ static double    g_time_sub = 0.0;
 static double    g_time_sub_kern = 0.0;
 static long long g_stat_qcap[3] = {0, 0, 0};
 static long long g_stat_op0_boost = 0;
+static long long g_stat_op0_rescue = 0;
 
 /* Persistent bounded device pools via SSOT ml_device_arena.h (LayoutRight, pinned host, WithoutInitializing). */
 using DOExecSpace = ml_arena::ExecSpace;
@@ -1112,6 +1114,15 @@ struct PrevPeakOrient
     int    has_omega;
 };
 
+struct PrevPeakExtAccel
+{
+    Vec3<double> ctr;
+    Vec3<double> a0;
+    double soft_med;
+    integertime ti;
+};
+static std::vector<PrevPeakExtAccel> g_prev_ext_accel;
+
 static std::vector<PrevPeakOrient> g_prev_orient;
 
 /* Exact 3x3 symmetric Jacobi eigensolver returning principal major axis e1 and planar triaxiality
@@ -1365,7 +1376,69 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
         LearnedPeak pk{};
         pk.soft_med = soft_med;
         g_stat_fit_attempts++;
-        if(fit_peak_potential(all_samps, pk_idx, ctr, v_ctr, a_com, r_min, r_max, pk)) {
+        bool fit_ok = fit_peak_potential(all_samps, pk_idx, ctr, v_ctr, a_com, r_min, r_max, pk);
+#ifdef ML_NEURAL_POTENTIAL
+        const MLNeuralPotential *rescue_nn = nullptr;
+        if(!fit_ok && pk.med_rel_res > DO_PEAK_REL_MAX && pk.med_rel_res <= 0.65 &&
+           (int)peaks_out.size() < DO_MAX_PEAKS) {
+            const MLNeuralPotential &nn = g_active_neural[peaks_out.size()];
+            if(nn.valid != 0 &&
+               do_min_image(Vec3<double>{nn.ctr[0], nn.ctr[1], nn.ctr[2]}, pk.ctr).norm() < 0.25 * pk.r_max) {
+                std::vector<double> h_rels;
+                h_rels.reserve(pk_idx.size());
+                const double a_fl = 0.02 * std::max(pk.a_scale, 1.0e-30);
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
+                const int rwx =
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
+                    0;
+#else
+                    1;
+#endif
+                const int rwy =
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
+                    0;
+#else
+                    1;
+#endif
+                const int rwz =
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
+                    0;
+#else
+                    1;
+#endif
+                const double rbx = boxSize_X, rby = boxSize_Y, rbz = boxSize_Z;
+#else
+                const int rwx = 0, rwy = 0, rwz = 0;
+                const double rbx = 0.0, rby = 0.0, rbz = 0.0;
+#endif
+                for(int id : pk_idx) {
+                    const SampleRec &sr = all_samps[id];
+                    const Vec3<double> ap = pk.eval_accel_at_ctr(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
+                    double dax = 0.0, day = 0.0, daz = 0.0;
+                    nn.eval_accel_dev(sr.pos[0], sr.pos[1], sr.pos[2], pk.ctr[0], pk.ctr[1], pk.ctr[2],
+                                      rwx, rwy, rwz, rbx, rby, rbz, dax, day, daz);
+                    const double rx = (ap[0] + dax) - sr.acc[0];
+                    const double ry = (ap[1] + day) - sr.acc[1];
+                    const double rz = (ap[2] + daz) - sr.acc[2];
+                    h_rels.push_back(sqrt(rx*rx + ry*ry + rz*rz) / std::max(sr.anorm, a_fl));
+                }
+                if(!h_rels.empty()) {
+                    const size_t mid = h_rels.size() / 2;
+                    std::nth_element(h_rels.begin(), h_rels.begin() + mid, h_rels.end());
+                    const double hyb_med = h_rels[mid];
+                    if(std::isfinite(hyb_med) && hyb_med <= DO_PEAK_REL_MAX && hyb_med < 0.85 * pk.med_rel_res) {
+                        pk.med_rel_res = hyb_med;
+                        pk.valid = 1;
+                        pk.rescued_by_op0 = 1;
+                        fit_ok = true;
+                        rescue_nn = &nn;
+                        g_stat_op0_rescue++;
+                    }
+                }
+            }
+        }
+#endif
+        if(fit_ok) {
             g_stat_fit_ok++;
             double v2_sum = 0.0;
             std::vector<int> claimed_now;
@@ -1378,7 +1451,38 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
                 v2_sum += (v - v_ctr).norm_sq();
                 if(sr.is_deep) {n_deep_in_pk++;}
                 const Vec3<double> ap = pk.eval_accel_at_ctr(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
-                const double rx = ap[0] - sr.acc[0], ry = ap[1] - sr.acc[1], rz = ap[2] - sr.acc[2];
+                double dax = 0.0, day = 0.0, daz = 0.0;
+#ifdef ML_NEURAL_POTENTIAL
+                if(rescue_nn) {
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
+                    const int rwx =
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
+                        0;
+#else
+                        1;
+#endif
+                    const int rwy =
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
+                        0;
+#else
+                        1;
+#endif
+                    const int rwz =
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
+                        0;
+#else
+                        1;
+#endif
+                    const double rbx = boxSize_X, rby = boxSize_Y, rbz = boxSize_Z;
+#else
+                    const int rwx = 0, rwy = 0, rwz = 0;
+                    const double rbx = 0.0, rby = 0.0, rbz = 0.0;
+#endif
+                    rescue_nn->eval_accel_dev(sr.pos[0], sr.pos[1], sr.pos[2], pk.ctr[0], pk.ctr[1], pk.ctr[2],
+                                              rwx, rwy, rwz, rbx, rby, rbz, dax, day, daz);
+                }
+#endif
+                const double rx = (ap[0] + dax) - sr.acc[0], ry = (ap[1] + day) - sr.acc[1], rz = (ap[2] + daz) - sr.acc[2];
                 const double rel = sqrt(rx*rx + ry*ry + rz*rz) / std::max(sr.anorm, 1.0e-30);
                 if(rel <= DO_PEAK_REL_MAX) {
                     claimed_now.push_back(id);
@@ -1834,7 +1938,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         n_peaks = (int)g_peaks.size();
     }
     MPI_Bcast(&n_peaks, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(n_peaks <= 0) {g_time_fit += timediff(t0, my_second()); return;}
+    if(n_peaks <= 0) {g_prev_ext_accel.clear(); g_time_fit += timediff(t0, my_second()); return;}
     if(ThisTask != 0) {g_peaks.resize(n_peaks);}
     MPI_Bcast(g_peaks.data(), n_peaks * (int)sizeof(LearnedPeak), MPI_BYTE, 0, MPI_COMM_WORLD);
 
@@ -1904,7 +2008,10 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     (void)ml_engine_release_lease_raw(lease0, nullptr);
                 }
             }
-            if(!got_generic) {
+            int got_loc = got_generic ? 1 : 0, got_all = 0;
+            MPI_Allreduce(&got_loc, &got_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(!got_all) {
+                got_generic_op0[k] = 0;
                 if(ThisTask == owner) {
                     ml_engine_poll_and_publish();
                     MLNeuralPotential tmp{};
@@ -2060,6 +2167,23 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         MPI_Bcast(train_rscale,    n_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         MPI_Bcast(train_ascale,    n_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
+        /* Codex P0-1: any peak rescued by op0 MUST pass full inner/outer g_use_neural_pk validation
+         * after the collective op0 sync, or be invalidated on all ranks before any promotion. */
+        int n_valid_peaks = 0;
+        for(int k = 0; k < n_peaks; k++) {
+            if(g_peaks[k].rescued_by_op0 != 0 && (k >= n_slots || g_use_neural_pk[k] == 0)) {
+                g_peaks[k].valid = 0;
+                g_peaks[k].r_max = 0.0;
+            }
+            if(g_peaks[k].valid != 0) {n_valid_peaks++;}
+        }
+        if(n_valid_peaks == 0) {
+            g_peaks.clear();
+            g_prev_ext_accel.clear();
+            g_time_fit += timediff(t0, my_second());
+            return;
+        }
+
         /* Ship compact residual sample batch to owner rank (k % NTask) and enqueue for idle-GPU dispatch */
         for(int k = 0; k < n_slots; k++) {
             const int ns = need_train[k];
@@ -2200,9 +2324,45 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             const bool concentric_species = do_concentric_species(a, b, dist) &&
                 vrel < 0.5 * std::max(a.v_scale, b.v_scale);
             if(!concentric_species && vrel > 1.0e-12) {
-                max_dt_enc = std::min(max_dt_enc, 0.25 * (dist / vrel));
+                /* S0-13: tighten pairwise flyby cap from 0.25 -> 0.10 * (dist / vrel) so close encounters
+                 * resolve changing tidal fields across pericenter without slowing isolated halos. */
+                max_dt_enc = std::min(max_dt_enc, 0.10 * (dist / vrel));
             }
         }
+    }
+    /* S0-13: External-jerk encounter gating (rank-symmetric from broadcast g_peaks + undilated drift clock):
+     * catches rapid tidal/acceleration changes even when the perturber is NOT a tracked peak in g_peaks. */
+    {
+        std::vector<uint8_t> used_prev(g_prev_ext_accel.size(), 0);
+        for(const auto &pk : g_peaks) {
+            if(!pk.valid) {continue;}
+            const double a0_mag = pk.a0.norm();
+            if(a0_mag < 0.05 * std::max(pk.a_scale, 1.0e-30)) {continue;}
+            int best_p = -1;
+            double best_d = 2.0 * pk.r_max;
+            for(int p = 0; p < (int)g_prev_ext_accel.size(); p++) {
+                if(used_prev[p] || !do_soft_compat(pk.soft_med, g_prev_ext_accel[p].soft_med)) {continue;}
+                if(All.Ti_Current <= g_prev_ext_accel[p].ti) {continue;}
+                const double d = do_min_image(pk.ctr, g_prev_ext_accel[p].ctr).norm();
+                if(d < best_d) {best_d = d; best_p = p;}
+            }
+            if(best_p >= 0) {
+                used_prev[best_p] = 1;
+                const double dt_p = get_drift_factor_undilated(g_prev_ext_accel[best_p].ti, All.Ti_Current);
+                if(dt_p > 1.0e-15) {
+                    const double j_ext = (pk.a0 - g_prev_ext_accel[best_p].a0).norm() / dt_p;
+                    if(j_ext > 1.0e-30) {
+                        max_dt_enc = std::min(max_dt_enc, 0.15 * (a0_mag / j_ext));
+                    }
+                }
+            }
+        }
+        std::vector<PrevPeakExtAccel> next_ext;
+        next_ext.reserve(g_peaks.size());
+        for(const auto &pk : g_peaks) {
+            if(pk.valid) {next_ext.push_back(PrevPeakExtAccel{pk.ctr, pk.a0, pk.soft_med, All.Ti_Current});}
+        }
+        g_prev_ext_accel.swap(next_ext);
     }
 
     best_b = std::min(best_b, min_coll + max_jump_q);
@@ -3248,14 +3408,14 @@ void ml_deep_orbit_finalize(void)
     double tloc[3] = {g_time_fit, g_time_sub, g_time_sub_kern}, tmax[3] = {0.0, 0.0, 0.0};
     MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        printf("GRAVITY_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld rej_r=%lld rej_rel=%lld maxrank_s(fit=%.2f sub=%.2f sub_kern=%.2f) rot_wins=%lld fit(att=%lld ok=%lld rej_med=%lld) qcap(4=%lld 5=%lld 6=%lld op0_boost=%lld)"
+        printf("GRAVITY_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld rej_r=%lld rej_rel=%lld maxrank_s(fit=%.2f sub=%.2f sub_kern=%.2f) rot_wins=%lld fit(att=%lld ok=%lld rej_med=%lld) qcap(4=%lld 5=%lld 6=%lld op0_boost=%lld op0_rescue=%lld)"
 #ifdef ML_NEURAL_POTENTIAL
                " op1_flow(wins=%lld parts=%lld rej=%lld)"
 #endif
                "\n",
                g_stat_windows, (double)g_stat_peaks_fit / std::max(g_stat_windows, 1LL),
                glob[1], glob[3], glob[4], glob[5], glob[6], tmax[0], tmax[1], tmax[2], g_stat_rot_windows, glob[7], glob[8], glob[9],
-               g_stat_qcap[0], g_stat_qcap[1], g_stat_qcap[2], g_stat_op0_boost
+               g_stat_qcap[0], g_stat_qcap[1], g_stat_qcap[2], g_stat_op0_boost, g_stat_op0_rescue
 #ifdef ML_NEURAL_POTENTIAL
                , g_stat_op1_windows, op1_parts_glob, g_stat_op1_refusals
 #endif

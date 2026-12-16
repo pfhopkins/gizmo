@@ -1333,6 +1333,38 @@ inline uint64_t ml_engine_pack_topology_epoch(long long decomps, long long rearr
     return (((uint64_t)(decomps & 0xFFFFFFFFLL)) << 32) | ((uint64_t)(rearranges & 0xFFFFFFFFLL));
 }
 
+/* ============================================================================
+ * S0-14: Explicit Stage-1 Multiphysics Transfer Interface Specification
+ * (Specification-only — NOT registered or launched in Stage-0 production runs.)
+ *
+ * Conservative Gas+BH Boundary-Flux Operator Contract (Common Operator Contract Clause 3):
+ *  - Inputs  (in_dim=12):  [rho_norm, u_norm, v_rel(3), g_local(3), bh_mdot_norm, bh_spin_z, r_bnd_norm, dt_norm]
+ *  - Outputs (out_dim=8):  oriented time-integrated boundary fluxes applied equal-and-opposite across
+ *                          each patch/sink interface (or deferred ledger for inactive recipients):
+ *                          [dM, dPx, dPy, dPz, dE, dZ_metals, dPhi_mono, dPhi_quad]
+ *  - Capacity & Gate:      strict 2.0*P sample ratio + tail-aware (med/p95/max) admission + OOD envelope.
+ *  - Architecture:         12 -> 12 -> 12 -> 8 (416 params, export-capacity stride=21, <= 18 KiB team SMEM).
+ * ============================================================================ */
+inline MlOperatorSpec ml_make_stage1_boundary_flux_spec(const char *name = "stage1_gas_bh_boundary_flux")
+{
+    MlOperatorSpec sp{};
+    snprintf(sp.name, sizeof(sp.name), "%s", name ? name : "stage1_gas_bh_boundary_flux");
+    sp.n_slots              = 4;
+    sp.arch.in_dim          = 12;
+    sp.arch.raw_out_dim     = 8;
+    sp.arch.val_target_dim  = 8;
+    sp.arch.grad_target_dim = 0;
+    sp.arch.head_kind       = ML_HEAD_VECTOR;
+    sp.arch.n_layers        = 3;
+    sp.arch.layers[0]       = {ML_LAYER_DENSE, 12, 12, ML_ACT_SILU,   0, 0, 0, 0};
+    sp.arch.layers[1]       = {ML_LAYER_DENSE, 12, 12, ML_ACT_TANH,   0, 0, 0, 0};
+    sp.arch.layers[2]       = {ML_LAYER_DENSE, 12,  8, ML_ACT_LINEAR, 0, 0, 0, 0};
+    sp.loss                 = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 1.0, 0.0};
+    sp.opt                  = {ML_OPT_ADAM, 0.015, 0.0, 10.0};
+    sp.gate                 = {0.05, 0.12, 0.25, 2.0, 0.05};
+    return sp;
+}
+
 #ifdef KOKKOS_CORE_HPP
 inline bool ml_engine_freeze_samples(int op_id, int slot_id,
                                      const Kokkos::DefaultExecutionSpace *prod_exec,

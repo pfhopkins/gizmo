@@ -485,6 +485,52 @@ int main(int argc, char **argv)
         if(!s09_ok && local_rc == 0) {local_rc = 21;}
     }
 
+    /* 15. S0-14 Stage-1 multiphysics boundary-flux transfer contract check (spec-only, not launched) */
+    {
+        MlOperatorSpec s14 = ml_make_stage1_boundary_flux_spec();
+        const int id14 = ml_engine_register_operator(s14, true);
+        MlOperatorSpec s14_out{};
+        bool s14_ok = (id14 == 0) && ml_engine_get_operator_spec(id14, s14_out) &&
+                      (s14_out.arch.in_dim == 12) && (s14_out.arch.raw_out_dim == 8) &&
+                      (s14_out.arch.n_params == 416u) &&
+                      (s14_out.gate.min_samples_per_param == 2.0) &&
+                      (s14_out.gate.tol_med == 0.05) &&
+                      (s14_out.gate.tol_p95 == 0.12) &&
+                      (s14_out.gate.tol_max == 0.25) &&
+                      (s14_out.gate.ood_pad_frac == 0.05) &&
+                      (ml_engine_smem_bytes_for_arch(s14_out.arch, true) <= 18432u) &&
+                      (ml_engine_smem_bytes_for_arch(s14_out.arch, false) <= 18432u);
+        if(s14_ok) {
+            std::vector<double> w(s14_out.arch.n_params), g_ad(s14_out.arch.n_params, 0.0);
+            for(size_t i = 0; i < w.size(); i++) {w[i] = 0.08 * sin(0.37 * (double)(i + 1));}
+            double xin[12], bar_y[8], y0[8];
+            for(int d = 0; d < 12; d++) {xin[d] = 0.25 * cos(0.5 * (double)(d + 1));}
+            for(int d = 0; d < 8; d++)  {bar_y[d] = 0.3 * sin(0.7 * (double)(d + 1));}
+            double xh[3 * 16], zh[3 * 16], aa[16], ab[16];
+            ml_eval_param_grad(s14_out.arch, w.data(), nullptr, xin, false, bar_y, nullptr,
+                               y0, nullptr, g_ad.data(), xh, zh, aa, ab);
+            double max_fd_err = 0.0;
+            const double eps = 1.0e-6;
+            for(int p = 0; p < 32; p++) {
+                const int idx = (p * 13) % (int)w.size();
+                const double w0 = w[idx];
+                double yp[8], ym[8];
+                w[idx] = w0 + eps;
+                ml_eval_forward(s14_out.arch, w.data(), nullptr, xin, yp, aa, ab);
+                w[idx] = w0 - eps;
+                ml_eval_forward(s14_out.arch, w.data(), nullptr, xin, ym, aa, ab);
+                w[idx] = w0;
+                double fd = 0.0;
+                for(int d = 0; d < 8; d++) {fd += bar_y[d] * (yp[d] - ym[d]) / (2.0 * eps);}
+                max_fd_err = std::max(max_fd_err, fabs(fd - g_ad[idx]));
+            }
+            if(!(max_fd_err < 1.0e-9)) {s14_ok = false;}
+        }
+        ml_engine_reset_registry();
+        if(ThisTask == 0) {printf("S14_STAGE1_CONTRACT ok=%d\n", s14_ok ? 1 : 0);}
+        if(!s14_ok && local_rc == 0) {local_rc = 23;}
+    }
+
     int global_rc = 0;
     MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ml_engine_finalize();
@@ -555,6 +601,7 @@ def test_ml_engine_autodiff_and_async_training():
         assert "S07_GATES_GML2 ok=1" in r_run.stdout
         assert "S08_TEAM_KERNELS ok=1" in r_run.stdout
         assert "S09_BUILTINS ok=1" in r_run.stdout
+        assert "S14_STAGE1_CONTRACT ok=1" in r_run.stdout
         assert "TRAIN valid=1 gen=1" in r_run.stdout
         assert "WARM_START valid=1 gen=2" in r_run.stdout
         assert "PERSIST_CAND published=1" in r_run.stdout
