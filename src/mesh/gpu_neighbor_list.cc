@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <exception>
 #include <new>
 #include <vector>
 #include <algorithm>
@@ -603,7 +604,20 @@ struct NglBuildScratchLease {
         }
         d_scratch = nullptr; d_counts = nullptr; d_radii = nullptr; d_source_pos = nullptr;
     }
-    ~NglBuildScratchLease() {release();}
+    ~NglBuildScratchLease()
+    {
+        try {
+            // During unwinding a caller can have left work in flight even
+            // after the initial count completed. Fence before returning a lease.
+            if(d_scratch && std::uncaught_exceptions()) {
+                Kokkos::fence("ngl_scratch_unwind");
+                complete = true;
+            }
+            release();
+        } catch(const std::exception &e) {
+            gizmo_request_controlled_stop(7711, e.what(), __FILE__, __LINE__, __FUNCTION__);
+        }
+    }
 };
 
 static constexpr size_t NGL_CSR_RETAIN_CAP = 256ULL * 1024 * 1024;
@@ -3508,8 +3522,8 @@ static void ngl_trim_rows_to_exact(gpu_neighbor_list_t *gnl, std::vector<int> &n
 static constexpr size_t HII_DEVICE_SCRATCH_LIMIT = 32u * 1024u * 1024u;
 
 /* Finish a conservative HII CSR without touching its AoS rows from the host.
- * Reuse one bounded index buffer for stale-particle discovery and row trimming.
- * The legacy CSR stays intact until the replacement rows are ready. */
+ * Scan, drift and trim run in separate scratch phases. A failure once packing
+ * starts propagates to the HII driver, which requests a controlled stop. */
 static bool ngl_hii_finish_on_device(gpu_neighbor_list_t *gnl, const particle_data *p,
                                      int local_count, const double *pos, const double *radii,
                                      integertime ti, bool need_drift, bool need_trim)
@@ -3522,45 +3536,61 @@ static bool ngl_hii_finish_on_device(gpu_neighbor_list_t *gnl, const particle_da
     using Dev = GIZMO_KOKKOS_DEVICE_SPACE;
     using Host = Kokkos::HostSpace;
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    bool can_fallback = true;
     try {
-        Kokkos::View<int*, Dev> ids(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_csr_ids"), total);
         const int *neighbors = gnl->neighbors;
         const int64_t *offsets = gnl->offsets;
         if(need_drift) {
-            int behind = 0;
-            Kokkos::parallel_scan("hii_csr_find_stale", Kokkos::RangePolicy<>(0, (int)total),
-                KOKKOS_LAMBDA(int k, int &n, bool final) {
-                    const int j = neighbors[k];
-                    if(j >= 0 && j < local_count && p[j].Ti_current != ti) {
-                        if(final) {ids(n) = j;}
-                        ++n;
-                    }
-                }, behind);
-            if(behind > 0) {
-                std::vector<int> stale(behind);
-                Kokkos::deep_copy(Kokkos::View<int*, Host, Unmanaged>(stale.data(), behind),
-                                  Kokkos::View<const int*, Dev, Unmanaged>(ids.data(), behind));
+            std::vector<int> stale;
+            {
+                Kokkos::View<int*, Dev> ids(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_csr_stale"), total);
+                int behind = 0;
+                Kokkos::parallel_scan("hii_csr_find_stale", Kokkos::RangePolicy<>(0, (int)total),
+                    KOKKOS_LAMBDA(int k, int &n, bool final) {
+                        const int j = neighbors[k];
+                        if(j >= 0 && j < local_count && p[j].Ti_current != ti) {
+                            if(final) {ids(n) = j;}
+                            ++n;
+                        }
+                    }, behind);
+                if(behind > 0) {
+                    stale.resize(behind);
+                    Kokkos::deep_copy(Kokkos::View<int*, Host, Unmanaged>(stale.data(), behind),
+                                      Kokkos::View<const int*, Dev, Unmanaged>(ids.data(), behind));
+                }
+            }
+            if(!stale.empty()) {
                 std::sort(stale.begin(), stale.end());
                 stale.erase(std::unique(stale.begin(), stale.end()), stale.end());
-                const int rc = drift_particles_batch(stale.data(), (int)stale.size(), ti);
-                gizmo_mark_lazy_drift_dirty_indices(stale.data(), (int)stale.size());
+                // Batch drift can stage two device index arrays simultaneously.
+                constexpr size_t max_drift_batch = HII_DEVICE_SCRATCH_LIMIT / (2 * sizeof(int));
+                for(size_t start = 0; start < stale.size(); start += max_drift_batch) {
+                    const int count = (int)std::min(max_drift_batch, stale.size() - start);
+                    const int *batch = stale.data() + start;
+                    can_fallback = false;
+                    const int rc = drift_particles_batch(batch, count, ti);
+                    Kokkos::fence("hii_csr_drift");
+                    gizmo_mark_lazy_drift_dirty_indices(batch, count);
+                    if(rc != 0) {return true;} // The drift already requested a stop.
+                }
                 ghost_write_detector_resnapshot_after_lazy_drift();
-                if(rc != 0) {return false;}
             }
         }
         if(!need_trim) {return true;}
 
+        Kokkos::View<int*, Dev> ids(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_csr_trim_ids"), total);
         const int nrows = gnl->num_active;
         Kokkos::View<int64_t*, Dev> trimmed("hii_csr_trimmed", (size_t)nrows + 1);
         Kokkos::parallel_for("hii_csr_trim", Kokkos::RangePolicy<>(0, nrows), KOKKOS_LAMBDA(int a) {
             int64_t write = offsets[a];
             for(int64_t k = offsets[a]; k < offsets[a+1]; ++k) {
                 const int j = neighbors[k];
-                if(j >= 0 && j < local_count && p[j].Type == 0 &&
-                   gx_pair_accept_wrap_and_test(pos[3*a] - p[j].Pos[0], pos[3*a+1] - p[j].Pos[1],
-                                                pos[3*a+2] - p[j].Pos[2], radii[a], 0., NGB_SEARCH_ONEWAY)) {
-                    ids(write++) = j;
-                }
+                if(j < 0 || j >= local_count || p[j].Type != 0) {continue;}
+                Vec3<double> dr{pos[3*a] - p[j].Pos[0], pos[3*a+1] - p[j].Pos[1],
+                                pos[3*a+2] - p[j].Pos[2]};
+                nearest_xyz(dr, 1);
+                const double rmax2 = radii[a] * radii[a];
+                if(dr.norm_sq() <= rmax2 * (1.0 + 1.0e-12)) {ids(write++) = j;}
             }
             trimmed(a+1) = write - offsets[a];
         });
@@ -3569,6 +3599,7 @@ static bool ngl_hii_finish_on_device(gpu_neighbor_list_t *gnl, const particle_da
         for(int a = 0; a < nrows; ++a) {kept[a+1] += kept[a];}
         Kokkos::deep_copy(trimmed, Kokkos::View<const int64_t*, Host, Unmanaged>(kept.data(), kept.size()));
         int *packed = gnl->neighbors;
+        can_fallback = false;
         Kokkos::parallel_for("hii_csr_pack", Kokkos::RangePolicy<>(0, nrows), KOKKOS_LAMBDA(int a) {
             const int64_t start = trimmed(a);
             const int64_t count = trimmed(a+1) - start;
@@ -3578,7 +3609,8 @@ static bool ngl_hii_finish_on_device(gpu_neighbor_list_t *gnl, const particle_da
         std::memcpy(gnl->offsets, kept.data(), row_bytes);
         gnl->total_pairs = kept.back();
         return true;
-    } catch(const std::exception &) {
+    } catch(const std::bad_alloc &) {
+        if(!can_fallback) {throw;}
         return false;
     }
 }
@@ -3869,7 +3901,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
      * (the cached route) does nothing. */
     struct ngl_call_index_release {
         gpu_spatial_index_t *owned;
-        ~ngl_call_index_release() {gpu_spatial_index_free(owned);}
+        ~ngl_call_index_release()
+        {
+            try {
+                gpu_spatial_index_free(owned);
+            } catch(const std::exception &e) {
+                gizmo_request_controlled_stop(7711, e.what(), __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
     } local_idx_release = {&local_idx};
     gpu_spatial_index_t *idx = cached_idx ? cached_idx : &local_idx;
     const int maintained = (cached_idx != NULL);   /* a kept index is raised; one built for this call is not */
@@ -4486,7 +4525,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             if(src_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(src_pos); src_pos = NULL;}
             if(radii)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii);   radii   = NULL;}
         }
-        ~NglQueryStagingGuard() {release();}
+        ~NglQueryStagingGuard()
+        {
+            try {
+                release();
+            } catch(const std::exception &e) {
+                gizmo_request_controlled_stop(7711, e.what(), __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
     } query_staging_guard{d_radii, d_source_pos, host_ngl};
     const integertime time1 = t_now;
     const int need_drift = !pool_current;
@@ -4596,14 +4642,21 @@ void gpu_ngb_list_free(gpu_neighbor_list_t *gnl)
    For host-side per-source loops (radfb_local, merge_split, density.cc:868
    HYDRO_VOLUME_CORRECTIONS path, turb_powerspectra, twopoint) that index
    neighbors[] from CPU code. */
-void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest)
+void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest,
+                                    int64_t start, int64_t count)
 {
     if(!host_dest || !gnl || gnl->total_pairs <= 0 || !gnl->neighbors) {return;}
+    if(start < 0 || count <= 0 || start > gnl->total_pairs || count > gnl->total_pairs - start) {return;}
     Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-        h(host_dest, (size_t)gnl->total_pairs);
+        h(host_dest, (size_t)count);
     Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-        d(gnl->neighbors, (size_t)gnl->total_pairs);
+        d(gnl->neighbors + start, (size_t)count);
     Kokkos::deep_copy(h, d);
+}
+
+void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest)
+{
+    if(gnl) {gpu_ngb_copy_neighbors_to_host(gnl, host_dest, 0, gnl->total_pairs);}
 }
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
@@ -4628,6 +4681,7 @@ struct HiiDeviceCandidates {
     DriftKickTableView tables;
     double uion;
     bool from_tree;
+    double radius;
     int *flags; /* walk anomaly, nonfinite density */
     GpuHiiPreparedCand *output;
     int capacity;
@@ -4641,10 +4695,12 @@ struct HiiDeviceCandidates {
     }
 
     KOKKOS_INLINE_FUNCTION
-    void visit(int j, double x, double y, double z, double radius)
+    void visit(int j, double x, double y, double z, double /* walk_radius */)
     {
-        if(j < 0 || j >= local_count || p[j].Type != 0 || p[j].Mass <= 0) {return;}
-        if(p[j].Ti_current != ti) {
+        if(j < 0 || j >= local_count || p[j].Type != 0) {return;}
+        const bool current = p[j].Ti_current == ti;
+        if(!(p[j].Mass > 0)) {return;}
+        if(!current) {
             if(!from_tree) {
                 Kokkos::atomic_store(flags, GX_WALK_ANOMALY_MALFORMED_TREE);
                 return;
@@ -4664,24 +4720,9 @@ struct HiiDeviceCandidates {
             }
             return;
         }
-        Vec3<double> dr{x - p[j].Pos[0], y - p[j].Pos[1], z - p[j].Pos[2]};
-        nearest_xyz(dr, 1);
-        // Match the separately rounded host distance products.
-#if defined(__CUDA_ARCH__)
-        const double r2 = __dadd_rn(__dadd_rn(__dmul_rn(dr[0], dr[0]), __dmul_rn(dr[1], dr[1])),
-                                    __dmul_rn(dr[2], dr[2]));
-#elif defined(__clang__)
-        double r2;
-        {
-#pragma clang fp contract(off)
-            r2 = dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2];
-        }
-#else
-        const double r2 = dr.norm_sq();
-#endif
+        const double r2 = hii_distance_squared({x - p[j].Pos[0], y - p[j].Pos[1], z - p[j].Pos[2]});
         const double rmax2 = radius * radius;
-        if(from_tree && !(r2 < rmax2)) {return;} // Mode B's exact post-drift cut
-        if(r2 > rmax2) {return;}
+        if(!(r2 <= rmax2)) {return;}
         const double density = cell[j].Density;
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
         if(!Kokkos::isfinite(density)) {
@@ -4702,24 +4743,29 @@ static int hii_prepare_device_rows(const gpu_neighbor_list_t *gnl, const GxDevic
 {
     constexpr size_t max_bytes = HII_DEVICE_SCRATCH_LIMIT;
     if(gizmo_gpu_default_space_is_host() || num_src <= 0 || !p || !cell) {return 0;}
-    const size_t fixed_bytes = (size_t)num_src * sizeof(HiiDeviceQuery) +
-                               ((size_t)num_src + 1) * sizeof(int64_t) + 2 * sizeof(int);
-    if(fixed_bytes > max_bytes || !gizmo_device_has_room(fixed_bytes, 0.5)) {return 0;}
+    const size_t query_bytes = (size_t)num_src * sizeof(HiiDeviceQuery);
+    const size_t offset_bytes = ((size_t)num_src + 1) * sizeof(int64_t);
+    const size_t fixed_device_bytes = query_bytes + offset_bytes + 2 * sizeof(int);
+    const size_t fixed_pack_bytes = fixed_device_bytes + offset_bytes;
+    if(std::max(2 * query_bytes, fixed_pack_bytes) > max_bytes ||
+       !gizmo_device_has_room(fixed_device_bytes, 0.5)) {return 0;}
     const bool from_tree = !gnl;
     const int64_t *raw_offsets = gnl ? gnl->offsets : nullptr;
     const int *raw_neighbors = gnl ? gnl->neighbors : nullptr;
     const integertime ti = All.Ti_Current;
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     using Dev = GIZMO_KOKKOS_DEVICE_SPACE;
     using Host = Kokkos::HostSpace;
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     try {
-        std::vector<HiiDeviceQuery> queries(num_src);
-        for(int a = 0; a < num_src; ++a) {
-            queries[a] = {pos[3*a], pos[3*a+1], pos[3*a+2], radii[a]};
-        }
+        GIZMO_GPU_ENSURE_ALL_FRESH();
         Kokkos::View<HiiDeviceQuery*, Dev> d_queries(Kokkos::view_alloc(Kokkos::WithoutInitializing, "hii_queries"), num_src);
-        Kokkos::deep_copy(d_queries, Kokkos::View<const HiiDeviceQuery*, Host, Unmanaged>(queries.data(), num_src));
+        {
+            std::vector<HiiDeviceQuery> queries(num_src);
+            for(int a = 0; a < num_src; ++a) {
+                queries[a] = {pos[3*a], pos[3*a+1], pos[3*a+2], radii[a]};
+            }
+            Kokkos::deep_copy(d_queries, Kokkos::View<const HiiDeviceQuery*, Host, Unmanaged>(queries.data(), num_src));
+        }
         Kokkos::View<int64_t*, Dev> d_offsets("hii_row_offsets", (size_t)num_src + 1);
         Kokkos::View<int*, Dev> d_flags("hii_flags", 2);
         std::vector<int64_t> offsets((size_t)num_src + 1);
@@ -4729,9 +4775,10 @@ static int hii_prepare_device_rows(const gpu_neighbor_list_t *gnl, const GxDevic
             const auto walk_row = KOKKOS_LAMBDA(int a, GpuHiiPreparedCand *row, int capacity) {
                 const auto q = d_queries(a);
                 HiiDeviceCandidates emit{p, cell, local_count, ti, tree.drift_tables,
-                                         uion, from_tree, d_flags.data(), row, capacity};
+                                         uion, from_tree, q.radius, d_flags.data(), row, capacity};
                 if(from_tree) {
-                    gx_device_tree_walk_from_root(q.x, q.y, q.z, q.radius, tree, emit, d_flags.data(), 1u);
+                    const double coarse_radius = q.radius * (1.0 + 1.0e-12);
+                    gx_device_tree_walk_from_root(q.x, q.y, q.z, coarse_radius, tree, emit, d_flags.data(), 1u);
                 } else {
                     for(int64_t k = raw_offsets[a]; k < raw_offsets[a+1]; ++k) {
                         emit.visit(raw_neighbors[k], q.x, q.y, q.z, q.radius);
@@ -4744,12 +4791,13 @@ static int hii_prepare_device_rows(const gpu_neighbor_list_t *gnl, const GxDevic
             Kokkos::deep_copy(Kokkos::View<int64_t*, Host, Unmanaged>(offsets.data(), offsets.size()), d_offsets);
             int flags[2];
             Kokkos::deep_copy(Kokkos::View<int*, Host, Unmanaged>(flags, 2), d_flags);
-            if(flags[0]) {return 0;}
-            if(flags[1]) {out->any_nonfinite_density = 1; return 0;}
+            if(flags[0] || flags[1]) {return 0;}
             offsets[0] = 0;
             for(int a = 0; a < num_src; ++a) {offsets[a+1] += offsets[a];}
             const size_t total = offsets.back();
-            if(total > (max_bytes - fixed_bytes) / sizeof(GpuHiiPreparedCand)) {return 0;}
+            // Count both row copies at pack time. After they are released,
+            // the fixed device views plus the two drift index arrays are smaller.
+            if(total > (max_bytes - fixed_pack_bytes) / (2 * sizeof(GpuHiiPreparedCand))) {return 0;}
             const size_t bytes = total * sizeof(GpuHiiPreparedCand);
             if(bytes && !gizmo_device_has_room(bytes, 0.5)) {return 0;}
 
@@ -4776,6 +4824,7 @@ static int hii_prepare_device_rows(const gpu_neighbor_list_t *gnl, const GxDevic
                 std::sort(behind.begin(), behind.end());
                 behind.erase(std::unique(behind.begin(), behind.end()), behind.end());
                 const int rc = drift_particles_batch(behind.data(), (int)behind.size(), ti);
+                Kokkos::fence("hii_tree_drift");
                 gizmo_mark_lazy_drift_dirty_indices(behind.data(), (int)behind.size());
                 if(rc != 0) {return 0;}
                 continue;
@@ -4788,6 +4837,7 @@ static int hii_prepare_device_rows(const gpu_neighbor_list_t *gnl, const GxDevic
         }
     } catch(const std::exception &) {
         gpu_ngb_filter_hii_free(out);
+        throw;
     }
     return 0;
 }
@@ -4797,6 +4847,7 @@ int gpu_hii_walk_and_filter_candidates(int local_count, const double *src_pos_ho
                                       const double *src_radii_host, int num_src, double uion,
                                       gpu_hii_filtered_cands_t *out)
 {
+    if(!out) {return 0;}
     *out = {};
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
     (void)local_count; (void)src_pos_host; (void)src_radii_host; (void)num_src; (void)uion;
@@ -4820,6 +4871,7 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                                   const double *src_radii_host, int num_src, double uion,
                                   gpu_hii_filtered_cands_t *out)
 {
+    if(!out) {return 0;}
     *out = {};
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
     (void)gnl; (void)p; (void)cell; (void)local_count;

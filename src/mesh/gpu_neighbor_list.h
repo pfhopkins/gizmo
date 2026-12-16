@@ -308,8 +308,31 @@ uint64_t gizmo_sym_geometry_epoch();
    per-source CPU loops in radfb_local, merge_split). host_dest must hold at
    least gnl->total_pairs ints; no-op when total_pairs <= 0. */
 void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest);
+/* Copy just the requested CSR span into host_dest[0..count). */
+void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest,
+                                    int64_t start, int64_t count);
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+/* Use the same minimum image and sum of squares as nearest_xyz + norm_sq,
+ * with separate rounding on every backend for exact HII radius decisions. */
+static KOKKOS_INLINE_FUNCTION
+double hii_distance_squared(Vec3<double> dr)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    NEAREST_XYZ(dr[0], dr[1], dr[2], 1);
+#if defined(__CUDA_ARCH__)
+    return __dadd_rn(__dadd_rn(__dmul_rn(dr[0], dr[0]), __dmul_rn(dr[1], dr[1])),
+                     __dmul_rn(dr[2], dr[2]));
+#elif defined(__clang__)
+    return dr[0]*dr[0] + dr[1]*dr[1] + dr[2]*dr[2];
+#else
+    const volatile double xx = dr[0]*dr[0], yy = dr[1]*dr[1], zz = dr[2]*dr[2];
+    return (xx + yy) + zz;
+#endif
+}
+
 /* Shared host/device HII eligibility predicate (single source of truth for
  * radfb_local.cc and GPU candidate pre-filtering). */
 static KOKKOS_INLINE_FUNCTION
@@ -345,7 +368,6 @@ struct gpu_hii_filtered_cands_t {
     int64_t            *offsets; /* host [num_src + 1] */
     GpuHiiPreparedCand *cands;   /* host [total_cands], in provider order */
     int64_t total_cands;
-    int any_nonfinite_density;
 };
 
 /* Return 1 for a complete device result, 0 to use the legacy provider.
