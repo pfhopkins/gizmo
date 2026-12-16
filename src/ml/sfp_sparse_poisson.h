@@ -14,7 +14,7 @@
 bool ml_sfp_sparse_should_skip_step(int n_act_hint, bool l0_active = false);
 void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *processed_flag,
                           bool throttle_checked = false, bool l0_active = false);
-int  ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag);
+int  ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec = 0.0);
 void ml_sfp_sparse_post_finalize(void);
 void ml_sfp_sparse_release_device_pools(void);
 void ml_sfp_sparse_finalize(void);

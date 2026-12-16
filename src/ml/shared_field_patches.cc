@@ -2094,7 +2094,7 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
     if(s_saved > 0) {gpu_particles_arena_invalidate();}
     g_pending.t_fit = timediff(t0, my_second());
 #if defined(GRAVITY_SFP_SPARSE_POISSON)
-    n_fallback += ml_sfp_sparse_fit_and_fill(processed_flag);
+    n_fallback += ml_sfp_sparse_fit_and_fill(processed_flag, g_pending.t_fit);
 #endif
     return n_fallback;
 }

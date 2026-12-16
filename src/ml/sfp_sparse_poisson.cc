@@ -587,6 +587,8 @@ struct SppPending
     long long sh_bins[SPP_N_ERR_BINS] = {0};
     double    sh_max = 0.0;
     double    t_sel = 0.0, t_fit = 0.0;
+    double    t_sel_end = 0.0, t_walk_primary = 0.0;
+    long long n_walked_primary = 0;
 };
 
 static SppPending g_pend;
@@ -612,6 +614,8 @@ static double    g_yield_ema = 1.0;
 static long long g_yield_calls = 0;
 static double    g_s1_cost_ema_us = 0.0;
 static long long g_s1_cost_calls = 0;
+static double    g_native_walk_ema_us = 0.0;
+static long long g_native_walk_calls = 0;
 static long long g_low_yield_skip_calls = 0;
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
 static double    g_atfu_acc_ema = 1.0;
@@ -627,9 +631,13 @@ static double   *g_spp_drift_table_dev = nullptr;
 static bool spp_throttle_step(long long n_cand, int throttle_min_cand, bool l0_hot)
 {
 #if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
-    /* S0-12 ROI gate: on GPU AGS-gas builds, if measured S1 overhead per saved walk exceeds
-     * 500 ns (vs ~117 ns/walk native GPU treewalk), throttle cleanly to 1-in-32 probes. */
-    if(grav_patch_gas_uses_ags_near_split && g_s1_cost_calls >= 4 && g_s1_cost_ema_us > 0.50) {
+    /* Self-calibrating ROI gate on GPU AGS-gas builds:
+     * compare measured S1 overhead per saved walk against measured primary native walk cost
+     * per walked particle. Fast-exit after 1 clear >1.5x measurement (or >=2 above 0.60x);
+     * on 1-in-32 probe calls both EMAs refresh so throttle never locks on. */
+    if(grav_patch_gas_uses_ags_near_split && g_s1_cost_calls >= 1 && g_native_walk_calls >= 1 &&
+       ((g_s1_cost_ema_us > 1.50 * g_native_walk_ema_us) ||
+        (g_s1_cost_calls >= 2 && g_native_walk_calls >= 2 && g_s1_cost_ema_us > 0.60 * g_native_walk_ema_us))) {
         return true;
     }
 #endif
@@ -719,12 +727,12 @@ static void print_spp_summary(void)
 
     long long glob[N_TOT] = {0};
     MPI_Reduce(loc, glob, N_TOT, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    double tloc[3] = {g_time_sel, g_time_fit, g_stat_sh_max}, tmax[3] = {0.0, 0.0, 0.0};
-    MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    double tloc[5] = {g_time_sel, g_time_fit, g_stat_sh_max, g_s1_cost_ema_us, g_native_walk_ema_us}, tmax[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    MPI_Reduce(tloc, tmax, 5, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[1] > 0)) {
         printf("GRAVITY_SFP_SPARSE_%s summary: patches=%lld (acc=%lld [gas=%lld] rej=%lld | pre_rej: oct=%lld vox=%lld 3d=%lld | oct_path: dev=%lld host=%lld | "
                "gate_ovlp: nan=%lld fit=%lld med=%lld gen=%lld bias=%lld coh=%lld var=%lld untrim=%lld phi=%lld tid=%lld sink=%lld jerk=%lld) "
-               "walks(cand=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) halo(acc=%lld rej=%lld skip=%lld) rej(pre/sink/chol/oob/frc/phi/tid/jerk)=%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld crit_rank(%lld->%lld, %.2fx) maxrank_s(sel=%.2f fit=%.2f)\n",
+               "walks(cand=%lld anch=%lld saved=%lld [gas=%lld] fallb=%lld) halo(acc=%lld rej=%lld skip=%lld) rej(pre/sink/chol/oob/frc/phi/tid/jerk)=%lld/%lld/%lld/%lld/%lld/%lld/%lld/%lld crit_rank(%lld->%lld, %.2fx) maxrank_s(sel=%.2f fit=%.2f) roi_us(s1=%.3f nat=%.3f)\n",
                SPP_SHADOW_ONLY ? "SHADOW" : "POISSON",
                glob[1], glob[2], glob[24], glob[3], glob[6], glob[4], glob[5], glob[22], glob[23],
                glob[10], glob[11], glob[12], glob[13], glob[14], glob[15], glob[16], glob[17], glob[18], glob[20], glob[21], glob[26],
@@ -732,7 +740,7 @@ static void print_spp_summary(void)
                glob[27], glob[28], glob[29], glob[30], glob[31], glob[32], glob[33], glob[34], glob[35], glob[36], glob[37],
                g_stat_crit_cand, g_stat_crit_after,
                (double)g_stat_crit_cand / std::max(g_stat_crit_after, 1LL),
-               tmax[0], tmax[1]);
+               tmax[0], tmax[1], tmax[3], tmax[4]);
         if(glob[1] > 0) {
             printf("GRAVITY_SFP_SPARSE_%s levels(acc/rej):", SPP_SHADOW_ONLY ? "SHADOW" : "POISSON");
             for(int l = 0; l < SPP_N_LEVELS; l++) {
@@ -912,6 +920,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     g_pend.active = true;
     g_pend.min_cand_used = min_rank_cand;
     g_pend.raw_cand = raw_cand;
+    g_pend.n_walked_primary = 0;
     static constexpr double kPow2Quarter[4] = {
         1.0, 1.1892071150027210667, 1.4142135623730950488, 1.6817928305074290861
     };
@@ -1590,15 +1599,28 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         }
     }
 #endif
-    g_pend.t_sel = timediff(t0, my_second());
+    /* Count exact remaining unmasked active targets (excludes BOTH L0 and S1 masked particles). */
+    long long n_unmasked = 0;
+    const size_t n_act_tot = ActiveParticleList.size();
+    for(size_t ii = 0; ii < n_act_tot; ii++) {
+        if(processed_flag[ActiveParticleList[ii]] == 0) {n_unmasked++;}
+    }
+    g_pend.n_walked_primary = n_unmasked;
+    const double t_end_sel = my_second();
+    g_pend.t_sel = timediff(t0, t_end_sel);
+    g_pend.t_sel_end = t_end_sel;
 }
 
-int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag)
+int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
 {
     const int n_patches = (int)g_patches.size();
     const int n_halos   = (int)g_halo_patches.size();
     if(n_patches == 0 && n_halos == 0) {return 0;}
     const double t0 = my_second();
+    if(g_pend.t_sel_end > 0.0) {
+        const double raw_dt = timediff(g_pend.t_sel_end, t0);
+        g_pend.t_walk_primary = std::max(0.0, raw_dt - std::max(0.0, l0_fit_sec));
+    }
 
     int n_fallback = 0;
     long long s_tot = n_patches, s_acc = 0, s_rej = 0;
@@ -2827,6 +2849,14 @@ void ml_sfp_sparse_post_finalize(void)
                                           : (tot_us / std::max((double)g_pend.raw_cand, 1.0) * 10.0);
                 g_s1_cost_ema_us = (g_s1_cost_calls == 0) ? us_per_saved : (0.75 * g_s1_cost_ema_us + 0.25 * us_per_saved);
                 g_s1_cost_calls++;
+                const long long n_walked_primary = g_pend.n_walked_primary;
+                if(g_pend.t_walk_primary > 0.0 && n_walked_primary >= 256) {
+                    const double nat_us = (g_pend.t_walk_primary * 1.0e6) / (double)n_walked_primary;
+                    if(std::isfinite(nat_us) && nat_us > 0.0) {
+                        g_native_walk_ema_us = (g_native_walk_calls == 0) ? nat_us : (0.75 * g_native_walk_ema_us + 0.25 * nat_us);
+                        g_native_walk_calls++;
+                    }
+                }
             }
         }
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
@@ -2929,7 +2959,7 @@ void ml_sfp_sparse_finalize(void)
 
 bool ml_sfp_sparse_should_skip_step(int, bool) { return true; }
 void ml_sfp_sparse_select(const std::vector<int> &, unsigned char *, bool, bool) {}
-int  ml_sfp_sparse_fit_and_fill(unsigned char *) { return 0; }
+int  ml_sfp_sparse_fit_and_fill(unsigned char *, double) { return 0; }
 void ml_sfp_sparse_post_finalize(void) {}
 void ml_sfp_sparse_release_device_pools(void) {}
 void ml_sfp_sparse_finalize(void) {}

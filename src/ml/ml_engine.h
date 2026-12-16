@@ -771,32 +771,23 @@ static void ml_eval_conservative_phys(const MlArchSpec &arch,
     }
 }
 
-/* Exact reverse-mode parameter gradient for any finalized MlArchSpec, supporting both value seeds
- * (bar_y) and conservative input-gradient seeds (bar_gy when has_grad_seed is true).
- * Accumulates (+=) into grad_params[0..arch.n_params-1].
- * Caller provides workspace:
- *   x_hist[n_layers * stride_n]  and z_hist[n_layers * stride_n] where stride_n = (has_grad_seed ? 4 : 1) * max_width,
- *   adj_a[stride_n], adj_b[stride_n]. */
+/* Forward pass for parameter-gradient tape: saves layer inputs (x_hist) and pre-activations
+ * (z_hist), writes raw final layer output to out_buf, and copies y_out / gy_out if non-null. */
 KOKKOS_INLINE_FUNCTION
-static void ml_eval_param_grad(const MlArchSpec &arch,
-                               const double * __restrict__ params,
-                               const double * __restrict__ aux,
-                               const double * __restrict__ x_in,
-                               bool has_grad_seed,
-                               const double * __restrict__ bar_y_in,
-                               const double * __restrict__ bar_gy_in,
-                               double * __restrict__ y_out,
-                               double * __restrict__ gy_out,
-                               double * __restrict__ grad_params,
-                               double * __restrict__ x_hist,
-                               double * __restrict__ z_hist,
-                               double * __restrict__ adj_a,
-                               double * __restrict__ adj_b)
+static void ml_eval_forward_tape(const MlArchSpec &arch,
+                                 const double * __restrict__ params,
+                                 const double * __restrict__ aux,
+                                 const double * __restrict__ x_in,
+                                 bool has_grad_seed,
+                                 double * __restrict__ x_hist,
+                                 double * __restrict__ z_hist,
+                                 double * __restrict__ final_out_buf,
+                                 double * __restrict__ y_out,
+                                 double * __restrict__ gy_out)
 {
     const int k_per_n  = has_grad_seed ? 4 : 1;
     const int stride_n = k_per_n * arch.max_width;
 
-    /* Forward pass saving layer inputs (x_hist) and pre-activations (z_hist). */
     double *cur = x_hist;
     for(int i = 0; i < arch.in_dim; i++) {
         double *s = cur + k_per_n * i;
@@ -812,7 +803,7 @@ static void ml_eval_param_grad(const MlArchSpec &arch,
         const MlLayerDesc &L = arch.layers[l];
         const double *in_buf = x_hist + (size_t)l * (size_t)stride_n;
         double *z_buf        = z_hist + (size_t)l * (size_t)stride_n;
-        double *out_buf      = (l + 1 < arch.n_layers) ? (x_hist + (size_t)(l + 1) * (size_t)stride_n) : adj_a;
+        double *out_buf      = (l + 1 < arch.n_layers) ? (x_hist + (size_t)(l + 1) * (size_t)stride_n) : final_out_buf;
 
         if(L.kind == ML_LAYER_AFFINE_NORM) {
             const double *mean  = aux + L.aux_offset;
@@ -882,17 +873,35 @@ static void ml_eval_param_grad(const MlArchSpec &arch,
         }
     }
 
-    /* Copy forward outputs before reusing adj_a for backward adjoints. */
     if(y_out) {
-        for(int o = 0; o < arch.raw_out_dim; o++) {y_out[o] = adj_a[k_per_n * o];}
+        for(int o = 0; o < arch.raw_out_dim; o++) {y_out[o] = final_out_buf[k_per_n * o];}
     }
     if(has_grad_seed && gy_out) {
         for(int o = 0; o < arch.raw_out_dim; o++) {
-            gy_out[3 * o + 0] = adj_a[k_per_n * o + 1];
-            gy_out[3 * o + 1] = adj_a[k_per_n * o + 2];
-            gy_out[3 * o + 2] = adj_a[k_per_n * o + 3];
+            gy_out[3 * o + 0] = final_out_buf[k_per_n * o + 1];
+            gy_out[3 * o + 1] = final_out_buf[k_per_n * o + 2];
+            gy_out[3 * o + 2] = final_out_buf[k_per_n * o + 3];
         }
     }
+}
+
+/* Reverse-mode parameter-gradient pass consuming x_hist & z_hist populated by ml_eval_forward_tape.
+ * Accumulates (+=) into grad_params[0..arch.n_params-1]. */
+KOKKOS_INLINE_FUNCTION
+static void ml_eval_backward_tape(const MlArchSpec &arch,
+                                  const double * __restrict__ params,
+                                  const double * __restrict__ aux,
+                                  bool has_grad_seed,
+                                  const double * __restrict__ bar_y_in,
+                                  const double * __restrict__ bar_gy_in,
+                                  double * __restrict__ grad_params,
+                                  const double * __restrict__ x_hist,
+                                  const double * __restrict__ z_hist,
+                                  double * __restrict__ adj_a,
+                                  double * __restrict__ adj_b)
+{
+    const int k_per_n  = has_grad_seed ? 4 : 1;
+    const int stride_n = k_per_n * arch.max_width;
 
     /* Seed output adjoints into bar_cur = adj_a. */
     double *bar_cur = adj_a;
@@ -971,6 +980,35 @@ static void ml_eval_param_grad(const MlArchSpec &arch,
     }
 }
 
+/* Exact reverse-mode parameter gradient for any finalized MlArchSpec, supporting both value seeds
+ * (bar_y) and conservative input-gradient seeds (bar_gy when has_grad_seed is true).
+ * Accumulates (+=) into grad_params[0..arch.n_params-1].
+ * Caller provides workspace:
+ *   x_hist[n_layers * stride_n]  and z_hist[n_layers * stride_n] where stride_n = (has_grad_seed ? 4 : 1) * max_width,
+ *   adj_a[stride_n], adj_b[stride_n]. */
+KOKKOS_INLINE_FUNCTION
+static void ml_eval_param_grad(const MlArchSpec &arch,
+                               const double * __restrict__ params,
+                               const double * __restrict__ aux,
+                               const double * __restrict__ x_in,
+                               bool has_grad_seed,
+                               const double * __restrict__ bar_y_in,
+                               const double * __restrict__ bar_gy_in,
+                               double * __restrict__ y_out,
+                               double * __restrict__ gy_out,
+                               double * __restrict__ grad_params,
+                               double * __restrict__ x_hist,
+                               double * __restrict__ z_hist,
+                               double * __restrict__ adj_a,
+                               double * __restrict__ adj_b)
+{
+    ml_eval_forward_tape(arch, params, aux, x_in, has_grad_seed,
+                         x_hist, z_hist, adj_a, y_out, gy_out);
+    ml_eval_backward_tape(arch, params, aux, has_grad_seed,
+                          bar_y_in, bar_gy_in, grad_params,
+                          x_hist, z_hist, adj_a, adj_b);
+}
+
 /* Host operator registry API (validates MlArchSpec, target dimensions, and slot capacity). */
 int  ml_engine_register_operator(const MlOperatorSpec &spec, bool allow_export_capacity = false);
 bool ml_engine_get_operator_spec(int op_id, MlOperatorSpec &out);
@@ -994,7 +1032,10 @@ constexpr int ML_MAX_READER_INSTANCES   = 4;    /* Distinct foreground execution
 constexpr int ML_MAX_SAMPLES_PER_SLICE  = 4096; /* Hard cap per double-buffered sample slice */
 constexpr int ML_MAX_WIN_PROPOSAL_PARTS = 8192; /* Bounded side-effect-free proposal-pass window scratch */
 constexpr int ML_WIN_PROPOSAL_BYTES     = 64;   /* Bytes per particle in window proposal scratch */
-constexpr int ML_ENGINE_N_TEAMS         = 16;   /* Partial team-gradient rows for 1 active training slot */
+constexpr int ML_ENGINE_N_TEAMS         = 16;   /* Base partial team-gradient count */
+constexpr int ML_ENGINE_PGRAD_MULT      = 4;    /* Flat pgrad pool multiplier (64*ML_MAX_ONLINE_PARAMS = 0.75 MiB, fits within 43 MiB device budget) */
+constexpr int ML_ENGINE_TRAIN_TEAMS     = ML_ENGINE_N_TEAMS * ML_ENGINE_PGRAD_MULT; /* Up to 64 GPU teams (1 row/team in d_pgrad) */
+constexpr int ML_ENGINE_MAX_GRAD_LANES  = 8;    /* Max concurrent per-team sample lanes (SMEM w_sh+g_sh, zero atomics, <=31 KiB SMEM) */
 
 struct MlSampleSliceMeta
 {
