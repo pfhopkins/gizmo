@@ -5329,7 +5329,7 @@ void gizmo_gpu_sync_all(void) {
     static size_t s_last_reg_size = 0;
     static int s_has_synced = 0;
     if(s_has_synced && reg.size() == s_last_reg_size
-       && memcmp(&s_last_synced_all, host_all, sizeof(*host_all)) == 0) {
+       && gizmo_all_mirror_equal(s_last_synced_all, *host_all)) {
         return;
     }
     Kokkos::fence();

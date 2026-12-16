@@ -6,7 +6,14 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #undef KOKKOS_INLINE_FUNCTION
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 #include "kick_functions.h" /* do_the_kick_impl, do_kick_for_extra_physics_impl, set_predicted_quantities_for_extra_physics_impl */
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC pop_options
+#endif
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/gpu_neighbor_list.h" /* gpu_sidx_notify_owned_changed */
 #include <vector>
@@ -44,9 +51,9 @@ void do_first_halfstep_kick(void)
     }
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(NULL, NumPart, 0))
+    if(!gpu_kicks_run(true, 0))
 #else
-    if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0))
+    if(!gpu_kicks_run(false, 0))
 #endif
     {
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
@@ -144,9 +151,9 @@ void do_second_halfstep_kick(void)
     }
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(NULL, NumPart, 1))
+    if(!gpu_kicks_run(true, 1))
 #else
-    if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1))
+    if(!gpu_kicks_run(false, 1))
 #endif
     {
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME

@@ -62,7 +62,14 @@
 #include "../mesh/gpu_dirty_tracker.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "drift_particle_functions.h"
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 #include "kick_functions.h"
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC pop_options
+#endif
 #include "../galaxy_sf/sfr_eval_core.h"
 
 /* Device-visible copy of the drift and gravkick tables for this translation unit.
@@ -1146,7 +1153,8 @@ void step_timebins_host_edit()
 
 bool step_prepare_timestep_membership()
 {
-    const int count = int(ActiveParticleList.size());
+    StepActiveDeviceView active;
+    const int count = step_borrow_active_device(active) ? active.count : int(ActiveParticleList.size());
     if(!membership_current()) {
         if(!bin_host_import_pending || bin_links_dirty) {return false;}
         bin_host_import_pending = false;
@@ -1695,15 +1703,18 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
 #endif
 }
 
-int gpu_kicks_run(const int *active_list, int n_active, int mode)
+int gpu_kicks_run(bool all_particles, int mode)
 {
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     /* Gas-mesh and packet CBE kicks invoke host-side moment bridges. */
-    (void)active_list; (void)n_active; (void)mode;
+    (void)all_particles; (void)mode;
     return 0;
 #else
+    StepActiveDeviceView active;
+    const bool have_device_active = !all_particles && step_borrow_active_device(active);
+    if(!all_particles && !have_device_active) {step_materialize_active();}
+    const int n_active = all_particles ? NumPart : have_device_active ? active.count : int(ActiveParticleList.size());
     if(n_active == 0) {return 1;}
-    if(active_list != NULL && n_active < 256) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
     if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
@@ -1719,8 +1730,8 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
 
     const Kokkos::DefaultExecutionSpace exec;
     const int *kidx = NULL;
-    if(active_list != NULL) {
-        kidx = step_active_device_ids();
+    if(!all_particles) {
+        kidx = have_device_active ? active.ids : step_active_device_ids();
         if(!kidx) {return 0;}
     }
 

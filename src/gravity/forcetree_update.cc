@@ -593,11 +593,14 @@ static int kick_top_shadow_fill_or_lease(int ntop, unsigned int vgen, const char
 }
 
 }  /* temporarily close anonymous namespace for external treebuild hook */
+void gpu_force_kick_prepare_treebuild();
+
 void force_kick_top_shadow_on_treebuild(void)
 {
     /* Called immediately BEFORE treebuild's collective pre-publish stop poll and
      * g_force_treebuild_generation++ so any host OOM here drains before publishing
      * the new generation or topology validity. */
+    gpu_force_kick_prepare_treebuild();
     if(!kick_top_shadow_prepare_for_gen(force_treebuild_generation() + 1L)) {return;}
     /* Populate the top-tree topology shadow in parallel while Nodes[] are hot in host DRAM at
      * treebuild time so the first force_finish_kick_nodes() does not pay cold per-node fetches. */

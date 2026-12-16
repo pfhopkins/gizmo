@@ -1151,7 +1151,8 @@ gravity_walk_attempt:
     constexpr int int_slots = report_slots + 3;
     long long packet_fail[int_slots] = {0};
     long long packet_fail_sum[int_slots] = {0};
-    long long packet_fail_max[int_slots] = {0};
+    /* One sum/max record per counter keeps the timings report on one integer reduction. */
+    long long packet_stats[2 * int_slots], reduced_stats[2 * int_slots] = {};
     gpu_gravtree_packet_failures(packet_fail, GRAV_PACKET_FAIL_REASON_SLOTS);
     packet_fail[GRAV_PACKET_FAIL_REASON_SLOTS + 0] = gpu_node_dirty_unsafe_events();
     packet_fail[GRAV_PACKET_FAIL_REASON_SLOTS + 1] = gx_touched_set_refused_epochs();
@@ -1168,21 +1169,54 @@ gravity_walk_attempt:
     packet_fail[slot_exported] = 0;   /* no export round-trip remains to count */
     packet_fail[slot_nodesinlist] = N_nodesinlist;
     packet_fail[slot_numnodes] = Numnodestree;
-    MPI_Reduce(packet_fail, packet_fail_sum, int_slots, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(packet_fail, packet_fail_max, int_slots, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+    static MPI_Datatype packet_stat_type = MPI_DATATYPE_NULL;
+    static MPI_Op packet_stat_op = MPI_OP_NULL;
+    if(packet_stat_type == MPI_DATATYPE_NULL) {
+        MPI_Type_contiguous(2, MPI_LONG_LONG, &packet_stat_type);
+        MPI_Type_commit(&packet_stat_type);
+        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
+            const auto *src = static_cast<const long long *>(in);
+            auto *dst = static_cast<long long *>(inout);
+            for(int k = 0; k < 2 * *len; k += 2) {
+                dst[k] += src[k];
+                dst[k + 1] = std::max(dst[k + 1], src[k + 1]);
+            }
+        }, 1, &packet_stat_op);
+    }
+    for(int k = 0; k < int_slots; ++k) {packet_stats[2*k] = packet_stats[2*k + 1] = packet_fail[k];}
+    MPI_Reduce(packet_stats, reduced_stats, int_slots, packet_stat_type, packet_stat_op, 0, MPI_COMM_WORLD);
+    long long packet_fail_max[int_slots] = {};
+    for(int k = 0; k < int_slots; ++k) {
+        packet_fail_sum[k] = reduced_stats[2*k];
+        packet_fail_max[k] = reduced_stats[2*k + 1];
+    }
     const long long n_exported = packet_fail_sum[slot_exported], nodesinlist_tot = packet_fail_sum[slot_nodesinlist];
     const int maxnumnodes = (int) packet_fail_max[slot_numnodes];
-    /* The real-valued report, one sum and one maximum. The interaction total the walks recorded into GravWork
+    /* The real-valued report combines sums and maxima. The interaction total the walks recorded into GravWork
      * is summed beside Costtotal for the consistency check below. */
     double gravwork_new = 0;
 #ifndef SELFGRAVITY_OFF
     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {gravwork_new += (double) P[ActiveParticleList[ii]].GravWork - (double) grav_work_at_call_start[ii];}
 #endif
     const double timetree = timetree1 + timetree2, plb = (NumPart / ((double) All.TotNumPart)) * NTask;
-    double sum_local[6] = {timetree, timetree1, timetree2, Costtotal, gravwork_new, Ewaldcount}, sum_tot[6] = {0};
-    double max_local[4] = {timetree, timetree1, timetree2, plb}, max_tot[4] = {0};
-    MPI_Reduce(sum_local, sum_tot, 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(max_local, max_tot, 4, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    double report[10] = {timetree, timetree1, timetree2, Costtotal, gravwork_new, Ewaldcount,
+                         timetree, timetree1, timetree2, plb}, reduced_report[10] = {};
+    static MPI_Datatype report_type = MPI_DATATYPE_NULL;
+    static MPI_Op report_op = MPI_OP_NULL;
+    if(report_type == MPI_DATATYPE_NULL) {
+        MPI_Type_contiguous(10, MPI_DOUBLE, &report_type);
+        MPI_Type_commit(&report_type);
+        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
+            const auto *src = static_cast<const double *>(in);
+            auto *dst = static_cast<double *>(inout);
+            for(int k = 0; k < 10 * *len; k += 10) {
+                for(int j = 0; j < 6; ++j) {dst[k + j] += src[k + j];}
+                for(int j = 6; j < 10; ++j) {dst[k + j] = std::max(dst[k + j], src[k + j]);}
+            }
+        }, 1, &report_op);
+    }
+    MPI_Reduce(report, reduced_report, 1, report_type, report_op, 0, MPI_COMM_WORLD);
+    const double *sum_tot = reduced_report, *max_tot = reduced_report + 6;
     const double sumt = sum_tot[0], sumt1 = sum_tot[1], sumt2 = sum_tot[2], sum_costtotal = sum_tot[3], sum_costtotal_new = sum_tot[4], ewaldtot = sum_tot[5];
     const double maxt = max_tot[0], maxt1 = max_tot[1], maxt2 = max_tot[2], plb_max = max_tot[3];
     if(ThisTask == 0)
