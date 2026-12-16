@@ -73,6 +73,16 @@ class Rule(unittest.TestCase):
         # SNinfo prints %.4e, so 1.0000e+51 may arrive as 9.9999e50
         self.assertEqual(S.check_rule([row(e=9.9999e50)]), [])
 
+    def test_invalid_status(self):
+        for status in (99, 0.5, float('nan'), float('inf')):
+            with self.subTest(status=status):
+                self.assertTrue(S.check_rule([row(status=status)]))
+
+    def test_nonfinite_energy(self):
+        for energy in (float('nan'), float('inf'), -float('inf')):
+            with self.subTest(energy=energy):
+                self.assertTrue(S.check_rule([row(e=energy)]))
+
     def test_unknown_remnant_type_fails(self):
         bad = S.check_rule([row(remnant=9)])
         self.assertEqual(len(bad), 1)
@@ -80,6 +90,13 @@ class Rule(unittest.TestCase):
 
 
 class Ledger(unittest.TestCase):
+    def test_nonfinite_energy_on_either_side(self):
+        for energy in (float('nan'), float('inf'), -float('inf')):
+            for logged, booked in ((energy, 1e51), (1e51, energy)):
+                with self.subTest(logged=logged, booked=booked):
+                    bad, _, _ = S.check_ledger([row(e=logged)], self.recs(booked), 1.0)
+                    self.assertTrue(bad)
+
     ERG = 1.989e53
 
     def recs(self, b_fb_sn):

@@ -137,7 +137,13 @@ def check_rule(rows, tol=1.0e-4):
     """A: logged E_SN against the rule, and the status/energy agreement."""
     bad, n_nogas = [], 0
     for r in rows:
-        rt, status, e = int(r[C_REMNANT]), int(r[C_STATUS]), r[C_E]
+        rt, status, e = int(r[C_REMNANT]), r[C_STATUS], r[C_E]
+        if status not in (ST_DEPOSITED, ST_FAILED, ST_NOGAS):
+            bad.append('id %d: invalid SN status %r' % (int(r[C_ID]), status))
+            continue
+        if not math.isfinite(e):
+            bad.append('id %d: non-finite SN energy %r' % (int(r[C_ID]), e))
+            continue
         if status == ST_NOGAS:
             # status 2 = "no gas reached the star, the deposit was retried". Both codes log
             # E = 0 then, even for an exploding type (gku single_star_feedback.cc:560,697; sd
@@ -735,7 +741,7 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
                               if z_is_measured else
                               ('and no table metallicity an enriched star could reach '
                                '(Z >= the IC floor %.4g) gives %d' % (z_floor, rt))))
-        if int(r[C_STATUS]) == ST_NOGAS:
+        if r[C_STATUS] == ST_NOGAS:
             continue                      # see check_rule: a retry's lifetime column is 0 on sd
         if is_forced_row(r):
             # GALSF_RESOLVEDISM_INSTANT_SN zeroes the lifetime: neither the value nor the age
@@ -1251,11 +1257,14 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
 
 def check_ledger(rows, records, erg, tol=1.0e-4):
     """C: the deposited supernova energy against b_fb_sn."""
-    booked = sum(r[C_E] for r in rows if int(r[C_STATUS]) == ST_DEPOSITED)
+    booked = sum(r[C_E] for r in rows if r[C_STATUS] == ST_DEPOSITED)
     ledger = records[-1].get('b_fb_sn') if records else None
     if ledger is None:
         return ['energy_step_trace has no b_fb_sn key'], booked, None
     ledger_erg = ledger * erg
+    if not (math.isfinite(booked) and math.isfinite(ledger_erg)):
+        return (['non-finite energy: SNinfo %r erg, ledger %r erg' % (booked, ledger_erg)],
+                booked, ledger_erg)
     if booked == 0.0 and ledger_erg == 0.0:
         return [], booked, ledger_erg
     denom = max(abs(booked), abs(ledger_erg))
@@ -1445,7 +1454,7 @@ def main():
     bad = check_rule(rows)
     print('A  rule     %s      %d rows, %d deposited'
           % ('FAIL' if bad else 'ok  ', len(rows),
-             sum(1 for r in rows if int(r[C_STATUS]) == ST_DEPOSITED)))
+             sum(1 for r in rows if r[C_STATUS] == ST_DEPOSITED)))
     for line in bad:
         print('     %s' % line)
     failures += len(bad)
