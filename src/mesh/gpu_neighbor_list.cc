@@ -1051,16 +1051,11 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
     try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {return decline(GX_SENDER_SETUP);}
     GxDeviceTreeView tree{};
     const bool current = gpu_gravity_tree_nodes_current_at(All.Ti_Current);
-    if(gx_device_tree_view_build_impl(&tree, ghost_get_num_local(), "gx_device_sender_walk", !current) != 0) {
-        return decline(GX_SENDER_TREE_VIEW);
-    }
     if(!current) {
-        const bool can_widen = tree.drift_tables_ok && tree.node_ti && tree.node_vmax;
-        if(!can_widen || (!gpu_gravity_tree_oneway_safe_at(All.Ti_Current)
-                         && gpu_node_dirty_bring_gravity_current(All.Ti_Current) != 0)) {
-            return decline(GX_SENDER_TREE_TIME);
-        }
-        out->widened_tree = true;
+        return decline(GX_SENDER_TREE_TIME);
+    }
+    if(gx_device_tree_view_build_impl(&tree, ghost_get_num_local(), "gx_device_sender_walk", false) != 0) {
+        return decline(GX_SENDER_TREE_VIEW);
     }
     GxTopLeafMapView leafmap;
     if(gx_top_leaf_map_acquire(&tree, &leafmap) != GX_TOP_LEAF_MAP_OK) return decline(GX_SENDER_TREE_VIEW);
