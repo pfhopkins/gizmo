@@ -22,4 +22,9 @@ int gpu_pm_nonperiodic_convolve_rocfft(const GpuPmFftGeometry &geometry,
                                       void *density, const void *green, size_t real_bytes,
                                       int kernel_id, uint64_t generation, GpuPmFftTimes &times);
 
+/* Update canonical SoA divVmax using newly frozen growth rates from host particles. */
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+bool gpu_raise_tree_radius_growth_from_host(const int *ids, int count);
+#endif
+
 #endif

@@ -15,6 +15,7 @@
 #include "../core/timestep_control.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "force_node_drift_sync.h"
+#include "gpu_force_update.h"
 #include "gpu_gravity_tree.h"        /* SoA mirror: vmax coherence for widen-on-open */
 #include "gpu_topology_finalize.h"   /* gpu_tree_copy_to_host_bytes: the kick shadow from the canonical mirror */
 #include "gravtree_moment_kernel.h"   /* the shared node-motion arithmetic */
@@ -1038,7 +1039,8 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
 {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
-    gpu_gravity_tree_ensure_host_aos("gravity_note_radius_growth_rates");
+    if(gpu_gravity_tree_host_aos_stale() && gpu_raise_tree_radius_growth_from_host(idx, n)) {return;}
+    if(!gpu_gravity_tree_ensure_host_aos("gravity_note_radius_growth_rates")) {return;}
     pending_topnodes_ensure();
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {

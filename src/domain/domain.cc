@@ -5619,19 +5619,78 @@ static int domain_migration_align(int bytes)
   return (bytes + domain_migration_alignment - 1) & ~(domain_migration_alignment - 1);
 }
 
+static constexpr size_t domain_migration_row_bytes(bool gas)
+{
+  return sizeof(struct particle_data) + (gas ? sizeof(struct gas_cell_data) : 0) + sizeof(peanokey);
+}
+
 /* A stream has one record kind. Keep the particle and cell sections naturally aligned
  * and carry the host-canonical Peano keys as a byte section in the same message. */
 static DomainMigrationSlice domain_migration_slice(const DomainMigrationCursor &cursor, int peer, int stream,
                                                    int offset, int cap)
 {
   const bool gas = stream < NTask;
-  const size_t per_row = sizeof(struct particle_data) + (gas ? sizeof(struct gas_cell_data) : 0) + sizeof(peanokey);
   const int budget = std::max(0, cap - 2 * domain_migration_alignment);
-  const int count = std::min(cursor.left, (int) ((size_t) budget / per_row));
+  const int count = std::min(cursor.left, (int) ((size_t) budget / domain_migration_row_bytes(gas)));
   const int gas_offset = domain_migration_align(count * sizeof(struct particle_data));
   const int key_offset = gas_offset + (gas ? count * sizeof(struct gas_cell_data) : 0);
   return {peer, stream, cursor.first, count, offset, gas_offset, key_offset,
           domain_migration_align(key_offset + count * sizeof(peanokey))};
+}
+
+/* Both offers and acceptances use the same allocation: reserve one row per active
+ * peer, apportion by remaining wire bytes, then spend any leftover on whole rows.
+ * The limits are already capped per stream. Within each peer, spend on gas first. */
+template <typename Limit>
+static void domain_migration_fill_window(int *counts, int cap, Limit limit)
+{
+  auto slice = [&](int p, int kind, int count, int bound) {
+    return domain_migration_slice({0, count}, p, p + kind * NTask, 0, bound);
+  };
+  long long remaining_bytes = 0;
+  int budget = GIZMO_LET_WINDOW_BYTES;
+  for(int p = 0; p < NTask; ++p)
+    {
+      const int gas = limit(p, 0), other = limit(p, 1);
+      counts[2 * p] = gas > 0;
+      counts[2 * p + 1] = !gas && other > 0;
+      const int floor = slice(p, 0, counts[2 * p], cap).bytes + slice(p, 1, counts[2 * p + 1], cap).bytes;
+      budget -= floor;
+      remaining_bytes += slice(p, 0, gas, cap).bytes + slice(p, 1, other, cap).bytes - floor;
+    }
+  if(remaining_bytes <= budget)
+    {
+      for(int p = 0; p < NTask; ++p)
+        for(int kind = 0; kind < 2; ++kind) {counts[2 * p + kind] = limit(p, kind);}
+      return;
+    }
+
+  auto fill_peer = [&](int p, int allowance) {
+    for(int kind = 0; kind < 2; ++kind)
+      {
+        int &count = counts[2 * p + kind];
+        const int old = slice(p, kind, count, cap).bytes;
+        auto next = slice(p, kind, limit(p, kind), cap);
+        if(next.bytes - old > allowance) {next = slice(p, kind, next.count, old + allowance);}
+        if(next.count > count)
+          {
+            allowance -= next.bytes - old;
+            budget -= next.bytes - old;
+            count = next.count;
+          }
+      }
+  };
+  for(int p = 0; p < NTask && remaining_bytes; ++p)
+    {
+      int want = 0;
+      for(int kind = 0; kind < 2; ++kind)
+        {
+          want += slice(p, kind, limit(p, kind), cap).bytes - slice(p, kind, counts[2 * p + kind], cap).bytes;
+        }
+      fill_peer(p, (int) (budget * (long long) want / remaining_bytes));
+      remaining_bytes -= want;
+    }
+  for(int p = 0; p < NTask && budget >= (int) domain_migration_row_bytes(false); ++p) {fill_peer(p, budget);}
 }
 
 struct DomainMigrationMoves {
@@ -5660,9 +5719,20 @@ static void domain_migration_compaction(const unsigned long long *slots, int n, 
 /* Why a direct exchange declined (largest code wins the collective vote). */
 enum DomainDirectReason {DD_OK = 0, DD_FB_ORD, DD_FB_WIN, DD_FB_PARK, DD_FB_R0, DD_FAIL_PREV};
 
+/* Host-only collective buffers. Reserve these in the existing admission vote, including
+ * on idle ranks, so later preparation failures can still enter both Alltoalls with zeros. */
+static std::vector<int> g_domain_migration_counts;
+
 /* This rank cannot take the direct exchange of the current toGo/toGet. */
 static int domain_direct_local_ineligible(void)
 {
+  constexpr size_t max_row_bytes = domain_migration_row_bytes(true) + std::max(32, 2 * domain_migration_alignment);
+  if((size_t) NTask > GIZMO_LET_WINDOW_BYTES / max_row_bytes) {return 1;}
+  if(gizmo_mpi_gpu_direct_enabled() && NTask > 1)
+    {
+      try {g_domain_migration_counts.resize(6ULL * NTask);}
+      catch(...) {return 1;}
+    }
   long long nsend = 0, nsend_gas = 0, nrecv = 0, nrecv_gas = 0;
   for(int p = 0; p < NTask; ++p) {nsend += toGo[p]; nsend_gas += toGoGas[p]; nrecv += toGet[p]; nrecv_gas += toGetGas[p];}
   if(!nsend && !nrecv) {return 0;}
@@ -5686,7 +5756,7 @@ static void domain_direct_vote_local(int *v)
 }
 
 /* GPU-direct exchange through the fixed GizmoLetMpiWindows: one batched encode and one batched
- * decode kernel per round, one MPI_Allreduce per round in the common case. Returns false
+ * decode kernel per round, two count Alltoalls and one status Allreduce. Returns false
  * (collectively, with P/CellP/Key untouched) to decline to the host-pinned path; then
  * fallback_order holds the export order if this rank already built it on the device. */
 static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l, long nrecv_gas_l, DomainDirectVote vote,
@@ -5695,7 +5765,6 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
 {
   if(NTask <= 1 || !gizmo_mpi_gpu_direct_enabled()) {return false;}
   const double alloc_t0 = my_second();
-  const int nsteps = 1 << PTask;
   const bool local_traffic = nsend_l || nrecv_l;
   if(!vote.valid)
     {
@@ -5735,7 +5804,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   std::vector<int> packed;
   DomainMigrationMoves gas_moves, other_moves, park_part, park_cell;
   int reason = DD_OK;
-  bool cursors_ok = false, have_order = false;
+  bool have_order = false;
   try {
     outgoing.resize(2ULL * NTask);
     incoming.resize(2ULL * NTask);
@@ -5753,7 +5822,6 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
         gas_out += outgoing[p].left; other_out += outgoing[NTask + p].left;
         gas_in += incoming[p].left; other_in += incoming[NTask + p].left;
       }
-    cursors_ok = true;
     if(nsend)
       {
         order.resize(nsend);
@@ -5778,72 +5846,38 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   if(!reason && local_traffic)
     {
       /* An exception on one rank must not leave the others in a collective. */
-      try {if(!gizmo_gpu_let_mpi_windows(&windows)) {reason = DD_FB_WIN;}}
-      catch(...) {reason = DD_FB_WIN;}
-      if(!reason && !gpu_domain_exchange_begin(nsend, keys.data(), nrecv, nrecv_gas, new_gas, recv_other_start, 2 * NTask))
-        {reason = DD_FB_WIN;}
+      try {
+        if(!gizmo_gpu_let_mpi_windows(&windows) ||
+           !gpu_domain_exchange_begin(nsend, keys.data(), nrecv, nrecv_gas, new_gas, recv_other_start, 2 * NTask))
+          {reason = DD_FB_WIN;}
+      } catch(...) {reason = DD_FB_WIN;}
     }
   g_domain_phase_diag.exch_alloc += timediff(alloc_t0, my_second());
 
   int shift_dst, shift_src, shift_count;
   domain_shift_non_gas_range(new_gas + nrecv_gas, N_gas, new_other, shift_dst, shift_src, shift_count);
   auto inside = [](int slot, int first, int count) {return slot >= first && slot - first < count;};
-  /* Same XOR-prefix admission as LET. Each peer stream's chunk size is a
-   * function of its remaining record count, shared by both endpoints. */
-  auto visit = [&](int p, int &out, int &in, bool append) {
-    if(p >= NTask) {return true;}
-    const int old_out = out, old_in = in;
-    for(int stream = p; stream < 2 * NTask; stream += NTask)
-      {
-        const auto s = domain_migration_slice(outgoing[stream], p, stream, out, cap);
-        const auto r = domain_migration_slice(incoming[stream], p, stream, in, cap);
-        out += s.bytes; in += r.bytes;
-        if(append)
-          {
-            if(s.count) {sends.push_back(s);}
-            if(r.count) {recvs.push_back(r);}
-          }
-      }
-    if(out <= GIZMO_LET_WINDOW_BYTES && in <= GIZMO_LET_WINDOW_BYTES) {return true;}
-    /* Both kinds for one peer can exceed an empty window. Stop at that
-     * peer and use the gas chunk alone in both directions this round. */
-    out = old_out; in = old_in;
-    return false;
-  };
-  /* The round's messages for an agreed prefix [step, end); returns the end of the shifts it covers. */
-  auto build = [&](int step, int end, int &out) {
-    sends.clear(); recvs.clear();
-    int in = 0;
-    out = 0;
-    if(end == step)
-      {
-        const int p = ThisTask ^ step;
-        if(p < NTask)
-          {
-            const auto s = domain_migration_slice(outgoing[p], p, p, 0, cap);
-            const auto r = domain_migration_slice(incoming[p], p, p, 0, cap);
-            if(s.count) {sends.push_back(s);}
-            if(r.count) {recvs.push_back(r);}
-            out = s.bytes;
-          }
-        return end + 1;
-      }
-    for(int sh = step; sh < end; ++sh) {visit(ThisTask ^ sh, out, in, true);}
-    return end;
-  };
-  auto advance = [&](int sign) {
-    for(const auto &s : sends) {outgoing[s.stream].first += sign * s.count; outgoing[s.stream].left -= sign * s.count;}
-    for(const auto &r : recvs) {incoming[r.stream].first += sign * r.count; incoming[r.stream].left -= sign * r.count;}
-  };
-  /* The first shift with records left after this round, or the round's end. */
-  auto next_step = [&](int step, int end) {
-    for(int sh = step; sh < end; ++sh)
-      {
-        const int p = ThisTask ^ sh;
-        if(p < NTask && (outgoing[p].left || outgoing[NTask + p].left || incoming[p].left || incoming[NTask + p].left))
-          {return sh;}
-      }
-    return end;
+  const int counts_len = 2 * NTask;
+  int *send_counts = g_domain_migration_counts.data();
+  int *recv_offer = send_counts + counts_len;
+  int *recv_accept = recv_offer + counts_len;
+  auto build_slices = [&](const int *counts, const std::vector<DomainMigrationCursor> &cursors,
+                          std::vector<DomainMigrationSlice> &slices, int &left) {
+    int offset = 0;
+    slices.clear();
+    for(int p = 0; p < NTask; ++p)
+      for(int kind = 0; kind < 2; ++kind)
+        {
+          const int count = counts[2 * p + kind];
+          if(!count) {continue;}
+          const int stream = p + kind * NTask;
+          const auto &cursor = cursors[stream];
+          const auto s = domain_migration_slice({cursor.first, count}, p, stream, offset, cap);
+          slices.push_back(s);
+          offset += s.bytes;
+          left -= count;
+        }
+    return offset;
   };
   /* The first round is packed before any slots move. Preserve later exports only if compaction,
    * the shift, or an import can overwrite their source. Park them in spare rows beyond both
@@ -5894,67 +5928,63 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   double non_mpi_time = 0;
   bool remapped = false;
   int failed = 0;   /* a failure after round 0 began to move records: stop the run */
-  /* Plan, park (round 0) and encode one round; the cursors then describe the state after it. */
-  auto prepare = [&](int step, int end, int &end_eff, int &out, int &next) {
-    end_eff = build(step, end, out);
-    int why = DD_OK;
-    if(rounds == 0)
-      {
-        const double plan_t0 = my_second();
-        why = plan_parking();
-        const double plan_s = timediff(plan_t0, my_second());
-        non_mpi_time += plan_s;
-        g_domain_phase_diag.exch_alloc += plan_s;
-      }
-    const double pack_t0 = my_second();
-    if(!why && (!sends.empty() || !recvs.empty()) &&
-       !gpu_domain_exchange_encode(sends.data(), (int) sends.size(), recvs.data(), (int) recvs.size(),
-                                   windows.send[rounds & 1], remapped))
-      {
-        why = gizmo_controlled_stop_local_reason() ? (int) DD_FAIL_PREV : (int) DD_FB_R0;
-      }
-    const double pack_s = timediff(pack_t0, my_second());
-    non_mpi_time += pack_s;
-    g_domain_phase_diag.exch_pack += pack_s;
-    advance(+1);
-    next = next_step(step, end_eff);
-    return why;
-  };
+  int send_left = nsend, recv_left = nrecv, any_more = 1;
   OTH_SPLIT_SCOPE(OTH_DOMAIN);
-  for(int step = 1; step < nsteps;)
+  while(any_more)
     {
-      /* Each rank packs its own admissible prefix from the agreed step; one vote agrees on the
-       * prefix, any decline, and the next step. Only a disagreeing prefix costs a re-pack and a vote. */
-      int end = nsteps, end_eff = nsteps, out = 0, next = nsteps;
-      if(cursors_ok)
+      if(failed) {reason = DD_FAIL_PREV;}
+      if(reason) {std::fill_n(send_counts, counts_len, 0);}
+      else
         {
-          int in = 0;
-          for(end = step; end < nsteps && visit(ThisTask ^ end, out, in, false); ++end) {}
+          domain_migration_fill_window(send_counts, cap, [&](int p, int kind) {
+            const int stream = p + kind * NTask;
+            return domain_migration_slice(outgoing[stream], p, stream, 0, cap).count;
+          });
         }
-      const int end_local = end;
-      if(!reason && !failed) {reason = prepare(step, end, end_eff, out, next);}
-      else if(failed) {reason = DD_FAIL_PREV;}
-      int v[4] = {end, -end, -reason, next};
-      MPI_Allreduce(MPI_IN_PLACE, v, 4, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-      if(!v[2] && v[0] != -v[1])
+      MPI_Alltoall(send_counts, 2, MPI_INT, recv_offer, 2, MPI_INT, MPI_COMM_WORLD);
+      if(reason) {std::fill_n(recv_accept, counts_len, 0);}
+      else
         {
-          end = v[0];
-          if(end != end_local)
+          domain_migration_fill_window(recv_accept, cap, [&](int p, int kind) {return recv_offer[2 * p + kind];});
+        }
+      MPI_Alltoall(recv_accept, 2, MPI_INT, send_counts, 2, MPI_INT, MPI_COMM_WORLD);
+
+      int out = 0;
+      if(!reason)
+        {
+          /* Leave cursors at their original positions for the round-0 parking plan. */
+          out = build_slices(send_counts, outgoing, sends, send_left);
+          build_slices(recv_accept, incoming, recvs, recv_left);
+          if(rounds == 0)
             {
-              advance(-1);
-              reason = prepare(step, end, end_eff, out, next);
+              const double plan_t0 = my_second();
+              reason = plan_parking();
+              const double plan_s = timediff(plan_t0, my_second());
+              non_mpi_time += plan_s;
+              g_domain_phase_diag.exch_alloc += plan_s;
             }
-          int w[2] = {-reason, next};
-          MPI_Allreduce(MPI_IN_PLACE, w, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-          v[2] = w[0]; v[3] = w[1];
+          const double pack_t0 = my_second();
+          if(!reason && (!sends.empty() || !recvs.empty()))
+            {
+              bool encoded = false;
+              try {encoded = gpu_domain_exchange_encode(sends.data(), (int) sends.size(), recvs.data(), (int) recvs.size(),
+                                                         windows.send[rounds & 1], remapped);}
+              catch(...) {}
+              if(!encoded) {reason = (rounds || gizmo_controlled_stop_local_reason()) ? DD_FAIL_PREV : DD_FB_R0;}
+            }
+          const double pack_s = timediff(pack_t0, my_second());
+          non_mpi_time += pack_s;
+          g_domain_phase_diag.exch_pack += pack_s;
         }
-      if(v[2])
+      int v[2] = {-reason, -(send_left || recv_left)};
+      MPI_Allreduce(MPI_IN_PLACE, v, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+      if(v[0])
         {
-          if(rounds == 0 && -v[2] != DD_FAIL_PREV)
+          if(rounds == 0 && -v[0] != DD_FAIL_PREV)
             {
               /* Nothing has moved or been posted: decline collectively to the host-pinned path. */
               OTH_SPLIT_FINISH();
-              switch(-v[2])
+              switch(-v[0])
                 {
                   case DD_FB_ORD: ++g_domain_phase_diag.fb_ord; break;
                   case DD_FB_WIN: ++g_domain_phase_diag.fb_win; break;
@@ -6014,7 +6044,9 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       non_mpi_time += unpack_s;
       g_domain_phase_diag.exch_post += unpack_s;
 
-      step = v[3];   /* agreed in the vote; a local failure here is voted on at the next round */
+      for(const auto &s : sends) {outgoing[s.stream].first += s.count; outgoing[s.stream].left -= s.count;}
+      for(const auto &r : recvs) {incoming[r.stream].first += r.count; incoming[r.stream].left -= r.count;}
+      any_more = -v[1];   /* a local failure here is voted on if another round is needed */
       ++rounds;
       bytes += out;
     }

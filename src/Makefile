@@ -1629,7 +1629,7 @@ declarations/allvars_gpu.o: declarations/allvars_gpu.cu declarations/global_data
 $(OBJS): %.o: %.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(CXX) $(CFLAGS) -c $< -o $@
 
-gravity/pm_nonperiodic.o: gravity/gpu_force_update.h
+gravity/forcetree_update.o gravity/pm_nonperiodic.o: gravity/gpu_force_update.h
 mesh/source_reach_map.o: mesh/source_reach_map.h
 mesh/mode_b_local_walker.o: gravity/gpu_gravity_tree.h mesh/source_reach_map.h
 mesh/ghost_exchange.o: mesh/ghost_exchange.cc mesh/source_reach_map.h $(INCL) $(CONFIG) compile_time_info.cc

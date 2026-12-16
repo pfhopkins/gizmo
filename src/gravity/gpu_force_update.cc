@@ -1789,9 +1789,9 @@ extern "C" void gpu_force_update_hmax_release(void)
 
 namespace {
 
-struct HostMotionBound {
+struct HostTreeBound {
     int id;
-    MyFloat speed;
+    MyFloat value;
 };
 
 int *motion_bound_scratch = nullptr;
@@ -1819,8 +1819,8 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     const int top_cap = IMAX(NTopnodes, 1);
     const int changed_cap = (int)std::min<long long>(Numnodestree, 64LL * count);
     const size_t scratch_bytes = (size_t(changed_cap) + top_cap + 4) * sizeof(int);
-    const size_t host_off = (scratch_bytes + alignof(HostMotionBound) - 1) & ~(size_t(alignof(HostMotionBound)) - 1);
-    const size_t want = host_input ? (host_off + size_t(count) * sizeof(HostMotionBound)) / sizeof(int)
+    const size_t host_off = (scratch_bytes + alignof(HostTreeBound) - 1) & ~(size_t(alignof(HostTreeBound)) - 1);
+    const size_t want = host_input ? (host_off + size_t(count) * sizeof(HostTreeBound)) / sizeof(int)
                                    : scratch_bytes / sizeof(int);
     if(want > motion_bound_capacity) {
         if(!gizmo_device_has_room(want * sizeof(int), 0.5)) {return false;}
@@ -1834,12 +1834,22 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     status[0] = status[1] = status[2] = status[3] = 0;
     int *top = status + 4, *changed = top + top_cap;
     const int stamp = ++GlobFlag, nslots = IMIN(NumPart, All.TreeParticleSlots);
-    auto *host_bounds = host_input ? reinterpret_cast<HostMotionBound *>(
+    auto *host_bounds = host_input ? reinterpret_cast<HostTreeBound *>(
         reinterpret_cast<unsigned char *>(status) + host_off) : nullptr;
     if(host_input) {
         for(int k = 0; k < count; ++k) {
             const int i = ids[k];
-            host_bounds[k] = {i, (i >= 0 && i < nslots) ? (MyFloat)particle_motion_speed_bound(i, P, CellP) : MyFloat(0)};
+            host_bounds[k] = {-1, 0};
+            if(i < 0 || i >= nslots) {continue;}
+            if(raise_velocity) {
+                host_bounds[k] = {i, (MyFloat)particle_motion_speed_bound(i, P, CellP)};
+            }
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+            else {
+                if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
+                host_bounds[k] = {i, particle_radius_growth_rate(i, P)};
+            }
+#endif
         }
     }
     auto *p = P;
@@ -1851,13 +1861,13 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     Kokkos::parallel_for("step_raise_tree_motion", count, KOKKOS_LAMBDA(int k) {
         const int i = host_input ? host_bounds[k].id : ids[k];
         if(i < 0 || i >= nslots) {return;}
-        const MyFloat speed = host_input ? host_bounds[k].speed :
-            (raise_velocity ? (MyFloat)particle_motion_speed_bound(i, p, cell) : 0.);
+        const MyFloat speed = raise_velocity ?
+            (host_input ? host_bounds[k].value : (MyFloat)particle_motion_speed_bound(i, p, cell)) : 0.;
         MyFloat growth = 0.;
         bool raise_growth = false;
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-        if(!host_input && p[i].Mass > 0 && particle_radius_drifts_with_divergence_P(i, p)) {
-            growth = particle_radius_growth_rate(i, p);
+        if(host_input ? !raise_velocity : (p[i].Mass > 0 && particle_radius_drifts_with_divergence_P(i, p))) {
+            growth = host_input ? host_bounds[k].value : particle_radius_growth_rate(i, p);
             raise_growth = isfinite(growth);
             if(!raise_growth) {Kokkos::atomic_store(status + 3, 1);}
         }
@@ -1905,6 +1915,13 @@ bool gpu_raise_tree_motion_bounds_from_host(const int *ids, int count)
 {
     return step_raise_tree_bounds(ids, count, true, true);
 }
+
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+bool gpu_raise_tree_radius_growth_from_host(const int *ids, int count)
+{
+    return step_raise_tree_bounds(ids, count, false, true);
+}
+#endif
 
 extern "C" int gpu_force_update_hmax_local(void)
 {
