@@ -80,7 +80,12 @@ struct rotation_matrix
 /* --------------------------------------------------------------------------------- */
 GIZMO_GPU_FUNCTION static inline double actual_slopelimiter(double dQ_1, double dQ_2);
 GIZMO_GPU_FUNCTION static inline double get_dQ_from_slopelimiter(double dQ_1, MyFloat grad[3], struct kernel_hydra kernel, double rinv);
-static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit, double press_tot_limiter);
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(GENERAL_RELATIVITY)
+#define GIZMO_RIEMANN_HIP_INLINE __attribute__((always_inline))
+#else
+#define GIZMO_RIEMANN_HIP_INLINE
+#endif
+static GIZMO_GPU_FUNCTION GIZMO_RIEMANN_HIP_INLINE void Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit, double press_tot_limiter);
 static GIZMO_GPU_FUNCTION double guess_for_pressure(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
                           double v_line_L, double v_line_R, double cs_L, double cs_R);
 static GIZMO_GPU_FUNCTION void sample_reimann_standard(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
@@ -109,7 +114,7 @@ static GIZMO_GPU_FUNCTION int iterative_Riemann_solver(struct Input_vec_Riemann 
                               double v_line_L, double v_line_R, double cs_L, double cs_R);
 #include "reconstruct_face_states.h"
 #ifdef MAGNETIC
-static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter);
+static GIZMO_GPU_FUNCTION GIZMO_RIEMANN_HIP_INLINE void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter);
 static GIZMO_GPU_FUNCTION void rotate_states_to_face(struct Input_vec_Riemann *Riemann_vec, Vec3<double> n_unit, struct rotation_matrix *rot_matrix);
 static GIZMO_GPU_FUNCTION void rotate_fluxes_back_to_lab(struct Riemann_outputs *Riemann_out, struct rotation_matrix rot_matrix);
 #endif

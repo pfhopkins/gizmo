@@ -41,17 +41,6 @@
  * (hydro/density_gpu.cc:48-50) — SPH builds use a different solver path
  * defined inline in hydro_core_sph_functions.h. */
 #ifndef HYDRO_SPH
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(GENERAL_RELATIVITY)
-struct Input_vec_Riemann;
-struct Riemann_outputs;
-/* Keep the solver state visible to scalar replacement in the HIP pair kernel. */
-static GIZMO_GPU_FUNCTION __attribute__((always_inline)) void Riemann_solver(
-    Input_vec_Riemann, Riemann_outputs *, Vec3<double>, double);
-#ifdef MAGNETIC
-static GIZMO_GPU_FUNCTION __attribute__((always_inline)) void HLLD_Riemann_solver(
-    Input_vec_Riemann, Riemann_outputs *, double);
-#endif
-#endif
 #include "reimann.h"
 #endif
 
@@ -597,9 +586,9 @@ struct HydroForceSpec
                                               struct particle_data *P_canon,
                                               struct gas_cell_data *CellP_canon);
 
-    /* Peer-rank accum merge (Mode B remote). Body in hydro_force_loop.cc:
-     * additive for most fields, MAX for MaxSignalVel + MaxShockMachNumber +
-     * MaxKineticEnergyNgb. */
+    /* Typed accumulator traversal shared by peer-rank merge (Mode B remote) and
+     * HIP edge-packed lane shuffles: additive for most fields, MAX for
+     * MaxSignalVel + MaxShockMachNumber + MaxKineticEnergyNgb. */
     template <typename Add, typename Max>
     KOKKOS_INLINE_FUNCTION
     static void combine_accum(AccumData& dst, const AccumData& src, Add add, Max max)
