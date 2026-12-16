@@ -1096,8 +1096,9 @@ void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix
                                     struct GpuResizeTiming *timing)
 {
 #ifdef KOKKOS_ENABLE_HIP
-    if(!src || prefix < (4ULL << 20) || prefix > bytes || gizmo_gpu_memory_is_host_coherent() ||
-       !gizmo_particle_storage_device_reads_in_place() || !gizmo_gpu_let_hbm_fits(bytes)) {return nullptr;}
+    if(!src || prefix < (4ULL << 20) || prefix > bytes || bytes > SIZE_MAX - prefix ||
+       gizmo_gpu_memory_is_host_coherent() || !gizmo_particle_storage_device_reads_in_place() ||
+       !gizmo_gpu_let_hbm_fits(bytes + prefix)) {return nullptr;}
 
     int device = 0;
     if(hipGetDevice(&device) != hipSuccess) {(void) hipGetLastError(); return nullptr;}

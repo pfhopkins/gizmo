@@ -2744,7 +2744,7 @@ extern "C" void gizmo_gpu_free_device_unfenced(void *ptr) {gizmo_gpu_free_device
 
 static std::mutex g_mpi_direct_mutex;
 static std::vector<void *> g_mpi_direct_retired;
-static GizmoLetMpiWindows g_let_mpi_windows = {};
+static GizmoDomainMpiWindows g_let_mpi_windows = {};
 
 extern "C" int gizmo_gpu_let_hbm_fits(size_t bytes)
 {
@@ -2757,14 +2757,13 @@ extern "C" int gizmo_gpu_let_hbm_fits(size_t bytes)
     return used <= budget && bytes <= (budget - used) / ranks && bytes <= free_bytes / ranks;
 }
 
-extern "C" int gizmo_gpu_let_mpi_windows(GizmoLetMpiWindows *windows)
+static int gizmo_gpu_ensure_mpi_windows_pool(void)
 {
-    *windows = {};
     if(!gizmo_mpi_gpu_direct_enabled() || gizmo_gpu_default_space_is_host()) {return 0;}
-    if(!g_let_mpi_windows.recv[GIZMO_LET_WINDOW_SLABS - 1]) {
-        if(!gizmo_gpu_let_hbm_fits(2ULL * GIZMO_LET_WINDOW_SLABS * GIZMO_LET_WINDOW_BYTES)) {return 0;}
-        GizmoLetMpiWindows fresh = {};
-        for(int i = 0; i < GIZMO_LET_WINDOW_SLABS; ++i) {
+    if(!g_let_mpi_windows.recv[GIZMO_DOMAIN_WINDOW_SLABS - 1]) {
+        if(!gizmo_gpu_let_hbm_fits(2ULL * GIZMO_DOMAIN_WINDOW_SLABS * GIZMO_LET_WINDOW_BYTES)) {return 0;}
+        GizmoDomainMpiWindows fresh = {};
+        for(int i = 0; i < GIZMO_DOMAIN_WINDOW_SLABS; ++i) {
             fresh.send[i] = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(GIZMO_LET_WINDOW_BYTES, "let_mpi_send"));
             fresh.recv[i] = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(GIZMO_LET_WINDOW_BYTES, "let_mpi_recv"));
             if(!fresh.send[i] || !fresh.recv[i]) {
@@ -2775,6 +2774,24 @@ extern "C" int gizmo_gpu_let_mpi_windows(GizmoLetMpiWindows *windows)
         }
         g_let_mpi_windows = fresh;
     }
+    return 1;
+}
+
+extern "C" int gizmo_gpu_let_mpi_windows(GizmoLetMpiWindows *windows)
+{
+    *windows = {};
+    if(!gizmo_gpu_ensure_mpi_windows_pool()) {return 0;}
+    for(int i = 0; i < 2; ++i) {
+        windows->send[i] = g_let_mpi_windows.send[i];
+        windows->recv[i] = g_let_mpi_windows.recv[i];
+    }
+    return 1;
+}
+
+extern "C" int gizmo_gpu_domain_mpi_windows(GizmoDomainMpiWindows *windows)
+{
+    *windows = {};
+    if(!gizmo_gpu_ensure_mpi_windows_pool()) {return 0;}
     *windows = g_let_mpi_windows;
     return 1;
 }

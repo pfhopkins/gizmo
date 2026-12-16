@@ -2004,6 +2004,18 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");
         DomainExchangePrefetchInfo pass_info = {0, 0, 0, 0, 0, 0};
         domain_exchange_with_prefetch(&pass_info);
+        /* Prefetch host-written ranges per pass immediately so a subsequent zero-traffic pass
+         * cannot overwrite the range bounds before post-exchange prefetch runs. */
+        if(!light_host_touched_particles && pass_info.gpu_survived && !pass_info.device_written &&
+           (pass_info.gas_count > 0 || pass_info.other_count > 0))
+        {
+            const double p_t0 = my_second();
+            gpu_particles_arena_prefetch_ranges_both(pass_info.gas_start, pass_info.gas_count,
+                                                     pass_info.gas_start, pass_info.gas_count,
+                                                     pass_info.other_start, pass_info.other_count);
+            g_domain_phase_diag.post_pref += timediff(p_t0, my_second());
+            pass_info.device_written = 1;
+        }
         exchange_gpu_survived = exchange_gpu_survived && pass_info.gpu_survived;
         exchange_device_written = exchange_device_written && pass_info.device_written;
         exch_info = pass_info;
@@ -5856,7 +5868,7 @@ struct DomainMigrationBatch {
  * and the next receive is posted as soon as the current grant is consumed.
  * Request slots: one credit inbox per sender peer, then per send slab two payload
  * messages per peer, then per receive slab two payloads and one credit per peer. */
-static constexpr int domain_migration_slabs = GIZMO_LET_WINDOW_SLABS;
+static constexpr int domain_migration_slabs = GIZMO_DOMAIN_WINDOW_SLABS;
 static constexpr int domain_migration_request_slots(int out_peers, int in_peers)
 {
   return (1 + 2 * domain_migration_slabs) * out_peers + 3 * domain_migration_slabs * in_peers;
@@ -5958,7 +5970,7 @@ public:
   }
 
   void run(std::vector<DomainMigrationPeer> &outgoing, std::vector<DomainMigrationPeer> &incoming,
-           int send_left, int recv_left, int cap, const GizmoLetMpiWindows &windows, bool remapped,
+           int send_left, int recv_left, int cap, const GizmoDomainMpiWindows &windows, bool remapped,
            bool &failed, unsigned long long &rounds, unsigned long long &bytes, double &non_mpi_time)
   {
     for(int p = 0; p < out_peers; ++p) {post_credit_receive(outgoing[p], p);}
@@ -6205,7 +6217,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   const int final_num = recv_other_start + (nrecv - nrecv_gas);
 
   /* Leave the particle rows untouched until every rank accepts the prepared plan. */
-  GizmoLetMpiWindows windows = {};
+  GizmoDomainMpiWindows windows = {};
   std::vector<unsigned long long> order, wire_order;
   std::vector<peanokey> keys;
   std::vector<DomainMigrationPeer> outgoing, incoming;
@@ -6259,7 +6271,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     {
       /* An exception on one rank must not leave the others in a collective. */
       try {
-        if(!gizmo_gpu_let_mpi_windows(&windows) ||
+        if(!gizmo_gpu_domain_mpi_windows(&windows) ||
            !gpu_domain_exchange_begin(nsend, keys.data(), nrecv, nrecv_gas, new_gas, recv_other_start, 2 * (int) std::max(outgoing.size(), incoming.size())))
           {reason = DD_FB_WIN;}
       } catch(...) {reason = DD_FB_WIN;}
