@@ -9297,8 +9297,16 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 }
 #endif
                 /* Resolve dirty mirror rows before either walk starts. The
-                 * full-drift certificate keeps this view current for both. */
-                const GxLeafMirrorView mirror = async_locals ? nlr_mode_d_leaf_mirror(true, tree) : GxLeafMirrorView{};
+                 * full-drift certificate keeps this view current for both.
+                 * Decline overlap cleanly if mirror preflight throws before posting. */
+                GxLeafMirrorView mirror{};
+                if(async_locals) {
+                    try {
+                        mirror = nlr_mode_d_leaf_mirror(true, tree);
+                    } catch(...) {
+                        async_locals = 0;
+                    }
+                }
                 const GxLeafMirrorView *frozen_mirror = async_locals ? &mirror : nullptr;
                 /* Kokkos partitions create ordinary runtime streams. Use the
                  * otherwise idle copy instance for the window work so the
@@ -9330,10 +9338,14 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
 
                 struct LocalEvalGuard {
                     const Kokkos::DefaultExecutionSpace *pending = nullptr;
+                    const Kokkos::DefaultExecutionSpace *window_pending = nullptr;
                     ~LocalEvalGuard()
                     {
                         if(!pending) {return;}
-                        pending->fence("mode_d_window_locals_unwind");
+                        try {pending->fence("mode_d_window_locals_unwind");} catch(...) {}
+                        if(window_pending && window_pending != pending) {
+                            try {window_pending->fence("mode_d_window_remote_unwind");} catch(...) {}
+                        }
                         gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: Mode D window evaluation threw with a payload in flight",
                                                        __FILE__, __LINE__, __FUNCTION__);
                     }
@@ -9341,6 +9353,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 if(async_locals) {
                     const double local_t0 = measure_split ? MPI_Wtime() : 0.0;
                     local_eval.pending = &gx_mode_d_eval_space();
+                    local_eval.window_pending = &window_exec;
                     /* Export fill has finished with a zero flag. Lend its word
                      * to the local eval until the join so remote status and its
                      * DMA remain separate. Local outputs never alias replies. */
