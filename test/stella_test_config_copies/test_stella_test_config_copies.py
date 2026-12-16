@@ -20,6 +20,7 @@ COPIES = {
     "sgchem_cr_floor": ("Config_stella_cloud.sh", set()),
     "stella_restart_reread": ("Config_stella_cloud.sh", set()),
     "stella_birth_position": ("Config_stella_cloud.sh", {"GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF"}),
+    "stella_imf_accretion_modes": ("Config_stella_cloud.sh", set()),
     "sgchem_cr_zero_before_first_star": ("Config_stella_default.sh", {"BOX_PERIODIC", "GRAVITY_NOT_PERIODIC", "CR_SCALE_WITH_G0",
                                                                       "SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR"}),
     "tallbox_gravity_cr": ("Config_stella_tallbox.sh", {"OUTPUT_ENERGY_STEP_TRACE", "ENERGY_BUDGET_DIAGNOSTIC"}),
