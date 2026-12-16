@@ -22,6 +22,7 @@
 #include "ghost_exchange_functions.h"     /* gx_extended_overlap_wrap_and_test, gx_extended_wrapped_separation */
 #include "ghost_symlist_lifecycle.h"      /* gizmo_ghost_safety_factor */
 #include "mode_b_local_walker.h"          /* ModeBTopleafMap */
+#include "../gravity/gpu_topology_finalize.h"  /* compact live top-node snapshot */
 #include "../gravity/gpu_gravity_tree.h"  /* host AoS lease for the node-array fallbacks */
 #include "source_reach_map.h"
 
@@ -894,17 +895,17 @@ void build_now(int usable)
 {
     g_valid = 0;
     g_now_ti = -1;
-    /* The owned-subtree lists and the top-node pass read the node arrays wherever the Mode-B host view is absent. */
-    const int tree_readable = mode_b_host_tree_view_if_ready() || gpu_gravity_tree_ensure_host_aos("source_reach_map_build");
     const double t_call = MPI_Wtime();
     const double t_wall0 = wall_seconds();
     /* each vote: 2 = go on, 1 = not possible on this tree, 0 = failed (build_failed); MPI_MIN takes the worst */
     int ok = (usable && NTopleaves > 0 && All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 2 : 1;
-    if(!tree_readable) {ok = 0;}   /* the lease failed (a controlled stop is requested): never read the unwritten tree */
     if(NTask <= 1) {ok = 0;}   /* no other rank to route to */
 #if defined(BOX_SHEARING) && (BOX_SHEARING > 1)
     ok = 0;   /* the shear offset moves the radial wrap over the tree's lifetime, which no particle motion bound covers: node bound */
 #endif
+    /* The owned-subtree lists and the top-node pass read the node arrays wherever the Mode-B host view is absent;
+       only materialize on an eligible build and charge the lease into t_call so the adaptive gate sees it. */
+    if(ok == 2 && !mode_b_host_tree_view_if_ready() && !gpu_gravity_tree_ensure_host_aos("source_reach_map_build")) {ok = 0;}
     int ok_all = 0;
     MPI_Allreduce(&ok, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(ok_all < 2) {build_failed(ok_all, t_call); return;}
@@ -1660,6 +1661,21 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     prep.type_mask = type_mask;
     prep.j_reach_scale = j_reach_scale;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    std::vector<ModeBHostNode> top_nodes;
+    ModeBHostTreeView top_view{};
+    /* The GPU sender only needs the replicated top tree for split prep.
+     * Keep the local subtrees and links out of the host snapshot. */
+    if(!hv && gpu_gravity_tree_host_aos_stale()) {
+        try {
+            top_nodes.resize(NTopnodes);
+            if(gpu_mode_b_pack_top_nodes(top_nodes.data(), NTopnodes) == 0) {
+                top_view.nodes = top_nodes.data();
+                top_view.tree_base = All.TreeNodeIndexBase;
+                top_view.num_nodes = NTopnodes;
+                hv = &top_view;
+            }
+        } catch(const std::bad_alloc &) {}
+    }
     /* Without the host view the threaded per-leaf pass below reads the node arrays: lease them here. */
     if(!hv && !gpu_gravity_tree_ensure_host_aos("source_reach_map_split_prep")) {return;}
     const integertime ti_now = All.Ti_Current;

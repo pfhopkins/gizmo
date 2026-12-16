@@ -468,6 +468,15 @@ extern "C" void cooling_set_step_start(double step_start)
     cool_step_start = step_start;
 }
 
+static long long cool_ab_elig_cum = 0, cool_ab_queued_cum = 0, cool_ab_ovf_cum = 0;
+
+extern "C" void cooling_get_abandon_totals(long long *elig, long long *queued, long long *ovf)
+{
+    if(elig) {*elig = cool_ab_elig_cum;}
+    if(queued) {*queued = cool_ab_queued_cum;}
+    if(ovf) {*ovf = cool_ab_ovf_cum;}
+}
+
 extern "C" void cooling_get_rank_totals(CoolingRankTotals *totals)
 {
     *totals = cool_rank_totals;
@@ -1398,30 +1407,40 @@ void cooling_poll_device(void)
                 cool_rank_totals.cool_total_s_cum += elapsed;
             }
             /* Cells whose device solve ran past its budget: their tails were skipped, nothing of the solve was committed. */
-            static long long tail_calls = 0, tail_abandoned = 0, tail_overflow = 0;
+            static long long tail_calls = 0, tail_abandoned = 0, tail_overflow = 0, tail_elig = 0;
             static int tail_max = 0;
             static double tail_pass2_s = 0.;
             static std::vector<CoolingReentry> abandoned;
+            const int elig_now = cool_native_count_host ? *cool_native_count_host : 0;
             const int queued = cool_abandon_count_host ? *cool_abandon_count_host : 0;
             const int n_ab = std::min(queued, COOLING_ABANDON_CAPACITY);
             if(n_ab > 0) {
                 const double t0 = my_second();
-                abandoned.resize(n_ab);
-                if(gizmo_gpu_copy_from_device_staged(abandoned.data(), cool_abandon_records, size_t(n_ab) * sizeof(CoolingReentry))) {
-                    cooling_resume_abandoned(abandoned.data(), n_ab);
-                } else {
-                    gizmo_request_controlled_stop(90009001, "cooling: abandoned-solve copy failed", __FILE__, __LINE__, __FUNCTION__);
+                try {
+                    abandoned.resize(n_ab);
+                    if(gizmo_gpu_copy_from_device_staged(abandoned.data(), cool_abandon_records, size_t(n_ab) * sizeof(CoolingReentry))) {
+                        cooling_resume_abandoned(abandoned.data(), n_ab);
+                    } else {
+                        gizmo_request_controlled_stop(90009001, "cooling: abandoned-solve copy failed", __FILE__, __LINE__, __FUNCTION__);
+                    }
+                } catch(const std::bad_alloc &) {
+                    gizmo_request_controlled_stop(90009001, "cooling: abandoned-solve host buffer allocation failed", __FILE__, __LINE__, __FUNCTION__);
                 }
                 const double dt_pass2 = timediff(t0, my_second());
                 tail_pass2_s += dt_pass2;
                 cool_rank_totals.cool_total_s_cum += dt_pass2;
             }
+            cool_ab_elig_cum += elig_now;
+            cool_ab_queued_cum += n_ab;
+            cool_ab_ovf_cum += queued - n_ab;
+            tail_elig += elig_now;
             tail_abandoned += n_ab;
             tail_overflow += queued - n_ab;
             tail_max = std::max(tail_max, n_ab);
             if(ThisTask == 0 && ++tail_calls % 100 == 0) {
-                printf("..cool_tail (rank0, calls=%lld) n_ab_sum=%lld n_ab_max=%d pass2_s=%.6f ab_overflow=%lld\n",
-                       tail_calls, tail_abandoned, tail_max, tail_pass2_s, tail_overflow);
+                const double ab_frac = (tail_elig > 0) ? ((double)tail_abandoned / (double)tail_elig) : 0.;
+                printf("..cool_tail (rank0, calls=%lld) elig=%lld n_ab_sum=%lld frac=%.3e n_ab_max=%d pass2_s=%.6f ab_overflow=%lld\n",
+                       tail_calls, tail_elig, tail_abandoned, ab_frac, tail_max, tail_pass2_s, tail_overflow);
             }
         }
     }
@@ -1525,9 +1544,11 @@ static void cooling_resume_abandoned(const CoolingReentry *records, int count)
 #pragma omp parallel for schedule(dynamic, 1) if(count > 1)
 #endif
     for(int r = 0; r < count; ++r) {
+        if(gizmo_controlled_stop_local_reason()) {continue;}
         CoolingReentry entry = records[r];
-        cooling_particle_solve(entry, P, CellP, CoolingAbandonQueue());
-        cooling_finish_cell_on_host(entry.i);
+        if(cooling_particle_solve(entry, P, CellP, CoolingAbandonQueue()) == 0 && !gizmo_controlled_stop_local_reason()) {
+            cooling_finish_cell_on_host(entry.i);
+        }
     }
 }
 #endif
@@ -2469,14 +2490,9 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
         docooling_state.valid = 0;
 #endif
         bool cooling_failed = gizmo_gpu_device_has_error();
-#if defined(CHIMES) && (defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2))
-        /* CHIMES is host-only and an error stops the entire local cooling loop. */
-        cooling_failed = cooling_failed || gizmo_controlled_stop_local_reason();
-#elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
         KOKKOS_IF_ON_HOST((
-            if(shock_debit.energy > 0. && gizmo_controlled_stop_local_reason()) {cooling_failed = true;}
+            if(gizmo_controlled_stop_local_reason()) {cooling_failed = true;}
         ))
-#endif
         if(cooling_failed) {
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
             cell[i].DtInternalEnergy = entry.saved_dtu_subcycle;
@@ -2486,7 +2502,7 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT) && defined(RT_INFRARED)
             cell[i].InternalEnergy_FromIR_Pending = entry.original_ir_heat;
 #endif
-            return 0;
+            return -1;
         }
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
@@ -2911,9 +2927,17 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
        (the explicit molecular fraction is rewritten with its own clamped value, unchanged), except the dust temperature: each
        trial starts that from its value on entry, so it is put back. */
     auto over_budget = [&]() { return cr_heat_cache.evals > eval_budget; };
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    const CoolingShockDebit entry_shock_debit = shock_debit;
+    const double entry_dtu = cell[target].DtInternalEnergy;
+#endif
     auto abandon_solve = [&]() {
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+        shock_debit = entry_shock_debit;
+        cell[target].DtInternalEnergy = entry_dtu;
 #endif
         return COOLING_SOLVE_ABANDONED;
     };
