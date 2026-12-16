@@ -127,6 +127,7 @@ struct HydroReverseBuffers {
     std::vector<uint64_t> host_keys;     // a small receive's owner keys, sorted on the host
 };
 HydroReverseBuffers hydro_reverse;
+long long hydro_reverse_skip_hits = 0;
 /* Up to this many rows, a sort or per-peer count is done on the host: a device sort or count kernel
    costs several launches and fences, which on a step with a few active cells exceed the work. */
 constexpr int hydro_reverse_host_rows = 4096;
@@ -186,6 +187,8 @@ int hydro_reverse_prefix(std::vector<HydroReversePeer> &peers)
 }
 
 } // namespace
+
+long long nlr_reverse_skip_hits() {return hydro_reverse_skip_hits;}
 
 void ghost_writeback_hydro_device_begin() try
 {
@@ -256,26 +259,9 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     hydro_reverse_require(ghost_wb_peer_topology(&ranks, &n_peers, &forward_send, &forward_recv),
                           "hydro reverse peer map is unavailable");
 
-    if(n_peers == 0) {
-        hydro_reverse_require(ghost_get_num_ghosts() == 0, "hydro reverse zero-peer rank has ghosts");
-        constexpr int window_records = (int)(GIZMO_LET_WINDOW_BYTES / sizeof(HydroReverseRecord));
-        const int local[2] = {0, 0};
-        int global[2] = {};
-        MPI_Allreduce(local, global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(global[1] && global[0]) {
-            wire.schedule.assign(4 * (size_t)NTask, 0);
-            int *pending = wire.schedule.data();
-            int *offered = pending + NTask;
-            int *send_counts = offered + NTask;
-            int *recv_counts = send_counts + NTask;
-            while(gizmo_peer_window_step(NTask, window_records, window_records, pending, offered,
-                                         send_counts, recv_counts) == PeerWindowStep::More) {}
-        }
-        return;
-    }
-
     const auto exec = HydroReverseExec();
     const int base = ghost_get_num_local(), n_ghost = ghost_get_num_ghosts();
+    hydro_reverse_require(n_peers || !n_ghost, "hydro reverse zero-peer rank has ghosts");
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     constexpr bool mass_callback = true;
 #else
@@ -293,11 +279,12 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
        ghost range's generation stamps, which yields the same ascending order without a sort. */
     const bool sparse = (long long)n_seen * 8 <= n_ghost;
     if(sparse && n_seen > 1) {Kokkos::sort(exec, HydroReverseSlice<int>(wire.touched.data(), n_seen));}
-    auto phase = particle_arena::device_begin(hydro_reverse_fields(), 0, "hydro_reverse_pack");
-    const auto *p = phase.p;
-    [[maybe_unused]] const auto *cell = phase.cell;
+    particle_arena::DevicePhase phase{};
     int n_compact[hydro_reverse_callbacks]{};
     if(n_seen) {
+        phase = particle_arena::device_begin(hydro_reverse_fields(), 0, "hydro_reverse_pack");
+        const auto *p = phase.p;
+        [[maybe_unused]] const auto *cell = phase.cell;
         /* Callback 0 counts in the low word of the running sum, callback 1 in the high word; each
            callback's rows are a subset of the touched list, so n_seen bounds every compact buffer. */
         const bool wakeups = extract_wakeups;
@@ -336,6 +323,21 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {n_touched_ll += n_compact[cb];}
     hydro_reverse_require(n_touched_ll <= INT_MAX, "hydro reverse touched rows overflow");
     const int n_touched = (int)n_touched_ll;
+
+    /* Every rank votes once, including isolated peers. The global send count
+       also bounds the incoming count on any rank. Only a larger exchange
+       needs a second vote with the exact per-rank counts. */
+    constexpr size_t record_bytes = sizeof(HydroReverseRecord);
+    constexpr int window_records = GIZMO_LET_WINDOW_BYTES / record_bytes;
+    long long total_touched = 0;
+    hydro_reverse_require(MPI_Allreduce(&n_touched_ll, &total_touched, 1, MPI_LONG_LONG_INT, MPI_SUM,
+                                        MPI_COMM_WORLD) == MPI_SUCCESS,
+                          "hydro reverse touched count reduction failed");
+    if(total_touched == 0) {
+        if(n_seen) {particle_arena::device_end(phase);}
+        if(ThisTask == 0) {++hydro_reverse_skip_hits;}
+        return;
+    }
 
     wire.send_peers.assign(n_peers, {});
     wire.recv_peers.assign(n_peers, {});
@@ -396,8 +398,6 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     }
 
     /* Exchange exact sparse counts before deciding whether any rank needs slices. */
-    constexpr size_t record_bytes = sizeof(HydroReverseRecord);
-    constexpr int window_records = GIZMO_LET_WINDOW_BYTES / record_bytes;
     wire.send_head.resize(n_peers);
     wire.recv_head.resize(n_peers);
     for(int peer = 0; peer < n_peers; ++peer) {
@@ -425,20 +425,21 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     const int ns = hydro_reverse_prefix(wire.send_peers);
     const int nr = hydro_reverse_prefix(wire.recv_peers);
     hydro_reverse_require((long long)ns == n_touched_ll, "hydro reverse lost touched ghosts");
-    const int local[2] = {std::max(ns, nr) > window_records, ns != 0 || nr != 0};
-    int global[2] = {};
-    MPI_Allreduce(local, global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int sliced = 0;
+    if(total_touched > window_records) {
+        const int local_sliced = std::max(ns, nr) > window_records;
+        hydro_reverse_require(MPI_Allreduce(&local_sliced, &sliced, 1, MPI_INT, MPI_LOR,
+                                            MPI_COMM_WORLD) == MPI_SUCCESS,
+                              "hydro reverse window size reduction failed");
+    }
+    if(!n_peers && !sliced) {return;}
     GizmoLetMpiWindows windows = {};
     const bool on_window = n_peers && gizmo_gpu_let_mpi_windows(&windows) != 0;
-    if(!global[1]) {
-        particle_arena::device_end(phase);
-        if(n_peers) {ghost_exchange_note_reverse_window(on_window ? 1 : 0, 0, 0);}
-        return;
-    }
-    const bool sliced = global[0] != 0;
     const bool staged_rounds = sliced || !on_window;
     char *send_base = nullptr, *recv_base = nullptr;
     if(ns) {
+        const auto *p = phase.p;
+        [[maybe_unused]] const auto *cell = phase.cell;
         if(staged_rounds) {
             hydro_reverse_reserve(wire.stage_send, ns, "hydro_reverse_stage_send");
             send_base = reinterpret_cast<char *>(wire.stage_send.data());
@@ -475,7 +476,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     }
     /* Payload packed, and no earlier phase's kernel still reads a receive window, before MPI. */
     if(ns || (nr && on_window)) {exec.fence("hydro reverse payload ready");}
-    particle_arena::device_end(phase);
+    if(n_seen) {particle_arena::device_end(phase);}
     if(nr) {
         if(staged_rounds) {
             hydro_reverse_reserve(wire.stage_recv, nr, "hydro_reverse_stage_recv");

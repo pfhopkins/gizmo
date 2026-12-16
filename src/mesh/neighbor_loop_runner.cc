@@ -3641,6 +3641,175 @@ static int nlr_mode_a_packed_rows_per_wg(const NlrModeAPackedTeamPairKernel<Spec
     }
     return cached[slot];
 }
+
+#if defined(KOKKOS_ENABLE_HIP)
+constexpr int nlr_edge_wave = 64;
+constexpr size_t nlr_edge_partial_cap = 45 * 1024 * 1024;
+/* Each team launches one wave. For larger accumulators, use a wider declared
+ * workgroup to limit the VGPR allocation and leave space for AGPRs. */
+template <typename AccumData>
+using NlrModeAEdgePolicy = Kokkos::TeamPolicy<
+    Kokkos::LaunchBounds<(sizeof(AccumData) > 280 ? 768 : nlr_edge_wave), 2>>;
+
+/* Bound the resident shuffle state by the hydro accumulators in the CAAR
+ * (280 B) and M13 (648 B) configurations. The 760 B gradients reduction
+ * stays on the existing row-packed path. */
+template <typename Spec>
+constexpr bool nlr_mode_a_edge_pack_v =
+    NUMDIMS == 3 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC &&
+    nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce &&
+    Spec::sidx_cache_kind == SidxCacheKind::GasOnly &&
+    std::is_same_v<typename Spec::ScatterData, NoScatter> &&
+    !nlr_spec_writes_neighbour_motion_v<Spec> &&
+    sizeof(typename Spec::AccumData) <= 648 &&
+    sizeof(typename Spec::AccumData) % sizeof(uint32_t) == 0 &&
+    std::is_trivially_copyable_v<typename Spec::AccumData>;
+
+long long nlr_reverse_skip_hits();
+static long long nlr_edge_calls = 0, nlr_edge_edges = 0, nlr_edge_waves = 0;
+
+KOKKOS_INLINE_FUNCTION int nlr_edge_row(const int64_t *offsets, int lo, int hi, int edge)
+{
+    while(lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if(offsets[mid + 1] <= edge) {lo = mid + 1;} else {hi = mid;}
+    }
+    return lo;
+}
+
+template <typename Spec, typename DeviceCtx>
+struct NlrModeAEdgePackedPairKernel {
+    using AccumData = typename Spec::AccumData;
+    using TeamMember = typename NlrModeAEdgePolicy<AccumData>::member_type;
+
+    DeviceCtx ctx;
+    const typename Spec::ActiveData *actives;
+    AccumData *accums, *partials;
+    const int64_t *offsets;
+    const int *neighbors;
+    int rows, edges;
+    typename Spec::CallScalars cs;
+
+    KOKKOS_INLINE_FUNCTION void operator()(const TeamMember &team) const
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int wave = team.league_rank(), lane = team.team_rank();
+        const int wave_start = wave * nlr_edge_wave, edge = wave_start + lane;
+        const int first_row = nlr_edge_row(offsets, 0, rows, wave_start);
+        const bool valid = edge < edges;
+        const int row = valid && edge >= offsets[first_row + 1]
+                      ? nlr_edge_row(offsets, first_row + 1, rows, edge) : first_row;
+        AccumData accum;
+        Spec::zero_accum(accum);
+        if(valid) {
+            const auto &active = actives[row];
+            typename Spec::ScatterData scatter{};
+            IdentitySidecar id{};
+            const auto neighbor = Spec::load_neighbor(ctx, neighbors[edge], id, active);
+            Spec::pair_kernel(active, neighbor, accum, scatter, cs);
+        }
+
+        /* Each segment uses a left-to-right binary tree rooted at its first lane.
+         * All lanes participate in each shuffle, including padding in the last wave. */
+        const int row_start = (int)offsets[row];
+        const int lane_in_segment = edge - (row_start > wave_start ? row_start : wave_start);
+        const int available = valid ? (int)offsets[row + 1] - edge : 0;
+        for(int stride = 1; stride < nlr_edge_wave; stride *= 2) {
+            const bool merge = (lane_in_segment & (2 * stride - 1)) == 0 &&
+                               stride < available && lane + stride < nlr_edge_wave;
+            if(!__any(merge)) {break;}
+            AccumData rhs;
+            const auto *src = reinterpret_cast<const char *>(&accum);
+            auto *dst = reinterpret_cast<char *>(&rhs);
+#pragma unroll
+            for(size_t byte = 0; byte < sizeof(AccumData); byte += sizeof(uint32_t)) {
+                uint32_t word;
+                __builtin_memcpy(&word, src + byte, sizeof(word));
+                word = __shfl_down(word, stride, nlr_edge_wave);
+                __builtin_memcpy(dst + byte, &word, sizeof(word));
+            }
+            if(merge) {Spec::merge_accum(accum, rhs);}
+        }
+        if(valid && lane_in_segment == 0) {
+            if(row_start < wave_start) {partials[wave] = accum;}
+            else {accums[row] = accum;}
+        }
+#else
+        (void)team;
+#endif
+    }
+};
+
+template <typename Spec>
+struct NlrModeAEdgeFixup {
+    typename Spec::AccumData *accums;
+    const typename Spec::AccumData *partials;
+    const int64_t *offsets;
+
+    KOKKOS_INLINE_FUNCTION int operator()(int row) const
+    {
+        const int start = (int)offsets[row], end = (int)offsets[row + 1];
+        if(start == end) {
+            Spec::zero_accum(accums[row]);
+            return 0;
+        }
+        const int first = start / nlr_edge_wave, last = (end - 1) / nlr_edge_wave;
+        if(first == last) {return 0;}
+        /* Merge directly into the row record to avoid a second large private
+         * accumulator in the fix-up kernel. Each row has a single writer. */
+        for(int wave = first + 1; wave <= last; ++wave) {
+            Spec::merge_accum(accums[row], partials[wave]);
+        }
+        return 1;
+    }
+};
+
+template <typename Spec, typename DeviceCtx>
+static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename Spec::ActiveData *actives,
+    typename Spec::AccumData *accums, const int64_t *offsets, const int *neighbors,
+    int rows, int64_t edges, const typename Spec::CallScalars &cs)
+{
+    using AccumData = typename Spec::AccumData;
+    if(rows < 256 || edges < 4096 ||
+       edges > (int64_t)(nlr_edge_partial_cap / sizeof(AccumData)) * nlr_edge_wave) {return false;}
+    if(Kokkos::HIP::hip_device_prop().warpSize != nlr_edge_wave) {return false;}
+    const int waves = (int)((edges + nlr_edge_wave - 1) / nlr_edge_wave);
+    auto *partials = static_cast<AccumData *>(gizmo_gpu_alloc_device(
+        (size_t)waves * sizeof(AccumData), "nlr_edge_partials"));
+    if(!partials) {return false;}
+    try {
+        const auto policy = NlrModeAEdgePolicy<AccumData>(waves, nlr_edge_wave, 1);
+        Kokkos::parallel_for("nlr_edge_pair", policy, NlrModeAEdgePackedPairKernel<Spec, DeviceCtx>{
+            ctx, actives, accums, partials, offsets, neighbors, rows, (int)edges, cs});
+        const NlrModeAEdgeFixup<Spec> fixup{accums, partials, offsets};
+        const auto fixup_policy = Kokkos::RangePolicy<Kokkos::LaunchBounds<nlr_edge_wave, 2>>(0, rows);
+        const bool report = ThisTask == 0 && (++nlr_edge_calls % 128 == 1);
+        int split_rows = 0;
+        if(report) {
+            Kokkos::parallel_reduce("nlr_edge_fixup_count", fixup_policy,
+                KOKKOS_LAMBDA(int row, int &count) {count += fixup(row);}, split_rows);
+        } else {
+            Kokkos::parallel_for("nlr_edge_fixup", fixup_policy, fixup);
+        }
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("nlr_edge_pair", waves, -1);
+        if(ThisTask == 0) {
+            nlr_edge_edges += edges;
+            nlr_edge_waves += waves;
+            if(report) {
+                printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=%d (sampled call) rev_skip_hits=%lld\n",
+                       nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, split_rows, nlr_reverse_skip_hits());
+            }
+        }
+    } catch(...) {
+        Kokkos::fence("nlr_edge_pack recovery");
+        gizmo_gpu_free_device_unfenced(partials);
+        throw;
+    }
+    gizmo_gpu_free_device_unfenced(partials);
+    return true;
+}
+#endif
 #else
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_team_size_max(f);}
 template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
@@ -4288,7 +4457,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
 
             /* pair-kernel over [c0, c0+n) — generic over Spec.
              *
-             * Two assignments of the same physics. The flat form gives one work item
+             * The row-wise assignments use the same physics. The flat form gives one work item
              * per active particle, which then walks its whole CSR row in sequence.
              * The team form gives one team per active particle whose lanes stride
              * the row together and combine through Spec::merge_accum. Which one runs
@@ -4298,7 +4467,15 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             {
                 const double t_pair_kernel_start = my_second();
                 const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
-
+                bool edge_packed = false;
+#if defined(KOKKOS_ENABLE_HIP)
+                if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
+                    if(n == N && n >= 256 && team_width > 1) {
+                        edge_packed = nlr_mode_a_launch_edge_packed<Spec>(ctx, d_actives, d_accums,
+                            offsets, neighbors, n, gnl.total_pairs, cs);
+                    }
+                }
+#endif
                 auto flat_kernel = KOKKOS_LAMBDA(int kk) {
                     /* Named here, unconditionally, so that the capture happens outside the
                      * `if constexpr` below: a device lambda may not first-capture a variable
@@ -4320,7 +4497,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                 };
 
                 if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
-                    if(team_width > 1) {
+                    if(team_width > 1 && !edge_packed) {
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
                         using PackedKernel = NlrModeAPackedTeamPairKernel<Spec, DeviceCtx>;
                         PackedKernel pfn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, n, 1, cs, motion_targets};
@@ -4337,7 +4514,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                         TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
                         nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
 #endif
-                    } else {
+                    } else if(!edge_packed) {
                         gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
                     }
                 } else {
