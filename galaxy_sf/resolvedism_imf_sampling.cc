@@ -140,7 +140,7 @@ void finalize_sampled_star(int i, double M_drawn)
     P[i].WindMassAccum = 0;
     P[i].WindMomentumAccum = 0;
     P[i].M_current_old = M_drawn; /* initial mass = ZAMS mass */
-    P[i].last_wind_log_age = 0.0; /* log10(1 yr) — cumulative table is ~0 at this age */
+    P[i].last_wind_log_age = 0.0; /* 0 = no wind deposit yet (the cumulative table is NOT zero at its first age: the first deposit takes cum(now) - 0) */
 #endif
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
     P[i].M_drawn_Ia = 0; /* set when star dies as WD */
@@ -471,6 +471,7 @@ void resolvedism_update_ion_photon_energy(void)
 static double *IMF_MassAccreted = NULL;
 static std::vector<double> IMF_RmaxDonor; /* per particle: farthest donor distance over all removal passes */
 static double *IMF_MomAccreted = NULL;   /* [NumPart * 3] */
+static std::vector<double> IMF_PosAccreted; /* [NumPart * 3] sum of dM * (donor - star) offsets: centre of mass of the collected gas */
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
 static std::vector<double> IMF_OriginAccreted; /* [NumPart * N_METAL_ORIGIN_SLOTS]: labelled mass the donors gave */
 #endif
@@ -503,6 +504,10 @@ struct imf_grant {
 #endif
 };
 static std::vector<imf_grant> IMF_Grants;
+int IMF_AccretionModeParam = 0; /* parameter IMFAccretionMode: 0 = density-based radius, 10 passes (as before); 1 = accretion radius from the enclosed mass, own cell first, one star per cell and step; 2 = full sampling with the enclosed-mass radius and cell conversion. Outside All: a restart reads it from the parameter file */
+int IMF_CellsConvertedThisCall = 0; /* global count of cells a star took completely in the last call: they are removed by a rearrange */
+static std::vector<double> IMF_ParentTake; /* modes 1, 2: code mass the star takes from its own cell (IMF_AccretionMode 2 pass) */
+static std::vector<imf_star_key> IMF_Owner; /* mode 1: the one star a gas cell gave to in this call */
 
 
 #define CORE_FUNCTION_NAME resolvedismIMF_evaluate
@@ -516,6 +521,7 @@ struct INPUT_STRUCT_NAME
     MyDouble Pos[3], KernelRadius;
     MyDouble f_acc;   /* mass fraction to remove from each neighbor */
     imf_star_key star; /* star key: an undone draw finds its grants on the donors' ranks */
+    MyDouble dM_abs; int parent; /* own-cell pass: mass to take, local index of the parent cell */
     int NodeList[NODELISTLENGTH];
 }
 *DATAIN_NAME, *DATAGET_NAME;
@@ -527,6 +533,7 @@ void particle2in_resolvedismIMF(struct INPUT_STRUCT_NAME *in, int i, int loop_it
     if(in->KernelRadius <= 0) in->KernelRadius = All.ForceSoftening[P[i].Type] * 5.0;
     in->f_acc = P[i].MstarSampleIMF[2]; /* set in assign_stellar_masses() pre-processing */
     in->star = imf_star_key_of(i);
+    in->dM_abs = IMF_ParentTake.empty() ? 0 : IMF_ParentTake[i]; in->parent = (int)P[i].MstarSampleIMF[1];
 }
 
 #define IMF_MAX_DONORS 128
@@ -537,6 +544,7 @@ struct OUTPUT_STRUCT_NAME
     MyFloat mass_accreted;
     MyFloat r_max_donor;   /* farthest cell that gave mass (comoving code length) */
     MyFloat mom_accreted[3];
+    MyFloat pos_accreted[3];
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
     double origin_accreted[N_METAL_ORIGIN_SLOTS];
 #endif
@@ -558,7 +566,7 @@ void out2particle_resolvedismIMF(struct OUTPUT_STRUCT_NAME *out, int i, int mode
      * mode 0 (local) is always called first, then mode 1 (remote) adds. */
     if(mode == 0) {
         IMF_MassAccreted[i] += out->mass_accreted;
-        for(k=0;k<3;k++) IMF_MomAccreted[i*3+k] += out->mom_accreted[k];
+        for(k=0;k<3;k++) {IMF_MomAccreted[i*3+k] += out->mom_accreted[k]; IMF_PosAccreted[i*3+k] += out->pos_accreted[k];}
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {IMF_OriginAccreted[(size_t)i*N_METAL_ORIGIN_SLOTS+k] += out->origin_accreted[k];}
 #endif
@@ -584,6 +592,8 @@ void out2particle_resolvedismIMF(struct OUTPUT_STRUCT_NAME *out, int i, int mode
         for(k=0;k<3;k++) {
             #pragma omp atomic
             IMF_MomAccreted[i*3+k] += out->mom_accreted[k];
+            #pragma omp atomic
+            IMF_PosAccreted[i*3+k] += out->pos_accreted[k];
         }
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {
@@ -653,13 +663,14 @@ int resolvedismIMF_evaluate(int target, int mode, int *exportflag, int *exportno
                 j = ngblist[n];
                 if(P[j].Type != 0) continue;
 #ifdef GALSF_RESOLVEDISM_PHOTOION
-                if(CellP[j].Ionized > 0) continue; /* ionized cells cannot be donor cells for IMF accretion */
+                if(CellP[j].Ionized > 0 && IMF_AccretionMode != 2 && IMF_AccretionModeParam != 1) continue; /* ionized cells cannot be donor cells for IMF accretion (mode 1: any gas) */
 #endif
 
                 double Mass_j;
                 #pragma omp atomic read
                 Mass_j = P[j].Mass;
                 if(Mass_j <= 0) continue;
+                if(IMF_AccretionMode == 2 && (mode != 0 || j != local.parent)) continue; /* own-cell pass: the parent only (same rank as its star) */
 #ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
                 if(Mass_j * UNIT_MASS_IN_SOLAR > (GALSF_RESOLVEDISM_HYBRID_M_SSP)) continue; /* SSP-band cells are never Stella donors */
 #endif
@@ -671,10 +682,11 @@ int resolvedismIMF_evaluate(int target, int mode, int *exportflag, int *exportno
                 if(r2 < 0 || r2 >= h2) continue; /* allow r2==0: parent cell at same position */
 
                 double M_floor = 0.01 * All.MinMassForParticleMerger; /* keep donors far from empty (merged later if below threshold) */
-                if(Mass_j <= M_floor) continue;
+                if(Mass_j <= M_floor && IMF_AccretionMode != 2) continue;
                 if(IMF_AccretionMode == 0)
                 {
                     /* --- COUNTING PASS: sum available neighbor mass, no removal --- */
+                    if(!IMF_Owner.empty() && IMF_Owner[j].task >= 0 && (IMF_Owner[j] < local.star || local.star < IMF_Owner[j])) continue; /* gave to another star in this call */
                     out.mass_accreted += Mass_j - M_floor;
                 }
                 else
@@ -691,12 +703,15 @@ int resolvedismIMF_evaluate(int target, int mode, int *exportflag, int *exportno
                     #pragma omp critical (imf_donor_mass)
                     {
                         double Mj = P[j].Mass;
-                        if(Mj > M_floor) {
+                        if(IMF_AccretionMode == 2) {dM = DMIN((double)local.dM_abs, Mj);}
+                        else if(!IMF_Owner.empty() && IMF_Owner[j].task >= 0 && (IMF_Owner[j] < local.star || local.star < IMF_Owner[j])) {dM = 0;}
+                        else if(Mj > M_floor) {
                             dM = local.f_acc * (Mj - M_floor);
                             if(dM > 0.5 * Mj) dM = 0.5 * Mj;
                             if(dM > Mj - M_floor) dM = Mj - M_floor;
                         }
                         if(dM > 0) {
+                            if(!IMF_Owner.empty()) {IMF_Owner[j] = local.star;}
                             for(k=0;k<3;k++) {Vel_j[k] = P[j].Vel[k];}
 #ifdef METALS
                             Z_j = P[j].Metallicity[0];  /* total Z, slot 0 in FIRE-pattern Metallicity[] */
@@ -738,7 +753,7 @@ int resolvedismIMF_evaluate(int target, int mode, int *exportflag, int *exportno
                             P[j].Mass -= dM;
                             CellP[j].Mass -= dM;
                             CellP[j].IMFSpawnBlock = 1; /* donors cool down like the spawning cell (sfr_eff.cc) */
-                            if(All.SFCooldownFreeFallFraction > 0 && CellP[j].Density > 0) {
+                            if(All.SFCooldownFreeFallFraction > 0 && CellP[j].Density > 0 && IMF_AccretionModeParam != 1) { /* mode 1: no cooldown, the SF timestep limit instead */
                                 double t_cool = All.SFCooldownFreeFallFraction * sqrt(3.*M_PI / (32.*All.G * CellP[j].Density * All.cf_a3inv));
                                 if(t_cool > CellP[j].SFCooldown) {CellP[j].SFCooldown = t_cool;}
                             }
@@ -757,13 +772,13 @@ int resolvedismIMF_evaluate(int target, int mode, int *exportflag, int *exportno
 #endif
 #ifdef STELLA_SELFCHECK
                     { static long n_low = 0;   /* donor drained below the accretion floor */
-                      if(P[j].Mass < (1 - 1.0e-9) * 0.01 * All.MinMassForParticleMerger && ++n_low <= 50)
+                      if(IMF_AccretionMode != 2 && P[j].Mass < (1 - 1.0e-9) * 0.01 * All.MinMassForParticleMerger && ++n_low <= 50)
                           STELLA_CHECK("donor_mass_floor", 0, "donor ID=%llu M_left=%.3e M_merge=%.3e (code) n_low=%ld", (unsigned long long)P[j].ID, (double)P[j].Mass, All.MinMassForParticleMerger, n_low);
                       STELLA_CHECK_RAN("donor_mass_floor", 1);}
 #endif
                     out.mass_accreted += dM;
                     if(r2 > out.r_max_donor * out.r_max_donor) {out.r_max_donor = sqrt(r2);}
-                    for(k=0;k<3;k++) out.mom_accreted[k] += dM * Vel_j[k];
+                    for(k=0;k<3;k++) {out.mom_accreted[k] += dM * Vel_j[k]; out.pos_accreted[k] -= dM * dp[k];}
                     /* record donor for mass tracing */
                     if(out.n_donors < IMF_MAX_DONORS) {
                         out.donors[out.n_donors].ID = P[j].ID;
@@ -947,6 +962,111 @@ static void imf_check_compare(void)
 }
 #endif
 
+/* IMFAccretionMode 1 and 2: the star's own cell first, then gas within the radius that encloses 2-2.5 times the mass still
+   missing. No maximum radius, no density in the radius, no pass limit
+   that rejects a star.
+   1 (own cell first, one star per cell): a star lighter than its cell is taken from that cell alone; a heavier one takes the whole cell (the cell is
+     removed) and the rest from the neighbours; a cell gives to one star per call; ionised cells give too.
+   2 (Stella, full IMF sampling): a star lighter than its cell takes an equal share from the cell's neighbourhood (at least
+     the parent's kernel radius), as mode 0; a heavier one takes the whole cell and the rest from the neighbours.
+   Returns the number of neighbour rounds; *incomplete_total_out = stars still more than 1% short (undone by the caller). */
+static int imf_accrete_enclosed_mass(int *incomplete_total_out)
+{
+    const int mode1 = (IMF_AccretionModeParam == 1);
+    std::vector<int> stars;
+    for(int i = 0; i < NumPart; i++) {if(STELLA_OWNS_STAR(P[i]) && P[i].sampled == 0 && P[i].MstarSampleIMF[0] > 0) {stars.push_back(i);}}
+    const int ns = (int)stars.size();
+    std::vector<double> h0(ns), R(ns), Rlo(ns, 0.0), Rhi(ns, -1.0), Mhi(ns, 0.0), Menc(ns, 0.0), enc;
+    std::vector<char> settled(ns, 1), active(ns, 0), dead(ns, 0), nsame(ns, 0); std::vector<double> eprev(ns, -1.0);
+    auto count_pass = [&]() {
+        enc.assign(NumPart, 0.0); double *save = IMF_MassAccreted; IMF_MassAccreted = enc.data();
+        IMF_AccretionMode = 0; assign_stellar_masses_xchange(); IMF_MassAccreted = save; IMF_AccretionMode = 1;};
+    auto removal_pass = [&](int amode) {
+        std::vector<double> pm(NumPart, 0.0); double *save = IMF_MassAccreted; IMF_MassAccreted = pm.data();
+        IMF_AccretionMode = amode; assign_stellar_masses_xchange(); IMF_MassAccreted = save; IMF_AccretionMode = 1;
+        for(int i = 0; i < NumPart; i++) {IMF_MassAccreted[i] += pm[i];}};
+    if(mode1) {IMF_Owner.assign(N_gas, imf_star_key{-1, -1});} else {IMF_Owner.clear();}
+
+    /* the star's own cell */
+    IMF_ParentTake.assign(NumPart, 0.0);
+    std::vector<std::pair<int, double> > left; /* (parent, mass left) for parents with more than one star in this call */
+    long conv[2] = {0, 0}, conv_tot[2];
+    for(int s = 0; s < ns; s++) {
+        int i = stars[s], p = (int)P[i].MstarSampleIMF[1];
+        h0[s] = P[i].KernelRadius; if(h0[s] <= 0) {h0[s] = All.ForceSoftening[P[i].Type] * 5.0;}
+        double Ms = P[i].MstarSampleIMF[0] / UNIT_MASS_IN_SOLAR, avail = P[p].Mass, take = 0;
+        size_t q; for(q = 0; q < left.size(); q++) {if(left[q].first == p) {avail = left[q].second; break;}}
+        if(Ms >= avail) {take = avail; if(avail > 0) {conv[0]++;}} else if(mode1) {take = Ms;}
+        if(q < left.size()) {left[q].second = avail - take;} else {left.push_back(std::make_pair(p, avail - take));}
+        IMF_ParentTake[i] = take; P[i].KernelRadius = 0.01 * h0[s]; P[i].MstarSampleIMF[2] = (take > 0) ? 1.0 : 0.0;
+        if(take > 0) {conv[1]++;}
+    }
+    MPI_Allreduce(conv, conv_tot, 2, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(conv_tot[1] > 0) {removal_pass(2);}
+    IMF_CellsConvertedThisCall = (int)conv_tot[0];
+    if(ThisTask == 0 && conv_tot[1] > 0) {printf("RESOLVEDISM IMF: mode %d, %ld stars took mass from their own cell, %ld cells converted completely\n", IMF_AccretionModeParam, conv_tot[1], conv_tot[0]);}
+
+    /* the neighbours */
+    int outer, passes_max = 0;
+    for(outer = 0; outer < 30; outer++) {
+        int need = 0, need_tot = 0;
+        for(int s = 0; s < ns; s++) {
+            int i = stars[s]; double Ms = P[i].MstarSampleIMF[0] / UNIT_MASS_IN_SOLAR;
+            active[s] = (!dead[s] && Ms - IMF_MassAccreted[i] > 0.01 * Ms); settled[s] = !active[s];
+            if(active[s]) {need++; if(outer == 0) {R[s] = h0[s];} Rlo[s] = 0; Rhi[s] = -1; Mhi[s] = 0; nsame[s] = 0; eprev[s] = -1;}
+        }
+        MPI_Allreduce(&need, &need_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if(need_tot == 0) {break;}
+        int pass;
+        for(pass = 0; pass < 200; pass++) {
+            int uns = 0, uns_tot = 0;
+            for(int s = 0; s < ns; s++) {
+                int i = stars[s];
+                if(!settled[s]) {P[i].KernelRadius = R[s]; P[i].MstarSampleIMF[2] = 1.0; uns++;} else {P[i].MstarSampleIMF[2] = 0;}
+            }
+            MPI_Allreduce(&uns, &uns_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            if(uns_tot == 0) {break;}
+            count_pass();
+            for(int s = 0; s < ns; s++) {
+                if(settled[s]) {continue;}
+                int i = stars[s]; double rem = P[i].MstarSampleIMF[0] / UNIT_MASS_IN_SOLAR - IMF_MassAccreted[i], e = enc[i];
+                if(e >= 2.0 * rem) {
+                    if(e <= 2.5 * rem || (!mode1 && R[s] <= h0[s] * (1 + 1e-12))) {Menc[s] = e; settled[s] = 1; continue;}
+                    Rhi[s] = R[s]; Mhi[s] = e;
+                    if(Rlo[s] > 0 && Rhi[s] - Rlo[s] < 1e-3 * Rhi[s]) {Menc[s] = e; settled[s] = 1; continue;} /* one cell holds more than 2.5 times the need: take less than half of it */
+                    R[s] = (Rlo[s] > 0) ? 0.5 * (Rlo[s] + Rhi[s]) : R[s] / 1.26;
+                } else {
+                    Rlo[s] = R[s];
+                    if(Rhi[s] > 0) {
+                        if(Rhi[s] - Rlo[s] < 1e-3 * Rhi[s]) {R[s] = Rhi[s]; Menc[s] = Mhi[s]; settled[s] = 1; continue;}
+                        R[s] = 0.5 * (Rlo[s] + Rhi[s]);
+                    } else { /* 8 doublings (256 times the radius) without any more gas: no free gas left for this star */
+                        if(e <= eprev[s] * (1 + 1e-12)) {nsame[s]++;} else {nsame[s] = 0;} eprev[s] = e;
+                        R[s] *= 2.0; if(nsame[s] >= 8 || R[s] > 1e15 * h0[s]) {dead[s] = 1; settled[s] = 1;}}
+                }
+            }
+        }
+        if(pass > passes_max) {passes_max = pass;}
+        for(int s = 0; s < ns; s++) {
+            int i = stars[s];
+            if(!settled[s]) {if(Rhi[s] > 0) {R[s] = Rhi[s]; Menc[s] = Mhi[s];} else {dead[s] = 1;} settled[s] = 1;}
+            if(active[s] && !dead[s] && Menc[s] > 0) {
+                double f = (P[i].MstarSampleIMF[0] / UNIT_MASS_IN_SOLAR - IMF_MassAccreted[i]) / Menc[s]; if(f > 0.5) {f = 0.5;}
+                P[i].KernelRadius = R[s]; P[i].MstarSampleIMF[2] = f;
+            } else {P[i].MstarSampleIMF[2] = 0;}
+        }
+        removal_pass(1);
+    }
+    int inc = 0, inc_tot = 0, pm_tot = 0;
+    for(int s = 0; s < ns; s++) {int i = stars[s]; double Ms = P[i].MstarSampleIMF[0] / UNIT_MASS_IN_SOLAR; if(Ms - IMF_MassAccreted[i] > 0.01 * Ms) {inc++;} P[i].MstarSampleIMF[2] = 0;}
+    MPI_Allreduce(&inc, &inc_tot, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&passes_max, &pm_tot, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(ThisTask == 0 && (outer > 1 || pm_tot > 3)) {printf("RESOLVEDISM IMF: mode %d, %d neighbour rounds, up to %d radius passes\n", IMF_AccretionModeParam, outer, pm_tot);}
+    IMF_ParentTake.clear(); IMF_Owner.clear();
+    *incomplete_total_out = inc_tot;
+    return outer;
+}
+
 /* =========================================================================== */
 /*  Top-level routine: pre-compute f_acc, run accretion walk, finalize stars    */
 /* =========================================================================== */
@@ -963,6 +1083,7 @@ void assign_stellar_masses(void)
         if(STELLA_OWNS_STAR(P[i]) && P[i].sampled == 0 && P[i].MstarSampleIMF[0] > 0) nstars_local++;
 
     int nstars_total;
+    IMF_CellsConvertedThisCall = 0;
     MPI_Allreduce(&nstars_local, &nstars_total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(nstars_total == 0) return;
 
@@ -975,7 +1096,7 @@ void assign_stellar_masses(void)
 
     /* Allocate accumulators (persist across iterations, zeroed each pass) */
     IMF_MassAccreted = (double *) mymalloc("IMF_MassAccreted", NumPart * sizeof(double));
-    IMF_RmaxDonor.assign(NumPart, 0.0);
+    IMF_RmaxDonor.assign(NumPart, 0.0); IMF_PosAccreted.assign((size_t)NumPart * 3, 0.0);
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
     IMF_OriginAccreted.assign((size_t)NumPart * N_METAL_ORIGIN_SLOTS, 0.0);
 #endif
@@ -998,8 +1119,9 @@ void assign_stellar_masses(void)
 #endif
 
     int iter = 0, max_iter = 10;
-    int incomplete_total;
+    int incomplete_total = 0;
 
+    if(IMF_AccretionModeParam > 0) {iter = imf_accrete_enclosed_mass(&incomplete_total); max_iter = 30;} else
     do {
         /* --- Set R_acc for this iteration --- */
         for(i = 0; i < NumPart; i++) {
@@ -1173,6 +1295,7 @@ void assign_stellar_masses(void)
         /* CoM velocity from all donor cells */
         if(mass_acc > 0) {
             for(k=0;k<3;k++) P[i].Vel[k] = IMF_MomAccreted[i*3+k] / mass_acc;
+            if(IMF_AccretionModeParam == 1) {for(k=0;k<3;k++) {P[i].Pos[k] += IMF_PosAccreted[i*3+k] / mass_acc;}} /* mode 1: the star sits at the centre of mass of its gas (before the tree insertion below) */
             force_raise_motion_bound(i);
         }
         ESTEP_BOOK(EBK_IMF_KIN, 0.5 * P[i].Mass * P[i].Vel.norm_sq() * All.cf_a2inv); /* star kinetic energy: minus the donors' = inelastic loss */
@@ -1383,7 +1506,7 @@ void assign_stellar_masses(void)
 #endif
     myfree(IMF_MomAccreted); IMF_MomAccreted = NULL;
     myfree(IMF_MassAccreted); IMF_MassAccreted = NULL;
-    std::vector<double>().swap(IMF_RmaxDonor);
+    std::vector<double>().swap(IMF_RmaxDonor); std::vector<double>().swap(IMF_PosAccreted);
 
     if(ThisTask == 0 && iter > 1) printf("RESOLVEDISM IMF: accretion required %d passes\n", iter);
 }

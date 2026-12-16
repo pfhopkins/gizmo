@@ -86,6 +86,12 @@ WSS_CIE_COOL                             % WSS09 metal-line CIE cooling for hot 
 #GALSF_SGCHEM_VARIABLE_XH_AND_ABHE     % per-particle X_H and abhe from element abundances
 #GALSF_SGCHEM_DEBUG_INPUT              % DEBUG: validate species vs pools on DVODE entry
 #CR_SCALE_WITH_G0                        % CR ionisation rate scales with G0 (production: constant rate)
+#GALSF_RESOLVEDISM_CR_SIGMA_SFR  # cosmic-ray ionisation rate xi_H from the star formation surface density: 3e-17 s^-1 scaled by the local
+#                                          # Sigma_SFR in 500 pc annuli on a 100 pc grid (stars < 40 Myr,
+#                                          # rebuilt every 1 Myr, normalised to 2.5e-3 Msun/kpc^2/yr),
+#                                          # attenuated above N_H=1e20 as N_H^-0.423, and the
+#                                          # Draine 2011 / Krumholz 2014 heating per ionisation.
+#                                          # ISOLATED DISCS ONLY -- refuses ComovingIntegrationOn.
 #SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR  % CR ionisation rate 0 until the first star of the run (or stars in the IC or snapshot); on in Config_stella_zoom.sh
 #SGCHEM_UVB_TREECOL_SHIELDING            % cosmological runs: TREECOOL UV background attenuated by the TreeCol H column x local H0/He0/He+ fractions (10 FG20 bands); needs RT_USE_TREECOL_FOR_NH [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 

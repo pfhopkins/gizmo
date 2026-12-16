@@ -780,6 +780,10 @@ void run(void)
 #endif
     }
 
+#ifdef GALSF_RESOLVEDISM_CR_SIGMA_SFR
+    cr_update_sigma_sfr(); /* the rings are not in restart files: rebuild them before the first cooling call */
+#endif
+
     while(1)			/* main timestep iteration loop */
     {
         long long mbary_ncalls_step = mbary_ncalls;
@@ -1448,6 +1452,7 @@ void calculate_non_standard_physics(void)
     MBARY_STEP("pre_imf_accrete");
     ESTEP_BEGIN(ESTEP_IMF_ACCRETE);
     assign_stellar_masses(); // sample individual stellar masses from Kroupa IMF for newly formed star particles
+    if(IMF_CellsConvertedThisCall > 0) {rearrange_particle_sequence();} /* cells a star took completely are at zero mass: remove them now (the count is global) */
     ESTEP_END(ESTEP_IMF_ACCRETE);
     MBARY_STEP("post_imf_accrete");
 #endif

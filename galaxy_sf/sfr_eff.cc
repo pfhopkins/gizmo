@@ -643,7 +643,20 @@ void star_formation_parent_routine(void)
 #endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
             if(CellP[i].IMFSpawnBlock) {flag=1;} /* recently spawned a star — wait for density recomputation */
-            if(CellP[i].SFCooldown > 0) {flag=1; CellP[i].SFCooldown -= dtime; if(CellP[i].SFCooldown < 0) {CellP[i].SFCooldown = 0;}} /* t_ff cooldown after a spawn */
+            if(CellP[i].SFCooldown > 0 && IMF_AccretionModeParam != 1) { /* t_ff cooldown after a spawn */
+                int above_cut = 0; /* the density cut is a hard cut: a cell above nHcutoffSF forms its star whether or not it cools down */
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+                above_cut = (CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS * HYDROGEN_MASSFRAC / PROTONMASS_CGS > All.nHcutoffSF);
+#ifdef GALSF_RESOLVEDISM_PHOTOION
+                if(CellP[i].Ionized > 0) {above_cut = 0;} /* the cut does not force ionised cells */
+#endif
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
+                if(resolvedism_popIII_cell(i)) {above_cut = 0;}
+#endif
+#endif
+                if(!above_cut) {flag=1;}
+                CellP[i].SFCooldown -= dtime; if(CellP[i].SFCooldown < 0) {CellP[i].SFCooldown = 0;}
+            }
 #endif
 
             if((flag == 0)&&(dtime>0))        /* active star formation (upon start-up, we need to protect against dt==0) */
@@ -746,6 +759,7 @@ void star_formation_parent_routine(void)
                 if(sf_channel != SF_CHANNEL_STELLA) {sf_event_mass.assign(1, M_drawn_imf); n_sf_event = (resolvedism_rng_uniform(&sf_rng) < prob);} else
 #endif
                 if(sf_one_star) {sf_event_mass.assign(1, M_drawn_imf); n_sf_event = 1;}
+                else if(IMF_AccretionModeParam == 1) {sf_event_mass.assign(1, M_drawn_imf); n_sf_event = (resolvedism_rng_uniform(&sf_rng) < prob);} /* mode 1: at most one star per cell and step */
                 else {
                     double sf_M_lo = DMAX(All.IMFSampleMinMass, 0.08);
 #ifdef GALSF_RESOLVEDISM_POPIII_STARS
@@ -915,7 +929,7 @@ void star_formation_parent_routine(void)
                             P[ns].MstarSampleIMF[1] = (double)i; /* store parent index for deferred tree insertion */
                             P[ns].MstarSampleIMF[3] = SF_LOG_TEMP(i); /* formation temperature [K] for SFinfo log */
                             CellP[i].IMFSpawnBlock = 1; /* block SF on this cell until density is recomputed */
-                            if(All.SFCooldownFreeFallFraction > 0) {CellP[i].SFCooldown = All.SFCooldownFreeFallFraction * sqrt(3.*M_PI / (32.*All.G * CellP[i].Density * All.cf_a3inv));} /* physical t_ff */
+                            if(All.SFCooldownFreeFallFraction > 0 && IMF_AccretionModeParam != 1) {CellP[i].SFCooldown = All.SFCooldownFreeFallFraction * sqrt(3.*M_PI / (32.*All.G * CellP[i].Density * All.cf_a3inv));} /* physical t_ff */
                             stars_spawned++; stars_awaiting_imf_draw++;
                         }
 #endif
@@ -1234,6 +1248,14 @@ void star_formation_parent_routine(void)
     All.FactorG0 = (m_young_tot / 0.03) / (All.Mgas0 / 4.0);
     if(ThisTask == 0) {printf("GHOSDT: Time=%.17g Mgas0=%.17g M_young=%.17g FactorG0=%.17g\n", All.Time, All.Mgas0, m_young_tot, All.FactorG0);}
 #endif
+
+#ifdef GALSF_RESOLVEDISM_CR_SIGMA_SFR
+    /* cosmic-ray rings: rebuild the annular Sigma_SFR here, in the same place and at the
+     * same cadence as GHOSDT updates FactorG0 -- once per step, after the loop over active
+     * particles, on every rank. It contains a collective Allreduce, so it must NOT be called
+     * from the per-cell chemistry path. The function self-limits to one rebuild per 1 Myr. */
+    cr_update_sigma_sfr();
+#endif
     if(tot_spawned > 0 || tot_converted > 0)
     {
         static long long cumul_spawned = 0; cumul_spawned += tot_spawned;
@@ -1516,5 +1538,81 @@ double ghosdt_hu21_sigma_sfr_ratio(void)
 {
     double sigma_sfr = All.FactorG0 * All.Mgas0 * UNIT_MASS_IN_SOLAR / 4.0e9 / ((boxSize_X * UNIT_LENGTH_IN_KPC) * (boxSize_Y * UNIT_LENGTH_IN_KPC)); /* Msun yr^-1 kpc^-2 */
     return sigma_sfr / HU21_SIGMA_SFR0;
+}
+#endif
+
+#ifdef GALSF_RESOLVEDISM_CR_SIGMA_SFR
+/* ---- Sigma_SFR in rings for the cosmic-ray ionisation rate ----
+ * Measured on the fly in annuli around the centre of the galaxy: width 500 pc, evaluated
+ * at 100 pc radial intervals, innermost at 250 pc, from the mass of stars formed within
+ * the previous 40 Myr, updated every 1 Myr.
+ * The annuli are therefore SLIDING and OVERLAPPING: 500 pc wide on a 100 pc grid, so each
+ * one spans five of the 100 pc bins we histogram into. See allvars.h for the constants and
+ * for the choices made where the prescription leaves them open. ISOLATED DISCS ONLY. */
+static double cr_ring_sigma_sfr[CR_SIGMA_SFR_ANN_NMAX];
+static double cr_ring_centre[3] = {0,0,0};
+static double cr_ring_last_update_myr = -1.0e30;
+static int    cr_ring_nann = 0;
+
+void cr_update_sigma_sfr(void)
+{
+    int i, j, k;
+    if(All.ComovingIntegrationOn)
+        endrun(918273); /* no cosmological version of the rings exists */
+
+    double t_myr = All.Time * UNIT_TIME_IN_MYR;
+    if(cr_ring_last_update_myr > -1.0e29 &&
+       (t_myr - cr_ring_last_update_myr) < CR_SIGMA_SFR_UPDATE_MYR) return;
+    cr_ring_last_update_myr = t_myr;
+
+    const int nw = (int)(CR_SIGMA_SFR_ANN_WIDTH_KPC / CR_SIGMA_SFR_ANN_STEP_KPC + 0.5); /* 5 bins */
+    cr_ring_nann = CR_SIGMA_SFR_ANN_NMAX; /* fixed: BoxSize is 0 for an isolated galaxy and would leave a single ring */
+
+    /* centre: mass-weighted centroid of the stellar component, so a drifting disc follows */
+    double com[4] = {0,0,0,0};
+    for(i = 0; i < NumPart; i++) {
+        if(P[i].Type != 4) continue;
+        com[0] += P[i].Mass * P[i].Pos[0]; com[1] += P[i].Mass * P[i].Pos[1];
+        com[2] += P[i].Mass * P[i].Pos[2]; com[3] += P[i].Mass;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, com, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if(com[3] > 0) { for(k = 0; k < 3; k++) cr_ring_centre[k] = com[k] / com[3]; }
+    else { cr_ring_centre[0] = 0.5*boxSize_X; cr_ring_centre[1] = 0.5*boxSize_Y; cr_ring_centre[2] = 0.5*boxSize_Z; }
+
+    /* young stellar mass on the 100 pc radial grid; cylindrical R, no z cut (inferred) */
+    const int nfine = cr_ring_nann + nw;
+    std::vector<double> fine((size_t)nfine, 0.0);
+    for(i = 0; i < NumPart; i++) {
+        if(P[i].Type != 4) continue;
+        double age_myr = evaluate_stellar_age_Gyr(i) * 1000.0;
+        if(age_myr < 0 || age_myr > CR_SIGMA_SFR_AGE_MYR) continue; /* hard cut, plain mass sum */
+        double dx = P[i].Pos[0] - cr_ring_centre[0], dy = P[i].Pos[1] - cr_ring_centre[1];
+        double R = sqrt(dx*dx + dy*dy) * UNIT_LENGTH_IN_KPC;
+        j = (int)(R / CR_SIGMA_SFR_ANN_STEP_KPC);
+        if(j < 0) j = 0;
+        if(j >= nfine) continue;
+        fine[(size_t)j] += P[i].Mass * UNIT_MASS_IN_SOLAR;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, fine.data(), nfine, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+    for(k = 0; k < cr_ring_nann; k++) {
+        double m = 0;
+        for(j = k; j < k + nw && j < nfine; j++) m += fine[(size_t)j];
+        double r_in = k * CR_SIGMA_SFR_ANN_STEP_KPC, r_out = r_in + CR_SIGMA_SFR_ANN_WIDTH_KPC;
+        double area = M_PI * (r_out*r_out - r_in*r_in); /* kpc^2 */
+        cr_ring_sigma_sfr[k] = (area > 0) ? m / (CR_SIGMA_SFR_AGE_MYR * 1.0e6) / area : 0;
+    }
+}
+
+/* xi_H before attenuation. Linear in Sigma_SFR (a choice, see allvars.h). No floor and no ceiling. */
+double cr_xi_H_sigma_sfr(int target)
+{
+    if(cr_ring_nann < 1) return 0;
+    double dx = P[target].Pos[0] - cr_ring_centre[0], dy = P[target].Pos[1] - cr_ring_centre[1];
+    double R = sqrt(dx*dx + dy*dy) * UNIT_LENGTH_IN_KPC;
+    int k = (int)((R - CR_SIGMA_SFR_ANN_RMIN_KPC) / CR_SIGMA_SFR_ANN_STEP_KPC + 0.5); /* nearest radius */
+    if(k < 0) k = 0;                                /* inside 250 pc: held at the innermost */
+    if(k >= cr_ring_nann) k = cr_ring_nann - 1;   /* beyond the outermost: held, never zero */
+    return CR_SIGMA_SFR_XI_H0 * cr_ring_sigma_sfr[k] / CR_SIGMA_SFR_NORM;
 }
 #endif

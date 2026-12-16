@@ -146,6 +146,43 @@ extern short int special_boundary_condition_xyz_def_outflow[3];
 #else
 #define ISRF_BACKGROUND_STRENGTH (All.InterstellarRadiationFieldStrength)
 #endif
+#ifdef GALSF_RESOLVEDISM_CR_SIGMA_SFR
+/* ---- cosmic-ray ionisation rate from the star formation surface density in rings ----
+ * ISOLATED DISCS ONLY. The geometry is galactocentric annuli; there is no cosmological
+ * version. The ring update refuses ComovingIntegrationOn.
+ *
+ * xi_H is the PRIMARY ATOMIC HYDROGEN ionisation rate. It is NOT a per-H2 rate:
+ * H -> H+ runs at 1.0 xi_H but H2 -> H2+ at 2.0 xi_H (Le Teuff+2000).
+ * Applying xi_H directly to H2 leaves the H2 rate a factor 2 low.
+ *
+ * Choices made here where the prescription leaves them open:
+ *  - the functional form of the Sigma_SFR scaling: xi_H is normalised to a solar
+ *    neighbourhood value, which implies a ratio, so linear is assumed (exponent 1).
+ *  - the attenuation's constant of proportionality. Continuity at NH0 forces
+ *    (N_H/1e20)^-0.423, equivalent to clamping the factor at 1 below the threshold.
+ *  - cylindrical vs spherical annuli, and any z cut. Cylindrical, no z cut, taken here
+ *    as the natural reading for a disc.
+ *  - behaviour inside the innermost radius and beyond the outermost annulus. Held at
+ *    the nearest evaluated value here, so xi_H never falls discontinuously to zero.
+ * NO floor and NO ceiling on xi_H are imposed.
+ * NO inverse scaling with the local gas surface density (unlike Kim+2024): it over-heats
+ * diffuse gas. Do not add one. */
+#define CR_SIGMA_SFR_XI_H0           3.0e-17  /* s^-1 at the normalisation Sigma_SFR; 0.15x Kim+2024,
+                                               * set so the H2 rate matches Obolentseva+2024.
+                                               * Already a deliberate downward revision -- do not raise. */
+#define CR_SIGMA_SFR_XI_H2_BRANCH    2.0      /* H2 -> H2+ per xi_H */
+#define CR_SIGMA_SFR_NORM            2.5e-3   /* Msun kpc^-2 yr^-1, solar neighbourhood (Kim+2024).
+                                               * NB our HU21_SIGMA_SFR0 is 2.4e-3 from Fuchs+2009 --
+                                               * different sources agreeing to 4%, not a discrepancy. */
+#define CR_SIGMA_SFR_AGE_MYR         40.0     /* hard lookback cut, plain mass sum, no weighting */
+#define CR_SIGMA_SFR_UPDATE_MYR      1.0      /* fixed interval, not tied to a timestep criterion */
+#define CR_SIGMA_SFR_ANN_WIDTH_KPC   0.5      /* annulus WIDTH */
+#define CR_SIGMA_SFR_ANN_STEP_KPC    0.1      /* evaluated every 100 pc: SLIDING, OVERLAPPING windows */
+#define CR_SIGMA_SFR_ANN_RMIN_KPC    0.25     /* innermost evaluation radius */
+#define CR_SIGMA_SFR_ANN_NMAX        256      /* ring buffer size; covers R <= 25.6 kpc at 0.1 kpc steps */
+#define CR_SIGMA_SFR_NH0             1.0e20   /* cm^-2, attenuation threshold, TOTAL N_H */
+#define CR_SIGMA_SFR_NH_SLOPE        (-0.423) /* Padovani+2009, Padovani+2022, after Brugaletta+2025 */
+#endif
 
 template<typename T> inline void nearest_xyz(Vec3<T>& v, int sign=1) { NEAREST_XYZ(v[0], v[1], v[2], sign); }
 

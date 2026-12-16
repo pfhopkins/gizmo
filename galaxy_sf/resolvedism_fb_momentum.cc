@@ -282,13 +282,33 @@ void particle2in_resolvedismFB_momentum(struct INPUT_STRUCT_NAME *in, int i, int
         double delta_solar[STBL_NELEM];
         for(int k = 0; k < STBL_NELEM; k++) {
             double cum_now  = stellar_elem_ej_wind_cumulative(logM, logZ, log_age_now,  k);
-            double cum_prev = stellar_elem_ej_wind_cumulative(logM, logZ, log_age_prev, k);
+            double cum_prev = (log_age_prev > 0) ? stellar_elem_ej_wind_cumulative(logM, logZ, log_age_prev, k) : 0; /* 0 = no deposit yet: the table is not zero at its first age (and is held below it), so the first deposit carries everything up to now */
             delta_solar[k] = cum_now - cum_prev;
             delta_sum += delta_solar[k];
         }
-        if(delta_sum <= 0 && dM_wind_solar > 0) { /* flat/stale table interval: use current surface composition */
-            delta_sum = 0;
-            for(int k = 0; k < STBL_NELEM; k++) {delta_solar[k] = stellar_surface_abundance(logM, logZ, log_age_now, k); delta_sum += delta_solar[k];}
+        /* The table difference gives the composition only where the table sees the mass that is deposited. dM is cum_table - (birth mass -
+         * current mass), so it also holds any excess of the star's mass over its birth mass. On a star's first deposits both cumulative
+         * values are ~0 and the differences are round-off of either sign (measured in WLM: +-6.6e-24 Msun in C and O, sum 6.5e-27, dM
+         * 7.5e-5 Msun); rescaled to dM they became +-0.077 Msun of single elements, which conserves every total and drives cells negative.
+         * (1) sum of the differences <= 1e-6 dM: not resolved, the surface composition is used (as for a flat interval).
+         * (2) resolved, but single elements negative (interpolation round-off of an element that barely changes): those are set to 0
+         *     and the rest keeps the table composition. More than 1e-10 of the sum clipped would mean the lookup is not monotone. */
+        if(dM_wind_solar > 0) {
+            static long n_unresolved = 0, n_clipped = 0;
+            if(!(delta_sum > 1.0e-6 * dM_wind_solar)) {
+                double table_sum = delta_sum; delta_sum = 0;
+                for(int k = 0; k < STBL_NELEM; k++) {delta_solar[k] = DMAX(stellar_surface_abundance(logM, logZ, log_age_now, k), 0.0); delta_sum += delta_solar[k];}
+                n_unresolved++;
+                if(n_unresolved <= 20 || n_unresolved % 1000 == 0) {printf("RESOLVEDISM WIND COMPOSITION: unresolved table interval no. %ld on task %d: star %llu M_init=%.3f log_age %.5f -> %.5f dM=%.4e Msun table sum=%.4e, surface composition used\n",
+                    n_unresolved, ThisTask, (unsigned long long)P[i].ID, pow(10., logM), log_age_prev, log_age_now, dM_wind_solar, table_sum);}
+            } else {
+                double clipped = 0; for(int k = 0; k < STBL_NELEM; k++) {if(delta_solar[k] < 0) {clipped -= delta_solar[k]; delta_solar[k] = 0;}}
+                if(clipped > 0) {
+                    delta_sum += clipped; n_clipped++;
+                    if(clipped > 1.0e-10 * delta_sum || n_clipped <= 5 || n_clipped % 1000 == 0) {printf("RESOLVEDISM WIND COMPOSITION: %snegative table differences set to 0, no. %ld on task %d: star %llu log_age %.5f -> %.5f clipped=%.4e of sum=%.4e Msun\n",
+                        (clipped > 1.0e-10 * delta_sum) ? "WARNING lookup not monotone, " : "", n_clipped, ThisTask, (unsigned long long)P[i].ID, log_age_prev, log_age_now, clipped, delta_sum);}
+                }
+            }
         }
         double scale = (delta_sum > 0 && dM_wind_solar > 0) ? dM_wind_solar / delta_sum : 0;
 #ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
