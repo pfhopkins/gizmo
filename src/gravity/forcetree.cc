@@ -517,12 +517,17 @@ double tree_lifetime_drift(void) {return g_tree_lifetime_drift;}
 
 static int force_exchange_pseudodata_total_leaves(int segments);
 static int force_exchange_pseudodata_preflight_local(int total_leaves);
-static std::vector<GpuPseudoTopNode> pseudo_top_pending;
+static bool pseudo_mirror_pending = false;
+static std::vector<GpuPseudoTopNode> pseudo_owned_nodes;
+static std::vector<GpuPseudoTopGeometry> pseudo_top_geometry;
 
-/* LET borrows the staged geometry between pseudo issue and complete. */
-const GpuPseudoTopNode *force_exchange_pseudodata_top_geometry()
+/* LET requests the compact geometry only if its orphan cover needs it. */
+const GpuPseudoTopGeometry *force_exchange_pseudodata_top_geometry()
 {
-    return NTopnodes > 0 && pseudo_top_pending.size() == size_t(NTopnodes) ? pseudo_top_pending.data() : nullptr;
+    if(!pseudo_mirror_pending || NTopnodes <= 0) {return nullptr;}
+    try {pseudo_top_geometry.resize(NTopnodes);}
+    catch(const std::bad_alloc &) {return nullptr;}
+    return gpu_gather_pseudo_top_geometry(pseudo_top_geometry.data()) ? nullptr : pseudo_top_geometry.data();
 }
 
 int force_treebuild(int npart, struct unbind_data *mp)
@@ -1631,84 +1636,7 @@ void force_insert_pseudo_particles(void)
 
 
 
-/*! Pseudo-particle exchange wire format.  Lifted to file scope so
- *  the issue/complete halves of force_exchange_pseudodata can share the type
- *  across the LET overlap window. */
-struct DomainNODE
-    {
-        Vec3<MyFloat> s;
-        Vec3<MyFloat> vs;
-        MyFloat mass;
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-        MyFloat gasmass;
-#endif
-        MyFloat hmax;
-        MyFloat hmax_per_type[6];   /* cross-rank per-type h band (mirror of Extnodes.hmax_per_type) */
-        /* The owner's sidelength for this top-leaf.  Every rank builds the top tree to the same
-           nominal geometry, but the owner may have grown this leaf to cover a particle it kept there
-           after the particle drifted out of the leaf's nominal cube.  That growth is not a function of
-           anything else on the wire -- unlike the drift growth, which every rank reproduces from vmax
-           by the same rule -- so without it a remote walk can accept the nominal box and be wrong. */
-        MyFloat len;
-        MyFloat vmax;
-        MyFloat divVmax;
-        long N_part;
-        MyFloat maxsoft;
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-        MyFloat cr_injection;
-#endif
-#ifdef RT_USE_GRAVTREE
-        MyFloat stellar_lum[N_RT_FREQ_BINS];
-#ifdef CHIMES_STELLAR_FLUXES
-        double chimes_stellar_lum_G0[CHIMES_LOCAL_UV_NBINS];
-        double chimes_stellar_lum_ion[CHIMES_LOCAL_UV_NBINS];
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-        Vec3<MyFloat> rt_source_lum_s;
-        Vec3<MyFloat> rt_source_lum_vs;
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-        SymmetricTensor2<MyFloat> tidal_tensorps_prevstep;
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-        Vec3<MyFloat> s_dm;
-        Vec3<MyFloat> vs_dm;
-        MyFloat mass_dm;
-#endif
-        unsigned int bitflags;
-#ifdef PAD_STRUCTURES
-        int pad[3];
-#endif
-    };
-
 #if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
-/* Sparse side-stream record for top-leaves with non-default sink moments:
- * avoids shipping 64-120 B of sink fields on >99.9% of dark top-leaves while
- * preserving value-identical unpacked Nodes[] moments across all configs. */
-struct DomainSINK
-    {
-        int leaf_idx;
-#ifdef SINK_PHOTONMOMENTUM
-        MyFloat sink_lum;
-        Vec3<MyFloat> sink_lum_grad;
-#endif
-#ifdef SINK_CALC_DISTANCES
-        MyFloat sink_mass;
-        Vec3<MyFloat> sink_pos;
-#if defined(SINK_NODE_MOTION_TRACKED)
-        int N_SINK;
-        Vec3<MyFloat> sink_vel;
-#ifdef SPECIAL_POINT_MOTION
-        Vec3<MyFloat> sink_acc;
-#endif
-#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-        MyFloat MaxFeedbackVel;
-#endif
-#endif
-#endif
-    };
-
 static inline bool domain_sink_is_default(const struct NODE &nd)
 {
 #ifdef SINK_PHOTONMOMENTUM
@@ -1731,28 +1659,6 @@ static inline bool domain_sink_is_default(const struct NODE &nd)
 #endif
 #endif
     return true;
-}
-
-static inline void domain_sink_set_default(struct NODE &nd)
-{
-#ifdef SINK_PHOTONMOMENTUM
-    nd.sink_lum = (MyFloat)0;
-    nd.sink_lum_grad = Vec3<MyFloat>{(MyFloat)0, (MyFloat)0, (MyFloat)1};
-#endif
-#ifdef SINK_CALC_DISTANCES
-    nd.sink_mass = (MyFloat)0;
-    nd.sink_pos = Vec3<MyFloat>{};
-#if defined(SINK_NODE_MOTION_TRACKED)
-    nd.N_SINK = 0;
-    nd.sink_vel = Vec3<MyFloat>{};
-#ifdef SPECIAL_POINT_MOTION
-    nd.sink_acc = Vec3<MyFloat>{};
-#endif
-#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-    nd.MaxFeedbackVel = (MyFloat)0;
-#endif
-#endif
-#endif
 }
 
 static std::vector<struct DomainSINK> pseudo_sink_local_pending;
@@ -1868,16 +1774,23 @@ static int force_exchange_pseudodata_total_leaves(int segments)
 
 static int force_exchange_pseudodata_preflight_local(int total_leaves)
 {
-    pseudo_top_pending.clear();
-    if(gpu_gravity_tree_host_aos_stale()) {
-        try {pseudo_top_pending.resize((size_t)NTopnodes);}
-        catch(const std::bad_alloc &) {endrun(90000075); return 1;}
-        const int base = All.TreeNodeIndexBase;
-        for(int i = 0; i < NTopleaves; ++i) {
-            const int k = DomainNodeIndex[i] - base;
-            if(k < 0 || k >= NTopnodes) {endrun(90000075); return 1;}
-        }
-        if(gpu_exchange_pseudo_top_slice(pseudo_top_pending.data(), 0)) {endrun(90000075); return 1;}
+    pseudo_mirror_pending = gpu_gravity_tree_host_aos_stale();
+    if(pseudo_mirror_pending) {
+        try {
+            std::vector<int> slots;
+            const int base = All.TreeNodeIndexBase, segments = All.DomainSegmentsPerRank;
+            for(int m = 0; m < segments; ++m) {
+                const int seg = ThisTask * segments + m;
+                for(int i = DomainStartList[seg]; i <= DomainEndList[seg]; ++i) {
+                    slots.push_back(DomainNodeIndex[i] - base);
+                }
+            }
+            pseudo_owned_nodes.resize(slots.size());
+            if(gpu_gather_owned_pseudo_nodes(slots.data(), pseudo_owned_nodes.data(), (int)slots.size())) {
+                endrun(90000075);
+                return 0;
+            }
+        } catch(const std::bad_alloc &) {endrun(90000075); return 0;}
     }
 
     pseudo_preflight_leaves = total_leaves;
@@ -1962,9 +1875,9 @@ static void force_exchange_pseudodata_post(int blocking, int already_preflighted
             i <= DomainEndList[ThisTask * segments + m]; i++)
         {
             const int no = DomainNodeIndex[i];
-            struct DomainNODE &dm = DomainMoment[pos++];
-
-            const auto *staged = pseudo_top_pending.empty() ? nullptr : &pseudo_top_pending[no - All.TreeNodeIndexBase];
+            struct DomainNODE &dm = DomainMoment[pos];
+            const auto *staged = pseudo_mirror_pending ? &pseudo_owned_nodes[pos - pseudo_elem_offset_pending[ThisTask]] : nullptr;
+            ++pos;
             const NODE &node = staged ? staged->node : Nodes[no];
             const extNODE &ext = staged ? staged->ext : Extnodes[no];
             /* read out the multipole moments from the local base cells */
@@ -2160,10 +2073,9 @@ int force_exchange_pseudodata_complete(void)
      * (1) so the caller skips the foreign-moment scatter/finalize/resum -- which would run
      * on un-exchanged moments and could itself fatal hard-exit in let_finalize -- and
      * drains at the next poll. */
-    std::vector<GpuPseudoTopNode> top;
-    top.swap(pseudo_top_pending);
     if(DomainMoment_pending == NULL) {endrun(90000076); return 1;}
-    const bool mirror_only = !top.empty() && gpu_gravity_tree_host_aos_stale();
+    const bool mirror_only = pseudo_mirror_pending && gpu_gravity_tree_host_aos_stale();
+    pseudo_mirror_pending = false;
     struct DomainNODE *DomainMoment = DomainMoment_pending;
 
     while(pseudo_rd_active)
@@ -2217,118 +2129,69 @@ int force_exchange_pseudodata_complete(void)
      * being walked here are the ones that were current at issue time. */
     const int segments = pseudo_segments_pending;
     const int *elem_ro = pseudo_elem_offset_pending;
+    int scatter_failed = 0;
+    if(mirror_only && NTask > 1) {
+        try {
+            std::vector<GpuPseudoForeignSlot> slots;
+            const int own_count = (int)pseudo_owned_nodes.size();
+            slots.reserve(force_exchange_pseudodata_total_leaves(segments) - own_count);
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+            std::vector<int> sink_by_leaf;
+            if(!pseudo_sink_global_pending.empty()) {
+                sink_by_leaf.assign(NTopleaves, -1);
+                for(size_t j = 0; j < pseudo_sink_global_pending.size(); ++j) {
+                    const int leaf = pseudo_sink_global_pending[j].leaf_idx;
+                    if(leaf >= 0 && leaf < NTopleaves) {sink_by_leaf[leaf] = (int)j;}
+                }
+            }
+#endif
+            for(int ta = 0; ta < NTask; ++ta) {
+                if(ta == ThisTask) {continue;}
+                for(int m = 0; m < segments; ++m) {
+                    const int seg = ta * segments + m;
+                    for(int i = DomainStartList[seg]; i <= DomainEndList[seg]; ++i) {
+                        slots.push_back({DomainNodeIndex[i] - All.TreeNodeIndexBase
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+                                        , sink_by_leaf.empty() ? -1 : sink_by_leaf[i]
+#endif
+                                        });
+                    }
+                }
+            }
+            scatter_failed = gpu_scatter_foreign_pseudo_nodes(slots.data(), DomainMoment,
+                elem_ro[ThisTask], own_count, (int)slots.size()
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+                , pseudo_sink_global_pending.data(), pseudo_sink_global_pending.size()
+#endif
+                );
+        } catch(const std::bad_alloc &) {scatter_failed = 1;}
+    } else if(!mirror_only) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
 #endif
-    for(int ta = 0; ta < NTask; ta++)
-    {
-        if(ta == ThisTask) {continue;}
-        int pos = elem_ro[ta];
-        for(int m = 0; m < segments; m++)
-            for(int i = DomainStartList[ta * segments + m]; i <= DomainEndList[ta * segments + m]; i++)
-            {
-                const struct DomainNODE &dm = DomainMoment[pos++];
-                const int no = DomainNodeIndex[i];
-
-                auto *staged = mirror_only ? &top[no - All.TreeNodeIndexBase] : nullptr;
-                if(staged) {staged->publish = true;}
-                NODE &node = staged ? staged->node : Nodes[no];
-                extNODE &ext = staged ? staged->ext : Extnodes[no];
-
-                node.u.d.s = dm.s;
-                ext.vs = dm.vs;
-                node.u.d.mass = dm.mass;
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-                node.gasmass = dm.gasmass;
-#endif
-                ext.hmax = dm.hmax;
-                for(int t = 0; t < 6; t++) ext.hmax_per_type[t] = dm.hmax_per_type[t];
-                /* The receiver's own copy is the nominal cube, so the maximum is the owner's value;
-                   taken as a maximum rather than an assignment so the node can only ever bound more
-                   of its contents, never less. */
-                if(dm.len > node.len) {node.len = dm.len;}
-                ext.vmax = dm.vmax;
-                ext.divVmax = dm.divVmax;
-                node.N_part = dm.N_part;
-                /* The type-presence bits mean "present AND owned here"; this top-leaf is
-                 * another rank's, so ours are cleared rather than imported.  The remote
-                 * multiple-particles bit is the only thing taken from the wire. */
-                node.u.d.bitflags = (node.u.d.bitflags
-                                            & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
-                                         | (dm.bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
-#ifdef STELLAR_DILATION_LOCAL_FRAME
-                node.u.d.bitflags &= ~(1u << BITFLAG_PURE_TYPE4_NODE);
-                if(NODE_TYPE_PRESENCE(dm.bitflags) == (1u << 4)) {
-                    node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+        for(int ta = 0; ta < NTask; ++ta) {
+            if(ta == ThisTask) {continue;}
+            int pos = elem_ro[ta];
+            for(int m = 0; m < segments; ++m) {
+                const int seg = ta * segments + m;
+                for(int i = DomainStartList[seg]; i <= DomainEndList[seg]; ++i) {
+                    const int no = DomainNodeIndex[i];
+                    pseudo_apply_domain_moment(Nodes[no], Extnodes[no], DomainMoment[pos++]);
                 }
-#endif
-                node.maxsoft = dm.maxsoft;
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-                node.cr_injection = dm.cr_injection;
-#endif
-#ifdef RT_USE_GRAVTREE
-                int k; for(k=0;k<N_RT_FREQ_BINS;k++) {node.stellar_lum[k] = dm.stellar_lum[k];}
-#ifdef CHIMES_STELLAR_FLUXES
-                for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
-                {
-                    node.chimes_stellar_lum_G0[k] = dm.chimes_stellar_lum_G0[k];
-                    node.chimes_stellar_lum_ion[k] = dm.chimes_stellar_lum_ion[k];
-                }
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-                node.rt_source_lum_s = dm.rt_source_lum_s;
-                ext.rt_source_lum_vs = dm.rt_source_lum_vs;
-#endif
-#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
-                domain_sink_set_default(node);
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-                node.tidal_tensorps_prevstep = dm.tidal_tensorps_prevstep;
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-                node.s_dm = dm.s_dm;
-                node.mass_dm = dm.mass_dm;
-                ext.vs_dm = dm.vs_dm;
-#endif
             }
+        }
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+        for(const auto &ds : pseudo_sink_global_pending) {
+            if(ds.leaf_idx < 0 || ds.leaf_idx >= NTopleaves || DomainTask[ds.leaf_idx] == ThisTask) {continue;}
+            pseudo_apply_domain_sink(Nodes[DomainNodeIndex[ds.leaf_idx]], ds);
+        }
+#endif
     }
 #if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
-    if(pseudo_sink_valid_pending)
-    {
-        for(size_t sk = 0; sk < pseudo_sink_global_pending.size(); sk++)
-        {
-            const struct DomainSINK &ds = pseudo_sink_global_pending[sk];
-            if(ds.leaf_idx < 0 || ds.leaf_idx >= NTopleaves || DomainTask[ds.leaf_idx] == ThisTask) {continue;}
-            const int no = DomainNodeIndex[ds.leaf_idx];
-            auto *staged = mirror_only ? &top[no - All.TreeNodeIndexBase] : nullptr;
-            NODE &node = staged ? staged->node : Nodes[no];
-#ifdef SINK_PHOTONMOMENTUM
-            node.sink_lum = ds.sink_lum;
-            node.sink_lum_grad = ds.sink_lum_grad;
-#endif
-#ifdef SINK_CALC_DISTANCES
-            node.sink_mass = ds.sink_mass;
-            node.sink_pos = ds.sink_pos;
-#if defined(SINK_NODE_MOTION_TRACKED)
-            node.sink_vel = ds.sink_vel;
-            node.N_SINK = ds.N_SINK;
-#ifdef SPECIAL_POINT_MOTION
-            node.sink_acc = ds.sink_acc;
-#endif
-#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-            node.MaxFeedbackVel = ds.MaxFeedbackVel;
-#endif
-#endif
-#endif
-        }
-    }
     pseudo_sink_local_pending.clear();
     pseudo_sink_global_pending.clear();
     pseudo_sink_valid_pending = 0;
 #endif
-
-    const int scatter_failed = mirror_only && NTask > 1 && gpu_exchange_pseudo_top_slice(top.data(), 1);
     if(scatter_failed) {endrun(90000073);}
 
     /* Free count/offset/payload buffers in strict LIFO order. */

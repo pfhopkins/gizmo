@@ -825,7 +825,8 @@ static int raise_chain_motion_bound(int i, int stop_at_bounded)
 void gravity_note_motion_bound(const int *idx, int n)
 {
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
-    gpu_gravity_tree_ensure_host_aos("gravity_note_motion_bound");
+    if(gpu_gravity_tree_host_aos_stale() && gpu_raise_tree_motion_bounds_from_host(idx, n)) {return;}
+    if(!gpu_gravity_tree_ensure_host_aos("gravity_note_motion_bound")) {return;}
     pending_topnodes_ensure();
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     int any_changed = 0;

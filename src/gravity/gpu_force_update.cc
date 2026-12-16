@@ -1789,6 +1789,11 @@ extern "C" void gpu_force_update_hmax_release(void)
 
 namespace {
 
+struct HostMotionBound {
+    int id;
+    MyFloat speed;
+};
+
 int *motion_bound_scratch = nullptr;
 size_t motion_bound_capacity = 0;
 
@@ -1800,7 +1805,7 @@ void gpu_step_motion_bound_release()
     motion_bound_capacity = 0;
 }
 
-bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
+static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool host_input)
 {
     if(!count || !Father || !Nodes || !Extnodes) {return true;}
 #ifndef USE_TIMESTEP_DILATION_FOR_ZOOMS
@@ -1808,12 +1813,15 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
 #endif
     if(!ids || !gpu_father_is_shared_ptr(Father)) {return false;}
     const bool mirror = gpu_gravity_tree_mirror_canonical();
-    if(!mirror && gpu_gravity_tree_host_aos_stale()) {return false;}
+    if(!mirror && (host_input || gpu_gravity_tree_host_aos_stale())) {return false;}
     const auto tree = mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
     const int base = All.TreeNodeIndexBase;
     const int top_cap = IMAX(NTopnodes, 1);
     const int changed_cap = (int)std::min<long long>(Numnodestree, 64LL * count);
-    const size_t want = size_t(changed_cap) + top_cap + 4;
+    const size_t scratch_bytes = (size_t(changed_cap) + top_cap + 4) * sizeof(int);
+    const size_t host_off = (scratch_bytes + alignof(HostMotionBound) - 1) & ~(size_t(alignof(HostMotionBound)) - 1);
+    const size_t want = host_input ? (host_off + size_t(count) * sizeof(HostMotionBound)) / sizeof(int)
+                                   : scratch_bytes / sizeof(int);
     if(want > motion_bound_capacity) {
         if(!gizmo_device_has_room(want * sizeof(int), 0.5)) {return false;}
         auto *fresh = static_cast<int *>(gizmo_gpu_alloc_shared(want * sizeof(int), "step_motion_bound_nodes"));
@@ -1826,6 +1834,14 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
     status[0] = status[1] = status[2] = status[3] = 0;
     int *top = status + 4, *changed = top + top_cap;
     const int stamp = ++GlobFlag, nslots = IMIN(NumPart, All.TreeParticleSlots);
+    auto *host_bounds = host_input ? reinterpret_cast<HostMotionBound *>(
+        reinterpret_cast<unsigned char *>(status) + host_off) : nullptr;
+    if(host_input) {
+        for(int k = 0; k < count; ++k) {
+            const int i = ids[k];
+            host_bounds[k] = {i, (i >= 0 && i < nslots) ? (MyFloat)particle_motion_speed_bound(i, P, CellP) : MyFloat(0)};
+        }
+    }
     auto *p = P;
     auto *cell = CellP;
     auto *fathers = Father;
@@ -1833,13 +1849,14 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
     auto *ext = Extnodes;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     Kokkos::parallel_for("step_raise_tree_motion", count, KOKKOS_LAMBDA(int k) {
-        const int i = ids[k];
+        const int i = host_input ? host_bounds[k].id : ids[k];
         if(i < 0 || i >= nslots) {return;}
-        const MyFloat speed = raise_velocity ? (MyFloat)particle_motion_speed_bound(i, p, cell) : 0.;
+        const MyFloat speed = host_input ? host_bounds[k].speed :
+            (raise_velocity ? (MyFloat)particle_motion_speed_bound(i, p, cell) : 0.);
         MyFloat growth = 0.;
         bool raise_growth = false;
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-        if(p[i].Mass > 0 && particle_radius_drifts_with_divergence_P(i, p)) {
+        if(!host_input && p[i].Mass > 0 && particle_radius_drifts_with_divergence_P(i, p)) {
             growth = particle_radius_growth_rate(i, p);
             raise_growth = isfinite(growth);
             if(!raise_growth) {Kokkos::atomic_store(status + 3, 1);}
@@ -1877,6 +1894,16 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
     }
     gravity_publish_motion_leaves(top, IMIN(status[2], top_cap), status[0] != 0);
     return true;
+}
+
+bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
+{
+    return step_raise_tree_bounds(ids, count, raise_velocity, false);
+}
+
+bool gpu_raise_tree_motion_bounds_from_host(const int *ids, int count)
+{
+    return step_raise_tree_bounds(ids, count, true, true);
 }
 
 extern "C" int gpu_force_update_hmax_local(void)
