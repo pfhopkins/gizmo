@@ -406,6 +406,7 @@ static constexpr int GX_SENDER_LANE_CAP = 32;
  * GPU envelope. */
 struct gx_walk_export_device_result {
     struct gx_export_envelope_t *envelopes_pin;
+    const struct gx_export_envelope_t *envelopes_device;
     int *send_counts_pin;
     int *send_displs_pin;
     long n_envelopes;
@@ -415,6 +416,7 @@ struct gx_walk_export_device_result {
     int decline_reason;
     int retry_queries;
     int retry_reach_queries;
+    int fb3_indexed_rows;
     bool widened_tree;
 };
 
@@ -425,7 +427,8 @@ int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           unsigned int supply_mask, int search_mode,
                           mode_b_radius_policy_t radius_policy,
                           double j_radius_scale, double safety_factor,
-                          struct gx_walk_export_device_result *out, bool queries_device);
+                          struct gx_walk_export_device_result *out, bool queries_device,
+                          struct gx_export_envelope_t *send_window = nullptr, size_t window_records = 0);
 void gx_device_sender_result_release(struct gx_walk_export_device_result *out);
 struct gx_candidate_row {
     const struct gx_export_envelope_t *envelope;
@@ -483,7 +486,10 @@ int gx_device_receiver_last_diag(void);
    j_to_pool / npart_bound map a local particle index to its slot in the supply
    pool (negative = not in the pool). radius_policy and the product of
    j_radius_scale and safety_factor determine the symmetric discovery reach.
-   The shared accept receives those arguments unchanged. */
+   The shared accept receives those arguments unchanged. For a device envelope
+   window, envelope_displs_host provides its host peer boundaries. The caller
+   takes ownership of device_send_slots on completion and receives host counts
+   by peer. Declining this mode leaves the original window available to replay. */
 int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n_env,
                             const int *envelope_peer,
                             unsigned int supply_mask, int search_mode,
@@ -491,7 +497,10 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             double j_radius_scale, double safety_factor,
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set,
-                            uint64_t supply_cache_epoch = 0);
+                            uint64_t supply_cache_epoch = 0,
+                            const int *envelope_displs_host = nullptr,
+                            int **device_send_slots = nullptr, int *device_send_counts = nullptr,
+                            long *device_send_size = nullptr);
 
 /* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its
    reverse map, selected on the device where P[] lives, so the host reads no particle record for it.  Fills

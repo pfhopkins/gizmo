@@ -115,6 +115,10 @@ struct SourceReachSplitPrep {
  * owned by the source-reach map and remains valid until the next map rebuild or
  * release.  Keeping this interface host-only is intentional: the GPU TU uploads
  * these POD ranges into its persistent mirrors. */
+struct SourceReachReverseSpan {
+    int own_slot, first, count;  /* active range in level 2 */
+};
+
 struct SourceReachDeviceSnapshot {
     struct TopWalkNode {
         double center[3];
@@ -144,6 +148,9 @@ struct SourceReachDeviceSnapshot {
     int n_leaf_to_own_slot;
     const ReachEntry *recv;
     int64_t n_recv;
+    const SourceReachReverseSpan *reverse_spans;
+    const SourceReachFallbackCluster *reverse_l1, *reverse_l2;
+    int n_reverse_spans, n_reverse_l1, n_reverse_l2;
     const SourceReachRemoteLeafPrep *remote;
     const int *fallback_leaves;
     int fallback_count;

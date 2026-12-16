@@ -119,6 +119,9 @@ struct SplitPrepCache {
     int valid = 0;
 };
 SplitPrepCache g_split_prep_cache;
+std::vector<SourceReachReverseSpan> g_reverse_spans;
+std::vector<SourceReachFallbackCluster> g_reverse_l1, g_reverse_l2;
+bool g_reverse_built = false;
 
 /* Room the lists leave for a member's radius to rise other than by drift (the density update sets a new one at the time of the
  * build): a member is listed as if its radius were this factor larger, so a rise within it keeps the map valid.  Larger lists
@@ -846,6 +849,10 @@ inline bool by_u_then_t(const SourceReachEntry &a, const SourceReachEntry &b) {r
 
 void release_all(void)
 {
+    std::vector<SourceReachReverseSpan>().swap(g_reverse_spans);
+    std::vector<SourceReachFallbackCluster>().swap(g_reverse_l1);
+    std::vector<SourceReachFallbackCluster>().swap(g_reverse_l2);
+    g_reverse_built = false;
     g_valid = 0;
     g_build_hmax_gen = -1;
     __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
@@ -1789,6 +1796,7 @@ const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_ma
     {
         return g_split_prep_cache.prep;
     }
+    g_reverse_built = false;
     source_reach_map_build_split_prep(g_split_prep_cache.prep, type_mask, j_reach_scale);
     g_split_prep_cache.build_gen     = g_build_gen;
     g_split_prep_cache.stale_epoch   = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
@@ -1798,6 +1806,109 @@ const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_ma
     g_split_prep_cache.j_reach_scale = j_reach_scale;
     g_split_prep_cache.valid         = g_split_prep_cache.prep.valid;
     return g_split_prep_cache.prep;
+}
+
+/* Entries are already sorted by remote Peano leaf. Cluster contiguous ranges
+ * in that order and retain the original entry predicate at the bottom. Covers
+ * live in unwrapped coordinates. Taking the periodic image of their union
+ * also covers children that cross a seam, including covers wider than a box. */
+static void source_reach_build_reverse_index(const SourceReachSplitPrep &prep)
+{
+    g_reverse_built = true;
+    g_reverse_spans.clear(); g_reverse_l1.clear(); g_reverse_l2.clear();
+#if !(defined(BOX_SHEARING) && BOX_SHEARING > 1)
+    constexpr size_t budget = 4u << 20;
+    constexpr int fanout = SOURCE_REACH_FB_CLUSTER_FANOUT;
+    size_t bytes = 0, nspan = 0, nl1 = 0, nl2 = 0;
+    auto groups = [](long long n) {return (n + fanout - 1) / fanout;};
+    try {
+        for(const auto &own : g_own) {
+            const auto n = own.recv_end - own.recv_first;
+            if(n <= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {continue;}
+            const size_t a = groups(n), b = groups(a);
+            const size_t extra = sizeof(SourceReachReverseSpan) + (a + b) * sizeof(SourceReachFallbackCluster);
+            if(extra > budget - bytes) {break;}
+            bytes += extra;
+            ++nspan; nl1 += a; nl2 += b;
+        }
+        if(nspan == 0) {return;}
+        /* Release previous capacities before growing to keep the peak bounded. */
+        if(nspan > g_reverse_spans.capacity() || nl1 > g_reverse_l1.capacity() || nl2 > g_reverse_l2.capacity()) {
+            std::vector<SourceReachReverseSpan>().swap(g_reverse_spans);
+            std::vector<SourceReachFallbackCluster>().swap(g_reverse_l1);
+            std::vector<SourceReachFallbackCluster>().swap(g_reverse_l2);
+            g_reverse_spans.reserve(nspan); g_reverse_l1.reserve(nl1); g_reverse_l2.reserve(nl2);
+        }
+        auto entry_bounds = [&](int i, int d, double &lo, double &hi) {
+            const auto &e = g_recv[i];
+            const auto &rp = prep.remote[e.t_leaf];
+            double reach = -1.0;
+            for(int t = 0; t < 6; ++t) {
+                if(prep.type_mask & (1u << t)) {reach = std::max(reach, (double)e.reach[t]);}
+            }
+            const double grown = grown_radius(reach, rp.growth);
+            if(reach < 0.0 || rp.fallback || !(rp.node_h > 0.0)) {
+                lo = hi = rp.center[d];
+            } else if(!(grown >= 0.0)) {
+                lo = rp.center[d] - (rp.half_len + rp.node_h);
+                hi = rp.center[d] + (rp.half_len + rp.node_h);
+            } else {
+                const double center = rp.center[d] + 0.5 * ((double)e.lo[d] + (double)e.hi[d]);
+                double half = 0.5 * ((double)e.hi[d] - (double)e.lo[d]) + rp.widen;
+                half += 1.e-12 * (fabs(rp.center[d]) + half);
+                const double expanded = half + prep.j_reach_scale * grown;
+                lo = center - expanded;
+                hi = center + expanded;
+            }
+        };
+        auto add_cover = [](auto &level, int first, int count, auto bounds) {
+            SourceReachFallbackCluster c{};
+            c.first = first;
+            c.count = count;
+            for(int d = 0; d < 3; ++d) {
+                double lo = INFINITY, hi = -INFINITY;
+                for(int k = first; k < first + count; ++k) {
+                    double a, b;
+                    bounds(k, d, a, b);
+                    if(!std::isfinite(a) || !std::isfinite(b) || a > b) {
+                        /* An unbounded child opens this entire cover. */
+                        c.half_ext[0] = -1.0;
+                        level.push_back(c);
+                        return;
+                    }
+                    lo = std::min(lo, a);
+                    hi = std::max(hi, b);
+                }
+                c.center[d] = lo + 0.5 * (hi - lo);
+                const double half = std::max(c.center[d] - lo, hi - c.center[d]);
+                c.half_ext[d] = nextafter(half + 1.e-12 * (fabs(lo) + fabs(hi) + half), INFINITY);
+            }
+            level.push_back(c);
+        };
+        auto child_bounds = [&](int i, int d, double &lo, double &hi) {
+            const auto &c = g_reverse_l1[i];
+            lo = c.half_ext[0] < 0.0 ? -INFINITY : c.center[d] - c.half_ext[d];
+            hi = c.half_ext[0] < 0.0 ? INFINITY : c.center[d] + c.half_ext[d];
+        };
+        for(size_t slot = 0; slot < g_own.size() && g_reverse_spans.size() < nspan; ++slot) {
+            const auto &own = g_own[slot];
+            if(own.recv_end - own.recv_first <= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {continue;}
+            const int low = (int)g_reverse_l1.size(), high = (int)g_reverse_l2.size();
+            for(int i = (int)own.recv_first; i < own.recv_end; i += fanout) {
+                add_cover(g_reverse_l1, i, (int)std::min<long long>(fanout, own.recv_end - i), entry_bounds);
+            }
+            const int end = (int)g_reverse_l1.size();
+            for(int i = low; i < end; i += fanout) {
+                add_cover(g_reverse_l2, i, std::min(fanout, end - i), child_bounds);
+            }
+            g_reverse_spans.push_back({(int)slot, high, (int)g_reverse_l2.size() - high});
+        }
+    } catch(const std::bad_alloc &) {
+        g_reverse_spans.clear(); g_reverse_l1.clear(); g_reverse_l2.clear();
+    }
+#else
+    (void)prep;
+#endif
 }
 
 int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
@@ -1817,6 +1928,13 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
     out->n_leaf_to_own_slot = (int) g_leaf_to_own_slot.size();
     out->recv = reinterpret_cast<const SourceReachDeviceSnapshot::ReachEntry *>(g_recv.data());
     out->n_recv = (int64_t) g_recv.size();
+    if(!g_reverse_built) {source_reach_build_reverse_index(prep);}
+    out->reverse_spans = g_reverse_spans.data();
+    out->reverse_l1 = g_reverse_l1.data();
+    out->reverse_l2 = g_reverse_l2.data();
+    out->n_reverse_spans = (int)g_reverse_spans.size();
+    out->n_reverse_l1 = (int)g_reverse_l1.size();
+    out->n_reverse_l2 = (int)g_reverse_l2.size();
     out->remote = prep.remote.data();
     out->fallback_leaves = prep.fallback_leaves.empty() ? nullptr : prep.fallback_leaves.data();
     out->fallback_count = (int) prep.fallback_leaves.size();

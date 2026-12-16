@@ -25,6 +25,7 @@
 
 #include <mpi.h>
 #include <memory>
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,7 @@
 #include "ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: shared accept, wraps via the canonical macros */
 #include "ghost_writeback.h"     /* ghost_get_num_local (bounded fine-tree walk) */
 #include "ghost_exchange_spec.h"
+#include "../hydro/hydro_corridor.h"
 #include "mode_b_local_walker.h"
 #include "source_reach_map.h"   /* demand gate: a flood seen here requests the map */
 #ifdef _OPENMP
@@ -98,6 +100,9 @@ struct GxCorridorDiag {
     long long recv_gpu_dec_undrift = 0, recv_gpu_dec_other = 0;
     long long gpu_sender_ok = 0, gpu_sender_declined = 0, gpu_sender_fb_q = 0, vol_aborts = 0;
     long long sender_declines[GX_SENDER_DECLINE_COUNT] = {};
+    long long fb3_indexed_rows = 0;
+    long long fullrec_win_ok = 0, fullrec_rounds = 0, lazy_prov_skips = 0;
+    double forward_s = 0, reverse_s = 0;
     long long sender_widened = 0, sender_retry = 0, sender_retry_reach = 0;
     double sender_walk = 0, env_mpi = 0, recv_gpu = 0, recv_host_walk = 0;
     double accept_rows = 0, payload_mpi = 0;
@@ -206,6 +211,9 @@ static void gx_corridor_diag_report()
            d.rev_win_ok, d.rev_win_rounds, d.rev_fallback, (double)d.rev_win_bytes * 1e-9, d.recv_gpu_undrift_dev,
            d.caller_calls[0], d.caller_calls[1], d.caller_calls[2], d.caller_s[0], d.caller_s[1], d.caller_s[2],
            (double)d.caller_bytes[0] * 1e-9, (double)d.caller_bytes[1] * 1e-9, (double)d.caller_bytes[2] * 1e-9);
+    printf("..gi_corridor_win (rank0 cum): fullrec_win_ok=%lld fullrec_rounds=%lld lazy_prov_skips=%lld "
+           "forward_s=%.6f reverse_payload_s=%.6f\n",
+           d.fullrec_win_ok, d.fullrec_rounds, d.lazy_prov_skips, d.forward_s, d.reverse_s);
     printf("..gi_corridor_skew (cum s rank0/mean/max, counts rank0/max, calls=%lld): "
            "sender_walk=%.6f/%.6f/%.6f env_prep=%.6f/%.6f/%.6f recv_gpu=%.6f/%.6f/%.6f post_pay=%.6f/%.6f/%.6f "
            "gpu_sender_ok=%lld/%lld gpu_sender_declined=%lld/%lld gpu_sender_fb_q=%lld/%lld vol_aborts=%lld/%lld\n",
@@ -215,10 +223,10 @@ static void gx_corridor_diag_report()
            local_times[3], sum_times[3] / NTask, max_times[3],
            local_counts[0], max_counts[0], local_counts[1], max_counts[1],
            local_counts[2], max_counts[2], local_counts[3], max_counts[3]);
-    printf("..gi_corridor_sender (rank sum, cumulative): setup=%lld tree_view=%lld tree_time=%lld "
-           "reach=%lld reach_upload=%lld widened=%lld retry_rows=%lld retry_reach_rows=%lld\n",
+    printf("..gi_corridor_sender (cumulative, rank sum except fb3_indexed_rows rank0): setup=%lld tree_view=%lld tree_time=%lld "
+           "reach=%lld reach_upload=%lld widened=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld\n",
            global_sender[0], global_sender[1], global_sender[2], global_sender[3],
-           global_sender[4], global_sender[5], global_sender[6], global_sender[7]);
+           global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -235,6 +243,7 @@ static int GhostPreviousEpochHighWater = 0;
 /* Ghost provenance map: for each ghost particle, the home MPI rank and index.
    Used by ghost_writeback to reverse-communicate j-particle modifications.
    Allocated with malloc (not mymalloc) to avoid stack ordering issues. */
+static std::mutex g_home_materialize_mutex;
 static int *ghost_home_rank_map = NULL;     /* [NumGhostParticles] home MPI rank */
 static int *ghost_home_index_map = NULL;    /* [NumGhostParticles] home P[]/CellP[] index */
 static int *ghost_wb_recv_count = NULL;     /* [NTask] ghosts received from each rank */
@@ -340,6 +349,7 @@ static void ghost_send_set_build(ghost_send_set_t *s, const int *send_idx, int n
     s->n_sorted = n_u;
 }
 
+static int *g_ghost_send_home_dev = nullptr;
 static int *ghost_send_home_idx = NULL;     /* [ghost_send_home_count] exported local indices, send order */
 static int  ghost_send_home_count = 0;      /* == total_send at last import */
 static ghost_send_set_t ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0}; /* lazy O(n_exported) membership set for compact HBM transport */
@@ -773,6 +783,12 @@ static inline int ghost_particle_slots_fit(long long required)
     return 1;
 }
 
+KOKKOS_INLINE_FUNCTION
+static bool gx_send_slot_has_gas(const particle_data *particles, int slot, int gas_count)
+{
+    return particles[slot].Type == 0 && slot < gas_count;
+}
+
 /* SSOT for "what a send slot contains": one exported particle's P (+ gas CellP,
    zeroed for non-gas). Used by BOTH import pack loops and ghost_refresh_values()
    so the refresh cannot drift from import. src_P/src_CellP are the value source
@@ -784,7 +800,7 @@ static inline void gx_pack_send_slot(const struct particle_data *src_P,
                                      struct gas_cell_data *dst_CellP)
 {
     *dst_P = src_P[j];
-    if(src_P[j].Type == 0 && j < N_gas) *dst_CellP = src_CellP[j];
+    if(gx_send_slot_has_gas(src_P, j, N_gas)) *dst_CellP = src_CellP[j];
     else                                memset(dst_CellP, 0, sizeof(struct gas_cell_data));
 }
 
@@ -1230,7 +1246,94 @@ struct GxMpiBufferUse {
    the owner index never needs an exchange of its own.  The GPU-direct side moves through the fixed
    64 MiB x 2 GizmoLetMpiWindows (phase-exclusive with LET/domain; no grow_mpi_direct), in rounds
    sized by the payload probe so every rank's round fits one window in each direction. */
-static inline size_t gx_home_wire_bytes(size_t rec_bytes) {return (rec_bytes + sizeof(int) + 7) & ~(size_t)7;}
+static constexpr size_t gx_home_wire_bytes(size_t rec_bytes) {return (rec_bytes + sizeof(int32_t) + 7) & ~(size_t)7;}
+
+static size_t gx_import_window_bytes(size_t wire_bytes, size_t chunk_bytes, bool full_record)
+{
+    return full_record ? std::min((size_t)GIZMO_LET_WINDOW_BYTES, std::max(wire_bytes, chunk_bytes))
+                       : (size_t)GIZMO_LET_WINDOW_BYTES;
+}
+
+namespace {
+constexpr size_t gx_full_cell_off = sizeof(particle_data);
+constexpr size_t gx_full_home_off = sizeof(particle_data) + sizeof(gas_cell_data);
+static_assert(sizeof(int) == sizeof(int32_t), "ghost wire owner must have 32 bits");
+static_assert(gx_home_wire_bytes(gx_full_home_off) <= GIZMO_LET_WINDOW_BYTES,
+              "a full ghost record must fit inside one fixed window");
+
+/* Byte copies keep the wire independent of either AoS alignment. The gas-cell
+ * predicate is the same as gx_pack_send_slot, including the zero non-gas cell. */
+KOKKOS_INLINE_FUNCTION
+void gx_full_pack(const particle_data *p, const gas_cell_data *cell, int ngas, int j, char *dst)
+{
+    memcpy(dst, p + j, sizeof(*p));
+    if(gx_send_slot_has_gas(p, j, ngas)) {memcpy(dst + gx_full_cell_off, cell + j, sizeof(*cell));}
+    else {memset(dst + gx_full_cell_off, 0, sizeof(*cell));}
+}
+
+KOKKOS_INLINE_FUNCTION
+void gx_full_unpack(particle_data *p, gas_cell_data *cell, int j, const char *src)
+{
+    memcpy(p + j, src, sizeof(*p));
+    memcpy(cell + j, src + gx_full_cell_off, sizeof(*cell));
+}
+
+void gx_full_pack_host(int j, char *dst) {gx_full_pack(P, CellP, N_gas, j, dst);}
+void gx_full_unpack_host(int j, const char *src) {gx_full_unpack(P, CellP, j, src);}
+
+int gx_full_pack_device(const int *slots, char *buf, int n, size_t stride)
+{
+    if(n == 0) {return stride == gx_home_wire_bytes(gx_full_home_off);}
+    using namespace particle_arena;
+    auto phase = device_begin(fields(FG_COLD_ALL), 0, "gx_full_pack");
+    const auto *p = phase.p;
+    const auto *cell = phase.cell;
+    const int ngas = N_gas, nlocal = NumPart;
+    try {
+        Kokkos::parallel_for("gx_full_pack", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
+            const int j = slots[k];
+            char *dst = buf + (size_t)k * stride;
+            if(j >= 0 && j < nlocal) {gx_full_pack(p, cell, ngas, j, dst);}
+            else {memset(dst, 0, gx_full_home_off);}
+        });
+        device_end(phase);
+        Kokkos::DefaultExecutionSpace().fence("gx_full_pack_ready");
+    } catch(...) {
+        if(phase.p) {device_end(phase);}
+        try {gizmo_gpu_fence_device();}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "full-record ghost pack cleanup fence failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return -1;
+    }
+    return gizmo_gpu_check_last_error("gx_full_pack", n) == 0 ? 1 : -1;
+}
+
+int gx_full_unpack_device(const int *slots, const char *buf, int n, size_t stride, const int *, int)
+{
+    if(n <= 0) {return stride == gx_home_wire_bytes(gx_full_home_off);}
+    using namespace particle_arena;
+    auto phase = device_begin(0, fields(FG_COLD_ALL), "gx_full_unpack");
+    auto *p = phase.p;
+    auto *cell = phase.cell;
+    try {
+        Kokkos::parallel_for("gx_full_unpack", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
+            gx_full_unpack(p, cell, slots[k], buf + (size_t)k * stride);
+        });
+        device_end(phase);
+    } catch(...) {
+        if(phase.p) {device_end(phase);}
+        return -1;
+    }
+    return gizmo_gpu_check_last_error("gx_full_unpack", n) == 0 ? 1 : -1;
+}
+
+const ghost_compact_record gx_full_import_record = {
+    gx_full_home_off, gx_full_pack_host, gx_full_unpack_host, nullptr, nullptr,
+    gx_full_pack_device, gx_full_unpack_device, true
+};
+}
 
 /* The owner index of every received ghost, on the device, for the reverse writeback. Valid only
    while g_ghost_home_dev_epoch equals the provenance epoch of the live pool. */
@@ -1269,6 +1372,70 @@ static void gx_fill_int_device(int *d, int n, int value)
     Kokkos::parallel_for("gx_home_sentinel", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {d[k] = value;});
 }
 
+namespace {
+struct GxSlotSlice {int source, target, count;};
+
+bool gx_upload_slot_slices(const std::vector<GxSlotSlice> &slices, const int *source, int *target)
+{
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    if(slices.empty()) {return true;}
+    using Bytes = Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE>;
+    Bytes storage;
+    try {
+        const Exec exec;
+        const size_t bytes = slices.size() * sizeof(GxSlotSlice);
+        storage = Bytes(Kokkos::view_alloc(Kokkos::WithoutInitializing, "gx_forward_slices"), bytes);
+        Kokkos::deep_copy(exec, storage, Kokkos::View<const unsigned char *, Kokkos::HostSpace, Unm>(
+                              reinterpret_cast<const unsigned char *>(slices.data()), bytes));
+        const auto *dev = reinterpret_cast<const GxSlotSlice *>(storage.data());
+        Kokkos::parallel_for("gx_forward_slot_slices", Kokkos::TeamPolicy<Exec>(exec, (int)slices.size(), Kokkos::AUTO),
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const auto slice = dev[team.league_rank()];
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, slice.count), [&](int k) {
+                    target[slice.target + k] = source ? source[slice.source + k] : slice.source + k;
+                });
+            });
+        exec.fence("gx_forward_slices_ready");
+    } catch(...) {
+        try {gizmo_gpu_fence_device();}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "ghost slot gather cleanup fence failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return false;
+    }
+    return gizmo_gpu_check_last_error("gx_forward_slot_slices", (int)slices.size()) == 0;
+}
+
+int *gx_copy_send_slots(const int *device, int n)
+{
+    if(!device) {return nullptr;}
+    const size_t bytes = (size_t)n * sizeof(int);
+    int *host = (int *)malloc((size_t)std::max(n, 1) * sizeof(int));
+    if(host && !gizmo_gpu_copy_from_device_staged(host, device, bytes)) {
+        free(host);
+        host = nullptr;
+    }
+    return host;
+}
+
+bool gx_materialize_send_slots()
+{
+    if(!g_ghost_send_home_dev) {return true;}
+    if(!ghost_send_home_idx) {ghost_send_home_idx = gx_copy_send_slots(g_ghost_send_home_dev, ghost_send_home_count);}
+    return ghost_send_home_idx != nullptr;
+}
+
+void gx_release_send_slots_device()
+{
+    if(g_ghost_send_home_dev) {
+        gizmo_gpu_free_device_unfenced(g_ghost_send_home_dev);
+        g_ghost_send_home_dev = nullptr;
+    }
+}
+}
+
 /* SSOT for the forward particle+cell transport: pack the exported slots and carry
    them with two typed Alltoallv calls (P always; CellP only when gas exists
    globally) with element-unit counts. Used by BOTH import impls (materialising
@@ -1301,11 +1468,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                                  const int *recv_target_slots = NULL,
                                                  int agreed_one_round = 0,
                                                  int host_pack_prepared = 0,
-                                                 int *recv_home_idx_out = NULL,
+                                                 int **recv_home_idx_out = NULL,
                                                  int *unpacked_on_device_out = NULL,
                                                  const char *fold_stop_poll_site = NULL,
-                                                 int inline_home_wire = 0)
+                                                 int inline_home_wire = 0,
+                                                 const int *device_send_home = nullptr)
 {
+    const GxMpiBufferUse wire_use;
     if(unpacked_on_device_out) {*unpacked_on_device_out = 0;}
     /* rec, when given, carries only a compact record per slot (a value refresh or compact
        corridor import). With inline_home_wire (the compact import mode, never a per-rank
@@ -1316,7 +1485,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        fold_stop_poll_site: the caller's controlled-stop poll rides in the payload probe below
        (one collective instead of two); a stop drains there on every rank together. */
     const int piggyback_home = (rec != NULL && inline_home_wire) ? 1 : 0;
+    const bool full_record = (rec == &gx_full_import_record);
+    bool all_window = true;
+    std::unique_ptr<int, decltype(&free)> staged_send_home(nullptr, &free);
+    const long long total_send_slots = device_send_home
+        ? (long long)send_disp[NTask - 1] + send_count[NTask - 1] : 0;
     const bool home_out_missing = piggyback_home && recv_home_idx_out == NULL;
+    int *recv_home_host = nullptr;
     const int sender_locals = NumPart;   /* the exported slots' range: ghosts are appended past it */
     const size_t rec_wire_bytes = rec ? (piggyback_home ? gx_home_wire_bytes(rec->bytes) : rec->bytes) : 0;
     const size_t home_off = rec ? rec->bytes : 0;
@@ -1338,6 +1513,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        && (rec->native_hydro || gizmo_gpu_memory_is_host_coherent() == 0)
        && gizmo_mpi_gpu_direct_enabled() != 0
        && total_recv_slots <= INT_MAX
+       && (!full_record || (GizmoRanksPerGpu > 0 && (size_t)total_recv_slots * sizeof(int) <=
+                             (32u << 20) / (size_t)GizmoRanksPerGpu))
        && gizmo_gpu_let_mpi_windows(&win) != 0) {
         win_capable = true;
         /* Owner indices land in this device array (sentinel-filled so a hole is detected below). */
@@ -1346,15 +1523,28 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                     "gx_ghost_home_dev")) {
                 win_capable = false;
             } else {
-                gx_fill_int_device(g_ghost_home_dev, (int)total_recv_slots, INT_MIN);
+                try {gx_fill_int_device(g_ghost_home_dev, (int)total_recv_slots, INT_MIN);}
+                catch(...) {
+                    gizmo_request_controlled_stop(90009001, "ghost exchange: device owner initialization failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    win_capable = false;
+                }
             }
         }
     }
     bool any_dev_home_round = false, any_host_home_round = false, win_fenced = false;
     const auto begin_host_home = [&]() {
         if(piggyback_home && !any_host_home_round) {
-            std::fill_n(recv_home_idx_out, (size_t)total_recv_slots, INT_MIN);
             any_host_home_round = true;
+            recv_home_host = (int *)malloc((size_t)total_recv_slots * sizeof(int));
+            if(!recv_home_host) {
+                local_exchange_ok = false;
+                gizmo_request_controlled_stop(90009004, "ghost exchange: host owner index allocation failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            std::fill_n(recv_home_host, (size_t)total_recv_slots, INT_MIN);
+            *recv_home_idx_out = recv_home_host;
         }
     };
     if(!host_pack_prepared && rec && rec->prepare_host_pack) {
@@ -1421,7 +1611,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        exhaust the pool on a 1-round attempt; tight ranks fall back cleanly to multi-round. */
     const long long one_round_tight = (gizmo_alloc_fits_this_rank(one_round_bytes, staging_blocks)
                                        && (long long) one_round_bytes <= (long long) FreeBytes / 2) ? 0 : 1;
-    const int window_slots = piggyback_home ? (int)(GIZMO_LET_WINDOW_BYTES / rec_wire_bytes) : 0;
+    const size_t window_bytes = gx_import_window_bytes(rec_wire_bytes, full_record ? comm_chunk_bytes() : 0, full_record);
+    const int window_slots = piggyback_home ? (int)(window_bytes / rec_wire_bytes) : 0;
     const long long wire_slots = piggyback_home ? std::max(carried_send, carried_recv) : carried_send;
     if(home_out_missing && gizmo_controlled_stop_local_reason() == NULL) {
         gizmo_request_controlled_stop(90009004, "gx_pack_and_forward_particle_exchange: no memory for the import provenance",
@@ -1439,8 +1630,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         return 0;
     }
     if(probe_most[0] == 0) {return 1;}   /* nothing to send or receive on any rank */
-    window_greedy = probe_most[4] && window_slots > 0
-        && (probe_most[1] > (long long)GIZMO_LET_WINDOW_BYTES || probe_most[2] != 0);
+    window_greedy = (probe_most[4] || full_record) && window_slots > 0
+        && (probe_most[1] > (long long)window_bytes || probe_most[2] != 0);
     send_window_slots = recv_window_slots = window_slots;
     heaviest_rank_bytes = probe_most[1];
     tightest_free       = -probe_most[3];
@@ -1583,8 +1774,10 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         }
         const int taken = window_greedy ? 0 : (int)(r * slots_per_peer);
         if(window_greedy) {
-            more = gizmo_peer_window_step(NTask, send_window_slots, recv_window_slots, pending, offers,
-                                          round_send_count, round_recv_count) == PeerWindowStep::More;
+            const auto step = gizmo_peer_window_step(NTask, send_window_slots, recv_window_slots, pending, offers,
+                round_send_count, round_recv_count, !local_exchange_ok || gizmo_controlled_stop_local_reason() != nullptr);
+            if(step == PeerWindowStep::Stopped) {local_exchange_ok = false; break;}
+            more = step == PeerWindowStep::More;
         }
         int staged = 0;
         for(int t = 0; t < NTask; t++)
@@ -1619,7 +1812,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             /* Optional per-rank GPU-direct compact forward exchange (zero host-IF round-trip).  The wire
              * stride is the same on host-staged and GPU-direct peers (rec->bytes for a refresh, the
              * home-carrying gx_home_wire_bytes for an import), so either side may stage on the host. */
-            const bool gpu_direct_elig = (rec->pack_device != nullptr && rec->unpack_device != nullptr
+            const bool gpu_direct_elig = (local_exchange_ok && rec->pack_device != nullptr && rec->unpack_device != nullptr
                 && rec->unpack_batch == nullptr && (rec->native_hydro || rec->prepare_host_pack == nullptr)
                 && gizmo_particle_storage_device_reads_in_place() != 0
                 && gizmo_gpu_is_host_backend() == 0
@@ -1637,8 +1830,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             bool use_dev_recv = (gpu_direct_elig && staged_total > 0 && win_recv_fits
                                  && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0);
             bool pack_aborted = false;
-            const GxMpiBufferUse wire_use;
-
             char *d_sbuf = nullptr, *d_rbuf = nullptr;
             int *d_send_slots = nullptr, *d_recv_slots = nullptr;
             std::vector<int> h_send_slots;
@@ -1651,9 +1842,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 const size_t sbytes = (size_t)staged * rb;
                 const size_t sidx_b = (size_t)staged * sizeof(int);
                 if(piggyback_home) {
-                    if(gx_ensure_dev_slots(g_forward_mpi_bufs.d_send_slots, g_forward_mpi_bufs.d_send_slots_cap,
-                                           sidx_b, "gx_fwd_dev_sidx")) {
-                        d_sbuf       = (char *)win.send[r & 1];
+                    d_sbuf = (char *)win.send[r & 1];
+                    if(device_send_home && staged == total_send_slots) {
+                        d_send_slots = const_cast<int *>(device_send_home);
+                    } else if(gx_ensure_dev_slots(g_forward_mpi_bufs.d_send_slots, g_forward_mpi_bufs.d_send_slots_cap,
+                                                  sidx_b, "gx_fwd_dev_sidx")) {
                         d_send_slots = g_forward_mpi_bufs.d_send_slots;
                     }
                 } else {
@@ -1675,6 +1868,20 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 }
                 if(!d_sbuf || !d_send_slots) {
                     use_dev_send = false;
+                } else if(device_send_home) {
+                    if(staged != total_send_slots) {
+                        try {
+                            std::vector<GxSlotSlice> slices;
+                            for(int t = 0; t < NTask; ++t) {
+                                if(round_send_count[t] > 0) {
+                                    slices.push_back({send_disp[t] + send_first(t), round_send_disp[t], round_send_count[t]});
+                                }
+                            }
+                            use_dev_send = gx_upload_slot_slices(slices, device_send_home, d_send_slots);
+                        } catch(const std::bad_alloc &) {
+                            use_dev_send = false;
+                        }
+                    }
                 } else {
                     bool flat_ok = true;
                     try { h_send_slots.resize((size_t)staged); }
@@ -1731,6 +1938,16 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     bool rslots_ok = false;
                     if(contig_ok) {
                         rslots_ok = (gizmo_gpu_fill_iota(d_recv_slots, staged_total, slot_base, /*fence=*/!piggyback_home) != 0);
+                    } else if(piggyback_home && !recv_target_slots && NTask <= (1 << 16)) {
+                        try {
+                            std::vector<GxSlotSlice> slices;
+                            for(int t = 0; t < NTask; ++t) {
+                                if(round_recv_count[t] > 0) {
+                                    slices.push_back({slot_base + round_recv_disp[t], staged_disp[t], round_recv_count[t]});
+                                }
+                            }
+                            rslots_ok = gx_upload_slot_slices(slices, nullptr, d_recv_slots);
+                        } catch(const std::bad_alloc &) {}
                     } else {
                         bool alloc_r = true;
                         try { h_recv_slots.resize((size_t)staged_total); }
@@ -1771,8 +1988,17 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             }
             if(use_dev_send) {
                 /* The home tail goes in first; pack_device's own fence completes both before the send. */
-                if(piggyback_home) {gx_wire_home_tail_write(d_sbuf, d_send_slots, staged, rb, home_off, sender_locals);}
-                const int pack_rc = rec->pack_device(d_send_slots, d_sbuf, staged, rb);
+                int pack_rc = -1;
+                try {
+                    if(piggyback_home) {gx_wire_home_tail_write(d_sbuf, d_send_slots, staged, rb, home_off, sender_locals);}
+                    pack_rc = rec->pack_device(d_send_slots, d_sbuf, staged, rb);
+                } catch(...) {
+                    try {gizmo_gpu_fence_device();}
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003, "ghost import: pack recovery fence failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
                 if(pack_rc < 0) {
                     use_dev_send = false;
                     pack_aborted = true;
@@ -1798,7 +2024,16 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             char *recv_rec = nullptr;
             if(!use_dev_send) {
                 send_rec = (char *) mymalloc("gx_fwd_sR", staging_slots * rb);
-                if(pack_aborted) {
+                if(staged > 0 && !send_home_idx && device_send_home && local_exchange_ok) {
+                    staged_send_home.reset(gx_copy_send_slots(device_send_home, (int)total_send_slots));
+                    send_home_idx = staged_send_home.get();
+                    if(!send_home_idx) {
+                        local_exchange_ok = false;
+                        gizmo_request_controlled_stop(90009004, "ghost exchange: device send list staging failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+                if(pack_aborted || !local_exchange_ok) {
                     memset(send_rec, 0, staging_slots * rb);
                 } else if(staged > 0) {
 #ifdef _OPENMP
@@ -1835,7 +2070,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                     use_dev_recv ? (void *)d_rbuf : (void *)recv_rec,
                                     round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
             if(piggyback_home) {
-                if(use_dev_send || use_dev_recv) {g_gx_corridor_diag.win_rounds++;}
+                if(use_dev_send || use_dev_recv) {
+                    g_gx_corridor_diag.win_rounds++;
+                    if(full_record) {g_gx_corridor_diag.fullrec_rounds++;}
+                }
+                if((staged > 0 && !use_dev_send) || (staged_total > 0 && !use_dev_recv)) {all_window = false;}
                 if((staged > 0 && !use_dev_send) || (staged_total > 0 && !use_dev_recv)) {g_gx_corridor_diag.win_host_rounds++;}
                 if(use_dev_send) {g_gx_corridor_diag.win_bytes += (long long)staged * (long long)rb;}
             }
@@ -1844,7 +2083,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 if(staged_total > 0) {
                     /* First-touch bulk prefetch of newly-reached ghost tail slots prevents
                      * 4-KiB demand XNACK page-fault storms on Step 0 after host tail zeroing. */
-                    if(!recv_target_slots && slot_base >= 0) {
+                    if(!full_record && !recv_target_slots && slot_base >= 0) {
                         static const void *s_pref_p = nullptr;
                         static const void *s_pref_c = nullptr;
                         static int s_pref_hw = 0;
@@ -1867,7 +2106,20 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                             s_pref_hw = max_end;
                         }
                     }
-                    const int unp_rc = rec->unpack_device(d_recv_slots, d_rbuf, staged_total, rb, nullptr, -1);
+                    int unp_rc = -1;
+                    try {
+                        unp_rc = rec->unpack_device(d_recv_slots, d_rbuf, staged_total, rb, nullptr, -1);
+                        if(unp_rc > 0 && piggyback_home) {
+                            /* Same queue as unpack, and covered by the same receive-window event. */
+                            gx_wire_home_extract(d_rbuf, d_recv_slots, staged_total, rb, home_off, slot_base,
+                                                 g_ghost_home_dev, (int)total_recv_slots);
+                            any_dev_home_round = true;
+                        }
+                    } catch(...) {
+                        unp_rc = -1;
+                    }
+                    /* A callback may have launched before reporting an error or stop. */
+                    device_unpack_launched = (unp_rc != 0);
                     if(unp_rc < 0) {
                         all_rounds_unpacked_on_device = false;
                         local_exchange_ok = false;
@@ -1898,7 +2150,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                 for(int k = 0; k < round_recv_count[t]; k++)
                                 {
                                     const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
-                                    if(piggyback_home) {memcpy(&recv_home_idx_out[round_recv_disp[t] + k], src + home_off, sizeof(int));}
+                                    if(recv_home_host) {memcpy(&recv_home_host[round_recv_disp[t] + k], src + home_off, sizeof(int));}
                                     const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
                                                                            : (slot_base + round_recv_disp[t] + k);
                                     rec->unpack(dst_slot, src);
@@ -1913,14 +2165,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     } else if(gizmo_controlled_stop_local_reason() != NULL) {
                         all_rounds_unpacked_on_device = false;
                         local_exchange_ok = false;
-                    } else {
-                        device_unpack_launched = true;
-                        if(piggyback_home) {
-                            /* Same queue as the unpack: the round-end event covers both window readers. */
-                            gx_wire_home_extract(d_rbuf, d_recv_slots, staged_total, rb, home_off, slot_base,
-                                                 g_ghost_home_dev, (int)total_recv_slots);
-                            any_dev_home_round = true;
-                        }
                     }
                 }
             } else {
@@ -1938,7 +2182,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     for(int k = 0; k < round_recv_count[t]; k++)
                     {
                         const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
-                        if(piggyback_home) {memcpy(&recv_home_idx_out[round_recv_disp[t] + k], src + home_off, sizeof(int));}
+                        if(recv_home_host) {memcpy(&recv_home_host[round_recv_disp[t] + k], src + home_off, sizeof(int));}
                         const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
                                                                : (slot_base + round_recv_disp[t] + k);
                         rec->unpack(dst_slot, src);
@@ -2064,6 +2308,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     if(staged_disp) {myfree(staged_disp);}
     if(unpack_done_event) {
         if(gizmo_gpu_stream_event_sync(unpack_done_event) != 0) {
+            try {gizmo_gpu_fence_device();}
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003, "ghost import: final device cleanup fence failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
             local_exchange_ok = false;
             all_rounds_unpacked_on_device = false;
         }
@@ -2076,27 +2325,46 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     if(piggyback_home && total_recv_slots > 0) {
         /* Provenance is validated together with the payload, before the caller publishes the pool:
            every received slot must carry an owner index, wherever its round was unpacked. */
-        if(any_dev_home_round && local_exchange_ok) {
-            const size_t nbytes = (size_t)total_recv_slots * sizeof(int);
-            if(!any_host_home_round) {
-                if(!gizmo_gpu_copy_from_device_staged(recv_home_idx_out, g_ghost_home_dev, nbytes)) {local_exchange_ok = false;}
-            } else {
-                std::vector<int> dev_home;
-                try {dev_home.resize((size_t)total_recv_slots);} catch(const std::bad_alloc &) {local_exchange_ok = false;}
-                if(local_exchange_ok && gizmo_gpu_copy_from_device_staged(dev_home.data(), g_ghost_home_dev, nbytes)) {
-                    for(long long i = 0; i < total_recv_slots; i++) {
-                        if(recv_home_idx_out[i] == INT_MIN) {recv_home_idx_out[i] = dev_home[(size_t)i];}
+        if(any_dev_home_round && any_host_home_round && local_exchange_ok) {
+            /* Merge a mixed import in small slices so a fallback does not
+             * allocate another full host provenance map. */
+            constexpr int chunk = 32768;
+            try {
+                std::vector<int> home((size_t)std::min<long long>(chunk, total_recv_slots));
+                for(long long base = 0; base < total_recv_slots; base += chunk) {
+                    const int n = (int)std::min<long long>(chunk, total_recv_slots - base);
+                    if(!gizmo_gpu_copy_from_device_staged(home.data(), g_ghost_home_dev + base, (size_t)n * sizeof(int))) {
+                        local_exchange_ok = false;
+                        break;
                     }
-                } else {
-                    local_exchange_ok = false;
+                    for(int k = 0; k < n; ++k) {
+                        if(recv_home_host[base + k] == INT_MIN) {recv_home_host[base + k] = home[k];}
+                    }
                 }
+            } catch(const std::bad_alloc &) {
+                local_exchange_ok = false;
             }
         }
         long long holes = 0;
+        if(local_exchange_ok && any_dev_home_round && !any_host_home_round) {
+            const int *owners = g_ghost_home_dev;
+            try {
+                Kokkos::parallel_reduce("gx_validate_import_owners",
+                    Kokkos::RangePolicy<>(0, (int)total_recv_slots), KOKKOS_LAMBDA(int i, long long &bad) {
+                        bad += owners[i] < 0;
+                    }, holes);
+                local_exchange_ok = gizmo_gpu_check_last_error("gx_validate_import_owners", (int)total_recv_slots) == 0;
+            } catch(...) {
+                local_exchange_ok = false;
+            }
+        } else if(local_exchange_ok && any_host_home_round) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:holes) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, total_recv_slots))
 #endif
-        for(long long i = 0; i < total_recv_slots; i++) {holes += (recv_home_idx_out[i] < 0) ? 1 : 0;}
+            for(long long i = 0; i < total_recv_slots; i++) {holes += recv_home_host[i] < 0;}
+        } else if(local_exchange_ok) {
+            holes = total_recv_slots;
+        }
         if(holes != 0 || !local_exchange_ok) {
             if(local_exchange_ok) {
                 printf("ghost_exchange: task %d received %lld ghost slots without a valid owner index\n", ThisTask, holes);
@@ -2112,6 +2380,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         if(g_ghost_home_dev_complete) {g_gx_corridor_diag.win_ok++;}
     }
     if(piggyback_home && local_exchange_ok) {g_gx_corridor_diag.home_piggy++;}
+    if(full_record && win_capable && all_window && local_exchange_ok) {g_gx_corridor_diag.fullrec_win_ok++;}
     if(unpacked_on_device_out) {*unpacked_on_device_out = (all_rounds_unpacked_on_device && local_exchange_ok) ? 1 : 0;}
     return local_exchange_ok ? 1 : 0;
 }
@@ -2158,6 +2427,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 enum { GX_WALK_EXPORT_OK = 0, GX_WALK_EXPORT_UNAVAILABLE = 1, GX_WALK_EXPORT_ALLOC_FAIL = 2,
        GX_WALK_EXPORT_RECEIVER_FAIL = 3 };
 struct gx_walk_export_result {
+    int *device_send_slots;
     int status;   /* a GX_WALK_EXPORT_* value, uniform across ranks */
 };
 
@@ -2239,7 +2509,7 @@ static void gx_walk_export_discover(
     unsigned int supply_mask, int search_mode,
     struct ghost_send_set *send_set,
     struct gx_walk_export_result *res,
-    int allow_cold_probe = 1)
+    bool allow_resident, int allow_cold_probe = 1)
 {
     const double walk_pro_t0 = MPI_Wtime();
     if(res) memset(res, 0, sizeof(*res));
@@ -2375,15 +2645,24 @@ static void gx_walk_export_discover(
     auto &tsend = s_tsend;
     struct gx_walk_export_device_result device_sender_result{};
     int device_sender_done = 0;
+    GizmoLetMpiWindows envelope_windows{};
+    const bool envelope_direct = allow_resident && search_mode == NGB_SEARCH_SYMMETRIC && NTask <= (1 << 16)
+        && GizmoRanksPerGpu > 0 && GizmoRanksPerGpu <= 2;
+    const bool sender_window = envelope_direct && n_local_queries >= GX_SENDER_MIN_QUERIES &&
+        gizmo_gpu_let_mpi_windows(&envelope_windows);
+    constexpr size_t window_envelopes = GIZMO_LET_WINDOW_BYTES / sizeof(gx_export_envelope_t);
     if(walk_alloc_ok && map_ptr && n_local_queries >= GX_SENDER_MIN_QUERIES && probe_budget <= 0.0) {
         const int ds = gx_device_sender_walk(device_queries ? device_queries : local_queries, n_local_queries,
                                              supply_mask, search_mode, spec->radius_policy, walker_j_reach_scale, 1.0,
-                                             &device_sender_result, device_queries != nullptr);
+                                             &device_sender_result, device_queries != nullptr,
+                                             sender_window ? reinterpret_cast<gx_export_envelope_t *>(envelope_windows.send[0]) : nullptr,
+                                             window_envelopes);
         if(ds == GX_SENDER_COMPLETED) {
             g_gx_corridor_diag.gpu_sender_ok++;
             g_gx_corridor_diag.sender_widened += device_sender_result.widened_tree;
             g_gx_corridor_diag.sender_retry += device_sender_result.retry_queries;
             g_gx_corridor_diag.sender_retry_reach += device_sender_result.retry_reach_queries;
+            g_gx_corridor_diag.fb3_indexed_rows += device_sender_result.fb3_indexed_rows;
             device_sender_done = 1;
             if(device_sender_result.fallback_pin != nullptr) {
                 prepare_host_sender();
@@ -2584,16 +2863,22 @@ static void gx_walk_export_discover(
     }
     /* Buffers are taken only by a rank whose own range and probe pass, so a rank that is about to
      * be told to stop never allocates past the probe's bound; the one vote below covers all three. */
-    struct gx_export_envelope_t *sendbuf = device_sender_done && direct_device_send
-        ? device_sender_result.envelopes_pin : nullptr;
+    const gx_export_envelope_t *sendbuf = direct_device_send ? device_sender_result.envelopes_pin : nullptr;
+    if(direct_device_send && device_sender_result.envelopes_device) {sendbuf = device_sender_result.envelopes_device;}
+    gx_export_envelope_t *host_sendbuf = nullptr;
+    const bool recv_in_window = envelope_direct && tot_r >= GX_RECV_HBM_SOA_MIN_ENVELOPES
+        && (uint64_t)tot_r <= window_envelopes && rc[ThisTask] == 0
+        && (sender_window || gizmo_gpu_let_mpi_windows(&envelope_windows));
     struct gx_export_envelope_t *recv = nullptr;
     int buf_ok_local = 1;
     if(env_range_ok && !probe_stopped) {
         try {
             if(!direct_device_send) {
-                sendbuf = scratch.sendbuf.reserve((size_t)std::max(1L, tot_s));
+                host_sendbuf = scratch.sendbuf.reserve((size_t)std::max(1L, tot_s));
+                sendbuf = host_sendbuf;
             }
-            recv = scratch.recvbuf.reserve((size_t)std::max(1L, tot_r));
+            recv = recv_in_window ? reinterpret_cast<gx_export_envelope_t *>(envelope_windows.recv[0])
+                                  : scratch.recvbuf.reserve((size_t)std::max(1L, tot_r));
         } catch(const std::bad_alloc &) {
             if(!direct_device_send) {sendbuf = nullptr;}
             recv = nullptr;
@@ -2620,7 +2905,7 @@ static void gx_walk_export_discover(
             if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] <= -2) {g_gx_corridor_diag.vol_aborts++;}
             source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
             source_reach_map_build_if_due();
-            gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
+            gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, allow_resident, /*allow_cold_probe=*/0);
             return;
         }
         if(!range_probe_all[0]) {
@@ -2655,7 +2940,7 @@ static void gx_walk_export_discover(
         for(int th = 0; th < nthr; th++) {
             const size_t cnt = tsend[th][t].size();
             if(cnt > 0) {
-                memcpy(sendbuf + pos, tsend[th][t].data(), cnt * sizeof(struct gx_export_envelope_t));
+                memcpy(host_sendbuf + pos, tsend[th][t].data(), cnt * sizeof(struct gx_export_envelope_t));
                 pos += cnt;
             }
         }
@@ -2693,7 +2978,40 @@ static void gx_walk_export_discover(
                                          dense ? g_glt_cache.j_to_pool : nullptr, NumPart) == 0);
     g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
     int receiver_done_on_device = 0;
-    if(receiver_ok && dense && (search_mode == NGB_SEARCH_ONEWAY || search_mode == NGB_SEARCH_SYMMETRIC)) {
+    if(recv_in_window) {
+        if(receiver_ok && dense && res) {
+            const double started = MPI_Wtime();
+            int outcome = GX_RECEIVER_FAILED;
+            try {
+                outcome = gx_device_receiver_walk(recv, tot_r, nullptr, supply_mask, search_mode,
+                    spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
+                    g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built, num_pool, send_set, g_glt_cache.build_seq,
+                    rd, &res->device_send_slots, send_set->count, &send_set->used);
+            } catch(...) {
+                try {gizmo_gpu_fence_device();}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "ghost discovery: receive window cleanup fence failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                gizmo_request_controlled_stop(90009001, "ghost discovery: resident receiver failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            g_gx_corridor_diag.recv_gpu += MPI_Wtime() - started;
+            if(outcome == GX_RECEIVER_COMPLETED) {
+                receiver_done_on_device = 1;
+                g_gx_corridor_diag.recv_gpu_ok++;
+            } else if(outcome == GX_RECEIVER_FAILED) {
+                receiver_ok = 0;
+            }
+        }
+        if(receiver_ok && !receiver_done_on_device) {
+            try {recv = scratch.recvbuf.reserve((size_t)tot_r);}
+            catch(const std::bad_alloc &) {recv = nullptr;}
+            receiver_ok = recv && gizmo_gpu_copy_from_device_staged(recv, envelope_windows.recv[0],
+                             (size_t)tot_r * sizeof(*recv));
+        }
+    }
+    if(receiver_ok && !receiver_done_on_device && dense && (search_mode == NGB_SEARCH_ONEWAY || search_mode == NGB_SEARCH_SYMMETRIC)) {
         std::vector<int> &envelope_peer = scratch.envelope_peer;
         envelope_peer.clear();
         int ep_ok = 1;
@@ -2865,6 +3183,12 @@ static void gx_walk_export_discover(
         }
     }
     if(!receiver_ok) {gx_send_set_abandon(send_set);}
+    auto release_resident = [&]() {
+        if(res && res->device_send_slots) {
+            gizmo_gpu_free_device_unfenced(res->device_send_slots);
+            res->device_send_slots = nullptr;
+        }
+    };
     scratch.trim_if_large();
 
     /* The send set grows as it is filled, so whether it could be built is known only
@@ -2883,12 +3207,14 @@ static void gx_walk_export_discover(
         /* some rank stopped its cold walk (only possible while g_wanted==0 && g_E_nogain<0):
            every rank drops its partial send set, the map is built now, and the discovery is
            redone once (the probe is off on the retry: g_valid is now 1, or build_failed cleared g_tree_ti) */
+        release_resident();
         if(receiver_ok) {gx_send_set_abandon(send_set);}
         source_reach_map_build_if_due();
-        gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
+        gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, allow_resident, /*allow_cold_probe=*/0);
         return;
     }
     if(!receiver_ok_all) {
+        release_resident();
         if(receiver_ok) {gx_send_set_abandon(send_set);}
         if(res) res->status = GX_WALK_EXPORT_RECEIVER_FAIL;
         return;
@@ -3051,8 +3377,10 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     struct ghost_send_set *send_set = &g_send_set;
     struct gx_walk_export_result walk_export_res;
     gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries,
-                            supply_mask, search_mode, send_set, &walk_export_res);
-    const int *h_pool = send_set->j_to_pool ? g_glt_cache.pool : nullptr;
+                            supply_mask, search_mode, send_set, &walk_export_res,
+                            import_rec && import_rec->native_hydro && gizmo_mpi_gpu_direct_enabled());
+    int *device_send_home = walk_export_res.device_send_slots;
+    const int *h_pool = send_set->j_to_pool && !device_send_home ? g_glt_cache.pool : nullptr;
     const int num_pool = send_set->num_pool;
     const double post_disc_t0 = MPI_Wtime();
     if(walk_export_res.status != GX_WALK_EXPORT_OK) {
@@ -3205,13 +3533,13 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     const bool piggyback_import_home = (import_rec != NULL);
     int unpacked_on_device = 0;
     const size_t home_slots = (size_t)std::max(total_recv, 1);
-    int *recv_home_idx = (int *)malloc(home_slots * sizeof(int));
-    // One ownership block for the rank map and all four MPI count/offset arrays.
-    int *recv_home_rank = (int *)malloc((home_slots + 4 * (size_t)NTask) * sizeof(int));
+    int *recv_home_idx = (!piggyback_import_home || total_recv == 0)
+        ? (int *)malloc(home_slots * sizeof(int)) : nullptr;
+    int *comm_runs = (int *)malloc(4 * (size_t)NTask * sizeof(int));
     /* No provenance array is a local failure: it never changes the wire format (that follows the import
        mode alone) and drains at the all-rank poll ahead of the first post (the folded payload probe for a
        compact import, capacity_rd otherwise). */
-    if((!recv_home_idx || !recv_home_rank) && gizmo_controlled_stop_local_reason() == NULL) {
+    if(((!recv_home_idx && (!piggyback_import_home || total_recv == 0)) || !comm_runs) && gizmo_controlled_stop_local_reason() == NULL) {
         gizmo_request_controlled_stop(90009004, "ghost_exchange (request-driven): no memory for the import provenance",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
@@ -3252,10 +3580,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         send_home_idx, send_count, send_disp,
         &P[NumPart], &CellP[NumPart], recv_count, recv_disp,
         import_rec, NULL, 0, 0,
-        piggyback_import_home ? recv_home_idx : NULL,
+        piggyback_import_home ? &recv_home_idx : nullptr,
         &unpacked_on_device, piggyback_import_home ? "ghost_exchange:capacity_rd" : NULL,
-        piggyback_import_home ? 1 : 0);
-    g_gx_corridor_diag.payload_mpi += MPI_Wtime() - diag_payload_t0;
+        piggyback_import_home ? 1 : 0, device_send_home);
+    const double forward_elapsed = MPI_Wtime() - diag_payload_t0;
+    g_gx_corridor_diag.payload_mpi += forward_elapsed;
+    if(caller_class == 0) {g_gx_corridor_diag.forward_s += forward_elapsed;}
     g_gx_corridor_diag.caller_bytes[caller_class] += (long long)total_recv
         * (long long)(import_rec ? gx_home_wire_bytes(import_rec->bytes) : sizeof(struct particle_data) + sizeof(struct gas_cell_data));
     if(!home_idx_reqs.empty()) {
@@ -3281,19 +3611,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
        that time -- but only if that advance actually happened. */
     if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
 
-    /* Provenance maps (the owner indices arrived with the payload, or on tag 330 alongside it). */
-    ghost_home_rank_map = recv_home_rank;
-    ghost_home_index_map = recv_home_idx;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_recv))
-#endif
-    for(int t = 0; t < NTask; t++) {
-        for(int g = 0; g < recv_count[t]; g++) {
-            ghost_home_rank_map[recv_disp[t] + g] = t;
-        }
+    /* Compact peer runs are already the rank map. Expand them only if requested. */
+    if(piggyback_import_home && g_ghost_home_dev_complete) {
+        g_gx_corridor_diag.lazy_prov_skips++;
     }
-    /* Preserve comm maps for reverse Alltoallv (ghost writeback). */
-    ghost_wb_recv_count = recv_home_rank + home_slots;
+    ghost_home_index_map = recv_home_idx;
+    ghost_wb_recv_count = comm_runs;
     ghost_wb_recv_disp = ghost_wb_recv_count + NTask;
     ghost_wb_send_count = ghost_wb_recv_disp + NTask;
     ghost_wb_send_disp = ghost_wb_send_count + NTask;
@@ -3307,6 +3630,9 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
        of send_home_idx; the free() below then no-ops on NULL). */
     if(ghost_send_home_idx) free(ghost_send_home_idx);
     ghost_send_set_free(&ghost_send_home_set);
+    gx_release_send_slots_device();
+    if(device_send_home) {free(send_home_idx); send_home_idx = nullptr;}
+    g_ghost_send_home_dev = device_send_home;
     ghost_send_home_idx   = send_home_idx;
     ghost_send_home_count = total_send;
     send_home_idx         = NULL;
@@ -3371,13 +3697,25 @@ void ghost_exchange(double safety_factor)
                                        MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
     ghost_exchange_impl(&sp);
 }
+void ghost_exchange_hydro_full(const ghost_exchange_spec_t *spec)
+{
+    /* The record format is collective; storage placement is only a local
+     * decision in the transport (a host-staged peer decodes the same record). */
+    const bool direct = gizmo_mpi_gpu_direct_enabled();
+    ghost_exchange_impl(spec, direct ? &gx_full_import_record : nullptr);
+}
+
 void ghost_exchange_hydro(double safety_factor)
 {
     /* Gas-only supply at the legacy all-types kernel radius, which the per-type
      * node band is built from, so the band bounds this spec's reach. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor, "hydro_symmetric", -1, NULL, NULL,
                                        MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+#ifdef MHD_MODIFIED_GRADIENT
+    ghost_exchange_hydro_full(&sp);
+#else
     ghost_exchange_impl(&sp);
+#endif
 }
 void ghost_exchange_hydro_compact(double safety_factor, const struct ghost_compact_record *import_rec)
 {
@@ -3418,7 +3756,9 @@ void ghost_exchange_cleanup(void)
     /* Free ghost provenance map */
     if(ghost_home_rank_map)  { free(ghost_home_rank_map);  ghost_home_rank_map = NULL; }
     if(ghost_home_index_map) { free(ghost_home_index_map); ghost_home_index_map = NULL; }
+    free(ghost_wb_recv_count);
     ghost_wb_recv_count = ghost_wb_recv_disp = ghost_wb_send_count = ghost_wb_send_disp = NULL;
+    gx_release_send_slots_device();
     if(ghost_send_home_idx)  { free(ghost_send_home_idx);  ghost_send_home_idx = NULL; }
     ghost_send_set_free(&ghost_send_home_set);
     ghost_send_home_count = 0;
@@ -3455,9 +3795,12 @@ static void ghost_active_peers_rebuild_from_counts(void)
     }
 }
 
+/* The native reverse reports completion at the existing window note site. */
+static double g_reverse_payload_started;
 int ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
                            const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out)
 {
+    if(ThisTask == 0) {g_reverse_payload_started = MPI_Wtime();}
     if(peers_out)        {*peers_out = nullptr;}
     if(n_peers_out)      {*n_peers_out = 0;}
     if(fwd_send_cnt_out) {*fwd_send_cnt_out = nullptr;}
@@ -3482,6 +3825,12 @@ static void gx_corridor_plan_discard_parked();
 int ghost_pool_park(void)
 {
     if(NumPart_before_ghost < 0 || g_parked_pool.parked) {return 0;}
+    if(!gx_materialize_send_slots()) {
+        gizmo_fatal_hard_exit_reviewed(90009004, "ghost park: send list materialization failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+    gx_release_send_slots_device();
+    (void)ghost_get_home_index();
     g_ghost_home_dev_epoch = 0;   /* a restored pool is a new epoch and re-uploads its owners */
     gpu_sidx_ghost_pool_cleanup();
     ghost_refresh_stride_plan_clear();
@@ -3537,6 +3886,7 @@ void ghost_pool_discard_parked(void)
     gx_corridor_plan_discard_parked();
     if(!g_parked_pool.parked) {return;}
     free(g_parked_pool.home_rank); free(g_parked_pool.home_index);
+    free(g_parked_pool.recv_count);
     free(g_parked_pool.send_home_idx);
     ghost_send_set_free(&g_parked_pool.send_home_set);
     g_parked_active_peers.clear();
@@ -3573,6 +3923,9 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
        A non-NULL ghost_send_home_idx already implies an import happened with no
        cleanup since (cleanup NULLs it). */
     if(NTask <= 1)               return GHOST_REFRESH_SKIP_SERIAL;
+    if(NumPart_before_ghost >= 0) {
+        (void)gx_materialize_send_slots();   /* existing host refresh guard votes on failure */
+    }
     int rc = GHOST_REFRESH_OK;
     if(NumPart_before_ghost < 0) {rc = GHOST_REFRESH_FAIL_NO_POOL;}
     else if(!ghost_send_home_idx || !ghost_wb_send_count || !ghost_wb_send_disp ||
@@ -4588,6 +4941,17 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
 {
     if(g_ghost_mpi_buffers_in_use) {return 0;}
     int dev_fenced = 0, trimmed = 0;
+    if(g_ghost_home_dev && (g_ghost_home_dev_epoch == 0 || ghost_home_index_map)) {
+        gx_stride_fence_device_safe(dev_fenced);
+        gizmo_gpu_free_device_unfenced(g_ghost_home_dev);
+        g_ghost_home_dev = nullptr; g_ghost_home_dev_cap = 0; g_ghost_home_dev_epoch = 0;
+        trimmed = 1;
+    }
+    if(g_ghost_send_home_dev && ghost_send_home_idx) {
+        gx_stride_fence_device_safe(dev_fenced);
+        gx_release_send_slots_device();
+        trimmed = 1;
+    }
     for(GxMpiBuffers *pool : {&g_forward_mpi_bufs, static_cast<GxMpiBuffers *>(&g_stride_bufs),
                               static_cast<GxMpiBuffers *>(&g_corridor_bufs)}) {
         if(pool == &g_stride_bufs && (g_stride_plan.async_prepared || g_stride_plan.async_pending)) {continue;}
@@ -4633,6 +4997,8 @@ void ghost_refresh_stride_plan_release_all(void)
     }
     int dev_fenced = 0;
     gx_mpi_buffers_trim_if_idle(true);
+    if(gx_materialize_send_slots()) {gx_release_send_slots_device();}
+    if(g_ghost_home_dev_epoch != 0) {(void)ghost_get_home_index();}
     g_ghost_home_dev_epoch = 0;
     if(g_ghost_home_dev) {
         gx_stride_fence_device_safe(dev_fenced);
@@ -4846,6 +5212,7 @@ int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
 {
     ghost_refresh_stride_plan_clear();
     if(NTask <= 1) {return 0;}
+    (void)gx_materialize_send_slots();
     int local_ok = 1;
     if(n_classes <= 0 || n_classes > 16 || max_rec_bytes == 0 || !slot_stride || slot_stride_len <= 0) {
         local_ok = 0;
@@ -5514,7 +5881,9 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
     auto &caps = sending ? plan.d_send_flat_cap : plan.d_recv_flat_cap;
     constexpr int n_ranges = GHOST_CORRIDOR_INACTIVE_GAS - GHOST_CORRIDOR_ACTIVE_GAS + 1;
     if(n < 0) {return false;}
-    std::vector<int> host((size_t)n_peers + 2 + (sending ? (size_t)n : 0));  // peer boundaries, bad-slot flag, export slots
+    const int *resident_slots = sending ? g_ghost_send_home_dev : nullptr;
+    const bool upload_slots = sending && !resident_slots;
+    std::vector<int> host((size_t)n_peers + 2 + (upload_slots ? (size_t)n : 0));  // peer boundaries, bad-slot flag, export slots
     long long pos = 0;
     for(int k = 0; k < n_peers; ++k) {
         const int peer = plan.peers[k].peer;
@@ -5532,7 +5901,7 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
     /* No slot on this side: every range is empty and there is nothing to classify or compact. */
     if(n == 0) {return true;}
     if(!gizmo_device_has_room((size_t)n * (sizeof(int) + sizeof(unsigned char) + sizeof(long long)), 0.5)) {return false;}
-    if(sending) {memcpy(host.data() + n_peers + 2, ghost_send_home_idx, (size_t)n * sizeof(int));}
+    if(upload_slots) {memcpy(host.data() + n_peers + 2, ghost_send_home_idx, (size_t)n * sizeof(int));}
     const int stride = n_peers + 1, flag_at = n_ranges * stride;
     std::vector<int> h_offsets((size_t)flag_at + 1);
     const GxUnwindFence unwind_fence;  // declared after host/h_offsets: drains their async copies before they unwind
@@ -5545,7 +5914,7 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
     }
     const int *boundary = d_ints.data();
     int *bad_flag = d_ints.data() + n_peers + 1;
-    const int *raw = d_ints.data() + n_peers + 2;
+    const int *raw = resident_slots ? resident_slots : d_ints.data() + n_peers + 2;
     auto classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), n);
     /* One scan classifies every slot (0 active gas, 1 inactive gas, 2 non-gas, 3 invalid) and keeps the
        running count of classes 0 (low word) and 1 (high word); a valid slot k has k slots before it, so
@@ -5624,6 +5993,7 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
 
 static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffers &wire, size_t max_bytes)
 {
+    const GxMpiBufferUse wire_use;   /* installed send provenance stays leased across plan allocations */
     if(!g_active_peers_valid) {return false;}
     plan.peers.reserve(g_active_peers.size());
     for(int peer : g_active_peers) {
@@ -5668,7 +6038,7 @@ int ghost_corridor_plan_build(size_t max_rec_bytes)
     ghost_corridor_plan_clear();
     if(NTask <= 1) {return 0;}
     int local_ok = 1;
-    if(max_rec_bytes == 0 || NumPart_before_ghost < 0 || !ghost_send_home_idx
+    if(max_rec_bytes == 0 || NumPart_before_ghost < 0 || (!ghost_send_home_idx && !g_ghost_send_home_dev)
        || !ghost_wb_send_count || !ghost_wb_send_disp
        || !ghost_wb_recv_count || !ghost_wb_recv_disp
        || g_ghost_pool_current_ti != All.Ti_Current) {
@@ -6334,7 +6704,7 @@ int ghost_require_no_live_pool_for_layout_change(const char *who)
 int ghost_get_num_ghosts(void) { return NumGhostParticles; }
 const int *ghost_get_send_home_idx(int *count_out)
 {
-    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || ghost_send_home_idx == NULL) {
+    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || !gx_materialize_send_slots() || ghost_send_home_idx == NULL) {
         if(count_out) {*count_out = 0;}
         return NULL;
     }
@@ -6343,9 +6713,11 @@ const int *ghost_get_send_home_idx(int *count_out)
 }
 int ghost_send_home_lookup_status(int max_cold_send)
 {
-    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || ghost_send_home_idx == NULL) {return 0;}
+    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 ||
+       (!ghost_send_home_idx && !g_ghost_send_home_dev)) {return 0;}
     if(!ghost_send_home_set.built) {
         if(max_cold_send > 0 && ghost_send_home_count > max_cold_send) {return -1;}
+        if(!gx_materialize_send_slots()) {return -1;}
         ghost_send_set_build(&ghost_send_home_set, ghost_send_home_idx, ghost_send_home_count);
     }
     if(ghost_send_home_set.failed) {return -1;}
@@ -6383,8 +6755,45 @@ void ghost_reset_epoch_high_water(void)
     GhostEpochHighWater = 0;
 }
 int ghost_get_num_local(void)  { return (NumPart_before_ghost >= 0) ? NumPart_before_ghost : NumPart; }
-int *ghost_get_home_rank(void)  { return ghost_home_rank_map; }
-int *ghost_get_home_index(void) { return ghost_home_index_map; }
+int *ghost_get_home_rank(void)
+{
+    if(int *map = __atomic_load_n(&ghost_home_rank_map, __ATOMIC_ACQUIRE)) {return map;}
+    std::lock_guard<std::mutex> lock(g_home_materialize_mutex);
+    if(!ghost_home_rank_map && ghost_wb_recv_count) {
+        int *map = (int *)malloc((size_t)std::max(1, NumGhostParticles) * sizeof(int));
+        if(!map) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner rank allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        for(int peer = 0; peer < NTask; ++peer) {
+            if(ghost_wb_recv_count[peer] > 0) {
+                std::fill_n(map + ghost_wb_recv_disp[peer], ghost_wb_recv_count[peer], peer);
+            }
+        }
+        __atomic_store_n(&ghost_home_rank_map, map, __ATOMIC_RELEASE);
+    }
+    return ghost_home_rank_map;
+}
+
+int *ghost_get_home_index(void)
+{
+    if(int *map = __atomic_load_n(&ghost_home_index_map, __ATOMIC_ACQUIRE)) {return map;}
+    std::lock_guard<std::mutex> lock(g_home_materialize_mutex);
+    if(!ghost_home_index_map && NumGhostParticles > 0) {
+        const int *device = ghost_get_home_index_device();
+        if(!device) {return nullptr;}
+        const size_t bytes = (size_t)NumGhostParticles * sizeof(int);
+        int *map = (int *)malloc(bytes);
+        if(!map || !gizmo_gpu_copy_from_device_staged(map, device, bytes)) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner index materialization failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        __atomic_store_n(&ghost_home_index_map, map, __ATOMIC_RELEASE);
+    }
+    return ghost_home_index_map;
+}
+
+void ghost_exchange_note_forward_refresh(double seconds) {g_gx_corridor_diag.forward_s += seconds;}
 const int *ghost_get_home_index_device(void)
 {
     return (g_ghost_home_dev_epoch != 0 && g_ghost_home_dev_epoch == g_ghost_provenance_epoch) ? g_ghost_home_dev : nullptr;
@@ -6392,6 +6801,7 @@ const int *ghost_get_home_index_device(void)
 void ghost_exchange_note_reverse_window(int on_window, int rounds, long long bytes)
 {
     GxCorridorDiag &d = g_gx_corridor_diag;
+    if(ThisTask == 0) {d.reverse_s += MPI_Wtime() - g_reverse_payload_started;}
     if(on_window) {d.rev_win_ok++; d.rev_win_rounds += rounds; d.rev_win_bytes += bytes;}
     else {d.rev_fallback++;}
 }

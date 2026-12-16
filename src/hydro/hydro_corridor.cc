@@ -186,7 +186,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety, "hydro_symmetric_all_gas",
                                        (int)query_h.size(), (const double (*)[3]) query_pos.data(), query_h.data(),
                                        MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
-    ghost_exchange_run(&sp);
+    ghost_exchange_hydro_full(&sp);
 }
 
 void gizmo_hydro_corridor_decide_mode(void)
@@ -420,7 +420,10 @@ static void corridor_refresh(const char *stage, bool values_current,
         /* The plan/range selection is collective. Even ranks with no peers
          * must enter the split before the plan's rank-local early returns. */
         OTH_SPLIT_START();
-        if(ghost_corridor_plan_run(rec, range_id)) {return;}
+        const double started = ThisTask == 0 ? MPI_Wtime() : 0.0;
+        const int refreshed = ghost_corridor_plan_run(rec, range_id);
+        if(ThisTask == 0) {ghost_exchange_note_forward_refresh(MPI_Wtime() - started);}
+        if(refreshed) {return;}
     }
 
     if(rec && rec->prepare_host_pack) {rec->prepare_host_pack();}
@@ -429,6 +432,7 @@ static void corridor_refresh(const char *stage, bool values_current,
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
     if(same_pool) {
+        const double started = ThisTask == 0 ? MPI_Wtime() : 0.0;
         int refresh_rc;
         if(rec && active_gas_only && All.HighestActiveTimeBin < All.HighestOccupiedTimeBin) {
             refresh_rc = ghost_refresh_values_compact_filtered(rec, corridor_active_gas_ghost_pred, NULL);
@@ -437,6 +441,7 @@ static void corridor_refresh(const char *stage, bool values_current,
         } else {
             refresh_rc = ghost_refresh_values();
         }
+        if(ThisTask == 0) {ghost_exchange_note_forward_refresh(MPI_Wtime() - started);}
         if(refresh_rc == GHOST_REFRESH_OK) {
             return;
         }

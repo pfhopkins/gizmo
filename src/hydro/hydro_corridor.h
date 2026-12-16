@@ -101,6 +101,9 @@ bool gizmo_hydro_corridor_mg_needs_all_gas(void);
  * import goes through here, the fail-closed re-import included, so a re-import can
  * never shrink the MG graph. Requires no ghosts materialized (callers clean up first). */
 void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact = 0);
+struct ghost_exchange_spec_t;
+void ghost_exchange_hydro_full(const ghost_exchange_spec_t *spec);
+void ghost_exchange_note_forward_refresh(double seconds);
 
 /* Read the current corridor mode. Returns UNSET when called outside the
  * corridor span (before decide_mode or after end). */
