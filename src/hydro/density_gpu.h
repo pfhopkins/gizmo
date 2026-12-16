@@ -9,6 +9,31 @@ struct gizmo_gpu_copy_region;
 struct transport_level_rows;
 struct transport_substep_pair_geom;
 
+enum TransportKickRowFlag {
+    TSUB_KICK_BAD_INDEX = 1,
+    TSUB_KICK_OUTSIDE_CELLS = 2,
+    TSUB_KICK_SPLIT_COOLING = 4,
+    TSUB_KICK_INELIGIBLE = 8
+};
+
+KOKKOS_INLINE_FUNCTION int transport_kick_row_flag(int i, const particle_data *p, const gas_cell_data *cells,
+                                                   int num_part, int num_gas, int slots)
+{
+    if(i < 0) {return TSUB_KICK_INELIGIBLE;}
+    if(i >= num_part) {return TSUB_KICK_BAD_INDEX;}
+    if(p[i].Type != 0 || !(p[i].Mass > 0)) {return TSUB_KICK_INELIGIBLE;}
+    if(i >= num_gas) {return TSUB_KICK_BAD_INDEX;}
+    if(i >= slots) {return TSUB_KICK_OUTSIDE_CELLS;}
+#ifdef COOLING
+    if(cells[i].CoolingIsOperatorSplitThisTimestep != 0) {return TSUB_KICK_SPLIT_COOLING;}
+#else
+    (void)cells;
+#endif
+    return 0;
+}
+
+int hydro_substep_dev_cache_first_kick_flags(int rows);
+
 struct TransportLongRowSlice {
     const int *device_ids = nullptr;
     int host_count = -1; // Invalid metadata. Zero is a valid short-only slice.

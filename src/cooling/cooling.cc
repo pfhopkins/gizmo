@@ -6496,34 +6496,29 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     uint8_t *is_exp_p = check_exp ? g_kick_is_exp_scratch.data() : nullptr;
     if(in_place_gpu) {
         /* In-HBM GPU pre-scan over dev_active (already in HBM): zero host-IF reads of P/CellP. */
-        int scan_flags = 0;
+        int scan_flags = hydro_substep_dev_cache_first_kick_flags(n_rows_all);
         int scan_err = 0;
-        try {
-            Kokkos::DefaultExecutionSpace scan_exec;
-            const int *d_act = dev_active;
-            const struct particle_data *P_d = P_host;
-            const struct gas_cell_data *CellP_d = CellP_host;
-            const int num_part_k = NumPart;
-            const int n_gas_k = N_gas;
-            const int cslots_k = cells_slots;
-            Kokkos::parallel_reduce("tsub_kick_prescan_inplace",
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(scan_exec, 0, n_rows_all),
-                KOKKOS_LAMBDA(const int aa, int &l_flags) {
-                    const int i = d_act[aa];
-                    if(i < 0) {l_flags |= 8; return;}
-                    if(i >= num_part_k) {l_flags |= 1; return;}
-                    if(P_d[i].Type != 0 || !(P_d[i].Mass > 0)) {l_flags |= 8; return;}
-                    if(i >= n_gas_k) {l_flags |= 1; return;}
-                    if(i >= cslots_k) {l_flags |= 2; return;}
-#ifdef COOLING
-                    if(CellP_d[i].CoolingIsOperatorSplitThisTimestep != 0) {l_flags |= 4; return;}
-#endif
-                }, Kokkos::BOr<int>(scan_flags));
-            if(gizmo_gpu_check_last_error("tsub_kick_prescan_inplace", n_rows_all, 0)) {
+        if(scan_flags < 0) {
+            scan_flags = 0;
+            try {
+                Kokkos::DefaultExecutionSpace scan_exec;
+                const int *d_act = dev_active;
+                const struct particle_data *P_d = P_host;
+                const struct gas_cell_data *CellP_d = CellP_host;
+                const int num_part_k = NumPart;
+                const int n_gas_k = N_gas;
+                const int cslots_k = cells_slots;
+                Kokkos::parallel_reduce("tsub_kick_prescan_inplace",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(scan_exec, 0, n_rows_all),
+                    KOKKOS_LAMBDA(const int aa, int &l_flags) {
+                        l_flags |= transport_kick_row_flag(d_act[aa], P_d, CellP_d, num_part_k, n_gas_k, cslots_k);
+                    }, Kokkos::BOr<int>(scan_flags));
+                if(gizmo_gpu_check_last_error("tsub_kick_prescan_inplace", n_rows_all, 0)) {
+                    scan_err = 1;
+                }
+            } catch(const std::exception &) {
                 scan_err = 1;
             }
-        } catch(const std::exception &) {
-            scan_err = 1;
         }
         if(scan_err) {
             try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
@@ -6538,11 +6533,11 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             transport_substep_kick_hbm_device_release(1);
             return 0;
         }
-        any_bad_idx = (scan_flags & 1) ? 1 : 0;
-        any_oob     = (scan_flags & 2) ? 1 : 0;
-        any_split   = (scan_flags & 4) ? 1 : 0;
+        any_bad_idx = (scan_flags & TSUB_KICK_BAD_INDEX) != 0;
+        any_oob     = (scan_flags & TSUB_KICK_OUTSIDE_CELLS) != 0;
+        any_split   = (scan_flags & TSUB_KICK_SPLIT_COOLING) != 0;
         if(!any_bad_idx && !any_oob && !any_split) {
-            if(!(scan_flags & 8)) {
+            if(!(scan_flags & TSUB_KICK_INELIGIBLE)) {
                 /* Common case: every active row is valid live gas -> g_kick_cell_idx == active_indices. */
                 memcpy(cidx_ptr, active_indices, (size_t)n_rows_all * sizeof(int));
             } else {
@@ -6885,6 +6880,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         transport_substep_kick_hbm_device_release(/*already_fenced=*/0, /*free_dev_pool=*/1);
         return 0;
     }
+    bool row_to_export_uploaded = false;
     /* Optional pooled device row-partition maps for boundary-first MPI overlap (non-fatal if tight). */
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     if(NTask > 1 && n_int > 0 && ghost_refresh_stride_plan_gpu_direct_ready()) {
@@ -6904,7 +6900,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 g_kick_dev_int_rows = (int *) gizmo_gpu_alloc_device(ir_b, "tsub_kick_dev_int_rows");
                 if(g_kick_dev_int_rows) {g_kick_dev_int_rows_cap = n_int;}
             }
-            struct gizmo_gpu_copy_region map_regs[4];
+            struct gizmo_gpu_copy_region map_regs[5];
             int nmap = 0;
             const bool er_ready = (n_exp == 0) || (g_kick_dev_exp_rows != nullptr && g_kick_dev_exp_rows_cap >= n_exp);
             const bool ir_ready = (g_kick_dev_int_rows != nullptr && g_kick_dev_int_rows_cap >= n_int);
@@ -6913,6 +6909,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     map_regs[nmap++] = {g_kick_dev_exp_rows, g_kick_export_rows.data(), er_b};
                 }
                 map_regs[nmap++] = {g_kick_dev_int_rows, g_kick_interior_rows.data(), ir_b};
+                if(in_place_gpu && has_exp_map) {
+                    map_regs[nmap++] = {g_kick_dev_row_to_exp_slot, g_kick_row_to_exp_slot.data(), r2e_bytes};
+                }
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 const int n_required = nmap;
                 if(const auto *long_ids = hydro_substep_long_row_ids(n_rows_all)) {
@@ -6947,6 +6946,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 #else
                 g_kick_row_maps_valid = gizmo_gpu_copy_to_device_staged_batch(map_regs, nmap);
 #endif
+                row_to_export_uploaded = g_kick_row_maps_valid && in_place_gpu && has_exp_map;
             }
         }
     }
@@ -7222,7 +7222,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         /* In-HBM GPU kick init: reads P[]/CellP[] directly in HBM, zero raw_buf, zero pinned
          * H2D, zero host OpenMP HBM reads. Upload only 4 B/row row_to_exp_slot when exporting. */
         int inplace_err = 0;
-        if(has_exp_map && !gizmo_gpu_copy_to_device_staged(g_kick_dev_row_to_exp_slot, row_exp_ptr, r2e_bytes)) {
+        if(has_exp_map && !row_to_export_uploaded && !gizmo_gpu_copy_to_device_staged(g_kick_dev_row_to_exp_slot, row_exp_ptr, r2e_bytes)) {
             inplace_err = 1;
         }
         if(!inplace_err) {
