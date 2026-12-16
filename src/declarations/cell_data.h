@@ -98,6 +98,13 @@ extern struct gas_cell_data
     MyDouble Density_ExplicitInt;   /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
     MyDouble KernelDensityForVolumeRelaxation; /*!< kernel (surface-corrected, if enabled) density from the last density pass: the value Density_ExplicitInt relaxes toward */
 #endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    MyDouble Volume_ExplicitInt;    /*!< explicitly integrated (kicked) cell volume following the discrete geometric conservation law (DGCL) */
+    MyDouble Volume_Pred;           /*!< drifted/predicted cell volume at current evaluation time */
+    MyDouble Volume_Target;         /*!< normalized kernel/PU target cell volume (sum_i Volume_Target == V_box) for pairwise volume-error diffusion */
+    MyDouble dVolume;               /*!< pairwise-exchanged swept cell volume increment across active/inactive timestep bins */
+    MyDouble DtVolume;              /*!< swept face-volume rate dV/dt = sum_j A_ij . (v_eff_ij - v_i) from the meshless faces */
+#endif
     
 #ifdef HYDRO_VOLUME_CORRECTIONS
     MyDouble Volume_0;              /*!< 0th-order cell volume for mesh-free (MFM/MFV-type) reconstruction at 0th-order volume quadrature */
@@ -259,6 +266,13 @@ extern struct gas_cell_data
     Vec3<MyDouble> NV_T_face_weights; /*!< weighted first moments sum(wk*dp[k]); used for face area estimation */
     MyDouble ConditionNumber;   /*!< condition number of the gradient matrix: needed to ensure stability */
     MyDouble FaceClosureError;      /*!< dimensionless measure of face closure */
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    MyDouble FaceClosurePhi[3];     /*!< vector potential for conservative 0th-order face closure */
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    MyDouble FaceClosureG[3][3];    /*!< box-compatible 3x3 affine normalization for 1st-order moment */
+    MyDouble FaceClosureLambda[3][3]; /*!< tensor potential for 1st-order shared face centroid closure */
+#endif
+#endif
 #ifdef GENERAL_RELATIVITY
     struct gr_metric gr;            /*!< metric coefficients at the cell position */
     MyDouble DtEnergy;              /*!< rate of change of the conserved energy (tau) from the hydro step */

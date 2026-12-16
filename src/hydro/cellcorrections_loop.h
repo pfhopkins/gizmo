@@ -100,8 +100,8 @@ static void cellcorrections_pair_kernel(const CellcorrectionsActiveData &active,
 #endif
     /* Per-row narrow-filter gate (external-CSR consumption): the corridor
      * row list is broad; rows that fail the narrow GasGrad_isactive
-     * predicate contribute zero. apply_active_writeback's += keeps
-     * CellP[i].Volume_1 untouched for disabled rows (accum stays 0). */
+     * predicate contribute zero and are skipped in apply_active_writeback so
+     * their Volume_0 fallback in CellP[i].Volume_1 stays untouched. */
     if(!active.enabled) return;
 
     Vec3<double> dp;
@@ -130,7 +130,6 @@ struct CellcorrectionsSpec {
     /* Identity */
     static constexpr const char *loop_name = "cellcorrections";
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (out.volume_1 += vol0^2*wk); no j-write, no atomics -> threaded eval bit-identical */
-    static constexpr int modeb_omp_work_per_active = 4; /* symmetric gas walk (~32-64 ngbs/cell) parallelizes from N >= 16 */
 
     /* Search policy. Symmetric so the pair contributes whenever r < h_j
      * (j's kernel) even if r > h_i; gas-only neighbor_type_mask matches

@@ -84,7 +84,25 @@ static void decide_mg_step(long long sum_active_gas, long long sum_active_all_ga
 {
     g_mg_step = false;
     g_mg_needs_all_gas = false;
+#if defined(HYDRO_EXACT_FACE_CLOSURE)
+#ifndef HYDRO_FACE_CLOSURE_ACTIVE_FRAC
+#define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05
+#endif
+    const double fc_active_frac = (All.TotN_gas > 0) ? ((double)sum_active_all_gas / (double)All.TotN_gas) : 0.0;
+    const double fc_thresh = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
+    g_mg_step = (sum_active_gas > 0) && (fc_active_frac >= fc_thresh);
+    g_mg_needs_all_gas = g_mg_step && (sum_active_all_gas < (long long)All.TotN_gas);
 #ifdef MHD_MODIFIED_GRADIENT
+    if(!g_mg_step) {
+        double active_gas_fraction = fc_active_frac;
+        g_mg_step = (sum_active_gas > 0) && (active_gas_fraction >= All.ActiveFractionForMGSweep);
+        g_mg_needs_all_gas = g_mg_step && (sum_active_all_gas < (long long)All.TotN_gas);
+        All.Flag_SkipMGSolve = g_mg_step ? 0 : 1;
+    } else {
+        All.Flag_SkipMGSolve = 0;
+    }
+#endif
+#elif defined(MHD_MODIFIED_GRADIENT)
     double active_gas_fraction = (All.TotN_gas > 0) ? ((double)sum_active_all_gas / (double)All.TotN_gas) : 0.0;
     g_mg_step = (sum_active_gas > 0) && (active_gas_fraction >= All.ActiveFractionForMGSweep);
     g_mg_needs_all_gas = g_mg_step && (sum_active_all_gas < (long long)All.TotN_gas);
@@ -177,7 +195,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
 void gizmo_hydro_corridor_decide_mode(void)
 {
 #ifdef TRANSPORT_SUBCYCLE
-#ifdef MHD_MODIFIED_GRADIENT
+#if defined(MHD_MODIFIED_GRADIENT) || defined(HYDRO_EXACT_FACE_CLOSURE)
     {long long sum_active_gas = 0, sum_active_all_gas = 0; int max_active_gas = 0;
      global_active_gas_counts(&sum_active_gas, &max_active_gas, &sum_active_all_gas); decide_mg_step(sum_active_gas, sum_active_all_gas);}
 #endif

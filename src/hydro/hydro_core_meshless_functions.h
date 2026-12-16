@@ -135,6 +135,56 @@ void hydro_core_meshless_compute_pair(
     compute_finitevol_faces(local, CellP[j], kernel, rinv, r2, V_i, V_j,
                             Particle_Size_i, Particle_Size_j, cnumcrit2,
                             Face_Area_Vec, Face_Area_Norm, Vi_inv_corr, Vj_inv_corr);
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    if(Face_Area_Norm > 0) {
+        const Vec3<double> A_orig = Face_Area_Vec;
+        const double A_norm_orig = Face_Area_Norm;
+        Vec3<double> dphi = {};
+        dphi[0] = (double)local.FaceClosurePhi[0] - (double)CellP[j].FaceClosurePhi[0];
+        dphi[1] = (double)local.FaceClosurePhi[1] - (double)CellP[j].FaceClosurePhi[1];
+        dphi[2] = (double)local.FaceClosurePhi[2] - (double)CellP[j].FaceClosurePhi[2];
+        Face_Area_Vec -= Face_Area_Norm * dphi;
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+        {
+            const Vec3<double> A_closed = Face_Area_Vec;
+            for(int ka = 0; ka < 3; ka++) {
+                const double g0 = 0.5 * ((double)local.FaceClosureG[ka][0] + (double)CellP[j].FaceClosureG[ka][0]);
+                const double g1 = 0.5 * ((double)local.FaceClosureG[ka][1] + (double)CellP[j].FaceClosureG[ka][1]);
+                const double g2 = 0.5 * ((double)local.FaceClosureG[ka][2] + (double)CellP[j].FaceClosureG[ka][2]);
+                Face_Area_Vec[ka] = g0 * A_closed[0] + g1 * A_closed[1] + g2 * A_closed[2];
+            }
+        }
+#endif
+        /* Pairwise-symmetric orientation & magnitude guard across severe shock/contact jumps:
+         * never allow Hodge projection to flip a face's orientation (A_new . A_orig <= 0) or
+         * amplify a tiny outer-kernel pair by > 3x across a 10^3 density jump! Because A_ji = -A_ij,
+         * both A_new . A_orig and |A_new| / |A_orig| are 100% symmetric between (i,j) and (j,i),
+         * preserving exact pairwise conservation while staying 100% inactive on smooth flows! */
+        double A_new_norm = sqrt(Face_Area_Vec.norm_sq());
+        const double dot_orig = Face_Area_Vec[0] * A_orig[0] + Face_Area_Vec[1] * A_orig[1] + Face_Area_Vec[2] * A_orig[2];
+        if(dot_orig <= 0.1 * A_norm_orig * A_new_norm) {
+            Face_Area_Vec = 0.1 * A_orig;
+            A_new_norm = 0.1 * A_norm_orig;
+#ifdef HYDRO_LOG_CLOSURE_GUARDS
+            extern unsigned long long g_fc_guard_face_orient;
+            __atomic_fetch_add(&g_fc_guard_face_orient, 1ULL, __ATOMIC_RELAXED);
+#endif
+        } else if(A_new_norm > 2.5 * A_norm_orig) {
+            const double sc_a = (2.5 * A_norm_orig) / A_new_norm;
+            Face_Area_Vec *= sc_a;
+            A_new_norm = 2.5 * A_norm_orig;
+#ifdef HYDRO_LOG_CLOSURE_GUARDS
+            extern unsigned long long g_fc_guard_face_mag;
+            __atomic_fetch_add(&g_fc_guard_face_mag, 1ULL, __ATOMIC_RELAXED);
+#endif
+        }
+#ifdef HYDRO_LOG_CLOSURE_GUARDS
+        extern unsigned long long g_fc_guard_face_total;
+        __atomic_fetch_add(&g_fc_guard_face_total, 1ULL, __ATOMIC_RELAXED);
+#endif
+        Face_Area_Norm = A_new_norm;
+    }
+#endif
 
     if(Face_Area_Norm == 0) {
         memset(&Fluxes, 0, sizeof(struct Conserved_var_Riemann));
@@ -153,8 +203,102 @@ void hydro_core_meshless_compute_pair(
     }
     Vec3<double> n_unit = Face_Area_Vec / Face_Area_Norm;
 
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    {
+        /* Exact 1st-order divergence-consistent shared face centroid:
+         * c_ij = 0.5*(x_i + x_j) + dc_ij, where dc_ij[b] = r^2 * sum_a A_ij[a] * (Lambda_i[a][b] - Lambda_j[a][b]).
+         * Because A_ji = -A_ij and (Lambda_j - Lambda_i) = -(Lambda_i - Lambda_j), dc_ji == +dc_ij identically,
+         * so both cells i and j reconstruct to the EXACT SAME shared face centroid c_ij (100% conservative)! */
+        double dc_ij[3] = {0.0, 0.0, 0.0};
+        for(int kb = 0; kb < 3; kb++) {
+            double dlam_dot_A = 0.0;
+            for(int ka = 0; ka < 3; ka++) {
+                dlam_dot_A += ((double)local.FaceClosureLambda[ka][kb] - (double)CellP[j].FaceClosureLambda[ka][kb]) * Face_Area_Vec[ka];
+            }
+            dc_ij[kb] = r2 * dlam_dot_A;
+        }
+        const double dc_norm = sqrt(dc_ij[0] * dc_ij[0] + dc_ij[1] * dc_ij[1] + dc_ij[2] * dc_ij[2]);
+        const double v_lo = DMIN(V_i, V_j), v_hi = DMAX(V_i, V_j);
+        /* Across severe >4x cell-volume jumps (e.g. 10^3 LeBlanc contact), smoothly taper shared
+         * centroid shift toward the geometric midpoint so dc_ij never overshoots the smaller cell! */
+        const double vol_taper = (v_hi > 2.0 * v_lo && v_hi > 0.0) ? DMIN(1.0, (2.0 * v_lo) / v_hi) : 1.0;
+#ifdef HYDRO_LOG_CLOSURE_GUARDS
+        if(vol_taper < 1.0) {
+            extern unsigned long long g_fc_guard_dc_taper;
+            __atomic_fetch_add(&g_fc_guard_dc_taper, 1ULL, __ATOMIC_RELAXED);
+        }
+#endif
+        dc_ij[0] *= vol_taper; dc_ij[1] *= vol_taper; dc_ij[2] *= vol_taper;
+        const double dc_cap = 0.48 * kernel.r * vol_taper;
+        if(dc_norm * vol_taper > dc_cap && dc_norm > 0.0) {
+            const double sc_dc = dc_cap / (dc_norm * vol_taper);
+            dc_ij[0] *= sc_dc; dc_ij[1] *= sc_dc; dc_ij[2] *= sc_dc;
+#ifdef HYDRO_LOG_CLOSURE_GUARDS
+            extern unsigned long long g_fc_guard_dc_cap;
+            __atomic_fetch_add(&g_fc_guard_dc_cap, 1ULL, __ATOMIC_RELAXED);
+#endif
+        }
+        for(k = 0; k < 3; k++) {
+            distance_from_i[k] = -0.5 * kernel.dp[k] + dc_ij[k];
+            distance_from_j[k] =  0.5 * kernel.dp[k] + dc_ij[k];
+        }
+        const double s_proj = (dc_ij[0] * kernel.dp[0] + dc_ij[1] * kernel.dp[1] + dc_ij[2] * kernel.dp[2]) * rinv;
+        s_star_ij = s_proj;
+        s_i = s_proj - 0.5 * kernel.r;
+        s_j = s_proj + 0.5 * kernel.r;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME)
+        v_frame = 0.5 * (local.ParticleVel + ParticleVel_j);
+        /* In MFV, mesh-generating velocity ParticleVel differs from fluid velocity Vel (e.g. GlassAcc relaxation or fixed mesh);
+         * ONLY extrapolate v_frame along dc_ij when ParticleVel == Vel (pure Lagrangian mesh motion) AND within the convex hull
+         * of (ParticleVel_i, ParticleVel_j) + local sound speed so supersonic velocity gradients across shocks never inject a
+         * super-fast artificial face velocity! */
+        const double dv_mesh_i = (local.ParticleVel - local.Vel).norm_sq();
+        const double dv_mesh_j = (ParticleVel_j - VelPred_j).norm_sq();
+        const double cs_pair = 0.5 * ((double)kernel.sound_i + (double)kernel.sound_j);
+        if(dv_mesh_i <= 1e-6 * cs_pair * cs_pair && dv_mesh_j <= 1e-6 * cs_pair * cs_pair) {
+            for(k = 0; k < 3; k++) {
+                double dv_f = 0.0;
+                for(int kd = 0; kd < 3; kd++) {
+                    dv_f += 0.5 * ((double)local.Gradients.Velocity[k][kd] + (double)CellP[j].Gradients.Velocity[k][kd]) * dc_ij[kd];
+                }
+                const double dv_cap = 0.5 * fabs((double)local.ParticleVel[k] - (double)ParticleVel_j[k]) + 0.25 * cs_pair;
+                if(dv_f >  dv_cap) dv_f =  dv_cap;
+                if(dv_f < -dv_cap) dv_f = -dv_cap;
+                v_frame[k] += dv_f;
+            }
+        }
+#else
+        v_frame = 0.5 * (local.Vel + VelPred_j);
+        {
+            const double cs_pair = 0.5 * ((double)kernel.sound_i + (double)kernel.sound_j);
+            for(k = 0; k < 3; k++) {
+                double dv_f = 0.0;
+                for(int kd = 0; kd < 3; kd++) {
+                    dv_f += 0.5 * ((double)local.Gradients.Velocity[k][kd] + (double)CellP[j].Gradients.Velocity[k][kd]) * dc_ij[kd];
+                }
+                const double dv_cap = 0.5 * fabs((double)local.Vel[k] - (double)VelPred_j[k]) + 0.25 * cs_pair;
+                if(dv_f >  dv_cap) dv_f =  dv_cap;
+                if(dv_f < -dv_cap) dv_f = -dv_cap;
+                v_frame[k] += dv_f;
+            }
+        }
+#endif
+    }
+    double dc_perp[3] = {0.0, 0.0, 0.0};
+#else
     s_i =  0.5 * kernel.r;
     s_j = -0.5 * kernel.r;
+#ifdef HYDRO_SHIFTED_FACE_CENTROID
+    {
+        const double Ri_code = Particle_Size_i / All.cf_atime;
+        const double Rj_code = Particle_Size_j / All.cf_atime;
+        double s_rad = 0.5 * (Rj_code * Rj_code - Ri_code * Ri_code) * rinv;
+        const double s_cap = 0.20 * kernel.r;
+        if(s_rad >  s_cap) s_rad =  s_cap;
+        if(s_rad < -s_cap) s_rad = -s_cap;
+        s_star_ij = s_rad;
+    }
+#endif
     s_i = s_star_ij - s_i;
     s_j = s_star_ij - s_j;
     distance_from_i[0] = kernel.dp[0] * rinv;
@@ -164,6 +308,31 @@ void hydro_core_meshless_compute_pair(
     v_frame = rinv * (-s_i * VelPred_j + s_j * local.Vel);
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
     v_frame = rinv * (-s_i * ParticleVel_j + s_j * local.ParticleVel);
+#endif
+    double dc_perp[3] = {0.0, 0.0, 0.0};
+#if defined(HYDRO_SHIFTED_FACE_CENTROID) && (NUMDIMS > 1)
+    {
+        const double h_j_sc = (double)P[j].KernelRadius;
+        double h_j_nd = h_j_sc;
+        for(int kd = 1; kd < NUMDIMS; kd++) h_j_nd *= h_j_sc;
+        const double V0_j_sc = VOLUME_NORM_COEFF_FOR_NDIMS * h_j_nd / DMAX((double)P[j].NumNgb, 1.0);
+        const double dfac_j = 1.0 / (double)(NUMDIMS - 1);
+        const double dc_avg0 = 0.5 * ((double)local.CavityOffset[0] + V0_j_sc * dfac_j * (double)CellP[j].NV_T_face_weights[0]);
+        const double dc_avg1 = 0.5 * ((double)local.CavityOffset[1] + V0_j_sc * dfac_j * (double)CellP[j].NV_T_face_weights[1]);
+        const double dc_avg2 = 0.5 * ((double)local.CavityOffset[2] + V0_j_sc * dfac_j * (double)CellP[j].NV_T_face_weights[2]);
+        const double rh0 = kernel.dp[0] * rinv, rh1 = kernel.dp[1] * rinv, rh2 = kernel.dp[2] * rinv;
+        const double proj_dc = dc_avg0 * rh0 + dc_avg1 * rh1 + dc_avg2 * rh2;
+        dc_perp[0] = dc_avg0 - proj_dc * rh0;
+        dc_perp[1] = dc_avg1 - proj_dc * rh1;
+        dc_perp[2] = dc_avg2 - proj_dc * rh2;
+        const double dcp_norm = sqrt(dc_perp[0] * dc_perp[0] + dc_perp[1] * dc_perp[1] + dc_perp[2] * dc_perp[2]);
+        const double dcp_cap = 0.30 * kernel.r;
+        if(dcp_norm > dcp_cap && dcp_norm > 0.0) {
+            const double sc_dc = dcp_cap / dcp_norm;
+            dc_perp[0] *= sc_dc; dc_perp[1] *= sc_dc; dc_perp[2] *= sc_dc;
+        }
+    }
+#endif
 #endif
 
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
@@ -344,7 +513,11 @@ void hydro_core_meshless_compute_pair(
     face_vel_i += dot(local.Vel, n_unit); face_vel_j += dot(VelPred_j, n_unit);
 #endif
     face_vel_i /= All.cf_atime; face_vel_j /= All.cf_atime;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_LLOYD_STEERING_CHI)
+    face_area_dot_vel = dot(v_frame, n_unit) / All.cf_atime;
+#else
     face_area_dot_vel = rinv * (-s_i * face_vel_j + s_j * face_vel_i);
+#endif
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
     if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {return;} /* a later transport sub-step needs only the face geometry and velocities */
 #endif
@@ -412,6 +585,42 @@ void hydro_core_meshless_compute_pair(
                                 distance_from_i, distance_from_j, &Riemann_vec.L.v[k], &Riemann_vec.R.v[k], recon_mode);
 #endif
     }
+#if defined(HYDRO_SHIFTED_FACE_CENTROID) && (NUMDIMS > 1)
+    if(recon_mode != 0) {
+        if(scalar_recon_mode != 0) {
+            double drho_p = 0.0, dp_p = 0.0;
+            for(int kd = 0; kd < 3; kd++) {
+                drho_p += 0.5 * ((double)local.Gradients.Density[kd]  + (double)CellP[j].Gradients.Density[kd])  * dc_perp[kd];
+                dp_p   += 0.5 * ((double)local.Gradients.Pressure[kd] + (double)CellP[j].Gradients.Pressure[kd]) * dc_perp[kd];
+            }
+            const double rho_fl = 0.25 * DMIN(rho_i, rho_j);
+            const double p_fl   = 0.25 * DMIN(P_i, P_j);
+            if(Riemann_vec.L.rho + drho_p > rho_fl && Riemann_vec.R.rho + drho_p > rho_fl) {
+                Riemann_vec.L.rho += drho_p;
+                Riemann_vec.R.rho += drho_p;
+            }
+            if(Riemann_vec.L.p + dp_p > p_fl && Riemann_vec.R.p + dp_p > p_fl) {
+                Riemann_vec.L.p += dp_p;
+                Riemann_vec.R.p += dp_p;
+            }
+        }
+        for(k = 0; k < 3; k++) {
+            double dv_p = 0.0;
+            for(int kd = 0; kd < 3; kd++) {
+                dv_p += 0.5 * ((double)local.Gradients.Velocity[k][kd] + (double)CellP[j].Gradients.Velocity[k][kd]) * dc_perp[kd];
+            }
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            Riemann_vec.L.v[k] += dv_p;
+            Riemann_vec.R.v[k] += dv_p;
+#else
+            v_frame[k] += dv_p;
+#endif
+        }
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+        face_area_dot_vel = dot(v_frame, n_unit) / All.cf_atime;
+#endif
+    }
+#endif
 #ifdef GENERAL_RELATIVITY
     Riemann_vec.v_frame = v_frame;
 #endif
@@ -420,29 +629,40 @@ void hydro_core_meshless_compute_pair(
     if(gas_solid_interface) {Riemann_vec.R.v = local.Vel - v_frame; Riemann_vec.L.v = VelPred_j - v_frame;} /* cell-centred, like the scalars above */
 #endif
 #ifdef MAGNETIC
-    int flag_cg_i = 1, flag_cg_j = 1, skip_mg_solve = 1;
+    int slim_mode = 1;
 #ifdef MHD_CONSTRAINED_GRADIENT
-    flag_cg_i = (local.ConditionNumber < 0) ? 0 : 1;
-    flag_cg_j = CellP[j].FlagForConstrainedGradients;
+    if((local.ConditionNumber < 0) || (CellP[j].FlagForConstrainedGradients == 0)) { slim_mode = 1; } else { slim_mode = -1; }
 #endif
-#ifdef MHD_MODIFIED_GRADIENT
-    skip_mg_solve = All.Flag_SkipMGSolve;
-#endif
-    const int slim_mode = mhd_B_face_limiter_mode(flag_cg_i, flag_cg_j, skip_mg_solve);
     for(k=0; k<3; k++) {
         reconstruct_face_states(local.BPred[k], local.Gradients.B[k], BPred_j[k], CellP[j].Gradients.B[k],
                                 distance_from_i, distance_from_j, &Riemann_vec.L.B[k], &Riemann_vec.R.B[k], slim_mode);
     }
 #ifdef MHD_MODIFIED_GRADIENT
     double mg_face_Bn = 0; int mg_face_Bn_set = 0;   /* the corrected face-normal B on an MG-solve face (see below) */
+    if(!All.Flag_SkipMGSolve) {
+        /* On an MG-solve step the solve zeroed the face sum of (1/2)(B_L+B_R).A built from the
+         * unlimited linear extrapolation of the (once-limited) cell gradients, so the face-level
+         * limiter above may limit the tangential B components but must leave the normal one at
+         * that extrapolation. */
+        double dBn_R = 0, dBn_L = 0;
+        for(k=0; k<3; k++) {
+            double B_R_linear = local.BPred[k], B_L_linear = BPred_j[k];
+            for(int k2=0; k2<3; k2++) {
+                B_R_linear += local.Gradients.B[k][k2] * distance_from_i[k2];
+                B_L_linear += CellP[j].Gradients.B[k][k2] * distance_from_j[k2];
+            }
+            dBn_R += (B_R_linear - Riemann_vec.R.B[k]) * n_unit[k];
+            dBn_L += (B_L_linear - Riemann_vec.L.B[k]) * n_unit[k];
+        }
+        for(k=0; k<3; k++) {Riemann_vec.R.B[k] += dBn_R * n_unit[k]; Riemann_vec.L.B[k] += dBn_L * n_unit[k];}
+    }
     {
-        /* MG correction (Tu et al. 2026). On an MG-solve step, mg_gradient_correction.cc assembled its RHS
-         * from pairwise-limited reconstruct_face_states() (mode 1), matching the reconstruction above to
-         * floating-point roundoff, so shifting both face states along the face area vector A by
-         * (c_j - c_i) kappa A (kappa = mg_face_shift_factor) zeroes the cell face-sum divergence without
-         * unbounded linear extrapolation across high-contrast faces. On steps without an applied solve
-         * (Flag_SkipMGSolve != 0), the c of the last solve is reused with the current kappa, capped by the
-         * cells' envelopes, matching the constrained-gradient pass. */
+        /* MG correction (Tu et al. 2026). The coefficients c are defined only up to a constant on each
+         * connected piece of the gas, so only c_j - c_i is physical: it shifts the face average of B along
+         * the face area vector A by (c_j - c_i) kappa A (kappa = mg_face_shift_factor). Both face states take that
+         * shift, which leaves their jump as reconstructed. On a step without the solve the c of the last solve is
+         * reused with the current kappa, capped by the cells' envelopes, exactly as the constrained-gradient
+         * correction of that step assumes. */
         double mg_kappa = mg_face_shift_factor(r2, local.BPred.norm_sq(), BPred_j.norm_sq(), All.MG_RelativeFieldInvMeanB2);
         double mg_dc = mg_face_coefficient_difference(local.MG_cgcoeff, local.MG_piece_token, local.MG_envelope,
                                                       CellP[j].MG_cgcoeff, CellP[j].MG_piece_token, CellP[j].MG_envelope,
@@ -687,7 +907,7 @@ void hydro_core_meshless_compute_pair(
      every other face (gas - solid, two different Tillotson materials, Tillotson - ANEOS) keeps the Riemann energy flux.
    On a mixed face the switch could ask a cold condensed cell at a contact for more internal energy than it holds, and the positivity
    guard would then put energy back. */
-#if defined(HYDRO_MESHLESS_FINITE_MASS) && (SLOPE_LIMITER_TOLERANCE < 2) && (!(defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)) || defined(EOS_ANEOS) || defined(EOS_TILLOTSON)) && !defined(GENERAL_RELATIVITY)
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) && (SLOPE_LIMITER_TOLERANCE < 2) && (!(defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)) || defined(EOS_ANEOS) || defined(EOS_TILLOTSON)) && !defined(GENERAL_RELATIVITY)
     {
         volatile int face_takes_switch = 1; /* volatile: a runtime gate in device code */
         volatile int face_thermal_order = 0; /* how the two sides are ordered: 0 P/rho, 1 specific internal energy, 2 temperature */

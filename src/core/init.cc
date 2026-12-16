@@ -701,9 +701,33 @@ void init(void)
         CellP[i].InternalEnergy_FromIR_Pending = 0;
 #endif
         CellP[i].FaceClosureError = 0;
+        if(RestartFlag == 0) {
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+            CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+            for(int ka = 0; ka < 3; ka++) {
+                for(int kb = 0; kb < 3; kb++) {
+                    CellP[i].FaceClosureG[ka][kb] = (ka == kb) ? 1.0 : 0.0;
+                    CellP[i].FaceClosureLambda[ka][kb] = 0.0;
+                }
+            }
+#endif
+#endif
+        }
 #ifdef GENERAL_RELATIVITY
         set_metric_coefficients(P[i].Pos, &(CellP[i].gr));
         CellP[i].DtMomentum = {}; CellP[i].DtEnergy = 0; CellP[i].DtVolume = 0; CellP[i].InversionKeptU = 0;
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        CellP[i].DtVolume = 0;
+        CellP[i].dVolume = 0;
+        if((RestartFlag == 2 || RestartFlag == 0) && CellP[i].Density > 0) {
+            CellP[i].Volume_ExplicitInt = P[i].Mass / CellP[i].Density;
+            CellP[i].Volume_Pred = CellP[i].Volume_ExplicitInt;
+        } else {
+            CellP[i].Volume_ExplicitInt = 0;
+            CellP[i].Volume_Pred = 0;
+        }
 #endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
         CellP[i].KernelDensityForVolumeRelaxation = 0; /* set by the first density pass */

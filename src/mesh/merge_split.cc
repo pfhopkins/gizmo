@@ -1050,6 +1050,22 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         CellP[j].DtEnergy = mass_of_new_particle * CellP[i].DtEnergy; CellP[i].DtEnergy -= CellP[j].DtEnergy;
         CellP[j].DtVolume = mass_of_new_particle * CellP[i].DtVolume; CellP[i].DtVolume -= CellP[j].DtVolume; /* the volumes are partitioned as the mass */
 #endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        CellP[j].Volume_ExplicitInt = mass_of_new_particle * CellP[i].Volume_ExplicitInt; CellP[i].Volume_ExplicitInt -= CellP[j].Volume_ExplicitInt;
+        CellP[j].Volume_Pred = mass_of_new_particle * CellP[i].Volume_Pred; CellP[i].Volume_Pred -= CellP[j].Volume_Pred;
+        CellP[j].Volume_Target = mass_of_new_particle * CellP[i].Volume_Target; CellP[i].Volume_Target -= CellP[j].Volume_Target;
+        CellP[j].DtVolume = mass_of_new_particle * CellP[i].DtVolume; CellP[i].DtVolume -= CellP[j].DtVolume;
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
+        CellP[j].FaceClosurePhi[0] = CellP[j].FaceClosurePhi[1] = CellP[j].FaceClosurePhi[2] = 0;
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+        for(int ka = 0; ka < 3; ka++) for(int kb = 0; kb < 3; kb++) {
+            CellP[i].FaceClosureLambda[ka][kb] = 0;
+            CellP[j].FaceClosureLambda[ka][kb] = 0;
+        }
+#endif
+#endif
 #if defined(SINK_THERMALFEEDBACK)
         CellP[j].Injected_Sink_Energy = mass_of_new_particle * CellP[i].Injected_Sink_Energy; CellP[i].Injected_Sink_Energy -= CellP[j].Injected_Sink_Energy; /* pending energy (not specific): partition with the mass */
 #endif
@@ -1617,6 +1633,31 @@ int merge_particles_ij(int i, int j, double target_share)
         double rho_explicit_i = CellP[i].Density_ExplicitInt, rho_explicit_j = CellP[j].Density_ExplicitInt;
         if(rho_explicit_i > 0 && rho_explicit_j > 0) {CellP[j].Density = CellP[j].Density_ExplicitInt = (mass_before_merger_i + mass_before_merger_j) / (mass_before_merger_i/rho_explicit_i + mass_before_merger_j/rho_explicit_j);}
     }
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    {   /* extensive swept volumes add on merge, preserving total volume and merged density */
+        const double vi_exp = (CellP[i].Volume_ExplicitInt > 0) ? (double)CellP[i].Volume_ExplicitInt : volume_before_merger_i;
+        const double vj_exp = (CellP[j].Volume_ExplicitInt > 0) ? (double)CellP[j].Volume_ExplicitInt : volume_before_merger_j;
+        const double vtot_exp = vi_exp + vj_exp;
+        CellP[j].Volume_ExplicitInt = vtot_exp;
+        CellP[j].Volume_Pred = vtot_exp;
+        CellP[j].Volume_Target = ((CellP[i].Volume_Target > 0) ? (double)CellP[i].Volume_Target : volume_before_merger_i)
+                               + ((CellP[j].Volume_Target > 0) ? (double)CellP[j].Volume_Target : volume_before_merger_j);
+        CellP[j].DtVolume += CellP[i].DtVolume;
+        CellP[i].DtVolume = 0;
+        if(vtot_exp > 0) {CellP[j].Density = (mass_before_merger_i + mass_before_merger_j) / vtot_exp;}
+    }
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    /* merged cell's face topology changed: clear closure potentials until next closure projection */
+    CellP[j].FaceClosurePhi[0] = CellP[j].FaceClosurePhi[1] = CellP[j].FaceClosurePhi[2] = 0;
+    CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    for(int ka = 0; ka < 3; ka++) for(int kb = 0; kb < 3; kb++) {
+        CellP[j].FaceClosureLambda[ka][kb] = 0;
+        CellP[i].FaceClosureLambda[ka][kb] = 0;
+    }
+#endif
 #endif
 
     // below, we need to take care of additional physics //

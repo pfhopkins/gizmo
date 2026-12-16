@@ -455,6 +455,9 @@ void hydro_final_operations_and_cleanup(void)
 #ifdef GENERAL_RELATIVITY
                 CellP[i].DtEnergy = 0; CellP[i].DtMomentum = {}; CellP[i].DtVolume = 0;
 #endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+                CellP[i].DtVolume = 0; CellP[i].dVolume = 0;
+#endif
 #ifdef MAGNETIC
                 CellP[i].DtB = {};
 #ifdef DIVBCLEANING_DEDNER
@@ -552,6 +555,9 @@ void hydro_force_initial_operations_preloop(void)
 #endif
 #ifdef GENERAL_RELATIVITY
             CellP[i].DtVolume = 0; CellP[i].DtMomentum = {}; CellP[i].DtEnergy = 0;
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+            CellP[i].DtVolume = 0; CellP[i].dVolume = 0;
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
             CellP[i].ElasticImpedanceNeighbour = 0; /* set again by this force evaluation; an inactive cell keeps its value */

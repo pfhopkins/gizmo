@@ -466,7 +466,7 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
         }
 #endif
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
         ASSIGN_ADD_PRESET(passer[i].GlassAcc, out->GlassAcc, 0);
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
@@ -2859,7 +2859,7 @@ void hydro_gradient_calc(void)
 
         gradient_transport_finalize(i, passer_base[i], limiter);
 
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6) && !(defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS == 1))
         if(All.Time > 0) {
             double cs_invelunits = CellP[i].effective_soundspeed() * All.cf_atime;
             double L_i_code = P[i].Get_Particle_Size();
@@ -2914,6 +2914,7 @@ void hydro_gradient_calc(void)
             double contracted_twotensor_x[3][3] = {{0}}, contracted_twotensor_dotm1[3] = {0};
             for(int k_gamma = 0; k_gamma < 3; k_gamma++) {
                 for(int k_alpha = 0; k_alpha < 3; k_alpha++) {
+                    contracted_twotensor_x[k_alpha][k_gamma] = 0;
                     for(int k_beta = 0; k_beta < 3; k_beta++) {
                         contracted_twotensor[k_beta][k_gamma] = 0;
                         for(int k_delta = 0; k_delta < 3; k_delta++) {

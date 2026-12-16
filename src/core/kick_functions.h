@@ -298,6 +298,33 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         }
     }
 #endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    if(pp[i].Type == 0 && cell[i].dVolume != 0 && cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt))
+    {
+        double dv_kick = 0;
+        if(mode != 0)
+        {
+            if(regular_closing_kick)
+            {
+                dv_kick = ((tend - tstart) * unit_integertime_in_physical(i, pp)) * cell[i].DtVolume * All.cf_a3inv;
+                if(dv_kick * cell[i].dVolume < 0) {dv_kick = 0;}
+                if(fabs(dv_kick) > fabs(cell[i].dVolume)) {dv_kick = cell[i].dVolume;}
+                cell[i].dVolume -= dv_kick;
+            }
+        } else {
+            dv_kick = cell[i].dVolume;
+            cell[i].dVolume = 0;
+        }
+        const double v_old = cell[i].Volume_ExplicitInt;
+        double v_kicked = v_old + dv_kick;
+        if(v_kicked <= 0.1 * v_old) {v_kicked = v_old * exp(DMAX(-2.0, dv_kick / v_old));}
+        cell[i].Volume_ExplicitInt = v_kicked;
+        if(!timebin_active[pp[i].TimeBin]) {
+            cell[i].Volume_Pred = v_kicked;
+            if(pp[i].Mass > 0 && v_kicked > 0) {cell[i].Density = pp[i].Mass / v_kicked;}
+        }
+    }
+#endif
 
     if(timebin_active[pp[i].TimeBin])
     {
@@ -623,6 +650,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 #endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
                 cell[i].Density = cell[i].Density_ExplicitInt;
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+                if(cell[i].Volume_ExplicitInt > 0 && isfinite(cell[i].Volume_ExplicitInt)) {
+                    cell[i].Volume_Pred = cell[i].Volume_ExplicitInt;
+                    cell[i].Density = pp[i].Mass / cell[i].Volume_ExplicitInt;
+                }
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
                 if(cr_shock_work > 0. && cr_shock_thermal_donor(pp[i], cell[i])) {

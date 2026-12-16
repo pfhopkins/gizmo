@@ -1970,6 +1970,9 @@ void subtract_companion_gravity(int i);
 
 
 void hydro_gradient_calc(void);
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+void face_closure_projection_calc(void);
+#endif
 void construct_gradient(Vec3<MyDouble>& grad, int i);
 #ifdef MHD_MODIFIED_GRADIENT
 void mg_gradient_correction_calc(void);

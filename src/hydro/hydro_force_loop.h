@@ -302,6 +302,31 @@ struct HydroForceSpec
         if(kc[i].FlagForConstrainedGradients == 0) { local.ConditionNumber *= -1; }
 #endif
         local.FaceClosureError    = kc[i].FaceClosureError;
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        local.FaceClosurePhi[0]   = kc[i].FaceClosurePhi[0];
+        local.FaceClosurePhi[1]   = kc[i].FaceClosurePhi[1];
+        local.FaceClosurePhi[2]   = kc[i].FaceClosurePhi[2];
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+        for(int ka = 0; ka < 3; ka++) {
+            for(int kb = 0; kb < 3; kb++) {
+                local.FaceClosureG[ka][kb] = kc[i].FaceClosureG[ka][kb];
+                local.FaceClosureLambda[ka][kb] = kc[i].FaceClosureLambda[ka][kb];
+            }
+        }
+#endif
+#endif
+#ifdef HYDRO_SHIFTED_FACE_CENTROID
+        {
+            const double h_sc = (double)kp[i].KernelRadius;
+            double h_nd_sc = h_sc;
+            for(int kd = 1; kd < NUMDIMS; kd++) h_nd_sc *= h_sc;
+            const double V0_sc = VOLUME_NORM_COEFF_FOR_NDIMS * h_nd_sc / DMAX((double)kp[i].NumNgb, 1.0);
+            const double dfac_sc = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+            local.CavityOffset[0] = V0_sc * dfac_sc * (double)kc[i].NV_T_face_weights[0];
+            local.CavityOffset[1] = V0_sc * dfac_sc * (double)kc[i].NV_T_face_weights[1];
+            local.CavityOffset[2] = V0_sc * dfac_sc * (double)kc[i].NV_T_face_weights[2];
+        }
+#endif
         local.InternalEnergyPred  = kc[i].InternalEnergyPred;
         local.SoundSpeed          = kc[i].effective_soundspeed();
         local.dt_hydrostep_i      = get_particle_timestep_in_physical(i, kp);
@@ -317,6 +342,9 @@ struct HydroForceSpec
 #endif
         local.NV_T                = kc[i].NV_T;
         local.TimeBin             = kp[i].TimeBin;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+        local.Volume_Target       = kc[i].Volume_Target;
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #ifdef CBE_INTEGRATOR_DUST
         local.CBE_GrainSize = (kp[i].Grain_Size > 0) ? kp[i].Grain_Size : All.Grain_Size_Min;
@@ -625,8 +653,11 @@ struct HydroForceSpec
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
         MERGE_MAX(MaxKineticEnergyNgb);
 #endif
-#ifdef GENERAL_RELATIVITY
+#if defined(GENERAL_RELATIVITY) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
         MERGE_ADD(DtVolume);
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        MERGE_ADD(dVolume);
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
         MERGE_MAX(ElasticImpedanceNeighbour);

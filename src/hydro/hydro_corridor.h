@@ -240,6 +240,9 @@ size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 #if !defined(GENERAL_RELATIVITY) && \
     !defined(HYDRO_SPH) && \
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
+    !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && \
+    !defined(HYDRO_EXACT_FACE_CLOSURE) && \
+    !defined(HYDRO_SHIFTED_FACE_CENTROID) && \
     !defined(TURB_DIFF_DYNAMIC) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
     !defined(MHD_NON_IDEAL) && \

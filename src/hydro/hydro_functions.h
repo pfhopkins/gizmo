@@ -597,14 +597,54 @@ void hydro_accumulate_neighbor(
 #endif
     out.Acc += Fluxes.v;
     out.DtInternalEnergy += Fluxes.p;
-#if defined(GENERAL_RELATIVITY) && !defined(FREEZE_HYDRO)
+#if (defined(GENERAL_RELATIVITY) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)) && !defined(FREEZE_HYDRO)
     {
         /* the volume variation from the Riemann problems: the drift predicts the density and kernel radius of GR cells with it, and the
            kick/predict use it for the volume that multiplies the conserved variables (with an ideal gas the inversion depends only on S/D
            and tau/D, so the volume leaves the kicked primitives unchanged) */
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+        /* Exact Discrete Geometric Conservation Law (DGCL): Face_Area_Vec points j -> i (along dp = x_i - x_j),
+           so outward area vector from i toward j is -Face_Area_Vec.
+           In MFV, the face moves at v_frame_phys (face_area_dot_vel = dot(v_frame, n_unit) / cf_atime).
+           In MFM, the zero-mass-flux contact wave moves at v_frame_phys + S_M * n_unit! Including S_M
+           (pairwise antisymmetric: S_M(i,j) = -S_M(j,i), since n_unit(j,i) = -n_unit(i,j)) makes MFM's
+           swept volume match MFM's actual P_M * (v_frame . n + S_M) PdV energy flux to machine precision!
+           Subtracting face_vel_i gives the Galilean-invariant form A_ij . (v_eff_ij - v_i), which is
+           algebraically identical under exact closure (sum_j A_ij . v_i = 0) and eliminates residual-times-bulk-speed
+           volume drift in high-Mach flows! */
+        double v_pair_flux = -Face_Area_Norm * face_area_dot_vel;
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(HYDRO_DUAL_MOMENT_CLOSURE) && !defined(HYDRO_MFM_NO_SM_SWEPT_VOL)
+        if((Riemann_out.P_M > 0) && !isnan(Riemann_out.P_M) && isfinite(Riemann_out.S_M)) {
+            v_pair_flux -= Face_Area_Norm * (Riemann_out.S_M / All.cf_atime);
+        }
+#endif
+#if defined(HYDRO_DGCL_REG_ALPHA)
+        {
+            const double V1_i = (local.Volume_Target > 0) ? (double)local.Volume_Target : V_i;
+            const double V1_j = (CellP[j].Volume_Target > 0) ? (double)CellP[j].Volume_Target : V_j;
+            const double denom_v = V1_i + V1_j;
+            if(denom_v > 0.0) {
+                const double vsig_phys = 0.5 * kernel.vsig / All.cf_atime;
+                const double dv_err = (V1_i - V_i) - (V1_j - V_j);
+                v_pair_flux += ((double)(HYDRO_DGCL_REG_ALPHA)) * Face_Area_Norm * vsig_phys * (dv_err / denom_v);
+            }
+        }
+#endif
+        const double wt_face_sum = v_pair_flux + Face_Area_Norm * face_vel_i;
+        {
+            const double dt_hydrostep_j_vol = get_particle_timestep_in_physical(j, P);
+            const double dt_fac_vol = local.dt_hydrostep_i * All.cf_a3inv;
+            if(local.dt_hydrostep_i < dt_hydrostep_j_vol) {
+                out.dVolume += v_pair_flux * dt_fac_vol;
+            } else if(local.dt_hydrostep_i == dt_hydrostep_j_vol) {
+                out.dVolume += wt_face_sum * dt_fac_vol;
+            }
+        }
+#else
         double wt_face_sum = Face_Area_Norm * (-face_area_dot_vel + face_vel_i);
 #ifdef HYDRO_MESHLESS_FINITE_MASS
         wt_face_sum = ((Riemann_out.P_M > 0) && !isnan(Riemann_out.P_M)) ? Face_Area_Norm * (-Riemann_out.S_M + face_vel_i) : 0; /* the face moves with the contact; none on a face without a valid solution */
+#endif
 #endif
         out.DtVolume += wt_face_sum;
     }
@@ -685,6 +725,36 @@ void hydro_accumulate_neighbor(
             HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(-0.5 * dmass_holder));
         }
         /* if dt_i > dt_j: j will handle this pair when it's active */
+    }
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    /* Pairwise conservative swept-volume transfer across unequal timestep bins:
+       when dt_i < dt_j, i advances on a smaller bin while j is inactive, so transfer
+       the strictly antisymmetric volume change -dV_ij to j via atomic add + ghost writeback. */
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+        double dt_hydrostep_j_vol = get_particle_timestep_in_physical(j, P);
+        if(local.dt_hydrostep_i < dt_hydrostep_j_vol) {
+            double v_pair_flux_j = -Face_Area_Norm * face_area_dot_vel;
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(HYDRO_DUAL_MOMENT_CLOSURE) && !defined(HYDRO_MFM_NO_SM_SWEPT_VOL)
+            if((Riemann_out.P_M > 0) && !isnan(Riemann_out.P_M) && isfinite(Riemann_out.S_M)) {
+                v_pair_flux_j -= Face_Area_Norm * (Riemann_out.S_M / All.cf_atime);
+            }
+#endif
+#if defined(HYDRO_DGCL_REG_ALPHA)
+            {
+                const double V1_i = (local.Volume_Target > 0) ? (double)local.Volume_Target : V_i;
+                const double V1_j = (CellP[j].Volume_Target > 0) ? (double)CellP[j].Volume_Target : V_j;
+                const double denom_v = V1_i + V1_j;
+                if(denom_v > 0.0) {
+                    const double vsig_phys = 0.5 * kernel.vsig / All.cf_atime;
+                    const double dv_err = (V1_i - V_i) - (V1_j - V_j);
+                    v_pair_flux_j += ((double)(HYDRO_DGCL_REG_ALPHA)) * Face_Area_Norm * vsig_phys * (dv_err / denom_v);
+                }
+            }
+#endif
+            const double dvol_j = -v_pair_flux_j * local.dt_hydrostep_i * All.cf_a3inv;
+            HYDRO_ATOMIC_ADD(&CellP[j].dVolume, (MyDouble)dvol_j);
+        }
     }
 #endif
 

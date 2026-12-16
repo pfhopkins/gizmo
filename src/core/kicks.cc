@@ -43,22 +43,22 @@ void do_first_halfstep_kick(void)
         apply_long_range_kick(tstart, tend, 0);
     }
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     if(!gpu_kicks_run(NULL, NumPart, 0))
 #else
     if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0))
 #endif
     {
 #ifdef _OPENMP
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #else
     const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #endif
 #pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    /* as currently written with some revisions to MFV methods, should only update on active timesteps */
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    /* as currently written with some revisions to MFV/swept-volume methods, visit all gas to apply pairwise dMass/dVolume */
     for(i = 0; i < NumPart; i++)
     {
         if((TimeBinActive[P[i].TimeBin]) || (P[i].Type==0)) /* active OR gas, need to check each timestep to ensure manifest conservation */
@@ -135,21 +135,21 @@ void do_second_halfstep_kick(void)
         apply_long_range_kick(tstart, tend, 1);
     }
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     if(!gpu_kicks_run(NULL, NumPart, 1))
 #else
     if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1))
 #endif
     {
 #ifdef _OPENMP
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #else
     const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
 #endif
 #pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     for(i = 0; i < NumPart; i++)
     {
         if((TimeBinActive[P[i].TimeBin]) || (P[i].Type==0)) /* active OR gas, need to check each timestep to ensure manifest conservation */

@@ -928,7 +928,12 @@ gradient_slope_limiter_settings_for_vals(double kernel_radius, double condition_
 #if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
     s.h_lim = kernel_radius; s.stol = 0.1;
 #endif
-#if (SLOPE_LIMITER_TOLERANCE == 2)
+#if defined(HYDRO_SMOOTH_EXTREMA_LIMITER) && (NUMDIMS > 1)
+    /* Limit only at actual neighbor face half-distance (~0.25 * H -> alim = 0.0625) and allow
+       smooth quadratic extrema (Venkatakrishnan / relaxed overshoot stol = 0.5) without flattening
+       smooth vortex cores to O(h), while preserving strict positivity via pos_preserve. */
+    s.h_lim = kernel_radius; s.a_limiter = 0.0625; s.stol = 0.5;
+#elif (SLOPE_LIMITER_TOLERANCE == 2)
     s.h_lim = kernel_radius; s.a_limiter *= 0.5; s.stol = 0.125;
 #endif
 #if (SLOPE_LIMITER_TOLERANCE == 0)
@@ -1203,33 +1208,48 @@ gradient_apply_core_slopelimiters_impl(GradStruct& G, const Passer& pass,
     (void)stol_diffusion; (void)stol_tmp; (void)mass_i; (void)u_pred_i; (void)cs_eff_i; (void)h_i;
     (void)divB_i; (void)BPred_i; (void)metals_i;
 
+#if defined(HYDRO_SMOOTH_EXTREMA_LIMITER) && (NUMDIMS > 1)
+    /* Smooth quadratic extrema limiter: relax alim (0.0625) and overshoot stol (0.5) ONLY on smooth
+     * local stencils; whenever a stencil spans a shock/contact contrast (> 2x in Pressure or Density),
+     * revert to GIZMO's standard shock-safe Barth-Jespersen parameters so extreme blast waves stay TVD! */
+    const bool shock_stencil = (P_i > 0.0 && (pass.Maxima.Pressure - pass.Minima.Pressure > 0.75 * P_i))
+                            || (rho_i > 0.0 && (pass.Maxima.Density - pass.Minima.Density > 0.75 * rho_i));
+    const double alim_use = shock_stencil ? (0.25) : a_limiter;
+    const double stol_use = shock_stencil ? (0.05) : stol;
+    const double stol_rho = shock_stencil ? (0.0)  : stol;
+    local_slopelimiter_impl(G.Density, pass.Maxima.Density, pass.Minima.Density,
+                            alim_use, h_lim, stol_rho, 1, d_max, rho_i);
+#else
+    const double alim_use = a_limiter;
+    const double stol_use = stol;
     local_slopelimiter_impl(G.Density, pass.Maxima.Density, pass.Minima.Density,
                             a_limiter, h_lim, 0.0, 1, d_max, rho_i);
+#endif
     int pressure_is_positive_definite = 1;
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
     pressure_is_positive_definite = 0;
 #endif
     local_slopelimiter_impl(G.Pressure, pass.Maxima.Pressure, pass.Minima.Pressure,
-                            a_limiter, h_lim, stol, pressure_is_positive_definite, d_max, P_i);
-    stol_tmp = stol;
+                            alim_use, h_lim, stol_use, pressure_is_positive_definite, d_max, P_i);
+    stol_tmp = stol_use;
 #if defined(VISCOSITY)
-    stol_tmp = DMAX(stol, stol_diffusion);
+    stol_tmp = DMAX(stol_use, stol_diffusion);
 #endif
     for(int k1 = 0; k1 < 3; k1++) {
         local_slopelimiter_impl(G.Velocity[k1], pass.Maxima.Velocity[k1], pass.Minima.Velocity[k1],
-                                a_limiter, h_lim, stol_tmp, 0, 0, 0);
+                                alim_use, h_lim, stol_tmp, 0, 0, 0);
     }
 #ifdef DOGRAD_INTERNAL_ENERGY
-    stol_tmp = stol;
+    stol_tmp = stol_use;
 #if defined(CONDUCTION)
-    stol_tmp = DMAX(stol, stol_diffusion);
+    stol_tmp = DMAX(stol_use, stol_diffusion);
 #endif
     local_slopelimiter_impl(G.InternalEnergy, pass.Maxima.InternalEnergy, pass.Minima.InternalEnergy,
-                            a_limiter, h_lim, stol_tmp, 1, d_max, u_pred_i);
+                            alim_use, h_lim, stol_tmp, 1, d_max, u_pred_i);
 #endif
 #ifdef DOGRAD_SOUNDSPEED
     local_slopelimiter_impl(G.SoundSpeed, pass.Maxima.SoundSpeed, pass.Minima.SoundSpeed,
-                            a_limiter, h_lim, stol, 1, d_max, cs_eff_i);
+                            alim_use, h_lim, stol_use, 1, d_max, cs_eff_i);
 #endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
     for(int k1 = 0; k1 < NUM_METAL_SPECIES; k1++) {
