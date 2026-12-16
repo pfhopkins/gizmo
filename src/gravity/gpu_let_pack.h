@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <type_traits>
 
 #if defined(GIZMO_GPU_LET_PACK_VERIFY) && !defined(LET_GPU_VERIFY_BITWISE)
 #define LET_GPU_VERIFY_BITWISE
@@ -72,6 +73,49 @@ struct GpuLetPeerCover {
     LETCoverNode root;
     int offset, spatial_count, max_depth;
 };
+
+/* One pinned upload: rank-indexed descriptors, canonical leaves, then the
+ * owner's leaf permutation and internal splits (preorder) for each rank. */
+struct GpuLetCompactCoverPeer {GpuLetPeerCover cover; int leaf_offset;};
+struct GpuLetCoverOpening {double max_soft, min_soft, aold_min; int has_sink;};
+struct GpuLetCoverLeaf {double bmin[3], bmax[3]; GpuLetCoverOpening opening;};
+struct GpuLetCoverTopology {int leaf, left_leaves;};
+struct GpuLetCompactCover {
+    int nranks, nleaves;
+    static constexpr int DepthLimit = 128;
+    static constexpr size_t DeviceCap = 128ULL << 20;
+
+    size_t bytes() const
+    {
+        return size_t(nranks) * sizeof(GpuLetCompactCoverPeer) +
+               size_t(nleaves) * (sizeof(GpuLetCoverLeaf) + sizeof(GpuLetCoverTopology));
+    }
+    template<class Byte>
+    KOKKOS_INLINE_FUNCTION auto peers(Byte *data) const
+    {
+        using T = std::conditional_t<std::is_const_v<Byte>, const GpuLetCompactCoverPeer, GpuLetCompactCoverPeer>;
+        return reinterpret_cast<T *>(data);
+    }
+    template<class Byte>
+    KOKKOS_INLINE_FUNCTION auto leaves(Byte *data) const
+    {
+        using T = std::conditional_t<std::is_const_v<Byte>, const GpuLetCoverLeaf, GpuLetCoverLeaf>;
+        return reinterpret_cast<T *>(peers(data) + nranks);
+    }
+    template<class Byte>
+    KOKKOS_INLINE_FUNCTION auto topology(Byte *data) const
+    {
+        using T = std::conditional_t<std::is_const_v<Byte>, const GpuLetCoverTopology, GpuLetCoverTopology>;
+        return reinterpret_cast<T *>(leaves(data) + nleaves);
+    }
+    size_t device_bytes(size_t ncover) const
+    {
+        return bytes() + ncover * GpuLetCoverLayout::BytesPerNode + size_t(nranks) * sizeof(GpuLetPeerCover);
+    }
+};
+static_assert(sizeof(GpuLetCompactCoverPeer) % alignof(GpuLetCoverLeaf) == 0 &&
+              sizeof(GpuLetCoverLeaf) % alignof(GpuLetCoverTopology) == 0, "packed cover alignment");
+
 struct GpuLetSelection {int source, aux, sibling, nextnode;};
 struct GpuLetBucketOpeningMember {
     double weighted[3], mass, soft, vmax;
@@ -94,6 +138,11 @@ struct GpuLetPackInput {
     const double *cover_real;
     const int *cover_int;
     const LETSourceRange *ranges;
+    const unsigned char *compact_cover;
+    int compact_cover_leaves;
+#ifdef LET_GPU_VERIFY_BITWISE
+    const LETCoverNode *compact_verify_roots;
+#endif
     int ntop, nruns, nranks, ncover;
     int64_t ti_build, lifetime_dti;
     double lifetime_drift, rcut, rcut2, err_tol_force_acc, theta;
@@ -118,6 +167,8 @@ struct GpuLetPackOutput {
     uint64_t malformed_count, invalid_count, kicked_count;
     double select_s, encode_s, stage_s;
     double h2d_s, seed_s, bfs_s, cert_s, order_s;
+    double cover_gpu_s;
+    bool cover_gpu_ok, cover_retry_host;
     GpuLetDecline decline;
     int levels, tasks, replayed, replay_hint, replay_lazy, replay_depth, replay_topology;
     uint64_t tests, cert_tests;
@@ -198,8 +249,11 @@ int gpu_let_pack_native_available(void);
 /* Rank-local borrow of pinned H2D scratch. A nonempty successful borrow stays
  * live through gpu_let_pack_native(), which fences uploads before returning. */
 int gpu_let_pack_cover_acquire(size_t ncover, double **real, int **integer);
+unsigned char *gpu_let_compact_cover_acquire(size_t bytes, size_t ncover);
+void gpu_let_compact_cover_release(void);
 void gpu_let_pack_cover_release(void);
 size_t gpu_let_pack_native_device_bytes(void);
+int gpu_let_pack_native_trim_device_if_idle(void);
 int gpu_let_pack_native_trim_if_idle(void);
 void gpu_let_pack_native_shutdown(void);
 /* 1 leases a complete stream, 0 declines to the CPU, -1 reports invalid source data. */

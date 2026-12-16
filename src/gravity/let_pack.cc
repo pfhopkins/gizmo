@@ -3663,7 +3663,8 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
 static long long g_let_open_evals = 0;
 static unsigned long long g_let_native_ok, g_let_native_declined[GpuLetDeclineCount], g_let_native_open_tests;
 static double g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s;
-static double g_let_native_cover_s;   /* host run/cover/orphan preparation before the device selector (both paths) */
+static double g_let_cover_owner_s, g_let_cover_host_s, g_let_cover_gpu_s;
+static unsigned long long g_let_cover_gpu_ok;
 
 static int let_native_decline(GpuLetDecline reason)
 {
@@ -3787,11 +3788,10 @@ struct LETNativeCoverBuilder {
     using Layout = GpuLetCoverLayout;
     static constexpr int OwnerHeader = 3;      /* status (1 = usable), leaves, orphan leaves */
     static constexpr int OwnerBoxWords = 12;   /* an orphan leaf's bmin[3], bmax[3] as raw doubles */
-    static constexpr int AssembleDepthLimit = 128;
-    struct Opening {double max_soft, min_soft, aold_min; int has_sink;};
-    struct Leaf {
-        double bmin[3], bmax[3], mid[3];
-        Opening opening;
+    using Opening = GpuLetCoverOpening;
+    static constexpr int AssembleDepthLimit = GpuLetCompactCover::DepthLimit;
+    struct Leaf : GpuLetCoverLeaf {
+        double mid[3];
         unsigned invalid;
     };
     struct Box {
@@ -4044,6 +4044,38 @@ struct LETNativeCoverBuilder {
         return true;
     }
 
+    static void load_cluster(const LETClusterWire &w, GpuLetCoverLeaf &leaf)
+    {
+        std::copy_n(w.bmin, 3, leaf.bmin);
+        std::copy_n(w.bmax, 3, leaf.bmax);
+        double ms = 0.0; int hs = 0;
+        let_cluster_unpack_wire(&w, &ms, &hs);
+        leaf.opening = {ms > 0.0 ? ms : 0.0, w.min_soft, w.min_OldAcc * g_let_open.err_tol_force_acc, hs};
+    }
+
+    static void load_orphan(const LETOrphanRecord &orphan, int no, const GpuPseudoTopGeometry *geometry,
+                            GpuLetCoverLeaf &leaf)
+    {
+        const auto node = geometry ? geometry[no - All.TreeNodeIndexBase]
+                                   : GpuPseudoTopGeometry{Nodes[no].center, Nodes[no].len};
+        const double h = 0.5 * (double) node.len;
+        const auto &s = orphan.s;
+        for(int d = 0; d < 3; ++d) {
+            leaf.bmin[d] = ((double) node.center[d] - h) - s.max_displacement;
+            leaf.bmax[d] = ((double) node.center[d] + h) + s.max_displacement;
+        }
+        double ms = 0.0;
+        for(int t = 0; t < 6; ++t) {if(s.max_soft_by_type[t] > ms) {ms = s.max_soft_by_type[t];}}
+        leaf.opening = {ms, s.min_soft, s.min_OldAcc * g_let_open.err_tol_force_acc, s.has_sink};
+    }
+
+    static bool owner_header_valid(const Sources &src, const int *topo, size_t words, int nleaf)
+    {
+        return nleaf > 0 && topo && words == owner_words(src.nclusters, src.norphans) &&
+               topo[0] == 1 && topo[1] == nleaf && topo[2] == nleaf - src.nclusters &&
+               topo[2] >= 0 && topo[2] <= src.norphans;
+    }
+
     /* Load a rank's leaves in cover order and return the root box; a direct
      * cover also gets its root stub. */
     Box gather(const Sources &src, bool direct)
@@ -4075,31 +4107,16 @@ struct LETNativeCoverBuilder {
             scratch.idx.push_back((int) count++);
         };
         for(int k = 0; k < src.nclusters; ++k) {
-            const auto &w = src.clusters[k];
             Leaf &leaf = scratch.leaves[count];
-            std::copy_n(w.bmin, 3, leaf.bmin);
-            std::copy_n(w.bmax, 3, leaf.bmax);
-            double ms = 0.0; int hs = 0;
-            let_cluster_unpack_wire(&w, &ms, &hs);
-            leaf.opening = {ms > 0.0 ? ms : 0.0, w.min_soft, w.min_OldAcc * g_let_open.err_tol_force_acc, hs};
+            load_cluster(src.clusters[k], leaf);
             append(leaf);
         }
         for(int k = 0; k < src.norphans; ++k) {
             const auto &orphan = src.orphans[k];
             const int no = let_cover_orphan_node(orphan.topleaf);
             if(no < 0) {continue;}
-            const auto node = top_geometry ? top_geometry[no - All.TreeNodeIndexBase]
-                                           : GpuPseudoTopGeometry{Nodes[no].center, Nodes[no].len};
-            const double h = 0.5 * (double) node.len;
-            const auto &s = orphan.s;
             Leaf &leaf = scratch.leaves[count];
-            for(int d = 0; d < 3; ++d) {
-                leaf.bmin[d] = ((double) node.center[d] - h) - s.max_displacement;
-                leaf.bmax[d] = ((double) node.center[d] + h) + s.max_displacement;
-            }
-            double ms = 0.0;
-            for(int t = 0; t < 6; ++t) {if(s.max_soft_by_type[t] > ms) {ms = s.max_soft_by_type[t];}}
-            leaf.opening = {ms, s.min_soft, s.min_OldAcc * g_let_open.err_tol_force_acc, s.has_sink};
+            load_orphan(orphan, no, top_geometry, leaf);
             append(leaf);
         }
         scratch.nleaves = count;
@@ -4126,9 +4143,7 @@ struct LETNativeCoverBuilder {
     {
         const int nleaf = (peer.spatial_count + 1) / 2;
         const Sources src = peer_sources(rank);
-        if(!peer.spatial_count || !topo || words != owner_words(src.nclusters, src.norphans) ||
-           topo[0] != 1 || topo[1] != nleaf || topo[2] != nleaf - src.nclusters ||
-           topo[2] < 0 || topo[2] > src.norphans) {return false;}
+        if(!owner_header_valid(src, topo, words, nleaf)) {return false;}
         const GpuLetPeerCover saved = peer;
         const Box root = gather(src, direct);
         bool ok = scratch.nleaves == (size_t) nleaf;
@@ -4186,6 +4201,78 @@ static const int *let_owner_cover_topology(int rank, size_t *words)
     if(!g_cover_topo_ready || rank < 0 || rank >= NTask || g_cover_topo_rc[(size_t) rank] <= 0) {return nullptr;}
     *words = (size_t) g_cover_topo_rc[(size_t) rank];
     return g_cover_topo_all + g_cover_topo_off[(size_t) rank];
+}
+
+/* Stage the canonical inputs without building any host BVH nodes. A
+ * single unavailable peer sends the whole batch through the host builder. */
+static void let_stage_compact_covers(unsigned char *&data, GpuLetCompactCover &layout, size_t ncover,
+                                    const std::vector<GpuLetPeerCover> &peers,
+                                    const GpuPseudoTopGeometry *geometry, int n_workers)
+{
+    using Builder = LETNativeCoverBuilder;
+    if(!ncover || !g_cover_topo_ready) {return;}
+    layout = {NTask, 0};
+    for(int r = 0; r < NTask; ++r) {
+        const int nleaf = (peers[r].spatial_count + 1) / 2;
+        if(!nleaf) {continue;}
+        size_t words = 0;
+        const int *topo = let_owner_cover_topology(r, &words);
+        if(!Builder::owner_header_valid(Builder::peer_sources(r), topo, words, nleaf)) {return;}
+        layout.nleaves += nleaf;
+    }
+    if(layout.device_bytes(ncover) > GpuLetCompactCover::DeviceCap) {return;}
+    data = gpu_let_compact_cover_acquire(layout.bytes(), ncover);
+    if(!data) {return;}
+    auto *desc = layout.peers(data);
+    int offset = 0;
+    for(int r = 0; r < NTask; ++r) {
+        desc[r] = {peers[r], offset};
+#ifdef LET_GPU_VERIFY_BITWISE
+        if(peers[r].spatial_count) {desc[r].cover.root = let_empty_rank_cover_root();}
+#endif
+        offset += (peers[r].spatial_count + 1) / 2;
+    }
+    int invalid = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(n_workers) reduction(|:invalid)
+#endif
+    for(int r = 0; r < NTask; ++r) {
+        const int nleaf = (desc[r].cover.spatial_count + 1) / 2;
+        if(!nleaf) {continue;}
+        auto *leaf = layout.leaves(data) + desc[r].leaf_offset;
+        auto *order = layout.topology(data) + desc[r].leaf_offset;
+        const auto src = Builder::peer_sources(r);
+        size_t words = 0;
+        const int *owner = let_owner_cover_topology(r, &words);
+        const int *perm = owner + Builder::OwnerHeader;
+        const int *boxes = perm + 2 * (src.nclusters + src.norphans);
+        int count = src.nclusters;
+        for(int k = 0; k < count; ++k) {Builder::load_cluster(src.clusters[k], leaf[k]);}
+        for(int k = 0; k < src.norphans; ++k) {
+            const auto &orphan = src.orphans[k];
+            const int no = let_cover_orphan_node(orphan.topleaf);
+            if(no < 0) {continue;}
+            if(count >= nleaf) {invalid = 1; break;}
+            const auto &box = leaf[count];
+            Builder::load_orphan(orphan, no, geometry, leaf[count]);
+            const int *b = boxes + size_t(count - src.nclusters) * Builder::OwnerBoxWords;
+            if(memcmp(b, box.bmin, sizeof(box.bmin)) != 0 ||
+               memcmp(b + Builder::OwnerBoxWords / 2, box.bmax, sizeof(box.bmax)) != 0) {invalid = 1;}
+            ++count;
+        }
+        if(count != nleaf) {invalid = 1;}
+        /* Reuse the split field to detect duplicates before copying splits. */
+        for(int k = 0; k < nleaf; ++k) {order[k].left_leaves = 0;}
+        for(int k = 0; k < nleaf; ++k) {
+            const int p = perm[k];
+            if(p < 0 || p >= nleaf || order[p].left_leaves) {invalid = 1; break;}
+            order[p].left_leaves = 1;
+            order[k].leaf = p;
+        }
+        for(int k = 0; k < nleaf - 1; ++k) {order[k].left_leaves = perm[nleaf + k];}
+        order[nleaf - 1].left_leaves = 0;
+    }
+    if(invalid) {gpu_let_compact_cover_release(); data = nullptr;}
 }
 
 #ifdef LET_GPU_VERIFY_BITWISE
@@ -4254,6 +4341,12 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         int *integer = nullptr;
         ~CoverBorrow() {if(real) {gpu_let_pack_cover_release();}}
     } cover;
+    struct CompactBorrow {
+        unsigned char *data = nullptr;
+        ~CompactBorrow() {clear();}
+        void clear() {if(data) {gpu_let_compact_cover_release(); data = nullptr;}}
+    } compact;
+    GpuLetCompactCover compact_layout = {};
     int ncover = 0;
     try
     {
@@ -4338,10 +4431,30 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         }
         if(runs.empty() || runs.size() > INT_MAX) {return let_native_decline(GpuLetDeclineFrontier);}
         ncover = (int) cover_capacity;
-        if(!gpu_let_pack_cover_acquire(cover_capacity, &cover.real, &cover.integer))
-            {return let_native_decline(GpuLetDeclineCoverOom);}
+#ifdef LET_GPU_VERIFY_BITWISE
+        /* The wire verifier uses the staged dispatcher. Exercise compact
+         * assembly there too so its output goes through the same comparison. */
+        const bool try_compact = true;
+#else
+        const bool try_compact = direct;
+#endif
+        if(try_compact) {let_stage_compact_covers(compact.data, compact_layout, ncover, peers, top_geometry, n_workers);}
+    }
+    catch(const std::bad_alloc &)
+    {
+        return let_native_decline(GpuLetDeclineAlloc);
+    }
+
+    unsigned long long owner_used = 0, owner_local = 0;
+#ifdef LET_GPU_VERIFY_BITWISE
+    std::vector<LETCoverNode> compact_verify_roots;
+#endif
+    const auto build_host_covers = [&]() {
+#ifdef LET_GPU_VERIFY_BITWISE
+        if(compact.data) {compact_verify_roots.resize(NTask);}
+#endif
+        if(!gpu_let_pack_cover_acquire(ncover, &cover.real, &cover.integer)) {return false;}
         int cover_oom = 0, cover_mismatch = 0;
-        unsigned long long owner_used = 0, owner_local = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) num_threads(n_workers) reduction(|:cover_oom, cover_mismatch) reduction(+:owner_used, owner_local)
 #endif
@@ -4351,11 +4464,18 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
             if(!peer.spatial_count) {continue;}
             try {
                 static thread_local LETNativeCoverBuilder::Scratch scratch;
-                LETNativeCoverBuilder builder{scratch, cover.real, cover.integer, cover_capacity, peer, top_geometry};
+                LETNativeCoverBuilder builder{scratch, cover.real, cover.integer, size_t(ncover), peer, top_geometry};
                 size_t words = 0;
                 const int *topo = let_owner_cover_topology(r, &words);
 #ifdef LET_GPU_VERIFY_BITWISE
                 const GpuLetPeerCover before = peer;
+                if(compact.data) {
+                    GpuLetPeerCover stub = before;
+                    stub.root = let_empty_rank_cover_root();
+                    LETNativeCoverBuilder reference{scratch, nullptr, nullptr, 0, stub, top_geometry};
+                    reference.gather(LETNativeCoverBuilder::peer_sources(r), true);
+                    compact_verify_roots[r] = stub.root;
+                }
 #endif
                 if(topo && builder.assemble_peer(r, direct, topo, words)) {
                     ++owner_used;
@@ -4369,18 +4489,28 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
             }
             catch(const std::bad_alloc &) {cover_oom = 1;}
         }
-        if(ThisTask == 0) {g_let_cover_owner_used += owner_used; g_let_cover_owner_local += owner_local;}
         if(cover_mismatch) {fflush(stdout);}
-        if(cover_oom) {return let_native_decline(GpuLetDeclineCoverOom);}
-    }
-    catch(const std::bad_alloc &)
-    {
-        return let_native_decline(GpuLetDeclineAlloc);
+        return !cover_oom;
+    };
+
+#ifdef LET_GPU_VERIFY_BITWISE
+    const bool need_host_covers = true;
+#else
+    const bool need_host_covers = !compact.data;
+#endif
+    try {
+        if(need_host_covers && !build_host_covers()) {return let_native_decline(GpuLetDeclineCoverOom);}
+    } catch(const std::bad_alloc &) {
+        return let_native_decline(GpuLetDeclineCoverOom);
     }
 
     GpuLetPackInput input = {};
     input.top = top.data(); input.runs = runs.data(); input.peers = peers.data();
     input.cover_real = cover.real; input.cover_int = cover.integer; input.ranges = source_root;
+    input.compact_cover = compact.data; input.compact_cover_leaves = compact_layout.nleaves;
+#ifdef LET_GPU_VERIFY_BITWISE
+    input.compact_verify_roots = compact_verify_roots.data();
+#endif
     input.ntop = n_own; input.nruns = (int) runs.size(); input.nranks = NTask; input.ncover = ncover;
     input.ti_build = All.Ti_Current; input.lifetime_dti = tree_lifetime_dti(); input.lifetime_drift = tree_lifetime_drift();
     input.rcut = g_let_open.rcut; input.rcut2 = g_let_open.rcut2;
@@ -4388,10 +4518,37 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     std::copy_n(g_let_open.periodic_half, 3, input.periodic_half);
     input.cover_half_limit = g_let_open.cover_half_limit;
     input.first_step = g_let_open.is_first_step; input.bounds_enabled = g_let_open.cover_bounds_enabled;
-    const double build_s = timediff(begin, my_second());
-    g_let_native_cover_s += build_s;
+    double build_s = timediff(begin, my_second());
+    double cover_gpu_s = 0;
     force_exchange_pseudodata_progress();
-    const int rc = direct ? gpu_let_pack_direct(&input, output, refreshed) : gpu_let_pack_native(&input, output);
+    const auto pack = [&]() {
+        return direct ? gpu_let_pack_direct(&input, output, refreshed) : gpu_let_pack_native(&input, output);
+    };
+    int rc = pack();
+    if(compact.data) {
+        compact.clear();
+        input.compact_cover = nullptr;
+        cover_gpu_s = output->cover_gpu_s;
+        if(output->cover_gpu_ok) {
+            owner_used = (unsigned long long) (2LL * compact_layout.nleaves - ncover);
+            owner_local = 0;
+            if(ThisTask == 0) {++g_let_cover_gpu_ok;}
+        } else if(output->cover_retry_host && !gizmo_controlled_stop_local_reason()) {
+            force_exchange_pseudodata_progress();
+            const double t_host = my_second();
+            if(!need_host_covers && !build_host_covers()) {return let_native_decline(GpuLetDeclineCoverOom);}
+            input.cover_real = cover.real;
+            input.cover_int = cover.integer;
+            build_s += timediff(t_host, my_second());
+            rc = pack();
+        }
+    }
+    if(ThisTask == 0) {
+        g_let_cover_host_s += build_s;
+        g_let_cover_gpu_s += cover_gpu_s;
+        g_let_cover_owner_used += owner_used;
+        g_let_cover_owner_local += owner_local;
+    }
     force_exchange_pseudodata_progress();
     if(direct) {
         if(rc == 1 && open_history->size() == (size_t) NTask) {
@@ -6869,10 +7026,12 @@ void let_phase_report_local(long long out[18])
         const auto total = std::accumulate(dec + 1, dec + GpuLetDeclineCount, 0ULL);
         printf("..let_gpu_pack (rank0, cum): ok=%llu dec=%llu dec_avail=%llu dec_cover_cap=%llu dec_cover_oom=%llu "
                "dec_hbm_cap=%llu dec_alloc=%llu dec_frontier=%llu open_tests=%llu select_s=%.3f encode_s=%.3f stage_s=%.3f cover_s=%.3f "
-               "cover_owner=%llu cover_local=%llu\n",
+               "cover_owner_s=%.3f cover_host_s=%.3f cover_gpu_s=%.3f cover_gpu_ok=%llu cover_owner=%llu cover_local=%llu\n",
                g_let_native_ok, total, dec[GpuLetDeclineAvail], dec[GpuLetDeclineCoverCap], dec[GpuLetDeclineCoverOom],
                dec[GpuLetDeclineHbmCap], dec[GpuLetDeclineAlloc], dec[GpuLetDeclineFrontier], g_let_native_open_tests,
-               g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s, g_let_native_cover_s,
+               g_let_native_select_s, g_let_native_encode_s, g_let_native_stage_s,
+               g_let_cover_owner_s + g_let_cover_host_s + g_let_cover_gpu_s,
+               g_let_cover_owner_s, g_let_cover_host_s, g_let_cover_gpu_s, g_let_cover_gpu_ok,
                g_let_cover_owner_used, g_let_cover_owner_local);
         fflush(stdout);
     }
@@ -7131,7 +7290,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     if(owner_topo) {
         const double t_owner = my_second();
         let_owner_cover_build();
-        g_let_native_cover_s += timediff(t_owner, my_second());
+        g_let_cover_owner_s += timediff(t_owner, my_second());
         gizmo_mpi_allgatherv_typed(g_my_cover_topo.data(), (int) g_my_cover_topo.size(),
                                    g_cover_topo_all, g_cover_topo_rc.data(), g_cover_topo_off.data(),
                                    sizeof(int), MPI_COMM_WORLD);
@@ -7854,7 +8013,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     OTH_SPLIT_SCOPE(OTH_LET);
     if(!native_lease) {
         gpu_let_pack_trim_if_idle();
-        if(direct) {gpu_let_pack_native_trim_if_idle();}
+        if(direct) {gpu_let_pack_native_trim_device_if_idle();}
     }
     int all_soa_gpu = 0;
     bool direct_capacity_refused = false;
@@ -7967,7 +8126,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     if(direct_capacity_refused) {
         /* All device traffic has drained and no topleaf or foreign count has
          * been published. The staged exchange can reuse the same slots. */
-        gpu_let_pack_native_trim_if_idle();
+        gpu_let_pack_native_trim_device_if_idle();
         return let_run_exchange_impl(foreign_needed_out, native_eligible, false, false);
     }
     if(g_let_pack_oom) return LET_PACK_OOM;

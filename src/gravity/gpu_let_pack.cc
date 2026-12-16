@@ -720,7 +720,7 @@ extern "C" void gpu_let_pack_native_release(uint64_t lease)
 {
     if(lease && lease == let_send_lease) {
         let_send_lease = 0;
-        if(let_send_lease_direct) {gpu_let_pack_native_trim_if_idle();}
+        if(let_send_lease_direct) {gpu_let_pack_native_trim_device_if_idle();}
         let_send_lease_direct = false;
     }
 }
@@ -1003,6 +1003,12 @@ struct LetNativeScratch {
         let_native_device.keep(ptrs...);
         used = let_native_device.resident;
     }
+    void release_last()
+    {
+        auto &slot = let_native_device.slots[--next];
+        used -= slot.bytes;
+        let_native_device.release(slot);
+    }
     bool can_fit(size_t bytes)
     {
         const auto &slots = let_native_device.slots;
@@ -1176,6 +1182,281 @@ static bool let_native_check_error(const char *stage)
     return device_endrun || runtime_error;
 }
 
+/* The forward pass places children from subtree leaf counts. While the
+ * team reduces by depth, the geometry lanes hold unclamped extrema. */
+struct LetCompactAssembly {
+    using Cover = GpuLetCoverLayout;
+    double *real;
+    int *integer;
+    size_t stride;
+    int offset;
+
+    KOKKOS_INLINE_FUNCTION double &value(int field, int node) const {return real[field * stride + offset + node];}
+    KOKKOS_INLINE_FUNCTION int &link(int field, int node) const {return integer[field * stride + offset + node];}
+
+    KOKKOS_INLINE_FUNCTION void span(int node, int first, int leaves, int escape, int depth) const
+    {
+        link(Cover::Left, node) = first;
+        link(Cover::Right, node) = leaves;
+        link(Cover::Escape, node) = escape;
+        link(Cover::HasSink, node) = depth;
+    }
+
+    KOKKOS_INLINE_FUNCTION static uint64_t bits(double x)
+    {
+        uint64_t u;
+        memcpy(&u, &x, sizeof(u));
+        return u;
+    }
+
+    KOKKOS_INLINE_FUNCTION static int invalid_axes(const GpuLetCoverLeaf &leaf)
+    {
+        int invalid = 0;
+        for(int d = 0; d < 3; ++d) {
+            if(!(let_isfinite_ieee754(leaf.bmin[d]) && let_isfinite_ieee754(leaf.bmax[d]) &&
+                 leaf.bmin[d] <= leaf.bmax[d])) {invalid |= 1 << d;}
+        }
+        return invalid;
+    }
+
+    KOKKOS_INLINE_FUNCTION int build_links(int nodes, const GpuLetCoverTopology *topology, int *ends) const
+    {
+        int max_depth = 0;
+        const int nleaf = (nodes + 1) / 2;
+        int split_index = 0;
+        span(0, 0, nleaf, -1, 0);
+        for(int node = 0; node < nodes; ++node) {
+            const int first = link(Cover::Left, node), count = link(Cover::Right, node);
+            const int depth = link(Cover::HasSink, node);
+            if(depth > GpuLetCompactCover::DepthLimit) {return -1;}
+            if(depth > max_depth) {max_depth = depth;}
+            ++ends[depth];
+            int left = -1, right = -1;
+            if(count > 1) {
+                if(split_index >= nleaf - 1) {return -1;}
+                const int delta = topology[split_index++].left_leaves;
+                if(delta <= 0 || delta >= count) {return -1;}
+                left = node + 1;
+                right = node + 2 * delta;
+                span(left, first, delta, right, depth + 1);
+                span(right, first + delta, count - delta, link(Cover::Escape, node), depth + 1);
+            } else {
+                /* Encode the leaf index until the final link store. */
+                left = ~topology[first].leaf;
+            }
+            link(Cover::Left, node) = left;
+            link(Cover::Right, node) = right;
+        }
+        if(split_index != nleaf - 1) {return -1;}
+        int offset = 0;
+        for(int depth = 0; depth <= max_depth; ++depth) {
+            const int count = ends[depth];
+            ends[depth] = offset;
+            offset += count;
+        }
+        return max_depth;
+    }
+
+    KOKKOS_INLINE_FUNCTION bool reduce_node(int node, const GpuLetCoverLeaf *leaf) const
+    {
+        const int l = link(Cover::Left, node), r = link(Cover::Right, node);
+        if(l < 0) {
+            const auto &in = leaf[~l];
+            for(int d = 0; d < 3; ++d) {
+                value(Cover::Center + d, node) = in.bmin[d] < DBL_MAX ? in.bmin[d] : DBL_MAX;
+                value(Cover::Half + d, node) = in.bmax[d] > -DBL_MAX ? in.bmax[d] : -DBL_MAX;
+            }
+            value(Cover::MaxSoft, node) = in.opening.max_soft;
+            value(Cover::MinSoft, node) = in.opening.min_soft;
+            value(Cover::OldAcc, node) = in.opening.aold_min;
+            if(in.opening.has_sink & ~1) {return false;}
+            link(Cover::HasSink, node) = in.opening.has_sink | (invalid_axes(in) << 1);
+        } else {
+            for(int d = 0; d < 3; ++d) {
+                const double lmin = value(Cover::Center + d, l), rmin = value(Cover::Center + d, r);
+                const double lmax = value(Cover::Half + d, l), rmax = value(Cover::Half + d, r);
+                if(((rmin == lmin) && ((bits(rmin) ^ bits(lmin)) >> 63)) ||
+                   ((rmax == lmax) && ((bits(rmax) ^ bits(lmax)) >> 63))) {return false;}
+                value(Cover::Center + d, node) = rmin < lmin ? rmin : lmin;
+                value(Cover::Half + d, node) = rmax > lmax ? rmax : lmax;
+            }
+            const double lmax = value(Cover::MaxSoft, l), rmax = value(Cover::MaxSoft, r);
+            const double lmin = value(Cover::MinSoft, l), rmin = value(Cover::MinSoft, r);
+            const double lold = value(Cover::OldAcc, l), rold = value(Cover::OldAcc, r);
+            value(Cover::MaxSoft, node) = lmax > rmax ? lmax : rmax;
+            value(Cover::MinSoft, node) = lmin < rmin ? lmin : rmin;
+            value(Cover::OldAcc, node) = lold < rold ? lold : rold;
+            link(Cover::HasSink, node) = link(Cover::HasSink, l) | link(Cover::HasSink, r);
+        }
+        return true;
+    }
+
+    KOKKOS_INLINE_FUNCTION bool check_root(GpuLetPeerCover &peer, const GpuLetCoverLeaf *leaf, bool direct) const
+    {
+        const int nleaf = (peer.spatial_count + 1) / 2;
+        /* The direct root stub uses the canonical (unpermuted) leaf order
+         * and its initial extrema. It is distinct from the BVH root slot. */
+        LETCoverNode root = peer.root;
+        root.c0 = nleaf > 1 ? -2 : -1;
+        double lo[3] = {DBL_MAX, DBL_MAX, DBL_MAX}, hi[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
+        int invalid = 0;
+        for(int k = 0; k < nleaf; ++k) {
+            const auto &in = leaf[k];
+            const auto &o = in.opening;
+            if(o.max_soft > root.max_soft) {root.max_soft = o.max_soft;}
+            if(o.min_soft < root.min_soft) {root.min_soft = o.min_soft;}
+            if(o.aold_min < root.aold_min) {root.aold_min = o.aold_min;}
+            root.has_sink |= o.has_sink;
+            invalid |= invalid_axes(in);
+            for(int d = 0; d < 3; ++d) {
+                if(in.bmin[d] < lo[d]) {lo[d] = in.bmin[d];}
+                if(in.bmax[d] > hi[d]) {hi[d] = in.bmax[d];}
+            }
+        }
+        if(invalid != (link(Cover::HasSink, 0) >> 1)) {return false;}
+        for(int d = 0; d < 3; ++d) {
+            if(bits(lo[d]) != bits(value(Cover::Center + d, 0)) ||
+               bits(hi[d]) != bits(value(Cover::Half + d, 0))) {return false;}
+            root.cen[d] = 0.5 * (lo[d] + hi[d]);
+            root.half[d] = 0.5 * (hi[d] - lo[d]);
+        }
+        if(direct) {peer.root = root;}
+        return true;
+    }
+
+    KOKKOS_INLINE_FUNCTION void finish_node(int node) const
+    {
+        const int flags = link(Cover::HasSink, node);
+        const int invalid = link(Cover::Left, node) >= 0 ? flags >> 1 : 0;
+        for(int d = 0; d < 3; ++d) {
+            const bool clamp = (invalid & (1 << d)) != 0;
+            const double lo = clamp ? -DBL_MAX : value(Cover::Center + d, node);
+            const double hi = clamp ? DBL_MAX : value(Cover::Half + d, node);
+            const double extent = hi - lo;
+            value(Cover::Center + d, node) = 0.5 * (lo + hi);
+            value(Cover::Half + d, node) = 0.5 * extent;
+        }
+        if(link(Cover::Left, node) < -1) {link(Cover::Left, node) = -1;}
+        link(Cover::HasSink, node) = flags & 1;
+    }
+};
+
+/* Each peer has 2*nleaf-1 nodes and 2*nleaf topology integers. After
+ * linking, reuse those integers for the nodes grouped by depth. */
+KOKKOS_INLINE_FUNCTION static int &let_cover_depth_node(GpuLetCoverTopology *topology, int i)
+{
+    auto &slot = topology[i / 2];
+    return i % 2 ? slot.left_leaves : slot.leaf;
+}
+
+static bool let_assemble_compact_covers(const LetExSpace &ex, GpuLetCompactCover layout, unsigned char *compact,
+                                        GpuLetPeerCover *peers, double *real, int *integer, size_t stride, bool direct)
+{
+    using Policy = Kokkos::TeamPolicy<LetExSpace>;
+    constexpr int depth_slots = GpuLetCompactCover::DepthLimit + 1;
+    int invalid = 0;
+    Kokkos::parallel_reduce("gpu_let_assemble_covers",
+        Policy(ex, layout.nranks, 64).set_scratch_size(0, Kokkos::PerTeam((depth_slots + 1) * sizeof(int))),
+        KOKKOS_LAMBDA(const Policy::member_type &team, int &failures) {
+            const int rank = team.league_rank();
+            const auto &desc = layout.peers(compact)[rank];
+            const int nodes = desc.cover.spatial_count;
+            if(!nodes) {
+                if(team.team_rank() == 0) {peers[rank] = desc.cover;}
+                return;
+            }
+            const LetCompactAssembly assembly = {real, integer, stride, desc.cover.offset};
+            const auto *leaf = layout.leaves(compact) + desc.leaf_offset;
+            auto *topology = layout.topology(compact) + desc.leaf_offset;
+            auto *ends = static_cast<int *>(team.team_shmem().get_shmem((depth_slots + 1) * sizeof(int)));
+            if(team.team_rank() == 0) {
+                for(int d = 0; d < depth_slots; ++d) {ends[d] = 0;}
+                ends[depth_slots] = assembly.build_links(nodes, topology, ends);
+            }
+            team.team_barrier();
+            const int max_depth = ends[depth_slots];
+            if(max_depth < 0) {
+                if(team.team_rank() == 0) {++failures;}
+                return;
+            }
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nodes), [&](int node) {
+                const int depth = assembly.link(GpuLetCoverLayout::HasSink, node);
+                const int slot = Kokkos::atomic_fetch_add(&ends[depth], 1);
+                let_cover_depth_node(topology, slot) = node;
+            });
+            team.team_barrier();
+            for(int depth = max_depth; depth >= 0; --depth) {
+                const int begin = depth ? ends[depth - 1] : 0;
+                int bad_nodes = 0;
+                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, begin, ends[depth]), [&](int i, int &bad) {
+                    if(!assembly.reduce_node(let_cover_depth_node(topology, i), leaf)) {++bad;}
+                }, bad_nodes);
+                if(bad_nodes) {
+                    if(team.team_rank() == 0) {++failures;}
+                    return;
+                }
+                team.team_barrier();
+            }
+            if(team.team_rank() == 0) {
+                GpuLetPeerCover peer = desc.cover;
+                if(max_depth > peer.max_depth) {peer.max_depth = max_depth;}
+                if(!assembly.check_root(peer, leaf, direct)) {peer.max_depth = -1; ++failures;}
+                peers[rank] = peer;
+            }
+            team.team_barrier();
+            if(peers[rank].max_depth >= 0) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nodes),
+                    [&](int node) {assembly.finish_node(node);});
+            }
+        }, invalid);
+    return invalid == 0;
+}
+
+#ifdef LET_GPU_VERIFY_BITWISE
+static bool let_verify_compact_covers(LetExSpace &ex, const GpuLetPackInput &in,
+                                      const GpuLetPeerCover *peers, const double *real, const int *integer)
+{
+    using Cover = GpuLetCoverLayout;
+    std::vector<GpuLetPeerCover> host_peers(in.nranks);
+    std::vector<double> host_real(Cover::RealFields * size_t(in.ncover));
+    std::vector<int> host_int(Cover::IntFields * size_t(in.ncover));
+    try {
+        let_native_read(ex, host_peers.data(), peers, host_peers.size());
+        let_native_read(ex, host_real.data(), real, host_real.size());
+        let_native_read(ex, host_int.data(), integer, host_int.size());
+        ex.fence(g_lbl_let_cover_fence);
+    } catch(...) {
+        let_dev_fence_recover(ex, g_lbl_let_cover_recover);
+        throw;
+    }
+    for(int r = 0; r < in.nranks; ++r) {
+        const auto &a = host_peers[r], &b = in.peers[r];
+        const auto &x = a.root, &y = b.spatial_count ? in.compact_verify_roots[r] : b.root;
+        bool same = a.offset == b.offset && a.spatial_count == b.spatial_count && a.max_depth == b.max_depth &&
+                    x.c0 == y.c0 && x.c1 == y.c1 && x.has_sink == y.has_sink &&
+                    memcmp(x.cen, y.cen, sizeof(x.cen)) == 0 && memcmp(x.half, y.half, sizeof(x.half)) == 0 &&
+                    memcmp(&x.max_soft, &y.max_soft, sizeof(double)) == 0 &&
+                    memcmp(&x.min_soft, &y.min_soft, sizeof(double)) == 0 &&
+                    memcmp(&x.aold_min, &y.aold_min, sizeof(double)) == 0;
+        for(int f = 0; same && f < Cover::RealFields; ++f) {
+            const size_t i = f * size_t(in.ncover) + b.offset;
+            same = memcmp(host_real.data() + i, in.cover_real + i, b.spatial_count * sizeof(double)) == 0;
+        }
+        for(int f = 0; same && f < Cover::IntFields; ++f) {
+            const size_t i = f * size_t(in.ncover) + b.offset;
+            same = memcmp(host_int.data() + i, in.cover_int + i, b.spatial_count * sizeof(int)) == 0;
+        }
+        if(!same) {
+            printf("LET_GPU_VERIFY_BITWISE MISMATCH [device cover] rank=%d peer=%d nodes=%d depth=%d/%d\n",
+                   ThisTask, r, b.spatial_count, a.max_depth, b.max_depth);
+            fflush(stdout);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 static std::vector<GpuLetPeerStream> let_send_peers;
 static std::vector<uint64_t> let_send_open_tests;
 /* This pool serves H2D only and has its own cap outside the wire staging
@@ -1209,6 +1490,19 @@ struct LetNativeHostCover {
     }
 };
 static LetNativeHostCover let_native_host_cover;
+/* Direct exchanges retain the compact staging high-water mark between leases. */
+static unsigned char *let_compact_host = nullptr;
+static size_t let_compact_host_capacity = 0;
+static bool let_compact_host_borrowed = false;
+
+static int let_trim_compact_host()
+{
+    if(let_compact_host_borrowed || !let_compact_host) {return 0;}
+    gizmo_gpu_free_pinned_host(let_compact_host);
+    let_compact_host = nullptr;
+    let_compact_host_capacity = 0;
+    return 1;
+}
 }
 #endif
 
@@ -1227,10 +1521,16 @@ extern "C" int gpu_let_pack_cover_acquire(size_t ncover, double **real, int **in
     *integer = nullptr;
     if(!ncover) {return 1;}
 #if GIZMO_GPU_LET_NATIVE_ENABLED
-    constexpr size_t max_nodes = GIZMO_LET_HOST_COVER_CAP / GpuLetCoverLayout::BytesPerNode;
+    constexpr size_t node_bytes = GpuLetCoverLayout::BytesPerNode;
+    size_t max_nodes = GIZMO_LET_HOST_COVER_CAP / node_bytes;
     auto &cover = let_native_host_cover;
     if(cover.borrowed || ncover > max_nodes) {return 0;}
     if(ncover > cover.capacity) {
+        if(ncover > (GIZMO_LET_HOST_COVER_CAP - let_compact_host_capacity) / node_bytes) {
+            let_trim_compact_host();
+        }
+        max_nodes = (GIZMO_LET_HOST_COVER_CAP - let_compact_host_capacity) / node_bytes;
+        if(ncover > max_nodes) {return 0;}
         cover.clear();
         const size_t want = std::min(max_nodes, ncover + ncover / 4);
         if(!cover.allocate(want) && (want == ncover || !cover.allocate(ncover))) {return 0;}
@@ -1251,14 +1551,58 @@ extern "C" void gpu_let_pack_cover_release(void)
 #endif
 }
 
-extern "C" int gpu_let_pack_native_trim_if_idle(void)
+extern "C" unsigned char *gpu_let_compact_cover_acquire(size_t bytes, size_t ncover)
 {
-    int trimmed = 0;
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(let_compact_host_borrowed || !bytes) {return nullptr;}
+    /* Leave room for an expanded fallback and the simultaneous VERIFY reference. */
+    const size_t cover_bytes = std::max(ncover, let_native_host_cover.capacity) * GpuLetCoverLayout::BytesPerNode;
+    if(cover_bytes > GIZMO_LET_HOST_COVER_CAP) {return nullptr;}
+    const size_t limit = GIZMO_LET_HOST_COVER_CAP - cover_bytes;
+    if(bytes > limit) {return nullptr;}
+    if(bytes > let_compact_host_capacity || let_compact_host_capacity > limit) {
+        let_trim_compact_host();
+        const size_t want = std::min(limit, bytes + bytes / 4);
+        for(size_t capacity : {want, bytes}) {
+            if(gizmo_tree_speculative_grow_fits(capacity, 0)) {
+                let_compact_host = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(capacity, "let_compact_cover_host"));
+                if(let_compact_host) {let_compact_host_capacity = capacity; break;}
+            }
+            if(capacity == bytes) {return nullptr;}
+        }
+    }
+    let_compact_host_borrowed = true;
+    return let_compact_host;
+#else
+    (void) bytes;
+    (void) ncover;
+    return nullptr;
+#endif
+}
+
+extern "C" void gpu_let_compact_cover_release(void)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    let_compact_host_borrowed = false;
+#endif
+}
+
+extern "C" int gpu_let_pack_native_trim_device_if_idle(void)
+{
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     if(!let_native_active && !let_send_lease && let_native_device.resident) {
         let_native_device.clear();
-        trimmed = 1;
+        return 1;
     }
+#endif
+    return 0;
+}
+
+extern "C" int gpu_let_pack_native_trim_if_idle(void)
+{
+    int trimmed = gpu_let_pack_native_trim_device_if_idle();
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    trimmed |= let_trim_compact_host();
     if(!let_native_host_cover.borrowed && let_native_host_cover.capacity) {
         let_native_host_cover.clear();
         trimmed = 1;
@@ -1278,6 +1622,7 @@ extern "C" size_t gpu_let_install_device_bytes(void);
 static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, bool direct,
                            bool refreshed = false)
 {
+    /* A host retry reuses the output object, including its cover timing and flags. */
     *out = {};
     out->malformed = out->invalid = out->kicked = INT_MAX;
     out->decline = GpuLetDeclineAvail;
@@ -1295,10 +1640,14 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
     const size_t installer_bytes = gpu_let_install_device_bytes();
     out->decline = GpuLetDeclineHbmCap;
     if(installer_bytes >= GIZMO_LET_TOTAL_DEV_CAP) {
-        gpu_let_pack_native_trim_if_idle();
+        gpu_let_pack_native_trim_device_if_idle();
         return 0;
     }
-    LetNativeScratch buffers(*out, std::min(let_producer_hbm_cap, GIZMO_LET_TOTAL_DEV_CAP - installer_bytes), direct);
+    const size_t producer_cap = std::min(let_producer_hbm_cap, GIZMO_LET_TOTAL_DEV_CAP - installer_bytes);
+    const bool compact = in->compact_cover != nullptr;
+    LetNativeScratch buffers(*out, compact ? std::min(producer_cap, GpuLetCompactCover::DeviceCap) : producer_cap, direct);
+    unsigned char *d_compact = nullptr;
+    double t_cover = 0;
     out->decline = GpuLetDeclineFrontier;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1357,11 +1706,47 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         const size_t ncover = input.ncover;  /* packed spatial trees, one per materialized peer */
         const size_t real_count = GpuLetCoverLayout::RealFields * ncover;
         const size_t int_count = GpuLetCoverLayout::IntFields * ncover;
-        auto *d_top = buffers.alloc<GpuLetTopLeaf>(input.ntop, "let_native_top");
-        auto *d_runs = buffers.alloc<GpuLetRun>(input.nruns, "let_native_runs");
+        const GpuLetCompactCover compact_layout = {input.nranks, input.compact_cover_leaves};
+        if(compact) {
+            t_cover = my_second();
+            out->cover_retry_host = true;
+            const size_t bytes = compact_layout.device_bytes(ncover);
+            if(bytes > buffers.limit || !gizmo_device_has_room(bytes, 0.5)) {
+                out->decline = GpuLetDeclineHbmCap;
+                out->cover_gpu_s = timediff(t_cover, my_second());
+                return 0;
+            }
+        }
         auto *d_peers = buffers.alloc<GpuLetPeerCover>(input.nranks, "let_native_covers");
         auto *d_cover_real = buffers.alloc<double>(real_count, "let_native_cover_real");
         auto *d_cover_int = buffers.alloc<int>(int_count, "let_native_cover_int");
+        if(compact) {
+            const size_t bytes = compact_layout.bytes();
+            d_compact = buffers.alloc<unsigned char>(bytes, "let_compact_cover_device");
+            let_native_upload<LetPinned>(ex, d_compact, input.compact_cover, bytes);
+#ifdef LET_GPU_VERIFY_BITWISE
+            /* Verify the production root stub even when selection uses staged mode. */
+            constexpr bool assemble_direct = true;
+#else
+            const bool assemble_direct = direct;
+#endif
+            const bool valid = let_assemble_compact_covers(ex, compact_layout, d_compact, d_peers,
+                                                           d_cover_real, d_cover_int, ncover, assemble_direct);
+            const bool error = let_native_check_error("gpu_let_assemble_covers");
+            buffers.release_last();
+            d_compact = nullptr;
+            out->cover_gpu_s = timediff(t_cover, my_second());
+            if(error || !valid) {return 0;}
+            out->cover_retry_host = false;
+            buffers.limit = producer_cap;
+#ifdef LET_GPU_VERIFY_BITWISE
+            if(!let_verify_compact_covers(ex, *in, d_peers, d_cover_real, d_cover_int)) {return -1;}
+            if(!direct) {let_native_upload(ex, d_peers, in->peers, input.nranks);}
+#endif
+            out->cover_gpu_ok = true;
+        }
+        auto *d_top = buffers.alloc<GpuLetTopLeaf>(input.ntop, "let_native_top");
+        auto *d_runs = buffers.alloc<GpuLetRun>(input.nruns, "let_native_runs");
         const size_t nrange = ranges_used ? 2 * size_t(input.ntop) - 1 : 0;
         auto *d_ranges = buffers.alloc<LETSourceRange>(nrange, "let_native_ranges");
         auto *d_layout = buffers.alloc<LetNativeRunLayout>(layout.size(), "let_native_run_layout");
@@ -1395,14 +1780,17 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         input.peers = d_peers;
         input.cover_real = nullptr;
         input.cover_int = nullptr;
+        input.compact_cover = nullptr;
         input.ranges = d_ranges;
         diag = {INT_MAX, INT_MAX, INT_MAX, 0, 0, 0};
         let_native_upload(ex, d_diag, &diag, 1);
         let_native_upload(ex, d_top, in->top, input.ntop);
         let_native_upload(ex, d_runs, in->runs, input.nruns);
-        let_native_upload(ex, d_peers, in->peers, input.nranks);
-        let_native_upload<LetPinned>(ex, d_cover_real, in->cover_real, real_count);
-        let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
+        if(!compact) {
+            let_native_upload(ex, d_peers, in->peers, input.nranks);
+            let_native_upload<LetPinned>(ex, d_cover_real, in->cover_real, real_count);
+            let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
+        }
         let_build_device_source_ranges(ex, input, d_ranges, in->ranges, source);
         if(direct) {let_prefilter_device_covers(ex, input, d_runs, d_ranges);}
         let_native_upload(ex, d_layout, layout.data(), layout.size());
@@ -1419,7 +1807,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
                                       d_replay, d_tests, d_diag, d_cursor, capacity};
         const int nruns = input.nruns;
         const double t_seed = my_second();
-        out->h2d_s = timediff(t_select, t_seed);
+        out->h2d_s = timediff(t_select, t_seed) - out->cover_gpu_s;
         Kokkos::parallel_for("gpu_let_seed", LetNativeRange(ex, 0, roots), KOKKOS_LAMBDA(int i) {
             int lo = 0, hi = nruns;
             while(lo < hi) {
@@ -1554,7 +1942,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         }
         if(records == 0) {
             out->order_s = timediff(t_order, my_second());
-            out->select_s = timediff(t_select, my_second());
+            out->select_s = timediff(t_select, my_second()) - out->cover_gpu_s;
             out->peers = let_send_peers.data();
             out->open_tests = let_send_open_tests.data();
             out->decline = GpuLetDeclineNone;
@@ -1614,7 +2002,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         if(direct) {buffers.keep(d_selections, d_packed_headers, d_failed);}
         const double t_encode = my_second();
         out->order_s = timediff(t_order, t_encode);
-        out->select_s = timediff(t_select, t_encode);
+        out->select_s = timediff(t_select, t_encode) - out->cover_gpu_s;
         auto *d_peer = buffers.alloc<LetNativePeerLayout>(peer.size(), "let_native_peer_layout");
         auto *d_kinds = buffers.alloc<unsigned char>((size_t)records, "let_native_kinds");
         auto *d_offsets = buffers.alloc<uint64_t>((size_t)records + 1, "let_native_offsets");
@@ -1825,6 +2213,8 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         /* Settle asynchronous uploads, kernels and downloads before their
          * host and device owners unwind. A wedged recovery fence is fatal. */
         let_dev_fence_recover(ex, g_lbl_let_cover_recover);
+        if(d_compact) {buffers.release_last();}
+        if(out->cover_retry_host) {out->cover_gpu_s = timediff(t_cover, my_second());}
         (void) let_native_check_error("gpu_let_native_recover");
         if(out->decline == GpuLetDeclineFrontier) {
             try {throw;}
