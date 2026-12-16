@@ -412,18 +412,22 @@ void ml_engine_release_device_pools(void)
 
 void ml_engine_finalize(void)
 {
+    MlDagStats dst{};
+    ml_engine_dag_get_stats(dst);
     ml_engine_release_device_pools();
 
     /* Collective across ALL ranks: rank 0 may have initialized/submitted jobs while
      * non-root ranks never called ml_engine_init() (prevents MPI_Reduce deadlock). */
-    long long loc[8] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
-                        g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps,
-                        g_stat_idle_dispatches, g_stat_primary_busy_skips, g_stat_budget_skips};
-    long long glob[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    MPI_Reduce(loc, glob, 8, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0 || glob[7] > 0)) {
-        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f)\n",
-               glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4], g_est_fixed_ms, g_est_step_ms);
+    long long loc[12] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
+                         g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps,
+                         g_stat_idle_dispatches, g_stat_primary_busy_skips, g_stat_budget_skips,
+                         dst.submitted, dst.quanta_dispatched, dst.chains_completed, dst.chains_failed};
+    long long glob[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    MPI_Reduce(loc, glob, 12, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0 || glob[7] > 0 || glob[8] > 0)) {
+        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f) dag(sub=%lld q=%lld done=%lld fail=%lld)\n",
+               glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4], g_est_fixed_ms, g_est_step_ms,
+               glob[8], glob[9], glob[10], glob[11]);
         fflush(stdout);
     }
 }
@@ -5016,7 +5020,7 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
     op1.arch.layers[2]        = {ML_LAYER_DENSE, 12,  6, ML_ACT_LINEAR, 0, 0, 0, 0};
     op1.loss                  = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 1.0, 0.0};
     op1.opt                   = {ML_OPT_ADAM, 0.025, 0.0, 10.0};
-    op1.gate                  = {0.15, 0.30, 0.60, 2.0, 0.05};
+    op1.gate                  = {0.08, 0.18, 0.35, 2.0, 0.05};
     const int id1 = (id0 >= 0) ? ml_engine_register_operator(op1, false) : -1;
 
     if(id0 < 0 || id1 < 0) {
