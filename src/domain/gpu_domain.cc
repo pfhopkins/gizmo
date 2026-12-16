@@ -1432,7 +1432,7 @@ int gpu_domain_find_closest_eligible_gas(int ngas, double px, double py, double 
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
     return 0;
 #endif
-    if(ngas < 256 || !best_j_out || !P || !CellP || !gpu_domain_device_storage_active()) {return 0;}
+    if(ngas <= 0 || !best_j_out || !P || !CellP || !gpu_domain_device_storage_active() || !gpu_domain_takes(ngas)) {return 0;}
 
     /* These live shared records need no All mirror. The launch sees prior host writes and
      * the scalar reduction completes before the caller resumes spawning on the host. */

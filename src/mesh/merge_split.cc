@@ -1867,9 +1867,11 @@ struct TreeRearrangeBatch {
 
     static constexpr size_t AUTO_FLUSH_SLOTS = 512;
     int part_scan_end;
+    bool failed;
     std::vector<SlotEntry> slots;
 
     explicit TreeRearrangeBatch(int numpart_bound)
+        : failed(false)
     {
         int cap = All.TreeParticleSlots;
         if(numpart_bound < 0) {numpart_bound = 0;}
@@ -1907,8 +1909,11 @@ struct TreeRearrangeBatch {
 
     void swap(int a, int b)
     {
-        if(a == b) {return;}
-        if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
+        if(failed || a == b) {return;}
+        if(slots.size() >= AUTO_FLUSH_SLOTS) {
+            flush();
+            if(failed) {return;}
+        }
         source_reach_map_swap_slots(a, b);
         let_note_particle_slots_rearranged();
         const int ia = ensure_slot(a);
@@ -1933,7 +1938,11 @@ struct TreeRearrangeBatch {
 
     void remove(int r)
     {
-        if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
+        if(failed) {return;}
+        if(slots.size() >= AUTO_FLUSH_SLOTS) {
+            flush();
+            if(failed) {return;}
+        }
         source_reach_map_clear_slot(r);
         let_note_particle_slots_rearranged();
         const int ir = ensure_slot(r);
@@ -1964,6 +1973,7 @@ struct TreeRearrangeBatch {
 
     void flush()
     {
+        if(failed) {slots.clear(); return;}
         if(slots.empty()) {return;}
         if(!Nextnode || !Nodes_base) {slots.clear(); return;}
 
@@ -1988,7 +1998,8 @@ struct TreeRearrangeBatch {
                                                        MaxNodes, slot_indices, slot_next_vals, (int) slots.size());
             if(rc != 0) {
                 /* The canonical arrays own the next host view. A failed mutating launch
-                 * requests a controlled stop, since the host cannot replay the remap. */
+                 * latches failure and requests a controlled stop, since the host cannot replay the remap. */
+                if(rc < 0) {failed = true;}
                 mode_b_host_tree_invalidate();
                 slots.clear();
                 return;
@@ -2228,6 +2239,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(Grains_promoted) identity_changed = 1;
 #endif
 
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+    const int had_grains_promoted = (Grains_promoted > 0) ? 1 : 0;
+#else
+    const int had_grains_promoted = 0;
+#endif
     const int orig_numpart = NumPart;
     int do_loop_check = 0;
     if(Gas_split>0)
@@ -2733,7 +2749,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
     MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */
-    int skip_particle_prefetch = gpu_loop_handled && gpu_scanned_dead && count_elim == 0;
+    int skip_particle_prefetch = gpu_loop_handled && gpu_scanned_dead && count_elim == 0 &&
+                                 !had_grains_promoted && !post_launch_gpu_err && !tree_batch.failed;
     if(flag_sum) {reconstruct_timebins();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
         if(repair_walk_links) {

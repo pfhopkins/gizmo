@@ -2158,6 +2158,7 @@ extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, in
             });
         exec.fence("tree_remap_walk_pointers");
     } catch(...) {
+        exec.fence("tree_remap_walk_pointers_err");
         gizmo_request_controlled_stop(7713, "tree link remap failed after mutating launch", __FILE__, __LINE__, __FUNCTION__);
         gizmo_gpu_free_device(lists);
         return -1;
