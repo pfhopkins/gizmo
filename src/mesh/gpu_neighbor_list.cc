@@ -989,6 +989,9 @@ static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)
                s.n_reverse_l2 > m.cap_reverse_l2) {
                 /* Reset all capacities together so their high-water marks
                  * cannot add up beyond the snapshot budget across epochs. */
+                if(m.reverse_spans || m.reverse_l1 || m.reverse_l2) {
+                    Kokkos::fence("gx_sender_reverse_free");
+                }
                 gx_sender_free_ptr(m.reverse_spans); m.reverse_spans = nullptr; m.cap_reverse_spans = 0;
                 gx_sender_free_ptr(m.reverse_l1); m.reverse_l1 = nullptr; m.cap_reverse_l1 = 0;
                 gx_sender_free_ptr(m.reverse_l2); m.reverse_l2 = nullptr; m.cap_reverse_l2 = 0;

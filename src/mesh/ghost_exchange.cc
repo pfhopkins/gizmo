@@ -2082,8 +2082,9 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             if(use_dev_recv) {
                 if(staged_total > 0) {
                     /* First-touch bulk prefetch of newly-reached ghost tail slots prevents
-                     * 4-KiB demand XNACK page-fault storms on Step 0 after host tail zeroing. */
-                    if(!full_record && !recv_target_slots && slot_base >= 0) {
+                     * 4-KiB demand XNACK page-fault storms on ROCm xnack+ (for BOTH compact
+                     * and full-record device unpacks!) after host tail zeroing. */
+                    if(!recv_target_slots && slot_base >= 0) {
                         static const void *s_pref_p = nullptr;
                         static const void *s_pref_c = nullptr;
                         static int s_pref_hw = 0;
