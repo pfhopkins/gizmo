@@ -60,7 +60,8 @@ struct Member {
 #define CMEMBER(group, member) MEMBER(group, Cell, gas_cell_data, member)
 constexpr Member members[] = {
     PMEMBER(FG_GEOM, Pos), PMEMBER(FG_GEOM, Vel), PMEMBER(FG_GEOM, Mass),
-    PMEMBER(FG_GEOM, ID), PMEMBER(FG_GEOM, Type), PMEMBER(FG_GEOM, KernelRadius),
+    PMEMBER(FG_GEOM, ID), PMEMBER(FG_GEOM, ID_child_number), PMEMBER(FG_GEOM, ID_generation),
+    PMEMBER(FG_GEOM, Type), PMEMBER(FG_GEOM, KernelRadius),
     PMEMBER(FG_GEOM, Particle_DivVel), PMEMBER(FG_GEOM, GravAccel), PMEMBER(FG_GEOM, dp),
     CMEMBER(FG_GEOM, Mass), CMEMBER(FG_GEOM, VelPred),
 #ifdef PMGRID
@@ -174,6 +175,12 @@ constexpr Member members[] = {
 #endif
 #ifdef GALSF_SFR_IMF_SAMPLING
     PMEMBER(FG_STELLAR, IMF_NumMassiveStars),
+#ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
+    PMEMBER(FG_STELLAR, IMF_WeightedMeanStellarFormationTime),
+#endif
+#endif
+#ifdef GALSF_SFR_IMF_VARIATION
+    PMEMBER(FG_STELLAR, IMF_Mturnover),
 #endif
 #if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
     PMEMBER(FG_STELLAR, SNe_ThisTimeStep),
@@ -530,6 +537,20 @@ void cold_copy_bytes(const Exec &exec, unsigned char *dst, const unsigned char *
     }
 }
 
+/* Staging kept between streams: a snapshot runs one stream per block and type, and a cell stream inside
+   each of its particle chunks, so buffers allocated per stream would cost more than the rows they move.
+   One set per nesting depth (a stream run from another's callback takes the next free set; deeper ones
+   allocate their own), with one cold_chunk_bytes buffer on either side per chunk in flight, allocated
+   only when a stream has that many chunks (a stream of one chunk is single-buffered): at most
+   2 levels x 2 chunks x 8 MiB x (device + pinned host) = 64 MiB, held until cold_staging_release(). */
+struct ColdStaging {
+    HostBuffer<unsigned char> host[cold_chunks_in_flight];
+    DeviceBuffer<unsigned char> staged[cold_chunks_in_flight];
+    int slots = 0;  // buffers allocated, each cold_chunk_bytes on either side
+    bool busy = false;
+};
+ColdStaging cold_staging[2];
+
 /* Stream rows [first, first + count) of a canonical array that only the device reads at full speed:
    each chunk moves between the canonical array and a device staging buffer by a device copy, and
    between the staging buffer and pinned host memory by DMA, with at most two chunks in flight. */
@@ -539,9 +560,14 @@ ColdResult cold_stream_device(unsigned char *base, size_t rec, int first, int co
     const int nchunks = int((count + (long long) rows_per_chunk - 1) / rows_per_chunk);
     const int slots = std::min(nchunks, cold_chunks_in_flight);
     const size_t chunk = size_t(rows_per_chunk) * rec;
-    if(!gizmo_device_has_room(size_t(slots) * chunk, 0.5)) {return ColdResult::NoStaging;}
-    HostBuffer<unsigned char> host[cold_chunks_in_flight];
-    DeviceBuffer<unsigned char> staged[cold_chunks_in_flight];
+    ColdStaging transient;
+    ColdStaging *set = &transient;
+    for(ColdStaging &pooled : cold_staging) {if(!pooled.busy) {set = &pooled; break;}}
+    if(chunk > cold_chunk_bytes) {return ColdResult::NoStaging;}  // a record wider than a chunk: never staged
+    if(set->slots < slots && !gizmo_device_has_room(size_t(slots - set->slots) * cold_chunk_bytes, 0.5)) {return ColdResult::NoStaging;}
+    set->busy = true;
+    auto &host = set->host;
+    auto &staged = set->staged;
     GizmoGpuEvent done[cold_chunks_in_flight];
     int events = 0;
     bool ok = true, staged_ready = false;
@@ -553,9 +579,12 @@ ColdResult cold_stream_device(unsigned char *base, size_t rec, int first, int co
     try {
         using Kokkos::view_alloc;
         using Kokkos::WithoutInitializing;
+        for(; set->slots < slots; ++set->slots) {
+            const int s = set->slots;
+            host[s] = HostBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_arena_cold_host"), cold_chunk_bytes);
+            staged[s] = DeviceBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_arena_cold_device"), cold_chunk_bytes);
+        }
         for(int s = 0; s < slots && ok; ++s) {
-            host[s] = HostBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_arena_cold_host"), chunk);
-            staged[s] = DeviceBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_arena_cold_device"), chunk);
             if(done[s].create()) {ok = false;} else {++events;}
         }
         staged_ready = ok;  // nothing has moved and no callback has run before this point
@@ -601,6 +630,7 @@ ColdResult cold_stream_device(unsigned char *base, size_t rec, int first, int co
         ok = false;
     }
     for(int s = 0; s < events; ++s) {done[s].destroy();}
+    set->busy = false;
     return ok ? ColdResult::Streamed : staged_ready ? ColdResult::Failed : ColdResult::NoStaging;
 }
 
@@ -952,6 +982,13 @@ ColdResult cold_restore(Record record, int first, int count, const char *site, C
     return cold_stream(record, first, count, site, true, nullptr, produce, context);
 }
 
+void cold_staging_release()
+{
+    for(ColdStaging &set : cold_staging) {
+        if(!set.busy) {set = ColdStaging{};}
+    }
+}
+
 #ifdef OTH_P0_SCOREBOARD
 void report_host_leases()
 {
@@ -1199,6 +1236,7 @@ extern "C" void particle_staging_pool_release(void)
     particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
     g_stage_pool_in_use = 0;
     g_stage_pool_pinned = 0;
+    particle_arena::cold_staging_release();
 }
 
 /* Explicit per-rank combined pinned-host retention budget covering BOTH the primary staging

@@ -344,7 +344,8 @@ void reduce_host_lease_sites();
 // pass through host memory in chunks of at most cold_chunk_bytes, with at most two chunks in
 // flight. Rows are moved as raw bytes: nothing is read from them, so a restore may target storage
 // that holds no valid particles yet. cold_read hands each chunk to `consume`; cold_restore asks
-// `produce` to fill each chunk and writes it to the canonical array. A callback returning false
+// `produce` to fill each chunk and writes it to the canonical array. Staged chunk bytes hold no
+// record objects: a consumer copies them (memcpy) into records before reading a member. A callback returning false
 // ends the stream. A restore that does not return Streamed may have written chunks before the
 // failure: the caller publishes the rows (layout_changed) only after its own validation.
 enum class ColdResult : std::uint8_t {
@@ -353,12 +354,15 @@ enum class ColdResult : std::uint8_t {
     Rejected,   // invalid range or callback, or a live lease on the records; nothing moved
     Failed      // a callback or a transfer failed part-way
 };
-constexpr std::size_t cold_chunk_bytes = std::size_t(16) << 20;
+constexpr std::size_t cold_chunk_bytes = std::size_t(8) << 20;
 constexpr int cold_chunks_in_flight = 2;
 using ColdConsume = bool (*)(void *context, const std::byte *rows, int first_row, int nrows);
 using ColdProduce = bool (*)(void *context, std::byte *rows, int first_row, int nrows);
 ColdResult cold_read(Record record, int first, int count, const char *site, ColdConsume consume, void *context);
 ColdResult cold_restore(Record record, int first, int count, const char *site, ColdProduce produce, void *context);
+// Streams keep their staging (one set per nesting depth, so a stream may run inside another's callback)
+// for the next stream; a caller that has finished a run of streams (a snapshot, a restart) hands it back.
+void cold_staging_release();
 
 } // namespace particle_arena
 #endif

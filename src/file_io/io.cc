@@ -7,6 +7,8 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <stddef.h>
+#include <vector>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
@@ -17,6 +19,7 @@
 #include "../solids/ism_dust_chemistry_functions.h"
 #endif
 #include "../galaxy_sf/single_star_record.h"
+#include "../system/gpu_particles_arena.h"   /* cold_read: the records a snapshot reads stream through bounded host windows */
 
 /*! \file io.c
  *  \brief Output of a snapshot file to disk.
@@ -97,6 +100,23 @@ static int binary_snapshot_records_fit(int filenr)
     return fits;
 }
 
+static void snapshot_windows_release(void);   /* the staging and typed row windows a snapshot's streams keep */
+
+/* particle counts by type, from records streamed through host memory: the staged bytes hold no
+   particle_data objects, so each row's Type is copied out of them rather than read through a cast */
+static bool snapshot_count_types(void *context, const std::byte *rows, int first_row, int nrows)
+{
+    (void) first_row;
+    int *counts = static_cast<int *>(context);
+    for(int n = 0; n < nrows; n++)
+    {
+        decltype(particle_data::Type) type;
+        memcpy(&type, rows + (size_t) n * sizeof(struct particle_data) + offsetof(struct particle_data, Type), sizeof(type));
+        counts[type]++;
+    }
+    return true;
+}
+
 /*! This function writes a snapshot of the particle distribution to one or
  * several files using Gadget's default file format.  If
  * NumFilesPerSnapshot>1, the snapshot is distributed into several files,
@@ -166,12 +186,27 @@ void savepositions(int num)
         }
 #endif
 
-        /* determine global and local particle numbers */
+        /* determine global and local particle numbers: the types are read from the records streamed through
+           host memory, or in place if they could not be streamed */
         for(n = 0; n < 6; n++)
             n_type[n] = 0;
 
-        for(n = 0; n < NumPart; n++)
-            n_type[P[n].Type]++;
+        const particle_arena::ColdResult counted =
+            particle_arena::cold_read(particle_arena::Record::Particle, 0, NumPart, "snapshot_count_types", snapshot_count_types, n_type);
+        if(counted == particle_arena::ColdResult::Rejected)
+        {
+            /* a live writer or an invalid range: the records are not safe to read in place either */
+            gizmo_request_controlled_stop(7881, "savepositions: the particle records could not be read for the type counts (cold_read rejected)",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        else if(counted != particle_arena::ColdResult::Streamed)
+        {
+            for(n = 0; n < 6; n++)
+                n_type[n] = 0;
+            for(n = 0; n < NumPart; n++)
+                n_type[P[n].Type]++;
+        }
+        gizmo_exit_bad_stop_if_requested("io:snapshot_count_types");   /* all ranks: no rank writes a snapshot another could not read */
 
         sumup_large_ints(6, n_type, ntot_type_all);
 
@@ -180,6 +215,7 @@ void savepositions(int num)
 
         if((All.SnapFormat == 1 || All.SnapFormat == 2) && !binary_snapshot_records_fit(filenr))
         {
+            snapshot_windows_release();
             myfree(CommBuffer);
             gizmo_request_controlled_stop(2, "savepositions: this snapshot does not fit the 32-bit records of SnapFormat 1/2", __FILE__, __LINE__, __FUNCTION__);
             /* stop here: every rank reached the same decision, and some callers (snapshot conversion, the final
@@ -222,6 +258,7 @@ void savepositions(int num)
             gizmo_exit_bad_stop_if_requested("io:write_file_turn");
         }
 
+        snapshot_windows_release();   /* the record streams of this snapshot are done */
         myfree(CommBuffer);
 
         if(ThisTask == 0)
@@ -288,15 +325,64 @@ static double snapshot_shear_velocity_offset(const Vec3<MyDouble> &pos)
 }
 #endif
 
-void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
+/* Rows of one record array as the snapshot writer reads them: [first, first + count) from a host copy
+   streamed out of device memory, any other row from the array itself (every row when nothing is streamed). */
+template <class Record> struct SnapshotRows
 {
-    int n, k, pindex;
+    const Record *array;
+    const Record *window;
+    int first, count;
+    const Record &operator[](int i) const {return (window && i >= first && i - first < count) ? window[i - first] : array[i];}
+    /* Window rows [first_row, first_row + nrows) onto a streamed chunk. Staged bytes hold no Record objects,
+       so they are copied into `typed` (trivially copyable records, one memcpy per chunk); a chunk that is the
+       array itself (host-coherent memory streams in place) is read where it is. */
+    void open(std::vector<Record> &typed, const std::byte *rows, int first_row, int nrows)
+    {
+        if(rows == reinterpret_cast<const std::byte *>(array + first_row)) {window = array + first_row;}
+        else
+        {
+            if(typed.size() < (size_t) nrows) {typed.resize((size_t) nrows);}
+            memcpy(static_cast<void *>(typed.data()), rows, (size_t) nrows * sizeof(Record));
+            window = typed.data();
+        }
+        first = first_row;
+        count = nrows;
+    }
+};
+static std::vector<struct particle_data> snapshot_particle_window;   /* at most one cold chunk each, kept across the */
+static std::vector<struct gas_cell_data> snapshot_cell_window;       /* calls of one snapshot, freed when it is done */
+static void snapshot_windows_release(void)
+{
+    std::vector<struct particle_data>().swap(snapshot_particle_window);
+    std::vector<struct gas_cell_data>().swap(snapshot_cell_window);
+    particle_arena::cold_staging_release();
+}
+
+/* Where the block's next element goes in CommBuffer, one cursor per element type: kept across the row
+   chunks of one fill_write_buffer call, so each chunk continues where the last one stopped. */
+struct SnapshotWriteCursor
+{
     MyOutputFloat *fp;
     double *dp;
     MyOutputPosFloat *fp_pos;
     MyIDType *ip;
     int *ip_int;
     float *fp_single;
+};
+
+/* The block's elements for at most pc rows of particle type `type`, examining rows from *startindex up to
+   row_end: returns how many were written and leaves *startindex after the last row examined. */
+static int fill_write_rows(enum iofields blocknr, int *startindex, int pc, int type, int row_end, struct SnapshotWriteCursor &cursor,
+                           const SnapshotRows<struct particle_data> &Prow, const SnapshotRows<struct gas_cell_data> &Crow)
+{
+    int n = 0, k, pindex;
+    MyOutputFloat *&fp = cursor.fp;
+    double *&dp = cursor.dp;
+    MyOutputPosFloat *&fp_pos = cursor.fp_pos;
+    MyIDType *&ip = cursor.ip;
+    int *&ip_int = cursor.ip_int;
+    float *&fp_single = cursor.fp_single;
+    (void) fp; (void) dp; (void) fp_pos; (void) ip; (void) ip_int; (void) fp_single;   /* each block writes through one of them */
 #ifdef OUTPUT_COOLRATE
     double u;
 #endif
@@ -307,21 +393,15 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
     double dt_gravkick_pm = get_gravkick_factor((All.PM_Ti_begstep + All.PM_Ti_endstep) / 2, All.Ti_Current, -1, 0);
 #endif
 
-    fp = (MyOutputFloat *) CommBuffer;
-    dp = (double *) CommBuffer;
-    fp_single = (float *) CommBuffer;
-    fp_pos = (MyOutputPosFloat *) CommBuffer;
-    ip = (MyIDType *) CommBuffer;
-    ip_int = (int *) CommBuffer;
     pindex = *startindex;
 
     switch (blocknr)
     {
         case IO_POS:		/* positions */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    Vec3<double> pos_reported = gizmo_reported_position(P[pindex].Pos);
+                    Vec3<double> pos_reported = gizmo_reported_position(Prow[pindex].Pos);
 #ifdef BOX_SHEARING
                     pos_reported = snapshot_shear_image(pos_reported);
 #endif
@@ -346,12 +426,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_VEL:		/* velocities [we're drifting here to the snapshot, note this is -not- the exact velocity in-code b/c we're alternating drifts and kicks!] */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (P[pindex].Vel[k] * sqrt(All.cf_a3inv));} // JUST write the conserved velocity here, not the drifted one in this manner //
+                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (Prow[pindex].Vel[k] * sqrt(All.cf_a3inv));} // JUST write the conserved velocity here, not the drifted one in this manner //
 #ifdef BOX_SHEARING
-                    fp[BOX_SHEARING_PHI_COORDINATE] += (MyOutputFloat) snapshot_shear_velocity_offset(P[pindex].Pos); /* consistent with the written position */
+                    fp[BOX_SHEARING_PHI_COORDINATE] += (MyOutputFloat) snapshot_shear_velocity_offset(Prow[pindex].Pos); /* consistent with the written position */
 #endif
                     fp += 3;
                     n++;
@@ -359,76 +439,76 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_ID:		/* particle ID */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip++ = (MyIDType) P[pindex].ID;
+                    *ip++ = (MyIDType) Prow[pindex].ID;
                     n++;
                 }
             break;
 
         case IO_CHILD_ID:		/* particle 'child' ID (for splits/mergers) */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip++ = (MyIDType) P[pindex].ID_child_number;
+                    *ip++ = (MyIDType) Prow[pindex].ID_child_number;
                     n++;
                 }
             break;
 
         case IO_GENERATION_ID:	/* particle ID generation (for splits/mergers) */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip++ = (MyIDType) P[pindex].ID_generation;
+                    *ip++ = (MyIDType) Prow[pindex].ID_generation;
                     n++;
                 }
             break;
 
         case IO_REFINE_FLAG:	/* IC tag defining the nuclear-zoom refinement anchor */
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip++ = (MyIDType) P[pindex].Refinement_Flag;
+                    *ip++ = (MyIDType) Prow[pindex].Refinement_Flag;
                     n++;
                 }
 #endif
             break;
 
         case IO_MASS:		/* particle mass */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Mass;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Mass;
                     n++;
                 }
             break;
 
         case IO_U:			/* internal energy */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) DMAX(All.MinEgySpec, CellP[pindex].InternalEnergyPred);
+                    *fp++ = (MyOutputFloat) DMAX(All.MinEgySpec, Crow[pindex].InternalEnergyPred);
                     n++;
                 }
             break;
 
         case IO_RHO:		/* density */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Density;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Density;
                     n++;
                 }
             break;
 
         case IO_NE:		/* electron abundance */
 #if (defined(COOLING) || defined(RT_CHEM_PHOTOION)) && !defined(CHIMES)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Ne;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Ne;
                     n++;
                 }
 #endif
@@ -436,15 +516,15 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_NH:		/* neutral hydrogen fraction */
 #if (defined(COOLING) || defined(RT_CHEM_PHOTOION)) && !defined(CHIMES)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
 #if defined(RT_CHEM_PHOTOION)
-                    *fp++ = (MyOutputFloat) CellP[pindex].HI;
+                    *fp++ = (MyOutputFloat) Crow[pindex].HI;
 #elif (COOL_GRACKLE_CHEMISTRY > 0)
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHI;
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHI;
 #else
-                    *fp++ = (MyOutputFloat) CellP[pindex].HI; /* saved by the cooling solver, and read back by read_ic */
+                    *fp++ = (MyOutputFloat) Crow[pindex].HI; /* saved by the cooling solver, and read back by read_ic */
 #endif
                     n++;
                 }
@@ -453,10 +533,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_HII:		/* ionized hydrogen abundance */
 #if defined(RT_CHEM_PHOTOION)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].HII;
+                    *fp++ = (MyOutputFloat) Crow[pindex].HII;
                     n++;
                 }
 #endif
@@ -464,10 +544,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_HeI:		/* neutral Helium */
 #if defined(RT_CHEM_PHOTOION_HE)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].HeI;
+                    *fp++ = (MyOutputFloat) Crow[pindex].HeI;
                     n++;
                 }
 #endif
@@ -475,10 +555,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_HeII:		/* ionized Helium */
 #if defined(RT_CHEM_PHOTOION_HE)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].HeII;
+                    *fp++ = (MyOutputFloat) Crow[pindex].HeII;
                     n++;
                 }
 #endif
@@ -486,10 +566,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                         
         case IO_UNSPMASS:
 #if defined(SINK_WIND_SPAWN)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].unspawned_wind_mass;
+                    *fp++ = (MyOutputFloat) Prow[pindex].unspawned_wind_mass;
                     n++;
                 }
 #endif           
@@ -497,10 +577,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_UNSPJETMASS:
 #if defined(SINK_WIND_SPAWN) && defined(SINGLE_STAR_FB_JETS)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].unspawned_jet_mass;
+                    *fp++ = (MyOutputFloat) Prow[pindex].unspawned_jet_mass;
                     n++;
                 }
 #endif
@@ -508,10 +588,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_CRATE:
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].CoolingRate;
+                    *fp++ = (MyOutputFloat) Crow[pindex].CoolingRate;
                     n++;
                 }
 #endif
@@ -519,10 +599,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_HRATE:
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].HeatingRate;
+                    *fp++ = (MyOutputFloat) Crow[pindex].HeatingRate;
                     n++;
                 }
 #endif
@@ -530,10 +610,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_NHRATE:
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].NetHeatingRateQ;
+                    *fp++ = (MyOutputFloat) Crow[pindex].NetHeatingRateQ;
                     n++;
                 }
 #endif
@@ -541,10 +621,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_HHRATE:
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].HydroHeatingRate;
+                    *fp++ = (MyOutputFloat) Crow[pindex].HydroHeatingRate;
                     n++;
                 }
 #endif
@@ -552,10 +632,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_MCRATE:
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].MetalCoolingRate;
+                    *fp++ = (MyOutputFloat) Crow[pindex].MetalCoolingRate;
                     n++;
                 }
 #endif
@@ -563,10 +643,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DCRATE:
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING) && defined(GALSF_ISMDUSTCHEM_MODEL) && defined(GALSF_ISMDUSTCHEM_HIGHTEMPDUSTCOOLING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].DustCoolingRate;
+                    *fp++ = (MyOutputFloat) Crow[pindex].DustCoolingRate;
                     n++;
                 }
 #endif
@@ -574,28 +654,28 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_PHRATE:
 #if defined(OUTPUT_COOLRATE_DETAIL) && defined(COOLING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].PElecHeatingRate;
+                    *fp++ = (MyOutputFloat) Crow[pindex].PElecHeatingRate;
                     n++;
                 }
 #endif
             break;
 
         case IO_KERNELRADIUS:		/* gas kernel length */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].KernelRadius;
+                    *fp++ = (MyOutputFloat) Prow[pindex].KernelRadius;
                     n++;
                 }
             break;
 
         case IO_SFR:		/* star formation rate */
 #ifdef GALSF
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {   /* units convert to solar masses per yr */
                     *fp++ = (MyOutputFloat) (get_starformation_rate(pindex, 1) * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR);
                     n++;
@@ -605,10 +685,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_AGE:		/* stellar formation time */
 #ifdef GALSF
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].StellarAge;
+                    *fp++ = (MyOutputFloat) Prow[pindex].StellarAge;
                     n++;
                 }
 #endif
@@ -616,10 +696,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_OSTAR:
 #ifdef GALSF_SFR_IMF_SAMPLING
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].IMF_NumMassiveStars;
+                    *fp++ = (MyOutputFloat) Prow[pindex].IMF_NumMassiveStars;
                     n++;
                   }
 #endif
@@ -627,10 +707,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_DTOSTAR:
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].TimeDistribOfStarFormation;
+                    *fp++ = (MyOutputFloat) Prow[pindex].TimeDistribOfStarFormation;
                     n++;
                 }
 #endif
@@ -638,10 +718,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_STAR_EFFECTIVE_SIZE:
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].StarParticleEffectiveSize;
+                    *fp++ = (MyOutputFloat) Prow[pindex].StarParticleEffectiveSize;
                     n++;
                 }
 #endif
@@ -649,10 +729,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_GRAINSIZE:		/* grain size */
 #if defined(GRAIN_FLUID)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Grain_Size;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Grain_Size;
                     n++;
                 }
 #endif
@@ -660,10 +740,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_GRAIN_COMPOSITION:
 #ifdef GRAIN_EVOLUTION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < GRAIN_NUM_SPECIES; k++) *fp++ = (MyOutputFloat) P[pindex].Composition[k];
+                    for(k = 0; k < GRAIN_NUM_SPECIES; k++) *fp++ = (MyOutputFloat) Prow[pindex].Composition[k];
                     n++;
                 }
 #endif
@@ -671,10 +751,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DUST_TO_GAS:        /* dust to gas mass ratio */
 #ifdef OUTPUT_DUST_TO_GAS_RATIO
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Metallicity[0]*return_dust_to_metals_ratio_vs_solar(pindex,0, P, CellP);
+                    *fp++ = (MyOutputFloat) Prow[pindex].Metallicity[0]*return_dust_to_metals_ratio_vs_solar(pindex,0, P, CellP);
                     n++;
                 }
 #endif
@@ -682,10 +762,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_GRAINTYPE:      /* grain type */
 #if defined(PIC_MHD)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip_int++ = (int) P[pindex].MHD_PIC_SubType;
+                    *ip_int++ = (int) Prow[pindex].MHD_PIC_SubType;
                     n++;
                 }
 #endif
@@ -693,9 +773,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SPAWNED_EJECTA_ORIGIN:
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
-            for(n = 0; n < pc; pindex++) {
-                if(P[pindex].Type == type) {
-                    *ip_int++ = (P[pindex].ID == All.SpawnedWindCellID) ? (int) CellP[pindex].SpawnedEjectaOrigin : 0;
+            for(n = 0; n < pc && pindex < row_end; pindex++) {
+                if(Prow[pindex].Type == type) {
+                    *ip_int++ = (Prow[pindex].ID == All.SpawnedWindCellID) ? (int) Crow[pindex].SpawnedEjectaOrigin : 0;
                     n++;
                 }
             }
@@ -704,10 +784,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_FLUIDTYPE:      /* Lagrangian partition ID */
 #ifdef HYDRO_MULTIFLUID
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip_int++ = (int) P[pindex].FluidType;
+                    *ip_int++ = (int) Prow[pindex].FluidType;
                     n++;
                 }
 #endif
@@ -715,10 +795,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_VSTURB_DISS:
 #if defined(TURB_DRIVING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].DuDt_diss;
+                    *fp++ = (MyOutputFloat) Crow[pindex].DuDt_diss;
                     n++;
                 }
 #endif
@@ -726,10 +806,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_VSTURB_DRIVE:
 #if defined(TURB_DRIVING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].DuDt_drive;
+                    *fp++ = (MyOutputFloat) Crow[pindex].DuDt_drive;
                     n++;
                 }
 #endif
@@ -737,10 +817,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_HSMS:		/* kernel length for star particles */
 #ifdef SUBFIND
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].DM_KernelRadius;
+                    *fp++ = (MyOutputFloat) Prow[pindex].DM_KernelRadius;
                     n++;
                 }
 #endif
@@ -748,12 +828,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_Z:			/* gas and star metallicity */
 #ifdef METALS
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     for(k=0;k<NUM_METAL_SPECIES;k++)
                     {
-                        MyOutputFloat val = (MyOutputFloat) P[pindex].Metallicity[k];
+                        MyOutputFloat val = (MyOutputFloat) Prow[pindex].Metallicity[k];
 #if defined(IO_COMPRESS_HDF5) && !defined(OUTPUT_IN_DOUBLEPRECISION)
                         if(All.SnapFormat == 3) /* only with HDF5 compression: the low 13 mantissa bits of the float32, rounded to nearest even (masking alone would bias every value low), leave about 3 significant digits but let deflate compress this field. memcpy, not a pointer cast, avoids a strict-aliasing violation */
                         {
@@ -773,16 +853,16 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DUSTCHEMZMET:         /* gas dust metallicity and sources of dust formation */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < NUM_ISMDUSTCHEM_ELEMENTS; k++) {fp[k] = (MyOutputFloat) CellP[pindex].ISMDustChem_Dust_Metal[k];}
+                    for(k = 0; k < NUM_ISMDUSTCHEM_ELEMENTS; k++) {fp[k] = (MyOutputFloat) Crow[pindex].ISMDustChem_Dust_Metal[k];}
                     double source_total = 0.; // Convert dust source mass fractions to fraction of dust
-                    for(k = 0; k < NUM_ISMDUSTCHEM_SOURCES; k++) source_total += CellP[pindex].ISMDustChem_Dust_Source[k];
+                    for(k = 0; k < NUM_ISMDUSTCHEM_SOURCES; k++) source_total += Crow[pindex].ISMDustChem_Dust_Source[k];
                     for(k = 0; k < NUM_ISMDUSTCHEM_SOURCES; k++) 
                     {
-                        if(source_total<=0 || CellP[pindex].ISMDustChem_Dust_Metal[0]<=0) {fp[k+NUM_ISMDUSTCHEM_ELEMENTS] = (MyOutputFloat) 0.;}
-                        else {fp[k+NUM_ISMDUSTCHEM_ELEMENTS] = (MyOutputFloat) CellP[pindex].ISMDustChem_Dust_Source[k]/source_total;}
+                        if(source_total<=0 || Crow[pindex].ISMDustChem_Dust_Metal[0]<=0) {fp[k+NUM_ISMDUSTCHEM_ELEMENTS] = (MyOutputFloat) 0.;}
+                        else {fp[k+NUM_ISMDUSTCHEM_ELEMENTS] = (MyOutputFloat) Crow[pindex].ISMDustChem_Dust_Source[k]/source_total;}
                     }
                     fp += NUM_ISMDUSTCHEM_ELEMENTS + NUM_ISMDUSTCHEM_SOURCES;
                     n++;
@@ -792,10 +872,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_DUSTCHEMSPECIESMET:    /* gas dust species following Species routines */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < NUM_ISMDUSTCHEM_SPECIES; k++) {fp[k] = (MyOutputFloat) CellP[pindex].ISMDustChem_Dust_Species[k];}
+                    for(k = 0; k < NUM_ISMDUSTCHEM_SPECIES; k++) {fp[k] = (MyOutputFloat) Crow[pindex].ISMDustChem_Dust_Species[k];}
                     fp += NUM_ISMDUSTCHEM_SPECIES;
                     n++;
                 }
@@ -804,11 +884,11 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_ISMDUSTCHEMMOL:    /* sub-resolved molecular gas properties (fraction of C in CO and fraction of gas that is in dense molecular phase) used in dust routines wiuthout grain size evolution */
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    fp[0] = (MyOutputFloat) CellP[pindex].ISMDustChem_MassFractionInDenseMolecular;
-                    fp[1] = (MyOutputFloat) CellP[pindex].ISMDustChem_C_in_CO;
+                    fp[0] = (MyOutputFloat) Crow[pindex].ISMDustChem_MassFractionInDenseMolecular;
+                    fp[1] = (MyOutputFloat) Crow[pindex].ISMDustChem_C_in_CO;
                     fp += 2;
                     n++;
                 }
@@ -817,10 +897,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_MACHNUM:    /* sub-resolved molecular gas properties (fraction of C in CO and fraction of gas that is in dense molecular phase) used in dust routines */
 #if defined(OUTPUT_MACH_NUMBER)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].ISMDustChem_MachNumber;
+                    *fp++ = (MyOutputFloat) Crow[pindex].ISMDustChem_MachNumber;
                     n++;
                 }
 #endif
@@ -828,10 +908,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SHOCKMACHNUM:    /* local shock Mach number from pairwise Riemann problem */
 #if defined(OUTPUT_SHOCK_MACH_NUMBER)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].ShockMachNumber;
+                    *fp++ = (MyOutputFloat) Crow[pindex].ShockMachNumber;
                     n++;
                 }
 #endif
@@ -839,13 +919,13 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DUSTCHEMGRAINBINNUMBERS:    /* number of grains for each grain size bin for each dust species */
 #if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     int k1, k2;
                     for(k1=0;k1<NUM_ISMDUSTCHEM_SPECIES;k1++) {
                         for(k2=0;k2<NUM_ISMDUSTCHEM_SIZE_BINS;k2++) {
-                            fp[NUM_ISMDUSTCHEM_SIZE_BINS*k1 + k2] = (MyOutputFloat) (CellP[pindex].ISMDustChem_Dust_NumberInBin[k1][k2]/UNIT_GRAIN_NUMBER);
+                            fp[NUM_ISMDUSTCHEM_SIZE_BINS*k1 + k2] = (MyOutputFloat) (Crow[pindex].ISMDustChem_Dust_NumberInBin[k1][k2]/UNIT_GRAIN_NUMBER);
                         }
                     }
                     fp += (NUM_ISMDUSTCHEM_SPECIES*NUM_ISMDUSTCHEM_SIZE_BINS);
@@ -856,8 +936,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
         
         case IO_DUSTCHEMGRAINBINMASS:    /* mass for each grain size bin for each dust species */
 #if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     int k1, k2;
                     for(k1=0;k1<NUM_ISMDUSTCHEM_SPECIES;k1++) {
@@ -873,8 +953,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CHIMES_ABUNDANCES:
 #ifdef CHIMES
-            for (n = 0; n < pc; pindex++)
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++)
+                if (Prow[pindex].Type == type)
                 {
                     for (k = 0; k < ChimesGlobalVars.totalNumberOfSpecies; k++) {fp[k] = (MyOutputFloat) ChimesGasVars[pindex].abundances[k];}
                     fp += ChimesGlobalVars.totalNumberOfSpecies;
@@ -886,8 +966,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CHIMES_MU:
 #ifdef CHIMES
-            for (n = 0; n < pc; pindex++)
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++)
+                if (Prow[pindex].Type == type)
                 {
                     *fp++ = (MyOutputFloat) calculate_mean_molecular_weight(&(ChimesGasVars[pindex]), &ChimesGlobalVars);
                     n++;
@@ -897,8 +977,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CHIMES_REDUCED:
 #ifdef CHIMES_REDUCED_OUTPUT
-            for (n = 0; n < pc; pindex++)
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++)
+                if (Prow[pindex].Type == type)
                 {
                     fp[0] = (MyOutputFloat) ChimesGasVars[pindex].abundances[ChimesGlobalVars.speciesIndices[sp_elec]];
                     fp[1] = (MyOutputFloat) ChimesGasVars[pindex].abundances[ChimesGlobalVars.speciesIndices[sp_HI]];
@@ -912,10 +992,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CHIMES_NH:
 #if defined(CHIMES_NH_OUTPUT)
-            for (n = 0; n < pc; pindex++)
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++)
+                if (Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) (evaluate_NH_from_GradRho(P[pindex].GradRho,P[pindex].KernelRadius,CellP[pindex].Density,P[pindex].NumNgb,1,pindex) * UNIT_SURFDEN_IN_CGS * shielding_length_factor * (1.0 - (P[pindex].Metallicity[0] + P[pindex].Metallicity[1])) / PROTONMASS_CGS);
+                    *fp++ = (MyOutputFloat) (evaluate_NH_from_GradRho(Prow[pindex].GradRho,Prow[pindex].KernelRadius,Crow[pindex].Density,Prow[pindex].NumNgb,1,pindex) * UNIT_SURFDEN_IN_CGS * shielding_length_factor * (1.0 - (Prow[pindex].Metallicity[0] + Prow[pindex].Metallicity[1])) / PROTONMASS_CGS);
                     n++;
                 }
 #endif
@@ -923,10 +1003,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CHIMES_STAR_SIGMA:
 #if defined(CHIMES_NH_OUTPUT) && defined(OUTPUT_DENS_AROUND_NONGAS)
-            for (n = 0; n < pc; pindex++)
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++)
+                if (Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) (evaluate_NH_from_GradRho(P[pindex].GradRho,P[pindex].KernelRadius,P[pindex].DensityAroundParticle,P[pindex].NumNgb,0,pindex) * UNIT_SURFDEN_IN_CGS);  // g cm^-2
+                    *fp++ = (MyOutputFloat) (evaluate_NH_from_GradRho(Prow[pindex].GradRho,Prow[pindex].KernelRadius,Prow[pindex].DensityAroundParticle,Prow[pindex].NumNgb,0,pindex) * UNIT_SURFDEN_IN_CGS);  // g cm^-2
                     n++;
                 }
 #endif
@@ -934,14 +1014,14 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CHIMES_FLUX_G0:
 #ifdef CHIMES_STELLAR_FLUXES
-            for (n = 0; n < pc; pindex++)
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++)
+                if (Prow[pindex].Type == type)
                 {
 #ifdef CHIMES_HII_REGIONS
-                    if(CellP[pindex].DelayTimeHII > 0) {for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) (CellP[pindex].Chimes_G0[k] + CellP[pindex].Chimes_G0_HII[k]);}}
-                        else {for(k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) CellP[pindex].Chimes_G0[k];}}
+                    if(Crow[pindex].DelayTimeHII > 0) {for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) (Crow[pindex].Chimes_G0[k] + Crow[pindex].Chimes_G0_HII[k]);}}
+                        else {for(k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) Crow[pindex].Chimes_G0[k];}}
 #else
-                    for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) CellP[pindex].Chimes_G0[k]; }
+                    for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) Crow[pindex].Chimes_G0[k]; }
 #endif
                     fp += CHIMES_LOCAL_UV_NBINS;
                     n++;
@@ -951,14 +1031,14 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CHIMES_FLUX_ION:
 #ifdef CHIMES_STELLAR_FLUXES
-            for (n = 0; n < pc; pindex++)
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++)
+                if (Prow[pindex].Type == type)
                 {
 #ifdef CHIMES_HII_REGIONS
-                    if(CellP[pindex].DelayTimeHII > 0) {for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) (CellP[pindex].Chimes_fluxPhotIon[k] + CellP[pindex].Chimes_fluxPhotIon_HII[k]);}}
-                        else {for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) CellP[pindex].Chimes_fluxPhotIon[k];}}
+                    if(Crow[pindex].DelayTimeHII > 0) {for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) (Crow[pindex].Chimes_fluxPhotIon[k] + Crow[pindex].Chimes_fluxPhotIon_HII[k]);}}
+                        else {for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) Crow[pindex].Chimes_fluxPhotIon[k];}}
 #else
-                    for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) CellP[pindex].Chimes_fluxPhotIon[k];}
+                    for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {fp[k] = (MyOutputFloat) Crow[pindex].Chimes_fluxPhotIon[k];}
 #endif
                     fp += CHIMES_LOCAL_UV_NBINS;
                     n++;
@@ -968,10 +1048,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DENS_AROUND_STAR:
 #ifdef OUTPUT_DENS_AROUND_NONGAS
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].DensityAroundParticle;
+                    *fp++ = (MyOutputFloat) Prow[pindex].DensityAroundParticle;
                     n++;
                 }
 #endif
@@ -979,10 +1059,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DELAY_TIME_HII:
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) && defined(OUTPUT_DELAY_TIME_HII)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].DelayTimeHII;
+                    *fp++ = (MyOutputFloat) Crow[pindex].DelayTimeHII;
                     n++;
                 }
 #endif
@@ -990,13 +1070,13 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_MOLECULARFRACTION:
 #if defined(OUTPUT_MOLECULAR_FRACTION)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
 #if defined(COOL_MOLECFRAC_NONEQM)
-                    *fp++ = (MyOutputFloat) CellP[pindex].MolecularMassFraction_perNeutralH; /* more useful to output this particular value, rather than fH2 */
+                    *fp++ = (MyOutputFloat) Crow[pindex].MolecularMassFraction_perNeutralH; /* more useful to output this particular value, rather than fH2 */
 #else
-                    *fp++ = (MyOutputFloat) CellP[pindex].MolecularMassFraction; /* as the cooling solver last left it */
+                    *fp++ = (MyOutputFloat) Crow[pindex].MolecularMassFraction; /* as the cooling solver last left it */
 #endif
                     n++;
                 }
@@ -1005,10 +1085,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_POT:		/* gravitational potential */
 #if defined(OUTPUT_POTENTIAL)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Potential;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Potential;
                     n++;
                 }
 #endif
@@ -1036,15 +1116,15 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             {
                 struct HermiteWalkState hermite_out = hermite_walk_state_snapshot();
                 struct DriftKickTableView hermite_out_tables = drift_kick_table_view_host();
-                for(n = 0; n < pc; pindex++)
-                    if(P[pindex].Type == type)
+                for(n = 0; n < pc && pindex < row_end; pindex++)
+                    if(Prow[pindex].Type == type)
                     {
-                        Vec3<double> r_out = P[pindex].Pos, v_out = P[pindex].Vel;
+                        Vec3<double> r_out = Prow[pindex].Pos, v_out = Prow[pindex].Vel;
                         /* the eligibility predicate, not the type bitmask alone: a star being
                            super-timestepped, or one born within the last two steps, is advanced by something
                            other than this series, so its retained base does not describe where it
                            goes and the plain values are the honest answer for it */
-                        if((P[pindex].Mass > 0) && eligible_for_hermite(pindex, P)) {
+                        if((Prow[pindex].Mass > 0) && eligible_for_hermite(pindex, P)) {
                             hermite_predict_source_state(pindex, P, hermite_out, &hermite_out_tables, r_out, v_out);
                         }
                         /* written exactly as IO_POS and IO_VEL write theirs: positions through the
@@ -1082,10 +1162,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINK_DIST:
 #if defined(SINK_CALC_DISTANCES) && defined(OUTPUT_SINK_DISTANCES)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Min_Distance_to_Sink;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Min_Distance_to_Sink;
                     n++;
                 }
 #endif
@@ -1093,15 +1173,15 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_ACCEL:		/* acceleration */
 #ifdef OUTPUT_ACCELERATION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) (All.cf_a2inv * P[pindex].GravAccel[k]);}
+                    for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) (All.cf_a2inv * Prow[pindex].GravAccel[k]);}
 #ifdef PMGRID
-                    for(k = 0; k < 3; k++) {fp[k] += (MyOutputFloat) (All.cf_a2inv * P[pindex].GravPM[k]);}
+                    for(k = 0; k < 3; k++) {fp[k] += (MyOutputFloat) (All.cf_a2inv * Prow[pindex].GravPM[k]);}
 #endif
 #ifndef OUTPUT_HYDROACCELERATION
-                    if(P[pindex].Type == 0) {for(k = 0; k < 3; k++) {fp[k] += (MyOutputFloat) CellP[pindex].HydroAccel[k];}}
+                    if(Prow[pindex].Type == 0) {for(k = 0; k < 3; k++) {fp[k] += (MyOutputFloat) Crow[pindex].HydroAccel[k];}}
 #endif
                     fp += 3;
                     n++;
@@ -1112,10 +1192,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_HYDROACCEL:        /* 'hydro' acceleration */
 #ifdef OUTPUT_HYDROACCELERATION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    if(P[pindex].Type == 0) {for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) CellP[pindex].HydroAccel[k];}}
+                    if(Prow[pindex].Type == 0) {for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) Crow[pindex].HydroAccel[k];}}
                     fp += 3;
                     n++;
                 }
@@ -1125,10 +1205,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_DTENTR:		/* rate of change of internal energy */
 #ifdef OUTPUT_CHANGEOFENERGY
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].DtInternalEnergy;
+                    *fp++ = (MyOutputFloat) Crow[pindex].DtInternalEnergy;
                     n++;
                 }
 #endif
@@ -1136,10 +1216,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DELAYTIME:
 #ifdef GALSF_SUBGRID_WINDS
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].DelayTime;
+                    *fp++ = (MyOutputFloat) Crow[pindex].DelayTime;
                     n++;
                 }
 #endif
@@ -1147,8 +1227,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_TSTP:		/* timestep  */
 #ifdef OUTPUT_TIMESTEP
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     *fp++ = (MyOutputFloat) (get_particle_timestep_in_physical(pindex, P));
                     n++;
@@ -1158,26 +1238,26 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
 #ifdef GENERAL_RELATIVITY
         case IO_RHO0:		/* rest-mass (primitive) density */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) gr_get_primitive_density(CellP[pindex].Density, P[pindex].Vel, &(CellP[pindex].gr), CellP[pindex].gr.limiter);
+                    *fp++ = (MyOutputFloat) gr_get_primitive_density(Crow[pindex].Density, Prow[pindex].Vel, &(Crow[pindex].gr), Crow[pindex].gr.limiter);
                     n++;
                 }
             break;
 
         case IO_METRIC:		/* covariant 4-metric (10 components), lapse and sqrt(gamma) */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    struct gr_sym4 g; get_covariant_metric(P[pindex].Pos, &g);
+                    struct gr_sym4 g; get_covariant_metric(Prow[pindex].Pos, &g);
                     /* packed as tt, tx, ty, tz, xx, xy, xz, yy, yz, zz (the ordering of the C/C++ GR code), then alpha and sqrt(gamma) */
                     fp[0] = (MyOutputFloat) g.tt;
                     fp[1] = (MyOutputFloat) g.ti[0]; fp[2] = (MyOutputFloat) g.ti[1]; fp[3] = (MyOutputFloat) g.ti[2];
                     fp[4] = (MyOutputFloat) g.ij[0][0]; fp[5] = (MyOutputFloat) g.ij[0][1]; fp[6] = (MyOutputFloat) g.ij[0][2];
                     fp[7] = (MyOutputFloat) g.ij[1][1]; fp[8] = (MyOutputFloat) g.ij[1][2]; fp[9] = (MyOutputFloat) g.ij[2][2];
-                    fp[10] = (MyOutputFloat) CellP[pindex].gr.alpha;
-                    fp[11] = (MyOutputFloat) CellP[pindex].gr.gdet;
+                    fp[10] = (MyOutputFloat) Crow[pindex].gr.alpha;
+                    fp[11] = (MyOutputFloat) Crow[pindex].gr.gdet;
                     fp += 12;
                     n++;
                 }
@@ -1186,10 +1266,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_BFLD:		/* magnetic field  */
 #ifdef MAGNETIC
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    {Vec3<double> Btmp = CellP[pindex].Bfield() * All.cf_a2inv * gizmo2gauss; for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) Btmp[k];}}
+                    {Vec3<double> Btmp = Crow[pindex].Bfield() * All.cf_a2inv * gizmo2gauss; for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) Btmp[k];}}
                     fp += 3;
                     n++;
                 }
@@ -1198,10 +1278,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_AMBIPOLAR:   /* Ambipolar resistivity */
 #if defined(MHD_NON_IDEAL) && defined(OUTPUT_MHD_RESISTIVITY)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Eta_MHD_AmbiPolarDiffusion_Coeff;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Eta_MHD_AmbiPolarDiffusion_Coeff;
                     n++;
                 }
 #endif            	    
@@ -1209,10 +1289,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_OHMIC:   /* Ohmic resistivity */
 #if defined(MHD_NON_IDEAL) && defined(OUTPUT_MHD_RESISTIVITY)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Eta_MHD_OhmicResistivity_Coeff;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Eta_MHD_OhmicResistivity_Coeff;
                     n++;
                 }
 #endif	    
@@ -1220,10 +1300,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_HALL:   /* Hall resistivity */
 #if defined(MHD_NON_IDEAL) && defined(OUTPUT_MHD_RESISTIVITY)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Eta_MHD_HallEffect_Coeff;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Eta_MHD_HallEffect_Coeff;
                     n++;
                 }
 #endif	    
@@ -1231,10 +1311,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_NONIDEAL_FLUX:   /* evolved non-ideal MHD field (B x velocity: Gauss times physical code velocity) */
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (CellP[pindex].NonIdealMHDFluxPred[k] * gizmo2gauss);} /* the drifted value, at the same time as the written B */
+                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (Crow[pindex].NonIdealMHDFluxPred[k] * gizmo2gauss);} /* the drifted value, at the same time as the written B */
                     fp += 3;
                     n++;
                 }
@@ -1242,20 +1322,20 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_VDIV:		/* Divergence of Vel */
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Particle_DivVel;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Particle_DivVel;
                     n++;
                 }
             break;
 
         case IO_VORT:		/* Vorticity */
 #if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) CellP[pindex].Vorticity[k];}
+                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) Crow[pindex].Vorticity[k];}
                     fp += 3;
                     n++;
                 }
@@ -1264,10 +1344,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_IMF:		/* parameters describing the IMF  */
 #ifdef GALSF_SFR_IMF_VARIATION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < N_IMF_FORMPROPS; k++) {fp[k] = (MyOutputFloat) P[pindex].IMF_FormProps[k];}
+                    for(k = 0; k < N_IMF_FORMPROPS; k++) {fp[k] = (MyOutputFloat) Prow[pindex].IMF_FormProps[k];}
                     fp += N_IMF_FORMPROPS;
                     n++;
                 }
@@ -1276,19 +1356,19 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_COSMICRAY_ENERGY:	/* energy in the cosmic ray field  */
 #ifdef COSMIC_RAY_FLUID
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = (MyOutputFloat) CellP[pindex].CosmicRayEnergyPred[k];}
+                    for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = (MyOutputFloat) Crow[pindex].CosmicRayEnergyPred[k];}
                     fp += N_CR_PARTICLE_BINS;
                     n++;
                 }
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) (CellP[pindex].SubGrid_CosmicRayEnergyDensity * P[pindex].Mass / CellP[pindex].Density);
+                    *fp++ = (MyOutputFloat) (Crow[pindex].SubGrid_CosmicRayEnergyDensity * Prow[pindex].Mass / Crow[pindex].Density);
                     n++;
                 }
 #endif
@@ -1297,10 +1377,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_COSMICRAY_SLOPES:    /* piecewise spectral slopes in the cosmic ray spectrum  */
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    //for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = CellP[pindex].CosmicRay_PwrLaw_Slopes_in_Bin[k];} // write out the saved slope
+                    //for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = Crow[pindex].CosmicRay_PwrLaw_Slopes_in_Bin[k];} // write out the saved slope
                     for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = (MyOutputFloat) CR_return_spectral_slope_target(pindex,k, CellP);} // calculate the slope to write out
                     fp += N_CR_PARTICLE_BINS;
                     n++;
@@ -1310,10 +1390,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_COSMICRAY_KAPPA:    /* local CR diffusion constant */
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_DIFFUSION_MODEL)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = (MyOutputFloat) CellP[pindex].CosmicRayDiffusionCoeff[k];}
+                    for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = (MyOutputFloat) Crow[pindex].CosmicRayDiffusionCoeff[k];}
                     fp += N_CR_PARTICLE_BINS;
                     n++;
                 }
@@ -1322,10 +1402,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_COSMICRAY_ALFVEN:    /* energy in the resonant (~gyro-radii) Alfven modes field, in the +/- (with respect to B) fields  */
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<2;k++) {int k2; for(k2=0;k2<N_CR_PARTICLE_BINS;k2++) {fp[N_CR_PARTICLE_BINS*k + k2] = (MyOutputFloat) CellP[pindex].CosmicRayAlfvenEnergyPred[k2][k];}}
+                    for(k=0;k<2;k++) {int k2; for(k2=0;k2<N_CR_PARTICLE_BINS;k2++) {fp[N_CR_PARTICLE_BINS*k + k2] = (MyOutputFloat) Crow[pindex].CosmicRayAlfvenEnergyPred[k2][k];}}
                     fp += 2*N_CR_PARTICLE_BINS;
                     n++;
                 }
@@ -1335,10 +1415,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DIVB:		/* divergence of magnetic field  */
 #if defined(MAGNETIC) && defined(OUTPUT_BFIELD_DIVCLEAN_INFO)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 { /* divB is saved in physical units */
-                    *fp++ = (MyOutputFloat) ((CellP[pindex].divB * gizmo2gauss * (CellP[pindex].Density*All.cf_a3inv / P[pindex].Mass)));
+                    *fp++ = (MyOutputFloat) ((Crow[pindex].divB * gizmo2gauss * (Crow[pindex].Density*All.cf_a3inv / Prow[pindex].Mass)));
                     n++;
                 }
 #endif
@@ -1346,10 +1426,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_ABVC:		/* artificial viscosity of particle  */
 #if defined(SPHAV_CD10_VISCOSITY_SWITCH)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) (CellP[pindex].alpha * CellP[pindex].alpha_limiter);
+                    *fp++ = (MyOutputFloat) (Crow[pindex].alpha * Crow[pindex].alpha_limiter);
                     n++;
                 }
 #endif
@@ -1358,10 +1438,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_AMDC:		/* artificial magnetic dissipation of particle  */
 #if defined(SPH_TP12_ARTIFICIAL_RESISTIVITY)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Balpha;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Balpha;
                     n++;
                 }
 #endif
@@ -1369,8 +1449,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_PHI:		/* divBcleaning fuction of particle  */
 #if defined(DIVBCLEANING_DEDNER) && defined(OUTPUT_BFIELD_DIVCLEAN_INFO)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     *fp++ = (MyOutputFloat) (Get_Gas_PhiField(pindex) * All.cf_a3inv * gizmo2gauss);
                     n++;
@@ -1380,10 +1460,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_GRADPHI:		/* divBcleaning fuction of particle  */
 #if defined(DIVBCLEANING_DEDNER) && defined(OUTPUT_BFIELD_DIVCLEAN_INFO)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (CellP[pindex].Gradients.Phi[k] * All.cf_a2inv*All.cf_a2inv * gizmo2gauss);}
+                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (Crow[pindex].Gradients.Phi[k] * All.cf_a2inv*All.cf_a2inv * gizmo2gauss);}
                     fp += 3;
                     n++;
                 }
@@ -1393,10 +1473,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_GRADRHO:        /* density gradient */
 #if defined(OUTPUT_GRADIENT_RHO)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (CellP[pindex].Gradients.Density[k] * All.cf_a2inv*All.cf_a2inv);} // output in physical units
+                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) (Crow[pindex].Gradients.Density[k] * All.cf_a2inv*All.cf_a2inv);} // output in physical units
                     fp += 3;
                     n++;
                 }
@@ -1406,11 +1486,11 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                                                                
         case IO_GRADVEL:        /* velocity gradients */
 #if defined(OUTPUT_GRADIENT_VEL)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     int k1,k2;
-                    for(k1=0;k1<3;k1++) {for(k2=0;k2<3;k2++) {fp[k1*3 + k2] = (MyOutputFloat) (CellP[pindex].Gradients.Velocity[k1][k2] * All.cf_a2inv);}} // output in physical units
+                    for(k1=0;k1<3;k1++) {for(k2=0;k2<3;k2++) {fp[k1*3 + k2] = (MyOutputFloat) (Crow[pindex].Gradients.Velocity[k1][k2] * All.cf_a2inv);}} // output in physical units
                     fp += 9;
                     n++;
                 }
@@ -1420,11 +1500,11 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_GRADMAG:        /* magnetic field gradients */
 #if defined(OUTPUT_GRADIENT_MAG)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     int k1,k2;
-                    for(k1=0;k1<3;k1++) {for(k2=0;k2<3;k2++) {fp[k1*3 + k2] = (MyOutputFloat) (CellP[pindex].Gradients.B[k1][k2] * UNIT_B_IN_GAUSS * All.cf_a2inv/All.cf_atime);}} // output in physical units
+                    for(k1=0;k1<3;k1++) {for(k2=0;k2<3;k2++) {fp[k1*3 + k2] = (MyOutputFloat) (Crow[pindex].Gradients.B[k1][k2] * UNIT_B_IN_GAUSS * All.cf_a2inv/All.cf_atime);}} // output in physical units
                     fp += 9;
                     n++;
                 }
@@ -1434,11 +1514,11 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_COOLRATE:		/* current cooling rate of particle  */
 #ifdef OUTPUT_COOLRATE
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    double ne = CellP[pindex].Ne, ne_out=ne; u = CellP[pindex].InternalEnergyPred;
-                    *fp++ = (MyOutputFloat) GetNetCoolingRate(u, CellP[pindex].Density * All.cf_a3inv, ne, &ne_out, pindex, P, CellP); /* net -du/dt: positive cooling, negative heating */
+                    double ne = Crow[pindex].Ne, ne_out=ne; u = Crow[pindex].InternalEnergyPred;
+                    *fp++ = (MyOutputFloat) GetNetCoolingRate(u, Crow[pindex].Density * All.cf_a3inv, ne, &ne_out, pindex, P, CellP); /* net -du/dt: positive cooling, negative heating */
                     n++;
                 }
 #endif
@@ -1446,10 +1526,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINKMASS:
 #ifdef SINK_PARTICLES
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Sink_Mass;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Sink_Mass;
                     n++;
                 }
 #endif
@@ -1457,10 +1537,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINKDUSTMASSACC:
 #if defined(SINK_PARTICLES) && defined(GRAIN_FLUID)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Sink_Dust_Mass;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Sink_Dust_Mass;
                     n++;
                 }
 #endif
@@ -1468,10 +1548,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINKMASSALPHA:
 #ifdef SINK_ALPHADISK_ACCRETION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Sink_Mass_Reservoir;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Sink_Mass_Reservoir;
                     n++;
                 }
 #endif
@@ -1479,10 +1559,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINK_ANGMOM:
 #ifdef SINK_FOLLOW_ACCRETED_ANGMOM
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) P[pindex].Sink_Specific_AngMom[k];}
+                    for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) Prow[pindex].Sink_Specific_AngMom[k];}
                     fp += 3;
                     n++;
                 }
@@ -1491,10 +1571,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINKMDOT:
 #ifdef SINK_PARTICLES
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Sink_Mdot;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Sink_Mdot;
                     n++;
                 }
 #endif
@@ -1502,10 +1582,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_R_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].ProtoStellarRadius_inSolar;
+                    *fp++ = (MyOutputFloat) Prow[pindex].ProtoStellarRadius_inSolar;
                     n++;
                 }
 #endif
@@ -1513,10 +1593,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_MASS_D_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Mass_D;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Mass_D;
                     n++;
                 }
 #endif
@@ -1524,10 +1604,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_ZAMS_MASS:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].ZAMS_Mass;
+                    *fp++ = (MyOutputFloat) Prow[pindex].ZAMS_Mass;
                     n++;
                 }
 #endif
@@ -1535,10 +1615,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_STAGE_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip_int++ = (int) P[pindex].ProtoStellarStage;
+                    *ip_int++ = (int) Prow[pindex].ProtoStellarStage;
                     n++;
                 }
 #endif
@@ -1546,10 +1626,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_AGE_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].ProtoStellarAge;
+                    *fp++ = (MyOutputFloat) Prow[pindex].ProtoStellarAge;
                     n++;
                 }
 #endif
@@ -1561,10 +1641,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); /* zeros without a record */
+                    struct single_star_record r; single_star_record_get(Prow[pindex].StarIdx, &r); /* zeros without a record */
                     double v = (blocknr == IO_SINGLE_STAR_DRAWN_MASS) ? r.M_drawn : r.Z_birth;
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                     if(blocknr == IO_SINGLE_STAR_BIRTH_DENSITY) {v = r.rho_birth;}
@@ -1577,10 +1657,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_LUM_SINGLESTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].StarLuminosity_Solar;
+                    *fp++ = (MyOutputFloat) Prow[pindex].StarLuminosity_Solar;
                     n++;
                 }
 #endif
@@ -1588,10 +1668,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINKPROGS:
 #ifdef SINK_COUNTPROGS
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip_int++ = (int) P[pindex].Sink_CountProgs;
+                    *ip_int++ = (int) Prow[pindex].Sink_CountProgs;
                     n++;
                 }
 #endif
@@ -1599,10 +1679,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_ACRB:
 #ifdef SINK_PARTICLES
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].KernelRadius;
+                    *fp++ = (MyOutputFloat) Prow[pindex].KernelRadius;
                     n++;
                 }
 #endif
@@ -1610,10 +1690,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINKRAD:
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].SinkRadius;
+                    *fp++ = (MyOutputFloat) Prow[pindex].SinkRadius;
                     n++;
                 }
 #endif
@@ -1621,10 +1701,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SINK_FORM_MASS:
 #ifdef SINK_PARTICLES
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].Sink_Formation_Mass;
+                    *fp++ = (MyOutputFloat) Prow[pindex].Sink_Formation_Mass;
                     n++;
                 }
 #endif
@@ -1632,10 +1712,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_TIDALTENSORPS:   /* 3x3 configuration-space tidal tensor */
 #ifdef OUTPUT_TIDAL_TENSOR
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < 3; k++) {int l_tt_tmp; for(l_tt_tmp = 0; l_tt_tmp < 3; l_tt_tmp++) {fp[k * 3 + l_tt_tmp] = (MyOutputFloat) P[pindex].tidal_tensorps[k][l_tt_tmp];}}
+                    for(k = 0; k < 3; k++) {int l_tt_tmp; for(l_tt_tmp = 0; l_tt_tmp < 3; l_tt_tmp++) {fp[k * 3 + l_tt_tmp] = (MyOutputFloat) Prow[pindex].tidal_tensorps[k][l_tt_tmp];}}
                     n++;
                     fp += 9;
                 }
@@ -1645,10 +1725,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_EOSABAR:
 #ifdef EOS_CARRIES_ABAR
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Abar;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Abar;
                     n++;
                 }
 #endif
@@ -1656,10 +1736,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_TURB_DYNAMIC_COEFF:
 #ifdef TURB_DIFF_DYNAMIC
-            for (n = 0; n < pc; pindex++) {
-                if (P[pindex].Type == type)
+            for (n = 0; n < pc && pindex < row_end; pindex++) {
+                if (Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].TD_DynDiffCoeff;
+                    *fp++ = (MyOutputFloat) Crow[pindex].TD_DynDiffCoeff;
                     n++;
                 }
             }
@@ -1668,10 +1748,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_EOSYE:
 #ifdef EOS_CARRIES_YE
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Ye;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Ye;
                     n++;
                 }
 #endif
@@ -1679,30 +1759,30 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
 #ifdef NUCLEAR_NETWORK
         case IO_NUCLEAR_COMPOSITION:
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < NUM_NUCLEAR_SPECIES; k++) {*fp++ = (MyOutputFloat) P[pindex].Metallicity[NUCLEAR_SPECIES_OFFSET_IN_METALLICITY + k];}
+                    for(k = 0; k < NUM_NUCLEAR_SPECIES; k++) {*fp++ = (MyOutputFloat) Prow[pindex].Metallicity[NUCLEAR_SPECIES_OFFSET_IN_METALLICITY + k];}
                     n++;
                 }
             break;
 #endif
 
         case IO_EOSTEMP:
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Temperature;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Temperature;
                     n++;
                 }
             break;
 
 #ifdef TWO_TEMPERATURE_PLASMA
         case IO_TWOTEMP_TE:
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].T_e_cell;
+                    *fp++ = (MyOutputFloat) Crow[pindex].T_e_cell;
                     n++;
                 }
             break;
@@ -1710,10 +1790,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_PRESSURE:
 #if defined(EOS_GENERAL)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Pressure;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Pressure;
                     n++;
                 }
 #endif
@@ -1721,10 +1801,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
             case IO_EOSCS:
 #if defined(EOS_GENERAL)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].SoundSpeed;
+                    *fp++ = (MyOutputFloat) Crow[pindex].SoundSpeed;
                     n++;
                 }
 #endif
@@ -1732,16 +1812,16 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CBE_MOMENTS:
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-            for(n = 0; n < pc; pindex++)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
             {
-                if(P[pindex].Type == type)
+                if(Prow[pindex].Type == type)
                 {
                     for(k = 0; k < CBE_INTEGRATOR_NBASIS; k++)
                     {
                         int kf;
                         for(kf = 0; kf < CBE_INTEGRATOR_NMOMENTS; kf++)
                         {
-                            fp[CBE_INTEGRATOR_NMOMENTS*k + kf] = (MyOutputFloat) P[pindex].CBE_basis_moments[k][kf];
+                            fp[CBE_INTEGRATOR_NMOMENTS*k + kf] = (MyOutputFloat) Prow[pindex].CBE_basis_moments[k][kf];
                         }
                     }
                     fp += (CBE_INTEGRATOR_NMOMENTS*CBE_INTEGRATOR_NBASIS);
@@ -1753,12 +1833,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CBE_GAS_MOMENTS:
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     for(k = 0; k < CBE_INTEGRATOR_NBASIS; k++)
                         for(int kf = 0; kf < CBE_INTEGRATOR_NMOMENTS; kf++)
-                            *dp++ = (double) CellP[pindex].CBE_basis_moments[k][kf];
+                            *dp++ = (double) Crow[pindex].CBE_basis_moments[k][kf];
                     n++;
                 }
 #endif
@@ -1766,20 +1846,20 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_CBE_RAD_MOMENTS:
 #if defined(CBE_INTEGRATOR_RADIATION)
-            for(n=0;n<pc;pindex++) if(P[pindex].Type==type) {
+            for(n=0;n<pc && pindex<row_end;pindex++) if(Prow[pindex].Type==type) {
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
                 if(CBE_INTEGRATOR_RAD_DOES_TYPE(type)) {
-                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)P[pindex].CBE_Rad_moments[kf][kb][km];
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)Prow[pindex].CBE_Rad_moments[kf][kb][km];
 #ifdef RT_INFRARED
-                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)P[pindex].CBE_Rad_IR_S[kb];
+                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)Prow[pindex].CBE_Rad_IR_S[kb];
 #endif
                 } else
 #endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH)
                 if(type==0) {
-                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)CellP[pindex].CBE_Rad_moments[kf][kb][km];
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)Crow[pindex].CBE_Rad_moments[kf][kb][km];
 #ifdef RT_INFRARED
-                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)CellP[pindex].CBE_Rad_IR_S[kb];
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)Crow[pindex].CBE_Rad_IR_S[kb];
 #endif
                 }
 #else
@@ -1792,14 +1872,14 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_EOS_STRESS_TENSOR:
 #if defined(EOS_ELASTIC)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     for(k = 0; k < 3; k++)
                     {
                         int kf;
                         for(kf = 0; kf < 3; kf++)
-                            fp[3*k + kf] = (MyOutputFloat) CellP[pindex].Elastic_Stress_Tensor[kf][k];
+                            fp[3*k + kf] = (MyOutputFloat) Crow[pindex].Elastic_Stress_Tensor[kf][k];
                     }
                     fp += 9;
                     n++;
@@ -1809,10 +1889,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
             case IO_EOSCOMP:
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip_int++ = (int) CellP[pindex].CompositionType;
+                    *ip_int++ = (int) Crow[pindex].CompositionType;
                     n++;
                 }
 #endif
@@ -1820,10 +1900,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DAMAGE_POROSITY_DAMAGE:
 #ifdef EOS_DAMAGE_POROSITY
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Damage;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Damage;
                     n++;
                 }
 #endif
@@ -1831,10 +1911,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DAMAGE_POROSITY_DISTENTION:
 #ifdef EOS_DAMAGE_POROSITY
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Distention;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Distention;
                     n++;
                 }
 #endif
@@ -1842,10 +1922,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DAMAGE_POROSITY_ACTVCRACKS:
 #ifdef EOS_DAMAGE_POROSITY
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].ActiveCracks;
+                    *fp++ = (MyOutputFloat) Crow[pindex].ActiveCracks;
                     n++;
                 }
 #endif
@@ -1853,10 +1933,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
 #if defined(EOS_DAMAGE_POROSITY) && ((EOS_DAMAGE_POROSITY) & 1)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp_pos++ = (MyOutputPosFloat) CellP[pindex].TensileFlawsPerMass; /* double, as the positions */
+                    *fp_pos++ = (MyOutputPosFloat) Crow[pindex].TensileFlawsPerMass; /* double, as the positions */
                     n++;
                 }
 #endif
@@ -1864,10 +1944,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_EOS_RECENT_YIELD_MEMORY:
 #ifdef EOS_ELASTIC
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].RecentYieldMemory;
+                    *fp++ = (MyOutputFloat) Crow[pindex].RecentYieldMemory;
                     n++;
                 }
 #endif
@@ -1875,10 +1955,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_EOS_STRENGTH_FRACTION:
 #ifdef EOS_ELASTIC_MELT
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].StrengthFraction;
+                    *fp++ = (MyOutputFloat) Crow[pindex].StrengthFraction;
                     n++;
                 }
 #endif
@@ -1886,10 +1966,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
             case IO_EOSPHASE:
 #ifdef EOS_ANEOS
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *ip_int++ = (int) CellP[pindex].PhaseID;
+                    *ip_int++ = (int) Crow[pindex].PhaseID;
                     n++;
                 }
 #endif
@@ -1897,12 +1977,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_PARTVEL:
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) CellP[pindex].ParticleVel[k];}
+                    for(k = 0; k < 3; k++) {fp[k] = (MyOutputFloat) Crow[pindex].ParticleVel[k];}
 #ifdef BOX_SHEARING
-                    fp[BOX_SHEARING_PHI_COORDINATE] += (MyOutputFloat) snapshot_shear_velocity_offset(P[pindex].Pos);
+                    fp[BOX_SHEARING_PHI_COORDINATE] += (MyOutputFloat) snapshot_shear_velocity_offset(Prow[pindex].Pos);
 #endif
                     fp += 3;
                     n++;
@@ -1912,10 +1992,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_RADGAMMA:
 #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<N_RT_FREQ_BINS;k++) {fp[k] = (MyOutputFloat) CellP[pindex].Rad_E_gamma[k];}
+                    for(k=0;k<N_RT_FREQ_BINS;k++) {fp[k] = (MyOutputFloat) Crow[pindex].Rad_E_gamma[k];}
                     fp += N_RT_FREQ_BINS;
                     n++;
                 }
@@ -1924,10 +2004,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_RAD_OPACITY:
 #if defined(OUTPUT_RT_RAD_OPACITY) && defined(RADTRANSFER)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<N_RT_FREQ_BINS;k++) {fp[k] = (MyOutputFloat) CellP[pindex].Rad_Kappa[k];}
+                    for(k=0;k<N_RT_FREQ_BINS;k++) {fp[k] = (MyOutputFloat) Crow[pindex].Rad_Kappa[k];}
                     fp += N_RT_FREQ_BINS;
                     n++;
                 }
@@ -1936,10 +2016,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_RAD_TEMP:
 #if defined(RADTRANSFER) && defined(RT_INFRARED)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Radiation_Temperature;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Radiation_Temperature;
                     n++;
                 }
 #endif
@@ -1947,10 +2027,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_DUST_TEMP:
 #if (defined(RADTRANSFER) && defined(RT_INFRARED)) || (defined(OUTPUT_DUST_TEMPERATURE) && GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) CellP[pindex].Dust_Temperature;
+                    *fp++ = (MyOutputFloat) Crow[pindex].Dust_Temperature;
                     n++;
                 }
 #endif
@@ -1958,10 +2038,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             
         case IO_RAD_FLUX:
 #if defined(OUTPUT_RT_RAD_FLUX) && (defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION))
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<3;k++) {int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {fp[N_RT_FREQ_BINS*k + kf] = (MyOutputFloat) (CellP[pindex].Rad_Flux_Pred[kf][k] * (CellP[pindex].Density*All.cf_a3inv/P[pindex].Mass));}}
+                    for(k=0;k<3;k++) {int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {fp[N_RT_FREQ_BINS*k + kf] = (MyOutputFloat) (Crow[pindex].Rad_Flux_Pred[kf][k] * (Crow[pindex].Density*All.cf_a3inv/Prow[pindex].Mass));}}
                     fp += 3*N_RT_FREQ_BINS;
                     n++;
                 }
@@ -1970,10 +2050,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_RAD_ACCEL:
 #ifdef RT_RAD_PRESSURE_OUTPUT
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) CellP[pindex].Rad_Accel[k];}
+                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) Crow[pindex].Rad_Accel[k];}
                     fp += 3;
                     n++;
                 }
@@ -1982,10 +2062,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<6;k++) {int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {fp[N_RT_FREQ_BINS*k + kf] = (MyOutputFloat) CellP[pindex].ET[kf].data[k];}}
+                    for(k=0;k<6;k++) {int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {fp[N_RT_FREQ_BINS*k + kf] = (MyOutputFloat) Crow[pindex].ET[kf].data[k];}}
                     fp += 6*N_RT_FREQ_BINS;
                     n++;
                 }
@@ -1994,8 +2074,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_SOFT:		/* Adaptive Gravitational Softening: softening */
 #if defined(OUTPUT_SOFTENING)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
                     *fp++ = (MyOutputFloat) (ForceSoftening_KernelRadius(pindex));
                     n++;
@@ -2005,10 +2085,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_AGS_HKERN:        /* neighbor search radius for various particle types */
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].AGS_KernelRadius;
+                    *fp++ = (MyOutputFloat) Prow[pindex].AGS_KernelRadius;
                     n++;
                 }
 #endif
@@ -2016,16 +2096,16 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_AGS_RHO:        /* Adaptive Gravitational Softening: density */
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
 #if defined(DM_FUZZY)
-                    *fp++ = (MyOutputFloat) P[pindex].AGS_Density;
+                    *fp++ = (MyOutputFloat) Prow[pindex].AGS_Density;
 #else
                     /* code density = Mass / AGS effective volume (same estimator the
                      * CBE collision operator uses; get_particle_volume_ags) */
                     double V_ags_out = get_particle_volume_ags(pindex);
-                    *fp++ = (MyOutputFloat) ((V_ags_out > 0) ? (P[pindex].Mass / V_ags_out) : 0);
+                    *fp++ = (MyOutputFloat) ((V_ags_out > 0) ? (Prow[pindex].Mass / V_ags_out) : 0);
 #endif
                     n++;
                 }
@@ -2034,12 +2114,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_AGS_QPT:        /* quantum potential (Q) */
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) && defined(DM_FUZZY)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    double d2rho = P[pindex].AGS_Gradients2_Density[0][0] + P[pindex].AGS_Gradients2_Density[1][1] + P[pindex].AGS_Gradients2_Density[2][2]; // laplacian
-                    double drho2 = P[pindex].AGS_Gradients_Density[0]*P[pindex].AGS_Gradients_Density[0] + P[pindex].AGS_Gradients_Density[1]*P[pindex].AGS_Gradients_Density[1] + P[pindex].AGS_Gradients_Density[2]*P[pindex].AGS_Gradients_Density[2];
-                    double AGS_QuantumPotential = (0.25*All.ScalarField_hbar_over_mass*All.ScalarField_hbar_over_mass / P[pindex].AGS_Density) * (d2rho - 0.5*drho2/P[pindex].AGS_Density);
+                    double d2rho = Prow[pindex].AGS_Gradients2_Density[0][0] + Prow[pindex].AGS_Gradients2_Density[1][1] + Prow[pindex].AGS_Gradients2_Density[2][2]; // laplacian
+                    double drho2 = Prow[pindex].AGS_Gradients_Density[0]*Prow[pindex].AGS_Gradients_Density[0] + Prow[pindex].AGS_Gradients_Density[1]*Prow[pindex].AGS_Gradients_Density[1] + Prow[pindex].AGS_Gradients_Density[2]*Prow[pindex].AGS_Gradients_Density[2];
+                    double AGS_QuantumPotential = (0.25*All.ScalarField_hbar_over_mass*All.ScalarField_hbar_over_mass / Prow[pindex].AGS_Density) * (d2rho - 0.5*drho2/Prow[pindex].AGS_Density);
                     *fp++ = (MyOutputFloat) AGS_QuantumPotential;
                     n++;
                 }
@@ -2049,10 +2129,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
         case IO_AGS_PSI_RE:        /* real part of wavefunction */
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) && defined(DM_FUZZY)
 #if (DM_FUZZY > 0)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) (P[pindex].AGS_Psi_Re * P[pindex].AGS_Density / P[pindex].Mass);
+                    *fp++ = (MyOutputFloat) (Prow[pindex].AGS_Psi_Re * Prow[pindex].AGS_Density / Prow[pindex].Mass);
                     n++;
                 }
 #endif
@@ -2062,10 +2142,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
         case IO_AGS_PSI_IM:        /* imaginary part of wavefunction */
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) && defined(DM_FUZZY)
 #if (DM_FUZZY > 0)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) (P[pindex].AGS_Psi_Im * P[pindex].AGS_Density / P[pindex].Mass);
+                    *fp++ = (MyOutputFloat) (Prow[pindex].AGS_Psi_Im * Prow[pindex].AGS_Density / Prow[pindex].Mass);
                     n++;
                 }
 #endif
@@ -2074,10 +2154,10 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_AGS_ZETA:		/* Adaptive Gravitational Softening: zeta */
 #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) && defined(AGS_OUTPUTZETA)
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
+            for(n = 0; n < pc && pindex < row_end; pindex++)
+                if(Prow[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].AGS_zeta;
+                    *fp++ = (MyOutputFloat) Prow[pindex].AGS_zeta;
                     n++;
                 }
 #endif
@@ -2085,9 +2165,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grHI:
 #if (COOL_GRACKLE_CHEMISTRY >= 1)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHI;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHI;
                     n++;
                 }
             }
@@ -2096,9 +2176,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grHII:
 #if (COOL_GRACKLE_CHEMISTRY >= 1)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHII;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHII;
                     n++;
                 }
             }
@@ -2107,9 +2187,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grHM:
 #if (COOL_GRACKLE_CHEMISTRY >= 1)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHM;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHM;
                     n++;
                 }
             }
@@ -2118,9 +2198,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grHeI:
 #if (COOL_GRACKLE_CHEMISTRY >= 1)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHeI;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHeI;
                     n++;
                 }
             }
@@ -2129,9 +2209,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grHeII:
 #if (COOL_GRACKLE_CHEMISTRY >= 1)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHeII;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHeII;
                     n++;
                 }
             }
@@ -2140,9 +2220,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grHeIII:
 #if (COOL_GRACKLE_CHEMISTRY >= 1)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHeIII;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHeIII;
                     n++;
                 }
             }
@@ -2151,9 +2231,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grH2I:
 #if (COOL_GRACKLE_CHEMISTRY >= 2)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grH2I;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grH2I;
                     n++;
                 }
             }
@@ -2162,9 +2242,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grH2II:
 #if (COOL_GRACKLE_CHEMISTRY >= 2)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grH2II;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grH2II;
                     n++;
                 }
             }
@@ -2173,9 +2253,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grDI:
 #if (COOL_GRACKLE_CHEMISTRY >= 3)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grDI;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grDI;
                     n++;
                 }
             }
@@ -2184,9 +2264,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grDII:
 #if (COOL_GRACKLE_CHEMISTRY >= 3)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grDII;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grDII;
                     n++;
                 }
             }
@@ -2195,9 +2275,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
         case IO_grHDI:
 #if (COOL_GRACKLE_CHEMISTRY >= 3)
-            for(n = 0; n < pc; pindex++){
-                if(P[pindex].Type == type){
-                    *fp++ = (MyOutputFloat) CellP[pindex].grHDI;
+            for(n = 0; n < pc && pindex < row_end; pindex++){
+                if(Prow[pindex].Type == type){
+                    *fp++ = (MyOutputFloat) Crow[pindex].grHDI;
                     n++;
                 }
             }
@@ -2206,9 +2286,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
     case IO_TURB_DIFF_COEFF:
 #ifdef TURB_DIFF_DYNAMIC
-        for (n = 0; n < pc; pindex++) {
-            if (P[pindex].Type == type) {
-                *fp++ = (MyOutputFloat) CellP[pindex].TD_DiffCoeff;
+        for (n = 0; n < pc && pindex < row_end; pindex++) {
+            if (Prow[pindex].Type == type) {
+                *fp++ = (MyOutputFloat) Crow[pindex].TD_DiffCoeff;
                 n++;
             }
         }
@@ -2218,9 +2298,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
     case IO_DYNERROR:
 #ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
-        for (n = 0; n < pc; pindex++) {
-            if (P[pindex].Type == type) {
-                *fp++ = (MyOutputFloat) CellP[pindex].TD_DynDiffCoeff_error;
+        for (n = 0; n < pc && pindex < row_end; pindex++) {
+            if (Prow[pindex].Type == type) {
+                *fp++ = (MyOutputFloat) Crow[pindex].TD_DynDiffCoeff_error;
                 n++;
             }
         }
@@ -2229,9 +2309,9 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 
     case IO_DYNERRORDEFAULT:
 #ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
-        for (n = 0; n < pc; pindex++) {
-            if (P[pindex].Type == type) {
-                *fp++ = (MyOutputFloat) CellP[pindex].TD_DynDiffCoeff_error_default;
+        for (n = 0; n < pc && pindex < row_end; pindex++) {
+            if (Prow[pindex].Type == type) {
+                *fp++ = (MyOutputFloat) Crow[pindex].TD_DynDiffCoeff_error_default;
                 n++;
             }
         }
@@ -2244,6 +2324,97 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
     }
 
     *startindex = pindex;
+    return n;
+}
+
+
+/* One fill_write_buffer call, streamed through bounded host windows (particle_arena::cold_read, HostUse::Cold):
+   the particle rows it examines cross from device memory 8 MiB at a time, and the cells of gas rows stream
+   alongside from inside each particle chunk, so a snapshot never pulls a rank's records out of device memory.
+   Rows are examined in the same order and read with the same bytes as in place, so the output is identical;
+   rows no stream reaches (no room for staging, a failed transfer) are read in place, up to the last row of
+   the type. A rejected stream (an invalid range or a live writer) is never replaced by an in-place read: the
+   records are not safe to read, so the call stops packing and requests a controlled stop. */
+struct SnapshotFill
+{
+    enum iofields blocknr;
+    int type, pc, written, pindex, cell_rows;
+    bool complete, stalled, rejected;
+    struct SnapshotWriteCursor cursor;
+    SnapshotRows<struct particle_data> prow;
+    SnapshotRows<struct gas_cell_data> crow;
+};
+
+/* Examine rows up to row_end. False once the call has all its elements, or when the block examined no row:
+   it has no row loop in this build, and writes nothing, as in place. */
+static bool snapshot_fill_until(struct SnapshotFill &f, int row_end)
+{
+    const int before = f.pindex;
+    f.written += fill_write_rows(f.blocknr, &f.pindex, f.pc - f.written, f.type, row_end, f.cursor, f.prow, f.crow);
+    f.complete = f.written >= f.pc;
+    f.stalled = !f.complete && f.pindex == before && before < row_end;
+    return !(f.complete || f.stalled);
+}
+
+static bool snapshot_cell_rows(void *context, const std::byte *rows, int first_row, int nrows)
+{
+    struct SnapshotFill &f = *static_cast<struct SnapshotFill *>(context);
+    f.crow.open(snapshot_cell_window, rows, first_row, nrows);
+    const bool more = snapshot_fill_until(f, first_row + nrows);
+    f.crow.window = nullptr;
+    return more;
+}
+
+static bool snapshot_particle_rows(void *context, const std::byte *rows, int first_row, int nrows)
+{
+    struct SnapshotFill &f = *static_cast<struct SnapshotFill *>(context);
+    f.prow.open(snapshot_particle_window, rows, first_row, nrows);
+    const int row_end = first_row + nrows, gas_end = (row_end < f.cell_rows) ? row_end : f.cell_rows;
+    bool more = true;
+    if(f.pindex < gas_end)
+    {
+        f.rejected = particle_arena::cold_read(particle_arena::Record::Cell, f.pindex, gas_end - f.pindex, "snapshot_write_CellP",
+                                               snapshot_cell_rows, &f) == particle_arena::ColdResult::Rejected;
+        more = !(f.complete || f.stalled || f.rejected);
+    }
+    if(more) {more = snapshot_fill_until(f, row_end);}   /* the rest of the chunk: rows past the gas, or cells the stream did not reach */
+    f.prow.window = nullptr;
+    return more;
+}
+
+void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
+{
+    struct SnapshotFill f = {};
+    f.blocknr = blocknr;
+    f.type = type;
+    f.pc = pc;
+    f.pindex = *startindex;
+    f.cell_rows = (type == 0 && CellP) ? N_gas : 0;   /* only gas rows have cells */
+    f.cursor = {(MyOutputFloat *) CommBuffer, (double *) CommBuffer, (MyOutputPosFloat *) CommBuffer,
+                (MyIDType *) CommBuffer, (int *) CommBuffer, (float *) CommBuffer};
+    f.prow = {P, nullptr, 0, 0};
+    f.crow = {CellP, nullptr, 0, 0};
+    /* rows of this type lie below row_limit: gas is held in the first N_gas rows */
+    const int row_limit = (type == 0 && N_gas < NumPart) ? N_gas : NumPart;
+    if(pc > 0 && f.pindex < row_limit)
+    {
+        if(particle_arena::cold_read(particle_arena::Record::Particle, f.pindex, row_limit - f.pindex, "snapshot_write_P", snapshot_particle_rows, &f)
+           == particle_arena::ColdResult::Rejected) {f.rejected = true;}
+    }
+    if(pc > 0 && !(f.complete || f.stalled || f.rejected)) {snapshot_fill_until(f, row_limit);}
+    *startindex = f.pindex;
+    if(pc > 0 && !f.complete && !f.stalled)
+    {
+        /* a rejected stream, or fewer rows of this type than the header counted: the peers still expect pc
+           elements, so the rest of the buffer is zeroed rather than left stale, and the run stops at the
+           write-turn poll that follows this file */
+        const size_t element = (size_t) get_bytes_per_blockelement(blocknr, 0);
+        memset((char *) CommBuffer + (size_t) f.written * element, 0, (size_t) (pc - f.written) * element);
+        char reason[200];
+        snprintf(reason, sizeof(reason), "fill_write_buffer: packed %d of %d rows of type %d (%s)", f.written, pc, type,
+                 f.rejected ? "cold_read rejected: records not safe to read" : "rows exhausted");
+        gizmo_request_controlled_stop(7881, reason, __FILE__, __LINE__, __FUNCTION__);
+    }
 }
 
 

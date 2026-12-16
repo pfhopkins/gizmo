@@ -850,6 +850,7 @@ static bool restart_records(particle_arena::Record record, int count, int modus)
     const char *site = modus ? (particles ? "restart_read_P" : "restart_read_CellP") : (particles ? "restart_write_P" : "restart_write_CellP");
     const particle_arena::ColdResult result = modus ? particle_arena::cold_restore(record, 0, count, site, restart_read_rows, &stream)
                                                     : particle_arena::cold_read(record, 0, count, site, restart_write_rows, &stream);
+    particle_arena::cold_staging_release();   /* one stream per record array: nothing to keep the staging for */
     switch(result)
       {
       case particle_arena::ColdResult::Streamed:

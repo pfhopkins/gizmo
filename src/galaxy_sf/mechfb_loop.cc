@@ -22,6 +22,15 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_functions.h"       /* get_particle_feedback_timestep_in_physical, for the event draws */
+#include "../core/timestep_control.h"         /* step_borrow_active_device */
+#if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)
+#define GRAVTREE_SOURCE_DEVICE_TU             /* device-callable stellar-evolution cores ... */
+#define MECHFB_EVENTRATES_TU                  /* ... and the event-draw cores (mechfb_eventrates_device) */
+#include "stellar_evolution_functions.h"
+#undef MECHFB_EVENTRATES_TU
+#undef GRAVTREE_SOURCE_DEVICE_TU
+#endif
 #include "../declarations/gpu_error_check.h"
 #include "../mesh/kernel.h"                    /* kernel_main / kernel_hinv referenced inline by mechanical_fb_functions.h */
 #include "../mesh/neighbor_loop_runner.h"
@@ -963,6 +972,150 @@ void mechfb_run_iterative(int *active_list, int num_active,
 
     /* Guardrail: fence only if device kernels ran; host-only Mode B needs no GPU fence. */
     if (aux.used_device_path) { Kokkos::fence(); }
+}
+
+/* ============================================================================
+ * mechfb_eventrates_device — determine_where_SNe_occur on the device.
+ * One scan over the step's active list clears every active particle's event counts and compacts the stellar
+ * candidates; one reduction draws their events (mechfb_draw_events_core, the same body as the host loop) and sums
+ * the six log-file values. Work and memory are O(N_active): the active ids come from the native device publication
+ * when there is one (only the ids cross otherwise), and no particle record is read or written on the host.
+ * ========================================================================== */
+#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
+namespace mechfb_eventrate_detail {
+struct EventSums {
+    double diag[6];
+    long bad_age_bins;
+    KOKKOS_INLINE_FUNCTION EventSums() : diag{0, 0, 0, 0, 0, 0}, bad_age_bins(0) {}
+    KOKKOS_INLINE_FUNCTION EventSums &operator+=(const EventSums &o) {
+        for (int q = 0; q < 6; ++q) {diag[q] += o.diag[q];}
+        bad_age_bins += o.bad_age_bins;
+        return *this;
+    }
+};
+
+/* Active ids (filled only without a native publication), compacted candidates, and their count. Grown with
+ * headroom and kept up to a cap, so steady stepping allocates nothing; a larger step's buffers are released. */
+struct Scratch {
+    int *ids = nullptr, *candidates = nullptr, *count = nullptr;
+    int capacity = 0;
+    void release() {
+        gizmo_gpu_free_device(count);
+        gizmo_gpu_free_device(candidates);
+        gizmo_gpu_free_device(ids);
+        *this = Scratch{};
+    }
+    bool ensure(int n) {
+        if (n <= capacity) {return true;}
+        release();
+        const int grow = n + (n >> 3);
+        ids        = (int *) gizmo_gpu_alloc_device((size_t) grow * sizeof(int), "mechfb_event_ids");
+        candidates = ids ? (int *) gizmo_gpu_alloc_device((size_t) grow * sizeof(int), "mechfb_event_candidates") : nullptr;
+        count      = candidates ? (int *) gizmo_gpu_alloc_device(sizeof(int), "mechfb_event_count") : nullptr;
+        if (!count) {release(); return false;}
+        capacity = grow;
+        return true;
+    }
+};
+static Scratch s_scratch;
+static constexpr int SCRATCH_RETAIN_CAP = 2 * 1024 * 1024;
+/* Releases scratch grown past the retention cap however the call leaves, an exception included. */
+struct ScratchTrim {
+    ~ScratchTrim() {if (s_scratch.capacity > SCRATCH_RETAIN_CAP) {s_scratch.release();}}
+};
+}  /* namespace mechfb_eventrate_detail */
+
+namespace Kokkos {
+template <> struct reduction_identity<mechfb_eventrate_detail::EventSums> {
+    KOKKOS_FORCEINLINE_FUNCTION static mechfb_eventrate_detail::EventSums sum() {return mechfb_eventrate_detail::EventSums();}
+};
+}
+#endif
+
+int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
+{
+#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
+    using namespace mechfb_eventrate_detail;
+    if (gizmo_gpu_is_host_backend() || !gizmo_particle_storage_device_reads_in_place() || !P) {return 0;}
+    StepActiveDeviceView step_active;
+    const bool native = step_borrow_active_device(step_active);
+    const int n_act = native ? step_active.count : (int) ActiveParticleList.size();
+    if (n_act <= 0) {return 1;}  /* no active particle: nothing to clear or draw, the sums stay zero */
+    ScratchTrim trim;
+    (void) trim;
+    if (!s_scratch.ensure(n_act)) {return 0;}
+    try { GIZMO_GPU_ENSURE_ALL_FRESH(); } catch (...) {return 0;}
+
+    using namespace particle_arena;
+    FieldMask reads = fields(FG_GEOM) | fields(FG_TIMEBIN);  /* type, mass, identity+position (draw key); timestep */
+#if defined(METALS) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+    reads |= fields(FG_THERM_COOL);  /* Metallicity: the stellar-evolution metallicity of the wind rates */
+#endif
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+    reads |= fields(FG_SINK);        /* dt_since_last_gas_search, the event interval of a sink */
+#endif
+    /* FG_STELLAR: StellarAge, IMF_NumMassiveStars and the SNe/MassReturn/RProcess/AgeDeposition event counts */
+    DevicePhase phase = device_begin(reads, fields(FG_STELLAR), "mechfb_event_draws");
+    struct particle_data *kp = phase.p;
+    const int *d_in = native ? step_active.ids : s_scratch.ids;
+    int *d_cand = s_scratch.candidates;
+    int *d_count = s_scratch.count;
+    const Kokkos::DefaultExecutionSpace exec;
+    EventSums sums;
+    bool ok = false, mutated = false;
+    try {
+        if (!native) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(s_scratch.ids, (size_t) n_act),
+                              Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ActiveParticleList.data(), (size_t) n_act));
+        }
+        mutated = true;
+        Kokkos::parallel_scan("mechfb_event_candidates", Kokkos::RangePolicy<>(exec, 0, n_act),
+                              KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
+            const int i = d_in[k];
+            const int candidate = mechfb_event_candidate_core(i, kp);
+            if (final_pass) {
+                mechfb_clear_events_core(i, kp);
+                if (candidate) {d_cand[before] = i;}
+                if (k == n_act - 1) {d_count[0] = before + candidate;}
+            }
+            before += candidate;
+        });
+        Kokkos::parallel_reduce("mechfb_event_draws", Kokkos::RangePolicy<>(exec, 0, n_act),
+                                KOKKOS_LAMBDA(const int k, EventSums &acc) {
+            if (k >= d_count[0]) {return;}
+            double d[6] = {0, 0, 0, 0, 0, 0};
+            acc.bad_age_bins += mechfb_draw_events_core(d_cand[k], kp, d);
+            for (int q = 0; q < 6; ++q) {acc.diag[q] += d[q];}
+        }, Kokkos::Sum<EventSums>(sums));
+        exec.fence("mechfb_event_draws");
+        ok = !gizmo_gpu_check_last_error("mechfb_event_draws", n_act, 0);
+    } catch (const std::exception &) {
+        try { exec.fence("mechfb_event_draws_failed"); } catch (const std::exception &) {}
+        ok = false;
+    }
+    device_end(phase);
+    if (!ok) {
+        if (!mutated) {return 0;}
+        /* event counts may be partly cleared or drawn: replaying them on the host would draw twice */
+        gizmo_request_controlled_stop(7732, "mechfb_eventrates_device: device event draws failed after clearing event counts",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    for (int q = 0; q < 6; ++q) {diag[q] = sums.diag[q];}
+    *bad_age_bins = sums.bad_age_bins;
+    return 1;
+#else
+    (void) diag; (void) bad_age_bins;
+    return 0;
+#endif
+}
+
+void mechfb_eventrates_release(void)
+{
+#if defined(MECHFB_EVENTRATES_DEVICE_SUPPORTED)
+    mechfb_eventrate_detail::s_scratch.release();
+#endif
 }
 
 #endif /* GALSF_FB_MECHANICAL */
