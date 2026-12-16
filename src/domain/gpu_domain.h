@@ -7,6 +7,11 @@
 
 constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
 
+/* Generate resident keys, with explicit publication for a host consumer. */
+int gpu_domain_build_keys(int n);
+int gpu_domain_copy_keys(peanokey *key_out, int n);
+int gpu_domain_dest_from_leaves(const int *owners, int nleaves, int n);
+
 struct GizmoDomainMpiWindows;
 /* Agree on the slab size on the first eligible exchange, then reuse the fixed pool. */
 int gpu_domain_migration_window_bytes(void);
@@ -20,7 +25,7 @@ struct DomainMigrationSlice {
 };
 
 /* Reserve persistent device scratch for one direct exchange (keys + per-round slice table)
- * and upload the send keys (in export order) once. Receive keys land in device scratch:
+ * and prepare the send keys once. A null send_keys gathers resident keys in export order. Receive keys land in device scratch:
  * gas rows [gas_base, gas_base + nrecv_gas), others [other_base, other_base + nrecv - nrecv_gas). */
 int  gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, int nrecv_gas,
                                int gas_base, int other_base, int max_slices, int window_bytes);

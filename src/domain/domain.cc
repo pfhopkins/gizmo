@@ -288,8 +288,22 @@ static inline int domain_stellar_work_bin(int i)
 #endif
 static long long totpartcount;
 static int UseAllParticles;
-static peanokey *PersistentKey = NULL; /*!< persistent Peano-Hilbert keys surviving between domain decompositions, used by lightweight repartition */
+static peanokey *PersistentKey = NULL; /*!< host key storage reused by lightweight repartition */
 static int PersistentKeySize = 0;     /*!< allocated size of PersistentKey array */
+static bool domain_keys_device_only = false;
+static bool domain_keys_host_read = false;
+
+static void domain_materialize_keys()
+{
+    if(!domain_keys_device_only) {return;}
+    domain_keys_device_only = false;
+    if(gpu_domain_copy_keys(Key, NumPart)) {return;}
+    domain_keys_host_read = true;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
+    for(int i = 0; i < NumPart; ++i) {Key[i] = domain_peano_key(i);}
+}
 static int LightRepartitionCount = 0; /*!< number of consecutive lightweight repartitions since last full decomposition */
 #ifndef MAX_LIGHT_REPARTITIONS
 #define MAX_LIGHT_REPARTITIONS 20     /*!< force a full domain decomposition after this many consecutive lightweight ones, to adapt top tree to changed particle distribution */
@@ -784,6 +798,10 @@ static int domain_dest_to_device(int reuse)
     domain_dest_forget();
     if(!gpu_domain_takes(NumPart)) {return 0;}
     if(!g_domain_particle_leaf_valid || !g_domain_particle_leaf || g_domain_particle_leaf_n != NumPart) {return 0;}
+    if(gpu_domain_dest_from_leaves(DomainTask, NTopleaves, NumPart)) {
+        g_domain_dest_on_device = 1;
+        return 1;
+    }
     std::vector<int> dest;
     try {dest.resize((size_t) NumPart);} catch(const std::bad_alloc &) {return 0;}
 #ifdef _OPENMP
@@ -1261,6 +1279,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     b0_geometry_reset();
     (void) gpu_gravity_tree_ensure_host_aos("oth_b0_census_domain");
 #endif
+    const bool time_startup = (ThisTask == 0 && All.Ti_Current == All.TimeBegin);
+    const double startup_begin = time_startup ? my_second() : 0;
+    const DomainPhaseDiag startup_phases = time_startup ? g_domain_phase_diag : DomainPhaseDiag{};
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
     particle_arena::layout_drain("domain_Decomposition");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
@@ -1328,6 +1349,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 
     /* The one point in a step where the particle capacity may be raised or lowered freely: the tree
      * is down, no ghosts are imported, and the active list has not been rebuilt. */
+    const double capacity_begin = time_startup ? my_second() : 0;
     if(resize_particle_storage_at_domain_boundary(domain_target_particle_capacity()) == 0) {
         ghost_reset_epoch_high_water();   /* the window this decision consumed ends here */
         /* Refused splits are answered only if the capacity now in force could actually take them,
@@ -1343,6 +1365,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
         if(unmet_now == 0 || (wanted < room && wanted < room_gas))
           {gizmo_reset_unmet_split_demand();}
     }
+
+    const double capacity_s = time_startup ? timediff(capacity_begin, my_second()) : 0;
 
 #ifdef RANDOMIZE_GRAVTREE_PERIODIC
     /* Draw the frame this decomposition will key against.  Here because the tree is down and no
@@ -1507,6 +1531,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     while(retsum);
 
     t1 = my_second();
+    const double startup_build_s = time_startup ? timediff(t0, t1) : 0;
 
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
     domain_records_drop();
@@ -1534,6 +1559,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     }
     gizmo_exit_bad_stop_if_requested("domain:particle_type_check");
 
+    const double startup_order_begin = time_startup ? my_second() : 0;
     int particles_ordered = 0, peano_on_host = 0;   /* peano_on_host: the reorder read/moved P[] on the host */
 #ifdef SUBFIND
     if(GrNr < 0)			/* we don't do it when SUBFIND is executed for a certain group */
@@ -1553,32 +1579,51 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
         else
           {DomainCallsSincePeanoOrder++;}
     }
+    const double startup_order_s = time_startup ? timediff(startup_order_begin, my_second()) : 0;
     cpu_charge(CPU_PEANO, measure_time());
     mg_free_kept_amg_hierarchy(1); /* every task is here: a reorder frees it before the tree is built */
 
   LightRepartitionCount = 0; /* reset counter: top tree is fresh */
 
-  /* save keys persistently for potential lightweight repartition */
+  /* Reserve host key storage for the lightweight fallback. The next call recomputes all keys. */
   if(PersistentKeySize < All.MaxPart) {
       if(PersistentKey) {free(PersistentKey);}
       PersistentKey = (peanokey *) malloc(All.MaxPart * sizeof(peanokey));
       PersistentKeySize = All.MaxPart;
   }
-  memcpy(PersistentKey, Key, NumPart * sizeof(peanokey));
 
   myfree(Key);
   memmove(TopNodes + NTopnodes, DomainTask, NTopnodes * sizeof(int));
   TopNodes = (struct topnode_data *) myrealloc(TopNodes, bytes = (NTopnodes * sizeof(struct topnode_data) + NTopnodes * sizeof(int)));
   PRINT_STATUS(" ..freed %g MByte in top-level domain structure", (MaxTopNodes - NTopnodes) * sizeof(struct topnode_data) / (1024.0 * 1024.0));
   DomainTask = (int *) (TopNodes + NTopnodes);
+  const double startup_tree_begin = time_startup ? my_second() : 0;
   force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
   gizmo_exit_bad_stop_if_requested("domain:treeallocate"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
+  const double startup_timebins_begin = time_startup ? my_second() : 0;
   reconstruct_timebins(peano_on_host); /* only a host reorder leaves P[]/CellP[] hot on host; a device one stays in HBM */
   gpu_particles_arena_invalidate(); /* P[] reordered across ranks; arena stale */
   wakeup_sidecar_invalidate();      /* P[] reindexed across ranks → rebuild WakeupDirty from P[] next scan */
+  const double startup_publish_begin = time_startup ? my_second() : 0;
   domain_particle_layout_changed("domain_Decomposition", particles_ordered);
   step_timebin_layout_published();
+  const double startup_publish_end = time_startup ? my_second() : 0;
   report_memory_ledger_on_growth("post-domain");  /* memory peak (persistent + tree); collective; prints only on growth */
+  if(time_startup)
+    {
+      const auto &d = g_domain_phase_diag;
+      printf(" ..domain startup phases (rank 0, s): wall=%.4f entry=%.4f drift=%.4f capacity=%.4f stop_vote=%.4f "
+             "build=%.4f [cost=%.4f top=%.4f sum=%.4f split=%.4f exch=%.4f] "
+             "order=%.4f tree=%.4f timebins=%.4f publish_prefetch=%.4f ledger=%.4f direct_rounds=%llu\n",
+             timediff(startup_begin, my_second()), timediff(startup_begin, t_drift_start),
+             timediff(t_drift_start, t_drift_end) - timediff(t_dom_rest, t_drift_end),
+             capacity_s, t_barrier, startup_build_s, d.cost - startup_phases.cost,
+             d.toptree - startup_phases.toptree, d.sumcost - startup_phases.sumcost,
+             d.split - startup_phases.split, d.exch - startup_phases.exch, startup_order_s,
+             timediff(startup_tree_begin, startup_timebins_begin), timediff(startup_timebins_begin, startup_publish_begin),
+             timediff(startup_publish_begin, startup_publish_end), timediff(startup_publish_end, my_second()),
+             d.direct_rounds - startup_phases.direct_rounds);
+    }
   DomainExtentOutgrownLocal = 0;   /* the extent was just re-measured around every particle */
   if(UseAllTimeBins == 0) {domain_reset_work_history();}  /* group-finding decompositions do not consume it */
 }
@@ -1726,7 +1771,18 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
     /* recompute keys for particles that may have drifted across cell boundaries */
     Key = PersistentKey; /* reuse persistent key storage directly */
+    domain_keys_host_read = false;
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     if(!gpu_domain_peano_keys(Key, NumPart))
+#else
+#ifdef SUBFIND
+    const bool keys_ready = (GrNr < 0) ? (domain_keys_device_only = gpu_domain_build_keys(NumPart))
+                                        : gpu_domain_peano_keys(Key, NumPart);
+#else
+    const bool keys_ready = (domain_keys_device_only = gpu_domain_build_keys(NumPart));
+#endif
+    if(!keys_ready)
+#endif
     {
         light_host_touched_particles = 1;
 #ifdef _OPENMP
@@ -1948,6 +2004,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         g_local_leaf_counts_valid = 0;
         domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
         domain_light_free_work_arrays();
+        domain_keys_device_only = false;
         Key = NULL;
         /* merge/split already ran at the top of this call */
         domain_Decomposition(UseAllTimeBins, 0, 0, 1);
@@ -2005,6 +2062,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         gizmo_exit_bad_stop_if_requested("domain:exchange_capacity");
         DomainExchangePrefetchInfo pass_info = {0, 0, 0, 0, 0, 0};
         domain_exchange_with_prefetch(&pass_info);
+        light_host_touched_particles |= domain_keys_host_read;
         /* Prefetch host-written ranges per pass immediately so a subsequent zero-traffic pass
          * cannot overwrite the range bounds before post-exchange prefetch runs. */
         if(!light_host_touched_particles && pass_info.gpu_survived && !pass_info.device_written &&
@@ -2045,9 +2103,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
                  t_dl_keys, t_dl_costs, t_dl_sum, t_dl_split, t_dl_exch, dl_togo_local, NumPart);
     cpu_charge(CPU_DOMAIN, measure_time());
 
-    /* Key aliases PersistentKey (bound at entry) and is maintained in lockstep across
-     * domain_exchange(); PersistentKey is private to domain.cc and recomputed from
-     * domain_peano_key() at the start of every domain_Decomposition_light(). */
+    /* Host keys, when needed, alias PersistentKey. The next decomposition rebuilds them. */
+    domain_keys_device_only = false;
     Key = NULL; /* detach alias after exchange */
 
     double post_phase_t0 = my_second();
@@ -5585,7 +5642,7 @@ static int domain_shift_non_gas(int dst_start, int src_start, int n_move, bool d
   if(!copy_n) {return 1;}
   const size_t psz = sizeof(struct particle_data), ksz = sizeof(peanokey);
   const int p_on_device = gpu_domain_move_range(copy_dst, copy_src, copy_n, direct);   /* the records move where they live */
-  if(direct && !p_on_device) {return 0;}
+  if(direct && (!p_on_device || domain_keys_device_only)) {return p_on_device;}
 #ifdef _OPENMP
   if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, copy_n))
     {
@@ -6291,7 +6348,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     if(nsend)
       {
         order.resize(nsend);
-        keys.resize(nsend);
+        if(!domain_keys_device_only) {keys.resize(nsend);}
         std::vector<unsigned long long> slot_order(nsend);
         bool ready = gpu_domain_export_order(NumPart, NTask, toGo, toGoGas, nsend, nsend_gas, order.data(), slot_order.data());
         // Each local cell must share its initial slot with the corresponding gas particle.
@@ -6300,7 +6357,9 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
         have_order = ready;
         if(ready)
           {
-            for(int j = 0; j < nsend; ++j) {keys[j] = Key[(int) (order[j] & 0xffffffffULL)];}
+            if(!domain_keys_device_only) {
+                for(int j = 0; j < nsend; ++j) {keys[j] = Key[(int) (order[j] & 0xffffffffULL)];}
+            }
             domain_migration_compaction(slot_order.data(), nsend_gas, N_gas, new_gas, gas_moves);
             domain_migration_compaction(slot_order.data() + nsend_gas, nsend - nsend_gas, NumPart,
                                         N_gas + new_other, other_moves);
@@ -6314,7 +6373,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       /* An exception on one rank must not leave the others in a collective. */
       try {
         if(!gpu_domain_migration_windows(&windows) ||
-           !gpu_domain_exchange_begin(nsend, keys.data(), nrecv, nrecv_gas, new_gas, recv_other_start, 2 * (int) std::max(outgoing.size(), incoming.size()), window_bytes))
+           !gpu_domain_exchange_begin(nsend, keys.empty() ? nullptr : keys.data(), nrecv, nrecv_gas, new_gas, recv_other_start, 2 * (int) std::max(outgoing.size(), incoming.size()), window_bytes))
           {reason = DD_FB_WIN;}
       } catch(...) {reason = DD_FB_WIN;}
     }
@@ -6483,8 +6542,11 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     bool ready = !failed && move(park_part, 0) && move(park_cell, 1, true) && move(gas_moves, 1) && move(other_moves, 0);
     if(ready)
       {
-        for(int i = 0; i < gas_moves.size(); ++i) {Key[gas_moves.dst[i]] = Key[gas_moves.src[i]];}
-        for(int i = 0; i < other_moves.size(); ++i) {Key[other_moves.dst[i]] = Key[other_moves.src[i]];}
+        if(!domain_keys_device_only)
+          {
+            for(int i = 0; i < gas_moves.size(); ++i) {Key[gas_moves.dst[i]] = Key[gas_moves.src[i]];}
+            for(int i = 0; i < other_moves.size(); ++i) {Key[other_moves.dst[i]] = Key[other_moves.src[i]];}
+          }
         ready = domain_shift_non_gas(new_gas + nrecv_gas, N_gas, new_other, true);
       }
     if(ready && remapped) {ready = gpu_domain_update_export_order(wire_order.data(), nsend);}
@@ -6543,7 +6605,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       for(auto &p : incoming) {domain_migration_advance(p, credit(p, false), recv_left);}
       transport.run(outgoing, incoming, send_left, recv_left, cap, window_bytes, windows, remapped, failed, rounds, bytes, non_mpi_time);
     }
-  if(!failed && nrecv)
+  if(!failed && nrecv && !domain_keys_device_only)
     {
       const double keys_t0 = my_second();
       try {failed = !gpu_domain_exchange_recv_keys(Key + new_gas, nrecv_gas, Key + recv_other_start, nrecv - nrecv_gas);}
@@ -6617,6 +6679,7 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
 #else
   mg_free_kept_amg_hierarchy(1); /* every task is here: free it before the exchange buffers are allocated */
 #endif
+  domain_materialize_keys();
   const double fallback_alloc_t0 = my_second();
   long *count, *count_gas, *offset, *offset_gas;
   long *count_recv, *count_recv_gas, *offset_recv, *offset_recv_gas;
@@ -8346,8 +8409,27 @@ int domain_countToGo(size_t nlimit)
     }
     }
 
-    MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
-    MPI_Alltoall(toGoGas, 1, MPI_INT, toGetGas, 1, MPI_INT, MPI_COMM_WORLD);
+    /* The common rank counts fit in fixed host scratch. Pairing counts saves
+     * a collective while preserving their per-peer integer representation. */
+    constexpr int paired_rank_limit = 1024;
+    if(NTask <= paired_rank_limit)
+    {
+        int outgoing[paired_rank_limit][2], incoming[paired_rank_limit][2];
+        for(int peer = 0; peer < NTask; ++peer) {
+            outgoing[peer][0] = toGo[peer];
+            outgoing[peer][1] = toGoGas[peer];
+        }
+        MPI_Alltoall(outgoing, 2, MPI_INT, incoming, 2, MPI_INT, MPI_COMM_WORLD);
+        for(int peer = 0; peer < NTask; ++peer) {
+            toGet[peer] = incoming[peer][0];
+            toGetGas[peer] = incoming[peer][1];
+        }
+    }
+    else
+    {
+        MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
+        MPI_Alltoall(toGoGas, 1, MPI_INT, toGetGas, 1, MPI_INT, MPI_COMM_WORLD);
+    }
 
     if(package >= nlimit) {ret = 1;} else {ret = 0;}
     /* Also carry the direct exchange admission and total-fit vote. */
@@ -8363,6 +8445,7 @@ int domain_countToGo(size_t nlimit)
 
     if(retsum)
     {
+        domain_materialize_keys();   /* overflow repair and later passes use host keys */
         /* in this case, we are not guaranteed that the temporary state after the partial exchange will actually observe the particle limits on all
          processors... we need to test this explicitly and rework the exchange such that this is guaranteed. This is actually a rather non-trivial constraint. */
 
@@ -9340,10 +9423,11 @@ void domain_sumCost_ex(int skip_walk_toptree)
       if(topNodes == NULL)
 #endif
       {
-        walked_on_gpu = gpu_domain_walk_topleaves(Key, NumPart, NTopnodes, NTopleaves, pleaf_out, leaf_touched.data());
+        walked_on_gpu = gpu_domain_walk_topleaves(domain_keys_device_only ? nullptr : Key, NumPart, NTopnodes, NTopleaves, pleaf_out, leaf_touched.data());
       }
       if(!walked_on_gpu)
       {
+        domain_materialize_keys();
         #pragma omp parallel for schedule(static) num_threads(nth)
         for(int p = 0; p < NumPart; p++)
         {
@@ -9606,6 +9690,9 @@ void domain_sumCost_ex(int skip_walk_toptree)
 #endif
   if(!parallel_ran)
   {
+    const bool walked_on_gpu = domain_keys_device_only && pleaf_out &&
+        gpu_domain_walk_topleaves(nullptr, NumPart, NTopnodes, NTopleaves, pleaf_out, nullptr);
+    if(!walked_on_gpu) {domain_materialize_keys();}
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     if(oth_b0_light_index()) {b0->current_count = 0; b0->capture_complete = true;}
 #endif
@@ -9627,7 +9714,7 @@ void domain_sumCost_ex(int skip_walk_toptree)
 #ifdef SUBFIND
       if(dp_skip(n)) {if(pleaf_out) {pleaf_out[n] = -1;} continue;}
 #endif
-      int leaf = domain_toptree_leaf(Key[n], topNodes);
+      int leaf = walked_on_gpu ? pleaf_out[n] : domain_toptree_leaf(Key[n], topNodes);
       if(pleaf_out) {pleaf_out[n] = leaf;}
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
       oth_b0_light_host_member(n, leaf);

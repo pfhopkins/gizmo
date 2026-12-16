@@ -70,7 +70,7 @@ static DdBuf g_pack;    /* staged export records (non-direct sends) */
 static DdBuf g_xkeys;   /* direct exchange: send keys (export order), then received keys */
 static DdBuf g_xdesc;   /* direct exchange: per-round send/recv slice tables and word prefixes */
 static int   g_dest_n = -1;   /* particles g_dest describes; -1 when it describes none */
-static int   g_keys_n = -1;
+static int   g_keys_n = -1, g_walk_n = -1;
 /* g_bulk holds the sorted export order of g_order_m particles out of g_order_n (else -1). */
 static int   g_order_n = -1, g_order_m = -1;
 
@@ -89,10 +89,19 @@ static void dd_buf_free_unfenced(DdBuf &b)
     b.cap = 0;
 }
 
+static size_t dd_cache_rounded_bytes(size_t n)
+{
+    if(n == 0) {return 0;}
+    if(n > (256ULL << 20)) {return n;}
+    size_t p = 1;
+    while(p < n) {p <<= 1;}
+    return p;
+}
+
 static void *dd_buf_reserve(DdBuf &b, size_t bytes, const char *label)
 {
     if(bytes == 0) {bytes = 8;}
-    if(&b == &g_bulk) {g_order_n = g_order_m = -1;}
+    if(&b == &g_bulk) {g_order_n = g_order_m = g_walk_n = -1;}
     if(b.p && b.cap >= bytes) {return b.p;}
     dd_buf_free(b);
     if(!gizmo_device_has_room(bytes, 0.5)) {return nullptr;}
@@ -281,10 +290,10 @@ int gpu_domain_takes(long long n)
 }
 
 
-int gpu_domain_peano_keys(peanokey *key_out, int n)
+int gpu_domain_build_keys(int n)
 {
-    g_keys_n = -1;
-    if(!key_out || !gpu_domain_takes(n)) {return 0;}
+    g_keys_n = g_walk_n = -1;
+    if(!gpu_domain_takes(n)) {return 0;}
     peanokey *keys = (peanokey *) dd_buf_reserve(g_keys, (size_t) n * sizeof(peanokey), "gpu_domain_keys");
     if(!keys) {return 0;}
     const struct particle_data *pp = P;
@@ -295,9 +304,19 @@ int gpu_domain_peano_keys(peanokey *key_out, int n)
         Morton128 m;
         keys[i] = gpu_peano_and_morton_key(c[0], c[1], c[2], BITS_PER_DIMENSION, &m);
     }, n)) {return 0;}
-    if(!gizmo_gpu_copy_from_device_staged(key_out, keys, (size_t) n * sizeof(peanokey))) {return 0;}
     g_keys_n = n;
     return 1;
+}
+
+int gpu_domain_copy_keys(peanokey *key_out, int n)
+{
+    return key_out && n > 0 && g_keys_n == n &&
+           gizmo_gpu_copy_from_device_staged(key_out, g_keys.p, (size_t) n * sizeof(peanokey));
+}
+
+int gpu_domain_peano_keys(peanokey *key_out, int n)
+{
+    return gpu_domain_build_keys(n) && gpu_domain_copy_keys(key_out, n);
 }
 
 void gpu_domain_topnodes_invalidate(void)
@@ -305,17 +324,34 @@ void gpu_domain_topnodes_invalidate(void)
     dd_buf_free(g_topwalk);
     g_topwalk_valid = 0;
     g_topwalk_ntop  = 0;
+    g_walk_n = -1;
 }
 
 int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, int n_topleaves,
                               int *pleaf_out, unsigned char *leaf_touched_out)
 {
-    if(n <= 0 || n_topnodes <= 0 || n_topleaves <= 0 || !pleaf_out || !leaf_touched_out) {return 0;}
+    if(n <= 0 || n_topnodes <= 0 || n_topleaves <= 0 || !pleaf_out) {return 0;}
     if(!TopNodes || !gpu_domain_takes(n)) {return 0;}
-    /* Ensure compact TopNodes walk table is cached on device (0 H2D bytes on lightweight repartitions). */
+    const size_t table_bytes = (size_t) n_topnodes * sizeof(GpuTopNodeWalk);
+    const size_t pleaf_bytes = (size_t) n * sizeof(int);
+    const size_t touch_off = (pleaf_bytes + 15ULL) & ~15ULL;
+    const size_t n_words = ((size_t) n_topleaves + 31ULL) / 32ULL;
+    const size_t touch_bytes = leaf_touched_out ? n_words * sizeof(uint32_t) : 0;
+    const size_t total_bytes = touch_off + touch_bytes;
+    if(!keys_host)
+      {
+        /* The resident path also takes the walk for serial costing. Bound the
+         * total of the two scratch reservations, including cache rounding. */
+        const size_t table = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(table_bytes));
+        const size_t leaves = std::max((size_t) 64 << 10, dd_cache_rounded_bytes(total_bytes));
+        const size_t ranks = (size_t) std::max(1, GizmoRanksPerGpu);
+        const size_t growth = (g_topwalk.cap < table_bytes ? table : 0) + (g_bulk.cap < total_bytes ? leaves : 0);
+        if(table + leaves > (64ULL << 20) / ranks || (growth && !gizmo_gpu_let_hbm_fits(growth))) {return 0;}
+      }
+    /* Ensure compact TopNodes walk table is cached on device (0 H2D bytes on subsequent light calls). */
     if(!g_topwalk_valid || g_topwalk_ntop != n_topnodes || !g_topwalk.p) {
         struct GpuTopNodeWalk *d_tw = (struct GpuTopNodeWalk *) dd_buf_reserve(
-            g_topwalk, (size_t) n_topnodes * sizeof(struct GpuTopNodeWalk), "gpu_domain_topwalk");
+            g_topwalk, table_bytes, "gpu_domain_topwalk");
         if(!d_tw) {return 0;}
         std::vector<struct GpuTopNodeWalk> h_tw;
         try {
@@ -343,20 +379,16 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
         d_keys = dk;
         g_keys_n = n;
     }
-    const size_t pleaf_bytes   = (size_t) n * sizeof(int);
-    const size_t touch_off     = (pleaf_bytes + 15ULL) & ~15ULL;
-    const size_t n_words       = ((size_t) n_topleaves + 31ULL) / 32ULL;
-    const size_t touch_bytes   = n_words * sizeof(uint32_t);
-    const size_t total_bytes   = touch_off + touch_bytes;
     char *d_out = (char *) dd_buf_reserve(g_bulk, total_bytes, "gpu_domain_bulk");
     if(!d_out) {return 0;}
     int *d_pleaf = (int *) d_out;
     uint32_t *d_touched_bits = (uint32_t *) (d_out + touch_off);
     const struct GpuTopNodeWalk *tw = (const struct GpuTopNodeWalk *) g_topwalk.p;
     const int ntl = n_topleaves;
+    const bool mark_touched = leaf_touched_out != nullptr;
     std::vector<uint32_t> h_touched_bits;
     try {
-        h_touched_bits.resize(n_words);
+        if(leaf_touched_out) {h_touched_bits.resize(n_words);}
     } catch(const std::bad_alloc &) {
         return 0;
     }
@@ -390,9 +422,9 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
 #endif
     try {
         Kokkos::DefaultExecutionSpace ex;
-        Kokkos::deep_copy(ex,
+        if(leaf_touched_out) {Kokkos::deep_copy(ex,
             Kokkos::View<uint32_t *, DdDev, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_touched_bits, n_words),
-            (uint32_t) 0);
+            (uint32_t) 0);}
         Kokkos::parallel_for("gpu_domain_walk_topleaves",
             Kokkos::RangePolicy<DdExec>(ex, 0, n),
             KOKKOS_LAMBDA(const int p) {
@@ -415,7 +447,7 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
                     if(slot < oth_b0_member_limit) {device_members[slot] = oth_b0_read_member(pp[p], leaf);}
                 }
 #endif
-                if(leaf >= 0 && leaf < ntl) {
+                if(mark_touched && leaf >= 0 && leaf < ntl) {
                     const uint32_t bit = 1u << ((unsigned int) leaf & 31u);
                     Kokkos::atomic_fetch_or(&d_touched_bits[(unsigned int) leaf >> 5u], bit);
                 }
@@ -427,13 +459,14 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
     }
     if(gizmo_gpu_check_last_error("gpu_domain_walk_topleaves", n) != 0) {return 0;}
     if(!gizmo_gpu_copy_from_device_staged(pleaf_out, d_pleaf, pleaf_bytes)
-       || !gizmo_gpu_copy_from_device_staged(h_touched_bits.data(), d_touched_bits, touch_bytes)) {
+       || (mark_touched && !gizmo_gpu_copy_from_device_staged(h_touched_bits.data(), d_touched_bits, touch_bytes))) {
         return 0;
     }
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     if(host_index) {oth_b0_light_gpu_members(device_members, device_count ? *device_count : -1);}
 #endif
-    for(int l = 0; l < ntl; l++) {
+    g_walk_n = n;
+    for(int l = 0; mark_touched && l < ntl; l++) {
         leaf_touched_out[l] = (unsigned char)((h_touched_bits[(size_t) l >> 5u] >> ((unsigned int) l & 31u)) & 1u);
     }
     return 1;
@@ -500,6 +533,31 @@ int gpu_domain_particle_records(struct domain_particle_record *rec_out, int n, i
 }
 
 
+int gpu_domain_dest_from_leaves(const int *owners, int nleaves, int n)
+{
+    gpu_domain_dest_invalidate();
+    if(g_walk_n != n || !owners || nleaves <= 0 || !gpu_domain_takes(n)) {return 0;}
+    const size_t bytes = (size_t) nleaves * sizeof(int);
+    // Reuse exchange scratch, and bound its growth even for very large top trees.
+    const size_t ranks = (size_t) std::max(1, GizmoRanksPerGpu);
+    const size_t dest_bytes = (size_t) n * sizeof(int);
+    const size_t growth = (g_small.cap < bytes ? std::max((size_t) 64 << 10, dd_cache_rounded_bytes(bytes)) : 0)
+                        + (g_dest.cap < dest_bytes ? std::max((size_t) 64 << 10, dd_cache_rounded_bytes(dest_bytes)) : 0);
+    if(std::max((size_t) 64 << 10, dd_cache_rounded_bytes(bytes)) > (16ULL << 20) / ranks ||
+       (growth && !gizmo_gpu_let_hbm_fits(growth))) {return 0;}
+    auto *d_owners = static_cast<int *>(dd_buf_reserve(g_small, bytes, "gpu_domain_small"));
+    auto *dest = static_cast<int *>(dd_buf_reserve(g_dest, dest_bytes, "gpu_domain_dest"));
+    if(!d_owners || !dest || !gizmo_gpu_copy_to_device_staged(d_owners, owners, bytes)) {return 0;}
+    const auto *leaf = static_cast<const int *>(g_bulk.p);
+    if(!dd_for("gpu_domain_dest_from_leaves", Kokkos::RangePolicy<DdExec>(0, n),
+               KOKKOS_LAMBDA(const int i) {
+                   const int l = leaf[i];
+                   dest[i] = (l >= 0 && l < nleaves) ? d_owners[l] : -1;
+               }, n)) {return 0;}
+    g_dest_n = n;
+    return 1;
+}
+
 int gpu_domain_set_dest(const int *dest, int n)
 {
     g_dest_n = -1;
@@ -542,13 +600,15 @@ int gpu_domain_flag_exports(int n, int this_task, int grnr, uint64_t p_bytes, ui
 
 int gpu_domain_count_togo(int n, int this_task, int ntask, int grnr, int *togo, int *togo_gas)
 {
-    if(!togo || !togo_gas || ntask <= 0 || g_dest_n != n || !gpu_domain_takes(n)) {return 0;}
+    if(!togo || !togo_gas || ntask <= 0 || ntask > INT_MAX / 2 || g_dest_n != n || !gpu_domain_takes(n)) {return 0;}
     int *cnt = (int *) dd_buf_reserve(g_small, 2 * (size_t) ntask * sizeof(int), "gpu_domain_small");
     if(!cnt) {return 0;}
     struct particle_data *pp = P;
     const int *dest = (const int *) g_dest.p;
-    if(!dd_for("gpu_domain_togo_zero", Kokkos::RangePolicy<DdExec>(0, 2 * ntask), KOKKOS_LAMBDA(const int t) {cnt[t] = 0;}, 2 * ntask)) {return 0;}
-    if(!dd_for("gpu_domain_count_togo", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int k) {
+    const DdExec exec;
+    if(!dd_for_async("gpu_domain_togo_zero", Kokkos::RangePolicy<DdExec>(exec, 0, 2 * ntask),
+                     KOKKOS_LAMBDA(const int t) {cnt[t] = 0;})) {return 0;}
+    if(!dd_for("gpu_domain_count_togo", Kokkos::RangePolicy<DdExec>(exec, 0, n), KOKKOS_LAMBDA(const int k) {
 #ifdef SUBFIND
         if(grnr >= 0 && pp[k].GrNr != grnr) {return;}
 #endif
@@ -686,23 +746,19 @@ int gpu_domain_export_order(int n, int ntask, const int *togo, const int *togo_g
         if(!gpu_domain_copy_export_indices(order_out, order, m)) {return 0;}
     } else if(!gizmo_gpu_copy_from_device_staged(order_out, order, (size_t) m * sizeof(unsigned long long))) {return 0;}
 
-    /* 3. The buckets must hold exactly what domain_countToGo allotted, or the send offsets do not describe them. */
-    {
-        std::vector<long> nb;
-        try { nb.assign((size_t) 2 * ntask, 0); }
-        catch(const std::bad_alloc &) { return 0; }
-        for(int j = 0; j < m; j++) {
-            const unsigned long long b = order_out[j] >> 32;
-            if(b >= (unsigned long long) (2 * ntask)) {return 0;}
-            nb[(size_t) b]++;
-        }
-        long n_gas = 0;
-        for(int t = 0; t < ntask; t++) {
-            if(nb[(size_t) t] != (long) togo_gas[t] || nb[(size_t) ntask + t] != (long) togo[t] - (long) togo_gas[t]) {return 0;}
-            n_gas += nb[(size_t) t];
-        }
-        if(n_gas != (long) m_gas) {return 0;}
+    /* A sorted bucket occupies one contiguous interval. Matching both endpoints
+     * of every nonempty expected interval also detects surplus or missing rows. */
+    int first = 0;
+    for(int bucket = 0; bucket < 2 * ntask; ++bucket) {
+        const int peer = bucket < ntask ? bucket : bucket - ntask;
+        const int count = bucket < ntask ? togo_gas[peer] : togo[peer] - togo_gas[peer];
+        if(count < 0 || count > m - first) {return 0;}
+        if(count && ((order_out[first] >> 32) != (unsigned long long) bucket ||
+                     (order_out[first + count - 1] >> 32) != (unsigned long long) bucket)) {return 0;}
+        first += count;
+        if(bucket == ntask - 1 && first != m_gas) {return 0;}
     }
+    if(first != m) {return 0;}
 
     g_order_n = n; g_order_m = m;
     return 1;
@@ -822,15 +878,6 @@ static size_t dd_xdesc_bytes(int slices)
     return 2 * (size_t) slices * sizeof(struct DomainMigrationSlice) + 2 * ((size_t) slices + 1) * sizeof(int64_t) + sizeof(int64_t);
 }
 
-static size_t dd_cache_rounded_bytes(size_t n)
-{
-    if(n == 0) {return 0;}
-    if(n > (256ULL << 20)) {return n;}
-    size_t p = 1;
-    while(p < n) {p <<= 1;}
-    return p;
-}
-
 static GizmoDomainMpiWindows g_domain_migration_windows = {};
 static int g_domain_migration_window_bytes = 0;
 
@@ -885,7 +932,7 @@ int gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, i
 {
     g_xch_max_slices = g_xch_nsends = g_xch_nrecvs = 0;
     g_xch_recv_table = nullptr; g_xch_recv_prefix = nullptr;
-    if(nsend < 0 || nrecv < 0 || nrecv_gas < 0 || nrecv_gas > nrecv || max_slices <= 0 || (nsend && !send_keys)) {return 0;}
+    if(nsend < 0 || nrecv < 0 || nrecv_gas < 0 || nrecv_gas > nrecv || max_slices <= 0 || (nsend && !send_keys && g_keys_n != NumPart)) {return 0;}
     if(nsend && (g_order_m != nsend || g_order_n != NumPart)) {return 0;}   /* the wire gathers through the current export order */
     const size_t key_bytes = ((size_t) nsend + (size_t) nrecv) * sizeof(peanokey);
     const size_t desc_bytes = dd_xdesc_bytes(max_slices);
@@ -903,7 +950,15 @@ int gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, i
     try {
         if(!dd_buf_reserve(g_xkeys, key_bytes, "gpu_domain_xkeys") || !dd_buf_reserve(g_xdesc, desc_bytes, "gpu_domain_xdesc")) {return 0;}
         if(!g_xdesc_pin) {g_xdesc_host.reserve(desc_bytes);}
-        gizmo_gpu_copy_to_device(g_xkeys.p, send_keys, (size_t) nsend * sizeof(peanokey));
+        if(nsend && send_keys) {
+            gizmo_gpu_copy_to_device(g_xkeys.p, send_keys, (size_t) nsend * sizeof(peanokey));
+        } else if(nsend) {
+            const auto *keys = static_cast<const peanokey *>(g_keys.p);
+            const auto *order = static_cast<const unsigned long long *>(g_bulk.p);
+            auto *packed = static_cast<peanokey *>(g_xkeys.p);
+            if(!dd_for("gpu_domain_exchange_gather_keys", Kokkos::RangePolicy<DdExec>(0, nsend),
+                       KOKKOS_LAMBDA(const int j) {packed[j] = keys[(uint32_t) order[j]];}, nsend)) {return 0;}
+        }
     } catch(...) {dd_recover(); return 0;}
     g_xch_nsend = nsend; g_xch_nrecv = nrecv; g_xch_nrecv_gas = nrecv_gas;
     g_xch_gas_base = gas_base; g_xch_other_base = other_base;
@@ -1187,7 +1242,8 @@ void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix
     t0 = my_second();
     submitted = submitted && (prefix == bytes || hipMemsetAsync(fresh + prefix, 0, bytes - prefix, stream) == hipSuccess);
     if(!submitted) {(void) hipGetLastError();}
-    sync("domain capacity migration: zeroing failed");
+    /* The copy uses the same stream and disjoint bytes. Its completion wait
+     * also drains zeroing, so zero records submission and copy includes the drain. */
     if(timing) {timing->zero += timediff(t0, my_second());}
     t0 = my_second();
     if(submitted) {
@@ -2069,7 +2125,7 @@ void gpu_domain_retire_light(void)
     }
 
     g_dest_n = -1;
-    g_keys_n = -1;
+    g_keys_n = g_walk_n = -1;
     g_order_n = g_order_m = -1;
 }
 
@@ -2088,6 +2144,6 @@ void gpu_domain_release(void)
     if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
     dd_xdesc_pin_free();
     g_dest_n = -1;
-    g_keys_n = -1;
+    g_keys_n = g_walk_n = -1;
     g_order_n = g_order_m = -1;
 }
