@@ -5,6 +5,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <algorithm>
 #include <atomic>
 #include <vector>
 
@@ -43,6 +44,48 @@ extern "C" void gizmo_cpu_log_request_force_print(void);
 extern "C" int  gizmo_cpu_log_consume_force_print(void);
 
 
+
+/* Keep the existing FILE formatting for both text logs. The memory streams
+ * start lazily after begrun has written any headers to the destination files. */
+struct StepLogBuffer {
+    FILE *stream = nullptr;
+    char *data = nullptr;
+    size_t size = 0;
+
+    FILE *writer(FILE *file)
+    {
+        if(!stream) {stream = open_memstream(&data, &size);}
+        return stream ? stream : file;
+    }
+
+    void flush(FILE *file)
+    {
+        if(stream) {
+            fclose(stream);
+            stream = nullptr;
+            if(size) {fwrite(data, 1, size, file);}
+            free(data);
+            data = nullptr;
+            size = 0;
+        }
+        if(file) {fflush(file);}
+    }
+};
+
+static StepLogBuffer cpu_log_buffer;
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+static StepLogBuffer balance_log_buffer;
+#endif
+
+static void flush_step_logs()
+{
+    if(ThisTask == 0) {
+        cpu_log_buffer.flush(FdCPU);
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+        balance_log_buffer.flush(FdBalance);
+#endif
+    }
+}
 
 /* --------------------------------------------------------------------------
  * Controlled-stop / bad-stop helper (no-MPI_Abort policy). See core/proto.h for
@@ -112,6 +155,31 @@ void gizmo_collect_controlled_stop(void)
     ControlledStop_GlobalCode = global;
 }
 
+/* One small record keeps the sum, extrema and stop vote in collective order.
+ * The contiguous type prevents MPI from splitting a record across callbacks. */
+void gizmo_reduce_step_control(StepControlReduction &values)
+{
+    static MPI_Datatype type = MPI_DATATYPE_NULL;
+    static MPI_Op op = MPI_OP_NULL;
+    static_assert(sizeof(StepControlReduction) == 5 * sizeof(long long), "step reduction layout");
+    if(type == MPI_DATATYPE_NULL) {
+        MPI_Type_contiguous(5, MPI_LONG_LONG, &type);
+        MPI_Type_commit(&type);
+        MPI_Op_create([](void *in, void *inout, int *len, MPI_Datatype *) {
+            const auto *src = static_cast<const StepControlReduction *>(in);
+            auto *dst = static_cast<StepControlReduction *>(inout);
+            for(int i = 0; i < *len; ++i) {
+                dst[i].sum += src[i].sum;
+                for(int j = 0; j < 3; ++j) {dst[i].max[j] = std::max(dst[i].max[j], src[i].max[j]);}
+                dst[i].stop = std::max(dst[i].stop, src[i].stop);
+            }
+        }, 1, &op);
+    }
+    values.stop = ControlledStop_LocalCode.load();
+    MPI_Allreduce(MPI_IN_PLACE, &values, 1, type, op, MPI_COMM_WORLD);
+    ControlledStop_GlobalCode = values.stop;
+}
+
 int         gizmo_controlled_stop_code(void)         { return ControlledStop_GlobalCode; }
 const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_LocalCode != 0) ? ControlledStop_LocalDiag : NULL; }
 
@@ -126,6 +194,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
  * BEFORE MPI_Finalize(), matching main()'s shutdown order. */
 [[noreturn]] void gizmo_clean_exit(int status)
 {
+    flush_step_logs();
     mg_free_kept_amg_hierarchy(0);
 #ifdef GALSF_RESOLVEDISM_RECORDS
     single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
@@ -202,9 +271,9 @@ static void compute_transport_subcycle_count(void)
             max_hydro_dt_local = DMAX(max_hydro_dt_local, hydro_dt);
         }
     }
-    double min_transport_dt_global, max_hydro_dt_global;
-    MPI_Allreduce(&min_transport_dt_local, &min_transport_dt_global, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(&max_hydro_dt_local, &max_hydro_dt_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    double bounds[2] = {-min_transport_dt_local, max_hydro_dt_local};
+    MPI_Allreduce(MPI_IN_PLACE, bounds, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    const double min_transport_dt_global = -bounds[0], max_hydro_dt_global = bounds[1];
     All.Transport_Subcycle_N = transport_subcycle_need(max_hydro_dt_global, min_transport_dt_global, TRANSPORT_SUBCYCLE);
     All.Transport_Subcycle_dt_fraction = 1.0 / (double)All.Transport_Subcycle_N;
     if(ThisTask == 0 && All.Transport_Subcycle_N > 1)
@@ -325,15 +394,15 @@ void run(void)
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold the last step's promoted grains into the gas block, so the restart carries their cells */
 #endif
+            flush_step_logs();
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
             if(All.Ti_lastoutput != All.Ti_Current) {savepositions(All.SnapshotFileCount++);} /* make a snapshot at the final time in case none has produced at this time; this will be overwritten if All.TimeMax is increased and the run is continued */
             break;
         }
 
-        find_timesteps();		/* find-timesteps */
+        const integertime next_kick = find_timesteps();
 
-        /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()
-         * just ran gizmo_collect_controlled_stop() on every rank; if any
+        /* The timestep and wakeup vote collected the stop code on every rank. If any
          * rank flagged a controlled-stop request earlier in the step
          * (currently only the STOP_WHEN_BELOW_MINTIMESTEP path in
          * get_timestep), all ranks now see the global code. Print +
@@ -365,23 +434,6 @@ void run(void)
             gizmo_mark_kernel_radius_dirty_indices(woken, n_woken);
         }
         int TreeReconstructFlag_local = TreeReconstructFlag;
-        /* Auto-rebuild guardrail.  force_add_element_to_tree
-         * insertions stale the LET / pseudo-particle moments shipped on
-         * the last full build.  When the global insertion count exceeds
-         * 1% of TotNumPart, force a full rebuild on the next step.
-         * Mass+CoM remain conserved so the bound is conservative; tighten
-         * if a workload exposes drift in moment-sensitive diagnostics. */
-        long long add_elem_calls_global = 0;
-        MPI_Allreduce(&ForceAddElementToTree_CallsSinceBuild, &add_elem_calls_global,
-                      1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(add_elem_calls_global > (long long)(0.01 * All.TotNumPart))
-        {
-            if(ThisTask == 0)
-                printf("Tree insertion limit: %lld force_add_element_to_tree insertions since last build "
-                       "(> 1%% of TotNumPart=%lld) -- forcing tree rebuild this step.\n",
-                       add_elem_calls_global, (long long) All.TotNumPart);
-            TreeReconstructFlag_local = 1;
-        }
 #ifdef HERMITE_INTEGRATION
         HermiteOnlyFlag = 1;
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
@@ -439,7 +491,7 @@ void run(void)
         gravity_flush_pending_motion_bounds();
         cpu_charge(CPU_KICKS, measure_time());
 
-        find_next_sync_point_and_drift();	/* find next synchronization point and drift particles to this time.
+        find_next_sync_point_and_drift(next_kick);	/* find next synchronization point and drift particles to this time.
                                              * If needed, this function will also write an output file
                                              * at the desired time.
                                              */
@@ -480,12 +532,30 @@ void run(void)
            the flag with that older copy, which would leave the reuse branch updating a tree that is
            no longer there. */
         if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
-        MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
         /* A particle drifted outside the domain extent needs the full decomposition, which re-measures it.
            Raised as 2 rather than 1 so the MAX reduction below also says whether this was the reason;
            every reader of the flag only tests it for nonzero. */
         if(DomainExtentOutgrownLocal) {DomainReconstructFlag = 2;}
-        MPI_Allreduce(MPI_IN_PLACE, &DomainReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        StepControlReduction rebuild{ForceAddElementToTree_CallsSinceBuild,
+                                     {TreeReconstructFlag_local, DomainReconstructFlag, 0}, 0};
+        gizmo_reduce_step_control(rebuild);
+        TreeReconstructFlag = rebuild.max[0];
+        DomainReconstructFlag = rebuild.max[1];
+        /* Auto-rebuild guardrail.  force_add_element_to_tree
+         * insertions stale the LET / pseudo-particle moments shipped on
+         * the last full build.  When the global insertion count exceeds
+         * 1% of TotNumPart, force a full rebuild on the next step.
+         * Mass+CoM remain conserved so the bound is conservative; tighten
+         * if a workload exposes drift in moment-sensitive diagnostics. */
+        const long long add_elem_calls_global = rebuild.sum;
+        if(add_elem_calls_global > (long long)(0.01 * All.TotNumPart))
+        {
+            if(ThisTask == 0)
+                printf("Tree insertion limit: %lld force_add_element_to_tree insertions since last build "
+                       "(> 1%% of TotNumPart=%lld) -- forcing tree rebuild this step.\n",
+                       add_elem_calls_global, (long long) All.TotNumPart);
+            TreeReconstructFlag = 1;
+        }
         if(DomainReconstructFlag == 2 && ThisTask == 0) {printf("Domain: a particle has drifted outside the extent the domain was built on; doing a full decomposition.\n"); fflush(stdout);}
         const int domain_cadence_reached = (GlobNumForceUpdate > All.DomainBuild_ActiveFraction * All.TotNumPart);
 #ifdef RANDOMIZE_GRAVTREE
@@ -696,6 +766,7 @@ void run(void)
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold this step's promoted grains into the gas block, so the restart carries their cells */
 #endif
+            flush_step_logs();
             restart(0);		/* write restart file */
             MPI_Barrier(MPI_COMM_WORLD);
 
@@ -732,12 +803,13 @@ void run(void)
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* as above */
 #endif
+            flush_step_logs();
             restart(0);		/* write an occasional restart file */
             stopflag = 0;
             All.TimeLastRestartFile += report_time();
         }
 
-        report_memory_usage(&HighMark_run, "RUN");
+        if(Flag_FullStep || All.NumCurrentTiStep % 64 == 0) {report_memory_usage(&HighMark_run, "RUN");}
 
     }
 
@@ -1095,40 +1167,20 @@ void execute_resubmit_command(void)
  * function will drift to this moment, generate an output, and then
  * resume the drift.
  */
-void find_next_sync_point_and_drift(void)
+void find_next_sync_point_and_drift(integertime ti_next_kick_global)
 {
   int n, i, prev;
-  integertime dt_bin, ti_next_for_bin, ti_next_kick, ti_next_kick_global;
-  int highest_active_bin, highest_occupied_bin;
-  double timeold;
+  int highest_active_bin = 0, highest_occupied_bin = 0;
+  int lowest_occupied_bin = TIMEBINS;
+  const double timeold = All.Time;
 
-  timeold = All.Time;
+  All.NumCurrentTiStep++;
 
-  All.NumCurrentTiStep++;	/* we are now moving to the next sync point */
-
-  /* find the next kick time */
-  for(n = 0, ti_next_kick = TIMEBASE, highest_occupied_bin = 0; n < TIMEBINS; n++)
-    {
-      if(TimeBinCount[n])
-	{
-	  if(n > 0)
-	    {
-	      highest_occupied_bin = n;
-	      dt_bin = GET_INTEGERTIME_FROM_TIMEBIN(n);
-	      ti_next_for_bin = (All.Ti_Current / dt_bin) * dt_bin + dt_bin;	/* next kick time for this timebin */
-	    }
-	  else
-	    {
-	      dt_bin = 0;
-	      ti_next_for_bin = All.Ti_Current;
-	    }
-
-	  if(ti_next_for_bin < ti_next_kick)
-	    ti_next_kick = ti_next_for_bin;
-	}
-    }
-
-  MPI_Allreduce(&ti_next_kick, &ti_next_kick_global, 1, MPI_TYPE_TIME, MPI_MIN, MPI_COMM_WORLD);
+#ifdef HERMITE_INTEGRATION
+  /* The extra gravity pass lies between timestep commit and this drift. */
+  const integertime local_next_kick = step_local_next_kick();
+  MPI_Allreduce(&local_next_kick, &ti_next_kick_global, 1, MPI_TYPE_TIME, MPI_MIN, MPI_COMM_WORLD);
+#endif
 
   while(ti_next_kick_global >= All.Ti_nextoutput && All.Ti_nextoutput >= 0)
     {
@@ -1150,6 +1202,7 @@ void find_next_sync_point_and_drift(void)
          * legacy compute_potential() (gravity/potential.cc) and
          * OUTPUT_RECOMPUTE_POTENTIAL flag are retired. */
         gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: snapshot writes all-particle predicted state */
+        flush_step_logs();
         savepositions(All.SnapshotFileCount++);	/* write snapshot file */
         All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
     }
@@ -1176,9 +1229,17 @@ void find_next_sync_point_and_drift(void)
   All.TimeStep = All.Time - timeold;
 
   /* mark the bins that will be active */
-  for(n = 1, TimeBinActive[0] = 1, NumForceUpdate = TimeBinCount[0], highest_active_bin = 0; n < TIMEBINS; n++)
+  TimeBinActive[0] = 1;
+  NumForceUpdate = TimeBinCount[0];
+  if(TimeBinCount[0]) {lowest_occupied_bin = 0;}
+  for(n = 1; n < TIMEBINS; n++)
     {
-      dt_bin = GET_INTEGERTIME_FROM_TIMEBIN(n);
+      const integertime dt_bin = GET_INTEGERTIME_FROM_TIMEBIN(n);
+      if(TimeBinCount[n])
+        {
+          highest_occupied_bin = n;
+          if(lowest_occupied_bin == TIMEBINS) {lowest_occupied_bin = n;}
+        }
       if((ti_next_kick_global % dt_bin) == 0)
 	{
 	  TimeBinActive[n] = 1;
@@ -1195,14 +1256,14 @@ void find_next_sync_point_and_drift(void)
    * before make_list_of_active_particles rebuilds the list read this, not NumForceUpdate. */
   NumForceUpdateAtSyncPoint = NumForceUpdate;
 
-  sumup_large_ints(1, &NumForceUpdate, &GlobNumForceUpdate);
+  StepControlReduction bins{NumForceUpdate,
+                            {highest_active_bin, highest_occupied_bin, -lowest_occupied_bin}, 0};
+  gizmo_reduce_step_control(bins);
+  GlobNumForceUpdate = bins.sum;
   All.NumForcesSinceLastTreeBuild += GlobNumForceUpdate;
-  {   /* one reduction for three bins: the highest active and highest occupied, and (negated, so the maximum is the minimum) the lowest occupied */
-      int lowest_occupied_bin = TIMEBINS; for(n = 0; n < TIMEBINS; n++) {if(TimeBinCount[n] > 0) {lowest_occupied_bin = n; break;}}
-      int bins_loc[3] = {highest_active_bin, highest_occupied_bin, -lowest_occupied_bin}, bins_glob[3];
-      MPI_Allreduce(bins_loc, bins_glob, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-      All.HighestActiveTimeBin = bins_glob[0]; All.HighestOccupiedTimeBin = bins_glob[1]; LowestOccupiedTimeBinGlobal = -bins_glob[2];
-  }
+  All.HighestActiveTimeBin = bins.max[0];
+  All.HighestOccupiedTimeBin = bins.max[1];
+  LowestOccupiedTimeBinGlobal = -bins.max[2];
 
   if(GlobNumForceUpdate == All.TotNumPart)
     {
@@ -1408,8 +1469,14 @@ void output_log_messages(void)
   double weight, corr_weight;   /* 2^(bins below the highest occupied): beyond an int after 31 bins */
   double sum, avg_CPU_TimeBin[TIMEBINS], frac_CPU_TimeBin[TIMEBINS];
 
-  sumup_large_ints(TIMEBINS, TimeBinCount, tot_count);
-  sumup_large_ints(TIMEBINS, TimeBinCountGas, tot_count_gas);
+  long long local[2 * TIMEBINS], global[2 * TIMEBINS] = {};
+  for(int b = 0; b < TIMEBINS; ++b) {
+      local[b] = TimeBinCount[b];
+      local[b + TIMEBINS] = TimeBinCountGas[b];
+  }
+  MPI_Allreduce(local, global, 2 * TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  std::copy_n(global, TIMEBINS, tot_count);
+  std::copy_n(global + TIMEBINS, TIMEBINS, tot_count_gas);
 
 #if defined(IO_SUPPRESS_TIMEBIN_STDOUT)
     if((ThisTask == 0) && (All.HighestActiveTimeBin>=(TIMEBINS-IO_SUPPRESS_TIMEBIN_STDOUT)))
@@ -1655,7 +1722,7 @@ void write_cpu_log(void)
           for(int k = 0; k < 9; ++k) {bins[bin].leases[k] += sums[lease + k];}
           dep_total += dep;
           host_total += host;
-          fprintf(FdCPU, "..oth_step step=%lld nactive=%lld dep_depth=%.2f host_acq=%.2f cum_dep_depth=%.2f cum_host_acq=%.2f\n",
+          fprintf(cpu_log_buffer.writer(FdCPU), "..oth_step step=%lld nactive=%lld dep_depth=%.2f host_acq=%.2f cum_dep_depth=%.2f cum_host_acq=%.2f\n",
                   (long long)All.NumCurrentTiStep - 1, step_active, dep, host, dep_total, host_total);
       }
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
@@ -1730,7 +1797,7 @@ void write_cpu_log(void)
             }
       }
       put_symbol(tsum / max_CPU_Step[0], 1.0, '-');
-      fprintf(FdBalance, "Step=%7lld  sec=%10.3f  Nf=%2d%09d  %s\n", (long long) All.NumCurrentTiStep, max_CPU_Step[0], (int) (GlobNumForceUpdate / 1000000000), (int) (GlobNumForceUpdate % 1000000000), CPU_String); fflush(FdBalance);
+      fprintf(balance_log_buffer.writer(FdBalance), "Step=%7lld  sec=%10.3f  Nf=%2d%09d  %s\n", (long long) All.NumCurrentTiStep, max_CPU_Step[0], (int) (GlobNumForceUpdate / 1000000000), (int) (GlobNumForceUpdate % 1000000000), CPU_String);
 #endif
 
       if(All.CPU_TimeBinCountMeasurements[All.HighestActiveTimeBin] == NUMBER_OF_MEASUREMENTS_TO_RECORD)
@@ -1771,8 +1838,8 @@ void write_cpu_log(void)
 #endif
   if(ThisTask == 0)
     {
-      fprintf(FdCPU, "Step %lld, Time: %.16g, CPUs: %d\n",(long long) All.NumCurrentTiStep, All.Time, NTask);
-      fprintf(FdCPU, "Nactive=%lld, Imbal(Max/Mean)=%g \n", (long long) GlobNumForceUpdate, (max_CPU_Step[0]/(MIN_REAL_NUMBER + avg_CPU_Step[0])-1.)*NTask+1.);
+      fprintf(cpu_log_buffer.writer(FdCPU), "Step %lld, Time: %.16g, CPUs: %d\n",(long long) All.NumCurrentTiStep, All.Time, NTask);
+      fprintf(cpu_log_buffer.writer(FdCPU), "Nactive=%lld, Imbal(Max/Mean)=%g \n", (long long) GlobNumForceUpdate, (max_CPU_Step[0]/(MIN_REAL_NUMBER + avg_CPU_Step[0])-1.)*NTask+1.);
       /* One line per row: its label and the buckets it sums, in this order (so a row prints the same sum it
        * always has).  The total is CPU_ALL, the sum of every bucket. */
       static const struct {const char *label; int bucket[8];} rows[] = {
@@ -1867,20 +1934,20 @@ void write_cpu_log(void)
         double step_total[TIMING_BREAKDOWN_FIELDS] = {0};
         for(i = 1; i < CPU_PARTS; i++) {for(int f = 0; f < TIMING_BREAKDOWN_FIELDS; f++) {step_total[f] += tb_step_avg[i][f];}}
 #ifdef OTH_P0_SCOREBOARD
-        fprintf(FdCPU, "this step: avg_wall %.3f s, max_wall %.3f s, gpu_kern %.3f s, gpu_wait %.3f s, evt_wait %.3f s, mpi_coll %.3f s, mpi_p2p %.3f s, barrier_skew %.3f s, host_omp %.3f s, launches %.0f, fences %.0f\n",
+        fprintf(cpu_log_buffer.writer(FdCPU), "this step: avg_wall %.3f s, max_wall %.3f s, gpu_kern %.3f s, gpu_wait %.3f s, evt_wait %.3f s, mpi_coll %.3f s, mpi_p2p %.3f s, barrier_skew %.3f s, host_omp %.3f s, launches %.0f, fences %.0f\n",
                 avg_CPU_Step[0], max_CPU_Step[0], step_total[TIMING_BREAKDOWN_GPU], step_total[TIMING_BREAKDOWN_WAIT],
                 step_total[TIMING_BREAKDOWN_EVT_WAIT], step_total[TIMING_BREAKDOWN_MPI_COLL], step_total[TIMING_BREAKDOWN_MPI_P2P],
                 step_total[TIMING_BREAKDOWN_BARRIER_SKEW], step_total[TIMING_BREAKDOWN_OMP], step_total[TIMING_BREAKDOWN_LAUNCHES],
                 step_total[TIMING_BREAKDOWN_FENCES]);
-        fprintf(FdCPU, "%-14s%10s  %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %10s %9s\n",
+        fprintf(cpu_log_buffer.writer(FdCPU), "%-14s%10s  %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %10s %9s\n",
                 "", "cum_wall", "", "max_wall", "step_avg", "step_max", "gpu_kern", "gpu_wait", "evt_wait",
                 "mpi_coll", "mpi_p2p", "barrier", "host_omp", "host_1thr", "launches", "fences");
-        fprintf(FdCPU, "Wall maxima for grouped rows sum the constituent bucket maxima.\n");
+        fprintf(cpu_log_buffer.writer(FdCPU), "Wall maxima for grouped rows sum the constituent bucket maxima.\n");
 #else
-        fprintf(FdCPU, "this step, mean per task: wall %.3f s, gpu_kern %.3f s, gpu_wait %.3f s, host_omp %.3f s, launches %.0f, fences %.0f\n",
+        fprintf(cpu_log_buffer.writer(FdCPU), "this step, mean per task: wall %.3f s, gpu_kern %.3f s, gpu_wait %.3f s, host_omp %.3f s, launches %.0f, fences %.0f\n",
                 avg_CPU_Step[0], step_total[TIMING_BREAKDOWN_GPU], step_total[TIMING_BREAKDOWN_WAIT], step_total[TIMING_BREAKDOWN_OMP],
                 step_total[TIMING_BREAKDOWN_LAUNCHES], step_total[TIMING_BREAKDOWN_FENCES]);
-        fprintf(FdCPU, "%-14s%10s  %6s %9s %9s %9s %9s %10s %9s   (since this run started)\n",
+        fprintf(cpu_log_buffer.writer(FdCPU), "%-14s%10s  %6s %9s %9s %9s %9s %10s %9s   (since this run started)\n",
                 "", "wall", "", "gpu_kern", "gpu_wait", "host_omp", "host_1thr", "launches", "fences");
 #endif
       }
@@ -1889,7 +1956,7 @@ void write_cpu_log(void)
       {
           double wall = 0;
           for(int k = 0; rows[r].bucket[k] >= 0; k++) {wall += All.CPU_Sum[rows[r].bucket[k]];}
-          fprintf(FdCPU, "%-14s%10.2f  %5.1f%%", rows[r].label, wall, (rows[r].bucket[0] == CPU_ALL) ? 100.0 : wall / All.CPU_Sum[CPU_ALL] * 100);
+          fprintf(cpu_log_buffer.writer(FdCPU), "%-14s%10.2f  %5.1f%%", rows[r].label, wall, (rows[r].bucket[0] == CPU_ALL) ? 100.0 : wall / All.CPU_Sum[CPU_ALL] * 100);
 #if defined(OUTPUT_TIMING_BREAKDOWN) || defined(OTH_P0_SCOREBOARD)
           double sum[TIMING_BREAKDOWN_FIELDS + 1] = {0};
           for(int k = 0; rows[r].bucket[k] >= 0; k++)
@@ -1908,20 +1975,20 @@ void write_cpu_log(void)
           const double host_1thr = sum[TIMING_BREAKDOWN_FIELDS] - sum[TIMING_BREAKDOWN_WAIT] - sum[TIMING_BREAKDOWN_OMP]
               - sum[TIMING_BREAKDOWN_EVT_WAIT] - sum[TIMING_BREAKDOWN_MPI_COLL] - sum[TIMING_BREAKDOWN_MPI_P2P]
               - sum[TIMING_BREAKDOWN_BARRIER_SKEW];
-          fprintf(FdCPU, " %9.2f %9.4f %9.4f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %10.0f %9.0f",
+          fprintf(cpu_log_buffer.writer(FdCPU), " %9.2f %9.4f %9.4f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f %10.0f %9.0f",
                   cum_max, step_avg, step_max, sum[TIMING_BREAKDOWN_GPU], sum[TIMING_BREAKDOWN_WAIT], sum[TIMING_BREAKDOWN_EVT_WAIT],
                   sum[TIMING_BREAKDOWN_MPI_COLL], sum[TIMING_BREAKDOWN_MPI_P2P], sum[TIMING_BREAKDOWN_BARRIER_SKEW], sum[TIMING_BREAKDOWN_OMP],
                   host_1thr, sum[TIMING_BREAKDOWN_LAUNCHES], sum[TIMING_BREAKDOWN_FENCES]);
 #else
-          fprintf(FdCPU, " %9.2f %9.2f %9.2f %9.2f %10.0f %9.0f", sum[TIMING_BREAKDOWN_GPU], sum[TIMING_BREAKDOWN_WAIT], sum[TIMING_BREAKDOWN_OMP],
+          fprintf(cpu_log_buffer.writer(FdCPU), " %9.2f %9.2f %9.2f %9.2f %10.0f %9.0f", sum[TIMING_BREAKDOWN_GPU], sum[TIMING_BREAKDOWN_WAIT], sum[TIMING_BREAKDOWN_OMP],
                   sum[TIMING_BREAKDOWN_FIELDS] - sum[TIMING_BREAKDOWN_WAIT] - sum[TIMING_BREAKDOWN_OMP], sum[TIMING_BREAKDOWN_LAUNCHES], sum[TIMING_BREAKDOWN_FENCES]);
 #endif
 #endif
-          fprintf(FdCPU, "\n");
+          fprintf(cpu_log_buffer.writer(FdCPU), "\n");
       }
 
-    fprintf(FdCPU, "\n");
-    fflush(FdCPU);
+    fprintf(cpu_log_buffer.writer(FdCPU), "\n");
+    if(Flag_FullStep || All.NumCurrentTiStep % 64 == 0) {flush_step_logs();}
     }
 #ifdef OTH_P0_SCOREBOARD
     timing_breakdown_set_mpi_suppress(0);

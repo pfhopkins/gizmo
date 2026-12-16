@@ -113,7 +113,7 @@ int gravity_treewalk_candidate_prewalk(int i, int ii); /* SSOT: active particle 
 void gravity_freeze_treeforce_candidates(void); /* freeze needs_new_treeforce() for the whole gravity_tree() call, before any walk mutates its inputs */
 int gravity_treeforce_candidate_frozen(int ii);
 #endif
-void find_timesteps(void);
+integertime find_timesteps(void);
 #ifdef GALSF
 void compute_stellar_feedback(void);
 #endif
@@ -888,7 +888,7 @@ void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
 void find_particles_and_save_them(int num);
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick = false);
-int gpu_kicks_run(const int *active_list, int n_active, int mode);
+int gpu_kicks_run(bool all_particles, int mode);
 int gpu_pm_kick_run(int n_part, double dt_gravkick);
 void gpu_kicks_release(void);
 void x86_fix(void) ;
@@ -1385,9 +1385,15 @@ void ghost_exchange_topology_stamp(long long *identity_epoch, long long *eligibi
 #ifdef __cplusplus
 }
 #endif
-void find_next_sync_point_and_drift(void);
+void find_next_sync_point_and_drift(integertime next_kick);
 void find_dt_displacement_constraint(double hfac);
-void process_wake_ups(void);
+struct StepControlReduction {
+    long long sum;
+    long long max[3];
+    long long stop;
+};
+void gizmo_reduce_step_control(StepControlReduction &values);
+integertime step_local_next_kick(void);
 int particles_woken_last(const int **idx);
 void set_units_sfr(void);
 int allocate_memory(int do_collective_preflight);   /* Never holds on OOM: requests a soft controlled-stop and returns nonzero; caller drains at its poll. do_collective_preflight selects the arena preflight's fit-check: =1 all-rank (read_ic, one Allreduce); =0 LOCAL only (restart subset/turn, no MPI). Returns 0 ok / 812 arena-OOM / 1 UVM-STL-OOM. */

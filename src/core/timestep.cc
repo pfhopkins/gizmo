@@ -125,7 +125,9 @@ TimestepBinEntry host_timestep_proposal(int i, integertime min_step, integertime
  *  half-timestep is carried out, as well as at the end of the simulation. In between, the half-step kick that
  *  ends the previous timestep and the half-step kick for the new timestep are combined into one operation.
  */
-void find_timesteps(void)
+static integertime process_wake_ups();
+
+integertime find_timesteps(void)
 {
     cpu_charge(CPU_MISC, measure_time());
 
@@ -178,12 +180,15 @@ void find_timesteps(void)
     }
 #endif
 
+    StepActiveDeviceView active;
+    const int active_count = step_borrow_active_device(active) ? active.count : int(ActiveParticleList.size());
 #if defined(FORCE_EQUAL_TIMESTEPS) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
     ti_max = 0;
     ti_min = TIMEBASE;
 #if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
-    if(!step_zoom_bounds(int(ActiveParticleList.size()), ti_min, ti_max))
+    if(!step_zoom_bounds(active_count, ti_min, ti_max))
     {
+        step_materialize_active();
         const long n_zoom = (long) ActiveParticleList.size();
         const int *act_zoom = ActiveParticleList.data();
 #ifdef _OPENMP
@@ -198,6 +203,7 @@ void find_timesteps(void)
         }
     }
 #else
+    step_materialize_active();
     for (int i : ActiveParticleList)
     {
         /* get_timestep freezes any dilation factor and returns the raw timeline step (already converted by 1/f). */
@@ -213,8 +219,10 @@ void find_timesteps(void)
     while(ti_step > ti_min) {ti_step >>= 1;}
     ti_stepmax = TIMEBASE;
     while(ti_stepmax > ti_max) {ti_stepmax >>= 1;}
-    MPI_Allreduce(&ti_step, &ti_min_glob, 1, MPI_TYPE_TIME, MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(&ti_stepmax, &ti_max_glob, 1, MPI_TYPE_TIME, MPI_MAX, MPI_COMM_WORLD);
+    integertime step_extrema[2] = {-ti_step, ti_stepmax};
+    MPI_Allreduce(MPI_IN_PLACE, step_extrema, 2, MPI_TYPE_TIME, MPI_MAX, MPI_COMM_WORLD);
+    ti_min_glob = -step_extrema[0];
+    ti_max_glob = step_extrema[1];
 #if !defined(FORCE_EQUAL_TIMESTEPS) && defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
     ti_min_glob <<= 2; // 2^N times min timestep - shift to N bins higher
@@ -229,9 +237,8 @@ void find_timesteps(void)
     /* Fuse domain_record_step_work + get_timestep + bin computation in a single OpenMP pass
      * over ActiveParticleList, then apply the existing incremental timebin relinking so
      * within-bin encounter order stays identical across thread counts. */
-    const long n_steps = (long) ActiveParticleList.size();
     TimestepCommitSummary summary{};
-    if(gpu_timestep_commit(summary, int(n_steps), dt_displacement, ti_min_glob, ti_max_glob))
+    if(gpu_timestep_commit(summary, active_count, dt_displacement, ti_min_glob, ti_max_glob))
     {
         summary.bins.store_totals();
         if(summary.flags & 1) {(void)get_timestep_bin(1);}
@@ -250,6 +257,8 @@ void find_timesteps(void)
     }
     else
     {
+        step_materialize_active();
+        const long n_steps = (long)ActiveParticleList.size();
         const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
         const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
         std::vector<TimestepBinEntry> step_bin_arr;
@@ -376,16 +385,9 @@ void find_timesteps(void)
     }
 #endif
 
-    process_wake_ups();
-
-    /* Controlled-stop collective. Belongs at the end of find_timesteps
-     * because every rank reaches this point exactly once per sync-point,
-     * after its full active-particle timestep loop has drained. No MPI
-     * inside get_timestep() — ranks complete that loop at different
-     * cumulative counts so any per-particle collective would deadlock. */
-    gizmo_collect_controlled_stop();
-
+    const integertime next_kick = process_wake_ups();
     cpu_charge(CPU_FIND_TIMESTEPS, measure_time());
+    return next_kick;
 }
 
 
@@ -592,69 +594,54 @@ void wakeup_sidecar_rebuild(void)
 /* The particles the last process_wake_ups moved to a shorter step (particles_woken_last). */
 static std::vector<int> WokenParticles;
 
-void process_wake_ups(void)
+integertime step_local_next_kick(void)
+{
+    integertime next = TIMEBASE;
+    if(TimeBinCount[0]) {return All.Ti_Current < next ? All.Ti_Current : next;}
+    for(int b = 1; b < TIMEBINS; ++b) {
+        if(!TimeBinCount[b]) {continue;}
+        const integertime dt = GET_INTEGERTIME_FROM_TIMEBIN(b);
+        const integertime kick = (All.Ti_Current / dt) * dt + dt;
+        if(kick < next) {next = kick;}
+    }
+    return next;
+}
+
+static integertime process_wake_ups()
 {
     WokenParticles.clear();
     step_reset_wakeups();
 #ifdef FORCE_EQUAL_TIMESTEPS
-    return; /* no wakeups if all particles are on the same timestep */
-#endif
-    int i, n, max_time_bin_active, bin, binold, prev, next; long long ntot;
-    integertime dt_bin, ti_next_for_bin, ti_next_kick, ti_next_kick_global;
-
-    /* find the next kick time */
-    for(n = 0, ti_next_kick = TIMEBASE; n < TIMEBINS; n++)
-    {
-        if(TimeBinCount[n])
-        {
-            if(n > 0)
-            {
-                dt_bin = GET_INTEGERTIME_FROM_TIMEBIN(n);
-                ti_next_for_bin = (All.Ti_Current / dt_bin) * dt_bin + dt_bin;	/* next kick time for this timebin */
-            }
-            else {dt_bin = 0; ti_next_for_bin = All.Ti_Current;}
-            if(ti_next_for_bin < ti_next_kick) {ti_next_kick = ti_next_for_bin;}
-        }
+    StepControlReduction next{0, {-step_local_next_kick(), 0, 0}, 0};
+    gizmo_reduce_step_control(next);
+    return -next.max[0];
+#else
+    int floor = TIMEBINS;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(TimeBinActive[b] && TimeBinCount[b] > 0) {floor = b; break;}
     }
-
-    MPI_Allreduce(&ti_next_kick, &ti_next_kick_global, 1, MPI_TYPE_TIME, MPI_MIN, MPI_COMM_WORLD);
+    StepControlReduction wake{0, {-step_local_next_kick(), NeedToWakeupParticles_local, -floor}, 0};
+    gizmo_reduce_step_control(wake);
+    const integertime ti_next_kick_global = -wake.max[0];
 
     PRINT_STATUS("Predicting next timestep: %g", (ti_next_kick_global - All.Ti_Current) * All.Timebase_interval);
-    max_time_bin_active = 0;
-    /* get the highest bin, that is active next time */
-    for(n = 0; n < TIMEBINS; n++)
-    {
-        dt_bin = (((integertime) 1) << n);
-        if((ti_next_kick_global % dt_bin) == 0) {max_time_bin_active = n;}
+    NeedToWakeupParticles = wake.max[1];
+    if(!NeedToWakeupParticles) {
+        NeedToWakeupParticles_local = 0;
+        return ti_next_kick_global;
     }
 
-    /* move the particle into the highest bin, that is active in the next timestep and that is lower than its last timebin */
-    bin = 0; for(n = 0; n < TIMEBINS; n++) {if(TimeBinCount[n] > 0) {bin = n; break;}}
-    n = 0;
-
-    MPI_Allreduce(&NeedToWakeupParticles_local, &NeedToWakeupParticles, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process processes wakeups then they all should, just in case a woke particle gets swapped to another process before we get here
-
+    int max_time_bin_active = 0;
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(ti_next_kick_global % (((integertime)1) << b) == 0) {max_time_bin_active = b;}
+    }
     int wakeup_bin_offset = 0;
-    while(((integertime)1 << wakeup_bin_offset) < (integertime)WAKEUP) wakeup_bin_offset++;
+    while(((integertime)1 << wakeup_bin_offset) < (integertime)WAKEUP) {wakeup_bin_offset++;}
 
-    if(NeedToWakeupParticles){
-	/* Floor for positive (relative) wakeup: the lowest currently-OCCUPIED
-	 * and ACTIVE bin (global across ranks). Without this floor, repeated
-	 * a-wakes-b-wakes-c shells of relative wakeup can drive bins below
-	 * anything currently being processed (waker_bin - offset cascades down
-	 * each generation). The floor caps relative wakeup at the most-aggressive
-	 * bin already in flight, preventing the multiplicative cascade while
-	 * preserving legitimate hydro-style subcycle wakeups in [floor, max]. */
-	int local_lowest_occupied_active_bin = TIMEBINS;
-	for(int nb = 0; nb < TIMEBINS; nb++) {   /* own index: n is the woken-particle counter, zeroed above */
-	    if(TimeBinActive[nb] && TimeBinCount[nb] > 0) {
-	        local_lowest_occupied_active_bin = nb;
-	        break;
-	    }
-	}
-	int lowest_occupied_active_bin = TIMEBINS;
-	MPI_Allreduce(&local_lowest_occupied_active_bin, &lowest_occupied_active_bin,
-	              1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    int i, n = 0, bin, binold, prev, next;
+    /* Cap relative wakeups at the lowest occupied and active bin. This keeps
+     * successive neighbourhood shells from ratcheting down the timestep. */
+    const int lowest_occupied_active_bin = -wake.max[2];
 
         if(step_commit_wakeups(max_time_bin_active, lowest_occupied_active_bin, wakeup_bin_offset, &n)) {
             NumForceUpdate += n;
@@ -1034,12 +1021,18 @@ void process_wake_ups(void)
 	    }
 	}
         }
-    }
 
-    sumup_large_ints(1, &n, &ntot);
-    if(ThisTask == 0) {if(ntot > 0) {printf("%d%09d particles activated (in wakeup check).\n", (int) (ntot / 1000000000), (int) (ntot % 1000000000));}}
+    /* Wakeups can change the next kick. Vote after committing them and carry
+     * both their diagnostic count and any error reported by the commit. */
+    StepControlReduction after{n, {-step_local_next_kick(), 0, 0}, 0};
+    gizmo_reduce_step_control(after);
+    if(ThisTask == 0 && after.sum > 0) {
+        printf("%d%09d particles activated (in wakeup check).\n", (int)(after.sum / 1000000000), (int)(after.sum % 1000000000));
+    }
     NeedToWakeupParticles = 0;
     NeedToWakeupParticles_local = 0;
+    return -after.max[0];
+#endif
 }
 
 /* The particles the last process_wake_ups moved to a shorter step, and how many.  A wake-up changes how
