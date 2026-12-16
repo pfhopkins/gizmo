@@ -45,7 +45,7 @@ TIME_MAX = 8.0e-5
 DEEP_PC = 2.0
 N_TARGET, N_FACTOR, R_MAX_PC, LEDGER_BAR = 64, 3.0, 1.3, 1e-12
 RUN_TIMEOUT = 3600  # s
-RECV = re.compile(r"^TEST_KICK_FLOOR_DUMP recv step (\d+) t (\S+) ID (\d+) site 5 bin -?\d+ active \d u \S+ vsig \S+ h \S+ m \S+$")
+RECV = re.compile(r"TEST_KICK_FLOOR_DUMP recv step (\d+) t (\S+) ID (\d+) site 5 bin -?\d+ active \d u \S+ vsig \S+ h \S+ m \S+$")  # searched, not matched: another rank can write in front of the line
 
 
 def make_ics(fname):
@@ -121,7 +121,7 @@ def run():
                               star=f["PartType4/Coordinates"][0] * 1e3, nstar=len(f["PartType4/ParticleIDs"])))
     steps = {}
     for l in text.splitlines():
-        m = RECV.match(l)
+        m = RECV.search(l)
         if m:
             steps.setdefault(int(m.group(1)), dict(t=float(m.group(2)), ids=set()))["ids"].add(int(m.group(3)))
     rows = []
@@ -145,7 +145,7 @@ def run():
     open(join(RUN, "output", "receivers.txt"), "w").write(table + "\n")
     print(table)
     return dict(text=text, snaps=snaps, rows=rows, ledger=ledger, recv_lines=sum(1 for l in text.splitlines() if "TEST_KICK_FLOOR_DUMP recv" in l),
-                recv_parsed=sum(1 for l in text.splitlines() if RECV.match(l)))
+                recv_parsed=sum(1 for l in text.splitlines() if RECV.search(l)))
 
 
 def test_run_and_star_track(run):
