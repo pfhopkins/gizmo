@@ -77,8 +77,6 @@ double Ewaldcount, Costtotal;
 long long N_nodesinlist;
 int Ewald_iter;			/* global in file scope, for simplicity */
 extern "C" void gpu_gravity_walk_stats(double *walk_s, double *walk_work, int *n_active);
-extern "C" double gpu_gravity_work_scale(void);
-extern "C" void gpu_gravity_work_scale_update(double calibrated_scale);
 static long long gravity_call_count = 0;
 static double walk_s_acc = 0.0;
 static double walk_work_acc = 0.0;
@@ -277,6 +275,19 @@ void hermite_ghost_table_release(void)
 void gravity_tree(void)
 {
     gravity_call_count++;
+    if(gravity_call_count == 1 && ThisTask == 0) {
+        /* On a discrete-HBM GPU a small gravity walk is a latency-bound pointer chase (~15 ms for
+         * 17 targets at ~4000 interactions each, against < 1 ms on one host core): the paired M13
+         * replay forcing it to the device ran walk+wait 127 s against 29 s at the default 1024
+         * (+35% total). Warn only; the routing is the configured one. */
+        const int grav_host_walk_below = gizmo_gpu_offload_min_count(GPU_OFFLOAD_GRAVITY_WALK);
+        if(grav_host_walk_below < 64 && !gizmo_gpu_memory_is_host_coherent()) {
+            printf("WARNING: the gravity tree walk goes to the device from %d rank-local active candidates "
+                   "(GravityHostWalkBelowActive); on a discrete-HBM GPU walks below ~1024 candidates are latency-bound "
+                   "and measured several times slower than the host walk.\n", grav_host_walk_below);
+            fflush(stdout);
+        }
+    }
     /* initialize variables */
     int i, j, iter; i = 0; j = 0; iter = 0;
     double t0, t1, timeall = 0, timetree1 = 0, timetree2 = 0, timewait2 = 0;
@@ -1086,27 +1097,28 @@ gravity_walk_attempt:
         double sample_local[4] = {walk_s_acc, walk_work_acc, walk_active_acc, (double) n_elig_calls};
         double sample_global[4] = {0.0};
         MPI_Allreduce(sample_local, sample_global, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        const double scale_local = gpu_gravity_work_scale();
-        double extrema_local[4] = {walk_s_acc, walk_active_acc,
-                                   scale_local, -scale_local};
-        double extrema_global[4] = {0.0, 0.0, 0.0, 0.0};
-        MPI_Allreduce(extrema_local, extrema_global, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        const double neligible = sample_global[3];
-        const double mean_walk = (NTask > 0) ? sample_global[0] / (double) NTask : 0.0;
-        const double walk_imbal = (mean_walk > 0.0) ? extrema_global[0] / mean_walk : 0.0;
-        /* Deadband (<1.10x): avoid churning domain boundaries on small GPU timing noise. */
-        if(neligible > 0.0 && walk_s_acc > 0.0 && walk_work_acc > 0.0 && walk_imbal >= 1.10 &&
-           sample_global[1] > 0.0 && sample_global[0] > 0.0) {
-            const double rank_rate = walk_s_acc / walk_work_acc;
-            const double global_rate = sample_global[0] / sample_global[1];
-            gpu_gravity_work_scale_update(rank_rate / global_rate);
-        }
+        /* Report-only: the walk and target extremes with the ranks that hold them, and the per-target
+         * walk rate, so an audit can tell a target-count skew (act imbalance > walk imbalance, loaded
+         * ranks cheaper per target) from a rate skew. Nothing here feeds back into GravWork. */
+        struct {double v; int r;} ext_local[3], ext_global[3];
+        ext_local[0].v = walk_s_acc; ext_local[1].v = walk_active_acc;
+        ext_local[2].v = (walk_active_acc > 0.0) ? walk_s_acc / walk_active_acc : 0.0;
+        for(int k = 0; k < 3; k++) {ext_local[k].r = ThisTask;}
+        MPI_Allreduce(ext_local, ext_global, 3, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
         if(ThisTask == 0) {
+            const double neligible = sample_global[3];
+            const double mean_walk = (NTask > 0) ? sample_global[0] / (double) NTask : 0.0;
             const double mean_active = (NTask > 0) ? sample_global[2] / (double) NTask : 0.0;
-            printf("..grav_imbal (calls=%lld, n_elig_calls=%.0f): walk_ms max/mean=%.2f/%.2f (%.2fx) | act max/mean=%.0f/%.0f | scale min/max=%.2f/%.2f\n",
-                   gravity_call_count, neligible, 1.0e3 * extrema_global[0], 1.0e3 * mean_walk,
-                   walk_imbal,
-                   extrema_global[1], mean_active, -extrema_global[3], extrema_global[2]);
+            const double walk_imbal = (mean_walk > 0.0) ? ext_global[0].v / mean_walk : 0.0;
+            const double act_imbal = (mean_active > 0.0) ? ext_global[1].v / mean_active : 0.0;
+            const double mean_rate = (sample_global[2] > 0.0) ? sample_global[0] / sample_global[2] : 0.0;
+            const double rate_imbal = (mean_rate > 0.0) ? ext_global[2].v / mean_rate : 0.0;
+            printf("..grav_imbal (calls=%lld, n_elig_calls=%.0f): walk_ms max/mean=%.2f/%.2f (%.2fx, r%d) | act max/mean=%.0f/%.0f (%.2fx, r%d) | us/target max/mean=%.3f/%.3f (%.2fx, r%d) | act/walk imbal=%.2f\n",
+                   gravity_call_count, neligible,
+                   1.0e3 * ext_global[0].v, 1.0e3 * mean_walk, walk_imbal, ext_global[0].r,
+                   ext_global[1].v, mean_active, act_imbal, ext_global[1].r,
+                   1.0e6 * ext_global[2].v, 1.0e6 * mean_rate, rate_imbal, ext_global[2].r,
+                   (walk_imbal > 0.0) ? act_imbal / walk_imbal : 0.0);
             fflush(stdout);
         }
         walk_s_acc = 0.0;
@@ -1215,13 +1227,8 @@ gravity_walk_attempt:
             }} fprintf(FdTimings, "\n");
         fflush(FdTimings);
     }
-    {
-        /* With the calibration active, GPU GravWork is intentionally a bounded
-         * scheduling weight rather than the raw interaction count. Keep the
-         * legacy consistency check for its unscaled case only. */
-        if(sum_costtotal > 0 && fabs(gpu_gravity_work_scale() - 1.0) < 1.0e-12) {
-            PRINT_STATUS(" ..relative error in the total number of tree-gravity interactions = %g", (sum_costtotal - sum_costtotal_new) / sum_costtotal);
-        }
+    if(sum_costtotal > 0) {
+        PRINT_STATUS(" ..relative error in the total number of tree-gravity interactions = %g", (sum_costtotal - sum_costtotal_new) / sum_costtotal);
     }
 #endif
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE

@@ -84,35 +84,19 @@ extern int Ewald_iter;
 extern double Costtotal;
 
 /* The measured walk sample is consumed by gravtree.cc after the existing
- * gravity-call reductions. Only the domain-decomposition hint is scaled. */
+ * gravity-call reductions, for the ..grav_imbal report only.  GravWork records
+ * the raw interaction count: a per-rank rate calibration applied to every
+ * particle on the rank fed back into the decomposition (a loaded rank walks
+ * cheaper per interaction, so its work was understated and it was given more). */
 static double g_gpu_gravity_walk_s = 0.0;
 static double g_gpu_gravity_walk_work = 0.0;
 static int    g_gpu_gravity_walk_active = 0;
-static double g_gpu_gravwork_scale = 1.0;
 
 extern "C" void gpu_gravity_walk_stats(double *walk_s, double *walk_work, int *n_active)
 {
     if(walk_s) {*walk_s = g_gpu_gravity_walk_s;}
     if(walk_work) {*walk_work = g_gpu_gravity_walk_work;}
     if(n_active) {*n_active = g_gpu_gravity_walk_active;}
-}
-
-extern "C" double gpu_gravity_work_scale(void)
-{
-    return (NTask == 1) ? 1.0 : g_gpu_gravwork_scale;
-}
-
-extern "C" void gpu_gravity_work_scale_update(double calibrated_scale)
-{
-    if(NTask == 1) {g_gpu_gravwork_scale = 1.0; return;}
-    if(!std::isfinite(calibrated_scale) || calibrated_scale <= 0.0) {return;}
-    if(calibrated_scale < 0.5) {calibrated_scale = 0.5;}
-    if(calibrated_scale > 2.0) {calibrated_scale = 2.0;}
-    const double next = 0.7 * g_gpu_gravwork_scale + 0.3 * calibrated_scale;
-    if(!std::isfinite(next)) {g_gpu_gravwork_scale = 1.0; return;}
-    g_gpu_gravwork_scale = next;
-    if(g_gpu_gravwork_scale < 0.5) {g_gpu_gravwork_scale = 0.5;}
-    if(g_gpu_gravwork_scale > 2.0) {g_gpu_gravwork_scale = 2.0;}
 }
 
 #ifdef PMGRID
@@ -4396,10 +4380,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
 
             ProcessedFlag[i] = 1;
             costtotal_added += d_ninter[a];
-            const double scaled_work = (double) d_ninter[a] * gpu_gravity_work_scale();
-            const int balance_work = (scaled_work >= (double) std::numeric_limits<int>::max())
-                                   ? std::numeric_limits<int>::max() : (int) (scaled_work + 0.5);
-            gravity_record_walk_work(i, balance_work);
+            gravity_record_walk_work(i, d_ninter[a]);
             gravity_last_ninter_record(i, d_ninter[a]);
 
             /* No arena mirror-update here: under UVM-canonical
