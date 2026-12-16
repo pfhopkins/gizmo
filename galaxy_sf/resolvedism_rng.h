@@ -10,6 +10,7 @@
 #define RESOLVEDISM_RNG_DRAW_SF_ACCEPT 0x5346414343455054ULL /* LYRA SF acceptance */
 #define RESOLVEDISM_RNG_DRAW_IA 0x5459504549414E4EULL       /* Type Ia hazard */
 #define RESOLVEDISM_RNG_DRAW_STOCH_IMF 0x53544F4348494D46ULL /* STOCHASTIC_IMF massive-star draw */
+#define RESOLVEDISM_RNG_DRAW_BIRTH_OFFSET 0x4249525448504F53ULL /* direction of a new star off its parent cell */
 
 static inline unsigned long long resolvedism_rng_mix64(unsigned long long z)
 {

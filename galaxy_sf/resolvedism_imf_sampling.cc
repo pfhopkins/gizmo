@@ -505,6 +505,7 @@ struct imf_grant {
 };
 static std::vector<imf_grant> IMF_Grants;
 int IMF_AccretionModeParam = 0; /* parameter IMFAccretionMode: 0 = density-based radius, 10 passes (as before); 1 = accretion radius from the enclosed mass, own cell first, one star per cell and step; 2 = full sampling with the enclosed-mass radius and cell conversion. Outside All: a restart reads it from the parameter file */
+#define IMF_BIRTH_OFFSET 0.01 /* distance of a new star from its parent cell, in the cell's kernel radius */
 int IMF_CellsConvertedThisCall = 0; /* global count of cells a star took completely in the last call: they are removed by a rearrange */
 static std::vector<double> IMF_ParentTake; /* modes 1, 2: code mass the star takes from its own cell (IMF_AccretionMode 2 pass) */
 static std::vector<imf_star_key> IMF_Owner; /* mode 1: the one star a gas cell gave to in this call */
@@ -1251,10 +1252,13 @@ void assign_stellar_masses(void)
     int nimf = 0;
     int n_failed_draws = 0; double m_failed_drawn = 0; /* draws undone this call */
     std::vector<imf_star_key> failed_mine; std::vector<int> failed_index;
+    int birth_parent = -1, birth_sibling = 0; /* which star of its parent cell in this call, from 0 (the stars of one cell are spawned in a row) */
 
     for(i = 0; i < NumPart; i++)
     {
         if(!STELLA_OWNS_STAR(P[i]) || P[i].sampled != 0 || P[i].MstarSampleIMF[0] <= 0) continue;
+        birth_sibling = ((int)P[i].MstarSampleIMF[1] == birth_parent) ? birth_sibling + 1 : 0; birth_parent = (int)P[i].MstarSampleIMF[1];
+        int birth_placed = 0; double birth_dist = 0;
 
         double M_drawn = P[i].MstarSampleIMF[0]; /* solar masses */
         double mass_acc = IMF_MassAccreted[i];
@@ -1297,6 +1301,17 @@ void assign_stellar_masses(void)
             for(k=0;k<3;k++) P[i].Vel[k] = IMF_MomAccreted[i*3+k] / mass_acc;
             if(IMF_AccretionModeParam == 1) {for(k=0;k<3;k++) {P[i].Pos[k] += IMF_PosAccreted[i*3+k] / mass_acc;}} /* mode 1: the star sits at the centre of mass of its gas (before the tree insertion below) */
             force_raise_motion_bound(i);
+        }
+        { /* no star stays on its surviving parent cell or on an earlier star of that cell: set off by IMF_BIRTH_OFFSET kernel radii (at least what the tree resolves, as for split cells), the star only */
+            int ip = (int)P[i].MstarSampleIMF[1];
+            if(P[ip].Mass > 0 || birth_sibling > 0) {
+                unsigned long long rs = resolvedism_rng_mix64(resolvedism_rng_seed(i, RESOLVEDISM_RNG_DRAW_BIRTH_OFFSET) ^ (unsigned long long)birth_sibling); /* the sibling number: identities repeat after 31 spawns of one cell */
+                double c = 2. * resolvedism_rng_uniform(&rs) - 1., s = sqrt(DMAX(0., 1. - c * c)), phi = 2. * M_PI * resolvedism_rng_uniform(&rs);
+                birth_dist = DMAX(IMF_BIRTH_OFFSET * P[ip].KernelRadius, 2. * EPSILON_FOR_TREERND_SUBNODE_SPLITTING * DMAX(ForceSoftening_KernelRadius(ip), ForceSoftening_KernelRadius(i)));
+                P[i].Pos[0] += birth_dist * s * cos(phi); P[i].Pos[1] += birth_dist * s * sin(phi); P[i].Pos[2] += birth_dist * c;
+                birth_placed = 1;
+            }
+            (void) birth_placed; (void) birth_dist;
         }
         ESTEP_BOOK(EBK_IMF_KIN, 0.5 * P[i].Mass * P[i].Vel.norm_sq() * All.cf_a2inv); /* star kinetic energy: minus the donors' = inelastic loss */
 
@@ -1358,13 +1373,13 @@ void assign_stellar_masses(void)
         finalize_sampled_star(i, M_drawn);
         force_add_element_to_tree(iparent, i); /* deferred tree insertion beside the parent cell */
 #ifdef STELLA_SELFCHECK
-        { /* star linked beside its co-located parent; the parent itself may have drifted out of its build-time leaf */
-            int no = Father[i], same = (no >= All.MaxPart && no == Father[iparent]); double dmax = 0;
-            for(k = 0; k < 3 && same; k++) {
-                if(P[i].Pos[k] != P[iparent].Pos[k]) {same = 0;}
-                dmax = DMAX(dmax, fabs(P[i].Pos[k] - Nodes[no].center[k]) / (0.5 * Nodes[no].len));
-            }
-            STELLA_CHECK("tree_insert", same, "ID=%llu parent=%d node=%d parent_node=%d dist_over_halflen=%g", (unsigned long long)P[i].ID, iparent, no, Father[iparent], dmax);
+        { /* star linked into its parent's node, the placement distance off a surviving parent; the parent itself may have drifted out of its build-time leaf */
+            int no = Father[i], same = (no >= All.MaxPart && no == Father[iparent]); double dmax = 0, d2 = 0;
+            for(k = 0; k < 3; k++) {d2 += (P[i].Pos[k] - P[iparent].Pos[k]) * (P[i].Pos[k] - P[iparent].Pos[k]);}
+            for(k = 0; k < 3 && same; k++) {dmax = DMAX(dmax, fabs(P[i].Pos[k] - Nodes[no].center[k]) / (0.5 * Nodes[no].len));}
+            if(birth_placed && P[iparent].Mass > 0 && !(d2 > 0 && sqrt(d2) <= (1 + 1.0e-9) * birth_dist)) {same = 0;} /* mode 1: a surviving parent gave all of the star's gas, the centre of mass is its position */
+            if(!birth_placed && P[iparent].Mass > 0) {same = 0;}
+            STELLA_CHECK("tree_insert", same, "ID=%llu parent=%d node=%d parent_node=%d dist_over_halflen=%g dist_to_parent=%g placed=%d", (unsigned long long)P[i].ID, iparent, no, Father[iparent], dmax, sqrt(d2), birth_placed);
             n_selfcheck_tree++;
         }
 #endif
