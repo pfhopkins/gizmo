@@ -1585,13 +1585,20 @@ void cr_update_sigma_sfr(void)
     for(i = 0; i < NumPart; i++) {
         if(P[i].Type != 4) continue;
         double age_myr = evaluate_stellar_age_Gyr(i) * 1000.0;
-        if(age_myr < 0 || age_myr > CR_SIGMA_SFR_AGE_MYR) continue; /* hard cut, plain mass sum */
+        if(age_myr < 0 || age_myr > CR_SIGMA_SFR_AGE_MYR) continue; /* hard cut, plain sum of birth masses */
         double dx = P[i].Pos[0] - cr_ring_centre[0], dy = P[i].Pos[1] - cr_ring_centre[1];
         double R = sqrt(dx*dx + dy*dy) * UNIT_LENGTH_IN_KPC;
         j = (int)(R / CR_SIGMA_SFR_ANN_STEP_KPC);
         if(j < 0) j = 0;
         if(j >= nfine) continue;
-        fine[(size_t)j] += P[i].Mass * UNIT_MASS_IN_SOLAR;
+        double m_birth = P[i].Mass * UNIT_MASS_IN_SOLAR; /* birth mass [Msun]: the slot after IMF accretion, else the IMF draw, else the present mass */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        if(P[i].MstarSampleIMF[0] > 0) {m_birth = P[i].MstarSampleIMF[0];}
+#if (N_STELLAR_MASS >= 5)
+        if(P[i].MstarSampleIMF[4] > 0) {m_birth = P[i].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR;}
+#endif
+#endif
+        fine[(size_t)j] += m_birth;
     }
     MPI_Allreduce(MPI_IN_PLACE, fine.data(), nfine, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
