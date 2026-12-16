@@ -784,7 +784,11 @@ int gpu_domain_update_export_order(const unsigned long long *order, int n)
 /* One direct exchange: send keys in export order, then the received keys (gas rows, then the others). */
 static int g_xch_nsend = 0, g_xch_nrecv = 0, g_xch_nrecv_gas = 0, g_xch_gas_base = 0, g_xch_other_base = 0;
 static int g_xch_max_slices = 0, g_xch_nrecvs = 0;
-static const struct DomainMigrationSlice *g_xch_recv_table = nullptr;   /* device; set by the last encode */
+/* The active descriptor upload is leased until its kernel finishes. */
+static int g_xch_nsends = 0;
+static int64_t g_xch_send_words = 0, g_xch_recv_words = 0;
+static const int64_t *g_xch_send_prefix = nullptr;
+static const struct DomainMigrationSlice *g_xch_recv_table = nullptr;
 static const int64_t *g_xch_recv_prefix = nullptr;                       /* device word prefix of that table */
 static std::vector<unsigned char> g_xdesc_host;
 
@@ -807,7 +811,7 @@ static size_t dd_cache_rounded_bytes(size_t n)
 int gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, int nrecv_gas,
                               int gas_base, int other_base, int max_slices)
 {
-    g_xch_max_slices = g_xch_nrecvs = 0;
+    g_xch_max_slices = g_xch_nsends = g_xch_nrecvs = 0;
     g_xch_recv_table = nullptr; g_xch_recv_prefix = nullptr;
     if(nsend < 0 || nrecv < 0 || nrecv_gas < 0 || nrecv_gas > nrecv || max_slices <= 0 || (nsend && !send_keys)) {return 0;}
     if(nsend && (g_order_m != nsend || g_order_n != NumPart)) {return 0;}   /* the wire gathers through the current export order */
@@ -843,18 +847,14 @@ static bool dd_xslice_ok(const struct DomainMigrationSlice &s, bool recv, int nt
                   (long long) s.first + c <= (long long) g_xch_other_base + (g_xch_nrecv - g_xch_nrecv_gas));
 }
 
-int gpu_domain_exchange_encode(const struct DomainMigrationSlice *sends, int nsends,
-                               const struct DomainMigrationSlice *recvs, int nrecvs,
-                               unsigned char *window_send, bool remapped)
+int gpu_domain_exchange_prepare(const struct DomainMigrationSlice *sends, int nsends,
+                                const struct DomainMigrationSlice *recvs, int nrecvs)
 {
-    using WP = DdWord<struct particle_data>::type;
-    using WC = DdWord<struct gas_cell_data>::type;
-    using WK = DdWord<peanokey>::type;
     constexpr int64_t NWP = DdWord<struct particle_data>::count;
     constexpr int64_t NWC = DdWord<struct gas_cell_data>::count;
     constexpr int64_t NWK = DdWord<peanokey>::count;
-    g_xch_nrecvs = 0; g_xch_recv_table = nullptr; g_xch_recv_prefix = nullptr;
-    if(nsends < 0 || nrecvs < 0 || nsends > g_xch_max_slices || nrecvs > g_xch_max_slices || (nsends && !window_send)) {return 0;}
+    g_xch_nsends = g_xch_nrecvs = 0;
+    if(nsends < 0 || nrecvs < 0 || nsends > g_xch_max_slices || nrecvs > g_xch_max_slices) {return 0;}
     if(!nsends && !nrecvs) {return 1;}
     const int ntask = NTask;
     /* Host table, one upload: send slices | recv slices | send word prefix | recv word prefix. */
@@ -880,27 +880,45 @@ int gpu_domain_exchange_encode(const struct DomainMigrationSlice *sends, int nse
     const int64_t send_words = prefix(sends, nsends, false, off_sp);
     const int64_t recv_words = prefix(recvs, nrecvs, true, off_rp);
     if(send_words < 0 || recv_words < 0) {return 0;}
-    /* The wire record leaves with its export flags cleared, as the host pass clears them before it copies. */
-    const int64_t type_byte = (int64_t) ((const unsigned char *) &P[0].Type - (const unsigned char *) P);
-    const int64_t type_word = type_byte / (int64_t) sizeof(WP), type_in = type_byte - type_word * (int64_t) sizeof(WP);
-    if(type_in + (int64_t) sizeof(DdTypeField) > (int64_t) sizeof(WP)) {return 0;}
-
+    using WP = DdWord<struct particle_data>::type;
+    static_assert(offsetof(struct particle_data, Type) % sizeof(WP) + sizeof(DdTypeField) <= sizeof(WP),
+                  "the particle Type field must fit in one wire word");
     unsigned char *d = (unsigned char *) g_xdesc.p;
     try {gizmo_gpu_copy_to_device(d, h, total);}
     catch(...) {dd_recover(); return 0;}
-    const auto *tab = (const struct DomainMigrationSlice *) d;
-    const auto *pre = (const int64_t *) (d + off_sp);
+    g_xch_send_prefix = (const int64_t *) (d + off_sp);
     g_xch_recv_table = (const struct DomainMigrationSlice *) (d + off_recv);
     g_xch_recv_prefix = (const int64_t *) (d + off_rp);
+    g_xch_nsends = nsends;
     g_xch_nrecvs = nrecvs;
-    if(!nsends) {return 1;}
+    g_xch_send_words = send_words;
+    g_xch_recv_words = recv_words;
+    return 1;
+}
 
+int gpu_domain_exchange_encode(unsigned char *window_send, bool remapped, bool async)
+{
+    using WP = DdWord<struct particle_data>::type;
+    using WC = DdWord<struct gas_cell_data>::type;
+    using WK = DdWord<peanokey>::type;
+    constexpr int64_t NWP = DdWord<struct particle_data>::count;
+    constexpr int64_t NWC = DdWord<struct gas_cell_data>::count;
+    constexpr int64_t NWK = DdWord<peanokey>::count;
+    if(!g_xch_nsends) {return 1;}
+    if(!window_send) {return 0;}
+    /* Clear the export flags on the wire, as the host pass does before copying. */
+    constexpr int64_t type_word = offsetof(struct particle_data, Type) / sizeof(WP);
+    constexpr int64_t type_in = offsetof(struct particle_data, Type) % sizeof(WP);
+    const auto *tab = (const struct DomainMigrationSlice *) g_xdesc.p;
+    const auto *pre = g_xch_send_prefix;
+    const int ntask = NTask;
     const unsigned long long *order = (const unsigned long long *) g_bulk.p;
     const unsigned char *pb = (const unsigned char *) P, *cb = (const unsigned char *) CellP;
     const unsigned char *kb = (const unsigned char *) g_xkeys.p;
     unsigned char *win = window_send;
-    const int ns = nsends;
-    if(!dd_for_async("gpu_domain_exchange_encode", DdIdx64(0, send_words), KOKKOS_LAMBDA(const int64_t t) {
+    const int ns = g_xch_nsends;
+    const DdExec exec;
+    if(!dd_for_async("gpu_domain_exchange_encode", DdIdx64(exec, 0, g_xch_send_words), KOKKOS_LAMBDA(const int64_t t) {
         int lo = 0, hi = ns;
         while(hi - lo > 1) {const int mid = lo + (hi - lo) / 2; if(pre[mid] <= t) {lo = mid;} else {hi = mid;}}
         const struct DomainMigrationSlice s = tab[lo];
@@ -938,10 +956,10 @@ int gpu_domain_exchange_encode(const struct DomainMigrationSlice *sends, int nse
         memcpy(&tmp, kb + (((int64_t) s.first + j) * NWK + w) * (int64_t) sizeof(WK), sizeof(WK));
         memcpy(out + s.key_offset + (j * NWK + w) * (int64_t) sizeof(WK), &tmp, sizeof(WK));
     })) {return 0;}
-    return dd_fence("gpu_domain_exchange_encode", send_words) ? 1 : 0;
+    return async || dd_fence("gpu_domain_exchange_encode", g_xch_send_words);
 }
 
-int gpu_domain_exchange_decode(int nrecvs, const unsigned char *window_recv)
+int gpu_domain_exchange_decode(const unsigned char *window_recv, bool async)
 {
     using WP = DdWord<struct particle_data>::type;
     using WC = DdWord<struct gas_cell_data>::type;
@@ -949,19 +967,18 @@ int gpu_domain_exchange_decode(int nrecvs, const unsigned char *window_recv)
     constexpr int64_t NWP = DdWord<struct particle_data>::count;
     constexpr int64_t NWC = DdWord<struct gas_cell_data>::count;
     constexpr int64_t NWK = DdWord<peanokey>::count;
-    if(!nrecvs) {return 1;}
-    if(nrecvs != g_xch_nrecvs || !g_xch_recv_table || !g_xch_recv_prefix || !window_recv) {return 0;}
-    int64_t recv_words = 0;
-    memcpy(&recv_words, g_xdesc_host.data() + (g_xdesc_host.size() - sizeof(int64_t)), sizeof(recv_words));
+    if(!g_xch_nrecvs) {return 1;}
+    if(!window_recv) {return 0;}
     const auto *tab = g_xch_recv_table;
     const auto *pre = g_xch_recv_prefix;
     unsigned char *pb = (unsigned char *) P, *cb = (unsigned char *) CellP;
     unsigned char *kb = (unsigned char *) g_xkeys.p;
-    const int ntask = NTask, nr = nrecvs;
+    const int ntask = NTask, nr = g_xch_nrecvs;
     const int64_t gas_key0 = g_xch_nsend - (int64_t) g_xch_gas_base;
     const int64_t other_key0 = (int64_t) g_xch_nsend + g_xch_nrecv_gas - (int64_t) g_xch_other_base;
     const unsigned char *win = window_recv;
-    if(!dd_for_async("gpu_domain_exchange_decode", DdIdx64(0, recv_words), KOKKOS_LAMBDA(const int64_t t) {
+    const DdExec exec;
+    if(!dd_for_async("gpu_domain_exchange_decode", DdIdx64(exec, 0, g_xch_recv_words), KOKKOS_LAMBDA(const int64_t t) {
         int lo = 0, hi = nr;
         while(hi - lo > 1) {const int mid = lo + (hi - lo) / 2; if(pre[mid] <= t) {lo = mid;} else {hi = mid;}}
         const struct DomainMigrationSlice s = tab[lo];
@@ -990,7 +1007,35 @@ int gpu_domain_exchange_decode(int nrecvs, const unsigned char *window_recv)
         memcpy(&tmp, in + s.key_offset + (j * NWK + w) * (int64_t) sizeof(WK), sizeof(WK));
         memcpy(kb + ((k + (gas ? gas_key0 : other_key0)) * NWK + w) * (int64_t) sizeof(WK), &tmp, sizeof(WK));
     })) {return 0;}
-    return dd_fence("gpu_domain_exchange_decode", recv_words) ? 1 : 0;
+    return async || dd_fence("gpu_domain_exchange_decode", g_xch_recv_words);
+}
+
+/* Encode/decode use this same default execution-space instance. There is one
+ * outstanding kernel, so querying the stream requires no event or extra stream. */
+int gpu_domain_exchange_query(bool block)
+{
+    const DdExec exec;
+    if(!block)
+    {
+#if defined(KOKKOS_ENABLE_HIP) && defined(__HIPCC__)
+        const auto status = hipStreamQuery(exec.hip_stream());
+        if(status == hipErrorNotReady) {return 0;}
+        if(status != hipSuccess) {dd_recover(); return -1;}
+#elif defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__)
+        const auto status = cudaStreamQuery(exec.cuda_stream());
+        if(status == cudaErrorNotReady) {return 0;}
+        if(status != cudaSuccess) {dd_recover(); return -1;}
+#else
+        try {exec.fence("gpu_domain_exchange");}
+        catch(...) {dd_recover(); return -1;}
+#endif
+    }
+    else
+    {
+        try {exec.fence("gpu_domain_exchange");}
+        catch(...) {dd_recover(); return -1;}
+    }
+    return gizmo_gpu_check_last_error("gpu_domain_exchange", 0) == 0 ? 1 : -1;
 }
 
 int gpu_domain_exchange_recv_keys(peanokey *gas_dst, int nrecv_gas, peanokey *other_dst, int nrecv_other)
