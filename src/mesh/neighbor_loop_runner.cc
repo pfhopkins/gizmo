@@ -8354,7 +8354,8 @@ constexpr size_t nlr_packet_member_state_bytes(void)
  * walks the whole batch flat.  Every allocation happens before the launch, so nothing a packet publishes is
  * ever followed by a refusal. */
 template <class Client>
-static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int **member_failed_out)
+static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int **member_failed_out,
+                                  const Kokkos::DefaultExecutionSpace *independent_wait = nullptr)
 {
     const int M = cl.n_total;
     /* an unfilled view is the flat walk's to report: it stops the run on it */
@@ -8393,12 +8394,29 @@ static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int
     f.member_failed = w.member_failed; f.failed_by_reason = w.failed_by_reason;
     f.top_rank = top_rank; f.top_rank_span = top_rank_span;
     int *mf = w.member_failed, *fr = w.failed_by_reason;
-    gizmo_gpu_kernel_launch("ngl_packet_clear", M, KOKKOS_LAMBDA(int k) {
+    const auto clear = KOKKOS_LAMBDA(int k) {
         mf[k] = 0;
         if(k < MODE_D_PACKET_FAIL_REASONS) {fr[k] = 0;}
-    });
+    };
+    if(independent_wait) {
+        gizmo_gpu_kernel_launch_async(*independent_wait, "ngl_packet_clear", M, clear, __FILE__, __LINE__);
+        independent_wait->fence("ngl_packet_clear");
+    } else {
+        gizmo_gpu_kernel_launch("ngl_packet_clear", M, clear);
+    }
     if(M < MODE_D_PACKET_FAIL_REASONS) {for(int k = M; k < MODE_D_PACKET_FAIL_REASONS; k++) {fr[k] = 0;}}
-    gizmo_gpu_team_kernel_launch(label, league, q, f.plan.bytes, f);
+    if(independent_wait) {
+        Kokkos::TeamPolicy<> policy(*independent_wait, league, q, 1);
+        policy.set_scratch_size(0, Kokkos::PerTeam(f.plan.bytes));
+        Kokkos::parallel_for(label, policy, f);
+        if(GizmoGpuEvent::error_pending()) {
+            gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous Mode D packet launch was refused",
+                                           __FILE__, __LINE__, label);
+        }
+        independent_wait->fence(label);
+    } else {
+        gizmo_gpu_team_kernel_launch(label, league, q, f.plan.bytes, f);
+    }
     /* Members to replay only when some packet gave up for a reason that replays. */
     int replay = 0;
     for(int k = 1; k < MODE_D_PACKET_FAIL_REASONS; k++) {replay += w.failed_by_reason[k];}
@@ -8500,7 +8518,8 @@ static bool nlr_mode_d_packet_evaluate(const typename Spec::DeviceContext &ctx, 
                                        const GxDeviceTreeView &tree, unsigned int type_mask, int *anomaly,
                                        const struct GxMotionTargetSet &motion_targets, const GxLeafMirrorView &leaf_mirror,
                                        const struct GxTouchedSet &mass_verdicts, int use_mass_verdict,
-                                       typename Spec::AccumData *acc_out, const int **replay)
+                                       typename Spec::AccumData *acc_out, const int **replay,
+                                       const Kokkos::DefaultExecutionSpace *independent_wait = nullptr)
 {
     auto fill = [&](auto &cl) {
         cl.ctx = ctx; cl.cs = cs; cl.ql = ql; cl.received = received; cl.replies = replies; cl.reach = reach;
@@ -8510,10 +8529,10 @@ static bool nlr_mode_d_packet_evaluate(const typename Spec::DeviceContext &ctx, 
     };
     if(leaf_mirror.pos && leaf_mirror.type) {
         NlrModeDPacketEvaluate<Spec, true> cl; fill(cl); cl.leaf_mirror = leaf_mirror;
-        return nlr_mode_d_packet_run(cl, Spec::loop_name, replay);
+        return nlr_mode_d_packet_run(cl, Spec::loop_name, replay, independent_wait);
     }
     NlrModeDPacketEvaluate<Spec, false> cl; fill(cl);
-    return nlr_mode_d_packet_run(cl, Spec::loop_name, replay);
+    return nlr_mode_d_packet_run(cl, Spec::loop_name, replay, independent_wait);
 }
 
 /* Bring current exactly the local particles a fused walk is about to reach.
@@ -8813,7 +8832,8 @@ struct NlrModeDBatch {
                          const GxDeviceTreeView& tree, unsigned int neighbor_type_mask,
                          const ActiveData *locals, int n_local, AccumData *local_accums,
                          const Envelope *received, int K, Reply *replies, int *anomaly,
-                         const Kokkos::DefaultExecutionSpace *eval_space = nullptr)
+                         const Kokkos::DefaultExecutionSpace *eval_space = nullptr,
+                         const GxLeafMirrorView *frozen_mirror = nullptr)
     {
         using ScatterData = typename Spec::ScatterData;
         static_assert(nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly,
@@ -8835,7 +8855,7 @@ struct NlrModeDBatch {
         /* All was brought current by the exchange this batch belongs to, once for the whole exchange. */
 
         const int use_mass_verdict = nlr_mode_d_keeps_mass_verdict<Spec>(true);
-        const GxLeafMirrorView record_mirror = nlr_mode_d_leaf_mirror(true, tree);
+        const GxLeafMirrorView record_mirror = frozen_mirror ? *frozen_mirror : nlr_mode_d_leaf_mirror(true, tree);
         auto on_drifted_cb = [](const int *idx, int nd, void *vctx) {
             if constexpr (nlr_spec_has_mode_d_on_drifted_v<Spec>) {
                 Spec::mode_d_on_drifted(*static_cast<const typename Spec::DeviceContext *>(vctx), idx, nd);
@@ -8860,7 +8880,7 @@ struct NlrModeDBatch {
 
         const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
         const struct GxTouchedSet mass_verdicts = use_mass_verdict ? gx_touched_set_view() : GxTouchedSet{};
-        const GxLeafMirrorView leaf_mirror = nlr_mode_d_leaf_mirror(true, tree);
+        const GxLeafMirrorView leaf_mirror = frozen_mirror ? *frozen_mirror : nlr_mode_d_leaf_mirror(true, tree);
         /* A loop whose evaluation may run in packets takes them in their band; the flat walk then evaluates only the
            members of packets that gave up, or the whole batch when packets did not run. */
         bool packets_ran = false;
@@ -8869,19 +8889,20 @@ struct NlrModeDBatch {
             if(nlr_mode_d_packets_for(M, 2, true)) {
                 packets_ran = nlr_mode_d_packet_evaluate<Spec>(ctx, cs, locals, received, replies, nullptr, n_local, M, tree,
                                                                neighbor_type_mask, anomaly, motion_targets, leaf_mirror,
-                                                               mass_verdicts, use_mass_verdict, local_accums, &replay);
+                                                               mass_verdicts, use_mass_verdict, local_accums, &replay,
+                                                               frozen_mirror ? eval_space : nullptr);
             }
         }
         if(packets_ran && !replay) {return;}   /* every packet completed */
-        /* The flat walk goes on the evaluation queue, unfenced, only when no packet ran before it: packet batches run to
-         * completion on the default queue, and so does a replay after them. */
-        const Kokkos::DefaultExecutionSpace *queue = packets_ran ? nullptr : eval_space;
+        /* Keep replay on the packet queue. The window overlap path can wait
+         * on that instance alone because its concurrent local walk is flat. */
+        const Kokkos::DefaultExecutionSpace *queue = packets_ran && !frozen_mirror ? nullptr : eval_space;
         if(leaf_mirror.pos && leaf_mirror.type) {
             flat<true>(ctx, cs, tree, neighbor_type_mask, locals, n_local, local_accums, received, K, replies, anomaly,
-                       replay, motion_targets, leaf_mirror, mass_verdicts, use_mass_verdict, queue);
+                       replay, motion_targets, leaf_mirror, mass_verdicts, use_mass_verdict, queue, frozen_mirror != nullptr);
         } else {
             flat<false>(ctx, cs, tree, neighbor_type_mask, locals, n_local, local_accums, received, K, replies, anomaly,
-                        replay, motion_targets, leaf_mirror, mass_verdicts, use_mass_verdict, queue);
+                        replay, motion_targets, leaf_mirror, mass_verdicts, use_mass_verdict, queue, frozen_mirror != nullptr);
         }
     }
 
@@ -8893,7 +8914,7 @@ struct NlrModeDBatch {
                      const Envelope *received, int K, Reply *replies, int *anomaly, const int *replay,
                      const struct GxMotionTargetSet &motion_targets, const GxLeafMirrorView &leaf_mirror,
                      const struct GxTouchedSet &mass_verdicts, int use_mass_verdict,
-                     const Kokkos::DefaultExecutionSpace *queue)
+                     const Kokkos::DefaultExecutionSpace *queue, bool window_overlap)
     {
         using ScatterData = typename Spec::ScatterData;
         const int M = n_local + K;
@@ -8918,8 +8939,22 @@ struct NlrModeDBatch {
                 Reply &r = replies[kk - n_local];
                 r.origin_slot = env.origin_slot; r.origin_rank = env.origin_rank;
             };
-            if(queue) {gizmo_gpu_kernel_launch_async(*queue, Spec::loop_name, M, walk, __FILE__, __LINE__);}
-            else {gizmo_gpu_kernel_launch(Spec::loop_name, M, walk);}
+            if(window_overlap) {
+                /* Pass the functor as kernel arguments. Kokkos's default
+                 * constant-memory launch waits for the previous user of its
+                 * device-wide buffer, even across execution instances. */
+                using WindowPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                    Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+                Kokkos::parallel_for(Spec::loop_name, WindowPolicy(*queue, 0, M), walk);
+                if(GizmoGpuEvent::error_pending()) {
+                    gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous Mode D window walk launch was refused",
+                                                   __FILE__, __LINE__, Spec::loop_name);
+                }
+            } else if(queue) {
+                gizmo_gpu_kernel_launch_async(*queue, Spec::loop_name, M, walk, __FILE__, __LINE__);
+            } else {
+                gizmo_gpu_kernel_launch(Spec::loop_name, M, walk);
+            }
     }
 };
 
@@ -9243,68 +9278,145 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     g_nlr_split.d_win_bytes += ((unsigned long long) W.sent + W.received) * (q + r);
                 }
 
-                /* The common unsliced case packs one contiguous range. On an
-                 * overflow slice each nonempty peer gets its compact window span. */
-                const bool whole_send = first_slice && W.sent == peer_off[nt];
-                if(W.sent && whole_send) {
-                    mode_d_window_pack(exec, sorted, A.first_record, n_rec, snapshot, me, 0, W.sent, query_send);
-                }
-                else {
-                    for(const auto &s : W.outgoing) {
-                        mode_d_window_pack(exec, sorted, A.first_record, n_rec, snapshot, me,
-                                           peer_off[s.peer] + s.first, s.count, query_send + s.offset);
-                    }
-                }
-                if(W.sent) {exchange_fence(exec, "mode_d_window_query_ready");}
-                W.transfer(query_send, query_recv, q, false, measure_split ? &progress_s : nullptr);
-
                 const int feed = std::max(S, gizmo_gpu_lane_count());
                 constexpr bool chunk_locals = nlr_mode_d_iterates_on_device_v<Spec> &&
                     (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
                 const int with_locals = (!locals_done && (!chunk_locals || N <= feed)) ? N : 0;
                 const bool separate_locals = !locals_done && !with_locals && N;
+                int async_locals = 0;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+                if constexpr (chunk_locals && nlr_mode_d_evaluates_in_packets_v<Spec>) {
+                    /* A pair kernel can be read-only even though batch preparation
+                     * drifts P/CellP and updates the leaf mirror. The certificate
+                     * makes both walks read-only on particles, mirrors and tree. */
+                    if(separate_locals && device_queries && (W.sent || W.received) &&
+                       gizmo_full_drift_ti() == All.Ti_Current) {
+                        const int tail = N % feed;
+                        async_locals = tail && nlr_mode_d_packets_for(tail, 2, true) ? N - tail : N;
+                    }
+                }
+#endif
+                /* Resolve dirty mirror rows before either walk starts. The
+                 * full-drift certificate keeps this view current for both. */
+                const GxLeafMirrorView mirror = async_locals ? nlr_mode_d_leaf_mirror(true, tree) : GxLeafMirrorView{};
+                const GxLeafMirrorView *frozen_mirror = async_locals ? &mirror : nullptr;
+                /* Kokkos partitions create ordinary runtime streams. Use the
+                 * otherwise idle copy instance for the window work so the
+                 * local evaluation never has to serialize with the legacy
+                 * default stream. Both instances already belong to staging. */
+                const auto &window_exec = async_locals ? copy_space : exec;
+                auto window_ready = [&](const char *label) {
+                    if(!async_locals) {exchange_fence(exec, label); return;}
+                    const double t0 = measure_split ? MPI_Wtime() : 0.0;
+                    mode_d_record_copy(metadata_event, window_exec);
+                    mode_d_wait_for_copy(metadata_event);
+                    if(measure_split) {exchange_gpu_wait_s += MPI_Wtime() - t0;}
+                };
+
+                /* The common unsliced case packs one contiguous range. On an
+                 * overflow slice each nonempty peer gets its compact window span. */
+                const bool whole_send = first_slice && W.sent == peer_off[nt];
+                if(W.sent && whole_send) {
+                    mode_d_window_pack(window_exec, sorted, A.first_record, n_rec, snapshot, me, 0, W.sent, query_send);
+                }
+                else {
+                    for(const auto &s : W.outgoing) {
+                        mode_d_window_pack(window_exec, sorted, A.first_record, n_rec, snapshot, me,
+                                           peer_off[s.peer] + s.first, s.count, query_send + s.offset);
+                    }
+                }
+                if(W.sent) {window_ready("mode_d_window_query_ready");}
+                W.post(query_send, query_recv, q, false);   /* posts all receives before any send */
+
+                struct LocalEvalGuard {
+                    const Kokkos::DefaultExecutionSpace *pending = nullptr;
+                    ~LocalEvalGuard()
+                    {
+                        if(!pending) {return;}
+                        pending->fence("mode_d_window_locals_unwind");
+                        gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: Mode D window evaluation threw with a payload in flight",
+                                                       __FILE__, __LINE__, __FUNCTION__);
+                    }
+                } local_eval;
+                if(async_locals) {
+                    const double local_t0 = measure_split ? MPI_Wtime() : 0.0;
+                    local_eval.pending = &gx_mode_d_eval_space();
+                    /* Export fill has finished with a zero flag. Lend its word
+                     * to the local eval until the join so remote status and its
+                     * DMA remain separate. Local outputs never alias replies. */
+                    for(int c = 0; c < async_locals;) {
+                        const int m = std::min(feed, async_locals - c);
+                        NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot + c, m, accums + c,
+                                                      nullptr, 0, nullptr, flags + MODE_D_FLAG_FILL, local_eval.pending, frozen_mirror);
+                        c += m;
+                    }
+                    mode_d_copy_async_to_host(*local_eval.pending, host_flags + MODE_D_FLAG_FILL,
+                                              flags + MODE_D_FLAG_FILL, sizeof(int));
+                    mode_d_record_copy(gx_mode_d_eval_event(0), *local_eval.pending);
+                    if(measure_split) {device_eval_walk_s += MPI_Wtime() - local_t0;}
+                }
+                W.wait(q, false, measure_split ? &progress_s : nullptr);
+
                 const bool evaluated = W.received || with_locals;
                 const double remote_t0 = measure_split ? MPI_Wtime() : 0.0;
                 if(evaluated) {
                     NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot, with_locals, accums,
-                                                  query_recv, W.received, reply_send, flags + MODE_D_FLAG_WALK, &exec);
+                                                  query_recv, W.received, reply_send, flags + MODE_D_FLAG_WALK, &window_exec, frozen_mirror);
                 }
                 if(measure_split) {device_eval_walk_s += MPI_Wtime() - remote_t0;}
                 if(evaluated) {
-                    mode_d_copy_async_to_host(exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
-                    exchange_fence(exec, "mode_d_window_reply_ready");
-                    if(gizmo_gpu_check_last_error("mode_d_window_evaluate", W.received + with_locals)) {stop_code = 90001044;}
+                    mode_d_copy_async_to_host(window_exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
+                    window_ready("mode_d_window_reply_ready");
+                    if(!async_locals && gizmo_gpu_check_last_error("mode_d_window_evaluate", W.received + with_locals)) {
+                        stop_code = 90001044;
+                    }
                     walk_anomaly = host_flags[MODE_D_FLAG_WALK];
                     if(walk_anomaly) {stop_code = 90001044;}
                     if(stop_code && W.received) {
-                        Kokkos::parallel_for("mode_d_window_bad_reply", Kokkos::RangePolicy<>(exec, 0, W.received),
+                        Kokkos::parallel_for("mode_d_window_bad_reply", Kokkos::RangePolicy<>(window_exec, 0, W.received),
                             KOKKOS_LAMBDA(int k) {
                                 reply_send[k].origin_rank = -1;
                                 reply_send[k].origin_slot = -1;
                                 Spec::zero_accum(reply_send[k].accum);
                             });
-                        exchange_fence(exec, "mode_d_window_bad_reply_ready");
+                        window_ready("mode_d_window_bad_reply_ready");
                     }
                 }
                 W.post(reply_send, reply_recv, r, true);
-                /* The reply buffer is ready. Read-only local chunks write
-                 * separate accumulators while MPI progresses the replies. */
-                if(separate_locals && !stop_code) {
+                /* Finish any packet tail on the window queue with its
+                 * original batch shape and workspace. */
+                const bool finish_locals = separate_locals && async_locals < N && !stop_code;
+                if(finish_locals) {
                     const double local_t0 = measure_split ? MPI_Wtime() : 0.0;
-                    for(int c = 0; c < N;) {
+                    for(int c = async_locals; c < N;) {
                         const int m = std::min(feed, N - c);
                         NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, type_mask, snapshot + c, m, accums + c,
-                                                      nullptr, 0, nullptr, flags + MODE_D_FLAG_WALK, &exec);
+                                                      nullptr, 0, nullptr, flags + MODE_D_FLAG_WALK, &window_exec, frozen_mirror);
                         c += m;
                     }
                     if(measure_split) {device_eval_walk_s += MPI_Wtime() - local_t0;}
-                    mode_d_copy_async_to_host(exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
+                    mode_d_copy_async_to_host(window_exec, host_flags + MODE_D_FLAG_WALK, flags + MODE_D_FLAG_WALK, sizeof(int));
                 }
                 W.wait(r, true, measure_split ? &progress_s : nullptr);
-                if(separate_locals && !stop_code) {
-                    exchange_fence(exec, "mode_d_window_locals_done");
+                if(finish_locals) {
+                    window_ready("mode_d_window_locals_done");
                     walk_anomaly = host_flags[MODE_D_FLAG_WALK];
-                    if(gizmo_gpu_check_last_error("mode_d_window_locals", N) || walk_anomaly) {stop_code = 90001044;}
+                    if((!async_locals && gizmo_gpu_check_last_error("mode_d_window_locals", N)) || walk_anomaly) {
+                        stop_code = 90001044;
+                    }
+                }
+                if(async_locals) {
+                    const double wait_t0 = measure_split ? MPI_Wtime() : 0.0;
+                    mode_d_wait_for_copy(gx_mode_d_eval_event(0));
+                    local_eval.pending = nullptr;
+                    if(measure_split) {exchange_gpu_wait_s += MPI_Wtime() - wait_t0;}
+                    /* The device error sentinel is shared by kernels in this
+                     * translation unit. Consume it only after both queues join. */
+                    if(gizmo_gpu_check_last_error("mode_d_window_overlap", N)) {stop_code = 90001044;}
+                    if(host_flags[MODE_D_FLAG_FILL] && !stop_code) {
+                        walk_anomaly = host_flags[MODE_D_FLAG_FILL];
+                        stop_code = 90001044;
+                    }
                 }
                 locals_done = 1;
 
