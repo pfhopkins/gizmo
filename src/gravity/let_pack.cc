@@ -921,7 +921,7 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
 #endif
         }
     }
-    if(!Nodes_base) {
+    if(!Nodes_base || !gpu_gravity_tree_ensure_host_aos("let_fallback")) {
         printf("LET cover: rank %d needs host Nodes_base for the staged cover fallback. Stopping.\n", ThisTask);
         fflush(stdout);
         endrun(90001120);
@@ -4236,6 +4236,8 @@ static unsigned char *let_flat_recv_get_pinned(size_t need)
     if(g_flat_recv_pinned) {g_flat_recv_pinned_allocs++;}
     return g_flat_recv_pinned;
 }
+/* The direct decoder publishes provenance to the host as each chunk completes. */
+static bool g_foreign_remote_ids_on_host = false;
 static int g_foreign_aos_lazy = 0;
 static const void *g_foreign_aos_lazy_nodes = NULL;
 static const void *g_foreign_aos_lazy_mirror = NULL;
@@ -4267,7 +4269,7 @@ void let_ensure_foreign_aos_materialized(void)
 {
     if(!let_foreign_aos_is_lazy()) {return;}
     if(gpu_let_materialize_foreign_aos_from_soa(Numforeignnodes,
-                                                g_foreign_remote_id.empty() ? NULL : g_foreign_remote_id.data(),
+                                                (g_foreign_remote_ids_on_host || g_foreign_remote_id.empty()) ? nullptr : g_foreign_remote_id.data(),
                                                 (int)g_foreign_remote_id.size()) != 0) {
         gizmo_request_controlled_stop(7713, "LET: foreign AoS materialization failed", __FILE__, __LINE__, __FUNCTION__);
         return;
@@ -4827,10 +4829,18 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     failed = !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, true);
     MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(failed) {return LET_UNPACK_INTERNAL;}
-    if(Nodes_base) {
+    if(Nodes_base && !gpu_gravity_tree_host_aos_stale()) {
         for(int j = 0; j < n_headers; ++j) {Nodes[leaf_links[2 * j]].u.d.nextnode = leaf_links[2 * j + 1];}
     }
     Numforeignnodes = (int) foreign_needed;
+    if(Numforeignnodes && Nodes_base &&
+       (gpu_gravity_tree_aos_canonical_retired() || gpu_gravity_tree_host_aos_stale())) {
+        g_foreign_remote_ids_on_host = true;
+        g_foreign_aos_lazy = 1;
+        g_foreign_aos_lazy_nodes = Nodes_base;
+        g_foreign_aos_lazy_mirror = gpu_gravity_tree_soa()->center;
+        g_foreign_aos_lazy_generation = force_treebuild_generation() + 1;
+    }
     Numforeignnodes_highwater = std::max((long long) Numforeignnodes_highwater, foreign_needed);
     g_let_phase_t[3] = wait_s; g_let_phase_t[4] = install_s; g_let_phase_t[5] = 0;
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
@@ -4849,7 +4859,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
 /* Host cover, selection, install and repair still read the AoS tree. */
 static bool let_has_host_aos()
 {
-    return Nodes_base && Extnodes_base;
+    return Nodes_base && Extnodes_base && !gpu_gravity_tree_host_aos_stale();
 }
 
 static void let_stop_missing_host_aos(const char *operation)
@@ -4864,7 +4874,7 @@ static void let_stop_missing_host_aos(const char *operation)
 /* Outstanding pseudodata still drains in the caller, in collective order. */
 static bool let_require_host_aos(const char *operation)
 {
-    int missing = !let_has_host_aos();
+    int missing = !gpu_gravity_tree_ensure_host_aos("let_fallback") || !let_has_host_aos();
     MPI_Allreduce(MPI_IN_PLACE, &missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(missing) {let_stop_missing_host_aos(operation);}
     return !missing;
@@ -6260,6 +6270,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                              * The device decoder is the sole install; its drain reports
                              * malformed records through the existing collective status. */
                             bad = -1;
+                            g_foreign_remote_ids_on_host = false;
                             g_foreign_aos_lazy = 1;
                             g_foreign_aos_lazy_nodes = (const void *)Nodes_base;
                             const struct gpu_gravity_tree_soa_t *lazy_m = gpu_gravity_tree_soa();
@@ -6477,7 +6488,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     if(foreign_needed_out) *foreign_needed_out = 0;
     /* Defensive no-op if no foreign-node index range has been established yet -- before the
      * first tree allocation, or from a restart file that carries none. */
-    if(MaxForeignNodes <= 0) return LET_OK;
+    if(MaxForeignNodes <= 0 || NTask <= 1) return LET_OK;
 #ifdef LET_GPU_VERIFY_BITWISE
     const bool try_direct = false;
     (void)allow_direct;
@@ -6513,7 +6524,8 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
      * this all-local scalar cover keeps completeness. The shared cell predicate
      * (conservative + walk-consistent) + the self-sizing foreign arena keep it safe. */
     struct LETPerRankPayload my_payload = {};
-    const bool missing_staged_aos = !try_direct && !let_has_host_aos();
+    const bool missing_staged_aos = !try_direct &&
+        (!gpu_gravity_tree_ensure_host_aos("let_fallback") || !let_has_host_aos());
     if(!missing_staged_aos) {let_compute_local_payload(&my_payload);}
 
     /* Collectively verify local cover construction and LET_payloads arena room before
@@ -6724,11 +6736,12 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         own_topleaves.reserve(cand_leaves.size());
         const int base = All.TreeNodeIndexBase;
         std::vector<int> links;
-        if(!Nodes_base) {links.reserve(2 * cand_leaves.size());}
+        const bool host_top = let_has_host_aos();
+        if(!host_top) {links.reserve(2 * cand_leaves.size());}
         for(int i : cand_leaves) {
             const int no = DomainNodeIndex[i];
             if(no < base || no - base >= MaxNodes) {continue;}
-            if(Nodes_base) {
+            if(host_top) {
                 const int root = Nodes[no].u.d.nextnode;
                 if(root < 0 || root == Nodes[no].u.d.sibling) {continue;}
             } else {
@@ -6737,7 +6750,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
             }
             own_topleaves.push_back(i);
         }
-        if(!Nodes_base && !links.empty()) {
+        if(!host_top && !links.empty()) {
             if(!gpu_let_direct_topleaves(links.data(), (int) own_topleaves.size(), base, false, true)) {
                 own_topleaves.clear();
                 g_let_pack_oom = 1;
@@ -6894,7 +6907,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                 native_rc = let_try_pack_native(n_workers, n_cover_dest, split_all, all_payloads, own_topleaves,
                     heavy_dests, source_root, &native_output, send_per_rank, send_hdr_per_rank, send_count,
                     send_units, send_hdr_count, send_payload_bytes, &open_tests_this_build, &native_wire_bytes,
-                    true, refreshed, Nodes_base ? nullptr : device_weights.data());
+                    true, refreshed, device_weights.empty() ? nullptr : device_weights.data());
             }
             int verdict = native_rc < 0 ? 2 :
                 (native_rc != 1 || native_output.replayed || gizmo_controlled_stop_local_reason());
@@ -7579,7 +7592,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out,
 extern "C" void let_finalize_unredirected_foreign_topleaves(void)
 {
     if(MaxForeignNodes <= 0) return;   /* no foreign-node index range: nothing was imported */
-    if(!Nodes_base) {
+    if(!let_has_host_aos()) {
         if(gpu_let_finalize_device_topleaves()) {endrun(90000064);}
         return;
     }
@@ -7783,6 +7796,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     int overflow = 0;
     const int n_local = gravity_get_incomplete_import_nodes(local_nodes, 512, &overflow);
     if(n_local > 0) {let_ensure_foreign_aos_materialized();}
+    if(gizmo_controlled_stop_local_reason()) {local_ok = 0;}
     if(overflow || (gravity_incomplete_import_count() > 0 && n_local == 0)) {local_ok = 0;}
 
     std::vector<std::vector<struct LETPatchRequest>> req_by_sender;

@@ -211,6 +211,7 @@ void gpu_gravity_tree_mark_host_aos_stale(void);
  * region then).  1 = the local AoS is current.  0 = materialization failed: a controlled stop is
  * requested, the lease STAYS stale, and the caller must not read the node arrays.  Asked stale inside a
  * threaded region it hard-exits (the region's other threads would read the unwritten AoS). */
+void gpu_gravity_tree_rebind_stale_aos(void);
 int  gpu_gravity_tree_ensure_host_aos(const char *site);
 /* Per-site materialization census (rank-local): how many ensure() calls actually materialized. */
 void gpu_gravity_tree_host_aos_diag(void);
@@ -447,6 +448,7 @@ int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, int complete 
  * Nodes_base[0..n) + Extnodes_base[0..n) on device in 65536-node HBM chunks and DMAs D2H
  * directly into host-resident AoS without any GPU kernel touching Nodes_base/Extnodes_base.
  * Returns 0 on success, nonzero if declined/failed (caller falls back to direct path). */
+int gpu_tree_materialize_aos_direct(int n);
 int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type, int complete = 1);
 /* SSOT predicate: 1 when discrete non-coherent HBM GPU should keep Nodes_base/Extnodes_base
  * host-resident during force_treebuild and use staged H2D/D2H transfers instead of GPU UVM touches. */

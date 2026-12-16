@@ -919,6 +919,12 @@ extern "C" void gpu_gravity_tree_mark_host_aos_stale(void)
     g_host_aos_retired_builds++;
 }
 
+/* A foreign-slot grow preserves the canonical local SoA prefix. */
+extern "C" void gpu_gravity_tree_rebind_stale_aos(void)
+{
+    g_host_aos_stale_nodes = Nodes_base;
+}
+
 static void host_aos_count_site_(const char *site, double seconds)
 {
     g_host_aos_mat_total++;
@@ -953,27 +959,13 @@ extern "C" int gpu_gravity_tree_ensure_host_aos(const char *site)
     const double t0 = my_second();
     const int n = g_host_aos_stale_n;
     /* Every node the mirror holds for this tree, with its canonical drift/kick state. */
-    if(gpu_tree_writeback_all_to_aos_staged(n, /*include_hmax_per_type=*/1, /*complete=*/1) != 0) {
-        /* The staged copy declines when its HBM staging does not fit.  While the build that retired the AoS has
-         * not yet published its tree (no kick or drift can have touched it), the build's own direct writeback --
-         * the fallback force_treebuild took before the lease existed -- reproduces the same AoS exactly. */
-        const int unpublished = (g_host_aos_stale_gen == force_treebuild_generation() + 1);
-        int fail = !unpublished;
-        if(!fail) {
-            g_host_aos_stale = 0;   /* the band copy below skips the AoS while the lease is stale */
-            fail = gpu_topology_writeback_to_aos(0, n) != 0 || gpu_node_reset_ephemeral(n) != 0;
-            if(!fail) {gpu_moment_writeback_to_aos(n); fail = gizmo_controlled_stop_local_reason() != NULL;}
-            if(!fail) {fail = gpu_nextnode_writeback_aos(n) != 0 || gpu_topology_writeback_d_to_aos(n) != 0;}
-            if(!fail) {fail = gpu_refresh_hmax_per_type_soa(n) != 0;}
-            g_host_aos_stale = 1;   /* stale until every piece of the copy has landed */
-        }
-        if(fail) {
-            printf("Task=%d gpu_gravity_tree_ensure_host_aos(%s): materializing %d nodes from the mirror failed\n",
-                   ThisTask, site ? site : "?", n);
-            fflush(stdout);
-            gizmo_request_controlled_stop(913121, "host AoS materialization from the tree mirror failed", __FILE__, __LINE__, __FUNCTION__);
-            return 0;   /* the lease stays stale: no caller may treat the partial AoS as current */
-        }
+    if(gpu_tree_writeback_all_to_aos_staged(n, /*include_hmax_per_type=*/1, /*complete=*/1) != 0 &&
+       (gizmo_controlled_stop_local_reason() || gpu_tree_materialize_aos_direct(n) != 0)) {
+        printf("Task=%d gpu_gravity_tree_ensure_host_aos(%s): materializing %d nodes from the mirror failed\n",
+               ThisTask, site ? site : "?", n);
+        fflush(stdout);
+        gizmo_request_controlled_stop(913121, "host AoS materialization from the tree mirror failed", __FILE__, __LINE__, __FUNCTION__);
+        return 0;
     }
     g_host_aos_stale = 0;   /* from here to the next build the AoS is canonical and the legacy paths own it */
     host_aos_count_site_(site, timediff(t0, my_second()));

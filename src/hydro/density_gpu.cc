@@ -5668,7 +5668,7 @@ static void hydro_substep_launch_flux_rows(const TransportFluxExec &exec, const 
             const int *device_long_ids = long_rows.device_ids;
             Kokkos::parallel_for(long_label, team_policy, KOKKOS_LAMBDA(const TransportFluxTeam &team) {
                 auto *scratch = static_cast<TransportPairFlux *>(
-                    team.team_scratch(0).get_shmem(transport_flux_scratch_bytes));
+                    team.team_scratch(0).get_shmem((transport_flux_team_size + 1) * sizeof(TransportPairFlux)));
                 row_body(device_long_ids[team.league_rank()], TransportFluxRow{&team, scratch});
             });
             return;
@@ -5692,7 +5692,7 @@ static void hydro_substep_launch_flux_rows(const TransportFluxExec &exec, const 
                 }, Kokkos::BOr<unsigned int>(mask));
             if(!mask) {return;}
             auto *scratch = static_cast<TransportPairFlux *>(
-                team.team_scratch(0).get_shmem(transport_flux_scratch_bytes));
+                team.team_scratch(0).get_shmem((transport_flux_team_size + 1) * sizeof(TransportPairFlux)));
             for(int slot = 0; mask; slot++, mask >>= 1) {
                 if(mask & 1u) {
                     const int q = base + slot;

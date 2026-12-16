@@ -792,7 +792,7 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
         return -1;
     }
     if(!nodes_out || !nextnode_out || !father_out) {return -1;}
-    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return -1;}
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device() && !gpu_gravity_tree_host_aos_stale()) {return -1;}
     if(!Nodes_base || !Extnodes_base || !Nextnode || !Father || num_nodes <= 0 || tree_slots <= 0 || ntopleaves < 0) {return -1;}
 
     const size_t need_nodes = (size_t) num_nodes;
@@ -894,7 +894,7 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
 extern "C" int gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_nodes, const int *node_list_dev,
                                                       int n, int tree_base, int num_nodes)
 {
-    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return -1;}
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device() && !gpu_gravity_tree_host_aos_stale()) {return -1;}
     if(!dst_nodes || dst_nodes != s_mbht_nodes || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
     if(!Nodes_base || !Extnodes_base || !node_list_dev || n <= 0 || num_nodes <= 0) {return -1;}
 
@@ -907,6 +907,7 @@ extern "C" int gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_
     struct extNODE *src_ext = Extnodes_base;
     /* Host AoS retired: pack from the canonical mirror, deduping through its pass stamps. */
     const bool in_mirror = gpu_gravity_tree_mirror_canonical() && num_nodes <= gpu_gravity_tree_soa()->hmax_per_type_cap;
+    if(gpu_gravity_tree_host_aos_stale() && !in_mirror) {return -1;}
     const struct gpu_gravity_tree_soa_t soa_v = in_mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
 
     try {
@@ -968,7 +969,7 @@ extern "C" int gpu_mode_b_host_tree_publish_unique_kicks(ModeBHostNode *dst, int
 
 extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_nodes, int num_nodes, bool optional)
 {
-    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return -1;}
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device() && !gpu_gravity_tree_host_aos_stale()) {return -1;}
     if(!dst_nodes || dst_nodes != s_mbht_nodes || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
     if(!Nodes_base || !Extnodes_base || num_nodes <= 0) {return -1;}
 

@@ -433,7 +433,7 @@ void mode_b_host_tree_build(void)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
-    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device()) {return;}
+    if(!gpu_tree_node_arrays_on_device() && !gpu_tree_storage_on_device() && !gpu_gravity_tree_host_aos_stale()) {return;}
     if(!force_tree_is_allocated() || !Nodes_base || !Extnodes_base || !Nextnode || !Father ||
        Numnodestree <= 0 || All.TreeNodeIndexBase <= 0 || All.TreeParticleSlots <= 0 || NTopleaves < 0)
     {

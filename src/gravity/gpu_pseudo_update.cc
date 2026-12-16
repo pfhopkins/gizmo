@@ -38,6 +38,7 @@
 #include "gpu_let_pack.h"
 #include "forcetree.h"
 #include "gravtree_moment_kernel.h"
+#include "gpu_tree_soa_moments.h"
 
 
 /* ===================================================================== */
@@ -155,7 +156,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     /* AoS writeback on host OpenMP: keep Nodes_base host-resident under XNACK
      * (GPU writes to unplaced Nodes_base migrate top-tree pages into HBM and
      * force host LET/treebuild consumers to page-fault them back). */
-    if(nodes && NTopnodes > 0) {
+    if(nodes && NTopnodes > 0 && !gpu_gravity_tree_host_aos_stale()) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
 #endif
@@ -317,9 +318,55 @@ static KOKKOS_INLINE_FUNCTION void tree_mirror_put_moments(const struct gpu_grav
 /* gpu_scatter_pseudo_to_soa                                             */
 /* ===================================================================== */
 
+/* Stage only the contiguous top-tree prefix. The upload updates foreign
+ * moments and leaves the LET's freshly installed nextnode links intact. */
+int gpu_exchange_pseudo_top_slice(GpuPseudoTopNode *host, int write)
+{
+    const int n = NTopnodes;
+    const auto *soa = gpu_gravity_tree_soa();
+    if(!soa || n <= 0 || n > Numnodestree || n > soa->hmax_per_type_cap) {return 1;}
+    const auto m = *soa;
+    const size_t bytes = (size_t)n * sizeof(GpuPseudoTopNode);
+    auto *dev = static_cast<GpuPseudoTopNode *>(gizmo_gpu_alloc_device(bytes, "pseudo_top_slice"));
+    if(!dev) {return 1;}
+    int failed = 0;
+    try {
+        if(write) {
+            if(!gizmo_gpu_copy_to_device_staged(dev, host, bytes)) {failed = 1;}
+            else {
+                Kokkos::parallel_for("pseudo_top_scatter", n, KOKKOS_LAMBDA(int k) {
+                    const auto &record = dev[k];
+                    if(!record.publish) {return;}
+                    m.len[k] = record.node.len;
+                    m.bitflags[k] = record.node.u.d.bitflags;
+                    for(int t = 0; t < 6; ++t) {m.hmax_per_type[(size_t)k * 6 + t] = record.ext.hmax_per_type[t];}
+                    tree_mirror_put_moments(&m, k, record.node, record.ext);
+                });
+            }
+        } else {
+            Kokkos::parallel_for("pseudo_top_gather", n, KOKKOS_LAMBDA(int k) {
+                auto &record = dev[k];
+                record.publish = false;
+                record.node.len = m.len[k];
+                record.node.Ti_current = m.node_ti[k];
+                gpu_tree_soa_moments_to_aos(m, record.node, record.ext, k);
+                for(int t = 0; t < 6; ++t) {record.ext.hmax_per_type[t] = m.hmax_per_type[(size_t)k * 6 + t];}
+            });
+        }
+        Kokkos::fence("pseudo_top_slice");
+        if(gizmo_gpu_check_last_error("pseudo_top_slice", n)) {failed = 1;}
+        if(!write && !failed && !gizmo_gpu_copy_from_device_staged(host, dev, bytes)) {failed = 1;}
+    } catch(...) {
+        try {Kokkos::fence("pseudo_top_slice_recover");} catch(...) {}
+        failed = 1;
+    }
+    gizmo_gpu_free_device(dev);
+    return failed;
+}
+
 extern "C" int gpu_scatter_pseudo_to_soa(void)
 {
-    if(NTopleaves <= 0 || NTask <= 1) {return 0;}
+    if(NTopleaves <= 0 || NTask <= 1 || gpu_gravity_tree_host_aos_stale()) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !Nodes_base || !Extnodes_base) {printf("gpu_scatter_pseudo_to_soa: SoA null\n"); return 1;}
@@ -956,7 +1003,7 @@ topnode_store_soa_and_stage_(const struct gpu_gravity_tree_soa_t &soa, int k,
                               const double nominal_len, double excess,
                               const moment_node_ref<MyFloat> &r,
                               unsigned int child_types, MyFloat *hmax_per_type,
-                              struct TopnodeResumStaged &out)
+                              struct TopnodeResumStaged *staged)
 {
     const MyFloat wanted = (MyFloat)(nominal_len + excess);
     if(wanted > soa.len[k]) {soa.len[k] = wanted;}
@@ -1018,6 +1065,8 @@ topnode_store_soa_and_stage_(const struct gpu_gravity_tree_soa_t &soa, int k,
                     | multiple | ((child_types << BITFLAG_TYPEPRESENT_SHIFT) & BITFLAG_TYPEPRESENT_MASK);
     for(int t = 0; t < 6; t++) {soa.hmax_per_type[(size_t)k * 6ULL + t] = hmax_per_type[t];}
 
+    if(!staged) {return;}
+    auto &out = *staged;
     out.len = soa.len[k]; out.mass = *r.mass; out.s = *r.s; out.vs = *r.vs; out.Npart = *r.Npart;
     out.hmax = *r.hmax; out.vmax = *r.vmax; out.divVmax = *r.divVmax; out.maxsoft = *r.maxsoft;
     out.bitflags = soa.bitflags[k];
@@ -1064,7 +1113,7 @@ topnode_store_soa_and_stage_(const struct gpu_gravity_tree_soa_t &soa, int k,
 KOKKOS_INLINE_FUNCTION static void topnode_resum_device_node_(const struct gpu_gravity_tree_soa_t &soa,
                                                                const struct TopnodeResumLevelEntry *entries,
                                                                int entry_idx, int tree_base, int max_nodes,
-                                                               double *excess, struct TopnodeResumStaged *out)
+                                                               double *excess, struct TopnodeResumStaged *out, bool mirror_only)
 {
     const int k = entries[entry_idx].soa_index;
     const double nominal_len = entries[entry_idx].nominal_len;
@@ -1177,7 +1226,7 @@ KOKKOS_INLINE_FUNCTION static void topnode_resum_device_node_(const struct gpu_g
     const double own_excess = (double)soa.len[k] - nominal_len;
     if(own_excess > node_excess) {node_excess = own_excess;}
     excess[k] = node_excess;
-    topnode_store_soa_and_stage_(soa, k, nominal_len, node_excess, ref, child_types, hmax_per_type, out[entry_idx]);
+    topnode_store_soa_and_stage_(soa, k, nominal_len, node_excess, ref, child_types, hmax_per_type, mirror_only ? nullptr : &out[entry_idx]);
 }
 
 static int topnode_depth_and_level_(int t, int cur_level, int *height, int *level_from_root, int n)
@@ -1325,6 +1374,8 @@ extern "C" int gpu_topnode_moment_resum_device(void)
     int root_height = 0;
     const int tree_base = All.TreeNodeIndexBase;
     const int max_nodes = MaxNodes;
+    const bool mirror_only = gpu_gravity_tree_host_aos_stale();
+    const int top_capacity = mirror_only ? NTopnodes : max_nodes;
     try {
         std::vector<int> height((size_t)NTopnodes, -1);
         std::vector<int> level_from_root((size_t)NTopnodes, 0);
@@ -1336,7 +1387,7 @@ extern "C" int gpu_topnode_moment_resum_device(void)
         for(int h = 1; h <= root_height; h++) {
             for(int t = 0; t < NTopnodes; t++) if(height[(size_t)t] == h) {
                 const int no = TopNodeNodeIndex[t];
-                if(no < tree_base || no >= tree_base + max_nodes) {return 1;}
+                if(no < tree_base || no >= tree_base + top_capacity) {return 1;}
                 TopnodeResumLevelEntry e = {no - tree_base, DomainLen};
                 const int lvl = level_from_root[(size_t)t];
                 for(int q = 0; q < lvl; q++) {e.nominal_len *= 0.5;}
@@ -1350,8 +1401,8 @@ extern "C" int gpu_topnode_moment_resum_device(void)
     if(entries.empty()) {return 0;}
     const size_t nent = entries.size();
     const size_t need_entries = nent * sizeof(TopnodeResumLevelEntry);
-    const size_t need_excess = (size_t)max_nodes * sizeof(double);
-    const size_t need_out = nent * sizeof(TopnodeResumStaged);
+    const size_t need_excess = (size_t)top_capacity * sizeof(double);
+    const size_t need_out = (mirror_only ? 1 : nent) * sizeof(TopnodeResumStaged);
     bool launched = false;
     try {
         if(g_topnode_resum_pool.entries_cap < need_entries) {
@@ -1394,7 +1445,7 @@ extern "C" int gpu_topnode_moment_resum_device(void)
             if(last <= first) {continue;}
             Kokkos::parallel_for("topnode_resum_level", Kokkos::RangePolicy<ExSp>(ex, first, last), KOKKOS_LAMBDA(int i) {
                 topnode_resum_device_node_(soa_v, (const TopnodeResumLevelEntry *)d_entries, i,
-                                           tree_base, max_nodes, (double *)d_excess, (TopnodeResumStaged *)d_out);
+                                           tree_base, top_capacity, (double *)d_excess, (TopnodeResumStaged *)d_out, mirror_only);
             });
         }
         using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
@@ -1404,7 +1455,7 @@ extern "C" int gpu_topnode_moment_resum_device(void)
         ex.fence("topnode_resum_levels");
         if(gizmo_gpu_check_last_error("topnode_resum_levels", (int)nent) != 0) {throw std::runtime_error("topnode resum kernel failed");}
         if(g_topnode_resum_pool.h_staged_pin[0].status) {throw std::runtime_error("topnode resum invalid device topology");}
-        topnode_apply_staged_(node_slots, g_topnode_resum_pool.h_staged_pin, (int)nent);
+        if(!mirror_only) {topnode_apply_staged_(node_slots, g_topnode_resum_pool.h_staged_pin, (int)nent);}
         return 0;
     } catch(...) {
         try {Kokkos::fence("topnode_resum_recover");} catch(...) {}
@@ -1415,9 +1466,10 @@ extern "C" int gpu_topnode_moment_resum_device(void)
 
 extern "C" int gpu_topnode_moment_resum(void)
 {
+    if(NTask <= 1 || NTopnodes <= 0) {return 0;}
     const int device_status = gpu_topnode_moment_resum_device();
     if(device_status == 0) {return 0;}
-    if(device_status < 0) {return 1;}
+    if(device_status < 0 || gpu_gravity_tree_host_aos_stale()) {return 1;}
     return gpu_topnode_moment_resum_aos_();
 }
 
@@ -2021,15 +2073,15 @@ extern "C" int gpu_let_foreign_device_resident_supported(void)
 
 extern "C" int gpu_let_materialize_foreign_aos_range_from_soa(int first, int n_foreign, int *remote_id_host, int remote_id_cap)
 {
-#if LET_FOREIGN_NODES_DEVICE_RESIDENT
     if(n_foreign <= 0) {return 0;}
     const long long end = (long long) first + n_foreign;
+    const bool copy_remote_id = remote_id_host && remote_id_cap > first;
     struct gpu_gravity_tree_soa_t *m = gpu_gravity_tree_soa();
     if(!m || !m->center || !m->node_ti || !m->foreign_leaf_tag || !m->father || !m->hmax || !m->divVmax
        || !m->node_vs || !m->vmax || !m->N_part || first < 0 || end > m->foreign_leaf_cap
        || end + MaxNodes > gpu_gravity_tree_capacity() || !Nodes || !Extnodes
        || !ForeignLeafTag || !ForeignLeafType || !ForeignLeafZeta || !ForeignLeafSoft
-       || !g_let_soa_async.d_foreign_remote_id || end > g_let_soa_async.foreign_remote_id_cap) {return 1;}
+       || (copy_remote_id && (!g_let_soa_async.d_foreign_remote_id || end > g_let_soa_async.foreign_remote_id_cap))) {return 1;}
     const int base = gizmo_host_all_ptr()->TreeNodeIndexBase + MaxNodes + first;
     const long max_nodes_l = (long)MaxNodes;
     const struct gpu_gravity_tree_soa_t m_val = *m;
@@ -2076,7 +2128,7 @@ extern "C" int gpu_let_materialize_foreign_aos_range_from_soa(int first, int n_f
         gizmo_request_controlled_stop(7713, "LET foreign AoS materialization D2H failed", __FILE__, __LINE__, __FUNCTION__);
         return 1;
     }
-    if(remote_id_host && remote_id_cap > first) {
+    if(copy_remote_id) {
         const int n = std::min(remote_id_cap - first, n_foreign);
         if(!gizmo_gpu_copy_from_device_staged(remote_id_host + first, g_let_soa_async.d_foreign_remote_id + first, (size_t)n * sizeof(int))) {
             gizmo_request_controlled_stop(7713, "LET foreign remote-id materialization failed", __FILE__, __LINE__, __FUNCTION__);
@@ -2084,9 +2136,6 @@ extern "C" int gpu_let_materialize_foreign_aos_range_from_soa(int first, int n_f
         }
     }
     return 0;
-#else
-    (void)first; (void)n_foreign; (void)remote_id_host; (void)remote_id_cap; return 1;
-#endif
 }
 
 extern "C" int gpu_let_materialize_foreign_aos_from_soa(int n_foreign, int *remote_id_host, int remote_id_cap)
@@ -3142,8 +3191,9 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
 
         /* Decode directly from the receive window. Planning has validated all
          * kind and span bounds before any node or identity write. */
-        struct NODE    *No = Nodes_base ? Nodes : nullptr;
-        struct extNODE *Ex = Nodes_base && Extnodes_base ? Extnodes : nullptr;
+        const bool mirror_only = gpu_gravity_tree_host_aos_stale();
+        struct NODE    *No = Nodes_base && !mirror_only ? Nodes : nullptr;
+        struct extNODE *Ex = No && Extnodes_base ? Extnodes : nullptr;
         int     *f_tag  = ForeignLeafTag;
         int     *f_type = ForeignLeafType;
         MyFloat *f_zeta = ForeignLeafZeta;

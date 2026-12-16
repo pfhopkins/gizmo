@@ -7,7 +7,6 @@
 #include <cmath>
 #include <algorithm>
 #include <new>
-#include <limits>
 #include <vector>
 #include <set>
 
@@ -19,9 +18,10 @@
 #include "domain_key_functions.h"
 #include "oth_b0_census.h"
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
-#include "../gravity/gpu_gravity_tree.h"   /* host AoS lease for the census's standing-tree reads */
-#endif
+#include <limits>
+#include "../gravity/gpu_gravity_tree.h"
 #include "../gravity/gpu_topology_build.h"
+#endif
 #include "domain_cost_functions.h"
 #include "../galaxy_sf/single_star_record.h"
 #include "../declarations/gpu_rng.h"
@@ -1240,14 +1240,14 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 {
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_geometry_reset();
-    gpu_gravity_tree_ensure_host_aos("oth_b0_census_domain");   /* the attachment census climbs the standing tree */
+    (void) gpu_gravity_tree_ensure_host_aos("oth_b0_census_domain");
 #endif
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
     particle_arena::layout_drain("domain_Decomposition");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
     mode_b_host_tree_invalidate();
-    int i, ret; size_t bytes, all_bytes; double t0, t1;
+    int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
     /* call first -before- a merge-split, to be sure particles are in the correct order in the tree */
     // TO: we don't have to call this before merge_and_split particles()
@@ -1463,9 +1463,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
       myfree(toGoGas);
       myfree(toGo);
 
-      /* domain_decompose() returns the agreed retry status. */
-      OTH_B0_SAVED(1);
-      if(ret)
+      MPI_Allreduce(&ret, &retsum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      if(retsum)
       {
         myfree(Key);
         domain_free();
@@ -1479,14 +1478,14 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 #if (NUMDIMS < 3)
         topnode_limit = 100000; /* 1D/2D problems need many more top nodes because the 3D Peano-Hilbert decomposition wastes refinement on degenerate dimensions */
 #endif
-        /* Symmetric (domain_decompose returns globally; All.TopNodeAllocFactor
+        /* Symmetric (follows MPI_Allreduce(&ret,&retsum); All.TopNodeAllocFactor
          * grows identically on every rank). Key + domain are already freed above,
          * so a break would use-after-free below -- soft bad-stop + an immediate
          * all-rank poll drains here before any continuation on freed domain state. */
         if(All.TopNodeAllocFactor > topnode_limit) {printf("something seems to be going seriously wrong here. Stopping.\n"); fflush(stdout); endrun(90000010); gizmo_exit_bad_stop_if_requested("domain:topnode_alloc_factor");}
       }
     }
-    while(ret);
+    while(retsum);
 
     t1 = my_second();
 
@@ -1594,7 +1593,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
      * t1, so without this the interval preceding t0 is charged to nobody. */
     cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_light = CPU_ChildCharged;
-    double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_extent_vote=0;
+    double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_begin_light();
 #endif
@@ -1629,7 +1628,16 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     t_light_boxwrap = timediff(t_tmp2, my_second());
 #endif
 
+    t_tmp2 = my_second();
+    MPI_Barrier(MPI_COMM_WORLD);
+    t_light_barrier = timediff(t_tmp2, my_second());
     const double t_light_end = my_second();
+    double t_light_total = cpu_minus_children(timediff(t_light_start, t_light_end), child0_light);
+    cpu_charge(CPU_DRIFT, t_light_total);
+    cpu_chain_sync(t_light_end);
+    PRINT_STATUS("  domain_light drift breakdown: mergesplit=%.4f rearrange=%.4f drift_loop=%.4f boxwrap=%.4f barrier=%.4f total=%.4f",
+                 t_light_mergesplit, t_light_rearrange, t_light_drift, t_light_boxwrap, t_light_barrier, t_light_total);
+
     /* The lightweight repartition reuses the extent the last full decomposition measured, and the
        Peano key is only meaningful for a particle inside it: the key is read from the mantissa of
        (Pos-DomainCorner)/DomainLen + 1.0 (domain_key_functions.h), which encodes the position only
@@ -1661,17 +1669,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         }
     }
     int extent_outgrown = 0;
-    const double t_extent_vote = my_second();
     MPI_Allreduce(&extent_outgrown_local, &extent_outgrown, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    OTH_B0_SAVED(1);
-    t_light_extent_vote = timediff(t_extent_vote, my_second());
-    double t_light_total = cpu_minus_children(timediff(t_light_start, t_light_end) + t_light_extent_vote, child0_light);
-    cpu_charge(CPU_DRIFT, t_light_total);
-    cpu_charge(CPU_DOMAIN, timediff(t_light_end, t_extent_vote));
-    cpu_chain_sync(my_second());
-    PRINT_STATUS("  domain_light drift breakdown: mergesplit=%.4f rearrange=%.4f drift_loop=%.4f boxwrap=%.4f barrier=0.0000 total=%.4f extent_vote=%.4f",
-                 t_light_mergesplit, t_light_rearrange, t_light_drift, t_light_boxwrap, t_light_total, t_light_extent_vote);
-
     if(extent_outgrown)
     {
         if(ThisTask == 0) {printf("Domain: the particles have moved outside the bounds the domain was built on, so the Peano keys the lightweight repartition reuses are no longer valid there; forcing a full decomposition. If this fires often, widen the margin domain_findExtent() puts around the particles.\n"); fflush(stdout);}
@@ -5331,12 +5329,9 @@ int domain_decompose(void)
 
     /* update adaptive weights for next decomposition based on current imbalance */
     if(ThisTask == 0) {domain_update_adaptive_weights();}
-    double factors[] = {All.DomainFacWork, All.DomainFacLoad, All.DomainFacWorkGas};
-    MPI_Bcast(factors, 3, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    OTH_B0_SAVED(2);
-    All.DomainFacWork = factors[0];
-    All.DomainFacLoad = factors[1];
-    All.DomainFacWorkGas = factors[2];
+    MPI_Bcast(&All.DomainFacWork, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&All.DomainFacLoad, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&All.DomainFacWorkGas, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     /* flag the particles that need to be exported and accumulate exact export bytes */
 #ifdef SUBFIND
@@ -5449,11 +5444,8 @@ int domain_check_memory_bound(int multipledomains)
 	      if(P[i].Type == 0) {gasload++;}
 	    }
 	  }
-      long long loads[] = {load, gasload};
-      MPI_Allreduce(MPI_IN_PLACE, loads, 2, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-      OTH_B0_SAVED(1);
-      max_load = loads[0];
-      max_gasload = loads[1];
+      MPI_Allreduce(&load, &max_load, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+      MPI_Allreduce(&gasload, &max_gasload, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     }
 #endif
 
@@ -5682,12 +5674,9 @@ static void domain_exchange_with_prefetch(DomainExchangePrefetchInfo *prefetch_i
       int local_staged = gizmo_particle_storage_needs_staged_mpi_receive() ? 1 : 0;
       size_t local_cap = comm_chunk_bytes();
       if(local_cap > (size_t) INT_MAX) {local_cap = (size_t) INT_MAX;}
-      /* Both lanes are MIN: encode staged as zero and direct as one. */
-      unsigned long long vote[] = {(unsigned long long) !local_staged, (unsigned long long) local_cap};
-      MPI_Allreduce(MPI_IN_PLACE, vote, 2, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-      OTH_B0_SAVED(1);
-      s_exch_any_staged = (vote[0] == 0);
-      s_exch_cap_min = vote[1];
+      unsigned long long cap_local = (unsigned long long) local_cap;
+      MPI_Allreduce(&local_staged, &s_exch_any_staged, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      MPI_Allreduce(&cap_local, &s_exch_cap_min, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
       s_exch_chunk_mb = All.CommChunkSize;
       s_exch_cap_ready = 1;
     }
@@ -7289,49 +7278,31 @@ int domain_countToGo(size_t nlimit)
     }
     }
 
-    ret = (package >= nlimit);
-    /* Keep one scratch buffer for the first exchange and both repair retries. */
-    std::vector<int> count_buffer((size_t) 6 * NTask);
-    int *counts = count_buffer.data();
-    auto exchange_counts = [&](int lanes) {
-        int *received = counts + (size_t) lanes * NTask;
-        for(int t = 0; t < NTask; t++)
-        {
-            counts[lanes * t] = toGo[t];
-            counts[lanes * t + 1] = toGoGas[t];
-            if(lanes == 3) {counts[lanes * t + 2] = ret;}
-        }
-        MPI_Alltoall(counts, lanes, MPI_INT, received, lanes, MPI_INT, MPI_COMM_WORLD);
-        OTH_B0_SAVED(lanes - 1);
-        int continuation = 0;
-        for(int t = 0; t < NTask; t++)
-        {
-            toGet[t] = received[lanes * t];
-            toGetGas[t] = received[lanes * t + 1];
-            if(lanes == 3) {continuation += received[lanes * t + 2];}
-        }
-        return continuation;
-    };
-    retsum = exchange_counts(3);
+    MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
+    MPI_Alltoall(toGoGas, 1, MPI_INT, toGetGas, 1, MPI_INT, MPI_COMM_WORLD);
+
+    if(package >= nlimit) {ret = 1;} else {ret = 0;}
+    MPI_Allreduce(&ret, &retsum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 
     if(retsum)
     {
-        /* Partial exchange can temporarily exceed a receiver's own capacity. */
-        const int local_load[] = {NumPart, N_gas, All.MaxPart, All.MaxPartGas};
-        MPI_Allgather(local_load, 4, MPI_INT, counts, 4, MPI_INT, MPI_COMM_WORLD);
-        OTH_B0_SAVED(3);
-        for(int t = 0; t < NTask; t++)
-        {
-            list_NumPart[t] = counts[4 * t];
-            list_N_gas[t] = counts[4 * t + 1];
-            list_MaxPart[t] = counts[4 * t + 2];
-            list_MaxPartGas[t] = counts[4 * t + 3];
-        }
+        /* in this case, we are not guaranteed that the temporary state after the partial exchange will actually observe the particle limits on all
+         processors... we need to test this explicitly and rework the exchange such that this is guaranteed. This is actually a rather non-trivial constraint. */
+
+        MPI_Allgather(&NumPart, 1, MPI_INT, list_NumPart, 1, MPI_INT, MPI_COMM_WORLD);
+        MPI_Allgather(&N_gas, 1, MPI_INT, list_N_gas, 1, MPI_INT, MPI_COMM_WORLD);
+        /* Capacities are per-rank, so the question "can task ta receive this many?" has to be asked of
+           ta's own capacity. Every other input to the overflow test below is already synchronized --
+           the counts by Bcast from ta, the loads by the two gathers above -- so reading the LOCAL
+           capacity instead would be the one term that differs between ranks, and it feeds both the
+           iteration count of the Bcast loops and the outer convergence flag. */
+        MPI_Allgather(&All.MaxPart, 1, MPI_INT, list_MaxPart, 1, MPI_INT, MPI_COMM_WORLD);
+        MPI_Allgather(&All.MaxPartGas, 1, MPI_INT, list_MaxPartGas, 1, MPI_INT, MPI_COMM_WORLD);
         int flag, flagsum, ntoomany, ta, i, target;
         int count_togo, count_toget, count_togo_gas, count_toget_gas;
 
         /* Fast collective check: if NO rank exceeds MaxPartGas or MaxPart, skip the
-         * NTask sequential MPI_Bcast sweep completely (100% identical when no overflow exists). */
+         * 4*NTask sequential MPI_Bcast sweep completely (100% identical when no overflow exists). */
         {
             int loc_cnts[4] = {0, 0, 0, 0};
             for(i = 0; i < NTask; i++)
@@ -7368,16 +7339,10 @@ int domain_countToGo(size_t nlimit)
                             count_toget_gas += toGetGas[i];
                         }
                     }
-                    int totals[4];
-                    if(ta == ThisTask)
-                    {
-                        totals[0] = count_togo; totals[1] = count_toget;
-                        totals[2] = count_togo_gas; totals[3] = count_toget_gas;
-                    }
-                    MPI_Bcast(totals, 4, MPI_INT, ta, MPI_COMM_WORLD);
-                    OTH_B0_SAVED(3);
-                    count_togo = totals[0]; count_toget = totals[1];
-                    count_togo_gas = totals[2]; count_toget_gas = totals[3];
+                    MPI_Bcast(&count_togo, 1, MPI_INT, ta, MPI_COMM_WORLD);
+                    MPI_Bcast(&count_toget, 1, MPI_INT, ta, MPI_COMM_WORLD);
+                    MPI_Bcast(&count_togo_gas, 1, MPI_INT, ta, MPI_COMM_WORLD);
+                    MPI_Bcast(&count_toget_gas, 1, MPI_INT, ta, MPI_COMM_WORLD);
                     
                     int ifntoomany;
                     ntoomany = list_N_gas[ta] + count_toget_gas - count_togo_gas - list_MaxPartGas[ta];
@@ -7408,10 +7373,9 @@ int domain_countToGo(size_t nlimit)
                                     }
                             }
                             
-                            int repair[] = {ntoomany, count_toget, count_toget_gas};
-                            MPI_Bcast(repair, 3, MPI_INT, i, MPI_COMM_WORLD);
-                            OTH_B0_SAVED(2);
-                            ntoomany = repair[0]; count_toget = repair[1]; count_toget_gas = repair[2];
+                            MPI_Bcast(&ntoomany, 1, MPI_INT, i, MPI_COMM_WORLD);
+                            MPI_Bcast(&count_toget, 1, MPI_INT, i, MPI_COMM_WORLD);
+                            MPI_Bcast(&count_toget_gas, 1, MPI_INT, i, MPI_COMM_WORLD);
                             i++;
                             if(i >= NTask) {i = 0;}
                             
@@ -7444,10 +7408,8 @@ int domain_countToGo(size_t nlimit)
                                 }
                             }
                             
-                            int repair[] = {ntoomany, count_toget};
-                            MPI_Bcast(repair, 2, MPI_INT, i, MPI_COMM_WORLD);
-                            OTH_B0_SAVED(1);
-                            ntoomany = repair[0]; count_toget = repair[1];
+                            MPI_Bcast(&ntoomany, 1, MPI_INT, i, MPI_COMM_WORLD);
+                            MPI_Bcast(&count_toget, 1, MPI_INT, i, MPI_COMM_WORLD);
                             
                             i++;
                             if(i >= NTask) {i = 0;}
@@ -7462,7 +7424,8 @@ int domain_countToGo(size_t nlimit)
                  * all-rank poll (error-branch only, no normal-path cost) drains here
                  * instead of re-entering the inner do/while forever. */
                 if(flagsum > 100) {if(ThisTask==0) {printf("Failed to converge in domain.c, flagsum=%d",flagsum); fflush(stdout);} endrun(90000018); gizmo_exit_bad_stop_if_requested("domain:countToGo_converge");}
-                exchange_counts(2);
+                MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
+                MPI_Alltoall(toGoGas, 1, MPI_INT, toGetGas, 1, MPI_INT, MPI_COMM_WORLD);
             }
             while(flag);
             
@@ -7513,7 +7476,8 @@ int domain_countToGo(size_t nlimit)
                     toGoGas[n] = local_toGoGas[n];
                 }
                 
-                exchange_counts(2);
+                MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
+                MPI_Alltoall(toGoGas, 1, MPI_INT, toGetGas, 1, MPI_INT, MPI_COMM_WORLD);
                 myfree(local_toGoGas);
                 myfree(local_toGo);
             }
@@ -7981,14 +7945,15 @@ int domain_determineTopTree(void)
       errflag = domain_recursively_combine_topTree(0, NTask);
     }
 
-  /* Refine successful local merges before the fused vote. If any rank's merge
-     fails, every rank discards the refined tree and retries with more storage. */
-  const int merge_error = errflag;
+  MPI_Allreduce(&errflag, &errsum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+
+  if(errsum) {if(ThisTask == 0) printf("Can't combine trees due to lack of storage. Will try again.\n"); return errsum;}
+
   /* now let's see whether we should still append more nodes, based on the estimated cumulative cost/count in each cell */
 
-  const int nodes_before_refine = NTopnodes;
-  errflag = 0;
-  for(i = 0; !merge_error && i < NTopnodes; i++)
+  PRINT_STATUS(" ..NTopNodes before=%d", NTopnodes);
+
+  for(i = 0, errflag = 0; i < NTopnodes; i++)
     {
       if(topNodes[i].Daughter < 0)
 	if(((topNodes[i].Count > countlimit) || (topNodes[i].Cost > costlimit)) && domain_tiny_rule_allows_split(topNodes[i].Count))	/* ok, let's add nodes if we can */
@@ -8019,16 +7984,8 @@ int domain_determineTopTree(void)
 	    }
     }
 
-  int errors[] = {merge_error, errflag};
-  MPI_Allreduce(MPI_IN_PLACE, errors, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-  OTH_B0_SAVED(errors[0] == 0);
-  if(errors[0])
-    {
-      if(ThisTask == 0) printf("Can't combine trees due to lack of storage. Will try again.\n");
-      return errors[0];
-    }
-  PRINT_STATUS(" ..NTopNodes before=%d", nodes_before_refine);
-  if(errors[1]) {return errors[1];}
+  MPI_Allreduce(&errflag, &errsum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  if(errsum) {return errsum;}
 
   PRINT_STATUS(" ..NTopnodes after=%d", NTopnodes);
   /* count toplevel leaves */

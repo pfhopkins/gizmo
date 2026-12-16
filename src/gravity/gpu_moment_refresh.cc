@@ -1340,6 +1340,44 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_time_and_kick_(const struct gpu_
     ex.Flag          = kick ? soa.flag[k] : glob_flag;
 }
 
+KOKKOS_INLINE_FUNCTION static void mr_pack_aos_node_(const gpu_gravity_tree_soa_t &soa, NODE &node,
+                                                       extNODE &ext, int k, integertime ti, int flag, bool copy_hpt)
+{
+    node.center = soa.center[k];
+    node.len = soa.len[k];
+    node.u.d.sibling = soa.sibling[k];
+    node.u.d.nextnode = soa.nextnode[k];
+    node.u.d.father = soa.father[k];
+    mr_writeback_time_and_kick_(soa, node, ext, k, ti, flag);
+    for(int t = 0; t < 6; ++t) {
+        ext.hmax_per_type[t] = copy_hpt ? soa.hmax_per_type[(size_t)k * 6 + t] : (MyFloat)0;
+    }
+    gpu_tree_soa_moments_to_aos(soa, node, ext, k);
+}
+
+/* A cold lease can still materialize the canonical image when HBM has no
+ * space for DMA buffers. Node arrays are in SharedSpace. */
+extern "C" int gpu_tree_materialize_aos_direct(int n)
+{
+    if(!gpu_gravity_tree_mirror_canonical() || !Nodes_base || !Extnodes_base ||
+       n > gpu_gravity_tree_capacity()) {return 1;}
+    const auto soa = *gpu_gravity_tree_soa();
+    NODE *nodes = Nodes_base;
+    extNODE *extnodes = Extnodes_base;
+    const integertime ti = gizmo_host_all_ptr()->Ti_Current;
+    const int flag = GlobFlag;
+    try {
+        Kokkos::parallel_for("materialize_tree_aos_direct", n, KOKKOS_LAMBDA(int k) {
+            mr_pack_aos_node_(soa, nodes[k], extnodes[k], k, ti, flag, true);
+        });
+        Kokkos::fence("materialize_tree_aos_direct");
+    } catch(...) {
+        try {Kokkos::fence("materialize_tree_aos_direct_recover");} catch(...) {}
+        return 1;
+    }
+    return gizmo_gpu_check_last_error("materialize_tree_aos_direct", n) != 0;
+}
+
 extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type, int complete)
 {
     (void) complete;
@@ -1393,12 +1431,7 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
                 try {
                     Kokkos::parallel_for("mr_writeback_aos_staged", cnt, KOKKOS_LAMBDA(int j) {
                         const int k = k0 + j;
-                        struct NODE &nd = d_nodes[j]; struct extNODE &ex = d_ext[j];
-                        nd.center = soa_v.center[k]; nd.len = soa_v.len[k]; nd.u.d.sibling = soa_v.sibling[k];
-                        nd.u.d.nextnode = soa_v.nextnode[k]; nd.u.d.father = soa_v.father[k];
-                        mr_writeback_time_and_kick_(soa_v, nd, ex, k, ti_cur, glob_flag);
-                        for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = copy_hpt ? soa_v.hmax_per_type[(size_t)k * 6ULL + (size_t)t] : (MyFloat)0;}
-                        gpu_tree_soa_moments_to_aos(soa_v, nd, ex, k);
+                        mr_pack_aos_node_(soa_v, d_nodes[j], d_ext[j], k, ti_cur, glob_flag, copy_hpt);
                     });
                     Kokkos::fence(g_lbl_mr_fence);
                 } catch(...) {return 1;}
@@ -1431,21 +1464,7 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
         try {
             Kokkos::parallel_for("mr_writeback_aos_staged", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, cnt), KOKKOS_LAMBDA(int j) {
                 const int k = k0 + j;
-                struct NODE    &nd = d_nodes[j];
-                struct extNODE &ex = d_ext[j];
-                nd.center          = soa_v.center[k];
-                nd.len             = soa_v.len[k];
-                nd.u.d.sibling     = soa_v.sibling[k];
-                nd.u.d.nextnode    = soa_v.nextnode[k];
-                nd.u.d.father      = soa_v.father[k];
-                mr_writeback_time_and_kick_(soa_v, nd, ex, k, ti_cur, glob_flag);
-                if(copy_hpt) {
-                    const size_t hb = (size_t)k * 6ULL;
-                    for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = soa_v.hmax_per_type[hb + (size_t)t];}
-                } else {
-                    for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = (MyFloat)0;}
-                }
-                gpu_tree_soa_moments_to_aos(soa_v, nd, ex, k);
+                mr_pack_aos_node_(soa_v, d_nodes[j], d_ext[j], k, ti_cur, glob_flag, copy_hpt);
             });
         } catch(const std::exception &e) {
             (void) mr_handle_exception("mr_writeback_aos_staged", e.what());
