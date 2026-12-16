@@ -1067,6 +1067,9 @@ void resolvedism_determine_SNe(void);
 void resolvedism_inject_fb_energy(void);
 void resolvedism_fb_thermal_calc(int loop_iteration);
 void resolvedism_fb_momentum_calc(int fb_loop_iteration);
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+int resolvedism_radp_source_star(int i);
+#endif
 extern MyIDType FB_SerialEventID; /* per-event FB serialization token (resolvedism_fb.cc); 0 = unrestricted */
 extern MyIDType FB_SerialEventChild; extern long long FB_SerialEventGen; /* with the ID: siblings share the parent cell's ID */
 #ifdef GALSF_RESOLVEDISM_RADPRESSURE_TREERAD
