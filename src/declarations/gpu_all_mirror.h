@@ -65,6 +65,32 @@
 #define GPU_ALL_MIRROR_H
 
 #include "global_data_all_struct.h"
+#include <cstddef>
+#include <cstring>
+
+/* Rank-local timing statistics are only consumed by host logging. Preserve
+ * their order and storage in All for binary restarts. Compare every other
+ * byte, including TimeLimitCPU between the two timing regions. */
+static inline bool gizmo_all_mirror_equal(const global_data_all_processes &a,
+                                         const global_data_all_processes &b)
+{
+    using AllType = global_data_all_processes;
+    constexpr std::size_t counts = offsetof(AllType, CPU_TimeBinCountMeasurements);
+    constexpr std::size_t counts_end = counts + sizeof(a.CPU_TimeBinCountMeasurements);
+    constexpr std::size_t measurements = offsetof(AllType, CPU_TimeBinMeasurements);
+    constexpr std::size_t measurements_end = measurements + sizeof(a.CPU_TimeBinMeasurements);
+    constexpr std::size_t sum = offsetof(AllType, CPU_Sum);
+    constexpr std::size_t sum_end = sum + sizeof(a.CPU_Sum);
+    static_assert(counts_end <= measurements && measurements_end <= sum &&
+                  sum_end <= sizeof(AllType), "All timing fields must be in declaration order");
+    const auto *x = reinterpret_cast<const unsigned char *>(&a);
+    const auto *y = reinterpret_cast<const unsigned char *>(&b);
+    return std::memcmp(x, y, counts) == 0 &&
+           std::memcmp(x + counts_end, y + counts_end, measurements - counts_end) == 0 &&
+           std::memcmp(x + measurements_end, y + measurements_end, sum - measurements_end) == 0 &&
+           std::memcmp(x + sum_end, y + sum_end, sizeof(AllType) - sum_end) == 0;
+}
+
 
 /* Host extern, declared in both compilation passes so the host pass of a
    GPU TU sees the real host extern even when the device-pass macro fires
