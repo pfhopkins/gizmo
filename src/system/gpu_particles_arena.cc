@@ -62,6 +62,7 @@ constexpr Member members[] = {
     PMEMBER(FG_GEOM, Pos), PMEMBER(FG_GEOM, Vel), PMEMBER(FG_GEOM, Mass),
     PMEMBER(FG_GEOM, ID), PMEMBER(FG_GEOM, ID_child_number), PMEMBER(FG_GEOM, ID_generation),
     PMEMBER(FG_GEOM, Type), PMEMBER(FG_GEOM, KernelRadius),
+    PMEMBER(FG_GEOM, ForceSoftening), PMEMBER(FG_GEOM, OldAcc), PMEMBER(FG_GEOM, OldAcc_LatestWalk),
     PMEMBER(FG_GEOM, Particle_DivVel), PMEMBER(FG_GEOM, GravAccel), PMEMBER(FG_GEOM, dp),
     CMEMBER(FG_GEOM, Mass), CMEMBER(FG_GEOM, VelPred),
 #ifdef PMGRID
@@ -129,6 +130,9 @@ constexpr Member members[] = {
     CMEMBER(FG_THERM_COOL, Temperature),
 #if defined(COOLING) || defined(RT_CHEM_PHOTOION)
     CMEMBER(FG_THERM_COOL, Ne), CMEMBER(FG_THERM_COOL, HI),
+#endif
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+    CMEMBER(FG_THERM_COOL, CoolingIsOperatorSplitThisTimestep),
 #endif
 #ifdef GALSF
     CMEMBER(FG_THERM_COOL, Sfr),

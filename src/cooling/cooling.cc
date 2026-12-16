@@ -5162,6 +5162,7 @@ static const std::string g_gizmo_kokkos_finalize_lbl("gizmo_kokkos_finalize");
 static const std::string g_gizmo_kokkos_finalize_recover_lbl("gizmo_kokkos_finalize_recover");
 
 extern void density_hbm_gas_mirror_release(void);
+extern void mechfb_eventrates_release(void);
 extern "C" void gpu_let_install_ring_release(void);
 void gizmo_kokkos_finalize(void)
 {
@@ -5214,6 +5215,7 @@ void gizmo_kokkos_finalize(void)
     mode_b_host_tree_free();
     nlr_mode_b_sym_step_cache_release();
     gpu_kicks_release();
+    mechfb_eventrates_release();
     density_hbm_gas_mirror_release();
     gradients_dev_pool_release_all();
     hydro_force_device_ctx_pool_release();

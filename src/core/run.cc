@@ -1677,6 +1677,7 @@ void write_cpu_log(void)
       }
       if(report) {fflush(stdout);}
   }
+  if(report) {particle_arena::reduce_host_lease_sites();}
 #else
   MPI_Reduce(CPU_Step, max_CPU_Step, CPU_PARTS, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
   MPI_Reduce(CPU_Step, avg_CPU_Step, CPU_PARTS, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);

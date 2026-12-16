@@ -2162,7 +2162,7 @@ void density(void)
                 using namespace particle_arena;
                 FieldMask writes = fields(FG_GEOM);
 #ifdef SINK_PARTICLES
-                writes |= fields(FG_THERM_COOL);
+                writes |= fields(FG_THERM_COOL) | fields(FG_SINK);
 #endif
                 auto phase = device_begin(fields(FG_GEOM), writes, "density_prepass_gpu");
                 auto *kp = phase.p;
