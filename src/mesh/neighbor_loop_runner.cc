@@ -3732,14 +3732,18 @@ struct NlrModeAEdgePackedPairKernel {
                                stride < available && lane + stride < nlr_edge_wave;
             if(!__any(merge)) {break;}
             AccumData rhs;
-            const auto *src = reinterpret_cast<const char *>(&accum);
-            auto *dst = reinterpret_cast<char *>(&rhs);
+            if constexpr(std::is_same_v<Spec, HydroForceSpec>) {
+                Spec::shuffle_accum(rhs, accum, stride, nlr_edge_wave);
+            } else {
+                const auto *src = reinterpret_cast<const char *>(&accum);
+                auto *dst = reinterpret_cast<char *>(&rhs);
 #pragma unroll
-            for(size_t byte = 0; byte < sizeof(AccumData); byte += sizeof(uint32_t)) {
-                uint32_t word;
-                __builtin_memcpy(&word, src + byte, sizeof(word));
-                word = __shfl_down(word, stride, nlr_edge_wave);
-                __builtin_memcpy(dst + byte, &word, sizeof(word));
+                for(size_t byte = 0; byte < sizeof(AccumData); byte += sizeof(uint32_t)) {
+                    uint32_t word;
+                    __builtin_memcpy(&word, src + byte, sizeof(word));
+                    word = __shfl_down(word, stride, nlr_edge_wave);
+                    __builtin_memcpy(dst + byte, &word, sizeof(word));
+                }
             }
             if(merge) {Spec::merge_accum(accum, rhs);}
         }

@@ -41,6 +41,17 @@
  * (hydro/density_gpu.cc:48-50) — SPH builds use a different solver path
  * defined inline in hydro_core_sph_functions.h. */
 #ifndef HYDRO_SPH
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(GENERAL_RELATIVITY)
+struct Input_vec_Riemann;
+struct Riemann_outputs;
+/* Keep the solver state visible to scalar replacement in the HIP pair kernel. */
+static GIZMO_GPU_FUNCTION __attribute__((always_inline)) void Riemann_solver(
+    Input_vec_Riemann, Riemann_outputs *, Vec3<double>, double);
+#ifdef MAGNETIC
+static GIZMO_GPU_FUNCTION __attribute__((always_inline)) void HLLD_Riemann_solver(
+    Input_vec_Riemann, Riemann_outputs *, double);
+#endif
+#endif
 #include "reimann.h"
 #endif
 
@@ -589,113 +600,124 @@ struct HydroForceSpec
     /* Peer-rank accum merge (Mode B remote). Body in hydro_force_loop.cc:
      * additive for most fields, MAX for MaxSignalVel + MaxShockMachNumber +
      * MaxKineticEnergyNgb. */
+    template <typename Add, typename Max>
     KOKKOS_INLINE_FUNCTION
-    static void merge_accum(AccumData& dst, const AccumData& src)
+    static void combine_accum(AccumData& dst, const AccumData& src, Add add, Max max)
     {
-#define MERGE_ADD_VEC3(field) do { for(int kv = 0; kv < 3; kv++) dst.field[kv] += src.field[kv]; } while(0)
-#define MERGE_ADD(field)      do { dst.field += src.field; } while(0)
-#define MERGE_MAX(field)      do { if(src.field > dst.field) dst.field = src.field; } while(0)
 
-        for(int kv = 0; kv < 3; kv++) { dst.Acc[kv] += src.Acc[kv]; }
-        MERGE_ADD(DtInternalEnergy);
+        for(int kv = 0; kv < 3; kv++) { add(dst.Acc[kv], src.Acc[kv]); }
+        add(dst.DtInternalEnergy, src.DtInternalEnergy);
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
-        MERGE_ADD(DtInternalEnergy_FromConduction);
+        add(dst.DtInternalEnergy_FromConduction, src.DtInternalEnergy_FromConduction);
 #endif
-        MERGE_MAX(MaxSignalVel);
+        max(dst.MaxSignalVel, src.MaxSignalVel);
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
         for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
             for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
-                dst.CBE_basis_moments_dt[kb][km] += src.CBE_basis_moments_dt[kb][km];
-            dst.CBE_basis_out_mass_dt[kb] += src.CBE_basis_out_mass_dt[kb];
+                add(dst.CBE_basis_moments_dt[kb][km], src.CBE_basis_moments_dt[kb][km]);
+            add(dst.CBE_basis_out_mass_dt[kb], src.CBE_basis_out_mass_dt[kb]);
         }
-        MERGE_MAX(CBE_MaxSignalVel);
+        max(dst.CBE_MaxSignalVel, src.CBE_MaxSignalVel);
 #ifdef CBE_INTEGRATOR_DUST
-        MERGE_ADD(CBE_GrainNumber_dt);
+        add(dst.CBE_GrainNumber_dt, src.CBE_GrainNumber_dt);
 #ifdef GRAIN_EVOLUTION
-        for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++) dst.CBE_DustSpeciesMass_dt[gs] += src.CBE_DustSpeciesMass_dt[gs];
+        for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++) add(dst.CBE_DustSpeciesMass_dt[gs], src.CBE_DustSpeciesMass_dt[gs]);
 #endif
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
         for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
-            dst.CBE_Rad_moments_dt[kf][kb][km] += src.CBE_Rad_moments_dt[kf][kb][km];
+            add(dst.CBE_Rad_moments_dt[kf][kb][km], src.CBE_Rad_moments_dt[kf][kb][km]);
 #ifdef RT_INFRARED
-        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) dst.CBE_Rad_IR_S_dt[kb] += src.CBE_Rad_IR_S_dt[kb];
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) add(dst.CBE_Rad_IR_S_dt[kb], src.CBE_Rad_IR_S_dt[kb]);
 #endif
 #endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
-        MERGE_MAX(MaxShockMachNumber);
+        max(dst.MaxShockMachNumber, src.MaxShockMachNumber);
 #endif
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
-        MERGE_MAX(MaxKineticEnergyNgb);
+        max(dst.MaxKineticEnergyNgb, src.MaxKineticEnergyNgb);
 #endif
 #ifdef GENERAL_RELATIVITY
-        MERGE_ADD(DtVolume);
+        add(dst.DtVolume, src.DtVolume);
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
-        MERGE_MAX(ElasticImpedanceNeighbour);
+        max(dst.ElasticImpedanceNeighbour, src.ElasticImpedanceNeighbour);
 #endif
 #ifdef EOS_ELASTIC
-        MERGE_ADD(ElasticFaceSignalSum);
+        add(dst.ElasticFaceSignalSum, src.ElasticFaceSignalSum);
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        MERGE_ADD(DtMass);
-        MERGE_ADD(dMass);
-        for(int kv = 0; kv < 3; kv++) { dst.GravWorkTerm[kv] += src.GravWorkTerm[kv]; }
+        add(dst.DtMass, src.DtMass);
+        add(dst.dMass, src.dMass);
+        for(int kv = 0; kv < 3; kv++) { add(dst.GravWorkTerm[kv], src.GravWorkTerm[kv]); }
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
-        for(int k = 0; k < NUM_METAL_SPECIES; k++) { dst.Dyield[k] += src.Dyield[k]; }
+        for(int k = 0; k < NUM_METAL_SPECIES; k++) { add(dst.Dyield[k], src.Dyield[k]); }
 #endif
 #ifdef CHIMES_TURB_DIFF_IONS
-        for(int k = 0; k < All.ChimesNumSpecies; k++) { dst.ChimesIonsYield[k] += src.ChimesIonsYield[k]; }
+        for(int k = 0; k < All.ChimesNumSpecies; k++) { add(dst.ChimesIonsYield[k], src.ChimesIonsYield[k]); }
 #endif
 #if defined(RT_SOLVER_EXPLICIT)
 #if defined(RT_EVOLVE_ENERGY)
-        for(int k = 0; k < N_RT_FREQ_BINS; k++) { dst.Dt_Rad_E_gamma[k] += src.Dt_Rad_E_gamma[k]; }
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) { add(dst.Dt_Rad_E_gamma[k], src.Dt_Rad_E_gamma[k]); }
 #endif
 #if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-        for(int k = 0; k < N_RT_FREQ_BINS; k++) { for(int kv = 0; kv < 3; kv++) { dst.Dt_Rad_Flux[k][kv] += src.Dt_Rad_Flux[k][kv]; } }
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) { for(int kv = 0; kv < 3; kv++) { add(dst.Dt_Rad_Flux[k][kv], src.Dt_Rad_Flux[k][kv]); } }
 #endif
 #if defined(RT_INFRARED)
-        MERGE_ADD(Dt_Rad_E_gamma_T_weighted_IR);
+        add(dst.Dt_Rad_E_gamma_T_weighted_IR, src.Dt_Rad_E_gamma_T_weighted_IR);
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-            for(int k_dir = 0; k_dir < N_RT_INTENSITY_BINS; k_dir++) { dst.Dt_Rad_Intensity[k][k_dir] += src.Dt_Rad_Intensity[k][k_dir]; }
+            for(int k_dir = 0; k_dir < N_RT_INTENSITY_BINS; k_dir++) { add(dst.Dt_Rad_Intensity[k][k_dir], src.Dt_Rad_Intensity[k][k_dir]); }
         }
 #endif
 #endif
 #if defined(MAGNETIC)
-        for(int kv = 0; kv < 3; kv++) { dst.Face_Area[kv] += src.Face_Area[kv]; }
-        for(int kv = 0; kv < 3; kv++) { dst.DtB[kv] += src.DtB[kv]; }
-        MERGE_ADD(divB);
+        for(int kv = 0; kv < 3; kv++) { add(dst.Face_Area[kv], src.Face_Area[kv]); }
+        for(int kv = 0; kv < 3; kv++) { add(dst.DtB[kv], src.DtB[kv]); }
+        add(dst.divB, src.divB);
 #if defined(DIVBCLEANING_DEDNER)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        MERGE_ADD(DtPhi);
+        add(dst.DtPhi, src.DtPhi);
 #endif
-        for(int kv = 0; kv < 3; kv++) { dst.DtB_PhiCorr[kv] += src.DtB_PhiCorr[kv]; }
+        for(int kv = 0; kv < 3; kv++) { add(dst.DtB_PhiCorr[kv], src.DtB_PhiCorr[kv]); }
 #endif
 #endif
 #ifdef COSMIC_RAY_FLUID
-        MERGE_ADD(Face_DivVel_ForAdOps);
+        add(dst.Face_DivVel_ForAdOps, src.Face_DivVel_ForAdOps);
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
-        MERGE_ADD(DtCREgyNewInjectionFromShocks);
+        add(dst.DtCREgyNewInjectionFromShocks, src.DtCREgyNewInjectionFromShocks);
 #endif
         for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-            dst.DtCosmicRayEnergy[k] += src.DtCosmicRayEnergy[k];
+            add(dst.DtCosmicRayEnergy[k], src.DtCosmicRayEnergy[k]);
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-            dst.DtCosmicRay_Number_in_Bin[k] += src.DtCosmicRay_Number_in_Bin[k];
+            add(dst.DtCosmicRay_Number_in_Bin[k], src.DtCosmicRay_Number_in_Bin[k]);
 #endif
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-            for(int kAlf = 0; kAlf < 2; kAlf++) { dst.DtCosmicRayAlfvenEnergy[k][kAlf] += src.DtCosmicRayAlfvenEnergy[k][kAlf]; }
+            for(int kAlf = 0; kAlf < 2; kAlf++) { add(dst.DtCosmicRayAlfvenEnergy[k][kAlf], src.DtCosmicRayAlfvenEnergy[k][kAlf]); }
 #endif
         }
 #endif
-
-#undef MERGE_ADD_VEC3
-#undef MERGE_ADD
-#undef MERGE_MAX
     }
+
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& dst, const AccumData& src)
+    {
+        combine_accum(dst, src,
+            [](auto& lhs, auto rhs) { lhs += rhs; },
+            [](auto& lhs, auto rhs) { if(rhs > lhs) { lhs = rhs; } });
+    }
+
+#if defined(__HIP_DEVICE_COMPILE__)
+    KOKKOS_INLINE_FUNCTION
+    static void shuffle_accum(AccumData& dst, const AccumData& src, int stride, int width)
+    {
+        const auto shuffle = [=](auto& lhs, auto rhs) { lhs = __shfl_down(rhs, stride, width); };
+        combine_accum(dst, src, shuffle, shuffle);
+    }
+#endif
 };
 
 #endif /* HYDRO_FORCE_LOOP_H */
