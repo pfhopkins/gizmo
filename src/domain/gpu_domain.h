@@ -1,9 +1,16 @@
 /* gpu_domain.h -- direct (GPU-resident) domain_exchange wire API of gpu_domain.cc.
- * Include after allvars.h. MPI only ever sees the fixed GizmoLetMpiWindows slabs. */
+ * Include after allvars.h. MPI only ever sees fixed migration slabs. */
 #ifndef GIZMO_GPU_DOMAIN_H
 #define GIZMO_GPU_DOMAIN_H
 
 #include <vector>
+
+constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
+
+struct GizmoDomainMpiWindows;
+/* Agree on the slab size on the first eligible exchange, then reuse the fixed pool. */
+int gpu_domain_migration_window_bytes(void);
+int gpu_domain_migration_windows(struct GizmoDomainMpiWindows *windows);
 
 /* One message: the rows [first, first + count) of a stream (gas streams < NTask), packed as
  * particle_data[count] | (gas) gas_cell_data[count] at gas_offset | peanokey[count] at key_offset.
@@ -16,7 +23,7 @@ struct DomainMigrationSlice {
  * and upload the send keys (in export order) once. Receive keys land in device scratch:
  * gas rows [gas_base, gas_base + nrecv_gas), others [other_base, other_base + nrecv - nrecv_gas). */
 int  gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, int nrecv_gas,
-                               int gas_base, int other_base, int max_slices);
+                               int gas_base, int other_base, int max_slices, int window_bytes);
 /* Validate and upload the immutable descriptors for the next encode/decode. */
 int  gpu_domain_exchange_prepare(const struct DomainMigrationSlice *sends, int nsends,
                                  const struct DomainMigrationSlice *recvs, int nrecvs);

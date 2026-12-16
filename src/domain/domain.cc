@@ -739,6 +739,7 @@ struct DomainPhaseDiag {
     double post_tree = 0, post_pref = 0, post_tb = 0, post_lay = 0;
     unsigned long long pin_hits = 0, pin_fallbacks = 0;
     unsigned long long direct_ok = 0, direct_rounds = 0, direct_bytes = 0;
+    int win_mb = 0;
     unsigned long long fb_dev = 0, fb_ord = 0, fb_win = 0, fb_park = 0, fb_r0 = 0, fb_reuse = 0;   /* direct declines; fallback packs reusing its order */
     double total_mig_mb = 0, cand1_mig_mb = 0, cand2_mig_mb = 0, cand1_rep_mig_mb = 0, cand2_pol_mig_mb = 0;
 };
@@ -2739,8 +2740,8 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
     long long pair_evals = 0;
     int swaps = 0;
 
-    std::vector<int> cand_s1, cand_s2;
-    cand_s1.reserve(16); cand_s2.reserve(8);
+    std::vector<int> cand_s1;
+    cand_s1.reserve(16);
     /* Lazy flat indexed binary min-heaps per quantity (ascending by held[t][q], ties by lower rank):
      * O(log NTask) in-place updates with zero dynamic allocations per swap, and O(K log K) exact
      * lowest-K partner extraction matching std::set traversal order bit-for-bit. */
@@ -2858,7 +2859,6 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
 
     auto eval_pair = [&](int t1, int s1, int t2, int s2, double thresh,
                          double &r1_out, int &q1_out, double &r2_out, int &q2_out) -> int {
-        pair_evals++;
         const double *s1_vec = &seg[(size_t) s1 * (size_t) n_quantities];
         const double *s2_vec = &seg[(size_t) s2 * (size_t) n_quantities];
         const double *h1     = &held[(size_t) t1 * (size_t) n_quantities];
@@ -2959,12 +2959,23 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
         const int n_lt = qty_ranks.extract_lowest(K2, 1, h1_qw, t1, low_t);
         if(n_lt == 0) {break;}
 
-        int best_s1 = -1, best_t2 = -1, best_s2 = -1, best_q1 = -1, best_q2 = -1;
-        double best_r1 = 0.0, best_r2 = 0.0, best_sc = -1.0, best_mig_delta = 1.0e300;
+        struct Swap {
+            int s1 = -1, t2 = -1, s2 = -1, q1 = -1, q2 = -1;
+            double r1 = 0.0, r2 = 0.0, score = -1.0, migration = 1.0e300;
 
-        /* 3. Evaluate targeted (cand_s1 x low_t x cand_s2) window. */
-        for(int ti = 0; ti < n_lt && pair_evals < max_pair_evals; ti++)
-        {
+            bool beats(const Swap &other) const
+            {
+                return s1 >= 0 && (other.s1 < 0 || score > other.score ||
+                       (score == other.score && (s1 < other.s1 ||
+                        (s1 == other.s1 && (t2 < other.t2 || (t2 == other.t2 && s2 < other.s2))))));
+            }
+
+            bool finishes() const {return s1 >= 0 && r1 <= 1.0 && r2 <= 1.0 && migration <= 0.0;}
+        };
+        Swap best;
+
+        /* A partner's candidate list and scores only read this swap's state. */
+        auto evaluate_partner = [&](int ti, long long budget, Swap &winner) {
             const int t2 = low_t[ti];
             const int *t2_segs = &segments_of[(size_t) t2 * (size_t) multipledomains];
             SegKey low_q2[4], low_b2[4];
@@ -2997,47 +3008,71 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
                     }
                 }
             }
-            cand_s2.clear();
-            for(int i = 0; i < n_lq2; i++) {cand_s2.push_back(low_q2[i].seg);}
+            int cand_s2[8], n_s2 = 0;
+            for(int i = 0; i < n_lq2; i++) {cand_s2[n_s2++] = low_q2[i].seg;}
             for(int i = 0; i < n_lb2; i++)
             {
                 int dup = 0;
-                for(int x : cand_s2) {if(x == low_b2[i].seg) {dup = 1; break;}}
-                if(!dup) {cand_s2.push_back(low_b2[i].seg);}
+                for(int j = 0; j < n_s2; j++) {if(cand_s2[j] == low_b2[i].seg) {dup = 1; break;}}
+                if(!dup) {cand_s2[n_s2++] = low_b2[i].seg;}
             }
+            long long evaluated = 0;
             for(int s1 : cand_s1)
             {
                 const double s1_q = seg[(size_t) s1 * (size_t) n_quantities + (size_t) qw];
-                for(int s2 : cand_s2)
+                for(int j = 0; j < n_s2 && evaluated < budget; ++j)
                 {
-                    if(pair_evals >= max_pair_evals) {break;}
+                    const int s2 = cand_s2[j];
                     if(s1_q <= seg[(size_t) s2 * (size_t) n_quantities + (size_t) qw]) {continue;}
-                    double r1 = 0.0, r2 = 0.0;
-                    int q1 = -1, q2 = -1;
-                    if(!eval_pair(t1, s1, t2, s2, thresh, r1, q1, r2, q2)) {continue;}
-                    double mig_delta = 0.0;
-                    const double sc = pair_score(t1, s1, t2, s2, old_r1, r1, r2, mig_delta);
-                    if(best_s1 < 0 || sc > best_sc
-                       || (sc == best_sc && (s1 < best_s1 || (s1 == best_s1 && (t2 < best_t2 || (t2 == best_t2 && s2 < best_s2))))))
-                    {
-                        best_s1 = s1; best_t2 = t2; best_s2 = s2;
-                        best_r1 = r1; best_q1 = q1; best_r2 = r2; best_q2 = q2;
-                        best_sc = sc; best_mig_delta = mig_delta;
-                    }
+                    ++evaluated;
+                    Swap candidate{s1, t2, s2};
+                    if(!eval_pair(t1, s1, t2, s2, thresh, candidate.r1, candidate.q1, candidate.r2, candidate.q2)) {continue;}
+                    candidate.score = pair_score(t1, s1, t2, s2, old_r1, candidate.r1, candidate.r2, candidate.migration);
+                    if(candidate.beats(winner)) {winner = candidate;}
                 }
             }
-            /* Finish evaluating the current partner rank, then exit early if its best swap
-             * already brings both ranks within bound without increasing migration. */
-            if(best_s1 >= 0 && best_r1 <= 1.0 && best_r2 <= 1.0 && best_mig_delta <= 0.0) {break;}
+            return evaluated;
+        };
+
+        /* Replay the serial partner order, including its early exit and evaluation
+         * accounting. Near the global pair cap the serial loop can cut a partner short. */
+#ifdef _OPENMP
+        const long long pairs_per_partner = (long long) cand_s1.size() * std::min(8, multipledomains);
+        if(fail_quantity && n_lt > 1 && !omp_in_parallel() && omp_get_max_threads() > 1 &&
+           max_pair_evals - pair_evals >= n_lt * pairs_per_partner &&
+           gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_lt * pairs_per_partner * n_quantities))
+        {
+            Swap winners[K2];
+            long long evaluated[K2];
+#pragma omp parallel for schedule(static) num_threads(std::min(n_lt, omp_get_max_threads()))
+            for(int ti = 0; ti < n_lt; ++ti)
+            {
+                evaluated[ti] = evaluate_partner(ti, pairs_per_partner, winners[ti]);
+            }
+            for(int ti = 0; ti < n_lt; ++ti)
+            {
+                pair_evals += evaluated[ti];
+                if(winners[ti].beats(best)) {best = winners[ti];}
+                if(best.finishes()) {break;}
+            }
+        }
+        else
+#endif
+        {
+            for(int ti = 0; ti < n_lt && pair_evals < max_pair_evals; ++ti)
+            {
+                pair_evals += evaluate_partner(ti, max_pair_evals - pair_evals, best);
+                if(best.finishes()) {break;}
+            }
         }
 
         /* 4. Wider bounded fallback if the compact (16x16x8) window found no improving swap. */
-        if(best_s1 < 0 && pair_evals < max_pair_evals)
+        if(best.s1 < 0 && pair_evals < max_pair_evals)
         {
             const int K2_wide = 64;
             int wide_t[64];
             const int n_wt = qty_ranks.extract_lowest(K2_wide, 1, h1_qw, t1, wide_t);
-            for(int ti = 0; ti < n_wt && best_s1 < 0 && pair_evals < max_pair_evals; ti++)
+            for(int ti = 0; ti < n_wt && best.s1 < 0 && pair_evals < max_pair_evals; ti++)
             {
                 const int t2 = wide_t[ti];
                 const int *t2_segs = &segments_of[(size_t) t2 * (size_t) multipledomains];
@@ -3058,7 +3093,7 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
                         low_q2[pos] = {vq, s};
                     }
                 }
-                for(int k1 = 0; k1 < multipledomains && best_s1 < 0 && pair_evals < max_pair_evals; k1++)
+                for(int k1 = 0; k1 < multipledomains && best.s1 < 0 && pair_evals < max_pair_evals; k1++)
                 {
                     const int s1 = t1_segs[k1];
                     const double s1_q = seg[(size_t) s1 * (size_t) n_quantities + (size_t) qw];
@@ -3069,10 +3104,11 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
                         if(s1_q <= seg[(size_t) s2 * (size_t) n_quantities + (size_t) qw]) {continue;}
                         double r1 = 0.0, r2 = 0.0;
                         int q1 = -1, q2 = -1;
+                        ++pair_evals;
                         if(eval_pair(t1, s1, t2, s2, thresh, r1, q1, r2, q2))
                         {
-                            best_s1 = s1; best_t2 = t2; best_s2 = s2;
-                            best_r1 = r1; best_q1 = q1; best_r2 = r2; best_q2 = q2;
+                            best.s1 = s1; best.t2 = t2; best.s2 = s2;
+                            best.r1 = r1; best.q1 = q1; best.r2 = r2; best.q2 = q2;
                             break;
                         }
                     }
@@ -3080,13 +3116,13 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
             }
         }
 
-        if(best_s1 < 0) {break;}
+        if(best.s1 < 0) {break;}
 
         /* Apply the winning swap and update ranked excess state. */
-        const double *s1_vec = &seg[(size_t) best_s1 * (size_t) n_quantities];
-        const double *s2_vec = &seg[(size_t) best_s2 * (size_t) n_quantities];
+        const double *s1_vec = &seg[(size_t) best.s1 * (size_t) n_quantities];
+        const double *s2_vec = &seg[(size_t) best.s2 * (size_t) n_quantities];
         double *h1 = &held[(size_t) t1 * (size_t) n_quantities];
-        double *h2 = &held[(size_t) best_t2 * (size_t) n_quantities];
+        double *h2 = &held[(size_t) best.t2 * (size_t) n_quantities];
         for(int q = 0; q < n_quantities; q++)
         {
             const double d = s2_vec[q] - s1_vec[q];
@@ -3096,16 +3132,16 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
             if(!sq.empty())
             {
                 sq.update(t1, h1[q]);
-                sq.update(best_t2, h2[q]);
+                sq.update(best.t2, h2[q]);
             }
         }
-        const int k1 = slot[(size_t) best_s1], k2 = slot[(size_t) best_s2];
-        segments_of[(size_t) t1 * (size_t) multipledomains + (size_t) k1] = best_s2;
-        segments_of[(size_t) best_t2 * (size_t) multipledomains + (size_t) k2] = best_s1;
-        slot[(size_t) best_s2] = k1; slot[(size_t) best_s1] = k2;
-        owner[(size_t) best_s1] = best_t2; owner[(size_t) best_s2] = t1;
-        set_rank_excess(t1, best_r1, best_q1);
-        set_rank_excess(best_t2, best_r2, best_q2);
+        const int k1 = slot[(size_t) best.s1], k2 = slot[(size_t) best.s2];
+        segments_of[(size_t) t1 * (size_t) multipledomains + (size_t) k1] = best.s2;
+        segments_of[(size_t) best.t2 * (size_t) multipledomains + (size_t) k2] = best.s1;
+        slot[(size_t) best.s2] = k1; slot[(size_t) best.s1] = k2;
+        owner[(size_t) best.s1] = best.t2; owner[(size_t) best.s2] = t1;
+        set_rank_excess(t1, best.r1, best.q1);
+        set_rank_excess(best.t2, best.r2, best.q2);
         if(!ranked_heap.empty()) {excess = ranked_heap[0].excess; q_worst = ranked_heap[0].quantity; t_worst = ranked_heap[0].task;}
         else {excess = 0.0; q_worst = -1; t_worst = -1;}
         swaps++;
@@ -4024,7 +4060,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.cand1_rep_mig_mb, g_domain_phase_diag.cand2_pol_mig_mb,
                    cand1_fail_qty[0], cand1_fail_qty[1], cand1_fail_qty[2], cand1_fail_qty[3],
                    cand1_fail_qty[4], cand1_fail_qty[5]);
-            printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu direct_GB=%.3f"
+            printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f"
                    " fb_dev=%llu fb_ord=%llu fb_win=%llu fb_park=%llu fb_r0=%llu fb_reuse=%llu"
                    " | post_tree=%.3f post_pref=%.3f post_tb=%.3f post_lay=%.3f"
                    " | split_c1=%.3f split_c2=%.3f split_c3=%.3f split_eval=%.3f split_c1r=%.3f split_c2p=%.3f"
@@ -4033,7 +4069,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.exch_alloc, g_domain_phase_diag.exch_pack, g_domain_phase_diag.exch_comp,
                    g_domain_phase_diag.exch_mpi, g_domain_phase_diag.exch_post, g_domain_phase_diag.pin_hits,
                    g_domain_phase_diag.pin_fallbacks, g_domain_phase_diag.direct_ok, g_domain_phase_diag.direct_rounds,
-                   g_domain_phase_diag.direct_bytes / 1.0e9, g_domain_phase_diag.fb_dev, g_domain_phase_diag.fb_ord,
+                   g_domain_phase_diag.win_mb, g_domain_phase_diag.direct_bytes / 1.0e9, g_domain_phase_diag.fb_dev, g_domain_phase_diag.fb_ord,
                    g_domain_phase_diag.fb_win, g_domain_phase_diag.fb_park, g_domain_phase_diag.fb_r0,
                    g_domain_phase_diag.fb_reuse, g_domain_phase_diag.post_tree, g_domain_phase_diag.post_pref,
                    g_domain_phase_diag.post_tb, g_domain_phase_diag.post_lay,
@@ -5652,7 +5688,6 @@ struct DomainMigrationPeer {
 };
 
 static constexpr int domain_migration_alignment = std::max({alignof(particle_data), alignof(gas_cell_data), alignof(peanokey)});
-static constexpr int domain_migration_window = GIZMO_LET_WINDOW_BYTES;
 static constexpr size_t domain_migration_metadata_limit = 8ULL << 20;
 static constexpr int domain_migration_control_tag = TAG_DOMAIN_MIGRATION_CREDIT;
 
@@ -5695,10 +5730,10 @@ static int domain_migration_credit_bytes(const DomainMigrationCredit &credit)
 /* Reserve one row per live stream, then apportion the window by remaining wire bytes.
  * Each peer has two independently capped messages. The admission bound covers all floors. */
 template <typename Limit>
-static void domain_migration_fill_window(DomainMigrationCredit *credits, size_t peers, int cap, Limit limit)
+static void domain_migration_fill_window(DomainMigrationCredit *credits, size_t peers, int cap, int window_bytes, Limit limit)
 {
   long long remaining = 0;
-  int budget = domain_migration_window;
+  int budget = window_bytes;
   for(size_t p = 0; p < peers; ++p)
     for(int kind = 0; kind < 2; ++kind)
       {
@@ -5728,39 +5763,38 @@ static void domain_migration_fill_window(DomainMigrationCredit *credits, size_t 
       {fill(p, kind, domain_migration_count(kind, limit(p, kind), cap), budget);}
 }
 
-/* One receive slab for the steady rounds. Grants go to the senders with the most wire bytes
- * left (lower rank first on ties), each taking as much of the slab as its two capped messages
- * allow. With the default cap a slab goes whole to one or two senders, so the round count tracks
- * the byte floor instead of the peer count; proportional slivers cost a round trip each. The
- * layout is fixed by the row cursors, so the grant order never changes where a row lands. */
+/* Grant whole capped requests in increasing byte order so small peers drain
+ * in the same slab. Fill the tail with partial requests from the remaining peers. */
 struct DomainMigrationRank {
-  size_t bytes;
-  int peer;
+  int bytes, peer;
 };
 
 static void domain_migration_grant_window(DomainMigrationCredit *credits, std::vector<DomainMigrationRank> &rank,
-                                          const std::vector<DomainMigrationPeer> &peers, int cap)
+                                          const std::vector<DomainMigrationPeer> &peers, int cap, int window_bytes)
 {
   rank.clear();
   for(size_t p = 0; p < peers.size(); ++p)
     {
-      credits[p] = {};
-      const size_t bytes = domain_migration_bytes(0, peers[p].row[0].left) + domain_migration_bytes(1, peers[p].row[1].left);
+      const DomainMigrationCredit want{{domain_migration_count(0, peers[p].row[0].left, cap),
+                                        domain_migration_count(1, peers[p].row[1].left, cap)}};
+      credits[p] = want;
+      const int bytes = domain_migration_credit_bytes(want);
       if(bytes) {rank.push_back({bytes, (int) p});}
     }
   std::sort(rank.begin(), rank.end(), [](const DomainMigrationRank &a, const DomainMigrationRank &b) {
-    return a.bytes != b.bytes ? a.bytes > b.bytes : a.peer < b.peer;
+    return a.bytes != b.bytes ? a.bytes < b.bytes : a.peer < b.peer;
   });
-  int budget = domain_migration_window;
-  const int smallest = (int) domain_migration_bytes(1, 1);
-  for(size_t n = 0; n < rank.size() && budget >= smallest; ++n)
-    for(int kind = 0; kind < 2; ++kind)
-      {
-        const int p = rank[n].peer;
-        const int count = domain_migration_count(kind, peers[p].row[kind].left, std::min(cap, budget));
-        credits[p].count[kind] = count;
-        budget -= (int) domain_migration_bytes(kind, count);
-      }
+  int budget = window_bytes;
+  for(const auto &entry : rank)
+    {
+      if(entry.bytes <= budget) {budget -= entry.bytes; continue;}
+      auto &credit = credits[entry.peer];
+      for(int kind = 0; kind < 2; ++kind)
+        {
+          credit.count[kind] = domain_migration_count(kind, credit.count[kind], budget);
+          budget -= (int) domain_migration_bytes(kind, credit.count[kind]);
+        }
+    }
 }
 
 static int domain_migration_append(std::vector<DomainMigrationSlice> &slices, const DomainMigrationPeer &peer,
@@ -5897,7 +5931,7 @@ class DomainMigrationTransport {
     ++pending_credits;
   }
 
-  void progress(std::vector<DomainMigrationPeer> &outgoing, int cap, bool &failed, bool block,
+  void progress(std::vector<DomainMigrationPeer> &outgoing, int cap, int window_bytes, bool &failed, bool block,
                 bool credit_starved = false)
   {
     int count = 0;
@@ -5930,7 +5964,7 @@ class DomainMigrationTransport {
                domain_migration_bytes(0, peer.credit.count[0]) > (size_t) cap ||
                domain_migration_bytes(1, peer.credit.count[1]) > (size_t) cap ||
                (size_t) domain_migration_bytes(0, peer.credit.count[0]) +
-               domain_migration_bytes(1, peer.credit.count[1]) > (size_t) domain_migration_window)
+               domain_migration_bytes(1, peer.credit.count[1]) > (size_t) window_bytes)
               {gizmo_fatal_fast_exit(90032007, "domain migration received an invalid credit");}
             peer.ready = true;
           }
@@ -5970,7 +6004,7 @@ public:
   }
 
   void run(std::vector<DomainMigrationPeer> &outgoing, std::vector<DomainMigrationPeer> &incoming,
-           int send_left, int recv_left, int cap, const GizmoDomainMpiWindows &windows, bool remapped,
+           int send_left, int recv_left, int cap, int window_bytes, const GizmoDomainMpiWindows &windows, bool remapped,
            bool &failed, unsigned long long &rounds, unsigned long long &bytes, double &non_mpi_time)
   {
     for(int p = 0; p < out_peers; ++p) {post_credit_receive(outgoing[p], p);}
@@ -5978,7 +6012,7 @@ public:
     auto poll = [&]() {
       if(!pending) {return false;}
       const int before = pending;
-      progress(outgoing, cap, failed, false);
+      progress(outgoing, cap, window_bytes, failed, false);
       polled_completions |= pending != before;
       return pending != 0;
     };
@@ -6020,7 +6054,7 @@ public:
             const int w = (first + n) % domain_migration_slabs;
             auto &batch = recv[w];
             if(batch.pending || !batch.slices.empty()) {continue;}
-            domain_migration_grant_window(batch.credits.data(), grant_rank, incoming, cap);
+            domain_migration_grant_window(batch.credits.data(), grant_rank, incoming, cap, window_bytes);
             int offset = 0;
             for(int p = 0; p < in_peers; ++p)
               {
@@ -6063,7 +6097,7 @@ public:
                 const int p = (int)((next_peer + visited) % out_peers);
                 auto &peer = outgoing[p];
                 if(!peer.ready) {continue;}
-                if(domain_migration_credit_bytes(peer.credit) > domain_migration_window - offset)
+                if(domain_migration_credit_bytes(peer.credit) > window_bytes - offset)
                   {
                     if(deferred < 0) {deferred = p;}
                     continue;
@@ -6115,7 +6149,7 @@ public:
             bool slab_free = false;
             for(const auto &b : send) {slab_free |= !b.pending;}
             const bool credit_starved = send_left && pending_credits && slab_free;
-            progress(outgoing, cap, failed, true, credit_starved);
+            progress(outgoing, cap, window_bytes, failed, true, credit_starved);
           }
         else if(send_left || recv_left) {gizmo_fatal_fast_exit(90032007, "domain migration stalled without pending requests");}
       }
@@ -6124,17 +6158,17 @@ public:
 };
 
 /* The count reduction also votes on admission and whether all messages fit in one slab. */
-struct DomainDirectVote {int valid, traffic, ineligible, cap, total_fit;};
+struct DomainDirectVote {int valid, traffic, ineligible, cap, max_volume, max_message;};
 static DomainDirectVote g_domain_direct_vote = {};
 
 static DomainDirectVote domain_direct_voted(const int *v)
 {
-  return {1, v[0], v[1], -v[2], !v[3] && v[4] <= -v[2]};
+  return {1, v[0], v[1], -v[2], v[3], v[4]};
 }
 
 static void domain_direct_vote_local(int *v)
 {
-  const int cap = (int) std::min(comm_chunk_bytes(), (size_t) domain_migration_window);
+  const int cap = (int) std::min(comm_chunk_bytes(), (size_t) GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES);
   v[2] = -cap;
   if(!gizmo_mpi_gpu_direct_enabled() || NTask <= 1)
     {
@@ -6152,9 +6186,8 @@ static void domain_direct_vote_local(int *v)
       max_message = std::max({max_message, sg, so, rg, ro});
     }
   v[0] = (nsend || nrecv);
-  v[3] = std::max(sent_bytes, recv_bytes) > (size_t) domain_migration_window;
-  v[4] = (int) std::min(max_message, (size_t) domain_migration_window + 1);
-  const size_t floors = domain_migration_bytes(0, 1) + domain_migration_bytes(1, 1);
+  v[3] = (int) std::min(std::max(sent_bytes, recv_bytes), (size_t) GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES + 1);
+  v[4] = (int) std::min(max_message, (size_t) GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES + 1);
   /* Include both parity tables, MPI request/completion storage, startup buffers and
    * packed GPU descriptors (including cache rounding and replacement). Per-row
    * gather, compaction and key scratch belongs to the pre-existing data plane. */
@@ -6164,8 +6197,7 @@ static void domain_direct_vote_local(int *v)
                            + 2 * sizeof(MPI_Request) + 4 * sizeof(MPI_Status)
                            + (4 * domain_migration_slabs + 4) * sizeof(DomainMigrationSlice)
                            + 11 * 4 * (sizeof(DomainMigrationSlice) + sizeof(int64_t));
-  if((size_t) NTask * floors > domain_migration_window ||
-     (size_t) NTask * per_rank + 4096 > domain_migration_metadata_limit)
+  if((size_t) NTask * per_rank + 4096 > domain_migration_metadata_limit)
     {v[1] = 1; return;}
   if(!v[0]) {return;}
   const long long final_num = NumPart - nsend + nrecv, final_gas = N_gas - nsend_gas + nrecv_gas;
@@ -6203,8 +6235,17 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       domain_dest_forget();
       return true;
     }
-  const int cap = vote.cap;
-  if(vote.ineligible || (size_t) cap < domain_migration_bytes(0, 1))
+  if(vote.ineligible || (size_t) vote.cap < domain_migration_bytes(0, 1))
+    {
+      ++g_domain_phase_diag.fb_dev;
+      return false;
+    }
+  const int window_bytes = gpu_domain_migration_window_bytes();
+  g_domain_phase_diag.win_mb = window_bytes >> 20;
+  const int cap = std::min(vote.cap, window_bytes);
+  const bool total_fit = vote.max_volume <= window_bytes && vote.max_message <= cap;
+  const size_t floors = domain_migration_bytes(0, 1) + domain_migration_bytes(1, 1);
+  if((size_t) NTask * floors > (size_t) window_bytes)
     {
       ++g_domain_phase_diag.fb_dev;
       return false;
@@ -6237,7 +6278,8 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     recvs.reserve(2 * in_peers);
     reqs.resize(2 * (out_peers + in_peers));
     r0_status.resize(reqs.size());
-    if(!vote.total_fit) {transport.reserve(out_peers, in_peers);}
+    if(!total_fit) {transport.reserve(out_peers, in_peers);}
+    /* Assign final import slots by source-rank prefix before any receive is posted. */
     int gas_out = 0, other_out = nsend_gas, gas_in = new_gas, other_in = recv_other_start;
     for(int p = 0; p < NTask; ++p)
       {
@@ -6262,7 +6304,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
             domain_migration_compaction(slot_order.data(), nsend_gas, N_gas, new_gas, gas_moves);
             domain_migration_compaction(slot_order.data() + nsend_gas, nsend - nsend_gas, NumPart,
                                         N_gas + new_other, other_moves);
-            if(!vote.total_fit) {wire_order = order;}  /* keep the fallback's original order */
+            if(!total_fit) {wire_order = order;}  /* keep the fallback's original order */
           }
         else {reason = DD_FB_ORD;}
       }
@@ -6271,8 +6313,8 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     {
       /* An exception on one rank must not leave the others in a collective. */
       try {
-        if(!gizmo_gpu_domain_mpi_windows(&windows) ||
-           !gpu_domain_exchange_begin(nsend, keys.data(), nrecv, nrecv_gas, new_gas, recv_other_start, 2 * (int) std::max(outgoing.size(), incoming.size())))
+        if(!gpu_domain_migration_windows(&windows) ||
+           !gpu_domain_exchange_begin(nsend, keys.data(), nrecv, nrecv_gas, new_gas, recv_other_start, 2 * (int) std::max(outgoing.size(), incoming.size()), window_bytes))
           {reason = DD_FB_WIN;}
       } catch(...) {reason = DD_FB_WIN;}
     }
@@ -6294,7 +6336,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
         {
           const bool gas = kind == 0;
           const auto &cursor = peer.row[kind];
-          const int packed = vote.total_fit ? cursor.left : g_domain_setup_offer[peer.rank].count[kind];
+          const int packed = total_fit ? cursor.left : g_domain_setup_offer[peer.rank].count[kind];
           const int retained_end = gas ? new_gas : N_gas + new_other;
           for(int j = cursor.first + packed; j < cursor.first + cursor.left; ++j)
             {
@@ -6328,15 +6370,15 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   const double mpi_t0 = my_second();
   double non_mpi_time = 0;
   OTH_SPLIT_SCOPE(OTH_DOMAIN);
-  if(!vote.total_fit && local_traffic)
+  if(!total_fit && local_traffic)
     {
       auto *offer = g_domain_setup_offer.data(), *reply = g_domain_setup_reply.data();
-      domain_migration_fill_window(offer, NTask, cap, [&](size_t p, int kind) {
+      domain_migration_fill_window(offer, NTask, cap, window_bytes, [&](size_t p, int kind) {
         return reason ? 0 : (kind == 0 ? toGoGas[p] : toGo[p] - toGoGas[p]);
       });
       domain_migration_setup_p2p(offer, reply, toGo, toGet);
       /* Overwrite offers only after this rank's sends completed. */
-      domain_migration_fill_window(offer, NTask, cap, [&](size_t p, int kind) {
+      domain_migration_fill_window(offer, NTask, cap, window_bytes, [&](size_t p, int kind) {
         return !reason && toGet[p] ? reply[p].count[kind] : 0;
       });
       domain_migration_setup_p2p(offer, reply, toGet, toGo);
@@ -6344,7 +6386,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     }
 
   auto credit = [&](const DomainMigrationPeer &peer, bool send) {
-    if(vote.total_fit) {return DomainMigrationCredit{{peer.row[0].left, peer.row[1].left}};}
+    if(total_fit) {return DomainMigrationCredit{{peer.row[0].left, peer.row[1].left}};}
     return (send ? g_domain_setup_offer : g_domain_setup_reply)[peer.rank];
   };
   int out = 0, in = 0;
@@ -6494,12 +6536,12 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   if(overlap_decode && !sent) {wait(nr, nreq);}
 
   unsigned long long rounds = local_traffic ? 1 : 0, bytes = out;
-  if(!vote.total_fit)
+  if(!total_fit)
     {
       int send_left = nsend, recv_left = nrecv;
       for(auto &p : outgoing) {domain_migration_advance(p, credit(p, true), send_left);}
       for(auto &p : incoming) {domain_migration_advance(p, credit(p, false), recv_left);}
-      transport.run(outgoing, incoming, send_left, recv_left, cap, windows, remapped, failed, rounds, bytes, non_mpi_time);
+      transport.run(outgoing, incoming, send_left, recv_left, cap, window_bytes, windows, remapped, failed, rounds, bytes, non_mpi_time);
     }
   if(!failed && nrecv)
     {

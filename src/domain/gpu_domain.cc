@@ -831,8 +831,57 @@ static size_t dd_cache_rounded_bytes(size_t n)
     return p;
 }
 
+static GizmoDomainMpiWindows g_domain_migration_windows = {};
+static int g_domain_migration_window_bytes = 0;
+
+static void gpu_domain_free_migration_windows()
+{
+    for(auto *p : g_domain_migration_windows.send) {gizmo_gpu_free_mpi_direct(p);}
+    for(auto *p : g_domain_migration_windows.recv) {gizmo_gpu_free_mpi_direct(p);}
+    g_domain_migration_windows = {};
+}
+
+int gpu_domain_migration_window_bytes(void)
+{
+    if(g_domain_migration_window_bytes) {return g_domain_migration_window_bytes;}
+    constexpr int large = GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES;
+    int bytes = GIZMO_LET_WINDOW_BYTES;
+    if(gizmo_gpu_let_hbm_fits(2ULL * GIZMO_DOMAIN_WINDOW_SLABS * large))
+    {
+        try {
+            bytes = large;
+            for(int i = 0; i < GIZMO_DOMAIN_WINDOW_SLABS; ++i)
+            {
+                auto &send = g_domain_migration_windows.send[i];
+                auto &recv = g_domain_migration_windows.recv[i];
+                send = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(large, "domain_migration_send"));
+                recv = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(large, "domain_migration_recv"));
+                if(!send || !recv) {bytes = GIZMO_LET_WINDOW_BYTES; break;}
+            }
+        } catch(...) {bytes = GIZMO_LET_WINDOW_BYTES;}
+    }
+    const int rc = MPI_Allreduce(MPI_IN_PLACE, &bytes, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "domain migration window vote failed");}
+    /* Any rejected allocation is still private: no slab has been posted to MPI. */
+    if(bytes != large) {gpu_domain_free_migration_windows();}
+    g_domain_migration_window_bytes = bytes;
+    return bytes;
+}
+
+int gpu_domain_migration_windows(GizmoDomainMpiWindows *windows)
+{
+    if(g_domain_migration_window_bytes == GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES)
+    {
+        *windows = g_domain_migration_windows;
+        return 1;
+    }
+    return gizmo_gpu_domain_mpi_windows(windows);
+}
+
+static int g_xch_window_bytes = 0;
+
 int gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, int nrecv_gas,
-                              int gas_base, int other_base, int max_slices)
+                              int gas_base, int other_base, int max_slices, int window_bytes)
 {
     g_xch_max_slices = g_xch_nsends = g_xch_nrecvs = 0;
     g_xch_recv_table = nullptr; g_xch_recv_prefix = nullptr;
@@ -858,6 +907,7 @@ int gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, i
     } catch(...) {dd_recover(); return 0;}
     g_xch_nsend = nsend; g_xch_nrecv = nrecv; g_xch_nrecv_gas = nrecv_gas;
     g_xch_gas_base = gas_base; g_xch_other_base = other_base;
+    g_xch_window_bytes = window_bytes;
     g_xch_max_slices = max_slices;
     return 1;
 }
@@ -867,7 +917,7 @@ static bool dd_xslice_ok(const struct DomainMigrationSlice &s, bool recv, int nt
 {
     const bool gas = s.stream >= 0 && s.stream < ntask;
     if(s.stream < 0 || s.stream >= 2 * ntask || s.count <= 0 || s.first < 0 || s.offset < 0 || s.bytes <= 0 ||
-       s.bytes > GIZMO_LET_WINDOW_BYTES - s.offset) {return false;}
+       s.bytes > g_xch_window_bytes - s.offset) {return false;}
     const long long c = s.count;
     if(c * (long long) sizeof(struct particle_data) > s.gas_offset || s.gas_offset > s.key_offset ||
        (gas ? s.gas_offset + c * (long long) sizeof(struct gas_cell_data) : (long long) s.gas_offset) > s.key_offset ||
@@ -1027,6 +1077,8 @@ int gpu_domain_exchange_decode(const unsigned char *window_recv, bool async)
         const struct DomainMigrationSlice s = tab[lo];
         const bool gas = s.stream < ntask;
         const int64_t wpr = NWP + (gas ? NWC : 0) + NWK;
+        /* The word prefix selects a descriptor. The source-rank row cursor in
+         * s.first fixes the destination regardless of MPI completion or slab order. */
         const int64_t local = t - pre[lo], j = local / wpr, k = (int64_t) s.first + j;
         int64_t w = local - j * wpr;
         const unsigned char *in = win + s.offset;
@@ -1163,6 +1215,8 @@ void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix
 
 void gpu_domain_release_mpi_direct(void)
 {
+    gpu_domain_free_migration_windows();
+    g_domain_migration_window_bytes = 0;
     dd_buf_free(g_topwalk);
     g_topwalk_valid = 0;
     g_topwalk_ntop  = 0;
