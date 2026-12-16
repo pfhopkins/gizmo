@@ -1,5 +1,5 @@
 /* C++ implementation: Ulrich Steinwandel (uli@mpa-garching.mpg.de).
-   Based on the SGChem Fortran networks by Simon Glover (GNU GPL, as distributed in Arepo). */
+   Based on the SGChem Fortran networks by Simon Glover (terms and credits: cooling/sgchem/NOTICE). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

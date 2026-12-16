@@ -506,6 +506,22 @@ void out2particle_resolvedismFB_momentum(struct OUTPUT_STRUCT_NAME *out, int i, 
     }
 }
 
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+/* mass gate of the radiation pressure walk; density_isactive refreshes the kernel of these stars */
+int resolvedism_radp_source_star(int i)
+{
+    if(!STELLA_OWNS_STAR(P[i]) || P[i].Mass <= 0) return 0;
+    double Mstar = 0;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    if(P[i].sampled) Mstar = P[i].MstarSampleIMF[0];
+#endif
+#ifdef GALSF_RESOLVEDISM_STOCHASTIC_IMF
+    Mstar = P[i].Mstar;
+#endif
+    return (Mstar >= 2.0);
+}
+#endif
+
 #ifdef GALSF_RESOLVEDISM_WINDS_CONTINUOUS
 extern int FB_WindBatchOnly;
 #endif
@@ -531,17 +547,7 @@ int resolvedismFB_momentum_active_check(int i, int loop_iteration)
         if(STELLA_FB_EVENT(P[i]) == 2 || STELLA_FB_EVENT(P[i]) == 3) return 1;
     }
 #ifdef GALSF_RESOLVEDISM_RADPRESSURE
-    if(loop_iteration == 1 || loop_iteration == -2 || loop_iteration == -5) {
-        if(P[i].Mass <= 0) return 0;
-        double Mstar = 0;
-#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
-        if(P[i].sampled) Mstar = P[i].MstarSampleIMF[0];
-#endif
-#ifdef GALSF_RESOLVEDISM_STOCHASTIC_IMF
-        Mstar = P[i].Mstar;
-#endif
-        if(Mstar >= 2.0) return 1;
-    }
+    if(loop_iteration == 1 || loop_iteration == -2 || loop_iteration == -5) {return resolvedism_radp_source_star(i);}
 #endif
     return 0;
 }

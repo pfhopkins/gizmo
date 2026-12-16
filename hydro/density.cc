@@ -77,6 +77,9 @@ int density_isactive(int n)
 #if defined(GALSF_RESOLVEDISM_FB)
         if(STELLA_FB_EVENT(P[n]) > 0) return 1; /* event step: the deposit needs a fresh kernel, comoving or not */
         if(All.ComovingIntegrationOn && evaluate_stellar_age_Gyr(n) < 0.035) return 1; /* young stars, as the non-comoving branch below */
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+        if(resolvedism_radp_source_star(n)) return 1; /* radiation pressure source: its walk gathers in this kernel every step */
+#endif
 #endif
 
 #if defined(GALSF)
