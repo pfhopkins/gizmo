@@ -132,7 +132,14 @@ def run():
         rows.append(dict(step=k, t=t, x=star[0], n=len(steps[k]["ids"]), rmax=float(np.linalg.norm(d, axis=1).max()),
                          deep=(FACE_PC + DEEP_PC <= star[0] <= BOX_PC - DEEP_PC)))
     ledger = [{k: float(v) for k, v in (kv.split("=") for kv in l.split()[1:])} for l in text.splitlines() if l.startswith("RADPLEDGER")]
-    table = "\n".join(["step  t  star_x[pc]  receivers  r_max[pc]  deep"] + [f"{r['step']:4d} {r['t']:.4e} {r['x']:7.3f} {r['n']:6d} {r['rmax']:7.3f} {int(r['deep'])}" for r in rows])
+    for r in rows:  # delivered momentum of the step [code units], from the ledger row at the same time
+        near = min(ledger, key=lambda q: abs(q["t"] - r["t"])) if ledger else None
+        r["p"] = near["p_abs"] if near is not None and abs(near["t"] - r["t"]) < 1e-9 else float("nan")
+    table = "\n".join(["step  t  star_x[pc]  receivers  r_max[pc]  deep  p_delivered"] + [f"{r['step']:4d} {r['t']:.4e} {r['x']:7.3f} {r['n']:6d} {r['rmax']:7.3f} {int(r['deep'])} {r['p']:.6e}" for r in rows])
+    deep = [r for r in rows if r["deep"]]
+    if deep:
+        table += f"\nRESULT deep steps {len(deep)}: receivers {min(r['n'] for r in deep)} to {max(r['n'] for r in deep)}, largest distance {max(r['rmax'] for r in deep):.3f} pc, mean delivered momentum per step {np.mean([r['p'] for r in deep]):.6e}"
+    table += f"\nRESULT first deposit: step {rows[0]['step']} star x {rows[0]['x']:.3f} pc receivers {rows[0]['n']} p {rows[0]['p']:.6e}" if rows else "\nRESULT no deposit"
     open(join(RUN, "output", "receivers.txt"), "w").write(table + "\n")
     print(table)
     return dict(text=text, snaps=snaps, rows=rows, ledger=ledger, recv_lines=sum(1 for l in text.splitlines() if "TEST_KICK_FLOOR_DUMP recv" in l),
