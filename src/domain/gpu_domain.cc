@@ -44,6 +44,7 @@
 #include "../core/timestep_functions.h"
 #include "../gravity/gpu_peano_walk_functions.h"   /* gpu_peano_and_morton_key: the device copy of the key the host forms */
 #include "domain_key_functions.h"
+#include "oth_b0_census.h"
 #include "domain_cost_functions.h"
 
 #if defined(__clang__)
@@ -351,6 +352,34 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
     } catch(const std::bad_alloc &) {
         return 0;
     }
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    using CensusSpace = GIZMO_KOKKOS_SHARED_SPACE;
+    struct CensusScratch {
+        void *data = nullptr;
+        ~CensusScratch() {if(data) {Kokkos::kokkos_free<CensusSpace>(data);}}
+    } census;
+    const OthB0Identity *host_index = oth_b0_light_index();
+    OthB0Identity *device_index = nullptr;
+    OthB0Member *device_members = nullptr;
+    int *device_count = nullptr;
+    if(host_index)
+    {
+        constexpr size_t bytes = sizeof(OthB0Identity) * oth_b0_hash_size
+            + sizeof(OthB0Member) * oth_b0_member_limit + sizeof(int);
+        static_assert(bytes < 3 * 1024 * 1024, "Bound the census walk scratch");
+        try {census.data = Kokkos::kokkos_malloc<CensusSpace>("oth_b0_census", bytes);}
+        catch(...) {}   /* diagnostic storage is optional */
+        if(census.data)
+        {
+            device_index = (OthB0Identity *) census.data;
+            device_members = (OthB0Member *) (device_index + oth_b0_hash_size);
+            device_count = (int *) (device_members + oth_b0_member_limit);
+            memcpy(device_index, host_index, sizeof(OthB0Identity) * oth_b0_hash_size);
+            *device_count = 0;
+        }
+    }
+    const particle_data *pp = P;
+#endif
     try {
         Kokkos::DefaultExecutionSpace ex;
         Kokkos::deep_copy(ex,
@@ -370,6 +399,14 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
                 }
                 const int leaf = tw[no].Leaf;
                 d_pleaf[p] = leaf;
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+                if(device_index && leaf >= 0 &&
+                   (oth_b0_sample_leaf(leaf) || oth_b0_find_member(device_index, pp[p].ID, pp[p].ID_child_number) != -1))
+                {
+                    const int slot = Kokkos::atomic_fetch_add(device_count, 1);
+                    if(slot < oth_b0_member_limit) {device_members[slot] = oth_b0_read_member(pp[p], leaf);}
+                }
+#endif
                 if(leaf >= 0 && leaf < ntl) {
                     const uint32_t bit = 1u << ((unsigned int) leaf & 31u);
                     Kokkos::atomic_fetch_or(&d_touched_bits[(unsigned int) leaf >> 5u], bit);
@@ -385,6 +422,9 @@ int gpu_domain_walk_topleaves(const peanokey *keys_host, int n, int n_topnodes, 
        || !gizmo_gpu_copy_from_device_staged(h_touched_bits.data(), d_touched_bits, touch_bytes)) {
         return 0;
     }
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    if(host_index) {oth_b0_light_gpu_members(device_members, device_count ? *device_count : -1);}
+#endif
     for(int l = 0; l < ntl; l++) {
         leaf_touched_out[l] = (unsigned char)((h_touched_bits[(size_t) l >> 5u] >> ((unsigned int) l & 31u)) & 1u);
     }

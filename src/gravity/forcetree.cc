@@ -19,6 +19,7 @@
 #include "pm_highres_region.h"       /* pmforce_is_particle_high_res SSOT (device-callable) */
 #include "let_data.h"   /* LET wire format + per-rank payload structs */
 #include "force_node_drift_sync.h"   /* tree_node_bring_current: the walks' lazy node drift */
+#include "../domain/oth_b0_census.h"
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
@@ -965,6 +966,13 @@ let_build_attempt:
         t_pub_part = my_second();
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_pub_stop_s += timediff(t_pub_part, my_second());
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+        oth_b0_tree_snapshot(whole_tree_local && counts_any[2] == 0);
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+        oth_b0_let_commit();
+#endif
+        if(ThisTask == 0) {++oth_b0_counts[OTH_B0_BUILDS];}
+#endif
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         if(!not_whole_tree_any && pseudo_ok) {
             t_pub_part = my_second(); mode_b_host_tree_build(); g_pub_modeb_s += timediff(t_pub_part, my_second());

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../declarations/allvars.h"
+#include "../domain/oth_b0_census.h"
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
@@ -1591,7 +1592,14 @@ void write_cpu_log(void)
   constexpr int hot = CPU_PARTS + 2, hot_dep = hot + 1, lease = hot_dep + 1;
   constexpr int debt = lease + 9, publish = debt + 2, split = publish + 2;
   constexpr int mem = split + OTH_SPLIT_FIELDS;
-  double local[mem + 2], maxima[mem + 2], sums[mem + 2];
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+  /* Sum 64-bit census counters in two exact double limbs using the existing
+     scoreboard reduction. Each limb sum is exact through 2^21 ranks. */
+  constexpr int census_lanes = 2 * OTH_B0_COUNTERS;
+#else
+  constexpr int census_lanes = 0;
+#endif
+  double local[mem + 2 + census_lanes], maxima[mem + 2], sums[mem + 2 + census_lanes];
   memcpy(local, CPU_Step, sizeof(CPU_Step));
   local[CPU_PARTS] = oth_dep_depth;
   local[CPU_PARTS + 1] = oth_host_acq;
@@ -1606,7 +1614,17 @@ void write_cpu_log(void)
   memset(oth_active_list_debt, 0, sizeof(oth_active_list_debt));
   if(report_split) {memcpy(local + split, oth_split_totals, sizeof(oth_split_totals));}
   const int count = split + (report_split ? OTH_SPLIT_FIELDS : 0);
-  MPI_Reduce(local, sums, count, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+  int sum_count = count;
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+  if(report) {
+      sum_count += census_lanes;
+      for(int k = 0; k < OTH_B0_COUNTERS; k++) {
+          local[count + 2*k] = (uint32_t) oth_b0_counts[k];
+          local[count + 2*k + 1] = (uint32_t) (oth_b0_counts[k] >> 32);
+      }
+  }
+#endif
+  MPI_Reduce(local, sums, sum_count, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
   MPI_Reduce(local, maxima, count, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
   if(report) {
       oth_mem_peaks(&local[mem], &local[mem + 1]);
@@ -1640,6 +1658,15 @@ void write_cpu_log(void)
           fprintf(FdCPU, "..oth_step step=%lld nactive=%lld dep_depth=%.2f host_acq=%.2f cum_dep_depth=%.2f cum_host_acq=%.2f\n",
                   (long long)All.NumCurrentTiStep - 1, step_active, dep, host, dep_total, host_total);
       }
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+      if(report) {
+          uint64_t census[OTH_B0_COUNTERS];
+          for(int k = 0; k < OTH_B0_COUNTERS; k++) {
+              census[k] = (uint64_t) sums[count + 2*k] + ((uint64_t) sums[count + 2*k + 1] << 32);
+          }
+          oth_b0_print(census);
+      }
+#endif
       if(report) {
           static const char *bin_name[] = {"tiny", "small", "med", "large"};
           printf("..oth_burndown intervals=%lld kokkos_hbm_peak_MiB=%.3f kokkos_pinned_peak_MiB=%.3f [steps,dep_depth/step,host_acq/step]",
