@@ -3956,20 +3956,24 @@ bool transport_subcycle_check_resident_active_subseq(const int *active, int n_ac
     const particle_data *p = P;
     const int num_part = NumPart;
     try {
+        /* live(n_active) is the mismatch flag: one allocation, cleared by the compaction's own
+           launch (no separate zero-fill), and read back only when the counts leave it deciding. */
         Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE> live(
-            Kokkos::view_alloc(Kokkos::WithoutInitializing, "tsub_live_gas"), n_active);
-        Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE> mismatch("tsub_active_mismatch");
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "tsub_live_gas"), n_active + 1);
+        int *mismatch = live.data() + n_active;
         int n_live = 0, n_matching = 0;
-        if(n_active) {
-            Kokkos::parallel_scan("tsub_compact_live_gas", n_active,
-                KOKKOS_LAMBDA(int k, int &count, bool final) {
-                    const int i = active[k];
-                    if(p[i].Type == 0 && p[i].Mass > 0) {
-                        if(final) {live(count) = i;}
-                        ++count;
-                    }
-                }, n_live);
-        }
+        Kokkos::parallel_scan("tsub_compact_live_gas", n_active + 1,
+            KOKKOS_LAMBDA(int k, int &count, bool final) {
+                if(k == n_active) {
+                    if(final) {*mismatch = 0;}
+                    return;
+                }
+                const int i = active[k];
+                if(p[i].Type == 0 && p[i].Mass > 0) {
+                    if(final) {live(count) = i;}
+                    ++count;
+                }
+            }, n_live);
         if(n_kept) {
             Kokkos::parallel_scan("tsub_match_kept_gas", n_kept,
                 KOKKOS_LAMBDA(int k, int &count, bool final) {
@@ -3977,13 +3981,16 @@ bool transport_subcycle_check_resident_active_subseq(const int *active, int n_ac
                     const bool gas = i >= 0 && i < num_part && p[i].Type == 0;
                     if(gas && p[i].Mass <= 0) {return;}
                     if(final && (!gas || count >= n_live || live(count) != i)) {
-                        Kokkos::atomic_or(mismatch.data(), 1);
+                        Kokkos::atomic_or(mismatch, 1);
                     }
                     ++count;
                 }, n_matching);
         }
         int different = 0;
-        Kokkos::deep_copy(different, mismatch);
+        if(n_matching == n_live) {
+            Kokkos::deep_copy(different, Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE,
+                                                      Kokkos::MemoryTraits<Kokkos::Unmanaged>>(mismatch));
+        }
         if(gizmo_gpu_check_last_error("tsub_match_kept_gas", n_kept)) {return false;}
         ok = !different && n_matching == n_live;
         pruned = ok && n_matching != n_kept;
@@ -5416,6 +5423,18 @@ static KOKKOS_INLINE_FUNCTION int gx_query_nonfinite_dev(double v)
     return (((b >> 52) & 0x7ffULL) == 0x7ffULL) ? 1 : 0;
 }
 
+static KOKKOS_INLINE_FUNCTION struct gx_query_t gx_query_make_dev(const struct particle_data &p, double sf)
+{
+    struct gx_query_t rec;
+    rec.pos[0] = (double)p.Pos[0];
+    rec.pos[1] = (double)p.Pos[1];
+    rec.pos[2] = (double)p.Pos[2];
+    rec.h      = (double)p.KernelRadius * sf;
+    rec.type   = (int)p.Type;
+    rec._pad   = 0;
+    return rec;
+}
+
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
@@ -5428,25 +5447,35 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
        || (!active_on_device && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_act))) {
         return 0;
     }
+    /* Up to gx_qbuild_single_pass_rows rows, one launch selects and writes the queries: the scan's final
+     * pass stores each passing row at its rank in an n_act-sized buffer (an upper bound on the count).
+     * Above it, the scan records only each row's 4-byte rank and the queries are written into a buffer
+     * sized to the count, so a sparse mask on a large rank never reserves 40 B per active row. The
+     * finiteness check runs on the host copy, so no reduction launch is needed. */
+    constexpr int gx_qbuild_single_pass_rows = 4096;
+    const bool single_pass = n_act <= gx_qbuild_single_pass_rows;
     const size_t act_b = active_on_device ? 0 : (size_t)n_act * sizeof(int);
-    const size_t pos_b = (size_t)n_act * sizeof(int);
-    if(!gizmo_device_has_room(act_b + pos_b, 0.5)) {return 0;}
+    const size_t scan_b = (size_t)n_act * (single_pass ? sizeof(struct gx_query_t) : sizeof(int));
+    if(!gizmo_device_has_room(act_b + scan_b, 0.5)) {return 0;}
     int *staged_act = act_b ? (int *)gizmo_gpu_alloc_device(act_b, "gx_qbuild_act") : nullptr;
     const int *d_act = active_on_device ? active_list : staged_act;
-    int *d_pos = (int *) gizmo_gpu_alloc_device(pos_b, "gx_qbuild_pos");
-    if(!d_act || !d_pos) {
-        if(d_pos) {gizmo_gpu_free_device_unfenced(d_pos);}
+    void *d_scan = gizmo_gpu_alloc_device(scan_b, single_pass ? "gx_qbuild_out" : "gx_qbuild_pos");
+    if(!d_act || !d_scan) {
+        if(d_scan) {gizmo_gpu_free_device_unfenced(d_scan);}
         if(staged_act) {gizmo_gpu_free_device_unfenced(staged_act);}
         return 0;
     }
+    struct gx_query_t *d_q = single_pass ? (struct gx_query_t *) d_scan : nullptr;
+    int *d_pos = single_pass ? nullptr : (int *) d_scan;
     bool ok = active_on_device || gizmo_gpu_copy_to_device_staged(staged_act, active_list, act_b) != 0;
     int n_q = 0;
     const struct particle_data *P_d = P;
     const int num_part_k = NumPart;
     const unsigned int req_mask = request_mask;
+    const double sf = safety_factor;
     if(ok) {
         try {
-            Kokkos::parallel_scan("gx_query_scan_active", Kokkos::RangePolicy<>(0, n_act),
+            Kokkos::parallel_scan("gx_query_build_active", Kokkos::RangePolicy<>(0, n_act),
                 KOKKOS_LAMBDA(const int k, int &update, const bool final_pass) {
                     const int i = d_act[k];
                     int pass = 0;
@@ -5454,12 +5483,30 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
                         const int pt = (int)P_d[i].Type;
                         if(pt >= 0 && pt < 6 && ((req_mask & (1u << (unsigned)pt)) != 0u)) {pass = 1;}
                     }
-                    if(final_pass) {d_pos[k] = pass ? update : -1;}
+                    if(final_pass) {
+                        if(d_pos) {d_pos[k] = pass ? update : -1;}
+                        else if(pass) {d_q[update] = gx_query_make_dev(P_d[i], sf);}
+                    }
                     update += pass;
                 }, n_q);
-            if(gizmo_gpu_check_last_error("gx_query_scan_active", n_act, 0)) {ok = false;}
+            if(gizmo_gpu_check_last_error("gx_query_build_active", n_act, 0)) {ok = false;}
+            if(ok && d_pos && n_q > 0) {
+                /* Count-first: the queries buffer is sized to the count the scan returned. */
+                const size_t q_b = (size_t)n_q * sizeof(struct gx_query_t);
+                d_q = gizmo_device_has_room(q_b, 0.5) ? (struct gx_query_t *) gizmo_gpu_alloc_device(q_b, "gx_qbuild_out") : nullptr;
+                if(!d_q) {ok = false;}
+                else {
+                    struct gx_query_t *q_out = d_q;
+                    Kokkos::parallel_for("gx_query_fill_active", Kokkos::RangePolicy<>(0, n_act),
+                        KOKKOS_LAMBDA(const int k) {
+                            const int q = d_pos[k];
+                            if(q >= 0) {q_out[q] = gx_query_make_dev(P_d[d_act[k]], sf);}
+                        });
+                    if(gizmo_gpu_check_last_error("gx_query_fill_active", n_act, 0)) {ok = false;}
+                }
+            }
         } catch(...) {
-            try { Kokkos::fence("gx_query_scan_recover"); }
+            try { Kokkos::fence("gx_query_build_recover"); }
             catch(...) {
                 gizmo_fatal_hard_exit_reviewed(90009003,
                     "gizmo_gpu_build_queries_from_active: scan recovery fence failed",
@@ -5468,81 +5515,22 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
             ok = false;
         }
     }
-    if(!ok) {
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(staged_act);
-        return 0;
-    }
-    struct gx_query_t *h_q = (struct gx_query_t *) malloc((size_t)(n_q > 0 ? n_q : 1) * sizeof(struct gx_query_t));
-    if(!h_q) {
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(staged_act);
-        return 0;
-    }
-    if(n_q == 0) {
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(staged_act);
-        *queries_out = h_q;
-        *n_queries_out = 0;
-        *q_bad_out = -1;
-        return 1;
-    }
-    const size_t q_b = (size_t)n_q * sizeof(struct gx_query_t);
-    struct gx_query_t *d_q = gizmo_device_has_room(q_b, 0.5)
-        ? (struct gx_query_t *) gizmo_gpu_alloc_device(q_b, "gx_qbuild_out") : nullptr;
-    if(!d_q) {
+    struct gx_query_t *h_q = ok ? (struct gx_query_t *) malloc((size_t)(n_q > 0 ? n_q : 1) * sizeof(struct gx_query_t))
+                                : nullptr;
+    if(h_q && n_q > 0 && !gizmo_gpu_copy_from_device_staged(h_q, d_q, (size_t)n_q * sizeof(struct gx_query_t))) {
         free(h_q);
-        gizmo_gpu_free_device_unfenced(d_pos);
-        gizmo_gpu_free_device_unfenced(staged_act);
-        return 0;
+        h_q = nullptr;
     }
-    int any_nonfin = 0;
-    const double sf = safety_factor;
-    try {
-        Kokkos::parallel_reduce("gx_query_fill_active", Kokkos::RangePolicy<>(0, n_act),
-            KOKKOS_LAMBDA(const int k, int &l_nf) {
-                const int q = d_pos[k];
-                if(q < 0) {return;}
-                const int i = d_act[k];
-                struct gx_query_t rec;
-                rec.pos[0] = (double)P_d[i].Pos[0];
-                rec.pos[1] = (double)P_d[i].Pos[1];
-                rec.pos[2] = (double)P_d[i].Pos[2];
-                rec.h      = (double)P_d[i].KernelRadius * sf;
-                rec.type   = (int)P_d[i].Type;
-                rec._pad   = 0;
-                d_q[q] = rec;
-                if(gx_query_nonfinite_dev(rec.pos[0]) || gx_query_nonfinite_dev(rec.pos[1])
-                   || gx_query_nonfinite_dev(rec.pos[2]) || gx_query_nonfinite_dev(rec.h)) {
-                    l_nf |= 1;
-                }
-            }, Kokkos::BOr<int>(any_nonfin));
-        if(gizmo_gpu_check_last_error("gx_query_fill_active", n_act, 0)) {ok = false;}
-    } catch(...) {
-        try { Kokkos::fence("gx_query_fill_recover"); }
-        catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009003,
-                "gizmo_gpu_build_queries_from_active: fill recovery fence failed",
-                __FILE__, __LINE__, __FUNCTION__);
-        }
-        ok = false;
-    }
-    if(ok && !gizmo_gpu_copy_from_device_staged(h_q, d_q, q_b)) {ok = false;}
-    gizmo_gpu_free_device_unfenced(d_q);
-    gizmo_gpu_free_device_unfenced(d_pos);
+    if(d_pos && d_q) {gizmo_gpu_free_device_unfenced(d_q);}
+    gizmo_gpu_free_device_unfenced(d_scan);
     gizmo_gpu_free_device_unfenced(staged_act);
-    if(!ok) {
-        free(h_q);
-        return 0;
-    }
+    if(!h_q) {return 0;}
     int q_bad = -1;
-    if(any_nonfin) {
-        for(int q = 0; q < n_q; q++) {
-            if(gx_query_nonfinite_dev(h_q[q].pos[0]) || gx_query_nonfinite_dev(h_q[q].pos[1])
-               || gx_query_nonfinite_dev(h_q[q].pos[2]) || gx_query_nonfinite_dev(h_q[q].h)) {
-                q_bad = q;
-                break;
-            }
+    for(int q = 0; q < n_q; q++) {
+        if(gx_query_nonfinite_dev(h_q[q].pos[0]) || gx_query_nonfinite_dev(h_q[q].pos[1])
+           || gx_query_nonfinite_dev(h_q[q].pos[2]) || gx_query_nonfinite_dev(h_q[q].h)) {
+            q_bad = q;
+            break;
         }
     }
     *queries_out = h_q;

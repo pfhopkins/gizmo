@@ -3821,7 +3821,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
      * read its stored position, and a prediction here would put the list in a frame of its own.  A source at
      * any other position passes it (source_positions_host). */
     long queries_not_current = 0;
-    if(canonical_query_rows) {
+    if(canonical_query_rows && num_active > 0) {
         using namespace particle_arena;
         auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "ngl_build_query_rows");
         const auto *p = phase.p;

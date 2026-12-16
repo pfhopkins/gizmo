@@ -102,20 +102,6 @@ static int binary_snapshot_records_fit(int filenr)
 
 static void snapshot_windows_release(void);   /* the staging and typed row windows a snapshot's streams keep */
 
-/* particle counts by type, from records streamed through host memory: the staged bytes hold no
-   particle_data objects, so each row's Type is copied out of them rather than read through a cast */
-static bool snapshot_count_types(void *context, const std::byte *rows, int first_row, int nrows)
-{
-    (void) first_row;
-    int *counts = static_cast<int *>(context);
-    for(int n = 0; n < nrows; n++)
-    {
-        decltype(particle_data::Type) type;
-        memcpy(&type, rows + (size_t) n * sizeof(struct particle_data) + offsetof(struct particle_data, Type), sizeof(type));
-        counts[type]++;
-    }
-    return true;
-}
 
 /*! This function writes a snapshot of the particle distribution to one or
  * several files using Gadget's default file format.  If
@@ -186,25 +172,17 @@ void savepositions(int num)
         }
 #endif
 
-        /* determine global and local particle numbers: the types are read from the records streamed through
-           host memory, or in place if they could not be streamed */
+        /* determine global and local particle numbers: the types are counted where the records lie (only the
+           Type member is read); P is never read here, so a failure cannot touch device-only records */
+        long long counted_types[6];
+        const particle_arena::ColdResult counted = particle_arena::cold_count_types(0, NumPart, "snapshot_count_types", counted_types);
         for(n = 0; n < 6; n++)
-            n_type[n] = 0;
-
-        const particle_arena::ColdResult counted =
-            particle_arena::cold_read(particle_arena::Record::Particle, 0, NumPart, "snapshot_count_types", snapshot_count_types, n_type);
-        if(counted == particle_arena::ColdResult::Rejected)
+            n_type[n] = (int) counted_types[n];
+        if(counted != particle_arena::ColdResult::Streamed)
         {
-            /* a live writer or an invalid range: the records are not safe to read in place either */
-            gizmo_request_controlled_stop(7881, "savepositions: the particle records could not be read for the type counts (cold_read rejected)",
+            /* a live writer, a GPU error, or a particle type outside 0..5: no rank writes an incomplete snapshot */
+            gizmo_request_controlled_stop(7881, "savepositions: the particle type counts could not be taken (cold_count_types rejected: live writer, GPU error, or invalid type)",
                                           __FILE__, __LINE__, __FUNCTION__);
-        }
-        else if(counted != particle_arena::ColdResult::Streamed)
-        {
-            for(n = 0; n < 6; n++)
-                n_type[n] = 0;
-            for(n = 0; n < NumPart; n++)
-                n_type[P[n].Type]++;
         }
         gizmo_exit_bad_stop_if_requested("io:snapshot_count_types");   /* all ranks: no rank writes a snapshot another could not read */
 
@@ -2396,7 +2374,14 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
     f.crow = {CellP, nullptr, 0, 0};
     /* rows of this type lie below row_limit: gas is held in the first N_gas rows */
     const int row_limit = (type == 0 && N_gas < NumPart) ? N_gas : NumPart;
-    if(pc > 0 && f.pindex < row_limit)
+    /* fill_write_buffer is invoked once per HDF5 block (~44x per snapshot); on host-accessible
+       storage (managed/XNACK or coherent), savepositions() already drained GPU producers via
+       cold_count_types (snapshot_count_types), so reading directly migrates each page once (~180 GB)
+       instead of re-DMAing full particle/cell structs 44x (~8.9 TB, +12.2 s on 16N CAAR).
+       Non-host-accessible device storage still streams via bounded 8 MiB cold_read windows. */
+    const bool direct_host_snapshot_read = gizmo_gpu_is_host_backend() || gizmo_gpu_memory_is_host_coherent()
+        || gizmo_particle_storage_device_reads_in_place();
+    if(pc > 0 && f.pindex < row_limit && !direct_host_snapshot_read)
     {
         if(particle_arena::cold_read(particle_arena::Record::Particle, f.pindex, row_limit - f.pindex, "snapshot_write_P", snapshot_particle_rows, &f)
            == particle_arena::ColdResult::Rejected) {f.rejected = true;}

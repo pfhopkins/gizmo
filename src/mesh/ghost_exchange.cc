@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <Kokkos_Core.hpp>
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
@@ -4707,6 +4708,10 @@ int ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len,
     return 1;
 }
 
+using GxPlanExec = Kokkos::DefaultExecutionSpace;
+template<class T> using GxPlanDevice = Kokkos::View<T *, GIZMO_KOKKOS_DEVICE_SPACE>;
+using GxPlanHostInts = Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
 /* The corridor's admitted compact records use the canonical device arrays.
  * A failure here is fatal across the communicator: peers may already have
  * posted this round and there is no collective retry on the refresh path. */
@@ -4822,17 +4827,32 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         try {
             auto &send = plan.send_flat[flat_idx];
             auto &recv = plan.recv_flat[flat_idx];
-            if((int)send.size() != ns) {
-                send.resize(ns);
-                gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(send.data(), plan.d_send_flat[flat_idx],
-                                                                          (size_t)ns * sizeof(int)),
-                                         "legacy transport could not read its corridor export slots");
-            }
-            if((int)recv.size() != nr) {
-                recv.resize(nr);
-                gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(recv.data(), plan.d_recv_flat[flat_idx],
-                                                                          (size_t)nr * sizeof(int)),
-                                         "legacy transport could not read its corridor receive slots");
+            const bool read_send = (int)send.size() != ns, read_recv = (int)recv.size() != nr;
+            if(read_send) {send.resize(ns);}
+            if(read_recv) {recv.resize(nr);}
+            const size_t map_bytes = ((read_send ? (size_t)ns : 0) + (read_recv ? (size_t)nr : 0)) * sizeof(int);
+            if(map_bytes && map_bytes < ((size_t)1 << 20)) {
+                /* Small maps: both directions in one ordered pair of copies and a single fence. */
+                using DeviceInts = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                try {
+                    const GxPlanExec exec;
+                    if(read_send && ns) {Kokkos::deep_copy(exec, GxPlanHostInts(send.data(), ns), DeviceInts(plan.d_send_flat[flat_idx], ns));}
+                    if(read_recv && nr) {Kokkos::deep_copy(exec, GxPlanHostInts(recv.data(), nr), DeviceInts(plan.d_recv_flat[flat_idx], nr));}
+                    exec.fence("corridor host slot maps");
+                } catch(const std::exception &) {
+                    gx_corridor_wire_require(false, "legacy transport could not read its corridor slots");
+                }
+            } else {
+                if(read_send) {
+                    gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(send.data(), plan.d_send_flat[flat_idx],
+                                                                              (size_t)ns * sizeof(int)),
+                                             "legacy transport could not read its corridor export slots");
+                }
+                if(read_recv) {
+                    gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(recv.data(), plan.d_recv_flat[flat_idx],
+                                                                              (size_t)nr * sizeof(int)),
+                                             "legacy transport could not read its corridor receive slots");
+                }
             }
         } catch(const std::bad_alloc &) {
             gx_corridor_wire_require(false, "legacy transport could not reserve corridor slots");
@@ -5168,9 +5188,15 @@ int ghost_corridor_plan_is_valid(void)
             && g_corridor_plan.built_ti == All.Ti_Current) ? 1 : 0;
 }
 
-using GxPlanExec = Kokkos::DefaultExecutionSpace;
-template<class T> using GxPlanDevice = Kokkos::View<T *, GIZMO_KOKKOS_DEVICE_SPACE>;
-using GxPlanHostInts = Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+/* Drains the device when a scope unwinds by exception, so no queued copy outlives the host buffers it borrows. */
+class GxUnwindFence {
+    const int exceptions_ = std::uncaught_exceptions();
+public:
+    ~GxUnwindFence()
+    {
+        if(std::uncaught_exceptions() > exceptions_) {int fenced = 0; (void)gx_stride_fence_device_safe(fenced);}
+    }
+};
 
 static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, size_t max_bytes,
                                           const GxPlanExec &exec, const particle_data *particles,
@@ -5184,62 +5210,88 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
     auto &offsets = sending ? plan.send_peer_off : plan.recv_peer_off;
     auto &slots = sending ? plan.d_send_flat : plan.d_recv_flat;
     auto &caps = sending ? plan.d_send_flat_cap : plan.d_recv_flat_cap;
-    if(!gizmo_device_has_room((size_t)n * (2 * sizeof(int) + sizeof(unsigned char)), 0.5)) {return false;}
-    auto raw = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_export_slots"), sending ? n : 0);
-    if(sending && n && !gizmo_gpu_copy_to_device_staged(raw.data(), ghost_send_home_idx, (size_t)n * sizeof(int))) {
-        return false;
-    }
-    auto classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), n);
-    int invalid = 0;
-    if(n) {
-        Kokkos::parallel_reduce("corridor_classify_wire_slots", Kokkos::RangePolicy<>(exec, 0, n),
-            KOKKOS_LAMBDA(int k, int &bad) {
-                const int i = sending ? raw[k] : first + k;
-                if(i < 0 || (sending && i >= first)) {++bad; return;}
-                if(particles[i].Type != 0) {classes[k] = 2; return;}
-                const int bin = particles[i].TimeBin;
-                if(bin < 0 || bin >= TIMEBINS) {++bad; return;}
-                classes[k] = (active_bins & (uint64_t{1} << bin)) ? 0 : 1;
-            }, invalid);
-    }
-    if(invalid) {return false;}
-    auto prefix = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_prefix"), (size_t)n + 1);
-    std::vector<int> boundary(n_peers + 1);
-    int pos = 0;
+    constexpr int n_ranges = GHOST_CORRIDOR_INACTIVE_GAS - GHOST_CORRIDOR_ACTIVE_GAS + 1;
+    if(n < 0) {return false;}
+    std::vector<int> host((size_t)n_peers + 2 + (sending ? (size_t)n : 0));  // peer boundaries, bad-slot flag, export slots
+    long long pos = 0;
     for(int k = 0; k < n_peers; ++k) {
         const int peer = plan.peers[k].peer;
-        if(peer_count[peer] && peer_disp[peer] != pos) {return false;}
-        boundary[k] = pos;
+        if(peer_count[peer] < 0 || (peer_count[peer] && peer_disp[peer] != pos)) {return false;}
+        host[k] = (int)pos;
         pos += peer_count[peer];
+        if(pos > n) {return false;}
     }
     if(pos != n) {return false;}
-    boundary[n_peers] = n;
-    auto d_boundary = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_boundaries"), n_peers + 1);
-    auto d_offsets = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_offsets"), n_peers + 1);
-    Kokkos::deep_copy(exec, d_boundary, GxPlanHostInts(boundary.data(), n_peers + 1));
+    host[n_peers] = n;
+    host[n_peers + 1] = 0;
     for(int range = GHOST_CORRIDOR_ACTIVE_GAS; range <= GHOST_CORRIDOR_INACTIVE_GAS; ++range) {
-        const int lo = range == GHOST_CORRIDOR_INACTIVE_GAS ? 1 : 0;
-        const int hi = range == GHOST_CORRIDOR_INACTIVE_GAS ? 1 : range;
-        int count = 0;
-        if(n) {
-            Kokkos::parallel_scan("corridor_wire_prefix", Kokkos::RangePolicy<>(exec, 0, n),
-                KOKKOS_LAMBDA(int k, int &sum, bool final) {
-                    if(final) {prefix[k] = sum;}
-                    const int cls = classes[k];
-                    sum += (cls >= lo && cls <= hi);
-                    if(final && k == n - 1) {prefix[n] = sum;}
-                }, count);
-        } else {
-            Kokkos::deep_copy(exec, prefix, 0);
-        }
-        offsets[range].resize(n_peers + 1);
-        Kokkos::parallel_for("corridor_wire_peer_offsets", Kokkos::RangePolicy<>(exec, 0, n_peers + 1),
-            KOKKOS_LAMBDA(int p) {d_offsets[p] = prefix[d_boundary[p]];});
-        Kokkos::deep_copy(exec, GxPlanHostInts(offsets[range].data(), n_peers + 1), d_offsets);
-        exec.fence("corridor wire offsets ready");
+        offsets[range].assign(n_peers + 1, 0);
+    }
+    /* No slot on this side: every range is empty and there is nothing to classify or compact. */
+    if(n == 0) {return true;}
+    if(!gizmo_device_has_room((size_t)n * (sizeof(int) + sizeof(unsigned char) + sizeof(long long)), 0.5)) {return false;}
+    if(sending) {memcpy(host.data() + n_peers + 2, ghost_send_home_idx, (size_t)n * sizeof(int));}
+    const int stride = n_peers + 1, flag_at = n_ranges * stride;
+    std::vector<int> h_offsets((size_t)flag_at + 1);
+    const GxUnwindFence unwind_fence;  // declared after host/h_offsets: drains their async copies before they unwind
+    auto d_ints = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_wire_upload"), host.size());
+    const size_t upload_bytes = host.size() * sizeof(int);
+    if(upload_bytes <= ((size_t)1 << 20)) {
+        Kokkos::deep_copy(exec, d_ints, GxPlanHostInts(host.data(), host.size()));  // drained by the offsets fence below
+    } else if(!gizmo_gpu_copy_to_device_staged(d_ints.data(), host.data(), upload_bytes)) {
+        return false;
+    }
+    const int *boundary = d_ints.data();
+    int *bad_flag = d_ints.data() + n_peers + 1;
+    const int *raw = d_ints.data() + n_peers + 2;
+    auto classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), n);
+    /* One scan classifies every slot (0 active gas, 1 inactive gas, 2 non-gas, 3 invalid) and keeps the
+       running count of classes 0 (low word) and 1 (high word); a valid slot k has k slots before it, so
+       the prefix of every range follows: active c0, all gas c0+c1, all ghosts k, inactive gas c1. */
+    auto prefix = GxPlanDevice<long long>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_prefix"), (size_t)n + 1);
+    Kokkos::parallel_scan("corridor_wire_classify_prefix", Kokkos::RangePolicy<>(exec, 0, n),
+        KOKKOS_LAMBDA(int k, long long &sum, bool final) {
+            if(final) {prefix[k] = sum;}
+            const int i = sending ? raw[k] : first + k;
+            int cls = 3;
+            if(i >= 0 && !(sending && i >= first)) {
+                if(particles[i].Type != 0) {cls = 2;}
+                else {
+                    const int bin = particles[i].TimeBin;
+                    if(bin >= 0 && bin < TIMEBINS) {cls = (active_bins & (uint64_t{1} << bin)) ? 0 : 1;}
+                }
+            }
+            if(final) {
+                classes[k] = (unsigned char)cls;
+                if(cls == 3) {Kokkos::atomic_or(bad_flag, 1);}
+            }
+            sum += (cls == 0) ? 1LL : (cls == 1) ? (1LL << 32) : 0LL;
+            if(final && k == n - 1) {prefix[n] = sum;}
+        });
+    auto d_offsets = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_offsets"),
+                                       (size_t)flag_at + 1);
+    Kokkos::parallel_for("corridor_wire_peer_offsets", Kokkos::RangePolicy<>(exec, 0, stride),
+        KOKKOS_LAMBDA(int p) {
+            const int b = boundary[p];
+            const long long v = prefix[b];
+            const int c0 = (int)(v & 0xffffffffLL), c1 = (int)(v >> 32);
+            d_offsets[0 * stride + p] = c0;
+            d_offsets[1 * stride + p] = c0 + c1;
+            d_offsets[2 * stride + p] = b;
+            d_offsets[3 * stride + p] = c1;
+            if(p == 0) {d_offsets[flag_at] = *bad_flag;}
+        });
+    Kokkos::deep_copy(exec, GxPlanHostInts(h_offsets.data(), h_offsets.size()), d_offsets);
+    exec.fence("corridor wire offsets ready");
+    if(h_offsets[flag_at]) {return false;}
+    int *dest[n_ranges];
+    for(int range = GHOST_CORRIDOR_ACTIVE_GAS; range <= GHOST_CORRIDOR_INACTIVE_GAS; ++range) {
+        const int *src = h_offsets.data() + (size_t)range * stride;
+        std::copy(src, src + stride, offsets[range].begin());
         for(int p = 0; p < n_peers; ++p) {
             if((size_t)(offsets[range][p + 1] - offsets[range][p]) > INT_MAX / max_bytes) {return false;}
         }
+        const int count = offsets[range][n_peers];
         if(caps[range] < (size_t)count) {
             const size_t bytes = (size_t)count * sizeof(int);
             if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
@@ -5249,15 +5301,21 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
             slots[range] = fresh;
             caps[range] = count;
         }
-        if(count) {
-            int *dest = slots[range];
-            Kokkos::parallel_for("corridor_compact_wire_slots", Kokkos::RangePolicy<>(exec, 0, n),
-                KOKKOS_LAMBDA(int k) {
-                    const int cls = classes[k];
-                    if(cls >= lo && cls <= hi) {dest[prefix[k]] = sending ? raw[k] : first + k;}
-                });
-        }
+        dest[range] = slots[range];
     }
+    int *active = dest[GHOST_CORRIDOR_ACTIVE_GAS], *gas = dest[GHOST_CORRIDOR_ALL_GAS];
+    int *all = dest[GHOST_CORRIDOR_ALL_GHOSTS], *inactive = dest[GHOST_CORRIDOR_INACTIVE_GAS];
+    Kokkos::parallel_for("corridor_compact_wire_slots", Kokkos::RangePolicy<>(exec, 0, n),
+        KOKKOS_LAMBDA(int k) {
+            const int cls = classes[k];
+            const long long v = prefix[k];
+            const int c0 = (int)(v & 0xffffffffLL), c1 = (int)(v >> 32);
+            const int slot = sending ? raw[k] : first + k;
+            if(cls == 0) {active[c0] = slot;}
+            if(cls <= 1) {gas[c0 + c1] = slot;}
+            all[k] = slot;
+            if(cls == 1) {inactive[c1] = slot;}
+        });
     exec.fence("corridor device maps ready");
     return !gizmo_gpu_check_last_error("corridor_device_maps", n, 0);
 }

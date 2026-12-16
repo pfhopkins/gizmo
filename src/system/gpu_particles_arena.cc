@@ -16,7 +16,9 @@
 
 #include <Kokkos_Core.hpp>
 #include <algorithm>
+#include <cstddef>
 #include <exception>
+#include <new>
 #include <string>
 #include <mutex>
 #include <unordered_map>
@@ -638,6 +640,84 @@ ColdResult cold_stream_device(unsigned char *base, size_t rec, int first, int co
     return ok ? ColdResult::Streamed : staged_ready ? ColdResult::Failed : ColdResult::NoStaging;
 }
 
+/* A cold access holds every group for its duration; false (nothing held) on a conflicting lease or phase. */
+bool cold_begin(Access access)
+{
+    bool conflict = false;
+    for_groups(all_groups, [&](GroupState &state) {
+        conflict |= state.host_writer || state.device_writer ||
+                    (access == Access::ReadWrite && (state.host_readers || state.device_readers));
+    });
+    if(conflict) {return false;}
+    wait_for_producers();
+    for_groups(all_groups, [&](GroupState &state) {
+        if(access == Access::Read) {++state.host_readers;}
+        else {state.host_writer = true;}
+    });
+    return true;
+}
+
+void cold_end(Access access)
+{
+    for_groups(all_groups, [&](GroupState &state) {
+        if(access == Access::Read) {--state.host_readers;}
+        else {state.host_writer = false;}
+    });
+}
+
+/* Releases a held cold access on every exit from its scope, including a throwing callback or recovery fence. */
+class ColdLease {
+    const Access access_;
+public:
+    explicit ColdLease(Access access) : access_(access) {}
+    ColdLease(const ColdLease &) = delete;
+    ColdLease &operator=(const ColdLease &) = delete;
+    ~ColdLease() {cold_end(access_);}
+};
+
+#ifdef OTH_P0_SCOREBOARD
+void record_cold_site(const char *site, int count, double bytes, double dma_bytes, bool published)
+{
+    OTH_HOST_ACQ_IF(true);
+    --oth_host_acq_hot;
+    const int index = static_cast<int>(HostUse::Cold);
+    ++oth_host_lease[index][0];
+    oth_host_lease[index][1] += count;
+    oth_host_lease[index][2] += bytes;
+    if(LeaseSite *entry = lease_site(site, FG_COLD_ALL, HostUse::Cold, nullptr)) {
+        double *value = entry->value;
+        ++value[SITE_CALLS];
+        value[SITE_ROWS] += count;
+        value[SITE_BYTES] += bytes;
+        value[SITE_DMA_BYTES] += dma_bytes;
+        value[SITE_MAX_ROWS] = std::max(value[SITE_MAX_ROWS], double(count));
+        if(published) {
+            value[SITE_PUBLISHED_ROWS] += count;
+            value[SITE_PUBLISHED_BYTES] += bytes;
+        }
+    }
+}
+#endif
+
+/* Rows of each particle type, counted on the device where the records lie: only the Type member is read. */
+struct TypeCount
+{
+    using value_type = long long[];
+    const unsigned value_count = 6;
+    const particle_data *p;
+    int first;
+    KOKKOS_INLINE_FUNCTION void operator()(const int k, value_type n) const
+    {
+        const int type = p[first + k].Type;
+        if(type >= 0 && type < 6) {n[type] += 1;}
+    }
+    KOKKOS_INLINE_FUNCTION void join(value_type dst, const value_type src) const
+    {
+        for(int t = 0; t < 6; t++) {dst[t] += src[t];}
+    }
+    KOKKOS_INLINE_FUNCTION void init(value_type n) const {for(int t = 0; t < 6; t++) {n[t] = 0;}}
+};
+
 ColdResult cold_stream(Record record, int first, int count, const char *site, bool restore,
                        ColdConsume consume, ColdProduce produce, void *context)
 {
@@ -646,17 +726,8 @@ ColdResult cold_stream(Record record, int first, int count, const char *site, bo
     unsigned char *base = record_base(record);
     if(!base || (long long) first + count > record_capacity(record)) {return ColdResult::Rejected;}
     const Access access = restore ? Access::ReadWrite : Access::Read;
-    bool conflict = false;
-    for_groups(all_groups, [&](GroupState &state) {
-        conflict |= state.host_writer || state.device_writer ||
-                    (access == Access::ReadWrite && (state.host_readers || state.device_readers));
-    });
-    if(conflict) {return ColdResult::Rejected;}
-    wait_for_producers();
-    for_groups(all_groups, [&](GroupState &state) {
-        if(access == Access::Read) {++state.host_readers;}
-        else {state.host_writer = true;}
-    });
+    if(!cold_begin(access)) {return ColdResult::Rejected;}
+    const ColdLease lease(access);
     const size_t rec = record_bytes(record);
     const int rows_per_chunk = int(std::max<size_t>(1, std::min<size_t>(cold_chunk_bytes / rec, size_t(INT_MAX))));
     const bool device = !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent();
@@ -672,29 +743,8 @@ ColdResult cold_stream(Record record, int first, int count, const char *site, bo
         }
     }
     const bool ok = result == ColdResult::Streamed;
-    for_groups(all_groups, [&](GroupState &state) {
-        if(access == Access::Read) {--state.host_readers;}
-        else {state.host_writer = false;}
-    });
 #ifdef OTH_P0_SCOREBOARD
-    OTH_HOST_ACQ_IF(true);
-    --oth_host_acq_hot;
-    const int index = static_cast<int>(HostUse::Cold);
-    ++oth_host_lease[index][0];
-    oth_host_lease[index][1] += count;
-    oth_host_lease[index][2] += double(count) * rec;
-    if(LeaseSite *entry = lease_site(site, FG_COLD_ALL, HostUse::Cold, nullptr)) {
-        double *value = entry->value;
-        ++value[SITE_CALLS];
-        value[SITE_ROWS] += count;
-        value[SITE_BYTES] += double(count) * rec;
-        value[SITE_DMA_BYTES] += dma_bytes;
-        value[SITE_MAX_ROWS] = std::max(value[SITE_MAX_ROWS], double(count));
-        if(restore && ok) {
-            value[SITE_PUBLISHED_ROWS] += count;
-            value[SITE_PUBLISHED_BYTES] += double(count) * rec;
-        }
-    }
+    record_cold_site(site, count, double(count) * rec, dma_bytes, restore && ok);
 #else
     (void)site;
     (void)dma_bytes;
@@ -984,6 +1034,72 @@ ColdResult cold_read(Record record, int first, int count, const char *site, Cold
 ColdResult cold_restore(Record record, int first, int count, const char *site, ColdProduce produce, void *context)
 {
     return cold_stream(record, first, count, site, true, nullptr, produce, context);
+}
+
+/* cold_count_types' bounded-staging fallback: each streamed row's Type is copied out of its bytes. */
+static bool cold_count_streamed_types(void *context, const std::byte *rows, int first_row, int nrows)
+{
+    (void)first_row;
+    auto *counts = static_cast<long long *>(context);
+    for(int n = 0; n < nrows; n++) {
+        decltype(particle_data::Type) type;
+        memcpy(&type, rows + (size_t)n * sizeof(particle_data) + offsetof(particle_data, Type), sizeof(type));
+        if(type >= 0 && type < 6) {counts[type]++;}
+    }
+    return true;
+}
+
+ColdResult cold_count_types(int first, int count, const char *site, long long counts[6])
+{
+    for(int t = 0; t < 6; t++) {counts[t] = 0;}
+    if(first < 0 || count < 0) {return ColdResult::Rejected;}
+    if(count == 0) {return ColdResult::Streamed;}
+    if(!P || (long long) first + count > record_capacity(Record::Particle)) {return ColdResult::Rejected;}
+    if(!cold_begin(Access::Read)) {return ColdResult::Rejected;}
+    ColdResult result = ColdResult::Streamed;
+    bool stage = false;  // a recoverable device failure (an allocation) with the queue drained: stream instead
+    {
+        const ColdLease lease(Access::Read);
+        if(!gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent()) {
+            TypeCount f;
+            f.p = P;
+            f.first = first;
+            try {
+                Kokkos::View<long long *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rv(counts, 6);
+                Kokkos::parallel_reduce("particle_arena_count_types", Kokkos::RangePolicy<Exec>(0, count), f, rv);
+                Kokkos::fence("particle_arena_count_types");
+                if(gizmo_gpu_check_last_error("particle_arena_count_types", count)) {result = ColdResult::Rejected;}
+            } catch(const std::bad_alloc &) {
+                stage = true;
+            } catch(const std::exception &) {
+                result = ColdResult::Rejected;  // an undrained device error: the records cannot be read anywhere
+            }
+            if(result != ColdResult::Streamed || stage) {
+                try {Kokkos::fence("particle_arena_count_types_failed");}
+                catch(...) {stage = false; result = ColdResult::Rejected;}
+            }
+        } else {
+            for(int k = first; k < first + count; k++) {
+                const int type = P[k].Type;
+                if(type >= 0 && type < 6) {counts[type]++;}
+            }
+        }
+    }
+    if(stage) {
+        for(int t = 0; t < 6; t++) {counts[t] = 0;}
+        result = cold_read(Record::Particle, first, count, site, cold_count_streamed_types, counts) == ColdResult::Streamed
+               ? ColdResult::Streamed : ColdResult::Rejected;
+    }
+    long long counted = 0;
+    for(int t = 0; t < 6; t++) {counted += counts[t];}
+    if(result == ColdResult::Streamed && counted != count) {result = ColdResult::Rejected;}  // a Type outside 0..5
+    if(result != ColdResult::Streamed) {for(int t = 0; t < 6; t++) {counts[t] = 0;}}
+#ifdef OTH_P0_SCOREBOARD
+    if(!stage) {record_cold_site(site, count, double(count) * sizeof(particle_data::Type), 0., false);}
+#else
+    (void)site;
+#endif
+    return result;
 }
 
 void cold_staging_release()
