@@ -38,10 +38,11 @@ def run(name, periodic, comoving, ranks=4, shuffle=None, params=None):
     stars = write_ics(path.join(TEST_DIR, f"{TEST_NAME}_ics.hdf5"), A_BEGIN if comoving else None, periodic, shuffle)
     params = dict(params or {})
     if comoving:
+        # the largest step a hair above an eighth of the run: rounded, it would fall below 2^57 time ticks and be halved for every star
         om, dlna = omega_matter(A_BEGIN), hubble(A_BEGIN) * float(PARAMS["MaxSizeTimestep"])
         end = A_BEGIN * np.exp(dlna * float(PARAMS["TimeMax"]) / float(PARAMS["MaxSizeTimestep"]))
         params.update(ComovingIntegrationOn=1, TimeBegin=A_BEGIN, TimeMax=repr(float(end)), TimeOfFirstSnapshot=A_BEGIN, TimeBetSnapshot=1.5, TimeBetStatistics=1,
-                      MaxSizeTimestep=repr(float(dlna)), Omega0=repr(float(om)), OmegaLambda=repr(float(1 - om)), OmegaBaryon=0, BoxSize=repr(BOX / A_BEGIN))
+                      MaxSizeTimestep=repr(float(dlna * (1 + 1e-9))), Omega0=repr(float(om)), OmegaLambda=repr(float(1 - om)), OmegaBaryon=0, BoxSize=repr(BOX / A_BEGIN))
         params.update({k: repr(float(v) / A_BEGIN) for k, v in PARAMS.items() if re.fullmatch(r"Softening_Type\d", k)})
     build_and_run_test(TEST_NAME, ranks, 1, extra_config_flags=flags, param_overrides=params)
     kept = shutil.copy(path.join(TEST_DIR, f"test_{TEST_NAME}{variant_suffix(flags)}.out"), path.join(TEST_DIR, f"test_{TEST_NAME}_run_{name}.out"))
