@@ -41,6 +41,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "gpu_particles_arena.h"
 #include "../declarations/gpu_dispatch_templates.h"
+#include "../gravity/forcetree.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
 
@@ -1235,7 +1236,7 @@ void layout_changed(const char *site)
 
 /* Under UVM-canonical particles, P[] and CellP[] live in
  * Kokkos::SharedSpace and the arena is a pure pointer alias. Acquire copies
- * pointers; invalidate / mark_clean / refresh / set_site are pure no-ops kept
+ * pointers; invalidate / mark_clean / refresh are pure no-ops kept
  * as stable API for callers. The prior debug-guard infrastructure
  * (per-acquire serial counters, per-call-site tracking strings) was removed
  * since the byte-compare guard it served is unreachable under the alias
@@ -1245,7 +1246,40 @@ static struct gas_cell_data *arena_CellP = NULL;
 static int arena_capacity_ = 0;
 static int arena_valid_    = 0;
 
-extern "C" void gpu_particles_arena_set_site(const char *site) { (void)site; }
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+static long let_topology_generation = -1;
+static long let_moment_refresh_generation = -1;
+#endif
+
+extern "C" void gpu_particles_arena_set_site(const char *site)
+{
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+    if(!site || site[0] != 'g') {return;}
+    /* The topology pass starts a fresh attempt, including when a retry
+     * shares the published generation. A refresh of the standing tree cannot
+     * authorize a future build that skips its own refresh. */
+    if(strcmp(site, "gpu_topology_emit_bfs") == 0) {
+        let_topology_generation = force_treebuild_generation();
+        let_moment_refresh_generation = -1;
+    } else if(strcmp(site, "gpu_moment_refresh(pre-precompute)") == 0) {
+        const long generation = force_treebuild_generation();
+        if(let_topology_generation == generation) {let_moment_refresh_generation = generation;}
+    }
+#else
+    (void) site;
+#endif
+}
+
+extern "C" int gpu_particles_arena_take_let_moment_refresh(void)
+{
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+    const bool current = let_moment_refresh_generation == force_treebuild_generation();
+    let_topology_generation = let_moment_refresh_generation = -1;
+    return current;
+#else
+    return 0;
+#endif
+}
 
 extern "C" void gpu_particles_arena_acquire(int min_capacity,
                                             struct particle_data *P_host,
@@ -2695,6 +2729,40 @@ extern "C" void gizmo_gpu_free_device_unfenced(void *ptr) {gizmo_gpu_free_device
 
 static std::mutex g_mpi_direct_mutex;
 static std::vector<void *> g_mpi_direct_retired;
+static GizmoLetMpiWindows g_let_mpi_windows = {};
+
+extern "C" int gizmo_gpu_let_hbm_fits(size_t bytes)
+{
+    constexpr size_t budget = 45ULL << 30;
+    size_t free_bytes = 0, total_bytes = 0;
+    if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 0;}
+    const size_t used = total_bytes - std::min(total_bytes, free_bytes);
+    /* Charge simultaneous LET allocations from ranks sharing this GCD. */
+    const size_t ranks = size_t(std::max(1, GizmoRanksPerGpu));
+    return used <= budget && bytes <= (budget - used) / ranks && bytes <= free_bytes / ranks;
+}
+
+extern "C" int gizmo_gpu_let_mpi_windows(GizmoLetMpiWindows *windows)
+{
+    *windows = {};
+    if(!gizmo_mpi_gpu_direct_enabled() || gizmo_gpu_default_space_is_host()) {return 0;}
+    if(!g_let_mpi_windows.recv[1]) {
+        if(!gizmo_gpu_let_hbm_fits(4ULL * GIZMO_LET_WINDOW_BYTES)) {return 0;}
+        GizmoLetMpiWindows fresh = {};
+        for(int i = 0; i < 2; ++i) {
+            fresh.send[i] = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(GIZMO_LET_WINDOW_BYTES, "let_mpi_send"));
+            fresh.recv[i] = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(GIZMO_LET_WINDOW_BYTES, "let_mpi_recv"));
+            if(!fresh.send[i] || !fresh.recv[i]) {
+                for(auto *p : fresh.send) {gizmo_gpu_free_mpi_direct(p);}
+                for(auto *p : fresh.recv) {gizmo_gpu_free_mpi_direct(p);}
+                return 0;
+            }
+        }
+        g_let_mpi_windows = fresh;
+    }
+    *windows = g_let_mpi_windows;
+    return 1;
+}
 #ifdef KOKKOS_ENABLE_HIP
 struct MpiDirectAllocation {
     size_t bytes;
@@ -2822,6 +2890,9 @@ static int mpi_direct_retired_trim(void)
 
 void gizmo_gpu_mpi_direct_release(void)
 {
+    for(auto *p : g_let_mpi_windows.send) {gizmo_gpu_free_mpi_direct(p);}
+    for(auto *p : g_let_mpi_windows.recv) {gizmo_gpu_free_mpi_direct(p);}
+    g_let_mpi_windows = {};
     (void)mpi_direct_retired_trim();
 }
 

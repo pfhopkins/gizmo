@@ -49,7 +49,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     if(NTopleaves <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->bitflags || !soa->father || !Nodes_base) {
+    if(!soa || !soa->bitflags || !soa->father) {
         printf("gpu_force_flag_localnodes: SoA not ready\n");
         return 1;
     }
@@ -155,7 +155,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     /* AoS writeback on host OpenMP: keep Nodes_base host-resident under XNACK
      * (GPU writes to unplaced Nodes_base migrate top-tree pages into HBM and
      * force host LET/treebuild consumers to page-fault them back). */
-    if(NTopnodes > 0) {
+    if(nodes && NTopnodes > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
 #endif
@@ -1547,70 +1547,274 @@ static KOKKOS_INLINE_FUNCTION void mirror_get_imported_parts(const struct gpu_gr
     zeta = m->foreign_leaf_zeta[fs]; soft = m->foreign_leaf_soft[fs];
 }
 
-/* In-place view of one record being installed: the same member names let_wire_fields() / let_leaf_*_fields() address on
- * struct LETNodeWire, but node/extnode alias the destination AoS slot (Nodes[abs]/Extnodes[abs]) and the leaf-identity
- * sidecar stays in registers.  Decoding through it writes every field straight from the wire bytes into the installed
- * slot, so no full LETNodeWire temporary (~376 B/lane private scratch on gfx90a) is ever materialized. */
-struct let_install_rec_view {
-    int             remote_id;
-    int             leaf_tag;
-    struct NODE    &node;
-    struct extNODE &extnode;
-    MyFloat         leaf_ags_zeta;
-    MyFloat         leaf_force_softening;
-    int             leaf_type;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    MyIDType        leaf_id;
+/* Adapt the shared wire codec to per-field destinations. Keep the inputs
+ * used by compact-leaf reconstruction in wire precision until reconstruction
+ * finishes, including when the mirror stores reduced-precision moments. */
+template<class T, class U>
+static KOKKOS_INLINE_FUNCTION void let_install_store(U &out, const T &value)
+{
+    out = static_cast<U>(value);
+}
+template<class T, class U>
+static KOKKOS_INLINE_FUNCTION void let_install_store(Vec3<U> &out, const Vec3<T> &value)
+{
+    for(int d = 0; d < 3; ++d) {out[d] = static_cast<U>(value[d]);}
+}
+template<class T, class U>
+struct LetInstallField {
+    T *aos;
+    U *soa;
+    KOKKOS_INLINE_FUNCTION void set(const T &value) const
+    {
+        if(aos) {*aos = value;}
+        if(soa) {let_install_store(*soa, value);}
+    }
+};
+
+template<class T, class U, int N>
+struct LetInstallArray {
+    T *aos;
+    U *soa;
+    KOKKOS_INLINE_FUNCTION LetInstallField<T, U> operator[](int i) const
+    {
+        return {aos ? aos + i : nullptr, soa + i};
+    }
+};
+
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+struct LetInstallTidal {
+    SymmetricTensor2<MyFloat> *aos;
+    MyGravFloat *soa;
+    KOKKOS_INLINE_FUNCTION void set(const SymmetricTensor2<MyFloat> &value) const
+    {
+        if(aos) {*aos = value;}
+        for(int i = 0; i < 6; ++i) {soa[i] = static_cast<MyGravFloat>(value.data[i]);}
+    }
+};
+#endif
+
+struct LetInstallAssign : let_leaf_assign {
+    using let_leaf_assign::apply;
+    template<class T, class U>
+    KOKKOS_INLINE_FUNCTION void apply(const LetInstallField<T, U> &field, const T &value) {field.set(value);}
+};
+
+struct LetInstallReader : let_wire_reader {
+    using let_wire_reader::field;
+    template<class T, class U>
+    KOKKOS_INLINE_FUNCTION void field(LetInstallField<T, U> out)
+    {
+        T value;
+        let_wire_reader::field(value);
+        if(!bad) {out.set(value);}
+    }
+    template<class T, class U, int N>
+    KOKKOS_INLINE_FUNCTION void field(LetInstallArray<T, U, N> &out)
+    {
+        for(int i = 0; i < N; ++i) {field(out[i]);}
+    }
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    KOKKOS_INLINE_FUNCTION void field(LetInstallTidal &out)
+    {
+        SymmetricTensor2<MyFloat> value;
+        let_wire_reader::field(value);
+        if(!bad) {out.set(value);}
+    }
 #endif
 };
 
-/* let_wire_decode() into an in-place view: byte-identical install image (the slot is zeroed, padding included, then the sent
- * fields read, then the unsent ones restored by the same shared field lists).  Returns 0 on an unknown kind or overrun. */
-static KOKKOS_INLINE_FUNCTION int let_wire_decode_in_place(int kind, let_wire_reader &rd, let_install_rec_view &w,
-                                                           integertime ti_build)
-{
-    if(kind != LET_WIRE_KIND_FULL && kind != LET_WIRE_KIND_LEAF &&
-       kind != LET_WIRE_KIND_LEAF_PLAIN && kind != LET_WIRE_KIND_LEAF_RT) {return 0;}
-    memset(&w.node,    0, sizeof(struct NODE));
-    memset(&w.extnode, 0, sizeof(struct extNODE));
-    w.remote_id            = 0;
-    w.leaf_tag             = 0;
-    w.leaf_ags_zeta        = (MyFloat) 0;
-    w.leaf_force_softening = (MyFloat) 0;
-    w.leaf_type            = 0;
+struct LetInstallIdentity {
+    int remote_id, leaf_tag, leaf_type;
+    MyFloat leaf_ags_zeta, leaf_force_softening;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    w.leaf_id              = (MyIDType) 0;
+    MyIDType leaf_id;
 #endif
+};
+
+struct LetInstallRecord : LetInstallIdentity {
+    struct {
+        Vec3<MyFloat> center;
+        LetInstallField<MyFloat, MyFloat> len;
+        struct {
+            struct {
+                Vec3<MyFloat> s;
+                MyFloat mass;
+                LetInstallField<unsigned int, unsigned int> bitflags;
+                int sibling, nextnode;
+            } d;
+        } u;
+        LetInstallField<integertime, integertime> Ti_current;
+        LetInstallField<long, long> N_part;
+        LetInstallField<MyFloat, MyGravFloat> maxsoft;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+        LetInstallField<MyFloat, MyGravFloat> gasmass;
+#endif
+#ifdef RT_USE_GRAVTREE
+        MyFloat stellar_lum[N_RT_FREQ_BINS];
+#ifdef CHIMES_STELLAR_FLUXES
+        LetInstallArray<double, double, CHIMES_LOCAL_UV_NBINS> chimes_stellar_lum_G0, chimes_stellar_lum_ion;
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> rt_source_lum_s;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+        LetInstallField<MyFloat, MyGravFloat> sink_lum;
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> sink_lum_grad;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        LetInstallField<MyFloat, MyGravFloat> cr_injection;
+#endif
+#ifdef SINK_CALC_DISTANCES
+        LetInstallField<MyFloat, MyGravFloat> sink_mass;
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> sink_pos;
+#ifdef SINK_NODE_MOTION_TRACKED
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> sink_vel;
+#endif
+#ifdef SPECIAL_POINT_MOTION
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> sink_acc;
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        LetInstallField<int, int> N_SINK;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        LetInstallField<MyFloat, MyGravFloat> MaxFeedbackVel;
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        LetInstallTidal tidal_tensorps_prevstep;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> s_dm;
+        LetInstallField<MyFloat, MyGravFloat> mass_dm;
+#endif
+    } node;
+    struct {
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> rt_source_lum_vs;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        LetInstallField<Vec3<MyFloat>, Vec3<MyGravFloat>> vs_dm;
+#endif
+        Vec3<MyFloat> vs;
+        LetInstallField<MyFloat, MyGravFloat> vmax;
+    } extnode;
+};
+
+/* Decode through the shared wire field order and compact-leaf rules. Failed
+ * records are fatal to the exchange and their slots are never published. */
+static KOKKOS_INLINE_FUNCTION bool let_install_decode(int kind, LetInstallReader &rd, integertime ti,
+    const gpu_gravity_tree_soa_t &m, int k, int fs, NODE *n, extNODE *e,
+    int lo, int hi, int exit_to, int slot_base, LetInstallIdentity &identity)
+{
+    if(n) {memset(n, 0, sizeof(*n));}
+    if(e) {memset(e, 0, sizeof(*e));}
+#define LET_INSTALL_FIELD(a, field, mirror) {a ? &a->field : nullptr, m.mirror ? m.mirror + k : nullptr}
+#define LET_INSTALL_ARRAY(field, width) {n ? n->field : nullptr, m.field + size_t(k) * (width)}
+    LetInstallRecord w = {{}, {
+        {}, LET_INSTALL_FIELD(n, len, len), {{ {}, 0, LET_INSTALL_FIELD(n, u.d.bitflags, bitflags), 0, 0 }},
+        LET_INSTALL_FIELD(n, Ti_current, node_ti), LET_INSTALL_FIELD(n, N_part, N_part), LET_INSTALL_FIELD(n, maxsoft, maxsoft),
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+        LET_INSTALL_FIELD(n, gasmass, gasmass),
+#endif
+#ifdef RT_USE_GRAVTREE
+        {},
+#ifdef CHIMES_STELLAR_FLUXES
+        LET_INSTALL_ARRAY(chimes_stellar_lum_G0, CHIMES_LOCAL_UV_NBINS),
+        LET_INSTALL_ARRAY(chimes_stellar_lum_ion, CHIMES_LOCAL_UV_NBINS),
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        LET_INSTALL_FIELD(n, rt_source_lum_s, rt_source_lum_s),
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+        LET_INSTALL_FIELD(n, sink_lum, sink_lum), LET_INSTALL_FIELD(n, sink_lum_grad, sink_lum_grad),
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        LET_INSTALL_FIELD(n, cr_injection, cr_injection),
+#endif
+#ifdef SINK_CALC_DISTANCES
+        LET_INSTALL_FIELD(n, sink_mass, sink_mass), LET_INSTALL_FIELD(n, sink_pos, sink_pos),
+#ifdef SINK_NODE_MOTION_TRACKED
+        LET_INSTALL_FIELD(n, sink_vel, sink_vel),
+#endif
+#ifdef SPECIAL_POINT_MOTION
+        LET_INSTALL_FIELD(n, sink_acc, sink_acc),
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        LET_INSTALL_FIELD(n, N_SINK, N_SINK),
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        LET_INSTALL_FIELD(n, MaxFeedbackVel, MaxFeedbackVel),
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        {n ? &n->tidal_tensorps_prevstep : nullptr, m.tidal_tensorps + size_t(k) * 6},
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        LET_INSTALL_FIELD(n, s_dm, s_dm), LET_INSTALL_FIELD(n, mass_dm, mass_dm),
+#endif
+    }, {
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        LET_INSTALL_FIELD(e, rt_source_lum_vs, rt_source_lum_vs),
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        LET_INSTALL_FIELD(e, vs_dm, vs_dm),
+#endif
+        {}, LET_INSTALL_FIELD(e, vmax, vmax),
+    }};
+#undef LET_INSTALL_ARRAY
+#undef LET_INSTALL_FIELD
+
     let_wire_fields(rd, w, kind);
-    if(rd.bad) {return 0;}
-    w.node.u.d.father = -1;
-    if(kind != LET_WIRE_KIND_FULL)
-    {
+    if(rd.bad) {return false;}
+    if(kind != LET_WIRE_KIND_FULL) {
         w.remote_id = -1;
-        let_leaf_assign set;
-        let_leaf_derived_fields(set, w, ti_build);
+        LetInstallAssign set;
+        let_leaf_derived_fields(set, w, ti);
         if(kind == LET_WIRE_KIND_LEAF_PLAIN) {let_leaf_plain_extra_fields(set, w);}
-        else if(kind == LET_WIRE_KIND_LEAF_RT)
-        {
+        else if(kind == LET_WIRE_KIND_LEAF_RT) {
             const Vec3<MyFloat> raw_v = w.extnode.vs;
             let_leaf_rt_derived_fields(set, w, raw_v);
         }
     }
-    return 1;
-}
 
-/* let_wire_link_record() applied to an installed slot's links (same rule: in-subtree wire index -> slot_base + index,
- * LET_WIRE_EXIT -> exit_to; anything else rejects the record). */
-static KOKKOS_INLINE_FUNCTION int let_wire_link_in_place(struct NODE &n, int lo, int hi, int exit_to, int slot_base)
-{
-    const int sib  = n.u.d.sibling;
-    const int next = n.u.d.nextnode;
-    const int sib_ok  = (sib == LET_WIRE_EXIT)  || (sib >= lo && sib < hi);
-    const int next_ok = (next == LET_WIRE_EXIT) || (next >= lo && next < hi);
-    if(!sib_ok || !next_ok) {return 0;}
-    n.u.d.sibling  = (sib == LET_WIRE_EXIT)  ? exit_to : slot_base + sib;
-    n.u.d.nextnode = (next == LET_WIRE_EXIT) ? exit_to : slot_base + next;
-    return 1;
+    auto &links = w.node.u.d;
+    const int sib = links.sibling, next = links.nextnode;
+    if((sib != LET_WIRE_EXIT && (sib < lo || sib >= hi)) ||
+       (next != LET_WIRE_EXIT && (next < lo || next >= hi))) {return false;}
+    links.sibling = sib == LET_WIRE_EXIT ? exit_to : slot_base + sib;
+    links.nextnode = next == LET_WIRE_EXIT ? exit_to : slot_base + next;
+    m.center[k] = w.node.center;
+    m.sibling[k] = links.sibling;
+    m.nextnode[k] = links.nextnode;
+    m.father[k] = -1;
+    let_install_store(m.s[k], links.s);
+    let_install_store(m.mass[k], links.mass);
+    let_install_store(m.node_vs[k], w.extnode.vs);
+    m.hmax[k] = 0;
+    m.divVmax[k] = 0;
+#ifdef RT_USE_GRAVTREE
+    for(int b = 0; b < N_RT_FREQ_BINS; ++b) {
+        let_install_store(m.stellar_lum[size_t(k) * N_RT_FREQ_BINS + b], w.node.stellar_lum[b]);
+        if(n) {n->stellar_lum[b] = w.node.stellar_lum[b];}
+    }
+#endif
+    if(n) {
+        n->center = w.node.center;
+        n->u.d.s = links.s;
+        n->u.d.mass = links.mass;
+        n->u.d.sibling = links.sibling;
+        n->u.d.nextnode = links.nextnode;
+        n->u.d.father = -1;
+    }
+    if(e) {e->vs = w.extnode.vs;}
+    m.foreign_leaf_tag[fs] = w.leaf_tag;
+    m.foreign_leaf_type[fs] = w.leaf_type;
+    m.foreign_leaf_zeta[fs] = w.leaf_ags_zeta;
+    m.foreign_leaf_soft[fs] = w.leaf_force_softening;
+    identity = w;
+    return true;
 }
 
 extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec)
@@ -2645,10 +2849,10 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                             f_type[foreign_slot] = rec.leaf_type;
                             f_zeta[foreign_slot] = rec.leaf_ags_zeta;
                             f_soft[foreign_slot] = rec.leaf_force_softening;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
-                            if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
-#endif
                         }
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                        if(f_id && foreign_slot >= 0 && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
+#endif
                         if(f_rid) {f_rid[r_base + (size_t) q] = rec.remote_id;}
                         struct gpu_gravity_tree_soa_t m = mirror;
                         mirror_put_imported_node(&m, abs_idx, &rec, tree_base, max_nodes);
@@ -2681,7 +2885,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                     for(int q = 0; q < cnt; q++)
                     {
                         const int foreign_slot = slot_start + q;
-                        if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap)
+                        if(foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap)
                         {
                             foreign_remote_id_host[foreign_slot] = rid_stage_host[r_base + (size_t) q];
                         }
@@ -2710,12 +2914,12 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     return (bad_host < (long long) nblocks) ? bad_host : -1;
 }
 
-extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_buf, size_t recv_bytes,
+static long long let_install_device_window(const unsigned char *d_recv_buf, size_t recv_bytes,
                                                    const struct let_install_dev_peer *peers_host, int n_peers,
                                                    const struct let_install_dev_block *blocks_host, int n_blocks,
                                                    integertime ti_build, struct let_wire_kind_sizes kind_sizes,
                                                    int foreign_id_cap, int *foreign_remote_id_host,
-                                                   int foreign_remote_id_cap, int *bad_peer_out)
+                                                   int foreign_remote_id_cap, int *bad_peer_out, bool chunked)
 {
     if(bad_peer_out) {*bad_peer_out = -1;}
     if(n_peers <= 0 || n_blocks <= 0) {return -1;}
@@ -2757,8 +2961,9 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
             return -4;
         }
         const struct let_install_dev_peer &p = peers_host[blk.peer_idx];
+        const int origin = chunked && p.blk_begin < p.blk_end ? blocks_host[p.blk_begin].j0 : 0;
         if(b < p.blk_begin || b >= p.blk_end ||
-           blk.j0 < 0 || blk.j0 > blk.j1 || blk.j1 > p.rcount) {
+           origin < 0 || blk.j0 < origin || blk.j0 > blk.j1 || blk.j1 - origin > p.rcount) {
             if(bad_peer_out) {*bad_peer_out = blk.peer_idx;}
             return -4;
         }
@@ -2799,7 +3004,7 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
         + (size_t) n_blocks * (sizeof(struct let_install_dev_block) + 3ULL * sizeof(long long))
         + 2ULL * sizeof(long long)
         + (stage_rid ? (rid_total_nodes * sizeof(int)) : 0ULL);
-    if(!gizmo_device_has_room(need_dev, 0.5)) {return -2;}
+    if((chunked && !gizmo_gpu_let_hbm_fits(need_dev)) || !gizmo_device_has_room(need_dev, 0.5)) {return -2;}
 
     struct let_install_dev_peer  *d_peers    = NULL;
     struct let_install_dev_block *d_blocks   = NULL;
@@ -2879,7 +3084,8 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
             const int cnt = blk.j1 - blk.j0;
             long long blk_bytes = 0;
             Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, cnt), [&](const int q, long long &acc) {
-                const int k = (int) kinds[blk.j0 + q];
+                const int origin = chunked ? d_blocks[pr.blk_begin].j0 : 0;
+                const int k = (int) kinds[blk.j0 - origin + q];
                 const int sz = (k >= LET_WIRE_KIND_FULL && k < LET_WIRE_KIND_COUNT) ? kind_sizes.bytes[k] : 0;
                 if(sz <= 0) {
                     Kokkos::atomic_max(&d_bad_peer[blk.peer_idx], 1);
@@ -2934,10 +3140,10 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
             });
         });
 
-        /* Kernel 2: decode, relink, and install directly from d_recv_buf into AoS + sidecars + SoA mirror.
-         * Skips completely if any peer stream failed planning in Kernel 1a/1b (zero partial writes). */
-        struct NODE    *No = Nodes;
-        struct extNODE *Ex = Extnodes;
+        /* Decode directly from the receive window. Planning has validated all
+         * kind and span bounds before any node or identity write. */
+        struct NODE    *No = Nodes_base ? Nodes : nullptr;
+        struct extNODE *Ex = Nodes_base && Extnodes_base ? Extnodes : nullptr;
         int     *f_tag  = ForeignLeafTag;
         int     *f_type = ForeignLeafType;
         MyFloat *f_zeta = ForeignLeafZeta;
@@ -2960,24 +3166,24 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
             const struct let_install_dev_block b = d_blocks[b_idx];
             const struct let_install_dev_peer pr = d_peers[b.peer_idx];
             const unsigned char *kinds   = buf + pr.stream_off;
+            const int origin = chunked ? d_blocks[pr.blk_begin].j0 : 0;
             const unsigned char *payload = buf + d_pay_off[b_idx];
             const unsigned char *end     = buf + d_pay_end[b_idx];
             int failed = 0;
             Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, b.j1 - b.j0), [&](const int q, long long &off, const bool is_final) {
                 const int j = b.j0 + q;
-                const int kind = (int) kinds[j];
+                const int kind = (int) kinds[j - origin];
                 if(is_final) {
-                    /* Decode straight from the wire bytes into the installed slot (host-validated in-bounds above);
-                     * a failed record stops the run (caller treats any bad block as fatal), so no staging copy. */
-                    const int abs_idx = b.slot_base + j;
-                    let_install_rec_view rec = {0, 0, No[abs_idx], Ex[abs_idx]};
-                    let_wire_reader rd = {payload + off, end, 0};
-                    if(!let_wire_decode_in_place(kind, rd, rec, ti_build) ||
-                       !let_wire_link_in_place(rec.node, b.lo, b.hi, b.exit_to, b.slot_base)) {
+                    const int abs_idx = b.slot_base + j, k = abs_idx - tree_base;
+                    const int foreign_slot = k - max_nodes;
+                    LetInstallIdentity rec;
+                    LetInstallReader rd = {{payload + off, end, 0}};
+                    if(!let_install_decode(kind, rd, ti_build, mirror, k, foreign_slot,
+                                           No ? No + abs_idx : nullptr, Ex ? Ex + abs_idx : nullptr,
+                                           b.lo, b.hi, b.exit_to, b.slot_base, rec)) {
                         failed = 1;
                     } else {
-                        const int foreign_slot = abs_idx - (tree_base + max_nodes);
-                        if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign) {
+                        if(f_tag && f_type && f_zeta && f_soft && foreign_slot >= 0 && foreign_slot < n_foreign) {
                             f_tag[foreign_slot]  = rec.leaf_tag;
                             f_type[foreign_slot] = rec.leaf_type;
                             f_zeta[foreign_slot] = rec.leaf_ags_zeta;
@@ -2987,8 +3193,6 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
 #endif
                         }
                         if(f_rid) {f_rid[b.rid_off + (size_t) q] = rec.remote_id;}
-                        mirror_put_imported_parts(&mirror, abs_idx, rec.node, rec.extnode, rec.leaf_tag, rec.leaf_type,
-                                                  rec.leaf_ags_zeta, rec.leaf_force_softening, tree_base, max_nodes);
                     }
                 }
                 off += (kind >= 0 && kind < LET_WIRE_KIND_COUNT) ? (long long) kind_sizes.bytes[kind] : 0LL;
@@ -3026,7 +3230,7 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
                 const int slot_start = blocks_host[b].slot_base + blocks_host[b].j0 - (tree_base + max_nodes);
                 for(int q = 0; q < cnt; q++) {
                     const int foreign_slot = slot_start + q;
-                    if(f_tag && foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap) {
+                    if(foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap) {
                         foreign_remote_id_host[foreign_slot] = rid_stage_host[r_base + (size_t) q];
                     }
                 }
@@ -3051,4 +3255,108 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
     }
     free_dev_unfenced();
     return -1;
+}
+
+extern "C" long long gpu_let_install_device_window(const unsigned char *buf, size_t bytes,
+    const let_install_dev_peer *peers, int np, const let_install_dev_block *blocks, int nb,
+    integertime ti, let_wire_kind_sizes sizes, int id_cap, int *remote_ids, int remote_cap, int *bad_peer)
+{
+    return let_install_device_window(buf, bytes, peers, np, blocks, nb, ti, sizes,
+                                     id_cap, remote_ids, remote_cap, bad_peer, false);
+}
+
+long long gpu_let_install_direct_chunks(const unsigned char *buf, size_t bytes,
+    const let_install_dev_peer *peers, int np, const let_install_dev_block *blocks, int nb,
+    integertime ti, let_wire_kind_sizes sizes, int id_cap, int *remote_ids, int remote_cap)
+{
+    return let_install_device_window(buf, bytes, peers, np, blocks, nb, ti, sizes,
+                                     id_cap, remote_ids, remote_cap, nullptr, true);
+}
+
+/* Each pair carries the local node index and a link or a subtree
+ * weight (zero for an empty subtree). Only compact top-leaf metadata crosses the host boundary. */
+int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, bool has_subtree)
+{
+    if(!count) {return 1;}
+    const auto *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->sibling || !soa->nextnode || (has_subtree && !soa->N_part)) {return 0;}
+    using DevSpace = GIZMO_KOKKOS_DEVICE_SPACE;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    Kokkos::DefaultExecutionSpace ex;
+    Kokkos::View<int *, DevSpace> device;
+    try {
+        device = Kokkos::View<int *, DevSpace>(Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_direct_topleaves"), 2ULL * count);
+        const auto host = Kokkos::View<int *, Kokkos::HostSpace, Unm>(pairs, 2ULL * count);
+        Kokkos::deep_copy(ex, device, host);
+        const int *sibling = soa->sibling;
+        const long *npart = soa->N_part;
+        int *next = soa->nextnode;
+        Kokkos::parallel_for("let_direct_topleaves", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int i) {
+            const int k = device(2 * i) - base;
+            if(redirect) {next[k] = device(2 * i + 1);}
+            else if(has_subtree) {
+                const long n = npart[k];
+                device(2 * i + 1) = (next[k] >= 0 && next[k] != sibling[k]) ? (n > 0 ? int(n) : 1) : 0;
+            }
+            else {device(2 * i + 1) = sibling[k];}
+        });
+        if(!redirect) {Kokkos::deep_copy(ex, host, device);}
+        ex.fence();
+        return gizmo_gpu_check_last_error("let_direct_topleaves", count) == 0;
+    } catch(...) {
+        try {ex.fence(g_let_install_recover_lbl);}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7713, "LET topleaf recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
+}
+
+/* Run after the foreign pseudo moments are installed. A top leaf that still
+ * threads to a pseudo may be bypassed only with both emptiness proofs. */
+int gpu_let_finalize_device_topleaves()
+{
+    const auto *soa = gpu_gravity_tree_soa();
+    const int *nodes = gpu_peano_walk_domain_node_index(), *owners = gpu_peano_walk_domain_task();
+    if(!soa || !nodes || !owners) {return 1;}
+    const auto tree = *soa;
+    const int base = gizmo_host_all_ptr()->TreeNodeIndexBase, max_nodes = MaxNodes;
+    const int rank = ThisTask, count = NTopleaves;
+    const long long pseudo = (long long) base + max_nodes + MaxForeignNodes;
+    Kokkos::DefaultExecutionSpace ex;
+    int invalid = INT_MAX;
+    try {
+        Kokkos::parallel_reduce("let_finalize_device_topleaves", Kokkos::RangePolicy<>(ex, 0, count),
+            KOKKOS_LAMBDA(int t, int &bad) {
+                if(owners[t] == rank) {return;}
+                const int k = nodes[t] - base;
+                if(k < 0 || k >= max_nodes) {if(t < bad) {bad = t;} return;}
+                auto flags = tree.bitflags[k] & ~(1u << BITFLAG_SUBTREE_NOT_IMPORTED);
+                const long long next = tree.nextnode[k];
+                if(next >= pseudo && next < pseudo + count) {
+                    if(tree.mass[k] <= 0 && tree.N_part[k] == 0) {tree.nextnode[k] = tree.sibling[k];}
+#ifndef SUBFIND
+                    else if(tree.mass[k] > 0 && tree.N_part[k] > 0 && (flags & (1u << BITFLAG_MULTIPLEPARTICLES))) {
+                        flags |= 1u << BITFLAG_SUBTREE_NOT_IMPORTED;
+                    }
+#endif
+                    else if(t < bad) {bad = t;}
+                }
+                tree.bitflags[k] = flags;
+            }, Kokkos::Min<int>(invalid));
+        ex.fence();
+        if(gizmo_gpu_check_last_error("let_finalize_device_topleaves", count)) {return 1;}
+    } catch(...) {
+        try {ex.fence(g_let_install_recover_lbl);}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7713, "LET finalize recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 1;
+    }
+    if(invalid < INT_MAX) {
+        printf("LET finalize: rank %d could not validate foreign topleaf %d (owner %d, node %d)\n",
+               rank, invalid, DomainTask[invalid], DomainNodeIndex[invalid]);
+        return 1;
+    }
+    return 0;
 }
