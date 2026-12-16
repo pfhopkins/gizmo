@@ -6,15 +6,17 @@ or younger than 35 Myr, so an older source without winds kept the radius of its 
 
 Config of radp_starside plus INPUT_READ_STELLA_STARS and the receiver printout of TEST_KICK_FLOOR_DUMP. Periodic 16 pc box of
 0.8 Msun cells: thin gas (lattice 1.6 pc, n_H about 5.6) for x < 9.6 pc, dense gas (lattice 0.4 pc, n_H about 360) beyond, at equal
-pressure, no gravity. One 3 Msun star, 40 Myr old, read from the IC, flies at 100 km/s from x = 4.8 pc to 12.8 pc. Its kernel is
-set in the thin gas at start-up; with a stale kernel it carries that radius (about 4 pc) into the dense gas.
+pressure, no gravity. One 3 Msun star, read from the IC, flies at 100 km/s from x = 4.8 pc to 12.8 pc. It turns 35 Myr old 4 kyr
+into the run, still in the thin gas: until then its kernel is refreshed every step in either code; with a stale kernel it carries
+that radius (about 4 pc) into the dense gas. (A star older than 35 Myr from the start is never iterated at all without the fix:
+the start-up pass gives it a density, which ends its own refresh condition; first job, STL-689a.)
 
 Bars, set before the first run (2026-12-16). Deep steps: deposits with the star at least 2 pc inside the dense slab.
   T1 the run ends at TimeMax, the star is where x0 + v t puts it (0.05 pc), at least 3 deep steps deposited;
   T2 every RADPLEDGER row: booked > 0, delivered and star-side budget equal the booked momentum to 1e-12 (as radp_starside_aniso);
   T3 every deep step has 21 to 192 receivers (factor 3 around the star target 64; the density loop accepts 32 to 96);
   T4 every receiver of a deep step lies within 1.3 pc of the star (96 dense cells fill a sphere of 1.14 pc);
-  T5 the first deposit, in the thin gas, has 21 to 192 receivers (kernel fresh from start-up with or without the fix);
+  T5 the first deposit, in the thin gas, has 21 to 192 receivers (the star is younger than 35 Myr: fresh with or without the fix);
   T6 the mass, element and energy step traces close.
 Without the fix T3 and T4 fail (job record in README.md)."""
 
@@ -36,9 +38,9 @@ TEST_DIR = dirname(abspath(__file__))
 REPO = abspath(join(TEST_DIR, "..", ".."))
 RUN = join(TEST_DIR, "run")
 PC, MP, MSUN = 3.085678e18, 1.6726e-24, 1.989e33
-CODE_TIME_YR = 1e3 * PC / 1e5 / (365.25 * 86400)
+CODE_TIME_YR = 1e3 * PC / 1e5 / 3.155e7  # SECONDS_PER_YEAR of declarations/constants.h: the 35 Myr rule is met to the step
 BOX_PC, FACE_PC, A_THIN, A_DENSE, M_CELL = 16.0, 9.6, 1.6, 0.4, 0.8  # pc, pc, pc, pc, Msun
-STAR_MASS, STAR_AGE_YR, STAR_X0_PC, STAR_V = 3.0, 4.0e7, 4.8, 100.0  # Msun, yr, pc, km/s
+STAR_MASS, STAR_AGE_YR, STAR_X0_PC, STAR_V = 3.0, 3.5e7 - 4.0e3, 4.8, 100.0  # Msun, yr, pc, km/s; 35 Myr old 4 kyr into the run, at x = 5.2 pc
 TIME_MAX = 8.0e-5
 DEEP_PC = 2.0
 N_TARGET, N_FACTOR, R_MAX_PC, LEDGER_BAR = 64, 3.0, 1.3, 1e-12

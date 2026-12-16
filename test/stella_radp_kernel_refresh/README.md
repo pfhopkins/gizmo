@@ -5,8 +5,8 @@ and more. This test checks that the kernel it uses is the one of the step (STL-6
 
 Setup: the configuration of `radp_starside` (production cooling and chemistry, no winds, no gravity) plus `INPUT_READ_STELLA_STARS`
 and the receiver printout of `TEST_KICK_FLOOR_DUMP`. Periodic 16 pc box of 0.8 Msun cells, thin gas (n_H about 5.6) for x < 9.6 pc
-and dense gas (n_H about 360) beyond, at equal pressure. A 3 Msun star, 40 Myr old, read from the IC, flies at 100 km/s from the
-thin gas (x = 4.8 pc) into the dense gas (x = 12.8 pc) in 78 kyr. 2 ranks.
+and dense gas (n_H about 360) beyond, at equal pressure. A 3 Msun star read from the IC flies at 100 km/s from the
+thin gas (x = 4.8 pc) into the dense gas (x = 12.8 pc) in 78 kyr; it turns 35 Myr old 4 kyr into the run, in the thin gas. 2 ranks.
 
 What is tested (bars in `test_stella_radp_kernel_refresh.py`, set before the first run): with the star at least 2 pc inside the
 dense gas every deposit has 21 to 192 receivers, all within 1.3 pc of the star; the delivered momentum equals the booked momentum
