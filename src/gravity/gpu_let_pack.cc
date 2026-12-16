@@ -1595,11 +1595,16 @@ extern "C" int gpu_let_pack_native_trim_device_if_idle(void)
     return 0;
 }
 
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+static int let_trim_encode_pipeline();
+#endif
+
 extern "C" int gpu_let_pack_native_trim_if_idle(void)
 {
     int trimmed = gpu_let_pack_native_trim_device_if_idle();
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     trimmed |= let_trim_compact_host();
+    trimmed |= let_trim_encode_pipeline();
     if(!let_native_host_cover.borrowed && let_native_host_cover.capacity) {
         let_native_host_cover.clear();
         trimmed = 1;
@@ -2261,7 +2266,32 @@ struct GpuLetEncodePipeline {
     LetExSpace ex;
     LetEncodeSlice *slices;
     int *failure;
+    size_t slice_bytes_cap;
+    bool in_use;
 };
+
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+static GpuLetEncodePipeline *let_encode_pipeline_cache = nullptr;
+
+static int let_trim_encode_pipeline()
+{
+    auto *p = let_encode_pipeline_cache;
+    if(!p || p->in_use) {return 0;}
+    let_encode_pipeline_cache = nullptr;
+    auto *slices = p->slices;
+#ifdef KOKKOS_ENABLE_HIP
+    const auto stream = p->ex.hip_stream();
+    delete p;
+    (void) hipStreamDestroy(stream);
+#else
+    const auto stream = p->ex.cuda_stream();
+    delete p;
+    (void) cudaStreamDestroy(stream);
+#endif
+    gizmo_gpu_free_pinned_host(slices);
+    return 1;
+}
+#endif
 
 bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline)
 {
@@ -2272,6 +2302,28 @@ bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline)
     if(!let_send_lease) {return true;}
     const size_t bytes = let_direct_pack.slices.size() * sizeof(LetEncodeSlice);
     if(bytes > 2 * 1024 * 1024 - sizeof(int)) {return false;}
+    if(let_encode_pipeline_cache && !let_encode_pipeline_cache->in_use) {
+        if(bytes <= let_encode_pipeline_cache->slice_bytes_cap) {
+            let_encode_pipeline_cache->failure = reinterpret_cast<int *>(
+                reinterpret_cast<unsigned char *>(let_encode_pipeline_cache->slices) + bytes);
+            let_encode_pipeline_cache->in_use = true;
+            *pipeline = let_encode_pipeline_cache;
+            return true;
+        }
+        auto *grown = static_cast<LetEncodeSlice *>(gizmo_gpu_alloc_pinned_host(bytes + sizeof(int), "let_encode_pipeline"));
+        if(!grown) {
+            (void) let_native_check_error("let_encode_pipeline_grow");
+            return false;
+        }
+        gizmo_gpu_free_pinned_host(let_encode_pipeline_cache->slices);
+        let_encode_pipeline_cache->slices = grown;
+        let_encode_pipeline_cache->slice_bytes_cap = bytes;
+        let_encode_pipeline_cache->failure = reinterpret_cast<int *>(
+            reinterpret_cast<unsigned char *>(grown) + bytes);
+        let_encode_pipeline_cache->in_use = true;
+        *pipeline = let_encode_pipeline_cache;
+        return true;
+    }
     auto *host = static_cast<LetEncodeSlice *>(gizmo_gpu_alloc_pinned_host(bytes + sizeof(int), "let_encode_pipeline"));
     if(!host) {return false;}
 #ifdef KOKKOS_ENABLE_HIP
@@ -2283,8 +2335,10 @@ bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline)
 #endif
     if(created) {
         try {
-            *pipeline = new GpuLetEncodePipeline{LetExSpace(stream), host,
-                reinterpret_cast<int *>(reinterpret_cast<unsigned char *>(host) + bytes)};
+            auto *p = new GpuLetEncodePipeline{LetExSpace(stream), host,
+                reinterpret_cast<int *>(reinterpret_cast<unsigned char *>(host) + bytes), bytes, true};
+            if(!let_encode_pipeline_cache) {let_encode_pipeline_cache = p;}
+            *pipeline = p;
             return true;
         } catch(...) {
 #ifdef KOKKOS_ENABLE_HIP
@@ -2306,6 +2360,10 @@ void gpu_let_encode_pipeline_close(GpuLetEncodePipeline *pipeline)
 {
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     if(!pipeline) {return;}
+    if(pipeline == let_encode_pipeline_cache) {
+        pipeline->in_use = false;
+        return;
+    }
     auto *slices = pipeline->slices;
 #ifdef KOKKOS_ENABLE_HIP
     const auto stream = pipeline->ex.hip_stream();
