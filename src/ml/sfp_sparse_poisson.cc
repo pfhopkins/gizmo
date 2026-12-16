@@ -384,6 +384,79 @@ static inline bool spp_key_less(const SppKeyIdx &a, const SppKeyIdx &b)
     return a.pidx < b.pidx;
 }
 
+/* S0-12: Exact zero-collision O(N) 6-pass 11-bit LSD radix sort over packed (tag, ix, iy, iz)
+ * when all 3 coordinate spans fit in 14 bits (< 16384); falls back to ml_parallel_sort otherwise. */
+static void spp_sort_keys(std::vector<SppKeyIdx> &keys)
+{
+    const size_t n = keys.size();
+    if(n < 256 || n > (size_t)UINT32_MAX) {
+        ml_parallel_sort(keys, spp_key_less);
+        return;
+    }
+    int64_t ix_min = keys[0].ix, ix_max = keys[0].ix;
+    int64_t iy_min = keys[0].iy, iy_max = keys[0].iy;
+    int64_t iz_min = keys[0].iz, iz_max = keys[0].iz;
+    bool tag_ok = (keys[0].tag >= 0 && keys[0].tag < (1 << 20));
+    for(size_t i = 1; i < n; i++) {
+        const SppKeyIdx &k = keys[i];
+        if(k.ix < ix_min) {ix_min = k.ix;} else if(k.ix > ix_max) {ix_max = k.ix;}
+        if(k.iy < iy_min) {iy_min = k.iy;} else if(k.iy > iy_max) {iy_max = k.iy;}
+        if(k.iz < iz_min) {iz_min = k.iz;} else if(k.iz > iz_max) {iz_max = k.iz;}
+        if(k.tag < 0 || k.tag >= (1 << 20)) {tag_ok = false;}
+    }
+    if(!tag_ok ||
+       (uint64_t)(ix_max - ix_min) >= 16384ULL ||
+       (uint64_t)(iy_max - iy_min) >= 16384ULL ||
+       (uint64_t)(iz_max - iz_min) >= 16384ULL) {
+        ml_parallel_sort(keys, spp_key_less);
+        return;
+    }
+    struct KeyIdx64 { uint64_t key; uint32_t idx; };
+    static std::vector<KeyIdx64> buf_a, buf_b;
+    static std::vector<SppKeyIdx> tmp_keys;
+    buf_a.resize(n);
+    buf_b.resize(n);
+    for(size_t i = 0; i < n; i++) {
+        const SppKeyIdx &k = keys[i];
+        const uint64_t pk = ((uint64_t)(uint32_t)k.tag << 42)
+                          | ((uint64_t)(k.ix - ix_min) << 28)
+                          | ((uint64_t)(k.iy - iy_min) << 14)
+                          |  (uint64_t)(k.iz - iz_min);
+        buf_a[i] = KeyIdx64{pk, (uint32_t)i};
+    }
+    constexpr int RADIX_BITS = 11;
+    constexpr int RADIX_SIZE = 1 << RADIX_BITS;
+    constexpr uint64_t RADIX_MASK = (uint64_t)(RADIX_SIZE - 1);
+    uint32_t counts[RADIX_SIZE];
+    KeyIdx64 *src = buf_a.data();
+    KeyIdx64 *dst = buf_b.data();
+    for(int shift = 0; shift < 62; shift += RADIX_BITS) {
+        memset(counts, 0, sizeof(counts));
+        const uint32_t first_d = (uint32_t)((src[0].key >> shift) & RADIX_MASK);
+        bool all_same = true;
+        for(size_t i = 0; i < n; i++) {
+            const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
+            counts[d]++;
+            if(d != first_d) {all_same = false;}
+        }
+        if(all_same) {continue;}
+        uint32_t off = 0;
+        for(int b = 0; b < RADIX_SIZE; b++) {
+            const uint32_t c = counts[b];
+            counts[b] = off;
+            off += c;
+        }
+        for(size_t i = 0; i < n; i++) {
+            const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
+            dst[counts[d]++] = src[i];
+        }
+        std::swap(src, dst);
+    }
+    tmp_keys.resize(n);
+    for(size_t i = 0; i < n; i++) {tmp_keys[i] = keys[src[i].idx];}
+    keys.swap(tmp_keys);
+}
+
 static inline bool spp_key_same(const SppKeyIdx &a, const SppKeyIdx &b)
 {
     return (a.tag == b.tag) && (a.ix == b.ix) && (a.iy == b.iy) && (a.iz == b.iz);
@@ -537,6 +610,8 @@ static void init_spp_ema(void)
 static long long g_calls = 0;
 static double    g_yield_ema = 1.0;
 static long long g_yield_calls = 0;
+static double    g_s1_cost_ema_us = 0.0;
+static long long g_s1_cost_calls = 0;
 static long long g_low_yield_skip_calls = 0;
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
 static double    g_atfu_acc_ema = 1.0;
@@ -551,6 +626,13 @@ static double   *g_spp_drift_table_dev = nullptr;
 
 static bool spp_throttle_step(long long n_cand, int throttle_min_cand, bool l0_hot)
 {
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    /* S0-12 ROI gate: on GPU AGS-gas builds, if measured S1 overhead per saved walk exceeds
+     * 500 ns (vs ~117 ns/walk native GPU treewalk), throttle cleanly to 1-in-32 probes. */
+    if(grav_patch_gas_uses_ags_near_split && g_s1_cost_calls >= 4 && g_s1_cost_ema_us > 0.50) {
+        return true;
+    }
+#endif
     if(!(g_yield_calls >= 3 && g_yield_ema < 0.14)) {return false;}
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
     /* One large accepted patch can save most targets despite many small rejected patches. */
@@ -954,7 +1036,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
             if((int)g_keys.size() < min_global_pop) {break;}
         }
 
-        ml_parallel_sort(g_keys, spp_key_less);
+        spp_sort_keys(g_keys);
         g_left.clear();
         runs.clear();
         for(int pt = 0; pt < 6; pt++) {throttled[pt].clear();}
@@ -2739,6 +2821,12 @@ void ml_sfp_sparse_post_finalize(void)
                 else if(y >= 0.25) {g_yield_ema = std::max(0.75 * g_yield_ema + 0.25 * y, y);}
                 else {g_yield_ema = 0.75 * g_yield_ema + 0.25 * y;}
                 g_yield_calls++;
+                const double tot_us = (g_pend.t_sel + g_pend.t_fit) * 1.0e6;
+                const double us_per_saved = (g_pend.saved > 0)
+                                          ? (tot_us / (double)g_pend.saved)
+                                          : (tot_us / std::max((double)g_pend.raw_cand, 1.0) * 10.0);
+                g_s1_cost_ema_us = (g_s1_cost_calls == 0) ? us_per_saved : (0.75 * g_s1_cost_ema_us + 0.25 * us_per_saved);
+                g_s1_cost_calls++;
             }
         }
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
