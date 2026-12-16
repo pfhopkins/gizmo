@@ -118,8 +118,13 @@ struct HydroReverseBuffers {
     std::vector<HydroReversePeer> send_peers, recv_peers;
     std::vector<MPI_Request> requests;
     std::vector<MPI_Status> statuses;
+    std::vector<int> host_rows;          // a small exchange's touched rows, counted per peer on the host
+    std::vector<uint64_t> host_keys;     // a small receive's owner keys, sorted on the host
 };
 HydroReverseBuffers hydro_reverse;
+/* Up to this many rows, a sort or per-peer count is done on the host: a device sort or count kernel
+   costs several launches and fences, which on a step with a few active cells exceed the work. */
+constexpr int hydro_reverse_host_rows = 4096;
 constexpr int hydro_reverse_count_tag = 27696;
 constexpr int hydro_reverse_payload_tag = 27697;
 static_assert(hydro_reverse_payload_tag <= 32767, "hydro reverse MPI tag exceeds the portable range");
@@ -242,38 +247,66 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
 
     const auto exec = HydroReverseExec();
     const int base = ghost_get_num_local(), n_ghost = ghost_get_num_ghosts();
-    int n_touched = 0;
-    if(n_ghost) {
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    constexpr bool mass_callback = true;
+#else
+    constexpr bool mass_callback = false;
+#endif
+    /* With no callback to extract there is nothing to read back or scan. */
+    int n_seen = 0;
+    if(n_ghost && (extract_wakeups || mass_callback)) {
         hydro_reverse_require(wire.epoch == ghost_provenance_epoch()
-                              && gizmo_gpu_copy_from_device_staged(&n_touched, wire.counter.data(), sizeof(int))
-                              && n_touched >= 0 && n_touched <= n_ghost,
+                              && gizmo_gpu_copy_from_device_staged(&n_seen, wire.counter.data(), sizeof(int))
+                              && n_seen >= 0 && n_seen <= n_ghost,
                               "hydro reverse invalid touched ghost list");
     }
-    const int *ghost_ids = wire.touched.data();
-    if(n_touched > 1) {
-        Kokkos::sort(exec, HydroReverseSlice<int>(wire.touched.data(), n_touched));
-    }
+    /* A sparse touched list is sorted and scanned in O(n_seen); a dense one is filtered by one scan of the
+       ghost range's generation stamps, which yields the same ascending order without a sort. */
+    const bool sparse = (long long)n_seen * 8 <= n_ghost;
+    if(sparse && n_seen > 1) {Kokkos::sort(exec, HydroReverseSlice<int>(wire.touched.data(), n_seen));}
     auto phase = particle_arena::device_begin(hydro_reverse_fields(), 0, "hydro_reverse_pack");
     const auto *p = phase.p;
     [[maybe_unused]] const auto *cell = phase.cell;
     int n_compact[hydro_reverse_callbacks]{};
-    for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-        if(!n_touched || (cb == 0 && !extract_wakeups)) {continue;}
-        hydro_reverse_reserve(wire.compact[cb], n_touched, "hydro_reverse_compact");
-        int *compact = wire.compact[cb].data();
-        Kokkos::parallel_scan("hydro_reverse_compact", Kokkos::RangePolicy<>(exec, 0, n_touched),
-            KOKKOS_LAMBDA(int k, int &sum, bool final) {
-                const int g = ghost_ids[k];
-                bool nonzero = cb == 0 && p[base + g].wakeup > 0;
+    if(n_seen) {
+        /* Callback 0 counts in the low word of the running sum, callback 1 in the high word; each
+           callback's rows are a subset of the touched list, so n_seen bounds every compact buffer. */
+        const bool wakeups = extract_wakeups;
+        const unsigned int generation = wire.generation;
+        const unsigned int *seen = wire.seen.data();
+        const int *ids = wire.touched.data();
+        if(wakeups) {hydro_reverse_reserve(wire.compact[0], n_seen, "hydro_reverse_compact");}
+        int *compact0 = wakeups ? wire.compact[0].data() : nullptr;
+        [[maybe_unused]] int *compact1 = nullptr;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                if(cb == 1) {nonzero = cell[base + g].dMass != 0;}
+        hydro_reverse_reserve(wire.compact[1], n_seen, "hydro_reverse_compact");
+        compact1 = wire.compact[1].data();
 #endif
-                if(nonzero) {
-                    if(final) {compact[sum] = g;}
-                    ++sum;
+        long long total = 0;
+        Kokkos::parallel_scan("hydro_reverse_compact", Kokkos::RangePolicy<>(exec, 0, sparse ? n_seen : n_ghost),
+            KOKKOS_LAMBDA(int k, long long &sum, bool final) {
+                const int g = sparse ? ids[k] : k;
+                if(!sparse && seen[g] != generation) {return;}
+                if(wakeups && p[base + g].wakeup > 0) {
+                    if(final) {compact0[(int)(sum & 0xffffffffLL)] = g;}
+                    sum += 1;
                 }
-            }, n_compact[cb]);
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                if(cell[base + g].dMass != 0) {
+                    if(final) {compact1[(int)(sum >> 32)] = g;}
+                    sum += 1LL << 32;
+                }
+#endif
+            }, total);
+        n_compact[0] = (int)(total & 0xffffffffLL);
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        n_compact[1] = (int)(total >> 32);
+#endif
     }
+    long long n_touched_ll = 0;
+    for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {n_touched_ll += n_compact[cb];}
+    hydro_reverse_require(n_touched_ll <= INT_MAX, "hydro reverse touched rows overflow");
+    const int n_touched = (int)n_touched_ll;
 
     wire.send_peers.assign(n_peers, {});
     wire.recv_peers.assign(n_peers, {});
@@ -293,7 +326,29 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     auto host_peers = HydroReverseHost<HydroReversePeer>(wire.send_peers.data(), n_peers);
     hydro_reverse_reserve(wire.peers, n_peers, "hydro_reverse_peer_layout");
     auto device_peers = HydroReverseSlice<HydroReversePeer>(wire.peers.data(), n_peers);
-    if(n_touched) {
+    if(n_touched && n_touched <= hydro_reverse_host_rows) {
+        /* A few rows: read them back and count each peer's range on the host (one copy and fence
+           instead of an upload, a count kernel per callback and a download). */
+        auto &rows = wire.host_rows;
+        rows.resize(n_touched);
+        int at = 0;
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            if(!n_compact[cb]) {continue;}
+            Kokkos::deep_copy(exec, HydroReverseHost<int>(rows.data() + at, n_compact[cb]),
+                              HydroReverseSlice<int>(wire.compact[cb].data(), n_compact[cb]));
+            at += n_compact[cb];
+        }
+        exec.fence("hydro reverse rows ready");
+        at = 0;
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            const int *first_row = rows.data() + at, *end_row = first_row + n_compact[cb];
+            for(auto &range : wire.send_peers) {
+                range.count[cb] = int(std::lower_bound(first_row, end_row, range.first_ghost + range.ghost_count)
+                                      - std::lower_bound(first_row, end_row, range.first_ghost));
+            }
+            at += n_compact[cb];
+        }
+    } else if(n_touched) {
         Kokkos::deep_copy(exec, device_peers, host_peers);
         for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
             const int n = n_compact[cb];
@@ -330,11 +385,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     hydro_reverse_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS, "hydro reverse count exchange failed");
     const int ns = hydro_reverse_prefix(wire.send_peers);
     const int nr = hydro_reverse_prefix(wire.recv_peers);
-    hydro_reverse_require(ns == n_compact[0]
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                              + n_compact[1]
-#endif
-                          , "hydro reverse lost touched ghosts");
+    hydro_reverse_require((long long)ns == n_touched_ll, "hydro reverse lost touched ghosts");
     if(ns) {
         hydro_reverse_require(gizmo_gpu_grow_mpi_direct(wire.send, wire.send_cap, (size_t)ns * sizeof(HydroReverseRecord),
                                                        "hydro_reverse_send"), "hydro reverse cannot reserve its send slab");
@@ -423,7 +474,17 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
         }, bad_owner);
     particle_arena::device_end(validation);
     hydro_reverse_require(!bad_owner && wire.epoch == ghost_provenance_epoch(), "hydro reverse invalid owner or epoch");
-    if(nr > 1) {Kokkos::sort(exec, HydroReverseSlice<uint64_t>(keys, nr));}
+    if(nr > 1 && nr <= hydro_reverse_host_rows) {
+        /* The validation reduce has drained the queue; the keys are distinct, so any sort gives the same order. */
+        auto &host = wire.host_keys;
+        host.resize(nr);
+        Kokkos::deep_copy(exec, HydroReverseHost<uint64_t>(host.data(), nr), HydroReverseSlice<uint64_t>(keys, nr));
+        exec.fence("hydro reverse keys ready");
+        std::sort(host.begin(), host.end());
+        Kokkos::deep_copy(exec, HydroReverseSlice<uint64_t>(keys, nr), HydroReverseHost<uint64_t>(host.data(), nr));
+    } else if(nr > 1) {
+        Kokkos::sort(exec, HydroReverseSlice<uint64_t>(keys, nr));
+    }
 
     // The first lane of each sorted owner run marks once, so a receive-sized
     // list is sufficient and no owner-sized generation array needs clearing.

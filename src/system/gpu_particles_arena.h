@@ -360,6 +360,11 @@ using ColdConsume = bool (*)(void *context, const std::byte *rows, int first_row
 using ColdProduce = bool (*)(void *context, std::byte *rows, int first_row, int nrows);
 ColdResult cold_read(Record record, int first, int count, const char *site, ColdConsume consume, void *context);
 ColdResult cold_restore(Record record, int first, int count, const char *site, ColdProduce produce, void *context);
+// The particle rows [first, first + count) of each type (0..5), counted where they lie: only the Type member is
+// read, so no record passes through host memory (a recoverable device allocation failure streams the records through
+// bounded staging instead). Only two results: Streamed (every row counted, all types in 0..5), or Rejected (an
+// invalid range, a live writer, a GPU error, or a row of another type) with all counts zero.
+ColdResult cold_count_types(int first, int count, const char *site, long long counts[6]);
 // Streams keep their staging (one set per nesting depth, so a stream may run inside another's callback)
 // for the next stream; a caller that has finished a run of streams (a snapshot, a restart) hands it back.
 void cold_staging_release();

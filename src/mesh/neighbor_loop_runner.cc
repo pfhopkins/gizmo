@@ -10485,9 +10485,10 @@ static bool nlr_resident_tail_transfer(ModeDCallLease &lease,
                 const int slot = live[k];
                 buffer(k) = Row{slot, ids[slot], {accum[slot], radii[slot], scratch[slot]}};
             });
-            Kokkos::fence("nlr_resident_tail_gather");
-            return !gizmo_gpu_check_last_error("nlr_resident_tail_gather", count)
-                && gizmo_gpu_copy_from_device_staged(rows.data(), buffer.data(), count * sizeof(Row));
+            /* The copy is ordered after the gather on the same queue and fences before returning,
+               so the error check that follows it sees the completed gather. */
+            const bool copied = gizmo_gpu_copy_from_device_staged(rows.data(), buffer.data(), count * sizeof(Row));
+            return !gizmo_gpu_check_last_error("nlr_resident_tail_gather", count) && copied;
         }
         if(!gizmo_gpu_copy_to_device_staged(buffer.data(), rows.data(), count * sizeof(Row))) {return false;}
         Kokkos::parallel_for("nlr_resident_tail_scatter", count, KOKKOS_LAMBDA(int k) {
@@ -11081,8 +11082,9 @@ static void nlr_run_resident_local_or_csr(neighbor_loop_args_iterative &args, bo
                 if(local_walk) {
                     const auto ctx = drv.ctx;
                     int *anomaly = slots.iter_count;
-                    Kokkos::parallel_for("nlr_local_iter_walk_reset", 1, KOKKOS_LAMBDA(int) {*anomaly = 0;});
+                    /* m > 0: the query load clears the walk's anomaly word before the walk reads it. */
                     Kokkos::parallel_for("nlr_local_iter_queries", m, KOKKOS_LAMBDA(int k) {
+                        if(k == 0) {*anomaly = 0;}
                         const int slot = live[k];
                         actives[k] = Spec::load_active(ctx, slot, index[slot], radii[slot], cs);
                     });

@@ -811,6 +811,10 @@ struct BinPages {
     }
 };
 
+// Per-bin counts captured by value in device lambdas (namespace scope: NVCC rejects
+// lambdas capturing function-local types).
+struct BinSizes {int size[TIMEBINS];};
+
 BinPages membership;
 int *bin_free_pages = nullptr;
 int bin_free_count = 0, bin_particle_capacity = 0;
@@ -881,8 +885,7 @@ bool reset_bin_storage()
 void resize_bin_pages(const int *sizes)
 {
     BinRanges released{}, acquired{};
-    struct KeptPages {int size[TIMEBINS];};
-    KeptPages kept{};
+    BinSizes kept{};
     for(int b = 0; b < TIMEBINS; ++b) {
         const int before = bin_page_count(bin_sizes[b]), after = bin_page_count(sizes[b]);
         kept.size[b] = std::min(before, after);
@@ -955,8 +958,7 @@ bool reserve_bin_partition(int count)
 void scatter_bin_members(const int *ids, int count, const int *base)
 {
     if(!count) {return;}
-    struct BinBases {int size[TIMEBINS];};
-    BinBases bases{};
+    BinSizes bases{};
     std::copy_n(base, TIMEBINS, bases.size);
     using Team = Kokkos::TeamPolicy<>;
     using Scratch = Kokkos::View<unsigned *, Team::member_type::scratch_memory_space, Kokkos::MemoryUnmanaged>;
@@ -1052,8 +1054,16 @@ bool initialize_bin_membership(bool slot_order)
     return true;
 }
 
-bool collect_step_candidates(integertime time)
+// Up to this many bin rows, the drift launch gathers its own candidates, so a tiny step
+// pays one launch for collection and drift together instead of one for each.
+constexpr int fused_drift_rows = 4096;
+
+// With `deferred`, a gather of at most fused_drift_rows rows is left to the caller, which
+// must enqueue it next (before any other reader of next_drift); *deferred then holds the
+// rows to gather. Otherwise *deferred keeps zero rows and next_drift is filled here.
+bool collect_step_candidates(integertime time, BinRanges *deferred = nullptr)
 {
+    if(deferred) {*deferred = BinRanges{};}
     if(candidate_time == time && candidate_layout.generation == particle_arena::layout_stamp().generation) {return true;}
     if(!membership_current()) {
         if(NumPart == 0) {next_drift.count = 0; return true;}
@@ -1064,7 +1074,8 @@ bool collect_step_candidates(integertime time)
     const auto ranges = bin_ranges(bin_sizes, TimeBinActive);
     const int count = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
     if(!next_drift.reserve(count, "step_drift_candidates")) {return false;}
-    gather_bin_members(ranges, count, next_drift.ids);
+    if(deferred && count && ranges.offset[TIMEBINS] <= fused_drift_rows) {*deferred = ranges;}
+    else {gather_bin_members(ranges, count, next_drift.ids);}
     next_drift.count = count;
     candidate_layout = particle_arena::layout_stamp();
     candidate_time = time;
@@ -1296,20 +1307,43 @@ bool step_publish_active()
     return true;
 }
 
+/* Drift one candidate to `time` (if it is not there yet), counting it in `outside` when it
+   leaves the domain extent, and mark it spatially dirty. */
+KOKKOS_INLINE_FUNCTION
+static void step_drift_one(int i, integertime time, particle_data *p, gas_cell_data *cell,
+                           const DriftKickTableView &tables, const EosTableView &eos,
+                           const GpuDirtyDeviceTargets &targets, double x, double y, double z, double len,
+                           int &outside)
+{
+    if(p[i].Ti_current != time) {
+        drift_particle_impl<true>(i, time, p, cell, &tables, &eos);
+        outside += position_outside_domain_extent(p[i].Pos[0], p[i].Pos[1], p[i].Pos[2], x, y, z, len);
+    }
+    gpu_dirty_mark_device(targets, i);
+}
+
 bool step_drift_candidates(integertime time)
 {
-    if(!step_device_available() || !collect_step_candidates(time)) {return false;}
+    if(!step_device_available()) {return false;}
+    BinRanges rows{};
+    if(!collect_step_candidates(time, &rows)) {return false;}
     const int count = next_drift.count;
-    if(!count) {return true;}
+    if(!count) {return true;}  // an empty step allocates nothing
+    int *ids = next_drift.ids;
     if(!step_drift_outside) {
         step_drift_outside = static_cast<int *>(gizmo_gpu_alloc_shared(sizeof(int), "step_drift_outside"));
-        if(!step_drift_outside) {return false;}
+        if(!step_drift_outside) {
+            gather_bin_members(rows, count, ids);  // a deferred collection is still owed to next_drift
+            return false;
+        }
     }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     DriftKickTableView tables;
-    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {return false;}
+    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {
+        gather_bin_members(rows, count, ids);  // a deferred collection is still owed to next_drift
+        return false;
+    }
     const EosTableView eos = eos_tables_view();
-    const int *ids = next_drift.ids;
     using namespace particle_arena;
     const FieldMask drift_fields = fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM)
                                 | fields(FG_THERM_COOL) | fields(FG_RT);
@@ -1320,14 +1354,38 @@ bool step_drift_candidates(integertime time)
     const auto targets = gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_SPATIAL);
     using DriftResult = Kokkos::View<int, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryUnmanaged>;
     using DriftPolicy = Kokkos::RangePolicy<Kokkos::LaunchBounds<64, 1>>;
-    Kokkos::parallel_reduce("step_drift_candidates", DriftPolicy(0, count), KOKKOS_LAMBDA(int k, int &total) {
-        const int i = ids[k];
-        if(p[i].Ti_current != time) {
-            drift_particle_impl<true>(i, time, p, cell, &tables, &eos);
-            total += position_outside_domain_extent(p[i].Pos[0], p[i].Pos[1], p[i].Pos[2], x, y, z, len);
-        }
-        gpu_dirty_mark_device(targets, i);
-    }, DriftResult(step_drift_outside));
+    const int bin_rows = rows.offset[TIMEBINS];
+    const auto bins = membership;
+    if(bin_rows == count) {
+        // Deferred gather, no deleted entries: each row is a candidate, gathered where it is drifted.
+        Kokkos::parallel_reduce("step_drift_gathered", DriftPolicy(0, count), KOKKOS_LAMBDA(int k, int &total) {
+            const int b = rows.bin(k);
+            const int i = bins.entries[bins.index(b, k - rows.offset[b])];
+            ids[k] = i;
+            step_drift_one(i, time, p, cell, tables, eos, targets, x, y, z, len, total);
+        }, DriftResult(step_drift_outside));
+    } else if(bin_rows) {
+        // Deferred gather over rows with deleted entries: the scan compacts the candidates in bin
+        // order, exactly as gather_bin_members does, and drifts each once in its final pass.
+        int *outside = step_drift_outside;
+        *outside = 0;  // the previous drift's fence retired every device use of it
+        Kokkos::parallel_scan("step_drift_compacted", bin_rows, KOKKOS_LAMBDA(int row, int &sum, bool final) {
+            const int b = rows.bin(row);
+            const int i = bins.entries[bins.index(b, row - rows.offset[b])];
+            if(i < 0) {return;}
+            if(final) {
+                ids[sum] = i;
+                int moved_out = 0;
+                step_drift_one(i, time, p, cell, tables, eos, targets, x, y, z, len, moved_out);
+                if(moved_out) {Kokkos::atomic_add(outside, moved_out);}
+            }
+            ++sum;
+        });
+    } else {
+        Kokkos::parallel_reduce("step_drift_candidates", DriftPolicy(0, count), KOKKOS_LAMBDA(int k, int &total) {
+            step_drift_one(ids[k], time, p, cell, tables, eos, targets, x, y, z, len, total);
+        }, DriftResult(step_drift_outside));
+    }
     Kokkos::DefaultExecutionSpace().fence("step_drift_candidates");
     if(gizmo_gpu_check_last_error("step_drift_candidates", count)) {
         gizmo_request_controlled_stop(7726, "resident drift phase failed", __FILE__, __LINE__, __FUNCTION__);
