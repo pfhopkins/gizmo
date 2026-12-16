@@ -441,7 +441,8 @@ enum {
     GX_RECEIVER_FAILED    = 2    /* stopped after emitting; the send set is unusable */
 };
 enum { GX_RECEIVER_DIAG_OK = 0, GX_RECEIVER_DIAG_SMALL = 1,
-       GX_RECEIVER_DIAG_UNDRIFT = 2, GX_RECEIVER_DIAG_OTHER = 3 };
+       GX_RECEIVER_DIAG_UNDRIFT = 2, GX_RECEIVER_DIAG_OTHER = 3,
+       GX_RECEIVER_DIAG_UNDRIFT_DEVICE = 4 /* completed exactly on the device after drifting its behind candidates there */ };
 int gx_device_receiver_last_diag(void);
 
 /* Device traversal of received export envelopes (the supply-rank half of

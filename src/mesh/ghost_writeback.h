@@ -235,6 +235,10 @@ int ghost_get_num_ghosts(void);
 int ghost_get_num_local(void);
 int *ghost_get_home_rank(void);
 int *ghost_get_home_index(void);
+/* The live pool's owner indices on the device when its import delivered them there (OTH-06 D3), else NULL. */
+const int *ghost_get_home_index_device(void);
+/* Reverse-writeback transport telemetry, reported with the gi_corridor split. */
+void ghost_exchange_note_reverse_window(int on_window, int rounds, long long bytes);
 int *ghost_get_wb_recv_count(void);
 int *ghost_get_wb_recv_disp(void);
 int *ghost_get_wb_send_count(void);
