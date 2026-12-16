@@ -1836,21 +1836,47 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     const int stamp = ++GlobFlag, nslots = IMIN(NumPart, All.TreeParticleSlots);
     auto *host_bounds = host_input ? reinterpret_cast<HostTreeBound *>(
         reinterpret_cast<unsigned char *>(status) + host_off) : nullptr;
+    int launch_count = count;
     if(host_input) {
+        const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+        const int *hfath = (hv && hv->father) ? hv->father : Father;
+        const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
+        const int hbase = hv ? hv->tree_base : 0;
+        const int hnum = hnodes ? hv->num_nodes : 0;
+        int active_count = 0;
+        bool bad_rate = false;
         for(int k = 0; k < count; ++k) {
             const int i = ids[k];
-            host_bounds[k] = {-1, 0};
             if(i < 0 || i >= nslots) {continue;}
             if(raise_velocity) {
-                host_bounds[k] = {i, (MyFloat)particle_motion_speed_bound(i, P, CellP)};
+                const MyFloat speed = (MyFloat)particle_motion_speed_bound(i, P, CellP);
+                if(hnodes) {
+                    const int no = hfath[i];
+                    const int off0 = no - hbase;
+                    if(no >= 0 && off0 >= 0 && off0 < hnum && hnodes[off0].vmax >= (double)speed) {continue;}
+                }
+                host_bounds[active_count++] = {i, speed};
             }
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
             else {
                 if(P[i].Mass <= 0 || !particle_radius_drifts_with_divergence_P(i, P)) {continue;}
-                host_bounds[k] = {i, particle_radius_growth_rate(i, P)};
+                const double rate_d = particle_radius_growth_rate(i, P);
+                if(!std::isfinite(rate_d)) {bad_rate = true; continue;}
+                const MyFloat rate = (MyFloat)rate_d;
+                if(hnodes) {
+                    const int no = hfath[i];
+                    const int off0 = no - hbase;
+                    if(no >= 0 && off0 >= 0 && off0 < hnum && hnodes[off0].divVmax >= (double)rate) {continue;}
+                }
+                host_bounds[active_count++] = {i, rate};
             }
 #endif
         }
+        if(bad_rate) {
+            gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(active_count == 0) {return true;}
+        launch_count = active_count;
     }
     auto *p = P;
     auto *cell = CellP;
@@ -1858,7 +1884,7 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     auto *nodes = Nodes;
     auto *ext = Extnodes;
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    Kokkos::parallel_for("step_raise_tree_motion", count, KOKKOS_LAMBDA(int k) {
+    Kokkos::parallel_for("step_raise_tree_motion", launch_count, KOKKOS_LAMBDA(int k) {
         const int i = host_input ? host_bounds[k].id : ids[k];
         if(i < 0 || i >= nslots) {return;}
         const MyFloat speed = raise_velocity ?
@@ -1889,7 +1915,7 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
         }
     });
     Kokkos::fence("step_raise_tree_motion");
-    if(gizmo_gpu_check_last_error("step_raise_tree_motion", count)) {return true;}
+    if(gizmo_gpu_check_last_error("step_raise_tree_motion", launch_count)) {return true;}
     if(status[3]) {
         gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
     }
