@@ -388,6 +388,19 @@ void begrun(void)
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
         All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
+#ifdef GALSF_RESOLVEDISM
+        All.FacSfThreshMJ = all.FacSfThreshMJ;
+#endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+        All.SFCooldownFreeFallFraction = all.SFCooldownFreeFallFraction;
+#endif
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
+        All.nHcutoffSF = all.nHcutoffSF;
+#endif
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS /* thresholds of the criterion; the Pop III IMF stays as the run began */
+        All.PopIII_Zcrit_solar = all.PopIII_Zcrit_solar; All.PopIII_nH_thresh = all.PopIII_nH_thresh;
+        All.PopIII_xH2_min = all.PopIII_xH2_min; All.PopIII_Mreservoir = all.PopIII_Mreservoir;
+#endif
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
