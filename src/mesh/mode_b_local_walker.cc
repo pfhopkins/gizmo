@@ -38,7 +38,7 @@
 #include "../gravity/gpu_topology_finalize.h"  /* gpu_tree_node_arrays_on_device */
 #include "ghost_writeback.h"      /* ghost_get_num_local */
 #include "ghost_exchange_functions.h" /* gx_extended_overlap_wrap_and_test: canonical-wrap SSOT */
-#include "gpu_neighbor_list.h"    /* gizmo_mark_kernel_radius_dirty_indices */
+#include "gpu_neighbor_list.h"    /* gizmo_mark_lazy_drift_dirty_indices */
 #include "mode_b_local_walker.h"
 #include "source_reach_map.h"       /* exact routing at remote top leaves for symmetric exports */
 
@@ -1417,7 +1417,7 @@ int mode_b_drift_distinct_candidates(const std::vector<std::vector<int>>& per_ac
     for(int k = 0; k < n_drifted; k++) {
         drift_particle(drifted[k], time1);
     }
-    gizmo_mark_kernel_radius_dirty_indices(drifted.data(), n_drifted);
+    gizmo_mark_lazy_drift_dirty_indices(drifted.data(), n_drifted);
     return 0;
 }
 
@@ -1444,7 +1444,7 @@ void mode_b_drift_and_filter_candidates(const double pos[3],
     }
     /* drift_particle moves the KernelRadius of the particles it advanced, so the spatial index
      * must refresh those rows; a particle already current kept its own. */
-    gizmo_mark_kernel_radius_dirty_indices(drifted.data(), (int)drifted.size());
+    gizmo_mark_lazy_drift_dirty_indices(drifted.data(), (int)drifted.size());
     mode_b_filter_candidates_post_drift(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale, cands);
 }
 void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
@@ -1561,7 +1561,7 @@ void mode_b_drift_and_filter_candidates_batch(const double *queries_4xN,
             for(size_t k = 0; k < n_drift; k++) {
                 drift_particle(uniq_drift[k], time1);
             }
-            gizmo_mark_kernel_radius_dirty_indices(uniq_drift.data(), (int) n_drift);
+            gizmo_mark_lazy_drift_dirty_indices(uniq_drift.data(), (int) n_drift);
         }
 
         /* Phase 3: filter every query's candidate vector in parallel in exact walk order (P[] is now

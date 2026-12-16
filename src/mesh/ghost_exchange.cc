@@ -33,6 +33,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <vector>
+#include <unordered_set>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -96,6 +97,8 @@ struct GxCorridorDiag {
     long long calls = 0, recv_gpu_ok = 0, recv_gpu_dec_small = 0;
     long long recv_gpu_dec_undrift = 0, recv_gpu_dec_other = 0;
     long long gpu_sender_ok = 0, gpu_sender_declined = 0, gpu_sender_fb_q = 0, vol_aborts = 0;
+    long long sender_declines[GX_SENDER_DECLINE_COUNT] = {};
+    long long sender_widened = 0, sender_retry = 0, sender_retry_reach = 0;
     double sender_walk = 0, env_mpi = 0, recv_gpu = 0, recv_host_walk = 0;
     double accept_rows = 0, payload_mpi = 0;
     double query_build = 0, supply_cache = 0, walk_pro = 0, env_prep = 0;
@@ -160,11 +163,17 @@ static void gx_corridor_diag_report()
     const long long local_wire[5] = {d.refresh_device_send, d.refresh_device_recv,
         d.refresh_host_send, d.refresh_host_recv, d.refresh_payload_copy};
     long long sum_wire[5], max_wire[5];
+    const long long local_sender[] = {d.sender_declines[GX_SENDER_SETUP], d.sender_declines[GX_SENDER_TREE_VIEW],
+        d.sender_declines[GX_SENDER_TREE_TIME], d.sender_declines[GX_SENDER_REACH],
+        d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_widened, d.sender_retry, d.sender_retry_reach};
+    long long global_sender[sizeof(local_sender) / sizeof(local_sender[0])] = {};
     double sum_times[4], max_times[4];
     long long max_counts[4];
     MPI_Reduce(local_times, sum_times, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(local_times, max_times, 4, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(local_counts, max_counts, 4, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(local_sender, global_sender, (int)(sizeof(local_sender) / sizeof(local_sender[0])),
+               MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 #ifdef OTH_P0_SCOREBOARD
     MPI_Reduce(local_wire, sum_wire, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(local_wire, max_wire, 5, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
@@ -206,6 +215,10 @@ static void gx_corridor_diag_report()
            local_times[3], sum_times[3] / NTask, max_times[3],
            local_counts[0], max_counts[0], local_counts[1], max_counts[1],
            local_counts[2], max_counts[2], local_counts[3], max_counts[3]);
+    printf("..gi_corridor_sender (rank sum, cumulative): setup=%lld tree_view=%lld tree_time=%lld "
+           "reach=%lld reach_upload=%lld widened=%lld retry_rows=%lld retry_reach_rows=%lld\n",
+           global_sender[0], global_sender[1], global_sender[2], global_sender[3],
+           global_sender[4], global_sender[5], global_sender[6], global_sender[7]);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -476,6 +489,12 @@ struct ghost_send_set {
     const int *j_to_pool;     /* [npart_bound] local particle -> pool slot, negative when not in the pool */
     int   npart_bound;
 };
+static std::unordered_set<int> g_sparse_peer_slots;
+static void gx_clear_sparse_peer()
+{
+    if(g_sparse_peer_slots.bucket_count() > 4096) {std::unordered_set<int>().swap(g_sparse_peer_slots);}
+    else {g_sparse_peer_slots.clear();}
+}
 static struct ghost_send_set g_send_set = {NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, -1, -1, 0, NULL, 0};
 
 /* Sort the finished peer's run into pool order and clear its marks.
@@ -491,6 +510,12 @@ static void gx_send_set_finish_peer(struct ghost_send_set *s)
     int *run = s->slots + s->start[s->peer];
     const int n = s->count[s->peer];
     if(n <= 0) {
+        s->peer = -1;
+        return;
+    }
+    if(!s->mark) {
+        std::sort(run, run + n);
+        gx_clear_sparse_peer();
         s->peer = -1;
         return;
     }
@@ -536,8 +561,12 @@ static void gx_send_set_finish_peer(struct ghost_send_set *s)
 static void gx_send_set_abandon(struct ghost_send_set *s)
 {
     if(s->peer >= 0) {
-        for(long k = s->start[s->peer]; k < s->used; k++) {s->mark[s->slots[k]] = 0;}
-        s->marks_outstanding -= s->count[s->peer];
+        if(s->mark) {
+            for(long k = s->start[s->peer]; k < s->used; k++) {s->mark[s->slots[k]] = 0;}
+            s->marks_outstanding -= s->count[s->peer];
+        } else {
+            gx_clear_sparse_peer();
+        }
         s->peer = -1;
     }
     free(s->slots);
@@ -563,7 +592,6 @@ static int gx_send_set_begin(struct ghost_send_set *s, unsigned char *mark, int 
                                       __FILE__, __LINE__, __FUNCTION__);
         return 1;
     }
-    if(!mark) {return 1;}
     if(s->ntask_allocated < NTask) {
         free(s->start); free(s->count);
         s->start = (long *) malloc((size_t)NTask * sizeof(long));
@@ -582,7 +610,7 @@ static int gx_send_set_begin(struct ghost_send_set *s, unsigned char *mark, int 
     s->mark = mark;
     s->num_pool = num_pool;
     s->j_to_pool = j_to_pool;
-    s->npart_bound = (j_to_pool != NULL) ? npart_bound : 0;
+    s->npart_bound = npart_bound;
     s->failed = 0;
     return 0;
 }
@@ -626,18 +654,26 @@ int gx_send_set_emit(struct ghost_send_set *s, int peer, const int *slots, int n
     }
     for(int k = 0; k < n; k++) {
         const int p = slots[k];
-        if(s->mark[p]) {continue;}
+        if(s->mark) {
+            if(s->mark[p]) {continue;}
+        } else {
+            try {
+                if(!g_sparse_peer_slots.insert(p).second) {continue;}
+            } catch(const std::bad_alloc &) {
+                s->failed = 1;
+                return 1;
+            }
+        }
         if(s->used == s->capacity && gx_send_set_grow(s) != 0) {s->failed = 1; return 1;}
-        s->mark[p] = 1;
-        s->marks_outstanding++;
+        if(s->mark) {
+            s->mark[p] = 1;
+            s->marks_outstanding++;
+        }
         s->slots[s->used++] = p;
         s->count[peer]++;
     }
     return 0;
 }
-
-/* ---- Utility: walk TopNodes to find which leaf a particle belongs to ---- */
-static inline int ghost_toptree_leaf(peanokey key) {return domain_topleaf_of_key(key);}
 
 
 /*!
@@ -699,7 +735,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
  * equals the accept's at any safety.
  * Rank-uniform -- search_mode is a spec constant, identical on every rank, so
  * this never splits ranks across a collective. */
-static inline int gx_walk_export_eligible(const struct ghost_exchange_spec_t *spec)
+[[maybe_unused]] static inline int gx_walk_export_eligible(const struct ghost_exchange_spec_t *spec)
 {
     return spec != NULL;
 }
@@ -847,7 +883,7 @@ static int gx_drift_distinct_to_time(integertime t_now)
     const int n_behind = (int)gx_behind_list.size();
     const int *behind_idx = gx_behind_list.data();
     const int drift_status = drift_particles_batch(behind_idx, n_behind, t_now);
-    gizmo_mark_kernel_radius_dirty_indices(behind_idx, n_behind);
+    gizmo_mark_lazy_drift_dirty_indices(behind_idx, n_behind);
     return drift_status;
 }
 
@@ -886,7 +922,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
        particle of positive mass; a candidate the walks could return is therefore always in it.  One
        that is not, or a map of another size, means the cache is stale or the walk is malformed, and
        dropping the candidate would silently narrow the answer -- so the run stops instead. */
-    if(!s->j_to_pool || s->npart_bound != NumPart) {
+    if(s->npart_bound != NumPart) {
         printf("ghost_exchange: task %d supply map covers %d particles, the rank holds %d\n", ThisTask, s->npart_bound, NumPart);
         fflush(stdout);
         gizmo_request_controlled_stop(7738, "ghost_exchange: receiver supply map does not match the particle set",
@@ -906,7 +942,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         const struct gx_candidate_row *row = &rows[r];
         for(int c = 0; c < row->count; c++) {
             const int j = row->local_index[c];
-            const int pp = (j >= 0 && j < NumPart) ? s->j_to_pool[j] : -1;
+            const int pp = (j >= 0 && j < NumPart) ? (s->j_to_pool ? s->j_to_pool[j] : j) : -1;
             if(pp < 0 || pp >= s->num_pool) {any_outside = 1;}
         }
     }
@@ -914,7 +950,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         const struct gx_candidate_row *row = &rows[r];
         for(int c = 0; c < row->count; c++) {
             const int j = row->local_index[c];
-            const int pp = (j >= 0 && j < NumPart) ? s->j_to_pool[j] : -1;
+            const int pp = (j >= 0 && j < NumPart) ? (s->j_to_pool ? s->j_to_pool[j] : j) : -1;
             if(pp < 0 || pp >= s->num_pool) {
                 printf("ghost_exchange: task %d receiver candidate %d (of 0..%d) has no supply-pool slot\n", ThisTask, j, NumPart - 1);
                 fflush(stdout);
@@ -926,7 +962,20 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         }
     }
 
-    if(gizmo_full_drift_ti() != t_now) {
+    if(!s->mark && gizmo_full_drift_ti() != t_now) {
+        gx_behind_list.clear();
+        try {
+            for(long r = 0; r < n_rows; r++) {
+                for(int k = 0; k < rows[r].count; k++) {
+                    const int j = rows[r].local_index[k];
+                    if(P[j].Ti_current != t_now) {gx_behind_list.push_back(j);}
+                }
+            }
+        } catch(const std::bad_alloc &) {s->failed = 1; return gx_drift_distinct_storage_failed();}
+        std::sort(gx_behind_list.begin(), gx_behind_list.end());
+        gx_behind_list.erase(std::unique(gx_behind_list.begin(), gx_behind_list.end()), gx_behind_list.end());
+        if(gx_drift_distinct_to_time(t_now) != 0) {s->failed = 1; return 1;}
+    } else if(gizmo_full_drift_ti() != t_now) {
         if(gx_drift_distinct_begin() != 0) {s->failed = 1; return 1;}
 #ifdef _OPENMP
         int par_drift_done = 0;
@@ -998,7 +1047,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
                                             e->pos[1] - (double)P[j].Pos[1],
                                             e->pos[2] - (double)P[j].Pos[2],
                                             e->h, hj, search_mode)) {
-                row->local_index[n_accepted++] = s->j_to_pool[j];
+                row->local_index[n_accepted++] = s->j_to_pool ? s->j_to_pool[j] : j;
             }
         }
         row->count = n_accepted;
@@ -1301,10 +1350,13 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             }
         }
     }
-    if(piggyback_home && !home_out_missing && gizmo_controlled_stop_local_reason() == NULL) {
-        for(long long i = 0; i < total_recv_slots; i++) {recv_home_idx_out[i] = INT_MIN;}
-    }
     bool any_dev_home_round = false, any_host_home_round = false, win_fenced = false;
+    const auto begin_host_home = [&]() {
+        if(piggyback_home && !any_host_home_round) {
+            std::fill_n(recv_home_idx_out, (size_t)total_recv_slots, INT_MIN);
+            any_host_home_round = true;
+        }
+    };
     if(!host_pack_prepared && rec && rec->prepare_host_pack) {
         if(gizmo_controlled_stop_local_reason() == NULL) {rec->prepare_host_pack();}
         int stop_local = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
@@ -1678,7 +1730,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     }
                     bool rslots_ok = false;
                     if(contig_ok) {
-                        rslots_ok = (gizmo_gpu_fill_iota(d_recv_slots, staged_total, slot_base) != 0);
+                        rslots_ok = (gizmo_gpu_fill_iota(d_recv_slots, staged_total, slot_base, /*fence=*/!piggyback_home) != 0);
                     } else {
                         bool alloc_r = true;
                         try { h_recv_slots.resize((size_t)staged_total); }
@@ -1831,7 +1883,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                                       __FILE__, __LINE__, __FUNCTION__);
                     } else if(unp_rc == 0) {
                         all_rounds_unpacked_on_device = false;
-                        if(piggyback_home) {any_host_home_round = true;}
+                        begin_host_home();
                         recv_rec = (char *) mymalloc("gx_fwd_rR_fb", (size_t)staged_total * rb);
                         if(gizmo_gpu_copy_from_device_staged(recv_rec, d_rbuf, (size_t)staged_total * rb)) {
 #ifdef _OPENMP
@@ -1873,7 +1925,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 }
             } else {
                 if(staged_total > 0) {all_rounds_unpacked_on_device = false;}
-                if(piggyback_home && staged_total > 0) {any_host_home_round = true;}
+                if(staged_total > 0) {begin_host_home();}
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged_total))
 #endif
@@ -2109,10 +2161,82 @@ struct gx_walk_export_result {
     int status;   /* a GX_WALK_EXPORT_* value, uniform across ranks */
 };
 
+// The GPU receiver uses this dense slot map on large receives. The host
+// receiver can use particle indices directly, whose order is the pool order.
+static bool gx_prepare_dense_supply_pool()
+{
+    if(g_glt_cache.valid && g_glt_cache.NumPart_when_built == NumPart
+       && g_glt_cache.identity_epoch_when_built == g_supply_identity_epoch) {
+        g_glt_cache_hits++;
+        return true;
+    }
+    g_glt_cache_misses++;
+    if(g_glt_cache.valid) glt_cache_free();
+
+    /* Reverse map j -> pool_pos (-1 if j is not in this build's pool). */
+    size_t sz_jtop = (size_t)(NumPart > 0 ? NumPart : 1) * sizeof(int);
+    int   *c_jtop  = (int *) malloc(sz_jtop);
+    /* Where P[] lives in discrete device memory, the pool and the map are selected there: the host
+     * selection reads Type and Mass of every particle record across the host-device link, twice,
+     * and runs on every step whose decomposition changed the supply identity -- the large steps.
+     * Same pool, same order, same map (gizmo_gpu_build_supply_pool); a decline builds on the host. */
+    int   *c_pool  = NULL;
+    int tmp_num_pool = (c_jtop && NumPart > 0)
+        ? gizmo_gpu_build_supply_pool(NumPart, (int)GHOST_TYPE_ALL, &c_pool, c_jtop) : -1;
+    const int pool_built_on_device = (tmp_num_pool >= 0);
+    /* Copy the mymalloc selection into storage owned by the cache. */
+    int *tmp_pool = NULL;
+    if(!pool_built_on_device && c_jtop) {
+        tmp_num_pool = build_sfc_supply_pool(P, NumPart, (int)GHOST_TYPE_ALL, &tmp_pool);
+        c_pool = (int *) malloc((size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1) * sizeof(int));
+    }
+    /* The send set's dedup marker, one byte per pool slot.  Zeroed here, once per
+     * pool, and kept zero between calls by the send set itself. */
+    unsigned char *c_mark = (unsigned char *) calloc((size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1), 1);
+    // Failure here leaves the sparse host receiver available.
+    if(!c_pool || !c_jtop || !c_mark) {
+        free(c_pool);
+        free(c_jtop);
+        free(c_mark);
+        if(tmp_pool) {myfree(tmp_pool);}
+        return false;
+    }
+    if(!pool_built_on_device) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
+#endif
+        for(int j = 0; j < NumPart; j++) c_jtop[j] = -1;
+        if(tmp_num_pool > 0) memcpy(c_pool, tmp_pool, (size_t)tmp_num_pool * sizeof(int));
+        /* The pool lists distinct particles, so each slot of the map is written by at most one entry. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, tmp_num_pool))
+#endif
+        for(int p = 0; p < tmp_num_pool; p++) {
+            const int j = tmp_pool[p];
+            if(j >= 0 && j < NumPart) {c_jtop[j] = p;}
+        }
+
+        /* Free the mymalloc temp. */
+        if(tmp_pool) myfree(tmp_pool);
+    }
+
+    g_glt_cache.pool = c_pool;
+    g_glt_cache.j_to_pool = c_jtop;
+    g_glt_cache.mark = c_mark;
+    g_glt_cache.num_pool = tmp_num_pool;
+    g_glt_cache.NumPart_when_built = NumPart;
+    g_glt_cache.identity_epoch_when_built = g_supply_identity_epoch;
+    g_glt_cache.eligible_type_mask_when_built = GHOST_TYPE_ALL;
+    g_glt_cache.build_seq = ++g_glt_cache_seq_counter;
+    g_glt_cache.valid = 1;
+
+    return true;
+}
+
 static void gx_walk_export_discover(
     const struct ghost_exchange_spec_t *spec,
-    const struct gx_query_t *local_queries, int n_local_queries,
-    int num_pool, unsigned int supply_mask, int search_mode,
+    gx_query_t *&local_queries, const gx_query_t *device_queries, int n_local_queries,
+    unsigned int supply_mask, int search_mode,
     struct ghost_send_set *send_set,
     struct gx_walk_export_result *res,
     int allow_cold_probe = 1)
@@ -2171,11 +2295,11 @@ static void gx_walk_export_discover(
     const ModeBTopleafMap *map_ptr = nullptr;
     const SourceReachSplitPrep *split_prep_ptr = nullptr;
     try {
-        map_ptr = &mode_b_topleaf_map_current();
+        if(n_local_queries > 0) {map_ptr = &mode_b_topleaf_map_current();}
         /* Gate O(NTopleaves) split prep on both an absolute floor and O(n_local_queries) scaling
          * so small-active steps never scan the global top-leaf table; reuse epoch-cached prep when
          * already built at the current tree/time/bound epoch. */
-        if(search_mode != NGB_SEARCH_ONEWAY &&
+        if(n_local_queries > 0 && search_mode != NGB_SEARCH_ONEWAY &&
            (source_reach_map_split_prep_is_cached(supply_mask, walker_j_reach_scale) ||
             (n_local_queries >= 4096 && (long long) n_local_queries * 16LL >= (long long) NTopleaves))) {
             const SourceReachSplitPrep &cached = source_reach_map_get_split_prep(supply_mask, walker_j_reach_scale);
@@ -2184,32 +2308,34 @@ static void gx_walk_export_discover(
     } catch(const std::bad_alloc &) {
         walk_alloc_ok = 0;
     }
+    const int nthr = n_local_queries == 0 ? 0 :
 #ifdef _OPENMP
-    int nthr = omp_get_max_threads();
+        (gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n_local_queries) ? std::max(1, omp_get_max_threads()) : 1);
 #else
-    int nthr = 1;
+        1;
 #endif
-    if(nthr < 1) nthr = 1;
+    bool host_sender_used = false;
     static std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> s_tsend;
     static std::vector<ModeBExportSink> s_tsink;
     static std::vector<std::vector<int>> s_tleaves;
     static int s_tsend_ntask = 0;
     auto gx_clear_and_trim_sender_scratch = [&]() {
+        if(!host_sender_used || s_tsend_ntask != NTask) {return;}
         size_t cap_bytes = 0;
-        for(size_t th = 0; th < s_tsend.size(); th++) {
+        for(size_t th = 0; th < (size_t)nthr; th++) {
             for(size_t t = 0; t < s_tsend[th].size(); t++) {
                 cap_bytes += s_tsend[th][t].capacity() * sizeof(struct gx_export_envelope_t);
                 s_tsend[th][t].clear();
             }
         }
-        for(size_t th = 0; th < s_tsink.size(); th++) {
+        for(size_t th = 0; th < (size_t)nthr; th++) {
             for(size_t t = 0; t < s_tsink[th].nodes_per_peer.size(); t++) {
                 cap_bytes += s_tsink[th].nodes_per_peer[t].capacity() * sizeof(int);
             }
             s_tsink[th].clear_all();
             cap_bytes += s_tsink[th].touched_peers.capacity() * sizeof(int);
         }
-        for(size_t th = 0; th < s_tleaves.size(); th++) {
+        for(size_t th = 0; th < (size_t)nthr; th++) {
             cap_bytes += s_tleaves[th].capacity() * sizeof(int);
             s_tleaves[th].clear();
         }
@@ -2230,9 +2356,13 @@ static void gx_walk_export_discover(
             }
         }
     };
-    if(walk_alloc_ok && ((int)s_tsend.size() != nthr || s_tsend_ntask != NTask)) {
+    auto prepare_host_sender = [&]() {
+        if(!walk_alloc_ok || n_local_queries == 0) {return;}
+        host_sender_used = true;
+        if((int)s_tsend.size() >= nthr && s_tsend_ntask == NTask) {return;}
         try {
-            s_tsend.assign((size_t)nthr, std::vector<std::vector<struct gx_export_envelope_t>>((size_t)NTask));
+            if(s_tsend_ntask != NTask) {s_tsend.clear(); s_tsink.clear(); s_tleaves.clear();}
+            s_tsend.resize((size_t)nthr, std::vector<std::vector<gx_export_envelope_t>>((size_t)NTask));
             s_tsink.resize((size_t)nthr);
             s_tleaves.resize((size_t)nthr);
             for(int th = 0; th < nthr; th++) {s_tsink[(size_t)th].ensure_size(NTask);}
@@ -2241,22 +2371,25 @@ static void gx_walk_export_discover(
             s_tsend_ntask = -1;
             walk_alloc_ok = 0;
         }
-    }
+    };
     auto &tsend = s_tsend;
     struct gx_walk_export_device_result device_sender_result{};
     int device_sender_done = 0;
     if(walk_alloc_ok && map_ptr && n_local_queries >= GX_SENDER_MIN_QUERIES && probe_budget <= 0.0) {
-        const int ds = gx_device_sender_walk(local_queries, n_local_queries, supply_mask, search_mode,
-                                             spec->radius_policy, walker_j_reach_scale, 1.0,
-                                             &device_sender_result);
+        const int ds = gx_device_sender_walk(device_queries ? device_queries : local_queries, n_local_queries,
+                                             supply_mask, search_mode, spec->radius_policy, walker_j_reach_scale, 1.0,
+                                             &device_sender_result, device_queries != nullptr);
         if(ds == GX_SENDER_COMPLETED) {
             g_gx_corridor_diag.gpu_sender_ok++;
+            g_gx_corridor_diag.sender_widened += device_sender_result.widened_tree;
+            g_gx_corridor_diag.sender_retry += device_sender_result.retry_queries;
+            g_gx_corridor_diag.sender_retry_reach += device_sender_result.retry_reach_queries;
             device_sender_done = 1;
             if(device_sender_result.fallback_pin != nullptr) {
-                const unsigned char *flags = device_sender_result.fallback_pin;
-                g_gx_corridor_diag.gpu_sender_fb_q += std::count(flags, flags + device_sender_result.n_queries, 1);
+                prepare_host_sender();
+                g_gx_corridor_diag.gpu_sender_fb_q += device_sender_result.fallback_queries;
                 try {
-                    for(int peer = 0; peer < NTask; peer++) {
+                    for(int peer = 0; walk_alloc_ok && peer < NTask; peer++) {
                         const int count = device_sender_result.send_counts_pin[peer];
                         if(peer == ThisTask || count <= 0) continue;
                         std::vector<struct gx_export_envelope_t> &dst = tsend[0][(size_t)peer];
@@ -2274,6 +2407,7 @@ static void gx_walk_export_discover(
                                           __FILE__, __LINE__, __FUNCTION__);
         } else if(ds == GX_SENDER_DECLINED) {
             g_gx_corridor_diag.gpu_sender_declined++;
+            g_gx_corridor_diag.sender_declines[device_sender_result.decline_reason]++;
         }
     }
     const bool vol_probe_armed = allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
@@ -2282,12 +2416,21 @@ static void gx_walk_export_discover(
         : LLONG_MAX;
     std::atomic<long long> vol_env_accum(0);
     const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback_pin != nullptr);
+    if(need_cpu_walk) {
+        prepare_host_sender();
+        if(walk_alloc_ok && device_queries && !local_queries) {
+            const size_t bytes = (size_t)n_local_queries * sizeof(gx_query_t);
+            local_queries = (gx_query_t *)malloc(bytes);
+            walk_alloc_ok = local_queries && gizmo_gpu_copy_from_device_staged(local_queries, device_queries, bytes);
+            if(!walk_alloc_ok && local_queries) {free(local_queries); local_queries = nullptr;}
+        }
+    }
     if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16)
+#pragma omp parallel for schedule(dynamic, 16) num_threads(nthr) if(nthr > 1)
 #endif
         for(int qi = 0; qi < n_local_queries; qi++) {
             if((vol_probe_armed || probe_budget > 0.0) && __atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
@@ -2477,7 +2620,7 @@ static void gx_walk_export_discover(
             if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] <= -2) {g_gx_corridor_diag.vol_aborts++;}
             source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
             source_reach_map_build_if_due();
-            gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
+            gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
             return;
         }
         if(!range_probe_all[0]) {
@@ -2537,10 +2680,20 @@ static void gx_walk_export_discover(
      * to fix rather than to route around.  A decline happens before the device has
      * emitted anything; a failure after it has emitted is not a decline, because the
      * host walk cannot run over a half-filled set, so it fails this rank instead. */
-    int receiver_ok = (gx_send_set_begin(send_set, g_glt_cache.mark, num_pool,
-                                         g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built) == 0);
+    const double supply_cache_t0 = MPI_Wtime();
+    const bool discrete = gizmo_particle_storage_device_reads_in_place() && !gizmo_gpu_is_host_backend()
+        && !gizmo_gpu_memory_is_host_coherent();
+    const bool cache_ready = g_glt_cache.valid && g_glt_cache.NumPart_when_built == NumPart
+        && g_glt_cache.identity_epoch_when_built == g_supply_identity_epoch;
+    const bool dense = ((cache_ready && tot_r >= GX_SENDER_MIN_QUERIES)
+                        || tot_r >= (discrete ? GX_RECV_HBM_SOA_MIN_ENVELOPES : GX_SENDER_MIN_QUERIES))
+        && gx_prepare_dense_supply_pool();
+    const int num_pool = dense ? g_glt_cache.num_pool : NumPart;
+    int receiver_ok = (gx_send_set_begin(send_set, dense ? g_glt_cache.mark : nullptr, num_pool,
+                                         dense ? g_glt_cache.j_to_pool : nullptr, NumPart) == 0);
+    g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
     int receiver_done_on_device = 0;
-    if(receiver_ok && tot_r > 0 && (search_mode == NGB_SEARCH_ONEWAY || search_mode == NGB_SEARCH_SYMMETRIC)) {
+    if(receiver_ok && dense && (search_mode == NGB_SEARCH_ONEWAY || search_mode == NGB_SEARCH_SYMMETRIC)) {
         std::vector<int> &envelope_peer = scratch.envelope_peer;
         envelope_peer.clear();
         int ep_ok = 1;
@@ -2586,15 +2739,20 @@ static void gx_walk_export_discover(
      * Row pointers into those thread buffers are formed after the OpenMP barrier, once
      * buffer growth has finished, in ascending peer order; the shared accept then drifts and
      * accepts candidates (threaded) and emits serially. */
-    if(receiver_ok && !receiver_done_on_device) {
+    if(receiver_ok && !receiver_done_on_device && tot_r > 0) {
         mode_b_host_tree_ensure_for_host_fallback_if_worth(tot_r);
+#ifdef _OPENMP
+        const int nthr_rcv = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, tot_r) ? std::max(1, omp_get_max_threads()) : 1;
+#else
+        const int nthr_rcv = 1;
+#endif
         struct gx_cand_span { int tid; size_t off; int len; };
         static std::vector<std::vector<int>> tcands;
         static std::vector<struct gx_cand_span> cand_spans;
         static std::vector<struct gx_candidate_row> rows;
         try {
-            tcands.resize((size_t)nthr);
-            for(auto &v : tcands) v.clear();
+            if((int)tcands.size() < nthr_rcv) {tcands.resize((size_t)nthr_rcv);}
+            for(int th = 0; th < nthr_rcv; th++) {tcands[(size_t)th].clear();}
             cand_spans.assign((size_t)(tot_r > 0 ? tot_r : 0), {0, 0, 0});
             rows.clear();
         } catch(const std::bad_alloc &) {
@@ -2604,7 +2762,7 @@ static void gx_walk_export_discover(
         int walk_oom = 0;
         if(receiver_ok) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16)
+#pragma omp parallel for schedule(dynamic, 16) num_threads(nthr_rcv) if(nthr_rcv > 1)
 #endif
         for(long k = 0; k < tot_r; k++) {
             if(__atomic_load_n(&walk_oom, __ATOMIC_RELAXED)) {continue;}
@@ -2727,7 +2885,7 @@ static void gx_walk_export_discover(
            redone once (the probe is off on the retry: g_valid is now 1, or build_failed cleared g_tree_ti) */
         if(receiver_ok) {gx_send_set_abandon(send_set);}
         source_reach_map_build_if_due();
-        gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
+        gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
         return;
     }
     if(!receiver_ok_all) {
@@ -2783,6 +2941,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      *       / ghost_exchange_hydro_oneway wrappers. */
     int n_local_queries = 0;
     struct gx_query_t *local_queries = NULL;
+    const gx_query_t *device_queries = nullptr;
     int q_bad = -1;   /* first query index with a non-finite pos/h; -1 = all finite */
     if(spec->n_queries >= 0) {
         n_local_queries = spec->n_queries;
@@ -2814,8 +2973,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             if(active.count == 0) {
                 gpu_q_ok = 1;
             } else {
-                gpu_q_ok = gizmo_gpu_build_queries_from_active(active.ids, active.count, request_mask, safety_factor,
-                                                               &local_queries, &n_local_queries, &q_bad, true);
+                if(request_mask == GHOST_TYPE_0 && search_mode == NGB_SEARCH_SYMMETRIC) {
+                    device_queries = gx_sender_build_active_queries(active.ids, active.count, safety_factor,
+                                                                     &n_local_queries);
+                }
+                gpu_q_ok = device_queries || gizmo_gpu_build_queries_from_active(active.ids, active.count, request_mask,
+                                        safety_factor, &local_queries, &n_local_queries, &q_bad, true);
             }
             OTH_HOT_DEP_IF(gpu_q_ok && n_local_queries > 0);
         } else if(ActiveParticleList.size() <= (size_t)INT_MAX) {
@@ -2870,144 +3033,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     gizmo_exit_bad_stop_if_requested("ghost_exchange:query_finite");
     g_gx_corridor_diag.query_build += MPI_Wtime() - query_build_t0;
 
-        const double supply_cache_t0 = MPI_Wtime();
-        /* === Step 3: per-rank, walk local BVH against each remote rank's queries ===
-     *
-     * Build a host-side SFC tile + BVH index over the supply-mask-filtered pool.
-     * For each remote query, walk the BVH (O(log N + matches) per query, vs the
-     * O(N) brute-force scan that had been a tiny-N proof-of-concept). Per-particle
-     * acceptance at leaves uses the EXACT predicate (ONEWAY: r²<h_q²; SYMMETRIC:
-     * r²<max(h_q,h_j)²) — same predicate the kernel applies later. */
-
-    /* SHARED-TREE build: build over GHOST_TYPE_ALL (all types with mass>0), not
-     * just the caller's supply_mask. The walker's per-type hmax filter +
-     * per-particle leaf Type-vs-supply_mask check delivers the same imports
-     * as the old per-supply-mask build.
-     *
-     * Bucket 3 (SIDX overlay): the local tree (tiles, pool, bvh,
-     * compact_xyzh, pool_types) is cached across calls within a step.
-     * Membership is keyed on the supply-identity epoch, which every event that
-     * changes who is in the pool already bumps, so within a step the pool is
-     * stable and 2nd..Nth calls skip this whole stanza. */
-
-    int *h_pool = NULL;
-    int num_pool = 0;
-    int from_cache = 0;
-    /* All particle types are eligible as ghost sources. */
-    unsigned int desired_pool_mask = GHOST_TYPE_ALL;
-    /* Mask is compared for EXACT equality, not coverage. Reuse across a narrowed
-     * mask is unproven here — a narrower request would also make in-place Type
-     * changes membership-relevant, which the epoch does not track — so anything
-     * other than the all-types pool falls through to a full rebuild. */
-    const int mask_reusable = (desired_pool_mask == GHOST_TYPE_ALL);
-    const int identity_valid = (g_glt_cache.valid
-                       && g_glt_cache.pool && g_glt_cache.j_to_pool && g_glt_cache.mark
-                       && mask_reusable
-                       && g_glt_cache.eligible_type_mask_when_built == desired_pool_mask
-                       && g_glt_cache.NumPart_when_built == NumPart
-                       && g_glt_cache.identity_epoch_when_built == g_supply_identity_epoch);
-    int cache_match = identity_valid;
-
-    if(cache_match) {
-        h_pool         = g_glt_cache.pool;
-        num_pool       = g_glt_cache.num_pool;
-        from_cache = 1;
-        g_glt_cache_hits++;
-    } else {
-        /* RANK-LOCAL BRANCH — NO MPI CALLS IN HERE.  cache_match keys on rank-local
-         * NumPart, so ranks enter this independently; any collective placed here
-         * deadlocks as soon as one rank rebuilds and another does not. */
-        g_glt_cache_misses++;
-        /* Call-local on purpose: a file-static would latch across calls, and every
-         * later rebuild would then skip fill+install while still publishing the
-         * pool pointers below -- a NULL walk. */
-        int cache_alloc_failed = 0;
-        /* Free any stale entry before rebuild (cache key changed). */
-        if(g_glt_cache.valid) glt_cache_free();
-
-        /* Reverse map j -> pool_pos (-1 if j is not in this build's pool). */
-        size_t sz_jtop = (size_t)(NumPart > 0 ? NumPart : 1) * sizeof(int);
-        int   *c_jtop  = (int *) malloc(sz_jtop);
-        /* Where P[] lives in discrete device memory, the pool and the map are selected there: the host
-         * selection reads Type and Mass of every particle record across the host-device link, twice,
-         * and runs on every step whose decomposition changed the supply identity -- the large steps.
-         * Same pool, same order, same map (gizmo_gpu_build_supply_pool); a decline builds on the host. */
-        int   *c_pool  = NULL;
-        int tmp_num_pool = (c_jtop && NumPart > 0)
-            ? gizmo_gpu_build_supply_pool(NumPart, (int)desired_pool_mask, &c_pool, c_jtop) : -1;
-        const int pool_built_on_device = (tmp_num_pool >= 0);
-        /* Host route: the mymalloc selection, copied into malloc-backed cache buffers so it can
-         * outlive this function frame without violating mymalloc LIFO ordering. Skip when c_jtop
-         * already failed to allocate so we route cleanly to the all-rank stop poll below. */
-        int *tmp_pool = NULL;
-        if(!pool_built_on_device && c_jtop) {
-            tmp_num_pool = build_sfc_supply_pool(P, NumPart, (int)desired_pool_mask, &tmp_pool);
-            c_pool = (int *) malloc((size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1) * sizeof(int));
-        }
-        /* The send set's dedup marker, one byte per pool slot.  Zeroed here, once per
-         * pool, and kept zero between calls by the send set itself. */
-        unsigned char *c_mark = (unsigned char *) calloc((size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1), 1);
-        /* An allocation failure here would otherwise be a segfault: the buffers are
-         * written unconditionally just below, and this producer is now the only
-         * supplier, so there is nothing to fall back to.  The request is RANK-LOCAL
-         * on purpose -- this branch is entered per-rank (cache_match keys on
-         * rank-local NumPart), so a collective here would deadlock whenever ranks
-         * disagree about rebuilding.  The matching drain runs just past the branch,
-         * where every rank converges and before anything reads the pool. */
-        if(!c_pool || !c_jtop || !c_mark) {
-            printf("ERROR: supply-cache allocation failed on task %d (num_pool=%d NumPart=%d)\n",
-                   ThisTask, tmp_num_pool, NumPart);
-            fflush(stdout);
-            free(c_pool); free(c_jtop); free(c_mark);
-            c_pool = NULL; c_jtop = NULL; c_mark = NULL;
-            if(tmp_pool) myfree(tmp_pool);
-            gizmo_request_controlled_stop(7724, "ghost_exchange: supply-cache allocation failed",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            cache_alloc_failed = 1;
-        }
-        if(!cache_alloc_failed) {
-        if(!pool_built_on_device) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
-#endif
-        for(int j = 0; j < NumPart; j++) c_jtop[j] = -1;
-        if(tmp_num_pool > 0) memcpy(c_pool, tmp_pool, (size_t)tmp_num_pool * sizeof(int));
-        /* The pool lists distinct particles, so each slot of the map is written by at most one entry. */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, tmp_num_pool))
-#endif
-        for(int p = 0; p < tmp_num_pool; p++) {
-            int j = tmp_pool[p];
-            if(j >= 0 && j < NumPart) c_jtop[j] = p;
-        }
-
-        /* Free the mymalloc temp. */
-        if(tmp_pool) myfree(tmp_pool);
-        }
-
-        g_glt_cache.pool = c_pool;
-        g_glt_cache.j_to_pool = c_jtop;
-        g_glt_cache.mark = c_mark;
-        g_glt_cache.num_pool = tmp_num_pool;
-        g_glt_cache.NumPart_when_built = NumPart;
-        g_glt_cache.identity_epoch_when_built = g_supply_identity_epoch;
-        g_glt_cache.eligible_type_mask_when_built = desired_pool_mask;
-        g_glt_cache.build_seq = ++g_glt_cache_seq_counter;
-        g_glt_cache.valid = 1;
-        }   /* end fill+install (skipped when the cache allocation failed) */
-
-        h_pool = c_pool; num_pool = tmp_num_pool;
-    }
-    /* Both branches converge here, so this poll is reached by every rank: it drains a
-     * rank-local supply-cache allocation failure into an all-rank controlled stop
-     * BEFORE anything below dereferences the pool. */
-    gizmo_exit_bad_stop_if_requested("ghost_exchange:supply_cache_alloc");
-    g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
-
-
     /* The routed walk-export producer (sender export + bounded receiver walk,
-     * collective-safe) fills the send set, reading the same g_glt_cache snapshot as
-     * the rest of this call.  Membership comes from the SSOT accept
+     * collective-safe) fills the send set. Membership comes from the SSOT accept
      * (gx_pair_accept_wrap_and_test), so the only way the set can differ from a full
      * walk is routing COVERAGE, which the per-type node band establishes for every
      * radius policy.
@@ -3023,9 +3050,10 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      * stop. */
     struct ghost_send_set *send_set = &g_send_set;
     struct gx_walk_export_result walk_export_res;
-    gx_walk_export_discover(spec, local_queries, n_local_queries,
-                            num_pool, supply_mask, search_mode,
-                            send_set, &walk_export_res);
+    gx_walk_export_discover(spec, local_queries, device_queries, n_local_queries,
+                            supply_mask, search_mode, send_set, &walk_export_res);
+    const int *h_pool = send_set->j_to_pool ? g_glt_cache.pool : nullptr;
+    const int num_pool = send_set->num_pool;
     const double post_disc_t0 = MPI_Wtime();
     if(walk_export_res.status != GX_WALK_EXPORT_OK) {
         if(ThisTask == 0) {
@@ -3135,11 +3163,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     const bool discrete_hbm = (gizmo_particle_storage_device_reads_in_place() != 0
         && gizmo_gpu_is_host_backend() == 0
         && gizmo_gpu_memory_is_host_coherent() == 0);
-    const bool try_gpu_ti_cert = (!skip_ti_cert && discrete_hbm
+    const bool try_gpu_ti_cert = (h_pool && !skip_ti_cert && discrete_hbm
         && (total_send >= 128
             || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)total_send)));
-    if(!send_list_usable) {
-        /* Rejected above: a stop is requested and drains at the next all-rank poll. */
+    if(!send_list_usable || !h_pool) {
+        /* The sparse receiver already drifted and exact-tested these particle
+         * indices. It needs neither remapping nor another device clock poll. */
     } else if(skip_ti_cert || try_gpu_ti_cert) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_send))
@@ -3175,11 +3204,14 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      * peers alike, so there is no separate provenance exchange. === */
     const bool piggyback_import_home = (import_rec != NULL);
     int unpacked_on_device = 0;
-    int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
+    const size_t home_slots = (size_t)std::max(total_recv, 1);
+    int *recv_home_idx = (int *)malloc(home_slots * sizeof(int));
+    // One ownership block for the rank map and all four MPI count/offset arrays.
+    int *recv_home_rank = (int *)malloc((home_slots + 4 * (size_t)NTask) * sizeof(int));
     /* No provenance array is a local failure: it never changes the wire format (that follows the import
        mode alone) and drains at the all-rank poll ahead of the first post (the folded payload probe for a
        compact import, capacity_rd otherwise). */
-    if(!recv_home_idx && gizmo_controlled_stop_local_reason() == NULL) {
+    if((!recv_home_idx || !recv_home_rank) && gizmo_controlled_stop_local_reason() == NULL) {
         gizmo_request_controlled_stop(90009004, "ghost_exchange (request-driven): no memory for the import provenance",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
@@ -3250,7 +3282,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
 
     /* Provenance maps (the owner indices arrived with the payload, or on tag 330 alongside it). */
-    ghost_home_rank_map = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
+    ghost_home_rank_map = recv_home_rank;
     ghost_home_index_map = recv_home_idx;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)total_recv))
@@ -3261,10 +3293,10 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         }
     }
     /* Preserve comm maps for reverse Alltoallv (ghost writeback). */
-    ghost_wb_recv_count = (int *) malloc(NTask * sizeof(int));
-    ghost_wb_recv_disp  = (int *) malloc(NTask * sizeof(int));
-    ghost_wb_send_count = (int *) malloc(NTask * sizeof(int));
-    ghost_wb_send_disp  = (int *) malloc(NTask * sizeof(int));
+    ghost_wb_recv_count = recv_home_rank + home_slots;
+    ghost_wb_recv_disp = ghost_wb_recv_count + NTask;
+    ghost_wb_send_count = ghost_wb_recv_disp + NTask;
+    ghost_wb_send_disp = ghost_wb_send_count + NTask;
     memcpy(ghost_wb_recv_count, recv_count, NTask * sizeof(int));
     memcpy(ghost_wb_recv_disp,  recv_disp,  NTask * sizeof(int));
     memcpy(ghost_wb_send_count, send_count, NTask * sizeof(int));
@@ -3296,7 +3328,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
            gathered; it is reported when it is real and omitted when it is not, rather than
            printed as a placeholder. */
         PRINT_STATUS("Ghost exchange (request-driven, %s, %s): rank 0 holds %d local + %d ghost "
-                     "from %d queries; supply pool %d  [%.4f s]",
+                     "from %d queries; supply slots %d  [%.4f s]",
                      (spec->caller_name ? spec->caller_name : "?"),
                      (search_mode == NGB_SEARCH_ONEWAY ? "ONEWAY" : "SYMMETRIC"),
                      NumPart_before_ghost, NumGhostParticles,
@@ -3306,15 +3338,10 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      * the request-driven path by construction since per-particle accept ran
      * before pack — provides direct A/B vs the legacy tile-overlap waste). */
 
-    /* Cleanup local. mymalloc requires LIFO free order. Tile/BVH/pool/
-     * compact_xyzh/pool_types are now owned by g_glt_cache (malloc-backed)
-     * and outlive this frame; do NOT free them here. They're freed at
-     * cache invalidation (drift / domain_decomp hooks) via glt_cache_free. */
     g_gx_corridor_diag.post_pay += MPI_Wtime() - post_pay_t0;
     g_gx_corridor_diag.caller_s[caller_class] += MPI_Wtime() - caller_t0;
     free(send_home_idx);
     free(local_queries);
-    (void)from_cache;
     if(NumGhostParticles > 0 && !unpacked_on_device) {
         gpu_particles_arena_prefetch_range_to_device(NumPart_before_ghost, NumGhostParticles,
                                                      (supply_mask & GHOST_TYPE_0) != 0);
@@ -3391,10 +3418,7 @@ void ghost_exchange_cleanup(void)
     /* Free ghost provenance map */
     if(ghost_home_rank_map)  { free(ghost_home_rank_map);  ghost_home_rank_map = NULL; }
     if(ghost_home_index_map) { free(ghost_home_index_map); ghost_home_index_map = NULL; }
-    if(ghost_wb_recv_count)  { free(ghost_wb_recv_count);  ghost_wb_recv_count = NULL; }
-    if(ghost_wb_recv_disp)   { free(ghost_wb_recv_disp);   ghost_wb_recv_disp = NULL; }
-    if(ghost_wb_send_count)  { free(ghost_wb_send_count);  ghost_wb_send_count = NULL; }
-    if(ghost_wb_send_disp)   { free(ghost_wb_send_disp);   ghost_wb_send_disp = NULL; }
+    ghost_wb_recv_count = ghost_wb_recv_disp = ghost_wb_send_count = ghost_wb_send_disp = NULL;
     if(ghost_send_home_idx)  { free(ghost_send_home_idx);  ghost_send_home_idx = NULL; }
     ghost_send_set_free(&ghost_send_home_set);
     ghost_send_home_count = 0;
@@ -3513,8 +3537,6 @@ void ghost_pool_discard_parked(void)
     gx_corridor_plan_discard_parked();
     if(!g_parked_pool.parked) {return;}
     free(g_parked_pool.home_rank); free(g_parked_pool.home_index);
-    free(g_parked_pool.recv_count); free(g_parked_pool.recv_disp);
-    free(g_parked_pool.send_count); free(g_parked_pool.send_disp);
     free(g_parked_pool.send_home_idx);
     ghost_send_set_free(&g_parked_pool.send_home_set);
     g_parked_active_peers.clear();
@@ -4358,7 +4380,7 @@ static int gx_plan_ensure_dev_flat(GhostStridePlan &plan, int c_idx, const int *
     plan.dev_flat_built[c_idx] = 1;
     return 1;
 }
-static int gx_stride_ensure_dev_flat(int c_idx, const int *sflat, int tot_send, const int *rflat, int tot_recv)
+[[maybe_unused]] static int gx_stride_ensure_dev_flat(int c_idx, const int *sflat, int tot_send, const int *rflat, int tot_recv)
 {
     return gx_plan_ensure_dev_flat(g_stride_plan, c_idx, sflat, tot_send, rflat, tot_recv);
 }
