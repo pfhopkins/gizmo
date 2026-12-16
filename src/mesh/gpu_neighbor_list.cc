@@ -1180,10 +1180,10 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
             fbd[qi] = 0;
             if(an) {
                 Kokkos::atomic_store(statusd, an);
-            } else if(fb >= 2 && can_retry) {
+            } else if(fb == 2 && can_retry) {
                 retry_rows[Kokkos::atomic_fetch_add(statusd + 2, 1)] = qi;
-                if(fb == 3) {Kokkos::atomic_inc(statusd + 3);}
             } else if(fb) {
+                if(fb == 3) {Kokkos::atomic_inc(statusd + 3);}
                 fbd[qi] = 1;
                 Kokkos::atomic_inc(statusd + 1);
             } else {
