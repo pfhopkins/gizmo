@@ -519,6 +519,12 @@ static int force_exchange_pseudodata_total_leaves(int segments);
 static int force_exchange_pseudodata_preflight_local(int total_leaves);
 static std::vector<GpuPseudoTopNode> pseudo_top_pending;
 
+/* LET borrows the staged geometry between pseudo issue and complete. */
+const GpuPseudoTopNode *force_exchange_pseudodata_top_geometry()
+{
+    return NTopnodes > 0 && pseudo_top_pending.size() == size_t(NTopnodes) ? pseudo_top_pending.data() : nullptr;
+}
+
 int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;

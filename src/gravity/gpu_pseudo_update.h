@@ -160,4 +160,8 @@ int gpu_topnode_moment_resum_device(void);
 #endif
 
 
+#ifdef __cplusplus
+const GpuPseudoTopNode *force_exchange_pseudodata_top_geometry();
+#endif
+
 #endif /* GIZMO_GPU_PSEUDO_UPDATE_H */

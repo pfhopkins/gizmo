@@ -70,6 +70,8 @@ extern "C" int gpu_force_flag_localnodes(void)
     const int tree_base        = All.TreeNodeIndexBase;
     const int me               = ThisTask;
     const int n_leaves         = NTopleaves;
+    const int n_topnodes       = NTopnodes;
+    if(n_topnodes <= 0 || n_topnodes > Numnodestree || n_topnodes > gpu_gravity_tree_capacity()) {return 1;}
     unsigned int *bitflags_soa = soa->bitflags;
     const int    *father_soa   = soa->father;
     struct NODE  *nodes        = Nodes_base;
@@ -94,14 +96,14 @@ extern "C" int gpu_force_flag_localnodes(void)
         printf("gpu_force_flag_localnodes: fence label alloc failed\n");
         return 1;
     }
-    int launch_ok = 1;
+    int launch_ok = 1, invalid = 0;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
-        Kokkos::parallel_for("flag_localnodes",
+        Kokkos::parallel_reduce("flag_localnodes",
                              Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
-                             KOKKOS_LAMBDA(int i) {
+                             KOKKOS_LAMBDA(int i, int &bad) {
             const int k_abs = dni[i];
-            if(k_abs < tree_base) {return;}
+            if(k_abs < tree_base || k_abs - tree_base >= n_topnodes) {bad = 1; return;}
             const int is_local = (dtask[i] == me);
             const unsigned int leaf_bits = TOPLEVEL_BIT  | (is_local ? DEPENDS_BIT : 0u);
             const unsigned int anc_bits  = ANCESTOR_BITS | (is_local ? DEPENDS_BIT : 0u);
@@ -110,11 +112,12 @@ extern "C" int gpu_force_flag_localnodes(void)
             int p_abs = father_soa[k0];
             while(p_abs >= tree_base) {
                 const int k = p_abs - tree_base;
+                if(k >= n_topnodes) {bad = 1; return;}
                 const unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], anc_bits);
                 if((old & anc_bits) == anc_bits) {break;}
                 p_abs = father_soa[k];
             }
-        });
+        }, Kokkos::Max<int>(invalid));
     } catch(const std::exception &e) {
         printf("gpu_force_flag_localnodes: launch failed: %s\n", e.what());
         launch_ok = 0;
@@ -147,7 +150,7 @@ extern "C" int gpu_force_flag_localnodes(void)
         }
         return 1;
     }
-    if(!launch_ok) {
+    if(invalid > 0 || !launch_ok) {
         (void) gizmo_gpu_check_last_error("gpu_force_flag_localnodes", n_leaves);
         return 1;
     }
@@ -348,6 +351,7 @@ int gpu_exchange_pseudo_top_slice(GpuPseudoTopNode *host, int write)
                 auto &record = dev[k];
                 record.publish = false;
                 record.node.len = m.len[k];
+                for(int d = 0; d < 3; ++d) {record.node.center[d] = m.center[k][d];}
                 record.node.Ti_current = m.node_ti[k];
                 gpu_tree_soa_moments_to_aos(m, record.node, record.ext, k);
                 for(int t = 0; t < 6; ++t) {record.ext.hmax_per_type[t] = m.hmax_per_type[(size_t)k * 6 + t];}
@@ -1423,11 +1427,11 @@ extern "C" int gpu_topnode_moment_resum_device(void)
             if(g_topnode_resum_pool.d_out) {gizmo_gpu_free_device(g_topnode_resum_pool.d_out);}
             g_topnode_resum_pool.d_out = p; g_topnode_resum_pool.out_cap = need_out;
         }
-        if(g_topnode_resum_pool.staged_pin_cap < nent) {
+        if(g_topnode_resum_pool.staged_pin_cap < need_out) {
             struct TopnodeResumStaged *p = (struct TopnodeResumStaged *)gizmo_gpu_alloc_pinned_host(need_out, "topnode_resum_staged_pin");
             if(!p) {return 1;}
             if(g_topnode_resum_pool.h_staged_pin) {gizmo_gpu_free_pinned_host(g_topnode_resum_pool.h_staged_pin);}
-            g_topnode_resum_pool.h_staged_pin = p; g_topnode_resum_pool.staged_pin_cap = nent;
+            g_topnode_resum_pool.h_staged_pin = p; g_topnode_resum_pool.staged_pin_cap = need_out;
         }
         void *d_entries = g_topnode_resum_pool.d_entries;
         void *d_excess  = g_topnode_resum_pool.d_excess;
@@ -2992,17 +2996,20 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
     const long long foreign_hi   = foreign_lo + (long long) AllocatedForeignNodes;
     const long long mirror_hi    = tree_base_ll + (long long) gpu_gravity_tree_capacity();
     const long long sidecar_hi   = foreign_lo + (long long) soa->foreign_leaf_cap;
+    int next_block = 0;
     for(int a = 0; a < n_peers; a++) {
         const struct let_install_dev_peer &p = peers_host[a];
         if(p.stream_off < 0 || p.span < 0 || p.rcount < 0 ||
            (size_t) p.stream_off > recv_bytes ||
            (size_t) p.span > recv_bytes - (size_t) p.stream_off ||
            (long long) p.rcount > p.span ||
-           p.blk_begin < 0 || p.blk_begin > p.blk_end || p.blk_end > n_blocks) {
+           p.blk_begin != next_block || p.blk_begin > p.blk_end || p.blk_end > n_blocks) {
             if(bad_peer_out) {*bad_peer_out = a;}
             return -4;
         }
+        next_block = p.blk_end;
     }
+    if(next_block != n_blocks) {return -4;}
     for(int b = 0; b < n_blocks; b++) {
         const struct let_install_dev_block &blk = blocks_host[b];
         if(blk.peer_idx < 0 || blk.peer_idx >= n_peers) {
@@ -3031,10 +3038,12 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
     for(int b = 0; b < n_blocks; b++) {
         const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
         if(cnt > 0) {
-            const size_t end_r = blocks_host[b].rid_off + (size_t) cnt;
+            if(blocks_host[b].rid_off > size_t(-1) - size_t(cnt)) {return -4;}
+            const size_t end_r = blocks_host[b].rid_off + size_t(cnt);
             if(end_r > rid_total_nodes) {rid_total_nodes = end_r;}
         }
     }
+    if(rid_total_nodes > recv_bytes) {return -4;}  /* At least one kind byte per staged record. */
     const int stage_rid = (track_rid && rid_total_nodes > 0) ? 1 : 0;
 
     /* Host staging declared OUTSIDE try so catch fences before any destructor runs. */
@@ -3328,8 +3337,14 @@ long long gpu_let_install_direct_chunks(const unsigned char *buf, size_t bytes,
 int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, bool has_subtree)
 {
     if(!count) {return 1;}
+    if(!pairs || count < 0 || base != All.TreeNodeIndexBase) {return 0;}
+    for(int i = 0; i < count; ++i) {
+        const int64_t k = int64_t(pairs[2ULL * i]) - base;
+        if(k < 0 || k >= NTopnodes || k >= Numnodestree) {return 0;}
+    }
     const auto *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->sibling || !soa->nextnode || (has_subtree && !soa->N_part)) {return 0;}
+    if(!soa || Numnodestree > gpu_gravity_tree_capacity() || !soa->sibling ||
+       !soa->nextnode || (has_subtree && !soa->N_part)) {return 0;}
     using DevSpace = GIZMO_KOKKOS_DEVICE_SPACE;
     using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     Kokkos::DefaultExecutionSpace ex;
@@ -3342,13 +3357,13 @@ int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, boo
         const long *npart = soa->N_part;
         int *next = soa->nextnode;
         Kokkos::parallel_for("let_direct_topleaves", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int i) {
-            const int k = device(2 * i) - base;
-            if(redirect) {next[k] = device(2 * i + 1);}
+            const int k = device(2ULL * i) - base;
+            if(redirect) {next[k] = device(2ULL * i + 1);}
             else if(has_subtree) {
                 const long n = npart[k];
-                device(2 * i + 1) = (next[k] >= 0 && next[k] != sibling[k]) ? (n > 0 ? int(n) : 1) : 0;
+                device(2ULL * i + 1) = (next[k] >= 0 && next[k] != sibling[k]) ? (n > 0 ? int(n) : 1) : 0;
             }
-            else {device(2 * i + 1) = sibling[k];}
+            else {device(2ULL * i + 1) = sibling[k];}
         });
         if(!redirect) {Kokkos::deep_copy(ex, host, device);}
         ex.fence();
