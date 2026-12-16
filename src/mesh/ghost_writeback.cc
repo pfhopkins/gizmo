@@ -102,6 +102,14 @@ struct HydroReversePeer {
     int count[hydro_reverse_callbacks];
     int offset[hydro_reverse_callbacks];
 };
+/* The reverse count message, exchanged both ways with every active peer.  A (peer, callback) stream from A
+   to B is cut into slices of min(A.send_cap, B.recv_cap) records on both ends, whatever transport either
+   side picks, so the MPI message boundaries always agree. */
+struct HydroReverseHeader {
+    int count[hydro_reverse_callbacks];
+    int send_cap;   // largest uncut stream slice whose round still fits this rank's send window
+    int recv_cap;   // the same for its receive window, from the forward ghost counts that bound each stream
+};
 
 struct HydroReverseBuffers {
     HydroReverseBuffer<unsigned int> seen;
@@ -109,6 +117,7 @@ struct HydroReverseBuffers {
     HydroReverseBuffer<int> compact[hydro_reverse_callbacks];
     HydroReverseBuffer<HydroReversePeer> peers;
     HydroReverseBuffer<uint64_t> order;
+    HydroReverseBuffer<HydroReverseRecord> stage_send, stage_recv;   // multi-round window staging only
     char *send = nullptr;
     char *recv = nullptr;
     size_t send_cap = 0, recv_cap = 0;
@@ -116,6 +125,8 @@ struct HydroReverseBuffers {
     unsigned int generation = 0;
     bool active = false;
     std::vector<HydroReversePeer> send_peers, recv_peers;
+    std::vector<HydroReverseHeader> send_head, recv_head;
+    std::vector<int> send_slice, recv_slice;   // agreed per-peer slice (records) of each stream
     std::vector<MPI_Request> requests;
     std::vector<MPI_Status> statuses;
     std::vector<int> host_rows;          // a small exchange's touched rows, counted per peer on the host
@@ -164,6 +175,26 @@ KOKKOS_INLINE_FUNCTION int hydro_reverse_lower_bound(const int *ids, int n, int 
     return lo;
 }
 
+/* Largest per-stream slice s with sum_i min(size_i, s) <= budget, or INT_MAX when every stream fits
+   uncut.  O(n log n), and only past the sum test, i.e. only when one window round cannot hold it all. */
+int hydro_reverse_stream_cap(std::vector<long long> &sizes, long long budget)
+{
+    long long total = 0;
+    for(long long n : sizes) {total += n;}
+    if(total <= budget) {return INT_MAX;}
+    std::sort(sizes.begin(), sizes.end());
+    long long below = 0;   // sum of the streams already known to fit uncut
+    const size_t k = sizes.size();
+    for(size_t i = 0; i < k; ++i) {
+        const long long level = (budget - below) / (long long)(k - i);   // every remaining stream cut to this
+        if(level < sizes[i]) {return (int)std::max(1LL, level);}
+        below += sizes[i];
+    }
+    return INT_MAX;
+}
+
+int hydro_reverse_rounds(int count, int slice) {return count <= 0 ? 0 : 1 + (count - 1) / slice;}
+
 int hydro_reverse_prefix(std::vector<HydroReversePeer> &peers)
 {
     int total = 0;
@@ -203,9 +234,16 @@ void ghost_writeback_hydro_device_begin() try
     Kokkos::deep_copy(exec, wire.counter, 0);
     if(wire.epoch != epoch || wire.owner.extent(0) < (size_t)n) {
         hydro_reverse_reserve(wire.owner, n, "hydro_reverse_provenance");
-        hydro_reverse_require(gizmo_gpu_copy_to_device_staged(wire.owner.data(), ghost_get_home_index(),
-                                                            (size_t)n * sizeof(int)),
-                              "hydro reverse could not publish owner provenance");
+        /* An import that delivered its owner indices on the device (OTH-06 D3) publishes them there:
+           a device copy instead of a host upload. */
+        if(const int *device_home = ghost_get_home_index_device()) {
+            Kokkos::deep_copy(exec, HydroReverseSlice<int>(wire.owner.data(), n),
+                              Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(device_home, n));
+        } else {
+            hydro_reverse_require(gizmo_gpu_copy_to_device_staged(wire.owner.data(), ghost_get_home_index(),
+                                                                (size_t)n * sizeof(int)),
+                                  "hydro reverse could not publish owner provenance");
+        }
         wire.epoch = epoch;
     }
     const int base = ghost_get_num_local();
@@ -366,31 +404,102 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
         exec.fence("hydro reverse counts ready");
     }
 
+    /* OTH-06 D3: the payload moves through the fixed GPU-direct windows (no grow_mpi_direct slab).  Each
+       rank caps the stream slice its own windows can take in one round: send from its exact counts, receive
+       from the forward ghost counts that bound every incoming stream.  The caps ride in the count message,
+       now exchanged both ways with every active peer (the peer set is symmetric), so both ends of a stream
+       cut it at min(sender send_cap, receiver recv_cap) whatever transport either picks: the MPI message
+       boundaries always agree.  When a rank's whole exchange fits a window its caps are INT_MAX, so sparse
+       traffic never cuts and runs as one round straight in the windows. */
+    constexpr size_t record_bytes = sizeof(HydroReverseRecord);
+    const long long window_records = (long long)(GIZMO_LET_WINDOW_BYTES / record_bytes);
+    {
+        std::vector<long long> sizes;
+        long long send_total = 0, recv_bound = 0;
+        for(int peer = 0; peer < n_peers; ++peer) {
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                send_total += wire.send_peers[peer].count[cb];
+                recv_bound += wire.recv_peers[peer].ghost_count;
+            }
+        }
+        int send_cap = INT_MAX, recv_cap = INT_MAX;
+        if(send_total > window_records) {
+            for(const auto &peer : wire.send_peers) {
+                for(int n : peer.count) {if(n) {sizes.push_back(n);}}
+            }
+            send_cap = hydro_reverse_stream_cap(sizes, window_records);
+        }
+        if(recv_bound > window_records) {
+            sizes.clear();
+            for(const auto &peer : wire.recv_peers) {
+                for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {if(peer.ghost_count) {sizes.push_back(peer.ghost_count);}}
+            }
+            recv_cap = hydro_reverse_stream_cap(sizes, window_records);
+        }
+        wire.send_head.resize(n_peers);
+        wire.recv_head.resize(n_peers);
+        for(int peer = 0; peer < n_peers; ++peer) {
+            auto &head = wire.send_head[peer];
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {head.count[cb] = wire.send_peers[peer].count[cb];}
+            head.send_cap = send_cap;
+            head.recv_cap = recv_cap;
+        }
+    }
+    constexpr int header_ints = (int)(sizeof(HydroReverseHeader) / sizeof(int));
+    static_assert(sizeof(HydroReverseHeader) == header_ints * sizeof(int), "hydro reverse header is not int-packed");
     int n_req = 0;
     auto *requests = wire.requests.data();
     auto *statuses = wire.statuses.data();
     for(int peer = 0; peer < n_peers; ++peer) {
-        const int rank = ranks[peer];
-        if(forward_send[rank]) {
-            hydro_reverse_require(MPI_Irecv(wire.recv_peers[peer].count, hydro_reverse_callbacks, MPI_INT,
-                                            rank, hydro_reverse_count_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                                  "hydro reverse count receive failed");
-        }
-        if(forward_recv[rank]) {
-            hydro_reverse_require(MPI_Isend(wire.send_peers[peer].count, hydro_reverse_callbacks, MPI_INT,
-                                            rank, hydro_reverse_count_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                                  "hydro reverse count send failed");
-        }
+        hydro_reverse_require(MPI_Irecv(&wire.recv_head[peer], header_ints, MPI_INT, ranks[peer], hydro_reverse_count_tag,
+                                        MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                              "hydro reverse count receive failed");
+    }
+    for(int peer = 0; peer < n_peers; ++peer) {
+        hydro_reverse_require(MPI_Isend(&wire.send_head[peer], header_ints, MPI_INT, ranks[peer], hydro_reverse_count_tag,
+                                        MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                              "hydro reverse count send failed");
     }
     hydro_reverse_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS, "hydro reverse count exchange failed");
+    wire.send_slice.resize(n_peers);
+    wire.recv_slice.resize(n_peers);
+    int rounds = 0;
+    for(int peer = 0; peer < n_peers; ++peer) {
+        const auto &in = wire.recv_head[peer];
+        const auto &out = wire.send_head[peer];
+        hydro_reverse_require(in.send_cap > 0 && in.recv_cap > 0, "hydro reverse invalid peer slice cap");
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {wire.recv_peers[peer].count[cb] = in.count[cb];}
+        wire.send_slice[peer] = std::min(out.send_cap, in.recv_cap);
+        wire.recv_slice[peer] = std::min(in.send_cap, out.recv_cap);
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            rounds = std::max(rounds, hydro_reverse_rounds(wire.send_peers[peer].count[cb], wire.send_slice[peer]));
+            rounds = std::max(rounds, hydro_reverse_rounds(in.count[cb], wire.recv_slice[peer]));
+        }
+    }
     const int ns = hydro_reverse_prefix(wire.send_peers);
     const int nr = hydro_reverse_prefix(wire.recv_peers);
     hydro_reverse_require((long long)ns == n_touched_ll, "hydro reverse lost touched ghosts");
+    /* One round (the common case) packs and receives in the windows directly.  More rounds pack and
+       assemble in transient device staging at the very same offsets, so the received records, their sort
+       keys and the commit are identical to a single exchange.  A rank without windows exchanges the same
+       slices in place in its grow_mpi_direct slabs. */
+    GizmoLetMpiWindows windows = {};
+    const bool on_window = gizmo_gpu_let_mpi_windows(&windows) != 0;
+    const bool window_direct = on_window && rounds <= 1;
+    char *send_base = nullptr, *recv_base = nullptr;
     if(ns) {
-        hydro_reverse_require(gizmo_gpu_grow_mpi_direct(wire.send, wire.send_cap, (size_t)ns * sizeof(HydroReverseRecord),
-                                                       "hydro_reverse_send"), "hydro reverse cannot reserve its send slab");
+        if(window_direct) {
+            send_base = reinterpret_cast<char *>(windows.send[0]);
+        } else if(on_window) {
+            hydro_reverse_reserve(wire.stage_send, ns, "hydro_reverse_stage_send");
+            send_base = reinterpret_cast<char *>(wire.stage_send.data());
+        } else {
+            hydro_reverse_require(gizmo_gpu_grow_mpi_direct(wire.send, wire.send_cap, (size_t)ns * record_bytes,
+                                                           "hydro_reverse_send"), "hydro reverse cannot reserve its send slab");
+            send_base = wire.send;
+        }
         Kokkos::deep_copy(exec, device_peers, host_peers);
-        auto *send = reinterpret_cast<HydroReverseRecord *>(wire.send);
+        auto *send = reinterpret_cast<HydroReverseRecord *>(send_base);
         const int *owners = wire.owner.data();
         for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
             const int n = n_compact[cb];
@@ -416,52 +525,113 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
                     send[i] = record;
                 });
         }
-        exec.fence("hydro reverse payload ready");
     }
+    /* Payload packed, and no earlier phase's kernel still reads a receive window, before MPI. */
+    if(ns || (nr && on_window)) {exec.fence("hydro reverse payload ready");}
     particle_arena::device_end(phase);
     if(nr) {
-        hydro_reverse_require(gizmo_gpu_grow_mpi_direct(wire.recv, wire.recv_cap, (size_t)nr * sizeof(HydroReverseRecord),
-                                                       "hydro_reverse_recv"), "hydro reverse cannot reserve its receive slab");
-    }
-    n_req = 0;
-    for(int peer = 0; peer < n_peers; ++peer) {
-        const auto &receive = wire.recv_peers[peer];
-        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-            if(!receive.count[cb]) {continue;}
-            hydro_reverse_require(MPI_Irecv(wire.recv + (size_t)receive.offset[cb] * sizeof(HydroReverseRecord),
-                                            receive.count[cb] * (int)sizeof(HydroReverseRecord), MPI_BYTE, ranks[peer],
-                                            hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                                  "hydro reverse device receive failed");
+        if(window_direct) {
+            recv_base = reinterpret_cast<char *>(windows.recv[0]);
+        } else if(on_window) {
+            hydro_reverse_reserve(wire.stage_recv, nr, "hydro_reverse_stage_recv");
+            recv_base = reinterpret_cast<char *>(wire.stage_recv.data());
+        } else {
+            hydro_reverse_require(gizmo_gpu_grow_mpi_direct(wire.recv, wire.recv_cap, (size_t)nr * record_bytes,
+                                                           "hydro_reverse_recv"), "hydro reverse cannot reserve its receive slab");
+            recv_base = wire.recv;
         }
     }
-    for(int peer = 0; peer < n_peers; ++peer) {
-        const auto &send = wire.send_peers[peer];
-        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-            if(!send.count[cb]) {continue;}
-            hydro_reverse_require(MPI_Isend(wire.send + (size_t)send.offset[cb] * sizeof(HydroReverseRecord),
-                                            send.count[cb] * (int)sizeof(HydroReverseRecord), MPI_BYTE, ranks[peer],
-                                            hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                                  "hydro reverse device send failed");
-        }
-    }
-    hydro_reverse_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS, "hydro reverse payload exchange failed");
     bool received_wakeups = false;
-    for(int peer = 0, r = 0; peer < n_peers; ++peer) {
-        received_wakeups |= wire.recv_peers[peer].count[0] > 0;
-        for(int n : wire.recv_peers[peer].count) {
-            if(!n) {continue;}
-            int bytes = 0;
-            hydro_reverse_require(MPI_Get_count(&statuses[r], MPI_BYTE, &bytes) == MPI_SUCCESS
-                                  && statuses[r].MPI_SOURCE == ranks[peer] && statuses[r].MPI_TAG == hydro_reverse_payload_tag
-                                  && bytes == n * (int)sizeof(HydroReverseRecord), "hydro reverse invalid payload length");
-            ++r;
+    for(int peer = 0; peer < n_peers; ++peer) {received_wakeups |= wire.recv_peers[peer].count[0] > 0;}
+    /* One exchange round: slice [r*slice, ...) of every (peer, callback) stream, receives posted first.
+       In a staged multi-round exchange the window holds only this round's slices, gathered and scattered
+       on the device; otherwise each slice moves in place at its final offset. */
+    const bool staged_rounds = on_window && !window_direct;
+    const int n_rounds = window_direct ? std::min(rounds, 1) : rounds;
+    for(int r = 0; r < n_rounds; ++r) {
+        char *send_win = staged_rounds ? reinterpret_cast<char *>(windows.send[r & 1]) : send_base;
+        char *recv_win = staged_rounds ? reinterpret_cast<char *>(windows.recv[r & 1]) : recv_base;
+        auto stream_slice = [&](int count, int offset, int slice, int &first, int &n, int &at, size_t &cursor) {
+            const long long begin = (long long)r * slice;
+            first = (int)std::min<long long>(begin, count);
+            n = (int)std::min<long long>(count - first, slice);
+            if(!staged_rounds) {at = offset + first; return;}
+            at = (int)cursor;
+            cursor += (size_t)n;
+            hydro_reverse_require(cursor <= (size_t)window_records, "hydro reverse window round overflows");
+        };
+        if(staged_rounds) {
+            size_t out = 0;
+            for(int peer = 0; peer < n_peers; ++peer) {
+                const auto &send = wire.send_peers[peer];
+                for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                    int first, n, at;
+                    stream_slice(send.count[cb], send.offset[cb], wire.send_slice[peer], first, n, at, out);
+                    if(n <= 0) {continue;}
+                    Kokkos::deep_copy(exec, HydroReverseSlice<HydroReverseRecord>(reinterpret_cast<HydroReverseRecord *>(send_win) + at, n),
+                                      HydroReverseSlice<HydroReverseRecord>(wire.stage_send.data() + send.offset[cb] + first, n));
+                }
+            }
+            exec.fence("hydro reverse window round ready");
         }
+        n_req = 0;
+        size_t in = 0, out = 0;
+        for(int peer = 0; peer < n_peers; ++peer) {
+            const auto &receive = wire.recv_peers[peer];
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                int first, n, at;
+                stream_slice(receive.count[cb], receive.offset[cb], wire.recv_slice[peer], first, n, at, in);
+                if(n <= 0) {continue;}
+                hydro_reverse_require(MPI_Irecv(recv_win + (size_t)at * record_bytes,
+                                                n * (int)record_bytes, MPI_BYTE, ranks[peer],
+                                                hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                                      "hydro reverse device receive failed");
+            }
+        }
+        const int n_recv_req = n_req;
+        for(int peer = 0; peer < n_peers; ++peer) {
+            const auto &send = wire.send_peers[peer];
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                int first, n, at;
+                stream_slice(send.count[cb], send.offset[cb], wire.send_slice[peer], first, n, at, out);
+                if(n <= 0) {continue;}
+                hydro_reverse_require(MPI_Isend(send_win + (size_t)at * record_bytes,
+                                                n * (int)record_bytes, MPI_BYTE, ranks[peer],
+                                                hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                                      "hydro reverse device send failed");
+            }
+        }
+        hydro_reverse_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS, "hydro reverse payload exchange failed");
+        int q = 0;
+        size_t back = 0;
+        for(int peer = 0; peer < n_peers; ++peer) {
+            const auto &receive = wire.recv_peers[peer];
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                int first, n, at;
+                stream_slice(receive.count[cb], receive.offset[cb], wire.recv_slice[peer], first, n, at, back);
+                if(n <= 0) {continue;}
+                int bytes = 0;
+                hydro_reverse_require(q < n_recv_req && MPI_Get_count(&statuses[q], MPI_BYTE, &bytes) == MPI_SUCCESS
+                                      && statuses[q].MPI_SOURCE == ranks[peer] && statuses[q].MPI_TAG == hydro_reverse_payload_tag
+                                      && bytes == n * (int)record_bytes, "hydro reverse invalid payload length");
+                ++q;
+                if(staged_rounds) {
+                    Kokkos::deep_copy(exec, HydroReverseSlice<HydroReverseRecord>(wire.stage_recv.data() + receive.offset[cb] + first, n),
+                                      HydroReverseSlice<HydroReverseRecord>(reinterpret_cast<HydroReverseRecord *>(recv_win) + at, n));
+                }
+            }
+        }
+        if(staged_rounds) {exec.fence("hydro reverse window round drained");}
     }
-    if(nr == 0) {return;}
+    ghost_exchange_note_reverse_window(on_window ? 1 : 0, n_rounds, (long long)ns * (long long)record_bytes);
+    /* Multi-round staging is transient: not held in HBM between exchanges (the receive side lives until
+       the owner commit below has drained). */
+    if(staged_rounds) {wire.stage_send = {};}
+    if(nr == 0) {wire.stage_recv = {}; return;}
 
     hydro_reverse_reserve(wire.order, nr, "hydro_reverse_owner_order");
     auto *keys = wire.order.data();
-    const auto *records = reinterpret_cast<const HydroReverseRecord *>(wire.recv);
+    const auto *records = reinterpret_cast<const HydroReverseRecord *>(recv_base);
     int bad_owner = 0;
     const int owner_gas_end = N_gas;
     auto validation = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM), 0, "hydro_reverse_validate");
@@ -536,6 +706,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
         }
     }
     if(received_wakeups) {NeedToWakeupParticles_local = 1;}
+    if(staged_rounds) {wire.stage_recv = {};}
 } catch(...) {
     gizmo_fatal_hard_exit_reviewed(90009004, "hydro reverse device exchange failed",
                                    __FILE__, __LINE__, __FUNCTION__);

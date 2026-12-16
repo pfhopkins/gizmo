@@ -1431,9 +1431,16 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
 }
 
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
+/* A slot of the wire is the record followed by transport bytes (the import's owner index, OTH-06 D3):
+   records sit at a stride of rb, which keeps their alignment. */
+static inline bool corridor_import_stride_ok(size_t rb)
+{
+    return rb >= sizeof(struct corridor_import_payload) && rb % alignof(struct corridor_import_payload) == 0;
+}
+
 int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct corridor_import_payload)
+    if(!corridor_import_stride_ok(rb)
        || !gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()) {
         return 0;
@@ -1445,15 +1452,15 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
     const auto *C_d = phase.cell;
     const int ngas = N_gas;
     const int ntot = NumPart;
-    auto *dst_arr = reinterpret_cast<struct corridor_import_payload *>(d_buf);
     try {
         Kokkos::parallel_for("corridor_import_pack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
+                auto *dst = reinterpret_cast<struct corridor_import_payload *>(d_buf + (size_t)k * rb);
                 const int s = d_slots[k];
-                if(s < 0 || s >= ntot) { memset(&dst_arr[k], 0, sizeof(dst_arr[k])); return; }
+                if(s < 0 || s >= ntot) { memset(dst, 0, sizeof(*dst)); return; }
                 struct corridor_import_payload rec;
                 corridor_import_pack_one(P_d, C_d, ngas, s, rec);
-                memcpy(&dst_arr[k], &rec, sizeof(rec));
+                memcpy(dst, &rec, sizeof(rec));
             });
         device_end(phase);
         Kokkos::fence("corridor_import_pack_dev_fence");
@@ -1476,7 +1483,7 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
 int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                   const int * /*h_slots*/, int /*class_id*/)
 {
-    if(rb != sizeof(struct corridor_import_payload)
+    if(!corridor_import_stride_ok(rb)
        || !gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()) {
         return 0;
@@ -1491,13 +1498,13 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
      * so destination slots live in [NumPart_before_ghost, All.MaxPart) (already capacity-checked). */
     const int max_p = All.MaxPart;
     const int max_c = All.MaxPartGas;
-    const auto *src_arr = reinterpret_cast<const struct corridor_import_payload *>(d_buf);
     try {
         Kokkos::parallel_for("corridor_import_unpack_dev", Kokkos::RangePolicy<>(0, n),
             KOKKOS_LAMBDA(const int k) {
                 const int s = d_slots[k];
                 if(s < 0 || s >= max_p) { return; }
-                corridor_import_unpack_one(P_d, C_d, max_c, s, src_arr[k]);
+                corridor_import_unpack_one(P_d, C_d, max_c, s,
+                    *reinterpret_cast<const struct corridor_import_payload *>(d_buf + (size_t)k * rb));
             });
         device_end(phase);
     } catch(...) {

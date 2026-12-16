@@ -5855,6 +5855,35 @@ int gx_device_fused_walk_prepare(struct GxDeviceTreeView *out, const char *calle
     return 0;
 }
 
+/* One symmetric receiver leaf: the staging pass and the re-stage after a device drift share it, so a
+ * drifted particle is described exactly as a current one would have been at staging.  The reach is
+ * (radius * j_radius_scale) * safety_factor in exactly the host accept's operation order
+ * (gx_policy_scaled_h): the exact device accept compares against it with a strict test, and a
+ * reassociated product can differ by an ulp and flip a boundary pair. */
+KOKKOS_INLINE_FUNCTION
+static struct gx_recv_leaf_t gx_recv_symmetric_leaf(int j, const struct particle_data *pp, const struct gas_cell_data *cell,
+                                                    unsigned int supply_mask, integertime ti_now,
+                                                    const struct DriftKickTableView &tables,
+                                                    mode_b_radius_policy_t radius_policy,
+                                                    double j_radius_scale, double safety_factor,
+                                                    double growth, double min_kr)
+{
+    struct gx_recv_leaf_t rec{};
+    rec.type = -1;
+    const int type = (int)pp[j].Type;
+    if(type >= 0 && type < 6 && (supply_mask & (1u << type)) && pp[j].Mass > 0) {
+        rec.type = type;
+        rec.motion = particle_motion_envelope(j, pp, cell, ti_now, &tables, rec.pos, &rec.half_width);
+        if(rec.motion == PARTICLE_MOTION_CURRENT) {
+            rec.h = (nlr_particle_symmetric_radius(pp[j], radius_policy) * j_radius_scale) * safety_factor;
+        } else if(rec.motion == PARTICLE_MOTION_BOUNDED) {
+            rec.h = (nlr_particle_symmetric_radius_after_drift_P(j, pp, growth, min_kr, radius_policy) * j_radius_scale)
+                    * safety_factor;
+        }
+    }
+    return rec;
+}
+
 int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n_env,
                             const int *envelope_peer,
                             unsigned int supply_mask, int search_mode,
@@ -6068,24 +6097,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         const int npool = num_pool;
         int *unmap_v = unmapped_d;
         Kokkos::parallel_for("gx_recv_leaf_bounds", num_local, KOKKOS_LAMBDA(int j) {
-            struct gx_recv_leaf_t rec{};
-            rec.type = -1;
-            const int type = (int)pp[j].Type;
-            const bool mass_pos = (pp[j].Mass > 0);
-            if(mass_pos && j2p_v) {
+            if(pp[j].Mass > 0 && j2p_v) {
                 const int ps = j2p_v[j];
                 if(ps < 0 || ps >= npool) {Kokkos::atomic_inc(unmap_v);}
             }
-            if(type >= 0 && type < 6 && (supply_mask & (1u << type)) && mass_pos) {
-                rec.type = type;
-                rec.motion = particle_motion_envelope(j, pp, cell, ti_now, &tables, rec.pos, &rec.half_width);
-                if(rec.motion == PARTICLE_MOTION_CURRENT) {
-                    rec.h = nlr_particle_symmetric_radius(pp[j], radius_policy) * j_reach_scale;
-                } else if(rec.motion == PARTICLE_MOTION_BOUNDED) {
-                    rec.h = nlr_particle_symmetric_radius_after_drift_P(j, pp, growth, min_kr, radius_policy) * j_reach_scale;
-                }
-            }
-            leaf_d[j] = rec;
+            leaf_d[j] = gx_recv_symmetric_leaf(j, pp, cell, supply_mask, ti_now, tables, radius_policy,
+                                               j_radius_scale, safety_factor, growth, min_kr);
         });
         Kokkos::fence();
         gizmo_gpu_check_last_error("gx_recv_symmetric_bounds", num_local);
@@ -6140,6 +6157,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
 
     int status = status_staging_failed ? GX_RECEIVER_FAILED : GX_RECEIVER_COMPLETED;
     const int me = ThisTask;
+    bool used_device_undrift = false;
 
     for(long base = 0; base < n_env && status == GX_RECEIVER_COMPLETED; base += GX_RECV_BATCH) {
         const int nb = (int)((n_env - base < GX_RECV_BATCH) ? (n_env - base) : GX_RECV_BATCH);
@@ -6213,8 +6231,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             Kokkos::deep_copy(Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&batch_undrifted),
                               Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(undrifted_d));
         }
-        const bool exact_gpu_batch = can_exact_gpu_accept && (batch_undrifted == 0);
-            if(batch_undrifted != 0) {g_gx_receiver_last_diag = GX_RECEIVER_DIAG_UNDRIFT;}
+        /* A symmetric batch with behind candidates stays on the device (OTH-06 D3): each sub-pass
+         * drifts its distinct behind candidates through the same drift_particles_batch + dirty mark
+         * the host accept would apply, re-stages their leaves, and accepts exactly on the device.
+         * The drifted set and the accepted set are the host fallback's, so the send set is too. */
+        const bool device_drift_batch = can_exact_gpu_accept && symmetric && batch_undrifted != 0;
+        const bool exact_gpu_batch = can_exact_gpu_accept && (batch_undrifted == 0 || device_drift_batch);
+        if(batch_undrifted != 0 && !device_drift_batch) {g_gx_receiver_last_diag = GX_RECEIVER_DIAG_UNDRIFT;}
 
         Kokkos::deep_copy(UmHostI(counts_h.data(), (size_t)nb),  UmDevI(counts_d, (size_t)nb));
         Kokkos::deep_copy(UmHostI64(offsets_h.data(), (size_t)nb), UmDevI64(offsets_d, (size_t)nb));
@@ -6251,13 +6274,83 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 const int rr0 = r0;
                 const int npool = num_pool;
                 const int smode = search_mode;
+                if(device_drift_batch) {
+                    /* Materialize this sub-pass's candidates (before this sub-pass re-stages anything) and key
+                     * the behind ones of rows from real peers, exactly the host accept's drift set. */
+                    const struct particle_data *pp_v = P;
+                    Kokkos::parallel_for("gx_recv_compact_behind", r1 - r0, KOKKOS_LAMBDA(int t) {
+                        const int b = rr0 + t;
+                        const int n = counts_v[b];
+                        if(n <= 0) {return;}
+                        const int64_t dst = offsets_v[b] - sub_base;
+                        if(n <= stride) {
+                            for(int c = 0; c < n; c++) {pairs_v[dst + c] = scratch_v[(size_t)b * stride + c];}
+                        } else {
+                            /* An earlier sub-pass of this batch may have re-staged drifted leaves, which only
+                             * narrows the walk; pad what it no longer finds so no stale index is read. */
+                            const int m = gx_recv_walk_one(env_v[b], tree_view, supply_mask, node_bounds_d,
+                                                           n_local_nodes, n_topleaves, j_reach_scale, leaf_v,
+                                                           anom_v, nullptr, &pairs_v[dst], n);
+                            for(int c = (m < n ? (m > 0 ? m : 0) : n); c < n; c++) {pairs_v[dst + c] = -1;}
+                        }
+                        const int peer = peer_v[b];
+                        const bool valid_peer = (peer >= 0 && peer != me);
+                        for(int c = 0; c < n; c++) {
+                            const int j = pairs_v[dst + c];
+                            keys_v[dst + c] = (valid_peer && j >= 0 && j < num_local && pp_v[j].Ti_current != ti_now)
+                                ? (uint64_t)(uint32_t)j : UINT64_MAX;
+                        }
+                    });
+                    Kokkos::sort(Kokkos::DefaultExecutionSpace(), UmDevU64(keys_d, (size_t)sub_total));
+                    uint64_t *uniq_v = uniq_keys_d;
+                    int64_t n_behind = 0;
+                    Kokkos::parallel_scan("gx_recv_behind_unique", Kokkos::RangePolicy<Kokkos::IndexType<int64_t>>(0, sub_total),
+                        KOKKOS_LAMBDA(const int64_t k, int64_t &update, const bool final) {
+                            const uint64_t v = keys_v[k];
+                            const int64_t keep = (v != UINT64_MAX && (k == 0 || v != keys_v[k - 1])) ? 1 : 0;
+                            if(final && keep) {uniq_v[update] = v;}
+                            update += keep;
+                        }, n_behind);
+                    if(n_behind > 0) {
+                        try {
+                            if(uniq_keys_h.size() < (size_t)n_behind) {uniq_keys_h.resize((size_t)n_behind);}
+                            if(peer_slots_h.size() < (size_t)n_behind) {peer_slots_h.resize((size_t)n_behind);}
+                        } catch(const std::bad_alloc &) {
+                            status = GX_RECEIVER_FAILED;
+                            break;
+                        }
+                        Kokkos::deep_copy(UmHostU64(uniq_keys_h.data(), (size_t)n_behind),
+                                          UmDevU64(uniq_keys_d, (size_t)n_behind));
+                        int *behind = peer_slots_h.data();
+                        for(int64_t k = 0; k < n_behind; k++) {behind[k] = (int)(uint32_t)uniq_keys_h[(size_t)k];}
+                        /* The host accept's own drift and dirty mark (gx_drift_distinct_to_time). */
+                        const int drift_status = drift_particles_batch(behind, (int)n_behind, ti_now);
+                        gizmo_mark_kernel_radius_dirty_indices(behind, (int)n_behind);
+                        if(drift_status != 0) {status = GX_RECEIVER_FAILED; break;}
+                        Kokkos::fence("gx_recv_device_drift_done");
+                        struct particle_data *pp_now = P;
+                        const struct gas_cell_data *cell_now = CellP;
+                        struct gx_recv_leaf_t *leaf_w = leaf_d;
+                        Kokkos::parallel_for("gx_recv_restage_drifted", Kokkos::RangePolicy<>(0, (int)n_behind),
+                            KOKKOS_LAMBDA(int k) {
+                                const int j = (int)(uint32_t)uniq_v[k];
+                                leaf_w[j] = gx_recv_symmetric_leaf(j, pp_now, cell_now, supply_mask, ti_now, tables,
+                                                                   radius_policy, j_radius_scale, safety_factor,
+                                                                   growth, min_kr);
+                            });
+                        used_device_undrift = true;
+                    }
+                }
+                const bool cands_in_pairs = device_drift_batch;
                 Kokkos::parallel_for("gx_recv_compact_exact", r1 - r0, KOKKOS_LAMBDA(int t) {
                     const int b = rr0 + t;
                     const int n = counts_v[b];
                     if(n <= 0) {return;}
                     const int64_t dst = offsets_v[b] - sub_base;
                     const int *src_ptr = nullptr;
-                    if(n <= stride) {
+                    if(cands_in_pairs) {
+                        src_ptr = &pairs_v[dst];
+                    } else if(n <= stride) {
                         src_ptr = &scratch_v[(size_t)b * stride];
                     } else {
                         gx_recv_walk_one(env_v[b], tree_view, supply_mask, node_bounds_d,
@@ -6270,7 +6363,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     const bool valid_peer = (peer >= 0 && peer != me);
                     for(int c = 0; c < n; c++) {
                         uint64_t key = UINT64_MAX;
-                        if(valid_peer) {
+                        if(valid_peer && src_ptr[c] >= 0) {
                             const int j = src_ptr[c];
                             const struct gx_recv_leaf_t &lf = leaf_v[j];
                             if(lf.type >= 0) {
@@ -6404,7 +6497,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         return GX_RECEIVER_FAILED;
     }
     if(g_gx_receiver_last_diag == GX_RECEIVER_DIAG_OTHER && status == GX_RECEIVER_COMPLETED && can_exact_gpu_accept) {
-        g_gx_receiver_last_diag = GX_RECEIVER_DIAG_OK;
+        g_gx_receiver_last_diag = used_device_undrift ? GX_RECEIVER_DIAG_UNDRIFT_DEVICE : GX_RECEIVER_DIAG_OK;
     }
     return status;
 }
