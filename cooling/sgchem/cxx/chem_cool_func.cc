@@ -397,7 +397,9 @@ int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
 
     // ---- (R11) cosmic-ray heating ----
     if (iflag_cmb == 0) {
-#if CHEMISTRYNETWORK == 16
+#if CHEMISTRYNETWORK == 16 || defined(GALSF_RESOLVEDISM_CR_SIGMA_SFR)
+        /* the Sigma_SFR cosmic-ray switch takes this Draine 2011 / Krumholz 2014 energy per ionisation, NOT a
+         * constant 20 eV: the #else branch below is 3.2e-11 erg = 20 eV flat. */
         {   // Gong+17 / Kim+2023 Eqs. 32-33: Draine (2011) for HI, Krumholz (2014) for H2, per H nucleus
             double qcr_HI = 6.5 + 26.4 * std::sqrt(abe / (abe + 0.07));
             double logn = std::log10(yn), qcr_H2;

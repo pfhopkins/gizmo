@@ -2829,6 +2829,10 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.IMFSampleMinMass;
       id[nt++] = REAL;
 
+      strcpy(tag[nt], "IMFAccretionMode");
+      addr[nt] = &IMF_AccretionModeParam;
+      id[nt++] = INT;
+
       strcpy(tag[nt], "ResolvedISM_SFCooldownFreeFallFraction");
       addr[nt] = &All.SFCooldownFreeFallFraction;
       id[nt++] = REAL;
@@ -3114,8 +3118,8 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef TIDAL_TIMESTEP_CRITERION
 #if defined(GALSF_RESOLVEDISM) /* Stella: pre-merge calibration all Stella validation used (5x faster in the dwarf) */
-                if(strcmp("TidalTimestepPrefac",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s not set: defaulting to 1.0 (Stella)\n",tag[i]); continue;}
-                if(strcmp("TidalTimestepPrefacGas",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s not set: defaulting to 1.0 (Stella)\n",tag[i]); continue;}
+                if(strcmp("TidalTimestepPrefac",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s not set: defaulting to 0.5 (Stella: as STARFORGE)\n",tag[i]); continue;}
+                if(strcmp("TidalTimestepPrefacGas",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s not set: defaulting to 0.5 (Stella: as FIRE and STARFORGE)\n",tag[i]); continue;}
 #else
 #if defined(SINGLE_STAR_TIMESTEPPING)
                 if(strcmp("TidalTimestepPrefac",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s not set: defaulting to 0.5\n",tag[i]); continue;}
@@ -3127,7 +3131,7 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef WAKEUP
 #if defined(GALSF_RESOLVEDISM)
-                if(strcmp("WakeupTargetBin",tag[i])==0) {*((int *)addr[i])=2; printf("Tag %s not set: defaulting to 2 (highest active bin, Stella)\n",tag[i]); continue;}
+                if(strcmp("WakeupTargetBin",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (waker bin - log2(WAKEUP), as FIRE and STARFORGE)\n",tag[i]); continue;}
 #else
                 if(strcmp("WakeupTargetBin",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (waker bin - log2(WAKEUP))\n",tag[i]); continue;}
 #endif
@@ -3343,8 +3347,8 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef TIDAL_TIMESTEP_CRITERION
 #if defined(GALSF_RESOLVEDISM) /* Stella: pre-merge calibration all Stella validation used (5x faster in the dwarf) */
-                if(strcmp("TidalTimestepPrefac",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s not set: defaulting to 1.0 (Stella)\n",tag[i]); continue;}
-                if(strcmp("TidalTimestepPrefacGas",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s not set: defaulting to 1.0 (Stella)\n",tag[i]); continue;}
+                if(strcmp("TidalTimestepPrefac",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s not set: defaulting to 0.5 (Stella: as STARFORGE)\n",tag[i]); continue;}
+                if(strcmp("TidalTimestepPrefacGas",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s not set: defaulting to 0.5 (Stella: as FIRE and STARFORGE)\n",tag[i]); continue;}
 #else
 #if defined(SINGLE_STAR_TIMESTEPPING)
                 if(strcmp("TidalTimestepPrefac",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s not set: defaulting to 0.5\n",tag[i]); continue;}
@@ -3356,7 +3360,7 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef WAKEUP
 #if defined(GALSF_RESOLVEDISM)
-                if(strcmp("WakeupTargetBin",tag[i])==0) {*((int *)addr[i])=2; printf("Tag %s not set: defaulting to 2 (highest active bin, Stella)\n",tag[i]); continue;}
+                if(strcmp("WakeupTargetBin",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (waker bin - log2(WAKEUP), as FIRE and STARFORGE)\n",tag[i]); continue;}
 #else
                 if(strcmp("WakeupTargetBin",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (waker bin - log2(WAKEUP))\n",tag[i]); continue;}
 #endif
@@ -3392,6 +3396,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("KetjuTeamRowsMaxN",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (engine default: 32 host, 96 device)\n",tag[i]); continue;}
 #endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+                if(strcmp("IMFAccretionMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (density-based accretion radius)\n",tag[i]); continue;}
                 if(strcmp("ResolvedISM_RNGRealisation",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (default random streams)\n",tag[i]); continue;}
                 if(strcmp("ResolvedISM_SFCooldownFreeFallFraction",tag[i])==0) {*((double *)addr[i])=0.1; printf("Tag %s not set: defaulting to 0.1 (SF cooldown of 0.1 t_ff after each spawn)\n",tag[i]); continue;}
 #endif
@@ -3428,6 +3433,10 @@ void read_parameter_file(char *fname)
 
     /* now communicate the relevant parameters to the other processes */
     MPI_Bcast(&All, sizeof(struct global_data_all_processes), MPI_BYTE, 0, MPI_COMM_WORLD);
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    MPI_Bcast(&IMF_AccretionModeParam, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0) {printf("RESOLVEDISM IMF: IMFAccretionMode %d\n", IMF_AccretionModeParam);}
+#endif
 #ifdef CHIMES
     if(ThisTask == 0)
     {

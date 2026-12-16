@@ -326,6 +326,35 @@ void chem_fill_inputs(int target, struct ChemInputs *in)
 #if defined(COSMIC_RAY_FLUID)
     chem_zeta_from_crfluid(target, in);
     CellP[target].CR_ionization_rate = in->cosmic_ray_ion_rate;
+#elif defined(GALSF_RESOLVEDISM_CR_SIGMA_SFR)
+    /* xi_H scaled by the local annular Sigma_SFR, then attenuated above N_H = 1e20 cm^-2
+     * as N_H^-0.423 (Padovani+2009, Padovani+2022, after Brugaletta+2025). N_H comes from
+     * our TreeCol sight lines (not from a Jeans-length estimate), averaged over pixels as
+     * CR_BACKGROUND_IONRATE_ATTENUATED does.
+     * Continuity at the threshold fixes the constant of proportionality:
+     * (N_H/1e20)^-0.423, i.e. a factor clamped to 1 below it.
+     * NOTE: SGChem's cosmic_ray_ion_rate is already the PRIMARY rate -- the per-reaction
+     * branching ratios live in crtab[] ("table is per unit rate", chem_rhs_net*.cc), which
+     * is exactly xi_H's role, so no H2 branching factor is applied here. */
+#ifndef RT_USE_TREECOL_FOR_NH
+#error "GALSF_RESOLVEDISM_CR_SIGMA_SFR needs RT_USE_TREECOL_FOR_NH: the N_H^-0.423 attenuation has no column without TreeCol. Refusing to fall back to an unattenuated rate silently."
+#endif
+    {
+        /* h per unit mass, computed exactly as chem_uvb_treecol_shielding does (that
+         * function's h_per_mass is local to it), so N_H here means the same thing. */
+        /* The primordial form suffices: a few per cent in N_H moves an exponent of
+         * -0.423 by about one per cent, far inside the prescription's own uncertainty. */
+        const double xh_per_mass = 1.0 / ((1.0 + 4.0 * ABHE) * PROTONMASS_CGS);
+        double xi = cr_xi_H_sigma_sfr(target), f_att = 0;
+        for(i = 0; i < NPIX; i++) {
+            double NH = TREECOL_BINS(target)[TREECOL_GAS][i] * UNIT_DENSITY_IN_CGS
+                      * UNIT_LENGTH_IN_CGS * All.cf_a2inv * xh_per_mass;
+            f_att += (NH > CR_SIGMA_SFR_NH0) ? pow(NH / CR_SIGMA_SFR_NH0, CR_SIGMA_SFR_NH_SLOPE) : 1.0;
+        }
+        f_att /= NPIX;
+        in->cosmic_ray_ion_rate = xi * f_att;
+        CellP[target].CR_ionization_rate = in->cosmic_ray_ion_rate;
+    }
 #else
     in->cosmic_ray_ion_rate = All.CosmicRayIonRate;
 #endif

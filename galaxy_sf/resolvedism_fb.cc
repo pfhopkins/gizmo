@@ -125,8 +125,9 @@ static void resolvedism_book_birth_clip(int i, int channel, double clip)
 static double resolvedism_wind_birth_clip(int i, double logM, double logZ, double dM)
 {
     double log_now = log10(DMAX(get_star_table_age(resolvedism_star_age_yr(i), logM, logZ), 100.0)), d[STBL_NELEM], s = 0;
-    for(int k = 0; k < STBL_NELEM; k++) {d[k] = stellar_elem_ej_wind_cumulative(logM, logZ, log_now, k) - stellar_elem_ej_wind_cumulative(logM, logZ, P[i].last_wind_log_age, k); s += d[k];}
-    if(s <= 0 && dM > 0) {s = 0; for(int k = 0; k < STBL_NELEM; k++) {d[k] = stellar_surface_abundance(logM, logZ, log_now, k); s += d[k];}}
+    for(int k = 0; k < STBL_NELEM; k++) {d[k] = stellar_elem_ej_wind_cumulative(logM, logZ, log_now, k) - ((P[i].last_wind_log_age > 0) ? stellar_elem_ej_wind_cumulative(logM, logZ, P[i].last_wind_log_age, k) : 0); s += d[k];}
+    if(dM > 0 && !(s > 1.0e-6 * dM)) {s = 0; for(int k = 0; k < STBL_NELEM; k++) {d[k] = DMAX(stellar_surface_abundance(logM, logZ, log_now, k), 0.0); s += d[k];}} /* same rules as the momentum walk */
+    else {s = 0; for(int k = 0; k < STBL_NELEM; k++) {d[k] = DMAX(d[k], 0.0); s += d[k];}}
     double f = (s > 0 && dM > 0) ? dM / s : 0;
     for(int k = 0; k < STBL_NELEM; k++) {d[k] *= f;}
     return resolvedism_ejecta_birth_composition(i, logZ, d);

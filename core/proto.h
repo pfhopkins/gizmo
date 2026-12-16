@@ -429,6 +429,10 @@ double Get_CosmicRayIonizationRate_cgs(int i, struct particle_data *pp, struct g
 #ifdef GHOSDT_G0_CR
 double ghosdt_hu21_sigma_sfr_ratio(void); /* Sigma_SFR / Sigma_SFR,0 (Hu+21) from FactorG0 and the x-y box area */
 #endif
+#ifdef GALSF_RESOLVEDISM_CR_SIGMA_SFR
+void cr_update_sigma_sfr(void);   /* rebuilds the 500 pc/100 pc annular Sigma_SFR every 1 Myr */
+double cr_xi_H_sigma_sfr(int target); /* xi_H from the cell's annulus, before N_H attenuation */
+#endif
 #ifdef GALSF_RESOLVEDISM_TALLBOX
 #define HU_TALLBOX_FIELD_DEFINED
 void hu_tallbox_field(double zc, double *az, double *tzz, double *phi);
@@ -1082,6 +1086,7 @@ double resolvedism_photoion_recomb_bill(double alpha_B, double rho_cgs, double M
 #endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 void assign_stellar_masses(void);
+extern int IMF_AccretionModeParam, IMF_CellsConvertedThisCall;
 double draw_one_mass_from_kroupa_IMF(unsigned long long *rng);
 void finalize_sampled_star(int i, double M_drawn);
 #ifdef GALSF_RESOLVEDISM_G0_VARIABLE

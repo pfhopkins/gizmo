@@ -5,6 +5,7 @@
 #include <math.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../galaxy_sf/resolvedism_sf_draw.h"
 #include "../mesh/kernel.h"
 
 /*! \file timestep.c
@@ -743,6 +744,12 @@ integertime get_timestep(int p,		/*!< particle index */
             if(P[p].ID == All.SpawnedWindCellID) {dt_courant *= 0.5;} // be more careful if this is a spawned-in gas cell
 #endif
             if(dt_courant < dt) dt = dt_courant;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+            if(IMF_AccretionModeParam == 1 && CellP[p].Sfr > 0) { /* mode 1, SF timestep limit: dt <= 0.1 MIN(m_cell, mean star mass) / SFR */
+                double mdot = CellP[p].Sfr * UNIT_TIME_IN_YR / UNIT_MASS_IN_SOLAR, mbar = kroupa_mean_mass(DMAX(All.IMFSampleMinMass, 0.08), 350.) / UNIT_MASS_IN_SOLAR;
+                double dt_sf = 0.1 * DMIN(P[p].Mass, mbar) / mdot; if(dt_sf < dt) {dt = dt_sf;}
+            }
+#endif
 #ifdef HYDRO_TIMESTEP_FROM_PAIR_FORCE
             { /* one half-kick of the hydro force changes the kinetic energy by at most a fraction of u: (a dt/2)^2/2 <= eta u */
                 double a2 = CellP[p].HydroAccel.norm_sq();

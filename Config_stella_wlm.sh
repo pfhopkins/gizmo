@@ -18,6 +18,7 @@ GALSF_RESOLVEDISM_STELLAR_TABLES        % stellar evolution from the stella-tabl
 GALSF_RESOLVEDISM_SAMPLE_IMF            % a new star collects its drawn mass from the gas around it
 N_STELLAR_MASS=5                        % sampled-star slots per star particle (stella_dev only)
 GALSF_RESOLVEDISM_SF_CRITERION      % Stella star-formation criterion: Jeans mass (Hu and Sternberg 2023)
+GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF     % hard density cut nHcutoffSF on top of the Jeans criterion
 GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN % a gas merge keeps the SF cooldown (gku: always with the criterion)
 ## feedback
 GALSF_RESOLVEDISM_FB                    % single-star feedback (gku: GALSF_FB_MECHANICAL, _MASS_KERNEL_WEIGHTS)
@@ -47,6 +48,7 @@ CHEMISTRYNETWORK=5                      % network 5: H, H2, CO
 SGCHEM_DGR_REMY_RUYER14                 % dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun
 WSS_CIE_COOL                            % WSS CIE metal-line cooling above 1e4 K
 CO_SHIELDING                            % CO self- and H2 cross-shielding (Visser+09)
+GALSF_RESOLVEDISM_CR_SIGMA_SFR          % cosmic-ray ionisation rate from the star formation surface density in rings, attenuated as N_H^-0.423 (isolated discs only)
 METALS                                  % metals
 GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY % an IC Metallicity sets the total Z of the solar element pattern
 TURB_DIFF_METALS                        % turbulent metal diffusion
