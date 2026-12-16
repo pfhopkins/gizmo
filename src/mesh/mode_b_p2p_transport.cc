@@ -68,53 +68,51 @@ void BoundedPeerExchangeCore::release_storage()
 }
 
 void BoundedPeerExchangeCore::exchange_counts(const int *counts_to_peer, double *dt_count_exch,
-                                              int my_more_rounds, int *any_more_rounds_out)
+                                              int round_flags, int *all_round_flags)
 {
     const int nt = NTask;
     /* reserve() is normally called at admission.  resize() retains the exact NTask
      * shape and fill() makes the self/unused entries deterministic on every round. */
     sent_counts.resize(nt);
     recv_counts.resize(nt);
-    std::fill(sent_counts.begin(), sent_counts.end(), 0);
-    std::fill(recv_counts.begin(), recv_counts.end(), 0);
     reqs_query_send.clear();
     reqs_reply_recv.clear();
     reply_recv_peer.clear();
     reqs_reply_send.clear();
     reply_send_group_start.clear();
+    has_payload_ = false;
     reply_recvs_done = false;
     next_peer = 0;
     if(nt <= 1) {
-        if(any_more_rounds_out) {*any_more_rounds_out = my_more_rounds ? 1 : 0;}
+        if(nt == 1) {sent_counts[0] = recv_counts[0] = 0;}
+        if(all_round_flags) {*all_round_flags = round_flags;}
         return;
     }
 
     for(int p = 0; p < nt; p++) {
-        if(p == ThisTask) continue;
-        sent_counts[p] = counts_to_peer[p];
+        sent_counts[p] = (p == ThisTask) ? 0 : counts_to_peer[p];
     }
     /* one collective, rather than a message to and from every rank; this rank's own count entry is zero both ways */
     const double t0 = dt_count_exch ? MPI_Wtime() : 0.0;
-    if(any_more_rounds_out) {
+    if(all_round_flags) {
         const size_t n2 = (size_t) 2 * (size_t) nt;
         send_pairs.resize(n2);
         recv_pairs.resize(n2);
-        std::fill(send_pairs.begin(), send_pairs.end(), 0);
-        std::fill(recv_pairs.begin(), recv_pairs.end(), 0);
-        const int more_flag = my_more_rounds ? 1 : 0;
         for(int p = 0; p < nt; p++) {
             send_pairs[(size_t) 2 * (size_t) p]     = sent_counts[p];
-            send_pairs[(size_t) 2 * (size_t) p + 1] = more_flag;
+            send_pairs[(size_t) 2 * (size_t) p + 1] = round_flags;
         }
         MPI_Alltoall(send_pairs.data(), 2, MPI_INT, recv_pairs.data(), 2, MPI_INT, MPI_COMM_WORLD);
-        int any_more = 0;
+        int flags = 0;
         for(int p = 0; p < nt; p++) {
             recv_counts[p] = recv_pairs[(size_t) 2 * (size_t) p];
-            any_more |= recv_pairs[(size_t) 2 * (size_t) p + 1];
+            flags |= recv_pairs[(size_t) 2 * (size_t) p + 1];
+            has_payload_ |= (sent_counts[p] > 0 || recv_counts[p] > 0);
         }
-        *any_more_rounds_out = any_more;
+        *all_round_flags = flags;
     } else {
         MPI_Alltoall(sent_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        for(int p = 0; p < nt; ++p) {has_payload_ |= (sent_counts[p] > 0 || recv_counts[p] > 0);}
     }
     if(dt_count_exch) {*dt_count_exch += MPI_Wtime() - t0;}
 }
@@ -253,6 +251,69 @@ void BoundedPeerExchangeCore::finish(size_t reply_bytes, double *dt_reply_finish
     reply_recvs_done = false;
 }
 
+static void mode_d_stream_broken(const char *what, int peer, long long a, long long b);
+
+bool ModeDWindowExchange::reserve(int ntask)
+{
+    if(core.reserve(ntask)) {return false;}
+    try {
+        offers.resize(ntask);
+        outgoing.reserve(ntask); incoming.reserve(ntask);
+        requests.reserve(2 * (size_t) ntask); statuses.reserve(2 * (size_t) ntask);
+    } catch(const std::bad_alloc &) {return false;}
+    return true;
+}
+
+int ModeDWindowExchange::begin(const int *counts, long long first, int quota, int flags)
+{
+    outgoing.clear(); incoming.clear();
+    sent = received = 0;
+    for(int p = 0; p < NTask; ++p) {
+        const long long remaining = std::max(0LL, counts[p] - first);
+        offers[p] = (int) std::min(remaining, (long long) quota);
+        if(remaining > quota) {flags |= MODE_D_MORE_SLICES;}
+    }
+    int all_flags = 0;
+    core.exchange_counts(offers.data(), nullptr, flags, &all_flags);
+    if(all_flags & MODE_D_STOP) {return all_flags;}
+    for(int p = 0; p < NTask; ++p) {
+        const int out = core.sent_counts[p], in = core.recv_counts[p];
+        if(out) {outgoing.push_back({p, out, sent}); sent += out;}
+        if(in) {incoming.push_back({p, in, received}); received += in;}
+    }
+    return all_flags;
+}
+
+void ModeDWindowExchange::transfer(const void *send, void *recv, size_t record_bytes, bool replies, double *wait_s)
+{
+    const auto &rx = replies ? outgoing : incoming;
+    const auto &tx = replies ? incoming : outgoing;
+    const int tag = replies ? TAG_MODE_D_REPLY_SEGMENT : TAG_MODE_D_QUERY_SEGMENT;
+    requests.clear();
+    for(const Slice &s : rx) {
+        requests.emplace_back();
+        MPI_Irecv((char *) recv + (size_t) s.offset * record_bytes, payload_bytes_as_int(s.count, record_bytes, s.peer),
+                  MPI_BYTE, s.peer, tag, MPI_COMM_WORLD, &requests.back());
+    }
+    for(const Slice &s : tx) {
+        requests.emplace_back();
+        MPI_Isend((const char *) send + (size_t) s.offset * record_bytes, payload_bytes_as_int(s.count, record_bytes, s.peer),
+                  MPI_BYTE, s.peer, tag, MPI_COMM_WORLD, &requests.back());
+    }
+    if(requests.empty()) {return;}
+    statuses.resize(requests.size());
+    const double t0 = wait_s ? MPI_Wtime() : 0.0;
+    MPI_Waitall((int) requests.size(), requests.data(), statuses.data());
+    if(wait_s) {*wait_s += MPI_Wtime() - t0;}
+    for(size_t i = 0; i < rx.size(); ++i) {
+        int got = 0;
+        MPI_Get_count(&statuses[i], MPI_BYTE, &got);
+        const Slice &s = rx[i];
+        const int expected = payload_bytes_as_int(s.count, record_bytes, s.peer);
+        if(got != expected) {mode_d_stream_broken("fixed-window payload byte count differs", s.peer, got, expected);}
+    }
+}
+
 /* ---------------------------------------------------------------------------------------------------------- */
 /* ModeDSegmentStream (see the header). */
 
@@ -309,7 +370,8 @@ int ModeDSegmentStream::segments_from(int p) const
     return (c > 0) ? (c + segment_records_ - 1) / segment_records_ : 0;
 }
 
-int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int segment_records, size_t query_bytes, size_t reply_bytes)
+int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int segment_records, size_t query_bytes, size_t reply_bytes,
+                                    int flags, int *all_flags)
 {
     for(int r = 0; r < ROLES; r++) {
         for(int k = 0; k < SLOTS; k++) {if(slots_[r][k].state != 0) {mode_d_stream_broken("a round opened with a slot still in use", ThisTask, r, k);}}
@@ -318,7 +380,8 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     round_ = round; segment_records_ = segment_records; errors_ = 0;
     record_bytes_[QUERIES_OUT] = record_bytes_[QUERIES_IN] = query_bytes;
     record_bytes_[REPLIES_OUT] = record_bytes_[REPLIES_IN] = reply_bytes;
-    core.exchange_counts(counts_to_peer);
+    core.exchange_counts(counts_to_peer, nullptr, flags, all_flags);
+    if(*all_flags & MODE_D_STOP) {return 1;}
     const int nt = NTask;
     next_query_from_.resize(nt); next_reply_from_.resize(nt);
     next_query_to_.resize(nt); next_reply_to_.resize(nt);

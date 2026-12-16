@@ -83,12 +83,14 @@ public:
 
     /* Open a round: forget the previous round's requests, exchange counts.
      * counts_to_peer has NTask entries; the self entry is ignored.
-     * When any_more_rounds_out is non-null, piggybacks my_more_rounds into the
-     * same MPI_Alltoall (2 ints/peer) and writes the global continuation bit. */
+     * When all_round_flags is non-null, piggybacks round_flags into the
+     * same MPI_Alltoall (2 ints/peer) and writes their bitwise OR. */
     void exchange_counts(const int *counts_to_peer, double *dt_count_exch = nullptr,
-                         int my_more_rounds = 0, int *any_more_rounds_out = nullptr);
+                         int round_flags = 0, int *all_round_flags = nullptr);
 
     /* query_to_peer[p] holds sent_counts[p] queries of query_bytes each. */
+    bool has_payload() const {return has_payload_;}
+
     void post_query_sends(const void *const *query_to_peer, size_t query_bytes);
 
     /* reply_from_peer[p] has room for sent_counts[p] replies of reply_bytes each. */
@@ -130,8 +132,32 @@ private:
     std::vector<MPI_Request> reqs_group_query;
     std::vector<MPI_Request> reqs_reply_send;
     std::vector<int>         reply_send_group_start;   /* ticket -> first request in reqs_reply_send */
+    bool has_payload_ = false;
     bool reply_recvs_done = false;
     int next_peer = 0;
+};
+
+/* Host control bits shared by the staged and fixed-window Mode D protocols. */
+enum ModeDRoundFlag { MODE_D_MORE_ACTIVES = 1, MODE_D_STOP = 2, MODE_D_MORE_SLICES = 4 };
+
+/* The fixed windows are borrowed from LET. Each peer can contribute at most
+ * quota records per slice, bounding both windows even under all-to-one skew.
+ * Query and reply phases use the same record offsets in opposite directions. */
+class ModeDWindowExchange {
+public:
+    struct Slice {int peer, count, offset;};
+    std::vector<Slice> outgoing, incoming;
+    int sent = 0, received = 0;
+
+    bool reserve(int ntask);
+    int begin(const int *counts, long long first, int quota, int flags);
+    void transfer(const void *send, void *recv, size_t record_bytes, bool replies, double *wait_s);
+
+private:
+    BoundedPeerExchangeCore core;
+    std::vector<int> offers;
+    std::vector<MPI_Request> requests;
+    std::vector<MPI_Status> statuses;
 };
 
 /* A group's reply count differs from the queries it received: a caller bug, stopped hard. */
@@ -178,7 +204,8 @@ public:
     void attach(char *const base[ROLES], size_t slot_bytes);
     /* Open round `round`: exchange counts (a negative count from any rank is an anomaly every rank learns),
        and derive every segment.  Returns 1 when some rank reported an anomaly: then no payload moves this round. */
-    int  begin_round(int round, const int *counts_to_peer, int segment_records, size_t query_bytes, size_t reply_bytes);
+    int  begin_round(int round, const int *counts_to_peer, int segment_records, size_t query_bytes, size_t reply_bytes,
+                    int flags, int *all_flags);
     int  sent_count(int p) const {return core.sent_counts[p];}
     int  recv_count(int p) const {return core.recv_counts[p];}
     int  segments_to(int p) const;     /* query segments this rank sends to p (= reply segments back) */
@@ -238,6 +265,8 @@ class ModeBBoundedExchange {
     BoundedPeerExchangeCore core;   /* declared first: the count references below bind to it */
 
 public:
+    bool has_payload() const {return core.has_payload();}
+
     std::vector<int>& sent_counts = core.sent_counts;
     std::vector<int>& recv_counts = core.recv_counts;
 
@@ -286,17 +315,19 @@ private:
             return;
         }
         counts_scratch.resize(nt);
+        for(int p = 0; p < nt; p++) {
+            counts_scratch[p] = (int)queries_per_peer[p].size();
+        }
+        core.exchange_counts(counts_scratch.data(), dt_count_exch, my_more_rounds, any_more_rounds_out);
+        if(!core.has_payload()) {return;}
         send_ptr_scratch.resize(nt);
         recv_ptr_scratch.resize(nt);
-        std::fill(counts_scratch.begin(), counts_scratch.end(), 0);
         std::fill(send_ptr_scratch.begin(), send_ptr_scratch.end(), nullptr);
         std::fill(recv_ptr_scratch.begin(), recv_ptr_scratch.end(), nullptr);
         for(int p = 0; p < nt; p++) {
             if(p == ThisTask) continue;
-            counts_scratch[p] = (int)queries_per_peer[p].size();
             send_ptr_scratch[p] = queries_per_peer[p].data();
         }
-        core.exchange_counts(counts_scratch.data(), dt_count_exch, my_more_rounds, any_more_rounds_out);
         core.post_query_sends(send_ptr_scratch.data(), sizeof(TQuery));
         for(int p = 0; p < nt; p++) {
             if(p == ThisTask || core.sent_counts[p] <= 0) continue;
@@ -355,7 +386,7 @@ public:
     /* Wait out the round; returns recv_replies[p] with exactly sent_counts[p] entries. */
     std::vector<std::vector<TReply>> finish(double *dt_reply_finish_wait = nullptr)
     {
-        core.finish(sizeof(TReply), dt_reply_finish_wait);
+        if(core.has_payload()) {core.finish(sizeof(TReply), dt_reply_finish_wait);}
         for(std::vector<TReply>& replies : held_reply_bufs) {
             if(replies.capacity() > kRetainedReplyBytes / sizeof(TReply)) {
                 std::vector<TReply>().swap(replies);
