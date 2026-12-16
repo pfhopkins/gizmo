@@ -1145,11 +1145,6 @@ int  gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
                                          struct particle_data **part_out, struct gas_cell_data **gas_out);
 int  gpu_domain_update_export_order(const unsigned long long *order, int n);
 int  gpu_domain_reserve_exchange_moves(int n_moves, size_t park_bytes);
-int  gpu_domain_migration_fence(void);
-int  gpu_domain_pack_window(unsigned char *wire, int gas_offset, int key_offset,
-                            int first, int count, bool gas, const peanokey *keys, bool remapped);
-int  gpu_domain_unpack_window(const unsigned char *wire, int gas_offset, int key_offset,
-                              int dst, int count, bool gas, peanokey *keys);
 void gpu_domain_release_mpi_direct(void);
 struct GpuDeadMeta {
     int   idx;
