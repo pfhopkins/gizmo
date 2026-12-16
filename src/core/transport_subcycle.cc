@@ -35,7 +35,7 @@ extern int  hydro_substep_default_space_is_host(void);
 extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int *, int64_t, size_t);
 extern int  hydro_substep_dev_cache_can_run_first_compact(int, int64_t);
 extern int  hydro_substep_dev_cache_pack_first(struct particle_data *, struct gas_cell_data *, int, int, int,
-                                               const int *, int, const int64_t *, const int *);
+                                               const int *, int, const int64_t *, const int *, bool, bool, bool &);
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
                                                int, int, int, const int *, int, int,
                                                int, const int *, int, int, int);
@@ -77,6 +77,7 @@ extern int transport_level_gpu_init_strides(int, int, int);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool);
 extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool);
 extern void transport_level_gpu_end(const int *, int64_t);
+extern bool transport_level_gpu_sort_rows(const int *, int, int *, int64_t *, int64_t *);
 #endif
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
 extern void transport_subcycle_gpu_finish_setup(void);
@@ -104,8 +105,20 @@ struct TsubTopoDiag {
     long long single_cls = 0;
 };
 static TsubTopoDiag g_tsub_topo_diag;
+enum TsubReuseRejection {
+    TSUB_REJECT_IDENTITY,
+    TSUB_REJECT_GEOMETRY,
+    TSUB_REJECT_TIME,
+    TSUB_REJECT_COUNTS,
+    TSUB_REJECT_LIVE_POOL,
+    TSUB_REJECT_ACTIVE,
+    TSUB_REJECT_RESTORE,
+    TSUB_REJECT_SETUP_STOP,
+    TSUB_REJECT_N
+};
 struct TsubReuseDiag {
-    unsigned long long ok = 0, miss = 0;
+    unsigned long long ok = 0, miss = 0, refresh_failed = 0, prune_failed = 0;
+    unsigned long long rejected[TSUB_REJECT_N] = {};
     double subseq = 0, restore = 0, allred = 0, t1 = 0;
     double t2_plan = 0, t2_run = 0, full_ref = 0, prune = 0, fresh = 0;
 };
@@ -125,6 +138,12 @@ static void transport_subcycle_topo_diag_print(void)
            g_tsub_reuse_diag.restore, g_tsub_reuse_diag.allred, g_tsub_reuse_diag.t1,
            g_tsub_reuse_diag.t2_plan, g_tsub_reuse_diag.t2_run,
            g_tsub_reuse_diag.full_ref, g_tsub_reuse_diag.prune, g_tsub_reuse_diag.fresh);
+    const auto &r = g_tsub_reuse_diag;
+    const auto &why = r.rejected;
+    printf("..tsub_reuse rejects (any rank, cum calls): identity=%llu geometry=%llu time=%llu counts=%llu live_pool=%llu active=%llu restore=%llu stop=%llu refresh=%llu prune=%llu\n",
+           why[TSUB_REJECT_IDENTITY], why[TSUB_REJECT_GEOMETRY], why[TSUB_REJECT_TIME],
+           why[TSUB_REJECT_COUNTS], why[TSUB_REJECT_LIVE_POOL], why[TSUB_REJECT_ACTIVE],
+           why[TSUB_REJECT_RESTORE], why[TSUB_REJECT_SETUP_STOP], r.refresh_failed, r.prune_failed);
     fflush(stdout);
 }
 
@@ -299,10 +318,13 @@ static int transport_subcycle_reuse_kept_topology(void)
     const double subseq_t0 = my_second();
     long long identity = 0, eligibility = 0;
     ghost_exchange_topology_stamp(&identity, &eligibility);
-    int ok = (identity == g_kept_topology.identity_epoch)
-          && g_kept_topology.geometry_epoch == gizmo_sym_geometry_epoch()
-          && g_kept_topology.time == All.Ti_Current
-          && (NumPart == g_kept_topology.num_local) && (N_gas == g_kept_topology.num_gas_local) && !ghost_pool_is_live();
+    unsigned int rejected = 0;
+    if(identity != g_kept_topology.identity_epoch) {rejected |= 1u << TSUB_REJECT_IDENTITY;}
+    if(g_kept_topology.geometry_epoch != gizmo_sym_geometry_epoch()) {rejected |= 1u << TSUB_REJECT_GEOMETRY;}
+    if(g_kept_topology.time != All.Ti_Current) {rejected |= 1u << TSUB_REJECT_TIME;}
+    if(NumPart != g_kept_topology.num_local || N_gas != g_kept_topology.num_gas_local) {rejected |= 1u << TSUB_REJECT_COUNTS;}
+    if(ghost_pool_is_live()) {rejected |= 1u << TSUB_REJECT_LIVE_POOL;}
+    int ok = (rejected == 0);
     int local_pruned = 0;
     StepActiveDeviceView active;
     const auto &device_csr = gizmo_sym_neighbor_list_device;
@@ -310,7 +332,7 @@ static int transport_subcycle_reuse_kept_topology(void)
         && device_csr.num_active == gizmo_sym_num_active
         && transport_subcycle_check_resident_active_subseq(active.ids, active.count, device_csr.d_active,
                                                            gizmo_sym_num_active, ok, local_pruned);
-    if(ok && !checked_resident) {
+    if(ok && !checked_resident && !gizmo_controlled_stop_local_reason()) {
         /* Surviving active gas must be an exact subsequence of the kept rows. */
         step_materialize_active();
         const long n_act_list = (long)ActiveParticleList.size();
@@ -359,30 +381,44 @@ static int transport_subcycle_reuse_kept_topology(void)
         }
     }
     g_tsub_reuse_diag.subseq += timediff(subseq_t0, my_second());
+    if(!ok && !rejected) {rejected |= 1u << TSUB_REJECT_ACTIVE;}
+    if(gizmo_controlled_stop_local_reason()) {rejected |= 1u << TSUB_REJECT_SETUP_STOP;}
     int restored = 0;
-    if(ok && g_kept_topology.parked) {
+    if(!rejected && g_kept_topology.parked) {
         const double restore_t0 = my_second();
-        restored = ghost_pool_restore(); ok = restored;
+        restored = ghost_pool_restore();
+        if(!restored) {rejected |= 1u << TSUB_REJECT_RESTORE;}
         g_tsub_reuse_diag.restore += timediff(restore_t0, my_second());
     }
     const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
+    enum { rejection, eligibility_changed, has_inactive, need_full, has_halo, reuse_flag_count };
+    unsigned int flags[reuse_flag_count] = {rejected, (unsigned int)local_elig_changed};
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
-    const int local_has_inactive = (gizmo_sym_num_active < g_kept_topology.num_gas_local) ? 1 : 0;
+    int sends = 0;
+    (void)ghost_get_send_home_idx(&sends);
+    flags[has_halo] = sends > 0 || ghost_get_num_ghosts() > 0;
+    flags[has_inactive] = gizmo_sym_num_active < g_kept_topology.num_gas_local;
     const int n_slots_est = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
-    const int local_need_full = hydro_substep_dev_cache_needs_full_ghosts_early(
+    flags[need_full] = hydro_substep_dev_cache_needs_full_ghosts_early(
         gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, n_slots_est, All.Transport_Subcycle_N);
-    int flags_in[4] = {ok ? 0 : 1, local_elig_changed, local_has_inactive, local_need_full};
-    int flags_out[4] = {0, 0, 0, 0};
-    double allred_t0 = my_second();
-    MPI_Allreduce(flags_in, flags_out, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
-    int all_ok = (flags_out[0] == 0);
-    const int any_elig_changed = flags_out[1];
-    const int any_has_inactive = flags_out[2];
-    const int any_need_full    = flags_out[3];
+#endif
+    if(NTask > 1) {
+        const double allred_t0 = my_second();
+        MPI_Allreduce(MPI_IN_PLACE, flags, reuse_flag_count, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+        g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
+    }
+    for(int why = 0; why < TSUB_REJECT_N; why++) {
+        if(flags[rejection] & (1u << why)) {g_tsub_reuse_diag.rejected[why]++;}
+    }
+    if((flags[rejection] & (1u << TSUB_REJECT_SETUP_STOP)) && !gizmo_controlled_stop_local_reason()) {
+        gizmo_request_controlled_stop(7724, "Transport topology validation failed on a peer", __FILE__, __LINE__, __FUNCTION__);
+    }
+    int all_ok = (flags[rejection] == 0);
+    const int any_elig_changed = flags[eligibility_changed];
     ghost_corridor_plan_restore_parked(all_ok && g_kept_topology.parked && !any_elig_changed);
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     if(all_ok && g_kept_topology.parked) {
-        if(any_need_full) {
+        if(flags[need_full] && flags[has_halo]) {
             const double full_ref_t0 = my_second();
             if(ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
             g_tsub_reuse_diag.full_ref += timediff(full_ref_t0, my_second());
@@ -398,7 +434,7 @@ static int transport_subcycle_reuse_kept_topology(void)
             if(t1_plan_ok) {
                 all_ok = 0;
             } else {
-                if(any_has_inactive) {
+                if(flags[has_inactive] && flags[has_halo]) {
                     static struct ghost_compact_record restore_t2 = {
                         transport_restore_tier2_bytes(), transport_restore_tier2_pack, transport_restore_tier2_unpack,
                         NULL, NULL,
@@ -417,22 +453,17 @@ static int transport_subcycle_reuse_kept_topology(void)
                         all_ok = 0;
                     } else {g_tsub_reuse_diag.t2_run += timediff(t2_run_t0, my_second());}
                 }
-                if(all_ok) {g_substep_ghosts_compact_only = 1;}
+                // Restore still stamps an empty pool current. There are no partial records to upgrade.
+                if(all_ok && flags[has_halo]) {g_substep_ghosts_compact_only = 1;}
             }
         }
     }
 #else
-    int flags_in[2] = {ok ? 0 : 1, local_elig_changed};
-    int flags_out[2] = {0, 0};
-    double allred_t0 = my_second();
-    MPI_Allreduce(flags_in, flags_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
-    int all_ok = (flags_out[0] == 0);
-    const int any_elig_changed = flags_out[1];
-    ghost_corridor_plan_restore_parked(all_ok && g_kept_topology.parked && !any_elig_changed);
-    if(all_ok && g_kept_topology.parked && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}   /* collective outcome */
+    if(all_ok && g_kept_topology.parked
+       && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}
 #endif
     if(!all_ok) {
+        if(flags[rejection] == 0) {g_tsub_reuse_diag.refresh_failed++;}
         g_substep_ghosts_compact_only = 0;
         if(restored) {ghost_exchange_cleanup();} else {ghost_pool_discard_parked();}
         gizmo_sym_neighbor_list_free();
@@ -447,7 +478,11 @@ static int transport_subcycle_reuse_kept_topology(void)
         if(!need_local_prune && ghost_pool_is_live()) {
             const int g0 = ghost_get_num_local();
             const int ng_elig = ghost_get_num_ghosts();
-            if(!transport_subcycle_check_ghosts_eligible_gpu(g0, ng_elig, &need_local_prune)) {
+            if(ng_elig > gizmo_sym_neighbor_list.total_pairs && gizmo_sym_neighbor_list.total_pairs > 0) {
+                // On tiny steps the CSR touches fewer particles than the ghost-slot scan.
+                need_local_prune = 1;
+            } else if(gizmo_sym_neighbor_list.total_pairs > 0
+                      && !transport_subcycle_check_ghosts_eligible_gpu(g0, ng_elig, &need_local_prune)) {
                 const int g1 = g0 + ng_elig;
                 for(int j = g0; j < g1; j++) {
                     if(P[j].Type != 0 || P[j].Mass <= 0) {need_local_prune = 1; break;}
@@ -507,9 +542,14 @@ static int transport_subcycle_reuse_kept_topology(void)
         const int prune_flags[2] = {new_n_act > 0, !prune_ok || gizmo_controlled_stop_local_reason() != nullptr};
         int all_prune_flags[2] = {};
         const double allred_active_t0 = my_second();
-        MPI_Allreduce(prune_flags, all_prune_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(NTask > 1) {
+            MPI_Allreduce(prune_flags, all_prune_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        } else {
+            std::copy_n(prune_flags, 2, all_prune_flags);
+        }
         gizmo_sym_any_active_global = all_prune_flags[0];
         if(all_prune_flags[1]) {
+            g_tsub_reuse_diag.prune_failed++;
             g_substep_ghosts_compact_only = 0;
             ghost_exchange_cleanup();
             gizmo_sym_neighbor_list_free();
@@ -1801,9 +1841,14 @@ static void transport_level_assign(void)
         transport_level_set_row_ends(n_classes, class_counts);
         const double sort_start = my_second();
         if((class_mask & (class_mask - 1u)) != 0u && !rows_sorted) {
-            (void)transport_level_sort_rows(n_classes, g_level_row_order.data(),
-                                            g_level_touched_rows.data(), g_level_old_offsets.data(),
-                                            gradient_neighbors);
+            const bool sorted_device = gpu_levels && keep_gpu_csr && !g_transport_pair_starts.empty()
+                && transport_level_gpu_sort_rows(class_counts, n_classes, gizmo_sym_active_indices,
+                                                 gizmo_sym_csr_offsets(), g_transport_pair_starts.data());
+            if(!sorted_device) {
+                (void)transport_level_sort_rows(n_classes, g_level_row_order.data(),
+                                                g_level_touched_rows.data(), g_level_old_offsets.data(),
+                                                gradient_neighbors);
+            }
         } else {
             g_transport_pair_starts.clear();
             g_tsub_topo_diag.single_cls++;
@@ -2050,17 +2095,23 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #else
     int direct_substep_out = 0;
 #endif
+    bool ghost_wakeups_zeroed = false;
+    const bool tsub_prezeroed_gpu_wb = (gizmo_particle_storage_device_reads_in_place() != 0
+            && gizmo_gpu_is_host_backend() == 0
+            && !gizmo_gpu_memory_is_host_coherent());
     if(!g_transport_substep_flush_failed && substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && n_rows_now > 0
        && g_substep_vsig == NULL
        && hydro_substep_dev_cache_can_run_first_compact(n_rows_now, csr_pairs_now)) {
+        const bool prepare_kick = All.Transport_Subcycle_N >= 2 && g_substep_geom_active;
         if(hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts(),
                                               gizmo_sym_active_indices, n_rows_now,
                                               gizmo_sym_csr_offsets(),
-                                              gizmo_sym_neighbor_list.neighbors)) {
+                                              gizmo_sym_neighbor_list.neighbors,
+                                              prepare_kick, tsub_prezeroed_gpu_wb, ghost_wakeups_zeroed)) {
             direct_substep_out = 1;
             /* Prepare pure-HBM GPU kick state (O(n_rows_now)) when multi-substep loop runs in HBM;
              * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
-            if(All.Transport_Subcycle_N >= 2 && g_substep_geom_active) {
+            if(prepare_kick) {
                 transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now);
                 const int enable_direct_gh = (!g_substep_run_on_host && hydro_substep_dev_cache_is_cells_active()
                                               && transport_substep_kick_hbm_is_active()) ? 1 : 0;
@@ -2086,6 +2137,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 ? gizmo_sym_neighbor_list.total_pairs
                 : gizmo_sym_csr_offsets()[n_rows_now];
         }
+        // A full refresh replaces P and may have copied the owner's wakeup into a ghost.
+        if(!g_substep_ghosts_compact_only) {ghost_wakeups_zeroed = false;}
     }
     /* On unified-memory GPU or host-default builds where CellP_gpu aliases CellP_host,
      * the non-cached substep kernel can write transport Dt_* directly into CellP[ii],
@@ -2113,13 +2166,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             : (struct hydro_data_out *) mymalloc("transport_hydro_out",
                 (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
 
-        const bool tsub_prezeroed_gpu_wb = (gizmo_particle_storage_device_reads_in_place() != 0
-            && gizmo_gpu_is_host_backend() == 0
-            && !gizmo_gpu_memory_is_host_coherent());
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
             const int num_ghosts_wb = ghost_get_num_ghosts();
-            hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb);
+            if(!ghost_wakeups_zeroed) {hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb);}
             if(tsub_prezeroed_gpu_wb) {
                 ghost_writeback_begin_wakeup_prezeroed_gpu();
             } else {
