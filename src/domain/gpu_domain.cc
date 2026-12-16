@@ -45,6 +45,7 @@
 #include "../gravity/gpu_peano_walk_functions.h"   /* gpu_peano_and_morton_key: the device copy of the key the host forms */
 #include "domain_key_functions.h"
 #include "domain_cost_functions.h"
+#include "gpu_domain_sort.h"
 
 #if defined(__clang__)
 #pragma clang fp contract(off)   /* nothing here may fuse a multiply into an add the host keeps separate */
@@ -137,8 +138,8 @@ template <class Rec> struct DdWord {
 };
 
 /* dst[j] = src[ord ? (ord[j] & 0xFFFFFFFF) : j] for j < n, word by word via strict-aliasing-safe memcpy. */
-template <class Rec>
-static bool dd_gather_records_async(const char *tag, Rec *dst, const Rec *src, int64_t n, const unsigned long long *ord)
+template <class Rec, class Ord>
+static bool dd_gather_records_async(const char *tag, Rec *dst, const Rec *src, int64_t n, const Ord *ord)
 {
     using W = typename DdWord<Rec>::type;
     constexpr int64_t NW = DdWord<Rec>::count;
@@ -1210,6 +1211,241 @@ int gpu_domain_move_range(int dst_start, int src_start, int n)
     struct particle_data *pp = P;
     return dd_gather_records("gpu_domain_move_range", pp + dst_start, (const struct particle_data *) (pp + src_start), (int64_t) n,
                              (const unsigned long long *) nullptr) ? 1 : 0;
+}
+
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Peano-key ordering on the device (gpu_domain_sort.h).
+ *
+ * A stable LSD radix sort over the 128-bit key in 4-bit digits, the tiled pass of mode_d_stable_radix
+ * (mesh/mode_d_export.h): per tile of consecutive records a 16-bucket count, one digit-major exclusive scan, and an
+ * in-order placement.  Records start in slot order and every pass is stable, so the result is (key, slot) order --
+ * a total order, hence the one the host comparator gives.  A digit on which every key agrees is skipped: its stable
+ * pass is the identity.  Nothing waits for the host between passes.
+ * ------------------------------------------------------------------------------------------------------------- */
+namespace {
+
+struct DdKeySlot {uint64_t hi; uint64_t lo; uint32_t slot; uint32_t pad;};
+
+static DdBuf g_sort;      /* two record buffers, the histogram, and the sorted output: released by each call */
+static DdBuf g_perm;      /* the reorder's gather order (4 B/slot), which outlives the radix buffers: released by each call */
+static DdBuf g_reorder;   /* out-of-place record scratch of the reorder: released by each call */
+
+KOKKOS_INLINE_FUNCTION void dd_key_split(const peanokey k, uint64_t &hi, uint64_t &lo)
+{
+#if (BITS_PER_DIMENSION <= 21)
+    hi = 0; lo = (uint64_t) k;
+#else
+    hi = (uint64_t) (((unsigned __int128) k) >> 64); lo = (uint64_t) k;
+#endif
+}
+
+/* Bits on which two keys differ: (OR k) & (OR ~k), per half. */
+struct DdKeyVary
+{
+    using value_type = uint64_t[];
+    const unsigned value_count = 4;
+    const DdKeySlot *r;
+    KOKKOS_INLINE_FUNCTION void operator()(const int j, value_type v) const
+    {
+        v[0] |= r[j].hi; v[1] |= r[j].lo; v[2] |= ~r[j].hi; v[3] |= ~r[j].lo;
+    }
+    KOKKOS_INLINE_FUNCTION void join(value_type dst, const value_type src) const {for(int k = 0; k < 4; k++) {dst[k] |= src[k];}}
+    KOKKOS_INLINE_FUNCTION void init(value_type v) const {for(int k = 0; k < 4; k++) {v[k] = 0;}}
+};
+
+static size_t dd_align256(size_t b) {return (b + 255) & ~(size_t) 255;}
+
+/* Sort slots [slot0, slot0 + n) by (key, slot).  keys_dev: n device keys, or NULL to stage keys_host into the spare
+ * record buffer.  extra_bytes: room the caller wants after the sort scratch (returned in *extra).  Returns the
+ * sorted records (one of the two buffers; *spare is the other), or NULL with nothing written outside g_sort. */
+static DdKeySlot *dd_sort_key_slots(const peanokey *keys_dev, const peanokey *keys_host, int slot0, int n,
+                                    size_t extra_bytes, DdKeySlot **spare, void **extra)
+{
+    const int tile = (n >= 65536) ? 256 : 64;
+    const int n_tiles = 1 + (n - 1) / tile;
+    if(n_tiles > INT_MAX / 16) {return nullptr;}
+    const int n_hist = 16 * n_tiles;
+    const size_t rec_b = dd_align256((size_t) n * sizeof(DdKeySlot));
+    const size_t hist_b = dd_align256((size_t) n_hist * sizeof(int));
+    char *base = (char *) dd_buf_reserve(g_sort, 2 * rec_b + hist_b + extra_bytes, "gpu_domain_sort");
+    if(!base) {return nullptr;}
+    DdKeySlot *a = (DdKeySlot *) base, *b = (DdKeySlot *) (base + rec_b);
+    int *hist = (int *) (base + 2 * rec_b);
+    *extra = (void *) (base + 2 * rec_b + hist_b);
+    if(!keys_dev) {   /* the spare buffer holds the staged keys until the first pass overwrites it, in stream order */
+        if(!keys_host || !gizmo_gpu_copy_to_device_staged(b, keys_host + slot0, (size_t) n * sizeof(peanokey))) {return nullptr;}
+        keys_dev = (const peanokey *) b;
+    }
+    const peanokey *kd = keys_dev;
+    if(!dd_for_async("gpu_domain_sort_fill", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int j) {
+        DdKeySlot r;
+        dd_key_split(kd[j], r.hi, r.lo);
+        r.slot = (uint32_t) (slot0 + j); r.pad = 0;
+        a[j] = r;
+    })) {return nullptr;}
+    uint64_t v[4] = {0, 0, 0, 0};
+    try {
+        DdKeyVary f; f.r = a;
+        Kokkos::View<uint64_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> rv(v, 4);
+        Kokkos::parallel_reduce("gpu_domain_sort_vary", Kokkos::RangePolicy<DdExec>(0, n), f, rv);
+        Kokkos::fence("gpu_domain_sort_vary");
+    } catch(...) {dd_recover(); return nullptr;}
+    if(gizmo_gpu_check_last_error("gpu_domain_sort_vary", n)) {return nullptr;}
+    const uint64_t vary_hi = v[0] & v[2], vary_lo = v[1] & v[3];
+    try {
+        for(int shift = 0; shift < 128; shift += 4) {
+            const bool use_hi = (shift >= 64);
+            const int sh = shift & 63;
+            if((((use_hi ? vary_hi : vary_lo) >> sh) & 15u) == 0) {continue;}
+            const DdKeySlot *src = a;
+            DdKeySlot *dst = b;
+            Kokkos::parallel_for("gpu_domain_sort_hist", Kokkos::RangePolicy<DdExec>(0, n_tiles), KOKKOS_LAMBDA(const int t) {
+                int cnt[16];
+                for(int d = 0; d < 16; d++) {cnt[d] = 0;}
+                const int i0 = t * tile, i1 = (n - i0 < tile) ? n : i0 + tile;
+                for(int i = i0; i < i1; i++) {cnt[(int) (((use_hi ? src[i].hi : src[i].lo) >> sh) & 15u)]++;}
+                for(int d = 0; d < 16; d++) {hist[d * n_tiles + t] = cnt[d];}
+            });
+            Kokkos::parallel_scan("gpu_domain_sort_scan", Kokkos::RangePolicy<DdExec>(0, n_hist), KOKKOS_LAMBDA(const int k, int &before, const bool last) {
+                const int c = hist[k];
+                if(last) {hist[k] = before;}
+                before += c;
+            });
+            Kokkos::parallel_for("gpu_domain_sort_place", Kokkos::RangePolicy<DdExec>(0, n_tiles), KOKKOS_LAMBDA(const int t) {
+                int off[16];
+                for(int d = 0; d < 16; d++) {off[d] = hist[d * n_tiles + t];}
+                const int i0 = t * tile, i1 = (n - i0 < tile) ? n : i0 + tile;
+                for(int i = i0; i < i1; i++) {
+                    const DdKeySlot r = src[i];
+                    dst[off[(int) (((use_hi ? r.hi : r.lo) >> sh) & 15u)]++] = r;
+                }
+            });
+            b = a; a = dst;
+        }
+    } catch(...) {dd_recover(); return nullptr;}
+    *spare = b;
+    return a;
+}
+
+/* Every exit releases the sort scratch: it is O(N) and only lives for one call.  keep_perm frees only the radix
+ * buffers.  false = the fence threw: the buffers are kept, since work in flight may still use them. */
+static bool dd_sort_release(bool keep_perm = false)
+{
+    if(g_sort.p || g_perm.p || g_reorder.p) {
+        try {Kokkos::fence("gpu_domain_sort_release");}
+        catch(...) {return false;}
+    }
+    dd_buf_free_unfenced(g_sort);
+    if(!keep_perm) {dd_buf_free_unfenced(g_perm);}
+    dd_buf_free_unfenced(g_reorder);
+    return true;
+}
+
+#ifndef CHIMES   /* with CHIMES the reorder stays on the host */
+/* A device failure in the reorder: the stop is requested before the cleanup fence, which may itself fail. */
+static int dd_reorder_fail(const char *why)
+{
+    gizmo_request_controlled_stop(90032006, why, __FILE__, __LINE__, __FUNCTION__);
+    (void) dd_sort_release();
+    return -1;
+}
+
+/* Device scratch is admitted only while the rank's HBM stays under the per-GCD ceiling (45 of 64 GiB). */
+static bool dd_hbm_admits(size_t bytes)
+{
+    constexpr size_t ceiling = (size_t) 45 << 30;
+    size_t free_b = 0, total_b = 0;
+    if(!gizmo_gpu_device_memory(&free_b, &total_b) || total_b == 0) {return true;}   /* unknown: dd_buf_reserve still checks free room */
+    free_b += gizmo_gpu_device_cache_bytes();
+    const size_t used = (total_b > free_b) ? total_b - free_b : 0;
+    return used <= ceiling && bytes <= ceiling - used;
+}
+#endif
+
+} // namespace
+
+
+int gpu_domain_sort_key_slots(const peanokey *keys_host, int n, int keys_on_device, struct gpu_domain_key_slot *out_host)
+{
+    if(!out_host || n < 2 || !gpu_domain_takes(n)) {return 0;}
+    const peanokey *keys_dev = (keys_on_device && g_keys_n == n && g_keys.p) ? (const peanokey *) g_keys.p : nullptr;
+    if(!keys_dev && !keys_host) {return 0;}
+    DdKeySlot *spare = nullptr;
+    void *extra = nullptr;
+    const DdKeySlot *srt = dd_sort_key_slots(keys_dev, keys_host, 0, n, (size_t) n * sizeof(struct gpu_domain_key_slot), &spare, &extra);
+    if(!srt) {if(!dd_sort_release()) {dd_recover();} return 0;}
+    struct gpu_domain_key_slot *out_dev = (struct gpu_domain_key_slot *) extra;
+    int ok = dd_for("gpu_domain_sort_emit", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int j) {
+        struct gpu_domain_key_slot o;
+#if (BITS_PER_DIMENSION <= 21)
+        o.key = (peanokey) srt[j].lo;
+#else
+        o.key = (peanokey) ((((unsigned __int128) srt[j].hi) << 64) | (unsigned __int128) srt[j].lo);
+#endif
+        o.index = (int) srt[j].slot;
+        out_dev[j] = o;
+    }, n) ? 1 : 0;
+    if(ok) {ok = gizmo_gpu_copy_from_device_staged(out_host, out_dev, (size_t) n * sizeof(struct gpu_domain_key_slot)) ? 1 : 0;}
+    if(!dd_sort_release()) {dd_recover(); return 0;}   /* a second failed fence is a hard exit in dd_recover */
+    return ok;
+}
+
+
+int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_cells, long long *moved_out)
+{
+#ifdef CHIMES
+    (void) keys_host; (void) lo; (void) n; (void) with_cells; (void) moved_out;
+    return 0;   /* ChimesGasVars moves with the cells and holds host pointers: the host reorder carries it */
+#else
+    if(!keys_host || !moved_out || lo < 0 || n < 2 || !gpu_domain_takes(n) || !P || (with_cells && !CellP)) {return 0;}
+    *moved_out = 0;
+    /* Until the first write-back, P[]/CellP[] are untouched: a decline hands the host path a clean slate -- unless the
+     * device cannot even fence, which is a failure. */
+    auto decline = [](int r) {return dd_sort_release() ? r : dd_reorder_fail("gpu_domain_peano_reorder: cleanup fence failed");};
+    DdKeySlot *spare = nullptr;
+    void *extra = nullptr;
+    const DdKeySlot *srt = dd_sort_key_slots(nullptr, keys_host, lo, n, 0, &spare, &extra);
+    uint32_t *perm = srt ? (uint32_t *) dd_buf_reserve(g_perm, (size_t) n * sizeof(uint32_t), "gpu_domain_peano_perm") : nullptr;
+    if(!perm) {return decline(0);}
+
+    /* The gather order (relative to slot lo), the number of slots that change occupant, and the number of equal
+     * adjacent keys, in one pass. */
+    uint64_t packed = 0;
+    if(!dd_reduce("gpu_domain_peano_order", n, KOKKOS_LAMBDA(const int j, uint64_t &acc) {
+        const uint32_t s = srt[j].slot;
+        perm[j] = s - (uint32_t) lo;
+        if(s != (uint32_t) (lo + j)) {acc += 1ull;}
+        if(j > 0 && srt[j].hi == srt[j - 1].hi && srt[j].lo == srt[j - 1].lo) {acc += (1ull << 32);}
+    }, Kokkos::Sum<uint64_t>(packed))) {return decline(0);}
+    const long long moved = (long long) (packed & 0xFFFFFFFFull), n_equal = (long long) (packed >> 32);
+    if(n_equal > 0) {return decline(0);}   /* the host path scans equal keys for coincident particles */
+    if(moved == 0) {return decline(1);}
+
+    /* Only perm[] outlives the sort: the radix buffers are freed before the record scratch is admitted. */
+    if(!dd_sort_release(true)) {return dd_reorder_fail("gpu_domain_peano_reorder: cleanup fence failed");}
+    const size_t p_b = (size_t) n * sizeof(struct particle_data);
+    const size_t c_b = with_cells ? (size_t) n * sizeof(struct gas_cell_data) : 0;
+    const size_t scr_b = (p_b > c_b) ? p_b : c_b;
+    void *scr = dd_hbm_admits(scr_b) ? dd_buf_reserve(g_reorder, scr_b, "gpu_domain_peano_scratch") : nullptr;
+    if(!scr) {return decline(0);}
+
+    /* Gathers read P[]/CellP[] only; the write-backs are the first launches that change them. */
+    struct particle_data *pp = P + lo;
+    struct gas_cell_data *cp = with_cells ? CellP + lo : nullptr;
+    const uint32_t *ord = perm;
+    if(!dd_gather_records_async("gpu_domain_peano_gather_p", (struct particle_data *) scr, (const struct particle_data *) pp, (int64_t) n, ord))
+        {return decline(0);}
+    int ok = dd_gather_records_async("gpu_domain_peano_put_p", pp, (const struct particle_data *) scr, (int64_t) n, (const uint32_t *) nullptr);
+    if(ok && with_cells) {
+        ok = dd_gather_records_async("gpu_domain_peano_gather_c", (struct gas_cell_data *) scr, (const struct gas_cell_data *) cp, (int64_t) n, ord)
+          && dd_gather_records_async("gpu_domain_peano_put_c", cp, (const struct gas_cell_data *) scr, (int64_t) n, (const uint32_t *) nullptr);
+    }
+    if(ok) {ok = dd_fence("gpu_domain_peano_reorder", n);}
+    if(!ok || !dd_sort_release()) {return dd_reorder_fail("gpu_domain_peano_reorder failed after the records began to move");}
+    *moved_out = moved;
+    return 1;
+#endif
 }
 
 

@@ -1309,6 +1309,7 @@ INCL    += 	declarations/allvars.h \
 			domain/domain.h \
 			domain/domain_key_functions.h \
 			domain/domain_cost_functions.h \
+			domain/gpu_domain_sort.h \
 			system/myqsort.h \
 			mesh/kernel.h \
 			eos/eos.h \

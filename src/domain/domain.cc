@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 #include <math.h>
 #include <cmath>
@@ -17,6 +18,7 @@
 #endif
 #include "domain_key_functions.h"
 #include "domain_cost_functions.h"
+#include "gpu_domain_sort.h"
 #include "../galaxy_sf/single_star_record.h"
 #include "../declarations/gpu_rng.h"
 #include "../core/wakeup_sidecar.h"
@@ -143,6 +145,10 @@ static struct peano_hilbert_data
   int index;
 }
  *mp;
+static_assert(sizeof(struct peano_hilbert_data) == sizeof(struct gpu_domain_key_slot)
+              && offsetof(struct peano_hilbert_data, key) == offsetof(struct gpu_domain_key_slot, key)
+              && offsetof(struct peano_hilbert_data, index) == offsetof(struct gpu_domain_key_slot, index),
+              "the device key sort writes mp[] directly");
 
 static int domain_insertnode(struct local_topnode_data *treeA, struct local_topnode_data *treeB, int noA, int noB);
 static void domain_add_cost(struct local_topnode_data *treeA, int noA, long long count, double cost, double gascost);
@@ -1136,7 +1142,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     }
     gizmo_exit_bad_stop_if_requested("domain:particle_type_check");
 
-    int particles_ordered = 0;
+    int particles_ordered = 0, peano_on_host = 0;   /* peano_on_host: the reorder read/moved P[] on the host */
 #ifdef SUBFIND
     if(GrNr < 0)			/* we don't do it when SUBFIND is executed for a certain group */
 #endif
@@ -1148,7 +1154,10 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
      * a bounded interval of decompositions instead of on each one. */
     {
         if(!allow_peano_order_cadence || DomainCallsSincePeanoOrder >= MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS)
-          {particles_ordered = peano_hilbert_order(); DomainCallsSincePeanoOrder = 0;}
+          {
+            particles_ordered = peano_hilbert_order(&peano_on_host); DomainCallsSincePeanoOrder = 0;
+            gizmo_exit_bad_stop_if_requested("domain:peano_order"); /* all ranks: drain a device reorder failure (-1) before the tree */
+          }
         else
           {DomainCallsSincePeanoOrder++;}
     }
@@ -1172,7 +1181,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   DomainTask = (int *) (TopNodes + NTopnodes);
   force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
   gizmo_exit_bad_stop_if_requested("domain:treeallocate"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
-  reconstruct_timebins(particles_ordered); /* peano_hilbert_order() leaves P[]/CellP[] hot on host until layout_changed prefetches */
+  reconstruct_timebins(peano_on_host); /* only a host reorder leaves P[]/CellP[] hot on host; a device one stays in HBM */
   gpu_particles_arena_invalidate(); /* P[] reordered across ranks; arena stale */
   wakeup_sidecar_invalidate();      /* P[] reindexed across ranks → rebuild WakeupDirty from P[] next scan */
   domain_particle_layout_changed("domain_Decomposition", particles_ordered);
@@ -7145,7 +7154,8 @@ int domain_compare_key(const void *a, const void *b)
 {
   if(((struct peano_hilbert_data *) a)->key < (((struct peano_hilbert_data *) b)->key)) {return -1;}
   if(((struct peano_hilbert_data *) a)->key > (((struct peano_hilbert_data *) b)->key)) {return +1;}
-  return 0;
+  return (((struct peano_hilbert_data *) a)->index > ((struct peano_hilbert_data *) b)->index)
+       - (((struct peano_hilbert_data *) a)->index < ((struct peano_hilbert_data *) b)->index);
 }
 
 
@@ -7401,6 +7411,7 @@ int domain_determineTopTree(void)
   double costlimit, countlimit;
   MPI_Status status;
   int multipledomains = All.DomainSegmentsPerRank;
+  int sorted_on_device = 0;
 
   mp = (struct peano_hilbert_data *) mymalloc("mp", sizeof(struct peano_hilbert_data) * NumPart);
 
@@ -7427,10 +7438,12 @@ int domain_determineTopTree(void)
 #else
   /* Without SUBFIND, count == i always, so the loop is embarrassingly parallel */
   const int keys_on_device = gpu_domain_peano_keys(Key, NumPart);   /* from the positions where they live */
+  /* sorted where the keys already are: mp[] arrives in the (key, slot) order mysort_domain gives */
+  sorted_on_device = keys_on_device && gpu_domain_sort_key_slots(NULL, NumPart, 1, (struct gpu_domain_key_slot *) mp);
   #ifdef _OPENMP
-  #pragma omp parallel for schedule(static)
+  #pragma omp parallel for schedule(static) if(!sorted_on_device)
   #endif
-  for(i = 0; i < NumPart; i++)
+  for(i = 0; i < (sorted_on_device ? 0 : NumPart); i++)
     {
       mp[i].key = keys_on_device ? Key[i] : (Key[i] = domain_peano_key(i));
       mp[i].index = i;
@@ -7443,7 +7456,7 @@ int domain_determineTopTree(void)
     endrun(1222);   /* SUBFIND group-count invariant; soft stop drains at the caller's poll after domain_Decomposition (continuation here is bounded: mysort_domain uses count<=NumPart) */
 #endif
 
-  mysort_domain(mp, count, sizeof(struct peano_hilbert_data));
+  if(!sorted_on_device) {mysort_domain(mp, count, sizeof(struct peano_hilbert_data));}
 
   NTopnodes = 1;
   topNodes[0].Daughter = -1;
@@ -8562,7 +8575,8 @@ int domain_insertnode(struct local_topnode_data *treeA, struct local_topnode_dat
 
 static void parallel_sort_phdata_domain(struct peano_hilbert_data *arr, size_t n)
 {
-  auto cmp = [](const peano_hilbert_data &a, const peano_hilbert_data &b) { return a.key < b.key; };
+  /* (key, slot): a total order, so the result is the one gpu_domain_sort_key_slots() produces */
+  auto cmp = [](const peano_hilbert_data &a, const peano_hilbert_data &b) { return (a.key < b.key) || (a.key == b.key && a.index < b.index); };
   const size_t CUTOFF = 10000;
   if(n <= CUTOFF) { std::sort(arr, arr + n, cmp); return; }
   size_t mid = n / 2;

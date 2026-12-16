@@ -1750,7 +1750,7 @@ void open_outputfiles(void);
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
 void open_sn_details_log(void);
 #endif
-int peano_hilbert_order(void);   /* 1 if it ordered the particles */
+int peano_hilbert_order(int *touched_on_host);   /* 1 ordered, 0 not, -1 device failure (stop requested); *touched_on_host: P[] was read/moved on the host */
 void predict(double time);
 void read_ic(char *fname);
 void input_source_filename(char *out, size_t n);   /* which file set this run reads its particles from (IC, or a snapshot when starting from one) */

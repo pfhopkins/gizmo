@@ -9,6 +9,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../domain/gpu_domain_sort.h"
 
 
 
@@ -283,8 +284,9 @@ static long coincident_pass(int do_repair, long nseen, long *nfailed)
     return ndup;
 }
 
-int peano_hilbert_order(void)
+int peano_hilbert_order(int *touched_on_host)
 {
+  *touched_on_host = 0;
   if(ghost_require_no_live_pool_for_layout_change("peano_hilbert_order")) {return 0;}
   gravity_last_ninter_invalidate();
   mg_note_gas_slots_changed(); /* the gas cells are reordered */
@@ -311,7 +313,19 @@ int peano_hilbert_order(void)
   (void) n_gas_bytes; (void) n_part_bytes;
 #endif
 
-  if(N_gas)
+  /* The reorder where the records live: sort, permutation and record moves all on the device, so P[]/CellP[] never
+   * cross to the host.  It declines (nothing changed) on the first ordering, whose input validation below is a host
+   * pass, and whenever two keys are equal, so the host path below runs its coincident-particle scan on them; the
+   * permutation is the same (key, slot) order either way. */
+  long long moved_on_device = 0;   /* a -1 below has requested a controlled stop: neither path then touches the records */
+  const int gas_on_device  = (!first_ordering && N_gas > 0) ? gpu_domain_peano_reorder(Key, 0, N_gas, 1, &moved_on_device) : 0;
+  const int part_on_device = (!first_ordering && gas_on_device >= 0 && NumPart - N_gas > 0)
+                             ? gpu_domain_peano_reorder(Key, N_gas, NumPart - N_gas, 0, &moved_on_device) : 0;
+  const int gas_on_host  = (N_gas > 0 && gas_on_device == 0 && part_on_device >= 0);
+  const int part_on_host = (NumPart - N_gas > 0 && part_on_device == 0 && gas_on_device >= 0);
+  *touched_on_host = gas_on_host || part_on_host || first_ordering;   /* the first ordering's input check reads P[] on the host */
+
+  if(gas_on_host)
     {
       mp = (struct peano_hilbert_data *) mymalloc("mp", sizeof(struct peano_hilbert_data) * N_gas);
 
@@ -398,7 +412,7 @@ int peano_hilbert_order(void)
     }
 
 
-  if(NumPart - N_gas > 0)
+  if(part_on_host)
     {
       const int n_nongas = NumPart - N_gas;
       mp =
@@ -525,7 +539,7 @@ int peano_hilbert_order(void)
   first_ordering = 0;
 
     PRINT_STATUS(" ..Peano-Hilbert done");
-    return 1;
+    return (gas_on_device < 0 || part_on_device < 0) ? -1 : 1;   /* -1: a device failure has requested a controlled stop */
 }
 
 
@@ -533,7 +547,8 @@ int peano_compare_key(const void *a, const void *b)
 {
   if(((struct peano_hilbert_data *) a)->key < (((struct peano_hilbert_data *) b)->key)) {return -1;}
   if(((struct peano_hilbert_data *) a)->key > (((struct peano_hilbert_data *) b)->key)) {return +1;}
-  return 0;
+  return (((struct peano_hilbert_data *) a)->index > ((struct peano_hilbert_data *) b)->index)
+       - (((struct peano_hilbert_data *) a)->index < ((struct peano_hilbert_data *) b)->index);
 }
 
 void reorder_gas(void)
@@ -852,7 +867,8 @@ static int sense_table[8] = { -1, -1, -1, +1, +1, -1, -1, -1 };
 
 static void parallel_sort_phdata_peano(struct peano_hilbert_data *arr, size_t n)
 {
-  auto cmp = [](const peano_hilbert_data &a, const peano_hilbert_data &b) { return a.key < b.key; };
+  /* (key, slot): a total order, so the permutation is the one gpu_domain_peano_reorder() produces */
+  auto cmp = [](const peano_hilbert_data &a, const peano_hilbert_data &b) { return (a.key < b.key) || (a.key == b.key && a.index < b.index); };
   const size_t CUTOFF = 10000;
   if(n <= CUTOFF) { std::sort(arr, arr + n, cmp); return; }
   size_t mid = n / 2;
