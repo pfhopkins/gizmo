@@ -2141,7 +2141,7 @@ struct TreeRearrangeBatch {
                     }
                 }
             }
-            if(!use_host_tree) {mode_b_host_tree_invalidate();}
+            if(!use_host_tree) {mode_b_host_tree_invalidate(false);}
             else {mode_b_host_tree_note_bound_change();}
         }
 
@@ -2226,13 +2226,25 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
      * invalidated when one of these is true, so a call that finds nothing to do
      * costs them nothing. Captured here because the counters are consumed below. */
     int identity_changed = 0;
+    bool shadow_overflow = false;
     if(Gas_split > 0) identity_changed = 1;
 #ifdef GALSF
-    if(Stars_converted) identity_changed = 1;
+    if(Stars_converted) {identity_changed = 1; shadow_overflow = true;}
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
-    if(Grains_promoted) identity_changed = 1;
+    if(Grains_promoted) {identity_changed = 1; shadow_overflow = true;}
 #endif
+
+    /* Conversion producers may change types outside the destinations tracked here.
+     * For splits and eliminations, track move destinations and repack any new tail. */
+    std::vector<int> shadow_touched;
+    const bool track_shadow = host_walk_shadow_is_populated();
+    auto note_shadow_write = [&](int slot) {
+        if(!track_shadow || shadow_overflow) {return;}
+        if(shadow_touched.size() >= 4096) {shadow_overflow = true; return;}
+        try {shadow_touched.push_back(slot);}
+        catch(const std::bad_alloc &) {shadow_overflow = true;}
+    };
 
     const int orig_numpart = NumPart;
 #ifdef CHIMES
@@ -2323,6 +2335,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
                     for(int q = 0; q < n_pairs; q++) {
                         const int a = gas_bad[q], b = ng_gas[q];
+                        note_shadow_write(a);
+                        note_shadow_write(b);
                         if(has_wakeup) {
                             const unsigned char wa = WakeupDirty[a], wb = WakeupDirty[b];
                             WakeupDirty[a] = wb;
@@ -2338,6 +2352,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     gpu_loop_handled = 1;
                 } else if(rc_swap < 0) {
                     post_launch_gpu_err = 1;
+                    shadow_overflow = true;
                     gpu_loop_handled = 1;
                 }
             }
@@ -2357,6 +2372,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 if(j < NumPart-1) {j_next = j + 1;} else {j_next = NumPart - 1;}
                 psave = P[i]; /* otherwise, save the old pointer */
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
+                note_shadow_write(i);
+                note_shadow_write(j);
                 P[j] = psave; /* now set the P[j] equal to the old, saved pointer */
                 if(WakeupDirty && WakeupDirtyValid) {
                     const unsigned char wi = WakeupDirty[i], wj = WakeupDirty[j];
@@ -2455,10 +2472,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
             const bool host_direct = (gizmo_gpu_memory_is_host_coherent() != 0);
             auto copy_slot = [&](int dst, int src, int with_cells) -> bool {
+                note_shadow_write(dst);
                 if(!host_direct) {
                     const int rc = gpu_domain_move_records(&dst, &src, 1, with_cells);
                     if(rc > 0) {return true;}
-                    if(rc < 0) {return false;}
+                    if(rc < 0) {shadow_overflow = true; return false;}
                 }
                 P[dst] = P[src];
                 if(with_cells) {CellP[dst] = CellP[src];}
@@ -2622,6 +2640,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
                 for(int q = 0; q < n_gas_mv; q++) {
                     const int d = gas_dst[q], s = gas_src[q];
+                    note_shadow_write(d);
                     force_tree_swap_attachment_slots(d, s);
                     if(has_wakeup) {
                         const unsigned char w = WakeupDirty[s];
@@ -2631,6 +2650,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 }
                 for(int q = 0; q < n_ng_mv; q++) {
                     const int d = ng_dst[q], s = ng_src[q];
+                    note_shadow_write(d);
                     force_tree_swap_attachment_slots(d, s);
                     if(has_wakeup) {
                         const unsigned char w = WakeupDirty[s];
@@ -2648,6 +2668,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             else if(rc_mv < 0)
             {
                 /* Post-launch device failure already requested controlled stop; do not replay on host. */
+                shadow_overflow = true;
                 used_parallel_elim = 1;
             }
         }
@@ -2703,18 +2724,23 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     }
                 }
                 const int n_gas_mv = (int) gas_dst.size();
-                for(int q = 0; q < n_gas_mv; q++) {force_tree_swap_attachment_slots(gas_dst[q], gas_src[q]);}
+                for(int q = 0; q < n_gas_mv; q++) {
+                    note_shadow_write(gas_dst[q]);
+                    force_tree_swap_attachment_slots(gas_dst[q], gas_src[q]);
+                }
                 const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
+                if(n_gas_mv > 0) {
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_gas_mv))
-                for(int q = 0; q < n_gas_mv; q++)
-                {
-                    const int d = gas_dst[q], s = gas_src[q];
-                    P[d] = P[s];
-                    CellP[d] = CellP[s];
-                    if(has_wakeup) {
-                        const unsigned char w = WakeupDirty[s];
-                        WakeupDirty[d] = w;
-                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    for(int q = 0; q < n_gas_mv; q++)
+                    {
+                        const int d = gas_dst[q], s = gas_src[q];
+                        P[d] = P[s];
+                        CellP[d] = CellP[s];
+                        if(has_wakeup) {
+                            const unsigned char w = WakeupDirty[s];
+                            WakeupDirty[d] = w;
+                            if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
                     }
                 }
                 /* Phase 2 pairing: free slots in [new_ngas, new_numpart) (all [new_ngas, ngas_local) plus dead
@@ -2733,16 +2759,21 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     }
                 }
                 const int n_ng_mv = (int) ng_dst.size();
-                for(int q = 0; q < n_ng_mv; q++) {force_tree_swap_attachment_slots(ng_dst[q], ng_src[q]);}
+                for(int q = 0; q < n_ng_mv; q++) {
+                    note_shadow_write(ng_dst[q]);
+                    force_tree_swap_attachment_slots(ng_dst[q], ng_src[q]);
+                }
+                if(n_ng_mv > 0) {
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_ng_mv))
-                for(int q = 0; q < n_ng_mv; q++)
-                {
-                    const int d = ng_dst[q], s = ng_src[q];
-                    P[d] = P[s];
-                    if(has_wakeup) {
-                        const unsigned char w = WakeupDirty[s];
-                        WakeupDirty[d] = w;
-                        if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    for(int q = 0; q < n_ng_mv; q++)
+                    {
+                        const int d = ng_dst[q], s = ng_src[q];
+                        P[d] = P[s];
+                        if(has_wakeup) {
+                            const unsigned char w = WakeupDirty[s];
+                            WakeupDirty[d] = w;
+                            if(w) {wakeup_sidecar_mark_block_host(d >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                        }
                     }
                 }
                 if(has_wakeup) {
@@ -2765,6 +2796,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 
             if(is_gas)
             {
+                if(i != ngas_local - 1) {note_shadow_write(i);}
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
                 if(WakeupDirty && WakeupDirtyValid) {
@@ -2781,6 +2813,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 ChimesGasVars[ngas_local - 1].abundances = NULL; ChimesGasVars[ngas_local - 1].isotropic_photon_density = NULL; ChimesGasVars[ngas_local - 1].G0_parameter = NULL; ChimesGasVars[ngas_local - 1].H2_dissocJ = NULL;
 #endif
 
+                if(ngas_local != numpart_local) {note_shadow_write(ngas_local - 1);}
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
                 if(WakeupDirty && WakeupDirtyValid) {
                     const unsigned char w_end = WakeupDirty[numpart_local - 1];
@@ -2796,6 +2829,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             }
             else
             {
+                if(i != numpart_local - 1) {note_shadow_write(i);}
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
@@ -2838,7 +2872,20 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
      * point independently, so a collective here would be both wrong and a
      * deadlock risk. The consumer decides what to rebuild; nothing is freed from
      * here. */
-    if(identity_changed) {host_walk_shadow_invalidate(); ghost_exchange_supply_identity_changed("rearrange_particle_sequence"); gpu_sidx_notify_owned_changed(); gpu_leaf_mirror_note_slots_moved(); mg_note_gas_slots_changed();}
+    if(identity_changed) {
+        if(!shadow_overflow && host_walk_shadow_is_populated()) {
+            host_walk_shadow_update_after_rearrange(shadow_touched.data(), (int)shadow_touched.size(), NumPart);
+        } else {
+            host_walk_shadow_invalidate();
+        }
+        ghost_exchange_supply_identity_changed("rearrange_particle_sequence");
+        gpu_sidx_notify_owned_changed();
+        gpu_leaf_mirror_note_slots_moved();
+        mg_note_gas_slots_changed();
+    } else if(shadow_overflow) {
+        /* A failed GPU swap can have written slots before reporting failure. */
+        host_walk_shadow_invalidate();
+    }
 
     MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */
@@ -2854,7 +2901,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
        the case where the spawn reservoir was over threshold but nothing was actually spawned.  The
        reduced count is what is tested, so every rank reaches the same decision and none of them is
        left walking a tree the others rebuilt. */
-    if(flag && !repair_walk_links) {mode_b_host_tree_invalidate();}
+    if(flag && !repair_walk_links) {mode_b_host_tree_invalidate(false);}
     if(flag || identity_changed) {nlr_mode_b_sym_step_cache_invalidate();}
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
     wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);

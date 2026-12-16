@@ -713,8 +713,21 @@ static int particle_storage_placement(size_t particle_arena_bytes)
              : PARTICLE_STORAGE_PLACEMENT_HOST;
 #else
 #if defined(KOKKOS_ENABLE_CUDA)
-    (void) particle_arena_bytes;
-    return cuda_managed_memory_is_host_coherent() ? PARTICLE_STORAGE_PLACEMENT_NONE : PARTICLE_STORAGE_PLACEMENT_DEVICE;
+    if(!cuda_managed_memory_is_host_coherent()) {return PARTICLE_STORAGE_PLACEMENT_DEVICE;}
+    /* Mirror the HIP capacity-share rule: deterministic across P and CellP (no split placement
+     * during resizes) while leaving 55% of each rank's HBM share for tree, solver, and overlap. */
+    if(GizmoRanksPerGpu > 0) {
+        size_t free_b = 0, total_b = 0;
+        if(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+            const size_t share_b = total_b / (size_t)GizmoRanksPerGpu;
+            if(particle_arena_bytes <= (size_t)(0.45 * (double)share_b)) {
+                return PARTICLE_STORAGE_PLACEMENT_DEVICE;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    return PARTICLE_STORAGE_PLACEMENT_NONE;
 #elif defined(KOKKOS_ENABLE_HIP)
     if(hip_memory_is_host_coherent_apu()) {return PARTICLE_STORAGE_PLACEMENT_NONE;}
     if(GizmoRanksPerGpu > 0) {
@@ -1297,6 +1310,8 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= gpu_pm_pool_trim_if_idle();
+    trimmed |= gpu_hmax_gather_trim_if_idle();
+    trimmed |= density_gpu_pools_trim_if_idle();
         trimmed |= gx_device_receiver_trim_if_idle();
         trimmed |= ghost_device_staging_trim_if_idle();
         trimmed |= device_cache_drain_any();
@@ -1400,6 +1415,8 @@ static int trim_device_pools_if_idle(void)
     trimmed |= transport_substep_geom_pool_trim_if_idle();
     trimmed |= gpu_let_install_ring_trim_if_idle();
     trimmed |= gpu_pm_pool_trim_if_idle();
+    trimmed |= gpu_hmax_gather_trim_if_idle();
+    trimmed |= density_gpu_pools_trim_if_idle();
     trimmed |= gx_device_receiver_trim_if_idle();
     trimmed |= ghost_device_staging_trim_if_idle();
     trimmed |= device_cache_drain_any();
@@ -1501,6 +1518,8 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) transport_substep_geom_pool_trim_if_idle();
             (void) gpu_let_install_ring_trim_if_idle();
             (void) gpu_pm_pool_trim_if_idle();
+        (void) gpu_hmax_gather_trim_if_idle();
+        (void) density_gpu_pools_trim_if_idle();
             (void) gx_device_receiver_trim_if_idle();
             (void) ghost_device_staging_trim_if_idle();
             gizmo_gpu_device_cache_drain();
@@ -1525,6 +1544,8 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) transport_substep_geom_pool_trim_if_idle();
         (void) gpu_let_install_ring_trim_if_idle();
         (void) gpu_pm_pool_trim_if_idle();
+        (void) gpu_hmax_gather_trim_if_idle();
+        (void) density_gpu_pools_trim_if_idle();
         (void) gx_device_receiver_trim_if_idle();
         (void) ghost_device_staging_trim_if_idle();
         gizmo_gpu_device_cache_drain();
@@ -2153,7 +2174,10 @@ extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label)
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
     catch(const std::exception &) {
-        if(particle_staging_pool_trim_if_idle() || gpu_pm_pool_trim_if_idle())
+        int pin_trimmed = particle_staging_pool_trim_if_idle();
+        pin_trimmed |= gpu_pm_pool_trim_if_idle();
+        pin_trimmed |= gpu_hmax_gather_trim_if_idle();
+        if(pin_trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
                                : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
@@ -2310,7 +2334,7 @@ extern "C" void gpu_particles_arena_prefetch_range_to_device(int start, int coun
 
 extern "C" void gpu_particles_arena_prefetch_after_rearrange(int device_only_append)
 {
-#if defined(KOKKOS_ENABLE_HIP)
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     /* The device touched the swapped records and scanned for dead slots.
        Let later consumers migrate individual pages after a device-only append. */
     if(device_only_append && gizmo_particle_storage_is_device_resident()) {return;}
