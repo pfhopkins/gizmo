@@ -1423,11 +1423,11 @@ extern "C" int gpu_topnode_moment_resum_device(void)
             if(g_topnode_resum_pool.d_out) {gizmo_gpu_free_device(g_topnode_resum_pool.d_out);}
             g_topnode_resum_pool.d_out = p; g_topnode_resum_pool.out_cap = need_out;
         }
-        if(g_topnode_resum_pool.staged_pin_cap < nent) {
+        if(g_topnode_resum_pool.staged_pin_cap < need_out) {
             struct TopnodeResumStaged *p = (struct TopnodeResumStaged *)gizmo_gpu_alloc_pinned_host(need_out, "topnode_resum_staged_pin");
             if(!p) {return 1;}
             if(g_topnode_resum_pool.h_staged_pin) {gizmo_gpu_free_pinned_host(g_topnode_resum_pool.h_staged_pin);}
-            g_topnode_resum_pool.h_staged_pin = p; g_topnode_resum_pool.staged_pin_cap = nent;
+            g_topnode_resum_pool.h_staged_pin = p; g_topnode_resum_pool.staged_pin_cap = need_out;
         }
         void *d_entries = g_topnode_resum_pool.d_entries;
         void *d_excess  = g_topnode_resum_pool.d_excess;

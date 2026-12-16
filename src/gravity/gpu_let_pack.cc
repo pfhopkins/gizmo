@@ -753,7 +753,7 @@ constexpr size_t let_producer_hbm_cap = 1280ULL * 1024 * 1024;
 constexpr size_t let_wire_bytes_cap = 384ULL * 1024 * 1024;
 constexpr int let_task_cap = 1 << 23;
 constexpr int let_level_cap = 1 << 21;
-constexpr int let_record_cap = 1 << 22;
+constexpr int let_record_cap = 1 << 24;
 constexpr double let_producer_hbm_fraction = 0.40;
 using LetPinned = GIZMO_KOKKOS_PINNED_HOST_SPACE;
 using LetNativeRange = Kokkos::RangePolicy<LetExSpace, Kokkos::LaunchBounds<256, 4>>;
@@ -1435,7 +1435,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             layout[r].root_begin = roots;
             if(run.flags & GpuLetRunRootClosed) {let_send_open_tests[r] = 1;}
             else {
-                if(run.end - run.begin > let_record_cap - roots) {return 0;}
+                if(run.end - run.begin > int(let_header_mask) - roots) {return 0;}
                 roots += run.end - run.begin;
                 ranges_used |= (run.flags & GpuLetRunRange) != 0;
             }

@@ -6909,11 +6909,21 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                     send_units, send_hdr_count, send_payload_bytes, &open_tests_this_build, &native_wire_bytes,
                     true, refreshed, device_weights.empty() ? nullptr : device_weights.data());
             }
-            int verdict = native_rc < 0 ? 2 :
-                (native_rc != 1 || native_output.replayed || gizmo_controlled_stop_local_reason());
-            MPI_Allreduce(MPI_IN_PLACE, &verdict, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            int vstats[4] = {
+                native_rc < 0 ? 2 :
+                    (native_rc != 1 || native_output.replayed || gizmo_controlled_stop_local_reason()),
+                native_rc != 1 ? (int) native_output.decline : 0,
+                native_output.replayed,
+                native_output.tasks
+            };
+            MPI_Allreduce(MPI_IN_PLACE, vstats, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            const int verdict = vstats[0];
             direct = verdict == 0;
             if(verdict != 0) {
+                if(ThisTask == 0) {
+                    printf("..LET GPU-direct fallback: verdict=%d max_decline=%d max_replayed=%d max_tasks=%d\n",
+                           verdict, vstats[1], vstats[2], vstats[3]);
+                }
                 std::fill(open_tests_this_build.begin(), open_tests_this_build.end(), 0);
                 gpu_let_pack_native_release(native_output.lease);
                 if(native_rc >= 0) {native_output = {};}
