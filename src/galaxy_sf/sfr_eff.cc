@@ -235,7 +235,7 @@ double get_starformation_rate(int i, int mode)
 #ifdef GALSF_RESOLVEDISM_SF_CRITERION /* single stars: Jeans mass below FacSfThreshMJ x N_ngb x m */
     {
         if(!single_star_sf_cell_allowed(i)) {return 0;}
-        double rho_phys = CellP[i].Density * All.cf_a3inv, cs = CellP[i].effective_soundspeed(); /* physical, from the gas pressure (no magnetic term) */
+        double rho_phys = CellP[i].Density * All.cf_a3inv, cs = CellP[i].effective_soundspeed(); /* physical, from the cell's total pressure: thermal, plus cosmic rays and radiation where their modules add to it; no magnetic term */
         double MJ = 2.9155697 * cs*cs*cs / (pow(All.G, 1.5) * sqrt(rho_phys)); /* pi^(5/2)/6 c_s^3 / (G^(3/2) rho^(1/2)) */
         if(MJ >= All.FacSfThreshMJ * All.DesNumNgb * P[i].Mass) {return 0;}
         return rateOfSF;
