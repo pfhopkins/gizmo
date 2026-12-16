@@ -724,9 +724,11 @@ static DomainKeepWinner domain_keep_owners_diag_last_winner = KeepFresh;
 static unsigned long long domain_keep_owners_diag_cand1_rep = 0ULL, domain_keep_owners_diag_cand2_pol = 0ULL;
 struct DomainPhaseDiag {
     double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
+    double refine_s = 0, fresh_s = 0;
     double split_c1 = 0, split_c2 = 0, split_c3 = 0, split_eval = 0, split_c1r = 0, split_c2p = 0;
     double exch_alloc = 0, exch_pack = 0, exch_comp = 0, exch_mpi = 0, exch_post = 0;
-    double exch_mpi_post = 0, exch_mpi_wait = 0;
+    double exch_mpi_post = 0, exch_mpi_wait = 0, credit_wait = 0;
+    double gpu_encode = 0, gpu_decode = 0;
     double post_tree = 0, post_pref = 0, post_tb = 0, post_lay = 0;
     unsigned long long pin_hits = 0, pin_fallbacks = 0;
     unsigned long long direct_ok = 0, direct_rounds = 0, direct_bytes = 0;
@@ -4003,7 +4005,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    " fb_dev=%llu fb_ord=%llu fb_win=%llu fb_park=%llu fb_r0=%llu fb_reuse=%llu"
                    " | post_tree=%.3f post_pref=%.3f post_tb=%.3f post_lay=%.3f"
                    " | split_c1=%.3f split_c2=%.3f split_c3=%.3f split_eval=%.3f split_c1r=%.3f split_c2p=%.3f"
-                   " | exch_post=%.3f exch_wait=%.3f\n",
+                   " | refine_s=%.3f fresh_s=%.3f"
+                   " | exch_post=%.3f exch_wait=%.3f credit_wait=%.3f gpu_encode=%.3f gpu_decode=%.3f\n",
                    g_domain_phase_diag.exch_alloc, g_domain_phase_diag.exch_pack, g_domain_phase_diag.exch_comp,
                    g_domain_phase_diag.exch_mpi, g_domain_phase_diag.exch_post, g_domain_phase_diag.pin_hits,
                    g_domain_phase_diag.pin_fallbacks, g_domain_phase_diag.direct_ok, g_domain_phase_diag.direct_rounds,
@@ -4014,7 +4017,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                    g_domain_phase_diag.split_c1, g_domain_phase_diag.split_c2,
                    g_domain_phase_diag.split_c3, g_domain_phase_diag.split_eval,
                    g_domain_phase_diag.split_c1r, g_domain_phase_diag.split_c2p,
-                   g_domain_phase_diag.exch_mpi_post, g_domain_phase_diag.exch_mpi_wait);
+                   g_domain_phase_diag.refine_s, g_domain_phase_diag.fresh_s,
+                   g_domain_phase_diag.exch_mpi_post, g_domain_phase_diag.exch_mpi_wait, g_domain_phase_diag.credit_wait,
+                   g_domain_phase_diag.gpu_encode, g_domain_phase_diag.gpu_decode);
         }
     };
 
@@ -5779,10 +5784,24 @@ static void domain_migration_setup_p2p(const DomainMigrationCredit *send, Domain
   if(requests) {domain_migration_mpi_check(MPI_Waitall(requests, g_domain_setup_requests.data(), MPI_STATUSES_IGNORE));}
 }
 
+/* Small transfers retain a single synchronous launch and fence. For larger
+ * transfers service posted MPI requests on the calling (MPI) thread. */
+static constexpr int domain_migration_overlap_bytes = 1 << 20;
+template<class Progress>
+static bool domain_migration_finish_gpu(Progress progress)
+{
+  for(;;)
+    {
+      const int status = gpu_domain_exchange_query(false);
+      if(status) {return status > 0;}
+      if(!progress()) {return gpu_domain_exchange_query(true) > 0;}
+    }
+}
+
 struct DomainMigrationBatch {
   std::vector<DomainMigrationSlice> slices;
   std::vector<DomainMigrationCredit> credits;
-  int pending = 0;
+  int pending = 0, receiving = 0;
 };
 
 /* Send and receive parity are independent. Each receive slab owns its credits,
@@ -5795,6 +5814,7 @@ class DomainMigrationTransport {
   std::vector<MPI_Status> statuses;
   std::vector<int> completed, expected;
   int out_peers = 0, in_peers = 0, pending = 0;
+  int pending_credits = 0;
   size_t next_peer = 0;
   char failed_payload = 0;
 
@@ -5807,6 +5827,60 @@ class DomainMigrationTransport {
     domain_migration_mpi_check(MPI_Irecv(peer.credit.count, 2, MPI_INT, peer.rank, domain_migration_control_tag,
                                          MPI_COMM_WORLD, &requests[request]));
     ++pending;
+    ++pending_credits;
+  }
+
+  void progress(std::vector<DomainMigrationPeer> &outgoing, int cap, bool &failed, bool block,
+                bool credit_starved = false)
+  {
+    int count = 0;
+    if(block)
+      {
+        const double t0 = my_second();
+        domain_migration_mpi_check(MPI_Waitsome((int) requests.size(), requests.data(), &count,
+                                                completed.data(), statuses.data()));
+        const double elapsed = timediff(t0, my_second());
+        g_domain_phase_diag.exch_mpi_wait += elapsed;
+        if(credit_starved) {g_domain_phase_diag.credit_wait += elapsed;}
+      }
+    else
+      {
+        domain_migration_mpi_check(MPI_Testsome((int) requests.size(), requests.data(), &count,
+                                                completed.data(), statuses.data()));
+      }
+    if(count == MPI_UNDEFINED) {gizmo_fatal_fast_exit(90032007, "domain migration lost pending requests");}
+    pending -= count;
+    for(int i = 0; i < count; ++i)
+      {
+        const int request = completed[i];
+        if(request < out_peers)
+          {
+            --pending_credits;
+            auto &peer = outgoing[request];
+            if((peer.credit.count[0] <= 0 && peer.credit.count[1] <= 0) ||
+               peer.credit.count[0] < 0 || peer.credit.count[0] > peer.row[0].left ||
+               peer.credit.count[1] < 0 || peer.credit.count[1] > peer.row[1].left ||
+               domain_migration_bytes(0, peer.credit.count[0]) > (size_t) cap ||
+               domain_migration_bytes(1, peer.credit.count[1]) > (size_t) cap ||
+               (size_t) domain_migration_bytes(0, peer.credit.count[0]) +
+               domain_migration_bytes(1, peer.credit.count[1]) > (size_t) domain_migration_window)
+              {gizmo_fatal_fast_exit(90032007, "domain migration received an invalid credit");}
+            peer.ready = true;
+          }
+        else if(request < recv_base(0)) {--send[request >= send_base(1)].pending;}
+        else
+          {
+            auto &batch = recv[request >= recv_base(1)];
+            --batch.pending;
+            if(expected[request])
+              {
+                --batch.receiving;
+                int length = 0;
+                domain_migration_mpi_check(MPI_Get_count(&statuses[i], MPI_BYTE, &length));
+                if(length != expected[request]) {failed = true;}
+              }
+          }
+      }
   }
 
 public:
@@ -5832,26 +5906,39 @@ public:
            bool &failed, unsigned long long &rounds, unsigned long long &bytes, double &non_mpi_time)
   {
     for(int p = 0; p < out_peers; ++p) {post_credit_receive(outgoing[p], p);}
+    bool polled_completions = false;
+    auto poll = [&]() {
+      if(!pending) {return false;}
+      const int before = pending;
+      progress(outgoing, cap, failed, false);
+      polled_completions |= pending != before;
+      return pending != 0;
+    };
     unsigned long long send_batches = 0, recv_batches = 0;
     int sw = 1, rw = 1;  /* round zero used parity 0 */
     while(send_left || recv_left || pending || !recv[0].slices.empty() || !recv[1].slices.empty())
       {
-        /* Decode any completed slabs before reusing either their storage or descriptors. */
+        polled_completions = false;
+        /* Payload completion permits decode. Slab reuse also waits for its
+         * credit sends, whose buffers still belong to MPI. */
         for(int w = 0; w < 2; ++w)
-          if(!recv[w].pending && !recv[w].slices.empty())
+          if(!recv[w].receiving && !recv[w].slices.empty())
             {
               const double t0 = my_second();
               if(!failed)
                 {
                   try {
                     const auto &s = recv[w].slices;
-                    failed = !gpu_domain_exchange_encode(nullptr, 0, s.data(), (int) s.size(), nullptr, remapped) ||
-                             !gpu_domain_exchange_decode((int) s.size(), windows.recv[w]);
-                  } catch(...) {failed = true;}
+                    const bool async = pending && s.back().offset + s.back().bytes >= domain_migration_overlap_bytes;
+                    if(!gpu_domain_exchange_prepare(nullptr, 0, s.data(), (int) s.size()) ||
+                       !gpu_domain_exchange_decode(windows.recv[w], async) ||
+                       (async && !domain_migration_finish_gpu(poll))) {failed = true;}
+                  } catch(...) {(void) gpu_domain_exchange_query(true); failed = true;}
                 }
               const double elapsed = timediff(t0, my_second());
               non_mpi_time += elapsed;
               g_domain_phase_diag.exch_post += elapsed;
+              g_domain_phase_diag.gpu_decode += elapsed;
               recv[w].slices.clear();
             }
 
@@ -5859,7 +5946,7 @@ public:
           {
             const int w = first ^ n;
             auto &batch = recv[w];
-            if(batch.pending) {continue;}
+            if(batch.pending || !batch.slices.empty()) {continue;}
             domain_migration_fill_window(batch.credits.data(), incoming.size(), cap,
                                          [&](size_t p, int kind) {return incoming[p].row[kind].left;});
             int offset = 0;
@@ -5884,6 +5971,7 @@ public:
                   domain_migration_mpi_check(MPI_Isend(batch.credits[p].count, 2, MPI_INT, incoming[p].rank,
                                                        domain_migration_control_tag, MPI_COMM_WORLD, &requests[request++]));
                 }
+            batch.receiving = (int) batch.slices.size();
             batch.pending = request - base;
             pending += batch.pending;
             ++recv_batches;
@@ -5920,13 +6008,16 @@ public:
             if(!failed)
               {
                 try {
-                  failed = !gpu_domain_exchange_encode(batch.slices.data(), (int) batch.slices.size(),
-                                                        nullptr, 0, windows.send[w], remapped);
-                } catch(...) {failed = true;}
+                  const bool async = pending && offset >= domain_migration_overlap_bytes;
+                  if(!gpu_domain_exchange_prepare(batch.slices.data(), (int) batch.slices.size(), nullptr, 0) ||
+                     !gpu_domain_exchange_encode(windows.send[w], remapped, async) ||
+                     (async && !domain_migration_finish_gpu(poll))) {failed = true;}
+                } catch(...) {(void) gpu_domain_exchange_query(true); failed = true;}
               }
             const double pack = timediff(pack_t0, my_second());
             non_mpi_time += pack;
             g_domain_phase_diag.exch_pack += pack;
+            g_domain_phase_diag.gpu_encode += pack;
             const double post_t0 = my_second();
             int request = send_base(w);
             for(const auto &s : batch.slices)
@@ -5944,43 +6035,13 @@ public:
             bytes += offset;
           }
 
+        /* Testsome during GPU work may have made a slab or credit ready. Service
+         * it before blocking, even when no posted request remains. */
+        if(polled_completions) {continue;}
         if(pending)
           {
-            int count = 0;
-            const double t0 = my_second();
-            domain_migration_mpi_check(MPI_Waitsome((int) requests.size(), requests.data(), &count,
-                                                    completed.data(), statuses.data()));
-            g_domain_phase_diag.exch_mpi_wait += timediff(t0, my_second());
-            if(count == MPI_UNDEFINED) {gizmo_fatal_fast_exit(90032007, "domain migration lost pending requests");}
-            pending -= count;
-            for(int i = 0; i < count; ++i)
-              {
-                const int request = completed[i];
-                if(request < out_peers)
-                  {
-                    auto &peer = outgoing[request];
-                    if((peer.credit.count[0] <= 0 && peer.credit.count[1] <= 0) ||
-                       peer.credit.count[0] < 0 || peer.credit.count[0] > peer.row[0].left ||
-                       peer.credit.count[1] < 0 || peer.credit.count[1] > peer.row[1].left ||
-                       domain_migration_bytes(0, peer.credit.count[0]) > (size_t) cap ||
-                       domain_migration_bytes(1, peer.credit.count[1]) > (size_t) cap ||
-                       (size_t) domain_migration_bytes(0, peer.credit.count[0]) +
-                       domain_migration_bytes(1, peer.credit.count[1]) > (size_t) domain_migration_window)
-                      {gizmo_fatal_fast_exit(90032007, "domain migration received an invalid credit");}
-                    peer.ready = true;
-                  }
-                else if(request < recv_base(0)) {--send[request >= send_base(1)].pending;}
-                else
-                  {
-                    --recv[request >= recv_base(1)].pending;
-                    if(expected[request])
-                      {
-                        int length = 0;
-                        domain_migration_mpi_check(MPI_Get_count(&statuses[i], MPI_BYTE, &length));
-                        if(length != expected[request]) {failed = true;}
-                      }
-                  }
-              }
+            const bool credit_starved = send_left && pending_credits && (!send[0].pending || !send[1].pending);
+            progress(outgoing, cap, failed, true, credit_starved);
           }
         else if(send_left || recv_left) {gizmo_fatal_fast_exit(90032007, "domain migration stalled without pending requests");}
       }
@@ -6025,7 +6086,7 @@ static void domain_direct_vote_local(int *v)
    * gather, compaction and key scratch belongs to the pre-existing data plane. */
   constexpr size_t per_rank = 2 * sizeof(DomainMigrationPeer) + 2 * sizeof(DomainMigrationCredit)
                            + 11 * (sizeof(MPI_Request) + sizeof(MPI_Status) + 2 * sizeof(int))
-                           + 2 * sizeof(MPI_Request) + 12 * sizeof(DomainMigrationSlice)
+                           + 2 * sizeof(MPI_Request) + 4 * sizeof(MPI_Status) + 12 * sizeof(DomainMigrationSlice)
                            + 10 * 4 * (sizeof(DomainMigrationSlice) + sizeof(int64_t));
   if((size_t) NTask * floors > domain_migration_window ||
      (size_t) NTask * per_rank + 4096 > domain_migration_metadata_limit)
@@ -6086,6 +6147,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
   std::vector<DomainMigrationPeer> outgoing, incoming;
   std::vector<DomainMigrationSlice> sends, recvs;
   std::vector<MPI_Request> reqs;
+  std::vector<MPI_Status> r0_status;
   DomainMigrationTransport transport;
   DomainMigrationMoves gas_moves, other_moves, park_part, park_cell;
   int reason = DD_OK;
@@ -6098,6 +6160,7 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     sends.reserve(2 * out_peers);
     recvs.reserve(2 * in_peers);
     reqs.resize(2 * (out_peers + in_peers));
+    r0_status.resize(reqs.size());
     if(!vote.total_fit) {transport.reserve(out_peers, in_peers);}
     int gas_out = 0, other_out = nsend_gas, gas_in = new_gas, other_in = recv_other_start;
     for(int p = 0; p < NTask; ++p)
@@ -6208,10 +6271,10 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
     if(vote.total_fit) {return DomainMigrationCredit{{peer.row[0].left, peer.row[1].left}};}
     return (send ? g_domain_setup_offer : g_domain_setup_reply)[peer.rank];
   };
-  int out = 0;
+  int out = 0, in = 0;
+  bool defer_encode = false;
   if(!reason)
     {
-      int in = 0;
       for(const auto &p : outgoing) {out = domain_migration_append(sends, p, credit(p, true), out);}
       for(const auto &p : incoming) {in = domain_migration_append(recvs, p, credit(p, false), in);}
       const double plan_t0 = my_second();
@@ -6223,13 +6286,15 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       if(!reason && (!sends.empty() || !recvs.empty()))
         {
           try {
-            if(!gpu_domain_exchange_encode(sends.data(), (int) sends.size(), recvs.data(), (int) recvs.size(),
-                                           windows.send[0], false)) {reason = DD_FB_R0;}
+            defer_encode = !recvs.empty() && out >= domain_migration_overlap_bytes;
+            if(!gpu_domain_exchange_prepare(sends.data(), (int) sends.size(), recvs.data(), (int) recvs.size()) ||
+               (!defer_encode && !gpu_domain_exchange_encode(windows.send[0], false, false))) {reason = DD_FB_R0;}
           } catch(...) {reason = DD_FB_R0;}
         }
       const double pack = timediff(pack_t0, my_second());
       non_mpi_time += pack;
       g_domain_phase_diag.exch_pack += pack;
+      g_domain_phase_diag.gpu_encode += pack;
     }
   if(gizmo_controlled_stop_local_reason()) {reason = DD_FAIL_PREV;}
   domain_migration_mpi_check(MPI_Allreduce(MPI_IN_PLACE, &reason, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD));
@@ -6250,30 +6315,54 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       return false;
     }
 
-  const double post_t0 = my_second();
+  double post_t0 = my_second();
   int nreq = 0;
   for(const auto &r : recvs)
     {
       domain_migration_mpi_check(MPI_Irecv(windows.recv[0] + r.offset, r.bytes, MPI_BYTE, r.peer,
                                            domain_migration_tag(r), MPI_COMM_WORLD, &reqs[nreq++]));
     }
-  for(const auto &s : sends)
+  g_domain_phase_diag.exch_mpi_post += timediff(post_t0, my_second());
+  const int nr = nreq;
+  bool failed = false;
+  bool received = false;
+  auto poll_recv = [&]() {
+    int done = 0;
+    domain_migration_mpi_check(MPI_Testall(nr, reqs.data(), &done, r0_status.data()));
+    received = done != 0;
+    return !received;
+  };
+  if(defer_encode)
     {
-      domain_migration_mpi_check(MPI_Isend(windows.send[0] + s.offset, s.bytes, MPI_BYTE, s.peer,
-                                           domain_migration_tag(s), MPI_COMM_WORLD, &reqs[nreq++]));
+      const double pack_t0 = my_second();
+      failed = !gpu_domain_exchange_encode(windows.send[0], false, true) || !domain_migration_finish_gpu(poll_recv);
+      const double pack = timediff(pack_t0, my_second());
+      non_mpi_time += pack;
+      g_domain_phase_diag.exch_pack += pack;
+      g_domain_phase_diag.gpu_encode += pack;
+    }
+  post_t0 = my_second();
+  char failed_payload = 0;
+  for(const auto &slice : sends)
+    {
+      const void *payload = failed ? (const void *) &failed_payload : windows.send[0] + slice.offset;
+      domain_migration_mpi_check(MPI_Isend(payload, failed ? 0 : slice.bytes, MPI_BYTE, slice.peer,
+                                           domain_migration_tag(slice), MPI_COMM_WORLD, &reqs[nreq++]));
     }
   g_domain_phase_diag.exch_mpi_post += timediff(post_t0, my_second());
 
   /* Encode fenced before posting, so compaction can reuse the particle slots
    * while MPI owns the separate round-zero slabs. */
   const double comp_t0 = my_second();
-  auto move = [](const DomainMigrationMoves &m, int cells, bool cells_only = false) {
-    return gpu_domain_move_records(m.dst.data(), m.src.data(), m.size(), cells, true, cells_only) == 1;
+  const bool progress_moves = nr && std::max(in, out) >= domain_migration_overlap_bytes;
+  auto move = [&](const DomainMigrationMoves &m, int cells, bool cells_only = false) {
+    const bool ok = gpu_domain_move_records(m.dst.data(), m.src.data(), m.size(), cells, true, cells_only) == 1;
+    if(progress_moves && !received && m.size()) {poll_recv();}
+    return ok;
   };
   const bool remapped = park_part.size() || park_cell.size();
-  bool failed = false;
   try {
-    bool ready = move(park_part, 0) && move(park_cell, 1, true) && move(gas_moves, 1) && move(other_moves, 0);
+    bool ready = !failed && move(park_part, 0) && move(park_cell, 1, true) && move(gas_moves, 1) && move(other_moves, 0);
     if(ready)
       {
         for(int i = 0; i < gas_moves.size(); ++i) {Key[gas_moves.dst[i]] = Key[gas_moves.src[i]];}
@@ -6282,24 +6371,51 @@ static bool domain_exchange_direct(long nsend_l, long nsend_gas_l, long nrecv_l,
       }
     if(ready && remapped) {ready = gpu_domain_update_export_order(wire_order.data(), nsend);}
     failed = !ready;
-  } catch(...) {failed = true;}
+  } catch(...) {(void) gpu_domain_exchange_query(true); failed = true;}
   const double comp = timediff(comp_t0, my_second());
   non_mpi_time += comp;
   g_domain_phase_diag.exch_comp += comp;
 
-  const double wait_t0 = my_second();
-  if(nreq) {domain_migration_mpi_check(MPI_Waitall(nreq, reqs.data(), MPI_STATUSES_IGNORE));}
-  g_domain_phase_diag.exch_mpi_wait += timediff(wait_t0, my_second());
+  const bool overlap_decode = in >= domain_migration_overlap_bytes && nreq > nr;
+  auto wait = [&](int first, int end) {
+    if(first == end) {return;}
+    const double t0 = my_second();
+    domain_migration_mpi_check(MPI_Waitall(end - first, reqs.data() + first, r0_status.data() + first));
+    g_domain_phase_diag.exch_mpi_wait += timediff(t0, my_second());
+  };
+  if(overlap_decode)
+    {
+      if(!received) {wait(0, nr);}
+    }
+  else
+    {
+      wait(received ? nr : 0, nreq);
+    }
+  for(int r = 0; r < nr; ++r)
+    {
+      int length = 0;
+      domain_migration_mpi_check(MPI_Get_count(&r0_status[r], MPI_BYTE, &length));
+      if(length != recvs[r].bytes) {failed = true;}
+    }
 
   const double unpack_t0 = my_second();
-  if(!failed && !recvs.empty())
+  bool sent = false;
+  if(!failed && nr)
     {
-      try {failed = !gpu_domain_exchange_decode((int) recvs.size(), windows.recv[0]);}
-      catch(...) {failed = true;}
+      auto poll = [&]() {
+        int done = 0;
+        domain_migration_mpi_check(MPI_Testall(nreq - nr, reqs.data() + nr, &done, MPI_STATUSES_IGNORE));
+        sent = done != 0;
+        return !sent;
+      };
+      failed = !gpu_domain_exchange_decode(windows.recv[0], overlap_decode) ||
+               (overlap_decode && !domain_migration_finish_gpu(poll));
     }
   const double unpack = timediff(unpack_t0, my_second());
   non_mpi_time += unpack;
   g_domain_phase_diag.exch_post += unpack;
+  g_domain_phase_diag.gpu_decode += unpack;
+  if(overlap_decode && !sent) {wait(nr, nreq);}
 
   unsigned long long rounds = local_traffic ? 1 : 0, bytes = out;
   if(!vote.total_fit)
@@ -7100,6 +7216,7 @@ void domain_exchange(void)
 
 void domain_findSplit_work_balanced(int ncpu, int ndomain)
 {
+  const double fresh_t0 = my_second();
   int i, start, end;
   double work, workgas, workavg, work_before, workavg_before;
   double load, fac_work, fac_load, fac_workgas;
@@ -7156,6 +7273,7 @@ void domain_findSplit_work_balanced(int ncpu, int ndomain)
       workavg_before += workavg;
       start = end + 1;
     }
+  g_domain_phase_diag.fresh_s += timediff(fresh_t0, my_second());
 }
 
 static struct domain_segments_data
@@ -7566,6 +7684,7 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
      nor further over it.  The search stops once no task carries any avoidable imbalance. */
   if(mode == 1 && multipledomains * NTask > 1 && NTask > 1)
   {
+      const double refine_t0 = my_second();
       int nswaps_accepted = 0;
       long long iterations_done = 0;
       const int n_segments = multipledomains * NTask;
@@ -7682,10 +7801,18 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
           }
       }
 
-      /* Single-source-of-truth per-quantity normalized score used by both flat and struct-backed paths. */
-      auto score_qty = [&](int q, double v, double &best) {
+      std::vector<double> quantity_denom(n_quantities), avoidable_share(n_quantities);
+      for(int q = 0; q < n_quantities; q++)
+      {
+          quantity_denom[q] = quantity_total[q] + 1.0e-30;
+          avoidable_share[q] = 1 - quantity_floor[q];
+      }
+      auto score_qty = [&](int q, double v) {
+          return (v / quantity_denom[q] - quantity_floor[q]) / avoidable_share[q];
+      };
+      auto update_share = [&](int q, double v, double &best) {
           if(quantity_floor[q] >= 1) {return;}
-          const double score = (v / (quantity_total[q] + 1.0e-30) - quantity_floor[q]) / (1 - quantity_floor[q]);
+          const double score = score_qty(q, v);
           if(score > best) {best = score;}
       };
       /* largest score task t would carry if segment s_out were replaced by segment s_in (s_in < 0: as it stands) */
@@ -7698,11 +7825,11 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
               {
                   const double *so = &seg_q[(size_t) s_out * (size_t) n_quantities];
                   const double *si = &seg_q[(size_t) s_in  * (size_t) n_quantities];
-                  for(int q = 0; q < n_quantities; q++) {score_qty(q, tq[q] + (si[q] - so[q]), result);}
+                  for(int q = 0; q < n_quantities; q++) {update_share(q, tq[q] + (si[q] - so[q]), result);}
               }
               else
               {
-                  for(int q = 0; q < n_quantities; q++) {score_qty(q, tq[q], result);}
+                  for(int q = 0; q < n_quantities; q++) {update_share(q, tq[q], result);}
               }
           }
           else
@@ -7710,7 +7837,7 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
               for(int q = 0; q < n_quantities; q++)
               {
                   const double v = (s_in >= 0) ? task_value(t, q) + (segment_value(s_in, q) - segment_value(s_out, q)) : task_value(t, q);
-                  score_qty(q, v, result);
+                  update_share(q, v, result);
               }
           }
           return result;
@@ -7780,110 +7907,157 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
       const double stop_at = 1.0e-12;   /* no avoidable imbalance left, to round-off */
       long long stale_iters = 0;
 
-      /* Exact-floor early exit for lightweight repartition: when every balanced quantity (including
-       * DOMAIN_TIMEBINS bins) is already <= (total/NTask) * floor_stop_ratio, domain_keep_owners_baseline_bounds()
-       * clamps bound[q] to the exact same floor regardless of further polish swaps. If keep-owners declines,
-       * the caller re-runs full polish before installing the fresh split. */
-      auto all_within_floor = [&]() -> bool {
-          if(floor_stop_ratio <= 0.0) {return false;}
-          const double inv_ntask = 1.0 / (double) NTask;
+      /* The lightweight floor uses the reference comparison and multiplication order.
+       * Only committed swaps can change violations, and then only for two tasks. */
+      std::vector<double> floor_limit;
+      std::vector<int> floor_violations;
+      int violating_tasks = 0;
+      auto update_floor_violations = [&](int t) {
+          int count = 0;
           for(int q = 0; q < n_quantities; q++)
           {
-              const double tot = quantity_total[q];
-              if(tot <= 0.0) {continue;}
-              const double lim = (tot * inv_ntask) * floor_stop_ratio;
-              if(use_flat_q) {
-                  for(int tt = 0; tt < NTask; tt++) {
-                      if(task_q[(size_t) tt * (size_t) n_quantities + (size_t) q] > lim) {return false;}
-                  }
-              } else {
-                  for(int tt = 0; tt < NTask; tt++) {
-                      if(task_value(tt, q) > lim) {return false;}
-                  }
-              }
+              if(quantity_total[q] <= 0.0) {continue;}
+              const double v = use_flat_q ? task_q[(size_t) t * n_quantities + q] : task_value(t, q);
+              count += v > floor_limit[q];
           }
-          return true;
+          violating_tasks += (count != 0) - (floor_violations[t] != 0);
+          floor_violations[t] = count;
       };
-      bool floor_met = all_within_floor();
+      const bool check_floor = !(floor_stop_ratio <= 0.0);
+      if(check_floor)
+      {
+          const double inv_ntask = 1.0 / (double) NTask;
+          floor_limit.resize(n_quantities);
+          for(int q = 0; q < n_quantities; q++) {floor_limit[q] = (quantity_total[q] * inv_ntask) * floor_stop_ratio;}
+          floor_violations.resize(NTask, 0);
+          for(int t = 0; t < NTask; t++) {update_floor_violations(t);}
+      }
+      bool floor_met = check_floor && !violating_tasks;
       if(floor_met) {g_domain_assign_stopped_early = 1;}
 
-      for(long long iter = 0; !floor_met && iter < max_iterations && current_imbalance > stop_at && stale_iters < max_stale; iter++)
-      {
-          iterations_done = iter + 1;
-          stale_iters++;
-          /* pick s1 directly from top[0]'s segments, and s2 uniformly from all other segments */
-          int t1 = top[0];
-          int n1 = (t1 >= 0) ? task_nseg[t1] : 0;
-          if(n1 <= 0) {break;}
-          int s1 = task_segs[task_off[t1] + (int) (next_rand_u64() % (unsigned long long) n1)];
-          int s2 = random_segment();
-          int t2 = domainAssign[s2].task;
-          if(t1 == t2) continue;
-
+      struct Proposal {int s1, s2, t2; unsigned long long cursor;};
+      auto improves = [&](int t1, const Proposal &p) {
+          const int s1 = p.s1, s2 = p.s2, t2 = p.t2;
+          if(t1 == t2) {return false;}
           double load1 = tasklist[t1].load + (domainAssign[s2].load - domainAssign[s1].load), gas1 = tasklist[t1].load_gas + (domainAssign[s2].load_gas - domainAssign[s1].load_gas);
           double load2 = tasklist[t2].load + (domainAssign[s1].load - domainAssign[s2].load), gas2 = tasklist[t2].load_gas + (domainAssign[s1].load_gas - domainAssign[s2].load_gas);
           if((load1 > max_load_per_task && load1 > tasklist[t1].load) || (gas1 > max_gasload_per_task && gas1 > tasklist[t1].load_gas) ||
-             (load2 > max_load_per_task && load2 > tasklist[t2].load) || (gas2 > max_gasload_per_task && gas2 > tasklist[t2].load_gas)) {continue;}
+             (load2 > max_load_per_task && load2 > tasklist[t2].load) || (gas2 > max_gasload_per_task && gas2 > tasklist[t2].load_gas)) {return false;}
 
-          double share1 = share_after(t1, s1, s2), share2 = share_after(t2, s2, s1);
-          double new_imbalance = (share1 > share2) ? share1 : share2;
-          for(int m = 0; m < 3; m++) {if(top[m] >= 0 && top[m] != t1 && top[m] != t2) {if(task_share[top[m]] > new_imbalance) {new_imbalance = task_share[top[m]];} break;}}
-
-          if(new_imbalance < current_imbalance)
+          /* top[0] is t1. The highest score outside the pair is top[1] or top[2]. */
+          const int other = top[1] == t2 ? top[2] : top[1];
+          if(other >= 0 && task_share[other] >= current_imbalance) {return false;}
+          if(!use_flat_q)
           {
-              tasklist[t1].work += domainAssign[s2].work - domainAssign[s1].work;
-              tasklist[t1].load += domainAssign[s2].load - domainAssign[s1].load;
-              tasklist[t1].load_activegas += domainAssign[s2].load_activegas - domainAssign[s1].load_activegas;
-              tasklist[t1].load_gas += domainAssign[s2].load_gas - domainAssign[s1].load_gas;
-              tasklist[t2].work += domainAssign[s1].work - domainAssign[s2].work;
-              tasklist[t2].load += domainAssign[s1].load - domainAssign[s2].load;
-              tasklist[t2].load_activegas += domainAssign[s1].load_activegas - domainAssign[s2].load_activegas;
-              tasklist[t2].load_gas += domainAssign[s1].load_gas - domainAssign[s2].load_gas;
+              return share_after(t1, s1, s2) < current_imbalance &&
+                     share_after(t2, s2, s1) < current_imbalance;
+          }
+
+          /* The reference max starts at zero, and current_imbalance is positive.
+           * A trial improves exactly when no ordered quantity score reaches it.
+           * This integer reduction leaves each lane's floating expressions intact. */
+          const double *tq1 = &task_q[(size_t) t1 * n_quantities], *tq2 = &task_q[(size_t) t2 * n_quantities];
+          const double *sq1 = &seg_q[(size_t) s1 * n_quantities], *sq2 = &seg_q[(size_t) s2 * n_quantities];
+          int blocked = 0;
+#ifdef _OPENMP
+#pragma omp simd reduction(|:blocked)
+#endif
+          for(int q = 0; q < n_quantities; q++)
+          {
+              if(quantity_floor[q] >= 1) {continue;}
+              const double share1 = score_qty(q, tq1[q] + (sq2[q] - sq1[q]));
+              const double share2 = score_qty(q, tq2[q] + (sq1[q] - sq2[q]));
+              blocked |= (share1 >= current_imbalance) | (share2 >= current_imbalance);
+          }
+          return blocked == 0;
+      };
+
+      constexpr int block_size = 32;
+      for(; !floor_met && iterations_done < max_iterations && current_imbalance > stop_at && stale_iters < max_stale;)
+      {
+          const int t1 = top[0], n1 = (t1 >= 0) ? task_nseg[t1] : 0;
+          if(n1 <= 0) {++iterations_done; break;}   /* reference counts the empty-list attempt */
+          /* Favor the serial prefix after each swap, where another acceptance would discard the block. */
+          const int count = (int)std::min({stale_iters < 4 ? 1LL : (long long)block_size,
+                                          max_iterations - iterations_done, max_stale - stale_iters});
+          Proposal proposals[block_size];
+          for(int k = 0; k < count; ++k)
+          {
+              const int s1 = task_segs[task_off[t1] + (int)(next_rand_u64() % (unsigned long long)n1)];
+              const int s2 = random_segment();
+              proposals[k] = {s1, s2, domainAssign[s2].task, seed};
+          }
+          int first = 0;
+          while(first < count && !improves(t1, proposals[first])) {++first;}
+          if(first == count)
+          {
+              iterations_done += count;
+              stale_iters += count;
+              continue;
+          }
+          iterations_done += first + 1;
+          const Proposal &p = proposals[first];
+          seed = p.cursor;
+          const int s1 = p.s1, s2 = p.s2, t2 = p.t2;
+          tasklist[t1].work += domainAssign[s2].work - domainAssign[s1].work;
+          tasklist[t1].load += domainAssign[s2].load - domainAssign[s1].load;
+          tasklist[t1].load_activegas += domainAssign[s2].load_activegas - domainAssign[s1].load_activegas;
+          tasklist[t1].load_gas += domainAssign[s2].load_gas - domainAssign[s1].load_gas;
+          tasklist[t2].work += domainAssign[s1].work - domainAssign[s2].work;
+          tasklist[t2].load += domainAssign[s1].load - domainAssign[s2].load;
+          tasklist[t2].load_activegas += domainAssign[s1].load_activegas - domainAssign[s2].load_activegas;
+          tasklist[t2].load_gas += domainAssign[s1].load_gas - domainAssign[s2].load_gas;
 #if (DOMAIN_TIMEBINS == 1)
-              for(int k = 0; k < NumTimeBinsToBeBalanced; k++) {
-                  tasklist[t1].bin_GravCost[k] += domainAssign[s2].bin_GravCost[k] - domainAssign[s1].bin_GravCost[k];
-                  tasklist[t1].bin_HydroCost[k] += domainAssign[s2].bin_HydroCost[k] - domainAssign[s1].bin_HydroCost[k];
-                  tasklist[t2].bin_GravCost[k] += domainAssign[s1].bin_GravCost[k] - domainAssign[s2].bin_GravCost[k];
-                  tasklist[t2].bin_HydroCost[k] += domainAssign[s1].bin_HydroCost[k] - domainAssign[s2].bin_HydroCost[k];
-              }
+          for(int k = 0; k < NumTimeBinsToBeBalanced; k++) {
+              tasklist[t1].bin_GravCost[k] += domainAssign[s2].bin_GravCost[k] - domainAssign[s1].bin_GravCost[k];
+              tasklist[t1].bin_HydroCost[k] += domainAssign[s2].bin_HydroCost[k] - domainAssign[s1].bin_HydroCost[k];
+              tasklist[t2].bin_GravCost[k] += domainAssign[s1].bin_GravCost[k] - domainAssign[s2].bin_GravCost[k];
+              tasklist[t2].bin_HydroCost[k] += domainAssign[s1].bin_HydroCost[k] - domainAssign[s2].bin_HydroCost[k];
+          }
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-              tasklist[t1].work_subcycle += domainAssign[s2].work_subcycle - domainAssign[s1].work_subcycle;
-              tasklist[t2].work_subcycle += domainAssign[s1].work_subcycle - domainAssign[s2].work_subcycle;
+          tasklist[t1].work_subcycle += domainAssign[s2].work_subcycle - domainAssign[s1].work_subcycle;
+          tasklist[t2].work_subcycle += domainAssign[s1].work_subcycle - domainAssign[s2].work_subcycle;
 #endif
-              if(use_flat_q)
+          if(use_flat_q)
+          {
+              /* Keep flat task_q cache synchronized with tasklist[] above (same quantity ordering as segment_value/task_value). */
+              double *tq1 = &task_q[(size_t) t1 * (size_t) n_quantities];
+              double *tq2 = &task_q[(size_t) t2 * (size_t) n_quantities];
+              const double *sq1 = &seg_q[(size_t) s1 * (size_t) n_quantities];
+              const double *sq2 = &seg_q[(size_t) s2 * (size_t) n_quantities];
+              for(int q = 0; q < n_quantities; q++)
               {
-                  /* Keep flat task_q cache synchronized with tasklist[] above (same quantity ordering as segment_value/task_value). */
-                  double *tq1 = &task_q[(size_t) t1 * (size_t) n_quantities];
-                  double *tq2 = &task_q[(size_t) t2 * (size_t) n_quantities];
-                  const double *sq1 = &seg_q[(size_t) s1 * (size_t) n_quantities];
-                  const double *sq2 = &seg_q[(size_t) s2 * (size_t) n_quantities];
-                  for(int q = 0; q < n_quantities; q++)
-                  {
-                      tq1[q] += sq2[q] - sq1[q];
-                      tq2[q] += sq1[q] - sq2[q];
-                  }
+                  tq1[q] += sq2[q] - sq1[q];
+                  tq2[q] += sq1[q] - sq2[q];
               }
-              int p1 = seg_pos[s1], p2 = seg_pos[s2];
-              task_segs[task_off[t1] + p1] = s2; seg_pos[s2] = p1;
-              task_segs[task_off[t2] + p2] = s1; seg_pos[s1] = p2;
-              domainAssign[s1].task = t2;
-              domainAssign[s2].task = t1;
-              task_share[t1] = share_after(t1, -1, -1);
-              task_share[t2] = share_after(t2, -1, -1);
-              score_update(t1, task_share[t1]);
-              score_update(t2, task_share[t2]);
-              rank_top();
-              current_imbalance = task_share[top[0]];
-              nswaps_accepted++;
-              stale_iters = 0;
-              if(floor_stop_ratio > 0.0 && all_within_floor()) {floor_met = true; g_domain_assign_stopped_early = 1;}
+          }
+          int p1 = seg_pos[s1], p2 = seg_pos[s2];
+          task_segs[task_off[t1] + p1] = s2; seg_pos[s2] = p1;
+          task_segs[task_off[t2] + p2] = s1; seg_pos[s1] = p2;
+          domainAssign[s1].task = t2;
+          domainAssign[s2].task = t1;
+          task_share[t1] = share_after(t1, -1, -1);
+          task_share[t2] = share_after(t2, -1, -1);
+          score_update(t1, task_share[t1]);
+          score_update(t2, task_share[t2]);
+          rank_top();
+          current_imbalance = task_share[top[0]];
+          nswaps_accepted++;
+          stale_iters = 0;
+          if(floor_stop_ratio > 0.0)
+          {
+              update_floor_violations(t1);
+              update_floor_violations(t2);
+              floor_met = violating_tasks == 0;
+              if(floor_met) {g_domain_assign_stopped_early = 1;}
           }
       }
       /* the objective is a transformed quantity, so report the largest raw share beside it, with that quantity's floor */
       double largest_share = 0, its_floor = 0;
       for(int tt = 0; tt < NTask; tt++)
           for(int q = 0; q < n_quantities; q++) {double f = task_value(tt, q) / (quantity_total[q] + 1.0e-30); if(f > largest_share) {largest_share = f; its_floor = quantity_floor[q];}}
+      g_domain_phase_diag.refine_s += timediff(refine_t0, my_second());
       PRINT_STATUS(" ..domain iterative refinement: %d swaps accepted out of %lld attempts; largest avoidable imbalance left %g; largest share of a balanced quantity %g (its floor %g, even split %g)",
                    nswaps_accepted, iterations_done, current_imbalance, largest_share, its_floor, 1.0 / NTask);
       domain_assigned_objective = largest_share;
@@ -7908,6 +8082,7 @@ static void domain_assign_load_or_work_balanced_impl(int mode, int multipledomai
 
 void domain_findSplit_load_balanced(int ncpu, int ndomain)
 {
+  const double fresh_t0 = my_second();
   int i, start, end;
   double load, loadavg, load_before, loadavg_before, fac_load, fac;
   for(i = 0, load = 0; i < ndomain; i++)
@@ -7935,6 +8110,7 @@ void domain_findSplit_load_balanced(int ncpu, int ndomain)
       loadavg_before += loadavg;
       start = end + 1;
     }
+  g_domain_phase_diag.fresh_s += timediff(fresh_t0, my_second());
 }
 
 

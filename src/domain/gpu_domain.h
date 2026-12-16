@@ -15,13 +15,14 @@ struct DomainMigrationSlice {
  * gas rows [gas_base, gas_base + nrecv_gas), others [other_base, other_base + nrecv - nrecv_gas). */
 int  gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, int nrecv_gas,
                                int gas_base, int other_base, int max_slices);
-/* One round: upload the slice table, encode every send into window_send with one kernel, fence.
- * remapped: export order entries carry (cell << 32 | part) after round-0 parking. */
-int  gpu_domain_exchange_encode(const struct DomainMigrationSlice *sends, int nsends,
-                                const struct DomainMigrationSlice *recvs, int nrecvs,
-                                unsigned char *window_send, bool remapped);
-/* Decode every receive of the round (table from the last encode call) with one kernel, fence. */
-int  gpu_domain_exchange_decode(int nrecvs, const unsigned char *window_recv);
+/* Validate and upload the immutable descriptors for the next encode/decode. */
+int  gpu_domain_exchange_prepare(const struct DomainMigrationSlice *sends, int nsends,
+                                 const struct DomainMigrationSlice *recvs, int nrecvs);
+/* Async callers must finish the kernel before reusing descriptors or the slab. */
+int  gpu_domain_exchange_encode(unsigned char *window_send, bool remapped, bool async);
+int  gpu_domain_exchange_decode(const unsigned char *window_recv, bool async);
+/* 1: complete, 0: pending, -1: failed and drained. */
+int  gpu_domain_exchange_query(bool block);
 /* Copy the received keys to the host once, after the last round. */
 int  gpu_domain_exchange_recv_keys(peanokey *gas_dst, int nrecv_gas, peanokey *other_dst, int nrecv_other);
 /* Full decomposition has retired the tree and drained particle users. Try a
