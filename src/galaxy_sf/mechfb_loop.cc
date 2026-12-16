@@ -1041,6 +1041,7 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
     const bool native = step_borrow_active_device(step_active);
     const int n_act = native ? step_active.count : (int) ActiveParticleList.size();
     if (n_act <= 0) {return 1;}  /* no active particle: nothing to clear or draw, the sums stay zero */
+    if (!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
     ScratchTrim trim;
     (void) trim;
     if (!s_scratch.ensure(n_act)) {return 0;}

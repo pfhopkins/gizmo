@@ -1431,7 +1431,9 @@ void cooling_parent_routine(void)
             return;
         }
         if(!active.count) {return;}
-        if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active.count)) {
+        long long active_gas_est = 0;
+        for(int b = 0; b < TIMEBINS; ++b) {if(TimeBinActive[b]) {active_gas_est += TimeBinCountGas[b];}}
+        if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active_gas_est)) {
             cooling_native_launch(active, enter);
             return;
         }

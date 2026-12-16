@@ -49,6 +49,9 @@ void do_first_halfstep_kick(void)
     if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 0))
 #endif
     {
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+    step_materialize_active();
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     OTH_HOST_ACQ_IF(NumPart > 0);
 #else
@@ -146,6 +149,9 @@ void do_second_halfstep_kick(void)
     if(!gpu_kicks_run(ActiveParticleList.data(), (int)ActiveParticleList.size(), 1))
 #endif
     {
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+    step_materialize_active();
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     OTH_HOST_ACQ_IF(NumPart > 0);
 #else

@@ -2396,7 +2396,14 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
     f.crow = {CellP, nullptr, 0, 0};
     /* rows of this type lie below row_limit: gas is held in the first N_gas rows */
     const int row_limit = (type == 0 && N_gas < NumPart) ? N_gas : NumPart;
-    if(pc > 0 && f.pindex < row_limit)
+    /* fill_write_buffer is invoked once per HDF5 block (~44x per snapshot); on host-accessible
+       storage (managed/XNACK or coherent), savepositions() already drained GPU producers via
+       snapshot_count_types cold_read, so reading directly migrates each page once (~180 GB)
+       instead of re-DMAing full particle/cell structs 44x (~8.9 TB, +12.2 s on 16N CAAR).
+       Non-host-accessible device storage still streams via bounded 8 MiB cold_read windows. */
+    const bool direct_host_snapshot_read = gizmo_gpu_is_host_backend() || gizmo_gpu_memory_is_host_coherent()
+        || gizmo_particle_storage_device_reads_in_place();
+    if(pc > 0 && f.pindex < row_limit && !direct_host_snapshot_read)
     {
         if(particle_arena::cold_read(particle_arena::Record::Particle, f.pindex, row_limit - f.pindex, "snapshot_write_P", snapshot_particle_rows, &f)
            == particle_arena::ColdResult::Rejected) {f.rejected = true;}

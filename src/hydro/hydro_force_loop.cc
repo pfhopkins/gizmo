@@ -935,6 +935,7 @@ int hydro_force_preloop_gpu(void)
     if(n_act <= 0) { return 1; }
     if(!gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()
+       || n_act < 256
        || (!native && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))) {
         return 0;
     }
@@ -1342,6 +1343,7 @@ int hydro_force_final_gpu(void)
     if(n_act <= 0) { return 1; }
     if(!gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()
+       || n_act < 256
        || (!native && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))) {
         return 0;
     }

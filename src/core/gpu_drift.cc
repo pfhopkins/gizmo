@@ -1645,6 +1645,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
     return 0;
 #else
     if(n_active == 0) {return 1;}
+    if(active_list != NULL && n_active < 256) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
     if(!gizmo_particle_storage_device_reads_in_place()) {return 0;}
     if(!Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return 0;}
