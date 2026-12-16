@@ -281,6 +281,7 @@ static void force_refresh_hmax_per_type(int Numnodestree, int skip_internal_topn
 
 static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal_topnodes)
 {
+    gpu_gravity_tree_ensure_host_aos("force_refresh_hmax_per_type_host");   /* the host form works on the node arrays */
     /* Step 1: zero per-type bands in all internal nodes. */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, Numnodestree))
@@ -739,7 +740,12 @@ let_build_attempt:
         if(!gizmo_controlled_stop_local_reason()) {
             OTH_RAW_HOST_ACQ_IF(Numnodestree > 0);
             const int hpt_ok = (gpu_refresh_hmax_per_type_soa_device_only(Numnodestree, /*complete=*/0) == 0) ? 1 : 0;
-            if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0) == 0) {
+            if(hpt_ok && gpu_gravity_tree_aos_canonical_retired()) {
+                /* The mirror is the whole tree, per-type bands included: leave the AoS unwritten and let the
+                 * first host reader materialize it (gpu_gravity_tree_ensure_host_aos).  Completes the
+                 * deferred (complete=0) build kernels, as the writeback it replaces did. */
+                gpu_gravity_tree_mark_host_aos_stale();
+            } else if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0) == 0) {
                 if(!hpt_ok) {force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);}
             } else if(!gizmo_controlled_stop_local_reason()) {
                 /* Staged D2H writeback declined (e.g. tight HBM): fall back cleanly to direct path. */
@@ -784,6 +790,14 @@ let_build_attempt:
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
     if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    /* Host AoS lease (OTH-03): the first in-build host readers of the local tree begin here -- the
+     * pseudo-data post (local top leaves) and complete (writes the top nodes), the AoS fallback of the
+     * top-node resum (gpu_pseudo_update.cc), and the host LET pack (let_pack.cc, which reads the whole
+     * local tree).  THE switch point for a zero-writeback build: once the LET is GPU-direct and those
+     * top-node passes run on the mirror, this lease goes (the root check, kick shadow, Mode-B view and
+     * source-reach map below already lease or read the mirror on their own).  A failed lease is drained
+     * by the poll just below.  No-op when the build wrote the AoS. */
+    if(!gizmo_controlled_stop_local_reason()) {gpu_gravity_tree_ensure_host_aos("treebuild_pseudo_let");}
     if(!gizmo_controlled_stop_local_reason()) {
         (void) force_exchange_pseudodata_preflight_local(force_exchange_pseudodata_total_leaves(All.DomainSegmentsPerRank));
     }
@@ -941,7 +955,14 @@ let_build_attempt:
            top node owned by another task is detached and appears in NO rank's tree. */
         if(pseudo_ok && !not_whole_tree_any)
         {
-            long long in_tree = (long long) Nodes[All.TreeNodeIndexBase].N_part;
+            /* One node: from the mirror while the host AoS is retired, never a whole-tree materialization. */
+            struct gpu_tree_node_view_t root_view;
+            const int root_from_mirror = gpu_gravity_tree_host_aos_stale() && gpu_gravity_tree_read_node_soa(All.TreeNodeIndexBase, &root_view) == 0;
+            /* The mirror read failed while the AoS is unwritten: materialize it; failing that a controlled stop is
+             * requested (drained just below) and the unwritten root is never read. */
+            const int root_readable = root_from_mirror || gpu_gravity_tree_ensure_host_aos("treebuild_root_integrity");
+            long long in_tree = !root_readable ? (long long) All.TotNumPart
+                              : root_from_mirror ? (long long) root_view.N_part : (long long) Nodes[All.TreeNodeIndexBase].N_part;
             if(in_tree != (long long) All.TotNumPart)
             {
                 if(ThisTask == 0)
@@ -967,6 +988,7 @@ let_build_attempt:
         gizmo_exit_bad_stop_if_requested("treebuild:before_publish");
         g_pub_stop_s += timediff(t_pub_part, my_second());
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+        gpu_gravity_tree_ensure_host_aos("oth_b0_census");   /* the census snapshot reads the node arrays */
         oth_b0_tree_snapshot(whole_tree_local && counts_any[2] == 0);
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
         oth_b0_let_commit();
@@ -981,6 +1003,7 @@ let_build_attempt:
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* closes the prior tree's gate account and arms the deferred post-density build */
         g_pub_srm_s += timediff(t_pub_part, my_second());
         pub_s += timediff(t_pub, my_second());
+        gpu_gravity_tree_host_aos_diag();   /* rank 0, only when a lease materialized since the last report */
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
         if(building_gravity_tree && !not_whole_tree_any)
         {
@@ -2714,6 +2737,7 @@ void force_tree_note_type_presence(int particle)
     if(type < 0 || type >= 6) {return;}
     const unsigned int bit = (1u << ((unsigned int) type + BITFLAG_TYPEPRESENT_SHIFT));
     gravity_note_retyped(particle);   /* the source-reach map's per-type reach for its top leaf */
+    gpu_gravity_tree_ensure_host_aos("force_tree_note_type_presence");   /* raises the node arrays' type bits */
 
     int no = Father[particle];
     if(no < 0)
@@ -2777,6 +2801,7 @@ void force_add_element_to_tree(int iparent, int ichild)
         return;
     }
 #endif
+    gpu_gravity_tree_ensure_host_aos("force_add_element_to_tree");   /* raises the parent chain's node records */
     int father = Father[iparent];
     int no = Nextnode[iparent];
     Nextnode[iparent] = ichild; // insert new particle into linked list
@@ -5338,6 +5363,8 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     const long long global_max_foreign = force_tree_sync_grow_hint;
     force_tree_sync_grow_hint = 0;
     if(foreign_needed <= 0) {return 0;}   /* nothing to add; never let a zero-import rank steal memory from colocated growers */
+    /* The grow copies the node arrays into a new allocation, which the host AoS lease is keyed on. */
+    gpu_gravity_tree_ensure_host_aos("force_tree_grow_foreign_storage");
     if(foreign_needed > (long long) MaxForeignNodes)
     {
         /* The caller checks this against the ceiling first and retries the whole build with a
@@ -5904,6 +5931,7 @@ void force_refresh_node_moments(void)
 {
     int i, k, no;
     mode_b_host_tree_invalidate();
+    gpu_gravity_tree_ensure_host_aos("force_refresh_node_moments");   /* re-stamps the node arrays' times and kicks */
     PRINT_STATUS("Refreshing tree node moments (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
 
     /* GPU moment-refresh kernel computes local-tree node

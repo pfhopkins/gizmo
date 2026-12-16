@@ -8,6 +8,7 @@
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
 #include "../../mesh/kernel.h"
+#include "../../gravity/gpu_gravity_tree.h"   /* host AoS lease */
 /*!
 * This file was originally part of the GADGET3 code developed by Volker Springel.
 * It has been updated significantly by PFH for basic compatibility with GIZMO,
@@ -61,6 +62,7 @@ void subfind_setup_smoothinglengths(int j)
   gizmo_exit_bad_stop_if_requested("subfind_setup_smoothinglengths:fof_density_split_types_unsupported");
 #endif
   int i, no, p;
+  gpu_gravity_tree_ensure_host_aos("subfind_setup_smoothinglengths");   /* climbs the node arrays from Father[] */
 
   for(i = 0; i < NumPart; i++)
     {

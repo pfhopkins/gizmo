@@ -139,6 +139,23 @@ struct gpu_gravity_tree_soa_t {
     MyGravFloat       *divVmax;       /* Extnodes[].divVmax */
     MyFloat           *hmax_per_type; /* flat [hmax_per_type_cap * 6] local-node mirror of Extnodes[].hmax_per_type[6] */
     int                hmax_per_type_cap; /* right-sized to MaxNodes+1 (local nodes only; 0 for foreign) */
+    /* Pending-kick state of LOCAL nodes (same hmax_per_type_cap bound), canonical only while the host
+     * AoS is retired for this tree (gpu_gravity_tree_host_aos_stale): the extNODE fields a kick writes and
+     * a drift folds, at the AoS precision (MyDouble / integertime), so materializing the AoS from the
+     * mirror is lossless.  `flag` is the extNODE.Flag pass stamp for device passes that dedupe through it.
+     * Foreign nodes carry no pending kick. */
+    Vec3<MyDouble>    *dp;
+    integertime       *ti_lastkicked;
+    int               *flag;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    Vec3<MyDouble>    *rt_dp;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    Vec3<MyDouble>    *dp_dm;
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    Vec3<MyDouble>    *sink_dp;
+#endif
     /* Per-node Ti_current, mirrored for the device.
      *
      * A ONEWAY device walk cannot take a lock, so it cannot drift a node it
@@ -160,6 +177,63 @@ struct gpu_gravity_tree_soa_t {
     Vec3<MyGravFloat> *vs_dm;         /* from Extnodes */
 #endif
 };
+
+/* ============================================================================
+ * HOST AoS LEASE (OTH-03).  On a build that can hold the whole tree losslessly in the
+ * HBM mirror -- discrete non-coherent GPU (gpu_tree_uses_staged_aos_writeback) and
+ * MyGravFloat == MyFloat -- force_treebuild does NOT write Nodes_base/Extnodes_base: the
+ * mirror is the canonical tree and the device kick/drift/kernel-length passes update it
+ * alone.  The AoS is materialized from the mirror, whole and once per tree generation,
+ * the first time a host reader asks for it; from then until the next build the AoS is
+ * canonical again and every legacy dual-write path runs exactly as before.  So:
+ *
+ *   - any host READER or WRITER of local Nodes[]/Extnodes[] calls
+ *     gpu_gravity_tree_ensure_host_aos("site") once, outside any threaded region, before
+ *     its first access (O(1) when the AoS is already current);
+ *   - a device pass that would write the AoS asks gpu_gravity_tree_host_aos_stale() and,
+ *     when it answers 1, writes the mirror's canonical fields instead.
+ *
+ * ensure() answers for the LOCAL range only: the lazily installed foreign range keeps its own
+ * lease (let_ensure_foreign_aos_materialized), taken by the readers that descend imported nodes.
+ * ========================================================================== */
+/* 1 when this run's builds leave the AoS unwritten (the capability; constant per run).
+ * The predicate LET pack/unpack asks to decide whether to skip its AoS mirroring. */
+int  gpu_gravity_tree_aos_canonical_retired(void);
+/* 1 while the CURRENT tree's AoS has not been materialized (the mirror is canonical). */
+int  gpu_gravity_tree_host_aos_stale(void);
+/* 1 while the device kick/drift passes must update the LOCAL tree in the mirror alone: the AoS is
+ * stale and the mirror carries the local pending-kick arrays for every local node. */
+int  gpu_gravity_tree_mirror_canonical(void);
+/* force_treebuild only, at the point the staged writeback would have run: the mirror is complete
+ * and the AoS was not written.  Records GlobFlag, the extNODE.Flag value a written AoS carries. */
+void gpu_gravity_tree_mark_host_aos_stale(void);
+/* Materialize the local AoS from the mirror if stale (O(1) otherwise, and safe to ask from a threaded
+ * region then).  1 = the local AoS is current.  0 = materialization failed: a controlled stop is
+ * requested, the lease STAYS stale, and the caller must not read the node arrays.  Asked stale inside a
+ * threaded region it hard-exits (the region's other threads would read the unwritten AoS). */
+int  gpu_gravity_tree_ensure_host_aos(const char *site);
+/* Per-site materialization census (rank-local): how many ensure() calls actually materialized. */
+void gpu_gravity_tree_host_aos_diag(void);
+
+/* O(1) read of one LOCAL or installed-foreign node from the mirror, for host readers that need a
+ * handful of fields and must not materialize the whole AoS.  0 = filled, 1 = no mirror slot.
+ * Valid while the AoS is stale (the mirror is canonical) and while it is current for every field
+ * the build/moment pass owns (center, len, mass, s, N_part, maxsoft, topology); drifted fields
+ * (s, len, hmax, vmax, vs) are the mirror's, which never under-states a bound. */
+struct gpu_tree_node_view_t {
+    Vec3<MyFloat> center;
+    MyFloat       len;
+    Vec3<MyFloat> s;
+    MyFloat       mass;
+    MyFloat       maxsoft;
+    MyFloat       hmax;
+    MyFloat       vmax;
+    long          N_part;
+    unsigned int  bitflags;
+    int           sibling, nextnode, father;
+    integertime   ti_current;
+};
+int gpu_gravity_tree_read_node_soa(int no, struct gpu_tree_node_view_t *out);
 
 /* Acquire SoA mirror sized for at least min_nodes.  Simplified to
  * a pure capacity-grow / pointer-grab.  No AoS->SoA seeding ever happens

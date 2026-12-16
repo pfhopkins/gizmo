@@ -47,6 +47,7 @@ static Vec3<double> merged_position(int i, int j);
 #include "../gravity/gpu_pseudo_update.h" /* gpu_set_soa_nextnode / gpu_set_soa_sibling: keep SoA node thread coherent with the rearrange pointer fixups */
 #include "../gravity/forcetree.h"         /* force_tree_swap_attachment_slots: the standing tree's attachment record */
 #include "../gravity/let_data.h"          /* let_note_particle_slots_rearranged: invalidate cached LET bucket heads on slot move */
+#include "../gravity/gpu_gravity_tree.h"  /* gpu_gravity_tree_ensure_host_aos: the rearrange scan reads the local node links */
 #include "../mesh/source_reach_map.h"     /* its per-slot record follows the particles */
 #ifdef GENERAL_RELATIVITY
 #include "../gr/gr_kick_functions.h" /* gr_primitives_of_cell (the GR merge works on the conserved variables) */
@@ -1975,6 +1976,7 @@ struct TreeRearrangeBatch {
 
         if(!active.empty()) {
             let_ensure_foreign_aos_materialized();
+            gpu_gravity_tree_ensure_host_aos("merge_split_rearrange");   /* the scan below reads the local node links */
             std::sort(active.begin(), active.end(),
                       [](const MapPair &x, const MapPair &y) {return x.key < y.key;});
             const MapPair *pairs = active.data();

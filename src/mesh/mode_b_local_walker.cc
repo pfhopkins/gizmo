@@ -346,7 +346,7 @@ void mode_b_predict_topleaf_bounds(int leaf_node,
         *divvmax_out  = hn.divVmax;
         mode_b_predict_host_node_bounds(hn, leaf_node, ti_now, /*oneway=*/0, type_mask, j_reach_scale,
                                         last_ti, last_dt_widen, len_out, node_h_out);
-    } else {
+    } else {   /* node arrays: leased by the caller before any threaded region (source_reach_map_build_split_prep) */
         const struct NODE *nop = &Nodes[leaf_node];
         center_out[0] = (double) nop->center[0];
         center_out[1] = (double) nop->center[1];
@@ -472,7 +472,8 @@ void mode_b_host_tree_build(void)
         return;
     }
 
-    /* Fallback host path (OOM or non-device pack): build into std::vector backing. */
+    /* Fallback host path (OOM or non-device pack): build into std::vector backing, from the node arrays. */
+    if(!gpu_gravity_tree_ensure_host_aos("mode_b_host_tree_build")) {return;}   /* no view over an unwritten tree */
     try {
         g_host_tree.nodes.resize((size_t) num_nodes);
         const size_t next_len = (size_t) tree_slots + (size_t) ntopleaves;
@@ -541,6 +542,18 @@ void mode_b_host_tree_build(void)
     g_host_tree.valid           = 1;
 }
 
+/* Without the host view the walks read the node arrays: take their lease here, before the caller's threaded
+ * region, so the walkers' own lease checks are O(1).  A failed lease leaves it stale (controlled stop requested)
+ * and the walkers then return without reading the unwritten tree. */
+void mode_b_host_walk_lease(void)
+{
+    if(mode_b_host_tree_view_if_ready() != nullptr) {return;}
+#ifdef _OPENMP
+    if(omp_in_parallel()) {return;}   /* a region's walkers fail fast if the caller did not lease before it */
+#endif
+    (void) gpu_gravity_tree_ensure_host_aos("mode_b_walk_prepare");
+}
+
 void mode_b_host_tree_ensure_for_host_fallback(void)
 {
     if(mode_b_host_tree_view_if_ready() != nullptr) {return;}
@@ -548,12 +561,20 @@ void mode_b_host_tree_ensure_for_host_fallback(void)
     if(omp_in_parallel()) {return;}
 #endif
     mode_b_host_tree_build();
+    mode_b_host_walk_lease();
 }
 
 void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count)
 {
-    if(work_count < 256) {return;}
-    mode_b_host_tree_ensure_for_host_fallback();
+    if(work_count >= 256) {mode_b_host_tree_ensure_for_host_fallback(); return;}
+    mode_b_host_walk_lease();   /* tiny-N: walk the node arrays directly, leased here (O(1) once current) */
+}
+
+/* The walkers' guard: the host view, or node arrays leased current.  Inside a region this is O(1) after the
+ * caller's lease above, and fails fast (never reads an unwritten tree) if a caller skipped it. */
+static inline bool host_walk_tree_readable_(const ModeBHostTreeView *hv, const char *site)
+{
+    return hv != nullptr || gpu_gravity_tree_ensure_host_aos(site) != 0;
 }
 
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void)
@@ -616,6 +637,7 @@ void mode_b_host_tree_sync_node(int no)
 static void host_tree_sync_canonical_nodes(const int *nodes, int n)
 {
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !nodes || n <= 0 || !Nodes || !Extnodes) {return;}
+    if(!gpu_gravity_tree_ensure_host_aos("mode_b_host_tree_sync_canonical")) {mode_b_host_tree_invalidate(); return;}
     const int base = g_host_tree.view.tree_base;
     const int num  = g_host_tree.view.num_nodes;
     ModeBHostNode *const dst = g_host_tree.m_nodes;
@@ -679,6 +701,7 @@ void mode_b_host_tree_refresh_nodes_from_host(void)
 {
     mode_b_host_tree_note_bound_change();
     if(!mode_b_host_tree_view_if_ready()) {return;}
+    if(!gpu_gravity_tree_ensure_host_aos("mode_b_host_tree_refresh_from_host")) {mode_b_host_tree_invalidate(); return;}
     const int base = g_host_tree.view.tree_base;
     const int n = g_host_tree.view.num_nodes;
 #ifdef _OPENMP
@@ -805,9 +828,10 @@ static void mode_b_walk_impl(const double pos[3],
     const int oneway = (search_mode == MODE_B_SEARCH_ONEWAY);
     const integertime ti_now = All.Ti_Current;
     const struct DriftKickTableView drift_tables = drift_kick_table_view_host();
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    if(!host_walk_tree_readable_(hv, "mode_b_walk")) {return;}   /* the fallback reads the node arrays */
     /* A symmetric export decision consults the source-reach map, keyed by the query's own top leaf. */
     const int reach_map_leaf = (export_out && !oneway) ? source_reach_map_query_leaf(pos) : -1;
-    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
 
@@ -1000,6 +1024,7 @@ static void mode_b_walk_oneway_remote_leaves(const double pos[3],
     const int pseudo_start = tree_base + MaxNodes + MaxForeignNodes;
     const integertime ti_now = All.Ti_Current;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    if(!host_walk_tree_readable_(hv, "mode_b_walk_oneway_remote")) {return;}   /* the fallback reads the node arrays */
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
     int no = tree_base;
@@ -1124,6 +1149,7 @@ void mode_b_walk_from_start_nodes(const double pos[3],
     const int tree_base      = All.TreeNodeIndexBase;
     const int foreign_start = tree_base + MaxNodes;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    if(!host_walk_tree_readable_(hv, "mode_b_walk_from_start_nodes")) {return;}   /* the fallback reads the node arrays */
     for(int k = 0; k < n_nodes; k++) {
         const int nl = node_list[k];
         if(nl < 0) break;   /* -1 terminator (legacy NodeList convention) */
@@ -1152,6 +1178,7 @@ int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_
     double last_dt_widen = 0.0;
     double node_len = 0.0, node_h = 0.0;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    if(!host_walk_tree_readable_(hv, "mode_b_oneway_node_overlaps")) {return 1;}   /* conservative: keep the node */
     const int off = node_no - tree_base;
     if(hv && off >= 0 && off < hv->num_nodes) {
         const ModeBHostNode &hn = hv->nodes[off];

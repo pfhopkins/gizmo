@@ -830,13 +830,16 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
     const int *src_fath = Father;
     const int n_copy = (n_part_copy < 0) ? 0 : ((n_part_copy > tree_slots) ? tree_slots : n_part_copy);
     struct gpu_gravity_tree_soa_t *soa_ptr = gpu_gravity_tree_soa();
-    const bool use_soa = (!gpu_tree_node_arrays_on_device()
+    /* the mirror when the node arrays are host-resident, and always while the host AoS is retired */
+    const bool use_soa = ((!gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale())
                           && soa_ptr && gpu_gravity_tree_valid()
                           && num_nodes <= gpu_gravity_tree_capacity()
                           && soa_ptr->center && soa_ptr->len && soa_ptr->vmax && soa_ptr->node_ti
                           && soa_ptr->nextnode && soa_ptr->sibling && soa_ptr->bitflags
                           && soa_ptr->father && soa_ptr->divVmax && soa_ptr->hmax
                           && soa_ptr->hmax_per_type && num_nodes <= soa_ptr->hmax_per_type_cap);
+    /* The AoS is unwritten and the mirror cannot serve: decline (the host fallback build takes the lease). */
+    if(!use_soa && gpu_gravity_tree_host_aos_stale()) {return -1;}
     const struct gpu_gravity_tree_soa_t soa_v = use_soa ? *soa_ptr : (struct gpu_gravity_tree_soa_t){0};
 
     try {
@@ -902,6 +905,9 @@ extern "C" int gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_
     const int sync_stamp = GlobFlag;
     const struct NODE *src_nodes = Nodes_base;
     struct extNODE *src_ext = Extnodes_base;
+    /* Host AoS retired: pack from the canonical mirror, deduping through its pass stamps. */
+    const bool in_mirror = gpu_gravity_tree_mirror_canonical() && num_nodes <= gpu_gravity_tree_soa()->hmax_per_type_cap;
+    const struct gpu_gravity_tree_soa_t soa_v = in_mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
 
     try {
         Kokkos::DefaultExecutionSpace exec_space;
@@ -910,9 +916,10 @@ extern "C" int gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_
                              KOKKOS_LAMBDA(const int k) {
             const int off = node_list_dev[k] - tree_base;
             if(off < 0 || off >= num_nodes) {return;}
-            if(Kokkos::atomic_exchange(&src_ext[off].Flag, sync_stamp) == sync_stamp) {return;}
+            if(Kokkos::atomic_exchange(in_mirror ? &soa_v.flag[off] : &src_ext[off].Flag, sync_stamp) == sync_stamp) {return;}
             ModeBHostNode dst;
-            gpu_mode_b_pack_one_node(dst, src_nodes[off], src_ext[off]);
+            if(in_mirror) {gpu_mode_b_pack_one_node_soa(dst, soa_v, off);}
+            else {gpu_mode_b_pack_one_node(dst, src_nodes[off], src_ext[off]);}
             dst_nodes[off] = dst;
         });
         exec_space.fence();
@@ -935,11 +942,15 @@ extern "C" int gpu_mode_b_host_tree_publish_unique_kicks(ModeBHostNode *dst, int
     if(dst != s_mbht_nodes || !Nodes_base || !Extnodes_base || (size_t) num_nodes > s_mbht_nodes_cap) {return -1;}
     const NODE *src_nodes = Nodes_base;
     const extNODE *src_ext = Extnodes_base;
+    /* Host AoS retired: the drifted nodes' full records come from the canonical mirror. */
+    const bool in_mirror = gpu_gravity_tree_mirror_canonical() && num_nodes <= gpu_gravity_tree_soa()->hmax_per_type_cap;
+    const struct gpu_gravity_tree_soa_t soa_v = in_mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
     try {
         Kokkos::parallel_for("gpu_mode_b_publish_unique_kicks", nfull + npatch, KOKKOS_LAMBDA(int k) {
             if(k < nfull) {
                 const int off = full[k] - base;
-                gpu_mode_b_pack_one_node(dst[off], src_nodes[off], src_ext[off]);
+                if(in_mirror) {gpu_mode_b_pack_one_node_soa(dst[off], soa_v, off);}
+                else {gpu_mode_b_pack_one_node(dst[off], src_nodes[off], src_ext[off]);}
             } else {
                 const ModeBNodeKickPatch patch = patches[k - nfull];
                 ModeBHostNode &out = dst[patch.node - base];
@@ -964,7 +975,8 @@ extern "C" int gpu_mode_b_host_tree_refresh_all_nodes(struct ModeBHostNode *dst_
     const struct NODE *src_nodes = Nodes_base;
     const struct extNODE *src_ext = Extnodes_base;
     struct gpu_gravity_tree_soa_t *soa_ptr = gpu_gravity_tree_soa();
-    const bool use_soa = (!gpu_tree_node_arrays_on_device()
+    /* the mirror when the node arrays are host-resident, and always while the host AoS is retired */
+    const bool use_soa = ((!gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale())
                           && soa_ptr && gpu_gravity_tree_valid()
                           && num_nodes <= gpu_gravity_tree_capacity()
                           && soa_ptr->center && soa_ptr->len && soa_ptr->vmax && soa_ptr->node_ti

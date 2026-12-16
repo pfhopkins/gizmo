@@ -558,12 +558,18 @@ gravity_walk_attempt:
         if(Ewald_iter > 0 || (host_candidates > 0 && let_foreign_aos_is_lazy() && !gpu_gravity_tree_soa())) {
             let_ensure_foreign_aos_materialized();
         }
-
         do /* primary point-element loop */
         {
             iter++;
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
+            /* The host walk (force_treeevaluate, and the Ewald correction) reads the LOCAL node arrays for this rank's
+             * own host candidates only (the export round-trip is retired, below), so the lease is taken just before it
+             * runs: an all-device step never materializes the AoS.  O(1) once current; on a failed lease the walk is
+             * skipped and the poll below drains the requested stop. */
+            if(NextParticle < GravPrimaryLoopLen && !gpu_gravity_tree_ensure_host_aos("gravtree_host_walk")) {
+                NextParticle = GravPrimaryLoopLen;
+            }
             if(NextParticle < GravPrimaryLoopLen) {
 #ifdef _OPENMP
 #pragma omp parallel

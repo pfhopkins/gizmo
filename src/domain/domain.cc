@@ -18,6 +18,9 @@
 #endif
 #include "domain_key_functions.h"
 #include "oth_b0_census.h"
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+#include "../gravity/gpu_gravity_tree.h"   /* host AoS lease for the census's standing-tree reads */
+#endif
 #include "../gravity/gpu_topology_build.h"
 #include "domain_cost_functions.h"
 #include "../galaxy_sf/single_star_record.h"
@@ -1237,6 +1240,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 {
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_geometry_reset();
+    gpu_gravity_tree_ensure_host_aos("oth_b0_census_domain");   /* the attachment census climbs the standing tree */
 #endif
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
     particle_arena::layout_drain("domain_Decomposition");

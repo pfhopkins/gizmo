@@ -9,8 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <type_traits>
 
 #include <Kokkos_Core.hpp>
+#ifdef _OPENMP
+#include <omp.h>   /* omp_in_parallel: the host AoS lease is never materialized inside a threaded region */
+#endif
 #if defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)
 #include <hip/hip_runtime.h>
 #elif defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA)
@@ -29,6 +33,7 @@
 #include "gpu_gravity_tree.h"
 #include "gpu_let_pack.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
+#include "gpu_topology_build.h"      /* gpu_topology_writeback_to_aos: the lease's direct-writeback fallback */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
 
 
@@ -354,6 +359,25 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     PLACE_BUILD(divVmax,       MyGravFloat, n);
     PLACE_BUILD(hmax_per_type, MyFloat,     (size_t) suns_cap * 6ULL);
     if(out_soa) {out_soa->hmax_per_type_cap = suns_cap;}
+    /* Local pending-kick state (canonical while the host AoS is retired; same local bound).  Only a build that
+     * can retire the AoS holds it: elsewhere the arrays stay NULL and every reader takes the AoS route. */
+    {
+        const size_t kick_cap = gpu_gravity_tree_aos_canonical_retired() ? (size_t) suns_cap : 0;
+        if(kick_cap > 0) {
+            PLACE_BUILD(dp,            Vec3<MyDouble>, kick_cap);
+            PLACE_BUILD(ti_lastkicked, integertime,    kick_cap);
+            PLACE_BUILD(flag,          int,            kick_cap);
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            PLACE_BUILD(rt_dp,         Vec3<MyDouble>, kick_cap);
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+            PLACE_BUILD(dp_dm,         Vec3<MyDouble>, kick_cap);
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+            PLACE_BUILD(sink_dp,       Vec3<MyDouble>, kick_cap);
+#endif
+        }
+    }
 
     /* Slab C: Foreign-leaf identity sidecars (sized to AllocatedForeignNodes). */
     if(out_soa) {out_soa->foreign_leaf_cap = foreign_cap;}
@@ -419,6 +443,7 @@ extern "C" size_t gpu_gravity_tree_bytes_per_node(void)
          + sizeof(Vec3<MyGravFloat>)             /* node_vs  */
          + 3 * sizeof(MyGravFloat)               /* hmax, vmax, divVmax */
          + sizeof(integertime);                  /* node_ti  */
+         /* the pending-kick arrays exist only where the AoS can be retired, so they are not counted here */
 }
 
 extern "C" size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap)
@@ -600,6 +625,19 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
         if(new_suns_cap < suns_copy) {suns_copy = new_suns_cap;}
         GIZMO_SOA_COPY(suns_backup, (long) suns_copy * 8);
         GIZMO_SOA_COPY(hmax_per_type, (long) suns_copy * 6);
+        /* the local pending-kick state is canonical while the host AoS is retired */
+        GIZMO_SOA_COPY(dp,            suns_copy);
+        GIZMO_SOA_COPY(ti_lastkicked, suns_copy);
+        GIZMO_SOA_COPY(flag,          suns_copy);
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        GIZMO_SOA_COPY(rt_dp,         suns_copy);
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        GIZMO_SOA_COPY(dp_dm,         suns_copy);
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        GIZMO_SOA_COPY(sink_dp,       suns_copy);
+#endif
     }
     /* foreign_leaf_* are deliberately NOT copied: they describe the previous import, which the
      * scatter overwrites for every slot it installs. */
@@ -806,12 +844,200 @@ extern "C" int gpu_tree_uses_staged_aos_writeback(void)
 #endif
 }
 
+/* ============================================================================
+ * HOST AoS LEASE (see gpu_gravity_tree.h).  One record: the tree generation whose AoS
+ * the build left unwritten, keyed -- like the foreign-range lease in let_pack.cc -- on
+ * the node arrays and the mirror it describes, so a rebuild, a reallocation or a mirror
+ * grow can never leave a stale "unwritten" claim standing over a different tree.
+ * ========================================================================== */
+static int         g_host_aos_stale       = 0;
+static long        g_host_aos_stale_gen   = -1;
+static const void *g_host_aos_stale_nodes = NULL;
+static int         g_host_aos_stale_n     = 0;
+
+enum { HOST_AOS_SITE_MAX = 32 };
+static struct {const char *site; long long materialized; double seconds;} g_host_aos_sites[HOST_AOS_SITE_MAX];
+static int       g_host_aos_nsites = 0;
+static long long g_host_aos_mat_total = 0, g_host_aos_retired_builds = 0;
+
+extern "C" int gpu_gravity_tree_aos_canonical_retired(void)
+{
+#if defined(GRAVITY_MIXED_PRECISION)
+    return 0;   /* a single-precision mirror cannot hold the double-precision tree losslessly */
+#else
+    static_assert(std::is_same<MyGravFloat, MyFloat>::value, "the canonical mirror must carry the AoS precision");
+    /* The build retires the AoS only behind the device-only per-type refresh (forcetree.cc), which needs the
+     * particle records device-readable in place: without that no build can retire, so none holds the mirror's
+     * kick storage either (tree_soa_layout_ sizes it on this same answer). */
+    return gpu_tree_uses_staged_aos_writeback() && gizmo_particle_storage_device_reads_in_place();
+#endif
+}
+
+/* The record is live while it describes the tree in hand: the same node arrays, a held mirror, and the
+ * generation it was made for -- which force_treebuild publishes only at its end, so while the build
+ * that made it is still running the published generation is one behind.  Every build clears the record
+ * as it starts (gpu_nextnode_backup_suns), so the one-behind case can only be that build.  The mirror
+ * is reallocated only before a build (acquire) or grown with its local prefix copied (grow_foreign);
+ * neither changes what the record means. */
+static int host_aos_record_live_(void)   /* pure: it is asked from threaded walkers too */
+{
+    if(!g_host_aos_stale) {return 0;}
+    const long gen = force_treebuild_generation();
+    return (g_host_aos_stale_gen == gen || g_host_aos_stale_gen == gen + 1) && g_host_aos_stale_nodes == (const void *) Nodes_base
+           && soa_valid_ && soa_.center;
+}
+
+extern "C" int gpu_gravity_tree_host_aos_stale(void) {return host_aos_record_live_();}
+
+extern "C" int gpu_gravity_tree_mirror_canonical(void)
+{
+    return host_aos_record_live_() && soa_.dp && soa_.ti_lastkicked && soa_.flag && soa_.mass && soa_.divVmax
+           && soa_.hmax_per_type && Numnodestree <= soa_.hmax_per_type_cap;
+}
+
+/* A build begins: whatever the previous tree's record said, the node arrays are being rewritten. */
+static void host_aos_forget_(void) {g_host_aos_stale = 0;}
+
+extern "C" void gpu_gravity_tree_mark_host_aos_stale(void)
+{
+    if(!gpu_gravity_tree_aos_canonical_retired()) {return;}
+    /* The build's deferred (complete=0) kernels finish here, as they did inside the writeback this replaces. */
+    try {Kokkos::fence("gpu_gravity_tree_mark_host_aos_stale");} catch(...) {
+        gizmo_request_controlled_stop(913122, "tree build kernels failed before retiring the host AoS", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(gizmo_gpu_check_last_error("gpu_gravity_tree_mark_host_aos_stale", 0) != 0) {
+        gizmo_request_controlled_stop(913122, "tree build kernels failed before retiring the host AoS", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    /* Called inside force_treebuild, before the build publishes its generation (forcetree.cc bumps it
+     * after the LET and pseudo exchanges), so the record names the generation about to be published. */
+    g_host_aos_stale       = 1;
+    g_host_aos_stale_gen   = force_treebuild_generation() + 1;
+    g_host_aos_stale_nodes = (const void *) Nodes_base;
+    g_host_aos_stale_n     = Numnodestree;
+    g_host_aos_retired_builds++;
+}
+
+static void host_aos_count_site_(const char *site, double seconds)
+{
+    g_host_aos_mat_total++;
+    for(int s = 0; s < g_host_aos_nsites; s++) {
+        if(g_host_aos_sites[s].site == site || (site && g_host_aos_sites[s].site && !strcmp(g_host_aos_sites[s].site, site))) {
+            g_host_aos_sites[s].materialized++; g_host_aos_sites[s].seconds += seconds; return;
+        }
+    }
+    if(g_host_aos_nsites < HOST_AOS_SITE_MAX) {
+        g_host_aos_sites[g_host_aos_nsites].site = site ? site : "(unnamed)";
+        g_host_aos_sites[g_host_aos_nsites].materialized = 1;
+        g_host_aos_sites[g_host_aos_nsites].seconds = seconds;
+        g_host_aos_nsites++;
+    }
+}
+
+extern "C" int gpu_gravity_tree_ensure_host_aos(const char *site)
+{
+    /* LOCAL range only: the foreign range keeps its own lease (let_ensure_foreign_aos_materialized), taken by
+     * the readers that descend imported nodes, so a local reader never pays for the foreign copy. */
+    if(!host_aos_record_live_()) {return 1;}
+#ifdef _OPENMP
+    if(omp_in_parallel()) {
+        /* The region's other threads would read the unwritten AoS before any deferred stop is seen, so a
+         * caller that did not take the lease before its region is a hard bug, not a recoverable state. */
+        printf("Task=%d gpu_gravity_tree_ensure_host_aos(%s): called inside a threaded region while the host tree is unwritten; "
+               "the lease must be taken before the region\n", ThisTask, site ? site : "?");
+        fflush(stdout);
+        gizmo_fatal_hard_exit_reviewed(913120, "host AoS lease taken inside a threaded region", __FILE__, __LINE__, __FUNCTION__);
+    }
+#endif
+    const double t0 = my_second();
+    const int n = g_host_aos_stale_n;
+    /* Every node the mirror holds for this tree, with its canonical drift/kick state. */
+    if(gpu_tree_writeback_all_to_aos_staged(n, /*include_hmax_per_type=*/1, /*complete=*/1) != 0) {
+        /* The staged copy declines when its HBM staging does not fit.  While the build that retired the AoS has
+         * not yet published its tree (no kick or drift can have touched it), the build's own direct writeback --
+         * the fallback force_treebuild took before the lease existed -- reproduces the same AoS exactly. */
+        const int unpublished = (g_host_aos_stale_gen == force_treebuild_generation() + 1);
+        int fail = !unpublished;
+        if(!fail) {
+            g_host_aos_stale = 0;   /* the band copy below skips the AoS while the lease is stale */
+            fail = gpu_topology_writeback_to_aos(0, n) != 0 || gpu_node_reset_ephemeral(n) != 0;
+            if(!fail) {gpu_moment_writeback_to_aos(n); fail = gizmo_controlled_stop_local_reason() != NULL;}
+            if(!fail) {fail = gpu_nextnode_writeback_aos(n) != 0 || gpu_topology_writeback_d_to_aos(n) != 0;}
+            if(!fail) {fail = gpu_refresh_hmax_per_type_soa(n) != 0;}
+            g_host_aos_stale = 1;   /* stale until every piece of the copy has landed */
+        }
+        if(fail) {
+            printf("Task=%d gpu_gravity_tree_ensure_host_aos(%s): materializing %d nodes from the mirror failed\n",
+                   ThisTask, site ? site : "?", n);
+            fflush(stdout);
+            gizmo_request_controlled_stop(913121, "host AoS materialization from the tree mirror failed", __FILE__, __LINE__, __FUNCTION__);
+            return 0;   /* the lease stays stale: no caller may treat the partial AoS as current */
+        }
+    }
+    g_host_aos_stale = 0;   /* from here to the next build the AoS is canonical and the legacy paths own it */
+    host_aos_count_site_(site, timediff(t0, my_second()));
+    return 1;
+}
+
+extern "C" void gpu_gravity_tree_host_aos_diag(void)
+{
+#ifdef OTH_P0_SCOREBOARD   /* a scoreboard diagnostic: silent in production builds (the counters still run) */
+    static long long g_host_aos_mat_reported = 0;
+    if(ThisTask != 0 || !gpu_gravity_tree_aos_canonical_retired() || g_host_aos_mat_total == g_host_aos_mat_reported) {return;}
+#ifndef OUTPUT_TIMING_BREAKDOWN
+    if(g_host_aos_mat_total - g_host_aos_mat_reported < 100) {return;}   /* as the tree-update diagnostic: every 100 */
+#endif
+    g_host_aos_mat_reported = g_host_aos_mat_total;
+    printf(" ..host AoS lease rank0: %lld retired builds, %lld materializations:", g_host_aos_retired_builds, g_host_aos_mat_total);
+    for(int s = 0; s < g_host_aos_nsites; s++) {
+        printf(" %s=%lld(%.3fs)", g_host_aos_sites[s].site, g_host_aos_sites[s].materialized, g_host_aos_sites[s].seconds);
+    }
+    printf("\n");
+#endif
+}
+
+/* O(1) mirror read: one pack kernel into a device record, one D2H copy.  The record lives as long as the
+ * mirror (released with it). */
+static struct gpu_tree_node_view_t *g_node_view_dev = NULL;
+
+extern "C" int gpu_gravity_tree_read_node_soa(int no, struct gpu_tree_node_view_t *out)
+{
+    const int k = gpu_gravity_tree_mirror_slot(no);
+    if(k < 0 || !out || !soa_valid_ || !soa_.center || !soa_.len || !soa_.s || !soa_.mass || !soa_.bitflags
+       || !soa_.sibling || !soa_.nextnode || !soa_.father || !soa_.maxsoft || !soa_.N_part || !soa_.hmax || !soa_.vmax
+       || !soa_.node_ti) {return 1;}
+    if(!g_node_view_dev) {
+        g_node_view_dev = (struct gpu_tree_node_view_t *) gizmo_gpu_alloc_device(sizeof(struct gpu_tree_node_view_t), "tree_node_view");
+        if(!g_node_view_dev) {return 1;}
+    }
+    const struct gpu_gravity_tree_soa_t m = soa_;
+    struct gpu_tree_node_view_t *r = g_node_view_dev;
+    try {
+        Kokkos::parallel_for("gpu_tree_read_node_soa", 1, KOKKOS_LAMBDA(int) {
+            r->center = m.center[k]; r->len = m.len[k];
+            r->s = Vec3<MyFloat>{(MyFloat) m.s[k][0], (MyFloat) m.s[k][1], (MyFloat) m.s[k][2]};
+            r->mass = (MyFloat) m.mass[k]; r->maxsoft = (MyFloat) m.maxsoft[k];
+            r->hmax = (MyFloat) m.hmax[k]; r->vmax = (MyFloat) m.vmax[k];
+            r->N_part = m.N_part[k]; r->bitflags = m.bitflags[k];
+            r->sibling = m.sibling[k]; r->nextnode = m.nextnode[k]; r->father = m.father[k];
+            r->ti_current = m.node_ti[k];
+        });
+        Kokkos::fence("gpu_tree_read_node_soa");
+    } catch(...) {return 1;}
+    if(gizmo_gpu_check_last_error("gpu_tree_read_node_soa", 1) != 0) {return 1;}
+    gizmo_gpu_copy_to_host(out, r, sizeof(*out));
+    return 0;
+}
+
 void gpu_force_kick_trim_children(int n);
 
 extern "C" void gpu_gravity_tree_release(void)
 {
     gpu_force_kick_trim_children(0);
     (void) gpu_let_install_soa_async_drain_all();
+    host_aos_forget_();   /* the mirror that held the canonical tree is going away with the node arrays */
+    if(g_node_view_dev) {gizmo_gpu_free_device(g_node_view_dev); g_node_view_dev = NULL;}
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */
     gpu_gravity_tree_seed_host_release_();
     soa_capacity_ = 0;
@@ -826,6 +1052,7 @@ extern "C" void gpu_gravity_tree_retire(void)
     gpu_force_kick_trim_children(0);
     gpu_gravity_soa_invalidate_drift_stamp_();
     gpu_gravity_soa_invalidate_born_stamp_();
+    host_aos_forget_();
     soa_valid_  = 0;
     soa_.nnodes = 0;
 }
@@ -904,6 +1131,7 @@ extern "C" int gpu_gravity_tree_mirror_slot(int no)
 extern "C" void gpu_nextnode_backup_suns(int n)
 {
     if(n <= 0) {return;}
+    host_aos_forget_();   /* a new tree: the previous tree's unwritten-AoS record no longer describes anything */
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     /* Allocate at MaxNodes+1 (full-tree capacity), not just n (=Numnodestree).

@@ -1353,16 +1353,21 @@ gpu_grav_node_motion_at(const struct gpu_gravity_tree_soa_t &soa, const struct e
 
     if(soa.bitflags[idx] & (1u << BITFLAG_NODEHASBEENKICKED))
     {
-        for(int j = 0; j < 3; j++) {m.dp_[j] = ext[no].dp[j];}
+        /* ext == NULL: the host AoS is retired for this tree and the mirror's local pending-kick arrays are
+         * canonical (gpu_gravity_tree_host_aos_stale); a foreign node carries no pending kick there. */
+        const bool from_mirror = (ext == NULL);
+        /* local slots are [0, MaxNodes); the local arrays' cap is MaxNodes + 1, so slot MaxNodes is foreign slot 0 */
+        const bool local_kick  = from_mirror && idx < soa.hmax_per_type_cap - 1;
+        for(int j = 0; j < 3; j++) {m.dp_[j] = from_mirror ? (local_kick ? soa.dp[idx][j] : 0) : ext[no].dp[j];}
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        for(int j = 0; j < 3; j++) {m.rt_dp_[j] = ext[no].rt_source_lum_dp[j];}
+        for(int j = 0; j < 3; j++) {m.rt_dp_[j] = from_mirror ? (local_kick ? soa.rt_dp[idx][j] : 0) : ext[no].rt_source_lum_dp[j];}
         {double l = 0; for(int b = 0; b < N_RT_FREQ_BINS; b++) {l += (double) soa.stellar_lum[(long) idx * N_RT_FREQ_BINS + b];} m.lum_tot_ = l;}
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-        for(int j = 0; j < 3; j++) {m.dp_dm_[j] = ext[no].dp_dm[j];}
+        for(int j = 0; j < 3; j++) {m.dp_dm_[j] = from_mirror ? (local_kick ? soa.dp_dm[idx][j] : 0) : ext[no].dp_dm[j];}
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-        for(int j = 0; j < 3; j++) {m.sink_dp_[j] = ext[no].sink_dp[j];}
+        for(int j = 0; j < 3; j++) {m.sink_dp_[j] = from_mirror ? (local_kick ? soa.sink_dp[idx][j] : 0) : ext[no].sink_dp[j];}
 #endif
         node_motion_fold_kick(m);
     }
@@ -3719,7 +3724,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     ctx.treeBase = treeBase; ctx.treeParticleSlots = treeParticleSlots_snap;
     ctx.maxNodes = maxNodes_snap; ctx.maxForeignNodes = maxForeignNodes_snap;
     ctx.P_dev = P_dev; ctx.CellP_dev = CellP_dev; ctx.ti = ti_curr_host; ctx.tree_soa = soa_snap;
-    ctx.Extnodes = Extnodes; ctx.tables = tables_snap; ctx.time_fault = time_fault;
+    /* NULL while the host AoS is retired: the walk then reads pending kicks from the mirror */
+    ctx.Extnodes = gpu_gravity_tree_host_aos_stale() ? NULL : Extnodes; ctx.tables = tables_snap; ctx.time_fault = time_fault;
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
     ctx.is_first_step = is_first_step_snap;
 #endif
@@ -4640,7 +4646,7 @@ extern "C" int gpu_ewald_walk_primary(void)
     if(!scratch_block) {printf("gpu_ewald_walk_primary: kokkos_malloc failed\n"); endrun(914102); myfree(idx_host); return 1;}
     struct gpu_grav_time_fault_t *time_fault = (struct gpu_grav_time_fault_t *) (scratch_block + scratch.time_fault);
     memset(time_fault, 0, sizeof(struct gpu_grav_time_fault_t));
-    const struct extNODE *Extnodes_snap = Extnodes;
+    const struct extNODE *Extnodes_snap = gpu_gravity_tree_host_aos_stale() ? NULL : Extnodes;   /* NULL: pending kicks live in the mirror */
     int          *d_idx    = (int *)          (scratch_block + scratch.idx);
     int          *d_failed = (int *)          (scratch_block + scratch.failed);
     Vec3<double> *d_acc    = (Vec3<double> *) (scratch_block + scratch.acc);

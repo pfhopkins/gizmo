@@ -662,6 +662,7 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
                          gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK,
                                                  (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>);
     if(use_omp) {
+        mode_b_host_walk_lease();   /* the walks below read the node arrays when the host view is absent */
         const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
         /* Each thread mutates only its own per_active_cands[aa] (outer vector
          * pre-sized; no shared push) and its own drift counter (diagnostic
