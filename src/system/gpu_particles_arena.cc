@@ -2402,6 +2402,21 @@ extern "C" int gizmo_particle_storage_device_reads_in_place(void)
     return (p_on_device && cellp_on_device) ? 1 : 0;
 }
 
+extern "C" size_t gizmo_particle_storage_headroom_bytes(void)
+{
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent() ||
+       !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    size_t free_b = 0, total_b = 0;
+    if(!gizmo_gpu_device_memory(&free_b, &total_b) || total_b == 0) {return 0;}
+    /* The device-preferred placement threshold (particle_storage_placement) and the HBM budget. */
+    const size_t share = total_b / (size_t) std::max(1, GizmoRanksPerGpu);
+    return std::min((size_t) (0.45 * (double) share), (size_t) 45 << 30);
+#else
+    return 0;
+#endif
+}
+
 extern "C" int gizmo_particle_storage_is_host_resident(void)
 {
     if(gizmo_gpu_default_space_is_host()) {return 0;}
@@ -2746,10 +2761,10 @@ extern "C" int gizmo_gpu_let_mpi_windows(GizmoLetMpiWindows *windows)
 {
     *windows = {};
     if(!gizmo_mpi_gpu_direct_enabled() || gizmo_gpu_default_space_is_host()) {return 0;}
-    if(!g_let_mpi_windows.recv[1]) {
-        if(!gizmo_gpu_let_hbm_fits(4ULL * GIZMO_LET_WINDOW_BYTES)) {return 0;}
+    if(!g_let_mpi_windows.recv[GIZMO_LET_WINDOW_SLABS - 1]) {
+        if(!gizmo_gpu_let_hbm_fits(2ULL * GIZMO_LET_WINDOW_SLABS * GIZMO_LET_WINDOW_BYTES)) {return 0;}
         GizmoLetMpiWindows fresh = {};
-        for(int i = 0; i < 2; ++i) {
+        for(int i = 0; i < GIZMO_LET_WINDOW_SLABS; ++i) {
             fresh.send[i] = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(GIZMO_LET_WINDOW_BYTES, "let_mpi_send"));
             fresh.recv[i] = static_cast<unsigned char *>(gizmo_gpu_alloc_mpi_direct(GIZMO_LET_WINDOW_BYTES, "let_mpi_recv"));
             if(!fresh.send[i] || !fresh.recv[i]) {

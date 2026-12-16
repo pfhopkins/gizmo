@@ -290,28 +290,41 @@ static void parallel_zero_bytes(void *dst, size_t nbytes)
   }
 }
 
+/* Seconds per phase of the capacity migration in progress; reported once per resize by rank 0. */
+struct ResizeTiming {GpuResizeTiming device; double free_s, tree_s;};
+static ResizeTiming resize_timing;
+
 static int resize_migrate_uvm(void **slot, size_t new_bytes, size_t copy_bytes, const char *label,
                               size_t particle_arena_bytes, bool *device_rows_ready = nullptr)
 {
   const size_t prefix = (*slot && copy_bytes > 0) ? ((copy_bytes < new_bytes) ? copy_bytes : new_bytes) : 0;
+  double t0;
   if(device_rows_ready)
     {
-      if(void *fresh = gpu_domain_resize_device_rows(*slot, new_bytes, prefix, label, particle_arena_bytes))
+      if(void *fresh = gpu_domain_resize_device_rows(*slot, new_bytes, prefix, label, particle_arena_bytes, &resize_timing.device))
         {
+          t0 = my_second();
           gpu_particles_uvm_free(*slot);
+          resize_timing.free_s += timediff(t0, my_second());
           *slot = fresh;
           *device_rows_ready = true;
           return 0;
         }
     }
+  t0 = my_second();
   void *fresh = (new_bytes > 0) ? gpu_particles_uvm_alloc_zero_tail(new_bytes, prefix, label, particle_arena_bytes) : NULL;
+  resize_timing.device.alloc += timediff(t0, my_second());
   if(new_bytes > 0 && fresh == NULL) {return 1;}
+  t0 = my_second();
   if(fresh && *slot && prefix > 0)
     {
       if(!gpu_particles_uvm_copy_bytes(fresh, *slot, prefix))
         {parallel_copy_bytes(fresh, *slot, prefix);}
     }
+  resize_timing.device.copy += timediff(t0, my_second());
+  t0 = my_second();
   if(*slot) {gpu_particles_uvm_free(*slot);}
+  resize_timing.free_s += timediff(t0, my_second());
   *slot = fresh;
   return 0;
 }
@@ -395,9 +408,20 @@ static int resize_particle_storage_impl(int new_maxpart, bool domain_boundary)
         }
     }
 
+  const double resize_t0 = my_second();
+  resize_timing = {};
+  const size_t new_arena_bytes = particle_arena_bytes_at(new_maxpart, new_maxpartgas);
+
   /* Release any logically retired tree buffers before resizing particle storage so shrink
-   * and growth migrations never compete with parked SharedSpace allocations. */
-  force_tree_release_retained();
+   * and growth migrations never compete with parked SharedSpace allocations. The retained pool is
+   * sized by MaxPartExpandable, not MaxPart, so a growth that fits the HBM budget beside it keeps
+   * it for the rebuild that follows (freeing managed memory serializes across the ranks of a node). */
+  if(!growing || !gizmo_gpu_let_hbm_fits(new_arena_bytes))
+    {
+      const double t0 = my_second();
+      force_tree_release_retained();
+      resize_timing.tree_s = timediff(t0, my_second());
+    }
 
   /* Drop the derived views of the storage BEFORE anything moves: the arena aliases P/CellP, and
    * the wakeup index is a position-dependent superset of P[]. The next arena acquire re-binds and
@@ -613,7 +637,25 @@ static int resize_particle_storage_impl(int new_maxpart, bool domain_boundary)
   All.MaxPartGas = new_maxpartgas;
   gizmo_gpu_sync_all();   /* All is mirrored per GPU translation unit; the capacity must reach
                              those copies before the next kernel reads it */
-  if(!particle_rows_ready || !cell_rows_ready) {gpu_particles_arena_prefetch_to_device();}
+  double prefetch_all_s = 0;
+  if(!particle_rows_ready || !cell_rows_ready)
+    {
+      const double t0 = my_second();
+      gpu_particles_arena_prefetch_to_device();
+      prefetch_all_s = timediff(t0, my_second());
+    }
+  if(ThisTask == 0)
+    {
+      const auto &t = resize_timing;
+      const double total = timediff(resize_t0, my_second());
+      const double parts = t.device.alloc + t.device.prefetch + t.device.zero + t.device.copy + t.free_s + t.tree_s + prefetch_all_s;
+      printf("Particle storage resize (rank 0): max %d -> %d (%.1f MB), device rows %s: alloc_s=%.3f prefetch_s=%.3f zero_s=%.3f "
+             "copy_s=%.3f free_s=%.3f tree_release_s=%.3f full_prefetch_s=%.3f other_s=%.3f total_s=%.3f\n",
+             old_maxpart, new_maxpart, (double) new_arena_bytes / (1024.0 * 1024.0),
+             (particle_rows_ready && cell_rows_ready) ? "yes" : "no", t.device.alloc, t.device.prefetch, t.device.zero,
+             t.device.copy, t.free_s, t.tree_s, prefetch_all_s, total - parts, total);
+      fflush(stdout);
+    }
   return 0;
 }
 

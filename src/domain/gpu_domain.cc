@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <Kokkos_Core.hpp>
+#include <Kokkos_BitManipulation.hpp>
 #include <Kokkos_Sort.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
@@ -791,6 +792,28 @@ static const int64_t *g_xch_send_prefix = nullptr;
 static const struct DomainMigrationSlice *g_xch_recv_table = nullptr;
 static const int64_t *g_xch_recv_prefix = nullptr;                       /* device word prefix of that table */
 static std::vector<unsigned char> g_xdesc_host;
+/* Pinned host side of g_xdesc. Its upload is ordered on the exchange stream ahead of the kernel
+ * that reads it; the next prepare rewrites it only after that stream has been seen idle. */
+static unsigned char *g_xdesc_pin = nullptr;
+static size_t g_xdesc_pin_cap = 0;
+static bool g_xdesc_upload_pending = false;
+
+static bool dd_xdesc_upload_drain(void)
+{
+    if(!g_xdesc_upload_pending) {return true;}
+    try {DdExec().fence("gpu_domain_xdesc_upload");}
+    catch(...) {dd_recover(); g_xdesc_upload_pending = false; return false;}
+    g_xdesc_upload_pending = false;
+    return true;
+}
+
+static void dd_xdesc_pin_free(void)
+{
+    (void) dd_xdesc_upload_drain();
+    if(g_xdesc_pin) {gizmo_gpu_free_pinned_host(g_xdesc_pin);}
+    g_xdesc_pin = nullptr;
+    g_xdesc_pin_cap = 0;
+}
 
 using DdTypeField = decltype(particle_data::Type);
 
@@ -820,9 +843,17 @@ int gpu_domain_exchange_begin(int nsend, const peanokey *send_keys, int nrecv, i
     const size_t grow = (g_xkeys.cap >= key_bytes ? 0 : dd_cache_rounded_bytes(key_bytes))
                       + (g_xdesc.cap >= desc_bytes ? 0 : dd_cache_rounded_bytes(desc_bytes));
     if(grow && !gizmo_gpu_let_hbm_fits(grow)) {return 0;}
+    if(!dd_xdesc_upload_drain()) {return 0;}
+    if(g_xdesc_pin_cap < desc_bytes) {
+        /* Optional: without the pinned mirror prepare uploads through the blocking copy. */
+        dd_xdesc_pin_free();
+        const size_t pin_bytes = dd_cache_rounded_bytes(desc_bytes);
+        g_xdesc_pin = static_cast<unsigned char *>(gizmo_gpu_alloc_pinned_host(pin_bytes, "gpu_domain_xdesc_pin"));
+        g_xdesc_pin_cap = g_xdesc_pin ? pin_bytes : 0;
+    }
     try {
         if(!dd_buf_reserve(g_xkeys, key_bytes, "gpu_domain_xkeys") || !dd_buf_reserve(g_xdesc, desc_bytes, "gpu_domain_xdesc")) {return 0;}
-        g_xdesc_host.reserve(desc_bytes);
+        if(!g_xdesc_pin) {g_xdesc_host.reserve(desc_bytes);}
         gizmo_gpu_copy_to_device(g_xkeys.p, send_keys, (size_t) nsend * sizeof(peanokey));
     } catch(...) {dd_recover(); return 0;}
     g_xch_nsend = nsend; g_xch_nrecv = nrecv; g_xch_nrecv_gas = nrecv_gas;
@@ -863,8 +894,10 @@ int gpu_domain_exchange_prepare(const struct DomainMigrationSlice *sends, int ns
     const size_t off_rp = off_sp + ((size_t) nsends + 1) * sizeof(int64_t);
     const size_t total = off_rp + ((size_t) nrecvs + 1) * sizeof(int64_t);
     if(total > g_xdesc.cap) {return 0;}
-    try {g_xdesc_host.resize(total);} catch(...) {return 0;}
-    unsigned char *h = g_xdesc_host.data();
+    const bool pinned = g_xdesc_pin && g_xdesc_pin_cap >= total;
+    if(pinned && !dd_xdesc_upload_drain()) {return 0;}
+    if(!pinned) {try {g_xdesc_host.resize(total);} catch(...) {return 0;}}
+    unsigned char *h = pinned ? g_xdesc_pin : g_xdesc_host.data();
     if(nsends) {memcpy(h, sends, (size_t) nsends * sz);}
     if(nrecvs) {memcpy(h + off_recv, recvs, (size_t) nrecvs * sz);}
     auto prefix = [&](const struct DomainMigrationSlice *t, int n, bool recv, size_t off) {
@@ -884,8 +917,16 @@ int gpu_domain_exchange_prepare(const struct DomainMigrationSlice *sends, int ns
     static_assert(offsetof(struct particle_data, Type) % sizeof(WP) + sizeof(DdTypeField) <= sizeof(WP),
                   "the particle Type field must fit in one wire word");
     unsigned char *d = (unsigned char *) g_xdesc.p;
-    try {gizmo_gpu_copy_to_device(d, h, total);}
-    catch(...) {dd_recover(); return 0;}
+    try {
+        if(pinned) {
+            using Bytes = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            Kokkos::deep_copy(DdExec(), Kokkos::View<unsigned char *, DdDev, Bytes>(d, total),
+                              Kokkos::View<const unsigned char *, Kokkos::HostSpace, Bytes>(h, total));
+            g_xdesc_upload_pending = true;
+        } else {
+            gizmo_gpu_copy_to_device(d, h, total);
+        }
+    } catch(...) {dd_recover(); g_xdesc_upload_pending = false; return 0;}
     g_xch_send_prefix = (const int64_t *) (d + off_sp);
     g_xch_recv_table = (const struct DomainMigrationSlice *) (d + off_recv);
     g_xch_recv_prefix = (const int64_t *) (d + off_rp);
@@ -956,7 +997,9 @@ int gpu_domain_exchange_encode(unsigned char *window_send, bool remapped, bool a
         memcpy(&tmp, kb + (((int64_t) s.first + j) * NWK + w) * (int64_t) sizeof(WK), sizeof(WK));
         memcpy(out + s.key_offset + (j * NWK + w) * (int64_t) sizeof(WK), &tmp, sizeof(WK));
     })) {return 0;}
-    return async || dd_fence("gpu_domain_exchange_encode", g_xch_send_words);
+    if(async) {return 1;}
+    g_xdesc_upload_pending = false;   /* dd_fence drains the stream either way */
+    return dd_fence("gpu_domain_exchange_encode", g_xch_send_words);
 }
 
 int gpu_domain_exchange_decode(const unsigned char *window_recv, bool async)
@@ -1007,7 +1050,9 @@ int gpu_domain_exchange_decode(const unsigned char *window_recv, bool async)
         memcpy(&tmp, in + s.key_offset + (j * NWK + w) * (int64_t) sizeof(WK), sizeof(WK));
         memcpy(kb + ((k + (gas ? gas_key0 : other_key0)) * NWK + w) * (int64_t) sizeof(WK), &tmp, sizeof(WK));
     })) {return 0;}
-    return async || dd_fence("gpu_domain_exchange_decode", g_xch_recv_words);
+    if(async) {return 1;}
+    g_xdesc_upload_pending = false;
+    return dd_fence("gpu_domain_exchange_decode", g_xch_recv_words);
 }
 
 /* Encode/decode use this same default execution-space instance. There is one
@@ -1033,8 +1078,9 @@ int gpu_domain_exchange_query(bool block)
     else
     {
         try {exec.fence("gpu_domain_exchange");}
-        catch(...) {dd_recover(); return -1;}
+        catch(...) {dd_recover(); g_xdesc_upload_pending = false; return -1;}
     }
+    g_xdesc_upload_pending = false;   /* the stream is idle */
     return gizmo_gpu_check_last_error("gpu_domain_exchange", 0) == 0 ? 1 : -1;
 }
 
@@ -1046,16 +1092,18 @@ int gpu_domain_exchange_recv_keys(peanokey *gas_dst, int nrecv_gas, peanokey *ot
            (!nrecv_other || gizmo_gpu_copy_from_device_staged(other_dst, keys + nrecv_gas, (size_t) nrecv_other * sizeof(peanokey)));
 }
 
-void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix, const char *label, size_t arena_bytes)
+void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix, const char *label, size_t arena_bytes,
+                                    struct GpuResizeTiming *timing)
 {
 #ifdef KOKKOS_ENABLE_HIP
-    if(!src || prefix < (4ULL << 20) || gizmo_gpu_memory_is_host_coherent() ||
+    if(!src || prefix < (4ULL << 20) || prefix > bytes || gizmo_gpu_memory_is_host_coherent() ||
        !gizmo_particle_storage_device_reads_in_place() || !gizmo_gpu_let_hbm_fits(bytes)) {return nullptr;}
 
     int device = 0;
     if(hipGetDevice(&device) != hipSuccess) {(void) hipGetLastError(); return nullptr;}
     /* The allocator applies placement without touching the fresh pages. Confirm
      * the new capacity still qualifies for the device policy before committing HBM. */
+    double t0 = my_second();
     auto *fresh = static_cast<unsigned char *>(gpu_particles_uvm_alloc_zero_tail(bytes, bytes, label, arena_bytes));
     if(!fresh) {return nullptr;}
     int preferred = hipCpuDeviceId;
@@ -1066,19 +1114,48 @@ void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix
         gpu_particles_uvm_free(fresh);
         return nullptr;
       }
-    const auto stream = Kokkos::DefaultExecutionSpace().hip_stream();
-    const bool submitted = hipMemPrefetchAsync(fresh, bytes, device, stream) == hipSuccess &&
-                           (prefix == bytes || hipMemsetAsync(fresh + prefix, 0, bytes - prefix, stream) == hipSuccess) &&
-                           hipMemcpyAsync(fresh, src, prefix, hipMemcpyDeviceToDevice, stream) == hipSuccess;
+    if(timing) {timing->alloc += timediff(t0, my_second());}
+    /* Map every fresh page (and the live source rows, should a host pass have pulled any of them
+     * over) in batched driver calls: a first-touch write would fault its pages over one by one.
+     * Then zero the tail and copy the live rows with kernels on the same stream: on managed HBM a
+     * word-copy kernel runs ~50x faster than hipMemcpyAsync (Frontier MI250X, 2.1 GB: 5 ms vs 255 ms). */
+    const DdExec exec;
+    const auto stream = exec.hip_stream();
+    auto sync = [&](const char *what) {
+        if(hipStreamSynchronize(stream) != hipSuccess)
+          {gizmo_fatal_hard_exit_reviewed(90032008, what, __FILE__, __LINE__, __FUNCTION__);}
+    };
+    t0 = my_second();
+    bool submitted = hipMemPrefetchAsync(fresh, bytes, device, stream) == hipSuccess &&
+                     hipMemPrefetchAsync(src, prefix, device, stream) == hipSuccess;
     if(!submitted) {(void) hipGetLastError();}
-    if(hipStreamSynchronize(stream) != hipSuccess)
-      {
-        gizmo_fatal_hard_exit_reviewed(90032008, "domain capacity migration: HIP stream failed", __FILE__, __LINE__, __FUNCTION__);
-      }
-    if(submitted) {return fresh;}
+    sync("domain capacity migration: prefetch failed");
+    if(timing) {timing->prefetch += timediff(t0, my_second());}
+    t0 = my_second();
+    submitted = submitted && (prefix == bytes || hipMemsetAsync(fresh + prefix, 0, bytes - prefix, stream) == hipSuccess);
+    if(!submitted) {(void) hipGetLastError();}
+    sync("domain capacity migration: zeroing failed");
+    if(timing) {timing->zero += timediff(t0, my_second());}
+    t0 = my_second();
+    if(submitted) {
+        /* Both buffers come from the SharedSpace allocator, so they are at least 8-byte aligned. */
+        const int64_t words = (int64_t) (prefix / sizeof(uint64_t));
+        const size_t tail = prefix - (size_t) words * sizeof(uint64_t);
+        const unsigned char *sb = static_cast<const unsigned char *>(src);
+        unsigned char *db = fresh;
+        submitted = dd_for_async("gpu_domain_resize_copy", DdIdx64(exec, 0, words), KOKKOS_LAMBDA(const int64_t w) {
+            uint64_t v;
+            memcpy(&v, sb + w * (int64_t) sizeof(uint64_t), sizeof(v));
+            memcpy(db + w * (int64_t) sizeof(uint64_t), &v, sizeof(v));
+        }) && (!tail || hipMemcpyAsync(fresh + (prefix - tail), sb + (prefix - tail), tail, hipMemcpyDeviceToDevice, stream) == hipSuccess);
+        if(!submitted) {(void) hipGetLastError();}
+    }
+    sync("domain capacity migration: HIP stream failed");
+    if(timing) {timing->copy += timediff(t0, my_second());}
+    if(submitted && gizmo_gpu_check_last_error("gpu_domain_resize_copy", 0) == 0) {return fresh;}
     gpu_particles_uvm_free(fresh);
 #else
-    (void) src; (void) bytes; (void) prefix; (void) label; (void) arena_bytes;
+    (void) src; (void) bytes; (void) prefix; (void) label; (void) arena_bytes; (void) timing;
 #endif
     return nullptr;
 }
@@ -1349,6 +1426,143 @@ int gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out)
         d_rec[i] = r;
     }, n)) {return 0;}
     return gizmo_gpu_copy_from_device_staged(rec_out, d_rec, (size_t) n * sizeof(struct GpuTimeBinRec)) ? 1 : 0;
+}
+
+
+/* Exact device build of the legacy time-bin threading of reconstruct_timebins: every particle is
+ * linked into its bin in ascending slot order, and the active list runs bin by bin in that order.
+ * That is a stable counting sort by bin. Each tile of DD_TB_TILE slots holds one bitmask per bin;
+ * a popcount below a slot's bit ranks it within its tile, and the bin-major scan of the tile counts
+ * places the tile. Integer-only, so the links equal the host's for any thread count. */
+namespace {
+
+constexpr int DD_TB_TILE = 1024;
+constexpr int DD_TB_WORDS = DD_TB_TILE / 32;
+static_assert(TIMEBINS <= 255, "time bins are staged as bytes");
+enum {DD_TB_GAS = 1, DD_TB_MASS_POS = 2};
+struct DdBinMask {int on[TIMEBINS];};
+
+/* In: bins[n] and flags[n] staged from P. Out (device): sorted[n], next[n], prev[n], active[0, *n_active),
+ * small[4 * TIMEBINS] = count | count_gas | first | last; tile_off holds TIMEBINS * tiles + 1 ints. */
+static bool dd_timebin_thread(int n, const unsigned char *bins, const unsigned char *flags, const DdBinMask active_bins,
+                              int team_size, int *tile_off, int *sorted, int *next, int *prev, int *active, int *small,
+                              int *n_active)
+{
+    using Team = Kokkos::TeamPolicy<DdExec>;
+    using Scratch = Kokkos::View<unsigned *, Team::member_type::scratch_memory_space, Kokkos::MemoryUnmanaged>;
+    constexpr int mask_size = TIMEBINS * DD_TB_WORDS;
+    const int tiles = (n + DD_TB_TILE - 1) / DD_TB_TILE;
+    const int m = TIMEBINS * tiles + 1;
+    int *rank = next;   /* within-tile rank, until the links overwrite it */
+    Kokkos::parallel_for("gpu_domain_timebin_reset", Kokkos::RangePolicy<DdExec>(0, 4 * TIMEBINS), KOKKOS_LAMBDA(const int k) {
+        small[k] = (k < 2 * TIMEBINS) ? 0 : -1;
+    });
+    Kokkos::parallel_for("gpu_domain_timebin_tiles",
+        Team(tiles, team_size).set_scratch_size(0, Kokkos::PerTeam(Scratch::shmem_size(mask_size + TIMEBINS))),
+        KOKKOS_LAMBDA(const Team::member_type &team) {
+            Scratch scratch(team.team_scratch(0), mask_size + TIMEBINS);
+            unsigned *mask = scratch.data();
+            unsigned *gas = mask + mask_size;
+            const int tile = team.league_rank();
+            const int start = tile * DD_TB_TILE;
+            const int len = (n - start < DD_TB_TILE) ? n - start : DD_TB_TILE;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, mask_size + TIMEBINS), [&](const int k) {mask[k] = 0;});
+            team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, len), [&](const int k) {
+                const int b = bins[start + k];
+                Kokkos::atomic_fetch_or(&mask[b * DD_TB_WORDS + k / 32], 1u << (k % 32));
+                if(flags[start + k] & DD_TB_GAS) {Kokkos::atomic_fetch_add(&gas[b], 1u);}
+            });
+            team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, len), [&](const int k) {
+                const int b = bins[start + k];
+                const int word = k / 32;
+                int r = Kokkos::Experimental::popcount_builtin(mask[b * DD_TB_WORDS + word] & ((1u << (k % 32)) - 1u));
+                for(int w = 0; w < word; ++w) {r += Kokkos::Experimental::popcount_builtin(mask[b * DD_TB_WORDS + w]);}
+                rank[start + k] = r;
+            });
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, TIMEBINS), [&](const int b) {
+                int c = 0;
+                for(int w = 0; w < DD_TB_WORDS; ++w) {c += Kokkos::Experimental::popcount_builtin(mask[b * DD_TB_WORDS + w]);}
+                tile_off[b * tiles + tile] = c;
+                if(gas[b]) {Kokkos::atomic_fetch_add(&small[TIMEBINS + b], (int) gas[b]);}
+            });
+        });
+    Kokkos::parallel_scan("gpu_domain_timebin_scan", Kokkos::RangePolicy<DdExec>(0, m),
+        KOKKOS_LAMBDA(const int k, int &sum, const bool final) {
+            const int c = (k + 1 < m) ? tile_off[k] : 0;
+            if(final) {tile_off[k] = sum;}
+            sum += c;
+        });
+    Kokkos::parallel_for("gpu_domain_timebin_scatter", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int i) {
+        sorted[tile_off[bins[i] * tiles + i / DD_TB_TILE] + rank[i]] = i;
+    });
+    Kokkos::parallel_for("gpu_domain_timebin_links", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int k) {
+        const int i = sorted[k];
+        const int b = bins[i];
+        const int first = tile_off[b * tiles], end = tile_off[(b + 1) * tiles];
+        next[i] = (k + 1 < end) ? sorted[k + 1] : -1;
+        prev[i] = (k > first) ? sorted[k - 1] : -1;
+        if(k == first) {small[2 * TIMEBINS + b] = i; small[b] = end - first;}
+        if(k + 1 == end) {small[3 * TIMEBINS + b] = i;}
+    });
+    int taken = 0;
+    Kokkos::parallel_scan("gpu_domain_timebin_active", Kokkos::RangePolicy<DdExec>(0, n),
+        KOKKOS_LAMBDA(const int k, int &sum, const bool final) {
+            const int i = sorted[k];
+            if(active_bins.on[bins[i]] && (flags[i] & DD_TB_MASS_POS)) {
+                if(final) {active[sum] = i;}
+                ++sum;
+            }
+        }, taken);
+    *n_active = taken;
+    return true;
+}
+
+} // namespace
+
+int gpu_domain_timebin_links(int n, const int *active_bins, int *next, int *prev, int *first, int *last,
+                             int *count, int *count_gas, std::vector<int> &active)
+{
+    if(n <= 0 || !next || !prev || !gpu_domain_takes(n)) {return 0;}
+    const int tiles = (n + DD_TB_TILE - 1) / DD_TB_TILE;
+    const size_t staged = ((2 * (size_t) n + 7) / 8) * 8;
+    const size_t words = 4 * (size_t) n + 4 * TIMEBINS + (size_t) TIMEBINS * tiles + 1;
+    unsigned char *base = (unsigned char *) dd_buf_reserve(g_bulk, staged + words * sizeof(int), "gpu_domain_bulk");
+    if(!base) {return 0;}
+    unsigned char *bins = base, *flags = base + n;
+    int *sorted = (int *) (base + staged), *d_next = sorted + n, *d_prev = d_next + n, *d_active = d_prev + n;
+    int *small = d_active + n, *tile_off = small + 4 * TIMEBINS;
+    DdBinMask mask;
+    for(int b = 0; b < TIMEBINS; ++b) {mask.on[b] = active_bins[b] ? 1 : 0;}
+    const struct particle_data *pp = P;
+    int bad = 0, n_active = 0;
+    try {
+        Kokkos::parallel_reduce("gpu_domain_timebin_stage", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int i, int &err) {
+            const int b = pp[i].TimeBin;
+            if(b < 0 || b >= TIMEBINS) {++err; bins[i] = 0;} else {bins[i] = (unsigned char) b;}
+            flags[i] = (unsigned char) ((pp[i].Type == 0 ? DD_TB_GAS : 0) | (pp[i].Mass > 0 ? DD_TB_MASS_POS : 0));
+        }, bad);
+        if(bad) {return 0;}   /* the host path reproduces whatever it does with such a bin */
+        dd_timebin_thread(n, bins, flags, mask, gizmo_gpu_default_space_is_host() ? 1 : 64,
+                          tile_off, sorted, d_next, d_prev, d_active, small, &n_active);
+    } catch(...) {dd_recover(); return 0;}
+    if(gizmo_gpu_check_last_error("gpu_domain_timebin_links", n)) {return 0;}
+    int host_small[4 * TIMEBINS];
+    try {active.resize((size_t) n_active);} catch(const std::bad_alloc &) {return 0;}
+    /* A failed copy declines: the host path rewrites every link and the active list from scratch. */
+    if(!gizmo_gpu_copy_from_device_staged(host_small, small, sizeof(host_small)) ||
+       !gizmo_gpu_copy_from_device_staged(next, d_next, (size_t) n * sizeof(int)) ||
+       !gizmo_gpu_copy_from_device_staged(prev, d_prev, (size_t) n * sizeof(int)) ||
+       (n_active && !gizmo_gpu_copy_from_device_staged(active.data(), d_active, (size_t) n_active * sizeof(int)))) {return 0;}
+    for(int b = 0; b < TIMEBINS; ++b)
+      {
+        count[b] = host_small[b];
+        count_gas[b] = host_small[TIMEBINS + b];
+        first[b] = host_small[2 * TIMEBINS + b];
+        last[b] = host_small[3 * TIMEBINS + b];
+      }
+    return 1;
 }
 
 
@@ -1817,6 +2031,7 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_xdesc);
     if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part); g_pin_send_part = nullptr; g_pin_send_part_cap = 0;}
     if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
+    dd_xdesc_pin_free();
     g_dest_n = -1;
     g_keys_n = -1;
     g_order_n = g_order_m = -1;
