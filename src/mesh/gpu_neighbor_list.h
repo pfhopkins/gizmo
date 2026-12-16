@@ -197,6 +197,7 @@ extern "C" {
  * takes the position from the same mark.  The imported segment needs no marks: an imported
  * particle's radius does not change while it is imported. */
 void gizmo_note_device_geometry_write();
+void gizmo_mark_lazy_drift_dirty_indices(const int *indices, int n);
 void gizmo_mark_kernel_radius_dirty_indices(const int *indices, int n);
 void gizmo_mark_kernel_radius_dirty_range(int start, int end);
 /* Only the radius changed; the position did not (a converged density, a radius initialised). */
@@ -393,11 +394,14 @@ struct gx_export_envelope_t;
 struct gx_query_t;
 
 enum { GX_SENDER_DECLINED = 0, GX_SENDER_COMPLETED = 1, GX_SENDER_FAILED = 2 };
+enum { GX_SENDER_SETUP, GX_SENDER_TREE_VIEW, GX_SENDER_TREE_TIME, GX_SENDER_REACH,
+       GX_SENDER_REACH_UPLOAD, GX_SENDER_DECLINE_COUNT };
 static constexpr int GX_SENDER_MIN_QUERIES = 4096;
+static constexpr long GX_RECV_HBM_SOA_MIN_ENVELOPES = 12288;
 static constexpr int GX_SENDER_LANE_CAP = 32;
 
 /* Host view of the opaque GPU sender.  The envelope and routing arrays are
- * borrowed from the persistent pinned sender workspace until the companion
+ * borrowed from the sender workspace until the companion
  * release function is called.  A fallback flag means that query emitted no
  * GPU envelope. */
 struct gx_walk_export_device_result {
@@ -406,16 +410,22 @@ struct gx_walk_export_device_result {
     int *send_displs_pin;
     long n_envelopes;
     unsigned char *fallback_pin;
-    int n_queries;
+    int fallback_queries;
     int anomaly;
-    bool pinned_borrowed;
+    int decline_reason;
+    int retry_queries;
+    int retry_reach_queries;
+    bool widened_tree;
 };
 
-int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
+/* Borrowed from the sender workspace until this discovery completes. */
+const struct gx_query_t *gx_sender_build_active_queries(const int *device_active, int n_active,
+                                                         double safety, int *n_queries);
+int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           unsigned int supply_mask, int search_mode,
                           mode_b_radius_policy_t radius_policy,
                           double j_radius_scale, double safety_factor,
-                          struct gx_walk_export_device_result *out);
+                          struct gx_walk_export_device_result *out, bool queries_device);
 void gx_device_sender_result_release(struct gx_walk_export_device_result *out);
 struct gx_candidate_row {
     const struct gx_export_envelope_t *envelope;
