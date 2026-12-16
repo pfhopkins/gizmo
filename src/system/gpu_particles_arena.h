@@ -14,13 +14,25 @@ extern "C" {
 #endif
 
 enum { GIZMO_LET_WINDOW_BYTES = 64 * 1024 * 1024 };
+/* Fixed slabs per side: LET and ghost writeback use the ABI-stable 2-slab view
+ * (GizmoLetMpiWindows); domain migration pipelines all 3 slabs (GizmoDomainMpiWindows)
+ * from the same shared pool so a receiver holds one whole-slab grant per decode. */
+enum { GIZMO_DOMAIN_WINDOW_SLABS = 3 };
 struct GizmoLetWindowSlice {int peer, first, end, bytes, offset;};
 struct GizmoLetMpiWindows {
     unsigned char *send[2], *recv[2];
 };
-/* LET and domain exchange use these windows serially. Successful allocations live until GPU/MPI shutdown. */
+struct GizmoDomainMpiWindows {
+    unsigned char *send[GIZMO_DOMAIN_WINDOW_SLABS], *recv[GIZMO_DOMAIN_WINDOW_SLABS];
+};
+/* LET, ghost corridor, and domain exchange use these windows serially. Successful allocations live until GPU/MPI shutdown. */
 int gizmo_gpu_let_mpi_windows(struct GizmoLetMpiWindows *windows);
+int gizmo_gpu_domain_mpi_windows(struct GizmoDomainMpiWindows *windows);
 int gizmo_gpu_let_hbm_fits(size_t bytes);
+
+/* Bytes the bulk particle arrays may grow to for capacity headroom while staying device-preferred
+ * within the per-GCD HBM budget; 0 where storage is not device-preferred (no headroom is taken). */
+size_t gizmo_particle_storage_headroom_bytes(void);
 
 /* Bind aliases to the canonical arrays for legacy callers. */
 void gpu_particles_arena_acquire(int min_capacity,

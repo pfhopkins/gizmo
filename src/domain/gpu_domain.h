@@ -3,6 +3,8 @@
 #ifndef GIZMO_GPU_DOMAIN_H
 #define GIZMO_GPU_DOMAIN_H
 
+#include <vector>
+
 /* One message: the rows [first, first + count) of a stream (gas streams < NTask), packed as
  * particle_data[count] | (gas) gas_cell_data[count] at gas_offset | peanokey[count] at key_offset.
  * Sends index the export order; receives give the destination slot in P[]/CellP[]. */
@@ -25,10 +27,19 @@ int  gpu_domain_exchange_decode(const unsigned char *window_recv, bool async);
 int  gpu_domain_exchange_query(bool block);
 /* Copy the received keys to the host once, after the last round. */
 int  gpu_domain_exchange_recv_keys(peanokey *gas_dst, int nrecv_gas, peanokey *other_dst, int nrecv_other);
+/* Seconds per phase of particle-capacity migrations, accumulated by gpu_domain_resize_device_rows. */
+struct GpuResizeTiming {double alloc, prefetch, zero, copy;};
 /* Full decomposition has retired the tree and drained particle users. Try a
  * fresh device-preferred managed buffer, preserving the prefix and zeroing its tail. */
-void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix, const char *label, size_t arena_bytes);
+void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix, const char *label, size_t arena_bytes,
+                                    struct GpuResizeTiming *timing);
 int resize_particle_storage_at_domain_boundary(int new_maxpart);
+
+/* Exact device build of reconstruct_timebins' threading: next/prev[0, n), first/last/count/count_gas
+ * per bin, and the active list (active bins ascending, slots ascending, positive mass). 1 when done;
+ * 0 when declined or failed, after which the caller rebuilds every output on the host. */
+int  gpu_domain_timebin_links(int n, const int *active_bins, int *next, int *prev, int *first, int *last,
+                              int *count, int *count_gas, std::vector<int> &active);
 
 /* Fallback pack reusing the export order a declined direct exchange already left on the device.
  * Returns 0 (untouched) if that order is not current for (n, count_togo). */
