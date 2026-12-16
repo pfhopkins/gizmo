@@ -1056,8 +1056,10 @@ bool collect_step_candidates(integertime time)
 {
     if(candidate_time == time && candidate_layout.generation == particle_arena::layout_stamp().generation) {return true;}
     if(!membership_current()) {
-        next_drift.count = 0;
-        return NumPart == 0;
+        if(NumPart == 0) {next_drift.count = 0; return true;}
+        if(!bin_host_import_pending || bin_links_dirty) {next_drift.count = 0; return false;}
+        bin_host_import_pending = false;
+        if(!initialize_bin_membership(false)) {next_drift.count = 0; return false;}
     }
     const auto ranges = bin_ranges(bin_sizes, TimeBinActive);
     const int count = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
@@ -1177,6 +1179,38 @@ bool step_borrow_active_device(StepActiveDeviceView &view)
             active_layout, published_active_time, published_active_step};
     return true;
 }
+
+#ifdef TRANSPORT_SUBCYCLE
+void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &min_transport, double &max_hydro)
+{
+    if(!active.count) {return;}
+    using namespace particle_arena;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_RT), 0, "transport_timestep_bounds");
+    const int *ids = active.ids;
+    auto *p = phase.p;
+    const auto *cell = phase.cell;
+    double local_min, local_max;
+    try {
+        Kokkos::parallel_reduce("transport_timestep_bounds", active.count,
+                                KOKKOS_LAMBDA(int k, double &min_dt, double &max_dt) {
+            const int i = ids[k];
+            if(p[i].Type != 0 || p[i].Mass <= 0) {return;}
+            const double hydro_dt = get_particle_timestep_in_physical(i, p);
+            const double transport_dt = cell[i].Transport_Dt_Subcycle;
+            if(hydro_dt > max_dt) {max_dt = hydro_dt;}
+            if(transport_dt > 0 && transport_dt < min_dt) {min_dt = transport_dt;}
+        }, Kokkos::Min<double>(local_min), Kokkos::Max<double>(local_max));
+        if(!gizmo_gpu_check_last_error("transport_timestep_bounds", active.count)) {
+            min_transport = DMIN(min_transport, local_min);
+            max_hydro = DMAX(max_hydro, local_max);
+        }
+    } catch(const std::exception &e) {
+        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+    }
+    device_end(phase);
+}
+#endif
 
 const int *step_active_device_ids()
 {

@@ -33,7 +33,6 @@
 
 void compute_grav_accelerations(void)
 {
-  step_materialize_active();
   cpu_charge(CPU_MISC, measure_time());
   PRINT_STATUS("Start gravity force computation...");
 
@@ -80,6 +79,7 @@ void compute_hydro_densities_and_forces(void)
            via the ghost_symlist_lifecycle helpers. Same for gradients and hydro_force. */
         double t_bench_density_start = my_second(); double child0_density = CPU_ChildCharged;
         density();		/* computes density, and pressure */
+        gizmo_exit_bad_stop_if_requested("accel:after_density");
         cpu_charge(CPU_DENSCOMPUTE, cpu_minus_children(timediff(t_bench_density_start, my_second()), child0_density));
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
         ags_density();

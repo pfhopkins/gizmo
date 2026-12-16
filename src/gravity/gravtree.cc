@@ -9,6 +9,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #include "gpu_gravtree.h"
 #include "gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
 #include "let_data.h"           /* let_patch_shortfalls */
@@ -154,6 +155,7 @@ void refresh_old_acceleration_for_tree_opening(void)
      * follows this build does not read OldAcc anyway, because the criterion stays Barnes-Hut for
      * exactly this case. */
     if(header.flag_ic_info == FLAG_SECOND_ORDER_ICS && All.Ti_Current == 0 && RestartFlag == 0) {return;}
+    if(gpu_gravtree_promote_old_acceleration()) {return;}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -291,7 +293,10 @@ void gravity_tree(void)
      * Inactive particles retain their cached value from when they were last
      * active -- inputs only mutate during active processing, so the cached
      * value is still correct. */
-    compute_all_force_softening(0);
+    if(!gpu_gravtree_refresh_active_softening()) {
+        step_materialize_active();
+        compute_all_force_softening(0);
+    }
 
 #ifdef HERMITE_INTEGRATION
     /* The pass state both walks read.  Refreshed once here, not per target: the active-bin mask
@@ -313,6 +318,7 @@ void gravity_tree(void)
     {
         PRINT_STATUS("Tree construction initiated (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
         cpu_charge(CPU_MISC, measure_time());
+        step_materialize_active();
         move_particles(All.Ti_Current);
         rearrange_particle_sequence(1);   /* the tree is rebuilt just below */
         refresh_old_acceleration_for_tree_opening();
@@ -413,6 +419,9 @@ void gravity_tree(void)
     ewald_max = 1; /* the tree-code will need to iterate to perform the periodic boundary condition corrections */
 #endif
 
+
+    /* Host retry snapshots and finalization are still indexed in active order. */
+    step_materialize_active();
 
     /* Decide which particles need a new tree force BEFORE any walk runs, ONCE for the whole call,
        and let every consumer read that one answer. The walk MUTATES the inputs -- it writes
@@ -518,8 +527,13 @@ gravity_walk_attempt:
          * walk that actually happened on both accelerated and host-only builds. */
         tstart = my_second();
         int host_candidates = 0;   /* the Ewald-correction walk takes every target alone, so its host loop needs no packets */
-        if(Ewald_iter == 0) {gpu_gravtree_walk_primary(&host_candidates);}
-        else                {gpu_ewald_walk_primary();}
+        if(Ewald_iter == 0) {
+            StepActiveDeviceView active;
+            const bool resident = step_borrow_active_device(active);
+            gpu_gravtree_walk_primary(&host_candidates, resident ? &active : nullptr);
+        } else {
+            gpu_ewald_walk_primary();
+        }
         tend = my_second();
         if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
         else                {timetree2 += timediff(tstart, tend);}
@@ -1005,6 +1019,9 @@ gravity_walk_attempt:
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++) {int i = ActiveParticleList[ii]; if(gravity_treewalk_candidate_prewalk(i, ii)) {P[i].GravAccel_Retained = P[i].GravAccel;}}
 #endif
 
+#ifdef SELFGRAVITY_OFF
+    step_materialize_active();
+#endif
     add_analytic_gravitational_forces(); /* add analytic terms, which -CAN- be enabled even if self-gravity is not */
 
 #ifdef STELLAR_DILATION_LOCAL_FRAME

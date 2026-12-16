@@ -12,6 +12,7 @@
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
+#include "../core/timestep_control.h"
 #include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
 #include "../mesh/neighbor_list.h"
@@ -188,11 +189,17 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
 static void compute_transport_subcycle_count(void)
 {
     double min_transport_dt_local = MAX_REAL_NUMBER, max_hydro_dt_local = 0;
-    for(int idx : ActiveParticleList) {
-        if(P[idx].Type != 0 || P[idx].Mass <= 0) continue;
-        double hydro_dt = get_particle_timestep_in_physical(idx, P);
-        if(CellP[idx].Transport_Dt_Subcycle > 0) {min_transport_dt_local = DMIN(min_transport_dt_local, (double)CellP[idx].Transport_Dt_Subcycle);}
-        max_hydro_dt_local = DMAX(max_hydro_dt_local, hydro_dt);
+    StepActiveDeviceView active;
+    if(step_borrow_active_device(active)) {
+        step_transport_timestep_bounds(active, min_transport_dt_local, max_hydro_dt_local);
+    } else {
+        step_materialize_active();
+        for(int idx : ActiveParticleList) {
+            if(P[idx].Type != 0 || P[idx].Mass <= 0) continue;
+            double hydro_dt = get_particle_timestep_in_physical(idx, P);
+            if(CellP[idx].Transport_Dt_Subcycle > 0) {min_transport_dt_local = DMIN(min_transport_dt_local, (double)CellP[idx].Transport_Dt_Subcycle);}
+            max_hydro_dt_local = DMAX(max_hydro_dt_local, hydro_dt);
+        }
     }
     double min_transport_dt_global, max_hydro_dt_global;
     MPI_Allreduce(&min_transport_dt_local, &min_transport_dt_global, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
@@ -217,6 +224,7 @@ void run(void)
         output_log_messages();
 
         domain_Decomposition(0, 0, 0, 0);
+        make_list_of_active_particles();
 
         set_non_standard_physics_for_current_time();
 
@@ -382,11 +390,19 @@ void run(void)
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
-        const int active_count = int(ActiveParticleList.size());
-        const int *active_dev = active_count ? step_active_device_ids() : nullptr;
-        if(active_dev) {gpu_step_sidx_raise_motion_device(active_dev, active_count);}
-        else {gpu_step_sidx_raise_motion(ActiveParticleList.data(), active_count);}
-        if(!gpu_step_raise_tree_bounds(active_dev, active_count, false)) {
+        StepActiveDeviceView active;
+        if(step_borrow_active_device(active)) {
+            if(active.count) {
+                gpu_step_sidx_raise_motion_device(active.ids, active.count);
+                if(!gpu_step_raise_tree_bounds(active.ids, active.count, false)) {
+                    step_materialize_active();
+                    gravity_note_radius_growth_rates(ActiveParticleList.data(), active.count);
+                }
+            }
+        } else {
+            step_materialize_active();
+            const int active_count = int(ActiveParticleList.size());
+            gpu_step_sidx_raise_motion(ActiveParticleList.data(), active_count);
             gravity_note_radius_growth_rates(ActiveParticleList.data(), active_count);
         }
         {
@@ -808,6 +824,9 @@ static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = f
     OthSplitScope oth_split_scope(OTH_COOLING, after_cooling && oth_split_enabled, true);
 #endif
     const double t0 = time_poll ? MPI_Wtime() : 0.0;
+#ifdef COOLING
+    cooling_poll_device();
+#endif
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
     OTH_SPLIT_FINISH();
     if(time_poll) {
@@ -874,6 +893,16 @@ void calculate_non_standard_physics(void)
 #ifdef SUBFIND_HBT
     hbt_run_cadence();
 #endif
+#if defined(SINK_PARTICLES) || defined(PARTICLE_EXCISION) || defined(FOF) || defined(SUBFIND_HBT)
+    // Slot-changing source modules can invalidate the publication. Rebuild it
+    // from the current bin membership before RT, transport and cooling borrow it.
+    StepActiveDeviceView active;
+    if(!step_borrow_active_device(active) && gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_is_host_backend() && !step_publish_active()) {
+        gizmo_request_controlled_stop(7726, "run: active publication could not be repaired after source operations",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+#endif
 #ifdef RADTRANSFER
     /* Under TRANSPORT_SUBCYCLE, standalone RT chemistry (when not subcycled with cooling)
        runs here before the subcycle topology build, while rt_source_injection() runs after
@@ -911,9 +940,6 @@ void calculate_non_standard_physics(void)
     transport_subcycle_prepare_topology();
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_setup");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
-#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-    cooling_subcycle_begin();
-#endif
     for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub += transport_subcycle_round_step()) {
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
@@ -950,6 +976,8 @@ void calculate_non_standard_physics(void)
     static double cooling_finish_s = 0.0;
     const double finish_t0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
     cooling_subcycle_finish();
+    cooling_poll_device();
+    gizmo_exit_bad_stop_if_requested("run:after_cooling_subcycle_finish");
     if(ThisTask == 0) {
         cooling_finish_s += MPI_Wtime() - finish_t0;
         if(++cooling_finish_calls % 100 == 0) {

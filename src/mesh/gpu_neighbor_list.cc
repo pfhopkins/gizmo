@@ -3430,7 +3430,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *a
                            int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
                            double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
                            const char *caller_label, double j_kernel_radius_scale, mode_b_radius_policy_t radius_policy,
-                           int64_t max_pairs, int *fit_sources, bool recycle_csr = false, bool canonical_query_rows = false);
+                           int64_t max_pairs, int *fit_sources, bool recycle_csr = false, bool canonical_query_rows = false,
+                           const int *device_ids = nullptr, const double *device_radii = nullptr);
 void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         int *active_indices_host, int num_active,
                         int search_mode, int type_bitmask,
@@ -3448,6 +3449,14 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                    radius_policy, -1, NULL);
 }
 
+void gpu_ngb_list_build_device_rows(particle_data *p, int num_total, const int *ids, const double *radii,
+                                    int count, int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl,
+                                    gpu_spatial_index_t *index, const char *caller, mode_b_radius_policy_t policy)
+{
+    ngl_build_impl(p, num_total, nullptr, count, search_mode, type_bitmask, gnl, index,
+                   1.0, nullptr, nullptr, caller, 1.0, policy, -1, nullptr, false, true, ids, radii);
+}
+
 static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                            int *active_indices_host, int num_active,
                            int search_mode, int type_bitmask,
@@ -3460,7 +3469,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                            double j_kernel_radius_scale,
                            mode_b_radius_policy_t radius_policy,
                            int64_t max_pairs,
-                           int *fit_sources, bool recycle_csr, bool canonical_query_rows)
+                           int *fit_sources, bool recycle_csr, bool canonical_query_rows,
+                           const int *device_ids, const double *device_radii)
 {
     if(fit_sources) {*fit_sources = num_active;}
 
@@ -3771,7 +3781,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     size_t active_bytes = (size_t)num_active * sizeof(int);
     if(!gnl->d_active) {gnl->d_active = (int *)ngl_alloc_shared(active_bytes, "ngl_pairs_active");}
     if(!gnl->d_active) {ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the active-index list", active_bytes); return;}
-    memcpy(gnl->d_active, active_indices_host, num_active * sizeof(int));
+    if(!device_ids) {memcpy(gnl->d_active, active_indices_host, num_active * sizeof(int));}
 
     /* Each query's radius and position.  A caller may supply either (a loop with a
      * different kernel than the particle's own, e.g. KernelRadiusDM or AGS_Hsml; a
@@ -3815,13 +3825,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         using namespace particle_arena;
         auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "ngl_build_query_rows");
         const auto *p = phase.p;
-        const int *rows = gnl->d_active;
+        int *rows = gnl->d_active;
         const bool require_current = !callers_array;
         try {
             Kokkos::parallel_reduce("ngl_build_query_rows", num_active,
                 KOKKOS_LAMBDA(int aa, long &bad) {
-                    const int i = rows[aa];
-                    d_radii[aa] = (double)p[i].KernelRadius;
+                    const int i = device_ids ? device_ids[aa] : rows[aa];
+                    if(device_ids) {rows[aa] = i;}
+                    d_radii[aa] = device_radii ? device_radii[aa] : (double)p[i].KernelRadius;
                     const size_t off = (size_t)aa * 3;
                     for(int k = 0; k < 3; ++k) {d_source_pos[off + k] = p[i].Pos[k];}
                     if(require_current && p[i].Ti_current != t_now) {++bad;}

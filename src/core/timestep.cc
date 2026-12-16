@@ -737,10 +737,9 @@ void process_wake_ups(void)
 		const int new_step_starts_now = (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
 #endif
 
+                if(n == 0) {step_timebins_host_edit();}
 		TimeBinCount[binold]--;
 		if(P[idx_p].Type == 0) {TimeBinCountGas[binold]--;}
-
-                if(n == 0) {step_timebins_host_edit();}
 		prev = PrevInTimeBin[idx_p];
 		next = NextInTimeBin[idx_p];
 

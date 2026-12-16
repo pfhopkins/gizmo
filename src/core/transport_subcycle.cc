@@ -17,6 +17,7 @@
 #include <limits>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "timestep_control.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
 #include "../mesh/neighbor_list.h"
@@ -55,6 +56,7 @@ extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
 extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int);
 extern "C" int  transport_subcycle_check_active_subseq_gpu(const int *, int, const int *, int, int *, int *);
+bool transport_subcycle_check_resident_active_subseq(const int *, int, const int *, int, int &, int &);
 extern "C" int  transport_subcycle_check_ghosts_eligible_gpu(int, int, int *);
 extern "C" int  transport_subcycle_prune_csr_gpu(int, int, int64_t, int *, int64_t *, int *, struct gpu_neighbor_list_t *, int *, int64_t *);
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
@@ -302,7 +304,15 @@ static int transport_subcycle_reuse_kept_topology(void)
           && g_kept_topology.time == All.Ti_Current
           && (NumPart == g_kept_topology.num_local) && (N_gas == g_kept_topology.num_gas_local) && !ghost_pool_is_live();
     int local_pruned = 0;
-    if(ok) {   /* surviving active gas rows must be an exact subsequence of gizmo_sym_active_indices, with only Mass<=0 rows dropped */
+    StepActiveDeviceView active;
+    const auto &device_csr = gizmo_sym_neighbor_list_device;
+    const bool checked_resident = ok && step_borrow_active_device(active)
+        && device_csr.num_active == gizmo_sym_num_active
+        && transport_subcycle_check_resident_active_subseq(active.ids, active.count, device_csr.d_active,
+                                                           gizmo_sym_num_active, ok, local_pruned);
+    if(ok && !checked_resident) {
+        /* Surviving active gas must be an exact subsequence of the kept rows. */
+        step_materialize_active();
         const long n_act_list = (long)ActiveParticleList.size();
         const int *act_data = ActiveParticleList.data();
         int gpu_subseq_done = 0;
@@ -584,6 +594,7 @@ void transport_flux_initial_operations(int n_rows)
         int i = gizmo_sym_active_indices[aa];
 #else
     (void)n_rows;
+    step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
@@ -2241,6 +2252,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         for(int aa = 0; aa < n_rows_now; aa++) {
             int i = gizmo_sym_active_indices[aa];
 #else
+        step_materialize_active();
         const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
@@ -2325,7 +2337,6 @@ void transport_subcycle_kick(int transport_sub)
         }
 #else
     (void)transport_sub;
-    const int n_act = (int)ActiveParticleList.size();
     {
         const struct transport_level_rows no_levels = {0, 1, {0}};
         if(was_hbm_active) {
@@ -2338,6 +2349,8 @@ void transport_subcycle_kick(int transport_sub)
             }
         }
     }
+    step_materialize_active();
+    const int n_act = (int)ActiveParticleList.size();
 #if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
     const int prepack_kick = (!is_last && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
 #else

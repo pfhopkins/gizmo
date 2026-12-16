@@ -13,6 +13,10 @@ struct StepActiveDeviceView {
 
 // The view borrows the native publication until active lists or local slots change.
 bool step_borrow_active_device(StepActiveDeviceView &view);
+#ifdef TRANSPORT_SUBCYCLE
+void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &min_transport, double &max_hydro);
+#endif
+
 
 // The device updates the MPI-facing counters independently of the legacy links.
 struct TimestepBinState {

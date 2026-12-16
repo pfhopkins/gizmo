@@ -27,10 +27,12 @@
 #endif
 
 #include <Kokkos_Core.hpp>
+#include <Kokkos_Sort.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 /* This TU alone exposes the device-callable gravtree source-payload helpers
  * (rt_get_source_luminosity / sink_lum_bol_core / cr_get_source_injection_rate and
  * their stellar-evolution/cosmology leaves), so the source payload can be evaluated
@@ -3351,13 +3353,61 @@ static int gpu_grav_answer_node_claims(integertime ti, const char *walk)
     return 1;
 }
 
-extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
+bool gpu_gravtree_refresh_active_softening()
+{
+    StepActiveDeviceView active;
+    if(!step_borrow_active_device(active)) {return false;}
+    if(!active.count) {return true;}
+    using namespace particle_arena;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    auto phase = device_begin(fields(FG_HYDRO_PRIM), fields(FG_GEOM), "gravity_active_softening");
+    auto *p = phase.p;
+    const auto *ids = active.ids;
+    try {
+        gizmo_gpu_kernel_launch("gravity_active_softening", active.count, KOKKOS_LAMBDA(int k) {
+            const int i = ids[k];
+            p[i].ForceSoftening = compute_force_softening_kernel_radius_P(p[i]);
+        });
+        Kokkos::DefaultExecutionSpace().fence("gravity_active_softening");
+        if(gizmo_gpu_check_last_error("gravity_active_softening", active.count)) {
+            gizmo_request_controlled_stop(90009001, "gravity active softening kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+    } catch(const std::exception &e) {
+        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+    }
+    device_end(phase);
+    return true;
+}
+
+bool gpu_gravtree_promote_old_acceleration()
+{
+    if(!gizmo_particle_storage_device_reads_in_place() || gizmo_gpu_default_space_is_host()) {return false;}
+    if(!NumPart) {return true;}
+    using namespace particle_arena;
+    auto phase = device_begin(0, fields(FG_GEOM), "gravity_promote_old_acceleration");
+    auto *p = phase.p;
+    try {
+        gizmo_gpu_kernel_launch("gravity_promote_old_acceleration", NumPart, KOKKOS_LAMBDA(int i) {
+            p[i].OldAcc = p[i].OldAcc_LatestWalk;
+        });
+        Kokkos::DefaultExecutionSpace().fence("gravity_promote_old_acceleration");
+        if(gizmo_gpu_check_last_error("gravity_promote_old_acceleration", NumPart)) {
+            gizmo_request_controlled_stop(90009001, "gravity promote old acceleration kernel failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+    } catch(const std::exception &e) {
+        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+    }
+    device_end(phase);
+    return true;
+}
+
+extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepActiveDeviceView *active)
 {
     g_gpu_gravity_walk_s = 0.0;
     g_gpu_gravity_walk_work = 0.0;
     g_gpu_gravity_walk_active = 0;
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    int num_active_total = (int) ActiveParticleList.size();
+    const int num_active_total = active ? active->count : (int) ActiveParticleList.size();
     /* Cleared before any early return, so the shape reported for THIS call is this call's: a
      * host-routed or empty call reports 0/0 rather than whatever the previous device call ran.
      * The give-up tally is cleared with it and for the same reason -- it was cleared only where
@@ -3387,14 +3437,55 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     /* The SoA must exist before anything below reads or repairs the node mirror. */
     gpu_gravity_tree_acquire(MaxNodes + 1, Nodes_base, Extnodes_base);
 
+    int *idx_host = nullptr;
+    int num_active = 0;
+    int scratch_rows = 0;
+    #if !defined(HERMITE_INTEGRATION) && !defined(ADAPTIVE_TREEFORCE_UPDATE)
+    // The ordinary prewalk predicate is positive mass. Recheck it after drift,
+    // since an outflow boundary may have removed some of the published targets.
+    if(active && !gravity_walk_route_to_host(num_active_total)) {
+        const auto plan = grav_walk_scratch_plan_for(num_active_total, 1);
+        if(char *storage = gpu_grav_walk_scratch_acquire(plan.bytes)) {
+            int *candidates = reinterpret_cast<int *>(storage + plan.idx);
+            const int *ids = active->ids;
+            const auto *p = P;
+            try {
+                Kokkos::parallel_scan("gravtree_select_active_device", num_active_total,
+                    KOKKOS_LAMBDA(int k, int &count, bool final) {
+                        const int i = ids[k];
+                        if(p[i].Mass > 0) {
+                            if(final) {candidates[count] = i;}
+                            ++count;
+                        }
+                    }, num_active);
+                if(!gizmo_gpu_check_last_error("gravtree_select_active_device", num_active_total)
+                   && !gravity_walk_route_to_host(num_active)) {
+                    using CandidateView = Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE,
+                                                        Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                    if(num_active > 1) {
+                        Kokkos::sort(Kokkos::DefaultExecutionSpace(), CandidateView(candidates, num_active));
+                        Kokkos::fence("gravtree_sort_active_device");
+                    }
+                    if(!gizmo_gpu_check_last_error("gravtree_sort_active_device", num_active)) {
+                        scratch_rows = num_active_total;
+                    }
+                }
+            } catch(const std::exception &) {
+                Kokkos::fence("gravtree_active_selection_recover");
+            }
+        }
+    }
+    #endif
+    long long grav_est_total_ia = 0;
+    if(scratch_rows == 0) {
     /* Select the particles this walk will actually cover BEFORE any device work: a step that
      * turns out to walk nothing, or that is small enough to be cheaper on the host, must not pay
      * for it.  The selection reads only particle state (ActiveParticleList, ProcessedFlag and the
      * candidacy predicate), all of which move_particles above has already brought to
      * ti_curr_host. Uses an ordered OpenMP prefix-sum compaction on large active sets so candidate
      * order stays strictly ascending in ActiveParticleList position `a`. */
-    int *idx_host = (int *) mymalloc("gpu_grav_idx", num_active_total * sizeof(int));
-    int num_active = 0;
+    idx_host = (int *) mymalloc("gpu_grav_idx", num_active_total * sizeof(int));
+    num_active = 0;
     int cand_pos_ok = 1;
 #ifdef _OPENMP
     const int use_omp_cand = (num_active_total >= 8192) &&
@@ -3473,15 +3564,15 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         }
     }
     if(host_candidates_left) {*host_candidates_left = num_active;}
-    if(num_active <= 0) {g_grav_host_cand_pos.clear(); myfree(idx_host); return 0;}
+    if(num_active <= 0) {g_grav_host_cand_pos.clear(); if(idx_host) {myfree(idx_host);} return 0;}
 
     /* Few enough candidates (and below GravityHostWalkMaxWork heavy-straggler override)
      * that the host walk is the cheaper route. Returning with ProcessedFlag untouched
      * and g_grav_host_cand_pos populated lets gravity_primary_loop walk only these
      * num_active candidates instead of rescanning all of ActiveParticleList. */
-    if(gravity_walk_route_to_host_ex(idx_host, num_active)) {myfree(idx_host); return 0;}
+    if(gravity_walk_route_to_host_ex(idx_host, num_active)) {if(idx_host) {myfree(idx_host);} return 0;}
     g_grav_host_cand_pos.clear();
-    const long long grav_est_total_ia = gravity_walk_estimate_work(idx_host, num_active, NULL);
+    grav_est_total_ia = gravity_walk_estimate_work(idx_host, num_active, NULL);
 
     /* Restore ascending particle-index (= Peano-Hilbert spatial) order for device walks so
      * adjacent GPU warp lanes share tree paths and L1/L2 cache lines without disturbing
@@ -3527,6 +3618,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         }
     }
 
+    }
+    if(host_candidates_left) {*host_candidates_left = num_active;}
+
     /* Acquire the arena (P_dev + CellP_dev in SharedSpace) */
     gpu_particles_arena_set_site("gpu_gravtree_walk_primary");
     gpu_particles_arena_acquire(NumPart, P, CellP);
@@ -3546,7 +3640,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     if(!P_dev || !soa || (need_cellp && !CellP_dev)) {
         printf("gpu_gravtree_walk_primary: failed to acquire arena or tree SoA\n");
         endrun(913200);
-        myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
+        if(idx_host) {myfree(idx_host);}   /* LIFO mymalloc cleanup before drain */
         return 1;
     }
 
@@ -3567,7 +3661,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     /* shortrange_table is a host global (forcetree.cc); the SharedSpace mirror the
      * kernel reads is seeded once per run, not per call. */
     if(gpu_shortrange_tables_acquire() != 0) {
-        myfree(idx_host);
+        if(idx_host) {myfree(idx_host);}
         return 1;
     }
 #endif
@@ -3586,12 +3680,12 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 #endif
 
     /* Scratch arrays for per-target results, carved from a persistent grow-only SharedSpace block */
-    const struct grav_walk_scratch_plan scratch = grav_walk_scratch_plan_for(num_active, 1);
+    const struct grav_walk_scratch_plan scratch = grav_walk_scratch_plan_for(scratch_rows ? scratch_rows : num_active, 1);
     char *scratch_block = gpu_grav_walk_scratch_acquire(scratch.bytes);
     if(!scratch_block) {
         printf("gpu_gravtree_walk_primary: kokkos_malloc failed\n");
         endrun(913201);
-        myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
+        if(idx_host) {myfree(idx_host);}   /* LIFO mymalloc cleanup before drain */
         return 1;
     }
     int          *d_idx    = (int *)          (scratch_block + scratch.idx);
@@ -3601,7 +3695,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     double       *d_pot    = (double *)       (scratch_block + scratch.pot);
     int          *d_fail_by_reason = (int *) (scratch_block + scratch.fail_by_reason);
     int          *d_strag_count    = (int *) (scratch_block + scratch.strag_count);
-    memcpy(d_idx, idx_host, num_active * sizeof(int));
+    if(idx_host) {
+        memcpy(d_idx, idx_host, num_active * sizeof(int));
+    } else if(num_active > 256 && 64LL * num_active < NumPart) {
+        grav_est_total_ia = gravity_walk_estimate_work(d_idx, num_active, nullptr);
+    }
     memset(d_failed, 0, num_active * sizeof(int));
     memset(d_fail_by_reason, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
     d_strag_count[0] = 0;
@@ -3611,7 +3709,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * time from wherever it stands, and the Hermite source prediction shares them. */
     struct DriftKickTableView tables_snap;
     if(drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap) != 0) {
-        myfree(idx_host);   /* soft bad-stop already requested: no launch without the tables a prediction reads */
+        if(idx_host) {myfree(idx_host);}   /* soft bad-stop already requested: no launch without the tables a prediction reads */
         return 1;
     }
     struct gpu_grav_time_fault_t *time_fault = (struct gpu_grav_time_fault_t *) (scratch_block + scratch.time_fault);
@@ -3628,7 +3726,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     ctx.pm = pm_snap;
 
     if(gpu_grav_answer_node_claims(ti_curr_host, "gpu_gravtree_walk_primary") != 0) {
-        myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
+        if(idx_host) {myfree(idx_host);}   /* LIFO mymalloc cleanup before drain */
         return 1;   /* soft bad-stop: never walk a mirror that could not be brought up to date; drains at next poll */
     }
 
@@ -3696,13 +3794,13 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         {
             long sz = (long)NumPart * N_RT_FREQ_BINS * sizeof(MyFloat);
             d_src_lum = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
-            if(!d_src_lum) {printf("gpu_gravtree_walk_primary: d_src_lum alloc failed\n"); endrun(913202); myfree(idx_host); return 1;}
+            if(!d_src_lum) {printf("gpu_gravtree_walk_primary: d_src_lum alloc failed\n"); endrun(913202); if(idx_host) {myfree(idx_host);} return 1;}
             memset(d_src_lum, 0, sz);
 #ifdef CHIMES_STELLAR_FLUXES
             long szc = (long)NumPart * CHIMES_LOCAL_UV_NBINS * sizeof(double);
             d_src_lum_G0  = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
             d_src_lum_ion = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
-            if(!d_src_lum_G0 || !d_src_lum_ion) {printf("gpu_gravtree_walk_primary: CHIMES lum alloc failed\n"); endrun(913203); myfree(idx_host); return 1;}
+            if(!d_src_lum_G0 || !d_src_lum_ion) {printf("gpu_gravtree_walk_primary: CHIMES lum alloc failed\n"); endrun(913203); if(idx_host) {myfree(idx_host);} return 1;}
             memset(d_src_lum_G0,  0, szc);
             memset(d_src_lum_ion, 0, szc);
 #endif
@@ -3725,7 +3823,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             long sz_ang  = (long)NumPart * sizeof(Vec3<MyFloat>);
             d_bh_lum   = (MyFloat *)       gizmo_gpu_alloc_shared(sz_lum, "gravity_walk");
             d_bh_angle = (Vec3<MyFloat> *) gizmo_gpu_alloc_shared(sz_ang, "gravity_walk");
-            if(!d_bh_lum || !d_bh_angle) {printf("gpu_gravtree_walk_primary: bh_lum alloc failed\n"); endrun(913210); myfree(idx_host); return 1;}
+            if(!d_bh_lum || !d_bh_angle) {printf("gpu_gravtree_walk_primary: bh_lum alloc failed\n"); endrun(913210); if(idx_host) {myfree(idx_host);} return 1;}
             memset(d_bh_lum,   0, sz_lum);
             memset(d_bh_angle, 0, sz_ang);
         }
@@ -3752,7 +3850,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         {
             long sz = (long)NumPart * sizeof(MyFloat);
             d_cr_inject = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
-            if(!d_cr_inject) {printf("gpu_gravtree_walk_primary: cr_inject alloc failed\n"); endrun(913211); myfree(idx_host); return 1;}
+            if(!d_cr_inject) {printf("gpu_gravtree_walk_primary: cr_inject alloc failed\n"); endrun(913211); if(idx_host) {myfree(idx_host);} return 1;}
             memset(d_cr_inject, 0, sz);
         }
     }
@@ -3896,7 +3994,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         printf("gpu_gravtree_walk_primary: Ewald potential-correction table unavailable; EVALPOTENTIAL periodic build requires it\n");
         endrun(913212);
         release_payload_buffers();
-        myfree(idx_host);   /* LIFO mymalloc cleanup; do not launch the walk with the term disabled */
+        if(idx_host) {myfree(idx_host);}   /* LIFO mymalloc cleanup; do not launch the walk with the term disabled */
         return 1;
     }
 #endif
@@ -4266,7 +4364,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * repopulates the SoA via the build pipeline. */
 
     release_payload_buffers();
-    myfree(idx_host);
+    if(idx_host) {myfree(idx_host);}
 
     if(host_candidates_left) {*host_candidates_left = num_active - nsucceeded;}
     return nsucceeded;

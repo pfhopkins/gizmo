@@ -273,6 +273,11 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                          * doesn't matter for caching. */
                         mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT);
 
+// Rows and radii are ordered device inputs. The returned CSR owns its row IDs.
+void gpu_ngb_list_build_device_rows(particle_data *p, int num_total, const int *ids, const double *radii,
+                                    int count, int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl,
+                                    gpu_spatial_index_t *index, const char *caller, mode_b_radius_policy_t policy);
+
 /* Release or recycle the list's storage and clear the handle.  Safe on a list that was never
    built, or built empty.  The spatial index is not the list's to free. */
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl);

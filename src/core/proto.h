@@ -881,6 +881,8 @@ void nlr_mode_a_hbm_mirror_release(void);
 void hydro_force_device_ctx_pool_release(void);
 int  hydro_force_preloop_gpu(void);
 int  hydro_force_final_gpu(void);
+void hydro_force_preloop_host();
+void hydro_force_final_host();
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
@@ -1663,8 +1665,8 @@ void chimes_compute_depletions(double nH, double T, int thread_id);
 void grackle_cache_species_state(int target);
 #endif
 void cooling_parent_routine(void);
+void cooling_poll_device(void);
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
-void cooling_subcycle_begin(void);
 void cooling_subcycle_finish(void);
 #endif
 #ifdef NUCLEAR_NETWORK
@@ -1704,6 +1706,8 @@ GIZMO_GPU_FUNCTION double get_particle_feedback_timestep_in_physical(int i, stru
 
 void gravity_tree(void);
 void refresh_old_acceleration_for_tree_opening(void);
+bool gpu_gravtree_promote_old_acceleration();
+bool gpu_gravtree_refresh_active_softening();
 void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, double len, double mass);
 void gravity_note_incomplete_import_count(long long n);
 void gravity_note_incomplete_import_nodes(const int *nodes, int n, int overflow);

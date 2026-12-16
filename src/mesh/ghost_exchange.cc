@@ -2531,7 +2531,9 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     } else {
         int gpu_q_ok = 0;
         StepActiveDeviceView active;
-        if(import_rec && import_rec->native_hydro && step_borrow_active_device(active)) {
+        const bool hydro_queries = (import_rec && import_rec->native_hydro)
+            || (search_mode == NGB_SEARCH_SYMMETRIC && request_mask == GHOST_TYPE_0);
+        if(hydro_queries && step_borrow_active_device(active)) {
             if(active.count == 0) {
                 gpu_q_ok = 1;
             } else {
@@ -4873,9 +4875,13 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         /* Optional portable GPU-direct MPI path (send and recv are independently negotiable per rank
          * because wire bytes are bit-identical between GPU-direct and host-staged peers). */
         const bool gpu_mpi_on = (gizmo_mpi_gpu_direct_enabled() != 0);
-        bool use_dev_send = (!local_aborted && gpu_mpi_on && rec->pack_device != nullptr && tot_send > 0
+        /* A native record can still pack and unpack its fields on the device
+         * when MPI requires host wire buffers. */
+        const bool stage_native = !gpu_mpi_on && rec->native_hydro && &wire == &g_corridor_bufs;
+        const bool device_payload = gpu_mpi_on || stage_native;
+        bool use_dev_send = (!local_aborted && device_payload && rec->pack_device != nullptr && tot_send > 0
                              && rec->pack_device(nullptr, nullptr, 0, rb) != 0);
-        bool use_dev_recv = (!local_aborted && gpu_mpi_on && rec->unpack_device != nullptr && tot_recv > 0
+        bool use_dev_recv = (!local_aborted && device_payload && rec->unpack_device != nullptr && tot_recv > 0
                              && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0);
         if((use_dev_send || use_dev_recv)
            && !gx_plan_ensure_dev_flat(plan, flat_idx, sflat, tot_send, rflat, tot_recv)) {
@@ -4914,12 +4920,12 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
 
         /* Keep the established synchronous small-transfer host staging path. */
         const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
-        const bool stage_send_host = use_dev_send && discrete_gpu && (wire.send_pinned != 0)
-                                     && (sbuf != nullptr)
-                                     && ((size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
-        const bool stage_recv_host = use_dev_recv && discrete_gpu && (wire.recv_pinned != 0)
-                                     && (rbuf != nullptr)
-                                     && ((size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES);
+        const bool stage_send_host = use_dev_send && (stage_native ||
+            (discrete_gpu && wire.send_pinned != 0 && sbuf != nullptr &&
+             (size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES));
+        const bool stage_recv_host = use_dev_recv && (stage_native ||
+            (discrete_gpu && wire.recv_pinned != 0 && rbuf != nullptr &&
+             (size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES));
         char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? wire.recv[recv_slot_idx].buf : rbuf;
         const auto post_receives = [&]() {
             for(int p = 0; p < n_peers; p++) {

@@ -1343,6 +1343,11 @@ TimestepCommitSummary *timestep_summary_device = nullptr;
 
 static char *acquire_gather_dev_buf(size_t need_bytes, bool &transient, const char *label);
 
+struct TimestepProposalException {
+    int slot;
+    int id;
+};
+
 bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_displacement,
                          integertime min_step, integertime max_step)
 {
@@ -1355,12 +1360,12 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     const int *indices = step_active_device_ids();
     if(!indices || !step_prepare_timestep_membership()) {return false;}
     const size_t proposal_bytes = size_t(count) * sizeof(TimestepBinEntry);
-    const size_t bytes = proposal_bytes + size_t(count) * sizeof(int);
+    const size_t bytes = proposal_bytes + size_t(count) * sizeof(TimestepProposalException);
     bool transient = false;
     char *scratch = acquire_gather_dev_buf(bytes, transient, "step_timestep_proposals");
     if(!scratch) {return false;}
     auto *proposals = reinterpret_cast<TimestepBinEntry *>(scratch);
-    auto *exception_slots = reinterpret_cast<int *>(scratch + proposal_bytes);
+    auto *exception_slots = reinterpret_cast<TimestepProposalException *>(scratch + proposal_bytes);
     if(!timestep_summary_device) {
         timestep_summary_device = static_cast<TimestepCommitSummary *>(
             gizmo_gpu_alloc_shared(sizeof(TimestepCommitSummary), "step_timestep_summary"));
@@ -1430,7 +1435,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
             double aphys;
             const integertime raw = host_physics ? -1 : timestep_raw_step(i, &aphys, 0, dt_displacement, pp, cell);
             if(raw < 0) {
-                exception_slots[Kokkos::atomic_fetch_add(&result->host_proposals, 1)] = j;
+                exception_slots[Kokkos::atomic_fetch_add(&result->host_proposals, 1)] = {j, i};
                 return;
             }
             if(pp[i].Type == 0) {
@@ -1453,13 +1458,16 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
         OTH_HOST_ACQ_IF(true);
         OTH_HOT_DEP_IF(true);
         try {
-            std::vector<int> exceptions(result->host_proposals);
+            std::vector<TimestepProposalException> exceptions(result->host_proposals);
             std::vector<TimestepBinEntry> overrides(result->host_proposals);
-            ok = gizmo_gpu_copy_from_device_staged(exceptions.data(), exception_slots, exceptions.size() * sizeof(int));
+            ok = gizmo_gpu_copy_from_device_staged(exceptions.data(), exception_slots, exceptions.size() * sizeof(TimestepProposalException));
             if(ok) {
-                std::sort(exceptions.begin(), exceptions.end());
+                std::sort(exceptions.begin(), exceptions.end(),
+                          [](const auto &a, const auto &b) {return a.slot < b.slot;});
+                std::vector<int> slots(exceptions.size());
                 for(size_t k = 0; k < exceptions.size(); ++k) {
-                    const int i = ActiveParticleList[exceptions[k]];
+                    const int i = exceptions[k].id;
+                    slots[k] = exceptions[k].slot;
                     domain_record_step_work(i);
                     overrides[k] = host_timestep_proposal(i, min_step, max_step);
                 }
@@ -1469,7 +1477,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                 Overrides device_overrides(Kokkos::view_alloc(Kokkos::WithoutInitializing, "step_host_timestep_overrides"), n);
                 Slots device_slots(Kokkos::view_alloc(Kokkos::WithoutInitializing, "step_host_timestep_slots"), n);
                 ok = gizmo_gpu_copy_to_device_staged(device_overrides.data(), overrides.data(), overrides.size() * sizeof(TimestepBinEntry))
-                  && gizmo_gpu_copy_to_device_staged(device_slots.data(), exceptions.data(), exceptions.size() * sizeof(int));
+                  && gizmo_gpu_copy_to_device_staged(device_slots.data(), slots.data(), slots.size() * sizeof(int));
                 if(ok) {
                     Kokkos::parallel_for("step_timestep_apply_overrides", n, KOKKOS_LAMBDA(int k) {
                         proposals[device_slots(k)] = device_overrides(k);
@@ -1820,9 +1828,12 @@ extern "C" int gpu_force_update_hmax_local(void)
     /* the device drift and the mirror it publishes need the walk's mirror of the tree */
     const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->len || !soa->node_ti || !soa->s || !soa->node_vs || !soa->bitflags || !soa->hmax || !soa->vmax) {return 1;}
-    const int n_active = (int) ActiveParticleList.size();
+    StepActiveDeviceView active;
+    const bool resident = step_borrow_active_device(active);
+    if(!resident) {step_materialize_active();}
+    const int n_active = resident ? active.count : (int)ActiveParticleList.size();
     const int ntop = (NTopleaves > 0) ? NTopleaves : 1;
-    const int *active_dev = n_active ? step_active_device_ids() : nullptr;
+    const int *active_dev = resident ? active.ids : (n_active ? step_active_device_ids() : nullptr);
     if(n_active && !active_dev) {return 1;}
     const int n_alloc = (n_active > 0) ? n_active : 1;
     /* The claim list never needs more than the local node count; below it, the active count times a depth ordinary

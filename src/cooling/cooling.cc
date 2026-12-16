@@ -83,6 +83,7 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
 #include "../radiation/rt_source_injection_loop_api.h"
 #endif
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #include "../sidm/dm_fluid_functions.h"      /* set_dark_eos_pressure (called from set_eos_pressure_impl above; also pulled via eos_functions.h transitively but explicit is clearer) */
 #include "../sidm/dm_cooling_functions.h"    /* HYDRO_MULTIFLUID_DM_COOLING cooling chain + do_dark_cooling_for_particle (DMCoolTables defined above) */
 #include "./cooling.h"
@@ -488,18 +489,8 @@ static int     g_cool_dtime_cap = 0;
 #endif
 static int    *g_cool_map_buf   = NULL;
 static int     g_cool_map_cap   = 0;
-static int    *g_cool_act_dev   = NULL;
-static int     g_cool_act_cap   = 0;
 static int    *g_cool_idx_pin   = NULL;
 static int     g_cool_idx_pin_cap = 0;
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-static int     g_cool_subcycle_active     = 0;
-static int     g_cool_subcycle_map_valid  = 0;
-static int     g_cool_subcycle_act_on_dev = 0;
-static int     g_cool_subcycle_act_n      = 0;
-static int     g_cool_subcycle_map_n      = 0;
-#endif
-
 using CoolDevIndices = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 using CoolHostIndices = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 using CoolPinnedIndices = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -560,13 +551,6 @@ static void cooling_drain_index_queue(const Kokkos::DefaultExecutionSpace &exec)
 
 static void cooling_trim_oversized_idx_buffers(void)
 {
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-    if(g_cool_subcycle_active) {return;}
-#endif
-    if(g_cool_act_cap > COOL_IDX_RETAIN_CAP) {
-        gizmo_gpu_free_device_unfenced(g_cool_act_dev);
-        g_cool_act_dev = NULL; g_cool_act_cap = 0;
-    }
     if(g_cool_map_cap > COOL_IDX_RETAIN_CAP) {
         gizmo_gpu_free_device_unfenced(g_cool_map_buf);
         g_cool_map_buf = NULL; g_cool_map_cap = 0;
@@ -1089,91 +1073,331 @@ static void cooling_compact_unpack_host(const CoolingCompactOut *src, const int 
 }
 #endif /* COOLING_COMPACT_STAGING_SUPPORTED */
 
+static int peek_gpu_launch_error(const char *tag, char *err_buf, size_t err_cap,
+                                const char **failed_tag_out)
+{
+#if defined(__CUDACC__)
+    const cudaError_t err = cudaPeekAtLastError();
+    if(err != cudaSuccess) {
+        if(failed_tag_out) {*failed_tag_out = tag;}
+        snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                 tag, cudaGetErrorString(err));
+        return 0;
+    }
+#elif defined(__HIPCC__)
+    const hipError_t err = hipPeekAtLastError();
+    if(err != hipSuccess) {
+        if(failed_tag_out) {*failed_tag_out = tag;}
+        snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                 tag, hipGetErrorString(err));
+        return 0;
+    }
+#else
+    (void)tag; (void)err_buf; (void)err_cap; (void)failed_tag_out;
+#endif
+    return 1;
+}
+
+static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, int count,
+                                    struct particle_data *kp, struct gas_cell_data *kc,
+                                    const int *kmap, double *kdt, struct EosTableView eos_tab,
+                                    char *err_buf, size_t err_cap, const char **failed_tag_out,
+                                    const unsigned char *eligible = nullptr)
+{
+    (void) kdt;
+    try {
+        Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+            if((eligible && !eligible[j]) || gizmo_gpu_device_has_error()) { return; }
+            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
+        });
+    } catch(const std::exception &e) {
+        if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
+        snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch failed: %s", e.what());
+        return 0;
+    }
+    if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
+    /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
+     * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
+    try {
+        Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+            if((eligible && !eligible[jslot]) || gizmo_gpu_device_has_error()) { return; }
+            const int j = kmap ? kmap[jslot] : jslot;
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+            cr_shock_finish_cooling(j, kp, kc);
+#endif
+            set_eos_pressure_impl(j, kp, kc, &eos_tab);
+            if(gizmo_gpu_device_has_error()) { return; }
+#ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
+            elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+#endif
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+            double dtime_cell = 0.0;
+            if(kdt != NULL) {
+                dtime_cell = kdt[jslot];
+            } else {
+                dtime_cell = get_particle_timestep_in_physical(j, kp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+                dtime_cell *= All.Transport_Subcycle_dt_fraction;
+#endif
+            }
+            if((dtime_cell > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
+                update_dust_processes(j, dtime_cell * UNIT_TIME_IN_MYR * 0.001, kp, kc);
+                if(gizmo_gpu_device_has_error()) { return; }
+#ifdef COOL_MOLECFRAC_NONEQM
+                update_explicit_molecular_fraction(j, 0.5 * dtime_cell * UNIT_TIME_IN_CGS, kp, kc);
+#endif
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+                if(kc[j].DelayTimeHII > 0) {
+                    kc[j].DelayTimeHII -= dtime_cell;
+                #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
+                    if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(dtime_cell));}
+                #endif
+                }
+              #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                if(kc[j].DelayTimeHII < 0) {kc[j].DelayTimeHII = 0;}
+              #endif
+#endif /* GALSF_FB_FIRE_RT_HIIHEATING */
+            }
+#endif /* GALSF_ISMDUSTCHEM_MODEL */
+        });
+    } catch(const std::exception &e) {
+        if(failed_tag_out) {*failed_tag_out = "post_cooling_tail";}
+        snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch failed: %s", e.what());
+        return 0;
+    }
+    if(!peek_gpu_launch_error("post_cooling_tail", err_buf, err_cap, failed_tag_out)) { return 0; }
+    return 1;
+}
+
+// The mask and scalar buffers are reused only after the outer stop poll.
+static unsigned char *cool_native_mask = nullptr;
+static int cool_native_mask_capacity = 0;
+static int *cool_native_count = nullptr;
+static int *cool_native_count_host = nullptr;
+static GizmoGpuEvent cool_native_start, cool_native_end;
+static int cool_native_pending = 0;
+static bool cool_native_events_ready = false;
+static bool cool_native_end_recorded = false;
+static bool cool_native_solve = false;
+
+static bool cooling_native_storage()
+{
+    return gizmo_particle_storage_device_reads_in_place() && !gizmo_gpu_default_space_is_host();
+}
+
+static char cool_native_submit_error[512];
+
+static void cooling_native_submit_failure(const char *reason)
+{
+    // Preserve the solver's failure code if a later submission sees its error.
+    snprintf(cool_native_submit_error, sizeof(cool_native_submit_error), "%s", reason);
+}
+
+static void cooling_native_launch(const StepActiveDeviceView &active, double enter)
+{
+    if(!active.count) {return;}
+    if(cool_native_pending) {
+        cooling_native_submit_failure("cooling: previous native launch still awaits its stop poll");
+        return;
+    }
+    if(active.count > cool_native_mask_capacity) {
+        const int capacity = cooling_idx_capacity(active.count);
+        auto *mask = static_cast<unsigned char *>(gizmo_gpu_alloc_device(capacity, "cool_native_eligibility"));
+        if(!mask) {
+            gizmo_request_controlled_stop(7717, "cooling: eligibility mask allocation failed", __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        if(cool_native_mask) {gizmo_gpu_free_device_unfenced(cool_native_mask);}
+        cool_native_mask = mask;
+        cool_native_mask_capacity = capacity;
+    }
+    if(!cool_native_count) {cool_native_count = static_cast<int *>(gizmo_gpu_alloc_device(sizeof(int), "cool_native_count"));}
+    if(!cool_native_count_host) {cool_native_count_host = static_cast<int *>(gizmo_gpu_alloc_pinned_host(sizeof(int), "cool_native_count_host"));}
+    if(!cool_native_count || !cool_native_count_host) {
+        gizmo_request_controlled_stop(7717, "cooling: eligibility count allocation failed", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(!cool_native_events_ready) {
+        if(cool_native_start.create_timed() || cool_native_end.create_timed()) {
+            gizmo_request_controlled_stop(90009001, "cooling: failed to allocate completion events", __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        cool_native_events_ready = true;
+    }
+
+    using namespace particle_arena;
+    constexpr FieldMask writes = fields(FG_THERM_COOL) | fields(FG_HYDRO_PRIM) |
+        fields(FG_HYDRO_ACCUM) | fields(FG_RT) | fields(FG_GEOM);
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const Kokkos::DefaultExecutionSpace exec;
+    const auto eos = eos_tables_view();
+    auto phase = device_begin(fields(FG_TIMEBIN) | fields(FG_GRAD), writes, "cooling_native");
+    auto *kp = phase.p;
+    auto *kc = phase.cell;
+    const int owned = NumPart;
+    const int *ids = active.ids;
+    auto *mask = cool_native_mask;
+    cool_native_pending = active.count;
+    cool_native_solve = true;
+    cool_native_end_recorded = false;
+    cool_rank_totals.pre_cool_s_cum += timediff(cool_step_start, enter);
+    try {
+        using DeviceCount = Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using HostCount = Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        char error[512];
+        const char *failed_tag = nullptr;
+        if(cool_native_start.record(exec)) {
+            cooling_native_submit_failure("cooling: failed to record start event");
+        } else {
+            const DeviceCount eligible_count(cool_native_count);
+            Kokkos::parallel_reduce("cool_native_eligibility", Kokkos::RangePolicy<>(exec, 0, active.count),
+                                    KOKKOS_LAMBDA(int k, int &count) {
+                mask[k] = 0;
+                const int i = ids[k];
+                if(gizmo_gpu_device_has_error() || i < 0 || i >= owned || kp[i].Type != 0 || kp[i].Mass <= 0) {return;}
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+                if(eos_branch_of(kc[i].CompositionType) != EOS_BRANCH_NONE) {return;}
+#endif
+#ifdef GALSF_EFFECTIVE_EQS
+                if(kc[i].Density * All.cf_a3inv > All.PhysDensThresh &&
+                   (All.ComovingIntegrationOn == 0 || kc[i].Density >= All.OverDensThresh)) {return;}
+#endif
+#ifdef GALSF_FB_TURNOFF_COOLING
+                if(kc[i].DelayTimeCoolingSNe > 0) {
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+                    kc[i].InternalEnergy += kc[i].InternalEnergy_FromIR_Pending;
+                    kc[i].InternalEnergyPred += kc[i].InternalEnergy_FromIR_Pending;
+                    kc[i].InternalEnergy_FromIR_Pending = 0;
+                    set_eos_pressure_impl(i, kp, kc, &eos);
+#endif
+                    return;
+                }
+#endif
+                mask[k] = 1;
+                ++count;
+            }, eligible_count);
+            if(!peek_gpu_launch_error("cool_native_eligibility", error, sizeof(error), &failed_tag)
+               || !launch_cooling_pair_async(exec, active.count, kp, kc, ids, nullptr, eos, error, sizeof(error), &failed_tag, mask)) {
+                cooling_native_submit_failure(error);
+            } else {
+                Kokkos::deep_copy(exec, HostCount(cool_native_count_host), eligible_count);
+            }
+        }
+        cool_native_end_recorded = cool_native_end.record(exec) == 0;
+        if(!cool_native_end_recorded) {cooling_native_submit_failure("cooling: failed to record completion event");}
+    } catch(const std::exception &e) {
+        cooling_native_submit_failure(e.what());
+    }
+    device_end(phase);
+}
+
 static void cooling_gpu_buffers_release(void)
 {
+    cool_native_start.destroy();
+    cool_native_end.destroy();
+    if(cool_native_mask) {gizmo_gpu_free_device_unfenced(cool_native_mask);}
+    if(cool_native_count) {gizmo_gpu_free_device_unfenced(cool_native_count);}
+    if(cool_native_count_host) {gizmo_gpu_free_pinned_host(cool_native_count_host);}
 #if COOLING_COMPACT_STAGING_SUPPORTED
     cooling_compact_pool_release();
 #endif
     if(g_cool_map_buf)   {gizmo_gpu_free_device_unfenced(g_cool_map_buf); g_cool_map_buf = NULL; g_cool_map_cap = 0;}
-    if(g_cool_act_dev)   {gizmo_gpu_free_device_unfenced(g_cool_act_dev); g_cool_act_dev = NULL; g_cool_act_cap = 0;}
     if(g_cool_idx_pin)   {gizmo_gpu_free_pinned_host(g_cool_idx_pin); g_cool_idx_pin = NULL; g_cool_idx_pin_cap = 0;}
     std::vector<int>().swap(g_cool_host_indices);
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-    g_cool_subcycle_active     = 0;
-    g_cool_subcycle_map_valid  = 0;
-    g_cool_subcycle_act_on_dev = 0;
-    g_cool_subcycle_act_n      = 0;
-    g_cool_subcycle_map_n      = 0;
-#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
 #endif
 }
 #endif
 
-#if defined(TRANSPORT_SUBCYCLE_COOLING)
-void cooling_subcycle_begin(void)
+void cooling_poll_device(void)
 {
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    g_cool_subcycle_active     = 1;
-    g_cool_subcycle_map_valid  = 0;
-    g_cool_subcycle_act_on_dev = 0;
-    g_cool_subcycle_act_n      = 0;
-    g_cool_subcycle_map_n      = 0;
+    if(!cool_native_pending) {return;}
+    bool completed = false;
+    if(cool_native_end_recorded) {
+        completed = cool_native_end.synchronize() == 0;
+    } else {
+        try {
+            Kokkos::DefaultExecutionSpace().fence("cool_native_failed_submission");
+        } catch(const std::exception &) {}
+    }
+    const char *tag = cool_native_solve ? "cooling_native" : "cool_subcycle_zero_dtu";
+    const int error = gizmo_gpu_check_last_error(tag, cool_native_pending);
+    if(!error) {
+        if(cool_native_submit_error[0] || !completed) {
+            gizmo_request_controlled_stop(90009001, cool_native_submit_error[0] ?
+                                           cool_native_submit_error : "cooling: asynchronous device failure",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        } else if(cool_native_solve) {
+            cool_rank_totals.cool_act_cells_cum += *cool_native_count_host;
+            const double elapsed = GizmoGpuEvent::elapsed_seconds(cool_native_start, cool_native_end);
+            if(elapsed >= 0) {
+                cool_rank_totals.cool_gpu_s_cum += elapsed;
+                cool_rank_totals.cool_total_s_cum += elapsed;
+            }
+        }
+    }
+    cool_native_pending = 0;
+    cool_native_submit_error[0] = '\0';
 #endif
 }
 
+#if defined(TRANSPORT_SUBCYCLE_COOLING)
 void cooling_subcycle_finish(void)
 {
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
 #ifndef COOLING_OPERATOR_SPLIT
-    const int had_dev_act = (g_cool_subcycle_act_on_dev
-                             && g_cool_act_dev != NULL
-                             && g_cool_subcycle_act_n == (int) ActiveParticleList.size()
-                             && g_cool_act_cap >= g_cool_subcycle_act_n) ? 1 : 0;
-#endif
-    g_cool_subcycle_active     = 0;
-    g_cool_subcycle_map_valid  = 0;
-    g_cool_subcycle_act_on_dev = 0;
-    g_cool_subcycle_act_n      = 0;
-    g_cool_subcycle_map_n      = 0;
-#endif
-#ifndef COOLING_OPERATOR_SPLIT
-    const int n_all = (int) ActiveParticleList.size();
-    int zeroed_on_gpu = 0;
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    const int hbm_discrete = (gizmo_particle_storage_device_reads_in_place()
-                              && !gizmo_gpu_default_space_is_host()
-                              && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
-    if(n_all > 0 && gizmo_particle_storage_device_reads_in_place() && !gizmo_gpu_default_space_is_host()
-       && ((hbm_discrete && n_all >= 256) || had_dev_act || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_all)))
-    {
-        const bool all_local = n_all == NumPart;
-        if(all_local || had_dev_act || cooling_reserve_device_indices(g_cool_act_dev, g_cool_act_cap, n_all, "cool_act_dev")) {
-            const Kokkos::DefaultExecutionSpace ex_z;
-            try {
-                GIZMO_GPU_ENSURE_ALL_FRESH();
-                if(!all_local && !had_dev_act) {cooling_upload_indices(ex_z, g_cool_act_dev, ActiveParticleList.data(), n_all);}
-                const int *d_act = all_local ? nullptr : g_cool_act_dev;
-                const struct particle_data *kp_z = P;
-                struct gas_cell_data *kc_z = CellP;
-                Kokkos::parallel_for("cool_subcycle_zero_dtu", Kokkos::RangePolicy<>(ex_z, 0, n_all), KOKKOS_LAMBDA(int k) {
-                    const int idx = d_act ? d_act[k] : k;
-                    if(kp_z[idx].Type == 0 && kp_z[idx].Mass > 0 && kc_z[idx].CoolingIsOperatorSplitThisTimestep == 0) {
-                        kc_z[idx].DtInternalEnergy = 0;
-                    }
-                });
-                ex_z.fence("cool_subcycle_zero_dtu");
-                if(!gizmo_gpu_check_last_error("cool_subcycle_zero_dtu", n_all, 0)) {
-                    zeroed_on_gpu = 1;
-                }
-            } catch(const std::exception &) {
-                cooling_drain_index_queue(ex_z);
-            }
+    if(cooling_native_storage()) {
+        StepActiveDeviceView active;
+        if(!step_borrow_active_device(active)) {
+            gizmo_request_controlled_stop(7726, "cooling finish: missing native active publication", __FILE__, __LINE__, __FUNCTION__);
+            return;
         }
+        if(!active.count) {return;}
+        if(cool_native_pending) {
+            cooling_native_submit_failure("cooling finish: solve still awaits its stop poll");
+            return;
+        }
+        using namespace particle_arena;
+        auto phase = device_begin(fields(FG_GEOM) | fields(FG_THERM_COOL), fields(FG_HYDRO_ACCUM), "cool_subcycle_zero_dtu");
+        const auto *kp = phase.p;
+        auto *kc = phase.cell;
+        const int *ids = active.ids;
+        const Kokkos::DefaultExecutionSpace exec;
+        cool_native_pending = active.count;
+        cool_native_solve = false;
+        cool_native_end_recorded = false;
+        try {
+            Kokkos::parallel_for("cool_subcycle_zero_dtu", Kokkos::RangePolicy<>(exec, 0, active.count),
+                                 KOKKOS_LAMBDA(int k) {
+                const int i = ids[k];
+                if(kp[i].Type == 0 && kp[i].Mass > 0 && kc[i].CoolingIsOperatorSplitThisTimestep == 0) {
+                    kc[i].DtInternalEnergy = 0;
+                }
+            });
+            char error[512];
+            if(!peek_gpu_launch_error("cool_subcycle_zero_dtu", error, sizeof(error), nullptr)) {
+                cooling_native_submit_failure(error);
+            }
+            // A nonempty solve may never have run on this rank.
+            if(!cool_native_events_ready) {
+                cool_native_events_ready = !cool_native_start.create_timed() && !cool_native_end.create_timed();
+            }
+            cool_native_end_recorded = cool_native_events_ready && !cool_native_end.record(exec);
+            if(!cool_native_end_recorded) {cooling_native_submit_failure("cooling finish: failed to record completion event");}
+        } catch(const std::exception &e) {
+            cooling_native_submit_failure(e.what());
+        }
+        device_end(phase);
+        return;
     }
 #endif
-    if(!zeroed_on_gpu && n_all > 0) {
+#endif
+#ifndef COOLING_OPERATOR_SPLIT
+    step_materialize_active();
+    const int n_all = (int) ActiveParticleList.size();
+    if(n_all > 0) {
         const int *act = ActiveParticleList.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_all))
@@ -1186,22 +1410,59 @@ void cooling_subcycle_finish(void)
         }
     }
 #endif /* !COOLING_OPERATOR_SPLIT */
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-    cooling_trim_oversized_idx_buffers();
-#endif
 }
 #endif /* TRANSPORT_SUBCYCLE_COOLING */
 
 void cooling_parent_routine(void)
 {
-    CoolingSplitTimer split_timer;
     PRINT_STATUS("Cooling and Chemistry update");
+    const double enter = my_second();
+    const int *active_ids = nullptr;
+    size_t n_act_all = 0;
+    bool native_cpu = false;
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    static std::vector<int> native_cpu_ids;
+#endif
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    if(cooling_native_storage()) {
+        StepActiveDeviceView active;
+        if(!step_borrow_active_device(active)) {
+            gizmo_request_controlled_stop(7726, "cooling: missing native active publication", __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        if(!active.count) {return;}
+        if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active.count)) {
+            cooling_native_launch(active, enter);
+            return;
+        }
+        try {
+            native_cpu_ids.resize(active.count);
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7717, "cooling: small active ID allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        if(!gizmo_gpu_copy_from_device_staged(native_cpu_ids.data(), active.ids, active.count * sizeof(int))) {
+            gizmo_request_controlled_stop(7717, "cooling: small active ID copy failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        active_ids = native_cpu_ids.data();
+        n_act_all = active.count;
+        native_cpu = true;
+    }
+#endif
+    if(!native_cpu) {
+        step_materialize_active();
+        active_ids = ActiveParticleList.data();
+        n_act_all = ActiveParticleList.size();
+    }
+    CoolingSplitTimer split_timer{ThisTask == 0, enter};
     /* Step 1: Determine indices of active gas particles eligible for cooling. */
     auto &cool_indices = g_cool_host_indices;
     cool_indices.clear();
-    const size_t n_act_all = ActiveParticleList.size();
     int N_active = 0;
-    int cool_map_on_device = 0;
+    [[maybe_unused]] constexpr int cool_map_on_device = 0;
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     /* Keep the full GPU offload crossover (GPUElementOffloadMinCount, default 4096)
      * for cooling_parent_routine: lowering it to 256 on discrete HBM caused a 4.77x
@@ -1212,84 +1473,6 @@ void cooling_parent_routine(void)
         if(cnt <= 0) {return 0;}
         return gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, cnt) ? 1 : 0;
     };
-#endif
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(GALSF_FB_TURNOFF_COOLING)
-#if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(GALSF_EFFECTIVE_EQS)
-    if(g_cool_subcycle_active && g_cool_subcycle_map_valid
-       && g_cool_subcycle_act_n == (int) n_act_all
-       && (g_cool_subcycle_map_n == 0 || (g_cool_map_buf != NULL && g_cool_map_cap >= g_cool_subcycle_map_n)))
-    {
-        N_active = g_cool_subcycle_map_n;
-        cool_map_on_device = 1;
-    }
-    else
-#endif
-    if(n_act_all > 0
-       && gizmo_particle_storage_device_reads_in_place()
-       && !gizmo_gpu_default_space_is_host()
-       && cool_gpu_takes((long long) n_act_all))
-    {
-        const int n_all = (int)n_act_all;
-        /* ActiveParticleList contains unique local slots. Full local coverage
-         * can be filtered directly in particle storage. Otherwise the source
-         * list stays valid within the frozen subcycle, even if eligibility
-         * must be recomputed (effective EOS or a below-floor solve). */
-        const bool all_local = n_all == NumPart;
-        bool cached_act = false;
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-        cached_act = g_cool_subcycle_active && g_cool_subcycle_act_on_dev
-            && g_cool_subcycle_act_n == n_all && g_cool_act_cap >= n_all;
-#endif
-        if((all_local || cached_act || cooling_reserve_device_indices(g_cool_act_dev, g_cool_act_cap, n_all, "cool_act_dev"))
-           && cooling_reserve_device_indices(g_cool_map_buf, g_cool_map_cap, n_all, "cool_map_dev")) {
-            const Kokkos::DefaultExecutionSpace ex_f;
-            try {
-                GIZMO_GPU_ENSURE_ALL_FRESH();
-                if(!all_local && !cached_act) {cooling_upload_indices(ex_f, g_cool_act_dev, ActiveParticleList.data(), n_all);}
-                const int *d_act = all_local ? nullptr : g_cool_act_dev;
-                int *d_map = g_cool_map_buf;
-                struct particle_data *kp_f = P;
-#if defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) || defined(GALSF_EFFECTIVE_EQS)
-                struct gas_cell_data *kc_f = CellP;
-#endif
-                // Preserve source order. The scalar result is ready on return.
-                Kokkos::parallel_scan("cool_filter_active", Kokkos::RangePolicy<>(ex_f, 0, n_all),
-                                      KOKKOS_LAMBDA(int k, int &prefix, bool final_pass) {
-                    const int i = d_act ? d_act[k] : k;
-                    if(kp_f[i].Type != 0 || kp_f[i].Mass <= 0) {return;}
-#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-                    if(eos_branch_of(kc_f[i].CompositionType) != EOS_BRANCH_NONE) {return;}
-#endif
-#ifdef GALSF_EFFECTIVE_EQS
-                    if((kc_f[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (kc_f[i].Density>=All.OverDensThresh))) {return;}
-#endif
-                    if(final_pass) {d_map[prefix] = i;}
-                    ++prefix;
-                }, N_active);
-                cool_map_on_device = 1;
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-                if(g_cool_subcycle_active) {
-                    g_cool_subcycle_act_on_dev = !all_local;
-                    g_cool_subcycle_act_n      = n_all;
-#if !defined(GALSF_EFFECTIVE_EQS)
-                    if(N_active == 0 || cool_gpu_takes((long long) N_active)) {
-                        g_cool_subcycle_map_n     = N_active;
-                        g_cool_subcycle_map_valid = 1;
-                    }
-#endif
-                }
-#endif
-            } catch(const std::exception &) {
-                cooling_drain_index_queue(ex_f);
-                N_active = 0;
-                cool_map_on_device = 0;
-            }
-        }
-    }
-#endif
-    if(!cool_map_on_device) {
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-        cooling_trim_oversized_idx_buffers();
 #endif
 #if defined(_OPENMP) && !defined(GALSF_FB_TURNOFF_COOLING)
     if(n_act_all >= 512) {
@@ -1305,7 +1488,7 @@ void cooling_parent_routine(void)
         }
         std::fill(thr_cnt.begin(), thr_cnt.end(), 0);
         int *ci_ptr = cool_indices.data();
-        const int *act_ptr = ActiveParticleList.data();
+        const int *act_ptr = active_ids;
 #pragma omp parallel for schedule(static, 1) num_threads(nthr)
         for(int t = 0; t < nthr; t++) {
             const size_t b0 = (n_act_all * (size_t) t) / (size_t) nthr;
@@ -1344,8 +1527,9 @@ void cooling_parent_routine(void)
                                           __FILE__, __LINE__, __FUNCTION__);
             return;
         }
-        for (int i : ActiveParticleList)
+        for(size_t k = 0; k < n_act_all; ++k)
         {
+            const int i = active_ids[k];
             if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
             if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
@@ -1364,7 +1548,6 @@ void cooling_parent_routine(void)
         }
     }
     N_active = (int) cool_indices.size();
-    } /* end !cool_map_on_device */
     cool_rank_totals.cool_act_cells_cum += N_active;
     if(N_active == 0) {
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
@@ -1372,30 +1555,9 @@ void cooling_parent_routine(void)
 #endif
         return;
     }
-#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(GALSF_FB_TURNOFF_COOLING)
-    if(cool_map_on_device && !cool_gpu_takes((long long) N_active)) {
-        const Kokkos::DefaultExecutionSpace ex_d;
-        try {
-            cool_indices.resize((size_t)N_active);
-            Kokkos::deep_copy(ex_d,
-                              Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(cool_indices.data(), (size_t)N_active),
-                              Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_cool_map_buf, (size_t)N_active));
-            ex_d.fence("cool_filter_d2h");
-            cool_map_on_device = 0;
-        } catch(const std::exception &) {
-            cooling_drain_index_queue(ex_d);
-            cooling_trim_oversized_idx_buffers();
-            gizmo_request_controlled_stop(7717, "cooling_parent_routine: failed to stage filtered cool_indices",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            return;
-        }
-        cooling_trim_oversized_idx_buffers();
-    }
-#endif
-
     int cool_ran_on_gpu = 0;
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
-  if(cool_gpu_takes((long long) N_active)) {
+  if(!native_cpu && cool_gpu_takes((long long) N_active)) {
     split_timer.advance(CoolingSplitTimer::Gpu);
     cool_ran_on_gpu = 1;
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
@@ -1405,97 +1567,6 @@ void cooling_parent_routine(void)
     int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
-    auto peek_gpu_launch_error = [](const char *tag, char *err_buf, size_t err_cap,
-                                    const char **failed_tag_out) -> int {
-#if defined(__CUDACC__)
-        const cudaError_t err = cudaPeekAtLastError();
-        if(err != cudaSuccess) {
-            if(failed_tag_out) {*failed_tag_out = tag;}
-            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
-                     tag, cudaGetErrorString(err));
-            return 0;
-        }
-#elif defined(__HIPCC__)
-        const hipError_t err = hipPeekAtLastError();
-        if(err != hipSuccess) {
-            if(failed_tag_out) {*failed_tag_out = tag;}
-            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
-                     tag, hipGetErrorString(err));
-            return 0;
-        }
-#else
-        (void)tag; (void)err_buf; (void)err_cap; (void)failed_tag_out;
-#endif
-        return 1;
-    };
-    auto launch_cooling_pair_async = [&peek_gpu_launch_error](const Kokkos::DefaultExecutionSpace &ex, int count,
-                                        struct particle_data *kp, struct gas_cell_data *kc,
-                                        const int *kmap, double *kdt, struct EosTableView eos_tab,
-                                        char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
-        (void) kdt;
-        try {
-            Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
-                if(gizmo_gpu_device_has_error()) { return; }
-                do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
-            });
-        } catch(const std::exception &e) {
-            if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
-            snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch failed: %s", e.what());
-            return 0;
-        }
-        if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
-        /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
-         * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
-        try {
-            Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
-                if(gizmo_gpu_device_has_error()) { return; }
-                const int j = kmap ? kmap[jslot] : jslot;
-#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
-                cr_shock_finish_cooling(j, kp, kc);
-#endif
-                set_eos_pressure_impl(j, kp, kc, &eos_tab);
-                if(gizmo_gpu_device_has_error()) { return; }
-#ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
-                elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
-#endif
-#if defined(GALSF_ISMDUSTCHEM_MODEL)
-                double dtime_cell = 0.0;
-                if(kdt != NULL) {
-                    dtime_cell = kdt[jslot];
-                } else {
-                    dtime_cell = get_particle_timestep_in_physical(j, kp);
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-                    dtime_cell *= All.Transport_Subcycle_dt_fraction;
-#endif
-                }
-                if((dtime_cell > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
-                    update_dust_processes(j, dtime_cell * UNIT_TIME_IN_MYR * 0.001, kp, kc);
-                    if(gizmo_gpu_device_has_error()) { return; }
-#ifdef COOL_MOLECFRAC_NONEQM
-                    update_explicit_molecular_fraction(j, 0.5 * dtime_cell * UNIT_TIME_IN_CGS, kp, kc);
-#endif
-#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-                    if(kc[j].DelayTimeHII > 0) {
-                        kc[j].DelayTimeHII -= dtime_cell;
-                    #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
-                        if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(dtime_cell));}
-                    #endif
-                    }
-                  #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
-                    if(kc[j].DelayTimeHII < 0) {kc[j].DelayTimeHII = 0;}
-                  #endif
-#endif /* GALSF_FB_FIRE_RT_HIIHEATING */
-                }
-#endif /* GALSF_ISMDUSTCHEM_MODEL */
-            });
-        } catch(const std::exception &e) {
-            if(failed_tag_out) {*failed_tag_out = "post_cooling_tail";}
-            snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch failed: %s", e.what());
-            return 0;
-        }
-        if(!peek_gpu_launch_error("post_cooling_tail", err_buf, err_cap, failed_tag_out)) { return 0; }
-        return 1;
-    };
 
 #if COOLING_COMPACT_STAGING_SUPPORTED
     /* Fast path for staged GPU builds (!in_place): compact CoolingCompactIn/Out staging (~7-8x

@@ -12,6 +12,7 @@
 #include <vector>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "force_node_drift_sync.h"
 #include "gpu_gravity_tree.h"        /* SoA mirror: vmax coherence for widen-on-open */
@@ -1587,6 +1588,7 @@ void tree_node_bring_current_locked(int no, integertime time1)
  * changed top-level nodes and the top leaves of members the source-reach map no longer covers. */
 static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out)
 {
+  step_materialize_active();
   DomainList = (int *) mymalloc("DomainList", NTopleaves * sizeof(int));
 
   /* Phase 1: drift all ancestor nodes in parallel using the striped per-node lock
@@ -1810,7 +1812,8 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
 static int force_update_hmax_on_device(void)
 {
   if(!gpu_force_update_hmax_available()) {return 0;}
-  const long long n_act = (long long) ActiveParticleList.size();
+  StepActiveDeviceView active;
+  const long long n_act = step_borrow_active_device(active) ? active.count : (long long) ActiveParticleList.size();
   if(n_act == 0) {return 0;}
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
   /* Avoid preparing the device reach records for a lazy tree the device path cannot raise. */

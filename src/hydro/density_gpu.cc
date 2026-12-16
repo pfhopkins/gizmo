@@ -3943,6 +3943,57 @@ void transport_subcycle_gpu_finish_setup(void)
 }
 #endif
 
+bool transport_subcycle_check_resident_active_subseq(const int *active, int n_active,
+                                                    const int *kept, int n_kept,
+                                                    int &ok, int &pruned)
+{
+    if((n_active && !active) || (n_kept && !kept)) {return false;}
+    if(!n_active && !n_kept) {
+        ok = 1;
+        pruned = 0;
+        return true;
+    }
+    const particle_data *p = P;
+    const int num_part = NumPart;
+    try {
+        Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE> live(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "tsub_live_gas"), n_active);
+        Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE> mismatch("tsub_active_mismatch");
+        int n_live = 0, n_matching = 0;
+        if(n_active) {
+            Kokkos::parallel_scan("tsub_compact_live_gas", n_active,
+                KOKKOS_LAMBDA(int k, int &count, bool final) {
+                    const int i = active[k];
+                    if(p[i].Type == 0 && p[i].Mass > 0) {
+                        if(final) {live(count) = i;}
+                        ++count;
+                    }
+                }, n_live);
+        }
+        if(n_kept) {
+            Kokkos::parallel_scan("tsub_match_kept_gas", n_kept,
+                KOKKOS_LAMBDA(int k, int &count, bool final) {
+                    const int i = kept[k];
+                    const bool gas = i >= 0 && i < num_part && p[i].Type == 0;
+                    if(gas && p[i].Mass <= 0) {return;}
+                    if(final && (!gas || count >= n_live || live(count) != i)) {
+                        Kokkos::atomic_or(mismatch.data(), 1);
+                    }
+                    ++count;
+                }, n_matching);
+        }
+        int different = 0;
+        Kokkos::deep_copy(different, mismatch);
+        if(gizmo_gpu_check_last_error("tsub_match_kept_gas", n_kept)) {return false;}
+        ok = !different && n_matching == n_live;
+        pruned = ok && n_matching != n_kept;
+        return true;
+    } catch(const std::exception &e) {
+        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+        return false;
+    }
+}
+
 extern "C" int transport_subcycle_check_active_subseq_gpu(const int *act_data, int n_act_list,
                                                           const int *sym_act, int n_sym,
                                                           int *ok_out, int *pruned_out)
