@@ -109,7 +109,7 @@ def run():
         except subprocess.TimeoutExpired:
             p.terminate(); p.wait(); rc = -1
     text = open(join(RUN, "run.log")).read()
-    assert rc == 0 and "Simulation ends." in text[-20000:], "run failed: " + text[-1500:]
+    assert rc == 0 and "Simulation ends." in text, "run failed: " + text[-1500:]  # the other rank's receiver lines may follow the end line
 
     snaps = []
     for fn in sorted(f for f in os.listdir(join(RUN, "output")) if f.startswith("snapshot_")):
