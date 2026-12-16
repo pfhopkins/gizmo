@@ -3365,6 +3365,11 @@ void nlr_mode_a_hbm_mirror_release(void)
     (void) nlr_mode_a_hbm_mirror_trim_if_idle();
 }
 
+#if defined(KOKKOS_ENABLE_HIP)
+static void  *g_nlr_edge_partials     = nullptr;
+static size_t g_nlr_edge_partials_cap = 0;
+#endif
+
 void nlr_mode_a_staging_release(void)
 {
     if(g_nlr_modea_accum_host) {
@@ -3381,6 +3386,14 @@ void nlr_mode_a_staging_release(void)
         g_nlr_modea_radii_bytes  = 0;
         g_nlr_modea_radii_in_use = false;
     }
+#if defined(KOKKOS_ENABLE_HIP)
+    if(g_nlr_edge_partials) {
+        Kokkos::fence("nlr_edge_partials_release");
+        gizmo_gpu_free_device_unfenced(g_nlr_edge_partials);
+        g_nlr_edge_partials     = nullptr;
+        g_nlr_edge_partials_cap = 0;
+    }
+#endif
 }
 
 /* ============================================================================
@@ -3774,9 +3787,22 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
        edges > (int64_t)(nlr_edge_partial_cap / sizeof(AccumData)) * nlr_edge_wave) {return false;}
     if(Kokkos::HIP::hip_device_prop().warpSize != nlr_edge_wave) {return false;}
     const int waves = (int)((edges + nlr_edge_wave - 1) / nlr_edge_wave);
-    auto *partials = static_cast<AccumData *>(gizmo_gpu_alloc_device(
-        (size_t)waves * sizeof(AccumData), "nlr_edge_partials"));
-    if(!partials) {return false;}
+    const size_t need_bytes = (size_t)waves * sizeof(AccumData);
+    if(need_bytes > g_nlr_edge_partials_cap) {
+        size_t alloc_bytes = need_bytes + (need_bytes >> 2);
+        if(alloc_bytes > nlr_edge_partial_cap) {alloc_bytes = nlr_edge_partial_cap;}
+        if(alloc_bytes < need_bytes) {return false;}
+        if(g_nlr_edge_partials) {
+            Kokkos::fence("nlr_edge_partials_grow");
+            gizmo_gpu_free_device_unfenced(g_nlr_edge_partials);
+            g_nlr_edge_partials = nullptr;
+            g_nlr_edge_partials_cap = 0;
+        }
+        g_nlr_edge_partials = gizmo_gpu_alloc_device(alloc_bytes, "nlr_edge_partials");
+        if(!g_nlr_edge_partials) {return false;}
+        g_nlr_edge_partials_cap = alloc_bytes;
+    }
+    auto *partials = static_cast<AccumData *>(g_nlr_edge_partials);
     try {
         const auto policy = NlrModeAEdgePolicy<AccumData>(waves, nlr_edge_wave, 1);
         Kokkos::parallel_for("nlr_edge_pair", policy, NlrModeAEdgePackedPairKernel<Spec, DeviceCtx>{
@@ -3803,10 +3829,8 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
         }
     } catch(...) {
         Kokkos::fence("nlr_edge_pack recovery");
-        gizmo_gpu_free_device_unfenced(partials);
         throw;
     }
-    gizmo_gpu_free_device_unfenced(partials);
     return true;
 }
 #endif
