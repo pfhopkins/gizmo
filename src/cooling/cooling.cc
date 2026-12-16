@@ -310,7 +310,7 @@ struct CoolingReentry {
 #endif
     int i;
 };
-/* A device solve that has spent more than eval_budget abundance solves stops before it commits anything and queues its
+/* A device solve that has spent more than eval_budget temperature and abundance iterations stops before it commits anything and queues its
    record here, to be finished on the host (cooling_resume_abandoned). A solve that finds the queue full finishes where it is. */
 struct CoolingAbandonQueue {
     struct CoolingReentry *records = nullptr;
@@ -1219,10 +1219,10 @@ static int cool_native_pending = 0;
 static bool cool_native_events_ready = false;
 static bool cool_native_end_recorded = false;
 static bool cool_native_solve = false;
-/* Device solves that run past this many abundance solves are queued and finished on the host (cooling_resume_abandoned):
+/* Device solves that run past this many temperature and abundance iterations are queued and finished on the host (cooling_resume_abandoned):
    a stiff cell holds its GPU lane, and with it the whole call, for far longer than the same solve takes on a CPU core.
-   Set above the cost of all but ~1e-4 of the cells of large CAAR calls. */
-static constexpr int COOLING_DEVICE_EVAL_BUDGET = 180;
+   Leave headroom above the typical 50–150 iterations before routing stiff solves to Pass 2. */
+static constexpr int COOLING_DEVICE_EVAL_BUDGET = 350;
 static constexpr int COOLING_ABANDON_CAPACITY = 65536;
 static CoolingReentry *cool_abandon_records = nullptr;
 static int *cool_abandon_count = nullptr;
@@ -2727,7 +2727,8 @@ static KOKKOS_FUNCTION double GetCoolingRateWSpeciesCell(double nHcgs, double lo
 #endif
 struct CoolingCRHeatCache {
     int valid;
-    int evals; /* abundance solves spent so far by this DoCooling solve: what its budget counts */
+    int evals; /* temperature and abundance iterations charged to this solve */
+    int eval_budget;
     double had_sum;
     double coul_sum;
     /* T-independent cell invariants hoisted once per DoCooling solve (bitwise identical to per-eval computation). */
@@ -2751,7 +2752,7 @@ struct CoolingCRHeatCache {
     double rt_ion_n_gamma[N_RT_FREQ_BINS];
 #endif
 };
-static KOKKOS_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+static KOKKOS_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache);
 static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache);
 #endif
 
@@ -2892,6 +2893,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
     CoolingCRHeatCache cr_heat_cache = {};
+    cr_heat_cache.eval_budget = eval_budget;
     if(target >= 0) {
         cr_heat_cache.cell_valid = 1;
         cr_heat_cache.T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell);
@@ -2922,16 +2924,58 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         cr_heat_cache.valid = 1;
     }
 #endif
-    /* A solve that has spent its budget stops before committing anything, so that the same call made again repeats this
-       solve exactly. The cell fields its trials write are their outputs, which the next trial rewrites before reading them
-       (the explicit molecular fraction is rewritten with its own clamped value, unchanged), except the dust temperature: each
-       trial starts that from its value on entry, so it is put back. */
+    /* Preserve trial outputs across a queued solve or an in-place retry on queue overflow. */
+    const bool budgeted = eval_budget < INT_MAX;
+    const double ne_eval_entry = budgeted ? *ne_eval : 0.;
+#ifdef RT_INFRARED
+    const MyFloat entry_trad_weighted = budgeted ? cell[target].Radiation_Temperature_CoolingWeighted : 0;
+    const MyFloat entry_lambda_ir = budgeted ? cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] : 0;
+#endif
+#ifdef RT_NUV
+    const MyFloat entry_lambda_nuv = budgeted ? cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_NUV] : 0;
+#endif
+#ifdef OUTPUT_MOLECULAR_FRACTION
+    const MyFloat entry_fmol = budgeted ? cell[target].MolecularMassFraction : 0;
+#endif
+#ifdef OUTPUT_COOLRATE_DETAIL
+    const MyFloat entry_cooling_rate = budgeted ? cell[target].CoolingRate : 0;
+    const MyFloat entry_heating_rate = budgeted ? cell[target].HeatingRate : 0;
+    const MyFloat entry_metal_cooling_rate = budgeted ? cell[target].MetalCoolingRate : 0;
+#if defined(GALSF_ISMDUSTCHEM_MODEL) && defined(GALSF_ISMDUSTCHEM_HIGHTEMPDUSTCOOLING)
+    const MyFloat entry_dust_cooling_rate = budgeted ? cell[target].DustCoolingRate : 0;
+#endif
+    const MyFloat entry_pe_heating_rate = budgeted ? cell[target].PElecHeatingRate : 0;
+    const MyFloat entry_net_heating_rate = budgeted ? cell[target].NetHeatingRateQ : 0;
+    const MyFloat entry_hydro_heating_rate = budgeted ? cell[target].HydroHeatingRate : 0;
+#endif
     auto over_budget = [&]() { return cr_heat_cache.evals > eval_budget; };
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     const CoolingShockDebit entry_shock_debit = shock_debit;
     const double entry_dtu = cell[target].DtInternalEnergy;
 #endif
     auto abandon_solve = [&]() {
+        *ne_eval = ne_eval_entry;
+#ifdef RT_INFRARED
+        cell[target].Radiation_Temperature_CoolingWeighted = entry_trad_weighted;
+        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] = entry_lambda_ir;
+#endif
+#ifdef RT_NUV
+        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_NUV] = entry_lambda_nuv;
+#endif
+#ifdef OUTPUT_MOLECULAR_FRACTION
+        cell[target].MolecularMassFraction = entry_fmol;
+#endif
+#ifdef OUTPUT_COOLRATE_DETAIL
+        cell[target].CoolingRate = entry_cooling_rate;
+        cell[target].HeatingRate = entry_heating_rate;
+        cell[target].MetalCoolingRate = entry_metal_cooling_rate;
+#if defined(GALSF_ISMDUSTCHEM_MODEL) && defined(GALSF_ISMDUSTCHEM_HIGHTEMPDUSTCOOLING)
+        cell[target].DustCoolingRate = entry_dust_cooling_rate;
+#endif
+        cell[target].PElecHeatingRate = entry_pe_heating_rate;
+        cell[target].NetHeatingRateQ = entry_net_heating_rate;
+        cell[target].HydroHeatingRate = entry_hydro_heating_rate;
+#endif
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
 #endif
@@ -3006,6 +3050,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #endif
     };
     double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
+    if(over_budget()) {return abandon_solve();}
 
     /* Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x) explicitly
        (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x)
@@ -3052,6 +3097,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
                 at_floor = (x_lower <= x_min);
                 u_lower = u_from_x(x_lower);
                 du_net_lower = x_residual(x_lower);
+                if(over_budget()) {return abandon_solve();}
                 if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
                     x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
                     break;
@@ -3075,6 +3121,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             x_upper = u_upper - u_old;
             u_upper = u_from_x(x_upper);
             du_net_upper = x_residual(x_upper);
+            if(over_budget()) {return abandon_solve();}
             if(du_net * du_net_upper <= 0 || !isfinite(du_net_upper)) {
                 x_lower = x_prev; u_lower = u_prev; du_net_lower = f_prev;
                 break;
@@ -3094,6 +3141,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
                 x_lower = u_lower - u_old;
                 u_lower = u_from_x(x_lower);
                 du_net_lower = x_residual(x_lower);
+                if(over_budget()) {return abandon_solve();}
                 if(du_net * du_net_lower <= 0 || !isfinite(du_net_lower)) {
                     x_upper = x_prev; u_upper = u_prev; du_net_upper = f_prev;
                     break;
@@ -3162,6 +3210,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         const double ne_eval_saved = *ne_eval;
         cooling_residual_u_du(u, u - u_old);
         *ne_eval = ne_eval_saved;
+        if(over_budget()) {return abandon_solve();}
     }
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
@@ -3186,7 +3235,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             nullptr;
 #endif
         const double lgm_fin = (cr_heat_cache.cell_valid && target >= 0) ? cr_heat_cache.local_gammamultiplier : -1.0;
-        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin);
+        double temp_final = convert_u_to_temp_impl(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell, &tables_view_fin, rt_sums_fin, lgm_fin, -1.,
+                                                   eval_budget < INT_MAX ? &cr_heat_cache.evals : nullptr, eval_budget);
+        if(over_budget()) {return abandon_solve();}
         *ne_eval = ne_final; /* what the caller saves, and what seeds the next step */
         cell[target].Ne = ne_final; cell[target].HI = nHI;
         cell[target].MeanMolecularWeight = mu_final; /* the composition half of the cache: it stays valid as the energy moves */
@@ -3355,6 +3406,9 @@ __attribute__((noinline))
 static KOKKOS_FUNCTION
 double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache)
 {
+    const int eval_budget = cr_cache ? cr_cache->eval_budget : INT_MAX;
+    int *evals = eval_budget < INT_MAX ? &cr_cache->evals : nullptr;
+    if(evals && *evals > eval_budget) {return 0.;}
     double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
     struct PhysicsTablesView tables_view_u = cooling_owner_tables_view();
     const int have_cell_cache = (cr_cache && cr_cache->cell_valid && target >= 0) ? 1 : 0;
@@ -3365,7 +3419,8 @@ double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne
         nullptr;
 #endif
     const double lgm_u = have_cell_cache ? cr_cache->local_gammamultiplier : -1.0;
-    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, -1.0, cr_cache ? &cr_cache->evals : nullptr);
+    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, -1.0, evals, eval_budget);
+    if(evals && *evals > eval_budget) {return 0.;}
     double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
     return Lambda;
 }
@@ -3396,9 +3451,11 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 }
 
 static KOKKOS_FUNCTION
-double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
+double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache)
 {
-    (void)cr_cache;
+    const int eval_budget = cr_cache ? cr_cache->eval_budget : INT_MAX;
+    int *evals = eval_budget < INT_MAX ? &cr_cache->evals : nullptr;
+    if(evals && *evals > eval_budget) {return 0.;}
     double photoelec_cached = 0.0;
     int photoelec_cached_valid = 0;
     double f_molec_raw = 0.0;
@@ -3456,7 +3513,8 @@ double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double 
 #else
                 nullptr;
 #endif
-            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier);
+            Lambda += find_abundances_and_rates_impl(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell, &tables_view_ab, rt_sums_opt, local_gammamultiplier, nullptr, evals, eval_budget);
+            if(evals && *evals > eval_budget) {return 0.;}
         }
         *n_elec_eval = n_elec; /* save this value for the output cycle */
         LambdaCompton = evaluate_Compton_heating_cooling_rate(target,T,nHcgs,n_elec,shieldfac, cell); /* note this can have either sign: heating or cooling */

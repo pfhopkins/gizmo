@@ -142,7 +142,7 @@ struct GxCorridorScratch {
     };
     EnvelopeBuffer sendbuf, recvbuf;
     std::vector<int> rd_sc, rd_rc, rd_sd, rd_rd;
-    std::vector<int> env_hdr_s, env_hdr_r;   /* {count, admission} per peer for the fused count Alltoall */
+    std::vector<int> env_hdr_s, env_hdr_r;   /* {count, admission/window bound} per peer */
     size_t bytes() const {
         size_t n = (sc.capacity()+sd.capacity()+rc.capacity()+rd.capacity()+envelope_peer.capacity()
                     +rd_sc.capacity()+rd_rc.capacity()+rd_sd.capacity()+rd_rd.capacity()) * sizeof(int);
@@ -2876,9 +2876,9 @@ static void gx_walk_export_discover(
     }
     const double env_prep_t0 = MPI_Wtime();
     const bool direct_device_send = device_sender_done && device_sender_result.fallback_pin == nullptr;
-    /* OTH-06 D3: the sender-scratch admission vote rides in the count Alltoall ({count, ok} per peer;
-     * every rank receives every rank's flag, so the AND below is identical everywhere), and the
-     * range / cold-probe / buffer votes share one Allreduce.  Four blocking collectives become two. */
+    /* Keep two int words per peer. The second word is zero on scratch failure,
+     * negative for the ordinary agreement, and max_peer_send + 1 when the
+     * sender and receive capacity have both been secured. */
     const int a_ok_local = (walk_alloc_ok && sc && sd && rc && rd) ? 1 : 0;
     /* Per-peer counts are bounded by this rank's query set, but the prefix sums and
      * totals are not: the typed Alltoallv below consumes int displacements, so a value
@@ -2904,13 +2904,47 @@ static void gx_walk_export_discover(
             sc[t] = (int)n;
         }
     }
+    int env_admission = a_ok_local ? -1 : 0;
+    if(a_ok_local && envelope_direct && env_range_ok && !probe_stopped
+       && probe_budget <= 0.0 && !vol_probe_armed && sc[ThisTask] == 0) {
+        const int max_peer_send = *std::max_element(sc, sc + NTask);
+        const bool send_ready = direct_device_send
+            ? (tot_s == 0 || (device_sender_result.envelopes_device
+                            && (uint64_t)tot_s <= window_envelopes))
+            : max_peer_send == 0;
+        if(send_ready && sender_window && (size_t)max_peer_send <= window_envelopes) {
+            try {
+                /* Keep the host receive route below the device threshold, using
+                 * the pageable scratch and a window already taken for sender work. */
+                scratch.recvbuf.reserve(GX_RECV_HBM_SOA_MIN_ENVELOPES);
+                if(!direct_device_send) {scratch.sendbuf.reserve(1);}
+                env_admission = max_peer_send + 1;
+            } catch(const std::bad_alloc &) {
+                /* The normal agreement can still admit the exact local sizes. */
+            }
+        }
+    }
+    bool agreed_envelope_window = true;
     {
         std::vector<int> &hs = scratch.env_hdr_s, &hr = scratch.env_hdr_r;   /* sized at admission (a) */
-        for(int t = 0; t < NTask; t++) {hs[2 * (size_t)t] = a_ok_local ? sc[t] : 0; hs[2 * (size_t)t + 1] = a_ok_local;}
+        for(int t = 0; t < NTask; t++) {
+            hs[2 * (size_t)t] = a_ok_local ? sc[t] : 0;
+            hs[2 * (size_t)t + 1] = env_admission;
+        }
         OTH_SPLIT_START();   /* the sender walk and send buffers are ready */
         MPI_Alltoall(hs.data(), 2, MPI_INT, hr.data(), 2, MPI_INT, MPI_COMM_WORLD);
         int a_ok_all = 1;
-        for(int t = 0; t < NTask; t++) {a_ok_all &= (hr[2 * (size_t)t + 1] != 0) ? 1 : 0;}
+        long long recv_bound = 0;
+        for(int t = 0; t < NTask; t++) {
+            const int admission = hr[2 * (size_t)t + 1];
+            a_ok_all &= admission != 0;
+            agreed_envelope_window &= admission > 0;
+            if(admission > 0) {recv_bound += admission - 1;}
+        }
+        /* The sum of sender maxima bounds every incoming column, and each
+         * rank receives the same maxima. An inconclusive bound uses the exact
+         * rank-local range/probe/allocation vote below. */
+        agreed_envelope_window &= recv_bound <= (long long)window_envelopes;
         if(!a_ok_all) {
             gx_clear_and_trim_sender_scratch();
             gx_device_sender_result_release(&device_sender_result);
@@ -2974,7 +3008,9 @@ static void gx_walk_export_discover(
         }
         buf_ok_local = ((sendbuf || tot_s == 0) && recv) ? 1 : 0;
     }
-    {
+    if(agreed_envelope_window) {
+        g_gx_corridor_diag.env_prep += MPI_Wtime() - env_prep_t0;
+    } else {
         int range_probe_loc[3] = {env_range_ok, probe_stopped ? 0 : 1, buf_ok_local};
         int range_probe_all[3] = {0, 0, 0};
         MPI_Allreduce(range_probe_loc, range_probe_all, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);

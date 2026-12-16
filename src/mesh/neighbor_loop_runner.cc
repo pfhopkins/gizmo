@@ -5303,6 +5303,12 @@ static int mode_d_query_event(const GizmoGpuEvent &event)
     return status;
 }
 
+static void mode_d_wait_for_copy(const GizmoGpuEvent &event)
+{
+    while(mode_d_query_event(event) != GIZMO_GPU_EVENT_COMPLETE) {}
+    OTH_GPU_DEP();
+}
+
 /* A metadata producer normally runs on Kokkos's default instance while the
  * DMA runs on the dedicated copy instance.  On device backends, order those
  * streams with the same runtime event used by the Mode-D copy ring.  Host
@@ -5826,6 +5832,7 @@ struct ModeDCallLease {
     int window_records = 0;
     bool window_declined = false;
     int exchange_stop_code = 0;   /* single-subgroup device density hands this to its iteration vote */
+    bool iter_merge_pending = false;   /* terminal merge status is consumed by the continuation token */
     bool iteration_only = false;
     bool local_device_walk = false;
 
@@ -9044,6 +9051,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         defer_stop_vote = device_queries && device_queries->single_subgroup;
     }
 #endif
+    L.iter_merge_pending = false;
     /* Reuse the first batch-fill event for the serialized metadata copies.  It is
      * idle before a round starts and is complete again before the next round's
      * metadata is packed; no extra global event or Cray IPC path is introduced. */
@@ -9059,8 +9067,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         }
         mode_d_copy_async_to_host(copy_space, host_dst, device_src, bytes);
         mode_d_record_copy(metadata_event, copy_space);
-        while(mode_d_query_event(metadata_event) != GIZMO_GPU_EVENT_COMPLETE) {}
-        OTH_GPU_DEP();   /* a blocking wait implemented by polling */
+        mode_d_wait_for_copy(metadata_event);
         if(measure_split) {metadata_d2h_sync_s += MPI_Wtime() - t0;}
     };
     Kokkos::parallel_for("mode_d_flags_clear", Kokkos::RangePolicy<>(0, MODE_D_FLAGS), KOKKOS_LAMBDA(int k) {flags[k] = 0;});
@@ -9319,9 +9326,13 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                                            parked ? (const Reply *) A.replies : reply_recv, me, accums,
                                            flags + MODE_D_FLAG_MERGE);
                 if(measure_split) {reply_merge_s += MPI_Wtime() - merge_t0;}
-                mode_d_copy_async_to_host(exec, host_flags + MODE_D_FLAG_MERGE, flags + MODE_D_FLAG_MERGE, sizeof(int));
-                exchange_fence(exec, "mode_d_window_merge_done");
-                if(host_flags[MODE_D_FLAG_MERGE]) {stop_code = 90001043;}
+                if(defer_stop_vote && !(all_round_flags & MODE_D_MORE_ACTIVES)) {
+                    L.iter_merge_pending = true;
+                } else {
+                    mode_d_copy_async_to_host(exec, host_flags + MODE_D_FLAG_MERGE, flags + MODE_D_FLAG_MERGE, sizeof(int));
+                    exchange_fence(exec, "mode_d_window_merge_done");
+                    if(host_flags[MODE_D_FLAG_MERGE]) {stop_code = 90001043;}
+                }
             }
         }
         Stream &X = L.stream;
@@ -9672,26 +9683,23 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                    !batch_fill_pending[0] && !batch_fill_pending[1] &&
                    (filling < 0 || L.batch_segments[filling].empty()) && X.round_complete()) {break;}
             }
-            /* Per-slot completion events have drained every copy before the loop
-             * exits; a round-wide copy-space fence would only repeat that wait. */
-            /* every evaluation has completed (each was seen to); the device-side endrun record, if any, is read here */
-            if(overlap) {
-                exchange_fence(*eval_queue, "mode_d_round_evaluations");
-                gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);
-            }
+            /* Progress observed every copy and evaluation event before exiting. */
+            if(overlap) {gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);}
             if(X.errors_seen() && !stop_code) {stop_code = 90001043;}
             if(!X.errors_seen() && n_rec > 0) {
                 const double merge_t0 = measure_split ? MPI_Wtime() : 0.0;
                 mode_d_merge_replies<Spec>(query_runs, L.run_offsets, a_begin, n_round, (const Reply *) A.replies, me, accums,
                                            flags + MODE_D_FLAG_MERGE);
                 if(measure_split) {reply_merge_s += MPI_Wtime() - merge_t0;}
-                /* Evaluation checks the walk flag on each completion. Only
-                 * a launched merge needs another synchronous flag read. */
-                const double flags_t0 = measure_split ? MPI_Wtime() : 0.0;
-                mode_d_copy_to_host(host_flags, flags, MODE_D_FLAGS * sizeof(int));
-                if(measure_split) {metadata_d2h_sync_s += MPI_Wtime() - flags_t0;}
-                if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
-                if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
+                if(defer_stop_vote && !stop_code && !(all_round_flags & (MODE_D_MORE_ACTIVES | MODE_D_STOP))) {
+                    L.iter_merge_pending = true;
+                } else {
+                    const double flags_t0 = measure_split ? MPI_Wtime() : 0.0;
+                    mode_d_copy_to_host(host_flags, flags, MODE_D_FLAGS * sizeof(int));
+                    if(measure_split) {metadata_d2h_sync_s += MPI_Wtime() - flags_t0;}
+                    if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
+                    if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
+                }
             }
         }
         a_begin = a_end;
@@ -11154,6 +11162,7 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
         int *next_all = L.iter_live[1 - L.iter_which];
         auto *status_all = reinterpret_cast<unsigned int *>(L.iter_keep);
         int *count = L.iter_count;
+        const int *merge_flags = L.iter_merge_pending ? L.flags : nullptr;
         const int *index = L.iter_slot_index;
         double *radius = L.iter_slot_radius;
         IterScratch *scratch = (IterScratch *) L.iter_slot_scratch;
@@ -11172,6 +11181,13 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
             unsigned int *status = status_all + base;
             const AccumData *accums = results_by_slot ? nullptr : accums_all + base;
             gizmo_gpu_kernel_launch_async(exec, "nlr_mode_d_after_iter", n, KOKKOS_LAMBDA(int k) {
+                /* The terminal merge and this guard run on the same queue.
+                 * Preserve the live slots and skip the hook if the exchange failed. */
+                if(merge_flags) {
+                    const unsigned int code = merge_flags[MODE_D_FLAG_MERGE] ? 90001043u
+                        : (merge_flags[MODE_D_FLAG_WALK] ? 90001044u : 0u);
+                    if(code) {status[k] = (code << 1) | 1u; return;}
+                }
                 const int slot = cur[k];
                 const AccumData acc = results_by_slot ? slot_accum[slot] : accums[k];
                 if(!results_by_slot) {slot_accum[slot] = acc;}
@@ -11188,7 +11204,27 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
         }
         int *counts_host = L.host_round_metadata ? L.peer_counts : L.iter_counts_host.data();
         mode_d_copy_async_to_host(exec, counts_host, count, (size_t) n_counts * sizeof(int));
-        exec.fence("nlr_mode_d_after_iter_counts");
+        bool waited = false;
+        if(L.host_round_metadata) {
+            /* Exchange progress has drained this event. Reuse it for the sole
+             * continuation readback before the driver posts its count/stop vote;
+             * fall back to a stream fence on event failure so every rank still reaches the vote. */
+            GizmoGpuEvent &ready = gx_mode_d_batch_fill_event(0);
+            if(ready.record(exec) == 0) {
+                int st = GIZMO_GPU_EVENT_NOT_READY;
+                while((st = ready.query()) == GIZMO_GPU_EVENT_NOT_READY) {}
+                if(st == GIZMO_GPU_EVENT_COMPLETE) {
+                    OTH_GPU_DEP();
+                    waited = true;
+                } else if(!stop_code) {
+                    stop_code = 90009001;
+                }
+            }
+        }
+        if(!waited) {
+            exec.fence("nlr_mode_d_after_iter_counts");
+        }
+        L.iter_merge_pending = false;
         for(int sg = 0; sg < n_sg; ++sg) {
             if(drv.active_set_size[sg] > 0) {
                 stop_code = std::max(stop_code, counts_host[2 * sg]);

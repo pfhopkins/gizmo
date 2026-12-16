@@ -22,7 +22,7 @@
  * ROOTFIND_FUNCTION_INNER kludge needed.
  *
  * An optional last argument `abort` (a callable returning bool) is tested before
- * each iteration of the bracketed search; when it returns true the search stops
+ * each bracketed iteration and after evaluating a trial; when it returns true the search stops
  * and returns the best endpoint so far with iter <= max_iter, so the caller must
  * test its own abort condition rather than the result. The default never aborts.
  *
@@ -139,6 +139,10 @@ BrentRootfindResult brent_rootfind(F&& func,
                     }
                     const double cand = do_lo ? cand_lo : cand_hi;
                     const double f_new = func(cand);
+                    if(abort()) {
+                        const double best = fabs(f_lo) < fabs(f_hi) ? x_lo : x_hi;
+                        return {best, fabs(x_hi - x_lo), bracket_iter, 0};
+                    }
                     if(do_lo) {
                         if(detail::rootfind_brackets(f_new, f_lo)) {
                             x_hi = x_lo; f_hi = f_lo;
@@ -259,6 +263,7 @@ BrentRootfindResult brent_rootfind(F&& func,
             BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
             return r_fail;
         }
+        if(abort()) {return {x_b, fabs(x_b - x_a), iter, 0};}
         if(f_new == 0) { break; }
 
         x_c_old = x_c;
