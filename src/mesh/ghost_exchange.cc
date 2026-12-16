@@ -1285,17 +1285,67 @@ int gx_full_pack_device(const int *slots, char *buf, int n, size_t stride)
 {
     if(n == 0) {return stride == gx_home_wire_bytes(gx_full_home_off);}
     using namespace particle_arena;
+    using Exec = Kokkos::DefaultExecutionSpace;
     auto phase = device_begin(fields(FG_COLD_ALL), 0, "gx_full_pack");
     const auto *p = phase.p;
     const auto *cell = phase.cell;
     const int ngas = N_gas, nlocal = NumPart;
+    constexpr size_t p_bytes = sizeof(particle_data);
+    constexpr size_t c_bytes = sizeof(gas_cell_data);
+    constexpr size_t p_words = p_bytes / sizeof(uint32_t);
+    constexpr size_t c_words = c_bytes / sizeof(uint32_t);
+    constexpr size_t tot_words = gx_full_home_off / sizeof(uint32_t);
     try {
-        Kokkos::parallel_for("gx_full_pack", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
-            const int j = slots[k];
-            char *dst = buf + (size_t)k * stride;
-            if(j >= 0 && j < nlocal) {gx_full_pack(p, cell, ngas, j, dst);}
-            else {memset(dst, 0, gx_full_home_off);}
-        });
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("gx_full_pack", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
+                const int j = slots[k];
+                unsigned char *dst = reinterpret_cast<unsigned char *>(buf) + (size_t)k * stride;
+                if(j >= 0 && j < nlocal) {
+                    const unsigned char *psrc = reinterpret_cast<const unsigned char *>(p + j);
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, p_words), [&](size_t w) {
+                        uint32_t val;
+                        memcpy(&val, psrc + w * sizeof(uint32_t), sizeof(uint32_t));
+                        memcpy(dst + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+                    });
+                    const bool has_gas = gx_send_slot_has_gas(p, j, ngas);
+                    const unsigned char *csrc = has_gas ? reinterpret_cast<const unsigned char *>(cell + j) : nullptr;
+                    unsigned char *cdst = dst + gx_full_cell_off;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, c_words), [&](size_t w) {
+                        uint32_t val = 0;
+                        if(csrc) {memcpy(&val, csrc + w * sizeof(uint32_t), sizeof(uint32_t));}
+                        memcpy(cdst + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+                    });
+                    if(p_bytes % sizeof(uint32_t) != 0 || c_bytes % sizeof(uint32_t) != 0) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            if(p_bytes % sizeof(uint32_t) != 0) {
+                                memcpy(dst + p_words * sizeof(uint32_t), psrc + p_words * sizeof(uint32_t), p_bytes % sizeof(uint32_t));
+                            }
+                            if(c_bytes % sizeof(uint32_t) != 0) {
+                                if(csrc) {memcpy(cdst + c_words * sizeof(uint32_t), csrc + c_words * sizeof(uint32_t), c_bytes % sizeof(uint32_t));}
+                                else {memset(cdst + c_words * sizeof(uint32_t), 0, c_bytes % sizeof(uint32_t));}
+                            }
+                        });
+                    }
+                } else {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, tot_words), [&](size_t w) {
+                        const uint32_t z = 0;
+                        memcpy(dst + w * sizeof(uint32_t), &z, sizeof(uint32_t));
+                    });
+                    if(gx_full_home_off % sizeof(uint32_t) != 0) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            memset(dst + tot_words * sizeof(uint32_t), 0, gx_full_home_off % sizeof(uint32_t));
+                        });
+                    }
+                }
+            });
         device_end(phase);
         Kokkos::DefaultExecutionSpace().fence("gx_full_pack_ready");
     } catch(...) {
@@ -1314,13 +1364,51 @@ int gx_full_unpack_device(const int *slots, const char *buf, int n, size_t strid
 {
     if(n <= 0) {return stride == gx_home_wire_bytes(gx_full_home_off);}
     using namespace particle_arena;
+    using Exec = Kokkos::DefaultExecutionSpace;
     auto phase = device_begin(0, fields(FG_COLD_ALL), "gx_full_unpack");
     auto *p = phase.p;
     auto *cell = phase.cell;
+    constexpr size_t p_bytes = sizeof(particle_data);
+    constexpr size_t c_bytes = sizeof(gas_cell_data);
+    constexpr size_t p_words = p_bytes / sizeof(uint32_t);
+    constexpr size_t c_words = c_bytes / sizeof(uint32_t);
     try {
-        Kokkos::parallel_for("gx_full_unpack", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
-            gx_full_unpack(p, cell, slots[k], buf + (size_t)k * stride);
-        });
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("gx_full_unpack", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
+                const int j = slots[k];
+                const unsigned char *src = reinterpret_cast<const unsigned char *>(buf) + (size_t)k * stride;
+                unsigned char *pdst = reinterpret_cast<unsigned char *>(p + j);
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, p_words), [&](size_t w) {
+                    uint32_t val;
+                    memcpy(&val, src + w * sizeof(uint32_t), sizeof(uint32_t));
+                    memcpy(pdst + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+                });
+                const unsigned char *csrc = src + gx_full_cell_off;
+                unsigned char *cdst = reinterpret_cast<unsigned char *>(cell + j);
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, c_words), [&](size_t w) {
+                    uint32_t val;
+                    memcpy(&val, csrc + w * sizeof(uint32_t), sizeof(uint32_t));
+                    memcpy(cdst + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+                });
+                if(p_bytes % sizeof(uint32_t) != 0 || c_bytes % sizeof(uint32_t) != 0) {
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        if(p_bytes % sizeof(uint32_t) != 0) {
+                            memcpy(pdst + p_words * sizeof(uint32_t), src + p_words * sizeof(uint32_t), p_bytes % sizeof(uint32_t));
+                        }
+                        if(c_bytes % sizeof(uint32_t) != 0) {
+                            memcpy(cdst + c_words * sizeof(uint32_t), csrc + c_words * sizeof(uint32_t), c_bytes % sizeof(uint32_t));
+                        }
+                    });
+                }
+            });
         device_end(phase);
     } catch(...) {
         if(phase.p) {device_end(phase);}
