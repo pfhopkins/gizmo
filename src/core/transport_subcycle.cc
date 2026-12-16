@@ -181,6 +181,20 @@ static struct {
     integertime time;
 } g_kept_topology = {};
 
+/* The host CSR builder selects live gas in ActiveParticleList order. Capture
+ * its source before the selection so restore can reuse that proof when the
+ * host publication and gas eligibility survive the corridor and park window. */
+static struct {
+    const int *ids = nullptr;
+    size_t count = 0;
+    uint64_t layout_generation = 0;
+    integertime time = -1;
+    long long step = -1;
+    long long identity_epoch = 0, eligibility_epoch = 0;
+    const int *kept_rows = nullptr;
+    int kept_count = 0;
+} g_kept_host_active;
+
 /* Logical CSR offsets index pair caches. The optional row starts index the
  * unchanged canonical neighbor array. */
 static std::vector<int64_t> g_transport_pair_starts;
@@ -244,7 +258,7 @@ static int transport_restore_inactive_filter(int slot, const void *vctx)
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 
-int transport_subcycle_keep_wanted(void)
+static int transport_subcycle_keep_allowed(void)
 {
 #if defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || (defined(PARTICLE_EXCISION) && defined(GENERAL_RELATIVITY))
     return 0;
@@ -253,6 +267,21 @@ int transport_subcycle_keep_wanted(void)
     if(All.Time >= All.TimeNextOnTheFlyFoF) {return 0;}
 #endif
     return 1;
+}
+
+int transport_subcycle_keep_wanted(void)
+{
+    g_kept_host_active = {};
+    const int wanted = transport_subcycle_keep_allowed();
+    if(wanted && gizmo_gpu_is_host_backend() && !ActiveParticleList.empty()) {
+        g_kept_host_active.ids = ActiveParticleList.data();
+        g_kept_host_active.count = ActiveParticleList.size();
+        g_kept_host_active.layout_generation = particle_arena::layout_stamp().generation;
+        g_kept_host_active.time = All.Ti_Current;
+        g_kept_host_active.step = All.NumCurrentTiStep;
+        ghost_exchange_topology_stamp(&g_kept_host_active.identity_epoch, &g_kept_host_active.eligibility_epoch);
+    }
+    return wanted;
 }
 
 static int *transport_device_csr_neighbors()
@@ -266,7 +295,7 @@ static int *transport_device_csr_neighbors()
  * Collective (every rank reaches the hydro epilogue). Returns 1 if kept. */
 int transport_subcycle_keep_topology(void)
 {
-    if(!transport_subcycle_keep_wanted() || !gizmo_sym_active_indices) {return 0;}
+    if(!transport_subcycle_keep_allowed() || !gizmo_sym_active_indices) {return 0;}
     /* Lazy lists own their offsets and pairs in the device CSR. Eager fallback
      * lists must have made the collective heap admission at build time. */
     const auto &dev = gizmo_sym_neighbor_list_device;
@@ -298,6 +327,10 @@ int transport_subcycle_keep_topology(void)
     ghost_exchange_topology_stamp(&g_kept_topology.identity_epoch, &g_kept_topology.eligibility_epoch);
     g_kept_topology.geometry_epoch = gizmo_sym_geometry_epoch();
     g_kept_topology.time = All.Ti_Current;
+    if(g_kept_host_active.ids && gizmo_sym_all_active_gas_eligible) {
+        g_kept_host_active.kept_rows = gizmo_sym_active_indices;
+        g_kept_host_active.kept_count = gizmo_sym_num_active;
+    }
     g_kept_topology.kept = 1;
     return 1;
 }
@@ -328,11 +361,24 @@ static int transport_subcycle_reuse_kept_topology(void)
     int local_pruned = 0;
     StepActiveDeviceView active;
     const auto &device_csr = gizmo_sym_neighbor_list_device;
-    const bool checked_resident = ok && step_borrow_active_device(active)
+    const bool native_active = ok && step_borrow_active_device(active);
+    const auto host_active = g_kept_host_active;
+    g_kept_host_active = {};
+    /* The host list is rebuilt at the step boundary or changed by slot
+     * mutations. During this window an in-place append also changes its size.
+     * A live native publication requires its own sequence check. */
+    const bool checked_host = ok && !native_active && host_active.ids
+        && host_active.ids == ActiveParticleList.data()
+        && host_active.count == ActiveParticleList.size()
+        && host_active.step == All.NumCurrentTiStep && host_active.time == All.Ti_Current
+        && host_active.layout_generation == particle_arena::layout_stamp().generation
+        && host_active.identity_epoch == identity && host_active.eligibility_epoch == eligibility
+        && host_active.kept_rows == gizmo_sym_active_indices && host_active.kept_count == gizmo_sym_num_active;
+    const bool checked_resident = native_active
         && device_csr.num_active == gizmo_sym_num_active
         && transport_subcycle_check_resident_active_subseq(active.ids, active.count, device_csr.d_active,
                                                            gizmo_sym_num_active, ok, local_pruned);
-    if(ok && !checked_resident && !gizmo_controlled_stop_local_reason()) {
+    if(ok && !checked_host && !checked_resident && !gizmo_controlled_stop_local_reason()) {
         /* Surviving active gas must be an exact subsequence of the kept rows. */
         step_materialize_active();
         const long n_act_list = (long)ActiveParticleList.size();
