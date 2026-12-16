@@ -1,6 +1,7 @@
 """The groups of stars that KETJU_REGULARIZATION finds in every step (TEST_KETJU_REGION_LOG), against a search over all pairs done here with
 other formulas. The tests are skipped where MSTAR is not installed (scripts/get_ketju.sh)."""
 import re
+import shutil
 import subprocess
 from os import path
 
@@ -31,8 +32,8 @@ def hubble(a):
     return H0 * np.sqrt(om / a**3 + 1 - om)
 
 
-def run(periodic, comoving, ranks=4, shuffle=None, params=None):
-    """runs GIZMO; returns the stars of the IC file and the log"""
+def run(name, periodic, comoving, ranks=4, shuffle=None, params=None):
+    """runs GIZMO; returns the stars of the IC file and the log, which is kept as test_ketju_regions_run_<name>.out"""
     flags = ("BOX_PERIODIC",) if periodic else ()
     stars = write_ics(path.join(TEST_DIR, f"{TEST_NAME}_ics.hdf5"), A_BEGIN if comoving else None, periodic, shuffle)
     params = dict(params or {})
@@ -43,7 +44,8 @@ def run(periodic, comoving, ranks=4, shuffle=None, params=None):
                       MaxSizeTimestep=repr(float(dlna)), Omega0=repr(float(om)), OmegaLambda=repr(float(1 - om)), OmegaBaryon=0, BoxSize=repr(BOX / A_BEGIN))
         params.update({k: repr(float(v) / A_BEGIN) for k, v in PARAMS.items() if re.fullmatch(r"Softening_Type\d", k)})
     build_and_run_test(TEST_NAME, ranks, 1, extra_config_flags=flags, param_overrides=params)
-    with open(path.join(TEST_DIR, f"test_{TEST_NAME}{variant_suffix(flags)}.out")) as f:
+    kept = shutil.copy(path.join(TEST_DIR, f"test_{TEST_NAME}{variant_suffix(flags)}.out"), path.join(TEST_DIR, f"test_{TEST_NAME}_run_{name}.out"))
+    with open(kept) as f:
         return stars, f.read()
 
 
@@ -66,12 +68,13 @@ def searches(log):
     return found
 
 
-def pairs(m, x, v, periodic, a=None, flow=True):
-    """for all pairs: separation and the reasons to join them, from the semi-major axis and the eccentricity vector. x and v as the code holds them"""
+def pairs(m, x, v, box, a=None, flow=True):
+    """for all pairs: separation and the reasons to join them, from the semi-major axis and the eccentricity vector. x, v and box (None: open)
+    as the code holds them: in a comoving run the comoving box, the same at all times"""
     s = a or 1.0
-    d = x[:, None] - x[None]
-    if periodic:
-        d -= BOX / s * np.round(d * s / BOX)
+    d = x[:, None] - x[None]; shift = np.abs(d).max(-1)
+    if box:
+        d -= box * np.round(d / box)
     d = d * s; w = (v[:, None] - v[None]) / s + (hubble(a) * d if a and flow else 0)
     r = np.sqrt((d**2).sum(-1)); mu = G * (m[:, None] + m[None]); np.fill_diagonal(r, np.inf)
     speed2 = (w**2).sum(-1)
@@ -82,7 +85,7 @@ def pairs(m, x, v, periodic, a=None, flow=True):
         soon = r / np.sqrt(speed2) < 16 * R / np.sqrt(2 * mu / (16 * R))
     near, tight = r < R, (semi_major > 0) & (semi_major < R)
     passing = (r < 16 * R) & (pericentre < R) & soon & ~near & ~tight
-    return dict(r=r, shift=np.abs(x[:, None] - x[None]).max(-1) * s, near=near, tight=tight & ~near, passing=passing, join=near | tight | passing,
+    return dict(r=r, shift=shift, near=near, tight=tight & ~near, passing=passing, join=near | tight | passing,
                 only_pericentre=(r < 16 * R) & (pericentre >= R) & soon & ~near & ~tight, only_soon=(r < 16 * R) & (pericentre < R) & ~soon & ~near & ~tight)
 
 
@@ -94,7 +97,7 @@ def groups(ids, join):
 
 @pytest.mark.parametrize("periodic, comoving", [(True, False), (True, True), (False, False)], ids=["periodic", "comoving", "open"])
 def test_regions(periodic, comoving):
-    (ids, m, x, v), log = run(periodic, comoving)
+    (ids, m, x, v), log = run("comoving" if comoving else "periodic" if periodic else "open", periodic, comoving)
     found = searches(log)
     assert len(found) >= 8
 
@@ -102,17 +105,17 @@ def test_regions(periodic, comoving):
     heavy = np.flatnonzero(m >= MIN_MASS); heavy = heavy[np.argsort(ids[heavy])]
     s = found[0]["stars"]
     assert sorted(s[:, 0]) == sorted(ids[heavy]), "not the stars above KetjuMinStarMass"
-    s = s[np.argsort(s[:, 0])]; box = BOX / (A_BEGIN if comoving else 1)
+    s = s[np.argsort(s[:, 0])]; size = BOX / (A_BEGIN if comoving else 1); box = size if periodic else None
     dx = s[:, 3:6] - x[heavy]
     if periodic:
         dx -= box * np.round(dx / box)
-    given = dict(mass=np.abs(s[:, 2] / m[heavy] - 1).max(), position=np.abs(dx).max() / box, velocity=np.abs(s[:, 6:9] - v[heavy]).max() / np.abs(v).max())
+    given = dict(mass=np.abs(s[:, 2] / m[heavy] - 1).max(), position=np.abs(dx).max() / size, velocity=np.abs(s[:, 6:9] - v[heavy]).max() / np.abs(v).max())
     assert {k: e for k, e in given.items() if not e < 1e-13} == {}
 
     sets, links = [], []
     for q in found:
         s = q["stars"]; a = q["time"] if comoving else None
-        p = pairs(s[:, 2], s[:, 3:6], s[:, 6:9], periodic, a); expected = [set(s[g, 0].astype(int)) for g in groups(s[:, 0], p["join"])]
+        p = pairs(s[:, 2], s[:, 3:6], s[:, 6:9], box, a); expected = [set(s[g, 0].astype(int)) for g in groups(s[:, 0], p["join"])]
         assert sorted(map(sorted, q["regions"])) == sorted(map(sorted, expected)), f"other regions than the search over all pairs at time {q['time']}"
         assert list(s[:, 0]) == sorted(s[:, 0]) and q["regions"] == sorted(map(sorted, q["regions"])), "not in the order of the IDs"
         sets.append(sorted(map(sorted, expected))); links.append(p)
@@ -121,8 +124,8 @@ def test_regions(periodic, comoving):
     p, s = links[0], found[0]["stars"]; member = groups(s[:, 0], p["join"])
     count = {k: int(p[k].sum()) // 2 for k in ("near", "tight", "passing", "only_pericentre", "only_soon")}
     count.update(longest=max(p["r"][np.ix_(g, g)][~np.eye(len(g), dtype=bool)].max() for g in member if len(g) >= 20) / R, across_tasks=sum(len(set(s[g, 1])) > 1 for g in member),
-                 across_edge=int((p["join"] & (p["shift"] > BOX / 2)).sum()) // 2, fewest=min(len(q["stars"]) for q in found), searches=len(found), stars=len(s), regions=len(member))
-    still = pairs(s[:, 2], s[:, 3:6], s[:, 6:9], periodic, A_BEGIN if comoving else None, flow=False)
+                 across_edge=int((p["join"] & (p["shift"] > size / 2)).sum()) // 2, fewest=min(len(q["stars"]) for q in found), searches=len(found), stars=len(s), regions=len(member))
+    still = pairs(s[:, 2], s[:, 3:6], s[:, 6:9], box, A_BEGIN if comoving else None, flow=False)
     count.update(hubble_flow=int((p["join"] & ~still["join"]).sum()) // 2, at_rest=int((p["join"] & (p["r"] > R) & (np.abs(s[:, None, 6:9] - s[None, :, 6:9]).max(-1) == 0)).sum()) // 2)
     print(f"RESULT ketju_regions periodic {int(periodic)} comoving {int(comoving)}:", ", ".join(f"{k} {c:.4g}" for k, c in {**count, **given}.items()))
     least = dict(near=5, tight=5, passing=5, only_pericentre=1, only_soon=1, longest=16, across_tasks=1, across_edge=int(periodic), hubble_flow=int(comoving), at_rest=1)
@@ -132,5 +135,5 @@ def test_regions(periodic, comoving):
 
 def test_no_star_is_heavy_enough():
     """KetjuMinStarMass 0: no star can be in a region, and nothing is searched"""
-    _, log = run(True, False, params={"KetjuMinStarMass": 0})
+    _, log = run("no_star", True, False, params={"KetjuMinStarMass": 0})
     assert "Final time=" in log and "KETJU_SEARCH" not in log
