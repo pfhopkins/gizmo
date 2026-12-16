@@ -9,7 +9,7 @@
 #include <cmath>
 #include <string>
 #include <vector>
-#include <algorithm>
+#include <climits>
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
@@ -283,13 +283,42 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
 #if defined(CHIMES) || defined(COOL_GRACKLE)
 #define COOLING_SOLVE_IN_HOST_LIBRARY
 #define COOLING_SOLVE_FUNCTION
+#define COOLING_SOLVE_INLINE_FUNCTION inline
 #else
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
+#define COOLING_SOLVE_INLINE_FUNCTION KOKKOS_FORCEINLINE_FUNCTION
 #endif
 struct CoolingShockDebit {
     double energy = 0.;
     double heating_rate_before_debit = 0.;
 };
+/* Everything the cooling solve and the updates after it take from the preparation in do_the_cooling_for_particle. That
+   preparation writes to the cell in ways that cannot be repeated (the recombination rescale, the first H2 half-step, the IR
+   and hydro heating folded into DtInternalEnergy), so a solve resumed from this record continues after it, never before. */
+struct CoolingReentry {
+    double uold;
+    double dtime;
+    CoolingShockDebit shock_debit;
+#if !defined(COOLING_OPERATOR_SPLIT) && defined(TRANSPORT_SUBCYCLE_COOLING)
+    double saved_dtu_subcycle;
+#endif
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    double original_thermal_rate;
+#ifdef RT_INFRARED
+    double original_ir_heat;
+#endif
+#endif
+    int i;
+};
+/* A device solve that has spent more than eval_budget abundance solves stops before it commits anything and queues its
+   record here, to be finished on the host (cooling_resume_abandoned). A solve that finds the queue full finishes where it is. */
+struct CoolingAbandonQueue {
+    struct CoolingReentry *records = nullptr;
+    int *count = nullptr;
+    int capacity = 0;
+    int eval_budget = INT_MAX;
+};
+static constexpr double COOLING_SOLVE_ABANDONED = -1.0; /* DoCooling's return when it stops at its budget; energies are >= 0 */
 struct CoolingFinalState {
     double temperature = 0.;
     double ne = 0.;
@@ -307,8 +336,9 @@ static double chimes_heating_rate_conversion(double density_cgs)
     return density_cgs * (HYDROGEN_MASSFRAC / PROTONMASS_CGS);
 }
 #endif
-COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr);
+COOLING_SOLVE_FUNCTION int do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon = CoolingAbandonQueue());
+static COOLING_SOLVE_INLINE_FUNCTION int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out = nullptr, int eval_budget = INT_MAX);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -1102,13 +1132,14 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
                                     struct particle_data *kp, struct gas_cell_data *kc,
                                     const int *kmap, double *kdt, struct EosTableView eos_tab,
                                     char *err_buf, size_t err_cap, const char **failed_tag_out,
-                                    const unsigned char *eligible = nullptr)
+                                    unsigned char *eligible = nullptr, CoolingAbandonQueue abandon = CoolingAbandonQueue())
 {
     (void) kdt;
     try {
         Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
             if((eligible && !eligible[j]) || gizmo_gpu_device_has_error()) { return; }
-            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
+            /* a queued cell is finished on the host, after its own tail below would have run: unmark it here */
+            if(do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc, abandon) && eligible) { eligible[j] = 0; }
         });
     } catch(const std::exception &e) {
         if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
@@ -1179,6 +1210,16 @@ static int cool_native_pending = 0;
 static bool cool_native_events_ready = false;
 static bool cool_native_end_recorded = false;
 static bool cool_native_solve = false;
+/* Device solves that run past this many abundance solves are queued and finished on the host (cooling_resume_abandoned):
+   a stiff cell holds its GPU lane, and with it the whole call, for far longer than the same solve takes on a CPU core.
+   Set above the cost of all but ~1e-4 of the cells of large CAAR calls. */
+static constexpr int COOLING_DEVICE_EVAL_BUDGET = 180;
+static constexpr int COOLING_ABANDON_CAPACITY = 65536;
+static CoolingReentry *cool_abandon_records = nullptr;
+static int *cool_abandon_count = nullptr;
+static int *cool_abandon_count_host = nullptr;
+static bool cool_abandon_ready = false;
+static void cooling_resume_abandoned(const CoolingReentry *records, int count);
 
 static bool cooling_native_storage()
 {
@@ -1217,6 +1258,21 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
         gizmo_request_controlled_stop(7717, "cooling: eligibility count allocation failed", __FILE__, __LINE__, __FUNCTION__);
         return;
     }
+    if(!cool_abandon_ready) {
+        /* Without the queue every solve finishes on the device, as it would with a full queue. */
+        cool_abandon_records = static_cast<CoolingReentry *>(gizmo_gpu_alloc_device(COOLING_ABANDON_CAPACITY * sizeof(CoolingReentry), "cool_abandon_records"));
+        cool_abandon_count = static_cast<int *>(gizmo_gpu_alloc_device(sizeof(int), "cool_abandon_count"));
+        cool_abandon_count_host = static_cast<int *>(gizmo_gpu_alloc_pinned_host(sizeof(int), "cool_abandon_count_host"));
+        cool_abandon_ready = true;
+    }
+    CoolingAbandonQueue abandon;
+    if(cool_abandon_records && cool_abandon_count && cool_abandon_count_host) {
+        abandon.records = cool_abandon_records;
+        abandon.count = cool_abandon_count;
+        abandon.capacity = COOLING_ABANDON_CAPACITY;
+        abandon.eval_budget = COOLING_DEVICE_EVAL_BUDGET;
+        *cool_abandon_count_host = 0;
+    }
     if(!cool_native_events_ready) {
         if(cool_native_start.create_timed() || cool_native_end.create_timed()) {
             gizmo_request_controlled_stop(90009001, "cooling: failed to allocate completion events", __FILE__, __LINE__, __FUNCTION__);
@@ -1252,6 +1308,7 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
             const DeviceCount eligible_count(cool_native_count);
             Kokkos::parallel_reduce("cool_native_eligibility", Kokkos::RangePolicy<>(exec, 0, active.count),
                                     KOKKOS_LAMBDA(int k, int &count) {
+                if(k == 0 && abandon.count) {*abandon.count = 0;}
                 mask[k] = 0;
                 const int i = ids[k];
                 if(gizmo_gpu_device_has_error() || i < 0 || i >= owned || kp[i].Type != 0 || kp[i].Mass <= 0) {return;}
@@ -1277,10 +1334,11 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
                 ++count;
             }, eligible_count);
             if(!peek_gpu_launch_error("cool_native_eligibility", error, sizeof(error), &failed_tag)
-               || !launch_cooling_pair_async(exec, active.count, kp, kc, ids, nullptr, eos, error, sizeof(error), &failed_tag, mask)) {
+               || !launch_cooling_pair_async(exec, active.count, kp, kc, ids, nullptr, eos, error, sizeof(error), &failed_tag, mask, abandon)) {
                 cooling_native_submit_failure(error);
             } else {
                 Kokkos::deep_copy(exec, HostCount(cool_native_count_host), eligible_count);
+                if(abandon.count) {Kokkos::deep_copy(exec, HostCount(cool_abandon_count_host), DeviceCount(abandon.count));}
             }
         }
         cool_native_end_recorded = cool_native_end.record(exec) == 0;
@@ -1298,6 +1356,9 @@ static void cooling_gpu_buffers_release(void)
     if(cool_native_mask) {gizmo_gpu_free_device_unfenced(cool_native_mask);}
     if(cool_native_count) {gizmo_gpu_free_device_unfenced(cool_native_count);}
     if(cool_native_count_host) {gizmo_gpu_free_pinned_host(cool_native_count_host);}
+    if(cool_abandon_records) {gizmo_gpu_free_device_unfenced(cool_abandon_records);}
+    if(cool_abandon_count) {gizmo_gpu_free_device_unfenced(cool_abandon_count);}
+    if(cool_abandon_count_host) {gizmo_gpu_free_pinned_host(cool_abandon_count_host);}
 #if COOLING_COMPACT_STAGING_SUPPORTED
     cooling_compact_pool_release();
 #endif
@@ -1335,6 +1396,32 @@ void cooling_poll_device(void)
             if(elapsed >= 0) {
                 cool_rank_totals.cool_gpu_s_cum += elapsed;
                 cool_rank_totals.cool_total_s_cum += elapsed;
+            }
+            /* Cells whose device solve ran past its budget: their tails were skipped, nothing of the solve was committed. */
+            static long long tail_calls = 0, tail_abandoned = 0, tail_overflow = 0;
+            static int tail_max = 0;
+            static double tail_pass2_s = 0.;
+            static std::vector<CoolingReentry> abandoned;
+            const int queued = cool_abandon_count_host ? *cool_abandon_count_host : 0;
+            const int n_ab = std::min(queued, COOLING_ABANDON_CAPACITY);
+            if(n_ab > 0) {
+                const double t0 = my_second();
+                abandoned.resize(n_ab);
+                if(gizmo_gpu_copy_from_device_staged(abandoned.data(), cool_abandon_records, size_t(n_ab) * sizeof(CoolingReentry))) {
+                    cooling_resume_abandoned(abandoned.data(), n_ab);
+                } else {
+                    gizmo_request_controlled_stop(90009001, "cooling: abandoned-solve copy failed", __FILE__, __LINE__, __FUNCTION__);
+                }
+                const double dt_pass2 = timediff(t0, my_second());
+                tail_pass2_s += dt_pass2;
+                cool_rank_totals.cool_total_s_cum += dt_pass2;
+            }
+            tail_abandoned += n_ab;
+            tail_overflow += queued - n_ab;
+            tail_max = std::max(tail_max, n_ab);
+            if(ThisTask == 0 && ++tail_calls % 100 == 0) {
+                printf("..cool_tail (rank0, calls=%lld) n_ab_sum=%lld n_ab_max=%d pass2_s=%.6f ab_overflow=%lld\n",
+                       tail_calls, tail_abandoned, tail_max, tail_pass2_s, tail_overflow);
             }
         }
     }
@@ -1412,6 +1499,38 @@ void cooling_subcycle_finish(void)
 #endif /* !COOLING_OPERATOR_SPLIT */
 }
 #endif /* TRANSPORT_SUBCYCLE_COOLING */
+
+/* The owner-side EOS, shock and dust updates that follow a host solve of cell i. */
+static void cooling_finish_cell_on_host(int i)
+{
+#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
+    cr_shock_finish_cooling(i, P, CellP);
+#endif
+    refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    double dtime = get_particle_timestep_in_physical(i, P);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    dtime *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times in the subcycle loop, each with dt/N */
+#endif
+    if((dtime>0)&&(CellP[i].Mass>0)&&(P[i].Type==0)) {finish_cooling_host_deferred_dust_updates(i, dtime, P, CellP);}
+#endif
+}
+
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+/* Finish on the host the device solves that stopped at their budget: the same solve, resumed from the queued record at the
+   point the device left it, then the updates the device would have run after it. Only the queued rows are touched. */
+static void cooling_resume_abandoned(const CoolingReentry *records, int count)
+{
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(count > 1)
+#endif
+    for(int r = 0; r < count; ++r) {
+        CoolingReentry entry = records[r];
+        cooling_particle_solve(entry, P, CellP, CoolingAbandonQueue());
+        cooling_finish_cell_on_host(entry.i);
+    }
+}
+#endif
 
 void cooling_parent_routine(void)
 {
@@ -2161,21 +2280,7 @@ void cooling_parent_routine(void)
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, cool_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
 #endif
-    for(int j = 0; j < N_active; j++)
-    {
-        int i = cool_indices[j];
-#if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
-        cr_shock_finish_cooling(i, P, CellP);
-#endif
-        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
-#if defined(GALSF_ISMDUSTCHEM_MODEL)
-        double dtime = get_particle_timestep_in_physical(i, P);
-#ifdef TRANSPORT_SUBCYCLE_COOLING
-        dtime *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times in the subcycle loop, each with dt/N */
-#endif
-        if((dtime>0)&&(CellP[i].Mass>0)&&(P[i].Type==0)) {finish_cooling_host_deferred_dust_updates(i, dtime, P, CellP);}
-#endif
-    }
+    for(int j = 0; j < N_active; j++) {cooling_finish_cell_on_host(cool_indices[j]);}
   } /* end CPU/GPU path selection */
 }
 
@@ -2189,7 +2294,7 @@ void cooling_parent_routine(void)
 
 /* subroutine which actually sends the particle data to the cooling routine and updates the entropies */
 COOLING_SOLVE_FUNCTION
-void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+int do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon)
 {
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     cell[i].CRShockCoolingPayment = 0.;
@@ -2205,18 +2310,25 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         struct PhysicsTablesView dm_tables_view = cooling_owner_tables_view();
         do_dark_cooling_for_particle(i, pp, cell, &dm_tables_view);
 #endif
-        return;
+        return 0;
     }
 #endif
-    double unew, dtime = get_particle_timestep_in_physical(i, pp), ne_in, ne_out;
+    struct CoolingReentry entry;
+    entry.i = i;
+    double dtime = get_particle_timestep_in_physical(i, pp);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
     dtime *= All.Transport_Subcycle_dt_fraction; /* cooling is called N times in the subcycle loop, each with dt/N */
 #endif
+    entry.dtime = dtime;
 
     if((dtime>0)&&(cell[i].Mass>0)&&(pp[i].Type==0))  // upon start-up, need to protect against dt==0 //
     {
-        CoolingShockDebit shock_debit;
-        double uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy); int k; k=0; ne_in=0; ne_out=0;
+        CoolingShockDebit &shock_debit = entry.shock_debit;
+        double &uold = entry.uold;
+        uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy);
+#if defined(RADTRANSFER)
+        int k;
+#endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
         double uion=HIIRegion_Temp/(MEAN_MOLECULAR_WEIGHT_IONIZED*(GAMMA_DEFAULT-1.)*U_TO_TEMP_UNITS); if(cell[i].DelayTimeHII>0) {if(uold<uion) {uold=uion;}} /* u_old should be >= ionized temp if used here [unless using newer model] */
@@ -2245,12 +2357,12 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
 #ifndef COOLING_OPERATOR_SPLIT
 #ifdef TRANSPORT_SUBCYCLE_COOLING
-        const double saved_dtu_subcycle = cell[i].DtInternalEnergy;
+        entry.saved_dtu_subcycle = cell[i].DtInternalEnergy;
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2)
-        const double original_thermal_rate = cell[i].DtInternalEnergy;
+        entry.original_thermal_rate = cell[i].DtInternalEnergy;
 #ifdef RT_INFRARED
-        const double original_ir_heat = cell[i].InternalEnergy_FromIR_Pending;
+        entry.original_ir_heat = cell[i].InternalEnergy_FromIR_Pending;
 #endif
 #endif
         double DtInternalEnergyEffCGS = cell[i].DtInternalEnergy;
@@ -2317,12 +2429,41 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         shock_debit.heating_rate_before_debit *= heating_rate_conversion;
         if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {cell[i].DtInternalEnergy = DtInternalEnergyEffCGS;} // if unsplit, send this converted variable to cooling below
 #endif
+        return cooling_particle_solve(entry, pp, cell, abandon);
+    } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
+    return 0;
+}
 
+
+/* The cooling solve of one cell and every update after it, from the record do_the_cooling_for_particle prepared. Returns 1
+   if the solve stopped at the queue's budget and was queued (nothing has been committed to the cell), 0 once it is done. */
+static COOLING_SOLVE_INLINE_FUNCTION
+int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingAbandonQueue abandon)
+{
+    const int i = entry.i;
+    const double dtime = entry.dtime, uold = entry.uold;
+    CoolingShockDebit &shock_debit = entry.shock_debit;
+#if defined(RADTRANSFER)
+    int k;
+#endif
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) && (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+    const double uion=HIIRegion_Temp/(MEAN_MOLECULAR_WEIGHT_IONIZED*(GAMMA_DEFAULT-1.)*U_TO_TEMP_UNITS);
+#endif
+    {
+        double unew, ne_in = 0, ne_out = 0;
 #if !defined(CHIMES)
-        ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
+        ne_in = cell[i].Ne; /* this variable is not defined if chimes is on */
 #endif
         struct CoolingFinalState docooling_state;
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state);
+        int eval_budget = abandon.records ? abandon.eval_budget : INT_MAX;
+        while(true) {
+            ne_out = ne_in;
+            unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, shock_debit, &docooling_state, eval_budget);
+            if(unew != COOLING_SOLVE_ABANDONED) {break;}
+            const int slot = Kokkos::atomic_fetch_add(abandon.count, 1);
+            if(slot < abandon.capacity) {abandon.records[slot] = entry; return 1;}
+            eval_budget = INT_MAX; /* the queue is full: finish the solve here */
+        }
         const double u_after_docooling = unew;
 #if defined(GALSF_EFFECTIVE_EQS) || defined(TWO_TEMPERATURE_PLASMA)
         docooling_state.valid = 0;
@@ -2338,14 +2479,14 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #endif
         if(cooling_failed) {
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
-            cell[i].DtInternalEnergy = saved_dtu_subcycle;
+            cell[i].DtInternalEnergy = entry.saved_dtu_subcycle;
 #elif defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
-            cell[i].DtInternalEnergy = original_thermal_rate;
+            cell[i].DtInternalEnergy = entry.original_thermal_rate;
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT) && defined(RT_INFRARED)
-            cell[i].InternalEnergy_FromIR_Pending = original_ir_heat;
+            cell[i].InternalEnergy_FromIR_Pending = entry.original_ir_heat;
 #endif
-            return;
+            return 0;
         }
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
@@ -2511,7 +2652,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
 #ifndef COOLING_OPERATOR_SPLIT
 #ifdef TRANSPORT_SUBCYCLE_COOLING
-        cell[i].DtInternalEnergy = saved_dtu_subcycle; /* preserve code-units DtInternalEnergy across sub-steps; zeroed once after the subcycle loop */
+        cell[i].DtInternalEnergy = entry.saved_dtu_subcycle; /* preserve code-units DtInternalEnergy across sub-steps; zeroed once after the subcycle loop */
 #else
         if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {cell[i].DtInternalEnergy=0;} // if unsplit, zero the internal energy change here
 #endif
@@ -2548,7 +2689,8 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
         cell[i].CRShockCoolingPayment = shock_debit.energy;
 #endif
-    } // closes if((dt>0)&&(cell[i].Mass>0)&&(pp[i].Type==0)) check
+    }
+    return 0;
 }
 
 
@@ -2569,6 +2711,7 @@ static KOKKOS_FUNCTION double GetCoolingRateWSpeciesCell(double nHcgs, double lo
 #endif
 struct CoolingCRHeatCache {
     int valid;
+    int evals; /* abundance solves spent so far by this DoCooling solve: what its budget counts */
     double had_sum;
     double coul_sum;
     /* T-independent cell invariants hoisted once per DoCooling solve (bitwise identical to per-eval computation). */
@@ -2593,14 +2736,14 @@ struct CoolingCRHeatCache {
 #endif
 };
 static KOKKOS_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
-static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache);
 #endif
 
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingShockDebit &shock_debit, struct CoolingFinalState *final_state_out, int eval_budget)
 {
     double u, du; u=0; du=0;
     if(final_state_out) { final_state_out->valid = 0; }
@@ -2763,6 +2906,17 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         cr_heat_cache.valid = 1;
     }
 #endif
+    /* A solve that has spent its budget stops before committing anything, so that the same call made again repeats this
+       solve exactly. The cell fields its trials write are their outputs, which the next trial rewrites before reading them
+       (the explicit molecular fraction is rewritten with its own clamped value, unchanged), except the dust temperature: each
+       trial starts that from its value on entry, so it is put back. */
+    auto over_budget = [&]() { return cr_heat_cache.evals > eval_budget; };
+    auto abandon_solve = [&]() {
+#ifdef RT_INFRARED
+        cell[target].Dust_Temperature = Tdust_entry;
+#endif
+        return COOLING_SOLVE_ABANDONED;
+    };
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
     do {
 #endif
@@ -2862,7 +3016,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             skip_rootfind = 1;
         } else {
             int at_floor = 0;
-            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget()) {
                 if((at_floor || u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper)
                    && isfinite(du_net_lower) && isfinite(du_net_upper)
                    && (du_net_lower > 0) && (du_net_upper > 0)) {
@@ -2889,7 +3043,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             }
         }
     } else if(du_net < 0) {
-        while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+        while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget()) {
             const double x_prev = x_upper, u_prev = u_upper, f_prev = du_net_upper;
             /* When MinGasTemp == 0 allows a cell to sit at u_old == 0, multiplying by
                u_step_fac stays at 0; seed the first uphill probe from -du_net > 0. */
@@ -2909,7 +3063,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             /* Defensive downhill fallback for non-monotonic residuals. */
             x_upper = 0.0; x_lower = 0.0; u_upper = u_lower = u_old;
             du_net_upper = du_net_lower = du_net; u_step_fac = 1.1; bracket_iter = 0;
-            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER) {
+            while(du_net_upper * du_net_lower > 0 && bracket_iter < MAXITER && !over_budget()) {
                 if(u_lower <= u_min) {break;}
                 const double x_prev = x_lower, u_prev = u_lower, f_prev = du_net_lower;
                 u_lower = DMAX(u_lower / u_step_fac, u_min);
@@ -2926,6 +3080,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             }
         }
     }
+    if(over_budget()) {return abandon_solve();}
     if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {u=u_upper;}
     else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {u=u_lower;}
     else {
@@ -2950,7 +3105,8 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             BrentRootfindResult rfr = brent_rootfind<true>(x_residual, x_a, x_b,
                                                            f_a, f_b,
                                                            rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
-                                                           x_min_use, x_max_use);
+                                                           x_min_use, x_max_use, over_budget);
+            if(over_budget()) {return abandon_solve();}
             u = u_from_x(rfr.x);
 
             /* crash condition */
@@ -3173,7 +3329,7 @@ Argument cv will return the specific heat capacity at constant volume du/dT
 __attribute__((noinline))
 #endif
 static KOKKOS_FUNCTION
-double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
+double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, CoolingCRHeatCache *cr_cache)
 {
     double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
     struct PhysicsTablesView tables_view_u = cooling_owner_tables_view();
@@ -3185,7 +3341,7 @@ double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne
         nullptr;
 #endif
     const double lgm_u = have_cell_cache ? cr_cache->local_gammamultiplier : -1.0;
-    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u);
+    double temp = convert_u_to_temp_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view_u, rt_sums_u, lgm_u, -1.0, cr_cache ? &cr_cache->evals : nullptr);
     double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
     return Lambda;
 }

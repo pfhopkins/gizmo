@@ -21,6 +21,11 @@
  * Nested rootfinds (one brent_rootfind inside another) work naturally — no
  * ROOTFIND_FUNCTION_INNER kludge needed.
  *
+ * An optional last argument `abort` (a callable returning bool) is tested before
+ * each iteration of the bracketed search; when it returns true the search stops
+ * and returns the best endpoint so far with iter <= max_iter, so the caller must
+ * test its own abort condition rather than the result. The default never aborts.
+ *
  * Requires allvars.h / macros.h (PRINT_WARNING, endrun, DMIN/DMAX) to be
  * included by the caller before this header.
  *
@@ -51,9 +56,13 @@ bool rootfind_brackets(double a, double b)
     return isfinite(a) && isfinite(b) && ((a == 0.0) || (b == 0.0) || ((a < 0.0) != (b < 0.0)));
 }
 
+struct RootfindNeverAbort {
+    KOKKOS_INLINE_FUNCTION constexpr bool operator()() const { return false; }
+};
+
 } /* namespace detail */
 
-template <bool AlreadyBracketed = false, typename F>
+template <bool AlreadyBracketed = false, typename F, typename Abort = detail::RootfindNeverAbort>
 KOKKOS_INLINE_FUNCTION
 BrentRootfindResult brent_rootfind(F&& func,
                                    double x_a, double x_b,
@@ -61,7 +70,8 @@ BrentRootfindResult brent_rootfind(F&& func,
                                    double rel_tol, double abs_tol,
                                    int max_iter,
                                    double expand_min = -1e300,
-                                   double expand_max = 1e300)
+                                   double expand_max = 1e300,
+                                   Abort abort = Abort{})
 {
     /* If bounds do not bracket the root, expand [x_lo, x_hi] outward additively and clamp
      * expansion steps to [expand_min, expand_max]. Callers enforcing a strictly positive or
@@ -187,6 +197,10 @@ BrentRootfindResult brent_rootfind(F&& func,
     }
 
     do {
+        if(abort()) {
+            BrentRootfindResult r_abort = {x_b, fabs(x_b - x_a), iter, 0};
+            return r_abort;
+        }
         x_new = 0;
         if((f_a != f_c) && (f_b != f_c)) {
             /* inverse quadratic interpolation */
