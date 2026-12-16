@@ -196,6 +196,7 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count);
  * nodes reached ride the same flush.  Does nothing without USE_TIMESTEP_DILATION_FOR_ZOOMS. */
 void gravity_publish_motion_leaves(const int *top, int count, bool changed);
 bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity);
+bool gpu_raise_tree_motion_bounds_from_host(const int *ids, int count);
 void gpu_step_motion_bound_release();
 
 struct DomainHmaxPacked {

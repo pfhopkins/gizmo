@@ -30,7 +30,12 @@
  *  need not coincide. */
 int gravity_walk_route_to_host(long long n_local_active)
 {
-    return gizmo_gpu_offload_takes(GPU_OFFLOAD_GRAVITY_WALK, n_local_active) ? 0 : 1;
+    if(gizmo_gpu_offload_takes(GPU_OFFLOAD_GRAVITY_WALK, n_local_active)) {return 0;}
+    /* Retired trees make the first host walk pay for the entire AoS.
+     * Keep the tiny-bin crossover and explicit routing settings. */
+    if(n_local_active >= 64 && All.GravityHostWalkBelowActive < 0 && All.GPUTreeOffloadMinCount < 0 &&
+       gpu_gravity_tree_host_aos_stale()) {return 0;}
+    return 1;
 }
 
 int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active)

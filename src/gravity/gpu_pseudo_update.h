@@ -19,6 +19,8 @@
 #ifndef GIZMO_GPU_PSEUDO_UPDATE_H
 #define GIZMO_GPU_PSEUDO_UPDATE_H
 
+#include "forcetree.h"
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,9 +45,215 @@ int gpu_scatter_pseudo_to_soa(void);
 struct GpuPseudoTopNode {
     NODE node;
     extNODE ext;
-    bool publish;
 };
-int gpu_exchange_pseudo_top_slice(GpuPseudoTopNode *host, int write);
+
+struct GpuPseudoTopGeometry {
+    Vec3<MyFloat> center;
+    MyFloat len;
+};
+
+/*! Pseudo-particle exchange wire format.  Lifted to file scope so
+ *  the issue/complete halves of force_exchange_pseudodata can share the type
+ *  across the LET overlap window. */
+struct DomainNODE
+    {
+        Vec3<MyFloat> s;
+        Vec3<MyFloat> vs;
+        MyFloat mass;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+        MyFloat gasmass;
+#endif
+        MyFloat hmax;
+        MyFloat hmax_per_type[6];   /* cross-rank per-type h band (mirror of Extnodes.hmax_per_type) */
+        /* The owner's sidelength for this top-leaf.  Every rank builds the top tree to the same
+           nominal geometry, but the owner may have grown this leaf to cover a particle it kept there
+           after the particle drifted out of the leaf's nominal cube.  That growth is not a function of
+           anything else on the wire -- unlike the drift growth, which every rank reproduces from vmax
+           by the same rule -- so without it a remote walk can accept the nominal box and be wrong. */
+        MyFloat len;
+        MyFloat vmax;
+        MyFloat divVmax;
+        long N_part;
+        MyFloat maxsoft;
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        MyFloat cr_injection;
+#endif
+#ifdef RT_USE_GRAVTREE
+        MyFloat stellar_lum[N_RT_FREQ_BINS];
+#ifdef CHIMES_STELLAR_FLUXES
+        double chimes_stellar_lum_G0[CHIMES_LOCAL_UV_NBINS];
+        double chimes_stellar_lum_ion[CHIMES_LOCAL_UV_NBINS];
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        Vec3<MyFloat> rt_source_lum_s;
+        Vec3<MyFloat> rt_source_lum_vs;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        SymmetricTensor2<MyFloat> tidal_tensorps_prevstep;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        Vec3<MyFloat> s_dm;
+        Vec3<MyFloat> vs_dm;
+        MyFloat mass_dm;
+#endif
+        unsigned int bitflags;
+#ifdef PAD_STRUCTURES
+        int pad[3];
+#endif
+    };
+
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+/* Sparse side-stream record for top-leaves with non-default sink moments:
+ * avoids shipping 64-120 B of sink fields on >99.9% of dark top-leaves while
+ * preserving value-identical unpacked Nodes[] moments across all configs. */
+struct DomainSINK
+    {
+        int leaf_idx;
+#ifdef SINK_PHOTONMOMENTUM
+        MyFloat sink_lum;
+        Vec3<MyFloat> sink_lum_grad;
+#endif
+#ifdef SINK_CALC_DISTANCES
+        MyFloat sink_mass;
+        Vec3<MyFloat> sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+        int N_SINK;
+        Vec3<MyFloat> sink_vel;
+#ifdef SPECIAL_POINT_MOTION
+        Vec3<MyFloat> sink_acc;
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+        MyFloat MaxFeedbackVel;
+#endif
+#endif
+#endif
+    };
+
+#endif
+
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+KOKKOS_INLINE_FUNCTION void domain_sink_set_default(struct NODE &nd)
+{
+#ifdef SINK_PHOTONMOMENTUM
+    nd.sink_lum = (MyFloat)0;
+    nd.sink_lum_grad = Vec3<MyFloat>{(MyFloat)0, (MyFloat)0, (MyFloat)1};
+#endif
+#ifdef SINK_CALC_DISTANCES
+    nd.sink_mass = (MyFloat)0;
+    nd.sink_pos = Vec3<MyFloat>{};
+#if defined(SINK_NODE_MOTION_TRACKED)
+    nd.N_SINK = 0;
+    nd.sink_vel = Vec3<MyFloat>{};
+#ifdef SPECIAL_POINT_MOTION
+    nd.sink_acc = Vec3<MyFloat>{};
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+    nd.MaxFeedbackVel = (MyFloat)0;
+#endif
+#endif
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION void pseudo_apply_domain_sink(NODE &node, const DomainSINK &ds)
+{
+#ifdef SINK_PHOTONMOMENTUM
+    node.sink_lum = ds.sink_lum;
+    node.sink_lum_grad = ds.sink_lum_grad;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    node.sink_mass = ds.sink_mass;
+    node.sink_pos = ds.sink_pos;
+#if defined(SINK_NODE_MOTION_TRACKED)
+    node.sink_vel = ds.sink_vel;
+    node.N_SINK = ds.N_SINK;
+#ifdef SPECIAL_POINT_MOTION
+    node.sink_acc = ds.sink_acc;
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+    node.MaxFeedbackVel = ds.MaxFeedbackVel;
+#endif
+#endif
+#endif
+}
+#endif
+
+/* Use the same moment conversion and flag merge for the host and device copies. */
+KOKKOS_INLINE_FUNCTION void pseudo_apply_domain_moment(NODE &node, extNODE &ext, const DomainNODE &dm)
+{
+    node.u.d.s = dm.s;
+    ext.vs = dm.vs;
+    node.u.d.mass = dm.mass;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    node.gasmass = dm.gasmass;
+#endif
+    ext.hmax = dm.hmax;
+    for(int t = 0; t < 6; t++) ext.hmax_per_type[t] = dm.hmax_per_type[t];
+    /* The receiver's own copy is the nominal cube, so the maximum is the owner's value;
+       taken as a maximum rather than an assignment so the node can only ever bound more
+       of its contents, never less. */
+    if(dm.len > node.len) {node.len = dm.len;}
+    ext.vmax = dm.vmax;
+    ext.divVmax = dm.divVmax;
+    node.N_part = dm.N_part;
+    /* The type-presence bits mean "present AND owned here"; this top-leaf is
+     * another rank's, so ours are cleared rather than imported.  The remote
+     * multiple-particles bit is the only thing taken from the wire. */
+    node.u.d.bitflags = (node.u.d.bitflags
+                                & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
+                             | (dm.bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+    node.u.d.bitflags &= ~(1u << BITFLAG_PURE_TYPE4_NODE);
+    if(NODE_TYPE_PRESENCE(dm.bitflags) == (1u << 4)) {
+        node.u.d.bitflags |= (1u << BITFLAG_PURE_TYPE4_NODE);
+    }
+#endif
+    node.maxsoft = dm.maxsoft;
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    node.cr_injection = dm.cr_injection;
+#endif
+#ifdef RT_USE_GRAVTREE
+    int k; for(k=0;k<N_RT_FREQ_BINS;k++) {node.stellar_lum[k] = dm.stellar_lum[k];}
+#ifdef CHIMES_STELLAR_FLUXES
+    for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
+    {
+        node.chimes_stellar_lum_G0[k] = dm.chimes_stellar_lum_G0[k];
+        node.chimes_stellar_lum_ion[k] = dm.chimes_stellar_lum_ion[k];
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    node.rt_source_lum_s = dm.rt_source_lum_s;
+    ext.rt_source_lum_vs = dm.rt_source_lum_vs;
+#endif
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    domain_sink_set_default(node);
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    node.tidal_tensorps_prevstep = dm.tidal_tensorps_prevstep;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    node.s_dm = dm.s_dm;
+    node.mass_dm = dm.mass_dm;
+    ext.vs_dm = dm.vs_dm;
+#endif
+}
+
+struct GpuPseudoForeignSlot {
+    int node_slot;
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+    int sink_index;
+#endif
+};
+
+int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int count);
+int gpu_gather_pseudo_top_geometry(GpuPseudoTopGeometry *host);
+int gpu_scatter_foreign_pseudo_nodes(const GpuPseudoForeignSlot *slots, const DomainNODE *moments,
+                                    int own_start, int own_count, int foreign_count
+#if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
+                                    , const DomainSINK *sinks, size_t sink_count
+#endif
+                                    );
 
 /* Mirror a contiguous batch of `n` imported decoded records starting at absolute node index
  * `no_first` into the SoA `m`, streaming one field array at a time. */
@@ -161,7 +369,7 @@ int gpu_topnode_moment_resum_device(void);
 
 
 #ifdef __cplusplus
-const GpuPseudoTopNode *force_exchange_pseudodata_top_geometry();
+const GpuPseudoTopGeometry *force_exchange_pseudodata_top_geometry();
 #endif
 
 #endif /* GIZMO_GPU_PSEUDO_UPDATE_H */

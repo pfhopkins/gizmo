@@ -3803,7 +3803,7 @@ struct LETNativeCoverBuilder {
     int *integer;
     size_t stride;
     GpuLetPeerCover &peer;
-    const GpuPseudoTopNode *top_geometry;
+    const GpuPseudoTopGeometry *top_geometry;
 
     Opening build(int lo, int hi, Box box, int node, int escape, int depth)
     {
@@ -3911,7 +3911,8 @@ struct LETNativeCoverBuilder {
             const auto &orphan = g_orphan_all[k];
             const int no = let_cover_orphan_node(orphan.topleaf);
             if(no < 0) {continue;}
-            const auto &node = top_geometry ? top_geometry[no - All.TreeNodeIndexBase].node : Nodes[no];
+            const auto node = top_geometry ? top_geometry[no - All.TreeNodeIndexBase]
+                                           : GpuPseudoTopGeometry{Nodes[no].center, Nodes[no].len};
             const double h = 0.5 * (double) node.len;
             const auto &s = orphan.s;
             Leaf leaf;
@@ -3941,7 +3942,8 @@ int gpu_let_direct_chunks(int peer, const int **chunks);
 int gpu_let_direct_census(int peer, uint64_t *header_bytes, int *topology);
 #endif
 int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window);
-int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, bool has_subtree = false);
+int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, bool has_subtree = false,
+                              bool *capacity_refused = nullptr);
 int gpu_let_finalize_device_topleaves();
 long long gpu_let_install_direct_chunks(const unsigned char *buf, size_t bytes,
     const let_install_dev_peer *peers, int np, const let_install_dev_block *blocks, int nb,
@@ -3964,8 +3966,9 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     std::vector<GpuLetPeerCover> peers;
     std::vector<int> peer_flags;
     const bool device_tree = direct && !let_has_host_aos();
-    const auto *top_geometry = device_tree ? force_exchange_pseudodata_top_geometry() : nullptr;
-    if(device_tree && g_orphan_off && g_orphan_off[NTask] && !top_geometry)
+    const bool needs_geometry = device_tree && g_orphan_off && g_orphan_off[NTask];
+    const auto *top_geometry = needs_geometry ? force_exchange_pseudodata_top_geometry() : nullptr;
+    if(needs_geometry && !top_geometry)
         {return let_native_decline(GpuLetDeclineAvail);}
     using Cover = GpuLetCoverLayout;
     struct CoverBorrow {
@@ -4702,22 +4705,13 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             end = h.wire_offset + h.count;
         }
     }
-    const int n_headers = int(header_recv.size());
-    int no_room = !gizmo_gpu_let_hbm_fits(2ULL * n_headers * sizeof(int));
-    MPI_Allreduce(MPI_IN_PLACE, &no_room, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(no_room) {capacity_refused = true; return LET_PACK_OOM;}
-    if(!failed && !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, false)) {failed = 1;}
-    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(failed) {return LET_UNPACK_INTERNAL;}
-
-    int n_steps = 1 << PTask;
+    const int n_steps = 1 << PTask;
     long long rounds = 0, sent_bytes = 0;
     double wait_s = 0, install_s = 0;
     const auto kind_sizes = let_wire_build_kind_sizes();
-    for(int step = 1; step < n_steps;) {
-        int end = step, out_bytes = 0, in_bytes = 0;
-        /* Negotiate the same XOR prefix on every rank using both directions.
-         * A full-size chunk always fits an empty round. Idle peers add no bytes. */
+    /* A full-size chunk fits an empty round. Idle peers add no bytes. */
+    auto local_window_end = [&](int begin) {
+        int end = begin, out_bytes = 0, in_bytes = 0;
         for(; end < n_steps; ++end) {
             const int p = ThisTask ^ end;
             if(p >= NTask) {continue;}
@@ -4726,13 +4720,33 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             if(sb > GIZMO_LET_WINDOW_BYTES - out_bytes || rb > GIZMO_LET_WINDOW_BYTES - in_bytes) {break;}
             out_bytes += sb; in_bytes += rb;
         }
-        MPI_Allreduce(MPI_IN_PLACE, &end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        return end;
+    };
+    const int n_headers = int(header_recv.size());
+    bool link_no_room = false;
+    if(!failed && !gpu_let_direct_topleaves(leaf_links.data(), n_headers, tree_base, false, false,
+                                           &link_no_room)) {failed = 1;}
+    int admission[3] = {failed && !link_no_room, link_no_room, -local_window_end(1)};
+    MPI_Allreduce(MPI_IN_PLACE, admission, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(admission[1]) {capacity_refused = true; return LET_PACK_OOM;}
+    if(admission[0]) {return LET_UNPACK_INTERNAL;}
+    int end = -admission[2];
+
+    /* A failed prior install takes precedence over a speculative prepare
+     * failure. Report both through the vote before the next MPI payload. */
+    constexpr int install_internal = -3, install_oom = -2, prepare_failed = -1;
+    auto failure_status = [&](int code) {
+        if(code == install_oom) {capacity_refused = true; return LET_PACK_OOM;}
+        return LET_UNPACK_INTERNAL;
+    };
+    int install_status = 0;
+    for(int step = 1; step < n_steps;) {
         if(end == step) {return LET_UNPACK_INTERNAL;}
         send.clear(); recv.clear(); peers.clear(); blocks.clear();
-        out_bytes = in_bytes = 0;
+        int out_bytes = 0, in_bytes = 0;
         size_t rid_offset = 0;
         try {
-            for(int s = step; s < end; ++s) {
+            for(int s = step; !install_status && s < end; ++s) {
                 const int p = ThisTask ^ s;
                 if(p >= NTask) {continue;}
                 auto append = [p](auto &x, const auto &chunks, int c, int n, int off, int &bytes) {
@@ -4773,10 +4787,19 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         const int window = int(rounds & 1);
         if(!failed && !send.empty() &&
            !gpu_let_encode_window(send.data(), (int) send.size(), windows.send[window])) {failed = 1;}
-        /* No MPI requests exist until descriptor allocation and all producer
-         * fences have succeeded, including on ranks outside local pairs. */
-        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(failed) {return LET_UNPACK_INTERNAL;}
+
+        /* The cursors describe what this round will consume. Later XOR
+         * peers are untouched, so their window can be negotiated here too.
+         * No rank posts MPI until prior installs and current encodes agree. */
+        int next = end;
+        for(int s = step; !install_status && s < end; ++s) {
+            const int p = ThisTask ^ s;
+            if(p < NTask && (sc[p] - sent[p] > 1 || rc[p] - received[p] > 1)) {next = s; break;}
+        }
+        int progress[3] = {install_status ? install_status : (failed ? prepare_failed : 0),
+                           next, install_status ? n_steps : local_window_end(end)};
+        MPI_Allreduce(MPI_IN_PLACE, progress, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(progress[0]) {return failure_status(progress[0]);}
         int n_request = 0;
         const double wait_begin = my_second();
         for(const auto &r : recv) {
@@ -4798,22 +4821,26 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             peers.data(), (int) peers.size(), blocks.data(), (int) blocks.size(), All.Ti_Current,
             kind_sizes, id_cap, g_foreign_remote_id.data(), (int) g_foreign_remote_id.size());
         install_s += timediff(install_begin, my_second());
-        int next = end;
+        install_status = install == -1 ? 0 : (install == -2 ? install_oom : install_internal);
         for(const auto &s : send) {++sent[s.peer];}
         for(const auto &r : recv) {++received[r.peer];}
-        for(int s = step; s < end; ++s) {
-            const int p = ThisTask ^ s;
-            if(p < NTask && (sent[p] < sc[p] || received[p] < rc[p])) {next = s; break;}
+        step = progress[1];
+        if(step == end) {end = progress[2];}
+        else {
+            /* A partially drained peer changes the window origin. Fold
+             * install status into the extra prefix vote before preparing it. */
+            int retry[2] = {install_status, local_window_end(step)};
+            MPI_Allreduce(MPI_IN_PLACE, retry, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(retry[0]) {return failure_status(retry[0]);}
+            end = retry[1];
         }
-        if(install == -2) {next = -1;}
-        else if(install != -1) {next = -2;}
-        MPI_Allreduce(MPI_IN_PLACE, &next, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if(next == -1) {capacity_refused = true; return LET_PACK_OOM;}
-        if(next == -2) {return LET_UNPACK_INTERNAL;}
-        step = next;
         ++rounds;
         sent_bytes += out_bytes;
     }
+
+    /* The final install has no following round to carry its result. */
+    MPI_Allreduce(MPI_IN_PLACE, &install_status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(install_status) {return failure_status(install_status);}
 
     for(int p = 0; p < NTask; ++p) {
         const int slot = tree_base + MaxNodes + slot_prefix[p];
