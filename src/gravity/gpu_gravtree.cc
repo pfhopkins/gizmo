@@ -1590,11 +1590,12 @@ struct gpu_grav_source_register_result {
     fill(int no, particle_data *particles, gas_cell_data *cells)
     {
         static_assert(std::is_trivially_copyable<Source>::value, "source payload must be trivially copyable");
-        Payload payload;
-        /* The register return also carries the padding and inactive bands. */
-        __builtin_memset(&payload, 0, sizeof(payload));
-        gravtree_fill_particle_source_inputs(no, particles, cells, &payload.source);
-        return __builtin_bit_cast(Registers, payload);
+        Source source;
+        __builtin_memset(&source, 0, sizeof(source));
+        gravtree_fill_particle_source_inputs(no, particles, cells, &source);
+        Registers regs = {};
+        __builtin_memcpy(&regs, &source, sizeof(source));
+        return regs;
     }
 };
 
@@ -1604,7 +1605,8 @@ gpu_grav_read_lazy_source(int no, particle_data *particles, gas_cell_data *cells
 {
     if constexpr (sizeof(Source) <= 128) {
         using Result = gpu_grav_source_register_result<Source>;
-        source = __builtin_bit_cast(typename Result::Payload, Result::fill(no, particles, cells)).source;
+        const typename Result::Registers regs = Result::fill(no, particles, cells);
+        __builtin_memcpy(&source, &regs, sizeof(source));
     } else {
         gpu_grav_fill_lazy_source(no, particles, cells, &source);
     }
@@ -2928,7 +2930,7 @@ struct GpuGravPacketWalk {
 
         while(1)
         {
-            if(is_walker && !ctr[DEVICE_PACKET_CTR_FAILED]) {
+            if(is_walker) {
                 walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr, pend_sf, n_pend_sf, pend_sf_ovf);
                 if(item_live || local_count > 0) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_WORKING], 1);}
             }
