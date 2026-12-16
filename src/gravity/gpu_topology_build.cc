@@ -88,7 +88,7 @@ static bool topo_retention_allows(size_t bytes, size_t replacing_bytes)
 }
 enum {TOPO_CTR_BFS_A = 0, TOPO_CTR_BFS_B, TOPO_CTR_BFS_NODES, TOPO_CTR_BFS_FAIL, TOPO_CTR_LEAF_CHAIN,
       TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_CTR_UNREACHED,
-      TOPO_CTR_LEAF_BAD, TOPO_NCOUNTERS};
+      TOPO_CTR_LEAF_BAD, TOPO_CTR_BUCKET_BAD, TOPO_NCOUNTERS};
 static int *g_counters_dev        = NULL;  /* [TOPO_NCOUNTERS] */
 static int *g_counters_host_pin   = NULL;  /* [TOPO_NCOUNTERS] pinned host staging for truly async D2H counter readback */
 static int  g_counters_host_fb[TOPO_NCOUNTERS]; /* fallback if pinned alloc fails */
@@ -770,13 +770,18 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
      * kernel above: a retained attachment changes which bucket a particle belongs to
      * after its key has been computed.  All six passes below run in-order on the default
      * execution space, so one fence after topo_scatter suffices before host reads tsta[ntl]. */
+    if(ntl <= 0) {return 2;}
+    int *bad = g_counters_dev + TOPO_CTR_BUCKET_BAD;
     try {
         Kokkos::parallel_for(g_lbl_topo_zero_counts, Kokkos::RangePolicy<>(dp_ex, 0, ntl), KOKKOS_LAMBDA(int t) {
             dcnt[t] = 0;
             tcur[t] = 0;
+            if(t == 0) {*bad = 0;}
         });
         Kokkos::parallel_for(g_lbl_topo_count_buckets, Kokkos::RangePolicy<>(dp_ex, 0, npart), KOKKOS_LAMBDA(int i) {
-            Kokkos::atomic_fetch_add(&dcnt[pt[i]], 1);
+            const int leaf = pt[i];
+            if(leaf >= 0 && leaf < ntl) {Kokkos::atomic_fetch_add(&dcnt[leaf], 1);}
+            else {Kokkos::atomic_exchange(bad, 1);}
         });
         /* The counts are read on the host (the range-by-range sort below) and by later device passes, so they are
          * published to the shared array with plain stores once accumulated. */
@@ -797,11 +802,17 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
         /* Kernel 3: scatter -- each particle takes its slot in its topleaf's
          * range via atomic_fetch_add into tcur[]. */
         Kokkos::parallel_for(g_lbl_topo_scatter, Kokkos::RangePolicy<>(dp_ex, 0, npart), KOKKOS_LAMBDA(int i) {
-            int leaf = pt[i];
+            const int leaf = pt[i];
+            if(leaf < 0 || leaf >= ntl) {return;}
             int slot = Kokkos::atomic_fetch_add(&tcur[leaf], 1);
             sidx[tsta[leaf] + slot] = i;
         });
-        dp_ex.fence(g_lbl_topo_dp_fence);
+        int invalid = 0;
+        if(topo_counters_get(dp_ex, TOPO_CTR_BUCKET_BAD, &invalid, 1, g_lbl_topo_dp_fence) != 0) {return 2;}
+        if(invalid) {
+            printf("gpu_topology_build: rank %d found a particle assigned outside %d top leaves\n", ThisTask, ntl);
+            return 2;
+        }
     } catch(const std::exception &e) {
         printf("gpu_topology_build: topo_scatter pipeline failed: %s\n", e.what());
         topo_drain_or_abort(dp_ex, g_lbl_topo_dp_recover, "topo_scatter");
