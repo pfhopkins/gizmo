@@ -1123,6 +1123,7 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates);
  * runs that host loop.  A decline never leaves partial results behind. */
 struct domain_particle_record;   /* domain/domain_cost_functions.h */
 int  gpu_domain_device_storage_active(void);                                          /* 1 if discrete GPU-accessible particle storage is active */
+int gpu_domain_find_closest_eligible_gas(int ngas, double px, double py, double pz, int *best_j_out);
 int  gpu_domain_takes(long long n);                                                   /* 1 if the device data plane takes a pass over n particles */
 int  gpu_domain_peano_keys(peanokey *key_out, int n);                                 /* key_out[i] = domain_peano_key(i), i < n */
 void gpu_domain_topnodes_invalidate(void);                                            /* invalidate cached device TopNodes walk table */

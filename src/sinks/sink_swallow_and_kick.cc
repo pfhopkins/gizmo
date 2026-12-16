@@ -312,51 +312,54 @@ void spawn_sink_wind_feedback(void)
             if(sink_eligible_to_spawn)
             {
                 int dummy_gas_tag = -1;
-                double r2 = MAX_REAL_NUMBER;
                 const double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
                 const int ng = N_gas;
-#ifdef _OPENMP
-                if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ng))
+                if(!gpu_domain_find_closest_eligible_gas(ng, px, py, pz, &dummy_gas_tag))
                 {
-                    const int nthr = omp_get_max_threads();
-                    std::vector<double> t_r2((size_t) nthr, MAX_REAL_NUMBER);
-                    std::vector<int> t_idx((size_t) nthr, -1);
-#pragma omp parallel num_threads(nthr)
+                    double r2 = MAX_REAL_NUMBER;
+#ifdef _OPENMP
+                    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ng))
                     {
-                        const int tid = omp_get_thread_num();
-                        double best_r2 = MAX_REAL_NUMBER;
-                        int best_j = -1;
-#pragma omp for schedule(static)
-                        for(int j = 0; j < ng; j++) /* find the closest gas particle on the domain to act as the dummy */
+                        const int nthr = omp_get_max_threads();
+                        std::vector<double> t_r2((size_t) nthr, MAX_REAL_NUMBER);
+                        std::vector<int> t_idx((size_t) nthr, -1);
+#pragma omp parallel num_threads(nthr)
                         {
-                            if(P[j].Type == 0 && P[j].Mass > 0 && CellP[j].Density > 0 && CellP[j].recent_refinement_flag == 0)
+                            const int tid = omp_get_thread_num();
+                            double best_r2 = MAX_REAL_NUMBER;
+                            int best_j = -1;
+#pragma omp for schedule(static)
+                            for(int j = 0; j < ng; j++) /* find the closest gas particle on the domain to act as the dummy */
                             {
-                                const double dx = P[j].Pos[0] - px, dy = P[j].Pos[1] - py, dz = P[j].Pos[2] - pz;
-                                const double dx2 = dx * dx + dy * dy + dz * dz;
-                                if(dx2 < best_r2) {best_r2 = dx2; best_j = j;}
+                                if(P[j].Type == 0 && P[j].Mass > 0 && CellP[j].Density > 0 && CellP[j].recent_refinement_flag == 0)
+                                {
+                                    const double dx = P[j].Pos[0] - px, dy = P[j].Pos[1] - py, dz = P[j].Pos[2] - pz;
+                                    const double dx2 = dx * dx + dy * dy + dz * dz;
+                                    if(dx2 < best_r2) {best_r2 = dx2; best_j = j;}
+                                }
+                            }
+                            t_r2[(size_t) tid] = best_r2;
+                            t_idx[(size_t) tid] = best_j;
+                        }
+                        for(int t = 0; t < nthr; t++) {
+                            if(t_idx[(size_t) t] >= 0 && (t_r2[(size_t) t] < r2 || (t_r2[(size_t) t] == r2 && (dummy_gas_tag < 0 || t_idx[(size_t) t] < dummy_gas_tag)))) {
+                                r2 = t_r2[(size_t) t];
+                                dummy_gas_tag = t_idx[(size_t) t];
                             }
                         }
-                        t_r2[(size_t) tid] = best_r2;
-                        t_idx[(size_t) tid] = best_j;
                     }
-                    for(int t = 0; t < nthr; t++) {
-                        if(t_idx[(size_t) t] >= 0 && (t_r2[(size_t) t] < r2 || (t_r2[(size_t) t] == r2 && (dummy_gas_tag < 0 || t_idx[(size_t) t] < dummy_gas_tag)))) {
-                            r2 = t_r2[(size_t) t];
-                            dummy_gas_tag = t_idx[(size_t) t];
-                        }
-                    }
-                }
-                else
+                    else
 #endif
-                {
-                    for(int j = 0; j < ng; j++) /* find the closest gas particle on the domain to act as the dummy */
                     {
-                        if(P[j].Type==0)
+                        for(int j = 0; j < ng; j++) /* find the closest gas particle on the domain to act as the dummy */
                         {
-                            if((P[j].Mass>0) && (CellP[j].Density>0) && (CellP[j].recent_refinement_flag==0))
+                            if(P[j].Type==0)
                             {
-                                double dx2=(P[j].Pos[0]-px)*(P[j].Pos[0]-px) + (P[j].Pos[1]-py)*(P[j].Pos[1]-py) + (P[j].Pos[2]-pz)*(P[j].Pos[2]-pz);
-                                if(dx2 < r2) {r2=dx2; dummy_gas_tag=j;}
+                                if((P[j].Mass>0) && (CellP[j].Density>0) && (CellP[j].recent_refinement_flag==0))
+                                {
+                                    double dx2=(P[j].Pos[0]-px)*(P[j].Pos[0]-px) + (P[j].Pos[1]-py)*(P[j].Pos[1]-py) + (P[j].Pos[2]-pz)*(P[j].Pos[2]-pz);
+                                    if(dx2 < r2) {r2=dx2; dummy_gas_tag=j;}
+                                }
                             }
                         }
                     }

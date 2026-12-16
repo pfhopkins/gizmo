@@ -26,6 +26,13 @@
 extern "C" {
 #endif
 
+/* Apply a sorted slot map and publish the final links for the touched slots.
+ * Returns 1 on success, 0 on decline, -1 after a failed mutating launch. */
+int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, int npairs,
+                                int part_scan_end, int pseudo_base, int n_pseudo,
+                                int n_local, int n_foreign, int max_nodes,
+                                const int *slot_indices, const int *slot_next_vals, int nslots);
+
 /* Bitflag pass.  Three GPU parallel_for waves up father_soa:
  *   1. BITFLAG_TOPLEVEL              from each DomainNodeIndex[i]
  *   2. BITFLAG_INTERNAL_TOPLEVEL     from parent of each DomainNodeIndex[i]

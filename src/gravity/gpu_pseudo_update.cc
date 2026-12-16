@@ -2050,6 +2050,123 @@ extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *
     mirror_put_imported_node(m, no, rec, All.TreeNodeIndexBase, MaxNodes);
 }
 
+static KOKKOS_INLINE_FUNCTION int remap_walk_link(int v, const int *keys, const int *vals, int count)
+{
+    if(v < keys[0] || v > keys[count - 1]) {return v;}
+    if(count <= 8) {
+        for(int k = 0; k < count; k++) {if(keys[k] == v) {return vals[k];}}
+        return v;
+    }
+    int lo = 0, hi = count - 1;
+    while(lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if(keys[mid] == v) {return vals[mid];}
+        if(keys[mid] < v) {lo = mid + 1;}
+        else {hi = mid - 1;}
+    }
+    return v;
+}
+
+extern "C" int gpu_tree_remap_walk_pointers(const int *keys, const int *vals, int npairs,
+                                          int part_scan_end, int pseudo_base, int n_pseudo,
+                                          int n_local, int n_foreign, int max_nodes,
+                                          const int *slot_indices, const int *slot_next_vals, int nslots)
+{
+    auto *soa = gpu_gravity_tree_soa();
+    const int cap = gpu_gravity_tree_capacity();
+    if(!gpu_domain_device_storage_active() || !force_tree_global_topology_valid() ||
+       !soa || !Nextnode || soa->nextnode_aux != Nextnode || !soa->nextnode || !soa->sibling ||
+       part_scan_end > pseudo_base || n_pseudo > soa->nextnode_aux_size - pseudo_base ||
+       n_local > cap || (n_foreign > 0 && n_foreign > cap - max_nodes)) {return 0;}
+
+    /* Locally owned pseudo slots need not have initialized links. Apply the
+     * host repair's ownership test with the current device mirror. */
+    const int *owners = nullptr;
+    if(npairs > 0 && n_pseudo > 0) {
+        if(!DomainTask || gpu_peano_walk_acquire() != 0) {return 0;}
+        owners = gpu_peano_walk_domain_task();
+        if(!owners) {return 0;}
+    }
+
+    int *lists = static_cast<int *>(gizmo_gpu_alloc_device(2 * (size_t)(npairs + nslots) * sizeof(int),
+                                                         "tree_remap_slots"));
+    if(!lists) {return 0;}
+    int *d_vals = lists + npairs;
+    int *d_slots = d_vals + npairs;
+    int *d_next = d_slots + nslots;
+    const gizmo_gpu_copy_region regions[] = {
+        {d_slots, slot_indices, (size_t)nslots * sizeof(int)},
+        {d_next, slot_next_vals, (size_t)nslots * sizeof(int)},
+        {lists, keys, (size_t)npairs * sizeof(int)},
+        {d_vals, vals, (size_t)npairs * sizeof(int)}
+    };
+    if(!gizmo_gpu_copy_to_device_staged_batch(regions, npairs > 0 ? 4 : 2)) {
+        gizmo_gpu_free_device(lists);
+        return 0;
+    }
+
+    int *const next = Nextnode;
+    int *const node_next = soa->nextnode;
+    int *const node_sibling = soa->sibling;
+    NODE *const local_aos = gpu_gravity_tree_host_aos_stale() ? nullptr : Nodes_base;
+    NODE *const foreign_aos = let_foreign_aos_is_lazy() ? nullptr : Nodes_base;
+    const int me = ThisTask;
+    using Exec = Kokkos::DefaultExecutionSpace;
+    const Exec exec;
+    try {
+        if(npairs > 0) {
+            const int64_t node_begin = (int64_t)part_scan_end + n_pseudo;
+            Kokkos::parallel_for("tree_remap_walk_links",
+                Kokkos::RangePolicy<Exec, Kokkos::IndexType<int64_t>>(exec, 0, node_begin + n_local + n_foreign),
+                KOKKOS_LAMBDA(int64_t i) {
+                    if(i < node_begin) {
+                        int k = (int)i;
+                        if(k >= part_scan_end) {
+                            const int leaf = k - part_scan_end;
+                            if(owners[leaf] == me) {return;}
+                            k = pseudo_base + leaf;
+                        }
+                        const int old = next[k];
+                        const int mapped = remap_walk_link(old, lists, d_vals, npairs);
+                        if(mapped != old) {next[k] = mapped;}
+                    } else {
+                        const int j = (int)(i - node_begin);
+                        const bool local = j < n_local;
+                        const int k = local ? j : max_nodes + (j - n_local);
+                        auto *aos = local ? local_aos : foreign_aos;
+                        const int old_next = node_next[k], old_sibling = node_sibling[k];
+                        const int new_next = remap_walk_link(old_next, lists, d_vals, npairs);
+                        const int new_sibling = remap_walk_link(old_sibling, lists, d_vals, npairs);
+                        /* Touch only changed AoS records and leave the unwritten
+                         * ranges for their lazy readers. */
+                        if(new_next != old_next) {
+                            node_next[k] = new_next;
+                            if(aos) {aos[k].u.d.nextnode = new_next;}
+                        }
+                        if(new_sibling != old_sibling) {
+                            node_sibling[k] = new_sibling;
+                            if(aos) {aos[k].u.d.sibling = new_sibling;}
+                        }
+                    }
+                });
+        }
+        /* The batch's exact final slot links supersede their mapped original links. */
+        Kokkos::parallel_for("tree_remap_walk_slots", Kokkos::RangePolicy<Exec>(exec, 0, nslots),
+            KOKKOS_LAMBDA(int q) {
+                const int slot = d_slots[q];
+                if(slot >= 0 && slot < pseudo_base) {next[slot] = d_next[q];}
+            });
+        exec.fence("tree_remap_walk_pointers");
+    } catch(...) {
+        gizmo_request_controlled_stop(7713, "tree link remap failed after mutating launch", __FILE__, __LINE__, __FUNCTION__);
+        gizmo_gpu_free_device(lists);
+        return -1;
+    }
+    const int error = gizmo_gpu_check_last_error("tree_remap_walk_pointers", nslots);
+    gizmo_gpu_free_device_unfenced(lists);
+    return error ? -1 : 1;
+}
+
 extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)
 {
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();

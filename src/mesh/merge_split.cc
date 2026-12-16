@@ -1848,7 +1848,7 @@ namespace {
  * This batch composes any sequence of swap(a, b) and remove(r) operations into
  * a sparse target-value map F(old) -> new plus exact per-slot Nextnode values
  * next_cur[x] for every touched particle slot x in S, keeping Father[] and
- * source_reach_map updated immediately.  On flush(), one OpenMP linear pass
+ * source_reach_map updated immediately. On flush(), one parallel pass
  * over Nextnode[0..part_scan_end), pseudo-particle Nextnode[TreeParticleSlots..
  * TreeParticleSlots+NTopleaves), local Nodes_base[0..Numnodestree), and foreign
  * Nodes_base[MaxNodes..MaxNodes+Numforeignnodes) applies F(v) with a fast
@@ -1896,6 +1896,7 @@ struct TreeRearrangeBatch {
         SlotEntry e;
         e.slot = s;
         e.map_val = s;
+        /* Device walk-link updates are fenced before returning, including a prior flush. */
         const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
         const int *next_src = (hv && hv->nextnode && s >= 0 && s < hv->tree_slots) ? hv->nextnode : Nextnode;
         e.next_cur = (next_src && s >= 0 && s < All.TreeParticleSlots) ? eval_map(next_src[s]) : -1;
@@ -1974,11 +1975,29 @@ struct TreeRearrangeBatch {
             }
         }
 
+        std::sort(active.begin(), active.end(),
+                  [](const MapPair &x, const MapPair &y) {return x.key < y.key;});
+        if(gpu_domain_device_storage_active()) {
+            /* A swap can add two entries when the batch is one below its flush threshold. */
+            int keys[AUTO_FLUSH_SLOTS + 1], vals[AUTO_FLUSH_SLOTS + 1];
+            int slot_indices[AUTO_FLUSH_SLOTS + 1], slot_next_vals[AUTO_FLUSH_SLOTS + 1];
+            for(size_t k = 0; k < active.size(); k++) {keys[k] = active[k].key; vals[k] = active[k].val;}
+            for(size_t k = 0; k < slots.size(); k++) {slot_indices[k] = slots[k].slot; slot_next_vals[k] = slots[k].next_cur;}
+            const int rc = gpu_tree_remap_walk_pointers(keys, vals, (int) active.size(), part_scan_end,
+                                                       All.TreeParticleSlots, NTopleaves, Numnodestree, Numforeignnodes,
+                                                       MaxNodes, slot_indices, slot_next_vals, (int) slots.size());
+            if(rc != 0) {
+                /* The canonical arrays own the next host view. A failed mutating launch
+                 * requests a controlled stop, since the host cannot replay the remap. */
+                mode_b_host_tree_invalidate();
+                slots.clear();
+                return;
+            }
+        }
+
         if(!active.empty()) {
             let_ensure_foreign_aos_materialized();
             gpu_gravity_tree_ensure_host_aos("merge_split_rearrange");   /* the scan below reads the local node links */
-            std::sort(active.begin(), active.end(),
-                      [](const MapPair &x, const MapPair &y) {return x.key < y.key;});
             const MapPair *pairs = active.data();
             const int npairs = (int) active.size();
             const int min_k = pairs[0].key;
@@ -2247,11 +2266,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
     int post_launch_gpu_err = 0;
+    int gpu_loop_handled = !do_loop_check;
     if(do_loop_check)
     {
-        int gpu_loop_handled = 0;
 #ifndef CHIMES
-        if(!repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
+        if(gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
         {
             std::vector<int> gas_bad, ng_gas;
             int n_gas_bad = 0, n_ng_gas = 0;
@@ -2264,6 +2283,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
             }
             int rc_find = 0;
             if(vec_ok) {
+                /* Appended P/CellP rows are writes into the same managed allocation the GPU
+                 * reads. They precede the launch on this thread and need no explicit copy. */
                 rc_find = gpu_domain_rearrange_find_type_swaps(N_gas, NumPart, gas_bad.data(), ng_gas.data(),
                                                                (int) gas_bad.size(), &n_gas_bad, &n_ng_gas);
                 if(rc_find == 2) {
@@ -2292,7 +2313,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                             if(wb) {wakeup_sidecar_mark_block_host(a >> WAKEUP_DIRTY_BLOCK_SHIFT);}
                             if(wa) {wakeup_sidecar_mark_block_host(b >> WAKEUP_DIRTY_BLOCK_SHIFT);}
                         }
-                        force_tree_swap_attachment_slots(a, b);
+                        if(repair_walk_links) {tree_batch.swap(a, b);}
+                        else {force_tree_swap_attachment_slots(a, b);}
                     }
                     if(n_pairs > 0) {flag = 1;}
                     for(int q = n_pairs; q < n_gas_bad; q++) {endrun(181170);}
@@ -2711,9 +2733,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
     MPI_Allreduce(&flag, &flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     mg_free_kept_amg_hierarchy(1); /* every task is here: before the domain or tree that follows a rearrange is built */
+    int skip_particle_prefetch = gpu_loop_handled && gpu_scanned_dead && count_elim == 0;
     if(flag_sum) {reconstruct_timebins();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-        if(repair_walk_links) {hermite_local_sources_rebuild();}   /* the indices moved under a standing tree; otherwise a build follows and lists them */
+        if(repair_walk_links) {
+            hermite_local_sources_rebuild();   /* the indices moved under a standing tree */
+            if(NTask > 1) {skip_particle_prefetch = 0;}   /* the host scanned P to rebuild the source list */
+        }
 #endif
     }
     /* Slots moved and the walk links were not repaired with them (no MAINTAIN_TREE_IN_REARRANGE, or a caller that
@@ -2727,7 +2753,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(flag || identity_changed) {nlr_mode_b_sym_step_cache_invalidate();}
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
     wakeup_sidecar_shrink_numpart_host(orig_numpart, NumPart);
-    if((flag || identity_changed) && !tree_rebuilt_before_next_walk) {gpu_particles_arena_prefetch_to_device();}
+    /* Device scans leave existing particle pages resident. Appended rows can migrate on
+     * demand if the scans or swaps did not touch them. */
+    if((flag || identity_changed) && !tree_rebuilt_before_next_walk && !skip_particle_prefetch) {
+        gpu_particles_arena_prefetch_to_device();
+    }
 }
 
 

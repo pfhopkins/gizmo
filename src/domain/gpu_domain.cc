@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <type_traits>
 #include <vector>
@@ -218,6 +219,45 @@ static bool dd_swap_records_async(const char *tag, Rec *base, const int *a, cons
         memcpy(ptr + ob, &ta, sizeof(W));
     });
 }
+
+struct ClosestEligibleGas {
+    struct value_type {
+        double r2;
+        int index;
+        double runner_up_r2;
+    };
+
+    const particle_data *particles;
+    const gas_cell_data *cells;
+    double px, py, pz;
+
+    KOKKOS_INLINE_FUNCTION void init(value_type &best) const {best = {DBL_MAX, -1, DBL_MAX};}
+    KOKKOS_INLINE_FUNCTION void join(value_type &best, const value_type &candidate) const
+    {
+        if(candidate.r2 < best.r2 || (candidate.r2 == best.r2 && candidate.index < best.index)) {
+            const double previous = best.r2;
+            best = candidate;
+            if(previous < best.runner_up_r2) {best.runner_up_r2 = previous;}
+        } else if(candidate.r2 < best.runner_up_r2) {
+            best.runner_up_r2 = candidate.r2;
+        }
+    }
+
+    KOKKOS_INLINE_FUNCTION void operator()(int j, value_type &best) const
+    {
+        const auto &p = particles[j];
+        const auto &cell = cells[j];
+        if(p.Type == 0 && p.Mass > 0 && cell.Density > 0 && cell.recent_refinement_flag == 0) {
+            const double dx = p.Pos[0] - px, dy = p.Pos[1] - py, dz = p.Pos[2] - pz;
+#if defined(__CUDA_ARCH__)
+            const double r2 = __dadd_rn(__dadd_rn(__dmul_rn(dx, dx), __dmul_rn(dy, dy)), __dmul_rn(dz, dz));
+#else
+            const double r2 = dx * dx + dy * dy + dz * dz;
+#endif
+            join(best, {r2, j, DBL_MAX});
+        }
+    }
+};
 
 /* Single-pass scan for dead particles (Mass <= 0 || !isfinite(Mass)):
  * v[0] = smallest dead index (init n), v[1] = dead count in [0, ngas), v[2] = dead count in [ngas, n). */
@@ -1386,6 +1426,33 @@ int gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, in
     return 1;
 }
 
+
+int gpu_domain_find_closest_eligible_gas(int ngas, double px, double py, double pz, int *best_j_out)
+{
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    return 0;
+#endif
+    if(ngas < 256 || !best_j_out || !P || !CellP || !gpu_domain_device_storage_active()) {return 0;}
+
+    /* These live shared records need no All mirror. The launch sees prior host writes and
+     * the scalar reduction completes before the caller resumes spawning on the host. */
+    ClosestEligibleGas::value_type best;
+    try {
+        Kokkos::parallel_reduce("gpu_domain_closest_eligible_gas", Kokkos::RangePolicy<DdExec>(0, ngas),
+                                ClosestEligibleGas{P, CellP, px, py, pz}, best);
+    } catch(...) {dd_recover(); return 0;}
+    if(gizmo_gpu_check_last_error("gpu_domain_closest_eligible_gas", ngas)) {return 0;}
+    /* Some host compilers contract the sum of squares. Keep the original host result
+     * if rounding could alter the distance cutoff or the order of the first two
+     * candidates. The bound covers both evaluations of the nonnegative sum. */
+    const double cutoff = MAX_REAL_NUMBER;
+    const double tolerance = 8 * (DBL_EPSILON * best.r2 + DBL_MIN);
+    if(best.index >= 0 &&
+       (fabs(best.r2 - cutoff) <= tolerance ||
+        (best.r2 < cutoff && best.runner_up_r2 - best.r2 <= tolerance))) {return 0;}
+    *best_j_out = best.r2 < cutoff ? best.index : -1;
+    return 1;
+}
 
 int gpu_domain_rearrange_find_type_swaps(int ngas, int n, int *gas_bad_out, int *nongas_gas_out,
                                          int max_swaps, int *n_gas_bad_out, int *n_nongas_gas_out)

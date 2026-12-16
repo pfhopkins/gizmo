@@ -3,6 +3,8 @@
 #ifndef GIZMO_GPU_DOMAIN_H
 #define GIZMO_GPU_DOMAIN_H
 
+int gpu_domain_find_closest_eligible_gas(int ngas, double px, double py, double pz, int *best_j_out);
+
 #include <vector>
 
 constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
