@@ -24,6 +24,11 @@ int  gpu_domain_exchange_encode(const struct DomainMigrationSlice *sends, int ns
 int  gpu_domain_exchange_decode(int nrecvs, const unsigned char *window_recv);
 /* Copy the received keys to the host once, after the last round. */
 int  gpu_domain_exchange_recv_keys(peanokey *gas_dst, int nrecv_gas, peanokey *other_dst, int nrecv_other);
+/* Full decomposition has retired the tree and drained particle users. Try a
+ * fresh device-preferred managed buffer, preserving the prefix and zeroing its tail. */
+void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix, const char *label, size_t arena_bytes);
+int resize_particle_storage_at_domain_boundary(int new_maxpart);
+
 /* Fallback pack reusing the export order a declined direct exchange already left on the device.
  * Returns 0 (untouched) if that order is not current for (n, count_togo). */
 int  gpu_domain_pack_exports_reusing_order(int n, long count_togo, long count_togo_gas,

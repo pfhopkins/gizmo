@@ -1001,6 +1001,43 @@ int gpu_domain_exchange_recv_keys(peanokey *gas_dst, int nrecv_gas, peanokey *ot
            (!nrecv_other || gizmo_gpu_copy_from_device_staged(other_dst, keys + nrecv_gas, (size_t) nrecv_other * sizeof(peanokey)));
 }
 
+void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix, const char *label, size_t arena_bytes)
+{
+#ifdef KOKKOS_ENABLE_HIP
+    if(!src || prefix < (4ULL << 20) || gizmo_gpu_memory_is_host_coherent() ||
+       !gizmo_particle_storage_device_reads_in_place() || !gizmo_gpu_let_hbm_fits(bytes)) {return nullptr;}
+
+    int device = 0;
+    if(hipGetDevice(&device) != hipSuccess) {(void) hipGetLastError(); return nullptr;}
+    /* The allocator applies placement without touching the fresh pages. Confirm
+     * the new capacity still qualifies for the device policy before committing HBM. */
+    auto *fresh = static_cast<unsigned char *>(gpu_particles_uvm_alloc_zero_tail(bytes, bytes, label, arena_bytes));
+    if(!fresh) {return nullptr;}
+    int preferred = hipCpuDeviceId;
+    if(hipMemRangeGetAttribute(&preferred, sizeof(preferred), hipMemRangeAttributePreferredLocation,
+                               fresh, bytes) != hipSuccess || preferred != device)
+      {
+        (void) hipGetLastError();
+        gpu_particles_uvm_free(fresh);
+        return nullptr;
+      }
+    const auto stream = Kokkos::DefaultExecutionSpace().hip_stream();
+    const bool submitted = hipMemPrefetchAsync(fresh, bytes, device, stream) == hipSuccess &&
+                           (prefix == bytes || hipMemsetAsync(fresh + prefix, 0, bytes - prefix, stream) == hipSuccess) &&
+                           hipMemcpyAsync(fresh, src, prefix, hipMemcpyDeviceToDevice, stream) == hipSuccess;
+    if(!submitted) {(void) hipGetLastError();}
+    if(hipStreamSynchronize(stream) != hipSuccess)
+      {
+        gizmo_fatal_hard_exit_reviewed(90032008, "domain capacity migration: HIP stream failed", __FILE__, __LINE__, __FUNCTION__);
+      }
+    if(submitted) {return fresh;}
+    gpu_particles_uvm_free(fresh);
+#else
+    (void) src; (void) bytes; (void) prefix; (void) label; (void) arena_bytes;
+#endif
+    return nullptr;
+}
+
 void gpu_domain_release_mpi_direct(void)
 {
     dd_buf_free(g_topwalk);
