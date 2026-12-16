@@ -13,3 +13,6 @@ dense gas every deposit has 21 to 192 receivers, all within 1.3 pc of the star; 
 and the star-side budget to 1e-12 in every step; the first deposit in the thin gas has 21 to 192 receivers; the step traces close.
 
 The reference is the density loop's own target for stars (64 neighbours, 32 to 96 accepted), not a stored run.
+
+Record (2026-12-16, one run each, 2 ranks): with the fix 56 to 64 receivers deep in the dense gas, farthest 1.000 pc. Without the
+fix (same test on caa7f3c8d) 3204 to 3520 receivers out to 3.83 pc: the receiver check fails, the other four pass.
