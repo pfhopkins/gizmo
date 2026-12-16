@@ -139,7 +139,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
                                  double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
                                  double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return,
                                  struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0)
+                                 const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr)
 {
     int j, jp, niter;
     double Tlow, Thi, flow, fhi, t, gJH0ne, gJHe0ne, gJHepne, logT_input, rho_input, ne_input, neold, nenew;
@@ -152,14 +152,14 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     if(logT <= tables->cooling->Tmin)
     {
         nH0 = 1.0; nHe0 = yhelium(target, pp); nHp = 0; nHep = 0; nHepp = 0; n_elec = 1.e-22;
-        *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
+        *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec; if(ne_map_out) {*ne_map_out=n_elec;}
         *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, 0, target, pp, cell);
         return 0;
     }
     if(logT >= tables->cooling->Tmax)
     {
         nH0 = 0; nHe0 = 0; nHp = 1.0; nHep = 0; nHepp = yhelium(target, pp); n_elec = nHp + 2.0 * nHepp;
-        *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
+        *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec; if(ne_map_out) {*ne_map_out=n_elec;}
         *mu_guess=Get_Gas_Mean_Molecular_Weight_mu(pow(10.,logT), rho, nH0_guess, ne_guess, 1.e3, target, pp, cell);
         return 0;
     }
@@ -189,6 +189,8 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     n_elec = *ne_guess; if(!isfinite(n_elec)) {n_elec=1;}
     neold = n_elec; niter = 0;
     double dt = 0, fac_noneq_cgs = 0, necgs = n_elec * nHcgs, ne_lower=0, ne_upper=2.;
+    double ne_x_prev = 0, ne_resid_prev = 0; /* previous iterate and its residual g(x)-x, for the secant step below */
+    double ne_map_last = n_elec; /* the undamped map g(x) at the last iterate, reported through ne_map_out */
     int bisection_mode=0;
     if(target >= 0) {dt = get_particle_timestep_in_physical(target, pp);}
 #ifdef TRANSPORT_SUBCYCLE_COOLING
@@ -251,6 +253,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #endif
 #endif
 
+    double damped_err_old = 0.0;
     int converged = 0;
     do
     {
@@ -348,6 +351,8 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         }
 #endif
 #endif
+        const double ne_resid = n_elec - neold; /* residual F(x) = g(x) - x of the fixed point at this iterate */
+        ne_map_last = n_elec;
 
         if(n_elec > neold) {ne_lower = DMAX(neold, ne_lower);}
         if(n_elec < neold) {ne_upper = DMIN(neold, ne_upper);}
@@ -358,8 +363,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
             else {nenew = 0.5*(ne_upper + neold); ne_lower = neold;}
         } else {
             nenew = 0.5 * (n_elec + neold);
-            if(niter>30 && (fabs(n_elec - neold) > 0.6 * error_old) && (nenew > nenew_tolmin)) { bisection_mode = 1;}
+            if(niter>30 && (fabs(n_elec - neold) > 0.6 * damped_err_old) && (nenew > nenew_tolmin)) { bisection_mode = 1;}
         }
+        damped_err_old = fabs(nenew - neold);
 
         n_elec = nenew;
         if(!isfinite(n_elec)) {n_elec=1;}
@@ -367,6 +373,18 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 
         double dneTHhold = DMAX(n_elec*0.01 , nenew_tolmin);
         if(fabs(n_elec - neold) < dneTHhold) { converged = 1; break; }
+
+        /* Not converged. The damped step above stays the acceptance test, and what it returns on convergence, exactly as
+           before; only the next iterate changes. The damped fixed point closes the residual by about half per pass when
+           g'(x) is small, which takes 6-8 passes from a cold guess, so take a secant step on the same residual through the
+           two most recent iterates instead whenever it lands strictly inside the bracket and the residual is shrinking. */
+        if(!bisection_mode && niter > 1 && ne_resid != ne_resid_prev && fabs(ne_resid) < fabs(ne_resid_prev))
+        {
+            const double ne_secant = neold - ne_resid * (neold - ne_x_prev) / (ne_resid - ne_resid_prev);
+            if(ne_secant > ne_lower && ne_secant < ne_upper) {n_elec = ne_secant; necgs = n_elec * nHcgs;}
+        }
+        ne_x_prev = neold; ne_resid_prev = ne_resid;
+        (void)error_old;
 
 #if !defined(__HIP_DEVICE_COMPILE__)
         /* On AMD ROCm 7.0.2 (Clang 20, gfx90a), a divergent in-loop hostcall printf here creates
@@ -379,6 +397,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     }
     while(niter < MAXITER);
 
+    /* The value returned is the damped step, which on a one-pass convergence sits halfway between the guess and the map; a
+       caller repeating the solve at a nearby temperature does better to start the next one from the undamped map. */
+    if(ne_map_out) {*ne_map_out = ne_map_last;}
     if(!converged) {printf("failed to converge in find_abundances_and_rates(): logT_input=%g  rho_input=%g  ne_input=%g n_elec=%g neold=%g niter=%d target=%d ID=%ld shieldfac=%g cooling_return=%d\n", logT_input, rho_input, ne_input, n_elec, neold, niter, target, (long)(long long)target, shieldfac, return_cooling_mode); endrun(13);}
 
     *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
@@ -427,9 +448,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #if defined(EOS_SUBSTELLAR_ISM)
 KOKKOS_INLINE_FUNCTION
 double convert_temp_to_u_impl(double temp, double rho, int target, double *cv, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0) {
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double *ne_map_out = nullptr) {
     double dummy;
-    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, &dummy, &dummy, &dummy,&dummy, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt);
+    find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne, nH0, nHp, nHe0, nHep, nHepp, mu, &dummy, &dummy, &dummy,&dummy, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, ne_map_out);
     double X = HYDROGEN_MASSFRAC, Y = 1. - X, Z = 0, fmol = 0;
 #ifdef METALS
     if (target >= 0) {
@@ -492,40 +513,61 @@ static inline __attribute__((noinline)) KOKKOS_FUNCTION
 KOKKOS_INLINE_FUNCTION
 #endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0) {
-    double dT = 1e100, dT_old = 1e100, du=1e100, du_old=1e100, temp = 0.9 * u * PROTONMASS_CGS / BOLTZMANN_CGS, cv, u_from_temp;
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double temp_guess_opt = -1.0, int *converged_opt = nullptr) {
+    if(converged_opt) {*converged_opt = 0;}
+    double du=1e100, du_prev=0, temp_prev=0, temp = 0.9 * u * PROTONMASS_CGS / BOLTZMANN_CGS, cv, u_from_temp;
     double temp_min_0 = DMAX(DMIN(1.e-3,pow(10.,tables->cooling->Tmin)), 0.1*temp), temp_max_0=DMIN(DMAX(1.e12,pow(10.,tables->cooling->Tmax)),temp*10), temp_min=temp_min_0, temp_max=temp_max_0;
-    if(target >= 0) { temp = cell[target].gas_temperature_at_u(u / UNIT_SPECEGY_IN_CGS); } /* same relation the cache owns */
+    if(temp_guess_opt > 0) { temp = temp_guess_opt; } /* a caller's seed, e.g. a nearby inversion within the same cooling solve */
+    else if(target >= 0) { temp = cell[target].gas_temperature_at_u(u / UNIT_SPECEGY_IN_CGS); } /* same relation the cache owns */
     else            { temp = u * PROTONMASS_CGS / BOLTZMANN_CGS; }
     temp = DMIN(DMAX(temp,temp_min),temp_max);
     const double tolerance = 1e-4;
-    double dummy;
-    int iter = 0, bisection = 0;
+    /* Safeguarded secant on du(T) = u(T) - u: Newton with the frozen-composition cv first, then secant steps through the two
+       most recent trials, with a bisection step whenever the secant leaves the bracket or |du| has failed to halve twice in a
+       row. The acceptance test, its tolerance, and the returns at the bounds are those this inversion has always had.
+       Each trial solves the abundances starting from the previous trial's, and that solve accepts its first damped step once
+       it moves n_e by less than 1%, so the electron fraction a trial sees can still be relaxing -- by about half per trial
+       where the electron map is slow (collisional ionization feeding back on itself near 2e4 K) -- and u(T) as successive
+       trials see it drifts by more than the tolerance. Two things follow:
+       - each trial seeds its abundance solve with the undamped map g(n_e) of the previous one rather than its half-relaxed
+         damped value, which removes most of that lag; only the starting guess of the solve changes;
+       - a bracket bound set by an early trial can still end up on the wrong side of the settled root. A permanent bisection
+         used to squeeze onto it until the bracket collapsed in floating point, some 40 trials later -- the dominant cost of
+         the slowest cells. Here, once the bracket has shrunk below 1e-6 of T without converging, the bound the root lies
+         beyond is moved out by a factor 1.25, at most max_reopen times. After that, or after max_mixed trials, bisection is
+         permanent and a collapse returns the bound as it always has, so the loop still ends well inside MAXITER. */
+    const int max_reopen = 3, max_mixed = 40;
+    int iter = 0, n_slow = 0, n_reopen = 0;
+    double ne_map = -1;
     do {
-        u_from_temp = convert_temp_to_u_impl(temp, rho, target, &cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt);
-        du_old = du;
+        if(iter > 0 && ne_map > 0 && isfinite(ne_map)) {*ne = ne_map;}
+        u_from_temp = convert_temp_to_u_impl(temp, rho, target, &cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, tables, rt_ion_sums_opt, local_gammamult_opt, &ne_map);
         du = u_from_temp - u;
-        if(fabs(du) <= tolerance * u) {break;} // return the temperature and abundances from the converged iterate
+        if(fabs(du) <= tolerance * u) {if(converged_opt) {*converged_opt = 1;} break;} // return the temperature and abundances from the converged iterate
         if(du > 0 && temp <= temp_min){return temp_min;}
         if(du < 0 && temp >= temp_max){return temp_max;}
         if(du > 0){temp_max = DMIN(temp, temp_max);} else {temp_min = DMAX(temp, temp_min);}
-        dT_old = dT;
-        if(iter==0){
-            dT = -du / cv;
+        const int may_reopen = (n_reopen < max_reopen) && (iter < max_mixed) && (temp_max - temp_min < 1.e-6 * temp);
+        int did_reopen = 0;
+        if(may_reopen && du < 0 && temp_max < temp_max_0) {temp_max = DMIN(1.25 * temp_max, temp_max_0); n_reopen++; n_slow = 0; did_reopen = 1;}      /* root above a stale upper bound */
+        else if(may_reopen && du > 0 && temp_min > temp_min_0) {temp_min = DMAX(temp_min / 1.25, temp_min_0); n_reopen++; n_slow = 0; did_reopen = 1;} /* root below a stale lower bound */
+        double temp_next;
+        if(did_reopen) {
+            temp_next = sqrt(temp_min * temp_max);
+        } else if(iter == 0) {
+            temp_next = DMAX(DMIN(temp - du / cv, temp_max), temp_min);
         } else {
-            dT = -du * dT_old / (du-du_old);
+            n_slow = (fabs(du) > 0.5 * fabs(du_prev)) ? (n_slow + 1) : 0;
+            temp_next = (du != du_prev) ? (temp - du * (temp - temp_prev) / (du - du_prev)) : temp;
+            if(!(temp_next > temp_min && temp_next < temp_max) || (n_slow >= 2) || (iter >= max_mixed)) {temp_next = sqrt(temp_min * temp_max); n_slow = 0;}
         }
-        if (fabs(du) > 0.5 * fabs(du_old) || bisection) {
-            bisection = 1;
-            dT = sqrt(temp_min*temp_max) - temp;
-        }
-        if(dT==0){break;}
-        temp += dT;
-        temp = DMAX(DMIN(temp,temp_max),temp_min);
+        if(temp_next == temp) {break;}
+        temp_prev = temp; du_prev = du;
+        temp = temp_next;
         iter++;
-    } while (fabs(du) > tolerance * u && iter < MAXITER);
+    } while (iter < MAXITER);
     if (iter >= MAXITER) {
-        PRINT_WARNING("Particle ID=%lld failed to converge in convert_u_to_temp. u=%g du=%g T=%g dT=%g\n", (long long)target, u, du, temp, dT); endrun(91743);
+        PRINT_WARNING("Particle ID=%lld failed to converge in convert_u_to_temp. u=%g du=%g T=%g T_prev=%g\n", (long long)target, u, du, temp, temp_prev); endrun(91743);
     }
     return DMAX(DMIN(temp,temp_max_0),temp_min_0);
 }
@@ -538,8 +580,10 @@ static inline __attribute__((noinline)) KOKKOS_FUNCTION
 KOKKOS_INLINE_FUNCTION
 #endif
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
-                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0)
+                              const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0, double temp_guess_opt = -1.0, int *converged_opt = nullptr)
 {
+    (void)temp_guess_opt; /* this inversion starts from the temperature implied by the electron-fraction guess, so a separate temperature seed is not needed */
+    if(converged_opt) {*converged_opt = 0;}
     int iter = 0;
     double temp, temp_old, temp_old_old = 0, temp_new, prefac_fun_old, prefac_fun, fac, err_old, err_new, T_bracket_errneg = 0, T_bracket_errpos = 0, T_bracket_min = 0, T_bracket_max = 1.e20, bracket_sign = 0, Lambda_filler = 0;
     double u_input = u, rho_input = rho, temp_guess;
@@ -576,7 +620,7 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
             if(bracket_sign > 0) {T_bracket_max=T_bracket_errpos; T_bracket_min=T_bracket_errneg;} else {T_bracket_max=T_bracket_errneg; T_bracket_min=T_bracket_errpos;}
         }
 
-        if((fabs(prefac_fun-prefac_fun_old) < 1.e-4) && (fabs(temp_new-temp_old)/(temp_new+temp_old) < 1.e-4)) { converged = 1; break; }
+        if((fabs(prefac_fun-prefac_fun_old) < 1.e-4) && (fabs(temp_new-temp_old)/(temp_new+temp_old) < 1.e-4)) { converged = 1; if(converged_opt) {*converged_opt = 1;} break; }
         fac = (prefac_fun-prefac_fun_old)*T_0 / (temp_old-temp_old_old);
 
         if(fac > 1) {fac = 1;}
