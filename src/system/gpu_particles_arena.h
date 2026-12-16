@@ -18,7 +18,7 @@ struct GizmoLetWindowSlice {int peer, first, end, bytes, offset;};
 struct GizmoLetMpiWindows {
     unsigned char *send[2], *recv[2];
 };
-/* Serialized by treebuild. Successful allocations live until GPU/MPI shutdown. */
+/* LET and domain exchange use these windows serially. Successful allocations live until GPU/MPI shutdown. */
 int gizmo_gpu_let_mpi_windows(struct GizmoLetMpiWindows *windows);
 int gizmo_gpu_let_hbm_fits(size_t bytes);
 

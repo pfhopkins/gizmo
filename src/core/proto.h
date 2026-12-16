@@ -1137,18 +1137,19 @@ int  gpu_domain_set_dest(const int *dest, int n);                               
 void gpu_domain_dest_invalidate(void);                                                /* particle slots moved: forget the destinations */
 int  gpu_domain_flag_exports(int n, int this_task, int grnr, uint64_t p_bytes, uint64_t g_bytes, uint64_t *bytes_out);
 int  gpu_domain_count_togo(int n, int this_task, int ntask, int grnr, int *togo, int *togo_gas);
+int  gpu_domain_export_order(int n, int ntask, const int *togo, const int *togo_gas, long count_togo, long count_togo_gas,
+                             unsigned long long *order_out, unsigned long long *slot_order);
 int  gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_gas, long count_togo, long count_togo_gas,
-                             int direct, unsigned long long *order_out,
-                             struct particle_data *part_host, struct gas_cell_data *gas_host,
-                             struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out);
+                             unsigned long long *order_out, struct particle_data *part_host, struct gas_cell_data *gas_host);
 int  gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
                                          struct particle_data **part_out, struct gas_cell_data **gas_out);
-int  gpu_domain_acquire_recv_buffers(long count_get, long count_get_gas,
-                                     struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out);
-int  gpu_domain_unpack_received(const struct particle_data *part_dev, const struct gas_cell_data *gas_dev,
-                                int gas_dst_start, long count_get_gas,
-                                int other_dst_start, long count_get_other);
-void gpu_domain_free_send_buffers(struct particle_data *part_dev, struct gas_cell_data *gas_dev);
+int  gpu_domain_update_export_order(const unsigned long long *order, int n);
+int  gpu_domain_reserve_exchange_moves(int n_moves, size_t park_bytes);
+int  gpu_domain_migration_fence(void);
+int  gpu_domain_pack_window(unsigned char *wire, int gas_offset, int key_offset,
+                            int first, int count, bool gas, const peanokey *keys, bool remapped);
+int  gpu_domain_unpack_window(const unsigned char *wire, int gas_offset, int key_offset,
+                              int dst, int count, bool gas, peanokey *keys);
 void gpu_domain_release_mpi_direct(void);
 struct GpuDeadMeta {
     int   idx;
@@ -1169,7 +1170,7 @@ struct GpuTimeBinRec {
     double      sink_mdot;
 #endif
 };
-int  gpu_domain_move_records(const int *dst, const int *src, int n_moves, int with_cells); /* 1=done, 0=declined unmutated, -1=post-launch error */
+int  gpu_domain_move_records(const int *dst, const int *src, int n_moves, int with_cells, bool direct = false, bool cells_only = false); /* 1=done, 0=declined unmutated, -1=post-launch error */
 int  gpu_domain_swap_records(const int *a, const int *b, int n_swaps, int with_cells);     /* 1=done, 0=declined unmutated, -1=post-launch error */
 int  gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, int n_gas_moves,
                                        const int *ng_dst, const int *ng_src, int n_ng_moves); /* 1=done, 0=declined unmutated, -1=post-launch error */
@@ -1183,7 +1184,7 @@ int  gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out);
 int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible);
 int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count);
 int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
-int  gpu_domain_move_range(int dst_start, int src_start, int n);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
+int  gpu_domain_move_range(int dst_start, int src_start, int n, bool direct = false);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
 void gpu_domain_release(void);                                                        /* device scratch, at the end of a decomposition */
 void gpu_domain_retire_light(void);                                                   /* retain bounded device scratch across light repartitions */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);

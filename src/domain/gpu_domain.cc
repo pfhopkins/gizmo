@@ -138,8 +138,8 @@ template <class Rec> struct DdWord {
     static constexpr int64_t count = (int64_t) (sizeof(Rec) / sizeof(type));
 };
 
-/* dst[j] = src[ord ? (ord[j] & 0xFFFFFFFF) : j] for j < n, word by word via strict-aliasing-safe memcpy. */
-template <class Rec, class Ord>
+/* Gather a word at a time using the selected slot in each order entry. */
+template <int SlotShift = 0, class Rec, class Ord>
 static bool dd_gather_records_async(const char *tag, Rec *dst, const Rec *src, int64_t n, const Ord *ord)
 {
     using W = typename DdWord<Rec>::type;
@@ -148,7 +148,7 @@ static bool dd_gather_records_async(const char *tag, Rec *dst, const Rec *src, i
     const unsigned char *s = (const unsigned char *) src;
     return dd_for_async(tag, DdIdx64(0, n * NW), KOKKOS_LAMBDA(const int64_t t) {
         const int64_t j = t / NW, w = t - j * NW;
-        const int64_t k = ord ? (int64_t) (ord[j] & 0xFFFFFFFFull) : j;
+        const int64_t k = ord ? (int64_t) ((ord[j] >> SlotShift) & 0xFFFFFFFFull) : j;
         W tmp;
         memcpy(&tmp, s + (k * NW + w) * (int64_t) sizeof(W), sizeof(W));
         memcpy(d + (j * NW + w) * (int64_t) sizeof(W), &tmp, sizeof(W));
@@ -565,20 +565,6 @@ int gpu_domain_count_togo(int n, int this_task, int ntask, int grnr, int *togo, 
     return 1;
 }
 
-/* Persistent, grow-only GPU-direct MPI send/recv buffers (raw hipMalloc + VA-quarantine retirement
- * via gizmo_gpu_grow_mpi_direct). Never freed mid-run so Cray GTL intra-node IPC mappings
- * stay valid; released only at shutdown via gpu_domain_release_mpi_direct().
- * Dedicated raw device recv buffers also prevent mixing raw hipMalloc sends with hipMallocManaged
- * P[]/CellP[] receives, which triggers Cray GTL HIP IPC faults when MPICH_GPU_IPC_ENABLED=1. */
-static char  *g_mpi_send_part     = nullptr;
-static size_t g_mpi_send_part_cap = 0;
-static char  *g_mpi_send_gas      = nullptr;
-static size_t g_mpi_send_gas_cap  = 0;
-static char  *g_mpi_recv_part     = nullptr;
-static size_t g_mpi_recv_part_cap = 0;
-static char  *g_mpi_recv_gas      = nullptr;
-static size_t g_mpi_recv_gas_cap  = 0;
-
 /* Persistent page-locked host send staging, outside the mymalloc LIFO arena. */
 static char  *g_pin_send_part     = nullptr;
 static size_t g_pin_send_part_cap = 0;
@@ -634,21 +620,26 @@ int gpu_domain_acquire_pinned_send_host(size_t part_bytes, size_t gas_bytes,
     return 1;
 }
 
-int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_gas, long count_togo, long count_togo_gas,
-                            int direct, unsigned long long *order_out,
-                            struct particle_data *part_host, struct gas_cell_data *gas_host,
-                            struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out)
+static bool gpu_domain_copy_export_indices(unsigned long long *dst, const unsigned long long *src, int n)
 {
-    if(part_dev_out) {*part_dev_out = nullptr;}
-    if(gas_dev_out) {*gas_dev_out = nullptr;}
+    try {
+        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        Kokkos::deep_copy(Kokkos::View<unsigned long long *, Kokkos::HostSpace, Unm>(dst, n),
+                          Kokkos::View<const unsigned long long *, DdDev, Unm>(src, n));
+    } catch(...) {dd_recover(); return false;}
+    return true;
+}
+
+int gpu_domain_export_order(int n, int ntask, const int *togo, const int *togo_gas,
+                            long count_togo, long count_togo_gas, unsigned long long *order_out, unsigned long long *slot_order)
+{
     if(!order_out || !togo || !togo_gas || count_togo <= 0 || count_togo > (long) n || count_togo_gas < 0 || count_togo_gas > count_togo) {return 0;}
-    if(direct ? (!part_dev_out || !gas_dev_out) : (!part_host || (count_togo_gas > 0 && !gas_host))) {return 0;}
     if((long long) ntask >= (1LL << 30) || g_dest_n != n || !gpu_domain_takes(n)) {return 0;}
+    if(slot_order && !gizmo_gpu_let_hbm_fits(2 * (size_t) count_togo * sizeof(unsigned long long))) {return 0;}
     const int m = (int) count_togo, m_gas = (int) count_togo_gas;
     unsigned long long *order = (unsigned long long *) dd_buf_reserve(g_bulk, (size_t) m * sizeof(unsigned long long), "gpu_domain_bulk");
     if(!order) {return 0;}
     struct particle_data *pp = P;
-    struct gas_cell_data *cp = CellP;
     const int *dest = (const int *) g_dest.p;
 
     /* 1. The flagged particles, as (bucket << 32 | slot): bucket = destination for gas, ntask + destination otherwise,
@@ -668,6 +659,10 @@ int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_g
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_export_list", n) || total != (int64_t) m) {return 0;}
 
+    /* The scan's ascending slot order drives compaction. Keep it for direct
+     * exchange before sorting by destination for the wire order. */
+    if(slot_order && !gpu_domain_copy_export_indices(slot_order, order, m)) {return 0;}
+
     /* 2. Sort.  Keys are distinct, so any sort yields the one order. */
     try {
         Kokkos::View<unsigned long long *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v(order, (size_t) m);
@@ -675,7 +670,9 @@ int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_g
         Kokkos::fence("gpu_domain_export_sort");
     } catch(...) {dd_recover(); return 0;}
     if(gizmo_gpu_check_last_error("gpu_domain_export_sort", m)) {return 0;}
-    if(!gizmo_gpu_copy_from_device_staged(order_out, order, (size_t) m * sizeof(unsigned long long))) {return 0;}
+    if(slot_order) {
+        if(!gpu_domain_copy_export_indices(order_out, order, m)) {return 0;}
+    } else if(!gizmo_gpu_copy_from_device_staged(order_out, order, (size_t) m * sizeof(unsigned long long))) {return 0;}
 
     /* 3. The buckets must hold exactly what domain_countToGo allotted, or the send offsets do not describe them. */
     {
@@ -695,51 +692,47 @@ int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_g
         if(n_gas != (long) m_gas) {return 0;}
     }
 
-    /* 4. Gather the records into the send buffers (persistent grow-only MPI-direct device buffers,
-     *    or transient staging for host copy). */
+    return 1;
+}
+
+int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_gas, long count_togo, long count_togo_gas,
+                            unsigned long long *order_out, struct particle_data *part_host, struct gas_cell_data *gas_host)
+{
+    if(!part_host || (count_togo_gas > 0 && !gas_host)) {return 0;}
+    if(!gpu_domain_export_order(n, ntask, togo, togo_gas, count_togo, count_togo_gas, order_out, nullptr)) {return 0;}
+    const int m = (int) count_togo, m_gas = (int) count_togo_gas;
+    struct particle_data *pp = P;
+    const struct gas_cell_data *cp = CellP;
     const size_t pb = (size_t) m * sizeof(struct particle_data), gb = (size_t) m_gas * sizeof(struct gas_cell_data);
-    struct particle_data *pbuf = nullptr;
-    struct gas_cell_data *gbuf = nullptr;
-    if(direct) {
-        const size_t need_grow = (pb > g_mpi_send_part_cap ? pb : 0)
-                               + ((m_gas > 0 && gb > g_mpi_send_gas_cap) ? gb : 0);
-        if(need_grow > 0 && !gizmo_device_has_room(need_grow, 0.5)) {return 0;}
-        if(!gizmo_gpu_grow_mpi_direct(g_mpi_send_part, g_mpi_send_part_cap, pb, "gpu_domain_send_part")) {return 0;}
-        if(m_gas > 0 && !gizmo_gpu_grow_mpi_direct(g_mpi_send_gas, g_mpi_send_gas_cap, gb, "gpu_domain_send_gas")) {return 0;}
-        pbuf = (struct particle_data *) g_mpi_send_part;
-        gbuf = (m_gas > 0) ? (struct gas_cell_data *) g_mpi_send_gas : nullptr;
-    } else {
-        const size_t gb_al = (gb + 255) & ~(size_t) 255;
-        char *s = (char *) dd_buf_reserve(g_pack, gb_al + pb, "gpu_domain_pack");
-        if(!s) {return 0;}
-        gbuf = (m_gas > 0) ? (struct gas_cell_data *) s : nullptr;
-        pbuf = (struct particle_data *) (s + gb_al);
-    }
+    const size_t gb_al = (gb + 255) & ~(size_t) 255;
+    char *s = (char *) dd_buf_reserve(g_pack, gb_al + pb, "gpu_domain_pack");
+    if(!s) {return 0;}
+    auto *gbuf = (struct gas_cell_data *) s;
+    auto *pbuf = (struct particle_data *) (s + gb_al);
+    const auto *order = (const unsigned long long *) g_bulk.p;
     auto fail_unmutated = [&]() {dd_recover(); return 0;};
     const unsigned long long *ord = order;
     if(!dd_gather_records_async("gpu_domain_pack_part", pbuf, (const struct particle_data *) pp, (int64_t) m, ord)) {return fail_unmutated();}
     /* the record leaves with its flags cleared, as the host pass clears them before it copies */
     if(!dd_for_async("gpu_domain_pack_unflag", Kokkos::RangePolicy<DdExec>(0, m), KOKKOS_LAMBDA(const int j) {pbuf[j].Type &= 15;})) {return fail_unmutated();}
     if(m_gas > 0 && !dd_gather_records_async("gpu_domain_pack_gas", gbuf, (const struct gas_cell_data *) cp, (int64_t) m_gas, ord)) {return fail_unmutated();}
-    if(!direct) {
-        const bool pin_part = (part_host == (struct particle_data *) g_pin_send_part && pb <= g_pin_send_part_cap);
-        const bool pin_gas = (m_gas == 0 || (gas_host == (struct gas_cell_data *) g_pin_send_gas && gb <= g_pin_send_gas_cap));
-        if(pin_part && pin_gas) {
-            try {
-                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    const bool pin_part = (part_host == (struct particle_data *) g_pin_send_part && pb <= g_pin_send_part_cap);
+    const bool pin_gas = (m_gas == 0 || (gas_host == (struct gas_cell_data *) g_pin_send_gas && gb <= g_pin_send_gas_cap));
+    if(pin_part && pin_gas) {
+        try {
+            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            Kokkos::deep_copy(DdExec(),
+                Kokkos::View<struct particle_data *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(part_host, (size_t) m),
+                Kokkos::View<const struct particle_data *, DdDev, Unm>(pbuf, (size_t) m));
+            if(m_gas > 0) {
                 Kokkos::deep_copy(DdExec(),
-                    Kokkos::View<struct particle_data *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(part_host, (size_t) m),
-                    Kokkos::View<const struct particle_data *, DdDev, Unm>(pbuf, (size_t) m));
-                if(m_gas > 0) {
-                    Kokkos::deep_copy(DdExec(),
-                        Kokkos::View<struct gas_cell_data *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(gas_host, (size_t) m_gas),
-                        Kokkos::View<const struct gas_cell_data *, DdDev, Unm>(gbuf, (size_t) m_gas));
-                }
-            } catch(...) {return fail_unmutated();}
-        } else {
-            if(!gizmo_gpu_copy_from_device_staged(part_host, pbuf, pb)) {return 0;}
-            if(m_gas > 0 && !gizmo_gpu_copy_from_device_staged(gas_host, gbuf, gb)) {return 0;}
-        }
+                    Kokkos::View<struct gas_cell_data *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(gas_host, (size_t) m_gas),
+                    Kokkos::View<const struct gas_cell_data *, DdDev, Unm>(gbuf, (size_t) m_gas));
+            }
+        } catch(...) {return fail_unmutated();}
+    } else {
+        if(!gizmo_gpu_copy_from_device_staged(part_host, pbuf, pb)) {return 0;}
+        if(m_gas > 0 && !gizmo_gpu_copy_from_device_staged(gas_host, gbuf, gb)) {return 0;}
     }
     if(!dd_fence("gpu_domain_pack_and_d2h", m)) {return 0;}
 
@@ -748,68 +741,66 @@ int gpu_domain_pack_exports(int n, int ntask, const int *togo, const int *togo_g
     if(!dd_for("gpu_domain_unflag", Kokkos::RangePolicy<DdExec>(0, m), KOKKOS_LAMBDA(const int j) {
         pp[(int) (ord[j] & 0xFFFFFFFFull)].Type &= 15;
     }, m)) {gizmo_fatal_hard_exit_reviewed(90032002, "gpu_domain: clearing the export flags failed after packing", __FILE__, __LINE__, __FUNCTION__);}
-    if(direct) {*part_dev_out = pbuf; *gas_dev_out = gbuf;}
     return 1;
 }
 
-
-int gpu_domain_acquire_recv_buffers(long count_get, long count_get_gas,
-                                    struct particle_data **part_dev_out, struct gas_cell_data **gas_dev_out)
+/* Direct exchange metadata uses pageable copies. MPI sees only the fixed wire windows. */
+int gpu_domain_update_export_order(const unsigned long long *order, int n)
 {
-    if(part_dev_out) {*part_dev_out = nullptr;}
-    if(gas_dev_out) {*gas_dev_out = nullptr;}
-    if(!part_dev_out || !gas_dev_out || count_get < 0 || count_get_gas < 0 || count_get_gas > count_get) {return 0;}
-    if(!gpu_domain_device_storage_active()) {return 0;}
-    if(count_get == 0) {return 1;}
-    const size_t pb = (size_t) count_get * sizeof(struct particle_data);
-    const size_t gb = (size_t) count_get_gas * sizeof(struct gas_cell_data);
-    const size_t need_grow = (pb > g_mpi_recv_part_cap ? pb : 0)
-                           + ((count_get_gas > 0 && gb > g_mpi_recv_gas_cap) ? gb : 0);
-    if(need_grow > 0 && !gizmo_device_has_room(need_grow, 0.5)) {return 0;}
-    if(!gizmo_gpu_grow_mpi_direct(g_mpi_recv_part, g_mpi_recv_part_cap, pb, "gpu_domain_recv_part")) {return 0;}
-    if(count_get_gas > 0 && !gizmo_gpu_grow_mpi_direct(g_mpi_recv_gas, g_mpi_recv_gas_cap, gb, "gpu_domain_recv_gas")) {return 0;}
-    *part_dev_out = (struct particle_data *) g_mpi_recv_part;
-    *gas_dev_out  = (count_get_gas > 0) ? (struct gas_cell_data *) g_mpi_recv_gas : nullptr;
+    if(n == 0) {return 1;}
+    try {gizmo_gpu_copy_to_device(g_bulk.p, order, (size_t) n * sizeof(*order));}
+    catch(...) {dd_recover(); return 0;}
     return 1;
 }
 
-
-int gpu_domain_unpack_received(const struct particle_data *part_dev, const struct gas_cell_data *gas_dev,
-                               int gas_dst_start, long count_get_gas,
-                               int other_dst_start, long count_get_other)
+int gpu_domain_pack_window(unsigned char *wire, int gas_offset, int key_offset,
+                           int first, int count, bool gas, const peanokey *keys, bool remapped)
 {
-    if(count_get_gas < 0 || count_get_other < 0) {return 0;}
-    if(count_get_gas == 0 && count_get_other == 0) {return 1;}
-    if(!part_dev || (count_get_gas > 0 && !gas_dev)) {return 0;}
-    if(count_get_gas > 0) {
-        if(!dd_gather_records("gpu_domain_recv_part_gas", P + gas_dst_start, part_dev, (int64_t) count_get_gas,
-                              (const unsigned long long *) nullptr)) {
-            if(!gizmo_gpu_copy_from_device_staged(P + gas_dst_start, part_dev,
-                                                  (size_t) count_get_gas * sizeof(struct particle_data))) {return 0;}
-        }
-        if(!dd_gather_records("gpu_domain_recv_gas", CellP + gas_dst_start, gas_dev, (int64_t) count_get_gas,
-                              (const unsigned long long *) nullptr)) {
-            if(!gizmo_gpu_copy_from_device_staged(CellP + gas_dst_start, gas_dev,
-                                                  (size_t) count_get_gas * sizeof(struct gas_cell_data))) {return 0;}
-        }
+    auto *part = reinterpret_cast<struct particle_data *>(wire);
+    const auto *order = (const unsigned long long *) g_bulk.p + first;
+    if(!dd_gather_records_async("gpu_domain_window_pack_part", part, (const struct particle_data *) P, count, order)
+       || !dd_for_async("gpu_domain_window_unflag", Kokkos::RangePolicy<DdExec>(0, count),
+                        KOKKOS_LAMBDA(const int j) {part[j].Type &= 15;})) {
+        dd_recover(); return 0;
     }
-    if(count_get_other > 0) {
-        if(!dd_gather_records("gpu_domain_recv_part_oth", P + other_dst_start, part_dev + count_get_gas,
-                              (int64_t) count_get_other, (const unsigned long long *) nullptr)) {
-            if(!gizmo_gpu_copy_from_device_staged(P + other_dst_start, part_dev + count_get_gas,
-                                                  (size_t) count_get_other * sizeof(struct particle_data))) {return 0;}
-        }
+    if(gas) {
+        auto *cell = reinterpret_cast<struct gas_cell_data *>(wire + gas_offset);
+        const auto *source = (const struct gas_cell_data *) CellP;
+        const bool ok = remapped ? dd_gather_records_async<32>("gpu_domain_window_pack_gas", cell, source, count, order)
+                                 : dd_gather_records_async("gpu_domain_window_pack_gas", cell, source, count, order);
+        if(!ok) {dd_recover(); return 0;}
     }
+    try {
+        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        const size_t bytes = (size_t) count * sizeof(*keys);
+        Kokkos::deep_copy(DdExec(), Kokkos::View<unsigned char *, DdDev, Unm>(wire + key_offset, bytes),
+                          Kokkos::View<const unsigned char *, Kokkos::HostSpace, Unm>((const unsigned char *) keys, bytes));
+    } catch(...) {dd_recover(); return 0;}
     return 1;
 }
 
-
-void gpu_domain_free_send_buffers(struct particle_data *part_dev, struct gas_cell_data *gas_dev)
+int gpu_domain_unpack_window(const unsigned char *wire, int gas_offset, int key_offset,
+                             int dst, int count, bool gas, peanokey *keys)
 {
-    /* Persistent MPI-direct send buffers are retained across exchanges to preserve
-     * Cray GTL intra-node IPC handle validity; freed at shutdown in gpu_domain_release_mpi_direct(). */
-    (void) part_dev;
-    (void) gas_dev;
+    const auto *part = reinterpret_cast<const struct particle_data *>(wire);
+    const auto *cell = reinterpret_cast<const struct gas_cell_data *>(wire + gas_offset);
+    const auto *identity = (const unsigned long long *) nullptr;
+    if(!dd_gather_records_async("gpu_domain_window_recv_part", P + dst, part, count, identity)
+       || (gas && !dd_gather_records_async("gpu_domain_window_recv_gas", CellP + dst, cell, count, identity))) {
+        dd_recover(); return 0;
+    }
+    try {
+        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        const size_t bytes = (size_t) count * sizeof(*keys);
+        Kokkos::deep_copy(DdExec(), Kokkos::View<unsigned char *, Kokkos::HostSpace, Unm>((unsigned char *) keys, bytes),
+                          Kokkos::View<const unsigned char *, DdDev, Unm>(wire + key_offset, bytes));
+    } catch(...) {dd_recover(); return 0;}
+    return 1;
+}
+
+int gpu_domain_migration_fence(void)
+{
+    return dd_fence("gpu_domain_migration_window", 0);
 }
 
 void gpu_domain_release_mpi_direct(void)
@@ -817,27 +808,36 @@ void gpu_domain_release_mpi_direct(void)
     dd_buf_free(g_topwalk);
     g_topwalk_valid = 0;
     g_topwalk_ntop  = 0;
-    if(g_mpi_send_part) {gizmo_gpu_free_mpi_direct(g_mpi_send_part); g_mpi_send_part = nullptr; g_mpi_send_part_cap = 0;}
-    if(g_mpi_send_gas)  {gizmo_gpu_free_mpi_direct(g_mpi_send_gas);  g_mpi_send_gas  = nullptr; g_mpi_send_gas_cap  = 0;}
-    if(g_mpi_recv_part) {gizmo_gpu_free_mpi_direct(g_mpi_recv_part); g_mpi_recv_part = nullptr; g_mpi_recv_part_cap = 0;}
-    if(g_mpi_recv_gas)  {gizmo_gpu_free_mpi_direct(g_mpi_recv_gas);  g_mpi_recv_gas  = nullptr; g_mpi_recv_gas_cap  = 0;}
 }
 
 
-int gpu_domain_move_records(const int *dst, const int *src, int n_moves, int with_cells)
+int gpu_domain_reserve_exchange_moves(int n_moves, size_t park_bytes)
+{
+    const size_t bytes = 2 * (size_t) n_moves * sizeof(int);
+    const size_t extra = park_bytes + (g_small.cap >= bytes ? 0 : bytes);
+    if(extra && !gizmo_gpu_let_hbm_fits(extra)) {return 0;}
+    return !n_moves || dd_buf_reserve(g_small, bytes, "gpu_domain_small");
+}
+
+int gpu_domain_move_records(const int *dst, const int *src, int n_moves, int with_cells, bool direct, bool cells_only)
 {
     if(n_moves <= 0) {return 1;}
-    if(!dst || !src || !gpu_domain_takes(NumPart)) {return 0;}
-    int *lists = (int *) dd_buf_reserve(g_small, 2 * (size_t) n_moves * sizeof(int), "gpu_domain_small");
+    if(!dst || !src || (!direct && !gpu_domain_takes(NumPart))) {return 0;}
+    const size_t bytes = (size_t) n_moves * sizeof(int);
+    int *lists = (int *) (direct ? g_small.p : dd_buf_reserve(g_small, 2 * bytes, "gpu_domain_small"));
     if(!lists) {return 0;}
-    struct gizmo_gpu_copy_region regs[2] = {
-        {lists, dst, (size_t) n_moves * sizeof(int)},
-        {lists + n_moves, src, (size_t) n_moves * sizeof(int)}
-    };
-    if(!gizmo_gpu_copy_to_device_staged_batch(regs, 2)) {return 0;}
+    if(direct) {
+        try {
+            gizmo_gpu_copy_to_device(lists, dst, bytes);
+            gizmo_gpu_copy_to_device(lists + n_moves, src, bytes);
+        } catch(...) {dd_recover(); return 0;}
+    } else {
+        struct gizmo_gpu_copy_region regs[2] = {{lists, dst, bytes}, {lists + n_moves, src, bytes}};
+        if(!gizmo_gpu_copy_to_device_staged_batch(regs, 2)) {return 0;}
+    }
     /* Once any mutating kernel is submitted, host fallback cannot safely replay potentially
      * overwritten slots: report -1 and request controlled stop on post-launch error. */
-    if(!dd_move_records_async("gpu_domain_move_part", P, lists, lists + n_moves, (int64_t) n_moves)
+    if((!cells_only && !dd_move_records_async("gpu_domain_move_part", P, lists, lists + n_moves, (int64_t) n_moves))
        || (with_cells && !dd_move_records_async("gpu_domain_move_gas", CellP, lists, lists + n_moves, (int64_t) n_moves))
        || !dd_fence("gpu_domain_move_all", n_moves)) {
         gizmo_request_controlled_stop(90032003, "gpu_domain_move_records failed after mutating launch",
@@ -1243,11 +1243,11 @@ int gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n)
 }
 
 
-int gpu_domain_move_range(int dst_start, int src_start, int n)
+int gpu_domain_move_range(int dst_start, int src_start, int n, bool direct)
 {
     if(n <= 0 || dst_start == src_start) {return 1;}
     const long long gap = (long long) dst_start - (long long) src_start;
-    if((gap < 0 ? -gap : gap) < (long long) n || !gpu_domain_takes(NumPart)) {return 0;}
+    if((gap < 0 ? -gap : gap) < (long long) n || (!direct && !gpu_domain_takes(NumPart))) {return 0;}
     struct particle_data *pp = P;
     return dd_gather_records("gpu_domain_move_range", pp + dst_start, (const struct particle_data *) (pp + src_start), (int64_t) n,
                              (const unsigned long long *) nullptr) ? 1 : 0;
