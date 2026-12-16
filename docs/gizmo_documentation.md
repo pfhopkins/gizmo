@@ -4110,7 +4110,7 @@ Here Column (1) is scale factor ($a=1/(1+z)$). Column (2) is the Dark Energy equ
 ### _Regularised Few-Body Integration (KETJU)_
 
     %-------------- Parameters for KETJU (KETJU_REGULARIZATION on)
-    KetjuRegionRadius          5e-6     % physical radius of the regions around their centres [code units]; required
+    KetjuRegionRadius          5e-6     % physical distance below which two stars are always in one region, and the scale of the other rules (below) [code units]; required
     KetjuMinStarMass           0        % stars of at least this mass [code units] are region centres; 0: none (default)
     KetjuUseStarStarSoftening  0        % 1: the gravitational softening also acts between the stars of a region (default 0)
     KetjuIntegrationTolerance  1e-9     % relative tolerance of the MSTAR integration (default 1e-9)
@@ -4120,7 +4120,7 @@ A region is a group of two or more stars (Type 4) that are to be integrated toge
 
 - closer than `KetjuRegionRadius`, or
 - bound to each other with a semi-major axis below `KetjuRegionRadius`, or
-- closer than 16 `KetjuRegionRadius`, on an orbit with a pericentre below `KetjuRegionRadius`, and with a separation over relative velocity below the value that a parabolic orbit of the pair has at 16 `KetjuRegionRadius`.
+- closer than 16 `KetjuRegionRadius`, on an orbit (bound or not) with a pericentre below `KetjuRegionRadius`, and with a separation over relative velocity below the value that a parabolic orbit of the pair has at 16 `KetjuRegionRadius`. Whether the two approach or recede does not matter (as in BIFROST, which has no such condition either).
 
 All stars connected by such pairs form one region, so a region can be much larger than `KetjuRegionRadius`, and in a dense cluster very large. Separations and velocities are physical, with the Hubble flow in comoving runs. Lighter stars, gas, dark matter and sinks are in no region. Every MPI task holds a copy of all stars that can be members and start a step; a step in which there is none costs no communication, any other step two collectives.
 

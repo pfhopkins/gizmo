@@ -56,7 +56,7 @@ def searches(log):
     for line in log.splitlines():
         w = line.split()
         if line.startswith("KETJU_SEARCH "):
-            found.append(dict(time=float(w[2]), n=(int(w[3]), int(w[4])), stars=[], regions=[]))
+            found.append(dict(ti=int(w[1]), time=float(w[2]), n=(int(w[3]), int(w[4])), stars=[], regions=[]))
         elif line.startswith("KETJU_CENTER "):
             found[-1]["stars"].append([float(q) for q in w[1:]])
         elif line.startswith("KETJU_MEMBER "):
@@ -112,6 +112,12 @@ def test_regions(periodic, comoving):
         dx -= box * np.round(dx / box)
     given = dict(mass=np.abs(s[:, 2] / m[heavy] - 1).max(), position=np.abs(dx).max() / size, velocity=np.abs(s[:, 6:9] - v[heavy]).max() / np.abs(v).max())
     assert {k: e for k, e in given.items() if not e < 1e-13} == {}
+
+    # later searches: where a step of the largest size starts, every star starts one (time bins), so the centres are all heavy stars of the file
+    largest = (1 << 60) // round(float(PARAMS["TimeMax"]) / float(PARAMS["MaxSizeTimestep"]))  # TIMEBASE 2^60 (declarations/typedefs.h)
+    synced = [q for q in found if q["ti"] % largest == 0]
+    assert all(set(q["stars"][:, 0]) <= set(ids[heavy]) for q in found), "a centre that is not a heavy star of the file"
+    assert len(synced) >= 8 and all(sorted(q["stars"][:, 0]) == sorted(ids[heavy]) for q in synced), "not all heavy stars where every step starts"
 
     sets, links = [], []
     for q in found:

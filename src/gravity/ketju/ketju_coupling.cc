@@ -114,8 +114,9 @@ struct ketju_grid
 };
 
 /* Whether two centres belong together, from their physical separation and velocity and the orbit of the two alone: closer than the region
-   radius, or bound with a smaller semi-major axis, or on the way through a pericentre inside it. The last holds within the reach, and for
-   r / v below the value it has at the reach on a parabolic orbit: a pair with slow or distant partners is left to the tree. */
+   radius, or bound with a smaller semi-major axis, or on an orbit (bound or not) with its pericentre inside it, before or after the passage
+   (no sign of r.v, as in BIFROST). The last holds within the reach, and for r / v below the value it has at the reach on a parabolic orbit:
+   a pair with slow or distant partners is left to the tree. */
 static bool ketju_pair_is_joined(const struct ketju_center &a, const struct ketju_center &b)
 {
     const double radius = All.KetjuRegionRadius, reach = KETJU_CAPTURE_REACH * radius;
