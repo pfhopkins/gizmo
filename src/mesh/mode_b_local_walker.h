@@ -179,6 +179,9 @@ void mode_b_host_tree_ensure_for_host_fallback(void);
 /* Same, but only when work_count is large enough (>= 256) to amortize packing the host mirror;
  * tiny-N host walks traverse Nodes[]/Nextnode[] directly without paying O(Numnodestree). */
 void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count);
+/* Lease the node arrays for host walks when the host view is absent (O(1) once current).  Every caller
+ * that runs Mode-B walks inside a threaded region calls this (or the two above) before the region. */
+void mode_b_host_walk_lease(void);
 /* Returns non-NULL iff the host-DRAM view is active and valid for the standing tree. */
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);
 bool mode_b_host_tree_has_pinned_nodes(void);

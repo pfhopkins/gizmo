@@ -6,6 +6,7 @@
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
 #include "../../mesh/kernel.h"
+#include "../../gravity/gpu_gravity_tree.h"   /* host AoS lease */
 /*!
  * This file was originally part of the GADGET3 code developed by Volker Springel.
  * It has been updated significantly by PFH for basic compatibility with GIZMO,
@@ -26,6 +27,7 @@ void subfind_potential_compute(int num, struct unbind_data *d, int phase, double
      * mandatory; force_treebuild hard-stops on an incomplete LET), so no export/
      * import round-trip is needed. subfind_potential_compute is reached symmetrically
      * (only from subfind_col_unbind), so the bad-stop poll below is collective-safe. */
+    gpu_gravity_tree_ensure_host_aos("subfind_potential_compute");   /* the walk reads the node arrays */
     for(i = 0; i < num; i++)
     {
         if(phase == 1) {if(P[d[i].index].v.DM_BindingEnergy <= weakly_bound_limit) {continue;}}

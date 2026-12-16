@@ -17,6 +17,7 @@
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
 #include "../gravity/gpu_peano_walk.h"
+#include "../gravity/gpu_gravity_tree.h"   /* host AoS lease before the node arrays are written out */
 #include "../mesh/mode_b_local_walker.h"
 #include "../system/gpu_particles_arena.h"
 
@@ -715,6 +716,7 @@ void restart(int modus)
 		  endrun(221); restart_status = 221; goto finish_turn;
 		}
 
+	      gpu_gravity_tree_ensure_host_aos("restart");   /* a restart written from a retired build carries the materialized tree */
 	      byten(Nodes_base, Numnodestree * sizeof(struct NODE), modus);
 	      byten(Extnodes_base, Numnodestree * sizeof(struct extNODE), modus);
 

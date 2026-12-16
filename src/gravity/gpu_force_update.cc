@@ -331,7 +331,9 @@ static void force_kick_modeb_publish(ForceKickModeB publication, bool sweep = fa
     try {
         if(!mode_b_host_tree_view_if_ready()) {return;}
         if(!mode_b_host_tree_has_pinned_nodes()) {
-            if(sweep) {mode_b_host_tree_refresh_nodes_from_host();}
+            /* the host-copy refresh reads the node arrays, which a retired build has not written */
+            if(gpu_gravity_tree_mirror_canonical()) {if(sweep || n > 0) {mode_b_host_tree_invalidate();}}
+            else if(sweep) {mode_b_host_tree_refresh_nodes_from_host();}
             else if(host_list) {mode_b_host_tree_sync_nodes(host_list, n);}
             else if(n > 0) {mode_b_host_tree_invalidate();}
         } else if(sweep) {
@@ -414,6 +416,51 @@ KOKKOS_INLINE_FUNCTION static void force_kick_apply_one(
     }
 }
 
+/* force_kick_apply_one with the host AoS retired (gpu_gravity_tree_mirror_canonical): the same unique-node
+ * apply, in the same order of fields, on the mirror's canonical local state -- pending momenta, vmax at the
+ * AoS precision (the retirement requires MyGravFloat == MyFloat), kicked bit, last-kick time -- with no
+ * node-array touch.  `k` is the local mirror slot of node `no`. */
+KOKKOS_INLINE_FUNCTION static void force_kick_apply_one_mirror(
+    int i, int no, int k, const TopNodeKick &kick, const struct gpu_gravity_tree_soa_t &m, integertime ti,
+    ForceKickModeB publication, DomainKickPacked *record)
+{
+    for(int d = 0; d < 3; d++) {
+        m.dp[k][d] += kick.dp[d];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        m.rt_dp[k][d] += kick.rt_dp[d];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        m.dp_dm[k][d] += kick.dp_dm[d];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        m.sink_dp[k][d] += kick.sink_dp[d];
+#endif
+    }
+    const unsigned int old_flags = m.bitflags[k];
+    const unsigned int flags = old_flags | (1u << BITFLAG_NODEHASBEENKICKED);
+    const bool grew = m.vmax[k] < (MyGravFloat) kick.vmax;
+    if(grew) {m.vmax[k] = (MyGravFloat) kick.vmax;}
+    m.bitflags[k] = flags;
+    m.ti_lastkicked[k] = ti;
+    publication.append(i, no, flags, (MyFloat) m.vmax[k], grew || flags != old_flags);
+    if(record) {
+        record->node = no;
+        for(int d = 0; d < 3; d++) {
+            record->kick.dp[d] = m.dp[k][d];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            record->kick.rt_dp[d] = m.rt_dp[k][d];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+            record->kick.dp_dm[d] = m.dp_dm[k][d];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+            record->kick.sink_dp[d] = m.sink_dp[k][d];
+#endif
+        }
+        record->kick.vmax = (MyFloat) m.vmax[k];
+    }
+}
+
 static bool force_kick_device_failure(bool canonical_apply_started, const char *phase)
 {
     const bool drained = force_kick_recover(phase);
@@ -427,7 +474,8 @@ static bool force_kick_device_failure(bool canonical_apply_started, const char *
 /* GPU topology writes monotonically increasing child indices. Enforcing
  * parent < child also proves that every upward chain is acyclic. Validate
  * the eight-slot bound and sort the slots once per standing topology. */
-static bool force_kick_prepare_children(int base, int n, int ntop, const int *parents, const NODE *nodes)
+static bool force_kick_prepare_children(int base, int n, int ntop, const int *parents, const NODE *nodes,
+                                        const unsigned int *mirror_flags)
 {
     const long generation = force_treebuild_generation();
     if(kick_children_generation == generation && kick_children_base == base && kick_children_n == n &&
@@ -442,8 +490,9 @@ static bool force_kick_prepare_children(int base, int n, int ntop, const int *pa
     int invalid = 0;
     Kokkos::parallel_reduce("gpu_force_kick_build_children", n, KOKKOS_LAMBDA(int k, int &bad) {
         const int f = parents[k];
-        const bool top = nodes[base + k].u.d.bitflags & (1u << BITFLAG_TOPLEVEL);
-        if(top != (k < ntop) || f != nodes[base + k].u.d.father ||
+        /* mirror_flags: the host AoS is retired and the mirror's flags and fathers are the canonical ones */
+        const bool top = (mirror_flags ? mirror_flags[k] : nodes[base + k].u.d.bitflags) & (1u << BITFLAG_TOPLEVEL);
+        if(top != (k < ntop) || (!mirror_flags && f != nodes[base + k].u.d.father) ||
            (k == 0 ? f >= 0 : (f < base || f - base >= k))) {bad |= 1; return;}
         if(k == 0) {return;}
         for(int j = 0; j < 8; j++) {
@@ -499,6 +548,9 @@ bool gpu_force_update_tree_wave65a(void)
         GIZMO_GPU_ENSURE_ALL_FRESH();
         NODE *nodes = Nodes;
         extNODE *ext = Extnodes;
+        /* Host AoS retired: the whole update -- drift, apply, wire records -- runs on the mirror's canonical state. */
+        const bool in_mirror = gpu_gravity_tree_mirror_canonical();
+        const struct gpu_gravity_tree_soa_t mirror = *soa;
         const int *parents = soa->father;
         const int *father = Father;
         auto *particles = gpu_particles_arena_P();
@@ -517,7 +569,7 @@ bool gpu_force_update_tree_wave65a(void)
             if(!kick_send_host) {return false;}
         }
 
-        if(!force_kick_prepare_children(base, n, ntop, parents, nodes)) {return false;}
+        if(!force_kick_prepare_children(base, n, ntop, parents, nodes, in_mirror ? soa->bitflags : nullptr)) {return false;}
         const auto *children = kick_children.data;
         int *direct = kick_work.data;
         int *touched = direct + n;
@@ -668,8 +720,12 @@ bool gpu_force_update_tree_wave65a(void)
         canonical_apply_started = true;
         Kokkos::parallel_for("gpu_force_kick_apply_pack", nuniq, KOKKOS_LAMBDA(int i) {
             const int no = list[i], k = no - base;
-            force_kick_apply_one(i, no, k, payload[k], nodes, ext, soa_vmax, soa_flags, ti, publication,
-                                 k < ntop ? &send[direct[k]] : nullptr);
+            if(in_mirror) {
+                force_kick_apply_one_mirror(i, no, k, payload[k], mirror, ti, publication, k < ntop ? &send[direct[k]] : nullptr);
+            } else {
+                force_kick_apply_one(i, no, k, payload[k], nodes, ext, soa_vmax, soa_flags, ti, publication,
+                                     k < ntop ? &send[direct[k]] : nullptr);
+            }
         });
         Kokkos::fence("gpu_force_kick_apply_pack");
         if(gizmo_gpu_check_last_error("gpu_force_kick_apply_pack", nuniq) != 0) {throw std::runtime_error(failure);}
@@ -749,8 +805,12 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
                                            int nuniq, integertime ti_now)
 {
     const bool wave65a = force_update_tree_wave65a_storage() && gpu_gravity_tree_valid();
+    /* Host AoS retired: the merged top-level kicks go into the canonical mirror at every size, since the host
+     * route would first have to materialize the whole tree -- unless host-only was set explicitly
+     * (TreeUpdateHostBelowActive = INT_MAX), which the host apply honours by materializing it. */
+    const bool in_mirror = gpu_gravity_tree_mirror_canonical();
     if(All.TreeUpdateHostBelowActive == INT_MAX && !(wave65a && g_tree_update_host_below_omitted)) {return 0;}
-    if(gizmo_gpu_default_space_is_host() || nuniq < 2048 || !uniq_host || !acc_host ||
+    if(gizmo_gpu_default_space_is_host() || (nuniq < 2048 && !in_mirror) || nuniq <= 0 || !uniq_host || !acc_host ||
        !Nodes || !Extnodes || !gpu_gravity_tree_valid()) {return 0;}
     const bool certified = gpu_gravity_tree_nodes_current_at(ti_now);
     /* The exact-list repair leaves other dirty claims intact. Preserve legacy
@@ -781,11 +841,13 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         extNODE *ext = Extnodes;
         auto *soa_vmax = soa->vmax;
         auto *soa_flags = soa->bitflags;
+        const struct gpu_gravity_tree_soa_t mirror = *soa;
         const int base = All.TreeNodeIndexBase;
         canonical_apply_started = true;
         Kokkos::parallel_for("gpu_force_finish_kick_apply", nuniq, KOKKOS_LAMBDA(int k) {
             const int no = list[k];
-            force_kick_apply_one(k, no, no - base, acc[k], nodes, ext, soa_vmax, soa_flags, ti_now, publication, nullptr);
+            if(in_mirror) {force_kick_apply_one_mirror(k, no, no - base, acc[k], mirror, ti_now, publication, nullptr);}
+            else {force_kick_apply_one(k, no, no - base, acc[k], nodes, ext, soa_vmax, soa_flags, ti_now, publication, nullptr);}
         });
         Kokkos::fence("gpu_force_finish_kick_apply");
         if(gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq) != 0) {
@@ -851,6 +913,7 @@ gpu_atomic_raise_mygravfloat(MyGravFloat *addr, MyGravFloat val)
  * ========================================================================= */
 extern "C" void gpu_force_update_tree(void)
 {
+    gpu_gravity_tree_ensure_host_aos("gpu_force_update_tree");   /* this route updates the node arrays */
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree (GPU)");
@@ -1744,6 +1807,7 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
     if(!raise_velocity) {return true;}
 #endif
     if(!ids || !gpu_father_is_shared_ptr(Father)) {return false;}
+    gpu_gravity_tree_ensure_host_aos("gpu_step_raise_tree_bounds");   /* raises the node arrays' bounds */
     const int top_cap = IMAX(NTopnodes, 1);
     const int changed_cap = (int)std::min<long long>(Numnodestree, 64LL * count);
     const size_t want = size_t(changed_cap) + top_cap + 4;
@@ -1815,6 +1879,9 @@ extern "C" int gpu_force_update_hmax_local(void)
 {
     hmax_tested_reach = false;
     if(!P || !Father || !Nodes || !Extnodes || !gpu_father_is_shared_ptr(Father)) {return 1;}
+    /* The kernel-length raise and its cross-rank exchange (force_update_hmax) read and write the node arrays;
+     * force_update_hmax takes the lease before calling here, so this is the guard for any other caller. */
+    gpu_gravity_tree_ensure_host_aos("gpu_force_update_hmax_local");
     const integertime ti_now = gizmo_host_ti_current();
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     /* Decoupled mode (GPU_TREE_PASSES_ON_DEVICE=0): only run on GPU when the tree is already
@@ -2045,6 +2112,7 @@ extern "C" int gpu_force_update_hmax_local(void)
 extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
 {
     if(gizmo_gpu_default_space_is_host() || numnodestree <= 0) {return 1;}
+    gpu_gravity_tree_ensure_host_aos("gpu_refresh_hmax_per_type");   /* re-seeds the node arrays' bands */
     GIZMO_GPU_ENSURE_ALL_FRESH();
     gpu_particles_arena_set_site("gpu_refresh_hmax_per_type");
     gpu_particles_arena_acquire(NumPart, P, CellP);
@@ -2138,6 +2206,8 @@ extern "C" int gpu_refresh_hmax_per_type_soa(int numnodestree)
 {
     if(!Extnodes_base) {return 1;}
     if(gpu_refresh_hmax_per_type_soa_device_only(numnodestree) != 0) {return 1;}
+    /* Host AoS retired: the mirror's bands are the canonical ones and travel with the AoS when it is materialized. */
+    if(gpu_gravity_tree_host_aos_stale()) {return 0;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     const int n_nodes = numnodestree;
     const size_t elems = (size_t) n_nodes * 6ULL;
