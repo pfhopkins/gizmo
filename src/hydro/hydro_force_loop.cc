@@ -257,7 +257,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))
         {
             struct particle_data *kp = P;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
             struct gas_cell_data *kc = CellP;
 #endif
             const int nl = num_local;

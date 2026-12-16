@@ -1,0 +1,25 @@
+% 2D Gresho-Chan vortex on equilibrated 2D glass (128^2, [0, 1)^2, t = 1.0)
+InitCondFile                       gresho_128_ics
+OutputDir                          output
+TimeBegin                          0.0
+TimeMax                            1.0
+BoxSize                            1.0
+TimeBetSnapshot                    0.2
+TimeOfFirstSnapshot                0.2
+DesNumNgb                          24
+MaxNumNgbDeviation                 0.05
+ErrTolIntAccuracy                  0.005
+CourantFac                         0.3
+MaxRMSDisplacementFac              0.25
+MaxSizeTimestep                    0.01
+MinSizeTimestep                    1.0e-9
+ResubmitOn                         0
+ResubmitCommand                    none
+ErrTolTheta                        0.7
+ErrTolForceAcc                     0.005
+TimeBetStatistics                  0.2
+MaxMemSize                         2000
+UnitLength_in_cm                   1.0
+UnitMass_in_g                      1.0
+UnitVelocity_in_cm_per_s           1.0
+GravityConstantInternal            1.0
