@@ -617,6 +617,9 @@ static long long g_s1_cost_calls = 0;
 static double    g_native_walk_ema_us = 0.0;
 static long long g_native_walk_calls = 0;
 static long long g_low_yield_skip_calls = 0;
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+static int       g_roi_probe_mask = 31;
+#endif
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
 static double    g_atfu_acc_ema = 1.0;
 static long long g_atfu_seen = 0;
@@ -634,7 +637,7 @@ static bool spp_throttle_step(long long n_cand, int throttle_min_cand, bool l0_h
     /* Self-calibrating ROI gate on GPU AGS-gas builds:
      * compare measured S1 overhead per saved walk against measured primary native walk cost
      * per walked particle. Fast-exit after 1 clear >1.5x measurement (or >=2 above 0.60x);
-     * on 1-in-32 probe calls both EMAs refresh so throttle never locks on. */
+     * adaptive probe cadence (1-in-32 backing off to 1-in-256 on persistent bad ROI) refreshes both EMAs. */
     if(grav_patch_gas_uses_ags_near_split && g_s1_cost_calls >= 1 && g_native_walk_calls >= 1 &&
        ((g_s1_cost_ema_us > 1.50 * g_native_walk_ema_us) ||
         (g_s1_cost_calls >= 2 && g_native_walk_calls >= 2 && g_s1_cost_ema_us > 0.60 * g_native_walk_ema_us))) {
@@ -802,7 +805,12 @@ bool ml_sfp_sparse_should_skip_step(int n_act_hint, bool l0_active)
     if(n_act_hint < min_rank_cand) {return true;}
     if(spp_throttle_step(n_act_hint, kThrottleMinCand, l0_hot)) {
         g_low_yield_skip_calls++;
-        if((g_low_yield_skip_calls & 31) != 0) {return true;}
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+        const int probe_mask = grav_patch_gas_uses_ags_near_split ? g_roi_probe_mask : 31;
+#else
+        constexpr int probe_mask = 31;
+#endif
+        if((g_low_yield_skip_calls & probe_mask) != 0) {return true;}
         g_pend.throttle_probe = true;
     }
     return false;
@@ -874,18 +882,23 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     constexpr bool halo_eligible = false;
 #endif
     bool skip_s1 = false;
-    /* The caller may already have admitted this step as a 1-in-32 probe. */
+    /* The caller may already have admitted this step as a periodic throttle probe (adaptive on GPU AGS, 1-in-32 elsewhere). */
     if((s1_admitted || halo_eligible) && (!throttle_checked || (halo_eligible && !consumed_probe))
        && spp_throttle_step(raw_cand, kThrottleMinCand, l0_hot)) {
         if(s1_admitted) {
             g_low_yield_skip_calls++;
-            consumed_probe = (g_low_yield_skip_calls & 31) == 0;
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+            const int probe_mask = grav_patch_gas_uses_ags_near_split ? g_roi_probe_mask : 31;
+#else
+            constexpr int probe_mask = 31;
+#endif
+            consumed_probe = (g_low_yield_skip_calls & probe_mask) == 0;
         }
         skip_s1 = !consumed_probe;
         if(skip_s1 && !halo_eligible) {return;}
     }
     if(!s1_admitted && !skip_s1) {
-        /* Do not let a non-qualifying (e.g. gas-dominated) step consume the 1-in-32 probe slot. */
+        /* Do not let a non-qualifying (e.g. gas-dominated) step consume a periodic probe slot. */
         if(consumed_probe && g_low_yield_skip_calls > 0) {
             g_low_yield_skip_calls--;
         }
@@ -2850,13 +2863,27 @@ void ml_sfp_sparse_post_finalize(void)
                 g_s1_cost_ema_us = (g_s1_cost_calls == 0) ? us_per_saved : (0.75 * g_s1_cost_ema_us + 0.25 * us_per_saved);
                 g_s1_cost_calls++;
                 const long long n_walked_primary = g_pend.n_walked_primary;
+                bool fresh_native = false;
                 if(g_pend.t_walk_primary > 0.0 && n_walked_primary >= 256) {
                     const double nat_us = (g_pend.t_walk_primary * 1.0e6) / (double)n_walked_primary;
                     if(std::isfinite(nat_us) && nat_us > 0.0) {
                         g_native_walk_ema_us = (g_native_walk_calls == 0) ? nat_us : (0.75 * g_native_walk_ema_us + 0.25 * nat_us);
                         g_native_walk_calls++;
+                        fresh_native = true;
                     }
                 }
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+                if(fresh_native && grav_patch_gas_uses_ags_near_split && g_s1_cost_calls >= 1 && g_native_walk_calls >= 1) {
+                    const bool bad_roi = (g_s1_cost_ema_us > 1.50 * g_native_walk_ema_us) ||
+                                         (g_s1_cost_calls >= 2 && g_native_walk_calls >= 2 &&
+                                          g_s1_cost_ema_us > 0.60 * g_native_walk_ema_us);
+                    if(bad_roi) {
+                        g_roi_probe_mask = std::min(255, (g_roi_probe_mask << 1) | 1);
+                    } else {
+                        g_roi_probe_mask = 31;
+                    }
+                }
+#endif
             }
         }
 #ifdef ADAPTIVE_TREEFORCE_UPDATE

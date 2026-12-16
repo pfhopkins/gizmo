@@ -1190,7 +1190,7 @@ struct MacroComJerk
 {
     Vec3<double> ctr;
     double soft_med;
-    double j_ext;
+    double dt_win;
     double a0_mag;
     double da_mag;
     integertime ti_close;
@@ -1883,18 +1883,17 @@ static void apply_closing_com_kick_once()
         apply[pk] = finite_vector(dv[pk]);
         residual_mean[pk] = Vec3<double>{sum[5] / sum[1], sum[6] / sum[1], sum[7] / sum[1]};
         apply_residual[pk] = open.opening_residual_valid && finite_vector(residual_mean[pk]);
-        /* Record exact zero-noise macro-window COM jerk on all ranks (internal forces cancel exactly). */
+        /* Record exact zero-noise macro-window COM jerk history on all ranks (internal forces cancel). */
         if(apply[pk] && All.Ti_Current > open.ti_open) {
             const double dt_win = get_drift_factor_undilated(open.ti_open, All.Ti_Current);
             if(dt_win > 1.0e-15) {
                 const double da_mac = (accel_close - open.accel).norm();
-                const double j_mac = da_mac / dt_win;
                 const double a_mac = std::max(accel_close.norm(), open.accel.norm());
                 Vec3<double> ctr_close = open.ctr;
                 if(pk < (int)g_peaks.size()) {
                     ctr_close = open.ctr + g_peaks[pk].v_ctr * dt_win;
                 }
-                if(std::isfinite(da_mac) && std::isfinite(j_mac) && std::isfinite(a_mac)) {
+                if(std::isfinite(da_mac) && std::isfinite(a_mac)) {
                     const double r_match = 2.0 * ((pk < (int)g_peaks.size()) ? g_peaks[pk].r_max : 1.0e30);
                     int best_mj = -1;
                     double best_d = r_match;
@@ -1905,14 +1904,14 @@ static void apply_closing_com_kick_once()
                         if(d < best_d) {best_d = d; best_mj = j;}
                     }
                     if(best_mj >= 0) {
-                        g_prev_macro_jerk[best_mj] = MacroComJerk{ctr_close, open.soft_med, j_mac, a_mac, da_mac, All.Ti_Current};
+                        g_prev_macro_jerk[best_mj] = MacroComJerk{ctr_close, open.soft_med, dt_win, a_mac, da_mac, All.Ti_Current};
                         if(best_mj < (int)used_mj_close.size()) {used_mj_close[best_mj] = 1;}
                     } else {
                         if((int)g_prev_macro_jerk.size() >= DO_MAX_PEAKS) {
                             g_prev_macro_jerk.erase(g_prev_macro_jerk.begin());
                             if(!used_mj_close.empty()) {used_mj_close.erase(used_mj_close.begin());}
                         }
-                        g_prev_macro_jerk.push_back(MacroComJerk{ctr_close, open.soft_med, j_mac, a_mac, da_mac, All.Ti_Current});
+                        g_prev_macro_jerk.push_back(MacroComJerk{ctr_close, open.soft_med, dt_win, a_mac, da_mac, All.Ti_Current});
                         used_mj_close.push_back(1);
                     }
                 }
@@ -2418,8 +2417,11 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 std::vector<uint64_t> k_ring_extra;
                 const Op0SampleRing &ring = g_op0_ring[slot_id];
                 if(n_emitted < 1024 && ring.valid && ring.count > 0) {
-                    const double t_dyn = std::sqrt(std::max(pk.r_max, 1.0e-12) / std::max(pk.a_scale, 1.0e-30));
-                    const double max_age = 0.15 * t_dyn;
+                    /* Convert stored gravity scale to drift-clock units (dk/dd ~ a in comoving runs). */
+                    const double a_drift = std::max(
+                        pk.a_scale * (All.ComovingIntegrationOn ? std::max(All.Time, 1.0e-12) : 1.0), 1.0e-30);
+                    const double t_dyn = std::sqrt(std::max(pk.r_max, 1.0e-12) / a_drift);
+                    const double max_age = 0.50 * t_dyn;
                     s_ring_extra.reserve(1024 - n_emitted);
                     k_ring_extra.reserve(1024 - n_emitted);
                     std::set<ParticleKey> ring_added;
@@ -2771,6 +2773,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
      * window (step 0 / fresh peak), cap its initial jump to DO_MIN_JUMP_BINS (4x) so no encounter
      * takes a blind 64x jump before its exact COM jerk is measured. */
     for(int k = 0; k < DO_MAX_PEAKS; k++) {g_pk_a_ext_exact[k] = 0.0;}
+    double max_dtdk_wh = 1.0e300;
     int eff_max_jump_q = max_jump_q;
     {
         const integertime max_cand_dti = GET_INTEGERTIME_FROM_TIMEBIN(std::min(best_b, min_coll + max_jump_q));
@@ -2802,18 +2805,26 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 used_mj[best_j] = 1;
                 const MacroComJerk &mj = g_prev_macro_jerk[best_j];
                 if(k < (size_t)DO_MAX_PEAKS) {g_pk_a_ext_exact[k] = mj.a0_mag;}
-                /* Require macroscopic |da_com| >= 0.015*a_scale (well above Barnes-Hut ErrTolForceAcc)
-                 * and scale by max(a0_mag, 0.15*a_scale) so tree force tolerance never locks out windows. */
-                if(mj.da_mag >= 0.015 * pk.a_scale && mj.a0_mag >= 0.03 * pk.a_scale && mj.j_ext > 1.0e-30) {
-                    const double a_ref = std::max(mj.a0_mag, 0.15 * pk.a_scale);
-                    max_dt_enc = std::min(max_dt_enc, 0.15 * (a_ref / mj.j_ext));
+                /* Comoving-exact 2nd-order Wisdom-Holman COM velocity-error cap using the candidate
+                 * window's own (cand_dt, cand_dk): (1/12) * (da_mac / dt_win) * cand_dt * cand_dk <= 0.01 * v_scale. */
+                if(mj.da_mag > 1.0e-30 && mj.dt_win > 1.0e-30 &&
+                   mj.a0_mag >= 0.03 * pk.a_scale && pk.v_scale > 1.0e-30) {
+                    const double lim = (0.12 * pk.v_scale * mj.dt_win) / mj.da_mag;
+                    if(std::isfinite(lim) && lim > 0.0) {
+                        max_dtdk_wh = std::min(max_dtdk_wh, lim);
+                    }
                 }
             } else {
                 any_unmatched_pk = true;
             }
         }
-        if(any_unmatched_pk) {
-            eff_max_jump_q = std::min(eff_max_jump_q, DO_MIN_JUMP_BINS);
+        int min_open_b = -1;
+        for(int b = min_coll + DO_MIN_JUMP_BINS; b <= best_b; b++) {
+            if(can_open_bin[b]) {min_open_b = b; break;}
+        }
+        /* Cap unmatched peaks to the smallest openable bin up to 5 bins (never a blind 64x jump). */
+        if(any_unmatched_pk && min_open_b > 0) {
+            eff_max_jump_q = std::min(eff_max_jump_q, std::min(5, min_open_b - min_coll));
         }
     }
 
@@ -2823,7 +2834,9 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         if(!can_open_bin[best_b]) {continue;}
         const integertime cand_step = GET_INTEGERTIME_FROM_TIMEBIN(best_b);
         if(All.Ti_Current + cand_step > TIMEBASE) {continue;}
-        if(get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + cand_step) <= max_dt_enc) {
+        const double cand_dt = get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + cand_step);
+        const double cand_dk = get_gravkick_factor(All.Ti_Current, All.Ti_Current + cand_step, -1, 0);
+        if(cand_dt <= max_dt_enc && (cand_dt * cand_dk) <= max_dtdk_wh) {
             final_ti_step = cand_step;
             break;
         }
