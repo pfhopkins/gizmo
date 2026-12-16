@@ -5215,7 +5215,9 @@ void gizmo_kokkos_finalize(void)
     mode_b_host_tree_free();
     nlr_mode_b_sym_step_cache_release();
     gpu_kicks_release();
+#ifdef GALSF_FB_MECHANICAL
     mechfb_eventrates_release();
+#endif
     density_hbm_gas_mirror_release();
     gradients_dev_pool_release_all();
     hydro_force_device_ctx_pool_release();
