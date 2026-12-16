@@ -578,7 +578,7 @@ void out2particle_resolvedismIMF(struct OUTPUT_STRUCT_NAME *out, int i, int mode
             IMF_ElemAccreted[i*NUM_RESOLVEDISM_ELEMENTS+k] += out->elem_accreted[k];
 #endif
         /* donor logging — the mode-0 primary loop is threaded too: shared vector needs the critical section */
-        if(IMF_AccretionMode == 1) {
+        if(IMF_AccretionMode == 1 || IMF_AccretionMode == 2) { /* 2: the own-cell pass (local only), its row names the parent cell */
             #pragma omp critical (imf_donor_log)
             {
                 if(out->r_max_donor > IMF_RmaxDonor[i]) {IMF_RmaxDonor[i] = out->r_max_donor;}
