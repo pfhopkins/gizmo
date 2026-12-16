@@ -5934,6 +5934,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         return GX_RECEIVER_DECLINED;
     }
     const bool stage_nodes_on_host = symmetric && !use_soa_node_bounds && !gpu_tree_node_arrays_on_device() && !gizmo_gpu_default_space_is_host();
+    /* The AoS node-bound routes read the node arrays: lease them before any staging, and decline (a controlled
+     * stop is then already requested) rather than read an unwritten tree. */
+    if(symmetric && !use_soa_node_bounds && !gpu_gravity_tree_ensure_host_aos("gx_device_receiver_walk")) {return GX_RECEIVER_DECLINED;}
 
     /* Exact GPU accept + Kokkos::sort dedup requires j_to_pool covering [0..num_local). */
     const bool can_exact_gpu_accept = (j_to_pool != nullptr && npart_bound >= num_local && num_pool > 0);

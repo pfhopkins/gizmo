@@ -33,6 +33,7 @@
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
 #include "../mesh/mode_b_local_walker.h"
+#include "../gravity/gpu_gravity_tree.h"   /* host AoS lease before threaded Mode-B fallback walks */
 #include "../mesh/neighbor_loop_runner.h"
 #include "../system/gpu_particles_arena.h"
 #endif
@@ -646,6 +647,8 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
             }
             std::vector<std::vector<int>> per_src_cands(nsrc);
             int walk_oom = 0;
+            /* Without the Mode-B host view the threaded walks read the node arrays: lease them here, serially. */
+            if(!mode_b_host_tree_view_if_ready()) {gpu_gravity_tree_ensure_host_aos("radfb_hii_local_walk");}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
 #endif

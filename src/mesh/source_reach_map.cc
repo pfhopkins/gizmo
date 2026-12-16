@@ -22,6 +22,7 @@
 #include "ghost_exchange_functions.h"     /* gx_extended_overlap_wrap_and_test, gx_extended_wrapped_separation */
 #include "ghost_symlist_lifecycle.h"      /* gizmo_ghost_safety_factor */
 #include "mode_b_local_walker.h"          /* ModeBTopleafMap */
+#include "../gravity/gpu_gravity_tree.h"  /* host AoS lease for the node-array fallbacks */
 #include "source_reach_map.h"
 
 namespace {
@@ -886,10 +887,13 @@ void build_now(int usable)
 {
     g_valid = 0;
     g_now_ti = -1;
+    /* The owned-subtree lists and the top-node pass read the node arrays wherever the Mode-B host view is absent. */
+    const int tree_readable = mode_b_host_tree_view_if_ready() || gpu_gravity_tree_ensure_host_aos("source_reach_map_build");
     const double t_call = MPI_Wtime();
     const double t_wall0 = wall_seconds();
     /* each vote: 2 = go on, 1 = not possible on this tree, 0 = failed (build_failed); MPI_MIN takes the worst */
     int ok = (usable && NTopleaves > 0 && All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 2 : 1;
+    if(!tree_readable) {ok = 0;}   /* the lease failed (a controlled stop is requested): never read the unwritten tree */
     if(NTask <= 1) {ok = 0;}   /* no other rank to route to */
 #if defined(BOX_SHEARING) && (BOX_SHEARING > 1)
     ok = 0;   /* the shear offset moves the radial wrap over the tree's lifetime, which no particle motion bound covers: node bound */
@@ -1550,16 +1554,14 @@ int source_reach_map_query_leaf(const double pos[3])
        leaf, so the position is checked against that cube */
     const int leaf_node = DomainNodeIndex[leaf];
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const int off = hv ? leaf_node - hv->tree_base : -1;
     double cx, cy, cz;
-    if(hv && hv->nodes) {
-        const int off = leaf_node - hv->tree_base;
-        if(off >= 0 && off < hv->num_nodes) {
-            cx = hv->nodes[off].center[0]; cy = hv->nodes[off].center[1]; cz = hv->nodes[off].center[2];
-        } else {
-            const struct NODE *nop = &Nodes[leaf_node];
-            cx = (double) nop->center[0]; cy = (double) nop->center[1]; cz = (double) nop->center[2];
-        }
+    if(hv && hv->nodes && off >= 0 && off < hv->num_nodes) {
+        cx = hv->nodes[off].center[0]; cy = hv->nodes[off].center[1]; cz = hv->nodes[off].center[2];
     } else {
+        /* The walk's caller leased the node arrays before its threaded region (mode_b_host_tree_ensure_for_host_fallback):
+         * O(1) here; an unwritten tree is never read (no map leaf on a failed lease). */
+        if(!gpu_gravity_tree_ensure_host_aos("source_reach_map_query_leaf")) {return -1;}
         const struct NODE *nop = &Nodes[leaf_node];
         cx = (double) nop->center[0]; cy = (double) nop->center[1]; cz = (double) nop->center[2];
     }
@@ -1584,6 +1586,7 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
         vmax_l = hnode.vmax;
         divvmax_l = hnode.divVmax;
     } else {
+        if(!gpu_gravity_tree_ensure_host_aos("source_reach_map_verdict")) {return -1;}   /* O(1): leased before the walk's region */
         const struct NODE *nop = &Nodes[leaf_node];
         center[0] = (double) nop->center[0]; center[1] = (double) nop->center[1]; center[2] = (double) nop->center[2];
         hn = 0.5 * (double) nop->len;
@@ -1650,6 +1653,8 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
     prep.type_mask = type_mask;
     prep.j_reach_scale = j_reach_scale;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    /* Without the host view the threaded per-leaf pass below reads the node arrays: lease them here. */
+    if(!hv && !gpu_gravity_tree_ensure_host_aos("source_reach_map_split_prep")) {return;}
     const integertime ti_now = All.Ti_Current;
     /* Single-source-of-truth per-leaf read-only bound prediction and fallback eligibility predicate. */
     auto eval_leaf = [&](int leaf, integertime &last_ti, double &last_dt_widen) -> bool {

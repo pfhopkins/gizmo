@@ -9,6 +9,7 @@
 #include "../core/proto.h"
 #include "../declarations/gpu_rng.h"
 #include "../mesh/kernel.h"
+#include "../gravity/gpu_gravity_tree.h"   /* host AoS lease for the startup node climbs */
 #include "../eos/composition_registry.h"
 #include "../galaxy_sf/single_star_record.h"
 #ifdef CBE_INTEGRATOR_RADIATION
@@ -1555,6 +1556,7 @@ void check_omega(void)
 void setup_smoothinglengths(void)
 {
     int i, no, p;
+    gpu_gravity_tree_ensure_host_aos("setup_smoothinglengths");   /* climbs the node arrays from Father[] */
     long long n_radius_estimated = 0; /* gas on a snapshot start whose file gave no usable kernel radius */
     if((RestartFlag == 0)||(RestartFlag==2)) // best for stability if we re-calc KernelRadius for snapshot restarts //
     {
@@ -1666,6 +1668,7 @@ void assign_unique_ids(void)
 void ags_setup_smoothinglengths(void)
 {
     int i, no, p;
+    gpu_gravity_tree_ensure_host_aos("ags_setup_smoothinglengths");
     if(RestartFlag == 0 || RestartFlag == 2)
     {
         for(i = 0; i < NumPart; i++)
@@ -1713,6 +1716,7 @@ void ags_setup_smoothinglengths(void)
 void disp_setup_smoothinglengths(void)
 {
     int i, no, p;
+    gpu_gravity_tree_ensure_host_aos("disp_setup_smoothinglengths");
     if(RestartFlag == 0 || RestartFlag == 2)
     {
         for(i = 0; i < NumPart; i++)

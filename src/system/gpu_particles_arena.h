@@ -13,6 +13,15 @@ struct DriftKickTableView;
 extern "C" {
 #endif
 
+enum { GIZMO_LET_WINDOW_BYTES = 64 * 1024 * 1024 };
+struct GizmoLetWindowSlice {int peer, first, end, bytes, offset;};
+struct GizmoLetMpiWindows {
+    unsigned char *send[2], *recv[2];
+};
+/* Serialized by treebuild. Successful allocations live until GPU/MPI shutdown. */
+int gizmo_gpu_let_mpi_windows(struct GizmoLetMpiWindows *windows);
+int gizmo_gpu_let_hbm_fits(size_t bytes);
+
 /* Bind aliases to the canonical arrays for legacy callers. */
 void gpu_particles_arena_acquire(int min_capacity,
                                  struct particle_data *P_host,
@@ -64,6 +73,9 @@ void gpu_particles_arena_refresh_from_host(int min_capacity,
 /* DIAGNOSTIC: tag the upcoming acquire with a short descriptive string so
  * that GIZMO_GPU_ARENA_DEBUG mismatch messages identify the call site. */
 void gpu_particles_arena_set_site(const char *site);
+
+/* Consume the moment-refresh stamp for the LET exchange of this build attempt. */
+int gpu_particles_arena_take_let_moment_refresh(void);
 
 /* Compact staging for batched device work over a subset of particles.
  *

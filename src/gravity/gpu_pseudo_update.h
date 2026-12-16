@@ -40,6 +40,13 @@ int gpu_force_flag_localnodes(void);
  * CPU loop.  Returns 0 on success. */
 int gpu_scatter_pseudo_to_soa(void);
 
+struct GpuPseudoTopNode {
+    NODE node;
+    extNODE ext;
+    bool publish;
+};
+int gpu_exchange_pseudo_top_slice(GpuPseudoTopNode *host, int write);
+
 /* Mirror a contiguous batch of `n` imported decoded records starting at absolute node index
  * `no_first` into the SoA `m`, streaming one field array at a time. */
 struct gpu_gravity_tree_soa_t;

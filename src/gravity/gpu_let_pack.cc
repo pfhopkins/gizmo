@@ -698,6 +698,7 @@ namespace {
 static unsigned char *let_send_stage = nullptr;
 static size_t let_send_stage_cap = 0;
 static uint64_t let_send_lease = 0;
+static bool let_send_lease_direct = false;
 [[maybe_unused]] static uint64_t let_send_next_lease = 0;
 }
 
@@ -717,7 +718,11 @@ extern "C" void gpu_let_pack_release(void) {(void) gpu_let_pack_trim_if_idle();}
 
 extern "C" void gpu_let_pack_native_release(uint64_t lease)
 {
-    if(lease && lease == let_send_lease) {let_send_lease = 0;}
+    if(lease && lease == let_send_lease) {
+        let_send_lease = 0;
+        if(let_send_lease_direct) {gpu_let_pack_native_trim_if_idle();}
+        let_send_lease_direct = false;
+    }
 }
 
 #if !defined(SELFGRAVITY_OFF) && !defined(SUBFIND) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)) && defined(GIZMO_GPU_LET_NATIVE_SOURCE)
@@ -752,6 +757,8 @@ constexpr int let_record_cap = 1 << 22;
 constexpr double let_producer_hbm_fraction = 0.40;
 using LetPinned = GIZMO_KOKKOS_PINNED_HOST_SPACE;
 using LetNativeRange = Kokkos::RangePolicy<LetExSpace, Kokkos::LaunchBounds<256, 4>>;
+/* Optional RT/CR/sink fields increase projection register pressure. */
+using LetProjectionRange = Kokkos::RangePolicy<LetExSpace, Kokkos::LaunchBounds<256, 0>>;
 
 struct LetNativeRunLayout {
     int root_begin, root_end;
@@ -762,6 +769,138 @@ struct LetNativePeerLayout {
     int global_record;
     GpuLetPeerStream stream;
 };
+
+/* Use the same source values as the current moment build. All other particle
+ * inputs retain the LET codec's source conventions and accumulation order. */
+struct LetNativeProjection {
+    GpuLetSource source;
+    gpu_moment_refresh_precomputed_view_t precomputed;
+
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+    KOKKOS_INLINE_FUNCTION void particle(int p, moment_particle_src<MyFloat> &s) const
+    {
+        const auto &pa = source.particles[p];
+        s = {};
+        s.mass = pa.GravitatingMass();
+        for(int d = 0; d < 3; ++d) {s.pos[d] = pa.Pos[d]; s.vel[d] = pa.Vel[d];}
+        s.motion_bound = particle_motion_speed_bound(p, source.particles, source.cells);
+        s.type = pa.Type;
+        s.force_softening = ForceSoftening_KernelRadius_P(p, source.particles);
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+        if(pa.Type == 5) {s.kernel_radius = pa.KernelRadius;}
+#endif
+#if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
+        s.sink_mass_reservoir = pa.Sink_Mass_Reservoir;
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+        for(int d = 0; d < 3; ++d) {s.acc_prevstep[d] = pa.Acc_Total_PrevStep[d];}
+#endif
+#if defined(SINK_CALC_DISTANCES) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        s.max_feedback_vel = pa.MaxFeedbackVel;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        for(int d = 0; d < 6; ++d) {s.tidal_prevstep[d] = pa.tidal_tensorps_prevstep.data[d];}
+#endif
+#ifdef RT_USE_GRAVTREE
+        for(int b = 0; b < N_RT_FREQ_BINS; ++b) {s.src_lum[b] = precomputed.src_lum[size_t(p) * N_RT_FREQ_BINS + b];}
+#ifdef CHIMES_STELLAR_FLUXES
+        for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; ++b) {
+            s.src_lum_G0[b] = precomputed.src_lum_G0[size_t(p) * CHIMES_LOCAL_UV_NBINS + b];
+            s.src_lum_ion[b] = precomputed.src_lum_ion[size_t(p) * CHIMES_LOCAL_UV_NBINS + b];
+        }
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+        s.bh_lum = precomputed.bh_lum[p];
+        for(int d = 0; d < 3; ++d) {s.bh_angle[d] = precomputed.bh_angle[p][d];}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        s.cr_inject = precomputed.cr_inject[p];
+#endif
+    }
+#endif
+
+    KOKKOS_INLINE_FUNCTION bool materialize(const GpuLetSelection &sel, LETNodeWire &wire) const
+    {
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+        if(precomputed.valid && sel.source < 0) {
+            const int p = ~sel.source;
+            if(!source.is_particle(p)) {return false;}
+            if(sel.aux < 0) {
+                moment_particle_src<MyFloat> input;
+                particle(p, input);
+                let_emit_particle_leaf_from_src(p, source.particles[p], &input, source.ti_build, LET_WIRE_EXIT, &wire);
+            } else {
+#if TREE_LEAF_BUCKET_SIZE > 1
+                if(!source.is_node(sel.aux)) {return false;}
+                int boundary = source.tree.sibling[sel.aux - source.node_base];
+                const int slot = source.bucket_slot(sel.aux, p, boundary);
+                if(slot < 0) {return false;}
+                memset(&wire, 0, sizeof(wire));
+                wire.remote_id = sel.source;
+                moment_node_ref<MyFloat> ref;
+                let_wire_moment_ref(&wire, &ref);
+                int n = 0;
+                bool parent_cube = false;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                bool all_type4 = true;
+#endif
+                for(int q = p; q != boundary; q = source.tree.nextnode_aux[q]) {
+                    if(!source.is_particle(q) || q >= source.tree.nextnode_aux_size || ++n > TREE_LEAF_BUCKET_SIZE)
+                        {return false;}
+                    if(!parent_cube) {parent_cube = source.bucket_member_outside(sel.aux, slot, q);}
+                    moment_particle_src<MyFloat> input;
+                    particle(q, input);
+                    moment_accum_add_particle<moment_plain_ops, MyFloat>(ref, input);
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                    all_type4 = all_type4 && source.particles[q].Type == 4;
+#endif
+                }
+                if(n < 2) {return false;}
+                double center[3], len;
+                source.bucket_geometry(sel.aux, slot, parent_cube, center, len);
+                wire.node.center = Vec3<MyFloat>{(MyFloat) center[0], (MyFloat) center[1], (MyFloat) center[2]};
+                moment_finalize<MyFloat>(ref, wire.node.center);
+                wire.node.len = (MyFloat) len;
+                wire.node.u.d.bitflags = 1u << BITFLAG_MULTIPLEPARTICLES;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+                if(all_type4) {wire.node.u.d.bitflags |= 1u << BITFLAG_PURE_TYPE4_NODE;}
+#endif
+                wire.node.Ti_current = source.ti_build;
+                wire.leaf_tag = LET_LEAF_TAG_TRUNCATED_AGGREGATE;
+#else
+                return false;
+#endif
+            }
+            wire.node.u.d.father = -1;
+            wire.node.u.d.sibling = sel.sibling;
+            wire.node.u.d.nextnode = sel.nextnode;
+            return true;
+        }
+#endif
+        return source.materialize(sel, wire);
+    }
+};
+
+/* The lease protects these exact device selections until the last MPI round. */
+struct LetEncodeSlice {
+    int record, prefix, bytes, offset;
+};
+struct LetNativeDirectPack {
+    LetNativeProjection projection;
+    GpuLetSelection *selections;
+    unsigned char *kinds;
+    uint64_t *offsets;
+    int *failed;
+    LetEncodeSlice *device_slices;
+    std::vector<LetEncodeSlice> slices;
+    std::vector<int> record_prefix;
+    const LETSubtreeHeader *device_headers;
+    std::vector<LETSubtreeHeader> headers;
+    std::vector<int> chunk_prefix;
+    std::vector<int> chunks;  /* pairs of exclusive peer record end and padded bytes */
+};
+static LetNativeDirectPack let_direct_pack;
 
 /* Header prefixes fit in the low 23 bits. The remaining bits hold a sum
  * over disjoint subtrees, including saturated counts from oversized packs. */
@@ -813,9 +952,15 @@ struct LetNativeDeviceBuffers {
         resident -= slot.bytes;
         slot = {};
     }
+    template<class... Ptrs> void keep(Ptrs... ptrs)
+    {
+        for(auto &slot : slots) {
+            if(slot.ptr && !((slot.ptr == ptrs) || ...)) {release(slot);}
+        }
+    }
     void clear()
     {
-        for(auto &slot : slots) {release(slot);}
+        keep();
     }
 };
 static LetNativeDeviceBuffers let_native_device;
@@ -827,14 +972,16 @@ struct LetNativeScratch {
     GpuLetPackOutput &out;
     size_t limit, used = 0;
     size_t next = 0;
+    bool direct;
 
-    LetNativeScratch(GpuLetPackOutput &out_, size_t limit_) : out(out_), limit(limit_)
+    LetNativeScratch(GpuLetPackOutput &out_, size_t limit_, bool direct_) : out(out_), limit(limit_), direct(direct_)
     {
         let_native_active = true;
         if(let_native_device.resident > limit) {let_native_device.clear();}
     }
     ~LetNativeScratch()
     {
+        if(direct && !let_send_lease) {let_native_device.clear();}
         let_native_active = false;
     }
     bool make_room(size_t bytes, size_t idle_begin)
@@ -843,10 +990,15 @@ struct LetNativeScratch {
         for(size_t i = idle_begin; i < pool.slots.size() && bytes > limit - pool.resident; ++i) {
             pool.release(pool.slots[i]);
         }
-        if(bytes > limit - pool.resident) {return false;}
+        if(bytes > limit - pool.resident || (direct && !gizmo_gpu_let_hbm_fits(bytes))) {return false;}
         if(gizmo_device_has_room(bytes, let_producer_hbm_fraction)) {return true;}
         for(size_t i = idle_begin; i < pool.slots.size(); ++i) {pool.release(pool.slots[i]);}
         return gizmo_device_has_room(bytes, let_producer_hbm_fraction);
+    }
+    template<class... Ptrs> void keep(Ptrs... ptrs)
+    {
+        let_native_device.keep(ptrs...);
+        used = let_native_device.resident;
     }
     bool can_fit(size_t bytes)
     {
@@ -905,6 +1057,198 @@ template<class T> static void let_native_read(const LetExSpace &ex, T *to, const
     if(!n) {return;}
     Kokkos::deep_copy(ex, Kokkos::View<T *, Kokkos::HostSpace, LetUnmanaged>(to, n),
         Kokkos::View<const T *, LetDevSpace, LetUnmanaged>(from, n));
+}
+
+/* Cover leaves arrive as bounds and opening scalars. For an orphan, c0 is
+ * its local top-node index and half[0] is its displacement bound. */
+struct LetCoverInterval {int first, last, depth, exit;};
+
+static void let_build_device_covers(const LetExSpace &ex, const GpuLetPackInput &in,
+    GpuLetPeerCover *peers, LETCoverNode *leaves, GpuLetRun *runs, LETSourceRange *ranges,
+    const LETSourceRange *host_ranges, const GpuLetSource &source, int *order,
+    LetCoverInterval *intervals, double *real, int *integer)
+{
+    using L = GpuLetCoverLayout;
+    const int stride = in.ncover;
+    if(ranges && host_ranges) {
+        let_native_upload(ex, ranges, host_ranges, size_t(2) * in.ntop - 1);
+    } else if(ranges) {
+        /* Each interval has its reference pre-order index. Build leaves first,
+         * then merge each level in child order. */
+        int depth = 0;
+        while((1 << depth) < in.ntop) {++depth;}
+        for(int level = depth; level >= 0; --level) {
+            Kokkos::parallel_for("let_source_ranges", LetNativeRange(ex, 0, 1 << level), KOKKOS_LAMBDA(int path) {
+                int lo = 0, hi = in.ntop, index = 0;
+                for(int bit = level - 1; bit >= 0; --bit) {
+                    if(hi - lo == 1) {return;}
+                    const int mid = lo + (hi - lo) / 2;
+                    if(path & (1 << bit)) {index += 2 * (mid - lo); lo = mid;}
+                    else {++index; hi = mid;}
+                }
+                LETSourceRange result = {};
+                result.end = hi;
+                auto &b = result.bounds;
+                if(hi - lo == 1) {
+                    const int node = in.top[lo].node;
+                    if(source.is_node(node)) {
+                        const int k = node - in.node_base;
+                        const auto &t = source.tree;
+                        result.can_prune = (t.bitflags[k] & (1u << BITFLAG_MULTIPLEPARTICLES)) && t.mass[k] > 0;
+                        if(!result.can_prune) {ranges[index] = result; return;}
+                        b.max_len = t.len[k];
+                        if(in.lifetime_dti > 0) {b.max_len += TREE_NODE_WIDENING_DELTA((double) t.vmax[k], in.lifetime_drift);}
+                        b.max_mass = t.mass[k]; b.max_soft = t.maxsoft[k];
+#if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
+                        b.has_sink = t.N_SINK[k] > 0;
+#endif
+                        for(int d = 0; d < 3; ++d) {
+                            b.cen[d] = t.center[k][d];
+                            const double distance = fabs((double) t.s[k][d] - b.cen[d]);
+                            if(!Kokkos::isfinite(distance)) {
+                                result.can_prune = false;
+                                ranges[index] = result;
+                                return;
+                            }
+                            b.half = gpu_let_max(b.half, distance);
+                        }
+                        result.can_prune &= b.max_len >= 0 && b.max_soft >= 0;
+                    }
+                } else {
+                    const auto &left = ranges[index + 1], &right = ranges[index + 2 * ((hi - lo) / 2)];
+                    result.can_prune = left.can_prune && right.can_prune;
+                    if(result.can_prune) {
+                        const auto &l = left.bounds, &r = right.bounds;
+                        b.max_len = gpu_let_max(l.max_len, r.max_len);
+                        b.max_mass = gpu_let_max(l.max_mass, r.max_mass);
+                        b.max_soft = gpu_let_max(l.max_soft, r.max_soft);
+                        b.has_sink = l.has_sink || r.has_sink;
+                        for(int d = 0; d < 3; ++d) {
+                            const double min_l = l.cen[d] - l.half, min_r = r.cen[d] - r.half;
+                            const double low = min_r < min_l ? min_r : min_l;
+                            b.cen[d] = 0.5 * (low + gpu_let_max(l.cen[d] + l.half, r.cen[d] + r.half));
+                            b.half = gpu_let_max(b.half, gpu_let_max(fabs(l.cen[d] - b.cen[d]) + l.half,
+                                                                   fabs(r.cen[d] - b.cen[d]) + r.half));
+                        }
+                        b.half = nextafter(b.half, DBL_MAX);
+                    }
+                }
+                ranges[index] = result;
+            });
+        }
+    }
+    Kokkos::parallel_for("let_spatial_cover", LetNativeRange(ex, 0, in.nranks), KOKKOS_LAMBDA(int p) {
+        auto &peer = peers[p];
+        if(!peer.spatial_count) {return;}
+        const int offset = peer.offset, leaf_offset = peer.root.c1, count = (peer.spatial_count + 1) / 2;
+        LETCoverNode root = {};
+        root.c0 = count > 1 ? -2 : -1; root.c1 = -1;
+        root.aold_min = root.min_soft = DBL_MAX;
+        double lower[3] = {DBL_MAX, DBL_MAX, DBL_MAX}, upper[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
+        for(int j = leaf_offset; j < leaf_offset + count; ++j) {
+            order[j] = j;
+            auto &leaf = leaves[j];
+            if(leaf.c0 >= 0) {
+                const int k = leaf.c0 - in.node_base;
+                const double half = 0.5 * (double) source.tree.len[k], displacement = leaf.half[0];
+                for(int d = 0; d < 3; ++d) {
+                    const double center = source.tree.center[k][d];
+                    leaf.cen[d] = (center - half) - displacement;
+                    leaf.half[d] = (center + half) + displacement;
+                }
+            }
+            for(int d = 0; d < 3; ++d) {
+                if(leaf.cen[d] < lower[d]) {lower[d] = leaf.cen[d];}
+                if(leaf.half[d] > upper[d]) {upper[d] = leaf.half[d];}
+            }
+            if(leaf.max_soft > root.max_soft) {root.max_soft = leaf.max_soft;}
+            if(leaf.min_soft < root.min_soft) {root.min_soft = leaf.min_soft;}
+            if(leaf.aold_min < root.aold_min) {root.aold_min = leaf.aold_min;}
+            root.has_sink |= leaf.has_sink;
+        }
+        for(int d = 0; d < 3; ++d) {
+            root.cen[d] = 0.5 * (lower[d] + upper[d]);
+            root.half[d] = 0.5 * (upper[d] - lower[d]);
+        }
+        const bool lazy = peer.root.c0 != 0;
+        peer.root = root;
+        if(ranges && ranges[0].can_prune && (lazy || count <= 62)) {
+            /* Preserve the rank-wide prefilter and avoid partitioning a cover
+             * that no source can open. c1 is unused in the rank-root stub. */
+            GpuLetBoundDistances distances;
+            GpuLetQueryStats stats;
+            const auto &b = ranges[0].bounds;
+            if(gpu_let_bound_distances(in, b, root, distances, !lazy && count > 1) &&
+               !gpu_let_bound_opens(in, stats, root, distances.lower, b.max_len, b.max_mass, b.max_soft, b.has_sink))
+                {peer.root.c1 = -2; return;}
+        }
+        intervals[offset] = {leaf_offset, leaf_offset + count, 0, -1};
+        for(int node = 0; node < peer.spatial_count; ++node) {
+            const int k = offset + node;
+            const auto region = intervals[k];
+            peer.max_depth = gpu_let_max(peer.max_depth, region.depth);
+            if(peer.max_depth >= 62) {return;}
+            const bool internal = region.last - region.first > 1;
+            double extent[3], center[3];
+            for(int d = 0; d < 3; ++d) {
+                double lo = DBL_MAX, hi = -DBL_MAX;
+                bool invalid = false;
+                for(int j = region.first; j < region.last; ++j) {
+                    const auto &leaf = leaves[order[j]];
+                    const double a = leaf.cen[d], b = leaf.half[d];
+                    invalid |= !(Kokkos::isfinite(a) && Kokkos::isfinite(b) && a <= b);
+                    if(a < lo) {lo = a;}
+                    if(b > hi) {hi = b;}
+                }
+                if(internal && invalid) {lo = -DBL_MAX; hi = DBL_MAX;}
+                extent[d] = hi - lo;
+                center[d] = 0.5 * (lo + hi);
+                real[size_t(L::Center + d) * stride + k] = center[d];
+                real[size_t(L::Half + d) * stride + k] = 0.5 * extent[d];
+            }
+            int left = -1, right = -1;
+            if(internal) {
+                int axis = extent[1] > extent[0] ? 1 : 0;
+                if(extent[2] > extent[axis]) {axis = 2;}
+                const double split = center[axis];
+                int i = region.first, j = region.last - 1;
+                while(i <= j) {
+                    while(i <= j && 0.5 * (leaves[order[i]].cen[axis] + leaves[order[i]].half[axis]) < split) {++i;}
+                    while(i <= j && 0.5 * (leaves[order[j]].cen[axis] + leaves[order[j]].half[axis]) >= split) {--j;}
+                    if(i >= j) {break;}
+                    const int tmp = order[i]; order[i++] = order[j]; order[j--] = tmp;
+                }
+                const int mid = i == j || i == region.first || i == region.last ?
+                    region.first + (region.last - region.first) / 2 : i;
+                left = node + 1; right = node + 2 * (mid - region.first);
+                intervals[offset + left] = {region.first, mid, region.depth + 1, right};
+                intervals[offset + right] = {mid, region.last, region.depth + 1, region.exit};
+            }
+            integer[size_t(L::Left) * stride + k] = left;
+            integer[size_t(L::Right) * stride + k] = right;
+            integer[size_t(L::Escape) * stride + k] = region.exit;
+        }
+        for(int k = offset + peer.spatial_count - 1; k >= offset; --k) {
+            const int left = integer[size_t(L::Left) * stride + k], right = integer[size_t(L::Right) * stride + k];
+            GpuLetCoverViews cover = {{}, real, integer, stride};
+            LETCoverNode v = left < 0 ? leaves[order[intervals[k].first]] : cover.node(offset + left);
+            if(left >= 0) {
+                const auto r = cover.node(offset + right);
+                v.max_soft = v.max_soft > r.max_soft ? v.max_soft : r.max_soft;
+                v.min_soft = v.min_soft < r.min_soft ? v.min_soft : r.min_soft;
+                v.aold_min = v.aold_min < r.aold_min ? v.aold_min : r.aold_min;
+                v.has_sink |= r.has_sink;
+            }
+            real[size_t(L::MaxSoft) * stride + k] = v.max_soft;
+            real[size_t(L::MinSoft) * stride + k] = v.min_soft;
+            real[size_t(L::OldAcc) * stride + k] = v.aold_min;
+            integer[size_t(L::HasSink) * stride + k] = v.has_sink;
+        }
+    });
+    Kokkos::parallel_for("let_cover_prefilter", LetNativeRange(ex, 0, in.nruns), KOKKOS_LAMBDA(int i) {
+        auto &run = runs[i];
+        if(peers[run.peer].root.c1 == -2) {run.flags |= GpuLetRunRootClosed;}
+    });
 }
 
 /* Called after a successful fence. An explicit device endrun still requests
@@ -1007,7 +1351,7 @@ extern "C" int gpu_let_pack_native_trim_if_idle(void)
 {
     int trimmed = 0;
 #if GIZMO_GPU_LET_NATIVE_ENABLED
-    if(!let_native_active && let_native_device.resident) {
+    if(!let_native_active && !let_send_lease && let_native_device.resident) {
         let_native_device.clear();
         trimmed = 1;
     }
@@ -1027,7 +1371,8 @@ extern "C" void gpu_let_pack_native_shutdown(void)
 extern "C" size_t gpu_let_install_pinned_bytes(void);
 extern "C" size_t gpu_let_install_device_bytes(void);
 
-extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out)
+static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, bool direct,
+                           const LETCoverNode *cover_leaves = nullptr, size_t nleaves = 0, bool refreshed = false)
 {
     *out = {};
     out->malformed = out->invalid = out->kicked = INT_MAX;
@@ -1049,7 +1394,7 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         gpu_let_pack_native_trim_if_idle();
         return 0;
     }
-    LetNativeScratch buffers(*out, std::min(let_producer_hbm_cap, GIZMO_LET_TOTAL_DEV_CAP - installer_bytes));
+    LetNativeScratch buffers(*out, std::min(let_producer_hbm_cap, GIZMO_LET_TOTAL_DEV_CAP - installer_bytes), direct);
     out->decline = GpuLetDeclineFrontier;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1068,6 +1413,10 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         input.ngas = N_gas;
         const GpuLetSource source = {*gpu_gravity_tree_soa(), particles, cells, (integertime) input.ti_build,
             input.node_base, input.live_nodes, input.particle_slots, input.npart};
+
+        auto precomputed = refreshed ? gpu_moment_refresh_precomputed_view() : gpu_moment_refresh_precomputed_view_t{};
+        if(precomputed.npart != input.npart) {precomputed.valid = 0;}
+        const LetNativeProjection projection = {source, precomputed};
 
         int roots = 0;
         bool ranges_used = false;
@@ -1111,6 +1460,9 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         auto *d_cover_int = buffers.alloc<int>(int_count, "let_native_cover_int");
         const size_t nrange = ranges_used ? 2 * size_t(input.ntop) - 1 : 0;
         auto *d_ranges = buffers.alloc<LETSourceRange>(nrange, "let_native_ranges");
+        auto *d_cover_leaves = buffers.alloc<LETCoverNode>(nleaves, "let_device_cover_leaves");
+        auto *d_cover_order = buffers.alloc<int>(nleaves, "let_device_cover_order");
+        auto *d_cover_intervals = buffers.alloc<LetCoverInterval>(direct ? ncover : 0, "let_device_cover_intervals");
         auto *d_layout = buffers.alloc<LetNativeRunLayout>(layout.size(), "let_native_run_layout");
         auto *d_run_prefix = buffers.alloc<uint64_t>(run_prefix.size(), "let_native_run_prefix");
         auto *d_roots = buffers.alloc<GpuLetRoot>(roots, "let_native_roots");
@@ -1122,7 +1474,16 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         auto *d_diag = buffers.alloc<GpuLetDiagnostics>(1, "let_native_diagnostics");
         /* The arena is uninitialized. Its capacity does not add per-build
          * memory traffic, and the first build has the same ceiling as later ones. */
-        int capacity = int(std::min<size_t>(let_task_cap, (buffers.limit - buffers.used) / sizeof(GpuLetTask)));
+        size_t task_cap = let_task_cap;
+        if(direct) {
+            int active_peers = 0;
+            for(int r = 0; r < in->nruns; ++r) {
+                const auto &run = in->runs[r];
+                if((!r || run.peer != in->runs[r - 1].peer) && !(run.flags & GpuLetRunRootClosed)) {++active_peers;}
+            }
+            task_cap = std::min(task_cap, size_t(active_peers) * (size_t(input.live_nodes) + 2 * size_t(input.npart)));
+        }
+        int capacity = int(std::min(task_cap, (buffers.limit - buffers.used) / sizeof(GpuLetTask)));
         while(capacity && !buffers.can_fit(size_t(capacity) * sizeof(GpuLetTask))) {
             capacity /= 2;
         }
@@ -1139,9 +1500,15 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         let_native_upload(ex, d_top, in->top, input.ntop);
         let_native_upload(ex, d_runs, in->runs, input.nruns);
         let_native_upload(ex, d_peers, in->peers, input.nranks);
-        let_native_upload<LetPinned>(ex, d_cover_real, in->cover_real, real_count);
-        let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
-        let_native_upload(ex, d_ranges, in->ranges, nrange);
+        if(direct) {
+            let_native_upload(ex, d_cover_leaves, cover_leaves, nleaves);
+            let_build_device_covers(ex, input, d_peers, d_cover_leaves, d_runs, d_ranges, in->ranges, source,
+                                    d_cover_order, d_cover_intervals, d_cover_real, d_cover_int);
+        } else {
+            let_native_upload<LetPinned>(ex, d_cover_real, in->cover_real, real_count);
+            let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
+            let_native_upload(ex, d_ranges, in->ranges, nrange);
+        }
         let_native_upload(ex, d_layout, layout.data(), layout.size());
         Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_replay, replay.size()), 0);
         Kokkos::deep_copy(ex, Kokkos::View<uint64_t *, LetDevSpace, LetUnmanaged>(d_tests, run_tests.size()), uint64_t(0));
@@ -1163,6 +1530,15 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
                 const int mid = lo + (hi - lo) / 2;
                 if(d_layout[mid].root_end <= i) {lo = mid + 1;}
                 else {hi = mid;}
+            }
+            if(d_runs[lo].flags & GpuLetRunRootClosed) {
+                d_roots[i] = {lo, 0, 0, 0};
+                if(i == d_layout[lo].root_begin) {
+                    GpuLetQueryStats stats;
+                    stats.opening();
+                    select.tally(lo, i, stats);
+                }
+                return;
             }
             select.seed(i, lo, d_runs[lo].begin + i - d_layout[lo].root_begin, d_roots[i]);
         });
@@ -1322,6 +1698,7 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         }
         ex.fence(g_lbl_let_cover_fence);
         if(let_native_check_error("gpu_let_place_level")) {return 0;}
+        if(direct) {buffers.keep(d_selections, d_packed_headers, d_failed);}
         const double t_encode = my_second();
         out->order_s = timediff(t_order, t_encode);
         out->select_s = timediff(t_select, t_encode);
@@ -1334,7 +1711,7 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         }
         let_native_upload(ex, d_peer, peer.data(), peer.size());
         Kokkos::deep_copy(ex, Kokkos::View<int, LetDevSpace, LetUnmanaged>(d_failed), 0);
-        Kokkos::parallel_reduce("gpu_let_native_classify", LetNativeRange(ex, 0, records),
+        Kokkos::parallel_reduce("gpu_let_native_classify", LetProjectionRange(ex, 0, records),
             KOKKOS_LAMBDA(int i, int &plain, int &rt, int &compact, int &full) {
             const GpuLetSelection s = d_selections[i];
             if((s.source < 0 && s.aux >= 0) || (s.source >= 0 && s.aux != LET_LEAF_TAG_REAL_LEAF)) {
@@ -1342,7 +1719,7 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
                 return;
             }
             LETNodeWire wire;
-            if(!source.materialize(s, wire)) {
+            if(!projection.materialize(s, wire)) {
                 Kokkos::atomic_exchange(d_failed, 1);
                 d_kinds[i] = 0;
                 return;
@@ -1382,6 +1759,77 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
             let_send_peers[p] = s;
         }
         const size_t header_bytes = (size_t)headers * sizeof(LETSubtreeHeader);
+        if(direct) {
+            /* A peer gets enough descriptors for the pessimistic fixed-record split.
+             * The device fills them greedily using the actual 64-bit byte offsets. */
+            auto &plan = let_direct_pack;
+            int max_record = 1;
+            for(int k = LET_WIRE_KIND_FULL; k < LET_WIRE_KIND_COUNT; ++k) {
+                max_record = std::max(max_record, 1 + sizes.bytes[k]);
+            }
+            const int min_chunk_records = GIZMO_LET_WINDOW_BYTES / max_record;
+            if(!min_chunk_records || out->replayed) {return 0;}
+            plan.chunk_prefix.assign(size_t(input.nranks) + 1, 0);
+            for(int p = 0; p < input.nranks; ++p) {
+                plan.chunk_prefix[p + 1] = plan.chunk_prefix[p] +
+                    (peer[p].stream.records + min_chunk_records - 1) / min_chunk_records;
+            }
+            plan.chunks.resize(2 * size_t(plan.chunk_prefix.back()));
+            plan.headers.resize(headers);
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+            plan.device_headers = d_packed_headers;
+#endif
+            plan.record_prefix.resize(peer.size());
+            for(size_t p = 0; p < peer.size(); ++p) {plan.record_prefix[p] = peer[p].global_record;}
+            plan.slices.resize(peer.size());
+            plan.device_slices = buffers.alloc<LetEncodeSlice>(peer.size(), "let_encode_slices");
+            auto *d_chunk_prefix = buffers.alloc<int>(plan.chunk_prefix.size(), "let_chunk_prefix");
+            auto *d_chunks = buffers.alloc<int>(plan.chunks.size(), "let_chunk_ranges");
+            let_native_upload(ex, d_chunk_prefix, plan.chunk_prefix.data(), plan.chunk_prefix.size());
+            Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_chunks, plan.chunks.size()), 0);
+            Kokkos::parallel_for("let_chunk_ranges", LetNativeRange(ex, 0, input.nranks), KOKKOS_LAMBDA(int p) {
+                const int base = d_peer[p].global_record, end = d_peer[p + 1].global_record;
+                int chunk = d_chunk_prefix[p];
+                for(int first = base; first < end;) {
+                    int lo = first + 1, hi = end;
+                    while(lo < hi) {
+                        const int mid = lo + (hi - lo + 1) / 2;
+                        if(d_offsets[mid] - d_offsets[first] + uint64_t(mid - first) <= GIZMO_LET_WINDOW_BYTES)
+                            {lo = mid;}
+                        else {hi = mid - 1;}
+                    }
+                    const uint64_t bytes = d_offsets[lo] - d_offsets[first] + uint64_t(lo - first);
+                    d_chunks[2 * chunk] = lo - base;
+                    d_chunks[2 * chunk + 1] = int((bytes + LET_WIRE_UNIT_BYTES - 1) /
+                                                  LET_WIRE_UNIT_BYTES * LET_WIRE_UNIT_BYTES);
+                    ++chunk;
+                    first = lo;
+                }
+            });
+            let_native_read(ex, plan.chunks.data(), d_chunks, plan.chunks.size());
+            let_native_read(ex, plan.headers.data(), d_packed_headers, headers);
+            ex.fence(g_lbl_let_cover_fence);
+            if(let_native_check_error("let_chunk_ranges")) {return 0;}
+            plan.projection = projection;
+            plan.selections = d_selections;
+            plan.kinds = d_kinds;
+            plan.offsets = d_offsets;
+            plan.failed = d_failed;
+            buffers.keep(plan.selections, plan.kinds, plan.offsets, plan.failed, plan.device_slices
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+                         , plan.device_headers
+#endif
+                         );
+            out->headers = plan.headers.data();
+            out->peers = let_send_peers.data();
+            out->open_tests = let_send_open_tests.data();
+            if(++let_send_next_lease == 0) {++let_send_next_lease;}
+            out->lease = let_send_lease = let_send_next_lease;
+            let_send_lease_direct = true;
+            out->encode_s = timediff(t_encode, my_second());
+            out->decline = GpuLetDeclineNone;
+            return 1;
+        }
         const size_t receive_pinned = gpu_let_install_pinned_bytes() + let_mpi_recv_pinned_bytes();
         if(receive_pinned > GIZMO_LET_TOTAL_PIN_CAP || stream_bytes > GIZMO_LET_TOTAL_PIN_CAP - receive_pinned ||
            header_bytes > GIZMO_LET_TOTAL_PIN_CAP - receive_pinned - stream_bytes) {
@@ -1395,13 +1843,13 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
         }
         auto *d_stream = buffers.alloc<unsigned char>(stream_bytes, "let_native_wire");
         let_native_upload(ex, d_peer, peer.data(), peer.size());
-        Kokkos::parallel_for("gpu_let_native_encode", LetNativeRange(ex, 0, records), KOKKOS_LAMBDA(int i) {
+        Kokkos::parallel_for("gpu_let_native_encode", LetProjectionRange(ex, 0, records), KOKKOS_LAMBDA(int i) {
             const GpuLetSelection s = d_selections[i];
             const auto &dst = d_peer[let_native_record_peer(d_peer, input.nranks, i)];
             unsigned char *stream = d_stream + dst.stream.stream_offset;
             const int kind = d_kinds[i];
             LETNodeWire wire;
-            if(!source.materialize(s, wire)) {Kokkos::atomic_exchange(d_failed, 1); return;}
+            if(!projection.materialize(s, wire)) {Kokkos::atomic_exchange(d_failed, 1); return;}
             stream[i - dst.global_record] = (unsigned char)kind;
             source.encode(wire, kind, stream + dst.stream.records + (d_offsets[i] - dst.payload_prefix));
         });
@@ -1464,6 +1912,148 @@ extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *
     }
 #else
     (void)in;
+    (void)direct;
+    (void)cover_leaves;
+    (void)nleaves; (void)refreshed;
     return 0;
 #endif
 }
+
+extern "C" int gpu_let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out)
+{
+    return let_pack_native(in, out, false);
+}
+
+int gpu_let_pack_direct(const GpuLetPackInput *in, GpuLetPackOutput *out, const LETCoverNode *leaves, size_t nleaves, bool refreshed)
+{
+    return let_pack_native(in, out, true, leaves, nleaves, refreshed);
+}
+
+int gpu_let_direct_chunks(int peer, const int **chunks)
+{
+    *chunks = nullptr;
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(let_send_lease && let_send_peers[peer].records) {
+        const auto &p = let_direct_pack;
+        const int first = p.chunk_prefix[peer], end = p.chunk_prefix[peer + 1];
+        int count = 0;
+        while(first + count < end && p.chunks[2 * (first + count)] > 0) {++count;}
+        *chunks = p.chunks.data() + 2 * first;
+        return count;
+    }
+#else
+    (void)peer;
+#endif
+    return 0;
+}
+
+int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    if(!nslice) {return 1;}
+    auto &plan = let_direct_pack;
+    int records = 0;
+    for(int s = 0; s < nslice; ++s) {
+        const auto &x = slices[s];
+        plan.slices[s] = {plan.record_prefix[x.peer] + x.first, records, x.bytes, x.offset};
+        records += x.end - x.first;
+    }
+    plan.slices[nslice].prefix = records;
+    const auto *device_slices = plan.device_slices;
+    auto projection = plan.projection;
+    /* Receive-count admission can grow and replace the tree's SoA slabs
+     * between selection and the first encode. Record indices are stable. */
+    const auto *tree = gpu_gravity_tree_soa();
+    if(!tree || !tree->center) {return 0;}
+    projection.source.tree = *tree;
+    const auto *selections = plan.selections;
+    const auto *kinds = plan.kinds;
+    const auto *offsets = plan.offsets;
+    auto *failed = plan.failed;
+    LetExSpace ex;
+    int failure = 0;
+    try {
+        let_native_upload(ex, plan.device_slices, plan.slices.data(), size_t(nslice) + 1);
+        Kokkos::parallel_for("let_encode_window", LetProjectionRange(ex, 0, records), KOKKOS_LAMBDA(int r) {
+            int lo = 0, hi = nslice;
+            while(hi - lo > 1) {
+                const int mid = lo + (hi - lo) / 2;
+                if(device_slices[mid].prefix <= r) {lo = mid;}
+                else {hi = mid;}
+            }
+            const auto &slice = device_slices[lo];
+            const int j = r - slice.prefix, i = slice.record + j;
+            const int count = device_slices[lo + 1].prefix - slice.prefix;
+            const int kind = kinds[i];
+            auto *buf = window + slice.offset;
+            LETNodeWire wire;
+            if(!projection.materialize(selections[i], wire)) {Kokkos::atomic_exchange(failed, 1); return;}
+            buf[j] = (unsigned char) kind;
+            projection.source.encode(wire, kind, buf + count + offsets[i] - offsets[slice.record]);
+            if(j == count - 1) {
+                for(uint64_t p = count + offsets[i + 1] - offsets[slice.record]; p < uint64_t(slice.bytes); ++p) {buf[p] = 0;}
+            }
+        });
+        let_native_read(ex, &failure, failed, 1);
+        ex.fence(g_lbl_let_cover_fence);
+        return !let_native_check_error("let_encode_window") && !failure;
+    } catch(...) {
+        let_dev_fence_recover(ex, g_lbl_let_cover_recover);
+        (void) let_native_check_error("let_encode_window_recover");
+        return 0;
+    }
+#else
+    (void)slices; (void)nslice; (void)window;
+    return 0;
+#endif
+}
+
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+int gpu_let_direct_census(int peer, uint64_t *header_bytes, int *topology)
+{
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    const auto &plan = let_direct_pack;
+    const auto &stream = let_send_peers[peer];
+    const auto *headers = plan.device_headers + stream.header_offset;
+    const auto *offsets = plan.offsets;
+    const auto *selected = plan.selections;
+    const auto *kinds = plan.kinds;
+    const int base = plan.record_prefix[peer];
+    const int n = topology ? stream.records : 0;
+    if(!gizmo_gpu_let_hbm_fits(sizeof(uint64_t) * stream.headers + 5ULL * sizeof(int) * n)) {return 0;}
+    LetExSpace ex;
+    Kokkos::View<uint64_t *, LetDevSpace> widths;
+    Kokkos::View<int *, LetDevSpace> records;
+    try {
+        widths = decltype(widths)(Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_census_header_bytes"), stream.headers);
+        records = decltype(records)(Kokkos::view_alloc(ex, Kokkos::WithoutInitializing, "let_census_topology"), 5ULL * n);
+        Kokkos::parallel_for("let_census_header_bytes", LetNativeRange(ex, 0, stream.headers), KOKKOS_LAMBDA(int i) {
+            const auto &h = headers[i];
+            const int start = base + h.wire_offset;
+            widths(i) = sizeof(LETSubtreeHeader) + h.count + offsets[start + h.count] - offsets[start];
+        });
+        Kokkos::parallel_for("let_census_topology", LetNativeRange(ex, 0, n), KOKKOS_LAMBDA(int i) {
+            const auto &item = selected[base + i];
+            const int row = 5 * i;
+            records(row) = kinds[base + i];
+            records(row + 1) = item.sibling;
+            records(row + 2) = item.nextnode;
+            records(row + 3) = item.source >= 0 ? item.aux :
+                (item.aux < 0 ? LET_LEAF_TAG_REAL_LEAF : LET_LEAF_TAG_TRUNCATED_AGGREGATE);
+            records(row + 4) = item.source;
+        });
+        let_native_read(ex, header_bytes, widths.data(), stream.headers);
+        let_native_read(ex, topology, records.data(), 5ULL * n);
+        ex.fence(g_lbl_let_cover_fence);
+        return !let_native_check_error("let_direct_census");
+    } catch(...) {
+        let_dev_fence_recover(ex, g_lbl_let_cover_recover);
+        (void) let_native_check_error("let_direct_census_recover");
+        return 0;
+    }
+#else
+    (void)peer; (void)header_bytes; (void)topology;
+    return 0;
+#endif
+}
+#endif

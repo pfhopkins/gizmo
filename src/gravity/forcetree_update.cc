@@ -16,6 +16,7 @@
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "force_node_drift_sync.h"
 #include "gpu_gravity_tree.h"        /* SoA mirror: vmax coherence for widen-on-open */
+#include "gpu_topology_finalize.h"   /* gpu_tree_copy_to_host_bytes: the kick shadow from the canonical mirror */
 #include "gravtree_moment_kernel.h"   /* the shared node-motion arithmetic */
 #include "gravity_box_distance.h"     /* gravity's periodicity, for the box a relocated particle needs */
 #include "../mesh/mode_b_local_walker.h" /* top-leaf map */
@@ -338,7 +339,11 @@ void force_update_tree(void)
     const int cutoff = wave65a && g_tree_update_host_below_omitted
                        ? FORCE_UPDATE_DEVICE_DEFAULT : All.TreeUpdateHostBelowActive;
     const bool device_backend = gpu_force_update_backend_is_device();
-    const bool device_candidate = device_backend && cutoff != INT_MAX && n_update >= cutoff;
+    /* Host AoS retired: W65A updates the canonical mirror at every size; the host route below would first
+     * have to materialize the whole tree, which no step size repays.  An explicit host-only setting
+     * (TreeUpdateHostBelowActive = INT_MAX, begrun) is still honoured: the host route materializes the AoS. */
+    const bool in_mirror = wave65a && gpu_gravity_tree_mirror_canonical();
+    const bool device_candidate = device_backend && cutoff != INT_MAX && (in_mirror || n_update >= cutoff);
     bool on_gpu = false;
     if(device_candidate && !host_lazy) {
         if(wave65a) {
@@ -353,6 +358,7 @@ void force_update_tree(void)
         force_finish_kick_nodes();
     } else if(!on_gpu) {
         PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree");
+        gpu_gravity_tree_ensure_host_aos("force_update_tree_host");   /* the host route updates the node arrays */
         GlobFlag++;
         DomainNumChanged = 0;
         const int domain_list_cap = (NTopnodes > NTopleaves) ? NTopnodes : NTopleaves;
@@ -557,6 +563,34 @@ static int kick_top_shadow_prepare(void)
     return kick_top_shadow_prepare_for_gen(force_treebuild_generation());
 }
 
+/* Host AoS retired: the top tree's fathers and flags are read from the canonical mirror, in two bulk
+ * copies of the top-node prefix (the top nodes are the dense prefix [0, NTopnodes) of the local tree).
+ * 1 = the shadow is filled for every top node; 0 = the AoS is canonical (or the copy is not possible). */
+static int kick_top_shadow_fill_from_mirror(int ntop, unsigned int vgen)
+{
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(ntop <= 0 || !gpu_gravity_tree_mirror_canonical() || !soa || !soa->father || !soa->bitflags
+       || gpu_gravity_tree_capacity() < ntop) {return 0;}
+    std::vector<unsigned int> flags;
+    try {flags.resize((size_t) ntop);} catch(const std::bad_alloc &) {return 0;}
+    gpu_tree_copy_to_host_bytes(g_kick_top_father.data(), soa->father, (size_t) ntop * sizeof(int));
+    gpu_tree_copy_to_host_bytes(flags.data(), soa->bitflags, (size_t) ntop * sizeof(unsigned int));
+    for(int idx = 0; idx < ntop; idx++) {
+        g_kick_top_depends[idx] = (flags[idx] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) ? (unsigned char)1 : (unsigned char)0;
+        g_kick_top_valid[idx]   = vgen;
+    }
+    return 1;
+}
+
+/* Fill the shadow from the mirror, or make the AoS the readable source: 1 = filled, 0 = read the AoS
+ * (current: either canonical or materialized here, outside any threaded region), -1 = the AoS is unwritten
+ * and could not be materialized (a controlled stop is requested; nothing may read it). */
+static int kick_top_shadow_fill_or_lease(int ntop, unsigned int vgen, const char *site)
+{
+    if(kick_top_shadow_fill_from_mirror(ntop, vgen)) {return 1;}
+    return gpu_gravity_tree_ensure_host_aos(site) ? 0 : -1;
+}
+
 }  /* temporarily close anonymous namespace for external treebuild hook */
 void force_kick_top_shadow_on_treebuild(void)
 {
@@ -569,7 +603,8 @@ void force_kick_top_shadow_on_treebuild(void)
     const int ntop = g_kick_top_shadow_n;
     const int base = g_kick_top_shadow_base;
     const unsigned int vgen = g_kick_top_valid_gen;
-    if(ntop > 0 && Nodes)
+    if(ntop <= 0 || kick_top_shadow_fill_or_lease(ntop, vgen, "kick_top_shadow_treebuild") != 0) {return;}
+    if(Nodes)
     {
         int *top_father = g_kick_top_father.data();
         unsigned char *top_depends = g_kick_top_depends.data();
@@ -790,6 +825,7 @@ static int raise_chain_motion_bound(int i, int stop_at_bounded)
 void gravity_note_motion_bound(const int *idx, int n)
 {
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
+    gpu_gravity_tree_ensure_host_aos("gravity_note_motion_bound");
     pending_topnodes_ensure();
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
     int any_changed = 0;
@@ -883,6 +919,7 @@ void gravity_note_inserted_motion_bound(int i)
      * and settles the type afterwards): its speed cannot be read yet, and its creator calls this again
      * once the type is final. */
     if(P[i].Type == 0 && i >= All.MaxPartGas) {return;}
+    gpu_gravity_tree_ensure_host_aos("gravity_note_inserted_motion_bound");
     pending_topnodes_ensure();
     if(raise_chain_motion_bound(i, 0)) {mode_b_tree_note_bound_change();}
 }
@@ -919,6 +956,7 @@ static inline void list_pending_placed_topnode(int no)
 void gravity_note_retyped(int i)
 {
     if(i < 0 || i >= All.TreeParticleSlots || !force_tree_is_allocated() || !Father || !Nodes || !Extnodes) {return;}
+    gpu_gravity_tree_ensure_host_aos("gravity_note_retyped");
     const int type = (int) P[i].Type;
     if(type < 0 || type >= 6) {return;}
     const MyFloat rad = (P[i].Mass > 0) ? (MyFloat) force_hmax_per_type_particle_radius(i) : (MyFloat) 0;
@@ -956,6 +994,7 @@ void gravity_note_retyped(int i)
 void gravity_note_set_positions(const int *idx, int n)
 {
     if(n <= 0 || !idx || !force_tree_is_allocated() || !Father || !Nodes) {return;}
+    gpu_gravity_tree_ensure_host_aos("gravity_note_set_positions");
     int any_changed = 0;
     for(int k = 0; k < n; k++)
     {
@@ -998,6 +1037,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
 {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     if(n <= 0 || !idx || !Father || !Nodes || !Extnodes) {return;}
+    gpu_gravity_tree_ensure_host_aos("gravity_note_radius_growth_rates");
     pending_topnodes_ensure();
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n)) {
@@ -1132,25 +1172,19 @@ void gravity_flush_pending_motion_bounds(void)
         }
         g_mb_heap_ready_all = 1;
     }
-    struct NodeBound {int node; int placed; MyFloat vmax; MyFloat cover; /* gravity_note_set_positions */
-        MyFloat hmax; MyFloat hmax_per_type[6]; /* gravity_note_retyped */
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-        MyFloat divVmax;   /* gravity_note_radius_growth_rates */
-#endif
-    };
     int n_local = g_pending_topnode_n;
     const int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
     /* Compute this rank's Base-arena receive capacity (in NodeBound records) after reserving
      * mb_loc and 2 block slots, and piggyback both the controlled-stop bit and receive capacity
      * into the single existing MPI_Allgather so non-empty flushes pay zero extra collectives. */
     const size_t min_blk = gizmo_mymalloc_rounded_size(1);
-    const size_t loc_bytes = gizmo_mymalloc_rounded_size((size_t)(n_local > 0 ? n_local : 1) * sizeof(struct NodeBound));
+    const size_t loc_bytes = gizmo_mymalloc_rounded_size((size_t)(n_local > 0 ? n_local : 1) * sizeof(NodeMotionBound));
     int my_all_cap = 0;
     if(gizmo_alloc_fits_this_rank(loc_bytes, 2) && FreeBytes > loc_bytes) {
         const size_t rem = FreeBytes - loc_bytes;
         const size_t rem_aligned = rem - (rem % min_blk);
         if(rem_aligned >= min_blk) {
-            const size_t max_rec = rem_aligned / sizeof(struct NodeBound);
+            const size_t max_rec = rem_aligned / sizeof(NodeMotionBound);
             my_all_cap = (max_rec > (size_t)INT_MAX) ? INT_MAX : (int)max_rec;
         }
     }
@@ -1185,23 +1219,36 @@ void gravity_flush_pending_motion_bounds(void)
             return;
         }
         const int total = (int)total_ll;
-        struct NodeBound *loc = (struct NodeBound *) mymalloc("mb_loc", (size_t)(n_local > 0 ? n_local : 1) * sizeof(struct NodeBound));
-        struct NodeBound *all = (struct NodeBound *) mymalloc("mb_all", (size_t)total * sizeof(struct NodeBound));
+        const bool mirror = gpu_gravity_tree_mirror_canonical();
+        const bool readable = mirror || gpu_gravity_tree_ensure_host_aos("gravity_flush_pending_motion_bounds_host");
+        auto *loc = (NodeMotionBound *) mymalloc("mb_loc", (size_t)(n_local > 0 ? n_local : 1) * sizeof(NodeMotionBound));
+        auto *all = (NodeMotionBound *) mymalloc("mb_all", (size_t)total * sizeof(NodeMotionBound));
         for(int k = 0; k < n_local; k++)
         {
-            const int lno = g_pending_topnode_list[k];
-            loc[k].node = lno; loc[k].placed = (int) g_pending_topnode_placed[lno - All.TreeNodeIndexBase]; loc[k].vmax = Extnodes[lno].vmax;
-            loc[k].cover = g_pending_topnode_cover[lno - All.TreeNodeIndexBase];
+            const int lno = g_pending_topnode_list[k], off = lno - All.TreeNodeIndexBase;
+            loc[k] = {};
+            loc[k].node = lno;
+            loc[k].placed = g_pending_topnode_placed[off];
+            loc[k].cover = g_pending_topnode_cover[off];
+            if(mirror || !readable) {continue;}
+            loc[k].vmax = Extnodes[lno].vmax;
             loc[k].hmax = Extnodes[lno].hmax;
             for(int b = 0; b < 6; b++) {loc[k].hmax_per_type[b] = Extnodes[lno].hmax_per_type[b];}
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
             loc[k].divVmax = Extnodes[lno].divVmax;
 #endif
         }
+        if(mirror && !gpu_motion_pack_top_bounds(loc, n_local)) {endrun(7717);}
         offsets[0] = 0;
         for(int ta = 1; ta < NTask; ta++) {offsets[ta] = offsets[ta - 1] + counts[ta - 1];}
-        gizmo_mpi_allgatherv_typed(loc, n_local, all, counts, offsets, sizeof(struct NodeBound), MPI_COMM_WORLD);
+        gizmo_mpi_allgatherv_typed(loc, n_local, all, counts, offsets, sizeof(NodeMotionBound), MPI_COMM_WORLD);
         const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();
+        if(mirror) {
+            for(int r = 0; r < total; ++r) {
+                if(all[r].placed) {source_reach_map_mark_stale(topleaf_map.topleaf_of(all[r].node, All.TreeNodeIndexBase));}
+            }
+            if(!gizmo_controlled_stop_local_reason() && !gpu_motion_apply_top_bounds(all, total)) {endrun(7717);}
+        } else if(readable) {
         int any_changed = 0;
         for(int r = 0; r < total; r++)
         {
@@ -1248,6 +1295,7 @@ void gravity_flush_pending_motion_bounds(void)
             }
         }
         if(any_changed) {mode_b_tree_note_bound_change();}
+        }
         myfree(all); myfree(loc);
     }
     gravity_clear_pending_motion_bounds();
@@ -1289,6 +1337,7 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
   {
     DomainKickPacked *packed_host = nullptr;
     if(!rec_loc && DomainNumChanged > 0) {
+        gpu_gravity_tree_ensure_host_aos("force_finish_kick_nodes_pack");   /* the host route's records are in the node arrays */
         packed_host = (DomainKickPacked *) mymalloc("fut_rec_loc", DomainNumChanged * sizeof(DomainKickPacked));
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(DomainNumChanged >= 1024)
@@ -1366,6 +1415,19 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
         return;
       }
     const int base = All.TreeNodeIndexBase;
+    /* A shadow not filled at the build is filled whole from the canonical mirror; failing that, the per-node
+     * fetches below read an AoS leased current here -- never an unwritten one. */
+    if(g_kick_top_shadow_n > 0 && g_kick_top_valid[0] != g_kick_top_valid_gen
+       && kick_top_shadow_fill_or_lease(g_kick_top_shadow_n, g_kick_top_valid_gen, "kick_top_shadow_apply") < 0)
+      {
+        myfree(node_slot);
+        myfree(uniq);
+        myfree(rec_all);
+        if(packed_host) {myfree(packed_host);}
+        myfree(offset_dp);
+        myfree(counts);
+        return;
+      }
     g_kick_top_flag_gen++;
     if(g_kick_top_flag_gen == 0u)
       {
@@ -1449,6 +1511,7 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
 
     if(!gpu_force_finish_kick_apply(uniq, acc, nuniq, All.Ti_Current))
       {
+        gpu_gravity_tree_ensure_host_aos("force_finish_kick_nodes_apply");   /* before the threaded host apply */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(nuniq >= 256)
 #endif
@@ -1812,6 +1875,9 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
 static int force_update_hmax_on_device(void)
 {
   if(!gpu_force_update_hmax_available()) {return 0;}
+  if(gpu_gravity_tree_mirror_canonical()) {
+      return All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted;
+  }
   StepActiveDeviceView active;
   const long long n_act = step_borrow_active_device(active) ? active.count : (long long) ActiveParticleList.size();
   if(n_act == 0) {return 0;}
@@ -1837,15 +1903,6 @@ void force_update_hmax(void)
    * flag + scalar hmax + divVmax + the 6 Mode-B per-type bands. Packing the
    * node index alongside the fields turns two MPI_Allgatherv collectives into
    * one and keeps natural 8-byte alignment (72 bytes/record). */
-  struct DomainHmaxPacked
-  {
-    int node;
-    int reach_map_stale;
-    MyFloat hmax;
-    MyFloat divVmax;
-    MyFloat hmax_per_type[6];
-  };
-
   GlobFlag++;
 
   DomainNumChanged = 0;
@@ -1853,13 +1910,17 @@ void force_update_hmax(void)
   const ModeBTopleafMap *topleaf_map_p = NULL;
   const int try_device = force_update_hmax_on_device();
   const int on_device = try_device && (force_update_hmax_local_device(&topleaf_map_p) == 0);
+  bool tree_readable = true;
   if(!on_device)
   {
     if(try_device) {GlobFlag++;}   /* the device attempt that was not taken may have stamped nodes with the value in force */
     DomainNumChanged = 0;
-    force_update_hmax_local_host(&topleaf_map_p);
+    tree_readable = gpu_gravity_tree_ensure_host_aos("force_update_hmax_host");
+    if(tree_readable) {force_update_hmax_local_host(&topleaf_map_p);}
+    else {topleaf_map_p = &mode_b_topleaf_map_current(); DomainList = nullptr;}
   }
   const ModeBTopleafMap &topleaf_map = *topleaf_map_p;
+  const bool mirror = gpu_gravity_tree_mirror_canonical();
 
   /* share the hmax-data of the pseudo-particles accross CPUs */
 
@@ -1880,11 +1941,17 @@ void force_update_hmax(void)
     {
       struct DomainHmaxPacked *rec_loc = (struct DomainHmaxPacked *)
           mymalloc("domainHmax_loc", (size_t)(DomainNumChanged > 0 ? DomainNumChanged : 1) * sizeof(struct DomainHmaxPacked));
+      if(mirror && !gpu_hmax_pack_top_bounds(rec_loc, DomainList, DomainNumChanged)) {
+          endrun(929713);
+          /* Keep the agreed record count while peers drain the exchange. */
+          for(i = 0; i < DomainNumChanged; ++i) {rec_loc[i] = {};}
+      }
       for(i = 0; i < DomainNumChanged; i++)
         {
           no = DomainList[i];
           rec_loc[i].node            = no;
           rec_loc[i].reach_map_stale = source_reach_map_is_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase)) ? 1 : 0;
+          if(mirror) {continue;}
           rec_loc[i].hmax            = Extnodes[no].hmax;
           rec_loc[i].divVmax         = Extnodes[no].divVmax;
           for(int t = 0; t < 6; t++)
@@ -1898,6 +1965,12 @@ void force_update_hmax(void)
                                  rec_all, counts, offset_list,
                                  sizeof(struct DomainHmaxPacked), MPI_COMM_WORLD);
 
+      if(mirror) {
+          for(int idx = 0; idx < totDomainNumChanged; ++idx) {
+              if(rec_all[idx].reach_map_stale) {source_reach_map_mark_stale(topleaf_map.topleaf_of(rec_all[idx].node, All.TreeNodeIndexBase));}
+          }
+          if(!gizmo_controlled_stop_local_reason() && !gpu_hmax_apply_top_bounds(rec_all, totDomainNumChanged)) {endrun(929713);}
+      } else if(tree_readable) {
       /* Two-phase OpenMP remote top-tree climb (mirrors force_update_hmax_local_host):
        * Phase 1 brings every ancestor along changed topleaf chains to All.Ti_Current
        * via tree_node_bring_current_locked; Phase 2 propagates hmax/divVmax/per-type
@@ -1979,12 +2052,14 @@ void force_update_hmax(void)
           }
       }
 
+      }
+
       myfree(rec_all);
       myfree(rec_loc);
     }
   myfree(offset_list);
   myfree(counts);
-  if(on_device) {gpu_force_update_hmax_release();} else {myfree(DomainList);}
+  if(on_device) {gpu_force_update_hmax_release();} else if(DomainList) {myfree(DomainList);}
 
   mode_b_tree_note_bound_change();
   force_bump_hmax_refresh_generation();   /* ancestor boxes re-drifted + per-type bands re-seeded */

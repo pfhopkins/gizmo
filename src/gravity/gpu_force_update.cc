@@ -331,7 +331,9 @@ static void force_kick_modeb_publish(ForceKickModeB publication, bool sweep = fa
     try {
         if(!mode_b_host_tree_view_if_ready()) {return;}
         if(!mode_b_host_tree_has_pinned_nodes()) {
-            if(sweep) {mode_b_host_tree_refresh_nodes_from_host();}
+            /* the host-copy refresh reads the node arrays, which a retired build has not written */
+            if(gpu_gravity_tree_mirror_canonical()) {if(sweep || n > 0) {mode_b_host_tree_invalidate();}}
+            else if(sweep) {mode_b_host_tree_refresh_nodes_from_host();}
             else if(host_list) {mode_b_host_tree_sync_nodes(host_list, n);}
             else if(n > 0) {mode_b_host_tree_invalidate();}
         } else if(sweep) {
@@ -414,6 +416,51 @@ KOKKOS_INLINE_FUNCTION static void force_kick_apply_one(
     }
 }
 
+/* force_kick_apply_one with the host AoS retired (gpu_gravity_tree_mirror_canonical): the same unique-node
+ * apply, in the same order of fields, on the mirror's canonical local state -- pending momenta, vmax at the
+ * AoS precision (the retirement requires MyGravFloat == MyFloat), kicked bit, last-kick time -- with no
+ * node-array touch.  `k` is the local mirror slot of node `no`. */
+KOKKOS_INLINE_FUNCTION static void force_kick_apply_one_mirror(
+    int i, int no, int k, const TopNodeKick &kick, const struct gpu_gravity_tree_soa_t &m, integertime ti,
+    ForceKickModeB publication, DomainKickPacked *record)
+{
+    for(int d = 0; d < 3; d++) {
+        m.dp[k][d] += kick.dp[d];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        m.rt_dp[k][d] += kick.rt_dp[d];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        m.dp_dm[k][d] += kick.dp_dm[d];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        m.sink_dp[k][d] += kick.sink_dp[d];
+#endif
+    }
+    const unsigned int old_flags = m.bitflags[k];
+    const unsigned int flags = old_flags | (1u << BITFLAG_NODEHASBEENKICKED);
+    const bool grew = m.vmax[k] < (MyGravFloat) kick.vmax;
+    if(grew) {m.vmax[k] = (MyGravFloat) kick.vmax;}
+    m.bitflags[k] = flags;
+    m.ti_lastkicked[k] = ti;
+    publication.append(i, no, flags, (MyFloat) m.vmax[k], grew || flags != old_flags);
+    if(record) {
+        record->node = no;
+        for(int d = 0; d < 3; d++) {
+            record->kick.dp[d] = m.dp[k][d];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            record->kick.rt_dp[d] = m.rt_dp[k][d];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+            record->kick.dp_dm[d] = m.dp_dm[k][d];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+            record->kick.sink_dp[d] = m.sink_dp[k][d];
+#endif
+        }
+        record->kick.vmax = (MyFloat) m.vmax[k];
+    }
+}
+
 static bool force_kick_device_failure(bool canonical_apply_started, const char *phase)
 {
     const bool drained = force_kick_recover(phase);
@@ -427,7 +474,8 @@ static bool force_kick_device_failure(bool canonical_apply_started, const char *
 /* GPU topology writes monotonically increasing child indices. Enforcing
  * parent < child also proves that every upward chain is acyclic. Validate
  * the eight-slot bound and sort the slots once per standing topology. */
-static bool force_kick_prepare_children(int base, int n, int ntop, const int *parents, const NODE *nodes)
+static bool force_kick_prepare_children(int base, int n, int ntop, const int *parents, const NODE *nodes,
+                                        const unsigned int *mirror_flags)
 {
     const long generation = force_treebuild_generation();
     if(kick_children_generation == generation && kick_children_base == base && kick_children_n == n &&
@@ -442,8 +490,9 @@ static bool force_kick_prepare_children(int base, int n, int ntop, const int *pa
     int invalid = 0;
     Kokkos::parallel_reduce("gpu_force_kick_build_children", n, KOKKOS_LAMBDA(int k, int &bad) {
         const int f = parents[k];
-        const bool top = nodes[base + k].u.d.bitflags & (1u << BITFLAG_TOPLEVEL);
-        if(top != (k < ntop) || f != nodes[base + k].u.d.father ||
+        /* mirror_flags: the host AoS is retired and the mirror's flags and fathers are the canonical ones */
+        const bool top = (mirror_flags ? mirror_flags[k] : nodes[base + k].u.d.bitflags) & (1u << BITFLAG_TOPLEVEL);
+        if(top != (k < ntop) || (!mirror_flags && f != nodes[base + k].u.d.father) ||
            (k == 0 ? f >= 0 : (f < base || f - base >= k))) {bad |= 1; return;}
         if(k == 0) {return;}
         for(int j = 0; j < 8; j++) {
@@ -499,6 +548,9 @@ bool gpu_force_update_tree_wave65a(void)
         GIZMO_GPU_ENSURE_ALL_FRESH();
         NODE *nodes = Nodes;
         extNODE *ext = Extnodes;
+        /* Host AoS retired: the whole update -- drift, apply, wire records -- runs on the mirror's canonical state. */
+        const bool in_mirror = gpu_gravity_tree_mirror_canonical();
+        const struct gpu_gravity_tree_soa_t mirror = *soa;
         const int *parents = soa->father;
         const int *father = Father;
         auto *particles = gpu_particles_arena_P();
@@ -517,7 +569,7 @@ bool gpu_force_update_tree_wave65a(void)
             if(!kick_send_host) {return false;}
         }
 
-        if(!force_kick_prepare_children(base, n, ntop, parents, nodes)) {return false;}
+        if(!force_kick_prepare_children(base, n, ntop, parents, nodes, in_mirror ? soa->bitflags : nullptr)) {return false;}
         const auto *children = kick_children.data;
         int *direct = kick_work.data;
         int *touched = direct + n;
@@ -668,8 +720,12 @@ bool gpu_force_update_tree_wave65a(void)
         canonical_apply_started = true;
         Kokkos::parallel_for("gpu_force_kick_apply_pack", nuniq, KOKKOS_LAMBDA(int i) {
             const int no = list[i], k = no - base;
-            force_kick_apply_one(i, no, k, payload[k], nodes, ext, soa_vmax, soa_flags, ti, publication,
-                                 k < ntop ? &send[direct[k]] : nullptr);
+            if(in_mirror) {
+                force_kick_apply_one_mirror(i, no, k, payload[k], mirror, ti, publication, k < ntop ? &send[direct[k]] : nullptr);
+            } else {
+                force_kick_apply_one(i, no, k, payload[k], nodes, ext, soa_vmax, soa_flags, ti, publication,
+                                     k < ntop ? &send[direct[k]] : nullptr);
+            }
         });
         Kokkos::fence("gpu_force_kick_apply_pack");
         if(gizmo_gpu_check_last_error("gpu_force_kick_apply_pack", nuniq) != 0) {throw std::runtime_error(failure);}
@@ -749,8 +805,12 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
                                            int nuniq, integertime ti_now)
 {
     const bool wave65a = force_update_tree_wave65a_storage() && gpu_gravity_tree_valid();
+    /* Host AoS retired: the merged top-level kicks go into the canonical mirror at every size, since the host
+     * route would first have to materialize the whole tree -- unless host-only was set explicitly
+     * (TreeUpdateHostBelowActive = INT_MAX), which the host apply honours by materializing it. */
+    const bool in_mirror = gpu_gravity_tree_mirror_canonical();
     if(All.TreeUpdateHostBelowActive == INT_MAX && !(wave65a && g_tree_update_host_below_omitted)) {return 0;}
-    if(gizmo_gpu_default_space_is_host() || nuniq < 2048 || !uniq_host || !acc_host ||
+    if(gizmo_gpu_default_space_is_host() || (nuniq < 2048 && !in_mirror) || nuniq <= 0 || !uniq_host || !acc_host ||
        !Nodes || !Extnodes || !gpu_gravity_tree_valid()) {return 0;}
     const bool certified = gpu_gravity_tree_nodes_current_at(ti_now);
     /* The exact-list repair leaves other dirty claims intact. Preserve legacy
@@ -781,11 +841,13 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         extNODE *ext = Extnodes;
         auto *soa_vmax = soa->vmax;
         auto *soa_flags = soa->bitflags;
+        const struct gpu_gravity_tree_soa_t mirror = *soa;
         const int base = All.TreeNodeIndexBase;
         canonical_apply_started = true;
         Kokkos::parallel_for("gpu_force_finish_kick_apply", nuniq, KOKKOS_LAMBDA(int k) {
             const int no = list[k];
-            force_kick_apply_one(k, no, no - base, acc[k], nodes, ext, soa_vmax, soa_flags, ti_now, publication, nullptr);
+            if(in_mirror) {force_kick_apply_one_mirror(k, no, no - base, acc[k], mirror, ti_now, publication, nullptr);}
+            else {force_kick_apply_one(k, no, no - base, acc[k], nodes, ext, soa_vmax, soa_flags, ti_now, publication, nullptr);}
         });
         Kokkos::fence("gpu_force_finish_kick_apply");
         if(gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq) != 0) {
@@ -851,6 +913,7 @@ gpu_atomic_raise_mygravfloat(MyGravFloat *addr, MyGravFloat val)
  * ========================================================================= */
 extern "C" void gpu_force_update_tree(void)
 {
+    gpu_gravity_tree_ensure_host_aos("gpu_force_update_tree");   /* this route updates the node arrays */
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree (GPU)");
@@ -1744,6 +1807,10 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
     if(!raise_velocity) {return true;}
 #endif
     if(!ids || !gpu_father_is_shared_ptr(Father)) {return false;}
+    const bool mirror = gpu_gravity_tree_mirror_canonical();
+    if(!mirror && gpu_gravity_tree_host_aos_stale()) {return false;}
+    const auto tree = mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
+    const int base = All.TreeNodeIndexBase;
     const int top_cap = IMAX(NTopnodes, 1);
     const int changed_cap = (int)std::min<long long>(Numnodestree, 64LL * count);
     const size_t want = size_t(changed_cap) + top_cap + 4;
@@ -1779,14 +1846,15 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
         }
 #endif
         bool raise_speed = raise_velocity;
-        for(int no = fathers[i]; no >= 0 && (raise_growth || raise_speed); no = nodes[no].u.d.father) {
-            if(raise_growth) {raise_growth = gpu_atomic_raise_myfloat(&ext[no].divVmax, growth);}
-            if(raise_speed) {raise_speed = gpu_atomic_raise_myfloat(&ext[no].vmax, speed);}
-            if((raise_speed || raise_growth) && Kokkos::atomic_exchange(&ext[no].Flag, stamp) != stamp) {
+        for(int no = fathers[i]; no >= 0 && (raise_growth || raise_speed); no = mirror ? tree.father[no - base] : nodes[no].u.d.father) {
+            const int off = no - base;
+            if(raise_growth) {raise_growth = mirror ? gpu_atomic_raise_mygravfloat(&tree.divVmax[off], growth) : gpu_atomic_raise_myfloat(&ext[no].divVmax, growth);}
+            if(raise_speed) {raise_speed = mirror ? gpu_atomic_raise_mygravfloat(&tree.vmax[off], speed) : gpu_atomic_raise_myfloat(&ext[no].vmax, speed);}
+            if((raise_speed || raise_growth) && Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &ext[no].Flag, stamp) != stamp) {
                 const int k = Kokkos::atomic_fetch_add(status, 1);
                 if(k < changed_cap) {changed[k] = no;}
                 else {Kokkos::atomic_store(status + 1, 1);}
-                if(nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {
+                if((mirror ? tree.bitflags[off] : nodes[no].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {
                     const int t = Kokkos::atomic_fetch_add(status + 2, 1);
                     if(t < top_cap) {top[t] = no;}
                 }
@@ -1799,13 +1867,13 @@ bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
         gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
     }
     if(status[1]) {
-        gpu_node_dirty_mark_unsafe();
+        if(!mirror) {gpu_node_dirty_mark_unsafe();}
         mode_b_host_tree_refresh_nodes_from_device();
     } else if(status[0]) {
-        if(gpu_device_node_list_publish(changed, status[0], All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
+        if(!mirror && gpu_device_node_list_publish(changed, status[0], All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
             for(int k = 0; k < status[0]; ++k) {gpu_node_dirty_claim(changed[k]);}
         }
-        mode_b_host_tree_sync_nodes_from_device(changed, status[0], changed);
+        mode_b_host_tree_sync_nodes_from_device(changed, status[0], mirror ? nullptr : changed);
     }
     gravity_publish_motion_leaves(top, IMIN(status[2], top_cap), status[0] != 0);
     return true;
@@ -1815,32 +1883,34 @@ extern "C" int gpu_force_update_hmax_local(void)
 {
     hmax_tested_reach = false;
     if(!P || !Father || !Nodes || !Extnodes || !gpu_father_is_shared_ptr(Father)) {return 1;}
+    const bool mirror = gpu_gravity_tree_mirror_canonical();
     const integertime ti_now = gizmo_host_ti_current();
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
-    /* Decoupled mode (GPU_TREE_PASSES_ON_DEVICE=0): only run on GPU when the tree is already
-     * certified current at ti_now; otherwise fall back cleanly to host before allocating scratch
-     * or mutating state (avoids gpu_force_drift_nodes -> endrun(929711) after host lazy drift). */
-    if(!gpu_gravity_tree_nodes_current_at(ti_now)) {return 1;}
+    if(!mirror && !gpu_gravity_tree_nodes_current_at(ti_now)) {return 1;}
 #endif
-
+    if(!mirror && gpu_gravity_tree_host_aos_stale()) {return 1;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-
-    /* the device drift and the mirror it publishes need the walk's mirror of the tree */
-    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const auto *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->len || !soa->node_ti || !soa->s || !soa->node_vs || !soa->bitflags || !soa->hmax || !soa->vmax) {return 1;}
+    const auto tree = *soa;
+    const int base = All.TreeNodeIndexBase;
     StepActiveDeviceView active;
     const bool resident = step_borrow_active_device(active);
     if(!resident) {step_materialize_active();}
     const int n_active = resident ? active.count : (int)ActiveParticleList.size();
+    if(n_active == 0) {
+        DomainList = nullptr;
+        DomainNumChanged = 0;
+        return 0;
+    }
     const int ntop = (NTopleaves > 0) ? NTopleaves : 1;
-    const int *active_dev = resident ? active.ids : (n_active ? step_active_device_ids() : nullptr);
-    if(n_active && !active_dev) {return 1;}
-    const int n_alloc = (n_active > 0) ? n_active : 1;
+    const int *active_dev = resident ? active.ids : step_active_device_ids();
+    if(!active_dev) {return 1;}
     /* The claim list never needs more than the local node count; below it, the active count times a depth ordinary
        trees stay under.  A longer chain overflows it, and the update then takes the host form, before any node has
        changed. */
     const size_t claim_depth = 48;
-    size_t claim_cap = (size_t) n_alloc * claim_depth;
+    size_t claim_cap = (size_t)n_active * claim_depth;
     if(claim_cap > (size_t) Numnodestree) {claim_cap = (size_t) Numnodestree;}
     if(claim_cap < 1) {claim_cap = 1;}
     /* Every node the raise grows goes on a second list (repeats allowed), so its mirror is repaired like a node the host drifted
@@ -1908,12 +1978,13 @@ extern "C" int gpu_force_update_hmax_local(void)
                 if(!(Pp[i].Mass > 0)) {return;}
                 int no = Fa[i];
                 while(no >= 0) {
-                    if(No[no].Ti_current == ti) {break;}
-                    if(Kokkos::atomic_exchange(&Ex[no].Flag, gclaim) == gclaim) {break;}
+                    const int off = no - base;
+                    if((mirror ? tree.node_ti[off] : No[no].Ti_current) == ti) {break;}
+                    if(Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &Ex[no].Flag, gclaim) == gclaim) {break;}
                     const int slot = Kokkos::atomic_fetch_add(claim_cursor, 1);
                     if(slot < claim_cap_i) {claim_list[slot] = no;}
                     else {Kokkos::atomic_store(claim_overflow, 1);}
-                    no = No[no].u.d.father;
+                    no = mirror ? tree.father[off] : No[no].u.d.father;
                 }
             });
             Kokkos::fence();
@@ -1924,7 +1995,7 @@ extern "C" int gpu_force_update_hmax_local(void)
 
         if(n_claimed > 0) {
             if(gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) == 0) {
-                mode_b_host_tree_sync_nodes_from_device(claim_list_dev, n_claimed, claim_list_dev);
+                mode_b_host_tree_sync_nodes_from_device(claim_list_dev, n_claimed, mirror ? nullptr : claim_list_dev);
             } else if(gpu_force_drift_nodes(ti_now) != 0) {
                 printf("Task=%d force_update_hmax (device): the active chains could not be brought current\n", ThisTask); fflush(stdout);
                 endrun(929711);
@@ -1948,7 +2019,7 @@ extern "C" int gpu_force_update_hmax_local(void)
         hmax_tested_reach = coverage.radius && hmax_reach_stamps;
         const int reach_stamp = hmax_tested_reach ? ++hmax_reach_stamp : 0;
         int *reach_stamps = hmax_tested_reach ? hmax_reach_stamps : nullptr;
-        const int top_count = NTopnodes, base = All.TreeNodeIndexBase;
+        const int top_count = NTopnodes;
         const double max_kernel_radius = (double) All.MaxKernelRadius;
         Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(0, n_active),
                              KOKKOS_LAMBDA(const int idx) {
@@ -1963,24 +2034,27 @@ extern "C" int gpu_force_update_hmax_local(void)
             const volatile int divv_eligible = p.growth_eligible;
             int no = Fa[i];
             while(no >= 0) {
+                const int off = no - base;
                 /* as the host form: climb only while something grows */
-                const int per_type_grew = gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[p.type], (MyFloat) p.radius);
-                int scalar_grew = scalar_eligible ? gpu_atomic_raise_myfloat(&Ex[no].hmax, (MyFloat) p.scalar_radius) : 0;
-                if(divv_eligible && gpu_atomic_raise_myfloat(&Ex[no].divVmax, (MyFloat) p.growth)) {scalar_grew = 1;}
+                const int per_type_grew = gpu_atomic_raise_myfloat(mirror ? &tree.hmax_per_type[(size_t)off * 6 + p.type] : &Ex[no].hmax_per_type[p.type], (MyFloat) p.radius);
+                int scalar_grew = scalar_eligible ? (mirror ? gpu_atomic_raise_mygravfloat(&tree.hmax[off], p.scalar_radius)
+                                                        : gpu_atomic_raise_myfloat(&Ex[no].hmax, p.scalar_radius)) : 0;
+                if(divv_eligible && (mirror ? gpu_atomic_raise_mygravfloat(&tree.divVmax[off], p.growth)
+                                             : gpu_atomic_raise_myfloat(&Ex[no].divVmax, p.growth))) {scalar_grew = 1;}
                 if(!(scalar_grew || per_type_grew)) {break;}
                 {
                     const int slot = Kokkos::atomic_fetch_add(raised_cursor, 1);
                     if(slot < raised_cap_i) {raised[slot] = no;}
                     else {Kokkos::atomic_store(raised_overflow, 1);}
                 }
-                if(No[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {
-                    if(Kokkos::atomic_exchange(&Ex[no].Flag, gband) != gband) {
+                if((mirror ? tree.bitflags[off] : No[no].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {
+                    if(Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &Ex[no].Flag, gband) != gband) {
                         const int slot = Kokkos::atomic_fetch_add(dcount, 1);
                         if(slot < ntop) {dlist[slot] = no;}
                     }
                     break;
                 }
-                no = No[no].u.d.father;
+                no = mirror ? tree.father[off] : No[no].u.d.father;
             }
             if(reach_stamps) {
                 const double covered = i < coverage.count ? (double)coverage.radius[i] : -1.;
@@ -1992,11 +2066,15 @@ extern "C" int gpu_force_update_hmax_local(void)
                     if(!invalid && grown >= 0 && p.radius <= grown) {return;}
                 }
                 int leaf = Fa[i];
-                while(leaf >= 0 && !(No[leaf].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) {leaf = No[leaf].u.d.father;}
+                while(leaf >= 0) {
+                    const int off = leaf - base;
+                    if((mirror ? tree.bitflags[off] : No[leaf].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {break;}
+                    leaf = mirror ? tree.father[off] : No[leaf].u.d.father;
+                }
                 const int offset = leaf - base;
                 if(leaf >= 0 && offset >= 0 && offset < top_count) {
                     Kokkos::atomic_store(reach_stamps + offset, reach_stamp);
-                    if(Kokkos::atomic_exchange(&Ex[leaf].Flag, gband) != gband) {
+                    if(Kokkos::atomic_exchange(mirror ? &tree.flag[offset] : &Ex[leaf].Flag, gband) != gband) {
                         const int slot = Kokkos::atomic_fetch_add(dcount, 1);
                         if(slot < ntop) {dlist[slot] = leaf;}
                     }
@@ -2011,13 +2089,13 @@ extern "C" int gpu_force_update_hmax_local(void)
     {
         const int n_raised = (raised_flags_dev[0] < (int) raised_cap) ? raised_flags_dev[0] : (int) raised_cap;
         if(raised_flags_dev[1]) {
-            gpu_node_dirty_mark_unsafe();
+            if(!mirror) {gpu_node_dirty_mark_unsafe();}
             mode_b_host_tree_refresh_nodes_from_device();
         } else if(n_raised > 0) {
-            if(gpu_device_node_list_publish(raised_list_dev, n_raised, All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
+            if(!mirror && gpu_device_node_list_publish(raised_list_dev, n_raised, All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
                 for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
             }
-            mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, raised_list_dev);
+            mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, mirror ? nullptr : raised_list_dev);
         }
     }
     DomainNumChanged = domain_count_dev[0];
@@ -2032,6 +2110,173 @@ extern "C" int gpu_force_update_hmax_local(void)
 }
 
 
+/* Stage only the exchanged top nodes. MPI sees the same records as the host
+ * route; the mirror remains authoritative on ranks that have retired AoS. */
+bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int count)
+{
+    if(!count) {return true;}
+    const auto tree = *gpu_gravity_tree_soa();
+    const int base = All.TreeNodeIndexBase;
+    const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_pack_top"), gizmo_gpu_free_device);
+    auto *out = static_cast<DomainHmaxPacked *>(device.get());
+    if(!out) {return false;}
+    try {
+        Kokkos::parallel_for("hmax_pack_top", count, KOKKOS_LAMBDA(int i) {
+            const int node = nodes[i], k = node - base;
+            out[i].node = node;
+            out[i].reach_map_stale = 0;   /* assigned from the host reach map before exchange */
+            out[i].hmax = tree.hmax[k];
+            out[i].divVmax = tree.divVmax[k];
+            for(int t = 0; t < 6; ++t) {out[i].hmax_per_type[t] = tree.hmax_per_type[(size_t)k * 6 + t];}
+        });
+        Kokkos::fence("hmax_pack_top");
+        return !gizmo_gpu_check_last_error("hmax_pack_top", count) && gizmo_gpu_copy_from_device_staged(host, out, bytes);
+    } catch(...) {
+        try {Kokkos::fence("hmax_pack_top_recover");} catch(...) {}
+        return false;
+    }
+}
+
+bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
+{
+    const auto tree = *gpu_gravity_tree_soa();
+    const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
+    const integertime ti = All.Ti_Current;
+    const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_apply_top"), gizmo_gpu_free_device);
+    std::unique_ptr<void, decltype(&gizmo_gpu_free_shared)> scratch(
+        gizmo_gpu_alloc_shared(((size_t)ntop + 1) * sizeof(int), "hmax_changed_top"), gizmo_gpu_free_shared);
+    auto *records = static_cast<const DomainHmaxPacked *>(device.get());
+    auto *cursor = static_cast<int *>(scratch.get());
+    if(!records || !cursor || !gizmo_gpu_copy_to_device_staged(device.get(), host, bytes)) {return false;}
+    int *changed = cursor + 1;
+    *cursor = 0;
+    try {
+        const int claim = ++GlobFlag;
+        Kokkos::parallel_for("hmax_claim_top", count, KOKKOS_LAMBDA(int i) {
+            int k = records[i].node - base;
+            if(k < 0 || k >= ntop) {return;}
+            if(tree.bitflags[k] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {k = tree.father[k] - base;}
+            for(; k >= 0 && k < ntop && tree.node_ti[k] != ti; k = tree.father[k] - base) {
+                if(Kokkos::atomic_exchange(&tree.flag[k], claim) == claim) {break;}
+                changed[Kokkos::atomic_fetch_add(cursor, 1)] = base + k;
+            }
+        });
+        Kokkos::fence("hmax_claim_top");
+        if(gizmo_gpu_check_last_error("hmax_claim_top", count)) {return false;}
+        const int drifted = *cursor;
+        if(drifted) {
+            if(gpu_device_node_list_bring_current(changed, drifted, base, gpu_gravity_tree_capacity(), ti)) {return false;}
+            mode_b_host_tree_sync_nodes_from_device(changed, drifted, nullptr);
+        }
+        *cursor = 0;
+        const int stamp = ++GlobFlag;
+        Kokkos::parallel_for("hmax_raise_top", count, KOKKOS_LAMBDA(int i) {
+            const auto &r = records[i];
+            int k = r.node - base;
+            if(k < 0 || k >= ntop) {return;}
+            if(tree.bitflags[k] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {k = tree.father[k] - base;}
+            for(; k >= 0 && k < ntop; k = tree.father[k] - base) {
+                int grew = gpu_atomic_raise_mygravfloat(&tree.hmax[k], r.hmax);
+                grew |= gpu_atomic_raise_mygravfloat(&tree.divVmax[k], r.divVmax);
+                for(int t = 0; t < 6; ++t) {
+                    grew |= gpu_atomic_raise_myfloat(&tree.hmax_per_type[(size_t)k * 6 + t], r.hmax_per_type[t]);
+                }
+                if(!grew) {break;}
+                if(Kokkos::atomic_exchange(&tree.flag[k], stamp) != stamp) {
+                    changed[Kokkos::atomic_fetch_add(cursor, 1)] = base + k;
+                }
+            }
+        });
+        Kokkos::fence("hmax_raise_top");
+        if(gizmo_gpu_check_last_error("hmax_raise_top", count)) {return false;}
+        mode_b_host_tree_sync_nodes_from_device(changed, *cursor, nullptr);
+        return true;
+    } catch(...) {
+        try {Kokkos::fence("hmax_apply_top_recover");} catch(...) {}
+        return false;
+    }
+}
+
+bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
+{
+    if(!count) {return true;}
+    const auto tree = *gpu_gravity_tree_soa();
+    const int base = All.TreeNodeIndexBase;
+    const size_t bytes = (size_t)count * sizeof(NodeMotionBound);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_pack_top"), gizmo_gpu_free_device);
+    auto *records = static_cast<NodeMotionBound *>(device.get());
+    if(!records || !gizmo_gpu_copy_to_device_staged(records, host, bytes)) {return false;}
+    try {
+        Kokkos::parallel_for("motion_pack_top", count, KOKKOS_LAMBDA(int i) {
+            auto &r = records[i];
+            const int k = r.node - base;
+            r.vmax = tree.vmax[k];
+            if(r.placed) {
+                r.hmax = tree.hmax[k];
+                for(int t = 0; t < 6; ++t) {r.hmax_per_type[t] = tree.hmax_per_type[(size_t)k * 6 + t];}
+            }
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+            r.divVmax = tree.divVmax[k];
+#endif
+        });
+        Kokkos::fence("motion_pack_top");
+        return !gizmo_gpu_check_last_error("motion_pack_top", count) && gizmo_gpu_copy_from_device_staged(host, records, bytes);
+    } catch(...) {
+        try {Kokkos::fence("motion_pack_top_recover");} catch(...) {}
+        return false;
+    }
+}
+
+bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
+{
+    const auto tree = *gpu_gravity_tree_soa();
+    const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
+    const size_t bytes = (size_t)count * sizeof(NodeMotionBound);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_apply_top"), gizmo_gpu_free_device);
+    std::unique_ptr<void, decltype(&gizmo_gpu_free_shared)> scratch(
+        gizmo_gpu_alloc_shared(((size_t)ntop + 1) * sizeof(int), "motion_changed_top"), gizmo_gpu_free_shared);
+    const auto *records = static_cast<const NodeMotionBound *>(device.get());
+    auto *cursor = static_cast<int *>(scratch.get());
+    if(!records || !cursor || !gizmo_gpu_copy_to_device_staged(device.get(), host, bytes)) {return false;}
+    int *changed = cursor + 1;
+    *cursor = 0;
+    const int stamp = ++GlobFlag;
+    try {
+        Kokkos::parallel_for("motion_raise_top", count, KOKKOS_LAMBDA(int i) {
+            const auto &r = records[i];
+            int k = r.node - base;
+            if(k < 0 || k >= ntop) {return;}
+            int grew_len = gpu_atomic_raise_myfloat(&tree.len[k], r.cover);
+            for(; k >= 0 && k < ntop; k = tree.father[k] - base) {
+                int grew = gpu_atomic_raise_mygravfloat(&tree.vmax[k], r.vmax);
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+                grew |= gpu_atomic_raise_mygravfloat(&tree.divVmax[k], r.divVmax);
+#endif
+                if(r.placed) {
+                    grew |= gpu_atomic_raise_mygravfloat(&tree.hmax[k], r.hmax);
+                    for(int t = 0; t < 6; ++t) {
+                        grew |= gpu_atomic_raise_myfloat(&tree.hmax_per_type[(size_t)k * 6 + t], r.hmax_per_type[t]);
+                    }
+                }
+                if((grew || grew_len) && Kokkos::atomic_exchange(&tree.flag[k], stamp) != stamp) {
+                    changed[Kokkos::atomic_fetch_add(cursor, 1)] = base + k;
+                }
+                if(!grew) {break;}
+                grew_len = 0;
+            }
+        });
+        Kokkos::fence("motion_raise_top");
+        if(gizmo_gpu_check_last_error("motion_raise_top", count)) {return false;}
+        if(*cursor) {mode_b_host_tree_sync_nodes_from_device(changed, *cursor, nullptr);}
+        return true;
+    } catch(...) {
+        try {Kokkos::fence("motion_apply_top_recover");} catch(...) {}
+        return false;
+    }
+}
+
 /* =========================================================================
  * gpu_refresh_hmax_per_type -- the per-type bands of a fresh tree (or a moment refresh) on the device.
  *
@@ -2045,6 +2290,7 @@ extern "C" int gpu_force_update_hmax_local(void)
 extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
 {
     if(gizmo_gpu_default_space_is_host() || numnodestree <= 0) {return 1;}
+    if(gpu_gravity_tree_host_aos_stale()) {return gpu_refresh_hmax_per_type_soa_device_only(numnodestree);}
     GIZMO_GPU_ENSURE_ALL_FRESH();
     gpu_particles_arena_set_site("gpu_refresh_hmax_per_type");
     gpu_particles_arena_acquire(NumPart, P, CellP);
@@ -2138,6 +2384,8 @@ extern "C" int gpu_refresh_hmax_per_type_soa(int numnodestree)
 {
     if(!Extnodes_base) {return 1;}
     if(gpu_refresh_hmax_per_type_soa_device_only(numnodestree) != 0) {return 1;}
+    /* Host AoS retired: the mirror's bands are the canonical ones and travel with the AoS when it is materialized. */
+    if(gpu_gravity_tree_host_aos_stale()) {return 0;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     const int n_nodes = numnodestree;
     const size_t elems = (size_t) n_nodes * 6ULL;

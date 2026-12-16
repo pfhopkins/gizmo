@@ -1155,10 +1155,27 @@ extern "C" int gpu_moment_refresh_ex(int active_root_node, int writeback_aos, in
          * fence all preceding staged SoA copies. */
         const integertime ti_cur = gizmo_host_all_ptr()->Ti_Current;
         integertime *ti_soa = soa->node_ti;
+        /* The fresh tree's pending-kick state, as the staged writeback stamps it into the AoS: no momentum
+         * pending, last kicked now, the build's pass stamp.  Canonical while the host AoS is retired. */
+        const struct gpu_gravity_tree_soa_t soa_k = *soa;
+        const int kick_n = (soa_k.dp && soa_k.ti_lastkicked && soa_k.flag) ? ((n < soa_k.hmax_per_type_cap) ? n : soa_k.hmax_per_type_cap) : 0;
+        const int glob_flag = GlobFlag;
         try {
-            if(ti_soa) {
+            if(ti_soa || kick_n > 0) {
                 Kokkos::parallel_for("mr_stamp_node_ti", n, KOKKOS_LAMBDA(int k) {
-                    ti_soa[k] = ti_cur;
+                    if(ti_soa) {ti_soa[k] = ti_cur;}
+                    if(k < kick_n) {
+                        soa_k.dp[k] = {}; soa_k.ti_lastkicked[k] = ti_cur; soa_k.flag[k] = glob_flag;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                        soa_k.rt_dp[k] = {};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                        soa_k.dp_dm[k] = {};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                        soa_k.sink_dp[k] = {};
+#endif
+                    }
                 });
             }
             if(complete || writeback_aos) {Kokkos::fence(g_lbl_mr_fence);}
@@ -1299,6 +1316,68 @@ KOKKOS_INLINE_FUNCTION static void mr_writeback_node_(const struct gpu_gravity_t
     gpu_tree_soa_moments_to_aos(soa, nodes[k], extnodes[k], k);
 }
 
+/* The node's time and pending-kick state.  At the build these are the fresh-tree values the moment
+ * pass stamped into the mirror (Ti_Current, no momentum, last kicked now, the build's GlobFlag); when
+ * the AoS is materialized later (gpu_gravity_tree_ensure_host_aos) they are the mirror's canonical
+ * state as the device kick/drift passes left it, so the materialized AoS is the tree the legacy
+ * dual-write paths would hold.  A mirror without the local kick arrays takes the build values. */
+KOKKOS_INLINE_FUNCTION static void mr_writeback_time_and_kick_(const struct gpu_gravity_tree_soa_t &soa, struct NODE &nd,
+                                                               struct extNODE &ex, int k, integertime ti_cur, int glob_flag)
+{
+    const bool kick = soa.dp && soa.ti_lastkicked && soa.flag && k < soa.hmax_per_type_cap;
+    nd.Ti_current    = soa.node_ti ? soa.node_ti[k] : ti_cur;
+    ex.dp            = kick ? soa.dp[k] : Vec3<MyDouble>{};
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    ex.rt_source_lum_dp = kick ? soa.rt_dp[k] : Vec3<MyDouble>{};
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    ex.dp_dm         = kick ? soa.dp_dm[k] : Vec3<MyDouble>{};
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    ex.sink_dp       = kick ? soa.sink_dp[k] : Vec3<MyDouble>{};
+#endif
+    ex.Ti_lastkicked = kick ? soa.ti_lastkicked[k] : ti_cur;
+    ex.Flag          = kick ? soa.flag[k] : glob_flag;
+}
+
+KOKKOS_INLINE_FUNCTION static void mr_pack_aos_node_(const gpu_gravity_tree_soa_t &soa, NODE &node,
+                                                       extNODE &ext, int k, integertime ti, int flag, bool copy_hpt)
+{
+    node.center = soa.center[k];
+    node.len = soa.len[k];
+    node.u.d.sibling = soa.sibling[k];
+    node.u.d.nextnode = soa.nextnode[k];
+    node.u.d.father = soa.father[k];
+    mr_writeback_time_and_kick_(soa, node, ext, k, ti, flag);
+    for(int t = 0; t < 6; ++t) {
+        ext.hmax_per_type[t] = copy_hpt ? soa.hmax_per_type[(size_t)k * 6 + t] : (MyFloat)0;
+    }
+    gpu_tree_soa_moments_to_aos(soa, node, ext, k);
+}
+
+/* A cold lease can still materialize the canonical image when HBM has no
+ * space for DMA buffers. Node arrays are in SharedSpace. */
+extern "C" int gpu_tree_materialize_aos_direct(int n)
+{
+    if(!gpu_gravity_tree_mirror_canonical() || !Nodes_base || !Extnodes_base ||
+       n > gpu_gravity_tree_capacity()) {return 1;}
+    const auto soa = *gpu_gravity_tree_soa();
+    NODE *nodes = Nodes_base;
+    extNODE *extnodes = Extnodes_base;
+    const integertime ti = gizmo_host_all_ptr()->Ti_Current;
+    const int flag = GlobFlag;
+    try {
+        Kokkos::parallel_for("materialize_tree_aos_direct", n, KOKKOS_LAMBDA(int k) {
+            mr_pack_aos_node_(soa, nodes[k], extnodes[k], k, ti, flag, true);
+        });
+        Kokkos::fence("materialize_tree_aos_direct");
+    } catch(...) {
+        try {Kokkos::fence("materialize_tree_aos_direct_recover");} catch(...) {}
+        return 1;
+    }
+    return gizmo_gpu_check_last_error("materialize_tree_aos_direct", n) != 0;
+}
+
 extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_type, int complete)
 {
     (void) complete;
@@ -1352,22 +1431,7 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
                 try {
                     Kokkos::parallel_for("mr_writeback_aos_staged", cnt, KOKKOS_LAMBDA(int j) {
                         const int k = k0 + j;
-                        struct NODE &nd = d_nodes[j]; struct extNODE &ex = d_ext[j];
-                        nd.center = soa_v.center[k]; nd.len = soa_v.len[k]; nd.u.d.sibling = soa_v.sibling[k];
-                        nd.u.d.nextnode = soa_v.nextnode[k]; nd.u.d.father = soa_v.father[k]; nd.Ti_current = ti_cur;
-                        ex.dp = {};
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-                        ex.rt_source_lum_dp = {};
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-                        ex.dp_dm = {};
-#endif
-#ifdef SINK_NODE_MOTION_TRACKED
-                        ex.sink_dp = {};
-#endif
-                        ex.Ti_lastkicked = ti_cur; ex.Flag = glob_flag;
-                        for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = copy_hpt ? soa_v.hmax_per_type[(size_t)k * 6ULL + (size_t)t] : (MyFloat)0;}
-                        gpu_tree_soa_moments_to_aos(soa_v, nd, ex, k);
+                        mr_pack_aos_node_(soa_v, d_nodes[j], d_ext[j], k, ti_cur, glob_flag, copy_hpt);
                     });
                     Kokkos::fence(g_lbl_mr_fence);
                 } catch(...) {return 1;}
@@ -1400,33 +1464,7 @@ extern "C" int gpu_tree_writeback_all_to_aos_staged(int n, int include_hmax_per_
         try {
             Kokkos::parallel_for("mr_writeback_aos_staged", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(ex, 0, cnt), KOKKOS_LAMBDA(int j) {
                 const int k = k0 + j;
-                struct NODE    &nd = d_nodes[j];
-                struct extNODE &ex = d_ext[j];
-                nd.center          = soa_v.center[k];
-                nd.len             = soa_v.len[k];
-                nd.u.d.sibling     = soa_v.sibling[k];
-                nd.u.d.nextnode    = soa_v.nextnode[k];
-                nd.u.d.father      = soa_v.father[k];
-                nd.Ti_current      = ti_cur;
-                ex.dp              = {};
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-                ex.rt_source_lum_dp = {};
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-                ex.dp_dm           = {};
-#endif
-#ifdef SINK_NODE_MOTION_TRACKED
-                ex.sink_dp         = {};
-#endif
-                ex.Ti_lastkicked   = ti_cur;
-                ex.Flag            = glob_flag;
-                if(copy_hpt) {
-                    const size_t hb = (size_t)k * 6ULL;
-                    for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = soa_v.hmax_per_type[hb + (size_t)t];}
-                } else {
-                    for(int t = 0; t < 6; t++) {ex.hmax_per_type[t] = (MyFloat)0;}
-                }
-                gpu_tree_soa_moments_to_aos(soa_v, nd, ex, k);
+                mr_pack_aos_node_(soa_v, d_nodes[j], d_ext[j], k, ti_cur, glob_flag, copy_hpt);
             });
         } catch(const std::exception &e) {
             (void) mr_handle_exception("mr_writeback_aos_staged", e.what());

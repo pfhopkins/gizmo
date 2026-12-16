@@ -1599,7 +1599,7 @@ gravity/gpu_morton.o: gravity/gpu_morton.cc $(INCL) $(CONFIG) compile_time_info.
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_peano_walk.o: gravity/gpu_peano_walk.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-domain/gpu_domain.o: domain/gpu_domain.cc $(INCL) $(CONFIG) compile_time_info.cc
+domain/gpu_domain.o: domain/gpu_domain.cc domain/oth_b0_census.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_topology_build.o: gravity/gpu_topology_build.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
@@ -1634,7 +1634,8 @@ mesh/source_reach_map.o: mesh/source_reach_map.h
 mesh/mode_b_local_walker.o: gravity/gpu_gravity_tree.h mesh/source_reach_map.h
 mesh/ghost_exchange.o: mesh/ghost_exchange.cc mesh/source_reach_map.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-domain/domain.o: system/gpu_particles_arena.h mesh/source_reach_map.h
+domain/domain.o: system/gpu_particles_arena.h mesh/source_reach_map.h gravity/gpu_topology_build.h
+core/run.o domain/domain.o gravity/forcetree.o gravity/let_pack.o: domain/oth_b0_census.h
 
 # Vista NVC++ 25.5 ICE workaround: gen_llvm_expr() unknown opcode at -O2 inside
 # addFB_evaluate in mechanical_fb.cc. Compile this one CPU-only object at -O1 on

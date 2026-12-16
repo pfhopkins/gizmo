@@ -178,12 +178,35 @@ void gpu_let_install_soa_async_subtimers(long long out[6]);
 void gravity_note_motion_bound(const int *idx, int n);
 /* The same raise for particle i just inserted by force_add_element_to_tree, over its whole chain. */
 void gravity_note_inserted_motion_bound(int i);
+struct NodeMotionBound {
+    int node;
+    int placed;
+    MyFloat vmax;
+    MyFloat cover;
+    MyFloat hmax;
+    MyFloat hmax_per_type[6];
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    MyFloat divVmax;
+#endif
+};
+bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count);
+bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count);
 /* Raise the kernel-length growth rate (divVmax) of every node above each of idx[0..n) to the member's
  * particle_radius_growth_rate, for particles whose dilation factor was just frozen anew; the top-level
  * nodes reached ride the same flush.  Does nothing without USE_TIMESTEP_DILATION_FOR_ZOOMS. */
 void gravity_publish_motion_leaves(const int *top, int count, bool changed);
 bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity);
 void gpu_step_motion_bound_release();
+
+struct DomainHmaxPacked {
+    int node;
+    int reach_map_stale;
+    MyFloat hmax;
+    MyFloat divVmax;
+    MyFloat hmax_per_type[6];
+};
+bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int count);
+bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count);
 void gravity_note_radius_growth_rates(const int *idx, int n);
 /* Widen every node box above each of idx[0..n), relocated discontinuously in the standing tree (inserted, or a
  * sink re-centred on its accreted mass or moved toward its potential minimum), to hold it; the top-level boxes widened ride the same flush. */

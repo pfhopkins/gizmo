@@ -17,6 +17,12 @@
 #include "../core/transport_subcycle.h"
 #endif
 #include "domain_key_functions.h"
+#include "oth_b0_census.h"
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+#include <limits>
+#include "../gravity/gpu_gravity_tree.h"
+#include "../gravity/gpu_topology_build.h"
+#endif
 #include "domain_cost_functions.h"
 #include "gpu_domain_sort.h"
 #include "../galaxy_sf/single_star_record.h"
@@ -863,12 +869,385 @@ int domain_segments_per_rank_for_particles(long long total_particles, int *lower
 }
 
 
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+uint64_t oth_b0_counts[OTH_B0_COUNTERS] = {};
+uint64_t oth_b0_domain_epoch = 0;
+
+namespace {
+enum B0LeafMask : uint16_t {
+    B0_OBS = 1, B0_ELIGIBLE = 2, B0_CROSS = 4, B0_MIG = 8, B0_INSDEL = 16,
+    B0_TYPE = 32, B0_SUPP = 64, B0_CERT = 128, B0_AMBIGUOUS = 256, B0_TIE = 512,
+    B0_PERIODIC = 1024
+};
+constexpr int b0_leaf_limit = 1 << 20;
+struct B0Attachment {
+    OthB0Member member;
+    double margin[3];
+};
+struct B0LeafRange {int leaf, start, count; bool reusable, light_clean;};
+struct B0Snapshot {
+    B0Attachment members[oth_b0_member_limit];
+    B0LeafRange leaves[oth_b0_member_limit];
+    int member_count = 0, leaf_count = 0;
+    bool light_compared = false;
+    uint64_t epoch = 0;
+};
+struct B0Census {
+    B0Snapshot snapshots[2];
+    OthB0Identity index[oth_b0_hash_size];
+    OthB0Member current[oth_b0_member_limit];
+    uint16_t masks[b0_leaf_limit];
+    int touched[2 * oth_b0_member_limit];
+    bool seen[oth_b0_member_limit];
+    int prior = 0, current_count = 0;
+    bool capture = false, capture_complete = true;
+};
+static_assert(sizeof(B0Census) < 8 * 1024 * 1024, "Bound the census host storage");
+B0Census *b0 = nullptr;
+
+bool b0_same_identity(const OthB0Member &a, const OthB0Member &b)
+{
+    return a.id == b.id && a.child == b.child;
+}
+
+bool b0_same_support(const OthB0Member &a, const OthB0Member &b)
+{
+    return a.kernel == b.kernel && a.soft == b.soft && a.ags_kernel == b.ags_kernel && a.ags_zeta == b.ags_zeta;
+}
+
+const B0LeafRange *b0_find_leaf(const B0Snapshot &snapshot, int leaf)
+{
+    const B0LeafRange *end = snapshot.leaves + snapshot.leaf_count;
+    const B0LeafRange *range = std::lower_bound(snapshot.leaves, end, leaf,
+        [](const B0LeafRange &range, int key) {return range.leaf < key;});
+    return range != end && range->leaf == leaf ? range : nullptr;
+}
+
+uint16_t b0_motion(const B0Attachment &old, const OthB0Member &now)
+{
+    const bool attached = std::isfinite(old.margin[0]);
+    uint16_t dirty = attached ? 0 : B0_CERT | B0_AMBIGUOUS;
+#ifdef BOX_PERIODIC
+    const double box[] = {boxSize_X, boxSize_Y, boxSize_Z};
+#endif
+    for(int d = 0; d < 3; d++)
+    {
+        const double move = std::nextafter(std::abs(now.pos[d] - old.member.pos[d]), INFINITY);
+        if(!(old.margin[d] > move)) {dirty |= B0_CERT;}
+        if(attached && !(old.margin[d] > 0.0)) {dirty |= B0_TIE | B0_AMBIGUOUS;}
+#ifdef BOX_PERIODIC
+        if(!(move < 0.5 * box[d])) {dirty |= B0_CERT | B0_PERIODIC | B0_AMBIGUOUS;}
+#endif
+    }
+    if(old.member.leaf != now.leaf) {dirty |= B0_CERT;}
+    return dirty;
+}
+
+void b0_capture_attachment(B0Attachment &old, int p, int leaf, int top)
+{
+    old = {oth_b0_read_member(P[p], leaf), {-INFINITY, -INFINITY, -INFINITY}};
+    /* Peano depth gives the geometric top-cell size even if retained paths
+     * inflated the node's force-opening length. */
+    const peanokey key = domain_peano_key(p);
+    int no = 0, depth = 0;
+    while(TopNodes[no].Daughter >= 0 && depth < BITS_PER_DIMENSION)
+    {
+        ++depth;
+        no = TopNodes[no].Daughter + (int) ((key >> (3 * (BITS_PER_DIMENSION - depth))) & 7);
+    }
+    if(TopNodes[no].Leaf != leaf) {return;}
+    const double half = std::ldexp(DomainLen, -depth - 1);
+    for(int d = 0; d < 3; d++)
+    {
+        const double pos = old.member.pos[d];
+        const double fraction = domain_key_scaled_coordinate(pos, DomainCorner[d], DomainLen) - 1.0;
+        const double in_cell = std::ldexp(fraction, depth);
+        const double offset = in_cell - std::floor(in_cell);
+        const double guard = 16 * std::numeric_limits<double>::epsilon() *
+            (std::abs(pos) + std::abs(DomainCorner[d]) + DomainLen);
+        old.margin[d] = std::nextafter(2 * half * std::min(offset, 1 - offset) - guard, -INFINITY);
+    }
+    /* Every split plane on the particle's attachment path must survive.
+     * Using the same endpoints in the current periodic image is required. */
+    int parent = Father[p];
+    for(int level = 0; parent >= All.TreeNodeIndexBase && parent < All.TreeNodeIndexBase + Numnodestree
+                        && level <= BITS_PER_DIMENSION; level++)
+    {
+        for(int d = 0; d < 3; d++)
+        {
+            const double pos = old.member.pos[d], center = Nodes[parent].center[d];
+            const double guard = 8 * std::numeric_limits<double>::epsilon() * (std::abs(pos) + std::abs(center));
+            old.margin[d] = std::min(old.margin[d], std::nextafter(std::abs(pos - center) - guard, -INFINITY));
+        }
+        if(parent == top) {return;}
+        parent = Nodes[parent].u.d.father;
+    }
+    for(double &margin : old.margin) {margin = -INFINITY;}
+}
+
+void b0_geometry_reset()
+{
+    ++oth_b0_domain_epoch;
+    if(!b0) {return;}
+    B0Snapshot &old = b0->snapshots[b0->prior];
+    if(!old.light_compared)
+    {
+        oth_b0_counts[OTH_B0_LEAVES_OBS] += old.leaf_count;
+        oth_b0_counts[OTH_B0_DIRTY_UNION] += old.leaf_count;
+        oth_b0_counts[OTH_B0_DIRTY_GEOM] += old.leaf_count;
+    }
+    old.leaf_count = old.member_count = 0;
+    b0->capture = false;
+}
+
+void b0_insert_identity(MyIDType id, MyIDType child, int value)
+{
+    unsigned bucket = oth_b0_member_bucket(id, child);
+    while(b0->index[bucket].old_index && (b0->index[bucket].id != id || b0->index[bucket].child != child))
+    {
+        bucket = (bucket + 1) & (oth_b0_hash_size - 1);
+    }
+    b0->index[bucket] = {id, child, b0->index[bucket].old_index ? -1 : value};
+}
+
+void b0_begin_light()
+{
+    if(!b0) {return;}
+    B0Snapshot &old = b0->snapshots[b0->prior];
+    b0->capture = !old.light_compared && old.epoch == oth_b0_domain_epoch && NTopleaves <= b0_leaf_limit;
+    old.light_compared = true;
+    b0->current_count = 0;
+    b0->capture_complete = true;
+    for(int j = 0; j < old.leaf_count; j++) {old.leaves[j].light_clean = false;}
+    if(!b0->capture) {return;}
+    memset(b0->index, 0, sizeof(b0->index));
+    for(int k = 0; k < old.member_count; k++)
+    {
+        const OthB0Member &p = old.members[k].member;
+        b0_insert_identity(p.id, p.child, k + 1);
+    }
+}
+
+void b0_note_split_births(int first, int last)
+{
+    if(!b0 || !b0->capture) {return;}
+    /* Merge/split appends its children before rearrange consumes Gas_split.
+     * Keep the identity hash at most half full, including these new members. */
+    const int room = oth_b0_member_limit - b0->snapshots[b0->prior].member_count;
+    for(int p = first; p < last && p - first < room; p++)
+    {
+        b0_insert_identity(P[p].ID, P[p].ID_child_number, -2);
+    }
+}
+void b0_finish_light()
+{
+    if(ThisTask == 0) {++oth_b0_counts[OTH_B0_LIGHT_BUILDS];}
+    if(!b0 || !b0->capture) {return;}
+    b0->capture = false;
+    B0Snapshot &old = b0->snapshots[b0->prior];
+    if(!b0->capture_complete)
+    {
+        oth_b0_counts[OTH_B0_UNCOVERED] += old.leaf_count;
+        return;
+    }
+    int ntouched = 0;
+    auto mark = [&](int leaf, uint16_t flags) {
+        if(!b0->masks[leaf]) {b0->touched[ntouched++] = leaf;}
+        b0->masks[leaf] |= B0_OBS | flags;
+    };
+    memset(b0->seen, 0, (size_t) old.member_count * sizeof(bool));
+    for(int j = 0; j < old.leaf_count; j++) {mark(old.leaves[j].leaf, B0_ELIGIBLE);}
+    for(int j = 0; j < b0->current_count; j++)
+    {
+        const OthB0Member &now = b0->current[j];
+        const int k = oth_b0_find_member(b0->index, now.id, now.child);
+        const uint16_t migration = DomainTask[now.leaf] != ThisTask ? B0_MIG : 0;
+        if(k < 0)
+        {
+            /* An untracked identity may be a crosser from an unsampled leaf.
+             * Its presence invalidates reuse without attributing a birth. */
+            mark(now.leaf, migration | B0_CERT | (k == -3 ? B0_INSDEL : B0_AMBIGUOUS));
+            continue;
+        }
+        uint16_t dirty = migration | b0_motion(old.members[k], now);
+        const OthB0Member &before = old.members[k].member;
+        if(b0->seen[k]) {dirty |= B0_AMBIGUOUS | B0_CERT;}
+        b0->seen[k] = true;
+        if(before.leaf != now.leaf && !migration) {dirty |= B0_CROSS;}
+        if(before.type != now.type) {dirty |= B0_TYPE;}
+        if(!b0_same_support(before, now)) {dirty |= B0_SUPP;}
+        mark(before.leaf, dirty);
+        mark(now.leaf, dirty);
+    }
+    for(int k = 0; k < old.member_count; k++)
+    {
+        if(!b0->seen[k])
+        {
+            const OthB0Member &before = old.members[k].member;
+            const bool ambiguous = oth_b0_find_member(b0->index, before.id, before.child) == -2;
+            mark(before.leaf, B0_CERT | (ambiguous ? B0_AMBIGUOUS : B0_INSDEL));
+        }
+    }
+    for(int j = 0; j < old.leaf_count; j++)
+    {
+        B0LeafRange &leaf = old.leaves[j];
+        leaf.light_clean = b0->masks[leaf.leaf] == (B0_OBS | B0_ELIGIBLE);
+    }
+    for(int j = 0; j < ntouched; j++)
+    {
+        const int leaf = b0->touched[j];
+        const uint16_t mask = b0->masks[leaf];
+        b0->masks[leaf] = 0;
+        ++oth_b0_counts[OTH_B0_LEAVES_OBS];
+        oth_b0_counts[OTH_B0_CERT_ELIGIBLE] += !!(mask & B0_ELIGIBLE);
+        oth_b0_counts[OTH_B0_CERT_SURVIVE] += (mask & (B0_ELIGIBLE | B0_CERT)) == B0_ELIGIBLE;
+        oth_b0_counts[OTH_B0_DIRTY_UNION] += !!(mask & ~(B0_OBS | B0_ELIGIBLE));
+        oth_b0_counts[OTH_B0_DIRTY_CROSS] += !!(mask & B0_CROSS);
+        oth_b0_counts[OTH_B0_DIRTY_MIG] += !!(mask & B0_MIG);
+        oth_b0_counts[OTH_B0_DIRTY_INSDEL] += !!(mask & B0_INSDEL);
+        oth_b0_counts[OTH_B0_DIRTY_TYPE] += !!(mask & B0_TYPE);
+        oth_b0_counts[OTH_B0_DIRTY_SUPP] += !!(mask & B0_SUPP);
+        oth_b0_counts[OTH_B0_DIRTY_CERT] += !!(mask & B0_CERT);
+        oth_b0_counts[OTH_B0_AMBIGUOUS] += !!(mask & B0_AMBIGUOUS);
+        oth_b0_counts[OTH_B0_TIES] += !!(mask & B0_TIE);
+        oth_b0_counts[OTH_B0_PERIODIC] += !!(mask & B0_PERIODIC);
+    }
+}
+}  // namespace
+
+void oth_b0_tree_snapshot(bool whole_tree)
+{
+    if(!whole_tree)
+    {
+        if(b0) {b0->snapshots[b0->prior].leaf_count = b0->snapshots[b0->prior].member_count = 0;}
+        return;
+    }
+    if(!b0) {b0 = new(std::nothrow) B0Census{};}
+    if(!b0) {return;}
+    /* Tree finalization has published AoS node geometry and the particle
+     * geometry used to build it. Wait for managed-array writes before reading
+     * Father[] and the sorted top-leaf ranges on the host. */
+    gizmo_gpu_fence_device();
+    const B0Snapshot &prior = b0->snapshots[b0->prior];
+    b0->prior ^= 1;
+    B0Snapshot &next = b0->snapshots[b0->prior];
+    next.member_count = next.leaf_count = 0;
+    next.light_compared = false;
+    next.epoch = oth_b0_domain_epoch;
+    const int *start = gpu_topology_build_topleaf_start();
+    const int *count = gpu_topology_build_topleaf_count();
+    const int *slots = gpu_topology_build_sorted_idx();
+    if(!start || !count || !slots || !Father || !Nodes) {return;}
+    const int nseg = All.DomainSegmentsPerRank;
+    for(int s = ThisTask * nseg; s < (ThisTask + 1) * nseg; s++)
+    {
+        const int first = DomainStartList[s];
+        for(int leaf = ((first + oth_b0_leaf_stride - 1) / oth_b0_leaf_stride) * oth_b0_leaf_stride;
+            leaf <= DomainEndList[s]; leaf += oth_b0_leaf_stride)
+        {
+            const int n = count[leaf];
+            if(n <= 0) {continue;}
+            if(n > oth_b0_member_limit - next.member_count)
+            {
+                ++oth_b0_counts[OTH_B0_UNCOVERED];
+                continue;
+            }
+            B0LeafRange range{leaf, next.member_count, n, false, true};
+            const B0LeafRange *previous = prior.epoch == next.epoch ? b0_find_leaf(prior, leaf) : nullptr;
+            range.reusable = previous && previous->light_clean && previous->count == n;
+            for(int m = 0; m < n; m++)
+            {
+                const int particle = slots[start[leaf] + m];
+                if(particle < 0 || particle >= NumPart)
+                {
+                    next.member_count = range.start;
+                    range.count = 0;
+                    ++oth_b0_counts[OTH_B0_UNCOVERED];
+                    break;
+                }
+                B0Attachment &now = next.members[next.member_count++];
+                b0_capture_attachment(now, particle, leaf, DomainNodeIndex[leaf]);
+#ifdef SINK_WIND_SPAWN
+                if(now.member.id == All.SpawnedWindCellID) {range.reusable = false;}
+#endif
+                if(range.reusable)
+                {
+                    const B0Attachment &old = prior.members[previous->start + m];
+                    range.reusable = b0_same_identity(old.member, now.member) && old.member.type == now.member.type
+                        && b0_same_support(old.member, now.member) && b0_motion(old, now.member) == 0;
+                }
+            }
+            if(range.count) {next.leaves[next.leaf_count++] = range;}
+        }
+    }
+    std::sort(next.leaves, next.leaves + next.leaf_count,
+              [](const B0LeafRange &a, const B0LeafRange &b) {return a.leaf < b.leaf;});
+}
+
+bool oth_b0_let_leaf_eligible(int leaf)
+{
+    if(!b0) {return false;}
+    const B0LeafRange *range = b0_find_leaf(b0->snapshots[b0->prior], leaf);
+    return range && range->reusable;
+}
+
+const OthB0Identity *oth_b0_light_index()
+{
+    return b0 && b0->capture ? b0->index : nullptr;
+}
+
+void oth_b0_light_host_member(int p, int leaf)
+{
+    if(!b0 || !b0->capture || leaf < 0) {return;}
+    if(!oth_b0_sample_leaf(leaf) && oth_b0_find_member(b0->index, P[p].ID, P[p].ID_child_number) == -1) {return;}
+#ifdef _OPENMP
+#pragma omp critical(oth_b0_capture)
+#endif
+    {
+        if(b0->current_count < oth_b0_member_limit) {b0->current[b0->current_count++] = oth_b0_read_member(P[p], leaf);}
+        else {b0->capture_complete = false;}
+    }
+}
+
+void oth_b0_light_gpu_members(const OthB0Member *members, int count)
+{
+    if(!b0 || !b0->capture) {return;}
+    b0->capture_complete = members && count >= 0 && count <= oth_b0_member_limit;
+    if(b0->capture_complete)
+    {
+        b0->current_count = count;
+        std::copy_n(members, count, b0->current);
+    }
+}
+
+void oth_b0_print(const uint64_t *counts)
+{
+    static const char *const names[] = {
+        "builds", "light_builds", "leaves_obs", "cert_survive", "dirty_union", "dirty_cross",
+        "dirty_mig", "dirty_insdel", "dirty_type", "dirty_supp", "dirty_cert", "dirty_geom",
+        "let_wire_bytes_total", "let_wire_bytes_sampled", "let_reusable_bytes", "let_delta_net_bytes", "coll_saved",
+        "cert_eligible", "leaves_uncovered", "ambiguous", "cert_ties", "cert_periodic"
+    };
+    static_assert(sizeof(names) / sizeof(names[0]) == OTH_B0_COUNTERS, "Census counter names");
+    printf("..oth_b0_census");
+    for(int k = 0; k < OTH_B0_COUNTERS; k++) {printf(" %s=%llu", names[k], (unsigned long long) counts[k]);}
+    const double sampled = (double) counts[OTH_B0_LET_WIRE_SAMPLED];
+    printf(" let_reusable_fraction=%.17g let_delta_net_fraction=%.17g\n",
+           sampled > 0 ? counts[OTH_B0_LET_REUSABLE] / sampled : 0.0,
+           sampled > 0 ? counts[OTH_B0_LET_NET] / sampled : 0.0);
+}
+#endif
+
 /*! This is the main routine for the domain decomposition.  It acts as a driver routine that allocates various temporary buffers, maps the
  *  particles back onto the periodic box if needed, and then does the domain decomposition, and a final Peano-Hilbert order of all particles as a tuning measure.
  *  With allow_peano_order_cadence set, the caller permits that final ordering to be taken on a cadence rather than on every call (see MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS);
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
 void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
 {
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    b0_geometry_reset();
+    (void) gpu_gravity_tree_ensure_host_aos("oth_b0_census_domain");
+#endif
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
     particle_arena::layout_drain("domain_Decomposition");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
@@ -1224,10 +1603,19 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_light = CPU_ChildCharged;
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    b0_begin_light();
+#endif
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
         step_sync_legacy_timebin_links();
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+        const int pre_split_count = NumPart;
+#endif
         merge_and_split_particles();
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+        b0_note_split_births(pre_split_count, NumPart + Gas_split);
+#endif
     }
     t_light_mergesplit = timediff(t_light_start, my_second());
     double t_tmp_light = my_second();
@@ -1557,6 +1945,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     t_dl_split = timediff(t_dl_p0, my_second());
     double t_dl_e0 = my_second();
     int flag_exports_on_device = 0;
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    b0_finish_light();
+#endif
     domain_flagged_export_bytes = domain_flag_exports(/*grnr=*/-1, &flag_exports_on_device);
     if(!flag_exports_on_device) {light_host_touched_particles = 1;}
     domain_flagged_bytes_valid = 1;
@@ -6906,7 +7297,7 @@ int domain_countToGo(size_t nlimit)
     {
         /* in this case, we are not guaranteed that the temporary state after the partial exchange will actually observe the particle limits on all
          processors... we need to test this explicitly and rework the exchange such that this is guaranteed. This is actually a rather non-trivial constraint. */
-        
+
         MPI_Allgather(&NumPart, 1, MPI_INT, list_NumPart, 1, MPI_INT, MPI_COMM_WORLD);
         MPI_Allgather(&N_gas, 1, MPI_INT, list_N_gas, 1, MPI_INT, MPI_COMM_WORLD);
         /* Capacities are per-rank, so the question "can task ta receive this many?" has to be asked of
@@ -7574,7 +7965,7 @@ int domain_determineTopTree(void)
   /* now let's see whether we should still append more nodes, based on the estimated cumulative cost/count in each cell */
 
   PRINT_STATUS(" ..NTopNodes before=%d", NTopnodes);
-    
+
   for(i = 0, errflag = 0; i < NTopnodes; i++)
     {
       if(topNodes[i].Daughter < 0)
@@ -7890,6 +8281,9 @@ void domain_sumCost_ex(int skip_walk_toptree)
 #endif
           const int leaf = domain_toptree_leaf(Key[p], topNodes);
           pleaf_out[p] = leaf;
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+          oth_b0_light_host_member(p, leaf);
+#endif
           if(leaf >= 0 && leaf < NTopleaves) {__atomic_store_n(&leaf_touched[(size_t) leaf], (unsigned char) 1, __ATOMIC_RELAXED);}
         }
       }
@@ -8141,6 +8535,9 @@ void domain_sumCost_ex(int skip_walk_toptree)
 #endif
   if(!parallel_ran)
   {
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+    if(oth_b0_light_index()) {b0->current_count = 0; b0->capture_complete = true;}
+#endif
     for(i = 0; i < NTopleaves; i++)
     {
       local_domainWork[i] = 0;
@@ -8161,6 +8558,9 @@ void domain_sumCost_ex(int skip_walk_toptree)
 #endif
       int leaf = domain_toptree_leaf(Key[n], topNodes);
       if(pleaf_out) {pleaf_out[n] = leaf;}
+#if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
+      oth_b0_light_host_member(n, leaf);
+#endif
 #if (DOMAIN_TIMEBINS == 1)
       float *my_binGravCost = domainBinGravCost;
       float *my_binHydroCost = domainBinHydroCost;
