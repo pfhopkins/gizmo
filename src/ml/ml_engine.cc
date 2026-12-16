@@ -3412,17 +3412,21 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     }
     if(best_gslot < 0) {return false;}
 
-    /* Budget check for TRAIN_QUANTUM on non-explicit phases */
+    /* Budget check for TRAIN_QUANTUM on non-explicit phases: dynamically clamp q_steps
+     * to fit avail_ms instead of starving on short idle windows. */
     MlDagSlot &ds = g_dag_slots[best_gslot];
+    int clamped_q_steps = std::min(std::max(1, ds.active_req.total_steps - ds.steps_done),
+                                   std::max(1, ds.active_req.quantum_steps));
     if(best_stage == ML_DAG_TRAIN_QUANTUM && !ignore_budget && phase_id != ML_IDLE_PHASE_EXPLICIT) {
         const double avail_ms = ml_phase_p25_ms(phase_id);
-        const int rem = std::max(1, ds.active_req.total_steps - ds.steps_done);
-        const int q_steps = std::min(rem, ds.active_req.quantum_steps);
-        const double need_ms = g_dag_stats.est_fixed_ms + (double)q_steps * g_dag_stats.est_step_ms;
-        if(avail_ms < need_ms) {
+        const double budget_for_steps = avail_ms - g_dag_stats.est_fixed_ms;
+        const int fit_steps = (g_dag_stats.est_step_ms > 1.0e-6 && budget_for_steps > 0.0)
+                            ? (int)floor(budget_for_steps / g_dag_stats.est_step_ms) : 0;
+        if(fit_steps < 1) {
             g_stat_budget_skips++;
             return false;
         }
+        clamped_q_steps = std::min(clamped_q_steps, fit_steps);
     }
 
     /* Age all other ready slots for anti-starvation fairness */
@@ -3453,8 +3457,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     }
 
     if(best_stage == ML_DAG_TRAIN_QUANTUM) {
-        const int rem = std::max(1, ds.active_req.total_steps - ds.steps_done);
-        const int q_steps = std::min(rem, ds.active_req.quantum_steps);
+        const int q_steps = clamped_q_steps;
         ds.nodes[ML_DAG_TRAIN_QUANTUM].state = ML_TASK_RUNNING;
 
         const ExecSpace &exec = *g_train_space;
@@ -3464,8 +3467,13 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 
         const double *aux_ptr = (spec.arch.n_aux > 0 && ds.active_req.n_aux == spec.arch.n_aux)
                               ? ds.active_req.aux : nullptr;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        const bool sync_now = (phase_id == ML_IDLE_PHASE_EXPLICIT);
+#else
+        const bool sync_now = true;
+#endif
         const bool ok_train = ml_engine_train_generic_quantum_device(
-            ds.op_id, ds.slot_id, q_steps, ds.steps_done == 0, ds.active_req.warm_start != 0, aux_ptr);
+            ds.op_id, ds.slot_id, q_steps, ds.steps_done == 0, ds.active_req.warm_start != 0, aux_ptr, sync_now);
         if(!ok_train) {
             ml_dag_fail_chain(ds, ML_DAG_TRAIN_QUANTUM);
             return true;
@@ -3476,8 +3484,10 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         g_dag_inflight_gslot = best_gslot;
         g_dag_inflight_steps = q_steps;
 
-        /* ml_engine_train_generic_quantum_device already fenced the dedicated secondary stream */
-        ml_dag_finish_inflight_quantum();
+        if(sync_now || !rec_end) {
+            if(!sync_now) {exec.fence();}
+            ml_dag_finish_inflight_quantum();
+        }
         return true;
     }
 
@@ -4394,7 +4404,8 @@ size_t ml_engine_smem_bytes_for_arch(const MlArchSpec &arch, bool training)
 
 bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                                             bool init_weights, bool warm_start,
-                                            const double *aux_host)
+                                            const double *aux_host,
+                                            bool sync_after)
 {
     MlOperatorSpec spec{};
     const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
@@ -4603,7 +4614,7 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
         });
     }
     st.pub_adam_t = g_gen_work_adam_t[gslot];
-    exec.fence();
+    if(sync_after) {exec.fence();}
     return true;
 }
 

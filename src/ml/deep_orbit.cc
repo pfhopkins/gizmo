@@ -852,6 +852,9 @@ static long long g_stat_rej_r = 0, g_stat_rej_rel = 0;
 static long long g_stat_fit_attempts = 0, g_stat_fit_ok = 0, g_stat_fit_rej_med = 0;
 static double    g_time_fit = 0.0;
 static double    g_time_sub = 0.0;
+static double    g_time_sub_kern = 0.0;
+static long long g_stat_qcap[3] = {0, 0, 0};
+static long long g_stat_op0_boost = 0;
 
 /* Persistent bounded device pools via SSOT ml_device_arena.h (LayoutRight, pinned host, WithoutInitializing). */
 using DOExecSpace = ml_arena::ExecSpace;
@@ -881,6 +884,9 @@ static ml_arena::DeviceBuf2D<double, 6>                                         
  * and collective g_use_neural_pk[k] broadcast from owner rank k % NTask BEFORE promotion). */
 static MLNeuralPotential g_active_neural[DO_MAX_PEAKS];
 static int               g_use_neural_pk[DO_MAX_PEAKS] = {0};
+static double            g_hyb_med_rel[DO_MAX_PEAKS] = {
+    1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0
+};
 static long long         g_neural_win_count = 0;
 static long long         g_neural_last_enq_win[DO_MAX_PEAKS] = {
     -1000,-1000,-1000,-1000,-1000,-1000,-1000,-1000,
@@ -1944,6 +1950,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     /* Uniform coverage across ALL ranks in all_samps */
                     const int n_pk = (int)pk_idx.size();
                     const int n_take = std::min(n_pk, 256);
+                    std::vector<double> hyb_rel_errs;
+                    hyb_rel_errs.reserve((size_t)n_take);
                     for(int u = 0; u < n_take; u++) {
                         const int j = (int)(((long long)u * n_pk) / n_take);
                         const SampleRec &sr = all_samps[pk_idx[j]];
@@ -1963,6 +1971,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                         const double ia2 = inv_a * inv_a;
                         err2_spl += e2s; err2_hyb += e2h;
                         rel2_spl += e2s * ia2; rel2_hyb += e2h * ia2;
+                        hyb_rel_errs.push_back(std::sqrt(e2h) * inv_a);
                         n_chk++;
                         const Vec3<double> sp{sr.pos[0], sr.pos[1], sr.pos[2]};
                         if(do_min_image(sp, pk.ctr).norm_sq() < r_in_cut2) {
@@ -1973,9 +1982,13 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     }
                     const bool inner_ok = (n_chk_in >= 4) && (err2_hyb_in <= 1.02 * err2_spl_in);
                     const bool outer_ok = (n_chk_out < 4) || (rel2_hyb_out <= 1.02 * rel2_spl_out);
+                    g_hyb_med_rel[k] = pk.med_rel_res;
                     if(n_chk >= 16 && std::isfinite(err2_hyb) && std::isfinite(rel2_hyb) &&
                        err2_hyb < 0.98 * err2_spl && rel2_hyb <= 0.98 * rel2_spl && inner_ok && outer_ok) {
                         g_use_neural_pk[k] = 1;
+                        const size_t mid = hyb_rel_errs.size() / 2;
+                        std::nth_element(hyb_rel_errs.begin(), hyb_rel_errs.begin() + mid, hyb_rel_errs.end());
+                        if(std::isfinite(hyb_rel_errs[mid])) {g_hyb_med_rel[k] = hyb_rel_errs[mid];}
                     }
                 }
 
@@ -2041,6 +2054,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             }
         }
         MPI_Bcast(g_use_neural_pk, n_slots, MPI_INT, 0, MPI_COMM_WORLD);
+        MPI_Bcast(g_hyb_med_rel,   n_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         MPI_Bcast(need_train,      n_slots, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(train_warm,      n_slots, MPI_INT, 0, MPI_COMM_WORLD);
         MPI_Bcast(train_rscale,    n_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -2153,15 +2167,28 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
 #endif
 
     /* Gate the jump ceiling and pairwise encounter time from the same
-     * broadcast peak data and undilated clock on every rank. */
-    double worst_rel = 0.0;
+     * broadcast peak data and undilated clock on every rank.
+     * When op0 neural residual is independently validated on fresh force samples,
+     * use its lower hybrid median residual in the 4/5/6-bin quality gate (Codex P0-1). */
+    double worst_rel_cls = 0.0, worst_rel = 0.0;
     bool has_rotating_peak = false;
-    for(const auto &pk : g_peaks) {
-        worst_rel = std::max(worst_rel, pk.med_rel_res);
+    for(size_t k = 0; k < g_peaks.size(); k++) {
+        const auto &pk = g_peaks[k];
+        worst_rel_cls = std::max(worst_rel_cls, pk.med_rel_res);
+        double eff_rel = pk.med_rel_res;
+#ifdef ML_NEURAL_POTENTIAL
+        if(k < (size_t)DO_MAX_PEAKS && g_use_neural_pk[k] != 0 && g_hyb_med_rel[k] < eff_rel) {
+            eff_rel = g_hyb_med_rel[k];
+        }
+#endif
+        worst_rel = std::max(worst_rel, eff_rel);
         has_rotating_peak = has_rotating_peak || pk.has_rotation() || (pk.is_bar != 0);
     }
     /* Limit the window to a 16x jump when tracking a bar to resolve its pattern phase. */
-    const int max_jump_q = has_rotating_peak ? 4 : ((worst_rel <= 0.05) ? DO_MAX_JUMP_BINS : ((worst_rel <= 0.09) ? 5 : 4));
+    const int max_jump_q_cls = has_rotating_peak ? 4 : ((worst_rel_cls <= 0.05) ? DO_MAX_JUMP_BINS : ((worst_rel_cls <= 0.09) ? 5 : 4));
+    const int max_jump_q     = has_rotating_peak ? 4 : ((worst_rel <= 0.05) ? DO_MAX_JUMP_BINS : ((worst_rel <= 0.09) ? 5 : 4));
+    if(max_jump_q >= 4 && max_jump_q <= 6) {g_stat_qcap[max_jump_q - 4]++;}
+    if(max_jump_q > max_jump_q_cls) {g_stat_op0_boost++;}
     double max_dt_enc = 1.0e300;
     for(size_t j = 0; j < g_peaks.size(); j++) {
         const LearnedPeak &a = g_peaks[j];
@@ -2611,6 +2638,7 @@ void ml_deep_orbit_open_windows(void)
     const int n_sub_mem = (int)sub_idx.size();
 
     if(n_sub_mem > 0) {
+        const double t_sk0 = my_second();
 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
         const int wx =
@@ -2845,6 +2873,7 @@ void ml_deep_orbit_open_windows(void)
                 g_members[m].v_end = Vec3<double>{g_do_out.h(u, 3), g_do_out.h(u, 4), g_do_out.h(u, 5)};
             }
         }
+        g_time_sub_kern += timediff(t_sk0, my_second());
     }
 
     /* Exact Newton's-3rd-law Galilean COM projection per peak (rank-symmetric collective):
@@ -3216,16 +3245,17 @@ void ml_deep_orbit_finalize(void)
     long long op1_parts_glob = 0;
     MPI_Reduce(&g_stat_op1_particles, &op1_parts_glob, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 #endif
-    double tloc[2] = {g_time_fit, g_time_sub}, tmax[2] = {0.0, 0.0};
-    MPI_Reduce(tloc, tmax, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    double tloc[3] = {g_time_fit, g_time_sub, g_time_sub_kern}, tmax[3] = {0.0, 0.0, 0.0};
+    MPI_Reduce(tloc, tmax, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-        printf("GRAVITY_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld rej_r=%lld rej_rel=%lld maxrank_s(fit=%.2f sub=%.2f) rot_wins=%lld fit(att=%lld ok=%lld rej_med=%lld)"
+        printf("GRAVITY_DEEP_ORBIT summary: windows=%lld avg_peaks=%.2f promoted_parts=%lld stragglers=%lld early_close=%lld rej_r=%lld rej_rel=%lld maxrank_s(fit=%.2f sub=%.2f sub_kern=%.2f) rot_wins=%lld fit(att=%lld ok=%lld rej_med=%lld) qcap(4=%lld 5=%lld 6=%lld op0_boost=%lld)"
 #ifdef ML_NEURAL_POTENTIAL
                " op1_flow(wins=%lld parts=%lld rej=%lld)"
 #endif
                "\n",
                g_stat_windows, (double)g_stat_peaks_fit / std::max(g_stat_windows, 1LL),
-               glob[1], glob[3], glob[4], glob[5], glob[6], tmax[0], tmax[1], g_stat_rot_windows, glob[7], glob[8], glob[9]
+               glob[1], glob[3], glob[4], glob[5], glob[6], tmax[0], tmax[1], tmax[2], g_stat_rot_windows, glob[7], glob[8], glob[9],
+               g_stat_qcap[0], g_stat_qcap[1], g_stat_qcap[2], g_stat_op0_boost
 #ifdef ML_NEURAL_POTENTIAL
                , g_stat_op1_windows, op1_parts_glob, g_stat_op1_refusals
 #endif

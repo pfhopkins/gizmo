@@ -1295,7 +1295,8 @@ size_t ml_engine_smem_bytes_for_arch(const MlArchSpec &arch, bool training);
 /* Run n_steps of generic device batched Adam in team-scratch SMEM over frozen_slice's n_train samples. */
 bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                                             bool init_weights, bool warm_start,
-                                            const double *aux_host = nullptr);
+                                            const double *aux_host = nullptr,
+                                            bool sync_after = true);
 
 /* Evaluate trained work_params on device over frozen_slice's disjoint n_hold samples + tail-aware gate. */
 bool ml_engine_eval_generic_holdout_device(int op_id, int slot_id,
