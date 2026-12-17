@@ -161,6 +161,7 @@ static long long g_stat_adam_steps = 0;
 static long long g_stat_idle_dispatches = 0;
 static long long g_stat_primary_busy_skips = 0;
 static long long g_stat_budget_skips = 0;
+static long long g_stat_gen_published = 0;
 
 /* Deterministic Xavier initialization of a 3 -> 16 -> 16 -> 1 tanh MLP */
 static void ml_init_weights_xavier(MLNeuralPotential &m, uint64_t seed)
@@ -426,11 +427,11 @@ void ml_engine_finalize(void)
     MPI_Reduce(loc, glob, 12, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     double dag_step_max = dst.est_step_ms, dag_step_glob = 0.0;
     MPI_Reduce(&dag_step_max, &dag_step_glob, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
-    if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0 || glob[7] > 0 || glob[8] > 0)) {
-        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f dag_step=%.4f) dag(sub=%lld q=%lld done=%lld fail=%lld)\n",
+    if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0 || glob[7] > 0 || glob[8] > 0 || g_stat_gen_published > 0)) {
+        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f dag_step=%.4f) dag(sub=%lld q=%lld done=%lld fail=%lld) gen_pub=%lld\n",
                glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4],
                g_est_fixed_ms, g_est_step_ms, dag_step_glob,
-               glob[8], glob[9], glob[10], glob[11]);
+               glob[8], glob[9], glob[10], glob[11], g_stat_gen_published);
         fflush(stdout);
     }
 }
@@ -1230,6 +1231,7 @@ void ml_engine_reset_registry(void)
     g_next_slot_base = 0;
     g_builtin_op_neural_pot = -1;
     g_builtin_op_orbit_flow = -1;
+    g_stat_gen_published = 0;
     memset(g_op_registry, 0, sizeof(g_op_registry));
 }
 
@@ -1605,7 +1607,8 @@ struct MlGenericSlotState
     uint64_t              last_committed_request_token = 0;
     bool                  pub_opt_valid = false;
     bool                  work_initialized = false;
-    int                   pub_adam_t = 0;
+    uint32_t              pub_adam_t = 0;
+    uint32_t              work_adam_t = 0;
 
     /* Double-buffered sample collection (collect_slice vs frozen_slice, bounded at ML_MAX_SAMPLES_PER_SLICE) */
     std::vector<double>   collect_records;
@@ -2271,6 +2274,7 @@ static bool ml_registry_owner_digest_matches(MPI_Comm comm)
         if(ml_engine_get_operator_spec(op, sp)) {
             h = ml_fnv1a64_bytes(sp.name, sizeof(sp.name), h);
             h = ml_fnv1a64_bytes(&sp.n_slots, sizeof(sp.n_slots), h);
+            h = ml_fnv1a64_bytes(&sp.topology_invariant, sizeof(sp.topology_invariant), h);
             h = ml_fnv1a64_bytes(&sp.arch.n_params, sizeof(sp.arch.n_params), h);
             h = ml_fnv1a64_bytes(&sp.arch.n_aux, sizeof(sp.arch.n_aux), h);
             for(int sl = 0; sl < sp.n_slots; sl++) {
@@ -2596,14 +2600,17 @@ bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
                                        uint64_t topology_epoch, const MlModelMeta &meta,
                                        const double *aux, const double *params,
                                        const double *pub_m, const double *pub_v,
-                                       uint32_t opt_n_params)
+                                       uint32_t opt_n_params,
+                                       uint32_t opt_adam_t)
 {
     MlOperatorSpec spec{};
     const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
     if(gslot < 0 || !params || request_token == 0ULL) {return false;}
     if(spec.arch.n_aux > 0 && !aux) {return false;}
-    if(opt_n_params > (uint32_t)ML_MAX_ONLINE_PARAMS) {return false;}
-    if(opt_n_params > 0 && (!pub_m || !pub_v)) {return false;}
+    if(opt_n_params > 0 && (opt_n_params != spec.arch.n_params || opt_n_params > (uint32_t)ML_MAX_ONLINE_PARAMS ||
+                            !pub_m || !pub_v || opt_adam_t == 0u)) {
+        return false;
+    }
     if(!ml_meta_is_finite(meta, spec.arch.in_dim)) {return false;}
     for(uint32_t i = 0; i < spec.arch.n_aux; i++) {if(!std::isfinite(aux[i])) {return false;}}
     for(uint32_t i = 0; i < spec.arch.n_params; i++) {if(!std::isfinite(params[i])) {return false;}}
@@ -2641,6 +2648,7 @@ bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
     sc.prop.n_params          = spec.arch.n_params;
     sc.prop.n_aux             = spec.arch.n_aux;
     sc.prop.opt_n_params      = has_opt ? opt_n_params : 0u;
+    sc.prop.opt_adam_t        = has_opt ? opt_adam_t : 0u;
     sc.prop.payload_bytes     = (uint32_t)pbytes;
     sc.meta                   = m_norm;
     if(spec.arch.n_aux > 0)    {sc.aux.assign(aux, aux + spec.arch.n_aux);}
@@ -2759,13 +2767,23 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
             MlGenericSlotState &st = g_gen_slots[gslot];
             const size_t exp_bytes = ml_publish_payload_bytes(spec.arch.n_aux, spec.arch.n_params,
                                                               prop.opt_n_params, prop.has_opt_state);
+            /* For topology_invariant (coordinate-frame) operators, ghost_exchange_topology_stamp()
+             * counters are rank-local (e.g., rank-local gas swallows/rearranges), so validate the
+             * monotonic non-future check on the authoritative owner rank and propagate via MPI_MIN. */
+            const bool topo_ok = (spec.topology_invariant != 0)
+                ? ((my_rank != prop.owner_rank) ||
+                   ml_engine_topology_epoch_not_future(prop.topology_epoch, current_topology_epoch))
+                : (prop.topology_epoch == current_topology_epoch);
             if(prop.owner_rank == st.owner_rank &&
                prop.request_token > st.last_committed_request_token &&
                prop.parent_generation == st.published_gen &&
-               prop.topology_epoch == current_topology_epoch &&
+               topo_ok &&
                prop.n_params == spec.arch.n_params &&
                prop.n_aux == spec.arch.n_aux &&
-               prop.opt_n_params <= (uint32_t)ML_MAX_ONLINE_PARAMS &&
+               (!prop.has_opt_state || (prop.opt_n_params == spec.arch.n_params &&
+                                        prop.opt_n_params <= (uint32_t)ML_MAX_ONLINE_PARAMS &&
+                                        prop.opt_adam_t > 0u)) &&
+               (prop.has_opt_state || prop.opt_n_params == 0u) &&
                prop.payload_bytes == (uint32_t)exp_bytes &&
                exp_bytes <= (size_t)g_gen_h_stage_wire.cap) {
                 for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
@@ -2911,9 +2929,9 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
             st.published_gen   = new_gen;
             st.last_committed_request_token = prop.request_token;
 
-            /* Snapshot published warm-start optimizer state on owner ONLY after collective commit! */
+            /* Snapshot published warm-start optimizer state & step count on owner ONLY after collective commit! */
             if(my_rank == prop.owner_rank) {
-                if(prop.has_opt_state && prop.opt_n_params > 0 && pm_p && pv_p) {
+                if(prop.has_opt_state && prop.opt_n_params > 0 && prop.opt_adam_t > 0u && pm_p && pv_p) {
                     const int o_off = gslot * ML_MAX_ONLINE_PARAMS;
                     Kokkos::deep_copy(exec,
                                       g_gen_d_pub_m.d_range(o_off, o_off + (int)prop.opt_n_params),
@@ -2923,11 +2941,14 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
                                       g_gen_h_stage_opt_v.h_sub((int)prop.opt_n_params));
                     exec.fence();
                     st.pub_opt_valid = true;
+                    st.pub_adam_t    = prop.opt_adam_t;
                 } else {
                     st.pub_opt_valid = false;
+                    st.pub_adam_t    = 0u;
                 }
             }
             committed++;
+            g_stat_gen_published++;
         }
     }
 
@@ -2973,6 +2994,7 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     MlOperatorSpec op1{};
     snprintf(op1.name, sizeof(op1.name), "s05_sym_tens");
     op1.n_slots = 1;
+    op1.topology_invariant = 1;
     op1.arch.in_dim = 4; op1.arch.raw_out_dim = 6;
     op1.arch.val_target_dim = 6; op1.arch.grad_target_dim = 0;
     op1.arch.head_kind = ML_HEAD_SYMMETRIC_TENSOR;
@@ -3005,8 +3027,11 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     /* Unauthorized non-owner rank stages a competing proposal -> MUST be ignored; rank 0 (owner) wins! */
     int stage_ok = 1;
     if(my_rank == 0) {
-        stage_ok = ml_engine_stage_publish_candidate(id0, 0, 10ULL, 0ULL, 100ULL, mm, nullptr,
-                                                     p0.data(), m0.data(), v0.data(), sp0.arch.n_params) ? 1 : 0;
+        /* Staging optimizer moments with zero step count MUST be rejected! */
+        if(ml_engine_stage_publish_candidate(id0, 0, 10ULL, 0ULL, 100ULL, mm, nullptr,
+                                             p0.data(), m0.data(), v0.data(), sp0.arch.n_params, 0u)) {stage_ok = 0;}
+        stage_ok = (stage_ok && ml_engine_stage_publish_candidate(id0, 0, 10ULL, 0ULL, 100ULL, mm, nullptr,
+                                                                  p0.data(), m0.data(), v0.data(), sp0.arch.n_params, 10u)) ? 1 : 0;
         /* Late older request_token (5 < 10) MUST be rejected! */
         if(ml_engine_stage_publish_candidate(id0, 0, 5ULL, 0ULL, 100ULL, mm, nullptr,
                                              p0.data(), nullptr, nullptr, 0u)) {stage_ok = 0;}
@@ -3171,6 +3196,51 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     if(!ml_engine_release_lease_raw(lease_g3, &fg_exec)) {ok = 0;}
     if(!ml_engine_quiesce_slot_leases_raw(id0, 0, &fg_exec)) {ok = 0;}
 
+    /* 7. Dual topology-epoch contract:
+     *    - op0 (topology_invariant==0, default): MUST reject stale epoch across domain_Decomposition.
+     *    - op1 (topology_invariant==1, coordinate-frame): MUST commit across domain/rearrange bumps
+     *      and across divergent rank-local peer stamps, while rejecting owner-future decomp/rearrange. */
+    const uint64_t ep_1_0 = ml_engine_pack_topology_epoch(1, 0);
+    const uint64_t ep_2_0 = ml_engine_pack_topology_epoch(2, 0);
+    const uint64_t ep_2_1 = ml_engine_pack_topology_epoch(2, 1);
+    const uint64_t ep_3_0 = ml_engine_pack_topology_epoch(3, 0);
+    const uint64_t ep_2_2 = ml_engine_pack_topology_epoch(2, 2);
+    if(my_rank == 0) {
+        if(!ml_engine_stage_publish_candidate(id0, 0, 20ULL, 4ULL, ep_1_0, mm, nullptr,
+                                              p0.data(), nullptr, nullptr, 0u)) {ok = 0;}
+    }
+    if(ml_engine_collective_publish(comm, ep_2_0) != 0) {ok = 0;} /* topology-bound op0 MUST reject stale epoch */
+
+    MlOperatorSpec sp1{};
+    ml_engine_get_operator_spec(id1, sp1);
+    std::vector<double> p1(sp1.arch.n_params, 0.05);
+    MlModelMeta mm1{};
+    mm1.phi_scale = 1.0; mm1.ood_max_norm = 2.0; mm1.valid = 1;
+    for(int d = 0; d < 4; d++) {mm1.in_min[d] = -1.0; mm1.in_max[d] = 1.0;}
+    for(int d = 0; d < 3; d++) {mm1.A_coord[d][d] = 1.0;}
+    if(my_rank == 0) {
+        if(!ml_engine_stage_publish_candidate(id1, 0, 21ULL, 0ULL, ep_1_0, mm1, nullptr,
+                                              p1.data(), nullptr, nullptr, 0u)) {ok = 0;}
+    }
+    if(ml_engine_collective_publish(comm, ep_2_1) != 1) {ok = 0;} /* topology-invariant op1 commits across (1,0)->(2,1) */
+    /* Divergent rank-local stamp test: owner rank 0 at (2,1), peer ranks at (2,0) -> MUST commit! */
+    p1[0] = 0.08;
+    if(my_rank == 0) {
+        if(!ml_engine_stage_publish_candidate(id1, 0, 22ULL, 1ULL, ep_2_1, mm1, nullptr,
+                                              p1.data(), nullptr, nullptr, 0u)) {ok = 0;}
+    }
+    if(ml_engine_collective_publish(comm, (my_rank == 0) ? ep_2_1 : ep_2_0) != 1) {ok = 0;}
+    if(my_rank == 0) {
+        if(!ml_engine_stage_publish_candidate(id1, 0, 23ULL, 2ULL, ep_3_0, mm1, nullptr,
+                                              p1.data(), nullptr, nullptr, 0u)) {ok = 0;}
+    }
+    if(ml_engine_collective_publish(comm, ep_2_1) != 0) {ok = 0;} /* owner-future decomp MUST be rejected */
+    if(my_rank == 0) {
+        if(!ml_engine_stage_publish_candidate(id1, 0, 24ULL, 2ULL, ep_2_2, mm1, nullptr,
+                                              p1.data(), nullptr, nullptr, 0u)) {ok = 0;}
+    }
+    if(ml_engine_collective_publish(comm, ep_2_1) != 0) {ok = 0;} /* owner-future rearrange MUST be rejected */
+
     /* OOD envelope helper: valid in, out-of-bounds out, inverted bounds out */
     const double x_in[3]  = {0.2, -0.3, 0.4};
     const double x_out[3] = {1.5, 0.0, 0.0};
@@ -3211,6 +3281,7 @@ struct MlDagSlot
     MlDagRequest coalesced_req{};
     int          steps_done = 0;
     int          age_dispatches = 0;
+    uint64_t     base_published_gen = 0;
     MlDagNode    nodes[ML_DAG_N_STAGES];
 };
 
@@ -3233,9 +3304,10 @@ static void ml_dag_arm_chain(MlDagSlot &ds, int op_id, int slot_id, uint64_t tok
     ds.slot_id        = slot_id;
     ds.active_token   = tok;
     ds.active_req     = req;
-    ds.chain_running  = false;
-    ds.steps_done     = 0;
-    ds.age_dispatches = 0;
+    ds.chain_running      = false;
+    ds.steps_done         = 0;
+    ds.age_dispatches     = 0;
+    ds.base_published_gen = 0;
     for(int k = 0; k < ML_DAG_N_STAGES; k++) {
         ds.nodes[k].stage = k;
         ds.nodes[k].state = ML_TASK_QUEUED;
@@ -3503,6 +3575,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         const bool sync_now = true;
 #endif
         const bool do_init = (ds.steps_done == 0);
+        if(do_init) {ds.base_published_gen = g_gen_slots[best_gslot].published_gen;}
         const bool ok_train = ml_engine_train_generic_quantum_device(
             ds.op_id, ds.slot_id, q_steps, do_init, ds.active_req.warm_start != 0, aux_ptr, sync_now);
         if(!ok_train) {
@@ -3551,14 +3624,16 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         Kokkos::deep_copy(exec, g_gen_h_stage_opt_v.h_sub(n_p),
                           g_gen_d_work_v.d_range(p_off, p_off + n_p));
         exec.fence();
-        const uint64_t parent_gen = g_gen_slots[best_gslot].published_gen;
+        const uint64_t parent_gen = ds.base_published_gen;
+        const uint32_t work_adam_t = g_gen_slots[best_gslot].work_adam_t;
         const double *aux_ptr = (spec.arch.n_aux > 0 && ds.active_req.n_aux == spec.arch.n_aux)
                               ? ds.active_req.aux : nullptr;
         const bool staged = ml_engine_stage_publish_candidate(
             ds.op_id, ds.slot_id, ds.active_token, parent_gen,
             ds.active_req.topology_epoch, ds.active_req.meta,
             aux_ptr, g_gen_h_stage_params.h.data(),
-            g_gen_h_stage_opt_m.h.data(), g_gen_h_stage_opt_v.h.data(), spec.arch.n_params);
+            g_gen_h_stage_opt_m.h.data(), g_gen_h_stage_opt_v.h.data(),
+            spec.arch.n_params, work_adam_t);
         if(!staged) {
             ml_dag_fail_chain(ds, ML_DAG_PUBLISH);
             return true;
@@ -3884,6 +3959,8 @@ struct MlGml2StagedRecord
     MlGml2RecordHead    head{};
     MlArchSpec          arch{};
     MlModelMeta         meta{};
+    uint32_t            opt_adam_t = 0;
+    bool                has_adam_t = false;
     std::vector<double> aux;
     std::vector<double> params;
     std::vector<double> pub_m;
@@ -3957,15 +4034,18 @@ bool ml_engine_save_gml2(FILE *fd)
                 MlGml2StagedRecord rec{};
                 memset(rec.head.op_name, 0, sizeof(rec.head.op_name));
                 strncpy(rec.head.op_name, spec.name, sizeof(rec.head.op_name) - 1);
+                const bool save_opt = (st.pub_opt_valid && st.pub_adam_t > 0u);
                 rec.head.slot_id                      = sl;
                 rec.head.owner_rank                   = st.owner_rank;
-                rec.head.has_opt_state                = st.pub_opt_valid ? 1u : 0u;
-                rec.head.opt_n_params                 = st.pub_opt_valid ? spec.arch.n_params : 0u;
+                rec.head.has_opt_state                = save_opt ? 1u : 0u;
+                rec.head.opt_n_params                 = save_opt ? spec.arch.n_params : 0u;
                 rec.head.generation                   = buf.generation;
                 rec.head.last_committed_request_token = st.last_committed_request_token;
                 rec.head.content_hash                 = buf.content_hash;
                 rec.arch                              = spec.arch;
                 rec.meta                              = buf.meta;
+                rec.opt_adam_t                        = save_opt ? st.pub_adam_t : 0u;
+                rec.has_adam_t                        = true;
 
                 const int p_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_EXPORT_PARAMS;
                 const int a_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_AUX_PER_MODEL;
@@ -3999,13 +4079,14 @@ bool ml_engine_save_gml2(FILE *fd)
         }
     }
 
-    MlGml2Header hdr{{'G', 'M', 'L', '2'}, 1u, (uint32_t)recs.size(), 0u};
+    MlGml2Header hdr{{'G', 'M', 'L', '2'}, 2u, (uint32_t)recs.size(), 0u};
     uint64_t fhash = 14695981039346656037ULL;
     if(!ml_fwrite_hashed(&hdr, sizeof(hdr), fd, fhash)) {return false;}
     for(const auto &rec : recs) {
         if(!ml_fwrite_hashed(&rec.head, sizeof(rec.head), fd, fhash)) {return false;}
         if(!ml_fwrite_hashed(&rec.arch, sizeof(rec.arch), fd, fhash)) {return false;}
         if(!ml_fwrite_hashed(&rec.meta, sizeof(rec.meta), fd, fhash)) {return false;}
+        if(!ml_fwrite_hashed(&rec.opt_adam_t, sizeof(rec.opt_adam_t), fd, fhash)) {return false;}
         if(!rec.aux.empty() && !ml_fwrite_hashed(rec.aux.data(), rec.aux.size() * sizeof(double), fd, fhash)) {return false;}
         if(!rec.params.empty() && !ml_fwrite_hashed(rec.params.data(), rec.params.size() * sizeof(double), fd, fhash)) {return false;}
         if(rec.head.has_opt_state && !rec.pub_m.empty()) {
@@ -4030,7 +4111,7 @@ bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)
     uint64_t fhash = 14695981039346656037ULL;
     if(!ml_fread_hashed(&hdr, sizeof(hdr), fd, fhash)) {g_gml2_staged_mode = -1; return false;}
     if(hdr.magic[0] != 'G' || hdr.magic[1] != 'M' || hdr.magic[2] != 'L' || hdr.magic[3] != '2' ||
-       hdr.version != 1u || hdr.n_records > (uint32_t)ML_MAX_SLOTS_TOTAL) {
+       (hdr.version != 1u && hdr.version != 2u) || hdr.n_records > (uint32_t)ML_MAX_SLOTS_TOTAL) {
         g_gml2_staged_mode = -1;
         return false;
     }
@@ -4044,6 +4125,22 @@ bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof)
            !ml_fread_hashed(&rec.meta, sizeof(rec.meta), fd, fhash)) {
             g_gml2_staged_mode = -1;
             return false;
+        }
+        if(hdr.version >= 2u) {
+            if(!ml_fread_hashed(&rec.opt_adam_t, sizeof(rec.opt_adam_t), fd, fhash)) {
+                g_gml2_staged_mode = -1;
+                return false;
+            }
+            rec.has_adam_t = true;
+            if(rec.head.has_opt_state && rec.opt_adam_t == 0u) {
+                g_gml2_staged_mode = -1;
+                return false;
+            }
+        } else {
+            /* Legacy v1 record has no persisted Adam step count: preserve model weights bit-identically
+             * and re-initialize optimizer moments + step count together cleanly on restore. */
+            rec.opt_adam_t = 0u;
+            rec.has_adam_t = false;
         }
         if(rec.head.op_name[0] == '\0' || memchr(rec.head.op_name, '\0', sizeof(rec.head.op_name)) == nullptr) {
             g_gml2_staged_mode = -1; return false;
@@ -4211,7 +4308,10 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
                 Kokkos::deep_copy(exec, g_gen_d_pub_params.d_range(p_off, p_off + (int)rec.params.size()),
                                   g_gen_h_stage_params.h_sub((int)rec.params.size()));
             }
-            if(my_rank == rec.head.owner_rank && rec.head.has_opt_state && !rec.pub_m.empty()) {
+            const bool restore_opt = (my_rank == rec.head.owner_rank &&
+                                      rec.has_adam_t && rec.opt_adam_t > 0u &&
+                                      rec.head.has_opt_state != 0 && !rec.pub_m.empty());
+            if(restore_opt) {
                 const int o_off = gslot * ML_MAX_ONLINE_PARAMS;
                 for(size_t k = 0; k < rec.pub_m.size(); k++) {
                     g_gen_h_stage_opt_m.h((int)k) = rec.pub_m[k];
@@ -4245,7 +4345,11 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
             if(rec.head.last_committed_request_token > max_tok) {
                 max_tok = rec.head.last_committed_request_token;
             }
-            st.pub_opt_valid                = (my_rank == rec.head.owner_rank && rec.head.has_opt_state != 0);
+            const bool restore_opt = (my_rank == rec.head.owner_rank &&
+                                      rec.has_adam_t && rec.opt_adam_t > 0u &&
+                                      rec.head.has_opt_state != 0 && !rec.pub_m.empty());
+            st.pub_opt_valid                = restore_opt;
+            st.pub_adam_t                   = restore_opt ? rec.opt_adam_t : 0u;
             st.active_pub_buf               = 0;
             st.published_gen                = rec.head.generation;
             MlPublishedBufState &dst        = st.pub_bufs[0];
@@ -4326,7 +4430,7 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
     for(int d = 0; d < 3; d++) {mm.in_min[d] = -2.0; mm.in_max[d] = 2.0; mm.A_coord[d][d] = 1.0;}
     if(my_rank == 0) {
         if(!ml_engine_stage_publish_candidate(id, 0, 42ULL, 0ULL, 300ULL, mm, nullptr,
-                                              p0.data(), m0.data(), v0.data(), sp.arch.n_params)) {ok = 0;}
+                                              p0.data(), m0.data(), v0.data(), sp.arch.n_params, 137u)) {ok = 0;}
     }
     if(ml_engine_collective_publish(comm, 300ULL) != 1) {ok = 0;}
 
@@ -4349,6 +4453,8 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
     if(!ml_engine_acquire_lease(id, 0, 111ULL, lease, true)) {ok = 0;}
     else {
         if(lease.generation != 1ULL || lease.meta.phi_scale != 1.5) {ok = 0;}
+        if(my_rank == 0 && (!g_gen_slots[lease.global_slot].pub_opt_valid ||
+                            g_gen_slots[lease.global_slot].pub_adam_t != 137)) {ok = 0;}
         std::vector<double> h_rd(sp.arch.n_params, 0.0);
         const int p_off = (lease.global_slot * ML_SLOT_BUFFERS + lease.buf_idx) * ML_MAX_EXPORT_PARAMS;
         Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(h_rd.data(), sp.arch.n_params);
@@ -4415,7 +4521,7 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
  * ============================================================================ */
 
 namespace {
-static int g_gen_work_adam_t[ML_MAX_SLOTS_TOTAL] = {0};
+/* Working Adam step counter lives in MlGenericSlotState::work_adam_t (reset with pools). */
 } /* anonymous namespace */
 
 size_t ml_engine_smem_bytes_for_arch(const MlArchSpec &arch, bool training)
@@ -4468,11 +4574,11 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                                   g_gen_d_pub_m.d_range(p_off, p_off + n_p));
                 Kokkos::deep_copy(exec, g_gen_d_work_v.d_range(p_off, p_off + n_p),
                                   g_gen_d_pub_v.d_range(p_off, p_off + n_p));
-                g_gen_work_adam_t[gslot] = std::max(1, st.pub_adam_t);
+                st.work_adam_t = (st.pub_adam_t > 0u) ? st.pub_adam_t : 1u;
             } else {
                 Kokkos::deep_copy(exec, g_gen_d_work_m.d_range(p_off, p_off + n_p), 0.0);
                 Kokkos::deep_copy(exec, g_gen_d_work_v.d_range(p_off, p_off + n_p), 0.0);
-                g_gen_work_adam_t[gslot] = 0;
+                st.work_adam_t = 0u;
             }
         } else {
             if(g_gen_train_h2d_ev_recorded) {
@@ -4497,7 +4603,7 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                               g_gen_h_train_params.h_sub(n_p));
             Kokkos::deep_copy(exec, g_gen_d_work_m.d_range(p_off, p_off + n_p), 0.0);
             Kokkos::deep_copy(exec, g_gen_d_work_v.d_range(p_off, p_off + n_p), 0.0);
-            g_gen_work_adam_t[gslot] = 0;
+            st.work_adam_t = 0u;
             if(g_gen_train_h2d_ev_created && g_gen_train_h2d_ev.record(exec) == 0) {
                 g_gen_train_h2d_ev_recorded = true;
             } else {
@@ -4595,6 +4701,7 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
     const double hdelta = (loss.huber_delta > 0.0) ? loss.huber_delta : 1.0;
     const double rfloor = (loss.rel_floor > 0.0) ? loss.rel_floor : 0.1;
 
+    if(st.work_adam_t > UINT32_MAX - (uint32_t)n_steps) {return false;}
     for(int step = 0; step < n_steps; step++) {
         TeamPolicy tp(exec, n_teams, team_threads);
         tp.set_scratch_size(0, Kokkos::PerTeam(team_bytes));
@@ -4711,8 +4818,8 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
             }
         });
 
-        g_gen_work_adam_t[gslot]++;
-        const int t_step = g_gen_work_adam_t[gslot];
+        st.work_adam_t++;
+        const uint32_t t_step = st.work_adam_t;
         const double inv_n = 1.0 / (double)n_train;
         const double bc1 = 1.0 - pow(0.9, (double)t_step);
         const double bc2 = 1.0 - pow(0.999, (double)t_step);
@@ -4735,7 +4842,6 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
             d_wp(p_off + p) = w;
         });
     }
-    st.pub_adam_t = g_gen_work_adam_t[gslot];
     if(sync_after) {exec.fence();}
     return true;
 }
@@ -5120,10 +5226,12 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
         }
     }
 
-    /* Operator 0: Conservative Neural Potential (3 -> 16 -> 16 -> 1 tanh, 353 params, 16 slots) */
+    /* Operator 0: Conservative Neural Potential (3 -> 16 -> 16 -> 1 tanh, 353 params, 16 slots).
+     * Purely coordinate-frame in moving peak frame (zero P[] indices; frame/scale/OOD validated on lease). */
     MlOperatorSpec op0{};
     snprintf(op0.name, sizeof(op0.name), "neural_potential_conservative");
     op0.n_slots               = ML_MAX_SLOTS_PER_OP; /* 16 */
+    op0.topology_invariant    = 1;
     op0.arch.in_dim           = 3;
     op0.arch.raw_out_dim      = 1;
     op0.arch.val_target_dim   = 0;
@@ -5138,10 +5246,12 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
     op0.gate                  = {0.55, 1.05, 1.75, 2.0, 0.05};
     const int id0 = ml_engine_register_operator(op0, false);
 
-    /* Operator 1: dt-Conditioned Orbit Flow-Map Residual (7 -> 12 -> 12 -> 6 silu+tanh, 330 params, 16 slots) */
+    /* Operator 1: dt-Conditioned Orbit Flow-Map Residual (7 -> 12 -> 12 -> 6 silu+tanh, 330 params, 16 slots).
+     * Purely coordinate-frame in moving peak frame (zero P[] indices; frame/scale/dt/kd/soft validated on lease). */
     MlOperatorSpec op1{};
     snprintf(op1.name, sizeof(op1.name), "orbit_flow_residual");
     op1.n_slots               = ML_MAX_SLOTS_PER_OP; /* 16 */
+    op1.topology_invariant    = 1;
     op1.arch.in_dim           = 7; /* [u_open(3), v_norm_open(3), dt_drift_norm(1)] */
     op1.arch.raw_out_dim      = 6; /* [dx_res(3), dv_res(3)] */
     op1.arch.val_target_dim   = 6;

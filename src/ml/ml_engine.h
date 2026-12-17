@@ -465,7 +465,8 @@ struct MlOperatorSpec
     int        op_id;
     int        slot_base;
     int        n_slots;
-    int        sample_stride; /* in_dim + val_target_dim + grad_target_dim + 1 (weight) */
+    int        sample_stride;      /* in_dim + val_target_dim + grad_target_dim + 1 (weight) */
+    uint8_t    topology_invariant; /* 0 (default): strict epoch match; 1: coordinate-frame op (no P[] indices) */
     char       name[32];
     MlArchSpec arch;
     MlLossSpec loss;
@@ -1117,6 +1118,7 @@ struct MlPublishProposal
     uint32_t n_params;
     uint32_t n_aux;
     uint32_t opt_n_params;
+    uint32_t opt_adam_t;
     uint32_t payload_bytes;
 };
 
@@ -1196,7 +1198,8 @@ bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
                                        uint64_t topology_epoch, const MlModelMeta &meta,
                                        const double *aux, const double *params,
                                        const double *pub_m, const double *pub_v,
-                                       uint32_t opt_n_params);
+                                       uint32_t opt_n_params,
+                                       uint32_t opt_adam_t = 0u);
 int  ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch);
 
 /* Self-test exercising S0-05 data plane, disjoint split, leases, collective publish, & preflight */
@@ -1372,6 +1375,18 @@ bool ml_engine_copy_leased_params_host(const MlModelLease &lease, double *out_pa
 inline uint64_t ml_engine_pack_topology_epoch(long long decomps, long long rearranges)
 {
     return (((uint64_t)(decomps & 0xFFFFFFFFLL)) << 32) | ((uint64_t)(rearranges & 0xFFFFFFFFLL));
+}
+
+/* Component-wise monotonic check for coordinate-frame (topology_invariant) operators:
+ * allows async training to commit across domain_Decomposition / rearrange_particle_sequence
+ * while still rejecting any forged/future epoch. */
+inline bool ml_engine_topology_epoch_not_future(uint64_t prop_epoch, uint64_t current_epoch)
+{
+    const uint32_t prop_d = (uint32_t)(prop_epoch >> 32);
+    const uint32_t prop_r = (uint32_t)(prop_epoch & 0xFFFFFFFFULL);
+    const uint32_t cur_d  = (uint32_t)(current_epoch >> 32);
+    const uint32_t cur_r  = (uint32_t)(current_epoch & 0xFFFFFFFFULL);
+    return (prop_d <= cur_d) && (prop_r <= cur_r);
 }
 
 /* ============================================================================
