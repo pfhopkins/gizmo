@@ -152,7 +152,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
     OTH_SPLIT_REGION(OTH_CORRIDOR);
     if(!g_mg_needs_all_gas) {
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
-        if(allow_compact) {
+        if(allow_compact && !g_mg_step) {
             static const struct ghost_compact_record corridor_rec = {
                 corridor_import_record_bytes(),
                 corridor_import_pack,

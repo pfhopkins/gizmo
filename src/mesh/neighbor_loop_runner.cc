@@ -12949,14 +12949,17 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * Host-only Mode B never launches device markers so it skips the GPU fence. */
     NlrMotionTargetScope<Spec> motion_target_scope(path == DispatchPath::ModeB_HostWalker ? 0 : 1);
     /* Keep large Mode-D calls with device-direct iterative writeback on device through the sparse
-     * tail instead of switching mid-call to Mode B (which would force a full-N D2H slab drain +
-     * host copy + H2D finalize round-trip for millions of already-converged cells just to finish a
-     * tiny tail). Decision is strictly communicator-wide (agreed initial_max_act + all_ranks_dev_in_place). */
+     * tail on coherent-memory GPUs instead of switching mid-call to Mode B. On discrete HBM
+     * (e.g. Frontier MI250X), the resident_tail handoff drains only the unconverged tail while
+     * avoiding hundreds of extra full-communicator Mode-D GPU+MPI rounds below D_cont=8192.
+     * Decision is strictly communicator-wide (agreed initial_max_act + all_ranks_dev_in_place +
+     * communicator-agreed nlr_mode_d_discrete_hbm()). */
     const bool keep_mode_d_to_end =
         nlr_mode_d_iterates_on_device_v<Spec>
         && nlr_spec_has_device_iterative_writeback_v<Spec>
         && (path == DispatchPath::ModeD_DeviceFused)
         && (NTask > 1)
+        && !nlr_mode_d_discrete_hbm()
         && all_ranks_dev_in_place
         && (agreed_d_rank_bound > 0)
         && (initial_max_act >= 4 * agreed_d_rank_bound);
