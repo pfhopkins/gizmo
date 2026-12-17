@@ -3513,21 +3513,29 @@ struct NlrModeATeamPairKernel {
             return;
         }
 
-        AccumData row_accum;
-        Kokkos::parallel_reduce(
-            Kokkos::TeamThreadRange(team, row_len),
-            [&](int nn, AccumData& lane_accum) {
-                ScatterData     s{};
-                IdentitySidecar id{};
-                if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, neighbors[start + nn]);}
-                NeighborData    nb = Spec::load_neighbor(ctx, neighbors[start + nn], id, a);
-                Spec::pair_kernel(a, nb, lane_accum, s, cs);
-            },
-            NlrAccumReducer<Spec>(row_accum));
+#if defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (std::is_same_v<Spec, GradientsSpec>) {
+            Spec::template reduce_row<false>(a, ctx, neighbors + start, row_len,
+                                              d_accums[out_idx], team.team_rank(), team.team_size());
+        } else
+#endif
+        {
+            AccumData row_accum;
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange(team, row_len),
+                [&](int nn, AccumData& lane_accum) {
+                    ScatterData     s{};
+                    IdentitySidecar id{};
+                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, neighbors[start + nn]);}
+                    NeighborData    nb = Spec::load_neighbor(ctx, neighbors[start + nn], id, a);
+                    Spec::pair_kernel(a, nb, lane_accum, s, cs);
+                },
+                NlrAccumReducer<Spec>(row_accum));
 
-        /* Every lane leaves the reduction holding the combined value; one
-         * publishes it. */
-        Kokkos::single(Kokkos::PerTeam(team), [&]() { d_accums[out_idx] = row_accum; });
+            /* Every lane leaves the reduction holding the combined value; one
+             * publishes it. */
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { d_accums[out_idx] = row_accum; });
+        }
     }
 };
 
@@ -3615,18 +3623,26 @@ struct NlrModeAPackedTeamPairKernel {
                 Kokkos::single(Kokkos::PerThread(team), [&]() { Spec::zero_accum(d_accums[out_idx]); });
                 return;
             }
-            AccumData row_accum;
-            Kokkos::parallel_reduce(
-                Kokkos::ThreadVectorRange(team, row_len),
-                [&](int nn, AccumData& lane_accum) {
-                    ScatterData     s{};
-                    IdentitySidecar id{};
-                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, neighbors[start + nn]);}
-                    NeighborData    nb = Spec::load_neighbor(ctx, neighbors[start + nn], id, a);
-                    Spec::pair_kernel(a, nb, lane_accum, s, cs);
-                },
-                NlrAccumReducer<Spec>(row_accum));
-            Kokkos::single(Kokkos::PerThread(team), [&]() { d_accums[out_idx] = row_accum; });
+#if defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (std::is_same_v<Spec, GradientsSpec>) {
+                Spec::template reduce_row<true>(a, ctx, neighbors + start, row_len,
+                                                  d_accums[out_idx], threadIdx.x, blockDim.x);
+            } else
+#endif
+            {
+                AccumData row_accum;
+                Kokkos::parallel_reduce(
+                    Kokkos::ThreadVectorRange(team, row_len),
+                    [&](int nn, AccumData& lane_accum) {
+                        ScatterData     s{};
+                        IdentitySidecar id{};
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, neighbors[start + nn]);}
+                        NeighborData    nb = Spec::load_neighbor(ctx, neighbors[start + nn], id, a);
+                        Spec::pair_kernel(a, nb, lane_accum, s, cs);
+                    },
+                    NlrAccumReducer<Spec>(row_accum));
+                Kokkos::single(Kokkos::PerThread(team), [&]() { d_accums[out_idx] = row_accum; });
+            }
         });
     }
 };
@@ -3910,6 +3926,11 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
             (void)num_active; (void)total_pairs;
 #endif
         }
+#if defined(KOKKOS_ENABLE_HIP)
+        if constexpr (std::is_same_v<Spec, GradientsSpec>) {
+            target = std::min(target, Kokkos::HIP::hip_device_prop().warpSize);
+        }
+#endif
         if(hw_max < target) { target = hw_max; }
         int w = 1;
         while((w << 1) <= target) { w <<= 1; }

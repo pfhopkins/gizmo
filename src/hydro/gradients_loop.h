@@ -448,25 +448,21 @@ struct GradientsSpec
      * on &active.local because gradient_accumulate_neighbor takes
      * GasGraddata_in_* non-const (legacy signature) but only reads. */
     KOKKOS_INLINE_FUNCTION
-    static void pair_kernel(const ActiveData& active,
-                             const NeighborData& neighbor,
-                             AccumData& accum,
-                             NoScatter& /*scatter*/,
-                            const CallScalars& /*cs*/)
+    static bool pair_enabled(const ActiveData& active, const NeighborData& neighbor)
     {
-        if(!active.enabled) return;   /* dead row (Mass<=0 mid-corridor): zero contribution */
 #if defined(HYDRO_MULTIFLUID)
-        if (!same_lagrangian_fluid_id(active.FluidType, neighbor.P[neighbor.j].FluidType)) return;
+        return active.enabled && same_lagrangian_fluid_id(active.FluidType, neighbor.P[neighbor.j].FluidType);
+#else
+        (void)neighbor;
+        return active.enabled;
 #endif
-        struct kernel_GasGrad kernel;
-        kernel.h_i = active.local.KernelRadius;
-        gradient_accumulate_neighbor(
-            const_cast<struct GasGraddata_in_*>(&active.local),
-            &accum, &kernel, neighbor.j,
-            active.sph_gradients_flag_i, active.V_i,
-            active.hinv, active.hinv3, active.hinv4, active.kernel_mode_i,
-            neighbor.P, neighbor.CellP);
+    }
+
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    KOKKOS_INLINE_FUNCTION
+    static void accumulate_cbe(const ActiveData& active, const NeighborData& neighbor,
+                               const kernel_GasGrad& kernel, AccumData& accum)
+    {
         const int j = neighbor.j;
         if(kernel.r > 0 && kernel.r < kernel.h_i && kernel.wk_i != 0
            && neighbor.P[j].Mass > 0 && neighbor.CellP[j].Density > 0) {
@@ -522,6 +518,23 @@ struct GradientsSpec
             }
 #endif
         }
+    }
+#endif
+
+    KOKKOS_INLINE_FUNCTION
+    static void pair_kernel(const ActiveData& active, const NeighborData& neighbor,
+                            AccumData& accum, NoScatter&, const CallScalars&)
+    {
+        if(!pair_enabled(active, neighbor)) return;
+        kernel_GasGrad kernel;
+        kernel.h_i = active.local.KernelRadius;
+        if(!gradient_accumulate_neighbor(const_cast<GasGraddata_in_*>(&active.local),
+                                         &accum, &kernel, neighbor.j,
+                                         active.sph_gradients_flag_i, active.V_i,
+                                         active.hinv, active.hinv3, active.hinv4, active.kernel_mode_i,
+                                         neighbor.P, neighbor.CellP)) return;
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+        accumulate_cbe(active, neighbor, kernel, accum);
 #endif
     }
 
@@ -551,177 +564,358 @@ struct GradientsSpec
      * MaxDistance, additive for all CRK/face/SPH/AGS accumulators. Must match
      * the merge semantics that the pair body implicitly performs across passes.
      * ========================================================================== */
+    enum class GradientJoin { ADD, MIN, MAX };
+
+    template <GradientGroup group, typename Dst, typename Src, typename Visit>
     KOKKOS_INLINE_FUNCTION
-    static void merge_accum(AccumData& dst, const AccumData& src)
+    static void visit_accum(Dst& dst, Src& src, int bin, const Visit& visit)
     {
-#define MERGE_ADD(field)  do { dst.field += src.field; } while(0)
-#define MERGE_MAX(field)  do { if(src.field > dst.field) dst.field = src.field; } while(0)
-#define MERGE_MIN(field)  do { if(src.field < dst.field) dst.field = src.field; } while(0)
+        constexpr bool all = group == GradientGroup::All;
+        (void)bin;
+#define GRAD_FIELD(g, op, field) GRAD_FIELD_BIN(g, op, field, field)
+#define GRAD_FIELD_BIN(g, op, from, to) \
+    if constexpr (all || group == GradientGroup::g) { visit(dst.to, src.from, std::integral_constant<GradientJoin, GradientJoin::op>{}); }
 
 #ifdef SOLID_OWN_VELOCITY_GRADIENT
-        for(int k = 0; k < 3; k++) { for(int k2 = 0; k2 < 3; k2++) { MERGE_ADD(SolidVelocityDifferences[k][k2]); MERGE_ADD(SolidSeparationMoments[k][k2]); } }
-        MERGE_ADD(GasNeighbours);
+        for(int k = 0; k < 3; k++) { for(int k2 = 0; k2 < 3; k2++) { GRAD_FIELD(Solid, ADD, SolidVelocityDifferences[k][k2]); GRAD_FIELD(Solid, ADD, SolidSeparationMoments[k][k2]); } }
+        GRAD_FIELD(Solid, ADD, GasNeighbours);
 #endif
         /* Gradients[k].* — additive for every quantity in Quantities_for_Gradients. */
         for(int k = 0; k < 3; k++) {
-            MERGE_ADD(Gradients[k].Density);
-            MERGE_ADD(Gradients[k].Pressure);
-            for(int j = 0; j < 3; j++) { MERGE_ADD(Gradients[k].Velocity[j]); }
+            GRAD_FIELD(Core, ADD, Gradients[k].Density);
+            GRAD_FIELD(Core, ADD, Gradients[k].Pressure);
+            for(int j = 0; j < 3; j++) { GRAD_FIELD(Velocity, ADD, Gradients[k].Velocity[j]); }
 #ifdef GENERAL_RELATIVITY
-            MERGE_ADD(Gradients[k].RestMassDensity);
+            GRAD_FIELD(Thermal, ADD, Gradients[k].RestMassDensity);
 #endif
 #ifdef MAGNETIC
-            for(int j = 0; j < 3; j++) { MERGE_ADD(Gradients[k].B[j]); }
+            for(int j = 0; j < 3; j++) { GRAD_FIELD(Magnetic, ADD, Gradients[k].B[j]); }
 #ifdef DIVBCLEANING_DEDNER
-            MERGE_ADD(Gradients[k].Phi);
+            GRAD_FIELD(Phi, ADD, Gradients[k].Phi);
 #endif
 #endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
-            for(int j = 0; j < NUM_METAL_SPECIES; j++) { MERGE_ADD(Gradients[k].Metallicity[j]); }
+            if constexpr (all || group == GradientGroup::Metals) {
+                gradient_visit_bins<all, NUM_METAL_SPECIES, gradient_bin_tile>(bin, [&](int j, int dst_bin) {
+                    GRAD_FIELD_BIN(Metals, ADD, Gradients[k].Metallicity[j], Gradients[k].Metallicity[dst_bin]);
+                });
+            }
 #endif
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
-            for(int j = 0; j < N_RT_FREQ_BINS; j++) {
-                MERGE_ADD(Gradients[k].Rad_E_gamma[j]);
+            if constexpr (all || group == GradientGroup::Radiation) {
+                gradient_visit_bins<all, N_RT_FREQ_BINS, 1>(bin, [&](int j, int dst_bin) {
+                    GRAD_FIELD_BIN(Radiation, ADD, Gradients[k].Rad_E_gamma[j], Gradients[k].Rad_E_gamma[dst_bin]);
 #ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-                /* SymmetricTensor2 stores 6 unique elements behind [i][j]==[j][i]
-                 * aliasing — iterate raw storage to avoid double-adding the
-                 * off-diagonals (xy/yz/xz appear via both index orderings). */
-                for(int kd = 0; kd < 6; kd++) { MERGE_ADD(Gradients[k].Rad_E_gamma_ET[j].data[kd]); }
+                    /* SymmetricTensor2 stores 6 unique elements behind [i][j]==[j][i]
+                     * aliasing — iterate raw storage to avoid double-adding the
+                     * off-diagonals (xy/yz/xz appear via both index orderings). */
+                    for(int kd = 0; kd < 6; kd++) { GRAD_FIELD_BIN(Radiation, ADD, Gradients[k].Rad_E_gamma_ET[j].data[kd], Gradients[k].Rad_E_gamma_ET[dst_bin].data[kd]); }
 #endif
 #if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-                for(int kd = 0; kd < 3; kd++) { MERGE_ADD(Gradients[k].Rad_Flux[j][kd]); }
+                    for(int kd = 0; kd < 3; kd++) { GRAD_FIELD_BIN(Radiation, ADD, Gradients[k].Rad_Flux[j][kd], Gradients[k].Rad_Flux[dst_bin][kd]); }
 #endif
+                });
             }
 #endif
 #ifdef DOGRAD_INTERNAL_ENERGY
-            MERGE_ADD(Gradients[k].InternalEnergy);
+            GRAD_FIELD(Core, ADD, Gradients[k].InternalEnergy);
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
-            MERGE_ADD(Gradients[k].ElectronNumberDensity);
-            MERGE_ADD(Gradients[k].ElectronTemperature);
+            GRAD_FIELD(Thermal, ADD, Gradients[k].ElectronNumberDensity);
+            GRAD_FIELD(Thermal, ADD, Gradients[k].ElectronTemperature);
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
-            for(int j = 0; j < 3; j++) { MERGE_ADD(Gradients[k].E_battery_T2[j]); }
+            for(int j = 0; j < 3; j++) { GRAD_FIELD(Battery, ADD, Gradients[k].E_battery_T2[j]); }
 #endif
 #ifdef COSMIC_RAY_FLUID
-            for(int j = 0; j < N_CR_PARTICLE_BINS; j++) { MERGE_ADD(Gradients[k].CosmicRayPressure[j]); }
+            if constexpr (all || group == GradientGroup::CosmicRays) {
+                gradient_visit_bins<all, N_CR_PARTICLE_BINS, gradient_bin_tile>(bin, [&](int j, int dst_bin) {
+                    GRAD_FIELD_BIN(CosmicRays, ADD, Gradients[k].CosmicRayPressure[j], Gradients[k].CosmicRayPressure[dst_bin]);
+                });
+            }
 #endif
 #ifdef DOGRAD_SOUNDSPEED
-            MERGE_ADD(Gradients[k].SoundSpeed);
+            GRAD_FIELD(Thermal, ADD, Gradients[k].SoundSpeed);
 #endif
 #ifdef TURB_DIFF_DYNAMIC
-            for(int j = 0; j < 3; j++) { MERGE_ADD(Gradients[k].Velocity_bar[j]); }
+            for(int j = 0; j < 3; j++) { GRAD_FIELD(Turbulence, ADD, Gradients[k].Velocity_bar[j]); }
 #endif
         }
 
         /* Maxima/Minima — element-wise MAX/MIN. */
-        MERGE_MAX(Maxima.Density);  MERGE_MIN(Minima.Density);
-        MERGE_MAX(Maxima.Pressure); MERGE_MIN(Minima.Pressure);
-        for(int j = 0; j < 3; j++) { MERGE_MAX(Maxima.Velocity[j]); MERGE_MIN(Minima.Velocity[j]); }
+        GRAD_FIELD(Core, MAX, Maxima.Density);  GRAD_FIELD(Core, MIN, Minima.Density);
+        GRAD_FIELD(Core, MAX, Maxima.Pressure); GRAD_FIELD(Core, MIN, Minima.Pressure);
+        for(int j = 0; j < 3; j++) { GRAD_FIELD(Velocity, MAX, Maxima.Velocity[j]); GRAD_FIELD(Velocity, MIN, Minima.Velocity[j]); }
 #ifdef GENERAL_RELATIVITY
-        MERGE_MAX(Maxima.RestMassDensity); MERGE_MIN(Minima.RestMassDensity);
+        GRAD_FIELD(Thermal, MAX, Maxima.RestMassDensity); GRAD_FIELD(Thermal, MIN, Minima.RestMassDensity);
 #endif
 #ifdef MAGNETIC
-        for(int j = 0; j < 3; j++) { MERGE_MAX(Maxima.B[j]); MERGE_MIN(Minima.B[j]); }
+        for(int j = 0; j < 3; j++) { GRAD_FIELD(Magnetic, MAX, Maxima.B[j]); GRAD_FIELD(Magnetic, MIN, Minima.B[j]); }
 #ifdef DIVBCLEANING_DEDNER
-        MERGE_MAX(Maxima.Phi); MERGE_MIN(Minima.Phi);
+        GRAD_FIELD(Phi, MAX, Maxima.Phi); GRAD_FIELD(Phi, MIN, Minima.Phi);
 #endif
 #endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
-        for(int j = 0; j < NUM_METAL_SPECIES; j++) { MERGE_MAX(Maxima.Metallicity[j]); MERGE_MIN(Minima.Metallicity[j]); }
+        if constexpr (all || group == GradientGroup::Metals) {
+            gradient_visit_bins<all, NUM_METAL_SPECIES, gradient_bin_tile>(bin, [&](int j, int dst_bin) {
+                GRAD_FIELD_BIN(Metals, MAX, Maxima.Metallicity[j], Maxima.Metallicity[dst_bin]);
+                GRAD_FIELD_BIN(Metals, MIN, Minima.Metallicity[j], Minima.Metallicity[dst_bin]);
+            });
+        }
 #endif
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
-        for(int j = 0; j < N_RT_FREQ_BINS; j++) {
-            MERGE_MAX(Maxima.Rad_E_gamma[j]); MERGE_MIN(Minima.Rad_E_gamma[j]);
+        if constexpr (all || group == GradientGroup::Radiation) {
+            gradient_visit_bins<all, N_RT_FREQ_BINS, 1>(bin, [&](int j, int dst_bin) {
+                GRAD_FIELD_BIN(Radiation, MAX, Maxima.Rad_E_gamma[j], Maxima.Rad_E_gamma[dst_bin]); GRAD_FIELD_BIN(Radiation, MIN, Minima.Rad_E_gamma[j], Minima.Rad_E_gamma[dst_bin]);
 #if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-            for(int kd = 0; kd < 3; kd++) { MERGE_MAX(Maxima.Rad_Flux[j][kd]); MERGE_MIN(Minima.Rad_Flux[j][kd]); }
+                for(int kd = 0; kd < 3; kd++) { GRAD_FIELD_BIN(Radiation, MAX, Maxima.Rad_Flux[j][kd], Maxima.Rad_Flux[dst_bin][kd]); GRAD_FIELD_BIN(Radiation, MIN, Minima.Rad_Flux[j][kd], Minima.Rad_Flux[dst_bin][kd]); }
 #endif
+            });
         }
 #endif
 #ifdef DOGRAD_INTERNAL_ENERGY
-        MERGE_MAX(Maxima.InternalEnergy); MERGE_MIN(Minima.InternalEnergy);
+        GRAD_FIELD(Core, MAX, Maxima.InternalEnergy); GRAD_FIELD(Core, MIN, Minima.InternalEnergy);
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
-        MERGE_MAX(Maxima.ElectronNumberDensity); MERGE_MIN(Minima.ElectronNumberDensity);
-        MERGE_MAX(Maxima.ElectronTemperature);   MERGE_MIN(Minima.ElectronTemperature);
+        GRAD_FIELD(Thermal, MAX, Maxima.ElectronNumberDensity); GRAD_FIELD(Thermal, MIN, Minima.ElectronNumberDensity);
+        GRAD_FIELD(Thermal, MAX, Maxima.ElectronTemperature);   GRAD_FIELD(Thermal, MIN, Minima.ElectronTemperature);
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
-        for(int j = 0; j < 3; j++) { MERGE_MAX(Maxima.E_battery_T2[j]); MERGE_MIN(Minima.E_battery_T2[j]); }
+        for(int j = 0; j < 3; j++) { GRAD_FIELD(Battery, MAX, Maxima.E_battery_T2[j]); GRAD_FIELD(Battery, MIN, Minima.E_battery_T2[j]); }
 #endif
 #ifdef COSMIC_RAY_FLUID
-        for(int j = 0; j < N_CR_PARTICLE_BINS; j++) { MERGE_MAX(Maxima.CosmicRayPressure[j]); MERGE_MIN(Minima.CosmicRayPressure[j]); }
+        if constexpr (all || group == GradientGroup::CosmicRays) {
+            gradient_visit_bins<all, N_CR_PARTICLE_BINS, gradient_bin_tile>(bin, [&](int j, int dst_bin) {
+                GRAD_FIELD_BIN(CosmicRays, MAX, Maxima.CosmicRayPressure[j], Maxima.CosmicRayPressure[dst_bin]);
+                GRAD_FIELD_BIN(CosmicRays, MIN, Minima.CosmicRayPressure[j], Minima.CosmicRayPressure[dst_bin]);
+            });
+        }
 #endif
 #ifdef DOGRAD_SOUNDSPEED
-        MERGE_MAX(Maxima.SoundSpeed); MERGE_MIN(Minima.SoundSpeed);
+        GRAD_FIELD(Thermal, MAX, Maxima.SoundSpeed); GRAD_FIELD(Thermal, MIN, Minima.SoundSpeed);
 #endif
 #ifdef TURB_DIFF_DYNAMIC
-        for(int j = 0; j < 3; j++) { MERGE_MAX(Maxima.Velocity_bar[j]); MERGE_MIN(Minima.Velocity_bar[j]); }
+        for(int j = 0; j < 3; j++) { GRAD_FIELD(Turbulence, MAX, Maxima.Velocity_bar[j]); GRAD_FIELD(Turbulence, MIN, Minima.Velocity_bar[j]); }
 #endif
 
-        MERGE_MAX(MaxDistance);
+        GRAD_FIELD(Core, MAX, MaxDistance);
 
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         for(int ka = 0; ka < 3; ka++)
             for(int kb = 0; kb < 3; kb++)
-                dst.CBE_M[ka][kb] += src.CBE_M[ka][kb];
+                GRAD_FIELD(Cbe, ADD, CBE_M[ka][kb]);
         for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
             for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
                 for(int kd = 0; kd < 3; kd++)
-                    dst.CBE_B[kb][km][kd] += src.CBE_B[kb][km][kd];
+                    GRAD_FIELD(Cbe, ADD, CBE_B[kb][km][kd]);
 #ifdef CBE_INTEGRATOR_RADIATION
         for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
             for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
                 for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++)
-                    dst.CBE_Rad_B[kf][kb][km][kd]+=src.CBE_Rad_B[kf][kb][km][kd];
+                    GRAD_FIELD(Cbe, ADD, CBE_Rad_B[kf][kb][km][kd]);
 #ifdef RT_INFRARED
         for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int kd=0;kd<3;kd++)
-            dst.CBE_Rad_IR_S_B[kb][kd]+=src.CBE_Rad_IR_S_B[kb][kd];
+            GRAD_FIELD(Cbe, ADD, CBE_Rad_IR_S_B[kb][kd]);
 #endif
 #endif
 #endif
 
 #if defined(KERNEL_CRK_FACES)
-        MERGE_ADD(m0);
+        GRAD_FIELD(Crk, ADD, m0);
         for(int k = 0; k < 3; k++) {
-            MERGE_ADD(m1[k]); MERGE_ADD(dm0[k]);
-            for(int kx = 0; kx < 3; kx++) { MERGE_ADD(dm1[k][kx]); }
+            GRAD_FIELD(Crk, ADD, m1[k]); GRAD_FIELD(Crk, ADD, dm0[k]);
+            for(int kx = 0; kx < 3; kx++) { GRAD_FIELD(Crk, ADD, dm1[k][kx]); }
         }
         for(int k = 0; k < 6; k++) {
-            MERGE_ADD(m2[k]);
-            for(int kx = 0; kx < 3; kx++) { MERGE_ADD(dm2[k][kx]); }
+            GRAD_FIELD(Crk, ADD, m2[k]);
+            for(int kx = 0; kx < 3; kx++) { GRAD_FIELD(Crk, ADD, dm2[k][kx]); }
         }
 #endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
-        for(int j = 0; j < 3; j++) { MERGE_ADD(GlassAcc[j]); }
+        for(int j = 0; j < 3; j++) { GRAD_FIELD(Auxiliary, ADD, GlassAcc[j]); }
 #endif
 #ifdef HYDRO_SPH
 #ifdef MAGNETIC
-        for(int j = 0; j < 3; j++) { MERGE_ADD(DtB[j]); }
+        for(int j = 0; j < 3; j++) { GRAD_FIELD(Sph, ADD, DtB[j]); }
 #ifdef DIVBCLEANING_DEDNER
-        MERGE_ADD(divB);
+        GRAD_FIELD(Sph, ADD, divB);
 #endif
 #endif
-        MERGE_ADD(alpha_limiter);
+        GRAD_FIELD(Auxiliary, ADD, alpha_limiter);
 #endif
 #ifdef MHD_CONSTRAINED_GRADIENT
         for(int j = 0; j < 3; j++) {
-            MERGE_ADD(Face_Area[j]);
-            for(int k = 0; k < 3; k++) { MERGE_ADD(FaceCrossX[j][k]); }
+            GRAD_FIELD(Faces, ADD, Face_Area[j]);
+            for(int k = 0; k < 3; k++) { GRAD_FIELD(Faces, ADD, FaceCrossX[j][k]); }
         }
-        MERGE_ADD(FaceDotB);
+        GRAD_FIELD(Faces, ADD, FaceDotB);
 #endif
 #ifdef TURB_DIFF_DYNAMIC
-        for(int j = 0; j < 3; j++) { MERGE_ADD(Velocity_hat[j]); }
+        for(int j = 0; j < 3; j++) { GRAD_FIELD(Filter, ADD, Velocity_hat[j]); }
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
-        MERGE_ADD(AGS_zeta);
+        GRAD_FIELD(Auxiliary, ADD, AGS_zeta);
 #endif
 
-#undef MERGE_ADD
-#undef MERGE_MAX
-#undef MERGE_MIN
+#undef GRAD_FIELD
+#undef GRAD_FIELD_BIN
     }
 
+    template <GradientJoin op, typename T>
+    KOKKOS_INLINE_FUNCTION
+    static void join_field(T& dst, T src)
+    {
+        if constexpr (op == GradientJoin::ADD) dst += src;
+        else if constexpr (op == GradientJoin::MAX) { if(src > dst) dst = src; }
+        else { if(src < dst) dst = src; }
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& dst, const AccumData& src)
+    {
+        visit_accum<GradientGroup::All>(dst, src, 0, [](auto& d, const auto& s, auto op) {
+            join_field<decltype(op)::value>(d, s);
+        });
+    }
+
+#if defined(KOKKOS_ENABLE_HIP)
+    template <bool packed, GradientGroup group>
+    KOKKOS_INLINE_FUNCTION
+    static void reduce_chunk_group(const ActiveData& active, const NeighborData& neighbor,
+                                   kernel_GasGrad& kernel, double r2, double h_j,
+                                   double wk_for_grad, const Vec3<double>& wk_xyz, bool valid,
+                                   AccumData& row, int lane, int width, int bin = 0)
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        AccumData value;
+        /* Only the selected fields are initialized and read. Their fixed
+         * indices let the compiler scalarize the lane state. */
+        visit_accum<group>(row, value, bin, [](auto&, auto& v, auto) { v = 0; });
+        if(valid) {
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+            if constexpr (group == GradientGroup::Cbe) {
+                accumulate_cbe(active, neighbor, kernel, value);
+            } else
+#endif
+            {
+                gradient_accumulate_pair<group>(const_cast<GasGraddata_in_*>(&active.local),
+                                                &value, &kernel, neighbor.j, r2, h_j,
+                                                active.V_i, active.hinv, wk_for_grad, wk_xyz,
+                                                neighbor.P, neighbor.CellP, bin);
+            }
+        }
+        reduce_chunk_fields<packed, group>(row, value, lane, width, bin);
+#endif
+    }
+
+    template <bool packed, GradientGroup group>
+    KOKKOS_INLINE_FUNCTION
+    static void reduce_chunk_fields(AccumData& row, AccumData& value, int lane, int width, int bin)
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        visit_accum<group>(row, value, bin, [&](auto& dst, auto v, auto op) {
+            /* Match the two HIP Kokkos trees, including their opposite
+             * shuffle orders. The root is the only consumer. */
+            if constexpr (packed) {
+                for(int shift = width / 2; shift > 0; shift /= 2) {
+                    const auto other = __shfl_down(v, shift, width);
+                    if(lane < shift) join_field<decltype(op)::value>(v, other);
+                }
+            } else {
+                for(int shift = 1; shift < width; shift *= 2) {
+                    const auto other = __shfl_down(v, shift, width);
+                    if(lane + shift < width) join_field<decltype(op)::value>(v, other);
+                }
+            }
+            if(lane == 0) join_field<decltype(op)::value>(dst, v);
+        });
+#endif
+    }
+
+    template <bool packed>
+    KOKKOS_INLINE_FUNCTION
+    static void reduce_row(const ActiveData& active, const DeviceContext& ctx,
+                           const int* neighbors, int len, AccumData& row, int lane, int width)
+    {
+#if defined(__HIP_DEVICE_COMPILE__)
+        if(lane == 0) zero_accum(row);
+        if(!active.enabled) return;
+        for(int base = 0; base < len; base += width) {
+            const bool in_row = lane < len - base;
+            const NeighborData neighbor{in_row ? neighbors[base + lane] : 0, ctx.P, ctx.CellP};
+            kernel_GasGrad kernel{};
+            kernel.h_i = active.local.KernelRadius;
+            double r2 = 0, h_j = 0;
+            const bool separated = in_row && pair_enabled(active, neighbor) &&
+                gradient_pair_separation(active.local.Pos, &kernel, neighbor.j, ctx.P, ctx.CellP, &r2, &h_j);
+            const bool valid = separated &&
+                gradient_pair_kernels<true>(&kernel, r2, h_j, active.hinv, active.hinv3, active.hinv4, active.kernel_mode_i);
+
+#define GRAD_REDUCE_PAIR(g, weight, xyz, bin) \
+    reduce_chunk_group<packed, GradientGroup::g>(active, neighbor, kernel, r2, h_j, weight, xyz, valid, row, lane, width, bin)
+#ifdef MHD_CONSTRAINED_GRADIENT
+            GRAD_REDUCE_PAIR(Faces, 0., Vec3<double>{}, 0);
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+            AccumData filter;
+            filter.Velocity_hat = {};
+            if(separated) {
+                gradient_accumulate_filter(&active.local, &filter, kernel.h_i, h_j, r2, neighbor.j, ctx.P, ctx.CellP);
+            }
+            reduce_chunk_fields<packed, GradientGroup::Filter>(row, filter, lane, width, 0);
+#endif
+            const double wk_for_grad = valid ? gradient_pair_weight(&kernel, active.sph_gradients_flag_i, ctx.P[neighbor.j].Mass) : 0.;
+            const Vec3<double> wk_xyz = kernel.dp * (-wk_for_grad);
+#define GRAD_REDUCE(g) GRAD_REDUCE_PAIR(g, wk_for_grad, wk_xyz, 0)
+#define GRAD_REDUCE_BIN(g) GRAD_REDUCE_PAIR(g, wk_for_grad, wk_xyz, bin)
+            GRAD_REDUCE(Core);
+            GRAD_REDUCE(Velocity);
+#ifdef MAGNETIC
+            GRAD_REDUCE(Magnetic);
+#ifdef DIVBCLEANING_DEDNER
+            GRAD_REDUCE(Phi);
+#endif
+#endif
+#if defined(GENERAL_RELATIVITY) || defined(DOGRAD_SOUNDSPEED) || (defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1))
+            GRAD_REDUCE(Thermal);
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
+            GRAD_REDUCE(Battery);
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+            GRAD_REDUCE(Turbulence);
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
+            for(int bin = 0; bin < NUM_METAL_SPECIES; bin += gradient_bin_tile) { GRAD_REDUCE_BIN(Metals); }
+#endif
+#ifdef COSMIC_RAY_FLUID
+            for(int bin = 0; bin < N_CR_PARTICLE_BINS; bin += gradient_bin_tile) { GRAD_REDUCE_BIN(CosmicRays); }
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+            for(int bin = 0; bin < N_RT_FREQ_BINS; bin++) { GRAD_REDUCE_BIN(Radiation); }
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1) || defined(HYDRO_SPH) || (defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6))
+            GRAD_REDUCE(Auxiliary);
+#endif
+#if defined(HYDRO_SPH) && defined(MAGNETIC)
+            GRAD_REDUCE(Sph);
+#endif
+#ifdef SOLID_OWN_VELOCITY_GRADIENT
+            GRAD_REDUCE(Solid);
+#endif
+#ifdef KERNEL_CRK_FACES
+            GRAD_REDUCE(Crk);
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+            GRAD_REDUCE(Cbe);
+#endif
+#undef GRAD_REDUCE_BIN
+#undef GRAD_REDUCE
+#undef GRAD_REDUCE_PAIR
+        }
+#endif
+    }
+#endif
 };
 
 
