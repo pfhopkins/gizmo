@@ -297,6 +297,13 @@ static void single_star_events_flush(void)
    and no event (to keep such a star alive instead: no row, no state). Snapshots and restart files hold the mark */
 void single_star_feedback_start(void)
 {
+    for(int i = 0; RestartFlag != 1 && i < NumPart; i++) { /* a white dwarf read with a pending Type Ia */
+        if(P[i].Type != 4 || P[i].StarIdx <= 0 || SingleStars.event_bits[single_star_slot(P[i].StarIdx)] != SINGLE_STAR_EVENT_IA_PENDING_IN_FILE) {continue;}
+        const int s = single_star_slot(P[i].StarIdx); SingleStars.event_bits[s] = SINGLE_STAR_EVENT_AGB_DONE;
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+        SingleStars.M_at_SN_trigger[s] = P[i].Mass; /* explodes at its first step that finds gas */
+#endif
+    }
     for(int i = 0; RestartFlag == 0 && i < NumPart; i++) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
         const int s = single_star_slot(P[i].StarIdx); double t_pms, t_life;

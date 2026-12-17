@@ -8,11 +8,13 @@ gas gains the dwarfs' mass, the metals of the table's ejecta (the dwarf, plus ga
 Then the first dwarf that exploded is run alone, in cells of 1 Msun and in cells so light that some turn into ejecta as a whole: it must
 explode again at the same time, and every cell must hold the metals of its share. Last, a longer run of four steps with dwarfs and stars of
 7 Msun that die as AGB stars during it: no star explodes twice, stars that became dwarfs in the run explode too, and the dwarfs of the
-initial conditions explode at the rate of each step. The tables are installed with
+initial conditions explode at the rate of each step. Finally dwarfs more than 2 kpc (the largest kernel of a star) from any gas: their
+events find none and stay pending. The final snapshot marks exactly these dwarfs, and a new run that starts from it, with the dwarfs placed
+inside the gas, has their explosions in its first step. The tables are installed with
 scripts/get_stella_tables.sh; set STELLA_TABLES_PREFIX if they are not in its default place."""
 from os import chdir, environ, getcwd
 from pathlib import Path
-from shutil import rmtree
+from shutil import copyfile, rmtree
 import re
 import sys
 
@@ -33,6 +35,7 @@ AGE_END, YOUNGER = 55.0e6, 18.0e6                        # yr
 N_DWARFS, M_DWARF, ID0 = 96000, 0.6, 1001
 N_LONG_DWARFS, N_LONG_STARS, ID_LONG_DWARFS, ID_LONG_STARS = 4000, 2000, 500001, 600001   # the long run
 IMF_MIN, IMF_MAX = 0.08, 350.0
+N_FAR, FAR_SHIFT = 20000, 6.0                            # dwarfs far from gas; kpc along x: at least 3 kpc from the gas
 
 
 def tables_file():
@@ -181,3 +184,24 @@ def test_single_star_type_ia():
     print(f"run long: dwarfs of the ICs, steps 2 to 4: {got} events, expected {want:.1f} +- {np.sqrt(var):.1f}")
     assert len(t_ic) == got, f"{len(t_ic) - got} Type Ia of dwarfs of the ICs at times other than the step ends"
     assert abs(got - want) <= 4 * np.sqrt(var), f"long run: {got} events of the dwarfs of the ICs, expected {want:.1f} +- {np.sqrt(var):.1f}"
+
+    # dwarfs far from gas, then the final snapshot of that run as initial conditions with the dwarfs inside the gas
+    far = dwarf_positions(N_FAR) + np.array([FAR_SHIFT, 0.0, 0.0])
+    make_single_star_type_ia_ics(str(TEST_DIR / f"{TEST_NAME}_far_ics.hdf5"), 100.0, ids[:N_FAR], far, M_DWARF, drawn[:N_FAR], z, t_form)
+    run("_far")
+    far_rows = event_rows(TEST_DIR / "output_far")
+    pending = sorted(int(r[1]) for r in far_rows)
+    assert len(pending) >= 20 and all(int(r[4]) == 4 for r in far_rows), f"set-up: {len(pending)} events, kinds {set(int(r[4]) for r in far_rows)}: all of them should have found no gas"
+    snap, back = sorted((TEST_DIR / "output_far").glob("snapshot_*.hdf5"))[-1], TEST_DIR / f"{TEST_NAME}_back_ics.hdf5"
+    copyfile(snap, back)
+    with h5py.File(back, "r+") as f:
+        s = f["PartType4"]
+        marked = np.sort(s["ParticleIDs"][:][s["SingleStarEventBits"][:] == 4])
+        s["Coordinates"][...] = s["Coordinates"][:] - np.array([FAR_SHIFT, 0.0, 0.0])
+    print(f"run far: {len(pending)} events without gas, {len(marked)} dwarfs marked in the snapshot")
+    assert np.array_equal(marked, pending), f"the snapshot marks {len(marked)} dwarfs with a pending Type Ia, the run had {len(pending)}"
+    run("_back", {"TimeBegin": T_END, "TimeMax": 2 * T_END, "TimeBetStatistics": T_END})
+    ia = {int(r[1]): float(r[0]) for r in event_rows(TEST_DIR / "output_back") if int(r[4]) == 5}
+    late = [i for i in pending if not ia.get(i, np.inf) <= T_END + STEP * (1 + 1e-9)]
+    print(f"run back: {len(ia)} Type Ia, {len(pending) - len(late)} of the {len(pending)} pending ones in the first step")
+    assert not late, f"{len(late)} of {len(pending)} pending Type Ia did not explode in the first step after the start from the snapshot"
