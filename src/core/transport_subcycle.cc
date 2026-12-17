@@ -794,7 +794,7 @@ extern "C" int transport_substep_geom_pool_trim_if_idle(void)
 void transport_substep_geom_pool_release_all(void)
 {
     if(g_substep_geom_dev_pool) {
-        gizmo_gpu_fence_device();
+        gizmo_gpu_fence_foreground();
         gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
         g_substep_geom_dev_pool = NULL;
         g_substep_geom_dev_cap = 0;
@@ -819,7 +819,7 @@ static void transport_substep_cache_release(void)
         if(g_substep_vsig) {free(g_substep_vsig); g_substep_vsig = NULL;}
     } else {
         if(g_substep_grad_weights || (g_substep_geom_active && g_substep_geom) || g_substep_vsig) {
-            gizmo_gpu_fence_device();
+            gizmo_gpu_fence_foreground();
         }
         if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
         g_substep_geom = NULL;

@@ -549,8 +549,8 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
              * a grow-only SharedSpace copy of v.list (readable by host dilation setup too). */
             if((size_t) n > dirty_list_shared_cap_ || !dirty_list_shared_) {
                 if(dirty_list_shared_) {
-                    Kokkos::fence();
-                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dirty_list_shared_);
+                    Kokkos::DefaultExecutionSpace().fence("dirty_list_shared_grow");
+                    gizmo_gpu_free_shared(dirty_list_shared_);
                     dirty_list_shared_ = NULL;
                     dirty_list_shared_cap_ = 0;
                 }
@@ -606,12 +606,12 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
 extern "C" void gpu_force_drift_release(void)
 {
     if(drift_kick_table_dev_) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drift_kick_table_dev_);
+        gizmo_gpu_free_shared(drift_kick_table_dev_);
         drift_kick_table_dev_ = NULL;
     }
-    if(dirty_list_shared_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dirty_list_shared_); dirty_list_shared_ = NULL; dirty_list_shared_cap_ = 0;}
-    if(list_index_outside_mirror_dev_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(list_index_outside_mirror_dev_); list_index_outside_mirror_dev_ = NULL;}
-    if(node_bound_invalid_dev_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(node_bound_invalid_dev_); node_bound_invalid_dev_ = NULL;}
+    if(dirty_list_shared_) {gizmo_gpu_free_shared(dirty_list_shared_); dirty_list_shared_ = NULL; dirty_list_shared_cap_ = 0;}
+    if(list_index_outside_mirror_dev_) {gizmo_gpu_free_shared(list_index_outside_mirror_dev_); list_index_outside_mirror_dev_ = NULL;}
+    if(node_bound_invalid_dev_) {gizmo_gpu_free_shared(node_bound_invalid_dev_); node_bound_invalid_dev_ = NULL;}
 }
 
 /* The ordinary sweep: advance whatever is behind, leave the rest alone. */

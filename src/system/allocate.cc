@@ -382,12 +382,13 @@ int resize_particle_storage(int new_maxpart)
   WakeupDirtyValid = 0;
 
   /* Advertise the smaller of the two for the duration of the migration, so the capacity the rest
-   * of the code reads is backed by every array at every instant. Drain all in-flight device
-   * kernels unconditionally before releasing or migrating old buffers (growing is legal with a
-   * tree standing and ghosts imported, and All may be unchanged before growth), then refresh
-   * device All mirrors. */
+   * of the code reads is backed by every array at every instant. Drain all in-flight foreground
+   * device kernels before releasing or migrating old storage (growing is legal with a tree
+   * standing and ghosts imported, and All may be unchanged before growth), then refresh device
+   * All mirrors. Secondary ML training streams hold only frozen coordinate-frame copies and
+   * never alias P/CellP/tree storage, so they do not need to be fenced here. */
   if(!growing) {All.MaxPart = new_maxpart; All.MaxPartGas = new_maxpartgas;}
-  gizmo_gpu_fence_device();
+  gizmo_gpu_fence_foreground();
   gizmo_gpu_sync_all();
 
   const size_t copy_particles = (size_t) NumPart;

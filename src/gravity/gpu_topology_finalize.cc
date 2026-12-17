@@ -371,7 +371,7 @@ extern "C" void gpu_father_free(int *p)
 {
     if(p) {
         if(p == g_gpu_father_live_ptr) {g_gpu_father_live_ptr = NULL;}
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);
+        gizmo_gpu_free_shared(p);
     }
 }
 
@@ -587,7 +587,7 @@ extern "C" void *gpu_tree_alloc_host_built_bytes(size_t bytes, const char *label
 
 extern "C" void gpu_tree_free_bytes(void *p)
 {
-    if(p) {gizmo_gpu_prepare_shared_for_free(p); Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
+    if(p) {gizmo_gpu_prepare_shared_for_free(p); gizmo_gpu_free_shared(p);}
 }
 
 extern "C" void gpu_tree_free_bytes_batch(void *const *ptrs, int count)
@@ -599,7 +599,7 @@ extern "C" void gpu_tree_free_bytes_batch(void *const *ptrs, int count)
     }
     if(any_prefetched) {gizmo_gpu_prepare_shared_for_free_sync();}
     for(int k = 0; k < count; k++) {
-        if(ptrs[k]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptrs[k]);}
+        if(ptrs[k]) {gizmo_gpu_free_shared(ptrs[k]);}
     }
 }
 
@@ -758,21 +758,21 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
     const size_t need_fath  = (size_t) tree_slots;
 
     if(need_nodes > s_mbht_nodes_cap || !s_mbht_nodes) {
-        if(s_mbht_nodes) {Kokkos::fence(); mbht_free_pinned(s_mbht_nodes); s_mbht_nodes = NULL; s_mbht_nodes_cap = 0;}
+        if(s_mbht_nodes) {Kokkos::DefaultExecutionSpace().fence("mbht_nodes_grow"); mbht_free_pinned(s_mbht_nodes); s_mbht_nodes = NULL; s_mbht_nodes_cap = 0;}
         const size_t nb = need_nodes * sizeof(ModeBHostNode);
         s_mbht_nodes = (ModeBHostNode *) mbht_alloc_pinned(nb, "mode_b_host_nodes");
         if(!s_mbht_nodes) {gpu_mode_b_host_tree_free(); return -1;}
         s_mbht_nodes_cap = need_nodes;
     }
     if(need_next > s_mbht_next_cap || !s_mbht_nextnode) {
-        if(s_mbht_nextnode) {Kokkos::fence(); mbht_free_pinned(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap = 0;}
+        if(s_mbht_nextnode) {Kokkos::DefaultExecutionSpace().fence("mbht_next_grow"); mbht_free_pinned(s_mbht_nextnode); s_mbht_nextnode = NULL; s_mbht_next_cap = 0;}
         const size_t nb = need_next * sizeof(int);
         s_mbht_nextnode = (int *) mbht_alloc_pinned(nb, "mode_b_host_nextnode");
         if(!s_mbht_nextnode) {gpu_mode_b_host_tree_free(); return -1;}
         s_mbht_next_cap = need_next;
     }
     if(need_fath > s_mbht_fath_cap || !s_mbht_father) {
-        if(s_mbht_father) {Kokkos::fence(); mbht_free_pinned(s_mbht_father); s_mbht_father = NULL; s_mbht_fath_cap = 0;}
+        if(s_mbht_father) {Kokkos::DefaultExecutionSpace().fence("mbht_fath_grow"); mbht_free_pinned(s_mbht_father); s_mbht_father = NULL; s_mbht_fath_cap = 0;}
         const size_t nb = need_fath * sizeof(int);
         s_mbht_father = (int *) mbht_alloc_pinned(nb, "mode_b_host_father");
         if(!s_mbht_father) {gpu_mode_b_host_tree_free(); return -1;}

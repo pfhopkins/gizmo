@@ -2810,7 +2810,7 @@ static int gx_stride_fence_device_safe(int &fenced)
 {
     if(fenced) {return 1;}
     try {
-        gizmo_gpu_fence_device();
+        gizmo_gpu_fence_foreground();
         fenced = 1;
         return 1;
     } catch(...) {

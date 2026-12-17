@@ -72,7 +72,7 @@ static void peano_free_buf(void *ptr, int is_hbm)
 {
     if(!ptr) {return;}
     if(is_hbm) {gizmo_gpu_free_device_unfenced(ptr);}
-    else       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}
+    else       {gizmo_gpu_free_shared(ptr);}
 }
 
 static void *peano_alloc_buf(size_t bytes, const char *label, int want_hbm, int *is_hbm_out)
@@ -133,7 +133,7 @@ extern "C" int gpu_peano_walk_acquire(void)
     if((grow_tn && g_topnodes_dev && g_topnodes_hbm)
        || (grow_di && g_domain_idx_dev && g_domain_idx_hbm)
        || (grow_dt && g_domain_task_dev && g_domain_task_hbm)) {
-        try { Kokkos::fence("gpu_peano_walk_grow"); }
+        try { Kokkos::DefaultExecutionSpace().fence("gpu_peano_walk_grow"); }
         catch(const std::exception &) {
             try { Kokkos::fence("gpu_peano_walk_grow_rec"); }
             catch(const std::exception &e) {
@@ -276,7 +276,7 @@ extern "C" void gpu_peano_walk_release(void)
     if((g_topnodes_dev && g_topnodes_hbm)
        || (g_domain_idx_dev && g_domain_idx_hbm)
        || (g_domain_task_dev && g_domain_task_hbm)) {
-        Kokkos::fence("gpu_peano_walk_release");
+        Kokkos::DefaultExecutionSpace().fence("gpu_peano_walk_release");
     }
     if(g_topnodes_dev) {
         peano_free_buf(g_topnodes_dev, g_topnodes_hbm);

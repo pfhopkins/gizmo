@@ -4173,6 +4173,10 @@ void gx_fence_ngl_streams(const char *label)
     if(gx_mode_d_eval_instance) {gx_mode_d_eval_instance->fence(label);}
     if(gx_mode_d_copy_instance) {gx_mode_d_copy_instance->fence(label);}
 }
+extern "C" void gizmo_gpu_fence_foreground(void)
+{
+    gx_fence_ngl_streams("gizmo_gpu_fence_foreground");
+}
 static GizmoGpuEvent gx_mode_d_eval_events[MODE_D_EVAL_EVENTS];
 static GizmoGpuEvent gx_mode_d_copy_events[MODE_D_COPY_EVENTS];
 static constexpr size_t GX_MODE_D_STAGING_ALLOC_BYTES = GX_MODE_D_STAGING_BYTES + 64;

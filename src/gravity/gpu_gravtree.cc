@@ -719,7 +719,7 @@ static char *gpu_grav_walk_scratch_acquire(size_t bytes)
     }
     char *old_buf = tu_grav_walk_scratch_buf;
     if(old_buf) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(old_buf);
+        gizmo_gpu_free_shared(old_buf);
         tu_grav_walk_scratch_buf = NULL;
         tu_grav_walk_scratch_cap = 0;
     }
@@ -757,12 +757,12 @@ extern "C" void gpu_gravtree_tables_release(void)
     }
 #endif
     if(tu_grav_walk_scratch_buf) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_walk_scratch_buf);
+        gizmo_gpu_free_shared(tu_grav_walk_scratch_buf);
         tu_grav_walk_scratch_buf = NULL;
         tu_grav_walk_scratch_cap = 0;
     }
     if(tu_drift_kick_table_dev) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_drift_kick_table_dev);
+        gizmo_gpu_free_shared(tu_drift_kick_table_dev);
         tu_drift_kick_table_dev = NULL;
     }
 }

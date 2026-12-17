@@ -115,14 +115,14 @@ extern "C" int gpu_force_update_backend_is_device(void)
 void gpu_force_update_release(void)
 {
     if(g_force_update_scratch) {
-        Kokkos::fence();
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_force_update_scratch);
+        Kokkos::DefaultExecutionSpace().fence("gpu_force_update_release");
+        gizmo_gpu_free_shared(g_force_update_scratch);
         g_force_update_scratch = NULL;
         g_force_update_scratch_cap = 0;
     }
     if(g_finish_kick_dev_buf) {
-        Kokkos::fence();
-        gizmo_gpu_free_device(g_finish_kick_dev_buf);
+        Kokkos::DefaultExecutionSpace().fence("gpu_force_finish_kick_release");
+        gizmo_gpu_free_device_unfenced(g_finish_kick_dev_buf);
         g_finish_kick_dev_buf = NULL;
         g_finish_kick_dev_cap = 0;
     }
@@ -717,8 +717,8 @@ extern "C" int gpu_force_update_hmax_available(void)
 extern "C" void gpu_force_update_hmax_scratch_release(void)
 {
     if(g_hmax_update_scratch) {
-        Kokkos::fence();
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch);
+        Kokkos::DefaultExecutionSpace().fence("gpu_force_update_hmax_release");
+        gizmo_gpu_free_shared(g_hmax_update_scratch);
         g_hmax_update_scratch = NULL;
     }
     g_hmax_update_scratch_cap = 0;

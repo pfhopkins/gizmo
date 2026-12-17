@@ -74,7 +74,7 @@ extern "C" void gpu_gravity_tree_invalidate_currency(void)
 static inline void gizmo_gpu_tree_soa_release(void *ptr)
 {
     gizmo_gpu_prepare_shared_for_free(ptr);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
+    gizmo_gpu_free_shared(ptr);
 }
 
 static void free_arrays_(bool invalidate_stamps = true)
@@ -105,7 +105,7 @@ static void free_arrays_(bool invalidate_stamps = true)
     queue_slab(soa_build_slab_);
     queue_slab(soa_foreign_slab_);
     if(any_prefetched) {gizmo_gpu_prepare_shared_for_free_sync();}
-    for(int k = 0; k < n_free; k++) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(to_free[k]);}
+    for(int k = 0; k < n_free; k++) {gizmo_gpu_free_shared(to_free[k]);}
     /* Clear all field pointers while preserving nextnode_aux / nextnode_aux_size (alias
      * owned by force_treeallocate that outlives SoA realloc cycles). */
     int *saved_nextnode_aux = soa_.nextnode_aux;

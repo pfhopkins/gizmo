@@ -155,6 +155,19 @@ static void *mr_alloc(const char *label, size_t bytes)
     }
 }
 
+template <class Space>
+static void mr_free(void *p)
+{
+    if(!p) {return;}
+    if constexpr (std::is_same<Space, GIZMO_KOKKOS_SHARED_SPACE>::value) {
+        gizmo_gpu_free_shared(p);
+    } else if constexpr (std::is_same<Space, Kokkos::HostSpace>::value) {
+        Kokkos::kokkos_free<Kokkos::HostSpace>(p);
+    } else {
+        gizmo_gpu_free_device_unfenced(p);
+    }
+}
+
 namespace {
 struct precomputed_t {
 #ifdef RT_USE_GRAVTREE
@@ -269,18 +282,18 @@ static void precompute_fill_(int N)
 static void precompute_free_(precomputed_t& pre)
 {
 #ifdef RT_USE_GRAVTREE
-    if(pre.src_lum) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.src_lum); pre.src_lum = NULL;}
+    if(pre.src_lum) {gizmo_gpu_free_shared(pre.src_lum); pre.src_lum = NULL;}
 #ifdef CHIMES_STELLAR_FLUXES
-    if(pre.src_lum_G0)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.src_lum_G0);  pre.src_lum_G0  = NULL;}
-    if(pre.src_lum_ion) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.src_lum_ion); pre.src_lum_ion = NULL;}
+    if(pre.src_lum_G0)  {gizmo_gpu_free_shared(pre.src_lum_G0);  pre.src_lum_G0  = NULL;}
+    if(pre.src_lum_ion) {gizmo_gpu_free_shared(pre.src_lum_ion); pre.src_lum_ion = NULL;}
 #endif
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    if(pre.bh_lum)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.bh_lum);   pre.bh_lum   = NULL;}
-    if(pre.bh_angle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.bh_angle); pre.bh_angle = NULL;}
+    if(pre.bh_lum)   {gizmo_gpu_free_shared(pre.bh_lum);   pre.bh_lum   = NULL;}
+    if(pre.bh_angle) {gizmo_gpu_free_shared(pre.bh_angle); pre.bh_angle = NULL;}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    if(pre.cr_inject) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.cr_inject); pre.cr_inject = NULL;}
+    if(pre.cr_inject) {gizmo_gpu_free_shared(pre.cr_inject); pre.cr_inject = NULL;}
 #endif
 }
 } /* anonymous namespace */
@@ -474,7 +487,7 @@ static int          raw_cap_ = 0;   /* capacity in nodes */
  * struct; idempotent (NULL-checked), used both on grow and at teardown. */
 static void mr_rawpool_free_(void)
 {
-#define MRFREE(p) do { if(raw_.p) { Kokkos::kokkos_free<MrMemSpace>(raw_.p); raw_.p = NULL; } } while(0)
+#define MRFREE(p) do { if(raw_.p) { mr_free<MrMemSpace>(raw_.p); raw_.p = NULL; } } while(0)
     MRFREE(pending); MRFREE(mass);    MRFREE(s);       MRFREE(vs);     MRFREE(Npart);
     MRFREE(hmax);    MRFREE(vmax);    MRFREE(divVmax); MRFREE(maxsoft); MRFREE(bitflags);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
@@ -1122,7 +1135,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
                 using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
                 Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(wdst, warmup_elems),
                                   Kokkos::View<const int*, MrMemSpace, UV_unmanaged>(wsrc, warmup_elems));
-                Kokkos::fence(g_lbl_mr_fence);
+                Kokkos::DefaultExecutionSpace().fence(g_lbl_mr_fence);
             } catch(const std::exception &e) {
                 (void) mr_handle_exception("mr_queue_warmup", e.what());
                 warmup_ok = 0;
@@ -1130,8 +1143,8 @@ extern "C" int gpu_moment_refresh(int active_root_node)
                 (void) mr_handle_exception("mr_queue_warmup", "unknown");
                 warmup_ok = 0;
             }
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(wdst);
-            Kokkos::kokkos_free<MrMemSpace>(wsrc);
+            gizmo_gpu_free_shared(wdst);
+            mr_free<MrMemSpace>(wsrc);
             if(!warmup_ok) {return 1;}
             queue_warmed = true;
         }
@@ -1160,7 +1173,7 @@ extern "C" void gpu_moment_refresh_release(void)
 {
     precompute_free_(pre_persist_);
     pre_cap_ = 0;
-    if(fmirror_persist_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(fmirror_persist_); fmirror_persist_ = NULL;}
+    if(fmirror_persist_) {gizmo_gpu_free_shared(fmirror_persist_); fmirror_persist_ = NULL;}
     fmirror_cap_ = 0;
     mr_rawpool_free_();
     raw_cap_ = 0;

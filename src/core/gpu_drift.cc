@@ -67,8 +67,8 @@ static const size_t DRIFT_INPLACE_IDX_RETAIN_CAP = 1024ULL * 1024ULL; /* 4 MiB r
 void gpu_drift_workspace_release(void)
 {
     if(g_drift_inplace_idx) {
-        Kokkos::fence();
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_drift_inplace_idx);
+        Kokkos::DefaultExecutionSpace().fence("gpu_drift_workspace_release");
+        gizmo_gpu_free_shared(g_drift_inplace_idx);
         g_drift_inplace_idx = NULL;
         g_drift_inplace_cap = 0;
     }
