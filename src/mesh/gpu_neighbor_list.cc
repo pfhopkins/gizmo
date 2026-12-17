@@ -206,7 +206,7 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
             Kokkos::parallel_for("leaf_mirror_refresh", n_marked, KOKKOS_LAMBDA(int k) {
                 const int j = idx[k]; lp[j] = Pd[j].Pos; lt[j] = (unsigned char)Pd[j].Type;});
             gx_fence_ngl_streams("leaf_mirror_refresh");
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx);
+            gizmo_gpu_free_shared(idx);
         }
     }
     GxLeafMirrorView view;
@@ -362,7 +362,7 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
     if(seg->d_level_nodes) {gizmo_gpu_free_device_unfenced(seg->d_level_nodes);}
     if(seg->d_shear_folds) {gizmo_gpu_free_device_unfenced(seg->d_shear_folds);}
     if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
-    if(seg->looseness) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seg->looseness);}
+    if(seg->looseness) {gizmo_gpu_free_shared(seg->looseness);}
     if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion();}
     if(seg->dirty_handle >= 0) {gpu_dirty_tracker_unregister(seg->dirty_handle);}
     *seg = gpu_index_segment_t{};
@@ -2367,8 +2367,8 @@ static void ngl_build_leave_empty(gpu_neighbor_list_t *gnl, int num_active,
 {
     if(d_counts)     {gizmo_gpu_free_device(d_counts);}
     if(d_scratch)    {gizmo_gpu_free_device(d_scratch);}
-    if(d_source_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);}
-    if(d_radii)      {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);}
+    if(d_source_pos) {gizmo_gpu_free_shared(d_source_pos);}
+    if(d_radii)      {gizmo_gpu_free_shared(d_radii);}
     ngl_leave_csr_empty(gnl, num_active);
     char msg[256];
     snprintf(msg, sizeof(msg),
@@ -2913,8 +2913,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         }
     }
     if(queries_not_current > 0) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        gizmo_gpu_free_shared(d_source_pos);
+        gizmo_gpu_free_shared(d_radii);
         ngl_stop_empty(gnl, num_active, 7743, __LINE__, "gpu_ngb_list_build (caller '%s'): %ld of %d queries named by "
                        "particle index are not at the time of the search, so they have no position the rest of the step "
                        "agrees on; neighbour list left empty", caller_label ? caller_label : "?", queries_not_current, num_active);
@@ -3019,8 +3019,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             for(auto &b : tls_ngb) {
                 if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
             }
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+            gizmo_gpu_free_shared(d_source_pos);
+            gizmo_gpu_free_shared(d_radii);
             ngl_leave_csr_empty(gnl, num_active);
             cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
             return;
@@ -3158,8 +3158,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         *fit_sources = k;
         gizmo_gpu_free_device(d_counts);
         gizmo_gpu_free_device(d_scratch);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        gizmo_gpu_free_shared(d_source_pos);
+        gizmo_gpu_free_shared(d_radii);
         ngl_leave_csr_empty(gnl, num_active);
         cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
         return;
@@ -3222,8 +3222,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         double *radii;
         double *src_pos;
         void release() {
-            if(src_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(src_pos); src_pos = NULL;}
-            if(radii)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii);   radii   = NULL;}
+            if(src_pos) {gizmo_gpu_free_shared(src_pos); src_pos = NULL;}
+            if(radii)   {gizmo_gpu_free_shared(radii);   radii   = NULL;}
         }
         ~NglQueryStagingGuard() {release();}
     } query_staging_guard{d_radii, d_source_pos};
@@ -3311,8 +3311,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl)
 {
     if(gnl->neighbors) gizmo_gpu_free_device(gnl->neighbors);
-    if(gnl->offsets)   Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->offsets);
-    if(gnl->d_active)  Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->d_active);
+    if(gnl->offsets)   gizmo_gpu_free_shared(gnl->offsets);
+    if(gnl->d_active)  gizmo_gpu_free_shared(gnl->d_active);
     gnl->neighbors = NULL;
     gnl->offsets = NULL;
     gnl->d_active = NULL;
@@ -3999,9 +3999,9 @@ int gx_touched_set_ensure(int local_particle_slots)
        release so no future caller has to know that. Skipped when there is
        nothing to release. */
     if(g_touched_set.seen || g_touched_set.list || g_touched_set.counter || g_touched_set.mass_verdict) {gx_fence_ngl_streams("gx_touched_set_ensure");}
-    if(g_touched_set.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.seen);}
-    if(g_touched_set.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.list);}
-    if(g_touched_set.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.counter);}
+    if(g_touched_set.seen)    {gizmo_gpu_free_shared(g_touched_set.seen);}
+    if(g_touched_set.list)    {gizmo_gpu_free_shared(g_touched_set.list);}
+    if(g_touched_set.counter) {gizmo_gpu_free_shared(g_touched_set.counter);}
     touched_mass_verdict_free();
     g_touched_set = GxTouchedSet{};
 
@@ -4009,9 +4009,9 @@ int gx_touched_set_ensure(int local_particle_slots)
     int          *list    = (int *)          ngl_alloc_shared((size_t)local_particle_slots * sizeof(int),          "touched_set_list");
     int          *counter = (int *)          ngl_alloc_shared(sizeof(int),                                         "touched_set_counter");
     if(!seen || !list || !counter) {
-        if(seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seen);}
-        if(list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(list);}
-        if(counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(counter);}
+        if(seen)    {gizmo_gpu_free_shared(seen);}
+        if(list)    {gizmo_gpu_free_shared(list);}
+        if(counter) {gizmo_gpu_free_shared(counter);}
         return 1;
     }
     for(int k = 0; k < local_particle_slots; k++) {seen[k] = 0u;}
@@ -4336,9 +4336,9 @@ void gx_touched_set_release(void)
        normal one, where a kernel may well still be in flight, so incidental
        completion is not an ownership contract. Fence once if anything is held. */
     if(g_touched_set.seen || g_touched_set.list || g_touched_set.counter || g_touched_set.mass_verdict) {gx_fence_ngl_streams("gx_touched_set_release");}
-    if(g_touched_set.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.seen);}
-    if(g_touched_set.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.list);}
-    if(g_touched_set.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.counter);}
+    if(g_touched_set.seen)    {gizmo_gpu_free_shared(g_touched_set.seen);}
+    if(g_touched_set.list)    {gizmo_gpu_free_shared(g_touched_set.list);}
+    if(g_touched_set.counter) {gizmo_gpu_free_shared(g_touched_set.counter);}
     touched_mass_verdict_free();
     g_touched_set = GxTouchedSet{};
 }
@@ -4358,9 +4358,9 @@ int gx_motion_target_ensure(int local_particle_slots)
     int          *list    = (int *)          ngl_alloc_shared((size_t)local_particle_slots * sizeof(int),          "motion_target_list");
     int          *counter = (int *)          ngl_alloc_shared(sizeof(int),                                         "motion_target_counter");
     if(!seen || !list || !counter) {
-        if(seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seen);}
-        if(list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(list);}
-        if(counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(counter);}
+        if(seen)    {gizmo_gpu_free_shared(seen);}
+        if(list)    {gizmo_gpu_free_shared(list);}
+        if(counter) {gizmo_gpu_free_shared(counter);}
         return 1;
     }
     for(int k = 0; k < local_particle_slots; k++) {seen[k] = 0u;}
@@ -4411,9 +4411,9 @@ void gx_motion_target_consume(int need_device_fence)
 void gx_motion_target_release(void)
 {
     if(g_motion_targets.seen || g_motion_targets.list || g_motion_targets.counter) {gx_fence_ngl_streams("gx_motion_target_release");}
-    if(g_motion_targets.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.seen);}
-    if(g_motion_targets.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.list);}
-    if(g_motion_targets.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.counter);}
+    if(g_motion_targets.seen)    {gizmo_gpu_free_shared(g_motion_targets.seen);}
+    if(g_motion_targets.list)    {gizmo_gpu_free_shared(g_motion_targets.list);}
+    if(g_motion_targets.counter) {gizmo_gpu_free_shared(g_motion_targets.counter);}
     g_motion_targets = GxMotionTargetSet{};
 }
 

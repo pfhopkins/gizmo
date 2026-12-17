@@ -45,9 +45,9 @@ static unsigned int s_rt_epoch=0;
 
 void rt_source_injection_release_touched_tracker(void)
 {
-    if(s_rt_touched_local_gas) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_rt_touched_local_gas);
-    if(s_rt_n_touched_local_gas) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_rt_n_touched_local_gas);
-    if(s_rt_touched_epoch) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_rt_touched_epoch);
+    if(s_rt_touched_local_gas) gizmo_gpu_free_shared(s_rt_touched_local_gas);
+    if(s_rt_n_touched_local_gas) gizmo_gpu_free_shared(s_rt_n_touched_local_gas);
+    if(s_rt_touched_epoch) gizmo_gpu_free_shared(s_rt_touched_epoch);
     s_rt_touched_local_gas=nullptr; s_rt_n_touched_local_gas=nullptr; s_rt_touched_epoch=nullptr;
     s_rt_touched_capacity=0; s_rt_epoch=0;
 }
@@ -188,7 +188,7 @@ void RtSrcInjectionSpec::cleanup_device_context(const neighbor_loop_args& /*args
                                                  DeviceContext& ctx)
 {
     if (ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+        gizmo_gpu_free_shared(
             const_cast<RtSrcLocalIn *>(ctx.per_active_local));
         ctx.per_active_local = nullptr;
     }

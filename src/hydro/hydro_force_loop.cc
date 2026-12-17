@@ -102,8 +102,8 @@ static int  g_hf_last_call_had_wakeup = 1;   /* conservative default; cleared by
 
 void hydro_force_device_ctx_pool_release(void)
 {
-    if(g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_nw_uvm); g_hf_nw_uvm = nullptr; }
-    if(g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hf_tb_uvm); g_hf_tb_uvm = nullptr; }
+    if(g_hf_nw_uvm) { gizmo_gpu_free_shared(g_hf_nw_uvm); g_hf_nw_uvm = nullptr; }
+    if(g_hf_tb_uvm) { gizmo_gpu_free_shared(g_hf_tb_uvm); g_hf_tb_uvm = nullptr; }
 }
 
 void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
@@ -181,7 +181,7 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
     /* Allocated by populate_device_context on this same ctx; freed here. */
     if(ctx.ismdc_uvm) {
         if(ctx.host_only) { delete[] ctx.ismdc_uvm; }
-        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm); }
+        else              { gizmo_gpu_free_shared(ctx.ismdc_uvm); }
         ctx.ismdc_uvm = nullptr;
     }
 #endif
@@ -193,12 +193,12 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
             g_hf_last_call_had_wakeup = 0;
         }
         if(ctx.host_only) { delete[] ctx.need_wakeup_uvm; }
-        else if(ctx.need_wakeup_uvm != g_hf_nw_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
+        else if(ctx.need_wakeup_uvm != g_hf_nw_uvm) { gizmo_gpu_free_shared(ctx.need_wakeup_uvm); }
         ctx.need_wakeup_uvm = nullptr;
     }
     if(ctx.TimeBinActive_uvm) {
         if(ctx.host_only) { delete[] ctx.TimeBinActive_uvm; }
-        else if(ctx.TimeBinActive_uvm != g_hf_tb_uvm) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
+        else if(ctx.TimeBinActive_uvm != g_hf_tb_uvm) { gizmo_gpu_free_shared(ctx.TimeBinActive_uvm); }
         ctx.TimeBinActive_uvm = nullptr;
     }
 }

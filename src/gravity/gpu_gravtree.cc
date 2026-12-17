@@ -3823,17 +3823,17 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
         if(using_dev_src_pool) {return;}
 #ifdef RT_USE_GRAVTREE
 #ifdef CHIMES_STELLAR_FLUXES
-        if(d_src_lum_ion) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum_ion); d_src_lum_ion = NULL;}
-        if(d_src_lum_G0)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum_G0);  d_src_lum_G0  = NULL;}
+        if(d_src_lum_ion) {gizmo_gpu_free_shared(d_src_lum_ion); d_src_lum_ion = NULL;}
+        if(d_src_lum_G0)  {gizmo_gpu_free_shared(d_src_lum_G0);  d_src_lum_G0  = NULL;}
 #endif
-        if(d_src_lum) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum); d_src_lum = NULL;}
+        if(d_src_lum) {gizmo_gpu_free_shared(d_src_lum); d_src_lum = NULL;}
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-        if(d_bh_angle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_bh_angle); d_bh_angle = NULL;}
-        if(d_bh_lum)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_bh_lum);   d_bh_lum   = NULL;}
+        if(d_bh_angle) {gizmo_gpu_free_shared(d_bh_angle); d_bh_angle = NULL;}
+        if(d_bh_lum)   {gizmo_gpu_free_shared(d_bh_lum);   d_bh_lum   = NULL;}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-        if(d_cr_inject){Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_cr_inject); d_cr_inject = NULL;}
+        if(d_cr_inject){gizmo_gpu_free_shared(d_cr_inject); d_cr_inject = NULL;}
 #endif
     };
 
@@ -4056,7 +4056,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                     Kokkos::DefaultExecutionSpace().fence("grav_straggler_mark_replay");
                     n_coop_failed = n_compact;
                 }
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(strag_slab);
+                gizmo_gpu_free_shared(strag_slab);
             } else {
                 Kokkos::parallel_reduce("grav_straggler_oom_replay", Kokkos::RangePolicy<>(0, num_active),
                     KOKKOS_LAMBDA(const int a, int &nfail) {

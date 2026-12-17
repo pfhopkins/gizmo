@@ -456,7 +456,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                     nb = (int *) gizmo_gpu_alloc_shared(new_cap * sizeof(int), "drift_inplace_idx");
                 }
                 if(nb) {
-                    if(g_drift_inplace_idx) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_drift_inplace_idx);}
+                    if(g_drift_inplace_idx) {gizmo_gpu_free_shared(g_drift_inplace_idx);}
                     g_drift_inplace_idx = nb;
                     g_drift_inplace_cap = new_cap;
                 }
@@ -486,7 +486,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
             if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
         });
         if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
-        if(idx_owned) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_dev);}
+        if(idx_owned) {gizmo_gpu_free_shared(idx_dev);}
         gpu_particles_arena_invalidate();   /* P/CellP mutated in place; arena stale */
         return drift_batch_status_();
     }

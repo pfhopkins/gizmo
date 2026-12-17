@@ -141,9 +141,9 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
     int    *d_active = (int *)    gizmo_gpu_alloc_shared((size_t) num_active * sizeof(int), NULL);
     double *d_dt     = (double *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(double), NULL);
     if((!in_place && !compact_P) || !d_active || !d_dt) {
-        if(d_dt)      {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_dt);}
-        if(d_active)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
-        if(compact_P) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+        if(d_dt)      {gizmo_gpu_free_shared(d_dt);}
+        if(d_active)  {gizmo_gpu_free_shared(d_active);}
+        if(compact_P) {gizmo_gpu_free_shared(compact_P);}
         char msg[256];
         snprintf(msg, sizeof(msg),
                  "cbe drift-kick: could not stage %d active particles (%.1f MB); "
@@ -222,7 +222,7 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
         double dT_sum = 0.0;
         for(int a = 0; a < num_active; a++) dT_sum += dT_scratch[a];
         cbe_step_diagnostics_observe_repair(/* dP */ 0.0, dT_sum);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dT_scratch);
+        gizmo_gpu_free_shared(dT_scratch);
     }
 #  if defined(CBE_INTEGRATOR_HEATFLUX)
     if(qc_scratch) {
@@ -233,13 +233,13 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
             if(qc_scratch[a].max_shat > qc.max_shat) qc.max_shat = qc_scratch[a].max_shat;
         }
         cbe_step_diagnostics_observe_qclamp(qc.n_clamped, qc.n_frozen, qc.mass_clamped, qc.max_shat, qc.dQ_abs);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(qc_scratch);
+        gizmo_gpu_free_shared(qc_scratch);
     }
 #  endif
 #endif
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_dt);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
-    if(compact_P) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+    gizmo_gpu_free_shared(d_dt);
+    gizmo_gpu_free_shared(d_active);
+    if(compact_P) {gizmo_gpu_free_shared(compact_P);}
 }
 
 
@@ -311,8 +311,8 @@ void cbe_postgravity_evaluate_gpu(struct particle_data *P_host,
         }
     }
 
-    if(d_active)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
-    if(compact_P) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+    if(d_active)  {gizmo_gpu_free_shared(d_active);}
+    if(compact_P) {gizmo_gpu_free_shared(compact_P);}
 }
 
 

@@ -632,7 +632,7 @@ static void sfp_ags_release_device_pools(void)
     g_ags_leaf_rearranges = -1;
     g_ags_leaf_pptr = nullptr;
     if(g_ags_drift_table_dev) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_ags_drift_table_dev);
+        gizmo_gpu_free_shared(g_ags_drift_table_dev);
         g_ags_drift_table_dev = nullptr;
     }
 #ifdef PMGRID

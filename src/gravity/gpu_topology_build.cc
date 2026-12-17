@@ -220,7 +220,7 @@ static int  g_sorted_npart        = 0;
    relied on to survive into the free callback). */
 static int *grow_int_buffer(int *buf, int old_cap, int new_cap, const char *label) {
     if(old_cap >= new_cap) {return buf;}
-    if(buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(buf);}
+    if(buf) {gizmo_gpu_free_shared(buf);}
     buf = (int *) gizmo_gpu_alloc_shared((long)new_cap * sizeof(int), label);
     if(!buf) {
         printf("gpu_topology_build: %s alloc failed (n=%d)\n", label, new_cap);
@@ -666,21 +666,21 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
             printf("gpu_topology_build: topo_retained_clamp failed: %s\n", e.what());
             topo_drain_or_abort(dp_ex, g_lbl_topo_dp_recover, "topo_retained_clamp");
             (void) gizmo_gpu_check_last_error("topo_retained_clamp", nret);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(bad);
+            gizmo_gpu_free_shared(bad);
             return 2;
         } catch(...) {
             printf("gpu_topology_build: topo_retained_clamp failed\n");
             topo_drain_or_abort(dp_ex, g_lbl_topo_dp_recover, "topo_retained_clamp");
             (void) gizmo_gpu_check_last_error("topo_retained_clamp", nret);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(bad);
+            gizmo_gpu_free_shared(bad);
             return 2;
         }
         if(gizmo_gpu_check_last_error("topo_retained_clamp", nret) != 0) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(bad);
+            gizmo_gpu_free_shared(bad);
             return 2;
         }
         int nbad = bad[0], nbadnode = bad[1], badleaf = bad[2], badnode = bad[3];
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(bad);
+        gizmo_gpu_free_shared(bad);
         if(nbadnode) {
             printf("gpu_topology_build: task %d holds %d of %d retained particles whose top-leaf has no "
                    "node in the tree just built (first: leaf %d -> node %d, valid range [%d,%d)); the "
@@ -1112,7 +1112,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
          * tree's capacity; a recorded leaf holds at least two of them, so half is an exact bound. */
         const int cap_needed = g_sorted_npart / 2 + 1;
         if(g_leaf_chain_cap < cap_needed) {
-            if(g_leaf_chain) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);}
+            if(g_leaf_chain) {gizmo_gpu_free_shared(g_leaf_chain);}
             g_leaf_chain = (struct LeafChainRecord *) gizmo_gpu_alloc_shared(
                 (long) cap_needed * sizeof(struct LeafChainRecord), "treescratch_build_leaf_chain");
             g_leaf_chain_cap = g_leaf_chain ? cap_needed : 0;
@@ -1513,18 +1513,18 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         if(!chk_fence_ok) {
             topo_drain_or_abort(ex, g_topo_counters_recover_lbl, "leaf_chain_check_recover");
             (void) gizmo_gpu_check_last_error("leaf_chain_check", nrec_chk);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(badrec);
+            gizmo_gpu_free_shared(badrec);
             return 3;
         }
         if(!chk_ok || gizmo_gpu_check_last_error("leaf_chain_check", nrec_chk) != 0) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(badrec);
+            gizmo_gpu_free_shared(badrec);
             return 3;
         }
         const int nbad = badrec[1];
         /* Whichever thread won the counter writes this, so a nonzero count should always carry a
          * record; clamp anyway, because the alternative is indexing the reason table at -1. */
         const int first = (badrec[0] >= 0) ? badrec[0] : 0;
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(badrec);
+        gizmo_gpu_free_shared(badrec);
         if(nbad > 0) {
             static const char *why_text[6] = {"", "fewer than two members", "a range outside the particles this build covers",
                                               "a parent outside the local nodes", "a sorted-order entry out of range",
@@ -1870,7 +1870,7 @@ extern "C" int gpu_leaf_chain_materialize(void)
      * next one: nothing downstream can then consult a leaf's membership, which is what keeps a later
      * insertion into the live tree correct, and the memory does not sit held for the rest of the run
      * on a code whose tree is already the thing competing for it. */
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
+    gizmo_gpu_free_shared(g_leaf_chain);
     g_leaf_chain     = NULL;
     g_leaf_chain_cap = 0;
     g_leaf_chain_count  = 0;
@@ -1889,19 +1889,19 @@ extern "C" int gpu_topology_build_had_multi_particle_leaves(void)
 
 extern "C" void gpu_topology_build_release(void)
 {
-    if(g_sorted_idx)       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_sorted_idx);       g_sorted_idx       = NULL;}
-    if(g_particle_topleaf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_particle_topleaf); g_particle_topleaf = NULL;}
-    if(g_topleaf_start)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topleaf_start);    g_topleaf_start    = NULL;}
-    if(g_topleaf_count)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_topleaf_count);    g_topleaf_count    = NULL;}
+    if(g_sorted_idx)       {gizmo_gpu_free_shared(g_sorted_idx);       g_sorted_idx       = NULL;}
+    if(g_particle_topleaf) {gizmo_gpu_free_shared(g_particle_topleaf); g_particle_topleaf = NULL;}
+    if(g_topleaf_start)    {gizmo_gpu_free_shared(g_topleaf_start);    g_topleaf_start    = NULL;}
+    if(g_topleaf_count)    {gizmo_gpu_free_shared(g_topleaf_count);    g_topleaf_count    = NULL;}
     gizmo_gpu_free_device(g_topleaf_count_dev);  g_topleaf_count_dev  = NULL;
     gizmo_gpu_free_device(g_topleaf_cursor_dev); g_topleaf_cursor_dev = NULL;
     g_topleaf_dev_cap = 0;
     gizmo_gpu_free_device(g_counters_dev);       g_counters_dev       = NULL;
     gizmo_gpu_free_pinned_host(g_counters_host_pin); g_counters_host_pin = NULL;
-    if(g_slot_to_particle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_slot_to_particle); g_slot_to_particle = NULL;}
-    if(g_retained_slots)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_retained_slots);   g_retained_slots   = NULL;}
+    if(g_slot_to_particle) {gizmo_gpu_free_shared(g_slot_to_particle); g_slot_to_particle = NULL;}
+    if(g_retained_slots)   {gizmo_gpu_free_shared(g_retained_slots);   g_retained_slots   = NULL;}
 #if TREE_LEAF_BUCKET_SIZE > 1
-    if(g_leaf_chain)       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);       g_leaf_chain       = NULL;}
+    if(g_leaf_chain)       {gizmo_gpu_free_shared(g_leaf_chain);       g_leaf_chain       = NULL;}
     g_leaf_chain_count = 0;
     g_last_build_leaf_chain_count = 0;
     g_leaf_chain_cap = 0;

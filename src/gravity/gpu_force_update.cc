@@ -193,7 +193,7 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         memcpy(shared_uniq, uniq_host, uniq_bytes);
         const int bring_rc = gpu_device_node_list_bring_current(shared_uniq, nuniq, All.TreeNodeIndexBase,
                                                                 gpu_gravity_tree_capacity(), ti_now);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(shared_uniq);
+        gizmo_gpu_free_shared(shared_uniq);
         if(bring_rc != 0) {
             if(transient) {gizmo_gpu_free_device(dev_buf);}
             return 0;
@@ -354,7 +354,7 @@ extern "C" void gpu_force_update_tree(void)
          * oversized transient buffer so peak HBM never holds both simultaneously. */
         const size_t prev_cap = g_force_update_scratch_cap;
         if(g_force_update_scratch != NULL) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_force_update_scratch);
+            gizmo_gpu_free_shared(g_force_update_scratch);
             g_force_update_scratch = NULL;
             g_force_update_scratch_cap = 0;
         }
@@ -674,7 +674,7 @@ finish_mpi:
 
     /* Restore global DomainList to NULL; keep retained scratch, free oversized transient ones. */
     DomainList = NULL;
-    if(scratch_transient && scratch_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_dev);}
+    if(scratch_transient && scratch_dev) {gizmo_gpu_free_shared(scratch_dev);}
 
     PRINT_STATUS(" ..Tree has been updated dynamically (GPU)");
 

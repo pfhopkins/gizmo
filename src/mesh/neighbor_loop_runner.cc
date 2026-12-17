@@ -3209,7 +3209,7 @@ static double *nlr_modea_acquire_radii_uvm(size_t bytes, bool *pooled_out)
             return g_nlr_modea_radii_uvm;
         }
         if(g_nlr_modea_radii_uvm) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_modea_radii_uvm);
+            gizmo_gpu_free_shared(g_nlr_modea_radii_uvm);
             g_nlr_modea_radii_uvm   = nullptr;
             g_nlr_modea_radii_bytes = 0;
         }
@@ -3234,7 +3234,7 @@ static void nlr_modea_release_radii_uvm(double *p, bool pooled)
     if(pooled) {
         if(p == g_nlr_modea_radii_uvm) { g_nlr_modea_radii_in_use = false; }
     } else {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);
+        gizmo_gpu_free_shared(p);
     }
 }
 
@@ -3349,7 +3349,7 @@ void nlr_mode_a_staging_release(void)
         g_nlr_modea_accum_in_use = false;
     }
     if(g_nlr_modea_radii_uvm) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_modea_radii_uvm);
+        gizmo_gpu_free_shared(g_nlr_modea_radii_uvm);
         g_nlr_modea_radii_uvm    = nullptr;
         g_nlr_modea_radii_bytes  = 0;
         g_nlr_modea_radii_in_use = false;
@@ -3904,7 +3904,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             } else if(accum_streamed_hbm) {
                 gizmo_gpu_free_device_unfenced(d_accums);
             } else {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+                gizmo_gpu_free_shared(d_accums);
             }
         }
         nlr_active_stage_free_unfenced(d_actives);
@@ -3949,7 +3949,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         } else if(accum_streamed_hbm) {
             gizmo_gpu_free_device_unfenced(d_accums);
         } else {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+            gizmo_gpu_free_shared(d_accums);
         }
         nlr_active_stage_free_unfenced(d_actives);
         nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
@@ -4442,7 +4442,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     } else if(accum_streamed_hbm) {
         gizmo_gpu_free_device_unfenced(d_accums);
     } else {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+        gizmo_gpu_free_shared(d_accums);
     }
     nlr_active_stage_free_unfenced(d_actives);
     nlr_modea_release_radii_uvm(radii_uvm, radii_uvm_pooled);
@@ -5097,7 +5097,7 @@ static int mode_d_batch_grow(ModeDCallLease *lease, int m, long long c, size_t q
     if(query_total <= 0 || reply_total <= 0) {return 1;}
     void *queries = gizmo_gpu_alloc_device((size_t) query_total, "ngl_moded_group_queries");
     void *replies = queries ? gizmo_gpu_alloc_device((size_t) reply_total, "ngl_moded_group_replies") : nullptr;
-    if(!queries || !replies) {gizmo_gpu_free_device(queries); return 1;}
+    if(!queries || !replies) {gizmo_gpu_free_device_unfenced(queries); return 1;}
     gx_fence_ngl_streams("mode_d_batch_grow");
     gizmo_gpu_free_device_unfenced(lease->group_queries[m]); gizmo_gpu_free_device_unfenced(lease->group_replies[m]);
     lease->group_queries[m] = queries; lease->group_replies[m] = replies; lease->batch_capacity[m] = c;
@@ -5129,6 +5129,20 @@ static int mode_d_workspace_plan(long long num_active, size_t query_bytes, size_
     plan->arena_min_envelopes = (num_active > 0) ? plan->worst_envelopes_per_active : 0;
     const size_t larger = (query_bytes > reply_bytes) ? query_bytes : reply_bytes;
     plan->segment_records = (long long) (room / larger);
+    /* Feed the planner's bounded peak replacement demand (max round arena + both received batches)
+     * into ML deferral admission so background quanta are withheld before ordinary Mode D growth
+     * can exhaust HBM and trigger a synchronous pressure drain (S0-06). */
+    long long max_arena_off[MODE_D_ARENA_ROWS];
+    const long long max_arena_b = mode_d_arena_layout(plan->arena_capacity_limit, query_bytes, reply_bytes, max_arena_off);
+    const long long lanes = gizmo_gpu_lane_count();
+    const long long feed = (lanes > plan->segment_records) ? lanes : plan->segment_records;
+    const long long max_batch_b = mode_d_checked_product(2LL * feed, pair_bytes);
+    const long long planned_growth_b = (max_arena_b > 0 && max_batch_b > 0)
+                                     ? mode_d_checked_sum(max_arena_b, max_batch_b)
+                                     : ((max_arena_b > 0) ? max_arena_b : ((max_batch_b > 0) ? max_batch_b : 0LL));
+    if(planned_growth_b > 0) {
+        gizmo_gpu_note_foreground_growth_demand((size_t) planned_growth_b);
+    }
     return 0;
 }
 
@@ -5725,9 +5739,9 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
                 if (radii_uvm[sg])      { delete[] radii_uvm[sg];      radii_uvm[sg]      = nullptr; }
                 if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; active_set_uvm[sg] = nullptr; }
             } else {
-                if (accum_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);      accum_uvm[sg]      = nullptr; }
-                if (radii_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);      radii_uvm[sg]      = nullptr; }
-                if (active_set_uvm[sg]) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]); active_set_uvm[sg] = nullptr; }
+                if (accum_uvm[sg])      { gizmo_gpu_free_shared(accum_uvm[sg]);      accum_uvm[sg]      = nullptr; }
+                if (radii_uvm[sg])      { gizmo_gpu_free_shared(radii_uvm[sg]);      radii_uvm[sg]      = nullptr; }
+                if (active_set_uvm[sg]) { gizmo_gpu_free_shared(active_set_uvm[sg]); active_set_uvm[sg] = nullptr; }
             }
             active_set_size[sg] = 0;
             nlr_stop_no_staging_memory(Spec::loop_name, "the per-subgroup iteration state", sg_bytes);
@@ -5804,11 +5818,11 @@ NlrIterDriver<Spec>::~NlrIterDriver()
             }
             mode_a_csr_valid[sg] = false;
             if (mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_offset_lookup[sg]);
+                gizmo_gpu_free_shared(mode_a_csr_offset_lookup[sg]);
                 mode_a_csr_offset_lookup[sg] = nullptr;
             }
             if (mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
+                gizmo_gpu_free_shared(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
         }
@@ -5818,7 +5832,7 @@ NlrIterDriver<Spec>::~NlrIterDriver()
             mode_a_d_actives_cap = 0;
         }
         if (mode_a_iter_slots) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_iter_slots);
+            gizmo_gpu_free_shared(mode_a_iter_slots);
             mode_a_iter_slots = nullptr;
             mode_a_iter_slots_cap = 0;
         }
@@ -5848,9 +5862,9 @@ NlrIterDriver<Spec>::~NlrIterDriver()
             if (radii_uvm[sg])      { delete[] radii_uvm[sg]; }
             if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; }
         } else {
-            if (accum_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);
-            if (radii_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);
-            if (active_set_uvm[sg]) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]);
+            if (accum_uvm[sg])      gizmo_gpu_free_shared(accum_uvm[sg]);
+            if (radii_uvm[sg])      gizmo_gpu_free_shared(radii_uvm[sg]);
+            if (active_set_uvm[sg]) gizmo_gpu_free_shared(active_set_uvm[sg]);
         }
     }
 }
@@ -6145,11 +6159,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
             }
             mode_a_csr_valid[sg] = false;
             if (mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_offset_lookup[sg]);
+                gizmo_gpu_free_shared(mode_a_csr_offset_lookup[sg]);
                 mode_a_csr_offset_lookup[sg] = nullptr;
             }
             if (mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
+                gizmo_gpu_free_shared(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
         }
@@ -6159,7 +6173,7 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
             mode_a_d_actives_cap = 0;
         }
         if (mode_a_iter_slots) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_iter_slots);
+            gizmo_gpu_free_shared(mode_a_iter_slots);
             mode_a_iter_slots = nullptr;
             mode_a_iter_slots_cap = 0;
         }
@@ -6192,11 +6206,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
             }
             mode_a_csr_valid[sg] = false;
             if (mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_offset_lookup[sg]);
+                gizmo_gpu_free_shared(mode_a_csr_offset_lookup[sg]);
                 mode_a_csr_offset_lookup[sg] = nullptr;
             }
             if (mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
+                gizmo_gpu_free_shared(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
         }
@@ -6206,7 +6220,7 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
             mode_a_d_actives_cap = 0;
         }
         if (mode_a_iter_slots) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_iter_slots);
+            gizmo_gpu_free_shared(mode_a_iter_slots);
             mode_a_iter_slots = nullptr;
             mode_a_iter_slots_cap = 0;
         }
@@ -6722,10 +6736,10 @@ void nlr_mode_d_packet_workspace_release(void)
 {
     mode_d_lease_pool_release();   /* and the device storage Mode D calls gave back */
     NlrModeDPacketWorkspace &w = g_mode_d_packets;
-    if(w.member_failed)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.member_failed);}
-    if(w.failed_by_reason) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.failed_by_reason);}
-    if(w.top_rank)         {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.top_rank);}
-    if(w.queries)          {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.queries);}
+    if(w.member_failed)    {gizmo_gpu_free_shared(w.member_failed);}
+    if(w.failed_by_reason) {gizmo_gpu_free_shared(w.failed_by_reason);}
+    if(w.top_rank)         {gizmo_gpu_free_shared(w.top_rank);}
+    if(w.queries)          {gizmo_gpu_free_shared(w.queries);}
     w = NlrModeDPacketWorkspace{};
 }
 
@@ -6750,7 +6764,7 @@ static bool nlr_mode_d_packet_workspace_reserve(int M)
     const int capacity = (M + M / 8 + 1 > M) ? (M + M / 8 + 1) : M;
     int *grown = (int *) nlr_shared_alloc_bytes((size_t) capacity * sizeof(int), "ngl_packet_member_failed");
     if(!grown) {w.member_refused = M; nlr_mode_d_packet_refused("give-up flags", (size_t) capacity * sizeof(int)); return false;}
-    if(w.member_failed) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.member_failed);}
+    if(w.member_failed) {gizmo_gpu_free_shared(w.member_failed);}
     w.member_failed = grown; w.member_capacity = capacity;
     return true;
 }
@@ -6764,7 +6778,7 @@ static void *nlr_mode_d_packet_query_buffer(size_t bytes)
     const size_t capacity = bytes + bytes / 8;
     void *grown = nlr_shared_alloc_bytes(capacity, "ngl_packet_queries");
     if(!grown) {w.query_refused = bytes; nlr_mode_d_packet_refused("query buffer", capacity); return nullptr;}
-    if(w.queries) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.queries);}
+    if(w.queries) {gizmo_gpu_free_shared(w.queries);}
     w.queries = grown; w.query_bytes = capacity;
     return w.queries;
 }
@@ -6809,7 +6823,7 @@ static const int *nlr_mode_d_packet_top_rank(const GxDeviceTreeView &tree, int *
         if(w.top_rank_refused && span >= w.top_rank_refused) {return nullptr;}
         int *grown = (int *) nlr_shared_alloc_bytes((size_t) span * sizeof(int), "ngl_packet_top_rank");
         if(!grown) {w.top_rank_refused = span; nlr_mode_d_packet_refused("top-level order", (size_t) span * sizeof(int)); return nullptr;}
-        if(w.top_rank) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(w.top_rank);}
+        if(w.top_rank) {gizmo_gpu_free_shared(w.top_rank);}
         w.top_rank = grown; w.top_rank_capacity = span;
     }
     int *rank = w.top_rank;
@@ -8371,11 +8385,11 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
             drv.mode_a_cached_gnl[sg] = gpu_neighbor_list_t{};
         }
         if (drv.mode_a_csr_offset_lookup[sg]) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_offset_lookup[sg]);
+            gizmo_gpu_free_shared(drv.mode_a_csr_offset_lookup[sg]);
             drv.mode_a_csr_offset_lookup[sg] = nullptr;
         }
         if (drv.mode_a_csr_buffered_h[sg]) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_buffered_h[sg]);
+            gizmo_gpu_free_shared(drv.mode_a_csr_buffered_h[sg]);
             drv.mode_a_csr_buffered_h[sg] = nullptr;
         }
         /* Release shared staging before CSR construction so peak device HBM
@@ -8386,7 +8400,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
             drv.mode_a_d_actives_cap = 0;
         }
         if (drv.mode_a_iter_slots) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_iter_slots);
+            gizmo_gpu_free_shared(drv.mode_a_iter_slots);
             drv.mode_a_iter_slots = nullptr;
             drv.mode_a_iter_slots_cap = 0;
         }
@@ -8446,7 +8460,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                            1.0, radii_oversized_uvm, nullptr, Spec::loop_name,
                            nlr_spec_symmetric_j_radius_scale<Spec>(),
                            Spec::radius_policy);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_oversized_uvm);
+        gizmo_gpu_free_shared(radii_oversized_uvm);
         /* A build that ran out of memory hands back the empty list and has already
          * asked for the stop. Its row index is absent, which is exactly what the
          * kernel below reads first, so the CSR must not be marked valid. */
@@ -8472,11 +8486,11 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
         drv.mode_a_csr_buffered_h[sg]    = (double *) nlr_shared_alloc_bytes(csr_h_bytes, "modea_csr_h");
         if (!drv.mode_a_csr_offset_lookup[sg] || !drv.mode_a_csr_buffered_h[sg]) {
             if (drv.mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_offset_lookup[sg]);
+                gizmo_gpu_free_shared(drv.mode_a_csr_offset_lookup[sg]);
                 drv.mode_a_csr_offset_lookup[sg] = nullptr;
             }
             if (drv.mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_buffered_h[sg]);
+                gizmo_gpu_free_shared(drv.mode_a_csr_buffered_h[sg]);
                 drv.mode_a_csr_buffered_h[sg] = nullptr;
             }
             nlr_stop_no_staging_memory(Spec::loop_name, "the CSR row lookup",
@@ -8533,7 +8547,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
         if constexpr (nlr_spec_has_is_active_for_iter_v<Spec>) {
             if (drv.mode_a_iter_slots_cap < n_compacted || drv.mode_a_iter_slots == nullptr) {
                 if (drv.mode_a_iter_slots != nullptr) {
-                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_iter_slots);
+                    gizmo_gpu_free_shared(drv.mode_a_iter_slots);
                     drv.mode_a_iter_slots = nullptr;
                     drv.mode_a_iter_slots_cap = 0;
                 }
@@ -9018,11 +9032,11 @@ static bool nlr_mode_d_evaluate_single_rank(const typename Spec::DeviceContext& 
     int       *anomaly_d = (int *)    nlr_shared_alloc_bytes(sizeof(int), "moded_anomaly");
 
     if(!idx_d || !slot_d || !rad_d || !acc_d || !anomaly_d) {
-        if(idx_d)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_d);}
-        if(slot_d)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(slot_d);}
-        if(rad_d)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(rad_d);}
-        if(acc_d)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(acc_d);}
-        if(anomaly_d) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(anomaly_d);}
+        if(idx_d)     {gizmo_gpu_free_shared(idx_d);}
+        if(slot_d)    {gizmo_gpu_free_shared(slot_d);}
+        if(rad_d)     {gizmo_gpu_free_shared(rad_d);}
+        if(acc_d)     {gizmo_gpu_free_shared(acc_d);}
+        if(anomaly_d) {gizmo_gpu_free_shared(anomaly_d);}
         return false;
     }
 
@@ -9038,11 +9052,11 @@ static bool nlr_mode_d_evaluate_single_rank(const typename Spec::DeviceContext& 
     const int anomaly_seen = *anomaly_d;
     for(int k = 0; k < n; k++) {accums_out[k] = acc_d[k];}
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_d);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(slot_d);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(rad_d);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(acc_d);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(anomaly_d);
+    gizmo_gpu_free_shared(idx_d);
+    gizmo_gpu_free_shared(slot_d);
+    gizmo_gpu_free_shared(rad_d);
+    gizmo_gpu_free_shared(acc_d);
+    gizmo_gpu_free_shared(anomaly_d);
 
     /* The traversal reports the one state the host walk treats as fatal: an
      * index belonging to none of the three classes, which means the tree is

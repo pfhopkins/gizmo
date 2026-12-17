@@ -140,7 +140,7 @@ void SinkSwkSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 {
     if(ctx.per_active_local) {
         if(!ctx.host_only) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+            gizmo_gpu_free_shared(
                 const_cast<SinkSwallowLocalIn *>(ctx.per_active_local));
         }
         ctx.per_active_local = nullptr;

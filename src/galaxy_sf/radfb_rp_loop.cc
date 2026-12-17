@@ -144,7 +144,7 @@ static int             s_radfb_local_in_cap = 0;
 void radfb_rp_release_persistent_buffers(void)
 {
     if (s_radfb_local_in) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+        gizmo_gpu_free_shared(s_radfb_local_in);
         s_radfb_local_in = nullptr;
     }
     s_radfb_local_in_cap = 0;
@@ -168,7 +168,7 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
     } else if (need_bytes <= RADFB_RP_LOCAL_RETAIN_MAX_BYTES) {
         if (N > s_radfb_local_in_cap || !s_radfb_local_in) {
             if (s_radfb_local_in) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+                gizmo_gpu_free_shared(s_radfb_local_in);
                 s_radfb_local_in = nullptr;
                 s_radfb_local_in_cap = 0;
             }
@@ -214,7 +214,7 @@ void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
     if (ctx.per_active_local) {
         if (ctx.host_only) { delete[] ctx.per_active_local; }
         else if (ctx.per_active_local != s_radfb_local_in) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
+            gizmo_gpu_free_shared(ctx.per_active_local);
         }
     }
     ctx.per_active_local = nullptr;

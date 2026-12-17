@@ -297,7 +297,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
     if(!bound_invalid) {
         printf("gpu_force_drift_nodes: flag alloc failed\n");
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dilation_dev);
+        gizmo_gpu_free_shared(dilation_dev);
 #endif
         endrun(929702); return 1;
     }
@@ -364,7 +364,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
     gizmo_gpu_check_last_error("gpu_force_drift_nodes", n_nodes);
     node_bound_invalid_report(bound_invalid, "gpu_force_drift_nodes");
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dilation_dev);
+    gizmo_gpu_free_shared(dilation_dev);
 #endif
     /* The sweep drifted every node's AoS + SoA geometry to time1 → record
      * certification so a consumer can confirm the tree is current at time1
@@ -457,7 +457,7 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
     gizmo_gpu_check_last_error("gpu_node_subset_bring_current", n);
     node_bound_invalid_report(bound_invalid, "gpu_node_subset_bring_current");
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dilation_dev);
+    gizmo_gpu_free_shared(dilation_dev);
 #endif
     return (*index_outside) ? 1 : 0;   /* an index outside the mirror: nothing listed may be relied on */
 }

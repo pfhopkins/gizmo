@@ -312,7 +312,7 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
         } else if (need_bytes <= MECHFB_LOCAL_RETAIN_MAX_BYTES) {
             if (N > s_mechfb_local_in_cap || !s_mechfb_local_in) {
                 if (s_mechfb_local_in) {
-                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_local_in);
+                    gizmo_gpu_free_shared(s_mechfb_local_in);
                     s_mechfb_local_in = nullptr;
                     s_mechfb_local_in_cap = 0;
                 }
@@ -354,7 +354,7 @@ void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx) {
     if (ctx.per_active_local) {
         if (!ctx.host_only && ctx.per_active_local != s_mechfb_local_in) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+            gizmo_gpu_free_shared(
                 const_cast<MechFBLocalIn *>(ctx.per_active_local));
         }
     }
@@ -756,7 +756,7 @@ void MechFBSpec::reset_per_iter_device_context(
         bool grew_ghost_buf = false;
         if (num_ghosts_now > s_mechfb_d_gas_iter_cap || !s_mechfb_d_gas_iter) {
             if (s_mechfb_d_gas_iter) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_d_gas_iter);
+                gizmo_gpu_free_shared(s_mechfb_d_gas_iter);
                 s_mechfb_d_gas_iter = nullptr;
                 s_mechfb_d_gas_iter_cap = 0;
             }
@@ -776,7 +776,7 @@ void MechFBSpec::reset_per_iter_device_context(
             const int want_cap = num_ghosts_now;
             if (want_cap > s_mechfb_ghost_touched.cap) {
                 if (s_mechfb_ghost_touched.indices) {
-                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_ghost_touched.indices);
+                    gizmo_gpu_free_shared(s_mechfb_ghost_touched.indices);
                     s_mechfb_ghost_touched.indices = nullptr;
                 }
                 if (!s_mechfb_ghost_touched.count) {
@@ -820,7 +820,7 @@ static struct MechFBTouchedList s_mechfb_home_touched{nullptr, nullptr, 0};
 struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
     const int n = (n_gas > 0) ? n_gas : 1;
     if (n > s_mechfb_gas_delta_cap) {
-        if (s_mechfb_gas_delta) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_gas_delta);
+        if (s_mechfb_gas_delta) gizmo_gpu_free_shared(s_mechfb_gas_delta);
         const size_t want_bytes = (size_t) n * sizeof(struct MechFBGasDelta);
         s_mechfb_gas_delta = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
         if (!s_mechfb_gas_delta) {
@@ -840,7 +840,7 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
     }
     if (n > s_mechfb_home_touched.cap) {
         if (s_mechfb_home_touched.indices) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);
+            gizmo_gpu_free_shared(s_mechfb_home_touched.indices);
             s_mechfb_home_touched.indices = nullptr;
         }
         if (!s_mechfb_home_touched.count) {
@@ -887,30 +887,30 @@ int mechfb_take_touched_local_gas(int **out_buf, int *out_count) {
 
 void mechfb_release_touched_tracker(void) {
     if (s_mechfb_home_touched.indices) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);
+        gizmo_gpu_free_shared(s_mechfb_home_touched.indices);
         s_mechfb_home_touched.indices = nullptr;
     }
     if (s_mechfb_home_touched.count) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.count);
+        gizmo_gpu_free_shared(s_mechfb_home_touched.count);
         s_mechfb_home_touched.count = nullptr;
     }
     s_mechfb_home_touched.cap = 0;
     if (s_mechfb_ghost_touched.indices) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_ghost_touched.indices);
+        gizmo_gpu_free_shared(s_mechfb_ghost_touched.indices);
         s_mechfb_ghost_touched.indices = nullptr;
     }
     if (s_mechfb_ghost_touched.count) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_ghost_touched.count);
+        gizmo_gpu_free_shared(s_mechfb_ghost_touched.count);
         s_mechfb_ghost_touched.count = nullptr;
     }
     s_mechfb_ghost_touched.cap = 0;
     if (s_mechfb_d_gas_iter) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_d_gas_iter);
+        gizmo_gpu_free_shared(s_mechfb_d_gas_iter);
         s_mechfb_d_gas_iter = nullptr;
         s_mechfb_d_gas_iter_cap = 0;
     }
     if (s_mechfb_local_in) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_local_in);
+        gizmo_gpu_free_shared(s_mechfb_local_in);
         s_mechfb_local_in = nullptr;
         s_mechfb_local_in_cap = 0;
     }
@@ -920,7 +920,7 @@ void mechfb_release_touched_tracker(void) {
         s_mechfb_local_in_host_cap = 0;
     }
     if (s_mechfb_gas_delta) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_gas_delta);
+        gizmo_gpu_free_shared(s_mechfb_gas_delta);
         s_mechfb_gas_delta = nullptr;
         s_mechfb_gas_delta_cap = 0;
     }

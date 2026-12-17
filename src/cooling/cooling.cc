@@ -941,9 +941,9 @@ static void cooling_gpu_buffers_release(void)
 #if COOLING_COMPACT_STAGING_SUPPORTED
     cooling_compact_pool_release();
 #endif
-    if(g_cool_map_buf)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
+    if(g_cool_map_buf)   {gizmo_gpu_free_shared(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-    if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
+    if(g_cool_dtime_buf) {gizmo_gpu_free_shared(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
 #endif
 }
 #endif
@@ -1472,7 +1472,7 @@ void cooling_parent_routine(void)
         if(want <= g_cool_dtime_cap && g_cool_dtime_buf) {return 1;}
         double *nb = (double *) gizmo_gpu_alloc_shared((size_t) want * sizeof(double), NULL);
         if(nb) {
-            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
+            if(g_cool_dtime_buf) {gizmo_gpu_free_shared(g_cool_dtime_buf);}
             g_cool_dtime_buf = nb; g_cool_dtime_cap = want;
             return 1;
         }
@@ -1510,7 +1510,7 @@ void cooling_parent_routine(void)
         if(N_active > g_cool_map_cap) {
             int *nb = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
             if(nb) {
-                if(g_cool_map_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);}
+                if(g_cool_map_buf) {gizmo_gpu_free_shared(g_cool_map_buf);}
                 g_cool_map_buf = nb; g_cool_map_cap = N_active;
             }
         }

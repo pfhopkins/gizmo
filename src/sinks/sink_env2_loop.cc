@@ -92,7 +92,7 @@ void SinkEnv2Spec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                            DeviceContext& ctx)
 {
     if(ctx.per_active_in) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+        gizmo_gpu_free_shared(
             const_cast<SinkEnv2PerActiveIn *>(ctx.per_active_in));
         ctx.per_active_in = nullptr;
     }

@@ -313,7 +313,7 @@ static int *father_mirror_ensure_(int N)
      * has busy particles) still builds a tree, and NULL is this function's failure signal. */
     if(fmirror_cap_ < N || !fmirror_persist_) {
         const int cap = (N > 1) ? N : 1;
-        if(fmirror_persist_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(fmirror_persist_); fmirror_persist_ = NULL;}
+        if(fmirror_persist_) {gizmo_gpu_free_shared(fmirror_persist_); fmirror_persist_ = NULL;}
         fmirror_persist_ = (int *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_fmirror", (long)cap * sizeof(int));
         if(!fmirror_persist_) {printf("gpu_moment_refresh: Father mirror alloc failed\n"); endrun(913305); fmirror_cap_ = 0; return NULL;}
         fmirror_cap_ = cap;
@@ -1124,7 +1124,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
             int *wsrc = (int *) mr_alloc<MrMemSpace>("mr_queue_warmup_src", warmup_bytes);
             int *wdst = wsrc ? (int *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("mr_queue_warmup_dst", warmup_bytes) : NULL;
             if(!wsrc || !wdst) {
-                if(wdst) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(wdst);}
+                if(wdst) {gizmo_gpu_free_shared(wdst);}
                 if(wsrc) {Kokkos::kokkos_free<MrMemSpace>(wsrc);}
                 printf("gpu_moment_refresh: queue warmup alloc failed\n");
                 endrun(913306);

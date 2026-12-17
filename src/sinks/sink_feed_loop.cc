@@ -179,14 +179,14 @@ void SinkFeedSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
     /* Free only device-staged allocations; host_only aliases aux->host_locals. */
     if(ctx.per_active_local) {
         if(!ctx.host_only) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+            gizmo_gpu_free_shared(
                 const_cast<SinkFeedLocalIn *>(ctx.per_active_local));
         }
         ctx.per_active_local = nullptr;
     }
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
     if(ctx.binary_merge_eligible) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+        gizmo_gpu_free_shared(
             const_cast<unsigned char *>(ctx.binary_merge_eligible));
         ctx.binary_merge_eligible = nullptr;
     }

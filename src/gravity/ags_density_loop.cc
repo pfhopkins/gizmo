@@ -131,7 +131,7 @@ void AgsDensitySpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
              * wakeups_applied > 0. */
             NeedToWakeupParticles_local = 1;
         }
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm);
+        gizmo_gpu_free_shared(ctx.need_wakeup_uvm);
         ctx.need_wakeup_uvm = nullptr;
     }
 }

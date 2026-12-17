@@ -420,8 +420,8 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
     struct particle_data *compact_P = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(struct particle_data), NULL);
     struct gas_cell_data *compact_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(struct gas_cell_data), NULL);
     if(!compact_P || !compact_Cell) {
-        if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
-        if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+        if(compact_Cell) {gizmo_gpu_free_shared(compact_Cell);}
+        if(compact_P)    {gizmo_gpu_free_shared(compact_P);}
         char msg[256];
         snprintf(msg, sizeof(msg),
                  "grain drag: could not stage %d grains (%.1f MB); no drag is applied",
@@ -496,8 +496,8 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 #endif
     }
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);
+    gizmo_gpu_free_shared(compact_Cell);
+    gizmo_gpu_free_shared(compact_P);
 }
 
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)

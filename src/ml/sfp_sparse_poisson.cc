@@ -2986,7 +2986,7 @@ void ml_sfp_sparse_release_device_pools(void)
 {
     g_pools.release();
     if(g_spp_drift_table_dev) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_spp_drift_table_dev);
+        gizmo_gpu_free_shared(g_spp_drift_table_dev);
         g_spp_drift_table_dev = nullptr;
     }
     ml_halo_surrogate_release_device_pools();

@@ -156,7 +156,7 @@ void ThermalFBSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                             DeviceContext& ctx)
 {
     if (ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+        gizmo_gpu_free_shared(
             const_cast<ThermalFBLocalIn *>(ctx.per_active_local));
         ctx.per_active_local = nullptr;
     }

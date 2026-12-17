@@ -23,7 +23,7 @@ bool cbe_rad_packet_scratch_ensure(int n)
     memset(grown,0,(size_t)n*sizeof(*grown));
     if(s_packet_scratch) {
         memcpy(grown,s_packet_scratch,(size_t)s_packet_capacity*sizeof(*grown));
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_packet_scratch);
+        gizmo_gpu_free_shared(s_packet_scratch);
     }
     s_packet_scratch=grown;
     s_packet_capacity=n;
@@ -33,7 +33,7 @@ CbeRadPacketScratch *cbe_rad_packet_scratch_host(void) {return s_packet_scratch;
 int cbe_rad_packet_scratch_capacity(void) {return s_packet_capacity;}
 void cbe_rad_packet_scratch_free(void)
 {
-    if(s_packet_scratch) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_packet_scratch);
+    if(s_packet_scratch) gizmo_gpu_free_shared(s_packet_scratch);
     s_packet_scratch=nullptr;s_packet_capacity=0;
 }
 static void cbe_rad_scratch_pack(int i,char *dst){CbeRadPacketScratch z{};const CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();memcpy(dst,(s&&i<cbe_rad_packet_scratch_capacity())?&s[i]:&z,sizeof(z));}
@@ -282,6 +282,6 @@ void cbe_rad_packet_material_update_and_return(void)
     if(touched[0]>0) gravity_note_motion_bound(touched+1,touched[0]);
 #endif
     gpu_particles_arena_invalidate();
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(touched);
+    gizmo_gpu_free_shared(touched);
 }
 #endif

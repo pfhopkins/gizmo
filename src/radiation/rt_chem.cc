@@ -309,8 +309,8 @@ void rt_update_chemistry(void)
         if(!compact_P || !compact_Cell) {
             /* Released here and nulled, because this path falls through to the
              * shared release at the end of the block rather than returning. */
-            if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell); compact_Cell = NULL;}
-            if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);    compact_P = NULL;}
+            if(compact_Cell) {gizmo_gpu_free_shared(compact_Cell); compact_Cell = NULL;}
+            if(compact_P)    {gizmo_gpu_free_shared(compact_P);    compact_P = NULL;}
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "radiative chemistry: could not stage %d cells (%.1f MB); "
@@ -343,8 +343,8 @@ void rt_update_chemistry(void)
         }
         gpu_particles_arena_invalidate(); /* host P/CellP scattered; arena stale */
 
-        if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
-        if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+        if(compact_Cell) {gizmo_gpu_free_shared(compact_Cell);}
+        if(compact_P)    {gizmo_gpu_free_shared(compact_P);}
 
     } else if(N_active > 0)
     { /* CPU path: OpenMP-parallel dispatch (fallback for small N on GPU builds) */

@@ -4293,16 +4293,16 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         }
         if((!use_dev_csr && (!d_offsets || !d_neighbors || !d_active)) || (!use_direct_cellp && !d_out)
            || (need_wakeup_stage && (!d_TimeBinActive || !d_NeedToWakeup))) {
-            if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
-            if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
-            if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
+            if(d_out)           {gizmo_gpu_free_shared(d_out);}
+            if(d_NeedToWakeup)  {gizmo_gpu_free_shared(d_NeedToWakeup);}
+            if(d_TimeBinActive) {gizmo_gpu_free_shared(d_TimeBinActive);}
             if(!use_dev_csr) {
-                if(d_active)        {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
-                if(d_neighbors)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);}
-                if(d_offsets)       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);}
+                if(d_active)        {gizmo_gpu_free_shared(d_active);}
+                if(d_neighbors)     {gizmo_gpu_free_shared(d_neighbors);}
+                if(d_offsets)       {gizmo_gpu_free_shared(d_offsets);}
             }
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-            if(d_ismdc)         {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ismdc);}
+            if(d_ismdc)         {gizmo_gpu_free_shared(d_ismdc);}
 #endif
             char msg[256];
             snprintf(msg, sizeof(msg),
@@ -4953,16 +4953,16 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 
     /* Cleanup SharedSpace (P/CellP owned by arena — do NOT free here). */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-    if(d_ismdc) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ismdc); }
+    if(d_ismdc) { gizmo_gpu_free_shared(d_ismdc); }
 #endif
     if(!host_zero_copy) {
-        if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
-        if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
-        if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
+        if(d_out)           {gizmo_gpu_free_shared(d_out);}
+        if(d_NeedToWakeup)  {gizmo_gpu_free_shared(d_NeedToWakeup);}
+        if(d_TimeBinActive) {gizmo_gpu_free_shared(d_TimeBinActive);}
         if(!use_dev_csr) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);
+            gizmo_gpu_free_shared(d_active);
+            gizmo_gpu_free_shared(d_neighbors);
+            gizmo_gpu_free_shared(d_offsets);
         }
     }
     if(!exec_on_host) {gpu_particles_arena_invalidate();}
@@ -5012,9 +5012,9 @@ void transport_gradients_evaluate_gpu(
         d_neighbors = (int *)     gizmo_gpu_alloc_shared(d_neighbors_bytes, NULL);
         d_active    = (int *)     gizmo_gpu_alloc_shared(d_active_bytes, NULL);
         if(!d_offsets || !d_neighbors || !d_active) {
-            if(d_active)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
-            if(d_neighbors) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);}
-            if(d_offsets)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);}
+            if(d_active)    {gizmo_gpu_free_shared(d_active);}
+            if(d_neighbors) {gizmo_gpu_free_shared(d_neighbors);}
+            if(d_offsets)   {gizmo_gpu_free_shared(d_offsets);}
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "transport_gradients_evaluate_gpu: could not stage CSR (%.1f MB) for %d active cells",
@@ -5191,9 +5191,9 @@ void transport_gradients_evaluate_gpu(
     }
 
     if(!host_zero_copy) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);
+        gizmo_gpu_free_shared(d_active);
+        gizmo_gpu_free_shared(d_neighbors);
+        gizmo_gpu_free_shared(d_offsets);
     }
     if(!exec_on_host) {gpu_particles_arena_invalidate();}
 }

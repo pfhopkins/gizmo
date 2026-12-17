@@ -271,9 +271,9 @@ void nuclear_parent_routine(void)
     }
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
-    if(burn_map)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(burn_map);}
-    if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
-    if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+    if(burn_map)     {gizmo_gpu_free_shared(burn_map);}
+    if(compact_Cell) {gizmo_gpu_free_shared(compact_Cell);}
+    if(compact_P)    {gizmo_gpu_free_shared(compact_P);}
 
   } else
 #endif

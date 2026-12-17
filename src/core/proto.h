@@ -754,6 +754,10 @@ extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
 extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
 extern "C" size_t gizmo_gpu_device_cache_bytes(void);    /* bytes kept for reuse (free on demand) */
+extern "C" void  gizmo_gpu_note_foreground_growth_demand(size_t planned_bytes); /* record foreground planner's bounded peak replacement demand for ML deferral admission */
+extern "C" size_t gizmo_gpu_shared_issued_bytes(void);   /* live tracked SharedSpace bytes across gizmo_gpu_alloc_shared / gpu_particles_uvm_alloc */
+extern "C" size_t gizmo_gpu_planned_fg_growth_bytes(void); /* effective planned foreground replacement growth bound */
+extern "C" unsigned long long gizmo_gpu_device_pressure_drain_count(void); /* count of synchronous OOM/pressure cache drains */
 extern "C" void  gizmo_gpu_copy_staging_release(void);   /* releases that buffer (teardown) */
 extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes);   /* host and device-only memory (waits for all device work first) */
 /* 1 when the particle storage is CUDA managed memory, which MPI must not receive into directly: such receives go
