@@ -2925,8 +2925,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     bool want = false;
                     if(cand_ok) {
                         g_neural_oor_streak[slot_id] = 0;
-                        want = (!use_active && wins_since >= 32) ||
-                               (wins_since >= 64 && ((ctr_drift > 0.15 * r_ref) || (wins_since >= 256)));
+                        want = (wins_since >= 64) && ((ctr_drift > 0.15 * r_ref) || !use_active || (wins_since >= 256));
                     } else if(has_pub) {
                         g_neural_oor_streak[slot_id]++;
                         want = (g_neural_oor_streak[slot_id] >= 16) && (wins_since >= 64);
@@ -3713,31 +3712,43 @@ void ml_deep_orbit_open_windows(void)
 
     /* Symmetric 2nd-order Wisdom-Holman per-star residual half-kicks for externally-accelerated
      * short coherent encounter windows (|a_ext| >= 0.015 * a_scale, a_scale * dk_tot <= 0.65 * v_scale).
-     * Centered over the full promoted cohort (exact net momentum cancellation, zero extra tree walks). */
+     * Centered over the full promoted cohort (exact net momentum cancellation, zero extra tree walks).
+     * Pre-gate by rank-identical short_coherent_win BEFORE evaluating per-member endpoint forces so
+     * isolated/long windows skip millions of unused host evaluations and the Allreduce cleanly. */
     if(g_opening_com_count > 0 && std::isfinite(dk_tot)) {
-        double local_r[DO_MAX_PEAKS][3]{}, global_r[DO_MAX_PEAKS][3]{};
-        for(auto &me : g_members) {
-            const int pk = me.peak_id;
-            if(pk < 0 || pk >= g_opening_com_count || g_opening_com[pk].count == 0.0) {continue;}
-            me.opening_residual = endpoint_force_residual(pk, me.x0, g_peaks[pk].ctr, me.a0_exact);
-            for(int d = 0; d < 3; d++) {local_r[pk][d] += P[me.pidx].Mass * me.opening_residual[d];}
-        }
-        MPI_Allreduce(local_r, global_r, g_opening_com_count * 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        Vec3<double> mean_r[DO_MAX_PEAKS]{};
+        bool want_res[DO_MAX_PEAKS] = {false};
+        bool any_want_res = false;
         for(int pk = 0; pk < g_opening_com_count; pk++) {
             const double mass = g_opening_com[pk].mass;
             if(!(mass > 0.0) || !std::isfinite(mass)) {continue;}
-            mean_r[pk] = Vec3<double>{global_r[pk][0] / mass, global_r[pk][1] / mass, global_r[pk][2] / mass};
             const bool short_coherent_win = (g_opening_com[pk].substep_mass_fraction[0] >= 0.85)
                                          && (g_peaks[pk].a_scale > 0.0) && (g_peaks[pk].v_scale > 0.0)
                                          && (g_opening_com[pk].accel.norm() >= 0.015 * g_peaks[pk].a_scale)
                                          && (g_peaks[pk].a_scale * dk_tot <= 0.65 * g_peaks[pk].v_scale);
-            g_opening_com[pk].opening_residual_valid = short_coherent_win && finite_vector(mean_r[pk]);
+            want_res[pk] = short_coherent_win;
+            if(short_coherent_win) {any_want_res = true;}
         }
-        for(auto &me : g_members) {
-            const int pk = me.peak_id;
-            me.opening_residual = (pk >= 0 && pk < g_opening_com_count && g_opening_com[pk].opening_residual_valid)
-                ? (me.opening_residual - mean_r[pk]) : Vec3<double>{};
+        if(any_want_res) {
+            double local_r[DO_MAX_PEAKS][3]{}, global_r[DO_MAX_PEAKS][3]{};
+            for(auto &me : g_members) {
+                const int pk = me.peak_id;
+                if(pk < 0 || pk >= g_opening_com_count || !want_res[pk] || g_opening_com[pk].count == 0.0) {continue;}
+                me.opening_residual = endpoint_force_residual(pk, me.x0, g_peaks[pk].ctr, me.a0_exact);
+                for(int d = 0; d < 3; d++) {local_r[pk][d] += P[me.pidx].Mass * me.opening_residual[d];}
+            }
+            MPI_Allreduce(local_r, global_r, g_opening_com_count * 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            Vec3<double> mean_r[DO_MAX_PEAKS]{};
+            for(int pk = 0; pk < g_opening_com_count; pk++) {
+                if(!want_res[pk]) {continue;}
+                const double mass = g_opening_com[pk].mass;
+                mean_r[pk] = Vec3<double>{global_r[pk][0] / mass, global_r[pk][1] / mass, global_r[pk][2] / mass};
+                g_opening_com[pk].opening_residual_valid = finite_vector(mean_r[pk]);
+            }
+            for(auto &me : g_members) {
+                const int pk = me.peak_id;
+                me.opening_residual = (pk >= 0 && pk < g_opening_com_count && g_opening_com[pk].opening_residual_valid)
+                    ? (me.opening_residual - mean_r[pk]) : Vec3<double>{};
+            }
         }
     }
 

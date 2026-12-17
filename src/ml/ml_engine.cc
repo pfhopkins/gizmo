@@ -489,6 +489,8 @@ void ml_engine_enqueue_train_task(int slot_id,
     qt.valid = true;
 }
 
+static bool ml_engine_dag_is_inflight(void);
+
 static bool ml_engine_submit_async_train_impl(int slot_id,
                                               const MLForceSample *h_samples, int n_samples,
                                               const double ctr[3], const double v_ctr[3], const double a0[3],
@@ -500,11 +502,13 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
 bool ml_engine_dispatch_idle_tasks(int phase_id)
 {
     ml_engine_poll_and_publish();
-    if(g_job_inflight) {return false;}
+    (void)ml_engine_dag_poll();
+    if(g_job_inflight || ml_engine_dag_is_inflight()) {return false;}
     if(ml_engine_num_operators() > 0 && ml_engine_dag_dispatch(phase_id, false)) {
         g_stat_idle_dispatches++;
         return true;
     }
+    if(g_job_inflight || ml_engine_dag_is_inflight()) {return false;}
 
     /* Priority + aging selection across queued tasks with conservative p25 duration budgeting. */
     constexpr int min_chunk = 4;
@@ -720,7 +724,8 @@ bool ml_engine_submit_async_train(int slot_id,
     if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
     if(!g_inited) {ml_engine_init();}
     ml_engine_poll_and_publish();
-    if(g_job_inflight) {
+    (void)ml_engine_dag_poll();
+    if(g_job_inflight || ml_engine_dag_is_inflight()) {
         g_stat_jobs_skipped_busy++;
         return false;
     }
@@ -752,7 +757,8 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
     if(slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS || !h_samples || n_samples < 16 || n_adam_steps <= 0) {return false;}
 
     ml_engine_poll_and_publish();
-    if(g_job_inflight) {
+    (void)ml_engine_dag_poll();
+    if(g_job_inflight || ml_engine_dag_is_inflight()) {
         g_stat_jobs_skipped_busy++;
         return false;
     }
@@ -3409,6 +3415,11 @@ static void ml_dag_finish_inflight_quantum(void)
 
 } /* anonymous namespace */
 
+static bool ml_engine_dag_is_inflight(void)
+{
+    return g_dag_inflight_gslot >= 0;
+}
+
 void ml_engine_dag_reset(void)
 {
     if(g_train_space && g_dag_inflight_gslot >= 0) {
@@ -3491,6 +3502,7 @@ bool ml_engine_dag_poll(void)
         if(st == GIZMO_GPU_EVENT_NOT_READY) {return false;}
         if(st == GIZMO_GPU_EVENT_ERROR) {
             const int gs = g_dag_inflight_gslot;
+            if(g_train_space) {g_train_space->fence();}
             g_dag_end_ev_recorded   = false;
             g_dag_timing_valid      = false;
             g_dag_inflight_had_init = false;
@@ -3506,8 +3518,9 @@ bool ml_engine_dag_poll(void)
 
 bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 {
+    ml_engine_poll_and_publish();
     (void)ml_engine_dag_poll();
-    if(g_dag_inflight_gslot >= 0) {return false;} /* strictly 1 active training slot at a time */
+    if(g_job_inflight || g_dag_inflight_gslot >= 0) {return false;} /* strictly 1 active training job on g_train_space */
     if(!g_gen_pools_alloc) {
         if(!ml_engine_alloc_generic_pools()) {return false;}
     }
@@ -3600,6 +3613,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         const bool ok_train = ml_engine_train_generic_quantum_device(
             ds.op_id, ds.slot_id, q_steps, do_init, ds.active_req.warm_start != 0, aux_ptr, sync_now);
         if(!ok_train) {
+            if(g_train_space) {g_train_space->fence();}
             ml_dag_fail_chain(ds, ML_DAG_TRAIN_QUANTUM);
             return true;
         }
@@ -4580,6 +4594,12 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
     if(spec.arch.max_width > ML_MAX_ONLINE_WIDTH || spec.arch.n_layers > ML_MAX_LAYERS) {return false;}
     if(spec.arch.n_aux > 0 && aux_host == nullptr) {return false;}
     if(!init_weights && !st.work_initialized) {return false;}
+    const uint32_t start_adam_t = init_weights
+        ? ((warm_start && st.active_pub_buf >= 0 && st.active_pub_buf < ML_SLOT_BUFFERS && st.pub_opt_valid)
+               ? ((st.pub_adam_t > 0u) ? st.pub_adam_t : 1u)
+               : 0u)
+        : st.work_adam_t;
+    if(start_adam_t > UINT32_MAX - (uint32_t)n_steps) {return false;}
 
     const ExecSpace &exec = *g_train_space;
     const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
