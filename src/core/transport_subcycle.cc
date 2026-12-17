@@ -338,7 +338,7 @@ int transport_subcycle_keep_topology(void)
      * eligibility epoch. It can only remove gas rows. Empty selections are
      * still provable when the builder found no ineligible active gas. */
     const bool eligibility_proven = gizmo_sym_all_active_gas_eligible;
-#ifdef SINK_PARTICLES
+#if defined(SINK_PARTICLES) || (defined(GRAIN_FLUID) && defined(GRAIN_BACKREACTION))
     if(eligibility_proven && gizmo_sym_num_active == 0) {
 #else
     if(eligibility_proven) {
@@ -1649,13 +1649,8 @@ static void transport_level_assign(void)
         }
     }
     int touched_oom = 0;
-    /* A rank with no later-round need can still be raised by a peer. Defer
-     * later-round scratch until the collective result when starting at one. */
-    if(All.Transport_Subcycle_N > 1) {
-        try {g_level_touched_rows.resize((size_t)n_rows);}
-        catch(const std::bad_alloc &) {touched_oom = 1;}
-    }
-    const bool started_at_one = All.Transport_Subcycle_N <= 1;
+    try {g_level_touched_rows.resize((size_t)n_rows);}
+    catch(const std::bad_alloc &) {touched_oom = 1;}
     int need_in[3] = {need_max_local, need_failed || gizmo_controlled_stop_local_reason() != nullptr, touched_oom};
     int need_out[3] = {1, 0, 0};
     MPI_Allreduce(need_in, need_out, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -1674,11 +1669,6 @@ static void transport_level_assign(void)
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
 #endif
-    if(started_at_one && n_sub > 1) {
-        try {g_level_touched_rows.resize((size_t)n_rows);}
-        catch(const std::bad_alloc &) {touched_oom = 1;}
-        MPI_Allreduce(&touched_oom, &need_out[2], 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    }
     if(n_sub <= 1 || need_out[2]) {
         g_level_touched_rows.clear();
         transport_level_gpu_end(keep_gpu_csr ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
