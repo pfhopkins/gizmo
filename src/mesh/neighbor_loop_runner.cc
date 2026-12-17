@@ -4895,7 +4895,7 @@ static void *mode_d_pool_take(int k, long long bytes, const char *label, long lo
         pool.row[k] = nullptr; pool.row_bytes[k] = 0;
         return p;
     }
-    gizmo_gpu_free_device(pool.row[k]); pool.row[k] = nullptr; pool.row_bytes[k] = 0;
+    gizmo_gpu_free_device_unfenced(pool.row[k]); pool.row[k] = nullptr; pool.row_bytes[k] = 0;
     void *p = gizmo_gpu_alloc_device((size_t) bytes, label);
     *got = p ? bytes : 0;
     return p;
@@ -4915,7 +4915,7 @@ static void mode_d_lease_pool_release(void)
     int any = (pool.arena != nullptr);
     for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {any |= (pool.row[k] != nullptr);}
     if(!any) {return;}
-    Kokkos::fence("mode_d_lease_pool_release");
+    gx_fence_ngl_streams("mode_d_lease_pool_release");
     for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {gizmo_gpu_free_device_unfenced(pool.row[k]);}
     gizmo_gpu_free_device_unfenced(pool.arena);
     pool = ModeDLeasePool{};
