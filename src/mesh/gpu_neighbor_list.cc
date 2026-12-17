@@ -22,7 +22,6 @@
 /* GPU All mirror: per-TU managed pointer to shared UVM allocation. */
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
-#include <Kokkos_Sort.hpp>
 #include "../system/gpu_particles_arena.h"
 #include "../core/timestep_functions.h"   /* DriftKickTableView for the walk widening */
 
@@ -65,7 +64,7 @@ static void gx_walk_drift_tables_refresh(void)
 #include "../domain/domain_key_functions.h"  /* the one position -> integer coordinate mapping */
 #include "../gravity/ags_functions.h"        /* the AGS inputs of the after-drift reach rule */
 #include "../core/predict_functions.h"       /* box_wrap_position_to_primary_image */
-/* <Kokkos_Sort.hpp> included above gpu_particles_arena.h so gizmo_gpu_sort_by_key is available. */
+#include <Kokkos_Sort.hpp>
 #include <type_traits>
 #include <cstdarg>
 #include <stdexcept>
@@ -1255,8 +1254,8 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
                 /* The sort allocates its own working space; a refusal of it is a refused allocation like any other
                  * (a typed one, std::bad_alloc), its size known only by the allowance. */
                 try {
-                    gizmo_gpu_sort_by_key(Exec(), Kokkos::subview(key, std::make_pair(0, num_members)),
-                                          Kokkos::subview(member, std::make_pair(0, num_members)), Morton128Less{});
+                    Kokkos::Experimental::sort_by_key(Exec(), Kokkos::subview(key, std::make_pair(0, num_members)),
+                                                      Kokkos::subview(member, std::make_pair(0, num_members)), Morton128Less{});
                     Exec().fence();
                 } catch(const std::bad_alloc &) {
                     throw SidxAllocationRefused((size_t)num_members * SIDX_SORT_BYTES_PER_MEMBER,

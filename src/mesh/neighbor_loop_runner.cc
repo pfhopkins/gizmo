@@ -5105,6 +5105,34 @@ static int mode_d_batch_grow(ModeDCallLease *lease, int m, long long c, size_t q
     return 0;
 }
 
+/* Single-source peak Mode D replacement growth bound (maximum round arena + both received batches)
+ * for a given query/reply envelope pair. Shared by the runtime planner and the pre-call bound so
+ * background GPU work admitted before the first Mode D call (or before a larger-record spec runs)
+ * always reserves the same worst-case replacement footprint. */
+static size_t mode_d_workspace_growth_bytes_for(size_t query_bytes, size_t reply_bytes)
+{
+    if(NTask <= 1) {return 0u;}
+    const size_t room = GX_MODE_D_STAGING_MAX_MESSAGE_BYTES - sizeof(ModeDSegmentHeader);
+    if(query_bytes == 0 || reply_bytes == 0 || query_bytes > room || reply_bytes > room) {return 0u;}
+    const long long pair_bytes  = (long long) query_bytes + (long long) reply_bytes;
+    const long long chunk_bytes = (long long) comm_chunk_bytes();
+    const long long envelopes_per_round = chunk_bytes / pair_bytes;
+    const long long index_limit = (long long) INT_MAX / NODELISTLENGTH;
+    const long long cap_lim = (envelopes_per_round < index_limit) ? envelopes_per_round : index_limit;
+    const size_t larger = (query_bytes > reply_bytes) ? query_bytes : reply_bytes;
+    const long long seg_records = (long long) (room / larger);
+    long long max_arena_off[MODE_D_ARENA_ROWS];
+    const long long max_arena_b = (cap_lim > 0)
+                                ? mode_d_arena_layout(cap_lim, query_bytes, reply_bytes, max_arena_off) : 0LL;
+    const long long lanes = gizmo_gpu_lane_count();
+    const long long feed = (lanes > seg_records) ? lanes : seg_records;
+    const long long max_batch_b = mode_d_checked_product(2LL * feed, pair_bytes);
+    const long long planned_growth_b = (max_arena_b > 0 && max_batch_b > 0)
+                                     ? mode_d_checked_sum(max_arena_b, max_batch_b)
+                                     : ((max_arena_b > 0) ? max_arena_b : ((max_batch_b > 0) ? max_batch_b : 0LL));
+    return (planned_growth_b > 0) ? (size_t) planned_growth_b : 0u;
+}
+
 /* Size a Mode D call.  Returns 0 and fills *plan, or names (in *why) the first bound the call does not meet.
  * Rank-local: the active count differs between ranks, so the verdict is voted.  One task sizes nothing. */
 static int mode_d_workspace_plan(long long num_active, size_t query_bytes, size_t reply_bytes,
@@ -5129,19 +5157,9 @@ static int mode_d_workspace_plan(long long num_active, size_t query_bytes, size_
     plan->arena_min_envelopes = (num_active > 0) ? plan->worst_envelopes_per_active : 0;
     const size_t larger = (query_bytes > reply_bytes) ? query_bytes : reply_bytes;
     plan->segment_records = (long long) (room / larger);
-    /* Feed the planner's bounded peak replacement demand (max round arena + both received batches)
-     * into ML deferral admission so background quanta are withheld before ordinary Mode D growth
-     * can exhaust HBM and trigger a synchronous pressure drain (S0-06). */
-    long long max_arena_off[MODE_D_ARENA_ROWS];
-    const long long max_arena_b = mode_d_arena_layout(plan->arena_capacity_limit, query_bytes, reply_bytes, max_arena_off);
-    const long long lanes = gizmo_gpu_lane_count();
-    const long long feed = (lanes > plan->segment_records) ? lanes : plan->segment_records;
-    const long long max_batch_b = mode_d_checked_product(2LL * feed, pair_bytes);
-    const long long planned_growth_b = (max_arena_b > 0 && max_batch_b > 0)
-                                     ? mode_d_checked_sum(max_arena_b, max_batch_b)
-                                     : ((max_arena_b > 0) ? max_arena_b : ((max_batch_b > 0) ? max_batch_b : 0LL));
+    const size_t planned_growth_b = mode_d_workspace_growth_bytes_for(query_bytes, reply_bytes);
     if(planned_growth_b > 0) {
-        gizmo_gpu_note_foreground_growth_demand((size_t) planned_growth_b);
+        gizmo_gpu_note_foreground_growth_demand(planned_growth_b);
     }
     return 0;
 }
@@ -9169,7 +9187,7 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
                                      KOKKOS_LAMBDA(int k) {key_scratch[k] = slot_idx_dev[k];});
                 Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> key_sub(key_scratch, (size_t) m);
                 Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> live_sub(live0 + base, (size_t) m);
-                gizmo_gpu_sort_by_key(exec, key_sub, live_sub);
+                Kokkos::Experimental::sort_by_key(exec, key_sub, live_sub);
                 exec_dirty = 1;
                 sorted_ok = 1;
             } catch(...) {
@@ -10439,4 +10457,97 @@ template void run_neighbor_loop<GrainBackrxSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<GrainRTGasSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<GrainRTGrainSpec>(const neighbor_loop_args&);
 #endif
+
+template <typename Spec>
+static inline void mode_d_bound_consider(size_t &best)
+{
+    const size_t b = mode_d_workspace_growth_bytes_for(
+        sizeof(NlrQueryEnvelope<typename Spec::ActiveData>),
+        sizeof(NlrReplyEnvelope<typename Spec::AccumData>));
+    if(b > best) {best = b;}
+}
+
+/* Conservative pre-call peak replacement bound across every compiled Mode D spec, derived from
+ * the exact same workspace sizing formula used by mode_d_workspace_plan(). Keeps the deferral
+ * admission gate accurate before the first Mode D call or before any larger/smaller-record spec. */
+extern "C" size_t nlr_mode_d_workspace_growth_bound(void)
+{
+    if(NTask <= 1) {return 0u;}
+    size_t best = 0u;
+#ifdef SINK_PARTICLES
+    mode_d_bound_consider<SinkEnv1Spec>(best);
+    mode_d_bound_consider<SinkFeedSpec>(best);
+    mode_d_bound_consider<SinkSwkSpec>(best);
+#if defined(SINK_GRAVACCRETION) && (SINK_GRAVACCRETION == 0)
+    mode_d_bound_consider<SinkEnv2Spec>(best);
+#endif
+#endif
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    mode_d_bound_consider<AgsDensitySpec>(best);
+    mode_d_bound_consider<AgsForceSpec>(best);
+#endif
+    mode_d_bound_consider<DensitySpec>(best);
+#ifdef GALSF_FB_MECHANICAL
+    mode_d_bound_consider<MechFBSpec>(best);
+#endif
+#ifdef GALSF_FB_THERMAL
+    mode_d_bound_consider<ThermalFBSpec>(best);
+#endif
+#ifdef HYDRO_VOLUME_CORRECTIONS
+    mode_d_bound_consider<CellcorrectionsSpec>(best);
+#endif
+    mode_d_bound_consider<GradientsSpec>(best);
+#ifdef MHD_CONSTRAINED_GRADIENT
+    mode_d_bound_consider<GradientsIterSpec>(best);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    mode_d_bound_consider<TransportGradientsSpec>(best);
+#endif
+    mode_d_bound_consider<HydroForceSpec>(best);
+#ifdef GALSF_FB_FIRE_RT_LOCALRP
+    mode_d_bound_consider<RadFBRPSpec>(best);
+#endif
+#ifdef DM_DISPERSION_LOOP_ACTIVE
+    mode_d_bound_consider<DMDispersionSpec>(best);
+#endif
+#if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#ifdef CBE_INTEGRATOR_OWN_MESH
+    mode_d_bound_consider<CBEGradSpec>(best);
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    mode_d_bound_consider<CBERadGradSpec>(best);
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    mode_d_bound_consider<CbeRadAmbientGatherSpec>(best);
+    mode_d_bound_consider<CbeRadGasReturnSpec>(best);
+#ifdef RT_SOURCE_INJECTION
+    mode_d_bound_consider<CbeRadSourceNormSpec>(best);
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    mode_d_bound_consider<CbeGasGradLimitSpec>(best);
+#endif
+#ifdef RT_SOURCE_INJECTION
+    mode_d_bound_consider<RtSrcInjectionSpec>(best);
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    mode_d_bound_consider<RtSrcInjectionOnewaySpec>(best);
+#endif
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+    mode_d_bound_consider<DiffFilterSpec>(best);
+    mode_d_bound_consider<DynDiffSpec>(best);
+#endif
+#ifdef DM_FUZZY
+    mode_d_bound_consider<DMGradSpec>(best);
+#endif
+#if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && defined(GRAIN_BACKREACTION)
+    mode_d_bound_consider<GrainBackrxSpec>(best);
+#endif
+#if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+    mode_d_bound_consider<GrainRTGasSpec>(best);
+    mode_d_bound_consider<GrainRTGrainSpec>(best);
+#endif
+    return best;
+}
 

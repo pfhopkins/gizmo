@@ -1061,9 +1061,6 @@ extern "C" int gizmo_particle_storage_is_host_resident(void)
    call site into a different bucket. */
 extern "C" void gizmo_gpu_device_cache_drain(void);
 static int device_cache_drain_any(void);
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-static void device_note_pressure_drain(void);
-#endif
 
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
@@ -1091,9 +1088,6 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-        device_note_pressure_drain();
-#endif
         if(trimmed)
         {
             p = try_alloc_once(&direct_uvm);
@@ -1205,17 +1199,9 @@ static std::vector<std::pair<void *, SharedIssuedMeta>> g_shared_deferred_frees;
 static size_t g_device_deferred_bytes = 0;
 static size_t g_device_reserved_deferral_cap = 0; /* per-quantum reserved deferral cap pinned at dispatch admission (<= rank_hbm/4) */
 static size_t g_planned_fg_growth_bytes = 0;      /* high-water bounded foreground replacement demand (e.g. Mode D arena + batches) */
-static unsigned long long g_device_pressure_drains = 0; /* count of synchronous allocation-pressure drains */
 static int g_device_ml_hooks_registered = 0;
 #endif
 static int    g_device_cache_closed = 0;   /* after the release at teardown: pass through */
-static void device_note_pressure_drain(void)
-{
-#ifdef ML_NEURAL_POTENTIAL
-    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-    g_device_pressure_drains++;
-#endif
-}
 
 static int device_cache_class(size_t nbytes)
 {
@@ -1420,9 +1406,6 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-        device_note_pressure_drain();
-#endif
         if(trimmed)
         {
             try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
@@ -1603,38 +1586,6 @@ extern "C" void gizmo_gpu_note_foreground_growth_demand(size_t planned_bytes)
 #endif
 }
 
-extern "C" size_t gizmo_gpu_shared_issued_bytes(void)
-{
-#ifdef DEVICE_CACHE_ENABLED
-    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-    return g_shared_issued_bytes;
-#else
-    return 0;
-#endif
-}
-
-extern "C" size_t gizmo_gpu_planned_fg_growth_bytes(void)
-{
-#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
-    const size_t chunk_b = comm_chunk_bytes();
-    const size_t default_floor = (NTask > 1) ? ((chunk_b <= SIZE_MAX / 3u) ? (3u * chunk_b) : SIZE_MAX) : 0u;
-    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-    return std::max(g_planned_fg_growth_bytes, default_floor);
-#else
-    return 0;
-#endif
-}
-
-extern "C" unsigned long long gizmo_gpu_device_pressure_drain_count(void)
-{
-#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
-    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-    return g_device_pressure_drains;
-#else
-    return 0ULL;
-#endif
-}
-
 #if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
 static inline size_t sat_add_size(size_t a, size_t b)
 {
@@ -1642,29 +1593,29 @@ static inline size_t sat_add_size(size_t a, size_t b)
 }
 #endif
 
-/* Pre-dispatch headroom gate for non-explicit ML background work (S0-06): accounts for BOTH
+/* Pre-dispatch headroom gate for non-explicit ML background work: accounts for BOTH
  * currently live retireable foreground buffers (large DeviceSpace, SharedSpace, and slab-cache
- * overflow) AND peak foreground replacement growth (existing live buffers PLUS the foreground
- * planner's bounded replacement demand, e.g. Mode-D arena + received batches even on first call).
- * When admitted, pins g_device_reserved_deferral_cap (<= rank_hbm/4) for the lifetime of the
- * quantum so transient free-HBM dips from foreground replacement growth never force an ordinary
- * old-buffer free to fall through to a stream-syncing cudaFree/hipFree, and withholds admission
- * near the memory limit before ordinary growth can trigger a synchronous pressure drain. */
+ * overflow) AND peak foreground replacement growth (existing live buffers PLUS the conservative
+ * peak Mode D workspace replacement bound across all compiled specs, raised by any larger
+ * runtime planner report). When admitted, pins g_device_reserved_deferral_cap (<= rank_hbm/4)
+ * for the lifetime of the quantum so transient free-HBM dips from foreground replacement growth
+ * never force an ordinary old-buffer free to fall through to a stream-syncing cudaFree/hipFree,
+ * and withholds admission near the memory limit before ordinary growth can trigger a synchronous
+ * pressure drain. */
 extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
 {
 #if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
     size_t free_b = 0, tot_b = 0;
     if(gizmo_gpu_device_memory(&free_b, &tot_b) == 0 || tot_b == 0) {return 0;}
     const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
-    const size_t chunk_b = comm_chunk_bytes();
-    const size_t default_floor = (NTask > 1) ? ((chunk_b <= SIZE_MAX / 3u) ? (3u * chunk_b) : SIZE_MAX) : 0u;
+    const size_t pre_call_bound = nlr_mode_d_workspace_growth_bound();
     std::lock_guard<std::mutex> guard(g_device_cache_mutex);
     if(g_device_cache_closed) {return 0;}
     const size_t overflow_possible = (g_device_cache_issued_bytes > DEVICE_CACHE_CAP)
                                    ? (g_device_cache_issued_bytes - DEVICE_CACHE_CAP) : 0u;
     const size_t live_retire_b = sat_add_size(sat_add_size(g_device_large_issued_bytes, g_shared_issued_bytes),
                                               overflow_possible);
-    const size_t planned_growth_b = std::max(g_planned_fg_growth_bytes, default_floor);
+    const size_t planned_growth_b = std::max(g_planned_fg_growth_bytes, pre_call_bound);
     const size_t peak_growth_b = sat_add_size(sat_add_size(g_device_large_issued_bytes, g_shared_issued_bytes),
                                               planned_growth_b);
     const size_t min_free_floor = tot_b / 6u;
@@ -1725,9 +1676,6 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
             (void) transport_substep_geom_pool_trim_if_idle();
             (void) gpu_let_install_ring_trim_if_idle();
             gizmo_gpu_device_cache_drain();
-#ifdef ML_NEURAL_POTENTIAL
-            {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_pressure_drains++;}
-#endif
             p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         }
         if(p) {
@@ -1754,9 +1702,6 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         (void) transport_substep_geom_pool_trim_if_idle();
         (void) gpu_let_install_ring_trim_if_idle();
         gizmo_gpu_device_cache_drain();
-#ifdef ML_NEURAL_POTENTIAL
-        {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_pressure_drains++;}
-#endif
         p = device_alloc_plain(nbytes, label);
     }
     /* this address may once have held a class-size block released without this function: it is not one now */
