@@ -68,9 +68,18 @@ int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such
 int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
 int g_off_vol_censored = 0;       /* g_E_off_last came from a volume-aborted probe (never use as measured off-rate) */
 int g_vol_censored_nogain_trees = 0; /* consecutive mapped trees with !(saved > g_B_all) under a volume-censored baseline */
-static inline int srm_release_initial(void) { return !gizmo_gpu_memory_is_host_coherent() ? 4 : 2; }
-static inline int srm_release_factor(void)  { return !gizmo_gpu_memory_is_host_coherent() ? 4 : 2; }
-static inline int srm_release_max(void)     { return !gizmo_gpu_memory_is_host_coherent() ? 1024 : 16; }
+static int g_srm_discrete_hbm_world = -1;
+static inline int srm_discrete_hbm_world(void)
+{
+    if(g_srm_discrete_hbm_world < 0) {
+        int local = !gizmo_gpu_memory_is_host_coherent();
+        MPI_Allreduce(&local, &g_srm_discrete_hbm_world, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    }
+    return g_srm_discrete_hbm_world;
+}
+static inline int srm_release_initial(void) { return srm_discrete_hbm_world() ? 4 : 2; }
+static inline int srm_release_factor(void)  { return srm_discrete_hbm_world() ? 4 : 2; }
+static inline int srm_release_max(void)     { return srm_discrete_hbm_world() ? 1024 : 16; }
 int g_vol_censored_release_backoff = 0; /* initialized lazily via srm_release_initial() */
 int g_vol_censored_released = 0;  /* 1 after releasing a volume-censored latch, until an unmapped tree completes cleanly */
 double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
@@ -1457,6 +1466,7 @@ void source_reach_map_build(int usable)
     g_valid = 0;
     g_now_ti = -1;
     const double t_call = MPI_Wtime();
+    if(g_vol_censored_release_backoff <= 0) {g_vol_censored_release_backoff = srm_release_initial();}
     const long tree_gen = force_treebuild_generation();
     if(tree_gen != g_last_tree_gen) {   /* rank-uniform: new tree topology (not a moment refresh); close the last tree's account */
         g_tb_local = (g_t_tree0 >= 0.0 && t_call > g_t_tree0) ? (t_call - g_t_tree0) : 0.0;
