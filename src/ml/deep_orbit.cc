@@ -891,6 +891,8 @@ static long long g_stat_op0_expand_ok = 0;
 static long long g_stat_op0_expand_rej = 0;
 #ifdef ML_NEURAL_POTENTIAL
 static long long g_stat_op1_dkd2_wins = 0;
+static uint64_t  g_last_failed_expand_sig = 0ULL;
+static bool      g_has_failed_expand_sig = false;
 #endif
 
 /* Persistent bounded device pools via SSOT ml_device_arena.h (LayoutRight, pinned host, WithoutInitializing). */
@@ -2351,7 +2353,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
      * inner+outer validation AND all encounter/COM-jerk window safeguards select a bin > best_b_cls.
      * On any rejection (including 0 peaks), restore pre-attempt state and fall back cleanly to the
      * exact classical census. */
-    const bool try_spec_ml = (best_b_ml > best_b_cls);
+    bool try_spec_ml = (best_b_ml > best_b_cls);
 #ifdef ML_NEURAL_POTENTIAL
     /* Single pre-attempt poll & read-only snapshot of all DO_MAX_PEAKS slots so neither
      * speculative expansion nor classical fallback can mutate ml_engine state mid-attempt. */
@@ -2414,6 +2416,18 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 MPI_Bcast(&pre_slot_neural[s], (int)sizeof(MLNeuralPotential), MPI_BYTE, owner, MPI_COMM_WORLD);
             }
         }
+    }
+    /* Rank-identical signature of published op0 generations: skip redundant speculative
+     * double-discoveries when the exact same model set already failed expansion. */
+    uint64_t expand_sig = 0xCBF29CE484222325ULL;
+    for(int s = 0; s < n_snap_slots; s++) {
+        const uint64_t v = (pre_slot_neural[s].valid != 0)
+            ? (uint64_t)((pre_slot_neural[s].generation << 1) | (pre_got_generic_op0[s] & 1))
+            : 0ULL;
+        expand_sig = (expand_sig ^ (v + (uint64_t)(s + 1) * 0x9E3779B97F4A7C15ULL)) * 0x100000001B3ULL;
+    }
+    if(try_spec_ml && best_b_cls > 0 && g_has_failed_expand_sig && expand_sig == g_last_failed_expand_sig) {
+        try_spec_ml = false;
     }
 #endif
     int best_b = 0;
@@ -2810,9 +2824,12 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 if(!spec_useful) {
                     /* ZERO globals were modified during speculation — cleanly fall back to classical census. */
                     g_stat_op0_expand_rej++;
+                    g_last_failed_expand_sig = expand_sig;
+                    g_has_failed_expand_sig = true;
                     continue;
                 }
                 /* Speculative attempt survived every collective gate and safeguard -> commit state. */
+                g_has_failed_expand_sig = false;
                 g_stat_op0_expand_ok++;
                 ml_expand_accepted = true;
                 ml_expand_q_cap = strict_q_cap;
@@ -2908,8 +2925,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     bool want = false;
                     if(cand_ok) {
                         g_neural_oor_streak[slot_id] = 0;
-                        /* Refine inactive models faster (16 wins) while keeping active models steady (64/256). */
-                        want = (!use_active && wins_since >= 16) ||
+                        want = (!use_active && wins_since >= 32) ||
                                (wins_since >= 64 && ((ctr_drift > 0.15 * r_ref) || (wins_since >= 256)));
                     } else if(has_pub) {
                         g_neural_oor_streak[slot_id]++;
@@ -4735,6 +4751,8 @@ void ml_deep_orbit_finalize(void)
 #ifdef ML_NEURAL_POTENTIAL
     g_op0_ring.clear();
     g_op0_ring.shrink_to_fit();
+    g_has_failed_expand_sig = false;
+    g_last_failed_expand_sig = 0ULL;
 #endif
 
     long long loc[10] = {g_stat_windows, g_stat_promoted_parts, g_stat_peaks_fit, g_stat_stragglers, g_stat_early_closes, g_stat_rej_r, g_stat_rej_rel, g_stat_fit_attempts, g_stat_fit_ok, g_stat_fit_rej_med};
