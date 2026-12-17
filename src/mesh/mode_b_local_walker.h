@@ -41,6 +41,100 @@
  * docstring there for the full audit table + per-Spec policy assignments. */
 #include "nlr_radius_policy.h"
 
+enum : uint16_t {
+    HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK       = 1u << 0,
+    HOST_WALK_SHADOW_FLAG_MODEB_FALLBACK      = 1u << 1,
+    HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH = 1u << 2,
+    HOST_WALK_SHADOW_FLAG_RT_SOURCE           = 1u << 3
+};
+
+struct HostWalkShadowParticle {
+    double Pos[3];
+    double Mass;
+    double Softening;
+    double KernelRadius;
+    integertime Ti_current;
+    MyFloat AgsZeta;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    MyFloat Vel[3];
+#endif
+    int16_t Type;
+    uint16_t Flags;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    double AgsKernelRadius;  /* Mode B radius policies can read this independently of Softening. */
+#endif
+};
+static_assert(sizeof(HostWalkShadowParticle) <= 96
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+              + 3 * sizeof(MyFloat)
+#endif
+              , "Host walk shadow must remain compact");
+
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+/* The stored velocity is the whole position step only in these configurations. */
+inline bool host_walk_shadow_has_straight_drift(const HostWalkShadowParticle &p)
+{
+#if defined(FREEZE_HYDRO) || defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) || \
+    defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME) || \
+    defined(BOX_BND_PARTICLES) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || \
+    defined(GENERAL_RELATIVITY)
+    (void)p;
+    return false;
+#else
+    if(p.Flags & HOST_WALK_SHADOW_FLAG_GRAV_FALLBACK) {return false;}
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    if(p.Type == 0) {return false;}
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    if(p.Type == 5) {return false;}
+#endif
+    return true;
+#endif
+}
+
+inline Vec3<double> host_walk_shadow_drift_position(const HostWalkShadowParticle &p, double dt)
+{
+    Vec3<double> pos{p.Pos[0], p.Pos[1], p.Pos[2]};
+    pos += Vec3<double>{p.Vel[0], p.Vel[1], p.Vel[2]} * dt;
+    for(int k = NUMDIMS; k < 3; k++) {pos[k] = 0;}
+    return pos;
+}
+#endif
+
+const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out);
+/* Scatter can leave Mass/Vel stale until writeback. Geometry and the drift clock stay current. */
+const HostWalkShadowParticle *host_walk_shadow_geometry_ptr(int *n_out);
+/* Compacts and sorts the caller's scratch list of move destinations. */
+void host_walk_shadow_update_after_rearrange(int *touched, int n_touched, int new_n_local);
+void host_walk_shadow_validate_count(int expected_n_local);
+HostWalkShadowParticle *host_walk_shadow_writable_ptr(int *n_out);
+int host_walk_shadow_is_populated(void);
+void host_walk_shadow_rebuild_all(void);
+void host_walk_shadow_ensure_built(void);
+void host_walk_shadow_update_device_indices(const int *idx, int n);
+/* At a quiescent layout change, new_n_local includes the entire initialized tail. */
+void host_walk_shadow_update_or_grow_indices(const int *idx, int n, int new_n_local);
+
+inline double host_walk_shadow_symmetric_radius(const HostWalkShadowParticle &p,
+                                                 mode_b_radius_policy_t policy)
+{
+    double ags = 0;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    ags = p.AgsKernelRadius;
+#endif
+    return nlr_symmetric_radius_from_fields(p.Type, p.KernelRadius, ags, p.Softening, policy);
+}
+
+inline const HostWalkShadowParticle *host_walk_shadow_mode_b_leaf(
+    const HostWalkShadowParticle *shadow, int n, int j, mode_b_radius_policy_t policy = 0)
+{
+    if(!shadow || j < 0 || j >= n) {return nullptr;}
+    const uint16_t f = shadow[j].Flags;
+    if(f & HOST_WALK_SHADOW_FLAG_MODEB_FALLBACK) {return nullptr;}
+    if((policy & MODE_B_RADIUS_FORCE_SOFTENING) && (f & HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH)) {return nullptr;}
+    return &shadow[j];
+}
+
 /* Returns the per-j symmetric radius to use under the given policy.
  * Returns 0 when SYMMETRIC should degenerate to ONEWAY for this j's type. */
 double mode_b_neighbor_symmetric_radius(int j, mode_b_radius_policy_t policy);
@@ -160,6 +254,14 @@ struct ModeBHostTreeView {
     int ntopleaves;
 };
 
+/* Compact query description shared by the host raw walk and the GPU leaf
+ * filter.  It deliberately contains no particle pointers: the canonical P /
+ * CellP storage is acquired by the GPU TU that consumes it. */
+struct ModeBDeviceQuery {
+    double pos[3];
+    double h_search;
+};
+
 struct ModeBHostTreeMutableView {
     ModeBHostNode *nodes;
     int *nextnode;
@@ -190,7 +292,7 @@ bool mode_b_host_tree_has_pinned_nodes(void);
  * standing-tree pointer maintenance (TreeRearrangeBatch); otherwise returns 0. */
 int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out);
 /* Lifecycle & incremental coherency hooks (all O(1) no-ops when the view is not active). */
-void mode_b_host_tree_invalidate(void);
+void mode_b_host_tree_invalidate(bool invalidate_particles = true);
 void mode_b_host_tree_free(void);
 void mode_b_host_tree_sync_node(int no);
 void mode_b_host_tree_sync_nodes(const int *nodes, int n);
@@ -271,6 +373,26 @@ void mode_b_walk_and_export(const double pos[3],
                             ModeBExportSink& sink,
                             double j_reach_scale = 1.0);
 
+/* Raw-leaf variant for device-resident particles.  It has the same tree and
+ * export traversal as mode_b_walk_and_export(), but every local leaf is
+ * appended (in walk order) without reading P[]/CellP[] or applying the stale
+ * particle envelope predicate. */
+void mode_b_walk_and_export_raw(const double pos[3],
+                                double h_q,
+                                unsigned int type_mask,
+                                int search_mode,
+                                mode_b_radius_policy_t radius_policy,
+                                std::vector<int>* cand_out,
+                                const ModeBTopleafMap& topleaf_map,
+                                ModeBExportSink& sink,
+                                double j_reach_scale = 1.0);
+
+void mode_b_local_neighbor_walk_raw(const double pos[3], double h_q,
+                                    unsigned int type_mask, int search_mode,
+                                    mode_b_radius_policy_t radius_policy,
+                                    std::vector<int>& out,
+                                    double j_reach_scale = 1.0);
+
 /* Split symmetric pure-export walk: when `split_prep` is valid and the query lies inside an
  * owned top-leaf cube, splits r < max(h_q, s*h_j) into a narrow ONEWAY h_q top-tree walk plus a
  * direct scan of the query's SourceReachEntry list (gated by live node bounds), falling back to
@@ -301,6 +423,31 @@ void mode_b_walk_from_start_nodes(const double pos[3],
                                   int n_nodes,
                                   std::vector<int>& out,
                                   double j_reach_scale = 1.0);
+
+void mode_b_walk_from_start_nodes_raw(const double pos[3],
+                                      double h_q,
+                                      unsigned int type_mask,
+                                      int search_mode,
+                                      mode_b_radius_policy_t radius_policy,
+                                      const int *node_list,
+                                      int n_nodes,
+                                      std::vector<int>& out,
+                                      double j_reach_scale = 1.0);
+
+/* GPU leaf filtering for a raw CSR.  Returns 1 and fills host CSR on success;
+ * returns 0 without mutating the output when the device path is unavailable,
+ * too small, or cannot reserve its bounded workspace. */
+int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host,
+                                   int n_queries,
+                                   const int *raw_row_off_host,
+                                   const int *raw_leaves_host,
+                                   size_t n_raw,
+                                   unsigned int type_mask,
+                                   int search_mode,
+                                   mode_b_radius_policy_t radius_policy,
+                                   double j_reach_scale,
+                                   std::vector<int>& out_row_off,
+                                   std::vector<int>& out_cands);
 
 /* Exact one-way overlap test between query sphere (pos, h_q) and a single tree
  * node's widened AABB at All.Ti_Current. Used to prune cached export start-nodes

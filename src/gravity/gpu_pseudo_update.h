@@ -70,6 +70,9 @@ struct DomainNODE
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
         MyFloat gasmass;
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        MyFloat dustmass;
+#endif
         MyFloat hmax;
         MyFloat hmax_per_type[6];   /* cross-rank per-type h band (mirror of Extnodes.hmax_per_type) */
         /* The owner's sidelength for this top-leaf.  Every rank builds the top tree to the same

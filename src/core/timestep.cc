@@ -23,6 +23,9 @@
 #include "../solids/grain_helper_functions.h"
 #endif
 #endif
+#ifdef COSMIC_RAY_FLUID
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+#endif
 
 /*! \file timestep.c
  *  routines for assigning new timesteps
@@ -193,6 +196,8 @@ integertime find_timesteps(void)
         step_materialize_active();
         const long n_zoom = (long) ActiveParticleList.size();
         const int *act_zoom = ActiveParticleList.data();
+        if(!(n_zoom > 0 && n_zoom <= (long)INT_MAX && gpu_timestep_zoom_minmax((int)n_zoom, &ti_min, &ti_max)))
+        {
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) reduction(min:ti_min) reduction(max:ti_max) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_zoom))
 #endif
@@ -202,6 +207,7 @@ integertime find_timesteps(void)
             const integertime ts = (is_particle_a_special_zoom_target(iz) == 0) ? P[iz].dt_step : TIMEBASE;
             if(ts < ti_min) {ti_min = ts;}
             if(ts > ti_max) {ti_max = ts;}
+        }
         }
     }
 #else
@@ -355,7 +361,7 @@ integertime find_timesteps(void)
     {
         if(xyz_global[k][0] > -1.e10) { // this indicates that the special particle was active on one task
             All.SpecialParticle_Position_ForRefinement[k] = {xyz_global[k][0], xyz_global[k][1], xyz_global[k][2]}; // variable was updated, update global variable as needed
-            if(special_particle_active_with_this_index[k]>=0) {P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global[k]; special_particle_mass_local[k] += mass_to_sum_global[k];} // the special particle lives here with this id, so we can update it with this mass
+            if(special_particle_active_with_this_index[k]>=0) {P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global[k]; host_walk_shadow_update_particle(special_particle_active_with_this_index[k]); special_particle_mass_local[k] += mass_to_sum_global[k];} // the special particle lives here with this id, so we can update it with this mass
             All.Mass_Accreted_By_SpecialParticle[k] = 0; // reset this variable on all processors because we have added it now to the special particle, to conserve mass properly
         }
     }
@@ -388,6 +394,11 @@ integertime find_timesteps(void)
 #endif
 
     const integertime next_kick = process_wake_ups();
+#ifdef KETJU_REGULARIZATION
+    step_materialize_active();
+    OTH_RAW_HOST_ACQ_IF(!ActiveParticleList.empty());
+    ketju_find_regions();
+#endif
     cpu_charge(CPU_FIND_TIMESTEPS, measure_time());
     return next_kick;
 }
@@ -721,9 +732,12 @@ static integertime process_wake_ups()
 		integertime t_2 = P[idx_p].Ti_current;
 		if(t_2 > tstart) {tstart = t_2;}
 		integertime tend = All.Ti_Current;
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
 		const integertime old_midpoint = P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2;
 		const int new_step_starts_now = (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
+#elif (HYDRO_FIX_MESH_MOTION >= 5)
+		const integertime old_midpoint = P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2;
+		const int new_step_starts_now = (P[idx_p].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
 #endif
 
                 if(n == 0) {step_timebins_host_edit();}
@@ -768,6 +782,12 @@ static integertime process_wake_ups()
 		   half-kick but not this completion of the old step. A particle in the cases excluded above
 		   gets no kick.) */
 		if(new_step_starts_now) {do_the_kick(idx_p, old_midpoint, All.Ti_Current, P[idx_p].Ti_current, 1);}
+#elif (HYDRO_FIX_MESH_MOTION >= 5)
+		/* Under HYDRO_MESHLESS_FINITE_VOLUME, do_first_halfstep_kick scans TimeBinActive rather than
+		   ActiveParticleList, so the woken cell will receive its new step's opening half-kick there;
+		   here we only carry Vel and ParticleVel from the old step's midpoint to now so that opening
+		   kick starts from the current time rather than piling onto the old step's half-kick. */
+		if(new_step_starts_now) {do_the_kick(idx_p, old_midpoint, All.Ti_Current, P[idx_p].Ti_current, 1);}
 #endif
 		if(tend < tstart) {set_predicted_quantities_for_extra_physics(idx_p);}
 		/* The old step ends at the current system time, so the interval the applied kick already covered is
@@ -788,6 +808,11 @@ static integertime process_wake_ups()
 		if(new_step_starts_now) {do_the_kick(idx_p, P[idx_p].Ti_begstep, P[idx_p].Ti_begstep + P[idx_p].integertime_step() / 2, P[idx_p].Ti_current, 0);} /* the first half-kick of the new step, as do_first_halfstep_kick gives an active particle */
 		if(new_step_starts_now && P[idx_p].wakeup > 0) {
 		    P[idx_p].wakeup = 0; /* served: left set, it would be read again at sync points before the cell is next active, which may now come after the next kick, and demote it a second time */
+		    if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
+		}
+#elif (HYDRO_FIX_MESH_MOTION >= 5)
+		if(new_step_starts_now && P[idx_p].wakeup > 0) {
+		    P[idx_p].wakeup = 0;
 		    if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
 		}
 #endif
@@ -1098,7 +1123,13 @@ double radiation_transport_dt(int p, double dt, double size, double csnd, double
 
 integertime get_timestep(int p, double *aphys, int flag)
 {
-    return timestep_raw_step(p, aphys, flag, dt_displacement, P, CellP);
+    const double dt_turb_drv =
+#if defined(TURB_DRIVING) && !defined(TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE)
+        1.9 * st_return_dt_between_updates();
+#else
+        0.0;
+#endif
+    return timestep_raw_step(p, aphys, flag, dt_displacement, dt_turb_drv, P, CellP);
 }
 
 

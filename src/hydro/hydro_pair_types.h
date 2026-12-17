@@ -100,6 +100,15 @@ static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value
 #define TRANSPORT_GRADIENTS_DIRECT_FASTPATH
 #endif
 
+/* Fuse rt_update_kappas_for_cell() directly into transport_gradients_evaluate_gpu()
+ * whenever every opacity branch is device-callable (eliminates a full-array host C2C
+ * sweep on every RADTRANSFER transport sub-step). */
+#if defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH) && defined(RADTRANSFER) && \
+    !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(COOL_GRACKLE) && !defined(CHIMES) && \
+    !(defined(RT_INFRARED) && defined(COOLING) && !defined(RT_CHEM_PHOTOION))
+#define TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU 1
+#endif
+
 /* Frozen 24-byte pair gradient weight vector (-wk_for_grad * dp) cached on
  * sub-step 0 for the prefix of CSR pairs active on later sub-steps (s > 0).
  * Zero vector {0,0,0} is the sentinel for skipped / out-of-kernel (r >= h_i) pairs. */
@@ -183,6 +192,11 @@ double hll_correction_fn(double ui, double uj, double wt, double kappa,
     k_hll = (0.2 + k_hll) / (0.2 + k_hll + k_hll * k_hll);
     return -1.0 * k_hll * Face_Area_Norm * v_hll * (ui - uj);
 }
+
+/* ownership of a pair exchange (METALS_EXACT_PAIRWISE_EXCHANGE): the endpoint in the lower time bin (always active when the other is)
+   applies it to both cells; in equal bins each side applies half; otherwise the other side does it */
+#define PAIR_EXCHANGE_I_OWNS(bin_i, bin_j) ((bin_i) < (bin_j))
+#define PAIR_EXCHANGE_SPLIT(bin_i, bin_j)  ((bin_i) == (bin_j))
 
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
 struct transport_substep_out {
@@ -279,7 +293,6 @@ struct transport_substep_cell_geom {
     !defined(EOS_TILLOTSON) && \
     !defined(EOS_HELMHOLTZ) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(COSMIC_RAY_FLUID) && \
     !defined(CBE_INTEGRATOR_RADIATION) && \
@@ -304,6 +317,14 @@ struct transport_restore_tier1_payload {
     decltype(gas_cell_data::VelPred) VelPred;
     decltype(gas_cell_data::NV_T) NV_T;
     decltype(gas_cell_data::ConditionNumber) ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    decltype(gas_cell_data::Eta_MHD_OhmicResistivity_Coeff) Eta_MHD_OhmicResistivity_Coeff;
+    decltype(gas_cell_data::Eta_MHD_HallEffect_Coeff) Eta_MHD_HallEffect_Coeff;
+    decltype(gas_cell_data::Eta_MHD_AmbiPolarDiffusion_Coeff) Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    decltype(gas_cell_data::NonIdealMHDFluxPred) NonIdealMHDFluxPred;
+#endif
     decltype(gas_cell_data::Rad_E_gamma_Pred) Rad_E_gamma_Pred;
     decltype(gas_cell_data::Rad_Flux_Pred) Rad_Flux_Pred;
     decltype(gas_cell_data::Rad_Kappa) Rad_Kappa;
@@ -356,6 +377,14 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_pack_one(
     dst.VelPred         = c.VelPred;
     dst.NV_T            = c.NV_T;
     dst.ConditionNumber = c.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    dst.Eta_MHD_OhmicResistivity_Coeff = c.Eta_MHD_OhmicResistivity_Coeff;
+    dst.Eta_MHD_HallEffect_Coeff = c.Eta_MHD_HallEffect_Coeff;
+    dst.Eta_MHD_AmbiPolarDiffusion_Coeff = c.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    dst.NonIdealMHDFluxPred = c.NonIdealMHDFluxPred;
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     dst.FlagForConstrainedGradients = c.FlagForConstrainedGradients;
 #endif
@@ -405,6 +434,14 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_unpack_one(
     c.VelPred         = src.VelPred;
     c.NV_T            = src.NV_T;
     c.ConditionNumber = src.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    c.Eta_MHD_OhmicResistivity_Coeff = src.Eta_MHD_OhmicResistivity_Coeff;
+    c.Eta_MHD_HallEffect_Coeff = src.Eta_MHD_HallEffect_Coeff;
+    c.Eta_MHD_AmbiPolarDiffusion_Coeff = src.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    c.NonIdealMHDFluxPred = src.NonIdealMHDFluxPred;
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     c.FlagForConstrainedGradients = src.FlagForConstrainedGradients;
 #endif

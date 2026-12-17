@@ -31,7 +31,7 @@
  *  to allow boundary conditions other than periodic and open, etc.)
  */
 
-void apply_long_range_kick(integertime tstart, integertime tend);
+void apply_long_range_kick(integertime tstart, integertime tend, int mode);
 
 void do_first_halfstep_kick(void)
 {
@@ -47,14 +47,17 @@ void do_first_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 0);
     }
 #endif
+    const double t_kick_adapt0 = my_second();
+    int kick_ran_gpu = 0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(true, 0))
+    kick_ran_gpu = gpu_kicks_run(true, 0);
 #else
-    if(!gpu_kicks_run(false, 0))
+    kick_ran_gpu = gpu_kicks_run(false, 0);
 #endif
+    if(!kick_ran_gpu)
     {
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
     step_materialize_active();
@@ -92,6 +95,7 @@ void do_first_halfstep_kick(void)
         }
     } // for(i = 0; i < NumPart; i++) //
     }
+    gizmo_particle_storage_note_consumer_time(kick_ran_gpu, timediff(t_kick_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     {
         int n = (int)ActiveParticleList.size();
@@ -107,6 +111,9 @@ void do_first_halfstep_kick(void)
             }
         }
         cbe_drift_kick_evaluate_gpu(P, cbe_active, k, cbe_dt);
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_indices(cbe_active, k);
+#endif
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
@@ -138,6 +145,9 @@ void do_second_halfstep_kick(void)
             }
         }
         cbe_drift_kick_evaluate_gpu(P, cbe_active, k, cbe_dt);
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_indices(cbe_active, k);
+#endif
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
@@ -147,14 +157,17 @@ void do_second_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep + ti_step / 2;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 1);
     }
 #endif
+    const double t_kick2_adapt0 = my_second();
+    int kick2_ran_gpu = 0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    if(!gpu_kicks_run(true, 1))
+    kick2_ran_gpu = gpu_kicks_run(true, 1);
 #else
-    if(!gpu_kicks_run(false, 1))
+    kick2_ran_gpu = gpu_kicks_run(false, 1);
 #endif
+    if(!kick2_ran_gpu)
     {
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
     step_materialize_active();
@@ -192,6 +205,7 @@ void do_second_halfstep_kick(void)
         }
     } // for(i = 0; i < NumPart; i++) //
     }
+    gizmo_particle_storage_note_consumer_time(kick2_ran_gpu, timediff(t_kick2_adapt0, my_second()));
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Resync predicted CBE state to conserved AFTER the gravity half-kick. The
      * CBE kick (above, before gravity) reset pred=conserved in the pre-gravity
@@ -252,6 +266,7 @@ void do_hermite_prediction(void)
 #endif
             P[i].Pos = P[i].OldPos + (P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/3)) * (dt_grav/2)) * dt_grav;
             P[i].Vel = P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/2)) * dt_grav;
+            host_walk_shadow_update_particle(i);
 		}}} // for (int _apl : ActiveParticleList)
     mark_hermite_positions_written();
 }
@@ -283,6 +298,7 @@ void do_hermite_correction(void) // corrector step
                         P[i].Vel += P[i].GravPM * dt_grav_pm;
                     }
 #endif
+                    host_walk_shadow_update_particle(i);
 		}}} //     for (int _apl : ActiveParticleList)
     mark_hermite_positions_written();
     if(gas_corrected > 0) {gpu_sidx_notify_owned_changed();}
@@ -291,11 +307,11 @@ void do_hermite_correction(void) // corrector step
 
 
 #ifdef PMGRID
-void apply_long_range_kick(integertime tstart, integertime tend)
+void apply_long_range_kick(integertime tstart, integertime tend, int mode)
 {
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
-    if(gpu_pm_kick_run(NumPart, dt_gravkick)) {return;}
+    if(gpu_pm_kick_run(NumPart, dt_gravkick, mode)) {return;}
     OTH_RAW_HOST_ACQ_IF(NumPart > 0);
 #ifdef STELLAR_DILATION_LOCAL_FRAME
     std::vector<int> pm_dilated_stars;
@@ -324,6 +340,18 @@ void apply_long_range_kick(integertime tstart, integertime tend)
             }
 #endif
             P[i].Vel += dvel;
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+            host_walk_shadow_update_particle(i);
+#endif
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+            /* On the opening PM half-kick (mode == 0), every gas cell's mesh velocity steps to the PM midpoint;
+               on the closing PM half-kick (mode == 1), inactive gas cells also step their mesh velocity across
+               the PM boundary, whereas active gas cells refresh ParticleVel from the closed P[i].Vel in
+               do_the_kick(..., mode=1) immediately below. */
+            if((P[i].Type == 0) && ((mode == 0) || !TimeBinActive[P[i].TimeBin])) {CellP[i].ParticleVel += dvel;}
+#else
+            (void)mode;
+#endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
             if(P[i].Type == 4) {
                 P[i].vel_of_nearest_special += dvel;
@@ -362,6 +390,9 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
     struct DriftKickTableView tables = drift_kick_table_view_host();
     struct EosTableView eos_tables = eos_tables_view();
     do_the_kick_impl(i, tstart, tend, tcurrent, mode, P, CellP, TimeBinActive, &tables, &eos_tables, regular_closing_kick);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GENERAL_RELATIVITY) || defined(DM_FUZZY) || BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    host_walk_shadow_update_particle(i);
+#endif
 }
 
 void set_predicted_quantities_for_extra_physics(int i)
@@ -375,4 +406,4 @@ void do_kick_for_extra_physics(int i, integertime tstart, integertime tend, doub
     do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, P, CellP);
 }
 
-void apply_special_boundary_conditions(int i, double mass_for_dp, int mode) { apply_special_boundary_conditions_P(i, mass_for_dp, mode, All.Ti_Current, P, CellP); }
+void apply_special_boundary_conditions(int i, double mass_for_dp, int mode) { apply_special_boundary_conditions_P(i, mass_for_dp, mode, All.Ti_Current, P, CellP); host_walk_shadow_update_particle(i); }

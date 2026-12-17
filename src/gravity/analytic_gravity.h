@@ -108,20 +108,30 @@ void add_analytic_gravitational_forces()
 void GravAccel_set_zeros_if_needed()
 {
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF) /* zero gravaccel [difference is that RT_SELFGRAVITY_OFF... option still computes everything above ]*/
-    int i; for (int i : ActiveParticleList) {P[i].GravAccel = {};}
-#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
-    for (int i : ActiveParticleList) {for(int k=0;k<6;k++) {P[i].tidal_tensorps.data[k]=0;}}
+    const int n_act = (int) ActiveParticleList.size();
+    if(n_act <= 0) {return;}
+    if(gpu_gravaccel_set_zeros(ActiveParticleList.data(), n_act)) {return;}
+    const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
+    for(int k = 0; k < n_act; k++) {
+        const int i = act[k];
+        P[i].GravAccel = {};
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE)
+        for(int t = 0; t < 6; t++) {P[i].tidal_tensorps.data[t] = 0;}
 #endif
 #if defined(SELFGRAVITY_OFF)
-    /* the tree walk that zeroes then accumulates these never runs, so they would keep whatever the slot held
-       before the particle claimed it; the Hermite kick copies GravJerk into its retained state every step */
+        /* the tree walk that zeroes then accumulates these never runs, so they would keep whatever the slot held
+           before the particle claimed it; the Hermite kick copies GravJerk into its retained state every step */
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-    for (int i : ActiveParticleList) {P[i].GravJerk = {};}
+        P[i].GravJerk = {};
 #endif
 #if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
-    for (int i : ActiveParticleList) {P[i].Potential = 0;}
+        P[i].Potential = 0;
 #endif
+#endif
+    }
 #endif
 }
 
@@ -309,13 +319,20 @@ void GravAccel_StaticIsothermalSphere()
 void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
 {
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES
-    double mspecial_tot=0; int j,k;
-    for(k=0;k<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;k++) {mspecial_tot += All.Mass_of_SpecialParticle[k];}
+    double mspecial_tot=0;
+    for(int k=0;k<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;k++) {mspecial_tot += All.Mass_of_SpecialParticle[k];}
     if(mspecial_tot <= 0) {return;}
-    for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
+    const int n_act = (int)ActiveParticleList.size();
+    if(n_act <= 0) {return;}
+    if(gpu_gravaccel_special_nuclear_zoom(ActiveParticleList.data(), n_act)) {return;}
+    const int *act = ActiveParticleList.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#endif
+    for(int ii = 0; ii < n_act; ii++)
     {
-        int i = ActiveParticleList[ii];
-        for(j=0;j<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;j++)
+        int i = act[ii];
+        for(int j=0;j<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;j++)
         {
             double r2, r, r_cut;
             Vec3<double> dp = (P[i].Pos - All.SpecialParticle_Position_ForRefinement[j]) * All.cf_atime;
@@ -327,7 +344,7 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
                 double x = r/r_cut, tau = pow(All.cf_atime / 0.18437477681344028, -3.);
                 double m0 = 0.19*(pow(x,1.15)-1.)/(1.+pow(x/300.,0.8)) + (1.4e-8*tau)*(pow(x,3.)-1.);
                 if(analytic_gravity_adds_to(i, ii)) {P[i].GravAccel += dp * (-All.G * m0 / (r2*r * All.cf_a2inv));}
-                if(r > 2.*r_cut) {P[i].Mass = 0;} // clip it
+                if(r > 2.*r_cut) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} // clip it
             }
 #else
             r_cut = 0.1 / UNIT_LENGTH_IN_PC;
@@ -337,7 +354,7 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
             r_cut = 20. / UNIT_LENGTH_IN_PC;
 #endif
-            if(r > r_cut) {P[i].Mass = 0;} // clip it
+            if(r > r_cut) {P[i].Mass = 0; host_walk_shadow_update_particle(i);} // clip it
             if(is_particle_a_special_zoom_target(i) == 0 && P[i].Mass > 0 && r > 0) // add additional Paczynski-Wiita potential corrections, if desired //
             {
                 double rG = 2.*All.G*All.Mass_of_SpecialParticle[j]/(C_LIGHT_CODE*C_LIGHT_CODE); // define gravitational radius
@@ -563,6 +580,7 @@ void apply_excision(void)
                 if(P[i].Type == 0 && P[i].Mass > 0) {excised_gas = 1;}
                 All.Mass_Accreted_By_SpecialParticle[j] += P[i].Mass;
                 P[i].Mass = 0;
+                host_walk_shadow_update_particle(i);
             }
         }
     }
@@ -591,7 +609,7 @@ void apply_excision(void)
             dp = -P[i].Min_xyz_to_Sink;
 #endif
             double r2 = dp.norm_sq(), r = sqrt(r2);
-            if(r < excision_radius) {if(P[i].Mass > 0) {excised_gas = 1;} P[i].Mass = 0;}
+            if(r < excision_radius) {if(P[i].Mass > 0) {excised_gas = 1;} P[i].Mass = 0; host_walk_shadow_update_particle(i);}
         }
     }
     if(excised_gas) {ghost_exchange_gas_eligibility_changed("apply_excision");}

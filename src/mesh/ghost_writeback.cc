@@ -24,10 +24,21 @@
 #include "../core/wakeup_sidecar.h"
 #include "ghost_writeback.h"
 #include "../gravity/forcetree.h"
+#include "../core/transport_subcycle.h"
 #include "gpu_neighbor_list.h"   /* the motion-target set the apply loop marks into */
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_alltoallv_typed.h"
 #include "mode_b_p2p_transport.h"
+
+static inline void ghost_writeback_mark_tsub_mirror(const void *record)
+{
+#ifdef TRANSPORT_SUBCYCLE
+    /* Every transport writeback record begins with its owning local index. */
+    tsub_hbm_mirror_mark_dirty(*(const int *)record);
+#else
+    (void)record;
+#endif
+}
 
 
 /* ============================================================================
@@ -85,7 +96,7 @@ template<class T> using HydroReverseSlice = Kokkos::View<T *, GIZMO_KOKKOS_DEVIC
 template<class T> using HydroReverseHost = Kokkos::View<T *, Kokkos::HostSpace,
                                                         Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
 constexpr int hydro_reverse_callbacks = 2;
 #else
 constexpr int hydro_reverse_callbacks = 1;
@@ -95,6 +106,8 @@ struct HydroReverseRecord {
     int wake;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     MyDouble mass;
+#elif defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    decltype(CellP[0].Dyield) metals;
 #endif
 };
 struct HydroReversePeer {
@@ -139,7 +152,7 @@ constexpr particle_arena::FieldMask hydro_reverse_fields()
 {
     using namespace particle_arena;
     return fields(FG_TIMEBIN)
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
         | fields(FG_HYDRO_ACCUM)
 #endif
         ;
@@ -231,6 +244,8 @@ void ghost_writeback_hydro_device_begin() try
         p[base + g].wakeup = 0;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         cell[base + g].dMass = 0;
+#elif defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+        for(int k = 0; k < NUM_METAL_SPECIES; ++k) {cell[base + g].Dyield[k] = 0;}
 #endif
     });
     particle_arena::device_end(phase);
@@ -277,45 +292,60 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     }
     /* A sparse touched list is sorted and scanned in O(n_seen); a dense one is filtered by one scan of the
        ghost range's generation stamps, which yields the same ascending order without a sort. */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    /* Metal changes may target an inactive ghost without a wakeup stamp. */
+    const bool sparse = false;
+    const int scan_capacity = n_ghost;
+#else
     const bool sparse = (long long)n_seen * 8 <= n_ghost;
+    const int scan_capacity = n_seen;
+#endif
     if(sparse && n_seen > 1) {Kokkos::sort(exec, HydroReverseSlice<int>(wire.touched.data(), n_seen));}
     particle_arena::DevicePhase phase{};
     int n_compact[hydro_reverse_callbacks]{};
-    if(n_seen) {
+    if(scan_capacity) {
         phase = particle_arena::device_begin(hydro_reverse_fields(), 0, "hydro_reverse_pack");
         const auto *p = phase.p;
         [[maybe_unused]] const auto *cell = phase.cell;
         /* Callback 0 counts in the low word of the running sum, callback 1 in the high word; each
-           callback's rows are a subset of the touched list, so n_seen bounds every compact buffer. */
+           callback's rows are a subset of the scan, so scan_capacity bounds each compact buffer. */
         const bool wakeups = extract_wakeups;
         const unsigned int generation = wire.generation;
         const unsigned int *seen = wire.seen.data();
         const int *ids = wire.touched.data();
-        if(wakeups) {hydro_reverse_reserve(wire.compact[0], n_seen, "hydro_reverse_compact");}
+        if(wakeups) {hydro_reverse_reserve(wire.compact[0], scan_capacity, "hydro_reverse_compact");}
         int *compact0 = wakeups ? wire.compact[0].data() : nullptr;
         [[maybe_unused]] int *compact1 = nullptr;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        hydro_reverse_reserve(wire.compact[1], n_seen, "hydro_reverse_compact");
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+        hydro_reverse_reserve(wire.compact[1], scan_capacity, "hydro_reverse_compact");
         compact1 = wire.compact[1].data();
 #endif
         long long total = 0;
         Kokkos::parallel_scan("hydro_reverse_compact", Kokkos::RangePolicy<>(exec, 0, sparse ? n_seen : n_ghost),
             KOKKOS_LAMBDA(int k, long long &sum, bool final) {
                 const int g = sparse ? ids[k] : k;
+#ifndef METALS_EXACT_PAIRWISE_EXCHANGE
                 if(!sparse && seen[g] != generation) {return;}
-                if(wakeups && p[base + g].wakeup > 0) {
+#endif
+                if(wakeups && seen[g] == generation && p[base + g].wakeup > 0) {
                     if(final) {compact0[(int)(sum & 0xffffffffLL)] = g;}
                     sum += 1;
                 }
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                if(cell[base + g].dMass != 0) {
+                const bool changed = cell[base + g].dMass != 0;
+#else
+                bool changed = false;
+                for(int m = 0; m < NUM_METAL_SPECIES; ++m) {changed |= cell[base + g].Dyield[m] != 0;}
+#endif
+                if(changed) {
                     if(final) {compact1[(int)(sum >> 32)] = g;}
                     sum += 1LL << 32;
                 }
 #endif
             }, total);
         n_compact[0] = (int)(total & 0xffffffffLL);
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
         n_compact[1] = (int)(total >> 32);
 #endif
     }
@@ -334,7 +364,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
                                         MPI_COMM_WORLD) == MPI_SUCCESS,
                           "hydro reverse touched count reduction failed");
     if(total_touched == 0) {
-        if(n_seen) {particle_arena::device_end(phase);}
+        if(scan_capacity) {particle_arena::device_end(phase);}
         if(ThisTask == 0) {++hydro_reverse_skip_hits;}
         return;
     }
@@ -469,6 +499,10 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
                     if(cb == 0) {record.wake = p[base + g].wakeup;}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     if(cb == 1) {record.mass = cell[base + g].dMass;}
+#elif defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+                    if(cb == 1) {
+                        for(int m = 0; m < NUM_METAL_SPECIES; ++m) {record.metals[m] = cell[base + g].Dyield[m];}
+                    }
 #endif
                     send[i] = record;
                 });
@@ -476,7 +510,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     }
     /* Payload packed, and no earlier phase's kernel still reads a receive window, before MPI. */
     if(ns || (nr && on_window)) {exec.fence("hydro reverse payload ready");}
-    if(n_seen) {particle_arena::device_end(phase);}
+    if(scan_capacity) {particle_arena::device_end(phase);}
     if(nr) {
         if(staged_rounds) {
             hydro_reverse_reserve(wire.stage_recv, nr, "hydro_reverse_stage_recv");
@@ -674,6 +708,10 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
             }
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             else {owner_cell[owner].dMass += record.mass;}
+#elif defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+            else {
+                for(int m = 0; m < NUM_METAL_SPECIES; ++m) {owner_cell[owner].Dyield[m] += record.metals[m];}
+            }
 #endif
         }
         if(publish_wake) {
@@ -1299,6 +1337,7 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
                         for (int r = 0; r < n_records; r++) {
                             const void *rec = recv_buf + cb_base + (size_t)r * ds;
                             cb->apply_delta(cb->ctx, rec);
+                            ghost_writeback_mark_tsub_mirror(rec);
                             if (gx_motion_target_armed()) { gx_motion_target_mark_host(*(const int *)rec); }
                         }
                         cb_base += (size_t)n_records * ds;
@@ -1621,6 +1660,7 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
             for (int r = 0; r < n_records; r++) {
                 const void *rec = recv_buf + cb_base + (size_t)r * ds;
                 cb->apply_delta(cb->ctx, rec);
+                ghost_writeback_mark_tsub_mirror(rec);
                 /* A loop that changes its neighbours' velocities has the runner
                  * arm the motion-target set for its writeback: the owner this
                  * delta landed on is then a particle whose bound must be raised.

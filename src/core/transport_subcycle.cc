@@ -89,6 +89,10 @@ extern int  transport_substep_kick_prepare_round(int, int, int, const struct tra
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+extern int transport_substep_kick_cr_gpu_prepare(const int *, int);
+extern int transport_subcycle_kick_cr_gpu(int, double, struct transport_level_rows, int);
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -575,6 +579,7 @@ void transport_subcycle_prepare_topology(void)
     g_tsub_diag_topo_calls++;
     const double topo_start = my_second();
     cpu_charge(CPU_MISC, measure_time());
+    tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
     g_transport_pair_starts.clear();
     if(!transport_subcycle_reuse_kept_topology())
@@ -604,6 +609,7 @@ void transport_subcycle_prepare_topology(void)
 void transport_subcycle_finish_topology(void)
 {
     const double finish_start = my_second();
+    tsub_hbm_mirror_invalidate();
     g_transport_pair_starts.clear();
     hydro_substep_dev_cache_clear_uploaded_csr();
     gizmo_sym_neighbor_list_free();
@@ -1158,6 +1164,7 @@ static void transport_substep_cache_acquire(void)
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
+    tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
     g_transport_pair_starts.clear();
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
@@ -1976,11 +1983,17 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     int async_ghost_completed = 0;
     if(ghost_refresh_stride_plan_has_pending_async()) {
+        const double t_async_ov0 = my_second();
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
         async_ghost_completed = ghost_refresh_stride_plan_finish_async(&transport_record);
 #else
         async_ghost_completed = ghost_refresh_stride_plan_finish_async(NULL);
 #endif
+        /* Credit the overlapped GPU interior flux+kick window executed concurrently with
+         * async ghost exchange so the adaptive placement timer does not undercount GPU work. */
+        if(async_ghost_completed && !g_substep_run_on_host) {
+            gizmo_particle_storage_note_consumer_time(1, timediff(t_async_ov0, my_second()));
+        }
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
@@ -2033,6 +2046,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         hydro_transport_gradients_refresh(n_rows_grad, transport_sub,
                                           g_substep_grad_weights, g_substep_grad_weight_pairs,
                                           g_substep_run_on_host);
+        tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_rows_grad);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     }
     if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
@@ -2219,6 +2233,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
 #endif
         if(!g_transport_substep_flush_failed && !queued_with_kick && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
+            const double t_tsub_eval0 = my_second();
             hydro_evaluate_gpu(P, CellP, NumPart,
                                gizmo_sym_active_indices, n_rows_now,
                                gizmo_sym_csr_offsets(),
@@ -2228,6 +2243,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                g_substep_geom_active ? g_substep_geom : NULL,
                                g_substep_geom_active ? g_substep_geom_pairs : 0,
                                levels_now, direct_substep_out, g_substep_run_on_host);
+            gizmo_particle_storage_note_consumer_time(g_substep_run_on_host ? 0 : 1, timediff(t_tsub_eval0, my_second()));
+            tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_rows_now);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
@@ -2334,6 +2351,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 void transport_subcycle_kick(int transport_sub)
 {
     cpu_charge(CPU_MISC, measure_time());
+    const double t_tsub_kick0 = my_second();
     double sub_frac = All.Transport_Subcycle_dt_fraction;
     const int is_last = transport_subcycle_last_round(transport_sub);
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
@@ -2352,15 +2370,30 @@ void transport_subcycle_kick(int transport_sub)
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+    if(!was_hbm_active && transport_sub == 0) {
+        (void)transport_substep_kick_cr_gpu_prepare(gizmo_sym_active_indices, gizmo_sym_num_active);
+    }
+    if(!was_hbm_active && transport_subcycle_kick_cr_gpu(n_act, sub_frac, levels_now, 1)) {
+        tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_act);
+        if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+        if(is_last) {transport_substep_cache_release(); transport_level_clear_strides();}
+        gizmo_particle_storage_note_consumer_time(1, timediff(t_tsub_kick0, my_second()));
+        cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+        return;
+    }
+#endif
     if(was_hbm_active) {
         const int overlap_c_max = transport_level_overlap_class(transport_sub);
         const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last, overlap_c_max);
+        tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_act);
         if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         if(is_last) {
             transport_substep_cache_release();
             transport_level_clear_strides();
         }
         if(hbm_ok) {
+            gizmo_particle_storage_note_consumer_time(1, timediff(t_tsub_kick0, my_second()));
             cpu_charge(CPU_TRANSPORT_KICK, measure_time());
             return;
         }
@@ -2391,9 +2424,11 @@ void transport_subcycle_kick(int transport_sub)
         const struct transport_level_rows no_levels = {0, 1, {0}};
         if(was_hbm_active) {
             const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, gizmo_sym_num_active, sub_frac, no_levels, 0, is_last);
+            tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, gizmo_sym_num_active);
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             if(is_last) {transport_substep_cache_release();}
             if(hbm_ok) {
+                gizmo_particle_storage_note_consumer_time(1, timediff(t_tsub_kick0, my_second()));
                 cpu_charge(CPU_TRANSPORT_KICK, measure_time());
                 return;
             }
@@ -2401,6 +2436,22 @@ void transport_subcycle_kick(int transport_sub)
     }
     step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER)
+    if(!was_hbm_active && transport_sub == 0) {
+        (void)transport_substep_kick_cr_gpu_prepare(ActiveParticleList.data(), n_act);
+    }
+    if(!was_hbm_active) {
+        const struct transport_level_rows no_levels = {0, 1, {0}};
+        if(transport_subcycle_kick_cr_gpu(n_act, sub_frac, no_levels, 0)) {
+            tsub_hbm_mirror_mark_dirty_list(ActiveParticleList.data(), n_act);
+            if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
+            if(is_last) {transport_substep_cache_release();}
+            gizmo_particle_storage_note_consumer_time(1, timediff(t_tsub_kick0, my_second()));
+            cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+            return;
+        }
+    }
+#endif
 #if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
     const int prepack_kick = (!is_last && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
 #else
@@ -2442,6 +2493,9 @@ void transport_subcycle_kick(int transport_sub)
         CellP[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_kappa(i, RT_FREQ_BIN_INFRARED, P, CellP);
 #endif
 #endif
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        host_walk_shadow_update_particle(i);
+#endif
         /* sync Pred = conserved for the next sub-step's flux exchange */
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
             CellP[i].Rad_E_gamma_Pred[kf] = CellP[i].Rad_E_gamma[kf];
@@ -2479,6 +2533,12 @@ void transport_subcycle_kick(int transport_sub)
     }
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     hydro_substep_dev_cache_mark_cpu_kicked(n_act, prepack_kick ? n_act : 0);
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    tsub_hbm_mirror_mark_dirty_list(gizmo_sym_active_indices, n_act);
+#else
+    tsub_hbm_mirror_mark_dirty_list(ActiveParticleList.data(), n_act);
+#endif
+    gizmo_particle_storage_note_consumer_time(0, timediff(t_tsub_kick0, my_second()));
     cpu_charge(CPU_TRANSPORT_KICK, measure_time());
 }
 
