@@ -4609,6 +4609,10 @@ struct GhostPlanBuffers : GxMpiBuffers {
         int in_use = 0;
     } recv[2];
     int next_slot = 0;
+    /* Plain device buffers used only when MPI uses the host wire. */
+    char *d_stage_send_buf = nullptr;
+    size_t d_stage_send_cap = 0;
+    RecvSlot stage_recv;
 };
 static GhostPlanBuffers g_stride_bufs, g_corridor_bufs;
 static GhostStridePlan  g_stride_plan;
@@ -4887,25 +4891,28 @@ static int gx_plan_recv_acquire(GhostPlanBuffers &wire, size_t need, int &slot_i
     }
     if(!slot.reader_done) {
         slot.reader_done = gizmo_gpu_stream_event_create();
-        if(!slot.reader_done) {return 0;}
     }
     slot_idx = chosen;
+    return 1;
+}
+
+static int gx_plan_recv_reader_record(GhostPlanBuffers::RecvSlot &slot)
+{
+    if(!slot.reader_done) {
+        slot.reader_done = gizmo_gpu_stream_event_create();
+    }
+    if(!slot.reader_done || gizmo_gpu_stream_event_record(slot.reader_done) != 0) {
+        int fenced = 0;
+        return gx_stride_fence_device_safe(fenced);
+    }
+    slot.in_use = 1;
     return 1;
 }
 
 static int gx_plan_recv_slot_record(GhostPlanBuffers &wire, int slot_idx)
 {
     if(slot_idx < 0 || slot_idx >= 2) {return 0;}
-    GhostPlanBuffers::RecvSlot &slot = wire.recv[slot_idx];
-    if(!slot.reader_done) {
-        slot.reader_done = gizmo_gpu_stream_event_create();
-        if(!slot.reader_done) {return 0;}
-    }
-    if(gizmo_gpu_stream_event_record(slot.reader_done) != 0) {
-        int fenced = 0;
-        return gx_stride_fence_device_safe(fenced);
-    }
-    slot.in_use = 1;
+    if(!gx_plan_recv_reader_record(wire.recv[slot_idx])) {return 0;}
     wire.next_slot = 1 - slot_idx;
     return 1;
 }
@@ -4927,6 +4934,42 @@ static void gx_plan_recv_slots_release(GhostPlanBuffers &wire)
         slot.in_use = 0;
     }
     wire.next_slot = 0;
+}
+
+static int gx_stride_ensure_stage_dev_buf(char *&buf, size_t &cap, size_t need, const char *label)
+{
+    if(need == 0) {return 1;}
+    if(need > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {return 0;}
+    if(buf && cap >= need) {return 1;}
+    try {
+        size_t want = (cap > 0 && need < cap * 2) ? (cap * 2) : need;
+        if(want > GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES) {want = GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES;}
+        if(!gizmo_device_has_room(want, 0.5)) {want = need;}
+        if(!gizmo_device_has_room(want, 0.5)) {return 0;}
+        char *nb = (char *) gizmo_gpu_alloc_device(want, label);
+        if(!nb && want > need) {
+            want = need;
+            nb = (char *) gizmo_gpu_alloc_device(want, label);
+        }
+        if(!nb) {return 0;}
+        if(buf) {
+            int fenced = 0;
+            if(!gx_stride_fence_device_safe(fenced)) {
+                gizmo_gpu_free_device_unfenced(nb);
+                return 0;
+            }
+            gizmo_gpu_free_device_unfenced(buf);
+        }
+        buf = nb;
+        cap = want;
+        return 1;
+    } catch(...) {
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(90009001, "gx_stride_ensure_stage_dev_buf: device staging admission failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 0;
+    }
 }
 
 static int gx_plan_ensure_dev_flat(GhostStridePlan &plan, int c_idx, const int *sflat, int tot_send, const int *rflat, int tot_recv)
@@ -5047,6 +5090,7 @@ void ghost_plan_device_recv_fenced(void)
 {
     for(auto *wire : {&g_stride_bufs, &g_corridor_bufs}) {
         for(auto &slot : wire->recv) {slot.in_use = 0;}
+        wire->stage_recv.in_use = 0;
     }
 }
 
@@ -5229,10 +5273,30 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
             gizmo_gpu_free_device_unfenced(pool->d_recv_slots);
             pool->d_recv_slots = nullptr; pool->d_recv_slots_cap = 0;
         }
-        if(shutdown && pool != &g_forward_mpi_bufs && pool != &g_forward_coherent_bufs) {
+        if(pool == &g_stride_bufs || pool == &g_corridor_bufs) {
             auto &wire = *static_cast<GhostPlanBuffers *>(pool);
-            trimmed |= (wire.recv[0].buf != nullptr || wire.recv[1].buf != nullptr);
-            gx_plan_recv_slots_release(wire);
+            if(wire.d_stage_send_buf || wire.stage_recv.buf) {
+                if(!gx_stride_fence_device_safe(dev_fenced)) {return trimmed;}
+                if(wire.d_stage_send_buf) {
+                    gizmo_gpu_free_device_unfenced(wire.d_stage_send_buf);
+                    wire.d_stage_send_buf = nullptr;
+                    wire.d_stage_send_cap = 0;
+                }
+                if(wire.stage_recv.buf) {
+                    gizmo_gpu_free_device_unfenced(wire.stage_recv.buf);
+                    wire.stage_recv.buf = nullptr;
+                    wire.stage_recv.cap = 0;
+                }
+                trimmed = 1;
+            }
+            if(shutdown) {
+                if(wire.stage_recv.reader_done) {
+                    gizmo_gpu_stream_event_destroy(wire.stage_recv.reader_done);
+                    wire.stage_recv.reader_done = nullptr;
+                }
+                trimmed |= (wire.recv[0].buf != nullptr || wire.recv[1].buf != nullptr);
+                gx_plan_recv_slots_release(wire);
+            }
         }
     }
     return trimmed;
@@ -5241,6 +5305,11 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
 extern "C" int ghost_device_staging_trim_if_idle(void)
 {
     return gx_mpi_buffers_trim_if_idle(false);
+}
+
+int ghost_mpi_buffers_trim_if_idle(void)
+{
+    return ghost_device_staging_trim_if_idle();
 }
 
 void ghost_refresh_stride_plan_release_all(void)
@@ -5669,7 +5738,7 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
     int slot = -1;
     if(ns) {
         gx_corridor_wire_require(rec.pack_device && rec.pack_device(nullptr, nullptr, 0, rb) > 0
-                                 && gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, (size_t)ns * rb,
+                                 && gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap, (size_t)ns * rb,
                                                              "gx_corridor_direct_send"),
                                  "corridor could not reserve the GPU-direct send slab");
     }
@@ -5818,26 +5887,36 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         const int *sflat = plan.send_flat[flat_idx].data();
         const int *rflat = plan.recv_flat[flat_idx].data();
 
-        /* Optional portable GPU-direct MPI path (send and recv are independently negotiable per rank
-         * because wire bytes are bit-identical between GPU-direct and host-staged peers). */
+        /* Optional portable GPU-direct MPI path, plus host-staged GPU pack/unpack when
+         * GPU-direct MPI is disabled (e.g. coherent-memory GB200 where host MPI avoids
+         * GPU-direct NIC registration overhead while GPU pack/unpack avoids CPU HBM C2C
+         * random scatter/gather of 4+ KB CellP structs). Send and recv are independently
+         * negotiable per rank because wire bytes are bit-identical across paths. */
         const bool gpu_mpi_on = (gizmo_mpi_gpu_direct_enabled() != 0);
-        /* A native record can still pack and unpack its fields on the device
-         * when MPI requires host wire buffers. */
         const bool stage_native = !gpu_mpi_on && rec->native_hydro && &wire == &g_corridor_bufs;
-        const bool device_payload = gpu_mpi_on || stage_native;
-        bool use_dev_send = (!local_aborted && device_payload && rec->pack_device != nullptr && tot_send > 0
+        const bool host_stage_gpu_pack = (!gpu_mpi_on
+                                          && gizmo_particle_storage_is_device_resident() != 0);
+        bool use_dev_send = (!local_aborted && rec->pack_device != nullptr && tot_send > 0
+                             && (gpu_mpi_on || stage_native || (host_stage_gpu_pack && tot_send >= 256 && wire.send_buf != nullptr))
                              && rec->pack_device(nullptr, nullptr, 0, rb) != 0);
-        bool use_dev_recv = (!local_aborted && device_payload && rec->unpack_device != nullptr && tot_recv > 0
+        bool use_dev_recv = (!local_aborted && rec->unpack_device != nullptr && tot_recv > 0
+                             && (gpu_mpi_on || stage_native || (host_stage_gpu_pack && tot_recv >= 256 && wire.recv_buf != nullptr))
                              && rec->unpack_device(nullptr, nullptr, 0, rb, nullptr, -1) != 0);
         if((use_dev_send || use_dev_recv)
            && !gx_plan_ensure_dev_flat(plan, flat_idx, sflat, tot_send, rflat, tot_recv)) {
             use_dev_send = false;
             use_dev_recv = false;
         }
-        if(use_dev_send
-           && !gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap,
-                                        (size_t)tot_send * rb, "gx_stride_dev_sbuf")) {
-            use_dev_send = false;
+        char *dev_send_buf = nullptr;
+        char *dev_recv_buf = nullptr;
+        if(use_dev_send) {
+            const int ok = gpu_mpi_on
+                ? gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap,
+                                           (size_t)tot_send * rb, "gx_stride_dev_sbuf")
+                : gx_stride_ensure_stage_dev_buf(wire.d_stage_send_buf, wire.d_stage_send_cap,
+                                                 (size_t)tot_send * rb, "gx_stride_stage_sbuf");
+            if(ok) {dev_send_buf = gpu_mpi_on ? wire.d_send_buf : wire.d_stage_send_buf;}
+            else   {use_dev_send = false;}
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {
             local_aborted = true;
@@ -5845,9 +5924,16 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             use_dev_recv = false;
         }
         int recv_slot_idx = -1;
-        if(use_dev_recv
-           && !gx_plan_recv_acquire(wire, (size_t)tot_recv * rb, recv_slot_idx, "gx_stride_dev_rbuf")) {
-            use_dev_recv = false;
+        if(use_dev_recv) {
+            if(gpu_mpi_on) {
+                use_dev_recv = gx_plan_recv_acquire(wire, (size_t)tot_recv * rb, recv_slot_idx, "gx_stride_dev_rbuf");
+                if(use_dev_recv) {dev_recv_buf = wire.recv[recv_slot_idx].buf;}
+            } else {
+                use_dev_recv = gx_plan_recv_slot_wait(wire.stage_recv)
+                    && gx_stride_ensure_stage_dev_buf(wire.stage_recv.buf, wire.stage_recv.cap,
+                                                     (size_t)tot_recv * rb, "gx_stride_stage_rbuf");
+                if(use_dev_recv) {dev_recv_buf = wire.stage_recv.buf;}
+            }
         }
         if(gizmo_controlled_stop_local_reason() != NULL) {
             local_aborted = true;
@@ -5866,13 +5952,16 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
 
         /* Keep the established synchronous small-transfer host staging path. */
         const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
-        const bool stage_send_host = use_dev_send && (stage_native ||
-            (discrete_gpu && wire.send_pinned != 0 && sbuf != nullptr &&
-             (size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES));
-        const bool stage_recv_host = use_dev_recv && (stage_native ||
-            (discrete_gpu && wire.recv_pinned != 0 && rbuf != nullptr &&
-             (size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES));
-        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? wire.recv[recv_slot_idx].buf : rbuf;
+        const bool stage_send_host = use_dev_send && (sbuf != nullptr)
+                                     && (!gpu_mpi_on
+                                         || (discrete_gpu && (wire.send_pinned != 0)
+                                             && ((size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES)));
+        const bool stage_recv_host = use_dev_recv && (rbuf != nullptr)
+                                     && (!gpu_mpi_on
+                                         || (discrete_gpu && (wire.recv_pinned != 0)
+                                             && ((size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES)));
+
+        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? dev_recv_buf : rbuf;
         const auto post_receives = [&]() {
             for(int p = 0; p < n_peers; p++) {
                 const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
@@ -5887,14 +5976,14 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
          * GPU is still producing its sends. Delay only for a live buffer reader. */
         post_receives();
         if(use_dev_send) {
-            const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, tot_send, rb);
+            const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], dev_send_buf, tot_send, rb);
             if(pack_rc < 0) {
                 use_dev_send = false;
                 local_aborted = true;
             } else if(pack_rc == 0) {
                 use_dev_send = false;
             } else if(stage_send_host) {
-                if(!gizmo_gpu_copy_from_device_staged(sbuf, wire.d_send_buf, (size_t)tot_send * rb)) {
+                if(!gizmo_gpu_copy_from_device_staged(sbuf, dev_send_buf, (size_t)tot_send * rb)) {
                     use_dev_send = false;
                     local_aborted = true;
                 }
@@ -5920,7 +6009,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 }
             }
             static char abort_dummy = 0;
-            char *const send_mpi_buf = (!local_aborted && use_dev_send && !stage_send_host) ? wire.d_send_buf : sbuf;
+            char *const send_mpi_buf = (!local_aborted && use_dev_send && !stage_send_host) ? dev_send_buf : sbuf;
             for(int p = 0; p < n_peers; p++) {
                 const int ns = soff[(size_t)p + 1] - soff[(size_t)p];
                 if(ns > 0) {
@@ -5949,17 +6038,18 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             return 1;
         }
         if(use_dev_recv) {
-            char *const recv_buf = wire.recv[recv_slot_idx].buf;
             if(stage_recv_host) {
-                if(!gizmo_gpu_copy_to_device_staged(recv_buf, rbuf, (size_t)tot_recv * rb)) {
+                if(!gizmo_gpu_copy_to_device_staged(dev_recv_buf, rbuf, (size_t)tot_recv * rb)) {
                     return 1;
                 }
             }
-            const int urc = rec->unpack_device(plan.d_recv_flat[flat_idx], recv_buf,
+            const int urc = rec->unpack_device(plan.d_recv_flat[flat_idx], dev_recv_buf,
                                                tot_recv, rb, rflat, flat_idx);
-            if(urc > 0) {
-                if(!gx_plan_recv_slot_record(wire, recv_slot_idx)) {return 1;}
-                return 1;
+            if(urc != 0) {
+                const int recorded = gpu_mpi_on ? gx_plan_recv_slot_record(wire, recv_slot_idx)
+                                                : gx_plan_recv_reader_record(wire.stage_recv);
+                if(!recorded) {return 1;}
+                if(urc > 0) {return 1;}
             }
             if(urc < 0) {
                 if(gizmo_controlled_stop_local_reason() == NULL) {
@@ -5969,7 +6059,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 return 1;
             }
             if(!stage_recv_host
-               && !gizmo_gpu_copy_from_device_staged(rbuf, recv_buf, (size_t)tot_recv * rb)) {
+               && !gizmo_gpu_copy_from_device_staged(rbuf, dev_recv_buf, (size_t)tot_recv * rb)) {
                 return 1;
             }
         }
@@ -6285,7 +6375,7 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
     const size_t send_bytes = (size_t)ghost_send_home_count * max_bytes;
     const size_t recv_bytes = (size_t)NumGhostParticles * max_bytes;
     int slot = -1;
-    return gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, send_bytes, "gx_corridor_direct_send")
+    return gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap, send_bytes, "gx_corridor_direct_send")
         && (!recv_bytes || gx_plan_recv_acquire(wire, recv_bytes, slot, "gx_corridor_direct_recv"));
 }
 

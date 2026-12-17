@@ -158,6 +158,7 @@ int  gpu_ngb_build_scratch_trim_if_idle(void);
 int  gpu_pm_pool_trim_if_idle(void);
 int  density_active_scratch_pool_trim_if_idle(void);
 int  gx_device_receiver_pool_trim_if_idle(void);
+int  star_direct_gravity_gpu_trim_if_idle(void);
 int  gpu_hmax_gather_trim_if_idle(void);
 int  density_gpu_pools_trim_if_idle(void);
 int  gx_device_receiver_trim_if_idle(void);
