@@ -47,6 +47,8 @@
 #define CHEM_EV         ((double)1.60219e-12f)
 #define CHEM_KBOLTZ     ((double)1.38066e-16f)
 #define CHEM_PROTONMASS ((double)1.6726e-24f)
+#define CHEM_GRAVITY    ((double)6.672e-8f)
+#define CHEM_PI         ((double)3.14159265358979323846f)
 
 /* ---- the tables: pointers into one block of memory (chem_tables.h) ----
    In two-dimensional tables without a C array type the first index of the comment runs fastest. */
@@ -108,7 +110,7 @@ KOKKOS_INLINE_FUNCTION double chem_CL(const ChemTables &T, int k, const ChemTIdx
 /* ---- counters of one cell's solve; the caller sums them ---- */
 struct ChemStats {
     long substeps, retries, rhs_evals, solver_steps; /* substeps taken and repeated, right-hand sides, solver steps */
-    long floor_hits, nan_states;                     /* abundances raised to the floor, states that were not finite */
+    long floor_hits, nan_states;                     /* substeps that failed at the shortest solver step, states that were not finite */
     long excess_species[NSPEC];                      /* per species: more of an element than the cell holds */
     long failure_retries, dust_iterations;           /* solver failures repeated, iterations for the dust temperature */
 };
@@ -136,6 +138,7 @@ struct ChemCell {
     double tdust;
     /* terms of the last evaluation [erg cm^-3 s^-1], and error codes of the cooling and dust solves */
     double lambda[CHEM_NRATES], lambda_chem[CHEM_NRATES_CHEM];
+    double heat_unlisted; /* heating in neither list: ionizing light, and the cooling at the CMB temperature that is subtracted */
     int dust_iter_failed, cool_func_failed;
     ChemStats st;
     const ChemTables *tab;
