@@ -4114,19 +4114,28 @@ struct LETNativeCoverBuilder {
                 l.aold_min < r.aold_min ? l.aold_min : r.aold_min, l.has_sink | r.has_sink};
     }
 
+    template<bool topology_only = false>
     Opening build(int lo, int hi, Box box, int node, int escape, int depth)
     {
-        peer.max_depth = std::max(peer.max_depth, depth);
+        if constexpr(topology_only) {
+            if(hi - lo == 1) {return {};}
+        } else {
+            peer.max_depth = std::max(peer.max_depth, depth);
+        }
         const auto &leaves = scratch.leaves;
         auto &idx = scratch.idx;
         const bool internal = hi - lo > 1;
         double extent[3];
         const int slot = peer.offset + node;
         if(internal) {clamp_invalid(box);}   /* the split below reads the clamped box */
-        store_box(slot, box, extent);
+        if constexpr(topology_only) {
+            for(int d = 0; d < 3; ++d) {extent[d] = box.bmax[d] - box.bmin[d];}
+        } else {
+            store_box(slot, box, extent);
+        }
 
         int left = -1, right = -1;
-        Opening opening;
+        Opening opening = {};
         if(internal) {
             int ax = extent[1] > extent[0] ? 1 : 0;
             if(extent[2] > extent[ax]) {ax = 2;}
@@ -4154,16 +4163,21 @@ struct LETNativeCoverBuilder {
                 for(int k = lo; k < mid; ++k) {lbox.add(leaves[idx[k]]);}
                 for(int k = mid; k < hi; ++k) {rbox.add(leaves[idx[k]]);}
             }
-            if(splits) {splits[nsplits++] = mid - lo;}
-            left = node + 1;
-            right = node + 2 * (mid - lo);
-            const Opening l = build(lo, mid, lbox, left, right, depth + 1);
-            const Opening r = build(mid, hi, rbox, right, escape, depth + 1);
-            opening = combine(l, r);
-        } else {
+            if constexpr(topology_only) {
+                splits[nsplits++] = mid - lo;
+                build<true>(lo, mid, lbox, 0, -1, depth + 1);
+                build<true>(mid, hi, rbox, 0, -1, depth + 1);
+            } else {
+                left = node + 1;
+                right = node + 2 * (mid - lo);
+                const Opening l = build(lo, mid, lbox, left, right, depth + 1);
+                const Opening r = build(mid, hi, rbox, right, escape, depth + 1);
+                opening = combine(l, r);
+            }
+        } else if constexpr(!topology_only) {
             opening = leaves[idx[lo]].opening;
         }
-        store_links(slot, opening, left, right, escape);
+        if constexpr(!topology_only) {store_links(slot, opening, left, right, escape);}
         return opening;
     }
 
@@ -4292,14 +4306,17 @@ struct LETNativeCoverBuilder {
 
     /* Load a rank's leaves in cover order and return the root box; a direct
      * cover also gets its root stub. */
+    template<bool partition = true>
     Box gather(const Sources &src, bool direct)
     {
         const int nleaf = (peer.spatial_count + 1) / 2;
         /* Leaves are written in place: copying a freshly built one stalls store forwarding. */
         const size_t slots = (size_t) std::max(nleaf, src.nclusters + src.norphans);
         if(scratch.leaves.size() < slots) {scratch.leaves.resize(slots);}
-        scratch.idx.clear();
-        scratch.idx.reserve(nleaf);
+        if constexpr(partition) {
+            scratch.idx.clear();
+            scratch.idx.reserve(nleaf);
+        }
         size_t count = 0;
         Box root;
         auto append = [&](Leaf &leaf) {
@@ -4313,12 +4330,13 @@ struct LETNativeCoverBuilder {
             }
             leaf.invalid = 0;
             for(int d = 0; d < 3; ++d) {
-                leaf.mid[d] = 0.5 * (leaf.bmin[d] + leaf.bmax[d]);
+                if constexpr(partition) {leaf.mid[d] = 0.5 * (leaf.bmin[d] + leaf.bmax[d]);}
                 if(!(std::isfinite(leaf.bmin[d]) && std::isfinite(leaf.bmax[d]) && leaf.bmin[d] <= leaf.bmax[d]))
                     {leaf.invalid |= 1u << d;}
             }
             root.add(leaf);
-            scratch.idx.push_back((int) count++);
+            if constexpr(partition) {scratch.idx.push_back((int) count);}
+            ++count;
         };
         for(int k = 0; k < src.nclusters; ++k) {
             Leaf &leaf = scratch.leaves[count];
@@ -4359,7 +4377,7 @@ struct LETNativeCoverBuilder {
         const Sources src = peer_sources(rank);
         if(!owner_header_valid(src, topo, words, nleaf)) {return false;}
         const GpuLetPeerCover saved = peer;
-        const Box root = gather(src, direct);
+        const Box root = gather<false>(src, direct);
         bool ok = scratch.nleaves == (size_t) nleaf;
         /* The partition read the owner's orphan boxes; they must be ours too. */
         const int *boxes = topo + OwnerHeader + 2 * (src.nclusters + src.norphans);
@@ -5025,6 +5043,11 @@ static double    g_let_phase_t[6] = {0, 0, 0, 0, 0, 0};
 static double    g_let_inst_split[5] = {0, 0, 0, 0, 0};
 static double    g_let_inst_build[5] = {0, 0, 0, 0, 0};
 static double    g_let_setup_split[3] = {0, 0, 0};
+static double g_let_meta_owner_s, g_let_meta_issue_s[3], g_let_meta_wait_s[3];
+static double g_let_direct_recv_s, g_let_direct_send_s, g_let_direct_serial_s, g_let_direct_credit_s;
+static size_t g_let_meta_bytes[3];
+static unsigned long long g_let_direct_sent_bytes;
+static unsigned long long g_let_meta_overlap[3];
 static long long g_let_inst_gpu_ok = 0, g_let_inst_host_fb = 0;
 
 static int let_retained_capacity(int current, int needed, int hard_cap)
@@ -5113,20 +5136,16 @@ static void let_owner_cover_build()
     const size_t nodes_check = 2 * (size_t) nleaf - 1;
     const size_t node_bytes_check = nodes_check * (Builder::Layout::RealFields * sizeof(double) + Builder::Layout::IntFields * sizeof(int));
     if(node_bytes_check > GIZMO_LET_HOST_COVER_CAP) {return;}
-    static std::vector<double> real;
-    static std::vector<int> integer;
     static Builder::Scratch scratch;
     try {
-        const size_t nodes = 2 * (size_t) nleaf - 1;
-        real.resize(nodes * Builder::Layout::RealFields);
-        integer.resize(nodes * Builder::Layout::IntFields);
         GpuLetPeerCover self = {};
-        self.spatial_count = (int) nodes;
-        Builder builder{scratch, real.data(), integer.data(), nodes, self, geometry,
+        self.spatial_count = (int) nodes_check;
+        /* The owner ships only the partition and orphan boxes. */
+        Builder builder{scratch, nullptr, nullptr, 0, self, geometry,
                         blob.data() + Builder::OwnerHeader + nleaf};
         const Builder::Box root = builder.gather(own, false);
         if(scratch.nleaves != (size_t) nleaf) {return;}
-        builder.build(0, nleaf, root, 0, -1, 0);
+        builder.build<true>(0, nleaf, root, 0, -1, 0);
         if(builder.nsplits != nleaf - 1) {return;}
         std::copy(scratch.idx.begin(), scratch.idx.end(), blob.begin() + Builder::OwnerHeader);
         int *boxes = blob.data() + Builder::OwnerHeader + 2 * (own.nclusters + own.norphans);
@@ -5468,7 +5487,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     }
     const int n_steps = 1 << PTask;
     long long rounds = 0, sent_bytes = 0;
-    double wait_s = 0, install_s = 0;
+    double wait_s = 0, install_s = 0, credit_s = 0, recv_s = 0, send_s = 0;
     const auto kind_sizes = let_wire_build_kind_sizes();
     /* A full-size chunk fits an empty round. Idle peers add no bytes. */
     auto local_window_end = [&](int begin) {
@@ -5530,13 +5549,17 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             if(p < NTask && (sent[p] < sc[p] || received[p] < rc[p])) {next = s; break;}
         }
         int progress[] = {status, next, status ? n_steps : local_window_end(win.end)};
+        const double credit_begin = my_second();
         MPI_Allreduce(MPI_IN_PLACE, progress, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        credit_s += timediff(credit_begin, my_second());
         if(progress[0]) {return progress[0];}
         step = progress[1];
         end = progress[2];
         if(step < win.end) {
             end = local_window_end(step);
+            const double rewind_begin = my_second();
             MPI_Allreduce(MPI_IN_PLACE, &end, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            credit_s += timediff(rewind_begin, my_second());
         }
         return (step < n_steps && step == end) ? prepare_failed : 0;
     };
@@ -5693,13 +5716,17 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             if(!gizmo_controlled_stop_local_reason()) {status = plan_install(win);}
             double wait_begin = my_second();
             MPI_Waitall((int) win.recv.size(), win.requests.data(), MPI_STATUSES_IGNORE);
-            wait_s += timediff(wait_begin, my_second());
+            const double recv_wait = timediff(wait_begin, my_second());
+            recv_s += recv_wait;
+            wait_s += recv_wait;
             const double install_begin = my_second();
             if(!status && !gizmo_controlled_stop_local_reason()) {status = install(w);}
             install_s += timediff(install_begin, my_second());
             wait_begin = my_second();
             MPI_Waitall((int) win.send.size(), win.requests.data() + win.recv.size(), MPI_STATUSES_IGNORE);
-            wait_s += timediff(wait_begin, my_second());
+            const double send_wait = timediff(wait_begin, my_second());
+            send_s += send_wait;
+            wait_s += send_wait;
             ++rounds;
             sent_bytes += win.out_bytes;
 
@@ -5755,6 +5782,13 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     }
     Numforeignnodes_highwater = std::max((long long) Numforeignnodes_highwater, foreign_needed);
     g_let_phase_t[3] = wait_s; g_let_phase_t[4] = install_s; g_let_phase_t[5] = 0;
+    if(ThisTask == 0) {
+        g_let_direct_sent_bytes += sent_bytes;
+        g_let_direct_recv_s += recv_s;
+        g_let_direct_send_s += send_s;
+        if(serial) {g_let_direct_serial_s += wait_s;}
+        g_let_direct_credit_s += credit_s;
+    }
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_let_pending_total += uint64_t(sent_bytes) + header_send.size() * sizeof(LETSubtreeHeader);
 #endif
@@ -7434,6 +7468,19 @@ void let_phase_report_local(long long out[18])
                g_let_inst_split[3], g_let_inst_split[4], g_let_inst_gpu_ok, g_let_inst_host_fb);
         printf("..LET setup split (rank0, cum s): pay=%.2f meta=%.2f open=%.2f\n",
                g_let_setup_split[0], g_let_setup_split[1], g_let_setup_split[2]);
+        printf("..LET breakdown (rank0, cum s): meta_prep=%.3f owner=%.3f "
+               "gather_issue(cl/or/top)=%.3f/%.3f/%.3f gather_wait=%.3f/%.3f/%.3f "
+               "gather_MiB=%.1f/%.1f/%.1f overlap=%llu/%llu/%llu "
+               "direct_tx_MiB=%.1f wait(recv/send/serial)=%.3f/%.3f/%.3f credit_vote=%.3f\n",
+               g_let_setup_split[1] - g_let_meta_owner_s
+                   - std::accumulate(g_let_meta_issue_s, g_let_meta_issue_s + 3, 0.0)
+                   - std::accumulate(g_let_meta_wait_s, g_let_meta_wait_s + 3, 0.0),
+               g_let_meta_owner_s, g_let_meta_issue_s[0], g_let_meta_issue_s[1], g_let_meta_issue_s[2],
+               g_let_meta_wait_s[0], g_let_meta_wait_s[1], g_let_meta_wait_s[2],
+               g_let_meta_bytes[0] / 1048576.0, g_let_meta_bytes[1] / 1048576.0, g_let_meta_bytes[2] / 1048576.0,
+               g_let_meta_overlap[0], g_let_meta_overlap[1], g_let_meta_overlap[2],
+               g_let_direct_sent_bytes / 1048576.0, g_let_direct_recv_s, g_let_direct_send_s,
+               g_let_direct_serial_s, g_let_direct_credit_s);
         const auto *dec = g_let_native_declined;
         const auto total = std::accumulate(dec + 1, dec + GpuLetDeclineCount, 0ULL);
         printf("..let_gpu_pack (rank0, cum): ok=%llu dec=%llu dec_avail=%llu dec_cover_cap=%llu dec_cover_oom=%llu "
@@ -7461,18 +7508,46 @@ struct LetCoverGather {
     int nsend = 0;
     size_t extent = 0;
     bool deferred = false;
+    int rd_mask = 0;
+    MPI_Request requests[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+
+    void post_hop()
+    {
+        const int peer = ThisTask ^ rd_mask;
+        const int own = ThisTask & ~(rd_mask - 1), remote = peer & ~(rd_mask - 1);
+        auto *base = static_cast<unsigned char *>(recv);
+        const int in = (int) (extent * (offsets[remote + rd_mask] - offsets[remote]));
+        const int out = (int) (extent * (offsets[own + rd_mask] - offsets[own]));
+        int err = MPI_Irecv(base + extent * offsets[remote], in, MPI_BYTE, peer,
+                            TAG_ALLGATHERV_P2P, MPI_COMM_WORLD, &requests[0]);
+        if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cluster gather MPI_Irecv");}
+        err = MPI_Isend(base + extent * offsets[own], out, MPI_BYTE, peer,
+                        TAG_ALLGATHERV_P2P, MPI_COMM_WORLD, &requests[1]);
+        if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cluster gather MPI_Isend");}
+    }
 
     void issue(const void *sb, int ns, void *rb, const int *rc, const int *off,
-               size_t size, bool early, MPI_Request &request)
+               size_t size, bool overlap, bool cluster)
     {
         send = sb; nsend = ns; recv = rb; elements = rc; offsets = off; extent = size;
         const size_t bytes = size * (size_t) off[NTask];
         const bool sparse = std::find(rc, rc + NTask, 0) != rc + NTask;
         const bool power_of_two = (NTask & (NTask - 1)) == 0;
-        /* Keep the existing large/sparse route that works around Cray MPICH's
-         * gather regressions. Its blocking work runs at the normal LET entry. */
-        deferred = !early || bytes > INT_MAX ||
-                   (power_of_two && bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES) ||
+        const bool large_dense = power_of_two && bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES;
+        const bool striped = GizmoNodeStripeAllgatherOk && GizmoNodeCount >= GIZMO_ALLGATHERV_STRIPE_MIN_NODES
+                             && bytes >= GIZMO_ALLGATHERV_STRIPE_MIN_BYTES;
+        /* Start the flat cluster route during finalization. Only this gather
+         * uses the P2P tag here, and it drains before the pseudo exchange. */
+        deferred = false;
+        if(overlap && cluster && large_dense && !sparse && !striped &&
+           bytes <= GIZMO_ALLGATHERV_P2P_CHUNK_BYTES) {
+            if(ns != rc[ThisTask]) {gizmo_fatal_fast_exit(90009104, "LET cluster gather count mismatch");}
+            memcpy(static_cast<unsigned char *>(rb) + size * off[ThisTask], sb, size * ns);
+            rd_mask = 1;
+            post_hop();
+            return;
+        }
+        deferred = !overlap || bytes > INT_MAX || large_dense ||
                    (sparse && bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES);
         if(deferred) {return;}
         try {
@@ -7485,7 +7560,7 @@ struct LetCoverGather {
             gizmo_mpi_allgatherv_ensure_elem_type(&record, size);
             static const char dummy = 0;
             const int err = MPI_Iallgatherv(ns ? sb : &dummy, ns, record, rb, rc, off,
-                                            record, MPI_COMM_WORLD, &request);
+                                            record, MPI_COMM_WORLD, &requests[0]);
             if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cover MPI_Iallgatherv");}
             MPI_Type_free(&record);
             return;
@@ -7496,37 +7571,114 @@ struct LetCoverGather {
         }
         static const char dummy = 0;
         const int err = MPI_Iallgatherv(ns ? sb : &dummy, (int) (size * ns), MPI_BYTE,
-                                        rb, counts.data(), displs.data(), MPI_BYTE, MPI_COMM_WORLD, &request);
+                                        rb, counts.data(), displs.data(), MPI_BYTE, MPI_COMM_WORLD, &requests[0]);
         if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cover MPI_Iallgatherv");}
     }
 
-    void finish() const
+    void advance_hop()
     {
-        if(deferred) {gizmo_mpi_allgatherv_typed(send, nsend, recv, elements, offsets, extent, MPI_COMM_WORLD);}
+        rd_mask *= 2;
+        if(rd_mask == NTask) {rd_mask = 0;}
+        else {post_hop();}
+    }
+
+    void progress()
+    {
+        while(rd_mask) {
+            int done = 0;
+            const int err = MPI_Testall(2, requests, &done, MPI_STATUSES_IGNORE);
+            if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cluster gather MPI_Testall");}
+            if(!done) {return;}
+            advance_hop();
+        }
+    }
+
+    void finish()
+    {
+        if(deferred) {
+            gizmo_mpi_allgatherv_typed(send, nsend, recv, elements, offsets, extent, MPI_COMM_WORLD);
+        } else {
+            do {
+                const int err = MPI_Waitall(2, requests, MPI_STATUSES_IGNORE);
+                if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cover gather MPI_Waitall");}
+                if(rd_mask) {advance_hop();}
+            } while(rd_mask);
+        }
+        extent = 0;
     }
 };
 
 struct LetTreeSetup {
     std::vector<LETPerRankPayload> payloads;
     LetCoverGather gathers[3];
-    MPI_Request requests[3] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL, MPI_REQUEST_NULL};
     let_exchange_status_t status = LET_OK;
-    bool prepared = false, topology_deferred = false, owner_topology = false, issued = false;
-    bool membership_invalid = false;
-    double payload_s = 0, metadata_s = 0;
+    bool prepared = false, topology_deferred = false, owner_topology = false, membership_invalid = false;
+    double payload_s = 0, metadata_s = 0, owner_s = 0;
+    double issue_s[3] = {}, wait_s[3] = {};
+    size_t bytes[3] = {};
+    bool overlap[3] = {};
 
-    void wait()
+    void reset()
     {
-        if(!issued) {return;}
+        /* All posted requests have drained. Retain the MPI/payload workspace. */
+        for(auto &gather : gathers) {gather.extent = 0;}
+        status = LET_OK;
+        prepared = topology_deferred = owner_topology = membership_invalid = false;
+        payload_s = metadata_s = owner_s = 0;
+        std::fill_n(issue_s, 3, 0.0);
+        std::fill_n(wait_s, 3, 0.0);
+        std::fill_n(bytes, 3, 0);
+        std::fill_n(overlap, 3, false);
+    }
+
+    void issue(int k, const void *sb, int ns, void *rb, const int *rc, const int *off,
+               size_t size, bool allow_overlap)
+    {
         const double start = my_second();
-        const int err = MPI_Waitall(3, requests, MPI_STATUSES_IGNORE);
-        if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, "LET cover MPI_Waitall");}
-        issued = false;
-        metadata_s += timediff(start, my_second());
+        gathers[k].issue(sb, ns, rb, rc, off, size, allow_overlap, k == 0);
+        issue_s[k] += timediff(start, my_second());
+        bytes[k] = size * (size_t) off[NTask];
+        overlap[k] = !gathers[k].deferred;
+    }
+
+    void finish(bool include_deferred)
+    {
+        for(int k = 0; k < 3; ++k) {
+            auto &gather = gathers[k];
+            if(!gather.extent || (!include_deferred && gather.deferred)) {continue;}
+            const double start = my_second();
+            gather.finish();
+            const double elapsed = timediff(start, my_second());
+            wait_s[k] += elapsed;
+            metadata_s += elapsed;
+        }
+    }
+
+    void build_topology(bool overlap)
+    {
+        const double start = my_second();
+        let_owner_cover_build();
+        const double elapsed = timediff(start, my_second());
+        owner_s += elapsed;
+        g_let_cover_owner_s += elapsed;
+        issue(2, g_my_cover_topo.data(), (int) g_my_cover_topo.size(), g_cover_topo_all,
+              g_cover_topo_rc.data(), g_cover_topo_off.data(), sizeof(int), overlap);
     }
 };
 
 static LetTreeSetup g_early_let_setup;
+
+void let_progress_treebuild_setup()
+{
+    auto &setup = g_early_let_setup;
+    if(setup.gathers[0].rd_mask) {
+        const double start = my_second();
+        setup.gathers[0].progress();
+        const double elapsed = timediff(start, my_second());
+        setup.issue_s[0] += elapsed;
+        setup.metadata_s += elapsed;
+    }
+}
 
 static let_exchange_status_t let_prepare_tree_setup(LetTreeSetup &setup, int native_eligible,
                                                     bool try_direct, bool allow_direct, bool early)
@@ -7705,25 +7857,16 @@ static let_exchange_status_t let_prepare_tree_setup(LetTreeSetup &setup, int nat
     }
     setup.owner_topology = owner_topo;
     if(total_clusters > 0) {
-        setup.gathers[0].issue(g_my_clusters, g_my_clusters_n, g_cluster_all, g_cluster_rc,
-                               g_cluster_off, sizeof(LETClusterWire), early, setup.requests[0]);
+        setup.issue(0, g_my_clusters, g_my_clusters_n, g_cluster_all, g_cluster_rc,
+                    g_cluster_off, sizeof(LETClusterWire), early);
     }
     if(total_orphans > 0) {
-        setup.gathers[1].issue(g_my_orphans, g_my_orphans_n, g_orphan_all, g_orphan_rc,
-                               g_orphan_off, sizeof(LETOrphanRecord), early, setup.requests[1]);
+        setup.issue(1, g_my_orphans, g_my_orphans_n, g_orphan_all, g_orphan_rc,
+                    g_orphan_off, sizeof(LETOrphanRecord), early);
     }
-    /* Orphan topology uses geometry from the pseudo publication. Its gather
-     * can start here only when no rank needs that geometry. */
+    /* Orphan topology uses geometry from the pseudo publication. */
     setup.topology_deferred = owner_topo && early && total_orphans > 0;
-    if(owner_topo && !setup.topology_deferred) {
-        const double t_owner = my_second();
-        let_owner_cover_build();
-        g_let_cover_owner_s += timediff(t_owner, my_second());
-        setup.gathers[2].issue(g_my_cover_topo.data(), (int) g_my_cover_topo.size(),
-                               g_cover_topo_all, g_cover_topo_rc.data(), g_cover_topo_off.data(),
-                               sizeof(int), early, setup.requests[2]);
-    }
-    setup.issued = early;
+    if(owner_topo && !setup.topology_deferred) {setup.build_topology(early);}
     setup.metadata_s = timediff(meta_start, my_second());
     return LET_OK;
 }
@@ -7735,14 +7878,14 @@ void let_begin_treebuild_setup(int native_eligible)
 #else
     if(NTask <= 1 || MaxForeignNodes <= 0 || gizmo_gpu_is_host_backend() || !gizmo_mpi_gpu_direct_enabled()) {return;}
     auto &setup = g_early_let_setup;
-    setup = {};
+    setup.reset();
     setup.status = let_prepare_tree_setup(setup, native_eligible, true, true, true);
 #endif
 }
 
 void let_wait_treebuild_setup()
 {
-    g_early_let_setup.wait();
+    g_early_let_setup.finish(false);
 }
 
 static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out, int native_eligible, bool allow_direct, bool refreshed)
@@ -7776,7 +7919,6 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     const double t_phase_start = my_second();
 
     g_let_pack_oom = 0;   /* fresh status for this exchange */
-    g_cover_topo_ready = false;   /* owner topologies describe one exchange's clusters */
     g_let_export_slot_epoch = g_let_slot_rearrange_epoch;
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
@@ -7792,27 +7934,27 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
      * writes every slot of this exchange's import, and a slot past the import is reachable from
      * no node. */
 
-    LetTreeSetup setup;
-    if(allow_direct) {std::swap(setup, g_early_let_setup);}
+    static LetTreeSetup staged_setup;
+    auto &setup = allow_direct ? g_early_let_setup : staged_setup;
+    struct SetupReset {
+        LetTreeSetup &setup;
+        ~SetupReset() {setup.reset();}
+    } reset{setup};
     if(!setup.prepared) {setup.status = let_prepare_tree_setup(setup, native_eligible, try_direct, allow_direct, false);}
     if(setup.status != LET_OK) {
         if(setup.membership_invalid) {endrun(90000094);}
         return setup.status;
     }
-    setup.wait();
     auto *all_payloads = setup.payloads.data();
-    const double meta_start = my_second();
-    for(const auto &gather : setup.gathers) {gather.finish();}
     if(setup.topology_deferred) {
-        const double t_owner = my_second();
-        let_owner_cover_build();
-        g_let_cover_owner_s += timediff(t_owner, my_second());
-        gizmo_mpi_allgatherv_typed(g_my_cover_topo.data(), (int) g_my_cover_topo.size(),
-                                   g_cover_topo_all, g_cover_topo_rc.data(), g_cover_topo_off.data(),
-                                   sizeof(int), MPI_COMM_WORLD);
+        /* Geometry is now published. Start eligible topology traffic before
+         * completing any cluster/orphan tables still on the blocking route. */
+        const double start = my_second();
+        setup.build_topology(NTask >= 64);
+        setup.metadata_s += timediff(start, my_second());
     }
+    setup.finish(true);
     g_cover_topo_ready = setup.owner_topology;
-    setup.metadata_s += timediff(meta_start, my_second());
     const double t_phase_pack = my_second();
     g_let_phase_t[0] = timediff(t_phase_start, t_phase_pack);
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
@@ -8547,6 +8689,15 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     if(!direct_capacity_refused) {
         g_let_setup_split[0] += setup.payload_s;
         g_let_setup_split[1] += setup.metadata_s;
+        if(ThisTask == 0) {
+            g_let_meta_owner_s += setup.owner_s;
+            for(int k = 0; k < 3; ++k) {
+                g_let_meta_issue_s[k] += setup.issue_s[k];
+                g_let_meta_wait_s[k] += setup.wait_s[k];
+                g_let_meta_bytes[k] += setup.bytes[k];
+                g_let_meta_overlap[k] += setup.overlap[k];
+            }
+        }
     }
     if(direct && exch_status == LET_OK && native_output.peers) {
         if(ThisTask == 0) {

@@ -527,14 +527,21 @@ static int force_exchange_pseudodata_preflight_local(int total_leaves);
 static bool pseudo_mirror_pending = false;
 static std::vector<GpuPseudoTopNode> pseudo_owned_nodes;
 static std::vector<GpuPseudoTopGeometry> pseudo_top_geometry;
+static bool pseudo_top_geometry_valid = false;
 
-/* LET requests the compact geometry only if its orphan cover needs it. */
+/* Share the compact snapshot between the owner partition and sender cover
+ * assembly. Gather lazily when an orphan cover first needs mirror geometry. */
 const GpuPseudoTopGeometry *force_exchange_pseudodata_top_geometry()
 {
     if(!pseudo_mirror_pending || NTopnodes <= 0) {return nullptr;}
-    try {pseudo_top_geometry.resize(NTopnodes);}
-    catch(const std::bad_alloc &) {return nullptr;}
-    return gpu_gather_pseudo_top_geometry(pseudo_top_geometry.data()) ? nullptr : pseudo_top_geometry.data();
+    if(!pseudo_top_geometry_valid || pseudo_top_geometry.size() != (size_t) NTopnodes) {
+        pseudo_top_geometry_valid = false;
+        try {pseudo_top_geometry.resize(NTopnodes);}
+        catch(const std::bad_alloc &) {return nullptr;}
+        if(gpu_gather_pseudo_top_geometry(pseudo_top_geometry.data())) {return nullptr;}
+        pseudo_top_geometry_valid = true;
+    }
+    return pseudo_top_geometry.data();
 }
 
 int force_treebuild(int npart, struct unbind_data *mp)
@@ -817,6 +824,9 @@ let_build_attempt:
         }
         aos_hmax_s += timediff(t_aos_hmax, my_second());
     }
+#ifdef TREE_IMPORTS_FOREIGN_SUBTREES
+    let_progress_treebuild_setup();
+#endif
     /* Set top-tree flags in the mirror and in any live host image. */
     if(!gizmo_controlled_stop_local_reason() && gpu_force_flag_localnodes() != 0) {endrun(90000071);}
     if(!gizmo_controlled_stop_local_reason()) {
@@ -1807,6 +1817,8 @@ bool force_tree_let_metadata_fits(size_t bytes, int blocks)
 
 static int force_exchange_pseudodata_preflight_local(int total_leaves)
 {
+    /* Any rebuilt or refreshed top tree starts a new pseudo publication. */
+    pseudo_top_geometry_valid = false;
     pseudo_mirror_pending = gpu_gravity_tree_host_aos_stale();
     if(pseudo_mirror_pending) {
         try {
@@ -2112,6 +2124,7 @@ int force_exchange_pseudodata_complete(void)
     if(DomainMoment_pending == NULL) {endrun(90000076); return 1;}
     const bool mirror_only = pseudo_mirror_pending && gpu_gravity_tree_host_aos_stale();
     pseudo_mirror_pending = false;
+    pseudo_top_geometry_valid = false;
     struct DomainNODE *DomainMoment = DomainMoment_pending;
 
     while(pseudo_rd_active)
@@ -5349,7 +5362,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * zero otherwise), and force_tree_grow_foreign_storage adds the rest once the exact count is in
      * hand -- see AllocatedForeignNodes.  Each rank sizes from its OWN past demand: sizing from the
      * ceiling instead would reserve every rank the worst rank's import, for the whole run.
-     * MaxForeignNodes starts at MaxNodes + synth_overhead, where synth_overhead accounts
+     * The index estimate starts with MaxNodes + synth_overhead, where synth_overhead accounts
      * for synthesized particle leaves (one entry per particle that is a direct child of an essential
      * multi-particle node).  Synthesis overhead ≤ NumPart_per_rank per received rank; using
      * 2 × (All.MaxPartAssignable / PartAllocFactor) = 2 × TotNumPart / NTask as headroom covers NTask=2
@@ -5392,16 +5405,17 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     else
     {
         double synth_overhead = 2.0 * (double)All.MaxPartAssignable / (double)All.PartAllocFactor;
-        /* A starting guess only.  What a rank actually imports is not predictable from the size of
-         * its own tree, so this is deliberately not tuned: the runtime floor below is raised to the
-         * demand the first time an import does not fit, and that is what sizes the range from then
-         * on.  Being wrong here costs one extra tree rebuild, and the range itself costs four bytes
-         * per slot. */
-        long long base = (long long) ceil((double)MaxNodes + synth_overhead);
-        /* Take the larger of the starting guess and the runtime floor (raised by force_treebuild
-         * when an import does not fit the index range). This is the SOLE place MaxForeignNodes is
-         * derived. */
-        long long want = (base > RuntimeMinLETForeignNodes) ? base : RuntimeMinLETForeignNodes;
+        const long long base = (long long) ceil((double)MaxNodes + synth_overhead);
+        /* Apply the same 50% index headroom as overflow recovery before numbering pseudos.
+         * Clip only the speculative increment so an otherwise valid tree still fits.
+         * Bound Nextnode using the rank-independent particle index base, which
+         * upper-bounds tree_particle_slots. Physical node backing is independent. */
+        const long long index_limit = (long long) INT_MAX - 1 - All.TreeNodeIndexBase - MaxNodes - NTopleaves;
+        const long long nextnode_limit = (long long) INT_MAX - All.TreeNodeIndexBase - NTopnodes;
+        const long long headroom = std::max(0LL, std::min(index_limit, nextnode_limit) - base);
+        const long long spec_pad = (NTask > 1) ? std::min((long long) ceil(LET_FOREIGN_PAD_FRACTION * base), headroom) : 0LL;
+        const long long initial = base + spec_pad;
+        long long want = std::max(initial, RuntimeMinLETForeignNodes);
 #ifndef TREE_IMPORTS_FOREIGN_SUBTREES
         want = 0;   /* nothing is ever imported */
 #endif

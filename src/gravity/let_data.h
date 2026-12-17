@@ -507,5 +507,7 @@ void let_finalize_unredirected_foreign_topleaves(void);
 }
 #endif
 
+/* Advance early cluster traffic between finalization and pseudo publication. */
+void let_progress_treebuild_setup();
 
 #endif /* GIZMO_LET_DATA_H */
