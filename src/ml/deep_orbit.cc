@@ -2657,8 +2657,12 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                         int n_chk = 0, n_chk_in = 0, n_chk_out = 0;
                         const int n_pk = (int)pk_idx.size();
                         const int n_take = std::min(n_pk, 256);
-                        std::vector<double> hyb_rel_errs;
-                        hyb_rel_errs.reserve((size_t)n_take);
+                        std::vector<double> hyb_rel_errs((size_t)n_take, 0.0);
+                        std::vector<double> v_e2s((size_t)n_take, 0.0), v_e2h((size_t)n_take, 0.0), v_ia2((size_t)n_take, 0.0);
+                        std::vector<uint8_t> v_in((size_t)n_take, 0u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_take >= 64)
+#endif
                         for(int u = 0; u < n_take; u++) {
                             const int j = (int)(((long long)u * n_pk) / n_take);
                             const SampleRec &sr = all_samps[pk_idx[j]];
@@ -2675,13 +2679,19 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                             const double e2s = ex_s*ex_s + ey_s*ey_s + ez_s*ez_s;
                             const double e2h = ex_h*ex_h + ey_h*ey_h + ez_h*ez_h;
                             const double inv_a = 1.0 / std::max(sr.anorm, a_rel_fl);
-                            const double ia2 = inv_a * inv_a;
+                            v_e2s[u] = e2s;
+                            v_e2h[u] = e2h;
+                            v_ia2[u] = inv_a * inv_a;
+                            hyb_rel_errs[u] = std::sqrt(e2h) * inv_a;
+                            const Vec3<double> sp{sr.pos[0], sr.pos[1], sr.pos[2]};
+                            v_in[u] = (do_min_image(sp, pk.ctr).norm_sq() < r_in_cut2) ? 1u : 0u;
+                        }
+                        for(int u = 0; u < n_take; u++) {
+                            const double e2s = v_e2s[u], e2h = v_e2h[u], ia2 = v_ia2[u];
                             err2_spl += e2s; err2_hyb += e2h;
                             rel2_spl += e2s * ia2; rel2_hyb += e2h * ia2;
-                            hyb_rel_errs.push_back(std::sqrt(e2h) * inv_a);
                             n_chk++;
-                            const Vec3<double> sp{sr.pos[0], sr.pos[1], sr.pos[2]};
-                            if(do_min_image(sp, pk.ctr).norm_sq() < r_in_cut2) {
+                            if(v_in[u]) {
                                 err2_spl_in += e2s; err2_hyb_in += e2h; n_chk_in++;
                             } else {
                                 rel2_spl_out += e2s * ia2; rel2_hyb_out += e2h * ia2; n_chk_out++;

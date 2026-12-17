@@ -161,7 +161,7 @@ static void hydro_substep_dev_csr_free_unfenced(void)
 static void hydro_substep_release_fence_checked(const std::string &fence_lbl, const char *site)
 {
     try {
-        Kokkos::fence(fence_lbl);
+        Kokkos::DefaultExecutionSpace().fence(fence_lbl);
     } catch(const std::exception &e) {
         try {
             Kokkos::fence(g_substep_release_recover_lbl);
@@ -889,7 +889,7 @@ static int hydro_substep_drop_idle_pool_checked(const char *tag)
         return 0; /* host OOM preparing optional trim label: decline trim cleanly */
     }
     try {
-        Kokkos::fence(fence_label);
+        Kokkos::DefaultExecutionSpace().fence(fence_label);
     } catch(const std::exception &e) {
         try {
             Kokkos::fence(recover_label);
@@ -955,7 +955,7 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
                 return 0; /* host OOM preparing optional trim label: decline trim cleanly */
             }
             try {
-                Kokkos::fence(fence_label);
+                Kokkos::DefaultExecutionSpace().fence(fence_label);
             } catch(const std::exception &e) {
                 try {
                     Kokkos::fence(recover_label);
@@ -1040,7 +1040,7 @@ extern "C" int hydro_substep_dev_pool_trim_if_idle(void)
         return 0;
     }
     try {
-        Kokkos::fence(fence_label);
+        Kokkos::DefaultExecutionSpace().fence(fence_label);
     } catch(const std::exception &e) {
         try {
             Kokkos::fence(recover_label);
@@ -4547,7 +4547,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     const size_t need_bytes = bytes_p + bytes_c;
                     if(g_tsub_hbm_p == nullptr || g_tsub_hbm_c == nullptr ||
                        g_tsub_hbm_cap_p < bytes_p || g_tsub_hbm_cap_c < bytes_c) {
-                        Kokkos::fence("tsub_hbm_realloc");
+                        Kokkos::DefaultExecutionSpace().fence("tsub_hbm_realloc");
                         tsub_hbm_free_unfenced();
                         g_tsub_hbm_hole_checked = 1;
                         g_tsub_hbm_hole_ok = 1;

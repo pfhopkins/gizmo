@@ -3324,9 +3324,9 @@ extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void)
 {
     if(g_nlr_hbm_mirror_in_use > 0) {return 0;}
     if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return 0;}
-    Kokkos::fence("nlr_mode_a_hbm_mirror_trim");
-    if(g_nlr_hbm_mirror_c != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_c); g_nlr_hbm_mirror_c = nullptr;}
-    if(g_nlr_hbm_mirror_p != nullptr) {gizmo_gpu_free_device(g_nlr_hbm_mirror_p); g_nlr_hbm_mirror_p = nullptr;}
+    gx_fence_ngl_streams("nlr_mode_a_hbm_mirror_trim");
+    if(g_nlr_hbm_mirror_c != nullptr) {gizmo_gpu_free_device_unfenced(g_nlr_hbm_mirror_c); g_nlr_hbm_mirror_c = nullptr;}
+    if(g_nlr_hbm_mirror_p != nullptr) {gizmo_gpu_free_device_unfenced(g_nlr_hbm_mirror_p); g_nlr_hbm_mirror_p = nullptr;}
     g_nlr_hbm_mirror_cap_p = 0;
     g_nlr_hbm_mirror_cap_c = 0;
     g_nlr_hbm_mirror_meta  = NlrHbmMirrorMeta{};
@@ -3993,9 +3993,9 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             ctx.CellP   = orig_CellP;
             ctx.P_write = orig_P;
             if(owns_alloc) {
-                if(d_CellP_hbm || d_P_hbm) {Kokkos::fence("nlr_hbm_mirror_guard_free");}
-                if(d_CellP_hbm) {gizmo_gpu_free_device(d_CellP_hbm); d_CellP_hbm = nullptr;}
-                if(d_P_hbm)     {gizmo_gpu_free_device(d_P_hbm);     d_P_hbm = nullptr;}
+                if(d_CellP_hbm || d_P_hbm) {gx_fence_ngl_streams("nlr_hbm_mirror_guard_free");}
+                if(d_CellP_hbm) {gizmo_gpu_free_device_unfenced(d_CellP_hbm); d_CellP_hbm = nullptr;}
+                if(d_P_hbm)     {gizmo_gpu_free_device_unfenced(d_P_hbm);     d_P_hbm = nullptr;}
             }
             if(pinned_use) {
                 g_nlr_hbm_mirror_in_use--;

@@ -649,7 +649,7 @@ static CoolingCompactPool g_cool_compact;
 static void cooling_compact_pool_release(int already_fenced = 0)
 {
     if(!already_fenced && (g_cool_compact.dev_in || g_cool_compact.dev_out || g_cool_compact.dev_P || g_cool_compact.dev_Cell)) {
-        try { Kokkos::fence("cool_cmp_rel"); }
+        try { Kokkos::DefaultExecutionSpace().fence("cool_cmp_rel"); }
         catch(const std::exception &e) {
             char fmsg[256];
             snprintf(fmsg, sizeof(fmsg), "cooling_compact_pool_release: fence failed: %s", e.what());
@@ -5051,7 +5051,7 @@ static const std::string g_tsub_kick_init_gpu_lbl("transport_substep_kick_init_g
 static void transport_substep_kick_release_fence_checked(const char *site)
 {
     try {
-        Kokkos::fence(g_tsub_kick_release_lbl);
+        Kokkos::DefaultExecutionSpace().fence(g_tsub_kick_release_lbl);
     } catch(const std::exception &e) {
         try {
             Kokkos::fence(g_tsub_kick_err_recover_lbl);

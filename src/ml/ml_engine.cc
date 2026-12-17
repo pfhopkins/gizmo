@@ -1691,8 +1691,12 @@ static ml_arena::DeviceOnlyBuf1D<uint64_t> g_gen_d_keys;        /* S * 2 * 4096 
 static ml_arena::DeviceOnlyBuf1D<uint32_t> g_gen_d_groups;      /* S * 2 * 4096 */
 static ml_arena::DeviceOnlyBuf1D<uint32_t> g_gen_d_perm;        /* S * 2 * 4096 */
 static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_win_prop;    /* 8192 * 8 doubles (64 B) */
+static ml_arena::DeviceOnlyBuf1D<MlArchSpec>  g_gen_d_op_arch;  /* ML_MAX_OPERATORS (~6.5 KiB; keeps Kokkos functors < 512 B LocalMemory!) */
+static ml_arena::DeviceOnlyBuf1D<MlModelMeta> g_gen_d_pub_meta; /* S * 3 (~70 KiB; keeps ml_s08_batch_infer < 512 B LocalMemory!) */
 
 /* Single serialized typed pinned staging buffers (zero UB, zero overwrite races, <= 0.75 MiB total) */
+static ml_arena::PinnedBuf1D<MlArchSpec>   g_gen_h_stage_arch;   /* ML_MAX_OPERATORS (~6.5 KiB) */
+static ml_arena::PinnedBuf1D<MlModelMeta>  g_gen_h_stage_meta;   /* 1 MlModelMeta (~0.4 KiB) */
 static ml_arena::PinnedBuf1D<double>       g_gen_h_stage_dbl;    /* 4096 * max_stride doubles (<= 0.50 MiB) */
 static ml_arena::PinnedBuf1D<uint64_t>     g_gen_h_stage_u64;    /* 4096 u64 (32 KiB) */
 static ml_arena::PinnedBuf1D<uint32_t>     g_gen_h_stage_u32;    /* 4096 u32 (16 KiB) */
@@ -1825,11 +1829,14 @@ void ml_engine_compute_worst_case_budget(MlMemoryBudget &out)
     const size_t samples = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * (size_t)ML_MAX_ONLINE_SAMPLE_STRIDE * sizeof(double);
     const size_t sort_perm = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * (8u + 4u + 4u);
     const size_t win_prop = (size_t)ML_MAX_WIN_PROPOSAL_PARTS * (size_t)ML_WIN_PROPOSAL_BYTES;
+    const size_t arch_meta_dev = (size_t)ML_MAX_OPERATORS * sizeof(MlArchSpec)
+                               + S * (size_t)ML_SLOT_BUFFERS * sizeof(MlModelMeta);
     const size_t stage_pinned = (size_t)ML_MAX_SAMPLES_PER_SLICE * (size_t)ML_MAX_ONLINE_SAMPLE_STRIDE * sizeof(double)
                               + (size_t)ML_MAX_SAMPLES_PER_SLICE * (sizeof(uint64_t) + 2u * sizeof(uint32_t))
                               + (2u * (size_t)ML_MAX_AUX_PER_MODEL + (size_t)ML_MAX_EXPORT_PARAMS + 3u * (size_t)ML_MAX_ONLINE_PARAMS) * sizeof(double)
+                              + (size_t)ML_MAX_OPERATORS * sizeof(MlArchSpec) + sizeof(MlModelMeta)
                               + 131072u; /* 128 KiB canonical wire staging */
-    out.device_bytes       = pub_params + work_params + work_aux + aux_meta + opt_mv + pgrad + samples + sort_perm + win_prop;
+    out.device_bytes       = pub_params + work_params + work_aux + aux_meta + opt_mv + pgrad + samples + sort_perm + win_prop + arch_meta_dev;
     out.pinned_host_bytes  = aux_meta + stage_pinned;
     out.n_slots_registered = ML_MAX_SLOTS_TOTAL;
 }
@@ -1860,11 +1867,14 @@ void ml_engine_compute_memory_budget(MlMemoryBudget &out)
     const size_t samples     = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * max_stride * sizeof(double);
     const size_t sort_perm   = S * 2u * (size_t)ML_MAX_SAMPLES_PER_SLICE * (sizeof(uint64_t) + 2u * sizeof(uint32_t));
     const size_t win_prop    = (size_t)ML_MAX_WIN_PROPOSAL_PARTS * (size_t)ML_WIN_PROPOSAL_BYTES;
+    const size_t arch_meta_dev = (size_t)ML_MAX_OPERATORS * sizeof(MlArchSpec)
+                               + S * (size_t)ML_SLOT_BUFFERS * sizeof(MlModelMeta);
     const size_t stage_pinned = (size_t)ML_MAX_SAMPLES_PER_SLICE * max_stride * sizeof(double)
                               + (size_t)ML_MAX_SAMPLES_PER_SLICE * (sizeof(uint64_t) + 2u * sizeof(uint32_t))
                               + (2u * (size_t)ML_MAX_AUX_PER_MODEL + (size_t)ML_MAX_EXPORT_PARAMS + 3u * (size_t)ML_MAX_ONLINE_PARAMS) * sizeof(double)
+                              + (size_t)ML_MAX_OPERATORS * sizeof(MlArchSpec) + sizeof(MlModelMeta)
                               + 131072u;
-    out.device_bytes       = pub_params + work_params + work_aux + aux_meta + opt_mv + pgrad + samples + sort_perm + win_prop;
+    out.device_bytes       = pub_params + work_params + work_aux + aux_meta + opt_mv + pgrad + samples + sort_perm + win_prop + arch_meta_dev;
     out.pinned_host_bytes  = aux_meta + stage_pinned;
     out.n_slots_registered = (int)S;
 }
@@ -1924,7 +1934,11 @@ bool ml_engine_alloc_generic_pools(void)
         g_gen_d_groups.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_groups");
         g_gen_d_perm.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_perm");
         g_gen_d_win_prop.ensure_exact(ML_MAX_WIN_PROPOSAL_PARTS * (ML_WIN_PROPOSAL_BYTES / (int)sizeof(double)), "ml_gen_d_win_prop");
+        g_gen_d_op_arch.ensure_exact(ML_MAX_OPERATORS, "ml_gen_d_op_arch");
+        g_gen_d_pub_meta.ensure_exact(S * ML_SLOT_BUFFERS, "ml_gen_d_pub_meta");
 
+        g_gen_h_stage_arch.ensure_exact(ML_MAX_OPERATORS, "ml_gen_h_stage_arch");
+        g_gen_h_stage_meta.ensure_exact(1, "ml_gen_h_stage_meta");
         g_gen_h_stage_dbl.ensure_exact(ML_MAX_SAMPLES_PER_SLICE * max_stride, "ml_gen_h_stage_dbl");
         g_gen_h_stage_u64.ensure_exact(ML_MAX_SAMPLES_PER_SLICE, "ml_gen_h_stage_u64");
         g_gen_h_stage_u32.ensure_exact(ML_MAX_SAMPLES_PER_SLICE, "ml_gen_h_stage_u32");
@@ -1939,6 +1953,16 @@ bool ml_engine_alloc_generic_pools(void)
         if(!g_gen_h2d_ev_created) {g_gen_h2d_ev_created = (g_gen_h2d_ev.create() == 0);}
         if(!g_gen_train_h2d_ev_created) {g_gen_train_h2d_ev_created = (g_gen_train_h2d_ev.create() == 0);}
         g_gen_train_h2d_ev_recorded = false;
+
+        /* Upload registered operator MlArchSpec table once to device so all S0-08 kernels capture an 8 B
+         * pointer instead of a ~420 B struct, staying strictly below Kokkos CUDA's 512 B ConstantMemory threshold! */
+        for(int op = 0; op < ML_MAX_OPERATORS; op++) {
+            MlOperatorSpec sp{};
+            if(op < n_ops && ml_engine_get_operator_spec(op, sp)) {g_gen_h_stage_arch.h(op) = sp.arch;}
+            else {g_gen_h_stage_arch.h(op) = MlArchSpec{};}
+        }
+        Kokkos::deep_copy(*g_train_space, g_gen_d_op_arch.d, g_gen_h_stage_arch.h);
+        g_train_space->fence();
 
         /* Preserve any already-staged collect_records / g_staged_candidates / owner_rank on cold-start alloc! */
         g_gen_slots_alloc = S;
@@ -2015,6 +2039,10 @@ void ml_engine_release_generic_pools(void)
     g_gen_d_groups.release();
     g_gen_d_perm.release();
     g_gen_d_win_prop.release();
+    g_gen_d_op_arch.release();
+    g_gen_d_pub_meta.release();
+    g_gen_h_stage_arch.release();
+    g_gen_h_stage_meta.release();
     g_gen_h_stage_dbl.release();
     g_gen_h_stage_u64.release();
     g_gen_h_stage_u32.release();
@@ -2920,6 +2948,18 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
                                   g_gen_d_pub_params.d_range(p_off, p_off + (int)prop.n_params),
                                   g_gen_h_stage_params.h_sub((int)prop.n_params));
             }
+            {
+                const int m_off = gslot * ML_SLOT_BUFFERS + cand_buf;
+                MlModelMeta dmeta = meta;
+                dmeta.generation     = prop.parent_generation + 1;
+                dmeta.content_hash   = prop.content_hash;
+                dmeta.topology_epoch = prop.topology_epoch;
+                dmeta.valid          = 1;
+                g_gen_h_stage_meta.h(0) = dmeta;
+                Kokkos::deep_copy(exec,
+                                  g_gen_d_pub_meta.d_range(m_off, m_off + 1),
+                                  g_gen_h_stage_meta.h_sub(1));
+            }
             if(!g_gen_h2d_ev_created || g_gen_h2d_ev.record(exec) != 0) {
                 /* Quarantine destination and drain transfer stream before reusing staging! */
                 g_gen_slots[gslot].pub_bufs[cand_buf].quarantined = true;
@@ -3808,9 +3848,41 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
         if(s0.active_token != tok2 || !s0.chain_running || !s0.has_coalesced_pending ||
            st.coalesced_while_running != 5) {ok = 0;}
 
-        /* 4. Drive op0 (2 train quanta + validate + publish) to completion, alongside foreground work */
+        /* 3b. Non-explicit DAG budget gate test (Codex S0-06 P1-4): verify BOTH insufficient-budget
+         *     refusal (fit_steps < 1 -> budget_skips++) AND positive-budget clamping (0 < steps < quantum_steps). */
+        {
+            const int ph = ML_IDLE_PHASE_TIMESTEP;
+            double saved_dur[ML_PHASE_HIST];
+            for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
+            const int saved_cnt = g_phase_dur_cnt[ph];
+            const long long saved_bskips = g_stat_budget_skips;
+            ExecSpace().fence(); /* guarantee primary stream idle for non-explicit dispatch */
+
+            /* Subcase A: tiny idle window (0.01 ms < est_fixed_ms) -> MUST refuse and increment budget_skips */
+            g_phase_dur_cnt[ph] = ML_PHASE_HIST;
+            for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 0.01;}
+            const bool ref_ret = ml_engine_dag_dispatch(ph, false);
+            ml_engine_dag_get_slot_status(id0, 0, s0);
+            if(ref_ret || g_stat_budget_skips != saved_bskips + 1 || s0.steps_done != 0) {ok = 0;}
+
+            /* Subcase B: moderate idle window (~5.5 steps) -> MUST dispatch and clamp strictly to exact 5 steps */
+            const double mod_ms = g_dag_stats.est_fixed_ms + 5.5 * std::max(g_dag_stats.est_step_ms, 0.01);
+            for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = mod_ms;}
+            const bool clamp_ret = ml_engine_dag_dispatch(ph, false);
+            while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
+            ml_engine_dag_get_slot_status(id0, 0, s0);
+            if(!clamp_ret || s0.steps_done != 5) {ok = 0;}
+
+            g_phase_dur_cnt[ph] = saved_cnt;
+            for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = saved_dur[i];}
+            g_stat_budget_skips = saved_bskips;
+        }
+
+        /* 4. Drive remaining op0 steps (train quanta + validate + publish) to completion alongside foreground work */
         const ExecSpace fg_exec;
-        for(int step = 0; step < 4; step++) {
+        for(int step = 0; step < 8; step++) {
+            ml_engine_dag_get_slot_status(id0, 0, s0);
+            if(!s0.chain_running) {break;}
             if(!ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {ok = 0; break;}
             Kokkos::parallel_for("ml_s06_fg_work", RangePolicy(fg_exec, 0, 256), KOKKOS_LAMBDA(const int i) {
                 (void)i;
@@ -4346,6 +4418,12 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
                 Kokkos::deep_copy(exec, g_gen_d_pub_params.d_range(p_off, p_off + (int)rec.params.size()),
                                   g_gen_h_stage_params.h_sub((int)rec.params.size()));
             }
+            {
+                const int m_off = gslot * ML_SLOT_BUFFERS + dst_buf;
+                g_gen_h_stage_meta.h(0) = rec.meta;
+                Kokkos::deep_copy(exec, g_gen_d_pub_meta.d_range(m_off, m_off + 1),
+                                  g_gen_h_stage_meta.h_sub(1));
+            }
             const bool restore_opt = (my_rank == rec.head.owner_rank &&
                                       rec.has_adam_t && rec.opt_adam_t > 0u &&
                                       rec.head.has_opt_state != 0 && !rec.pub_m.empty());
@@ -4501,6 +4579,23 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
         for(uint32_t i = 0; i < sp.arch.n_params; i++) {
             if(fabs(h_rd[i] - p0[i]) > 1e-15) {ok = 0; break;}
         }
+        /* Verify restored device-resident MlModelMeta enforces OOD bounds BEFORE republish (Codex P2-1). */
+        {
+            const ExecSpace fg;
+            ml_arena::DualBuf1D<double>  q_in;  q_in.ensure_exact(2 * sp.arch.in_dim, "ml_s07_rst_in");
+            ml_arena::DualBuf1D<double>  q_out; q_out.ensure_exact(2 * sp.arch.raw_out_dim, "ml_s07_rst_out");
+            ml_arena::DualBuf1D<uint8_t> q_ood; q_ood.ensure_exact(2, "ml_s07_rst_ood");
+            for(int d = 0; d < sp.arch.in_dim; d++) {
+                q_in.h(d) = 0.0;                  /* inside [-1, 1] */
+                q_in.h(sp.arch.in_dim + d) = 5.0; /* outside [-1, 1] */
+            }
+            q_in.copy_to_device(fg, 2 * sp.arch.in_dim);
+            if(!ml_engine_eval_batch_device_raw(lease, q_in.d.data(), q_out.d.data(), q_ood.d.data(), 2, &fg)) {ok = 0;}
+            q_ood.copy_to_host(fg, 2);
+            fg.fence();
+            if(q_ood.h(0) != 1u || q_ood.h(1) != 0u) {ok = 0;}
+            q_in.release(); q_out.release(); q_ood.release();
+        }
         if(!ml_engine_release_lease_raw(lease, nullptr)) {ok = 0;}
     }
     if(!all_ok(ok)) {return false;}
@@ -4579,6 +4674,67 @@ size_t ml_engine_smem_bytes_for_arch(const MlArchSpec &arch, bool training)
     }
     return (2u * W + (size_t)ML_MAX_DIM) * sizeof(double);
 }
+
+struct MlS08GradArgs {
+    const MlArchSpec *d_arch;
+    const double     *w_glob;
+    const double     *d_aux;
+    double           *d_pgrad;
+    const double     *d_samp;
+    const uint32_t   *d_perm;
+    double            hdelta;
+    double            rfloor;
+    double            val_weight;
+    double            grad_weight;
+    size_t            team_bytes;
+    size_t            w_dbls;
+    size_t            lane_dbls;
+    int               n_p;
+    int               n_train;
+    int               n_workers;
+    int               active_lanes;
+    int               stride;
+    int               stride_n;
+    int               raw_pad;
+    int               loss_kind;
+    uint8_t           use_smem_wg;
+    uint8_t           has_grad;
+    uint8_t           has_val;
+};
+static_assert(sizeof(MlS08GradArgs) <= 192, "MlS08GradArgs must stay compact for Kokkos LocalMemory launch");
+
+struct MlS08HoldArgs {
+    const MlArchSpec *d_arch;
+    const double     *w_ptr;
+    const double     *d_aux;
+    const double     *d_samp;
+    const uint32_t   *d_perm;
+    double           *d_errs;
+    double            rfloor;
+    size_t            team_bytes;
+    size_t            lane_dbls;
+    int               n_hold;
+    int               active_lanes;
+    int               stride;
+    uint8_t           is_cons;
+};
+static_assert(sizeof(MlS08HoldArgs) <= 192, "MlS08HoldArgs must stay compact for Kokkos LocalMemory launch");
+
+struct MlS08InferArgs {
+    const MlArchSpec  *d_arch;
+    const MlModelMeta *d_meta;
+    const double      *w_ptr;
+    const double      *a_ptr;
+    const double      *d_inputs;
+    double            *d_outputs;
+    uint8_t           *d_ood_ok;
+    size_t             team_bytes;
+    size_t             lane_dbls;
+    int                n_queries;
+    int                active_lanes;
+    uint8_t            is_cons;
+};
+static_assert(sizeof(MlS08InferArgs) <= 192, "MlS08InferArgs must stay compact for Kokkos LocalMemory launch");
 
 bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                                             bool init_weights, bool warm_start,
@@ -4732,12 +4888,15 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
     const int n_teams       = std::max(1, std::min(max_teams, (n_train + active_lanes - 1) / active_lanes));
     const int n_workers     = n_teams * active_lanes;
 
+    const double *wp_ptr    = g_gen_d_work_params.d.data() + p_off;
+    double *pgrad_ptr       = g_gen_d_team_pgrad.d.data();
+    const double *samp_ptr  = g_gen_d_samples.d.data() + sample_base;
+    const uint32_t *perm_ptr = g_gen_d_perm.d.data() + perm_base;
+    const MlArchSpec *d_arch_ptr = g_gen_d_op_arch.d.data() + op_id;
     auto d_wp    = g_gen_d_work_params.d;
     auto d_wm    = g_gen_d_work_m.d;
     auto d_wv    = g_gen_d_work_v.d;
     auto d_pgrad = g_gen_d_team_pgrad.d;
-    auto d_samp  = g_gen_d_samples.d;
-    auto d_perm  = g_gen_d_perm.d;
 
     const double lr = (opt.lr > 0.0) ? opt.lr : 0.01;
     const double wd = (opt.weight_decay >= 0.0) ? opt.weight_decay : 0.0;
@@ -4745,91 +4904,107 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
     const double hdelta = (loss.huber_delta > 0.0) ? loss.huber_delta : 1.0;
     const double rfloor = (loss.rel_floor > 0.0) ? loss.rel_floor : 0.1;
 
-    if(st.work_adam_t > UINT32_MAX - (uint32_t)n_steps) {return false;}
+    /* Compact <= 192 B POD argument pack guarantees Kokkos CUDA DriverType stays strictly < 512 B
+     * (CudaTraits::ConstantMemoryUseThreshold -> CudaLaunchMechanism::LocalMemory), eliminating
+     * per-step host cudaEventSynchronize() on the device-global constant-memory staging buffer! */
+    const MlS08GradArgs ga{
+        d_arch_ptr, wp_ptr, d_aux_ptr, pgrad_ptr, samp_ptr, perm_ptr,
+        hdelta, rfloor, loss.val_weight, loss.grad_weight,
+        team_bytes, w_dbls, lane_dbls,
+        n_p, n_train, n_workers, active_lanes, stride, stride_n, raw_pad, loss.loss_kind,
+        use_smem_wg ? (uint8_t)1 : (uint8_t)0,
+        has_grad ? (uint8_t)1 : (uint8_t)0,
+        has_val ? (uint8_t)1 : (uint8_t)0
+    };
+
+    TeamPolicy tp(exec, n_teams, team_threads);
+    tp.set_scratch_size(0, Kokkos::PerTeam(team_bytes));
+    const RangePolicy adam_rp(exec, 0, n_p);
     for(int step = 0; step < n_steps; step++) {
-        TeamPolicy tp(exec, n_teams, team_threads);
-        tp.set_scratch_size(0, Kokkos::PerTeam(team_bytes));
         Kokkos::parallel_for("ml_s08_team_grad", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
+            const MlArchSpec &arch = *ga.d_arch;
             const int tid = tm.league_rank();
-            double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(team_bytes));
-            double *team_g_glob = d_pgrad.data() + (size_t)tid * (size_t)n_p;
+            double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(ga.team_bytes));
+            double *team_g_glob = ga.d_pgrad + (size_t)tid * (size_t)ga.n_p;
 
             double *w_sh = nullptr;
             double *g_sh_base = nullptr;
             double *tape_base = team_smem;
-            if(use_smem_wg) {
+            if(ga.use_smem_wg) {
                 w_sh      = team_smem;
-                g_sh_base = w_sh + w_dbls;
-                tape_base = g_sh_base + (size_t)active_lanes * w_dbls;
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_p), [&](const int p) {
-                    w_sh[p] = d_wp(p_off + p);
+                g_sh_base = w_sh + ga.w_dbls;
+                tape_base = g_sh_base + (size_t)ga.active_lanes * ga.w_dbls;
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.n_p), [&](const int p) {
+                    w_sh[p] = ga.w_glob[p];
                 });
-                const int n_gz = active_lanes * n_p;
+                const int n_gz = ga.active_lanes * ga.n_p;
                 Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_gz), [&](const int k) {
                     g_sh_base[k] = 0.0;
                 });
             } else {
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_p), [&](const int p) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.n_p), [&](const int p) {
                     team_g_glob[p] = 0.0;
                 });
             }
             tm.team_barrier();
 
-            const double *w_ptr = use_smem_wg ? w_sh : (d_wp.data() + p_off);
+            const double *w_ptr = ga.use_smem_wg ? w_sh : ga.w_glob;
+            const bool k_has_grad = (ga.has_grad != 0);
+            const bool k_has_val  = (ga.has_val != 0);
 
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, active_lanes), [&](const int lt) {
-                const int worker_id = tid * active_lanes + lt;
-                double *lane_g = use_smem_wg ? (g_sh_base + (size_t)lt * w_dbls) : team_g_glob;
-                double *smem   = tape_base + (size_t)lt * lane_dbls;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.active_lanes), [&](const int lt) {
+                const int worker_id = tid * ga.active_lanes + lt;
+                double *lane_g = ga.use_smem_wg ? (g_sh_base + (size_t)lt * ga.w_dbls) : team_g_glob;
+                double *smem   = tape_base + (size_t)lt * ga.lane_dbls;
                 double *x_h    = smem;
-                double *z_h    = x_h + (size_t)arch.n_layers * (size_t)stride_n;
-                double *adj_a  = z_h + (size_t)arch.n_layers * (size_t)stride_n;
-                double *adj_b  = adj_a + (size_t)stride_n;
-                double *bar_y  = adj_b + (size_t)stride_n;
-                double *y_p    = bar_y + (size_t)raw_pad;
+                double *z_h    = x_h + (size_t)arch.n_layers * (size_t)ga.stride_n;
+                double *adj_a  = z_h + (size_t)arch.n_layers * (size_t)ga.stride_n;
+                double *adj_b  = adj_a + (size_t)ga.stride_n;
+                double *bar_y  = adj_b + (size_t)ga.stride_n;
+                double *y_p    = bar_y + (size_t)ga.raw_pad;
 
-                for(int idx = worker_id; idx < n_train; idx += n_workers) {
-                    const int s_i = (int)d_perm(perm_base + idx);
-                    const double *rec = d_samp.data() + sample_base + (size_t)s_i * (size_t)stride;
+                for(int idx = worker_id; idx < ga.n_train; idx += ga.n_workers) {
+                    const int s_i = (int)ga.d_perm[idx];
+                    const double *rec = ga.d_samp + (size_t)s_i * (size_t)ga.stride;
                     const double *x_in = rec;
                     const double *y_tgt = rec + arch.in_dim;
                     const double *g_tgt = y_tgt + arch.val_target_dim;
                     const double w_samp = rec[arch.in_dim + arch.val_target_dim + arch.grad_target_dim];
 
                     double g_p[3] = {0.0, 0.0, 0.0};
-                    ml_eval_forward_tape(arch, w_ptr, d_aux_ptr, x_in, has_grad,
-                                         x_h, z_h, adj_a, y_p, has_grad ? g_p : nullptr);
+                    ml_eval_forward_tape(arch, w_ptr, ga.d_aux, x_in, k_has_grad,
+                                         x_h, z_h, adj_a, y_p, k_has_grad ? g_p : nullptr);
 
                     for(int k = 0; k < arch.raw_out_dim; k++) {bar_y[k] = 0.0;}
                     double bar_gy[3] = {0.0, 0.0, 0.0};
 
-                    if(has_grad) {
+                    if(k_has_grad) {
                         double inv_ref = 1.0;
-                        if(loss.loss_kind == ML_LOSS_HUBER_REL) {
+                        if(ga.loss_kind == ML_LOSS_HUBER_REL) {
                             const double tn = sqrt(g_tgt[0]*g_tgt[0] + g_tgt[1]*g_tgt[1] + g_tgt[2]*g_tgt[2]);
-                            inv_ref = 1.0 / (tn > rfloor ? tn : rfloor);
+                            inv_ref = 1.0 / (tn > ga.rfloor ? tn : ga.rfloor);
                         }
                         const double r0 = (-g_p[0] - g_tgt[0]) * inv_ref;
                         const double r1 = (-g_p[1] - g_tgt[1]) * inv_ref;
                         const double r2 = (-g_p[2] - g_tgt[2]) * inv_ref;
                         const double rn = sqrt(r0*r0 + r1*r1 + r2*r2);
-                        const double hf = (rn > hdelta && rn > 1.0e-30) ? (hdelta / rn) : 1.0;
-                        const double sc = w_samp * loss.grad_weight * hf * inv_ref;
+                        const double hf = (rn > ga.hdelta && rn > 1.0e-30) ? (ga.hdelta / rn) : 1.0;
+                        const double sc = w_samp * ga.grad_weight * hf * inv_ref;
                         bar_gy[0] = -sc * r0;
                         bar_gy[1] = -sc * r1;
                         bar_gy[2] = -sc * r2;
-                        if(has_val) {
+                        if(k_has_val) {
                             const double rv = y_p[0] - y_tgt[0];
-                            const double hfv = (fabs(rv) > hdelta) ? (hdelta / fabs(rv)) : 1.0;
-                            bar_y[0] = w_samp * loss.val_weight * hfv * rv;
+                            const double hfv = (fabs(rv) > ga.hdelta) ? (ga.hdelta / fabs(rv)) : 1.0;
+                            bar_y[0] = w_samp * ga.val_weight * hfv * rv;
                         }
-                    } else if(has_val) {
+                    } else if(k_has_val) {
                         double inv_ref = 1.0;
-                        if(loss.loss_kind == ML_LOSS_HUBER_REL) {
+                        if(ga.loss_kind == ML_LOSS_HUBER_REL) {
                             double tn2 = 0.0;
                             for(int k = 0; k < arch.val_target_dim; k++) {tn2 += y_tgt[k] * y_tgt[k];}
                             const double tn = sqrt(tn2);
-                            inv_ref = 1.0 / (tn > rfloor ? tn : rfloor);
+                            inv_ref = 1.0 / (tn > ga.rfloor ? tn : ga.rfloor);
                         }
                         double rn2 = 0.0;
                         for(int k = 0; k < arch.val_target_dim; k++) {
@@ -4837,25 +5012,25 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                             rn2 += rk * rk;
                         }
                         const double rn = sqrt(rn2);
-                        const double hf = (rn > hdelta && rn > 1.0e-30) ? (hdelta / rn) : 1.0;
-                        const double sc = w_samp * loss.val_weight * hf * inv_ref;
+                        const double hf = (rn > ga.hdelta && rn > 1.0e-30) ? (ga.hdelta / rn) : 1.0;
+                        const double sc = w_samp * ga.val_weight * hf * inv_ref;
                         for(int k = 0; k < arch.val_target_dim; k++) {
                             bar_y[k] = sc * (y_p[k] - y_tgt[k]) * inv_ref;
                         }
                     }
 
-                    ml_eval_backward_tape(arch, w_ptr, d_aux_ptr, has_grad,
-                                          bar_y, has_grad ? bar_gy : nullptr,
+                    ml_eval_backward_tape(arch, w_ptr, ga.d_aux, k_has_grad,
+                                          bar_y, k_has_grad ? bar_gy : nullptr,
                                           lane_g, x_h, z_h, adj_a, adj_b);
                 }
             });
 
-            if(use_smem_wg) {
+            if(ga.use_smem_wg) {
                 tm.team_barrier();
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_p), [&](const int p) {
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.n_p), [&](const int p) {
                     double s = 0.0;
-                    for(int lt = 0; lt < active_lanes; lt++) {
-                        s += g_sh_base[(size_t)lt * w_dbls + (size_t)p];
+                    for(int lt = 0; lt < ga.active_lanes; lt++) {
+                        s += g_sh_base[(size_t)lt * ga.w_dbls + (size_t)p];
                     }
                     team_g_glob[p] = s;
                 });
@@ -4867,7 +5042,7 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
         const double inv_n = 1.0 / (double)n_train;
         const double bc1 = 1.0 - pow(0.9, (double)t_step);
         const double bc2 = 1.0 - pow(0.999, (double)t_step);
-        Kokkos::parallel_for("ml_s08_adam_step", RangePolicy(exec, 0, n_p), KOKKOS_LAMBDA(const int p) {
+        Kokkos::parallel_for("ml_s08_adam_step", adam_rp, KOKKOS_LAMBDA(const int p) {
             double g = 0.0;
             for(int t = 0; t < n_teams; t++) {
                 g += d_pgrad((size_t)t * (size_t)n_p + (size_t)p);
@@ -4943,45 +5118,55 @@ bool ml_engine_eval_generic_holdout_device(int op_id, int slot_id,
     const int active_lanes  = std::max(1, std::min(max_lanes, (int)(24576u / std::max<size_t>(lane_bytes, 64u))));
     const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
     const int n_teams       = (n_hold + active_lanes - 1) / active_lanes;
+    const MlS08HoldArgs ha{
+        g_gen_d_op_arch.d.data() + op_id,
+        d_wp.data() + p_off,
+        d_aux_ptr,
+        d_samp.data() + sample_base,
+        d_perm.data() + perm_base + n_train,
+        d_errs.data(),
+        rfloor, team_bytes, lane_dbls, n_hold, active_lanes, stride,
+        is_cons ? (uint8_t)1 : (uint8_t)0
+    };
     TeamPolicy tp(exec, n_teams, team_threads);
     tp.set_scratch_size(0, Kokkos::PerTeam(team_bytes));
     Kokkos::parallel_for("ml_s08_holdout_eval", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
-        const int base = tm.league_rank() * active_lanes;
-        double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(team_bytes));
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, active_lanes), [&](const int lt) {
+        const MlArchSpec &k_arch = *ha.d_arch;
+        const int base = tm.league_rank() * ha.active_lanes;
+        double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(ha.team_bytes));
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ha.active_lanes), [&](const int lt) {
             const int h_i = base + lt;
-            if(h_i >= n_hold) {return;}
-            double *smem = team_smem + (size_t)lt * lane_dbls;
-            const int s_i = (int)d_perm(perm_base + n_train + h_i);
-            const double *rec = d_samp.data() + sample_base + (size_t)s_i * (size_t)stride;
+            if(h_i >= ha.n_hold) {return;}
+            double *smem = team_smem + (size_t)lt * ha.lane_dbls;
+            const int s_i = (int)ha.d_perm[h_i];
+            const double *rec = ha.d_samp + (size_t)s_i * (size_t)ha.stride;
             const double *x_in = rec;
-            const double *w_ptr = d_wp.data() + p_off;
             double rel_e = 1.0e30;
-            if(is_cons) {
-                const double *g_tgt = rec + arch.in_dim + arch.val_target_dim;
-                double *ba = smem, *bb = smem + 10 * arch.max_width;
+            if(ha.is_cons) {
+                const double *g_tgt = rec + k_arch.in_dim + k_arch.val_target_dim;
+                double *ba = smem, *bb = smem + 10 * k_arch.max_width;
                 double phi_p = 0.0, g_p[3] = {0, 0, 0}, H_p[3][3] = {{0}};
-                ml_eval_conservative_grad_hess(arch, w_ptr, d_aux_ptr, x_in, phi_p, g_p, H_p, ba, bb);
+                ml_eval_conservative_grad_hess(k_arch, ha.w_ptr, ha.d_aux, x_in, phi_p, g_p, H_p, ba, bb);
                 const double d0 = (-g_p[0]) - g_tgt[0];
                 const double d1 = (-g_p[1]) - g_tgt[1];
                 const double d2 = (-g_p[2]) - g_tgt[2];
                 const double en = sqrt(d0*d0 + d1*d1 + d2*d2);
                 const double tn = sqrt(g_tgt[0]*g_tgt[0] + g_tgt[1]*g_tgt[1] + g_tgt[2]*g_tgt[2]);
-                rel_e = en / (tn > rfloor ? tn : rfloor);
+                rel_e = en / (tn > ha.rfloor ? tn : ha.rfloor);
             } else {
-                const double *y_tgt = rec + arch.in_dim;
-                double *ba = smem, *bb = smem + arch.max_width, *y_p = bb + arch.max_width;
-                ml_eval_forward(arch, w_ptr, d_aux_ptr, x_in, y_p, ba, bb);
+                const double *y_tgt = rec + k_arch.in_dim;
+                double *ba = smem, *bb = smem + k_arch.max_width, *y_p = bb + k_arch.max_width;
+                ml_eval_forward(k_arch, ha.w_ptr, ha.d_aux, x_in, y_p, ba, bb);
                 double en2 = 0.0, tn2 = 0.0;
-                for(int k = 0; k < arch.val_target_dim; k++) {
+                for(int k = 0; k < k_arch.val_target_dim; k++) {
                     const double dk = y_p[k] - y_tgt[k];
                     en2 += dk * dk;
                     tn2 += y_tgt[k] * y_tgt[k];
                 }
                 const double tn = sqrt(tn2);
-                rel_e = sqrt(en2) / (tn > rfloor ? tn : rfloor);
+                rel_e = sqrt(en2) / (tn > ha.rfloor ? tn : ha.rfloor);
             }
-            d_errs(h_i) = rel_e;
+            ha.d_errs[h_i] = rel_e;
         });
     });
 
@@ -4997,11 +5182,13 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
                                      const void *fg_exec_space)
 {
     if(!lease.active || !lease.dev_params || !d_inputs || !d_outputs || n_queries < 0) {return false;}
+    if(!g_gen_pools_alloc || lease.op_id < 0 || lease.op_id >= ML_MAX_OPERATORS ||
+       lease.global_slot < 0 || lease.global_slot >= g_gen_slots_alloc ||
+       lease.buf_idx < 0 || lease.buf_idx >= ML_SLOT_BUFFERS) {return false;}
     if(n_queries == 0) {return true;}
 
     const ExecSpace exec = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();
     const MlArchSpec  arch  = lease.arch;
-    const MlModelMeta meta  = lease.meta;
     const double *w_ptr     = lease.dev_params;
     const double *a_ptr     = (arch.n_aux > 0) ? lease.dev_aux : nullptr;
     const bool is_cons      = (arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL);
@@ -5022,28 +5209,37 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
     const int active_lanes  = std::max(1, std::min(max_lanes, (int)(24576u / std::max<size_t>(lane_bytes, 64u))));
     const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
     const int n_teams       = (n_queries + active_lanes - 1) / active_lanes;
+    const MlS08InferArgs ia{
+        g_gen_d_op_arch.d.data() + lease.op_id,
+        g_gen_d_pub_meta.d.data() + (lease.global_slot * ML_SLOT_BUFFERS + lease.buf_idx),
+        w_ptr, a_ptr, d_inputs, d_outputs, d_ood_ok,
+        team_bytes, lane_dbls, n_queries, active_lanes,
+        is_cons ? (uint8_t)1 : (uint8_t)0
+    };
     TeamPolicy tp(exec, n_teams, team_threads);
     tp.set_scratch_size(0, Kokkos::PerTeam(team_bytes));
     Kokkos::parallel_for("ml_s08_batch_infer", tp, KOKKOS_LAMBDA(const TeamMember &tm) {
-        const int base = tm.league_rank() * active_lanes;
-        double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(team_bytes));
-        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, active_lanes), [&](const int lt) {
+        const MlArchSpec  &k_arch = *ia.d_arch;
+        const MlModelMeta &k_meta = *ia.d_meta;
+        const int base = tm.league_rank() * ia.active_lanes;
+        double *team_smem = static_cast<double *>(tm.team_shmem().get_shmem(ia.team_bytes));
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ia.active_lanes), [&](const int lt) {
             const int q = base + lt;
-            if(q >= n_queries) {return;}
-            double *smem = team_smem + (size_t)lt * lane_dbls;
-            const double *x = d_inputs + (size_t)q * (size_t)arch.in_dim;
-            const bool ood_ok = ml_eval_ood_check(meta, x, arch.in_dim, 0.0);
-            if(d_ood_ok) {d_ood_ok[q] = ood_ok ? 1u : 0u;}
+            if(q >= ia.n_queries) {return;}
+            double *smem = team_smem + (size_t)lt * ia.lane_dbls;
+            const double *x = ia.d_inputs + (size_t)q * (size_t)k_arch.in_dim;
+            const bool ood_ok = ml_eval_ood_check(k_meta, x, k_arch.in_dim, 0.0);
+            if(ia.d_ood_ok) {ia.d_ood_ok[q] = ood_ok ? 1u : 0u;}
             if(!ood_ok) {return;} /* refuse-before-write on OOD query */
-            if(is_cons) {
-                double *ba = smem, *bb = smem + 10 * arch.max_width;
+            if(ia.is_cons) {
+                double *ba = smem, *bb = smem + 10 * k_arch.max_width;
                 double phi_p = 0.0, g_p[3] = {0, 0, 0}, H_p[3][3] = {{0}};
-                ml_eval_conservative_grad_hess(arch, w_ptr, a_ptr, x, phi_p, g_p, H_p, ba, bb);
-                double *out = d_outputs + (size_t)q * 4u;
+                ml_eval_conservative_grad_hess(k_arch, ia.w_ptr, ia.a_ptr, x, phi_p, g_p, H_p, ba, bb);
+                double *out = ia.d_outputs + (size_t)q * 4u;
                 out[0] = phi_p; out[1] = g_p[0]; out[2] = g_p[1]; out[3] = g_p[2];
             } else {
-                double *ba = smem, *bb = smem + arch.max_width;
-                ml_eval_forward(arch, w_ptr, a_ptr, x, d_outputs + (size_t)q * (size_t)arch.raw_out_dim, ba, bb);
+                double *ba = smem, *bb = smem + k_arch.max_width;
+                ml_eval_forward(k_arch, ia.w_ptr, ia.a_ptr, x, ia.d_outputs + (size_t)q * (size_t)k_arch.raw_out_dim, ba, bb);
             }
         });
     });
