@@ -5021,7 +5021,7 @@ struct ModeDCallLease {
     {
         ModeDLeasePool &pool = g_mode_d_lease_pool;
         if(arena.base) {
-            Kokkos::fence("mode_d_arena_release");
+            gx_fence_ngl_streams("mode_d_arena_release");
             if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device(arena.base);}
             else {gizmo_gpu_free_device(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
         }
@@ -5035,7 +5035,7 @@ struct ModeDCallLease {
         int any = 0;
         for(const ModeDLeaseBuffer &row : rows) {any |= (*row.slot != nullptr);}
         /* Kernels and copies that use this storage are enqueued, not finished: wait for them. */
-        if(any) {Kokkos::fence("mode_d_call_lease_release");}
+        if(any) {gx_fence_ngl_streams("mode_d_call_lease_release");}
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {mode_d_pool_keep(k, *rows[k].slot, row_bytes[k]); *rows[k].slot = nullptr; row_bytes[k] = 0;}
         batch_capacity[0] = batch_capacity[1] = 0;
         iter_on = 0; iter_which = 0;

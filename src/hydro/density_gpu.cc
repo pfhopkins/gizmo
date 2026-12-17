@@ -3640,8 +3640,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 /* Either deferred to HBM kick kernel, or already copied to pinned host above behind exec.fence. */
             } else {
                 try {
-                    gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
-                                           (size_t)num_active * sizeof(struct transport_substep_out));
+                    const size_t out_bytes = (size_t)num_active * sizeof(struct transport_substep_out);
+                    Kokkos::DefaultExecutionSpace d2h_exec;
+                    Kokkos::deep_copy(d2h_exec,
+                        Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *)g_substep_host_out, out_bytes),
+                        Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *)g_substep_dev_out, out_bytes));
+                    d2h_exec.fence("hydro_substep_first_out_d2h");
                 } catch(...) {
                     fail_first_compact("hydro_evaluate_gpu: first-pass output readback failed");
                     return;
