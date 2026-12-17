@@ -2228,7 +2228,7 @@ void remove_particle_from_treewalk(int i){
     'deletion', the standard procedure should be to set the deleted particle mass to zero, and then let this routine
     (when it is called in standard sequence) do its job and 'clean up' the particle
  */
-void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail)
+void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_appended_at_tail, bool prefer_host)
 {
     /* Under MAINTAIN_TREE_IN_REARRANGE every slot move repairs the standing tree's walk links, and finding the links into
        one slot means walking the whole tree -- so a call that moves many particles costs that many full-tree walks. When
@@ -2338,7 +2338,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     if(do_loop_check)
     {
 #ifndef CHIMES
-        if(gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
+        if(!prefer_host && gizmo_controlled_stop_local_reason() == NULL && gpu_domain_takes(NumPart))
         {
             std::vector<int> gas_bad, ng_gas;
             int n_gas_bad = 0, n_ng_gas = 0;
@@ -2400,8 +2400,18 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
 #endif
         if(!gpu_loop_handled)
         {
+        int first_type_swap = 0;
+#ifdef _OPENMP
+        if(prefer_host && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_gas)) {
+            first_type_swap = N_gas;
+#pragma omp parallel for schedule(static) reduction(min:first_type_swap)
+            for(int k = 0; k < N_gas; ++k) {
+                if(P[k].Type != 0 && k < first_type_swap) {first_type_swap = k;}
+            }
+        }
+#endif
         j_next = N_gas;
-        for(i = 0; i < N_gas; i++) /* loop over the gas block */
+        for(i = first_type_swap; i < N_gas; i++) /* loop over the gas block */
             if(P[i].Type != 0) /* and look for a particle converted to non-gas */
             {
                 /* ok found a non-gas particle: */
@@ -2455,7 +2465,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
     {
         first_bad = numpart_local;
     }
-    else if(gizmo_controlled_stop_local_reason() == NULL
+    else if(!prefer_host && gizmo_controlled_stop_local_reason() == NULL
             && gpu_domain_rearrange_scan_dead(numpart_local, ngas_local, &first_bad, &gpu_n_dead_gas, &gpu_n_dead_nongas))
     {
         gpu_scanned_dead = 1;
@@ -2729,7 +2739,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
             }
         }
         const long long n_dead_tot = n_dead_gas + n_dead_nongas;
-        if(n_dead_tot >= 64)
+        if(n_dead_tot > 0 && (prefer_host || n_dead_tot >= 64))
         {
             std::vector<int> gas_dst, gas_src, ng_dst, ng_src;
             bool vec_ok = true;

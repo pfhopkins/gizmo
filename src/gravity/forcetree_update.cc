@@ -336,7 +336,7 @@ void force_update_tree(void)
             reported = true;
         }
     }
-    const long long n_kicks = (long long) ActiveParticleList.size();
+    const long long n_kicks = step_active_iteration_count();
     const long long n_update = wave65a ? n_kicks :
         (gpu_force_update_backend_is_device() ? std::max(n_kicks, (long long) NumForceUpdateAtSyncPoint)
                                               : (long long) NumForceUpdateAtSyncPoint);
@@ -353,6 +353,7 @@ void force_update_tree(void)
         if(wave65a) {
             if(n_kicks > 0) {on_gpu = gpu_force_update_tree_wave65a();}
         } else {
+            step_materialize_active();
             gpu_force_update_tree();
             on_gpu = true;
         }
@@ -361,6 +362,7 @@ void force_update_tree(void)
         DomainNumChanged = 0;
         force_finish_kick_nodes();
     } else if(!on_gpu) {
+        step_materialize_active();
         PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree");
         gpu_gravity_tree_ensure_host_aos("force_update_tree_host");   /* the host route updates the node arrays */
         GlobFlag++;

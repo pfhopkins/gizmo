@@ -1273,7 +1273,8 @@ void oth_b0_print(const uint64_t *counts)
  *  particles back onto the periodic box if needed, and then does the domain decomposition, and a final Peano-Hilbert order of all particles as a tuning measure.
  *  With allow_peano_order_cadence set, the caller permits that final ordering to be taken on a cadence rather than on every call (see MAX_DOMAIN_CALLS_BETWEEN_PEANO_ORDERS);
  *  the routine-driven decompositions of the main loop set it, while startup, restart and group finding order every time. */
-void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence)
+void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_mergesplit_key, int allow_peano_order_cadence,
+                          bool prefer_host_rearrange)
 {
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
     b0_geometry_reset();
@@ -1310,7 +1311,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     }
     t_mergesplit = timediff(t_drift_start, my_second());
     double t_tmp = my_second();
-    rearrange_particle_sequence(1); /* must be called after merge_and_split_particles, and should always be called before new domains are built; the tree is freed below */
+    rearrange_particle_sequence(1, false, prefer_host_rearrange); /* must be called after merge_and_split_particles, and should always be called before new domains are built; the tree is freed below */
     t_rearrange = timediff(t_tmp, my_second());
 
     UseAllParticles = UseAllTimeBins;

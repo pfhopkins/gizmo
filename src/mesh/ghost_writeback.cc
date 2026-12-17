@@ -137,7 +137,8 @@ struct HydroReverseBuffers {
     std::vector<MPI_Request> requests;
     std::vector<MPI_Status> statuses;
     std::vector<int> host_rows;          // a small exchange's touched rows, counted per peer on the host
-    std::vector<uint64_t> host_keys;     // a small receive's owner keys, sorted on the host
+    Kokkos::View<uint64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pinned_keys;
+    std::vector<uint64_t> host_keys;
 };
 HydroReverseBuffers hydro_reverse;
 long long hydro_reverse_skip_hits = 0;
@@ -658,8 +659,16 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     if(staged_rounds) {wire.stage_send = {};}
     if(nr == 0) {wire.stage_recv = {}; return;}
 
-    hydro_reverse_reserve(wire.order, nr, "hydro_reverse_owner_order");
-    auto *keys = wire.order.data();
+    // Small receives use the same host sort as before. The validation reduction publishes
+    // the pinned keys to the host, and the commit reads the sorted keys in place.
+    const bool host_sort = nr > 1 && nr <= hydro_reverse_host_rows &&
+        Kokkos::SpaceAccessibility<HydroReverseExec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+    if(host_sort && wire.pinned_keys.extent(0) < (size_t)nr) {
+        wire.pinned_keys = decltype(wire.pinned_keys)(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_host_keys"), nr);
+    }
+    if(!host_sort) {hydro_reverse_reserve(wire.order, nr, "hydro_reverse_owner_order");}
+    auto *keys = host_sort ? wire.pinned_keys.data() : wire.order.data();
     const auto *records = reinterpret_cast<const HydroReverseRecord *>(recv_base);
     int bad_owner = 0;
     const int owner_gas_end = N_gas;
@@ -673,8 +682,9 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
         }, bad_owner);
     particle_arena::device_end(validation);
     hydro_reverse_require(!bad_owner && wire.epoch == ghost_provenance_epoch(), "hydro reverse invalid owner or epoch");
-    if(nr > 1 && nr <= hydro_reverse_host_rows) {
-        /* The validation reduce has drained the queue; the keys are distinct, so any sort gives the same order. */
+    if(host_sort) {
+        std::sort(keys, keys + nr);
+    } else if(nr > 1 && nr <= hydro_reverse_host_rows) {
         auto &host = wire.host_keys;
         host.resize(nr);
         Kokkos::deep_copy(exec, HydroReverseHost<uint64_t>(host.data(), nr), HydroReverseSlice<uint64_t>(keys, nr));

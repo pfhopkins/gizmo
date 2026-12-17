@@ -1260,6 +1260,15 @@ void step_transport_timestep_bounds(const StepActiveDeviceView &active, double &
 }
 #endif
 
+int step_active_iteration_count()
+{
+    // Tree update consumes the previous publication after the sync-point clock advances.
+    if(active_on_device && active_layout.generation == particle_arena::layout_stamp().generation) {
+        return current_kick.count;
+    }
+    return (int)ActiveParticleList.size();
+}
+
 const int *step_active_device_ids()
 {
     if(active_on_device && active_layout.generation == particle_arena::layout_stamp().generation) {

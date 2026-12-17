@@ -155,9 +155,12 @@ template<class T> struct ForceKickDeviceBuffer {
     T *data = nullptr;
     size_t cap = 0;
 
-    void release()
+    void release(bool drained = false)
     {
-        if(data) {gizmo_gpu_free_device(data);}
+        if(data) {
+            if(drained) {gizmo_gpu_free_device_unfenced(data);}
+            else {gizmo_gpu_free_device(data);}
+        }
         data = nullptr;
         cap = 0;
     }
@@ -190,6 +193,14 @@ struct ForceKickModeB {
     int *full = nullptr;
     ModeBNodeKickPatch *patch = nullptr;
     unsigned char *drifted = nullptr;
+
+    void copy_counts(const Kokkos::DefaultExecutionSpace &exec, int (&host)[2]) const
+    {
+        if(!counts) {return;}
+        using Raw = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        Kokkos::deep_copy(exec, Kokkos::View<int *, Kokkos::HostSpace, Raw>(host, 2),
+                          Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Raw>(counts, 2));
+    }
 
     KOKKOS_INLINE_FUNCTION
     void append(int i, int node, unsigned int flags, MyFloat vmax, bool changed) const
@@ -244,7 +255,7 @@ struct ForceKickTrim {
     template<class T> static void trim(ForceKickDeviceBuffer<T> &buf, size_t cap)
     {
         if(buf.bytes() > cap) {
-            try {buf.release();} catch(...) {}
+            try {buf.release(/*drained=*/true);} catch(...) {}
         }
     }
 };
@@ -327,7 +338,7 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift)
             out.full = out.counts + 2;
             if(drift) {out.drifted = kick_modeb.data + patch_bytes + index_bytes;}
             using Counters = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-            Kokkos::deep_copy(Counters(out.counts, 2), 0);
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), Counters(out.counts, 2), 0);
             if(!gizmo_gpu_check_last_error("force_kick_modeb_prepare", n, -1, false)) {return out;}
         }
     } catch(...) {
@@ -337,8 +348,8 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift)
     return {};
 }
 
-static void force_kick_modeb_publish(ForceKickModeB publication, bool sweep = false,
-                                     const int *host_list = nullptr, int n = 0)
+static void force_kick_modeb_publish(ForceKickModeB publication, const int (&counts)[2], bool sweep,
+                                     const int *host_list, int n)
 {
     try {
         if(!mode_b_host_tree_view_if_ready()) {return;}
@@ -351,12 +362,6 @@ static void force_kick_modeb_publish(ForceKickModeB publication, bool sweep = fa
         } else if(sweep) {
             mode_b_host_tree_refresh_nodes_from_device(true);
         } else if(publication.counts) {
-            int counts[2] = {};
-            gizmo_gpu_copy_to_host(counts, publication.counts, sizeof(counts));
-            if(gizmo_gpu_check_last_error("force_kick_modeb_counts", n, -1, false)) {
-                mode_b_host_tree_invalidate();
-                return;
-            }
             mode_b_host_tree_publish_unique_kicks(publication.full, counts[0], publication.patch, counts[1]);
         }
     } catch(...) {
@@ -560,14 +565,15 @@ bool gpu_force_update_tree_wave65a(void)
     kick_diag.wave65a_attempts++;
     const int n = Numnodestree, ntop = NTopnodes, base = All.TreeNodeIndexBase;
     const int np = NumPart;
-    const int nactive = (int) ActiveParticleList.size();
+    const int nactive = step_active_iteration_count();
     const integertime ti = gizmo_host_ti_current();
     const auto *soa = gpu_gravity_tree_soa();
     if(!Nodes || !Extnodes || !Father || !soa || !soa->father || !soa->vmax || !soa->bitflags ||
        n <= 0 || ntop <= 0 || ntop > n || n > gpu_gravity_tree_capacity() ||
-       ActiveParticleList.size() > (size_t)INT_MAX || nactive <= 0) {return false;}
+       nactive <= 0) {return false;}
 
     ForceKickTrim trim{true};
+    int modeb_counts[2] = {};
     bool canonical_apply_started = false;
     bool local_ok = false;
     const char *failure = "force kick device preflight failed";
@@ -708,9 +714,10 @@ bool gpu_force_update_tree_wave65a(void)
 
         const bool certified = gpu_gravity_tree_nodes_current_at(ti);
         const bool sweep = !certified && nuniq > 0 && fraction >= All.TreeUpdateFullSweep_ActiveFraction;
-        const ForceKickModeB publication = sweep ? ForceKickModeB{} : force_kick_modeb_prepare(nuniq, !certified);
 
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
+        step_materialize_active();
+        if(ActiveParticleList.size() != (size_t)nactive) {return false;}
         if(!kick_rt.reserve(nactive, "force_kick_rt")) {return false;}
         unsigned char *rt = kick_rt.data;
         std::vector<unsigned char> rt_host;
@@ -724,6 +731,7 @@ bool gpu_force_update_tree_wave65a(void)
         }
         gizmo_gpu_copy_to_device(rt, rt_host.data(), nactive);
 #endif
+        const ForceKickModeB publication = sweep ? ForceKickModeB{} : force_kick_modeb_prepare(nuniq, !certified);
         force_kick_hbm_high_water();
         Kokkos::parallel_for("gpu_force_kick_prepare_reduction", nuniq, KOKKOS_LAMBDA(int i) {
             const int k = list[i] - base;
@@ -780,7 +788,9 @@ bool gpu_force_update_tree_wave65a(void)
                 k = parents[k] - base;
             }
         });
-        Kokkos::fence("gpu_force_kick_reduce_bottom_up");
+        // The touched-node validation below waits on this same default stream.
+        // A full sweep can mutate the tree before that validation.
+        if(sweep || nuniq == 0) {exec.fence("gpu_force_kick_reduce_bottom_up");}
         if(gizmo_gpu_check_last_error("gpu_force_kick_reduce_bottom_up", nuniq, -1, false) != 0) {throw std::runtime_error(failure);}
         const double drift_start = my_second();
         kick_diag.kern_b_s += timediff(b_start, drift_start);
@@ -821,6 +831,7 @@ bool gpu_force_update_tree_wave65a(void)
             Kokkos::deep_copy(exec, Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Raw>((char *)kick_send_host, bytes),
                                     Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Raw>((const char *)send, bytes));
         }
+        publication.copy_counts(exec, modeb_counts);
         exec.fence("gpu_force_kick_apply_pack");
         if(gizmo_gpu_check_last_error("gpu_force_kick_apply_pack", apply_count) != 0) {throw std::runtime_error(failure);}
         kick_diag.wave65a_local_applies++;
@@ -836,7 +847,7 @@ bool gpu_force_update_tree_wave65a(void)
         local_ok = true;
         const double modeb_start = my_second();
         kick_diag.kern_c_s += timediff(c_start, modeb_start);
-        force_kick_modeb_publish(publication, sweep, nullptr, nuniq);
+        force_kick_modeb_publish(publication, modeb_counts, sweep, nullptr, nuniq);
         if(grav_host_tree_is_active()) {
             if(sweep || in_mirror) {grav_host_tree_invalidate();}
             else if(nuniq > 0) {grav_host_tree_sync_nodes_from_device(list, nuniq, nullptr);}
@@ -916,6 +927,7 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
     const auto *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->vmax || !soa->bitflags) {return 0;}
     ForceKickTrim trim{false};
+    int modeb_counts[2] = {};
     bool canonical_apply_started = false;
     try {
         const double start = my_second();
@@ -928,8 +940,13 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
         auto *raw = reinterpret_cast<unsigned char *>(kick_send.data);
         auto *acc = reinterpret_cast<TopNodeKick *>(raw);
         auto *list = reinterpret_cast<int *>(raw + (size_t)nuniq * sizeof(TopNodeKick));
-        gizmo_gpu_copy_to_device(list, uniq_host, (size_t)nuniq * sizeof(int));
-        gizmo_gpu_copy_to_device(acc, acc_host, (size_t)nuniq * sizeof(TopNodeKick));
+        const Kokkos::DefaultExecutionSpace exec;
+        using Raw = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        // The node-list validation consumes both uploads on this stream and waits for its result.
+        Kokkos::deep_copy(exec, Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Raw>(list, nuniq),
+                          Kokkos::View<const int *, Kokkos::HostSpace, Raw>(uniq_host, nuniq));
+        Kokkos::deep_copy(exec, Kokkos::View<TopNodeKick *, GIZMO_KOKKOS_DEVICE_SPACE, Raw>(acc, nuniq),
+                          Kokkos::View<const TopNodeKick *, Kokkos::HostSpace, Raw>(acc_host, nuniq));
         if(gpu_device_node_list_bring_current_device(list, nuniq, ti_now, publication.drifted,
                                                     certified, canonical_apply_started) != 0) {
             throw std::runtime_error("remote kick drift failed");
@@ -946,11 +963,12 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
             if(in_mirror) {force_kick_apply_one_mirror(k, no, no - base, acc[k], mirror, ti_now, publication, nullptr);}
             else {force_kick_apply_one(k, no, no - base, acc[k], nodes, ext, soa_vmax, soa_flags, ti_now, publication, nullptr);}
         });
-        Kokkos::fence("gpu_force_finish_kick_apply");
+        publication.copy_counts(exec, modeb_counts);
+        exec.fence("gpu_force_finish_kick_apply");
         if(gizmo_gpu_check_last_error("gpu_force_finish_kick_apply", nuniq) != 0) {
             throw std::runtime_error("remote kick apply failed");
         }
-        force_kick_modeb_publish(publication, false, uniq_host, nuniq);
+        force_kick_modeb_publish(publication, modeb_counts, false, uniq_host, nuniq);
         if(grav_host_tree_is_active()) {
             if(in_mirror) {grav_host_tree_invalidate();}
             else {grav_host_tree_sync_nodes(uniq_host, nuniq);}
@@ -2704,8 +2722,8 @@ bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int coun
             out[i].divVmax = tree.divVmax[k];
             for(int t = 0; t < 6; ++t) {out[i].hmax_per_type[t] = tree.hmax_per_type[(size_t)k * 6 + t];}
         });
-        Kokkos::fence("hmax_pack_top");
-        return !gizmo_gpu_check_last_error("hmax_pack_top", count) && gizmo_gpu_copy_from_device_staged(host, out, bytes);
+        const bool copied = gizmo_gpu_copy_from_device_staged(host, out, bytes);
+        return copied && !gizmo_gpu_check_last_error("hmax_pack_top", count);
     } catch(...) {
         try {Kokkos::fence("hmax_pack_top_recover");} catch(...) {}
         return false;
@@ -2727,24 +2745,26 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
     int *changed = cursor + 1;
     *cursor = 0;
     try {
-        const int claim = ++GlobFlag;
-        Kokkos::parallel_for("hmax_claim_top", count, KOKKOS_LAMBDA(int i) {
-            int k = records[i].node - base;
-            if(k < 0 || k >= ntop) {return;}
-            if(tree.bitflags[k] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {k = tree.father[k] - base;}
-            for(; k >= 0 && k < ntop && tree.node_ti[k] != ti; k = tree.father[k] - base) {
-                if(Kokkos::atomic_exchange(&tree.flag[k], claim) == claim) {break;}
-                changed[Kokkos::atomic_fetch_add(cursor, 1)] = base + k;
+        if(!gpu_gravity_tree_nodes_current_at(ti)) {
+            const int claim = ++GlobFlag;
+            Kokkos::parallel_for("hmax_claim_top", count, KOKKOS_LAMBDA(int i) {
+                int k = records[i].node - base;
+                if(k < 0 || k >= ntop) {return;}
+                if(tree.bitflags[k] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {k = tree.father[k] - base;}
+                for(; k >= 0 && k < ntop && tree.node_ti[k] != ti; k = tree.father[k] - base) {
+                    if(Kokkos::atomic_exchange(&tree.flag[k], claim) == claim) {break;}
+                    changed[Kokkos::atomic_fetch_add(cursor, 1)] = base + k;
+                }
+            });
+            Kokkos::fence("hmax_claim_top");
+            if(gizmo_gpu_check_last_error("hmax_claim_top", count)) {return false;}
+            const int drifted = *cursor;
+            if(drifted) {
+                if(gpu_device_node_list_bring_current(changed, drifted, base, gpu_gravity_tree_capacity(), ti)) {return false;}
+                mode_b_host_tree_sync_nodes_from_device(changed, drifted, nullptr);
             }
-        });
-        Kokkos::fence("hmax_claim_top");
-        if(gizmo_gpu_check_last_error("hmax_claim_top", count)) {return false;}
-        const int drifted = *cursor;
-        if(drifted) {
-            if(gpu_device_node_list_bring_current(changed, drifted, base, gpu_gravity_tree_capacity(), ti)) {return false;}
-            mode_b_host_tree_sync_nodes_from_device(changed, drifted, nullptr);
+            *cursor = 0;
         }
-        *cursor = 0;
         const int stamp = ++GlobFlag;
         Kokkos::parallel_for("hmax_raise_top", count, KOKKOS_LAMBDA(int i) {
             const auto &r = records[i];
@@ -2795,8 +2815,8 @@ bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
             r.divVmax = tree.divVmax[k];
 #endif
         });
-        Kokkos::fence("motion_pack_top");
-        return !gizmo_gpu_check_last_error("motion_pack_top", count) && gizmo_gpu_copy_from_device_staged(host, records, bytes);
+        const bool copied = gizmo_gpu_copy_from_device_staged(host, records, bytes);
+        return copied && !gizmo_gpu_check_last_error("motion_pack_top", count);
     } catch(...) {
         try {Kokkos::fence("motion_pack_top_recover");} catch(...) {}
         return false;
