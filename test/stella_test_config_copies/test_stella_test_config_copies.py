@@ -12,6 +12,7 @@ COPIES = {
     "ketju_expand_binary": ("test/ketju_snapshot_midstep/Config.sh", {"OUTPUT_ENERGY_STEP_TRACE"}),
     "radp_starside_aniso": ("test/radp_starside/Config.sh", set()),
     "stella_radp_kernel_refresh": ("test/radp_starside/Config.sh", {"INPUT_READ_STELLA_STARS", "TEST_KICK_FLOOR_DUMP=1e30"}),
+    "stella_recoil_tree_momentum": ("test/radp_starside/Config.sh", {"INPUT_READ_STELLA_STARS"}),
     "treecol_shielding_bounded": ("Config_stella_default.sh", set()),
     "sgchem_cooling_path_production": ("Config_stella_default.sh", set()),
     "sgchem_g0_floor": ("Config_stella_default.sh", set()),
