@@ -1070,6 +1070,7 @@ bool initialize_bin_membership(bool slot_order, bool startup_import = false)
         });
     }
     Kokkos::DefaultExecutionSpace().fence("timebin_initialize_membership");
+    if(startup_import) {bin_rebuild_ids.release();}
     if(gizmo_gpu_check_last_error("timebin_initialize_membership", NumPart)) {return false;}
     bin_layout = particle_arena::layout_stamp();
     bin_membership_valid = true;

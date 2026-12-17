@@ -1426,6 +1426,11 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
         cool_abandon_records = static_cast<CoolingReentry *>(gizmo_gpu_alloc_device(COOLING_ABANDON_CAPACITY * sizeof(CoolingReentry), "cool_abandon_records"));
         cool_abandon_count = static_cast<int *>(gizmo_gpu_alloc_device(sizeof(int), "cool_abandon_count"));
         cool_abandon_count_host = static_cast<int *>(gizmo_gpu_alloc_pinned_host(sizeof(int), "cool_abandon_count_host"));
+        if(!(cool_abandon_records && cool_abandon_count && cool_abandon_count_host)) {
+            if(cool_abandon_records) {gizmo_gpu_free_device(cool_abandon_records); cool_abandon_records = nullptr;}
+            if(cool_abandon_count) {gizmo_gpu_free_device(cool_abandon_count); cool_abandon_count = nullptr;}
+            if(cool_abandon_count_host) {gizmo_gpu_free_pinned_host(cool_abandon_count_host); cool_abandon_count_host = nullptr;}
+        }
         cool_abandon_ready = true;
     }
     CoolingAbandonQueue abandon;
@@ -1447,6 +1452,11 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
                 gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, sizeof(int));
                 cool_cr_abandon.capacity = COOLING_ABANDON_CAPACITY;
             }
+        }
+        if(!cool_cr_abandon.capacity) {
+            if(cool_cr_abandon.ids) {gizmo_gpu_free_device(cool_cr_abandon.ids); cool_cr_abandon.ids = nullptr;}
+            if(cool_cr_abandon.count) {gizmo_gpu_free_device(cool_cr_abandon.count); cool_cr_abandon.count = nullptr;}
+            if(cool_cr_abandon_count_host) {gizmo_gpu_free_pinned_host(cool_cr_abandon_count_host); cool_cr_abandon_count_host = nullptr;}
         }
         cool_cr_abandon_ready = true;
     }
@@ -2544,11 +2554,12 @@ void cooling_parent_routine(void)
      * above stages only where the device cannot read the particle storage in place:
      * there the compaction is what puts the elements somewhere the kernel can read. */
 #ifdef _OPENMP
+    const int eos_chunk = gizmo_omp_particle_chunk((long long) N_active);
     const int cool_chunk =
-#ifdef COSMIC_RAY_FLUID
-        std::min(16, gizmo_omp_particle_chunk((long long) N_active));
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+        std::min(16, eos_chunk);
 #else
-        gizmo_omp_particle_chunk((long long) N_active);
+        eos_chunk;
 #endif
 #pragma omp parallel for schedule(dynamic, cool_chunk)
 #endif
@@ -2562,7 +2573,7 @@ void cooling_parent_routine(void)
     }
     /* each cell's equation of state and dust tail read and write only that cell, so this runs on all threads too */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, cool_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
+#pragma omp parallel for schedule(dynamic, eos_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
 #endif
     for(int j = 0; j < N_active; j++) {cooling_finish_cell_on_host(cool_indices[j]);}
   } /* end CPU/GPU path selection */

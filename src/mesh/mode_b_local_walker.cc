@@ -974,7 +974,8 @@ const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void)
        g_host_tree.view.tree_base != All.TreeNodeIndexBase ||
        g_host_tree.view.num_nodes != Numnodestree ||
        g_host_tree.view.tree_slots != All.TreeParticleSlots ||
-       g_host_tree.view.ntopleaves != NTopleaves || g_host_tree.view.particle_links < NumPart)
+       g_host_tree.view.ntopleaves != NTopleaves ||
+       g_host_tree.view.particle_links < ghost_get_num_local())
     {
         return nullptr;
     }
