@@ -431,6 +431,7 @@ int gizmo_device_has_room(size_t bytes, double fraction)
     trimmed |= gpu_pm_pool_trim_if_idle();
     trimmed |= density_gpu_pools_trim_if_idle();
     trimmed |= gpu_ngb_csr_trim_if_idle();
+    trimmed |= star_direct_gravity_gpu_trim_if_idle();
     trimmed |= gx_device_receiver_trim_if_idle();
     trimmed |= ghost_device_staging_trim_if_idle();
     if(trimmed) {

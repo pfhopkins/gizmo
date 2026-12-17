@@ -272,7 +272,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                          * Multi-type non-runner callers (twopoint with 0xFF)
                          * pass cached_idx=NULL → build local SIDX → policy
                          * doesn't matter for caching. */
-                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT);
+                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT,
+                        bool raw_query_kernel_radius = false);
 
 // Rows and radii are ordered device inputs. The returned CSR owns its row IDs.
 void gpu_ngb_list_build_device_rows(particle_data *p, int num_total, const int *ids, const double *radii,

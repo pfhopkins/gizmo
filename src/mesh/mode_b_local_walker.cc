@@ -1027,9 +1027,9 @@ void mode_b_host_tree_sync_node(int no)
     host_tree_fill_node_from_canonical(g_host_tree.m_nodes[off], no);
 }
 
-static void host_tree_sync_canonical_nodes(const int *nodes, int n)
+static void host_tree_sync_canonical_nodes(const int *nodes, int n, bool include_grav)
 {
-    grav_host_tree_sync_nodes(nodes, n);
+    if(include_grav) {grav_host_tree_sync_nodes(nodes, n);}
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !nodes || n <= 0 || !Nodes || !Extnodes) {return;}
     if(!gpu_gravity_tree_ensure_host_aos("mode_b_host_tree_sync_canonical")) {mode_b_host_tree_invalidate(); return;}
     const int base = g_host_tree.view.tree_base;
@@ -1057,24 +1057,24 @@ static void host_tree_sync_canonical_nodes(const int *nodes, int n)
     }
 }
 
-void mode_b_host_tree_sync_nodes(const int *nodes, int n)
+void mode_b_host_tree_sync_nodes(const int *nodes, int n, bool include_grav)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
-    host_tree_sync_canonical_nodes(nodes, n);
+    host_tree_sync_canonical_nodes(nodes, n, include_grav);
 }
 
-void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host)
+void mode_b_host_tree_sync_nodes_from_device(const int *node_list_dev, int n, const int *node_list_host, bool include_grav)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
-    grav_host_tree_sync_nodes_from_device(node_list_dev, n, node_list_host);
+    if(include_grav) {grav_host_tree_sync_nodes_from_device(node_list_dev, n, node_list_host);}
     if(mode_b_host_tree_view_if_ready() == nullptr || !node_list_dev || n <= 0) {return;}
     if(gpu_mode_b_host_tree_sync_nodes_device(g_host_tree.m_nodes, node_list_dev, n,
                                               g_host_tree.view.tree_base, g_host_tree.view.num_nodes) != 0)
     {
         if(node_list_host) {
-            host_tree_sync_canonical_nodes(node_list_host, n);
+            host_tree_sync_canonical_nodes(node_list_host, n, false);
         } else {
             mode_b_host_tree_invalidate(false);
         }

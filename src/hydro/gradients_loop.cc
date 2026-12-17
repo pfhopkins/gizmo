@@ -920,16 +920,20 @@ struct GradDevPool {
     size_t cap_cg_sync = 0;
 #endif
     int                          *d_act     = nullptr;
+    int                          *d_zm_act  = nullptr;
+    int                          *d_zm_out  = nullptr;
+    int                          *d_zm_cnt  = nullptr;
     size_t cap_passer = 0;
     size_t cap_in     = 0;
     size_t cap_out    = 0;
     size_t cap_act    = 0;
+    size_t cap_zm     = 0;
     int    in_use     = 0;
 };
 
 static GradDevPool g_grad_dev_pool;
 
-static void grad_dev_pool_free_all_locked(void)
+static void grad_dev_pool_free_all_unfenced(void)
 {
     if(g_grad_dev_pool.d_passer) { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_passer); g_grad_dev_pool.d_passer = nullptr; }
     if(g_grad_dev_pool.d_in)     { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_in);     g_grad_dev_pool.d_in     = nullptr; }
@@ -939,10 +943,14 @@ static void grad_dev_pool_free_all_locked(void)
     g_grad_dev_pool.cap_cg_sync = 0;
 #endif
     if(g_grad_dev_pool.d_act)    { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_act);    g_grad_dev_pool.d_act    = nullptr; }
+    if(g_grad_dev_pool.d_zm_act) { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_zm_act); g_grad_dev_pool.d_zm_act = nullptr; }
+    if(g_grad_dev_pool.d_zm_out) { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_zm_out); g_grad_dev_pool.d_zm_out = nullptr; }
+    if(g_grad_dev_pool.d_zm_cnt) { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_zm_cnt); g_grad_dev_pool.d_zm_cnt = nullptr; }
     g_grad_dev_pool.cap_passer = 0;
     g_grad_dev_pool.cap_in     = 0;
     g_grad_dev_pool.cap_out    = 0;
     g_grad_dev_pool.cap_act    = 0;
+    g_grad_dev_pool.cap_zm     = 0;
 }
 
 extern "C" int gradients_dev_pool_trim_if_idle(void)
@@ -954,10 +962,21 @@ extern "C" int gradients_dev_pool_trim_if_idle(void)
 #ifdef MHD_CONSTRAINED_GRADIENT
                       || g_grad_dev_pool.d_cg_sync != nullptr
 #endif
-                      || g_grad_dev_pool.d_act != nullptr) ? 1 : 0;
+                      || g_grad_dev_pool.d_act != nullptr
+                      || g_grad_dev_pool.d_zm_act != nullptr
+                      || g_grad_dev_pool.d_zm_out != nullptr
+                      || g_grad_dev_pool.d_zm_cnt != nullptr) ? 1 : 0;
     if(had_any) {
-        Kokkos::fence("grad_dev_pool_trim");
-        grad_dev_pool_free_all_locked();
+        try {
+            Kokkos::fence("grad_dev_pool_trim");
+        } catch(...) {
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(90009001, "gradients_dev_pool_trim_if_idle: device fence failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            return 0;
+        }
+        grad_dev_pool_free_all_unfenced();
     }
     return had_any;
 }
@@ -969,10 +988,11 @@ extern "C" void gradients_dev_pool_release_all(void)
 #ifdef MHD_CONSTRAINED_GRADIENT
        || g_grad_dev_pool.d_cg_sync
 #endif
-       || g_grad_dev_pool.d_act) {
+       || g_grad_dev_pool.d_act || g_grad_dev_pool.d_zm_act
+       || g_grad_dev_pool.d_zm_out || g_grad_dev_pool.d_zm_cnt) {
         Kokkos::fence("grad_dev_pool_release");
     }
-    grad_dev_pool_free_all_locked();
+    grad_dev_pool_free_all_unfenced();
 }
 
 struct GradDevPoolLease {
@@ -1046,7 +1066,8 @@ static bool grad_dev_pool_acquire(int n_act, bool in_place, size_t d_accums_est,
     || !ensure_buf((void **)&g_grad_dev_pool.d_cg_sync,&g_grad_dev_pool.cap_cg_sync,need_cg,     "grad_dev_cg_sync")
 #endif
     || !ensure_buf((void **)&g_grad_dev_pool.d_act,    &g_grad_dev_pool.cap_act,    need_act,    "grad_dev_act")) {
-        grad_dev_pool_free_all_locked();
+        try { Kokkos::fence("grad_dev_pool_acquire_fail"); } catch(...) {}
+        grad_dev_pool_free_all_unfenced();
         g_grad_dev_pool.in_use--;
         lease.held = false;
         return false;
@@ -2756,12 +2777,47 @@ void hydro_gradient_calc(void)
                 const bool native_active = in_place && step_borrow_active_device(active);
                 const int n_zm_candidates = native_active ? active.count : n_active_list;
                 if(in_place && n_zm_candidates > 0) {
-                    int *staged_active = native_active ? nullptr : (int *)gizmo_gpu_alloc_device(
-                        (size_t)n_zm_candidates * sizeof(int), "grad_zm_act");
+                    /* Hold a pool lease even when this rank has n_act == 0 eligible gradient rows
+                     * so gizmo_device_has_room() below cannot trim g_grad_dev_pool during growth. */
+                    GradDevPoolLease zm_lease;
+                    g_grad_dev_pool.in_use++;
+                    zm_lease.held = true;
+                    const size_t need_zm = (size_t)n_zm_candidates;
+                    if(!g_grad_dev_pool.d_zm_act || !g_grad_dev_pool.d_zm_out || g_grad_dev_pool.cap_zm < need_zm) {
+                        size_t want_zm = (g_grad_dev_pool.cap_zm > 0 && need_zm < g_grad_dev_pool.cap_zm * 2)
+                                       ? (g_grad_dev_pool.cap_zm * 2) : need_zm;
+                        if(!gizmo_device_has_room(want_zm * 2ULL * sizeof(int), 0.35)) {want_zm = need_zm;}
+                        if(gizmo_device_has_room(want_zm * 2ULL * sizeof(int), 0.35)) {
+                            struct ZmScopedDevFree {
+                                int *p = nullptr;
+                                ~ZmScopedDevFree() { if(p) { gizmo_gpu_free_device_unfenced(p); } }
+                                int *release() { int *r = p; p = nullptr; return r; }
+                            };
+                            try {
+                                ZmScopedDevFree na, no;
+                                na.p = (int *) gizmo_gpu_alloc_device(want_zm * sizeof(int), "grad_zm_act");
+                                if(na.p) { no.p = (int *) gizmo_gpu_alloc_device(want_zm * sizeof(int), "grad_zm_out"); }
+                                if(na.p && no.p) {
+                                    if(g_grad_dev_pool.d_zm_act || g_grad_dev_pool.d_zm_out) {
+                                        Kokkos::DefaultExecutionSpace().fence("grad_zm_pool_grow");
+                                        if(g_grad_dev_pool.d_zm_act) { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_zm_act); }
+                                        if(g_grad_dev_pool.d_zm_out) { gizmo_gpu_free_device_unfenced(g_grad_dev_pool.d_zm_out); }
+                                    }
+                                    g_grad_dev_pool.d_zm_act = na.release();
+                                    g_grad_dev_pool.d_zm_out = no.release();
+                                    g_grad_dev_pool.cap_zm   = want_zm;
+                                }
+                            } catch(...) {}
+                        }
+                    }
+                    if(!g_grad_dev_pool.d_zm_cnt && g_grad_dev_pool.d_zm_act && g_grad_dev_pool.d_zm_out) {
+                        g_grad_dev_pool.d_zm_cnt = (int *) gizmo_gpu_alloc_device(sizeof(int), "grad_zm_cnt");
+                    }
+                    int *staged_active = native_active ? nullptr : g_grad_dev_pool.d_zm_act;
                     const int *d_act = native_active ? active.ids : staged_active;
-                    int *d_zm  = d_act ? (int *) gizmo_gpu_alloc_device((size_t)n_zm_candidates * sizeof(int), "grad_zm_out") : nullptr;
-                    int *d_cnt = d_zm  ? (int *) gizmo_gpu_alloc_device(sizeof(int), "grad_zm_cnt") : nullptr;
-                    if(d_cnt) {
+                    int *d_zm  = g_grad_dev_pool.d_zm_out;
+                    int *d_cnt = g_grad_dev_pool.d_zm_cnt;
+                    if(d_cnt && d_act && d_zm && g_grad_dev_pool.cap_zm >= need_zm) {
                         const Kokkos::DefaultExecutionSpace exec;
                         using UmDevInt   = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                         using UmHostCInt = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -2802,12 +2858,6 @@ void hydro_gradient_calc(void)
                             zero_mass_gas.clear();
                             zm_done_gpu = false;
                         }
-                        gizmo_gpu_free_device(d_cnt);
-                        gizmo_gpu_free_device(d_zm);
-                        gizmo_gpu_free_device(staged_active);
-                    } else {
-                        if(d_zm)  { gizmo_gpu_free_device(d_zm); }
-                        if(staged_active) { gizmo_gpu_free_device(staged_active); }
                     }
                 }
                 if(!zm_done_gpu) {

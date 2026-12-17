@@ -8918,6 +8918,7 @@ template <class Client>
 struct NlrModeDPacketWalk {
     using TeamMember = Kokkos::TeamPolicy<>::member_type;
     Client cl;
+    const int *local_query_counts = nullptr;
     DevicePacketTraversal<MODE_D_PACKET_LOCAL_STACK> trav;
     NlrModeDPacketPlan plan;
     int q, n_local_packets;
@@ -9116,8 +9117,11 @@ struct NlrModeDPacketWalk {
             ws.no = -1; ws.exit = -1; ws.item_live = 0; ws.local_head = 0; ws.local_count = 0;
             device_packet_mask_clear(mask, W);
             if(t == 0 && !resume) {
-                for(int m = 0; m < q_eff; m++) {device_packet_mask_set(mask, m);}
-                ws.no = cl.tree.node_base; ws.exit = -1; ws.item_live = (q_eff > 0);   /* the root: its own overlap test runs */
+                for(int m = 0; m < q_eff; m++) {
+                    if(!local_query_counts || local_query_counts[first + m] != 0) {device_packet_mask_set(mask, m);}
+                }
+                ws.no = cl.tree.node_base; ws.exit = -1;
+                ws.item_live = device_packet_mask_any(mask, W);   /* the root: its own overlap test runs */
             } else if(t == 0) {
                 received_entries(first, q_eff, region<device_packet_item_t>(scratch, plan.frontier),
                                  region<device_packet_mask_word_t>(scratch, plan.frontier_masks), ctr);   /* a failure is seen at the first round boundary */
@@ -9206,7 +9210,8 @@ constexpr size_t nlr_packet_member_state_bytes(void)
  * ever followed by a refusal. */
 template <class Client>
 static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int **member_failed_out,
-                                  const Kokkos::DefaultExecutionSpace *independent_wait = nullptr)
+                                  const Kokkos::DefaultExecutionSpace *independent_wait = nullptr,
+                                  const int *local_query_counts = nullptr)
 {
     const int M = cl.n_total;
     /* an unfilled view is the flat walk's to report: it stops the run on it */
@@ -9216,6 +9221,7 @@ static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int
     NlrModeDPacketWorkspace &w = g_mode_d_packets;
 
     NlrModeDPacketWalk<Client> f{cl};
+    f.local_query_counts = local_query_counts;
     int q = (TREE_QUERY_PACKET_SIZE < MODE_D_PACKET_TEAM_MAX) ? TREE_QUERY_PACKET_SIZE : MODE_D_PACKET_TEAM_MAX;
     f.trav.steps_per_round = MODE_D_PACKET_STEPS;
     f.trav.chunk_cap = Client::evaluates ? MODE_D_PACKET_CHUNK : 1;   /* a recording packet reserves no records */
@@ -9826,16 +9832,21 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
                                const GxDeviceTreeView &tree, int *anomaly)
 {
     if(n <= 0) {return;}
-    bool ran = false;
+    const int *fill_nc = nullptr;
+    if constexpr (Pass == MODE_D_EXPORT_FILL) {
+        fill_nc = step.out.node_count;
+    }
     const int *replay = nullptr;
     if(nlr_mode_d_packets_for(n, 4, true)) {
         ModeDExportPacketClient<Pass, ActiveData> cl;
         cl.step = step; cl.queries = queries; cl.n_local = n; cl.n_total = n; cl.tree = tree; cl.anomaly = anomaly;
-        ran = nlr_mode_d_packet_run(cl, "nlr_mode_d_export_packets", &replay);
+        if(nlr_mode_d_packet_run(cl, "nlr_mode_d_export_packets", &replay, nullptr, fill_nc) && !replay) {return;}
     }
-    if(ran && !replay) {return;}
     gizmo_gpu_kernel_launch("nlr_mode_d_export", n, KOKKOS_LAMBDA(int kk) {
         if(replay && !replay[kk]) {return;}
+        /* COUNT already walked the exact same frozen tree+queries and proved zero foreign
+         * topleaf overlaps for interior queries (typically 85-95% of actives); skip them. */
+        if(fill_nc && fill_nc[kk] == 0) {return;}
         const ActiveData &a = queries[kk];
         ModeDExportFlatPolicy<Pass> policy{&step, {}};
         step.begin(kk, (double) a.h_search, policy.s);
