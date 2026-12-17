@@ -906,6 +906,10 @@ static int system_particle_release(void *ptr)
 }
 #endif
 
+#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) && defined(ML_NEURAL_POTENTIAL)
+static void device_shared_issued_record(void *p, size_t nbytes);
+#endif
+
 extern "C" void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const char *label, size_t particle_arena_bytes)
 {
     if(nbytes == 0) {return NULL;}
@@ -936,6 +940,9 @@ extern "C" void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_fr
     try { p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label ? label : "particle_soa_unlabeled", nbytes); }
     catch(const std::exception &) { return NULL; }
     if(p) {
+#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) && defined(ML_NEURAL_POTENTIAL)
+        device_shared_issued_record(p, nbytes);
+#endif
         particle_storage_apply_placement(p, nbytes, particle_arena_bytes);
         const size_t zstart = (zero_from < nbytes) ? zero_from : nbytes;
         const size_t zbytes = nbytes - zstart;
@@ -1031,9 +1038,6 @@ extern "C" int gizmo_particle_storage_is_host_resident(void)
    call site into a different bucket. */
 extern "C" void gizmo_gpu_device_cache_drain(void);
 static int device_cache_drain_any(void);
-#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) && defined(ML_NEURAL_POTENTIAL)
-static void device_shared_issued_record(void *p, size_t nbytes);
-#endif
 
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
