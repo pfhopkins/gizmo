@@ -11,6 +11,10 @@ delivery (SingleStarLastWindLogAge of the initial conditions); the kicks add up 
 to zero as vectors; kinetic energy plus heat of the gas grow by 1/2 dM v^2.
 Death: a star on its track ends its life half-way through the run. Its last wind leaves first and its supernova follows one step
 later: the mass at death is the birth mass less the table's whole wind, and neither ejecta nor remnant hold any wind.
+Death far from gas: the same star, whose last 10 per cent of life are still to be returned as wind, ends its life more than 2 kpc (the
+largest kernel of a star) from the gas it falls towards at 1000 km/s, so this wind finds no gas before the death. It must arrive with the
+supernova and stay wind: the gas gains the elements of the wind plus those of the supernova of a star that has returned its wind, and
+the remnant is that star's.
 The tables are installed with scripts/get_stella_tables.sh; set STELLA_TABLES_PREFIX if they are not in its default place."""
 from os import chdir, environ, getcwd
 from pathlib import Path
@@ -31,6 +35,8 @@ YR_PER_CODE_TIME = (3.085678e18 / 1.0e5) / 3.155e7       # SECONDS_PER_YEAR of s
 STEP = 2.5e-4 / 16                                       # MaxSizeTimestep 1.6e-5 on the power-of-two timeline of TimeMax 2.5e-4: 15 yr
 STEP_YR = STEP * YR_PER_CODE_TIME
 T_END = 16 * STEP
+FAR_STEP, FAR_BOX, FAR_DISTANCE = 0.7 / 16, 4000.0, 2100.0  # the run far from gas: 43 kyr, pc, pc from the nearest layer of cells at the start
+FAR_PARAMS = {"BoxSize": FAR_BOX, "TimeMax": 0.7, "TimeBetSnapshot": 1.0, "TimeBetStatistics": 0.7, "MaxSizeTimestep": 0.045}
 ELEM_C = 2                                               # H, He, C, ... Zn: C to Zn are the metals
 REM_CCSN = 2
 
@@ -76,9 +82,9 @@ class Star:
         return m_death * self.mix(*[np.maximum(e, 0.0) / (np.maximum(e, 0.0).sum() + r) for e, r in zip(self.sn, self.mrem)])
 
 
-def final_gas_and_star(outdir):
+def final_gas_and_star(outdir, t_end=None):
     snap = sorted(Path(outdir).glob("snapshot_*.hdf5"))[-1]
-    assert_final_time(str(snap), TEST_NAME)
+    assert_final_time(str(snap), TEST_NAME, time_max=t_end)
     with h5py.File(snap, "r") as f:
         g, s = f["PartType0"], f["PartType4"]
         o = np.argsort(g["ParticleIDs"][:])
@@ -143,6 +149,25 @@ def check_death(star, t0, gas, s, m0, z0, outdir):
     assert int(s["SingleStarEventBits"][0]) == 1 and float(s["SingleStarBirthMass"][0]) == star.m, "state of the star after its death"
 
 
+def check_death_far_from_gas(star, t_last, m_now, gas, s, m0, z0, outdir):
+    """the wind owed since t_last leaves with the supernova, as wind"""
+    total = float(star.wind(star.life).sum()); owed, y = m_now - (star.m - total), star.death_ejecta(star.m - total)
+    w = np.maximum(star.wind(star.life) - star.wind(t_last), 0.0); w *= owed / w.sum()
+    mej, m_rem, m_rem_mixed = owed + float(y.sum()), star.m - total - float(y.sum()), m_now - float(star.death_ejecta(m_now).sum())
+    mz, mz_mixed = float((w + y)[ELEM_C:].sum()), float(star.death_ejecta(m_now)[ELEM_C:].sum())
+    rows = [ln.split() for ln in (Path(outdir) / "single_star_events.txt").read_text().split("\n") if ln.strip() and not ln.startswith("#")]
+    gained, gained_z = float(gas["Masses"].sum()) - m0, float((gas["Masses"] * gas["Metallicity"]).sum()) - z0
+    print(f"death far from gas: {owed:.10g} Msun of wind owed; rows {rows}; expected ejecta {mej:.12g} (metals {mz:.10g}) and remnant {m_rem:.12g}; with supernova yields for the owed wind "
+          f"metals {mz_mixed:.10g}, remnant {m_rem_mixed:.12g}; gas gained {gained:.12g} Msun, metals {gained_z:.10g}")
+    assert owed > 1e-2 and abs(m_rem_mixed - m_rem) > 1e-4 and abs(mz_mixed - mz) > 1e-4, "set-up: the composition of the owed wind would not show"
+    r = [float(x) for x in rows[-1]]
+    assert [int(x[4]) for x in rows].count(1) == 1 and int(r[4]) == 1, f"one supernova expected, rows {rows}"
+    assert abs(r[7] - m_now) <= 1e-9, f"set-up: mass at death {r[7]} Msun, of {m_now}: some of the wind found gas"
+    assert abs(r[8] - mej) <= 1e-9 and abs(r[9] - m_rem) <= 1e-9, f"ejecta {r[8]} and remnant {r[9]} Msun, expected {mej} and {m_rem}"
+    assert abs(gained - mej) <= 1e-8 and abs(float(s["Masses"][0]) - m_rem) <= 1e-9, f"gas gained {gained} Msun, wind plus supernova {mej}"
+    assert abs(gained_z - mz) <= 1e-7 * mz, f"gas gained {gained_z} Msun of metals, wind and supernova carry {mz}"
+
+
 def test_single_star_winds():
     tab = tables_file()
     sys.path.insert(0, str(TEST_DIR))
@@ -154,6 +179,9 @@ def test_single_star_winds():
     for tag, args in (("", (mid.m, mid.z, t_form, mid.m - before, np.log10(t_last), 0)), ("_twin", (mid.m, mid.z, t_form, mid.m - before, np.log10(t_last), 1)),
                       ("_death", (old.m, old.z, -(old.tpms + t0) / YR_PER_CODE_TIME, old.m - float(old.wind(t0).sum()), np.log10(t0), 0))):
         make_single_star_winds_ics(str(TEST_DIR / f"{TEST_NAME}{tag}_ics.hdf5"), *args)
+    t_far, far_now = 0.9 * old.life, old.m - float(old.wind(0.9 * old.life).sum())
+    make_single_star_winds_ics(str(TEST_DIR / f"{TEST_NAME}_far_ics.hdf5"), old.m, old.z, -(old.tpms + old.life) / YR_PER_CODE_TIME + 0.5 * FAR_STEP, far_now, np.log10(t_far), 0,
+                               box=FAR_BOX, m_cell=100.0, star_pos=(FAR_BOX * 15 / 16 + FAR_DISTANCE, 0.47 * FAR_BOX, 0.52 * FAR_BOX), star_vel=(-1000.0, 0.0, 0.0))
     over = {"StellarTablesFile": str(tab)}
     ranks, threads = default_mpi_ranks(), default_omp_threads()
     build_and_run_test(TEST_NAME, ranks, threads, params_name=f"{TEST_NAME}_twin", param_overrides=over)
@@ -161,10 +189,12 @@ def test_single_star_winds():
     try:                                                                          # the same build, the event run and the death
         run_test(TEST_NAME, ranks, threads, param_overrides=over)
         run_test(TEST_NAME, ranks, threads, param_overrides={**over, "InitCondFile": f"{TEST_NAME}_death_ics", "OutputDir": f"output_{TEST_NAME}_death"})
+        run_test(TEST_NAME, ranks, threads, param_overrides={**over, **FAR_PARAMS, "InitCondFile": f"{TEST_NAME}_far_ics", "OutputDir": f"output_{TEST_NAME}_far"})
     finally:
         chdir(cwd)
-    out, twin, death = (problem_output_dir(TEST_NAME, *a) for a in ((), (f"{TEST_NAME}_twin",), (f"{TEST_NAME}_death",)))
+    out, twin, death, far = (problem_output_dir(TEST_NAME, *a) for a in ((), (f"{TEST_NAME}_twin",), (f"{TEST_NAME}_death",), (f"{TEST_NAME}_far",)))
     quiet = final_gas_and_star(twin)
     m0, z0 = float(quiet[0]["Masses"].sum()), float((quiet[0]["Masses"] * quiet[0]["Metallicity"]).sum())   # the twin's gas gains nothing
     check_death(old, t0, *final_gas_and_star(death), m0, z0, death)
+    check_death_far_from_gas(old, t_far, far_now, *final_gas_and_star(far, FAR_STEP * 16), 100.0 * m0, 100.0 * z0, far)
     check_delivery(mid, t, t_last, before, float(mid.wind(t).sum()) - before, *final_gas_and_star(out), *quiet)
