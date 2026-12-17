@@ -18,6 +18,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "timestep_control.h"
+#include "../gravity/forcetree.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
 #include "../mesh/neighbor_list.h"
@@ -122,6 +123,7 @@ enum TsubReuseRejection {
 };
 struct TsubReuseDiag {
     unsigned long long ok = 0, miss = 0, refresh_failed = 0, prune_failed = 0;
+    unsigned long long no_scan = 0;
     unsigned long long rejected[TSUB_REJECT_N] = {};
     double subseq = 0, restore = 0, allred = 0, t1 = 0;
     double t2_plan = 0, t2_run = 0, full_ref = 0, prune = 0, fresh = 0;
@@ -137,11 +139,11 @@ static void transport_subcycle_topo_diag_print(void)
            g_tsub_topo_diag.smooth_gpu, g_tsub_topo_diag.smooth_mpi,
            g_tsub_topo_diag.sort_rows, g_tsub_topo_diag.plan_build,
            g_tsub_topo_diag.finish, g_tsub_topo_diag.single_cls);
-    printf("..tsub_reuse split (rank0, cum s): ok=%llu miss=%llu subseq=%.3f restore=%.3f allred=%.3f t1=%.3f t2_plan=%.3f t2_run=%.3f full_ref=%.3f prune=%.3f fresh=%.3f\n",
+    printf("..tsub_reuse split (rank0, cum s): ok=%llu miss=%llu subseq=%.3f restore=%.3f allred=%.3f t1=%.3f t2_plan=%.3f t2_run=%.3f full_ref=%.3f prune=%.3f fresh=%.3f no_scan=%llu\n",
            g_tsub_reuse_diag.ok, g_tsub_reuse_diag.miss, g_tsub_reuse_diag.subseq,
            g_tsub_reuse_diag.restore, g_tsub_reuse_diag.allred, g_tsub_reuse_diag.t1,
            g_tsub_reuse_diag.t2_plan, g_tsub_reuse_diag.t2_run,
-           g_tsub_reuse_diag.full_ref, g_tsub_reuse_diag.prune, g_tsub_reuse_diag.fresh);
+           g_tsub_reuse_diag.full_ref, g_tsub_reuse_diag.prune, g_tsub_reuse_diag.fresh, g_tsub_reuse_diag.no_scan);
     const auto &r = g_tsub_reuse_diag;
     const auto &why = r.rejected;
     printf("..tsub_reuse rejects (any rank, cum calls): identity=%llu geometry=%llu time=%llu counts=%llu live_pool=%llu active=%llu restore=%llu stop=%llu refresh=%llu prune=%llu\n",
@@ -184,6 +186,19 @@ static struct {
     uint64_t geometry_epoch;
     integertime time;
 } g_kept_topology = {};
+
+/* The corridor builds its row list by stable selection from the host active
+ * publication. In this window the host publication can only be replaced by
+ * a step or layout change, or grow through a particle append. */
+static struct {
+    const int *active;
+    size_t count;
+    uint64_t layout;
+    long long step, identity, eligibility;
+    long tree, hmax;
+    const int *rows;
+    int row_count;
+} g_kept_host_rows = {};
 
 /* Logical CSR offsets index pair caches. The optional row starts index the
  * unchanged canonical neighbor array. */
@@ -248,7 +263,7 @@ static int transport_restore_inactive_filter(int slot, const void *vctx)
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 
-int transport_subcycle_keep_wanted(void)
+static int transport_subcycle_keep_allowed(void)
 {
 #if defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || (defined(PARTICLE_EXCISION) && defined(GENERAL_RELATIVITY))
     return 0;
@@ -257,6 +272,23 @@ int transport_subcycle_keep_wanted(void)
     if(All.Time >= All.TimeNextOnTheFlyFoF) {return 0;}
 #endif
     return 1;
+}
+
+int transport_subcycle_keep_wanted(void)
+{
+    const int wanted = transport_subcycle_keep_allowed();
+    g_kept_host_rows = {};
+    StepActiveDeviceView active;
+    if(wanted && !step_borrow_active_device(active) && ActiveParticleList.data()) {
+        g_kept_host_rows.active = ActiveParticleList.data();
+        g_kept_host_rows.count = ActiveParticleList.size();
+        g_kept_host_rows.layout = particle_arena::layout_stamp().generation;
+        g_kept_host_rows.step = All.NumCurrentTiStep;
+        g_kept_host_rows.tree = force_treebuild_generation();
+        g_kept_host_rows.hmax = force_hmax_refresh_generation();
+        ghost_exchange_topology_stamp(&g_kept_host_rows.identity, &g_kept_host_rows.eligibility);
+    }
+    return wanted;
 }
 
 static int *transport_device_csr_neighbors()
@@ -270,7 +302,7 @@ static int *transport_device_csr_neighbors()
  * Collective (every rank reaches the hydro epilogue). Returns 1 if kept. */
 int transport_subcycle_keep_topology(void)
 {
-    if(!transport_subcycle_keep_wanted() || !gizmo_sym_active_indices) {return 0;}
+    if(!transport_subcycle_keep_allowed() || !gizmo_sym_active_indices) {return 0;}
     /* Lazy lists own their offsets and pairs in the device CSR. Eager fallback
      * lists must have made the collective heap admission at build time. */
     const auto &dev = gizmo_sym_neighbor_list_device;
@@ -302,6 +334,18 @@ int transport_subcycle_keep_topology(void)
     ghost_exchange_topology_stamp(&g_kept_topology.identity_epoch, &g_kept_topology.eligibility_epoch);
     g_kept_topology.geometry_epoch = gizmo_sym_geometry_epoch();
     g_kept_topology.time = All.Ti_Current;
+    /* A remote sink swallow can zero an owned cell without updating its
+     * eligibility epoch. It can only remove gas rows. Empty selections are
+     * still provable when the builder found no ineligible active gas. */
+    const bool eligibility_proven = gizmo_sym_all_active_gas_eligible;
+#ifdef SINK_PARTICLES
+    if(eligibility_proven && gizmo_sym_num_active == 0) {
+#else
+    if(eligibility_proven) {
+#endif
+        g_kept_host_rows.rows = gizmo_sym_active_indices;
+        g_kept_host_rows.row_count = gizmo_sym_num_active;
+    }
     g_kept_topology.kept = 1;
     return 1;
 }
@@ -332,11 +376,21 @@ static int transport_subcycle_reuse_kept_topology(void)
     int local_pruned = 0;
     StepActiveDeviceView active;
     const auto &device_csr = gizmo_sym_neighbor_list_device;
-    const bool checked_resident = ok && step_borrow_active_device(active)
+    const bool native_active = ok && step_borrow_active_device(active);
+    const auto host = g_kept_host_rows;
+    g_kept_host_rows = {};
+    const bool checked_host = ok && !native_active && host.active
+        && host.active == ActiveParticleList.data() && host.count == ActiveParticleList.size()
+        && host.step == All.NumCurrentTiStep && host.layout == particle_arena::layout_stamp().generation
+        && host.identity == identity && host.eligibility == eligibility
+        && host.tree == force_treebuild_generation() && host.hmax == force_hmax_refresh_generation()
+        && host.rows == gizmo_sym_active_indices && host.row_count == gizmo_sym_num_active;
+    if(checked_host) {g_tsub_reuse_diag.no_scan++;}
+    const bool checked_resident = native_active
         && device_csr.num_active == gizmo_sym_num_active
         && transport_subcycle_check_resident_active_subseq(active.ids, active.count, device_csr.d_active,
                                                            gizmo_sym_num_active, ok, local_pruned);
-    if(ok && !checked_resident && !gizmo_controlled_stop_local_reason()) {
+    if(ok && !checked_host && !checked_resident && !gizmo_controlled_stop_local_reason()) {
         /* Surviving active gas must be an exact subsequence of the kept rows. */
         step_materialize_active();
         const long n_act_list = (long)ActiveParticleList.size();
@@ -384,7 +438,7 @@ static int transport_subcycle_reuse_kept_topology(void)
             }
         }
     }
-    g_tsub_reuse_diag.subseq += timediff(subseq_t0, my_second());
+    if(!checked_host) {g_tsub_reuse_diag.subseq += timediff(subseq_t0, my_second());}
     if(!ok && !rejected) {rejected |= 1u << TSUB_REJECT_ACTIVE;}
     if(gizmo_controlled_stop_local_reason()) {rejected |= 1u << TSUB_REJECT_SETUP_STOP;}
     int restored = 0;
@@ -1001,6 +1055,8 @@ static void transport_substep_cache_acquire(void)
      * standard GPU evaluation after a pool trim until a denser step repopulates the pools. */
     g_substep_run_on_host = (hydro_substep_default_space_is_host() == 0
                              && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) ? 1 : 0;
+    if(All.Transport_Subcycle_N <= 1 &&
+       (g_substep_run_on_host || hydro_substep_default_space_is_host())) {return;}
     long long total_later_rows = 0;
     const int n_rows_later = transport_substep_later_row_limit(&total_later_rows);
     const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_csr_offsets()[n_rows_later] : 0;
@@ -1526,8 +1582,6 @@ static void transport_level_assign(void)
     g_level_rows.n_classes = 0; g_level_round_step = 1;
     if(!gizmo_sym_any_active_global) {return;}   /* no active gas anywhere (the same on every rank) */
     const int n_rows = gizmo_sym_num_active;
-    transport_level_fit_slots();
-
     const int64_t n_pairs = gizmo_sym_neighbor_list.total_pairs;
     const double level_begin_start = my_second();
     int gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
@@ -1558,8 +1612,6 @@ static void transport_level_assign(void)
     const double tdt_exchange_start = my_second();
     const int same_topology = transport_level_ghost_send(&tdt_record);
     g_tsub_topo_diag.tdt_exch += timediff(tdt_exchange_start, my_second());
-    transport_level_fit_slots();
-
     std::vector<int> need;
     int need_max_local = 1;
     int need_failed = 0;
@@ -1597,8 +1649,13 @@ static void transport_level_assign(void)
         }
     }
     int touched_oom = 0;
-    try {g_level_touched_rows.resize((size_t)n_rows);}
-    catch(const std::bad_alloc &) {touched_oom = 1;}
+    /* A rank with no later-round need can still be raised by a peer. Defer
+     * later-round scratch until the collective result when starting at one. */
+    if(All.Transport_Subcycle_N > 1) {
+        try {g_level_touched_rows.resize((size_t)n_rows);}
+        catch(const std::bad_alloc &) {touched_oom = 1;}
+    }
+    const bool started_at_one = All.Transport_Subcycle_N <= 1;
     int need_in[3] = {need_max_local, need_failed || gizmo_controlled_stop_local_reason() != nullptr, touched_oom};
     int need_out[3] = {1, 0, 0};
     MPI_Allreduce(need_in, need_out, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -1617,6 +1674,11 @@ static void transport_level_assign(void)
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
     keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
 #endif
+    if(started_at_one && n_sub > 1) {
+        try {g_level_touched_rows.resize((size_t)n_rows);}
+        catch(const std::bad_alloc &) {touched_oom = 1;}
+        MPI_Allreduce(&touched_oom, &need_out[2], 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    }
     if(n_sub <= 1 || need_out[2]) {
         g_level_touched_rows.clear();
         transport_level_gpu_end(keep_gpu_csr ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
@@ -1625,6 +1687,7 @@ static void transport_level_assign(void)
         }
         return;
     }
+    transport_level_fit_slots();
     int sentinel = 1, n_classes = 1; while(sentinel < n_sub && n_classes < TRANSPORT_LEVEL_MAX_CLASSES) {sentinel <<= 1; n_classes++;}   /* a cell needing one update takes it at s = 0 only */
     if(n_rows > 0) {
         std::copy_n(gizmo_sym_active_indices, n_rows, g_level_touched_rows.data());
@@ -2072,7 +2135,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                     grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
-                grad_refreshed = ghost_refresh_values_compact(&gradient_record);
+                if(transport_sub != 0 || gizmo_mpi_gpu_direct_enabled() ||
+                   !ghost_corridor_plan_run(&gradient_record, GHOST_CORRIDOR_ALL_GAS)) {
+                    grad_refreshed = ghost_refresh_values_compact(&gradient_record);
+                }
             }
 #else
             grad_refreshed = ghost_refresh_values_compact(&gradient_record);
