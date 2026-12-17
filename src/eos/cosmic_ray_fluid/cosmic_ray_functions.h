@@ -700,7 +700,7 @@ KOKKOS_INLINE_FUNCTION double CR_return_flux_number_to_energy_ratio(int target, 
 
 /* this routine does the CR cooling/losses and "heating"/re-acceleration for multi-bin CR spectra: i.e. exchanging CR number
     between bins in the multi-bin approximation and modifying the spectral slope within each bin */
-KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_elec, double nHcgs, double dtime_cgs, int mode_driftkick, struct particle_data *pp, struct gas_cell_data *cell)
+KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_elec, double nHcgs, double dtime_cgs, int mode_driftkick, struct particle_data *pp, struct gas_cell_data *cell, int max_cr_substeps)
 {
     /*! loss_mode:
      0 - hadronic+catastrophic: simply remove energy from the bin (N and E decrease together, preserving spectral slope)
@@ -708,14 +708,14 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
      2 - coulomb+ionization: scale identically, for low-E protons important, messy dependence, similar to e.g. fitting function from Girichidis, dp/dt ~ (1 + p^(-1.9))
      3 - inverse compton+synchrotron: Edot ~ E^2, also pdot~p^2 [ultra-rel b/c e-]: modifies slope
      */
-    if(dtime_cgs <= 0 || nHcgs <= 0) {return;} /* catch */
+    if(dtime_cgs <= 0 || nHcgs <= 0) {return true;} /* catch */
 
     /* define a bunch of general-use variables below */
     //double *bin_slopes; bin_slopes = cell[target].CosmicRay_PwrLaw_Slopes_in_Bin; // if directly evolving slope
     double *ntot_evolved; ntot_evolved = cell[target].CosmicRay_Number_in_Bin; double bin_slopes[N_CR_PARTICLE_BINS]; // if directly evolving number
     double *Ucr, Ucr_tot=0; if(mode_driftkick==0) {Ucr=cell[target].CosmicRayEnergy;} else {Ucr=cell[target].CosmicRayEnergyPred;}
     int k; for(k=0;k<N_CR_PARTICLE_BINS;k++) {Ucr_tot+=Ucr[k];} // check total energy since some fluid cells can have no CRs
-    if(Ucr_tot < MIN_REAL_NUMBER) {return;} // catch - nothing to do here //
+    if(Ucr_tot < MIN_REAL_NUMBER) {return true;} // catch - nothing to do here //
     double t=0, dt=0, bbGv=0, E_rest_e_GeV=0.000511, f_ion=DMAX(DMIN(Get_Gas_Ionized_Fraction(target, pp, cell),1.),0.), b_muG=cell[target].Bfield_microGauss(), U_mag_ev=0.0248342*b_muG*b_muG, U_rad_ev=cell[target].Urad_eVcm3();
 
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
@@ -740,7 +740,13 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     double adiabatic_min = -0.5 * E_therm_avail / (Ucr_tot*dtime_cgs + MIN_REAL_NUMBER); if(adiabatic_coeff_divv < adiabatic_min) {adiabatic_coeff_divv = adiabatic_min;} // limit adiabatic -gains- of CRs (careful about sign convention here, negative means gain!) as this leads to too-large thermal losses, prevented by limiters in our step computing the exchange between CRs and gas in adiabatic calc above //
     adiabatic_coeff_divv = DMAX(-0.9/dtime_cgs, DMIN(0.9/dtime_cgs , adiabatic_coeff_divv)); // our timestep limiter should ensure this, but problem is it responds to the -previous- timestep, so we need to impose an additional check here to prevent a numerical divergence when/if the gradients are inaccurate
 
-    double Ucr_i[N_CR_PARTICLE_BINS], A_wt[N_CR_PARTICLE_BINS], Z[N_CR_PARTICLE_BINS], x_m[N_CR_PARTICLE_BINS], x_p[N_CR_PARTICLE_BINS], R0[N_CR_PARTICLE_BINS], E_GeV[N_CR_PARTICLE_BINS], bin_centered_rate_coeff[N_CR_PARTICLE_BINS], streaming_coeff[N_CR_PARTICLE_BINS], brems_coeff[N_CR_PARTICLE_BINS], mult_coeff[N_CR_PARTICLE_BINS], M1SpeedCorrFac[N_CR_PARTICLE_BINS]={1}; int NR_key[N_CR_PARTICLE_BINS];
+    // Read bin properties at use sites to keep them out of the per-particle scratch frame.
+    double Ucr_i[N_CR_PARTICLE_BINS], bin_centered_rate_coeff[N_CR_PARTICLE_BINS],
+           streaming_coeff[N_CR_PARTICLE_BINS], brems_coeff[N_CR_PARTICLE_BINS], mult_coeff[N_CR_PARTICLE_BINS];
+#if !defined(CRFLUID_ALT_RSOL_FORM)
+    // This form reads the entry spectrum, which changes during cooling.
+    double speed_corr_at_entry[N_CR_PARTICLE_BINS];
+#endif
     double hadronic_coeff = 6.37e-16 * nHcgs; // coefficient for hadronic/catastrophic interactions: dEtot/dt = -(coeff) * Etot, or dPtot/dt = -(coeff) * Ptot (since all p effected are in rel limit, and works by deleting N not by lowering individual E. Mannheim & Schlickeiser 1994
     double coulomb_coeff = 3.09e-16 * nHcgs * ((n_elec + 0.57*(1.-f_ion))*HYDROGEN_MASSFRAC); // default Coulomb+ionization (the two scale nearly-identically) normalization divided by GeV, b/c we need to divide the energy per CR. needs to be multiplied by ((Z*Z)/(beta*E_GeV)). Mannheim & Schlickeiser 1994
     double brems_coeff_0 = 1.39e-16  * n_elec * nHcgs; // coefficient for Bremsstrahlung [following Blumenthal & Gould, 1970]: dEkin/dt=4*alpha_finestruct*r_classical_elec^2*c * SUM[n_Z,ion * Z * (Z+1) * (ln[2*gamma_elec]-1/3) * E_kin . this needs to be multiplied by [DMAX(log(2.*gamma)-0.33,0)]; becomes dE/dt = -(coeff) * E, or dP/dt = -(coeff) * P [since all e- in rel limit].
@@ -755,35 +761,34 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     for(k=0;k<N_CR_PARTICLE_BINS;k++) /* initialize a bunch of variables for the different bins that we'll refer to below */
     {
         Ucr_i[k] = Ucr[k]; // save initial energy for reference at the end of this loop
-        Z[k] = return_CRbin_CR_charge_in_e(-1,k); // want bin-centered values, so give index = -1
-        R0[k] = All.CR_global_rigidity_at_bin_center[k]; // want bin-centered values, so give index = -1
-        E_GeV[k] = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k); // want bin-centered values, so give index = -1
-        NR_key[k] = CR_check_if_bin_is_nonrelativistic(k); // key to decide whether to use relativistic or non-relativistic scalings
-        A_wt[k] = return_CRbin_CRmass_in_mp(-1,k); // return the proper nuclear weight here, in units of the proton mass
-        x_m[k] = All.CR_global_min_rigidity_in_bin[k] / R0[k]; // ratio of min-to-mid-bin CR rigidity or momentum, used for scaling everything below
-        x_p[k] = All.CR_global_max_rigidity_in_bin[k] / R0[k]; // ratio of max-to-mid-bin CR rigidity or momentum, used for scaling everything below
-        bin_slopes[k] = CR_return_slope_from_number_and_energy_in_bin(Ucr[k], ntot_evolved[k], E_GeV[k], k); // initialize slopes to use below from LUT, if not directly evolving them
-        if(All.CR_species_ID_in_bin[k] < 0) {if(R0[k]<min_R_e) {min_R_e=R0[k];}} else {if(R0[k]<min_R_p) {min_R_p=R0[k];}} // record minimum rigidity to use in limits applied below
-        if(All.CR_species_ID_in_bin[k] < 0) {if(R0[k]>max_R_e) {max_R_e=R0[k];}} else {if(R0[k]>max_R_p) {max_R_p=R0[k];}} // record minimum rigidity to use in limits applied below
+        const double R0 = All.CR_global_rigidity_at_bin_center[k];
+        const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+        const int NR_key = CR_check_if_bin_is_nonrelativistic(k);
+        bin_slopes[k] = CR_return_slope_from_number_and_energy_in_bin(Ucr[k], ntot_evolved[k], E_GeV, k); // initialize slopes to use below from LUT, if not directly evolving them
+        if(All.CR_species_ID_in_bin[k] < 0) {if(R0<min_R_e) {min_R_e=R0;}} else {if(R0<min_R_p) {min_R_p=R0;}} // record minimum rigidity to use in limits applied below
+        if(All.CR_species_ID_in_bin[k] < 0) {if(R0>max_R_e) {max_R_e=R0;}} else {if(R0>max_R_p) {max_R_p=R0;}} // record minimum rigidity to use in limits applied below
         double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(target,k, cell); // get the closure function
         adiabatic_coeff[k] = three_chi*adiabatic_coeff_divv + (1.-three_chi)*bbGv; // allows for energy+species-dependent CR anisotropy
 
         if(All.CR_species_ID_in_bin[k] < 0) {
-            brems_coeff[k] = brems_coeff_0 * DMAX(log(2.*(1.+E_GeV[k]/E_rest_e_GeV))-0.33,0);
+            brems_coeff[k] = brems_coeff_0 * DMAX(log(2.*(1.+E_GeV/E_rest_e_GeV))-0.33,0);
         } else {
             brems_coeff[k] = 0;
         }
         streaming_coeff[k] = CR_get_streaming_loss_rate_coeff_cached(target, k, vA_ion_stream, three_chi, pp, cell) / UNIT_TIME_IN_CGS;
         if(!isfinite(streaming_coeff[k])) {streaming_coeff[k] = 0.;}
         /* Apply per-bin exponential stability cap before summing aggregate energy demand so a tiny-energy bin with huge raw rate cannot starve other bins. */
-        const double stream_min_k = (NR_key[k] ? -0.45 : -0.9) / dtime_cgs;
+        const double stream_min_k = (NR_key ? -0.45 : -0.9) / dtime_cgs;
         if(streaming_coeff[k] < stream_min_k) {streaming_coeff[k] = stream_min_k;}
 
-        M1SpeedCorrFac[k] = evaluate_cr_transport_reductionfactor(target, k, 1, cell); /* implement PFH correction term, similar to RHD with RSOL, to account for RSOL in residence time for attenuation */
+        const double speed_corr = evaluate_cr_transport_reductionfactor(target, k, 1, cell);
+#if !defined(CRFLUID_ALT_RSOL_FORM)
+        speed_corr_at_entry[k] = speed_corr;
+#endif
 
         if(streaming_coeff[k] < 0. && Ucr[k] > 0.) {
-            const double p_kin = NR_key[k] ? 2. : 1.;
-            stream_gain_req += (-streaming_coeff[k] * p_kin * M1SpeedCorrFac[k] * dtime_cgs) * Ucr[k];
+            const double p_kin = NR_key ? 2. : 1.;
+            stream_gain_req += (-streaming_coeff[k] * p_kin * speed_corr * dtime_cgs) * Ucr[k];
         }
     }
 
@@ -803,9 +808,12 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     int has_neg_mult = 0, has_pos_mult = 0;
     for(k=0;k<N_CR_PARTICLE_BINS;k++)
     {
+        const double R0 = All.CR_global_rigidity_at_bin_center[k];
+        const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+        const int NR_key = CR_check_if_bin_is_nonrelativistic(k);
         double mc = adiabatic_coeff[k] + streaming_coeff[k] + brems_coeff[k];
-        /* Bound combined single-step exponential growth factor exp(-p_kin * mc * M1SpeedCorrFac * dtime_cgs) <= exp(1.5). */
-        const double mult_min_k = (NR_key[k] ? -0.75 : -1.5) / dtime_cgs;
+        /* Bound combined single-step exponential growth factor exp(-p_kin * mc * speed_corr * dtime_cgs) <= exp(1.5). */
+        const double mult_min_k = (NR_key ? -0.75 : -1.5) / dtime_cgs;
         if(mc < mult_min_k) {mc = mult_min_k;}
         mult_coeff[k] = mc;
         if(mc < 0.) {has_neg_mult = 1;} else if(mc > 0.) {has_pos_mult = 1;}
@@ -814,14 +822,16 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
         bin_centered_rate_coeff[k] = mc;
         if(All.CR_species_ID_in_bin[k] < 0) // e- or e+ (leptonic): do constraint from synchrotron + IC
         {
-            double IC_sync_coeff = (E_GeV[k]/E_rest_e_GeV) * synchIC_coeff_0; bin_centered_rate_coeff[k]+=IC_sync_coeff;
-            double ion_coeff = (e_coulomb_coeff + (1.+0.07*log(E_GeV[k])) * e_ion_coeff) / R0[k]; bin_centered_rate_coeff[k]+=ion_coeff; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
+            double IC_sync_coeff = (E_GeV/E_rest_e_GeV) * synchIC_coeff_0; bin_centered_rate_coeff[k]+=IC_sync_coeff;
+            double ion_coeff = (e_coulomb_coeff + (1.+0.07*log(E_GeV)) * e_ion_coeff) / R0; bin_centered_rate_coeff[k]+=ion_coeff; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
         } else { // p: do constraint from Coulomb + ionization
-            if(NR_key[k]==1) // bin is in non-relativistic limit, use those expressions
+            const double Z = return_CRbin_CR_charge_in_e(-1, k);
+            if(NR_key==1) // bin is in non-relativistic limit, use those expressions
             {
-                double Coul_coeff = ((0.88 * A_wt[k]*A_wt[k]) / (R0[k]*R0[k]*R0[k] * fabs(Z[k]))) * coulomb_coeff; bin_centered_rate_coeff[k]+=Coul_coeff; // non-relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc. should be multiplied by atomic weight A^2 as well.
+                const double A_wt = return_CRbin_CRmass_in_mp(-1, k);
+                double Coul_coeff = ((0.88 * A_wt*A_wt) / (R0*R0*R0 * fabs(Z))) * coulomb_coeff; bin_centered_rate_coeff[k]+=Coul_coeff; // non-relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc. should be multiplied by atomic weight A^2 as well.
             } else { // bin is in relativistic limit, use those expressions
-                double Coul_coeff = (fabs(Z[k]/R0[k])) * coulomb_coeff; bin_centered_rate_coeff[k]+=Coul_coeff; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
+                double Coul_coeff = (fabs(Z/R0)) * coulomb_coeff; bin_centered_rate_coeff[k]+=Coul_coeff; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
             }
         }
     }
@@ -837,12 +847,12 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
         if(k<N_CR_PARTICLE_BINS-1) {if(All.CR_species_ID_in_bin[k+1] != All.CR_species_ID_in_bin[k]) {maxbin_flag=1;}} else {maxbin_flag=1;} // next bin doesn't exist or has opposite sign: highest-E bin for type
         /* need to estimate the log-slope of the spatial diffusion coefficient vs momentum: delta = dln[kappa] / dln[R], for each species type */
         if(minbin_flag) {
-            delta_diffcoeff[k] = log((kappa_i[k+1] + MIN_REAL_NUMBER) / (kappa_i[k] + MIN_REAL_NUMBER)) / log((R0[k+1] + MIN_REAL_NUMBER) / (R0[k] + MIN_REAL_NUMBER)); // linear estimate from next bin
+            delta_diffcoeff[k] = log((kappa_i[k+1] + MIN_REAL_NUMBER) / (kappa_i[k] + MIN_REAL_NUMBER)) / log((All.CR_global_rigidity_at_bin_center[k+1] + MIN_REAL_NUMBER) / (All.CR_global_rigidity_at_bin_center[k] + MIN_REAL_NUMBER)); // linear estimate from next bin
         } else if(maxbin_flag) {
-            delta_diffcoeff[k] = log((kappa_i[k] + MIN_REAL_NUMBER) / (kappa_i[k-1] + MIN_REAL_NUMBER)) / log((R0[k] + MIN_REAL_NUMBER) / (R0[k-1] + MIN_REAL_NUMBER)); // linear estimate from previous bin
+            delta_diffcoeff[k] = log((kappa_i[k] + MIN_REAL_NUMBER) / (kappa_i[k-1] + MIN_REAL_NUMBER)) / log((All.CR_global_rigidity_at_bin_center[k] + MIN_REAL_NUMBER) / (All.CR_global_rigidity_at_bin_center[k-1] + MIN_REAL_NUMBER)); // linear estimate from previous bin
         } else {
             double y_m = log((kappa_i[k-1] + MIN_REAL_NUMBER) / (kappa_i[k] + MIN_REAL_NUMBER)), y_p = log((kappa_i[k+1] + MIN_REAL_NUMBER) / (kappa_i[k] + MIN_REAL_NUMBER));
-            double x_m = log((R0[k-1] + MIN_REAL_NUMBER) / (R0[k] + MIN_REAL_NUMBER)), x_p = log((R0[k+1] + MIN_REAL_NUMBER) / (R0[k] + MIN_REAL_NUMBER));
+            double x_m = log((All.CR_global_rigidity_at_bin_center[k-1] + MIN_REAL_NUMBER) / (All.CR_global_rigidity_at_bin_center[k] + MIN_REAL_NUMBER)), x_p = log((All.CR_global_rigidity_at_bin_center[k+1] + MIN_REAL_NUMBER) / (All.CR_global_rigidity_at_bin_center[k] + MIN_REAL_NUMBER));
             delta_diffcoeff[k] = (y_p * x_m*x_m - y_m * x_p*x_p) / (x_m * x_p * (x_m - x_p)); // second-order log-slope estimate
         }
         double delta_limit=0.0315059; delta_diffcoeff[k] = DMIN(DMAX(delta_diffcoeff[k], delta_limit),2.-delta_limit); // need to restrict delta value for the quasi-linear theory model below to make any sense (otherwise just gives unphysical answers because relevant integrals all diverge)
@@ -857,29 +867,41 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
     for(k=0;k<N_CR_PARTICLE_BINS;k++)
     {
         if((Ucr[k] < 1.e-10 * Ucr_tot) || (bin_centered_rate_coeff[k]==0)) {continue;} // don't bother with timestep limits if the bin contains totally negligible fraction of CR energy
-        if(All.ComovingIntegrationOn) {if(All.Time < 0.12) {if(All.CR_species_ID_in_bin[k] < 0) {if(R0[k] >= 0.999*max_R_e) {continue;}}}} // don't need to apply the same timestep in the smallest bin, so long as regulated by the bin above it, since we'll just cool to 0 here in finite time and that's ok
-        double abs_bin_coeff_limit = 0.05 * fabs(bin_centered_rate_coeff[k]) * M1SpeedCorrFac[k]; // set threshold for fraction of rate where we need to worry about detailed subcycling: sub-dominant processes not important here. find few percent works well here.
-        double adiab_brem_coeff = fabs(mult_coeff[k]) * M1SpeedCorrFac[k]; // do constraint from combined adiabatic + streaming + Bremsstrahlung
+        const double R0 = All.CR_global_rigidity_at_bin_center[k];
+        if(All.ComovingIntegrationOn) {if(All.Time < 0.12) {if(All.CR_species_ID_in_bin[k] < 0) {if(R0 >= 0.999*max_R_e) {continue;}}}} // don't need to apply the same timestep in the smallest bin, so long as regulated by the bin above it, since we'll just cool to 0 here in finite time and that's ok
+        const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+        const int NR_key = CR_check_if_bin_is_nonrelativistic(k);
+        const double x_m = All.CR_global_min_rigidity_in_bin[k] / R0;
+        const double x_p = All.CR_global_max_rigidity_in_bin[k] / R0;
+#if defined(CRFLUID_ALT_RSOL_FORM)
+        const double speed_corr = cosmicrayfluid_rsol_corrfac(k);
+#else
+        const double speed_corr = speed_corr_at_entry[k];
+#endif
+        double abs_bin_coeff_limit = 0.05 * fabs(bin_centered_rate_coeff[k]) * speed_corr; // set threshold for fraction of rate where we need to worry about detailed subcycling: sub-dominant processes not important here. find few percent works well here.
+        double adiab_brem_coeff = fabs(mult_coeff[k]) * speed_corr; // do constraint from combined adiabatic + streaming + Bremsstrahlung
         if(adiab_brem_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * (All.CR_ln_xp[k] - All.CR_ln_xm[k]) / adiab_brem_coeff; if(All.CR_species_ID_in_bin[k]<0) {dt_min_e=DMIN(dt_min_e, dt_tmp);} else {dt_min_p=DMIN(dt_min_p, dt_tmp);}}
         if(All.CR_species_ID_in_bin[k] < 0) // e- or e+ (leptonic): do constraint from synchrotron + IC
         {
-           double IC_sync_coeff = (E_GeV[k]/E_rest_e_GeV) * synchIC_coeff_0 * M1SpeedCorrFac[k];
-           if(IC_sync_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * (1./x_m[k] - 1./x_p[k]) / IC_sync_coeff; dt_min_e=DMIN(dt_min_e, dt_tmp);}
-           double ion_coeff = (e_coulomb_coeff + (1.+0.07*log(E_GeV[k])) * e_ion_coeff) / R0[k] * M1SpeedCorrFac[k]; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
-           if(ion_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * DMIN(x_p[k]-x_m[k], x_m[k]) / ion_coeff; dt_min_e=DMIN(dt_min_e, dt_tmp);}
+           double IC_sync_coeff = (E_GeV/E_rest_e_GeV) * synchIC_coeff_0 * speed_corr;
+           if(IC_sync_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * (1./x_m - 1./x_p) / IC_sync_coeff; dt_min_e=DMIN(dt_min_e, dt_tmp);}
+           double ion_coeff = (e_coulomb_coeff + (1.+0.07*log(E_GeV)) * e_ion_coeff) / R0 * speed_corr; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
+           if(ion_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * DMIN(x_p-x_m, x_m) / ion_coeff; dt_min_e=DMIN(dt_min_e, dt_tmp);}
         } else { // p: do constraint from Coulomb + ionization
-           if(NR_key[k]==1) // bin is in non-relativistic limit, use those expressions
+           const double Z = return_CRbin_CR_charge_in_e(-1, k);
+           if(NR_key==1) // bin is in non-relativistic limit, use those expressions
            {
-               double Coul_coeff = ((0.88 * A_wt[k]*A_wt[k]) / (R0[k]*R0[k]*R0[k] * fabs(Z[k]))) * coulomb_coeff * M1SpeedCorrFac[k]; // non-relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc. should be multiplied by atomic weight A^2 as well.
-               if((All.CR_species_ID_in_bin[k] == 1) || (E_GeV[k]/A_wt[k] > 1.)) {if(Coul_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * (x_p[k]*x_p[k]*x_p[k] - x_m[k]*x_m[k]*x_m[k]) / (3.*Coul_coeff); dt_min_p=DMIN(dt_min_p, dt_tmp);}}
+               const double A_wt = return_CRbin_CRmass_in_mp(-1, k);
+               double Coul_coeff = ((0.88 * A_wt*A_wt) / (R0*R0*R0 * fabs(Z))) * coulomb_coeff * speed_corr; // non-relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc. should be multiplied by atomic weight A^2 as well.
+               if((All.CR_species_ID_in_bin[k] == 1) || (E_GeV/A_wt > 1.)) {if(Coul_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * (x_p*x_p*x_p - x_m*x_m*x_m) / (3.*Coul_coeff); dt_min_p=DMIN(dt_min_p, dt_tmp);}}
            } else { // bin is in relativistic limit, use those expressions
-               double Coul_coeff = (fabs(Z[k])/R0[k]) * coulomb_coeff * M1SpeedCorrFac[k]; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
-               if(Coul_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * DMIN(x_p[k]-x_m[k], x_m[k]) / Coul_coeff; dt_min_p=DMIN(dt_min_p, dt_tmp);}
+               double Coul_coeff = (fabs(Z)/R0) * coulomb_coeff * speed_corr; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
+               if(Coul_coeff > abs_bin_coeff_limit) {dt_tmp = CourFac * DMIN(x_p-x_m, x_m) / Coul_coeff; dt_min_p=DMIN(dt_min_p, dt_tmp);}
            }
         }
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
-        double rcoeff_bin = fabs(reaccel_coeff[k]) * (1.-0.5*DMIN(bin_slopes[k],1.)) * M1SpeedCorrFac[k]; // limit b/c this might change in step, then estimate rate coefficient at bin center
-        if(rcoeff_bin > abs_bin_coeff_limit) {dt_tmp = CourFac * (pow(x_p[k],delta_diffcoeff[k]) - pow(x_m[k],delta_diffcoeff[k])) / rcoeff_bin;} // set timestep limit
+        double rcoeff_bin = fabs(reaccel_coeff[k]) * (1.-0.5*DMIN(bin_slopes[k],1.)) * speed_corr; // limit b/c this might change in step, then estimate rate coefficient at bin center
+        if(rcoeff_bin > abs_bin_coeff_limit) {dt_tmp = CourFac * (pow(x_p,delta_diffcoeff[k]) - pow(x_m,delta_diffcoeff[k])) / rcoeff_bin;} // set timestep limit
         if(All.CR_species_ID_in_bin[k]<0) {dt_min_e=DMIN(dt_min_e, dt_tmp);} else {dt_min_p=DMIN(dt_min_p, dt_tmp);} // applies to both e and p
 #endif
     }
@@ -893,14 +915,35 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
             printf("WARNING: timestep for subcycling wants to exceed limit: dt_min_e/p=%g/%g dt_tot=%g \n",dt_min_e,dt_min_p,dtime_cgs);
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
             printf(" ID=%llu mode=%d nH=%g ne=%g vA=%g vA_ion=%g dt=%g Utot=%g hadronic_coeff=%g coulomb_coeff=%g brems_coeff_0=%g synchIC_coeff_0=%g (U_mag_eV=%g U_rad_eV=%g) dtmin=%g signflip=%d signkey=%d \n",(unsigned long long)pp[target].ID,mode_driftkick,nHcgs,n_elec,vA,vA_ion,dtime_cgs,Ucr_tot,hadronic_coeff,coulomb_coeff,brems_coeff_0,synchIC_coeff_0,U_mag_ev,U_rad_ev,DMIN(dt_min_e,dt_min_p),sign_flip_adiabatic_terms,sign_key_for_adiabatic_loop);
-            for(k=0;k<N_CR_PARTICLE_BINS;k++) {printf("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g kappa=%g adiabatic_coeff=%g brem_c=%g stream_c=%g reacc_c=%g delta_DxxSlope=%g IC_sync_c=%g el_ion_coul_c=%g p_ion_coul_c_R/NR=%g/%g binratec=%g \n",k,Ucr[k],Z[k],R0[k],E_GeV[k],NR_key[k],x_m[k],x_p[k],bin_slopes[k],kappa_i[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],reaccel_coeff[k],delta_diffcoeff[k],(E_GeV[k]/E_rest_e_GeV) * synchIC_coeff_0,(e_coulomb_coeff + (1.+0.07*log(E_GeV[k])) * e_ion_coeff) / R0[k], (fabs(Z[k])/R0[k]) * coulomb_coeff,0.88/ (R0[k]*R0[k]*R0[k] * fabs(Z[k])) * coulomb_coeff,bin_centered_rate_coeff[k]);}
+            for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+                const double R0 = All.CR_global_rigidity_at_bin_center[k];
+                const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+                const double x_m = All.CR_global_min_rigidity_in_bin[k] / R0;
+                const double x_p = All.CR_global_max_rigidity_in_bin[k] / R0;
+                const double Z = return_CRbin_CR_charge_in_e(-1, k);
+                printf("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g kappa=%g adiabatic_coeff=%g brem_c=%g stream_c=%g reacc_c=%g delta_DxxSlope=%g IC_sync_c=%g el_ion_coul_c=%g p_ion_coul_c_R/NR=%g/%g binratec=%g \n",k,Ucr[k],Z,R0,E_GeV,CR_check_if_bin_is_nonrelativistic(k),x_m,x_p,bin_slopes[k],kappa_i[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],reaccel_coeff[k],delta_diffcoeff[k],(E_GeV/E_rest_e_GeV) * synchIC_coeff_0,(e_coulomb_coeff + (1.+0.07*log(E_GeV)) * e_ion_coeff) / R0, (fabs(Z)/R0) * coulomb_coeff,0.88/ (R0*R0*R0 * fabs(Z)) * coulomb_coeff,bin_centered_rate_coeff[k]);
+            }
 #else
             printf(" ID=%llu mode=%d nH=%g ne=%g dt=%g Utot=%g hadronic_coeff=%g coulomb_coeff=%g brems_coeff_0=%g synchIC_coeff_0=%g (U_mag_eV=%g U_rad_eV=%g) dtmin=%g signflip=%d signkey=%d \n",(unsigned long long)pp[target].ID,mode_driftkick,nHcgs,n_elec,dtime_cgs,Ucr_tot,hadronic_coeff,coulomb_coeff,brems_coeff_0,synchIC_coeff_0,U_mag_ev,U_rad_ev,DMIN(dt_min_e,dt_min_p),sign_flip_adiabatic_terms,sign_key_for_adiabatic_loop);
-            for(k=0;k<N_CR_PARTICLE_BINS;k++) {printf("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g adiabatic_coeff=%g bremc=%g strmc=%g binratec=%g \n",k,Ucr[k],Z[k],R0[k],E_GeV[k],NR_key[k],x_m[k],x_p[k],bin_slopes[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],bin_centered_rate_coeff[k]);}
+            for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+                const double R0 = All.CR_global_rigidity_at_bin_center[k];
+                const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+                const double x_m = All.CR_global_min_rigidity_in_bin[k] / R0;
+                const double x_p = All.CR_global_max_rigidity_in_bin[k] / R0;
+                const double Z = return_CRbin_CR_charge_in_e(-1, k);
+                printf("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g adiabatic_coeff=%g bremc=%g strmc=%g binratec=%g \n",k,Ucr[k],Z,R0,E_GeV,CR_check_if_bin_is_nonrelativistic(k),x_m,x_p,bin_slopes[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],bin_centered_rate_coeff[k]);
+            }
 #endif
         }
         double dt_min_tmp = 1.e-4 * dtime_cgs; // enforce this since our integrators can deal with it, just at some loss of accuracy
         if(dt_target < dt_min_tmp) {dt_min_e=DMAX(dt_min_e, dt_min_tmp); dt_min_p=DMAX(dt_min_p, dt_min_tmp);}
+    }
+
+    // Screen both timestep families before evolving any bin. A secondary produced
+    // by an earlier species can activate a species with zero energy at entry.
+    if(max_cr_substeps > 0 &&
+       (dtime_cgs / dt_min_e > max_cr_substeps || dtime_cgs / dt_min_p > max_cr_substeps)) {
+        return false;
     }
 
     int cr_species_key; for(cr_species_key=0;cr_species_key<N_CR_PARTICLE_SPECIES;cr_species_key++) // loop over whether we consider nuclei or electrons, first //
@@ -940,6 +983,12 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                     int j = bins_sorted[k]; // target bin for flux, will move 'up the ladder' passing fluxes to higher energies
                     if(order == -1) {j = bins_sorted[n_active-1-k];} // will move 'down the ladder' passing fluxes to lower energies
 
+#if defined(CRFLUID_ALT_RSOL_FORM)
+                    const double speed_corr = cosmicrayfluid_rsol_corrfac(j);
+#else
+                    const double speed_corr = speed_corr_at_entry[j];
+#endif
+
                     if(loss_mode==0) // hadronic+catastrophic losses.
                     {
 #if 1 // (CRFLUID_EVOLVE_SPECTRUM == 2) // now even the simpler network has secondary e-, important for dense regions synchrotron
@@ -947,10 +996,10 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                         double frag_coeff=All.CR_frag_coeff[j]*nHcgs, rad_coeff=All.CR_rad_decay_coeff[j], total_catastrophic_coeff=frag_coeff+rad_coeff;
                         if(total_catastrophic_coeff > 0) // have some losses here, account for those
                         {
-                            double fac_n=DMIN(total_catastrophic_coeff*dt*M1SpeedCorrFac[j], 60.), fac_e=fac_n; // loss rate for number & energy [equal if loss rate is energy-independent. correction term is small: ~0.95 if loss rate ~1/E [e.g. radioactive], or ~1.05 if rate ~E
+                            double fac_n=DMIN(total_catastrophic_coeff*dt*speed_corr, 60.), fac_e=fac_n; // loss rate for number & energy [equal if loss rate is energy-independent. correction term is small: ~0.95 if loss rate ~1/E [e.g. radioactive], or ~1.05 if rate ~E
                             /*
-                            double fac_e=DMIN(total_catastrophic_coeff*dt*M1SpeedCorrFac[j], 60.); // loss rate for energy
-                            double slope_gamma=bin_slopes[j], xm=x_m[j], xp=x_p[j], xm_g=pow(xm,slope_gamma), xp_g=pow(xp,slope_gamma), xm_g1=xm_g*xm, xp_g1=xp_g*xp, xm_g2=xm_g1*xm, xp_g2=xp_g1*xp, ecorrfac=1;
+                            double fac_e=DMIN(total_catastrophic_coeff*dt*speed_corr, 60.); // loss rate for energy
+                            double slope_gamma=bin_slopes[j], xm=All.CR_global_min_rigidity_in_bin[j] / All.CR_global_rigidity_at_bin_center[j], xp=All.CR_global_max_rigidity_in_bin[j] / All.CR_global_rigidity_at_bin_center[j], xm_g=pow(xm,slope_gamma), xp_g=pow(xp,slope_gamma), xm_g1=xm_g*xm, xp_g1=xp_g*xp, xm_g2=xm_g1*xm, xp_g2=xp_g1*xp, ecorrfac=1;
                             ecorrfac = (slope_gamma*(2.+slope_gamma))/((1.+slope_gamma)*(1.+slope_gamma)) * ((xm_g1-xp_g1)*(xm_g1-xp_g1)) / ((xm_g-xp_g)*(xm_g2-xp_g2));
                             if(ecorrfac>0 && isfinite(ecorrfac)) {fac_e *= ecorrfac;}
                             */
@@ -968,7 +1017,7 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                                     double frac_secondary = DMAX(0.,DMIN(1., secondary_coeff / total_catastrophic_coeff)); /* restrict to sensible bounds */
                                     if(All.CR_species_ID_in_bin[j_s] < 0) {frac_secondary *= 1./HYDROGEN_MASSFRAC;} // crude correction for He secondary e-/e+ production terms
 
-                                    double U_donor = frac_secondary*dfac_e*Ucr[j] * DMAX(1.,A_wt[j_s])/DMAX(1.,A_wt[j]); // need to account for the different total energy assuming fixed energy per nucleon here
+                                    double U_donor = frac_secondary*dfac_e*Ucr[j] * DMAX(1.,return_CRbin_CRmass_in_mp(-1, j_s))/DMAX(1.,return_CRbin_CRmass_in_mp(-1, j)); // need to account for the different total energy assuming fixed energy per nucleon here
                                     if(All.CR_species_ID_in_bin[j_s] < 0) {U_donor *= 0.1;} // secondary e+/e- from protons (pion decay) get ~0.1 original p energy -- needs to match assumption above
                                     if(All.CR_species_ID_in_bin[j_s] == 7) {U_donor *= 0.08;} // pbar get ~0.08 original p energy -- needs to match assumption above
                                     double N_donor = frac_secondary*dfac_n*ntot_evolved[j]; // absolute number being transferred between bins
@@ -988,7 +1037,7 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
 
                                     Ucr[j_s] += U_donor; // update energy in secondary bin
                                     ntot_evolved[j_s] += N_donor; // update number in secondary bin
-                                    bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV[j_s],j_s); // get the updated slope for this bin
+                                    bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV_s,j_s); // get the updated slope for this bin
 
                                     if(split_two_bin==1) {j_s -= 1;
                                         double facU=0.5/0.5; U_donor *= facU; //facN=0.5/0.5; /* share over a second bin */
@@ -1001,7 +1050,7 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
 
                                         //ntot_evolved[j_s] += facN * N_donor;
                                         ntot_evolved[j_s] += N_donor; // update number in secondary bin
-                                        bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV[j_s],j_s);
+                                        bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV_s,j_s);
                                     }
 
                                     if(split_two_bin==0 && All.CR_species_ID_in_bin[j]==1 && k==0 && (All.CR_species_ID_in_bin[j_s]<0 || All.CR_species_ID_in_bin[j_s]==7)) { /* now code extending the CR spectrum of secondary production to energies higher than our max limit, assuming continued power-law extrapolation of the CR spectrum */
@@ -1017,38 +1066,31 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                                             N_donor = (U_donor/E_GeV_s) * ((gamma_one_s + egy_slopemode_s) / (gamma_one_s)) * (xp_gamma_one_s - xm_gamma_one_s) / (xp_gamma_one_s*xp_e_s - xm_gamma_one_s*xm_e_s); // injected number in bin
                                             Ucr[j_s] += U_donor;
                                             ntot_evolved[j_s] += N_donor;
-                                            bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV[j_s],j_s); j_s++;
+                                            bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV_s,j_s); j_s++;
                                         }}
                                 }
                             }
                             Ucr[j] *= exp(-fac_e); ntot_evolved[j] *= exp(-fac_n);
                         }
 #else
-                        if(E_GeV[j] > 0.28) {double fac=exp(-DMIN(hadronic_coeff*dt*M1SpeedCorrFac[j], 60.)); Ucr[j]*=fac; ntot_evolved[j]*=fac;} // only >~GeV trigger threshold for collisions //
+                        if(return_CRbin_kinetic_energy_in_GeV_binvalsNRR(j) > 0.28) {double fac=exp(-DMIN(hadronic_coeff*dt*speed_corr, 60.)); Ucr[j]*=fac; ntot_evolved[j]*=fac;} // only >~GeV trigger threshold for collisions //
 #endif
                         dn_flux=0; de_flux=0; // make sure these are zero'd for next step
                         continue; // these -destroy- CRs, decreasing N and E identically [ignoring secondary production for now], leaving slope un-modified and -no- bin-to-bin fluxes: easy to solve, just modify total energy+number identically in the bin //
                     }
 
                     double etot = Ucr[j]; // total energy in bin, one of our key evolved variables
-                    double E_bin_NtoE = E_GeV[j]; // use this to normalize the number in a convenient unit (just to keep easier to track, units are arbitrary). save it so we don't forget below.
                     double slope_gamma = bin_slopes[j]; // get the initial slope if we evolve it and can pass it as a conserved quantity
                     double ntot = ntot_evolved[j]; // total number in bin [in our effective units] //
-
-                    double xm = x_m[j], xp = x_p[j], gamma_one = slope_gamma+1., xe_gamma_one = 0, xm_gamma_one = 0, xp_gamma_one = 0; // just for convenience below
-                    /* // old mode below, where we directly evolve slope and derived number from it
-                    double ntot = 0; // total number in bin. we use the slope we obtain to convert between number and energy, given the bin-centered values
-                    xm_gamma_one = pow(xm, gamma_one); xp_gamma_one = pow(xp, gamma_one); // variables needed for conversion below
-                    if(NR_key[j]) {ntot = ((gamma_one + 2.) / (gamma_one)) * (xp_gamma_one - xm_gamma_one) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm);} // non-relativistic map between E and N
-                        else {ntot = ((gamma_one + 1.) / (gamma_one)) * (xp_gamma_one - xm_gamma_one) / (xp_gamma_one*xp - xm_gamma_one*xm);} // relativistic map between E and N
-                    ntot *= (etot / E_bin_NtoE); // dimensional normalization. note the units are arbitrary for the E_bin_NtoE term, as long as we are consistent [we can evolve constant x N, instead of N, for convenience]
-                    */
 
                     double dn_flux_fromprevbin = dn_flux, de_flux_fromprevbin = de_flux; // fluxes coming from the last bin. note these have -already- been cooled, so don't want to double-count that operation, hence we add them at the end of the sub-step
                     double extra_var_topass_for_xe = 0; // dummy variable to pass to subroutine below
                     dn_flux = 0; de_flux = 0; // reset these, they will be re-defined below but in case we skip the relevant loop they need to be zeroed
                     if((etot <= 0 && de_flux_fromprevbin <= 0) || (ntot <= 0 && dn_flux_fromprevbin <= 0)) {continue;} // no CRs to actually work with here [nothing injected yet]!
 
+                    const double E_bin_NtoE = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(j);
+                    const double R0 = All.CR_global_rigidity_at_bin_center[j];
+                    const int NR_key = CR_check_if_bin_is_nonrelativistic(j);
                     double rate_prefac = 0; // coefficient for the bin-centered loss rate from this mode [-negative- loss rate = energy-gain]
                     if(loss_mode==1 || loss_mode==4) // adiabatic + brems + streaming: routed cleanly by sign of mult_coeff[j]
                     {
@@ -1058,30 +1100,33 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                     {
                         if(All.CR_species_ID_in_bin[j] < 0) // electron or positron ionization losses here
                         {
-                            rate_prefac = (e_coulomb_coeff + (1.+0.07*log(E_GeV[j])) * e_ion_coeff) / R0[j]; // always in relativistic limit here. 1/R0 is b/c this coefficient is defined normalized to the bin center in GeV, to make the equations dimensionless
+                            rate_prefac = (e_coulomb_coeff + (1.+0.07*log(E_bin_NtoE)) * e_ion_coeff) / R0; // always in relativistic limit here. 1/R0 is b/c this coefficient is defined normalized to the bin center in GeV, to make the equations dimensionless
                         } else { // proton or nuclei ionization + Coulomb losses here
-                            rate_prefac = (fabs(Z[j])/R0[j]) * coulomb_coeff; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
-                            if(NR_key[j]) {double A=A_wt[j]; rate_prefac *= 0.88 *A*A / (R0[j]*R0[j]*fabs(Z[j]*Z[j]));} // non-relativistic expression (times constant (A/(R0*Z))^2 //
+                            const double Z = return_CRbin_CR_charge_in_e(-1, j);
+                            rate_prefac = (fabs(Z)/R0) * coulomb_coeff; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
+                            if(NR_key) {double A=return_CRbin_CRmass_in_mp(-1, j); rate_prefac *= 0.88 *A*A / (R0*R0*fabs(Z*Z));} // non-relativistic expression (times constant (A/(R0*Z))^2 //
                         }
                     }
-                    if(loss_mode==3) {rate_prefac = (E_GeV[j]/E_rest_e_GeV) * synchIC_coeff_0;} // IC + synch
+                    if(loss_mode==3) {rate_prefac = (E_bin_NtoE/E_rest_e_GeV) * synchIC_coeff_0;} // IC + synch
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
                     if(loss_mode==5) {if(slope_gamma>2.) {rate_prefac=0;} else {rate_prefac=reaccel_coeff[j]*(1.-0.5*slope_gamma); extra_var_topass_for_xe=delta_diffcoeff[j];}} // we will treat gamma as constant over this integration sub-step
 #endif
 
                     int do_cooling_ops = 1; // option to skip the cooling subcycle part of the step here:
                     if(fabs(rate_prefac) < 0.01*fabs(bin_centered_rate_coeff[j])+MIN_REAL_NUMBER) {do_cooling_ops=0;} // this loss mode is negligible here, skip it [pure optimization]
-                    if(fabs(bin_centered_rate_coeff[j])*dt*M1SpeedCorrFac[j] < 1.e-16 * Ucr[j]) {do_cooling_ops=0;} // total loss rate is so small we won't be able to track it to floating-point accuracy, skip it
+                    if(fabs(bin_centered_rate_coeff[j])*dt*speed_corr < 1.e-16 * Ucr[j]) {do_cooling_ops=0;} // total loss rate is so small we won't be able to track it to floating-point accuracy, skip it
                     if(loss_mode==1 || loss_mode==4) {if((rate_prefac < 0 && order == -1) || (rate_prefac > 0 && order == 1)) {do_cooling_ops=0;}} // adiabatic: make sure we are operating in correct order (will ignore bin if we have a sign switch, which is ok, since it must be nearly-null in that case
 
                     if(do_cooling_ops) // enter the 'cooling' (bin-to-bin flux calculations) portion of the subcycle
                     {
-                        double rate_dt = rate_prefac * dt * M1SpeedCorrFac[j]; // dimensionless step size with rate prefactor times timestep
-                        double x_to_edge = CR_return_new_bin_edge_from_rate(rate_dt, xm, xp, loss_mode, NR_key[j], extra_var_topass_for_xe); // returns the dimensionless 'x' representing the particles furthest from bin edge that 'reach' the edge by end of this sub-step
-                        gamma_one = slope_gamma+1.;
-                        xe_gamma_one = exp(gamma_one * log(x_to_edge));
-                        xp_gamma_one = exp(gamma_one * All.CR_ln_xp[j]);
-                        xm_gamma_one = (fabs(xm * xp - 1.0) < 1e-12 && xp_gamma_one > 0 && isfinite(xp_gamma_one)) ? (1.0 / xp_gamma_one) : exp(gamma_one * All.CR_ln_xm[j]);
+                        const double xm = All.CR_global_min_rigidity_in_bin[j] / R0;
+                        const double xp = All.CR_global_max_rigidity_in_bin[j] / R0;
+                        double rate_dt = rate_prefac * dt * speed_corr; // dimensionless step size with rate prefactor times timestep
+                        double x_to_edge = CR_return_new_bin_edge_from_rate(rate_dt, xm, xp, loss_mode, NR_key, extra_var_topass_for_xe); // returns the dimensionless 'x' representing the particles furthest from bin edge that 'reach' the edge by end of this sub-step
+                        const double gamma_one = slope_gamma+1.;
+                        const double xe_gamma_one = exp(gamma_one * log(x_to_edge));
+                        const double xp_gamma_one = exp(gamma_one * All.CR_ln_xp[j]);
+                        const double xm_gamma_one = (fabs(xm * xp - 1.0) < 1e-12 && xp_gamma_one > 0 && isfinite(xp_gamma_one)) ? (1.0 / xp_gamma_one) : exp(gamma_one * All.CR_ln_xm[j]);
 
                         double dn_lostfrombin = 0; // calculate the number flux integrating out to that new bin edge
                         if(rate_prefac < 0) {dn_lostfrombin = ntot * (1 - xe_gamma_one / xp_gamma_one) / (1 - xm_gamma_one / xp_gamma_one);}
@@ -1097,9 +1142,9 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                             const double bin_width = All.CR_ln_xp[j] - All.CR_ln_xm[j];
                             const double edge_width = DMIN(fabs(rate_dt), bin_width);
                             const double direction = (rate_dt < 0.) ? -1. : 1.;
-                            const double kinetic_power = NR_key[j] ? 2. : 1.;
+                            const double kinetic_power = NR_key ? 2. : 1.;
                             double norm_fac = exp(-rate_dt);
-                            if(NR_key[j]) {norm_fac *= norm_fac;}
+                            if(NR_key) {norm_fac *= norm_fac;}
                             dn_lostfrombin = ntot * CR_adiabatic_edge_fraction(direction * gamma_one, edge_width, bin_width);
                             const double energy_fraction = CR_adiabatic_edge_fraction(direction * (gamma_one + kinetic_power), edge_width, bin_width);
                             etot_final_allparticlesfrombin = etot * norm_fac;
@@ -1108,7 +1153,7 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                         }
                         if(loss_mode==2) // coulomb + ion
                         {
-                            if(NR_key[j])
+                            if(NR_key)
                             {
                                 double norm_fac = etot * (gamma_one+2.) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm); // get the pre-factor for the integral from numbers we already have
                                 double xmin_remains = pow(3.*rate_dt, 1./3.); // sets absolute minimum value of x for which any energy remains at all, needs to be integrated only from this bound upwards
@@ -1141,8 +1186,8 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                                 if(order == -1 && k + 1 < n_active && ntot > 0. && etot_final_inbin >= 1.e-8 * etot &&
                                    dn_lostfrombin <= (1. - 1.e-8) * ntot) {
                                     const int lower_bin = bins_sorted[n_active - 2 - k];
-                                    const double lower_edge_next = All.CR_global_min_rigidity_in_bin[lower_bin] / R0[j];
-                                    if(!NR_key[lower_bin] && rate_dt >= 0. && rate_dt < xm &&
+                                    const double lower_edge_next = All.CR_global_min_rigidity_in_bin[lower_bin] / R0;
+                                    if(!CR_check_if_bin_is_nonrelativistic(lower_bin) && rate_dt >= 0. && rate_dt < xm &&
                                        rate_dt < xp - xm && rate_dt <= xm - lower_edge_next) {
                                         const double bin_width = All.CR_ln_xp[j] - All.CR_ln_xm[j];
                                         const double edge_width = log1p(rate_dt / xm);
@@ -1155,8 +1200,9 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                                         const double energy_weight = energy_exponent == 0. ? 1. : expm1(energy_exponent) / energy_exponent;
                                         const double shifted_mean = xm * energy_weight / number_weight - rate_dt;
                                         const double slice_mean = DMIN(xm, DMAX(xm - rate_dt, shifted_mean));
-                                        const double receiver_min_energy = All.CR_xm_e[lower_bin] * E_GeV[lower_bin];
-                                        const double receiver_max_energy = All.CR_xp_e[lower_bin] * E_GeV[lower_bin];
+                                        const double receiver_energy = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(lower_bin);
+                                        const double receiver_min_energy = All.CR_xm_e[lower_bin] * receiver_energy;
+                                        const double receiver_max_energy = All.CR_xp_e[lower_bin] * receiver_energy;
                                         const double specific_energy = DMIN(receiver_max_energy, DMAX(receiver_min_energy, E_bin_NtoE * slice_mean));
                                         double packet_energy = packet_number * specific_energy;
                                         // Try one energy quantum toward the bin interior before leaving an unrepresentable pair in the donor.
@@ -1229,16 +1275,16 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
                         {
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
                             double norm_fac = etot * (gamma_one+1.) / (xp_gamma_one*xp - xm_gamma_one*xm); // get the pre-factor for the integral from numbers we already have
-                            if(NR_key[j]) {norm_fac = etot * (gamma_one+2.) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm);} // use correct NR form
+                            if(NR_key) {norm_fac = etot * (gamma_one+2.) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm);} // use correct NR form
                             double delta_j = delta_diffcoeff[j], rate_dt_abs = fabs(rate_dt); // value of delta-slope needed below
-                            int n_int=10; double xmin=xm, u_int=0, u_int_xe=0, dlnx=log(xp/xm)/((double)n_int), exp_fac=exp(dlnx/2.), x=xmin*exp_fac, f0=CR_reaccel_energy_integrand(xmin,rate_dt_abs,gamma_one,delta_j,NR_key[j]), f1, exp_fac_2=exp_fac*exp_fac, x0=xmin, x1;
+                            int n_int=10; double xmin=xm, u_int=0, u_int_xe=0, dlnx=log(xp/xm)/((double)n_int), exp_fac=exp(dlnx/2.), x=xmin*exp_fac, f0=CR_reaccel_energy_integrand(xmin,rate_dt_abs,gamma_one,delta_j,NR_key), f1, exp_fac_2=exp_fac*exp_fac, x0=xmin, x1;
                             while(x < xp)
                             {
                                 x1 = DMIN(x*exp_fac, xp);
-                                f1 = CR_reaccel_energy_integrand( x1 , rate_dt_abs , gamma_one , delta_j , NR_key[j]);
+                                f1 = CR_reaccel_energy_integrand( x1 , rate_dt_abs , gamma_one , delta_j , NR_key);
                                 double u_int_fac = log(x1/x0) * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
                                 u_int += u_int_fac;
-                                if(x1 > x_to_edge) {if(x0 < x_to_edge) {double f0_e=CR_reaccel_energy_integrand(x_to_edge, rate_dt_abs, gamma_one, delta_j , NR_key[j]); u_int_xe += log(x1/x_to_edge)*(f1-f0_e)/(log((f1+MIN_REAL_NUMBER)/(f0_e+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);} else {u_int_xe+=u_int_fac;}} // // integrate from x_edge to f1, or x0+x1 both > x_to_edge, so whole bin is outside range
+                                if(x1 > x_to_edge) {if(x0 < x_to_edge) {double f0_e=CR_reaccel_energy_integrand(x_to_edge, rate_dt_abs, gamma_one, delta_j , NR_key); u_int_xe += log(x1/x_to_edge)*(f1-f0_e)/(log((f1+MIN_REAL_NUMBER)/(f0_e+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);} else {u_int_xe+=u_int_fac;}} // // integrate from x_edge to f1, or x0+x1 both > x_to_edge, so whole bin is outside range
                                 x *= exp_fac_2; f0 = f1; x0 = x1;
                             }
                             etot_final_inbin = (u_int - u_int_xe) * norm_fac; etot_final_allparticlesfrombin = u_int * norm_fac; // normalize these appropriately
@@ -1344,9 +1390,14 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
             }
         }
     }
-    return; // all done!
+    return true; // all done!
 }
 
+// Preserve the existing unbudgeted entry point for callers outside the cooling dispatch.
+KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_elec, double nHcgs, double dtime_cgs, int mode_driftkick, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    CR_cooling_and_losses_multibin(target, n_elec, nHcgs, dtime_cgs, mode_driftkick, pp, cell, 0);
+}
 #endif /* CRFLUID_EVOLVE_SPECTRUM */
 
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)

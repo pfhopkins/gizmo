@@ -536,20 +536,28 @@ struct CoolingSplitTimer {
    place, the kernels work on P and CellP directly through a list of the active cells (kernel slot -> cell; the per-slot timestep
    array is indexed by slot); otherwise each batch is gathered into compact copies indexed 0..batch-1 and scattered back. Below that
    count the host cools the cells in place. */
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
-static COOLING_SOLVE_INLINE_FUNCTION void cooling_apply_cr_losses(int i, struct particle_data *pp, struct gas_cell_data *cell)
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+// False means the spectral integration was deferred before any cell writes.
+static COOLING_SOLVE_INLINE_FUNCTION bool cooling_apply_cr_losses(int i, struct particle_data *pp, struct gas_cell_data *cell, int max_cr_substeps = 0)
 {
 #ifdef HYDRO_MULTIFLUID_DM
-    if(pp[i].FluidType == FLUID_DM) {return;}
+    if(pp[i].FluidType == FLUID_DM) {return true;}
 #endif
     double dtime = get_particle_timestep_in_physical(i, pp);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
     dtime *= All.Transport_Subcycle_dt_fraction;
 #endif
     if(dtime > 0 && cell[i].Mass > 0 && pp[i].Type == 0) {
-        CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS,
-                              dtime * UNIT_TIME_IN_CGS, pp, cell);
+        const double nHcgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS;
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        return CR_cooling_and_losses_multibin(i, cell[i].Ne, nHcgs, dtime * UNIT_TIME_IN_CGS,
+                                             0, pp, cell, max_cr_substeps);
+#else
+        CR_cooling_and_losses(i, cell[i].Ne, nHcgs, dtime * UNIT_TIME_IN_CGS, pp, cell);
+#endif
     }
+    (void)max_cr_substeps;
+    return true;
 }
 #endif
 
@@ -1219,15 +1227,25 @@ static int peek_gpu_launch_error(const char *tag, char *err_buf, size_t err_cap,
     return 1;
 }
 
+struct CoolingCRAbandonQueue {
+    int *ids = nullptr;
+    int *count = nullptr;
+    int capacity = 0;
+};
+
+/* Each substep walks the loss modes and ordered bins of one species. */
+static constexpr int COOLING_CR_DEVICE_SUBSTEP_BUDGET = 64;
+
 static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, int count,
                                     struct particle_data *kp, struct gas_cell_data *kc,
                                     const int *kmap, double *kdt, struct EosTableView eos_tab,
                                     char *err_buf, size_t err_cap, const char **failed_tag_out,
                                     unsigned char *eligible = nullptr, CoolingAbandonQueue abandon = CoolingAbandonQueue(),
                                     const int *packed_count = nullptr, const int *const *cr_maps = nullptr,
-                                    const int *cr_counts = nullptr)
+                                    const int *cr_counts = nullptr,
+                                    CoolingCRAbandonQueue cr_abandon = CoolingCRAbandonQueue())
 {
-    (void)kdt; (void)cr_maps; (void)cr_counts;
+    (void)kdt; (void)cr_maps; (void)cr_counts; (void)cr_abandon;
     try {
         Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
             if((packed_count && j >= *packed_count) || gizmo_gpu_device_has_error()) {return;}
@@ -1241,32 +1259,51 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
         return 0;
     }
     if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
-    try {
-        const int n_buckets = (cr_maps && cr_counts) ? 4 : 1;
-        for(int bucket = 0; bucket < n_buckets; bucket++) {
-            const int bucket_count = (cr_maps && cr_counts) ? cr_counts[bucket] : count;
-            if(bucket_count <= 0) {continue;}
-            const int *bucket_map = (cr_maps && cr_counts) ? cr_maps[bucket] : kmap;
-            Kokkos::parallel_for("cr_cooling_loop", Kokkos::RangePolicy<>(ex, 0, bucket_count), KOKKOS_LAMBDA(int jslot) {
-            if((packed_count && jslot >= *packed_count) || (eligible && !eligible[jslot]) || gizmo_gpu_device_has_error()) {return;}
-            const int j = bucket_map ? bucket_map[jslot] : jslot;
-            cooling_apply_cr_losses(j, kp, kc);
-            });
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(KOKKOS_ENABLE_HIP)
+    constexpr bool use_cr_buckets = false;
+#else
+    const bool use_cr_buckets = cr_maps && cr_counts;
+    if(use_cr_buckets) {
+        // The staged path has its own per-bucket maps. Native batches use the
+        // packed thermal slots below, so they share the thermal completion mask.
+        try {
+            for(int bucket = 0; bucket < 4; bucket++) {
+                const int bucket_count = cr_counts[bucket];
+                if(bucket_count <= 0) {continue;}
+                const int *bucket_map = cr_maps[bucket];
+                Kokkos::parallel_for("cr_cooling_bucket", Kokkos::RangePolicy<>(ex, 0, bucket_count), KOKKOS_LAMBDA(int jslot) {
+                    if(!gizmo_gpu_device_has_error()) {cooling_apply_cr_losses(bucket_map[jslot], kp, kc);}
+                });
+            }
+        } catch(const std::exception &e) {
+            if(failed_tag_out) {*failed_tag_out = "cr_cooling_bucket";}
+            snprintf(err_buf, err_cap, "cooling: kernel 'cr_cooling_bucket' launch failed: %s", e.what());
+            return 0;
         }
-    } catch(const std::exception &e) {
-        if(failed_tag_out) {*failed_tag_out = "cr_cooling_loop";}
-        snprintf(err_buf, err_cap, "cooling: kernel 'cr_cooling_loop' launch failed: %s", e.what());
-        return 0;
+        if(!peek_gpu_launch_error("cr_cooling_bucket", err_buf, err_cap, failed_tag_out)) {return 0;}
     }
-    if(!peek_gpu_launch_error("cr_cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
 #endif
-    /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
-     * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
+    const char *tail_tag = use_cr_buckets ? "post_cooling_tail" : "cr_cooling_loop";
+#else
+    const char *tail_tag = "post_cooling_tail";
+#endif
+    /* CR and the final tail observe the completed thermal state in stream order. */
     try {
-        Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+        Kokkos::parallel_for(tail_tag, Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
             if((packed_count && jslot >= *packed_count) || (eligible && !eligible[jslot]) || gizmo_gpu_device_has_error()) {return;}
             const int j = kmap ? kmap[jslot] : jslot;
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+            if(!use_cr_buckets) {
+                int budget = cr_abandon.ids ? COOLING_CR_DEVICE_SUBSTEP_BUDGET : 0;
+                while(!cooling_apply_cr_losses(j, kp, kc, budget)) {
+                    const int slot = Kokkos::atomic_fetch_add(cr_abandon.count, 1);
+                    if(slot < cr_abandon.capacity) {cr_abandon.ids[slot] = j; return;}
+                    // The rejected call made no writes, so a full queue can finish here.
+                    budget = 0;
+                }
+            }
+#endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
             cr_shock_finish_cooling(j, kp, kc);
 #endif
@@ -1306,11 +1343,11 @@ static int launch_cooling_pair_async(const Kokkos::DefaultExecutionSpace &ex, in
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
         });
     } catch(const std::exception &e) {
-        if(failed_tag_out) {*failed_tag_out = "post_cooling_tail";}
-        snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch failed: %s", e.what());
+        if(failed_tag_out) {*failed_tag_out = tail_tag;}
+        snprintf(err_buf, err_cap, "cooling: kernel '%s' launch failed: %s", tail_tag, e.what());
         return 0;
     }
-    if(!peek_gpu_launch_error("post_cooling_tail", err_buf, err_cap, failed_tag_out)) { return 0; }
+    if(!peek_gpu_launch_error(tail_tag, err_buf, err_cap, failed_tag_out)) { return 0; }
     return 1;
 }
 
@@ -1336,6 +1373,12 @@ static int *cool_abandon_count = nullptr;
 static int *cool_abandon_count_host = nullptr;
 static bool cool_abandon_ready = false;
 static void cooling_resume_abandoned(const CoolingReentry *records, int count);
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+static CoolingCRAbandonQueue cool_cr_abandon;
+static int *cool_cr_abandon_count_host = nullptr;
+static bool cool_cr_abandon_ready = false;
+static void cooling_finish_cell_on_host(int i);
+#endif
 
 static bool cooling_native_storage()
 {
@@ -1393,6 +1436,25 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
         abandon.eval_budget = COOLING_DEVICE_EVAL_BUDGET;
         *cool_abandon_count_host = 0;
     }
+    CoolingCRAbandonQueue cr_abandon;
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+    if(!cool_cr_abandon_ready) {
+        cool_cr_abandon.ids = static_cast<int *>(gizmo_gpu_alloc_device(COOLING_ABANDON_CAPACITY * sizeof(int), "cool_cr_abandon_ids"));
+        cool_cr_abandon.count = static_cast<int *>(gizmo_gpu_alloc_device(sizeof(int), "cool_cr_abandon_count"));
+        if(cool_cr_abandon.ids && cool_cr_abandon.count) {
+            cool_cr_abandon_count_host = static_cast<int *>(gizmo_gpu_alloc_pinned_host(sizeof(int), "cool_cr_abandon_count_host"));
+            if(cool_cr_abandon_count_host) {
+                gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, sizeof(int));
+                cool_cr_abandon.capacity = COOLING_ABANDON_CAPACITY;
+            }
+        }
+        cool_cr_abandon_ready = true;
+    }
+    if(cool_cr_abandon.capacity) {
+        cr_abandon = cool_cr_abandon;
+        *cool_cr_abandon_count_host = 0;
+    }
+#endif
     if(!cool_native_events_ready) {
         if(cool_native_start.create_timed() || cool_native_end.create_timed()) {
             gizmo_request_controlled_stop(90009001, "cooling: failed to allocate completion events", __FILE__, __LINE__, __FUNCTION__);
@@ -1430,7 +1492,10 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
             const DeviceCount eligible_count(cool_native_count);
             Kokkos::parallel_for("cool_native_eligibility", Kokkos::RangePolicy<>(exec, 0, active.count),
                                  KOKKOS_LAMBDA(int k) {
-                if(k == 0 && abandon.count) {*abandon.count = 0;}
+                if(k == 0) {
+                    if(abandon.count) {*abandon.count = 0;}
+                    if(cr_abandon.count) {*cr_abandon.count = 0;}
+                }
                 mask[k] = 0;
                 const int i = ids[k];
                 if(gizmo_gpu_device_has_error() || i < 0 || i >= owned || kp[i].Type != 0 || kp[i].Mass <= 0) {return;}
@@ -1463,11 +1528,15 @@ static void cooling_native_launch(const StepActiveDeviceView &active, double ent
             });
             if(!peek_gpu_launch_error("cool_native_compact", error, sizeof(error), &failed_tag)
                || !launch_cooling_pair_async(exec, active.count, kp, kc, packed_ids, nullptr, eos,
-                                             error, sizeof(error), &failed_tag, mask, abandon, packed_count)) {
+                                             error, sizeof(error), &failed_tag, mask, abandon, packed_count,
+                                             nullptr, nullptr, cr_abandon)) {
                 cooling_native_submit_failure(error);
             } else {
                 Kokkos::deep_copy(exec, HostCount(cool_native_count_host), eligible_count);
                 if(abandon.count) {Kokkos::deep_copy(exec, HostCount(cool_abandon_count_host), DeviceCount(abandon.count));}
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+                if(cr_abandon.count) {Kokkos::deep_copy(exec, HostCount(cool_cr_abandon_count_host), DeviceCount(cr_abandon.count));}
+#endif
             }
         }
         cool_native_end_recorded = cool_native_end.record(exec) == 0;
@@ -1489,6 +1558,14 @@ static void cooling_gpu_buffers_release(void)
     if(cool_abandon_records) {gizmo_gpu_free_device_unfenced(cool_abandon_records);}
     if(cool_abandon_count) {gizmo_gpu_free_device_unfenced(cool_abandon_count);}
     if(cool_abandon_count_host) {gizmo_gpu_free_pinned_host(cool_abandon_count_host);}
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+    if(cool_cr_abandon.ids) {gizmo_gpu_free_device_unfenced(cool_cr_abandon.ids);}
+    if(cool_cr_abandon.count) {gizmo_gpu_free_device_unfenced(cool_cr_abandon.count);}
+    if(cool_cr_abandon_count_host) {
+        gizmo_gpu_free_pinned_host(cool_cr_abandon_count_host);
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -static_cast<long long>(sizeof(int)));
+    }
+#endif
 #if COOLING_COMPACT_STAGING_SUPPORTED
     cooling_compact_pool_release();
 #endif
@@ -1556,6 +1633,38 @@ void cooling_poll_device(void)
                 tail_pass2_s += dt_pass2;
                 cool_rank_totals.cool_total_s_cum += dt_pass2;
             }
+            static long long cr_abandoned = 0, cr_overflow = 0;
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+            const int cr_queued = cool_cr_abandon_count_host ? *cool_cr_abandon_count_host : 0;
+            const int n_cr = std::min(cr_queued, cool_cr_abandon.capacity);
+            if(n_cr > 0) {
+                const double t0 = my_second();
+                try {
+                    static std::vector<int> cr_ids;
+                    cr_ids.resize(n_cr);
+                    if(gizmo_gpu_copy_from_device_staged(cr_ids.data(), cool_cr_abandon.ids, size_t(n_cr) * sizeof(int))) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(n_cr > 1)
+#endif
+                        for(int r = 0; r < n_cr; ++r) {
+                            if(gizmo_controlled_stop_local_reason()) {continue;}
+                            const int i = cr_ids[r];
+                            cooling_apply_cr_losses(i, P, CellP);
+                            cooling_finish_cell_on_host(i);
+                        }
+                    } else {
+                        gizmo_request_controlled_stop(90009001, "cooling: abandoned CR copy failed", __FILE__, __LINE__, __FUNCTION__);
+                    }
+                } catch(const std::bad_alloc &) {
+                    gizmo_request_controlled_stop(90009001, "cooling: abandoned CR host buffer allocation failed", __FILE__, __LINE__, __FUNCTION__);
+                }
+                const double replay_s = timediff(t0, my_second());
+                tail_pass2_s += replay_s;
+                cool_rank_totals.cool_total_s_cum += replay_s;
+            }
+            cr_abandoned += n_cr;
+            cr_overflow += cr_queued - n_cr;
+#endif
             cool_ab_elig_cum += elig_now;
             cool_ab_queued_cum += n_ab;
             cool_ab_ovf_cum += queued - n_ab;
@@ -1565,8 +1674,9 @@ void cooling_poll_device(void)
             tail_max = std::max(tail_max, n_ab);
             if(ThisTask == 0 && ++tail_calls % 100 == 0) {
                 const double ab_frac = (tail_elig > 0) ? ((double)tail_abandoned / (double)tail_elig) : 0.;
-                printf("..cool_tail (rank0, calls=%lld) elig=%lld n_ab_sum=%lld frac=%.3e n_ab_max=%d pass2_s=%.6f ab_overflow=%lld\n",
-                       tail_calls, tail_elig, tail_abandoned, ab_frac, tail_max, tail_pass2_s, tail_overflow);
+                printf("..cool_tail (rank0, calls=%lld) elig=%lld n_ab_sum=%lld frac=%.3e n_ab_max=%d pass2_s=%.6f ab_overflow=%lld thermal_abandoned=%lld cr_abandoned=%lld cr_overflow=%lld\n",
+                       tail_calls, tail_elig, tail_abandoned, ab_frac, tail_max, tail_pass2_s, tail_overflow,
+                       tail_abandoned, cr_abandoned, cr_overflow);
             }
         }
     }
@@ -1673,7 +1783,7 @@ static void cooling_resume_abandoned(const CoolingReentry *records, int count)
         if(gizmo_controlled_stop_local_reason()) {continue;}
         CoolingReentry entry = records[r];
         if(cooling_particle_solve(entry, P, CellP, CoolingAbandonQueue()) == 0 && !gizmo_controlled_stop_local_reason()) {
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
             cooling_apply_cr_losses(entry.i, P, CellP);
 #endif
             cooling_finish_cell_on_host(entry.i);
@@ -2434,14 +2544,19 @@ void cooling_parent_routine(void)
      * above stages only where the device cannot read the particle storage in place:
      * there the compaction is what puts the elements somewhere the kernel can read. */
 #ifdef _OPENMP
-    const int cool_chunk = gizmo_omp_particle_chunk((long long) N_active);
+    const int cool_chunk =
+#ifdef COSMIC_RAY_FLUID
+        std::min(16, gizmo_omp_particle_chunk((long long) N_active));
+#else
+        gizmo_omp_particle_chunk((long long) N_active);
+#endif
 #pragma omp parallel for schedule(dynamic, cool_chunk)
 #endif
     for(int j = 0; j < N_active; j++)
     {
         const int i = cool_indices[j];
         do_the_cooling_for_particle(i, P, CellP);
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && !defined(KOKKOS_ENABLE_HIP)
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
         if(!gizmo_controlled_stop_local_reason()) {cooling_apply_cr_losses(i, P, CellP);}
 #endif
     }
@@ -2857,12 +2972,6 @@ int cooling_particle_solve(struct CoolingReentry &entry, struct particle_data *p
 
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && !defined(COOLING_OPERATOR_SPLIT)
         cell[i].CRShockCoolingPayment = shock_debit.energy;
-#endif
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES) && defined(KOKKOS_ENABLE_HIP)
-        if(gizmo_gpu_device_has_error()) {return 0;}
-        /* Apply CR losses to the committed gas and radiation state. */
-        CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS,
-                              dtime*UNIT_TIME_IN_CGS, pp, cell);
 #endif
     }
     return 0;
