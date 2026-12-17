@@ -1670,6 +1670,7 @@ static std::vector<MlStagedCandidate>    g_staged_candidates;
 
 /* Device-only & serialized pinned-host arena pools (zero unneeded pinned mirrors!) */
 static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_pub_params;  /* S * 3 * ML_MAX_EXPORT_PARAMS */
+static std::vector<double>                 g_gen_h_pub_params;  /* pageable host RAM mirror (48 KiB/slot = 3*2048*8 B; <= 3 MiB/rank at S<=64, 0 HBM); updated at publish/restart -> 0 GPU fences on host read */
 static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_work_params; /* S * ML_MAX_ONLINE_PARAMS */
 static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_work_aux;    /* S * ML_MAX_AUX_PER_MODEL (dedicated train aux) */
 static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_pub_aux;     /* S * 3 * ML_MAX_AUX_PER_MODEL */
@@ -1902,6 +1903,7 @@ bool ml_engine_alloc_generic_pools(void)
         if(!g_train_space || !g_train_space_dedicated) {return false;}
 
         g_gen_d_pub_params.ensure_exact(S * ML_SLOT_BUFFERS * ML_MAX_EXPORT_PARAMS, "ml_gen_d_pub_params");
+        g_gen_h_pub_params.assign((size_t)S * ML_SLOT_BUFFERS * ML_MAX_EXPORT_PARAMS, 0.0);
         g_gen_d_work_params.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_work_params");
         g_gen_d_work_aux.ensure_exact(S * ML_MAX_AUX_PER_MODEL, "ml_gen_d_work_aux");
         g_gen_d_pub_aux.ensure_exact(S * ML_SLOT_BUFFERS * ML_MAX_AUX_PER_MODEL, "ml_gen_d_pub_aux");
@@ -1992,6 +1994,7 @@ void ml_engine_release_generic_pools(void)
     g_staged_candidates.clear();
 
     g_gen_d_pub_params.release();
+    std::vector<double>().swap(g_gen_h_pub_params);
     g_gen_d_work_params.release();
     g_gen_d_work_aux.release();
     g_gen_d_pub_aux.release();
@@ -2904,6 +2907,9 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
                                   g_gen_h_stage_aux.h_sub((int)prop.n_aux));
             }
             if(prop.n_params > 0 && par_p) {
+                if((size_t)(p_off + (int)prop.n_params) <= g_gen_h_pub_params.size()) {
+                    memcpy(g_gen_h_pub_params.data() + p_off, par_p, (size_t)prop.n_params * sizeof(double));
+                }
                 Kokkos::deep_copy(exec,
                                   g_gen_d_pub_params.d_range(p_off, p_off + (int)prop.n_params),
                                   g_gen_h_stage_params.h_sub((int)prop.n_params));
@@ -4320,6 +4326,9 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
             }
             if(!rec.params.empty()) {
                 for(size_t k = 0; k < rec.params.size(); k++) {g_gen_h_stage_params.h((int)k) = rec.params[k];}
+                if((size_t)(p_off + (int)rec.params.size()) <= g_gen_h_pub_params.size()) {
+                    memcpy(g_gen_h_pub_params.data() + p_off, rec.params.data(), rec.params.size() * sizeof(double));
+                }
                 Kokkos::deep_copy(exec, g_gen_d_pub_params.d_range(p_off, p_off + (int)rec.params.size()),
                                   g_gen_h_stage_params.h_sub((int)rec.params.size()));
             }
@@ -5220,10 +5229,8 @@ bool ml_engine_copy_leased_params_host(const MlModelLease &lease, double *out_pa
     if(lease.global_slot < 0 || lease.global_slot >= g_gen_slots_alloc) {return false;}
     if(lease.buf_idx < 0 || lease.buf_idx >= ML_SLOT_BUFFERS) {return false;}
     const int p_off = (lease.global_slot * ML_SLOT_BUFFERS + lease.buf_idx) * ML_MAX_EXPORT_PARAMS;
-    const ExecSpace &exec = g_train_space ? *g_train_space : ExecSpace();
-    Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(out_params, lease.arch.n_params);
-    Kokkos::deep_copy(exec, hv, g_gen_d_pub_params.d_range(p_off, p_off + (int)lease.arch.n_params));
-    exec.fence();
+    if((size_t)(p_off + (int)lease.arch.n_params) > g_gen_h_pub_params.size()) {return false;}
+    memcpy(out_params, g_gen_h_pub_params.data() + p_off, (size_t)lease.arch.n_params * sizeof(double));
     return true;
 }
 

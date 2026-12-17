@@ -5075,7 +5075,7 @@ static int mode_d_arena_grow(ModeDCallLease *lease, long long c, size_t query_by
     }
     else {base = (char *) gizmo_gpu_alloc_device((size_t) bytes, "ngl_moded_round_arena");}
     if(!base) {return 1;}
-    if(a.base) {Kokkos::fence("mode_d_arena_grow"); gizmo_gpu_free_device(a.base);}
+    if(a.base) {gx_fence_ngl_streams("mode_d_arena_grow"); gizmo_gpu_free_device_unfenced(a.base);}
     a.capacity = c; a.base = base; a.bytes = held;
     a.records = (ModeDExportRecord *) (base + offset[0]); a.records_spare = (ModeDExportRecord *) (base + offset[1]);
     a.scan = (int *) (base + offset[2]); a.first_record = (int *) (base + offset[3]);
@@ -5098,8 +5098,8 @@ static int mode_d_batch_grow(ModeDCallLease *lease, int m, long long c, size_t q
     void *queries = gizmo_gpu_alloc_device((size_t) query_total, "ngl_moded_group_queries");
     void *replies = queries ? gizmo_gpu_alloc_device((size_t) reply_total, "ngl_moded_group_replies") : nullptr;
     if(!queries || !replies) {gizmo_gpu_free_device(queries); return 1;}
-    Kokkos::fence("mode_d_batch_grow");
-    gizmo_gpu_free_device(lease->group_queries[m]); gizmo_gpu_free_device(lease->group_replies[m]);
+    gx_fence_ngl_streams("mode_d_batch_grow");
+    gizmo_gpu_free_device_unfenced(lease->group_queries[m]); gizmo_gpu_free_device_unfenced(lease->group_replies[m]);
     lease->group_queries[m] = queries; lease->group_replies[m] = replies; lease->batch_capacity[m] = c;
     lease->row_bytes[MODE_D_LEASE_GROUP_ROW + 2 * m] = query_total; lease->row_bytes[MODE_D_LEASE_GROUP_ROW + 2 * m + 1] = reply_total;
     return 0;

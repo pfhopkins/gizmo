@@ -47,7 +47,6 @@ constexpr int    DO_MIN_JUMP_BINS   = 2;     /* >= 4x step jump */
 constexpr int    DO_MAX_JUMP_BINS   = 6;     /* <= 64x classical step jump (quality-gated: 4 default, 5 if res<=0.09, 6 if res<=0.05) */
 constexpr int    DO_MAX_JUMP_BINS_ML = 8;    /* <= 256x ML-validated step jump (strict op0 collective inner+outer gate only) */
 constexpr int    DO_N_SUB_CLASSES   = 6;     /* 16 / 32 / 64 / 128 / 256 / 512 KDK substeps */
-constexpr int    DO_MAX_SUBSTEPS    = 512;
 constexpr int    DO_MIN_DEEP_PARTS  = 4;     /* minimum deep-rung particles to open a window */
 constexpr int    DO_SHELL_SUPP_TGT  = 256;   /* supplement fit samples from bin==best_b when n_deep < this */
 constexpr double DO_PEAK_REL_MAX    = 0.35;  /* unified relative acceleration residual threshold */
@@ -890,7 +889,9 @@ static long long g_stat_op0_boost = 0;
 static long long g_stat_op0_rescue = 0;
 static long long g_stat_op0_expand_ok = 0;
 static long long g_stat_op0_expand_rej = 0;
+#ifdef ML_NEURAL_POTENTIAL
 static long long g_stat_op1_dkd2_wins = 0;
+#endif
 
 /* Persistent bounded device pools via SSOT ml_device_arena.h (LayoutRight, pinned host, WithoutInitializing). */
 using DOExecSpace = ml_arena::ExecSpace;
@@ -2387,17 +2388,29 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             }
         }
         MPI_Allreduce(gen_loc, gen_all, n_snap_slots, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        int leg_valid_loc[DO_MAX_PEAKS] = {0};
+        int leg_valid_all[DO_MAX_PEAKS] = {0};
         for(int s = 0; s < n_snap_slots; s++) {
             if(gen_all[s] != 0) {
                 pre_got_generic_op0[s] = 1;
             } else {
                 pre_got_generic_op0[s] = 0;
+                /* Reset on ALL ranks before owner lookup so partial generic leases never diverge across ranks. */
+                pre_slot_neural[s] = MLNeuralPotential{};
                 const int owner = s % NTask;
                 if(ThisTask == owner) {
                     MLNeuralPotential tmp{};
-                    if(!ml_engine_get_active_model_host(s, tmp, /*do_poll=*/false)) {tmp.valid = 0;}
-                    pre_slot_neural[s] = tmp;
+                    if(ml_engine_get_active_model_host(s, tmp, /*do_poll=*/false) && tmp.valid != 0) {
+                        pre_slot_neural[s] = tmp;
+                        leg_valid_loc[s] = 1;
+                    }
                 }
+            }
+        }
+        MPI_Allreduce(leg_valid_loc, leg_valid_all, n_snap_slots, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        for(int s = 0; s < n_snap_slots; s++) {
+            if(gen_all[s] == 0 && leg_valid_all[s] != 0) {
+                const int owner = s % NTask;
                 MPI_Bcast(&pre_slot_neural[s], (int)sizeof(MLNeuralPotential), MPI_BYTE, owner, MPI_COMM_WORLD);
             }
         }

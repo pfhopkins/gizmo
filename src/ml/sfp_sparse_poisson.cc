@@ -261,6 +261,7 @@ struct SppPatchMeta
     double dx;
     double half_dx;
     double inv_half;
+    double max_dt_atfu_eff; /* conservative patch-max ATFU reuse horizon * cf_a2inv (<0 => fail closed) */
     int    skip_off;
     int    skip_cnt;
     int    ptype;
@@ -1698,6 +1699,30 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
         pm.skip_off = t_off;
         pm.skip_cnt = (int)pe.skipped.size();
         pm.ptype = pe.ptype;
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && !defined(HERMITE_INTEGRATION)
+        {
+            double max_dt_eff = 0.0;
+            bool all_dt_pos = true;
+            auto acc_dt = [&](int idx) {
+                const double td = (double)P[idx].tdyn_step_for_treeforce;
+                const double dt_p = get_particle_timestep_in_physical(idx, P);
+                if(td > 0.0 && std::isfinite(td) && dt_p > 0.0 && std::isfinite(dt_p)) {
+                    /* Upper bound on cumulative ATFU reuse time including the step that crosses
+                     * tdyn_step_for_treeforce * ADAPTIVE_TREEFORCE_UPDATE (even if dt doubles). */
+                    const double eff = (td * (double)ADAPTIVE_TREEFORCE_UPDATE + 2.0 * dt_p) * All.cf_a2inv;
+                    if(std::isfinite(eff) && eff > max_dt_eff) {max_dt_eff = eff;}
+                } else {
+                    all_dt_pos = false;
+                }
+            };
+            for(int k = 0; k < SPP_N_FIT; k++)  {acc_dt(pe.fit_anch[k]);}
+            for(int k = 0; k < SPP_N_HOLD; k++) {acc_dt(pe.hold_anch[k]);}
+            for(int k = 0; k < pm.skip_cnt; k++) {acc_dt(pe.skipped[k]);}
+            pm.max_dt_atfu_eff = (all_dt_pos && max_dt_eff > 0.0) ? max_dt_eff : -1.0;
+        }
+#else
+        pm.max_dt_atfu_eff = -1.0;
+#endif
 
         auto pack_anchor = [&](int slot, int idx) {
             SppAnchorRec &ar = g_pools.h_anch(p * SPP_N_ANCH + slot);
@@ -2193,12 +2218,14 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                 double *M4   = j_s3; j_s3 += 28;
                 for(int q = 0; q < 16; q++) {AJ[q] = 0.0;}
                 for(int q = 0; q < 12; q++) {rhsJ[q] = 0.0;}
-                double j_rms2 = 0.0;
+                double j_rms2 = 0.0, a_rms_j2 = 0.0;
                 for(int a = 0; a < SPP_N_FIT; a++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + a);
                     j_rms2 += ar.jerk[0]*ar.jerk[0] + ar.jerk[1]*ar.jerk[1] + ar.jerk[2]*ar.jerk[2];
+                    a_rms_j2 += ar.acc[0]*ar.acc[0] + ar.acc[1]*ar.acc[1] + ar.acc[2]*ar.acc[2];
                 }
                 const double j_rms = sqrt(fmax(j_rms2 / (double)SPP_N_FIT, 1.0e-30));
+                const double a_rms_j = sqrt(fmax(a_rms_j2 / (double)SPP_N_FIT, 1.0e-30));
                 for(int a = 0; a < SPP_N_FIT; a++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + a);
                     const double b4[4] = {1.0, u_fit_s[3*a + 0], u_fit_s[3*a + 1], u_fit_s[3*a + 2]};
@@ -2276,7 +2303,21 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                             dj2 += d * d;
                         }
                         if(!isfinite(dj2)) {jok = false; break;}
-                        if(sqrt(dj2) / j_rms > 0.15) {n_bad_j++;}
+                        const double dj_mag = sqrt(dj2);
+                        const bool rel_j_ok = (dj_mag / j_rms <= 0.15);
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && !defined(HERMITE_INTEGRATION)
+                        /* Under ATFU without Hermite, GravJerk only extrapolates GravAccel by jerk*dt*cf_a2inv
+                         * over <= max_dt_atfu_eff. Gate by physical worst-case cumulative force error <= 1.5%
+                         * (using conservative patch-max ATFU horizon) with a 60% relative jerk safety ceiling. */
+                        const double a_h = sqrt(ar.acc[0]*ar.acc[0] + ar.acc[1]*ar.acc[1] + ar.acc[2]*ar.acc[2]);
+                        const double a_ref_j = fmax(a_h, 0.25 * a_rms_j);
+                        const bool atfu_j_ok = (pm.max_dt_atfu_eff > 0.0 && a_ref_j > 1.0e-20 &&
+                                                (dj_mag * pm.max_dt_atfu_eff) / a_ref_j <= 0.015 &&
+                                                (dj_mag / j_rms) <= 0.60);
+                        if(!rel_j_ok && !atfu_j_ok) {n_bad_j++;}
+#else
+                        if(!rel_j_ok) {n_bad_j++;}
+#endif
                     }
                     if(n_bad_j > 1) {jok = false;}
                 }
