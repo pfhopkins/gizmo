@@ -144,6 +144,11 @@ void chem_fill_gas_abundances(int target, struct ChemInputs *in) /* gas-phase C/
 #else
         /* Gas-phase C/O/Si: MW grain-locked fractions scaled by DGRnormalized, as the dust seed */
         double g_dep = DMAX(All.DGRnormalized, 0);
+#ifdef SGCHEM_DGR_REMY_RUYER14
+        /* the locked metals are the dust: where the dust-to-gas ratio falls below the linear law, the locked fraction falls with it
+         * (dust-to-metal ratio relative to the MW), so the dust mass and the metals taken from the gas phase agree at every Z */
+        g_dep *= resolvedism_dgr_rr14_over_linear(DMAX(P[target].Metallicity[0], 0) / All.SolarAbundances[0]);
+#endif
         in->abundc  = (1 - DMIN(RESOLVEDISM_DEPL_C  * g_dep, RESOLVEDISM_DEPL_MAX)) * (P[target].Metallicity[MET_OF(ELEM_C)]  / 12.0) / X_H;
         in->abundo  = (1 - DMIN(RESOLVEDISM_DEPL_O  * g_dep, RESOLVEDISM_DEPL_MAX)) * (P[target].Metallicity[MET_OF(ELEM_O)]  / 16.0) / X_H;
         in->abundsi = (1 - DMIN(RESOLVEDISM_DEPL_SI * g_dep, RESOLVEDISM_DEPL_MAX)) * (P[target].Metallicity[MET_OF(ELEM_Si)] / 28.0) / X_H;
