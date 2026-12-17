@@ -239,6 +239,7 @@ size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 
 #if !defined(HYDRO_SPH) && \
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
+    !defined(MHD_MODIFIED_GRADIENT) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
     !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
@@ -280,16 +281,6 @@ struct corridor_import_payload {
     decltype(gas_cell_data::ConditionNumber) ConditionNumber;
     decltype(gas_cell_data::MaxSignalVel) MaxSignalVel;
     decltype(gas_cell_data::Gradients) Gradients;
-#ifdef MHD_MODIFIED_GRADIENT
-    /* Ordinary CG gradients reuse the last accepted MG coefficients. An
-     * actual MG sweep imports complete records before building its graph. */
-    decltype(gas_cell_data::MG_cgcoeff) MG_cgcoeff;
-    decltype(gas_cell_data::MG_piece_token) MG_piece_token;
-    decltype(gas_cell_data::MG_envelope) MG_envelope;
-#endif
-#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    decltype(gas_cell_data::MetalExchangeNumPairs) MetalExchangeNumPairs;
-#endif
 #ifdef GENERAL_RELATIVITY
     decltype(gas_cell_data::gr) gr;
 #endif
@@ -473,14 +464,6 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.ConditionNumber = c.ConditionNumber;
     dst.MaxSignalVel    = c.MaxSignalVel;
     memcpy(&dst.Gradients, &c.Gradients, sizeof(dst.Gradients));
-#ifdef MHD_MODIFIED_GRADIENT
-    dst.MG_cgcoeff = c.MG_cgcoeff;
-    dst.MG_piece_token = c.MG_piece_token;
-    dst.MG_envelope = c.MG_envelope;
-#endif
-#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    dst.MetalExchangeNumPairs = c.MetalExchangeNumPairs;
-#endif
 #ifdef GENERAL_RELATIVITY
     dst.gr = c.gr;
 #endif
@@ -665,14 +648,6 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
     c.ConditionNumber = src.ConditionNumber;
     c.MaxSignalVel    = src.MaxSignalVel;
     memcpy(&c.Gradients, &src.Gradients, sizeof(c.Gradients));
-#ifdef MHD_MODIFIED_GRADIENT
-    c.MG_cgcoeff = src.MG_cgcoeff;
-    c.MG_piece_token = src.MG_piece_token;
-    c.MG_envelope = src.MG_envelope;
-#endif
-#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    c.MetalExchangeNumPairs = src.MetalExchangeNumPairs;
-#endif
 #ifdef GENERAL_RELATIVITY
     c.gr = src.gr;
 #endif
