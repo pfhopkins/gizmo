@@ -1190,10 +1190,10 @@ void ml_engine_install_broadcast_model(int slot_id, const MLNeuralPotential &mod
     }
 }
 
-bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out)
+bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out, bool do_poll)
 {
     if(!g_inited || slot_id < 0 || slot_id >= ML_ENGINE_MAX_SLOTS) {return false;}
-    ml_engine_poll_and_publish();
+    if(do_poll) {ml_engine_poll_and_publish();}
     out = g_host_models_mirror(slot_id);
     return (out.valid != 0);
 }

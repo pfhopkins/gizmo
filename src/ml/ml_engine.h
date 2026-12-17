@@ -294,7 +294,7 @@ void ml_engine_set_cost_model_ms(double fixed_ms, double step_ms);
 void ml_engine_get_cost_model_ms(double &fixed_ms, double &step_ms);
 
 /* Read-only access to the currently published active model slot on host or device. */
-bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out);
+bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out, bool do_poll = true);
 #ifdef KOKKOS_CORE_HPP
 Kokkos::View<const MLNeuralPotential*, Kokkos::DefaultExecutionSpace> ml_engine_get_active_models_device(int &active_buf_out);
 #endif
