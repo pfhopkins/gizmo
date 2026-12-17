@@ -4985,10 +4985,20 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     double *d_radii = nullptr, *d_source_pos = nullptr;
     if(canonical_query_rows && ngl_scratch_pool_ensure_query(na_safe, &d_radii, &d_source_pos)) {
         query_lease.borrow();
+    } else if(canonical_query_rows) {
+        d_radii = (double *)ngl_alloc_device(radii_bytes, "ngl_pairs_radii");
+        d_source_pos = d_radii ? (double *)ngl_alloc_device(srcpos_bytes, "ngl_pairs_source_pos") : nullptr;
+        if(!d_radii || !d_source_pos) {
+            if(d_radii) {gizmo_gpu_free_device_unfenced(d_radii); d_radii = nullptr;}
+            if(d_source_pos) {gizmo_gpu_free_device_unfenced(d_source_pos); d_source_pos = nullptr;}
+            canonical_query_rows = false;
+            query_lease.on_device = false;
+            d_radii = (double *)ngl_alloc_shared(radii_bytes, "ngl_pairs_radii");
+            d_source_pos = d_radii ? (double *)ngl_alloc_shared(srcpos_bytes, "ngl_pairs_source_pos") : nullptr;
+        }
     } else {
-        auto alloc_query = canonical_query_rows ? ngl_alloc_device : ngl_alloc_shared;
-        d_radii = (double *)alloc_query(radii_bytes, "ngl_pairs_radii");
-        d_source_pos = (double *)alloc_query(srcpos_bytes, "ngl_pairs_source_pos");
+        d_radii = (double *)ngl_alloc_shared(radii_bytes, "ngl_pairs_radii");
+        d_source_pos = d_radii ? (double *)ngl_alloc_shared(srcpos_bytes, "ngl_pairs_source_pos") : nullptr;
     }
     query_lease.first = d_radii;
     query_lease.second = d_source_pos;
@@ -5033,7 +5043,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             return p[i].Ti_current != t_now;
         };
         try {
-            if(own_frame.exact && !raw_query_kernel_radius) {
+            if(own_frame.exact) {
                 Kokkos::parallel_for("ngl_build_query_rows_current", num_active, stage_query);
             } else {
                 Kokkos::parallel_reduce("ngl_build_query_rows", num_active,
@@ -5123,8 +5133,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 int k = 1;
                 while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
                 *fit_sources = k;
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
                 ngl_leave_csr_empty(gnl, num_active);
                 cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
                 return;

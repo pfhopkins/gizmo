@@ -6375,7 +6375,7 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
     const size_t send_bytes = (size_t)ghost_send_home_count * max_bytes;
     const size_t recv_bytes = (size_t)NumGhostParticles * max_bytes;
     int slot = -1;
-    return gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap, send_bytes, "gx_corridor_direct_send")
+    return gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, send_bytes, "gx_corridor_direct_send")
         && (!recv_bytes || gx_plan_recv_acquire(wire, recv_bytes, slot, "gx_corridor_direct_recv"));
 }
 

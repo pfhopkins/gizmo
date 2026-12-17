@@ -5822,6 +5822,7 @@ void gizmo_kokkos_finalize(void)
     gpu_domain_release();
     gpu_domain_release_mpi_direct();
     gizmo_gpu_mpi_direct_release();
+    (void) star_direct_gravity_gpu_trim_if_idle();
     gizmo_gpu_device_cache_release();
     gpu_ngb_scratch_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
