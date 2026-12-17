@@ -5089,9 +5089,19 @@ static int mode_d_arena_grow(ModeDCallLease *lease, long long c, size_t query_by
  * ones are granted, so a refusal leaves the batch as it was and the round runs in more, smaller batches; rank-local,
  * so it is never a routing change.  Called between rounds, when nothing reads or writes the batch.  Returns 0 when
  * batch m holds c. */
-static int mode_d_batch_grow(ModeDCallLease *lease, int m, long long c, size_t query_bytes, size_t reply_bytes)
+static int mode_d_batch_grow(ModeDCallLease *lease, int m, long long c, long long max_c,
+                             size_t query_bytes, size_t reply_bytes)
 {
     if(c <= lease->batch_capacity[m]) {return 0;}
+    /* Geometric doubling with half-cap promotion: every non-final capacity is strictly < max_c / 2
+     * and each growth at least doubles it, so across any number of rounds the sum of all retired
+     * predecessors is strictly < max_c and total bytes allocated for batch m is strictly < 2 * max_c. */
+    if(max_c > c) {
+        const long long doubled = (lease->batch_capacity[m] > 0 && lease->batch_capacity[m] <= LLONG_MAX / 2)
+                                ? (2LL * lease->batch_capacity[m]) : c;
+        if(doubled > c) {c = doubled;}
+        if(c >= max_c || c >= (max_c + 1LL) / 2LL) {c = max_c;}
+    }
     const long long query_total = mode_d_checked_product(c, (long long) query_bytes);
     const long long reply_total = mode_d_checked_product(c, (long long) reply_bytes);
     if(query_total <= 0 || reply_total <= 0) {return 1;}
@@ -5103,34 +5113,6 @@ static int mode_d_batch_grow(ModeDCallLease *lease, int m, long long c, size_t q
     lease->group_queries[m] = queries; lease->group_replies[m] = replies; lease->batch_capacity[m] = c;
     lease->row_bytes[MODE_D_LEASE_GROUP_ROW + 2 * m] = query_total; lease->row_bytes[MODE_D_LEASE_GROUP_ROW + 2 * m + 1] = reply_total;
     return 0;
-}
-
-/* Single-source peak Mode D replacement growth bound (maximum round arena + both received batches)
- * for a given query/reply envelope pair. Shared by the runtime planner and the pre-call bound so
- * background GPU work admitted before the first Mode D call (or before a larger-record spec runs)
- * always reserves the same worst-case replacement footprint. */
-static size_t mode_d_workspace_growth_bytes_for(size_t query_bytes, size_t reply_bytes)
-{
-    if(NTask <= 1) {return 0u;}
-    const size_t room = GX_MODE_D_STAGING_MAX_MESSAGE_BYTES - sizeof(ModeDSegmentHeader);
-    if(query_bytes == 0 || reply_bytes == 0 || query_bytes > room || reply_bytes > room) {return 0u;}
-    const long long pair_bytes  = (long long) query_bytes + (long long) reply_bytes;
-    const long long chunk_bytes = (long long) comm_chunk_bytes();
-    const long long envelopes_per_round = chunk_bytes / pair_bytes;
-    const long long index_limit = (long long) INT_MAX / NODELISTLENGTH;
-    const long long cap_lim = (envelopes_per_round < index_limit) ? envelopes_per_round : index_limit;
-    const size_t larger = (query_bytes > reply_bytes) ? query_bytes : reply_bytes;
-    const long long seg_records = (long long) (room / larger);
-    long long max_arena_off[MODE_D_ARENA_ROWS];
-    const long long max_arena_b = (cap_lim > 0)
-                                ? mode_d_arena_layout(cap_lim, query_bytes, reply_bytes, max_arena_off) : 0LL;
-    const long long lanes = gizmo_gpu_lane_count();
-    const long long feed = (lanes > seg_records) ? lanes : seg_records;
-    const long long max_batch_b = mode_d_checked_product(2LL * feed, pair_bytes);
-    const long long planned_growth_b = (max_arena_b > 0 && max_batch_b > 0)
-                                     ? mode_d_checked_sum(max_arena_b, max_batch_b)
-                                     : ((max_arena_b > 0) ? max_arena_b : ((max_batch_b > 0) ? max_batch_b : 0LL));
-    return (planned_growth_b > 0) ? (size_t) planned_growth_b : 0u;
 }
 
 /* Size a Mode D call.  Returns 0 and fills *plan, or names (in *why) the first bound the call does not meet.
@@ -5157,10 +5139,6 @@ static int mode_d_workspace_plan(long long num_active, size_t query_bytes, size_
     plan->arena_min_envelopes = (num_active > 0) ? plan->worst_envelopes_per_active : 0;
     const size_t larger = (query_bytes > reply_bytes) ? query_bytes : reply_bytes;
     plan->segment_records = (long long) (room / larger);
-    const size_t planned_growth_b = mode_d_workspace_growth_bytes_for(query_bytes, reply_bytes);
-    if(planned_growth_b > 0) {
-        gizmo_gpu_note_foreground_growth_demand(planned_growth_b);
-    }
     return 0;
 }
 
@@ -7978,9 +7956,9 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             for(int p = 0; p < nt; p++) {if(p != me) {incoming += X.recv_count(p); in_segments += X.segments_from(p);}}
             {
                 const long long lanes = gizmo_gpu_lane_count(), feed = (lanes > S) ? lanes : (long long) S;
-                (void) mode_d_batch_grow(&L, 0, (incoming < feed) ? incoming : feed, q, r);
+                (void) mode_d_batch_grow(&L, 0, (incoming < feed) ? incoming : feed, feed, q, r);
                 const long long rest = incoming - L.batch_capacity[0];
-                if(rest > 0) {(void) mode_d_batch_grow(&L, 1, (rest < feed) ? rest : feed, q, r);}
+                if(rest > 0) {(void) mode_d_batch_grow(&L, 1, (rest < feed) ? rest : feed, feed, q, r);}
                 /* Each batch's segment list, so that taking a segment never allocates.  A refusal is not a defect:
                  * a batch whose list is full counts as full below. */
                 for(int m = 0; m < 2; m++) {
@@ -10458,96 +10436,187 @@ template void run_neighbor_loop<GrainRTGasSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<GrainRTGrainSpec>(const neighbor_loop_args&);
 #endif
 
-template <typename Spec>
-static inline void mode_d_bound_consider(size_t &best)
+struct ModeDColdBoundAccum {
+    long long max_row_bytes[MODE_D_LEASE_BUFFERS] = {0};
+    long long max_arena_bytes = 0;
+    size_t    max_batch_bytes = 0;
+    bool      overflow = false;
+};
+
+static inline size_t mode_d_sat_add(size_t a, size_t b)
 {
-    const size_t b = mode_d_workspace_growth_bytes_for(
-        sizeof(NlrQueryEnvelope<typename Spec::ActiveData>),
-        sizeof(NlrReplyEnvelope<typename Spec::AccumData>));
-    if(b > best) {best = b;}
+    return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
 }
 
-/* Conservative pre-call peak replacement bound across every compiled Mode D spec, derived from
- * the exact same workspace sizing formula used by mode_d_workspace_plan(). Keeps the deferral
- * admission gate accurate before the first Mode D call or before any larger/smaller-record spec. */
-extern "C" size_t nlr_mode_d_workspace_growth_bound(void)
+template <typename Spec>
+static inline void mode_d_bound_consider(ModeDColdBoundAccum &acc)
 {
-    if(NTask <= 1) {return 0u;}
-    size_t best = 0u;
+    const size_t active_bytes = sizeof(typename Spec::ActiveData);
+    const size_t accum_bytes  = sizeof(typename Spec::AccumData);
+    const size_t query_bytes  = sizeof(NlrQueryEnvelope<typename Spec::ActiveData>);
+    const size_t reply_bytes  = sizeof(NlrReplyEnvelope<typename Spec::AccumData>);
+    const size_t room = GX_MODE_D_STAGING_MAX_MESSAGE_BYTES - sizeof(ModeDSegmentHeader);
+    if(query_bytes == 0 || reply_bytes == 0 || query_bytes > room || reply_bytes > room) {return;}
+
+    const long long pair_bytes  = (long long) query_bytes + (long long) reply_bytes;
+    const long long chunk_bytes = (long long) comm_chunk_bytes();
+    const long long envelopes_per_round = chunk_bytes / pair_bytes;
+    const long long index_limit = (long long) INT_MAX / NODELISTLENGTH;
+    const long long cap_lim = (envelopes_per_round < index_limit) ? envelopes_per_round : index_limit;
+    const size_t larger = (query_bytes > reply_bytes) ? query_bytes : reply_bytes;
+    const long long seg_records = (long long) (room / larger);
+    const long long num_active = (NumPart > 0) ? (long long) NumPart : 0LL;
+
+    ModeDCallLease lease;
+    lease.plan.segment_records = seg_records;
+    lease.plan.arena_capacity_limit = cap_lim;
+    lease.plan.iteration_actives = nlr_mode_d_iterates_on_device_v<Spec> ? num_active : 0LL;
+    if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
+        lease.plan.scratch_bytes = (long long) sizeof(typename Spec::IterScratch);
+        lease.plan.iteration_subgroups = nlr_supports_subgroups<Spec>::value ? 6 : 1;
+    }
+    ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
+    lease.buffers(rows, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes);
+    for(int k = 0; k < MODE_D_LEASE_GROUP_ROW; k++) {
+        if(rows[k].bytes < 0) {acc.overflow = true; return;}
+        if(rows[k].bytes > acc.max_row_bytes[k]) {acc.max_row_bytes[k] = rows[k].bytes;}
+    }
+
+    long long max_arena_off[MODE_D_ARENA_ROWS];
+    const long long arena_b = (cap_lim > 0)
+                            ? mode_d_arena_layout(cap_lim, query_bytes, reply_bytes, max_arena_off) : 0LL;
+    if(arena_b < 0) {acc.overflow = true; return;}
+    if(arena_b > acc.max_arena_bytes) {acc.max_arena_bytes = arena_b;}
+
+    const long long lanes = gizmo_gpu_lane_count();
+    const long long feed = (lanes > seg_records) ? lanes : seg_records;
+    const long long max_q_b = mode_d_checked_product(feed, (long long) query_bytes);
+    const long long max_r_b = mode_d_checked_product(feed, (long long) reply_bytes);
+    if(max_q_b < 0 || max_r_b < 0) {acc.overflow = true; return;}
+    if(max_q_b > 0 && max_r_b > 0) {
+        const ModeDLeasePool &pool = g_mode_d_lease_pool;
+        size_t spec_batch_b = 0u;
+        for(int m = 0; m < 2; m++) {
+            const int kq = MODE_D_LEASE_GROUP_ROW + 2 * m;
+            const int kr = kq + 1;
+            if(pool.row_bytes[kq] >= max_q_b && pool.row_bytes[kr] >= max_r_b) {continue;}
+            if(feed <= seg_records) {
+                if(rows[kq].bytes < 0 || rows[kr].bytes < 0) {acc.overflow = true; return;}
+                if(rows[kq].bytes > pool.row_bytes[kq] && rows[kq].bytes > 0) {
+                    spec_batch_b = mode_d_sat_add(spec_batch_b, (size_t) rows[kq].bytes);
+                }
+                if(rows[kr].bytes > pool.row_bytes[kr] && rows[kr].bytes > 0) {
+                    spec_batch_b = mode_d_sat_add(spec_batch_b, (size_t) rows[kr].bytes);
+                }
+            } else {
+                const size_t one_batch = mode_d_sat_add((size_t) max_q_b, (size_t) max_r_b);
+                spec_batch_b = mode_d_sat_add(spec_batch_b, mode_d_sat_add(one_batch, one_batch));
+            }
+        }
+        if(spec_batch_b > acc.max_batch_bytes) {acc.max_batch_bytes = spec_batch_b;}
+    }
+}
+
+/* Single-source cold-call growth and deferred-retirement bounds across every compiled Mode D spec.
+ * Reuses ModeDCallLease::buffers(), mode_d_arena_layout(), and mode_d_pool_shortfall() directly so
+ * pre-dispatch admission reserves initial lease rows, initial min-arena plus arena replacement,
+ * initial plus geometrically-doubling receive batches, and cold top-leaf map allocations, together
+ * with any deferred predecessors retired during the overlapping quantum. */
+extern "C" void nlr_mode_d_workspace_growth_bounds(size_t *growth_out, size_t *retire_out)
+{
+    if(growth_out) {*growth_out = 0u;}
+    if(retire_out) {*retire_out = 0u;}
+    if(NTask <= 1) {return;}
+    ModeDColdBoundAccum acc;
 #ifdef SINK_PARTICLES
-    mode_d_bound_consider<SinkEnv1Spec>(best);
-    mode_d_bound_consider<SinkFeedSpec>(best);
-    mode_d_bound_consider<SinkSwkSpec>(best);
+    mode_d_bound_consider<SinkEnv1Spec>(acc);
+    mode_d_bound_consider<SinkFeedSpec>(acc);
+    mode_d_bound_consider<SinkSwkSpec>(acc);
 #if defined(SINK_GRAVACCRETION) && (SINK_GRAVACCRETION == 0)
-    mode_d_bound_consider<SinkEnv2Spec>(best);
+    mode_d_bound_consider<SinkEnv2Spec>(acc);
 #endif
 #endif
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-    mode_d_bound_consider<AgsDensitySpec>(best);
-    mode_d_bound_consider<AgsForceSpec>(best);
+    mode_d_bound_consider<AgsDensitySpec>(acc);
+    mode_d_bound_consider<AgsForceSpec>(acc);
 #endif
-    mode_d_bound_consider<DensitySpec>(best);
+    mode_d_bound_consider<DensitySpec>(acc);
 #ifdef GALSF_FB_MECHANICAL
-    mode_d_bound_consider<MechFBSpec>(best);
+    mode_d_bound_consider<MechFBSpec>(acc);
 #endif
 #ifdef GALSF_FB_THERMAL
-    mode_d_bound_consider<ThermalFBSpec>(best);
+    mode_d_bound_consider<ThermalFBSpec>(acc);
 #endif
 #ifdef HYDRO_VOLUME_CORRECTIONS
-    mode_d_bound_consider<CellcorrectionsSpec>(best);
+    mode_d_bound_consider<CellcorrectionsSpec>(acc);
 #endif
-    mode_d_bound_consider<GradientsSpec>(best);
+    mode_d_bound_consider<GradientsSpec>(acc);
 #ifdef MHD_CONSTRAINED_GRADIENT
-    mode_d_bound_consider<GradientsIterSpec>(best);
+    mode_d_bound_consider<GradientsIterSpec>(acc);
 #endif
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-    mode_d_bound_consider<TransportGradientsSpec>(best);
+    mode_d_bound_consider<TransportGradientsSpec>(acc);
 #endif
-    mode_d_bound_consider<HydroForceSpec>(best);
+    mode_d_bound_consider<HydroForceSpec>(acc);
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
-    mode_d_bound_consider<RadFBRPSpec>(best);
+    mode_d_bound_consider<RadFBRPSpec>(acc);
 #endif
 #ifdef DM_DISPERSION_LOOP_ACTIVE
-    mode_d_bound_consider<DMDispersionSpec>(best);
+    mode_d_bound_consider<DMDispersionSpec>(acc);
 #endif
 #if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 #ifdef CBE_INTEGRATOR_OWN_MESH
-    mode_d_bound_consider<CBEGradSpec>(best);
+    mode_d_bound_consider<CBEGradSpec>(acc);
 #endif
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-    mode_d_bound_consider<CBERadGradSpec>(best);
+    mode_d_bound_consider<CBERadGradSpec>(acc);
 #endif
 #endif
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-    mode_d_bound_consider<CbeRadAmbientGatherSpec>(best);
-    mode_d_bound_consider<CbeRadGasReturnSpec>(best);
+    mode_d_bound_consider<CbeRadAmbientGatherSpec>(acc);
+    mode_d_bound_consider<CbeRadGasReturnSpec>(acc);
 #ifdef RT_SOURCE_INJECTION
-    mode_d_bound_consider<CbeRadSourceNormSpec>(best);
+    mode_d_bound_consider<CbeRadSourceNormSpec>(acc);
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
-    mode_d_bound_consider<CbeGasGradLimitSpec>(best);
+    mode_d_bound_consider<CbeGasGradLimitSpec>(acc);
 #endif
 #ifdef RT_SOURCE_INJECTION
-    mode_d_bound_consider<RtSrcInjectionSpec>(best);
+    mode_d_bound_consider<RtSrcInjectionSpec>(acc);
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
-    mode_d_bound_consider<RtSrcInjectionOnewaySpec>(best);
+    mode_d_bound_consider<RtSrcInjectionOnewaySpec>(acc);
 #endif
 #endif
 #ifdef TURB_DIFF_DYNAMIC
-    mode_d_bound_consider<DiffFilterSpec>(best);
-    mode_d_bound_consider<DynDiffSpec>(best);
+    mode_d_bound_consider<DiffFilterSpec>(acc);
+    mode_d_bound_consider<DynDiffSpec>(acc);
 #endif
 #ifdef DM_FUZZY
-    mode_d_bound_consider<DMGradSpec>(best);
+    mode_d_bound_consider<DMGradSpec>(acc);
 #endif
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && defined(GRAIN_BACKREACTION)
-    mode_d_bound_consider<GrainBackrxSpec>(best);
+    mode_d_bound_consider<GrainBackrxSpec>(acc);
 #endif
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
-    mode_d_bound_consider<GrainRTGasSpec>(best);
-    mode_d_bound_consider<GrainRTGrainSpec>(best);
+    mode_d_bound_consider<GrainRTGasSpec>(acc);
+    mode_d_bound_consider<GrainRTGrainSpec>(acc);
 #endif
-    return best;
+    const long long init_shortfall = acc.overflow ? -1LL : mode_d_pool_shortfall(acc.max_row_bytes, acc.max_arena_bytes);
+    if(init_shortfall < 0) {
+        if(growth_out) {*growth_out = SIZE_MAX;}
+        if(retire_out) {*retire_out = SIZE_MAX;}
+        return;
+    }
+    size_t growth_b = (size_t) init_shortfall;
+    if(acc.max_arena_bytes > g_mode_d_lease_pool.arena_bytes && acc.max_arena_bytes > 0) {
+        growth_b = mode_d_sat_add(growth_b, (size_t) acc.max_arena_bytes);
+    }
+    growth_b = mode_d_sat_add(growth_b, acc.max_batch_bytes);
+    if(MaxNodes > 0) {
+        growth_b = mode_d_sat_add(growth_b, (size_t) MaxNodes * sizeof(int));
+    }
+    if(growth_out) {*growth_out = growth_b;}
+    if(retire_out) {*retire_out = growth_b;}
 }
 
