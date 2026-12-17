@@ -35,11 +35,25 @@
  * single-star winds and luminosities, the AGORA thermal model, or custom age-tracer bins (searched on the host). */
 #if defined(GALSF_FB_MECHANICAL) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && !defined(GALSF_FB_THERMAL) \
  && !defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_FB_WINDS) && !defined(SINGLE_STAR_FB_SNE) \
- && !defined(GALSF_FB_FIRE_AGE_TRACERS_CUSTOM)
+ && !defined(GALSF_FB_FIRE_AGE_TRACERS_CUSTOM) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #define MECHFB_EVENTRATES_DEVICE_SUPPORTED
 #endif
 /* Stops the run when stars on this rank had an age outside every age-tracer bin (defined in stellar_evolution.cc). */
 void mechfb_age_tracer_bin_failed(long n_stars);
+#if defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || (defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) || defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
+/* stellar age in Gyr from the tracked formation time (pure device-safe helper used by
+ * both gravity-tree source evaluation and GPU timestep assignment). */
+KOKKOS_INLINE_FUNCTION double evaluate_stellar_age_Gyr_core(long i, struct particle_data *pp)
+{
+    double tform_code = pp[i].StellarAge; // formation time as tracked in-code
+#if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
+    if(pp[i].Type==4) {tform_code = pp[i].IMF_WeightedMeanStellarFormationTime;} // use this 'effective' age for this module, to reflect the spread-out duration of SF
+#endif
+    double age = evaluate_time_since_t_initial_in_Gyr_core(tform_code);
+    age = DMAX(age, 1.e-5); // set a floor for some routines
+    return age;
+}
+#endif
 
 #if defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || (defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED))
 
@@ -127,19 +141,6 @@ KOKKOS_INLINE_FUNCTION double calculate_relative_light_to_mass_ratio_from_imf_co
     }
 #endif
     return 1; // Chabrier or Kroupa IMF //
-}
-
-
-/* stellar age in Gyr from the tracked formation time */
-KOKKOS_INLINE_FUNCTION double evaluate_stellar_age_Gyr_core(long i, struct particle_data *pp)
-{
-    double tform_code = pp[i].StellarAge; // formation time as tracked in-code
-#if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
-    if(pp[i].Type==4) {tform_code = pp[i].IMF_WeightedMeanStellarFormationTime;} // use this 'effective' age for this module, to reflect the spread-out duration of SF
-#endif
-    double age = evaluate_time_since_t_initial_in_Gyr_core(tform_code);
-    age = DMAX(age, 1.e-5); // set a floor for some routines
-    return age;
 }
 
 
@@ -454,7 +455,7 @@ MECHFB_EVENTRATE_FUNCTION double mechanical_fb_calculate_eventrates_core(long i,
 MECHFB_EVENTRATE_FUNCTION void mechfb_clear_events_core(long i, struct particle_data *pp)
 {
     pp[i].SNe_ThisTimeStep=0;
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
     pp[i].MassReturn_ThisTimeStep=0;
 #ifdef GALSF_FB_FIRE_RPROCESS
     pp[i].RProcessEvent_ThisTimeStep=0;
@@ -495,7 +496,11 @@ MECHFB_EVENTRATE_FUNCTION int mechfb_draw_events_core(long i, struct particle_da
     // now use a calculation of mechanical event rates to determine where/when the events actually occur //
     int bad_age_bin = 0;
     diag[5]++;
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+    double RSNe = mechanical_fb_calculate_eventrates(i, dt);
+#else
     double RSNe = mechanical_fb_calculate_eventrates_core(i,dt,pp,&bad_age_bin);
+#endif
     diag[1] += RSNe; diag[2] += RSNe * (pp[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR);
 #ifdef GALSF_SFR_IMF_SAMPLING
     if(pp[i].Type<5) {if(pp[i].IMF_NumMassiveStars>0) {pp[i].IMF_NumMassiveStars=DMAX(0,pp[i].IMF_NumMassiveStars-pp[i].SNe_ThisTimeStep);}} // lose an O-star for every SNe //

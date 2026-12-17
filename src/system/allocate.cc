@@ -484,6 +484,7 @@ static int resize_particle_storage_impl(int new_maxpart, bool domain_boundary)
       order[k] = s;
     }
 
+  host_walk_shadow_invalidate();
   int failed_slot = -1;
   const char *failed_what = NULL;
   for(int step = 0; step < nsteps && failed_slot < 0; step++)

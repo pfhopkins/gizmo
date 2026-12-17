@@ -75,6 +75,10 @@ static void sink_env1_scatter_to_temp_info(const int *active_list,
 
         SCATTER_ADD(Sink_SurroudingGasInternalEnergy)
         SCATTER_ADD(Mgas_in_Kernel)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        SCATTER_ADD(Mgas_available_for_inflow)
+        SCATTER_ADD(Density_available_for_inflow)
+#endif
         SCATTER_ADD(Mstar_in_Kernel)
         SCATTER_ADD(Malt_in_Kernel)
         SCATTER_ADD_VEC3(Jgas_in_Kernel)
@@ -123,7 +127,7 @@ void sink_environment_loop(void)
     /* ---------- engine: build active list (count + Allreduce + skip-if-empty + fill) ---------- */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!nlr_build_active_list(SinkEnv1Spec::is_active,
+    if(!sink_build_active_list(SinkEnv1Spec::is_active,
                                &active_list, &num_active,
                                "sinkenv_active_list")) {
         cpu_charge(CPU_SINK_ENV, measure_time());
@@ -205,7 +209,7 @@ void sink_environment_second_loop(void)
     /* ---------- engine: build active list ---------- */
     int *active_list = nullptr;
     int  num_active = 0;
-    if(!nlr_build_active_list(SinkEnv2Spec::is_active,
+    if(!sink_build_active_list(SinkEnv2Spec::is_active,
                                &active_list, &num_active,
                                "sinkenv2_active_list")) {
         cpu_charge(CPU_SINK_ENV, measure_time());

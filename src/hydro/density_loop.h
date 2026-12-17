@@ -340,6 +340,12 @@ struct DensityIterScratch {
     /* Converged NV_T inverse + ConditionNumber + FaceClosureError handoff to finalize
      * (populated only when P[i].Type==0, conditioned==1, stop_code==0, and new_h == h). */
     DensityNvtCache nvt_cache;
+    /* Static per-active particle metadata cached on first after_iter call so iter >= 1
+     * avoids redundant C2C reads of P[i].Type / feedback flags / AGS active bit. */
+    int           cached_type;
+    unsigned char cached_meta_valid;
+    unsigned char cached_ags_active;
+    unsigned char cached_fb_event;
 };
 
 /* ============================================================================
@@ -385,7 +391,6 @@ struct DensityActiveState {
     && !defined(HYDRO_SPH) \
     && !defined(HYDRO_MULTIFLUID) \
     && !defined(KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE) \
-    && !(defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)) \
     && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 5) || (HYDRO_FIX_MESH_MOTION == 6)))
 #define GIZMO_DENSITY_MODE_D_HBM_MIRROR 1
 #endif
@@ -394,6 +399,9 @@ struct DensityHbmGasMirror {
     double Pos[3];
     double Mass;
     double VelPred[3];
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)
+    double KernelRadius;
+#endif
 #ifdef SINGLE_STAR_TIMESTEPPING
     double part_size;
 #endif
@@ -401,6 +409,57 @@ struct DensityHbmGasMirror {
     unsigned char delay_pos;
     unsigned char is_gas;
 };
+
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+KOKKOS_INLINE_FUNCTION
+static void density_pack_gas_mirror_slot(DensityHbmGasMirror &gm,
+                                         const struct particle_data &p,
+                                         const struct gas_cell_data *cells, int j)
+{
+    gm.is_gas = (cells && p.Type == 0) ? (unsigned char)1 : (unsigned char)0;
+    if(!gm.is_gas) {
+        gm.Mass = 0.0;
+        gm.delay_pos = 0;
+        gm.timebin_eff = TIMEBINS;
+#ifdef SINGLE_STAR_TIMESTEPPING
+        gm.part_size = 0.0;
+#endif
+        return;
+    }
+    const gas_cell_data& c = cells[j];
+    gm.Pos[0] = (double)p.Pos[0];
+    gm.Pos[1] = (double)p.Pos[1];
+    gm.Pos[2] = (double)p.Pos[2];
+    gm.Mass   = (double)p.Mass;
+    gm.VelPred[0] = (double)c.VelPred[0];
+    gm.VelPred[1] = (double)c.VelPred[1];
+    gm.VelPred[2] = (double)c.VelPred[2];
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC > 0)
+    gm.KernelRadius = (double)p.KernelRadius;
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+    gm.delay_pos = (c.DelayTime > 0) ? (unsigned char)1 : (unsigned char)0;
+#else
+    gm.delay_pos = 0;
+#endif
+#ifdef SINK_PARTICLES
+    {
+        short int tb = p.TimeBin;
+        if(tb < 0) { tb = -tb - 1; }
+        const integertime dt_j = p.integertime_step();
+        if(dt_j > 0) {
+            while(tb > 1 && GET_INTEGERTIME_FROM_TIMEBIN(tb) > dt_j) { tb--; }
+        }
+        gm.timebin_eff = tb;
+    }
+#else
+    gm.timebin_eff = 0;
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    gm.part_size = p.Get_Particle_Size();
+#endif
+}
+#endif
 
 struct DensityDeviceContext : NeighborLoopDeviceContextBase {
     const DensityHbmGasMirror *gas_mirror;
@@ -415,7 +474,7 @@ void density_hbm_gas_mirror_release(void);
 struct DensityNeighborData {
     struct particle_data       *neighbor_particle;
     struct gas_cell_data       *neighbor_cell;     /* nullptr for non-gas / when no CellP */
-    const DensityHbmGasMirror  *gas_mirror;        /* non-null on Mode-D compact HBM path */
+    const DensityHbmGasMirror  *gas_mirror;        /* non-null for compact gas entries */
     Vec3<MyDouble>              pos_j;             /* from HBM leaf mirror on Mode D, or ctx.P[j].Pos */
     int                         neighbor_index;    /* j; diagnostic / assertions */
 };
@@ -740,8 +799,26 @@ struct DensitySpec {
             DrkernNgbFactor_eff = 0;
             Particle_DivVel_eff = 0;
         }
+        /* Cache immutable per-active metadata once on the first iteration so subsequent
+         * Newton-Raphson iterations avoid repeated C2C reads of P[i].Type / flags. */
+        if (!scratch.cached_meta_valid) {
+            scratch.cached_type = (int)P[i].Type;
     #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
-        if (ags_density_isactive_P(i, P) && (P[i].Type > 0)) {
+            scratch.cached_ags_active = (ags_density_isactive_P(i, P) && (scratch.cached_type > 0)) ? 1 : 0;
+    #else
+            scratch.cached_ags_active = 0;
+    #endif
+    #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && (defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL))
+            scratch.cached_fb_event = ((P[i].SNe_ThisTimeStep > 0) || (P[i].MassReturn_ThisTimeStep > 0)) ? 1 : 0;
+    #else
+            scratch.cached_fb_event = 0;
+    #endif
+            scratch.cached_meta_valid = 1;
+        }
+        const int ptype = scratch.cached_type;
+
+    #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+        if (scratch.cached_ags_active) {
             Particle_DivVel_eff = 0;
         }
     #endif
@@ -760,7 +837,7 @@ struct DensitySpec {
         double Tinv_scaled[3][3] = {};
         int nvt_conditioned = 0;
         double face_closure_error_local = 0.0;
-        if (P[i].Type == 0) {
+        if (ptype == 0) {
             nvt_conditioned = density_compute_nvt_and_closure(
                 h, NumNgb_eff, accum.NV_T, accum.NV_T_face_weights,
                 Tinv_scaled, &ConditionNumber, &face_closure_error_local, nullptr);
@@ -772,7 +849,7 @@ struct DensitySpec {
         /* Runner contract ignores new_h_search on IterStatus::Converged (radii[slot] stays h_search_current == h,
          * as relied on by ags_density_loop.h:809,831), so finalize always normalizes with this exact h. */
         auto stash_nvt_cache = [&]() {
-            if (P[i].Type == 0 && nvt_conditioned && stop_code == 0) {
+            if (ptype == 0 && nvt_conditioned && stop_code == 0) {
                 scratch.nvt_cache.valid = 1;
                 scratch.nvt_cache.inv_upper[0] = (MyFloat)Tinv_scaled[0][0];
                 scratch.nvt_cache.inv_upper[1] = (MyFloat)Tinv_scaled[0][1];
@@ -790,30 +867,35 @@ struct DensitySpec {
          * decides whether to "promote" this iter's CN. Result lives in
          * scratch.condition_number_current; legacy's CellP[i] write is
          * deferred to finalize. ---- */
-        if (P[i].Type == 0) {
-            const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
-            if ((iter == 0) && (ConditionNumber > CellP[i].ConditionNumber)
-                            && (CellP[i].ConditionNumber > 0)) {
-                double ncorr_a = 1.0, cn_a = CellP[i].ConditionNumber;
-                if (cn_a > c0) ncorr_a = sqrt(1.0 + (cn_a - c0) / (double)CONDITION_NUMBER_DANGER);
-                if (ncorr_a > 2.0) ncorr_a = 2.0;
-                const double dn_ngb     = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_a) / (desnumngbdev_0 * ncorr_a);
+        if (ptype == 0) {
+            if (!scratch.cn_initialized) {
+                const double stored_cn = (double)CellP[i].ConditionNumber;
+                // The spawn marker selects a fallback face, and carries no information about neighbor quality.
+                const double cn_prev = (stored_cn == CONDITION_NUMBER_SPAWN_PENDING &&
+                                        CellP[i].recent_refinement_flag == 1) ? ConditionNumber : stored_cn;
+                const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
+                if ((iter == 0) && (ConditionNumber > cn_prev) && (cn_prev > 0)) {
+                    double ncorr_a = 1.0, cn_a = cn_prev;
+                    if (cn_a > c0) ncorr_a = sqrt(1.0 + (cn_a - c0) / (double)CONDITION_NUMBER_DANGER);
+                    if (ncorr_a > 2.0) ncorr_a = 2.0;
+                    const double dn_ngb     = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_a) / (desnumngbdev_0 * ncorr_a);
 
-                double ncorr_b = 1.0, cn_b = ConditionNumber;
-                if (cn_b > c0) ncorr_b = sqrt(1.0 + (cn_b - c0) / (double)CONDITION_NUMBER_DANGER);
-                if (ncorr_b > 2.0) ncorr_b = 2.0;
-                const double dn_ngb_alt = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_b) / (desnumngbdev_0 * ncorr_b);
+                    double ncorr_b = 1.0, cn_b = ConditionNumber;
+                    if (cn_b > c0) ncorr_b = sqrt(1.0 + (cn_b - c0) / (double)CONDITION_NUMBER_DANGER);
+                    if (ncorr_b > 2.0) ncorr_b = 2.0;
+                    const double dn_ngb_alt = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_b) / (desnumngbdev_0 * ncorr_b);
 
-                const double dn_ngb_min = DMIN(dn_ngb, dn_ngb_alt);
-                if (dn_ngb_min < 10.0) {
-                    scratch.condition_number_current = ConditionNumber;  /* legacy line 322's write — but to scratch, NOT CellP */
+                    const double dn_ngb_min = DMIN(dn_ngb, dn_ngb_alt);
+                    if (dn_ngb_min < 10.0) {
+                        scratch.condition_number_current = ConditionNumber;  /* legacy line 322's write — but to scratch, NOT CellP */
+                        scratch.cn_initialized = true;
+                    }
+                }
+                if (!scratch.cn_initialized) {
+                    /* No iter==0 promotion fired: use stored prev-call value. */
+                    scratch.condition_number_current = cn_prev;
                     scratch.cn_initialized = true;
                 }
-            }
-            if (!scratch.cn_initialized) {
-                /* No iter==0 promotion fired: use stored prev-call value. */
-                scratch.condition_number_current = CellP[i].ConditionNumber;
-                scratch.cn_initialized = true;
             }
         }
 
@@ -822,7 +904,7 @@ struct DensitySpec {
          * the iter loop, modifies ncorr_ngb, changes convergence trajectory.
          * Cannot be deferred. ---- */
         double ncorr_ngb = 1.0;
-        if (P[i].Type == 0) {
+        if (ptype == 0) {
             const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
             const double cn = scratch.condition_number_current;
             if (cn > c0) ncorr_ngb = sqrt(1.0 + (cn - c0) / (double)CONDITION_NUMBER_DANGER);
@@ -844,7 +926,7 @@ struct DensitySpec {
     #endif
 
     #ifdef SINK_PARTICLES
-        if (P[i].Type == 5) {
+        if (ptype == 5) {
             desnumngb = cs.des_num_ngb * cs.sink_ngb_factor;
       #ifdef SINGLE_STAR_SINK_DYNAMICS
             desnumngbdev = (cs.sink_ngb_factor + 1.0);
@@ -855,7 +937,7 @@ struct DensitySpec {
     #endif
 
     #ifdef GRAIN_FLUID
-        if ((1 << P[i].Type) & (GRAIN_PTYPES)) {
+        if ((1 << ptype) & (GRAIN_PTYPES)) {
             desnumngb    = cs.des_num_ngb;
             desnumngbdev = cs.des_num_ngb / 4.0;
       #if defined(GRAIN_BACKREACTION)
@@ -868,7 +950,7 @@ struct DensitySpec {
         double maxsoft = cs.max_kernel_radius;
 
     #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-        if (density_is_coupling_source_type(P[i].Type)) {
+        if (density_is_coupling_source_type(ptype)) {
             desnumngb = cs.des_num_ngb;
       #if defined(RT_SOURCE_INJECTION)
             if (desnumngb < 64.0) desnumngb = 64.0;
@@ -882,8 +964,7 @@ struct DensitySpec {
             const double unitlength_in_kpc = UNIT_LENGTH_IN_KPC * cs.common.cf_atime;
             maxsoft = 2.0 / unitlength_in_kpc;
         #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && (defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL))
-            if ((P[i].SNe_ThisTimeStep > 0) || (P[i].MassReturn_ThisTimeStep > 0)
-                    || (cs.time_now == cs.time_begin)) {
+            if (scratch.cached_fb_event || (cs.time_now == cs.time_begin)) {
                 maxsoft = 2.0 / unitlength_in_kpc;
             } else {
                 maxsoft = 0.1 / unitlength_in_kpc;
@@ -895,7 +976,7 @@ struct DensitySpec {
     #endif
 
     #ifdef SINK_PARTICLES
-        if (P[i].Type == 5) {
+        if (ptype == 5) {
             maxsoft = cs.sink_max_accretion_radius / cs.common.cf_atime;
       #ifdef SINGLE_STAR_SINK_DYNAMICS
             minsoft = SinkParticle_GravityKernelRadius;
@@ -948,13 +1029,13 @@ struct DensitySpec {
 
     #ifdef GALSF
         if (cs.common.comoving_integration_on && cs.time_now > cs.time_begin) {
-            if ((P[i].Type == 4) && (iter > 1) && (NumNgb_eff > 4) && (NumNgb_eff < 100) && (redo_particle == 1)) {
+            if ((ptype == 4) && (iter > 1) && (NumNgb_eff > 4) && (NumNgb_eff < 100) && (redo_particle == 1)) {
                 redo_particle = 0;
             }
         }
     #endif
 
-        if ((redo_particle == 0) && (P[i].Type == 0)) {
+        if ((redo_particle == 0) && (ptype == 0)) {
             /* legacy line 447-459: condition-number diagnostic + persist CN
              * to CellP[i].ConditionNumber. Persist is deferred to finalize;
              * here we just stash ConditionNumber into scratch for finalize. */
@@ -1265,6 +1346,27 @@ struct DensitySpec {
     static void mode_d_on_drifted(const DeviceContext& ctx, const int *drifted_idx, int n_drifted);
     static void mode_d_release(DeviceContext& ctx) { ctx.gas_mirror = nullptr; ctx.gas_mirror_n = 0; }
 
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+    using ModeBCacheEntry = DensityHbmGasMirror;
+
+    KOKKOS_INLINE_FUNCTION
+    static void pack_mode_b_cache_entry(const DeviceContext& ctx, int j, ModeBCacheEntry& entry)
+    {
+        density_pack_gas_mirror_slot(entry, ctx.P[j], ctx.CellP, j);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static NeighborData load_neighbor_cached(const DeviceContext&, int j, const ModeBCacheEntry& gm)
+    {
+        NeighborData n{};
+        n.gas_mirror = &gm;
+        n.neighbor_index = j;
+        if(gm.is_gas) {n.pos_j = {(MyDouble)gm.Pos[0], (MyDouble)gm.Pos[1], (MyDouble)gm.Pos[2]};}
+        return n;
+    }
+
+#endif
+
     /* load_neighbor — route ctx.P[j] / ctx.CellP[j] pointers (or compact HBM gas mirror). */
     KOKKOS_INLINE_FUNCTION
     static NeighborData load_neighbor(const DeviceContext& ctx,
@@ -1273,14 +1375,7 @@ struct DensitySpec {
         NeighborData n{};
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
         if(ctx.gas_mirror && j >= 0 && j < ctx.gas_mirror_n) {
-            const DensityHbmGasMirror &gm = ctx.gas_mirror[j];
-            n.gas_mirror     = &gm;
-            n.pos_j[0]       = (MyDouble)gm.Pos[0];
-            n.pos_j[1]       = (MyDouble)gm.Pos[1];
-            n.pos_j[2]       = (MyDouble)gm.Pos[2];
-            n.neighbor_index = j;
-            (void)id; (void)active;
-            return n;
+            return load_neighbor_cached(ctx, j, ctx.gas_mirror[j]);
         }
 #endif
         n.neighbor_particle = &ctx.P[j];
@@ -1377,7 +1472,13 @@ struct DensitySpec {
         if (r2 >= h2) return;
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
         {Vec3<double> pos_i = {(double)i_active.pos[0], (double)i_active.pos[1], (double)i_active.pos[2]};
-         if(gr_pair_crosses_excised_hole(pos_i, h, dp, (double)Pj_ptr->KernelRadius)) return;} /* a black hole lies between i and j */
+         if(gr_pair_crosses_excised_hole(pos_i, h, dp,
+#ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
+                                         gm ? gm->KernelRadius : (double)Pj_ptr->KernelRadius
+#else
+                                         (double)Pj_ptr->KernelRadius
+#endif
+                                         )) return;} /* a black hole lies between i and j */
 #endif
 
         /* Kernel evaluation (legacy line 200-204). */

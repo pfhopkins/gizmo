@@ -4,6 +4,7 @@
 #include "let_wire_codec.h"
 #include "gravtree_moment_kernel.h"
 #include "gravtree_moment_sources.h"
+#include "gravtree_treecol_pixels.h"
 
 /* Point a moment_node_ref at a wire's own payload storage.  Shared by the single-particle leaf
  * and by the multi-particle leaf's aggregate so both accumulate through the same field wiring;
@@ -23,6 +24,9 @@ KOKKOS_INLINE_FUNCTION static void let_wire_moment_ref(struct LETNodeWire *w, mo
     ref.bitflags = NULL;   /* multiple-particles bit forced below, after finalize */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     ref.gasmass  = &w->node.gasmass;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    ref.dustmass = &w->node.dustmass;
 #endif
 #ifdef RT_USE_GRAVTREE
     ref.stellar_lum = &w->node.stellar_lum[0];
@@ -86,6 +90,9 @@ KOKKOS_INLINE_FUNCTION static void let_fill_particle_src(int p_idx, struct parti
     src.vel[0] = (double) pa->Vel[0]; src.vel[1] = (double) pa->Vel[1]; src.vel[2] = (double) pa->Vel[2];
     src.motion_bound      = particle_motion_speed_bound(p_idx, particles, cells);
     src.type              = pa->Type;
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    src.dustmass          = treecol_pixels_dust_mass(p_idx, pa->Mass, particles, cells);
+#endif
     /* hmax and divVmax are not sent on the LET wire (let_wire_codec.h), so only sink maxsoft
      * under SINGLE_STAR_SINK_DYNAMICS reads kernel_radius; particle_divvel and radius_drifts stay 0. */
 #ifdef SINGLE_STAR_SINK_DYNAMICS

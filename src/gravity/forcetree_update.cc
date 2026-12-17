@@ -225,9 +225,10 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef _OPENMP
     if(threaded) {max_t = omp_get_max_threads(); if(max_t < 1) {max_t = 1;}}
 #endif
+    const int grav_host_active = grav_host_tree_is_active();
     std::vector<std::vector<int>> thr_sync;
     int sync_oom = 0;
-    if(hv) {
+    if(hv || grav_host_active) {
         try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
     }
 #ifdef _OPENMP
@@ -238,7 +239,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef _OPENMP
         if(threaded) {tid = omp_get_thread_num();}
 #endif
-        std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+        std::vector<int> *loc_sync = ((hv || grav_host_active) && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, chunk)
 #endif
@@ -283,8 +284,9 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
                 __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
                 if(loc_sync && !__atomic_load_n(&sync_oom, __ATOMIC_RELAXED)) {
                     const int off = no - hbase;
-                    if(hnodes && off >= 0 && off < hnum &&
-                       ((double) node_vmax > hnodes[off].vmax || (hnodes[off].bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)) {
+                    const bool need_mb = (hnodes && off >= 0 && off < hnum &&
+                        ((double) node_vmax > hnodes[off].vmax || (hnodes[off].bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u));
+                    if(grav_host_active || need_mb) {
                         try { loc_sync->push_back(no); }
                         catch(const std::bad_alloc &) { __atomic_store_n(&sync_oom, 1, __ATOMIC_RELAXED); }
                     }
@@ -305,14 +307,15 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         }
     }
     if(DomainNumChanged > domain_list_cap) {DomainNumChanged = domain_list_cap;}
-    if(hv) {
+    if(hv || grav_host_active) {
         if(sync_oom) {
-            mode_b_host_tree_invalidate();
+            mode_b_host_tree_invalidate(false);
+            grav_host_tree_invalidate();
         } else {
-            for(size_t t = 0; t < thr_sync.size(); t++) {
-                if(!thr_sync[t].empty()) {
-                    mode_b_host_tree_sync_nodes(thr_sync[t].data(), (int) thr_sync[t].size());
-                }
+            for(const auto &nodes : thr_sync) {
+                if(nodes.empty()) {continue;}
+                if(hv) {mode_b_host_tree_sync_nodes(nodes.data(), (int)nodes.size());}
+                else if(grav_host_active) {grav_host_tree_sync_nodes(nodes.data(), (int)nodes.size());}
             }
         }
     }
@@ -1102,7 +1105,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
         }
         if(hv && any_changed) {
             if(sync_oom) {
-                mode_b_host_tree_invalidate();
+                mode_b_host_tree_invalidate(false);
             } else {
                 for(size_t t = 0; t < thr_sync.size(); t++) {
                     if(!thr_sync[t].empty()) {
@@ -1668,18 +1671,30 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
    * ADAPTIVE_GRAVSOFT_FORALL ones. Scalar Extnodes[no].hmax retains its legacy
    * semantics; it is only grown for the AGS-tracked path below. */
   const int n_act_hmax = (int) ActiveParticleList.size();
+  if(n_act_hmax == 0) {
+      *topleaf_map_out = &mode_b_topleaf_map_current();
+      return;
+  }
   OTH_HOST_ACQ_IF(n_act_hmax > 0);
   OTH_HOT_DEP_IF(n_act_hmax > 0);
   /* With a lazy host tree, keep the two ancestor walks on the host and fetch
-   * the radii in one pass over the HBM particles. */
+   * the radii + divVel in one pass over the HBM particles (down to n >= 64 on
+   * device-resident storage so tiny/medium steps avoid C2C reads of Particle_DivVel). */
   std::unique_ptr<GpuHmaxParticle[]> staged_particles;
   const GpuHmaxParticle *particles = nullptr;
-  if(gpu_domain_takes(n_act_hmax))
+  const bool hbm_default_hmax =
+      (All.GPUParticleLoopOffloadMinCount < 0 && All.GPUElementOffloadMinCount < 0 && n_act_hmax >= 1024);
+  const bool want_hmax_gather =
+      gpu_domain_takes(n_act_hmax) ||
+      (gizmo_particle_storage_is_device_resident() && !gizmo_gpu_is_host_backend() && hbm_default_hmax);
+  if(want_hmax_gather)
     {
       staged_particles.reset(new(std::nothrow) GpuHmaxParticle[n_act_hmax]);
       if(staged_particles && gpu_hmax_gather_particles(staged_particles.get(), n_act_hmax))
         {particles = staged_particles.get();}
     }
+  int shadow_n = 0;
+  const auto *walk_shadow = particles ? nullptr : host_walk_shadow_ptr(&shadow_n);
   const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
   const int *hfath = (hv && hv->father) ? hv->father : Father;
   const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
@@ -1693,7 +1708,8 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   for (int idx = 0; idx < n_act_hmax; idx++)
   {
     const int i = ActiveParticleList[idx];
-    if(particles ? particles[idx].type >= 0 : P[i].Mass > 0)
+    const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, i);
+    if(particles ? particles[idx].type >= 0 : (leaf ? leaf->Mass : P[i].Mass) > 0)
       {
         int pno = hfath[i];
         while(pno >= 0)
@@ -1739,16 +1755,29 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
     for (int idx = 0; idx < n_act_hmax; idx++)
     {
       int i = ActiveParticleList[idx];
-      if(particles ? particles[idx].type >= 0 : P[i].Mass > 0)
+      const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, i, MODE_B_RADIUS_ALL_SOURCES);
+      if(particles ? particles[idx].type >= 0 : (leaf ? leaf->Mass : P[i].Mass) > 0)
         {
           int no = hfath[i];
-          double divVel = particles ? particles[idx].growth : particle_radius_growth_rate(i, P);
 
           /* Mode B per-type band: conservative across every leaf-policy-selectable
            * source. Helper covers KernelRadius / ForceSoftening / AGS_KernelRadius
            * (when defined) uniformly per type. */
-          const int per_type_band = particles ? particles[idx].type : (int) P[i].Type;
-          const double per_type_htmp = particles ? particles[idx].radius : force_hmax_per_type_particle_radius(i);
+          const int per_type_band = particles ? particles[idx].type : (leaf ? leaf->Type : (int)P[i].Type);
+          const double max_radius = All.MaxKernelRadius;
+          double per_type_htmp;
+          if(particles) {per_type_htmp = particles[idx].radius;}
+          else if(leaf) {
+              double kr = leaf->KernelRadius;
+              if(kr > max_radius) {kr = max_radius;}
+              double ags = 0;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+              ags = leaf->AgsKernelRadius;
+              if(ags > max_radius) {ags = max_radius;}
+#endif
+              per_type_htmp = nlr_symmetric_radius_from_fields(per_type_band, kr, ags, leaf->Softening,
+                                                              MODE_B_RADIUS_ALL_SOURCES);
+          } else {per_type_htmp = force_hmax_per_type_particle_radius(i);}
 
           /* Scalar `hmax` eligibility (legacy semantics): non-AGS-FORALL builds -> gas only;
            * AGS-FORALL builds -> any Mass>0 type. */
@@ -1757,18 +1786,31 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
 #else
           const int scalar_eligible = (per_type_band == 0);
 #endif
-          const int divv_eligible = particles ? particles[idx].growth_eligible : particle_radius_drifts_with_divergence_P(i, P);
+          bool divv_eligible;
+          if(particles) {divv_eligible = particles[idx].growth_eligible;}
+          else if(leaf) {
+              /* The AGS softening flag records ags_density_solves_for_P. Gas and grains
+               * also drift their kernel radii, independently of the AGS solve. */
+              divv_eligible = per_type_band == 0 || (leaf->Flags & HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH);
+#ifdef GRAIN_FLUID
+              divv_eligible = divv_eligible || ((1u << per_type_band) & GRAIN_PTYPES);
+#endif
+          } else {divv_eligible = particle_radius_drifts_with_divergence_P(i, P);}
+          const double divVel = divv_eligible
+              ? (particles ? particles[idx].growth : particle_radius_growth_rate(i, P)) : 0.;
 
           double htmp = 0;
           if(particles) {htmp = particles[idx].scalar_radius;}
           else if(scalar_eligible)
             {
 #if defined(ADAPTIVE_GRAVSOFT_FORALL)
-              const double radius = per_type_band == 0 ? P[i].KernelRadius : P[i].AGS_KernelRadius;
+              const double radius = per_type_band == 0
+                  ? (leaf ? leaf->KernelRadius : (double)P[i].KernelRadius)
+                  : (leaf ? leaf->AgsKernelRadius : P[i].AGS_KernelRadius);
 #else
-              const double radius = P[i].KernelRadius;
+              const double radius = leaf ? leaf->KernelRadius : (double)P[i].KernelRadius;
 #endif
-              htmp = DMIN(radius, All.MaxKernelRadius);
+              htmp = DMIN(radius, max_radius);
             }
           if(hnodes && no >= 0) {
               const int off0 = no - hbase;
@@ -1851,7 +1893,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   }
   if(hv) {
       if(hmax_sync_oom) {
-          mode_b_host_tree_invalidate();
+          mode_b_host_tree_invalidate(false);
       } else {
           for(size_t t = 0; t < hmax_thr_sync.size(); t++) {
               if(!hmax_thr_sync[t].empty()) {
@@ -2048,7 +2090,7 @@ void force_update_hmax(void)
       }
       if(hv_rem) {
           if(rem_sync_oom) {
-              mode_b_host_tree_invalidate();
+              mode_b_host_tree_invalidate(false);
           } else {
               for(size_t t = 0; t < rem_thr_sync.size(); t++) {
                   if(!rem_thr_sync[t].empty()) {

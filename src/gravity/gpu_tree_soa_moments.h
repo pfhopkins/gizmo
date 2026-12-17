@@ -24,6 +24,9 @@ KOKKOS_INLINE_FUNCTION static void gpu_tree_soa_moments_to_aos(const struct gpu_
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     node.gasmass      = (MyFloat) soa.gasmass[k];
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    node.dustmass     = (MyFloat) soa.dustmass[k];
+#endif
 #ifdef RT_USE_GRAVTREE
     for(int b = 0; b < N_RT_FREQ_BINS; b++) {
         node.stellar_lum[b] = (MyFloat) soa.stellar_lum[(long)k * N_RT_FREQ_BINS + b];

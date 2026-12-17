@@ -192,6 +192,9 @@ struct GasGraddata_out_
     struct Quantities_for_Gradients Maxima;
     struct Quantities_for_Gradients Minima;
     MyFloat MaxDistance;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    int MetalExchangeNumPairs; /* pairs of this cell visited (the hydro pass visits the same pairs) */
+#endif
 #ifdef SOLID_OWN_VELOCITY_GRADIENT
     MyDouble SolidVelocityDifferences[3][3]; /* a solid's sums over its solid neighbours: the velocity-gradient numerator, */
     MyDouble SolidSeparationMoments[3][3];   /* the separation moment matrix of the same least-squares fit, */
@@ -266,6 +269,7 @@ void gradient_load_transport_quantities(struct Quantities_for_Transport_Gradient
 /* Mode-A row reductions consume each chunk with only one field group live.
  * All selects the same pair expressions for the serial and Mode-B walks. */
 enum class GradientGroup {
+    MetalCount,
     All, Core, Velocity, Magnetic, Phi, Faces, Thermal, Battery, Turbulence,
     Filter, Metals, CosmicRays, Radiation, Auxiliary, Solid, Crk, Sph, Cbe
 };

@@ -67,7 +67,12 @@ int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such
 int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
 int g_off_vol_censored = 0;       /* g_E_off_last came from a volume-aborted probe (never use as measured off-rate) */
 int g_vol_censored_nogain_trees = 0; /* consecutive mapped trees with !(saved > g_B_all) under a volume-censored baseline */
-int g_vol_censored_release_backoff = 4; /* mapped trees before releasing a volume-censored latch; quadruples up to 1024 on repeat flood */
+#ifdef KOKKOS_ENABLE_HIP
+constexpr int SRM_RELEASE_INITIAL = 4, SRM_RELEASE_FACTOR = 4, SRM_RELEASE_MAX = 1024;
+#else
+constexpr int SRM_RELEASE_INITIAL = 2, SRM_RELEASE_FACTOR = 2, SRM_RELEASE_MAX = 16;
+#endif
+int g_vol_censored_release_backoff = SRM_RELEASE_INITIAL;
 int g_vol_censored_released = 0;  /* 1 after releasing a volume-censored latch, until an unmapped tree completes cleanly */
 double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
 integertime g_build_ti = 0;
@@ -149,22 +154,66 @@ inline void nearest_image(double &dx, double &dy, double &dz)
 {
 #if !(defined(BOX_SHEARING) && (BOX_SHEARING > 1))
     double wx = dx, wy = dy, wz = dz;
-    NEAREST_XYZ(wx, wy, wz, 1);   /* moves an axis only where it is periodic and the separation exceeds half the box */
-    if(wx != dx) {dx -= boxSize_X * nearbyint(dx / boxSize_X);}
-    if(wy != dy) {dy -= boxSize_Y * nearbyint(dy / boxSize_Y);}
-    if(wz != dz) {dz -= boxSize_Z * nearbyint(dz / boxSize_Z);}
+    NEAREST_XYZ(wx, wy, wz, 1);   /* Keep the exact multi-box and half-box tie behavior. */
+    if(__builtin_expect(wx != dx, 0)) {dx -= boxSize_X * nearbyint(dx / boxSize_X);}
+    if(__builtin_expect(wy != dy, 0)) {dy -= boxSize_Y * nearbyint(dy / boxSize_Y);}
+    if(__builtin_expect(wz != dz, 0)) {dz -= boxSize_Z * nearbyint(dz / boxSize_Z);}
 #else
     (void) dx; (void) dy; (void) dz;
 #endif
 }
+
+/* Thread-local bounded chunk reservation over a shared atomic hard cap: reduces cross-core
+ * atomic contention by 256x while strictly preserving `total <= limit` with zero overshoot
+ * and refunding unused remainder on scope exit. */
+struct SrmAtomicBudgetPool {
+    std::atomic<long long> &used;
+    long long limit;
+    long long local_rem = 0;
+    static constexpr long long CHUNK = 256;
+    SrmAtomicBudgetPool(std::atomic<long long> &u, long long lim) : used(u), limit(lim) {}
+    inline bool take_one(void)
+    {
+        if(__builtin_expect(local_rem > 0, 1)) { local_rem--; return true; }
+        long long cur = used.load(std::memory_order_relaxed);
+        while(cur < limit) {
+            const long long avail = limit - cur;
+            const long long grab = (avail < CHUNK) ? avail : CHUNK;
+            if(used.compare_exchange_weak(cur, cur + grab, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                local_rem = grab - 1;
+                return true;
+            }
+        }
+        return false;
+    }
+    ~SrmAtomicBudgetPool()
+    {
+        if(local_rem > 0) { used.fetch_sub(local_rem, std::memory_order_relaxed); }
+    }
+};
+
+struct alignas(64) SrmLeafDestState {
+    long long dests;
+    int aborted;
+};
 inline int map_overlap(double dx, double dy, double dz, double hwx, double hwy, double hwz, double R)
 {
-    nearest_image(dx, dy, dz);
+    /* gx_extended_overlap_wrap_and_test wraps any separation in [-1.5*L, 1.5*L] via NEAREST_XYZ;
+     * only call multi-box nearest_image() when a separation exceeds one full box length. */
+#if !(defined(BOX_SHEARING) && (BOX_SHEARING > 1))
+    if(__builtin_expect(fabs(dx) > boxSize_X || fabs(dy) > boxSize_Y || fabs(dz) > boxSize_Z, 0)) {
+        nearest_image(dx, dy, dz);
+    }
+#endif
     return gx_extended_overlap_wrap_and_test(dx, dy, dz, hwx, hwy, hwz, R);
 }
 inline void map_separation(double dx, double dy, double dz, double hwx, double *ax, double *ay, double *az)
 {
-    nearest_image(dx, dy, dz);
+#if !(defined(BOX_SHEARING) && (BOX_SHEARING > 1))
+    if(__builtin_expect(fabs(dx) > boxSize_X || fabs(dy) > boxSize_Y || fabs(dz) > boxSize_Z, 0)) {
+        nearest_image(dx, dy, dz);
+    }
+#endif
     gx_extended_wrapped_separation(dx, dy, dz, hwx, ax, ay, az);
 }
 inline double wall_seconds(void) {return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -227,24 +276,35 @@ inline const SourceReachEntry *find_entry(const std::vector<SourceReachEntry> &v
 }
 
 /* Every other rank's top leaf whose cube meets the box (centre c, half widths hw) widened by R: f(leaf, uc, uh), which
- * returns 0 to stop the walk.  Walks the host-RAM snapshot of the replicated top-level tree only, never below a top leaf. */
-template <class F>
-void for_remote_leaves_near(const double c[3], const double hw[3], double R, F &&f)
+ * returns 0 to stop the walk. Returns false on budget cancellation. Walks the host-RAM snapshot of the
+ * replicated top-level tree only, never below a top leaf. */
+template <bool check_budget = false, class F>
+bool for_remote_leaves_near(const double c[3], const double hw[3], double R, F &&f,
+                           double deadline = -1.0, int *stop_all = nullptr)
 {
     const int n_top = (int) g_top_walk.size();
     int idx = (n_top > 0) ? 0 : -1;
+    unsigned int steps = 0;
     while(idx >= 0 && idx < n_top) {
+        if constexpr (check_budget) {
+            if(__atomic_load_n(stop_all, __ATOMIC_RELAXED)) {return false;}
+            if(deadline > 0 && (steps++ & 255) == 0 && wall_seconds() > deadline) {
+                __atomic_store_n(stop_all, 1, __ATOMIC_RELAXED);
+                return false;
+            }
+        }
         const TopTreeWalkNode &tw = g_top_walk[(size_t) idx];
         const double h = (double) tw.half_enclose;
         const int near = map_overlap(tw.center[0] - c[0], tw.center[1] - c[1],
                                      tw.center[2] - c[2], h + hw[0], h + hw[1], h + hw[2], R);
         if(tw.leaf >= 0) {
-            if(near && DomainTask[tw.leaf] != ThisTask) {if(!f(tw.leaf, tw.center, tw.half_len)) {return;}}
+            if(near && DomainTask[tw.leaf] != ThisTask) {if(!f(tw.leaf, tw.center, tw.half_len)) {break;}}
             idx = tw.sib_rel;
         } else {
             idx = near ? tw.next_rel : tw.sib_rel;
         }
     }
+    return true;
 }
 
 struct SourceReachMember {
@@ -269,6 +329,25 @@ struct SourceReachWorkItem {
     double uc[3];
     double uh;
 };
+
+/* The widest member alone can prove that the union exceeds the leaf budget.
+ * Use the true leaf half-length for hits, even though the walk prunes with enclosing bounds. */
+bool widest_member_exceeds_dest_budget(const SourceReachLeafBatch &ld, double deadline, int &stop_all, int &over_time)
+{
+    const SourceReachMember *widest = nullptr;
+    for(const auto &oct : ld.oct) {
+        if(!oct.empty() && (!widest || oct.front().test > widest->test)) {widest = &oct.front();}
+    }
+    if(!widest) {return false;}
+    const double hw[3] = {0, 0, 0};
+    long long hits = 0;
+    over_time = !for_remote_leaves_near<true>(widest->pos, hw, widest->test, [&](int, const double uc[3], double uh) -> int {
+        if(map_overlap(uc[0] - widest->pos[0], uc[1] - widest->pos[1], uc[2] - widest->pos[2],
+                       uh, uh, uh, widest->test)) {hits++;}
+        return hits <= SRM_BUILD_MAX_DESTS_PER_LEAF;
+    }, deadline, &stop_all);
+    return hits > SRM_BUILD_MAX_DESTS_PER_LEAF;
+}
 
 struct SourceReachDoubleAccum {
     int    u_leaf = -1;
@@ -509,6 +588,11 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     }
                     for_remote_leaves_near(tc, thw, chunk_reach_max, [&](int u, const double uc[3], double uh) -> int {
                         if(deadline > 0 && (++walk_visits & 255) == 0 && wall_seconds() > deadline) {over_time = 1; return 0;}
+                        if((long long) chunk_work.size() == SRM_BUILD_MAX_DESTS_PER_LEAF &&
+                           widest_member_exceeds_dest_budget(ld, deadline, stop_all, over_time)) {
+                            leaf_aborted = 1; return 0;
+                        }
+                        if(over_time) {return 0;}
                         if((long long) chunk_work.size() >= SRM_MAX_BATCH_WORK) {over_time = 1; return 0;}
                         SourceReachWorkItem wi;
                         wi.batch_leaf = 0;
@@ -523,6 +607,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     break;
                 }
                 if(over_time) {failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); break;}
+                if(leaf_aborted) {break;}
                 const long long n_work = (long long) chunk_work.size();
                 if(n_work == 0) {continue;}
 
@@ -536,7 +621,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 std::atomic<long long> chunk_hits(0);
                 int chunk_leaf_aborted = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
+#pragma omp parallel reduction(|:failed)
+#endif
+                {
+                SrmAtomicBudgetPool hit_pool(chunk_hits, SRM_BUILD_MAX_DESTS_PER_LEAF);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
 #endif
                 for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
                     if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED) ||
@@ -556,13 +646,14 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                         if(eval_leaf_octants_against_remote(ld, wi, acc.lo, acc.hi, acc.rr)) {
                             /* Each wi_idx in chunk_work has a unique u_leaf, so exceeding the leaf limit
                              * within one chunk guarantees merged.size() > SRM_BUILD_MAX_DESTS_PER_LEAF. */
-                            if(chunk_hits.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_BUILD_MAX_DESTS_PER_LEAF) {
+                            if(!hit_pool.take_one()) {
                                 __atomic_store_n(&chunk_leaf_aborted, 1, __ATOMIC_RELAXED);
                                 continue;
                             }
                             cout.push_back(acc);
                         }
                     } catch(...) {failed = 1;}
+                }
                 }
                 if(failed) {break;}
                 if(chunk_leaf_aborted) {leaf_aborted = 1; break;}
@@ -641,7 +732,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         /* Gather members into 8 octants per leaf and collect candidate remote leaves. */
         std::atomic<long long> batch_candidates(0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) reduction(|:failed, behind)
+#pragma omp parallel reduction(|:failed, behind)
+#endif
+        {
+        SrmAtomicBudgetPool cand_pool(batch_candidates, SRM_MAX_BATCH_WORK);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic)
 #endif
         for(int b = 0; b < nb; b++) {
             if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
@@ -729,11 +825,16 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 }
                 std::vector<SourceReachWorkItem> &lw = leaf_work[(size_t) b];
                 long long walk_visits = 0;
+                int over_time = 0;
                 for_remote_leaves_near(tc, thw, t_reach_max, [&](int u, const double uc[3], double uh) -> int {
                     if(deadline > 0 && (++walk_visits & 255) == 0 && wall_seconds() > deadline) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
                     }
-                    if(batch_candidates.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_MAX_BATCH_WORK) {
+                    if((long long) lw.size() == SRM_BUILD_MAX_DESTS_PER_LEAF &&
+                       widest_member_exceeds_dest_budget(ld, deadline, stop_all, over_time)) {
+                        aborted[(size_t) s] = 1; return 0;
+                    }
+                    if(over_time || !cand_pool.take_one()) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED); return 0;
                     }
                     SourceReachWorkItem wi;
@@ -744,7 +845,14 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     lw.push_back(wi);
                     return 1;
                 });
+                if(aborted[(size_t) s]) {
+                    const long long discarded = (long long) lw.size();
+                    std::vector<SourceReachWorkItem>().swap(lw);
+                    batch_candidates.fetch_sub(discarded, std::memory_order_relaxed);
+                    for(auto &oct : ld.oct) {std::vector<SourceReachMember>().swap(oct);}
+                }
             } catch(...) {failed = 1;}
+        }
         }
 
         if(failed || behind || __atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {break;}
@@ -752,12 +860,10 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         /* Flatten and evaluate candidate (leaf, remote_leaf) pairs in bounded chunks so flattening
          * does not duplicate the entire batch's candidate staging in memory. */
         std::vector<size_t> batch_first(per_thread.size(), 0);
-        std::vector<long long> leaf_dests;
-        std::vector<int> leaf_aborted;
+        std::vector<SrmLeafDestState> leaf_state;
         try {
             for(size_t tid = 0; tid < per_thread.size(); tid++) {batch_first[tid] = per_thread[tid].size();}
-            leaf_dests.assign((size_t) nb, 0);
-            leaf_aborted.assign((size_t) nb, 0);
+            leaf_state.assign((size_t) nb, SrmLeafDestState{0, 0});
         } catch(...) {
             failed = 1;
             break;
@@ -790,7 +896,12 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
             const long long n_work = (long long) batch_work.size();
             if(n_work == 0) {continue;}
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) reduction(|:failed)
+#pragma omp parallel reduction(|:failed)
+#endif
+            {
+            SrmAtomicBudgetPool entry_pool(n_entries, SRM_MAX_ENTRIES_PER_RANK);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
 #endif
             for(long long wi_idx = 0; wi_idx < n_work; wi_idx++) {
                 if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
@@ -804,29 +915,31 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                     std::vector<SourceReachEntry> &out = per_thread[0];
 #endif
                     const SourceReachWorkItem &wi = batch_work[(size_t) wi_idx];
-                    if(__atomic_load_n(&leaf_aborted[(size_t) wi.batch_leaf], __ATOMIC_RELAXED)) {continue;}
+                    SrmLeafDestState &ls = leaf_state[(size_t) wi.batch_leaf];
+                    if(__atomic_load_n(&ls.aborted, __ATOMIC_RELAXED)) {continue;}
                     const SourceReachLeafBatch &ld = batch_leaves[(size_t) wi.batch_leaf];
                     double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
                     double rr[6] = {-1, -1, -1, -1, -1, -1};
                     if(!eval_leaf_octants_against_remote(ld, wi, lo, hi, rr)) {continue;}
-                    const long long nd = __atomic_add_fetch(&leaf_dests[(size_t) wi.batch_leaf], 1LL, __ATOMIC_RELAXED);
+                    const long long nd = __atomic_add_fetch(&ls.dests, 1LL, __ATOMIC_RELAXED);
                     if(nd > SRM_BUILD_MAX_DESTS_PER_LEAF) {
-                        __atomic_store_n(&leaf_aborted[(size_t) wi.batch_leaf], 1, __ATOMIC_RELAXED);
+                        __atomic_store_n(&ls.aborted, 1, __ATOMIC_RELAXED);
                         __atomic_store_n(&any_leaf_aborted, 1, __ATOMIC_RELAXED);
                         continue;
                     }
-                    if(n_entries.fetch_add(1LL, std::memory_order_relaxed) + 1LL > SRM_MAX_ENTRIES_PER_RANK) {
+                    if(!entry_pool.take_one()) {
                         failed = 1; __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED);
                         continue;
                     }
                     out.push_back(finalize_source_reach_entry(ld.t_leaf, wi.u_leaf, lo, hi, rr));
                 } catch(...) {failed = 1;}
             }
+            }
         }
         std::vector<std::vector<SourceReachWorkItem>>().swap(leaf_work);
         if(!failed && !behind && any_leaf_aborted) {
             for(int b = 0; b < nb; b++) {
-                if(leaf_aborted[(size_t) b]) {aborted[(size_t) (s_start + b)] = 1;}
+                if(leaf_state[(size_t) b].aborted) {aborted[(size_t) (s_start + b)] = 1;}
             }
             long long removed = 0;
             for(size_t tid = 0; tid < per_thread.size(); tid++) {
@@ -1335,14 +1448,13 @@ void source_reach_map_build(int usable)
                    volume-aborted cold call, require g_vol_censored_release_backoff consecutive mapped trees with
                    !(saved > g_B_all) before releasing the latch, then clear g_E_nogain to 0.0 (not the truncated
                    g_E_off_last) so the next unmapped tree runs without the time-budget cold probe and re-enables the map
-                   whenever real unmapped imbalance exceeds g_B_all. Hard memory-safety envelope aborts (>256 MiB or
-                   INT_MAX overflow) stay armed independently in ghost_exchange.cc and back off the next release. */
+                   whenever real unmapped imbalance exceeds g_B_all. Hard memory-safety envelope aborts stay armed
+                   independently in ghost_exchange.cc and back off the next release. */
                 if(g_off_vol_censored && g_B_all > DMAX(2.0 * g_tb_all, 4.0)) {
                     /* the map's own cost per tree is beyond twice the tree build and several seconds, which no unmeasured
                        baseline can justify (`saved` is extrapolated from that baseline, so it has no say): release on the
-                       first expensive tree (initial backoff of 4), and honor the exponential backoff if repeat >256 MiB
-                       floods prove unmapped trees still abort so persistent flooding runs cannot oscillate */
-                    const int cost_thresh = (g_vol_censored_release_backoff <= 4)
+                       first expensive tree, then honor the backoff if repeated envelope floods abort later probes. */
+                    const int cost_thresh = (g_vol_censored_release_backoff <= SRM_RELEASE_INITIAL)
                                                 ? 1
                                                 : std::min(g_vol_censored_release_backoff, 16);
                     g_vol_censored_nogain_trees++;
@@ -1390,7 +1502,7 @@ void source_reach_map_build(int usable)
             g_E_off_last = g_E_tree; g_n_off_last = g_n_tree;
             g_off_censored = g_cur_censored; g_off_vol_censored = g_cur_vol_censored;
             if(!g_cur_vol_censored) {
-                g_vol_censored_release_backoff = 4;
+                g_vol_censored_release_backoff = SRM_RELEASE_INITIAL;
                 g_vol_censored_released = 0;
             }
         }
@@ -1515,10 +1627,9 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
              * same tree (setting g_map_this_tree = 1), bypassing the unmapped tree-close path.
              * Set g_off_vol_censored here so subsequent mapped trees never drop g_wanted using
              * this truncated (or zero) unmapped baseline until an uncensored off-rate exists.
-             * If a volume abort re-triggers after an earlier release (g_E_nogain >= 0), quadruple
-             * the release backoff (up to 1024 trees) so persistent flooding runs do not oscillate. */
-            if(g_vol_censored_released && g_vol_censored_release_backoff < 1024) {
-                g_vol_censored_release_backoff = std::min(1024, g_vol_censored_release_backoff * 4);
+             * Increase the delay after another volume-aborted probe to avoid repeatedly rebuilding the map. */
+            if(g_vol_censored_released && g_vol_censored_release_backoff < SRM_RELEASE_MAX) {
+                g_vol_censored_release_backoff = std::min(SRM_RELEASE_MAX, g_vol_censored_release_backoff * SRM_RELEASE_FACTOR);
             }
             g_vol_censored_released = 0;
             g_off_vol_censored = 1;

@@ -64,6 +64,7 @@
 #include "gravtree_opening.h"   /* shared opening predicate (cell/AABB variant) */
 #include "gravtree_moment_kernel.h"  /* shared node-moment CONSTRUCTION SSOT (add_particle/finalize) */
 #include "let_wire_source.h"    /* shared leaf moment and source helpers */
+#include "gravtree_treecol_pixels.h"
 
 #include "gpu_pseudo_update.h"  /* gpu_mirror_publish_imported_batch, gpu_set_soa_nextnode */
 #include "forcetree.h"          /* force_tree_grow_foreign_storage */
@@ -94,10 +95,10 @@ static void let_collect_owned_topleaves(std::vector<int> &out)
  * (TREE_NODE_WIDENING_DELTA over the undilated drift factor), evaluated over the tree's expected
  * lifetime; vmax already carries each member's own dilation.  Used ONLY to decide essentiality: the
  * node itself ships at its true build-time size, and the receiver widens it the ordinary way. */
-static double let_node_len_over_tree_lifetime(int no, double len)
+static double let_node_len_over_tree_lifetime(const extNODE &extnode, double len)
 {
     if(tree_lifetime_dti() <= 0) {return len;}
-    return len + TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, tree_lifetime_drift());
+    return len + TREE_NODE_WIDENING_DELTA((double) extnode.vmax, tree_lifetime_drift());
 }
 
 
@@ -1434,12 +1435,11 @@ struct LETSourceQuery {
     int n_sink;
 };
 
-static LETSourceQuery let_source_node_query(int no)
+static LETSourceQuery let_source_node_query(const NODE &node, const extNODE &extnode)
 {
-    const auto &node = Nodes[no];
     LETSourceQuery q = {{(double) node.center[0], (double) node.center[1], (double) node.center[2]},
                         {(double) node.u.d.s[0], (double) node.u.d.s[1], (double) node.u.d.s[2]},
-                        let_node_len_over_tree_lifetime(no, (double) node.len),
+                        let_node_len_over_tree_lifetime(extnode, (double) node.len),
                         (double) node.u.d.mass, (double) node.maxsoft, 0};
 #if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
     q.n_sink = node.N_SINK;
@@ -2403,6 +2403,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * their bitflags outright and so carry none already.) */
     w->node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
     w->extnode = Extnodes[no];
+    const int source_nextnode = w->node.u.d.nextnode;
     /* Edge pointers default to the subtree-exit marker; EMIT overwrites sibling with a
      * wire index (or an encoded terminator resolved by RELABEL) and nextnode with the
      * first shipped child's wire index when this node is opened-into. */
@@ -2423,16 +2424,15 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * that means "the import is short", and would ship it without the leaf identity the receiver
      * restores -- so the same particle would be softened and AGS-symmetrized differently depending
      * on which side of the prune it fell. */
-    if(!(Nodes[no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
+    if(!(w->node.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
         /* This single-particle source-tree node is shipped as a multipole, so the receiver
          * must consume it as a real foreign leaf.  Recover the underlying particle from the
-         * ORIGINAL Nodes[no] (its nextnode is that particle; w->node is a copy whose nextnode was
-         * already overwritten to LET_WIRE_EXIT) and tag the wire with the same leaf identity as the
+         * saved source nextnode and tag the wire with the same leaf identity as the
          * synthesized-leaf path.  Hard-check the child is a real particle (p < TreeParticleSlots); if not, the
          * tree is malformed -- ship it as a truncated aggregate so the receiver treats it as
          * terminal and surfaces it, rather than mis-routing a non-particle as a leaf. */
-        int p = Nodes[no].u.d.nextnode;
+        const int p = source_nextnode;
         if(p >= 0 && p < particle_slots)
         {
             w->leaf_tag = LET_LEAF_TAG_REAL_LEAF;
@@ -2458,7 +2458,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
 
     /* Multi-particle node: check essential-for-R to decide whether to recurse into children or
      * stop here as a truncated multipole. */
-    const LETSourceQuery q = let_source_node_query(no);
+    const LETSourceQuery q = let_source_node_query(w->node, w->extnode);
     int my_opener = -1;
     const int is_essential = let_node_essential_for_rank(pk, q.cen[0], q.cen[1], q.cen[2], q.com[0], q.com[1], q.com[2],
                                                          q.len, q.mass, q.soft, q.n_sink, hint_leaf, &my_opener);
@@ -2493,7 +2493,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * next-child wire-idx (last child's sibling = sentinel = "exit subtree"). */
     int first_child_wire_idx = -1;
     int last_child_wire_idx = -1;
-    int child = Nodes[no].u.d.nextnode;
+    int child = source_nextnode;
     while(child != sib_terminator && child >= 0)
     {
         int next_child;
@@ -3076,9 +3076,8 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
 
 #ifndef SUBFIND   /* see the top-leaf branch in let_pack_topleaves */
 /* The essentiality pack_recurse decides for a node, decided for a top leaf before any of it ships. */
-static int let_topleaf_essential(struct LETPackContext *pk, int no, int *opener_out)
+static int let_topleaf_essential(struct LETPackContext *pk, const LETSourceQuery &q, int *opener_out)
 {
-    const LETSourceQuery q = let_source_node_query(no);
     return let_node_essential_for_rank(pk, q.cen[0], q.cen[1], q.cen[2], q.com[0], q.com[1], q.com[2],
                                        q.len, q.mass, q.soft, q.n_sink, -1, opener_out);
 }
@@ -3105,8 +3104,27 @@ struct LETSendBuffers {
     }
 };
 
+struct LETRunWireBuf {
+    unsigned char *kinds, *payload;
+    size_t kinds_cap, payload_cap;
+    LETSubtreeHeader *hdr;
+    int hcap;
+
+    size_t bytes() const {return kinds_cap + payload_cap + (size_t) hcap * sizeof(LETSubtreeHeader);}
+
+    void release()
+    {
+        free(kinds);
+        free(payload);
+        free(hdr);
+        *this = {};
+    }
+};
+
 static std::vector<LETSendBuffers> let_send_pool;
 static size_t let_send_pool_bytes = 0;
+static std::vector<LETRunWireBuf> g_run_wire_pool;
+static size_t g_run_wire_pool_bytes = 0;
 extern "C" int gizmo_gpu_register_let_pool_cleanup(void (*release)());
 
 static void let_pack_release_all()
@@ -3114,6 +3132,9 @@ static void let_pack_release_all()
     for(auto &slot : let_send_pool) {slot.release();}
     std::vector<LETSendBuffers>().swap(let_send_pool);
     let_send_pool_bytes = 0;
+    for(auto &rb : g_run_wire_pool) {rb.release();}
+    std::vector<LETRunWireBuf>().swap(g_run_wire_pool);
+    g_run_wire_pool_bytes = 0;
 }
 
 #ifndef SUBFIND
@@ -3128,7 +3149,7 @@ static void let_build_source_ranges(LETSourceRange *ranges, const int *leaves, i
         const auto &node = Nodes[no];
         r.can_prune = (node.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) && node.u.d.mass > 0;
         if(!r.can_prune) {return;}
-        const LETSourceQuery q = let_source_node_query(no);
+        const LETSourceQuery q = let_source_node_query(node, Extnodes[no]);
         auto &b = r.bounds;
         b.max_len = q.len;
         b.max_mass = q.mass;
@@ -3198,11 +3219,12 @@ static bool let_source_range_closed(LETPackContext *pk, const LETSourceBounds &b
 static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleaves, int k0, int k1,
                               struct LETNodeWire **out_buf, int *out_capacity,
                               struct LETSubtreeHeader **out_hdr_buf, int *out_hdr_capacity, int *out_hdr_count,
-                              struct let_stream_encoder *enc = NULL, const LETSourceRange *source_ranges = NULL)
+                              struct let_stream_encoder *enc = NULL, const LETSourceRange *source_ranges = NULL,
+                              bool use_compact_cache = true)
 {
     int count = 0;
     int hdr_count = 0;
-    pk->stream_compact_cache = (enc != NULL && out_buf == &pk->scratch && g_let_leaf_cache.wire_bytes != NULL) ? 1 : 0;
+    pk->stream_compact_cache = (use_compact_cache && enc != NULL && out_buf == &pk->scratch && g_let_leaf_cache.wire_bytes != NULL) ? 1 : 0;
     pk->compact_cache_oom = 0;
     /* Pack each of OUR topleaves' subtrees independently, entering pack_recurse from the
      * topleaf with sib_terminator = topleaf.sibling (topleaves already in R's domain are R's
@@ -3233,9 +3255,10 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
 #endif
         if(enc) {count = 0;}   /* streaming mode reuses out_buf[0..) per topleaf while L2/L3 hot */
         const int i = own_topleaves[k++];
-        int topleaf_no = DomainNodeIndex[i];
-        int subtree_root = Nodes[topleaf_no].u.d.nextnode;
-        int sib_term = Nodes[topleaf_no].u.d.sibling;
+        const int topleaf_no = DomainNodeIndex[i];
+        const NODE &topleaf = Nodes[topleaf_no];
+        int subtree_root = topleaf.u.d.nextnode;
+        int sib_term = topleaf.u.d.sibling;
 
         /* Record wire offset BEFORE this topleaf's pack, so we can emit a
          * subtree header covering [wire_offset, *count) on the way out. */
@@ -3249,6 +3272,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
         int last_child_wire_idx  = -1;
         int child = subtree_root;
         int topleaf_opener = -1;
+        LETCoverFrontier topleaf_frontier;
 #ifndef SUBFIND
         /* A multi-particle top leaf that no target in R's cover would open needs none of its children on R, and R
            already holds the top leaf itself, with this rank's moments, from the top-leaf moment exchange: ship nothing.
@@ -3257,14 +3281,16 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
            present, and a walk that opens it -- the copy having gone stale since this build -- records the import as
            short and is repaired, as at any other truncated node.  Not done with SUBFIND, whose potential walk opens by
            its own test and uses a truncated node as it finds it, so there every top leaf keeps its children. */
-        if((Nodes[topleaf_no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) && Nodes[topleaf_no].u.d.mass > 0
-           && !let_topleaf_essential(pk, topleaf_no, &topleaf_opener)) {if(pk->pack_oom) goto pack_oom_bail; continue;}   /* a massless top leaf with particles still ships, so R's check at install sees it redirected, as before */
-        if(pk->pack_oom) goto pack_oom_bail;
-#endif
-        LETCoverFrontier topleaf_frontier;
-        if(topleaf_opener >= 0) {
-            let_init_cover_frontier(topleaf_frontier, let_source_node_query(topleaf_no));
+        if((topleaf.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) && topleaf.u.d.mass > 0) {
+            const LETSourceQuery q = let_source_node_query(topleaf, Extnodes[topleaf_no]);
+            if(!let_topleaf_essential(pk, q, &topleaf_opener)) {
+                if(pk->pack_oom) {goto pack_oom_bail;}
+                continue;
+            }
+            if(topleaf_opener >= 0) {let_init_cover_frontier(topleaf_frontier, q);}
         }
+        if(pk->pack_oom) {goto pack_oom_bail;}
+#endif
         const LETCoverFrontierScope frontier_scope(topleaf_opener >= 0 ? &topleaf_frontier : NULL);
         while(child != sib_term && child >= 0)
         {
@@ -3410,8 +3436,10 @@ static int g_pack_dest_n = 0;
 
 /* A run of own top leaves packed for one destination, kept until the destination's runs are joined. */
 struct LETPackRun {
-    int r, k0, k1, n, cap, hcnt, hcap, failed;
-    struct LETNodeWire *buf;
+    int dest, k0, k1, n, hcnt, hcap, failed, leased_pool;
+    int record_offset, header_offset;
+    size_t payload_offset, payload_bytes, kinds_cap, payload_cap;
+    unsigned char *kinds, *payload;
     struct LETSubtreeHeader *hdr;
 };
 
@@ -3445,9 +3473,9 @@ static std::vector<int> let_pack_run_bounds(int n_workers, int n_dests, const in
 
 /* Pack a chosen subset of destinations as runs of own top leaves across all workers (used both when fewer
  * destinations than workers exist and when one or more outlier destinations would otherwise dominate a single
- * worker thread in the per-destination loop). Covers are built per destination in parallel, runs are packed in
- * parallel against them, then each destination's runs are joined in top-leaf order -- each run's links and
- * header offsets shifted by the records before it -- and encoded. Returns 1 if run-split setup succeeded and
+ * worker thread in the per-destination loop). Runs are packed and encoded in parallel against the
+ * destination covers. Prefix offsets place each fragment in top-leaf order and rebase its links
+ * and headers as it is copied into the final stream. Returns 1 if run-split setup succeeded and
  * the pack ran (with done_flags[r] set to 1 for each destination that finished cleanly, and 0 for any optional
  * split destination left for the streaming fallback); returns 0 if setup allocations failed before packing began. */
 static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_dest_in,
@@ -3473,19 +3501,24 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         g_pack_dest = nd; g_pack_dest_n = n_dest_in;
     }
     std::vector<struct LETPackRun> runs;
-    std::vector<int> dest_slot;
+    std::vector<long long> first_run;
     try
     {
         const std::vector<int> bounds = let_pack_run_bounds(n_workers, n_dest_in, own_topleaves, n_own);
         const int per_dest = (int) bounds.size() - 1;
         runs.reserve((size_t) n_dest_in * (size_t) per_dest);
+        first_run.resize((size_t) n_dest_in + 1);
         for(int d = 0; d < n_dest_in; d++) {
+            first_run[d] = (long long) runs.size();
             if(native && !native[dests_in[d]].replay) {continue;}
-            for(int c = 0; c < per_dest; c++)
-                {if(bounds[(size_t) c + 1] > bounds[(size_t) c]) {struct LETPackRun x = {}; x.r = dests_in[d]; x.k0 = bounds[(size_t) c]; x.k1 = bounds[(size_t) c + 1]; runs.push_back(x);}}
+            for(int c = 0; c < per_dest; c++) {
+                if(bounds[c + 1] <= bounds[c]) {continue;}
+                LETPackRun x = {};
+                x.dest = d; x.k0 = bounds[c]; x.k1 = bounds[c + 1];
+                runs.push_back(x);
+            }
         }
-        dest_slot.assign((size_t) NTask, -1);
-        for(int d = 0; d < n_dest_in; d++) {dest_slot[(size_t) dests_in[d]] = d;}
+        first_run[n_dest_in] = (long long) runs.size();
     }
     catch(const std::bad_alloc &)
     {
@@ -3509,10 +3542,21 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         for(int d = 0; d < n_dest_in; d++) {if(g_pack_dest[d].pack_oom) {g_let_pack_oom = 1;}}
     }
 
+    const long long n_runs = (long long) runs.size();
+    if(n_runs <= 0) {return 1;}
+    /* Lease persistent per-run wire buffers (when available and not optional_split) to eliminate
+     * ~144 x 10 geometric reallocs + GB-scale page faults on every fat-rank tree build. */
+    const bool use_run_pool = (!optional_split && !let_send_pool.empty());
+    if(use_run_pool && (long long) g_run_wire_pool.size() < n_runs)
+    {
+        try {g_run_wire_pool.resize((size_t) n_runs, LETRunWireBuf{});}
+        catch(const std::bad_alloc &) {}
+    }
+    const long long run_pool_n = use_run_pool ? (long long) g_run_wire_pool.size() : 0LL;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
-    for(int u = 0; u < (int) runs.size(); u++)
+    for(long long u = 0; u < n_runs; u++)
     {
 #ifdef _OPENMP
         struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
@@ -3520,11 +3564,36 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
         struct LETPackRun &x = runs[u];
-        const struct LETPackContext *dc = &g_pack_dest[dest_slot[(size_t) x.r]];
-        if(dc->pack_oom) {x.n = 0; x.hcnt = 0; x.failed = 1; continue;}
+        const struct LETPackContext *dc = &g_pack_dest[x.dest];
+        if(dc->pack_oom) {x.failed = 1; continue;}
         const int oom_before = pk->pack_oom;
         const long long open_before = pk->open_evals;
         if(optional_split) {pk->pack_oom = 0;}
+        if(u < run_pool_n)
+        {
+            x.leased_pool = 1;
+            LETRunWireBuf &rb = g_run_wire_pool[(size_t) u];
+            if(rb.kinds)
+            {
+                free(pk->wire_kinds);
+                let_wire_note_delta(pk, (long long) rb.kinds_cap - (long long) pk->wire_kinds_cap);
+                pk->wire_kinds = rb.kinds; pk->wire_kinds_cap = rb.kinds_cap;
+                rb.kinds = NULL; rb.kinds_cap = 0;
+            }
+            if(rb.payload)
+            {
+                free(pk->wire_payload);
+                let_wire_note_delta(pk, (long long) rb.payload_cap - (long long) pk->wire_payload_cap);
+                pk->wire_payload = rb.payload; pk->wire_payload_cap = rb.payload_cap;
+                rb.payload = NULL; rb.payload_cap = 0;
+            }
+            if(rb.hdr)
+            {
+                x.hdr = rb.hdr; x.hcap = rb.hcap;
+                let_wire_note_delta(pk, (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader));
+                rb.hdr = NULL; rb.hcap = 0;
+            }
+        }
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
         const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
@@ -3535,13 +3604,22 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         pk->cover_max_depth = dc->cover_max_depth;
         pk->cover_balanced_off = dc->cover_balanced_off;
         pk->last_open_leaf = -1;
-        x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &x.buf, &x.cap, &x.hdr, &x.hcap, &x.hcnt, NULL, source_ranges);
+        struct let_stream_encoder enc;
+        let_stream_encoder_init(&enc);
+        /* Reuse the pre-encoded compact leaf wire cache directly in streaming mode (thread-safe wait-free). */
+        x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &pk->scratch, &pk->scratch_cap,
+                                &x.hdr, &x.hcap, &x.hcnt, &enc, source_ranges, /*use_compact_cache=*/true);
+        x.payload_bytes = enc.payload_bytes;
+        std::swap(x.kinds, pk->wire_kinds);
+        std::swap(x.payload, pk->wire_payload);
+        std::swap(x.kinds_cap, pk->wire_kinds_cap);
+        std::swap(x.payload_cap, pk->wire_payload_cap);
         if(open_tests_out && open_tests_out->size() == (size_t) NTask)
         {
 #ifdef _OPENMP
 #pragma omp atomic update
 #endif
-            (*open_tests_out)[(size_t) x.r] += pk->open_evals - open_before;
+            (*open_tests_out)[(size_t) dests_in[x.dest]] += pk->open_evals - open_before;
         }
         x.failed = pk->pack_oom ? 1 : 0;
         if(optional_split) {pk->pack_oom = oom_before;}
@@ -3552,7 +3630,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         pk->last_open_leaf = own_hint;
     }
 
-    /* join each destination's runs in top-leaf order (runs are listed destination by destination, in order), then encode */
+    /* Prefix sums over each destination's contiguous runs determine the disjoint copy ranges. */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
@@ -3567,60 +3645,190 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         if(native && !native[r].replay) {continue;}
         const int oom_before = pk->pack_oom;
         if(optional_split) {pk->pack_oom = 0;}
-        int total = 0, htotal = 0, failed = g_pack_dest[d].pack_oom ? 1 : 0;
-        for(const struct LETPackRun &x : runs) {if(x.r == r) {total += x.n; htotal += x.hcnt; failed |= x.failed;}}
-        int hcap = 0;
-        if(!failed && total > 0) {grow_wire_buf(pk, &pk->scratch, total, &pk->scratch_cap); grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal, &hcap);}
-        failed |= pk->pack_oom;
-        int base = 0, hbase = 0;
-        for(const struct LETPackRun &x : runs)
-        {
-            if(x.r != r || failed) {continue;}
-            for(int w = 0; w < x.n; w++)
-            {
-                struct LETNodeWire &rec = x.buf[w];
-                if(rec.node.u.d.nextnode >= 0) {rec.node.u.d.nextnode += base;}
-                if(rec.node.u.d.sibling  >= 0) {rec.node.u.d.sibling  += base;}
-                pk->scratch[base + w] = rec;
+        int total = 0, htotal = 0, units = 0;
+        size_t payload_bytes = 0;
+        bool failed = g_pack_dest[d].pack_oom || pk->pack_oom;
+        for(long long u = first_run[d]; u < first_run[d + 1] && !failed; u++) {
+            LETPackRun &x = runs[u];
+            if(x.failed) {failed = true; break;}
+            if(x.n > INT_MAX - total || x.hcnt > INT_MAX - htotal || x.payload_bytes > SIZE_MAX - payload_bytes) {
+                pk->pack_oom = 1;
+                failed = true;
+                break;
             }
-            for(int h = 0; h < x.hcnt; h++) {struct LETSubtreeHeader hd = x.hdr[h]; hd.wire_offset += base; send_hdr_per_rank[r][hbase + h] = hd;}
-            base += x.n; hbase += x.hcnt;
+            x.record_offset = total;
+            x.header_offset = htotal;
+            x.payload_offset = payload_bytes;
+            total += x.n;
+            htotal += x.hcnt;
+            payload_bytes += x.payload_bytes;
         }
-        const long long units = (failed || total == 0) ? (failed ? -1 : 0) : let_wire_encode_destination(pk, pk->scratch, total, &send_per_rank[r]);
-        if(units < 0)
-        {
-            if(send_per_rank[r])     {free(send_per_rank[r]);     send_per_rank[r]     = NULL;}
-            if(optional_split && send_hdr_per_rank[r])
-            {
+        int hcap = 0;
+        LETSendBuffers *slot = let_send_pool.empty() ? NULL : &let_send_pool[(size_t) r];
+        if(!failed && total > 0) {
+            if(payload_bytes > SIZE_MAX - (size_t) total - (LET_WIRE_UNIT_BYTES - 1)) {
+                pk->pack_oom = 1;
+            } else {
+                const size_t bytes = (size_t) total + payload_bytes;
+                const size_t needed_units = (bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES;
+                if(needed_units > (size_t) INT_MAX) {
+                    printf("LET pack: rank %d's import for one destination encodes to %g GB, beyond what one exchange can carry.\n",
+                           ThisTask, (double) bytes / 1e9);
+                    pk->pack_oom = 1;
+                } else {
+                    if(slot) {
+                        slot->leased = true;
+                        hcap = slot->header_cap;
+                        if(hcap > 0) {let_wire_note_delta(pk, (long long) hcap * (long long) sizeof(struct LETSubtreeHeader));}
+                        send_hdr_per_rank[r] = slot->headers;
+                        slot->headers = NULL;
+                        slot->header_cap = 0;
+                    }
+                    grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal, &hcap);
+                    if(slot) {slot->header_cap = send_hdr_per_rank[r] ? hcap : 0;}
+                    if(!pk->pack_oom) {
+                        const size_t padded_bytes = needed_units * LET_WIRE_UNIT_BYTES;
+                        if(slot && slot->payload) {
+                            if(slot->payload_cap >= padded_bytes) {
+                                send_per_rank[r] = slot->payload;
+                                slot->payload = NULL;
+                                let_wire_note_delta(pk, (long long) slot->payload_cap);
+                            } else {
+                                unsigned char *np = (unsigned char *) realloc(slot->payload, padded_bytes);
+                                if(!np) {
+                                    if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream realloc failed (%g MB)\n", (double) padded_bytes / (1024.0 * 1024.0));}
+                                    pk->wire_failed_bytes += (long long) padded_bytes;
+                                    pk->pack_oom = 1;
+                                } else {
+                                    send_per_rank[r] = np;
+                                    slot->payload = NULL;
+                                    slot->payload_cap = padded_bytes;
+                                    let_wire_note_delta(pk, (long long) padded_bytes);
+                                }
+                            }
+                        } else {
+                            send_per_rank[r] = (unsigned char *) malloc(padded_bytes);
+                            if(!send_per_rank[r]) {
+                                if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream malloc failed (%g MB)\n", (double) padded_bytes / (1024.0 * 1024.0));}
+                                pk->wire_failed_bytes += (long long) padded_bytes;
+                                pk->pack_oom = 1;
+                            } else {
+                                if(slot) {slot->payload_cap = padded_bytes;}
+                                let_wire_note_delta(pk, (long long) padded_bytes);
+                            }
+                        }
+                        if(!pk->pack_oom && send_per_rank[r]) {
+                            memset(send_per_rank[r] + bytes, 0, padded_bytes - bytes);
+                            units = (int) needed_units;
+                        }
+                    }
+                }
+            }
+        }
+        failed |= pk->pack_oom != 0;
+        if(failed) {
+            if(slot && slot->leased) {
+                if(send_hdr_per_rank[r]) {
+                    let_wire_note_delta(pk, -((long long) hcap * (long long) sizeof(struct LETSubtreeHeader)));
+                    slot->headers = send_hdr_per_rank[r];
+                    slot->header_cap = hcap;
+                    send_hdr_per_rank[r] = NULL;
+                }
+                if(send_per_rank[r]) {
+                    let_wire_note_delta(pk, -((long long) slot->payload_cap));
+                    slot->payload = send_per_rank[r];
+                    send_per_rank[r] = NULL;
+                }
+                slot->leased = false;
+            } else if(optional_split && send_hdr_per_rank[r]) {
                 let_wire_note_delta(pk, -((long long) hcap * (long long) sizeof(struct LETSubtreeHeader)));
                 free(send_hdr_per_rank[r]); send_hdr_per_rank[r] = NULL;
             }
             total = 0; htotal = 0;
-        }
-        else if(done_flags)
-        {
+        } else if(done_flags) {
             done_flags[r] = 1;
         }
         send_count[r] = total;
-        send_units[r] = (units > 0) ? (int) units : 0;
+        send_units[r] = units;
         send_hdr_count[r] = htotal;
-        /* this destination's runs are no longer needed: free them now, so the joined copy and the runs of every destination
-         * are not all held at once.  Their growth went on the ledgers of the workers that packed them; the release goes on
-         * this worker's, and the ledgers are summed after the pack. */
-        for(struct LETPackRun &x : runs)
-        {
-            if(x.r != r) {continue;}
-            let_wire_note_delta(pk, -((long long) x.cap * (long long) sizeof(struct LETNodeWire)
-                                    + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader)));
-            free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
-        }
         if(optional_split) {pk->pack_oom = oom_before;}
+    }
+
+    struct let_stream_encoder layout;
+    let_stream_encoder_init(&layout);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(n_runs > 1)
+#endif
+    for(long long u = 0; u < n_runs; u++) {
+        LETPackRun &x = runs[u];
+        const int r = dests_in[x.dest];
+        if(send_units[r] > 0 && x.n > 0) {
+            unsigned char *const stream = send_per_rank[r];
+            memcpy(stream + x.record_offset, x.kinds, (size_t) x.n);
+            unsigned char *payload = stream + send_count[r] + x.payload_offset;
+            memcpy(payload, x.payload, x.payload_bytes);
+            if(x.record_offset > 0) {
+                for(int k = 0; k < x.n; k++) {
+                    const int kind = x.kinds[k];
+                    for(size_t off : {layout.sib_off[kind], layout.next_off[kind]}) {
+                        if(off == (size_t) -1) {continue;}
+                        int link;
+                        memcpy(&link, payload + off, sizeof(link));
+                        if(link >= 0) {
+                            link += x.record_offset;
+                            memcpy(payload + off, &link, sizeof(link));
+                        }
+                    }
+                    payload += layout.kind_bytes[kind];
+                }
+            }
+            for(int h = 0; h < x.hcnt; h++) {
+                LETSubtreeHeader hd = x.hdr[h];
+                hd.wire_offset += x.record_offset;
+                send_hdr_per_rank[r][x.header_offset + h] = hd;
+            }
+        }
+#ifdef _OPENMP
+        struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
+#else
+        struct LETPackContext *pk = &g_pack_ctx[0];
+#endif
+        let_wire_note_delta(pk, -((long long) x.kinds_cap + (long long) x.payload_cap
+                                + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader)));
+        if(x.leased_pool) {
+            LETRunWireBuf &rb = g_run_wire_pool[(size_t) u];
+            rb.kinds = x.kinds; rb.kinds_cap = x.kinds_cap;
+            rb.payload = x.payload; rb.payload_cap = x.payload_cap;
+            rb.hdr = x.hdr; rb.hcap = x.hcap;
+            x.kinds = NULL; x.payload = NULL; x.hdr = NULL;
+            x.kinds_cap = 0; x.payload_cap = 0; x.hcap = 0;
+        } else {
+            free(x.kinds); free(x.payload); free(x.hdr);
+        }
+    }
+    if(run_pool_n > 0) {
+        bool any_oom = (g_let_pack_oom != 0);
+        for(int t = 0; t < g_pack_ctx_n && !any_oom; t++) {
+            if(g_pack_ctx[t].pack_oom) {any_oom = true;}
+        }
+        const size_t large_run_cap = 1280ULL * 1024 * 1024;
+        const size_t run_pool_cap = (NTask <= 8 && gizmo_tree_speculative_grow_fits(large_run_cap, 0))
+                                    ? large_run_cap : (256ULL * 1024 * 1024);
+        g_run_wire_pool_bytes = 0;
+        for(size_t u = 0; u < g_run_wire_pool.size(); u++) {
+            LETRunWireBuf &rb = g_run_wire_pool[u];
+            const size_t bytes = rb.bytes();
+            if(any_oom || bytes > run_pool_cap - g_run_wire_pool_bytes) {
+                rb.release();
+            } else {
+                g_run_wire_pool_bytes += bytes;
+            }
+        }
     }
     if(optional_split)
     {
-        /* Always release split-only join scratch and destination covers before the
-         * whole-destination streaming loop runs (both for any failed retries and so
-         * unsplit destinations do not compete with full-destination scratch). */
+        /* Release split scratch and destination covers before the whole-destination
+         * streaming loop handles fallback and unsplit destinations. */
         for(int t = 0; t < g_pack_ctx_n; t++)
         {
             struct LETPackContext *pk = &g_pack_ctx[t];
@@ -6572,42 +6780,88 @@ static int let_header_target(const struct LETSubtreeHeader *h, int rcount, int *
  * usable headers must come in increasing, non-overlapping order, as pack writes them.  Returns 0 on a
  * malformed stream or contradictory headers. */
 static int let_wire_plan_stream(const unsigned char *stream, int rcount, int runits, int slot_base, int sender,
-                                const struct LETSubtreeHeader *hdrs, int hcount, std::vector<struct let_decode_block> &blocks)
+                                const struct LETSubtreeHeader *hdrs, int hcount, std::vector<struct let_decode_block> &blocks,
+                                int allow_omp = 0)
 {
     const size_t span = (size_t) runits * LET_WIRE_UNIT_BYTES;
     if(rcount <= 0 || runits < 0 || (size_t) rcount > span) {return 0;}
     const struct let_wire_kind_sizes ks = let_wire_build_kind_sizes();
-    size_t off = (size_t) rcount;   /* the records follow the kind bytes; off <= span throughout */
-    int pos = 0;                    /* first record not yet cut into a block */
-    /* cut records [pos, end) into blocks of one context */
-    auto cut = [&](int end, int lo, int hi, int exit_to) -> int {
+    /* First cut the header intervals into block descriptors (no per-record byte scan yet). */
+    const size_t base_idx = blocks.size();
+    auto fail_plan = [&]() -> int { blocks.resize(base_idx); return 0; };
+    int pos = 0;
+    auto push_cuts = [&](int end, int lo, int hi, int exit_to) {
         for(int j0 = pos; j0 < end; j0 += LET_DECODE_BLOCK_RECORDS)
         {
             const int j1 = (end - j0 > LET_DECODE_BLOCK_RECORDS) ? j0 + LET_DECODE_BLOCK_RECORDS : end;
-            const size_t blk_start = off;
-            for(int j = j0; j < j1; j++)
-            {
-                const int k = (int) stream[j];
-                const size_t sz = (k >= LET_WIRE_KIND_FULL && k < LET_WIRE_KIND_COUNT) ? (size_t) ks.bytes[k] : 0;
-                if(sz == 0 || sz > span - off) {return 0;}
-                off += sz;
-            }
-            blocks.push_back({stream, stream + blk_start, stream + off, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
+            blocks.push_back({stream, NULL, NULL, sender, rcount, j0, j1, slot_base, lo, hi, exit_to});
         }
         pos = end;
-        return 1;
     };
     for(int hh = 0; hh < hcount; hh++)
     {
         int topleaf_no, exit_to;
         if(!let_header_target(&hdrs[hh], rcount, &topleaf_no, &exit_to)) {continue;}
-        if(hdrs[hh].wire_offset < pos) {return 0;}
-        if(!cut(hdrs[hh].wire_offset, 0, rcount, LET_WIRE_EXIT)) {return 0;}
-        if(!cut(hdrs[hh].wire_offset + hdrs[hh].count, hdrs[hh].wire_offset, hdrs[hh].wire_offset + hdrs[hh].count, exit_to)) {return 0;}
+        if(hdrs[hh].wire_offset < pos) {return fail_plan();}
+        push_cuts(hdrs[hh].wire_offset, 0, rcount, LET_WIRE_EXIT);
+        push_cuts(hdrs[hh].wire_offset + hdrs[hh].count, hdrs[hh].wire_offset, hdrs[hh].wire_offset + hdrs[hh].count, exit_to);
     }
-    if(!cut(rcount, 0, rcount, LET_WIRE_EXIT)) {return 0;}
-    if(span - off >= LET_WIRE_UNIT_BYTES) {return 0;}
-    for(size_t q = off; q < span; q++) {if(stream[q]) {return 0;}}
+    push_cuts(rcount, 0, rcount, LET_WIRE_EXIT);
+    const size_t n_new = blocks.size() - base_idx;
+    if(allow_omp && rcount >= 16384 && n_new >= 32)
+    {
+        std::vector<size_t> blk_len(n_new, 0);
+        int any_bad = 0;
+        const long long n_new_ll = (long long) n_new;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:any_bad)
+#endif
+        for(long long bi = 0; bi < n_new_ll; bi++)
+        {
+            const struct let_decode_block &b = blocks[base_idx + (size_t) bi];
+            size_t len = 0;
+            int local_bad = 0;
+            for(int j = b.j0; j < b.j1; j++)
+            {
+                const int k = (int) stream[j];
+                const size_t sz = (k >= LET_WIRE_KIND_FULL && k < LET_WIRE_KIND_COUNT) ? (size_t) ks.bytes[k] : 0;
+                if(sz == 0) {local_bad = 1; break;}
+                len += sz;
+            }
+            if(local_bad) {any_bad = 1;}
+            else {blk_len[(size_t) bi] = len;}
+        }
+        if(any_bad) {return fail_plan();}
+        size_t off = (size_t) rcount;
+        for(size_t bi = 0; bi < n_new; bi++)
+        {
+            const size_t len = blk_len[bi];
+            if(len > span - off) {return fail_plan();}
+            blocks[base_idx + bi].payload = stream + off;
+            off += len;
+            blocks[base_idx + bi].end = stream + off;
+        }
+        if(span - off >= LET_WIRE_UNIT_BYTES) {return fail_plan();}
+        for(size_t q = off; q < span; q++) {if(stream[q]) {return fail_plan();}}
+        return 1;
+    }
+    size_t off = (size_t) rcount;
+    for(size_t bi = 0; bi < n_new; bi++)
+    {
+        struct let_decode_block &b = blocks[base_idx + bi];
+        const size_t blk_start = off;
+        for(int j = b.j0; j < b.j1; j++)
+        {
+            const int k = (int) stream[j];
+            const size_t sz = (k >= LET_WIRE_KIND_FULL && k < LET_WIRE_KIND_COUNT) ? (size_t) ks.bytes[k] : 0;
+            if(sz == 0 || sz > span - off) {return fail_plan();}
+            off += sz;
+        }
+        b.payload = stream + blk_start;
+        b.end = stream + off;
+    }
+    if(span - off >= LET_WIRE_UNIT_BYTES) {return fail_plan();}
+    for(size_t q = off; q < span; q++) {if(stream[q]) {return fail_plan();}}
     return 1;
 }
 
@@ -6826,8 +7080,9 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 return LET_UNPACK_INTERNAL;
             }
 
+            const int plan_inner_omp = (n_active * 2 < let_pack_workers()) ? 1 : 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(n_active > 1)
+#pragma omp parallel for schedule(dynamic) if(n_active > 1 && !plan_inner_omp)
 #endif
             for(int a = 0; a < n_active; a++)
             {
@@ -6835,7 +7090,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 try
                 {
                     if(!let_wire_plan_stream(s.stream, s.rcount, s.runits, s.slot_base, s.r,
-                                             s.hdrs, s.hcount, sender_blocks[(size_t) a]))
+                                             s.hdrs, s.hcount, sender_blocks[(size_t) a], plan_inner_omp))
                     {
                         s.bad = 1;
                     }
@@ -7948,6 +8203,15 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
      * would leave most of them idle while the slowest destination is packed alone.  Each destination is then packed as runs of
      * own top leaves on all workers, against that destination's cover built once, and the runs are joined in top-leaf order --
      * the same records, links and headers as one pack of all the top leaves. */
+    if(n_cpu_dests > 0 && gizmo_gpu_register_let_pool_cleanup(let_pack_release_all)) {
+        const size_t pool_total = let_send_pool_bytes + g_run_wire_pool_bytes;
+        if(let_send_pool.size() != (size_t) NTask || (pool_total &&
+           !gizmo_tree_speculative_grow_fits(pool_total, 0))) {
+            let_pack_release_all();
+        }
+        try {let_send_pool.resize((size_t) NTask);}
+        catch(const std::bad_alloc &) {let_pack_release_all();}
+    }
     if(split_all)
     {
         let_pack_destinations_in_runs(n_workers, all_payloads, own_topleaves.data(), n_own,
@@ -7997,14 +8261,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
             have_rank_roots = 0;
         }
     }
-    if(n_own > 1 && n_cover_dest > 0 && gizmo_gpu_register_let_pool_cleanup(let_pack_release_all)) {
-        if(let_send_pool.size() != (size_t) NTask || (let_send_pool_bytes &&
-           !gizmo_tree_speculative_grow_fits(let_send_pool_bytes, 0))) {
-            let_pack_release_all();
-        }
-        try {let_send_pool.resize((size_t) NTask);}
-        catch(const std::bad_alloc &) {let_pack_release_all();}
-    }
+    /* let_send_pool was initialized above before both run-split and per-destination paths. */
 
     auto pack_destination = [&](int r, LETPackContext *pk) {
         const long long open_before = pk->open_evals;
@@ -8258,6 +8515,10 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         g_let_open_evals     += g_pack_ctx[t].open_evals;
         if(g_pack_ctx[t].wire_failed_bytes > 0) {gizmo_let_wire_note_failed(g_pack_ctx[t].wire_failed_bytes);}
     }
+    if(g_let_pack_oom && !g_run_wire_pool.empty()) {
+        for(size_t u = 0; u < g_run_wire_pool.size(); u++) {g_run_wire_pool[u].release();}
+        g_run_wire_pool_bytes = 0;
+    }
     if(total_wire_peak > 0) {gizmo_let_wire_grow(total_wire_peak);}
     if(total_wire_live < total_wire_peak) {gizmo_let_wire_grow(total_wire_live - total_wire_peak);}
 
@@ -8341,13 +8602,11 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
 
     /* Reclaim streaming buffers only after every MPI operation has completed.
      * Bound idle memory per rank and drop the cache on an allocation failure. */
-    if(native_lease != 0)
-    {
-        gpu_let_pack_native_release(native_lease);
-    }
     if(!native_peers || native_output.replayed)
     {
-    const size_t send_pool_cap = 512ULL * 1024 * 1024;
+    const size_t large_send_cap = 1280ULL * 1024 * 1024;
+    const size_t send_pool_cap = (NTask <= 8 && gizmo_tree_speculative_grow_fits(large_send_cap, 0))
+                                 ? large_send_cap : (512ULL * 1024 * 1024);
     let_send_pool_bytes = 0;
     for(int r = 0; r < NTask; r++) {
         if(!let_send_pool.empty()) {
@@ -8369,6 +8628,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         if(send_hdr_per_rank[r]) free(send_hdr_per_rank[r]);
     }
     }
+    if(native_lease != 0) {gpu_let_pack_native_release(native_lease);}
     gizmo_let_wire_reset();   /* end transient wire accounting (high-water kept) */
 
     /* Cleanup (strict LIFO myfree order) */
@@ -8586,6 +8846,9 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
         src.mass = pa_gravitates ? motion.mass_ : 0.0;
 #else
         src.mass = motion.mass_;
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+        src.dustmass = treecol_pixels_dust_mass(p_idx, motion.mass_, P, CellP);
 #endif
     }
     struct LETNodeWire w;
@@ -9019,6 +9282,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         Numforeignnodes += rwc;
         if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
     }
+    if(w_rtot > 0 || h_rtot > 0) {grav_host_tree_invalidate();}
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
     if(w_rtot > 0 && Numforeignnodes >= w_rtot) {
         gpu_gravity_tree_prefetch_foreign_soa(Numforeignnodes - w_rtot, w_rtot);

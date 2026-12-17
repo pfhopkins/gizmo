@@ -248,8 +248,9 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
     const double alkali_elec = (target >= 0) ? return_electron_fraction_from_alkali(target, T_lin, pp, cell) : 0.0;
     const double mol_ion_elec = (target >= 0) ? return_electron_fraction_from_molecular_ions(target, T_lin, pp, cell) : 0.0;
-    struct CplusNeLoopInvariants cplus_inv = {};
-    if(target >= 0) { cplus_inv = cplus_ne_loop_prepare(target, T_lin, shieldfac, pp, cell); }
+    const double oplus_prefac = (target >= 0) ? (pp[target].Metallicity[4] / All.SolarAbundances[4] * 3.2e-4) : 0.0;
+    struct CplusIterCache cplus_cache;
+    cplus_iter_cache_init(cplus_cache, target, T_lin, shieldfac, pp, cell);
 #endif
 #endif
 
@@ -347,8 +348,8 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
         if(target >= 0) {
             n_elec += alkali_elec + mol_ion_elec;
-            n_elec += cplus_ne_loop_eval(cplus_inv, neold);
-            n_elec += return_electron_fraction_from_Oplus(target, nHp, pp, cell);
+            n_elec += return_electron_fraction_from_Cplus_cached(cplus_cache, neold);
+            n_elec += oplus_prefac * f_Oplus(nHp);
         }
 #endif
 #endif
