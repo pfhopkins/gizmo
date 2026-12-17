@@ -934,17 +934,18 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
             });
         }
 
+        // Keep canonical indices. Internal-node links are in dst_nodes;
+        // the Nextnode tail holds only pseudo links, and Father has no tail.
+        const size_t live_links = (size_t) n_copy + (size_t) ntopleaves;
         Kokkos::parallel_for("gpu_mode_b_pack_links",
-                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec_space, 0, need_next),
+                             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec_space, 0, live_links),
                              KOKKOS_LAMBDA(const size_t i) {
             if(i < (size_t) n_copy) {
                 dst_next[i] = src_next[i];
                 dst_fath[i] = src_fath[i];
-            } else if(i < (size_t) tree_slots) {
-                dst_next[i] = -1;
-                dst_fath[i] = -1;
             } else {
-                dst_next[i] = src_next[i];
+                const size_t pseudo = (size_t) tree_slots + i - (size_t) n_copy;
+                dst_next[pseudo] = src_next[pseudo];
             }
         });
         exec_space.fence();

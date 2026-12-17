@@ -104,8 +104,9 @@ struct TopTreeWalkNode {
 std::vector<float> g_top_enclose;                        /* per top-level node: half side of a cube on its centre holding every leaf below at the build */
 std::vector<TopTreeWalkNode> g_top_walk;                 /* host-RAM snapshot of replicated top-level tree for build_own_lists() */
 std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
-float *g_covered = nullptr;  /* shared build radius by particle slot, -1 for slots absent at build */
-int g_covered_count = 0;
+float *g_covered = nullptr;  /* shared with the GPU hmax coverage check */
+int g_covered_capacity = 0;
+int g_covered_npart = 0;   /* live slots at build, -1 radius for absent members */
 std::vector<OwnLeaf> g_own;                              /* sorted by leaf */
 std::vector<int> g_leaf_to_own_slot;                     /* O(1) map leaf -> index in g_own (-1 if not owned) */
 const ModeBTopleafMap *g_map = nullptr;
@@ -409,7 +410,7 @@ inline SourceReachEntry finalize_source_reach_entry(int t_leaf, int u_leaf,
  * in `aborted` and lists nothing (the node bound applies to it on every rank).  The deadline (only while the no-map
  * baseline is a volume-stopped probe) and rank entry budget abort early before unbounded work accumulates. */
 int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, const ModeBHostTreeView *hv,
-                    std::vector<unsigned char> &aborted, double t_start)
+                    std::vector<unsigned char> &aborted, double t_start, double &stage_done)
 {
     const int tree_slots = All.TreeParticleSlots, base = All.TreeNodeIndexBase, local_end = base + MaxNodes;
     const int use_hv = (hv && hv->nodes && hv->nextnode && hv->father &&
@@ -443,6 +444,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         }
     }
 
+    if(ThisTask == 0) {stage_done = MPI_Wtime();}
     int failed = 0, behind = 0, stop_all = 0;
     std::atomic<long long> n_entries(0);
     const double deadline = g_off_vol_censored ? t_start + DMAX(4.0 * g_tb_local, 5.0) : -1.0;
@@ -453,8 +455,9 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         return 1;
     }
 
+    int invalid_link = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for schedule(dynamic) reduction(|:invalid_link)
 #endif
     for(int s = 0; s < n_own; s++) {
         const int t_node = DomainNodeIndex[g_own[s].leaf];
@@ -465,6 +468,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         size_t cnt = 0;
         while(p >= 0 && p != stop) {
             if(p < tree_slots) {
+                if(p >= g_covered_npart) {invalid_link = 1; break;}
                 const int father_p = use_hv ? hv_father[p] : Father[p];
                 const bool alive = (srm_p && p < srm_n) ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
                 if(father_p >= 0 && alive) {cnt++;}
@@ -478,6 +482,8 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         }
         leaf_nm[(size_t) s] = cnt;
     }
+
+    if(invalid_link) {return 1;}
 
     int s_cursor = 0;
     while(s_cursor < n_own && !failed && !behind && !__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {
@@ -524,7 +530,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 size_t chunk_nm = 0;
                 try {
                     while(p >= 0 && p != stop && chunk_nm < kMaxBatchMembers) {
-                        if(p < tree_slots) {
+                        if(p < g_covered_npart) {
                             const int father_p = use_hv ? hv_father[p] : Father[p];
                             const bool use_staged = (srm_p && p < srm_n);
                             const bool alive = use_staged ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
@@ -768,7 +774,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 const int stop = t_in_hv ? hv_nodes[t_off].sibling : Nodes[t_node].u.d.sibling;
                 int p = t_in_hv ? hv_nodes[t_off].nextnode : Nodes[t_node].u.d.nextnode;
                 while(p >= 0 && p != stop) {
-                    if(p < tree_slots) {
+                    if(p < g_covered_npart) {
                         const int father_p = use_hv ? hv_father[p] : Father[p];
                         const bool use_staged = (srm_p && p < srm_n);
                         const bool alive = use_staged ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
@@ -974,7 +980,7 @@ void release_all(void)
     std::vector<OwnLeaf>().swap(g_own);
     std::vector<int>().swap(g_leaf_to_own_slot);
     if(g_covered) {gizmo_gpu_free_shared(g_covered); g_covered = nullptr;}
-    g_covered_count = 0;
+    g_covered_capacity = g_covered_npart = 0;
     std::vector<float>().swap(g_widen_allowed);
     std::vector<float>().swap(g_growth_allowed);
     std::vector<unsigned char>().swap(g_stale);
@@ -1010,6 +1016,8 @@ void build_now(int usable)
     g_now_ti = -1;
     const double t_call = MPI_Wtime();
     const double t_wall0 = wall_seconds();
+    const bool time_split = ThisTask == 0;
+    double t_stage_done = 0.0, t_lists_done = 0.0, t_top_done = 0.0, t_cov_done = 0.0;
     /* each vote: 2 = go on, 1 = not possible on this tree, 0 = failed (build_failed); MPI_MIN takes the worst */
     int ok = (usable && NTopleaves > 0 && All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 2 : 1;
     if(NTask <= 1) {ok = 0;}   /* no other rank to route to */
@@ -1018,12 +1026,15 @@ void build_now(int usable)
 #endif
     /* The owned-subtree lists and the top-node pass read the node arrays wherever the Mode-B host view is absent;
        only materialize on an eligible build and charge the lease into t_call so the adaptive gate sees it. */
-    if(ok == 2 && !mode_b_host_tree_view_if_ready() && !gpu_gravity_tree_ensure_host_aos("source_reach_map_build")) {ok = 0;}
+    const ModeBHostTreeView *hv = ok == 2 ? mode_b_host_tree_view_if_ready() : nullptr;
+    if(ok == 2 && !hv && !gpu_gravity_tree_ensure_host_aos("source_reach_map_build")) {ok = 0;}
+    const double t_view_done = time_split ? MPI_Wtime() : 0.0;
     int ok_all = 0;
     MPI_Allreduce(&ok, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(ok_all < 2) {build_failed(ok_all, t_call); return;}
 
     tree_lifetime_ensure();   /* collective, rank-uniform here: run before any fallible local setup */
+    const double t_vote_done = time_split ? MPI_Wtime() : 0.0;
     g_build_ti = All.Ti_Current;
     g_lifetime_drift = tree_lifetime_drift();
     g_scale_max = gizmo_ghost_safety_factor() * gizmo_ghost_safety_factor();
@@ -1031,6 +1042,19 @@ void build_now(int usable)
     std::vector<SourceReachEntry> outgoing;
     std::vector<int> aborted_ids;   /* own leaves whose lists would go to too many leaves */
     try {
+        if(NumPart > g_covered_capacity) {
+            auto *grown = static_cast<float *>(gizmo_gpu_alloc_shared((size_t) NumPart * sizeof(float), "source_reach_coverage"));
+            if(!grown) {throw std::bad_alloc();}
+            if(g_covered) {gizmo_gpu_free_shared(g_covered);}
+            g_covered = grown;
+            g_covered_capacity = NumPart;
+        }
+        g_covered_npart = NumPart;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(g_covered_npart >= 8192)
+#endif
+        for(int i = 0; i < g_covered_npart; i++) {g_covered[i] = -1.0f;}
+        if(time_split) {t_cov_done = MPI_Wtime();}
         /* every buffer a collective below writes into is allocated here, before the first vote */
         g_map = &mode_b_topleaf_map_current();
         send_counts.assign(NTask, 0);
@@ -1043,18 +1067,6 @@ void build_now(int usable)
         g_growth_allowed.assign(NTopleaves, 0.0f);
         g_stale.assign(NTopleaves, 0);
         __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
-        const int n_cov = (All.TreeParticleSlots > 0) ? All.TreeParticleSlots : 0;
-        if(n_cov != g_covered_count) {
-            if(g_covered) {gizmo_gpu_free_shared(g_covered);}
-            g_covered = n_cov ? static_cast<float *>(gizmo_gpu_alloc_shared(size_t(n_cov) * sizeof(float), "source_reach_coverage")) : nullptr;
-            g_covered_count = g_covered ? n_cov : 0;
-            if(n_cov && !g_covered) {throw std::bad_alloc();}
-        }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(n_cov >= 8192)
-#endif
-        for(int i = 0; i < n_cov; i++) {g_covered[(size_t) i] = -1.0f;}
-        const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
         const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
         const int base = All.TreeNodeIndexBase;
         const int hnum = hnodes ? hv->num_nodes : 0;
@@ -1158,7 +1170,9 @@ void build_now(int usable)
         std::vector<std::vector<SourceReachEntry>> per_thread(1);
 #endif
         std::vector<unsigned char> aborted(g_own.size(), 0);
-        const int lists = build_own_lists(per_thread, hv, aborted, t_wall0);
+        if(time_split) {t_top_done = MPI_Wtime();}
+        const int lists = build_own_lists(per_thread, hv, aborted, t_wall0, t_stage_done);
+        if(time_split) {t_lists_done = MPI_Wtime();}
         /* Retain the replicated top-tree walk: the GPU sender uploads this
          * exact build snapshot and caches it by the generation tuple. */
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
@@ -1413,6 +1427,24 @@ void build_now(int usable)
     g_B_all = b_all;
     g_b_dirty = 0;
     g_map_this_tree = 1;
+    if(time_split) {
+        static unsigned long long builds = 0;
+        static double view_ensure = 0, vote = 0, cov_reset = 0, top_walk = 0;
+        static double stage_p = 0, own_lists = 0, pack_alltoallv = 0;
+        ++builds;
+        view_ensure += t_view_done - t_call;
+        vote += t_vote_done - t_view_done;
+        cov_reset += t_cov_done - t_vote_done;
+        top_walk += t_top_done - t_cov_done;
+        stage_p += t_stage_done - t_top_done;
+        own_lists += t_lists_done - t_stage_done;
+        pack_alltoallv += MPI_Wtime() - t_lists_done;
+        if(builds == 1 || builds % 20 == 0) {
+            printf("..srm_build_split builds=%llu view_ensure=%.6f vote=%.6f cov_reset=%.6f top_walk=%.6f "
+                   "stage_p=%.6f own_lists=%.6f pack_alltoallv=%.6f (cumulative seconds)\n",
+                   builds, view_ensure, vote, cov_reset, top_walk, stage_p, own_lists, pack_alltoallv);
+        }
+    }
 }
 
 } /* namespace */
@@ -2164,7 +2196,7 @@ int source_reach_map_tests_members(void)
 int source_reach_map_member_covered(int i, double reach, double growth_rate)
 {
     if(!source_reach_map_tests_members()) {return 1;}   /* nothing will rely on the map before it is rebuilt */
-    if(i < 0 || i >= g_covered_count) {return 0;}
+    if(i < 0 || i >= g_covered_npart) {return 0;}
     const double covered = (double) g_covered[i];
     if(!(covered >= 0)) {return 0;}   /* not a member at the build */
     if(reach <= covered) {return 1;}
@@ -2176,20 +2208,23 @@ int source_reach_map_member_covered(int i, double reach, double growth_rate)
 
 void source_reach_map_swap_slots(int i, int j)
 {
-    if(i < 0 || j < 0 || i >= g_covered_count || j >= g_covered_count) {return;}
-    const float c = g_covered[i]; g_covered[i] = g_covered[j]; g_covered[j] = c;
+    const bool have_i = i >= 0 && i < g_covered_npart;
+    const bool have_j = j >= 0 && j < g_covered_npart;
+    if(have_i && have_j) {std::swap(g_covered[i], g_covered[j]);}
+    else if(have_i) {g_covered[i] = -1.0f;}
+    else if(have_j) {g_covered[j] = -1.0f;}
 }
 
 void source_reach_map_clear_slot(int i)
 {
-    if(i >= 0 && i < g_covered_count) {g_covered[i] = -1.0f;}
+    if(i >= 0 && i < g_covered_npart) {g_covered[i] = -1.0f;}
 }
 
 
 SourceReachCoverage source_reach_map_coverage()
 {
     return source_reach_map_tests_members()
-        ? SourceReachCoverage{g_covered, g_covered_count, g_now_drift} : SourceReachCoverage{};
+        ? SourceReachCoverage{g_covered_npart ? g_covered : nullptr, g_covered_npart, g_now_drift} : SourceReachCoverage{};
 }
 
 void source_reach_map_release() {release_all();}

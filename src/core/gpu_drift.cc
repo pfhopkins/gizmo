@@ -1030,7 +1030,7 @@ void scatter_bin_members(const int *ids, int count, const int *base)
     });
 }
 
-bool initialize_bin_membership(bool slot_order)
+bool initialize_bin_membership(bool slot_order, bool startup_import = false)
 {
     if(!step_device_available() || !NumPart) {return false;}
     if(!reset_bin_storage()) {return false;}
@@ -1049,8 +1049,18 @@ bool initialize_bin_membership(bool slot_order)
                 for(int i = FirstInTimeBin[b]; i >= 0; i = NextInTimeBin[i]) {ordered.push_back(i);}
             }
         } catch(const std::bad_alloc &) {return false;}
-        if(int(ordered.size()) != NumPart ||
-           !gizmo_gpu_copy_to_device_staged(bin_rebuild_ids.ids, ordered.data(), size_t(NumPart) * sizeof(int))) {return false;}
+        if(int(ordered.size()) != NumPart) {return false;}
+        const size_t bytes = size_t(NumPart) * sizeof(int);
+        if(startup_import) {
+            try {
+                gizmo_gpu_copy_to_device(bin_rebuild_ids.ids, ordered.data(), bytes);
+            } catch(const std::exception &e) {
+                gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+                return false;
+            }
+        } else if(!gizmo_gpu_copy_to_device_staged(bin_rebuild_ids.ids, ordered.data(), bytes)) {
+            return false;
+        }
         const auto ranges = bin_ranges(TimeBinCount);
         const auto bins = membership;
         const int *ids = bin_rebuild_ids.ids;
@@ -1108,11 +1118,20 @@ void step_release_lists()
 
 } // namespace
 
-void step_rebuild_timebin_membership()
+bool step_rebuild_timebin_membership(bool prefer_host)
 {
     bin_membership_valid = bin_links_dirty = bin_host_import_pending = false;
     candidate_layout = {};
-    initialize_bin_membership(true);
+#if defined(KOKKOS_ENABLE_HIP)
+    // Startup and host Peano ordering already threaded the bins in ascending
+    // slot order. Import those links without touching host-resident P on HIP.
+    const bool import_host = prefer_host && !gizmo_gpu_memory_is_host_coherent();
+#else
+    (void) prefer_host;
+    const bool import_host = false;
+#endif
+    initialize_bin_membership(!import_host, import_host);
+    return import_host;
 }
 
 void step_timebin_layout_published(bool storage_only)

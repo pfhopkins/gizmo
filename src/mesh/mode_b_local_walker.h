@@ -251,6 +251,7 @@ struct ModeBHostTreeView {
     int tree_base;
     int num_nodes;
     int tree_slots;
+    int particle_links;  /* initialized particle prefix of nextnode and father */
     int ntopleaves;
 };
 
@@ -269,6 +270,7 @@ struct ModeBHostTreeMutableView {
     int tree_base;
     int num_nodes;
     int tree_slots;
+    int particle_links;  /* initialized particle prefix of nextnode and father */
     int ntopleaves;
 };
 

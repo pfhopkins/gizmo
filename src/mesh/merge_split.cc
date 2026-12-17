@@ -1928,7 +1928,7 @@ struct TreeRearrangeBatch {
         e.map_val = s;
         /* Device walk-link updates are fenced before returning, including a prior flush. */
         const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-        const int *next_src = (hv && hv->nextnode && s >= 0 && s < hv->tree_slots) ? hv->nextnode : Nextnode;
+        const int *next_src = (hv && hv->nextnode && s >= 0 && s < hv->particle_links) ? hv->nextnode : Nextnode;
         e.next_cur = (next_src && s >= 0 && s < All.TreeParticleSlots) ? eval_map(next_src[s]) : -1;
         slots.push_back(e);
         if(s + 1 > part_scan_end && s + 1 <= All.TreeParticleSlots) {part_scan_end = s + 1;}
@@ -2053,7 +2053,7 @@ struct TreeRearrangeBatch {
             struct NODE *const nodes_arr = Nodes_base;
             ModeBHostTreeMutableView hmv = {};
             const int use_host_tree = mode_b_host_tree_mutable_view_if_ready(&hmv)
-                                      && (p_end <= hmv.tree_slots)
+                                      && (p_end <= hmv.particle_links)
                                       && (n_pseudo <= hmv.ntopleaves)
                                       && (n_local <= hmv.num_nodes)
                                       && (tree_base == hmv.tree_base);
@@ -2185,7 +2185,7 @@ struct TreeRearrangeBatch {
             const int s = slots[k].slot;
             if(s >= 0 && s < All.TreeParticleSlots) {
                 Nextnode[s] = slots[k].next_cur;
-                if(have_hmv_tail && s < hmv_tail.tree_slots) {hmv_tail.nextnode[s] = slots[k].next_cur;}
+                if(have_hmv_tail && s < hmv_tail.particle_links) {hmv_tail.nextnode[s] = slots[k].next_cur;}
             }
         }
         if(have_hmv_tail) {mode_b_host_tree_note_bound_change();}

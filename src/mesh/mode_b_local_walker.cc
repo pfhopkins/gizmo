@@ -17,6 +17,7 @@
  * Periodic boundaries: handled via NEAREST_XYZ on the displacement.
  */
 
+#include <memory>
 #include <mpi.h>
 #include <cstdio>
 #include <cstdlib>
@@ -742,10 +743,10 @@ void mode_b_predict_topleaf_bounds(int leaf_node,
 namespace {
 struct ModeBHostTreeState {
     std::vector<ModeBHostNode> nodes;    /* fallback host storage when GPU pack unavailable/OOM */
-    std::vector<int> nextnode;
-    std::vector<int> father;
-    /* Single unified mutable backing pointers (either GPU-packed SharedSpace or fallback vectors).
-     * Every accessor and incremental update hook MUST go through these pointers, never the vectors directly. */
+    std::unique_ptr<int[]> nextnode;
+    std::unique_ptr<int[]> father;
+    size_t next_capacity = 0, father_capacity = 0;
+    /* Accessors and incremental updates use the active pinned or fallback backing. */
     ModeBHostNode *m_nodes    = nullptr;
     int           *m_nextnode = nullptr;
     int           *m_father   = nullptr;
@@ -803,8 +804,9 @@ void mode_b_host_tree_free(void)
     g_host_tree.view = {};
     gpu_mode_b_host_tree_free();
     std::vector<ModeBHostNode>().swap(g_host_tree.nodes);
-    std::vector<int>().swap(g_host_tree.nextnode);
-    std::vector<int>().swap(g_host_tree.father);
+    g_host_tree.nextnode.reset();
+    g_host_tree.father.reset();
+    g_host_tree.next_capacity = g_host_tree.father_capacity = 0;
 }
 
 void mode_b_host_tree_build(void)
@@ -828,13 +830,14 @@ void mode_b_host_tree_build(void)
     g_host_tree.valid = 0;
 
     /* Fast path: GPU packs HBM-resident Nodes_base/Extnodes_base/Nextnode/Father directly
-     * into grow-only host-preferred SharedSpace buffers (2.4x less C2C traffic, zero CPU stalls). */
+     * into grow-only pinned host buffers. */
     ModeBHostNode *gn = nullptr;
     int *gnx = nullptr, *gf = nullptr;
     if(gpu_mode_b_host_tree_pack(&gn, &gnx, &gf, num_nodes, tree_slots, ntopleaves, n_part_copy) == 0) {
         if(!g_host_tree.nodes.empty())    {std::vector<ModeBHostNode>().swap(g_host_tree.nodes);}
-        if(!g_host_tree.nextnode.empty()) {std::vector<int>().swap(g_host_tree.nextnode);}
-        if(!g_host_tree.father.empty())   {std::vector<int>().swap(g_host_tree.father);}
+        g_host_tree.nextnode.reset();
+        g_host_tree.father.reset();
+        g_host_tree.next_capacity = g_host_tree.father_capacity = 0;
         g_host_tree.m_nodes         = gn;
         g_host_tree.m_nextnode      = gnx;
         g_host_tree.m_father        = gf;
@@ -844,19 +847,26 @@ void mode_b_host_tree_build(void)
         g_host_tree.view.tree_base  = tree_base;
         g_host_tree.view.num_nodes  = num_nodes;
         g_host_tree.view.tree_slots = tree_slots;
+        g_host_tree.view.particle_links = n_part_copy;
         g_host_tree.view.ntopleaves = ntopleaves;
         g_host_tree.generation      = gen;
         g_host_tree.valid           = 1;
         return;
     }
 
-    /* Fallback host path (OOM or non-device pack): build into std::vector backing, from the node arrays. */
+    /* Fallback host path: allocate links without value-initializing the expandable gap. */
     if(!gpu_gravity_tree_ensure_host_aos("mode_b_host_tree_build")) {return;}   /* no view over an unwritten tree */
     try {
         g_host_tree.nodes.resize((size_t) num_nodes);
         const size_t next_len = (size_t) tree_slots + (size_t) ntopleaves;
-        g_host_tree.nextnode.resize(next_len);
-        g_host_tree.father.resize((size_t) tree_slots);
+        if(next_len > g_host_tree.next_capacity) {
+            g_host_tree.nextnode.reset(new int[next_len]);
+            g_host_tree.next_capacity = next_len;
+        }
+        if((size_t) tree_slots > g_host_tree.father_capacity) {
+            g_host_tree.father.reset(new int[tree_slots]);
+            g_host_tree.father_capacity = (size_t) tree_slots;
+        }
     } catch(const std::bad_alloc &) {
         mode_b_host_tree_free();
         return;
@@ -887,8 +897,8 @@ void mode_b_host_tree_build(void)
         dst.hmax       = (double) ex.hmax;
     }
 
-    int *dst_next = g_host_tree.nextnode.data();
-    int *dst_father = g_host_tree.father.data();
+    int *dst_next = g_host_tree.nextnode.get();
+    int *dst_father = g_host_tree.father.get();
     const int *src_next = Nextnode;
     const int *src_father = Father;
 #ifdef _OPENMP
@@ -898,23 +908,20 @@ void mode_b_host_tree_build(void)
         dst_next[i] = src_next[i];
         dst_father[i] = src_father[i];
     }
-    for(int i = n_part_copy; i < tree_slots; i++) {
-        dst_next[i] = -1;
-        dst_father[i] = -1;
-    }
     if(ntopleaves > 0) {
         memcpy(dst_next + tree_slots, src_next + tree_slots, (size_t) ntopleaves * sizeof(int));
     }
 
     g_host_tree.m_nodes         = g_host_tree.nodes.data();
-    g_host_tree.m_nextnode      = g_host_tree.nextnode.data();
-    g_host_tree.m_father        = g_host_tree.father.data();
+    g_host_tree.m_nextnode      = g_host_tree.nextnode.get();
+    g_host_tree.m_father        = g_host_tree.father.get();
     g_host_tree.view.nodes      = g_host_tree.m_nodes;
     g_host_tree.view.nextnode   = g_host_tree.m_nextnode;
     g_host_tree.view.father     = g_host_tree.m_father;
     g_host_tree.view.tree_base  = tree_base;
     g_host_tree.view.num_nodes  = num_nodes;
     g_host_tree.view.tree_slots = tree_slots;
+    g_host_tree.view.particle_links = n_part_copy;
     g_host_tree.view.ntopleaves = ntopleaves;
     g_host_tree.generation      = gen;
     g_host_tree.valid           = 1;
@@ -967,7 +974,7 @@ const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void)
        g_host_tree.view.tree_base != All.TreeNodeIndexBase ||
        g_host_tree.view.num_nodes != Numnodestree ||
        g_host_tree.view.tree_slots != All.TreeParticleSlots ||
-       g_host_tree.view.ntopleaves != NTopleaves)
+       g_host_tree.view.ntopleaves != NTopleaves || g_host_tree.view.particle_links < NumPart)
     {
         return nullptr;
     }
@@ -989,6 +996,7 @@ int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out)
     out->tree_base  = g_host_tree.view.tree_base;
     out->num_nodes  = g_host_tree.view.num_nodes;
     out->tree_slots = g_host_tree.view.tree_slots;
+    out->particle_links = g_host_tree.view.particle_links;
     out->ntopleaves = g_host_tree.view.ntopleaves;
     return 1;
 }
@@ -998,7 +1006,7 @@ void mode_b_host_tree_swap_father(int a, int b)
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
     if(!g_host_tree.valid || !g_host_tree.m_father || a == b) {return;}
-    if(a < 0 || a >= g_host_tree.view.tree_slots || b < 0 || b >= g_host_tree.view.tree_slots) {
+    if(a < 0 || a >= g_host_tree.view.particle_links || b < 0 || b >= g_host_tree.view.particle_links) {
         mode_b_host_tree_invalidate();
         return;
     }
@@ -1118,8 +1126,8 @@ void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
     nlr_mode_b_sym_step_cache_invalidate();
     grav_host_tree_sync_node(father);
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !g_host_tree.m_nextnode || !g_host_tree.m_father) {return;}
-    if(iparent < 0 || iparent >= g_host_tree.view.tree_slots ||
-       ichild < 0 || ichild >= g_host_tree.view.tree_slots)
+    if(iparent < 0 || iparent >= g_host_tree.view.particle_links ||
+       ichild < 0 || ichild >= g_host_tree.view.tree_slots || ichild > g_host_tree.view.particle_links)
     {
         mode_b_host_tree_invalidate();
         return;
@@ -1127,6 +1135,7 @@ void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
     g_host_tree.m_nextnode[iparent] = ichild;
     g_host_tree.m_nextnode[ichild]  = next_after_parent;
     g_host_tree.m_father[ichild]    = father;
+    if(ichild == g_host_tree.view.particle_links) {++g_host_tree.view.particle_links;}
     const int off = father - g_host_tree.view.tree_base;
     if(off >= 0 && off < g_host_tree.view.num_nodes) {
         ModeBHostNode &hn = g_host_tree.m_nodes[off];

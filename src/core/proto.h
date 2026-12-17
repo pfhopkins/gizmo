@@ -166,10 +166,11 @@ void set_non_standard_physics_for_current_time(void);
 void calculate_non_standard_physics(void);
 void compute_statistics(void);
 void execute_resubmit_command(void);
-void make_list_of_active_particles(void);
+void make_list_of_active_particles(bool prefer_host = false);
 bool step_drift_candidates(integertime time);
 bool step_publish_active();
-void step_rebuild_timebin_membership();
+// Returns true when reconstruction must also build the active list on the host.
+bool step_rebuild_timebin_membership(bool prefer_host);
 void step_timebin_layout_published(bool storage_only = false);
 void step_sync_legacy_timebin_links();
 void step_timebins_host_edit();

@@ -267,7 +267,7 @@ void reconstruct_timebins(int prefer_host)
         }
     }
     
-    step_rebuild_timebin_membership();
+    const bool host_active = step_rebuild_timebin_membership(prefer_host != 0);
 
     if(have_gpu_recs) {
 #ifdef GALSF
@@ -299,7 +299,7 @@ void reconstruct_timebins(int prefer_host)
     }
     else
     {
-        make_list_of_active_particles();
+        make_list_of_active_particles(host_active);
     }
     
     step_materialize_active();

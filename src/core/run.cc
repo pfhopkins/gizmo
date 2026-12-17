@@ -1356,9 +1356,9 @@ void find_next_sync_point_and_drift(integertime ti_next_kick_global)
 }
 
 
-void make_list_of_active_particles(void)
+void make_list_of_active_particles(bool prefer_host)
 {
-    if(step_publish_active()) {return;}
+    if(!prefer_host && step_publish_active()) {return;}
     step_sync_legacy_timebin_links();
     step_invalidate_active();
     ActiveParticleList.clear();
@@ -1369,7 +1369,7 @@ void make_list_of_active_particles(void)
         if(TimeBinActive[n]) {n_cand_est += TimeBinCount[n];}
     }
     const bool coherent_small = gizmo_gpu_memory_is_host_coherent() && n_cand_est < 32768;
-    if(gpu_domain_takes(n_cand_est) && !coherent_small)
+    if(!prefer_host && gpu_domain_takes(n_cand_est) && !coherent_small)
     {
         bool ok = true;
         try {
