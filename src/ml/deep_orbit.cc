@@ -1069,6 +1069,22 @@ static inline Vec3<double> eval_peak_accel_host(int pk_id, const Vec3<double> &x
     return Vec3<double>{ax, ay, az};
 }
 
+#ifdef ML_NEURAL_POTENTIAL
+/* Single-eval 2nd-order symplectic midpoint DKD baseline for op1_flow (shared by inference & training).
+ * Uses the exact active hybrid force law (spline + op0 when active) and periodic wrapping. */
+static inline void do_eval_op1_dkd_base_host(int pk_id, const LearnedPeak &pk,
+                                             const Vec3<double> &x0, const Vec3<double> &vel0,
+                                             double dt_drift, double dk_tot,
+                                             Vec3<double> &x_base, Vec3<double> &v_base)
+{
+    const Vec3<double> x_mid = x0 + vel0 * (0.5 * dt_drift);
+    const Vec3<double> c_mid = pk.ctr + pk.v_ctr * (0.5 * dt_drift);
+    const Vec3<double> a_mid = eval_peak_accel_host(pk_id, x_mid, c_mid, 0.5 * dt_drift);
+    v_base = vel0 + a_mid * dk_tot;
+    x_base = x_mid + v_base * (0.5 * dt_drift);
+}
+#endif
+
 static inline bool finite_vector(const Vec3<double> &v)
 {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
@@ -3249,7 +3265,6 @@ void ml_deep_orbit_open_windows(void)
             for(int k = 0; k < n_op1_pk; k++) {
                 const LearnedPeak &pk = g_peaks[k];
                 const bool pk_eligible = (k < g_opening_com_count && g_opening_com[k].count > 0.0 &&
-                                          !g_opening_com[k].opening_residual_valid &&
                                           !pk.has_rotation() && pk.is_bar == 0 &&
                                           pk.r_max > 1.0e-30 && pk.v_scale > 1.0e-30 &&
                                           dt_drift_op1 > 1.0e-30);
@@ -3271,7 +3286,15 @@ void ml_deep_orbit_open_windows(void)
                 const double t_orb = pk.r_max / pk.v_scale;
                 const double dt_n  = (t_orb > 1.0e-30) ? (dt_drift_op1 / t_orb) : 0.0;
                 const Vec3<double> m_ctr{lease1.meta.ctr[0], lease1.meta.ctr[1], lease1.meta.ctr[2]};
-                int ok_loc = (do_min_image(m_ctr, pk.ctr).norm() < 0.15 * pk.r_max &&
+                const double cur_mode     = g_opening_com[k].opening_residual_valid ? 3.0 : 2.0;
+                const double cur_op0_slot = (g_use_neural_pk[k] != 0) ? (double)pk.neural_slot : -1.0;
+                const double cur_op0_gen  = (g_use_neural_pk[k] != 0) ? (double)g_active_neural[k].generation : 0.0;
+                /* Bind omega[0]=2/3 (DKD+dt_n+post-kick vel0, no/with residual), omega[1]=op0 slot (-1=spline), omega[2]=op0 gen. */
+                int ok_loc = ((lease1.meta.omega[0] == cur_mode) &&
+                              (lease1.meta.omega[1] == cur_op0_slot) &&
+                              (lease1.meta.omega[2] == cur_op0_gen) &&
+                              (dt_n >= 1.0e-4) &&
+                              do_min_image(m_ctr, pk.ctr).norm() < 0.15 * pk.r_max &&
                               lease1.meta.a0[0] > 0.0 && fabs(lease1.meta.a0[0] - pk.r_max) < 0.15 * pk.r_max &&
                               lease1.meta.a0[1] > 0.0 && fabs(lease1.meta.a0[1] - pk.v_scale) < 0.15 * pk.v_scale &&
                               lease1.meta.a0[2] > 0.0 && fabs(kd_ratio_op1 - lease1.meta.a0[2]) <= 0.05 * fabs(lease1.meta.a0[2]) &&
@@ -3287,6 +3310,8 @@ void ml_deep_orbit_open_windows(void)
                 if(n_k > OP1_MAX_LOCAL_BATCH) {ok_loc = 0;}
                 std::vector<Vec3<double>> cand_x, cand_v;
                 bool submitted_dev = false;
+                /* [0]=m_tot, [1..3]=P_base, [4]=2*KE_base_raw, [5..7]=P_pred, [8]=2*KE_pred_raw (shifted by v_com_end). */
+                double loc_mom[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                 if(ok_loc && n_k > 0) {
                     g_do_op1_in.ensure(n_k * 7, "ml_do_op1_in", "ml_do_h_op1_in", 7 * 256);
                     g_do_op1_out.ensure(n_k * 6, "ml_do_op1_out", "ml_do_h_op1_out", 6 * 256);
@@ -3294,7 +3319,8 @@ void ml_deep_orbit_open_windows(void)
                     for(int u = 0; u < n_k; u++) {
                         const MemberEntry &me = g_members[pk_mems[u]];
                         const Vec3<double> dx0 = do_min_image(me.x0, pk.ctr);
-                        const Vec3<double> dv0 = me.v0 - pk.v_ctr;
+                        const Vec3<double> vel0 = me.v0 + me.opening_residual * g_opening_dk_half;
+                        const Vec3<double> dv0 = vel0 - pk.v_ctr;
                         double *dst = &g_do_op1_in.h(u * 7);
                         dst[0] = dx0[0] * inv_r; dst[1] = dx0[1] * inv_r; dst[2] = dx0[2] * inv_r;
                         dst[3] = dv0[0] * inv_v; dst[4] = dv0[1] * inv_v; dst[5] = dv0[2] * inv_v;
@@ -3313,20 +3339,24 @@ void ml_deep_orbit_open_windows(void)
                         op1_exec.fence();
                         cand_x.resize((size_t)n_k);
                         cand_v.resize((size_t)n_k);
+                        const double dx_sc = pk.r_max * dt_n * dt_n;
+                        const double dv_sc = pk.v_scale * dt_n;
+                        const Vec3<double> v_com_end = pk.v_ctr + pk.a0 * dk_tot;
                         for(int u = 0; u < n_k; u++) {
                             if(g_do_op1_ood.h(u) == 0) {ok_loc = 0; break;}
                             const double *out = &g_do_op1_out.h(u * 6);
                             for(int c = 0; c < 6; c++) {
-                                if(!std::isfinite(out[c]) || fabs(out[c]) > 1.5) {ok_loc = 0; break;}
+                                if(!std::isfinite(out[c]) || fabs(out[c]) > 2.5) {ok_loc = 0; break;}
                             }
                             if(!ok_loc) {break;}
                             const MemberEntry &me = g_members[pk_mems[u]];
-                            const Vec3<double> dx0 = do_min_image(me.x0, pk.ctr);
-                            const Vec3<double> dv0 = me.v0 - pk.v_ctr;
-                            const Vec3<double> dx_res{out[0] * pk.r_max, out[1] * pk.r_max, out[2] * pk.r_max};
-                            const Vec3<double> dv_res{out[3] * pk.v_scale, out[4] * pk.v_scale, out[5] * pk.v_scale};
-                            const Vec3<double> xe = pk.ctr + pk.v_ctr * dt_drift_op1 + dx0 + dv0 * dt_drift_op1 + dx_res;
-                            const Vec3<double> ve = pk.v_ctr + dv0 + dv_res;
+                            const Vec3<double> vel0 = me.v0 + me.opening_residual * g_opening_dk_half;
+                            Vec3<double> x_base{}, v_base{};
+                            do_eval_op1_dkd_base_host(k, pk, me.x0, vel0, dt_drift_op1, dk_tot, x_base, v_base);
+                            const Vec3<double> dx_res{out[0] * dx_sc, out[1] * dx_sc, out[2] * dx_sc};
+                            const Vec3<double> dv_res{out[3] * dv_sc, out[4] * dv_sc, out[5] * dv_sc};
+                            const Vec3<double> xe = x_base + dx_res;
+                            const Vec3<double> ve = v_base + dv_res;
                             const Vec3<double> vc = do_min_image(xe, me.x0) * (1.0 / dt_drift_op1);
                             for(int d = 0; d < 3; d++) {
                                 if(!std::isfinite(xe[d]) || !std::isfinite(ve[d]) || !std::isfinite(vc[d])) {
@@ -3335,6 +3365,14 @@ void ml_deep_orbit_open_windows(void)
                                 }
                             }
                             if(!ok_loc) {break;}
+                            const double mp = P[me.pidx].Mass;
+                            const Vec3<double> vb_rel = v_base - v_com_end;
+                            const Vec3<double> ve_rel = ve     - v_com_end;
+                            loc_mom[0] += mp;
+                            loc_mom[1] += mp * vb_rel[0]; loc_mom[2] += mp * vb_rel[1]; loc_mom[3] += mp * vb_rel[2];
+                            loc_mom[4] += mp * vb_rel.norm_sq();
+                            loc_mom[5] += mp * ve_rel[0]; loc_mom[6] += mp * ve_rel[1]; loc_mom[7] += mp * ve_rel[2];
+                            loc_mom[8] += mp * ve_rel.norm_sq();
                             cand_x[u] = xe;
                             cand_v[u] = ve;
                         }
@@ -3342,6 +3380,29 @@ void ml_deep_orbit_open_windows(void)
                 }
                 int ok_all = 0;
                 MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                if(ok_all == 1) {
+                    double glob_mom[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                    MPI_Allreduce(loc_mom, glob_mom, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                    bool fin_ok = (glob_mom[0] > 0.0);
+                    for(int i = 0; i < 9 && fin_ok; i++) {
+                        if(!std::isfinite(glob_mom[i])) {fin_ok = false;}
+                    }
+                    /* Compare COM-centered internal KE (invariant to post-admission COM shift) within 0.05%. */
+                    if(!fin_ok) {
+                        ok_all = 0;
+                    } else {
+                        const double inv_m = 1.0 / glob_mom[0];
+                        const double p2_base = glob_mom[1]*glob_mom[1] + glob_mom[2]*glob_mom[2] + glob_mom[3]*glob_mom[3];
+                        const double p2_pred = glob_mom[5]*glob_mom[5] + glob_mom[6]*glob_mom[6] + glob_mom[7]*glob_mom[7];
+                        const double ke_int_base = glob_mom[4] - inv_m * p2_base;
+                        const double ke_int_pred = glob_mom[8] - inv_m * p2_pred;
+                        if(!std::isfinite(ke_int_base) || !std::isfinite(ke_int_pred) ||
+                           !(ke_int_base > 0.0) || !(ke_int_pred > 0.0) ||
+                           fabs(ke_int_pred - ke_int_base) > 5.0e-4 * ke_int_base) {
+                            ok_all = 0;
+                        }
+                    }
+                }
                 (void)ml_engine_release_lease_raw(lease1, submitted_dev ? &op1_exec : nullptr);
                 if(ok_all == 1) {
                     g_peak_used_op1_flow[k] = 1;
@@ -3674,10 +3735,10 @@ void ml_deep_orbit_close_due_windows(void)
 
 #ifdef ML_NEURAL_POTENTIAL
     /* Second live N-body operator (orbit_flow_residual, 7->12->12->6, 330 params):
-     * All ranks (including empty ranks) contribute bounded local closing-window deflection residuals
-     * relative to the native-drift ballistic baseline in the periodic moving frame, gathered and
-     * deterministically k-way-merged by stable (ParticleKey, Ti_open) identity on owner (k % NTask).
-     * Skip on the final-output stop path where no further steps will consume the trained model. */
+     * All ranks (including empty ranks) contribute bounded local closing-window higher-order residuals
+     * relative to the 1-eval symplectic midpoint DKD baseline (with active hybrid force & post-kick vel0),
+     * normalized by (r_max*dt_n^2, v_scale*dt_n) and k-way-merged by stable (ParticleKey, Ti_open) identity
+     * on owner (k % NTask). Skip on the final-output stop path where no further steps consume the model. */
     if(!(All.Ti_Current >= TIMEBASE || All.Time > All.TimeMax)) {
         const int op1 = ml_engine_builtin_op_orbit_flow();
         const int n_pk = std::min((int)g_peaks.size(), std::min(DO_MAX_PEAKS, ML_MAX_SLOTS_PER_OP));
@@ -3693,14 +3754,15 @@ void ml_deep_orbit_close_due_windows(void)
             for(int k = 0; k < n_pk; k++) {
                 const LearnedPeak &pk = g_peaks[k];
                 if(g_peak_used_op1_flow[k] != 0) {continue;} /* anti-self-distillation: train only on sub-integrated windows */
-                if(pk.has_rotation() || pk.is_bar != 0 || !(pk.r_max > 1.0e-30) || !(pk.v_scale > 1.0e-30) || !(dt_drift > 1.0e-30)) {
+                if(k >= g_opening_com_count || !(g_opening_com[k].count > 0.0) ||
+                   pk.has_rotation() || pk.is_bar != 0 || !(pk.r_max > 1.0e-30) || !(pk.v_scale > 1.0e-30) || !(dt_drift > 1.0e-30)) {
                     continue; /* match foreground eligibility predicate (Codex P1-1) */
                 }
                 const double inv_r = 1.0 / pk.r_max;
                 const double inv_v = 1.0 / pk.v_scale;
                 const double t_orb = pk.r_max / pk.v_scale;
                 const double dt_n  = (t_orb > 1.0e-30) ? (dt_drift / t_orb) : 0.0;
-                if(dt_n > 0.08) {continue;} /* smooth linear sub-orbital regime only */
+                if(dt_n < 1.0e-4 || dt_n > 0.08) {continue;} /* smooth linear sub-orbital regime only */
 
                 /* Rank-symmetric backoff check from slot owner (avoids repeated doomed MPI_Gatherv + GPU cycles). */
                 int skip_op1 = 0;
@@ -3741,21 +3803,24 @@ void ml_deep_orbit_close_due_windows(void)
                 std::vector<uint64_t> keys;
                 rec.reserve((size_t)n_loc * 14u);
                 keys.reserve((size_t)n_loc);
+                const double inv_dx_sc = 1.0 / (pk.r_max * dt_n * dt_n);
+                const double inv_dv_sc = 1.0 / (pk.v_scale * dt_n);
                 for(int u = 0; u < n_loc; u++) {
                     const int pick = (int)(((long long)u * n_loc_raw) / n_loc);
                     const MemberEntry &me = g_members[loc_idx[pick]];
                     const Vec3<double> dx0 = do_min_image(me.x0, pk.ctr);
-                    const Vec3<double> dv0 = me.v0 - pk.v_ctr;
-                    const Vec3<double> dx1 = do_min_image(P[me.pidx].Pos, pk.ctr + pk.v_ctr * dt_drift);
-                    const Vec3<double> dv1 = me.v_end - pk.v_ctr;
-                    const Vec3<double> dx_res = dx1 - (dx0 + dv0 * dt_drift);
-                    const Vec3<double> dv_res = dv1 - dv0;
+                    const Vec3<double> vel0 = me.v0 + me.opening_residual * g_opening_dk_half;
+                    const Vec3<double> dv0 = vel0 - pk.v_ctr;
+                    Vec3<double> x_base{}, v_base{};
+                    do_eval_op1_dkd_base_host(k, pk, me.x0, vel0, dt_drift, dk_close_tot, x_base, v_base);
+                    const Vec3<double> dx_res = do_min_image(P[me.pidx].Pos, x_base);
+                    const Vec3<double> dv_res = me.v_end - v_base;
                     double row[14];
                     row[0] = dx0[0] * inv_r; row[1] = dx0[1] * inv_r; row[2] = dx0[2] * inv_r;
                     row[3] = dv0[0] * inv_v; row[4] = dv0[1] * inv_v; row[5] = dv0[2] * inv_v;
                     row[6] = dt_n;
-                    row[7]  = dx_res[0] * inv_r; row[8]  = dx_res[1] * inv_r; row[9]  = dx_res[2] * inv_r;
-                    row[10] = dv_res[0] * inv_v; row[11] = dv_res[1] * inv_v; row[12] = dv_res[2] * inv_v;
+                    row[7]  = dx_res[0] * inv_dx_sc; row[8]  = dx_res[1] * inv_dx_sc; row[9]  = dx_res[2] * inv_dx_sc;
+                    row[10] = dv_res[0] * inv_dv_sc; row[11] = dv_res[1] * inv_dv_sc; row[12] = dv_res[2] * inv_dv_sc;
                     row[13] = 1.0;
                     rec.insert(rec.end(), row, row + 14);
                     uint64_t sk = hash_pkey(me.key, (uint64_t)g_ti_open);
@@ -3791,6 +3856,9 @@ void ml_deep_orbit_close_due_windows(void)
                         dreq.meta.a0[0] = pk.r_max;
                         dreq.meta.a0[1] = pk.v_scale;
                         dreq.meta.a0[2] = kd_ratio; /* bind kick/drift regime (Codex P0-1) */
+                        dreq.meta.omega[0] = g_opening_com[k].opening_residual_valid ? 3.0 : 2.0; /* DKD+dt_n+post-kick vel0, no/with residual */
+                        dreq.meta.omega[1] = (g_use_neural_pk[k] != 0) ? (double)pk.neural_slot : -1.0;
+                        dreq.meta.omega[2] = (g_use_neural_pk[k] != 0) ? (double)g_active_neural[k].generation : 0.0;
                         for(int d = 0; d < 6; d++) {dreq.meta.in_min[d] = -4.0; dreq.meta.in_max[d] = 4.0;}
                         /* Bind validated duration envelope tightly to +/-10% of training dt_n (Codex P0-1) */
                         dreq.meta.in_min[6] = dt_n * 0.90;

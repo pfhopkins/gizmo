@@ -5261,7 +5261,8 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
     op1.arch.layers[0]        = {ML_LAYER_DENSE, 7,  12, ML_ACT_SILU,   0, 0, 0, 0};
     op1.arch.layers[1]        = {ML_LAYER_DENSE, 12, 12, ML_ACT_TANH,   0, 0, 0, 0};
     op1.arch.layers[2]        = {ML_LAYER_DENSE, 12,  6, ML_ACT_LINEAR, 0, 0, 0, 0};
-    op1.loss                  = {ML_LOSS_HUBER_ABS, 1.0, 1.0, 1.0, 0.0};
+    /* Keep huber_delta=1.0 for absolute Huber training; tighten holdout rel_floor=0.5 for O(1) DKD residuals. */
+    op1.loss                  = {ML_LOSS_HUBER_ABS, 1.0, 0.5, 1.0, 0.0};
     op1.opt                   = {ML_OPT_ADAM, 0.025, 0.0, 10.0};
     op1.gate                  = {0.08, 0.18, 0.35, 2.0, 0.05};
     const int id1 = (id0 >= 0) ? ml_engine_register_operator(op1, false) : -1;
