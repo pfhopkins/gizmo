@@ -23,6 +23,8 @@
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
 
+extern "C" void gizmo_gpu_free_shared(void *ptr);
+
 
 static struct gpu_gravity_tree_soa_t soa_ = {0};
 static void  *soa_walk_slab_    = NULL;
