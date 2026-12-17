@@ -325,6 +325,28 @@ static bool force_kick_recover(const char *phase)
     return drained;
 }
 
+/* Async-safe runtime launch check: avoids touching the managed device error sentinel
+ * while kernels are still in flight (required on CUDA builds with concurrentManagedAccess == 0). */
+static int force_kick_peek_launch_error(const char *tag, int n)
+{
+#if defined(__CUDACC__)
+    cudaError_t err = cudaGetLastError();
+    if(err != cudaSuccess) {
+        printf("[GPU] GPU kernel '%s' launch error (N=%d): runtime='%s'\n", tag, n, cudaGetErrorString(err));
+        return 1;
+    }
+#elif defined(__HIPCC__)
+    hipError_t err = hipGetLastError();
+    if(err != hipSuccess) {
+        printf("[GPU] GPU kernel '%s' launch error (N=%d): runtime='%s'\n", tag, n, hipGetErrorString(err));
+        return 1;
+    }
+#else
+    (void)tag; (void)n;
+#endif
+    return 0;
+}
+
 static ForceKickModeB force_kick_modeb_prepare(int n, bool drift)
 {
     if(!mode_b_host_tree_has_pinned_nodes() || n == 0) {return {};}
@@ -339,7 +361,7 @@ static ForceKickModeB force_kick_modeb_prepare(int n, bool drift)
             if(drift) {out.drifted = kick_modeb.data + patch_bytes + index_bytes;}
             using Counters = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
             Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(), Counters(out.counts, 2), 0);
-            if(!gizmo_gpu_check_last_error("force_kick_modeb_prepare", n, -1, false)) {return out;}
+            if(!force_kick_peek_launch_error("force_kick_modeb_prepare", n)) {return out;}
         }
     } catch(...) {
         (void) force_kick_recover("force_kick_modeb_prepare");
@@ -789,9 +811,14 @@ bool gpu_force_update_tree_wave65a(void)
             }
         });
         // The touched-node validation below waits on this same default stream.
-        // A full sweep can mutate the tree before that validation.
-        if(sweep || nuniq == 0) {exec.fence("gpu_force_kick_reduce_bottom_up");}
-        if(gizmo_gpu_check_last_error("gpu_force_kick_reduce_bottom_up", nuniq, -1, false) != 0) {throw std::runtime_error(failure);}
+        // A full sweep can mutate the tree before that validation; only touch the
+        // managed error sentinel once fenced (async launch check otherwise).
+        if(sweep || nuniq == 0) {
+            exec.fence("gpu_force_kick_reduce_bottom_up");
+            if(gizmo_gpu_check_last_error("gpu_force_kick_reduce_bottom_up", nuniq, -1, false) != 0) {throw std::runtime_error(failure);}
+        } else if(force_kick_peek_launch_error("gpu_force_kick_reduce_bottom_up", nuniq) != 0) {
+            throw std::runtime_error(failure);
+        }
         const double drift_start = my_second();
         kick_diag.kern_b_s += timediff(b_start, drift_start);
 

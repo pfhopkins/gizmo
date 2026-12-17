@@ -661,11 +661,15 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
 
     // Small receives use the same host sort as before. The validation reduction publishes
     // the pinned keys to the host, and the commit reads the sorted keys in place.
-    const bool host_sort = nr > 1 && nr <= hydro_reverse_host_rows &&
+    bool host_sort = nr > 1 && nr <= hydro_reverse_host_rows &&
         Kokkos::SpaceAccessibility<HydroReverseExec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
     if(host_sort && wire.pinned_keys.extent(0) < (size_t)nr) {
-        wire.pinned_keys = decltype(wire.pinned_keys)(
-            Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_host_keys"), nr);
+        try {
+            wire.pinned_keys = decltype(wire.pinned_keys)(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_host_keys"), nr);
+        } catch(const std::exception &) {
+            host_sort = false;
+        }
     }
     if(!host_sort) {hydro_reverse_reserve(wire.order, nr, "hydro_reverse_owner_order");}
     auto *keys = host_sort ? wire.pinned_keys.data() : wire.order.data();

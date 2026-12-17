@@ -2724,13 +2724,21 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
         }
     }
 #endif
-#if defined(_OPENMP) && !defined(CHIMES)
-    if(!used_parallel_elim && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && first_bad < numpart_local && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
+#if !defined(CHIMES)
+    if(!used_parallel_elim && !repair_walk_links && gizmo_controlled_stop_local_reason() == NULL && first_bad < numpart_local
+       && (prefer_host
+#ifdef _OPENMP
+           || gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local)
+#endif
+          ))
     {
-        /* Two-phase disjoint OpenMP compaction when many particles are eliminated: keeps
+        /* Two-phase disjoint host compaction: matches the GPU two-phase move order exactly
+         * (so Step-0 prefer_host is order-identical even without OpenMP) while keeping
          * Phase-1 (gas) and Phase-2 (non-gas) src/dst ranges strictly disjoint. */
         long long n_dead_gas = 0, n_dead_nongas = 0;
-#pragma omp parallel for schedule(static) reduction(+:n_dead_gas, n_dead_nongas)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_dead_gas, n_dead_nongas) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) (numpart_local - first_bad)))
+#endif
         for(int k = first_bad; k < numpart_local; k++)
         {
             if(P[k].Mass <= 0 || !isfinite(P[k].Mass))
@@ -2760,6 +2768,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     if(P[k].Mass <= 0 || !isfinite(P[k].Mass)) {elim_dead_particle_metadata(k);}
                 }
                 /* Phase 1 pairing: dead gas slots in [0, new_ngas) <- live gas slots in [new_ngas, ngas_local). */
+                if(n_dead_gas > 0)
                 {
                     int lo = (first_bad < new_ngas) ? first_bad : new_ngas;
                     int hi = ngas_local - 1;
@@ -2780,7 +2789,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                 }
                 const int has_wakeup = (WakeupDirty && WakeupDirtyValid) ? 1 : 0;
                 if(n_gas_mv > 0) {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_gas_mv))
+#endif
                     for(int q = 0; q < n_gas_mv; q++)
                     {
                         const int d = gas_dst[q], s = gas_src[q];
@@ -2797,8 +2808,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                  * non-gas in [ngas_local, new_numpart)) <- live non-gas slots in [max(new_numpart, ngas_local), numpart_local). */
                 {
                     const int ng_src_min = (new_numpart > ngas_local) ? new_numpart : ngas_local;
+                    const int lo_start = (n_dead_gas > 0) ? new_ngas : first_bad;
                     int hi = numpart_local - 1;
-                    for(int lo = new_ngas; lo < new_numpart; lo++)
+                    for(int lo = lo_start; lo < new_numpart; lo++)
                     {
                         if(lo >= ngas_local && P[lo].Mass > 0 && isfinite(P[lo].Mass)) {continue;}
                         while(hi >= ng_src_min && (P[hi].Mass <= 0 || !isfinite(P[hi].Mass))) {hi--;}
@@ -2814,7 +2826,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     force_tree_swap_attachment_slots(ng_dst[q], ng_src[q]);
                 }
                 if(n_ng_mv > 0) {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_ng_mv))
+#endif
                     for(int q = 0; q < n_ng_mv; q++)
                     {
                         const int d = ng_dst[q], s = ng_src[q];
@@ -2827,7 +2841,9 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk, bool gas_app
                     }
                 }
                 if(has_wakeup) {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(static) if((numpart_local - new_numpart) >= 4096)
+#endif
                     for(int k = new_numpart; k < numpart_local; k++) {WakeupDirty[k] = 0;}
                 }
                 ngas_local = new_ngas;
