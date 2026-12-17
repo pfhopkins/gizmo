@@ -1286,7 +1286,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition");
     particle_arena::layout_drain("domain_Decomposition");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
-    source_reach_map_invalidate();   /* the top-leaf layout is about to change */
+    source_reach_map_invalidate_geometry();
     mode_b_host_tree_invalidate();
     int i, ret, retsum; size_t bytes, all_bytes; double t0, t1;
     
@@ -1665,7 +1665,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     (void) ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light");
     particle_arena::layout_drain("domain_Decomposition_light");
     gizmo_exit_bad_stop_if_requested("domain:precondition");
-    source_reach_map_invalidate();   /* the top-leaf layout is about to change */
+    source_reach_map_invalidate();   /* keep certificates for this top-tree geometry */
     mode_b_host_tree_invalidate();
     int i; double t0, t1;
     int light_host_touched_particles = 0;
@@ -2034,6 +2034,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         domain_Decomposition(UseAllTimeBins, 0, 0, 1);
         return;
     }
+
+    source_reach_map_light_owners_changed();
 
     /* flag particles that need to move and accumulate exact export bytes for domain_countToGo() */
     t_dl_split = timediff(t_dl_p0, my_second());

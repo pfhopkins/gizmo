@@ -40,6 +40,8 @@
 void source_reach_map_build(int usable);
 /* At the start of a tree build: until rebuilt, symmetric exports use the node bound. */
 void source_reach_map_invalidate(void);
+void source_reach_map_invalidate_geometry();
+void source_reach_map_light_owners_changed();
 void source_reach_map_release();
 
 struct SourceReachCoverage {
