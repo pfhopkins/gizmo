@@ -1553,6 +1553,16 @@ extern "C" size_t gizmo_gpu_device_cache_bytes(void)
 #endif
 }
 
+extern "C" size_t gizmo_gpu_device_alloc_footprint(size_t nbytes)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    const int c = device_cache_class(nbytes);
+    return (c >= 0) ? device_cache_class_bytes(c) : nbytes;
+#else
+    return nbytes;
+#endif
+}
+
 extern "C" size_t gizmo_gpu_device_deferred_free_bytes(void)
 {
 #if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
@@ -1598,8 +1608,13 @@ extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
     nlr_mode_d_workspace_growth_bounds(&cold_growth_b, &cold_retire_b);
     std::lock_guard<std::mutex> guard(g_device_cache_mutex);
     if(g_device_cache_closed) {return 0;}
+    const size_t borrowed_cache_b = (g_device_cache_issued_bytes > g_device_cache_kept_bytes)
+                                  ? (g_device_cache_issued_bytes - g_device_cache_kept_bytes) : 0u;
     const size_t overflow_possible = (g_device_cache_issued_bytes > DEVICE_CACHE_CAP)
-                                   ? (g_device_cache_issued_bytes - DEVICE_CACHE_CAP) : 0u;
+                                   ? std::min(borrowed_cache_b,
+                                              sat_add_size(g_device_cache_issued_bytes - DEVICE_CACHE_CAP,
+                                                           DEVICE_CACHE_MAX_BLOCK))
+                                   : 0u;
     const size_t live_retire_b = sat_add_size(
         sat_add_size(sat_add_size(g_device_large_issued_bytes, g_shared_issued_bytes),
                      overflow_possible),

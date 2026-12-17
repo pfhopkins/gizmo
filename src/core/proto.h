@@ -755,6 +755,7 @@ extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
 extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
 extern "C" size_t gizmo_gpu_device_cache_bytes(void);    /* bytes kept for reuse (free on demand) */
+extern "C" size_t gizmo_gpu_device_alloc_footprint(size_t nbytes); /* actual device footprint after slab size-class rounding */
 extern "C" void  nlr_mode_d_workspace_growth_bounds(size_t *growth_out, size_t *retire_out); /* conservative cold-call growth and deferred-retirement bounds across all compiled Mode D specs */
 extern "C" void  gizmo_gpu_copy_staging_release(void);   /* releases that buffer (teardown) */
 extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes);   /* host and device-only memory (waits for all device work first) */

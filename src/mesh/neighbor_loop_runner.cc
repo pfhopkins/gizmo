@@ -5056,6 +5056,16 @@ static int mode_d_arena_grow(ModeDCallLease *lease, long long c, size_t query_by
 {
     ModeDRoundArena &a = lease->arena;
     if(c <= a.capacity) {return 0;}
+    /* Geometric doubling with half-cap promotion on arena replacement: every non-final
+     * replacement capacity is strictly < cap_lim / 2 and at least doubles the prior capacity,
+     * so across any number of iterative subgroup exchanges total arena bytes allocated is
+     * strictly < 2 * max_arena_bytes and retired predecessors stay strictly < max_arena_bytes. */
+    const long long cap_lim = lease->plan.arena_capacity_limit;
+    if(a.base && a.capacity > 0 && cap_lim > c) {
+        const long long doubled = (a.capacity <= LLONG_MAX / 2) ? (2LL * a.capacity) : cap_lim;
+        if(doubled > c) {c = doubled;}
+        if(c >= cap_lim || c >= (cap_lim + 1LL) / 2LL) {c = cap_lim;}
+    }
     long long offset[MODE_D_ARENA_ROWS];
     const long long bytes = mode_d_arena_layout(c, query_bytes, reply_bytes, offset);
     if(bytes <= 0) {return 1;}
@@ -10437,15 +10447,18 @@ template void run_neighbor_loop<GrainRTGrainSpec>(const neighbor_loop_args&);
 #endif
 
 struct ModeDColdBoundAccum {
-    long long max_row_bytes[MODE_D_LEASE_BUFFERS] = {0};
-    long long max_arena_bytes = 0;
-    size_t    max_batch_bytes = 0;
-    bool      overflow = false;
+    size_t max_spec_bytes = 0u;
+    bool   overflow = false;
 };
 
 static inline size_t mode_d_sat_add(size_t a, size_t b)
 {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
+}
+
+static inline size_t mode_d_alloc_footprint(long long bytes)
+{
+    return (bytes > 0) ? gizmo_gpu_device_alloc_footprint((size_t) bytes) : 0u;
 }
 
 template <typename Spec>
@@ -10477,16 +10490,22 @@ static inline void mode_d_bound_consider(ModeDColdBoundAccum &acc)
     }
     ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
     lease.buffers(rows, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes);
+
+    /* Cold-pool bound (zero pool credit so dispatches overlapping tree/pool teardown reserve
+     * both the retired old pool in live_issued and a full cold replacement), using the device
+     * allocator's exact slab size-class footprint for every allocation. */
+    size_t spec_b = 0u;
     for(int k = 0; k < MODE_D_LEASE_GROUP_ROW; k++) {
         if(rows[k].bytes < 0) {acc.overflow = true; return;}
-        if(rows[k].bytes > acc.max_row_bytes[k]) {acc.max_row_bytes[k] = rows[k].bytes;}
+        spec_b = mode_d_sat_add(spec_b, mode_d_alloc_footprint(rows[k].bytes));
     }
 
     long long max_arena_off[MODE_D_ARENA_ROWS];
     const long long arena_b = (cap_lim > 0)
                             ? mode_d_arena_layout(cap_lim, query_bytes, reply_bytes, max_arena_off) : 0LL;
     if(arena_b < 0) {acc.overflow = true; return;}
-    if(arena_b > acc.max_arena_bytes) {acc.max_arena_bytes = arena_b;}
+    const size_t arena_fp = mode_d_alloc_footprint(arena_b);
+    spec_b = mode_d_sat_add(spec_b, mode_d_sat_add(arena_fp, arena_fp));
 
     const long long lanes = gizmo_gpu_lane_count();
     const long long feed = (lanes > seg_records) ? lanes : seg_records;
@@ -10494,27 +10513,22 @@ static inline void mode_d_bound_consider(ModeDColdBoundAccum &acc)
     const long long max_r_b = mode_d_checked_product(feed, (long long) reply_bytes);
     if(max_q_b < 0 || max_r_b < 0) {acc.overflow = true; return;}
     if(max_q_b > 0 && max_r_b > 0) {
-        const ModeDLeasePool &pool = g_mode_d_lease_pool;
-        size_t spec_batch_b = 0u;
-        for(int m = 0; m < 2; m++) {
-            const int kq = MODE_D_LEASE_GROUP_ROW + 2 * m;
-            const int kr = kq + 1;
-            if(pool.row_bytes[kq] >= max_q_b && pool.row_bytes[kr] >= max_r_b) {continue;}
-            if(feed <= seg_records) {
-                if(rows[kq].bytes < 0 || rows[kr].bytes < 0) {acc.overflow = true; return;}
-                if(rows[kq].bytes > pool.row_bytes[kq] && rows[kq].bytes > 0) {
-                    spec_batch_b = mode_d_sat_add(spec_batch_b, (size_t) rows[kq].bytes);
-                }
-                if(rows[kr].bytes > pool.row_bytes[kr] && rows[kr].bytes > 0) {
-                    spec_batch_b = mode_d_sat_add(spec_batch_b, (size_t) rows[kr].bytes);
-                }
-            } else {
-                const size_t one_batch = mode_d_sat_add((size_t) max_q_b, (size_t) max_r_b);
-                spec_batch_b = mode_d_sat_add(spec_batch_b, mode_d_sat_add(one_batch, one_batch));
+        if(feed <= seg_records) {
+            for(int k = MODE_D_LEASE_GROUP_ROW; k < MODE_D_LEASE_BUFFERS; k++) {
+                if(rows[k].bytes < 0) {acc.overflow = true; return;}
+                spec_b = mode_d_sat_add(spec_b, mode_d_alloc_footprint(rows[k].bytes));
             }
+        } else {
+            const size_t one_batch = mode_d_sat_add(mode_d_alloc_footprint(max_q_b),
+                                                    mode_d_alloc_footprint(max_r_b));
+            const size_t two_batches = mode_d_sat_add(one_batch, one_batch);
+            spec_b = mode_d_sat_add(spec_b, mode_d_sat_add(two_batches, two_batches));
         }
-        if(spec_batch_b > acc.max_batch_bytes) {acc.max_batch_bytes = spec_batch_b;}
     }
+    if(MaxNodes > 0) {
+        spec_b = mode_d_sat_add(spec_b, gizmo_gpu_device_alloc_footprint((size_t) MaxNodes * sizeof(int)));
+    }
+    if(spec_b > acc.max_spec_bytes) {acc.max_spec_bytes = spec_b;}
 }
 
 /* Single-source cold-call growth and deferred-retirement bounds across every compiled Mode D spec.
@@ -10602,20 +10616,7 @@ extern "C" void nlr_mode_d_workspace_growth_bounds(size_t *growth_out, size_t *r
     mode_d_bound_consider<GrainRTGasSpec>(acc);
     mode_d_bound_consider<GrainRTGrainSpec>(acc);
 #endif
-    const long long init_shortfall = acc.overflow ? -1LL : mode_d_pool_shortfall(acc.max_row_bytes, acc.max_arena_bytes);
-    if(init_shortfall < 0) {
-        if(growth_out) {*growth_out = SIZE_MAX;}
-        if(retire_out) {*retire_out = SIZE_MAX;}
-        return;
-    }
-    size_t growth_b = (size_t) init_shortfall;
-    if(acc.max_arena_bytes > g_mode_d_lease_pool.arena_bytes && acc.max_arena_bytes > 0) {
-        growth_b = mode_d_sat_add(growth_b, (size_t) acc.max_arena_bytes);
-    }
-    growth_b = mode_d_sat_add(growth_b, acc.max_batch_bytes);
-    if(MaxNodes > 0) {
-        growth_b = mode_d_sat_add(growth_b, (size_t) MaxNodes * sizeof(int));
-    }
+    const size_t growth_b = acc.overflow ? SIZE_MAX : acc.max_spec_bytes;
     if(growth_out) {*growth_out = growth_b;}
     if(retire_out) {*retire_out = growth_b;}
 }
