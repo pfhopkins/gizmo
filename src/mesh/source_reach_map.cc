@@ -8,6 +8,7 @@
 #include <chrono>
 #include <vector>
 #include <new>
+#include <memory>
 #include <algorithm>
 #include <atomic>
 #ifdef _OPENMP
@@ -113,19 +114,45 @@ std::vector<float> g_top_enclose;                        /* per top-level node: 
 std::vector<TopTreeWalkNode> g_top_walk;                 /* host-RAM snapshot of replicated top-level tree for build_own_lists() */
 /* Only the optional sender history is budgeted here. The live receive table is the delta base. */
 constexpr size_t SRM_CACHE_BYTES = 20u << 20;
+struct SourceReachMemberInput {
+    double pos[3], radius;
+    int type;
+};
 struct SourceReachCertificate {
     int leaf = -1, members = -1;
     float widen = 0, growth = 0;
+    double max_test = 0;
     SourceReachEntry envelope{};
-    std::vector<SourceReachEntry> entries;
+    std::unique_ptr<SourceReachMemberInput[]> inputs;
+    std::unique_ptr<SourceReachEntry[]> entries;
+    size_t n_entries = 0;
+    bool reused = false;
 };
+struct SourceReachCacheCandidate {
+    const SourceReachCertificate *old = nullptr;
+    size_t count = 0, matches = 0, cursor = 0;
+};
+
+size_t certificate_payload_bytes(const SourceReachCertificate &cert)
+{
+    return cert.members < 0 ? 0 : (size_t)cert.members * sizeof(SourceReachMemberInput) +
+                                  cert.n_entries * sizeof(SourceReachEntry);
+}
+
+void retire_certificate(SourceReachCertificate &cert)
+{
+    const int leaf = cert.leaf;
+    cert = SourceReachCertificate{};
+    cert.leaf = leaf;
+}
+
 std::vector<SourceReachCertificate> g_certificates;
 std::vector<int> g_exchange_owners;
+bool g_have_delta_base = false;   /* rank-uniform, published after the exchange */
 struct SourceReachGeometry {
-    double box[4], atime, max_radius, scale;
+    double box[4], max_radius, scale;
     bool operator==(const SourceReachGeometry &other) const {
-        return std::equal(box, box + 4, other.box) && atime == other.atime &&
-               max_radius == other.max_radius && scale == other.scale;
+        return std::equal(box, box + 4, other.box) && max_radius == other.max_radius && scale == other.scale;
     }
 };
 SourceReachGeometry g_cache_geometry{};
@@ -134,6 +161,7 @@ void clear_reuse_history()
 {
     std::vector<SourceReachCertificate>().swap(g_certificates);
     std::vector<int>().swap(g_exchange_owners);
+    g_have_delta_base = false;
 }
 
 std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
@@ -437,58 +465,17 @@ inline SourceReachEntry finalize_source_reach_entry(int t_leaf, int u_leaf,
     return e;
 }
 
-/* Certify against a whole-leaf box and per-type maxima. An exact octant entry only
- * encloses members hitting that one destination, so it cannot certify a moving leaf.
- * Walk all owners, including local destinations that may move to a different rank.
- * The axis tests are necessary conditions for the member overlap predicate. Using
- * them alone also avoids tightening the circumsphere test when forming the union. */
-bool build_certified_entries(SourceReachCertificate &cert, const double center[3],
-                             std::atomic<size_t> &bytes, std::vector<SourceReachEntry> &entries, double deadline)
+/* Exact destination subsets can differ even when these aggregate bounds agree.
+ * Only identical member inputs and allowances can skip the exact evaluator. */
+bool same_member_input(const SourceReachMemberInput &a, const SourceReachMemberInput &b)
 {
-    auto &e = cert.envelope;
-    double c[3], hw[3];
-    double reach = -1;
-    for(float r : e.reach) {reach = DMAX(reach, r);}
-    if(cert.members > 0) {
-        const double grown = grown_radius(reach, cert.growth);
-        if(!(grown >= 0)) {return false;}
-        const double radius = g_scale_max * grown + cert.widen;
-        for(int k = 0; k < 3; k++) {
-            c[k] = center[k] + 0.5 * ((double)e.lo[k] + e.hi[k]);
-            hw[k] = 0.5 * ((double)e.hi[k] - e.lo[k]);
-            if(!std::isfinite(c[k]) || !std::isfinite(hw[k])) {return false;}
-        }
-        int idx = 0, visits = 0;
-        while(idx >= 0) {
-            if(deadline > 0 && (visits++ & 255) == 0 && wall_seconds() > deadline) {return false;}
-            const auto &tw = g_top_walk[(size_t)idx];
-            double dx, dy, dz;
-            const double half = tw.half_enclose;
-            map_separation(tw.center[0] - c[0], tw.center[1] - c[1], tw.center[2] - c[2],
-                           half + hw[0], &dx, &dy, &dz);
-            const double distance[3] = {dx, dy, dz};
-            bool near = true;
-            for(int k = 0; k < 3; k++) {
-                const double extent = half + hw[k] + radius;
-                const double roundoff = 1.0e-12 * (fabs(tw.center[k]) + fabs(c[k]) + extent +
-                                                       fabs(boxSize_X) + fabs(boxSize_Y) + fabs(boxSize_Z));
-                near &= distance[k] <= extent + roundoff;
-            }
-            if(near && tw.leaf >= 0 && tw.leaf != cert.leaf) {
-                if(entries.size() == (size_t)SRM_BUILD_MAX_DESTS_PER_LEAF) {return false;}
-                e.u_leaf = tw.leaf;
-                entries.push_back(e);
-            }
-            idx = near && tw.leaf < 0 ? tw.next_rel : tw.sib_rel;
-        }
-    }
-    const size_t add = entries.size() * sizeof(SourceReachEntry);
-    size_t used = bytes.load(std::memory_order_relaxed);
-    do {
-        if(used > SRM_CACHE_BYTES || add > SRM_CACHE_BYTES - used) {return false;}
-    } while(!bytes.compare_exchange_weak(used, used + add, std::memory_order_relaxed));
-    cert.entries.assign(entries.begin(), entries.end());
-    return true;
+    return a.type == b.type && a.radius == b.radius && std::equal(a.pos, a.pos + 3, b.pos);
+}
+
+bool same_entry(const SourceReachEntry &a, const SourceReachEntry &b)
+{
+    return a.u_leaf == b.u_leaf && std::memcmp(a.lo, b.lo, sizeof(a.lo)) == 0 &&
+           std::memcmp(a.hi, b.hi, sizeof(a.hi)) == 0 && std::memcmp(a.reach, b.reach, sizeof(a.reach)) == 0;
 }
 
 /* Build this rank's lists for its own leaves T.  Returns 0 on success; 1 if a member's reach cannot be bounded, an
@@ -498,7 +485,8 @@ bool build_certified_entries(SourceReachCertificate &cert, const double center[3
  * baseline is a volume-stopped probe) and rank entry budget abort early before unbounded work accumulates. */
 int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, const ModeBHostTreeView *hv,
                     std::vector<unsigned char> &aborted, double t_start, double &stage_done,
-                    std::vector<SourceReachCertificate> &certs, std::vector<unsigned char> &dirty)
+                    std::vector<SourceReachCertificate> &certs, std::vector<SourceReachCacheCandidate> &candidates,
+                    std::vector<unsigned char> &dirty)
 {
     const int tree_slots = All.TreeParticleSlots, base = All.TreeNodeIndexBase, local_end = base + MaxNodes;
     const int use_hv = (hv && hv->nodes && hv->nextnode && hv->father &&
@@ -543,103 +531,102 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         return 1;
     }
 
-    int invalid_link = 0;
-    std::atomic<size_t> cache_bytes(certs.size() * sizeof(SourceReachCertificate) +
-                                    (size_t)NTopleaves * sizeof(int));
-    for(const auto &cert : g_certificates) {
-        cache_bytes.fetch_add(cert.entries.size() * sizeof(SourceReachEntry), std::memory_order_relaxed);
-    }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) reduction(|:invalid_link, behind)
-#endif
-    for(int s = 0; s < n_own; s++) {
-        const int t_node = DomainNodeIndex[g_own[s].leaf];
-        const int t_off = t_node - base;
-        const int t_in_hv = (use_hv && t_off >= 0 && t_off < hv_nnodes);
-        const int stop = t_in_hv ? hv_nodes[t_off].sibling : Nodes[t_node].u.d.sibling;
-        int p = t_in_hv ? hv_nodes[t_off].nextnode : Nodes[t_node].u.d.nextnode;
-        size_t cnt = 0;
-        SourceReachCertificate cert;
-        cert.leaf = g_own[s].leaf;
-        cert.widen = g_widen_allowed[cert.leaf];
-        cert.growth = g_growth_allowed[cert.leaf];
-        const double center[3] = {
-            t_in_hv ? hv_nodes[t_off].center[0] : (double)Nodes[t_node].center[0],
-            t_in_hv ? hv_nodes[t_off].center[1] : (double)Nodes[t_node].center[1],
-            t_in_hv ? hv_nodes[t_off].center[2] : (double)Nodes[t_node].center[2]
-        };
-        double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-        double rr[6] = {-1, -1, -1, -1, -1, -1};
-        bool can_certify = !certs.empty();
+    /* Use the same DFS order as the exact gather. The cache stores search inputs,
+     * independent of particle slot numbers, and refreshes coverage at the new slots. */
+    auto walk_members = [&](int leaf, auto &&visit) {
+        const int node = DomainNodeIndex[leaf], off = node - base;
+        const bool in_view = use_hv && off >= 0 && off < hv_nnodes;
+        const int stop = in_view ? hv_nodes[off].sibling : Nodes[node].u.d.sibling;
+        int p = in_view ? hv_nodes[off].nextnode : Nodes[node].u.d.nextnode;
         while(p >= 0 && p != stop) {
             if(p < tree_slots) {
-                if(p >= g_covered_npart) {invalid_link = 1; break;}
-                const int father_p = use_hv ? hv_father[p] : Father[p];
-                const bool alive = (srm_p && p < srm_n) ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
-                if(father_p >= 0 && alive) {
-                    cnt++;
-                    if(can_certify) {
-                        const bool staged = srm_p && p < srm_n;
-                        const int type = staged ? srm_p[p].type : (int)P[p].Type;
-                        const double h = SOURCE_REACH_RADIUS_MARGIN *
-                            (staged ? srm_p[p].radius : force_hmax_per_type_particle_radius(p));
-                        double off[3];
-                        for(int k = 0; k < 3; k++) {
-                            off[k] = (staged ? srm_p[p].pos[k] : (double)P[p].Pos[k]) - center[k];
-                        }
-                        if(staged ? srm_p[p].behind : (P[p].Ti_current != All.Ti_Current)) {behind = 1;}
-                        const double grown = grown_radius(h, cert.growth);
-                        can_certify = type >= 0 && type < 6 && grown >= 0 &&
-                            std::isfinite(g_scale_max * grown + cert.widen) &&
-                            std::isfinite(off[0]) && std::isfinite(off[1]) && std::isfinite(off[2]);
-                        if(can_certify) {
-                            nearest_image(off[0], off[1], off[2]);
-                            g_covered[p] = float_at_or_below(h);
-                            for(int k = 0; k < 3; k++) {lo[k] = DMIN(lo[k], off[k]); hi[k] = DMAX(hi[k], off[k]);}
-                            rr[type] = DMAX(rr[type], h);
-                        }
-                    }
+                if(p >= g_covered_npart) {return false;}
+                const bool staged = srm_p && p < srm_n;
+                if((use_hv ? hv_father[p] : Father[p]) >= 0 &&
+                   (staged ? srm_p[p].type >= 0 : P[p].Mass > 0)) {
+                    visit(p, staged);
                 }
                 p = use_hv ? hv_nextnode[p] : Nextnode[p];
             } else if(p >= base && p < local_end) {
                 const int p_off = p - base;
                 p = (use_hv && p_off >= 0 && p_off < hv_nnodes) ? hv_nodes[p_off].nextnode : Nodes[p].u.d.nextnode;
-            } else {
-                break;
-            }
+            } else {break;}
         }
-        leaf_nm[(size_t) s] = cnt;
-        if(!can_certify || cnt > kMaxBatchMembers) {continue;}
-        cert.members = (int)cnt;
-        auto old = std::lower_bound(g_certificates.begin(), g_certificates.end(), cert.leaf,
+        return true;
+    };
+    auto member_input = [&](int p, bool staged) {
+        SourceReachMemberInput input;
+        for(int k = 0; k < 3; k++) {input.pos[k] = staged ? srm_p[p].pos[k] : (double)P[p].Pos[k];}
+        input.radius = SOURCE_REACH_RADIUS_MARGIN * (staged ? srm_p[p].radius : force_hmax_per_type_particle_radius(p));
+        input.type = staged ? srm_p[p].type : (int)P[p].Type;
+        return input;
+    };
+
+    bool lost_destinations = false;
+    for(size_t u = 0; !g_certificates.empty() && u < g_exchange_owners.size(); u++) {
+        if(g_exchange_owners[u] == ThisTask && DomainTask[u] != ThisTask) {lost_destinations = true; break;}
+    }
+
+    int invalid_link = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) reduction(|:invalid_link, behind)
+#endif
+    for(int s = 0; s < n_own; s++) {
+        const int t = g_own[s].leaf;
+        auto old = std::lower_bound(g_certificates.begin(), g_certificates.end(), t,
                                     [](const SourceReachCertificate &c, int leaf) {return c.leaf < leaf;});
-        bool clean = old != g_certificates.end() && old->leaf == cert.leaf && old->members == cert.members &&
-                     cert.widen <= old->widen && cert.growth <= old->growth;
-        if(clean && cnt > 0) {
-            for(int k = 0; k < 3; k++) {clean &= lo[k] >= old->envelope.lo[k] && hi[k] <= old->envelope.hi[k];}
-            for(int k = 0; k < 6; k++) {clean &= rr[k] <= old->envelope.reach[k];}
+        bool clean = !certs.empty() && old != g_certificates.end() && old->leaf == t && old->members >= 0 &&
+                     old->widen == g_widen_allowed[t] && old->growth == g_growth_allowed[t];
+        size_t count = 0;
+        if(!walk_members(t, [&](int p, bool staged) {
+            if(clean) {
+                if(staged ? srm_p[p].behind : P[p].Ti_current != All.Ti_Current) {behind = 1;}
+                const auto input = member_input(p, staged);
+                clean = count < (size_t)old->members && same_member_input(input, old->inputs[count]);
+                if(clean) {g_covered[p] = float_at_or_below(input.radius);}
+            }
+            count++;
+        })) {invalid_link = 1;}
+        clean = clean && count == (size_t)old->members;
+        if(clean && count > 0 && lost_destinations) {
+            /* Cold lists contain remote destinations only. Re-evaluate if a
+             * formerly local destination enters the exact builder's walk. */
+            const int node = DomainNodeIndex[t], off = node - base;
+            const bool in_view = use_hv && off >= 0 && off < hv_nnodes;
+            double center[3];
+            for(int k = 0; k < 3; k++) {center[k] = in_view ? hv_nodes[off].center[k] : (double)Nodes[node].center[k];}
+            const double h = 0.5 * (in_view ? hv_nodes[off].len : (double)Nodes[node].len), hw[3] = {h, h, h};
+            const auto &bounds = old->envelope;
+            double tight_center[3], tight_half[3];
+            for(int k = 0; k < 3; k++) {
+                tight_center[k] = center[k] + 0.5 * ((double)bounds.lo[k] + bounds.hi[k]);
+                tight_half[k] = 0.5 * ((double)bounds.hi[k] - bounds.lo[k]);
+            }
+            for_remote_leaves_near(center, hw, old->max_test, [&](int u, const double uc[3], double uh) {
+                if(g_exchange_owners[u] != ThisTask) {return 1;}
+                /* The box and type maxima only help rule out newly remote
+                 * destinations. A possible hit still goes through the exact builder. */
+                double distance[3];
+                map_separation(uc[0] - tight_center[0], uc[1] - tight_center[1], uc[2] - tight_center[2],
+                               uh + tight_half[0], &distance[0], &distance[1], &distance[2]);
+                for(int k = 0; k < 3; k++) {
+                    const double extent = uh + tight_half[k] + old->max_test;
+                    const double roundoff = 1.0e-12 * (fabs(uc[k]) + fabs(center[k]) + fabs(tight_center[k]) +
+                                        extent + fabs(boxSize_X) + fabs(boxSize_Y) + fabs(boxSize_Z));
+                    if(distance[k] > extent + roundoff) {return 1;}
+                }
+                clean = false;
+                return 0;
+            });
         }
         if(clean) {
-            certs[s].leaf = old->leaf;
-            certs[s].members = old->members;
-            certs[s].widen = old->widen;
-            certs[s].growth = old->growth;
-            certs[s].envelope = old->envelope;
-            certs[s].entries.swap(old->entries);
-            dirty[cert.leaf] = 0;
-            leaf_nm[s] = 0;
-            continue;
-        }
-
-        cert.envelope = finalize_source_reach_entry(cert.leaf, -1, lo, hi, rr);
-        try {
-            std::vector<SourceReachEntry> entries;
-            if(build_certified_entries(cert, center, cache_bytes, entries, deadline)) {
-                certs[s] = std::move(cert);
-                leaf_nm[s] = 0;
-            }
-        } catch(const std::bad_alloc &) {
-            /* If optional storage cannot be allocated, this leaf uses exact lists. */
+            certs[s] = std::move(*old);
+            certs[s].reused = true;
+            old->members = -1;
+            old->n_entries = 0;
+            dirty[t] = 0;
+        } else {
+            leaf_nm[s] = count;
         }
     }
 
@@ -1123,14 +1110,124 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
             if(removed > 0) {n_entries.fetch_sub(removed, std::memory_order_relaxed);}
         }
     }
+    if(!failed && !behind && !certs.empty()) {
+        /* Exact wire lists can stay clean even if their inputs drifted. Compare
+         * before retiring the old payload, then release it before admitting replacements. */
+        for(const auto &old : g_certificates) {
+            const int slot = own_slot(old.leaf);
+            if(slot >= 0 && old.members >= 0 && certs[slot].members < 0) {candidates[slot].old = &old;}
+        }
+        const int nthr = (int)per_thread.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nthr > 1)
+#endif
+        for(int tid = 0; tid < nthr; tid++) {
+            for(const auto &e : per_thread[tid]) {
+                auto &c = candidates[own_slot(e.t_leaf)];
+                __atomic_fetch_add(&c.count, (size_t)1, __ATOMIC_RELAXED);
+                if(c.old && c.old->n_entries) {
+                    const auto *first = c.old->entries.get(), *end = first + c.old->n_entries;
+                    const auto *prev = std::lower_bound(first, end, e.u_leaf,
+                        [](const SourceReachEntry &entry, int u) {return entry.u_leaf < u;});
+                    if(prev != end && same_entry(*prev, e)) {
+                        __atomic_fetch_add(&c.matches, (size_t)1, __ATOMIC_RELAXED);
+                    }
+                }
+            }
+        }
+        size_t live_bytes = certs.capacity() * sizeof(SourceReachCertificate) +
+                            g_exchange_owners.capacity() * sizeof(int) + candidates.capacity() * sizeof(SourceReachCacheCandidate);
+        for(int s = 0; s < n_own; s++) {
+            auto &cert = certs[s];
+            live_bytes += certificate_payload_bytes(cert);
+            const auto &c = candidates[s];
+            if(!aborted[s] && c.old && c.count == c.matches) {
+                size_t before = 0;
+                for(size_t i = 0; i < c.old->n_entries; i++) {
+                    before += DomainTask[c.old->entries[i].u_leaf] != ThisTask;
+                }
+                if(before == c.count) {dirty[cert.leaf] = 0;}
+            }
+        }
+        std::vector<SourceReachCertificate>().swap(g_certificates);
+        /* Leave room for the next build's candidate and certificate metadata.
+         * The old payload and replacement payload never compete for this budget. */
+        const size_t metadata_reserve = certs.capacity() * sizeof(SourceReachCertificate);
+        size_t admitted_bytes = live_bytes + metadata_reserve;
+        for(int s = 0; s < n_own; s++) {
+            auto &cert = certs[s];
+            if(cert.members >= 0 || aborted[s]) {continue;}
+            const size_t nm = leaf_nm[s], ne = candidates[s].count;
+            const size_t bytes = nm * sizeof(SourceReachMemberInput) + ne * sizeof(SourceReachEntry);
+            if(admitted_bytes > SRM_CACHE_BYTES || bytes > SRM_CACHE_BYTES - admitted_bytes) {continue;}
+            try {
+                if(nm) {cert.inputs.reset(new SourceReachMemberInput[nm]);}
+                if(ne) {cert.entries.reset(new SourceReachEntry[ne]);}
+                cert.members = (int)nm;
+                cert.n_entries = ne;
+                cert.widen = g_widen_allowed[cert.leaf];
+                cert.growth = g_growth_allowed[cert.leaf];
+                admitted_bytes += bytes;
+            } catch(const std::bad_alloc &) {cert.inputs.reset(); cert.entries.reset();}
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nthr > 1)
+#endif
+        for(int tid = 0; tid < nthr; tid++) {
+            for(const auto &e : per_thread[tid]) {
+                const int s = own_slot(e.t_leaf);
+                auto &cert = certs[s];
+                if(cert.members >= 0) {
+                    const size_t i = __atomic_fetch_add(&candidates[s].cursor, (size_t)1, __ATOMIC_RELAXED);
+                    cert.entries[i] = e;
+                }
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+        for(int s = 0; s < n_own; s++) {
+            auto &cert = certs[s];
+            if(cert.members <= 0 || cert.reused) {continue;}
+            const int t = cert.leaf, node = DomainNodeIndex[t], off = node - base;
+            const bool in_view = use_hv && off >= 0 && off < hv_nnodes;
+            double center[3];
+            for(int k = 0; k < 3; k++) {center[k] = in_view ? hv_nodes[off].center[k] : (double)Nodes[node].center[k];}
+            double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+            double rr[6] = {-1, -1, -1, -1, -1, -1};
+            size_t i = 0;
+            walk_members(t, [&](int p, bool staged) {
+                const auto input = member_input(p, staged);
+                cert.inputs[i++] = input;
+                double x = input.pos[0] - center[0], y = input.pos[1] - center[1], z = input.pos[2] - center[2];
+                nearest_image(x, y, z);
+                const double offset[3] = {x, y, z};
+                for(int k = 0; k < 3; k++) {lo[k] = DMIN(lo[k], offset[k]); hi[k] = DMAX(hi[k], offset[k]);}
+                if(input.type >= 0 && input.type < 6) {rr[input.type] = DMAX(rr[input.type], input.radius);}
+                const double test = g_scale_max * grown_radius(input.radius, cert.growth) + cert.widen;
+                cert.max_test = DMAX(cert.max_test, test);
+            });
+            cert.envelope = finalize_source_reach_entry(t, -1, lo, hi, rr);
+            if(cert.n_entries > 1) {
+                auto *entries = cert.entries.get();
+                std::sort(entries, entries + cert.n_entries,
+                          [](const SourceReachEntry &a, const SourceReachEntry &b) {return a.u_leaf < b.u_leaf;});
+            }
+        }
+    }
     return failed ? 1 : (behind ? 2 : 0);
 }
 
 inline bool by_u_then_t(const SourceReachEntry &a, const SourceReachEntry &b) {return a.u_leaf < b.u_leaf || (a.u_leaf == b.u_leaf && a.t_leaf < b.t_leaf);}
 
-void release_all(void)
+void release_all(bool keep_history = false)
 {
-    clear_reuse_history();
+    if(!keep_history) {
+        clear_reuse_history();
+        std::vector<SourceReachEntry>().swap(g_recv);
+        std::vector<TopTreeWalkNode>().swap(g_top_walk);
+    }
     std::vector<SourceReachReverseSpan>().swap(g_reverse_spans);
     std::vector<SourceReachFallbackCluster>().swap(g_reverse_l1);
     std::vector<SourceReachFallbackCluster>().swap(g_reverse_l2);
@@ -1138,7 +1235,6 @@ void release_all(void)
     g_valid = 0;
     g_build_hmax_gen = -1;
     __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
-    std::vector<SourceReachEntry>().swap(g_recv);
     std::vector<OwnLeaf>().swap(g_own);
     std::vector<int>().swap(g_leaf_to_own_slot);
     if(g_covered) {gizmo_gpu_free_shared(g_covered); g_covered = nullptr;}
@@ -1147,7 +1243,6 @@ void release_all(void)
     std::vector<float>().swap(g_growth_allowed);
     std::vector<unsigned char>().swap(g_stale);
     std::vector<float>().swap(g_top_enclose);
-    std::vector<TopTreeWalkNode>().swap(g_top_walk);
     g_map = nullptr;
 }
 
@@ -1155,7 +1250,7 @@ void release_all(void)
  * behind the current time), retried at the next tree; 0 = it failed doing the work (allocation, a reach that cannot be
  * bounded, an exchange too large, or a configuration where it can never work): its time is charged as the map's cost and
  * the map is off until the corridor imbalance again exceeds both that cost and the imbalance it was wanted at. */
-void build_failed(int vote, double t_call)
+void build_failed(int vote, double t_call, bool keep_history = false)
 {
     g_tree_ti = -1;   /* not repeated before the next tree */
     if(vote == 0 && g_wanted) {
@@ -1165,7 +1260,7 @@ void build_failed(int vote, double t_call)
         g_wanted = 0; g_E_nogain = (!g_map_this_tree && g_n_tree > 0) ? DMAX(g_E_off_last, g_E_tree) : g_E_off_last;
         if(ThisTask == 0) {printf("source-reach map: off (its build failed)\n"); fflush(stdout);}
     }
-    release_all();
+    release_all(keep_history);
 }
 
 /* A time in microseconds for the gate's 64-bit vote. */
@@ -1193,7 +1288,11 @@ void build_now(int usable)
     const double t_view_done = time_split ? MPI_Wtime() : 0.0;
     int ok_all = 0;
     MPI_Allreduce(&ok, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(ok_all < 2) {build_failed(ok_all, t_call); return;}
+    if(ok_all < 2) {
+        /* An ineligible tree has yet to touch the committed exchange. */
+        build_failed(ok_all, t_call, ok_all == 1 && g_have_delta_base);
+        return;
+    }
 
     tree_lifetime_ensure();   /* collective, rank-uniform here: run before any fallible local setup */
     const double t_vote_done = time_split ? MPI_Wtime() : 0.0;
@@ -1203,11 +1302,15 @@ void build_now(int usable)
     std::vector<int> send_counts, recv_counts, send_offsets, recv_offsets, ab_counts, ab_offsets, ab_all;
     std::vector<SourceReachEntry> outgoing;
     std::vector<SourceReachCertificate> certs;
+    std::vector<SourceReachCacheCandidate> candidates;
     std::vector<unsigned char> dirty;
     std::vector<std::vector<SourceReachEntry>> per_thread;
     bool same_geometry = false;
+    /* The box, positions and effective radii share comoving code units. Any
+     * scale-factor dependence of drift or softening is in the checked inputs. */
     const SourceReachGeometry geometry = {{All.BoxSize, boxSize_X, boxSize_Y, boxSize_Z},
-                                          All.cf_atime, All.MaxKernelRadius, g_scale_max};
+                                          All.MaxKernelRadius, g_scale_max};
+    const bool had_delta_base = g_have_delta_base;
     std::vector<int> aborted_ids;   /* own leaves whose lists would go to too many leaves */
     try {
         if(NumPart > g_covered_capacity) {
@@ -1333,11 +1436,11 @@ void build_now(int usable)
             }
             tw.half_enclose = g_top_enclose[(size_t) k];
             tw.leaf = g_map->topleaf_of(base + k, base);
-            tw.next_rel = (nxt >= base && nxt < base + NTopnodes) ? (nxt - base) : -1;
+            tw.next_rel = (tw.leaf < 0 && nxt >= base && nxt < base + NTopnodes) ? (nxt - base) : -1;
             tw.sib_rel  = (sib >= base && sib < base + NTopnodes) ? (sib - base) : -1;
             if(compare_walk) {
                 const auto &old = g_top_walk[(size_t)k];
-                geometry_changed |= old.half_len != tw.half_len || old.leaf != tw.leaf ||
+                geometry_changed |= old.half_len != tw.half_len || old.half_enclose != tw.half_enclose || old.leaf != tw.leaf ||
                     old.next_rel != tw.next_rel || old.sib_rel != tw.sib_rel ||
                     !std::equal(old.center, old.center + 3, tw.center);
             }
@@ -1352,19 +1455,37 @@ void build_now(int usable)
 #endif
         dirty.resize((size_t)NTopleaves, 0);
         for(const auto &own : g_own) {dirty[own.leaf] = 1;}
-        if(g_own.size() * sizeof(SourceReachCertificate) +
-                           (size_t)NTopleaves * sizeof(int) <= SRM_CACHE_BYTES) {
+        const size_t metadata = g_own.size() *
+                                (sizeof(SourceReachCertificate) + sizeof(SourceReachCacheCandidate));
+        const size_t owner_bytes = (size_t)NTopleaves * sizeof(int);
+        if(metadata + owner_bytes <= SRM_CACHE_BYTES) {
+            size_t used = g_certificates.capacity() * sizeof(SourceReachCertificate) + owner_bytes;
+            if(metadata + used > SRM_CACHE_BYTES) {
+                std::vector<SourceReachCertificate>().swap(g_certificates);
+                used = owner_bytes;
+            }
+            for(const auto &cert : g_certificates) {used += certificate_payload_bytes(cert);}
+            for(auto it = g_certificates.rbegin(); metadata + used > SRM_CACHE_BYTES; ++it) {
+                used -= certificate_payload_bytes(*it);
+                retire_certificate(*it);
+            }
             try {
                 certs.resize(g_own.size());
+                candidates.resize(g_own.size());
                 for(size_t i = 0; i < certs.size(); i++) {certs[i].leaf = g_own[i].leaf;}
+                if(g_exchange_owners.empty()) {g_exchange_owners.resize(NTopleaves);}
             } catch(const std::bad_alloc &) {
+                std::vector<SourceReachCertificate>().swap(certs);
                 clear_reuse_history();
                 same_geometry = false;
             }
+        } else {
+            clear_reuse_history();
+            same_geometry = false;
         }
         std::vector<unsigned char> aborted(g_own.size(), 0);
         if(time_split) {t_top_done = MPI_Wtime();}
-        const int lists = build_own_lists(per_thread, hv, aborted, t_wall0, t_stage_done, certs, dirty);
+        const int lists = build_own_lists(per_thread, hv, aborted, t_wall0, t_stage_done, certs, candidates, dirty);
         if(time_split) {t_lists_done = MPI_Wtime();}
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
         for(size_t i = 0; i < aborted.size(); i++) {
@@ -1374,12 +1495,14 @@ void build_now(int usable)
 
     /* The previous committed receive table is the base. All ranks choose the
      * same mode and publish together, so no per-entry sequence number is needed. */
-    int ready[2] = {ok, same_geometry && !g_off_vol_censored && !g_cur_vol_censored}, ready_all[2];
-    MPI_Allreduce(ready, ready_all, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(ready_all[0] < 2) {build_failed(ready_all[0], t_call); return;}
+    bool delta = false;
+    if(had_delta_base) {
+        int ready = ok == 2 && same_geometry && !g_off_vol_censored && !g_cur_vol_censored, ready_all = 0;
+        MPI_Allreduce(&ready, &ready_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        delta = ready_all != 0;
+    }
     const long long reuse_leaves = std::count(dirty.begin(), dirty.end(), 0) -
-                                   ((long long)NTopleaves - (long long)g_own.size());
-    bool delta = ready_all[1];
+                                   (dirty.empty() ? 0 : (long long)NTopleaves - (long long)g_own.size());
     if(delta) {
         MPI_Allreduce(MPI_IN_PLACE, dirty.data(), NTopleaves, MPI_UNSIGNED_CHAR, MPI_MAX, MPI_COMM_WORLD);
         const long long dirty_global = std::count(dirty.begin(), dirty.end(), 1);
@@ -1387,62 +1510,63 @@ void build_now(int usable)
     }
     long long full_send_entries = 0;
     size_t retained = 0;
+    auto send_entry = [&](const SourceReachEntry &e) {
+        return !delta || dirty[e.t_leaf] || g_exchange_owners[e.u_leaf] != DomainTask[e.u_leaf];
+    };
     try {
-        auto &cached_send = per_thread[0];
-        for(const auto &entries : per_thread) {full_send_entries += (long long)entries.size();}
-        for(const auto &cert : certs) {
-            for(const auto &e : cert.entries) {
-                if(DomainTask[e.u_leaf] == ThisTask) {continue;}
-                full_send_entries++;
-                if(!delta || dirty[e.t_leaf] || g_exchange_owners[e.u_leaf] != DomainTask[e.u_leaf]) {
-                    cached_send.push_back(e);
-                }
-            }
-        }
-        if(full_send_entries > SRM_MAX_ENTRIES_PER_RANK) {ok = 0;}
         if(ok >= 2) {
-            const int nthr = (int) per_thread.size();
-            size_t total = 0;
-            for(int tid = 0; tid < nthr; tid++) {total += per_thread[tid].size();}
-            /* Count destination buckets per thread in parallel and scatter directly into outgoing
-             * (avoids both the intermediate `sent` copy and single-threaded destination packing). */
-            std::vector<long long> per_thr_dest((size_t) nthr * (size_t) NTask, 0);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(total >= 4096 && nthr > 1)
-#endif
-            for(int tid = 0; tid < nthr; tid++) {
-                long long *cnt = &per_thr_dest[(size_t) tid * (size_t) NTask];
-                for(const auto &e : per_thread[tid]) {cnt[DomainTask[e.u_leaf]]++;}
-            }
-            std::vector<long long> per_dest(NTask, 0);
-            for(int r = 0; r < NTask; r++) {
-                long long s = 0;
-                for(int tid = 0; tid < nthr; tid++) {s += per_thr_dest[(size_t) tid * (size_t) NTask + (size_t) r];}
-                per_dest[r] = s;
-            }
-            long long off = 0;
-            for(int r = 0; r < NTask; r++) {
-                if(per_dest[r] * (long long) sizeof(SourceReachEntry) > (long long) INT_MAX || off * (long long) sizeof(SourceReachEntry) > (long long) INT_MAX) {ok = 0;}
-                send_counts[r] = (int) (per_dest[r] * (long long) sizeof(SourceReachEntry));
-                send_offsets[r] = (int) (off * (long long) sizeof(SourceReachEntry));
-                off += per_dest[r];
-            }
-            if(ok >= 2) {
-                outgoing.resize(total);
-                std::vector<long long> thr_cursor((size_t) nthr * (size_t) NTask, 0);
-                long long run_off = 0;
-                for(int r = 0; r < NTask; r++) {
-                    for(int tid = 0; tid < nthr; tid++) {
-                        thr_cursor[(size_t) tid * (size_t) NTask + (size_t) r] = run_off;
-                        run_off += per_thr_dest[(size_t) tid * (size_t) NTask + (size_t) r];
+            const int nthr = (int)per_thread.size();
+            auto visit_entries = [&](int tid, auto &&visit) {
+                for(const auto &e : per_thread[tid]) {visit(e);}
+                for(size_t s = (size_t)tid; s < certs.size(); s += (size_t)nthr) {
+                    const auto &cert = certs[s];
+                    if(!cert.reused) {continue;}
+                    for(size_t i = 0; i < cert.n_entries; i++) {
+                        const auto &e = cert.entries[i];
+                        if(DomainTask[e.u_leaf] != ThisTask) {visit(e);}
                     }
                 }
+            };
+            /* Count and scatter exact and cached entries directly into MPI buckets.
+             * Logical workers own disjoint cursors even if the OpenMP team shrinks. */
+            std::vector<long long> per_thr_dest((size_t)nthr * (size_t)NTask, 0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(total >= 4096 && nthr > 1)
+#pragma omp parallel for schedule(static, 1) if(nthr > 1) reduction(+:full_send_entries)
+#endif
+            for(int tid = 0; tid < nthr; tid++) {
+                long long *counts = &per_thr_dest[(size_t)tid * (size_t)NTask];
+                long long full_count = 0;
+                visit_entries(tid, [&](const SourceReachEntry &e) {
+                    full_count++;
+                    if(send_entry(e)) {counts[DomainTask[e.u_leaf]]++;}
+                });
+                full_send_entries += full_count;
+            }
+            if(full_send_entries > SRM_MAX_ENTRIES_PER_RANK) {ok = 0;}
+            long long off = 0;
+            const long long entry_bytes = sizeof(SourceReachEntry);
+            for(int r = 0; r < NTask && ok >= 2; r++) {
+                const long long first = off;
+                for(int tid = 0; tid < nthr; tid++) {
+                    auto &count = per_thr_dest[(size_t)tid * (size_t)NTask + (size_t)r];
+                    const long long cursor = off;
+                    off += count;
+                    count = cursor;
+                }
+                if(off * entry_bytes > INT_MAX) {ok = 0; break;}
+                send_counts[r] = (int)((off - first) * entry_bytes);
+                send_offsets[r] = (int)(first * entry_bytes);
+            }
+            if(ok >= 2) {
+                outgoing.resize((size_t)off);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1) if(off >= 4096 && nthr > 1)
 #endif
                 for(int tid = 0; tid < nthr; tid++) {
-                    long long *cur = &thr_cursor[(size_t) tid * (size_t) NTask];
-                    for(const auto &e : per_thread[tid]) {outgoing[cur[DomainTask[e.u_leaf]]++] = e;}
+                    long long *cursor = &per_thr_dest[(size_t)tid * (size_t)NTask];
+                    visit_entries(tid, [&](const SourceReachEntry &e) {
+                        if(send_entry(e)) {outgoing[cursor[DomainTask[e.u_leaf]]++] = e;}
+                    });
                     std::vector<SourceReachEntry>().swap(per_thread[tid]);
                 }
             }
@@ -1475,14 +1599,46 @@ void build_now(int usable)
     std::vector<MPI_Request> p2p_reqs;
     try {
         if(ok) {
+            const size_t n_incoming = (size_t)(recv_bytes / sizeof(SourceReachEntry));
             if(delta) {
-                g_recv.erase(std::remove_if(g_recv.begin(), g_recv.end(), [&](const SourceReachEntry &e) {
-                    return dirty[e.t_leaf] || DomainTask[e.u_leaf] != ThisTask ||
-                           DomainTask[e.t_leaf] != g_exchange_owners[e.t_leaf];
-                }), g_recv.end());
-                retained = g_recv.size();
+                auto keep = [&](const SourceReachEntry &e) {
+                    return !dirty[e.t_leaf] && DomainTask[e.u_leaf] == ThisTask &&
+                           DomainTask[e.t_leaf] == g_exchange_owners[e.t_leaf];
+                };
+#ifdef _OPENMP
+                const int chunks = omp_get_max_threads();
+                const size_t previous = g_recv.size();
+                if(previous >= 4096 && chunks > 1) {
+                    std::vector<size_t> offsets((size_t)chunks + 1, 0);
+#pragma omp parallel for schedule(static)
+                    for(int c = 0; c < chunks; c++) {
+                        const size_t first = previous * (size_t)c / (size_t)chunks;
+                        const size_t end = previous * (size_t)(c + 1) / (size_t)chunks;
+                        offsets[c + 1] = (size_t)std::count_if(g_recv.begin() + first, g_recv.begin() + end, keep);
+                    }
+                    for(int c = 0; c < chunks; c++) {offsets[c + 1] += offsets[c];}
+                    retained = offsets.back();
+                    if(retained + n_incoming <= (size_t)SRM_MAX_ENTRIES_PER_RANK && retained != previous) {
+                        std::vector<SourceReachEntry> kept(retained + n_incoming);
+#pragma omp parallel for schedule(static)
+                        for(int c = 0; c < chunks; c++) {
+                            const size_t first = previous * (size_t)c / (size_t)chunks;
+                            const size_t end = previous * (size_t)(c + 1) / (size_t)chunks;
+                            if(offsets[c] != offsets[c + 1]) {
+                                std::copy_if(g_recv.begin() + first, g_recv.begin() + end, kept.begin() + offsets[c], keep);
+                            }
+                        }
+                        g_recv.swap(kept);
+                    }
+                } else
+#endif
+                {
+                    g_recv.erase(std::remove_if(g_recv.begin(), g_recv.end(),
+                        [&](const SourceReachEntry &e) {return !keep(e);}), g_recv.end());
+                    retained = g_recv.size();
+                }
             }
-            const size_t total_recv = retained + (size_t)(recv_bytes / sizeof(SourceReachEntry));
+            const size_t total_recv = retained + n_incoming;
             if(total_recv > (size_t)SRM_MAX_ENTRIES_PER_RANK) {ok = 0;}
             if(ok) {g_recv.resize(total_recv);}
             if(NTask > 128) {
@@ -1528,22 +1684,14 @@ void build_now(int usable)
         const size_t n_recv = g_recv.size();
         const int n_own = (int) g_own.size();
         bool bucketed = false;
-        if(delta && retained > 0) {
-            auto first_new = g_recv.begin() + retained;
-            std::sort(first_new, g_recv.end(), by_u_then_t);
-            try {
-                std::inplace_merge(g_recv.begin(), first_new, g_recv.end(), by_u_then_t);
-            } catch(const std::bad_alloc &) {
-                std::sort(g_recv.begin(), g_recv.end(), by_u_then_t);
-            }
-        }
-        if(!delta && n_recv >= 4096 && n_own > 0 && NTopleaves > 0) {
+        if(n_recv >= 4096 && n_own > 0 && NTopleaves > 0 && retained != n_recv) {
             try {
                 /* O(N) bucket scatter by own-leaf slot (reusing g_leaf_to_own_slot) + parallel per-leaf sort by t_leaf. */
                 const std::vector<int> &leaf_slot = g_leaf_to_own_slot;
                 std::vector<long long> bcnt((size_t) n_own, 0);
                 long long acc = 0;
                 std::vector<SourceReachEntry> sorted_recv;
+                bool stable_scatter = false;
 #ifdef _OPENMP
                 const int nthr_b = omp_get_max_threads();
                 if(n_recv >= 16384 && nthr_b > 1 && (size_t) nthr_b * (size_t) n_own <= (1ULL << 20)) {
@@ -1551,6 +1699,7 @@ void build_now(int usable)
                      * serial prefix sum assigns disjoint per-(chunk, slot) write cursors outside the
                      * parallel region, and pass 2 scatters with identical chunk boundaries (immune to
                      * OpenMP team-size variation and outer-accumulator miscompilation in omp single). */
+                    stable_scatter = true;
                     const int nchunks = nthr_b;
                     std::vector<long long> thr_cnt((size_t) nchunks * (size_t) n_own, 0);
                     std::vector<long long> thr_cur((size_t) nchunks * (size_t) n_own, 0);
@@ -1623,15 +1772,30 @@ void build_now(int usable)
                     }
                 }
                 g_recv.swap(sorted_recv);
-                std::vector<SourceReachEntry>().swap(sorted_recv);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
                 for(int s = 0; s < n_own; s++) {
                     const long long f = g_own[s].recv_first, e = g_own[s].recv_end;
-                    if(e - f > 1) {
-                        std::sort(g_recv.begin() + f, g_recv.begin() + e,
-                                  [](const SourceReachEntry &a, const SourceReachEntry &b) {return a.t_leaf < b.t_leaf;});
+                    if(e - f <= 1) {continue;}
+                    if(stable_scatter && retained) {
+                        /* Stable bucket scatter keeps the old sorted run first. */
+                        const int leaf = g_own[s].leaf;
+                        const auto old_begin = sorted_recv.begin(), old_end = old_begin + retained;
+                        const auto first = std::lower_bound(old_begin, old_end, leaf,
+                            [](const SourceReachEntry &entry, int u) {return entry.u_leaf < u;});
+                        const auto last = std::upper_bound(first, old_end, leaf,
+                            [](int u, const SourceReachEntry &entry) {return u < entry.u_leaf;});
+                        const auto middle = g_recv.begin() + f + (last - first);
+                        if(middle == g_recv.begin() + e) {continue;}
+                        std::sort(middle, g_recv.begin() + e, by_u_then_t);
+                        try {
+                            std::inplace_merge(g_recv.begin() + f, middle, g_recv.begin() + e, by_u_then_t);
+                        } catch(const std::bad_alloc &) {
+                            std::sort(g_recv.begin() + f, g_recv.begin() + e, by_u_then_t);
+                        }
+                    } else {
+                        std::sort(g_recv.begin() + f, g_recv.begin() + e, by_u_then_t);
                     }
                 }
                 bucketed = true;
@@ -1639,8 +1803,31 @@ void build_now(int usable)
                 bucketed = false;
             }
         }
+        if(!bucketed && retained == n_recv && retained >= 4096) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for(int s = 0; s < n_own; s++) {
+                auto &own = g_own[s];
+                const auto first = std::lower_bound(g_recv.begin(), g_recv.end(), own.leaf,
+                    [](const SourceReachEntry &entry, int u) {return entry.u_leaf < u;});
+                const auto end = std::upper_bound(first, g_recv.end(), own.leaf,
+                    [](int u, const SourceReachEntry &entry) {return u < entry.u_leaf;});
+                own.recv_first = first - g_recv.begin();
+                own.recv_end = end - g_recv.begin();
+            }
+            bucketed = true;
+        }
         if(!bucketed) {
-            if(!delta || retained == 0) {std::sort(g_recv.begin(), g_recv.end(), by_u_then_t);}
+            if(retained < n_recv) {
+                auto first_new = g_recv.begin() + retained;
+                std::sort(first_new, g_recv.end(), by_u_then_t);
+                try {
+                    std::inplace_merge(g_recv.begin(), first_new, g_recv.end(), by_u_then_t);
+                } catch(const std::bad_alloc &) {
+                    std::sort(g_recv.begin(), g_recv.end(), by_u_then_t);
+                }
+            }
             long long a = 0;
             for(auto &own : g_own) {
                 while(a < (long long) g_recv.size() && g_recv[a].u_leaf < own.leaf) {a++;}
@@ -1650,11 +1837,11 @@ void build_now(int usable)
             }
         }
     }
-    try {
-        g_exchange_owners.assign(DomainTask, DomainTask + NTopleaves);
+    if(!g_exchange_owners.empty()) {
+        std::copy(DomainTask, DomainTask + NTopleaves, g_exchange_owners.begin());
         g_certificates.swap(certs);
         g_cache_geometry = geometry;
-    } catch(const std::bad_alloc &) {clear_reuse_history();}
+    }
     if(!g_map_this_tree && g_n_tree > 0) {
         /* This tree ran unmapped up to its first successful map build: commit its
          * unmapped rate to the baseline now (never on a moment refresh or failed build). */
@@ -1669,9 +1856,11 @@ void build_now(int usable)
     g_e_fresh = -1; g_E_decay = 0;
     const double t_build = MPI_Wtime() - t_call;
     g_b_local = g_map_this_tree ? g_b_local + t_build : t_build;   /* every map build of this tree (moment refreshes too) */
-    double b_all = g_b_local;
-    MPI_Allreduce(&g_b_local, &b_all, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    g_B_all = b_all;
+    double build_vote[2] = {g_b_local, g_exchange_owners.empty() ? 1.0 : 0.0}, build_all[2];
+    MPI_Allreduce(build_vote, build_all, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    g_B_all = build_all[0];
+    if(build_all[1] > 0) {clear_reuse_history();}
+    else {g_have_delta_base = true;}
     g_b_dirty = 0;
     g_map_this_tree = 1;
     if(time_split) {
@@ -1715,15 +1904,14 @@ void source_reach_map_invalidate_geometry()
 {
     source_reach_map_invalidate();
     clear_reuse_history();
+    std::vector<SourceReachEntry>().swap(g_recv);
+    std::vector<TopTreeWalkNode>().swap(g_top_walk);
 }
 
 void source_reach_map_light_owners_changed()
 {
     for(auto &cert : g_certificates) {
-        if(DomainTask[cert.leaf] != ThisTask) {
-            cert.members = -1;
-            std::vector<SourceReachEntry>().swap(cert.entries);
-        }
+        if(DomainTask[cert.leaf] != ThisTask) {retire_certificate(cert);}
     }
 }
 
@@ -1824,8 +2012,9 @@ void source_reach_map_build(int usable)
     /* Defer the map build until the first SYMMETRIC discovery (or end of hydro at this
      * All.Ti_Current): density() is ONEWAY and force_update_hmax() updates KernelRadius
      * and divVmax right after, so building pre-density would both waste a build and
-     * leave most leaves marked stale before the very first SYMMETRIC corridor walk. */
-    release_all();
+     * leave most leaves marked stale before the very first SYMMETRIC corridor walk.
+     * Keep the last committed exchange across tree publication and light repartitions. */
+    release_all(g_have_delta_base);
 }
 
 void source_reach_map_build_if_due(void)
@@ -1865,9 +2054,9 @@ void source_reach_map_build_if_due(void)
 
 void source_reach_map_drop(void)
 {
-    /* Drop any cached map and disarm deferred builds at All.Ti_Current without altering
-     * the open tree's timing/gate account (e.g. after Hermite corrector rewrites P[i].Pos). */
-    release_all();
+    /* Drop the live map and disarm deferred builds at All.Ti_Current without altering
+     * the open tree's timing/gate account. The next build rechecks the member inputs. */
+    release_all(g_have_delta_base);
     g_build_gen++;
     g_split_prep_cache.valid = 0;
     g_tree_ti = -1;
