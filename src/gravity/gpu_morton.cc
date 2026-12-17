@@ -157,7 +157,7 @@ extern "C" int gpu_morton_sort_indices(int count, int *indices_inout)
             /* Comparator overload of sort_by_key: lexicographic on (hi, lo).
              * Falls back from radix to merge-sort on the CUDA backend (still
              * deterministic + stable). */
-            Kokkos::Experimental::sort_by_key(ex, keys_work, vals_work, Morton128Less{});
+            gizmo_gpu_sort_by_key(ex, keys_work, vals_work, Morton128Less{});
             ex.fence(g_lbl_morton_fence);
 
             Kokkos::parallel_for(g_lbl_morton_scatter, Kokkos::RangePolicy<ExSpace>(ex, 0, count), KOKKOS_LAMBDA(int j) {

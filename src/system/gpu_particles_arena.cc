@@ -113,8 +113,8 @@ static void particle_staging_free_raw(struct ParticleStagingBatch *batch, int is
         delete[] batch->host_Cell; batch->host_Cell = NULL;
     }
     delete[] batch->index;     batch->index     = NULL;
-    if(batch->dev_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_P);    batch->dev_P    = NULL;}
-    if(batch->dev_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_Cell); batch->dev_Cell = NULL;}
+    if(batch->dev_P)    {gizmo_gpu_free_device_unfenced(batch->dev_P);    batch->dev_P    = NULL;}
+    if(batch->dev_Cell) {gizmo_gpu_free_device_unfenced(batch->dev_Cell); batch->dev_Cell = NULL;}
     batch->capacity = batch->count = batch->gas_count = 0;
 }
 

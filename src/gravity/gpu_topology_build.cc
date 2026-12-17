@@ -453,7 +453,7 @@ static int topo_sort_ranges_one_pass(int ntl, int total)
     }
     int rc = 0;
     try {
-        Kokkos::Experimental::sort_by_key(ex, keys, vals, TopoRangeKeyLess{});
+        gizmo_gpu_sort_by_key(ex, keys, vals, TopoRangeKeyLess{});
     } catch(const std::bad_alloc &e) {   /* an allocation refused in Thrust, rocThrust or Kokkos: g_sorted_idx is untouched */
         printf("gpu_topology_build: task %d had no room to sort %d particles in one pass (%s); sorting the top-leaf ranges one by one\n",
                ThisTask, total, e.what());

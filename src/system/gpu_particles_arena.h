@@ -258,5 +258,100 @@ int gizmo_gpu_memory_is_host_coherent(void);
 }
 #endif
 
+#if defined(__cplusplus) && defined(KOKKOS_SORT_HPP_)
+#include <cstddef>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+extern "C" {
+void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);
+void  gizmo_gpu_free_device_unfenced(void *ptr);
+}
+
+/* Stream-scoped Thrust temporary-storage allocator for GPU sort_by_key (S0-06):
+ * Kokkos::Experimental::sort_by_key delegates to thrust::sort_by_key(par.on(stream)),
+ * whose default temporary allocator calls raw cudaFree/hipFree on return and stalls
+ * concurrent non-blocking secondary streams (such as the ML training stream). Routing
+ * Thrust scratch through gizmo_gpu_alloc_device / gizmo_gpu_free_device_unfenced keeps
+ * small scratch in the slab cache and defers large/overflow frees while secondary GPU
+ * work is active, synchronizing only the caller's own stream before handing scratch back. */
+#if defined(KOKKOS_ENABLE_CUDA)
+struct GizmoCudaSortTempAllocator {
+    using value_type = char;
+    cudaStream_t stream;
+    explicit GizmoCudaSortTempAllocator(cudaStream_t s) : stream(s) {}
+    char *allocate(std::ptrdiff_t num_bytes) const {
+        const size_t bytes = (num_bytes > 0) ? (size_t)num_bytes : 1u;
+        void *p = gizmo_gpu_alloc_device(bytes, "gizmo_sort_tmp");
+        if(!p) { throw std::bad_alloc(); }
+        return static_cast<char *>(p);
+    }
+    void deallocate(char *ptr, size_t) const noexcept {
+        if(!ptr) { return; }
+        (void)cudaStreamSynchronize(stream);
+        gizmo_gpu_free_device_unfenced(ptr);
+    }
+};
+#endif
+
+#if defined(KOKKOS_ENABLE_HIP) && defined(KOKKOS_ENABLE_ROCTHRUST)
+struct GizmoHipSortTempAllocator {
+    using value_type = char;
+    hipStream_t stream;
+    explicit GizmoHipSortTempAllocator(hipStream_t s) : stream(s) {}
+    char *allocate(std::ptrdiff_t num_bytes) const {
+        const size_t bytes = (num_bytes > 0) ? (size_t)num_bytes : 1u;
+        void *p = gizmo_gpu_alloc_device(bytes, "gizmo_sort_tmp");
+        if(!p) { throw std::bad_alloc(); }
+        return static_cast<char *>(p);
+    }
+    void deallocate(char *ptr, size_t) const noexcept {
+        if(!ptr) { return; }
+        (void)hipStreamSynchronize(stream);
+        gizmo_gpu_free_device_unfenced(ptr);
+    }
+};
+#endif
+
+template <class Exec, class KeyView, class ValView, class... MaybeComparator>
+inline void gizmo_gpu_sort_by_key(const Exec &exec,
+                                  const KeyView &keys,
+                                  const ValView &values,
+                                  MaybeComparator &&... comp)
+{
+    if(keys.extent(0) <= 1) { return; }
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<Exec, Kokkos::Cuda>) {
+        if(keys.span_is_contiguous() && values.span_is_contiguous()) {
+            const cudaStream_t stream = exec.cuda_stream();
+            GizmoCudaSortTempAllocator alloc(stream);
+            const auto policy = thrust::cuda::par(alloc).on(stream);
+            auto k_first = thrust::device_pointer_cast(keys.data());
+            auto v_first = thrust::device_pointer_cast(values.data());
+            thrust::sort_by_key(policy, k_first, k_first + keys.extent(0), v_first,
+                                std::forward<MaybeComparator>(comp)...);
+            return;
+        }
+    }
+#endif
+#if defined(KOKKOS_ENABLE_HIP) && defined(KOKKOS_ENABLE_ROCTHRUST)
+    if constexpr (std::is_same_v<Exec, Kokkos::HIP>) {
+        if(keys.span_is_contiguous() && values.span_is_contiguous()) {
+            const hipStream_t stream = exec.hip_stream();
+            GizmoHipSortTempAllocator alloc(stream);
+            const auto policy = thrust::hip::par(alloc).on(stream);
+            auto k_first = thrust::device_pointer_cast(keys.data());
+            auto v_first = thrust::device_pointer_cast(values.data());
+            thrust::sort_by_key(policy, k_first, k_first + keys.extent(0), v_first,
+                                std::forward<MaybeComparator>(comp)...);
+            return;
+        }
+    }
+#endif
+    Kokkos::Experimental::sort_by_key(exec, keys, values,
+                                      std::forward<MaybeComparator>(comp)...);
+}
+#endif /* __cplusplus && KOKKOS_SORT_HPP_ */
 
 #endif /* GIZMO_GPU_PARTICLES_ARENA_H */

@@ -9169,7 +9169,7 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
                                      KOKKOS_LAMBDA(int k) {key_scratch[k] = slot_idx_dev[k];});
                 Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> key_sub(key_scratch, (size_t) m);
                 Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> live_sub(live0 + base, (size_t) m);
-                Kokkos::Experimental::sort_by_key(exec, key_sub, live_sub);
+                gizmo_gpu_sort_by_key(exec, key_sub, live_sub);
                 exec_dirty = 1;
                 sorted_ok = 1;
             } catch(...) {
