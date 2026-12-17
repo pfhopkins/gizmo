@@ -479,7 +479,7 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
                 else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
             });
         }
-        Kokkos::fence(fence_label);
+        Kokkos::DefaultExecutionSpace().fence(fence_label);
     } catch(...) {
         try { Kokkos::fence(recover_label); }
         catch(...) {
@@ -2120,7 +2120,7 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         const int use_bvh_sweep = (touched_tiles * seg->nlevels > SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes)) ? 1 : 0;
         auto checked_bulk_fence = [&](const std::string &label, int count) -> int {
             try {
-                Kokkos::fence(label);
+                Kokkos::DefaultExecutionSpace().fence(label);
             } catch(...) {
                 try { Kokkos::fence(bulk_recover_label); }
                 catch(...) {
@@ -3047,8 +3047,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     int *d_counts  = (int *) ngl_alloc_device(counts_bytes, "ngl_pairs_counts");
     if(!d_counts) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, d_scratch, NULL, "the per-active neighbour counts", counts_bytes); return;}
 
-    /* Drain any prior async GPU work before the passes below. */
-    Kokkos::fence();
+    /* Drain any prior default-stream GPU work before the passes below. */
+    Kokkos::DefaultExecutionSpace().fence("ngb_pre_fused");
     /* Fused single pass: BVH walk + write neighbors into per-particle scratchpad */
     {
         int *scratch = d_scratch;
@@ -3083,7 +3083,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         {
             const int league = (num_active + rows - 1) / rows;
             Kokkos::parallel_for("ngb_fused_rows", Kokkos::TeamPolicy<>(league, rows, lanes_per_query), fused_rows);
-            Kokkos::fence();
+            Kokkos::DefaultExecutionSpace().fence("ngb_fused_rows");
             gizmo_gpu_check_last_error("ngb_fused_rows", num_active);
         }
         else
@@ -3095,7 +3095,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                            &scratch[(size_t)aa * NGL_SCRATCH_STRIDE], NGL_SCRATCH_STRIDE);
             counts[aa] = cnt;
         });
-        Kokkos::fence();
+        Kokkos::DefaultExecutionSpace().fence("ngb_fused");
         gizmo_gpu_check_last_error("ngb_fused", num_active);
         }
 
@@ -3180,7 +3180,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode, &neighbors[dst], n);
             }
         });
-        Kokkos::fence();
+        Kokkos::DefaultExecutionSpace().fence("ngb_compact");
         gizmo_gpu_check_last_error("ngb_compact", num_active);
     }
 
@@ -3950,7 +3950,7 @@ static void touched_mass_verdict_clear(void)
     unsigned int *verdict = g_touched_set.mass_verdict;
     Kokkos::parallel_for("touched_mass_verdict_clear", Kokkos::RangePolicy<>(0, g_touched_set.capacity),
                          KOKKOS_LAMBDA(int k) {verdict[k] = 0u;});
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence("touched_mass_verdict_clear");
 }
 
 static void touched_mass_verdict_free(void)
@@ -4117,7 +4117,7 @@ void gx_touched_set_retire(int owner)
      * so reading the cursor would report the epoch clean whenever the kernel's writes were
      * merely not visible yet -- blind in exactly the case it is for.  A full fence, not a
      * memory fence: the kernel may still be running, so ordering the accesses is not enough. */
-    if(!g_touched_consumed_this_epoch) {Kokkos::fence();}
+    if(!g_touched_consumed_this_epoch) {gx_fence_ngl_streams("gx_touched_retire");}
     if(g_touched_set.counter && *g_touched_set.counter != 0) {
         g_touched_retire_faults++;
         static int latch_undrained = 0;
@@ -4144,6 +4144,12 @@ static int   gx_mode_d_staging_refused = 0;
 static Kokkos::DefaultExecutionSpace *gx_mode_d_copy_instance = NULL;
 /* The exchange's evaluation queue, made with the copy queue, and the completion event of each evaluation buffer. */
 static Kokkos::DefaultExecutionSpace *gx_mode_d_eval_instance = NULL;
+void gx_fence_ngl_streams(const char *label)
+{
+    Kokkos::DefaultExecutionSpace().fence(label);
+    if(gx_mode_d_eval_instance) {gx_mode_d_eval_instance->fence(label);}
+    if(gx_mode_d_copy_instance) {gx_mode_d_copy_instance->fence(label);}
+}
 static GizmoGpuEvent gx_mode_d_eval_events[MODE_D_EVAL_EVENTS];
 static GizmoGpuEvent gx_mode_d_copy_events[MODE_D_COPY_EVENTS];
 static constexpr size_t GX_MODE_D_STAGING_ALLOC_BYTES = GX_MODE_D_STAGING_BYTES + 64;
@@ -4368,7 +4374,7 @@ void gx_motion_target_consume(int need_device_fence)
     if(!g_motion_targets.counter || !g_motion_targets.list) {return;}
     /* Only device callers write through GPU atomics; host-only Mode B callers
      * pass need_device_fence = 0 so they skip an unnecessary device fence. */
-    if(need_device_fence) {Kokkos::fence();}
+    if(need_device_fence) {gx_fence_ngl_streams("gx_motion_target_consume");}
     const int claimed = *g_motion_targets.counter;
     const int n = (claimed < g_motion_targets.capacity) ? claimed : g_motion_targets.capacity;
     if(n > 0) {gizmo_motion_bound_raise(g_motion_targets.list, n);}
@@ -4403,7 +4409,7 @@ void gx_touched_set_drift_and_mark(integertime time1,
     /* The recorder is a device kernel writing into shared space, so its writes
      * are not visible to the loop below until it has finished.  Without this the
      * count reads as whatever was there when the launch returned. */
-    Kokkos::fence();
+    gx_fence_ngl_streams("gx_touched_drift_mark");
 
     /* The cursor counts every claim, including any the list had no room for, so
      * it is what the append attempted rather than what the list holds.  The two
@@ -4454,7 +4460,7 @@ void gx_touched_set_drift_and_mark(integertime time1,
                              KOKKOS_LAMBDA(int k) {const int j = advanced[k]; if(j >= 0 && j < capacity) {verdict[j] = 0u;}});
         /* Finished before anything else runs: the next pass may walk on the host, which would
          * otherwise rewrite the list this kernel reads. */
-        Kokkos::fence();
+        Kokkos::DefaultExecutionSpace().fence("touched_mass_verdict_retire");
     }
 #endif
 
@@ -4903,7 +4909,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                                anom_v,
                                                &scratch_v[(size_t)b * stride], stride);
             });
-            Kokkos::fence();
+            Kokkos::DefaultExecutionSpace().fence("gx_recv_walk");
             gizmo_gpu_check_last_error("gx_recv_walk", nb);
         }
 
@@ -4916,7 +4922,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     if(final) {offsets_v[b] = update;}
                     update += v;
                 }, batch_total);
-            Kokkos::fence();
+            Kokkos::DefaultExecutionSpace().fence("gx_recv_scan");
         }
         if(batch_total < 0) {
             printf("gx_device_receiver_walk: task %d prefix sum over %d envelopes produced a negative pair count (%lld)\n",
@@ -4980,7 +4986,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                          anom_v, &pairs_v[dst], n);
                     }
                 });
-                Kokkos::fence();
+                Kokkos::DefaultExecutionSpace().fence("gx_recv_compact");
                 gizmo_gpu_check_last_error("gx_recv_compact", r1 - r0);
             }
 

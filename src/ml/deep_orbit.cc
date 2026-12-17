@@ -938,11 +938,18 @@ static uint64_t          g_op1_last_seen_tok[DO_MAX_PEAKS] = {0};
 static long long         g_stat_op1_windows = 0;
 static long long         g_stat_op1_particles = 0;
 static long long         g_stat_op1_refusals = 0;
+static constexpr int DO_OP1_MAX_LOCAL_BATCH = 65536;
+static constexpr int DO_OP1_MAX_TEAMS       = 64;
 static ml_arena::DeviceBuf1D<MLNeuralPotential>                                      g_do_nn;
 static ml_arena::DeviceBuf1D<int>                                                    g_do_use_nn;
-static ml_arena::DeviceBuf1D<double>                                                 g_do_op1_in;
-static ml_arena::DeviceBuf1D<double>                                                 g_do_op1_out;
-static ml_arena::DeviceBuf1D<uint8_t>                                                g_do_op1_ood;
+static ml_arena::DeviceBuf1D<double>                                                 g_do_op1_mem;
+static ml_arena::DeviceOnlyBuf1D<double>                                             g_do_op1_in;
+static ml_arena::DeviceOnlyBuf1D<double>                                             g_do_op1_out;
+static ml_arena::DeviceOnlyBuf1D<uint8_t>                                            g_do_op1_ood;
+static ml_arena::DeviceBuf1D<double>                                                 g_do_op1_cand;
+static ml_arena::DeviceBuf1D<double>                                                 g_do_op1_stat;
+static std::vector<int>                                                              g_do_op1_mems;
+static bool                                                                          g_do_op1_pools_alloc = false;
 
 /* Out-of-line device neural evaluator prevents NVCC from hoisting all 353 weights (2,824 B)
  * onto thread-local stack across the serial KDK substep loop (fixes Claude v10 A1-2 4.1 KB spill). */
@@ -1070,18 +1077,73 @@ static inline Vec3<double> eval_peak_accel_host(int pk_id, const Vec3<double> &x
 }
 
 #ifdef ML_NEURAL_POTENTIAL
-/* Single-eval 2nd-order symplectic midpoint DKD baseline for op1_flow (shared by inference & training).
- * Uses the exact active hybrid force law (spline + op0 when active) and periodic wrapping. */
+/* Single-eval 2nd-order symplectic midpoint DKD baseline for op1_flow (shared by host training & device inference).
+ * Uses the exact active hybrid force law (spline + op0 when active) and midpoint peak center ctr + v_ctr * half_dt. */
+KOKKOS_INLINE_FUNCTION
+static void do_eval_op1_dkd_base_dev(const LearnedPeak &pk,
+                                     const MLNeuralPotential * __restrict__ nn_ptr,
+                                     double x0, double y0, double z0,
+                                     double v0x, double v0y, double v0z,
+                                     double dt_drift, double dk_tot,
+                                     int wx, int wy, int wz, double bx, double by, double bz,
+                                     double &xbx, double &xby, double &xbz,
+                                     double &vbx, double &vby, double &vbz)
+{
+    const double half_dt = 0.5 * dt_drift;
+    const double xm = x0 + v0x * half_dt;
+    const double ym = y0 + v0y * half_dt;
+    const double zm = z0 + v0z * half_dt;
+    const double cx_mid = pk.ctr[0] + pk.v_ctr[0] * half_dt;
+    const double cy_mid = pk.ctr[1] + pk.v_ctr[1] * half_dt;
+    const double cz_mid = pk.ctr[2] + pk.v_ctr[2] * half_dt;
+    double ax = 0.0, ay = 0.0, az = 0.0;
+    do_eval_peak_corot_dev(pk, nn_ptr, xm, ym, zm, cx_mid, cy_mid, cz_mid,
+                           half_dt, wx, wy, wz, bx, by, bz, ax, ay, az);
+    vbx = v0x + ax * dk_tot;
+    vby = v0y + ay * dk_tot;
+    vbz = v0z + az * dk_tot;
+    xbx = xm + vbx * half_dt;
+    xby = ym + vby * half_dt;
+    xbz = zm + vbz * half_dt;
+}
+
 static inline void do_eval_op1_dkd_base_host(int pk_id, const LearnedPeak &pk,
                                              const Vec3<double> &x0, const Vec3<double> &vel0,
                                              double dt_drift, double dk_tot,
                                              Vec3<double> &x_base, Vec3<double> &v_base)
 {
-    const Vec3<double> x_mid = x0 + vel0 * (0.5 * dt_drift);
-    const Vec3<double> c_mid = pk.ctr + pk.v_ctr * (0.5 * dt_drift);
-    const Vec3<double> a_mid = eval_peak_accel_host(pk_id, x_mid, c_mid, 0.5 * dt_drift);
-    v_base = vel0 + a_mid * dk_tot;
-    x_base = x_mid + v_base * (0.5 * dt_drift);
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
+    const int wx =
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
+        0;
+#else
+        1;
+#endif
+    const int wy =
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
+        0;
+#else
+        1;
+#endif
+    const int wz =
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
+        0;
+#else
+        1;
+#endif
+    const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
+#else
+    const int wx = 0, wy = 0, wz = 0;
+    const double bx = 0.0, by = 0.0, bz = 0.0;
+#endif
+    const MLNeuralPotential *nn_ptr = (pk_id >= 0 && pk_id < DO_MAX_PEAKS && g_use_neural_pk[pk_id] != 0)
+        ? &g_active_neural[pk_id] : nullptr;
+    double xbx = 0.0, xby = 0.0, xbz = 0.0, vbx = 0.0, vby = 0.0, vbz = 0.0;
+    do_eval_op1_dkd_base_dev(pk, nn_ptr, x0[0], x0[1], x0[2], vel0[0], vel0[1], vel0[2],
+                             dt_drift, dk_tot, wx, wy, wz, bx, by, bz,
+                             xbx, xby, xbz, vbx, vby, vbz);
+    x_base = Vec3<double>{xbx, xby, xbz};
+    v_base = Vec3<double>{vbx, vby, vbz};
 }
 #endif
 
@@ -3248,11 +3310,36 @@ void ml_deep_orbit_open_windows(void)
         }
     }
 
+#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
+    const int wx =
+#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
+        0;
+#else
+        1;
+#endif
+    const int wy =
+#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
+        0;
+#else
+        1;
+#endif
+    const int wz =
+#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
+        0;
+#else
+        1;
+#endif
+    const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
+#else
+    const int wx = 0, wy = 0, wz = 0;
+    const double bx = 0.0, by = 0.0, bz = 0.0;
+#endif
+
 #ifdef ML_NEURAL_POTENTIAL
-    /* Foreground device-owned MlModelLease + atomic all-rank admission for second live operator
-     * (orbit_flow_residual, 7->12->12->6): replaces multi-substep sub-integration for validated,
-     * frame-matched, duration/kick-ratio-matched, in-distribution non-rotating peaks with valid COM
-     * projection (with periodic classical refresh every 8 windows). */
+    /* Foreground device-owned MlModelLease + preallocated preflight-charged pools + atomic all-rank
+     * admission for second live operator (orbit_flow_residual, 7->12->12->6): feature assembly,
+     * inference, 1-eval symplectic DKD baseline, OOD/finiteness checks, and COM-centered internal KE
+     * moment reduction all execute on device; candidates copy back only after collective admission. */
     for(int k = 0; k < DO_MAX_PEAKS; k++) {g_peak_used_op1_flow[k] = 0;}
     {
         const int op1 = ml_engine_builtin_op_orbit_flow();
@@ -3260,8 +3347,8 @@ void ml_deep_orbit_open_windows(void)
         if(op1 >= 0 && n_op1_pk > 0) {
             const double dt_drift_op1 = get_drift_factor_undilated(g_ti_open, g_ti_close);
             const double kd_ratio_op1 = (dt_drift_op1 > 1.0e-30) ? (dk_tot / dt_drift_op1) : 0.0;
-            constexpr int OP1_MAX_LOCAL_BATCH = 65536;
             DOExecSpace op1_exec;
+            bool peaks_uploaded = false;
             for(int k = 0; k < n_op1_pk; k++) {
                 const LearnedPeak &pk = g_peaks[k];
                 const bool pk_eligible = (k < g_opening_com_count && g_opening_com[k].count > 0.0 &&
@@ -3290,7 +3377,8 @@ void ml_deep_orbit_open_windows(void)
                 const double cur_op0_slot = (g_use_neural_pk[k] != 0) ? (double)pk.neural_slot : -1.0;
                 const double cur_op0_gen  = (g_use_neural_pk[k] != 0) ? (double)g_active_neural[k].generation : 0.0;
                 /* Bind omega[0]=2/3 (DKD+dt_n+post-kick vel0, no/with residual), omega[1]=op0 slot (-1=spline), omega[2]=op0 gen. */
-                int ok_loc = ((lease1.meta.omega[0] == cur_mode) &&
+                int ok_loc = ((g_do_op1_pools_alloc) &&
+                              (lease1.meta.omega[0] == cur_mode) &&
                               (lease1.meta.omega[1] == cur_op0_slot) &&
                               (lease1.meta.omega[2] == cur_op0_gen) &&
                               (dt_n >= 1.0e-4) &&
@@ -3300,86 +3388,206 @@ void ml_deep_orbit_open_windows(void)
                               lease1.meta.a0[2] > 0.0 && fabs(kd_ratio_op1 - lease1.meta.a0[2]) <= 0.05 * fabs(lease1.meta.a0[2]) &&
                               lease1.meta.phi_scale > 0.0 && do_soft_compat(pk.soft_med, lease1.meta.phi_scale) &&
                               dt_n >= lease1.meta.in_min[6] && dt_n <= lease1.meta.in_max[6]) ? 1 : 0;
-                std::vector<int> pk_mems;
+                int n_k = 0;
                 if(ok_loc) {
-                    for(int m = 0; m < n_mem; m++) {
-                        if(g_members[m].peak_id == k) {pk_mems.push_back(m);}
-                    }
-                }
-                const int n_k = (int)pk_mems.size();
-                if(n_k > OP1_MAX_LOCAL_BATCH) {ok_loc = 0;}
-                std::vector<Vec3<double>> cand_x, cand_v;
-                bool submitted_dev = false;
-                /* [0]=m_tot, [1..3]=P_base, [4]=2*KE_base_raw, [5..7]=P_pred, [8]=2*KE_pred_raw (shifted by v_com_end). */
-                double loc_mom[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                if(ok_loc && n_k > 0) {
-                    g_do_op1_in.ensure(n_k * 7, "ml_do_op1_in", "ml_do_h_op1_in", 7 * 256);
-                    g_do_op1_out.ensure(n_k * 6, "ml_do_op1_out", "ml_do_h_op1_out", 6 * 256);
-                    g_do_op1_ood.ensure(n_k, "ml_do_op1_ood", "ml_do_h_op1_ood", 256);
-                    for(int u = 0; u < n_k; u++) {
-                        const MemberEntry &me = g_members[pk_mems[u]];
-                        const Vec3<double> dx0 = do_min_image(me.x0, pk.ctr);
-                        const Vec3<double> vel0 = me.v0 + me.opening_residual * g_opening_dk_half;
-                        const Vec3<double> dv0 = vel0 - pk.v_ctr;
-                        double *dst = &g_do_op1_in.h(u * 7);
-                        dst[0] = dx0[0] * inv_r; dst[1] = dx0[1] * inv_r; dst[2] = dx0[2] * inv_r;
-                        dst[3] = dv0[0] * inv_v; dst[4] = dv0[1] * inv_v; dst[5] = dv0[2] * inv_v;
-                        dst[6] = dt_n;
-                    }
-                    g_do_op1_in.copy_to_device(op1_exec, n_k * 7);
-                    submitted_dev = true;
-                    if(!ml_engine_eval_batch_device_raw(lease1, g_do_op1_in.d.data(),
-                                                        g_do_op1_out.d.data(), g_do_op1_ood.d.data(),
-                                                        n_k, &op1_exec)) {
-                        op1_exec.fence();
+                    if((int)g_do_op1_mems.size() < DO_OP1_MAX_LOCAL_BATCH) {
                         ok_loc = 0;
                     } else {
-                        g_do_op1_out.copy_to_host(op1_exec, n_k * 6);
-                        g_do_op1_ood.copy_to_host(op1_exec, n_k);
-                        op1_exec.fence();
-                        cand_x.resize((size_t)n_k);
-                        cand_v.resize((size_t)n_k);
-                        const double dx_sc = pk.r_max * dt_n * dt_n;
-                        const double dv_sc = pk.v_scale * dt_n;
-                        const Vec3<double> v_com_end = pk.v_ctr + pk.a0 * dk_tot;
-                        for(int u = 0; u < n_k; u++) {
-                            if(g_do_op1_ood.h(u) == 0) {ok_loc = 0; break;}
-                            const double *out = &g_do_op1_out.h(u * 6);
-                            for(int c = 0; c < 6; c++) {
-                                if(!std::isfinite(out[c]) || fabs(out[c]) > 2.5) {ok_loc = 0; break;}
+                        for(int m = 0; m < n_mem; m++) {
+                            if(g_members[m].peak_id == k) {
+                                if(n_k >= DO_OP1_MAX_LOCAL_BATCH) {ok_loc = 0; break;}
+                                g_do_op1_mems[n_k++] = m;
                             }
-                            if(!ok_loc) {break;}
-                            const MemberEntry &me = g_members[pk_mems[u]];
-                            const Vec3<double> vel0 = me.v0 + me.opening_residual * g_opening_dk_half;
-                            Vec3<double> x_base{}, v_base{};
-                            do_eval_op1_dkd_base_host(k, pk, me.x0, vel0, dt_drift_op1, dk_tot, x_base, v_base);
-                            const Vec3<double> dx_res{out[0] * dx_sc, out[1] * dx_sc, out[2] * dx_sc};
-                            const Vec3<double> dv_res{out[3] * dv_sc, out[4] * dv_sc, out[5] * dv_sc};
-                            const Vec3<double> xe = x_base + dx_res;
-                            const Vec3<double> ve = v_base + dv_res;
-                            const Vec3<double> vc = do_min_image(xe, me.x0) * (1.0 / dt_drift_op1);
-                            for(int d = 0; d < 3; d++) {
-                                if(!std::isfinite(xe[d]) || !std::isfinite(ve[d]) || !std::isfinite(vc[d])) {
-                                    ok_loc = 0;
-                                    break;
-                                }
-                            }
-                            if(!ok_loc) {break;}
-                            const double mp = P[me.pidx].Mass;
-                            const Vec3<double> vb_rel = v_base - v_com_end;
-                            const Vec3<double> ve_rel = ve     - v_com_end;
-                            loc_mom[0] += mp;
-                            loc_mom[1] += mp * vb_rel[0]; loc_mom[2] += mp * vb_rel[1]; loc_mom[3] += mp * vb_rel[2];
-                            loc_mom[4] += mp * vb_rel.norm_sq();
-                            loc_mom[5] += mp * ve_rel[0]; loc_mom[6] += mp * ve_rel[1]; loc_mom[7] += mp * ve_rel[2];
-                            loc_mom[8] += mp * ve_rel.norm_sq();
-                            cand_x[u] = xe;
-                            cand_v[u] = ve;
                         }
                     }
                 }
-                int ok_all = 0;
-                MPI_Allreduce(&ok_loc, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                bool submitted_dev = false;
+                /* 3-state admission outcome: -1 = fatal GPU/copy failure, 0 = model refusal, +1 = pass. */
+                int status_loc = ok_loc ? 1 : 0;
+                /* [0]=m_tot, [1..3]=P_base, [4]=2*KE_base_raw, [5..7]=P_pred, [8]=2*KE_pred_raw (shifted by v_com_end). */
+                double loc_mom[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                if(status_loc == 1 && n_k > 0) {
+                    try {
+                        if(!peaks_uploaded) {
+                            for(int j = 0; j < n_op1_pk; j++) {
+                                g_do_peaks.h(j)  = g_peaks[j];
+                                g_do_nn.h(j)     = g_active_neural[j];
+                                g_do_use_nn.h(j) = g_use_neural_pk[j];
+                            }
+                            g_do_peaks.copy_to_device(op1_exec, n_op1_pk);
+                            g_do_nn.copy_to_device(op1_exec, n_op1_pk);
+                            g_do_use_nn.copy_to_device(op1_exec, n_op1_pk);
+                            peaks_uploaded = true;
+                        }
+                        for(int u = 0; u < n_k; u++) {
+                            const MemberEntry &me = g_members[g_do_op1_mems[u]];
+                            const Vec3<double> vel0 = me.v0 + me.opening_residual * g_opening_dk_half;
+                            double *dst = &g_do_op1_mem.h(u * 7);
+                            dst[0] = me.x0[0]; dst[1] = me.x0[1]; dst[2] = me.x0[2];
+                            dst[3] = vel0[0];  dst[4] = vel0[1];  dst[5] = vel0[2];
+                            dst[6] = P[me.pidx].Mass;
+                        }
+                        g_do_op1_mem.copy_to_device(op1_exec, n_k * 7);
+                        submitted_dev = true;
+
+                        auto d_mem    = g_do_op1_mem.d;
+                        auto d_in     = g_do_op1_in.d;
+                        auto d_out    = g_do_op1_out.d;
+                        auto d_ood    = g_do_op1_ood.d;
+                        auto d_cand   = g_do_op1_cand.d;
+                        auto d_stat   = g_do_op1_stat.d;
+                        auto d_peaks  = g_do_peaks.d;
+                        auto d_nn     = g_do_nn.d;
+                        auto d_use_nn = g_do_use_nn.d;
+                        const double pk_cx = pk.ctr[0], pk_cy = pk.ctr[1], pk_cz = pk.ctr[2];
+                        const double pk_vx = pk.v_ctr[0], pk_vy = pk.v_ctr[1], pk_vz = pk.v_ctr[2];
+
+                        GIZMO_GPU_ENSURE_ALL_FRESH();
+                        Kokkos::parallel_for("ml_do_op1_build_features",
+                            DORangePolicy(op1_exec, 0, n_k),
+                            KOKKOS_LAMBDA(const int u) {
+                                const double *src = &d_mem(u * 7);
+                                double dx0 = src[0] - pk_cx;
+                                double dy0 = src[1] - pk_cy;
+                                double dz0 = src[2] - pk_cz;
+                                gravity_box_nearest_image(dx0, dy0, dz0, -1);
+                                double *dst = &d_in(u * 7);
+                                dst[0] = dx0 * inv_r;
+                                dst[1] = dy0 * inv_r;
+                                dst[2] = dz0 * inv_r;
+                                dst[3] = (src[3] - pk_vx) * inv_v;
+                                dst[4] = (src[4] - pk_vy) * inv_v;
+                                dst[5] = (src[5] - pk_vz) * inv_v;
+                                dst[6] = dt_n;
+                            });
+
+                        if(!ml_engine_eval_batch_device_raw(lease1, g_do_op1_in.d.data(),
+                                                            g_do_op1_out.d.data(), g_do_op1_ood.d.data(),
+                                                            n_k, &op1_exec)) {
+                            op1_exec.fence();
+                            status_loc = 0;
+                        } else {
+                            const double dx_sc = pk.r_max * dt_n * dt_n;
+                            const double dv_sc = pk.v_scale * dt_n;
+                            const double inv_dt_op1 = 1.0 / dt_drift_op1;
+                            const double vc_end_x = pk.v_ctr[0] + pk.a0[0] * dk_tot;
+                            const double vc_end_y = pk.v_ctr[1] + pk.a0[1] * dk_tot;
+                            const double vc_end_z = pk.v_ctr[2] + pk.a0[2] * dk_tot;
+#if defined(KOKKOS_ENABLE_HIP)
+                            constexpr int op1_team_threads = 64;
+#elif defined(KOKKOS_ENABLE_CUDA)
+                            constexpr int op1_team_threads = 32;
+#else
+                            constexpr int op1_team_threads = 1;
+#endif
+                            const int n_teams = std::max(1, std::min(DO_OP1_MAX_TEAMS, (n_k + op1_team_threads - 1) / op1_team_threads));
+                            const size_t team_smem_bytes = (size_t)op1_team_threads * 10u * sizeof(double);
+                            using Op1TeamPolicy = Kokkos::TeamPolicy<DOExecSpace>;
+                            using Op1TeamMember = typename Op1TeamPolicy::member_type;
+                            Op1TeamPolicy tp(op1_exec, n_teams, op1_team_threads);
+                            tp.set_scratch_size(0, Kokkos::PerTeam(team_smem_bytes));
+                            Kokkos::parallel_for("ml_do_op1_dkd_and_moments", tp, KOKKOS_LAMBDA(const Op1TeamMember &tm) {
+                                const int tid = tm.league_rank();
+                                const int lt  = tm.team_rank();
+                                double *sh = static_cast<double *>(tm.team_shmem().get_shmem(team_smem_bytes));
+                                double lm[10] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                                const LearnedPeak &dpk = d_peaks(k);
+                                const volatile int use_nn_v = d_use_nn(k);
+                                const MLNeuralPotential *nn_ptr = (use_nn_v != 0) ? &d_nn(k) : nullptr;
+                                for(int u = tid * op1_team_threads + lt; u < n_k; u += n_teams * op1_team_threads) {
+                                    if(d_ood(u) == 0u) {lm[9] += 1.0; continue;}
+                                    const double *out = &d_out(u * 6);
+                                    bool out_ok = true;
+                                    for(int c = 0; c < 6; c++) {
+                                        if(!Kokkos::isfinite(out[c]) || fabs(out[c]) > 2.5) {out_ok = false; break;}
+                                    }
+                                    if(!out_ok) {lm[9] += 1.0; continue;}
+                                    const double *src = &d_mem(u * 7);
+                                    const double x0 = src[0], y0 = src[1], z0 = src[2];
+                                    const double v0x = src[3], v0y = src[4], v0z = src[5];
+                                    const double mp = src[6];
+                                    double xbx = 0.0, xby = 0.0, xbz = 0.0, vbx = 0.0, vby = 0.0, vbz = 0.0;
+                                    do_eval_op1_dkd_base_dev(dpk, nn_ptr, x0, y0, z0, v0x, v0y, v0z,
+                                                             dt_drift_op1, dk_tot, wx, wy, wz, bx, by, bz,
+                                                             xbx, xby, xbz, vbx, vby, vbz);
+                                    const double xex = xbx + out[0] * dx_sc;
+                                    const double xey = xby + out[1] * dx_sc;
+                                    const double xez = xbz + out[2] * dx_sc;
+                                    const double vex = vbx + out[3] * dv_sc;
+                                    const double vey = vby + out[4] * dv_sc;
+                                    const double vez = vbz + out[5] * dv_sc;
+                                    double dcx = xex - x0, dcy = xey - y0, dcz = xez - z0;
+                                    gravity_box_nearest_image(dcx, dcy, dcz, -1);
+                                    const double vcx = dcx * inv_dt_op1, vcy = dcy * inv_dt_op1, vcz = dcz * inv_dt_op1;
+                                    if(!Kokkos::isfinite(xex) || !Kokkos::isfinite(xey) || !Kokkos::isfinite(xez) ||
+                                       !Kokkos::isfinite(vex) || !Kokkos::isfinite(vey) || !Kokkos::isfinite(vez) ||
+                                       !Kokkos::isfinite(vcx) || !Kokkos::isfinite(vcy) || !Kokkos::isfinite(vcz)) {
+                                        lm[9] += 1.0;
+                                        continue;
+                                    }
+                                    double *cdst = &d_cand(u * 6);
+                                    cdst[0] = xex; cdst[1] = xey; cdst[2] = xez;
+                                    cdst[3] = vex; cdst[4] = vey; cdst[5] = vez;
+                                    const double vbrx = vbx - vc_end_x, vbry = vby - vc_end_y, vbrz = vbz - vc_end_z;
+                                    const double verx = vex - vc_end_x, very = vey - vc_end_y, verz = vez - vc_end_z;
+                                    lm[0] += mp;
+                                    lm[1] += mp * vbrx; lm[2] += mp * vbry; lm[3] += mp * vbrz;
+                                    lm[4] += mp * (vbrx*vbrx + vbry*vbry + vbrz*vbrz);
+                                    lm[5] += mp * verx; lm[6] += mp * very; lm[7] += mp * verz;
+                                    lm[8] += mp * (verx*verx + very*very + verz*verz);
+                                }
+                                for(int c = 0; c < 10; c++) {sh[lt * 10 + c] = lm[c];}
+                                tm.team_barrier();
+                                Kokkos::single(Kokkos::PerTeam(tm), [&]() {
+                                    for(int c = 0; c < 10; c++) {
+                                        double s = 0.0;
+                                        for(int j = 0; j < op1_team_threads; j++) {s += sh[j * 10 + c];}
+                                        d_stat(tid * 10 + c) = s;
+                                    }
+                                });
+                            });
+                            g_do_op1_stat.copy_to_host(op1_exec, n_teams * 10);
+                            op1_exec.fence();
+                            double bad_cnt = 0.0;
+                            for(int t = 0; t < n_teams; t++) {
+                                for(int c = 0; c < 9; c++) {loc_mom[c] += g_do_op1_stat.h(t * 10 + c);}
+                                bad_cnt += g_do_op1_stat.h(t * 10 + 9);
+                            }
+                            if(bad_cnt > 0.0 || !std::isfinite(bad_cnt)) {status_loc = 0;}
+                        }
+                    } catch(const std::exception &e) {
+                        status_loc = -1;
+                        try { Kokkos::fence("ml_do_op1_recover"); }
+                        catch(const std::exception &re) {
+                            char fmsg[256];
+                            snprintf(fmsg, sizeof(fmsg), "ml_deep_orbit op1_flow recovery fence failed: %s", re.what());
+                            gizmo_fatal_hard_exit_reviewed(7889, fmsg, __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        char msg[256];
+                        snprintf(msg, sizeof(msg), "ml_deep_orbit op1_flow GPU evaluation failed: %s", e.what());
+                        gizmo_request_controlled_stop(7889, msg, __FILE__, __LINE__, __FUNCTION__);
+                    } catch(...) {
+                        status_loc = -1;
+                        try { Kokkos::fence("ml_do_op1_recover"); }
+                        catch(...) {
+                            gizmo_fatal_hard_exit_reviewed(7889, "ml_deep_orbit op1_flow recovery fence failed",
+                                                           __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        gizmo_request_controlled_stop(7889, "ml_deep_orbit op1_flow GPU evaluation failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+                int status_all = 0;
+                MPI_Allreduce(&status_loc, &status_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+                if(status_all < 0) {
+                    (void)ml_engine_release_lease_raw(lease1, (submitted_dev && status_loc >= 0) ? &op1_exec : nullptr);
+                    g_window_open = false;
+                    clear_idx_to_slot_sparse();
+                    g_members.clear();
+                    gizmo_exit_bad_stop_if_requested("ml_deep_orbit_open_windows:op1_gpu_fail");
+                    return;
+                }
+                int ok_all = (status_all == 1) ? 1 : 0;
                 if(ok_all == 1) {
                     double glob_mom[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                     MPI_Allreduce(loc_mom, glob_mom, 9, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -3403,16 +3611,44 @@ void ml_deep_orbit_open_windows(void)
                         }
                     }
                 }
-                (void)ml_engine_release_lease_raw(lease1, submitted_dev ? &op1_exec : nullptr);
+                int cb_fail_loc = 0;
+                if(ok_all == 1 && n_k > 0) {
+                    try {
+                        g_do_op1_cand.copy_to_host(op1_exec, n_k * 6);
+                        op1_exec.fence();
+                    } catch(...) {
+                        cb_fail_loc = 1;
+                        try { Kokkos::fence("ml_do_op1_cb_recover"); }
+                        catch(...) {
+                            gizmo_fatal_hard_exit_reviewed(7889, "ml_deep_orbit op1_flow copyback recovery fence failed",
+                                                           __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        gizmo_request_controlled_stop(7889, "ml_deep_orbit op1_flow candidate copyback failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+                int cb_fail_all = 0;
+                if(ok_all == 1) {
+                    MPI_Allreduce(&cb_fail_loc, &cb_fail_all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+                }
+                (void)ml_engine_release_lease_raw(lease1, (submitted_dev && !cb_fail_loc) ? &op1_exec : nullptr);
+                if(cb_fail_all != 0) {
+                    g_window_open = false;
+                    clear_idx_to_slot_sparse();
+                    g_members.clear();
+                    gizmo_exit_bad_stop_if_requested("ml_deep_orbit_open_windows:op1_cb_fail");
+                    return;
+                }
                 if(ok_all == 1) {
                     g_peak_used_op1_flow[k] = 1;
                     g_peak_op1_streak[k]++;
                     g_stat_op1_windows++;
                     g_stat_op1_particles += (long long)n_k;
                     for(int u = 0; u < n_k; u++) {
-                        MemberEntry &me = g_members[pk_mems[u]];
-                        me.x_end = cand_x[u];
-                        me.v_end = cand_v[u];
+                        MemberEntry &me = g_members[g_do_op1_mems[u]];
+                        const double *csrc = &g_do_op1_cand.h(u * 6);
+                        me.x_end = Vec3<double>{csrc[0], csrc[1], csrc[2]};
+                        me.v_end = Vec3<double>{csrc[3], csrc[4], csrc[5]};
                     }
                 } else {
                     g_peak_op1_streak[k] = 0;
@@ -3436,31 +3672,6 @@ void ml_deep_orbit_open_windows(void)
 
     if(n_sub_mem > 0) {
         const double t_sk0 = my_second();
-
-#if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
-        const int wx =
-#if defined(BOX_REFLECT_X) || defined(BOX_OUTFLOW_X)
-            0;
-#else
-            1;
-#endif
-        const int wy =
-#if defined(BOX_REFLECT_Y) || defined(BOX_OUTFLOW_Y)
-            0;
-#else
-            1;
-#endif
-        const int wz =
-#if defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_Z)
-            0;
-#else
-            1;
-#endif
-        const double bx = boxSize_X, by = boxSize_Y, bz = boxSize_Z;
-#else
-        const int wx = 0, wy = 0, wz = 0;
-        const double bx = 0.0, by = 0.0, bz = 0.0;
-#endif
 
 #ifdef ML_NEURAL_POTENTIAL
         bool any_neural_active = false;
@@ -3756,7 +3967,7 @@ void ml_deep_orbit_close_due_windows(void)
                 if(g_peak_used_op1_flow[k] != 0) {continue;} /* anti-self-distillation: train only on sub-integrated windows */
                 if(k >= g_opening_com_count || !(g_opening_com[k].count > 0.0) ||
                    pk.has_rotation() || pk.is_bar != 0 || !(pk.r_max > 1.0e-30) || !(pk.v_scale > 1.0e-30) || !(dt_drift > 1.0e-30)) {
-                    continue; /* match foreground eligibility predicate (Codex P1-1) */
+                    continue; /* training requires the same opening COM/frame eligibility as foreground inference */
                 }
                 const double inv_r = 1.0 / pk.r_max;
                 const double inv_v = 1.0 / pk.v_scale;
@@ -4003,6 +4214,58 @@ void ml_deep_orbit_snapshot_end(void)
     g_snap_saved.clear();
 }
 
+void ml_deep_orbit_preflight_bytes(long long *device_bytes, long long *pinned_host_bytes)
+{
+    long long dev = 0, pin = 0;
+#ifdef ML_NEURAL_POTENTIAL
+    const long long pk_bytes = (long long)DO_MAX_PEAKS *
+        ((long long)sizeof(LearnedPeak) + (long long)sizeof(MLNeuralPotential) + (long long)sizeof(int));
+    const long long b = (long long)DO_OP1_MAX_LOCAL_BATCH;
+    const long long stat_bytes = (long long)(DO_OP1_MAX_TEAMS * 10) * (long long)sizeof(double);
+    dev = pk_bytes + b * (7 + 7 + 6 + 6) * (long long)sizeof(double) + b * (long long)sizeof(uint8_t) + stat_bytes;
+    pin = pk_bytes + b * (7 + 6) * (long long)sizeof(double) + stat_bytes;
+#endif
+    if(device_bytes)      {*device_bytes      = dev;}
+    if(pinned_host_bytes) {*pinned_host_bytes = pin;}
+}
+
+bool ml_deep_orbit_alloc_op1_pools(void)
+{
+#ifdef ML_NEURAL_POTENTIAL
+    if(g_do_op1_pools_alloc) {return true;}
+    try {
+        g_do_peaks.ensure_exact(DO_MAX_PEAKS, "ml_do_peaks", "ml_do_h_peaks");
+        g_do_nn.ensure_exact(DO_MAX_PEAKS, "ml_do_nn", "ml_do_h_nn");
+        g_do_use_nn.ensure_exact(DO_MAX_PEAKS, "ml_do_use_nn", "ml_do_h_use_nn");
+        g_do_op1_mem.ensure_exact(DO_OP1_MAX_LOCAL_BATCH * 7, "ml_do_op1_mem", "ml_do_h_op1_mem");
+        g_do_op1_in.ensure_exact(DO_OP1_MAX_LOCAL_BATCH * 7, "ml_do_op1_in");
+        g_do_op1_out.ensure_exact(DO_OP1_MAX_LOCAL_BATCH * 6, "ml_do_op1_out");
+        g_do_op1_ood.ensure_exact(DO_OP1_MAX_LOCAL_BATCH, "ml_do_op1_ood");
+        g_do_op1_cand.ensure_exact(DO_OP1_MAX_LOCAL_BATCH * 6, "ml_do_op1_cand", "ml_do_h_op1_cand");
+        g_do_op1_stat.ensure_exact(DO_OP1_MAX_TEAMS * 10, "ml_do_op1_stat", "ml_do_h_op1_stat");
+        g_do_op1_mems.assign(DO_OP1_MAX_LOCAL_BATCH, 0);
+        g_do_op1_pools_alloc = true;
+        return true;
+    } catch(...) {
+        g_do_peaks.release();
+        g_do_nn.release();
+        g_do_use_nn.release();
+        g_do_op1_mem.release();
+        g_do_op1_in.release();
+        g_do_op1_out.release();
+        g_do_op1_ood.release();
+        g_do_op1_cand.release();
+        g_do_op1_stat.release();
+        g_do_op1_mems.clear();
+        g_do_op1_mems.shrink_to_fit();
+        g_do_op1_pools_alloc = false;
+        return false;
+    }
+#else
+    return true;
+#endif
+}
+
 void ml_deep_orbit_release_device_pools(void)
 {
     g_do_peaks.release();
@@ -4014,9 +4277,15 @@ void ml_deep_orbit_release_device_pools(void)
 #ifdef ML_NEURAL_POTENTIAL
     g_do_nn.release();
     g_do_use_nn.release();
+    g_do_op1_mem.release();
     g_do_op1_in.release();
     g_do_op1_out.release();
     g_do_op1_ood.release();
+    g_do_op1_cand.release();
+    g_do_op1_stat.release();
+    g_do_op1_mems.clear();
+    g_do_op1_mems.shrink_to_fit();
+    g_do_op1_pools_alloc = false;
 #endif
     g_do_sched_inited = false;
 }
@@ -4071,6 +4340,8 @@ void ml_deep_orbit_before_domain_decomp(void) {}
 void ml_deep_orbit_after_domain_decomp(void) {}
 void ml_deep_orbit_snapshot_begin(void) {}
 void ml_deep_orbit_snapshot_end(void) {}
+void ml_deep_orbit_preflight_bytes(long long *d, long long *p) { if(d) {*d = 0;} if(p) {*p = 0;} }
+bool ml_deep_orbit_alloc_op1_pools(void) { return true; }
 void ml_deep_orbit_release_device_pools(void) {}
 void ml_deep_orbit_finalize(void) {}
 

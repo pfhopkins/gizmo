@@ -4109,7 +4109,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #else
                 Kokkos::parallel_for(g_substep_cached_kernel_lbl, num_active, cached_body);
 #endif
-                Kokkos::fence(g_substep_cached_fence_lbl);
+                Kokkos::DefaultExecutionSpace().fence(g_substep_cached_fence_lbl);
             } catch(...) {
                 recover_cached_substep("hydro_evaluate_gpu: cached substep kernel launch/fence failed");
                 return;

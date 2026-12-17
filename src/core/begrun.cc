@@ -795,6 +795,35 @@ void begrun(void)
                             The early sync at line 100 runs before init() sets All.SolarAbundances and other fields.
                             Without this re-sync, GPU TUs see stale All_dev with SolarAbundances[0]==0,
                             causing division-by-zero in gas_dust_heating_coeff on the first kick. */
+#if defined(GRAVITY_DEEP_ORBIT) && defined(ML_NEURAL_POTENTIAL)
+  /* On RestartFlag==1, allocate_memory(0) bypassed gizmo_memory_preflight(); verify GPU room collectively here first. */
+  if(RestartFlag == 1)
+    {
+      long long do_dev = 0, do_pin = 0;
+      ml_deep_orbit_preflight_bytes(&do_dev, &do_pin);
+      size_t gpu_free = 0, gpu_total = 0;
+      int gpu_fail_loc = 0;
+      if(do_dev > 0 && gizmo_gpu_device_memory(&gpu_free, &gpu_total))
+        {
+          if(gpu_free == 0 || (size_t)do_dev > gpu_free) {gpu_fail_loc = 1;}
+        }
+      int gpu_fail_all = 0;
+      MPI_Allreduce(&gpu_fail_loc, &gpu_fail_all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      if(gpu_fail_all)
+        {
+          gizmo_request_controlled_stop(7889, "begrun: insufficient GPU memory for GRAVITY_DEEP_ORBIT op1_flow pools on restart",
+                                        __FILE__, __LINE__, __FUNCTION__);
+        }
+      gizmo_exit_bad_stop_if_requested("begrun:ml_deep_orbit_restart_preflight");
+    }
+  /* Preallocate fixed-size, preflight-charged op1_flow device pools once before the run loop (never grow live). */
+  if(!ml_deep_orbit_alloc_op1_pools())
+    {
+      gizmo_request_controlled_stop(7889, "begrun: failed to preallocate GRAVITY_DEEP_ORBIT op1_flow device pools",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+  gizmo_exit_bad_stop_if_requested("begrun:ml_deep_orbit_pools");
+#endif
 
 }
 

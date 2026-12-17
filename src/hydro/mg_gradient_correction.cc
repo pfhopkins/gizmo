@@ -1017,7 +1017,7 @@ static int mg_build_insertion(struct mg_insertion *ins)
             if(!d_solved[i]) return;
             for(long long k = goff[i]; k < goff[i+1]; k++) {if(gcol[k] != d_anchor[i]) {cols[p] = (HYPRE_BigInt) gcol[k]; vals[p] = -gq[k]; p++;}}
         });
-        Kokkos::fence("mg_insert_fill");
+        Kokkos::DefaultExecutionSpace().fence("mg_insert_fill");
     }
     mg_device_free(d_solved); mg_device_free(d_anchor); mg_device_free(d_diag); mg_device_free(d_ioff);
     MG_DeviceAllocFailed = 0;

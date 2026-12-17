@@ -537,6 +537,7 @@ int   gx_mode_d_staging_unavailable(void);
 char *gx_mode_d_staging_slab(int role, int which);
 /* Released once at shutdown, before Kokkos is finalized. */
 void  gx_mode_d_staging_release(void);
+void  gx_fence_ngl_streams(const char *label);
 /* The evaluation buffers of a Mode D exchange that each carry a completion event (made with the staging): this rank's own
    queries, and each of the two received batches. */
 static constexpr int MODE_D_EVAL_EVENTS = 3;

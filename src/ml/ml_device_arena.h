@@ -145,6 +145,17 @@ struct DeviceBuf1D
     DeviceBuf1D(const DeviceBuf1D &) = delete;
     DeviceBuf1D &operator=(const DeviceBuf1D &) = delete;
 
+    void ensure_exact(int n, const char *d_name, const char *h_name)
+    {
+        if(n <= 0 || cap == n) {return;}
+        release();
+        d = DevView(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string(d_name)), n);
+        h = HostView(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string(h_name)), n);
+        cap = n;
+        live_device_bytes_counter().fetch_add((size_t)n * sizeof(T), std::memory_order_relaxed);
+        live_pinned_bytes_counter().fetch_add((size_t)n * sizeof(T), std::memory_order_relaxed);
+    }
+
     void ensure(int n, const char *d_name, const char *h_name, int min_cap = 64)
     {
         if(n <= 0 || n <= cap) {return;}

@@ -1044,6 +1044,14 @@ int gizmo_memory_preflight(void)
     long long ml_device_per_rank = 0;
     long long ml_pinned_per_rank = 0;
     ml_engine_preflight_bytes(&ml_device_per_rank, &ml_pinned_per_rank);
+#ifdef GRAVITY_DEEP_ORBIT
+    {
+        long long do_dev = 0, do_pin = 0;
+        ml_deep_orbit_preflight_bytes(&do_dev, &do_pin);
+        ml_device_per_rank += do_dev;
+        ml_pinned_per_rank += do_pin;
+    }
+#endif
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     ml_host_per_rank = ml_pinned_per_rank;
 #else

@@ -4657,12 +4657,12 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
 #if defined(KOKKOS_ENABLE_HIP)
     constexpr int max_lanes  = ML_ENGINE_MAX_GRAD_LANES;
     const int team_threads   = 64;
-    const bool use_smem_wg   = (w_bytes + lane_bytes + w_bytes <= 31744u);
+    const bool use_smem_wg   = (w_bytes + lane_bytes + w_bytes <= 24576u);
     const int max_teams      = ML_ENGINE_TRAIN_TEAMS;
 #elif defined(KOKKOS_ENABLE_CUDA)
     constexpr int max_lanes  = ML_ENGINE_MAX_GRAD_LANES;
     const int team_threads   = 32;
-    const bool use_smem_wg   = (w_bytes + lane_bytes + w_bytes <= 31744u);
+    const bool use_smem_wg   = (w_bytes + lane_bytes + w_bytes <= 24576u);
     const int max_teams      = ML_ENGINE_TRAIN_TEAMS;
 #else
     constexpr int max_lanes  = 1;
@@ -4671,16 +4671,16 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
     const int max_teams      = ML_ENGINE_N_TEAMS;
 #endif
     /* SMEM-tiled multi-lane gradient kernel (zero atomics, zero global weight reads / gradient RMWs
-     * during sample loop, coalesced 1-row/team flush into d_pgrad <= 0.75 MiB, <= 31 KiB SMEM):
+     * during sample loop, coalesced 1-row/team flush into d_pgrad <= 0.75 MiB, <= 24 KiB SMEM/LDS):
      * - Each team runs 1 warp/wavefront (32 CUDA / 64 HIP threads) so parameter-wide loads, reductions,
-     *   and flushes are full-warp coalesced, while sample evaluation caps concurrent lanes at <= 8 so
-     *   per-lane double-precision reverse-mode tapes + gradient accumulators fit inside 31 KiB SMEM
+     *   and flushes are full-warp coalesced, while sample evaluation caps concurrent lanes so
+     *   per-lane double-precision reverse-mode tapes + gradient accumulators fit inside 24 KiB SMEM/LDS
      *   with zero register spills; up to 64 teams saturate SMs/CUs across the sample batch.
      * - Fast path (use_smem_wg): stages w_sh[n_p] + active_lanes * (g_sh[n_p] + tape) in SMEM,
      *   cooperatively reduces active_lanes g_sh rows into d_pgrad[tid * n_p + p] in fixed order.
      * - Fallback (huge n_p): 1 lane/team writing d_pgrad[tid * n_p + p] directly. */
     const int active_lanes = use_smem_wg
-        ? std::max(1, std::min(max_lanes, (int)((31744u - w_bytes) / std::max<size_t>(lane_bytes + w_bytes, 64u))))
+        ? std::max(1, std::min(max_lanes, (int)((24576u - w_bytes) / std::max<size_t>(lane_bytes + w_bytes, 64u))))
         : 1;
     const size_t team_bytes = use_smem_wg
         ? (w_dbls + (size_t)active_lanes * (w_dbls + lane_dbls)) * sizeof(double)
@@ -4895,8 +4895,8 @@ bool ml_engine_eval_generic_holdout_device(int op_id, int slot_id,
     constexpr int max_lanes = 1;
     const int team_threads  = 1;
 #endif
-    /* Cap PerTeam shared memory strictly <= 32 KiB so HIP 64-lane wavefronts and CUDA blocks never exceed LDS/SMEM */
-    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(32768u / std::max<size_t>(lane_bytes, 64u))));
+    /* Cap per-team shared memory strictly <= 24 KiB to preserve occupancy and avoid LDS/SMEM over-allocation. */
+    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(24576u / std::max<size_t>(lane_bytes, 64u))));
     const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
     const int n_teams       = (n_hold + active_lanes - 1) / active_lanes;
     TeamPolicy tp(exec, n_teams, team_threads);
@@ -4974,7 +4974,8 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
     constexpr int max_lanes = 1;
     const int team_threads  = 1;
 #endif
-    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(32768u / std::max<size_t>(lane_bytes, 64u))));
+    /* Cap per-team shared memory strictly <= 24 KiB to preserve occupancy and avoid LDS/SMEM over-allocation. */
+    const int active_lanes  = std::max(1, std::min(max_lanes, (int)(24576u / std::max<size_t>(lane_bytes, 64u))));
     const size_t team_bytes = (size_t)active_lanes * lane_dbls * sizeof(double);
     const int n_teams       = (n_queries + active_lanes - 1) / active_lanes;
     TeamPolicy tp(exec, n_teams, team_threads);

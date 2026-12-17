@@ -1689,7 +1689,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     d_passer[aa].PhiGrad = {};
 #endif
                 });
-                Kokkos::fence("grad_gpu_zero_iter");
+                Kokkos::DefaultExecutionSpace().fence("grad_gpu_zero_iter");
             } catch(const std::exception &) {
                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: zero_iter kernel failed", __FILE__, __LINE__, __FUNCTION__);
             }
@@ -1777,7 +1777,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     }
                     (void)gPhi;
                 });
-                Kokkos::fence("grad_gpu_mhd_cg");
+                Kokkos::DefaultExecutionSpace().fence("grad_gpu_mhd_cg");
             } catch(const std::exception &) {
                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: MHD-CG kernel failed", __FILE__, __LINE__, __FUNCTION__);
             }
@@ -2030,7 +2030,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 }
                 (void)P_canon; (void)d_in; (void)d_out;
             });
-            Kokkos::fence("grad_gpu_finalize");
+            Kokkos::DefaultExecutionSpace().fence("grad_gpu_finalize");
         } catch(const std::exception &) {
             gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: finalize kernel failed", __FILE__, __LINE__, __FUNCTION__);
         }

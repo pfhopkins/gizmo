@@ -4307,7 +4307,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                 int dwb_err = 0;
                 try {
                     Spec::apply_active_writeback_device(args, d_active_idx + c0, c0, n, d_accums, P_gpu, CellP_gpu);
-                    Kokkos::fence("modea_dev_wb");
+                    Kokkos::DefaultExecutionSpace().fence("modea_dev_wb");
                 } catch(const std::exception &) {
                     dwb_err = 1;
                     try { Kokkos::fence("modea_dev_wb_err"); }
@@ -10019,7 +10019,9 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
         /* A host after_iter may write state the next iteration's kernels read (a per-active table in the Spec's
          * DeviceContext): ordered here, once per iteration, on every path that runs kernels. */
-        if (path != DispatchPath::ModeB_HostWalker) {Kokkos::fence("nlr_after_iter_host_writes");}
+        if (path != DispatchPath::ModeB_HostWalker) {
+            gx_fence_ngl_streams("nlr_after_iter_host_writes");
+        }
         }
 
 

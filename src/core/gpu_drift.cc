@@ -311,7 +311,7 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
             drift_stream_copy_hbm_(CellP + lo, slab_c, (size_t) gas_cnt * sizeof(struct gas_cell_data));
         }
     }
-    Kokkos::fence("drift_particles_hbm_done");
+    Kokkos::DefaultExecutionSpace().fence("drift_particles_hbm_done");
     gizmo_gpu_check_last_error("drift_particles_hbm_copyback", n_need, 0);
     if(any_outside) {DomainExtentOutgrownLocal = 1;}
     if(idx_dev) {gizmo_gpu_free_device(idx_dev);}
@@ -698,7 +698,7 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }
         });
-    Kokkos::fence("gpu_kicks_done");
+    Kokkos::DefaultExecutionSpace().fence("gpu_kicks_done");
     gizmo_gpu_check_last_error((kmode == 0) ? "gpu_kick_first_half" : "gpu_kick_second_half", n_active, 0);
     return 1;
 #endif
@@ -729,7 +729,7 @@ int gpu_pm_kick_run(int n_part, double dt_gravkick)
                 kp[i].dp += dvel * kp[i].Mass;
             }
         });
-    Kokkos::fence("gpu_pm_kick_done");
+    Kokkos::DefaultExecutionSpace().fence("gpu_pm_kick_done");
     gizmo_gpu_check_last_error("gpu_pm_kick", n_part, 0);
     return 1;
 #endif

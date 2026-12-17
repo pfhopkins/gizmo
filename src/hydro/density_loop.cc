@@ -374,7 +374,7 @@ void DensitySpec::mode_d_prepare(DeviceContext& ctx, int n_active_total)
         KOKKOS_LAMBDA(int j) {
             density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
         });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence("density_hbm_gas_mirror_build");
     ctx.gas_mirror   = g_density_hbm_gas;
     ctx.gas_mirror_n = ngas;
 #else
@@ -397,7 +397,7 @@ void DensitySpec::mode_d_on_drifted(const DeviceContext& ctx, const int *drifted
                 density_pack_gas_mirror_slot(dst[j], p_src[j], c_src[j]);
             }
         });
-    Kokkos::fence();
+    Kokkos::DefaultExecutionSpace().fence("density_hbm_gas_mirror_patch");
 #else
     (void)ctx; (void)drifted_idx; (void)n_drifted;
 #endif

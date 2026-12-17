@@ -56,6 +56,10 @@ void ml_deep_orbit_after_domain_decomp(void);
 void ml_deep_orbit_snapshot_begin(void);
 void ml_deep_orbit_snapshot_end(void);
 
+/* Preflight memory accounting and one-time startup pool allocation for op1_flow device buffers. */
+void ml_deep_orbit_preflight_bytes(long long *device_bytes, long long *pinned_host_bytes);
+bool ml_deep_orbit_alloc_op1_pools(void);
+
 /* Called at end of run in main.cc to print telemetry (and release device pools). */
 void ml_deep_orbit_release_device_pools(void);
 void ml_deep_orbit_finalize(void);
