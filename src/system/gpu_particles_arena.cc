@@ -1064,10 +1064,23 @@ static int device_cache_drain_any(void);
 
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
-    void *p = NULL;
-    try { p = label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
-                    : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
-    catch(const std::exception &) {
+    if(nbytes == 0) {return NULL;}
+    auto try_alloc_once = [&](bool *used_direct_out) -> void * {
+#if defined(KOKKOS_ENABLE_CUDA)
+        if(cuda_shared_direct_enabled()) {
+            void *dp = shared_alloc_direct_uvm(nbytes, label);
+            *used_direct_out = (dp != NULL);
+            return dp;
+        }
+#endif
+        *used_direct_out = false;
+        try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
+                           : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
+        catch(const std::exception &) { return NULL; }
+    };
+    bool direct_uvm = false;
+    void *p = try_alloc_once(&direct_uvm);
+    if(!p) {
         int trimmed = particle_staging_pool_trim_if_idle();
         trimmed |= hydro_substep_dev_pool_trim_if_idle();
         trimmed |= nlr_mode_a_hbm_mirror_trim_if_idle();
@@ -1080,13 +1093,19 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 #endif
         if(trimmed)
         {
-            try { p = label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
-                            : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
-            catch(const std::exception &) {}
+            p = try_alloc_once(&direct_uvm);
         }
     }
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if(p) {(void)device_shared_issued_record(p, nbytes, false, label);}
+    if(p) {
+        if(!device_shared_issued_record(p, nbytes, direct_uvm, label)) {
+#if defined(KOKKOS_ENABLE_CUDA)
+            if(direct_uvm) { shared_free_direct_uvm(p, nbytes, label); return NULL; }
+#endif
+        }
+    }
+#else
+    (void)direct_uvm;
 #endif
     return p;
 }
@@ -1606,10 +1625,12 @@ extern "C" unsigned long long gizmo_gpu_device_pressure_drain_count(void)
 #endif
 }
 
+#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
 static inline size_t sat_add_size(size_t a, size_t b)
 {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
 }
+#endif
 
 /* Pre-dispatch headroom gate for non-explicit ML background work (S0-06): accounts for BOTH
  * currently live retireable foreground buffers (large DeviceSpace, SharedSpace, and slab-cache
@@ -1766,8 +1787,16 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
             }
         }
     }
+#ifdef ML_NEURAL_POTENTIAL
+    bool fenced_fg = false;
+#endif
     if(maybe_cache) {
-        if(do_fence) {Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");}   /* no queue may still use it */
+        if(do_fence) {
+            gizmo_gpu_fence_foreground();   /* no foreground queue may still use it */
+#ifdef ML_NEURAL_POTENTIAL
+            fenced_fg = true;
+#endif
+        }
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         auto it = g_device_cache_issued.find(ptr);
         if(it != g_device_cache_issued.end()) {
@@ -1788,12 +1817,13 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
             device_cache_issued_erase_locked(ptr);
         }
     }
-    /* For unfenced frees not retained by the slab cache (>32 MiB or slab-cap overflow, whose owning
-     * foreground stream was already fenced by the caller), Kokkos::kokkos_free -> cudaFree/hipFree
-     * implicitly synchronizes ALL GPU streams including the secondary ML training stream. When ML
-     * background work is currently in flight and device HBM headroom comfortably accommodates
-     * deferring (capped at min(rank HBM allowance / 4, free HBM / 2)), queue the physical free
-     * until the ML stream goes idle (or an explicit allocation-pressure retry / teardown drains it). */
+    /* For frees not retained by the slab cache (>32 MiB or slab-cap overflow, whose owning
+     * foreground streams are fenced here when do_fence != 0 or already fenced by the caller),
+     * Kokkos::kokkos_free -> cudaFree/hipFree implicitly synchronizes ALL GPU streams including
+     * the secondary ML training stream. When ML background work is currently in flight and device
+     * HBM headroom comfortably accommodates deferring (capped at min(rank HBM allowance / 4, free HBM / 2)
+     * or the admitted quantum's reserved deferral cap), queue the physical free until the ML stream
+     * goes idle (or an explicit allocation-pressure retry / teardown drains it). */
 #ifdef ML_NEURAL_POTENTIAL
     {
         size_t large_bytes = overflow_cache_bytes;
@@ -1807,7 +1837,8 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
                 device_large_issued_erase_locked(ptr);
             }
         }
-        if(!do_fence && was_large && ml_engine_bg_stream_is_busy()) {
+        if(was_large && ml_engine_bg_stream_is_busy()) {
+            if(do_fence && !fenced_fg) {gizmo_gpu_fence_foreground(); fenced_fg = true;}
             size_t free_b = 0, tot_b = 0;
             const bool have_mem = (gizmo_gpu_device_memory(&free_b, &tot_b) != 0 && tot_b > 0);
             if(have_mem) {
