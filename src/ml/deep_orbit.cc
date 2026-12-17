@@ -3548,12 +3548,15 @@ void ml_deep_orbit_open_windows(void)
                             });
                             g_do_op1_stat.copy_to_host(op1_exec, n_teams * 10);
                             op1_exec.fence();
+                            if(gizmo_gpu_check_last_error("ml_do_op1_dkd_and_moments", n_k) != 0) {
+                                status_loc = -1;
+                            }
                             double bad_cnt = 0.0;
                             for(int t = 0; t < n_teams; t++) {
                                 for(int c = 0; c < 9; c++) {loc_mom[c] += g_do_op1_stat.h(t * 10 + c);}
                                 bad_cnt += g_do_op1_stat.h(t * 10 + 9);
                             }
-                            if(bad_cnt > 0.0 || !std::isfinite(bad_cnt)) {status_loc = 0;}
+                            if(status_loc >= 0 && (bad_cnt > 0.0 || !std::isfinite(bad_cnt))) {status_loc = 0;}
                         }
                     } catch(const std::exception &e) {
                         status_loc = -1;

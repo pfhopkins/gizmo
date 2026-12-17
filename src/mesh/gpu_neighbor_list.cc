@@ -860,10 +860,10 @@ struct SidxScratch {
     }
     int mark() const {return n;}
     void release_to(int m) {
-        if(!kStageOnHost && n > m) {Kokkos::fence();}   /* no kernel may still read what is given back (sidx_segment_free) */
+        if(!kStageOnHost && n > m) {Kokkos::DefaultExecutionSpace().fence("sidx_scratch_release");}   /* no default-stream kernel may still read what is given back */
         while(n > m) {
             void *p = held[--n];
-            if(kStageOnHost) {myfree(p);} else {gizmo_gpu_free_device(p);}
+            if(kStageOnHost) {myfree(p);} else {gizmo_gpu_free_device_unfenced(p);}
         }
     }
     ~SidxScratch() {release_to(0);}
@@ -911,12 +911,24 @@ struct SidxGhostRecords {
             if(!(d_row = (double *) gizmo_gpu_alloc_device(row_bytes, "ngl_sidx_ghost_record_rows"))) {throw SidxAllocationRefused(row_bytes, SIDX_MEM_DEVICE);}
             if(!(d_type = (signed char *) gizmo_gpu_alloc_device(type_bytes, "ngl_sidx_ghost_record_types"))) {throw SidxAllocationRefused(type_bytes, SIDX_MEM_DEVICE);}
             if(!(d_state = (signed char *) gizmo_gpu_alloc_device(state_bytes, "ngl_sidx_ghost_record_states"))) {throw SidxAllocationRefused(state_bytes, SIDX_MEM_DEVICE);}
-            Kokkos::deep_copy(Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_row, n * SIDX_ROW_WIDTH),
-                              Kokkos::View<const double*, Kokkos::HostSpace, UV>(h_row, n * SIDX_ROW_WIDTH));
-            Kokkos::deep_copy(Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_type, n),
-                              Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_type, n));
-            Kokkos::deep_copy(Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_state, n),
-                              Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_state, n));
+            Kokkos::DefaultExecutionSpace gh_exec;
+            try {
+                Kokkos::deep_copy(gh_exec, Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_row, n * SIDX_ROW_WIDTH),
+                                  Kokkos::View<const double*, Kokkos::HostSpace, UV>(h_row, n * SIDX_ROW_WIDTH));
+                Kokkos::deep_copy(gh_exec, Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_type, n),
+                                  Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_type, n));
+                Kokkos::deep_copy(gh_exec, Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_state, n),
+                                  Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_state, n));
+                gh_exec.fence("ngl_sidx_ghost_records_h2d");
+            } catch(...) {
+                try { gh_exec.fence("ngl_sidx_ghost_records_recover"); }
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "SidxGhostRecords::pack: recovery fence failed before staging unwind",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                throw;
+            }
         } catch(const SidxAllocationRefused &e) {
             report->bytes_failed = e.bytes; report->failed_memory = e.memory; report->failed_estimated = e.estimated;
             release();
@@ -929,10 +941,10 @@ struct SidxGhostRecords {
     {
         base = 0; count = 0;   /* nothing to read, whether or not anything was allocated */
         if(!d_row && !d_type && !d_state) {return;}
-        Kokkos::fence();   /* no kernel may still read them */
-        if(d_row) {gizmo_gpu_free_device(d_row); d_row = NULL;}
-        if(d_type) {gizmo_gpu_free_device(d_type); d_type = NULL;}
-        if(d_state) {gizmo_gpu_free_device(d_state); d_state = NULL;}
+        Kokkos::DefaultExecutionSpace().fence("sidx_ghost_records_release");   /* no default-stream kernel may still read them */
+        if(d_row) {gizmo_gpu_free_device_unfenced(d_row); d_row = NULL;}
+        if(d_type) {gizmo_gpu_free_device_unfenced(d_type); d_type = NULL;}
+        if(d_state) {gizmo_gpu_free_device_unfenced(d_state); d_state = NULL;}
     }
 };
 
@@ -1276,8 +1288,9 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         Kokkos::View<int*, Mem, UV> slot_of((int *)p_slot, n_slot_of);
         Kokkos::View<int*, Mem, UV> level_nodes((int *)p_level, (size_t)plan.nnodes);
         Kokkos::View<int*, Mem, UV> shear_folds((int *)p_folds, p_folds ? n_folds : 0);
-        Kokkos::deep_copy(pool, -1);
-        Kokkos::deep_copy(slot_of, -1);
+        Exec fill_ex;
+        Kokkos::deep_copy(fill_ex, pool, -1);
+        Kokkos::deep_copy(fill_ex, slot_of, -1);
         /* One team per tile.  Each lane writes its member's row and pool slot and contributes its bounds; the
          * team joins them (SidxTileJoin) and one lane writes the tile, so the tile has a single writer.  The
          * counts the build reports are summed over the tiles the same way.  On the device at most one lane per
@@ -2411,7 +2424,9 @@ static void ngl_trim_rows_to_exact(gpu_neighbor_list_t *gnl, std::vector<int> &n
     if(total > 0) {
         Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h(ngb.data(), (size_t)total);
         Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(gnl->neighbors, (size_t)total);
-        Kokkos::deep_copy(d, h);
+        Kokkos::DefaultExecutionSpace exec;
+        Kokkos::deep_copy(exec, d, h);
+        exec.fence("gpu_ngb_filter_h2d");
     }
 }
 
@@ -3316,7 +3331,9 @@ void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_de
         h(host_dest, (size_t)gnl->total_pairs);
     Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
         d(gnl->neighbors, (size_t)gnl->total_pairs);
-    Kokkos::deep_copy(h, d);
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::deep_copy(exec, h, d);
+    exec.fence("gpu_ngb_copy_neighbors_d2h");
 }
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
@@ -3369,12 +3386,13 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
     int64_t *out_offsets = NULL;
     int     *out_cands   = NULL;
     try {
-        Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE> d_src_pos("hii_src_pos", (size_t)num_src * 3);
-        Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE> d_src_r2("hii_src_r2", (size_t)num_src);
+        Kokkos::DefaultExecutionSpace hii_exec;
+        Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE> d_src_pos(Kokkos::view_alloc(hii_exec, Kokkos::WithoutInitializing, "hii_src_pos"), (size_t)num_src * 3);
+        Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE> d_src_r2(Kokkos::view_alloc(hii_exec, Kokkos::WithoutInitializing, "hii_src_r2"), (size_t)num_src);
         {
             Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
                 h_pos(src_pos_host, (size_t)num_src * 3);
-            Kokkos::deep_copy(d_src_pos, h_pos);
+            Kokkos::deep_copy(hii_exec, d_src_pos, h_pos);
 
             std::vector<double> r2_host((size_t)num_src);
             for(int aa = 0; aa < num_src; aa++) {
@@ -3383,12 +3401,13 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
             }
             Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
                 h_r2(r2_host.data(), (size_t)num_src);
-            Kokkos::deep_copy(d_src_r2, h_r2);
+            Kokkos::deep_copy(hii_exec, d_src_r2, h_r2);
+            hii_exec.fence("hii_src_h2d");
         }
 
         const int64_t *d_offsets = gnl->offsets;
         const int     *d_neighbors = gnl->neighbors;
-        Kokkos::View<int64_t*, GIZMO_KOKKOS_DEVICE_SPACE> d_counts("hii_counts", (size_t)num_src);
+        Kokkos::View<int64_t*, GIZMO_KOKKOS_DEVICE_SPACE> d_counts(Kokkos::view_alloc(hii_exec, Kokkos::WithoutInitializing, "hii_counts"), (size_t)num_src);
 
         using TeamPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
         using MemberType = typename TeamPolicy::member_type;
@@ -3424,7 +3443,9 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                 if(team.team_rank() == 0) {d_counts(aa) = (int64_t)row_count;}
             });
 
-        auto h_counts = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_counts);
+        auto h_counts = Kokkos::create_mirror_view(Kokkos::HostSpace(), d_counts);
+        Kokkos::deep_copy(hii_exec, h_counts, d_counts);
+        hii_exec.fence("hii_counts_d2h");
 
         out_offsets = (int64_t *)std::malloc((size_t)(num_src + 1) * sizeof(int64_t));
         if(!out_offsets) {return 0;}
@@ -3448,13 +3469,14 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
             return 0;
         }
 
-        Kokkos::View<int64_t*, GIZMO_KOKKOS_DEVICE_SPACE> d_out_offsets("hii_out_offsets", (size_t)(num_src + 1));
+        Kokkos::View<int64_t*, GIZMO_KOKKOS_DEVICE_SPACE> d_out_offsets(Kokkos::view_alloc(hii_exec, Kokkos::WithoutInitializing, "hii_out_offsets"), (size_t)(num_src + 1));
         {
             Kokkos::View<const int64_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
                 h_off(out_offsets, (size_t)(num_src + 1));
-            Kokkos::deep_copy(d_out_offsets, h_off);
+            Kokkos::deep_copy(hii_exec, d_out_offsets, h_off);
+            hii_exec.fence("hii_out_offsets_h2d");
         }
-        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> d_out_cands("hii_out_cands", (size_t)running);
+        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> d_out_cands(Kokkos::view_alloc(hii_exec, Kokkos::WithoutInitializing, "hii_out_cands"), (size_t)running);
 
         Kokkos::parallel_for("hii_filter_compact", TeamPolicy(num_src, Kokkos::AUTO()),
             KOKKOS_LAMBDA(const MemberType &team) {
@@ -3502,7 +3524,8 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
 
         Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
             h_out(out_cands, (size_t)running);
-        Kokkos::deep_copy(h_out, d_out_cands);
+        Kokkos::deep_copy(hii_exec, h_out, d_out_cands);
+        hii_exec.fence("hii_out_cands_d2h");
 
         out->offsets = out_offsets;
         out->cands = out_cands;
@@ -4862,14 +4885,18 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             lh(leaf_h.data(), (size_t)num_local);
         Kokkos::View<struct gx_recv_leaf_t*, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
             ld(leaf_d, (size_t)num_local);
-        Kokkos::deep_copy(ld, lh);
+        Kokkos::DefaultExecutionSpace r_exec;
+        Kokkos::deep_copy(r_exec, ld, lh);
+        r_exec.fence("gx_recv_leaf_h2d");
     }
 
     {   /* clear the malformed-tree report */
         int zero = 0;
         Kokkos::View<const int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> zh(&zero);
         Kokkos::View<int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>> zd(anomaly_d);
-        Kokkos::deep_copy(zd, zh);
+        Kokkos::DefaultExecutionSpace r_exec;
+        Kokkos::deep_copy(r_exec, zd, zh);
+        r_exec.fence("gx_recv_anom_zero");
     }
 
     const Vec3<MyFloat>  *node_center   = tree_view.node_center;
@@ -4889,7 +4916,9 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 eh(env_h.data(), (size_t)nb);
             Kokkos::View<struct gx_export_envelope_t*, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
                 ed(env_d, (size_t)nb);
-            Kokkos::deep_copy(ed, eh);
+            Kokkos::DefaultExecutionSpace r_exec;
+            Kokkos::deep_copy(r_exec, ed, eh);
+            r_exec.fence("gx_recv_env_h2d");
         }
 
         /* Walk: bounded write into the row's scratch slot, true count returned. */
@@ -4933,8 +4962,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         }
         if(batch_total == 0) {continue;}
 
-        Kokkos::deep_copy(UmHostI(counts_h.data(), (size_t)nb),  UmDevI(counts_d, (size_t)nb));
-        Kokkos::deep_copy(UmHostI64(offsets_h.data(), (size_t)nb), UmDevI64(offsets_d, (size_t)nb));
+        {
+            Kokkos::DefaultExecutionSpace r_exec;
+            Kokkos::deep_copy(r_exec, UmHostI(counts_h.data(), (size_t)nb),  UmDevI(counts_d, (size_t)nb));
+            Kokkos::deep_copy(r_exec, UmHostI64(offsets_h.data(), (size_t)nb), UmDevI64(offsets_d, (size_t)nb));
+            r_exec.fence("gx_recv_counts_d2h");
+        }
 
         /* Emit in as many passes as the fixed output buffer needs.  Split points
          * are row boundaries chosen from the counts already in hand, so every
@@ -4990,8 +5023,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 gizmo_gpu_check_last_error("gx_recv_compact", r1 - r0);
             }
 
-            Kokkos::deep_copy(UmHostI(pairs_h.data(), (size_t)sub_total),
-                              UmDevI(pairs_d, (size_t)sub_total));
+            {
+                Kokkos::DefaultExecutionSpace r_exec;
+                Kokkos::deep_copy(r_exec, UmHostI(pairs_h.data(), (size_t)sub_total),
+                                  UmDevI(pairs_d, (size_t)sub_total));
+                r_exec.fence("gx_recv_pairs_d2h");
+            }
             /* Hand each row's candidates to the shared accept, which drifts them and
              * keeps the exact set.  Envelopes arrive grouped by peer in ascending
              * order, so a peer that spans a pass or a batch boundary simply carries
@@ -5028,16 +5065,18 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     {
         Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ah(&anomaly);
         Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ad(anomaly_d);
-        Kokkos::deep_copy(ah, ad);
+        Kokkos::DefaultExecutionSpace r_exec;
+        Kokkos::deep_copy(r_exec, ah, ad);
+        r_exec.fence("gx_recv_anom_d2h");
     }
 
-    gizmo_gpu_free_device(leaf_d);
-    gizmo_gpu_free_device(env_d);
-    gizmo_gpu_free_device(scratch_d);
-    gizmo_gpu_free_device(counts_d);
-    gizmo_gpu_free_device(offsets_d);
-    gizmo_gpu_free_device(pairs_d);
-    gizmo_gpu_free_device(anomaly_d);
+    gizmo_gpu_free_device_unfenced(leaf_d);
+    gizmo_gpu_free_device_unfenced(env_d);
+    gizmo_gpu_free_device_unfenced(scratch_d);
+    gizmo_gpu_free_device_unfenced(counts_d);
+    gizmo_gpu_free_device_unfenced(offsets_d);
+    gizmo_gpu_free_device_unfenced(pairs_d);
+    gizmo_gpu_free_device_unfenced(anomaly_d);
 
     /* The host walk stops the run on this state, so reaching it here means the
      * same thing.  Falling back would only hide a malformed tree: the host walk

@@ -294,7 +294,9 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
                 local_idx.data() + slab_offs[(size_t) s], (size_t) nk);
             Kokkos::View<int *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(
                 idx_dev, (size_t) nk);
-            Kokkos::deep_copy(d_v, h_v);
+            Kokkos::DefaultExecutionSpace idx_exec;
+            Kokkos::deep_copy(idx_exec, d_v, h_v);
+            idx_exec.fence("drift_hbm_idx_h2d");
             const int *kidx = idx_dev;
             n_outside = gizmo_gpu_kernel_launch_count("drift_particles_hbm_idx_slab", nk,
                 KOKKOS_LAMBDA(int k, int &out_cnt) {
@@ -314,9 +316,9 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
     Kokkos::DefaultExecutionSpace().fence("drift_particles_hbm_done");
     gizmo_gpu_check_last_error("drift_particles_hbm_copyback", n_need, 0);
     if(any_outside) {DomainExtentOutgrownLocal = 1;}
-    if(idx_dev) {gizmo_gpu_free_device(idx_dev);}
-    if(slab_c) {gizmo_gpu_free_device(slab_c);}
-    gizmo_gpu_free_device(slab_p);
+    if(idx_dev) {gizmo_gpu_free_device_unfenced(idx_dev);}
+    if(slab_c) {gizmo_gpu_free_device_unfenced(slab_c);}
+    gizmo_gpu_free_device_unfenced(slab_p);
     /* Mirror the staged route's post-condition check: if any device kernel failed,
      * finish any particle whose Ti_current did not reach time1 on the host. */
     int n_undrifted = 0;
@@ -609,7 +611,9 @@ static int gpu_kicks_stage_skip_(const int *active_list, int n_active, int mode)
     }
     Kokkos::View<const uint8_t *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(h_skip.data(), (size_t)n_active);
     Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_skip_dev, (size_t)n_active);
-    Kokkos::deep_copy(d_v, h_v);
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::deep_copy(exec, d_v, h_v);
+    exec.fence("gpu_kick_skip_h2d");
     return 1;
 }
 
@@ -624,7 +628,9 @@ static int gpu_kicks_stage_indices_(const int *active_list, int n_active)
     }
     Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(active_list, (size_t)n_active);
     Kokkos::View<int *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_active_dev, (size_t)n_active);
-    Kokkos::deep_copy(d_v, h_v);
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::deep_copy(exec, d_v, h_v);
+    exec.fence("gpu_kick_active_h2d");
     return 1;
 }
 

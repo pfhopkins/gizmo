@@ -3865,7 +3865,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 for(int base = 0; base < num_active; ) {
                     const int cnt = ((num_active - base) < WK_CHUNK) ? (num_active - base) : WK_CHUNK;
                     try {
-                        gizmo_gpu_copy_to_host(wk_chunk, g_substep_first_row_wakeup + base, (size_t)cnt * sizeof(unsigned char));
+                        Kokkos::DefaultExecutionSpace d2h_exec;
+                        Kokkos::deep_copy(d2h_exec,
+                            Kokkos::View<unsigned char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(wk_chunk, (size_t)cnt),
+                            Kokkos::View<const unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_substep_first_row_wakeup + base, (size_t)cnt));
+                        d2h_exec.fence("hydro_substep_wakeup_chunk_d2h");
                     } catch(...) {
                         fail_first_compact("hydro_evaluate_gpu: chunked wakeup row readback failed");
                         return;
@@ -4128,8 +4132,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     Kokkos::deep_copy(exec, h_v, d_v);
                     exec.fence(g_substep_out_dl_lbl);
                 } else {
-                    gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
-                                           (size_t)num_active * sizeof(struct transport_substep_out));
+                    const size_t out_bytes = (size_t)num_active * sizeof(struct transport_substep_out);
+                    Kokkos::DefaultExecutionSpace d2h_exec;
+                    Kokkos::deep_copy(d2h_exec,
+                        Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *)g_substep_host_out, out_bytes),
+                        Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *)g_substep_dev_out, out_bytes));
+                    d2h_exec.fence(g_substep_out_dl_lbl);
                 }
             } catch(...) {
                 recover_cached_substep("hydro_evaluate_gpu: cached substep output readback failed");

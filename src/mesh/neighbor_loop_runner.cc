@@ -4880,8 +4880,9 @@ static void mode_d_pool_keep(int k, void *ptr, long long bytes)
 {
     ModeDLeasePool &pool = g_mode_d_lease_pool;
     if(!ptr) {return;}
-    if(pool.row[k] && pool.row_bytes[k] >= bytes) {gizmo_gpu_free_device(ptr); return;}
-    gizmo_gpu_free_device(pool.row[k]);
+    /* Caller (ModeDCallLease::release) just ran gx_fence_ngl_streams(); pool.row[k] was also fenced when stored. */
+    if(pool.row[k] && pool.row_bytes[k] >= bytes) {gizmo_gpu_free_device_unfenced(ptr); return;}
+    gizmo_gpu_free_device_unfenced(pool.row[k]);
     pool.row[k] = ptr; pool.row_bytes[k] = bytes;
 }
 /* A buffer of at least `bytes` for row k: the pool's when it is large enough, else a new one (the pool's smaller
@@ -5022,8 +5023,8 @@ struct ModeDCallLease {
         ModeDLeasePool &pool = g_mode_d_lease_pool;
         if(arena.base) {
             gx_fence_ngl_streams("mode_d_arena_release");
-            if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device(arena.base);}
-            else {gizmo_gpu_free_device(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
+            if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device_unfenced(arena.base);}
+            else {gizmo_gpu_free_device_unfenced(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
         }
         arena = ModeDRoundArena{};
     }

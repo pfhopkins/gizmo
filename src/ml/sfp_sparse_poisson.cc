@@ -1948,8 +1948,18 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
             } else if(!fit_ok) {
                 pr.r_fit = 1;
             } else {
-                double rn_h[SPP_N_HOLD], pn_h[SPP_N_HOLD];
-                double pred_h[SPP_N_HOLD][3], res_h[SPP_N_HOLD][3];
+                /* Reuse dead Stage-2 G_all team shared memory (1,368 doubles >> ~280 used here)
+                 * so Stage-3 holdout & jerk staging keep zero per-thread register spills. */
+                double *s3 = G_all;
+                double *rn_h    = s3; s3 += SPP_N_HOLD;
+                double *pn_h    = s3; s3 += SPP_N_HOLD;
+                double *pred_h  = s3; s3 += SPP_N_HOLD * 3;
+                double *res_h   = s3; s3 += SPP_N_HOLD * 3;
+                double *rn_h_s  = s3; s3 += SPP_N_HOLD;
+                double *XTX     = s3; s3 += 16;
+                double *XTr     = s3; s3 += 12;
+                double *coh_c   = s3; s3 += 12;
+                double *L4      = s3; s3 += 16;
                 double a_bar[3] = {0.0, 0.0, 0.0};
 
                 for(int k = 0; k < SPP_N_FIT; k++) {
@@ -1962,15 +1972,14 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                     double psi_t = 0.0, ap_t[3], hp_t[6];
                     eval_poly_and_derivs_sp_dev(&u_hold_s[3*k], monos, coef, psi_t, ap_t, hp_t);
                     for(int d = 0; d < 3; d++) {
-                        pred_h[k][d] = ap_t[d];
+                        pred_h[3*k + d] = ap_t[d];
                         a_bar[d] += ap_t[d] / SPP_N_HOLD;
-                        res_h[k][d] = ap_t[d] - a_hold_s[3*k + d];
+                        res_h[3*k + d] = ap_t[d] - a_hold_s[3*k + d];
                     }
-                    pn_h[k] = sqrt(pred_h[k][0]*pred_h[k][0] + pred_h[k][1]*pred_h[k][1] + pred_h[k][2]*pred_h[k][2]);
-                    rn_h[k] = sqrt(res_h[k][0]*res_h[k][0] + res_h[k][1]*res_h[k][1] + res_h[k][2]*res_h[k][2]);
+                    pn_h[k] = sqrt(pred_h[3*k + 0]*pred_h[3*k + 0] + pred_h[3*k + 1]*pred_h[3*k + 1] + pred_h[3*k + 2]*pred_h[3*k + 2]);
+                    rn_h[k] = sqrt(res_h[3*k + 0]*res_h[3*k + 0] + res_h[3*k + 1]*res_h[3*k + 1] + res_h[3*k + 2]*res_h[3*k + 2]);
                 }
                 spp_sort_small(rn_s_scr, SPP_N_FIT);
-                double rn_h_s[SPP_N_HOLD];
                 for(int k = 0; k < SPP_N_HOLD; k++) {rn_h_s[k] = rn_h[k];}
                 spp_sort_small(rn_h_s, SPP_N_HOLD);
                 spp_sort_small(pn_h, SPP_N_HOLD);
@@ -1985,31 +1994,30 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                 for(int k = 1; k < SPP_N_HOLD; k++) {if(rn_h[k] > rn_h[worst]) worst = k;}
                 const int Kt = SPP_N_HOLD - 1;
                 double bias[3] = {0.0, 0.0, 0.0};
-                double XTX[16] = {0.0}, XTr[4][3] = {{0.0}};
+                for(int q = 0; q < 16; q++) {XTX[q] = 0.0;}
+                for(int q = 0; q < 12; q++) {XTr[q] = 0.0; coh_c[q] = 0.0;}
                 double ss_tot = 1.0e-30;
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     if(k == worst) {continue;}
                     const double xrow[4] = {1.0, u_hold_s[3*k + 0], u_hold_s[3*k + 1], u_hold_s[3*k + 2]};
                     for(int d = 0; d < 3; d++) {
-                        bias[d] += res_h[k][d] / Kt;
-                        ss_tot += res_h[k][d] * res_h[k][d];
+                        bias[d] += res_h[3*k + d] / Kt;
+                        ss_tot += res_h[3*k + d] * res_h[3*k + d];
                     }
                     for(int a = 0; a < 4; a++) {
                         for(int b = 0; b < 4; b++) {XTX[a * 4 + b] += xrow[a] * xrow[b];}
-                        for(int d = 0; d < 3; d++) {XTr[a][d] += xrow[a] * res_h[k][d];}
+                        for(int d = 0; d < 3; d++) {XTr[a * 3 + d] += xrow[a] * res_h[3*k + d];}
                     }
                 }
                 for(int a = 0; a < 4; a++) {XTX[a * 4 + a] += 1.0e-2;}
                 const double rel_bias = sqrt(bias[0]*bias[0] + bias[1]*bias[1] + bias[2]*bias[2]) / a_scale;
 
-                double coh_c[4][3] = {{0.0}};
                 bool ok_coh = true;
-                double L4[16];
                 for(int d = 0; d < 3; d++) {
-                    double rhs[4] = {XTr[0][d], XTr[1][d], XTr[2][d], XTr[3][d]};
+                    double rhs[4] = {XTr[0*3 + d], XTr[1*3 + d], XTr[2*3 + d], XTr[3*3 + d]};
                     double sol[4] = {0.0};
                     if(!ml_solve_spd_cholesky_serial<4>(XTX, rhs, sol, L4)) {ok_coh = false; break;}
-                    for(int a = 0; a < 4; a++) {coh_c[a][d] = sol[a];}
+                    for(int a = 0; a < 4; a++) {coh_c[a * 3 + d] = sol[a];}
                 }
                 double ss_lin = 0.0;
                 if(ok_coh) {
@@ -2018,7 +2026,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                         const double xrow[4] = {1.0, u_hold_s[3*k + 0], u_hold_s[3*k + 1], u_hold_s[3*k + 2]};
                         for(int d = 0; d < 3; d++) {
                             double v = 0.0;
-                            for(int a = 0; a < 4; a++) {v += xrow[a] * coh_c[a][d];}
+                            for(int a = 0; a < 4; a++) {v += xrow[a] * coh_c[a * 3 + d];}
                             ss_lin += v * v;
                         }
                     }
@@ -2027,14 +2035,16 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
 
                 double a_var = 0.0;
                 for(int k = 0; k < SPP_N_HOLD; k++) {
-                    const double dx0 = pred_h[k][0] - a_bar[0], dx1 = pred_h[k][1] - a_bar[1], dx2 = pred_h[k][2] - a_bar[2];
+                    const double dx0 = pred_h[3*k + 0] - a_bar[0], dx1 = pred_h[3*k + 1] - a_bar[1], dx2 = pred_h[3*k + 2] - a_bar[2];
                     const double v = sqrt(dx0*dx0 + dx1*dx1 + dx2*dx2) / a_scale;
                     if(v > a_var) {a_var = v;}
                 }
 
                 bool p_phi = true;
 #ifdef EVALPOTENTIAL
-                double phi0_arr[SPP_N_FIT], phi_abs[SPP_N_HOLD], phi_err[SPP_N_HOLD];
+                double *phi0_arr = s3; s3 += SPP_N_FIT;
+                double *phi_abs  = s3; s3 += SPP_N_HOLD;
+                double *phi_err  = s3; s3 += SPP_N_HOLD;
                 for(int k = 0; k < SPP_N_FIT; k++) {
                     double psi = 0.0, ap_t[3], hp_t[6];
                     eval_poly_and_derivs_sp_dev(&u_fit_s[3*k], monos, coef, psi, ap_t, hp_t);
@@ -2058,7 +2068,9 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
 
                 bool p_tid = true;
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                double t_anch_n[SPP_N_HOLD], t_pred_n[SPP_N_HOLD], t_err_n[SPP_N_HOLD];
+                double *t_anch_n = s3; s3 += SPP_N_HOLD;
+                double *t_pred_n = s3; s3 += SPP_N_HOLD;
+                double *t_err_n  = s3; s3 += SPP_N_HOLD;
                 for(int k = 0; k < SPP_N_HOLD; k++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + SPP_N_FIT + k);
                     double psi_t = 0.0, ap_t[3], hp[6];
@@ -2175,7 +2187,12 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                 v_bar[1] *= (1.0 / (double)SPP_N_FIT);
                 v_bar[2] *= (1.0 / (double)SPP_N_FIT);
 
-                double AJ[4][4] = {{0}}, rhsJ[3][4] = {{0}};
+                double *j_s3 = G_all;
+                double *AJ   = j_s3; j_s3 += 16;
+                double *rhsJ = j_s3; j_s3 += 12;
+                double *M4   = j_s3; j_s3 += 28;
+                for(int q = 0; q < 16; q++) {AJ[q] = 0.0;}
+                for(int q = 0; q < 12; q++) {rhsJ[q] = 0.0;}
                 double j_rms2 = 0.0;
                 for(int a = 0; a < SPP_N_FIT; a++) {
                     const SppAnchorRec &ar = sub_d_anch(a_off + a);
@@ -2201,36 +2218,35 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                         tf[4]*dv[0] + tf[5]*dv[1] + tf[2]*dv[2]
                     };
                     for(int r = 0; r < 4; r++) {
-                        for(int c = 0; c < 4; c++) {AJ[r][c] += b4[r] * b4[c];}
-                        for(int q = 0; q < 3; q++) {rhsJ[q][r] += b4[r] * (ar.jerk[q] - Tv[q]);}
+                        for(int c = 0; c < 4; c++) {AJ[r * 4 + c] += b4[r] * b4[c];}
+                        for(int q = 0; q < 3; q++) {rhsJ[q * 4 + r] += b4[r] * (ar.jerk[q] - Tv[q]);}
                     }
                 }
-                for(int r = 0; r < 4; r++) {AJ[r][r] += 1.0e-10;}
-                double M4[4][7];
+                for(int r = 0; r < 4; r++) {AJ[r * 4 + r] += 1.0e-10;}
                 for(int r = 0; r < 4; r++) {
-                    for(int c = 0; c < 4; c++) {M4[r][c] = AJ[r][c];}
-                    for(int q = 0; q < 3; q++) {M4[r][4 + q] = rhsJ[q][r];}
+                    for(int c = 0; c < 4; c++) {M4[r * 7 + c] = AJ[r * 4 + c];}
+                    for(int q = 0; q < 3; q++) {M4[r * 7 + 4 + q] = rhsJ[q * 4 + r];}
                 }
                 bool jok = true;
                 for(int col = 0; col < 4 && jok; col++) {
                     int piv = col;
-                    for(int r = col + 1; r < 4; r++) {if(fabs(M4[r][col]) > fabs(M4[piv][col])) {piv = r;}}
-                    if(!(fabs(M4[piv][col]) > 1.0e-30)) {jok = false; break;}
+                    for(int r = col + 1; r < 4; r++) {if(fabs(M4[r * 7 + col]) > fabs(M4[piv * 7 + col])) {piv = r;}}
+                    if(!(fabs(M4[piv * 7 + col]) > 1.0e-30)) {jok = false; break;}
                     if(piv != col) {
-                        for(int c = col; c < 7; c++) {double tmp = M4[col][c]; M4[col][c] = M4[piv][c]; M4[piv][c] = tmp;}
+                        for(int c = col; c < 7; c++) {double tmp = M4[col * 7 + c]; M4[col * 7 + c] = M4[piv * 7 + c]; M4[piv * 7 + c] = tmp;}
                     }
-                    const double invp = 1.0 / M4[col][col];
+                    const double invp = 1.0 / M4[col * 7 + col];
                     for(int r = col + 1; r < 4; r++) {
-                        const double f = M4[r][col] * invp;
-                        for(int c = col + 1; c < 7; c++) {M4[r][c] -= f * M4[col][c];}
+                        const double f = M4[r * 7 + col] * invp;
+                        for(int c = col + 1; c < 7; c++) {M4[r * 7 + c] -= f * M4[col * 7 + c];}
                     }
                 }
                 if(jok) {
                     for(int r = 3; r >= 0; r--) {
                         for(int q = 0; q < 3; q++) {
-                            double s = M4[r][4 + q];
-                            for(int c = r + 1; c < 4; c++) {s -= M4[r][c] * j_coef[q][c];}
-                            j_coef[q][r] = s / M4[r][r];
+                            double s = M4[r * 7 + 4 + q];
+                            for(int c = r + 1; c < 4; c++) {s -= M4[r * 7 + c] * j_coef[q][c];}
+                            j_coef[q][r] = s / M4[r * 7 + r];
                             if(!isfinite(j_coef[q][r])) {jok = false;}
                         }
                     }

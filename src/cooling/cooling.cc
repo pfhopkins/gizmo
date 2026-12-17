@@ -7099,11 +7099,17 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             }
         } else {
             try {
-                gizmo_gpu_copy_to_host(g_kick_host_exp_buf, g_kick_dev_exp_buf,
-                                       (size_t)dl_count * sizeof(struct transport_substep_kick_ghost_export));
+                Kokkos::DefaultExecutionSpace d2h_exec;
+                const size_t exp_bytes = (size_t)dl_count * sizeof(struct transport_substep_kick_ghost_export);
+                Kokkos::deep_copy(d2h_exec,
+                    Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *)g_kick_host_exp_buf, exp_bytes),
+                    Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *)g_kick_dev_exp_buf, exp_bytes));
                 if(g_kick_dev_warn_flags) {
-                    gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
+                    Kokkos::deep_copy(d2h_exec,
+                        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(warn_h, 2),
+                        Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2));
                 }
+                d2h_exec.fence("transport_substep_kick_exp_fallback_d2h");
             } catch(const std::exception &) {
                 dl_err = 1;
                 try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
@@ -7236,7 +7242,11 @@ int transport_substep_kick_hbm_check_warn_fenced(void)
         warn_h[1] = g_kick_host_warn_pin[1];
     } else if(mode == 2 && g_kick_dev_warn_flags) {
         try {
-            gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
+            Kokkos::DefaultExecutionSpace d2h_exec;
+            Kokkos::deep_copy(d2h_exec,
+                Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(warn_h, 2),
+                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2));
+            d2h_exec.fence("transport_substep_kick_warn_d2h");
         } catch(...) {
             gizmo_request_controlled_stop(90009001, "transport_substep_kick_hbm_check_warn_fenced: warn-flag D2H failed",
                                           __FILE__, __LINE__, __FUNCTION__);
@@ -7323,11 +7333,17 @@ void transport_substep_kick_hbm_ensure_host_export(void)
         }
     } else {
         try {
-            gizmo_gpu_copy_to_host(g_kick_host_exp_buf, g_kick_dev_exp_buf,
-                                   (size_t)dl_count * sizeof(struct transport_substep_kick_ghost_export));
+            Kokkos::DefaultExecutionSpace d2h_exec;
+            const size_t exp_bytes = (size_t)dl_count * sizeof(struct transport_substep_kick_ghost_export);
+            Kokkos::deep_copy(d2h_exec,
+                Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *)g_kick_host_exp_buf, exp_bytes),
+                Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *)g_kick_dev_exp_buf, exp_bytes));
             if(g_kick_dev_warn_flags) {
-                gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
+                Kokkos::deep_copy(d2h_exec,
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(warn_h, 2),
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2));
             }
+            d2h_exec.fence("transport_substep_kick_exp_ensure_fallback_d2h");
         } catch(const std::exception &) {
             dl_err = 1;
             try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
