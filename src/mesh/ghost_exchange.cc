@@ -1100,7 +1100,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
      * delegates from that peer onward to serial gx_send_set_emit (exact error reporting/fallback). */
     long serial_from = 0;
 #ifdef _OPENMP
-    if(rows_threaded && n_rows >= 256 && s->peer < 0 && s->num_pool > 0) {
+    if(rows_threaded && n_rows >= 256 && s->peer < 0 && s->num_pool > 0 && s->mark) {
         struct PeerRun { int peer; long r0, r1; };
         std::vector<PeerRun> pruns;
         int order_ok = 1;
