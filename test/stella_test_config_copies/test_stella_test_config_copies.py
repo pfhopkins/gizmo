@@ -15,6 +15,7 @@ COPIES = {
     "treecol_shielding_bounded": ("Config_stella_default.sh", set()),
     "sgchem_cooling_path_production": ("Config_stella_default.sh", set()),
     "sgchem_g0_floor": ("Config_stella_default.sh", set()),
+    "sgchem_depletion_follows_dust": ("Config_stella_default.sh", set()),
     "stella_merger_remnant": ("Config_stella_default.sh", {"KETJU_REGULARIZATION", "KETJU_MERGE_STARS"}),
     "sgchem_unified_fractions": ("Config_stella_default.sh", {"SGCHEM_ELECTRONS_AND_HYDROGEN_FRACTION_FROM_NETWORK"}),
     "sgchem_cr_floor": ("Config_stella_cloud.sh", set()),
