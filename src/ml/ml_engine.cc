@@ -874,7 +874,7 @@ static bool ml_engine_submit_async_train_impl(int slot_id,
      *        - 1 team reduces d_pgrad(0..n_teams-1, p) with ZERO atomics & applies Adam update.
      *   3) 1 team evaluates holdout [n_train .. n_use-1] and writes s_hold(0..1). */
     using ScratchBuf = Kokkos::View<double*, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    /* Training kernels on *g_train_space capture all parameters by value and never read AllDeviceMirror. */
     constexpr int LEG_LANE_DBLS = 3 * ML_MLP_H1 + ML_MLP_H2 + ML_MLP_H1; /* h1,h2,q,c,back_h1 = 80 doubles */
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     const int leg_team_threads = 24; /* 2*353 + 24*80 = 2626 doubles = 21,008 B <= 24 KiB/team */

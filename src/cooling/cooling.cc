@@ -4777,10 +4777,11 @@ extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processe
 }
 #endif
 
-/* Central host->device sync. Fences before updating per-TU mirrors only when host All
-   bytes or the registered mirror count changed since the previous sync, avoiding redundant
-   fences and ~1 MB UVM re-copies across repeated calls within a single step. On host-only
-   Kokkos backends there are no device mirrors, so this is a no-op. */
+/* Central host->device sync. Fences only foreground streams that read AllDeviceMirror
+   (default stream + Mode-D neighbor-loop streams, never the secondary ML training stream
+   which never reads All) before updating per-TU mirrors when host All bytes or the
+   registered mirror count changed since the previous sync. On host-only Kokkos backends
+   there are no device mirrors, so this is a no-op. */
 void gizmo_gpu_sync_all(void) {
 #if defined(GIZMO_GPU_COMPILER)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
@@ -4792,7 +4793,7 @@ void gizmo_gpu_sync_all(void) {
        && memcmp(&s_last_synced_all, host_all, sizeof(*host_all)) == 0) {
         return;
     }
-    Kokkos::fence();
+    gx_fence_ngl_streams("gizmo_gpu_sync_all");
     for(auto *m : reg) { if(m) *m = *host_all; }  /* skip any residual NULL (HIP pre-init capture) */
     memcpy(&s_last_synced_all, host_all, sizeof(*host_all));
     s_last_reg_size = reg.size();

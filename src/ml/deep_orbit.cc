@@ -4228,7 +4228,7 @@ void ml_deep_orbit_open_windows(void)
             auto d_in    = g_do_in.d;
             auto d_meta  = g_do_meta.d;
             auto d_out   = g_do_out.d;
-            GIZMO_GPU_ENSURE_ALL_FRESH();
+            /* Sub-integration kernels capture all geometry/wrap scalars by value (never read AllDeviceMirror). */
 #ifdef ML_NEURAL_POTENTIAL
             if(any_neural_active) {
                 const int n_pk_copy = std::min(n_peaks, DO_MAX_PEAKS);
