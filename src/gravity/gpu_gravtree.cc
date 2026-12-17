@@ -566,7 +566,7 @@ static gpu_grav_leaf_pack_t *grav_leaf_pack_acquire(int npart)
 {
     if(npart <= 0) {return NULL;}
     if(g_grav_leaf_pack && npart <= g_grav_leaf_pack_cap) {return g_grav_leaf_pack;}
-    Kokkos::fence("grav_leaf_pack_realloc");
+    Kokkos::DefaultExecutionSpace().fence("grav_leaf_pack_realloc");
     grav_leaf_pack_release_unfenced();
     const size_t bytes_exact = (size_t) npart * sizeof(gpu_grav_leaf_pack_t);
     int cap = npart + (npart >> 3) + 1024;
@@ -634,7 +634,7 @@ static bool grav_src_dev_acquire(int npart)
 {
     if(npart <= 0 || gizmo_gpu_default_space_is_host() != 0) {return false;}
     if(npart <= g_grav_src_cap && grav_src_dev_has_bufs()) {return true;}
-    Kokkos::fence("grav_src_dev_realloc");
+    Kokkos::DefaultExecutionSpace().fence("grav_src_dev_realloc");
     grav_src_dev_release_unfenced();
     size_t per_part_bytes = 0;
 #ifdef RT_USE_GRAVTREE
@@ -696,14 +696,14 @@ extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
     int trimmed = 0;
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
     if(g_grav_leaf_pack_in_use == 0 && g_grav_leaf_pack != NULL) {
-        Kokkos::fence("grav_leaf_pack_trim");
+        Kokkos::DefaultExecutionSpace().fence("grav_leaf_pack_trim");
         grav_leaf_pack_release_unfenced();
         trimmed = 1;
     }
 #endif
 #if defined(GRAVTREE_SOURCE_DEVICE_TU) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
     if(g_grav_src_in_use == 0 && grav_src_dev_has_bufs()) {
-        if(!trimmed) {Kokkos::fence("grav_src_dev_trim");}
+        if(!trimmed) {Kokkos::DefaultExecutionSpace().fence("grav_src_dev_trim");}
         grav_src_dev_release_unfenced();
         trimmed = 1;
     }
@@ -746,13 +746,13 @@ extern "C" void gpu_gravtree_tables_release(void)
     gravity_last_ninter_free();
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
     if(g_grav_leaf_pack) {
-        Kokkos::fence("grav_leaf_pack_release");
+        Kokkos::DefaultExecutionSpace().fence("grav_leaf_pack_release");
         grav_leaf_pack_release_unfenced();
     }
 #endif
 #if defined(GRAVTREE_SOURCE_DEVICE_TU) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
     if(grav_src_dev_has_bufs()) {
-        Kokkos::fence("grav_src_dev_release");
+        Kokkos::DefaultExecutionSpace().fence("grav_src_dev_release");
         grav_src_dev_release_unfenced();
     }
 #endif

@@ -64,10 +64,16 @@ static bool ml_primary_stream_is_idle(void)
 }
 
 static void (*g_deferred_free_drain_cb)(void) = nullptr;
+static int  (*g_deferral_headroom_cb)(void) = nullptr;
 
 extern "C" void ml_engine_register_deferred_free_drain(void (*fn)(void))
 {
     g_deferred_free_drain_cb = fn;
+}
+
+extern "C" void ml_engine_register_deferral_headroom_check(int (*fn)(void))
+{
+    g_deferral_headroom_cb = fn;
 }
 
 extern "C" int ml_engine_bg_stream_is_busy(void);
@@ -587,6 +593,10 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
     /* Verify current primary GPU stream is idle (non-blocking stream query; works on both CUDA & HIP). */
     if(!ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;
+        return false;
+    }
+    if(g_deferral_headroom_cb && !g_deferral_headroom_cb()) {
+        g_stat_budget_skips++;
         return false;
     }
     if(!g_inited) {ml_engine_init();}
@@ -1692,6 +1702,7 @@ struct MlGenericSlotState
     /* Triple-buffered published-generation lease pool */
     int                   active_pub_buf = -1;
     uint64_t              published_gen = 0;
+    bool                  has_staged_publish = false;
     MlPublishedBufState   pub_bufs[ML_SLOT_BUFFERS];
 
     /* Dedicated producer-sync event for freeze */
@@ -1714,6 +1725,12 @@ static int                               g_gen_slots_alloc = 0;
 static int                               g_gen_max_stride  = ML_MAX_ONLINE_SAMPLE_STRIDE;
 static MlGenericSlotState                g_gen_slots[ML_MAX_SLOTS_TOTAL];
 static std::vector<MlStagedCandidate>    g_staged_candidates;
+
+static void ml_clear_staged_candidates(void)
+{
+    g_staged_candidates.clear();
+    for(int s = 0; s < ML_MAX_SLOTS_TOTAL; s++) {g_gen_slots[s].has_staged_publish = false;}
+}
 
 /* Device-only & serialized pinned-host arena pools (zero unneeded pinned mirrors!) */
 static ml_arena::DeviceOnlyBuf1D<double>   g_gen_d_pub_params;  /* S * 3 * ML_MAX_EXPORT_PARAMS */
@@ -2078,7 +2095,7 @@ void ml_engine_release_generic_pools(void)
     if(g_gen_h2d_ev_created) {g_gen_h2d_ev.destroy(); g_gen_h2d_ev_created = false;}
     if(g_gen_train_h2d_ev_created) {g_gen_train_h2d_ev.destroy(); g_gen_train_h2d_ev_created = false;}
     g_gen_train_h2d_ev_recorded = false;
-    g_staged_candidates.clear();
+    ml_clear_staged_candidates();
 
     g_gen_d_pub_params.release();
     std::vector<double>().swap(g_gen_h_pub_params);
@@ -2795,15 +2812,15 @@ bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
         if(existing.prop.op_id == op_id && existing.prop.slot_id == slot_id) {
             if(request_token <= existing.prop.request_token) {return false;}
             existing = std::move(sc);
+            g_gen_slots[gslot].has_staged_publish = true;
             return true;
         }
     }
     if(g_staged_candidates.size() >= (size_t)ML_MAX_SLOTS_TOTAL) {return false;}
     g_staged_candidates.push_back(std::move(sc));
+    g_gen_slots[gslot].has_staged_publish = true;
     return true;
 }
-
-static bool ml_engine_dag_same_slot_train_init_inflight(int gslot);
 
 int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
 {
@@ -2813,7 +2830,7 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
     MPI_Allreduce(&local_cnt, &max_cnt, 1, MPI_INT, MPI_MAX, comm);
     if(max_cnt <= 0) {return 0;}
     if(!ml_registry_owner_digest_matches(comm)) {
-        g_staged_candidates.clear();
+        ml_clear_staged_candidates();
         return 0;
     }
 
@@ -2826,7 +2843,7 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
     int all_pools_ok = 0;
     MPI_Allreduce(&pools_ok, &all_pools_ok, 1, MPI_INT, MPI_MIN, comm);
     if(!all_pools_ok) {
-        g_staged_candidates.clear();
+        ml_clear_staged_candidates();
         return 0;
     }
 
@@ -2851,7 +2868,7 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
     int any_overflow = 0;
     MPI_Allreduce(&overflow_local, &any_overflow, 1, MPI_INT, MPI_MAX, comm);
     if(any_overflow || total_props_ll <= 0) {
-        g_staged_candidates.clear();
+        ml_clear_staged_candidates();
         return 0;
     }
 
@@ -3081,13 +3098,12 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
             st.published_gen   = new_gen;
             st.last_committed_request_token = prop.request_token;
 
-            /* Snapshot published warm-start optimizer state & step count on owner ONLY after collective commit! */
+            /* Snapshot published warm-start optimizer state & step count on owner ONLY after collective commit!
+             * Invariant: same-slot coalesced successors keep their first TRAIN_QUANTUM queued while
+             * has_staged_publish is set, so no warm-start init on *g_train_space can concurrently read
+             * g_gen_d_pub_m/v and no fence on *g_train_space is needed here. */
             if(my_rank == prop.owner_rank) {
                 if(prop.has_opt_state && prop.opt_n_params > 0 && prop.opt_adam_t > 0u && pm_p && pv_p) {
-                    /* Guard against rare same-slot warm-start init reading g_gen_d_pub_m/v concurrently on *g_train_space. */
-                    if(ml_engine_dag_same_slot_train_init_inflight(gslot) && g_train_space) {
-                        g_train_space->fence();
-                    }
                     const int o_off = gslot * ML_MAX_ONLINE_PARAMS;
                     Kokkos::deep_copy(exec,
                                       g_gen_d_pub_m.d_range(o_off, o_off + (int)prop.opt_n_params),
@@ -3108,7 +3124,7 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
         }
     }
 
-    g_staged_candidates.clear();
+    ml_clear_staged_candidates();
     return committed;
 }
 
@@ -3620,13 +3636,6 @@ static bool ml_engine_dag_is_inflight(void)
     return g_dag_inflight_gslot >= 0;
 }
 
-static bool ml_engine_dag_same_slot_train_init_inflight(int gslot)
-{
-    return (g_dag_inflight_gslot == gslot &&
-            g_dag_inflight_stage == ML_DAG_TRAIN_QUANTUM &&
-            g_dag_inflight_had_init);
-}
-
 void ml_engine_dag_reset(void)
 {
     if(g_train_space && g_dag_inflight_gslot >= 0) {
@@ -3766,9 +3775,13 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     for(int s = 0; s < g_gen_slots_alloc; s++) {
         const int stg = ml_dag_next_ready_stage(g_dag_slots[s]);
         if(stg < 0) {continue;}
-        any_ready_unfiltered = true;
         const MlDagSlot &cand = g_dag_slots[s];
         const MlGenericSlotState &gst = g_gen_slots[s];
+        /* Keep a same-slot coalesced successor's first TRAIN_QUANTUM queued until collective
+         * publish resolves the staged predecessor so warm-start sees the newly committed
+         * generation and optimizer state without racing or fencing *g_train_space at publish. */
+        if(stg == ML_DAG_TRAIN_QUANTUM && cand.steps_done == 0 && gst.has_staged_publish) {continue;}
+        any_ready_unfiltered = true;
         int cand_q_steps = std::min(std::max(1, cand.active_req.total_steps - cand.steps_done),
                                     std::max(1, cand.active_req.quantum_steps));
         if(check_budget) {
@@ -3799,6 +3812,10 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     }
     if(best_gslot < 0) {
         if(any_ready_unfiltered && check_budget) {g_stat_budget_skips++;}
+        return false;
+    }
+    if(check_budget && g_deferral_headroom_cb && !g_deferral_headroom_cb()) {
+        g_stat_budget_skips++;
         return false;
     }
 
@@ -3999,9 +4016,10 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
     op1.n_slots = 1;
     op1.arch.in_dim = 4; op1.arch.raw_out_dim = 6; op1.arch.val_target_dim = 6;
     op1.arch.head_kind = ML_HEAD_SYMMETRIC_TENSOR;
-    op1.arch.n_layers = 2;
-    op1.arch.layers[0] = {ML_LAYER_DENSE, 4, 8, ML_ACT_SILU, 0, 0, 0, 0};
-    op1.arch.layers[1] = {ML_LAYER_DENSE, 8, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op1.arch.n_layers = 3;
+    op1.arch.layers[0] = {ML_LAYER_AFFINE_NORM, 4, 4, ML_ACT_LINEAR, 0, 0, 0, 8};
+    op1.arch.layers[1] = {ML_LAYER_DENSE, 4, 4, ML_ACT_SILU, 0, 0, 0, 0};
+    op1.arch.layers[2] = {ML_LAYER_DENSE, 4, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
     op1.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 1.0, 0.0};
     op1.opt  = {ML_OPT_ADAM, 0.03, 0.0, 10.0};
     op1.gate = {0.20, 0.35, 0.60, 2.0, 0.05};
@@ -4010,7 +4028,8 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
     if(id0 != 0 || id1 != 1 || !ml_engine_alloc_generic_pools()) {ok = 0;}
     if(!all_ok(ok)) {return false;}
 
-    /* Stage real Plummer force samples on rank 0 (N=160 -> n_train=128 >= 2.0*41=82) */
+    uint64_t last_coal = 0;
+    /* Stage real Plummer force samples on rank 0 (N=160 -> n_train=128 >= 2.0*41=82, >= 2.0*50=100) */
     if(my_rank == 0) {
         const int N = 160;
         uint64_t rng = 0x55AA12345678ULL;
@@ -4033,7 +4052,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
 
         MlDagRequest req0{};
         req0.topology_epoch = 200ULL; req0.split_seed = 7ULL;
-        req0.total_steps = 160; req0.quantum_steps = 80; req0.priority = 5.0;
+        req0.total_steps = 160; req0.quantum_steps = 80; req0.priority = 5.0; req0.warm_start = 1;
         req0.meta.phi_scale = 1.0; req0.meta.ood_max_norm = 5.0; req0.meta.valid = 1;
         for(int d = 0; d < 4; d++) {req0.meta.in_min[d] = -2.0; req0.meta.in_max[d] = 2.0;}
         for(int d = 0; d < 3; d++) {req0.meta.A_coord[d][d] = 1.0;}
@@ -4045,9 +4064,12 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
         ml_engine_dag_get_stats(st);
         if(tok1 == 0 || tok2 <= tok1 || st.superseded_unstarted != 1 || st.cancelled_tasks != 4) {ok = 0;}
 
-        /* Also submit lower-priority op1 */
+        /* Also submit lower-priority op1 (uses ML_LAYER_AFFINE_NORM with n_aux = 8) */
         MlDagRequest req1 = req0;
         req1.priority = 1.0;
+        req1.warm_start = 0;
+        req1.n_aux = 8;
+        for(int d = 0; d < 4; d++) {req1.aux[d] = 0.0; req1.aux[4 + d] = 1.0;}
         const uint64_t tok_lo = ml_engine_dag_submit(id1, 0, req1);
         if(tok_lo == 0) {ok = 0;}
 
@@ -4058,21 +4080,21 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
         if(!s0.chain_running || s0.stage_state[ML_DAG_FREEZE] != ML_TASK_DONE) {ok = 0;}
 
         /* 3. Anti-starvation coalescing: submit 5 updates while op0 is running -> MUST NOT cancel tok2! */
-        uint64_t last_coal = 0;
         for(int c = 0; c < 5; c++) {last_coal = ml_engine_dag_submit(id0, 0, req0);}
         ml_engine_dag_get_slot_status(id0, 0, s0);
         ml_engine_dag_get_stats(st);
         if(s0.active_token != tok2 || !s0.chain_running || !s0.has_coalesced_pending ||
            st.coalesced_while_running != 5) {ok = 0;}
 
-        /* 3b. Non-explicit DAG budget gate test (Codex S0-06 P1-4): verify BOTH insufficient-budget
-         *     refusal (fit_steps < 1 -> budget_skips++) AND positive-budget clamping (0 < steps < quantum_steps). */
+        /* 3b. Non-explicit DAG budget & deferral headroom gate test (Codex S0-06 P1-2/4): verify
+         *     insufficient-budget refusal, deferral-headroom refusal, and positive-budget clamping. */
         {
             const int ph = ML_IDLE_PHASE_TIMESTEP;
             double saved_dur[ML_PHASE_HIST];
             for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
             const int saved_cnt = g_phase_dur_cnt[ph];
             const long long saved_bskips = g_stat_budget_skips;
+            int (*saved_hr_cb)(void) = g_deferral_headroom_cb;
             ExecSpace().fence(); /* guarantee primary stream idle for non-explicit dispatch */
 
             /* Subcase A: tiny idle window (0.01 ms < est_fixed_ms) -> MUST refuse and increment budget_skips */
@@ -4082,7 +4104,15 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             ml_engine_dag_get_slot_status(id0, 0, s0);
             if(ref_ret || g_stat_budget_skips != saved_bskips + 1 || s0.steps_done != 0) {ok = 0;}
 
-            /* Subcase B: moderate idle window (~5.5 steps) -> MUST dispatch and clamp strictly to exact 5 steps */
+            /* Subcase B: ample idle window (50 ms) but deferral headroom check refuses -> MUST withhold dispatch */
+            for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 50.0;}
+            g_deferral_headroom_cb = []() -> int { return 0; };
+            const bool hr_ret = ml_engine_dag_dispatch(ph, false);
+            g_deferral_headroom_cb = saved_hr_cb;
+            ml_engine_dag_get_slot_status(id0, 0, s0);
+            if(hr_ret || g_stat_budget_skips != saved_bskips + 2 || s0.steps_done != 0) {ok = 0;}
+
+            /* Subcase C: moderate idle window (~5.5 steps) -> MUST dispatch and clamp strictly to exact 5 steps */
             const double mod_ms = g_dag_stats.est_fixed_ms + 5.5 * std::max(g_dag_stats.est_step_ms, 0.01);
             for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = mod_ms;}
             const bool clamp_ret = ml_engine_dag_dispatch(ph, false);
@@ -4193,6 +4223,37 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             if(s0.active_token != last_coal || !s0.chain_running ||
                s0.stage_state[ML_DAG_FREEZE] != ML_TASK_DONE || st.chains_completed < 1) {ok = 0;}
 
+            /* 4b. Verify Codex S0-06 P1-3 & P1-4 simultaneously:
+             *     - op0 has a staged publish candidate pending collective commit (has_staged_publish==true),
+             *       so last_coal's first TRAIN_QUANTUM MUST stay queued instead of starting before publish;
+             *     - op1 (which uses ML_LAYER_AFFINE_NORM with n_aux==8!) MUST dispatch its cold
+             *       TRAIN_QUANTUM non-blockingly under a ~6.5 ms *g_train_space delay! */
+            const int gs0 = ml_resolve_global_slot(id0, 0);
+            const int gs1 = ml_resolve_global_slot(id1, 0);
+            if(gs0 < 0 || gs1 < 0 || !g_gen_slots[gs0].has_staged_publish) {ok = 0;}
+            fg_exec.fence();
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+            ml_s06_launch_contention_probe(*g_train_space, d_delay_sink, delay_iters);
+            const double t_aux0 = MPI_Wtime();
+#endif
+            const bool aux_disp = ml_engine_dag_dispatch(ph, false);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+            const double aux_ms = (MPI_Wtime() - t_aux0) * 1000.0;
+            const int aux_gslot = g_dag_inflight_gslot;
+            const int aux_stage = g_dag_inflight_stage;
+            const bool aux_poll_early = ml_engine_dag_poll();
+            if(!aux_disp || aux_ms >= 3.0 || aux_gslot != gs1 || aux_stage != ML_DAG_TRAIN_QUANTUM || aux_poll_early) {ok = 0;}
+#else
+            if(!aux_disp) {ok = 0;}
+#endif
+            if(g_train_space) {g_train_space->fence();}
+            if(g_dag_inflight_gslot >= 0 && !ml_engine_dag_poll()) {ok = 0;}
+            MlDagSlotStatus s1_chk{};
+            ml_engine_dag_get_slot_status(id0, 0, s0);
+            ml_engine_dag_get_slot_status(id1, 0, s1_chk);
+            if(s0.steps_done != 0 || s0.stage_state[ML_DAG_TRAIN_QUANTUM] != ML_TASK_QUEUED ||
+               s1_chk.steps_done <= 0) {ok = 0;}
+
             g_phase_dur_cnt[ph] = saved_cnt;
             for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = saved_dur[i];}
             g_stat_budget_skips = saved_bskips;
@@ -4200,7 +4261,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
     }
 
     /* 5. Collective publish commits op0's DAG-produced candidate across ALL ranks WITHOUT stalling
-     *    behind an unrelated ~6.5 ms GPU kernel still running on *g_train_space (Codex S0-06 P1-1)! */
+     *    behind a ~6.5 ms GPU kernel still running on *g_train_space (Codex S0-06 P1-1/4)! */
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     Kokkos::View<double*, ExecSpace> d_pub_bg_sink(
         Kokkos::view_alloc(Kokkos::WithoutInitializing, "ml_s06_pub_bg_sink"), 1);
@@ -4233,7 +4294,44 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
     if(pub_ms >= 4.0 || !bg_still_busy_after_pub) {ok = 0;}
 #endif
     const int gs0_chk = ml_resolve_global_slot(id0, 0);
-    if(n_pub < 1 || gs0_chk < 0 || g_gen_slots[gs0_chk].published_gen != 1ULL) {ok = 0;}
+    if(n_pub < 1 || gs0_chk < 0 || g_gen_slots[gs0_chk].published_gen != 1ULL ||
+       g_gen_slots[gs0_chk].has_staged_publish) {ok = 0;}
+
+    /* 6. Post-collective warm-start verification (Codex S0-06 P1-4): now that collective publish
+     *    committed gen 1 and cleared has_staged_publish, last_coal's warm-start TRAIN_QUANTUM
+     *    MUST dispatch non-blockingly under a ~6.5 ms delay and see base_published_gen == 1! */
+    if(my_rank == 0 && gs0_chk >= 0) {
+        const int ph = ML_IDLE_PHASE_TIMESTEP;
+        double saved_dur[ML_PHASE_HIST];
+        for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
+        const int saved_cnt = g_phase_dur_cnt[ph];
+        g_phase_dur_cnt[ph] = ML_PHASE_HIST;
+        for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 50.0;}
+        ExecSpace().fence();
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        if(g_train_space) {ml_s06_launch_contention_probe(*g_train_space, d_pub_bg_sink, pub_bg_iters);}
+        const double tw0 = MPI_Wtime();
+#endif
+        const bool warm_disp = ml_engine_dag_dispatch(ph, false);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        const double warm_ms = (MPI_Wtime() - tw0) * 1000.0;
+        const int warm_gslot = g_dag_inflight_gslot;
+        const int warm_stage = g_dag_inflight_stage;
+        const bool warm_poll_early = ml_engine_dag_poll();
+        if(!warm_disp || warm_ms >= 3.0 || warm_gslot != gs0_chk ||
+           warm_stage != ML_DAG_TRAIN_QUANTUM || warm_poll_early) {ok = 0;}
+#else
+        if(!warm_disp) {ok = 0;}
+#endif
+        if(g_train_space) {g_train_space->fence();}
+        if(g_dag_inflight_gslot >= 0 && !ml_engine_dag_poll()) {ok = 0;}
+        MlDagSlotStatus s0_post{};
+        ml_engine_dag_get_slot_status(id0, 0, s0_post);
+        if(s0_post.active_token != last_coal || s0_post.steps_done <= 0 ||
+           g_dag_slots[gs0_chk].base_published_gen != 1ULL) {ok = 0;}
+        g_phase_dur_cnt[ph] = saved_cnt;
+        for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = saved_dur[i];}
+    }
 
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
@@ -4725,7 +4823,7 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
 
     /* Discard any in-flight working / queued DAG / sample state cleanly on resume (Contract Clause 7) */
     ml_engine_dag_reset();
-    g_staged_candidates.clear();
+    ml_clear_staged_candidates();
 
     int h2d_ok = 1;
     if(!g_gml2_staged_records.empty()) {
@@ -5097,12 +5195,42 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
     const ExecSpace &exec = *g_train_space;
     const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
     const int n_p   = (int)spec.arch.n_params;
+    const bool do_warm_init = (init_weights && warm_start &&
+                               st.active_pub_buf >= 0 && st.active_pub_buf < ML_SLOT_BUFFERS);
+    const bool need_cold_params_h2d = (init_weights && !do_warm_init);
+    const bool need_aux_h2d = (spec.arch.n_aux > 0 && (init_weights || sync_after));
+
+    /* Wait at most once for any prior async train H2D before touching pinned sources,
+     * then fill BOTH pinned sources on host before enqueueing H2D and recording ONE event. */
+    if((need_cold_params_h2d || need_aux_h2d) && g_gen_train_h2d_ev_recorded) {
+        if(!g_gen_train_h2d_ev_created || g_gen_train_h2d_ev.synchronize() != 0) {exec.fence();}
+        g_gen_train_h2d_ev_recorded = false;
+    }
+    if(need_cold_params_h2d) {
+        uint64_t seed = 0x9E3779B97F4A7C15ULL + (uint64_t)gslot * 1315423911ULL + (uint64_t)op_id * 2654435761ULL;
+        auto next_u = [&seed]() -> double {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            return ((double)(seed & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+        };
+        for(int i = 0; i < n_p; i++) {g_gen_h_train_params.h(i) = 0.0;}
+        for(int l = 0; l < spec.arch.n_layers; l++) {
+            const MlLayerDesc &L = spec.arch.layers[l];
+            if(L.kind == ML_LAYER_DENSE || L.kind == ML_LAYER_RESIDUAL) {
+                const double sc = sqrt(6.0 / (double)(L.in_dim + L.out_dim));
+                const int nw = L.out_dim * L.in_dim;
+                for(int i = 0; i < nw; i++) {g_gen_h_train_params.h((int)L.param_offset + i) = sc * next_u();}
+            }
+        }
+    }
+    if(need_aux_h2d) {
+        for(uint32_t i = 0; i < spec.arch.n_aux; i++) {g_gen_h_train_aux.h((int)i) = aux_host[i];}
+    }
 
     if(init_weights) {
-        if(warm_start && st.active_pub_buf >= 0 && st.active_pub_buf < ML_SLOT_BUFFERS) {
-            /* Invariant: a slot's active_pub_buf cannot be overwritten while its own DAG training chain
-             * is running (publish only retires/rotates after the chain completes), so async D2D copy
-             * on the training stream is race-free without holding a foreground reader lease. */
+        if(do_warm_init) {
+            /* Invariant: a slot's active_pub_buf and published optimizer state cannot be overwritten
+             * while its own DAG training chain is running (first TRAIN_QUANTUM stays queued while a
+             * predecessor candidate is staged for collective publish). */
             const int pub_off = (gslot * ML_SLOT_BUFFERS + st.active_pub_buf) * ML_MAX_EXPORT_PARAMS;
             Kokkos::deep_copy(exec, g_gen_d_work_params.d_range(p_off, p_off + n_p),
                               g_gen_d_pub_params.d_range(pub_off, pub_off + n_p));
@@ -5118,35 +5246,11 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                 st.work_adam_t = 0u;
             }
         } else {
-            if(g_gen_train_h2d_ev_recorded) {
-                if(!g_gen_train_h2d_ev_created || g_gen_train_h2d_ev.synchronize() != 0) {exec.fence();}
-                g_gen_train_h2d_ev_recorded = false;
-            }
-            uint64_t seed = 0x9E3779B97F4A7C15ULL + (uint64_t)gslot * 1315423911ULL + (uint64_t)op_id * 2654435761ULL;
-            auto next_u = [&seed]() -> double {
-                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-                return ((double)(seed & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
-            };
-            for(int i = 0; i < n_p; i++) {g_gen_h_train_params.h(i) = 0.0;}
-            for(int l = 0; l < spec.arch.n_layers; l++) {
-                const MlLayerDesc &L = spec.arch.layers[l];
-                if(L.kind == ML_LAYER_DENSE || L.kind == ML_LAYER_RESIDUAL) {
-                    const double sc = sqrt(6.0 / (double)(L.in_dim + L.out_dim));
-                    const int nw = L.out_dim * L.in_dim;
-                    for(int i = 0; i < nw; i++) {g_gen_h_train_params.h((int)L.param_offset + i) = sc * next_u();}
-                }
-            }
             Kokkos::deep_copy(exec, g_gen_d_work_params.d_range(p_off, p_off + n_p),
                               g_gen_h_train_params.h_sub(n_p));
             Kokkos::deep_copy(exec, g_gen_d_work_m.d_range(p_off, p_off + n_p), 0.0);
             Kokkos::deep_copy(exec, g_gen_d_work_v.d_range(p_off, p_off + n_p), 0.0);
             st.work_adam_t = 0u;
-            if(g_gen_train_h2d_ev_created && g_gen_train_h2d_ev.record(exec) == 0) {
-                g_gen_train_h2d_ev_recorded = true;
-            } else {
-                exec.fence();
-                g_gen_train_h2d_ev_recorded = false;
-            }
         }
         st.work_initialized = true;
     }
@@ -5155,22 +5259,20 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
     const double *d_aux_ptr = nullptr;
     if(spec.arch.n_aux > 0) {
         const int a_off = gslot * ML_MAX_AUX_PER_MODEL;
-        if(init_weights || sync_after) {
-            if(g_gen_train_h2d_ev_recorded) {
-                if(!g_gen_train_h2d_ev_created || g_gen_train_h2d_ev.synchronize() != 0) {exec.fence();}
-                g_gen_train_h2d_ev_recorded = false;
-            }
-            for(uint32_t i = 0; i < spec.arch.n_aux; i++) {g_gen_h_train_aux.h((int)i) = aux_host[i];}
+        if(need_aux_h2d) {
             Kokkos::deep_copy(exec, g_gen_d_work_aux.d_range(a_off, a_off + (int)spec.arch.n_aux),
                               g_gen_h_train_aux.h_sub((int)spec.arch.n_aux));
-            if(g_gen_train_h2d_ev_created && g_gen_train_h2d_ev.record(exec) == 0) {
-                g_gen_train_h2d_ev_recorded = true;
-            } else {
-                exec.fence();
-                g_gen_train_h2d_ev_recorded = false;
-            }
         }
         d_aux_ptr = g_gen_d_work_aux.d.data() + a_off;
+    }
+
+    if(need_cold_params_h2d || need_aux_h2d) {
+        if(g_gen_train_h2d_ev_created && g_gen_train_h2d_ev.record(exec) == 0) {
+            g_gen_train_h2d_ev_recorded = true;
+        } else {
+            exec.fence();
+            g_gen_train_h2d_ev_recorded = false;
+        }
     }
 
     const MlArchSpec arch   = spec.arch;

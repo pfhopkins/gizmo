@@ -144,7 +144,7 @@ void gpu_leaf_mirror_note_slots_moved(void)
 void gpu_leaf_mirror_release(void)
 {
     if(g_leaf_pos || g_leaf_type) {
-        Kokkos::fence("gpu_leaf_mirror_release");
+        gx_fence_ngl_streams("gpu_leaf_mirror_release");
         if(g_leaf_pos)  {gizmo_gpu_free_device_unfenced(g_leaf_pos);  g_leaf_pos = nullptr;}
         if(g_leaf_type) {gizmo_gpu_free_device_unfenced(g_leaf_type); g_leaf_type = nullptr;}
     }
@@ -191,7 +191,7 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
     const int n_live = (NumPart < g_leaf_capacity) ? NumPart : g_leaf_capacity;
     if(g_leaf_slots_moved_filled != g_leaf_slots_moved || gpu_dirty_tracker_is_all_dirty(g_leaf_dirty)) {
         Kokkos::parallel_for("leaf_mirror_fill", n_live, KOKKOS_LAMBDA(int j) {lp[j] = Pd[j].Pos; lt[j] = (unsigned char)Pd[j].Type;});
-        Kokkos::fence();
+        gx_fence_ngl_streams("leaf_mirror_fill");
         gpu_dirty_tracker_clear(g_leaf_dirty);
         g_leaf_slots_moved_filled = g_leaf_slots_moved;
     } else if(gpu_dirty_tracker_popcount(g_leaf_dirty) > 0) {
@@ -205,7 +205,7 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
             for(int k = 0; k < n_marked; k++) {idx[k] = marked[k];}
             Kokkos::parallel_for("leaf_mirror_refresh", n_marked, KOKKOS_LAMBDA(int k) {
                 const int j = idx[k]; lp[j] = Pd[j].Pos; lt[j] = (unsigned char)Pd[j].Type;});
-            Kokkos::fence();
+            gx_fence_ngl_streams("leaf_mirror_refresh");
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx);
         }
     }
@@ -352,7 +352,7 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
      * to reintroduce the hazard. Skipped when there is nothing device-side to release. */
     if(seg->d_compact_xyzh || seg->d_pool || seg->d_bvh || seg->d_tiles || seg->d_slot_of || seg->d_level_nodes ||
        seg->d_shear_folds || seg->looseness) {
-        Kokkos::fence();
+        gx_fence_ngl_streams("gpu_spatial_index_free");
     }
     if(seg->d_compact_xyzh) {gizmo_gpu_free_device_unfenced(seg->d_compact_xyzh);}
     if(seg->d_pool) {gizmo_gpu_free_device_unfenced(seg->d_pool);}
@@ -1703,7 +1703,7 @@ static void sidx_raise_ws_free(int already_fenced = 0)
 
 void sidx_raise_workspace_release(void)
 {
-    if(g_sidx_raise_ws.d_rec) {Kokkos::fence();}
+    if(g_sidx_raise_ws.d_rec) {gx_fence_ngl_streams("sidx_raise_workspace_release");}
     sidx_raise_ws_free(/*already_fenced=*/1);
     delete g_step_sidx_pending_motion;
     g_step_sidx_pending_motion = nullptr;
@@ -1727,7 +1727,7 @@ static int sidx_raise_ws_ensure(int want)
             return 0; /* host OOM preparing fence label: leave old workspace intact and fall back */
         }
         try {
-            Kokkos::fence(ws_lbl);
+            gx_fence_ngl_streams(ws_lbl.c_str());
         } catch(...) {
             try { Kokkos::fence(ws_rec_lbl); }
             catch(...) {
@@ -1814,7 +1814,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
             bvh[q].hmax = 0;
             for(int y = 0; y < TILE_NUM_PTYPES; y++) {bvh[q].hmax_by_type[y] = 0;}
         });
-        Kokkos::fence();
+        gx_fence_ngl_streams("sidx_refit");
     }
     for(int k0 = 0; k0 < n; k0 += chunk) {
         const int nk = (n - k0 < chunk) ? n - k0 : chunk;
@@ -3998,7 +3998,7 @@ int gx_touched_set_ensure(int local_particle_slots)
        drift_and_mark before this is ever reached, but the fence belongs WITH the
        release so no future caller has to know that. Skipped when there is
        nothing to release. */
-    if(g_touched_set.seen || g_touched_set.list || g_touched_set.counter || g_touched_set.mass_verdict) {Kokkos::fence();}
+    if(g_touched_set.seen || g_touched_set.list || g_touched_set.counter || g_touched_set.mass_verdict) {gx_fence_ngl_streams("gx_touched_set_ensure");}
     if(g_touched_set.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.seen);}
     if(g_touched_set.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.list);}
     if(g_touched_set.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.counter);}
@@ -4241,7 +4241,7 @@ char *gx_mode_d_staging_slab(int role, int which)
 void gx_mode_d_staging_release(void)
 {
     if(!gx_mode_d_staging_base) {return;}
-    Kokkos::fence("gx_mode_d_staging_release");   /* copies from or into it may still be enqueued */
+    gx_fence_ngl_streams("gx_mode_d_staging_release");   /* copies from or into it may still be enqueued */
     for(int k = 0; k < MODE_D_COPY_EVENTS; k++) {gx_mode_d_copy_events[k].destroy();}
     for(int k = 0; k < MODE_D_EVAL_EVENTS; k++) {gx_mode_d_eval_events[k].destroy();}
     delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
@@ -4260,7 +4260,7 @@ static int  gx_top_leaf_map_given_up = 0;   /* refused or discarded for the curr
 
 void gx_top_leaf_map_release(void)
 {
-    if(gx_top_leaf_map) {Kokkos::fence("gx_top_leaf_map_release"); gizmo_gpu_free_device_unfenced(gx_top_leaf_map);}
+    if(gx_top_leaf_map) {gx_fence_ngl_streams("gx_top_leaf_map_release"); gizmo_gpu_free_device_unfenced(gx_top_leaf_map);}
     gx_top_leaf_map = NULL; gx_top_leaf_map_cap = 0; gx_top_leaf_map_span = 0; gx_top_leaf_map_built = 0;
 }
 
@@ -4331,7 +4331,7 @@ void gx_touched_set_release(void)
        does not synchronize. This runs on the controlled-stop path as well as the
        normal one, where a kernel may well still be in flight, so incidental
        completion is not an ownership contract. Fence once if anything is held. */
-    if(g_touched_set.seen || g_touched_set.list || g_touched_set.counter || g_touched_set.mass_verdict) {Kokkos::fence();}
+    if(g_touched_set.seen || g_touched_set.list || g_touched_set.counter || g_touched_set.mass_verdict) {gx_fence_ngl_streams("gx_touched_set_release");}
     if(g_touched_set.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.seen);}
     if(g_touched_set.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.list);}
     if(g_touched_set.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_touched_set.counter);}
@@ -4406,7 +4406,7 @@ void gx_motion_target_consume(int need_device_fence)
 
 void gx_motion_target_release(void)
 {
-    if(g_motion_targets.seen || g_motion_targets.list || g_motion_targets.counter) {Kokkos::fence();}
+    if(g_motion_targets.seen || g_motion_targets.list || g_motion_targets.counter) {gx_fence_ngl_streams("gx_motion_target_release");}
     if(g_motion_targets.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.seen);}
     if(g_motion_targets.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.list);}
     if(g_motion_targets.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.counter);}

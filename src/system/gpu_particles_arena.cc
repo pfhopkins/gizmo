@@ -1119,6 +1119,7 @@ extern "C" void gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char
 extern "C" {
 int  ml_engine_bg_stream_is_busy(void);
 void ml_engine_register_deferred_free_drain(void (*fn)(void));
+void ml_engine_register_deferral_headroom_check(int (*fn)(void));
 }
 #endif
 static const size_t DEVICE_CACHE_MIN_CLASS = (size_t) 64 << 10;
@@ -1127,12 +1128,15 @@ static const size_t DEVICE_CACHE_CAP       = (size_t) 256 << 20;
 enum { DEVICE_CACHE_CLASSES = 10 };   /* 64 KB .. 32 MB */
 static std::mutex g_device_cache_mutex;
 static std::unordered_map<void *, int> g_device_cache_issued;   /* block -> size class, for blocks allocated at a class size */
+static size_t g_device_cache_issued_bytes = 0;
 static std::vector<void *> g_device_cache_kept[DEVICE_CACHE_CLASSES];
 static size_t g_device_cache_kept_bytes = 0;
 #ifdef ML_NEURAL_POTENTIAL
 static std::unordered_map<void *, size_t> g_device_large_issued; /* non-cached large blocks -> requested bytes */
+static size_t g_device_large_issued_bytes = 0;
 static std::vector<std::pair<void *, size_t>> g_device_deferred_frees; /* unfenced frees deferred while ML bg stream busy */
 static size_t g_device_deferred_bytes = 0;
+static int g_device_ml_hooks_registered = 0;
 #endif
 static int    g_device_cache_closed = 0;   /* after the release at teardown: pass through */
 
@@ -1144,6 +1148,58 @@ static int device_cache_class(size_t nbytes)
     return c;
 }
 static size_t device_cache_class_bytes(int c) {return DEVICE_CACHE_MIN_CLASS << c;}
+static void device_cache_issued_erase_locked(void *p)
+{
+    auto it = g_device_cache_issued.find(p);
+    if(it != g_device_cache_issued.end()) {
+        const size_t b = device_cache_class_bytes(it->second);
+        g_device_cache_issued_bytes = (g_device_cache_issued_bytes >= b) ? (g_device_cache_issued_bytes - b) : 0u;
+        g_device_cache_issued.erase(it);
+    }
+}
+static void device_cache_issued_set_locked(void *p, int c)
+{
+    device_cache_issued_erase_locked(p);
+    try {
+        g_device_cache_issued[p] = c;
+        g_device_cache_issued_bytes += device_cache_class_bytes(c);
+    } catch(const std::bad_alloc &) {
+        device_cache_issued_erase_locked(p);
+    }
+}
+#ifdef ML_NEURAL_POTENTIAL
+static void device_large_issued_erase_locked(void *p)
+{
+    auto it = g_device_large_issued.find(p);
+    if(it != g_device_large_issued.end()) {
+        const size_t b = it->second;
+        g_device_large_issued_bytes = (g_device_large_issued_bytes >= b) ? (g_device_large_issued_bytes - b) : 0u;
+        g_device_large_issued.erase(it);
+    }
+}
+static void device_large_issued_set_locked(void *p, size_t nbytes)
+{
+    device_large_issued_erase_locked(p);
+    try {
+        g_device_large_issued[p] = nbytes;
+        g_device_large_issued_bytes += nbytes;
+    } catch(const std::bad_alloc &) {
+        device_large_issued_erase_locked(p);
+    }
+}
+static size_t device_deferral_rank_hbm_bytes(size_t tot_b)
+{
+    int n_devs = 1;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if(cudaGetDeviceCount(&n_devs) != cudaSuccess || n_devs < 1) {n_devs = 1;}
+#elif defined(KOKKOS_ENABLE_HIP)
+    if(hipGetDeviceCount(&n_devs) != hipSuccess || n_devs < 1) {n_devs = 1;}
+#endif
+    const int node_ranks = (GizmoRanksThisNode > 0) ? GizmoRanksThisNode : 1;
+    const int ranks_per_gpu = std::max(1, (node_ranks + n_devs - 1) / n_devs);
+    return tot_b / (size_t)ranks_per_gpu;
+}
+#endif
 #endif
 
 static void *device_alloc_plain(size_t nbytes, const char *label)
@@ -1186,7 +1242,7 @@ static int device_cache_drain_any(void)
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
             if(!g_device_cache_kept[c].empty()) {drained = 1;}
-            for(void *p : g_device_cache_kept[c]) {g_device_cache_issued.erase(p);}
+            for(void *p : g_device_cache_kept[c]) {device_cache_issued_erase_locked(p);}
             local_kept[c].swap(g_device_cache_kept[c]);
         }
         g_device_cache_kept_bytes = 0;
@@ -1269,9 +1325,57 @@ extern "C" size_t gizmo_gpu_device_deferred_free_bytes(void)
 #endif
 }
 
+/* Pre-dispatch headroom gate for non-explicit ML background work (S0-06): returns 1 iff
+ * retiring all currently live foreground device blocks while ML is in flight fits safely
+ * inside the bounded HBM deferral cap (preventing ordinary foreground frees from hitting the
+ * deferral cap and falling through to a stream-syncing cudaFree/hipFree). */
+extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
+{
+#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
+    size_t free_b = 0, tot_b = 0;
+    if(gizmo_gpu_device_memory(&free_b, &tot_b) == 0 || tot_b == 0) {return 0;}
+    size_t deferred_b = 0, large_b = 0, cache_b = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        if(g_device_cache_closed) {return 0;}
+        deferred_b = g_device_deferred_bytes;
+        large_b    = g_device_large_issued_bytes;
+        cache_b    = g_device_cache_issued_bytes;
+    }
+    const size_t overflow_possible = (cache_b > DEVICE_CACHE_CAP) ? (cache_b - DEVICE_CACHE_CAP) : 0u;
+    const size_t worst_deferred = deferred_b + large_b + overflow_possible;
+    const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
+    const size_t dispatch_cap = std::min((rank_hbm * 3u) / 16u, free_b / 3u);
+    return (free_b > (tot_b / 6u) && worst_deferred <= dispatch_cap) ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
+#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
+static void device_cache_register_ml_hooks(void)
+{
+    bool need_reg = false;
+    {
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        if(!g_device_ml_hooks_registered) {
+            g_device_ml_hooks_registered = 1;
+            need_reg = true;
+        }
+    }
+    if(need_reg) {
+        ml_engine_register_deferred_free_drain(gizmo_gpu_device_deferred_drain_if_idle);
+        ml_engine_register_deferral_headroom_check(gizmo_gpu_device_has_deferral_headroom);
+    }
+}
+#endif
+
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
 {
 #ifdef DEVICE_CACHE_ENABLED
+#ifdef ML_NEURAL_POTENTIAL
+    device_cache_register_ml_hooks();
+#endif
     const int c = device_cache_class(nbytes);
     if(c >= 0) {
         {
@@ -1296,17 +1400,16 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         }
         if(p) {
             std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-            try {g_device_cache_issued[p] = c;}
-            catch(const std::bad_alloc &) {g_device_cache_issued.erase(p);}
+            device_cache_issued_set_locked(p, c);
             return p;
         }
         /* Rounded class-size allocation failed even after draining the cache: retry at exact nbytes as non-cacheable. */
         p = device_alloc_plain(nbytes, label);
         if(p) {
             std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-            g_device_cache_issued.erase(p);
+            device_cache_issued_erase_locked(p);
 #ifdef ML_NEURAL_POTENTIAL
-            try {g_device_large_issued[p] = nbytes;} catch(const std::bad_alloc &) {g_device_large_issued.erase(p);}
+            device_large_issued_set_locked(p, nbytes);
 #endif
         }
         return p;
@@ -1324,9 +1427,9 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
     /* this address may once have held a class-size block released without this function: it is not one now */
     if(p) {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-        g_device_cache_issued.erase(p);
+        device_cache_issued_erase_locked(p);
 #ifdef ML_NEURAL_POTENTIAL
-        try {g_device_large_issued[p] = nbytes;} catch(const std::bad_alloc &) {g_device_large_issued.erase(p);}
+        device_large_issued_set_locked(p, nbytes);
 #endif
     }
     return p;
@@ -1340,7 +1443,9 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
     if(!ptr) {return;}
 #ifdef DEVICE_CACHE_ENABLED
     int maybe_cache = 0;
+#ifdef ML_NEURAL_POTENTIAL
     size_t overflow_cache_bytes = 0;
+#endif
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         auto it = g_device_cache_issued.find(ptr);
@@ -1350,8 +1455,10 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
                g_device_cache_kept_bytes + cbytes <= DEVICE_CACHE_CAP) {
                 maybe_cache = 1;
             } else {
+#ifdef ML_NEURAL_POTENTIAL
                 overflow_cache_bytes = cbytes;
-                g_device_cache_issued.erase(it);
+#endif
+                device_cache_issued_erase_locked(ptr);
             }
         }
     }
@@ -1371,15 +1478,17 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
                     /* Host bookkeeping OOM: fall through and return the block directly to the device. */
                 }
             }
+#ifdef ML_NEURAL_POTENTIAL
             overflow_cache_bytes = blk_bytes;
-            g_device_cache_issued.erase(it);
+#endif
+            device_cache_issued_erase_locked(ptr);
         }
     }
     /* For unfenced frees not retained by the slab cache (>32 MiB or slab-cap overflow, whose owning
      * foreground stream was already fenced by the caller), Kokkos::kokkos_free -> cudaFree/hipFree
      * implicitly synchronizes ALL GPU streams including the secondary ML training stream. When ML
      * background work is currently in flight and device HBM headroom comfortably accommodates
-     * deferring (capped at min(rank HBM allowance / 8, free HBM / 2)), queue the physical free
+     * deferring (capped at min(rank HBM allowance / 4, free HBM / 2)), queue the physical free
      * until the ML stream goes idle (or an explicit allocation-pressure retry / teardown drains it). */
 #ifdef ML_NEURAL_POTENTIAL
     {
@@ -1391,22 +1500,14 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
             if(lit != g_device_large_issued.end()) {
                 large_bytes = lit->second;
                 was_large = true;
-                g_device_large_issued.erase(lit);
+                device_large_issued_erase_locked(ptr);
             }
         }
         if(!do_fence && was_large && ml_engine_bg_stream_is_busy()) {
             size_t free_b = 0, tot_b = 0;
             const bool have_mem = (gizmo_gpu_device_memory(&free_b, &tot_b) != 0 && tot_b > 0);
             if(have_mem && free_b > (tot_b / 8u)) {
-                int n_devs = 1;
-#if defined(KOKKOS_ENABLE_CUDA)
-                if(cudaGetDeviceCount(&n_devs) != cudaSuccess || n_devs < 1) {n_devs = 1;}
-#elif defined(KOKKOS_ENABLE_HIP)
-                if(hipGetDeviceCount(&n_devs) != hipSuccess || n_devs < 1) {n_devs = 1;}
-#endif
-                const int node_ranks = (GizmoRanksThisNode > 0) ? GizmoRanksThisNode : 1;
-                const int ranks_per_gpu = std::max(1, (node_ranks + n_devs - 1) / n_devs);
-                const size_t rank_hbm = tot_b / (size_t)ranks_per_gpu;
+                const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
                 const size_t rank_hbm_cap = std::min(rank_hbm / 4u, free_b / 2u);
                 bool deferred = false;
                 {
@@ -1421,14 +1522,12 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
                     }
                 }
                 if(deferred) {
-                    ml_engine_register_deferred_free_drain(gizmo_gpu_device_deferred_drain_if_idle);
+                    device_cache_register_ml_hooks();
                     return;
                 }
             }
         }
     }
-#else
-    (void) overflow_cache_bytes;
 #endif
 #else
     (void) do_fence;
