@@ -3127,11 +3127,11 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
 
-    /* 1. Verify worst-case memory budget <= 42 MiB device & <= 1 MiB pinned host */
+    /* 1. Verify worst-case memory budget <= 43 MiB device & <= 2 MiB pinned host (incl. disjoint async DAG staging) */
     MlMemoryBudget worst{};
     ml_engine_compute_worst_case_budget(worst);
     int ok = (worst.device_bytes > 0 && worst.device_bytes <= 43ULL * 1024ULL * 1024ULL &&
-              worst.pinned_host_bytes > 0 && worst.pinned_host_bytes <= 1024ULL * 1024ULL) ? 1 : 0;
+              worst.pinned_host_bytes > 0 && worst.pinned_host_bytes <= 2048ULL * 1024ULL) ? 1 : 0;
     if(!all_ok_reduce(ok)) {return false;}
 
     /* 2. Register 2 distinct operators sharing the data plane (WITHOUT preallocating pools yet: cold-start test!) */
