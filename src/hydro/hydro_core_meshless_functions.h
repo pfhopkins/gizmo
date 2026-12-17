@@ -70,7 +70,6 @@ void hydro_core_meshless_compute_pair(
     double tensile_correction_factor,
     double epsilon_entropic_eos_big,
     double epsilon_entropic_eos_small,
-    const double *CosmicRayPressure_j,
     Vec3<double> &Face_Area_Vec,
     double &Face_Area_Norm,
     double &face_vel_i,
@@ -81,6 +80,9 @@ void hydro_core_meshless_compute_pair(
     struct Input_vec_Riemann &Riemann_vec,
     struct Riemann_outputs &Riemann_out,
     struct Conserved_var_Riemann &Fluxes,
+#if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_SPH)
+    bool &has_mfv_mass_flux,
+#endif
     struct hydro_data_out &out,
     int substep_mode,
     int *TimeBinActive_arr,
@@ -121,15 +123,6 @@ void hydro_core_meshless_compute_pair(
         dummy_pressure *= 1. - tensile_correction_factor;
     }
 #endif
-#ifdef COSMIC_RAY_FLUID
-    for(k=0; k<N_CR_PARTICLE_BINS; k++) {
-        Fluxes.CosmicRayPressure[k] = 0;
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-        Fluxes.CosmicRayAlfvenEnergy[k][0] = Fluxes.CosmicRayAlfvenEnergy[k][1] = 0;
-#endif
-    }
-#endif
-
     V_j = P[j].Mass / CellP[j].Density;
     s_star_ij = 0;
 
@@ -647,27 +640,12 @@ void hydro_core_meshless_compute_pair(
 
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
     Fluxes.rho = Face_Area_Norm * Riemann_out.Fluxes.rho;
+#ifdef COSMIC_RAY_FLUID
+    has_mfv_mass_flux = true;
+#endif
 #endif
     Fluxes.p = Face_Area_Norm * Riemann_out.Fluxes.p;
     Fluxes.v = Face_Area_Norm * Riemann_out.Fluxes.v;
-#if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
-    for(k=0; k<N_CR_PARTICLE_BINS; k++) {
-        if(Fluxes.rho < 0) {
-            Fluxes.CosmicRayPressure[k] = Fluxes.rho * (local.CosmicRayPressure[k] * V_i / ((GAMMA_COSMICRAY(k) - 1.) * local.Mass));
-        } else {
-            Fluxes.CosmicRayPressure[k] = Fluxes.rho * (CosmicRayPressure_j[k] * V_j / ((GAMMA_COSMICRAY(k) - 1.) * P[j].Mass));
-        }
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-        for(int kAlf=0; kAlf<2; kAlf++) {
-            if(Fluxes.rho < 0) {
-                Fluxes.CosmicRayAlfvenEnergy[k][kAlf] += local.CosmicRayAlfvenEnergy[k][kAlf] * Fluxes.rho / local.Mass;
-            } else {
-                Fluxes.CosmicRayAlfvenEnergy[k][kAlf] += CellP[j].CosmicRayAlfvenEnergyPred[k][kAlf] * Fluxes.rho / P[j].Mass;
-            }
-        }
-#endif
-    }
-#endif
 #ifdef MAGNETIC
     Fluxes.B = Face_Area_Norm * Riemann_out.Fluxes.B;
     Fluxes.B_normal_corrected = -Riemann_out.B_normal_corrected * Face_Area_Norm;
@@ -787,7 +765,7 @@ void hydro_core_meshless_compute_pair(
     (void)Particle_Size_i; (void)Particle_Size_j; (void)cnumcrit2;
     (void)fac_magnetic_pressure; (void)tensile_correction_factor;
     (void)epsilon_entropic_eos_big; (void)epsilon_entropic_eos_small;
-    (void)CosmicRayPressure_j; (void)Face_Area_Vec; (void)Face_Area_Norm;
+    (void)Face_Area_Vec; (void)Face_Area_Norm;
     (void)face_vel_i; (void)face_vel_j; (void)face_area_dot_vel;
     (void)mdot_estimated; (void)Riemann_vec; (void)Riemann_out; (void)Fluxes; (void)out; (void)substep_mode;
 #endif /* !HYDRO_SPH */

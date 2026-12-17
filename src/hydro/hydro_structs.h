@@ -28,13 +28,6 @@ struct Conserved_var_Riemann
     MyDouble phi;
 #endif
 #endif
-#ifdef COSMIC_RAY_FLUID
-    MyDouble CosmicRayPressure[N_CR_PARTICLE_BINS];
-    MyDouble CosmicRayFlux[N_CR_PARTICLE_BINS][3];
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-    MyDouble CosmicRayAlfvenEnergy[N_CR_PARTICLE_BINS][2];
-#endif
-#endif
 };
 
 

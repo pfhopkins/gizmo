@@ -86,35 +86,35 @@ GIZMO_GPU_FUNCTION static inline double get_dQ_from_slopelimiter(double dQ_1, My
 #define GIZMO_RIEMANN_HIP_INLINE
 #endif
 static GIZMO_GPU_FUNCTION GIZMO_RIEMANN_HIP_INLINE void Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit, double press_tot_limiter);
-static GIZMO_GPU_FUNCTION double guess_for_pressure(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION double guess_for_pressure(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                           double v_line_L, double v_line_R, double cs_L, double cs_R);
-static GIZMO_GPU_FUNCTION void sample_reimann_standard(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_standard(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                              Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R);
-static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_internal(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_internal(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                                     Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R);
-static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_right(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_right(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                                  Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R);
-static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_left(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_left(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                                 Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R);
-static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void Riemann_solver_exact(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                             double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R);
-static GIZMO_GPU_FUNCTION void HLLC_fluxes(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void HLLC_fluxes(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                  double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R, double S_L, double S_R);
-static GIZMO_GPU_FUNCTION void get_wavespeeds_and_pressure_star(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void get_wavespeeds_and_pressure_star(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                                       double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R,
                                       double *S_L_out, double *S_R_out, double press_tot_limiter);
-static GIZMO_GPU_FUNCTION void Riemann_solver_Rusanov(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void Riemann_solver_Rusanov(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                             double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R);
-static GIZMO_GPU_FUNCTION void Riemann_solver_KurganovTadmor_PWK(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void Riemann_solver_KurganovTadmor_PWK(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                             double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R);
-static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                          double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R, double press_tot_limiter);
 static GIZMO_GPU_FUNCTION void convert_face_to_flux(struct Riemann_outputs *Riemann_out, Vec3<double> n_unit);
-static GIZMO_GPU_FUNCTION int iterative_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION int iterative_Riemann_solver(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                               double v_line_L, double v_line_R, double cs_L, double cs_R);
 #include "reconstruct_face_states.h"
 #ifdef MAGNETIC
-static GIZMO_GPU_FUNCTION GIZMO_RIEMANN_HIP_INLINE void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter);
+static GIZMO_GPU_FUNCTION GIZMO_RIEMANN_HIP_INLINE void HLLD_Riemann_solver(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter);
 static GIZMO_GPU_FUNCTION void rotate_states_to_face(struct Input_vec_Riemann *Riemann_vec, Vec3<double> n_unit, struct rotation_matrix *rot_matrix);
 static GIZMO_GPU_FUNCTION void rotate_fluxes_back_to_lab(struct Riemann_outputs *Riemann_out, struct rotation_matrix rot_matrix);
 #endif
@@ -259,7 +259,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_v
 /*  (wrapper for sub-routines to evaluate hydro reimann problem) */
 /* -------------------------------------------------------------------------------------------------------------- */
 /* HLLC: hydro (no MHD) */
-static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                         double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R, double press_tot_limiter)
 {
     double S_L,S_R;
@@ -279,7 +279,7 @@ static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(struct Input_vec_Riemann Riem
 
 /*  Rusanov flux: generally not used, because it's too diffusive. But here if we need it. 
         (this implementation written by P. Hopkins) */
-static GIZMO_GPU_FUNCTION void Riemann_solver_Rusanov(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void Riemann_solver_Rusanov(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                             double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R)
 {
     /* estimate wave speed and simplest-average intermediate state (Primitive Variable Riemann Solvers approximate Riemann solver from Toro) */
@@ -322,7 +322,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_Rusanov(struct Input_vec_Riemann R
 
 /* generalized Kurganov-Tadmor flux as derived in Panuelos, Wadsley, and Kevlahan [PWK] 'Low Shear Diffusion Central Schemes for Particle Methods' (this implementation written by P. Hopkins).
     This is qualitatively similar to a Rusanov flux, as they are essentially Lax-Friedrichs schemes with some improvements */
-static GIZMO_GPU_FUNCTION void Riemann_solver_KurganovTadmor_PWK(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void Riemann_solver_KurganovTadmor_PWK(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                             double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R)
 {
     /* estimate wave speed using the PWK 'switch' alpha */
@@ -362,7 +362,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_KurganovTadmor_PWK(struct Input_ve
     Lagrangian (contact-wave) method; note we keep trying several methods here in the hopes of eventually getting a
     valid (positive-pressure) solution */
 /*  (written by P. Hopkins) */
-static GIZMO_GPU_FUNCTION void get_wavespeeds_and_pressure_star(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void get_wavespeeds_and_pressure_star(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                                       double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R,
                                       double *S_L_out, double *S_R_out, double press_tot_limiter)
 {
@@ -436,7 +436,7 @@ static GIZMO_GPU_FUNCTION void get_wavespeeds_and_pressure_star(struct Input_vec
 /* ... fluxes from HLLC four-wave sampling ... */
 /*  (written by P. Hopkins) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION void HLLC_fluxes(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void HLLC_fluxes(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                  double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R, double S_L, double S_R)
 {
     /* note that we are solving everything in the REST FRAME of the interface, then de-boosting the Riemann solution in the main loop */
@@ -502,7 +502,7 @@ static GIZMO_GPU_FUNCTION void HLLC_fluxes(struct Input_vec_Riemann Riemann_vec,
 /*  exact Riemann solver here -- deals with all the problematic states! */
 /*  (written by V. Springel for AREPO; as are the extensions to the exact solver below) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
+static GIZMO_GPU_FUNCTION void Riemann_solver_exact(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, Vec3<double> n_unit,
                        double v_line_L, double v_line_R, double cs_L, double cs_R, double h_L, double h_R)
 {
     /* first, we need to check for all the special/exceptional cases that will cause things to go haywire */
@@ -549,7 +549,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_exact(struct Input_vec_Riemann Rie
 /* left state is a vacuum, but right state is not: sample the fan appropriately */
 /*  (written by V. Springel for AREPO) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_left(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_left(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                                 Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R)
 {
     double S_R = v_line_R - GAMMA_G4 * cs_R;
@@ -595,7 +595,7 @@ static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_left(double S, struct Input
 /* right state is a vacuum, but left state is not: sample the fan appropriately */
 /*  (written by V. Springel for AREPO) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_right(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_right(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                                 Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R)
 {
     //double S_L = v_line_L - GAMMA_G4 * cs_L;
@@ -644,7 +644,7 @@ static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_right(double S, struct Inpu
 /*   (note that these solutions are identical to the left/right solutions above) */
 /*  (written by V. Springel for AREPO) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_internal(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_internal(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                                     Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R)
 {
     double S_L = v_line_L + GAMMA_G4 * cs_L;
@@ -683,7 +683,7 @@ static GIZMO_GPU_FUNCTION void sample_reimann_vaccum_internal(double S, struct I
 /*  This is the "normal" Riemann fan, with no vacuum on L or R state! */
 /*  (written by V. Springel for AREPO) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION void sample_reimann_standard(double S, struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out,
+static GIZMO_GPU_FUNCTION void sample_reimann_standard(double S, const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out,
                              Vec3<double> n_unit, double v_line_L, double v_line_R, double cs_L, double cs_R)
 {
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
@@ -835,7 +835,7 @@ static GIZMO_GPU_FUNCTION void sample_reimann_standard(double S, struct Input_ve
 /*  (written by P. Hopkins; however this is adapted from the iterative solver in 
         ATHENA by J. Stone) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION int iterative_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double v_line_L, double v_line_R, double cs_L, double cs_R)
+static GIZMO_GPU_FUNCTION int iterative_Riemann_solver(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, double v_line_L, double v_line_R, double cs_L, double cs_R)
 {
     /* before going on, let's compare this to an exact Riemann solution calculated iteratively */
     double Pg,Pg_prev,W_L,W_R,Z_L,Z_R,tol,pratio; int niter_Riemann=0;
@@ -905,7 +905,7 @@ static GIZMO_GPU_FUNCTION int iterative_Riemann_solver(struct Input_vec_Riemann 
 /* get a pressure guess to begin iteration, for the iterative exact Riemann solver(s) */
 /*   (written by V. Springel for AREPO, with minor modifications) */
 /* --------------------------------------------------------------------------------- */
-static GIZMO_GPU_FUNCTION double guess_for_pressure(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double v_line_L, double v_line_R, double cs_L, double cs_R)
+static GIZMO_GPU_FUNCTION double guess_for_pressure(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, double v_line_L, double v_line_R, double cs_L, double cs_R)
 {
     double pmin, pmax;
     /* start with the usual lowest-order guess for the contact wave pressure */
@@ -976,7 +976,7 @@ static GIZMO_GPU_FUNCTION void convert_face_to_flux(struct Riemann_outputs *Riem
 /*   (written by P. Hopkins) */
 /* -------------------------------------------------------------------------------------------------------------- */
 /* HLLD: (MHD) */
-static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter)
+static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(const struct Input_vec_Riemann &Riemann_vec, struct Riemann_outputs *Riemann_out, double press_tot_limiter)
 {
     double v_frame = 0; /* frame velocity (in the direction of its normal): this will be used below! */
     double SMALL_NUMBER = 1.0e-11;
@@ -986,9 +986,7 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
     int k;
     double S_L,S_R,PT_L,PT_R,e_L,e_R,S_M,P_M,Bx,vxL,vxR,tmp2,
             vdotB_L,vdotB_R,B2_L,B2_R,cs2rho_L,cs2rho_R,tmp,c_eff,Bx2,rho_wt_L,rho_wt_R;
-    struct Conserved_var_Riemann U_s,U_ss,V_s, *Interface_State;
-    Interface_State = &Riemann_vec.L;
-    double face_magnetic_pressure = -1; /* set where the two sides' star states differ in tangential field; otherwise taken from the interface state */
+    struct Conserved_var_Riemann U_s,U_ss,V_s;
     B2_L = Riemann_vec.L.B.norm_sq();
     B2_R = Riemann_vec.R.B.norm_sq();
 
@@ -1048,16 +1046,16 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
     
     /* and set the normal component of B to the corrected value */
     Bx = Riemann_out->B_normal_corrected; // need to re-set this using the updated value of Bx //
-    Riemann_vec.L.B[0] = Bx;
-    Riemann_vec.R.B[0] = Bx;
+    const Vec3<MyDouble> B_L = {Bx, Riemann_vec.L.B[1], Riemann_vec.L.B[2]};
+    const Vec3<MyDouble> B_R = {Bx, Riemann_vec.R.B[1], Riemann_vec.R.B[2]};
     Bx2 = Bx*Bx;
     
     /* define useful quantities and obtain the wavespeeds */
     vxL = Riemann_vec.L.v[0];
     vxR = Riemann_vec.R.v[0];
     /* compute the total pressure (use the updated B-field values!) */
-    B2_L = Riemann_vec.L.B.norm_sq();
-    B2_R = Riemann_vec.R.B.norm_sq();
+    B2_L = B_L.norm_sq();
+    B2_R = B_R.norm_sq();
     PT_L = Riemann_vec.L.p + 0.5*B2_L;
     PT_R = Riemann_vec.R.p + 0.5*B2_R;
 
@@ -1116,6 +1114,10 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
     /* done trying different wavespeed estimates. we'll enter the flux computation if we have a valid pressure. 
         if not, this will return to the main hydro routine, and a lower-order reconstruction will be attempted */
     
+    double face_magnetic_pressure = 0.5 * B2_L;
+#ifdef SAVE_FACE_VFIELD
+    Vec3<MyDouble> face_velocity = Riemann_vec.L.v;
+#endif
     if(within_sampled_vacuum == 1)
     {
         
@@ -1127,7 +1129,10 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
         Riemann_out->phi_normal_mean = Riemann_out->phi_normal_db = 0; // vanishing
 #endif
         memset(&Riemann_out->Fluxes, 0, sizeof(struct Conserved_var_Riemann)); // set all fluxes to vanish //
-        memset(Interface_State, 0, sizeof(struct Conserved_var_Riemann)); // interface state is also vanishing (for subsequent fluxes) //
+        face_magnetic_pressure = 0;
+#ifdef SAVE_FACE_VFIELD
+        face_velocity = {};
+#endif
         
     } else {
         
@@ -1142,15 +1147,15 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
             {
                 /* v_frame <= S_M : we're in the left fan */
                 e_L = Riemann_vec.L.u*Riemann_vec.L.rho + 0.5*B2_L + 0.5*Riemann_vec.L.rho*Riemann_vec.L.v.norm_sq();
-                vdotB_L = dot(Riemann_vec.L.v, Riemann_vec.L.B);
+                vdotB_L = dot(Riemann_vec.L.v, B_L);
                 Riemann_out->Fluxes.rho = Riemann_vec.L.rho * vxL;
                 Riemann_out->Fluxes.p = (e_L + PT_L) * vxL - vdotB_L * Bx;
                 Riemann_out->Fluxes.v[0] = Riemann_out->Fluxes.rho * vxL - Bx2 + PT_L;
-                Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.rho * Riemann_vec.L.v[1] - Riemann_vec.L.B[1]*Bx;
-                Riemann_out->Fluxes.v[2] = Riemann_out->Fluxes.rho * Riemann_vec.L.v[2] - Riemann_vec.L.B[2]*Bx;
+                Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.rho * Riemann_vec.L.v[1] - B_L[1]*Bx;
+                Riemann_out->Fluxes.v[2] = Riemann_out->Fluxes.rho * Riemann_vec.L.v[2] - B_L[2]*Bx;
                 Riemann_out->Fluxes.B[0] = 0;
-                Riemann_out->Fluxes.B[1] = Riemann_vec.L.B[1] * vxL - Bx * Riemann_vec.L.v[1];
-                Riemann_out->Fluxes.B[2] = Riemann_vec.L.B[2] * vxL - Bx * Riemann_vec.L.v[2];
+                Riemann_out->Fluxes.B[1] = B_L[1] * vxL - Bx * Riemann_vec.L.v[1];
+                Riemann_out->Fluxes.B[2] = B_L[2] * vxL - Bx * Riemann_vec.L.v[2];
                 if(v_frame < S_L)
                 {
                     /* left state */
@@ -1160,9 +1165,12 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         Riemann_out->Fluxes.rho -= v_frame * Riemann_vec.L.rho;
                         Riemann_out->Fluxes.p -= v_frame * e_L;
                         Riemann_out->Fluxes.v -= v_frame * Riemann_vec.L.rho * Riemann_vec.L.v;
-                        Riemann_out->Fluxes.B[1] -= v_frame * Riemann_vec.L.B[1];
-                        Riemann_out->Fluxes.B[2] -= v_frame * Riemann_vec.L.B[2];
-                        Interface_State = &Riemann_vec.L;
+                        Riemann_out->Fluxes.B[1] -= v_frame * B_L[1];
+                        Riemann_out->Fluxes.B[2] -= v_frame * B_L[2];
+                        face_magnetic_pressure = 0.5 * B2_L;
+#ifdef SAVE_FACE_VFIELD
+                        face_velocity = Riemann_vec.L.v;
+#endif
                     }
                 } else {
                     U_s.rho = rho_wt_L / (S_L - S_M);
@@ -1175,16 +1183,16 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                     {
                         U_s.v[1] = Riemann_vec.L.v[1];
                         U_s.v[2] = Riemann_vec.L.v[2];
-                        U_s.B[1] = Riemann_vec.L.B[1];
-                        U_s.B[2] = Riemann_vec.L.B[2];
+                        U_s.B[1] = B_L[1];
+                        U_s.B[2] = B_L[2];
                     } else {
                         tmp = 1/tmp;
                         tmp2 = tmp * (S_M - vxL) * Bx;
-                        U_s.v[1] = Riemann_vec.L.v[1] - Riemann_vec.L.B[1] * tmp2;
-                        U_s.v[2] = Riemann_vec.L.v[2] - Riemann_vec.L.B[2] * tmp2;
+                        U_s.v[1] = Riemann_vec.L.v[1] - B_L[1] * tmp2;
+                        U_s.v[2] = Riemann_vec.L.v[2] - B_L[2] * tmp2;
                         tmp2 = tmp * (rho_wt_L*(S_L-vxL) - Bx2);
-                        U_s.B[1] = Riemann_vec.L.B[1] * tmp2;
-                        U_s.B[2] = Riemann_vec.L.B[2] * tmp2;
+                        U_s.B[1] = B_L[1] * tmp2;
+                        U_s.B[2] = B_L[2] * tmp2;
                     }
                     double vdotB_star = dot(U_s.v, U_s.B);
                     U_s.p = (e_L*(S_L-vxL) - PT_L*vxL + P_M*S_M + Bx*(vdotB_L-vdotB_star)) / (S_L-S_M);
@@ -1192,8 +1200,8 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                     Riemann_out->Fluxes.rho -= S_L * Riemann_vec.L.rho;
                     Riemann_out->Fluxes.p -= S_L * e_L;
                     Riemann_out->Fluxes.v -= S_L * Riemann_vec.L.rho * Riemann_vec.L.v;
-                    Riemann_out->Fluxes.B[1] -= S_L * Riemann_vec.L.B[1];
-                    Riemann_out->Fluxes.B[2] -= S_L * Riemann_vec.L.B[2];
+                    Riemann_out->Fluxes.B[1] -= S_L * B_L[1];
+                    Riemann_out->Fluxes.B[2] -= S_L * B_L[2];
 
                     /* the right-hand star state: needed for the star-star state, and for the face magnetic pressure when the two star states are not joined */
                     V_s.rho = rho_wt_R / (S_R - S_M);
@@ -1205,16 +1213,16 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                     {
                         V_s.v[1] = Riemann_vec.R.v[1];
                         V_s.v[2] = Riemann_vec.R.v[2];
-                        V_s.B[1] = Riemann_vec.R.B[1];
-                        V_s.B[2] = Riemann_vec.R.B[2];
+                        V_s.B[1] = B_R[1];
+                        V_s.B[2] = B_R[2];
                     } else {
                         tmp = 1/tmp;
                         tmp2 = tmp * (S_M - vxR) * Bx;
-                        V_s.v[1] = Riemann_vec.R.v[1] - Riemann_vec.R.B[1] * tmp2;
-                        V_s.v[2] = Riemann_vec.R.v[2] - Riemann_vec.R.B[2] * tmp2;
+                        V_s.v[1] = Riemann_vec.R.v[1] - B_R[1] * tmp2;
+                        V_s.v[2] = Riemann_vec.R.v[2] - B_R[2] * tmp2;
                         tmp2 = tmp * (rho_wt_R*(S_R-vxR) - Bx2);
-                        V_s.B[1] = Riemann_vec.R.B[1] * tmp2;
-                        V_s.B[2] = Riemann_vec.R.B[2] * tmp2;
+                        V_s.B[1] = B_R[1] * tmp2;
+                        V_s.B[2] = B_R[2] * tmp2;
                     }
 
                     if((v_frame <= S_star) || (0.5*Bx2 < SMALL_NUMBER * P_M))
@@ -1227,8 +1235,12 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         Riemann_out->Fluxes.v += dS * U_s.rho * U_s.v;
                         Riemann_out->Fluxes.B[1] += dS * U_s.B[1];
                         Riemann_out->Fluxes.B[2] += dS * U_s.B[2];
-                        Interface_State = &U_s;
-                        face_magnetic_pressure = 0.25 * (U_s.B.norm_sq() + V_s.B.norm_sq()); /* tangential B jumps across the contact: average the two sides */
+                        /* Average the two sides where the tangential field jumps across the contact. */
+                        double pressure_avg = 0.25 * (U_s.B.norm_sq() + V_s.B.norm_sq());
+                        face_magnetic_pressure = (pressure_avg >= 0) ? pressure_avg : 0.5 * U_s.B.norm_sq();
+#ifdef SAVE_FACE_VFIELD
+                        face_velocity = U_s.v;
+#endif
 
                     } else {
                         /* ok the star and star-star states are different, need to compute them separately */
@@ -1267,22 +1279,25 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                             Riemann_out->Fluxes.v[k] += dS * U_ss.rho * U_ss.v[k];
                             if(k>0) Riemann_out->Fluxes.B[k] += dS * U_ss.B[k];
                         }
-                        Interface_State = &U_ss;
+                        face_magnetic_pressure = 0.5 * U_ss.B.norm_sq();
+#ifdef SAVE_FACE_VFIELD
+                        face_velocity = U_ss.v;
+#endif
                     }
                 }
                 
             } else {
                 /* v_frame > S_M : we're in the right fan */
                 e_R = Riemann_vec.R.u*Riemann_vec.R.rho + 0.5*B2_R + 0.5*Riemann_vec.R.rho*Riemann_vec.R.v.norm_sq();
-                vdotB_R = dot(Riemann_vec.R.v, Riemann_vec.R.B);
+                vdotB_R = dot(Riemann_vec.R.v, B_R);
                 Riemann_out->Fluxes.rho = Riemann_vec.R.rho * vxR;
                 Riemann_out->Fluxes.p = (e_R + PT_R) * vxR - vdotB_R * Bx;
                 Riemann_out->Fluxes.v[0] = Riemann_out->Fluxes.rho * vxR - Bx2 + PT_R;
-                Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.rho * Riemann_vec.R.v[1] - Riemann_vec.R.B[1]*Bx;
-                Riemann_out->Fluxes.v[2] = Riemann_out->Fluxes.rho * Riemann_vec.R.v[2] - Riemann_vec.R.B[2]*Bx;
+                Riemann_out->Fluxes.v[1] = Riemann_out->Fluxes.rho * Riemann_vec.R.v[1] - B_R[1]*Bx;
+                Riemann_out->Fluxes.v[2] = Riemann_out->Fluxes.rho * Riemann_vec.R.v[2] - B_R[2]*Bx;
                 Riemann_out->Fluxes.B[0] = 0;
-                Riemann_out->Fluxes.B[1] = Riemann_vec.R.B[1] * vxR - Bx * Riemann_vec.R.v[1];
-                Riemann_out->Fluxes.B[2] = Riemann_vec.R.B[2] * vxR - Bx * Riemann_vec.R.v[2];
+                Riemann_out->Fluxes.B[1] = B_R[1] * vxR - Bx * Riemann_vec.R.v[1];
+                Riemann_out->Fluxes.B[2] = B_R[2] * vxR - Bx * Riemann_vec.R.v[2];
                 if(v_frame >= S_R)
                 {
                     /* right state */
@@ -1292,9 +1307,12 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         Riemann_out->Fluxes.rho -= v_frame * Riemann_vec.R.rho;
                         Riemann_out->Fluxes.p -= v_frame * e_R;
                         Riemann_out->Fluxes.v -= v_frame * Riemann_vec.R.rho * Riemann_vec.R.v;
-                        Riemann_out->Fluxes.B[1] -= v_frame * Riemann_vec.R.B[1];
-                        Riemann_out->Fluxes.B[2] -= v_frame * Riemann_vec.R.B[2];
-                        Interface_State = &Riemann_vec.R;
+                        Riemann_out->Fluxes.B[1] -= v_frame * B_R[1];
+                        Riemann_out->Fluxes.B[2] -= v_frame * B_R[2];
+                        face_magnetic_pressure = 0.5 * B2_R;
+#ifdef SAVE_FACE_VFIELD
+                        face_velocity = Riemann_vec.R.v;
+#endif
                     }
                 } else {
                     U_s.rho = rho_wt_R / (S_R - S_M);
@@ -1308,16 +1326,16 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                     {
                         U_s.v[1] = Riemann_vec.R.v[1];
                         U_s.v[2] = Riemann_vec.R.v[2];
-                        U_s.B[1] = Riemann_vec.R.B[1];
-                        U_s.B[2] = Riemann_vec.R.B[2];
+                        U_s.B[1] = B_R[1];
+                        U_s.B[2] = B_R[2];
                     } else {
                         tmp = 1/tmp;
                         tmp2 = tmp * (S_M - vxR) * Bx;
-                        U_s.v[1] = Riemann_vec.R.v[1] - Riemann_vec.R.B[1] * tmp2;
-                        U_s.v[2] = Riemann_vec.R.v[2] - Riemann_vec.R.B[2] * tmp2;
+                        U_s.v[1] = Riemann_vec.R.v[1] - B_R[1] * tmp2;
+                        U_s.v[2] = Riemann_vec.R.v[2] - B_R[2] * tmp2;
                         tmp2 = tmp * (rho_wt_R*(S_R-vxR) - Bx2);
-                        U_s.B[1] = Riemann_vec.R.B[1] * tmp2;
-                        U_s.B[2] = Riemann_vec.R.B[2] * tmp2;
+                        U_s.B[1] = B_R[1] * tmp2;
+                        U_s.B[2] = B_R[2] * tmp2;
                     }
                     double vdotB_star = dot(U_s.v, U_s.B);
                     U_s.p = (e_R*(S_R-vxR) - PT_R*vxR + P_M*S_M + Bx*(vdotB_R-vdotB_star)) / (S_R-S_M);
@@ -1325,8 +1343,8 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                     Riemann_out->Fluxes.rho -= S_R * Riemann_vec.R.rho;
                     Riemann_out->Fluxes.p -= S_R * e_R;
                     Riemann_out->Fluxes.v -= S_R * Riemann_vec.R.rho * Riemann_vec.R.v;
-                    Riemann_out->Fluxes.B[1] -= S_R * Riemann_vec.R.B[1];
-                    Riemann_out->Fluxes.B[2] -= S_R * Riemann_vec.R.B[2];
+                    Riemann_out->Fluxes.B[1] -= S_R * B_R[1];
+                    Riemann_out->Fluxes.B[2] -= S_R * B_R[2];
 
                     if((v_frame >= S_star) || (0.5*Bx2 < SMALL_NUMBER * P_M))
                     {
@@ -1338,7 +1356,10 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         Riemann_out->Fluxes.v += dS * U_s.rho * U_s.v;
                         Riemann_out->Fluxes.B[1] += dS * U_s.B[1];
                         Riemann_out->Fluxes.B[2] += dS * U_s.B[2];
-                        Interface_State = &U_s;
+                        face_magnetic_pressure = 0.5 * U_s.B.norm_sq();
+#ifdef SAVE_FACE_VFIELD
+                        face_velocity = U_s.v;
+#endif
 
                     } else {
                         /* ok the star and star-star states are different, need to compute them separately */
@@ -1365,16 +1386,16 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         {
                             V_s.v[1] = Riemann_vec.L.v[1];
                             V_s.v[2] = Riemann_vec.L.v[2];
-                            V_s.B[1] = Riemann_vec.L.B[1];
-                            V_s.B[2] = Riemann_vec.L.B[2];
+                            V_s.B[1] = B_L[1];
+                            V_s.B[2] = B_L[2];
                         } else {
                             tmp = 1/tmp;
                             tmp2 = tmp * (S_M - vxL) * Bx;
-                            V_s.v[1] = Riemann_vec.L.v[1] - Riemann_vec.L.B[1] * tmp2;
-                            V_s.v[2] = Riemann_vec.L.v[2] - Riemann_vec.L.B[2] * tmp2;
+                            V_s.v[1] = Riemann_vec.L.v[1] - B_L[1] * tmp2;
+                            V_s.v[2] = Riemann_vec.L.v[2] - B_L[2] * tmp2;
                             tmp2 = tmp * (rho_wt_L*(S_L-vxL) - Bx2);
-                            V_s.B[1] = Riemann_vec.L.B[1] * tmp2;
-                            V_s.B[2] = Riemann_vec.L.B[2] * tmp2;
+                            V_s.B[1] = B_L[1] * tmp2;
+                            V_s.B[2] = B_L[2] * tmp2;
                         }
                         for(k=1;k<3;k++)
                         {
@@ -1391,7 +1412,10 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         Riemann_out->Fluxes.v += dS * U_ss.rho * U_ss.v;
                         Riemann_out->Fluxes.B[1] += dS * U_ss.B[1];
                         Riemann_out->Fluxes.B[2] += dS * U_ss.B[2];
-                        Interface_State = &U_ss;
+                        face_magnetic_pressure = 0.5 * U_ss.B.norm_sq();
+#ifdef SAVE_FACE_VFIELD
+                        face_velocity = U_ss.v;
+#endif
                     }
                 }
             }
@@ -1401,15 +1425,14 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
     /* alright, we've gotten successful HLLD fluxes! */
     Riemann_out->Fluxes.B[0] = -v_frame * Bx;
 #if defined(DIVBCLEANING_DEDNER) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
-    //Riemann_out->Fluxes.phi = -Interface_State->v[0] * Interface_State->rho * Riemann_out->phi_normal_mean; // potentially improved phi-flux for MFV with mass-based fluxes
     //Riemann_out->Fluxes.phi = -v_frame * Riemann_out->phi_normal_mean; // need to use the proper phi from the updated problem // mass-based phi-fluxes don't require this 
     //Riemann_out->Fluxes.phi -= All.DivBcleanHyperbolicSigma * c_eff*c_eff * Bx;
 #endif
     Riemann_out->S_M=v_frame;
     Riemann_out->P_M=P_M;
-    Riemann_out->Face_MagneticPressure = (face_magnetic_pressure >= 0) ? face_magnetic_pressure : 0.5 * Interface_State->B.norm_sq();
+    Riemann_out->Face_MagneticPressure = face_magnetic_pressure;
 #ifdef SAVE_FACE_VFIELD
-    Riemann_out->Face_Vel = Interface_State->v;
+    Riemann_out->Face_Vel = face_velocity;
 #endif
     return;
 

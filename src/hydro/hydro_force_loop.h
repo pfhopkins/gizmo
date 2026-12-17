@@ -642,6 +642,10 @@ struct HydroForceSpec
         for(int kv = 0; kv < 3; kv++) { add(dst.GravWorkTerm[kv], src.GravWorkTerm[kv]); }
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+#if defined(__HIP_DEVICE_COMPILE__)
+        /* Bound the live metal fields during the lane shuffle. */
+#pragma clang loop unroll(disable)
+#endif
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { add(dst.Dyield[k], src.Dyield[k]); }
 #endif
 #ifdef CHIMES_TURB_DIFF_IONS
@@ -678,6 +682,10 @@ struct HydroForceSpec
         add(dst.Face_DivVel_ForAdOps, src.Face_DivVel_ForAdOps);
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
         add(dst.DtCREgyNewInjectionFromShocks, src.DtCREgyNewInjectionFromShocks);
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && N_CR_PARTICLE_BINS > 2
+        /* Keep the spectral shuffles from holding every bin's source and destination in registers. */
+#pragma clang loop unroll(disable)
 #endif
         for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
             add(dst.DtCosmicRayEnergy[k], src.DtCosmicRayEnergy[k]);

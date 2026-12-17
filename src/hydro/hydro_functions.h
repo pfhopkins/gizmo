@@ -207,14 +207,6 @@ void hydro_accumulate_neighbor(
         kernel.vsig = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_vsig != nullptr) ? *substep_vsig : 0.0;
     }
 
-#ifdef COSMIC_RAY_FLUID
-    double CosmicRayPressure_j[N_CR_PARTICLE_BINS];
-    const double cr_inv_vol_j = (CellP[j].Mass > 0 && CellP[j].Density > 0) ? (CellP[j].Density / CellP[j].Mass) : 0.0;
-    for(k=0; k<N_CR_PARTICLE_BINS; k++) {
-        double ecr_j = CellP[j].CosmicRayEnergyPred[k];
-        CosmicRayPressure_j[k] = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
-    }
-#endif
     /* BPred_j declared unconditionally so nonideal_mhd can take it as a plain
        arg; zero-init when MAGNETIC is off (function body guards with MHD_NON_IDEAL
        which implies MAGNETIC, so the zero is never actually consumed). */
@@ -365,19 +357,12 @@ void hydro_accumulate_neighbor(
     int kernel_mode = 0;
     Vec3<double> face_velocity_jump = {}; /* velocity jump between the reconstructed face states (meshless methods) */
 
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
-#ifdef COSMIC_RAY_FLUID
-        for(k = 0; k < N_CR_PARTICLE_BINS; k++) {
-            Fluxes.CosmicRayPressure[k] = 0;
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-            Fluxes.CosmicRayAlfvenEnergy[k][0] = 0;
-            Fluxes.CosmicRayAlfvenEnergy[k][1] = 0;
-#endif
-        }
-#endif
-    } else {
+    if(substep_mode != HYDRO_PAIR_SUBSTEP_LATER) {
         memset(&Fluxes, 0, sizeof(struct Conserved_var_Riemann));
     }
+#if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_SPH)
+    bool has_mfv_mass_flux = false;
+#endif
 
 #ifndef HYDRO_SPH
     struct Input_vec_Riemann Riemann_vec;
@@ -396,10 +381,6 @@ void hydro_accumulate_neighbor(
                                 dt_hydrostep, magfluxv, resistivity_heatflux, Fluxes);
 #else
     {
-        const double *cr_pressure_j_ptr = nullptr;
-#ifdef COSMIC_RAY_FLUID
-        cr_pressure_j_ptr = CosmicRayPressure_j;
-#endif
         Vec3<MyDouble> particle_vel_j_for_core = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         particle_vel_j_for_core = ParticleVel_j;
@@ -413,10 +394,13 @@ void hydro_accumulate_neighbor(
                                          Particle_Size_i, Particle_Size_j, cnumcrit2,
                                          fac_magnetic_pressure, tensile_correction_factor,
                                          epsilon_entropic_eos_big, epsilon_entropic_eos_small,
-                                         cr_pressure_j_ptr,
                                          Face_Area_Vec, Face_Area_Norm,
                                          face_vel_i, face_vel_j, face_area_dot_vel,
-                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out,
+                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes,
+#if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
+                                         has_mfv_mass_flux,
+#endif
+                                         out,
                                          substep_first_no_riemann ? HYDRO_PAIR_SUBSTEP_LATER : substep_mode,
                                          TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_view, P_write, ghost_touches);
     }
@@ -441,6 +425,9 @@ void hydro_accumulate_neighbor(
 
 #ifdef FREEZE_HYDRO
     memset(&Fluxes, 0, sizeof(struct Conserved_var_Riemann));
+#if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_SPH)
+    has_mfv_mass_flux = false;
+#endif
 #endif
 
     /* SPH face setup (needs to come AFTER core solver for SPH mode) */
@@ -535,20 +522,20 @@ void hydro_accumulate_neighbor(
         riemann_S_M_val = Riemann_out.S_M;
         face_area_dot_vel_val = face_area_dot_vel;
 #endif
-        const double *cr_pressure_j_ptr = nullptr;
         const double *cr_inv_gamma_m1_ptr = nullptr;
-#ifdef COSMIC_RAY_FLUID
-        cr_pressure_j_ptr = CosmicRayPressure_j;
-#ifdef CRFLUID_EVOLVE_SPECTRUM
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM)
         cr_inv_gamma_m1_ptr = precomp.cr_inv_gamma_m1;
 #endif
+        const struct Conserved_var_Riemann *cr_advective_flux = nullptr;
+#if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_SPH)
+        if(has_mfv_mass_flux) { cr_advective_flux = &Fluxes; }
 #endif
         cosmic_ray_diffusion_compute_pair(local, j, P, CellP, VelPred_j, kernel,
                                           Face_Area_Vec, Face_Area_Norm, V_i, V_j,
                                           Particle_Size_i, Particle_Size_j,
                                           face_vel_i, face_vel_j,
                                           face_area_dot_vel_val, riemann_S_M_val,
-                                          cr_pressure_j_ptr, bhat, dt_hydrostep, Fluxes, out,
+                                          bhat, dt_hydrostep, cr_advective_flux, out,
                                           cr_inv_gamma_m1_ptr);
     }
     {
@@ -820,7 +807,7 @@ void hydro_accumulate_neighbor_substep_cached(
             Face_Area_Vec, geom.Face_Area_Norm, V_i, V_j,
             Particle_Size_i, geom.Particle_Size_j,
             geom.half_dfvel, 0.0, 0.0, 0.0,
-            nullptr, zero_bhat, dt_hydrostep, nullptr, out,
+            zero_bhat, dt_hydrostep, nullptr, out,
             cr_inv_gamma_m1, &pre);
     }
 #endif

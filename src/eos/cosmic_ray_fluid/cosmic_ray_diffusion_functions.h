@@ -5,7 +5,6 @@
  * guarded by COSMIC_RAY_FLUID so callers invoke unconditionally.
  *
  * Pure i-accumulation into:
- *   - Fluxes.CosmicRayPressure / CosmicRayAlfvenEnergy (Riemann workspace)
  *   - out.DtCosmicRayEnergy / DtCosmicRayAlfvenEnergy /
  *     DtCosmicRay_Number_in_Bin / Face_DivVel_ForAdOps /
  *     DtCREgyNewInjectionFromShocks
@@ -51,17 +50,16 @@ void cosmic_ray_diffusion_compute_pair_impl(
     double face_vel_diff,
     double face_area_dot_vel,
     double Riemann_S_M,
-    const double *CosmicRayPressure_j,
     const Vec3<double> &bhat,
     double dt_hydrostep,
-    struct Conserved_var_Riemann *Fluxes_ptr,
+    const struct Conserved_var_Riemann *Fluxes_ptr,
     OutT &out,
     const double *cr_inv_gamma_m1 = nullptr,
     const struct transport_pair_reciprocals *pre = nullptr)
 {
 #ifdef COSMIC_RAY_FLUID
     (void)VelPred_j; (void)kernel_vdotr2; (void)kernel_alfven2_i; (void)kernel_alfven2_j;
-    (void)face_vel_diff; (void)face_area_dot_vel; (void)Riemann_S_M; (void)bhat;
+    (void)face_vel_diff; (void)face_area_dot_vel; (void)Riemann_S_M; (void)bhat; (void)Fluxes_ptr;
     const double sqrtthreeinv = 1. / sqrt(3.0);
     const double cosmo_unit = All.cf_a3inv;
     const bool pair_valid = (local.Mass > 0) && (P[j].Mass > 0)
@@ -109,11 +107,43 @@ void cosmic_ray_diffusion_compute_pair_impl(
     }
 #endif
 
+    double cr_inv_vol_j = 0.0;
+    if constexpr (!CachedMode) {
+        cr_inv_vol_j = (CellP[j].Mass > 0 && CellP[j].Density > 0) ? (CellP[j].Density / CellP[j].Mass) : 0.0;
+    }
+
     for(int k_CRegy=0; k_CRegy<N_CR_PARTICLE_BINS; k_CRegy++)
     {
         double cr_flux_k = 0.0;
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+        double wave_flux[2] = {};
+#endif
+        const double ecr_j = CellP[j].CosmicRayEnergyPred[k_CRegy];
+        const double gamma_cr_m1 = GAMMA_COSMICRAY(k_CRegy) - 1.;
+        double pressure_j = 0.0;
         if constexpr (!CachedMode) {
-            cr_flux_k = Fluxes_ptr->CosmicRayPressure[k_CRegy];
+            pressure_j = (ecr_j > 0) ? (gamma_cr_m1 * ecr_j * cr_inv_vol_j) : 0.0;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_SPH)
+            /* Only a completed MFV solve supplies a mass flux. Keep the upwind
+             * pressure-to-energy conversion and its original operation order. */
+            if(Fluxes_ptr != nullptr) {
+                const double mass_flux = Fluxes_ptr->rho;
+                if(mass_flux < 0) {
+                    cr_flux_k = mass_flux * (local.CosmicRayPressure[k_CRegy] * V_i / (gamma_cr_m1 * local.Mass));
+                } else {
+                    cr_flux_k = mass_flux * (pressure_j * V_j / (gamma_cr_m1 * P[j].Mass));
+                }
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                for(int k=0; k<2; k++) {
+                    if(mass_flux < 0) {
+                        wave_flux[k] += local.CosmicRayAlfvenEnergy[k_CRegy][k] * mass_flux / local.Mass;
+                    } else {
+                        wave_flux[k] += CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][k] * mass_flux / P[j].Mass;
+                    }
+                }
+#endif
+            }
+#endif
         }
         if(pair_valid)
         {
@@ -129,21 +159,14 @@ void cosmic_ray_diffusion_compute_pair_impl(
                 }
                 double scalar_j;
                 if constexpr (CachedMode) {
-                    const double ecr_j = CellP[j].CosmicRayEnergyPred[k_CRegy];
-                    if(pre != nullptr) {
-                        scalar_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k_CRegy) - 1.) * ecr_j * pre->cr_inv_vol_j_phys) : 0.0;
-                    } else if(CosmicRayPressure_j != nullptr) {
-                        scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
-                    } else {
-                        scalar_j = 0.0;
-                    }
+                    scalar_j = (pre != nullptr && ecr_j > 0) ? (gamma_cr_m1 * ecr_j * pre->cr_inv_vol_j_phys) : 0.0;
                 } else {
-                    scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
+                    scalar_j = pressure_j * cosmo_unit;
                 }
                 double d_scalar = scalar_i - scalar_j;
                 double inv_gamma_cr_m1 = (cr_inv_gamma_m1 != nullptr)
                                          ? cr_inv_gamma_m1[k_CRegy]
-                                         : (1.0 / (GAMMA_COSMICRAY(k_CRegy) - 1.));
+                                         : (1.0 / gamma_cr_m1);
 
                 double cmag = 0., flux_norm_sq = 0.;
                 for(int k=0; k<3; k++) {
@@ -255,15 +278,12 @@ void cosmic_ray_diffusion_compute_pair_impl(
                     if(fabs(cmag) > thold_hll) { cmag = (cmag > 0) ? thold_hll : -thold_hll; }
                     cmag *= inv_dt;
                     cr_flux_k += cmag;
-                    if constexpr (!CachedMode) {
-                        Fluxes_ptr->CosmicRayPressure[k_CRegy] = cr_flux_k; /* on top of any advective flux from the Riemann solution (MFV) */
-                    }
                 }
 
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
                 if constexpr (!CachedMode) {
-                    Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k_j_to_i] += wave_flux_j_to_i * CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][k_j_to_i];
-                    Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j] += wave_flux_i_to_j * local.CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j];
+                    wave_flux[k_j_to_i] += wave_flux_j_to_i * CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][k_j_to_i];
+                    wave_flux[k_i_to_j] += wave_flux_i_to_j * local.CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j];
                 }
 #endif
             }
@@ -272,7 +292,7 @@ void cosmic_ray_diffusion_compute_pair_impl(
         out.DtCosmicRayEnergy[k_CRegy] += cr_flux_k;
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
         if constexpr (!CachedMode) {
-            for(int k=0; k<2; k++) { out.DtCosmicRayAlfvenEnergy[k_CRegy][k] += Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k]; }
+            for(int k=0; k<2; k++) { out.DtCosmicRayAlfvenEnergy[k_CRegy][k] += wave_flux[k]; }
         }
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
@@ -348,7 +368,7 @@ void cosmic_ray_diffusion_compute_pair_impl(
     (void)kernel_alfven2_i; (void)kernel_alfven2_j;
     (void)Face_Area_Vec; (void)Face_Area_Norm; (void)V_i; (void)V_j;
     (void)Particle_Size_i; (void)Particle_Size_j; (void)half_dfvel; (void)face_vel_diff;
-    (void)face_area_dot_vel; (void)Riemann_S_M; (void)CosmicRayPressure_j;
+    (void)face_area_dot_vel; (void)Riemann_S_M;
     (void)bhat; (void)dt_hydrostep; (void)Fluxes_ptr; (void)out;
     (void)cr_inv_gamma_m1; (void)pre;
 #endif /* COSMIC_RAY_FLUID */
@@ -369,10 +389,9 @@ void cosmic_ray_diffusion_compute_pair(
     double face_vel_i, double face_vel_j,
     double face_area_dot_vel,
     double Riemann_S_M,
-    const double *CosmicRayPressure_j,
     const Vec3<double> &bhat,
     double dt_hydrostep,
-    struct Conserved_var_Riemann &Fluxes,
+    const struct Conserved_var_Riemann *Fluxes_ptr,
     struct hydro_data_out &out,
     const double *cr_inv_gamma_m1 = nullptr)
 {
@@ -388,7 +407,7 @@ void cosmic_ray_diffusion_compute_pair(
         Particle_Size_i, Particle_Size_j,
         0.5 * fabs(face_vel_i - face_vel_j), face_vel_i - face_vel_j,
         face_area_dot_vel, Riemann_S_M,
-        CosmicRayPressure_j, bhat, dt_hydrostep, &Fluxes, out, cr_inv_gamma_m1);
+        bhat, dt_hydrostep, Fluxes_ptr, out, cr_inv_gamma_m1);
 }
 
 #endif /* COSMIC_RAY_DIFFUSION_FUNCTIONS_H */

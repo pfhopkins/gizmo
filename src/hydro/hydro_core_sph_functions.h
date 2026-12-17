@@ -49,15 +49,6 @@ void hydro_core_sph_compute_pair(
     kernel.dwk_ij = 0.5 * (kernel.dwk_i + kernel.dwk_j);
     double vdotr2_phys = kernel.vdotr2;
     if(All.ComovingIntegrationOn) { vdotr2_phys -= All.cf_hubble_a2 * r2; }
-#ifdef COSMIC_RAY_FLUID
-    for(k=0; k<N_CR_PARTICLE_BINS; k++) {
-        Fluxes.CosmicRayPressure[k] = 0;
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-        Fluxes.CosmicRayAlfvenEnergy[k][0] = Fluxes.CosmicRayAlfvenEnergy[k][1] = 0;
-#endif
-    }
-#endif
-
     double vi_dot_r, hfc, hfc_visc, hfc_i, hfc_j, hfc_dwk_i, hfc_dwk_j;
     double hfc_egy = 0, wt_corr_i = 1, wt_corr_j = 1;
 
