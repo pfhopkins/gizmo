@@ -4827,7 +4827,7 @@ static int gx_stride_ensure_dev_buf(char *&buf, size_t &cap, size_t need, const 
 static bool gx_plan_grow_wire(GhostPlanBuffers &wire, char *&buf, size_t &cap, size_t need, const char *label)
 {
     if(&wire == &g_stride_bufs) {return gx_stride_ensure_dev_buf(buf, cap, need, label);}
-    if(need <= cap) {return true;}
+    if(need == 0 || (buf && need <= cap)) {return true;}
     return gizmo_device_has_room(need, 0.5) && gizmo_gpu_grow_mpi_direct(buf, cap, need, label);
 }
 
@@ -5517,8 +5517,8 @@ static void gx_plan_preupload_device(GhostStridePlan &plan, GhostPlanBuffers &wi
             if(nr > max_recv) {max_recv = nr;}
         }
         if(max_send > 0) {
-            (void)gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap,
-                                           (size_t)max_send * plan.max_rec_bytes, "gx_stride_dev_sbuf");
+            (void)gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap,
+                                    (size_t)max_send * plan.max_rec_bytes, "gx_stride_dev_sbuf");
         }
         if(max_recv > 0 && gizmo_controlled_stop_local_reason() == NULL) {
             int recv_slot_idx = -1;
@@ -5738,8 +5738,8 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
     int slot = -1;
     if(ns) {
         gx_corridor_wire_require(rec.pack_device && rec.pack_device(nullptr, nullptr, 0, rb) > 0
-                                 && gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap, (size_t)ns * rb,
-                                                             "gx_corridor_direct_send"),
+                                 && gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap, (size_t)ns * rb,
+                                                      "gx_corridor_direct_send"),
                                  "corridor could not reserve the GPU-direct send slab");
     }
     if(nr) {
@@ -5911,8 +5911,8 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         char *dev_recv_buf = nullptr;
         if(use_dev_send) {
             const int ok = gpu_mpi_on
-                ? gx_stride_ensure_dev_buf(wire.d_send_buf, wire.d_send_cap,
-                                           (size_t)tot_send * rb, "gx_stride_dev_sbuf")
+                ? (int)gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap,
+                                         (size_t)tot_send * rb, "gx_stride_dev_sbuf")
                 : gx_stride_ensure_stage_dev_buf(wire.d_stage_send_buf, wire.d_stage_send_cap,
                                                  (size_t)tot_send * rb, "gx_stride_stage_sbuf");
             if(ok) {dev_send_buf = gpu_mpi_on ? wire.d_send_buf : wire.d_stage_send_buf;}
@@ -6648,7 +6648,8 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
     if(use_dev_send) {
         const size_t sbytes = (size_t)tot_send * rb;
         const size_t sidx_b = (size_t)tot_send * sizeof(int);
-        if(gx_stride_ensure_dev_buf(g_corridor_bufs.d_send_buf, g_corridor_bufs.d_send_cap, sbytes, "gx_stride_dev_sbuf")) {
+        if(gx_plan_grow_wire(g_corridor_bufs, g_corridor_bufs.d_send_buf, g_corridor_bufs.d_send_cap,
+                             sbytes, "gx_stride_dev_sbuf")) {
             d_sbuf = g_corridor_bufs.d_send_buf;
         } else {
             const size_t fresh_s = sbytes > g_forward_mpi_bufs.d_send_cap ? sbytes : 0;

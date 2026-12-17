@@ -5054,7 +5054,8 @@ int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf,
     const size_t expected_rb = transport_substep_ghost_record_bytes_ssot();
     if(expected_rb == 0 || rb != expected_rb
        || gizmo_gpu_default_space_is_host()
-       || gizmo_particle_storage_is_device_resident() == 0) {
+       || gizmo_particle_storage_is_device_resident() == 0
+       || !gizmo_gpu_memory_is_host_coherent()) {
         return 0;
     }
     if(!d_slots && !d_buf && n == 0) {return 1;}
@@ -5099,7 +5100,8 @@ int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char
     const size_t expected_rb = transport_substep_ghost_record_bytes_ssot();
     if(expected_rb == 0 || rb != expected_rb
        || gizmo_gpu_default_space_is_host()
-       || gizmo_particle_storage_is_device_resident() == 0) {
+       || gizmo_particle_storage_is_device_resident() == 0
+       || !gizmo_gpu_memory_is_host_coherent()) {
         return 0;
     }
     if(n == -2) {return 1;}
@@ -5139,7 +5141,8 @@ int transport_gradient_ghost_pack_device(const int *d_slots, char *d_buf, int n,
     const size_t expected_rb = transport_gradient_ghost_record_bytes_ssot();
     if(expected_rb == 0 || rb != expected_rb
        || gizmo_gpu_default_space_is_host()
-       || gizmo_particle_storage_is_device_resident() == 0) {
+       || gizmo_particle_storage_is_device_resident() == 0
+       || !gizmo_gpu_memory_is_host_coherent()) {
         return 0;
     }
     if(!d_slots && !d_buf && n == 0) {return 1;}
@@ -5184,7 +5187,8 @@ int transport_gradient_ghost_unpack_device(const int *d_slots, const char *d_buf
     const size_t expected_rb = transport_gradient_ghost_record_bytes_ssot();
     if(expected_rb == 0 || rb != expected_rb
        || gizmo_gpu_default_space_is_host()
-       || gizmo_particle_storage_is_device_resident() == 0) {
+       || gizmo_particle_storage_is_device_resident() == 0
+       || !gizmo_gpu_memory_is_host_coherent()) {
         return 0;
     }
     if(n == -2) {return 1;}
