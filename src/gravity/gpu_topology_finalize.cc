@@ -454,7 +454,7 @@ static int shared_tracked_covers(const void *ptr, size_t bytes)
  * this -- it stays with the device and the next kernel's own check reports it. */
 static hipError_t shared_prefetch(void *ptr, size_t bytes, int destination)
 {
-    const hipError_t rc = hipMemPrefetchAsync(ptr, bytes, destination, 0);
+    const hipError_t rc = hipMemPrefetchAsync(ptr, bytes, destination, Kokkos::DefaultExecutionSpace().hip_stream());
     if(rc != hipSuccess) {(void) hipGetLastError();}
     return rc;
 }
@@ -501,7 +501,7 @@ extern "C" void gizmo_gpu_prepare_shared_for_free_sync(void)
     /* Waits for the queued migrations, and -- after a refused one too, whose error was cleared -- for any
        device work still using the blocks, reporting an earlier asynchronous device error through the
        check every kernel launch uses rather than dropping it. */
-    if(hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while releasing a tree block)", 0);}
+    if(hipStreamSynchronize(Kokkos::DefaultExecutionSpace().hip_stream()) != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while releasing a tree block)", 0);}
 #endif
 }
 
@@ -549,7 +549,7 @@ extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, co
     /* Waits for the migration, and after any call at all -- a refused one included, whose error was
        cleared -- reports an earlier asynchronous device error through the check every kernel launch
        uses, rather than leaving it to surface later against an innocent kernel. */
-    if(attempted && hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0);}
+    if(attempted && hipStreamSynchronize(Kokkos::DefaultExecutionSpace().hip_stream()) != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0);}
 #else
     (void) n; (void) ptrs; (void) bytes; (void) what;
 #endif

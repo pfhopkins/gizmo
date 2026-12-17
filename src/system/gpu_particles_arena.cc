@@ -906,8 +906,13 @@ static int system_particle_release(void *ptr)
 }
 #endif
 
-#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) && defined(ML_NEURAL_POTENTIAL)
-static void device_shared_issued_record(void *p, size_t nbytes);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+static bool device_shared_issued_record(void *p, size_t nbytes, bool direct_cuda_managed, const char *label);
+#endif
+#if defined(KOKKOS_ENABLE_CUDA)
+static int cuda_shared_direct_enabled(void);
+static void *shared_alloc_direct_uvm(size_t nbytes, const char *label);
+static void shared_free_direct_uvm(void *ptr, size_t nbytes, const char *label);
 #endif
 
 extern "C" void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_from, const char *label, size_t particle_arena_bytes)
@@ -933,15 +938,33 @@ extern "C" void *gpu_particles_uvm_alloc_zero_tail(size_t nbytes, size_t zero_fr
         return sp;
     }
 #endif
-    /* kokkos_malloc THROWS on host-OOM; catch -> NULL so the caller's NULL-check
-       (allocate.cc alloc_fail_local) fires instead of a hard terminate. The label
-       names the buffer in the Kokkos allocation stream and any future OOM message. */
+    /* Allocate SharedSpace storage cleanly without throwing across C-ABI boundaries.
+       On CUDA GPUs with concurrentManagedAccess == 1 (Pascal+), Kokkos::CudaUVMSpace::impl_allocate
+       still executes Kokkos::Cuda::impl_static_fence() (global cudaDeviceSynchronize) before and
+       after cudaMallocManaged(); calling cudaMallocManaged directly and forwarding Kokkos::Tools
+       allocation telemetry preserves identical UVM semantics and memory-ledger visibility without
+       stalling concurrent secondary streams (S0-06). Callers of gpu_particles_uvm_alloc* pair
+       exclusively with gpu_particles_uvm_free() -> gizmo_gpu_free_shared(). */
+    const char *eff_label = label ? label : "particle_soa_unlabeled";
     void *p = NULL;
-    try { p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label ? label : "particle_soa_unlabeled", nbytes); }
-    catch(const std::exception &) { return NULL; }
+    bool direct_uvm = false;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if(cuda_shared_direct_enabled()) {
+        p = shared_alloc_direct_uvm(nbytes, eff_label);
+        direct_uvm = (p != NULL);
+    } else
+#endif
+    {
+        try { p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(eff_label, nbytes); }
+        catch(const std::exception &) { return NULL; }
+    }
     if(p) {
-#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) && defined(ML_NEURAL_POTENTIAL)
-        device_shared_issued_record(p, nbytes);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        if(!device_shared_issued_record(p, nbytes, direct_uvm, eff_label)) {
+#if defined(KOKKOS_ENABLE_CUDA)
+            if(direct_uvm) { shared_free_direct_uvm(p, nbytes, eff_label); return NULL; }
+#endif
+        }
 #endif
         particle_storage_apply_placement(p, nbytes, particle_arena_bytes);
         const size_t zstart = (zero_from < nbytes) ? zero_from : nbytes;
@@ -1059,8 +1082,8 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
             catch(const std::exception &) {}
         }
     }
-#if (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)) && defined(ML_NEURAL_POTENTIAL)
-    if(p) {device_shared_issued_record(p, nbytes);}
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if(p) {(void)device_shared_issued_record(p, nbytes, false, label);}
 #endif
     return p;
 }
@@ -1142,13 +1165,18 @@ static std::unordered_map<void *, int> g_device_cache_issued;   /* block -> size
 static size_t g_device_cache_issued_bytes = 0;
 static std::vector<void *> g_device_cache_kept[DEVICE_CACHE_CLASSES];
 static size_t g_device_cache_kept_bytes = 0;
+struct SharedIssuedMeta {
+    size_t bytes = 0;
+    bool direct_cuda_managed = false;
+    char label[48] = {0};
+};
+static std::unordered_map<void *, SharedIssuedMeta> g_shared_issued; /* tracked SharedSpace blocks */
+static size_t g_shared_issued_bytes = 0;
 #ifdef ML_NEURAL_POTENTIAL
 static std::unordered_map<void *, size_t> g_device_large_issued; /* non-cached large device blocks -> requested bytes */
 static size_t g_device_large_issued_bytes = 0;
-static std::unordered_map<void *, size_t> g_shared_issued;       /* tracked SharedSpace blocks -> requested bytes */
-static size_t g_shared_issued_bytes = 0;
 static std::vector<std::pair<void *, size_t>> g_device_deferred_frees; /* unfenced device frees deferred while ML bg stream busy */
-static std::vector<std::pair<void *, size_t>> g_shared_deferred_frees; /* unfenced SharedSpace frees deferred while ML bg stream busy */
+static std::vector<std::pair<void *, SharedIssuedMeta>> g_shared_deferred_frees; /* unfenced SharedSpace frees deferred while ML bg stream busy */
 static size_t g_device_deferred_bytes = 0;
 static size_t g_device_reserved_deferral_cap = 0; /* per-quantum reserved deferral cap pinned at dispatch admission (<= rank_hbm/4) */
 static int g_device_ml_hooks_registered = 0;
@@ -1182,6 +1210,98 @@ static void device_cache_issued_set_locked(void *p, int c)
         device_cache_issued_erase_locked(p);
     }
 }
+static void device_shared_issued_erase_locked(void *p)
+{
+    auto it = g_shared_issued.find(p);
+    if(it != g_shared_issued.end()) {
+        const size_t b = it->second.bytes;
+        g_shared_issued_bytes = (g_shared_issued_bytes >= b) ? (g_shared_issued_bytes - b) : 0u;
+        g_shared_issued.erase(it);
+    }
+}
+static bool device_shared_issued_set_locked(void *p, size_t nbytes, bool direct_cuda_managed, const char *label)
+{
+    device_shared_issued_erase_locked(p);
+    SharedIssuedMeta meta;
+    meta.bytes = nbytes;
+    meta.direct_cuda_managed = direct_cuda_managed;
+    if(label && label[0]) {
+        strncpy(meta.label, label, sizeof(meta.label) - 1);
+        meta.label[sizeof(meta.label) - 1] = '\0';
+    }
+    try {
+        g_shared_issued[p] = meta;
+        g_shared_issued_bytes += nbytes;
+        return true;
+    } catch(const std::bad_alloc &) {
+        device_shared_issued_erase_locked(p);
+        return false;
+    }
+}
+#ifdef ML_NEURAL_POTENTIAL
+static void device_cache_register_ml_hooks(void);
+#endif
+static bool device_shared_issued_record(void *p, size_t nbytes, bool direct_cuda_managed, const char *label)
+{
+    if(!p) {return true;}
+#ifdef ML_NEURAL_POTENTIAL
+    device_cache_register_ml_hooks();
+#endif
+    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+    return device_shared_issued_set_locked(p, nbytes, direct_cuda_managed, label);
+}
+#if defined(KOKKOS_ENABLE_CUDA)
+static int cuda_shared_direct_enabled(void)
+{
+    static int cached = -1;
+    if(cached < 0) {
+        int dev = 0, cma = 0;
+        if(cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&cma, cudaDevAttrConcurrentManagedAccess, dev) == cudaSuccess &&
+           cma != 0) {
+            cached = 1;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached;
+}
+static void *shared_alloc_direct_uvm(size_t nbytes, const char *label)
+{
+    if(nbytes == 0) {return NULL;}
+    void *p = NULL;
+    const cudaError_t err = cudaMallocManaged(&p, nbytes, cudaMemAttachGlobal);
+    if(err != cudaSuccess || !p) {
+        (void)cudaGetLastError();
+        return NULL;
+    }
+    const std::string lbl(label && label[0] ? label : "no-label");
+    Kokkos::Tools::allocateData(Kokkos::Tools::make_space_handle(GIZMO_KOKKOS_SHARED_SPACE::name()),
+                                lbl, p, (uint64_t)nbytes);
+    return p;
+}
+static void shared_free_direct_uvm(void *ptr, size_t nbytes, const char *label)
+{
+    if(!ptr) {return;}
+    const std::string lbl(label && label[0] ? label : "no-label");
+    Kokkos::Tools::deallocateData(Kokkos::Tools::make_space_handle(GIZMO_KOKKOS_SHARED_SPACE::name()),
+                                  lbl, ptr, (uint64_t)nbytes);
+    (void)cudaFree(ptr);
+}
+#endif
+static void shared_free_plain(void *ptr, const SharedIssuedMeta &meta, bool had_meta)
+{
+    if(!ptr) {return;}
+#if defined(KOKKOS_ENABLE_CUDA)
+    if(had_meta && meta.direct_cuda_managed) {
+        shared_free_direct_uvm(ptr, meta.bytes, meta.label);
+        return;
+    }
+#else
+    (void)meta; (void)had_meta;
+#endif
+    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
+}
 #ifdef ML_NEURAL_POTENTIAL
 static void device_large_issued_erase_locked(void *p)
 {
@@ -1202,33 +1322,6 @@ static void device_large_issued_set_locked(void *p, size_t nbytes)
         device_large_issued_erase_locked(p);
     }
 }
-static void device_shared_issued_erase_locked(void *p)
-{
-    auto it = g_shared_issued.find(p);
-    if(it != g_shared_issued.end()) {
-        const size_t b = it->second;
-        g_shared_issued_bytes = (g_shared_issued_bytes >= b) ? (g_shared_issued_bytes - b) : 0u;
-        g_shared_issued.erase(it);
-    }
-}
-static void device_shared_issued_set_locked(void *p, size_t nbytes)
-{
-    device_shared_issued_erase_locked(p);
-    try {
-        g_shared_issued[p] = nbytes;
-        g_shared_issued_bytes += nbytes;
-    } catch(const std::bad_alloc &) {
-        device_shared_issued_erase_locked(p);
-    }
-}
-static void device_cache_register_ml_hooks(void);
-static void device_shared_issued_record(void *p, size_t nbytes)
-{
-    if(!p) {return;}
-    device_cache_register_ml_hooks();
-    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-    device_shared_issued_set_locked(p, nbytes);
-}
 static size_t device_deferral_rank_hbm_bytes(size_t tot_b)
 {
     int n_devs = 1;
@@ -1241,7 +1334,7 @@ static size_t device_deferral_rank_hbm_bytes(size_t tot_b)
     const int ranks_per_gpu = std::max(1, (node_ranks + n_devs - 1) / n_devs);
     return tot_b / (size_t)ranks_per_gpu;
 }
-static bool device_try_defer_free_locked(void *ptr, size_t blk_bytes, bool is_shared,
+static bool device_try_defer_free_locked(void *ptr, size_t blk_bytes,
                                          size_t rank_hbm, size_t cur_cap)
 {
     const size_t hard_cap = rank_hbm / 4u;
@@ -1252,8 +1345,26 @@ static bool device_try_defer_free_locked(void *ptr, size_t blk_bytes, bool is_sh
         return false;
     }
     try {
-        if(is_shared) {g_shared_deferred_frees.push_back(std::make_pair(ptr, blk_bytes));}
-        else          {g_device_deferred_frees.push_back(std::make_pair(ptr, blk_bytes));}
+        g_device_deferred_frees.push_back(std::make_pair(ptr, blk_bytes));
+        g_device_deferred_bytes += blk_bytes;
+        return true;
+    } catch(const std::bad_alloc &) {
+        return false;
+    }
+}
+static bool device_try_defer_shared_free_locked(void *ptr, const SharedIssuedMeta &meta,
+                                                size_t rank_hbm, size_t cur_cap)
+{
+    const size_t blk_bytes = meta.bytes;
+    const size_t hard_cap = rank_hbm / 4u;
+    const size_t reserved_cap = std::min(hard_cap, g_device_reserved_deferral_cap);
+    const size_t eff_cap = std::max(cur_cap, reserved_cap);
+    if(g_device_cache_closed || eff_cap == 0u ||
+       blk_bytes > eff_cap || g_device_deferred_bytes > eff_cap - blk_bytes) {
+        return false;
+    }
+    try {
+        g_shared_deferred_frees.push_back(std::make_pair(ptr, meta));
         g_device_deferred_bytes += blk_bytes;
         return true;
     } catch(const std::bad_alloc &) {
@@ -1288,18 +1399,19 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
 extern "C" void gizmo_gpu_free_shared(void *ptr)
 {
     if(!ptr) {return;}
-#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
-    size_t shared_bytes = 0;
+#if defined(DEVICE_CACHE_ENABLED)
+    SharedIssuedMeta meta;
     bool was_tracked = false;
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         auto sit = g_shared_issued.find(ptr);
         if(sit != g_shared_issued.end()) {
-            shared_bytes = sit->second;
+            meta = sit->second;
             was_tracked = true;
             device_shared_issued_erase_locked(ptr);
         }
     }
+#ifdef ML_NEURAL_POTENTIAL
     if(was_tracked && ml_engine_bg_stream_is_busy()) {
         size_t free_b = 0, tot_b = 0;
         const bool have_mem = (gizmo_gpu_device_memory(&free_b, &tot_b) != 0 && tot_b > 0);
@@ -1309,7 +1421,7 @@ extern "C" void gizmo_gpu_free_shared(void *ptr)
             bool deferred = false;
             {
                 std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-                deferred = device_try_defer_free_locked(ptr, shared_bytes, true, rank_hbm, cur_cap);
+                deferred = device_try_defer_shared_free_locked(ptr, meta, rank_hbm, cur_cap);
             }
             if(deferred) {
                 device_cache_register_ml_hooks();
@@ -1318,7 +1430,10 @@ extern "C" void gizmo_gpu_free_shared(void *ptr)
         }
     }
 #endif
+    shared_free_plain(ptr, meta, was_tracked);
+#else
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
+#endif
 }
 
 /* Drain every kept block back to the device; returns 1 if any cached block was freed. */
@@ -1329,7 +1444,7 @@ static int device_cache_drain_any(void)
     std::vector<void *> local_kept[DEVICE_CACHE_CLASSES];
 #ifdef ML_NEURAL_POTENTIAL
     std::vector<std::pair<void *, size_t>> local_deferred;
-    std::vector<std::pair<void *, size_t>> local_shared_deferred;
+    std::vector<std::pair<void *, SharedIssuedMeta>> local_shared_deferred;
 #endif
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
@@ -1357,7 +1472,7 @@ static int device_cache_drain_any(void)
         if(entry.first) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(entry.first);}
     }
     for(const auto &entry : local_shared_deferred) {
-        if(entry.first) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(entry.first);}
+        if(entry.first) {shared_free_plain(entry.first, entry.second, true);}
     }
 #endif
     return drained;
@@ -1372,7 +1487,7 @@ extern "C" void gizmo_gpu_device_deferred_drain_if_idle(void)
 #if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
     if(ml_engine_bg_stream_is_busy()) {return;}
     std::vector<std::pair<void *, size_t>> local_deferred;
-    std::vector<std::pair<void *, size_t>> local_shared_deferred;
+    std::vector<std::pair<void *, SharedIssuedMeta>> local_shared_deferred;
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         g_device_reserved_deferral_cap = 0;
@@ -1385,7 +1500,7 @@ extern "C" void gizmo_gpu_device_deferred_drain_if_idle(void)
         if(entry.first) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(entry.first);}
     }
     for(const auto &entry : local_shared_deferred) {
-        if(entry.first) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(entry.first);}
+        if(entry.first) {shared_free_plain(entry.first, entry.second, true);}
     }
 #endif
 }
@@ -1457,7 +1572,7 @@ extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
     const size_t overflow_possible = (g_device_cache_issued_bytes > DEVICE_CACHE_CAP)
                                    ? (g_device_cache_issued_bytes - DEVICE_CACHE_CAP) : 0u;
     const size_t live_retire_b = g_device_large_issued_bytes + g_shared_issued_bytes + overflow_possible;
-    const size_t peak_growth_b = g_device_large_issued_bytes;
+    const size_t peak_growth_b = g_device_large_issued_bytes + g_shared_issued_bytes;
     const size_t min_free_floor = tot_b / 6u;
     if(free_b <= min_free_floor || free_b - min_free_floor <= peak_growth_b) {return 0;}
     const size_t free_after_growth = free_b - peak_growth_b;
@@ -1632,7 +1747,7 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
                 bool deferred = false;
                 {
                     std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-                    deferred = device_try_defer_free_locked(ptr, large_bytes, false, rank_hbm, cur_cap);
+                    deferred = device_try_defer_free_locked(ptr, large_bytes, rank_hbm, cur_cap);
                 }
                 if(deferred) {
                     device_cache_register_ml_hooks();
