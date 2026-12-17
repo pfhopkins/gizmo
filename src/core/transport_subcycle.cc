@@ -89,6 +89,7 @@ extern bool transport_level_gpu_sort_rows(const int *, int, int *, int64_t *, in
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
 extern void transport_subcycle_gpu_finish_setup(void);
 #endif
+extern void transport_substep_kick_report_causal_window(unsigned long long topo_calls);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
@@ -678,6 +679,7 @@ void transport_subcycle_finish_topology(void)
     transport_subcycle_topo_diag_print();
     ghost_refresh_stride_plan_print_diag(g_tsub_diag_topo_calls, g_tsub_diag_topo_smooth_rounds);
     ghost_refresh_stride_plan_report_balance_window();
+    transport_substep_kick_report_causal_window(g_tsub_diag_topo_calls);
 }
 
 /* ======================================================================================== */
