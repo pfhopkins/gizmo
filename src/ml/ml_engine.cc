@@ -4582,9 +4582,11 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
         /* Verify restored device-resident MlModelMeta enforces OOD bounds BEFORE republish (Codex P2-1). */
         {
             const ExecSpace fg;
-            ml_arena::DualBuf1D<double>  q_in;  q_in.ensure_exact(2 * sp.arch.in_dim, "ml_s07_rst_in");
-            ml_arena::DualBuf1D<double>  q_out; q_out.ensure_exact(2 * sp.arch.raw_out_dim, "ml_s07_rst_out");
-            ml_arena::DualBuf1D<uint8_t> q_ood; q_ood.ensure_exact(2, "ml_s07_rst_ood");
+            ml_arena::DeviceBuf1D<double>  q_in, q_out;
+            ml_arena::DeviceBuf1D<uint8_t> q_ood;
+            q_in.ensure(2 * sp.arch.in_dim, "ml_s07_rst_in_d", "ml_s07_rst_in_h", 16);
+            q_out.ensure(2 * std::max(4, sp.arch.raw_out_dim), "ml_s07_rst_out_d", "ml_s07_rst_out_h", 16);
+            q_ood.ensure(2, "ml_s07_rst_ood_d", "ml_s07_rst_ood_h", 16);
             for(int d = 0; d < sp.arch.in_dim; d++) {
                 q_in.h(d) = 0.0;                  /* inside [-1, 1] */
                 q_in.h(sp.arch.in_dim + d) = 5.0; /* outside [-1, 1] */
