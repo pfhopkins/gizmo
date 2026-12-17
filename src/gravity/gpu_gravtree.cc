@@ -3555,9 +3555,15 @@ static int gpu_gravtree_walk_packets(const gpu_grav_walk_ctx_t &ctx, const int *
                                      int *d_fail_by_reason)
 {
     if(gpu_grav_coop_first_row(n_cand) >= 0) {
-        /* Give a sparse rank up to eight times as many independent teams.
-         * Each team traverses only its own target's accepted subtrees. */
-        if(!gizmo_gpu_default_space_is_host() && n_cand <= 256 &&
+        /* A HIP wavefront per target supplies more independent teams on sparse
+         * ranks: 512 targets in eight-member packets launch only 64 teams,
+         * fewer than the CUs on an MI250X GCD. Keep the device lane budget. */
+#if defined(KOKKOS_ENABLE_HIP)
+        constexpr int single_team_limit = 1024;
+#else
+        constexpr int single_team_limit = 256;
+#endif
+        if(!gizmo_gpu_default_space_is_host() && n_cand <= single_team_limit &&
            (long long) n_cand * GRAV_COOP_MAX_LANES_PER_TARGET <= gizmo_gpu_lane_count() &&
            gpu_gravtree_walk_packets_as<GravPacketSingleTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
                                                                     d_fail_by_reason, "gravtree_walk_packets_single") == 0) {
@@ -3889,7 +3895,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
         }
     }
     #endif
-    long long grav_est_total_ia = 0;
     if(scratch_rows == 0) {
     /* Select the particles this walk will actually cover BEFORE any device work: a step that
      * turns out to walk nothing, or that is small enough to be cheaper on the host, must not pay
@@ -4121,7 +4126,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
      * num_active candidates instead of rescanning all of ActiveParticleList. */
     if(gravity_walk_route_to_host_ex(idx_host, num_active)) {if(idx_host) {myfree(idx_host);} return 0;}
     g_grav_host_cand_pos.clear();
-    grav_est_total_ia = gravity_walk_estimate_work(idx_host, num_active, NULL);
 
     /* Restore ascending particle-index (= Peano-Hilbert spatial) order for device walks so
      * adjacent GPU warp lanes share tree paths and L1/L2 cache lines without disturbing
@@ -4248,8 +4252,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     int          *d_strag_count    = (int *) (scratch_block + scratch.strag_count);
     if(idx_host) {
         memcpy(d_idx, idx_host, num_active * sizeof(int));
-    } else if(num_active > 256 && 64LL * num_active < NumPart) {
-        grav_est_total_ia = gravity_walk_estimate_work(d_idx, num_active, nullptr);
     }
     memset(d_failed, 0, num_active * sizeof(int));
     memset(d_fail_by_reason, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
@@ -4299,7 +4301,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     const bool want_leaf_pack =
         (gizmo_gpu_default_space_is_host() == 0 && num_active >= leaf_pack_min_active && NumPart > 0 &&
          (((long long) num_active * 64LL >= (long long) NumPart) ||
-          (grav_est_total_ia >= leaf_pack_work_mult * (long long) NumPart)));
+          (gravity_walk_estimate_work(idx_host ? idx_host : d_idx, num_active, nullptr)
+           >= leaf_pack_work_mult * (long long) NumPart)));
 
     bool use_lazy_source = false;
 #if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
@@ -4780,9 +4783,14 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
      * reduces it across ranks and decides collectively whether to rebuild and redo, or stop. */
     gpu_grav_flush_shortfall_nodes();
 
-    /* Scatter successes back to host; copy RT CellP fields from device mirror */
+    /* Commit each successful target once. The active list contains distinct
+     * particle indices, so result fields and interaction history are disjoint. */
     int nsucceeded = 0;
     double costtotal_added = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:nsucceeded,costtotal_added) \
+    if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, num_active))
+#endif
     for(int a = 0; a < num_active; a++) {
         int i = d_idx[a];
         if(!d_failed[a]) {

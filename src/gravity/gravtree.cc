@@ -111,7 +111,10 @@ static void gravity_walk_workspace_allocate(int host_candidates)
     GravWalkThreadBytes = GravWalkBatchBytes + ((GravWalkPacketCap > 0) ? force_treewalk_workspace_bytes_per_thread(GravWalkPacketCap) : 0);
     GravWalkWorkspace = (char *) mymalloc("GravWalkWorkspace", (size_t) maxThreads * GravWalkThreadBytes);
 }
-static void gravity_walk_workspace_free(void) {myfree(GravWalkWorkspace); GravWalkWorkspace = NULL;}
+static void gravity_walk_workspace_free(void)
+{
+    if(GravWalkWorkspace) {myfree(GravWalkWorkspace); GravWalkWorkspace = NULL;}
+}
 
 
 /*! This function computes the gravitational forces for all active elements. If needed, a new tree is constructed, otherwise the dynamically updated
@@ -634,7 +637,7 @@ gravity_walk_attempt:
                 }
             }
         }
-        gravity_walk_workspace_allocate(host_candidates);
+        if(GravPrimaryLoopLen > 0) {gravity_walk_workspace_allocate(host_candidates);}
         if(Ewald_iter > 0 || (host_candidates > 0 && let_foreign_aos_is_lazy() && !gpu_gravity_tree_soa())) {
             let_ensure_foreign_aos_materialized();
         }
@@ -643,11 +646,15 @@ gravity_walk_attempt:
             iter++;
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
-            /* The host walk (force_treeevaluate, and the Ewald correction) reads the LOCAL node arrays for this rank's
-             * own host candidates only (the export round-trip is retired, below), so the lease is taken just before it
-             * runs: an all-device step never materializes the AoS.  O(1) once current; on a failed lease the walk is
-             * skipped and the poll below drains the requested stop. */
-            if(NextParticle < GravPrimaryLoopLen && !gpu_gravity_tree_ensure_host_aos("gravtree_host_walk")) {
+            /* The compact gravity view covers both local and imported nodes.
+             * Lease the canonical node arrays before entering OpenMP when that
+             * view is unavailable or the primary walk needs AoS dust mass. */
+            bool have_host_node_view = grav_host_tree_view_if_ready() != nullptr;
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+            if(Ewald_iter == 0) {have_host_node_view = false;}
+#endif
+            if(NextParticle < GravPrimaryLoopLen && !have_host_node_view &&
+               !gpu_gravity_tree_ensure_host_aos("gravtree_host_walk")) {
                 NextParticle = GravPrimaryLoopLen;
             }
             if(NextParticle < GravPrimaryLoopLen) {
