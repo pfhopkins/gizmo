@@ -735,7 +735,8 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label);   /* 
 extern "C" void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what); /* preferred-location + other-side-accessed hint for managed buffers (0=none, 1=host, 2=device) */
 extern "C" void  gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what);         /* device-preferred + host-mapped hint for managed buffers */
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* device-only memory */
-extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* host memory obtained through Kokkos */
+extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* aligned host memory tracked in HostSpace telemetry without cross-stream Kokkos::fence */
+extern "C" void  gizmo_gpu_free_host(void *ptr);                             /* releases gizmo_gpu_alloc_host memory */
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */
 extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                            /* releases gizmo_gpu_alloc_pinned_host memory */
 extern "C" void  gizmo_gpu_free_shared(void *ptr);                                              /* releases gizmo_gpu_alloc_shared memory */

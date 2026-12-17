@@ -362,7 +362,7 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
     if(seg->d_slot_of) {gizmo_gpu_free_device_unfenced(seg->d_slot_of);}
     if(seg->d_level_nodes) {gizmo_gpu_free_device_unfenced(seg->d_level_nodes);}
     if(seg->d_shear_folds) {gizmo_gpu_free_device_unfenced(seg->d_shear_folds);}
-    if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
+    if(seg->h_level_offsets) {gizmo_gpu_free_host(seg->h_level_offsets);}
     if(seg->looseness) {gizmo_gpu_free_shared(seg->looseness);}
     if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion();}
     if(seg->dirty_handle >= 0) {gpu_dirty_tracker_unregister(seg->dirty_handle);}

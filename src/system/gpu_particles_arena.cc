@@ -1061,6 +1061,9 @@ extern "C" int gizmo_particle_storage_is_host_resident(void)
    call site into a different bucket. */
 extern "C" void gizmo_gpu_device_cache_drain(void);
 static int device_cache_drain_any(void);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+static void device_note_pressure_drain(void);
+#endif
 
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
@@ -1088,8 +1091,8 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
-#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
-        {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_pressure_drains++;}
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        device_note_pressure_drain();
 #endif
         if(trimmed)
         {
@@ -1206,6 +1209,13 @@ static unsigned long long g_device_pressure_drains = 0; /* count of synchronous 
 static int g_device_ml_hooks_registered = 0;
 #endif
 static int    g_device_cache_closed = 0;   /* after the release at teardown: pass through */
+static void device_note_pressure_drain(void)
+{
+#ifdef ML_NEURAL_POTENTIAL
+    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+    g_device_pressure_drains++;
+#endif
+}
 
 static int device_cache_class(size_t nbytes)
 {
@@ -1410,8 +1420,8 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
         trimmed |= transport_substep_geom_pool_trim_if_idle();
         trimmed |= gpu_let_install_ring_trim_if_idle();
         trimmed |= device_cache_drain_any();
-#if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
-        {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_pressure_drains++;}
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        device_note_pressure_drain();
 #endif
         if(trimmed)
         {
@@ -2268,19 +2278,68 @@ extern "C" int gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src
     return 1;
 }
 
+struct HostIssuedMeta {
+    size_t bytes = 0;
+    char label[48] = {0};
+};
+static std::mutex g_host_issued_mutex;
+static std::unordered_map<void *, HostIssuedMeta> g_host_issued;
+
+/* Aligned host allocation tracked in Kokkos::HostSpace telemetry WITHOUT calling
+ * Kokkos::HostSpace::deallocate(), which in Kokkos 4.7 invokes a global Kokkos::fence()
+ * across all GPU streams (stalling concurrent secondary streams such as ML training, S0-06). */
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label)
 {
-    try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
-                       : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
-    catch(const std::exception &) {
-        if(particle_staging_pool_trim_if_idle())
-        {
-            try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
-                               : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
-            catch(const std::exception &) {}
-        }
+    if(nbytes == 0) {return NULL;}
+    auto try_alloc = [nbytes]() -> void * {
+        void *p = NULL;
+        if(posix_memalign(&p, 64, nbytes) != 0) {return NULL;}
+        return p;
+    };
+    void *p = try_alloc();
+    if(!p && particle_staging_pool_trim_if_idle()) {
+        p = try_alloc();
+    }
+    if(!p) {return NULL;}
+    HostIssuedMeta meta;
+    meta.bytes = nbytes;
+    if(label && label[0]) {
+        strncpy(meta.label, label, sizeof(meta.label) - 1);
+        meta.label[sizeof(meta.label) - 1] = '\0';
+    }
+    try {
+        std::lock_guard<std::mutex> guard(g_host_issued_mutex);
+        g_host_issued[p] = meta;
+    } catch(const std::bad_alloc &) {
+        std::free(p);
         return NULL;
     }
+    const std::string lbl(meta.label[0] ? meta.label : "no-label");
+    Kokkos::Tools::allocateData(Kokkos::Tools::make_space_handle(Kokkos::HostSpace::name()),
+                                lbl, p, (uint64_t)nbytes);
+    return p;
+}
+
+extern "C" void gizmo_gpu_free_host(void *ptr)
+{
+    if(!ptr) {return;}
+    HostIssuedMeta meta;
+    bool had_meta = false;
+    {
+        std::lock_guard<std::mutex> guard(g_host_issued_mutex);
+        auto it = g_host_issued.find(ptr);
+        if(it != g_host_issued.end()) {
+            meta = it->second;
+            had_meta = true;
+            g_host_issued.erase(it);
+        }
+    }
+    if(had_meta) {
+        const std::string lbl(meta.label[0] ? meta.label : "no-label");
+        Kokkos::Tools::deallocateData(Kokkos::Tools::make_space_handle(Kokkos::HostSpace::name()),
+                                      lbl, ptr, (uint64_t)meta.bytes);
+    }
+    std::free(ptr);
 }
 
 /* Page-locked host memory is a node resource: it cannot be paged out, so what one rank pins is

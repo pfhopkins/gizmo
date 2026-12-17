@@ -162,7 +162,7 @@ static void mr_free(void *p)
     if constexpr (std::is_same<Space, GIZMO_KOKKOS_SHARED_SPACE>::value) {
         gizmo_gpu_free_shared(p);
     } else if constexpr (std::is_same<Space, Kokkos::HostSpace>::value) {
-        Kokkos::kokkos_free<Kokkos::HostSpace>(p);
+        gizmo_gpu_free_host(p);
     } else {
         gizmo_gpu_free_device_unfenced(p);
     }
