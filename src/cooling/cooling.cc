@@ -1366,8 +1366,8 @@ static bool cool_native_solve = false;
 /* Device solves that run past this many temperature and abundance iterations are queued and finished on the host (cooling_resume_abandoned):
    a stiff cell holds its GPU lane, and with it the whole call, for far longer than the same solve takes on a CPU core.
    Leave headroom above the typical 50–150 iterations before routing stiff solves to Pass 2. */
-static constexpr int COOLING_DEVICE_EVAL_BUDGET = 350;
-static constexpr int COOLING_ABANDON_CAPACITY = 65536;
+static constexpr int COOLING_DEVICE_EVAL_BUDGET = 96;
+static constexpr int COOLING_ABANDON_CAPACITY = 131072;
 static CoolingReentry *cool_abandon_records = nullptr;
 static int *cool_abandon_count = nullptr;
 static int *cool_abandon_count_host = nullptr;

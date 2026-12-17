@@ -24,6 +24,7 @@
 #include "mode_b_local_walker.h"          /* ModeBTopleafMap */
 #include "../gravity/gpu_topology_finalize.h"  /* compact live top-node snapshot */
 #include "../gravity/gpu_gravity_tree.h"  /* host AoS lease for the node-array fallbacks */
+#include "../system/gpu_particles_arena.h" /* gizmo_gpu_memory_is_host_coherent */
 #include "source_reach_map.h"
 
 namespace {
@@ -67,12 +68,10 @@ int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such
 int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
 int g_off_vol_censored = 0;       /* g_E_off_last came from a volume-aborted probe (never use as measured off-rate) */
 int g_vol_censored_nogain_trees = 0; /* consecutive mapped trees with !(saved > g_B_all) under a volume-censored baseline */
-#ifdef KOKKOS_ENABLE_HIP
-constexpr int SRM_RELEASE_INITIAL = 4, SRM_RELEASE_FACTOR = 4, SRM_RELEASE_MAX = 1024;
-#else
-constexpr int SRM_RELEASE_INITIAL = 2, SRM_RELEASE_FACTOR = 2, SRM_RELEASE_MAX = 16;
-#endif
-int g_vol_censored_release_backoff = SRM_RELEASE_INITIAL;
+static inline int srm_release_initial(void) { return !gizmo_gpu_memory_is_host_coherent() ? 4 : 2; }
+static inline int srm_release_factor(void)  { return !gizmo_gpu_memory_is_host_coherent() ? 4 : 2; }
+static inline int srm_release_max(void)     { return !gizmo_gpu_memory_is_host_coherent() ? 1024 : 16; }
+int g_vol_censored_release_backoff = 0; /* initialized lazily via srm_release_initial() */
 int g_vol_censored_released = 0;  /* 1 after releasing a volume-censored latch, until an unmapped tree completes cleanly */
 double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
 integertime g_build_ti = 0;
@@ -1482,11 +1481,12 @@ void source_reach_map_build(int usable)
                    g_E_off_last) so the next unmapped tree runs without the time-budget cold probe and re-enables the map
                    whenever real unmapped imbalance exceeds g_B_all. Hard memory-safety envelope aborts stay armed
                    independently in ghost_exchange.cc and back off the next release. */
+                if(g_vol_censored_release_backoff <= 0) {g_vol_censored_release_backoff = srm_release_initial();}
                 if(g_off_vol_censored && g_B_all > DMAX(2.0 * g_tb_all, 4.0)) {
                     /* the map's own cost per tree is beyond twice the tree build and several seconds, which no unmeasured
                        baseline can justify (`saved` is extrapolated from that baseline, so it has no say): release on the
                        first expensive tree, then honor the backoff if repeated envelope floods abort later probes. */
-                    const int cost_thresh = (g_vol_censored_release_backoff <= SRM_RELEASE_INITIAL)
+                    const int cost_thresh = (g_vol_censored_release_backoff <= srm_release_initial())
                                                 ? 1
                                                 : std::min(g_vol_censored_release_backoff, 16);
                     g_vol_censored_nogain_trees++;
@@ -1534,7 +1534,7 @@ void source_reach_map_build(int usable)
             g_E_off_last = g_E_tree; g_n_off_last = g_n_tree;
             g_off_censored = g_cur_censored; g_off_vol_censored = g_cur_vol_censored;
             if(!g_cur_vol_censored) {
-                g_vol_censored_release_backoff = SRM_RELEASE_INITIAL;
+                g_vol_censored_release_backoff = srm_release_initial();
                 g_vol_censored_released = 0;
             }
         }
@@ -1660,8 +1660,9 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
              * Set g_off_vol_censored here so subsequent mapped trees never drop g_wanted using
              * this truncated (or zero) unmapped baseline until an uncensored off-rate exists.
              * Increase the delay after another volume-aborted probe to avoid repeatedly rebuilding the map. */
-            if(g_vol_censored_released && g_vol_censored_release_backoff < SRM_RELEASE_MAX) {
-                g_vol_censored_release_backoff = std::min(SRM_RELEASE_MAX, g_vol_censored_release_backoff * SRM_RELEASE_FACTOR);
+            if(g_vol_censored_release_backoff <= 0) {g_vol_censored_release_backoff = srm_release_initial();}
+            if(g_vol_censored_released && g_vol_censored_release_backoff < srm_release_max()) {
+                g_vol_censored_release_backoff = std::min(srm_release_max(), g_vol_censored_release_backoff * srm_release_factor());
             }
             g_vol_censored_released = 0;
             g_off_vol_censored = 1;
