@@ -2344,7 +2344,7 @@ extern "C" void gpu_force_update_hmax_scratch_release(void)
 extern "C" void gpu_force_update_hmax_release(void)
 {
     DomainList = NULL;
-    if(g_hmax_update_scratch_cap > GIZMO_FORCE_UPDATE_RETAIN_CAP)
+    if(g_hmax_update_scratch_cap > GIZMO_FORCE_UPDATE_RETAIN_CAP && gizmo_controlled_stop_local_reason() == NULL)
     {
         gpu_force_update_hmax_scratch_release();
     }
