@@ -16,6 +16,7 @@
 #include <Kokkos_Core.hpp>
 #include <Kokkos_Sort.hpp>
 #include "../declarations/gpu_all_mirror.h"
+#include "../declarations/gpu_error_check.h"
 #ifdef _OPENMP
 #include <omp.h>
 #endif
