@@ -709,9 +709,7 @@ static void gpu_gravtree_sync_active_ranks_on_gpu(const int *idx, int num_active
     }
     g_grav_active_ranks_on_gpu = active_on_gpu;
     g_grav_local_heavy_on_gpu  = local_heavy;
-#ifdef GIZMO_GRAV_S3_LEASE_ENABLED
     gpu_gravtree_s3_node_entry(num_active_cands);
-#endif
 }
 
 extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_active)
@@ -4003,6 +4001,7 @@ struct GravS3ReadyMsg {
     int             slice_offset;  /* offset in io_buf [0..n_leased) */
     int             slice_len;
     int             max_steps;
+    int             walk_mode;     /* 0=flat, 1=coop single-team, 2=coop masked-team (matches unleased full-rank schedule) */
     int             treeBase;
     int             treeParticleSlots;
     int             maxNodes;
@@ -4501,10 +4500,28 @@ static void grav_s3_send_donor_abort(void)
     }
 }
 
+static int gpu_gravtree_s3_select_walk_mode(int full_num_active)
+{
+    if(gpu_grav_coop_first_row(full_num_active) >= 0) {
+#if defined(KOKKOS_ENABLE_HIP)
+        constexpr int single_team_limit = 1024;
+#else
+        constexpr int single_team_limit = 256;
+#endif
+        if(!gizmo_gpu_default_space_is_host() && full_num_active <= single_team_limit &&
+           (long long) full_num_active * GRAV_COOP_MAX_LANES_PER_TARGET <= gizmo_gpu_lane_count()) {
+            return 1; /* GravPacketSingleTeamPolicy */
+        }
+        return 2; /* GravPacketMaskedTeamPolicy */
+    }
+    return 0; /* flat */
+}
+
 static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active,
-                                         int cap_steps, int *kept_n_out)
+                                         int cap_steps, int *kept_n_out, int *walk_mode_out)
 {
     if(kept_n_out) {*kept_n_out = num_active;}
+    if(walk_mode_out) {*walk_mode_out = -1;}
     if(g_s3.role != S3_ROLE_DONOR || g_s3.n_helpers <= 0) {return false;}
     auto decline_early = [&]() -> bool {
         g_s3.win_fallbacks++;
@@ -4520,20 +4537,33 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     struct gpu_gravity_tree_slab_desc_t desc{};
     if(!gpu_gravity_tree_get_slab_desc(&desc)) {return decline_early();}
 
+    const int walk_mode = gpu_gravtree_s3_select_walk_mode(num_active);
+    const int q_align = (walk_mode == 2) ? gpu_grav_coop_packet_width(g_grav_coop_rows[0].team) : 1;
+
     const int max_lease = num_active - GRAV_S3_MIN_SLICE_ACT;
     if(max_lease < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
-    const int n_lease_total = IMIN(g_s3.planned_total_lease, max_lease);
-    if(n_lease_total < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
+    int n_lease_total = IMIN(g_s3.planned_total_lease, max_lease);
+    int kept_n = num_active - n_lease_total;
+    if(q_align > 1) {
+        /* Align kept_n to a multiple of q_align so every packet on donor and helpers
+         * has the exact same target membership and addition order as the unleased walk. */
+        kept_n = ((kept_n + q_align - 1) / q_align) * q_align;
+        n_lease_total = num_active - kept_n;
+    }
+    if(kept_n < GRAV_S3_MIN_SLICE_ACT || n_lease_total < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
 
     const double t_prep0 = my_second();
 
-    /* Partition [kept_n .. num_active) proportionally across assigned helpers. */
-    const int kept_n = num_active - n_lease_total;
+    /* Partition [kept_n .. num_active) proportionally across assigned helpers, aligning
+     * every non-last helper slice to a multiple of q_align. */
     int assigned = 0;
     for(int h = 0; h < g_s3.n_helpers; h++) {
         int len = (h + 1 == g_s3.n_helpers)
             ? (n_lease_total - assigned)
             : (int) (((long long) n_lease_total * (long long) g_s3.helpers[h].planned_cap) / (long long) g_s3.planned_total_lease);
+        if(h + 1 != g_s3.n_helpers && q_align > 1) {
+            len = (len / q_align) * q_align;
+        }
         if(len < 0) {len = 0;}
         if(assigned + len > n_lease_total) {len = n_lease_total - assigned;}
         g_s3.helpers[h].slice_offset = assigned;
@@ -4663,6 +4693,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
         m.slice_offset      = g_s3.helpers[h].slice_offset;
         m.slice_len         = g_s3.helpers[h].slice_len;
         m.max_steps         = cap_steps;
+        m.walk_mode         = walk_mode;
         m.treeBase          = ctx.treeBase;
         m.treeParticleSlots = ctx.treeParticleSlots;
         m.maxNodes          = ctx.maxNodes;
@@ -4704,6 +4735,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     g_s3.ready_sent = 1;
     g_s3.win_donor_prep_s += timediff(t_prep0, my_second());
     if(kept_n_out) {*kept_n_out = kept_n;}
+    if(walk_mode_out) {*walk_mode_out = walk_mode;}
     return true;
 }
 
@@ -4805,31 +4837,23 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
 }
 
 static int gpu_gravtree_s3_walk_packets(const gpu_grav_walk_ctx_t &ctx, const GravS3TargetIn *peer_targets,
-                                        GravS3ResultOut *helper_res, int slice_len)
+                                        GravS3ResultOut *helper_res, int slice_len, int walk_mode)
 {
-    if(gpu_grav_coop_first_row(slice_len) >= 0) {
-#if defined(KOKKOS_ENABLE_HIP)
-        constexpr int single_team_limit = 1024;
-#else
-        constexpr int single_team_limit = 256;
-#endif
-        if(!gizmo_gpu_default_space_is_host() && slice_len <= single_team_limit &&
-           (long long) slice_len * GRAV_COOP_MAX_LANES_PER_TARGET <= gizmo_gpu_lane_count()) {
-            GpuGravPacketWalk<GravPacketSingleTeamPolicy, true> f;
-            f.ctx = ctx; f.d_idx = nullptr; f.n_cand = slice_len;
-            f.d_acc = nullptr; f.d_ninter = nullptr; f.d_pot = nullptr;
-            f.d_failed = nullptr; f.d_fail_by_reason = nullptr;
-            f.s3_targets = peer_targets; f.s3_results = helper_res;
-            if(gpu_grav_packet_launch(f, "grav_s3_helper_packets_single", nullptr) == 0) {return 0;}
-        }
-        {
-            GpuGravPacketWalk<GravPacketMaskedTeamPolicy, true> f;
-            f.ctx = ctx; f.d_idx = nullptr; f.n_cand = slice_len;
-            f.d_acc = nullptr; f.d_ninter = nullptr; f.d_pot = nullptr;
-            f.d_failed = nullptr; f.d_fail_by_reason = nullptr;
-            f.s3_targets = peer_targets; f.s3_results = helper_res;
-            if(gpu_grav_packet_launch(f, "grav_s3_helper_packets_team", nullptr) == 0) {return 0;}
-        }
+    if(walk_mode == 1) {
+        GpuGravPacketWalk<GravPacketSingleTeamPolicy, true> f;
+        f.ctx = ctx; f.d_idx = nullptr; f.n_cand = slice_len;
+        f.d_acc = nullptr; f.d_ninter = nullptr; f.d_pot = nullptr;
+        f.d_failed = nullptr; f.d_fail_by_reason = nullptr;
+        f.s3_targets = peer_targets; f.s3_results = helper_res;
+        return gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0, "grav_s3_helper_packets_single", nullptr);
+    }
+    if(walk_mode == 2) {
+        GpuGravPacketWalk<GravPacketMaskedTeamPolicy, true> f;
+        f.ctx = ctx; f.d_idx = nullptr; f.n_cand = slice_len;
+        f.d_acc = nullptr; f.d_ninter = nullptr; f.d_pot = nullptr;
+        f.d_failed = nullptr; f.d_fail_by_reason = nullptr;
+        f.s3_targets = peer_targets; f.s3_results = helper_res;
+        return gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0, "grav_s3_helper_packets_team", nullptr);
     }
     return 1;
 }
@@ -4961,16 +4985,19 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
 
                 GIZMO_GPU_ENSURE_ALL_FRESH();
                 Kokkos::DefaultExecutionSpace exec;
-                const int s3_pkt_rc = gpu_gravtree_s3_walk_packets(peer_ctx, peer_targets, g_s3.helper_res_dev, msg.slice_len);
+                const int s3_pkt_rc = gpu_gravtree_s3_walk_packets(peer_ctx, peer_targets, g_s3.helper_res_dev,
+                                                                   msg.slice_len, msg.walk_mode);
                 if(s3_pkt_rc != 0) {
                     gpu_gravtree_run_s3_helper_walk(peer_ctx, peer_targets, g_s3.helper_res_dev,
                                                     msg.slice_len, msg.max_steps,
                                                     msg.max_steps > 0 ? g_s3.helper_strag_dev : nullptr);
                 }
-                bool walk_ok = grav_memcpy_async_default(peer_results, g_s3.helper_res_dev,
-                                                         (size_t) msg.slice_len * sizeof(GravS3ResultOut), exec);
+                bool walk_ok = (gizmo_gpu_device_has_error() == 0)
+                    && grav_memcpy_async_default(peer_results, g_s3.helper_res_dev,
+                                                 (size_t) msg.slice_len * sizeof(GravS3ResultOut), exec);
                 exec.fence("grav_s3_helper_done");
-                if(gizmo_gpu_check_last_error("grav_s3_helper_walk", msg.slice_len)) {walk_ok = false;}
+                if(gizmo_gpu_check_last_error("grav_s3_helper_walk", msg.slice_len)
+                   || gizmo_gpu_device_has_error() != 0) {walk_ok = false;}
 
                 const int had_issue = (g_inv_fterm_aggregate != 0 || g_unship_aggregate != 0
                                        || g_s3.helper_tf_dev->n_particles != 0 || g_s3.helper_tf_dev->n_nodes != 0) ? 1 : 0;
@@ -6047,18 +6074,40 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
      * point and is not reopened here: both of these run on the device. */
     const double gpu_walk_start = my_second();
     int s3_kept_n = num_active;
+    int s3_walk_mode = -1;
     bool s3_donor_active = false;
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
     if(grav_s3_is_current_donor()) {
         const int s3_cap_steps = (!gizmo_gpu_default_space_is_host()) ? GRAV_FLAT_STRAGGLER_STEP_CAP : 0;
-        s3_donor_active = gpu_gravtree_s3_donor_launch(ctx, d_idx, num_active, s3_cap_steps, &s3_kept_n);
+        s3_donor_active = gpu_gravtree_s3_donor_launch(ctx, d_idx, num_active, s3_cap_steps, &s3_kept_n, &s3_walk_mode);
     }
 #endif
     const int walk_n = s3_donor_active ? s3_kept_n : num_active;
     bool s3_donor_threw = false;
     try {
-    int walked_as_packets = (gpu_gravtree_walk_packets(ctx, d_idx, walk_n, d_acc, d_ninter, d_pot, d_failed,
+    int walked_as_packets = 0;
+    if(s3_donor_active) {
+        if(s3_walk_mode == 1) {
+            GpuGravPacketWalk<GravPacketSingleTeamPolicy> f;
+            f.ctx = ctx; f.d_idx = d_idx; f.n_cand = walk_n;
+            f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot;
+            f.d_failed = d_failed; f.d_fail_by_reason = d_fail_by_reason;
+            walked_as_packets = (gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
+                                                            "gravtree_walk_packets_single", &g_packet_shape) == 0);
+        } else if(s3_walk_mode == 2) {
+            GpuGravPacketWalk<GravPacketMaskedTeamPolicy> f;
+            f.ctx = ctx; f.d_idx = d_idx; f.n_cand = walk_n;
+            f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot;
+            f.d_failed = d_failed; f.d_fail_by_reason = d_fail_by_reason;
+            walked_as_packets = (gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
+                                                            "gravtree_walk_packets_team", &g_packet_shape) == 0);
+        } else {
+            walked_as_packets = 0;
+        }
+    } else {
+        walked_as_packets = (gpu_gravtree_walk_packets(ctx, d_idx, walk_n, d_acc, d_ninter, d_pot, d_failed,
                                                        d_fail_by_reason) == 0);
+    }
     long long packet_failures = 0;
     if(walked_as_packets) {
         /* The launcher has waited on the kernel, so the tally is complete and in shared space. */
