@@ -698,6 +698,27 @@ KOKKOS_INLINE_FUNCTION double CR_return_flux_number_to_energy_ratio(int target, 
     return 1. / E_GeV;
 }
 
+/* Numerically stable logarithmic-mean quadrature step: step_dlnx * (f1 - f0) / log(f1 / f0).
+ * Uses the precomputed log-ratio hint when well away from 0 (|ln_ratio| >= 1e-4), the exact
+ * removable-singularity limit 0.5*(f0+f1) when f1 ~= f0 (avoiding both 0/0 interval drop and
+ * near-zero hint amplification), and the exact regularized log for zero/subnormal endpoints. */
+static KOKKOS_INLINE_FUNCTION double cr_log_mean_step(
+    double step_dlnx, double f0, double f1, double ln_ratio_hint, bool have_hint)
+{
+    if(f0 > 1.e-20 && f1 > 1.e-20) {
+        if(have_hint && fabs(ln_ratio_hint) >= 1.e-4) {
+            return step_dlnx * (f1 - f0) / ln_ratio_hint;
+        }
+        const double fsum = f0 + f1;
+        const double fdiff = f1 - f0;
+        if(fabs(fdiff) <= 1.e-6 * fsum) {
+            return step_dlnx * (0.5 * fsum);
+        }
+        return step_dlnx * fdiff / log(f1 / f0);
+    }
+    return step_dlnx * (f1 - f0) / (log((f1 + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+}
+
 /* this routine does the CR cooling/losses and "heating"/re-acceleration for multi-bin CR spectra: i.e. exchanging CR number
     between bins in the multi-bin approximation and modifying the spectral slope within each bin */
 KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_elec, double nHcgs, double dtime_cgs, int mode_driftkick, struct particle_data *pp, struct gas_cell_data *cell, int max_cr_substeps)
@@ -1304,17 +1325,15 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                         for(int m = 0; m < cc.n_steps; ++m) {
                                             pow_x = cc.clipped[m] ? xp_gamma_one : (pow_x * pow_step);
                                             const double f1 = pow_x * cc.val[m];
-                                            const double ln_ratio = (f0 > 1.e-20 && f1 > 1.e-20)
-                                                ? (gamma_one * cc.step_dlnx[m] + cc.ln_val_ratio[m])
-                                                : log((f1 + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
-                                            const double u_int_fac = cc.step_dlnx[m] * (f1 - f0) / (ln_ratio + MIN_REAL_NUMBER);
+                                            const double u_int_fac = cr_log_mean_step(
+                                                cc.step_dlnx[m], f0, f1,
+                                                gamma_one * cc.step_dlnx[m] + cc.ln_val_ratio[m], true);
                                             u_int += u_int_fac;
                                             if(m == cc.xe_step) {
                                                 const double f1_e = xe_gamma_one * cc.val_xe;
-                                                const double ln_r_e = (f0 > 1.e-20 && f1_e > 1.e-20)
-                                                    ? (gamma_one * cc.dlnx_xe + cc.ln_val_ratio_xe)
-                                                    : log((f1_e + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
-                                                u_int_xe += cc.dlnx_xe * (f1_e - f0) / (ln_r_e + MIN_REAL_NUMBER);
+                                                u_int_xe += cr_log_mean_step(
+                                                    cc.dlnx_xe, f0, f1_e,
+                                                    gamma_one * cc.dlnx_xe + cc.ln_val_ratio_xe, true);
                                             } else if(cc.le_xe[m]) {
                                                 u_int_xe += u_int_fac;
                                             }
@@ -1341,14 +1360,14 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                             const double c1 = (r1 > 0.) ? cbrt(r1) : 0.;
                                             const double f1 = pow_x * (c1 * c1);
                                             const double step_dlnx = (!clipped) ? dlnx : log(x1 / x0);
-                                            double u_int_fac = step_dlnx * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                            double u_int_fac = cr_log_mean_step(step_dlnx, f0, f1, 0., false);
                                             u_int += u_int_fac;
                                             if(x0 < x_to_edge) {
                                                 if(x1 > x_to_edge) {
                                                     const double re = x_to_edge*x_to_edge*x_to_edge - 3.*rate_dt;
                                                     const double ce = (re > 0.) ? cbrt(re) : 0.;
                                                     const double f1_e = xe_gamma_one * (ce * ce);
-                                                    u_int_xe += log(x_to_edge/x0)*(f1_e-f0)/(log((f1_e+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                                    u_int_xe += cr_log_mean_step(log(x_to_edge / x0), f0, f1_e, 0., false);
                                                 } else {
                                                     u_int_xe += u_int_fac;
                                                 }
@@ -1489,17 +1508,15 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                     for(int m = 0; m < cc.n_steps; ++m) {
                                         pow_x = cc.clipped[m] ? (xp_gamma_one * xp) : (pow_x * pow_step);
                                         const double f1 = pow_x * cc.val[m];
-                                        const double ln_ratio = (f0 > 1.e-20 && f1 > 1.e-20)
-                                            ? (g1 * cc.step_dlnx[m] + cc.ln_val_ratio[m])
-                                            : log((f1 + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
-                                        const double u_int_fac = cc.step_dlnx[m] * (f1 - f0) / (ln_ratio + MIN_REAL_NUMBER);
+                                        const double u_int_fac = cr_log_mean_step(
+                                            cc.step_dlnx[m], f0, f1,
+                                            g1 * cc.step_dlnx[m] + cc.ln_val_ratio[m], true);
                                         u_int += u_int_fac;
                                         if(m == cc.xe_step) {
                                             const double f1_e = (xe_gamma_one * x_to_edge) * cc.val_xe;
-                                            const double ln_r_e = (f0 > 1.e-20 && f1_e > 1.e-20)
-                                                ? (g1 * cc.dlnx_xe + cc.ln_val_ratio_xe)
-                                                : log((f1_e + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
-                                            u_int_xe += cc.dlnx_xe * (f1_e - f0) / (ln_r_e + MIN_REAL_NUMBER);
+                                            u_int_xe += cr_log_mean_step(
+                                                cc.dlnx_xe, f0, f1_e,
+                                                g1 * cc.dlnx_xe + cc.ln_val_ratio_xe, true);
                                         } else if(cc.le_xe[m]) {
                                             u_int_xe += u_int_fac;
                                         }
@@ -1519,12 +1536,12 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                         pow_x = clipped ? (xp_gamma_one * xp) : (pow_x * pow_step);
                                         const double f1 = pow_x / (1.0 + rate_dt * x1);
                                         const double step_dlnx = (!clipped) ? dlnx : log(x1 / x0);
-                                        double u_int_fac = step_dlnx * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                        double u_int_fac = cr_log_mean_step(step_dlnx, f0, f1, 0., false);
                                         u_int += u_int_fac;
                                         if(x0 < x_to_edge) {
                                             if(x1 > x_to_edge) {
                                                 const double f1_e = (xe_gamma_one * x_to_edge) / (1.0 + rate_dt * x_to_edge);
-                                                u_int_xe += log(x_to_edge/x0)*(f1_e-f0)/(log((f1_e+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                                u_int_xe += cr_log_mean_step(log(x_to_edge / x0), f0, f1_e, 0., false);
                                             } else {
                                                 u_int_xe += u_int_fac;
                                             }
