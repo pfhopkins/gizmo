@@ -103,21 +103,25 @@ int main(int argc, char **argv)
         op_b.arch.layers[1] = {ML_LAYER_DENSE, 16, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
         op_b.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 1.0, 0.0};
         int id_b = ml_engine_register_operator(op_b, false);
+        MlOperatorSpec op_nan = op_b;
+        snprintf(op_nan.name, sizeof(op_nan.name), "nan_weight");
+        op_nan.n_slots = 1;
+        op_nan.loss.val_weight = NAN; /* tested BEFORE capacity is full so loss-weight validation runs */
+        int id_nan = ml_engine_register_operator(op_nan, false);
+        MlOperatorSpec op_c = op_b;
+        snprintf(op_c.name, sizeof(op_c.name), "compact_cap_op");
+        op_c.n_slots = 16; /* 16 + 16 + 16 == 48 == ML_MAX_SLOTS_TOTAL */
+        int id_c = ml_engine_register_operator(op_c, false);
         MlOperatorSpec op_over = op_b;
         snprintf(op_over.name, sizeof(op_over.name), "slot_overflow");
-        op_over.n_slots = 1; /* 16 + 16 + 1 > 32 -> must reject */
+        op_over.n_slots = 1; /* 16 + 16 + 16 + 1 > 48 -> must reject */
         int id_over = ml_engine_register_operator(op_over, false);
         MlOperatorSpec op_intmax = op_b;
         snprintf(op_intmax.name, sizeof(op_intmax.name), "slot_intmax");
         op_intmax.n_slots = 2147483647; /* INT_MAX overflow -> must reject */
         int id_intmax = ml_engine_register_operator(op_intmax, false);
-        MlOperatorSpec op_nan = op_b;
-        snprintf(op_nan.name, sizeof(op_nan.name), "nan_weight");
-        op_nan.n_slots = 1;
-        op_nan.loss.val_weight = NAN;
-        int id_nan = ml_engine_register_operator(op_nan, false);
-        bool reg_ok = (id_a == 0 && id_b == 1 && id_bad1 == -1 && id_dup == -1 &&
-                       id_over == -1 && id_intmax == -1 && id_nan == -1 && ml_engine_num_operators() == 2);
+        bool reg_ok = (id_a == 0 && id_b == 1 && id_c == 2 && id_bad1 == -1 && id_dup == -1 &&
+                       id_over == -1 && id_intmax == -1 && id_nan == -1 && ml_engine_num_operators() == 3);
         ml_engine_reset_registry();
         printf("AUTODIFF max_grad_err=%.3e max_hess_err=%.3e\n", g_err, h_err);
         printf("GENERIC_AUTODIFF ok=%d reg=%d g=%.3e h=%.3e pg=%.3e phys=%.3e\n",
@@ -405,24 +409,59 @@ int main(int argc, char **argv)
         if(!s08_ok && local_rc == 0) {local_rc = 20;}
     }
 
-    /* 14. S0-09 built-in 2-operator end-to-end test (op0 353 params + op1 330 params, empty-rank gather,
-     *     strict 2.0*P capacity gate, DAG train, collective publish, & MlModelLease readback) */
+    /* 14. S0-09 built-in 3-operator end-to-end test (op0 353 params + op1 330 params + op2 compact 35 params,
+     *     empty-rank gather, strict 2.0*P capacity gate, DAG train, collective publish, & MlModelLease readback) */
     {
         bool s09_ok = ml_engine_register_builtin_operators(MPI_COMM_WORLD) &&
                       ml_engine_register_builtin_operators(MPI_COMM_WORLD) &&
-                      (ml_engine_num_operators() == 2) &&
+                      (ml_engine_num_operators() == 3) &&
                       (ml_engine_builtin_op_neural_potential() == 0) &&
-                      (ml_engine_builtin_op_orbit_flow() == 1);
-        MlOperatorSpec sp0{}, sp1{};
+                      (ml_engine_builtin_op_orbit_flow() == 1) &&
+                      (ml_engine_builtin_op_neural_potential_compact() == 2);
+        MlOperatorSpec sp0{}, sp1{}, sp2{};
         if(s09_ok) {
-            s09_ok = ml_engine_get_operator_spec(0, sp0) && ml_engine_get_operator_spec(1, sp1) &&
-                     (sp0.arch.n_params == 353u) && (sp1.arch.n_params == 330u) &&
-                     (sp0.n_slots == 16) && (sp1.n_slots == 16) &&
+            s09_ok = ml_engine_get_operator_spec(0, sp0) &&
+                     ml_engine_get_operator_spec(1, sp1) &&
+                     ml_engine_get_operator_spec(2, sp2) &&
+                     (sp0.arch.n_params == 353u) && (sp1.arch.n_params == 330u) && (sp2.arch.n_params == 35u) &&
+                     (sp0.n_slots == 16) && (sp1.n_slots == 16) && (sp2.n_slots == 16) &&
                      ml_engine_alloc_generic_pools();
+        }
+        /* Verify exact zero-padded compact-potential embedding parity vs ml_eval_conservative_grad_hess */
+        if(s09_ok) {
+            double w_cmp[35];
+            for(int p = 0; p < 35; p++) {w_cmp[p] = 0.25 * sin(0.7 * (double)(p + 1));}
+            MLNeuralPotential nn_cmp{};
+            if(!ml_unpack_compact_potential_to_mlp(w_cmp, 35u, 4, 3, nn_cmp.w)) {s09_ok = false;}
+            else {
+                const double uq[3] = {0.31, -0.42, 0.27};
+                double p1 = 0.0, g1[3] = {0,0,0}, H1[3][3] = {{0}};
+                double p2 = 0.0, g2[3] = {0,0,0}, H2[3][3] = {{0}};
+                double ba[10 * 16], bb[10 * 16];
+                nn_cmp.eval_phi_grad_hess_u(uq, p1, g1, H1);
+                ml_eval_conservative_grad_hess(sp2.arch, w_cmp, nullptr, uq, p2, g2, H2, ba, bb);
+                if(!std::isfinite(p1) || !std::isfinite(p2) ||
+                   !std::isfinite(g1[0]) || !std::isfinite(g1[1]) || !std::isfinite(g1[2]) ||
+                   !std::isfinite(g2[0]) || !std::isfinite(g2[1]) || !std::isfinite(g2[2]) ||
+                   fabs(p1 - p2) > 1e-13 || fabs(g1[0] - g2[0]) > 1e-13 ||
+                   fabs(g1[1] - g2[1]) > 1e-13 || fabs(g1[2] - g2[2]) > 1e-13) {s09_ok = false;}
+                for(int r1 = 0; r1 < 3; r1++) {
+                    for(int r2 = 0; r2 < 3; r2++) {
+                        if(!std::isfinite(H1[r1][r2]) || !std::isfinite(H2[r1][r2]) ||
+                           fabs(H1[r1][r2] - H2[r1][r2]) > 1e-12) {s09_ok = false;}
+                    }
+                }
+            }
         }
         /* Exercise op1 (orbit_flow_residual, slot 0 owned by rank 0) with empty rank 1 collective gather */
         const uint64_t ep9 = ml_engine_pack_topology_epoch(1, 2);
         const int N9 = 850; /* n_train = 680 >= 2.0 * 330 = 660 */
+        auto sync_s09 = [](bool ok_loc) -> bool {
+            int loc_i = ok_loc ? 1 : 0, glob_i = 0;
+            MPI_Allreduce(&loc_i, &glob_i, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            return glob_i != 0;
+        };
+        s09_ok = sync_s09(s09_ok);
         if(s09_ok) {
             if(ThisTask == 0) {
                 uint64_t rng = 0x777712345678ULL;
@@ -450,6 +489,7 @@ int main(int argc, char **argv)
             } else {
                 s09_ok = ml_engine_stage_samples_host(1, 0, nullptr, nullptr, nullptr, 0, false);
             }
+            s09_ok = sync_s09(s09_ok);
             MlSampleSliceMeta fm{};
             if(s09_ok) {
                 s09_ok = ml_engine_gather_and_freeze_samples_raw(MPI_COMM_WORLD, 1, 0, nullptr, ep9, 33ULL, &fm) &&
@@ -475,6 +515,140 @@ int main(int argc, char **argv)
             if(!ml_engine_acquire_lease(1, 0, 901ULL, l1, true) || l1.generation != 1ULL ||
                !ml_engine_copy_leased_params_host(l1, hp1.data(), 330u) ||
                !ml_engine_release_lease_raw(l1, nullptr)) {s09_ok = false;}
+        }
+        /* Exercise op2 (neural_potential_compact, 35 params, slot 9 owned by rank 1) with N=120 samples
+         * (n_train=96 >= 2*35=70, strictly below full op0's 706 floor) through live DAG, collective
+         * publish, lease readback, and embedded MLNeuralPotential parity verification. */
+        const int N9c = 120;
+        s09_ok = sync_s09(s09_ok);
+        if(s09_ok) {
+            if(ThisTask == (9 % NTask)) {
+                uint64_t rng = 0x13579BDF2468ULL;
+                auto ru = [&rng]() -> double {
+                    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                    return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+                };
+                std::vector<double> rec((size_t)N9c * 7);
+                std::vector<uint64_t> keys((size_t)N9c);
+                std::vector<uint32_t> gids((size_t)N9c);
+                for(int i = 0; i < N9c; i++) {
+                    const double ux = 0.7 * ru(), uy = 0.7 * ru(), uz = 0.7 * ru();
+                    const double dn = pow(1.0 + ux*ux + uy*uy + uz*uz, 1.5);
+                    double *r = rec.data() + (size_t)i * 7;
+                    r[0] = ux; r[1] = uy; r[2] = uz;
+                    r[3] = -ux / dn; r[4] = -uy / dn; r[5] = -uz / dn; r[6] = 1.0;
+                    keys[i] = (uint64_t)(i + 1);
+                    gids[i] = (uint32_t)(i + 1);
+                }
+                s09_ok = ml_engine_stage_samples_host(2, 9, rec.data(), keys.data(), gids.data(), N9c, true);
+            } else {
+                s09_ok = ml_engine_stage_samples_host(2, 9, nullptr, nullptr, nullptr, 0, true);
+            }
+            s09_ok = sync_s09(s09_ok);
+            MlSampleSliceMeta fmc{};
+            if(s09_ok) {
+                s09_ok = ml_engine_gather_and_freeze_samples_raw(MPI_COMM_WORLD, 2, 9, nullptr, ep9, 77ULL, &fmc) &&
+                         (fmc.n_train >= 70 && fmc.n_train < 706);
+            }
+            if(s09_ok && ThisTask == (9 % NTask)) {
+                (void)ml_engine_release_frozen_samples_raw(2, 9, nullptr);
+                MlDagRequest reqc{};
+                reqc.topology_epoch = ep9; reqc.split_seed = 77ULL;
+                reqc.total_steps = 400; reqc.quantum_steps = 200; reqc.priority = 2.0;
+                reqc.meta.phi_scale = 1.0; reqc.meta.ood_max_norm = 1.5; reqc.meta.valid = 1;
+                for(int d = 0; d < 3; d++) {
+                    reqc.meta.A_coord[d][d] = 1.0;
+                    reqc.meta.in_min[d] = -1.5; reqc.meta.in_max[d] = 1.5;
+                }
+                if(ml_engine_dag_submit(2, 9, reqc) == 0ULL) {s09_ok = false;}
+                for(int stp = 0; stp < 5 && s09_ok; stp++) {
+                    if(!ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {s09_ok = false;}
+                }
+            }
+            if(ml_engine_collective_publish(MPI_COMM_WORLD, ep9) != 1) {s09_ok = false;}
+            /* Grouped boundary negative test on slot 10: 75 grouped rows (< 70 train rows after 80/20
+             * split) must be rejected by the min_samples_per_param=2.0 gate (0 published models). */
+            if(s09_ok) {
+                const int N9b = 75;
+                if(ThisTask == (10 % NTask)) {
+                    uint64_t rng = 0x2468ACE13579ULL;
+                    auto ru = [&rng]() -> double {
+                        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                        return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+                    };
+                    std::vector<double> rec((size_t)N9b * 7);
+                    std::vector<uint64_t> keys((size_t)N9b);
+                    std::vector<uint32_t> gids((size_t)N9b);
+                    for(int i = 0; i < N9b; i++) {
+                        const double ux = 0.7 * ru(), uy = 0.7 * ru(), uz = 0.7 * ru();
+                        const double dn = pow(1.0 + ux*ux + uy*uy + uz*uz, 1.5);
+                        double *r = rec.data() + (size_t)i * 7;
+                        r[0] = ux; r[1] = uy; r[2] = uz;
+                        r[3] = -ux / dn; r[4] = -uy / dn; r[5] = -uz / dn; r[6] = 1.0;
+                        keys[i] = (uint64_t)(1000 + i);
+                        gids[i] = (uint32_t)(1000 + i);
+                    }
+                    s09_ok = ml_engine_stage_samples_host(2, 10, rec.data(), keys.data(), gids.data(), N9b, true);
+                } else {
+                    s09_ok = ml_engine_stage_samples_host(2, 10, nullptr, nullptr, nullptr, 0, true);
+                }
+                s09_ok = sync_s09(s09_ok);
+                MlSampleSliceMeta fmb{};
+                if(s09_ok) {
+                    s09_ok = ml_engine_gather_and_freeze_samples_raw(MPI_COMM_WORLD, 2, 10, nullptr, ep9, 79ULL, &fmb) &&
+                             (fmb.n_train < 70);
+                }
+                if(s09_ok && ThisTask == (10 % NTask)) {
+                    (void)ml_engine_release_frozen_samples_raw(2, 10, nullptr);
+                    MlDagRequest reqb{};
+                    reqb.topology_epoch = ep9; reqb.split_seed = 79ULL;
+                    reqb.total_steps = 200; reqb.quantum_steps = 200; reqb.priority = 2.0;
+                    reqb.meta.phi_scale = 1.0; reqb.meta.ood_max_norm = 1.5; reqb.meta.valid = 1;
+                    for(int d = 0; d < 3; d++) {reqb.meta.A_coord[d][d] = 1.0; reqb.meta.in_min[d] = -1.5; reqb.meta.in_max[d] = 1.5;}
+                    if(ml_engine_dag_submit(2, 10, reqb) == 0ULL) {
+                        s09_ok = false;
+                    } else {
+                        /* 1-quantum task runs FREEZE -> TRAIN_QUANTUM -> VALIDATE (3 dispatches);
+                         * capacity gate rejects before PUBLISH so subsequent dispatches return false. */
+                        int n_disp = 0;
+                        while(n_disp < 6 && ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {n_disp++;}
+                        if(n_disp < 3) {s09_ok = false;}
+                    }
+                }
+                s09_ok = sync_s09(s09_ok);
+                if(s09_ok && ml_engine_collective_publish(MPI_COMM_WORLD, ep9) != 0) {s09_ok = false;}
+            }
+            MlModelLease l2{};
+            double wc_pub[35] = {0.0};
+            MLNeuralPotential nn_pub{};
+            bool l2_acquired = ml_engine_acquire_lease(2, 9, 902ULL, l2, true);
+            bool l2_read_ok = l2_acquired && (l2.generation == 1ULL) && (l2.arch.n_params == 35u) &&
+                              ml_engine_copy_leased_params_host(l2, wc_pub, 35u) &&
+                              ml_unpack_compact_potential_to_mlp(wc_pub, 35u, 4, 3, nn_pub.w);
+            if(l2_acquired) {
+                if(!ml_engine_release_lease_raw(l2, nullptr)) {s09_ok = false;}
+            }
+            if(!l2_read_ok) {
+                s09_ok = false;
+            } else {
+                const double uq[3] = {-0.25, 0.35, -0.15};
+                double p1 = 0.0, g1[3] = {0,0,0}, H1[3][3] = {{0}};
+                double p2 = 0.0, g2[3] = {0,0,0}, H2[3][3] = {{0}};
+                double ba[10 * 16], bb[10 * 16];
+                nn_pub.eval_phi_grad_hess_u(uq, p1, g1, H1);
+                ml_eval_conservative_grad_hess(sp2.arch, wc_pub, nullptr, uq, p2, g2, H2, ba, bb);
+                if(!std::isfinite(p1) || !std::isfinite(p2) ||
+                   !std::isfinite(g1[0]) || !std::isfinite(g1[1]) || !std::isfinite(g1[2]) ||
+                   !std::isfinite(g2[0]) || !std::isfinite(g2[1]) || !std::isfinite(g2[2]) ||
+                   fabs(p1 - p2) > 1e-13 || fabs(g1[0] - g2[0]) > 1e-13 ||
+                   fabs(g1[1] - g2[1]) > 1e-13 || fabs(g1[2] - g2[2]) > 1e-13) {s09_ok = false;}
+                for(int r1 = 0; r1 < 3; r1++) {
+                    for(int r2 = 0; r2 < 3; r2++) {
+                        if(!std::isfinite(H1[r1][r2]) || !std::isfinite(H2[r1][r2]) ||
+                           fabs(H1[r1][r2] - H2[r1][r2]) > 1e-12) {s09_ok = false;}
+                    }
+                }
+            }
         }
         int lok9 = s09_ok ? 1 : 0, gok9 = 0;
         MPI_Allreduce(&lok9, &gok9, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);

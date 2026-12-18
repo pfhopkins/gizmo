@@ -1217,6 +1217,7 @@ static int            g_num_operators = 0;
 static int            g_next_slot_base = 0;
 static int            g_builtin_op_neural_pot = -1;
 static int            g_builtin_op_orbit_flow = -1;
+static int            g_builtin_op_neural_pot_compact = -1;
 } /* anonymous namespace */
 
 void ml_engine_reset_registry(void)
@@ -1225,6 +1226,7 @@ void ml_engine_reset_registry(void)
     g_next_slot_base = 0;
     g_builtin_op_neural_pot = -1;
     g_builtin_op_orbit_flow = -1;
+    g_builtin_op_neural_pot_compact = -1;
     g_stat_gen_published = 0;
     memset(g_op_registry, 0, sizeof(g_op_registry));
 }
@@ -3069,10 +3071,10 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
 
-    /* 1. Verify worst-case memory budget <= 43 MiB device & <= 2 MiB pinned host (incl. disjoint async DAG staging) */
+    /* 1. Verify worst-case memory budget <= 64 MiB device (48 slots = 62.5 MiB) & <= 2 MiB pinned host */
     MlMemoryBudget worst{};
     ml_engine_compute_worst_case_budget(worst);
-    int ok = (worst.device_bytes > 0 && worst.device_bytes <= 43ULL * 1024ULL * 1024ULL &&
+    int ok = (worst.device_bytes > 0 && worst.device_bytes <= 64ULL * 1024ULL * 1024ULL &&
               worst.pinned_host_bytes > 0 && worst.pinned_host_bytes <= 2048ULL * 1024ULL) ? 1 : 0;
     if(!all_ok_reduce(ok)) {return false;}
 
@@ -3354,7 +3356,7 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
 }
 
 /* ============================================================================
- * S0-06: Bounded 128-Task Idle-GPU DAG Runtime (32 slots x 4 stages),
+ * S0-06: Bounded ML_DAG_MAX_TASKS-Task Idle-GPU DAG Runtime (ML_MAX_SLOTS_TOTAL slots x 4 stages),
  *        Anti-Starvation Coalescing, & Online Timed-Event Calibration
  * ============================================================================ */
 
@@ -3921,7 +3923,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
     ml_engine_reset_registry();
     ml_engine_dag_reset();
 
-    int ok = (ML_DAG_MAX_TASKS == 128) ? 1 : 0;
+    int ok = (ML_DAG_MAX_TASKS == ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES && ML_DAG_MAX_TASKS >= 128) ? 1 : 0;
 
     /* Register 2 operators with real loss/opt/gate specs (strict 2.0 samples/param ratio!) */
     MlOperatorSpec op0{};
@@ -5882,6 +5884,11 @@ int ml_engine_builtin_op_orbit_flow(void)
     return g_builtin_op_orbit_flow;
 }
 
+int ml_engine_builtin_op_neural_potential_compact(void)
+{
+    return g_builtin_op_neural_pot_compact;
+}
+
 bool ml_engine_copy_leased_params_host(const MlModelLease &lease, double *out_params, uint32_t max_params)
 {
     if(!lease.active || !out_params || lease.arch.n_params == 0 || lease.arch.n_params > max_params) {return false;}
@@ -5900,10 +5907,11 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
     if(n_ranks < 1) {n_ranks = 1;}
 
     /* Idempotent: if already registered with valid IDs, keep existing registry */
-    if(g_builtin_op_neural_pot >= 0 && g_builtin_op_orbit_flow >= 0) {
-        MlOperatorSpec s0{}, s1{};
+    if(g_builtin_op_neural_pot >= 0 && g_builtin_op_orbit_flow >= 0 && g_builtin_op_neural_pot_compact >= 0) {
+        MlOperatorSpec s0{}, s1{}, s2{};
         if(ml_engine_get_operator_spec(g_builtin_op_neural_pot, s0) &&
-           ml_engine_get_operator_spec(g_builtin_op_orbit_flow, s1)) {
+           ml_engine_get_operator_spec(g_builtin_op_orbit_flow, s1) &&
+           ml_engine_get_operator_spec(g_builtin_op_neural_pot_compact, s2)) {
             return true;
         }
     }
@@ -5923,16 +5931,15 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
     op0.arch.layers[0]        = {ML_LAYER_DENSE, 3,  16, ML_ACT_TANH,   0, 0, 0, 0};
     op0.arch.layers[1]        = {ML_LAYER_DENSE, 16, 16, ML_ACT_TANH,   0, 0, 0, 0};
     op0.arch.layers[2]        = {ML_LAYER_DENSE, 16,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
-    /* Floored residual-normalized (a_true - a_spline) holdout cutoff (rel_floor=0.75, tol_med=0.65);
-     * deep_orbit independently re-gates live full-force accuracy against a_spline across both inner
-     * and outer radial regions before accepting any op0 prediction or window expansion. */
+    /* Strict residual-normalized holdout gate (rel_floor=0.75, {0.55, 1.05, 1.75}, 2.0*P —
+     * strictly tighter than baseline across all target norms); mildly regularized Adam (lr=0.015, wd=1e-4). */
     op0.loss                  = {ML_LOSS_HUBER_ABS, 1.0, 0.75, 0.0, 1.0};
-    op0.opt                   = {ML_OPT_ADAM, 0.012, 0.0, 10.0};
-    op0.gate                  = {0.65, 1.45, 3.50, 2.0, 0.05};
+    op0.opt                   = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
+    op0.gate                  = {0.55, 1.05, 1.75, 2.0, 0.05};
     const int id0 = ml_engine_register_operator(op0, false);
 
-    /* Operator 1: dt-Conditioned Orbit Flow-Map Residual (7 -> 12 -> 12 -> 6 silu+tanh, 330 params, 16 slots).
-     * Purely coordinate-frame in moving peak frame (zero P[] indices; frame/scale/dt/kd/soft validated on lease). */
+    /* Operator 1: dt-Conditioned Orbit Flow-Map Residual (7 -> 12 -> 12 -> 6 silu+tanh, 330 params, 16 slots; op0+op1+op2=16+16+16=48).
+     * Preserves all 16 orbit-flow slots for full GML2 checkpoint backward compatibility. */
     MlOperatorSpec op1{};
     snprintf(op1.name, sizeof(op1.name), "orbit_flow_residual");
     op1.n_slots               = ML_MAX_SLOTS_PER_OP; /* 16 */
@@ -5953,18 +5960,41 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
     op1.gate                  = {0.08, 0.18, 0.35, 2.0, 0.05};
     const int id1 = (id0 >= 0) ? ml_engine_register_operator(op1, false) : -1;
 
-    if(id0 < 0 || id1 < 0) {
+    /* Operator 2: Compact Conservative Neural Potential (3 -> 4 -> 3 -> 1 tanh, 35 params, 16 slots).
+     * Serves small persistent peaks (<883 samples, down to 88 samples under strict 2.0*P capacity gate)
+     * across all 16 classical/expanded/rescue slots with exact zero-padded embedding into MLNeuralPotential::w[353]. */
+    MlOperatorSpec op2{};
+    snprintf(op2.name, sizeof(op2.name), "neural_potential_compact");
+    op2.n_slots               = ML_MAX_SLOTS_PER_OP; /* 16 */
+    op2.topology_invariant    = 1;
+    op2.arch.in_dim           = 3;
+    op2.arch.raw_out_dim      = 1;
+    op2.arch.val_target_dim   = 0;
+    op2.arch.grad_target_dim  = 3;
+    op2.arch.head_kind        = ML_HEAD_CONSERVATIVE_POTENTIAL;
+    op2.arch.n_layers         = 3;
+    op2.arch.layers[0]        = {ML_LAYER_DENSE, 3, 4, ML_ACT_TANH,   0, 0, 0, 0};
+    op2.arch.layers[1]        = {ML_LAYER_DENSE, 4, 3, ML_ACT_TANH,   0, 0, 0, 0};
+    op2.arch.layers[2]        = {ML_LAYER_DENSE, 3, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    op2.loss                  = {ML_LOSS_HUBER_ABS, 1.0, 0.75, 0.0, 1.0};
+    op2.opt                   = {ML_OPT_ADAM, 0.018, 1.0e-4, 10.0};
+    op2.gate                  = {0.55, 1.05, 1.75, 2.0, 0.05};
+    const int id2 = (id1 >= 0) ? ml_engine_register_operator(op2, false) : -1;
+
+    if(id0 < 0 || id1 < 0 || id2 < 0) {
         ml_engine_reset_registry(); /* transactional rollback on partial failure */
         return false;
     }
 
     bool owners_ok = true;
-    for(int sl = 0; sl < ML_MAX_SLOTS_PER_OP; sl++) {
-        if(!ml_engine_set_slot_owner(id0, sl, sl % n_ranks) ||
-           !ml_engine_set_slot_owner(id1, sl, sl % n_ranks)) {
-            owners_ok = false;
-            break;
-        }
+    for(int sl = 0; sl < op0.n_slots && owners_ok; sl++) {
+        if(!ml_engine_set_slot_owner(id0, sl, sl % n_ranks)) {owners_ok = false;}
+    }
+    for(int sl = 0; sl < op1.n_slots && owners_ok; sl++) {
+        if(!ml_engine_set_slot_owner(id1, sl, sl % n_ranks)) {owners_ok = false;}
+    }
+    for(int sl = 0; sl < op2.n_slots && owners_ok; sl++) {
+        if(!ml_engine_set_slot_owner(id2, sl, sl % n_ranks)) {owners_ok = false;}
     }
     if(!owners_ok) {
         ml_engine_reset_registry();
@@ -5972,6 +6002,7 @@ bool ml_engine_register_builtin_operators(MPI_Comm comm)
     }
     g_builtin_op_neural_pot = id0;
     g_builtin_op_orbit_flow = id1;
+    g_builtin_op_neural_pot_compact = id2;
     return true;
 }
 

@@ -9,15 +9,15 @@
  *    (where L0=0.2h is too small, L1=0.4h hits the cubic-spline C^2 kink, and S1>=2h
  *    legitimately clump-vetoes cluster halos).
  *  - Parameterizes the scalar gravitational potential directly:
- *        Phi(x) = Phi_0 + sum_{b=0}^{9} sum_{m=0}^{8} c_{b,m} B_b(s(r)) Y_m(n_hat)
- *    with 10 uniform C^2 cubic B-splines in s = log(r / r_min) / log(r_max / r_min)
- *    and 9 real spherical harmonics (l = 0, 1, 2) -> 90 linear parameters total.
+ *        Phi(x) = Phi_0 + sum_{b=0}^{9} sum_{m=0}^{15} c_{b,m} B_b(s(r)) Y_m(n_hat)
+ *    with 10 uniform C^2 cubic B-splines (7 segments) in s = log(r / r_min) / log(r_max / r_min)
+ *    and 16 real spherical harmonics (l = 0, 1, 2, 3) -> 160 linear parameters total.
  *  - Exact analytic derivatives:
  *        a(x) = -grad Phi(x)   (manifestly curl-free: curl a == 0 to machine precision)
  *        T(x) = -hess Phi(x)   (manifestly symmetric: T_ij == T_ji to machine precision)
  *  - Sparse evaluation: only 4 B-spline basis functions are active at any radius r,
- *    touching 36 coefficients (~100 FLOPs per particle, zero pole singularities).
- *  - 100% Kokkos device-resident fitting (90x90 normal equations + SSOT Cholesky in
+ *    touching 64 coefficients (zero pole singularities).
+ *  - 100% Kokkos device-resident fitting (160x160 normal equations + team-parallel SSOT Cholesky in
  *    persistent ml_device_arena.h buffers) and on-device holdout gating (cleanly refuses
  *    unresolved binaries/sub-clumps). */
 

@@ -1592,11 +1592,15 @@ int ml_sfp_fit_and_fill(unsigned char *processed_flag)
             const double xyz_sink0[3] = {sub_d_anch(a_off).xyz_sink[0], sub_d_anch(a_off).xyz_sink[1], sub_d_anch(a_off).xyz_sink[2]};
             int has_any_sink = 0;
 #ifdef SINK_CALC_DISTANCES
-            has_any_sink = (d_sink0 < 0.5 * MAX_REAL_NUMBER && isfinite(d_sink0)) ? 1 : 0;
-            if(rej_reason == 0 && has_any_sink) {
-                bool sink_ok = (d_sink0 > 5.0 * pm.scale);
+            const double no_sink_thresh = 0.5 * sqrt((double)MAX_REAL_NUMBER);
+            has_any_sink = (isfinite(d_sink0) && d_sink0 < no_sink_thresh) ? 1 : 0;
+            if(rej_reason == 0) {
+                bool sink_ok = !has_any_sink || (d_sink0 > 5.0 * pm.scale);
                 for(int a = 1; sink_ok && a < ML_SFP_N_ANCH; a++) {
                     const SfpAnchorRec &ar = sub_d_anch(a_off + a);
+                    const int h_s = (isfinite(ar.d_sink) && ar.d_sink < no_sink_thresh) ? 1 : 0;
+                    if(h_s != has_any_sink) {sink_ok = false; break;}
+                    if(!has_any_sink) {continue;}
                     if(!(ar.d_sink > 5.0 * pm.scale)) {sink_ok = false; break;}
                     double drel[3];
                     ml_min_image_dev(ar.pos, pm.x0, bgeom, drel);

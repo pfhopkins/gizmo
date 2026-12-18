@@ -332,7 +332,7 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
 
 constexpr int ML_MAX_OPERATORS           = 16;
 constexpr int ML_MAX_SLOTS_PER_OP        = 16;
-constexpr int ML_MAX_SLOTS_TOTAL         = 32;
+constexpr int ML_MAX_SLOTS_TOTAL         = 48;
 constexpr int ML_MAX_LAYERS              = 8;
 constexpr int ML_MAX_WIDTH               = 64;
 constexpr int ML_MAX_ONLINE_WIDTH        = 32;
@@ -1230,12 +1230,12 @@ int  ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch
 bool ml_engine_self_test_s05_dataplane(MPI_Comm comm);
 
 /* ============================================================================
- * S0-06: Bounded 128-Task Idle-GPU DAG Runtime (32 slots x 4 stages),
+ * S0-06: Bounded ML_DAG_MAX_TASKS-Task Idle-GPU DAG Runtime (ML_MAX_SLOTS_TOTAL slots x 4 stages),
  *        Anti-Starvation Coalescing, & Online Timed-Event Calibration
  * ============================================================================ */
 
 constexpr int ML_DAG_N_STAGES  = 4;
-constexpr int ML_DAG_MAX_TASKS = ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES; /* 32 * 4 = 128 */
+constexpr int ML_DAG_MAX_TASKS = ML_MAX_SLOTS_TOTAL * ML_DAG_N_STAGES; /* 48 * 4 = 192 */
 
 enum MlDagStage : int {
     ML_DAG_FREEZE        = 0,
@@ -1386,13 +1386,39 @@ bool ml_engine_self_test_s08_team_kernels(MPI_Comm comm);
  * S0-09: Production Live-Operator Registration, Topology Epoch, & GPU Preflight
  * ============================================================================ */
 
+/* Exact zero-padded embedding of a compact 3 -> h1 -> h2 -> 1 tanh potential (h1<=16, h2<=16)
+ * into MLNeuralPotential::w[353]. Since tanh(0)==0 and unused rows/cols are 0, Phi, grad, and Hess
+ * match ml_eval_conservative_grad_hess to machine precision with zero extra kernel registers/branches. */
+inline bool ml_unpack_compact_potential_to_mlp(const double *src, uint32_t n_src,
+                                               int h1, int h2, double out_w[ML_MLP_NPARAMS])
+{
+    if(!src || !out_w || h1 < 1 || h1 > ML_MLP_H1 || h2 < 1 || h2 > ML_MLP_H2) {return false;}
+    const uint32_t need = (uint32_t)(h1 * 3 + h1 + h2 * h1 + h2 + h2 + 1);
+    if(n_src != need) {return false;}
+    for(int p = 0; p < ML_MLP_NPARAMS; p++) {out_w[p] = 0.0;}
+    int off = 0;
+    for(int i = 0; i < h1; i++) {
+        for(int d = 0; d < 3; d++) {out_w[i * 3 + d] = src[off++];}
+    }
+    for(int i = 0; i < h1; i++) {out_w[48 + i] = src[off++];}
+    for(int j = 0; j < h2; j++) {
+        for(int i = 0; i < h1; i++) {out_w[64 + j * ML_MLP_H1 + i] = src[off++];}
+    }
+    for(int j = 0; j < h2; j++) {out_w[320 + j] = src[off++];}
+    for(int j = 0; j < h2; j++) {out_w[336 + j] = src[off++];}
+    out_w[352] = src[off++];
+    return true;
+}
+
 /* Register the built-in Stage-0 live N-body operators deterministically on all ranks:
  *  - op 0 ("neural_potential_conservative"): 3->16->16->1 conservative potential (353 params, 16 slots)
  *  - op 1 ("orbit_flow_residual"):           7->12->12->6 dt-conditioned orbit flow residual (330 params, 16 slots)
+ *  - op 2 ("neural_potential_compact"):      3->4->3->1 compact small-peak potential (35 params, 16 slots)
  * Must be called before restart(1) in begrun.cc so GML2 resume always finds matching operators. */
 bool ml_engine_register_builtin_operators(MPI_Comm comm);
 int  ml_engine_builtin_op_neural_potential(void);
 int  ml_engine_builtin_op_orbit_flow(void);
+int  ml_engine_builtin_op_neural_potential_compact(void);
 bool ml_engine_copy_leased_params_host(const MlModelLease &lease, double *out_params, uint32_t max_params);
 
 /* Pack authoritative ghost_exchange_topology_stamp(decomps, rearranges) into a canonical 64-bit epoch. */
