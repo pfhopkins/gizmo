@@ -2654,7 +2654,7 @@ void hydro_gradient_calc(void)
         if(n_active_list > 0 &&
            !gizmo_gpu_default_space_is_host() &&
            gizmo_particle_storage_is_device_resident() &&
-           ((native_active_list && !gizmo_gpu_memory_is_host_coherent()) ||
+           ((native_active_list && !gizmo_gpu_memory_is_host_coherent() && n_active_list >= 256) ||
             gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active_list)))
         {
             int *d_act_v = native_active_list ? nullptr : (int *) gizmo_gpu_alloc_device((size_t) n_active_list * sizeof(int), "grad_vbar_scale_act");
@@ -2782,7 +2782,7 @@ void hydro_gradient_calc(void)
         const int all_ready = gate_out[0];
         const int max_n_act = -gate_out[1];
         if(all_ready && max_n_act > 0
-           && (gate_out[2] || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, max_n_act))) {
+           && ((gate_out[2] && max_n_act >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, max_n_act))) {
                 std::vector<int> zero_mass_gas;
                 /* The corridor's ordered selection already checked every active gas mass. */
                 bool zm_done_gpu = gizmo_sym_all_active_gas_eligible;

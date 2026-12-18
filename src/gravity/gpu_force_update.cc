@@ -2100,7 +2100,7 @@ bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
     const bool hbm_default_hmax =
         (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && count >= 1024);
-    const bool allow = gpu_domain_takes(count) || step_discrete_particle_storage()
+    const bool allow = gpu_domain_takes(count) || (step_discrete_particle_storage() && count >= 256)
         || (gizmo_particle_storage_is_device_resident() && hbm_default_hmax);
     if(!allow) {return false;}
     const int *resident_indices = step_active_device_ids();
@@ -5074,7 +5074,7 @@ int gpu_gravaccel_set_zeros(const int *active_list, int n_active)
                         && step_borrow_active_device(active) && active.count == n_active && active.ids != nullptr;
     if(!borrowed && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || (!step_discrete_particle_storage()
+       || (!(step_discrete_particle_storage() && n_active >= 256)
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {
         return 0;
     }
@@ -5133,7 +5133,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
                         && step_borrow_active_device(active) && active.count == n_active && active.ids != nullptr;
     if(!borrowed && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || (!step_discrete_particle_storage()
+       || (!(step_discrete_particle_storage() && n_active >= 256)
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {
         return 0;
     }

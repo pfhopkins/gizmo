@@ -411,6 +411,7 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
     const bool device_in_place = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host();
     const bool discrete_allowed = step_discrete_particle_storage()
+        && n_act >= 256
         && nlr_host_all_ptr()->GPUParticleLoopOffloadMinCount != INT_MAX;
     if (native || (device_in_place && (discrete_allowed || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))))
     {
@@ -1484,6 +1485,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
     const bool partial_dev = aux.partial_finalized_on_device != 0;
     if(partial_dev && (!aux.host_buffers_ready || (int)aux.slot_needs_host_finalize.size() < N)) {return 1;}
     const bool discrete = step_discrete_particle_storage()
+        && N >= 256
         && host_all->GPUParticleLoopOffloadMinCount != INT_MAX;
     const bool hbm_default_fin =
         (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && N >= 1024);
@@ -2221,6 +2223,7 @@ void density(void)
         /* Resident rows took the prepass inside their selection scan (density_build_active_list). */
         bool prepass_done_gpu = resident != nullptr;
         const bool pre_hbm_discrete = step_discrete_particle_storage()
+            && n_act_pre >= 256
             && host_all->GPUParticleLoopOffloadMinCount != INT_MAX;
         if (!resident && n_act_pre > 0
             && gizmo_particle_storage_device_reads_in_place()

@@ -454,7 +454,7 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
     long long bin_cnt[TIMEBINS] = {0};
     bool reduced_on_gpu = false;
     const bool allow_gpu = gizmo_particle_storage_is_device_resident()
-        && ((borrowed_ids && gravtree_discrete_device_storage())
+        && ((borrowed_ids && gravtree_discrete_device_storage() && n_active >= 256)
             || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active));
     if(allow_gpu)
     {
@@ -5471,7 +5471,7 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
         && active_view.count == n_active && active_view.ids != nullptr;
     if(!borrowed_ids && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || (!(borrowed_ids && gravtree_discrete_device_storage())
+       || (!(borrowed_ids && gravtree_discrete_device_storage() && n_active >= 256)
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {return 0;}
 
     const bool want_frz = (frozen_cand_out != nullptr);
@@ -5610,7 +5610,7 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
         && active_view.count == n_active && active_view.ids != nullptr;
     if(!borrowed_ids && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || (!(borrowed_ids && gravtree_discrete_device_storage())
+       || (!(borrowed_ids && gravtree_discrete_device_storage() && n_active >= 256)
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {return 0;}
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(!binary_replay_ii_out || binary_replay_cap <= 0 || !n_binary_replay_out) {return 0;}

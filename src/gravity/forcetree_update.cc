@@ -1934,7 +1934,7 @@ static int force_update_hmax_on_device(void)
   const long long n_act = resident ? active.count : step_active_iteration_count();
   if(n_act == 0) {return 0;}
   const bool canonical = gpu_gravity_tree_mirror_canonical();
-  if(resident && step_discrete_particle_storage()
+  if(resident && step_discrete_particle_storage() && n_act >= 256
      && (All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted)
      && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))) {return 1;}
   if(canonical) {

@@ -101,7 +101,11 @@ static void gpu_drift_trim_oversized_scratch_(void)
     }
 }
 
-namespace { void step_release_lists(); }
+namespace {
+void step_release_lists();
+bool step_active_already_drifted(const int *active_ids_dev, int n_active, integertime time1);
+void step_note_active_drifted(const int *active_ids_dev, int n_active, integertime time1);
+}
 
 void gpu_drift_workspace_release(void)
 {
@@ -757,9 +761,11 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
 int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1)
 {
     if(!active_ids_dev || n_active <= 0 || !P) {return 0;}
+    if(step_active_already_drifted(active_ids_dev, n_active, time1)) {return 1;}
     constexpr bool shared_accessible = Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
     if(!shared_accessible || !gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host()) {return 0;}
     const bool allow_discrete = step_discrete_particle_storage()
+        && n_active >= 256
         && All.GPUDriftOffloadMinCount != INT_MAX;
     if(!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
 
@@ -794,6 +800,7 @@ int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime
     }
 
     if(n_need <= 0) {
+        step_note_active_drifted(active_ids_dev, n_active, time1);
         gpu_drift_trim_oversized_scratch_();
         return 1;
     }
@@ -841,6 +848,7 @@ int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime
     host_walk_shadow_update_device_indices(kidx, n_need);
     gizmo_note_device_geometry_write();
     nlr_mode_b_sym_step_cache_invalidate();
+    step_note_active_drifted(active_ids_dev, n_active, time1);
     gpu_drift_trim_oversized_scratch_();
     gpu_particles_arena_invalidate();
     return 1;
@@ -880,6 +888,35 @@ integertime candidate_time = -1;
 bool active_on_device = false, active_on_host = true;
 integertime published_active_time = -1;
 long long published_active_step = -1;
+integertime drifted_candidates_time = -1;
+long long drifted_candidates_step = -1;
+particle_arena::LayoutStamp drifted_candidates_layout{};
+bool active_drifted_current = false;
+integertime active_drifted_time = -1;
+long long active_drifted_step = -1;
+particle_arena::LayoutStamp active_drifted_layout{};
+
+bool step_active_already_drifted(const int *active_ids_dev, int n_active, integertime time1)
+{
+    return active_on_device && active_drifted_current
+        && active_ids_dev == current_kick.ids && n_active == current_kick.count
+        && time1 == active_drifted_time && All.Ti_Current == active_drifted_time
+        && All.NumCurrentTiStep == active_drifted_step
+        && active_drifted_layout.generation == particle_arena::layout_stamp().generation;
+}
+
+void step_note_active_drifted(const int *active_ids_dev, int n_active, integertime time1)
+{
+    if(active_on_device && active_ids_dev == current_kick.ids && n_active == current_kick.count
+       && time1 == All.Ti_Current && published_active_time == time1
+       && published_active_step == All.NumCurrentTiStep
+       && active_layout.generation == particle_arena::layout_stamp().generation) {
+        active_drifted_current = true;
+        active_drifted_time = time1;
+        active_drifted_step = All.NumCurrentTiStep;
+        active_drifted_layout = active_layout;
+    }
+}
 
 // Fixed-size pages keep every bin logically contiguous without relocating its
 // existing entries on append. Only page numbers pass through the free stack.
@@ -1206,6 +1243,13 @@ void step_release_lists()
     bin_tile_ranks.release();
     bin_tile_counts.release();
     release_bin_storage();
+    drifted_candidates_time = -1;
+    drifted_candidates_step = -1;
+    drifted_candidates_layout = {};
+    active_drifted_current = false;
+    active_drifted_time = -1;
+    active_drifted_step = -1;
+    active_drifted_layout = {};
     if(step_drift_outside) {gizmo_gpu_free_shared(step_drift_outside); step_drift_outside = nullptr;}
 }
 
@@ -1215,6 +1259,8 @@ bool step_rebuild_timebin_membership(bool prefer_host)
 {
     bin_membership_valid = bin_links_dirty = bin_host_import_pending = false;
     candidate_layout = {};
+    drifted_candidates_time = -1;
+    active_drifted_current = false;
 #if defined(KOKKOS_ENABLE_HIP)
     // Startup and host Peano ordering already threaded the bins in ascending
     // slot order. Import those links without touching host-resident P on HIP.
@@ -1230,6 +1276,8 @@ bool step_rebuild_timebin_membership(bool prefer_host)
 void step_timebin_layout_published(bool storage_only)
 {
     // Domain publishes the rebuilt layout and storage resize preserves slot identities.
+    drifted_candidates_time = -1;
+    active_drifted_current = false;
     if(bin_membership_valid) {bin_layout = particle_arena::layout_stamp();}
     if(storage_only) {
         if(active_on_device) {active_layout = particle_arena::layout_stamp();}
@@ -1270,6 +1318,8 @@ void step_timebins_host_edit()
     bin_host_import_pending |= membership_current();
     bin_membership_valid = false;
     candidate_layout = {};
+    drifted_candidates_time = -1;
+    active_drifted_current = false;
 }
 
 bool step_prepare_timestep_membership()
@@ -1299,6 +1349,8 @@ void step_finish_timestep_membership(const int *counts)
     scatter_bin_members(next_drift.ids, next_drift.count, base);
     bin_links_dirty = true;
     candidate_layout = {};
+    drifted_candidates_time = -1;
+    active_drifted_current = false;
 }
 
 void step_invalidate_active()
@@ -1307,6 +1359,8 @@ void step_invalidate_active()
     active_on_host = true;
     published_active_step = -1;
     candidate_layout = {};
+    drifted_candidates_time = -1;
+    active_drifted_current = false;
 }
 
 bool step_borrow_active_device(StepActiveDeviceView &view)
@@ -1416,6 +1470,9 @@ void step_materialize_active()
 
 bool step_publish_active()
 {
+    const auto pre_layout = particle_arena::layout_stamp();
+    const bool reused_candidates = (candidate_time == All.Ti_Current
+        && candidate_layout.generation == pre_layout.generation);
     if(!step_device_available() || !collect_step_candidates(All.Ti_Current) ||
        !next_force.reserve(next_drift.count, "step_next_force")) {return false;}
     const int count = next_drift.count;
@@ -1423,6 +1480,7 @@ bool step_publish_active()
     int *output = next_force.ids;
     const auto *p = P;
     int positive_mass = 0;
+    bool scan_ok = true;
     if(count) {
         Kokkos::parallel_scan("step_select_positive_mass", count, KOKKOS_LAMBDA(int k, int &sum, bool final) {
             const int i = input[k];
@@ -1434,6 +1492,7 @@ bool step_publish_active()
         if(gizmo_gpu_check_last_error("step_select_positive_mass", count)) {
             gizmo_request_controlled_stop(7726, "active list construction failed", __FILE__, __LINE__, __FUNCTION__);
             positive_mass = 0;
+            scan_ok = false;
         }
     }
     next_force.count = positive_mass;
@@ -1443,6 +1502,13 @@ bool step_publish_active()
     active_on_host = false;
     published_active_time = All.Ti_Current;
     published_active_step = All.NumCurrentTiStep;
+    active_drifted_current = scan_ok && reused_candidates
+        && drifted_candidates_time == All.Ti_Current
+        && drifted_candidates_step == All.NumCurrentTiStep
+        && drifted_candidates_layout.generation == active_layout.generation;
+    active_drifted_time = active_drifted_current ? All.Ti_Current : -1;
+    active_drifted_step = active_drifted_current ? All.NumCurrentTiStep : -1;
+    active_drifted_layout = active_drifted_current ? active_layout : particle_arena::LayoutStamp{};
     return true;
 }
 
@@ -1463,11 +1529,19 @@ static void step_drift_one(int i, integertime time, particle_data *p, gas_cell_d
 
 bool step_drift_candidates(integertime time)
 {
+    drifted_candidates_time = -1;
+    drifted_candidates_step = -1;
+    drifted_candidates_layout = {};
     if(!step_device_available()) {return false;}
     BinRanges rows{};
     if(!collect_step_candidates(time, &rows)) {return false;}
     const int count = next_drift.count;
-    if(!count) {return true;}  // an empty step allocates nothing
+    if(!count) {
+        drifted_candidates_time = time;
+        drifted_candidates_step = All.NumCurrentTiStep;
+        drifted_candidates_layout = particle_arena::layout_stamp();
+        return true;  // an empty step allocates nothing
+    }
     int *ids = next_drift.ids;
     if(!step_drift_outside) {
         step_drift_outside = static_cast<int *>(gizmo_gpu_alloc_shared(sizeof(int), "step_drift_outside"));
@@ -1527,8 +1601,13 @@ bool step_drift_candidates(integertime time)
     }
     OTH_CONTROL_SITE(StepDriftFence);
     Kokkos::DefaultExecutionSpace().fence("step_drift_candidates");
-    if(gizmo_gpu_check_last_error("step_drift_candidates", count)) {
+    const bool drift_err = gizmo_gpu_check_last_error("step_drift_candidates", count) != 0;
+    if(drift_err) {
         gizmo_request_controlled_stop(7726, "resident drift phase failed", __FILE__, __LINE__, __FUNCTION__);
+    } else {
+        drifted_candidates_time = time;
+        drifted_candidates_step = All.NumCurrentTiStep;
+        drifted_candidates_layout = particle_arena::layout_stamp();
     }
     device_end(phase);
     gizmo_note_device_geometry_write();
@@ -1880,7 +1959,7 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
     const int n_active = all_particles ? NumPart : have_device_active ? active.count : int(ActiveParticleList.size());
     if(n_active == 0) {return 1;}
     const bool discrete_active = have_device_active && step_discrete_particle_storage();
-    if(!all_particles && !discrete_active && n_active < 256) {return 0;}
+    if(!all_particles && n_active < 256) {return 0;}
     if(gizmo_particle_storage_is_host_resident()) {return 0;}
     if(gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
@@ -2071,6 +2150,7 @@ int gizmo_gpu_sfr_filter_active(const int *active_list, int n_active, int **cand
     if(gizmo_gpu_default_space_is_host() || gizmo_particle_storage_is_host_resident() ||
        !gizmo_particle_storage_device_reads_in_place()) {return 0;}
     const bool allow_discrete_sfr = step_discrete_particle_storage()
+        && n_active >= 256
         && All.GPUParticleLoopOffloadMinCount != INT_MAX;
     if(!allow_discrete_sfr &&
        !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long)n_active)) {return 0;}
@@ -2452,6 +2532,7 @@ int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **si
     if(n_active <= 0 || !sinks_out || !n_sinks_out || !P) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()) {return 0;}
     const bool allow_discrete_sink = step_discrete_particle_storage()
+        && n_active >= 256
         && All.GPUParticleLoopOffloadMinCount != INT_MAX;
     if(!allow_discrete_sink
        && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
@@ -2558,6 +2639,7 @@ int gizmo_gpu_filter_spawn_candidates(const int *active_list, int n_active, int 
     (void)active_list; (void)n_active; return 0;
 #else
     const bool allow_discrete_spawn = step_discrete_particle_storage()
+        && n_active >= 256
         && All.GPUParticleLoopOffloadMinCount != INT_MAX;
     if(n_active <= 0 || !cands_out || !n_cands_out || !P || !gizmo_particle_storage_is_device_resident() ||
        (!allow_discrete_spawn
@@ -2649,7 +2731,7 @@ int gizmo_gpu_find_nearest_gas(double px, double py, double pz, int n_gas, MyIDT
     if(!best_j_out || n_gas <= 0 || !P || !CellP) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()) {return 0;}
     // Wind spawning already requires a nearest-gas search over these same rows.
-    if(!step_discrete_particle_storage()
+    if(!(step_discrete_particle_storage() && n_gas >= 256)
        && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_gas)) {return 0;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
