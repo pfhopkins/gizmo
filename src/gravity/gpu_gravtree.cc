@@ -1040,7 +1040,8 @@ extern "C" void gpu_gravtree_tables_release(void)
  * Returns 0 on success (out->active=1), nonzero if the tables are not ready
  * (out->active=0); the caller treats a nonzero return as a hard stop. */
 #ifdef GIZMO_GPU_EWALD_POT_CORRECTION
-static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
+static int  gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
+static bool gpu_ewald_pot_table_is_ready(void);
 #endif
 
 /* -------------------------------------------------------------------------
@@ -4016,6 +4017,7 @@ struct GravS3State {
 
     /* Retired exported buffers awaiting peer hipIpcCloseMemHandle */
     std::vector<void *> retired_ptrs;
+    int                 close_failed_sticky;
 
     /* Helper peer IPC handle cache indexed by donor_node_rank */
     GravS3PeerCacheEntry peer_cache[GRAV_S3_MAX_NODE_RANKS];
@@ -4046,6 +4048,7 @@ static bool grav_s3_close_peer_slot(int peer, int slot)
 {
     if(peer >= 0 && peer < GRAV_S3_MAX_NODE_RANKS && g_s3.peer_cache[peer].ptr[slot]) {
         const bool ok = grav_ipc_close_handle(g_s3.peer_cache[peer].ptr[slot]);
+        if(!ok) {g_s3.close_failed_sticky = 1;}
         g_s3.peer_cache[peer].ptr[slot] = nullptr;
         g_s3.peer_cache[peer].gen[slot] = 0;
         return ok;
@@ -4073,6 +4076,10 @@ static bool grav_s3_ensure_donor_slab(int slot, size_t need_bytes, const char *l
     if(!gizmo_device_has_room(want, 0.70)) {
         want = need_bytes;
         if(!gizmo_device_has_room(want, 0.70)) {return false;}
+    }
+    if(buf && g_s3.exported[slot]) {
+        try { g_s3.retired_ptrs.reserve(g_s3.retired_ptrs.size() + 1); }
+        catch(...) {return false;}
     }
     char *fresh = (char *) grav_s3_alloc_raw_ipc(want, label);
     if(!fresh && want != need_bytes) {
@@ -4110,13 +4117,24 @@ static int grav_s3_trim_if_idle(void)
     for(int slot = 0; slot < 2; slot++) {
         char *&buf = (slot == 0) ? g_s3.tree_buf : g_s3.io_buf;
         size_t &cap = (slot == 0) ? g_s3.tree_cap : g_s3.io_cap;
-        if(buf && !g_s3.exported[slot]) {
+        if(!buf) {continue;}
+        if(!g_s3.exported[slot]) {
             if(!trimmed) {Kokkos::fence("grav_s3_slab_trim");}
             grav_s3_free_raw_ipc(buf);
             buf = nullptr;
             cap = 0;
             g_s3.cached_handle_valid[slot] = 0;
             trimmed = 1;
+        } else {
+            /* Queue exported slab for collective peer-close + free at next s3_node_entry. */
+            try {
+                g_s3.retired_ptrs.push_back(buf);
+                buf = nullptr;
+                cap = 0;
+                g_s3.local_gen[slot]++;
+                g_s3.exported[slot] = 0;
+                g_s3.cached_handle_valid[slot] = 0;
+            } catch(...) {}
         }
     }
     return trimmed;
@@ -4131,7 +4149,6 @@ static bool grav_s3_get_donor_handle(int slot, GravIpcHandle_t *out)
         g_s3.cached_handle_valid[slot] = 1;
     }
     *out = g_s3.cached_handle[slot];
-    g_s3.exported[slot] = 1;
     return true;
 }
 
@@ -4151,7 +4168,7 @@ static void *grav_s3_open_peer_slot(int peer, int slot, uint64_t gen, const Grav
 extern "C" void gpu_gravtree_s3_shutdown_release(void)
 {
     Kokkos::fence("grav_s3_release_all");
-    const bool close_ok = grav_s3_close_all_peers();
+    const bool close_ok = grav_s3_close_all_peers() && !g_s3.close_failed_sticky;
     int mpi_fin = 0;
     MPI_Finalized(&mpi_fin);
     int all_close_ok = close_ok ? 1 : 0;
@@ -4313,7 +4330,7 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
 
     /* Collective reclamation of any retired exported donor slabs after all peers close stale handles. */
     int any_retired = 0;
-    int my_close_ok = 1;
+    int my_close_ok = g_s3.close_failed_sticky ? 0 : 1;
     for(int r = 0; r < n_node; r++) {
         if(offers[r].has_retired) {any_retired = 1;}
         for(int s = 0; s < 2; s++) {
@@ -4488,9 +4505,15 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
                 });
             exec.fence("grav_s3_donor_ready");
             if(gizmo_gpu_check_last_error("grav_s3_pack_targets", assigned)) {prep_ok = false;}
+        } else {
+            exec.fence("grav_s3_donor_prep_abort");
         }
     } catch(...) {
-        try { Kokkos::fence("grav_s3_pack_recover"); } catch(...) {}
+        try { Kokkos::fence("grav_s3_pack_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "gpu_gravtree_s3_donor_run_flat: prep recovery fence failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
         prep_ok = false;
     }
     if(!prep_ok) {
@@ -4544,6 +4567,8 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
         MPI_Isend(&m, (int) sizeof(GravS3ReadyMsg), MPI_BYTE,
                   g_s3.helpers[h].helper_node_rank, GRAV_S3_TAG_READY, GizmoNodeComm, &send_reqs[h]);
         if(m.ok) {
+            g_s3.exported[0] = 1;
+            g_s3.exported[1] = 1;
             MPI_Irecv(&done_msgs[h], (int) sizeof(GravS3DoneMsg), MPI_BYTE,
                       g_s3.helpers[h].helper_node_rank, GRAV_S3_TAG_DONE, GizmoNodeComm, &recv_reqs[n_active_helpers++]);
         }
@@ -4574,6 +4599,7 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
             gizmo_fatal_hard_exit_reviewed(90009003, "gpu_gravtree_s3_donor_run_flat: recovery fence failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
+        for(int a = 0; a < num_active; a++) {d_failed[a] = 1;}
         gizmo_request_controlled_stop(90009001, "gpu_gravtree_s3_donor_run_flat: donor kept walk threw",
                                       __FILE__, __LINE__, __FUNCTION__);
         return true;
@@ -4662,11 +4688,20 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
             GravS3DoneMsg done{};
             done.ok = 0;
 
-            /* Decline helper execution gracefully if helper hit a stop/error during its own walk or lacks headroom for optional tables. */
-            const bool helper_healthy = (gizmo_controlled_stop_local_reason() == nullptr
+            /* Decline helper execution gracefully if helper hit a stop/error during its own walk or lacks pre-initialized tables/headroom. */
+            try {
+            const bool tables_prewarmed = (tu_drift_kick_table_dev != nullptr)
+#ifdef PMGRID
+                && (g_d_shortrange_tab != nullptr)
+#endif
+#ifdef GIZMO_GPU_EWALD_POT_CORRECTION
+                && gpu_ewald_pot_table_is_ready()
+#endif
+                ;
+            const bool helper_healthy = (tables_prewarmed
+                                         && gizmo_controlled_stop_local_reason() == nullptr
                                          && gizmo_gpu_device_has_error() == 0
                                          && gizmo_device_has_room(64ULL << 20, 0.5));
-            try {
             if(helper_healthy) {
             void *peer_tree_raw = grav_s3_open_peer_slot(msg.donor_node_rank, 0, msg.gen[0], msg.handles[0]);
             void *peer_io_raw   = grav_s3_open_peer_slot(msg.donor_node_rank, 1, msg.gen[1], msg.handles[1]);
@@ -6293,6 +6328,11 @@ static int gpu_ewald_tables_acquire(void)
 }
 
 #ifdef GIZMO_GPU_EWALD_POT_CORRECTION
+static bool gpu_ewald_pot_table_is_ready(void)
+{
+    return (g_d_potcorr != NULL);
+}
+
 static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out)
 {
     out->potcorr = NULL; out->fac_intp = 0.0; out->active = 0;
