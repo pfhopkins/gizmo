@@ -98,4 +98,8 @@
   affects, and what was run to check it.
 - Before pushing, `git log origin/<branch>..HEAD`: a plain push sends every local commit. Pushing, and anything that changes a
   shared branch, waits for the developer's explicit go.
+- **Temporary branch hygiene on `origin` (BLOCKING):** Never proliferate per-experiment branches (`exp/*`, `opt/*`, `perf/*`,
+  `review/*`, `fix/*`, `tmp/*`) on `origin`. Run individual experiments on local-only branches/worktrees or reuse **one** rolling
+  `exp/<machine>/<track>` branch on `origin` (at most 1–2 remote branches at any time). Delete any temporary remote branch from
+  `origin` (`git push origin --delete <branch>`) immediately once merged, superseded, or ruled out so `origin` stays navigable.
 - Pull requests follow the User Guide's contribution steps.

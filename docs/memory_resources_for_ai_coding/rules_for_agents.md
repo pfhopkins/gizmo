@@ -76,3 +76,4 @@ below apply them. "The developer" means the human you work for: every decision m
 - Blame the compiler or floating point for a CPU-versus-GPU difference larger than roundoff: it has almost always been a bug in
   the code. Claim a compiler defect only with a minimal reproducer.
 - Add a test problem to `test/` for a one-off check (see `workflow_build_test_review_commit.md`).
+- Accumulate temporary branches (`exp/*`, `opt/*`, `perf/*`, `review/*`, `fix/*`, `tmp/*`, `test/*`) on `origin`: keep at most 1–2 active remote branches per machine/track, run per-experiment work on local-only branches or reuse one rolling `exp/<machine>/<track>` branch, and delete any temporary branch from `origin` immediately once merged, superseded, or ruled out.
