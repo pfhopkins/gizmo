@@ -1537,7 +1537,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
     domain_records_drop();
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this decomposition */
+    gpu_domain_retire_light();   /* retain bounded device scratch across decompositions */
     cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Per-rank particle-type validation. A bad type must not continue into
@@ -1612,6 +1612,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   domain_particle_layout_changed("domain_Decomposition", particles_ordered);
   step_timebin_layout_published();
   const double startup_publish_end = time_startup ? my_second() : 0;
+  gpu_domain_retire_light();   /* post-exchange ordering and timebins can reuse scratch */
   report_memory_ledger_on_growth("post-domain");  /* memory peak (persistent + tree); collective; prints only on growth */
   if(time_startup)
     {
@@ -2155,6 +2156,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     domain_particle_layout_changed("domain_Decomposition_light", 0, (!light_host_touched_particles && exch_info.gpu_survived) ? 1 : 0);
     step_timebin_layout_published();
     g_domain_phase_diag.post_lay += timediff(post_phase_t0, my_second());
+    gpu_domain_retire_light();   /* timebin reconstruction can reuse scratch */
     report_memory_ledger_on_growth("post-domain-light");  /* same memory boundary as full decomposition; collective; growth-gated */
     if(UseAllTimeBins == 0) {domain_reset_work_history();}
     g_domain_phase_diag.post_ph += timediff(light_post_t0, my_second());

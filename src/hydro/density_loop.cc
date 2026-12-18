@@ -1353,6 +1353,7 @@ int DensitySpec::apply_active_writeback_iterative_device(
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
     auto* aux = static_cast<Aux*>(args.aux);
     if (!aux || n_all <= 0 || !d_index || !d_accum || !d_radius || !args.P) { return 0; }
+    if (!gizmo_gpu_default_space_is_host() && !gizmo_particle_storage_device_reads_in_place()) { return 0; }
     const struct global_data_all_processes *host_all = nlr_host_all_ptr();
     DensityModeDFailLease fail_lease;
     DensityNvtFailRecord *d_fail = fail_lease.record;

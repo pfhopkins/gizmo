@@ -6741,7 +6741,6 @@ struct ModeDCallLease {
         for(const ModeDLeaseBuffer &row : rows) {
             if(!is_kept_iter_row(row.slot) && *row.slot != nullptr) { any = 1; }
         }
-        any |= (arena.base != nullptr);
         if(any) {Kokkos::fence("mode_d_exchange_release");}
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {
             if(is_kept_iter_row(rows[k].slot)) { continue; }
@@ -6763,7 +6762,7 @@ struct ModeDCallLease {
         stream.release_storage();
         ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
         buffers(rows, 0, 0, 0, 0, 0);
-        int any = 0;
+        int any = (arena.base != nullptr) ? 1 : 0;
         for(const ModeDLeaseBuffer &row : rows) {any |= (*row.slot != nullptr);}
         any |= (arena.base != nullptr);
         /* Kernels and copies that use this storage are enqueued, not finished: wait for them. */
@@ -9258,17 +9257,17 @@ static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int
     f.member_failed = w.member_failed; f.failed_by_reason = w.failed_by_reason;
     f.top_rank = top_rank; f.top_rank_span = top_rank_span;
     int *mf = w.member_failed, *fr = w.failed_by_reason;
+    const int n_clear = std::max<int>(M, MODE_D_PACKET_FAIL_REASONS);
     const auto clear = KOKKOS_LAMBDA(int k) {
-        mf[k] = 0;
+        if(k < M) {mf[k] = 0;}
         if(k < MODE_D_PACKET_FAIL_REASONS) {fr[k] = 0;}
     };
     if(independent_wait) {
-        gizmo_gpu_kernel_launch_async(*independent_wait, "ngl_packet_clear", M, clear, __FILE__, __LINE__);
+        gizmo_gpu_kernel_launch_async(*independent_wait, "ngl_packet_clear", n_clear, clear, __FILE__, __LINE__);
         independent_wait->fence("ngl_packet_clear");
     } else {
-        gizmo_gpu_kernel_launch("ngl_packet_clear", M, clear);
+        gizmo_gpu_kernel_launch("ngl_packet_clear", n_clear, clear);
     }
-    if(M < MODE_D_PACKET_FAIL_REASONS) {for(int k = M; k < MODE_D_PACKET_FAIL_REASONS; k++) {fr[k] = 0;}}
     if(independent_wait) {
         Kokkos::TeamPolicy<> policy(*independent_wait, league, q, 1);
         policy.set_scratch_size(0, Kokkos::PerTeam(f.plan.bytes));
@@ -9861,6 +9860,7 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
                                       tree, policy, anomaly, 0u);
         step.commit(kk, policy.s);
     });
+    (void)gizmo_gpu_check_last_error("nlr_mode_d_export", n, 0);
 }
 
 /* An exclusive scan of n counts into out[0..n], out[n] the total. */
@@ -10046,7 +10046,6 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         ModeDQueryRun *query_runs = nullptr;
         if(a_begin < N && !stop_code) {
             const long long capacity = A.capacity;
-            const long long *bound = L.active_envelope_scan, *node_scan = L.active_node_scan;
             long long *info = L.round_info;
             const int first = a_begin;
             long long node_offset_base = 0;
@@ -10055,6 +10054,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 a_end = N;
                 n_rec = (int) totals[1];
             } else {
+                const long long *bound = L.active_envelope_scan, *node_scan = L.active_node_scan;
                 /* The largest run of whole actives whose bounds fit: one active always fits (admission). */
                 Kokkos::parallel_for("mode_d_round_end", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
                     int lo = first + 1, hi = N;

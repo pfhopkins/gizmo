@@ -61,7 +61,10 @@ using DdExec  = Kokkos::DefaultExecutionSpace;
 using DdDev   = GIZMO_KOKKOS_DEVICE_SPACE;
 using DdIdx64 = Kokkos::RangePolicy<DdExec, Kokkos::IndexType<int64_t>>;
 
-/* Grow-only device scratch, returned at the end of each decomposition (gpu_domain_release). */
+/* Persistent grow-only device scratch retained across decompositions up to a bounded
+ * 256 MiB cap (trimmed under device pressure via gpu_domain_trim_if_idle() when idle,
+ * and fully freed at shutdown via gpu_domain_release()). */
+static constexpr size_t GPU_DOMAIN_SCRATCH_RETAIN_CAP = 256ULL * 1024ULL * 1024ULL;
 struct DdBuf {void *p = nullptr; size_t cap = 0;};
 static DdBuf g_bulk;    /* records / export order */
 static DdBuf g_keys;    /* cached Peano keys from gpu_domain_peano_keys (reused by gpu_domain_walk_topleaves) */
@@ -80,6 +83,7 @@ struct GpuTopNodeWalk { int Daughter; int Leaf; };
 static DdBuf g_topwalk;
 static int   g_topwalk_valid = 0;
 static int   g_topwalk_ntop  = 0;
+static bool g_domain_scratch_idle = false;
 static std::vector<uint16_t> g_timebin_tags;
 
 static void dd_buf_free(DdBuf &b) {if(b.p) {gizmo_gpu_free_device(b.p);} b.p = nullptr; b.cap = 0;}
@@ -102,6 +106,7 @@ static size_t dd_cache_rounded_bytes(size_t n)
 
 static void *dd_buf_reserve(DdBuf &b, size_t bytes, const char *label)
 {
+    g_domain_scratch_idle = false;
     if(bytes == 0) {bytes = 8;}
     if(&b == &g_bulk) {g_order_n = g_order_m = g_walk_n = -1;}
     if(b.p && b.cap >= bytes) {return b.p;}
@@ -2265,12 +2270,15 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
 
 void gpu_domain_retire_light(void)
 {
-    constexpr size_t retain_limit = (size_t) 256 * 1024 * 1024;
-    DdBuf *buffers[] = {&g_bulk, &g_small, &g_pack, &g_dest, &g_keys, &g_xkeys, &g_xdesc};
+    const size_t retain_limit = GPU_DOMAIN_SCRATCH_RETAIN_CAP;
+    DdBuf *buffers[] = {&g_bulk, &g_small, &g_pack, &g_dest, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk};
     constexpr int nbuf = (int) (sizeof(buffers) / sizeof(buffers[0]));
     bool release[nbuf] = {};
-    size_t retained = g_topwalk.cap;
-    for(DdBuf *b : buffers) {retained += b->cap;}
+    size_t retained = 0;
+    const auto allocation_bytes = [](const DdBuf &buf) {
+        return buf.p ? std::max((size_t)64 << 10, dd_cache_rounded_bytes(buf.cap)) : 0;
+    };
+    for(DdBuf *b : buffers) {retained += allocation_bytes(*b);}
 
     if(retained > retain_limit) {
         /* Free the largest buffers first until the retained set fits the bound. */
@@ -2280,7 +2288,7 @@ void gpu_domain_retire_light(void)
                 if(!release[i] && buffers[i]->p && (largest < 0 || buffers[i]->cap > buffers[largest]->cap)) {largest = i;}
             }
             if(largest < 0) {break;}
-            retained -= buffers[largest]->cap;
+            retained -= allocation_bytes(*buffers[largest]);
             release[largest] = true;
         }
     }
@@ -2289,11 +2297,26 @@ void gpu_domain_retire_light(void)
     if(need_fence) {
         Kokkos::fence("gpu_domain_retire_light");
         for(int i = 0; i < nbuf; i++) {if(release[i]) {dd_buf_free_unfenced(*buffers[i]);}}
+        if(!g_topwalk.p) {g_topwalk_valid = 0; g_topwalk_ntop = 0;}
     }
 
     g_dest_n = -1;
     g_keys_n = g_walk_n = -1;
     g_order_n = g_order_m = -1;
+    g_timebin_tags.clear();
+    g_domain_scratch_idle = true;
+}
+
+extern "C" int gpu_domain_trim_if_idle(void)
+{
+    if(!g_domain_scratch_idle) {return 0;}
+    if(!g_bulk.p && !g_dest.p && !g_small.p && !g_pack.p && !g_keys.p && !g_xkeys.p && !g_xdesc.p) {return 0;}
+    try {Kokkos::fence("gpu_domain_trim_if_idle");}
+    catch(...) {return 0;}
+    for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc}) {
+        dd_buf_free_unfenced(*buf);
+    }
+    return 1;
 }
 
 void gpu_domain_release(void)
