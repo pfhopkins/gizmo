@@ -2885,50 +2885,56 @@ static int domain_targeted_keep_owners_solve(int multipledomains,
             sift_up(idx);
             sift_down(pos[(size_t) t]);
         }
-        /* Extract up to max_k <= 64 tasks != skip_task in exact ascending (val, task) order. */
+        /* Extract up to max_k <= 64 tasks != skip_task in exact ascending (val, task) order.
+         * Written without nested capture lambdas and marked noinline to avoid nvc++ 26.9 AArch64
+         * scalar-replacement miscompilation of cand[0]/csz when inlined into domain_targeted_keep_owners_solve. */
+#if defined(__GNUC__) || defined(__clang__) || defined(__NVCOMPILER)
+        __attribute__((noinline))
+#endif
         int extract_lowest(int max_k, int use_limit, double limit_val, int skip_task, int *out_tasks) const
         {
             const int sz = (int) h.size();
             if(sz <= 0 || max_k <= 0) {return 0;}
             int cand[160];
             int csz = 0;
-            auto cand_push = [&](int hidx) {
-                int i = csz++;
-                cand[i] = hidx;
-                while(i > 0)
-                {
-                    const int p = (i - 1) >> 1;
-                    if(!less(h[(size_t) cand[i]], h[(size_t) cand[p]])) {break;}
-                    const int tmp = cand[i]; cand[i] = cand[p]; cand[p] = tmp;
-                    i = p;
-                }
-            };
-            auto cand_pop = [&]() -> int {
-                const int top_idx = cand[0];
-                cand[0] = cand[--csz];
-                int i = 0;
-                for(;;)
-                {
-                    const int l = (i << 1) + 1;
-                    if(l >= csz) {break;}
-                    const int best = (l + 1 < csz && less(h[(size_t) cand[l + 1]], h[(size_t) cand[l]])) ? (l + 1) : l;
-                    if(!less(h[(size_t) cand[best]], h[(size_t) cand[i]])) {break;}
-                    const int tmp = cand[i]; cand[i] = cand[best]; cand[best] = tmp;
-                    i = best;
-                }
-                return top_idx;
-            };
-            cand_push(0);
+            cand[csz++] = 0;
             int n_out = 0;
             while(csz > 0 && n_out < max_k)
             {
-                const int idx = cand_pop();
+                const int idx = cand[0];
+                --csz;
+                if(csz > 0)
+                {
+                    cand[0] = cand[csz];
+                    int i = 0;
+                    for(;;)
+                    {
+                        const int l = (i << 1) + 1;
+                        if(l >= csz) {break;}
+                        const int best = (l + 1 < csz && less(h[(size_t) cand[l + 1]], h[(size_t) cand[l]])) ? (l + 1) : l;
+                        if(!less(h[(size_t) cand[best]], h[(size_t) cand[i]])) {break;}
+                        const int tmp = cand[i]; cand[i] = cand[best]; cand[best] = tmp;
+                        i = best;
+                    }
+                }
                 const auto &kv = h[(size_t) idx];
                 if(use_limit && kv.first >= limit_val) {break;}
                 if(kv.second != skip_task) {out_tasks[n_out++] = kv.second;}
-                const int l = (idx << 1) + 1;
-                if(l < sz) {cand_push(l);}
-                if(l + 1 < sz) {cand_push(l + 1);}
+                const int children[2] = {(idx << 1) + 1, (idx << 1) + 2};
+                for(int c = 0; c < 2; c++)
+                {
+                    const int hidx = children[c];
+                    if(hidx >= sz) {break;}
+                    int i = csz++;
+                    cand[i] = hidx;
+                    while(i > 0)
+                    {
+                        const int p = (i - 1) >> 1;
+                        if(!less(h[(size_t) cand[i]], h[(size_t) cand[p]])) {break;}
+                        const int tmp = cand[i]; cand[i] = cand[p]; cand[p] = tmp;
+                        i = p;
+                    }
+                }
             }
             return n_out;
         }

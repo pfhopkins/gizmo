@@ -304,14 +304,16 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
                                  std::vector<double> *unscaled_radii)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
-    const bool native_rows = n_rows > 0 && device && device->num_active == n_rows
+    const bool native_rows = n_rows > 0 && gsl_safety == 1.0 && device && device->num_active == n_rows
         && device->d_active && device->d_radii && gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_is_host_backend();
     query_radii.resize(native_rows ? 0 : (size_t)n_rows);
     const double *unscaled_ptr = nullptr;
-    if(native_rows || unscaled_radii) {
-        unscaled_ptr = device && device->d_radii ? device->d_radii : unscaled_radii->data();
-        if(!native_rows) {for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}}
+    if(native_rows) {
+        unscaled_ptr = device->d_radii;
+    } else if(unscaled_radii && (int)unscaled_radii->size() >= n_rows) {
+        unscaled_ptr = unscaled_radii->data();
+        for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}
     } else {
         OTH_HOST_ACQ_IF(n_rows > 0);
         OTH_HOT_DEP_IF(n_rows > 0);

@@ -1656,7 +1656,7 @@ gravity/gpu_topology_finalize.o: gravity/gpu_topology_finalize.cc $(INCL) $(CONF
 gravity/gpu_pseudo_update.o: gravity/gpu_pseudo_update.cc gravity/gpu_let_pack.h gravity/let_wire_codec.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 # Keep strict opening thresholds consistent across the host and native packers.
-LET_HOST_FP_CFLAGS = $(if $(filter Horizon%,$(SYSTYPE)),-Mnofma,-ffp-contract=off)
+LET_HOST_FP_CFLAGS = $(if $(filter "Horizon%" "Vista%" Horizon% Vista%,$(SYSTYPE)),-Mnofma,-ffp-contract=off)
 LET_GPU_FP_CFLAGS = $(if $(filter nvcc_wrapper,$(notdir $(firstword $(GPU_CC)))),--fmad=false -Xcompiler=$(LET_HOST_FP_CFLAGS),$(LET_HOST_FP_CFLAGS))
 gravity/gpu_let_pack.o: gravity/gpu_let_pack.cc gravity/gpu_let_pack.h gravity/gpu_let_select.h gravity/gpu_let_source.h gravity/gpu_tree_soa_moments.h gravity/let_wire_source.h gravity/let_wire_codec.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(LET_GPU_FP_CFLAGS) -c $< -o $@

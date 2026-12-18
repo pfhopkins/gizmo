@@ -2578,9 +2578,11 @@ extern "C" size_t gizmo_particle_storage_headroom_bytes(void)
        !gizmo_particle_storage_device_reads_in_place()) {return 0;}
     size_t free_b = 0, total_b = 0;
     if(!gizmo_gpu_device_memory(&free_b, &total_b) || total_b == 0) {return 0;}
-    /* The device-preferred placement threshold (particle_storage_placement) and the HBM budget. */
+    /* The device-preferred placement threshold (particle_storage_placement) and the HBM budget
+     * (45/64 of physical device memory: 45 GiB on 64 GiB MI250X, 67.5 GiB on 96 GiB GH200, 126.5 GiB on 180 GiB GB200). */
     const size_t share = total_b / (size_t) std::max(1, GizmoRanksPerGpu);
-    return std::min((size_t) (0.45 * (double) share), (size_t) 45 << 30);
+    const size_t device_budget = (total_b / 64ULL) * 45ULL;
+    return std::min((size_t) (0.45 * (double) share), device_budget);
 #else
     return 0;
 #endif
@@ -3304,9 +3306,10 @@ static GizmoDomainMpiWindows g_let_mpi_windows = {};
 
 extern "C" int gizmo_gpu_let_hbm_fits(size_t bytes)
 {
-    constexpr size_t budget = 45ULL << 30;
     size_t free_bytes = 0, total_bytes = 0;
-    if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes)) {return 0;}
+    if(!gizmo_gpu_device_memory(&free_bytes, &total_bytes) || total_bytes == 0) {return 0;}
+    /* Scale HBM budget with device capacity (45 GiB on 64 GiB MI250X, 67.5 GiB on 96 GiB GH200, 126.5 GiB on 180 GiB GB200). */
+    const size_t budget = (total_bytes / 64ULL) * 45ULL;
     const size_t used = total_bytes - std::min(total_bytes, free_bytes);
     /* Charge simultaneous LET allocations from ranks sharing this GCD. */
     const size_t ranks = size_t(std::max(1, GizmoRanksPerGpu));

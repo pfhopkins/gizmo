@@ -2171,12 +2171,12 @@ static int dd_reorder_fail(const char *why)
     return -1;
 }
 
-/* Device scratch is admitted only while the rank's HBM stays under the per-GCD ceiling (45 of 64 GiB). */
+/* Device scratch is admitted only while the rank's HBM stays under the per-device ceiling (45/64 of total HBM). */
 static bool dd_hbm_admits(size_t bytes)
 {
-    constexpr size_t ceiling = (size_t) 45 << 30;
     size_t free_b = 0, total_b = 0;
     if(!gizmo_gpu_device_memory(&free_b, &total_b) || total_b == 0) {return true;}   /* unknown: dd_buf_reserve still checks free room */
+    const size_t ceiling = (total_b / 64ULL) * 45ULL;
     free_b += gizmo_gpu_device_cache_bytes();
     const size_t used = (total_b > free_b) ? total_b - free_b : 0;
     return used <= ceiling && bytes <= ceiling - used;

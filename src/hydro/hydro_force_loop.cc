@@ -1931,7 +1931,7 @@ constexpr FieldMask hf_refresh_fields = fields(FG_GRAD) | fields(FG_TIMEBIN) | f
 
 static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_is_device_resident()) {return 0;}
+    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     auto phase = device_begin(fields(FG_GEOM) | hf_refresh_fields, 0, "pre_hydro_force_pack");
