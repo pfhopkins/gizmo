@@ -750,6 +750,7 @@ def test_ml_engine_autodiff_and_async_training():
                 f"-I{src_dir}",
                 "-DGRAVITY_DEEP_ORBIT",
                 "-DML_NEURAL_POTENTIAL",
+                "-DML_ENGINE_ENABLE_SELF_TESTS",
                 str(driver),
                 str(src_dir / "ml" / "ml_engine.cc"),
                 "-lkokkoscore", "-lkokkoscontainers", "-lm",

@@ -323,8 +323,10 @@ bool ml_engine_get_active_model_host(int slot_id, MLNeuralPotential &out, bool d
 Kokkos::View<const MLNeuralPotential*, Kokkos::DefaultExecutionSpace> ml_engine_get_active_models_device(int &active_buf_out);
 #endif
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Standalone exact-gradient self-test (returns max finite-difference discrepancies). */
 void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
+#endif
 
 /* ============================================================================
  * Generic Modular Operator Registry, Composable Layers, & Autodiff Core
@@ -1040,12 +1042,14 @@ bool ml_engine_get_operator_spec(int op_id, MlOperatorSpec &out);
 int  ml_engine_num_operators(void);
 void ml_engine_reset_registry(void);
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Generalized finite-difference self-test sweeping activations, layer kinds, heads, and physical transforms.
  * Returns true iff all max discrepancies pass tolerances across eps = 1e-5, 1e-6, 1e-7. */
 bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
                                           double &max_hess_err,
                                           double &max_param_grad_err,
                                           double &max_phys_err);
+#endif
 
 /* ============================================================================
  * S0-05: Device-Resident Data Plane, Reader Leases, Collective Publication,
@@ -1226,8 +1230,10 @@ bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
                                        uint32_t opt_adam_t = 0u);
 int  ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch);
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Self-test exercising S0-05 data plane, disjoint split, leases, collective publish, & preflight */
 bool ml_engine_self_test_s05_dataplane(MPI_Comm comm);
+#endif
 
 /* ============================================================================
  * S0-06: Bounded ML_DAG_MAX_TASKS-Task Idle-GPU DAG Runtime (ML_MAX_SLOTS_TOTAL slots x 4 stages),
@@ -1310,6 +1316,7 @@ bool ml_engine_dag_get_slot_status(int op_id, int slot_id, MlDagSlotStatus &out)
 void ml_engine_dag_get_stats(MlDagStats &out);
 void ml_engine_dag_reset(void);
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Self-test exercising S0-06 128-task DAG, supersession, anti-starvation coalescing, priority+aging, & contention */
 bool ml_engine_self_test_s06_dag(MPI_Comm comm);
 
@@ -1318,6 +1325,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm);
 bool ml_engine_self_test_s06_contention(MPI_Comm comm, double *out_bg_ms = nullptr,
                                         double *out_scoped_fg_ms = nullptr,
                                         double *out_global_fg_ms = nullptr);
+#endif
 
 /* ============================================================================
  * S0-07: Tail-Aware Admission Gate (med / p95 / max + capacity) &
@@ -1349,8 +1357,10 @@ bool ml_engine_save_gml2(FILE *fd);
 bool ml_engine_load_gml2_staged(FILE *fd, bool saw_eof = false);
 bool ml_engine_after_restart_read(MPI_Comm comm);
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Self-test exercising S0-07 tail-aware gate (5 positive-failure tests) + GML2 collective restart */
 bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm);
+#endif
 
 /* ============================================================================
  * S0-08: Cross-Platform Team-Tiled SMEM Generic Training, Holdout Validation,
@@ -1378,9 +1388,11 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
                                      double *d_outputs, uint8_t *d_ood_ok, int n_queries,
                                      const void *fg_exec_space = nullptr);
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Self-test exercising S0-08 SMEM budgets, 2-operator end-to-end generic device training,
  * tail-aware holdout gating, collective publish, and batched device-vs-host parity. */
 bool ml_engine_self_test_s08_team_kernels(MPI_Comm comm);
+#endif
 
 /* ============================================================================
  * S0-09: Production Live-Operator Registration, Topology Epoch, & GPU Preflight

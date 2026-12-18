@@ -1185,6 +1185,7 @@ Kokkos::View<const MLNeuralPotential*, ExecSpace> ml_engine_get_active_models_de
     return g_dev_published;
 }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err)
 {
     MLNeuralPotential m{};
@@ -1210,6 +1211,7 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err)
         }
     }
 }
+#endif /* ML_ENGINE_ENABLE_SELF_TESTS */
 
 namespace {
 static MlOperatorSpec g_op_registry[ML_MAX_OPERATORS];
@@ -1275,6 +1277,7 @@ int ml_engine_register_operator(const MlOperatorSpec &spec_in, bool allow_export
     return spec.op_id;
 }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
                                           double &max_hess_err,
                                           double &max_param_grad_err,
@@ -1522,6 +1525,7 @@ bool ml_engine_self_test_generic_autodiff(double &max_grad_err,
     return (max_grad_err < 1.0e-8 && max_hess_err < 1.0e-7 &&
             max_param_grad_err < 1.0e-8 && max_phys_err < 1.0e-7);
 }
+#endif /* ML_ENGINE_ENABLE_SELF_TESTS */
 
 /* ============================================================================
  * S0-05: Device-Resident Data Plane, Reader Leases, Collective Publication,
@@ -3056,6 +3060,7 @@ int ml_engine_collective_publish(MPI_Comm comm, uint64_t current_topology_epoch)
     return committed;
 }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
 {
     int my_rank = 0, n_ranks = 1;
@@ -3354,6 +3359,7 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     ml_engine_reset_registry();
     return all_ok_reduce(ok);
 }
+#endif /* ML_ENGINE_ENABLE_SELF_TESTS */
 
 /* ============================================================================
  * S0-06: Bounded ML_DAG_MAX_TASKS-Task Idle-GPU DAG Runtime (ML_MAX_SLOTS_TOTAL slots x 4 stages),
@@ -3556,8 +3562,10 @@ static bool ml_engine_launch_generic_holdout_device(int op_id, int slot_id,
                                                     const double *aux_host, bool sync_aux,
                                                     bool use_dag_buf,
                                                     int &n_hold_out, int &n_train_out);
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 static void ml_s06_launch_contention_probe(const ExecSpace &space,
                                            Kokkos::View<double*, ExecSpace> sink, int iters);
+#endif
 
 static bool ml_engine_dag_is_inflight(void)
 {
@@ -3909,6 +3917,7 @@ void ml_engine_dag_get_stats(MlDagStats &out)
     out = g_dag_stats;
 }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_engine_self_test_s06_dag(MPI_Comm comm)
 {
     int my_rank = 0;
@@ -4355,6 +4364,7 @@ bool ml_engine_self_test_s06_contention(MPI_Comm comm, double *out_bg_ms,
     MPI_Allreduce(&ok, &gok, 1, MPI_INT, MPI_MIN, comm);
     return gok == 1;
 }
+#endif /* ML_ENGINE_ENABLE_SELF_TESTS */
 
 /* ============================================================================
  * S0-07: Tail-Aware Admission Gate (med / p95 / max + capacity) &
@@ -4846,6 +4856,7 @@ bool ml_engine_after_restart_read(MPI_Comm comm)
     return all_h2d_ok == 1;
 }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
 {
     int my_rank = 0;
@@ -5010,6 +5021,7 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
     ml_engine_reset_registry();
     return all_ok(ok);
 }
+#endif /* ML_ENGINE_ENABLE_SELF_TESTS */
 
 /* ============================================================================
  * S0-08: Cross-Platform Team-Tiled SMEM Generic Training, Holdout Validation,
@@ -5691,6 +5703,7 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
     return true;
 }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_engine_self_test_s08_team_kernels(MPI_Comm comm)
 {
     int my_rank = 0;
@@ -5869,6 +5882,7 @@ bool ml_engine_self_test_s08_team_kernels(MPI_Comm comm)
     ml_engine_reset_registry();
     return all_ok(ok);
 }
+#endif /* ML_ENGINE_ENABLE_SELF_TESTS */
 
 /* ============================================================================
  * S0-09: Production Built-In 2-Operator Registration & Leased Parameter Readback
