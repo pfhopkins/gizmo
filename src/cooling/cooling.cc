@@ -8,8 +8,6 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
-#include <optional>
-#include <stdexcept>
 #include <vector>
 #include <climits>
 #include <Kokkos_Core.hpp>
@@ -6419,132 +6417,6 @@ static struct {
     int send_count = 0;
 } g_kick_pipeline;
 #endif
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-struct TransportDeepStream {
-#if defined(KOKKOS_ENABLE_CUDA)
-    cudaStream_t stream = nullptr;
-#else
-    hipStream_t stream = nullptr;
-#endif
-    std::optional<Kokkos::DefaultExecutionSpace> exec;
-    GizmoGpuEvent halo_done, ring2_flux_done, deep_flux_done, deep_done[2];
-    int deep_phase = 0;
-    bool pending = false;
-
-    void release()
-    {
-        halo_done.destroy();
-        ring2_flux_done.destroy();
-        deep_flux_done.destroy();
-        deep_done[0].destroy();
-        deep_done[1].destroy();
-        deep_phase = 0;
-        pending = false;
-        exec.reset(); // The one-argument Kokkos constructor borrows the native stream.
-#if defined(KOKKOS_ENABLE_CUDA)
-        if(stream) {(void)cudaStreamDestroy(stream);}
-#else
-        if(stream) {(void)hipStreamDestroy(stream);}
-#endif
-        stream = nullptr;
-    }
-
-    bool acquire()
-    {
-        if(exec) {return true;}
-        int least = 0, greatest = 0;
-#if defined(KOKKOS_ENABLE_CUDA)
-        const bool created = cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess
-            && cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least) == cudaSuccess;
-#else
-        const bool created = hipDeviceGetStreamPriorityRange(&least, &greatest) == hipSuccess
-            && hipStreamCreateWithPriority(&stream, hipStreamNonBlocking, least) == hipSuccess;
-#endif
-        if(created) {
-            try {
-                exec.emplace(stream);
-                if(!halo_done.create() && !ring2_flux_done.create() && !deep_flux_done.create()
-                   && !deep_done[0].create() && !deep_done[1].create()) {return true;}
-            } catch(...) {}
-        }
-        release();
-#if defined(KOKKOS_ENABLE_CUDA)
-        (void)cudaGetLastError();
-#else
-        (void)hipGetLastError();
-#endif
-        return false;
-    }
-
-    static void wait(const Kokkos::DefaultExecutionSpace &space, const GizmoGpuEvent &event)
-    {
-#if defined(KOKKOS_ENABLE_CUDA)
-        const bool ok = cudaStreamWaitEvent(space.cuda_stream(), event.event, 0) == cudaSuccess;
-#else
-        const bool ok = hipStreamWaitEvent(space.hip_stream(), event.event, 0) == hipSuccess;
-#endif
-        if(!ok) {throw std::runtime_error("transport interior event wait failed");}
-    }
-
-    static void record(GizmoGpuEvent &event, const Kokkos::DefaultExecutionSpace &space)
-    {
-        if(event.record(space)) {throw std::runtime_error("transport interior event record failed");}
-    }
-};
-
-static TransportDeepStream g_kick_deep_stream;
-static struct {
-    std::vector<int> ring2, deep, ring2_long, deep_long;
-    int *device_rows = nullptr; // Ring2, deep, then the two lists of long rows.
-} g_kick_split_rows;
-#endif
-
-static int g_kick_hbm_failed = 0;
-
-/* Join the custom instance on transitions to an unsplit consumer, host
- * drain or error recovery. Normal pipelined rounds use only device events.
- * Returns 0 on clean drain, nonzero if an interior error/warning or controlled
- * stop occurred (latching g_kick_hbm_failed for the current kick epoch). */
-int transport_substep_kick_drain_interior(void)
-{
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    if(g_kick_deep_stream.pending) {
-        try {
-            g_kick_deep_stream.exec->fence("tsub_deep_drain");
-            Kokkos::DefaultExecutionSpace().fence("tsub_boundary_drain");
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009003, "transport interior stream drain failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
-        g_kick_deep_stream.pending = false;
-        g_kick_deep_stream.deep_phase = 0;
-        if(gizmo_gpu_check_last_error("tsub_interior_drain", 0) != 0) {
-            g_kick_hbm_failed = 1;
-        } else if(g_kick_dev_warn_flags) {
-            int warn_lo[2] = {0, 0};
-            try {
-                gizmo_gpu_copy_to_host(warn_lo, g_kick_dev_warn_flags + 2, 2 * sizeof(int));
-            } catch(...) {
-                gizmo_request_controlled_stop(7718, "transport_substep_kick_drain_interior: deep warn-flag D2H failed",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                g_kick_hbm_failed = 1;
-            }
-            if(!g_kick_hbm_failed && warn_lo[0] > 0) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma deep-stream events; stopping before publishing corrupt state",
-                         ThisTask, warn_lo[0]);
-                PRINT_WARNING("%s\n", msg);
-                gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
-                g_kick_hbm_failed = 1;
-            }
-        }
-    }
-#endif
-    if(gizmo_controlled_stop_local_reason() != NULL) {g_kick_hbm_failed = 1;}
-    return g_kick_hbm_failed;
-}
-
 static int g_kick_row_maps_valid = 0;
 static int g_kick_hbm_active = 0;
 static int g_kick_hbm_rows   = 0;
@@ -6588,8 +6460,7 @@ static inline bool tsub_causal_trace_enabled()
 
 struct TransportKickSplitTimer {
     GizmoGpuEvent events[4];
-    GizmoGpuEvent int_events[3];
-    bool int_split = false;
+    GizmoGpuEvent int_events[2];
     bool ready = false;
     bool unavailable = false;
     bool int_ready = false;
@@ -6604,7 +6475,6 @@ struct TransportKickSplitTimer {
     double win_flux_s = 0., win_kick_s = 0., win_pack_s = 0.;
     double win_int_samples = 0., win_int_gpu_s = 0.;
     double win_b_rows = 0., win_int_rows = 0., win_send_slots = 0.;
-    double win_ring2_rows = 0., win_deep_rows = 0.;
     double win_b_edges = 0., win_int_edges = 0., win_max_b_deg = 0.;
 
     void reset_window()
@@ -6613,7 +6483,6 @@ struct TransportKickSplitTimer {
         win_flux_s = win_kick_s = win_pack_s = 0.;
         win_int_samples = win_int_gpu_s = 0.;
         win_b_rows = win_int_rows = win_send_slots = 0.;
-        win_ring2_rows = win_deep_rows = 0.;
         win_b_edges = win_int_edges = win_max_b_deg = 0.;
     }
 
@@ -6645,7 +6514,7 @@ struct TransportKickSplitTimer {
 
     bool begin_interior(const Kokkos::DefaultExecutionSpace &exec)
     {
-        if(int_pending || int_unavailable || GizmoGpuEvent::error_pending()) {return false;}
+        if(int_unavailable || GizmoGpuEvent::error_pending()) {return false;}
         if(!int_ready) {
             for(auto &event : int_events) {
                 if(event.create_timed()) {
@@ -6663,33 +6532,20 @@ struct TransportKickSplitTimer {
     void collect_interior_if_pending(bool force_fence = false)
     {
         if(!int_pending) {return;}
+        int_pending = false;
         if(!int_ready) {return;}
         if(force_fence) {
-            (void)transport_substep_kick_drain_interior();
             try { Kokkos::DefaultExecutionSpace().fence("tsub_causal_int_flush"); }
-            catch(...) { int_pending = false; return; }
+            catch(...) { return; }
         }
-        const int q1 = int_events[1].query();
-        const int q2 = int_split ? int_events[2].query() : GIZMO_GPU_EVENT_COMPLETE;
-        if(q1 == GIZMO_GPU_EVENT_ERROR || q2 == GIZMO_GPU_EVENT_ERROR) {
-            int_pending = false;
-            int_unavailable = true;
-            return;
-        }
-        if(q1 != GIZMO_GPU_EVENT_COMPLETE || q2 != GIZMO_GPU_EVENT_COMPLETE) {return;}
-        int_pending = false;
-        double dt = GizmoGpuEvent::elapsed_seconds(int_events[0], int_events[1]);
-        if(int_split) {
-            const double ring_dt = GizmoGpuEvent::elapsed_seconds(int_events[0], int_events[2]);
-            dt = (dt >= 0. && ring_dt >= 0.) ? std::max(dt, ring_dt) : -1.;
-        }
+        const double dt = GizmoGpuEvent::elapsed_seconds(int_events[0], int_events[1]);
         if(dt >= 0.) {
             win_int_samples += 1.0;
             win_int_gpu_s += dt;
         }
     }
 
-    void collect(bool split_flux, int n_act, int n_exp, int n_int, int n_send, int n_ring2, int n_deep,
+    void collect(bool split_flux, int n_act, int n_exp, int n_int, int n_send,
                  double total_wait_s, double enq_s, bool record_r0_cum, bool record_causal)
     {
         const double flux = split_flux && n_exp > 0 ? GizmoGpuEvent::elapsed_seconds(events[0], events[1]) : 0.;
@@ -6743,8 +6599,6 @@ struct TransportKickSplitTimer {
             win_pack_s += pack;
             win_b_rows += (double)n_exp;
             win_int_rows += (double)n_int;
-            win_ring2_rows += (double)n_ring2;
-            win_deep_rows += (double)n_deep;
             win_send_slots += (double)n_send;
             win_b_edges += (double)b_edges;
             win_int_edges += (double)int_edges;
@@ -6780,14 +6634,13 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
     if(!tsub_causal_trace_enabled() || topo_calls == 0ULL || (topo_calls % 100ULL) != 0ULL) {return;}
     g_tsub_kick_split.collect_interior_if_pending(/*force_fence=*/true);
     const auto &s = g_tsub_kick_split;
-    static constexpr size_t CAUSAL_N = 17U;
+    static constexpr size_t CAUSAL_N = 15U;
     const double loc[CAUSAL_N] = {
         s.win_samples, s.win_halo_fence_s, s.win_backlog_s,
         s.win_flux_s, s.win_kick_s, s.win_pack_s,
         s.win_int_samples, s.win_int_gpu_s,
         s.win_b_rows, s.win_int_rows, s.win_send_slots,
-        s.win_b_edges, s.win_int_edges, s.win_max_b_deg, s.win_enq_s,
-        s.win_ring2_rows, s.win_deep_rows
+        s.win_b_edges, s.win_int_edges, s.win_max_b_deg, s.win_enq_s
     };
     std::vector<double> all_buf;
     int gather_ok = 1;
@@ -6823,8 +6676,6 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
             sum_per_round[8] += v[11] * inv;
             sum_per_round[9] += v[12] * inv;
             sum_per_round[10] += v[14] * inv * 1000.0;
-            sum_per_round[11] += v[15] * inv;
-            sum_per_round[12] += v[16] * inv;
             max_deg_mean_sum += v[13];
             if(v[6] > 0.) {
                 int_ranks++;
@@ -6837,7 +6688,7 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
             const double rinv = 1.0 / (double)active_ranks;
             const double m_int_ms = (m[6] > 0.) ? (m[7] / m[6]) * 1000.0 : 0.0;
             const double avg_int_ms = (int_ranks > 0) ? (sum_int_ms / (double)int_ranks) : 0.0;
-            printf("..tsub_causal (topo=%llu, rmax=r%d, nr=%d): halo_ms=%.3f/%.3f | enq=%.3f/%.3f backlog=%.3f/%.3f b_flux=%.3f/%.3f b_kick=%.3f/%.3f b_pack=%.3f/%.3f int_gpu=%.3f/%.3f | b_rows=%.0f/%.0f int_rows=%.0f/%.0f b_edges=%.0f/%.0f int_edges=%.0f/%.0f max_b_deg=%.0f/%.0f send=%.0f/%.0f ring2_rows=%.0f/%.0f deep_rows=%.0f/%.0f\n",
+            printf("..tsub_causal (topo=%llu, rmax=r%d, nr=%d): halo_ms=%.3f/%.3f | enq=%.3f/%.3f backlog=%.3f/%.3f b_flux=%.3f/%.3f b_kick=%.3f/%.3f b_pack=%.3f/%.3f int_gpu=%.3f/%.3f | b_rows=%.0f/%.0f int_rows=%.0f/%.0f b_edges=%.0f/%.0f int_edges=%.0f/%.0f max_b_deg=%.0f/%.0f send=%.0f/%.0f\n",
                    topo_calls, rmax, active_ranks,
                    m[1] * minv * 1000.0, sum_per_round[0] * rinv,
                    m[14] * minv * 1000.0, sum_per_round[10] * rinv,
@@ -6851,9 +6702,7 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
                    m[11] * minv, sum_per_round[8] * rinv,
                    m[12] * minv, sum_per_round[9] * rinv,
                    m[13], max_deg_mean_sum * rinv,
-                   m[10] * minv, sum_per_round[7] * rinv,
-                   m[15] * minv, sum_per_round[11] * rinv,
-                   m[16] * minv, sum_per_round[12] * rinv);
+                   m[10] * minv, sum_per_round[7] * rinv);
         }
     }
     g_tsub_kick_split.reset_window();
@@ -6916,14 +6765,10 @@ static size_t transport_substep_kick_dev_pool_bytes(void)
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
     b += (size_t)g_kick_wire_lookup_cap * sizeof(uint64_t);
     b += g_kick_dev_long_cap * sizeof(int);
-    if(g_kick_split_rows.device_rows) {
-        const auto &part = g_kick_split_rows;
-        b += (part.ring2.size() + part.deep.size() + part.ring2_long.size() + part.deep_long.size()) * sizeof(int);
-    }
 #endif
     if(g_kick_dev_row_to_exp_slot) {b += (size_t)g_kick_dev_row_to_exp_cap * sizeof(int);}
     if(g_kick_dev_raw_buf)         {b += (size_t)g_kick_dev_raw_cap      * sizeof(struct transport_substep_kick_raw_in);}
-    if(g_kick_dev_warn_flags)      {b += 4 * sizeof(int);}
+    if(g_kick_dev_warn_flags)      {b += 2 * sizeof(int);}
     return b;
 }
 
@@ -6978,12 +6823,6 @@ extern "C" int transport_substep_kick_pool_trim_if_idle(void)
 
 void transport_substep_kick_hbm_release_all(void)
 {
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    transport_substep_kick_drain_interior();
-    g_kick_deep_stream.release();
-    if(g_kick_split_rows.device_rows) {gizmo_gpu_free_device_unfenced(g_kick_split_rows.device_rows);}
-    g_kick_split_rows = {};
-#endif
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     g_tsub_kick_split.release();
 #endif
@@ -7034,12 +6873,6 @@ void transport_substep_kick_hbm_release_all(void)
 
 static void transport_substep_kick_hbm_device_release(int already_fenced = 0, int free_dev_pool = 0)
 {
-    (void)transport_substep_kick_drain_interior();
-    g_kick_hbm_failed = 0;
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    if(g_kick_split_rows.device_rows) {gizmo_gpu_free_device_unfenced(g_kick_split_rows.device_rows);}
-    g_kick_split_rows = {};
-#endif
     const int need_free_dev = free_dev_pool || (transport_substep_kick_dev_pool_bytes() > GIZMO_KICK_DEV_RETAIN_CAP_BYTES);
     const int has_dev_ptrs = (g_kick_dev_warn_flags || g_kick_dev_row_to_exp_slot
                               || g_kick_dev_int_rows || g_kick_dev_exp_rows
@@ -7129,7 +6962,8 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
 #endif
         std::vector<uint8_t>().swap(g_kick_is_exp_scratch);
         if(cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
-            /* Drop retained buffers and the deep instance when trimming the full pool. */
+            /* Mid-run host cap trim: release buffers only, keeping the registered halo stream
+             * alive until final teardown (transport_substep_kick_hbm_release_all). */
             transport_substep_kick_hbm_release_all();
         }
     }
@@ -7139,12 +6973,7 @@ int transport_substep_kick_hbm_is_active(void) {return g_kick_hbm_active;}
 
 int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host)
 {
-    const int drain_err = transport_substep_kick_drain_interior();
-    if(!g_kick_hbm_active) {return (drain_err == 0) ? 1 : 0;}
-    if(drain_err != 0 || g_kick_hbm_failed || gizmo_controlled_stop_local_reason() != NULL) {
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
-        return 0;
-    }
+    if(!g_kick_hbm_active) {return 1;}
     const int n_rows = g_kick_hbm_rows;
     int did_fence = 0;
     int flush_ok = 1;
@@ -7207,7 +7036,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             && gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
             && pin_slot_bytes >= dyn_sz + 64;
 
-        int warn_h[4] = {0, 0, 0, 0};
+        int warn_h[2] = {0, 0};
         if(flush_in_place_gpu) {
             /* In-HBM GPU scatter: check warn flags first, then scatter g_kick_dev_dyn directly
              * into HBM-resident P[]/CellP[] with zero D2H and zero host-IF writes. */
@@ -7215,8 +7044,8 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             int pre_copy_err = 0;
             try {
                 if(g_kick_dev_warn_flags) {
-                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 4);
-                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 4);
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
                     Kokkos::deep_copy(exec, hw_v, dw_v);
                 }
             } catch(const std::exception &) {
@@ -7239,25 +7068,23 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             g_kick_host_dyn_h2d_inflight = 0;
             const int hydro_def_err = hydro_substep_dev_cache_note_stream_fenced();
             const int pre_err = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1) | hydro_def_err;
-            const int warn_nan = warn_h[0] + warn_h[2];
-            const int warn_mom = warn_h[1] + warn_h[3];
             if(pre_copy_err || pre_err) {
                 if(!pre_err) {
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: warn-flag D2H failed; withholding state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 flush_ok = 0;
-            } else if(warn_nan > 0) {
+            } else if(warn_h[0] > 0) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma or invalid kick-row events; stopping before publishing corrupt state",
-                         ThisTask, warn_nan);
+                         ThisTask, warn_h[0]);
                 PRINT_WARNING("%s\n", msg);
                 gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
                 flush_ok = 0;
             } else {
-                if(warn_mom > 0) {
-                    PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_mom);
+                if(warn_h[1] > 0) {
+                    PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
                 }
                 int scatter_err = 0;
                 try {
@@ -7335,8 +7162,8 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             int pre_copy_err = 0;
             try {
                 if(g_kick_dev_warn_flags) {
-                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 4);
-                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 4);
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
                     Kokkos::deep_copy(exec, hw_v, dw_v);
                 }
             } catch(const std::exception &) {
@@ -7359,25 +7186,23 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             g_kick_host_dyn_h2d_inflight = 0;
             const int hydro_def_err = hydro_substep_dev_cache_note_stream_fenced();
             const int pre_err = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1) | hydro_def_err;
-            const int warn_nan = warn_h[0] + warn_h[2];
-            const int warn_mom = warn_h[1] + warn_h[3];
             if(pre_copy_err || pre_err) {
                 if(!pre_err) {
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: warn-flag D2H failed; withholding state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
                 flush_ok = 0;
-            } else if(warn_nan > 0) {
+            } else if(warn_h[0] > 0) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma or invalid kick-row events; stopping before publishing corrupt state",
-                         ThisTask, warn_nan);
+                         ThisTask, warn_h[0]);
                 PRINT_WARNING("%s\n", msg);
                 gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
                 flush_ok = 0;
             } else {
-                if(warn_mom > 0) {
-                    PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_mom);
+                if(warn_h[1] > 0) {
+                    PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
                 }
                 const int chunk_max = (int)(pin_slot_bytes / dyn_sz);
                 GizmoGpuEvent ev[2];
@@ -7446,8 +7271,8 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             int pre_copy_err = 0;
             try {
                 if(g_kick_dev_warn_flags) {
-                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 4);
-                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 4);
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
                     Kokkos::deep_copy(exec, hw_v, dw_v);
                 }
             } catch(const std::exception &) {
@@ -7470,25 +7295,23 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
             g_kick_host_dyn_h2d_inflight = 0;
             const int hydro_def_err = hydro_substep_dev_cache_note_stream_fenced();
             const int ferr = gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1) | hydro_def_err;
-            const int warn_nan = warn_h[0] + warn_h[2];
-            const int warn_mom = warn_h[1] + warn_h[3];
             if(pre_copy_err || ferr) {
                 flush_ok = 0;
                 if(!ferr) {
                     gizmo_request_controlled_stop(7718, "transport_substep_kick_hbm_flush: fallback warn-flag D2H failed; withholding state scatter",
                                                   __FILE__, __LINE__, __FUNCTION__);
                 }
-            } else if(warn_nan > 0) {
+            } else if(warn_h[0] > 0) {
                 flush_ok = 0;
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma or invalid kick-row events; stopping before publishing corrupt state",
-                         ThisTask, warn_nan);
+                         ThisTask, warn_h[0]);
                 PRINT_WARNING("%s\n", msg);
                 gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
             } else {
-                if(warn_mom > 0) {
-                    PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_mom);
+                if(warn_h[1] > 0) {
+                    PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d extreme radiation momentum back-reaction cell-substep events (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
                 }
                 void *tmp_chunk = nullptr;
                 void *chunk_mem = g_kick_host_chunk_buf;
@@ -7640,60 +7463,6 @@ static int transport_substep_kick_build_exp_lookup(const int *cell_idx_map, int 
         return 0;
     }
 }
-
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-static bool transport_substep_prepare_interior_split(int n_rows, int n_export)
-{
-    if(n_export > 0 && !g_kick_wire_lookup_ready) {return false;}
-    if(!g_kick_host_warn_pin) {
-        g_kick_host_warn_pin = static_cast<int *>(gizmo_gpu_alloc_pinned_host(2 * sizeof(int), "tsub_kick_warn_pin"));
-    }
-    if(!g_kick_host_warn_pin || !g_kick_deep_stream.acquire()) {return false;}
-    try {
-        std::vector<uint8_t> ring2((size_t)n_rows);
-        if(!hydro_substep_classify_ring2(n_rows, n_export > 0 ? g_kick_wire_lookup : nullptr,
-                                         n_export > 0 ? g_kick_wire_lookup_cap : 0,
-                                         g_kick_wire_lookup_gen, ring2.data())) {return false;}
-        auto &part = g_kick_split_rows;
-        for(int row : g_kick_interior_rows) {
-            if(ring2[row]) {part.ring2.push_back(row);}
-            else {part.deep.push_back(row);}
-        }
-        /* Only activate dual-stream S_hi/S_lo split when deep interior work is large enough
-         * to amortize extra launches and hide multi-ms interior backlog (> ~64k deep rows). */
-        if(part.deep.size() < 65536u) {return false;}
-        if(g_kick_long_ids_valid) {
-            for(int row : g_kick_int_long_ids) {
-                if(ring2[row]) {part.ring2_long.push_back(row);}
-                else {part.deep_long.push_back(row);}
-            }
-        }
-        const size_t count = part.ring2.size() + part.deep.size() + part.ring2_long.size() + part.deep_long.size();
-        if(!gizmo_device_has_room(count * sizeof(int), 0.5)) {return false;}
-        part.device_rows = static_cast<int *>(gizmo_gpu_alloc_device(count * sizeof(int), "tsub_interior_split_rows"));
-        if(!part.device_rows) {return false;}
-        const std::vector<int> *lists[] = {&part.ring2, &part.deep, &part.ring2_long, &part.deep_long};
-        gizmo_gpu_copy_region regions[4];
-        int n_regions = 0;
-        size_t offset = 0;
-        for(const auto *list : lists) {
-            if(list->empty()) {continue;}
-            regions[n_regions++] = {part.device_rows + offset, list->data(), list->size() * sizeof(int)};
-            offset += list->size();
-        }
-        if(!gizmo_gpu_copy_to_device_staged_batch(regions, n_regions)) {return false;}
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-        return hydro_substep_prepare_split_pair_slices(gizmo_sym_csr_offsets(), n_rows,
-                                                      g_kick_export_rows.data(), n_export, ring2.data());
-#else
-        (void)n_export;
-        return true;
-#endif
-    } catch(const std::bad_alloc &) {
-        return false;
-    }
-}
-#endif
 
 int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                                        const int *active_indices, int n_rows_all)
@@ -8074,7 +7843,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     const size_t r2e_bytes    = (in_place_gpu && has_exp_map) ? ((size_t)n_rows_all * sizeof(int)) : 0;
     const size_t base_inc_bytes = (need_row_alloc ? (st_bytes + dyn_bytes + ir_bytes) : 0)
                                 + (need_exp_alloc ? exp_buf_bytes : 0)
-                                + (need_warn_alloc ? 4 * sizeof(int) : 0)
+                                + (need_warn_alloc ? 2 * sizeof(int) : 0)
                                 + (need_r2e_alloc ? r2e_bytes : 0);
     if(need_row_alloc && (g_kick_dev_static || g_kick_dev_dyn || g_kick_dev_ir_cache)) {
         if(g_kick_dev_ir_cache) {gizmo_gpu_free_device_unfenced(g_kick_dev_ir_cache); g_kick_dev_ir_cache = nullptr;}
@@ -8130,7 +7899,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         g_kick_dev_rows_cap = (g_kick_dev_static && g_kick_dev_dyn && g_kick_dev_ir_cache) ? n_rows_all : 0;
     }
     if(need_warn_alloc) {
-        g_kick_dev_warn_flags = (int *) gizmo_gpu_alloc_device(4 * sizeof(int), "tsub_kick_dev_warn");
+        g_kick_dev_warn_flags = (int *) gizmo_gpu_alloc_device(2 * sizeof(int), "tsub_kick_dev_warn");
     }
     if(need_exp_alloc) {
         g_kick_dev_exp_buf = (struct transport_substep_kick_ghost_export *) gizmo_gpu_alloc_device(exp_buf_bytes, "tsub_kick_dev_exp_buf");
@@ -8331,10 +8100,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     };
 
     Kokkos::DefaultExecutionSpace exec;
-    g_kick_hbm_failed = 0;
     g_kick_host_dyn_h2d_inflight = 1; /* mark async device init work in-flight so any later prepare/trim/release fences first */
     try {
-        Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 4), 0);
+        Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_kick_dev_warn_flags, 2), 0);
     } catch(const std::exception &) {
         try { exec.fence(g_tsub_kick_err_recover_lbl); }
         catch(const std::exception &e) {
@@ -8782,10 +8550,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     if(g_kick_row_maps_valid && n_exp > 0 && n_int > 0 && N_gas > 0 && ghost_refresh_stride_plan_gpu_direct_ready()) {
         /* Direct O(1) generation-tagged cell_idx -> exp_slot LUT built on GPU (zero host sort,
          * zero H2D upload, zero per-step memset, and O(1) lookup in tsub_pack_kicked_boundary). */
-        int lut_need = N_gas;
-        for(int row : g_kick_export_rows) {
-            lut_need = std::max(lut_need, active_indices[row] + 1);
-        }
+        const int lut_need = N_gas;
         bool need_zero = false;
         if(g_kick_wire_lookup_cap < lut_need) {
             const size_t bytes = (size_t)lut_need * sizeof(uint64_t);
@@ -8807,12 +8572,13 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                     Kokkos::deep_copy(exec, LutView(lut, (size_t)g_kick_wire_lookup_cap), (uint64_t)0ULL);
                 }
                 const int *exp_rows = g_kick_dev_exp_rows;
+                const struct transport_substep_kick_static *kstat_d = g_kick_dev_static;
                 const uint64_t tag_hi = ((uint64_t)g_kick_wire_lookup_gen) << 32;
                 const int lut_len = g_kick_wire_lookup_cap;
                 Kokkos::parallel_for("tsub_kick_build_exp_lut", Kokkos::RangePolicy<>(exec, 0, n_exp),
                     KOKKOS_LAMBDA(int q) {
                         const int row = exp_rows[q];
-                        const int ci = dev_active[row];
+                        const int ci = kstat_d[row].cell_idx;
                         if(ci >= 0 && ci < lut_len) {
                             lut[ci] = tag_hi | (uint64_t)(uint32_t)q;
                         }
@@ -8825,13 +8591,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         }
     }
 #endif
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    if(g_kick_row_maps_valid && !transport_substep_prepare_interior_split(n_rows_all, n_exp)) {
-        if(g_kick_split_rows.device_rows) {gizmo_gpu_free_device_unfenced(g_kick_split_rows.device_rows);}
-        g_kick_split_rows = {};
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-        if(n_exp > 0) {hydro_substep_prepare_pair_slices(gizmo_sym_csr_offsets(), g_kick_export_rows.data(), n_exp);}
-#endif
+#if defined(TRANSPORT_SUBSTEP_PAIR_FLUX) && defined(TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE)
+    if(g_kick_row_maps_valid && n_exp > 0) {
+        hydro_substep_prepare_pair_slices(gizmo_sym_csr_offsets(), g_kick_export_rows.data(), n_exp);
     }
 #endif
     g_kick_hbm_active = 1;
@@ -9468,7 +9230,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     const auto pipeline = g_kick_pipeline;
     g_kick_pipeline = {};
     const bool split_flux = (pipeline.geom != nullptr);
-    if(!split_flux) {transport_substep_kick_drain_interior();}
     const auto abort_pipeline = [&]() {
         if(split_flux) {
             (void)ghost_refresh_stride_plan_begin_async(pipeline.c_max, TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES, 1);
@@ -9507,7 +9268,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
         abort_pipeline();
 #endif
-        transport_substep_kick_drain_interior();
         try {
             Kokkos::fence(g_tsub_kick_err_recover_lbl);
         } catch(...) {
@@ -9573,15 +9333,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             Kokkos::DefaultExecutionSpace exec;
             const int *halo_rows = n_int_now == 0 ? nullptr : g_kick_dev_exp_rows;
             const bool defer_boundary_publish = split_flux && n_int_now > 0;
-            int n_ring2 = 0, n_deep = 0;
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-            const auto &part = g_kick_split_rows;
-            const bool split_interior = defer_boundary_publish && part.device_rows;
-            if(split_interior) {
-                n_ring2 = (int)(std::lower_bound(part.ring2.begin(), part.ring2.end(), n_act) - part.ring2.begin());
-                n_deep = n_int_now - n_ring2;
-            }
-#endif
             int ov_err = 0;
             double halo_fence_s = 0.;
             const bool causal_on = tsub_causal_trace_enabled();
@@ -9678,7 +9429,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const int warn_ok = (!ov_err && dev_err == 0)
                 ? transport_substep_kick_hbm_check_warn_fenced() : 0;
             if(ov_err || dev_err != 0 || !warn_ok) {
-                transport_substep_kick_drain_interior();
                 g_tsub_kick_split.int_pending = false;
                 if(ov_err && dev_err == 0 && gizmo_controlled_stop_local_reason() == NULL) {
                     gizmo_request_controlled_stop(7717,
@@ -9695,14 +9445,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                                                      (unsigned long long)n_exp_now,
                                                      (unsigned long long)(defer_boundary_publish ? n_int_now : 0),
                                                      0ULL, halo_fence_s);
-            const int posted = ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/0);
+            (void)ghost_refresh_stride_plan_begin_async(overlap_c_max, wire_rb, /*local_aborted=*/0);
             g_tsub_kick_ov_begin_async_s += timediff(begin_async_t0, my_second());
-            if(!posted || gizmo_controlled_stop_local_reason() != NULL) {
-                transport_substep_kick_drain_interior();
-                gizmo_request_controlled_stop(7717, "transport boundary send failed after packing",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                return 1;
-            }
             if(causal_on) {g_tsub_kick_split.collect_interior_if_pending();}
             const double int_launch_t0 = my_second();
             bool int_ev_started = false;
@@ -9711,124 +9455,38 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     int_ev_started = g_tsub_kick_split.begin_interior(exec);
                 }
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-                if(split_interior) {
-                    auto &streams = g_kick_deep_stream;
-                    const auto &low = *streams.exec;
-                    const int *ring2_rows = part.device_rows;
-                    const int *deep_rows = ring2_rows + part.ring2.size();
-                    const int *ring2_long = deep_rows + part.deep.size();
-                    const int *deep_long = ring2_long + part.ring2_long.size();
-                    const auto launch_flux = [&](const Kokkos::DefaultExecutionSpace &space,
-                                                 int count, const int *rows,
-                                                 const std::vector<int> &long_ids, const int *long_rows
+                if(defer_boundary_publish) {
 #ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                                                 , TransportInteriorGroup group, TransportPairFluxView &pairs
+                    const auto slice = hydro_substep_pair_slice(n_act, gizmo_sym_csr_offsets()[n_act],
+                                                                n_exp_now > 0, false);
+                    interior_pairs = hydro_substep_launch_pair_flux(exec, slice, levels_now,
+                                                                    pipeline.geom, pipeline.geom_pairs);
+                    if(!interior_pairs.pairs)
 #endif
-                                                 ) {
+                    hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
+                                                      pipeline.geom, pipeline.geom_pairs,
+                                                      transport_substep_kick_long_slice(false, n_act));
+                    ghost_refresh_stride_plan_progress_async();
+                }
+#endif
+                transport_substep_kick_launch_slice(
+                    exec, g_tsub_kick_int_kernel_lbl, n_int_now, g_kick_dev_int_rows,
+                    kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
+                    g_kick_dev_warn_flags,
+                    cells_slots, levels_now, sub_frac, use_levels, k_update_cells
 #ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                        const auto slice = hydro_substep_interior_pair_slice(n_act, gizmo_sym_csr_offsets()[n_act], group);
-                        pairs = hydro_substep_launch_pair_flux(space, slice, levels_now, pipeline.geom, pipeline.geom_pairs);
-                        if(pairs.pairs) {return;}
+                    , interior_pairs
 #endif
-                        const auto long_slice = g_kick_long_ids_valid
-                            ? hydro_substep_long_row_slice(long_ids, long_rows, n_act) : TransportLongRowSlice{};
-                        hydro_substep_cached_launch_slice(space, count, rows, levels_now,
-                                                          pipeline.geom, pipeline.geom_pairs, long_slice);
-                    };
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                    TransportPairFluxView ring2_pairs, deep_pairs;
-#endif
-                    /* Default-stream FIFO orders boundary work after the previous ring2 kick
-                     * and publish, including the receive unpack. Only ring2 flux needs the
-                     * previous deep kick. Low-stream FIFO orders successive deep rounds.
-                     * Capture halo readiness BEFORE placing the previous-deep wait on high. */
-                    TransportDeepStream::record(streams.halo_done, exec);
-                    const bool previous_deep = streams.pending;
-                    const int prev_phase = streams.deep_phase;
-                    const int cur_phase = prev_phase ^ 1;
-                    streams.pending = true;
-                    if(previous_deep) {TransportDeepStream::wait(exec, streams.deep_done[prev_phase]);}
-                    launch_flux(exec, n_ring2, ring2_rows, part.ring2_long, ring2_long
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                                , TransportInteriorGroup::Ring2, ring2_pairs
-#endif
-                                );
-                    TransportDeepStream::record(streams.ring2_flux_done, exec);
-
-                    TransportDeepStream::wait(low, streams.halo_done);
-                    launch_flux(low, n_deep, deep_rows, part.deep_long, deep_long
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                                , TransportInteriorGroup::Deep, deep_pairs
-#endif
-                                );
-                    TransportDeepStream::record(streams.deep_flux_done, low);
-                    TransportDeepStream::wait(low, streams.ring2_flux_done);
-                    transport_substep_kick_launch_slice(low, g_tsub_kick_int_kernel_lbl, n_deep, deep_rows,
-                        kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
-                        g_kick_dev_warn_flags ? (g_kick_dev_warn_flags + 2) : nullptr,
-                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                        , deep_pairs
-#endif
-                        );
-                    TransportDeepStream::record(streams.deep_done[cur_phase], low);
-                    streams.deep_phase = cur_phase;
-
-                    /* Each kick may write its rows only after both flux readers finish. */
-                    TransportDeepStream::wait(exec, streams.deep_flux_done);
-                    transport_substep_kick_launch_slice(exec, g_tsub_kick_int_kernel_lbl, n_ring2, ring2_rows,
-                        kstat, kdyn, kir_arr, kout, kcells, nullptr, 0, g_kick_dev_warn_flags,
-                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                        , ring2_pairs
-#endif
-                        );
+                    );
+                if(defer_boundary_publish) {
                     transport_substep_kick_publish_slice(exec, kexp_buf, n_exp_now, kcells, cells_slots);
-                    if(int_ev_started && g_tsub_kick_split.int_events[1].record(low) == 0
-                       && g_tsub_kick_split.int_events[2].record(exec) == 0) {
-                        g_tsub_kick_split.int_split = true;
-                        g_tsub_kick_split.int_pending = true;
-                    }
-                    if(GizmoGpuEvent::error_pending()) {throw std::runtime_error("transport split launch failed");}
-                } else
-#endif
-                {
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-                    if(defer_boundary_publish) {
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                        const auto slice = hydro_substep_pair_slice(n_act, gizmo_sym_csr_offsets()[n_act],
-                                                                    n_exp_now > 0, false);
-                        interior_pairs = hydro_substep_launch_pair_flux(exec, slice, levels_now,
-                                                                        pipeline.geom, pipeline.geom_pairs);
-                        if(!interior_pairs.pairs)
-#endif
-                        hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
-                                                          pipeline.geom, pipeline.geom_pairs,
-                                                          transport_substep_kick_long_slice(false, n_act));
-                        ghost_refresh_stride_plan_progress_async();
-                    }
-#endif
-                    transport_substep_kick_launch_slice(
-                        exec, g_tsub_kick_int_kernel_lbl, n_int_now, g_kick_dev_int_rows,
-                        kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
-                        g_kick_dev_warn_flags,
-                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells
-#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
-                        , interior_pairs
-#endif
-                        );
-                    if(defer_boundary_publish) {
-                        transport_substep_kick_publish_slice(exec, kexp_buf, n_exp_now, kcells, cells_slots);
-                    }
-                    if(int_ev_started && g_tsub_kick_split.int_events[1].record(exec) == 0) {
-                        g_tsub_kick_split.int_split = false;
-                        g_tsub_kick_split.int_pending = true;
-                    }
+                }
+                if(int_ev_started && g_tsub_kick_split.int_events[1].record(exec) == 0) {
+                    g_tsub_kick_split.int_pending = true;
                 }
                 ghost_refresh_stride_plan_progress_async();
             } catch(...) {
                 g_tsub_kick_split.int_pending = false;
-                transport_substep_kick_drain_interior();
                 try { exec.fence(g_tsub_kick_err_recover_lbl); }
                 catch(...) {
                     gizmo_fatal_hard_exit_reviewed(90009003,
@@ -9844,7 +9502,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             g_tsub_kick_ov_int_launch_s += timediff(int_launch_t0, my_second());
             /* The halo fence has already completed all four events. Read them
              * after posting the sends and launching interior work. */
-            if(events_ok) {g_tsub_kick_split.collect(split_flux, n_act, n_exp_now, n_int_now, tot_send, n_ring2, n_deep, total_wait_s, enq_s, r0_sample, causal_sample);}
+            if(events_ok) {g_tsub_kick_split.collect(split_flux, n_act, n_exp_now, n_int_now, tot_send, total_wait_s, enq_s, r0_sample, causal_sample);}
             if(rank_zero && g_tsub_kick_ov_calls % 500 == 0) {
                 const auto &s = g_tsub_kick_split;
                 printf("..tsub_kick_split (rank0, sampled=%llu) calls=%llu split_flux_samples=%llu "
@@ -9869,13 +9527,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         return 1;
     }
 #endif
-    if(transport_substep_kick_drain_interior() != 0 || g_kick_hbm_failed) {
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-        if(split_flux) {abort_pipeline();}
-#endif
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
-        return 1;
-    }
     if(n_act > 0) {
         try {
             Kokkos::DefaultExecutionSpace exec;
@@ -10093,7 +9744,6 @@ void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSp
 {
     g_kick_warn_async_pending = 0;
     if(!g_kick_hbm_active || (!g_kick_exp_dl_pending && !g_kick_hbm_dirty) || !g_kick_dev_warn_flags) {return;}
-    const Kokkos::DefaultExecutionSpace exec = stream ? *stream : Kokkos::DefaultExecutionSpace();
     if(!g_kick_host_warn_pin) {
         g_kick_host_warn_pin = (int *) gizmo_gpu_alloc_pinned_host(2 * sizeof(int), "tsub_kick_warn_pin");
     }
@@ -10101,6 +9751,7 @@ void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSp
         g_kick_warn_async_pending = 2; /* check_warn_fenced will read via gizmo_gpu_copy_to_host */
         return;
     }
+    Kokkos::DefaultExecutionSpace exec = stream ? *stream : Kokkos::DefaultExecutionSpace();
     Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
     Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(g_kick_host_warn_pin, 2);
     Kokkos::deep_copy(exec, hw_v, dw_v);
@@ -10152,11 +9803,6 @@ int transport_substep_kick_hbm_check_warn_fenced(void)
 
 void transport_substep_kick_hbm_ensure_host_export(void)
 {
-    if(transport_substep_kick_drain_interior() != 0 || g_kick_hbm_failed
-       || gizmo_controlled_stop_local_reason() != NULL) {
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
-        return;
-    }
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(!g_kick_hbm_active) {return;}
     /* Materialize deferred host export lookup table BEFORE any host-pack path runs;
@@ -10258,7 +9904,6 @@ void transport_substep_kick_hbm_ensure_host_export(void)
 }
 #else
 extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
-int  transport_substep_kick_drain_interior(void) {return 0;}
 void transport_substep_kick_hbm_release_all(void) {}
 int  transport_substep_kick_hbm_is_active(void) {return 0;}
 int  transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host; return 1;}

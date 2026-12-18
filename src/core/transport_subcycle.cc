@@ -93,7 +93,6 @@ extern void transport_substep_kick_init_causal_trace(void);
 extern void transport_substep_kick_note_causal_round(void);
 extern void transport_substep_kick_report_causal_window(unsigned long long topo_calls);
 extern int  transport_substep_kick_hbm_is_active(void);
-extern int  transport_substep_kick_drain_interior(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
 extern int  transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t);
@@ -819,11 +818,7 @@ static int transport_substep_ghost_unpack_device(const int *d_slots, const char 
                                                  size_t rb, const int *h_slots, int class_id)
 {
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
-    const int unpacked = hydro_substep_dev_cache_unpack_ghosts_device(d_slots, d_buf, n, rb, h_slots, class_id);
-    if(n > 0 && (!unpacked || gizmo_controlled_stop_local_reason() != NULL)) {
-        if(transport_substep_kick_drain_interior() != 0) {g_transport_substep_flush_failed = 1;}
-    }
-    return unpacked;
+    return hydro_substep_dev_cache_unpack_ghosts_device(d_slots, d_buf, n, rb, h_slots, class_id);
 }
 #else
 static int transport_substep_generic_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
@@ -1983,13 +1978,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
      * substep entrance before testing for a pending exchange. */
     OthSplitScope oth_split_scope(OTH_TSUB, oth_split_enabled && transport_sub > 0, true);
 #endif
-    const bool async_ghost_pending = ghost_refresh_stride_plan_has_pending_async();
-    if(transport_subcycle_last_round(transport_sub) || !async_ghost_pending
-       || g_transport_substep_flush_failed || gizmo_controlled_stop_local_reason() != NULL) {
-        if(transport_substep_kick_drain_interior() != 0) {g_transport_substep_flush_failed = 1;}
-    }
     int async_ghost_completed = 0;
-    if(async_ghost_pending) {
+    if(ghost_refresh_stride_plan_has_pending_async()) {
         const double t_async_ov0 = my_second();
         async_ghost_completed = ghost_refresh_stride_plan_finish_async(&transport_record);
         /* Credit the overlapped GPU interior flux+kick window executed concurrently with
@@ -1998,10 +1988,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             gizmo_particle_storage_note_consumer_time(1, timediff(t_async_ov0, my_second()));
         }
     }
-    if(gizmo_controlled_stop_local_reason() != NULL) {
-        transport_substep_kick_drain_interior();
-        g_transport_substep_flush_failed = 1;
-    }
+    if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     if(transport_sub == 0) {transport_substep_cache_acquire();}
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
@@ -2245,10 +2232,6 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                 g_substep_geom, g_substep_geom_pairs);
         }
 #endif
-        if(!queued_with_kick) {
-            if(transport_substep_kick_drain_interior() != 0
-               || gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
-        }
         if(!g_transport_substep_flush_failed && !queued_with_kick && n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             const double t_tsub_eval0 = my_second();
             hydro_evaluate_gpu(P, CellP, NumPart,
@@ -2374,7 +2357,6 @@ void transport_subcycle_kick(int transport_sub)
     const int is_last = transport_subcycle_last_round(transport_sub);
     if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
     if(g_transport_substep_flush_failed) {
-        transport_substep_kick_drain_interior();
         if(is_last) {
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
             transport_substep_kick_inplace_gpu_invalidate();

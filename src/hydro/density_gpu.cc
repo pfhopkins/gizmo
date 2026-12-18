@@ -465,7 +465,6 @@ static int32_t *g_substep_pair_row_idx = nullptr;
 static int32_t *g_substep_pair_order = nullptr;
 static int32_t *g_substep_dev_boundary_prefix = nullptr;
 static std::vector<int32_t> g_substep_boundary_prefix;
-static std::vector<int32_t> g_substep_ring2_prefix;
 static int g_substep_pair_rows = 0;
 static int g_substep_pair_count = 0;
 static bool g_substep_pair_slices_ready = false;
@@ -779,93 +778,6 @@ static size_t hydro_substep_dev_pool_total_bytes(void)
          ;
 }
 
-#if defined(TRANSPORT_SUBSTEP_KICK_COMPACT_HBM) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
-bool hydro_substep_classify_ring2(int rows, const uint64_t *boundary,
-                                int boundary_slots, uint32_t generation, uint8_t *ring2)
-{
-    const auto *offsets = transport_substep_device_offsets();
-    const auto *starts = g_substep_dev_pair_starts;
-    const auto *neighbors = transport_substep_device_neighbors();
-    const auto *active = transport_substep_device_active();
-    const int num_local = ghost_get_num_local();
-    if(!offsets || !active || num_local < 0 || (!neighbors && g_substep_dev_csr_pairs > 0)) {return false;}
-    const bool need_rev_map = (boundary != nullptr && boundary_slots > 0 && num_local > 0);
-    const size_t tag_bytes = (size_t)rows * sizeof(int);
-    const size_t map_bytes = need_rev_map ? ((size_t)num_local * sizeof(int)) : 0u;
-    if(!gizmo_device_has_room(tag_bytes + map_bytes, 0.5)) {return false;}
-    auto *tags = static_cast<int *>(gizmo_gpu_alloc_device(tag_bytes, "tsub_ring2_tags"));
-    if(!tags) {return false;}
-    int *slot_to_row = nullptr;
-    if(need_rev_map) {
-        slot_to_row = static_cast<int *>(gizmo_gpu_alloc_device(map_bytes, "tsub_ring2_slot_map"));
-        if(!slot_to_row) {
-            gizmo_gpu_free_device_unfenced(tags);
-            return false;
-        }
-    }
-    bool ok = false;
-    try {
-        const Kokkos::DefaultExecutionSpace exec;
-        using DevIntView = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-        Kokkos::deep_copy(exec, DevIntView(tags, (size_t)rows), 0);
-        if(need_rev_map) {
-            Kokkos::deep_copy(exec, DevIntView(slot_to_row, (size_t)num_local), -1);
-            Kokkos::parallel_for("tsub_classify_ring2_map", Kokkos::RangePolicy<>(exec, 0, rows),
-                KOKKOS_LAMBDA(int row) {
-                    const int slot = active[row];
-                    if(slot >= 0 && slot < num_local) {slot_to_row[slot] = row;}
-                });
-        }
-        Kokkos::parallel_for("tsub_classify_ring2", Kokkos::RangePolicy<>(exec, 0, rows),
-            KOKKOS_LAMBDA(int row) {
-                const int slot = active[row];
-                const bool is_b = (boundary != nullptr && slot >= 0 && slot < boundary_slots
-                                   && (boundary[slot] >> 32) == generation);
-                const int64_t begin = starts ? starts[row] : offsets[row];
-                const int64_t end = begin + offsets[row + 1] - offsets[row];
-                if(is_b) {
-                    /* Mark every local active neighbor of a boundary row so even a one-way
-                     * local B -> D CSR edge cannot race B[r+1] against I_deep[r]. */
-                    if(slot_to_row) {
-                        for(int64_t p = begin; p < end; ++p) {
-                            const int j = neighbors[p];
-                            if(j >= 0 && j < num_local) {
-                                const int nb_row = slot_to_row[j];
-                                if(nb_row >= 0) {Kokkos::atomic_or(&tags[nb_row], 1);}
-                            }
-                        }
-                    }
-                    return;
-                }
-                for(int64_t p = begin; p < end; ++p) {
-                    const int j = neighbors[p];
-                    /* Any remote ghost neighbor (j >= num_local) or exported local neighbor
-                     * promotes this interior row to I_ring2 so I_deep has zero ghost/B edges. */
-                    if(j >= num_local
-                       || (boundary != nullptr && j >= 0 && j < boundary_slots
-                           && (boundary[j] >> 32) == generation)) {
-                        Kokkos::atomic_or(&tags[row], 1);
-                        break;
-                    }
-                }
-            });
-        exec.fence("tsub_classify_ring2");
-        if(gizmo_gpu_check_last_error("tsub_classify_ring2", rows) == 0) {
-            std::vector<int> h_tags((size_t)rows, 0);
-            if(gizmo_gpu_copy_from_device_staged(h_tags.data(), tags, tag_bytes)) {
-                for(int r = 0; r < rows; ++r) {ring2[r] = h_tags[(size_t)r] ? 1u : 0u;}
-                ok = true;
-            }
-        }
-    } catch(...) {
-        hydro_substep_release_fence_checked(g_substep_cells_release_lbl, "tsub_classify_ring2");
-    }
-    if(slot_to_row) {gizmo_gpu_free_device_unfenced(slot_to_row);}
-    gizmo_gpu_free_device_unfenced(tags);
-    return ok;
-}
-#endif
-
 #ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
 static void hydro_substep_free_pair_storage()
 {
@@ -877,7 +789,6 @@ static void hydro_substep_free_pair_storage()
     g_substep_pair_order = nullptr;
     g_substep_dev_boundary_prefix = nullptr;
     std::vector<int32_t>().swap(g_substep_boundary_prefix);
-    std::vector<int32_t>().swap(g_substep_ring2_prefix);
 }
 
 static void hydro_substep_acquire_pair_storage(int rows, int64_t pairs, size_t prior_cache_bytes)
@@ -925,102 +836,51 @@ static void hydro_substep_acquire_pair_storage(int rows, int64_t pairs, size_t p
     g_substep_pair_count = (int)pairs;
 }
 
-static bool hydro_substep_partition_pairs(const int64_t *offsets, const int *export_rows,
-                                         int n_export, const uint8_t *ring2)
+void hydro_substep_prepare_pair_slices(const int64_t *offsets, const int *export_rows, int n_export)
 {
-    if(g_substep_pair_count == 0) {return true;}
+    if(g_substep_pair_count == 0) {return;}
     g_substep_pair_slices_ready = false;
     const int rows = g_substep_pair_rows;
-    const size_t bytes = ((size_t)rows + 1) * sizeof(int32_t);
-    g_substep_ring2_prefix.clear();
     try {
         g_substep_boundary_prefix.resize((size_t)rows + 1);
-        if(ring2) {g_substep_ring2_prefix.resize((size_t)rows + 1);}
     } catch(const std::bad_alloc &) {
-        return false;
+        return;
     }
     int exp = 0;
-    int32_t n_boundary = 0, n_ring2 = 0;
+    int32_t n_boundary = 0;
     for(int row = 0; row < rows; ++row) {
-        const auto degree = (int32_t)(offsets[row + 1] - offsets[row]);
         g_substep_boundary_prefix[row] = n_boundary;
-        if(ring2) {g_substep_ring2_prefix[row] = n_ring2;}
         if(exp < n_export && export_rows[exp] == row) {
-            n_boundary += degree;
+            n_boundary += (int32_t)(offsets[row + 1] - offsets[row]);
             ++exp;
-        } else if(ring2 && ring2[row]) {
-            n_ring2 += degree;
         }
     }
     g_substep_boundary_prefix[rows] = n_boundary;
-    if(ring2) {g_substep_ring2_prefix[rows] = n_ring2;}
-    if(n_boundary != 0 || n_ring2 != 0) {
+    if(n_boundary != 0) {
+        const size_t bytes = ((size_t)rows + 1) * sizeof(int32_t);
         if(!gizmo_gpu_copy_to_device_staged(g_substep_dev_boundary_prefix, g_substep_boundary_prefix.data(),
-                                           bytes)) {return false;}
-        int32_t *ring_prefix = nullptr;
-        if(n_ring2 != 0) {
-            if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
-            ring_prefix = static_cast<int32_t *>(gizmo_gpu_alloc_device(bytes, "tsub_ring2_pair_prefix"));
-            if(!ring_prefix) {return false;}
-        }
-        bool ok = true;
+                                           bytes)) {return;}
+        const int64_t *device_offsets = transport_substep_device_offsets();
+        const int32_t *prefix = g_substep_dev_boundary_prefix;
+        int32_t *order = g_substep_pair_order;
         try {
-            if(ring_prefix) {
-                ok = gizmo_gpu_copy_to_device_staged(ring_prefix, g_substep_ring2_prefix.data(), bytes);
-            }
-            if(ok) {
-                const int64_t *device_offsets = transport_substep_device_offsets();
-                const int32_t *prefix = g_substep_dev_boundary_prefix;
-                int32_t *order = g_substep_pair_order;
-                const Kokkos::DefaultExecutionSpace exec;
-                Kokkos::parallel_for("tsub_partition_pair_index", Kokkos::RangePolicy<>(exec, 0, rows),
-                    KOKKOS_LAMBDA(int row) {
-                        const int32_t start = (int32_t)device_offsets[row];
-                        const int32_t end = (int32_t)device_offsets[row + 1];
-                        const int32_t ring = ring_prefix ? ring_prefix[row] : 0;
-                        int32_t out = n_boundary + n_ring2 + start - prefix[row] - ring;
-                        if(prefix[row] != prefix[row + 1]) {out = prefix[row];}
-                        else if(ring_prefix && ring != ring_prefix[row + 1]) {out = n_boundary + ring;}
-                        for(int32_t p = start; p < end; ++p) {order[out + p - start] = p;}
-                    });
-                if(ring_prefix) {exec.fence("tsub_partition_pair_index");}
-            }
+            const Kokkos::DefaultExecutionSpace exec;
+            Kokkos::parallel_for("tsub_partition_pair_index", Kokkos::RangePolicy<>(exec, 0, rows),
+                KOKKOS_LAMBDA(int row) {
+                    const int32_t start = (int32_t)device_offsets[row];
+                    const int32_t end = (int32_t)device_offsets[row + 1];
+                    const int32_t out = prefix[row] != prefix[row + 1] ? prefix[row]
+                                      : n_boundary + start - prefix[row];
+                    for(int32_t p = start; p < end; ++p) {order[out + p - start] = p;}
+                });
         } catch(...) {
             hydro_substep_release_fence_checked(g_substep_cells_release_lbl, "tsub_partition_pair_index");
             gizmo_request_controlled_stop(7716, "transport pair partition failed",
                                           __FILE__, __LINE__, __FUNCTION__);
-            ok = false;
+            return;
         }
-        if(ring_prefix) {gizmo_gpu_free_device_unfenced(ring_prefix);}
-        if(!ok) {return false;}
     }
     g_substep_pair_slices_ready = true;
-    return true;
-}
-
-void hydro_substep_prepare_pair_slices(const int64_t *offsets, const int *export_rows, int n_export)
-{
-    hydro_substep_partition_pairs(offsets, export_rows, n_export, nullptr);
-}
-
-bool hydro_substep_prepare_split_pair_slices(const int64_t *offsets, int rows, const int *export_rows,
-                                            int n_export, const uint8_t *ring2)
-{
-    if(g_substep_pair_count > 0 && rows != g_substep_pair_rows) {return false;}
-    return hydro_substep_partition_pairs(offsets, export_rows, n_export, ring2);
-}
-
-TransportPairSlice hydro_substep_interior_pair_slice(int n_rows, int64_t n_pairs,
-                                                    TransportInteriorGroup group)
-{
-    if(!g_substep_pair_slices_ready || g_substep_pair_count == 0 || n_rows > g_substep_pair_rows
-       || n_pairs > g_substep_pair_count || g_substep_ring2_prefix.empty()) {return {};}
-    const int32_t boundary = g_substep_boundary_prefix.back();
-    const int32_t ring2 = g_substep_ring2_prefix.back();
-    const int32_t ring2_now = g_substep_ring2_prefix[n_rows];
-    if(group == TransportInteriorGroup::Ring2) {return {g_substep_pair_order + boundary, ring2_now};}
-    const int deep_now = (int)n_pairs - g_substep_boundary_prefix[n_rows] - ring2_now;
-    return {boundary + ring2 ? g_substep_pair_order + boundary + ring2 : nullptr, deep_now};
 }
 
 // Keep the unsplit T2 path available if allocating or uploading the permutation failed.
@@ -1035,7 +895,6 @@ TransportPairSlice hydro_substep_pair_slice(int n_rows, int64_t n_pairs, bool sp
     if(!split) {return {nullptr, (int)n_pairs};}
     if(!g_substep_pair_slices_ready) {return {};}
     const int32_t boundary = g_substep_boundary_prefix[n_rows];
-    if(!exported && !g_substep_ring2_prefix.empty()) {return {};}
     if(g_substep_boundary_prefix.back() == 0) {return {nullptr, exported ? 0 : (int)n_pairs};}
     return exported ? TransportPairSlice{g_substep_pair_order, boundary}
                     : TransportPairSlice{g_substep_pair_order + g_substep_boundary_prefix.back(),
@@ -1050,15 +909,8 @@ TransportPairFluxView hydro_substep_take_deferred_pairs()
 }
 #endif
 
-#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
-extern int transport_substep_kick_drain_interior(void);
-#endif
-
 static void hydro_substep_cells_release(bool already_fenced = false, bool free_dev_pool = false)
 {
-#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
-    transport_substep_kick_drain_interior();
-#endif
     /* Retain g_substep_dev_{cells,geom_cells,dyn,out} up to GIZMO_SUBSTEP_DEV_POOL_CAP_BYTES
      * across non-decomp steps to avoid per-step raw hipMalloc/hipFree; always freed on
      * error/refused alloc, domain decomposition, and teardown. */
@@ -1543,9 +1395,6 @@ extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *, int) {}
 
 void hydro_substep_dev_cache_release(void)
 {
-#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
-    transport_substep_kick_drain_interior();
-#endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_long_ids_valid = false;
     g_substep_long_ids.clear();
@@ -3417,9 +3266,6 @@ void hydro_substep_dev_cache_set_direct_ghost_recv(int enabled)
 int hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *CellP_host, int num_local, int num_ghosts)
 {
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
-#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
-    transport_substep_kick_drain_interior();
-#endif
     g_substep_ghost_direct_synced = 0;
     if(!g_substep_host_ghosts_stale) {return 1;}
     if(num_ghosts <= 0) {
@@ -4316,9 +4162,6 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 
     const int n_delta = n_act_up + n_gh_up;
     if(n_delta <= 0) {return;}
-#ifdef TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
-    if(n_act_up > 0) {transport_substep_kick_drain_interior();}
-#endif
     const int chunk_cap = g_substep_dev_dyn_cap;
     if(chunk_cap <= 0 || n_act_up > chunk_cap) {
         hydro_substep_cells_release();
