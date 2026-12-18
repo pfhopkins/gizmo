@@ -4426,22 +4426,43 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
     }
 }
 
+static void grav_s3_send_donor_abort(void)
+{
+    if(g_s3.role == S3_ROLE_DONOR && !g_s3.ready_sent) {
+        GravS3ReadyMsg abort_msg{};
+        abort_msg.ok = 0;
+        for(int h = 0; h < g_s3.n_helpers; h++) {
+            MPI_Send(&abort_msg, (int) sizeof(GravS3ReadyMsg), MPI_BYTE,
+                     g_s3.helpers[h].helper_node_rank, GRAV_S3_TAG_READY, GizmoNodeComm);
+        }
+        g_s3.ready_sent = 1;
+    }
+}
+
 static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active,
                                            int cap_steps, Vec3<double> *d_acc, int *d_ninter, double *d_pot,
                                            int *d_failed, int *d_strag_count,
                                            int *flat_team_out, int *flat_team_max_out, long long *flat_team_scratch_out)
 {
     if(g_s3.role != S3_ROLE_DONOR || g_s3.n_helpers <= 0) {return false;}
+    auto decline_early = [&]() -> bool {
+        g_s3.win_fallbacks++;
+        grav_s3_send_donor_abort();
+        return false;
+    };
     if(num_active < GRAV_S3_MIN_DONOR_ACT || !ctx.d_leaf_pack || ctx.leaf_pack_count <= 0
-       || ctx.Extnodes != NULL || !ctx.tree_soa.nextnode_aux || ctx.treeParticleSlots <= 0) {return false;}
+       || !ctx.tree_soa.nextnode_aux || ctx.treeParticleSlots <= 0
+       || (ctx.Extnodes != NULL && !gpu_gravity_tree_aos_canonical_retired())) {
+        return decline_early();
+    }
 
     struct gpu_gravity_tree_slab_desc_t desc{};
-    if(!gpu_gravity_tree_get_slab_desc(&desc)) {return false;}
+    if(!gpu_gravity_tree_get_slab_desc(&desc)) {return decline_early();}
 
     const int max_lease = num_active - GRAV_S3_MIN_SLICE_ACT;
-    if(max_lease < GRAV_S3_MIN_SLICE_ACT) {return false;}
+    if(max_lease < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
     const int n_lease_total = IMIN(g_s3.planned_total_lease, max_lease);
-    if(n_lease_total < GRAV_S3_MIN_SLICE_ACT) {return false;}
+    if(n_lease_total < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
 
     const double t_prep0 = my_second();
 
@@ -4458,7 +4479,7 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
         g_s3.helpers[h].slice_len    = len;
         assigned += len;
     }
-    if(assigned <= 0) {return false;}
+    if(assigned <= 0) {return decline_early();}
 
     /* Compute 256-byte-aligned layout inside handle 0 (tree_buf) and handle 1 (io_buf). */
     const size_t nextnode_bytes  = (size_t) ctx.treeParticleSlots * sizeof(int);
@@ -4494,6 +4515,52 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
                        grav_memcpy_async_default(g_s3.tree_buf + off_foreign,  desc.foreign_slab,       desc.foreign_bytes, exec))
                    && grav_memcpy_async_default(g_s3.tree_buf + off_nextnode,  ctx.tree_soa.nextnode_aux, nextnode_bytes,  exec)
                    && grav_memcpy_async_default(g_s3.tree_buf + off_leaf_pack, ctx.d_leaf_pack,         leaf_pack_bytes, exec);
+            if(prep_ok && ctx.Extnodes != NULL) {
+                /* Host AoS was materialized earlier on this tree generation, so pending kicks
+                 * live in ctx.Extnodes[no]. Mirror kicked local nodes into the donor's S3 SlabB
+                 * copy so helpers read bit-identical pending kicks with peer_ctx.Extnodes=NULL. */
+                struct gpu_gravity_tree_soa_t donor_s3_soa{};
+                if(!gpu_gravity_tree_rebind_soa(desc.nnodes, desc.suns_cap, desc.foreign_cap,
+                                                g_s3.tree_buf + off_walk,
+                                                g_s3.tree_buf + off_build,
+                                                (desc.foreign_cap > 0) ? (g_s3.tree_buf + off_foreign) : nullptr,
+                                                (int *) (g_s3.tree_buf + off_nextnode),
+                                                &donor_s3_soa)
+                   || !donor_s3_soa.dp) {
+                    prep_ok = false;
+                } else {
+                    const int n_local_ext = IMIN(desc.nnodes, desc.suns_cap - 1);
+                    const struct extNODE *ext_src = ctx.Extnodes;
+                    const int tb = ctx.treeBase;
+                    const unsigned int *bf = donor_s3_soa.bitflags;
+                    Vec3<MyDouble> *dp_dst = donor_s3_soa.dp;
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                    Vec3<MyDouble> *rt_dp_dst = donor_s3_soa.rt_dp;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                    Vec3<MyDouble> *dp_dm_dst = donor_s3_soa.dp_dm;
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                    Vec3<MyDouble> *sink_dp_dst = donor_s3_soa.sink_dp;
+#endif
+                    Kokkos::parallel_for("grav_s3_copy_extnodes_dp", Kokkos::RangePolicy<>(exec, 0, n_local_ext),
+                        KOKKOS_LAMBDA(const int idx) {
+                            if(bf[idx] & (1u << BITFLAG_NODEHASBEENKICKED)) {
+                                const int no = tb + idx;
+                                for(int j = 0; j < 3; j++) {dp_dst[idx][j] = (MyDouble) ext_src[no].dp[j];}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+                                for(int j = 0; j < 3; j++) {rt_dp_dst[idx][j] = (MyDouble) ext_src[no].rt_source_lum_dp[j];}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+                                for(int j = 0; j < 3; j++) {dp_dm_dst[idx][j] = (MyDouble) ext_src[no].dp_dm[j];}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+                                for(int j = 0; j < 3; j++) {sink_dp_dst[idx][j] = (MyDouble) ext_src[no].sink_dp[j];}
+#endif
+                            }
+                        });
+                }
+            }
             if(prep_ok) {
                 const gpu_grav_walk_ctx_t kctx = ctx;
                 Kokkos::parallel_for("grav_s3_pack_targets", Kokkos::RangePolicy<>(exec, 0, assigned),
@@ -4519,8 +4586,7 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
         prep_ok = false;
     }
     if(!prep_ok) {
-        g_s3.win_fallbacks++;
-        return false;
+        return decline_early();
     }
 
     /* Post READY(ok=1) to all assigned helpers and pre-post DONE receives. */
@@ -4674,13 +4740,7 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
 extern "C" void gpu_gravtree_s3_node_finish(void)
 {
     if(g_s3.role == S3_ROLE_DONOR && !g_s3.ready_sent) {
-        GravS3ReadyMsg abort_msg{};
-        abort_msg.ok = 0;
-        for(int h = 0; h < g_s3.n_helpers; h++) {
-            MPI_Send(&abort_msg, (int) sizeof(GravS3ReadyMsg), MPI_BYTE,
-                     g_s3.helpers[h].helper_node_rank, GRAV_S3_TAG_READY, GizmoNodeComm);
-        }
-        g_s3.ready_sent = 1;
+        grav_s3_send_donor_abort();
     } else if(g_s3.role == S3_ROLE_HELPER && g_s3.assigned_donor >= 0) {
         GravS3ReadyMsg msg{};
         MPI_Recv(&msg, (int) sizeof(GravS3ReadyMsg), MPI_BYTE,
@@ -5881,6 +5941,12 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                                                        d_fail_by_reason) == 0);
     long long packet_failures = 0;
     if(walked_as_packets) {
+#ifdef GIZMO_GRAV_S3_LEASE_ENABLED
+        if(grav_s3_is_current_donor()) {
+            g_s3.win_fallbacks++;
+            grav_s3_send_donor_abort();
+        }
+#endif
         /* The launcher has waited on the kernel, so the tally is complete and in shared space. */
         for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {
             g_packet_fail[r] = d_fail_by_reason[r];
