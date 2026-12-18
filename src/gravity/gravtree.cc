@@ -634,7 +634,6 @@ gravity_walk_attempt:
         int host_candidates = 0;   /* the Ewald-correction walk takes every target alone, so its host loop needs no packets */
         int gpu_walk_succeeded = 0;
         if(Ewald_iter == 0) {
-            gpu_gravtree_s3_node_entry(GravPrimaryLoopLen);
             gpu_walk_succeeded = gpu_gravtree_walk_primary(&host_candidates, walk_resident ? &walk_active : nullptr, &processed_zeroed);
             gpu_gravtree_s3_node_finish();
         } else {
