@@ -34,6 +34,18 @@ KOKKOS_INLINE_FUNCTION int transport_kick_row_flag(int i, const particle_data *p
 
 int hydro_substep_dev_cache_first_kick_flags(int rows);
 
+/* Classify against the generation-tagged export LUT using the cached CSR's
+ * actual row starts (the logical offsets can be reordered independently). */
+bool hydro_substep_classify_ring2(int rows, const uint64_t *boundary,
+                                int boundary_slots, uint32_t generation, uint8_t *ring2);
+#ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
+enum class TransportInteriorGroup { Ring2, Deep };
+bool hydro_substep_prepare_split_pair_slices(const int64_t *offsets, int rows, const int *export_rows,
+                                            int n_export, const uint8_t *ring2);
+TransportPairSlice hydro_substep_interior_pair_slice(int n_rows, int64_t n_pairs,
+                                                    TransportInteriorGroup group);
+#endif
+
 struct TransportLongRowSlice {
     const int *device_ids = nullptr;
     int host_count = -1; // Invalid metadata. Zero is a valid short-only slice.
