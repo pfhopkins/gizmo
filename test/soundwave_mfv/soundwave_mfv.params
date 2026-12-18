@@ -1,0 +1,17 @@
+% 1D travelling sound wave with the meshless finite-volume (MFV) solver: one period (c = 2/3, box 1)
+InitCondFile                       soundwave_mfv_N128_ics
+OutputDir                          output
+TimeMax                            1.5
+BoxSize                            1
+TimeBetSnapshot                    1.5
+DesNumNgb                          4
+MaxNumNgbDeviation                 1e-6
+MaxMemSize                         1000
+ErrTolIntAccuracy                  0.01
+CourantFac                         0.2
+MaxRMSDisplacementFac              0.1
+ErrTolForceAcc                     0.001
+TimeBetStatistics                  0.5
+ResubmitOn                         0
+ResubmitCommand                    none
+ErrTolTheta                        0.7
