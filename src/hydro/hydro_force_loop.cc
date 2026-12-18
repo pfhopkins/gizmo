@@ -964,23 +964,22 @@ int hydro_force_preloop_gpu(void)
 #if !HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     return 0;
 #else
+    if(!gizmo_particle_storage_device_reads_in_place() || gizmo_gpu_default_space_is_host()) {return 0;}
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
-    if(!native) {step_materialize_active();}
-    const int n_act = native ? step_active.count : (int)ActiveParticleList.size();
-    if(n_act <= 0) { return 1; }
-    if(!gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()
-       || n_act < 256
-       || (!native && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))) {
+    const auto *csr = gizmo_hydro_corridor_external_csr();
+    const bool borrowed = !native && csr && csr->device && csr->device->d_active && gizmo_sym_all_active_gas_eligible;
+    const bool resident_rows = native || borrowed;
+    if(!resident_rows) {step_materialize_active();}
+    const int rows = native ? step_active.count : (borrowed ? csr->num_active : (int)ActiveParticleList.size());
+    if(rows <= 0) {return 1;}
+    const bool discrete_rows = resident_rows && !gizmo_gpu_memory_is_host_coherent();
+    if(!discrete_rows && (rows < 256 || (!native && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows)))) {
         return 0;
     }
     const Kokkos::DefaultExecutionSpace exec;
-    const auto *csr = gizmo_hydro_corridor_external_csr();
-    const bool borrowed = !native && csr && csr->device && csr->device->d_active && gizmo_sym_all_active_gas_eligible;
-    const int rows = borrowed ? csr->num_active : n_act;
     const int *d_act = borrowed ? csr->device->d_active
-                               : (native ? step_active.ids : hf_stage_active_list_dev(exec, ActiveParticleList.data(), n_act));
+                               : (native ? step_active.ids : hf_stage_active_list_dev(exec, ActiveParticleList.data(), rows));
     if(!d_act) { return 0; }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     auto phase = device_begin(hf_reads, hf_pair_writes, "hf_preloop_gpu");
@@ -994,13 +993,13 @@ int hydro_force_preloop_gpu(void)
     /* The planned device pack is ordered after this reset on the default stream.
      * A host pack or a full reimport calls the host-pack preparation first. */
 #ifdef HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
-    const bool queue = borrowed && csr->num_active > 0 &&
+    const bool queue = resident_rows && csr && (discrete_rows || borrowed) &&
                        (NTask == 1 || ghost_corridor_plan_is_valid());
 #else
-    const bool queue = borrowed && csr->num_active > 0 && NTask == 1;
+    const bool queue = resident_rows && csr && (discrete_rows || borrowed) && NTask == 1;
 #endif
     if(!queue) {exec.fence("hf_preloop_gpu");}
-    gizmo_gpu_check_last_error("hf_preloop_gpu", n_act, 0);
+    gizmo_gpu_check_last_error("hf_preloop_gpu", rows, 0);
     if(!queue) {hf_trim_oversized_act_dev();}
     return 1;
     } catch(const std::exception &) {
@@ -1372,23 +1371,22 @@ int hydro_force_final_gpu(void)
 #if !HYDRO_FORCE_GPU_ACTIVE_SUPPORTED
     return 0;
 #else
+    if(!gizmo_particle_storage_device_reads_in_place() || gizmo_gpu_default_space_is_host()) {return 0;}
     StepActiveDeviceView step_active;
     const bool native = step_borrow_active_device(step_active);
-    if(!native) {step_materialize_active();}
-    const int n_act = native ? step_active.count : (int)ActiveParticleList.size();
-    if(n_act <= 0) { return 1; }
-    if(!gizmo_particle_storage_device_reads_in_place()
-       || gizmo_gpu_default_space_is_host()
-       || n_act < 256
-       || (!native && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))) {
+    const auto *csr = gizmo_hydro_corridor_external_csr();
+    const bool borrowed = !native && csr && csr->device && csr->device->d_active;
+    const bool resident_rows = native || borrowed;
+    if(!resident_rows) {step_materialize_active();}
+    const int rows = native ? step_active.count : (borrowed ? csr->num_active : (int)ActiveParticleList.size());
+    if(rows <= 0) {return 1;}
+    const bool discrete_rows = resident_rows && !gizmo_gpu_memory_is_host_coherent();
+    if(!discrete_rows && (rows < 256 || (!native && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows)))) {
         return 0;
     }
     const Kokkos::DefaultExecutionSpace exec;
-    const auto *csr = gizmo_hydro_corridor_external_csr();
-    const bool borrowed = !native && csr && csr->device && csr->device->d_active;
-    const int rows = borrowed ? csr->num_active : n_act;
     const int *d_act = borrowed ? csr->device->d_active
-                               : (native ? step_active.ids : hf_stage_active_list_dev(exec, ActiveParticleList.data(), n_act));
+                               : (native ? step_active.ids : hf_stage_active_list_dev(exec, ActiveParticleList.data(), rows));
     if(!d_act) { return 0; }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     auto phase = device_begin(hf_reads, hf_final_writes, "hf_final_gpu");
@@ -1407,13 +1405,13 @@ int hydro_force_final_gpu(void)
 #if !defined(TURB_DRIVING) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
     /* The next host user is after corridor cleanup. Reuse any completion
      * already supplied by parking or releasing the CSR at that boundary. */
-    if(borrowed) {
+    if(borrowed || discrete_rows) {
         if(!g_hf_final_done) {g_hf_final_done = gizmo_gpu_stream_event_create();}
         g_hf_final_pending = g_hf_final_done && gizmo_gpu_stream_event_record(g_hf_final_done) == 0;
     }
 #endif
     if(!g_hf_final_pending) {exec.fence("hf_final_gpu");}
-    gizmo_gpu_check_last_error("hf_final_gpu", n_act, 0);
+    gizmo_gpu_check_last_error("hf_final_gpu", rows, 0);
     hf_trim_oversized_act_dev();
     return 1;
     } catch(const std::exception &) {
@@ -1441,6 +1439,7 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
     const int *d_act = active_on_device ? active_list : hf_stage_active_list_dev(exec, active_list, n_act);
     if(!d_act) { return 0; }
     using namespace particle_arena;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "corridor_active_gas_cnt");
     const struct particle_data *kp = phase.p;
     uint64_t packed = 0;

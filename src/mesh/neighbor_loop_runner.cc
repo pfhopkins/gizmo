@@ -5312,6 +5312,13 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                     } else if(!edge_packed) {
                         gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
                     }
+                } else if(use_device_writeback && gnl_borrowed && !gizmo_gpu_memory_is_host_coherent()) {
+                    /* The resident writeback consumes these accumulators on the same
+                     * execution stream and drains it before either buffer is reused. */
+                    Kokkos::parallel_for(Spec::loop_name, n, flat_kernel);
+                    if(gizmo_gpu_check_last_error(Spec::loop_name, n, c0)) {
+                        Kokkos::DefaultExecutionSpace().fence("modea_pair_launch_error");
+                    }
                 } else {
                     gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
                 }

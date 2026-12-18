@@ -674,7 +674,8 @@ void sink_final_operations(void)
                 }
                 P[n].Pos += (P[n].Sink_PotentialMinimumOfNeighborsPos - P[n].Pos) * fac_sink_shift;
                 host_walk_shadow_update_particle(n);
-                gizmo_mark_position_dirty_indices(&n, 1);
+                if(P[n].Type != 0) {gizmo_mark_nongas_position_dirty_indices(&n, 1);}
+                else {gizmo_mark_position_dirty_indices(&n, 1);}
                 gravity_note_set_positions(&n, 1);
             }
     }
@@ -718,7 +719,7 @@ void sink_final_operations(void)
 #endif
 #if defined(SINK_FOLLOW_ACCRETED_COM) && !defined(SINK_REPOSITION_ON_POTMIN)
             P[n].Pos = (P[n].Pos*m_new + SinkTempInfo[i].accreted_centerofmass) / m_new;
-            gizmo_mark_position_dirty_indices(&n, 1);
+            gizmo_mark_nongas_position_dirty_indices(&n, 1);   /* Type 5 checked above. */
             gravity_note_set_positions(&n, 1);
 #endif
 #ifdef HERMITE_INTEGRATION

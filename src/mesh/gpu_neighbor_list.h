@@ -207,6 +207,7 @@ void gizmo_mark_kernel_radius_only_dirty_indices(const int *indices, int n);
  * device neighbour walk reads in place of the particle records (gx_leaf_mirror_current, neighbor_list.h).
  * Every write of a tree particle's position or type outside a drift must be announced here. */
 void gizmo_mark_position_dirty_indices(const int *indices, int n);   /* positions written outside a drift */
+void gizmo_mark_nongas_position_dirty_indices(const int *indices, int n);   /* requires non-gas slots */
 void gizmo_mark_type_dirty(int particle);                           /* the particle's type changed */
 void gpu_leaf_mirror_note_slots_moved(void);   /* particles changed slots (decomposition, rearrangement): refill it whole */
 void gpu_leaf_mirror_release(void);            /* the tree is freed: the mirror goes with it */
@@ -299,7 +300,10 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void);
 void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_total, int *active_indices, int num_active,
                                        neighbor_list_t *out, double search_radius_factor, int try_heap,
                                        gpu_neighbor_list_t *keep_device, int copy_host_neighbors = 1,
-                                       double *raw_radii_out = nullptr);
+                                       double *raw_radii_out = nullptr, const int *device_active_indices = nullptr);
+/* Device selection scratch is leased until CSR construction has consumed the IDs. */
+bool gpu_sym_filter_active_gas(const int *ids, int count, const int **gas_ids, int *gas_count, bool *all_eligible);
+void gpu_sym_release_active_gas();
 /* The device-resident twin of gizmo_sym_neighbor_list: the same rows and pairs, built and freed with it. */
 extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
 #ifdef TRANSPORT_SUBCYCLE
@@ -495,7 +499,7 @@ struct gx_walk_export_device_result {
 
 /* Borrowed from the sender workspace until this discovery completes. */
 const struct gx_query_t *gx_sender_build_active_queries(const int *device_active, int n_active,
-                                                         double safety, int *n_queries);
+                                                         double safety, int *n_queries, bool all_gas = false);
 int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           unsigned int supply_mask, int search_mode,
                           mode_b_radius_policy_t radius_policy,

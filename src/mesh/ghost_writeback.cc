@@ -138,7 +138,6 @@ struct HydroReverseBuffers {
     std::vector<MPI_Status> statuses;
     std::vector<int> host_rows;          // a small exchange's touched rows, counted per peer on the host
     Kokkos::View<uint64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pinned_keys;
-    std::vector<uint64_t> host_keys;
 };
 HydroReverseBuffers hydro_reverse;
 long long hydro_reverse_skip_hits = 0;
@@ -676,6 +675,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     const auto *records = reinterpret_cast<const HydroReverseRecord *>(recv_base);
     int bad_owner = 0;
     const int owner_gas_end = N_gas;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     auto validation = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM), 0, "hydro_reverse_validate");
     const auto *owner_particles = validation.p;
     Kokkos::parallel_reduce("hydro_reverse_validate", Kokkos::RangePolicy<>(exec, 0, nr),
@@ -688,13 +688,6 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     hydro_reverse_require(!bad_owner && wire.epoch == ghost_provenance_epoch(), "hydro reverse invalid owner or epoch");
     if(host_sort) {
         std::sort(keys, keys + nr);
-    } else if(nr > 1 && nr <= hydro_reverse_host_rows) {
-        auto &host = wire.host_keys;
-        host.resize(nr);
-        Kokkos::deep_copy(exec, HydroReverseHost<uint64_t>(host.data(), nr), HydroReverseSlice<uint64_t>(keys, nr));
-        exec.fence("hydro reverse keys ready");
-        std::sort(host.begin(), host.end());
-        Kokkos::deep_copy(exec, HydroReverseSlice<uint64_t>(keys, nr), HydroReverseHost<uint64_t>(host.data(), nr));
     } else if(nr > 1) {
         Kokkos::sort(exec, HydroReverseSlice<uint64_t>(keys, nr));
     }
@@ -702,8 +695,11 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     // The first lane of each sorted owner run marks once, so a receive-sized
     // list is sufficient and no owner-sized generation array needs clearing.
     hydro_reverse_reserve(wire.motion_rows, nr, "hydro_reverse_motion");
-    hydro_reverse_reserve(wire.counter, 1, "hydro_reverse_counter");
-    Kokkos::deep_copy(exec, wire.counter, 0);
+    const bool one_owner = nr == 1;
+    if(!one_owner) {
+        hydro_reverse_reserve(wire.counter, 1, "hydro_reverse_counter");
+        Kokkos::deep_copy(exec, wire.counter, 0);
+    }
     const GxMotionTargetSet motion{nullptr, wire.motion_rows.data(), wire.counter.data(), nr, 0};
     auto commit = particle_arena::device_begin(0, hydro_reverse_fields(), "hydro_reverse_commit");
     auto *owner_p = commit.p;
@@ -732,12 +728,15 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
             owner_p[owner].wakeup = wake;
             wakeup_sidecar_mark_device(wakeups, owner);
         }
-        gx_motion_target_mark(motion, owner, true);
+        if(one_owner) {motion.list[0] = owner;}
+        else {gx_motion_target_mark(motion, owner, true);}
     });
     particle_arena::device_end(commit);
-    int n_motion = 0;
-    const auto count_view = HydroReverseSlice<int>(wire.counter.data(), 1);
-    Kokkos::deep_copy(exec, HydroReverseHost<int>(&n_motion, 1), count_view);
+    int n_motion = one_owner ? 1 : 0;
+    if(!one_owner) {
+        const auto count_view = HydroReverseSlice<int>(wire.counter.data(), 1);
+        Kokkos::deep_copy(exec, HydroReverseHost<int>(&n_motion, 1), count_view);
+    }
     exec.fence("hydro reverse owner commit complete");
     hydro_reverse_require(n_motion >= 0 && n_motion <= nr, "hydro reverse motion count is invalid");
     if(n_motion) {

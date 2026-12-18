@@ -17,6 +17,7 @@
 #include "ghost_exchange_spec.h"
 #include "ghost_writeback.h"
 #include "../system/gpu_particles_arena.h"
+#include "../core/timestep_control.h"
 #include "../hydro/hydro_corridor.h"   /* gizmo_hydro_corridor_import_gas_ghosts */
 #include "gpu_neighbor_list.h"           /* gpu_build_symmetric_neighbor_list, gizmo_sym_neighbor_list_device */
 
@@ -249,10 +250,17 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
                                                 gpu_neighbor_list_t *keep_device,   /* the list's device copy, for device consumers; or NULL */
                                                 int copy_host_neighbors = 1, std::vector<double> *raw_radii = nullptr)
 {
+    struct ActiveGasLease {
+        const int *ids = nullptr;
+        ~ActiveGasLease() {if(ids) {gpu_sym_release_active_gas();}}
+    } gas_device;
     /* active-index allocation (persists across gradients + hydro; used by the
        request-driven Mode B walkers as their active list) */
     {
-        const long n_ap = (long) ActiveParticleList.size();
+        StepActiveDeviceView active;
+        const bool native = gizmo_particle_storage_device_reads_in_place()
+            && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()
+            && step_borrow_active_device(active);
         int n_gas_gpu = 0;
         int *gpu_tmp = nullptr;
         bool filtered_on_gpu = false;
@@ -264,6 +272,21 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
             if(rows) {gizmo_kept_list_grow((long long)bytes);}
             return rows ? rows : (int *)mymalloc("sym_active", bytes);
         };
+        if(native && gpu_sym_filter_active_gas(active.ids, active.count, &gas_device.ids,
+                                                &gizmo_sym_num_active, &gizmo_sym_all_active_gas_eligible)) {
+            gizmo_sym_active_indices = alloc_rows((size_t)gizmo_sym_num_active);
+            filtered_on_gpu = gizmo_sym_num_active == 0 ||
+                gizmo_gpu_copy_from_device_staged(gizmo_sym_active_indices, gas_device.ids,
+                                                  (size_t)gizmo_sym_num_active * sizeof(int));
+            if(!filtered_on_gpu) {
+                /* The staged copy requested a controlled stop. Leave a valid empty local list. */
+                gizmo_sym_num_active = 0;
+                gizmo_sym_all_active_gas_eligible = false;
+                filtered_on_gpu = true;
+            }
+        }
+        if(!filtered_on_gpu) {step_materialize_active();}
+        const long n_ap = filtered_on_gpu ? 0 : (long)ActiveParticleList.size();
         if(n_ap >= 256 && gizmo_particle_storage_device_reads_in_place()
            && gizmo_gpu_is_host_backend() == 0 && !gizmo_gpu_memory_is_host_coherent())
         {
@@ -345,7 +368,8 @@ static inline void gizmo_gradients_prep_symlist(double safety, double search_fac
     double t_sym = my_second();
     if(raw_radii) {raw_radii->resize((size_t)gizmo_sym_num_active);}
     gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
-                                      keep_for_substeps, keep_device, copy_host_neighbors, raw_radii ? raw_radii->data() : nullptr);
+                                      keep_for_substeps, keep_device, copy_host_neighbors,
+                                      raw_radii ? raw_radii->data() : nullptr, gas_device.ids);
     if(ThisTask == 0) {PRINT_STATUS("Symmetric neighbor list: %d active, %lld pairs (%.4f s)",
                                     gizmo_sym_num_active, (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_sym, my_second()));}
 }

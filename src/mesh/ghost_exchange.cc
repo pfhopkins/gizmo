@@ -728,7 +728,8 @@ enum ghost_exchange_result {
 };
 
 static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
-                                                                const struct ghost_compact_record *import_rec = NULL);
+                                                                const struct ghost_compact_record *import_rec = NULL,
+                                                                bool all_gas = false);
 
 /* Every spec uses the walk-export routed producer (sender fine-tree export +
  * bounded receiver walk).  Kept as a named predicate because the two search
@@ -761,7 +762,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 }
 
 static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
-                                const struct ghost_compact_record *import_rec = NULL)
+                                const struct ghost_compact_record *import_rec = NULL, bool all_gas = false)
 {
     /* Tiny-N corridor counter: increments on API entry, before any
      * dispatch. Mode B paths in run_neighbor_loop must NOT enter this
@@ -773,7 +774,7 @@ static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
      * mode: ONEWAY opens on the query's own radius, SYMMETRIC on the per-type
      * node band that bounds any radius policy.  Neither is a property of a
      * specific loop, so there is nothing here to key on. */
-    ghost_exchange_request_driven_impl(spec, import_rec);
+    ghost_exchange_request_driven_impl(spec, import_rec, all_gas);
 }
 
 /* Public entry for new-style callers that build their own spec literal at
@@ -2863,7 +2864,7 @@ static void gx_walk_export_discover(
     const bool need_cpu_walk = !device_sender_done || (device_sender_result.fallback_pin != nullptr);
     if(need_cpu_walk) {
         prepare_host_sender();
-        if(walk_alloc_ok && device_queries && !local_queries) {
+        if(walk_alloc_ok && n_local_queries > 0 && device_queries && !local_queries) {
             const size_t bytes = (size_t)n_local_queries * sizeof(gx_query_t);
             local_queries = (gx_query_t *)malloc(bytes);
             walk_alloc_ok = local_queries && gizmo_gpu_copy_from_device_staged(local_queries, device_queries, bytes);
@@ -3461,7 +3462,8 @@ static inline int gx_query_nonfinite(double v) {
 }
 
 static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec,
-                                                                const struct ghost_compact_record *import_rec)
+                                                                const struct ghost_compact_record *import_rec,
+                                                                bool all_gas)
 {
     if(NTask <= 1) return GHOST_EXCHANGE_COMPLETED;
     const double safety_factor = spec->safety_factor;
@@ -3485,7 +3487,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 
     const double query_build_t0 = MPI_Wtime();
     /* === Step 1: build local query list === */
-    /* Two paths into the wire-format queries:
+    /* The all-gas MG import uses the owned gas prefix. Other query sources:
      *   (a) Caller-explicit (mech_fb migration): spec->n_queries >= 0 — caller
      *       supplied the source list (positions+h). We just copy into
      *       gx_query_t with safety_factor applied. No request_type_mask
@@ -3498,7 +3500,31 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     struct gx_query_t *local_queries = NULL;
     const gx_query_t *device_queries = nullptr;
     int q_bad = -1;   /* first query index with a non-finite pos/h; -1 = all finite */
-    if(spec->n_queries >= 0) {
+    if(all_gas && N_gas > 0) {
+        device_queries = gx_sender_build_active_queries(nullptr, N_gas, safety_factor, &n_local_queries, true);
+    }
+    if(all_gas) {
+        if(N_gas > 0 && !device_queries) {
+            OTH_HOST_ACQ_IF(N_gas > 0);
+            OTH_HOT_DEP_IF(N_gas > 0);
+            local_queries = (gx_query_t *)malloc((size_t)N_gas * sizeof(gx_query_t));
+            if(!local_queries) {
+                gizmo_request_controlled_stop(7709, "all-gas hydro query allocation failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            } else {
+                for(int i = 0; i < N_gas; i++) {
+                    if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+                    auto &q = local_queries[n_local_queries];
+                    q = {{P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]}, P[i].KernelRadius * safety_factor, -1, 0};
+                    if(q_bad < 0 && (gx_query_nonfinite(q.pos[0]) || gx_query_nonfinite(q.pos[1])
+                                     || gx_query_nonfinite(q.pos[2]) || gx_query_nonfinite(q.h))) {
+                        q_bad = n_local_queries;
+                    }
+                    n_local_queries++;
+                }
+            }
+        }
+    } else if(spec->n_queries >= 0) {
         n_local_queries = spec->n_queries;
         local_queries = (struct gx_query_t *)
             malloc((size_t)(n_local_queries > 0 ? n_local_queries : 1) * sizeof(struct gx_query_t));
@@ -3960,6 +3986,14 @@ void ghost_exchange_hydro_full(const ghost_exchange_spec_t *spec)
      * decision in the transport (a host-staged peer decodes the same record). */
     const bool direct = gizmo_mpi_gpu_direct_enabled();
     ghost_exchange_impl(spec, direct ? &gx_full_import_record : nullptr);
+}
+
+void ghost_exchange_hydro_all_gas(double safety_factor)
+{
+    ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor,
+                                "hydro_symmetric_all_gas", -1, nullptr, nullptr,
+                                MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+    ghost_exchange_impl(&sp, gizmo_mpi_gpu_direct_enabled() ? &gx_full_import_record : nullptr, true);
 }
 
 void ghost_exchange_hydro(double safety_factor)
@@ -6214,7 +6248,14 @@ public:
     }
 };
 
-static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, size_t max_bytes,
+struct GxCorridorMapScratch {
+    GxPlanDevice<int> upload;
+    GxPlanDevice<unsigned char> classes;
+    GxPlanDevice<long long> prefix;
+};
+
+static bool gx_corridor_build_device_side(GhostStridePlan &plan, GxCorridorMapScratch &scratch,
+                                          bool sending, size_t max_bytes,
                                           const GxPlanExec &exec, const particle_data *particles,
                                           uint64_t active_bins)
 {
@@ -6252,7 +6293,8 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
     const int stride = n_peers + 1, flag_at = n_ranges * stride;
     std::vector<int> h_offsets((size_t)flag_at + 1);
     const GxUnwindFence unwind_fence;  // declared after host/h_offsets: drains their async copies before they unwind
-    auto d_ints = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_wire_upload"), host.size());
+    scratch.upload = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_wire_upload"), host.size());
+    const auto &d_ints = scratch.upload;
     const size_t upload_bytes = host.size() * sizeof(int);
     if(upload_bytes <= ((size_t)1 << 20)) {
         Kokkos::deep_copy(exec, d_ints, GxPlanHostInts(host.data(), host.size()));  // drained by the offsets fence below
@@ -6262,11 +6304,13 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
     const int *boundary = d_ints.data();
     int *bad_flag = d_ints.data() + n_peers + 1;
     const int *raw = resident_slots ? resident_slots : d_ints.data() + n_peers + 2;
-    auto classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), n);
+    scratch.classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), n);
+    const auto classes = scratch.classes;
     /* One scan classifies every slot (0 active gas, 1 inactive gas, 2 non-gas, 3 invalid) and keeps the
        running count of classes 0 (low word) and 1 (high word); a valid slot k has k slots before it, so
        the prefix of every range follows: active c0, all gas c0+c1, all ghosts k, inactive gas c1. */
-    auto prefix = GxPlanDevice<long long>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_prefix"), (size_t)n + 1);
+    scratch.prefix = GxPlanDevice<long long>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_prefix"), (size_t)n + 1);
+    const auto prefix = scratch.prefix;
     Kokkos::parallel_scan("corridor_wire_classify_prefix", Kokkos::RangePolicy<>(exec, 0, n),
         KOKKOS_LAMBDA(int k, long long &sum, bool final) {
             if(final) {prefix[k] = sum;}
@@ -6334,7 +6378,6 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, bool sending, s
             all[k] = slot;
             if(cls == 1) {inactive[c1] = slot;}
         });
-    exec.fence("corridor device maps ready");
     return !gizmo_gpu_check_last_error("corridor_device_maps", n, 0);
 }
 
@@ -6358,11 +6401,16 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
     }
     const GxPlanExec exec;
     using namespace particle_arena;
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "corridor_wire_maps");
+    GxCorridorMapScratch send_scratch, recv_scratch;
     bool ready = false;
     try {
-        ready = gx_corridor_build_device_side(plan, true, max_bytes, exec, phase.p, active_bins)
-             && gx_corridor_build_device_side(plan, false, max_bytes, exec, phase.p, active_bins);
+        ready = gx_corridor_build_device_side(plan, send_scratch, true, max_bytes, exec, phase.p, active_bins)
+             && gx_corridor_build_device_side(plan, recv_scratch, false, max_bytes, exec, phase.p, active_bins);
+        if(send_scratch.prefix.data() || recv_scratch.prefix.data()) {
+            exec.fence("corridor device maps ready");
+        }
     } catch(...) {
         int fenced = 0;
         gx_stride_fence_device_safe(fenced);
