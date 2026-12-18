@@ -31,6 +31,13 @@
 int gravity_walk_route_to_host(long long n_local_active)
 {
     if(gizmo_gpu_offload_takes(GPU_OFFLOAD_GRAVITY_WALK, n_local_active)) {return 0;}
+    /* When the host Nodes[] AoS is retired and no compact host tree view exists,
+     * routing a small-N walk to the host triggers a full-tree ~15 ms AoS materialization
+     * to avoid a < 0.1 ms GPU walk over the already-resident HBM SoA tree. */
+    if(n_local_active > 0 && !gizmo_gpu_is_host_backend()
+       && gizmo_particle_storage_device_reads_in_place()
+       && gpu_gravity_tree_host_aos_stale() && gpu_gravity_tree_soa() != nullptr
+       && grav_host_tree_view_if_ready() == nullptr) {return 0;}
     return 1;
 }
 
