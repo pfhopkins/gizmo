@@ -2187,8 +2187,7 @@ static bool cooling_scoped_replay_rows(const int *orig_ids, int count, CoolingRe
     if(!cooling_scoped_reserve_scan(count) || !cooling_scoped_reserve_rows(count)) {return false;}
     cooling_tables_sync_host_scalars();
     using namespace particle_arena;
-    constexpr FieldMask writes = fields(FG_THERM_COOL) | fields(FG_HYDRO_PRIM) |
-        fields(FG_HYDRO_ACCUM) | fields(FG_RT) | fields(FG_GEOM);
+    constexpr FieldMask all_fields = fields(FG_COLD_ALL);
     using DevIds  = Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using HostIds = Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using DevP    = Kokkos::View<struct particle_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -2198,7 +2197,7 @@ static bool cooling_scoped_replay_rows(const int *orig_ids, int count, CoolingRe
     const Kokkos::DefaultExecutionSpace exec;
     bool gather_ok = false;
     {
-        auto phase = device_begin(fields(FG_TIMEBIN) | fields(FG_GRAD) | writes, 0, "cool_scoped_replay_gather");
+        auto phase = device_begin(all_fields, 0, "cool_scoped_replay_gather");
         const auto *kp = phase.p;
         const auto *kc = phase.cell;
         int *d_ids = g_cool_sc.d_ids;
@@ -2253,7 +2252,7 @@ static bool cooling_scoped_replay_rows(const int *orig_ids, int count, CoolingRe
     }
 
     {
-        auto phase = device_begin(0, writes, "cool_scoped_replay_scatter");
+        auto phase = device_begin(0, all_fields, "cool_scoped_replay_scatter");
         auto *kp = phase.p;
         auto *kc = phase.cell;
         const int *d_ids = g_cool_sc.d_ids;
@@ -2292,8 +2291,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     using namespace particle_arena;
-    constexpr FieldMask writes = fields(FG_THERM_COOL) | fields(FG_HYDRO_PRIM) |
-        fields(FG_HYDRO_ACCUM) | fields(FG_RT) | fields(FG_GEOM);
+    constexpr FieldMask all_fields = fields(FG_COLD_ALL);
     using DevCnt = Kokkos::View<int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using PinCnt = Kokkos::View<int, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using DevP   = Kokkos::View<struct particle_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -2308,7 +2306,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     int n_elig = 0;
     bool scan_ok = false;
     {
-        auto phase = device_begin(fields(FG_TIMEBIN) | fields(FG_GRAD), writes, "cool_scoped_elig");
+        auto phase = device_begin(0, all_fields, "cool_scoped_elig");
         auto *kp = phase.p;
         auto *kc = phase.cell;
         const int owned = NumPart;
@@ -2443,7 +2441,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     const double t4 = my_second();
 
     {
-        auto phase = device_begin(0, writes, "cool_scoped_scatter");
+        auto phase = device_begin(0, all_fields, "cool_scoped_scatter");
         auto *kp = phase.p;
         auto *kc = phase.cell;
         const int *d_ids = g_cool_sc.d_ids;

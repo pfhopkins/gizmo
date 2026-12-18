@@ -946,6 +946,64 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         return false;
     }
 
+    /* Hoist subcycle-invariant per-bin properties and rates out of the up-to-1e4 substep loop. */
+    double E_GeV_bin[N_CR_PARTICLE_BINS], xm_bin[N_CR_PARTICLE_BINS], xp_bin[N_CR_PARTICLE_BINS];
+    double coul_rate_bin[N_CR_PARTICLE_BINS], synch_rate_bin[N_CR_PARTICLE_BINS];
+    double dlnx_bin[N_CR_PARTICLE_BINS], exp_fac_bin[N_CR_PARTICLE_BINS];
+    unsigned char NR_bin[N_CR_PARTICLE_BINS], sym_bin[N_CR_PARTICLE_BINS];
+    for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+        const double R0 = All.CR_global_rigidity_at_bin_center[k];
+        const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
+        const int NR_k = CR_check_if_bin_is_nonrelativistic(k);
+        const double xm_k = All.CR_global_min_rigidity_in_bin[k] / R0;
+        const double xp_k = All.CR_global_max_rigidity_in_bin[k] / R0;
+        E_GeV_bin[k] = E_GeV;
+        xm_bin[k] = xm_k;
+        xp_bin[k] = xp_k;
+        NR_bin[k] = (unsigned char)NR_k;
+        sym_bin[k] = (fabs(xm_k * xp_k - 1.0) < 1e-12) ? 1 : 0;
+        dlnx_bin[k] = (All.CR_ln_xp[k] - All.CR_ln_xm[k]) / 10.0;
+        exp_fac_bin[k] = exp(0.5 * dlnx_bin[k]);
+        if(All.CR_species_ID_in_bin[k] < 0) {
+            coul_rate_bin[k] = (e_coulomb_coeff + (1. + 0.07 * log(E_GeV)) * e_ion_coeff) / R0;
+            synch_rate_bin[k] = (E_GeV / E_rest_e_GeV) * synchIC_coeff_0;
+        } else {
+            const double Z = return_CRbin_CR_charge_in_e(-1, k);
+            double cr = (fabs(Z) / R0) * coulomb_coeff;
+            if(NR_k) {
+                const double A = return_CRbin_CRmass_in_mp(-1, k);
+                cr *= 0.88 * A * A / (R0 * R0 * fabs(Z * Z));
+            }
+            coul_rate_bin[k] = cr;
+            synch_rate_bin[k] = 0.0;
+        }
+    }
+
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+    /* Host-only uniform-substep quadrature caches (L1-resident, zero GPU scratch impact).
+     * Across all uniform substeps (dt == dt_target, up to 1e4), the 10-point quadrature grid,
+     * denominators 1/(1+tau*x) or (x^3-3*tau)^(2/3), log-ratios, and x_to_edge are invariant. */
+    struct CrQuadBinCache {
+        int valid = 0; // 1 = ready, -1 = fallback
+        int mode = 0;
+        int n_steps = 0;
+        int xe_step = -1;
+        int xmin_is_xm = 1;
+        double x_to_edge = 0.;
+        double ln_x_to_edge = 0.;
+        double ln_xmin = 0.;
+        double val0 = 0.;
+        double val_xe = 0.;
+        double dlnx_xe = 0.;
+        double ln_val_ratio_xe = 0.;
+        double step_dlnx[14];
+        double val[14];
+        double ln_val_ratio[14];
+        unsigned char clipped[14];
+        unsigned char le_xe[14];
+    };
+#endif
+
     int cr_species_key; for(cr_species_key=0;cr_species_key<N_CR_PARTICLE_SPECIES;cr_species_key++) // loop over whether we consider nuclei or electrons, first //
     {
         int species_ID=All.CR_species_ID_active_list[cr_species_key]; int n_active=0, bins_sorted[N_CR_PARTICLE_BINS];
@@ -958,9 +1016,17 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
 
         t = 0; // reset this before we enter the time integration loop below! //
         if(species_ID<0) {dt_target = DMIN(dtime_cgs, dt_min_e);} else {dt_target = DMIN(dtime_cgs, dt_min_p);} // allow separate timesteps for e and p, since there is no direct exchange between them in the subcycle below
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+        CrQuadBinCache quad_cache[N_CR_PARTICLE_BINS];
+        double had_exp_cache[N_CR_PARTICLE_BINS];
+        double had_dfac_cache[N_CR_PARTICLE_BINS];
+        unsigned char had_cache_valid[N_CR_PARTICLE_BINS] = {};
+#endif
         while(t < dtime_cgs)
         {
-            dt = DMIN(dt_target , dtime_cgs - t); // set the subcycle step size
+            const double rem_t = dtime_cgs - t;
+            const bool uniform_dt = (dt_target <= rem_t);
+            dt = uniform_dt ? dt_target : rem_t; // set the subcycle step size
             if(dt <= 0) {break;} // we have reached the end of the timestep - exit loop
 
             int loss_mode; // this will determine which type[s] of losses [differentiated by their qualitative scalings] we are considering //
@@ -996,17 +1062,28 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                         double frag_coeff=All.CR_frag_coeff[j]*nHcgs, rad_coeff=All.CR_rad_decay_coeff[j], total_catastrophic_coeff=frag_coeff+rad_coeff;
                         if(total_catastrophic_coeff > 0) // have some losses here, account for those
                         {
-                            double fac_n=DMIN(total_catastrophic_coeff*dt*speed_corr, 60.), fac_e=fac_n; // loss rate for number & energy [equal if loss rate is energy-independent. correction term is small: ~0.95 if loss rate ~1/E [e.g. radioactive], or ~1.05 if rate ~E
-                            /*
-                            double fac_e=DMIN(total_catastrophic_coeff*dt*speed_corr, 60.); // loss rate for energy
-                            double slope_gamma=bin_slopes[j], xm=All.CR_global_min_rigidity_in_bin[j] / All.CR_global_rigidity_at_bin_center[j], xp=All.CR_global_max_rigidity_in_bin[j] / All.CR_global_rigidity_at_bin_center[j], xm_g=pow(xm,slope_gamma), xp_g=pow(xp,slope_gamma), xm_g1=xm_g*xm, xp_g1=xp_g*xp, xm_g2=xm_g1*xm, xp_g2=xp_g1*xp, ecorrfac=1;
-                            ecorrfac = (slope_gamma*(2.+slope_gamma))/((1.+slope_gamma)*(1.+slope_gamma)) * ((xm_g1-xp_g1)*(xm_g1-xp_g1)) / ((xm_g-xp_g)*(xm_g2-xp_g2));
-                            if(ecorrfac>0 && isfinite(ecorrfac)) {fac_e *= ecorrfac;}
-                            */
+                            double exp_neg_fac, dfac;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                            if(uniform_dt && had_cache_valid[j]) {
+                                exp_neg_fac = had_exp_cache[j];
+                                dfac = had_dfac_cache[j];
+                            } else
+#endif
+                            {
+                                double fac_n=DMIN(total_catastrophic_coeff*dt*speed_corr, 60.);
+                                exp_neg_fac = exp(-fac_n);
+                                dfac = (fac_n < 0.07) ? (fac_n - 0.5*fac_n*fac_n + fac_n*fac_n*fac_n/6.) : (1. - exp_neg_fac);
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                if(uniform_dt) {
+                                    had_exp_cache[j] = exp_neg_fac;
+                                    had_dfac_cache[j] = dfac;
+                                    had_cache_valid[j] = 1;
+                                }
+#endif
+                            }
                             if(All.CR_secondary_target_bin[j][0] > -2) /* now check for whether or not there are any secondary products */
                             {
-                                double dfac_e, dfac_n; if(fac_e<0.07) {dfac_e=fac_e-0.5*fac_e*fac_e+fac_e*fac_e*fac_e/6.;} else {dfac_e=1.-exp(-fac_e);}
-                                if(fac_n<0.07) {dfac_n=fac_n-0.5*fac_n*fac_n+fac_n*fac_n*fac_n/6.;} else {dfac_n=1.-exp(-fac_n);}
+                                double dfac_e = dfac, dfac_n = dfac;
                                 double slope_inj = bin_slopes[j]; // slope dN/dp of CRs doing the injection -- should be conserved in production
                                 int m; for(m=0;m<N_CR_PARTICLE_SPECIES;m++) {
                                     int j_s = All.CR_secondary_target_bin[j][m]; /* destination bin for secondary product 'm' */
@@ -1030,9 +1107,11 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                                 if(js2 < j_s-1) {split_two_bin=1; U_donor *= 0.5; N_donor *= 0.5;}}}}
 
                                     /* instead of conserving U and N separately, which can cause problems in this step with unphysical slopes owing to discreteness, conserve U and dN/dp */
-                                    double E_GeV_s=return_CRbin_kinetic_energy_in_GeV_binvalsNRR(j_s),egy_slopemode_s=1,xm_s=All.CR_global_min_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s],xp_s=All.CR_global_max_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s],xm_e_s=xm_s, xp_e_s=xp_s;
-                                    if(CR_check_if_bin_is_nonrelativistic(j_s)) {egy_slopemode_s=2; xm_e_s=xm_s*xm_s; xp_e_s=xp_s*xp_s;} // values needed to scale from slope injected to number and back
-                                    double gamma_one_s=slope_inj+1., xm_gamma_one_s=pow(xm_s,gamma_one_s), xp_gamma_one_s=pow(xp_s,gamma_one_s); // variables below
+                                    double E_GeV_s=E_GeV_bin[j_s],egy_slopemode_s=1,xm_s=xm_bin[j_s],xp_s=xp_bin[j_s],xm_e_s=xm_s, xp_e_s=xp_s;
+                                    if(NR_bin[j_s]) {egy_slopemode_s=2; xm_e_s=xm_s*xm_s; xp_e_s=xp_s*xp_s;} // values needed to scale from slope injected to number and back
+                                    double gamma_one_s=slope_inj+1.;
+                                    double xp_gamma_one_s=exp(gamma_one_s * All.CR_ln_xp[j_s]);
+                                    double xm_gamma_one_s=(sym_bin[j_s] && xp_gamma_one_s > 0 && isfinite(xp_gamma_one_s)) ? (1.0 / xp_gamma_one_s) : exp(gamma_one_s * All.CR_ln_xm[j_s]);
                                     N_donor = (U_donor/E_GeV_s) * ((gamma_one_s + egy_slopemode_s) / (gamma_one_s)) * (xp_gamma_one_s - xm_gamma_one_s) / (xp_gamma_one_s*xp_e_s - xm_gamma_one_s*xm_e_s); // injected number in bin
 
                                     Ucr[j_s] += U_donor; // update energy in secondary bin
@@ -1043,9 +1122,11 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                         double facU=0.5/0.5; U_donor *= facU; //facN=0.5/0.5; /* share over a second bin */
                                         Ucr[j_s] += U_donor;
                                         /* repeat exercise to obtain N_donor */
-                                        E_GeV_s=return_CRbin_kinetic_energy_in_GeV_binvalsNRR(j_s); egy_slopemode_s=1; xm_s=All.CR_global_min_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s]; xp_s=All.CR_global_max_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s]; xm_e_s=xm_s; xp_e_s=xp_s;
-                                        if(CR_check_if_bin_is_nonrelativistic(j_s)) {egy_slopemode_s=2; xm_e_s=xm_s*xm_s; xp_e_s=xp_s*xp_s;} // values needed to scale from slope injected to number and back
-                                        gamma_one_s=slope_inj+1.; xm_gamma_one_s=pow(xm_s,gamma_one_s); xp_gamma_one_s=pow(xp_s,gamma_one_s); // variables below
+                                        E_GeV_s=E_GeV_bin[j_s]; egy_slopemode_s=1; xm_s=xm_bin[j_s]; xp_s=xp_bin[j_s]; xm_e_s=xm_s; xp_e_s=xp_s;
+                                        if(NR_bin[j_s]) {egy_slopemode_s=2; xm_e_s=xm_s*xm_s; xp_e_s=xp_s*xp_s;} // values needed to scale from slope injected to number and back
+                                        gamma_one_s=slope_inj+1.;
+                                        xp_gamma_one_s=exp(gamma_one_s * All.CR_ln_xp[j_s]);
+                                        xm_gamma_one_s=(sym_bin[j_s] && xp_gamma_one_s > 0 && isfinite(xp_gamma_one_s)) ? (1.0 / xp_gamma_one_s) : exp(gamma_one_s * All.CR_ln_xm[j_s]);
                                         N_donor = (U_donor/E_GeV_s) * ((gamma_one_s + egy_slopemode_s) / (gamma_one_s)) * (xp_gamma_one_s - xm_gamma_one_s) / (xp_gamma_one_s*xp_e_s - xm_gamma_one_s*xm_e_s); // injected number in bin
 
                                         //ntot_evolved[j_s] += facN * N_donor;
@@ -1054,15 +1135,17 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                     }
 
                                     if(split_two_bin==0 && All.CR_species_ID_in_bin[j]==1 && k==0 && (All.CR_species_ID_in_bin[j_s]<0 || All.CR_species_ID_in_bin[j_s]==7)) { /* now code extending the CR spectrum of secondary production to energies higher than our max limit, assuming continued power-law extrapolation of the CR spectrum */
-                                        double Rx0=All.CR_global_rigidity_at_bin_center[j_s], U00=U_donor, xm_0=All.CR_global_min_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s], xp_0=All.CR_global_max_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s];
+                                        double Rx0=All.CR_global_rigidity_at_bin_center[j_s], U00=U_donor, dln_0=All.CR_ln_xp[j_s]-All.CR_ln_xm[j_s];
                                         int spec_0=All.CR_species_ID_in_bin[j_s]; double slope_0=2.+slope_inj; slope_0=DMAX(-4.,DMIN(slope_0,0.)); if(spec_0==7) {slope_0=DMIN(slope_0,-0.7);}
                                         j_s++;
                                         while(j_s<N_CR_PARTICLE_BINS && All.CR_species_ID_in_bin[j_s]==spec_0) {
                                             double Rx1=All.CR_global_rigidity_at_bin_center[j_s];
-                                            E_GeV_s=return_CRbin_kinetic_energy_in_GeV_binvalsNRR(j_s); egy_slopemode_s=1; xm_s=All.CR_global_min_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s]; xp_s=All.CR_global_max_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s]; xm_e_s=xm_s; xp_e_s=xp_s;
-                                            if(CR_check_if_bin_is_nonrelativistic(j_s)) {egy_slopemode_s=2; xm_e_s=xm_s*xm_s; xp_e_s=xp_s*xp_s;} // values needed to scale from slope injected to number and back
-                                            gamma_one_s=slope_inj+1.; xm_gamma_one_s=pow(xm_s,gamma_one_s); xp_gamma_one_s=pow(xp_s,gamma_one_s); // variables below
-                                            U_donor = U00 * pow(Rx1/Rx0,slope_0) * log(xp_s/xm_s)/log(xp_0/xm_0);
+                                            E_GeV_s=E_GeV_bin[j_s]; egy_slopemode_s=1; xm_s=xm_bin[j_s]; xp_s=xp_bin[j_s]; xm_e_s=xm_s; xp_e_s=xp_s;
+                                            if(NR_bin[j_s]) {egy_slopemode_s=2; xm_e_s=xm_s*xm_s; xp_e_s=xp_s*xp_s;} // values needed to scale from slope injected to number and back
+                                            gamma_one_s=slope_inj+1.;
+                                            xp_gamma_one_s=exp(gamma_one_s * All.CR_ln_xp[j_s]);
+                                            xm_gamma_one_s=(sym_bin[j_s] && xp_gamma_one_s > 0 && isfinite(xp_gamma_one_s)) ? (1.0 / xp_gamma_one_s) : exp(gamma_one_s * All.CR_ln_xm[j_s]);
+                                            U_donor = U00 * pow(Rx1/Rx0,slope_0) * (All.CR_ln_xp[j_s] - All.CR_ln_xm[j_s]) / dln_0;
                                             N_donor = (U_donor/E_GeV_s) * ((gamma_one_s + egy_slopemode_s) / (gamma_one_s)) * (xp_gamma_one_s - xm_gamma_one_s) / (xp_gamma_one_s*xp_e_s - xm_gamma_one_s*xm_e_s); // injected number in bin
                                             Ucr[j_s] += U_donor;
                                             ntot_evolved[j_s] += N_donor;
@@ -1070,10 +1153,10 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                         }}
                                 }
                             }
-                            Ucr[j] *= exp(-fac_e); ntot_evolved[j] *= exp(-fac_n);
+                            Ucr[j] *= exp_neg_fac; ntot_evolved[j] *= exp_neg_fac;
                         }
 #else
-                        if(return_CRbin_kinetic_energy_in_GeV_binvalsNRR(j) > 0.28) {double fac=exp(-DMIN(hadronic_coeff*dt*speed_corr, 60.)); Ucr[j]*=fac; ntot_evolved[j]*=fac;} // only >~GeV trigger threshold for collisions //
+                        if(E_GeV_bin[j] > 0.28) {double fac=exp(-DMIN(hadronic_coeff*dt*speed_corr, 60.)); Ucr[j]*=fac; ntot_evolved[j]*=fac;} // only >~GeV trigger threshold for collisions //
 #endif
                         dn_flux=0; de_flux=0; // make sure these are zero'd for next step
                         continue; // these -destroy- CRs, decreasing N and E identically [ignoring secondary production for now], leaving slope un-modified and -no- bin-to-bin fluxes: easy to solve, just modify total energy+number identically in the bin //
@@ -1088,26 +1171,16 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                     dn_flux = 0; de_flux = 0; // reset these, they will be re-defined below but in case we skip the relevant loop they need to be zeroed
                     if((etot <= 0 && de_flux_fromprevbin <= 0) || (ntot <= 0 && dn_flux_fromprevbin <= 0)) {continue;} // no CRs to actually work with here [nothing injected yet]!
 
-                    const double E_bin_NtoE = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(j);
+                    const double E_bin_NtoE = E_GeV_bin[j];
                     const double R0 = All.CR_global_rigidity_at_bin_center[j];
-                    const int NR_key = CR_check_if_bin_is_nonrelativistic(j);
+                    const int NR_key = NR_bin[j];
                     double rate_prefac = 0; // coefficient for the bin-centered loss rate from this mode [-negative- loss rate = energy-gain]
                     if(loss_mode==1 || loss_mode==4) // adiabatic + brems + streaming: routed cleanly by sign of mult_coeff[j]
                     {
                         rate_prefac = mult_coeff[j];
                     }
-                    if(loss_mode==2) // coulomb + ion
-                    {
-                        if(All.CR_species_ID_in_bin[j] < 0) // electron or positron ionization losses here
-                        {
-                            rate_prefac = (e_coulomb_coeff + (1.+0.07*log(E_bin_NtoE)) * e_ion_coeff) / R0; // always in relativistic limit here. 1/R0 is b/c this coefficient is defined normalized to the bin center in GeV, to make the equations dimensionless
-                        } else { // proton or nuclei ionization + Coulomb losses here
-                            const double Z = return_CRbin_CR_charge_in_e(-1, j);
-                            rate_prefac = (fabs(Z)/R0) * coulomb_coeff; // relativistic expression. note this is equation for p evolution, where R is rigidity, so need to be careful with Z factors, etc.
-                            if(NR_key) {double A=return_CRbin_CRmass_in_mp(-1, j); rate_prefac *= 0.88 *A*A / (R0*R0*fabs(Z*Z));} // non-relativistic expression (times constant (A/(R0*Z))^2 //
-                        }
-                    }
-                    if(loss_mode==3) {rate_prefac = (E_bin_NtoE/E_rest_e_GeV) * synchIC_coeff_0;} // IC + synch
+                    if(loss_mode==2) {rate_prefac = coul_rate_bin[j];} // coulomb + ion
+                    if(loss_mode==3) {rate_prefac = synch_rate_bin[j];} // IC + synch
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
                     if(loss_mode==5) {if(slope_gamma>2.) {rate_prefac=0;} else {rate_prefac=reaccel_coeff[j]*(1.-0.5*slope_gamma); extra_var_topass_for_xe=delta_diffcoeff[j];}} // we will treat gamma as constant over this integration sub-step
 #endif
@@ -1119,25 +1192,18 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
 
                     if(do_cooling_ops) // enter the 'cooling' (bin-to-bin flux calculations) portion of the subcycle
                     {
-                        const double xm = All.CR_global_min_rigidity_in_bin[j] / R0;
-                        const double xp = All.CR_global_max_rigidity_in_bin[j] / R0;
+                        const double xm = xm_bin[j];
+                        const double xp = xp_bin[j];
                         double rate_dt = rate_prefac * dt * speed_corr; // dimensionless step size with rate prefactor times timestep
-                        double x_to_edge = CR_return_new_bin_edge_from_rate(rate_dt, xm, xp, loss_mode, NR_key, extra_var_topass_for_xe); // returns the dimensionless 'x' representing the particles furthest from bin edge that 'reach' the edge by end of this sub-step
                         const double gamma_one = slope_gamma+1.;
-                        const double xe_gamma_one = exp(gamma_one * log(x_to_edge));
-                        const double xp_gamma_one = exp(gamma_one * All.CR_ln_xp[j]);
-                        const double xm_gamma_one = (fabs(xm * xp - 1.0) < 1e-12 && xp_gamma_one > 0 && isfinite(xp_gamma_one)) ? (1.0 / xp_gamma_one) : exp(gamma_one * All.CR_ln_xm[j]);
 
-                        double dn_lostfrombin = 0; // calculate the number flux integrating out to that new bin edge
-                        if(rate_prefac < 0) {dn_lostfrombin = ntot * (1 - xe_gamma_one / xp_gamma_one) / (1 - xm_gamma_one / xp_gamma_one);}
-                            else {dn_lostfrombin = ntot * (xe_gamma_one / xm_gamma_one - 1.) / (xp_gamma_one / xm_gamma_one - 1.);}
-
+                        double dn_lostfrombin = 0;
                         double etot_final_inbin = etot; // calculate the final energy of all particles still inside bin bounds at end of the sub-step
                         double etot_final_allparticlesfrombin = etot; // calculate the final energy of all particles that began sub-step within bin bounds [difference is net flux of energy out-of-bin]
-
                         double direct_outgoing_energy = 0.;
                         volatile int use_direct_outgoing = (loss_mode == 1 || loss_mode == 4) ? 1 : 0;
-                        if(loss_mode == 1 || loss_mode == 4) // adiabatic + brems
+
+                        if(loss_mode == 1 || loss_mode == 4) // adiabatic + brems (analytic edge fraction; skip unused x_to_edge/exp)
                         {
                             const double bin_width = All.CR_ln_xp[j] - All.CR_ln_xm[j];
                             const double edge_width = DMIN(fabs(rate_dt), bin_width);
@@ -1150,145 +1216,344 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                             etot_final_allparticlesfrombin = etot * norm_fac;
                             direct_outgoing_energy = etot_final_allparticlesfrombin * energy_fraction;
                             etot_final_inbin = etot_final_allparticlesfrombin * (1. - energy_fraction);
-                        }
-                        if(loss_mode==2) // coulomb + ion
-                        {
-                            if(NR_key)
+                        } else {
+                            double x_to_edge;
+                            double ln_x_to_edge;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                            const bool use_quad_cache = uniform_dt && ((loss_mode == 3) || (loss_mode == 2 && NR_key));
+                            if(use_quad_cache && quad_cache[j].valid == 1 && quad_cache[j].mode == loss_mode) {
+                                x_to_edge = quad_cache[j].x_to_edge;
+                                ln_x_to_edge = quad_cache[j].ln_x_to_edge;
+                            } else
+#endif
                             {
-                                double norm_fac = etot * (gamma_one+2.) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm); // get the pre-factor for the integral from numbers we already have
-                                double xmin_remains = pow(3.*rate_dt, 1./3.); // sets absolute minimum value of x for which any energy remains at all, needs to be integrated only from this bound upwards
-                                int n_int=10; double xmin=DMAX(xm,xmin_remains), u_int=0, u_int_xe=0, dlnx=(All.CR_ln_xp[j] - All.CR_ln_xm[j])/((double)n_int), exp_fac=exp(dlnx/2.), x=xmin*exp_fac, f1, exp_fac_2=exp_fac*exp_fac, x0=xmin, x1;
-                                /* At the stopping point x^3 = 3*rate_dt. Evaluating the radicand
-                                 * from the rounded cube root can make it slightly negative. */
-                                double f0 = (xmin_remains >= xm) ? 0. : CR_coulomb_energy_integrand(xmin,rate_dt,gamma_one);
-                                /* The last interval can intersect the bin after its midpoint passes the edge. */
-                                while(x0 < xp)
+                                x_to_edge = CR_return_new_bin_edge_from_rate(rate_dt, xm, xp, loss_mode, NR_key, extra_var_topass_for_xe);
+                                ln_x_to_edge = log(x_to_edge);
+                            }
+                            const double xe_gamma_one = exp(gamma_one * ln_x_to_edge);
+                            const double xp_gamma_one = exp(gamma_one * All.CR_ln_xp[j]);
+                            const double xm_gamma_one = (sym_bin[j] && xp_gamma_one > 0 && isfinite(xp_gamma_one)) ? (1.0 / xp_gamma_one) : exp(gamma_one * All.CR_ln_xm[j]);
+
+                            if(rate_prefac < 0) {dn_lostfrombin = ntot * (1 - xe_gamma_one / xp_gamma_one) / (1 - xm_gamma_one / xp_gamma_one);}
+                                else {dn_lostfrombin = ntot * (xe_gamma_one / xm_gamma_one - 1.) / (xp_gamma_one / xm_gamma_one - 1.);}
+
+                            if(loss_mode==2) // coulomb + ion
+                            {
+                                if(NR_key)
                                 {
-                                    const double x_next = x * exp_fac;
-                                    const int clipped = (x_next >= xp);
-                                    x1 = clipped ? xp : x_next;
-                                    if(!(x1 > x0)) {break;}
-                                    f1 = CR_coulomb_energy_integrand( x1 , rate_dt, gamma_one);
-                                    const double step_dlnx = (!clipped) ? dlnx : log(x1 / x0);
-                                    double u_int_fac = step_dlnx * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
-                                    u_int += u_int_fac;
-                                    if(x0 < x_to_edge) {if(x1 > x_to_edge) {double f1_e=CR_coulomb_energy_integrand(x_to_edge,rate_dt,gamma_one); u_int_xe+=log(x_to_edge/x0)*(f1_e-f0)/(log((f1_e+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);} else {u_int_xe+=u_int_fac;}}
-                                    x *= exp_fac_2; f0 = f1; x0 = x1;
-                                }
-                                etot_final_inbin = (u_int - u_int_xe) * norm_fac; etot_final_allparticlesfrombin = u_int * norm_fac; // normalize these appropriately
-                            } else {
-                                const double shifted_number = rate_dt * ntot;
-                                const double d_egy_fac = shifted_number * E_bin_NtoE; // total energy debit in code units
-                                etot_final_allparticlesfrombin = etot - d_egy_fac; // all particles lose the same absolute energy
-                                etot_final_inbin = etot * (xp_gamma_one*xp - xe_gamma_one*x_to_edge) / (xp_gamma_one*xp - xm_gamma_one*xm)
-                                    - d_egy_fac * (xp_gamma_one - xe_gamma_one) / (xp_gamma_one - xm_gamma_one);
-                                // Only transfer directly to the adjacent bin in the same kinetic-energy convention.
-                                if(order == -1 && k + 1 < n_active && ntot > 0. && etot_final_inbin >= 1.e-8 * etot &&
-                                   dn_lostfrombin <= (1. - 1.e-8) * ntot) {
-                                    const int lower_bin = bins_sorted[n_active - 2 - k];
-                                    const double lower_edge_next = All.CR_global_min_rigidity_in_bin[lower_bin] / R0;
-                                    if(!CR_check_if_bin_is_nonrelativistic(lower_bin) && rate_dt >= 0. && rate_dt < xm &&
-                                       rate_dt < xp - xm && rate_dt <= xm - lower_edge_next) {
-                                        const double bin_width = All.CR_ln_xp[j] - All.CR_ln_xm[j];
-                                        const double edge_width = log1p(rate_dt / xm);
-                                        double packet_number = ntot * CR_adiabatic_edge_fraction(gamma_one, edge_width, bin_width);
-                                        // Number and specific energy come from the same momentum slice,
-                                        // even when the full-bin slope has reached the end of its table.
-                                        const double number_exponent = gamma_one * edge_width;
-                                        const double energy_exponent = (gamma_one + 1.) * edge_width;
-                                        const double number_weight = number_exponent == 0. ? 1. : expm1(number_exponent) / number_exponent;
-                                        const double energy_weight = energy_exponent == 0. ? 1. : expm1(energy_exponent) / energy_exponent;
-                                        const double shifted_mean = xm * energy_weight / number_weight - rate_dt;
-                                        const double slice_mean = DMIN(xm, DMAX(xm - rate_dt, shifted_mean));
-                                        const double receiver_energy = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(lower_bin);
-                                        const double receiver_min_energy = All.CR_xm_e[lower_bin] * receiver_energy;
-                                        const double receiver_max_energy = All.CR_xp_e[lower_bin] * receiver_energy;
-                                        const double specific_energy = DMIN(receiver_max_energy, DMAX(receiver_min_energy, E_bin_NtoE * slice_mean));
-                                        double packet_energy = packet_number * specific_energy;
-                                        // Try one energy quantum toward the bin interior before leaving an unrepresentable pair in the donor.
-                                        if(packet_number > 0. && (packet_number < DBL_MIN || packet_energy < DBL_MIN)) {
-                                            const double rounded_mean = packet_energy / packet_number;
-                                            if(rounded_mean < receiver_min_energy || rounded_mean > receiver_max_energy) {
-                                                const double adjacent_energy = nextafter(packet_energy, rounded_mean < receiver_min_energy ? DBL_MAX : 0.);
-                                                const double adjacent_mean = adjacent_energy / packet_number;
-                                                if(adjacent_mean >= receiver_min_energy && adjacent_mean <= receiver_max_energy) {
-                                                    packet_energy = adjacent_energy;
+                                    double norm_fac = etot * (gamma_one+2.) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm); // get the pre-factor for the integral from numbers we already have
+                                    const double dlnx = dlnx_bin[j];
+                                    const double exp_fac = exp_fac_bin[j];
+                                    const double exp_fac_2 = exp_fac * exp_fac;
+                                    double u_int = 0., u_int_xe = 0.;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                    if(uniform_dt && (quad_cache[j].valid == 0 || quad_cache[j].mode != 2)) {
+                                        CrQuadBinCache &cc = quad_cache[j];
+                                        cc.mode = 2;
+                                        cc.xe_step = -1;
+                                        cc.x_to_edge = x_to_edge;
+                                        cc.ln_x_to_edge = ln_x_to_edge;
+                                        const double xmin_remains = cbrt(3. * rate_dt);
+                                        const double xmin = DMAX(xm, xmin_remains);
+                                        cc.xmin_is_xm = (xmin == xm) ? 1 : 0;
+                                        cc.ln_xmin = cc.xmin_is_xm ? All.CR_ln_xm[j] : log(xmin);
+                                        const double r0 = xmin*xmin*xmin - 3.*rate_dt;
+                                        const double c0 = (xmin_remains >= xm || r0 <= 0.) ? 0. : cbrt(r0);
+                                        double prev_v = c0 * c0;
+                                        cc.val0 = prev_v;
+                                        double x = xmin * exp_fac, x0 = xmin;
+                                        int m = 0, ok = 1;
+                                        while(x0 < xp) {
+                                            if(m >= 14) {ok = 0; break;}
+                                            const double x_next = x * exp_fac;
+                                            const int clipped = (x_next >= xp);
+                                            const double x1 = clipped ? xp : x_next;
+                                            if(!(x1 > x0)) {break;}
+                                            const double r1 = x1*x1*x1 - 3.*rate_dt;
+                                            const double c1 = (r1 > 0.) ? cbrt(r1) : 0.;
+                                            const double v1 = c1 * c1;
+                                            cc.clipped[m] = (unsigned char)clipped;
+                                            cc.step_dlnx[m] = (!clipped) ? dlnx : log(x1 / x0);
+                                            cc.val[m] = v1;
+                                            cc.ln_val_ratio[m] = (prev_v > 0. && v1 > 0.) ? log(v1 / prev_v) : 0.;
+                                            if(x0 < x_to_edge) {
+                                                if(x1 > x_to_edge) {
+                                                    cc.xe_step = m;
+                                                    cc.le_xe[m] = 0;
+                                                    const double re = x_to_edge*x_to_edge*x_to_edge - 3.*rate_dt;
+                                                    const double ce = (re > 0.) ? cbrt(re) : 0.;
+                                                    cc.val_xe = ce * ce;
+                                                    cc.dlnx_xe = log(x_to_edge / x0);
+                                                    cc.ln_val_ratio_xe = (prev_v > 0. && cc.val_xe > 0.) ? log(cc.val_xe / prev_v) : 0.;
                                                 } else {
-                                                    packet_number = 0.;
-                                                    packet_energy = 0.;
+                                                    cc.le_xe[m] = 1;
+                                                }
+                                            } else {
+                                                cc.le_xe[m] = 0;
+                                            }
+                                            x *= exp_fac_2; prev_v = v1; x0 = x1; m++;
+                                        }
+                                        cc.n_steps = m;
+                                        cc.valid = ok ? 1 : -1;
+                                    }
+                                    if(uniform_dt && quad_cache[j].valid == 1 && quad_cache[j].mode == 2) {
+                                        const CrQuadBinCache &cc = quad_cache[j];
+                                        const double pow_step = exp(gamma_one * dlnx);
+                                        double pow_x = cc.xmin_is_xm ? xm_gamma_one : exp(gamma_one * cc.ln_xmin);
+                                        double f0 = pow_x * cc.val0;
+                                        for(int m = 0; m < cc.n_steps; ++m) {
+                                            pow_x = cc.clipped[m] ? xp_gamma_one : (pow_x * pow_step);
+                                            const double f1 = pow_x * cc.val[m];
+                                            const double ln_ratio = (f0 > 1.e-20 && f1 > 1.e-20)
+                                                ? (gamma_one * cc.step_dlnx[m] + cc.ln_val_ratio[m])
+                                                : log((f1 + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
+                                            const double u_int_fac = cc.step_dlnx[m] * (f1 - f0) / (ln_ratio + MIN_REAL_NUMBER);
+                                            u_int += u_int_fac;
+                                            if(m == cc.xe_step) {
+                                                const double f1_e = xe_gamma_one * cc.val_xe;
+                                                const double ln_r_e = (f0 > 1.e-20 && f1_e > 1.e-20)
+                                                    ? (gamma_one * cc.dlnx_xe + cc.ln_val_ratio_xe)
+                                                    : log((f1_e + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
+                                                u_int_xe += cc.dlnx_xe * (f1_e - f0) / (ln_r_e + MIN_REAL_NUMBER);
+                                            } else if(cc.le_xe[m]) {
+                                                u_int_xe += u_int_fac;
+                                            }
+                                            f0 = f1;
+                                        }
+                                    } else
+#endif
+                                    {
+                                        const double xmin_remains = cbrt(3. * rate_dt);
+                                        const double xmin = DMAX(xm, xmin_remains);
+                                        const double pow_step = exp(gamma_one * dlnx);
+                                        double pow_x = (xmin == xm) ? xm_gamma_one : exp(gamma_one * log(xmin));
+                                        double x = xmin * exp_fac, x0 = xmin;
+                                        const double r0 = xmin*xmin*xmin - 3.*rate_dt;
+                                        const double c0 = (xmin_remains >= xm || r0 <= 0.) ? 0. : cbrt(r0);
+                                        double f0 = pow_x * (c0 * c0);
+                                        while(x0 < xp) {
+                                            const double x_next = x * exp_fac;
+                                            const int clipped = (x_next >= xp);
+                                            const double x1 = clipped ? xp : x_next;
+                                            if(!(x1 > x0)) {break;}
+                                            pow_x = clipped ? xp_gamma_one : (pow_x * pow_step);
+                                            const double r1 = x1*x1*x1 - 3.*rate_dt;
+                                            const double c1 = (r1 > 0.) ? cbrt(r1) : 0.;
+                                            const double f1 = pow_x * (c1 * c1);
+                                            const double step_dlnx = (!clipped) ? dlnx : log(x1 / x0);
+                                            double u_int_fac = step_dlnx * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                            u_int += u_int_fac;
+                                            if(x0 < x_to_edge) {
+                                                if(x1 > x_to_edge) {
+                                                    const double re = x_to_edge*x_to_edge*x_to_edge - 3.*rate_dt;
+                                                    const double ce = (re > 0.) ? cbrt(re) : 0.;
+                                                    const double f1_e = xe_gamma_one * (ce * ce);
+                                                    u_int_xe += log(x_to_edge/x0)*(f1_e-f0)/(log((f1_e+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                                } else {
+                                                    u_int_xe += u_int_fac;
                                                 }
                                             }
+                                            x *= exp_fac_2; f0 = f1; x0 = x1;
                                         }
-                                        // Keep the nominal operation order. A subnormal first product can lose a debit
-                                        // that would survive if the larger conversion factor were applied first.
-                                        double settled_energy = etot_final_allparticlesfrombin;
-                                        if(shifted_number < DBL_MIN && E_bin_NtoE > ntot) {
-                                            settled_energy = etot - (rate_dt * E_bin_NtoE) * ntot;
-                                        }
-                                        const double retained_number = ntot - packet_number;
-                                        const double retained_energy = settled_energy - packet_energy;
-                                        const double retained_scale = retained_number * E_bin_NtoE;
-                                        const double incoming_scale = ntot * E_bin_NtoE;
-                                        double moment = retained_energy, lower = xm * retained_scale, upper = xp * retained_scale;
-                                        if(retained_number > 0. &&
-                                           (retained_number < DBL_MIN || retained_energy < DBL_MIN || retained_scale < DBL_MIN ||
-                                            ntot < DBL_MIN || etot < DBL_MIN || incoming_scale < DBL_MIN)) {
-                                            // The effective E/N remains well scaled even when the cross-products round to quanta.
-                                            moment = retained_energy / retained_number;
-                                            lower = xm * E_bin_NtoE;
-                                            upper = DMAX(xp * E_bin_NtoE, etot / ntot);
-                                        } else if(etot > xp * incoming_scale) {
-                                            // An incoming upper-saturated mean may approach support without crossing it in one step.
-                                            upper = DMAX(upper, etot * (retained_number / ntot));
-                                        }
-                                        if(packet_number <= (1. - 1.e-8) * ntot && retained_number > 0. &&
-                                           retained_energy >= 1.e-8 * etot && moment >= lower && moment <= upper) {
-                                            dn_lostfrombin = packet_number;
-                                            direct_outgoing_energy = packet_energy;
-                                            etot_final_inbin = retained_energy;
-                                            etot_final_allparticlesfrombin = settled_energy;
-                                            use_direct_outgoing = 1;
+                                    }
+                                    etot_final_inbin = (u_int - u_int_xe) * norm_fac; etot_final_allparticlesfrombin = u_int * norm_fac; // normalize these appropriately
+                                } else {
+                                    const double shifted_number = rate_dt * ntot;
+                                    const double d_egy_fac = shifted_number * E_bin_NtoE; // total energy debit in code units
+                                    etot_final_allparticlesfrombin = etot - d_egy_fac; // all particles lose the same absolute energy
+                                    etot_final_inbin = etot * (xp_gamma_one*xp - xe_gamma_one*x_to_edge) / (xp_gamma_one*xp - xm_gamma_one*xm)
+                                        - d_egy_fac * (xp_gamma_one - xe_gamma_one) / (xp_gamma_one - xm_gamma_one);
+                                    // Only transfer directly to the adjacent bin in the same kinetic-energy convention.
+                                    if(order == -1 && k + 1 < n_active && ntot > 0. && etot_final_inbin >= 1.e-8 * etot &&
+                                       dn_lostfrombin <= (1. - 1.e-8) * ntot) {
+                                        const int lower_bin = bins_sorted[n_active - 2 - k];
+                                        const double lower_edge_next = All.CR_global_min_rigidity_in_bin[lower_bin] / R0;
+                                        if(!NR_bin[lower_bin] && rate_dt >= 0. && rate_dt < xm &&
+                                           rate_dt < xp - xm && rate_dt <= xm - lower_edge_next) {
+                                            const double bin_width = All.CR_ln_xp[j] - All.CR_ln_xm[j];
+                                            const double edge_width = log1p(rate_dt / xm);
+                                            double packet_number = ntot * CR_adiabatic_edge_fraction(gamma_one, edge_width, bin_width);
+                                            // Number and specific energy come from the same momentum slice,
+                                            // even when the full-bin slope has reached the end of its table.
+                                            const double number_exponent = gamma_one * edge_width;
+                                            const double energy_exponent = (gamma_one + 1.) * edge_width;
+                                            const double number_weight = number_exponent == 0. ? 1. : expm1(number_exponent) / number_exponent;
+                                            const double energy_weight = energy_exponent == 0. ? 1. : expm1(energy_exponent) / energy_exponent;
+                                            const double shifted_mean = xm * energy_weight / number_weight - rate_dt;
+                                            const double slice_mean = DMIN(xm, DMAX(xm - rate_dt, shifted_mean));
+                                            const double receiver_energy = E_GeV_bin[lower_bin];
+                                            const double receiver_min_energy = All.CR_xm_e[lower_bin] * receiver_energy;
+                                            const double receiver_max_energy = All.CR_xp_e[lower_bin] * receiver_energy;
+                                            const double specific_energy = DMIN(receiver_max_energy, DMAX(receiver_min_energy, E_bin_NtoE * slice_mean));
+                                            double packet_energy = packet_number * specific_energy;
+                                            // Try one energy quantum toward the bin interior before leaving an unrepresentable pair in the donor.
+                                            if(packet_number > 0. && (packet_number < DBL_MIN || packet_energy < DBL_MIN)) {
+                                                const double rounded_mean = packet_energy / packet_number;
+                                                if(rounded_mean < receiver_min_energy || rounded_mean > receiver_max_energy) {
+                                                    const double adjacent_energy = nextafter(packet_energy, rounded_mean < receiver_min_energy ? DBL_MAX : 0.);
+                                                    const double adjacent_mean = adjacent_energy / packet_number;
+                                                    if(adjacent_mean >= receiver_min_energy && adjacent_mean <= receiver_max_energy) {
+                                                        packet_energy = adjacent_energy;
+                                                    } else {
+                                                        packet_number = 0.;
+                                                        packet_energy = 0.;
+                                                    }
+                                                }
+                                            }
+                                            // Keep the nominal operation order. A subnormal first product can lose a debit
+                                            // that would survive if the larger conversion factor were applied first.
+                                            double settled_energy = etot_final_allparticlesfrombin;
+                                            if(shifted_number < DBL_MIN && E_bin_NtoE > ntot) {
+                                                settled_energy = etot - (rate_dt * E_bin_NtoE) * ntot;
+                                            }
+                                            const double retained_number = ntot - packet_number;
+                                            const double retained_energy = settled_energy - packet_energy;
+                                            const double retained_scale = retained_number * E_bin_NtoE;
+                                            const double incoming_scale = ntot * E_bin_NtoE;
+                                            double moment = retained_energy, lower = xm * retained_scale, upper = xp * retained_scale;
+                                            if(retained_number > 0. &&
+                                               (retained_number < DBL_MIN || retained_energy < DBL_MIN || retained_scale < DBL_MIN ||
+                                                ntot < DBL_MIN || etot < DBL_MIN || incoming_scale < DBL_MIN)) {
+                                                // The effective E/N remains well scaled even when the cross-products round to quanta.
+                                                moment = retained_energy / retained_number;
+                                                lower = xm * E_bin_NtoE;
+                                                upper = DMAX(xp * E_bin_NtoE, etot / ntot);
+                                            } else if(etot > xp * incoming_scale) {
+                                                // An incoming upper-saturated mean may approach support without crossing it in one step.
+                                                upper = DMAX(upper, etot * (retained_number / ntot));
+                                            }
+                                            if(packet_number <= (1. - 1.e-8) * ntot && retained_number > 0. &&
+                                               retained_energy >= 1.e-8 * etot && moment >= lower && moment <= upper) {
+                                                dn_lostfrombin = packet_number;
+                                                direct_outgoing_energy = packet_energy;
+                                                etot_final_inbin = retained_energy;
+                                                etot_final_allparticlesfrombin = settled_energy;
+                                                use_direct_outgoing = 1;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if(loss_mode==3) // IC + synch
-                        {
-                            double norm_fac = etot * (gamma_one+1.) / (xp_gamma_one*xp - xm_gamma_one*xm); // get the pre-factor for the integral from numbers we already have
-                            int n_int=10; double u_int=0, u_int_xe=0, dlnx=(All.CR_ln_xp[j] - All.CR_ln_xm[j])/((double)n_int), exp_fac=exp(dlnx/2.), x=xm*exp_fac, f0=CR_compton_energy_integrand(xm,rate_dt,gamma_one), f1, exp_fac_2=exp_fac*exp_fac, x0=xm, x1;
-                            while(x < xp)
+                            if(loss_mode==3) // IC + synch
                             {
-                                const double x_next = x * exp_fac;
-                                const int clipped = (x_next >= xp);
-                                x1 = clipped ? xp : x_next;
-                                f1 = CR_compton_energy_integrand( x1 , rate_dt, gamma_one);
-                                const double step_dlnx = (!clipped) ? dlnx : log(x1 / x0);
-                                double u_int_fac = step_dlnx * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
-                                u_int += u_int_fac;
-                                if(x0 < x_to_edge) {if(x1 > x_to_edge) {double f1_e=CR_compton_energy_integrand(x_to_edge,rate_dt,gamma_one); u_int_xe+=log(x_to_edge/x0)*(f1_e-f0)/(log((f1_e+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);} else {u_int_xe+=u_int_fac;}}
-                                x *= exp_fac_2; f0 = f1; x0 = x1;
-                            }
-                            etot_final_inbin = (u_int - u_int_xe) * norm_fac; etot_final_allparticlesfrombin = u_int * norm_fac; // normalize these appropriately
-                        }
-                        if(loss_mode==5) // diffusive re-acceleration
-                        {
-#if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
-                            double norm_fac = etot * (gamma_one+1.) / (xp_gamma_one*xp - xm_gamma_one*xm); // get the pre-factor for the integral from numbers we already have
-                            if(NR_key) {norm_fac = etot * (gamma_one+2.) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm);} // use correct NR form
-                            double delta_j = delta_diffcoeff[j], rate_dt_abs = fabs(rate_dt); // value of delta-slope needed below
-                            int n_int=10; double xmin=xm, u_int=0, u_int_xe=0, dlnx=log(xp/xm)/((double)n_int), exp_fac=exp(dlnx/2.), x=xmin*exp_fac, f0=CR_reaccel_energy_integrand(xmin,rate_dt_abs,gamma_one,delta_j,NR_key), f1, exp_fac_2=exp_fac*exp_fac, x0=xmin, x1;
-                            while(x < xp)
-                            {
-                                x1 = DMIN(x*exp_fac, xp);
-                                f1 = CR_reaccel_energy_integrand( x1 , rate_dt_abs , gamma_one , delta_j , NR_key);
-                                double u_int_fac = log(x1/x0) * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
-                                u_int += u_int_fac;
-                                if(x1 > x_to_edge) {if(x0 < x_to_edge) {double f0_e=CR_reaccel_energy_integrand(x_to_edge, rate_dt_abs, gamma_one, delta_j , NR_key); u_int_xe += log(x1/x_to_edge)*(f1-f0_e)/(log((f1+MIN_REAL_NUMBER)/(f0_e+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);} else {u_int_xe+=u_int_fac;}} // // integrate from x_edge to f1, or x0+x1 both > x_to_edge, so whole bin is outside range
-                                x *= exp_fac_2; f0 = f1; x0 = x1;
-                            }
-                            etot_final_inbin = (u_int - u_int_xe) * norm_fac; etot_final_allparticlesfrombin = u_int * norm_fac; // normalize these appropriately
+                                double norm_fac = etot * (gamma_one+1.) / (xp_gamma_one*xp - xm_gamma_one*xm); // get the pre-factor for the integral from numbers we already have
+                                const double dlnx = dlnx_bin[j];
+                                const double exp_fac = exp_fac_bin[j];
+                                const double exp_fac_2 = exp_fac * exp_fac;
+                                const double g1 = gamma_one + 1.0;
+                                double u_int = 0., u_int_xe = 0.;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                if(uniform_dt && (quad_cache[j].valid == 0 || quad_cache[j].mode != 3)) {
+                                    CrQuadBinCache &cc = quad_cache[j];
+                                    cc.mode = 3;
+                                    cc.xe_step = -1;
+                                    cc.x_to_edge = x_to_edge;
+                                    cc.ln_x_to_edge = ln_x_to_edge;
+                                    double prev_v = 1.0 / (1.0 + rate_dt * xm);
+                                    cc.val0 = prev_v;
+                                    double x = xm * exp_fac, x0 = xm;
+                                    int m = 0, ok = 1;
+                                    while(x < xp) {
+                                        if(m >= 14) {ok = 0; break;}
+                                        const double x_next = x * exp_fac;
+                                        const int clipped = (x_next >= xp);
+                                        const double x1 = clipped ? xp : x_next;
+                                        const double v1 = 1.0 / (1.0 + rate_dt * x1);
+                                        cc.clipped[m] = (unsigned char)clipped;
+                                        cc.step_dlnx[m] = (!clipped) ? dlnx : log(x1 / x0);
+                                        cc.val[m] = v1;
+                                        cc.ln_val_ratio[m] = log(v1 / prev_v);
+                                        if(x0 < x_to_edge) {
+                                            if(x1 > x_to_edge) {
+                                                cc.xe_step = m;
+                                                cc.le_xe[m] = 0;
+                                                cc.val_xe = 1.0 / (1.0 + rate_dt * x_to_edge);
+                                                cc.dlnx_xe = log(x_to_edge / x0);
+                                                cc.ln_val_ratio_xe = log(cc.val_xe / prev_v);
+                                            } else {
+                                                cc.le_xe[m] = 1;
+                                            }
+                                        } else {
+                                            cc.le_xe[m] = 0;
+                                        }
+                                        x *= exp_fac_2; prev_v = v1; x0 = x1; m++;
+                                    }
+                                    cc.n_steps = m;
+                                    cc.valid = ok ? 1 : -1;
+                                }
+                                if(uniform_dt && quad_cache[j].valid == 1 && quad_cache[j].mode == 3) {
+                                    const CrQuadBinCache &cc = quad_cache[j];
+                                    const double pow_step = exp(g1 * dlnx);
+                                    double pow_x = xm_gamma_one * xm;
+                                    double f0 = pow_x * cc.val0;
+                                    for(int m = 0; m < cc.n_steps; ++m) {
+                                        pow_x = cc.clipped[m] ? (xp_gamma_one * xp) : (pow_x * pow_step);
+                                        const double f1 = pow_x * cc.val[m];
+                                        const double ln_ratio = (f0 > 1.e-20 && f1 > 1.e-20)
+                                            ? (g1 * cc.step_dlnx[m] + cc.ln_val_ratio[m])
+                                            : log((f1 + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
+                                        const double u_int_fac = cc.step_dlnx[m] * (f1 - f0) / (ln_ratio + MIN_REAL_NUMBER);
+                                        u_int += u_int_fac;
+                                        if(m == cc.xe_step) {
+                                            const double f1_e = (xe_gamma_one * x_to_edge) * cc.val_xe;
+                                            const double ln_r_e = (f0 > 1.e-20 && f1_e > 1.e-20)
+                                                ? (g1 * cc.dlnx_xe + cc.ln_val_ratio_xe)
+                                                : log((f1_e + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER));
+                                            u_int_xe += cc.dlnx_xe * (f1_e - f0) / (ln_r_e + MIN_REAL_NUMBER);
+                                        } else if(cc.le_xe[m]) {
+                                            u_int_xe += u_int_fac;
+                                        }
+                                        f0 = f1;
+                                    }
+                                } else
 #endif
+                                {
+                                    const double pow_step = exp(g1 * dlnx);
+                                    double pow_x = xm_gamma_one * xm;
+                                    double x = xm * exp_fac, x0 = xm;
+                                    double f0 = pow_x / (1.0 + rate_dt * xm);
+                                    while(x < xp) {
+                                        const double x_next = x * exp_fac;
+                                        const int clipped = (x_next >= xp);
+                                        const double x1 = clipped ? xp : x_next;
+                                        pow_x = clipped ? (xp_gamma_one * xp) : (pow_x * pow_step);
+                                        const double f1 = pow_x / (1.0 + rate_dt * x1);
+                                        const double step_dlnx = (!clipped) ? dlnx : log(x1 / x0);
+                                        double u_int_fac = step_dlnx * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                        u_int += u_int_fac;
+                                        if(x0 < x_to_edge) {
+                                            if(x1 > x_to_edge) {
+                                                const double f1_e = (xe_gamma_one * x_to_edge) / (1.0 + rate_dt * x_to_edge);
+                                                u_int_xe += log(x_to_edge/x0)*(f1_e-f0)/(log((f1_e+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                            } else {
+                                                u_int_xe += u_int_fac;
+                                            }
+                                        }
+                                        x *= exp_fac_2; f0 = f1; x0 = x1;
+                                    }
+                                }
+                                etot_final_inbin = (u_int - u_int_xe) * norm_fac; etot_final_allparticlesfrombin = u_int * norm_fac; // normalize these appropriately
+                            }
+                            if(loss_mode==5) // diffusive re-acceleration
+                            {
+#if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
+                                double norm_fac = etot * (gamma_one+1.) / (xp_gamma_one*xp - xm_gamma_one*xm); // get the pre-factor for the integral from numbers we already have
+                                if(NR_key) {norm_fac = etot * (gamma_one+2.) / (xp_gamma_one*xp*xp - xm_gamma_one*xm*xm);} // use correct NR form
+                                double delta_j = delta_diffcoeff[j], rate_dt_abs = fabs(rate_dt); // value of delta-slope needed below
+                                const double dlnx = dlnx_bin[j], exp_fac = exp_fac_bin[j], exp_fac_2 = exp_fac * exp_fac;
+                                double xmin=xm, u_int=0, u_int_xe=0, x=xmin*exp_fac, f0=CR_reaccel_energy_integrand(xmin,rate_dt_abs,gamma_one,delta_j,NR_key), f1, x0=xmin, x1;
+                                while(x < xp)
+                                {
+                                    x1 = DMIN(x*exp_fac, xp);
+                                    f1 = CR_reaccel_energy_integrand( x1 , rate_dt_abs , gamma_one , delta_j , NR_key);
+                                    double u_int_fac = log(x1/x0) * (f1 - f0) / (log((f1+MIN_REAL_NUMBER)/(f0+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
+                                    u_int += u_int_fac;
+                                    if(x1 > x_to_edge) {if(x0 < x_to_edge) {double f0_e=CR_reaccel_energy_integrand(x_to_edge, rate_dt_abs, gamma_one, delta_j , NR_key); u_int_xe += log(x1/x_to_edge)*(f1-f0_e)/(log((f1+MIN_REAL_NUMBER)/(f0_e+MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);} else {u_int_xe+=u_int_fac;}} // // integrate from x_edge to f1, or x0+x1 both > x_to_edge, so whole bin is outside range
+                                    x *= exp_fac_2; f0 = f1; x0 = x1;
+                                }
+                                etot_final_inbin = (u_int - u_int_xe) * norm_fac; etot_final_allparticlesfrombin = u_int * norm_fac; // normalize these appropriately
+#endif
+                            }
                         }
 
                         dn_lostfrombin = DMIN(dn_lostfrombin , (1.0-1.e-8)*ntot); // limit to prevent 0's which will give nan's
