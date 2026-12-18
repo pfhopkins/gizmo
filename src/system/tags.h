@@ -135,4 +135,6 @@
 #define TAG_PSEUDO_RD                325      /*!< forcetree.cc: non-blocking stepped recursive-doubling pseudodata Allgatherv */
 #define TAG_NONPERIOD_HALO_BASE      326      /*!< pm_nonperiodic.cc: +/-2-slab x-halo P2P exchange (uses 4 tags: 326..329) */
 #define TAG_DOMAIN_MIGRATION_CREDIT  331      /*!< domain.cc: sparse credit-based GPU-direct domain migration control (330 reserved for ghost indices) */
+#define TAG_LET_COVER_CLUSTERS       332      /*!< let_pack.cc: requested receiver target clusters */
+#define TAG_LET_COVER_TOPOLOGY       333      /*!< let_pack.cc: requested receiver cover topology */
 

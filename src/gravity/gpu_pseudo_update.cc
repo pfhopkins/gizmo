@@ -387,6 +387,7 @@ int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int 
         if(slots[i] < 0 || slots[i] >= NTopnodes) {return 1;}
     }
     const auto m = *soa;
+    const int particle_slots = All.TreeParticleSlots;
     auto &pool = pseudo_top_pool;
     LetScratchBorrow borrow(pool);
     LetScratchLayout layout;
@@ -400,7 +401,12 @@ int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int 
         Kokkos::parallel_for("pseudo_owned_gather", count, KOKKOS_LAMBDA(int i) {
             const int k = keys[i];
             auto &record = dev[i];
+            record.node.center = m.center[k];
             record.node.len = m.len[k];
+            record.node.u.d.sibling = m.sibling[k];
+            const int child = record.node.u.d.nextnode = m.nextnode[k];
+            record.particle_successor = child >= 0 && child < particle_slots && child < m.nextnode_aux_size
+                ? m.nextnode_aux[child] : INT_MIN;
             gpu_tree_soa_moments_to_aos(m, record.node, record.ext, k);
             for(int t = 0; t < 6; ++t) {record.ext.hmax_per_type[t] = m.hmax_per_type[(size_t)k * 6 + t];}
         });

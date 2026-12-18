@@ -205,9 +205,7 @@ struct LETOrphanRecord {
  * the tree's lifetime -- one cluster per distinct pair present -- so an over-softened subset gets its OWN
  * tight box carrying its large softening instead of smearing that softening over the whole topleaf box (the
  * measured LET over-import), and a few fast targets get their own box widened by their own motion instead of
- * widening everyone else's.  Clusters are Allgatherv'd (like
- * orphan records) so every sender holds every receiver's cluster leaves for the cover-tree essentiality
- * test.  This struct doubles as the in-memory cover-leaf scratch (clusters + orphans both become these). */
+ * widening everyone else's.  Senders receive a rank's clusters when they need its full cover for the essentiality test.  This struct doubles as the in-memory cover-leaf scratch (clusters + orphans both become these). */
 struct LETCoverLeaf {
     double bmin[3], bmax[3];     /* tight AABB over the group's member positions at build time (arbitrary, NOT
                                   * Nodes[]-backed); the sender widens it by s.max_displacement */

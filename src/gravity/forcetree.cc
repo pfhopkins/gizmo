@@ -551,6 +551,13 @@ static std::vector<GpuPseudoTopNode> pseudo_owned_nodes;
 static std::vector<GpuPseudoTopGeometry> pseudo_top_geometry;
 static bool pseudo_top_geometry_valid = false;
 
+const GpuPseudoTopNode *force_exchange_pseudodata_owned_nodes(size_t *count)
+{
+    *count = pseudo_mirror_pending ? pseudo_owned_nodes.size() : 0;
+    return *count ? pseudo_owned_nodes.data() : nullptr;
+}
+
+
 /* Share the compact snapshot between the owner partition and sender cover
  * assembly. Gather lazily when an orphan cover first needs mirror geometry. */
 const GpuPseudoTopGeometry *force_exchange_pseudodata_top_geometry()

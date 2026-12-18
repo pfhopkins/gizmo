@@ -52,7 +52,11 @@ int gpu_scatter_pseudo_to_soa(void);
 struct GpuPseudoTopNode {
     NODE node;
     extNODE ext;
+    int particle_successor;   /* successor of a direct particle child, or INT_MIN */
 };
+
+/* Local snapshot in DomainStartList segment order during pseudo publication. */
+const GpuPseudoTopNode *force_exchange_pseudodata_owned_nodes(size_t *count);
 
 struct GpuPseudoTopGeometry {
     Vec3<MyFloat> center;
