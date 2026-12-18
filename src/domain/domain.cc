@@ -4349,8 +4349,10 @@ static int domain_light_pre_split_slide(int multipledomains, const int *prev_sta
         const int seg_beg = task_seg_off[(size_t) t_worst];
         const int seg_fin = task_seg_off[(size_t) t_worst + 1];
         const double *hw = hold.data() + (size_t) t_worst * (size_t) n_quantities;
-        const double lim_qw = bound[(size_t) q_worst] + roundoff[(size_t) q_worst];
-        const double need_qw = hw[q_worst] - lim_qw;
+        double lim_qw = bound[(size_t) q_worst] + roundoff[(size_t) q_worst];
+        if(q_worst == 1 && hw[1] > (double) DomainMaxPartLocal + 0.5) {lim_qw = DMIN(lim_qw, (double) DomainMaxPartLocal);}
+        if(q_worst == 3 && hw[3] > (double) DomainMaxGasLocal  + 0.5) {lim_qw = DMIN(lim_qw, (double) DomainMaxGasLocal);}
+        const double need_qw = DMAX(hw[q_worst] - lim_qw, 1.0e-12);
 
         for(int idx = seg_beg; idx < seg_fin; idx++)
         {
@@ -4451,8 +4453,30 @@ static int domain_light_pre_split_slide(int multipledomains, const int *prev_sta
             if(task_excess(t, nullptr) > 0.0) {accept_local = 0;}
         }
     }
-    int accept_all = 0;
-    MPI_Allreduce(&accept_local, &accept_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    /* Compute actual candidate export bytes from g_local_leaf_counts so a particle-shifted
+     * box cannot pass with zero slides and trigger a large exchange; gate at <= 8% of box bytes. */
+    double local_export_bytes = 0.0;
+    if(accept_local && g_local_leaf_counts_valid && g_local_leaf_counts && g_local_leaf_counts_n == NTopleaves)
+    {
+        const int *lc_part = g_local_leaf_counts;
+        const int *lc_gas  = g_local_leaf_counts + (size_t) NTopleaves;
+        for(int i = 0; i < n_segments; i++)
+        {
+            if(seg_t[(size_t) i] == ThisTask) {continue;}
+            for(int leaf = seg_s[(size_t) i]; leaf <= seg_e[(size_t) i]; leaf++)
+            {
+                local_export_bytes += (double) lc_part[leaf] * p_bytes + (double) lc_gas[leaf] * g_bytes;
+            }
+        }
+    }
+    else if(accept_local)
+    {
+        accept_local = 0;
+    }
+    double red_in[2]  = { accept_local ? 0.0 : 1.0, local_export_bytes };
+    double red_out[2] = { 0.0, 0.0 };
+    MPI_Allreduce(red_in, red_out, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    const int accept_all = (red_out[0] == 0.0) && (red_out[1] <= 0.08 * total_box_bytes);
     if(!accept_all)
     {
         if(ThisTask == 0) {g_domain_phase_diag.split_preslide += timediff(t0, my_second());}
