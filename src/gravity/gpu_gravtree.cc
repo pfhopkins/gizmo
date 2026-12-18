@@ -3940,7 +3940,7 @@ struct GravS3OfferMsg {
     int      n_active;
     int      eligible;
     int      has_retired;
-    int      _pad;
+    int      close_failed;
     uint64_t live_gen[2]; /* 0=tree_buf, 1=io_buf */
 };
 
@@ -4318,11 +4318,12 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
                       && gizmo_gpu_device_has_error() == 0) ? 1 : 0;
 
     GravS3OfferMsg my_offer{};
-    my_offer.n_active    = (local_n_active > 0) ? local_n_active : 0;
-    my_offer.eligible    = elig;
-    my_offer.has_retired = g_s3.retired_ptrs.empty() ? 0 : 1;
-    my_offer.live_gen[0] = g_s3.local_gen[0];
-    my_offer.live_gen[1] = g_s3.local_gen[1];
+    my_offer.n_active     = (local_n_active > 0) ? local_n_active : 0;
+    my_offer.eligible     = elig;
+    my_offer.has_retired  = g_s3.retired_ptrs.empty() ? 0 : 1;
+    my_offer.close_failed = g_s3.close_failed_sticky ? 1 : 0;
+    my_offer.live_gen[0]  = g_s3.local_gen[0];
+    my_offer.live_gen[1]  = g_s3.local_gen[1];
 
     GravS3OfferMsg offers[GRAV_S3_MAX_NODE_RANKS];
     MPI_Allgather(&my_offer, (int) sizeof(GravS3OfferMsg), MPI_BYTE,
@@ -4330,9 +4331,11 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
 
     /* Collective reclamation of any retired exported donor slabs after all peers close stale handles. */
     int any_retired = 0;
+    int any_close_failed = 0;
     int my_close_ok = g_s3.close_failed_sticky ? 0 : 1;
     for(int r = 0; r < n_node; r++) {
         if(offers[r].has_retired) {any_retired = 1;}
+        if(offers[r].close_failed) {any_close_failed = 1;}
         for(int s = 0; s < 2; s++) {
             if(g_s3.peer_cache[r].ptr[s] && g_s3.peer_cache[r].gen[s] != offers[r].live_gen[s]) {
                 if(!grav_s3_close_peer_slot(r, s)) {my_close_ok = 0;}
@@ -4342,12 +4345,15 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
     if(any_retired) {
         int all_close_ok = 0;
         MPI_Allreduce(&my_close_ok, &all_close_ok, 1, MPI_INT, MPI_MIN, GizmoNodeComm);
+        if(!all_close_ok) {any_close_failed = 1;}
         if(all_close_ok && !g_s3.retired_ptrs.empty()) {
             Kokkos::fence("grav_s3_retire_free");
             for(void *p : g_s3.retired_ptrs) {grav_s3_free_raw_ipc(p);}
             g_s3.retired_ptrs.clear();
         }
     }
+    /* Once any peer IPC close fails on this node, disable new S3 leases so retired slabs cannot accumulate. */
+    if(any_close_failed) {return;}
 
     long long sum_act = 0;
     int max_act = 0;
@@ -4469,44 +4475,40 @@ static bool gpu_gravtree_s3_donor_run_flat(const gpu_grav_walk_ctx_t &ctx, const
     const size_t results_bytes  = (size_t) assigned * sizeof(GravS3ResultOut);
     const size_t io_need        = grav_s3_align256(off_io_results + results_bytes);
 
-    if(!grav_s3_ensure_donor_slab(0, tree_need, "grav_s3_tree_slab")
-       || !grav_s3_ensure_donor_slab(1, io_need, "grav_s3_io_slab")) {
-        g_s3.win_fallbacks++;
-        return false;
-    }
-
     GravIpcHandle_t h_tree{}, h_io{};
-    if(!grav_s3_get_donor_handle(0, &h_tree) || !grav_s3_get_donor_handle(1, &h_io)) {
-        g_s3.win_fallbacks++;
-        return false;
-    }
+    GravS3TargetIn *d_targets = nullptr;
+    GravS3ResultOut *d_results = nullptr;
 
-    auto *d_targets = (GravS3TargetIn *) g_s3.io_buf;
-    auto *d_results = (GravS3ResultOut *) (g_s3.io_buf + off_io_results);
-
-    bool prep_ok = true;
+    bool prep_ok = false;
     try {
-        Kokkos::DefaultExecutionSpace exec;
-        prep_ok = grav_memcpy_async_default(g_s3.tree_buf + off_walk,      desc.walk_slab,          desc.walk_bytes,   exec)
-               && grav_memcpy_async_default(g_s3.tree_buf + off_build,     desc.build_slab,         desc.build_bytes,  exec)
-               && (desc.foreign_bytes == 0 ||
-                   grav_memcpy_async_default(g_s3.tree_buf + off_foreign,  desc.foreign_slab,       desc.foreign_bytes, exec))
-               && grav_memcpy_async_default(g_s3.tree_buf + off_nextnode,  ctx.tree_soa.nextnode_aux, nextnode_bytes,  exec)
-               && grav_memcpy_async_default(g_s3.tree_buf + off_leaf_pack, ctx.d_leaf_pack,         leaf_pack_bytes, exec);
-        if(prep_ok) {
-            const gpu_grav_walk_ctx_t kctx = ctx;
-            Kokkos::parallel_for("grav_s3_pack_targets", Kokkos::RangePolicy<>(exec, 0, assigned),
-                KOKKOS_LAMBDA(const int m) {
-                    const int a = kept_n + m;
-                    GravS3TargetIn out{};
-                    out.orig_slot = a;
-                    out.alive = gpu_grav_member_inputs_init(kctx, d_idx[a], out.in);
-                    d_targets[m] = out;
-                });
-            exec.fence("grav_s3_donor_ready");
-            if(gizmo_gpu_check_last_error("grav_s3_pack_targets", assigned)) {prep_ok = false;}
-        } else {
-            exec.fence("grav_s3_donor_prep_abort");
+        if(grav_s3_ensure_donor_slab(0, tree_need, "grav_s3_tree_slab")
+           && grav_s3_ensure_donor_slab(1, io_need, "grav_s3_io_slab")
+           && grav_s3_get_donor_handle(0, &h_tree)
+           && grav_s3_get_donor_handle(1, &h_io)) {
+            d_targets = (GravS3TargetIn *) g_s3.io_buf;
+            d_results = (GravS3ResultOut *) (g_s3.io_buf + off_io_results);
+            Kokkos::DefaultExecutionSpace exec;
+            prep_ok = grav_memcpy_async_default(g_s3.tree_buf + off_walk,      desc.walk_slab,          desc.walk_bytes,   exec)
+                   && grav_memcpy_async_default(g_s3.tree_buf + off_build,     desc.build_slab,         desc.build_bytes,  exec)
+                   && (desc.foreign_bytes == 0 ||
+                       grav_memcpy_async_default(g_s3.tree_buf + off_foreign,  desc.foreign_slab,       desc.foreign_bytes, exec))
+                   && grav_memcpy_async_default(g_s3.tree_buf + off_nextnode,  ctx.tree_soa.nextnode_aux, nextnode_bytes,  exec)
+                   && grav_memcpy_async_default(g_s3.tree_buf + off_leaf_pack, ctx.d_leaf_pack,         leaf_pack_bytes, exec);
+            if(prep_ok) {
+                const gpu_grav_walk_ctx_t kctx = ctx;
+                Kokkos::parallel_for("grav_s3_pack_targets", Kokkos::RangePolicy<>(exec, 0, assigned),
+                    KOKKOS_LAMBDA(const int m) {
+                        const int a = kept_n + m;
+                        GravS3TargetIn out{};
+                        out.orig_slot = a;
+                        out.alive = gpu_grav_member_inputs_init(kctx, d_idx[a], out.in);
+                        d_targets[m] = out;
+                    });
+                exec.fence("grav_s3_donor_ready");
+                if(gizmo_gpu_check_last_error("grav_s3_pack_targets", assigned)) {prep_ok = false;}
+            } else {
+                exec.fence("grav_s3_donor_prep_abort");
+            }
         }
     } catch(...) {
         try { Kokkos::fence("grav_s3_pack_recover"); }
@@ -4690,7 +4692,7 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
 
             /* Decline helper execution gracefully if helper hit a stop/error during its own walk or lacks pre-initialized tables/headroom. */
             try {
-            const bool tables_prewarmed = (tu_drift_kick_table_dev != nullptr)
+            const bool tables_prewarmed = true
 #ifdef PMGRID
                 && (g_d_shortrange_tab != nullptr)
 #endif
@@ -4716,7 +4718,7 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
                     &peer_soa);
 
             struct DriftKickTableView tables_snap{};
-            const bool tables_ok = soa_ok && (drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap) == 0);
+            const bool tables_ok = soa_ok && (drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap, /*stop_on_oom=*/false) == 0);
 #ifdef PMGRID
             const bool pm_ok = tables_ok && (gpu_shortrange_tables_acquire() == 0);
 #else
