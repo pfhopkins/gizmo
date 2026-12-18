@@ -17,7 +17,7 @@
  *  to allow boundary conditions other than periodic and open, etc.)
  */
 
-void apply_long_range_kick(integertime tstart, integertime tend);
+void apply_long_range_kick(integertime tstart, integertime tend, int mode);
 
 void do_first_halfstep_kick(void)
 {
@@ -33,7 +33,7 @@ void do_first_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 0);
     }
 #endif
 #ifdef _OPENMP
@@ -70,7 +70,7 @@ void do_second_halfstep_kick(void)
         ti_step = All.PM_Ti_endstep - All.PM_Ti_begstep;
         tstart = All.PM_Ti_begstep + ti_step / 2;
         tend = tstart + ti_step / 2;
-        apply_long_range_kick(tstart, tend);
+        apply_long_range_kick(tstart, tend, 1);
     }
 #endif
 #ifdef _OPENMP
@@ -90,7 +90,7 @@ void do_second_halfstep_kick(void)
                 ti_step = P[i].integertime_step();
                 tstart = P[i].Ti_begstep + ti_step / 2;	/* midpoint of step */
                 tend = P[i].Ti_begstep + ti_step;	/* end of step */
-                do_the_kick(i, tstart, tend, P[i].Ti_current, 1);
+                do_the_kick(i, tstart, tend, P[i].Ti_current, 1, true);
                 set_predicted_quantities_for_extra_physics(i);
             }
         }
@@ -181,7 +181,7 @@ void do_hermite_correction(int final_pass) // corrector step; final_pass: last o
 
 
 #ifdef PMGRID
-void apply_long_range_kick(integertime tstart, integertime tend)
+void apply_long_range_kick(integertime tstart, integertime tend, int mode)
 {
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
@@ -195,13 +195,20 @@ void apply_long_range_kick(integertime tstart, integertime tend)
             Vec3<double> dvel = P[i].GravPM * dt_gravkick; /* do the kick, only collisionless particles */
             P[i].Vel += dvel;
             P[i].dp += dvel * P[i].Mass;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+            /* opening PM half-kick (mode 0): every gas mesh point steps to the PM midpoint velocity. Closing (mode 1):
+               only inactive gas does; active gas re-anchors ParticleVel to the closed P[i].Vel in do_the_kick below */
+            if((P[i].Type == 0) && ((mode == 0) || !TimeBinActive[P[i].TimeBin])) {CellP[i].ParticleVel += dvel;}
+#else
+            (void)mode;
+#endif
         }
     }
 }
 #endif
 
 
-void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode)
+void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick)
 {
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
     rt_diag_kick_mode = mode;
@@ -414,6 +421,11 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         }
 #endif
         P[i].Vel += dp * (1.0 / mass_new); /* correctly accounts for mass change if its allowed */
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+        /* a flow-following mesh point drifts with the mid-step velocity: it takes every kick but the regular closing one,
+           which re-bases it below on the closed velocity */
+        if((P[i].Type == 0) && !regular_closing_kick) {CellP[i].ParticleVel += dp * (1.0 / mass_new);}
+#endif
 
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
         double a_fac = return_timestep_dilation_factor(i,0);
@@ -424,6 +436,18 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #endif
 
  
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
+        if((P[i].Type == 0) && (mode == 1) && regular_closing_kick)
+        {
+            /* density() (and gradients() in mode 6) set ParticleVel = VelPred + the mesh-smoothing offset at this sync: keep
+               the offset, move the base to the closed velocity, before the boundary conditions reflect both. Mode 7 has none. */
+#if (HYDRO_FIX_MESH_MOTION == 7)
+            CellP[i].ParticleVel = P[i].Vel;
+#else
+            CellP[i].ParticleVel = P[i].Vel + (CellP[i].ParticleVel - CellP[i].VelPred);
+#endif
+        }
+#endif
         /* check for reflecting or outflow or otherwise special boundaries: if so, do the reflection/boundary! */
         apply_special_boundary_conditions(i,mass_new,1,All.Ti_Current);
         if(P[i].Mass <= 0 || !isfinite(P[i].Mass)) {return;} /* exit if we have zero'd the particle mass, to avoid errors with dividing by zero */
@@ -442,6 +466,15 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #endif
 
                 CellP[i].VelPred = P[i].Vel; //(mass_old*v_old[j] + dp[j]) / mass_new;
+#if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION == 5) || (HYDRO_FIX_MESH_MOTION == 6))
+                /* inside a longer PM step P[i].Vel carries the PM half-kick to the PM midpoint, while the drift advances
+                   VelPred by GravPM from now: shift VelPred to the current time, since modes 5-6 average neighbour VelPred */
+                if((All.Ti_Current > All.PM_Ti_begstep) && (All.Ti_Current < All.PM_Ti_endstep))
+                {
+                    integertime pm_mid = All.PM_Ti_begstep + (All.PM_Ti_endstep - All.PM_Ti_begstep) / 2;
+                    CellP[i].VelPred += P[i].GravPM * get_gravkick_factor(pm_mid, All.Ti_Current, -1, 0);
+                }
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 P[i].Mass = CellP[i].MassTrue; CellP[i].Mass = P[i].Mass; //mass_old + CellP[i].DtMass * dt_hydrokick;
 #endif
