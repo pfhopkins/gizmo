@@ -179,19 +179,23 @@ struct cooling_tables_t CoolTables = {-1.0, 9.0, 0, NULL,NULL,NULL,NULL,NULL,NUL
  * cooling solves (small-N host path and abandon replay) read CPU DRAM / L2/L3 cache rather
  * than device-preferred SharedSpace in GPU HBM. Device passes always read CoolTables. */
 static struct cooling_tables_t CoolTablesHost = {-1.0, 9.0, 0, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL, 0,0,0,0,0,0,0};
+static int CoolTablesHost_owns_arrays = 0;
 
 static KOKKOS_INLINE_FUNCTION const struct cooling_tables_t &cooling_tables_active(void)
 {
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
     return CoolTables;
 #else
-    return (CoolTablesHost.BetaH0 != NULL) ? CoolTablesHost : CoolTables;
+    return CoolTablesHost;
 #endif
 }
 
 static void cooling_tables_sync_host_scalars(void)
 {
-    if(CoolTablesHost.BetaH0 == NULL) {return;}
+    if(!CoolTablesHost_owns_arrays) {
+        CoolTablesHost = CoolTables;
+        return;
+    }
     CoolTablesHost.Tmin   = CoolTables.Tmin;
     CoolTablesHost.Tmax   = CoolTables.Tmax;
     CoolTablesHost.deltaT = CoolTables.deltaT;
@@ -206,8 +210,8 @@ static void cooling_tables_sync_host_scalars(void)
 
 static void cooling_tables_sync_host_atomic(void)
 {
-    if(CoolTablesHost.BetaH0 == NULL) {return;}
     cooling_tables_sync_host_scalars();
+    if(!CoolTablesHost_owns_arrays) {return;}
     const size_t nbytes = (size_t)(NCOOLTAB + 1) * sizeof(double);
     memcpy(CoolTablesHost.BetaH0,    CoolTables.BetaH0,    nbytes);
     memcpy(CoolTablesHost.BetaHep,   CoolTables.BetaHep,   nbytes);
@@ -224,7 +228,10 @@ static void cooling_tables_sync_host_atomic(void)
 #ifdef COOL_METAL_LINES_BY_SPECIES
 static void cooling_tables_sync_host_species(void)
 {
-    if(CoolTablesHost.BetaH0 == NULL) {return;}
+    if(!CoolTablesHost_owns_arrays) {
+        CoolTablesHost = CoolTables;
+        return;
+    }
     const size_t nbytes = (size_t)NUM_LIVE_SPECIES_FOR_COOLTABLES * 41u * 176u * sizeof(float);
     if(CoolTablesHost.SpCoolTable0 && CoolTables.SpCoolTable0) {
         memcpy(CoolTablesHost.SpCoolTable0, CoolTables.SpCoolTable0, nbytes);
@@ -237,20 +244,24 @@ static void cooling_tables_sync_host_species(void)
 
 static void cooling_tables_free_host(void)
 {
-    free(CoolTablesHost.BetaH0);    CoolTablesHost.BetaH0    = NULL;
-    free(CoolTablesHost.BetaHep);   CoolTablesHost.BetaHep   = NULL;
-    free(CoolTablesHost.AlphaHp);   CoolTablesHost.AlphaHp   = NULL;
-    free(CoolTablesHost.AlphaHep);  CoolTablesHost.AlphaHep  = NULL;
-    free(CoolTablesHost.Alphad);    CoolTablesHost.Alphad    = NULL;
-    free(CoolTablesHost.AlphaHepp); CoolTablesHost.AlphaHepp = NULL;
-    free(CoolTablesHost.GammaeH0);  CoolTablesHost.GammaeH0  = NULL;
-    free(CoolTablesHost.GammaeHe0); CoolTablesHost.GammaeHe0 = NULL;
-    free(CoolTablesHost.GammaeHep); CoolTablesHost.GammaeHep = NULL;
-    free(CoolTablesHost.Betaff);    CoolTablesHost.Betaff    = NULL;
+    if(CoolTablesHost_owns_arrays) {
+        free(CoolTablesHost.BetaH0);
+        free(CoolTablesHost.BetaHep);
+        free(CoolTablesHost.AlphaHp);
+        free(CoolTablesHost.AlphaHep);
+        free(CoolTablesHost.Alphad);
+        free(CoolTablesHost.AlphaHepp);
+        free(CoolTablesHost.GammaeH0);
+        free(CoolTablesHost.GammaeHe0);
+        free(CoolTablesHost.GammaeHep);
+        free(CoolTablesHost.Betaff);
 #ifdef COOL_METAL_LINES_BY_SPECIES
-    free(CoolTablesHost.SpCoolTable0); CoolTablesHost.SpCoolTable0 = NULL;
-    free(CoolTablesHost.SpCoolTable1); CoolTablesHost.SpCoolTable1 = NULL;
+        free(CoolTablesHost.SpCoolTable0);
+        free(CoolTablesHost.SpCoolTable1);
 #endif
+    }
+    CoolTablesHost_owns_arrays = 0;
+    CoolTablesHost = CoolTables;
 }
 
 /* CoolTables fields are accessed directly as CoolTables.Tmin, CoolTables.gJH0, etc.
@@ -5000,12 +5011,13 @@ int InitCoolMemory(void)
 #undef COOLMEM
     /* Allocate host-DRAM shadow (~737 KB) on discrete GPU builds so host cooling never
      * reads device-preferred SharedSpace tables across PCIe/xGMI. */
+    cooling_tables_free_host();
     if(all_tables_obtained && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()) {
-        cooling_tables_free_host();
+        struct cooling_tables_t tmp = CoolTables;
         bool host_ok = true;
 #define COOLHOST(field, type, n) do { \
-            CoolTablesHost.field = (type *) malloc((size_t)(n) * sizeof(type)); \
-            if(!CoolTablesHost.field) {host_ok = false;} \
+            tmp.field = (type *) malloc((size_t)(n) * sizeof(type)); \
+            if(!tmp.field) {host_ok = false;} \
         } while(0)
         COOLHOST(BetaH0,    double, NCOOLTAB + 1);
         COOLHOST(BetaHep,   double, NCOOLTAB + 1);
@@ -5022,7 +5034,16 @@ int InitCoolMemory(void)
         if(All.ComovingIntegrationOn) { COOLHOST(SpCoolTable1, float, kspecies*i_nH*i_T); }
 #endif
 #undef COOLHOST
-        if(!host_ok) {cooling_tables_free_host();}
+        if(host_ok) {
+            CoolTablesHost = tmp;
+            CoolTablesHost_owns_arrays = 1;
+        } else {
+            CoolTablesHost = tmp;
+            CoolTablesHost_owns_arrays = 1;
+            cooling_tables_free_host();
+        }
+    } else {
+        CoolTablesHost = CoolTables;
     }
     return all_tables_obtained;
 }
