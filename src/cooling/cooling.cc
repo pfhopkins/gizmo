@@ -6481,6 +6481,7 @@ struct TransportKickSplitTimer {
         const int q2 = int_split ? int_events[2].query() : GIZMO_GPU_EVENT_COMPLETE;
         if(q1 == GIZMO_GPU_EVENT_ERROR || q2 == GIZMO_GPU_EVENT_ERROR) {
             int_pending = false;
+            int_unavailable = true;
             return;
         }
         if(q1 != GIZMO_GPU_EVENT_COMPLETE || q2 != GIZMO_GPU_EVENT_COMPLETE) {return;}
@@ -6949,7 +6950,7 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
     const int drain_err = transport_substep_kick_drain_interior();
     if(!g_kick_hbm_active) {return (drain_err == 0) ? 1 : 0;}
     if(drain_err != 0 || g_kick_hbm_failed || gizmo_controlled_stop_local_reason() != NULL) {
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+        transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
         return 0;
     }
     const int n_rows = g_kick_hbm_rows;
@@ -9677,7 +9678,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
         if(split_flux) {abort_pipeline();}
 #endif
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+        transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
         return 1;
     }
     if(n_act > 0) {
@@ -9958,7 +9959,7 @@ void transport_substep_kick_hbm_ensure_host_export(void)
 {
     if(transport_substep_kick_drain_interior() != 0 || g_kick_hbm_failed
        || gizmo_controlled_stop_local_reason() != NULL) {
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
+        transport_substep_kick_hbm_device_release(/*already_fenced=*/0);
         return;
     }
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE

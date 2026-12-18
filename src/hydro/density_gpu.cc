@@ -788,29 +788,33 @@ bool hydro_substep_classify_ring2(int rows, const uint64_t *boundary,
     const auto *active = transport_substep_device_active();
     const int num_local = ghost_get_num_local();
     if(!offsets || !active || num_local < 0 || (!neighbors && g_substep_dev_csr_pairs > 0)) {return false;}
+    const bool need_rev_map = (boundary != nullptr && boundary_slots > 0 && num_local > 0);
     const size_t tag_bytes = (size_t)rows * sizeof(int);
-    const size_t map_bytes = (size_t)(num_local > 0 ? num_local : 1) * sizeof(int);
+    const size_t map_bytes = need_rev_map ? ((size_t)num_local * sizeof(int)) : 0u;
     if(!gizmo_device_has_room(tag_bytes + map_bytes, 0.5)) {return false;}
     auto *tags = static_cast<int *>(gizmo_gpu_alloc_device(tag_bytes, "tsub_ring2_tags"));
     if(!tags) {return false;}
-    auto *slot_to_row = static_cast<int *>(gizmo_gpu_alloc_device(map_bytes, "tsub_ring2_slot_map"));
-    if(!slot_to_row) {
-        gizmo_gpu_free_device_unfenced(tags);
-        return false;
+    int *slot_to_row = nullptr;
+    if(need_rev_map) {
+        slot_to_row = static_cast<int *>(gizmo_gpu_alloc_device(map_bytes, "tsub_ring2_slot_map"));
+        if(!slot_to_row) {
+            gizmo_gpu_free_device_unfenced(tags);
+            return false;
+        }
     }
     bool ok = false;
     try {
         const Kokkos::DefaultExecutionSpace exec;
         using DevIntView = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
         Kokkos::deep_copy(exec, DevIntView(tags, (size_t)rows), 0);
-        if(num_local > 0) {
+        if(need_rev_map) {
             Kokkos::deep_copy(exec, DevIntView(slot_to_row, (size_t)num_local), -1);
+            Kokkos::parallel_for("tsub_classify_ring2_map", Kokkos::RangePolicy<>(exec, 0, rows),
+                KOKKOS_LAMBDA(int row) {
+                    const int slot = active[row];
+                    if(slot >= 0 && slot < num_local) {slot_to_row[slot] = row;}
+                });
         }
-        Kokkos::parallel_for("tsub_classify_ring2_map", Kokkos::RangePolicy<>(exec, 0, rows),
-            KOKKOS_LAMBDA(int row) {
-                const int slot = active[row];
-                if(slot >= 0 && slot < num_local) {slot_to_row[slot] = row;}
-            });
         Kokkos::parallel_for("tsub_classify_ring2", Kokkos::RangePolicy<>(exec, 0, rows),
             KOKKOS_LAMBDA(int row) {
                 const int slot = active[row];
@@ -821,11 +825,13 @@ bool hydro_substep_classify_ring2(int rows, const uint64_t *boundary,
                 if(is_b) {
                     /* Mark every local active neighbor of a boundary row so even a one-way
                      * local B -> D CSR edge cannot race B[r+1] against I_deep[r]. */
-                    for(int64_t p = begin; p < end; ++p) {
-                        const int j = neighbors[p];
-                        if(j >= 0 && j < num_local) {
-                            const int nb_row = slot_to_row[j];
-                            if(nb_row >= 0) {Kokkos::atomic_or(&tags[nb_row], 1);}
+                    if(slot_to_row) {
+                        for(int64_t p = begin; p < end; ++p) {
+                            const int j = neighbors[p];
+                            if(j >= 0 && j < num_local) {
+                                const int nb_row = slot_to_row[j];
+                                if(nb_row >= 0) {Kokkos::atomic_or(&tags[nb_row], 1);}
+                            }
                         }
                     }
                     return;
@@ -853,7 +859,7 @@ bool hydro_substep_classify_ring2(int rows, const uint64_t *boundary,
     } catch(...) {
         hydro_substep_release_fence_checked(g_substep_cells_release_lbl, "tsub_classify_ring2");
     }
-    gizmo_gpu_free_device_unfenced(slot_to_row);
+    if(slot_to_row) {gizmo_gpu_free_device_unfenced(slot_to_row);}
     gizmo_gpu_free_device_unfenced(tags);
     return ok;
 }
