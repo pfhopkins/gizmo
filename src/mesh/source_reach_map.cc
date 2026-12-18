@@ -8,10 +8,6 @@
 #include <chrono>
 #include <vector>
 #include <new>
-#include <memory>
-#include <memory_resource>
-#include <iterator>
-#include <set>
 #include <algorithm>
 #include <atomic>
 #ifdef _OPENMP
@@ -115,122 +111,10 @@ struct TopTreeWalkNode {
 };
 std::vector<float> g_top_enclose;                        /* per top-level node: half side of a cube on its centre holding every leaf below at the build */
 std::vector<TopTreeWalkNode> g_top_walk;                 /* host-RAM snapshot of replicated top-level tree for build_own_lists() */
-/* Sender certificates have a separate sublimit inside the exchange budget. */
-constexpr size_t SRM_CACHE_BYTES = 20u << 20;
-struct SourceReachMemberInput {
-    double pos[3], radius;
-    int type, slot;
-};
-struct SourceReachCertificate {
-    int leaf = -1, members = -1;
-    float widen = 0, growth = 0;
-    double max_test = 0;
-    SourceReachEntry envelope{};
-    std::unique_ptr<SourceReachMemberInput[]> inputs;
-    std::unique_ptr<SourceReachEntry[]> entries;
-    size_t n_entries = 0, remote_entries = 0;
-    uint64_t coverage_generation = 0;
-    bool reused = false;
-};
-struct SourceReachCacheCandidate {
-    const SourceReachCertificate *old = nullptr;
-    size_t count = 0, matches = 0, cursor = 0;
-};
-
-size_t certificate_payload_bytes(const SourceReachCertificate &cert)
-{
-    return cert.members < 0 ? 0 : (size_t)cert.members * sizeof(SourceReachMemberInput) +
-                                  cert.n_entries * sizeof(SourceReachEntry);
-}
-
-void retire_certificate(SourceReachCertificate &cert)
-{
-    const int leaf = cert.leaf;
-    cert = SourceReachCertificate{};
-    cert.leaf = leaf;
-}
-
-std::vector<SourceReachCertificate> g_certificates;
-std::vector<int> g_exchange_owners;
-bool g_have_delta_base = false;   /* rank-uniform, published after the exchange */
-struct SourceReachGeometry {
-    double box[4], max_radius, scale;
-    bool operator==(const SourceReachGeometry &other) const {
-        return std::equal(box, box + 4, other.box) && max_radius == other.max_radius && scale == other.scale;
-    }
-};
-SourceReachGeometry g_cache_geometry{};
-
-/* Limit combined rank-local exchange storage to the old wire ceiling in bytes.
- * Charge receiver allocations at allocation time, including index nodes and the
- * old and new buckets held during replacement. Reserve room for sender history
- * and for the legacy GPU receive mirror (including its capacity high-water mark). */
-constexpr size_t SRM_EXCHANGE_BYTES = (size_t)SRM_MAX_ENTRIES_PER_RANK * sizeof(SourceReachEntry);
-
-class SourceReachExchangeBudget final : public std::pmr::memory_resource {
-public:
-    size_t used = 0;
-    size_t reserved = SRM_CACHE_BYTES;
-
-private:
-    void *do_allocate(size_t bytes, size_t alignment) override
-    {
-        if(reserved > SRM_EXCHANGE_BYTES || used > SRM_EXCHANGE_BYTES - reserved ||
-           bytes > SRM_EXCHANGE_BYTES - reserved - used) {throw std::bad_alloc();}
-        void *ptr = std::pmr::new_delete_resource()->allocate(bytes, alignment);
-        used += bytes;
-        return ptr;
-    }
-
-    void do_deallocate(void *ptr, size_t bytes, size_t alignment) override
-    {
-        std::pmr::new_delete_resource()->deallocate(ptr, bytes, alignment);
-        used -= bytes;
-    }
-
-    bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override {return this == &other;}
-};
-
-SourceReachExchangeBudget g_exchange_budget;
-using ReachBucket = std::pmr::vector<SourceReachEntry>;
-std::pmr::vector<ReachBucket> g_recv_buckets(&g_exchange_budget);
-std::pmr::set<std::pair<int, int>> g_recv_destinations(&g_exchange_budget); /* (source, destination) */
-ReachBucket g_snapshot_recv(&g_exchange_budget);
-size_t g_recv_entries = 0;
-constexpr size_t SRM_REVERSE_COVER_BYTES = 4u << 20;
-size_t g_snapshot_mirror_capacity[8] = {};
-bool g_snapshot_recv_valid = false;
-bool g_snapshot_spans_valid = false;
-uint64_t g_snapshot_static_gen = 1;
-
-void clear_receive_history()
-{
-    std::pmr::vector<ReachBucket>(&g_exchange_budget).swap(g_recv_buckets);
-    g_recv_destinations.clear();
-    ReachBucket(&g_exchange_budget).swap(g_snapshot_recv);
-    g_recv_entries = 0;
-    g_snapshot_recv_valid = g_snapshot_spans_valid = false;
-    ++g_snapshot_static_gen;
-}
-
-const ReachBucket &receive_bucket(int leaf)
-{
-    return g_recv_buckets[(size_t)leaf];
-}
-
+std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
 float *g_covered = nullptr;  /* shared with the GPU hmax coverage check */
 int g_covered_capacity = 0;
 int g_covered_npart = 0;   /* live slots at build, -1 radius for absent members */
-uint64_t g_coverage_generation = 0;
-bool g_coverage_complete = false; /* Every covered slot has a certificate entry. */
-void clear_reuse_history()
-{
-    std::vector<SourceReachCertificate>().swap(g_certificates);
-    std::vector<int>().swap(g_exchange_owners);
-    g_have_delta_base = false;
-    g_coverage_complete = false;
-}
-
 std::vector<OwnLeaf> g_own;                              /* sorted by leaf */
 std::vector<int> g_leaf_to_own_slot;                     /* O(1) map leaf -> index in g_own (-1 if not owned) */
 const ModeBTopleafMap *g_map = nullptr;
@@ -385,6 +269,21 @@ inline int own_slot(int leaf)
     return (a < (int) g_own.size() && g_own[a].leaf == leaf) ? a : -1;
 }
 
+/* The entry (t, u) in a range sorted by the key `first` then `second`, or nullptr. */
+inline const SourceReachEntry *find_entry(const std::vector<SourceReachEntry> &v, long long first, long long end, int key1, int key2, int by_u)
+{
+    while(first < end) {
+        const long long m = (first + end) / 2;
+        const int k1 = by_u ? v[m].u_leaf : v[m].t_leaf, k2 = by_u ? v[m].t_leaf : v[m].u_leaf;
+        if(k1 < key1 || (k1 == key1 && k2 < key2)) {first = m + 1;} else {end = m;}
+    }
+    if(first < (long long) v.size()) {
+        const SourceReachEntry &e = v[first];
+        if((by_u ? e.u_leaf : e.t_leaf) == key1 && (by_u ? e.t_leaf : e.u_leaf) == key2) {return &e;}
+    }
+    return nullptr;
+}
+
 /* Every other rank's top leaf whose cube meets the box (centre c, half widths hw) widened by R: f(leaf, uc, uh), which
  * returns 0 to stop the walk. Returns false on budget cancellation. Walks the host-RAM snapshot of the
  * replicated top-level tree only, never below a top leaf. */
@@ -397,12 +296,10 @@ bool for_remote_leaves_near(const double c[3], const double hw[3], double R, F &
     unsigned int steps = 0;
     while(idx >= 0 && idx < n_top) {
         if constexpr (check_budget) {
-            if((steps++ & 255) == 0) {
-                if(__atomic_load_n(stop_all, __ATOMIC_RELAXED)) {return false;}
-                if(deadline > 0 && wall_seconds() > deadline) {
-                    __atomic_store_n(stop_all, 1, __ATOMIC_RELAXED);
-                    return false;
-                }
+            if(__atomic_load_n(stop_all, __ATOMIC_RELAXED)) {return false;}
+            if(deadline > 0 && (steps++ & 255) == 0 && wall_seconds() > deadline) {
+                __atomic_store_n(stop_all, 1, __ATOMIC_RELAXED);
+                return false;
             }
         }
         const TopTreeWalkNode &tw = g_top_walk[(size_t) idx];
@@ -515,28 +412,13 @@ inline SourceReachEntry finalize_source_reach_entry(int t_leaf, int u_leaf,
     return e;
 }
 
-/* Exact destination subsets can differ even when these aggregate bounds agree.
- * Only identical member inputs and allowances can skip the exact evaluator. */
-bool same_member_input(const SourceReachMemberInput &a, const SourceReachMemberInput &b)
-{
-    return a.type == b.type && a.radius == b.radius && std::equal(a.pos, a.pos + 3, b.pos);
-}
-
-bool same_entry(const SourceReachEntry &a, const SourceReachEntry &b)
-{
-    return a.u_leaf == b.u_leaf && std::memcmp(a.lo, b.lo, sizeof(a.lo)) == 0 &&
-           std::memcmp(a.hi, b.hi, sizeof(a.hi)) == 0 && std::memcmp(a.reach, b.reach, sizeof(a.reach)) == 0;
-}
-
 /* Build this rank's lists for its own leaves T.  Returns 0 on success; 1 if a member's reach cannot be bounded, an
  * allocation failed or a build guard tripped; 2 if a member is not at the current time (a moment refresh mid-step: the
  * next tree build can succeed).  A leaf whose lists would go to more than SRM_BUILD_MAX_DESTS_PER_LEAF leaves is flagged
  * in `aborted` and lists nothing (the node bound applies to it on every rank).  The deadline (only while the no-map
  * baseline is a volume-stopped probe) and rank entry budget abort early before unbounded work accumulates. */
 int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, const ModeBHostTreeView *hv,
-                    std::vector<unsigned char> &aborted, double t_start, double &stage_done,
-                    std::vector<SourceReachCertificate> &certs, std::vector<SourceReachCacheCandidate> &candidates,
-                    std::vector<unsigned char> &dirty)
+                    std::vector<unsigned char> &aborted, double t_start, double &stage_done)
 {
     const int tree_slots = All.TreeParticleSlots, base = All.TreeNodeIndexBase, local_end = base + MaxNodes;
     const int use_hv = (hv && hv->nodes && hv->nextnode && hv->father &&
@@ -552,7 +434,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
     /* On discrete non-coherent GPUs with HBM-resident P[], gather {pos, radius, type, behind}
      * once on the GPU in 65536-particle chunks + D2H DMA so build_own_lists() never XNACK-faults
      * all of P[] back to host DRAM on every treebuild. */
-    std::vector<GpuSourceReachParticle> g_srm_staged_p;
+    static std::vector<GpuSourceReachParticle> g_srm_staged_p;
     const GpuSourceReachParticle *srm_p = nullptr;
     int srm_n = 0;
     if(gpu_domain_device_storage_active() && NumPart >= 256) {
@@ -573,7 +455,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
     if(ThisTask == 0) {stage_done = MPI_Wtime();}
     int failed = 0, behind = 0, stop_all = 0;
     std::atomic<long long> n_entries(0);
-    const double deadline = (g_off_vol_censored || g_cur_vol_censored) ? t_start + DMAX(4.0 * g_tb_local, 5.0) : -1.0;
+    const double deadline = g_off_vol_censored ? t_start + DMAX(4.0 * g_tb_local, 5.0) : -1.0;
     std::vector<size_t> leaf_nm;
     try {
         leaf_nm.assign((size_t) n_own, 0);
@@ -581,139 +463,35 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
         return 1;
     }
 
-    /* Use the exact gather order. Check positions, effective radii and types
-     * for wire reuse, and slot identity separately for coverage reuse. */
-    auto walk_members = [&](int leaf, auto &&visit) {
-        const int node = DomainNodeIndex[leaf], off = node - base;
-        const bool in_view = use_hv && off >= 0 && off < hv_nnodes;
-        const int stop = in_view ? hv_nodes[off].sibling : Nodes[node].u.d.sibling;
-        int p = in_view ? hv_nodes[off].nextnode : Nodes[node].u.d.nextnode;
-        unsigned int visits = 0;
+    int invalid_link = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) reduction(|:invalid_link)
+#endif
+    for(int s = 0; s < n_own; s++) {
+        const int t_node = DomainNodeIndex[g_own[s].leaf];
+        const int t_off = t_node - base;
+        const int t_in_hv = (use_hv && t_off >= 0 && t_off < hv_nnodes);
+        const int stop = t_in_hv ? hv_nodes[t_off].sibling : Nodes[t_node].u.d.sibling;
+        int p = t_in_hv ? hv_nodes[t_off].nextnode : Nodes[t_node].u.d.nextnode;
+        size_t cnt = 0;
         while(p >= 0 && p != stop) {
-            if(deadline > 0 && (visits++ & 255) == 0) {
-                if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {return false;}
-                if(wall_seconds() > deadline) {
-                    __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED);
-                    return false;
-                }
-            }
             if(p < tree_slots) {
-                if(p >= g_covered_npart) {return false;}
-                const bool staged = srm_p && p < srm_n;
-                if((use_hv ? hv_father[p] : Father[p]) >= 0 &&
-                   (staged ? srm_p[p].type >= 0 : P[p].Mass > 0)) {
-                    visit(p, staged);
-                }
+                if(p >= g_covered_npart) {invalid_link = 1; break;}
+                const int father_p = use_hv ? hv_father[p] : Father[p];
+                const bool alive = (srm_p && p < srm_n) ? (srm_p[p].type >= 0) : (P[p].Mass > 0);
+                if(father_p >= 0 && alive) {cnt++;}
                 p = use_hv ? hv_nextnode[p] : Nextnode[p];
             } else if(p >= base && p < local_end) {
                 const int p_off = p - base;
                 p = (use_hv && p_off >= 0 && p_off < hv_nnodes) ? hv_nodes[p_off].nextnode : Nodes[p].u.d.nextnode;
-            } else {break;}
-        }
-        return true;
-    };
-    auto member_input = [&](int p, bool staged) {
-        SourceReachMemberInput input;
-        for(int k = 0; k < 3; k++) {input.pos[k] = staged ? srm_p[p].pos[k] : (double)P[p].Pos[k];}
-        input.radius = SOURCE_REACH_RADIUS_MARGIN * (staged ? srm_p[p].radius : force_hmax_per_type_particle_radius(p));
-        input.slot = p;
-        input.type = staged ? srm_p[p].type : (int)P[p].Type;
-        return input;
-    };
-
-    bool lost_destinations = false;
-    for(size_t u = 0; !g_certificates.empty() && u < g_exchange_owners.size(); u++) {
-        if(g_exchange_owners[u] == ThisTask && DomainTask[u] != ThisTask) {lost_destinations = true; break;}
-    }
-
-    const bool keep_coverage = g_coverage_complete;
-    int invalid_link = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) reduction(|:invalid_link, behind)
-#endif
-    for(int s = 0; s < n_own; s++) {
-        if(__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {continue;}
-        const int t = g_own[s].leaf;
-        auto old = std::lower_bound(g_certificates.begin(), g_certificates.end(), t,
-                                    [](const SourceReachCertificate &c, int leaf) {return c.leaf < leaf;});
-        bool clean = !certs.empty() && old != g_certificates.end() && old->leaf == t && old->members >= 0 &&
-                     old->widen == g_widen_allowed[t] && old->growth == g_growth_allowed[t];
-        size_t count = 0;
-        if(!walk_members(t, [&](int p, bool staged) {
-            if(clean) {
-                if(staged ? srm_p[p].behind : P[p].Ti_current != All.Ti_Current) {behind = 1;}
-                const auto input = member_input(p, staged);
-                clean = count < (size_t)old->members && same_member_input(input, old->inputs[count]);
-                if(clean && (!keep_coverage || old->coverage_generation != g_coverage_generation ||
-                             input.slot != old->inputs[count].slot ||
-                             g_covered[p] != float_at_or_below(input.radius))) {
-                    if(keep_coverage) {clean = false;}
-                    else {
-                        old->inputs[count].slot = p;
-                        g_covered[p] = float_at_or_below(input.radius);
-                    }
-                }
+            } else {
+                break;
             }
-            count++;
-        })) {invalid_link = 1;}
-        clean = clean && count == (size_t)old->members;
-        if(clean && count > 0 && lost_destinations) {
-            /* Cold lists contain remote destinations only. Re-evaluate if a
-             * formerly local destination enters the exact builder's walk. */
-            const int node = DomainNodeIndex[t], off = node - base;
-            const bool in_view = use_hv && off >= 0 && off < hv_nnodes;
-            double center[3];
-            for(int k = 0; k < 3; k++) {center[k] = in_view ? hv_nodes[off].center[k] : (double)Nodes[node].center[k];}
-            const double h = 0.5 * (in_view ? hv_nodes[off].len : (double)Nodes[node].len), hw[3] = {h, h, h};
-            const auto &bounds = old->envelope;
-            double tight_center[3], tight_half[3];
-            for(int k = 0; k < 3; k++) {
-                tight_center[k] = center[k] + 0.5 * ((double)bounds.lo[k] + bounds.hi[k]);
-                tight_half[k] = 0.5 * ((double)bounds.hi[k] - bounds.lo[k]);
-            }
-            const bool finished = for_remote_leaves_near<true>(center, hw, old->max_test, [&](int u, const double uc[3], double uh) {
-                if(g_exchange_owners[u] != ThisTask) {return 1;}
-                /* The box and type maxima only help rule out newly remote
-                 * destinations. A possible hit still goes through the exact builder. */
-                double distance[3];
-                map_separation(uc[0] - tight_center[0], uc[1] - tight_center[1], uc[2] - tight_center[2],
-                               uh + tight_half[0], &distance[0], &distance[1], &distance[2]);
-                for(int k = 0; k < 3; k++) {
-                    const double extent = uh + tight_half[k] + old->max_test;
-                    const double roundoff = 1.0e-12 * (fabs(uc[k]) + fabs(center[k]) + fabs(tight_center[k]) +
-                                        extent + fabs(boxSize_X) + fabs(boxSize_Y) + fabs(boxSize_Z));
-                    if(distance[k] > extent + roundoff) {return 1;}
-                }
-                clean = false;
-                return 0;
-            }, deadline, &stop_all);
-            clean = clean && finished;
         }
-        if(clean) {
-            certs[s] = std::move(*old);
-            certs[s].reused = true;
-            certs[s].coverage_generation = g_coverage_generation;
-            old->members = -1;
-            old->n_entries = 0;
-            dirty[t] = 0;
-        } else {
-            leaf_nm[s] = count;
-        }
+        leaf_nm[(size_t) s] = cnt;
     }
 
-    if(invalid_link || __atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {return 1;}
-    if(behind) {return 2;}
-    if(keep_coverage) {
-        /* Certificates moved above have unchanged slots. Retire only slots
-         * from replaced or departed certificates before any dirty gather. */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16)
-#endif
-        for(size_t i = 0; i < g_certificates.size(); ++i) {
-            const auto &old = g_certificates[i];
-            for(int m = 0; m < old.members; ++m) {g_covered[old.inputs[m].slot] = -1.0f;}
-        }
-    }
+    if(invalid_link) {return 1;}
 
     int s_cursor = 0;
     while(s_cursor < n_own && !failed && !behind && !__atomic_load_n(&stop_all, __ATOMIC_RELAXED)) {
@@ -1192,203 +970,13 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
             if(removed > 0) {n_entries.fetch_sub(removed, std::memory_order_relaxed);}
         }
     }
-    if(!failed && !behind && !certs.empty()) {
-        /* Exact wire lists can stay clean even if their inputs drifted. Compare
-         * before retiring the old payload, then release it before admitting replacements. */
-        for(const auto &old : g_certificates) {
-            const int slot = own_slot(old.leaf);
-            if(slot >= 0 && old.members >= 0 && certs[slot].members < 0) {candidates[slot].old = &old;}
-        }
-        const int nthr = (int)per_thread.size();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(nthr > 1)
-#endif
-        for(int tid = 0; tid < nthr; tid++) {
-            for(const auto &e : per_thread[tid]) {
-                auto &c = candidates[own_slot(e.t_leaf)];
-                __atomic_fetch_add(&c.count, (size_t)1, __ATOMIC_RELAXED);
-                if(c.old && c.old->n_entries) {
-                    const auto *first = c.old->entries.get(), *end = first + c.old->n_entries;
-                    const auto *prev = std::lower_bound(first, end, e.u_leaf,
-                        [](const SourceReachEntry &entry, int u) {return entry.u_leaf < u;});
-                    if(prev != end && same_entry(*prev, e)) {
-                        __atomic_fetch_add(&c.matches, (size_t)1, __ATOMIC_RELAXED);
-                    }
-                }
-            }
-        }
-        size_t live_bytes = certs.capacity() * sizeof(SourceReachCertificate) +
-                            g_exchange_owners.capacity() * sizeof(int) + candidates.capacity() * sizeof(SourceReachCacheCandidate);
-        for(int s = 0; s < n_own; s++) {
-            auto &cert = certs[s];
-            live_bytes += certificate_payload_bytes(cert);
-            const auto &c = candidates[s];
-            if(!aborted[s] && c.old && c.count == c.matches) {
-                size_t before = 0;
-                for(size_t i = 0; i < c.old->n_entries; i++) {
-                    before += DomainTask[c.old->entries[i].u_leaf] != ThisTask;
-                }
-                if(before == c.count) {dirty[cert.leaf] = 0;}
-            }
-        }
-        std::vector<SourceReachCertificate>().swap(g_certificates);
-        /* Leave room for the next build's candidate and certificate metadata.
-         * The old payload and replacement payload never compete for this budget. */
-        const size_t metadata_reserve = certs.capacity() * sizeof(SourceReachCertificate);
-        size_t admitted_bytes = live_bytes + metadata_reserve;
-        for(int s = 0; s < n_own; s++) {
-            auto &cert = certs[s];
-            if(cert.members >= 0 || aborted[s]) {continue;}
-            const size_t nm = leaf_nm[s], ne = candidates[s].count;
-            const size_t bytes = nm * sizeof(SourceReachMemberInput) + ne * sizeof(SourceReachEntry);
-            if(admitted_bytes > SRM_CACHE_BYTES || bytes > SRM_CACHE_BYTES - admitted_bytes) {continue;}
-            try {
-                if(nm) {cert.inputs.reset(new SourceReachMemberInput[nm]);}
-                if(ne) {cert.entries.reset(new SourceReachEntry[ne]);}
-                cert.members = (int)nm;
-                cert.n_entries = cert.remote_entries = ne;
-                cert.coverage_generation = g_coverage_generation;
-                cert.widen = g_widen_allowed[cert.leaf];
-                cert.growth = g_growth_allowed[cert.leaf];
-                admitted_bytes += bytes;
-            } catch(const std::bad_alloc &) {cert.inputs.reset(); cert.entries.reset();}
-        }
-
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(nthr > 1)
-#endif
-        for(int tid = 0; tid < nthr; tid++) {
-            for(const auto &e : per_thread[tid]) {
-                const int s = own_slot(e.t_leaf);
-                auto &cert = certs[s];
-                if(cert.members >= 0) {
-                    const size_t i = __atomic_fetch_add(&candidates[s].cursor, (size_t)1, __ATOMIC_RELAXED);
-                    cert.entries[i] = e;
-                }
-            }
-        }
-        int cert_behind = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
-#endif
-        for(int s = 0; s < n_own; s++) {
-            auto &cert = certs[s];
-            if(cert.members <= 0 || cert.reused) {continue;}
-            const int t = cert.leaf, node = DomainNodeIndex[t], off = node - base;
-            const bool in_view = use_hv && off >= 0 && off < hv_nnodes;
-            double center[3];
-            for(int k = 0; k < 3; k++) {center[k] = in_view ? hv_nodes[off].center[k] : (double)Nodes[node].center[k];}
-            double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-            double rr[6] = {-1, -1, -1, -1, -1, -1};
-            size_t i = 0;
-            const bool completed = walk_members(t, [&](int p, bool staged) {
-                const auto input = member_input(p, staged);
-                cert.inputs[i++] = input;
-                double x = input.pos[0] - center[0], y = input.pos[1] - center[1], z = input.pos[2] - center[2];
-                nearest_image(x, y, z);
-                const double offset[3] = {x, y, z};
-                for(int k = 0; k < 3; k++) {lo[k] = DMIN(lo[k], offset[k]); hi[k] = DMAX(hi[k], offset[k]);}
-                if(input.type >= 0 && input.type < 6) {rr[input.type] = DMAX(rr[input.type], input.radius);}
-                const double test = g_scale_max * grown_radius(input.radius, cert.growth) + cert.widen;
-                cert.max_test = DMAX(cert.max_test, test);
-            });
-            if(!completed || i != (size_t)cert.members) {
-                cert.members = -1;
-                cert.n_entries = cert.remote_entries = 0;
-                cert.inputs.reset();
-                cert.entries.reset();
-                __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED);
-                __atomic_store_n(&cert_behind, 1, __ATOMIC_RELAXED);
-                continue;
-            }
-            cert.envelope = finalize_source_reach_entry(t, -1, lo, hi, rr);
-            if(cert.n_entries > 1) {
-                auto *entries = cert.entries.get();
-                std::sort(entries, entries + cert.n_entries,
-                          [](const SourceReachEntry &a, const SourceReachEntry &b) {return a.u_leaf < b.u_leaf;});
-            }
-        }
-        if(cert_behind) {behind = 1;}
-    }
     return failed ? 1 : (behind ? 2 : 0);
 }
 
 inline bool by_u_then_t(const SourceReachEntry &a, const SourceReachEntry &b) {return a.u_leaf < b.u_leaf || (a.u_leaf == b.u_leaf && a.t_leaf < b.t_leaf);}
 
-/* Source dirty bits are collective replacement markers, including empty
- * replacements. The reverse index finds the old destinations of such sources.
- * Destination ownership changes independently retire the old local buckets. */
-void replace_receive_buckets(ReachBucket &incoming, const std::vector<unsigned char> &dirty, bool delta)
+void release_all(void)
 {
-    std::pmr::set<int> touched(&g_exchange_budget);
-    if(delta) {
-        for(int t = 0; t < NTopleaves; ++t) {
-            if(dirty[t] || g_exchange_owners[t] != DomainTask[t]) {
-                auto it = g_recv_destinations.lower_bound({t, 0});
-                for(; it != g_recv_destinations.end() && it->first == t; ++it) {
-                    touched.insert(it->second);
-                }
-            }
-            if(g_exchange_owners[t] == ThisTask && DomainTask[t] != ThisTask && !receive_bucket(t).empty()) {
-                touched.insert(t);
-            }
-        }
-    } else {
-        g_recv_buckets.resize((size_t)NTopleaves);
-    }
-    std::sort(incoming.begin(), incoming.end(), by_u_then_t);
-    for(const auto &entry : incoming) {touched.insert(entry.u_leaf);}
-    if(touched.empty()) {return;}
-
-    /* Stage all replacements, then publish by swapping bucket descriptors.
-     * Build and publication run outside the discovery reader regions. */
-    std::pmr::vector<ReachBucket> staged(&g_exchange_budget);
-    staged.resize(touched.size());
-    auto next = incoming.begin();
-    size_t slot = 0;
-    for(int u : touched) {
-        const auto first = next;
-        while(next != incoming.end() && next->u_leaf == u) {++next;}
-        auto &bucket = staged[slot++];
-        if(DomainTask[u] != ThisTask) {continue;}
-        const auto &old = receive_bucket(u);
-        auto keep = [&](const SourceReachEntry &entry) {
-            const int t = entry.t_leaf;
-            return !dirty[t] && g_exchange_owners[t] == DomainTask[t];
-        };
-        const size_t retained = delta ? (size_t)std::count_if(old.begin(), old.end(), keep) : 0;
-        bucket.reserve(retained + (size_t)(next - first));
-        auto fresh = first;
-        for(const auto &entry : old) {
-            if(!keep(entry)) {continue;}
-            while(fresh != next && fresh->t_leaf < entry.t_leaf) {bucket.push_back(*fresh++);}
-            if(fresh != next && fresh->t_leaf == entry.t_leaf) {bucket.push_back(*fresh++);}
-            else {bucket.push_back(entry);}
-        }
-        bucket.insert(bucket.end(), fresh, next);
-    }
-    slot = 0;
-    for(int u : touched) {
-        auto &old = g_recv_buckets[u];
-        auto &bucket = staged[slot++];
-        for(const auto &entry : old) {g_recv_destinations.erase({entry.t_leaf, u});}
-        for(const auto &entry : bucket) {g_recv_destinations.emplace(entry.t_leaf, u);}
-        g_recv_entries -= old.size();
-        g_recv_entries += bucket.size();
-        old.swap(bucket);
-    }
-    g_snapshot_recv_valid = g_snapshot_spans_valid = false;
-    ++g_snapshot_static_gen;
-    ReachBucket(&g_exchange_budget).swap(g_snapshot_recv);
-}
-
-void release_all(bool keep_history = false)
-{
-    if(!keep_history) {
-        clear_reuse_history();
-        clear_receive_history();
-        std::vector<TopTreeWalkNode>().swap(g_top_walk);
-    }
     std::vector<SourceReachReverseSpan>().swap(g_reverse_spans);
     std::vector<SourceReachFallbackCluster>().swap(g_reverse_l1);
     std::vector<SourceReachFallbackCluster>().swap(g_reverse_l2);
@@ -1396,18 +984,16 @@ void release_all(bool keep_history = false)
     g_valid = 0;
     g_build_hmax_gen = -1;
     __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
-    g_snapshot_spans_valid = false;
+    std::vector<SourceReachEntry>().swap(g_recv);
     std::vector<OwnLeaf>().swap(g_own);
     std::vector<int>().swap(g_leaf_to_own_slot);
-    if(!keep_history) {
-        if(g_covered) {gizmo_gpu_free_shared(g_covered); g_covered = nullptr;}
-        g_covered_capacity = g_covered_npart = 0;
-        g_coverage_complete = false;
-    }
+    if(g_covered) {gizmo_gpu_free_shared(g_covered); g_covered = nullptr;}
+    g_covered_capacity = g_covered_npart = 0;
     std::vector<float>().swap(g_widen_allowed);
     std::vector<float>().swap(g_growth_allowed);
     std::vector<unsigned char>().swap(g_stale);
     std::vector<float>().swap(g_top_enclose);
+    std::vector<TopTreeWalkNode>().swap(g_top_walk);
     g_map = nullptr;
 }
 
@@ -1415,7 +1001,7 @@ void release_all(bool keep_history = false)
  * behind the current time), retried at the next tree; 0 = it failed doing the work (allocation, a reach that cannot be
  * bounded, an exchange too large, or a configuration where it can never work): its time is charged as the map's cost and
  * the map is off until the corridor imbalance again exceeds both that cost and the imbalance it was wanted at. */
-void build_failed(int vote, double t_call, bool keep_history = false)
+void build_failed(int vote, double t_call)
 {
     g_tree_ti = -1;   /* not repeated before the next tree */
     if(vote == 0 && g_wanted) {
@@ -1425,7 +1011,7 @@ void build_failed(int vote, double t_call, bool keep_history = false)
         g_wanted = 0; g_E_nogain = (!g_map_this_tree && g_n_tree > 0) ? DMAX(g_E_off_last, g_E_tree) : g_E_off_last;
         if(ThisTask == 0) {printf("source-reach map: off (its build failed)\n"); fflush(stdout);}
     }
-    release_all(keep_history);
+    release_all();
 }
 
 /* A time in microseconds for the gate's 64-bit vote. */
@@ -1453,11 +1039,7 @@ void build_now(int usable)
     const double t_view_done = time_split ? MPI_Wtime() : 0.0;
     int ok_all = 0;
     MPI_Allreduce(&ok, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(ok_all < 2) {
-        /* An ineligible tree has yet to touch the committed exchange. */
-        build_failed(ok_all, t_call, ok_all == 1 && g_have_delta_base);
-        return;
-    }
+    if(ok_all < 2) {build_failed(ok_all, t_call); return;}
 
     tree_lifetime_ensure();   /* collective, rank-uniform here: run before any fallible local setup */
     const double t_vote_done = time_split ? MPI_Wtime() : 0.0;
@@ -1465,28 +1047,21 @@ void build_now(int usable)
     g_lifetime_drift = tree_lifetime_drift();
     g_scale_max = gizmo_ghost_safety_factor() * gizmo_ghost_safety_factor();
     std::vector<int> send_counts, recv_counts, send_offsets, recv_offsets, ab_counts, ab_offsets, ab_all;
-    ReachBucket outgoing(&g_exchange_budget);
-    std::vector<SourceReachCertificate> certs;
-    std::vector<SourceReachCacheCandidate> candidates;
-    std::vector<unsigned char> dirty;
-    std::vector<std::vector<SourceReachEntry>> per_thread;
-    bool same_geometry = false;
-    /* The box, positions and effective radii share comoving code units. Any
-     * scale-factor dependence of drift or softening is in the checked inputs. */
-    const SourceReachGeometry geometry = {{All.BoxSize, boxSize_X, boxSize_Y, boxSize_Z},
-                                          All.MaxKernelRadius, g_scale_max};
-    const bool had_delta_base = g_have_delta_base;
+    std::vector<SourceReachEntry> outgoing;
     std::vector<int> aborted_ids;   /* own leaves whose lists would go to too many leaves */
     try {
         if(NumPart > g_covered_capacity) {
-            auto *grown = static_cast<float *>(gizmo_gpu_alloc_shared((size_t)NumPart * sizeof(float), "source_reach_coverage"));
+            auto *grown = static_cast<float *>(gizmo_gpu_alloc_shared((size_t) NumPart * sizeof(float), "source_reach_coverage"));
             if(!grown) {throw std::bad_alloc();}
             if(g_covered) {gizmo_gpu_free_shared(g_covered);}
             g_covered = grown;
             g_covered_capacity = NumPart;
-            g_coverage_complete = false;
         }
         g_covered_npart = NumPart;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(g_covered_npart >= 8192)
+#endif
+        for(int i = 0; i < g_covered_npart; i++) {g_covered[i] = -1.0f;}
         if(time_split) {t_cov_done = MPI_Wtime();}
         /* every buffer a collective below writes into is allocated here, before the first vote */
         g_map = &mode_b_topleaf_map_current();
@@ -1574,16 +1149,12 @@ void build_now(int usable)
             if(need > (double) g_top_enclose[f]) {g_top_enclose[f] = float_at_or_above(need);}
         }
         /* Build compact host-RAM snapshot of replicated top-level tree for fast remote-leaf walks. */
-        int geometry_changed = g_top_walk.size() != (size_t)NTopnodes ||
-                               g_exchange_owners.size() != (size_t)NTopleaves ||
-                               !(geometry == g_cache_geometry);
-        const bool compare_walk = !geometry_changed;
         g_top_walk.resize((size_t) NTopnodes);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(NTopnodes >= 8192) reduction(|:geometry_changed)
+#pragma omp parallel for schedule(static) if(NTopnodes >= 8192)
 #endif
         for(int k = 0; k < NTopnodes; k++) {
-            TopTreeWalkNode tw;
+            TopTreeWalkNode &tw = g_top_walk[(size_t) k];
             int nxt, sib;
             if(hnodes && k < hnum) {
                 const ModeBHostNode &hn = hnodes[k];
@@ -1598,190 +1169,65 @@ void build_now(int usable)
             }
             tw.half_enclose = g_top_enclose[(size_t) k];
             tw.leaf = g_map->topleaf_of(base + k, base);
-            tw.next_rel = (tw.leaf < 0 && nxt >= base && nxt < base + NTopnodes) ? (nxt - base) : -1;
+            tw.next_rel = (nxt >= base && nxt < base + NTopnodes) ? (nxt - base) : -1;
             tw.sib_rel  = (sib >= base && sib < base + NTopnodes) ? (sib - base) : -1;
-            if(compare_walk) {
-                const auto &old = g_top_walk[(size_t)k];
-                geometry_changed |= old.half_len != tw.half_len || old.half_enclose != tw.half_enclose || old.leaf != tw.leaf ||
-                    old.next_rel != tw.next_rel || old.sib_rel != tw.sib_rel ||
-                    !std::equal(old.center, old.center + 3, tw.center);
-            }
-            g_top_walk[(size_t)k] = tw;
         }
-        same_geometry = !geometry_changed;
-        if(!same_geometry) {clear_reuse_history();}
 #ifdef _OPENMP
-        per_thread.resize(omp_get_max_threads());
+        std::vector<std::vector<SourceReachEntry>> per_thread(omp_get_max_threads());
 #else
-        per_thread.resize(1);
+        std::vector<std::vector<SourceReachEntry>> per_thread(1);
 #endif
-        dirty.resize((size_t)NTopleaves, 0);
-        for(const auto &own : g_own) {dirty[own.leaf] = 1;}
-        const size_t metadata = g_own.size() *
-                                (sizeof(SourceReachCertificate) + sizeof(SourceReachCacheCandidate));
-        const size_t owner_bytes = (size_t)NTopleaves * sizeof(int);
-        if(metadata + owner_bytes <= SRM_CACHE_BYTES) {
-            size_t used = g_certificates.capacity() * sizeof(SourceReachCertificate) + owner_bytes;
-            if(metadata + used > SRM_CACHE_BYTES) {
-                g_coverage_complete = false;
-                std::vector<SourceReachCertificate>().swap(g_certificates);
-                used = owner_bytes;
-            }
-            for(const auto &cert : g_certificates) {used += certificate_payload_bytes(cert);}
-            for(auto it = g_certificates.rbegin(); metadata + used > SRM_CACHE_BYTES; ++it) {
-                used -= certificate_payload_bytes(*it);
-                if(it->members >= 0) {g_coverage_complete = false;}
-                retire_certificate(*it);
-            }
-            try {
-                certs.resize(g_own.size());
-                candidates.resize(g_own.size());
-                for(size_t i = 0; i < certs.size(); i++) {certs[i].leaf = g_own[i].leaf;}
-                if(g_exchange_owners.empty()) {g_exchange_owners.resize(NTopleaves);}
-            } catch(const std::bad_alloc &) {
-                std::vector<SourceReachCertificate>().swap(certs);
-                clear_reuse_history();
-                same_geometry = false;
-            }
-        } else {
-            clear_reuse_history();
-            same_geometry = false;
-        }
-        if(!g_coverage_complete) {
-            ++g_coverage_generation;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(g_covered_capacity >= 8192)
-#endif
-            for(int i = 0; i < g_covered_capacity; ++i) {g_covered[i] = -1.0f;}
-        }
         std::vector<unsigned char> aborted(g_own.size(), 0);
         if(time_split) {t_top_done = MPI_Wtime();}
-        const int lists = build_own_lists(per_thread, hv, aborted, t_wall0, t_stage_done, certs, candidates, dirty);
+        const int lists = build_own_lists(per_thread, hv, aborted, t_wall0, t_stage_done);
         if(time_split) {t_lists_done = MPI_Wtime();}
+        /* Retain the replicated top-tree walk: the GPU sender uploads this
+         * exact build snapshot and caches it by the generation tuple. */
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
-        for(size_t i = 0; i < aborted.size(); i++) {
-            if(aborted[i]) {aborted_ids.push_back(g_own[i].leaf);}
-        }
-    } catch(const std::bad_alloc &) {ok = 0;}
-
-    /* The previous committed receive table is the base. All ranks choose the
-     * same mode and publish together, so no per-entry sequence number is needed. */
-    bool delta = false;
-    if(had_delta_base) {
-        int ready = ok == 2 && same_geometry && !g_off_vol_censored && !g_cur_vol_censored, ready_all = 0;
-        MPI_Allreduce(&ready, &ready_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        delta = ready_all != 0;
-    }
-    const long long reuse_leaves = std::count(dirty.begin(), dirty.end(), 0) -
-                                   (dirty.empty() ? 0 : (long long)NTopleaves - (long long)g_own.size());
-    if(delta) {
-        MPI_Allreduce(MPI_IN_PLACE, dirty.data(), NTopleaves, MPI_UNSIGNED_CHAR, MPI_MAX, MPI_COMM_WORLD);
-        long long changed = 0;
-        for(int t = 0; t < NTopleaves; ++t) {
-            changed += dirty[t] || g_exchange_owners[t] != DomainTask[t];
-        }
-        delta = changed * 4 <= NTopleaves;
-    }
-    long long full_send_entries = 0;
-
-    auto send_entry = [&](const SourceReachEntry &e) {
-        return !delta || dirty[e.t_leaf] || g_exchange_owners[e.u_leaf] != DomainTask[e.u_leaf];
-    };
-    try {
         if(ok >= 2) {
-            if(!delta) {clear_receive_history();}
-            const int nthr = (int)per_thread.size();
-            std::vector<int> moved_destinations;
-            if(same_geometry) {
-                for(int u = 0; u < NTopleaves; ++u) {
-                    if(g_exchange_owners[u] != DomainTask[u]) {moved_destinations.push_back(u);}
-                }
-            }
-            auto visit_entries = [&](int tid, bool count_full, auto &&visit) {
-                long long full_count = 0;
-                for(const auto &e : per_thread[tid]) {
-                    if(send_entry(e)) {visit(e);}
-                    ++full_count;
-                }
-                for(size_t s = (size_t)tid; s < certs.size(); s += (size_t)nthr) {
-                    auto &cert = certs[s];
-                    if(!cert.reused) {continue;}
-                    if(delta && !dirty[cert.leaf] && (moved_destinations.empty() || moved_destinations.size() < cert.n_entries)) {
-                        for(int u : moved_destinations) {
-                            const auto *begin = cert.entries.get(), *end = begin + cert.n_entries;
-                            const auto *entry = std::lower_bound(begin, end, u,
-                                [](const SourceReachEntry &e, int leaf) {return e.u_leaf < leaf;});
-                            if(entry == end || entry->u_leaf != u) {continue;}
-                            if(DomainTask[u] != ThisTask) {visit(*entry);}
-                            if(count_full) {
-                                if(DomainTask[u] == ThisTask) {--cert.remote_entries;}
-                                else if(g_exchange_owners[u] == ThisTask) {++cert.remote_entries;}
-                            }
-                        }
-                    } else if(cert.n_entries) {
-                        size_t remote = 0;
-                        for(size_t i = 0; i < cert.n_entries; ++i) {
-                            const auto &e = cert.entries[i];
-                            if(DomainTask[e.u_leaf] == ThisTask) {continue;}
-                            ++remote;
-                            if(send_entry(e)) {visit(e);}
-                        }
-                        if(count_full) {cert.remote_entries = remote;}
-                    }
-                    full_count += cert.remote_entries;
-                }
-                return full_count;
-            };
-            /* Count and scatter exact and cached entries directly into MPI buckets.
-             * Logical workers own disjoint cursors even if the OpenMP team shrinks. */
-            std::vector<long long> per_thr_dest((size_t)nthr * (size_t)NTask, 0);
+            for(size_t s = 0; s < g_own.size(); s++) {if(aborted[s]) {aborted_ids.push_back(g_own[s].leaf);}}
+            const int nthr = (int) per_thread.size();
+            size_t total = 0;
+            for(int tid = 0; tid < nthr; tid++) {total += per_thread[tid].size();}
+            /* Count destination buckets per thread in parallel and scatter directly into outgoing
+             * (avoids both the intermediate `sent` copy and single-threaded destination packing). */
+            std::vector<long long> per_thr_dest((size_t) nthr * (size_t) NTask, 0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static, 1) if(nthr > 1) reduction(+:full_send_entries)
+#pragma omp parallel for schedule(static) if(total >= 4096 && nthr > 1)
 #endif
             for(int tid = 0; tid < nthr; tid++) {
-                long long *counts = &per_thr_dest[(size_t)tid * (size_t)NTask];
-                full_send_entries += visit_entries(tid, true, [&](const SourceReachEntry &e) {
-                    counts[DomainTask[e.u_leaf]]++;
-                });
+                long long *cnt = &per_thr_dest[(size_t) tid * (size_t) NTask];
+                for(const auto &e : per_thread[tid]) {cnt[DomainTask[e.u_leaf]]++;}
             }
-            if(full_send_entries > SRM_MAX_ENTRIES_PER_RANK) {ok = 0;}
+            std::vector<long long> per_dest(NTask, 0);
+            for(int r = 0; r < NTask; r++) {
+                long long s = 0;
+                for(int tid = 0; tid < nthr; tid++) {s += per_thr_dest[(size_t) tid * (size_t) NTask + (size_t) r];}
+                per_dest[r] = s;
+            }
             long long off = 0;
-            const long long entry_bytes = sizeof(SourceReachEntry);
-            for(int r = 0; r < NTask && ok >= 2; r++) {
-                const long long first = off;
-                for(int tid = 0; tid < nthr; tid++) {
-                    auto &count = per_thr_dest[(size_t)tid * (size_t)NTask + (size_t)r];
-                    const long long cursor = off;
-                    off += count;
-                    count = cursor;
-                }
-                if(off * entry_bytes > INT_MAX) {ok = 0; break;}
-                send_counts[r] = (int)((off - first) * entry_bytes);
-                send_offsets[r] = (int)(first * entry_bytes);
+            for(int r = 0; r < NTask; r++) {
+                if(per_dest[r] * (long long) sizeof(SourceReachEntry) > (long long) INT_MAX || off * (long long) sizeof(SourceReachEntry) > (long long) INT_MAX) {ok = 0;}
+                send_counts[r] = (int) (per_dest[r] * (long long) sizeof(SourceReachEntry));
+                send_offsets[r] = (int) (off * (long long) sizeof(SourceReachEntry));
+                off += per_dest[r];
             }
             if(ok >= 2) {
-                size_t per_thread_live_bytes = 0;
-                for(int tid = 0; tid < nthr; tid++) {
-                    per_thread_live_bytes += per_thread[tid].capacity() * sizeof(SourceReachEntry);
+                outgoing.resize(total);
+                std::vector<long long> thr_cursor((size_t) nthr * (size_t) NTask, 0);
+                long long run_off = 0;
+                for(int r = 0; r < NTask; r++) {
+                    for(int tid = 0; tid < nthr; tid++) {
+                        thr_cursor[(size_t) tid * (size_t) NTask + (size_t) r] = run_off;
+                        run_off += per_thr_dest[(size_t) tid * (size_t) NTask + (size_t) r];
+                    }
                 }
-                const size_t out_bytes = (size_t)off * sizeof(SourceReachEntry);
-                if(g_exchange_budget.reserved > SRM_EXCHANGE_BYTES
-                   || g_exchange_budget.used > SRM_EXCHANGE_BYTES - g_exchange_budget.reserved
-                   || per_thread_live_bytes > SRM_EXCHANGE_BYTES - g_exchange_budget.reserved - g_exchange_budget.used
-                   || out_bytes > SRM_EXCHANGE_BYTES - g_exchange_budget.reserved - g_exchange_budget.used - per_thread_live_bytes) {
-                    ok = 0;
-                }
-            }
-            if(ok >= 2) {
-                outgoing.resize((size_t)off);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static, 1) if(off >= 4096 && nthr > 1)
+#pragma omp parallel for schedule(static) if(total >= 4096 && nthr > 1)
 #endif
                 for(int tid = 0; tid < nthr; tid++) {
-                    long long *cursor = &per_thr_dest[(size_t)tid * (size_t)NTask];
-                    visit_entries(tid, false, [&](const SourceReachEntry &e) {
-                        outgoing[cursor[DomainTask[e.u_leaf]]++] = e;
-                    });
+                    long long *cur = &thr_cursor[(size_t) tid * (size_t) NTask];
+                    for(const auto &e : per_thread[tid]) {outgoing[cur[DomainTask[e.u_leaf]]++] = e;}
                     std::vector<SourceReachEntry>().swap(per_thread[tid]);
                 }
             }
@@ -1811,19 +1257,16 @@ void build_now(int usable)
     for(int r = 0; r < NTask; r++) {
         if(r != ThisTask && (send_counts[r] > 0 || recv_counts[r] > 0)) {local_active_peers++;}
     }
-    std::pmr::vector<MPI_Request> p2p_reqs(&g_exchange_budget);
-    ReachBucket incoming(&g_exchange_budget);
+    std::vector<MPI_Request> p2p_reqs;
     try {
-        if(ok == 2) {
-            if(recv_bytes / (long long)sizeof(SourceReachEntry) > SRM_MAX_ENTRIES_PER_RANK) {throw std::bad_alloc();}
-            incoming.resize((size_t)recv_bytes / sizeof(SourceReachEntry));
+        if(ok) {
+            g_recv.resize((size_t) (recv_bytes / (long long) sizeof(SourceReachEntry)));
             if(NTask > 128) {
                 const uint64_t n_reqs = gizmo_mpi_alltoallv_p2p_req_count(send_counts.data(), recv_counts.data(), 1, MPI_COMM_WORLD);
-                if(n_reqs > (uint64_t)INT_MAX) {ok = 0;}
-                else if(n_reqs > 0) {p2p_reqs.resize((size_t)n_reqs);}
+                if(n_reqs > (uint64_t) INT_MAX) {ok = 0;}
+                else if(n_reqs > 0) {p2p_reqs.resize((size_t) n_reqs);}
             }
-            if(ab_total > (long long)INT_MAX) {ok = 0;}
-            else if(ab_total > 0) {ab_all.resize((size_t)ab_total);}
+            if(ab_total > (long long) INT_MAX) {ok = 0;} else if(ab_total > 0) {ab_all.resize((size_t) ab_total);}
         }
     } catch(const std::bad_alloc &) {ok = 0;}
     /* Rank-uniform vote on both build status (min ok) and exchange density (max active peers)
@@ -1843,34 +1286,135 @@ void build_now(int usable)
         }
         if(ThisTask == 0) {printf("source-reach map: %lld top leaves left on the node bound (lists to more than %lld leaves)\n", ab_total, SRM_BUILD_MAX_DESTS_PER_LEAF); fflush(stdout);}
     }
-
     const bool use_collective = (NTask <= 128) || (max_active_peers * 4 >= NTask);
     if(use_collective) {
-        std::pmr::vector<MPI_Request>(&g_exchange_budget).swap(p2p_reqs);
+        std::vector<MPI_Request>().swap(p2p_reqs);
         MPI_Alltoallv(outgoing.data(), send_counts.data(), send_offsets.data(), MPI_BYTE,
-                      incoming.data(), recv_counts.data(), recv_offsets.data(), MPI_BYTE, MPI_COMM_WORLD);
+                      g_recv.data(), recv_counts.data(), recv_offsets.data(), MPI_BYTE, MPI_COMM_WORLD);
     } else {
         gizmo_mpi_alltoallv_p2p_with_reqs(outgoing.data(), send_counts.data(), send_offsets.data(),
-                                          incoming.data(), recv_counts.data(), recv_offsets.data(),
+                                          g_recv.data(), recv_counts.data(), recv_offsets.data(),
                                           1, MPI_COMM_WORLD,
                                           p2p_reqs.empty() ? NULL : p2p_reqs.data(), (int) p2p_reqs.size());
-        std::pmr::vector<MPI_Request>(&g_exchange_budget).swap(p2p_reqs);
+        std::vector<MPI_Request>().swap(p2p_reqs);
     }
-    ReachBucket(&g_exchange_budget).swap(outgoing);
-    try {
-        replace_receive_buckets(incoming, dirty, delta);
-    } catch(const std::bad_alloc &) {ok = 0;}
-    MPI_Allreduce(&ok, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    if(ok_all < 2) {build_failed(ok_all, t_call); return;}
-    if(!g_exchange_owners.empty()) {
-        if(same_geometry && !std::equal(g_exchange_owners.begin(), g_exchange_owners.end(), DomainTask)) {
-            ++g_snapshot_static_gen;
+    std::vector<SourceReachEntry>().swap(outgoing);
+    {
+        const size_t n_recv = g_recv.size();
+        const int n_own = (int) g_own.size();
+        bool bucketed = false;
+        if(n_recv >= 4096 && n_own > 0 && NTopleaves > 0) {
+            try {
+                /* O(N) bucket scatter by own-leaf slot (reusing g_leaf_to_own_slot) + parallel per-leaf sort by t_leaf. */
+                const std::vector<int> &leaf_slot = g_leaf_to_own_slot;
+                std::vector<long long> bcnt((size_t) n_own, 0);
+                long long acc = 0;
+                std::vector<SourceReachEntry> sorted_recv;
+#ifdef _OPENMP
+                const int nthr_b = omp_get_max_threads();
+                if(n_recv >= 16384 && nthr_b > 1 && (size_t) nthr_b * (size_t) n_own <= (1ULL << 20)) {
+                    /* Fixed logical chunk partition (nchunks == nthr_b): pass 1 counts per chunk, the
+                     * serial prefix sum assigns disjoint per-(chunk, slot) write cursors outside the
+                     * parallel region, and pass 2 scatters with identical chunk boundaries (immune to
+                     * OpenMP team-size variation and outer-accumulator miscompilation in omp single). */
+                    const int nchunks = nthr_b;
+                    std::vector<long long> thr_cnt((size_t) nchunks * (size_t) n_own, 0);
+                    std::vector<long long> thr_cur((size_t) nchunks * (size_t) n_own, 0);
+#pragma omp parallel for schedule(static, 1) num_threads(nchunks)
+                    for(int c = 0; c < nchunks; c++) {
+                        const size_t i0 = (n_recv * (size_t) c) / (size_t) nchunks;
+                        const size_t i1 = (n_recv * (size_t) (c + 1)) / (size_t) nchunks;
+                        long long *lc = &thr_cnt[(size_t) c * (size_t) n_own];
+                        for(size_t i = i0; i < i1; i++) {
+                            const int ul = g_recv[i].u_leaf;
+                            if(ul >= 0 && ul < NTopleaves) {
+                                const int s = leaf_slot[ul];
+                                if(s >= 0) {lc[s]++;}
+                            }
+                        }
+                    }
+                    for(int s = 0; s < n_own; s++) {
+                        g_own[s].recv_first = acc;
+                        for(int c = 0; c < nchunks; c++) {
+                            thr_cur[(size_t) c * (size_t) n_own + (size_t) s] = acc;
+                            acc += thr_cnt[(size_t) c * (size_t) n_own + (size_t) s];
+                        }
+                        g_own[s].recv_end = acc;
+                    }
+                    sorted_recv.resize((size_t) acc);
+#pragma omp parallel for schedule(static, 1) num_threads(nchunks)
+                    for(int c = 0; c < nchunks; c++) {
+                        const size_t i0 = (n_recv * (size_t) c) / (size_t) nchunks;
+                        const size_t i1 = (n_recv * (size_t) (c + 1)) / (size_t) nchunks;
+                        long long *lcur = &thr_cur[(size_t) c * (size_t) n_own];
+                        for(size_t i = i0; i < i1; i++) {
+                            const int ul = g_recv[i].u_leaf;
+                            if(ul >= 0 && ul < NTopleaves) {
+                                const int s = leaf_slot[ul];
+                                if(s >= 0) {sorted_recv[(size_t) (lcur[s]++)] = g_recv[i];}
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    const int threaded_atomic = (n_recv >= 16384) ? 1 : 0;
+                    (void) threaded_atomic;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(threaded_atomic)
+#endif
+                    for(long long i = 0; i < (long long) n_recv; i++) {
+                        const int ul = g_recv[(size_t) i].u_leaf;
+                        if(ul >= 0 && ul < NTopleaves) {
+                            const int s = leaf_slot[(size_t) ul];
+                            if(s >= 0) {__atomic_fetch_add(&bcnt[(size_t) s], 1LL, __ATOMIC_RELAXED);}
+                        }
+                    }
+                    for(int s = 0; s < n_own; s++) {
+                        g_own[s].recv_first = acc;
+                        acc += bcnt[(size_t) s];
+                        bcnt[(size_t) s] = g_own[s].recv_first;   /* now the slot's cursor */
+                        g_own[s].recv_end = acc;
+                    }
+                    sorted_recv.resize((size_t) acc);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(threaded_atomic)
+#endif
+                    for(long long i = 0; i < (long long) n_recv; i++) {
+                        const int ul = g_recv[(size_t) i].u_leaf;
+                        if(ul >= 0 && ul < NTopleaves) {
+                            const int s = leaf_slot[(size_t) ul];
+                            if(s >= 0) {sorted_recv[(size_t) __atomic_fetch_add(&bcnt[(size_t) s], 1LL, __ATOMIC_RELAXED)] = g_recv[(size_t) i];}
+                        }
+                    }
+                }
+                g_recv.swap(sorted_recv);
+                std::vector<SourceReachEntry>().swap(sorted_recv);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+                for(int s = 0; s < n_own; s++) {
+                    const long long f = g_own[s].recv_first, e = g_own[s].recv_end;
+                    if(e - f > 1) {
+                        std::sort(g_recv.begin() + f, g_recv.begin() + e,
+                                  [](const SourceReachEntry &a, const SourceReachEntry &b) {return a.t_leaf < b.t_leaf;});
+                    }
+                }
+                bucketed = true;
+            } catch(const std::bad_alloc &) {
+                bucketed = false;
+            }
         }
-        std::copy(DomainTask, DomainTask + NTopleaves, g_exchange_owners.begin());
-        g_certificates.swap(certs);
-        g_coverage_complete = std::all_of(g_certificates.begin(), g_certificates.end(),
-            [](const SourceReachCertificate &cert) {return cert.members >= 0;});
-        g_cache_geometry = geometry;
+        if(!bucketed) {
+            std::sort(g_recv.begin(), g_recv.end(), by_u_then_t);
+            long long a = 0;
+            for(auto &own : g_own) {
+                while(a < (long long) g_recv.size() && g_recv[a].u_leaf < own.leaf) {a++;}
+                own.recv_first = a;
+                while(a < (long long) g_recv.size() && g_recv[a].u_leaf == own.leaf) {a++;}
+                own.recv_end = a;
+            }
+        }
     }
     if(!g_map_this_tree && g_n_tree > 0) {
         /* This tree ran unmapped up to its first successful map build: commit its
@@ -1880,37 +1424,22 @@ void build_now(int usable)
         g_off_vol_censored = g_cur_vol_censored; g_cur_vol_censored = 0;
     }
     g_valid = 1;
-    g_snapshot_spans_valid = false;
-    g_reverse_built = false;
-    __atomic_add_fetch(&g_stale_epoch, (uint64_t)1, __ATOMIC_RELEASE);
     g_build_gen++;
     g_split_prep_cache.valid = 0;
     g_build_hmax_gen = force_hmax_refresh_generation();
     g_e_fresh = -1; g_E_decay = 0;
     const double t_build = MPI_Wtime() - t_call;
     g_b_local = g_map_this_tree ? g_b_local + t_build : t_build;   /* every map build of this tree (moment refreshes too) */
-    double build_vote[2] = {g_b_local, g_exchange_owners.empty() ? 1.0 : 0.0}, build_all[2];
-    MPI_Allreduce(build_vote, build_all, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    g_B_all = build_all[0];
-    if(build_all[1] > 0) {
-        clear_reuse_history();
-        g_recv_destinations.clear();
-    } else {g_have_delta_base = true;}
+    double b_all = g_b_local;
+    MPI_Allreduce(&g_b_local, &b_all, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    g_B_all = b_all;
     g_b_dirty = 0;
     g_map_this_tree = 1;
     if(time_split) {
         static unsigned long long builds = 0;
         static double view_ensure = 0, vote = 0, cov_reset = 0, top_walk = 0;
         static double stage_p = 0, own_lists = 0, pack_alltoallv = 0;
-        static unsigned long long reuse_total = 0, dirty_total = 0, delta_builds = 0, full_builds = 0;
-        static unsigned long long sent_bytes = 0, full_bytes = 0;
         ++builds;
-        reuse_total += reuse_leaves;
-        dirty_total += g_own.size() - (size_t)reuse_leaves;
-        delta_builds += delta;
-        full_builds += !delta;
-        for(int count : send_counts) {sent_bytes += (unsigned long long)count;}
-        full_bytes += (unsigned long long)full_send_entries * sizeof(SourceReachEntry);
         view_ensure += t_view_done - t_call;
         vote += t_vote_done - t_view_done;
         cov_reset += t_cov_done - t_vote_done;
@@ -1920,11 +1449,8 @@ void build_now(int usable)
         pack_alltoallv += MPI_Wtime() - t_lists_done;
         if(builds == 1 || builds % 20 == 0) {
             printf("..srm_build_split builds=%llu view_ensure=%.6f vote=%.6f cov_reset=%.6f top_walk=%.6f "
-                   "stage_p=%.6f own_lists=%.6f pack_alltoallv=%.6f (cumulative seconds) "
-                   "reuse_leaves=%llu dirty_leaves=%llu delta_builds=%llu full_builds=%llu "
-                   "sent_bytes=%llu full_bytes=%llu\n",
-                   builds, view_ensure, vote, cov_reset, top_walk, stage_p, own_lists, pack_alltoallv,
-                   reuse_total, dirty_total, delta_builds, full_builds, sent_bytes, full_bytes);
+                   "stage_p=%.6f own_lists=%.6f pack_alltoallv=%.6f (cumulative seconds)\n",
+                   builds, view_ensure, vote, cov_reset, top_walk, stage_p, own_lists, pack_alltoallv);
         }
     }
 }
@@ -1933,25 +1459,6 @@ void build_now(int usable)
 
 /* a tree build starts here, or the tree is freed: only a completed build or moment refresh re-arms the deferred build */
 void source_reach_map_invalidate(void) {g_valid = 0; g_build_gen++; g_split_prep_cache.valid = 0; g_tree_ti = -1; g_t_tree0 = MPI_Wtime();}
-
-
-void source_reach_map_invalidate_geometry()
-{
-    source_reach_map_invalidate();
-    release_all();
-}
-
-void source_reach_map_light_owners_changed()
-{
-    for(auto &cert : g_certificates) {
-        if(DomainTask[cert.leaf] != ThisTask) {
-            if(g_coverage_complete) {
-                for(int i = 0; i < cert.members; ++i) {g_covered[cert.inputs[i].slot] = -1.0f;}
-            }
-            retire_certificate(cert);
-        }
-    }
-}
 
 
 void source_reach_map_build(int usable)
@@ -2050,24 +1557,13 @@ void source_reach_map_build(int usable)
     /* Defer the map build until the first SYMMETRIC discovery (or end of hydro at this
      * All.Ti_Current): density() is ONEWAY and force_update_hmax() updates KernelRadius
      * and divVmax right after, so building pre-density would both waste a build and
-     * leave most leaves marked stale before the very first SYMMETRIC corridor walk.
-     * Keep the last committed exchange across tree publication and light repartitions. */
-    release_all(g_wanted && g_have_delta_base);
-}
-
-static bool build_active_enough()
-{
-    return All.TotNumPart > 0 &&
-           (long long)GlobNumForceUpdate * SRM_STALE_REFRESH_ACTIVE_INV_FRAC >= (long long)All.TotNumPart;
+     * leave most leaves marked stale before the very first SYMMETRIC corridor walk. */
+    release_all();
 }
 
 void source_reach_map_build_if_due(void)
 {
     if(!g_wanted || g_tree_ti != All.Ti_Current) {return;}   /* rank-uniform */
-    if(!build_active_enough()) {
-        g_tree_ti = -1;
-        return;
-    }
     if(!g_valid) {
         const double t_srm = my_second();
         const double child0_srm = CPU_ChildCharged;
@@ -2081,6 +1577,11 @@ void source_reach_map_build_if_due(void)
      * the post-density refresh opportunity. Gate the second full build on >= 5% stale top leaves so
      * a tiny-N step with a few stale leaves stays on the conservative node bound instead of rescanning. */
     if(force_hmax_refresh_generation() == g_build_hmax_gen) {return;}
+    if(All.TotNumPart <= 0 ||
+       (long long) GlobNumForceUpdate * SRM_STALE_REFRESH_ACTIVE_INV_FRAC < (long long) All.TotNumPart) {
+        g_tree_ti = -1;
+        return;
+    }
     const double t_srm = my_second();
     const double child0_srm = CPU_ChildCharged;
     int stale_local = __atomic_load_n(&g_stale_count, __ATOMIC_RELAXED);
@@ -2097,7 +1598,8 @@ void source_reach_map_build_if_due(void)
 
 void source_reach_map_drop(void)
 {
-    /* Hermite position correction invalidates the certified positions and coverage. */
+    /* Drop any cached map and disarm deferred builds at All.Ti_Current without altering
+     * the open tree's timing/gate account (e.g. after Hermite corrector rewrites P[i].Pos). */
     release_all();
     g_build_gen++;
     g_split_prep_cache.valid = 0;
@@ -2115,7 +1617,7 @@ void source_reach_map_build_if_due_no_discovery(void)
 
 double source_reach_map_cold_budget(void)
 {
-    if(g_valid || !build_active_enough() || g_tree_ti != All.Ti_Current || g_E_nogain >= 0) {return -1.0;}
+    if(g_valid || g_tree_ti != All.Ti_Current || g_E_nogain >= 0) {return -1.0;}
     return (g_b_local >= 0) ? g_b_local : g_tb_local;   /* what the map would cost: its last build, or the tree build it is part of */
 }
 
@@ -2260,10 +1762,8 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
     const double growth = divvmax_l * g_now_drift;
     if(!(widen <= (double) g_widen_allowed[leaf]) || !(growth <= (double) g_growth_allowed[leaf])) {return -1;}
     const OwnLeaf &own = g_own[query_leaf];
-    const auto &bucket = receive_bucket(own.leaf);
-    const auto e = std::lower_bound(bucket.begin(), bucket.end(), leaf,
-        [](const SourceReachEntry &entry, int source) {return entry.t_leaf < source;});
-    if(e == bucket.end() || e->t_leaf != leaf) {return 0;}
+    const SourceReachEntry *e = find_entry(g_recv, own.recv_first, own.recv_end, own.leaf, leaf, 1);
+    if(!e) {return 0;}
     return source_reach_entry_overlaps(*e, center, widen, growth, pos, type_mask, j_reach_scale);
 }
 
@@ -2487,6 +1987,7 @@ static void source_reach_build_reverse_index(const SourceReachSplitPrep &prep)
     g_reverse_built = true;
     g_reverse_spans.clear(); g_reverse_l1.clear(); g_reverse_l2.clear();
 #if !(defined(BOX_SHEARING) && BOX_SHEARING > 1)
+    constexpr size_t budget = 4u << 20;
     constexpr int fanout = SOURCE_REACH_FB_CLUSTER_FANOUT;
     size_t bytes = 0, nspan = 0, nl1 = 0, nl2 = 0;
     auto groups = [](long long n) {return (n + fanout - 1) / fanout;};
@@ -2496,7 +1997,7 @@ static void source_reach_build_reverse_index(const SourceReachSplitPrep &prep)
             if(n <= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {continue;}
             const size_t a = groups(n), b = groups(a);
             const size_t extra = sizeof(SourceReachReverseSpan) + (a + b) * sizeof(SourceReachFallbackCluster);
-            if(extra > SRM_REVERSE_COVER_BYTES - bytes) {break;}
+            if(extra > budget - bytes) {break;}
             bytes += extra;
             ++nspan; nl1 += a; nl2 += b;
         }
@@ -2509,7 +2010,7 @@ static void source_reach_build_reverse_index(const SourceReachSplitPrep &prep)
             g_reverse_spans.reserve(nspan); g_reverse_l1.reserve(nl1); g_reverse_l2.reserve(nl2);
         }
         auto entry_bounds = [&](int i, int d, double &lo, double &hi) {
-            const auto &e = g_snapshot_recv[i];
+            const auto &e = g_recv[i];
             const auto &rp = prep.remote[e.t_leaf];
             double reach = -1.0;
             for(int t = 0; t < 6; ++t) {
@@ -2589,60 +2090,14 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
     if(!source_reach_map_split_prep_is_cached(type_mask, j_reach_scale)) {return 0;}
     const SourceReachSplitPrep &prep = source_reach_map_get_split_prep(type_mask, j_reach_scale);
     if(!prep.valid || (int) prep.remote.size() != NTopleaves) {return 0;}
-    /* The existing GPU consumer uploads contiguous ranges. Materialize this
-     * compatibility view only when that consumer asks, and reuse it while the
-     * bucket contents are unchanged. Host discovery uses the buckets directly. */
-    const size_t requested[] = {
-        g_recv_entries * sizeof(SourceReachEntry),
-        g_top_walk.size() * sizeof(TopTreeWalkNode),
-        g_own.size() * sizeof(OwnLeaf),
-        g_leaf_to_own_slot.size() * sizeof(int),
-        prep.remote.size() * sizeof(SourceReachRemoteLeafPrep),
-        prep.fallback_leaves.size() * sizeof(int),
-        prep.fb_l1.size() * sizeof(SourceReachFallbackCluster),
-        prep.fb_l2.size() * sizeof(SourceReachFallbackCluster)
-    };
-    const size_t previous_reservation = g_exchange_budget.reserved;
-    size_t reservation = SRM_CACHE_BYTES + 2 * SRM_REVERSE_COVER_BYTES; /* host and device */
-    for(size_t i = 0; i < std::size(requested); ++i) {
-        reservation += std::max(requested[i], g_snapshot_mirror_capacity[i]);
-    }
-    if(g_exchange_budget.used + reservation > SRM_EXCHANGE_BYTES) {return 0;}
-    g_exchange_budget.reserved = reservation;
-    if(!g_snapshot_recv_valid) {
-        try {
-            g_snapshot_recv.reserve(g_recv_entries);
-            for(const auto &own : g_own) {
-                const auto &bucket = receive_bucket(own.leaf);
-                g_snapshot_recv.insert(g_snapshot_recv.end(), bucket.begin(), bucket.end());
-            }
-            g_snapshot_recv_valid = true;
-        } catch(const std::bad_alloc &) {
-            ReachBucket(&g_exchange_budget).swap(g_snapshot_recv);
-            g_exchange_budget.reserved = previous_reservation;
-            return 0;
-        }
-    }
-    for(size_t i = 0; i < std::size(requested); ++i) {
-        g_snapshot_mirror_capacity[i] = std::max(requested[i], g_snapshot_mirror_capacity[i]);
-    }
-    if(!g_snapshot_spans_valid) {
-        long long offset = 0;
-        for(auto &own : g_own) {
-            own.recv_first = offset;
-            offset += receive_bucket(own.leaf).size();
-            own.recv_end = offset;
-        }
-        g_snapshot_spans_valid = true;
-    }
     out->top_walk = reinterpret_cast<const SourceReachDeviceSnapshot::TopWalkNode *>(g_top_walk.data());
     out->n_top_walk = (int) g_top_walk.size();
     out->own = reinterpret_cast<const SourceReachDeviceSnapshot::OwnLeaf *>(g_own.data());
     out->n_own = (int) g_own.size();
     out->leaf_to_own_slot = g_leaf_to_own_slot.data();
     out->n_leaf_to_own_slot = (int) g_leaf_to_own_slot.size();
-    out->recv = reinterpret_cast<const SourceReachDeviceSnapshot::ReachEntry *>(g_snapshot_recv.data());
-    out->n_recv = (int64_t) g_snapshot_recv.size();
+    out->recv = reinterpret_cast<const SourceReachDeviceSnapshot::ReachEntry *>(g_recv.data());
+    out->n_recv = (int64_t) g_recv.size();
     if(!g_reverse_built) {source_reach_build_reverse_index(prep);}
     out->reverse_spans = g_reverse_spans.data();
     out->reverse_l1 = g_reverse_l1.data();
@@ -2661,7 +2116,7 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
     out->growth_allowed = g_growth_allowed.data();
     out->stale = g_stale.data();
     out->n_remote = NTopleaves;
-    out->build_gen = g_snapshot_static_gen;
+    out->build_gen = g_build_gen;
     out->stale_epoch = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
     out->bound_epoch = mode_b_tree_bound_epoch();
     out->ti_now = All.Ti_Current;
@@ -2674,7 +2129,7 @@ long long source_reach_map_own_recv_count(int query_leaf)
 {
     if(query_leaf < 0 || query_leaf >= (int) g_own.size()) {return 0;}
     const OwnLeaf &own = g_own[(size_t) query_leaf];
-    return (long long)receive_bucket(own.leaf).size();
+    return own.recv_end - own.recv_first;
 }
 
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],
@@ -2682,7 +2137,8 @@ void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query
 {
     if(!prep.valid || query_leaf < 0 || query_leaf >= (int) g_own.size()) {return;}
     const OwnLeaf &own = g_own[(size_t) query_leaf];
-    for(const auto &e : receive_bucket(own.leaf)) {
+    for(long long idx = own.recv_first; idx < own.recv_end; idx++) {
+        const SourceReachEntry &e = g_recv[(size_t) idx];
         const int leaf = e.t_leaf;
         const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t) leaf];
         if(rp.fallback || !(rp.node_h > 0.0)) {continue;}
@@ -2763,7 +2219,6 @@ int source_reach_map_member_covered(int i, double reach, double growth_rate)
 
 void source_reach_map_swap_slots(int i, int j)
 {
-    if(i != j) {g_coverage_complete = false;}
     const bool have_i = i >= 0 && i < g_covered_npart;
     const bool have_j = j >= 0 && j < g_covered_npart;
     if(have_i && have_j) {std::swap(g_covered[i], g_covered[j]);}
