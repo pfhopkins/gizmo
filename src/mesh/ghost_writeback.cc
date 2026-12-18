@@ -736,12 +736,18 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     if(!one_owner) {
         const auto count_view = HydroReverseSlice<int>(wire.counter.data(), 1);
         Kokkos::deep_copy(exec, HydroReverseHost<int>(&n_motion, 1), count_view);
+        exec.fence("hydro reverse motion count ready");
     }
-    exec.fence("hydro reverse owner commit complete");
     hydro_reverse_require(n_motion >= 0 && n_motion <= nr, "hydro reverse motion count is invalid");
     if(n_motion) {
         gpu_step_sidx_raise_motion_device(motion.list, n_motion);
-        if(!gpu_step_raise_tree_bounds(motion.list, n_motion, true)) {
+        bool bounds_drained = false;
+        const bool raised = gpu_step_raise_tree_bounds(motion.list, n_motion, true, bounds_drained);
+        // Both device bounds consumers use the default execution space. For a
+        // known count its fence also drains the owner commit. Early returns
+        // still need a drain before host fallback or reuse of receive storage.
+        if(one_owner && !bounds_drained) {exec.fence("hydro reverse owner commit complete");}
+        if(!raised) {
             std::vector<int> owners(n_motion);
             hydro_reverse_require(gizmo_gpu_copy_from_device_staged(owners.data(), motion.list,
                                                                     (size_t)n_motion * sizeof(int)),

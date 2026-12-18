@@ -1616,7 +1616,19 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     using namespace particle_arena;
     const FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_HYDRO_ACCUM)
                           | fields(FG_THERM_COOL) | fields(FG_RT);
-    auto phase = device_begin(reads, fields(FG_TIMEBIN), "step_timestep_propose");
+    constexpr FieldMask tidal_reads =
+#if defined(TIDAL_TIMESTEP_CRITERION) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)
+        fields(FG_TIDAL);
+#else
+        0;
+#endif
+    constexpr FieldMask tidal_writes =
+#if defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) || (defined(TIDAL_TIMESTEP_CRITERION) && defined(ADAPTIVE_TREEFORCE_UPDATE))
+        fields(FG_TIDAL);
+#else
+        0;
+#endif
+    auto phase = device_begin(reads | tidal_reads, fields(FG_TIMEBIN) | tidal_writes, "step_timestep_propose");
     auto *pp = phase.p;
     auto *cell = phase.cell;
     const integertime now = All.Ti_Current;
@@ -1663,14 +1675,19 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 #if (defined(GIZMO_TIMESTEP_STELLAR_AGE) || (defined(GALSF) && !defined(CHIMES))) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
             host_physics |= is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0;
 #endif
+            // Host accounting uses the previous step's transport limit and
+            // dilation. Sample them before proposing, then charge only a
+            // successful row so exception replay can record its own work.
+            const bool gas = pp[i].Type == 0;
+            const float gas_work = gas && !host_physics ? (float)domain_gas_work_weight_core(i, pp, cell) : 0.f;
             double aphys;
             const integertime raw = host_physics ? -1 : timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
             if(raw < 0) {
                 exception_slots[Kokkos::atomic_fetch_add(&result->host_proposals, 1)] = {j, i};
                 return;
             }
-            if(pp[i].Type == 0) {
-                cell[i].HydroWorkEstimate += (float)domain_gas_work_weight_core(i, pp, cell);
+            if(gas) {
+                cell[i].HydroWorkEstimate += gas_work;
                 cell[i].MinHydroWorkBin = min_work_bin(cell[i].MinHydroWorkBin, (signed char)pp[i].TimeBin);
             }
 #if defined(GALSF) && !defined(CHIMES) && defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
@@ -1792,239 +1809,6 @@ static char *acquire_gather_dev_buf(size_t need_bytes, bool &transient, const ch
     char *nb = (char *) gizmo_gpu_alloc_device(need_bytes, label);
     transient = (nb != NULL);
     return nb;
-}
-
-bool gpu_timestep_assignment_takes(long count)
-{
-#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
-#ifdef IO_GRADUAL_SNAPSHOT_RESTART
-    if(RestartFlag == 2 && All.Ti_Current == 0) {return false;}
-#endif
-    return gpu_domain_takes(count);
-#else
-    (void) count;
-    return false;
-#endif
-}
-
-bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving)
-{
-#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
-    const size_t bytes = (size_t) count * sizeof(TimestepBinEntry);
-    if(!gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-    auto active = scan_active_indices(count, "timestep_active_indices");
-    if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "timestep_bins"), gizmo_gpu_free_device);
-    if(!output) {return false;}
-    const int *indices = static_cast<const int *>(active.get());
-    auto *bins_out = static_cast<TimestepBinEntry *>(output.get());
-    static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
-    ActiveBins active_bins{0};
-    for(int bin = 0; bin < TIMEBINS; ++bin) {
-        if(TimeBinActive[bin]) {active_bins.mask |= uint64_t(1) << bin;}
-    }
-    particle_data *pp = P;
-    gas_cell_data *cell = CellP;
-    const integertime now = All.Ti_Current;
-    bool assigned = false;
-    try {
-        Kokkos::parallel_for("gpu_timestep_assign", count, KOKKOS_LAMBDA(int j) {
-            const int i = indices[j];
-            /* These particles need the host-only anchor or sink limits. */
-            bool uses_host_physics = false;
-#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-            uses_host_physics |= (pp[i].Type == 3);
-#endif
-#ifdef SINK_PARTICLES
-            uses_host_physics |= (pp[i].Type == 5);
-#endif
-#if defined(GIZMO_TIMESTEP_STELLAR_AGE) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
-            uses_host_physics |= is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0;
-#endif
-            if(uses_host_physics) {bins_out[j] = {-1, 0, 0}; return;}
-            double aphys;
-            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
-            bins_out[j] = raw < 0 ? TimestepBinEntry{-1, 0, 0}
-                                  : timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
-        });
-        Kokkos::fence("gpu_timestep_assign");
-        assigned = !gizmo_gpu_check_last_error("gpu_timestep_assign", count)
-                   && gizmo_gpu_copy_from_device_staged(steps, bins_out, bytes);
-    } catch(...) {
-        scan_recover("gpu_timestep_assign");
-    }
-    if(!assigned) {
-        /* The kernel has already updated particle fields in place. Request a
-         * controlled stop and do not reassign successful particles on the host. */
-        gizmo_request_controlled_stop(90001005, "GPU timestep assignment result transfer failed",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        for(int j = 0; j < count; ++j) {
-            const particle_data &p = P[ActiveParticleList[j]];
-            steps[j] = {p.dt_step, p.TimeBin, 0};
-        }
-    }
-    return true;
-#else
-    (void) steps; (void) count; (void) dt_displacement; (void) dt_turb_driving;
-    return false;
-#endif
-}
-
-/* Fused in-place GPU timestep assignment for device-resident HBM storage:
- * records gas HydroWorkEstimate, computes new bin/dt_step, updates P[i].{TimeBin,Ti_begstep,dt_step}
- * directly in HBM, and stably compacts ONLY particles that changed TimeBin or require host-only
- * physics (sinks, young stars, nuclear-zoom targets), avoiding O(N_active) host-fabric sweeps. */
-bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_turb_driving,
-                                 TimestepChangeEvent **events_out, int *n_events_out,
-                                 int *flags_out)
-{
-    if(events_out)   {*events_out = nullptr;}
-    if(n_events_out) {*n_events_out = 0;}
-    if(flags_out)    {*flags_out = 0;}
-#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
-    if(count <= 0) {return true;}
-    if(!events_out || !n_events_out || !flags_out || !P) {return false;}
-    const size_t idx_b = (size_t) count * sizeof(int);
-    const size_t ev_b  = (size_t) count * sizeof(TimestepChangeEvent);
-    const size_t flg_b = (size_t) count * sizeof(unsigned char);
-    if(!gizmo_device_has_room(idx_b + 2u * ev_b + flg_b + 64u, 0.5)) {return false;}
-
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-    auto active = scan_active_indices(count, "timestep_inplace_act");
-    if(!active) {return false;}
-    DeviceBuffer d_tmp_buf(gizmo_gpu_alloc_device(ev_b, "timestep_ev_tmp"), gizmo_gpu_free_device);
-    DeviceBuffer d_out_buf(d_tmp_buf ? gizmo_gpu_alloc_device(ev_b, "timestep_ev_out") : nullptr, gizmo_gpu_free_device);
-    DeviceBuffer d_need_buf(d_out_buf ? gizmo_gpu_alloc_device(flg_b, "timestep_ev_need") : nullptr, gizmo_gpu_free_device);
-    DeviceBuffer d_meta_buf(d_need_buf ? gizmo_gpu_alloc_device(2u * sizeof(int), "timestep_ev_meta") : nullptr, gizmo_gpu_free_device);
-    if(!d_meta_buf) {return false;}
-
-    static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
-    ActiveBins active_bins{0};
-    for(int bin = 0; bin < TIMEBINS; ++bin) {
-        if(TimeBinActive[bin]) {active_bins.mask |= uint64_t(1) << bin;}
-    }
-
-    const int *indices = static_cast<const int *>(active.get());
-    TimestepChangeEvent *d_tmp = static_cast<TimestepChangeEvent *>(d_tmp_buf.get());
-    TimestepChangeEvent *d_out = static_cast<TimestepChangeEvent *>(d_out_buf.get());
-    unsigned char *d_need      = static_cast<unsigned char *>(d_need_buf.get());
-    int *d_meta                = static_cast<int *>(d_meta_buf.get());
-    particle_data *pp = P;
-    gas_cell_data *cell = CellP;
-    const integertime now = All.Ti_Current;
-    const Kokkos::DefaultExecutionSpace exec;
-    int h_meta[2] = {0, 0}; /* [0]=n_events, [1]=flags */
-    bool launched = false;
-    bool ok = false;
-    TimestepChangeEvent *h_events = nullptr;
-
-    try {
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_meta, 2),
-                          0);
-        launched = true;
-        Kokkos::parallel_for("gpu_timestep_assign_inplace", Kokkos::RangePolicy<>(exec, 0, count),
-                             KOKKOS_LAMBDA(const int j) {
-            const int i = indices[j];
-            bool uses_host_physics = false;
-#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-            uses_host_physics |= (pp[i].Type == 3);
-#endif
-#ifdef SINK_PARTICLES
-            uses_host_physics |= (pp[i].Type == 5);
-#endif
-#if (defined(GIZMO_TIMESTEP_STELLAR_AGE) || (defined(GALSF) && !defined(CHIMES))) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
-            uses_host_physics |= is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0;
-#endif
-            if(uses_host_physics) {
-                d_need[j] = 1;
-                d_tmp[j] = {i, -1, -1, 0, 1, 0.0};
-                return;
-            }
-            if(pp[i].Type == 0) {
-                cell[i].HydroWorkEstimate += (float) domain_gas_work_weight_core(i, pp, cell);
-                cell[i].MinHydroWorkBin = min_work_bin(cell[i].MinHydroWorkBin, (signed char) pp[i].TimeBin);
-            }
-#if defined(GALSF) && !defined(CHIMES) && defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
-            else if(is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0) {
-                const double star_age = evaluate_stellar_age_Gyr_core(i, pp);
-                const double weight = (star_age > 0.1) ? 3.125 : ((star_age > 0.035) ? 5.0 : 10.0);
-                pp[i].ExtraWorkEstimate += (float) weight;
-                pp[i].MinExtraWorkBin = min_work_bin(pp[i].MinExtraWorkBin, (signed char) pp[i].TimeBin);
-            }
-#endif
-            double aphys;
-            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
-            if(raw < 0) {
-                d_need[j] = 1;
-                d_tmp[j] = {i, -1, -1, 0, 2, 0.0};
-                return;
-            }
-            const int binold = (int) pp[i].TimeBin;
-            const TimestepBinEntry e = timestep_resolve_bin(raw, binold, now, active_bins);
-            if(e.flags != 0) {
-                Kokkos::atomic_fetch_or(&d_meta[1], e.flags);
-            }
-            if(e.bin != binold) {
-                pp[i].TimeBin = (short int) e.bin;
-                double sfr_val = 0.0;
-#ifdef GALSF
-                if(pp[i].Type == 0) {sfr_val = (double) cell[i].Sfr;}
-#endif
-                d_need[j] = 1;
-                d_tmp[j] = {i, binold, e.bin, (int) pp[i].Type, 0, sfr_val};
-            } else {
-                d_need[j] = 0;
-            }
-            pp[i].Ti_begstep += pp[i].dt_step;
-            pp[i].dt_step = e.ti;
-        });
-        Kokkos::parallel_scan("gpu_timestep_compact_events", Kokkos::RangePolicy<>(exec, 0, count),
-                              KOKKOS_LAMBDA(const int j, int &before, const bool final_pass) {
-            const int f = (int) d_need[j];
-            if(final_pass) {
-                if(f) {d_out[before] = d_tmp[j];}
-                if(j == count - 1) {d_meta[0] = before + f;}
-            }
-            before += f;
-        });
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(h_meta, 2),
-                          Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_meta, 2));
-        exec.fence("gpu_timestep_assign_inplace");
-        if(!gizmo_gpu_check_last_error("gpu_timestep_assign_inplace", count) && h_meta[0] >= 0 && h_meta[0] <= count) {
-            if(h_meta[0] > 0) {
-                h_events = (TimestepChangeEvent *) malloc((size_t) h_meta[0] * sizeof(TimestepChangeEvent));
-                if(h_events && gizmo_gpu_copy_from_device_staged(h_events, d_out, (size_t) h_meta[0] * sizeof(TimestepChangeEvent))) {
-                    ok = true;
-                }
-            } else {
-                ok = true;
-            }
-        }
-    } catch(...) {
-        scan_recover("gpu_timestep_assign_inplace");
-        ok = false;
-    }
-
-    if(!ok) {
-        free(h_events);
-        if(launched) {
-            gizmo_request_controlled_stop(90001005, "GPU in-place timestep assignment failed after launch",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            return true;
-        }
-        return false;
-    }
-    *events_out   = h_events;
-    *n_events_out = h_meta[0];
-    *flags_out    = h_meta[1];
-    return true;
-#else
-    (void) count; (void) dt_displacement; (void) dt_turb_driving;
-    return false;
-#endif
 }
 
 bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *ti_max_out)

@@ -1234,7 +1234,6 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
  * before the integer-timeline checks. Keep their full host assignment. */
 #if !defined(FORCE_EQUAL_TIMESTEPS) \
     && !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SUPER_TIMESTEP_DIFFUSION) \
-    && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) \
     && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
 #define GIZMO_TIMESTEP_DEVICE_SUPPORTED
 #endif
@@ -1534,7 +1533,11 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
     double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
 #ifdef TRANSPORT_SUBCYCLE
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    decltype(cell[p].Transport_Dt_Subcycle) transport_dt = MAX_REAL_NUMBER;
+#else
     if(pp[p].Type == 0) {cell[p].Transport_Dt_Subcycle = MAX_REAL_NUMBER;}
+#endif
 #endif
 
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
@@ -1543,7 +1546,7 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
        physical landing time of the step cannot mutate as the particle moves. Set here at entry so
        it covers every exit from this function. */
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
-    const double old_dilation = pp[p].TimestepDilationFactor;
+    const auto old_dilation = pp[p].TimestepDilationFactor;
 #endif
     pp[p].TimestepDilationFactor = timestep_live_dilation(p, pp);
 #endif
@@ -1552,6 +1555,9 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
     if(RestartFlag == 2 && All.Ti_Current == 0) {return 2;}
 #endif
 #if (SINGLE_STAR_TIMESTEPPING > 0)
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    const auto old_superstep_flag = pp[p].SuperTimestepFlag;
+#endif
     pp[p].SuperTimestepFlag = 0;
     if( (pp[p].Type == 5) && pp[p].is_in_a_binary ) // candidate: need to decide whether to use super timestepping for binaries
     {
@@ -1570,6 +1576,9 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 
 
 #if defined(SPECIAL_POINT_MOTION)
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    decltype(pp[p].Acc_Total_PrevStep) previous_accel;
+#endif
     {
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
         if(pp[p].Type != SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES)
@@ -1588,7 +1597,11 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
                 acc += cell[p].Rad_Accel;
 #endif
             }
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+            previous_accel = acc;
+#else
             pp[p].Acc_Total_PrevStep = acc;
+#endif
         }
     }
 #endif
@@ -1653,6 +1666,14 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
         dt = flag * unit_integertime_in_physical(p, pp); /* convert dloga to physical timestep  */
         ac = 2 * All.ErrTolIntAccuracy * All.cf_atime * KERNEL_CORE_SIZE * ForceSoftening_KernelRadius_P(p, pp) / (dt * dt);
         *aphys = ac;
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+#ifdef TRANSPORT_SUBCYCLE
+        if(pp[p].Type == 0) {cell[p].Transport_Dt_Subcycle = transport_dt;}
+#endif
+#ifdef SPECIAL_POINT_MOTION
+        pp[p].Acc_Total_PrevStep = previous_accel;
+#endif
+#endif
         return flag;
     }
     {double h_for_accel_dt = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius_P(p, pp);
@@ -1678,14 +1699,18 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
 
 
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    decltype(pp[p].tidal_tensor_mag_prev) tidal_mag_prev = pp[p].tidal_tensor_mag_prev;
+    decltype(pp[p].tidal_tensor_frac_change) tidal_frac_change = pp[p].tidal_tensor_frac_change;
+    decltype(pp[p].tidal_tensorps_prevstep) tidal_prevstep;
     double tidal_mag = pp[p].tidal_tensorps.frobenius_norm();
-    if(tidal_mag != pp[p].tidal_tensor_mag_prev) { /* a new tree walk measured the tensor: refresh its fractional change since the last measurement (steps that reuse the walk's force keep the last one) */
-        double tidal_mag_old = pp[p].tidal_tensor_mag_prev;
-        pp[p].tidal_tensor_frac_change = (tidal_mag_old > 0) ? fabs(tidal_mag - tidal_mag_old) / (tidal_mag + tidal_mag_old) : 0;
-        pp[p].tidal_tensor_mag_prev = tidal_mag;
+    const bool tidal_magnitude_changed = tidal_mag != tidal_mag_prev;
+    if(tidal_magnitude_changed) { /* a new tree walk measured the tensor: refresh its fractional change since the last measurement (steps that reuse the walk's force keep the last one) */
+        double tidal_mag_old = tidal_mag_prev;
+        tidal_frac_change = (tidal_mag_old > 0) ? fabs(tidal_mag - tidal_mag_old) / (tidal_mag + tidal_mag_old) : 0;
+        tidal_mag_prev = tidal_mag;
     }
-    double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(get_particle_timestep_in_physical(p, pp), dt), All.MinSizeTimestep) / (pp[p].tidal_tensor_frac_change + MIN_REAL_NUMBER);
-    if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (pp[p].tidal_tensor_mag_prev>0 && All.Time>All.TimeBegin)) {dt = DMIN(dt, dt_tidalsoft);} // use as a timestep criterion for tidal-ags-active particles
+    double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(get_particle_timestep_in_physical(p, pp), dt), All.MinSizeTimestep) / (tidal_frac_change + MIN_REAL_NUMBER);
+    if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (tidal_mag_prev>0 && All.Time>All.TimeBegin)) {dt = DMIN(dt, dt_tidalsoft);} // use as a timestep criterion for tidal-ags-active particles
     {
         double tt2 = pp[p].tidal_tensorps.frobenius_norm_sq();
         double tracett = pp[p].tidal_tensorps.trace(); /* compute numbers needed below */
@@ -1695,8 +1720,15 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
            local and is never stored back, which would apply it again on every such step */
         double zeta = 0;
         if(tidal_mag > 0) {zeta = pp[p].tidal_zeta * (-All.G*(H_eff-All.ForceSoftening[pp[p].Type])/(2.*NUMDIMS*tt2 - 0 * 8.*M_PI*tracett*(All.G*pp[p].Mass/pow(H_eff,NUMDIMS))));}
-        pp[p].tidal_tensorps_prevstep = zeta * pp[p].tidal_tensorps; /* save for next iteration in gravtree */
+        tidal_prevstep = zeta * pp[p].tidal_tensorps; /* save for next iteration in gravtree */
     }
+#ifndef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    if(tidal_magnitude_changed) {
+        pp[p].tidal_tensor_frac_change = tidal_frac_change;
+        pp[p].tidal_tensor_mag_prev = tidal_mag_prev;
+    }
+    pp[p].tidal_tensorps_prevstep = tidal_prevstep;
+#endif
 #endif
 
 
@@ -1728,7 +1760,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         dt_tidal = DMIN(dt_tidal, dt_hubble); dt_dynamical = DMIN(dt_dynamical, dt_hubble);
     }
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-    pp[p].tdyn_step_for_treeforce = dt_dynamical; // hang onto this to decide how frequently to update the treeforce
+    const decltype(pp[p].tdyn_step_for_treeforce) treeforce_step = dt_dynamical;
+#ifndef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    pp[p].tdyn_step_for_treeforce = treeforce_step;
+#endif
 #endif
 #ifdef HERMITE_INTEGRATION
     /* divide out the second-order margin, as the two-body criterion below does. After the tree-update
@@ -2111,7 +2146,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     }
                     if(dt_conduction < dt) {
 #ifdef TRANSPORT_SUBCYCLE
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                        transport_dt = DMIN(transport_dt, dt_conduction);
+#else
                         cell[p].Transport_Dt_Subcycle = DMIN(cell[p].Transport_Dt_Subcycle, dt_conduction);
+#endif
                         double dt_max_hydro = TRANSPORT_SUBCYCLE * dt_conduction;
                         if(dt_max_hydro < dt) {dt = dt_max_hydro;}
 #else
@@ -2147,7 +2186,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
                 if(dt_rad < dt) {
 #ifdef TRANSPORT_SUBCYCLE
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                    transport_dt = DMIN(transport_dt, dt_rad);
+#else
                     cell[p].Transport_Dt_Subcycle = DMIN(cell[p].Transport_Dt_Subcycle, dt_rad);
+#endif
                     /* limit hydro dt so the subcycle cap is never exceeded, while allowing subcycling speedup */
                     double dt_max_hydro = (TRANSPORT_SUBCYCLE - 0.5) * dt_rad; /* -0.5 safety margin for rounding */
                     if(dt_max_hydro < dt) {dt = dt_max_hydro;}
@@ -2373,6 +2416,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
             pp[p].TimestepDilationFactor = old_dilation;
 #endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+            pp[p].SuperTimestepFlag = old_superstep_flag;
+#endif
             return -1;
         }
 #else
@@ -2545,6 +2591,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         pp[p].TimestepDilationFactor = old_dilation;
 #endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+        pp[p].SuperTimestepFlag = old_superstep_flag;
+#endif
         return -1;  /* replay this particle on the host for the diagnostic and stop policy */
 #else
         PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
@@ -2609,6 +2658,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         pp[p].TimestepDilationFactor = old_dilation;
 #endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+        pp[p].SuperTimestepFlag = old_superstep_flag;
+#endif
         return -1;
 #else
         printf("\nError: A timestep of size zero was assigned on the integer timeline. Code must stop.\n"
@@ -2627,6 +2679,26 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
     }
 
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    /* Negative proposals are replayed on the original row. Publish only after
+       all host-only criteria and integer-timeline checks have accepted it. */
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    if(tidal_magnitude_changed) {
+        pp[p].tidal_tensor_frac_change = tidal_frac_change;
+        pp[p].tidal_tensor_mag_prev = tidal_mag_prev;
+    }
+    pp[p].tidal_tensorps_prevstep = tidal_prevstep;
+#endif
+#if defined(TIDAL_TIMESTEP_CRITERION) && defined(ADAPTIVE_TREEFORCE_UPDATE)
+    pp[p].tdyn_step_for_treeforce = treeforce_step;
+#endif
+#ifdef TRANSPORT_SUBCYCLE
+    if(pp[p].Type == 0) {cell[p].Transport_Dt_Subcycle = transport_dt;}
+#endif
+#ifdef SPECIAL_POINT_MOTION
+    pp[p].Acc_Total_PrevStep = previous_accel;
+#endif
+#endif
     return ti_step;
 }
 

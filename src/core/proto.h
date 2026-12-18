@@ -1148,12 +1148,6 @@ void gpu_timestep_release();
 bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_displacement,
                          integertime min_step, integertime max_step);
 TimestepBinEntry host_timestep_proposal(int i, integertime min_step, integertime max_step);
-struct TimestepChangeEvent {int idx; int binold; int bin; int type; int host_fallback; double sfr;};
-bool gpu_timestep_assignment_takes(long count);
-bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving = 0.0);
-bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_turb_driving,
-                                 TimestepChangeEvent **events_out, int *n_events_out,
-                                 int *flags_out);
 bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *ti_max_out);
 /* Compact inputs for host hmax updates on a lazily drifted tree. */
 struct GpuHmaxParticle {

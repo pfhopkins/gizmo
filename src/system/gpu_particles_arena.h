@@ -292,7 +292,7 @@ void gpu_particles_arena_prefetch_ranges_both(int p_start, int p_count, int gas_
 namespace particle_arena {
 
 enum FieldGroup : std::uint8_t {
-    FG_GEOM, FG_TIMEBIN, FG_HYDRO_PRIM, FG_GRAD, FG_HYDRO_ACCUM, FG_THERM_COOL, FG_RT, FG_SINK, FG_STELLAR,
+    FG_GEOM, FG_TIMEBIN, FG_HYDRO_PRIM, FG_GRAD, FG_HYDRO_ACCUM, FG_THERM_COOL, FG_RT, FG_SINK, FG_STELLAR, FG_TIDAL,
     FG_COLD_ALL
 };
 using FieldMask = std::uint16_t;

@@ -80,6 +80,16 @@ constexpr Member members[] = {
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     PMEMBER(FG_GEOM, AGS_KernelRadius),
 #endif
+#if defined(TIDAL_TIMESTEP_CRITERION) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)
+    PMEMBER(FG_TIDAL, tidal_tensorps),
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    PMEMBER(FG_TIDAL, tidal_zeta), PMEMBER(FG_TIDAL, tidal_tensor_mag_prev),
+    PMEMBER(FG_TIDAL, tidal_tensor_frac_change), PMEMBER(FG_TIDAL, tidal_tensorps_prevstep),
+#endif
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    PMEMBER(FG_TIDAL, tdyn_step_for_treeforce), PMEMBER(FG_TIDAL, time_since_last_treeforce),
+#endif
     PMEMBER(FG_TIMEBIN, TimeBin), PMEMBER(FG_TIMEBIN, Ti_current),
     PMEMBER(FG_TIMEBIN, Ti_begstep), PMEMBER(FG_TIMEBIN, dt_step), PMEMBER(FG_TIMEBIN, wakeup),
     PMEMBER(FG_TIMEBIN, GravWork), PMEMBER(FG_TIMEBIN, MinGravWorkBin),
@@ -89,6 +99,15 @@ constexpr Member members[] = {
 #endif
 #ifdef TRANSPORT_SUBCYCLE
     CMEMBER(FG_TIMEBIN, Transport_Dt_Subcycle),
+#endif
+#if (SINGLE_STAR_TIMESTEPPING > 0)
+    PMEMBER(FG_TIMEBIN, SuperTimestepFlag),
+#endif
+#ifdef SPECIAL_POINT_MOTION
+    PMEMBER(FG_TIMEBIN, Acc_Total_PrevStep),
+#endif
+#if defined(GALSF) && !defined(CHIMES)
+    PMEMBER(FG_TIMEBIN, ExtraWorkEstimate), PMEMBER(FG_TIMEBIN, MinExtraWorkBin),
 #endif
     PMEMBER(FG_HYDRO_PRIM, NumNgb), PMEMBER(FG_HYDRO_PRIM, DrkernNgbFactor),
     CMEMBER(FG_HYDRO_PRIM, Density), CMEMBER(FG_HYDRO_PRIM, Pressure),
@@ -288,7 +307,7 @@ struct LeaseSite {
 std::vector<LeaseSite> lease_sites;
 int module_violation_prints = 0;
 const char *const group_names[] = {"geom", "timebin", "hydro_prim", "grad", "hydro_accum", "therm_cool", "rt",
-                                   "sink", "stellar", "cold_all"};
+                                   "sink", "stellar", "tidal", "cold_all"};
 const char *const use_names[] = {"legacy", "module", "cold"};
 static_assert(sizeof(group_names) / sizeof(group_names[0]) == FG_COLD_ALL + 1, "one name per field group");
 
