@@ -1668,19 +1668,18 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
         }
     }
     if (partial_dev) {
-        std::vector<int> tail_slots;
+        int M = 0;
         for (int s = 0; s < N; s++) {
-            if (aux.slot_needs_host_finalize[(size_t)s] != 0) { tail_slots.push_back(s); }
+            if (aux.slot_needs_host_finalize[(size_t)s] != 0) { M++; }
         }
-        if (tail_slots.empty()) { return 1; }
-        const int M = (int)tail_slots.size();
+        if (M == 0) { return 1; }
         std::atomic<int> host_nvt_failed_tail{0};
 #ifdef _OPENMP
-        const int tail_chunk = gizmo_omp_particle_chunk((long long) M);
+        const int tail_chunk = gizmo_omp_particle_chunk((long long) N);
         #pragma omp parallel for schedule(dynamic, tail_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) M))
 #endif
-        for (int k = 0; k < M; ++k) {
-            const int slot = tail_slots[(size_t)k];
+        for (int slot = 0; slot < N; ++slot) {
+            if (aux.slot_needs_host_finalize[(size_t)slot] == 0) { continue; }
             const int i = active_list_concat[(size_t)slot];
             const DensitySpec::AccumData& accum = aux.per_active_final_accum[(size_t)slot];
             const double h = aux.per_active_final_h[(size_t)slot];

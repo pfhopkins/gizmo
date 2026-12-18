@@ -2756,11 +2756,10 @@ extern "C" int gpu_force_update_hmax_local(void)
         }
         if(!raise_ok) {
             /* A partial raise may have grown child bounds without ancestors; do NOT fall back to
-             * host replay (which stops at already-grown children). A controlled stop is already
-             * requested; return 0 with 0 changed leaves so MPI_Allgather completes cleanly and
-             * the run stops at the next collective poll. */
+             * host replay (which stops at already-grown children) or launch another GPU kernel.
+             * A controlled stop is already requested; return 0 with 0 changed leaves so
+             * MPI_Allgather completes cleanly and the run stops at accel:after_hmax. */
             if(!mirror) {gpu_node_dirty_mark_unsafe();}
-            mode_b_host_tree_refresh_nodes_from_device();
             DomainList = NULL;
             DomainNumChanged = 0;
             return 0;

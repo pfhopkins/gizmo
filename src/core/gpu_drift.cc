@@ -830,10 +830,12 @@ int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime
         drift_ok = false;
     }
     if(!drift_ok) {
+        /* A partial mutation may have moved some particles before writing Ti_current;
+         * a controlled stop is already requested, so do NOT fall back to replaying host drift. */
         host_walk_shadow_invalidate();
         gpu_drift_trim_oversized_scratch_();
         gpu_particles_arena_invalidate();
-        return 0;
+        return 1;
     }
     if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
     host_walk_shadow_update_device_indices(kidx, n_need);
