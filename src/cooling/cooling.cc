@@ -2425,7 +2425,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     const double t2 = my_second();
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, cool_chunk)
+#pragma omp parallel for schedule(dynamic, 1)
 #endif
     for(int j = 0; j < n_elig; ++j) {
         if(!gizmo_controlled_stop_local_reason()) {cooling_apply_cr_losses(j, hp, hc);}
@@ -3293,7 +3293,7 @@ void cooling_parent_routine(void)
     const int eos_chunk = gizmo_omp_particle_chunk((long long) N_active);
     const int cool_chunk =
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
-        std::min(16, eos_chunk);
+        1;
 #else
         eos_chunk;
 #endif

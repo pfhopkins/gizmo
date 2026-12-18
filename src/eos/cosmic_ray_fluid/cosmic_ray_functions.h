@@ -1042,6 +1042,12 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         double had_exp_cache[N_CR_PARTICLE_BINS];
         double had_dfac_cache[N_CR_PARTICLE_BINS];
         unsigned char had_cache_valid[N_CR_PARTICLE_BINS] = {};
+        double m1_norm_cache[N_CR_PARTICLE_BINS];
+        unsigned char m1_cache_valid[N_CR_PARTICLE_BINS] = {};
+        double m2r_xe_cache[N_CR_PARTICLE_BINS];
+        double m2r_ln_xe_cache[N_CR_PARTICLE_BINS];
+        double m2r_ew_cache[N_CR_PARTICLE_BINS];
+        unsigned char m2r_cache_valid[N_CR_PARTICLE_BINS] = {};
 #endif
         while(t < dtime_cgs)
         {
@@ -1166,7 +1172,7 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                             gamma_one_s=slope_inj+1.;
                                             xp_gamma_one_s=exp(gamma_one_s * All.CR_ln_xp[j_s]);
                                             xm_gamma_one_s=(sym_bin[j_s] && xp_gamma_one_s > 0 && isfinite(xp_gamma_one_s)) ? (1.0 / xp_gamma_one_s) : exp(gamma_one_s * All.CR_ln_xm[j_s]);
-                                            U_donor = U00 * pow(Rx1/Rx0,slope_0) * (All.CR_ln_xp[j_s] - All.CR_ln_xm[j_s]) / dln_0;
+                                            U_donor = U00 * exp(slope_0 * log(Rx1/Rx0)) * (All.CR_ln_xp[j_s] - All.CR_ln_xm[j_s]) / dln_0;
                                             N_donor = (U_donor/E_GeV_s) * ((gamma_one_s + egy_slopemode_s) / (gamma_one_s)) * (xp_gamma_one_s - xm_gamma_one_s) / (xp_gamma_one_s*xp_e_s - xm_gamma_one_s*xm_e_s); // injected number in bin
                                             Ucr[j_s] += U_donor;
                                             ntot_evolved[j_s] += N_donor;
@@ -1230,8 +1236,22 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                             const double edge_width = DMIN(fabs(rate_dt), bin_width);
                             const double direction = (rate_dt < 0.) ? -1. : 1.;
                             const double kinetic_power = NR_key ? 2. : 1.;
-                            double norm_fac = exp(-rate_dt);
-                            if(NR_key) {norm_fac *= norm_fac;}
+                            double norm_fac;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                            if(uniform_dt && m1_cache_valid[j]) {
+                                norm_fac = m1_norm_cache[j];
+                            } else
+#endif
+                            {
+                                norm_fac = exp(-rate_dt);
+                                if(NR_key) {norm_fac *= norm_fac;}
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                if(uniform_dt) {
+                                    m1_norm_cache[j] = norm_fac;
+                                    m1_cache_valid[j] = 1;
+                                }
+#endif
+                            }
                             dn_lostfrombin = ntot * CR_adiabatic_edge_fraction(direction * gamma_one, edge_width, bin_width);
                             const double energy_fraction = CR_adiabatic_edge_fraction(direction * (gamma_one + kinetic_power), edge_width, bin_width);
                             etot_final_allparticlesfrombin = etot * norm_fac;
@@ -1242,14 +1262,26 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                             double ln_x_to_edge;
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
                             const bool use_quad_cache = uniform_dt && ((loss_mode == 3) || (loss_mode == 2 && NR_key));
+                            const bool use_m2r_cache = uniform_dt && (loss_mode == 2 && !NR_key);
                             if(use_quad_cache && quad_cache[j].valid == 1 && quad_cache[j].mode == loss_mode) {
                                 x_to_edge = quad_cache[j].x_to_edge;
                                 ln_x_to_edge = quad_cache[j].ln_x_to_edge;
+                            } else if(use_m2r_cache && m2r_cache_valid[j]) {
+                                x_to_edge = m2r_xe_cache[j];
+                                ln_x_to_edge = m2r_ln_xe_cache[j];
                             } else
 #endif
                             {
                                 x_to_edge = CR_return_new_bin_edge_from_rate(rate_dt, xm, xp, loss_mode, NR_key, extra_var_topass_for_xe);
                                 ln_x_to_edge = log(x_to_edge);
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                if(use_m2r_cache) {
+                                    m2r_xe_cache[j] = x_to_edge;
+                                    m2r_ln_xe_cache[j] = ln_x_to_edge;
+                                    m2r_ew_cache[j] = (rate_dt >= 0. && rate_dt < xm) ? log1p(rate_dt / xm) : 0.;
+                                    m2r_cache_valid[j] = 1;
+                                }
+#endif
                             }
                             const double xe_gamma_one = exp(gamma_one * ln_x_to_edge);
                             const double xp_gamma_one = exp(gamma_one * All.CR_ln_xp[j]);
@@ -1390,7 +1422,11 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                         if(!NR_bin[lower_bin] && rate_dt >= 0. && rate_dt < xm &&
                                            rate_dt < xp - xm && rate_dt <= xm - lower_edge_next) {
                                             const double bin_width = All.CR_ln_xp[j] - All.CR_ln_xm[j];
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                            const double edge_width = (use_m2r_cache && m2r_cache_valid[j]) ? m2r_ew_cache[j] : log1p(rate_dt / xm);
+#else
                                             const double edge_width = log1p(rate_dt / xm);
+#endif
                                             double packet_number = ntot * CR_adiabatic_edge_fraction(gamma_one, edge_width, bin_width);
                                             // Number and specific energy come from the same momentum slice,
                                             // even when the full-bin slope has reached the end of its table.
