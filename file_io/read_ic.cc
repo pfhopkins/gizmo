@@ -24,9 +24,11 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
  * change the parameterfile (except for changing the name of the IC file to the snapshot,
  * and ensuring the format tag matches it).  For gas particles, only the internal energy is
  * read, the density and mean molecular weight will be recomputed by the code.
- * When InitGasTemp>0 is given, the gas temperature will be initialzed to this
- * value assuming a mean colecular weight either corresponding to complete
- * neutrality, or full ionization.
+ * When InitGasTemp>0 is given, the gas internal energy is initialized here from
+ * that temperature assuming a mean molecular weight (complete neutrality or
+ * full ionization) and GAMMA_DEFAULT. With COOLING this is only a first guess:
+ * cooling_set_initial_thermal_state() replaces it, once densities exist, with
+ * the energy that has this temperature under the run's own chemistry.
  */
 
 /*!

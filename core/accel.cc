@@ -87,6 +87,16 @@ void compute_hydro_densities_and_forces(void)
 #endif
 
         hydro_gradient_calc(); /* calculates the gradients of hydrodynamical quantities  */
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+        selfshield_local_incident_uv_flux(); /* needs to be called after gravity tree (where raw flux is calculated) and the local gradient calculation (GradRho) to properly self-shield the particles that had this calculated */
+#endif
+#if defined(COOLING) && !defined(CHIMES)
+        {   /* first pass on fresh ICs: the columns and incident fluxes the thermal state depends on now exist. Set it, and redo the gradients for the new pressures */
+            static int first_pass = 1;
+            if(first_pass && RestartFlag == 0) {if(cooling_set_initial_thermal_state()) {hydro_gradient_calc();}}
+            first_pass = 0;
+        }
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
         {   /* determine whether the active gas fraction is large enough to justify the global MG solve */
             long long ngas_active_local = 0;
@@ -101,9 +111,6 @@ void compute_hydro_densities_and_forces(void)
                 if(ThisTask == 0) {PRINT_STATUS("Skipping MG global solve (active gas fraction %g < %g), using CG fallback for active cells", active_gas_fraction, All.ActiveFractionForMGSweep);}
             }
         }
-#endif
-#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
-        selfshield_local_incident_uv_flux(); /* needs to be called after gravity tree (where raw flux is calculated) and the local gradient calculation (GradRho) to properly self-shield the particles that had this calculated */
 #endif
         PRINT_STATUS(" ..gradient computation done.");
 

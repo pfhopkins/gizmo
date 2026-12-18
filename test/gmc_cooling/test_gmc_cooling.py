@@ -18,8 +18,9 @@ import pytest
 
 
 # Reference solution, published next to the ICs. gmc_cooling_exact.hdf5 was made while the shipped TREECOOL's comment
-# header silently disabled the UV background (and with it the tabulated metal-line cooling); this one has both.
-BENCHMARK = "gmc_cooling_exact_uvb.hdf5"
+# header silently disabled the UV background (and with it the tabulated metal-line cooling); gmc_cooling_exact_uvb.hdf5
+# has both, from gas started at 15659 K. This one starts in thermal equilibrium (INITIALIZE_EQM_COOLING).
+BENCHMARK = "gmc_cooling_exact_eqm.hdf5"
 
 def compute_test_statistic(f, save_reference_solution=False, plot=False):
     """Returns the test statistic to be compared with the reference solution. Optionally, saves the input snapshot data as the reference solution."""
