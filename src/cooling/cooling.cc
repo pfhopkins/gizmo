@@ -7467,6 +7467,9 @@ static bool transport_substep_prepare_interior_split(int n_rows, int n_export)
             if(ring2[row]) {part.ring2.push_back(row);}
             else {part.deep.push_back(row);}
         }
+        /* Only activate dual-stream S_hi/S_lo split when deep interior work is large enough
+         * to amortize extra launches and hide multi-ms interior backlog (> ~64k deep rows). */
+        if(part.deep.size() < 65536u) {return false;}
         if(g_kick_long_ids_valid) {
             for(int row : g_kick_int_long_ids) {
                 if(ring2[row]) {part.ring2_long.push_back(row);}
