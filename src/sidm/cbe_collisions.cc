@@ -134,6 +134,7 @@ static void cbe_collision_cell(int i, struct particle_data *pp, struct gas_cell_
  * device-accessible storage, with OpenMP host parallelism otherwise. */
 void cbe_collision_parent_routine(void)
 {
+    step_materialize_active();
     const int n_act = (int) ActiveParticleList.size();
     if(n_act <= 0) {return;}
     const int *act_ptr = ActiveParticleList.data();

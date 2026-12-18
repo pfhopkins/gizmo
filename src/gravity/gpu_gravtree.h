@@ -40,7 +40,8 @@ extern "C" {
  * host_candidates_left (may be NULL) receives how many walk candidates this
  * pass leaves to the host loop -- an upper bound on any early return. */
 struct StepActiveDeviceView;
-int gpu_gravtree_walk_primary(int *host_candidates_left, const struct StepActiveDeviceView *active);
+int gpu_gravtree_walk_primary(int *host_candidates_left, const struct StepActiveDeviceView *active,
+                              int *processed_zeroed);
 /* Return pre-filtered ActiveParticleList positions from the most recent
  * gpu_gravtree_walk_primary() call when it routed candidates to the host walk.
  * Returns the count (0 if unavailable or already walked on device). */

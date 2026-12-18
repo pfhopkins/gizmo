@@ -308,6 +308,7 @@ void ags_density(void)
     std::vector<AgsActivePrev> ags_all_active;
     std::map<int, std::vector<int>> bm_groups_host;
     uint64_t local_bm_presence = 0;
+    step_materialize_active();
     const size_t n_act_all = ActiveParticleList.size();
 #ifdef _OPENMP
     if(n_act_all >= 8192) {

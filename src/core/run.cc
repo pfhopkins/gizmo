@@ -996,6 +996,7 @@ void calculate_non_standard_physics(void)
         sink_accretion();
 #ifdef SINK_WIND_SPAWN
 #ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+        step_materialize_active();
         for(int i : ActiveParticleList) {
             if(fire_sn_spawn_ready(i)) {Max_Unspawned_MassUnits_fromSink = DMAX(Max_Unspawned_MassUnits_fromSink, 2.); break;}
         }
@@ -1172,6 +1173,7 @@ void calculate_non_standard_physics(void)
 #endif
 
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+    step_materialize_active();
     int i; for (int i : ActiveParticleList){if(P[i].Type == 5 && P[i].do_gas_search_this_timestep){P[i].dt_since_last_gas_search = 0;}}
 #endif
 

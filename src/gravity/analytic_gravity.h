@@ -150,6 +150,7 @@ void GravAccel_set_zeros_if_needed()
 void GravAccel_Harmonic1D()
 {
 #ifdef GRAVITY_ANALYTIC_HARMONIC
+    step_materialize_active();
     double Omega2 = 1.0;                 /* Omega = 1 (code units) */
     double xc = 0.5 * All.BoxSize;       /* equilibrium center = box midpoint */
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
@@ -166,6 +167,7 @@ void GravAccel_Harmonic1D()
 void GravAccel_RDITestProblem()
 {
 #ifdef GRAIN_RDI_TESTPROBLEM
+    step_materialize_active();
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {   /* add the relevant vertical field for non-anchored particles */
         int i = ActiveParticleList[ii]; if(!analytic_gravity_adds_to(i, ii)) {continue;}
@@ -217,6 +219,7 @@ void GravAccel_RDITestProblem()
 void GravAccel_ShearingSheet()
 {
 #ifdef BOX_SHEARING
+    step_materialize_active();
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
         int i = ActiveParticleList[ii]; if(!analytic_gravity_adds_to(i, ii)) {continue;}
@@ -251,6 +254,7 @@ void GravAccel_ShearingSheet()
 /* constant vertical acceleration for Rayleigh-Taylor test problem */
 void GravAccel_RayleighTaylorTest()
 {
+    step_materialize_active();
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
         {int i = ActiveParticleList[ii]; if(analytic_gravity_adds_to(i, ii) && P[i].ID != 0) {P[i].GravAccel[1]=-0.5;}} /* now add the constant vertical field */
 }
@@ -260,6 +264,7 @@ void GravAccel_RayleighTaylorTest()
 /* static unit Plummer Sphere (assumes G=M=a=1) */
 void GravAccel_StaticPlummerSphere()
 {
+    step_materialize_active();
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
         int i = ActiveParticleList[ii]; if(!analytic_gravity_adds_to(i, ii)) {continue;}
@@ -281,6 +286,7 @@ void GravAccel_StaticPlummerSphere()
 /* static Hernquist Profile (parameters specified in the routine below) */
 void GravAccel_StaticHernquist()
 {
+    step_materialize_active();
     double HQ_Mtot=100, HQ_a=20; /* total mass and scale-length "a" [both in code units] */
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
@@ -303,6 +309,7 @@ void GravAccel_StaticHernquist()
 /* static singular Isothermal Sphere Profile (parameters specified in the routine below) */
 void GravAccel_StaticIsothermalSphere()
 {
+    step_materialize_active();
     double ISO_Mmax=100, ISO_Rmax=200; /* total mass inside rmax, the maximum radius with mass (outside of which density=0, just set Rmax very large if you want an infinite SIS) */
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
@@ -381,6 +388,7 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
 void GravAccel_GMCTurbInit()
 {
 #ifdef STARFORGE_GMC_TURBINIT
+    step_materialize_active();
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
         int i = ActiveParticleList[ii]; if(!analytic_gravity_adds_to(i, ii)) {continue;}
@@ -397,6 +405,7 @@ void GravAccel_GMCTurbInit()
 void GravAccel_FilamentTurbInit()
 {
 #ifdef STARFORGE_FILAMENT_TURBINIT
+    step_materialize_active();
     int k; for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
         int i = ActiveParticleList[ii]; if(!analytic_gravity_adds_to(i, ii)) {continue;}
@@ -430,6 +439,7 @@ void GravAccel_FilamentTurbInit()
 /* time-dependent potential of an adiabatically-growing disk */
 void GravAccel_GrowingDiskPotential()
 {
+    step_materialize_active();
     int n_table = 14; // number of table entries below (must match!)
     // scale factor for cosmological runs (must be in monotonic increasing order!)
     double t_disk_table[14] = {0.2, 0.250, 0.266, 0.285, 0.308, 0.333, 0.363, 0.400, 0.444, 0.500, 0.572, 0.667, 0.800, 1.000};
@@ -474,6 +484,7 @@ void GravAccel_GrowingDiskPotential()
 /* Keplerian forces (G=M=1): useful for orbit, MRI, planetary disk problems */
 void GravAccel_KeplerianOrbit()
 {
+    step_materialize_active();
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
         int i = ActiveParticleList[ii]; if(!analytic_gravity_adds_to(i, ii)) {continue;}
@@ -494,6 +505,7 @@ void GravAccel_KeplerianOrbit()
  used just for the Keplerian disk test problem */
 void GravAccel_KeplerianTestProblem()
 {
+    step_materialize_active();
     double x00=4.0, y00=4.0; /* 2D center of orbit: the is hard-coded for the relevant test problem */
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
@@ -527,6 +539,7 @@ void GravAccel_KeplerianTestProblem()
 /* static NFW potential (parameters set below) */
 void GravAccel_StaticNFW()
 {
+    step_materialize_active();
     double NFW_M200=100, NFW_C=10; /* NFW mass inside R200 (in code units), and concentration =R200/Rs */
     double R200 = pow(NFW_M200*All.G/(100.*All.Hubble_H0_CodeUnits*All.Hubble_H0_CodeUnits), 1./3.), Rs=R200/NFW_C; /* using R200 = R where mean density = 200x critical density, and Rs=R200/c200 */
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
@@ -550,6 +563,7 @@ void GravAccel_StaticNFW()
 /* Paczynski-Wiita pseudo-Newtonian potential, G = M_sol = c = 1 */
 void GravAccel_PaczynskiWiita()
 {
+    step_materialize_active();
     double PACZYNSKI_WIITA_MASS = 1.0; // Mass to use for the Paczynski-Wiita analytic gravity pseudo-Newtonian potential (in solar masses)
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
@@ -572,6 +586,7 @@ void GravAccel_PaczynskiWiita()
 #ifdef PARTICLE_EXCISION
 void apply_excision(void)
 {
+    step_materialize_active();
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
     /* we will excise -any- cells or particles which fall inside the force softening kernel of the central special particle */
     int j, excised_gas = 0; double excision_radius = All.ForceSoftening[3]; // ??? type_j?

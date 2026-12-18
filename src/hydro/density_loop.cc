@@ -410,7 +410,9 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
 #if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) && !defined(GALSF_RESOLVEDISM_RADPRESSURE)
     const bool device_in_place = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host();
-    if (native || (device_in_place && (step_discrete_particle_storage() || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))))
+    const bool discrete_allowed = step_discrete_particle_storage()
+        && nlr_host_all_ptr()->GPUParticleLoopOffloadMinCount != INT_MAX;
+    if (native || (device_in_place && (discrete_allowed || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))))
     {
         const int n_i = (int)n_act;
         const struct global_data_all_processes *host_all = nlr_host_all_ptr();
@@ -1481,23 +1483,62 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
     const bool partial_dev = aux.partial_finalized_on_device != 0;
     if(partial_dev && (!aux.host_buffers_ready || (int)aux.slot_needs_host_finalize.size() < N)) {return 1;}
-    const bool discrete = step_discrete_particle_storage();
+    const bool discrete = step_discrete_particle_storage()
+        && host_all->GPUParticleLoopOffloadMinCount != INT_MAX;
     const bool hbm_default_fin =
         (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && N >= 1024);
     if (gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host()
         && (discrete || (!partial_dev && (hbm_default_fin || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N)))))
     {
-        const int nvt_size = (int)aux.per_active_final_nvt.size();
+        const int nvt_total = (int)aux.per_active_final_nvt.size();
+        std::vector<int> tail_ids;
+        std::vector<DensitySpec::AccumData> tail_acc;
+        std::vector<double> tail_h;
+        std::vector<DensityNvtCache> tail_nvt;
+        int n_work = N;
+        int nvt_size = nvt_total;
+        const int *host_ids = active_list_concat.data();
+        const DensitySpec::AccumData *host_acc = aux.per_active_final_accum.data();
+        const double *host_h = aux.per_active_final_h.data();
+        const DensityNvtCache *host_nvt = aux.per_active_final_nvt.data();
+        if(partial_dev) {
+            int n_tail = 0;
+            for(int slot = 0; slot < N; ++slot) {if(aux.slot_needs_host_finalize[slot]) {++n_tail;}}
+            if(n_tail == 0) {return 1;}
+            try {
+                tail_ids.reserve((size_t)n_tail);
+                tail_acc.reserve((size_t)n_tail);
+                tail_h.reserve((size_t)n_tail);
+                if(nvt_total > 0) {tail_nvt.reserve((size_t)n_tail);}
+                for(int slot = 0; slot < N; ++slot) {
+                    if(!aux.slot_needs_host_finalize[slot]) {continue;}
+                    tail_ids.push_back(active_list_concat[slot]);
+                    tail_acc.push_back(aux.per_active_final_accum[slot]);
+                    tail_h.push_back(aux.per_active_final_h[slot]);
+                    if(nvt_total > 0) {
+                        tail_nvt.push_back(slot < nvt_total ? aux.per_active_final_nvt[slot] : DensityNvtCache{});
+                    }
+                }
+            } catch(const std::exception &) {
+                return 0;
+            }
+            n_work = n_tail;
+            nvt_size = (int)tail_nvt.size();
+            host_ids = tail_ids.data();
+            host_acc = tail_acc.data();
+            host_h = tail_h.data();
+            host_nvt = tail_nvt.data();
+        }
         DensityFinalizeScratchLease finalize_lease;
-        const bool pooled = g_density_finalize_pool.acquire((size_t)N, (size_t)nvt_size);
+        const bool pooled = g_density_finalize_pool.acquire((size_t)n_work, (size_t)nvt_size);
         if (pooled) { finalize_lease.pool = &g_density_finalize_pool; }
         int *d_idx = pooled ? g_density_finalize_pool.d_idx
-                            : (int *) gizmo_gpu_alloc_device((size_t)N * sizeof(int), "density_fin_idx");
+                            : (int *) gizmo_gpu_alloc_device((size_t)n_work * sizeof(int), "density_fin_idx");
         DensitySpec::AccumData *d_acc = d_idx && pooled ? g_density_finalize_pool.d_acc
-            : (d_idx ? (DensitySpec::AccumData *) gizmo_gpu_alloc_device((size_t)N * sizeof(DensitySpec::AccumData), "density_fin_acc") : nullptr);
+            : (d_idx ? (DensitySpec::AccumData *) gizmo_gpu_alloc_device((size_t)n_work * sizeof(DensitySpec::AccumData), "density_fin_acc") : nullptr);
         double *d_h = d_acc && pooled ? g_density_finalize_pool.d_h
-            : (d_acc ? (double *) gizmo_gpu_alloc_device((size_t)N * sizeof(double), "density_fin_h") : nullptr);
+            : (d_acc ? (double *) gizmo_gpu_alloc_device((size_t)n_work * sizeof(double), "density_fin_h") : nullptr);
         DensityNvtCache *d_nvt = d_h && pooled ? g_density_finalize_pool.d_nvt
             : (d_h && nvt_size > 0 ? (DensityNvtCache *) gizmo_gpu_alloc_device((size_t)nvt_size * sizeof(DensityNvtCache), "density_fin_nvt") : nullptr);
         DensityNvtFailRecord *d_fail = d_h && pooled ? g_density_finalize_pool.d_fail
@@ -1508,31 +1549,21 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             const Kokkos::DefaultExecutionSpace exec;
             const struct EosTableView eos_tables = eos_tables_view();
             const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
-            std::vector<int> tail_ids;
             bool stage_ok = false;
             try {
-                // Preserve runner slot numbers for accumulators and conditioning data.
-                // Rows already finalized by Mode D are excluded from the device tail.
-                if(partial_dev) {
-                    tail_ids.resize(N, -1);
-                    for(int slot = 0; slot < N; ++slot) {
-                        if(aux.slot_needs_host_finalize[slot]) {tail_ids[slot] = active_list_concat[slot];}
-                    }
-                }
-                const int *host_ids = partial_dev ? tail_ids.data() : active_list_concat.data();
                 Kokkos::deep_copy(exec,
-                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t)N),
-                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_ids, (size_t)N));
+                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t)n_work),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_ids, (size_t)n_work));
                 Kokkos::deep_copy(exec,
-                                  Kokkos::View<DensitySpec::AccumData*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_acc, (size_t)N),
-                                  Kokkos::View<const DensitySpec::AccumData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_accum.data(), (size_t)N));
+                                  Kokkos::View<DensitySpec::AccumData*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_acc, (size_t)n_work),
+                                  Kokkos::View<const DensitySpec::AccumData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_acc, (size_t)n_work));
                 Kokkos::deep_copy(exec,
-                                  Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_h, (size_t)N),
-                                  Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_h.data(), (size_t)N));
+                                  Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_h, (size_t)n_work),
+                                  Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_h, (size_t)n_work));
                 if (nvt_size > 0) {
                     Kokkos::deep_copy(exec,
                                       Kokkos::View<DensityNvtCache*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_nvt, (size_t)nvt_size),
-                                      Kokkos::View<const DensityNvtCache*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_nvt.data(), (size_t)nvt_size));
+                                      Kokkos::View<const DensityNvtCache*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_nvt, (size_t)nvt_size));
                 }
                 Kokkos::View<const DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_zero(&zero_fail);
                 Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
@@ -1566,9 +1597,8 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             DensityNvtFailRecord h_fail = {0, -1, 0.0};
             bool launch_ok = false;
             try {
-            Kokkos::parallel_for("density_finalize_gpu", Kokkos::RangePolicy<>(exec, 0, N), KOKKOS_LAMBDA(const int slot) {
+            Kokkos::parallel_for("density_finalize_gpu", Kokkos::RangePolicy<>(exec, 0, n_work), KOKKOS_LAMBDA(const int slot) {
                 const int i = d_idx[slot];
-                if(i < 0) {return;}
                 const DensityNvtCache *nvt_opt = (slot < k_nvt_size) ? &d_nvt[slot] : nullptr;
                 density_finalize_one_slot_device(
                     i, d_acc[slot], d_h[slot], nvt_opt,
@@ -2187,7 +2217,8 @@ void density(void)
         const long n_act_pre = active_count;
         /* Resident rows took the prepass inside their selection scan (density_build_active_list). */
         bool prepass_done_gpu = resident != nullptr;
-        const bool pre_hbm_discrete = step_discrete_particle_storage();
+        const bool pre_hbm_discrete = step_discrete_particle_storage()
+            && host_all->GPUParticleLoopOffloadMinCount != INT_MAX;
         if (!resident && n_act_pre > 0
             && gizmo_particle_storage_device_reads_in_place()
             && !gizmo_gpu_default_space_is_host()

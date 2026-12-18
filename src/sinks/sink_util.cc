@@ -28,8 +28,11 @@
 /* function for allocating temp BH data struc needed for feedback routines*/
 void sink_start(void)
 {
-    const long n_act = (long) ActiveParticleList.size();
-    const int *act = ActiveParticleList.data();
+    StepActiveDeviceView sink_active;
+    const bool sink_resident = step_borrow_active_device(sink_active);
+    if(!sink_resident) {step_materialize_active();}
+    const long n_act = sink_resident ? (long)sink_active.count : (long)ActiveParticleList.size();
+    const int *act = sink_resident ? NULL : ActiveParticleList.data();
     int *gpu_sinks = NULL;
     int gpu_n_sinks = 0;
     const int used_gpu = (n_act > 0 && n_act <= (long)INT_MAX
@@ -49,6 +52,10 @@ void sink_start(void)
         return;
     }
 
+    if(sink_resident) {
+        step_materialize_active();
+        act = ActiveParticleList.data();
+    }
     auto is_act_sink = [act](long k) { return sink_isactive(act[k]) != 0; };
     GizmoOrderedSelection sel;
     N_active_loc_Sink = (int) sel.count(n_act, HOST_THREAD_BOOKKEEPING, is_act_sink);

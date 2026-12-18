@@ -308,16 +308,24 @@ void rt_chem_gpu_buffers_release(void)
  * OpenMP tiles; small-N/CPU path runs in place with OpenMP. */
 void rt_update_chemistry(void)
 {
-    const int n_active = (int) ActiveParticleList.size();
+    StepActiveDeviceView chem_active;
+    const bool chem_resident = step_borrow_active_device(chem_active);
+    if(!chem_resident) {step_materialize_active();}
+    const int n_active = chem_resident ? chem_active.count : (int) ActiveParticleList.size();
+    if(n_active <= 0) {return;}
     const size_t index_bytes = (size_t) n_active * sizeof(int);
-    const bool in_place = gpu_domain_takes(n_active);
+    const bool in_place = gpu_domain_takes(n_active)
+        || (chem_resident && step_discrete_particle_storage()
+            && All.GPUParticleLoopOffloadMinCount != INT_MAX
+            && !gizmo_gpu_default_space_is_host());
     bool in_place_done = false;
-    if(in_place && gizmo_device_has_room(index_bytes, 0.5))
+    if(in_place && (chem_resident || gizmo_device_has_room(index_bytes, 0.5)))
     {
-        int *indices = static_cast<int *>(gizmo_gpu_alloc_device(index_bytes, "rt_chem_active_indices"));
+        int *owned_indices = chem_resident ? nullptr : static_cast<int *>(gizmo_gpu_alloc_device(index_bytes, "rt_chem_active_indices"));
+        const int *indices = chem_resident ? chem_active.ids : owned_indices;
         if(indices)
         {
-            if(gizmo_gpu_copy_to_device_staged(indices, ActiveParticleList.data(), index_bytes))
+            if(chem_resident || gizmo_gpu_copy_to_device_staged(owned_indices, ActiveParticleList.data(), index_bytes))
             {
                 particle_data *pp = P;
                 gas_cell_data *cell = CellP;
@@ -335,16 +343,17 @@ void rt_update_chemistry(void)
                     }
                     gizmo_request_controlled_stop(7719, "in-place RT chemistry failed",
                                                   __FILE__, __LINE__, __FUNCTION__);
-                    gizmo_gpu_free_device(indices);
+                    if(owned_indices) {gizmo_gpu_free_device(owned_indices);}
                     return;
                 }
-                gizmo_gpu_free_device(indices);
+                if(owned_indices) {gizmo_gpu_free_device(owned_indices);}
                 if(in_place_done) {return;}
             }
-            gizmo_gpu_free_device(indices);
+            if(owned_indices) {gizmo_gpu_free_device(owned_indices);}
         }
     }
 
+    step_materialize_active();
     /* Build index of active gas particles in a single pass */
     std::vector<int> chem_indices;
     const size_t n_act_all = ActiveParticleList.size();

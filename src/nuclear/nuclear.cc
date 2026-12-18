@@ -210,6 +210,7 @@ void nuclear_parent_routine(void)
 
     /* Step 1: determine active gas particles eligible for burning */
     const double T_threshold = (All.NuclearBurningFloor_T > 0) ? All.NuclearBurningFloor_T : 1.0e8;
+    step_materialize_active();
     std::vector<int> burn_indices;
     const size_t n_act_all = ActiveParticleList.size();
 #ifdef _OPENMP

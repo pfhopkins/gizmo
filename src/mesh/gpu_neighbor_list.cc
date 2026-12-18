@@ -720,7 +720,7 @@ void gizmo_mark_position_dirty_indices(const int *indices, int n)
 void gizmo_mark_nongas_position_dirty_indices(const int *indices, int n)
 {
     if(!indices || n <= 0) return;
-    gpu_dirty_tracker_mark_indices(indices, n, GPU_DIRTY_FIELD_SPATIAL);
+    gpu_dirty_tracker_mark_indices(indices, n, GPU_DIRTY_FIELD_POSITION);
     nlr_mode_b_sym_step_cache_invalidate();
 }
 void gizmo_mark_type_dirty(int particle)
@@ -1516,9 +1516,8 @@ static constexpr size_t GX_SENDER_QUERY_BYTES_LIMIT = 64u * 1024u * 1024u;
 const gx_query_t *gx_sender_build_active_queries(const int *active, int n_active, double safety, int *n_queries, bool all_gas)
 {
     *n_queries = 0;
-    const bool small_device_queries = !gizmo_gpu_memory_is_host_coherent();
     if((!active && !all_gas) || n_active <= 0
-       || (!all_gas && !small_device_queries && n_active < GX_SENDER_MIN_QUERIES)
+       || (!all_gas && n_active < GX_SENDER_MIN_QUERIES)
        || !gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host() || (size_t)n_active > GX_SENDER_QUERY_BYTES_LIMIT / sizeof(gx_query_t)
        || !gx_sender_reserve_queries(n_active)) {return nullptr;}
@@ -1553,7 +1552,7 @@ const gx_query_t *gx_sender_build_active_queries(const int *active, int n_active
     // Nonfinite rows go through the existing host report and collective stop.
     const int count = (int)(uint32_t)result;
     if(gizmo_gpu_check_last_error("gx_sender_active_queries", n_active) || (result >> 32)
-        || (!all_gas && !small_device_queries && count < GX_SENDER_MIN_QUERIES)) {return nullptr;}
+        || (!all_gas && count < GX_SENDER_MIN_QUERIES)) {return nullptr;}
     *n_queries = count;
     return queries;
 }
@@ -5091,11 +5090,21 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         }
         device_end(phase);
     } else {
+        if(device_ids && num_active > 0) {
+            if(active_indices_host) {
+                memcpy(gnl->d_active, active_indices_host, (size_t)num_active * sizeof(int));
+            } else if(!gizmo_gpu_copy_from_device_staged(gnl->d_active, device_ids, (size_t)num_active * sizeof(int))) {
+                ngl_build_leave_empty(gnl, num_active, nullptr, nullptr, NULL, NULL,
+                                      "the fallback active-index list", (size_t)num_active * sizeof(int));
+                return;
+            }
+        }
+        const int *host_rows = active_indices_host ? active_indices_host : gnl->d_active;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(+:queries_not_current)
 #endif
         for(int aa = 0; aa < num_active; aa++) {
-            const int i = active_indices_host[aa];
+            const int i = host_rows[aa];
             d_radii[aa] = search_radii_host ? search_radii_host[aa]
                         : (raw_query_kernel_radius ? (double)P_shared[i].KernelRadius : nlr_particle_symmetric_radius(P_shared[i], radius_policy));
             if(source_positions_host) {

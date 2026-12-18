@@ -37,6 +37,7 @@
 /* routine that evaluates whether a FB event occurs in a given particle, in a given timestep */
 void determine_where_addthermalFB_events_occur(void)
 {
+    step_materialize_active();
     double check = 0;
     for (int i : ActiveParticleList)
     {

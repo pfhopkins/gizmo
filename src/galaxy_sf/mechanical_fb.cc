@@ -66,6 +66,7 @@ void determine_where_SNe_occur(void)
     long bad_age_bins = 0;
     if(!mechfb_eventrates_device(loc_fb_diag, &bad_age_bins))
     {
+        step_materialize_active();
         double dtmean=0, rmean=0, ptotal=0, nhosttotal=0, ntotal=0, npossible=0;
         const long n_act = (long) ActiveParticleList.size();
         const int *act = ActiveParticleList.data();

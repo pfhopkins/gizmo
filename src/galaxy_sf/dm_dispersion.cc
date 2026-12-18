@@ -41,6 +41,7 @@ void disp_density(void)
     const double gsl_safety = gizmo_ghost_safety_factor();
 
     /* Build active list (gas particles satisfying DMDispersionSpec::is_active). */
+    step_materialize_active();
     std::vector<int> active_list;
     active_list.reserve(N_gas);
     for (int i : ActiveParticleList) {

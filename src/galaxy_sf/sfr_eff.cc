@@ -466,6 +466,7 @@ int spawn_star_from_gas(int i, double mass_of_star, int stars_spawned)
     }
     P[i_star] = P[i]; // copy the entire structure to the new particle, needed to initialize
     wakeup_sidecar_mark(i_star);   /* whole-struct copy inherits P[i].wakeup into the new star slot */
+    step_materialize_active();
     ActiveParticleList.push_back(i_star);
     step_timebins_host_edit();
     step_invalidate_active();
@@ -871,11 +872,15 @@ void star_formation_parent_routine(void)
 #endif
     split.setup_s += elapsed();
 
+    StepActiveDeviceView sf_active;
+    const bool sf_resident = step_borrow_active_device(sf_active);
+    if(!sf_resident) {step_materialize_active();}
+    const int n_sf_act = sf_resident ? sf_active.count : (int) ActiveParticleList.size();
 #if defined(GIZMO_GPU_SFR_EVAL_SUPPORTED) && !defined(GALSF_RESOLVEDISM_SF_CRITERION) && !defined(GALSF_RESOLVEDISM_SAMPLE_IMF)
     struct GpuSfrFormCand *gpu_eval_cands = NULL;
     int gpu_eval_ncands = 0;
     double gpu_eval_sum_sm = 0.0;
-    const bool gpu_eval_done = gizmo_gpu_sfr_evaluate_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), bits,
+    const bool gpu_eval_done = gizmo_gpu_sfr_evaluate_active(sf_resident ? NULL : ActiveParticleList.data(), n_sf_act, bits,
                                                            &gpu_eval_sum_sm, TimeBinSfr, &gpu_eval_cands, &gpu_eval_ncands);
     split.gpu_eval_s += elapsed();
     if(gpu_eval_done)
@@ -903,20 +908,27 @@ void star_formation_parent_routine(void)
 #endif
 
     int *gpu_sf_cands = NULL;
-    const int *sf_list_data = ActiveParticleList.data();
-    size_t sf_list_size = ActiveParticleList.size();
+    const int *sf_list_data = NULL;
+    size_t sf_list_size = 0;
     if(!gpu_eval_done)
     {
+    bool used_gpu_sf_filter = false;
 #if !defined(GALSF_SUBGRID_WINDS)
     int gpu_sf_ncands = 0;
-    if(gizmo_gpu_sfr_filter_active(ActiveParticleList.data(), (int) ActiveParticleList.size(), &gpu_sf_cands, &gpu_sf_ncands))
+    if(gizmo_gpu_sfr_filter_active(sf_resident ? NULL : ActiveParticleList.data(), n_sf_act, &gpu_sf_cands, &gpu_sf_ncands))
     {
         sf_list_data = gpu_sf_cands;
         sf_list_size = (size_t) gpu_sf_ncands;
+        used_gpu_sf_filter = true;
         if(measure_split) {split.gpu_filter_calls++;}
     }
     split.gpu_filter_s += elapsed();
 #endif
+    if(!used_gpu_sf_filter) {
+        step_materialize_active();
+        sf_list_data = ActiveParticleList.data();
+        sf_list_size = ActiveParticleList.size();
+    }
 
 #if defined(_OPENMP) && !defined(GALSF_EFFECTIVE_EQS) && !defined(COOL_GRACKLE) && !defined(GALSF_SUBGRID_WINDS)
     const long n_act_sf = (long) sf_list_size;

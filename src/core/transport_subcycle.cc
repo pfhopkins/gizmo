@@ -89,6 +89,8 @@ extern bool transport_level_gpu_sort_rows(const int *, int, int *, int64_t *, in
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
 extern void transport_subcycle_gpu_finish_setup(void);
 #endif
+extern void transport_substep_kick_init_causal_trace(void);
+extern void transport_substep_kick_note_causal_round(void);
 extern void transport_substep_kick_report_causal_window(unsigned long long topo_calls);
 extern int  transport_substep_kick_hbm_is_active(void);
 extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
@@ -637,6 +639,7 @@ static void transport_level_assign(void);   /* per-cell sub-step levels: below *
 #endif
 void transport_subcycle_prepare_topology(void)
 {
+    transport_substep_kick_init_causal_trace();
     g_tsub_diag_topo_calls++;
     const double topo_start = my_second();
     cpu_charge(CPU_MISC, measure_time());
@@ -2346,6 +2349,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 
 void transport_subcycle_kick(int transport_sub)
 {
+    transport_substep_kick_note_causal_round();
     cpu_charge(CPU_MISC, measure_time());
     const double t_tsub_kick0 = my_second();
     double sub_frac = All.Transport_Subcycle_dt_fraction;

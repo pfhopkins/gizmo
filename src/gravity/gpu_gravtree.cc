@@ -3855,7 +3855,8 @@ bool gpu_gravtree_promote_old_acceleration()
     return true;
 }
 
-extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepActiveDeviceView *active)
+extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepActiveDeviceView *active,
+                                         int *processed_zeroed)
 {
     g_gpu_gravity_walk_s = 0.0;
     g_gpu_gravity_walk_work = 0.0;
@@ -3912,20 +3913,26 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                             ++count;
                         }
                     }, num_active);
-                if(!gizmo_gpu_check_last_error("gravtree_select_active_device", num_active_total)
-                   && !gravity_walk_route_to_host(num_active)) {
-                    using CandidateView = Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE,
-                                                        Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                    /* The scan has completed to return num_active on the host.
-                     * Sort at most one KiB in shared scratch without a GPU launch. */
-                    if(num_active > 1 && num_active <= 256) {
-                        std::sort(candidates, candidates + num_active);
-                    } else if(num_active > 256) {
-                        Kokkos::sort(Kokkos::DefaultExecutionSpace(), CandidateView(candidates, num_active));
-                        Kokkos::fence("gravtree_sort_active_device");
+                if(!gizmo_gpu_check_last_error("gravtree_select_active_device", num_active_total)) {
+                    if(num_active == 0) {
+                        if(host_candidates_left) {*host_candidates_left = 0;}
+                        gpu_gravtree_sync_active_ranks_on_gpu(nullptr, 0);
+                        return 0;
                     }
-                    if(!gizmo_gpu_check_last_error("gravtree_sort_active_device", num_active)) {
-                        scratch_rows = num_active_total;
+                    if(!gravity_walk_route_to_host(num_active)) {
+                        using CandidateView = Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE,
+                                                            Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        /* The scan has completed to return num_active on the host.
+                         * Sort at most one KiB in shared scratch without a GPU launch. */
+                        if(num_active > 1 && num_active <= 256) {
+                            std::sort(candidates, candidates + num_active);
+                        } else if(num_active > 256) {
+                            Kokkos::sort(Kokkos::DefaultExecutionSpace(), CandidateView(candidates, num_active));
+                            Kokkos::fence("gravtree_sort_active_device");
+                        }
+                        if(!gizmo_gpu_check_last_error("gravtree_sort_active_device", num_active)) {
+                            scratch_rows = num_active_total;
+                        }
                     }
                 }
             } catch(const std::exception &) {
@@ -3935,6 +3942,18 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     }
     #endif
     if(scratch_rows == 0) {
+    /* Host/fallback selection reads ActiveParticleList and ProcessedFlag directly:
+     * materialize the host vector and establish ProcessedFlag[ActiveParticleList[a]] == 0
+     * BEFORE any selector reads them (P0 fix: prevents stale ActiveParticleList/ProcessedFlag). */
+    if(active) {step_materialize_active();}
+    if(processed_zeroed && !(*processed_zeroed)) {
+        const size_t n_clear = ActiveParticleList.size();
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_clear))
+#endif
+        for(size_t ii = 0; ii < n_clear; ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
+        *processed_zeroed = 1;
+    }
     /* Select the particles this walk will actually cover BEFORE any device work: a step that
      * turns out to walk nothing, or that is small enough to be cheaper on the host, must not pay
      * for it.  The selection reads only particle state (ActiveParticleList, ProcessedFlag and the
@@ -5392,8 +5411,6 @@ extern "C" int gpu_ewald_walk_primary(void)
             P[target].GravAccel[2] += d_acc[a][2];
             ProcessedFlag[target] = 1;
             nsucceeded++;
-        } else {
-            ProcessedFlag[i] = 0;
         }
     }
 

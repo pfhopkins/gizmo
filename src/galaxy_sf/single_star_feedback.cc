@@ -343,6 +343,7 @@ void single_star_feedback_prepare(const int *list, int n)
    counted (after two the star dies) */
 static void single_star_winds_finish(int loop_ran)
 {
+    step_materialize_active();
     static long long n_how[3] = {0, 0, 0};
     for(int i : ActiveParticleList) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0 || P[i].MassReturn_ThisTimeStep <= 0) {continue;}
@@ -369,6 +370,7 @@ void single_star_feedback_finish(int loop_ran)
 #endif
     if(!ssfb_step_has_events) {return;}
     ssfb_step_has_events = 0;
+    step_materialize_active();
     for(int i : ActiveParticleList) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0 || (P[i].SNe_ThisTimeStep <= 0 && P[i].MassReturn_ThisTimeStep <= 0)) {continue;}
         const int s = single_star_slot(P[i].StarIdx);

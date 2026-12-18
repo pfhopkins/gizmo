@@ -43,6 +43,7 @@ void apply_dm_heating(void)
     const int dec_on = (Gamma     > 0) && (fh_dec > 0);
     if (!ann_on && !dec_on) return;
 
+    step_materialize_active();
     for (int i : ActiveParticleList) {
         if (P[i].Type != 0) continue;
         if (P[i].Mass <= 0) continue;

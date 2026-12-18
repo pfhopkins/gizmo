@@ -189,6 +189,7 @@ void rt_source_injection(void)
     std::vector<int> candidates;
     bool have_candidates = gpu_rt_source_candidates(candidates);
     bool candidates_prechecked = false;
+    if (!have_candidates) { step_materialize_active(); }
 #ifdef _OPENMP
     if (!have_candidates) {
         const int n_act = (int) ActiveParticleList.size();

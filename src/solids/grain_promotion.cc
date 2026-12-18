@@ -16,6 +16,7 @@ void grain_promotion_parent_routine(void)
     /* Iterate strictly over the active list (already TimeBinActive-filtered),
      * skipping gas particles. Never loop N_gas..NumPart in a per-step routine
      * — see Phil's full-loop rule. */
+    step_materialize_active();
     for(int i : ActiveParticleList)
     {
         if(i < N_gas) continue;

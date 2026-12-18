@@ -805,6 +805,7 @@ void add_turb_accel()
     set_turb_ampl();
     double fac_sol = st_driving_force_norm();
 
+    step_materialize_active();
     const int n_act_all = (int) ActiveParticleList.size();
     const int initial_pending = StTInitialFieldPending;
     StTInitialFieldPending = 0; /* cleared even when nothing is selected: every particle is active at this first call, so an empty list means this rank has no gas, and cells arriving later carry their TurbAccel with them */
@@ -986,6 +987,7 @@ void add_turb_accel()
 static void turb_driving_energy_half_kick(int second_half)
 {
     cpu_charge(CPU_MISC, measure_time());
+    step_materialize_active();
     const int n_act = (int) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
     int ran_gpu = 0;

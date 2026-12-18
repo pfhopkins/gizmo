@@ -583,6 +583,7 @@ void gravity_tree(void)
 #endif
     }
     gravity_last_ninter_prepare(NumPart);
+    bool grav_walk_retried = false;
 gravity_walk_attempt:
 #ifdef GRAVTREE_STELLAR_SOURCE_CACHE
     force_treewalk_begin_stellar_source_cache();
@@ -596,10 +597,11 @@ gravity_walk_attempt:
         StepActiveDeviceView walk_active;
         const bool walk_resident = (Ewald_iter == 0) && step_borrow_active_device(walk_active);
 #if !defined(HERMITE_INTEGRATION) && !defined(ADAPTIVE_TREEFORCE_UPDATE)
-        const bool defer_processed_zero = walk_resident;
+        const bool defer_processed_zero = walk_resident && !grav_walk_retried;
 #else
         const bool defer_processed_zero = false;
 #endif
+        int processed_zeroed = 0;
         if(!defer_processed_zero) {
             step_materialize_active();
             GravPrimaryLoopLen = (int) ActiveParticleList.size();
@@ -607,6 +609,7 @@ gravity_walk_attempt:
             #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
 #endif
             for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
+            processed_zeroed = 1;
         } else {
             GravPrimaryLoopLen = walk_active.count;
         }
@@ -631,7 +634,7 @@ gravity_walk_attempt:
         int host_candidates = 0;   /* the Ewald-correction walk takes every target alone, so its host loop needs no packets */
         int gpu_walk_succeeded = 0;
         if(Ewald_iter == 0) {
-            gpu_walk_succeeded = gpu_gravtree_walk_primary(&host_candidates, walk_resident ? &walk_active : nullptr);
+            gpu_walk_succeeded = gpu_gravtree_walk_primary(&host_candidates, walk_resident ? &walk_active : nullptr, &processed_zeroed);
         } else {
             gpu_ewald_walk_primary();
         }
@@ -652,11 +655,12 @@ gravity_walk_attempt:
             } else {
                 if(defer_processed_zero) {
                     step_materialize_active();
-                    if(gpu_walk_succeeded == 0) {
+                    if(!processed_zeroed && gpu_walk_succeeded == 0) {
 #ifdef _OPENMP
                         #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
 #endif
                         for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
+                        processed_zeroed = 1;
                     }
                 }
                 const int *cand_pos = NULL;
@@ -958,6 +962,7 @@ gravity_walk_attempt:
                  * cost belongs in the same rows; charge the build here so the walk row it sits
                  * inside does not absorb it. */
                 cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_repair_start, my_second()), child0_repair));
+                grav_walk_retried = true;
                 goto gravity_walk_attempt;
             }
         }
@@ -984,6 +989,7 @@ gravity_walk_attempt:
        the tree's own contributions are complete (imports included) but not yet multiplied by All.G
        in the loop below, and the direct sum is in those same G-free units. It lies inside the walk's bracket
        (t0..t1 below), which charges it to treewalk with the walk; a charge here would count it twice. */
+    step_materialize_active();
     star_direct_gravity_build_table();
     star_direct_gravity_compute();
     star_direct_gravity_free_table();

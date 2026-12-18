@@ -6411,7 +6411,11 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
         if(send_scratch.prefix.data() || recv_scratch.prefix.data()) {
             exec.fence("corridor device maps ready");
         }
+        if(ready && gizmo_gpu_check_last_error("corridor_device_maps_fence", 0, 0)) {
+            ready = false;
+        }
     } catch(...) {
+        ready = false;
         int fenced = 0;
         gx_stride_fence_device_safe(fenced);
     }

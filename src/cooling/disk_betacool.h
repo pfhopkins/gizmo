@@ -41,6 +41,7 @@ static inline void disk_betacool_parent_routine(void)
      * Never loop NumPart in a per-step routine — see Phil's full-loop rule.
      * Loop body is embarrassingly parallel; index-based iteration so OMP can
      * partition cleanly over the std::vector. */
+    step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)

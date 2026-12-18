@@ -479,6 +479,7 @@ double Z_for_stellar_evol(int i)
 #if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
 void update_stellarnumber_and_timedistribofstarformation(void)
 {
+    step_materialize_active();
     int i; for (int i : ActiveParticleList)
     {
         if(P[i].Type == 4 && P[i].Mass > 0)

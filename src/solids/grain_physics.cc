@@ -52,6 +52,7 @@ void apply_grain_dragforce(void)
         auto drag_eligible_caller = [](int ii) {
             return IS_PARTICLE_DRAGVALID(P[ii].Type, P[ii].FluidType) && (P[ii].Mass > 0);
         };
+        step_materialize_active();
         std::vector<int> grain_indices;
         const size_t n_act_all = ActiveParticleList.size();
 #ifdef _OPENMP

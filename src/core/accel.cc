@@ -199,6 +199,7 @@ void compute_hydro_densities_and_forces(void)
    Not comoving: velocities and accelerations are physical. */
 static void shearing_sheet_coriolis_boris(void)
 {
+    step_materialize_active();
     const int ph = BOX_SHEARING_PHI_COORDINATE;
     const double omega = BOX_SHEARING_OMEGA_BOX_CENTER;
     const int n_active = (int) ActiveParticleList.size();

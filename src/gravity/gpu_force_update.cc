@@ -1660,7 +1660,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 #ifdef SINK_PARTICLES
             host_physics |= pp[i].Type == 5;
 #endif
-#if defined(GIZMO_TIMESTEP_STELLAR_AGE) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
+#if (defined(GIZMO_TIMESTEP_STELLAR_AGE) || (defined(GALSF) && !defined(CHIMES))) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
             host_physics |= is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0;
 #endif
             double aphys;
@@ -1673,6 +1673,14 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                 cell[i].HydroWorkEstimate += (float)domain_gas_work_weight_core(i, pp, cell);
                 cell[i].MinHydroWorkBin = min_work_bin(cell[i].MinHydroWorkBin, (signed char)pp[i].TimeBin);
             }
+#if defined(GALSF) && !defined(CHIMES) && defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
+            else if(is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0) {
+                const double star_age = evaluate_stellar_age_Gyr_core(i, pp);
+                const double weight = (star_age > 0.1) ? 3.125 : ((star_age > 0.035) ? 5.0 : 10.0);
+                pp[i].ExtraWorkEstimate += (float)weight;
+                pp[i].MinExtraWorkBin = min_work_bin(pp[i].MinExtraWorkBin, (signed char)pp[i].TimeBin);
+            }
+#endif
             proposals[j] = timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
         });
         launch_commit(false);
@@ -2625,7 +2633,11 @@ extern "C" int gpu_force_update_hmax_local(void)
             });
             OTH_CONTROL_SITE(HmaxClaimFence);
             Kokkos::fence("gpu_hmax_claim_chains");
-            if(gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active)) {return 0;}
+            if(gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active)) {
+                DomainList = NULL;
+                DomainNumChanged = 0;
+                return 1;
+            }
         }
         if(flags_dev[1]) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
         const int n_claimed = flags_dev[0];
@@ -2720,7 +2732,13 @@ extern "C" int gpu_force_update_hmax_local(void)
         });
         OTH_CONTROL_SITE(HmaxRaiseFence);
         Kokkos::fence("gpu_hmax_raise_bands");
-        if(gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active)) {return 0;}
+        if(gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active)) {
+            if(!mirror) {gpu_node_dirty_mark_unsafe();}
+            mode_b_host_tree_refresh_nodes_from_device();
+            DomainList = NULL;
+            DomainNumChanged = 0;
+            return 1;
+        }
     }
     /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical
        nodes; a list that overflowed leaves the set unsafe, which the repair answers with a whole-tree sweep */

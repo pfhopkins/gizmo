@@ -881,6 +881,7 @@ void drift_particle(int i, integertime time1);
    entries leftward and preserves their order. */
 int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
+int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1);
 void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);

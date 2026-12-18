@@ -750,6 +750,7 @@ static void cbe_dust_gas_drag_cell(int i, struct particle_data *pp, struct gas_c
 
 void cbe_dust_gas_drag(void)
 {
+    step_materialize_active();
     const int n_act = (int) ActiveParticleList.size();
     if(n_act <= 0) {return;}
     const int *act_ptr = ActiveParticleList.data();

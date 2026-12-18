@@ -264,6 +264,7 @@ void eos_limits_record_host(int composition_type, int counter, int energy_index,
 void eos_limits_count_cell_updates(void)
 {
     if(!EosLimitsHost) {return;}
+    step_materialize_active();
     const int n_active = (int)ActiveParticleList.size();
     unsigned long long n_by_slot[EOS_LIMIT_SLOTS] = {0};
     if(gizmo_particle_storage_is_device_resident() && gizmo_gpu_is_host_backend() == 0 && n_active >= 4096) {

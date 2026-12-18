@@ -395,6 +395,7 @@ double sink_wind_spawn_threshold(int i, double spendable_mass)
 void spawn_sink_wind_feedback(void)
 {
     if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
+    step_materialize_active();
     int n_particles_split = 0, MPI_n_particles_split;
     const size_t original_active_count = ActiveParticleList.size();
     int shadow_n = 0;

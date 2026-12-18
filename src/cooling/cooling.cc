@@ -4800,6 +4800,7 @@ double GetLambdaSpecies(long k_index, long index_x0y0, long index_x0y1, long ind
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
 void selfshield_local_incident_uv_flux(void)
 {   /* include local self-shielding with the following */
+    step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -6252,15 +6253,14 @@ static double g_tsub_kick_ov_halo_fence_s = 0;
 static double g_tsub_kick_ov_begin_async_s = 0;
 static double g_tsub_kick_ov_int_launch_s = 0;
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
-static bool tsub_causal_trace_enabled()
+static int g_tsub_causal_trace_enabled = 0;
+static int g_tsub_causal_trace_inited = 0;
+static unsigned long long g_tsub_causal_round_seq = 0;
+
+static inline bool tsub_causal_trace_enabled()
 {
 #ifdef OTH_P0_SCOREBOARD
-    static int cached = -1;
-    if(cached < 0) {
-        const char *env = getenv("GIZMO_TSUB_CAUSAL_TRACE");
-        cached = (env && env[0] != '\0' && env[0] != '0') ? 1 : 0;
-    }
-    return cached != 0;
+    return g_tsub_causal_trace_enabled != 0;
 #else
     return false;
 #endif
@@ -6271,13 +6271,15 @@ struct TransportKickSplitTimer {
     GizmoGpuEvent int_events[2];
     bool ready = false;
     bool unavailable = false;
+    bool int_ready = false;
+    bool int_unavailable = false;
     bool int_pending = false;
     unsigned long long samples = 0, flux_samples = 0, degree_samples = 0;
     int64_t max_boundary_pairs_per_row = 0;
     double boundary_flux_s = 0., rt_kick_s = 0., wire_pack_s = 0.;
 
     /* All-rank same-round causal window counters (zero overhead when GIZMO_TSUB_CAUSAL_TRACE=0). */
-    double win_samples = 0., win_halo_fence_s = 0., win_backlog_s = 0.;
+    double win_samples = 0., win_halo_fence_s = 0., win_enq_s = 0., win_backlog_s = 0.;
     double win_flux_s = 0., win_kick_s = 0., win_pack_s = 0.;
     double win_int_samples = 0., win_int_gpu_s = 0.;
     double win_b_rows = 0., win_int_rows = 0., win_send_slots = 0.;
@@ -6285,7 +6287,7 @@ struct TransportKickSplitTimer {
 
     void reset_window()
     {
-        win_samples = win_halo_fence_s = win_backlog_s = 0.;
+        win_samples = win_halo_fence_s = win_enq_s = win_backlog_s = 0.;
         win_flux_s = win_kick_s = win_pack_s = 0.;
         win_int_samples = win_int_gpu_s = 0.;
         win_b_rows = win_int_rows = win_send_slots = 0.;
@@ -6297,6 +6299,7 @@ struct TransportKickSplitTimer {
         for(auto &event : events) {event.destroy();}
         for(auto &event : int_events) {event.destroy();}
         ready = false;
+        int_ready = false;
         int_pending = false;
     }
 
@@ -6306,14 +6309,8 @@ struct TransportKickSplitTimer {
         if(!ready) {
             for(auto &event : events) {
                 if(event.create_timed()) {
-                    release();
-                    unavailable = true;
-                    return false;
-                }
-            }
-            for(auto &event : int_events) {
-                if(event.create_timed()) {
-                    release();
+                    for(auto &ev : events) {ev.destroy();}
+                    ready = false;
                     unavailable = true;
                     return false;
                 }
@@ -6323,11 +6320,32 @@ struct TransportKickSplitTimer {
         return events[0].record(exec) == 0;
     }
 
-    void collect_interior_if_pending()
+    bool begin_interior(const Kokkos::DefaultExecutionSpace &exec)
+    {
+        if(int_unavailable || GizmoGpuEvent::error_pending()) {return false;}
+        if(!int_ready) {
+            for(auto &event : int_events) {
+                if(event.create_timed()) {
+                    for(auto &ev : int_events) {ev.destroy();}
+                    int_ready = false;
+                    int_unavailable = true;
+                    return false;
+                }
+            }
+            int_ready = true;
+        }
+        return int_events[0].record(exec) == 0;
+    }
+
+    void collect_interior_if_pending(bool force_fence = false)
     {
         if(!int_pending) {return;}
         int_pending = false;
-        if(!ready) {return;}
+        if(!int_ready) {return;}
+        if(force_fence) {
+            try { Kokkos::DefaultExecutionSpace().fence("tsub_causal_int_flush"); }
+            catch(...) { return; }
+        }
         const double dt = GizmoGpuEvent::elapsed_seconds(int_events[0], int_events[1]);
         if(dt >= 0.) {
             win_int_samples += 1.0;
@@ -6336,7 +6354,7 @@ struct TransportKickSplitTimer {
     }
 
     void collect(bool split_flux, int n_act, int n_exp, int n_int, int n_send,
-                 double total_wait_s, bool record_r0_cum, bool record_causal)
+                 double total_wait_s, double enq_s, bool record_r0_cum, bool record_causal)
     {
         const double flux = split_flux && n_exp > 0 ? GizmoGpuEvent::elapsed_seconds(events[0], events[1]) : 0.;
         const double kick = n_exp > 0 ? GizmoGpuEvent::elapsed_seconds(events[1], events[2]) : 0.;
@@ -6353,15 +6371,15 @@ struct TransportKickSplitTimer {
                     for(int q = 0; q < n_exp; q++) {
                         const int row = n_int == 0 ? q : g_kick_export_rows[q];
                         const int64_t deg = offsets[row + 1] - offsets[row];
-                        b_edges += deg;
+                        if(record_causal) {b_edges += deg;}
                         if(deg > round_max_deg) {round_max_deg = deg;}
                     }
-                    if(n_act <= gizmo_sym_neighbor_list.num_active) {
+                    if(record_causal && n_act <= gizmo_sym_neighbor_list.num_active) {
                         const int64_t tot_edges = offsets[n_act];
                         int_edges = (tot_edges >= b_edges) ? (tot_edges - b_edges) : 0;
                     }
                 }
-            } else if(offsets && n_exp == 0 && n_act <= gizmo_sym_neighbor_list.num_active) {
+            } else if(record_causal && offsets && n_exp == 0 && n_act <= gizmo_sym_neighbor_list.num_active) {
                 int_edges = offsets[n_act];
             }
         }
@@ -6381,6 +6399,7 @@ struct TransportKickSplitTimer {
             const double backlog = (total_wait_s > gpu_halo) ? (total_wait_s - gpu_halo) : 0.;
             win_samples += 1.0;
             win_halo_fence_s += total_wait_s;
+            win_enq_s += enq_s;
             win_backlog_s += backlog;
             win_flux_s += flux;
             win_kick_s += kick;
@@ -6396,30 +6415,58 @@ struct TransportKickSplitTimer {
 };
 static TransportKickSplitTimer g_tsub_kick_split;
 #endif
+void transport_substep_kick_init_causal_trace(void)
+{
+#if defined(OTH_P0_SCOREBOARD) && defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    if(g_tsub_causal_trace_inited) {return;}
+    int flag = 0;
+    if(ThisTask == 0) {
+        const char *env = getenv("GIZMO_TSUB_CAUSAL_TRACE");
+        flag = (env && env[0] != '\0' && env[0] != '0') ? 1 : 0;
+    }
+    MPI_Bcast(&flag, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    g_tsub_causal_trace_enabled = flag;
+    g_tsub_causal_trace_inited = 1;
+#endif
+}
+void transport_substep_kick_note_causal_round(void)
+{
+#if defined(OTH_P0_SCOREBOARD) && defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
+    g_tsub_causal_round_seq++;
+#endif
+}
 void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
 {
 #if defined(OTH_P0_SCOREBOARD) && defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
     if(!tsub_causal_trace_enabled() || topo_calls == 0ULL || (topo_calls % 100ULL) != 0ULL) {return;}
+    g_tsub_kick_split.collect_interior_if_pending(/*force_fence=*/true);
     const auto &s = g_tsub_kick_split;
-    const double loc[14] = {
+    static constexpr size_t CAUSAL_N = 15U;
+    const double loc[CAUSAL_N] = {
         s.win_samples, s.win_halo_fence_s, s.win_backlog_s,
         s.win_flux_s, s.win_kick_s, s.win_pack_s,
         s.win_int_samples, s.win_int_gpu_s,
         s.win_b_rows, s.win_int_rows, s.win_send_slots,
-        s.win_b_edges, s.win_int_edges, s.win_max_b_deg
+        s.win_b_edges, s.win_int_edges, s.win_max_b_deg, s.win_enq_s
     };
     std::vector<double> all_buf;
-    if(ThisTask == 0) {all_buf.resize((size_t)NTask * 14U, 0.);}
-    MPI_Gather(loc, 14, MPI_DOUBLE, ThisTask == 0 ? all_buf.data() : nullptr, 14, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    int gather_ok = 1;
+    if(ThisTask == 0) {
+        try { all_buf.assign((size_t)NTask * CAUSAL_N, 0.); }
+        catch(...) { gather_ok = 0; }
+    }
+    MPI_Bcast(&gather_ok, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if(!gather_ok) {g_tsub_kick_split.reset_window(); return;}
+    MPI_Gather(loc, (int)CAUSAL_N, MPI_DOUBLE, ThisTask == 0 ? all_buf.data() : nullptr, (int)CAUSAL_N, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
         int active_ranks = 0, rmax = -1;
         double max_halo_ms = -1.0;
-        double sum_per_round[12] = {0.};
+        double sum_per_round[13] = {0.};
         double sum_int_ms = 0.;
         int int_ranks = 0;
         double max_deg_mean_sum = 0.;
         for(int r = 0; r < NTask; r++) {
-            const double *v = &all_buf[(size_t)r * 14U];
+            const double *v = &all_buf[(size_t)r * CAUSAL_N];
             if(v[0] <= 0.) {continue;}
             active_ranks++;
             const double inv = 1.0 / v[0];
@@ -6435,6 +6482,7 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
             sum_per_round[7] += v[10] * inv;
             sum_per_round[8] += v[11] * inv;
             sum_per_round[9] += v[12] * inv;
+            sum_per_round[10] += v[14] * inv * 1000.0;
             max_deg_mean_sum += v[13];
             if(v[6] > 0.) {
                 int_ranks++;
@@ -6442,14 +6490,15 @@ void transport_substep_kick_report_causal_window(unsigned long long topo_calls)
             }
         }
         if(active_ranks > 0 && rmax >= 0) {
-            const double *m = &all_buf[(size_t)rmax * 14U];
+            const double *m = &all_buf[(size_t)rmax * CAUSAL_N];
             const double minv = 1.0 / m[0];
             const double rinv = 1.0 / (double)active_ranks;
             const double m_int_ms = (m[6] > 0.) ? (m[7] / m[6]) * 1000.0 : 0.0;
             const double avg_int_ms = (int_ranks > 0) ? (sum_int_ms / (double)int_ranks) : 0.0;
-            printf("..tsub_causal (topo=%llu, rmax=r%d, nr=%d): halo_ms=%.3f/%.3f | backlog=%.3f/%.3f b_flux=%.3f/%.3f b_kick=%.3f/%.3f b_pack=%.3f/%.3f int_gpu=%.3f/%.3f | b_rows=%.0f/%.0f int_rows=%.0f/%.0f b_edges=%.0f/%.0f int_edges=%.0f/%.0f max_b_deg=%.0f/%.0f send=%.0f/%.0f\n",
+            printf("..tsub_causal (topo=%llu, rmax=r%d, nr=%d): halo_ms=%.3f/%.3f | enq=%.3f/%.3f backlog=%.3f/%.3f b_flux=%.3f/%.3f b_kick=%.3f/%.3f b_pack=%.3f/%.3f int_gpu=%.3f/%.3f | b_rows=%.0f/%.0f int_rows=%.0f/%.0f b_edges=%.0f/%.0f int_edges=%.0f/%.0f max_b_deg=%.0f/%.0f send=%.0f/%.0f\n",
                    topo_calls, rmax, active_ranks,
                    m[1] * minv * 1000.0, sum_per_round[0] * rinv,
+                   m[14] * minv * 1000.0, sum_per_round[10] * rinv,
                    m[2] * minv * 1000.0, sum_per_round[1] * rinv,
                    m[3] * minv * 1000.0, sum_per_round[2] * rinv,
                    m[4] * minv * 1000.0, sum_per_round[3] * rinv,
@@ -9096,10 +9145,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const bool causal_on = tsub_causal_trace_enabled();
             const bool rank_zero = ThisTask == 0;
             const bool r0_sample = rank_zero && (g_tsub_kick_ov_calls & 31ULL) == 0;
-            const bool causal_sample = causal_on && (g_tsub_kick_ov_calls & 15ULL) == 0;
+            const bool causal_sample = causal_on && (g_tsub_causal_round_seq & 15ULL) == 0;
             const bool sample = r0_sample || causal_sample;
-            const double halo_enq_t0 = sample ? my_second() : 0.;
+            const double halo_enq_t0 = causal_sample ? my_second() : 0.;
             double total_wait_s = 0.;
+            double enq_s = 0.;
             bool events_ok = false;
 #ifdef TRANSPORT_SUBSTEP_PAIR_FLUX
             auto halo_pairs = deferred_pairs;
@@ -9159,7 +9209,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     exec.fence(g_tsub_kick_halo_fence_lbl);
                     const double halo_fence_t1 = my_second();
                     halo_fence_s = timediff(halo_fence_t0, halo_fence_t1);
-                    if(sample) {total_wait_s = timediff(halo_enq_t0, halo_fence_t1);}
+                    if(causal_sample) {
+                        enq_s = timediff(halo_enq_t0, halo_fence_t0);
+                        total_wait_s = timediff(halo_enq_t0, halo_fence_t1);
+                    }
                     g_tsub_kick_ov_halo_fence_s += halo_fence_s;
                     g_tsub_kick_ov_calls++;
                 }
@@ -9205,8 +9258,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             const double int_launch_t0 = my_second();
             bool int_ev_started = false;
             try {
-                if(causal_sample && n_int_now > 0 && g_tsub_kick_split.ready) {
-                    int_ev_started = (g_tsub_kick_split.int_events[0].record(exec) == 0);
+                if(causal_sample && n_int_now > 0) {
+                    int_ev_started = g_tsub_kick_split.begin_interior(exec);
                 }
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(defer_boundary_publish) {
@@ -9256,7 +9309,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             g_tsub_kick_ov_int_launch_s += timediff(int_launch_t0, my_second());
             /* The halo fence has already completed all four events. Read them
              * after posting the sends and launching interior work. */
-            if(events_ok) {g_tsub_kick_split.collect(split_flux, n_act, n_exp_now, n_int_now, tot_send, total_wait_s, r0_sample, causal_sample);}
+            if(events_ok) {g_tsub_kick_split.collect(split_flux, n_act, n_exp_now, n_int_now, tot_send, total_wait_s, enq_s, r0_sample, causal_sample);}
             if(rank_zero && g_tsub_kick_ov_calls % 500 == 0) {
                 const auto &s = g_tsub_kick_split;
                 printf("..tsub_kick_split (rank0, sampled=%llu) calls=%llu split_flux_samples=%llu "
@@ -9667,6 +9720,8 @@ int  transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb) 
 void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSpace *) {}
 int  transport_substep_kick_hbm_check_warn_fenced(void) {return 1;}
 void transport_substep_kick_hbm_ensure_host_export(void) {}
+void transport_substep_kick_init_causal_trace(void) {}
+void transport_substep_kick_note_causal_round(void) {}
 void transport_substep_kick_report_causal_window(unsigned long long topo_calls) {(void)topo_calls;}
 #endif /* TRANSPORT_SUBSTEP_KICK_COMPACT_HBM */
 #ifndef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE

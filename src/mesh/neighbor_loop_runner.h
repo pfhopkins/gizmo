@@ -2575,6 +2575,7 @@ bool nlr_build_active_list(ActivePredicate is_active,
                            int  *num_local_active_out,
                            const char *malloc_label)
 {
+    step_materialize_active();
     const long n_act = (long) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
     auto pred = [act, &is_active](long k) { return is_active(act[k]) != 0; };

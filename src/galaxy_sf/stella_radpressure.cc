@@ -144,6 +144,7 @@ void StellaRadpSpec::ghost_writeback_end(const neighbor_loop_args& args, const N
 
 void stella_radiation_pressure(void)
 {
+    step_materialize_active();
     std::vector<int> src; std::vector<StellaRadpLocalIn> loc;
     for(int i : ActiveParticleList) {
         const double p = stella_radp_budget(i);
