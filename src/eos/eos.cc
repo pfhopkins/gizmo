@@ -122,14 +122,19 @@ void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cel
    stands for onto the material's strength at the refreshed state (solids/elastic_physics_functions.h), so the stress the forces read is
    consistent with the pressure they read. Trial evaluations (root finding, tables) use the equation of state alone. The device paths
    (drift, cooling) do the same two calls in their own kernels. */
-void refresh_eos_and_project(int i, int state_copies)
+void refresh_eos_and_project_at(int i, struct particle_data *pp, struct gas_cell_data *cell, int state_copies)
 {
-    set_eos_pressure(i, P, CellP);
+    set_eos_pressure(i, pp, cell);
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
-    elastic_project_after_eos(i, state_copies);
+    elastic_project_after_eos_at(i, cell, state_copies);
 #else
     (void)state_copies;
 #endif
+}
+
+void refresh_eos_and_project(int i, int state_copies)
+{
+    refresh_eos_and_project_at(i, P, CellP, state_copies);
 }
 
 

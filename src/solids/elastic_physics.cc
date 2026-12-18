@@ -452,8 +452,12 @@ void elastic_stress_rate(int i, const double velocity_gradient[3][3])
 }
 #endif
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
+void elastic_project_after_eos_at(int i, struct gas_cell_data *cell, int state_copies)
+{
+    elastic_project_after_eos_P(i, cell, state_copies);
+}
 void elastic_project_after_eos(int i, int state_copies)
 {
-    elastic_project_after_eos_P(i, CellP, state_copies);
+    elastic_project_after_eos_at(i, CellP, state_copies);
 }
 #endif

@@ -457,6 +457,7 @@ void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cel
 #define STATE_COPY_COMMITTED 1
 #define STATE_COPY_PREDICTED 2
 void refresh_eos_and_project(int i, int state_copies);
+void refresh_eos_and_project_at(int i, struct particle_data *pp, struct gas_cell_data *cell, int state_copies);
 #ifdef HYDRO_GENERATE_TARGET_MESH
 /* Declared under the same flag the definitions in eos/eos_functions.h carry: they
    used to be defined unconditionally in eos.cc, so an unguarded declaration would
@@ -1014,6 +1015,7 @@ void elastic_stress_rate(int i, const double velocity_gradient[3][3]);
 #endif
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
 void elastic_project_after_eos(int i, int state_copies);
+void elastic_project_after_eos_at(int i, struct gas_cell_data *cell, int state_copies);
 #endif
 #if defined(EOS_ELASTIC) || defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
 GIZMO_GPU_FUNCTION double get_negative_pressure_tensilecorrfac(double r, double h_i, double h_j);
