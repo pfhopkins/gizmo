@@ -100,6 +100,9 @@ constexpr Member members[] = {
 #ifdef TRANSPORT_SUBCYCLE
     CMEMBER(FG_TIMEBIN, Transport_Dt_Subcycle),
 #endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    CMEMBER(FG_TIMEBIN, Super_Timestep_j), CMEMBER(FG_TIMEBIN, Super_Timestep_Dt_Explicit),
+#endif
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     PMEMBER(FG_TIMEBIN, SuperTimestepFlag),
 #endif

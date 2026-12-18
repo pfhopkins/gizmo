@@ -3467,6 +3467,12 @@ pack_oom_bail:
 static struct LETPackContext *g_pack_dest = NULL;
 static int g_pack_dest_n = 0;
 
+/* Prior-build per-own-topleaf packed work estimate (keyed on exact own_topleaves layout) so run
+ * splitting balances nuclear-zoom hot core leaves instead of raw particle count alone. */
+static std::vector<long long> g_let_topleaf_work;
+static std::vector<int>       g_let_topleaf_work_leaves;
+static int g_let_topleaf_work_ntopleaves = 0;
+
 /* A run of own top leaves packed for one destination, kept until the destination's runs are joined. */
 struct LETPackRun {
     int dest, k0, k1, n, hcnt, hcap, failed, leased_pool;
@@ -3477,11 +3483,18 @@ struct LETPackRun {
 };
 
 /* The CPU and native packers share the weighted partition: changing a run
- * boundary would reset the cover opener history at a different top leaf. */
+ * boundary would reset the cover opener history at a different top leaf.
+ * Use about eight runs per worker, weighted by prior packed work when the
+ * full top-leaf layout matches, and by particle count otherwise. */
 static std::vector<int> let_pack_run_bounds(int n_workers, int n_dests, const int *own_topleaves, int n_own,
-                                            const int *device_weights = nullptr)
+                                            bool optional_split, const int *device_weights = nullptr)
 {
-    int per_dest = (4 * n_workers + n_dests - 1) / n_dests;
+    const bool have_prior_work = !optional_split && n_own > 0 &&
+                                 g_let_topleaf_work_ntopleaves == NTopleaves &&
+                                 g_let_topleaf_work.size() == (size_t) n_own &&
+                                 g_let_topleaf_work_leaves.size() == (size_t) n_own &&
+                                 memcmp(g_let_topleaf_work_leaves.data(), own_topleaves, (size_t) n_own * sizeof(int)) == 0;
+    int per_dest = (8 * n_workers + n_dests - 1) / n_dests;
     if(per_dest > n_own) {per_dest = n_own;}
     if(per_dest < 1) {per_dest = 1;}
     std::vector<long long> weight_prefix;
@@ -3490,7 +3503,9 @@ static std::vector<int> let_pack_run_bounds(int n_workers, int n_dests, const in
     for(int k = 0; k < n_own; k++)
     {
         const long np = device_weights ? device_weights[k] : Nodes[DomainNodeIndex[own_topleaves[k]]].N_part;
-        weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + ((np > 0) ? np : 1);
+        const long long prior_work = have_prior_work ? g_let_topleaf_work[(size_t) k] : 0;
+        const long long weight = prior_work > 0 ? prior_work : (np > 0 ? (long long) np : 1LL);
+        weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + weight;
     }
     bounds.assign((size_t) per_dest + 1, 0);
     bounds[(size_t) per_dest] = n_own;
@@ -3537,7 +3552,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
     std::vector<long long> first_run;
     try
     {
-        const std::vector<int> bounds = let_pack_run_bounds(n_workers, n_dest_in, own_topleaves, n_own);
+        const std::vector<int> bounds = let_pack_run_bounds(n_workers, n_dest_in, own_topleaves, n_own, optional_split);
         const int per_dest = (int) bounds.size() - 1;
         runs.reserve((size_t) n_dest_in * (size_t) per_dest);
         first_run.resize((size_t) n_dest_in + 1);
@@ -3661,6 +3676,31 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         pk->cover_max_depth = own_max_depth;
         pk->cover_balanced_off = own_balanced_off;
         pk->last_open_leaf = own_hint;
+    }
+
+    if(!optional_split && n_runs > 0)
+    {
+        try
+        {
+            g_let_topleaf_work.assign((size_t) n_own, 0LL);
+            for(long long u = 0; u < n_runs; u++)
+            {
+                const LETPackRun &x = runs[(size_t) u];
+                if(x.failed || x.k1 <= x.k0) {continue;}
+                const long long span = (long long)(x.k1 - x.k0);
+                const long long rec_w = (long long) x.n + 1LL;
+                const long long per_leaf = (rec_w + span - 1LL) / span;
+                for(int k = x.k0; k < x.k1; k++) {g_let_topleaf_work[(size_t) k] += per_leaf;}
+            }
+            g_let_topleaf_work_leaves.assign(own_topleaves, own_topleaves + n_own);
+            g_let_topleaf_work_ntopleaves = NTopleaves;
+        }
+        catch(const std::bad_alloc &)
+        {
+            g_let_topleaf_work.clear();
+            g_let_topleaf_work_leaves.clear();
+            g_let_topleaf_work_ntopleaves = 0;
+        }
     }
 
     /* Prefix sums over each destination's contiguous runs determine the disjoint copy ranges. */
@@ -4618,7 +4658,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         for(int i : own_topleaves) {top.push_back({i, DomainNodeIndex[i]});}
         const int n_split = split_all ? n_cover_dest : (int) heavy_dests.size();
         std::vector<int> bounds;
-        if(n_split > 0) {bounds = let_pack_run_bounds(n_workers, n_split, own_topleaves.data(), n_own, device_weights);}
+        if(n_split > 0) {bounds = let_pack_run_bounds(n_workers, n_split, own_topleaves.data(), n_own, !split_all, device_weights);}
         peers.resize((size_t) NTask);
         peer_flags.resize((size_t) NTask);
 #ifndef SUBFIND

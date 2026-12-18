@@ -1498,7 +1498,18 @@ finish_mpi:
  * ========================================================================= */
 namespace {
 
-using DeviceBuffer = std::unique_ptr<void, decltype(&gizmo_gpu_free_device)>;
+void gpu_force_update_safe_free_device(void *ptr)
+{
+    if(!ptr) {return;}
+    try {
+        gizmo_gpu_free_device(ptr);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90001020, "gpu_force_update: DeviceBuffer free fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+using DeviceBuffer = std::unique_ptr<void, decltype(&gpu_force_update_safe_free_device)>;
 
 /* Rank-local scratch failures may fall back. Drain the default execution space
  * before unwinding allocations that a submitted kernel could still reference. */
@@ -1515,7 +1526,7 @@ void scan_recover(const char *site)
 DeviceBuffer scan_active_indices(int count, const char *label)
 {
     const size_t bytes = (size_t) count * sizeof(int);
-    DeviceBuffer active(gizmo_gpu_alloc_device(bytes, label), gizmo_gpu_free_device);
+    DeviceBuffer active(gizmo_gpu_alloc_device(bytes, label), gpu_force_update_safe_free_device);
     if(active && !gizmo_gpu_copy_to_device_staged(active.get(), ActiveParticleList.data(), bytes)) {active.reset();}
     return active;
 }
@@ -1586,6 +1597,11 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 #endif
     summary.bins.load_totals();
     if(count == 0) {return true;}
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &) {
+        return false;
+    }
     StepActiveDeviceView active;
     const int *indices = step_borrow_active_device(active) && active.count == count
                        ? active.ids : step_active_device_ids();
@@ -1602,7 +1618,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
             gizmo_gpu_alloc_shared(sizeof(TimestepCommitSummary), "step_timestep_summary"));
     }
     if(!timestep_summary_device) {
-        if(transient) {gizmo_gpu_free_device(scratch);}
+        if(transient) {gpu_force_update_safe_free_device(scratch);}
         return false;
     }
     auto *result = timestep_summary_device;
@@ -1612,7 +1628,9 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     for(int bin = 0; bin < TIMEBINS; ++bin) {
         if(TimeBinActive[bin]) {active_bins.mask |= uint64_t(1) << bin;}
     }
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    const SuperTimestepDenoms super_denoms = make_super_timestep_denoms();
+#endif
     using namespace particle_arena;
     const FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_HYDRO_ACCUM)
                           | fields(FG_THERM_COOL) | fields(FG_RT);
@@ -1681,7 +1699,11 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
             const bool gas = pp[i].Type == 0;
             const float gas_work = gas && !host_physics ? (float)domain_gas_work_weight_core(i, pp, cell) : 0.f;
             double aphys;
-            const integertime raw = host_physics ? -1 : timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
+            const integertime raw = host_physics ? -1 : timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell, active_bins.mask
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                                                                           , super_denoms
+#endif
+                                                                           );
             if(raw < 0) {
                 exception_slots[Kokkos::atomic_fetch_add(&result->host_proposals, 1)] = {j, i};
                 return;
@@ -1770,7 +1792,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
         gizmo_request_controlled_stop(90001005, "GPU timestep phase failed after it began writing particles",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
-    if(transient) {gizmo_gpu_free_device(scratch);}
+    if(transient) {gpu_force_update_safe_free_device(scratch);}
     return true;
 #else
     (void)summary; (void)count; (void)dt_displacement; (void)min_step; (void)max_step;
@@ -1900,8 +1922,8 @@ bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count)
     if(!resident_indices && (size_t) count > ActiveParticleList.size()) {return false;}
     int *d_idx = NULL;
     GpuHmaxParticle *d_out = NULL;
-    DeviceBuffer tmp_idx(NULL, gizmo_gpu_free_device);
-    DeviceBuffer tmp_out(NULL, gizmo_gpu_free_device);
+    DeviceBuffer tmp_idx(NULL, gpu_force_update_safe_free_device);
+    DeviceBuffer tmp_out(NULL, gpu_force_update_safe_free_device);
     struct HmaxGatherGuard {
         bool &flag;
         bool active;
@@ -2059,7 +2081,7 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates)
     if(!gpu_domain_takes(count) || !gizmo_device_has_room(2 * bytes, 0.5)) {return false;}
     auto active = scan_active_indices(count, "rt_source_active_indices");
     if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"), gizmo_gpu_free_device);
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"), gpu_force_update_safe_free_device);
     if(!output) {return false;}
     const int *indices = static_cast<const int *>(active.get());
     int *selected = static_cast<int *>(output.get());
@@ -2583,7 +2605,7 @@ bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int coun
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase;
     const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_pack_top"), gizmo_gpu_free_device);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_pack_top"), gpu_force_update_safe_free_device);
     auto *out = static_cast<DomainHmaxPacked *>(device.get());
     if(!out) {return false;}
     try {
@@ -2609,7 +2631,7 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
     const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
     const integertime ti = All.Ti_Current;
     const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_apply_top"), gizmo_gpu_free_device);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_apply_top"), gpu_force_update_safe_free_device);
     std::unique_ptr<void, decltype(&gizmo_gpu_free_shared)> scratch(
         gizmo_gpu_alloc_shared(((size_t)ntop + 1) * sizeof(int), "hmax_changed_top"), gizmo_gpu_free_shared);
     auto *records = static_cast<const DomainHmaxPacked *>(device.get());
@@ -2672,7 +2694,7 @@ bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase;
     const size_t bytes = (size_t)count * sizeof(NodeMotionBound);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_pack_top"), gizmo_gpu_free_device);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_pack_top"), gpu_force_update_safe_free_device);
     auto *records = static_cast<NodeMotionBound *>(device.get());
     if(!records || !gizmo_gpu_copy_to_device_staged(records, host, bytes)) {return false;}
     try {
@@ -2701,7 +2723,7 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
     const size_t bytes = (size_t)count * sizeof(NodeMotionBound);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_apply_top"), gizmo_gpu_free_device);
+    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_apply_top"), gpu_force_update_safe_free_device);
     std::unique_ptr<void, decltype(&gizmo_gpu_free_shared)> scratch(
         gizmo_gpu_alloc_shared(((size_t)ntop + 1) * sizeof(int), "motion_changed_top"), gizmo_gpu_free_shared);
     const auto *records = static_cast<const NodeMotionBound *>(device.get());
