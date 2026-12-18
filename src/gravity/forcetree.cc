@@ -393,6 +393,7 @@ static void force_refresh_hmax_per_type_host(int Numnodestree, int skip_internal
  * via force_bump_hmax_refresh_generation(). */
 static long g_force_treebuild_generation = 0;
 static double g_pub_pseudo_s = 0, g_pub_allred_s = 0, g_pub_scatter_s = 0, g_pub_fin_s = 0;
+static unsigned long long g_tree_eager_aos_writebacks = 0;
 static double g_pub_resum_s = 0, g_pub_shadow_s = 0, g_pub_stop_s = 0, g_pub_srm_s = 0;
 static long g_force_hmax_refresh_generation = 0;
 long force_treebuild_generation(void)        { return g_force_treebuild_generation; }
@@ -405,6 +406,23 @@ void force_bump_hmax_refresh_generation(void) { g_force_hmax_refresh_generation+
  * here, and these links are the only record of that.  Set by a successful whole-tree build, dropped
  * when the tree goes away or when the particle array is reordered underneath it. */
 static int g_force_global_topology_valid = 0;
+static long g_gpu_publication_generation = -1;
+static integertime g_gpu_publication_ti;
+
+bool force_tree_published_gpu_view(ForcePublishedGpuTree &view)
+{
+    view = {};
+    if(g_gpu_publication_generation != force_treebuild_generation() ||
+       !g_force_global_topology_valid || !gpu_gravity_tree_mirror_canonical() ||
+       gpu_topology_build_particle_topleaf_full_npart() != NumPart) {return false;}
+    view = {gpu_gravity_tree_soa(), gpu_topology_build_sorted_idx(),
+            gpu_topology_build_topleaf_start(), gpu_topology_build_topleaf_count(),
+            g_gpu_publication_generation, mode_b_host_tree_bound_epoch(),
+            g_gpu_publication_ti, tree_lifetime_dti(),
+            All.TreeParticleSlots, All.TreeNodeIndexBase, Numnodestree,
+            All.TreeNodeIndexBase + MaxNodes, Numforeignnodes, NTopleaves};
+    return true;
+}
 int  force_tree_global_topology_valid(void) {return g_force_global_topology_valid;}
 void force_tree_invalidate_global_topology(void) {g_force_global_topology_valid = 0;}
 
@@ -649,6 +667,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
         }
     }
 
+    g_gpu_publication_generation = -1;
     struct ForceTreeLeafChainGuard {
         ~ForceTreeLeafChainGuard() { gpu_topology_build_release_leaf_chain(); }
     } force_tree_leaf_chain_guard;
@@ -723,22 +742,8 @@ let_build_attempt:
     }
     while(flag == FORCE_TREEBUILD_OUT_OF_NODES);
     host_topo_s += timediff(t_host_topo, my_second());
-    /* GPU finalize stage replaces force_update_node_recursive's
-     * sibling/father/Father[] outputs.  Order matters:
-     *   1. finalize_father: writes soa->father for all internal nodes
-     *      (covers topnodes — emit_bfs only set inside-topleaf), and
-     *      writes Father[i] for every particle child.  Must run before
-     *      moment_refresh (which reads soa->father in its dependency walk).
-     *   2. finalize_sibling: writes soa->sibling for all internal nodes.
-     *      Must run before nextnode_thread (which reads soa->sibling).
-     *   3. moment_refresh: writes moments + Extnodes/N_part/maxsoft/bitflags.
-     *   4. nextnode_thread: writes nextnode + Nextnode[] from suns_backup.
-     *   5. writeback_d_to_aos: pushes soa->sibling/father into AoS u.d for
-     *      legacy CPU walks.  Clobbers u.suns via union, but suns_backup
-     *      in SoA is the truth.  Runs last so prior steps reading SoA see
-     *      consistent state.  topnode-range center/len was already
-     *      pulled into SoA by gpu_nextnode_backup_suns inside
-     *      force_treebuild_single. */
+    /* Finalize topology, moments, and traversal links in dependency order.
+     * Complete the typed bounds before making the tree visible to LET. */
     /* The GPU tree-finalize steps below are rank-local; on failure they set
      * a soft bad-stop. Once a local stop is pending, skip all subsequent
      * dependent finalize calls so invalid state cannot flow into downstream
@@ -762,13 +767,10 @@ let_build_attempt:
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     /* Payload geometry needs the retained-path lengths and complete Father
      * chains. Moments, nextnode and leaf threading are independent. */
-    let_begin_treebuild_setup(mp == NULL && npart == NumPart);
+    let_begin_treebuild_setup(counts_any[2] == 0);
 #endif
-    /* On discrete non-coherent GPUs (!GPU_TREE_PASSES_ON_DEVICE), keep Nodes_base/Extnodes_base
-     * host-resident throughout force_treebuild: skip per-stage GPU AoS writebacks and instead
-     * pack all NODE/extNODE fields on device in 65536-node HBM chunks + D2H DMA once at the end. */
-    const int staged_aos_wb = gpu_tree_uses_staged_aos_writeback();
-    if(staged_aos_wb) {
+    const bool gpu_build = gpu_gravity_tree_aos_canonical_retired() || gpu_tree_uses_staged_aos_writeback();
+    if(gpu_build) {
         if(!gizmo_controlled_stop_local_reason() && gpu_moment_refresh_ex(-1, 0, /*complete=*/0) != 0) {endrun(90000068);}
         if(!gizmo_controlled_stop_local_reason() && gpu_nextnode_thread_ex(0, /*complete=*/0) != 0) {endrun(90000069);}
         if(!gizmo_controlled_stop_local_reason() && gpu_leaf_chain_materialize() != 0) {endrun(90000079);}
@@ -783,7 +785,8 @@ let_build_attempt:
                  * first host reader materialize it (gpu_gravity_tree_ensure_host_aos).  Completes the
                  * deferred (complete=0) build kernels, as the writeback it replaces did. */
                 gpu_gravity_tree_mark_host_aos_stale();
-            } else if(gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0) == 0) {
+            } else if((++g_tree_eager_aos_writebacks,
+                       gpu_tree_writeback_all_to_aos_staged(Numnodestree, hpt_ok, /*complete=*/0)) == 0) {
                 if(!hpt_ok) {force_refresh_hmax_per_type(Numnodestree, /*skip_internal_topnodes=*/1);}
             } else if(!gizmo_controlled_stop_local_reason()) {
                 /* Staged D2H writeback declined (e.g. tight HBM): fall back cleanly to direct path. */
@@ -813,6 +816,7 @@ let_build_attempt:
         gpu_fin_s += timediff(t_gpu_fin, my_second());
         const double t_aos_hmax = my_second();
         OTH_RAW_HOST_ACQ_IF(Numnodestree > 0 && !gizmo_controlled_stop_local_reason());
+        if(!gizmo_gpu_is_host_backend() && !gizmo_controlled_stop_local_reason()) {++g_tree_eager_aos_writebacks;}
         if(!gizmo_controlled_stop_local_reason() && gpu_topology_writeback_d_to_aos(Numnodestree) != 0) {endrun(90000070);}
         /* Mode B: GPU moment refresh writes scalar hmax but not per-type bands;
          * re-seed those host-side now. MUST run AFTER gpu_topology_writeback_d_to_aos
@@ -848,7 +852,7 @@ let_build_attempt:
      * completed regardless, so no early return here. */
     long long foreign_needed = 0;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-    let_exchange_status_t let_status = let_run_exchange(&foreign_needed, mp == NULL && npart == NumPart);
+    let_exchange_status_t let_status = let_run_exchange(&foreign_needed, counts_any[2] == 0);
 #else
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
 #endif
@@ -868,7 +872,7 @@ let_build_attempt:
      * A LET_OVERFLOW_RETRYABLE on any rank triggers an arena grow + full rebuild.
      * Deciding globally keeps every rank on the same path (downstream + retry are
      * collective). */
-    long long flags_local[23] = {0}, flags_any[23] = {0};
+    long long flags_local[27] = {0}, flags_any[27] = {0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE) ? 1LL : 0LL;
     flags_local[1] = ((let_status == LET_PACK_OOM) || (let_status == LET_COVER_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0)) ? 1LL : 0LL;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
@@ -887,8 +891,12 @@ let_build_attempt:
 #else
     for(int k = 4; k < 11; k++) {flags_local[k] = 0;}
 #endif
+    flags_local[23] = gpu_gravity_tree_aos_retired_builds();
+    flags_local[24] = g_tree_eager_aos_writebacks;
+    flags_local[25] = let_host_fallbacks();
+    flags_local[26] = mode_b_host_tree_lazy_materializations();
     t_pub_part = my_second();
-    MPI_Allreduce(flags_local, flags_any, 23, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(flags_local, flags_any, 27, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
     g_pub_allred_s += timediff(t_pub_part, my_second());
     int overflow_any = (int) flags_any[0], hardfail_any = (int) flags_any[1], not_whole_tree_any = (int) flags_any[2];
     long long need_max = flags_any[3];
@@ -1022,9 +1030,6 @@ let_build_attempt:
         if(ThisTask == 0) {++oth_b0_counts[OTH_B0_BUILDS];}
 #endif
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        if(!not_whole_tree_any && pseudo_ok && !gpu_gravity_tree_host_aos_stale()) {
-            mode_b_host_tree_build();
-        }
         if(preserve_shadow && !not_whole_tree_any && pseudo_ok) {
             host_walk_shadow_validate_count(ghost_get_num_local());
         } else {
@@ -1099,6 +1104,11 @@ let_build_attempt:
        does not qualify either: its crossers went under foreign top-leaves, so its Father[] would send
        the next build's recovery to a leaf this rank does not own. */
     g_force_global_topology_valid = (whole_tree_local && counts_any[2] == 0) ? 1 : 0;
+    if(g_force_global_topology_valid && !not_whole_tree_any && gpu_gravity_tree_mirror_canonical() &&
+       !gizmo_controlled_stop_local_reason()) {
+        g_gpu_publication_ti = All.Ti_Current;
+        g_gpu_publication_generation = g_force_treebuild_generation;
+    }
     static double tree_phase_cum[4] = {0, 0, 0, 0};
     tree_phase_cum[0] += host_topo_s;
     tree_phase_cum[1] += gpu_fin_s;
@@ -1114,6 +1124,8 @@ let_build_attempt:
         printf(" ..Tree pub split (rank0, cum s): pseudo %.2f allred %.2f scatter %.2f fin %.2f resum %.2f shadow %.2f stop=%.2f srm %.2f other %.2f | lazy_mat=%llu foreign_aos_mat=%llu\n",
                g_pub_pseudo_s, g_pub_allred_s, g_pub_scatter_s, g_pub_fin_s, g_pub_resum_s,
                g_pub_shadow_s, g_pub_stop_s, g_pub_srm_s, pub_other_s, mode_b_host_tree_lazy_materializations(), let_foreign_aos_mat_count());
+        printf(" ..treebuild_oth (max rank, cumulative): gpu_tree_aos_retired_builds=%lld eager_aos_writebacks=%lld host_let_fallbacks=%lld lazy_host_view_materializations=%lld\n",
+               flags_any[23], flags_any[24], flags_any[25], flags_any[26]);
 #ifdef OTH_P0_SCOREBOARD
         static long long builds;
         if(++builds <= 3 || builds % 5 == 0) {
@@ -1164,11 +1176,9 @@ static const char *force_emit_bfs_reason(int rc)
  * force_create_empty_nodes() on every non-full-decomp rebuild and lightweight domain repartition.
  * All stored node indices are relative to All.TreeNodeIndexBase so arena base changes restore
  * cleanly; pseudo-particle links are still recomputed every build in force_insert_pseudo_particles(). */
-struct CachedTopTreeNode {
-    MyFloat len;
-    MyFloat center[3];
-    int suns_rel[8];
-};
+static int force_create_empty_nodes_impl(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z,
+                                         int *nodecount, int *nextfree, GpuTreeTopologySeed *seed);
+
 static struct {
     int valid;
     uint64_t epoch;
@@ -1181,7 +1191,7 @@ static struct {
     uint64_t last_di_epoch;
     int last_di_ntopleaves;
     int last_di_base;
-    std::vector<CachedTopTreeNode> nodes;
+    std::vector<GpuTreeTopologySeed> nodes;
     std::vector<int> topnode_rel;
     std::vector<int> domain_idx_rel;
 } g_toptree_skel_cache = {0, 0, 0, 0, 0.0, {0.0, 0.0, 0.0}, 0, 0, 0, 0, 0, {}, {}, {}};
@@ -1197,7 +1207,7 @@ static void force_toptree_skel_cache_release(void)
     g_toptree_skel_cache.last_di_epoch = 0;
     g_toptree_skel_cache.last_di_ntopleaves = 0;
     g_toptree_skel_cache.last_di_base = 0;
-    std::vector<CachedTopTreeNode>().swap(g_toptree_skel_cache.nodes);
+    std::vector<GpuTreeTopologySeed>().swap(g_toptree_skel_cache.nodes);
     std::vector<int>().swap(g_toptree_skel_cache.topnode_rel);
     std::vector<int>().swap(g_toptree_skel_cache.domain_idx_rel);
 }
@@ -1226,24 +1236,29 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
                           && g_toptree_skel_cache.domain_center[2] == DomainCenter[2]
                           && g_toptree_skel_cache.numnodes > 0
                           && g_toptree_skel_cache.numnodes < MaxNodes) ? 1 : 0;
+    const bool device_seed = gpu_gravity_tree_aos_canonical_retired() || gpu_tree_uses_staged_aos_writeback();
+    GpuTreeTopologySeed *seed = nullptr;
     if(skel_hit)
     {
         const int n_skel = g_toptree_skel_cache.numnodes;
-        const CachedTopTreeNode *src_nodes = g_toptree_skel_cache.nodes.data();
+        const GpuTreeTopologySeed *src_nodes = g_toptree_skel_cache.nodes.data();
+        if(device_seed) {seed = g_toptree_skel_cache.nodes.data();}
         const int *src_tn = g_toptree_skel_cache.topnode_rel.data();
         const int *src_di = g_toptree_skel_cache.domain_idx_rel.data();
+        if(!seed) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_skel))
 #endif
-        for(int k = 0; k < n_skel; k++)
-        {
-            struct NODE *nd = &Nodes[base + k];
-            nd->len = src_nodes[k].len;
-            nd->center = {src_nodes[k].center[0], src_nodes[k].center[1], src_nodes[k].center[2]};
-            for(int s = 0; s < 8; s++)
+            for(int k = 0; k < n_skel; k++)
             {
-                const int rel = src_nodes[k].suns_rel[s];
-                nd->u.suns[s] = (rel >= 0) ? (base + rel) : -1;
+                struct NODE *nd = &Nodes[base + k];
+                nd->len = src_nodes[k].len;
+                nd->center = {src_nodes[k].center[0], src_nodes[k].center[1], src_nodes[k].center[2]};
+                for(int s = 0; s < 8; s++)
+                {
+                    const int rel = src_nodes[k].suns_rel[s];
+                    nd->u.suns[s] = (rel >= 0) ? (base + rel) : -1;
+                }
             }
         }
 #ifdef _OPENMP
@@ -1272,12 +1287,25 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
     else
     {
         nfree = base;        /* index of first free node */
-        nfreep = &Nodes[nfree];    /* select first node */
-        nfreep->len = DomainLen;
-        nfreep->center = {(MyFloat)DomainCenter[0], (MyFloat)DomainCenter[1], (MyFloat)DomainCenter[2]};
-        for(j = 0; j < 8; j++) {nfreep->u.suns[j] = -1;}
+        if(device_seed && NTopnodes > 0) {
+            g_toptree_skel_cache.valid = 0;
+            try {
+                g_toptree_skel_cache.nodes.resize(NTopnodes);
+                seed = g_toptree_skel_cache.nodes.data();
+            } catch(const std::bad_alloc &) {}
+        }
+        const Vec3<MyFloat> center = {(MyFloat)DomainCenter[0], (MyFloat)DomainCenter[1], (MyFloat)DomainCenter[2]};
+        if(seed) {
+            seed[0].len = DomainLen;
+            for(int d = 0; d < 3; ++d) {seed[0].center[d] = center[d];}
+            std::fill_n(seed[0].suns_rel, 8, -1);
+        } else {
+            nfreep = &Nodes[nfree];
+            nfreep->len = DomainLen;
+            nfreep->center = center;
+            for(j = 0; j < 8; j++) {nfreep->u.suns[j] = -1;}
+        }
         numnodes = 1;
-        nfreep++;
         nfree++;
 
         /* Root topnode 0 maps to the root tree node All.TreeNodeIndexBase; children are mapped
@@ -1289,7 +1317,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
              * complete + consistent. */
             DomainNodeIndex[TopNodes[0].Leaf] = base;
         }
-        if(force_create_empty_nodes(base, 0, 1, 0, 0, 0, &numnodes, &nfree) < 0) {return FORCE_TREEBUILD_OUT_OF_NODES;}
+        if(force_create_empty_nodes_impl(base, 0, 1, 0, 0, 0, &numnodes, &nfree, seed) < 0) {return FORCE_TREEBUILD_OUT_OF_NODES;}
         gpu_peano_walk_mark_domain_idx_dirty();
         /* H0 post-build validation: every topnode must map to a valid Nodes[] slot. */
         {
@@ -1308,26 +1336,28 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
             try
             {
                 g_toptree_skel_cache.valid = 0;
-                g_toptree_skel_cache.nodes.resize((size_t) numnodes);
+                if(!seed) {g_toptree_skel_cache.nodes.resize((size_t) numnodes);}
                 g_toptree_skel_cache.topnode_rel.resize((size_t) NTopnodes);
                 g_toptree_skel_cache.domain_idx_rel.resize((size_t) NTopleaves);
-                CachedTopTreeNode *dst_nodes = g_toptree_skel_cache.nodes.data();
+                GpuTreeTopologySeed *dst_nodes = g_toptree_skel_cache.nodes.data();
                 int *dst_tn = g_toptree_skel_cache.topnode_rel.data();
                 int *dst_di = g_toptree_skel_cache.domain_idx_rel.data();
+                if(!seed) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, numnodes))
 #endif
-                for(int k = 0; k < numnodes; k++)
-                {
-                    const struct NODE *nd = &Nodes[base + k];
-                    dst_nodes[k].len = nd->len;
-                    dst_nodes[k].center[0] = nd->center[0];
-                    dst_nodes[k].center[1] = nd->center[1];
-                    dst_nodes[k].center[2] = nd->center[2];
-                    for(int s = 0; s < 8; s++)
+                    for(int k = 0; k < numnodes; k++)
                     {
-                        const int sun = nd->u.suns[s];
-                        dst_nodes[k].suns_rel[s] = (sun >= base) ? (sun - base) : -1;
+                        const struct NODE *nd = &Nodes[base + k];
+                        dst_nodes[k].len = nd->len;
+                        dst_nodes[k].center[0] = nd->center[0];
+                        dst_nodes[k].center[1] = nd->center[1];
+                        dst_nodes[k].center[2] = nd->center[2];
+                        for(int s = 0; s < 8; s++)
+                        {
+                            const int sun = nd->u.suns[s];
+                            dst_nodes[k].suns_rel[s] = (sun >= base) ? (sun - base) : -1;
+                        }
                     }
                 }
 #ifdef _OPENMP
@@ -1354,37 +1384,15 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
             }
             catch(const std::bad_alloc &)
             {
-                force_toptree_skel_cache_release();
+                if(!seed) {force_toptree_skel_cache_release();}
             }
         }
     }
     /* if a high-resolution region in a global tree is used, we need to generate an additional set empty nodes to make sure that we have a complete top-level tree for the high-resolution inset */
 
-    /* GPU tree-build replaces the per-particle CPU
-     * insertion loop for inside-topleaf topology.  Order on GPU compile:
-     *   1. force_insert_pseudo_particles (modifies foreign-topleaf u.suns).
-     *   2. Acquire SoA + Peano-walk mirrors.
-     *   3. gpu_topology_build_data_path: per-particle Peano walk + Morton
-     *      sort within each topleaf.
-     *   4. gpu_topology_emit_bfs: BFS from each topleaf root, emits
-     *      inside-topleaf internal-node topology into SoA suns_backup,
-     *      center, len, father.
-     *   5. Writeback inside-topleaf range [topnode_end..numnodes) AoS
-     *      center and len (topnodes [0..topnode_end) already hold exact
-     *      geometry in AoS, and no consumer reads AoS u.suns before
-     *      gpu_topology_writeback_d_to_aos overwrites u.d).  Needed because
-     *      gpu_moment_refresh's mr_writeback_node_ mirrors Nodes_base[k].len
-     *      back into SoA.
-     *
-     * On overflow (rc=1), return -1 so force_treebuild's outer loop grows
-     * TreeAllocFactor and retries -- same contract as the CPU path. */
+    /* Seed the exact top-tree slot map, then append the Morton/BFS topology. */
     {
-        force_insert_pseudo_particles();
-
-        /* the old mark_all_dirty + acquire pair triggered seed_full_
-         * to copy AoS topnode center/len into SoA before BFS.  That seeding now
-         * happens inside gpu_nextnode_backup_suns below (single GPU kernel reads
-         * UVM AoS, writes SoA suns_backup + center + len for [0..numnodes)). */
+        if(!seed) {force_insert_pseudo_particles();}
         if(gpu_peano_walk_acquire() != 0)
         {
             printf("force_treebuild_single: rank %d could not acquire the peano-walk mirrors. That is an allocation\n"
@@ -1392,12 +1400,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
             fflush(stdout);
             return FORCE_TREEBUILD_HARD_FAILURE;
         }
-        /* Snapshot topnode u.suns -> SoA suns_backup.  At this point u.suns
-         * for intermediate topnodes is populated by force_create_empty_nodes;
-         * force_insert_pseudo_particles set u.suns[0] for foreign topleafs;
-         * local topleaf u.suns are uninitialized (BFS will overwrite their
-         * suns_backup entries with the local particle subtree topology). */
-        gpu_nextnode_backup_suns(numnodes);
+        gpu_nextnode_backup_suns(numnodes, seed);
         /* It reports an allocation failure by invalidating the SoA and requesting a stop, and it returns
          * void.  Reading that here names the real site: otherwise the first symptom is the topology emit
          * finding a null SoA, which reads as a topology fault rather than as running out of memory. */
@@ -1429,13 +1432,9 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
         int topnode_end = numnodes;
         numnodes = new_numnodes;
 
-        /* Writeback GPU-built center/len for the newly emitted BFS nodes
-         * [topnode_end..numnodes) to AoS Nodes_base (topnodes [0..topnode_end)
-         * already carry exact center/len from force_create_empty_nodes, and
-         * u.suns is unused now that force_update_node_recursive is retired).
-         * Must run before gpu_moment_refresh, whose mr_writeback_node_ reads
-         * Nodes_base[k].len. */
-        if(!gpu_tree_uses_staged_aos_writeback() && gpu_topology_writeback_to_aos(topnode_end, numnodes) != 0)
+        /* The CPU backend keeps its native node image current. GPU
+         * builds consume geometry through the mirror during finalization. */
+        if(!device_seed && gpu_topology_writeback_to_aos(topnode_end, numnodes) != 0)
         {
             printf("force_treebuild_single: rank %d could not write the built topology back to the node array.\n"
                    "That is not a shortage of tree nodes, so the build is not retried larger.\n", ThisTask);
@@ -1473,13 +1472,12 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
  */
 static inline int force_init_empty_child_node(int parent_no, int parent_top, int bits,
                                               peano1D x, peano1D y, peano1D z,
-                                              int i, int j, int k, int child_no)
+                                              int i, int j, int k, int child_no, GpuTreeTopologySeed *seed)
 {
     const int sub = 7 & peano_hilbert_key((x << 1) + i, (y << 1) + j, (z << 1) + k, bits);
     const int count = i + 2 * j + 4 * k;
     const int child_top = TopNodes[parent_top].Daughter + sub;
 
-    Nodes[parent_no].u.suns[count] = child_no;
 
     /* H0 (top-leaf router geometry SSOT): map this child topnode
      * (PH offset Daughter+sub) to the physical Nodes[] slot (child_no)
@@ -1488,13 +1486,24 @@ static inline int force_init_empty_child_node(int parent_no, int parent_top, int
      * is Morton i+2j+4k — they differ, so the router reads geometry via this map. */
     TopNodeNodeIndex[child_top] = child_no;
 
-    const MyFloat lenhalf = 0.25 * Nodes[parent_no].len;
-    Nodes[child_no].len = 0.5 * Nodes[parent_no].len;
-    Nodes[child_no].center[0] = Nodes[parent_no].center[0] + (2 * i - 1) * lenhalf;
-    Nodes[child_no].center[1] = Nodes[parent_no].center[1] + (2 * j - 1) * lenhalf;
-    Nodes[child_no].center[2] = Nodes[parent_no].center[2] + (2 * k - 1) * lenhalf;
-
-    for(int n = 0; n < 8; n++) {Nodes[child_no].u.suns[n] = -1;}
+    const int direction[3] = {2 * i - 1, 2 * j - 1, 2 * k - 1};
+    if(seed) {
+        const int base = All.TreeNodeIndexBase;
+        auto &parent = seed[parent_no - base];
+        auto &child = seed[child_no - base];
+        parent.suns_rel[count] = child_no - base;
+        const MyFloat lenhalf = 0.25 * parent.len;
+        child.len = 0.5 * parent.len;
+        for(int d = 0; d < 3; ++d) {child.center[d] = parent.center[d] + direction[d] * lenhalf;}
+        std::fill_n(child.suns_rel, 8, -1);
+    } else {
+        NODE &parent = Nodes[parent_no], &child = Nodes[child_no];
+        parent.u.suns[count] = child_no;
+        const MyFloat lenhalf = 0.25 * parent.len;
+        child.len = 0.5 * parent.len;
+        for(int d = 0; d < 3; ++d) {child.center[d] = parent.center[d] + direction[d] * lenhalf;}
+        std::fill_n(child.u.suns, 8, -1);
+    }
 
     if(TopNodes[child_top].Daughter == -1)
     {
@@ -1510,7 +1519,7 @@ static inline int force_init_empty_child_node(int parent_no, int parent_top, int
 }
 
 static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
-                                           int *nextfree)
+                                           int *nextfree, GpuTreeTopologySeed *seed)
 {
     int i, j, k;
 
@@ -1521,7 +1530,7 @@ static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1
                 for(k = 0; k < 2; k++)
                 {
                     const int child_no = *nextfree;
-                    const int child_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i, j, k, child_no);
+                    const int child_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i, j, k, child_no, seed);
 
                     *nextfree = *nextfree + 1;
                     *nodecount = *nodecount + 1;
@@ -1541,15 +1550,15 @@ static int force_create_empty_nodes_serial(int no, int topnode, int bits, peano1
                     }
 
                     if(force_create_empty_nodes_serial(child_no, child_top,
-                                                       bits + 1, 2 * x + i, 2 * y + j, 2 * z + k, nodecount, nextfree) < 0)
+                                                       bits + 1, 2 * x + i, 2 * y + j, 2 * z + k, nodecount, nextfree, seed) < 0)
                         return -1;
                 }
     }
     return 0;
 }
 
-int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z, int *nodecount,
-                              int *nextfree)
+static int force_create_empty_nodes_impl(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z,
+                                         int *nodecount, int *nextfree, GpuTreeTopologySeed *seed)
 {
 #ifdef _OPENMP
     /* Depth-2 parallel top-tree materialization: precompute exact TopNodes subtree sizes
@@ -1596,7 +1605,7 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
                     {
                         const int c1_no = cur_nf++;
                         cur_nc++;
-                        const int c1_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i1, j1, k1, c1_no);
+                        const int c1_top = force_init_empty_child_node(no, topnode, bits, x, y, z, i1, j1, k1, c1_no, seed);
                         if(TopNodes[c1_top].Daughter >= 0)
                         {
                             const peano1D x1 = 2 * x + i1, y1 = 2 * y + j1, z1 = 2 * z + k1;
@@ -1606,7 +1615,7 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
                                     {
                                         const int c2_no = cur_nf++;
                                         cur_nc++;
-                                        const int c2_top = force_init_empty_child_node(c1_no, c1_top, bits + 1, x1, y1, z1, i2, j2, k2, c2_no);
+                                        const int c2_top = force_init_empty_child_node(c1_no, c1_top, bits + 1, x1, y1, z1, i2, j2, k2, c2_no, seed);
                                         const int sub_sz = desc_cnt[(size_t) c2_top];
                                         if(sub_sz > 0)
                                         {
@@ -1626,7 +1635,7 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
                 int loc_nc = tasks[ti].nc_start;
                 int loc_nf = tasks[ti].nf_start;
                 if(force_create_empty_nodes_serial(tasks[ti].no, tasks[ti].topnode, tasks[ti].bits,
-                                                   tasks[ti].x, tasks[ti].y, tasks[ti].z, &loc_nc, &loc_nf) < 0)
+                                                   tasks[ti].x, tasks[ti].y, tasks[ti].z, &loc_nc, &loc_nf, seed) < 0)
                 {
                     any_err = 1;
                 }
@@ -1637,7 +1646,13 @@ int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y
         }
     }
 #endif
-    return force_create_empty_nodes_serial(no, topnode, bits, x, y, z, nodecount, nextfree);
+    return force_create_empty_nodes_serial(no, topnode, bits, x, y, z, nodecount, nextfree, seed);
+}
+
+int force_create_empty_nodes(int no, int topnode, int bits, peano1D x, peano1D y, peano1D z,
+                             int *nodecount, int *nextfree)
+{
+    return force_create_empty_nodes_impl(no, topnode, bits, x, y, z, nodecount, nextfree, nullptr);
 }
 
 
@@ -2686,7 +2701,8 @@ void force_tree_note_type_presence(int particle)
     if(type < 0 || type >= 6) {return;}
     const unsigned int bit = (1u << ((unsigned int) type + BITFLAG_TYPEPRESENT_SHIFT));
     gravity_note_retyped(particle);   /* the source-reach map's per-type reach for its top leaf */
-    gpu_gravity_tree_ensure_host_aos("force_tree_note_type_presence");   /* raises the node arrays' type bits */
+    const bool mirror_only = gpu_gravity_tree_mirror_canonical();
+    if(!mirror_only && !gpu_gravity_tree_ensure_host_aos("force_tree_note_type_presence")) {return;}
 
     int no = Father[particle];
     if(no < 0)
@@ -2707,10 +2723,11 @@ void force_tree_note_type_presence(int particle)
          * here while the mirror the walks actually read still says the type is absent. */
         const int k_soa = gpu_gravity_tree_mirror_slot(no);
         const int has_mirror = (soa && soa->bitflags && k_soa >= 0);
-        if(!(Nodes[no].u.d.bitflags & bit)) {Nodes[no].u.d.bitflags |= bit;}
+        if(mirror_only && !has_mirror) {TypePresenceMaskTrusted = 0; return;}
+        if(!mirror_only && !(Nodes[no].u.d.bitflags & bit)) {Nodes[no].u.d.bitflags |= bit;}
         if(has_mirror && !(soa->bitflags[k_soa] & bit)) {soa->bitflags[k_soa] |= bit;}
         mode_b_host_tree_sync_node(no);
-        no = Nodes[no].u.d.father;
+        no = mirror_only ? soa->father[k_soa] : Nodes[no].u.d.father;
     }
 }
 

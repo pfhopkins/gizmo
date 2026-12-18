@@ -115,6 +115,7 @@ int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active)
 int let_foreign_aos_is_lazy(void);
 void let_ensure_foreign_aos_materialized(void);
 unsigned long long let_foreign_aos_mat_count(void);
+unsigned long long let_host_fallbacks(void);
 void let_release_foreign_receive_buffer(void);
 
 /*! Time at which a host lazy node drift was last actually performed on this rank
@@ -274,6 +275,21 @@ double force_hmax_per_type_particle_radius(int i);
  * key on BOTH plus All.Ti_Current; a mismatch means rebuild / fail-closed.  These
  * are NOT a substitute for the per-data epoch keys, only the tree-side half. */
 long   force_treebuild_generation(void);
+
+/* Borrowed read view of a fully published GPU tree. Hold it only across work
+ * that excludes tree rebuild, slot rearrangement, and node updates. The
+ * membership arrays are indexed by replicated top leaf and contain only
+ * particles in the build's local particle layout. */
+struct ForcePublishedGpuTree {
+    const struct gpu_gravity_tree_soa_t *nodes;
+    const int *sorted_particles, *leaf_start, *leaf_count;
+    long topology_generation;
+    unsigned long long bounds_epoch;
+    integertime built_at, lifetime_dti;
+    int particle_slots, node_base, local_nodes, foreign_start, foreign_nodes, topleaves;
+};
+bool force_tree_published_gpu_view(ForcePublishedGpuTree &view);
+
 /* How long the tree being built is expected to stand (forcetree.cc): collective.  Computed in every build that builds a LET,
  * otherwise by tree_lifetime_ensure when the source-reach map is about to build (once per tree, rank-uniform callers).
  * tree_lifetime_dti = that horizon in integer time; tree_lifetime_drift = the undilated drift factor over it from the

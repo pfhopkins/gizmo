@@ -276,20 +276,15 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
 
     const int n   = NumPart;
     const int ntl = NTopleaves;
-    if(n <= 0 || ntl <= 0) {return 0;}
-#ifndef LET_GPU_VERIFY_BITWISE
-    /* Tiny-N guard: avoid GPU launch + radix-sort overhead on very small ranks (under
-     * LET_GPU_VERIFY_BITWISE we always run GPU so small test problems are verified too). */
-    if(n < 4096) {return 0;}
-#endif
+    if(n < 0 || ntl <= 0) {return 0;}
 
     /* Require a full-tree (mp == NULL, !g_slot_map_active) GPU topology build matching NumPart. */
-    if(gpu_topology_build_slot_map_active() || gpu_topology_build_particle_topleaf_full_npart() != n) {return 0;}
+    if(gpu_topology_build_slot_map_active() || (n > 0 && gpu_topology_build_particle_topleaf_full_npart() != n)) {return 0;}
     const int *part_tl = gpu_topology_build_particle_topleaf();
-    if(!part_tl) {return 0;}
+    if(n > 0 && !part_tl) {return 0;}
 
     /* Father[] must be device-accessible SharedSpace (excludes host mymalloc Subfind Father[]). */
-    if(!Father || !gpu_father_is_shared_ptr(Father) || n > All.TreeParticleSlots) {return 0;}
+    if(n > 0 && (!Father || !gpu_father_is_shared_ptr(Father) || n > All.TreeParticleSlots)) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->center || !soa->len || !soa->father ||
@@ -305,11 +300,13 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                + (size_t) n * (sizeof(uint64_t) + sizeof(int)) * 3ULL;
     if(!gizmo_device_has_room(est_cover_hbm, LET_GPU_HBM_FRACTION)) {return 0;}
 
-    gpu_particles_arena_set_site("gpu_let_compute_local_payload");
-    gpu_particles_arena_acquire(n, P, CellP);
-    struct particle_data *Pp = gpu_particles_arena_P();
-    struct gas_cell_data *Cp = gpu_particles_arena_CellP();
-    if(!Pp) {return 0;}
+    if(n > 0) {
+        gpu_particles_arena_set_site("gpu_let_compute_local_payload");
+        gpu_particles_arena_acquire(n, P, CellP);
+    }
+    const auto *Pp = gpu_particles_arena_P();
+    const auto *Cp = gpu_particles_arena_CellP();
+    if(n > 0 && (!Pp || (N_gas > 0 && !Cp))) {return 0;}
 
     const int me         = ThisTask;
     const int tree_base  = All.TreeNodeIndexBase;
@@ -378,6 +375,20 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
             if(cz + half > acc.bmax[2]) {acc.bmax[2] = cz + half;}
             acc.found_any = 1;
         }, LetBboxReducer(bbox_res));
+
+        if(n == 0) {
+            ex.fence(g_lbl_let_cover_fence);
+            if(gizmo_gpu_check_last_error("gpu_let_cover_bbox", ntl)) {return 0;}
+            memset(out, 0, sizeof(*out));
+            if(bbox_res.found_any) {
+                out->has_cover = 1;
+                for(int d = 0; d < 3; ++d) {
+                    out->bbox_min[d] = let_canon_zero(bbox_res.bmin[d]);
+                    out->bbox_max[d] = let_canon_zero(bbox_res.bmax[d]);
+                }
+            }
+            return 1;
+        }
 
         d_part_key = (uint64_t *) gizmo_gpu_alloc_device((size_t) n * sizeof(uint64_t), "let_cover_part_key");
         if(gizmo_controlled_stop_local_reason() != NULL) {ex.fence(g_lbl_let_cover_fence); free_dev_all(); return 0;}
@@ -736,7 +747,7 @@ extern "C" int gpu_let_pack_native_available(void)
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     /* Native materialization uses the full tree's threaded particle indices
      * directly against the live particle and cell arenas. */
-    if(gizmo_gpu_default_space_is_host() || NumPart < 2048 || let_send_lease ||
+    if(gizmo_gpu_default_space_is_host() || NumPart <= 0 || let_send_lease ||
        gpu_topology_build_slot_map_active() || gpu_topology_build_particle_topleaf_full_npart() != NumPart) {return 0;}
     const auto *soa = gpu_gravity_tree_soa();
     return soa && soa->center && soa->nextnode_aux && soa->suns_backup &&
@@ -2396,6 +2407,29 @@ int gpu_let_encode_window_finish(GpuLetEncodePipeline *pipeline)
     return 0;
 }
 
+int gpu_let_map_pinned_windows(const GizmoLetMpiWindows &host, GizmoLetMpiWindows &device)
+{
+    device = {};
+    if(!host.send[0] || !host.recv[0]) {return 0;}
+    void *send = nullptr, *recv = nullptr;
+#if GIZMO_GPU_LET_NATIVE_ENABLED && defined(KOKKOS_ENABLE_HIP)
+    if(hipHostGetDevicePointer(&send, host.send[0], 0) != hipSuccess ||
+       hipHostGetDevicePointer(&recv, host.recv[0], 0) != hipSuccess) {
+        (void)hipGetLastError();
+        return 0;
+    }
+#elif GIZMO_GPU_LET_NATIVE_ENABLED && defined(KOKKOS_ENABLE_CUDA)
+    if(cudaHostGetDevicePointer(&send, host.send[0], 0) != cudaSuccess ||
+       cudaHostGetDevicePointer(&recv, host.recv[0], 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+#endif
+    device.send[0] = static_cast<unsigned char *>(send);
+    device.recv[0] = static_cast<unsigned char *>(recv);
+    return send && recv;
+}
+
 int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window,
                           GpuLetEncodePipeline *pipeline)
 {
@@ -2422,7 +2456,8 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
      * between selection and the first encode. Record indices are stable. */
     const auto *tree = gpu_gravity_tree_soa();
     if(!tree || !tree->center || projection.source.live_nodes > gpu_gravity_tree_capacity() ||
-       projection.source.particles != P || projection.source.cells != CellP ||
+       projection.source.particles != gpu_particles_arena_P() ||
+       projection.source.cells != gpu_particles_arena_CellP() ||
        projection.source.npart != NumPart) {return 0;}
     projection.source.tree = *tree;
     /* Resolve borrowed physics inputs after any intervening tree storage grow. */

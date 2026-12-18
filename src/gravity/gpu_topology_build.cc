@@ -1018,7 +1018,7 @@ extern "C" int gpu_topology_grow_retained_paths(void)
     const int  tbase = All.TreeNodeIndexBase, maxn = MaxNodes;
     const int  ntl = NTopleaves;
     struct NODE *Nodes_uvm  = Nodes;
-    const int    write_aos_len = !gpu_tree_uses_staged_aos_writeback();
+    const bool   write_aos_len = !gpu_gravity_tree_aos_canonical_retired() && !gpu_tree_uses_staged_aos_writeback();
     const int   *father     = Father;
     int         *pt         = g_particle_topleaf;
     const Vec3<MyFloat> *soa_center = soa->center;

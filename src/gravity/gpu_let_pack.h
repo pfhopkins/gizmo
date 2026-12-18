@@ -142,6 +142,8 @@ struct LetEncodeSlice {
  * slab to MPI or releasing the pipeline and its pinned descriptors. */
 bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline);
 void gpu_let_encode_pipeline_close(GpuLetEncodePipeline *pipeline);
+struct GizmoLetMpiWindows;
+int gpu_let_map_pinned_windows(const GizmoLetMpiWindows &host, GizmoLetMpiWindows &device);
 int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window,
                           GpuLetEncodePipeline *pipeline = nullptr);
 int gpu_let_encode_window_finish(GpuLetEncodePipeline *pipeline);

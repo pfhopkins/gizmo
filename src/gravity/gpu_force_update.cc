@@ -3016,8 +3016,7 @@ extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
 
 extern "C" int gpu_refresh_hmax_per_type_soa_device_only(int numnodestree, int complete)
 {
-    if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()
-       || !gizmo_particle_storage_device_reads_in_place() || numnodestree <= 0) {return 1;}
+    if(gizmo_gpu_default_space_is_host() || numnodestree <= 0) {return 1;}
     try {GIZMO_GPU_ENSURE_ALL_FRESH();} catch(...) {return 1;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !soa->father || !soa->hmax_per_type || !Father
@@ -3027,6 +3026,12 @@ extern "C" int gpu_refresh_hmax_per_type_soa_device_only(int numnodestree, int c
     const int n_nodes = numnodestree;
     const size_t elems = (size_t) n_nodes * 6ULL;
     const struct particle_data *Pp = P;
+    if(NumPart > 0 && !gizmo_particle_storage_device_reads_in_place()) {
+        gpu_particles_arena_set_site("gpu_refresh_hmax_per_type_soa");
+        gpu_particles_arena_acquire(NumPart, P, CellP);
+        Pp = gpu_particles_arena_P();
+        if(!Pp || gizmo_controlled_stop_local_reason()) {return 1;}
+    }
     const int *Fa = Father;
     const int *father_soa = soa->father;
     MyFloat *hpt_soa = soa->hmax_per_type;

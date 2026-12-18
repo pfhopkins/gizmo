@@ -274,18 +274,16 @@ struct ModeBHostTreeMutableView {
     int ntopleaves;
 };
 
-/* Build/refresh the host-DRAM view during an already-global tree-build, moment-refresh,
- * or restart-load phase (never from per-step Mode-B walks, so tiny-N steps never pay
- * O(Numnodestree + NumPart) work). Safe no-op on CPU/host builds or on host OOM. */
+/* Build the compact host-DRAM view for a host phase. Call outside OpenMP regions.
+ * CPU builds use their native node image. An allocation failure leaves sparse reads available. */
 void mode_b_host_tree_build(void);
 /* Build the host-DRAM view on demand before a host fallback walk. */
 void mode_b_host_tree_ensure_for_host_fallback(void);
 unsigned long long mode_b_host_tree_lazy_materializations(void);
 /* Same, but only when work_count is large enough (>= 256) to amortize packing the host mirror;
- * tiny-N host walks traverse Nodes[]/Nextnode[] directly without paying O(Numnodestree). */
+ * small walks read only the SoA or legacy rows that they visit. */
 void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count);
-/* Lease the node arrays for host walks when the host view is absent (O(1) once current).  Every caller
- * that runs Mode-B walks inside a threaded region calls this (or the two above) before the region. */
+/* Compatibility entry point for callers that formerly needed an AoS lease. */
 void mode_b_host_walk_lease(void);
 /* Returns non-NULL iff the host-DRAM view is active and valid for the standing tree. */
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);

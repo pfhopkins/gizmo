@@ -910,7 +910,13 @@ static int         g_host_aos_stale_n     = 0;
 enum { HOST_AOS_SITE_MAX = 32 };
 static struct {const char *site; long long materialized; double seconds;} g_host_aos_sites[HOST_AOS_SITE_MAX];
 static int       g_host_aos_nsites = 0;
-static long long g_host_aos_mat_total = 0, g_host_aos_retired_builds = 0;
+static long long g_host_aos_mat_total = 0;
+static unsigned long long g_host_aos_retired_builds = 0;
+
+extern "C" unsigned long long gpu_gravity_tree_aos_retired_builds(void)
+{
+    return g_host_aos_retired_builds;
+}
 
 extern "C" int gpu_gravity_tree_aos_canonical_retired(void)
 {
@@ -918,10 +924,7 @@ extern "C" int gpu_gravity_tree_aos_canonical_retired(void)
     return 0;   /* a single-precision mirror cannot hold the double-precision tree losslessly */
 #else
     static_assert(std::is_same<MyGravFloat, MyFloat>::value, "the canonical mirror must carry the AoS precision");
-    /* The build retires the AoS only behind the device-only per-type refresh (forcetree.cc), which needs the
-     * particle records device-readable in place: without that no build can retire, so none holds the mirror's
-     * kick storage either (tree_soa_layout_ sizes it on this same answer). */
-    return gpu_tree_uses_staged_aos_writeback() && gizmo_particle_storage_device_reads_in_place();
+    return !gizmo_gpu_default_space_is_host();
 #endif
 }
 
@@ -1033,7 +1036,7 @@ extern "C" void gpu_gravity_tree_host_aos_diag(void)
     if(g_host_aos_mat_total - g_host_aos_mat_reported < 100) {return;}   /* as the tree-update diagnostic: every 100 */
 #endif
     g_host_aos_mat_reported = g_host_aos_mat_total;
-    printf(" ..host AoS lease rank0: %lld retired builds, %lld materializations:", g_host_aos_retired_builds, g_host_aos_mat_total);
+    printf(" ..host AoS lease rank0: %llu retired builds, %lld materializations:", g_host_aos_retired_builds, g_host_aos_mat_total);
     for(int s = 0; s < g_host_aos_nsites; s++) {
         printf(" %s=%lld(%.3fs)", g_host_aos_sites[s].site, g_host_aos_sites[s].materialized, g_host_aos_sites[s].seconds);
     }
@@ -1172,7 +1175,7 @@ extern "C" int gpu_gravity_tree_mirror_slot(int no)
  * If the SoA hasn't been allocated yet (first acquire after a fresh
  * allocation), set up minimal scaffolding so the buffer exists.  Otherwise
  * just refresh the contents from current AoS. */
-extern "C" void gpu_nextnode_backup_suns(int n)
+extern "C" void gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed)
 {
     if(n <= 0) {return;}
     host_aos_forget_();   /* a new tree: the previous tree's unwritten-AoS record no longer describes anything */
@@ -1213,24 +1216,53 @@ extern "C" void gpu_nextnode_backup_suns(int n)
      * migration.  Pack once on the host and upload all four fields together;
      * allocation/copy failure falls through to the established kernel path. */
     const int use_host_seed = !gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_default_space_is_host();
-    if(use_host_seed && gpu_gravity_tree_seed_host_ensure_(n)) {
-        struct NODE *nodes = Nodes_base;
+    if(seed || use_host_seed) {
+        if(!gpu_gravity_tree_seed_host_ensure_(n)) {
+            if(seed) {soa_valid_ = 0; endrun(913401); return;}
+        } else {
+            const int base = All.TreeNodeIndexBase;
+            const integertime ti = All.Ti_Current;
+            if(seed) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n))
 #endif
-        for(int k = 0; k < n; k++) {
-            for(int j = 0; j < 8; j++) {g_seed_suns_host_[(size_t)k * 8 + (size_t)j] = nodes[k].u.suns[j];}
-            g_seed_center_host_[k] = nodes[k].center;
-            g_seed_len_host_[k] = nodes[k].len;
-            g_seed_ti_host_[k] = nodes[k].Ti_current;
+                for(int k = 0; k < n; ++k) {
+                    const auto &row = seed[k];
+                    for(int j = 0; j < 8; ++j) {
+                        const int rel = row.suns_rel[j];
+                        g_seed_suns_host_[size_t(k) * 8 + j] = rel >= 0 ? base + rel : -1;
+                    }
+                    g_seed_center_host_[k] = {row.center[0], row.center[1], row.center[2]};
+                    g_seed_len_host_[k] = row.len;
+                    g_seed_ti_host_[k] = ti;
+                }
+                for(int i = 0; i < NTopleaves; ++i) {
+                    if(DomainTask[i] != ThisTask) {
+                        g_seed_suns_host_[size_t(DomainNodeIndex[i] - base) * 8] =
+                            base + MaxNodes + MaxForeignNodes + i;
+                    }
+                }
+            } else {
+                const struct NODE *nodes = Nodes_base;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n))
+#endif
+                for(int k = 0; k < n; ++k) {
+                    for(int j = 0; j < 8; ++j) {g_seed_suns_host_[size_t(k) * 8 + j] = nodes[k].u.suns[j];}
+                    g_seed_center_host_[k] = nodes[k].center;
+                    g_seed_len_host_[k] = nodes[k].len;
+                    g_seed_ti_host_[k] = nodes[k].Ti_current;
+                }
+            }
+            const struct gizmo_gpu_copy_region regions[4] = {
+                {soa_.suns_backup, g_seed_suns_host_, (size_t)n * 8 * sizeof(int)},
+                {soa_.center, g_seed_center_host_, (size_t)n * sizeof(Vec3<MyFloat>)},
+                {soa_.len, g_seed_len_host_, (size_t)n * sizeof(MyFloat)},
+                {soa_.node_ti, g_seed_ti_host_, (size_t)n * sizeof(integertime)}
+            };
+            if(gizmo_gpu_copy_to_device_staged_batch(regions, 4)) {return;}
+            if(seed) {soa_valid_ = 0; endrun(913401); return;}
         }
-        const struct gizmo_gpu_copy_region regions[4] = {
-            {soa_.suns_backup, g_seed_suns_host_, (size_t)n * 8 * sizeof(int)},
-            {soa_.center, g_seed_center_host_, (size_t)n * sizeof(Vec3<MyFloat>)},
-            {soa_.len, g_seed_len_host_, (size_t)n * sizeof(MyFloat)},
-            {soa_.node_ti, g_seed_ti_host_, (size_t)n * sizeof(integertime)}
-        };
-        if(gizmo_gpu_copy_to_device_staged_batch(regions, 4)) {return;}
     }
 
     struct NODE             *Nodes_uvm   = Nodes_base;

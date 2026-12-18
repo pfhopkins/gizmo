@@ -105,6 +105,7 @@ void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *
 struct ModeBHostNode;
 /* Copy just the replicated top tree for the SRM sender's live-bound preparation. */
 int   gpu_mode_b_pack_top_nodes(struct ModeBHostNode *out, int count);
+void  gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot);
 int   gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int **nextnode_out, int **father_out,
                                 int num_nodes, int tree_slots, int ntopleaves, int n_part_copy);
 int   gpu_mode_b_host_tree_sync_nodes_device(struct ModeBHostNode *dst_nodes, const int *node_list_dev,

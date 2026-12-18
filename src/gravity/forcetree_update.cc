@@ -943,10 +943,10 @@ void gravity_note_inserted_motion_bound(int i)
  * not here. A new site that relocates a particle in a standing tree calls this too. Serial. */
 /* Side length node `no` needs to hold particle i. The box serves both the neighbour walks and gravity, whose periodicity can differ
  * (GRAVITY_NOT_PERIODIC in a periodic box), so each axis takes the larger of the two distances. */
-static double node_length_to_hold(int no, int i)
+static double node_length_to_hold(const Vec3<MyFloat> &center, int i)
 {
     double xtmp, ytmp, ztmp; (void) xtmp; (void) ytmp; (void) ztmp; /* scratch for the periodic macros */
-    const double dx = P[i].Pos[0] - Nodes[no].center[0], dy = P[i].Pos[1] - Nodes[no].center[1], dz = P[i].Pos[2] - Nodes[no].center[2];
+    const double dx = P[i].Pos[0] - center[0], dy = P[i].Pos[1] - center[1], dz = P[i].Pos[2] - center[2];
     const double ngb_x = NGB_PERIODIC_BOX_LONG_X(dx,dy,dz,-1);
     const double ngb_y = NGB_PERIODIC_BOX_LONG_Y(dx,dy,dz,-1);
     const double ngb_z = NGB_PERIODIC_BOX_LONG_Z(dx,dy,dz,-1);
@@ -967,7 +967,6 @@ static inline void list_pending_placed_topnode(int no)
 void gravity_note_retyped(int i)
 {
     if(i < 0 || i >= All.TreeParticleSlots || !force_tree_is_allocated() || !Father || !Nodes || !Extnodes) {return;}
-    gpu_gravity_tree_ensure_host_aos("gravity_note_retyped");
     const int type = (int) P[i].Type;
     if(type < 0 || type >= 6) {return;}
     const MyFloat rad = (P[i].Mass > 0) ? (MyFloat) force_hmax_per_type_particle_radius(i) : (MyFloat) 0;
@@ -978,6 +977,28 @@ void gravity_note_retyped(int i)
     const int scalar_eligible = (P[i].Mass > 0 && type == 0);
     const MyFloat scalar_rad = scalar_eligible ? (MyFloat) DMIN(P[i].KernelRadius, All.MaxKernelRadius) : (MyFloat) 0;
 #endif
+    if(gpu_gravity_tree_mirror_canonical()) {
+        auto &tree = *gpu_gravity_tree_soa();
+        const int base = All.TreeNodeIndexBase;
+        bool top_leaf_listed = false;
+        for(int no = Father[i]; no >= base && no - base < Numnodestree; ) {
+            const int k = no - base;
+            auto &typed = tree.hmax_per_type[size_t(k) * 6 + type];
+            auto &scalar = tree.hmax[k];
+            if(typed < rad || (scalar_eligible && scalar < scalar_rad)) {
+                if(typed < rad) {typed = rad;}
+                if(scalar_eligible && scalar < scalar_rad) {scalar = scalar_rad;}
+                mode_b_host_tree_sync_node(no);
+            }
+            if(!top_leaf_listed && (tree.bitflags[k] & (1u << BITFLAG_TOPLEVEL))) {
+                list_pending_placed_topnode(no);
+                top_leaf_listed = true;
+            }
+            no = tree.father[k];
+        }
+        return;
+    }
+    if(!gpu_gravity_tree_ensure_host_aos("gravity_note_retyped")) {return;}
     int any_changed = 0, top_leaf_listed = 0;
     for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
     {
@@ -1005,36 +1026,46 @@ void gravity_note_retyped(int i)
 void gravity_note_set_positions(const int *idx, int n)
 {
     if(n <= 0 || !idx || !force_tree_is_allocated() || !Father || !Nodes) {return;}
-    gpu_gravity_tree_ensure_host_aos("gravity_note_set_positions");
+    const bool mirror = gpu_gravity_tree_mirror_canonical();
+    if(!mirror && !gpu_gravity_tree_ensure_host_aos("gravity_note_set_positions")) {return;}
+    auto *tree = mirror ? gpu_gravity_tree_soa() : nullptr;
+    const int base = All.TreeNodeIndexBase;
     int any_changed = 0;
     for(int k = 0; k < n; k++)
     {
         const int i = idx[k];
         if(i < 0 || i >= All.TreeParticleSlots) {continue;}
         int top_leaf_listed = 0;
-        for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
+        for(int no = Father[i]; no >= base && no - base < Numnodestree; )
         {
+            const int slot = no - base;
+            const unsigned flags = tree ? tree->bitflags[slot] : Nodes[no].u.d.bitflags;
+            const int next = tree ? tree->father[slot] : Nodes[no].u.d.father;
             /* Its top leaf is listed even if its box already holds it: the source-reach map's box of the leaf's members
                may not, so every rank's copy of that leaf takes the node bound from the flush to the next build.  Particles are
                placed only at the end of a step (sink_final_operations, the wind spawn), and no symmetric export runs between
                there and the flush at the next step's kick. */
-            if(!top_leaf_listed && (Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)))
+            if(!top_leaf_listed && (flags & (1u << BITFLAG_TOPLEVEL)))
             {
                 top_leaf_listed = 1;
                 list_pending_placed_topnode(no);
             }
-            const double need = node_length_to_hold(no, i);
-            if(Nodes[no].len >= need) {continue;}
-            Nodes[no].len = (MyFloat) (need * (1. + 1.e-6)); /* slack for roundoff */
-            force_soa_raise_len(no, Nodes[no].len);
-            mode_b_host_tree_sync_node(no);
-            any_changed = 1;
-            if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
-            {
-                pending_topnodes_ensure(); list_pending_topnode(no);
-                const int t = no - All.TreeNodeIndexBase;
-                if(g_pending_topnode_cover && t >= 0 && t < g_pending_topnode_cap && g_pending_topnode_cover[t] < Nodes[no].len) {g_pending_topnode_cover[t] = Nodes[no].len;}
+            auto &len = tree ? tree->len[slot] : Nodes[no].len;
+            const double need = node_length_to_hold(tree ? tree->center[slot] : Nodes[no].center, i);
+            if(len < need) {
+                len = (MyFloat) (need * (1. + 1.e-6));
+                if(!tree) {force_soa_raise_len(no, len);}
+                mode_b_host_tree_sync_node(no);
+                any_changed = 1;
+                if(flags & (1u << BITFLAG_TOPLEVEL)) {
+                    pending_topnodes_ensure();
+                    list_pending_topnode(no);
+                    if(g_pending_topnode_cover && slot < g_pending_topnode_cap && g_pending_topnode_cover[slot] < len) {
+                        g_pending_topnode_cover[slot] = len;
+                    }
+                }
             }
+            no = next;
         }
     }
     if(any_changed) {mode_b_tree_note_bound_change();}
@@ -1967,8 +1998,12 @@ void force_update_hmax(void)
   DomainNumChanged = 0;
 
   const ModeBTopleafMap *topleaf_map_p = NULL;
-  const int try_device = force_update_hmax_on_device();
-  const int on_device = try_device && (force_update_hmax_local_device(&topleaf_map_p) == 0);
+  StepActiveDeviceView active;
+  const bool no_local_work = gpu_gravity_tree_mirror_canonical() &&
+      (step_borrow_active_device(active) ? active.count : step_active_iteration_count()) == 0;
+  if(no_local_work) {topleaf_map_p = &mode_b_topleaf_map_current();}
+  const int try_device = !no_local_work && force_update_hmax_on_device();
+  const int on_device = no_local_work || (try_device && force_update_hmax_local_device(&topleaf_map_p) == 0);
   bool tree_readable = true;
   if(!on_device)
   {

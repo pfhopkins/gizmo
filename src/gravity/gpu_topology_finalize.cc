@@ -819,6 +819,13 @@ static KOKKOS_INLINE_FUNCTION void gpu_mode_b_pack_one_node_soa(struct ModeBHost
     dst.hmax       = (double) soa.hmax[k];
 }
 
+extern "C" void gpu_mode_b_read_node_soa(struct ModeBHostNode *out, int slot)
+{
+    /* A published mirror uses shared storage. Read only the row visited by
+     * this sparse walk, after the caller has selected the current mirror. */
+    gpu_mode_b_pack_one_node_soa(*out, *gpu_gravity_tree_soa(), slot);
+}
+
 extern "C" int gpu_mode_b_pack_top_nodes(struct ModeBHostNode *out, int count)
 {
     const auto *soa = gpu_gravity_tree_soa();
@@ -899,17 +906,12 @@ extern "C" int gpu_mode_b_host_tree_pack(struct ModeBHostNode **nodes_out, int *
     const int *src_next = Nextnode;
     const int *src_fath = Father;
     const int n_copy = (n_part_copy < 0) ? 0 : ((n_part_copy > tree_slots) ? tree_slots : n_part_copy);
-    struct gpu_gravity_tree_soa_t *soa_ptr = gpu_gravity_tree_soa();
-    /* Acquire the current image. Host hmax, kicks and lazy drifts can
-     * change the restored AoS before their dirty SoA slots are published. */
     const bool aos_stale = gpu_gravity_tree_host_aos_stale();
-    const bool use_soa = (aos_stale
-                          && soa_ptr && gpu_gravity_tree_valid()
-                          && num_nodes <= gpu_gravity_tree_capacity()
-                          && soa_ptr->center && soa_ptr->len && soa_ptr->vmax && soa_ptr->node_ti
-                          && soa_ptr->nextnode && soa_ptr->sibling && soa_ptr->bitflags
-                          && soa_ptr->father && soa_ptr->divVmax && soa_ptr->hmax
-                          && soa_ptr->hmax_per_type && num_nodes <= soa_ptr->hmax_per_type_cap);
+    ForcePublishedGpuTree published;
+    const bool have_publication = aos_stale && force_tree_published_gpu_view(published);
+    const auto *soa_ptr = have_publication ? published.nodes : nullptr;
+    const bool use_soa = soa_ptr && num_nodes == published.local_nodes &&
+                         num_nodes <= soa_ptr->hmax_per_type_cap;
     /* The AoS is unwritten and the mirror cannot serve: decline (the host fallback build takes the lease). */
     if(!use_soa && aos_stale) {return -1;}
     const struct gpu_gravity_tree_soa_t soa_v = use_soa ? *soa_ptr : (struct gpu_gravity_tree_soa_t){0};

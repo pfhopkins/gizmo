@@ -795,6 +795,10 @@ static int let_resolve_gpu_orphans(const struct GpuLetOrphanRaw *raw, int n_raw)
 static int g_verify_w1_rc = 0;
 #endif
 
+static unsigned long long g_let_host_fallbacks = 0;
+
+unsigned long long let_host_fallbacks(void) {return g_let_host_fallbacks;}
+
 static bool let_try_compute_gpu_payload(struct LETPerRankPayload *out)
 {
 #ifdef LET_GPU_VERIFY_BITWISE
@@ -938,6 +942,7 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
         g_let_cover_oom = 1;
         return;
     }
+    if(!gizmo_gpu_is_host_backend()) {++g_let_host_fallbacks;}
     let_compute_local_payload_host(out);
 }
 
@@ -4681,6 +4686,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
     std::vector<LETCoverNode> compact_verify_roots;
 #endif
     const auto build_host_covers = [&]() {
+        if(device_tree) {++g_let_host_fallbacks;}
 #ifdef LET_GPU_VERIFY_BITWISE
         if(compact.data) {compact_verify_roots.resize(NTask);}
 #endif
@@ -5402,8 +5408,10 @@ void oth_b0_let_commit()
 static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windows,
     LETSubtreeHeader **send_headers, const int *send_header_counts, const int *recv_header_counts,
     const int *recv_records, const int *slot_prefix, long long foreign_needed, bool &capacity_refused,
-    const int *sc, const int *rc, const int *const *send_chunks)
+    const int *sc, const int *rc, const int *const *send_chunks,
+    const GizmoLetMpiWindows *device_aliases)
 {
+    const auto &device_windows = device_aliases ? *device_aliases : windows;
     struct Chunk {int end, bytes;};
     static_assert(sizeof(Chunk) == 2 * sizeof(int), "LET chunk descriptor");
     std::vector<int> so, ro, sh, rh, sent, received, header_cursor, leaf_links;
@@ -5623,7 +5631,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
         id_cap = ForeignLeafIDCap;
 #endif
-        const long long result = gpu_let_install_direct_chunks(windows.recv[w], win.in_bytes,
+        const long long result = gpu_let_install_direct_chunks(device_windows.recv[w], win.in_bytes,
             peers.data(), (int) peers.size(), blocks.data(), (int) blocks.size(), All.Ti_Current,
             kind_sizes, id_cap, g_foreign_remote_id.data(), (int) g_foreign_remote_id.size());
         return result == -1 ? 0 : (result == -2 ? install_oom : install_internal);
@@ -5633,7 +5641,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     if(step < n_steps && end == step) {return LET_UNPACK_INTERNAL;}
     GpuLetEncodePipeline *encoder = nullptr;
     int serial = 1;
-    if(admission[3]) {
+    if(admission[3] && !device_aliases) {
         const size_t extra_per_rank = 2 * (sizeof(GizmoLetWindowSlice) + sizeof(MPI_Request));
         if(size_t(NTask) <= 16 * 1024 * 1024 / extra_per_rank) {
             try {
@@ -5655,7 +5663,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             prepare(win, step, end);
             if(!status) {status = plan_install(win);}
             if(!status && !win.send.empty() &&
-               !gpu_let_encode_window(win.send.data(), (int) win.send.size(), windows.send[0])) {
+               !gpu_let_encode_window(win.send.data(), (int) win.send.size(), device_windows.send[0])) {
                 status = prepare_failed;
             }
             if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
@@ -5772,8 +5780,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         for(int j = 0; j < n_headers; ++j) {Nodes[leaf_links[2 * j]].u.d.nextnode = leaf_links[2 * j + 1];}
     }
     Numforeignnodes = (int) foreign_needed;
-    if(Numforeignnodes && Nodes_base &&
-       (gpu_gravity_tree_aos_canonical_retired() || gpu_gravity_tree_host_aos_stale())) {
+    if(Numforeignnodes && Nodes_base && gpu_gravity_tree_host_aos_stale()) {
         g_foreign_remote_ids_on_host = true;
         g_foreign_aos_lazy = 1;
         g_foreign_aos_lazy_nodes = Nodes_base;
@@ -5796,7 +5803,11 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         long long global = 0;
         MPI_Reduce(&sent_bytes, &global, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
         if(ThisTask == 0) {
-            printf("LET GPU-direct: %lld rounds, %lld device payload bytes, 0 host payload bytes\n", rounds, global);
+            if(device_aliases) {
+                printf("LET GPU-packed pinned: %lld rounds, %lld payload bytes\n", rounds, global);
+            } else {
+                printf("LET GPU-direct: %lld rounds, %lld device payload bytes, 0 host payload bytes\n", rounds, global);
+            }
         }
     }
     return LET_OK;
@@ -5836,7 +5847,8 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
                                    long long *foreign_needed_out,
                                    int *all_soa_gpu_out = NULL,
                                    long long invalid_count = 0, int invalid_first = -1,
-                                   const GizmoLetMpiWindows *direct = nullptr, bool *capacity_refused = nullptr)
+                                   const GizmoLetMpiWindows *direct = nullptr, bool *capacity_refused = nullptr,
+                                   const GizmoLetMpiWindows *device_aliases = nullptr)
 {
     /* A previous lazy import belongs to the old exchange/tree.  Its foreign slots
      * are about to be reused, so invalidate the token without materializing it. */
@@ -6159,7 +6171,8 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
         *all_soa_gpu_out = 1;
         return let_exchange_direct(*direct, send_hdr_per_rank, send_hdr_counts, recv_hdr_counts,
                                    recv_counts_int, slot_prefix, foreign_needed, *capacity_refused,
-                                   s_send_chunk_counts.data(), s_recv_chunk_counts.data(), s_send_chunks.data());
+                                   s_send_chunk_counts.data(), s_recv_chunk_counts.data(), s_send_chunks.data(),
+                                   device_aliases);
     }
     const bool p2p_meta_ok_all = (pre_payload[2] == 0);
 
@@ -7291,6 +7304,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                         }
                         else
                         {
+                            if(!gizmo_gpu_is_host_backend()) {++g_let_host_fallbacks;}
                             let_install_sink host_only_sink = {NULL};
                             const long long bad_cpu = let_wire_decode_blocks_sharded(
                                 sender_blocks, sender_block_off, total_blocks, host_only_sink);
@@ -7312,6 +7326,7 @@ static let_exchange_status_t let_unpack_and_install_peers(
                 if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
                 {
                     g_let_inst_host_fb++;
+                    if(!gizmo_gpu_is_host_backend()) {++g_let_host_fallbacks;}
                     const double host_decode_begin = my_second();
                     if(g_foreign_aos_lazy)
                     {
@@ -7681,11 +7696,11 @@ void let_progress_treebuild_setup()
 }
 
 static let_exchange_status_t let_prepare_tree_setup(LetTreeSetup &setup, int native_eligible,
-                                                    bool try_direct, bool allow_direct, bool early)
+                                                    bool needs_host_tree, bool early)
 {
     const double start = my_second();
     LETPerRankPayload my_payload = {};
-    const bool missing_staged_aos = !try_direct &&
+    const bool missing_staged_aos = needs_host_tree &&
         (!gpu_gravity_tree_ensure_host_aos("let_fallback") || !let_has_host_aos());
     bool declined = false;
     if(early) {
@@ -7705,7 +7720,7 @@ static let_exchange_status_t let_prepare_tree_setup(LetTreeSetup &setup, int nat
     if(pay_fail_all[3]) {return LET_OK;}
     setup.prepared = true;
     if(pay_fail_all[2]) {
-        let_stop_missing_host_aos(allow_direct ? "staged exchange" : "capacity-refused retry");
+        let_stop_missing_host_aos("reference exchange setup");
         return LET_UNPACK_INTERNAL;
     }
     if(pay_fail_all[0] || pay_fail_all[1]) {return pay_fail_all[0] ? LET_COVER_OOM : LET_ARENA_SHORT;}
@@ -7876,10 +7891,10 @@ void let_begin_treebuild_setup(int native_eligible)
 #if defined(LET_GPU_VERIFY_BITWISE)
     (void) native_eligible;
 #else
-    if(NTask <= 1 || MaxForeignNodes <= 0 || gizmo_gpu_is_host_backend() || !gizmo_mpi_gpu_direct_enabled()) {return;}
+    if(NTask <= 1 || MaxForeignNodes <= 0 || gizmo_gpu_is_host_backend() || !native_eligible) {return;}
     auto &setup = g_early_let_setup;
     setup.reset();
-    setup.status = let_prepare_tree_setup(setup, native_eligible, true, true, true);
+    setup.status = let_prepare_tree_setup(setup, native_eligible, false, true);
 #endif
 }
 
@@ -7888,7 +7903,10 @@ void let_wait_treebuild_setup()
     g_early_let_setup.finish(false);
 }
 
-static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out, int native_eligible, bool allow_direct, bool refreshed)
+enum class LetWindowAttempt { Preferred, Pinned, Reference };
+
+static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out, int native_eligible,
+                                                    LetWindowAttempt window_attempt, bool refreshed)
 {
     struct LetLeafChainReleaseGuard {
         ~LetLeafChainReleaseGuard() {
@@ -7910,11 +7928,13 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
      * first tree allocation, or from a restart file that carries none. */
     if(MaxForeignNodes <= 0 || NTask <= 1) return LET_OK;
 #ifdef LET_GPU_VERIFY_BITWISE
-    const bool try_direct = false;
-    (void)allow_direct;
+    const bool try_window = false;
+    (void)window_attempt;
     (void)refreshed;
 #else
-    const bool try_direct = allow_direct && NTask > 1 && gizmo_mpi_gpu_direct_enabled();
+    const bool try_direct = window_attempt == LetWindowAttempt::Preferred && gizmo_mpi_gpu_direct_enabled();
+    const bool try_window = window_attempt != LetWindowAttempt::Reference && native_eligible &&
+        !gizmo_gpu_is_host_backend() && (try_direct || gpu_gravity_tree_aos_canonical_retired());
 #endif
     const double t_phase_start = my_second();
 
@@ -7935,12 +7955,12 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
      * no node. */
 
     static LetTreeSetup staged_setup;
-    auto &setup = allow_direct ? g_early_let_setup : staged_setup;
+    auto &setup = window_attempt == LetWindowAttempt::Preferred ? g_early_let_setup : staged_setup;
     struct SetupReset {
         LetTreeSetup &setup;
         ~SetupReset() {setup.reset();}
     } reset{setup};
-    if(!setup.prepared) {setup.status = let_prepare_tree_setup(setup, native_eligible, try_direct, allow_direct, false);}
+    if(!setup.prepared) {setup.status = let_prepare_tree_setup(setup, native_eligible, !try_window, false);}
     if(setup.status != LET_OK) {
         if(setup.membership_invalid) {endrun(90000094);}
         return setup.status;
@@ -8123,14 +8143,41 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     int native_rc = 0;
     long long native_wire_bytes = 0;
     GizmoLetMpiWindows direct_windows = {};
-    int direct = 0;
+    GizmoLetMpiWindows pinned_device_aliases = {};
+    bool pinned_transport = false;
+    int direct = 0;  /* windowed device encoder and installer */
+    struct PinnedWindows {
+        GizmoLetMpiWindows windows = {};
+        void release() {
+            gizmo_gpu_free_pinned_host(windows.send[0]);
+            gizmo_gpu_free_pinned_host(windows.recv[0]);
+            windows = {};
+        }
+        ~PinnedWindows() {release();}
+    } pinned;
 #ifndef LET_GPU_VERIFY_BITWISE
-    if(try_direct) {
+    if(try_window) {
         const bool has_work = n_own > 0 && n_cover_dest > 0;
-        direct = !g_let_pack_oom && native_eligible &&
-            (!has_work || (n_workers > 0 && gpu_let_pack_native_available())) &&
-            gizmo_gpu_let_mpi_windows(&direct_windows);
-        MPI_Allreduce(MPI_IN_PLACE, &direct, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        int admission[] = {
+            !g_let_pack_oom && (!has_work || (n_workers > 0 && gpu_let_pack_native_available())),
+            try_direct && gizmo_gpu_let_mpi_windows(&direct_windows)
+        };
+        MPI_Allreduce(MPI_IN_PLACE, admission, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        direct = admission[0];
+        if(direct && !admission[1]) {
+            pinned.windows.send[0] = static_cast<unsigned char *>(
+                gizmo_gpu_alloc_pinned_host(GIZMO_LET_WINDOW_BYTES, "let_wire_send"));
+            pinned.windows.recv[0] = static_cast<unsigned char *>(
+                gizmo_gpu_alloc_pinned_host(GIZMO_LET_WINDOW_BYTES, "let_wire_recv"));
+            direct = gpu_let_map_pinned_windows(pinned.windows, pinned_device_aliases);
+            MPI_Allreduce(MPI_IN_PLACE, &direct, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if(direct) {
+                direct_windows = pinned.windows;
+                pinned_transport = true;
+            } else {
+                pinned.release();
+            }
+        }
         if(direct) {
 #if defined(GRAVITY_MIXED_PRECISION) && !defined(SUBFIND)
             /* The staged query uses full-precision AoS moments. Keep those
@@ -8166,7 +8213,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
             direct = verdict == 0;
             if(verdict != 0) {
                 if(ThisTask == 0) {
-                    printf("..LET GPU-direct fallback: verdict=%d max_decline=%d max_replayed=%d max_tasks=%d\n",
+                    printf("..LET device window pack fallback: verdict=%d max_decline=%d max_replayed=%d max_tasks=%d\n",
                            verdict, vstats[1], vstats[2], vstats[3]);
                 }
                 std::fill(open_tests_this_build.begin(), open_tests_this_build.end(), 0);
@@ -8198,7 +8245,8 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         }
     }
 #endif
-    if(try_direct && !direct && !let_require_host_aos("fallback after GPU-direct admission")) {
+    if(!direct) {pinned.release();}
+    if(try_window && !direct && !let_require_host_aos("fallback after device LET admission")) {
         myfree(send_hdr_count);
         myfree(send_units);
         myfree(send_count);
@@ -8242,6 +8290,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     const int n_cpu_dests = native_peers ? native_output.replayed : n_cover_dest;
     if(native_rc == 0 || (native_peers && native_output.replayed))
     {
+    if(!gizmo_gpu_is_host_backend() && n_own > 0 && n_cpu_dests > 0) {++g_let_host_fallbacks;}
     /* Host let_synthesize_particle_leaf may transitively invoke RT/sink/CR helpers that mutate
      * cached fields in CellP.  Invalidate the GPU particles arena only when host packing runs. */
     if(!own_topleaves.empty() && n_cover_dest > 0) {gpu_particles_arena_invalidate();}
@@ -8685,7 +8734,8 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
                        send_count, send_units,
                        send_hdr_per_rank, send_hdr_count, foreign_needed_out, &all_soa_gpu,
                        native_rc < 0 ? (long long) native_output.invalid_count : 0, native_output.invalid,
-                       direct ? &direct_windows : nullptr, &direct_capacity_refused);
+                       direct ? &direct_windows : nullptr, &direct_capacity_refused,
+                       pinned_transport ? &pinned_device_aliases : nullptr);
     if(!direct_capacity_refused) {
         g_let_setup_split[0] += setup.payload_s;
         g_let_setup_split[1] += setup.metadata_s;
@@ -8798,7 +8848,8 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         /* All device traffic has drained and no topleaf or foreign count has
          * been published. The staged exchange can reuse the same slots. */
         gpu_let_pack_native_trim_device_if_idle();
-        return let_run_exchange_impl(foreign_needed_out, native_eligible, false, false);
+        pinned.release();
+        return let_run_exchange_impl(foreign_needed_out, native_eligible, pinned_transport ? LetWindowAttempt::Reference : LetWindowAttempt::Pinned, refreshed);
     }
     if(g_let_pack_oom) return LET_PACK_OOM;
     if(native_rc < 0) return LET_UNPACK_INTERNAL;
@@ -8815,7 +8866,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
 extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out, int native_eligible)
 {
     const bool refreshed = gpu_particles_arena_take_let_moment_refresh();
-    return let_run_exchange_impl(foreign_needed_out, native_eligible, true, refreshed);
+    return let_run_exchange_impl(foreign_needed_out, native_eligible, LetWindowAttempt::Preferred, refreshed);
 }
 
 /* ----------------------------------------------------------------------
@@ -9055,6 +9106,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     if(nodes_added_global_out) {*nodes_added_global_out = 0;}
     if(roots_patched_global_out) {*roots_patched_global_out = 0;}
     if(NTask <= 1) {return 0;}
+    if(!gizmo_gpu_is_host_backend()) {++g_let_host_fallbacks;}
     if(!let_require_host_aos("targeted shortfall repair")) {
         gizmo_exit_bad_stop_if_requested("LET targeted shortfall repair");
         return 0;

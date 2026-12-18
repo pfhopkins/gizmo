@@ -183,12 +183,13 @@ struct gpu_gravity_tree_soa_t {
 
 /* ============================================================================
  * HOST AoS LEASE (OTH-03).  On a build that can hold the whole tree losslessly in the
- * HBM mirror -- discrete non-coherent GPU (gpu_tree_uses_staged_aos_writeback) and
- * MyGravFloat == MyFloat -- force_treebuild does NOT write Nodes_base/Extnodes_base: the
+ * GPU mirror (MyGravFloat == MyFloat), force_treebuild leaves Nodes_base/Extnodes_base
+ * unwritten. The
  * mirror is the canonical tree and the device kick/drift/kernel-length passes update it
  * alone.  The AoS is materialized from the mirror, whole and once per tree generation,
- * the first time a host reader asks for it; from then until the next build the AoS is
- * canonical again and every legacy dual-write path runs exactly as before.  So:
+ * when a legacy caller acquires the host image. That lease hands authority to the
+ * legacy dual-write path until the next build. Sparse and compact Mode B reads borrow
+ * the mirror without taking this lease.
  *
  *   - any host READER or WRITER of local Nodes[]/Extnodes[] calls
  *     gpu_gravity_tree_ensure_host_aos("site") once, outside any threaded region, before
@@ -202,6 +203,7 @@ struct gpu_gravity_tree_soa_t {
 /* 1 when this run's builds leave the AoS unwritten (the capability; constant per run).
  * The predicate LET pack/unpack asks to decide whether to skip its AoS mirroring. */
 int  gpu_gravity_tree_aos_canonical_retired(void);
+unsigned long long gpu_gravity_tree_aos_retired_builds(void);
 /* 1 while the CURRENT tree's AoS has not been materialized (the mirror is canonical). */
 int  gpu_gravity_tree_host_aos_stale(void);
 /* 1 while the device kick/drift passes must update the LOCAL tree in the mirror alone: the AoS is
@@ -498,7 +500,12 @@ void gpu_moment_writeback_to_aos(int n);
  * overwrites the union with the d struct.  Idempotent; safe to call multiple
  * times during the force_treebuild retry loop (each call refreshes from AoS).
  * Allocates the suns_backup buffer on first use if needed. */
-void gpu_nextnode_backup_suns(int n);
+struct GpuTreeTopologySeed {
+    MyFloat len;
+    MyFloat center[3];
+    int suns_rel[8];
+};
+void gpu_nextnode_backup_suns(int n, const struct GpuTreeTopologySeed *seed = nullptr);
 
 /* GPU nextnode-threading kernel.  Recomputes the DFS pre-order
  * `nextnode` link for each internal node (in soa->nextnode + AoS Nodes[].u.d.nextnode)

@@ -854,8 +854,9 @@ void mode_b_host_tree_build(void)
         return;
     }
 
-    /* Fallback host path: allocate links without value-initializing the expandable gap. */
-    if(!gpu_gravity_tree_ensure_host_aos("mode_b_host_tree_build")) {return;}   /* no view over an unwritten tree */
+    /* A failed compact allocation can still use the published shared SoA
+     * row by row. The host pack below is for a current legacy image. */
+    if(gpu_gravity_tree_host_aos_stale()) {return;}
     try {
         g_host_tree.nodes.resize((size_t) num_nodes);
         const size_t next_len = (size_t) tree_slots + (size_t) ntopleaves;
@@ -927,16 +928,9 @@ void mode_b_host_tree_build(void)
     g_host_tree.valid           = 1;
 }
 
-/* Without the host view the walks read the node arrays: take their lease here, before the caller's threaded
- * region, so the walkers' own lease checks are O(1).  A failed lease leaves it stale (controlled stop requested)
- * and the walkers then return without reading the unwritten tree. */
 void mode_b_host_walk_lease(void)
 {
-    if(mode_b_host_tree_view_if_ready() != nullptr) {return;}
-#ifdef _OPENMP
-    if(omp_in_parallel()) {return;}   /* a region's walkers fail fast if the caller did not lease before it */
-#endif
-    (void) gpu_gravity_tree_ensure_host_aos("mode_b_walk_prepare");
+    /* Sparse Mode B walks can read the published SoA in place. */
 }
 
 static unsigned long long g_mode_b_lazy_materializations = 0;
@@ -951,20 +945,22 @@ void mode_b_host_tree_ensure_for_host_fallback(void)
 #endif
     mode_b_host_tree_build();
     if(mode_b_host_tree_view_if_ready()) {++g_mode_b_lazy_materializations;}
-    mode_b_host_walk_lease();
 }
 
 void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count)
 {
-    if(work_count >= 256) {mode_b_host_tree_ensure_for_host_fallback(); return;}
-    mode_b_host_walk_lease();   /* tiny-N: walk the node arrays directly, leased here (O(1) once current) */
+    if(work_count >= 256) {mode_b_host_tree_ensure_for_host_fallback();}
 }
 
-/* The walkers' guard: the host view, or node arrays leased current.  Inside a region this is O(1) after the
- * caller's lease above, and fails fast (never reads an unwritten tree) if a caller skipped it. */
-static inline bool host_walk_tree_readable_(const ModeBHostTreeView *hv, const char *site)
+static inline const ModeBHostNode *mode_b_read_node(const ModeBHostTreeView *view,
+                                                   bool sparse_soa, int slot,
+                                                   ModeBHostNode &scratch)
 {
-    return hv != nullptr || gpu_gravity_tree_ensure_host_aos(site) != 0;
+    if(slot < 0 || slot >= Numnodestree) {return nullptr;}
+    if(view) {return view->nodes + slot;}
+    if(!sparse_soa) {return nullptr;}
+    gpu_mode_b_read_node_soa(&scratch, slot);
+    return &scratch;
 }
 
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void)
@@ -1020,6 +1016,15 @@ void mode_b_host_tree_sync_node(int no)
 {
     host_tree_bump_bound_epoch();
     nlr_mode_b_sym_step_cache_invalidate();
+    if(gpu_gravity_tree_host_aos_stale()) {
+        const int off = no - All.TreeNodeIndexBase;
+        if(mode_b_host_tree_view_if_ready() && off >= 0 && off < Numnodestree) {
+            gpu_mode_b_read_node_soa(g_host_tree.m_nodes + off, off);
+        }
+        /* The optional gravity view also carries fields such as type bits. */
+        grav_host_tree_invalidate();
+        return;
+    }
     grav_host_tree_sync_node(no);
     if(!g_host_tree.valid || !g_host_tree.m_nodes || !Nodes || !Extnodes) {return;}
     const int off = no - g_host_tree.view.tree_base;
@@ -1235,9 +1240,9 @@ static void mode_b_walk_impl(const double pos[3],
     const integertime ti_now = All.Ti_Current;
     const struct DriftKickTableView drift_tables = drift_kick_table_view_host();
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-    if(!host_walk_tree_readable_(hv, "mode_b_walk")) {return;}   /* the fallback reads the node arrays */
+    const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     /* A symmetric export decision consults the source-reach map, keyed by the query's own top leaf. */
-    const int reach_map_leaf = (export_out && !oneway) ? source_reach_map_query_leaf(pos) : -1;
+    const int reach_map_leaf = (export_out && !oneway && !sparse_soa) ? source_reach_map_query_leaf(pos) : -1;
     int shadow_n = 0;
     const auto *walk_shadow = host_walk_shadow_geometry_ptr(&shadow_n);
     const bool tracks_shadow = gx_motion_target_tracks_shadow();
@@ -1266,8 +1271,9 @@ static void mode_b_walk_impl(const double pos[3],
         } else if(no < pseudo_start) {
             /* Internal node. */
             const int off = no - tree_base;
-            if(hv && off >= 0 && off < hv->num_nodes) {
-                const ModeBHostNode &hn = hv->nodes[off];
+            ModeBHostNode scratch;
+            if(const auto *hnp = mode_b_read_node(hv, sparse_soa, off, scratch)) {
+                const auto &hn = *hnp;
                 if(stop_at_toplevel && (hn.bitflags & (1u << BITFLAG_TOPLEVEL))) return;
                 double node_len = 0.0, node_h = 0.0;
                 mode_b_predict_host_node_bounds(hn, no, ti_now, oneway, type_mask, j_reach_scale,
@@ -1301,6 +1307,7 @@ static void mode_b_walk_impl(const double pos[3],
                     no = hn.sibling;
                 }
             } else {
+                if(sparse_soa) {endrun(90001024); return;}
                 struct NODE *nop = &Nodes[no];
                 /* Receiver (legacy mode==1): re-entering the top-level tree means
                  * the exported branch is done. */
@@ -1361,8 +1368,9 @@ static void mode_b_walk_impl(const double pos[3],
                         if(tl_node >= tree_base && tl_node < pseudo_start) {
                             double tl_len = 0.0, node_h = 0.0;
                             const int tl_off = tl_node - tree_base;
-                            if(hv && tl_off >= 0 && tl_off < hv->num_nodes) {
-                                const ModeBHostNode &tl_hn = hv->nodes[tl_off];
+                            ModeBHostNode scratch;
+                            if(const auto *tl = mode_b_read_node(hv, sparse_soa, tl_off, scratch)) {
+                                const auto &tl_hn = *tl;
                                 mode_b_predict_host_node_bounds(tl_hn, tl_node, ti_now, /*oneway=*/0, type_mask, j_reach_scale,
                                                                 &last_node_ti, &last_dt_widen, &tl_len, &node_h);
                                 const double R_exp_tl = (node_h > h_q) ? node_h : h_q;
@@ -1459,7 +1467,7 @@ static void mode_b_walk_oneway_remote_leaves(const double pos[3],
     const int pseudo_start = tree_base + MaxNodes + MaxForeignNodes;
     const integertime ti_now = All.Ti_Current;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-    if(!host_walk_tree_readable_(hv, "mode_b_walk_oneway_remote")) {return;}   /* the fallback reads the node arrays */
+    const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
     int no = tree_base;
@@ -1473,8 +1481,9 @@ static void mode_b_walk_oneway_remote_leaves(const double pos[3],
             no = hv ? hv->nextnode[no] : Nextnode[no];
         } else if(no < pseudo_start) {
             const int off = no - tree_base;
-            if(hv && off >= 0 && off < hv->num_nodes) {
-                const ModeBHostNode &hn = hv->nodes[off];
+            ModeBHostNode scratch;
+            if(const auto *hnp = mode_b_read_node(hv, sparse_soa, off, scratch)) {
+                const auto &hn = *hnp;
                 double node_len = 0.0, node_h = 0.0;
                 mode_b_predict_host_node_bounds(hn, no, ti_now, /*oneway=*/1, 0u, 1.0,
                                                 &last_node_ti, &last_dt_widen, &node_len, &node_h);
@@ -1491,6 +1500,7 @@ static void mode_b_walk_oneway_remote_leaves(const double pos[3],
                     no = hn.sibling;
                 }
             } else {
+                if(sparse_soa) {endrun(90001024); return;}
                 struct NODE *nop = &Nodes[no];
                 double node_len = 0.0, node_h = 0.0;
                 mode_b_predict_node_bounds(no, ti_now, /*oneway=*/1, 0u, 1.0,
@@ -1533,6 +1543,7 @@ void mode_b_walk_and_export_split(const double pos[3],
                                   double j_reach_scale)
 {
     if(!split_prep.valid || search_mode == MODE_B_SEARCH_ONEWAY || topleaf_map.topnode_map_size <= 0 ||
+       (gpu_gravity_tree_host_aos_stale() && !mode_b_host_tree_view_if_ready()) ||
        All.TreeNodeIndexBase <= 0 || Nodes == NULL || Nextnode == NULL)
     {
         mode_b_walk_and_export(pos, h_q, type_mask, search_mode, radius_policy,
@@ -1584,7 +1595,7 @@ void mode_b_walk_from_start_nodes(const double pos[3],
     const int tree_base      = All.TreeNodeIndexBase;
     const int foreign_start = tree_base + MaxNodes;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-    if(!host_walk_tree_readable_(hv, "mode_b_walk_from_start_nodes")) {return;}   /* the fallback reads the node arrays */
+    const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     for(int k = 0; k < n_nodes; k++) {
         const int nl = node_list[k];
         if(nl < 0) break;   /* -1 terminator (legacy NodeList convention) */
@@ -1593,9 +1604,9 @@ void mode_b_walk_from_start_nodes(const double pos[3],
          * their storage. */
         if(nl < tree_base || nl >= foreign_start) continue;
         const int nl_off = nl - tree_base;
-        const int start = (hv && nl_off >= 0 && nl_off < hv->num_nodes)
-                              ? hv->nodes[nl_off].nextnode
-                              : Nodes[nl].u.d.nextnode;   /* open the exported node */
+        if(nl_off >= Numnodestree) {continue;}
+        const int start = hv ? hv->nodes[nl_off].nextnode
+            : sparse_soa ? gpu_gravity_tree_soa()->nextnode[nl_off] : Nodes[nl].u.d.nextnode;
         mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                          start, /*stop_at_toplevel=*/true,
                          &out, /*topleaf_map=*/nullptr, /*export_out=*/nullptr);
@@ -1616,13 +1627,15 @@ void mode_b_walk_from_start_nodes_raw(const double pos[3],
     const int tree_base = All.TreeNodeIndexBase;
     const int foreign_start = tree_base + MaxNodes;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     for(int k = 0; k < n_nodes; k++) {
         const int nl = node_list[k];
         if(nl < 0) break;
         if(nl < tree_base || nl >= foreign_start) continue;
         const int nl_off = nl - tree_base;
-        const int start = (hv && nl_off >= 0 && nl_off < hv->num_nodes)
-                              ? hv->nodes[nl_off].nextnode : Nodes[nl].u.d.nextnode;
+        if(nl_off >= Numnodestree) {continue;}
+        const int start = hv ? hv->nodes[nl_off].nextnode
+            : sparse_soa ? gpu_gravity_tree_soa()->nextnode[nl_off] : Nodes[nl].u.d.nextnode;
         mode_b_walk_impl(pos, h_q, type_mask, search_mode, radius_policy, j_reach_scale,
                          start, true, &out, nullptr, nullptr, true);
     }
@@ -1639,14 +1652,16 @@ int mode_b_oneway_node_overlaps_query(const double pos[3], double h_q, int node_
     double last_dt_widen = 0.0;
     double node_len = 0.0, node_h = 0.0;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-    if(!host_walk_tree_readable_(hv, "mode_b_oneway_node_overlaps")) {return 1;}   /* conservative: keep the node */
+    const bool sparse_soa = !hv && gpu_gravity_tree_host_aos_stale();
     const int off = node_no - tree_base;
-    if(hv && off >= 0 && off < hv->num_nodes) {
-        const ModeBHostNode &hn = hv->nodes[off];
+    ModeBHostNode scratch;
+    if(const auto *hnp = mode_b_read_node(hv, sparse_soa, off, scratch)) {
+        const auto &hn = *hnp;
         mode_b_predict_host_node_bounds(hn, node_no, ti_now, /*oneway=*/1, 0u, 1.0,
                                         &last_ti, &last_dt_widen, &node_len, &node_h);
         return sphere_aabb_overlap_center_len(pos, hn.center, node_len, h_q);
     }
+    if(sparse_soa) {return 1;}
     mode_b_predict_node_bounds(node_no, ti_now, /*oneway=*/1, 0u, 1.0,
                                &last_ti, &last_dt_widen, &node_len, &node_h);
     return sphere_aabb_overlap_len(pos, &Nodes[node_no], node_len, h_q);
