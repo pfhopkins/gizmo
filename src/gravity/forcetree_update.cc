@@ -326,20 +326,33 @@ static constexpr long long FORCE_UPDATE_HOST_OMP_MIN_KICKS = 256;
 
 /* On discrete HBM, keeping Nodes[] AoS retired across hundreds of consecutive tiny steps
  * (e.g. M13 FIRE-3) pays far more in fenced micro-kernels than materializing AoS once.
- * Allow isolated tiny steps (< 8 on the same treebuild generation) to keep the mirror
- * canonical, then yield to the host route on the 8th tiny update of that tree generation. */
-static bool force_update_discrete_tiny_yield_host(long long n_active)
+ * Require a consecutive run of >= 8 tiny updates (< 256 active) on the same treebuild
+ * generation (resetting on any non-tiny update) while respecting explicit low cutoffs
+ * such as TreeUpdateHostBelowActive=0 identically in kick and hmax selectors. */
+static bool force_update_discrete_tiny_yield_host(long long n_active, int selector_id)
 {
-    if(!step_discrete_particle_storage() || n_active <= 0 || n_active >= 256) {return false;}
-    static long tiny_gen = -1;
-    static int tiny_hits = 0;
+    if(!step_discrete_particle_storage() || n_active <= 0) {return false;}
+    static long tiny_gen[2] = {-1, -1};
+    static int tiny_hits[2] = {0, 0};
+    const int idx = (selector_id != 0) ? 1 : 0;
     const long gen = force_treebuild_generation();
-    if(gen != tiny_gen) {
-        tiny_gen = gen;
-        tiny_hits = 0;
+    if(gen != tiny_gen[idx]) {
+        tiny_gen[idx] = gen;
+        tiny_hits[idx] = 0;
     }
-    ++tiny_hits;
-    return tiny_hits >= 8;
+    if(n_active >= 256) {
+        tiny_hits[idx] = 0;
+        return false;
+    }
+    const bool cutoff_allows_host = (All.TreeUpdateHostBelowActive == INT_MAX)
+                                    || g_tree_update_host_below_omitted
+                                    || (All.TreeUpdateHostBelowActive > 0 && n_active < All.TreeUpdateHostBelowActive);
+    if(!cutoff_allows_host) {
+        tiny_hits[idx] = 0;
+        return false;
+    }
+    ++tiny_hits[idx];
+    return tiny_hits[idx] >= 8;
 }
 
 void force_update_tree(void)
@@ -366,7 +379,7 @@ void force_update_tree(void)
      * have to materialize the whole tree, which no step size repays.  An explicit host-only setting
      * (TreeUpdateHostBelowActive = INT_MAX, begrun) is still honoured: the host route materializes the AoS. */
     const bool in_mirror = wave65a && gpu_gravity_tree_mirror_canonical()
-                           && !force_update_discrete_tiny_yield_host(n_kicks);
+                           && !force_update_discrete_tiny_yield_host(n_kicks, 0);
     const bool device_candidate = device_backend && cutoff != INT_MAX && (in_mirror || n_update >= cutoff);
     bool on_gpu = false;
     if(device_candidate && !host_lazy) {
@@ -384,21 +397,24 @@ void force_update_tree(void)
     } else if(!on_gpu) {
         step_materialize_active();
         PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree");
-        gpu_gravity_tree_ensure_host_aos("force_update_tree_host");   /* the host route updates the node arrays */
+        const bool tree_readable = gpu_gravity_tree_ensure_host_aos("force_update_tree_host");   /* the host route updates the node arrays */
         GlobFlag++;
         DomainNumChanged = 0;
         const int domain_list_cap = (NTopnodes > NTopleaves) ? NTopnodes : NTopleaves;
         DomainList = (int *) mymalloc("DomainList", (size_t)(domain_list_cap > 0 ? domain_list_cap : 1) * sizeof(int));
-        if(n_kicks >= FORCE_UPDATE_HOST_OMP_MIN_KICKS)
+        if(tree_readable)
         {
-            force_update_tree_local_host_omp(domain_list_cap);
-        }
-        else
-        {
-            for(int i : ActiveParticleList)
+            if(n_kicks >= FORCE_UPDATE_HOST_OMP_MIN_KICKS)
             {
-                force_kick_node(i, P[i].dp);
-                P[i].dp = {};
+                force_update_tree_local_host_omp(domain_list_cap);
+            }
+            else
+            {
+                for(int i : ActiveParticleList)
+                {
+                    force_kick_node(i, P[i].dp);
+                    P[i].dp = {};
+                }
             }
         }
         force_finish_kick_nodes();
@@ -1400,8 +1416,9 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
   {
     DomainKickPacked *packed_host = nullptr;
     if(!rec_loc && DomainNumChanged > 0) {
-        gpu_gravity_tree_ensure_host_aos("force_finish_kick_nodes_pack");   /* the host route's records are in the node arrays */
+        const bool pack_readable = gpu_gravity_tree_ensure_host_aos("force_finish_kick_nodes_pack");   /* the host route's records are in the node arrays */
         packed_host = (DomainKickPacked *) mymalloc("fut_rec_loc", DomainNumChanged * sizeof(DomainKickPacked));
+        if(pack_readable) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(DomainNumChanged >= 1024)
 #endif
@@ -1426,6 +1443,10 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
           for(int k = 0; k < 3; k++) {packed_host[i].kick.sink_dp[k] = Extnodes[no_i].sink_dp[k];}
 #endif
           packed_host[i].kick.vmax = Extnodes[no_i].vmax;
+        }
+        } else {
+          memset(packed_host, 0, (size_t) DomainNumChanged * sizeof(DomainKickPacked));
+          for(int i = 0; i < DomainNumChanged; i++) {packed_host[i].node = DomainList[i];}
         }
       rec_loc = packed_host;
     }
@@ -1574,7 +1595,7 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
 
     if(!gpu_force_finish_kick_apply(uniq, acc, nuniq, All.Ti_Current))
       {
-        gpu_gravity_tree_ensure_host_aos("force_finish_kick_nodes_apply");   /* before the threaded host apply */
+        if(gpu_gravity_tree_ensure_host_aos("force_finish_kick_nodes_apply")) {   /* before the threaded host apply */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(nuniq >= 256)
 #endif
@@ -1608,6 +1629,7 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
             Extnodes[nk].Ti_lastkicked = All.Ti_Current;
           }
         mode_b_host_tree_sync_nodes(uniq, nuniq);
+        }
       }
 
     myfree(acc);
@@ -1988,7 +2010,7 @@ static int force_update_hmax_on_device(void)
      && (All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted)
      && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))) {return 1;}
   if(canonical) {
-      if(force_update_discrete_tiny_yield_host(n_act)) {return 0;}
+      if(force_update_discrete_tiny_yield_host(n_act, 1)) {return 0;}
       return All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted;
   }
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)

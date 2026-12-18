@@ -5999,6 +5999,17 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             use_dev_recv = false;
         }
         int recv_slot_idx = -1;
+        if(!local_aborted && tot_recv > 0 && !gpu_mpi_on && wire.stage_recv.in_use) {
+            if(!gx_plan_recv_slot_wait(wire.stage_recv)) {
+                if(gizmo_controlled_stop_local_reason() == NULL) {
+                    gizmo_request_controlled_stop(90009003, "ghost_refresh_plan: prior staged device unpack did not drain",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                local_aborted = true;
+                use_dev_send = false;
+                use_dev_recv = false;
+            }
+        }
         if(use_dev_recv) {
             if(gpu_mpi_on) {
                 use_dev_recv = gx_plan_recv_acquire(wire, (size_t)tot_recv * rb, recv_slot_idx, "gx_stride_dev_rbuf");
@@ -6008,7 +6019,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     const size_t max_rec = GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES / rb;
                     recv_chunk_n = (int)std::min((size_t)tot_recv, max_rec);
                 }
-                use_dev_recv = recv_chunk_n > 0 && gx_plan_recv_slot_wait(wire.stage_recv)
+                use_dev_recv = recv_chunk_n > 0
                     && gx_stride_ensure_stage_dev_buf(wire.stage_recv.buf, wire.stage_recv.cap,
                                                       (size_t)recv_chunk_n * rb, "gx_stride_stage_rbuf");
                 if(use_dev_recv) {dev_recv_buf = wire.stage_recv.buf;}
