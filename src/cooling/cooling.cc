@@ -646,7 +646,6 @@ static COOLING_SOLVE_INLINE_FUNCTION bool cooling_apply_cr_losses(int i, struct 
     return true;
 }
 #endif
-#endif
 
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
