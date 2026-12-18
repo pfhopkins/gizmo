@@ -646,6 +646,7 @@ static COOLING_SOLVE_INLINE_FUNCTION bool cooling_apply_cr_losses(int i, struct 
     return true;
 }
 #endif
+#endif
 
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -2283,6 +2284,7 @@ static bool cooling_scoped_replay_rows(const int *orig_ids, int count, CoolingRe
     return true;
 }
 
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
 static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active, double enter)
 {
     if(active.count <= 0) {return true;}
@@ -2495,6 +2497,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     return true;
 }
 #endif
+#endif
 
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
 /* Finish on the host the device solves that stopped at their budget: the same solve, resumed from the queued record at the
@@ -2556,7 +2559,7 @@ void cooling_parent_routine(void)
             cooling_native_launch(active, enter);
             return;
         }
-#if !defined(COOL_GRACKLE) && !defined(CHIMES)
+#if !defined(COOL_GRACKLE) && !defined(CHIMES) && defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
         if(!gizmo_gpu_memory_is_host_coherent() && cooling_scoped_host_solve_native(active, enter)) {
             return;
         }
