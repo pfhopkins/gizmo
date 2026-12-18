@@ -744,6 +744,12 @@ extern "C" void  gizmo_gpu_free_device(void *ptr);                              
 extern "C" void  gizmo_gpu_free_device_unfenced(void *ptr);                                     /* same when caller just executed a stream fence */
 extern "C" void  gizmo_gpu_fence_device(void);                                                  /* unconditional device-wide Kokkos::fence() for host TUs */
 extern "C" void  gizmo_gpu_fence_foreground(void);                                              /* fence all foreground GPU streams (excludes ML secondary stream) */
+extern "C" int   gizmo_gpu_foreground_is_idle(void);                                            /* 1 iff all registered foreground GPU streams are non-blockingly idle, 0 otherwise */
+extern "C" int   gizmo_gpu_register_foreground_stream(void *raw_stream);                        /* register an extra foreground CUDA/HIP stream; returns 1 on ok, 0 on overflow (fail-closed) */
+extern "C" void  gizmo_gpu_unregister_foreground_stream(void *raw_stream);                      /* unregister a previously registered foreground stream */
+#ifdef ML_NEURAL_POTENTIAL
+extern "C" void  gizmo_gpu_register_ml_memory_hooks(void);                                      /* deterministically wire deferred-free drain & HBM deferral-headroom checks at startup */
+#endif
 extern "C" int   gizmo_gpu_is_host_backend(void);                                               /* 1 when Kokkos DefaultExecutionSpace is host (OpenMP/Serial), 0 on discrete GPU (HIP/CUDA) */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" int   gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure (with controlled stop requested); stages large pageable copies through persistent page-locked slots */

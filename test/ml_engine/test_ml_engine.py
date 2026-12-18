@@ -705,6 +705,14 @@ int main(int argc, char **argv)
         if(!s14_ok && local_rc == 0) {local_rc = 23;}
     }
 
+    /* 15. Epoch 1 Engine 1 quarantine (tail-record, H2D-record, tail-query), local_only warm-start
+     *     continuity across 2 committed chains, & Hermite call-scoped readiness handoff */
+    {
+        bool e1_ok = ml_engine_self_test_epoch1_quarantine_and_local(MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("EPOCH1_QUARANTINE_LOCAL ok=%d\n", e1_ok ? 1 : 0);}
+        if(!e1_ok && local_rc == 0) {local_rc = 24;}
+    }
+
     int global_rc = 0;
     MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ml_engine_finalize();
@@ -748,6 +756,7 @@ def test_ml_engine_autodiff_and_async_training():
             + _detect_kokkos_omp_flags()
             + [
                 f"-I{src_dir}",
+                "-DGIZMO_ML_STANDALONE_TEST",
                 "-DGRAVITY_DEEP_ORBIT",
                 "-DML_NEURAL_POTENTIAL",
                 "-DML_ENGINE_ENABLE_SELF_TESTS",
@@ -777,6 +786,7 @@ def test_ml_engine_autodiff_and_async_training():
         assert "S08_TEAM_KERNELS ok=1" in r_run.stdout
         assert "S09_BUILTINS ok=1" in r_run.stdout
         assert "S14_STAGE1_CONTRACT ok=1" in r_run.stdout
+        assert "EPOCH1_QUARANTINE_LOCAL ok=1" in r_run.stdout
         assert "TRAIN valid=1 gen=1" in r_run.stdout
         assert "WARM_START valid=1 gen=2" in r_run.stdout
         assert "PERSIST_CAND published=1" in r_run.stdout

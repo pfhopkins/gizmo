@@ -25,6 +25,9 @@
 #include "../gravity/gpu_peano_walk.h"
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
 #include "../mesh/mode_b_local_walker.h" /* invalidate host-DRAM Mode-B mirror before repartition */
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 
 
 /*! Announce that the local particle array was re-indexed: particles were
@@ -847,6 +850,12 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     }
     
     TreeReconstructFlag = 1;	/* ensures that new tree will be constructed */
+#ifdef ML_NEURAL_POTENTIAL
+    /* Pure-CPU domain decomposition window (strictly AFTER GPU view invalidation/tree retire/resize
+     * and BEFORE force_treeallocate so background GPU training never collides with CUDA teardown/alloc). */
+    ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
+    ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
+#endif
 
     /* The particle load moves during a run, so revisit the granularity here -- the only point
      * where the old domain arrays are already freed and the new ones are not yet allocated, so the
@@ -1034,6 +1043,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   TopNodes = (struct topnode_data *) myrealloc(TopNodes, bytes = (NTopnodes * sizeof(struct topnode_data) + NTopnodes * sizeof(int)));
   PRINT_STATUS(" ..freed %g MByte in top-level domain structure", (MaxTopNodes - NTopnodes) * sizeof(struct topnode_data) / (1024.0 * 1024.0));
   DomainTask = (int *) (TopNodes + NTopnodes);
+#ifdef ML_NEURAL_POTENTIAL
+  ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+#endif
   force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
   gizmo_exit_bad_stop_if_requested("domain:treeallocate"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
   reconstruct_timebins();
@@ -1160,6 +1172,12 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     force_tree_retire_for_repartition();
 
     TreeReconstructFlag = 1;
+#ifdef ML_NEURAL_POTENTIAL
+    /* Pure-CPU lightweight repartition window (strictly AFTER gpu_step_sidx_invalidate_full() and
+     * force_tree_retire_for_repartition() and BEFORE force_treeallocate() or fallback to full decomp). */
+    ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
+    ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
+#endif
 
     int multipledomains = All.DomainSegmentsPerRank;
 
@@ -1386,6 +1404,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
         domain_light_free_work_arrays();
         Key = NULL;
+#ifdef ML_NEURAL_POTENTIAL
+        ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+#endif
         /* merge/split already ran at the top of this call */
         domain_Decomposition(UseAllTimeBins, 0, 0, 1);
         return;
@@ -1457,6 +1478,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
      * domain_exchange(); PersistentKey is private to domain.cc and recomputed from
      * domain_peano_key() at the start of every domain_Decomposition_light(). */
     Key = NULL; /* detach alias after exchange */
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
+#endif
 
     force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
     gizmo_exit_bad_stop_if_requested("domain:treeallocate_light"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */

@@ -324,13 +324,20 @@ void begrun(void)
   if(RestartFlag <= 2) {open_sn_details_log();} /* before init(): a star in the initial conditions already past its lifetime explodes there. The post-processing modes (3 and up) end inside init() and write no log */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-  /* Register built-in Stage-0 live ML operators deterministically on all ranks BEFORE init()/restart(1)
-   * so GML2 collective resume always finds matching operator schemas. Reconcile stop collectively. */
+  /* Register built-in ML operators deterministically on all ranks BEFORE init()/restart(1)
+   * so preflight and GML2 collective resume always see the exact operator schemas & slot counts. */
   if(!ml_engine_register_builtin_operators(MPI_COMM_WORLD))
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register built-in ML_ENGINE operators",
                                     __FILE__, __LINE__, __FUNCTION__);
     }
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+  if(!ml_engine_smoke_register_operators(MPI_COMM_WORLD))
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to register Epoch 1 smoke ML_ENGINE operators",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+#endif
   gizmo_exit_bad_stop_if_requested("begrun:ml_register");
 #endif
   if(RestartFlag == 0 || RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4 || RestartFlag == 5 || RestartFlag == 6)
@@ -795,6 +802,23 @@ void begrun(void)
                             The early sync at line 100 runs before init() sets All.SolarAbundances and other fields.
                             Without this re-sync, GPU TUs see stale All_dev with SolarAbundances[0]==0,
                             causing division-by-zero in gas_dust_heating_coeff on the first kick. */
+#ifdef ML_NEURAL_POTENTIAL
+  /* Initialize Engine 1 runtime & bounded preallocated pools once before the main step loop
+   * (zero lazy mid-step allocation; zero bytes/streams allocated when 0 operators are registered). */
+  if(!ml_engine_init_runtime())
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to initialize ML_ENGINE runtime pools",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+  if(!ml_engine_smoke_arm_initial_tasks())
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to arm Epoch 1 smoke ML_ENGINE tasks",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+#endif
+  gizmo_exit_bad_stop_if_requested("begrun:ml_runtime_init");
+#endif
 #if defined(GRAVITY_DEEP_ORBIT) && defined(ML_NEURAL_POTENTIAL)
   /* On RestartFlag==1, allocate_memory(0) bypassed gizmo_memory_preflight(); verify GPU room collectively here first. */
   if(RestartFlag == 1)

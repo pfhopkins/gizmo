@@ -1556,7 +1556,7 @@ These options all pertain to the gravity solver in the code. They determine how 
 - **GRAVITY\_SFP\_SPARSE\_POISSON**: Classical sparse Poisson-aware smooth spatial patch accelerator and curl-free B-spline/spherical-harmonic halo surrogate for large collisionless steps (requires `GRAVITY_SHARED_FIELD_PATCHES`).
 - **GRAVITY\_DEEP\_ORBIT**: Classical multi-center fitted-potential deep-rung orbit sub-integrator for collisionless particles (Types 1–4); do not use for rotating-bar secular torque studies.
 - **GRAVITY\_FEWBODY\_MULTIPLES**: Opt-in deterministic adaptive 4th-order Hermite PECEC few-body sub-integrator for Type-5 sink multiples (non-cosmological; requires `HERMITE_INTEGRATION` with Type-5 bit 32).
-- **ML\_NEURAL\_POTENTIAL**: Device-resident asynchronous Kokkos neural-potential backend inside `src/ml/ml_engine.{h,cc}` (requires `GRAVITY_DEEP_ORBIT` or `GRAVITY_NBODY_ACCELERATION`). See `docs/ml_nbody_acceleration.md` for details.
+- **ML\_NEURAL\_POTENTIAL**: Device-resident asynchronous Kokkos idle-GPU ML training engine inside `src/ml/ml_engine.{h,cc}` (compiles standalone for Engine 1 or paired with `GRAVITY_DEEP_ORBIT` / `GRAVITY_NBODY_ACCELERATION`). See `docs/ml_nbody_acceleration.md` for details.
 
 ```bash
 # --------------------------------------- TreePM Options (recommended for cosmological sims)

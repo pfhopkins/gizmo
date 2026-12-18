@@ -15,6 +15,9 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
 /* DMCoolTables OWNER (mirrors the CoolTables pattern below at line ~94 for
@@ -1026,7 +1029,17 @@ void cooling_parent_routine(void)
         }
     }
     int N_active = (int) cool_indices.size();
-    if(N_active == 0) {return;}
+    if(N_active == 0) {
+#ifdef ML_NEURAL_POTENTIAL
+        /* This rank has 0 active gas cells to cool while peers cool before the post-cooling sync
+         * (run.cc closes ML_IDLE_PHASE_COOLING immediately after run:after_cooling_sfr). */
+        if(NTask > 1) {
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_COOLING);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_COOLING);
+        }
+#endif
+        return;
+    }
 
     /* Steps 2-4: gather / dispatch / scatter, in batches.
      * Staged (the device cannot read the particle storage in place): when COOLING_COMPACT_STAGING_SUPPORTED,
@@ -1683,6 +1696,10 @@ void cooling_parent_routine(void)
   } else
 #endif
   { /* CPU path: OpenMP-parallel dispatch (also used as fallback for small N on GPU builds) */
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_COOLING);
+    ml_engine_idle_window_begin(ML_IDLE_PHASE_COOLING);
+#endif
     /* Cooled in place. do_the_cooling_for_particle reads and writes only element i
      * of the arrays it is handed, so the host has nothing to gain from compacting
      * first: the copy in and the copy back are pure overhead here. The device path
@@ -1715,6 +1732,9 @@ void cooling_parent_routine(void)
         if((dtime>0)&&(CellP[i].Mass>0)&&(P[i].Type==0)) {finish_cooling_host_deferred_dust_updates(i, dtime, P, CellP);}
 #endif
     }
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
+#endif
   } /* end CPU/GPU path selection */
 }
 

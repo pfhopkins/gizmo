@@ -4167,6 +4167,82 @@ static int   gx_mode_d_staging_refused = 0;
 static Kokkos::DefaultExecutionSpace *gx_mode_d_copy_instance = NULL;
 /* The exchange's evaluation queue, made with the copy queue, and the completion event of each evaluation buffer. */
 static Kokkos::DefaultExecutionSpace *gx_mode_d_eval_instance = NULL;
+static constexpr int GIZMO_FG_STREAM_REGISTRY_CAP = 16;
+static void *g_fg_extra_streams[GIZMO_FG_STREAM_REGISTRY_CAP] = {NULL};
+static int   g_fg_extra_stream_count = 0;
+static int   g_fg_registry_overflowed = 0;
+
+static inline int gizmo_raw_stream_is_idle(void *raw_stream)
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    const cudaError_t e = cudaStreamQuery((cudaStream_t)raw_stream);
+    if(e == cudaSuccess) {return 1;}
+    if(e == cudaErrorNotReady && cudaPeekAtLastError() == cudaErrorNotReady) {(void)cudaGetLastError();}
+    return 0;
+#elif defined(KOKKOS_ENABLE_HIP)
+    const hipError_t e = hipStreamQuery((hipStream_t)raw_stream);
+    if(e == hipSuccess) {return 1;}
+    if(e == hipErrorNotReady && hipPeekAtLastError() == hipErrorNotReady) {(void)hipGetLastError();}
+    return 0;
+#else
+    (void)raw_stream;
+    return 1;
+#endif
+}
+
+extern "C" int gizmo_gpu_register_foreground_stream(void *raw_stream)
+{
+    if(!raw_stream) {return 1;}
+    for(int i = 0; i < g_fg_extra_stream_count; i++) {
+        if(g_fg_extra_streams[i] == raw_stream) {return 1;}
+    }
+    if(g_fg_extra_stream_count >= GIZMO_FG_STREAM_REGISTRY_CAP) {
+        g_fg_registry_overflowed = 1; /* fail-closed: live foreground stream cannot be silently omitted */
+        return 0;
+    }
+    g_fg_extra_streams[g_fg_extra_stream_count++] = raw_stream;
+    return 1;
+}
+
+extern "C" void gizmo_gpu_unregister_foreground_stream(void *raw_stream)
+{
+    if(!raw_stream) {return;}
+    for(int i = 0; i < g_fg_extra_stream_count; i++) {
+        if(g_fg_extra_streams[i] == raw_stream) {
+            g_fg_extra_streams[i] = g_fg_extra_streams[g_fg_extra_stream_count - 1];
+            g_fg_extra_streams[g_fg_extra_stream_count - 1] = NULL;
+            g_fg_extra_stream_count--;
+            return;
+        }
+    }
+}
+
+extern "C" int gizmo_gpu_foreground_is_idle(void)
+{
+    if(g_fg_registry_overflowed) {return 0;}
+#if defined(KOKKOS_ENABLE_CUDA)
+    Kokkos::DefaultExecutionSpace primary_exec;
+    if(!gizmo_raw_stream_is_idle((void *)primary_exec.cuda_stream())) {return 0;}
+    if(gx_mode_d_copy_instance && !gizmo_raw_stream_is_idle((void *)gx_mode_d_copy_instance->cuda_stream())) {return 0;}
+    if(gx_mode_d_eval_instance && !gizmo_raw_stream_is_idle((void *)gx_mode_d_eval_instance->cuda_stream())) {return 0;}
+    for(int i = 0; i < g_fg_extra_stream_count; i++) {
+        if(g_fg_extra_streams[i] && !gizmo_raw_stream_is_idle(g_fg_extra_streams[i])) {return 0;}
+    }
+    return 1;
+#elif defined(KOKKOS_ENABLE_HIP)
+    Kokkos::DefaultExecutionSpace primary_exec;
+    if(!gizmo_raw_stream_is_idle((void *)primary_exec.hip_stream())) {return 0;}
+    if(gx_mode_d_copy_instance && !gizmo_raw_stream_is_idle((void *)gx_mode_d_copy_instance->hip_stream())) {return 0;}
+    if(gx_mode_d_eval_instance && !gizmo_raw_stream_is_idle((void *)gx_mode_d_eval_instance->hip_stream())) {return 0;}
+    for(int i = 0; i < g_fg_extra_stream_count; i++) {
+        if(g_fg_extra_streams[i] && !gizmo_raw_stream_is_idle(g_fg_extra_streams[i])) {return 0;}
+    }
+    return 1;
+#else
+    return 1;
+#endif
+}
+
 void gx_fence_ngl_streams(const char *label)
 {
     Kokkos::DefaultExecutionSpace().fence(label);

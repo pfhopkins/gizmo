@@ -1152,12 +1152,11 @@
 #endif
 #endif
 
-/* Enforce parent-module dependencies for sub-flags. */
+/* Enforce parent-module dependencies for sub-flags.
+ * Note: ML_NEURAL_POTENTIAL (Engine 1) is physics-agnostic and may be enabled standalone
+ * without GRAVITY_DEEP_ORBIT for generalized idle-GPU training and zero-deployment testing. */
 #if defined(GRAVITY_SFP_SPARSE_POISSON) && !defined(GRAVITY_SHARED_FIELD_PATCHES)
 #error "GRAVITY_SFP_SPARSE_POISSON requires GRAVITY_SHARED_FIELD_PATCHES (or GRAVITY_NBODY_ACCELERATION)"
-#endif
-#if defined(ML_NEURAL_POTENTIAL) && !defined(GRAVITY_DEEP_ORBIT)
-#error "ML_NEURAL_POTENTIAL requires GRAVITY_DEEP_ORBIT (or GRAVITY_NBODY_ACCELERATION)"
 #endif
 
 /* Deterministic 4th-order Hermite few-body multiples sub-integrator (opt-in; requires Type-5 Hermite bit 32). */

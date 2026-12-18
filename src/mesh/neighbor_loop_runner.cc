@@ -53,6 +53,9 @@
 #include "ghost_writeback.h"             /* ghost_get_num_local */
 #include "ghost_symlist_lifecycle.h"     /* gizmo_request_filtered_ghost_import_fresh, ghost_exchange_cleanup */
 #include "mode_b_local_walker.h"         /* mode_b_local_neighbor_walk, brute */
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -5572,10 +5575,24 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
             run_mode_a<Spec>(args, radii.data());
             break;
         case NeighborLoopPlan::Path::ModeB_Local:
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_NLR_WAIT);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_NLR_WAIT);
+#endif
             run_mode_b_local<Spec>(args, radii.data());
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_idle_window_end(ML_IDLE_PHASE_NLR_WAIT);
+#endif
             break;
         case NeighborLoopPlan::Path::ModeB_Remote:
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_NLR_WAIT);
+            ml_engine_idle_window_begin(ML_IDLE_PHASE_NLR_WAIT);
+#endif
             run_mode_b_remote<Spec>(args, radii.data());
+#ifdef ML_NEURAL_POTENTIAL
+            ml_engine_idle_window_end(ML_IDLE_PHASE_NLR_WAIT);
+#endif
             break;
         case NeighborLoopPlan::Path::ModeD_DeviceFused:
             if constexpr (nlr_spec_mode_d_eligible_v<Spec>) {
@@ -9878,6 +9895,10 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
              * entered on every rank regardless of local n_compacted. */
             switch (path) {
                 case DispatchPath::ModeB_HostWalker: {
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_NLR_WAIT);
+                    ml_engine_idle_window_begin(ML_IDLE_PHASE_NLR_WAIT);
+#endif
                     NlrModeBFixedIterCache *icache = kModeBFixedIterCache ? &mode_b_iter_caches[sg] : nullptr;
                     NlrModeBPeerIterCache  *pcache = (!mode_b_peer_caches.empty()) ? &mode_b_peer_caches[sg] : nullptr;
                     if (NTask == 1) {
@@ -9885,6 +9906,9 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                     } else {
                         nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache);
                     }
+#ifdef ML_NEURAL_POTENTIAL
+                    ml_engine_idle_window_end(ML_IDLE_PHASE_NLR_WAIT);
+#endif
                     break;
                 }
                 case DispatchPath::ModeA_GPU_NGL:

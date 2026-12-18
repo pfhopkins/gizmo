@@ -655,9 +655,10 @@ gravity_walk_attempt:
             if(NextParticle >= GravPrimaryLoopLen) {ndone_flag = 1;} else {ndone_flag = 0;} /* figure out if we are done with the particular active set here */
 #if defined(ML_NEURAL_POTENTIAL) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
             /* True idle-rank GPU harvesting: on multi-rank GPU builds, when this rank finishes
-             * the final Ewald gravity pass on a substantial step and is about to block in MPI_Allreduce
-             * waiting for slower ranks, dispatch a bounded (<=12-step) quantum on the secondary stream. */
-            const bool ml_tw_win = (ndone_flag && NTask > 1 && Ewald_iter == ewald_max && GlobNumForceUpdate >= 4096);
+             * the final Ewald gravity pass (on any step size, including tiny-N asymmetric steps!)
+             * and is about to block in MPI_Allreduce waiting for slower ranks, dispatch a bounded
+             * quantum on the low-priority secondary stream. */
+            const bool ml_tw_win = (ndone_flag && NTask > 1 && Ewald_iter == ewald_max);
             if(ml_tw_win) {
                 ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEWAIT);
                 ml_engine_idle_window_begin(ML_IDLE_PHASE_TREEWAIT);
@@ -684,9 +685,24 @@ gravity_walk_attempt:
     {
         long long shortfall_local = gravity_incomplete_import_count();
         long long unshippable_local = gravity_unshippable_import_count();
+#if defined(ML_NEURAL_POTENTIAL) && defined(HERMITE_INTEGRATION)
+        long long total[4] = {0, 0, 0, 0};
+        if(HermiteOnlyFlag == 1) {
+            /* Piggyback model-readiness bit ONLY on the HermiteOnlyFlag==1 pass (replaced on every
+             * LET repair retry so the final gravity attempt governs run.cc:414 collective publish). */
+            long long tally4[4] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local,
+                                   ml_engine_has_staged_publish() ? 1LL : 0LL};
+            MPI_Allreduce(tally4, total, 4, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            ml_engine_set_hermite_publish_ready(total[3] > 0 ? 1 : 0);
+        } else {
+            long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
+            MPI_Allreduce(tally, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        }
+#else
         long long tally[3] = {shortfall_local, (shortfall_local > 0) ? 1 : 0, unshippable_local};
         long long total[3] = {0, 0, 0};
         MPI_Allreduce(tally, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
         if(total[0] > 0)
         {
             /* A shortfall is worth a rebuild only if a rebuild could answer it.  Where the walk

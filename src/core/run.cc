@@ -333,20 +333,18 @@ void run(void)
         }
 
 #ifdef ML_NEURAL_POTENTIAL
-        /* Dispatch bounded idle-GPU training BEFORE host-bound find_timesteps() only on substantial
-         * steps (>= 1024 active particles) so tiny short-rung steps never overlap Hermite/gravity (Codex V11.1 P2).
-         * Start the idle-window timer AFTER dispatch so dispatch/poll overhead is never counted as idle time. */
-        const bool ml_ts_win = (ActiveParticleList.size() >= 1024);
-        if(ml_ts_win) {
-            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
-            ml_engine_idle_window_begin(ML_IDLE_PHASE_TIMESTEP);
-        }
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+        ml_engine_smoke_note_step_active((int)ActiveParticleList.size());
+#endif
+        /* Dispatch bounded idle-GPU training BEFORE host-bound find_timesteps() on ALL steps
+         * (including tiny-N / zero-active-rank steps; O(1) fast-return when queue is empty).
+         * Host dispatch overhead stays inside foreground phase timing. */
+        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TIMESTEP);
+        ml_engine_idle_window_begin(ML_IDLE_PHASE_TIMESTEP);
 #endif
         find_timesteps();		/* find-timesteps */
 #ifdef ML_NEURAL_POTENTIAL
-        if(ml_ts_win) {
-            ml_engine_idle_window_end(ML_IDLE_PHASE_TIMESTEP);
-        }
+        ml_engine_idle_window_end(ML_IDLE_PHASE_TIMESTEP);
 #endif
 
         /* Controlled-stop check (Wave-CBE 2026-05-28). find_timesteps()
@@ -389,8 +387,18 @@ void run(void)
          * Mass+CoM remain conserved so the bound is conservative; tighten
          * if a workload exposes drift in moment-sensitive diagnostics. */
         long long add_elem_calls_global = 0;
+#if defined(ML_NEURAL_POTENTIAL) && !defined(HERMITE_INTEGRATION)
+        /* Piggyback 1 model-readiness bit onto existing step-boundary MPI_Allreduce (0 extra collectives). */
+        long long ml_step_sync_loc[2]  = {ForceAddElementToTree_CallsSinceBuild,
+                                          ml_engine_has_staged_publish() ? 1LL : 0LL};
+        long long ml_step_sync_glob[2] = {0, 0};
+        MPI_Allreduce(ml_step_sync_loc, ml_step_sync_glob, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        add_elem_calls_global = ml_step_sync_glob[0];
+        const int ml_pub_ready_global = (ml_step_sync_glob[1] > 0) ? 1 : 0;
+#else
         MPI_Allreduce(&ForceAddElementToTree_CallsSinceBuild, &add_elem_calls_global,
                       1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+#endif
         if(add_elem_calls_global > (long long)(0.01 * All.TotNumPart))
         {
             if(ThisTask == 0)
@@ -406,12 +414,26 @@ void run(void)
 #endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
 #ifdef ML_NEURAL_POTENTIAL
-        /* Synchronized all-rank publication boundary bound to authoritative ghost_exchange topology epoch
-         * (captures domain_Decomposition, gravtree recovery, and rearrange_particle_sequence). */
+        /* Synchronized all-rank publication boundary bound to authoritative ghost_exchange topology epoch:
+         * enters collective publish ONLY when the piggybacked readiness bit reports >=1 staged candidate
+         * (zero extra MPI collectives when idle or when only local_only=1 models train). */
         {
-            long long ml_decomps = 0, ml_rearranges = 0;
-            ghost_exchange_topology_stamp(&ml_decomps, &ml_rearranges);
-            (void)ml_engine_collective_publish(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_decomps, ml_rearranges));
+#ifdef HERMITE_INTEGRATION
+            const int ml_pub_ready_now = ml_engine_consume_hermite_publish_ready();
+#else
+            const int ml_pub_ready_now = ml_pub_ready_global;
+#endif
+            if(ml_pub_ready_now) {
+                long long ml_decomps = 0, ml_rearranges = 0;
+                ghost_exchange_topology_stamp(&ml_decomps, &ml_rearranges);
+                (void)ml_engine_collective_publish(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_decomps, ml_rearranges));
+            }
+            /* Reclaim deferred GPU frees strictly at this synchronized step boundary (never in hot poll hooks). */
+            ml_engine_drain_deferred_frees_safe();
+#if defined(GRAVITY_DEEP_ORBIT) && !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+            /* Bounded CPU/OpenMP production entry point outside foreground idle hooks for Deep Orbit builds. */
+            (void)ml_engine_step_cpu_bounded();
+#endif
         }
 #endif
 #ifdef GRAVITY_DEEP_ORBIT
@@ -544,10 +566,6 @@ void run(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_before_domain_decomp();
 #endif
-#ifdef ML_NEURAL_POTENTIAL
-            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_DOMAIN);
-            ml_engine_idle_window_begin(ML_IDLE_PHASE_DOMAIN);
-#endif
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -559,9 +577,6 @@ void run(void)
 #endif
             {domain_Decomposition(0, 0, 1, 1);}  /* full decomposition needed */
             domain_arm_step_prepay(0);
-#ifdef ML_NEURAL_POTENTIAL
-            ml_engine_idle_window_end(ML_IDLE_PHASE_DOMAIN);
-#endif
 #ifdef GRAVITY_DEEP_ORBIT
             ml_deep_orbit_after_domain_decomp();
 #endif
@@ -963,6 +978,9 @@ void calculate_non_standard_physics(void)
 #endif
     }
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
+#ifdef ML_NEURAL_POTENTIAL
+    ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
+#endif
 #endif
 
 #ifdef TRANSPORT_SUBCYCLE
@@ -999,6 +1017,11 @@ void calculate_non_standard_physics(void)
 #if defined(COOLING) && !defined(TRANSPORT_SUBCYCLE_COOLING)
     cooling_parent_routine(); // top-level cooling and chemistry subroutine //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time()); // finish time calc for SFR+cooling
+#ifdef ML_NEURAL_POTENTIAL
+    /* Closes ML_IDLE_PHASE_COOLING on ranks that had 0 active gas cells to cool and waited in
+     * the post-cooling collective above (no-op on ranks that did not open the window). */
+    ml_engine_idle_window_end(ML_IDLE_PHASE_COOLING);
+#endif
 #endif
 #ifdef COOL_DISK_BETA
     disk_betacool_parent_routine(); // simple beta-cooling for disk problems (mutually exclusive with COOLING) //

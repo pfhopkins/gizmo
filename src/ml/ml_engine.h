@@ -247,11 +247,18 @@ struct MLForceSample
     double weight;      /* sample weight */
 };
 
-/* Engine lifecycle (call ml_engine_finalize() before gizmo_kokkos_finalize() in main.cc;
- * ml_engine_release_device_pools() is non-collective for controlled-stop shutdown) */
+/* Engine lifecycle (call ml_engine_init_runtime() once in begrun.cc after operator registration;
+ * call ml_engine_finalize() before gizmo_kokkos_finalize() in main.cc;
+ * ml_engine_release_device_pools() is non-collective for controlled-stop shutdown). */
 void ml_engine_init(void);
+bool ml_engine_init_runtime(void);
 void ml_engine_release_device_pools(void);
 void ml_engine_finalize(void);
+void ml_engine_drain_deferred_frees_safe(void);
+bool ml_engine_step_cpu_bounded(void);
+bool ml_engine_has_staged_publish(void);
+void ml_engine_set_hermite_publish_ready(int ready);
+int  ml_engine_consume_hermite_publish_ready(void);
 
 /* Host-bound idle-GPU phase IDs where queued ML training tasks may be safely dispatched
  * onto the secondary stream without contending with foreground production GPU kernels. */
@@ -261,7 +268,9 @@ enum MlIdlePhase : int {
     ML_IDLE_PHASE_TIMESTEP  = 2,
     ML_IDLE_PHASE_EXPLICIT  = 3,
     ML_IDLE_PHASE_TREEWAIT  = 4,
-    ML_IDLE_N_PHASES        = 5
+    ML_IDLE_PHASE_NLR_WAIT  = 5,
+    ML_IDLE_PHASE_COOLING   = 6,
+    ML_IDLE_N_PHASES        = 7
 };
 
 /* Host-only duration brackets around idle-GPU phases (pure host timestamps, zero GPU fence).
@@ -1267,6 +1276,7 @@ struct MlDagRequest
     int         quantum_steps;
     double      priority;
     int         warm_start;
+    int         local_only; /* 0 (default): collective publish; 1: rank-local private commit only (zero collectives) */
     uint32_t    n_aux;
     double      aux[ML_MAX_AUX_PER_MODEL];
     MlModelMeta meta;
@@ -1311,10 +1321,25 @@ bool ml_engine_dag_poll(void);
  * Respects priority+aging, foreground idle check, and p25 idle-window duration budget. */
 bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget = false);
 
-/* Query DAG slot state and global runtime stats */
+/* Query DAG slot state, local-only committed state, and global runtime stats */
 bool ml_engine_dag_get_slot_status(int op_id, int slot_id, MlDagSlotStatus &out);
+bool ml_engine_get_local_slot_status(int op_id, int slot_id, uint64_t *gen_out,
+                                     uint32_t *adam_t_out, double *last_hold_med_out);
 void ml_engine_dag_get_stats(MlDagStats &out);
 void ml_engine_dag_reset(void);
+
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+/* Epoch 1 zero-deployment 2-operator smoke harness (registered before pool sizing in begrun.cc;
+ * zero write handle to P[]/CellP[], local_only = 1, continuous warm-started chains). */
+bool ml_engine_smoke_register_operators(MPI_Comm comm);
+bool ml_engine_smoke_arm_initial_tasks(void);
+void ml_engine_smoke_note_step_active(int n_active_local);
+#endif
+
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+/* Epoch 1 self-test: record/H2D/query quarantine paths, local_only warm-start continuity, & Hermite handoff */
+bool ml_engine_self_test_epoch1_quarantine_and_local(MPI_Comm comm);
+#endif
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Self-test exercising S0-06 128-task DAG, supersession, anti-starvation coalescing, priority+aging, & contention */

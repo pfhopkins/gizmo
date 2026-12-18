@@ -1629,7 +1629,8 @@ extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
     if(g_device_deferred_bytes > reserved_cap || live_retire_b > reserved_cap - g_device_deferred_bytes) {
         return 0;
     }
-    g_device_reserved_deferral_cap = std::max(g_device_reserved_deferral_cap, reserved_cap);
+    /* Refresh reservation to the current live-verified cap (never retain a stale higher cap). */
+    g_device_reserved_deferral_cap = reserved_cap;
     return 1;
 #else
     return 1;
@@ -1651,6 +1652,15 @@ static void device_cache_register_ml_hooks(void)
         ml_engine_register_deferred_free_drain(gizmo_gpu_device_deferred_drain_if_idle);
         ml_engine_register_deferral_headroom_check(gizmo_gpu_device_has_deferral_headroom);
     }
+}
+#endif
+
+#ifdef ML_NEURAL_POTENTIAL
+extern "C" void gizmo_gpu_register_ml_memory_hooks(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    device_cache_register_ml_hooks();
+#endif
 }
 #endif
 
