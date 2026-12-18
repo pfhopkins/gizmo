@@ -184,6 +184,11 @@ const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_ma
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],
                                      std::vector<int> &out_leaves);
 long long source_reach_map_own_recv_count(int query_leaf);
+/* Bounds and receive eligibility for the GPU query prefilter. An uncertain
+ * receiver is treated as active. A zero leaf half-length supplies no certificate. */
+double source_reach_map_root_build_half_len(void);
+bool source_reach_map_own_leaf_has_active_recv(int leaf, const SourceReachSplitPrep &prep);
+double source_reach_map_own_leaf_filter_half_len(int leaf, const double center[3]);
 
 /* Post-density update (force_update_hmax): particle i now has reach `reach` and grows at `growth_rate` (0 if its radius does
  * not drift with the divergence).  1 if the map still covers it -- its radius at the build, grown at that rate since, bounds

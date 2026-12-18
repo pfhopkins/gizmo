@@ -5610,11 +5610,11 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
                       TAG_LET_KINDS, MPI_COMM_WORLD, &win.requests[req++]);
         }
     };
-    auto post_sends = [&](int w) {
+    auto post_sends = [&](int w, bool send_empty = false) {
         auto &win = lane[w];
         size_t req = win.recv.size();
         for(const auto &s : win.send) {
-            MPI_Isend(windows.send[w] + s.offset, s.bytes, MPI_BYTE, s.peer,
+            MPI_Isend(windows.send[w] + s.offset, send_empty ? 0 : s.bytes, MPI_BYTE, s.peer,
                       TAG_LET_KINDS, MPI_COMM_WORLD, &win.requests[req++]);
         }
     };
@@ -5786,11 +5786,17 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         };
 
         const int n_rounds = (int)precomputed_sched.size();
+        std::vector<MPI_Status> recv_statuses;
+        try {recv_statuses.resize((size_t)NTask);} catch(const std::bad_alloc &) {status = install_oom;}
+        bool encode_ok[2] = {false, false};
         prepare(lane[0], precomputed_sched[0].first, precomputed_sched[0].second);
         prepare(lane[1], precomputed_sched[1].first, precomputed_sched[1].second);
         post_recvs(0);
         post_recvs(1);
-        if(!begin_encode(0) || !finish_encode(0)) {status = prepare_failed;}
+        if(status == 0 || status == install_oom) {
+            encode_ok[0] = begin_encode(0) && finish_encode(0);
+            if(!encode_ok[0]) {status = prepare_failed;}
+        }
         if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
 
         for(int ri = 0; ri < n_rounds; ++ri) {
@@ -5799,7 +5805,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             const bool has_next = (ri + 1 < n_rounds);
             const bool has_next2 = (ri + 2 < n_rounds);
             auto &win = lane[w];
-            if(ri == 0) {post_sends(0);}
+            if(ri == 0) {post_sends(0, !encode_ok[0]);}
             /* Keep encoding outgoing slices even after a local install_oom so healthy
              * peers receive valid wire records and never convert install_oom (-2) into
              * install_internal (-3) in the final status reduction. */
@@ -5809,17 +5815,28 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
 
             if(!status && !gizmo_controlled_stop_local_reason()) {status = plan_install(win);}
             double wait_begin = my_second();
-            MPI_Waitall((int) win.recv.size(), win.requests.data(), MPI_STATUSES_IGNORE);
+            MPI_Status *st_ptr = (!recv_statuses.empty() && win.recv.size() <= recv_statuses.size())
+                               ? recv_statuses.data() : MPI_STATUSES_IGNORE;
+            MPI_Waitall((int) win.recv.size(), win.requests.data(), st_ptr);
             const double recv_wait = timediff(wait_begin, my_second());
             recv_s += recv_wait;
             wait_s += recv_wait;
+            if(st_ptr != MPI_STATUSES_IGNORE && status == 0) {
+                for(size_t r_idx = 0; r_idx < win.recv.size(); ++r_idx) {
+                    int got = 0;
+                    MPI_Get_count(&st_ptr[r_idx], MPI_BYTE, &got);
+                    if(got != win.recv[r_idx].bytes) {status = prepare_failed; break;}
+                }
+            }
 
             if(has_next) {
                 const bool encoded = launched ? finish_encode(other) : false;
-                if(can_encode_next && !encoded && status == 0) {status = prepare_failed;}
+                encode_ok[other] = can_encode_next && encoded;
+                if(can_encode_next && !encoded) {status = prepare_failed;}
                 /* Post round ri+1 sends immediately onto lane[other]'s disjoint send buffer
-                 * so network transfer overlaps with local GPU install(w) below. */
-                post_sends(other);
+                 * so network transfer overlaps with local GPU install(w) below. Send 0-byte
+                 * abort frames if encode failed so healthy peers never decode stale bytes. */
+                post_sends(other, !encode_ok[other]);
             }
 
             const double install_begin = my_second();

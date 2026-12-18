@@ -101,6 +101,7 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
  * later sub-steps restore kernel.vsig and compute only the face geometry and the
  * transport fluxes. No sub-step computes the other modules, the hydro fluxes or the
  * MFV mass flux to the neighbour. */
+template <bool IsSubstep = false>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor(
     struct INPUT_STRUCT_NAME &local,
@@ -127,7 +128,7 @@ void hydro_accumulate_neighbor(
     double dt_hydrostep_j = get_particle_timestep_in_physical(j, P);
     double dt_hydrostep = DMAX(dt_hydrostep_i, dt_hydrostep_j);
 #ifdef TRANSPORT_SUBCYCLE
-    if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {dt_hydrostep *= All.Transport_Subcycle_dt_fraction;} /* transport flux limiters act per sub-step */
+    if(IsSubstep || substep_mode != HYDRO_PAIR_HYDRO_PASS) {dt_hydrostep *= All.Transport_Subcycle_dt_fraction;} /* transport flux limiters act per sub-step */
 #endif
 
     kernel.dp = local.Pos - P[j].Pos;
@@ -385,7 +386,7 @@ void hydro_accumulate_neighbor(
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         particle_vel_j_for_core = ParticleVel_j;
 #endif
-        hydro_core_meshless_compute_pair(local, j, P, CellP, VelPred_j, particle_vel_j_for_core,
+        hydro_core_meshless_compute_pair<IsSubstep>(local, j, P, CellP, VelPred_j, particle_vel_j_for_core,
                                          BPred_j, PhiPred_j,
 #ifdef GENERAL_RELATIVITY
                                          grj,
@@ -453,11 +454,11 @@ void hydro_accumulate_neighbor(
         bhat_mag = bhat.norm_sq();
         if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
     }
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+    if constexpr (!IsSubstep) if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
     }
 #else
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+    if constexpr (!IsSubstep) if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
         bhat_mag = bhat.norm_sq();
         if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
@@ -465,7 +466,7 @@ void hydro_accumulate_neighbor(
     }
 #endif
 #else
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+    if constexpr (!IsSubstep) if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(kernel.sound_i,kernel.sound_j);
     }
 #endif
@@ -484,7 +485,7 @@ void hydro_accumulate_neighbor(
 
     /* ---- Physics sub-modules (hydro pass only) ---- */
     Vec3<double> bflux_from_nonideal_effects = {};
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+    if constexpr (!IsSubstep) if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
     int in_impedance_scope = elastic_stress_tensor_force_compute_pair(local, P[j], CellP[j], VelPred_j, kernel, face_velocity_jump, rinv,
                                              Face_Area_Vec, Face_Area_Norm,
                                              tensile_correction_factor, dt_hydrostep, Fluxes);
@@ -572,7 +573,7 @@ void hydro_accumulate_neighbor(
     }
 
     /* ---- Flux assignment to particle i (hydro pass only) ---- */
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+    if constexpr (!IsSubstep) if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
@@ -672,7 +673,7 @@ void hydro_accumulate_neighbor(
        timestep-conditional logic to avoid double-counting when both i and j
        evaluate the same pair. Only the hydro pass moves mass: the transport
        sub-steps re-evaluate the same pairs for their transport fluxes. */
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+    if constexpr (!IsSubstep) if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
         dmass_limiter *= 0.1;

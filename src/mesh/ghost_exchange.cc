@@ -2595,6 +2595,9 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                  * has already synced both gx_wire_home_extract and the 4-byte bad-owner readback. */
                 holes = (*g_gx_home_bad_pin != 0) ? 1 : 0;
                 local_exchange_ok = gizmo_gpu_check_last_error("gx_validate_import_owners", (int)total_recv_slots) == 0;
+            } else if(dev_home_sentinel_skipped) {
+                /* Fast sentinel skip cannot fall back to a sign-only scan on unsentinelized HBM. */
+                holes = 1;
             } else {
                 const int *owners = g_ghost_home_dev;
                 try {
@@ -3648,10 +3651,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         const size_t n_active = borrow_active ? (size_t)active.count : ActiveParticleList.size();
         std::vector<GxTopFilterNode> top_filter;
         int n_top_filter = 0;
+        double srm_root_half = 0.0;
         if(gizmo_particle_storage_is_device_resident() && n_active >= 4096u
            && !(borrow_active && import_rec && import_rec->native_hydro && !gizmo_gpu_memory_is_host_coherent())) {
-            const int nf = mode_b_build_remote_top_filter(search_mode, supply_mask,
-                                                         spec->j_radius_scale * safety_factor, top_filter);
+            const double j_reach_scale = spec->j_radius_scale * safety_factor;
+            const int nf = mode_b_build_remote_top_filter(search_mode, supply_mask, j_reach_scale, top_filter,
+                                                         n_active * 16ULL >= (size_t)NTopleaves ? &srm_root_half : nullptr);
             if(nf > 0) {n_top_filter = nf;}
         }
         if(borrow_active) {
@@ -3663,7 +3668,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                                                                      &n_local_queries);
                 }
                 gpu_q_ok = device_queries || gizmo_gpu_build_queries_from_active(active.ids, active.count, request_mask,
-                                        safety_factor, &local_queries, &n_local_queries, &q_bad, true, top_filter.data(), n_top_filter);
+                                        safety_factor, &local_queries, &n_local_queries, &q_bad, true, top_filter.data(), n_top_filter, srm_root_half);
             }
             OTH_HOT_DEP_IF(gpu_q_ok && n_local_queries > 0);
         } else if(ActiveParticleList.size() <= (size_t)INT_MAX) {
@@ -3671,7 +3676,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
                 ActiveParticleList.data(), (int)ActiveParticleList.size(),
                 request_mask, safety_factor,
                 &local_queries, &n_local_queries, &q_bad,
-                false, top_filter.data(), n_top_filter);
+                false, top_filter.data(), n_top_filter, srm_root_half);
         }
         if(!gpu_q_ok) {
             step_materialize_active();

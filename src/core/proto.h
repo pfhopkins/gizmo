@@ -1406,14 +1406,14 @@ struct GxTopFilterNode {
     double sym_h;
     int    nextnode;
     int    sibling;
-    int    is_remote;
+    int    is_remote; // 0 internal, 1 pass-through leaf, -1 certified owned leaf
 };
 extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n_act,
                                                    unsigned int request_mask, double safety_factor,
                                                    struct gx_query_t **queries_out, int *n_queries_out,
                                                    int *q_bad_out, bool active_on_device = false,
                                                    const struct GxTopFilterNode *top_nodes = nullptr,
-                                                   int n_top_nodes = 0);
+                                                   int n_top_nodes = 0, double srm_root_half_len = 0.0);
 /* Reverse writeback peer topology over the live ghost pool (for zero-Allreduce P2P writeback). */
 int  ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
                             const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out);

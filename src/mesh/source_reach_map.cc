@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <limits>
 #include <cmath>
 #include <chrono>
 #include <vector>
@@ -2130,6 +2131,56 @@ long long source_reach_map_own_recv_count(int query_leaf)
     if(query_leaf < 0 || query_leaf >= (int) g_own.size()) {return 0;}
     const OwnLeaf &own = g_own[(size_t) query_leaf];
     return own.recv_end - own.recv_first;
+}
+
+double source_reach_map_root_build_half_len(void)
+{
+    return g_valid && !g_top_walk.empty() ? g_top_walk.front().half_len : 0.0;
+}
+
+bool source_reach_map_own_leaf_has_active_recv(int leaf, const SourceReachSplitPrep &prep)
+{
+    const int slot = own_slot(leaf);
+    if(!source_reach_map_tests_members() || !prep.valid || slot < 0 || slot >= (int)g_own.size()) {return true;}
+    const OwnLeaf &own = g_own[(size_t)slot];
+    const long long linear_work = own.recv_end - own.recv_first
+        + (prep.fb_l2.empty() ? (long long)prep.fallback_leaves.size() : 0LL);
+    if(linear_work > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {return true;}
+    for(long long idx = own.recv_first; idx < own.recv_end; idx++) {
+        const SourceReachEntry &e = g_recv[(size_t)idx];
+        if(e.t_leaf < 0 || e.t_leaf >= (int)prep.remote.size()) {return true;}
+        const SourceReachRemoteLeafPrep &rp = prep.remote[(size_t)e.t_leaf];
+        if(rp.fallback || !(rp.node_h > 0.0)) {continue;}
+        for(int t = 0; t < 6; t++) {
+            if((prep.type_mask & (1u << t)) && e.reach[t] >= 0.0) {return true;}
+        }
+    }
+    return false;
+}
+
+double source_reach_map_own_leaf_filter_half_len(int leaf, const double center[3])
+{
+    const int slot = own_slot(leaf);
+    if(slot < 0 || slot >= (int)g_own.size()) {return 0.0;}
+    const int off = DomainNodeIndex[leaf] - All.TreeNodeIndexBase;
+    if(off < 0 || off >= (int)g_top_walk.size()) {return 0.0;}
+    const TopTreeWalkNode &build = g_top_walk[(size_t)off];
+    for(int ax = 0; ax < 3; ax++) {
+        if(center[ax] != build.center[ax]) {return 0.0;}
+    }
+    /* The Peano position lookup can clamp at the domain edges, and rounded tree
+     * centers and widths need not reproduce the key boundaries exactly. Certify
+     * an inset cube by checking all its corners against the canonical leaf lookup. */
+    const double half = (double)g_own[(size_t)slot].half_len;
+    const double scale = DMAX(half, DMAX(fabs(center[0]), DMAX(fabs(center[1]), fabs(center[2]))));
+    const double inner = half - DMAX(1.e-9, 8.0 * std::numeric_limits<MyFloat>::epsilon()) * scale;
+    if(!(inner > 0.0) || !std::isfinite(inner)) {return 0.0;}
+    for(int corner = 0; corner < 8; corner++) {
+        double pos[3];
+        for(int ax = 0; ax < 3; ax++) {pos[ax] = center[ax] + ((corner & (1 << ax)) ? inner : -inner);}
+        if(domain_topleaf_of_position(pos) != leaf) {return 0.0;}
+    }
+    return inner;
 }
 
 void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query_leaf, const double pos[3],

@@ -48,6 +48,7 @@ void mg_set_common_face_normal(struct Input_vec_Riemann &Riemann_vec, const Vec3
 #endif
 
 
+template <bool IsSubstep>
 KOKKOS_INLINE_FUNCTION
 void hydro_core_meshless_compute_pair(
     const struct hydro_data_in &local,
@@ -162,7 +163,7 @@ void hydro_core_meshless_compute_pair(
 #endif
 
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
-    if(substep_mode == HYDRO_PAIR_HYDRO_PASS && Face_Area_Norm > 0) {
+    if constexpr (!IsSubstep) if(substep_mode == HYDRO_PAIR_HYDRO_PASS && Face_Area_Norm > 0) {
         double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
         double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
         cbe_build_flux_frame_Q_from_canonical_moments(local.CBE_basis_moments_pred, V_i,
@@ -624,7 +625,7 @@ void hydro_core_meshless_compute_pair(
     kernel.vsig = 2. * Riemann_out.S_M + DMAX(0, face_vel_j - face_vel_i);
 #endif
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY)
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* transport sub-steps (and sparse wakeup-only passes) under MFM need the solve only for kernel.vsig and S_M */
+    if(IsSubstep || substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* transport sub-steps (and sparse wakeup-only passes) under MFM need the solve only for kernel.vsig and S_M */
 #endif
 
     /* de-boost to simulation frame (Pakmor et al. 2011) */

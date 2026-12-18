@@ -132,16 +132,11 @@ struct ModeBFilterPool {
     int              *leaves = nullptr;     size_t raw_cap = 0;
     unsigned char    *keep = nullptr;
     unsigned char    *stale_flag = nullptr;
-    int              *ccnt = nullptr;       size_t chunk_cap = 0;
-    int              *coff = nullptr;
     int              *counts = nullptr;
     int              *out = nullptr;        size_t out_cap = 0; /* reused for pre-drift stale gather & post-drift compaction */
-    std::vector<int>  h_ccnt;
-    std::vector<int>  h_coff;
     std::vector<int>  stale_h;
     std::vector<int>  drifted;
     std::vector<int>  hc;
-    std::vector<int>  h_kcnt;
     int               in_use = 0;
     int               closed = 0;
 };
@@ -157,24 +152,18 @@ static void mode_b_filter_pool_free_unfenced(void)
     if(p.leaves)     {gizmo_gpu_free_device_unfenced(p.leaves);     p.leaves = nullptr;     p.raw_cap = 0;}
     if(p.keep)       {gizmo_gpu_free_device_unfenced(p.keep);       p.keep = nullptr;}
     if(p.stale_flag) {gizmo_gpu_free_device_unfenced(p.stale_flag); p.stale_flag = nullptr;}
-    if(p.ccnt)       {gizmo_gpu_free_device_unfenced(p.ccnt);       p.ccnt = nullptr;       p.chunk_cap = 0;}
-    if(p.coff)       {gizmo_gpu_free_device_unfenced(p.coff);       p.coff = nullptr;}
     if(p.out)        {gizmo_gpu_free_device_unfenced(p.out);        p.out = nullptr;        p.out_cap = 0;}
-    std::vector<int>().swap(p.h_ccnt);
-    std::vector<int>().swap(p.h_coff);
     std::vector<int>().swap(p.stale_h);
     std::vector<int>().swap(p.drifted);
     std::vector<int>().swap(p.hc);
-    std::vector<int>().swap(p.h_kcnt);
 }
 
 static int mode_b_filter_pool_trim_if_idle(void)
 {
     auto &p = g_modeb_filter_pool;
     if(p.in_use) {return 0;}
-    const bool has_dev = (p.q || p.ro || p.leaves || p.ccnt || p.out);
-    const bool has_host = (p.h_ccnt.capacity() > 0 || p.h_coff.capacity() > 0 || p.stale_h.capacity() > 0
-                        || p.drifted.capacity() > 0 || p.hc.capacity() > 0 || p.h_kcnt.capacity() > 0);
+    const bool has_dev = (p.q || p.ro || p.leaves || p.out);
+    const bool has_host = (p.stale_h.capacity() > 0 || p.drifted.capacity() > 0 || p.hc.capacity() > 0);
     if(!has_dev && !has_host) {return 0;}
     if(has_dev) {
         try { Kokkos::DefaultExecutionSpace().fence("modeb_filter_pool_trim"); }
@@ -276,31 +265,25 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
         using DQ = Kokkos::View<ModeBDeviceQuery*, Dev, UV>;
         using DI = Kokkos::View<int*, Dev, UV>;
 
-        const int compact_chunk = 256;
-        const int n_compact_chunks = (int)((n_raw + compact_chunk - 1) / compact_chunk);
         const size_t nq = (size_t)n_queries;
-        const size_t nch = (size_t)n_compact_chunks;
 
-        /* Preflight combined growth across the 4 filter+count buffer groups (rounded per buffer
+        /* Preflight combined growth across the 3 filter+count buffer groups (rounded per buffer
          * to the device allocator's 64 KiB..32 MiB cache size classes) BEFORE borrowing pool.in_use
          * so HBM pressure can reclaim stale pool buffers. Compaction storage (pool.out, shared
          * across disjoint stale-gather and final-compact phases) is budgeted from measured counts. */
-        bool need_q = false, need_ro = false, need_raw = false, need_ch = false;
-        size_t q_want = 0, ro_want = 0, r_want = 0, c_want = 0;
+        bool need_q = false, need_ro = false, need_raw = false;
+        size_t q_want = 0, ro_want = 0, r_want = 0;
         auto compute_modeb_plan = [&](bool exact_only) -> size_t {
             need_q   = (!pool.q || pool.q_cap < nq || !pool.counts);
             need_ro  = (!pool.ro || pool.ro_cap < nq + 1);
             need_raw = (!pool.leaves || pool.raw_cap < n_raw || !pool.keep || !pool.stale_flag);
-            need_ch  = (!pool.ccnt || pool.chunk_cap < nch || !pool.coff);
             q_want   = need_q   ? ((!exact_only && pool.q_cap     > 0 && nq    < pool.q_cap     * 2) ? (pool.q_cap     * 2) : nq)    : pool.q_cap;
             ro_want  = need_ro  ? ((!exact_only && pool.ro_cap    > 0 && nq+1  < pool.ro_cap    * 2) ? (pool.ro_cap    * 2) : nq+1)  : pool.ro_cap;
             r_want   = need_raw ? ((!exact_only && pool.raw_cap   > 0 && n_raw < pool.raw_cap   * 2) ? (pool.raw_cap   * 2) : n_raw) : pool.raw_cap;
-            c_want   = need_ch  ? ((!exact_only && pool.chunk_cap > 0 && nch   < pool.chunk_cap * 2) ? (pool.chunk_cap * 2) : nch)   : pool.chunk_cap;
             size_t tot = 0;
             if(need_q)   tot += ngl_alloc_rounded_bytes(q_want * sizeof(ModeBDeviceQuery)) + ngl_alloc_rounded_bytes(q_want * sizeof(int));
             if(need_ro)  tot += ngl_alloc_rounded_bytes(ro_want * sizeof(int));
             if(need_raw) tot += ngl_alloc_rounded_bytes(r_want * sizeof(int)) + ngl_alloc_rounded_bytes(r_want) + ngl_alloc_rounded_bytes(r_want);
-            if(need_ch)  tot += ngl_alloc_rounded_bytes(c_want * sizeof(int)) + ngl_alloc_rounded_bytes((c_want + 1) * sizeof(int));
             return tot;
         };
         bool exact_only = false;
@@ -366,32 +349,13 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
             pool.stale_flag = (unsigned char *) ns.release();
             pool.raw_cap = r_want;
         }
-        if(need_ch) {
-            NglScopedDevFree ncc, nco;
-            ncc.ptr = gizmo_gpu_alloc_device(c_want * sizeof(int), "modeb_pool_ccnt");
-            if(ncc.ptr) nco.ptr = gizmo_gpu_alloc_device((c_want + 1) * sizeof(int), "modeb_pool_coff");
-            if(!ncc.ptr || !nco.ptr) return 0;
-            if(pool.ccnt || pool.coff) {
-                Kokkos::DefaultExecutionSpace().fence("modeb_pool_grow_chunk");
-                if(pool.ccnt) gizmo_gpu_free_device_unfenced(pool.ccnt);
-                if(pool.coff) gizmo_gpu_free_device_unfenced(pool.coff);
-            }
-            pool.ccnt = (int *) ncc.release();
-            pool.coff = (int *) nco.release();
-            pool.chunk_cap = c_want;
-        }
-
         const Kokkos::DefaultExecutionSpace exec;
         DQ q(pool.q, nq);
         DI ro(pool.ro, nq + 1);
         DI leaves(pool.leaves, n_raw);
-        DI ccnt(pool.ccnt, nch);
-        DI coff(pool.coff, nch + 1);
         DI counts(pool.counts, nq);
         unsigned char *d_keep = pool.keep;
         unsigned char *d_stale_flag = pool.stale_flag;
-        int *d_ccnt = pool.ccnt;
-        int *d_coff = pool.coff;
         int *d_counts = pool.counts;
         const int *d_ro = pool.ro;
         const ModeBDeviceQuery *d_q = pool.q;
@@ -405,57 +369,48 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
         const double growth_fac = kernel_radius_drift_max_growth_factor();
         const double min_kr = All.MinKernelRadius;
         const DriftKickTableView tables = g_walk_drift_tables;
-        Kokkos::parallel_for("modeb_raw_filter", Kokkos::RangePolicy<size_t>(exec, 0, n_raw), KOKKOS_LAMBDA(size_t k) {
-            const int aa = mode_b_gpu_raw_query(d_ro, n_queries, k);
-            const int j = d_leaves[k];
-            d_keep[k] = (unsigned char)mode_b_gpu_leaf_accept(d_q[aa], j, type_mask, search_mode,
-                                                              radius_policy, j_reach_scale,
-                                                              growth_fac, min_kr, pp, cell,
-                                                              ti_now, &tables, 1);
-            d_stale_flag[k] = (unsigned char)(d_keep[k] && !particle_is_current(j, pp, ti_now));
-        });
-        Kokkos::parallel_for("modeb_raw_stale_chunk_count", Kokkos::RangePolicy<>(exec, 0, n_compact_chunks),
-            KOKKOS_LAMBDA(int c) {
-                const size_t lo = (size_t)c * compact_chunk;
-                const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
-                int n = 0;
-                for(size_t k = lo; k < hi; k++) n += d_stale_flag[k] ? 1 : 0;
-                d_ccnt[c] = n;
-            });
-        auto &h_ccnt = pool.h_ccnt;
-        auto &h_coff = pool.h_coff;
+        int64_t n_stale_ll = 0;
+        Kokkos::parallel_reduce("modeb_raw_filter", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
+            KOKKOS_LAMBDA(const size_t k, int64_t &l_stale) {
+                const int aa = mode_b_gpu_raw_query(d_ro, n_queries, k);
+                const int j = d_leaves[k];
+                const unsigned char keep = (unsigned char)mode_b_gpu_leaf_accept(d_q[aa], j, type_mask, search_mode,
+                                                                                 radius_policy, j_reach_scale,
+                                                                                 growth_fac, min_kr, pp, cell,
+                                                                                 ti_now, &tables, 1);
+                d_keep[k] = keep;
+                const unsigned char stale = (unsigned char)(keep && !particle_is_current(j, pp, ti_now));
+                d_stale_flag[k] = stale;
+                l_stale += stale;
+            }, n_stale_ll);
+        if(gizmo_gpu_check_last_error("modeb_raw_filter", (int)((n_raw > 2000000000ULL) ? 2000000000ULL : n_raw), 0) != 0) {
+            out_row_off.clear(); out_cands.clear(); return 0;
+        }
         auto &stale_h = pool.stale_h;
         auto &drifted = pool.drifted;
         auto &hc = pool.hc;
-        auto &h_kcnt = pool.h_kcnt;
-        h_ccnt.resize(nch);
-        Kokkos::deep_copy(exec, HIm(h_ccnt.data(), nch), ccnt);
-        exec.fence("modeb_raw_stale_cnt");
-        if(gizmo_gpu_check_last_error("modeb_raw_stale_cnt", n_compact_chunks, 0) != 0) {
+        if(n_stale_ll < 0 || (uint64_t)n_stale_ll > (uint64_t)n_raw) {
             out_row_off.clear(); out_cands.clear(); return 0;
         }
-        h_coff.assign(nch + 1, 0);
-        for(int c = 0; c < n_compact_chunks; c++) h_coff[(size_t)c + 1] = h_coff[(size_t)c] + h_ccnt[(size_t)c];
-        const int n_stale = h_coff.back();
-        if(n_stale < 0 || (size_t)n_stale > n_raw) {
-            out_row_off.clear(); out_cands.clear(); return 0;
-        }
+        const int n_stale = (int)n_stale_ll;
         if(n_stale > 0) {
             if(!mode_b_pool_grow_measured(pool.out, pool.out_cap, (size_t)n_stale, "modeb_pool_out")) return 0;
             DI stale(pool.out, (size_t)n_stale);
             int *d_stale = pool.out;
-            Kokkos::deep_copy(exec, coff, HI(h_coff.data(), h_coff.size()));
-            Kokkos::parallel_for("modeb_raw_stale_chunk_place", Kokkos::RangePolicy<>(exec, 0, n_compact_chunks),
-                KOKKOS_LAMBDA(int c) {
-                    const size_t lo = (size_t)c * compact_chunk;
-                    const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
-                    int w = d_coff[c];
-                    for(size_t k = lo; k < hi; k++) if(d_stale_flag[k]) d_stale[w++] = d_leaves[k];
-                });
+            int64_t scanned_stale = 0;
+            Kokkos::parallel_scan("modeb_raw_stale_compact", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
+                KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final) {
+                    const int64_t hit = d_stale_flag[k] ? 1 : 0;
+                    if(final && hit && pos < n_stale_ll) {d_stale[pos] = d_leaves[k];}
+                    pos += hit;
+                }, scanned_stale);
+            if(gizmo_gpu_check_last_error("modeb_raw_stale_compact", n_stale, 0) != 0 || scanned_stale != n_stale_ll) {
+                out_row_off.clear(); out_cands.clear(); return 0;
+            }
             stale_h.resize((size_t)n_stale);
             Kokkos::deep_copy(exec, HIm(stale_h.data(), (size_t)n_stale), stale);
             exec.fence("modeb_raw_filter_pre_drift");
-            if(gizmo_gpu_check_last_error("modeb_raw_stale_place", n_compact_chunks, 0) != 0) {
+            if(gizmo_gpu_check_last_error("modeb_raw_stale_d2h", n_stale, 0) != 0) {
                 out_row_off.clear(); out_cands.clear(); return 0;
             }
             std::sort(stale_h.begin(), stale_h.end());
@@ -492,18 +447,8 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
                                         [&](const int k, int &acc) { acc += d_keep[k] ? 1 : 0; }, sum);
                 if(team.team_rank() == 0) d_counts[aa] = sum;
             });
-        Kokkos::parallel_for("modeb_raw_keep_chunk_count", Kokkos::RangePolicy<>(exec, 0, n_compact_chunks),
-            KOKKOS_LAMBDA(int c) {
-                const size_t lo = (size_t)c * compact_chunk;
-                const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
-                int n = 0;
-                for(size_t k = lo; k < hi; k++) n += d_keep[k] ? 1 : 0;
-                d_ccnt[c] = n;
-            });
         hc.resize(nq);
-        h_kcnt.resize(nch);
         Kokkos::deep_copy(exec, HIm(hc.data(), nq), counts);
-        Kokkos::deep_copy(exec, HIm(h_kcnt.data(), nch), ccnt);
         exec.fence("modeb_raw_counts_d2h");
         if(gizmo_gpu_check_last_error("modeb_raw_counts", n_queries, 0) != 0) {
             out_row_off.clear(); out_cands.clear(); return 0;
@@ -514,12 +459,7 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
             out_row_off[(size_t)aa + 1] = out_row_off[(size_t)aa] + hc[(size_t)aa];
         }
         const int n_out = out_row_off.back();
-        h_coff.assign(nch + 1, 0);
-        for(int c = 0; c < n_compact_chunks; c++) {
-            if(h_kcnt[(size_t)c] < 0) {out_row_off.clear(); out_cands.clear(); return 0;}
-            h_coff[(size_t)c + 1] = h_coff[(size_t)c] + h_kcnt[(size_t)c];
-        }
-        if(n_out < 0 || (size_t)n_out > n_raw || h_coff.back() != n_out) {
+        if(n_out < 0 || (size_t)n_out > n_raw) {
             out_row_off.clear(); out_cands.clear(); return 0;
         }
         out_cands.resize((size_t)n_out);
@@ -527,19 +467,22 @@ int mode_b_gpu_filter_drift_filter(const ModeBDeviceQuery *queries_host, int n_q
             if(!mode_b_pool_grow_measured(pool.out, pool.out_cap, (size_t)n_out, "modeb_pool_out")) {
                 out_row_off.clear(); out_cands.clear(); return 0;
             }
-            Kokkos::deep_copy(exec, coff, HI(h_coff.data(), h_coff.size()));
             DI out(pool.out, (size_t)n_out);
             int *d_out = pool.out;
-            Kokkos::parallel_for("modeb_raw_keep_chunk_place", Kokkos::RangePolicy<>(exec, 0, n_compact_chunks),
-                KOKKOS_LAMBDA(int c) {
-                    const size_t lo = (size_t)c * compact_chunk;
-                    const size_t hi = (lo + compact_chunk < n_raw) ? lo + compact_chunk : n_raw;
-                    int w = d_coff[c];
-                    for(size_t k = lo; k < hi; k++) if(d_keep[k]) d_out[w++] = d_leaves[k];
-                });
+            const int64_t n_out_ll = (int64_t)n_out;
+            int64_t scanned_out = 0;
+            Kokkos::parallel_scan("modeb_raw_keep_compact", Kokkos::RangePolicy<size_t>(exec, 0, n_raw),
+                KOKKOS_LAMBDA(const size_t k, int64_t &pos, const bool final) {
+                    const int64_t keep = d_keep[k] ? 1 : 0;
+                    if(final && keep && pos < n_out_ll) {d_out[pos] = d_leaves[k];}
+                    pos += keep;
+                }, scanned_out);
+            if(gizmo_gpu_check_last_error("modeb_raw_keep_compact", n_out, 0) != 0 || scanned_out != n_out_ll) {
+                out_row_off.clear(); out_cands.clear(); return 0;
+            }
             Kokkos::deep_copy(exec, HIm(out_cands.data(), (size_t)n_out), out);
             exec.fence("modeb_raw_compact_done");
-            if(gizmo_gpu_check_last_error("modeb_raw_compact", n_compact_chunks, 0) != 0) {
+            if(gizmo_gpu_check_last_error("modeb_raw_compact_d2h", n_out, 0) != 0) {
                 out_row_off.clear(); out_cands.clear(); return 0;
             }
         }
