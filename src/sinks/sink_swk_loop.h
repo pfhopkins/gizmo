@@ -250,6 +250,7 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
     const double              h_i        = (double)local.KernelRadius;
 
     if(neighbor_particle.Mass <= 0) return false;
+    if(neighbor_particle.Type != 0 && neighbor_particle.SwallowID != local.claim_token) return false;
 #ifdef HYDRO_MULTIFLUID_DM
     /* skip dark-fluid gas: not coupled to baryonic sinks via accretion or feedback. */
     if(neighbor_particle.Type == 0 && neighbor_particle.FluidType == FLUID_DM) return false;
@@ -629,7 +630,7 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Kokkos::atomic_add(&neighbor_cell->InternalEnergyPred, (MyDouble)dIE);
         }
     }
-    return vel_changed;
+    return vel_changed || Mass_j != Mass_j_0;
 }
 
 /* ============================================================================
@@ -687,8 +688,9 @@ struct SinkSwkSpec {
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
+    static constexpr bool writes_neighbour_mass       = true;
     static constexpr bool writes_neighbour_motion     = true;   /* a swallowing sink kicks the cells it drains */
-    static constexpr bool marks_motion_targets_inline = true;   /* pair_kernel marks only neighbours whose velocity actually changed */
+    static constexpr bool marks_motion_targets_inline = true;   /* pair_kernel marks only neighbours whose mass or velocity changed */
 
     /* ghost_write_detector_begin/end: runner default (loop_name = "sink_swk"). */
     static void ghost_writeback_begin      (const struct neighbor_loop_args&,

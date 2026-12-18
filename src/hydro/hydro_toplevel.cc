@@ -327,7 +327,7 @@ void hydro_final_operations_and_cleanup(void)
 #endif
 
 
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)) /* update the metal masses from exchange */
+#if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* update the metal masses from exchange */
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] = DMAX(P[i].Metallicity[k] + CellP[i].Dyield[k] / P[i].Mass , 0.01*P[i].Metallicity[k]);}
 #if defined(GALSF_ISMDUSTCHEM_MODEL) /* update the dust masses from exchange: offsets within Dyield match Metallicity layout */
             {int dc0 = ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY; /* base offset for dustchem in Metallicity/Dyield */
@@ -390,27 +390,8 @@ void hydro_final_operations_and_cleanup(void)
 #endif
             }
 #endif
-#if defined(MAGNETIC) // only makes sense to include parallel correction below if all these terms enabled //
-            /* 'residual' term from parallel scattering of CRs being not-necessarily-in-equilibrium with a two-moment form of the equations */
-            double vA_eff=Get_Gas_ion_Alfven_speed_i(i, P, CellP), vol_i=CellP[i].Density*All.cf_a3inv/P[i].Mass, Bmag=0; Vec3<double> bhat = CellP[i].BPred; // define some useful variables
-            Bmag = bhat.norm_sq(); // get direction vector for B-field needed below
-            if(Bmag>0) {Bmag=sqrt(Bmag); bhat /= Bmag;} // make dimensionless
-            if(Bmag>0) {for(k=0;k<N_CR_PARTICLE_BINS;k++) {
-                int target_for_cr_betagamma = i; // if this = -1, use the gamma factor at the bin-center for evaluating this, if this = i, use the mean gamma of the bin, weighted by the CR energy -- won't give exactly the same result here
-                target_for_cr_betagamma = -1; // the correction terms depend on these being evaluated at their bin-centered locations
-                double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i,k, CellP);
-                double grad_P_dot_B=0, F_dot_B=0, e0_cr=CellP[i].CosmicRayEnergyPred[k]*vol_i, p0_cr=(GAMMA_COSMICRAY(k)-1.)*e0_cr, vA_k=DMIN(DMAX(vA_eff, 0.), CRFLUID_REDUCED_C_CODE(k))*return_CRbin_nuplusminus_asymmetry(i, k, CellP), beta_fac=return_CRbin_beta_factor(target_for_cr_betagamma,k,CellP);
-                Vec3<double> gradpcr = CellP[i].Gradients.CosmicRayPressure[k] * (All.cf_a3inv/All.cf_atime);
-                grad_P_dot_B = dot(bhat, gradpcr); F_dot_B = dot(bhat, CellP[i].CosmicRayFluxPred[k]) * vol_i;
-                if(F_dot_B < 0) {vA_k *= -1;} // needs to have appropriately-matched signage below //
-                double gamma_0=return_CRbin_gamma_factor(target_for_cr_betagamma,k,CellP), gamma_fac=gamma_0/(gamma_0-1.); // lorentz factor here, needed in next line, because the loss term here scales with -total- energy, not kinetic energy
-                if(beta_fac<0.1) {gamma_fac=2./(beta_fac*beta_fac) -0.5 - 0.125*beta_fac*beta_fac;} // avoid accidental nan
-                double scattering_term = 0; // ~1/kappa: zero while no diffusion coefficient exists yet (with CRFLUID_EVOLVE_SCATTERINGWAVES the wave solver sets it, and it has not run before the first force evaluation), i.e. the kappa->infinity limit
-                if(CellP[i].CosmicRayDiffusionCoeff[k] > 0) {scattering_term = (gamma_fac*(F_dot_B/cosmicrayfluid_rsol_corrfac(k)) - three_chi*vA_k*(gamma_fac*e0_cr + p0_cr))*(beta_fac*beta_fac)/(3.*CellP[i].CosmicRayDiffusionCoeff[k]);}
-                Vec3<double> fcorr = bhat * (grad_P_dot_B + scattering_term) / (CellP[i].Density*All.cf_a3inv); // physical units
-                fcorr += (1.-three_chi) * (gradpcr - bhat*grad_P_dot_B) / (CellP[i].Density*All.cf_a3inv); // physical units
-                CellP[i].HydroAccel += fcorr; // add correction term back into hydro acceleration terms -- need to check that don't end up with nasty terms for badly-initialized/limited scattering rates above
-            }}
+#if defined(MAGNETIC)
+            CellP[i].HydroAccel += CR_gas_pressure_force_correction(i, P, CellP);
 #endif
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)
             if((CellP[i].DtCREgyNewInjectionFromShocks <= 0) || (CellP[i].DtInternalEnergy <= 0) || (P[i].Mass <= 0)) {CellP[i].DtCREgyNewInjectionFromShocks = 0;} // should never be negative, thats an error from above, or a spurious shock detection if dtinternalenergy summed is negative - don't inject here (additional useful check over kernel)
@@ -474,6 +455,38 @@ void hydro_final_operations_and_cleanup(void)
     } // for (loop over active particles) //
     } // if (!hydro_force_final_gpu())
 
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE /* owners wrote to inactive neighbours too: apply the exchange of every cell touched, then clear it */
+    static long long n_floored = 0; static double mass_floored = 0; /* since the last report */
+    long long n_fl = 0; double m_fl = 0;
+    const int *touched = NULL; const int n_touched = metal_exchange_take_touched(&touched), n_loop = (n_touched >= 0) ? n_touched : N_gas;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+:n_fl,m_fl)
+#endif
+    for(int n = 0; n < n_loop; n++)
+    {
+        const int i = (n_touched >= 0) ? touched[n] : n;
+        if(CellP[i].MetalExchangeNumPairs == 0) {continue;}
+        CellP[i].MetalExchangeNumPairs = 0; /* counted anew by the next gradient pass */
+        const double m_metal_ref = P[i].Mass;
+        if(P[i].Type != 0 || P[i].Mass <= 0 || m_metal_ref <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
+        int floored = 0;
+        for(int k=0;k<NUM_METAL_SPECIES;k++) {
+            if(CellP[i].Dyield[k] == 0) {continue;}
+            double x = P[i].Metallicity[k] + CellP[i].Dyield[k] / m_metal_ref;
+            if(x < 0 && CellP[i].Dyield[k] < 0) {floored = 1; m_fl -= x * m_metal_ref; x = 0;} /* not expected: the debit bound keeps every cell within its holding */
+            P[i].Metallicity[k] = x; CellP[i].Dyield[k] = 0;
+        }
+        n_fl += floored;
+    }
+    n_floored += n_fl; mass_floored += m_fl;
+    if(PRINT_STATUS_THIS_STEP) /* same on every task */
+    {
+        double loc[2] = {(double)n_floored, mass_floored}, glob[2] = {0, 0};
+        MPI_Reduce(loc, glob, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD); n_floored = 0; mass_floored = 0;
+        if(ThisTask == 0 && glob[0] > 0) {printf("METALS_EXACT_PAIRWISE_EXCHANGE: floored %.0f cells at zero since the last report, metal mass added %g (code), Time %.10g\n", glob[0], glob[1], All.Time);}
+    }
+#endif
+
     
 #ifdef TURB_DRIVING
     add_turb_accel(); // update turbulent driving fields and TurbAccel fields at same time as update HydroAccel, here. With TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE a cell's TurbAccel is only recomputed after the driving phases change, as set by TurbDrive_TimeBetweenTurbUpdates; to avoid large errors that must be set by-hand to be << lambda_min / V where V is the typical turbulent velocity and lambda_min is the smallest driven wavelength.
@@ -529,15 +542,7 @@ void hydro_force_initial_operations_preloop(void)
 #endif
 #endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
-            {   /* the face fluxes must see the evolved non-ideal field relaxed toward the current from THIS step's gradients, as the
-                   standard solver uses them: the drift predicted it with the previous step's gradients, which lags the non-ideal
-                   EMF one step behind the ideal one. Re-predict it from the kicked value over the second half-step with the fresh
-                   gradients -- the same update the second half-step kick then applies to the kicked value. */
-                integertime ti_step = P[i].integertime_step();
-                double dt_second_half = (ti_step - ti_step/2) * unit_integertime_in_physical(i, P);
-                CellP[i].NonIdealMHDFluxPred = CellP[i].NonIdealMHDFlux;
-                nonideal_mhd_flux_update_driftkick(i, dt_second_half, 1, P, CellP);
-            }
+            nonideal_mhd_predict_for_hydro_force(i, P, CellP);
 #endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
             CellP[i].ShockMachNumber = 0;

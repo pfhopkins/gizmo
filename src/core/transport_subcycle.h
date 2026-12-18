@@ -16,6 +16,9 @@
 void transport_subcycle_exchange_fluxes(int transport_sub);  /* recompute the RT + CR transport rates for sub-step transport_sub */
 void transport_subcycle_kick(int transport_sub);
 void transport_subcycle_prepare_topology(void); /* build active list + ghost pool + shared CSR just before the subcycle loop (run.cc) */
+extern "C" void tsub_hbm_mirror_invalidate(void);
+extern "C" void tsub_hbm_mirror_mark_dirty(int index);
+extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *indices, int count);
 int transport_subcycle_round_step(void);        /* the sub-step loop advances by this (> 1 only with per-cell levels, where the skipped sub-steps update no cell on any rank) */
 
 /* the number of sub-steps of length <= tdt that a step dt_hydro needs, at most n_cap (1 if tdt is unset or >= dt_hydro) */
@@ -33,7 +36,10 @@ struct transport_grad_pair_weight;
 void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
                                        struct transport_grad_pair_weight *grad_weights,
                                        int64_t grad_weight_pairs,
-                                       int run_on_host = 0);   /* the transported-field gradients of the first n_rows rows of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
+                                       int run_on_host = 0,
+                                       unsigned char *grad_mask = nullptr,
+                                       MyFloat *grad_maxdist = nullptr,
+                                       int grad_maxdist_rows = 0);   /* the transported-field gradients of the first n_rows rows of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
 void hydro_transport_gradients_release(void);   /* free its row scratch after the last sub-step */
 #endif
 

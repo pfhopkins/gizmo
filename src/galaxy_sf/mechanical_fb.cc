@@ -7,6 +7,7 @@
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
+#include "../mesh/mode_b_local_walker.h" /* host_walk_shadow_ptr */
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -31,7 +32,7 @@ int addFB_evaluate_active_check(int i, int fb_loop_iteration)
     if(P[i].Type == 5 && !P[i].do_gas_search_this_timestep) {return 0;}
 #endif
     if(P[i].SNe_ThisTimeStep>0) {if(fb_loop_iteration<0 || fb_loop_iteration==0) {return 1;}}
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
     if(P[i].MassReturn_ThisTimeStep>0) {if(fb_loop_iteration<0 || fb_loop_iteration==1) {return 1;}}
 #ifdef GALSF_FB_FIRE_RPROCESS
     if(P[i].RProcessEvent_ThisTimeStep>0) {if(fb_loop_iteration<0 || fb_loop_iteration==2) {return 1;}}
@@ -58,6 +59,8 @@ void determine_where_SNe_occur(void)
        timestep), so the loop runs on all threads when there are enough active particles; only the six log-file sums are shared */
     const long n_act = (long) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
+    int shadow_n = 0;
+    const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
     const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
 #ifdef _OPENMP
     const int sn_chunk = gizmo_omp_particle_chunk((long long) n_act);
@@ -66,8 +69,18 @@ void determine_where_SNe_occur(void)
     for(long k = 0; k < n_act; k++)
     {
         const int i = act[k]; double dt, star_age;
+        /* Skip types guaranteed ineligible for feedback events before writing P[i] so
+         * device-resident active lists avoid O(N_active) C2C writes. Under
+         * SINGLE_STAR_SINK_DYNAMICS without STARFORGE protostellar evolution, any non-gas
+         * type is eligible, so skip only Type 0; otherwise skip gas (0) and DM (1)
+         * (leaving Type 5 unskipped because FOF seeding can convert Type 4 -> Type 5). */
+#if defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+        if(walk_shadow && i >= 0 && i < shadow_n && walk_shadow[i].Type == 0) {continue;}
+#else
+        if(walk_shadow && i >= 0 && i < shadow_n && walk_shadow[i].Type <= 1) {continue;}
+#endif
         P[i].SNe_ThisTimeStep=0;
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
         P[i].MassReturn_ThisTimeStep=0;
 #ifdef GALSF_FB_FIRE_RPROCESS
         P[i].RProcessEvent_ThisTimeStep=0;
@@ -117,7 +130,11 @@ void determine_where_SNe_occur(void)
      * are five fewer places for rank skew to be absorbed. */
     const double loc_fb_diag[6] = {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible};
     double glob_fb_diag[6] = {0,0,0,0,0,0};
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+    single_star_deaths_reduce(loc_fb_diag, glob_fb_diag); /* the same sums, with the death rows of single stars */
+#else
     MPI_Reduce(loc_fb_diag, glob_fb_diag, 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+#endif
     mpi_dtmean = glob_fb_diag[0]; mpi_rmean = glob_fb_diag[1]; mpi_ptotal = glob_fb_diag[2];
     mpi_nhosttotal = glob_fb_diag[3]; mpi_ntotal = glob_fb_diag[4]; mpi_npossible = glob_fb_diag[5];
 
@@ -172,12 +189,26 @@ void verify_and_assign_local_mechfb_integrals(void)
             m0=CellP[j].MassTrue; CellP[j].MassTrue += dm; /* update conserved mass */
 #endif
             double mf=m0+dm; /* save for below */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+            const double m_ia=LocalGasMechFBInfoTemp[j].m_ia_converted;
+            if(m_ia > 0) { /* this much of the cell becomes Type Ia ejecta, at most all of it: composition only */
+                const double x=DMIN(m_ia/m0, 1.);
+                if(m_ia > m0) {printf("Type Ia: gas cell ID=%llu turns into ejecta as a whole: its share is %g Msun, its mass %g Msun\n", (unsigned long long)P[j].ID, m_ia*UNIT_MASS_IN_SOLAR, m0*UNIT_MASS_IN_SOLAR);}
+                for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (1.-x)*P[j].Metallicity[k] + x*LocalGasMechFBInfoTemp[j].Z_ia_converted[k]/m_ia;}
+            }
+#endif
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = (m0/mf)*P[j].Metallicity[k] + (1./mf)*LocalGasMechFBInfoTemp[j].Z_injected[k];} /* update metallicity */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
             update_ISMDustChem_after_mechanical_injection(j, LocalGasMechFBInfoTemp[j].Mass_Where_Dust_Shocked, m0, mf, LocalGasMechFBInfoTemp[j].Z_injected); /* update dust chemistry quantities */
 #endif
             CellP[j].Density *= mf/m0; /* update density [semi-drift] */
             double dTE=LocalGasMechFBInfoTemp[j].TE_injected;
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+            { /* sources that share a cell: all their momentum lands, the kinetic energy its vector sum does not take is heat */
+                double KE_0=0, KE_f=0; for(k=0;k<3;k++) {double p0_k=m0*P[j].Vel[k]/All.cf_atime, pf_k=p0_k+LocalGasMechFBInfoTemp[j].p_injected[k]; KE_0+=p0_k*p0_k/(2.*m0); KE_f+=pf_k*pf_k/(2.*mf);}
+                dTE += LocalGasMechFBInfoTemp[j].KE_injected - (KE_f-KE_0);
+            }
+#endif
             if(dTE > 0 || dm > 0) /* the added mass shares the cell's specific energy even when no thermal energy is coupled */
             {
                 double TE_0=m0*CellP[j].InternalEnergy; dTE=DMAX(-TE_0,dTE); /* ensure against non-negative values */
@@ -219,11 +250,15 @@ void verify_and_assign_local_mechfb_integrals(void)
                     else {if((b0>0) && fabs(4.*a0*c0)<1.e-3*b0*b0) {f0=c0/b0;} // catches for floating-point error
                     else {if(fabs(a0)<1.e-40 || !isfinite(a0)) {f0=0;} else {f0=(-b0+sqrt(b0*b0+4.*a0*c0))/(2.*a0);}}} // catches for floating-point error, if pass all of them, use exact solution for desired KE
                 if(f0<0 || !isfinite(f0)) {f0=0;} else {if(f0>1.) {f0=1.;}} /* limit to physical values (should never be an issue but again because of float error it could be) */
+#ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+                f0=1.; /* the difference is in dTE above */
+#endif
                 for(k=0;k<3;k++) {
                     double dv = (-dm/mf)*P[j].Vel[k] + f0*(1./mf)*dp[k]*All.cf_atime; /* calculate total momentum change and mass change and therefore final velocity (in code units) */
                     P[j].Vel[k] += dv; CellP[j].VelPred[k] += dv; P[j].dp[k] += f0*dp[k]*All.cf_atime; /* update velocities, and the momentum the tree nodes carry, in code units */
                 }
             }
+            host_walk_shadow_update_particle(j);
 #if defined(COSMIC_RAY_FLUID)
             /* Apply CR deltas accumulated by the batched GPU kernel. On CPU-only
              * builds, the existing inject_cosmic_rays in the pair loop writes
@@ -381,6 +416,8 @@ void mechanical_fb_calc_toplevel(void)
         int mode_loc[6] = {0, 0, 0, 0, 0, 0};
         std::vector<int> nl_active_vec;
         const int n_act = (int) ActiveParticleList.size();
+        int shadow_n = 0;
+        const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
 #ifdef _OPENMP
         if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
             const int nthr = omp_get_max_threads();
@@ -394,6 +431,7 @@ void mechanical_fb_calc_toplevel(void)
 #pragma omp for schedule(static)
                 for(int a = 0; a < n_act; a++) {
                     const int ii = ActiveParticleList[a];
+                    if(walk_shadow && ii >= 0 && ii < shadow_n && walk_shadow[ii].Type <= 1) {continue;}
                     if(addFB_evaluate_active_check(ii, -2)) {
                         my_act.push_back(ii);
                         my_mode[0] = 1;
@@ -420,6 +458,7 @@ void mechanical_fb_calc_toplevel(void)
         {
             for(int a = 0; a < n_act; a++) {
                 const int ii = ActiveParticleList[a];
+                if(walk_shadow && ii >= 0 && ii < shadow_n && walk_shadow[ii].Type <= 1) {continue;}
                 if(addFB_evaluate_active_check(ii, -2)) {
                     nl_active_vec.push_back(ii);
                     mode_loc[0] = 1;
@@ -446,6 +485,9 @@ void mechanical_fb_calc_toplevel(void)
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(any_missing) { return; }
         int dummy_active = 0;
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+        single_star_feedback_prepare(num_active > 0 ? nl_active_vec.data() : &dummy_active, num_active);
+#endif
         mechfb_run_iterative(num_active > 0 ? nl_active_vec.data() : &dummy_active,
                               num_active, LocalGasMechFBInfoTemp, N_gas,
                               active_modes, num_active_modes);

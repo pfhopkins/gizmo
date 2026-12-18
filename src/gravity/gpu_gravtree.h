@@ -51,7 +51,8 @@ void gravity_last_ninter_free(void);
 void gravity_last_ninter_prepare(int nslots);
 void gravity_last_ninter_record(int target, int n_interactions);
 unsigned int gravity_last_ninter_get(int target);
-void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start);
+void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start,
+                                           double *gravwork_delta_sum_out = nullptr);
 int  gravity_walk_should_override_host_to_gpu(const int *idx, int n_active);
 /* Release idle HBM leaf-pack cache under device memory pressure (called by gizmo_device_has_room). */
 int  gpu_gravtree_hbm_trim_if_idle(void);
@@ -111,6 +112,19 @@ int  gpu_gravtree_packet_failure_reasons(void);
  * MPI export.  No-op when the build lacks Kokkos. Returns
  * number of successfully walked targets. */
 int gpu_ewald_walk_primary(void);
+
+/* HBM-resident gravity bookkeeping & finalization helpers (device-resident particle storage). */
+int gpu_refresh_old_acc(void);
+int gpu_gravtree_prewalk_init(const int *active_list, int n_active, int hermite_only,
+                              unsigned char *frozen_cand_out,
+                              float *grav_work_out, signed char *grav_work_bin_out,
+                              MyFloat *feedback_time_out,
+                              MyFloat *stellar_r_out, MyFloat *stellar_cand_out);
+int gpu_gravtree_finalize(const int *active_list, int n_active, int hermite_only,
+                          int update_old_acc, const unsigned char *frozen_cand,
+                          int *binary_replay_ii_out, int binary_replay_cap,
+                          int *n_binary_replay_out);
+const unsigned char *gravity_treeforce_candidate_frozen_data(int *n_out);
 
 #ifdef __cplusplus
 }

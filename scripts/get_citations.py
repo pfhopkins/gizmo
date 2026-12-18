@@ -56,6 +56,7 @@ tags_from_keywords = {
     "GALSF_FB_TURNOFF_COOLING": ["Stinson2006"],
     "GALSF_ISMDUSTCHEM_GRAINSIZEEVO": ["Choban2022"],
     "GALSF_ISMDUSTCHEM_MODEL": ["Choban2022"],
+    "GALSF_RESOLVEDISM_TREECOL_PIXELS": ["Clark2011"],
     "GALSF_SFR_CRITERION": ["Grudic2021"],
     "GALSF_SFR_IMF_SAMPLING": ["Su2018"],
     "GALSF_SFR_IMF_VARIATION": ["Guszejnov2017"],
@@ -210,7 +211,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     citation_tags = get_citation_tags_from_config(args.filepath)
-    acknowledgement = "This work makes use of the GIZMO code \\citep{Hopkins2014, Springel2005}."
+    acknowledgement = "This work makes use of the GIZMO code \\citep{Hopkins2014, Hopkins2026, Springel2005a}."
 
     if len(citation_tags) > 0:
         acknowledgement += " GIZMO simulations in this study were run with additional features, which are based on a variety of other works \\citep{" + ", ".join(citation_tags) + "}."
