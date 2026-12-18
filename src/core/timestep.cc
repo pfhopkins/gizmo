@@ -248,20 +248,22 @@ integertime find_timesteps(void)
     TimestepCommitSummary summary{};
     if(gpu_timestep_commit(summary, active_count, dt_displacement, ti_min_glob, ti_max_glob))
     {
-        summary.bins.store_totals();
-        if(summary.flags & 1) {(void)get_timestep_bin(1);}
-        if(summary.flags & 2) {
-            printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask);
-            fflush(stdout);
-            endrun(90001005);
-        }
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            summary.bins.store_totals();
+            if(summary.flags & 1) {(void)get_timestep_bin(1);}
+            if(summary.flags & 2) {
+                printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask);
+                fflush(stdout);
+                endrun(90001005);
+            }
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
-        for(int k = 0; k < summary.zoom_count; ++k) {
-            special_particle_active_with_this_index[k] = summary.zoom_ids[k];
-            special_particle_mass_local[k] = summary.zoom_mass[k];
-            memcpy(xyz_local[k], summary.zoom_pos[k], sizeof(xyz_local[k]));
-        }
+            for(int k = 0; k < summary.zoom_count; ++k) {
+                special_particle_active_with_this_index[k] = summary.zoom_ids[k];
+                special_particle_mass_local[k] = summary.zoom_mass[k];
+                memcpy(xyz_local[k], summary.zoom_pos[k], sizeof(xyz_local[k]));
+            }
 #endif
+        }
     }
     else
     {
@@ -636,6 +638,11 @@ static integertime process_wake_ups()
     StepControlReduction wake{0, {-step_local_next_kick(), NeedToWakeupParticles_local, -floor}, 0};
     gizmo_reduce_step_control(wake);
     const integertime ti_next_kick_global = -wake.max[0];
+    if(wake.stop != 0 || gizmo_controlled_stop_code() != 0 || gizmo_controlled_stop_local_reason() != NULL) {
+        NeedToWakeupParticles = 0;
+        NeedToWakeupParticles_local = 0;
+        return ti_next_kick_global;
+    }
 
     PRINT_STATUS("Predicting next timestep: %g", (ti_next_kick_global - All.Ti_Current) * All.Timebase_interval);
     NeedToWakeupParticles = wake.max[1];

@@ -1317,7 +1317,9 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     UseAllParticles = UseAllTimeBins;
 
     t_tmp = my_second();
-    drift_particles_batch(NULL, NumPart, All.Ti_Current);
+    if(All.Ti_Current != 0) {
+        drift_particles_batch(NULL, NumPart, All.Ti_Current);
+    }
     gizmo_exit_bad_stop_if_requested("domain:drift");
     gizmo_mark_kernel_radius_dirty_range(0, NumPart);
     t_drift_loop = timediff(t_tmp, my_second());

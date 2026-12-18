@@ -813,8 +813,13 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                                       __FILE__, __LINE__, __FUNCTION__);
     }
 
-    gpu_ngb_filter_hii_free(&hii_filtered);
-    gpu_ngb_list_free(&gnl);
+    try {
+        gpu_ngb_filter_hii_free(&hii_filtered);
+        gpu_ngb_list_free(&gnl);
+    } catch(const std::exception &) {
+        gizmo_request_controlled_stop(90001021, "hii_gpu_path: GPU cleanup fence failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
     if(arena_acquired) {gpu_particles_arena_invalidate();}
     /* No ghost import (singledomain) -> nothing to clean up here. */
 }

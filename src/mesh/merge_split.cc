@@ -430,7 +430,7 @@ void merge_and_split_particles(void)
 #endif
 
         int gpu_has_cand = 1;
-        const int skip_host_scan = (NumPart <= 0) || (gizmo_gpu_merge_split_has_any_candidate(&gpu_has_cand) && gpu_has_cand == 0);
+        const int skip_host_scan = (NumPart <= 0) || (gizmo_gpu_merge_split_has_any_candidate(&gpu_has_cand) && gpu_has_cand == 0) || (gizmo_controlled_stop_local_reason() != NULL);
         if(!skip_host_scan) {
 #ifdef _OPENMP
         int ms_nthreads = omp_get_max_threads();
@@ -828,7 +828,7 @@ void merge_and_split_particles(void)
      because we only do splits in the beginning of a domain decomposition step, where this will be called as soon as
      the particle re-order is completed. but it is still useful to keep here in case this changes (and to note what needs
      to be done for any more complicated splitting operations */
-    do_box_wrapping(false);
+    if(gizmo_controlled_stop_local_reason() == NULL) {do_box_wrapping(false);}
 #endif
     if(shadow_count > 0) {
         host_walk_shadow_update_or_grow_indices(shadow_touched.data(), (int)shadow_touched.size(),
