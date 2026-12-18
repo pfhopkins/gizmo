@@ -639,7 +639,7 @@ void grav_host_tree_set_foreign_leaf_tag(int no, int new_tag);
 
 /* S3 same-node GPU gravity work-lease slab descriptors & node-local handshake (OTH-08). */
 struct gpu_gravity_tree_slab_desc_t {
-    const void *walk_slab;    size_t walk_bytes;
+    const void *walk_slab;    size_t walk_bytes;    size_t walk_hot_bytes;
     const void *build_slab;   size_t build_bytes;
     const void *foreign_slab; size_t foreign_bytes;
     int nnodes;

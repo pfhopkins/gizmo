@@ -1173,9 +1173,12 @@ extern "C" int gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_
     const int fcap = soa_.foreign_leaf_cap;
     if(!tree_soa_layout_(soa_capacity_, soa_suns_cap_, fcap, &w_bytes, &b_bytes, &f_bytes, NULL, NULL, NULL, NULL)) {return 0;}
     if(f_bytes > 0 && !soa_foreign_slab_) {return 0;}
-    out->walk_slab     = soa_walk_slab_;
-    out->walk_bytes    = w_bytes;
-    out->build_slab    = soa_build_slab_;
+    out->walk_slab      = soa_walk_slab_;
+    out->walk_bytes     = w_bytes;
+    out->walk_hot_bytes = (soa_.father && (const char *) soa_.father >= (const char *) soa_walk_slab_)
+                              ? (size_t) ((const char *) soa_.father - (const char *) soa_walk_slab_)
+                              : w_bytes;
+    out->build_slab     = soa_build_slab_;
     out->build_bytes   = b_bytes;
     out->foreign_slab  = soa_foreign_slab_;
     out->foreign_bytes = f_bytes;
