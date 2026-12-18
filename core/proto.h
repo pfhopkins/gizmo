@@ -867,6 +867,7 @@ void chimes_compute_depletions(double nH, double T, int thread_id);
 #else
 #endif
 void cooling_parent_routine(void);
+int cooling_set_initial_thermal_state(void);
 void count_hot_phase(void);
 void delete_node(int i);
 void density(void);
