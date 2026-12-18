@@ -2,9 +2,10 @@
 should match the initial snapshot.
 
 Cases: the default solver (MFM) on three rank/thread layouts, and the meshless finite-volume solver (MFV) with
-flow-following mesh motion, smoothed (the default, HYDRO_FIX_MESH_MOTION=5) and Lagrangian (=7). The MFV cases also
-bound the L1 density error: mesh points that drift with the start-of-step velocity instead of the mid-step velocity make
-it first order in time.
+flow-following mesh motion, smoothed (the default, HYDRO_FIX_MESH_MOTION=5) and Lagrangian (=7), and on a mesh that
+does not move (HYDRO_FIX_MESH_MOTION=0, HYDRO_REGULAR_GRID). The MFV cases also bound the L1 density error: mesh points
+that drift with the start-of-step velocity instead of the mid-step velocity make it first order in time, and faces
+framed by a neighbour's fluid velocity instead of its mesh velocity make it O(1) on a fixed mesh.
 """
 
 import h5py
@@ -22,6 +23,9 @@ from gizmo.test import (
 # L1 density error in units of the wave amplitude, measured 2026-12-18 on 2 ranks: 1.0e-5 (modes 5 and 7); 2.3e-4 with
 # the mesh drifting at the start-of-step velocity
 MFV_MOVING_MESH_MAX_L1 = 5e-5
+# on a fixed mesh (mode 0 and the regular grid): 1.2e-4 (the first mass exchange is skipped at startup, an error first
+# order in dt); 0.39 with faces framed by the neighbour's fluid velocity
+MFV_FIXED_MESH_MAX_L1 = 5e-4
 
 # per case: MPI ranks, OpenMP threads, extra Config flags (solver, mesh motion), max L1 density error in units of the
 # wave amplitude (None: final-vs-initial comparison only)
@@ -32,6 +36,10 @@ CASES = [
     pytest.param(2, 0, ("HYDRO_MESHLESS_FINITE_VOLUME",), MFV_MOVING_MESH_MAX_L1, id="mfv_smoothed_mesh"),
     pytest.param(2, 0, ("HYDRO_MESHLESS_FINITE_VOLUME", "HYDRO_FIX_MESH_MOTION=7"), MFV_MOVING_MESH_MAX_L1,
                  id="mfv_lagrangian_mesh"),
+    pytest.param(2, 0, ("HYDRO_MESHLESS_FINITE_VOLUME", "HYDRO_FIX_MESH_MOTION=0"), MFV_FIXED_MESH_MAX_L1,
+                 id="mfv_fixed_mesh"),
+    pytest.param(2, 0, ("HYDRO_MESHLESS_FINITE_VOLUME", "HYDRO_REGULAR_GRID"), MFV_FIXED_MESH_MAX_L1,
+                 id="mfv_regular_grid"),
 ]
 
 
