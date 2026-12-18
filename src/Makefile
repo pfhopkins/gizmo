@@ -1686,6 +1686,7 @@ mesh/ghost_exchange.o: mesh/ghost_exchange.cc mesh/source_reach_map.h $(INCL) $(
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 domain/domain.o: system/gpu_particles_arena.h mesh/source_reach_map.h gravity/gpu_topology_build.h domain/gpu_domain.h
 core/run.o domain/domain.o gravity/forcetree.o gravity/let_pack.o: domain/oth_b0_census.h
+gravity/forcetree.o gravity/gpu_gravity_tree.o gravity/gpu_pseudo_update.o: gravity/treebuild_reuse.h
 
 # Vista NVC++ 25.5 ICE workaround: gen_llvm_expr() unknown opcode at -O2 inside
 # addFB_evaluate in mechanical_fb.cc. Compile this one CPU-only object at -O1 on

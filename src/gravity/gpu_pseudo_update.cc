@@ -32,6 +32,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_peano_walk.h"
+#include "treebuild_reuse.h"
 #include "let_data.h"   /* ForeignLeaf{Tag,Type,Zeta}[] host sidecar (copied into the SoA below) */
 #include "let_wire_codec.h"   /* the record decoder the device install shares with the host install */
 #include "gpu_pseudo_update.h"
@@ -444,7 +445,7 @@ int gpu_gather_pseudo_top_geometry(GpuPseudoTopGeometry *host)
 }
 
 int gpu_scatter_foreign_pseudo_nodes(const GpuPseudoForeignSlot *slots, const DomainNODE *moments,
-                                    int own_start, int own_count, int foreign_count
+                                    int own_start, int own_count, int foreign_count, bool defer
 #if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
                                     , const DomainSINK *sinks, size_t sink_count
 #endif
@@ -481,7 +482,8 @@ int gpu_scatter_foreign_pseudo_nodes(const GpuPseudoForeignSlot *slots, const Do
 #endif
         };
         if(!gizmo_gpu_copy_to_device_staged_batch(uploads, sizeof(uploads) / sizeof(*uploads))) {return 1;}
-        Kokkos::parallel_for("pseudo_foreign_scatter", foreign_count, KOKKOS_LAMBDA(int i) {
+        Kokkos::DefaultExecutionSpace ex;
+        Kokkos::parallel_for("pseudo_foreign_scatter", Kokkos::RangePolicy<>(ex, 0, foreign_count), KOKKOS_LAMBDA(int i) {
             const int k = keys[i].node_slot;
             NODE node;
             extNODE ext;
@@ -500,7 +502,8 @@ int gpu_scatter_foreign_pseudo_nodes(const GpuPseudoForeignSlot *slots, const Do
             for(int t = 0; t < 6; ++t) {m.hmax_per_type[(size_t)k * 6 + t] = ext.hmax_per_type[t];}
             tree_mirror_put_moments(&m, k, node, ext);
         });
-        Kokkos::fence("pseudo_foreign_scatter");
+        if(defer && !GizmoGpuEvent::error_pending()) {return 0;}
+        ex.fence("pseudo_foreign_scatter");
         return gizmo_gpu_check_last_error("pseudo_foreign_scatter", foreign_count) != 0;
     } catch(...) {
         try {Kokkos::fence("pseudo_foreign_scatter_recover");} catch(...) {}
@@ -1401,6 +1404,7 @@ KOKKOS_INLINE_FUNCTION static void topnode_resum_device_node_(const struct gpu_g
     if(own_excess > node_excess) {node_excess = own_excess;}
     excess[k] = node_excess;
     topnode_store_soa_and_stage_(soa, k, nominal_len, node_excess, ref, child_types, hmax_per_type, mirror_only ? nullptr : &out[entry_idx]);
+    if(mirror_only) {treebuild_capture_root_count(out[0], k, count_particles);}
 }
 
 static int topnode_depth_and_level_(int t, int cur_level, int *height, int *level_from_root, int n)
@@ -1433,16 +1437,14 @@ static TopnodeResumPool g_topnode_resum_pool = {NULL, 0, NULL, 0, NULL, 0, NULL,
 
 /* The bottom-up level schedule (entries by height, their node slots and level offsets) depends only on the
  * top-tree topology (TopNodes[].Daughter), where each top node sits in the tree (TopNodeNodeIndex), DomainLen,
- * the index base and the mirror mode -- all fixed between domain decompositions -- so it is kept, with the
- * copy already uploaded to d_entries, for as long as every one of those inputs compares equal.  The check is
- * one O(NTopnodes) comparison; any difference rebuilds exactly as before. */
+ * the index base and the mirror mode. The topology and skeleton epochs cover changes to the maps. */
 struct TopnodeResumSchedule {
     bool valid = false;
     bool uploaded = false;           /* d_entries holds `entries` (cleared whenever d_entries is replaced or released) */
     int ntop = 0, tree_base = 0, top_capacity = 0, root_height = 0;
     bool mirror_only = false;
     double domain_len = 0.0;
-    std::vector<int> daughter, node_index;
+    uint64_t topology_epoch = 0, skeleton_version = 0;
     std::vector<TopnodeResumLevelEntry> entries;
     std::vector<int> node_slots, level_offsets;
 };
@@ -1451,12 +1453,10 @@ static TopnodeResumSchedule g_topnode_resum_schedule;
 static bool topnode_resum_schedule_matches_(int tree_base, int top_capacity, bool mirror_only)
 {
     const TopnodeResumSchedule &c = g_topnode_resum_schedule;
-    if(!c.valid || c.ntop != NTopnodes || c.tree_base != tree_base || c.top_capacity != top_capacity
-       || c.mirror_only != mirror_only || memcmp(&c.domain_len, &DomainLen, sizeof(double)) != 0) {return false;}
-    for(int t = 0; t < NTopnodes; t++) {
-        if(c.daughter[(size_t)t] != TopNodes[t].Daughter || c.node_index[(size_t)t] != TopNodeNodeIndex[t]) {return false;}
-    }
-    return true;
+    return c.valid && c.ntop == NTopnodes && c.tree_base == tree_base && c.top_capacity == top_capacity &&
+           c.mirror_only == mirror_only && c.topology_epoch == gpu_peano_walk_topnodes_epoch() &&
+           c.skeleton_version == force_top_tree_skeleton_version() &&
+           memcmp(&c.domain_len, &DomainLen, sizeof(double)) == 0;
 }
 
 static void topnode_resum_pool_release_(void)
@@ -1525,10 +1525,45 @@ static void topnode_apply_staged_(const std::vector<int> &node_slots,
     }
 }
 
-/* 0: complete, 1: unsupported/OOM before launch (use AoS fallback), -1: launched-device failure. */
-extern "C" int gpu_topnode_moment_resum_device(void)
+KOKKOS_INLINE_FUNCTION
+static bool finalize_foreign_leaf(const gpu_gravity_tree_soa_t &tree, const int *nodes, const int *owners,
+                                  int base, int max_nodes, int rank, int count, long long pseudo, int t)
+{
+    if(owners[t] == rank) {return true;}
+    const int k = nodes[t] - base;
+    if(k < 0 || k >= max_nodes) {return false;}
+    auto flags = tree.bitflags[k] & ~(1u << BITFLAG_SUBTREE_NOT_IMPORTED);
+    const long long next = tree.nextnode[k];
+    bool valid = true;
+    if(next >= pseudo && next < pseudo + count) {
+        if(tree.mass[k] <= 0 && tree.N_part[k] == 0) {tree.nextnode[k] = tree.sibling[k];}
+#ifndef SUBFIND
+        else if(tree.mass[k] > 0 && tree.N_part[k] > 0 && (flags & (1u << BITFLAG_MULTIPLEPARTICLES))) {
+            flags |= 1u << BITFLAG_SUBTREE_NOT_IMPORTED;
+        }
+#endif
+        else {valid = false;}
+    }
+    tree.bitflags[k] = flags;
+    return valid;
+}
+
+static void report_invalid_foreign_leaf(int leaf)
+{
+    printf("LET finalize: rank %d could not validate foreign topleaf %d (owner %d, node %d)\n",
+           ThisTask, leaf, DomainTask[leaf], DomainNodeIndex[leaf]);
+}
+
+int gpu_let_finalize_device_topleaves();
+
+/* 0: complete, 1: unsupported/OOM before launch, 2: LET finalization failure,
+ * -1: launched-device failure. Only a live AoS can use the pre-launch fallback. */
+
+static int gpu_topnode_moment_resum_device(long *root_count, bool finalize)
 {
 #if !defined(KOKKOS_ENABLE_HIP) && !defined(KOKKOS_ENABLE_CUDA)
+    (void) root_count;
+    (void) finalize;
     return 1;
 #else
     if(NTopnodes <= 0 || NTask <= 1 || gizmo_gpu_is_host_backend()) {return 1;}
@@ -1593,7 +1628,10 @@ extern "C" int gpu_topnode_moment_resum_device(void)
         std::vector<int> height((size_t)NTopnodes, -1);
         std::vector<int> level_from_root((size_t)NTopnodes, 0);
         root_height = topnode_depth_and_level_(0, 0, height.data(), level_from_root.data(), NTopnodes);
-        if(root_height <= 0) {return root_height == 0 ? 0 : 1;}
+        if(root_height <= 0) {
+            if(root_height < 0) {return 1;}
+            return finalize && gpu_let_finalize_device_topleaves() ? 2 : 0;
+        }
         entries.reserve((size_t)NTopnodes);
         node_slots.reserve((size_t)NTopnodes);
         level_offsets.assign((size_t)root_height + 2, 0);
@@ -1608,9 +1646,8 @@ extern "C" int gpu_topnode_moment_resum_device(void)
             }
             level_offsets[(size_t)h + 1] = (int)entries.size();
         }
-        sched.daughter.resize((size_t)NTopnodes);
-        sched.node_index.resize((size_t)NTopnodes);
-        for(int t = 0; t < NTopnodes; t++) {sched.daughter[(size_t)t] = TopNodes[t].Daughter; sched.node_index[(size_t)t] = TopNodeNodeIndex[t];}
+        sched.topology_epoch = gpu_peano_walk_topnodes_epoch();
+        sched.skeleton_version = force_top_tree_skeleton_version();
         sched.ntop = NTopnodes; sched.tree_base = tree_base; sched.top_capacity = top_capacity;
         sched.mirror_only = mirror_only; sched.domain_len = DomainLen; sched.root_height = root_height;
         sched.valid = true;
@@ -1661,28 +1698,56 @@ extern "C" int gpu_topnode_moment_resum_device(void)
             if(!gizmo_gpu_copy_to_device_staged(d_entries, entries.data(), need_entries)) {return 1;}
             sched.uploaded = true;
         }
-        TopnodeResumStaged zero = {};
-        if(!gizmo_gpu_copy_to_device_staged(d_out, &zero, sizeof(zero))) {return 1;}
+        const int *leaf_nodes = gpu_peano_walk_domain_node_index(), *owners = gpu_peano_walk_domain_task();
+        if(finalize && (!leaf_nodes || !owners)) {return 2;}
         GIZMO_GPU_ENSURE_ALL_FRESH();
         const struct gpu_gravity_tree_soa_t soa_v = *soa;
-        using ExSp = Kokkos::DefaultExecutionSpace; ExSp ex;
+        using ExSp = Kokkos::DefaultExecutionSpace;
+        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+        ExSp ex;   // Default queue, shared with the deferred pseudo scatter.
+        auto *out = static_cast<TopnodeResumStaged *>(d_out);
+        auto *host = g_topnode_resum_pool.h_staged_pin;
+        host[0] = {};
+        Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> d_zero((unsigned char *)out, sizeof(*out));
+        Kokkos::View<const unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> h_zero((const unsigned char *)host, sizeof(*host));
         launched = true;
+        Kokkos::deep_copy(ex, d_zero, h_zero);
+        if(finalize) {
+            const int rank = ThisTask, leaves = NTopleaves;
+            const long long pseudo_base = (long long)tree_base + max_nodes + MaxForeignNodes;
+            Kokkos::parallel_for("let_finalize_device_topleaves", Kokkos::RangePolicy<ExSp>(ex, 0, leaves),
+                KOKKOS_LAMBDA(int t) {
+                    if(!finalize_foreign_leaf(soa_v, leaf_nodes, owners, tree_base, max_nodes, rank, leaves, pseudo_base, t)) {
+                        Kokkos::atomic_max(&out[0].status, INT_MAX - t);
+                    }
+                });
+            if(GizmoGpuEvent::error_pending()) {
+                ex.fence("let_finalize_device_topleaves");
+                (void) gizmo_gpu_check_last_error("let_finalize_device_topleaves", leaves);
+                return 2;
+            }
+        }
         /* Bottom-up by height from leaves: h=1 (parents of topleaves) up to h=root_height (root). */
         for(int h = 1; h <= root_height; h++) {
             const int first = level_offsets[(size_t)h], last = level_offsets[(size_t)h + 1];
             if(last <= first) {continue;}
             Kokkos::parallel_for("topnode_resum_level", Kokkos::RangePolicy<ExSp>(ex, first, last), KOKKOS_LAMBDA(int i) {
+                if(finalize && Kokkos::atomic_load(&out[0].status) > 1) {return;}
                 topnode_resum_device_node_(soa_v, (const TopnodeResumLevelEntry *)d_entries, i,
-                                           tree_base, top_capacity, (double *)d_excess, (TopnodeResumStaged *)d_out, mirror_only);
+                                           tree_base, top_capacity, (double *)d_excess, out, mirror_only);
             });
         }
-        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
         Kokkos::View<unsigned char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm> h_out((unsigned char *)g_topnode_resum_pool.h_staged_pin, need_out);
         Kokkos::View<const unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm> d_out_v((const unsigned char *)d_out, need_out);
         Kokkos::deep_copy(ex, h_out, d_out_v);
         ex.fence("topnode_resum_levels");
         if(gizmo_gpu_check_last_error("topnode_resum_levels", (int)nent) != 0) {throw std::runtime_error("topnode resum kernel failed");}
-        if(g_topnode_resum_pool.h_staged_pin[0].status) {throw std::runtime_error("topnode resum invalid device topology");}
+        if(finalize && host[0].status > 1) {
+            report_invalid_foreign_leaf(INT_MAX - host[0].status);
+            return 2;
+        }
+        if(host[0].status) {throw std::runtime_error("topnode resum invalid device topology");}
+        if(root_count && mirror_only) {*root_count = host[0].Npart;}
         if(!mirror_only) {topnode_apply_staged_(node_slots, g_topnode_resum_pool.h_staged_pin, (int)nent);}
         return 0;
     } catch(...) {
@@ -1692,10 +1757,24 @@ extern "C" int gpu_topnode_moment_resum_device(void)
 #endif
 }
 
-extern "C" int gpu_topnode_moment_resum(void)
+int gpu_pseudo_publication_drain()
+{
+    try {Kokkos::DefaultExecutionSpace().fence("pseudo_publication");}
+    catch(...) {
+        try {Kokkos::DefaultExecutionSpace().fence("pseudo_publication_recover");}
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7713, "Pseudo publication recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        return 1;
+    }
+    return gizmo_gpu_check_last_error("pseudo_foreign_scatter", NTopleaves) != 0;
+}
+
+extern "C" int gpu_topnode_moment_resum(long *root_count, bool finalize)
 {
     if(NTask <= 1 || NTopnodes <= 0) {return 0;}
-    const int device_status = gpu_topnode_moment_resum_device();
+    const int device_status = gpu_topnode_moment_resum_device(root_count, finalize);
+    if(device_status == 2) {return 2;}
     if(device_status == 0) {return 0;}
     if(device_status < 0 || gpu_gravity_tree_host_aos_stale()) {return 1;}
     return gpu_topnode_moment_resum_aos_();
@@ -2647,7 +2726,8 @@ static int let_ring_ensure_slot(int idx, size_t wire_bytes, size_t nblocks, int 
 
 extern "C" int gpu_let_install_ring_trim_if_idle(void)
 {
-    int trimmed = gpu_let_pack_trim_if_idle();
+    int trimmed = gpu_gravity_tree_trim_top_seed();  // Optional topology storage yields to tree/LET growth.
+    trimmed |= gpu_let_pack_trim_if_idle();
     trimmed |= gpu_let_pack_native_trim_if_idle();
     const bool ring_can_trim = !(g_let_ring.acquiring || g_let_ring.slot[0].sync_borrowed)
         && (g_let_ring.slot[0].dev_wire || g_let_ring.slot[0].dev_blk || g_let_ring.slot[0].dev_bad
@@ -3808,23 +3888,8 @@ int gpu_let_finalize_device_topleaves()
     try {
         Kokkos::parallel_reduce("let_finalize_device_topleaves", Kokkos::RangePolicy<>(ex, 0, count),
             KOKKOS_LAMBDA(int t, int &bad) {
-                if(owners[t] == rank) {return;}
-                const int k = nodes[t] - base;
-                if(k < 0 || k >= max_nodes) {if(t < bad) {bad = t;} return;}
-                auto flags = tree.bitflags[k] & ~(1u << BITFLAG_SUBTREE_NOT_IMPORTED);
-                const long long next = tree.nextnode[k];
-                if(next >= pseudo && next < pseudo + count) {
-                    if(tree.mass[k] <= 0 && tree.N_part[k] == 0) {tree.nextnode[k] = tree.sibling[k];}
-#ifndef SUBFIND
-                    else if(tree.mass[k] > 0 && tree.N_part[k] > 0 && (flags & (1u << BITFLAG_MULTIPLEPARTICLES))) {
-                        flags |= 1u << BITFLAG_SUBTREE_NOT_IMPORTED;
-                    }
-#endif
-                    else if(t < bad) {bad = t;}
-                }
-                tree.bitflags[k] = flags;
+                if(!finalize_foreign_leaf(tree, nodes, owners, base, max_nodes, rank, count, pseudo, t) && t < bad) {bad = t;}
             }, Kokkos::Min<int>(invalid));
-        ex.fence();
         if(gizmo_gpu_check_last_error("let_finalize_device_topleaves", count)) {return 1;}
     } catch(...) {
         try {ex.fence(g_let_install_recover_lbl);}
@@ -3834,8 +3899,7 @@ int gpu_let_finalize_device_topleaves()
         return 1;
     }
     if(invalid < INT_MAX) {
-        printf("LET finalize: rank %d could not validate foreign topleaf %d (owner %d, node %d)\n",
-               rank, invalid, DomainTask[invalid], DomainNodeIndex[invalid]);
+        report_invalid_foreign_leaf(invalid);
         return 1;
     }
     return 0;

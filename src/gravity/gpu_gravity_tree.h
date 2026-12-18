@@ -239,6 +239,7 @@ struct gpu_tree_node_view_t {
     int           sibling, nextnode, father;
     integertime   ti_current;
 };
+int gpu_gravity_tree_read_root_count(long *count);
 int gpu_gravity_tree_read_node_soa(int no, struct gpu_tree_node_view_t *out);
 
 /* Acquire SoA mirror sized for at least min_nodes.  Simplified to
@@ -504,8 +505,11 @@ struct GpuTreeTopologySeed {
     MyFloat len;
     MyFloat center[3];
     int suns_rel[8];
+    int leaf;  /* -1 for internal top nodes */
 };
-void gpu_nextnode_backup_suns(int n, const struct GpuTreeTopologySeed *seed = nullptr);
+int gpu_gravity_tree_trim_top_seed();
+/* Returns 1 when the relative device seed was already resident. */
+int gpu_nextnode_backup_suns(int n, const struct GpuTreeTopologySeed *seed, uint64_t skeleton);
 
 /* GPU nextnode-threading kernel.  Recomputes the DFS pre-order
  * `nextnode` link for each internal node (in soa->nextnode + AoS Nodes[].u.d.nextnode)

@@ -17,6 +17,7 @@
 #include <math.h>
 #include <algorithm>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -50,6 +51,31 @@ using LetUnmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 /* Pre-allocated fence labels so exception recovery never allocates std::string. */
 static const std::string g_lbl_let_cover_fence("gpu_let_cover_fence");
 static const std::string g_lbl_let_cover_recover("gpu_let_cover_recover");
+
+// Called by the MPI-owning producer thread at existing device completion points.
+static void let_device_wait(LetExSpace &ex)
+{
+    int status = GIZMO_GPU_EVENT_COMPLETE;
+    if(force_exchange_pseudodata_in_flight() && !GizmoGpuEvent::error_pending()) {
+        GizmoGpuEvent event;
+        if(!event.create()) {
+            if(event.record(ex)) {status = GIZMO_GPU_EVENT_ERROR;}
+            else {
+                while(force_exchange_pseudodata_in_flight() &&
+                      (status = event.query()) == GIZMO_GPU_EVENT_NOT_READY) {
+                    force_exchange_pseudodata_progress();
+                }
+            }
+        }
+        event.destroy();
+    }
+    ex.fence(g_lbl_let_cover_fence);
+    if(status == GIZMO_GPU_EVENT_ERROR) {
+        gizmo_request_controlled_stop(90009011, "LET device completion query failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        throw std::runtime_error("LET device completion query failed");
+    }
+}
 
 static void let_dev_fence_recover(LetExSpace &ex, const std::string &lbl)
 {
@@ -377,7 +403,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
         }, LetBboxReducer(bbox_res));
 
         if(n == 0) {
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             if(gizmo_gpu_check_last_error("gpu_let_cover_bbox", ntl)) {return 0;}
             memset(out, 0, sizeof(*out));
             if(bbox_res.found_any) {
@@ -391,13 +417,13 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
         }
 
         d_part_key = (uint64_t *) gizmo_gpu_alloc_device((size_t) n * sizeof(uint64_t), "let_cover_part_key");
-        if(gizmo_controlled_stop_local_reason() != NULL) {ex.fence(g_lbl_let_cover_fence); free_dev_all(); return 0;}
+        if(gizmo_controlled_stop_local_reason() != NULL) {let_device_wait(ex); free_dev_all(); return 0;}
         d_part_tl  = (int *) gizmo_gpu_alloc_device((size_t) n * sizeof(int), "let_cover_part_tl");
-        if(gizmo_controlled_stop_local_reason() != NULL) {ex.fence(g_lbl_let_cover_fence); free_dev_all(); return 0;}
+        if(gizmo_controlled_stop_local_reason() != NULL) {let_device_wait(ex); free_dev_all(); return 0;}
         d_cnt      = (int *) gizmo_gpu_alloc_device(sizeof(int), "let_cover_cnt");
-        if(gizmo_controlled_stop_local_reason() != NULL) {ex.fence(g_lbl_let_cover_fence); free_dev_all(); return 0;}
+        if(gizmo_controlled_stop_local_reason() != NULL) {let_device_wait(ex); free_dev_all(); return 0;}
         if(!d_part_key || !d_part_tl || !d_cnt) {
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             free_dev_all();
             return 0;
         }
@@ -463,7 +489,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                 d_part_key[i] = LET_KEY_ORPHAN;
             }
         }, LetRankScalarReducer(rsc));
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(gizmo_gpu_check_last_error("gpu_let_cover_classify", n) != 0) {
             free_dev_all();
             return 0;
@@ -498,14 +524,14 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
             });
             h_orphans = (struct GpuLetOrphanRaw *) malloc((size_t) n_orphans * sizeof(struct GpuLetOrphanRaw));
             if(!h_orphans) {
-                ex.fence(g_lbl_let_cover_fence);
+                let_device_wait(ex);
                 free_dev_all();
                 return -1;
             }
             Kokkos::deep_copy(ex,
                               Kokkos::View<struct GpuLetOrphanRaw *, Kokkos::HostSpace, LetUnmanaged>(h_orphans, (size_t) n_orphans),
                               Kokkos::View<const struct GpuLetOrphanRaw *, LetDevSpace, LetUnmanaged>(d_orphans, (size_t) n_orphans));
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             if(gizmo_gpu_check_last_error("gpu_let_cover_compact_orphans", n) != 0) {
                 free(h_orphans); h_orphans = NULL;
                 free_dev_all();
@@ -544,7 +570,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                     d_pidx[slot] = i;
                 }
             });
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             if(gizmo_gpu_check_last_error("gpu_let_cover_compact_owned", n) != 0) {
                 free(h_orphans);
                 free_dev_all();
@@ -561,7 +587,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
 
             d_seg_id = (int *) gizmo_gpu_alloc_device((size_t) n_owned * sizeof(int), "let_cover_seg_id");
             if(!d_seg_id || gizmo_controlled_stop_local_reason() != NULL) {
-                ex.fence(g_lbl_let_cover_fence);
+                let_device_wait(ex);
                 free(h_orphans);
                 free_dev_all();
                 return 0;
@@ -576,7 +602,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                     d_seg_id[j] = running - 1;
                 }
             }, n_clusters);
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             const int scan_err = gizmo_gpu_check_last_error("gpu_let_cover_seg_scan", n_owned);
             if(scan_err != 0 || n_clusters <= 0) {
                 free(h_orphans);
@@ -642,7 +668,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
 
             h_clusters = (struct LETClusterWire *) malloc((size_t) n_clusters * sizeof(struct LETClusterWire));
             if(!h_clusters) {
-                ex.fence(g_lbl_let_cover_fence);
+                let_device_wait(ex);
                 free(h_orphans); h_orphans = NULL;
                 free_dev_all();
                 return -1;
@@ -650,7 +676,7 @@ extern "C" int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
             Kokkos::deep_copy(ex,
                               Kokkos::View<struct LETClusterWire *, Kokkos::HostSpace, LetUnmanaged>(h_clusters, (size_t) n_clusters),
                               Kokkos::View<const struct LETClusterWire *, LetDevSpace, LetUnmanaged>(d_clusters, (size_t) n_clusters));
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             if(gizmo_gpu_check_last_error("gpu_let_cover_fold", n_clusters) != 0) {
                 free(h_clusters); h_clusters = NULL;
                 free(h_orphans);  h_orphans  = NULL;
@@ -1432,7 +1458,7 @@ static bool let_verify_compact_covers(LetExSpace &ex, const GpuLetPackInput &in,
         let_native_read(ex, host_peers.data(), peers, host_peers.size());
         let_native_read(ex, host_real.data(), real, host_real.size());
         let_native_read(ex, host_int.data(), integer, host_int.size());
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
     } catch(...) {
         let_dev_fence_recover(ex, g_lbl_let_cover_recover);
         throw;
@@ -1810,7 +1836,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_replay, replay.size()), 0);
         Kokkos::deep_copy(ex, Kokkos::View<uint64_t *, LetDevSpace, LetUnmanaged>(d_tests, run_tests.size()), uint64_t(0));
         Kokkos::deep_copy(ex, Kokkos::View<uint32_t *, LetDevSpace, LetUnmanaged>(d_cursor, gpu_let_source_depth + 1), uint32_t(0));
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
 
         /* Even the worst permitted child group for every contributor must
          * fit in the 32-bit reservation cursor before capacity checks. */
@@ -1841,7 +1867,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         });
         count = 0;
         let_native_read(ex, &count, d_cursor, 1);
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(let_native_check_error("gpu_let_seed")) {return 0;}
         const double t_bfs = my_second();
         out->seed_s = timediff(t_seed, t_bfs);
@@ -1859,7 +1885,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             Kokkos::parallel_for("gpu_let_classify_level", LetNativeRange(ex, begin, end),
                 KOKKOS_LAMBDA(int i) {select.classify(i, levels - 1, end);});
             let_native_read(ex, &count, select.cursor, 1);
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             if(let_native_check_error("gpu_let_classify_level")) {return 0;}
         }
         out->levels = levels;
@@ -1869,7 +1895,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         select.tests = d_tests + test_slots;
         Kokkos::parallel_for("gpu_let_certify_closes", LetNativeRange(ex, 0, end),
             KOKKOS_LAMBDA(int i) {select.certify_close(i);});
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(let_native_check_error("gpu_let_certify_closes")) {return 0;}
         const double t_order = my_second();
         out->cert_s = timediff(t_cert, t_order);
@@ -1902,7 +1928,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         let_native_read(ex, replay.data(), d_replay, replay.size());
         let_native_read(ex, run_tests.data(), d_tests, run_tests.size());
         let_native_read(ex, &diag, d_diag, 1);
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(let_native_check_error("gpu_let_root_offsets")) {return 0;}
         for(int r = 0; r < nruns; ++r) {
             for(int lane = 0; lane < gpu_let_test_stripes; ++lane) {
@@ -2010,7 +2036,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
                 });
         }
         let_native_read(ex, &projection_failed, d_failed, 1);
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(let_native_check_error("gpu_let_place_level") || projection_failed) {return 0;}
         if(direct) {buffers.keep(d_selections, d_packed_headers, d_failed);}
         const double t_encode = my_second();
@@ -2057,7 +2083,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         });
         let_native_read(ex, peer.data(), d_peer, peer.size());
         let_native_read(ex, &projection_failed, d_failed, 1);
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(let_native_check_error("gpu_let_native_classify") || projection_failed) {return 0;}
 
         size_t stream_bytes = 0;
@@ -2131,7 +2157,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             let_native_read(ex, plan.chunks.data(), d_chunks, plan.chunks.size());
             let_native_read(ex, plan.headers.data(), d_packed_headers, headers);
             let_native_read(ex, &projection_failed, d_failed, 1);
-            ex.fence(g_lbl_let_cover_fence);
+            let_device_wait(ex);
             if(let_native_check_error("let_chunk_ranges") || projection_failed) {return 0;}
             plan.projection = projection;
             plan.sizes = sizes;
@@ -2184,7 +2210,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             for(uint64_t i = bytes; i < (uint64_t)dst.stream.units * LET_WIRE_UNIT_BYTES; i++) {stream[i] = 0;}
         });
         let_native_read(ex, &projection_failed, d_failed, 1);
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(let_native_check_error("gpu_let_native_encode") || projection_failed) {return 0;}
         out->encode_s = timediff(t_encode, my_second());
 
@@ -2211,7 +2237,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             Kokkos::View<const unsigned char *, LetDevSpace, LetUnmanaged>(d_stream, stream_bytes));
         Kokkos::deep_copy(ex, Kokkos::View<LETSubtreeHeader *, LetPinned, LetUnmanaged>(h_headers, headers),
             Kokkos::View<const LETSubtreeHeader *, LetDevSpace, LetUnmanaged>(d_packed_headers, headers));
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         if(let_native_check_error("gpu_let_native_stage")) {return 0;}
         out->stream = let_send_stage;
         out->headers = h_headers;
@@ -2395,7 +2421,7 @@ int gpu_let_encode_window_finish(GpuLetEncodePipeline *pipeline)
 {
 #if GIZMO_GPU_LET_NATIVE_ENABLED
     try {
-        pipeline->ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(pipeline->ex);
         return !let_native_check_error("let_encode_window") && !*pipeline->failure;
     } catch(...) {
         let_dev_fence_recover(pipeline->ex, g_lbl_let_cover_recover);
@@ -2505,7 +2531,7 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
             return 1;
         }
         let_native_read(ex, &failure, failed, 1);
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         return !let_native_check_error("let_encode_window") && !failure;
     } catch(...) {
         let_dev_fence_recover(ex, g_lbl_let_cover_recover);
@@ -2554,7 +2580,7 @@ int gpu_let_direct_census(int peer, uint64_t *header_bytes, int *topology)
         });
         let_native_read(ex, header_bytes, widths.data(), stream.headers);
         let_native_read(ex, topology, records.data(), 5ULL * n);
-        ex.fence(g_lbl_let_cover_fence);
+        let_device_wait(ex);
         return !let_native_check_error("let_direct_census");
     } catch(...) {
         let_dev_fence_recover(ex, g_lbl_let_cover_recover);

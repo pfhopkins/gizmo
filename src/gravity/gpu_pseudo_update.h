@@ -263,7 +263,7 @@ struct GpuPseudoForeignSlot {
 int gpu_gather_owned_pseudo_nodes(const int *slots, GpuPseudoTopNode *host, int count);
 int gpu_gather_pseudo_top_geometry(GpuPseudoTopGeometry *host);
 int gpu_scatter_foreign_pseudo_nodes(const GpuPseudoForeignSlot *slots, const DomainNODE *moments,
-                                    int own_start, int own_count, int foreign_count
+                                    int own_start, int own_count, int foreign_count, bool defer
 #if defined(SINK_CALC_DISTANCES) || defined(SINK_PHOTONMOMENTUM)
                                     , const DomainSINK *sinks, size_t sink_count
 #endif
@@ -371,11 +371,10 @@ int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag);
 /* Re-sum ancestor topnode moments directly in SoA after the foreign pseudo
  * data is in place.  GPU builds use gpu_topnode_moment_resum_device() when
  * the required SoA fields are resident; Frontier_CPU/non-GPU/unsupported or
- * OOM cases use the exact host AoS fallback.  Returns 0 on success. */
-int gpu_topnode_moment_resum(void);
-/* GPU bottom-up level-by-level SoA resum; returns 1 when the caller should use
- * the exact host AoS fallback, and a negative value on a launched-device error. */
-int gpu_topnode_moment_resum_device(void);
+ * OOM cases use the exact host AoS fallback. Returns 0 on success, 2 for LET
+ * finalization failure, and 1 for other failures. */
+int gpu_topnode_moment_resum(long *root_count = nullptr, bool finalize = false);
+int gpu_pseudo_publication_drain();
 
 #ifdef __cplusplus
 }

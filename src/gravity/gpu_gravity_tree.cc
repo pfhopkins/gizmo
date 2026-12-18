@@ -31,6 +31,8 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
+#include "gpu_peano_walk.h"
+#include "treebuild_reuse.h"
 #include "gpu_let_pack.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "gpu_topology_build.h"      /* gpu_topology_writeback_to_aos: the lease's direct-writeback fallback */
@@ -54,6 +56,16 @@ static Vec3<MyFloat> *g_seed_center_host_ = NULL;
 static MyFloat *g_seed_len_host_ = NULL;
 static integertime *g_seed_ti_host_ = NULL;
 static size_t g_seed_host_cap_ = 0;
+static GpuTreeTopologySeed *g_seed_device;
+static uint64_t g_seed_skeleton;
+static int g_seed_topnodes, g_seed_leaves;
+
+static void release_relative_seed()
+{
+    if(g_seed_device) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_seed_device);}
+    g_seed_device = nullptr;
+    g_seed_skeleton = 0;
+}
 
 /* SoA node-geometry drift-freshness stamp.  The SoA node centers/len are
  * drift-refreshed to a given Ti by gpu_force_drift_nodes; this stamp records
@@ -1079,6 +1091,18 @@ extern "C" int gpu_gravity_tree_read_node_soa(int no, struct gpu_tree_node_view_
 
 void gpu_force_kick_trim_children(int n);
 
+extern "C" int gpu_gravity_tree_trim_top_seed()
+{
+    if(!g_seed_device) {return 0;}
+    release_relative_seed();
+    return 1;
+}
+
+extern "C" int gpu_gravity_tree_read_root_count(long *count)
+{
+    return !soa_.N_part || !gizmo_gpu_copy_from_device_staged(count, soa_.N_part, sizeof(*count));
+}
+
 extern "C" void gpu_gravity_tree_release(void)
 {
     gpu_force_kick_trim_children(0);
@@ -1087,6 +1111,7 @@ extern "C" void gpu_gravity_tree_release(void)
     if(g_node_view_dev) {gizmo_gpu_free_device(g_node_view_dev); g_node_view_dev = NULL;}
     free_arrays_();   /* invalidates the drift stamp (SSOT inside free_arrays_) */
     gpu_gravity_tree_seed_host_release_();
+    release_relative_seed();
     soa_capacity_ = 0;
     soa_valid_    = 0;
     gpu_force_drift_release();
@@ -1212,9 +1237,9 @@ extern "C" int gpu_gravity_tree_mirror_slot(int no)
  * If the SoA hasn't been allocated yet (first acquire after a fresh
  * allocation), set up minimal scaffolding so the buffer exists.  Otherwise
  * just refresh the contents from current AoS. */
-extern "C" void gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed)
+extern "C" int gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed, uint64_t skeleton)
 {
-    if(n <= 0) {return;}
+    if(n <= 0) {return 0;}
     host_aos_forget_();   /* a new tree: the previous tree's unwritten-AoS record no longer describes anything */
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
@@ -1230,6 +1255,7 @@ extern "C" void gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed)
     if(AllocatedForeignNodes > 0) {cap += AllocatedForeignNodes;}
     const int need_suns = tree_soa_suns_cap_for(cap);
     if(soa_capacity_ < cap || soa_suns_cap_ < need_suns || !soa_.suns_backup || soa_.foreign_leaf_cap < AllocatedForeignNodes) {
+        release_relative_seed();
         free_arrays_();
         int new_suns_cap = 0;
         int ok = alloc_arrays_(cap, /*quiet=*/(AllocatedForeignNodes > 0) ? 1 : 0, &new_suns_cap);
@@ -1242,7 +1268,7 @@ extern "C" void gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed)
             cap = local_cap;
             ok = alloc_arrays_(cap, 0, &new_suns_cap);
         }
-        if(!ok) {free_arrays_(); endrun(913401); soa_capacity_ = 0; soa_suns_cap_ = 0; soa_valid_ = 0; return;}  /* soft bad-stop: leave SoA invalid before the suns_backup seed reads NULL; drains at next poll */
+        if(!ok) {free_arrays_(); endrun(913401); soa_capacity_ = 0; soa_suns_cap_ = 0; soa_valid_ = 0; return 0;}  /* soft bad-stop: leave SoA invalid before the suns_backup seed reads NULL; drains at next poll */
         soa_capacity_ = cap;
         soa_suns_cap_ = new_suns_cap;
     }
@@ -1253,9 +1279,61 @@ extern "C" void gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed)
      * migration.  Pack once on the host and upload all four fields together;
      * allocation/copy failure falls through to the established kernel path. */
     const int use_host_seed = !gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_default_space_is_host();
+    const bool seed_cache_allowed = seed && skeleton && n >= 2048 && GizmoRanksPerGpu > 0 &&
+                                    !gizmo_gpu_default_space_is_host();
+    const bool hit = seed_cache_allowed && g_seed_skeleton == skeleton &&
+                     g_seed_topnodes == NTopnodes && g_seed_leaves == NTopleaves;
+    if(g_seed_device && !hit) {release_relative_seed();}
+    if(seed_cache_allowed) {
+        if(!hit) {
+            const size_t bytes = size_t(n) * sizeof(*seed);
+            // Include allocation overhead. Free the old seed before reserving its replacement.
+            const size_t reserved = bytes + 4096;
+            if(reserved <= (128ULL << 20) / size_t(GizmoRanksPerGpu) && gizmo_gpu_let_hbm_fits(reserved)) {
+                try {
+                    g_seed_device = static_cast<GpuTreeTopologySeed *>(
+                        Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>("relative_top_tree_seed", bytes));
+                } catch(const std::exception &) {}
+                if(g_seed_device && gizmo_gpu_copy_to_device_staged(g_seed_device, seed, bytes)) {
+                    g_seed_skeleton = skeleton;
+                    g_seed_topnodes = NTopnodes;
+                    g_seed_leaves = NTopleaves;
+                } else {
+                    release_relative_seed();
+                    if(gizmo_controlled_stop_local_reason()) {soa_valid_ = 0; return 0;}
+                }
+            }
+        }
+        if(g_seed_device) {
+            const auto *rows = g_seed_device;
+            const auto *owners = gpu_peano_walk_domain_task();
+            const int base = All.TreeNodeIndexBase, pseudo_base = base + MaxNodes + MaxForeignNodes;
+            const int rank = ThisTask;
+            const integertime ti = All.Ti_Current;
+            const auto tree = soa_;
+            try {
+                Kokkos::parallel_for("seed_relative_top_tree", n, KOKKOS_LAMBDA(int k) {
+                    treebuild_apply_seed(rows[k], tree, k, ti, owners, rank, base, pseudo_base);
+                });
+                Kokkos::fence("seed_relative_top_tree");
+            } catch(const std::exception &) {
+                try {Kokkos::fence("seed_relative_top_tree_recover");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(913401, "seed_relative_top_tree: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+                release_relative_seed();
+                soa_valid_ = 0;
+                endrun(913401);
+                return 0;
+            }
+            if(gizmo_gpu_check_last_error("seed_relative_top_tree", n)) {soa_valid_ = 0; endrun(913401); return 0;}
+            return hit;
+        }
+    }
     if(seed || use_host_seed) {
         if(!gpu_gravity_tree_seed_host_ensure_(n)) {
-            if(seed) {soa_valid_ = 0; endrun(913401); return;}
+            if(seed) {soa_valid_ = 0; endrun(913401); return 0;}
         } else {
             const int base = All.TreeNodeIndexBase;
             const integertime ti = All.Ti_Current;
@@ -1297,8 +1375,8 @@ extern "C" void gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed)
                 {soa_.len, g_seed_len_host_, (size_t)n * sizeof(MyFloat)},
                 {soa_.node_ti, g_seed_ti_host_, (size_t)n * sizeof(integertime)}
             };
-            if(gizmo_gpu_copy_to_device_staged_batch(regions, 4)) {return;}
-            if(seed) {soa_valid_ = 0; endrun(913401); return;}
+            if(gizmo_gpu_copy_to_device_staged_batch(regions, 4)) {return 0;}
+            if(seed) {soa_valid_ = 0; endrun(913401); return 0;}
         }
     }
 
@@ -1321,6 +1399,7 @@ extern "C" void gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed)
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("seed_topnode_geom", n);
+    return 0;
 }
 
 
