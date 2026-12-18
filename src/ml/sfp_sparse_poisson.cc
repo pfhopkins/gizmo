@@ -67,10 +67,11 @@ constexpr int    SPP_HALO_MIN_POP  = 256;
 constexpr int    SPP_HALO_MAX_CLUST = 4;
 #endif
 constexpr int    SPP_N_PARAMS      = 19;    /* curl-free degree 1..3 potential psi(u) */
-constexpr int    SPP_MIN_POP       = 64;    /* minimum active targets per sparse cube */
-constexpr int    SPP_GAS_AGS_MIN_POP = 48;  /* minimum active adaptive-gas cells per L0(2h) cube (32 anch + >=16 saved) */
-constexpr int    SPP_N_LEVELS      = 9;     /* dx = {2, 4, 8, 16, 32, 64, 128, 256, 512} * h_soft */
-constexpr double SPP_BASE_MULT     = 2.0;   /* L0_sparse = 2.0 * h_soft */
+constexpr int    SPP_MIN_POP       = 64;    /* minimum active targets per sparse cube (dx >= 2*h_soft) */
+constexpr int    SPP_DENSE_MIN_POP = 48;    /* minimum active targets per dense-core cube (dx <= 1*h_soft: 32 anch + >=16 saved) */
+constexpr int    SPP_GAS_AGS_MIN_POP = 48;  /* minimum active adaptive-gas cells per AGS cube (32 anch + >=16 saved) */
+constexpr int    SPP_N_LEVELS      = 11;    /* dx = {0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512} * h_soft */
+constexpr double SPP_BASE_MULT     = 0.5;   /* L0_sparse = 0.5 * h_soft (bridges L0=0.20*h -> 2*h gap) */
 constexpr double SPP_RIDGE_LO      = 1.0e-6;
 constexpr double SPP_RIDGE_HI      = 1.0;
 constexpr int    SPP_N_IRLS        = 8;
@@ -174,7 +175,8 @@ static inline double spp_particle_h(int i)
 
 /* Host fallback octree clump veto (used when GPU tree SoA is not current at All.Ti_Current). */
 static bool octree_has_compact_clump_host(const Vec3<double> &ctr, double dx,
-                                          double m_active_cube, double m_med, double h_target)
+                                          double m_active_cube, double m_med, double h_target,
+                                          int max_visits = 2048)
 {
     if(!Nodes || !Nextnode || !Extnodes || All.TreeNodeIndexBase <= 0) {return true;}
     const int treeBase   = All.TreeNodeIndexBase;
@@ -184,7 +186,7 @@ static bool octree_has_compact_clump_host(const Vec3<double> &ctr, double dx,
     const int foreignEnd = foreignBeg + AllocatedForeignNodes;
     const double half_q = 0.55 * dx;
     const double m_min_clump = 8.0 * m_med;
-    const double len_min = std::max(0.04 * dx, 0.75 * h_target);
+    const double len_min = std::max(0.04 * dx, std::min(0.75 * h_target, 0.15 * dx));
     const double len_max = 0.35 * dx;
 
     double rho_parent = m_active_cube / (dx * dx * dx);
@@ -193,7 +195,7 @@ static bool octree_has_compact_clump_host(const Vec3<double> &ctr, double dx,
 
     int no = treeBase;
     int visits = 0;
-    while(no >= 0 && visits < 2048) {
+    while(no >= 0 && visits < max_visits) {
         visits++;
         if(no < treeBase) {
             if(no >= treeSlots) {return true;}
@@ -206,12 +208,14 @@ static bool octree_has_compact_clump_host(const Vec3<double> &ctr, double dx,
         const struct NODE *nd = &Nodes[no];
         const double nlen = (double)nd->len;
         double pad_len = 0.0;
+        double dt_drift = 0.0;
         if(nd->Ti_current != All.Ti_Current) {
-            const double dt_drift = (All.ComovingIntegrationOn)
-                ? get_drift_factor(nd->Ti_current, All.Ti_Current, 0, 0)
+            dt_drift = (All.ComovingIntegrationOn)
+                ? get_drift_factor_undilated(nd->Ti_current, All.Ti_Current)
                 : ((double)(All.Ti_Current - nd->Ti_current) * All.Timebase_interval);
             if(!(dt_drift >= 0.0) || !std::isfinite(dt_drift)) {return true;}
-            pad_len = 2.0 * (double)Extnodes[no].vmax * dt_drift;
+            pad_len = TREE_NODE_WIDENING_DELTA((double)Extnodes[no].vmax, dt_drift);
+            if(!motion_bound_widening_is_valid(pad_len)) {return true;}
         }
         const double eff_hlen = 0.5 * (nlen + pad_len);
         const Vec3<double> d = spp_min_image(Vec3<double>{(double)nd->center[0],
@@ -406,8 +410,18 @@ static inline bool spp_key_less(const SppKeyIdx &a, const SppKeyIdx &b)
     return a.pidx < b.pidx;
 }
 
-/* S0-12: Exact zero-collision O(N) 6-pass 11-bit LSD radix sort over packed (tag, ix, iy, iz)
- * when all 3 coordinate spans fit in 14 bits (< 16384); falls back to ml_parallel_sort otherwise. */
+static inline int spp_bit_width_u64(uint64_t span)
+{
+    int bits = 0;
+    while(span > 0ULL) {span >>= 1; bits++;}
+    return bits;
+}
+
+/* Zero-collision dynamic-width 11-bit LSD radix sort (OpenMP-parallelized in a single
+ * parallel region partitioned by actual omp_get_num_threads()) over packed
+ * (tag, ix, iy, iz[, pidx]): linear O(N) radix passes over packed keys, with an exact
+ * equal-cell pidx tie-sort pass whenever pidx bits do not fit alongside key_bits in 64 bits.
+ * Uses unsigned two's-complement span arithmetic to avoid signed overflow. */
 static void spp_sort_keys(std::vector<SppKeyIdx> &keys)
 {
     const size_t n = keys.size();
@@ -418,65 +432,177 @@ static void spp_sort_keys(std::vector<SppKeyIdx> &keys)
     int64_t ix_min = keys[0].ix, ix_max = keys[0].ix;
     int64_t iy_min = keys[0].iy, iy_max = keys[0].iy;
     int64_t iz_min = keys[0].iz, iz_max = keys[0].iz;
-    bool tag_ok = (keys[0].tag >= 0 && keys[0].tag < (1 << 20));
-    for(size_t i = 1; i < n; i++) {
+    int     t_min  = keys[0].tag, t_max = keys[0].tag;
+    int     p_min  = keys[0].pidx, p_max = keys[0].pidx;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:ix_min,iy_min,iz_min,t_min,p_min) reduction(max:ix_max,iy_max,iz_max,t_max,p_max) if(n >= 16384)
+#endif
+    for(size_t i = 0; i < n; i++) {
         const SppKeyIdx &k = keys[i];
-        if(k.ix < ix_min) {ix_min = k.ix;} else if(k.ix > ix_max) {ix_max = k.ix;}
-        if(k.iy < iy_min) {iy_min = k.iy;} else if(k.iy > iy_max) {iy_max = k.iy;}
-        if(k.iz < iz_min) {iz_min = k.iz;} else if(k.iz > iz_max) {iz_max = k.iz;}
-        if(k.tag < 0 || k.tag >= (1 << 20)) {tag_ok = false;}
+        if(k.ix < ix_min) {ix_min = k.ix;}
+        if(k.ix > ix_max) {ix_max = k.ix;}
+        if(k.iy < iy_min) {iy_min = k.iy;}
+        if(k.iy > iy_max) {iy_max = k.iy;}
+        if(k.iz < iz_min) {iz_min = k.iz;}
+        if(k.iz > iz_max) {iz_max = k.iz;}
+        if(k.tag < t_min) {t_min = k.tag;}
+        if(k.tag > t_max) {t_max = k.tag;}
+        if(k.pidx < p_min) {p_min = k.pidx;}
+        if(k.pidx > p_max) {p_max = k.pidx;}
     }
-    if(!tag_ok ||
-       (uint64_t)(ix_max - ix_min) >= 16384ULL ||
-       (uint64_t)(iy_max - iy_min) >= 16384ULL ||
-       (uint64_t)(iz_max - iz_min) >= 16384ULL) {
+    const uint64_t ux_min = (uint64_t)ix_min, sx = (uint64_t)ix_max - ux_min;
+    const uint64_t uy_min = (uint64_t)iy_min, sy = (uint64_t)iy_max - uy_min;
+    const uint64_t uz_min = (uint64_t)iz_min, sz = (uint64_t)iz_max - uz_min;
+    const uint64_t ut_min = (uint64_t)(int64_t)t_min, st = (uint64_t)(int64_t)t_max - ut_min;
+    const uint64_t up_min = (uint64_t)(int64_t)p_min, sp = (uint64_t)(int64_t)p_max - up_min;
+    const int bx = spp_bit_width_u64(sx);
+    const int by = spp_bit_width_u64(sy);
+    const int bz = spp_bit_width_u64(sz);
+    const int bt = spp_bit_width_u64(st);
+    const int bp = spp_bit_width_u64(sp);
+    const int key_bits = bt + bx + by + bz;
+    if(key_bits > 64) {
         ml_parallel_sort(keys, spp_key_less);
         return;
     }
+    const bool pack_pidx = (key_bits + bp <= 64);
+    const int total_bits = pack_pidx ? (key_bits + bp) : key_bits;
+    if(total_bits == 0) {return;}
+    const int sh_z = pack_pidx ? bp : 0;
+    const int sh_y = sh_z + bz;
+    const int sh_x = sh_y + by;
+    const int sh_t = sh_x + bx;
     struct KeyIdx64 { uint64_t key; uint32_t idx; };
     static std::vector<KeyIdx64> buf_a, buf_b;
     static std::vector<SppKeyIdx> tmp_keys;
     buf_a.resize(n);
     buf_b.resize(n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n >= 16384)
+#endif
     for(size_t i = 0; i < n; i++) {
         const SppKeyIdx &k = keys[i];
-        const uint64_t pk = ((uint64_t)(uint32_t)k.tag << 42)
-                          | ((uint64_t)(k.ix - ix_min) << 28)
-                          | ((uint64_t)(k.iy - iy_min) << 14)
-                          |  (uint64_t)(k.iz - iz_min);
+        const uint64_t pk = (bt ? (((uint64_t)(int64_t)k.tag - ut_min) << sh_t) : 0ULL)
+                          | (bx ? (((uint64_t)k.ix - ux_min) << sh_x) : 0ULL)
+                          | (by ? (((uint64_t)k.iy - uy_min) << sh_y) : 0ULL)
+                          | (bz ? (((uint64_t)k.iz - uz_min) << sh_z) : 0ULL)
+                          | ((pack_pidx && bp) ? ((uint64_t)(int64_t)k.pidx - up_min) : 0ULL);
         buf_a[i] = KeyIdx64{pk, (uint32_t)i};
     }
     constexpr int RADIX_BITS = 11;
     constexpr int RADIX_SIZE = 1 << RADIX_BITS;
     constexpr uint64_t RADIX_MASK = (uint64_t)(RADIX_SIZE - 1);
-    uint32_t counts[RADIX_SIZE];
-    KeyIdx64 *src = buf_a.data();
-    KeyIdx64 *dst = buf_b.data();
-    for(int shift = 0; shift < 62; shift += RADIX_BITS) {
-        memset(counts, 0, sizeof(counts));
-        const uint32_t first_d = (uint32_t)((src[0].key >> shift) & RADIX_MASK);
-        bool all_same = true;
-        for(size_t i = 0; i < n; i++) {
-            const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
-            counts[d]++;
-            if(d != first_d) {all_same = false;}
+    KeyIdx64 *final_src = buf_a.data();
+#ifdef _OPENMP
+    const int req_thr = (n >= 32768) ? std::min(omp_get_max_threads(), 8) : 1;
+#else
+    const int req_thr = 1;
+#endif
+    static std::vector<uint32_t> thr_hist;
+    static std::vector<int> thr_diff;
+    if(req_thr > 1) {
+        thr_hist.resize((size_t)req_thr * RADIX_SIZE);
+        thr_diff.resize((size_t)req_thr);
+    }
+    if(req_thr == 1) {
+        KeyIdx64 *src = buf_a.data();
+        KeyIdx64 *dst = buf_b.data();
+        uint32_t counts[RADIX_SIZE];
+        for(int shift = 0; shift < total_bits; shift += RADIX_BITS) {
+            memset(counts, 0, sizeof(counts));
+            const uint32_t first_d = (uint32_t)((src[0].key >> shift) & RADIX_MASK);
+            bool all_same = true;
+            for(size_t i = 0; i < n; i++) {
+                const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
+                counts[d]++;
+                if(d != first_d) {all_same = false;}
+            }
+            if(all_same) {continue;}
+            uint32_t off = 0;
+            for(int b = 0; b < RADIX_SIZE; b++) {
+                const uint32_t c = counts[b];
+                counts[b] = off;
+                off += c;
+            }
+            for(size_t i = 0; i < n; i++) {
+                const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
+                dst[counts[d]++] = src[i];
+            }
+            std::swap(src, dst);
         }
-        if(all_same) {continue;}
-        uint32_t off = 0;
-        for(int b = 0; b < RADIX_SIZE; b++) {
-            const uint32_t c = counts[b];
-            counts[b] = off;
-            off += c;
+        final_src = src;
+    } else {
+#ifdef _OPENMP
+        /* Thread-local src/dst pointers + per-thread thr_diff avoid shared pointer mutation
+         * inside omp single (works around nvc++ 26.9 -fopenmp register-caching miscompile). */
+        KeyIdx64 * const pa = buf_a.data();
+        KeyIdx64 * const pb = buf_b.data();
+#pragma omp parallel num_threads(req_thr)
+        {
+            const int tid = omp_get_thread_num();
+            const int nt  = omp_get_num_threads();
+            const size_t beg = (n * (size_t)tid) / (size_t)nt;
+            const size_t end = (n * (size_t)(tid + 1)) / (size_t)nt;
+            uint32_t *h = thr_hist.data() + (size_t)tid * RADIX_SIZE;
+            KeyIdx64 *src = pa;
+            KeyIdx64 *dst = pb;
+            for(int shift = 0; shift < total_bits; shift += RADIX_BITS) {
+                const uint32_t first_d = (uint32_t)((src[0].key >> shift) & RADIX_MASK);
+                memset(h, 0, (size_t)RADIX_SIZE * sizeof(uint32_t));
+                int ldiff = 0;
+                for(size_t i = beg; i < end; i++) {
+                    const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
+                    h[d]++;
+                    if(d != first_d) {ldiff = 1;}
+                }
+                thr_diff[tid] = ldiff;
+#pragma omp barrier
+                int any_diff_loc = 0;
+                for(int t = 0; t < nt; t++) {any_diff_loc |= thr_diff[t];}
+#pragma omp barrier
+                if(!any_diff_loc) {continue;}
+#pragma omp single
+                {
+                    uint32_t off = 0;
+                    for(int b = 0; b < RADIX_SIZE; b++) {
+                        for(int t = 0; t < nt; t++) {
+                            uint32_t &c = thr_hist[(size_t)t * RADIX_SIZE + b];
+                            const uint32_t v = c;
+                            c = off;
+                            off += v;
+                        }
+                    }
+                }
+                for(size_t i = beg; i < end; i++) {
+                    const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
+                    dst[h[d]++] = src[i];
+                }
+#pragma omp barrier
+                std::swap(src, dst);
+            }
+            if(tid == 0) {final_src = src;}
         }
-        for(size_t i = 0; i < n; i++) {
-            const uint32_t d = (uint32_t)((src[i].key >> shift) & RADIX_MASK);
-            dst[counts[d]++] = src[i];
-        }
-        std::swap(src, dst);
+#endif
     }
     tmp_keys.resize(n);
-    for(size_t i = 0; i < n; i++) {tmp_keys[i] = keys[src[i].idx];}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n >= 16384)
+#endif
+    for(size_t i = 0; i < n; i++) {tmp_keys[i] = keys[final_src[i].idx];}
     keys.swap(tmp_keys);
+    if(!pack_pidx) {
+        size_t s = 0;
+        while(s < n) {
+            size_t e = s + 1;
+            while(e < n && keys[s].tag == keys[e].tag && keys[s].ix == keys[e].ix &&
+                  keys[s].iy == keys[e].iy && keys[s].iz == keys[e].iz) {e++;}
+            if(e - s > 1) {
+                std::sort(keys.begin() + s, keys.begin() + e,
+                          [](const SppKeyIdx &a, const SppKeyIdx &b) { return a.pidx < b.pidx; });
+            }
+            s = e;
+        }
+    }
 }
 
 static inline bool spp_key_same(const SppKeyIdx &a, const SppKeyIdx &b)
@@ -941,8 +1067,12 @@ static void print_spp_summary(void)
         if(glob[1] > 0) {
             printf("GRAVITY_SFP_SPARSE_%s levels(acc/rej):", SPP_SHADOW_ONLY ? "SHADOW" : "POISSON");
             for(int l = 0; l < SPP_N_LEVELS; l++) {
-                printf(" L%d(%.0fh)=%lld/%lld", l, SPP_BASE_MULT * (double)(1 << l),
-                       glob[N_BASE + l], glob[N_BASE + SPP_N_LEVELS + l]);
+                const double lm = SPP_BASE_MULT * (double)(1 << l);
+                if(lm < 1.0) {
+                    printf(" L%d(%.1fh)=%lld/%lld", l, lm, glob[N_BASE + l], glob[N_BASE + SPP_N_LEVELS + l]);
+                } else {
+                    printf(" L%d(%.0fh)=%lld/%lld", l, lm, glob[N_BASE + l], glob[N_BASE + SPP_N_LEVELS + l]);
+                }
             }
             printf("\n");
         }
@@ -1058,7 +1188,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     print_startup_banner_once("INACTIVE (BOX_SHEARING)");
     return;
 #endif
-    print_startup_banner_once("ACTIVE (Kokkos device Ridge-Phi_3, K=24+8, octree+8x8x8 pre-gate, levels 2h..512h)");
+    print_startup_banner_once("ACTIVE (Kokkos device Ridge-Phi_3, K=24+8, octree+8x8x8 pre-gate, levels 0.5h..512h)");
 
     if(All.NumCurrentTiStep == 0) {spp_tcache_clear_all(); return;}
     const double t0 = my_second();
@@ -1210,15 +1340,27 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
         if(dx0 > 0.25 * All.Asmth[pm_reg]) {g_keys[ci].pidx = -1; any_dropped++; continue;}
 #endif
         if(All.BoxSize > 0.0 && dx0 > 0.25 * All.BoxSize) {g_keys[ci].pidx = -1; any_dropped++; continue;}
+        const double fx = floor(P[pidx].Pos[0] / dx0);
+        const double fy = floor(P[pidx].Pos[1] / dx0);
+        const double fz = floor(P[pidx].Pos[2] / dx0);
+        constexpr double kMaxI64Coord = 9.0e18; /* strictly inside [-2^63, 2^63) */
+        if(!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz) ||
+           fx < -kMaxI64Coord || fx > kMaxI64Coord ||
+           fy < -kMaxI64Coord || fy > kMaxI64Coord ||
+           fz < -kMaxI64Coord || fz > kMaxI64Coord) {
+            g_keys[ci].pidx = -1;
+            any_dropped++;
+            continue;
+        }
         if(pt >= 0 && pt < 6) {present_types |= (1u << pt);}
         SppKeyIdx k;
         k.pidx   = pidx;
         k.pm_reg = pm_reg;
         k.tag    = (((pt << 1) | pm_reg) << 16) | (qh & 0xFFFF);
         k.dx     = dx0;
-        k.ix     = (int64_t)floor(P[pidx].Pos[0] / dx0);
-        k.iy     = (int64_t)floor(P[pidx].Pos[1] / dx0);
-        k.iz     = (int64_t)floor(P[pidx].Pos[2] / dx0);
+        k.ix     = (int64_t)fx;
+        k.iy     = (int64_t)fy;
+        k.iz     = (int64_t)fz;
         g_keys[ci] = k;
     }
     if(any_dropped) {
@@ -1256,15 +1398,16 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
     const bool probe_step = (((g_sel_calls + 1) & 63) == 0);
     const long long probe_epoch = (g_sel_calls + 1) >> 6;
 
-    const int min_fresh_global = grav_patch_gas_uses_ags_near_split ? SPP_GAS_AGS_MIN_POP : SPP_MIN_POP;
+    const int min_fresh_global = std::min(SPP_DENSE_MIN_POP, grav_patch_gas_uses_ags_near_split ? SPP_GAS_AGS_MIN_POP : SPP_MIN_POP);
     const int min_global_pop = has_s1_tcache ? SPP_TCACHE_MIN_POP : min_fresh_global;
+    /* Exact current-step dense-core gating: enter sub-softening 0.5h/1.0h levels only when L0
+     * already detected dense softened cores on this rank on this step (or cached cubes exist);
+     * otherwise start at 2.0h (matching baseline levels) with zero cross-step suppression. */
+    const int start_lvl = (l0_active || (has_s1_tcache && ((g_s1_tcache_lvl_mask & 0x3u) != 0u))) ? 0 : 2;
     int key_lvl = 0;
-    for(int lvl = 0; lvl < SPP_N_LEVELS && (int)g_keys.size() >= min_global_pop; lvl++) {
+    for(int lvl = start_lvl; lvl < SPP_N_LEVELS && (int)g_keys.size() >= min_global_pop; lvl++) {
         const bool lvl_has_tc = has_s1_tcache && ((g_s1_tcache_lvl_mask & (1u << lvl)) != 0u);
         if(!allow_fresh_s1 && !lvl_has_tc) {continue;}
-        /* Exact zero-approximation skip: on non-probe steps, if every particle type present
-         * in g_keys is already EMA-throttled at this level and no cached cubes exist at this level,
-         * skip both coordinate re-binning and sorting. */
         if(!lvl_has_tc && !probe_step && present_types != 0) {
             bool all_throttled = true;
             for(int pt = 0; pt < 6; pt++) {
@@ -1344,7 +1487,8 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 s = e;
                 continue;
             }
-            const int min_pop = (grav_patch_gas_uses_ags_near_split && ptype == 0) ? SPP_GAS_AGS_MIN_POP : SPP_MIN_POP;
+            const int min_pop = (grav_patch_gas_uses_ags_near_split && ptype == 0) ? SPP_GAS_AGS_MIN_POP
+                              : ((lvl <= 1) ? SPP_DENSE_MIN_POP : SPP_MIN_POP);
             if(n_pop < min_pop) {
                 for(size_t j = s; j < e; j++) {g_left.push_back(g_keys[j]);}
                 s = e;
@@ -1355,7 +1499,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
              * right next to a sink (which fail the exact post-walk 4*dx sink gate and cause fallbacks). */
             {
                 const double ds0 = P[g_keys[s].pidx].Min_Distance_to_Sink;
-                if(ds0 > 0.0 && spp_has_real_sink_dev(ds0) && ds0 <= 3.2 * g_keys[s].dx) {
+                if(ds0 > 0.0 && spp_has_real_sink_dev(ds0) && ds0 <= 4.5 * g_keys[s].dx) {
                     s = e;
                     continue;
                 }
@@ -1439,6 +1583,8 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 rej_3d_out  = (eig_ratio < SPP_MIN_EIG_3D);
             };
 
+            /* Single shared visit-budget policy across host & device clump vetoes. */
+            const int max_oct_visits = (!tree_all_current && l0_active) ? 6144 : 2048;
             int any_oct_active = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) reduction(|:any_oct_active) if(n_runs >= 8)
@@ -1467,7 +1613,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     any_oct_active |= q.active;
                 } else {
                     co.rej_oct = (!co.rej_vox && !co.rej_3d)
-                        ? octree_has_compact_clump_host(ctr, dx, m_active_cube, m_mean, h_target) : false;
+                        ? octree_has_compact_clump_host(ctr, dx, m_active_cube, m_mean, h_target, max_oct_visits) : false;
                 }
             }
 
@@ -1556,7 +1702,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     any_oct_active |= q.active;
                 } else {
                     tc_veto[ti] = tc_pre_rej[ti] ? 1
-                        : (octree_has_compact_clump_host(ctr_now, dx, m_active_cube, m_mean, h_target) ? 1 : 0);
+                        : (octree_has_compact_clump_host(ctr_now, dx, m_active_cube, m_mean, h_target, max_oct_visits) ? 1 : 0);
                 }
             }
 
@@ -1584,7 +1730,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 const int               *t_aux      = soa->nextnode_aux;
                 const int               *t_ftag     = soa->foreign_leaf_tag;
                 const integertime       *t_node_ti  = soa->node_ti;
-                const MyFloat           *t_vmax     = soa->vmax;
+                const MyGravFloat       *t_vmax     = soa->vmax;
                 const integertime        ti_now     = All.Ti_Current;
                 const bool               all_curr   = tree_all_current;
                 const DriftKickTableView dtab_snap  = drift_tables;
@@ -1597,7 +1743,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     const double dx = q.dx;
                     const double half_q = 0.55 * dx;
                     const double m_min_clump = 8.0 * q.m_mean;
-                    const double len_min = fmax(0.04 * dx, 0.75 * q.h_target);
+                    const double len_min = fmax(0.04 * dx, fmin(0.75 * q.h_target, 0.15 * dx));
                     const double len_max = 0.35 * dx;
 
                     double rho_parent = q.m_active_cube / (dx * dx * dx);
@@ -1607,7 +1753,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     int no = treeBase;
                     int visits = 0;
                     uint8_t veto = 0;
-                    while(no >= 0 && visits < 2048) {
+                    while(no >= 0 && visits < max_oct_visits) {
                         visits++;
                         if(no < treeBase) {
                             if(no >= treeSlots || no >= auxSize) {veto = 1; break;}
@@ -1917,13 +2063,40 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 std::sort(grp.begin(), grp.end(), [&](int lhs, int rhs) {
                     return P[hcands[lhs].pidx].OldAcc > P[hcands[rhs].pidx].OldAcc;
                 });
-                const int seed_pidx = hcands[grp[0]].pidx;
+                const int seed_ci   = grp[0];
+                const int seed_pidx = hcands[seed_ci].pidx;
                 const Vec3<double> seed_pos = P[seed_pidx].Pos;
-                const int n_core = std::max(1, ((int)grp.size() + 3) / 4);
+                const double h_soft = hcands[seed_ci].h_soft;
+                const double r_lo_cut = 0.25 * h_soft;
+                const double r_hi_cut = 2.25 * h_soft;
+
+                /* Local seed-anchored cluster neighborhood (within 4.0*h_soft of seed_pos) so
+                 * multiple clusters on the same rank never pull the center into empty space. */
+                std::vector<int> local_grp;
+                local_grp.reserve(grp.size());
+                const double r_local_nb = 4.0 * h_soft;
+                for(int ci : grp) {
+                    if(spp_min_image(P[hcands[ci].pidx].Pos, seed_pos).norm() <= r_local_nb) {
+                        local_grp.push_back(ci);
+                    }
+                }
+                auto claim_local_only = [&](const Vec3<double> &c_pos, double r_claim) {
+                    h_claimed[seed_ci] = 1;
+                    for(int ci : local_grp) {
+                        if(spp_min_image(P[hcands[ci].pidx].Pos, c_pos).norm() <= r_claim) {
+                            h_claimed[ci] = 1;
+                        }
+                    }
+                };
+                if((int)local_grp.size() < SPP_HALO_MIN_POP) {
+                    h_claimed[seed_ci] = 1;
+                    continue;
+                }
+                const int n_core = std::max(1, ((int)local_grp.size() + 3) / 4);
                 std::vector<double> cx, cy, cz;
                 cx.reserve(n_core); cy.reserve(n_core); cz.reserve(n_core);
                 for(int gi = 0; gi < n_core; gi++) {
-                    const int pidx = hcands[grp[gi]].pidx;
+                    const int pidx = hcands[local_grp[gi]].pidx;
                     const Vec3<double> d = spp_min_image(P[pidx].Pos, seed_pos);
                     cx.push_back(d[0]); cy.push_back(d[1]); cz.push_back(d[2]);
                 }
@@ -1932,15 +2105,13 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 std::nth_element(cy.begin(), cy.begin() + core_mid, cy.end());
                 std::nth_element(cz.begin(), cz.begin() + core_mid, cz.end());
                 Vec3<double> ctr = seed_pos + Vec3<double>{cx[core_mid], cy[core_mid], cz[core_mid]};
-                const double h_soft = hcands[grp[0]].h_soft;
 
-                /* Top-OldAcc core median avoids a binary/shell seed; use the specified
-                 * 6h -> 3h -> 1.5h shrinking-sphere median passes. */
-                double r_sh = 6.0 * h_soft;
+                /* Local shrinking-sphere median refinement (3.0h -> 1.5h -> 0.75h). */
+                double r_sh = 3.0 * h_soft;
                 for(int it = 0; it < 3; it++) {
                     std::vector<double> sx, sy, sz;
-                    sx.reserve(grp.size()); sy.reserve(grp.size()); sz.reserve(grp.size());
-                    for(int ci : grp) {
+                    sx.reserve(local_grp.size()); sy.reserve(local_grp.size()); sz.reserve(local_grp.size());
+                    for(int ci : local_grp) {
                         const Vec3<double> d = spp_min_image(P[hcands[ci].pidx].Pos, ctr);
                         if(d.norm() <= r_sh) {sx.push_back(d[0]); sy.push_back(d[1]); sz.push_back(d[2]);}
                     }
@@ -1953,13 +2124,22 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     r_sh *= 0.5;
                 }
 
-                /* Collect halo shell [0.25*h_soft, 4.5*h_soft] */
-                const double r_lo_cut = 0.25 * h_soft;
-                const double r_hi_cut = 4.50 * h_soft;
+#ifdef SINK_CALC_DISTANCES
+                /* Pre-filter clusters near sinks before masking to eliminate giant sink fallbacks. */
+                {
+                    const double ds_seed = P[seed_pidx].Min_Distance_to_Sink;
+                    if(ds_seed > 0.0 && spp_has_real_sink_dev(ds_seed) && ds_seed <= 8.5 * r_hi_cut) {
+                        claim_local_only(ctr, r_hi_cut);
+                        continue;
+                    }
+                }
+#endif
+
+                /* Collect halo shell [0.25*h_soft, 2.25*h_soft] */
                 std::vector<std::pair<double, int>> shell;
-                shell.reserve(grp.size());
+                shell.reserve(local_grp.size());
                 double r_min_obs = 1.0e300, r_max_obs = 0.0;
-                for(int ci : grp) {
+                for(int ci : local_grp) {
                     const double r = spp_min_image(P[hcands[ci].pidx].Pos, ctr).norm();
                     if(r >= r_lo_cut && r <= r_hi_cut) {
                         shell.push_back({r, ci});
@@ -1968,7 +2148,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     }
                 }
                 if((int)shell.size() < SPP_HALO_MIN_POP || !(r_max_obs > 1.5 * r_min_obs)) {
-                    for(int ci : grp) {h_claimed[ci] = 1;}
+                    claim_local_only(ctr, r_hi_cut);
                     continue;
                 }
 
@@ -1990,7 +2170,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 }
                 for(int rb = 0; rb < 10; rb++) {if(bin_counts[rb] >= 2) {populated_bins++;}}
                 if(populated_bins < 6 || n_sh < SPP_HALO_N_ANCH) {
-                    for(int ci : grp) {h_claimed[ci] = 1;}
+                    claim_local_only(ctr, r_hi_cut);
                     continue;
                 }
 
@@ -2002,8 +2182,8 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                 hp.tag   = best_tag;
                 double m_v[3] = {0.0, 0.0, 0.0};
                 double m_sum = 0.0;
-                for(int ci : grp) {
-                    const int pidx = hcands[ci].pidx;
+                for(const auto &sh_it : shell) {
+                    const int pidx = hcands[sh_it.second].pidx;
                     const double m = std::max(0.0, (double)P[pidx].Mass);
                     m_sum += m;
                     for(int d = 0; d < 3; d++) {m_v[d] += m * (double)P[pidx].Vel[d];}
@@ -2081,7 +2261,7 @@ void ml_sfp_sparse_select(const std::vector<int> &candidates, unsigned char *pro
                     }
                     g_halo_patches.push_back(std::move(hp));
                 } else {
-                    for(int ci : grp) {h_claimed[ci] = 1;}
+                    claim_local_only(ctr, r_hi_cut);
                 }
             }
         }
@@ -3702,7 +3882,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                 (void)dphi_j0;
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-                if(ent.jerk_ok) {
+                {
                     const double dv[3] = {P[idx].Vel[0] - ent.v_bar[0], P[idx].Vel[1] - ent.v_bar[1], P[idx].Vel[2] - ent.v_bar[2]};
                     const double Tv[3] = {
                         tp[0]*dv[0] + tp[3]*dv[1] + tp[4]*dv[2],
@@ -3710,8 +3890,6 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                         tp[4]*dv[0] + tp[5]*dv[1] + tp[2]*dv[2]
                     };
                     P[idx].GravJerk = Vec3<double>{ent.j_coef[0][0] + Tv[0], ent.j_coef[1][0] + Tv[1], ent.j_coef[2][0] + Tv[2]};
-                } else {
-                    P[idx].GravJerk = Vec3<double>{0.0, 0.0, 0.0};
                 }
 #endif
 #ifdef SINK_CALC_DISTANCES
@@ -3868,7 +4046,164 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
 #if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE) && !defined(HERMITE_INTEGRATION)
         double halo_a_scale = 1.0;
 #endif
-        const int n_skip = (int)hp.skipped.size();
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        const MLHaloSample *use_samps = samps;
+        const int *use_fit_idx  = hp.fit_anch;
+        const int *use_hold_idx = hp.hold_anch;
+        int use_n_fit  = SPP_HALO_N_FIT;
+        int use_n_hold = SPP_HALO_N_HOLD;
+#endif
+        const std::vector<int> *use_skipped_ptr = &hp.skipped;
+        std::vector<int> inner_skipped, outer_fallback;
+        MLHaloSample inner_samps[SPP_HALO_N_ANCH];
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        int inner_fit_idx[SPP_HALO_N_ANCH];
+        int inner_hold_idx[SPP_HALO_N_ANCH];
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+        double inner_hold_T[SPP_HALO_N_ANCH * 9];
+#endif
+        bool fit_ok = ml_halo_surrogate_fit_and_validate(samps, SPP_HALO_N_FIT, SPP_HALO_N_HOLD,
+                                                         ctr_arr, a0_est, hp.r_min, hp.r_max,
+                                                         0.025, 0.08, model,
+                                                         halo_fit_phi, SPP_MAX_PHI_REL,
+                                                         hold_T_ptr, 0.15, &fit_fail_code);
+        /* Partial inner-shell recovery reusing already-walked anchors: if outer clumps cause
+         * force/tidal holdout failure, refit on [r_min, sqrt(r_min*r_max)] strictly preserving
+         * original fit vs holdout anchor roles (zero train-on-holdout leakage) and enforcing
+         * radial + octant coverage in BOTH subsets; inner targets are synthesized while outer
+         * targets return to the fallback walk. */
+        if(!fit_ok && (fit_fail_code == 4 || fit_fail_code == 6) &&
+           hp.r_max > 1.5 * hp.r_min && (int)hp.skipped.size() >= 256) {
+            const double r_cut = sqrt(hp.r_min * hp.r_max);
+            if(r_cut > 1.35 * hp.r_min) {
+                const double inv_lr_in = 1.0 / log((1.01 * r_cut) / hp.r_min);
+                auto halo_seg = [&](double r) {
+                    const double s = log(r / hp.r_min) * inv_lr_in;
+                    const double sc = (s < 0.0) ? 0.0 : ((s > 1.0) ? 1.0 : s);
+                    int seg = (int)floor(sc * (double)ML_HALO_N_SEG);
+                    if(seg < 0) {seg = 0;}
+                    if(seg >= ML_HALO_N_SEG) {seg = ML_HALO_N_SEG - 1;}
+                    return seg;
+                };
+                int n_if = 0, n_ih = 0;
+                int fit_seg_mask = 0, fit_oct_mask = 0;
+                int hold_seg_mask = 0, hold_oct_mask = 0;
+                double r_fit_lo = 1.0e300, r_fit_hi = 0.0;
+                double r_hold_lo = 1.0e300, r_hold_hi = 0.0;
+                std::pair<double, int> in_fit_rad[SPP_HALO_N_FIT];
+                for(int k = 0; k < SPP_HALO_N_FIT; k++) {
+                    const double r = sqrt(samps[k].dx[0]*samps[k].dx[0] + samps[k].dx[1]*samps[k].dx[1] + samps[k].dx[2]*samps[k].dx[2]);
+                    if(r >= hp.r_min && r <= r_cut) {
+                        const int seg = halo_seg(r);
+                        const int oct = ((samps[k].dx[0] >= 0.0) ? 4 : 0) | ((samps[k].dx[1] >= 0.0) ? 2 : 0) | ((samps[k].dx[2] >= 0.0) ? 1 : 0);
+                        fit_seg_mask |= (1 << seg);
+                        fit_oct_mask |= (1 << oct);
+                        if(r < r_fit_lo) {r_fit_lo = r;}
+                        if(r > r_fit_hi) {r_fit_hi = r;}
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+                        inner_fit_idx[n_if] = hp.fit_anch[k];
+#endif
+                        inner_samps[n_if] = samps[k];
+                        in_fit_rad[n_if] = {r, n_if};
+                        n_if++;
+                    }
+                }
+                for(int h_k = 0; h_k < SPP_HALO_N_HOLD; h_k++) {
+                    const int k = SPP_HALO_N_FIT + h_k;
+                    const double r = sqrt(samps[k].dx[0]*samps[k].dx[0] + samps[k].dx[1]*samps[k].dx[1] + samps[k].dx[2]*samps[k].dx[2]);
+                    if(r >= hp.r_min && r <= r_cut) {
+                        const int seg = halo_seg(r);
+                        const int oct = ((samps[k].dx[0] >= 0.0) ? 4 : 0) | ((samps[k].dx[1] >= 0.0) ? 2 : 0) | ((samps[k].dx[2] >= 0.0) ? 1 : 0);
+                        hold_seg_mask |= (1 << seg);
+                        hold_oct_mask |= (1 << oct);
+                        if(r < r_hold_lo) {r_hold_lo = r;}
+                        if(r > r_hold_hi) {r_hold_hi = r;}
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+                        inner_hold_idx[n_ih] = hp.hold_anch[h_k];
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                        const int idx = hp.hold_anch[h_k];
+                        for(int r1 = 0; r1 < 3; r1++)
+                            for(int r2 = 0; r2 < 3; r2++)
+                                inner_hold_T[9 * n_ih + 3 * r1 + r2] = P[idx].tidal_tensorps[r1][r2];
+#endif
+                        inner_samps[n_if + n_ih] = samps[k];
+                        n_ih++;
+                    }
+                }
+                auto popcnt_mask = [](int m) {
+                    int c = 0;
+                    while(m) {c += (m & 1); m >>= 1;}
+                    return c;
+                };
+                /* Track exact ML_HALO_N_SEG (7) B-spline segments supported by BOTH fit and holdout
+                 * subsets; synthesize ONLY targets inside [max(r_fit_lo,r_hold_lo), min(r_fit_hi,r_hold_hi)]
+                 * whose spline segment is present in shared_seg_mask (zero interior-gap extrapolation). */
+                const double r_sup_lo = std::max(r_fit_lo, r_hold_lo);
+                const double r_sup_hi = std::min(r_fit_hi, r_hold_hi);
+                const int shared_seg_mask = (fit_seg_mask & hold_seg_mask);
+                if(n_if >= 48 && n_ih >= 12 && r_sup_hi > 1.25 * r_sup_lo &&
+                   popcnt_mask(shared_seg_mask) >= 3 &&
+                   popcnt_mask(fit_oct_mask) >= 6 && popcnt_mask(hold_oct_mask) >= 5) {
+                    std::sort(in_fit_rad, in_fit_rad + n_if);
+                    double a0_in[3] = {0.0, 0.0, 0.0};
+                    const int ob = n_if / 2, on = n_if - ob, tr_in = on / 10;
+                    bool a0_ok = true;
+                    for(int d = 0; d < 3; d++) {
+                        std::vector<double> vc;
+                        vc.reserve(on);
+                        for(int q = ob; q < n_if; q++) {vc.push_back(inner_samps[in_fit_rad[q].second].a[d]);}
+                        std::sort(vc.begin(), vc.end());
+                        double sm = 0.0;
+                        for(int q = tr_in; q < on - tr_in; q++) {sm += vc[q];}
+                        a0_in[d] = sm / (double)(on - 2 * tr_in);
+                        if(!std::isfinite(a0_in[d])) {a0_ok = false;}
+                    }
+                    int in_fail = 0;
+                    MLHaloSurrogate in_model{};
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+                    const double *in_T_ptr = inner_hold_T;
+#else
+                    const double *in_T_ptr = nullptr;
+#endif
+                    if(a0_ok && ml_halo_surrogate_fit_and_validate(inner_samps, n_if, n_ih,
+                                                                   ctr_arr, a0_in, hp.r_min, 1.01 * r_cut,
+                                                                   0.025, 0.08, in_model,
+                                                                   halo_fit_phi, SPP_MAX_PHI_REL,
+                                                                   in_T_ptr, 0.15, &in_fail) && in_model.valid) {
+                        inner_skipped.reserve(hp.skipped.size());
+                        outer_fallback.reserve(hp.skipped.size());
+                        for(int idx : hp.skipped) {
+                            const double r = spp_min_image(P[idx].Pos, hp.ctr).norm();
+                            if(r >= r_sup_lo && r <= r_sup_hi &&
+                               ((shared_seg_mask & (1 << halo_seg(r))) != 0)) {
+                                inner_skipped.push_back(idx);
+                            } else {
+                                outer_fallback.push_back(idx);
+                            }
+                        }
+                        if((int)inner_skipped.size() >= 64) {
+                            model = in_model;
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+                            use_samps = inner_samps;
+                            use_fit_idx = inner_fit_idx;
+                            use_hold_idx = inner_hold_idx;
+                            use_n_fit = n_if;
+                            use_n_hold = n_ih;
+#endif
+                            use_skipped_ptr = &inner_skipped;
+                            fit_ok = true;
+                        } else {
+                            inner_skipped.clear();
+                            outer_fallback.clear();
+                        }
+                    }
+                }
+            }
+        }
+        const std::vector<int> &use_skipped = *use_skipped_ptr;
+        const int n_skip = (int)use_skipped.size();
         std::vector<double> dx_flat;
         std::vector<double> a_out;
         std::vector<int>    ok_out;
@@ -3898,7 +4233,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
             double *T_ptr = nullptr;
 #endif
             for(int k = 0; k < n_skip; k++) {
-                const Vec3<double> d = spp_min_image(P[hp.skipped[k]].Pos, hp.ctr);
+                const Vec3<double> d = spp_min_image(P[use_skipped[k]].Pos, hp.ctr);
                 dx_flat[3 * k + 0] = d[0];
                 dx_flat[3 * k + 1] = d[1];
                 dx_flat[3 * k + 2] = d[2];
@@ -3906,31 +4241,27 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
             ml_halo_surrogate_eval_batch_device(model, dx_flat.data(), n_skip,
                                                 phi_ptr, a_out.data(), T_ptr, ok_out.data());
         };
-        if(!ml_halo_surrogate_fit_and_validate(samps, SPP_HALO_N_FIT, SPP_HALO_N_HOLD,
-                                               ctr_arr, a0_est, hp.r_min, hp.r_max,
-                                               0.025, 0.08, model,
-                                               halo_fit_phi, SPP_MAX_PHI_REL,
-                                               hold_T_ptr, 0.15, &fit_fail_code)) {
+        if(!fit_ok) {
             halo_fail_reason = (fit_fail_code == 1) ? 0 : ((fit_fail_code >= 2 && fit_fail_code <= 6) ? fit_fail_code : 3);
         } else if(model.valid) {
             for(int d = 0; d < 3; d++) {model.v_com[d] = hp.v_com[d];}
 #if defined(COMPUTE_JERK_IN_GRAVTREE) && defined(ADAPTIVE_TREEFORCE_UPDATE) && !defined(HERMITE_INTEGRATION)
             {
                 double a2s = 0.0;
-                for(int a = 0; a < SPP_HALO_N_FIT; a++) {
-                    a2s += samps[a].a[0]*samps[a].a[0] + samps[a].a[1]*samps[a].a[1] + samps[a].a[2]*samps[a].a[2];
+                for(int a = 0; a < use_n_fit; a++) {
+                    a2s += use_samps[a].a[0]*use_samps[a].a[0] + use_samps[a].a[1]*use_samps[a].a[1] + use_samps[a].a[2]*use_samps[a].a[2];
                 }
-                halo_a_scale = sqrt(std::max(a2s / (double)SPP_HALO_N_FIT, 1.0e-60));
+                halo_a_scale = sqrt(std::max(a2s / (double)use_n_fit, 1.0e-60));
             }
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
             bool jerk_ok = true;
             double AJ[4][4] = {{0.0}}, rhsJ[3][4] = {{0.0}};
             double j_rms2 = 0.0;
-            for(int a = 0; a < SPP_HALO_N_FIT && jerk_ok; a++) {
-                const int idx = hp.fit_anch[a];
+            for(int a = 0; a < use_n_fit && jerk_ok; a++) {
+                const int idx = use_fit_idx[a];
                 double phi_h = 0.0, aa[3] = {0.0, 0.0, 0.0}, TT[3][3] = {{0.0}};
-                if(!model.eval_phi_a_T_dev(samps[a].dx, phi_h, aa, TT)) {jerk_ok = false; break;}
+                if(!model.eval_phi_a_T_dev(use_samps[a].dx, phi_h, aa, TT)) {jerk_ok = false; break;}
                 const double dv[3] = {P[idx].Vel[0] - hp.v_com[0], P[idx].Vel[1] - hp.v_com[1], P[idx].Vel[2] - hp.v_com[2]};
                 const double Tv[3] = {TT[0][0]*dv[0] + TT[0][1]*dv[1] + TT[0][2]*dv[2],
                                        TT[1][0]*dv[0] + TT[1][1]*dv[1] + TT[1][2]*dv[2],
@@ -3941,7 +4272,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                     jerk_ok = false;
                     break;
                 }
-                const double x[4] = {1.0, samps[a].dx[0], samps[a].dx[1], samps[a].dx[2]};
+                const double x[4] = {1.0, use_samps[a].dx[0], use_samps[a].dx[1], use_samps[a].dx[2]};
                 for(int r = 0; r < 4; r++) {
                     for(int c = 0; c < 4; c++) {AJ[r][c] += x[r] * x[c];}
                     for(int q = 0; q < 3; q++) {rhsJ[q][r] += x[r] * rj[q];}
@@ -3961,22 +4292,22 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                         model.j0[q][r] = sol[r];
                     }
                 }
-                const double j_rms = sqrt(std::max(j_rms2 / (double)SPP_HALO_N_FIT, 1.0e-30));
+                const double j_rms = sqrt(std::max(j_rms2 / (double)use_n_fit, 1.0e-30));
                 /* First check strict 15% raw jerk across all holdout anchors. */
                 int n_bad_strict = 0;
-                double hold_dj[SPP_HALO_N_HOLD] = {0.0};
-                double hold_TT[SPP_HALO_N_HOLD][3][3];
-                for(int h = 0; h < SPP_HALO_N_HOLD && jerk_ok; h++) {
-                    const int a = SPP_HALO_N_FIT + h, idx = hp.hold_anch[h];
+                double hold_dj[SPP_HALO_N_ANCH] = {0.0};
+                double hold_TT[SPP_HALO_N_ANCH][3][3];
+                for(int h = 0; h < use_n_hold && jerk_ok; h++) {
+                    const int a = use_n_fit + h, idx = use_hold_idx[h];
                     double phi_h = 0.0, aa[3] = {0.0, 0.0, 0.0};
-                    if(!model.eval_phi_a_T_dev(samps[a].dx, phi_h, aa, hold_TT[h])) {jerk_ok = false; break;}
+                    if(!model.eval_phi_a_T_dev(use_samps[a].dx, phi_h, aa, hold_TT[h])) {jerk_ok = false; break;}
                     const double dv[3] = {P[idx].Vel[0] - hp.v_com[0], P[idx].Vel[1] - hp.v_com[1], P[idx].Vel[2] - hp.v_com[2]};
                     const double Tv[3] = {hold_TT[h][0][0]*dv[0] + hold_TT[h][0][1]*dv[1] + hold_TT[h][0][2]*dv[2],
                                           hold_TT[h][1][0]*dv[0] + hold_TT[h][1][1]*dv[1] + hold_TT[h][1][2]*dv[2],
                                           hold_TT[h][2][0]*dv[0] + hold_TT[h][2][1]*dv[1] + hold_TT[h][2][2]*dv[2]};
                     double e2 = 0.0;
                     for(int q = 0; q < 3; q++) {
-                        const double jp = model.j0[q][0] + model.j0[q][1]*samps[a].dx[0] + model.j0[q][2]*samps[a].dx[1] + model.j0[q][3]*samps[a].dx[2] + Tv[q];
+                        const double jp = model.j0[q][0] + model.j0[q][1]*use_samps[a].dx[0] + model.j0[q][2]*use_samps[a].dx[1] + model.j0[q][3]*use_samps[a].dx[2] + Tv[q];
                         const double de = jp - P[idx].GravJerk[q];
                         e2 += de * de;
                     }
@@ -4002,9 +4333,9 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                             if(std::isfinite(tl) && tl > halo_tlim_prev_max) {halo_tlim_prev_max = tl;}
                         }
                     };
-                    for(int hh = 0; hh < SPP_HALO_N_HOLD; hh++) {accum_halo_atfu(hp.hold_anch[hh]);}
+                    for(int hh = 0; hh < use_n_hold; hh++) {accum_halo_atfu(use_hold_idx[hh]);}
                     for(int k = 0; k < n_skip; k++) {
-                        const int pidx = hp.skipped[k];
+                        const int pidx = use_skipped[k];
                         accum_halo_atfu(pidx);
                         if(!ok_out[k]) {min_tf2_tgt = 0.0; break;}
                         const double am2 = a_out[3*k+0]*a_out[3*k+0] + a_out[3*k+1]*a_out[3*k+1] + a_out[3*k+2]*a_out[3*k+2];
@@ -4041,8 +4372,8 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                         }
                     }
                     int n_bad_j = 0;
-                    for(int h = 0; h < SPP_HALO_N_HOLD && jerk_ok; h++) {
-                        const int a = SPP_HALO_N_FIT + h, idx = hp.hold_anch[h];
+                    for(int h = 0; h < use_n_hold && jerk_ok; h++) {
+                        const int a = use_n_fit + h, idx = use_hold_idx[h];
                         bool h_j_ok = (hold_dj[h] / j_rms <= 0.15);
                         if(!h_j_ok) {
                             double dt_atfu = (P[idx].tdyn_step_for_treeforce > 0.0)
@@ -4076,7 +4407,7 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
                                 const double dt0 = std::min(halo_dt0_min, std::max(0.0, get_particle_timestep_in_physical(idx, P)));
                                 if(std::isfinite(dt_atfu) && dt_atfu > 0.0) {
                                     const double dt_extrap = (dt0 >= dt_atfu) ? 0.0 : (3.0 * dt_atfu - dt0);
-                                    const double a_mag_h = sqrt(samps[a].a[0]*samps[a].a[0] + samps[a].a[1]*samps[a].a[1] + samps[a].a[2]*samps[a].a[2]);
+                                    const double a_mag_h = sqrt(use_samps[a].a[0]*use_samps[a].a[0] + use_samps[a].a[1]*use_samps[a].a[1] + use_samps[a].a[2]*use_samps[a].a[2]);
                                     const double a_eff = (n_skip > 0 && min_a_tgt < a_mag_h) ? min_a_tgt : a_mag_h;
                                     const double da_atfu_rel = (hold_dj[h] * dt_extrap * All.cf_a2inv) / std::max(a_eff, 0.05 * halo_a_scale);
                                     if(std::isfinite(da_atfu_rel) && da_atfu_rel <= 0.02) {h_j_ok = true;}
@@ -4096,10 +4427,15 @@ int ml_sfp_sparse_fit_and_fill(unsigned char *processed_flag, double l0_fit_sec)
 #endif
         }
         if(halo_fail_reason < 0 && model.valid) {
+            for(int idx : outer_fallback) {
+                processed_flag[idx] = 0;
+                n_fallback++;
+                s_fallb++;
+            }
             eval_halo_targets_once();
             int h_saved = 0;
             for(int k = 0; k < n_skip; k++) {
-                const int idx = hp.skipped[k];
+                const int idx = use_skipped[k];
                 bool fin = (ok_out[k] != 0)
                         && std::isfinite(a_out[3 * k + 0]) && std::isfinite(a_out[3 * k + 1]) && std::isfinite(a_out[3 * k + 2]);
 #ifdef EVALPOTENTIAL
