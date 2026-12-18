@@ -173,20 +173,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
     }
     (void)allow_compact;
     drift_local_gas_to_current_time();
-    OTH_HOST_ACQ_IF(N_gas > 0);
-    OTH_HOT_DEP_IF(N_gas > 0);
-    std::vector<double> query_pos, query_h;
-    query_pos.reserve(3 * (size_t)N_gas); query_h.reserve((size_t)N_gas);
-    for(int i = 0; i < N_gas; i++) {
-        if(P[i].Type != 0 || P[i].Mass <= 0) continue;
-        query_pos.push_back(P[i].Pos[0]); query_pos.push_back(P[i].Pos[1]); query_pos.push_back(P[i].Pos[2]);
-        query_h.push_back(P[i].KernelRadius);
-    }
-    /* Same supply and reach as ghost_exchange_hydro; only the query set widens. */
-    struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety, "hydro_symmetric_all_gas",
-                                       (int)query_h.size(), (const double (*)[3]) query_pos.data(), query_h.data(),
-                                       MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
-    ghost_exchange_hydro_full(&sp);
+    ghost_exchange_hydro_all_gas(safety);
 }
 
 void gizmo_hydro_corridor_decide_mode(void)
@@ -317,12 +304,12 @@ void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &que
                                  std::vector<double> *unscaled_radii)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
-    const bool native_rows = n_rows > 0 && unscaled_radii && device && device->num_active == n_rows
+    const bool native_rows = n_rows > 0 && device && device->num_active == n_rows
         && device->d_active && device->d_radii && gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_is_host_backend();
     query_radii.resize(native_rows ? 0 : (size_t)n_rows);
     const double *unscaled_ptr = nullptr;
-    if(unscaled_radii) {
+    if(native_rows || unscaled_radii) {
         unscaled_ptr = device && device->d_radii ? device->d_radii : unscaled_radii->data();
         if(!native_rows) {for(int aa = 0; aa < n_rows; aa++) {query_radii[aa] = gsl_safety * unscaled_ptr[aa];}}
     } else {

@@ -241,7 +241,7 @@ void photoionization_per_direction(void)
     if(n_tot == 0) {return;}
     if(!behind.empty()) { /* steps without a domain decomposition drift only the active particles */
         drift_particles_batch(behind.data(), (int) behind.size(), All.Ti_Current);
-        gizmo_mark_kernel_radius_dirty_indices(behind.data(), (int) behind.size());
+        gizmo_mark_lazy_drift_dirty_indices(behind.data(), (int) behind.size());
     }
     struct PiSrcPoolReleaseGuard {
         ~PiSrcPoolReleaseGuard() { photoion_per_direction_gpu_release(); }

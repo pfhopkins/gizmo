@@ -1971,7 +1971,8 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     (void)phase_p;
                 });
             }
-            exec.fence("grad_gpu_zero_init");
+            if(!in_place) {exec.fence("grad_gpu_zero_init");}
+            gizmo_gpu_check_last_error("grad_gpu_zero_init", n_act);
         } catch(const std::exception &) {
             gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: zero init failed", __FILE__, __LINE__, __FUNCTION__);
         }
@@ -2043,7 +2044,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     d_passer[aa].PhiGrad = {};
 #endif
                 });
-                Kokkos::fence("grad_gpu_zero_iter");
+                gizmo_gpu_check_last_error("grad_gpu_zero_iter", n_act);
             } catch(const std::exception &) {
                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: zero_iter kernel failed", __FILE__, __LINE__, __FUNCTION__);
             }
@@ -2637,7 +2638,10 @@ void hydro_gradient_calc(void)
     double t0 = my_second();
     /* The per-active host loops below each write only their own particle, so they thread over the
      * active list on any step with enough actives to pay for it. */
-    const int n_active_list = (int) ActiveParticleList.size();
+    StepActiveDeviceView step_active;
+    const bool native_active_list = step_borrow_active_device(step_active);
+    if(!native_active_list) {step_materialize_active();}
+    int n_active_list = native_active_list ? step_active.count : (int)ActiveParticleList.size();
 
 #ifdef TURB_DIFF_DYNAMIC
     /* (0) Velocity_bar takes its smoothing once, on its owner, before anything
@@ -2650,20 +2654,24 @@ void hydro_gradient_calc(void)
         if(n_active_list > 0 &&
            !gizmo_gpu_default_space_is_host() &&
            gizmo_particle_storage_is_device_resident() &&
-           gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active_list))
+           ((native_active_list && !gizmo_gpu_memory_is_host_coherent()) ||
+            gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active_list)))
         {
-            int *d_act_v = (int *) gizmo_gpu_alloc_device((size_t) n_active_list * sizeof(int), "grad_vbar_scale_act");
-            if(d_act_v) {
+            int *d_act_v = native_active_list ? nullptr : (int *) gizmo_gpu_alloc_device((size_t) n_active_list * sizeof(int), "grad_vbar_scale_act");
+            if(native_active_list || d_act_v) {
                 try {
                     GIZMO_GPU_ENSURE_ALL_FRESH();
-                    gizmo_gpu_copy_to_device(d_act_v, ActiveParticleList.data(), (size_t) n_active_list * sizeof(int));
+                    if(d_act_v) {
+                        gizmo_gpu_copy_to_device(d_act_v, ActiveParticleList.data(), (size_t) n_active_list * sizeof(int));
+                    }
                     const struct particle_data *kp = P;
                     struct gas_cell_data *kc = CellP;
-                    const int *kact = d_act_v;
+                    const int *kact = native_active_list ? step_active.ids : d_act_v;
                     const double smooth_fac = All.TurbDynamicDiffSmoothing;
                     gizmo_gpu_kernel_launch("grad_vbar_smooth", n_active_list, KOKKOS_LAMBDA(const int idx) {
                         const int i = kact[idx];
-                        if(kp[i].Type == 0) {kc[i].Velocity_bar *= smooth_fac;}
+                        volatile int gas = kp[i].Type == 0;
+                        if(gas) {kc[i].Velocity_bar *= smooth_fac;}
                     });
                     gizmo_gpu_free_device(d_act_v);
                     gpu_particles_arena_invalidate();
@@ -2683,6 +2691,7 @@ void hydro_gradient_calc(void)
             }
         }
         if(!scaled_gpu) {
+            step_materialize_active();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_list))
 #endif
@@ -2762,21 +2771,25 @@ void hydro_gradient_calc(void)
                 local_ready = 0;
             }
         }
-        int gate_in[2]  = { local_ready, -n_act };
-        int gate_out[2] = { local_ready, -n_act };
+        const bool resident_csr = in_place && !gizmo_gpu_memory_is_host_coherent()
+            && (n_act == 0 || (corridor_csr_init && corridor_csr_init->device
+                && corridor_csr_init->device->d_active));
+        int gate_in[3]  = { local_ready, -n_act, resident_csr ? 1 : 0 };
+        int gate_out[3] = { local_ready, -n_act, resident_csr ? 1 : 0 };
         if(NTask > 1) {
-            MPI_Allreduce(gate_in, gate_out, 2, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            MPI_Allreduce(gate_in, gate_out, 3, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         }
         const int all_ready = gate_out[0];
         const int max_n_act = -gate_out[1];
         if(all_ready && max_n_act > 0
-           && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, max_n_act)) {
+           && (gate_out[2] || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, max_n_act))) {
                 std::vector<int> zero_mass_gas;
-                bool zm_done_gpu = false;
+                /* The corridor's ordered selection already checked every active gas mass. */
+                bool zm_done_gpu = gizmo_sym_all_active_gas_eligible;
                 StepActiveDeviceView active;
                 const bool native_active = in_place && step_borrow_active_device(active);
                 const int n_zm_candidates = native_active ? active.count : n_active_list;
-                if(in_place && n_zm_candidates > 0) {
+                if(!zm_done_gpu && in_place && n_zm_candidates > 0) {
                     /* Hold a pool lease even when this rank has n_act == 0 eligible gradient rows
                      * so gizmo_device_has_room() below cannot trim g_grad_dev_pool during growth. */
                     GradDevPoolLease zm_lease;
@@ -2827,11 +2840,13 @@ void hydro_gradient_calc(void)
                                 Kokkos::deep_copy(exec, UmDevInt(staged_active, n_zm_candidates),
                                                   UmHostCInt(ActiveParticleList.data(), n_zm_candidates));
                             }
+                            GIZMO_GPU_ENSURE_ALL_FRESH();
                             Kokkos::deep_copy(exec, UmDevInt(d_cnt, 1), 0);
                             const struct particle_data *kp = P;
                             Kokkos::parallel_for("grad_zero_mass_scan", Kokkos::RangePolicy<>(exec, 0, n_zm_candidates), KOKKOS_LAMBDA(const int idx) {
                                 const int i = d_act[idx];
-                                if(kp[i].Type == 0 && !(kp[i].Mass > 0)) {
+                                volatile int omitted = kp[i].Type == 0 && !(kp[i].Mass > 0);
+                                if(omitted) {
                                     const int pos = Kokkos::atomic_fetch_add(d_cnt, 1);
                                     d_zm[pos] = i;
                                 }
@@ -2861,6 +2876,7 @@ void hydro_gradient_calc(void)
                     }
                 }
                 if(!zm_done_gpu) {
+                    step_materialize_active();
                     for(int idx = 0; idx < n_active_list; idx++) {
                         const int i = ActiveParticleList[idx];
                         if(P[i].Type == 0 && !(P[i].Mass > 0)) { zero_mass_gas.push_back(i); }
@@ -2868,6 +2884,7 @@ void hydro_gradient_calc(void)
                 }
                 hydro_gradient_calc_gpu_pipeline(corridor_csr_init, n_act, in_place, lease, zero_mass_gas);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+                step_materialize_active();
                 host_walk_shadow_update_indices(ActiveParticleList.data(), n_active_list);
 #endif
                 double t1 = my_second();
@@ -2878,6 +2895,8 @@ void hydro_gradient_calc(void)
     }
 #endif
 
+    step_materialize_active();
+    n_active_list = (int)ActiveParticleList.size();
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active_list))
