@@ -732,13 +732,15 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
         else {gx_motion_target_mark(motion, owner, true);}
     });
     particle_arena::device_end(commit);
+    hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_commit", nr, 0) == 0,
+                          "hydro reverse owner commit launch failed");
     int n_motion = one_owner ? 1 : 0;
     if(!one_owner) {
         const auto count_view = HydroReverseSlice<int>(wire.counter.data(), 1);
         Kokkos::deep_copy(exec, HydroReverseHost<int>(&n_motion, 1), count_view);
         exec.fence("hydro reverse motion count ready");
     }
-    hydro_reverse_require(n_motion >= 0 && n_motion <= nr, "hydro reverse motion count is invalid");
+    hydro_reverse_require(n_motion >= 1 && n_motion <= nr, "hydro reverse motion count is invalid");
     if(n_motion) {
         gpu_step_sidx_raise_motion_device(motion.list, n_motion);
         bool bounds_drained = false;

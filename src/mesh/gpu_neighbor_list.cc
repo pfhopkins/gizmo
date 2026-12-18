@@ -4353,7 +4353,12 @@ namespace {
 
 static constexpr size_t NGL_SCRATCH_POOL_MAX_ACTIVE = 1048576ULL;
 static inline size_t ngl_scratch_pool_max_active(void) { return NGL_SCRATCH_POOL_MAX_ACTIVE; }
-static constexpr int NGL_SCRATCH_STRIDE = 128;
+static constexpr int NGL_SCRATCH_STRIDE_WIDE = 512;
+static constexpr int NGL_SCRATCH_STRIDE_NARROW = 128;
+static constexpr size_t NGL_SCRATCH_POOL_MAX_ELEMS = NGL_SCRATCH_POOL_MAX_ACTIVE * (size_t)NGL_SCRATCH_STRIDE_NARROW; /* 512 MiB cap */
+static inline int ngl_scratch_stride_for(size_t na) {
+    return (na <= 262144ULL) ? NGL_SCRATCH_STRIDE_WIDE : NGL_SCRATCH_STRIDE_NARROW;
+}
 static const std::string g_ngl_pool_fence_lbl("ngl_scratch_pool_trim");
 
 struct NglBuildScratchPool {
@@ -4498,7 +4503,7 @@ static bool ngl_scratch_pool_ensure_query(size_t na, double **radii_out, double 
     return true;
 }
 
-static bool ngl_scratch_pool_ensure_scratch(size_t na, int **scratch_out, int **counts_out)
+static bool ngl_scratch_pool_ensure_scratch(size_t na, int scratch_stride, int **scratch_out, int **counts_out)
 {
     const size_t max_active = ngl_scratch_pool_max_active();
     if(g_ngl_scratch_pool.closed || g_ngl_scratch_pool.scratch_in_use || na == 0 || na > max_active) {return false;}
@@ -4508,15 +4513,15 @@ static bool ngl_scratch_pool_ensure_scratch(size_t na, int **scratch_out, int **
         ~AcqGuard() {f = 0;}
     } acq(g_ngl_scratch_pool.acquiring);
 
-    const size_t want_s = na * (size_t) NGL_SCRATCH_STRIDE;
+    const size_t want_s = na * (size_t) scratch_stride;
     const size_t want_c = na;
     size_t add_bytes = 0;
     size_t grow_s = g_ngl_scratch_pool.scratch_cap;
     size_t grow_c = g_ngl_scratch_pool.counts_cap;
     if(want_s > grow_s || !g_ngl_scratch_pool.scratch) {
         grow_s = (grow_s > 0 && want_s < grow_s * 2) ? (grow_s * 2) : want_s;
-        if(grow_s > max_active * (size_t) NGL_SCRATCH_STRIDE) {
-            grow_s = max_active * (size_t) NGL_SCRATCH_STRIDE;
+        if(grow_s > NGL_SCRATCH_POOL_MAX_ELEMS) {
+            grow_s = NGL_SCRATCH_POOL_MAX_ELEMS;
         }
         add_bytes += grow_s * sizeof(int);
     }
@@ -5214,7 +5219,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         }
     };
     const size_t na_safe = (size_t)(num_active > 0 ? num_active : 1);
-    const size_t scratch_bytes = na_safe * (size_t)NGL_SCRATCH_STRIDE * sizeof(int);
+    const int scratch_stride = ngl_scratch_stride_for(na_safe);
+    const size_t scratch_bytes = na_safe * (size_t)scratch_stride * sizeof(int);
     const size_t counts_bytes = na_safe * sizeof(int);
     canonical_query_rows = gizmo_particle_storage_device_reads_in_place() && (canonical_query_rows ||
         (!host_ngl && !callers_array && !search_radii_host && !source_positions_host && num_active >= 512
@@ -5436,7 +5442,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 #endif
             std::vector<int> &buf = tls_ngb[(size_t)tid];
             buf.clear();
-            int local_buf[NGL_SCRATCH_STRIDE];
+            int local_buf[NGL_SCRATCH_STRIDE_WIDE];
 #ifdef _OPENMP
             #pragma omp for schedule(dynamic, ngb_chunk)
 #endif
@@ -5450,14 +5456,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 const double h_i = radii[aa] * sr_fac;
                 const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
                 const int cnt = sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
-                                                     local_buf, NGL_SCRATCH_STRIDE);
+                                                     local_buf, NGL_SCRATCH_STRIDE_WIDE);
                 host_counts[(size_t)aa] = cnt;
                 host_src_tid[(size_t)aa] = tid;
                 const size_t base = buf.size();
                 host_src_off[(size_t)aa] = (int64_t)base;
                 if(cnt > 0) {
                     try {
-                        if(cnt <= NGL_SCRATCH_STRIDE) {
+                        if(cnt <= NGL_SCRATCH_STRIDE_WIDE) {
                             buf.insert(buf.end(), local_buf, local_buf + cnt);
                         } else {
                             buf.resize(base + (size_t)cnt);
@@ -5542,7 +5548,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
      * gas-per-rank), wrapping to negative int → ~UINT64_MAX after promotion to size_t. */
     int *d_scratch = nullptr;
     int *d_counts = nullptr;
-    if(ngl_scratch_pool_ensure_scratch(na_safe, &d_scratch, &d_counts)) {scratch_lease.borrow();}
+    if(ngl_scratch_pool_ensure_scratch(na_safe, scratch_stride, &d_scratch, &d_counts)) {scratch_lease.borrow();}
     else {
         d_scratch = (int *)ngl_alloc_device(scratch_bytes, "ngl_pairs_scratch");
         d_counts = (int *)ngl_alloc_device(counts_bytes, "ngl_pairs_counts");
@@ -5576,7 +5582,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             double h_i = radii[aa] * sr_fac;
             double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
             int cnt = sidx_search_segments_team(team, own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
-                                                &scratch[aa], NGL_SCRATCH_STRIDE, scratch_stride_q);
+                                                &scratch[aa], scratch_stride, scratch_stride_q);
             Kokkos::single(Kokkos::PerThread(team), [&]() {counts[aa] = cnt;});
         };
         int rows = queries_per_team;
@@ -5595,7 +5601,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             double h_i = radii[aa] * sr_fac;
             double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
             int cnt = sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
-                                           &scratch[aa], NGL_SCRATCH_STRIDE, scratch_stride_q);
+                                           &scratch[aa], scratch_stride, scratch_stride_q);
             counts[aa] = cnt;
         });
         gizmo_gpu_check_last_error("ngb_fused", num_active);
@@ -5624,7 +5630,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     const Kokkos::RangePolicy<> rows(exec, 0, num_active);
     if(speculate) {
         Kokkos::parallel_scan("ngb_offsets_scan", rows, scan);
-        ngl_compact_rows(exec, num_active, NGL_SCRATCH_STRIDE, d_scratch, d_counts, gnl->offsets,
+        ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
                          gnl->neighbors, gnl->pair_capacity, search_mode, search_radius_factor,
                          j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view);
         exec.fence("ngb_csr_publish");
@@ -5698,13 +5704,13 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                   "the CSR neighbour list", neighbors_bytes);
             return;
         }
-        ngl_compact_rows(exec, num_active, NGL_SCRATCH_STRIDE, d_scratch, d_counts, gnl->offsets,
+        ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
                          gnl->neighbors, required_pairs, search_mode, search_radius_factor,
                          j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view,
                          gnl->d_active, P_shared, radius_policy, raw_query_kernel_radius);
         if(!queue_compact()) {exec.fence("ngb_compact");}
     } else if(!speculate) {
-        ngl_compact_rows(exec, num_active, NGL_SCRATCH_STRIDE, d_scratch, d_counts, gnl->offsets,
+        ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
                          gnl->neighbors, gnl->pair_capacity, search_mode, search_radius_factor,
                          j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view);
         if(!queue_compact()) {exec.fence("ngb_compact");}

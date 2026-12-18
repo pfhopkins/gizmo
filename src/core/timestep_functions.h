@@ -1522,6 +1522,30 @@ static KOKKOS_INLINE_FUNCTION double timestep_radiation_transport(int p, double 
 }
 #endif
 
+static KOKKOS_INLINE_FUNCTION double tidal_nofma_mul(double a, double b)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#ifdef __CUDA_ARCH__
+    return __dmul_rn(a, b);
+#else
+    return a * b;
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION double tidal_nofma_add(double a, double b)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#ifdef __CUDA_ARCH__
+    return __dadd_rn(a, b);
+#else
+    return a + b;
+#endif
+}
+
 static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys, int flag,
                                       double dt_displacement, double dt_turb_driving,
                                       particle_data *pp, gas_cell_data *cell)
@@ -1702,7 +1726,17 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
     decltype(pp[p].tidal_tensor_mag_prev) tidal_mag_prev = pp[p].tidal_tensor_mag_prev;
     decltype(pp[p].tidal_tensor_frac_change) tidal_frac_change = pp[p].tidal_tensor_frac_change;
     decltype(pp[p].tidal_tensorps_prevstep) tidal_prevstep;
-    double tidal_mag = pp[p].tidal_tensorps.frobenius_norm();
+    /* Exact non-contracted Frobenius norm so host and GPU (HIP/CUDA) agree bit-for-bit on
+     * tidal_mag != tidal_mag_prev even when device compilers enable FP64 FMA contraction. */
+    const auto &tt_ref = pp[p].tidal_tensorps;
+    const double tt_diag = tidal_nofma_add(tidal_nofma_add(tidal_nofma_mul((double)tt_ref.data[0], (double)tt_ref.data[0]),
+                                                           tidal_nofma_mul((double)tt_ref.data[1], (double)tt_ref.data[1])),
+                                           tidal_nofma_mul((double)tt_ref.data[2], (double)tt_ref.data[2]));
+    const double tt_off  = tidal_nofma_add(tidal_nofma_add(tidal_nofma_mul((double)tt_ref.data[3], (double)tt_ref.data[3]),
+                                                           tidal_nofma_mul((double)tt_ref.data[4], (double)tt_ref.data[4])),
+                                           tidal_nofma_mul((double)tt_ref.data[5], (double)tt_ref.data[5]));
+    const double tt2 = tidal_nofma_add(tt_diag, tidal_nofma_mul(2.0, tt_off));
+    double tidal_mag = sqrt(tt2);
     const bool tidal_magnitude_changed = tidal_mag != tidal_mag_prev;
     if(tidal_magnitude_changed) { /* a new tree walk measured the tensor: refresh its fractional change since the last measurement (steps that reuse the walk's force keep the last one) */
         double tidal_mag_old = tidal_mag_prev;
@@ -1712,7 +1746,6 @@ static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys
     double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(get_particle_timestep_in_physical(p, pp), dt), All.MinSizeTimestep) / (tidal_frac_change + MIN_REAL_NUMBER);
     if(((1 << pp[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (tidal_mag_prev>0 && All.Time>All.TimeBegin)) {dt = DMIN(dt, dt_tidalsoft);} // use as a timestep criterion for tidal-ags-active particles
     {
-        double tt2 = pp[p].tidal_tensorps.frobenius_norm_sq();
         double tracett = pp[p].tidal_tensorps.trace(); /* compute numbers needed below */
         double H_eff = ForceSoftening_KernelRadius_P(p, pp); /* get value to calculate H we need to use in the equations below */
         /* pp[p].tidal_zeta is the raw kernel sum of this particle's last tree walk and stays unconverted until the next walk:
