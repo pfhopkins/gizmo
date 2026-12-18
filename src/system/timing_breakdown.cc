@@ -373,6 +373,47 @@ static thread_local int tb_mpi_depth;
 static thread_local int oth_boundary = -1;
 static thread_local bool oth_boundary_started;
 bool oth_split_enabled;
+uint64_t oth_control_sites[OTH_CONTROL_SITES];
+const char *const oth_control_site_names[] = {
+    "WokenBoundsHost",
+    "DriftHost",
+    "FirstKickAllHost",
+    "FirstKickActiveHost",
+    "SecondKickAllHost",
+    "SecondKickActiveHost",
+    "TimestepHost",
+    "WakeupHost",
+    "TimestepExceptionsHost",
+    "HmaxHost",
+    "DensitySelectionHost",
+    "DensityPrepassHost",
+    "ActiveIdsReadback",
+    "GravityPrewalkHostIds",
+    "GravityFinalizeHostIds",
+    "GravityWorkHostIds",
+    "ActiveBoundsHost",
+    "DriftHostSelection",
+    "DriftHostGather",
+    "DriftHostScatter",
+    "KickFence",
+    "KickHandoffFence",
+    "BoundsFence",
+    "StepDriftFence",
+    "WakeCommitFence",
+    "WakeMembershipFence",
+    "TimestepSummaryFence",
+    "TimestepMembershipFence",
+    "TimestepExceptionsFence",
+    "HmaxClaimFence",
+    "HmaxRaiseFence",
+    "DensitySelectionWait",
+    "DensitySelectionCopyFence",
+    "DensityPrepassFence",
+    "DensityFinalizeFence",
+    "DensityModeDFinalizeFence"
+};
+static_assert(sizeof(oth_control_site_names) / sizeof(*oth_control_site_names) == OTH_CONTROL_SITES);
+
 double oth_split_totals[OTH_SPLIT_FIELDS], oth_dep_depth, oth_host_acq, oth_host_acq_hot, oth_dep_depth_hot;
 double oth_host_lease[3][3], oth_active_list_debt[2], oth_host_publish[2];
 

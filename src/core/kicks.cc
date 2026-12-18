@@ -33,7 +33,7 @@
 
 void apply_long_range_kick(integertime tstart, integertime tend, int mode);
 
-void do_first_halfstep_kick(void)
+void do_first_halfstep_kick(bool defer_completion)
 {
     int i; integertime ti_step, tstart=0, tend=0;
     
@@ -52,10 +52,13 @@ void do_first_halfstep_kick(void)
 #endif
     const double t_kick_adapt0 = my_second();
     int kick_ran_gpu = 0;
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(HYDRO_MESHLESS_FINITE_VOLUME)
+    defer_completion = false;
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    kick_ran_gpu = gpu_kicks_run(true, 0);
+    kick_ran_gpu = gpu_kicks_run(true, 0, defer_completion);
 #else
-    kick_ran_gpu = gpu_kicks_run(false, 0);
+    kick_ran_gpu = gpu_kicks_run(false, 0, defer_completion);
 #endif
     if(!kick_ran_gpu)
     {
@@ -63,9 +66,9 @@ void do_first_halfstep_kick(void)
     step_materialize_active();
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    OTH_HOST_ACQ_IF(NumPart > 0);
+    OTH_HOST_ACQ_SITE(FirstKickAllHost, NumPart > 0);
 #else
-    OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
+    OTH_HOST_ACQ_SITE(FirstKickActiveHost, !ActiveParticleList.empty());
 #endif
 #ifdef _OPENMP
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -173,9 +176,9 @@ void do_second_halfstep_kick(void)
     step_materialize_active();
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    OTH_HOST_ACQ_IF(NumPart > 0);
+    OTH_HOST_ACQ_SITE(SecondKickAllHost, NumPart > 0);
 #else
-    OTH_HOST_ACQ_IF(!ActiveParticleList.empty());
+    OTH_HOST_ACQ_SITE(SecondKickActiveHost, !ActiveParticleList.empty());
 #endif
 #ifdef _OPENMP
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME

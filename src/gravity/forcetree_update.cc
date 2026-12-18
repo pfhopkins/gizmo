@@ -1679,7 +1679,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
       *topleaf_map_out = &mode_b_topleaf_map_current();
       return;
   }
-  OTH_HOST_ACQ_IF(n_act_hmax > 0);
+  OTH_HOST_ACQ_SITE(HmaxHost, n_act_hmax > 0);
   OTH_HOT_DEP_IF(n_act_hmax > 0);
   /* With a lazy host tree, keep the two ancestor walks on the host and fetch
    * the radii + divVel in one pass over the HBM particles (down to n >= 64 on
@@ -1690,6 +1690,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
       (All.GPUParticleLoopOffloadMinCount < 0 && All.GPUElementOffloadMinCount < 0 && n_act_hmax >= 1024);
   const bool want_hmax_gather =
       gpu_domain_takes(n_act_hmax) ||
+      step_discrete_particle_storage() ||
       (gizmo_particle_storage_is_device_resident() && !gizmo_gpu_is_host_backend() && hbm_default_hmax);
   if(want_hmax_gather)
     {
@@ -1928,12 +1929,16 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
 static int force_update_hmax_on_device(void)
 {
   if(!gpu_force_update_hmax_available()) {return 0;}
-  if(gpu_gravity_tree_mirror_canonical()) {
+  StepActiveDeviceView active;
+  const bool resident = step_borrow_active_device(active);
+  const long long n_act = resident ? active.count : step_active_iteration_count();
+  if(n_act == 0) {return 0;}
+  const bool canonical = gpu_gravity_tree_mirror_canonical();
+  if(resident && step_discrete_particle_storage()
+     && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))) {return 1;}
+  if(canonical) {
       return All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted;
   }
-  StepActiveDeviceView active;
-  const long long n_act = step_borrow_active_device(active) ? active.count : (long long) ActiveParticleList.size();
-  if(n_act == 0) {return 0;}
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
   /* Avoid preparing the device reach records for a lazy tree the device path cannot raise. */
   if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {return 0;}

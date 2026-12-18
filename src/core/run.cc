@@ -451,7 +451,7 @@ void run(void)
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
         HermiteOnlyFlag = 0;
 #endif
-        do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
+        do_first_halfstep_kick(true);	/* first kick and device bounds use the default execution instance */
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
@@ -459,14 +459,20 @@ void run(void)
         if(step_borrow_active_device(active)) {
             if(active.count) {
                 gpu_step_sidx_raise_motion_device(active.ids, active.count);
-                if(!gpu_step_raise_tree_bounds(active.ids, active.count, false)) {
+                bool drained = false;
+                const bool raised = gpu_step_raise_tree_bounds(active.ids, active.count, false, drained);
+                gpu_finish_first_halfstep_kick(drained);
+                if(!raised) {
+                    OTH_HOST_ACQ_SITE(ActiveBoundsHost, true);
                     step_materialize_active();
                     gravity_note_radius_growth_rates(ActiveParticleList.data(), active.count);
                 }
             }
         } else {
+            gpu_finish_first_halfstep_kick();
             step_materialize_active();
             const int active_count = int(ActiveParticleList.size());
+            OTH_HOST_ACQ_SITE(ActiveBoundsHost, active_count > 0);
             gpu_step_sidx_raise_motion(ActiveParticleList.data(), active_count);
             gravity_note_radius_growth_rates(ActiveParticleList.data(), active_count);
         }
@@ -479,10 +485,13 @@ void run(void)
                     try {
                         std::vector<int> woken(count);
                         if(gizmo_gpu_copy_from_device_staged(woken.data(), device_woken, size_t(count) * sizeof(int))) {
-                            OTH_HOST_ACQ_IF(true);
+                            OTH_HOST_ACQ_SITE(WokenBoundsHost, true);
                             OTH_HOT_DEP_IF(true);
                             gravity_note_motion_bound(woken.data(), count);
                             gravity_note_radius_growth_rates(woken.data(), count);
+                        } else {
+                            gizmo_request_controlled_stop(7726, "could not download woken IDs for host tree bounds",
+                                                          __FILE__, __LINE__, __FUNCTION__);
                         }
                     } catch(const std::bad_alloc &) {
                         gizmo_request_controlled_stop(7726, "woken list needed by host tree could not be allocated", __FILE__, __LINE__, __FUNCTION__);
@@ -1752,7 +1761,9 @@ void write_cpu_log(void)
 #else
   constexpr int census_lanes = 0;
 #endif
-  double local[mem + 2 + census_lanes], maxima[mem + 2], sums[mem + 2 + census_lanes];
+  constexpr int control_lanes = 2 * OTH_CONTROL_SITES;
+  double local[mem + 2 + census_lanes + control_lanes], maxima[mem + 2];
+  double sums[mem + 2 + census_lanes + control_lanes];
   memcpy(local, CPU_Step, sizeof(CPU_Step));
   local[CPU_PARTS] = oth_dep_depth;
   local[CPU_PARTS + 1] = oth_host_acq;
@@ -1777,6 +1788,14 @@ void write_cpu_log(void)
       }
   }
 #endif
+  const int control_offset = sum_count;
+  if(report) {
+      for(int k = 0; k < OTH_CONTROL_SITES; ++k) {
+          local[sum_count++] = (uint32_t)oth_control_sites[k];
+          local[sum_count++] = (uint32_t)(oth_control_sites[k] >> 32);
+      }
+  }
+  if(report || intervals == 0) {memset(oth_control_sites, 0, sizeof(oth_control_sites));}
   MPI_Reduce(local, sums, sum_count, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
   MPI_Reduce(local, maxima, count, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
   if(report) {
@@ -1844,7 +1863,16 @@ void write_cpu_log(void)
               printf("\n");
           }
       }
-      if(report) {particle_arena::report_host_leases();}
+      if(report) {
+          printf("[OTH_CONTROL_SITES] interval=%lld ranks=%d", intervals, NTask);
+          for(int k = 0; k < OTH_CONTROL_SITES; ++k) {
+              const uint64_t total = (uint64_t)sums[control_offset + 2*k]
+                                   + ((uint64_t)sums[control_offset + 2*k + 1] << 32);
+              if(total) {printf(" %s=%llu", oth_control_site_names[k], (unsigned long long)total);}
+          }
+          printf("\n");
+          particle_arena::report_host_leases();
+      }
       if(report_split) {
           static const char *boundary[] = {"tsub_ghost", "gi_corridor", "density", "treebuild", "domain", "cooling"};
           printf("..oth_barrier_split intervals=%lld [skew_s(max/mean),comm_s(max/mean)]", intervals);

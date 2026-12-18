@@ -386,6 +386,7 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
     resident_count = 0;
     StepActiveDeviceView step_active;
 #if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) \
+    && !defined(GALSF_RESOLVEDISM_RADPRESSURE) \
     && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
     if(!step_borrow_active_device(step_active) && gizmo_particle_storage_device_reads_in_place()
        && !gizmo_gpu_default_space_is_host()) {
@@ -409,7 +410,7 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
 #if !(defined(GALSF) && (defined(RT_SOURCE_INJECTION) || defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)) && !defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)) && !defined(GALSF_RESOLVEDISM_RADPRESSURE)
     const bool device_in_place = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host();
-    if (native || (device_in_place && ((!gizmo_gpu_memory_is_host_coherent() && n_act >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))))
+    if (native || (device_in_place && (step_discrete_particle_storage() || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act))))
     {
         const int n_i = (int)n_act;
         const struct global_data_all_processes *host_all = nlr_host_all_ptr();
@@ -440,10 +441,11 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
                  * return replaces a count readback and its fence). The predicate is pure, so
                  * evaluating it in both scan passes gives the same ordered list. */
                 int h_count = 0;
+                OTH_CONTROL_SITE(DensitySelectionWait);
                 Kokkos::parallel_scan("density_active_filter_compact", Kokkos::RangePolicy<>(exec, 0, n_i),
                                       KOKKOS_LAMBDA(const int k, int &before, const bool final_pass) {
                     const int n = d_in[k];
-                    int act = 0;
+                    volatile int act = 0;
                     do {
                         if (kp[n].TimeBin < 0) { break; }
                         if (kp[n].Type == 0) { if (kc && kc[n].recent_refinement_flag == 1) { act = 1; break; } }
@@ -512,6 +514,7 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
                         Kokkos::deep_copy(exec,
                                           Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)h_count),
                                           Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_out, (size_t)h_count));
+                        OTH_CONTROL_SITE(DensitySelectionCopyFence);
                         exec.fence("density_active_filter_d2h");
                     }
                     gpu_ok = true;
@@ -538,7 +541,7 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
         gizmo_request_controlled_stop(90009001, "density: native active selection failed", __FILE__, __LINE__, __FUNCTION__);
         return active_list_concat;
     }
-    OTH_HOST_ACQ_IF(n_act > 0);
+    OTH_HOST_ACQ_SITE(DensitySelectionHost, n_act > 0);
     OTH_HOT_DEP_IF(n_act > 0);
     if(!gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act)) {
         active_list_concat.reserve((size_t) n_act);
@@ -1419,6 +1422,7 @@ int DensitySpec::apply_active_writeback_iterative_device(
         Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
         Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
         Kokkos::deep_copy(exec, h_fail_v, d_fail_v);
+        OTH_CONTROL_SITE(DensityModeDFinalizeFence);
         exec.fence("density_finalize_mode_d_gpu");
         launch_ok = true;
     } catch (const std::exception &) {
@@ -1475,60 +1479,14 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
     if (N <= 0 || aux.all_finalized_on_device != 0) { return 1; }
 
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
-    /* Partial Mode-D device finalize: Mode-D-converged slots were already written directly into
-     * canonical HBM P[]/CellP[]; finalize ONLY the Mode-B tail slots marked in slot_needs_host_finalize. */
-    const bool partial_dev = (aux.partial_finalized_on_device != 0);
-    if (partial_dev) {
-        if (!aux.host_buffers_ready || (int)aux.slot_needs_host_finalize.size() < N) { return 1; }
-        std::vector<int> tail_slots;
-        for (int s = 0; s < N; s++) {
-            if (aux.slot_needs_host_finalize[(size_t)s] != 0) { tail_slots.push_back(s); }
-        }
-        if (tail_slots.empty()) { return 1; }
-        const int M = (int)tail_slots.size();
-        std::atomic<int> host_nvt_failed_tail{0};
-#ifdef _OPENMP
-        const int tail_chunk = gizmo_omp_particle_chunk((long long) M);
-        #pragma omp parallel for schedule(dynamic, tail_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) M))
-#endif
-        for (int k = 0; k < M; ++k) {
-            const int slot = tail_slots[(size_t)k];
-            const int i = active_list_concat[(size_t)slot];
-            const DensitySpec::AccumData& accum = aux.per_active_final_accum[(size_t)slot];
-            const double h = aux.per_active_final_h[(size_t)slot];
-            const DensityNvtCache *nvt_opt = ((size_t)slot < aux.per_active_final_nvt.size()) ? &aux.per_active_final_nvt[(size_t)slot] : nullptr;
-            DensityNvtFailRecord fail_rec = {0, -1, 0.0};
-            density_finalize_one_slot_device(
-                i, accum, h, nvt_opt,
-                P, CellP, eos_tables_view(),
-                host_all->cf_a2inv, host_all->cf_atime, host_all->Time, host_all->TimeBegin, RestartFlag,
-#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
-                host_all->TimeStep,
-#endif
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
-                host_all->SpawnedWindCellID, host_all->UnitMagneticField_in_gauss,
-#endif
-                &fail_rec);
-            if (fail_rec.failed != 0) {
-                if (host_nvt_failed_tail.exchange(1, std::memory_order_relaxed) == 0) {
-                    printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
-                           fail_rec.trace_initial, ThisTask, fail_rec.particle_idx);
-                    fflush(stdout);
-                }
-            }
-        }
-        if (host_nvt_failed_tail.load(std::memory_order_relaxed) != 0) {
-            gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
-            return 0;
-        }
-        return 1;
-    }
-
+    const bool partial_dev = aux.partial_finalized_on_device != 0;
+    if(partial_dev && (!aux.host_buffers_ready || (int)aux.slot_needs_host_finalize.size() < N)) {return 1;}
+    const bool discrete = step_discrete_particle_storage();
     const bool hbm_default_fin =
         (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && N >= 1024);
     if (gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_default_space_is_host()
-        && (hbm_default_fin || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N)))
+        && (discrete || (!partial_dev && (hbm_default_fin || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N)))))
     {
         const int nvt_size = (int)aux.per_active_final_nvt.size();
         DensityFinalizeScratchLease finalize_lease;
@@ -1550,11 +1508,21 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             const Kokkos::DefaultExecutionSpace exec;
             const struct EosTableView eos_tables = eos_tables_view();
             const DensityNvtFailRecord zero_fail = {0, -1, 0.0};
+            std::vector<int> tail_ids;
             bool stage_ok = false;
             try {
+                // Preserve runner slot numbers for accumulators and conditioning data.
+                // Rows already finalized by Mode D are excluded from the device tail.
+                if(partial_dev) {
+                    tail_ids.resize(N, -1);
+                    for(int slot = 0; slot < N; ++slot) {
+                        if(aux.slot_needs_host_finalize[slot]) {tail_ids[slot] = active_list_concat[slot];}
+                    }
+                }
+                const int *host_ids = partial_dev ? tail_ids.data() : active_list_concat.data();
                 Kokkos::deep_copy(exec,
                                   Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t)N),
-                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list_concat.data(), (size_t)N));
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(host_ids, (size_t)N));
                 Kokkos::deep_copy(exec,
                                   Kokkos::View<DensitySpec::AccumData*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_acc, (size_t)N),
                                   Kokkos::View<const DensitySpec::AccumData*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(aux.per_active_final_accum.data(), (size_t)N));
@@ -1600,6 +1568,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             try {
             Kokkos::parallel_for("density_finalize_gpu", Kokkos::RangePolicy<>(exec, 0, N), KOKKOS_LAMBDA(const int slot) {
                 const int i = d_idx[slot];
+                if(i < 0) {return;}
                 const DensityNvtCache *nvt_opt = (slot < k_nvt_size) ? &d_nvt[slot] : nullptr;
                 density_finalize_one_slot_device(
                     i, d_acc[slot], d_h[slot], nvt_opt,
@@ -1617,6 +1586,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
             Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
             Kokkos::deep_copy(exec, h_fail_v, d_fail_v);
+            OTH_CONTROL_SITE(DensityFinalizeFence);
             exec.fence("density_finalize_gpu");
             launch_ok = true;
             } catch (const std::exception &) {
@@ -1663,6 +1633,51 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             if (d_idx) { gizmo_gpu_free_device_unfenced(d_idx); }
         }
     }
+    if (partial_dev) {
+        std::vector<int> tail_slots;
+        for (int s = 0; s < N; s++) {
+            if (aux.slot_needs_host_finalize[(size_t)s] != 0) { tail_slots.push_back(s); }
+        }
+        if (tail_slots.empty()) { return 1; }
+        const int M = (int)tail_slots.size();
+        std::atomic<int> host_nvt_failed_tail{0};
+#ifdef _OPENMP
+        const int tail_chunk = gizmo_omp_particle_chunk((long long) M);
+        #pragma omp parallel for schedule(dynamic, tail_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) M))
+#endif
+        for (int k = 0; k < M; ++k) {
+            const int slot = tail_slots[(size_t)k];
+            const int i = active_list_concat[(size_t)slot];
+            const DensitySpec::AccumData& accum = aux.per_active_final_accum[(size_t)slot];
+            const double h = aux.per_active_final_h[(size_t)slot];
+            const DensityNvtCache *nvt_opt = ((size_t)slot < aux.per_active_final_nvt.size()) ? &aux.per_active_final_nvt[(size_t)slot] : nullptr;
+            DensityNvtFailRecord fail_rec = {0, -1, 0.0};
+            density_finalize_one_slot_device(
+                i, accum, h, nvt_opt,
+                P, CellP, eos_tables_view(),
+                host_all->cf_a2inv, host_all->cf_atime, host_all->Time, host_all->TimeBegin, RestartFlag,
+#if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+                host_all->TimeStep,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+                host_all->SpawnedWindCellID, host_all->UnitMagneticField_in_gauss,
+#endif
+                &fail_rec);
+            if (fail_rec.failed != 0) {
+                if (host_nvt_failed_tail.exchange(1, std::memory_order_relaxed) == 0) {
+                    printf("density_finalize_post_runner: NV_T conditioning failed (trace=%g task=%d i=%d)\n",
+                           fail_rec.trace_initial, ThisTask, fail_rec.particle_idx);
+                    fflush(stdout);
+                }
+            }
+        }
+        if (host_nvt_failed_tail.load(std::memory_order_relaxed) != 0) {
+            gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
+        return 1;
+    }
+
 #endif
 
     std::atomic<int> host_nvt_failed{0};
@@ -2172,13 +2187,11 @@ void density(void)
         const long n_act_pre = active_count;
         /* Resident rows took the prepass inside their selection scan (density_build_active_list). */
         bool prepass_done_gpu = resident != nullptr;
-        const bool pre_hbm_discrete = gizmo_particle_storage_device_reads_in_place()
-            && !gizmo_gpu_default_space_is_host()
-            && !gizmo_gpu_memory_is_host_coherent();
+        const bool pre_hbm_discrete = step_discrete_particle_storage();
         if (!resident && n_act_pre > 0
             && gizmo_particle_storage_device_reads_in_place()
             && !gizmo_gpu_default_space_is_host()
-            && ((pre_hbm_discrete && n_act_pre >= 256)
+            && (pre_hbm_discrete
                 || (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && n_act_pre >= 1024) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act_pre)))
         {
             if (g_density_act_pool.ensure((size_t) n_act_pre)) {
@@ -2197,6 +2210,7 @@ void density(void)
                     Kokkos::parallel_for("density_prepass_gpu", Kokkos::RangePolicy<>(exec, 0, (int)n_act_pre), KOKKOS_LAMBDA(const int idx_a) {
                         density_prepass_one(kp, d_idx[idx_a], bounds);
                     });
+                    OTH_CONTROL_SITE(DensityPrepassFence);
                     exec.fence("density_prepass_gpu");
                     if (!gizmo_gpu_check_last_error("density_prepass_gpu", (int)n_act_pre, 0)) {
                         prepass_done_gpu = true;
@@ -2214,7 +2228,7 @@ void density(void)
             }
         }
         if (!prepass_done_gpu) {
-            OTH_HOST_ACQ_IF(n_act_pre > 0);
+            OTH_HOST_ACQ_SITE(DensityPrepassHost, n_act_pre > 0);
             OTH_HOT_DEP_IF(n_act_pre > 0);
         const int pre_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_pre);
 #ifdef _OPENMP

@@ -267,6 +267,7 @@ integertime find_timesteps(void)
     {
         step_materialize_active();
         const long n_steps = (long)ActiveParticleList.size();
+        OTH_HOST_ACQ_SITE(TimestepHost, n_steps > 0);
         const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
         const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
         std::vector<TimestepBinEntry> step_bin_arr;
@@ -315,7 +316,6 @@ integertime find_timesteps(void)
         if(n_steps > 0) {step_timebins_host_edit();}
         TimestepBinState bins;
         if(n_steps > 0) {bins.load();}
-        OTH_HOST_ACQ_IF(n_steps > 0);
         for(long k_act = 0; k_act < n_steps; k_act++)
         {
             i = ActiveParticleList[k_act];
@@ -659,7 +659,7 @@ static integertime process_wake_ups()
         if(step_commit_wakeups(max_time_bin_active, lowest_occupied_active_bin, wakeup_bin_offset, &n)) {
             NumForceUpdate += n;
         } else {
-        OTH_HOST_ACQ_IF(WakeupDirtyBlockQueue && (WakeupDirtyBlockQueue[0] > 0 || WakeupDirtyBlockQueue[1]));
+        OTH_HOST_ACQ_SITE(WakeupHost, WakeupDirtyBlockQueue && (WakeupDirtyBlockQueue[0] > 0 || WakeupDirtyBlockQueue[1]));
 	/* Dirty-sidecar scan: 2-level coarse block bitmap (WakeupDirtyBlock, ~9 KB in L1)
 	 * + contiguous WakeupDirty byte array. Tiny-N steps with 0 or few dirty blocks
 	 * run in O(N_dirty_blocks) without touching clean particles; large-N steps with

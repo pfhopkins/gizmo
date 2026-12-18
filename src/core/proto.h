@@ -90,7 +90,7 @@ inline void check_child_identities(void) {}
 #else
 #define KEEP_CHILD_IDS_FROM_FILE 0
 #endif
-void do_first_halfstep_kick(void);
+void do_first_halfstep_kick(bool defer_completion = false);
 void do_second_halfstep_kick(void);
 /* routine to invert square matrices of side Ndims x Ndims, used in a number of places in code for e.g. gradients, etc.
    Callable on host and device, so the per-particle solvers that use it run unchanged in either place. */
@@ -180,6 +180,9 @@ bool step_zoom_bounds(int count, integertime &lower, integertime &upper);
 void step_materialize_active();
 void step_invalidate_active();
 int step_active_iteration_count();
+bool step_discrete_particle_storage();
+bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool &drained);
+void gpu_finish_first_halfstep_kick(bool drained = false);
 const int *step_active_device_ids();
 void step_reset_wakeups();
 const int *step_woken_device_ids(int *count);
@@ -930,7 +933,7 @@ void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
 void find_particles_and_save_them(int num);
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick = false);
-int gpu_kicks_run(bool all_particles, int mode);
+int gpu_kicks_run(bool all_particles, int mode, bool defer_completion = false);
 int gpu_gravaccel_set_zeros(const int *active_list, int n_active);
 int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active);
 int gizmo_gpu_filter_active_sinks(const int *active_list, int n_active, int **sinks_out, int *n_sinks_out);
@@ -2015,6 +2018,50 @@ void oth_split_start(void);
 #define OTH_SPLIT_FINISH() oth_split_scope.finish()
 #define OTH_SPLIT_START() do {if(oth_split_enabled) {oth_split_start();}} while(0)
 #define OTH_HOST_ACQ_IF(condition) do {if(condition) {++oth_host_acq; ++oth_host_acq_hot;}} while(0)
+enum class OthControlSite {
+    WokenBoundsHost,
+    DriftHost,
+    FirstKickAllHost,
+    FirstKickActiveHost,
+    SecondKickAllHost,
+    SecondKickActiveHost,
+    TimestepHost,
+    WakeupHost,
+    TimestepExceptionsHost,
+    HmaxHost,
+    DensitySelectionHost,
+    DensityPrepassHost,
+    ActiveIdsReadback,
+    GravityPrewalkHostIds,
+    GravityFinalizeHostIds,
+    GravityWorkHostIds,
+    ActiveBoundsHost,
+    DriftHostSelection,
+    DriftHostGather,
+    DriftHostScatter,
+    KickFence,
+    KickHandoffFence,
+    BoundsFence,
+    StepDriftFence,
+    WakeCommitFence,
+    WakeMembershipFence,
+    TimestepSummaryFence,
+    TimestepMembershipFence,
+    TimestepExceptionsFence,
+    HmaxClaimFence,
+    HmaxRaiseFence,
+    DensitySelectionWait,
+    DensitySelectionCopyFence,
+    DensityPrepassFence,
+    DensityFinalizeFence,
+    DensityModeDFinalizeFence,
+    Count
+};
+constexpr int OTH_CONTROL_SITES = static_cast<int>(OthControlSite::Count);
+extern uint64_t oth_control_sites[OTH_CONTROL_SITES];
+extern const char *const oth_control_site_names[OTH_CONTROL_SITES];
+#define OTH_CONTROL_SITE(site) (++oth_control_sites[static_cast<int>(OthControlSite::site)])
+#define OTH_HOST_ACQ_SITE(site, condition) do {if(condition) {OTH_HOST_ACQ_IF(true); OTH_CONTROL_SITE(site);}} while(0)
 #define OTH_GPU_DEP() (++oth_dep_depth)
 #else
 #define OTH_SPLIT_SCOPE(boundary) ((void)0)
@@ -2024,6 +2071,8 @@ void oth_split_start(void);
 #define OTH_RAW_HOST_ACQ_IF(condition) ((void)0)
 #define OTH_HOT_DEP_IF(condition) ((void)0)
 #define OTH_HOST_ACQ_IF(condition) ((void)0)
+#define OTH_CONTROL_SITE(site) ((void)0)
+#define OTH_HOST_ACQ_SITE(site, condition) ((void)0)
 #define OTH_GPU_DEP() ((void)0)
 #endif
 double report_time(void);

@@ -1586,7 +1586,9 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 #endif
     summary.bins.load_totals();
     if(count == 0) {return true;}
-    const int *indices = step_active_device_ids();
+    StepActiveDeviceView active;
+    const int *indices = step_borrow_active_device(active) && active.count == count
+                       ? active.ids : step_active_device_ids();
     if(!indices || !step_prepare_timestep_membership()) {return false;}
     const size_t proposal_bytes = size_t(count) * sizeof(TimestepBinEntry);
     const size_t bytes = proposal_bytes + size_t(count) * sizeof(TimestepProposalException);
@@ -1651,14 +1653,14 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     try {
         Kokkos::parallel_for("step_timestep_proposals", count, KOKKOS_LAMBDA(int j) {
             const int i = indices[j];
-            bool host_physics = false;
+            volatile int host_physics = 0;
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
             host_physics |= pp[i].Type == 3;
 #endif
 #ifdef SINK_PARTICLES
             host_physics |= pp[i].Type == 5;
 #endif
-#if defined(GIZMO_TIMESTEP_STELLAR_AGE) || (defined(GALSF) && !defined(CHIMES))
+#if defined(GIZMO_TIMESTEP_STELLAR_AGE) && !defined(GIZMO_TIMESTEP_STELLAR_AGE_DEVICE)
             host_physics |= is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn) && pp[i].Mass > 0;
 #endif
             double aphys;
@@ -1674,6 +1676,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
             proposals[j] = timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
         });
         launch_commit(false);
+        OTH_CONTROL_SITE(TimestepSummaryFence);
         Kokkos::fence("step_timestep_summary");
         ok = !gizmo_gpu_check_last_error("step_timestep_summary", count);
     } catch(...) {
@@ -1684,7 +1687,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     // These lanes use host-only stellar/sink criteria or need the timestep failure diagnostic.
     // The native proposal array stays resident. Only exceptions enter this branch.
     if(ok && result->host_proposals) {
-        OTH_HOST_ACQ_IF(true);
+        OTH_HOST_ACQ_SITE(TimestepExceptionsHost, true);
         OTH_HOT_DEP_IF(true);
         try {
             std::vector<TimestepProposalException> exceptions(result->host_proposals);
@@ -1711,6 +1714,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                     auto commit = device_begin(reads, fields(FG_TIMEBIN), "step_timestep_commit");
                     try {
                         launch_commit(true);
+                        OTH_CONTROL_SITE(TimestepExceptionsFence);
                         Kokkos::fence("step_timestep_exception_commit");
                         ok = !gizmo_gpu_check_last_error("step_timestep_exception_commit", count);
                     } catch(...) {
@@ -1728,6 +1732,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     if(ok) {
         try {
             step_finish_timestep_membership(result->bins.count);
+            OTH_CONTROL_SITE(TimestepMembershipFence);
             Kokkos::DefaultExecutionSpace().fence("step_timestep_membership");
             ok = !gizmo_gpu_check_last_error("step_timestep_membership", count);
         } catch(...) {
@@ -2087,8 +2092,8 @@ bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
     const bool hbm_default_hmax =
         (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && count >= 1024);
-    const bool allow = gpu_domain_takes(count) ||
-        (gizmo_particle_storage_is_device_resident() && hbm_default_hmax);
+    const bool allow = gpu_domain_takes(count) || step_discrete_particle_storage()
+        || (gizmo_particle_storage_is_device_resident() && hbm_default_hmax);
     if(!allow) {return false;}
     const int *resident_indices = step_active_device_ids();
     const size_t idx_bytes = (size_t) count * sizeof(int);
@@ -2355,7 +2360,7 @@ void gpu_step_motion_bound_release()
     motion_bound_capacity = 0;
 }
 
-static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool host_input)
+static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool host_input, bool *drained = nullptr)
 {
     if(!count || !Father || !Nodes || !Extnodes) {return true;}
 #ifndef USE_TIMESTEP_DILATION_FOR_ZOOMS
@@ -2464,7 +2469,9 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
             }
         }
     });
-    Kokkos::fence("step_raise_tree_motion");
+    OTH_CONTROL_SITE(BoundsFence);
+    Kokkos::DefaultExecutionSpace().fence("step_raise_tree_motion");
+    if(drained) {*drained = true;}
     if(gizmo_gpu_check_last_error("step_raise_tree_motion", launch_count)) {return true;}
     if(status[3]) {
         gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
@@ -2485,6 +2492,12 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
 bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity)
 {
     return step_raise_tree_bounds(ids, count, raise_velocity, false);
+}
+
+bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool &drained)
+{
+    drained = false;
+    return step_raise_tree_bounds(ids, count, raise_velocity, false, &drained);
 }
 
 bool gpu_raise_tree_motion_bounds_from_host(const int *ids, int count)
@@ -2572,9 +2585,12 @@ extern "C" int gpu_force_update_hmax_local(void)
         hmax_reach_stamp = 0;
     }
 
-    gpu_particles_arena_set_site("gpu_force_update_hmax");
-    gpu_particles_arena_acquire(NumPart, P, CellP);
-    struct particle_data *Pp = gpu_particles_arena_P();
+    const particle_data *Pp = P;
+    if(!resident || !step_discrete_particle_storage()) {
+        gpu_particles_arena_set_site("gpu_force_update_hmax");
+        gpu_particles_arena_acquire(NumPart, P, CellP);
+        Pp = gpu_particles_arena_P();
+    }
     int            *Fa = Father;
     struct NODE    *No = Nodes;
     struct extNODE *Ex = Extnodes;
@@ -2607,8 +2623,9 @@ extern "C" int gpu_force_update_hmax_local(void)
                     no = mirror ? tree.father[off] : No[no].u.d.father;
                 }
             });
-            Kokkos::fence();
-            gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
+            OTH_CONTROL_SITE(HmaxClaimFence);
+            Kokkos::fence("gpu_hmax_claim_chains");
+            if(gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active)) {return 0;}
         }
         if(flags_dev[1]) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
         const int n_claimed = flags_dev[0];
@@ -2701,8 +2718,9 @@ extern "C" int gpu_force_update_hmax_local(void)
                 }
             }
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active);
+        OTH_CONTROL_SITE(HmaxRaiseFence);
+        Kokkos::fence("gpu_hmax_raise_bands");
+        if(gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active)) {return 0;}
     }
     /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical
        nodes; a list that overflowed leaves the set unsafe, which the repair answers with a whole-tree sweep */
@@ -5009,19 +5027,25 @@ int gpu_gravaccel_set_zeros(const int *active_list, int n_active)
     if(n_active <= 0) {return 1;}
     if(!active_list || !P) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {
+       || (!step_discrete_particle_storage()
+           && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {
         return 0;
     }
-    const size_t idx_bytes = (size_t) n_active * sizeof(int);
-    int *d_act = (int *) gizmo_gpu_alloc_device(idx_bytes, "gravaccel_zero_act");
+    StepActiveDeviceView active;
+    const bool borrowed = active_list == ActiveParticleList.data() && step_borrow_active_device(active)
+                        && active.count == n_active;
+    int *staged_ids = borrowed ? nullptr : (int *)gizmo_gpu_alloc_device(
+        (size_t)n_active * sizeof(int), "gravaccel_zero_act");
+    const int *d_act = borrowed ? active.ids : staged_ids;
     if(!d_act) {return 0;}
     const Kokkos::DefaultExecutionSpace exec;
     struct particle_data *kp = P;
     bool ok = false;
     try {
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act, (size_t) n_active),
-                          Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        if(staged_ids) {Kokkos::deep_copy(exec,
+                          Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(staged_ids, (size_t) n_active),
+                          Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));}
         Kokkos::parallel_for("gpu_gravaccel_set_zeros", Kokkos::RangePolicy<>(exec, 0, n_active),
                              KOKKOS_LAMBDA(const int k) {
             const int i = d_act[k];
@@ -5047,7 +5071,7 @@ int gpu_gravaccel_set_zeros(const int *active_list, int n_active)
         catch(const std::exception &) {}
         ok = false;
     }
-    gizmo_gpu_free_device(d_act);
+    if(staged_ids) {gizmo_gpu_free_device(staged_ids);}
     return ok ? 1 : 0;
 #else
     (void)active_list; (void)n_active;
@@ -5061,7 +5085,8 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
     if(n_active <= 0) {return 1;}
     if(!active_list || !P) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {
+       || (!step_discrete_particle_storage()
+           && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {
         return 0;
     }
 #if !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF)
@@ -5078,8 +5103,12 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
     }
     if(mspecial_tot <= 0.0) {return 1;}
 
-    const size_t idx_bytes = (size_t) n_active * sizeof(int);
-    int *d_act = (int *) gizmo_gpu_alloc_device(idx_bytes, "gravaccel_nzoom_act");
+    StepActiveDeviceView active;
+    const bool borrowed = active_list == ActiveParticleList.data() && step_borrow_active_device(active)
+                        && active.count == n_active;
+    int *staged_ids = borrowed ? nullptr : (int *)gizmo_gpu_alloc_device(
+        (size_t)n_active * sizeof(int), "gravaccel_nzoom_act");
+    const int *d_act = borrowed ? active.ids : staged_ids;
     if(!d_act) {return 0;}
     const Kokkos::DefaultExecutionSpace exec;
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -5087,9 +5116,9 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
     bool launched = false;
     bool ok = false;
     try {
-        Kokkos::deep_copy(exec,
-                          Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act, (size_t) n_active),
-                          Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+        if(staged_ids) {Kokkos::deep_copy(exec,
+                          Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(staged_ids, (size_t) n_active),
+                          Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));}
         launched = true;
         Kokkos::parallel_for("gpu_gravaccel_special_nuclear_zoom", Kokkos::RangePolicy<>(exec, 0, n_active),
                              KOKKOS_LAMBDA(const int ii) {
@@ -5141,7 +5170,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
         ok = false;
     }
     if(ok) {host_walk_shadow_update_device_indices(d_act, n_active);}
-    gizmo_gpu_free_device(d_act);
+    if(staged_ids) {gizmo_gpu_free_device(staged_ids);}
     if(!ok && launched) {
         gizmo_request_controlled_stop(90009001, "gpu_gravaccel_special_nuclear_zoom: kernel failed after launch",
                                       __FILE__, __LINE__, __FUNCTION__);
