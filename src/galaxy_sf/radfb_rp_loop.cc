@@ -615,6 +615,7 @@ void radiation_pressure_winds_consolidated(void)
         const struct global_data_all_processes *HostAll = gizmo_host_all_ptr();
         if (HostAll->RP_Local_Momentum_Renormalization > 0)
         {
+            step_materialize_active();
             const int num_active_global_in = (int)ActiveParticleList.size();
             const int use_omp = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active_global_in);
             int shadow_n = 0;

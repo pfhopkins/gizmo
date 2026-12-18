@@ -1516,8 +1516,7 @@ static constexpr size_t GX_SENDER_QUERY_BYTES_LIMIT = 64u * 1024u * 1024u;
 const gx_query_t *gx_sender_build_active_queries(const int *active, int n_active, double safety, int *n_queries, bool all_gas)
 {
     *n_queries = 0;
-    if((!active && !all_gas) || n_active <= 0
-       || (!all_gas && n_active < GX_SENDER_MIN_QUERIES)
+    if((!active && !all_gas) || n_active < GX_SENDER_MIN_QUERIES
        || !gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host() || (size_t)n_active > GX_SENDER_QUERY_BYTES_LIMIT / sizeof(gx_query_t)
        || !gx_sender_reserve_queries(n_active)) {return nullptr;}
@@ -1552,7 +1551,7 @@ const gx_query_t *gx_sender_build_active_queries(const int *active, int n_active
     // Nonfinite rows go through the existing host report and collective stop.
     const int count = (int)(uint32_t)result;
     if(gizmo_gpu_check_last_error("gx_sender_active_queries", n_active) || (result >> 32)
-        || (!all_gas && count < GX_SENDER_MIN_QUERIES)) {return nullptr;}
+        || count < GX_SENDER_MIN_QUERIES) {return nullptr;}
     *n_queries = count;
     return queries;
 }
@@ -5099,14 +5098,25 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 return;
             }
         }
+        bool copied_device_radii = false;
+        if(device_radii && !search_radii_host && num_active > 0) {
+            if(!gizmo_gpu_copy_from_device_staged(d_radii, device_radii, (size_t)num_active * sizeof(double))) {
+                ngl_build_leave_empty(gnl, num_active, nullptr, nullptr, NULL, NULL,
+                                      "the fallback search radii", (size_t)num_active * sizeof(double));
+                return;
+            }
+            copied_device_radii = true;
+        }
         const int *host_rows = active_indices_host ? active_indices_host : gnl->d_active;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) reduction(+:queries_not_current)
 #endif
         for(int aa = 0; aa < num_active; aa++) {
             const int i = host_rows[aa];
-            d_radii[aa] = search_radii_host ? search_radii_host[aa]
-                        : (raw_query_kernel_radius ? (double)P_shared[i].KernelRadius : nlr_particle_symmetric_radius(P_shared[i], radius_policy));
+            if(!copied_device_radii) {
+                d_radii[aa] = search_radii_host ? search_radii_host[aa]
+                            : (raw_query_kernel_radius ? (double)P_shared[i].KernelRadius : nlr_particle_symmetric_radius(P_shared[i], radius_policy));
+            }
             if(source_positions_host) {
                 for(int k = 0; k < 3; k++) {d_source_pos[aa*3 + k] = source_positions_host[aa*3 + k];}
             } else {

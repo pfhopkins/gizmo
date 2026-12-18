@@ -41,6 +41,7 @@
 /* final operations for after the updates are computed */
 void cellcorrections_final_operations_and_cleanup(void)
 {
+    step_materialize_active();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif

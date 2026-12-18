@@ -538,6 +538,7 @@ static KOKKOS_INLINE_FUNCTION void dynamicdiff_postloop_one(
 
 void difffilter_vel_preloop_gpu_or_omp(void)
 {
+    step_materialize_active();
     const int n_act = (int) ActiveParticleList.size();
     if(n_act <= 0) {return;}
     const double smoothInv = 1.0 / All.TurbDynamicDiffSmoothing;
@@ -627,6 +628,7 @@ void dynamicdiff_free_passer(struct temporary_data_dyndiff *ptr, int on_shared)
 
 void dynamicdiff_init_passer_gpu_or_omp(struct temporary_data_dyndiff *dddp, int dddp_on_shared)
 {
+    step_materialize_active();
     const int n_act = (int) ActiveParticleList.size();
     if(n_act <= 0 || !dddp) {return;}
     const double smoothInv = 1.0 / All.TurbDynamicDiffSmoothing;
@@ -675,6 +677,7 @@ void dynamicdiff_postloop_solve_gpu_or_omp(int dynamic_iteration,
                                            struct temporary_data_dyndiff *dddp,
                                            int dddp_on_shared)
 {
+    step_materialize_active();
     const int n_act = (int) ActiveParticleList.size();
     if(n_act <= 0 || !dddp || gizmo_controlled_stop_local_reason() != NULL) {return;}
     const double smoothInv = 1.0 / All.TurbDynamicDiffSmoothing;

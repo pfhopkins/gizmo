@@ -1502,6 +1502,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
         const DensitySpec::AccumData *host_acc = aux.per_active_final_accum.data();
         const double *host_h = aux.per_active_final_h.data();
         const DensityNvtCache *host_nvt = aux.per_active_final_nvt.data();
+        bool tail_compact_ok = true;
         if(partial_dev) {
             int n_tail = 0;
             for(int slot = 0; slot < N; ++slot) {if(aux.slot_needs_host_finalize[slot]) {++n_tail;}}
@@ -1521,20 +1522,23 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                     }
                 }
             } catch(const std::exception &) {
-                return 0;
+                tail_compact_ok = false;
             }
-            n_work = n_tail;
-            nvt_size = (int)tail_nvt.size();
-            host_ids = tail_ids.data();
-            host_acc = tail_acc.data();
-            host_h = tail_h.data();
-            host_nvt = tail_nvt.data();
+            if(tail_compact_ok) {
+                n_work = n_tail;
+                nvt_size = (int)tail_nvt.size();
+                host_ids = tail_ids.data();
+                host_acc = tail_acc.data();
+                host_h = tail_h.data();
+                host_nvt = tail_nvt.data();
+            }
         }
         DensityFinalizeScratchLease finalize_lease;
-        const bool pooled = g_density_finalize_pool.acquire((size_t)n_work, (size_t)nvt_size);
+        const bool pooled = tail_compact_ok && g_density_finalize_pool.acquire((size_t)n_work, (size_t)nvt_size);
         if (pooled) { finalize_lease.pool = &g_density_finalize_pool; }
-        int *d_idx = pooled ? g_density_finalize_pool.d_idx
-                            : (int *) gizmo_gpu_alloc_device((size_t)n_work * sizeof(int), "density_fin_idx");
+        int *d_idx = !tail_compact_ok ? nullptr
+            : (pooled ? g_density_finalize_pool.d_idx
+                      : (int *) gizmo_gpu_alloc_device((size_t)n_work * sizeof(int), "density_fin_idx"));
         DensitySpec::AccumData *d_acc = d_idx && pooled ? g_density_finalize_pool.d_acc
             : (d_idx ? (DensitySpec::AccumData *) gizmo_gpu_alloc_device((size_t)n_work * sizeof(DensitySpec::AccumData), "density_fin_acc") : nullptr);
         double *d_h = d_acc && pooled ? g_density_finalize_pool.d_h

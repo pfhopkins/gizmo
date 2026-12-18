@@ -760,7 +760,7 @@ int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime
     constexpr bool shared_accessible = Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
     if(!shared_accessible || !gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host()) {return 0;}
     const bool allow_discrete = step_discrete_particle_storage()
-        && All.GPUParticleLoopOffloadMinCount != INT_MAX;
+        && All.GPUDriftOffloadMinCount != INT_MAX;
     if(!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
 
     const size_t want = (size_t)n_active;
@@ -809,13 +809,32 @@ int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime
     const int *kidx = g_drift_need_idx_dev;
     const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
     const auto dirty_targets = gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_SPATIAL);
-    const int n_outside_extent = gizmo_gpu_kernel_launch_count("drift_active_dev_inplace", n_need,
-        KOKKOS_LAMBDA(int k, int &n_outside) {
-            const int i = kidx[k];
-            drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
-            gpu_dirty_mark_device(dirty_targets, i);
-            if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
-        });
+    int n_outside_extent = 0;
+    bool drift_ok = false;
+    try {
+        Kokkos::parallel_reduce("drift_active_dev_inplace", Kokkos::RangePolicy<>(exec, 0, n_need),
+            KOKKOS_LAMBDA(int k, int &n_outside) {
+                const int i = kidx[k];
+                drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
+                gpu_dirty_mark_device(dirty_targets, i);
+                if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
+            }, n_outside_extent);
+        exec.fence("drift_active_dev_inplace");
+        drift_ok = !gizmo_gpu_check_last_error("drift_active_dev_inplace", n_need);
+    } catch(const std::exception &) {
+        try { exec.fence("drift_active_dev_inplace_recover"); } catch(...) {}
+        if(gizmo_controlled_stop_local_reason() == NULL) {
+            gizmo_request_controlled_stop(7739, "gpu_drift_active_device: inplace drift failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        drift_ok = false;
+    }
+    if(!drift_ok) {
+        host_walk_shadow_invalidate();
+        gpu_drift_trim_oversized_scratch_();
+        gpu_particles_arena_invalidate();
+        return 0;
+    }
     if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
     host_walk_shadow_update_device_indices(kidx, n_need);
     gizmo_note_device_geometry_write();

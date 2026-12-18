@@ -969,6 +969,7 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
      * across OpenMP threads with per-thread buffers merged in deterministic
      * thread order so source ordering and census sums are reproducible. */
     try {
+        step_materialize_active();
         const size_t n_act = ActiveParticleList.size();
         const int *act_data = ActiveParticleList.data();
         int shadow_n = 0;

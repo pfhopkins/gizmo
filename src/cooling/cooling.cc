@@ -6396,7 +6396,8 @@ struct TransportKickSplitTimer {
         }
         if(record_causal) {
             const double gpu_halo = flux + kick + pack;
-            const double backlog = (total_wait_s > gpu_halo) ? (total_wait_s - gpu_halo) : 0.;
+            const double fence_wait = (total_wait_s > enq_s) ? (total_wait_s - enq_s) : 0.;
+            const double backlog = (fence_wait > gpu_halo) ? (fence_wait - gpu_halo) : 0.;
             win_samples += 1.0;
             win_halo_fence_s += total_wait_s;
             win_enq_s += enq_s;

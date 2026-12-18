@@ -3945,7 +3945,14 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     /* Host/fallback selection reads ActiveParticleList and ProcessedFlag directly:
      * materialize the host vector and establish ProcessedFlag[ActiveParticleList[a]] == 0
      * BEFORE any selector reads them (P0 fix: prevents stale ActiveParticleList/ProcessedFlag). */
-    if(active) {step_materialize_active();}
+    if(active) {
+        step_materialize_active();
+        if((int)ActiveParticleList.size() < num_active_total) {
+            if(host_candidates_left) {*host_candidates_left = 0;}
+            gpu_gravtree_sync_active_ranks_on_gpu(nullptr, 0);
+            return 0;
+        }
+    }
     if(processed_zeroed && !(*processed_zeroed)) {
         const size_t n_clear = ActiveParticleList.size();
 #ifdef _OPENMP

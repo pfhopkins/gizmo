@@ -2617,23 +2617,34 @@ extern "C" int gpu_force_update_hmax_local(void)
             int *claim_cursor = flags_dev, *claim_overflow = flags_dev + 1, *claim_list = claim_list_dev;
             const int *act = active_dev;
             const integertime ti = ti_now;
-            Kokkos::parallel_for("gpu_hmax_claim_chains", n_active, KOKKOS_LAMBDA(const int idx) {
-                const int i = act[idx];
-                if(!(Pp[i].Mass > 0)) {return;}
-                int no = Fa[i];
-                while(no >= 0) {
-                    const int off = no - base;
-                    if((mirror ? tree.node_ti[off] : No[no].Ti_current) == ti) {break;}
-                    if(Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &Ex[no].Flag, gclaim) == gclaim) {break;}
-                    const int slot = Kokkos::atomic_fetch_add(claim_cursor, 1);
-                    if(slot < claim_cap_i) {claim_list[slot] = no;}
-                    else {Kokkos::atomic_store(claim_overflow, 1);}
-                    no = mirror ? tree.father[off] : No[no].u.d.father;
+            bool claim_ok = false;
+            try {
+                Kokkos::parallel_for("gpu_hmax_claim_chains", n_active, KOKKOS_LAMBDA(const int idx) {
+                    const int i = act[idx];
+                    if(!(Pp[i].Mass > 0)) {return;}
+                    int no = Fa[i];
+                    while(no >= 0) {
+                        const int off = no - base;
+                        if((mirror ? tree.node_ti[off] : No[no].Ti_current) == ti) {break;}
+                        if(Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &Ex[no].Flag, gclaim) == gclaim) {break;}
+                        const int slot = Kokkos::atomic_fetch_add(claim_cursor, 1);
+                        if(slot < claim_cap_i) {claim_list[slot] = no;}
+                        else {Kokkos::atomic_store(claim_overflow, 1);}
+                        no = mirror ? tree.father[off] : No[no].u.d.father;
+                    }
+                });
+                OTH_CONTROL_SITE(HmaxClaimFence);
+                Kokkos::fence("gpu_hmax_claim_chains");
+                claim_ok = !gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
+            } catch(...) {
+                try { Kokkos::fence("gpu_hmax_claim_chains_recover"); } catch(...) {}
+                if(gizmo_controlled_stop_local_reason() == NULL) {
+                    gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: claim chains threw",
+                                                  __FILE__, __LINE__, __FUNCTION__);
                 }
-            });
-            OTH_CONTROL_SITE(HmaxClaimFence);
-            Kokkos::fence("gpu_hmax_claim_chains");
-            if(gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active)) {
+                claim_ok = false;
+            }
+            if(!claim_ok) {
                 DomainList = NULL;
                 DomainNumChanged = 0;
                 return 1;
@@ -2670,74 +2681,89 @@ extern "C" int gpu_force_update_hmax_local(void)
         int *reach_stamps = hmax_tested_reach ? hmax_reach_stamps : nullptr;
         const int top_count = NTopnodes;
         const double max_kernel_radius = (double) All.MaxKernelRadius;
-        Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(0, n_active),
-                             KOKKOS_LAMBDA(const int idx) {
-            const int i = act[idx];
-            const GpuHmaxParticle p = hmax_particle(i, Pp, max_kernel_radius);
-            if(p.type < 0) {return;}
+        bool raise_ok = false;
+        try {
+            Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(0, n_active),
+                                 KOKKOS_LAMBDA(const int idx) {
+                const int i = act[idx];
+                const GpuHmaxParticle p = hmax_particle(i, Pp, max_kernel_radius);
+                if(p.type < 0) {return;}
 #if defined(ADAPTIVE_GRAVSOFT_FORALL)
-            const int scalar_eligible = 1;
+                const int scalar_eligible = 1;
 #else
-            const volatile int scalar_eligible = (p.type == 0);
+                const volatile int scalar_eligible = (p.type == 0);
 #endif
-            const volatile int divv_eligible = p.growth_eligible;
-            int no = Fa[i];
-            while(no >= 0) {
-                const int off = no - base;
-                /* as the host form: climb only while something grows */
-                const int per_type_grew = gpu_atomic_raise_myfloat(mirror ? &tree.hmax_per_type[(size_t)off * 6 + p.type] : &Ex[no].hmax_per_type[p.type], (MyFloat) p.radius);
-                int scalar_grew = scalar_eligible ? (mirror ? gpu_atomic_raise_mygravfloat(&tree.hmax[off], p.scalar_radius)
-                                                        : gpu_atomic_raise_myfloat(&Ex[no].hmax, p.scalar_radius)) : 0;
-                if(divv_eligible && (mirror ? gpu_atomic_raise_mygravfloat(&tree.divVmax[off], p.growth)
-                                             : gpu_atomic_raise_myfloat(&Ex[no].divVmax, p.growth))) {scalar_grew = 1;}
-                if(!(scalar_grew || per_type_grew)) {break;}
-                {
-                    const int slot = Kokkos::atomic_fetch_add(raised_cursor, 1);
-                    if(slot < raised_cap_i) {raised[slot] = no;}
-                    else {Kokkos::atomic_store(raised_overflow, 1);}
-                }
-                if((mirror ? tree.bitflags[off] : No[no].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {
-                    if(Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &Ex[no].Flag, gband) != gband) {
-                        const int slot = Kokkos::atomic_fetch_add(dcount, 1);
-                        if(slot < ntop) {dlist[slot] = no;}
+                const volatile int divv_eligible = p.growth_eligible;
+                int no = Fa[i];
+                while(no >= 0) {
+                    const int off = no - base;
+                    /* as the host form: climb only while something grows */
+                    const int per_type_grew = gpu_atomic_raise_myfloat(mirror ? &tree.hmax_per_type[(size_t)off * 6 + p.type] : &Ex[no].hmax_per_type[p.type], (MyFloat) p.radius);
+                    int scalar_grew = scalar_eligible ? (mirror ? gpu_atomic_raise_mygravfloat(&tree.hmax[off], p.scalar_radius)
+                                                            : gpu_atomic_raise_myfloat(&Ex[no].hmax, p.scalar_radius)) : 0;
+                    if(divv_eligible && (mirror ? gpu_atomic_raise_mygravfloat(&tree.divVmax[off], p.growth)
+                                                 : gpu_atomic_raise_myfloat(&Ex[no].divVmax, p.growth))) {scalar_grew = 1;}
+                    if(!(scalar_grew || per_type_grew)) {break;}
+                    {
+                        const int slot = Kokkos::atomic_fetch_add(raised_cursor, 1);
+                        if(slot < raised_cap_i) {raised[slot] = no;}
+                        else {Kokkos::atomic_store(raised_overflow, 1);}
                     }
-                    break;
+                    if((mirror ? tree.bitflags[off] : No[no].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {
+                        if(Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &Ex[no].Flag, gband) != gband) {
+                            const int slot = Kokkos::atomic_fetch_add(dcount, 1);
+                            if(slot < ntop) {dlist[slot] = no;}
+                        }
+                        break;
+                    }
+                    no = mirror ? tree.father[off] : No[no].u.d.father;
                 }
-                no = mirror ? tree.father[off] : No[no].u.d.father;
-            }
-            if(reach_stamps) {
-                const double covered = i < coverage.count ? (double)coverage.radius[i] : -1.;
-                if(covered >= 0 && p.radius <= covered) {return;}
-                if(covered >= 0) {
-                    int invalid = 0;
-                    const double growth = divv_eligible ? p.growth : 0.;
-                    const double grown = aggregate_radius_bound(covered, growth * coverage.drift, 1., max_kernel_radius, &invalid);
-                    if(!invalid && grown >= 0 && p.radius <= grown) {return;}
-                }
-                int leaf = Fa[i];
-                while(leaf >= 0) {
-                    const int off = leaf - base;
-                    if((mirror ? tree.bitflags[off] : No[leaf].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {break;}
-                    leaf = mirror ? tree.father[off] : No[leaf].u.d.father;
-                }
-                const int offset = leaf - base;
-                if(leaf >= 0 && offset >= 0 && offset < top_count) {
-                    Kokkos::atomic_store(reach_stamps + offset, reach_stamp);
-                    if(Kokkos::atomic_exchange(mirror ? &tree.flag[offset] : &Ex[leaf].Flag, gband) != gband) {
-                        const int slot = Kokkos::atomic_fetch_add(dcount, 1);
-                        if(slot < ntop) {dlist[slot] = leaf;}
+                if(reach_stamps) {
+                    const double covered = i < coverage.count ? (double)coverage.radius[i] : -1.;
+                    if(covered >= 0 && p.radius <= covered) {return;}
+                    if(covered >= 0) {
+                        int invalid = 0;
+                        const double growth = divv_eligible ? p.growth : 0.;
+                        const double grown = aggregate_radius_bound(covered, growth * coverage.drift, 1., max_kernel_radius, &invalid);
+                        if(!invalid && grown >= 0 && p.radius <= grown) {return;}
+                    }
+                    int leaf = Fa[i];
+                    while(leaf >= 0) {
+                        const int off = leaf - base;
+                        if((mirror ? tree.bitflags[off] : No[leaf].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {break;}
+                        leaf = mirror ? tree.father[off] : No[leaf].u.d.father;
+                    }
+                    const int offset = leaf - base;
+                    if(leaf >= 0 && offset >= 0 && offset < top_count) {
+                        Kokkos::atomic_store(reach_stamps + offset, reach_stamp);
+                        if(Kokkos::atomic_exchange(mirror ? &tree.flag[offset] : &Ex[leaf].Flag, gband) != gband) {
+                            const int slot = Kokkos::atomic_fetch_add(dcount, 1);
+                            if(slot < ntop) {dlist[slot] = leaf;}
+                        }
                     }
                 }
+            });
+            OTH_CONTROL_SITE(HmaxRaiseFence);
+            Kokkos::fence("gpu_hmax_raise_bands");
+            raise_ok = !gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active);
+        } catch(...) {
+            try { Kokkos::fence("gpu_hmax_raise_bands_recover"); } catch(...) {}
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: raise bands threw",
+                                              __FILE__, __LINE__, __FUNCTION__);
             }
-        });
-        OTH_CONTROL_SITE(HmaxRaiseFence);
-        Kokkos::fence("gpu_hmax_raise_bands");
-        if(gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active)) {
+            raise_ok = false;
+        }
+        if(!raise_ok) {
+            /* A partial raise may have grown child bounds without ancestors; do NOT fall back to
+             * host replay (which stops at already-grown children). A controlled stop is already
+             * requested; return 0 with 0 changed leaves so MPI_Allgather completes cleanly and
+             * the run stops at the next collective poll. */
             if(!mirror) {gpu_node_dirty_mark_unsafe();}
             mode_b_host_tree_refresh_nodes_from_device();
             DomainList = NULL;
             DomainNumChanged = 0;
-            return 1;
+            return 0;
         }
     }
     /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical

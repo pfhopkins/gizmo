@@ -365,6 +365,7 @@ void mechanical_fb_calc_toplevel(void)
         const int max_modes = mechfb_compute_num_modes();
         int mode_loc[6] = {0, 0, 0, 0, 0, 0};
         std::vector<int> nl_active_vec;
+        step_materialize_active();
         const int n_act = (int) ActiveParticleList.size();
         int shadow_n = 0;
         const HostWalkShadowParticle *walk_shadow = host_walk_shadow_ptr(&shadow_n);
