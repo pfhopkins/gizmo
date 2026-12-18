@@ -9,6 +9,7 @@
 #include <sys/types.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"
 #define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */

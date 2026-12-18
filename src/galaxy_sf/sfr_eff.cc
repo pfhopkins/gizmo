@@ -11,6 +11,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "single_star_imf.h"
 #include "single_star_sf_event.h"

@@ -10,6 +10,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 #include "../system/gpu_particles_arena.h"
 #include "../domain/gpu_domain.h"   /* gpu_domain_timebin_links */
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_* */

@@ -15,6 +15,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_control.h"
 /* Timestep functions — single source in timestep_functions.h */
 #include "../core/timestep_functions.h"
 
