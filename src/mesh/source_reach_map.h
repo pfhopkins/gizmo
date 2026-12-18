@@ -28,8 +28,9 @@
  * is not wanted a tree build builds nothing and frees everything the map owns.  When wanted, a tree build or moment
  * refresh arms a deferred build (one Alltoall + Alltoallv) that runs at the first opportunity while no time has passed
  * since the build: after force_update_hmax (folding post-density KernelRadius/divVmax), at any earlier symmetric
- * discovery (with a defensive post-hmax refresh if >= 5% of global particles are active and >= 5% of top leaves went
- * stale), or at the end-of-hydro fallback when no discovery has run on the tree yet.  Every decision is rank-uniform
+ * discovery, or at the end-of-hydro fallback when no discovery has run on the tree yet. Builds require at least 5% of
+ * global particles active. A defensive post-hmax refresh also requires at least 5% of top leaves stale.
+ * Every decision is rank-uniform
  * and routing stays exact whatever the gate decides.  Each rank keeps the lists for its own leaves U.
  * Host only; read-only during the walks. */
 
@@ -53,7 +54,8 @@ SourceReachCoverage source_reach_map_coverage();
 /* At a rank-uniform point after force_update_hmax() (or inside a symmetric discovery / end of hydro at the treebuild
  * timestamp): build the map now if the gate wants it, no time has passed since the last tree build, and either it is
  * not built yet or (defensive path when built pre-density) force_update_hmax() advanced the hmax generation with >= 5%
- * of global particles active and >= 5% of top leaves stale at this same All.Ti_Current (at most one stale-refresh per
+ * of top leaves stale at this same All.Ti_Current. Both build opportunities require >= 5% of global particles active
+ * (at most one stale refresh per
  * build). Charges any build/collective time to CPU_TREEBUILD via cpu_charge_child so every caller attributes map work
  * uniformly. Collective; rank-uniform. */
 void source_reach_map_build_if_due(void);
