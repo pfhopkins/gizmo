@@ -318,7 +318,21 @@ int transport_subcycle_keep_topology(void)
      * lists must have made the collective heap admission at build time. */
     const auto &dev = gizmo_sym_neighbor_list_device;
     const bool lazy = !gizmo_sym_neighbor_list.offsets && dev.offsets;
-    const bool device_fits = gpu_ngb_list_storage_bytes(dev) <= 256ULL * 1024 * 1024;
+    size_t csr_keep_cap = 256ULL * 1024 * 1024;
+    {
+        size_t free_b = 0, total_b = 0;
+        if(GizmoRanksPerGpu > 0 && gizmo_gpu_device_memory(&free_b, &total_b) && total_b > 0) {
+            const size_t reserve = std::min<size_t>(19ULL << 30, (total_b / 64ULL) * 19ULL);
+            const size_t budget = total_b - reserve;
+            const size_t used = total_b - std::min(total_b, free_b);
+            if(used < budget) {
+                const size_t per_rank_room = (budget - used) / (size_t)GizmoRanksPerGpu;
+                const size_t scaled = std::min<size_t>(2ULL << 30, per_rank_room / 4ULL);
+                if(scaled > csr_keep_cap) {csr_keep_cap = scaled;}
+            }
+        }
+    }
+    const bool device_fits = gpu_ngb_list_storage_bytes(dev) <= csr_keep_cap;
     const int need_pool = (NTask > 1 && gizmo_sym_any_active_global) ? 1 : 0;
     const size_t active_bytes = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int);
     int *active_heap = gizmo_sym_active_indices_on_heap ? gizmo_sym_active_indices : (int *)malloc(active_bytes);

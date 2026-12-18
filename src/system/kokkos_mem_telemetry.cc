@@ -97,7 +97,13 @@ static int classify_bucket(const char *label)
     if(!strncmp(label, "fine_sidecar",       12)) {return GIZMO_KOKBUCKET_FINE_SIDECAR;}
     if(!strncmp(label, "treescratch_build_", 18)) {return GIZMO_KOKBUCKET_TREESCRATCH_BUILD;}
     if(!strncmp(label, "treescratch_moment_",19)) {return GIZMO_KOKBUCKET_TREESCRATCH_MOMENT;}
-    if(!strncmp(label, "tree_",               5)) {return GIZMO_KOKBUCKET_TREE_ARRAYS;}
+    if(!strncmp(label, "tree_",               5) ||
+       !strncmp(label, "let_",                4) ||
+       !strncmp(label, "gpu_let_",            8) ||
+       !strncmp(label, "pseudo_",             7) ||
+       !strncmp(label, "force_kick_",        11)) {return GIZMO_KOKBUCKET_TREE_ARRAYS;}
+    if(!strncmp(label, "grav_s3_",            8) ||
+       !strncmp(label, "s3_",                 3)) {return GIZMO_KOKBUCKET_GRAVITY_WALK;}
     if(!strncmp(label, "ngl_sidx_",           9)) {return GIZMO_KOKBUCKET_NGL_SIDX;}
     if(!strncmp(label, "ngl_packet_",         11)) {return GIZMO_KOKBUCKET_NGL_PACKET;}
     if(!strncmp(label, "ngl_moded_",          10)) {return GIZMO_KOKBUCKET_NGL_MODE_D_CALL;}

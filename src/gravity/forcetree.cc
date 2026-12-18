@@ -37,6 +37,7 @@
 #include "gpu_topology_build.h"
 #include "gpu_topology_finalize.h"
 #include "gpu_pseudo_update.h"
+#include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
 
 /*! \file forcetree.c
@@ -5885,7 +5886,10 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     const long long keep_slots = local_slots + (long long) Numforeignnodes;
     const int old_foreign = AllocatedForeignNodes;
     const bool speculative_only = old_foreign >= req;
-    const long long tight_thresh = IMAX((8LL * req + 4) / 5, (17LL * global_max_foreign + 19) / 20);
+    const bool coherent_gpu = !gizmo_gpu_is_host_backend() && gizmo_gpu_memory_is_host_coherent();
+    const long long tight_thresh = coherent_gpu
+        ? (7LL * req + 4) / 5
+        : IMAX((8LL * req + 4) / 5, (17LL * global_max_foreign + 19) / 20);
     const bool piggyback = sync_grow_any && old_foreign < tight_thresh;
     if(speculative_only && !piggyback) {return 0;}
 
@@ -5934,8 +5938,12 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
     if(speculative_only)
     {
         /* Another rank already needs a physical grow. Use its window if either
-         * target fits while the old storage remains live. */
-        if(!try_target(IMAX(req * 7 / 4, global_max_foreign)) && !try_target(req * 27 / 20)) {return 0;}
+         * target fits while the old storage remains live. On coherent GPUs, stay
+         * proportional to local demand rather than inflating every rank to global_max. */
+        const long long spec_target = coherent_gpu
+            ? (req * 7 / 4)
+            : IMAX(req * 7 / 4, global_max_foreign);
+        if(!try_target(spec_target) && !try_target(req * 27 / 20)) {return 0;}
     }
     else
     {
@@ -5947,7 +5955,7 @@ int force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any)
         const long long pref = req + geometric_headroom;
         const bool is_first_step = All.Ti_Current == 0 && RestartFlag != 1;
         const long long local_target = IMAX(req * 7 / 4, is_first_step ? req * 5 / 2 : 0LL);
-        const long long targets[] = {piggyback ? IMAX(local_target, global_max_foreign) : local_target,
+        const long long targets[] = {(piggyback && !coherent_gpu) ? IMAX(local_target, global_max_foreign) : local_target,
                                      local_target, req * 7 / 4, req * 27 / 20,
                                      IMAX(req * 5 / 4, g_live_foreign_sidecar_slots * 5 / 4)};
         long long tried = -1;

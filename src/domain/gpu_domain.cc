@@ -2176,7 +2176,8 @@ static bool dd_hbm_admits(size_t bytes)
 {
     size_t free_b = 0, total_b = 0;
     if(!gizmo_gpu_device_memory(&free_b, &total_b) || total_b == 0) {return true;}   /* unknown: dd_buf_reserve still checks free room */
-    const size_t ceiling = (total_b / 64ULL) * 45ULL;
+    const size_t reserve = std::min<size_t>(19ULL << 30, (total_b / 64ULL) * 19ULL);
+    const size_t ceiling = total_b - reserve;
     free_b += gizmo_gpu_device_cache_bytes();
     const size_t used = (total_b > free_b) ? total_b - free_b : 0;
     return used <= ceiling && bytes <= ceiling - used;

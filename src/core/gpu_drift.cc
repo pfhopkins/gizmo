@@ -1027,10 +1027,15 @@ particle_arena::LayoutStamp bin_layout{};
 StepIndices bin_rebuild_ids, bin_tile_ranks, bin_tile_counts;
 int *step_drift_outside = nullptr;
 
-bool step_device_available()
+bool step_device_storage_accessible()
 {
     return !gizmo_gpu_default_space_is_host() && gizmo_particle_storage_device_reads_in_place()
         && Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
+}
+
+bool step_device_available()
+{
+    return !gizmo_gpu_memory_is_host_coherent() && step_device_storage_accessible();
 }
 
 bool membership_current()
@@ -1482,7 +1487,7 @@ const int *step_active_device_ids()
     if(active_on_device && active_layout.generation == particle_arena::layout_stamp().generation) {
         return current_kick.count ? current_kick.ids : nullptr;
     }
-    if(!step_device_available()) {return nullptr;}
+    if(!step_device_storage_accessible()) {return nullptr;}
     step_materialize_active();
     const int count = int(ActiveParticleList.size());
     if(!count || !current_kick.reserve(count, "step_current_kick")) {return nullptr;}

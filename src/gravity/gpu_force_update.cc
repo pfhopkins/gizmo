@@ -1059,7 +1059,12 @@ gpu_atomic_raise_mygravfloat(MyGravFloat *addr, MyGravFloat val)
  * ========================================================================= */
 extern "C" void gpu_force_update_tree(void)
 {
-    gpu_gravity_tree_ensure_host_aos("gpu_force_update_tree");   /* this route updates the node arrays */
+    if(!gpu_gravity_tree_ensure_host_aos("gpu_force_update_tree")) {
+        /* Materialization already requested a controlled stop; drain the collective top-node exchange cleanly. */
+        DomainNumChanged = 0;
+        force_finish_kick_nodes();
+        return;
+    }
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     PRINT_STATUS("Kick-subroutine will prepare for dynamic update of tree (GPU)");
@@ -1602,10 +1607,11 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     } catch(const std::exception &) {
         return false;
     }
+    if(!step_prepare_timestep_membership()) {return false;}
     StepActiveDeviceView active;
     const int *indices = step_borrow_active_device(active) && active.count == count
                        ? active.ids : step_active_device_ids();
-    if(!indices || !step_prepare_timestep_membership()) {return false;}
+    if(!indices) {return false;}
     const size_t proposal_bytes = size_t(count) * sizeof(TimestepBinEntry);
     const size_t bytes = proposal_bytes + size_t(count) * sizeof(TimestepProposalException);
     bool transient = false;

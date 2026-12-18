@@ -3308,7 +3308,8 @@ static void gx_walk_export_discover(
     g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
     int receiver_done_on_device = 0;
     if(recv_in_window) {
-        if(receiver_ok && dense && res) {
+        if(receiver_ok && dense && res &&
+           (search_mode != NGB_SEARCH_SYMMETRIC || !gizmo_gpu_memory_is_host_coherent())) {
             const double started = MPI_Wtime();
             int outcome = GX_RECEIVER_FAILED;
             try {
@@ -3340,7 +3341,9 @@ static void gx_walk_export_discover(
                              (size_t)tot_r * sizeof(*recv));
         }
     }
-    if(receiver_ok && !receiver_done_on_device && dense && (search_mode == NGB_SEARCH_ONEWAY || search_mode == NGB_SEARCH_SYMMETRIC)) {
+    if(receiver_ok && !receiver_done_on_device && dense &&
+       (search_mode == NGB_SEARCH_ONEWAY ||
+        (search_mode == NGB_SEARCH_SYMMETRIC && !gizmo_gpu_memory_is_host_coherent()))) {
         std::vector<int> &envelope_peer = scratch.envelope_peer;
         envelope_peer.clear();
         int ep_ok = 1;

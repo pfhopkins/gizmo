@@ -6867,7 +6867,7 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
                    search_radius_factor, nullptr, nullptr, "symlist",
                    search_radius_factor, MODE_B_RADIUS_DEFAULT, -1, nullptr, keep_device != nullptr,
                    canonical_query_rows, device_active_indices, nullptr, true);
-    if(raw_radii_out && (!canonical_query_rows || !gpu_nl.d_radii)) {
+    if(raw_radii_out && (!canonical_query_rows || !gpu_nl.d_radii || search_radius_factor != 1.0)) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, num_active))
 #endif
