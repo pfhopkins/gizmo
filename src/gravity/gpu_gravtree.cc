@@ -430,22 +430,40 @@ extern "C" unsigned int gravity_last_ninter_get(int target)
     return ((uint32_t) (packed >> 32) == g_last_grav_ninter_epoch) ? (unsigned int) (packed & 0xffffffffULL) : 0u;
 }
 
+static inline bool gravtree_discrete_device_storage()
+{
+    return !gizmo_gpu_default_space_is_host()
+        && !gizmo_gpu_memory_is_host_coherent()
+        && gizmo_particle_storage_device_reads_in_place();
+}
+
 extern "C" void gravity_last_ninter_note_active_means(const int *active_list, int n_active, const float *grav_work_start,
                                                        double *gravwork_delta_sum_out)
 {
     if(gravwork_delta_sum_out) {*gravwork_delta_sum_out = 0.0;}
-    if(!active_list || !grav_work_start || n_active <= 0) {return;}
+    if(!grav_work_start || n_active <= 0) {return;}
+    StepActiveDeviceView active_view;
+    const bool borrowed_ids = (active_list == nullptr) && step_borrow_active_device(active_view)
+        && active_view.count == n_active && active_view.ids != nullptr;
+    if(!borrowed_ids && !active_list) {
+        step_materialize_active();
+        active_list = ActiveParticleList.data();
+        if(!active_list || (int)ActiveParticleList.size() < n_active) {return;}
+    }
     long long bin_sum[TIMEBINS] = {0};
     long long bin_cnt[TIMEBINS] = {0};
     bool reduced_on_gpu = false;
-    if(gizmo_particle_storage_is_device_resident()
-       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))
+    const bool allow_gpu = gizmo_particle_storage_is_device_resident()
+        && ((borrowed_ids && gravtree_discrete_device_storage())
+            || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active));
+    if(allow_gpu)
     {
-        const size_t idx_b = (size_t) n_active * sizeof(int);
+        const size_t idx_b = borrowed_ids ? 0u : (size_t) n_active * sizeof(int);
         const size_t wrk_b = (size_t) n_active * sizeof(float);
         const size_t red_b = (size_t) (2 * TIMEBINS) * sizeof(unsigned long long);
         if(gizmo_device_has_room(idx_b + wrk_b + red_b + sizeof(double) + 64u, 0.5)) {
-            int *d_idx = (int *) gizmo_gpu_alloc_device(idx_b, "grav_means_idx");
+            int *d_idx_alloc = borrowed_ids ? nullptr : (int *) gizmo_gpu_alloc_device(idx_b, "grav_means_idx");
+            const int *d_idx = borrowed_ids ? active_view.ids : d_idx_alloc;
             float *d_wrk = d_idx ? (float *) gizmo_gpu_alloc_device(wrk_b, "grav_means_wrk") : nullptr;
             unsigned long long *d_red = d_wrk ? (unsigned long long *) gizmo_gpu_alloc_device(red_b, "grav_means_red") : nullptr;
             double *d_sum = d_red ? (double *) gizmo_gpu_alloc_device(sizeof(double), "grav_means_sum") : nullptr;
@@ -454,9 +472,11 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
                 unsigned long long h_red[2 * TIMEBINS] = {0};
                 try {
                     GIZMO_GPU_ENSURE_ALL_FRESH();
-                    Kokkos::deep_copy(exec,
-                                      Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx, (size_t) n_active),
-                                      Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+                    if(d_idx_alloc) {
+                        Kokkos::deep_copy(exec,
+                                          Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_idx_alloc, (size_t) n_active),
+                                          Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, (size_t) n_active));
+                    }
                     Kokkos::deep_copy(exec,
                                       Kokkos::View<float*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_wrk, (size_t) n_active),
                                       Kokkos::View<const float*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(grav_work_start, (size_t) n_active));
@@ -535,11 +555,16 @@ extern "C" void gravity_last_ninter_note_active_means(const int *active_list, in
             if(d_red) {gizmo_gpu_free_device(d_red);}
             if(d_sum) {gizmo_gpu_free_device(d_sum);}
             if(d_wrk) {gizmo_gpu_free_device(d_wrk);}
-            if(d_idx) {gizmo_gpu_free_device(d_idx);}
+            if(d_idx_alloc) {gizmo_gpu_free_device(d_idx_alloc);}
         }
     }
     if(!reduced_on_gpu)
     {
+    if(!active_list) {
+        step_materialize_active();
+        active_list = ActiveParticleList.data();
+        if(!active_list || (int)ActiveParticleList.size() < n_active) {return;}
+    }
 #ifdef _OPENMP
     if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_active)) {
 #pragma omp parallel
@@ -5012,6 +5037,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
              * struct copy P_dev[i] = P[i] would be self-assignment. */
 
             nsucceeded++;
+        } else {
+            ProcessedFlag[i] = 0;
         }
     }
     Costtotal += costtotal_added;
@@ -5365,6 +5392,8 @@ extern "C" int gpu_ewald_walk_primary(void)
             P[target].GravAccel[2] += d_acc[a][2];
             ProcessedFlag[target] = 1;
             nsucceeded++;
+        } else {
+            ProcessedFlag[i] = 0;
         }
     }
 
@@ -5412,23 +5441,29 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
 {
     (void) hermite_only;
     if(n_active <= 0) {return 1;}
-    if(!active_list || !P) {return 0;}
+    if(!P) {return 0;}
+    StepActiveDeviceView active_view;
+    const bool borrowed_ids = (active_list == nullptr) && step_borrow_active_device(active_view)
+        && active_view.count == n_active && active_view.ids != nullptr;
+    if(!borrowed_ids && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+       || (!(borrowed_ids && gravtree_discrete_device_storage())
+           && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {return 0;}
 
     const bool want_frz = (frozen_cand_out != nullptr);
     const bool want_wrk = (grav_work_out != nullptr && grav_work_bin_out != nullptr);
     const bool want_fb  = (feedback_time_out != nullptr);
     const bool want_st  = (stellar_r_out != nullptr && stellar_cand_out != nullptr);
     const size_t n = (size_t) n_active;
-    const size_t need_b = n * (sizeof(int)
+    const size_t need_b = n * ((borrowed_ids ? 0u : sizeof(int))
                                + (want_frz ? sizeof(unsigned char) : 0u)
                                + (want_wrk ? (sizeof(float) + sizeof(signed char)) : 0u)
                                + (want_fb ? sizeof(MyFloat) : 0u)
                                + (want_st ? (2u * sizeof(MyFloat)) : 0u)) + 64u;
     if(!gizmo_device_has_room(need_b, 0.5)) {return 0;}
 
-    int *d_act = (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_pre_act");
+    int *d_act_alloc = borrowed_ids ? nullptr : (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_pre_act");
+    const int *d_act = borrowed_ids ? active_view.ids : d_act_alloc;
     unsigned char *d_frz = (d_act && want_frz) ? (unsigned char *) gizmo_gpu_alloc_device(n * sizeof(unsigned char), "grav_pre_frz") : nullptr;
     float *d_wrk = (d_act && want_wrk) ? (float *) gizmo_gpu_alloc_device(n * sizeof(float), "grav_pre_wrk") : nullptr;
     signed char *d_bin = (d_wrk && want_wrk) ? (signed char *) gizmo_gpu_alloc_device(n * sizeof(signed char), "grav_pre_bin") : nullptr;
@@ -5446,9 +5481,11 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
         const Kokkos::DefaultExecutionSpace exec;
         try {
             GIZMO_GPU_ENSURE_ALL_FRESH();
-            Kokkos::deep_copy(exec,
-                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act, n),
-                              Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, n));
+            if(d_act_alloc) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act_alloc, n),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, n));
+            }
             struct particle_data *kp = P;
             Kokkos::parallel_for("gpu_gravtree_prewalk_init", Kokkos::RangePolicy<>(exec, 0, n_active),
                                  KOKKOS_LAMBDA(const int ii) {
@@ -5526,7 +5563,7 @@ extern "C" int gpu_gravtree_prewalk_init(const int *active_list, int n_active, i
     if(d_bin) {gizmo_gpu_free_device(d_bin);}
     if(d_wrk) {gizmo_gpu_free_device(d_wrk);}
     if(d_frz) {gizmo_gpu_free_device(d_frz);}
-    if(d_act) {gizmo_gpu_free_device(d_act);}
+    if(d_act_alloc) {gizmo_gpu_free_device(d_act_alloc);}
     return ok;
 }
 
@@ -5543,9 +5580,14 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
     return 0;
 #else
     if(n_active <= 0) {return 1;}
-    if(!active_list || !P) {return 0;}
+    if(!P) {return 0;}
+    StepActiveDeviceView active_view;
+    const bool borrowed_ids = (active_list == nullptr) && step_borrow_active_device(active_view)
+        && active_view.count == n_active && active_view.ids != nullptr;
+    if(!borrowed_ids && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active)) {return 0;}
+       || (!(borrowed_ids && gravtree_discrete_device_storage())
+           && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {return 0;}
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     if(!binary_replay_ii_out || binary_replay_cap <= 0 || !n_binary_replay_out) {return 0;}
 #else
@@ -5553,14 +5595,15 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
 #endif
     const bool have_frz = (frozen_cand != nullptr);
     const size_t n = (size_t) n_active;
-    const size_t need_b = n * sizeof(int) + (have_frz ? n * sizeof(unsigned char) : 0u)
+    const size_t need_b = (borrowed_ids ? 0u : n * sizeof(int)) + (have_frz ? n * sizeof(unsigned char) : 0u)
 #if (SINGLE_STAR_TIMESTEPPING > 0)
         + (size_t) (binary_replay_cap + 1) * sizeof(int)
 #endif
         + 64u;
     if(!gizmo_device_has_room(need_b, 0.5)) {return 0;}
 
-    int *d_act = (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_fin_act");
+    int *d_act_alloc = borrowed_ids ? nullptr : (int *) gizmo_gpu_alloc_device(n * sizeof(int), "grav_fin_act");
+    const int *d_act = borrowed_ids ? active_view.ids : d_act_alloc;
     unsigned char *d_frz = (d_act && have_frz) ? (unsigned char *) gizmo_gpu_alloc_device(n * sizeof(unsigned char), "grav_fin_frz") : nullptr;
 #if (SINGLE_STAR_TIMESTEPPING > 0)
     int *d_bin_ii = (d_act && (!have_frz || d_frz)) ? (int *) gizmo_gpu_alloc_device((size_t) binary_replay_cap * sizeof(int), "grav_fin_bin") : nullptr;
@@ -5574,9 +5617,11 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
         const Kokkos::DefaultExecutionSpace exec;
         try {
             GIZMO_GPU_ENSURE_ALL_FRESH();
-            Kokkos::deep_copy(exec,
-                              Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act, n),
-                              Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, n));
+            if(d_act_alloc) {
+                Kokkos::deep_copy(exec,
+                                  Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_act_alloc, n),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(active_list, n));
+            }
             if(have_frz) {
                 Kokkos::deep_copy(exec,
                                   Kokkos::View<unsigned char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_frz, n),
@@ -5787,7 +5832,7 @@ extern "C" int gpu_gravtree_finalize(const int *active_list, int n_active, int h
     if(d_bin_ii)  {gizmo_gpu_free_device(d_bin_ii);}
 #endif
     if(d_frz) {gizmo_gpu_free_device(d_frz);}
-    if(d_act) {gizmo_gpu_free_device(d_act);}
+    if(d_act_alloc) {gizmo_gpu_free_device(d_act_alloc);}
     return ok;
 #endif
 }

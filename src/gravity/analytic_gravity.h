@@ -108,9 +108,13 @@ void add_analytic_gravitational_forces()
 void GravAccel_set_zeros_if_needed()
 {
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF) /* zero gravaccel [difference is that RT_SELFGRAVITY_OFF... option still computes everything above ]*/
-    const int n_act = (int) ActiveParticleList.size();
+    StepActiveDeviceView active_zero;
+    const bool zero_resident = step_borrow_active_device(active_zero);
+    if(!zero_resident) {step_materialize_active();}
+    const int n_act = zero_resident ? active_zero.count : (int) ActiveParticleList.size();
     if(n_act <= 0) {return;}
-    if(gpu_gravaccel_set_zeros(ActiveParticleList.data(), n_act)) {return;}
+    if(gpu_gravaccel_set_zeros(zero_resident ? NULL : ActiveParticleList.data(), n_act)) {return;}
+    step_materialize_active();
     const int *act = ActiveParticleList.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
@@ -322,9 +326,13 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions()
     double mspecial_tot=0;
     for(int k=0;k<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;k++) {mspecial_tot += All.Mass_of_SpecialParticle[k];}
     if(mspecial_tot <= 0) {return;}
-    const int n_act = (int)ActiveParticleList.size();
+    StepActiveDeviceView active_nzoom;
+    const bool nzoom_resident = step_borrow_active_device(active_nzoom);
+    if(!nzoom_resident) {step_materialize_active();}
+    const int n_act = nzoom_resident ? active_nzoom.count : (int)ActiveParticleList.size();
     if(n_act <= 0) {return;}
-    if(gpu_gravaccel_special_nuclear_zoom(ActiveParticleList.data(), n_act)) {return;}
+    if(gpu_gravaccel_special_nuclear_zoom(nzoom_resident ? NULL : ActiveParticleList.data(), n_act)) {return;}
+    step_materialize_active();
     const int *act = ActiveParticleList.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))

@@ -143,10 +143,13 @@ static std::vector<unsigned char> TreeforceCandidateFrozen;
 
 void gravity_freeze_treeforce_candidates(void)
 {
-    const int n_act = (int) ActiveParticleList.size();
+    StepActiveDeviceView active_view;
+    const bool resident_ids = step_borrow_active_device(active_view);
+    if(!resident_ids) {step_materialize_active();}
+    const int n_act = resident_ids ? active_view.count : (int) ActiveParticleList.size();
     TreeforceCandidateFrozen.assign((size_t) n_act, 0);
     if(n_act <= 0) {return;}
-    if(gpu_gravtree_prewalk_init(ActiveParticleList.data(), n_act,
+    if(gpu_gravtree_prewalk_init(resident_ids ? NULL : ActiveParticleList.data(), n_act,
 #ifdef HERMITE_INTEGRATION
                                  HermiteOnlyFlag ? 1 : 0,
 #else
@@ -154,6 +157,7 @@ void gravity_freeze_treeforce_candidates(void)
 #endif
                                  TreeforceCandidateFrozen.data(),
                                  NULL, NULL, NULL, NULL, NULL)) {return;}
+    step_materialize_active();
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act))
 #endif
@@ -482,7 +486,6 @@ void gravity_tree(void)
        pass re-selects after the primary pass has already written those fields, and an import repair
        redoes both passes. */
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-    step_materialize_active();
     gravity_freeze_treeforce_candidates();
 #endif
 
@@ -522,11 +525,14 @@ void gravity_tree(void)
     std::vector<MyFloat> stellar_r_at_call_start(n_active_list);
     std::vector<MyFloat> stellar_cand_at_call_start(n_active_list);
 #endif
-    // The current snapshot helper stages its input from HostSpace.
-    OTH_CONTROL_SITE(GravityPrewalkHostIds);
-    step_materialize_active();
+    StepActiveDeviceView prewalk_active;
+    const bool prewalk_resident = step_borrow_active_device(prewalk_active) && prewalk_active.count == n_active_list;
+    if(!prewalk_resident) {
+        OTH_CONTROL_SITE(GravityPrewalkHostIds);
+        step_materialize_active();
+    }
     const int prewalk_gpu_ok = gpu_gravtree_prewalk_init(
-        ActiveParticleList.data(), n_active_list,
+        prewalk_resident ? NULL : ActiveParticleList.data(), n_active_list,
 #ifdef HERMITE_INTEGRATION
         HermiteOnlyFlag ? 1 : 0,
 #else
@@ -546,6 +552,10 @@ void gravity_tree(void)
 #endif
     );
     if(!prewalk_gpu_ok) {
+        if(prewalk_resident) {
+            OTH_CONTROL_SITE(GravityPrewalkHostIds);
+            step_materialize_active();
+        }
 #ifdef _OPENMP
         const int use_omp_grav_init = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_active_list);
         #pragma omp parallel for schedule(static) if(use_omp_grav_init)
@@ -583,12 +593,24 @@ gravity_walk_attempt:
     {
         NextParticle = 0;	/* begin with this index */
         GravPrimaryCandPos = NULL;
-        GravPrimaryLoopLen = (int) ActiveParticleList.size();
-        GravPrimaryCandidatesPrewalked = false;
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
+        StepActiveDeviceView walk_active;
+        const bool walk_resident = (Ewald_iter == 0) && step_borrow_active_device(walk_active);
+#if !defined(HERMITE_INTEGRATION) && !defined(ADAPTIVE_TREEFORCE_UPDATE)
+        const bool defer_processed_zero = walk_resident;
+#else
+        const bool defer_processed_zero = false;
 #endif
-        for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
+        if(!defer_processed_zero) {
+            step_materialize_active();
+            GravPrimaryLoopLen = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
+#endif
+            for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
+        } else {
+            GravPrimaryLoopLen = walk_active.count;
+        }
+        GravPrimaryCandidatesPrewalked = false;
         BufferCollisionFlag = 0; /* set to zero before operations begin */
 
         /* Speculative GPU pre-pass: walks the local tree on GPU for each
@@ -607,10 +629,9 @@ gravity_walk_attempt:
          * walk that actually happened on both accelerated and host-only builds. */
         tstart = my_second();
         int host_candidates = 0;   /* the Ewald-correction walk takes every target alone, so its host loop needs no packets */
+        int gpu_walk_succeeded = 0;
         if(Ewald_iter == 0) {
-            StepActiveDeviceView active;
-            const bool resident = step_borrow_active_device(active);
-            gpu_gravtree_walk_primary(&host_candidates, resident ? &active : nullptr);
+            gpu_walk_succeeded = gpu_gravtree_walk_primary(&host_candidates, walk_resident ? &walk_active : nullptr);
         } else {
             gpu_ewald_walk_primary();
         }
@@ -629,6 +650,15 @@ gravity_walk_attempt:
                 GravPrimaryLoopLen = 0;
                 NextParticle = 0;
             } else {
+                if(defer_processed_zero) {
+                    step_materialize_active();
+                    if(gpu_walk_succeeded == 0) {
+#ifdef _OPENMP
+                        #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) ActiveParticleList.size()))
+#endif
+                        for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
+                    }
+                }
                 const int *cand_pos = NULL;
                 const int cand_n = gpu_gravtree_host_candidates(&cand_pos);
                 if(cand_pos && cand_n == host_candidates) {
@@ -785,6 +815,7 @@ gravity_walk_attempt:
                     }
                     gravity_clear_incomplete_import();
                     Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
+                    step_materialize_active();
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
@@ -876,6 +907,7 @@ gravity_walk_attempt:
                      * first.  That reorders the particles, so the pass is redone from the start of the call: the
                      * work it counted is put back while the particles still sit where it was recorded, and the
                      * state kept by position in the active list is taken again from the reordered list. */
+                    step_materialize_active();
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].Min_Sink_FeedbackTime = feedback_time_at_call_start[ii];}
@@ -887,6 +919,7 @@ gravity_walk_attempt:
                     gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
                     repair_status = force_treebuild_gravity();
                     if(repair_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91573);}
+                    step_materialize_active();
                     grav_work_at_call_start.resize(ActiveParticleList.size()); grav_work_bin_at_call_start.resize(ActiveParticleList.size());
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {grav_work_at_call_start[ii] = P[ActiveParticleList[ii]].GravWork; grav_work_bin_at_call_start[ii] = P[ActiveParticleList[ii]].MinGravWorkBin;}
 #if defined(ADAPTIVE_TREEFORCE_UPDATE) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
@@ -915,6 +948,7 @@ gravity_walk_attempt:
                  * domain decomposition balances on.  Only the active set can have been written, so
                  * only the active set is restored: a step with few actives must not pay for NumPart. */
                 Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
+                step_materialize_active();
                 for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                 for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
@@ -1119,12 +1153,16 @@ gravity_walk_attempt:
         int binary_replay_ii[256];
         int n_binary_replay = 0;
         const int n_fin = step_active_iteration_count();
-        OTH_CONTROL_SITE(GravityFinalizeHostIds);
-        step_materialize_active();
+        StepActiveDeviceView fin_active;
+        const bool fin_resident = step_borrow_active_device(fin_active) && fin_active.count == n_fin;
+        if(!fin_resident) {
+            OTH_CONTROL_SITE(GravityFinalizeHostIds);
+            step_materialize_active();
+        }
         const int upd_old_acc = !(header.flag_ic_info == FLAG_SECOND_ORDER_ICS && All.Ti_Current == 0 && RestartFlag == 0);
         int frz_n = 0;
         const unsigned char *frz_ptr = gravity_treeforce_candidate_frozen_data(&frz_n);
-        if(gpu_gravtree_finalize(ActiveParticleList.data(), n_fin,
+        if(gpu_gravtree_finalize(fin_resident ? NULL : ActiveParticleList.data(), n_fin,
 #ifdef HERMITE_INTEGRATION
                                  HermiteOnlyFlag ? 1 : 0,
 #else
@@ -1136,8 +1174,10 @@ gravity_walk_attempt:
         {
 #if (SINGLE_STAR_TIMESTEPPING > 0)
             if(n_binary_replay > 0) {
+                step_materialize_active();
                 for(int b = 0; b < n_binary_replay; b++) {finalize_one_host(binary_replay_ii[b]);}
             } else if(n_binary_replay < 0) {
+                step_materialize_active();
                 for(int ii = 0; ii < n_fin; ii++) {
                     const int idx = ActiveParticleList[ii];
                     if(P[idx].Type == 5 && P[idx].is_in_a_binary == 1) {finalize_one_host(ii);}
@@ -1145,6 +1185,10 @@ gravity_walk_attempt:
             }
 #endif
         } else {
+            if(fin_resident) {
+                OTH_CONTROL_SITE(GravityFinalizeHostIds);
+                step_materialize_active();
+            }
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_fin))
 #endif
@@ -1159,6 +1203,7 @@ gravity_walk_attempt:
 
 
 #ifdef GRAVACCEL_RETAINED_ON_SKIPPED_WALK
+    step_materialize_active();
     /* the tree part of the acceleration, for every particle this call rebuilt: what its skipped walks advance with the jerk. A skipped
        walk has already advanced its own. The analytic terms and the forces added after gravity go on top, afresh each step */
 #ifdef _OPENMP
@@ -1173,6 +1218,7 @@ gravity_walk_attempt:
     add_analytic_gravitational_forces(); /* add analytic terms, which -CAN- be enabled even if self-gravity is not */
 
 #ifdef STELLAR_DILATION_LOCAL_FRAME
+    step_materialize_active();
     /* Compute the final stellar dilation candidate after G scaling and analytic/PM
        external accelerations are in place so external forces are counted consistently. */
 #ifdef _OPENMP
@@ -1209,10 +1255,17 @@ gravity_walk_attempt:
     cpu_charge(CPU_TREEWAIT2, timewait2);
     double gravwork_new = 0.0;
 #ifndef SELFGRAVITY_OFF
-    OTH_CONTROL_SITE(GravityWorkHostIds);
-    step_materialize_active();
-    gravity_last_ninter_note_active_means(ActiveParticleList.data(), step_active_iteration_count(),
-                                        grav_work_at_call_start.data(), &gravwork_new);
+    {
+        StepActiveDeviceView work_active;
+        const int n_work = step_active_iteration_count();
+        const bool work_resident = step_borrow_active_device(work_active) && work_active.count == n_work;
+        if(!work_resident) {
+            OTH_CONTROL_SITE(GravityWorkHostIds);
+            step_materialize_active();
+        }
+        gravity_last_ninter_note_active_means(work_resident ? NULL : ActiveParticleList.data(), n_work,
+                                              grav_work_at_call_start.data(), &gravwork_new);
+    }
 #endif
 
     /* Accumulate substantial GPU walks throughout the window. Sampling only

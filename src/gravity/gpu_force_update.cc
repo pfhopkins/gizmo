@@ -5025,15 +5025,16 @@ int gpu_gravaccel_set_zeros(const int *active_list, int n_active)
 {
 #if defined(SELFGRAVITY_OFF) || defined(RT_SELFGRAVITY_OFF)
     if(n_active <= 0) {return 1;}
-    if(!active_list || !P) {return 0;}
+    if(!P) {return 0;}
+    StepActiveDeviceView active;
+    const bool borrowed = (active_list == nullptr || active_list == ActiveParticleList.data())
+                        && step_borrow_active_device(active) && active.count == n_active && active.ids != nullptr;
+    if(!borrowed && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
        || (!step_discrete_particle_storage()
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {
         return 0;
     }
-    StepActiveDeviceView active;
-    const bool borrowed = active_list == ActiveParticleList.data() && step_borrow_active_device(active)
-                        && active.count == n_active;
     int *staged_ids = borrowed ? nullptr : (int *)gizmo_gpu_alloc_device(
         (size_t)n_active * sizeof(int), "gravaccel_zero_act");
     const int *d_act = borrowed ? active.ids : staged_ids;
@@ -5083,7 +5084,11 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
 {
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES
     if(n_active <= 0) {return 1;}
-    if(!active_list || !P) {return 0;}
+    if(!P) {return 0;}
+    StepActiveDeviceView active;
+    const bool borrowed = (active_list == nullptr || active_list == ActiveParticleList.data())
+                        && step_borrow_active_device(active) && active.count == n_active && active.ids != nullptr;
+    if(!borrowed && !active_list) {return 0;}
     if(!gizmo_particle_storage_is_device_resident()
        || (!step_discrete_particle_storage()
            && !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, (long long) n_active))) {
@@ -5103,9 +5108,6 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
     }
     if(mspecial_tot <= 0.0) {return 1;}
 
-    StepActiveDeviceView active;
-    const bool borrowed = active_list == ActiveParticleList.data() && step_borrow_active_device(active)
-                        && active.count == n_active;
     int *staged_ids = borrowed ? nullptr : (int *)gizmo_gpu_alloc_device(
         (size_t)n_active * sizeof(int), "gravaccel_nzoom_act");
     const int *d_act = borrowed ? active.ids : staged_ids;
