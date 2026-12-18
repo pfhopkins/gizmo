@@ -1267,6 +1267,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 }
             }
         }
+        int cert_behind = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
@@ -1280,7 +1281,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
             double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
             double rr[6] = {-1, -1, -1, -1, -1, -1};
             size_t i = 0;
-            walk_members(t, [&](int p, bool staged) {
+            const bool completed = walk_members(t, [&](int p, bool staged) {
                 const auto input = member_input(p, staged);
                 cert.inputs[i++] = input;
                 double x = input.pos[0] - center[0], y = input.pos[1] - center[1], z = input.pos[2] - center[2];
@@ -1291,6 +1292,15 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                 const double test = g_scale_max * grown_radius(input.radius, cert.growth) + cert.widen;
                 cert.max_test = DMAX(cert.max_test, test);
             });
+            if(!completed || i != (size_t)cert.members) {
+                cert.members = -1;
+                cert.n_entries = cert.remote_entries = 0;
+                cert.inputs.reset();
+                cert.entries.reset();
+                __atomic_store_n(&stop_all, 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&cert_behind, 1, __ATOMIC_RELAXED);
+                continue;
+            }
             cert.envelope = finalize_source_reach_entry(t, -1, lo, hi, rr);
             if(cert.n_entries > 1) {
                 auto *entries = cert.entries.get();
@@ -1298,6 +1308,7 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, cons
                           [](const SourceReachEntry &a, const SourceReachEntry &b) {return a.u_leaf < b.u_leaf;});
             }
         }
+        if(cert_behind) {behind = 1;}
     }
     return failed ? 1 : (behind ? 2 : 0);
 }
@@ -1749,6 +1760,19 @@ void build_now(int usable)
                 send_offsets[r] = (int)(first * entry_bytes);
             }
             if(ok >= 2) {
+                size_t per_thread_live_bytes = 0;
+                for(int tid = 0; tid < nthr; tid++) {
+                    per_thread_live_bytes += per_thread[tid].capacity() * sizeof(SourceReachEntry);
+                }
+                const size_t out_bytes = (size_t)off * sizeof(SourceReachEntry);
+                if(g_exchange_budget.reserved > SRM_EXCHANGE_BYTES
+                   || g_exchange_budget.used > SRM_EXCHANGE_BYTES - g_exchange_budget.reserved
+                   || per_thread_live_bytes > SRM_EXCHANGE_BYTES - g_exchange_budget.reserved - g_exchange_budget.used
+                   || out_bytes > SRM_EXCHANGE_BYTES - g_exchange_budget.reserved - g_exchange_budget.used - per_thread_live_bytes) {
+                    ok = 0;
+                }
+            }
+            if(ok >= 2) {
                 outgoing.resize((size_t)off);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1) if(off >= 4096 && nthr > 1)
@@ -2097,7 +2121,7 @@ double source_reach_map_cold_budget(void)
 
 int source_reach_map_can_build_now(void)
 {
-    return (!g_valid && build_active_enough() && g_tree_ti == All.Ti_Current) ? 1 : 0;
+    return (!g_valid && g_tree_ti == All.Ti_Current) ? 1 : 0;
 }
 
 void source_reach_map_gate_fill(long long *v, double t_discovery, int stopped, long long n_queries)
