@@ -198,7 +198,7 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
                 Vec3<MyDouble> VelPred_j = CellP[j].VelPred; // set the velocity of neighbor
                 NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos,P[j].Pos,VelPred_j,-1); /* in a shearing box, wrap velocities for shearing boxes if needed [literally does nothing if not shearing box here] */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                Vec3<MyDouble> ParticleVel_j = CellP[j].VelPred; // set the com-element velocity of neighbor
+                Vec3<MyDouble> ParticleVel_j = CellP[j].ParticleVel; /* velocity of j's mesh-generating point: the faces move with the mesh, not the fluid */
                 NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos,P[j].Pos,ParticleVel_j,-1); /* wrap velocities for shearing boxes if needed */
 #endif
                 kernel.dv = local.Vel - VelPred_j;
