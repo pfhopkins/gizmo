@@ -2425,11 +2425,50 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     }
     const double t2 = my_second();
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+#if defined(_OPENMP) && defined(CRFLUID_EVOLVE_SPECTRUM)
+    std::vector<int> cr_order;
+    if(n_elig >= 64 && omp_get_max_threads() > 1 && !gizmo_controlled_stop_local_reason()) {
+        try {
+            std::vector<unsigned char> work((size_t)n_elig);
+            // Estimate from the cooled cell, which supplies Ne and the thermal state
+            // to the ordered spectral solve. Bucket zero includes empty spectra.
+#pragma omp parallel for schedule(static)
+            for(int j = 0; j < n_elig; ++j) {
+                double dtime = get_particle_timestep_in_physical(j, hp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+                dtime *= All.Transport_Subcycle_dt_fraction;
+#endif
+                const int bucket = 1 + CR_cooling_work_bucket(j, hc[j].Ne,
+                    hc[j].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS,
+                    dtime * UNIT_TIME_IN_CGS, hc);
+                work[j] = (unsigned char)bucket;
+            }
+            int counts[5] = {};
+            for(unsigned char bucket : work) {counts[bucket]++;}
+            int starts[5] = {}, nonempty = 0;
+            for(int b = 4; b >= 0; --b) {
+                if(b < 4) {starts[b] = starts[b + 1] + counts[b + 1];}
+                nonempty += counts[b] > 0;
+            }
+            if(nonempty > 1) {
+                cr_order.resize((size_t)n_elig);
+                for(int j = 0; j < n_elig; ++j) {cr_order[starts[work[j]]++] = j;}
+            }
+        } catch(const std::bad_alloc &) {
+            cr_order.clear(); // original dynamic schedule
+        }
+    }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
     for(int j = 0; j < n_elig; ++j) {
-        if(!gizmo_controlled_stop_local_reason()) {cooling_apply_cr_losses(j, hp, hc);}
+#if defined(_OPENMP) && defined(CRFLUID_EVOLVE_SPECTRUM)
+        const int row = cr_order.empty() ? j : cr_order[j];
+#else
+        const int row = j;
+#endif
+        if(!gizmo_controlled_stop_local_reason()) {cooling_apply_cr_losses(row, hp, hc);}
     }
 #endif
     const double t3 = my_second();

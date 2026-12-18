@@ -793,7 +793,7 @@ void ghost_writeback_begin_wakeup_prezeroed_gpu(void)
     gpu_particles_arena_invalidate();
 }
 
-void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan)
+void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan, int scan_on_host)
 {
     ghost_write_detector_register_writeback();
     if (NTask <= 1) return;
@@ -803,12 +803,12 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
     int *home_rank  = ghost_get_home_rank();
     int *home_index = ghost_get_home_index();
 
-    /* Extract sparse nonzero (g, wakeup) pairs on GPU (fallback host OMP if GPU declines). */
+    /* Extract the same sparse payload on the backend that ran the fluxes when host is requested. */
     int *nz_g = nullptr, *nz_w = nullptr;
     int n_nz = 0;
     std::vector<int> host_nz_g, host_nz_w;
     if (!skip_local_scan && num_ghosts > 0) {
-        if (!gpu_domain_extract_ghost_wakeups(num_local, num_ghosts, &nz_g, &nz_w, &n_nz)) {
+        if (scan_on_host || !gpu_domain_extract_ghost_wakeups(num_local, num_ghosts, &nz_g, &nz_w, &n_nz)) {
             for (int g = 0; g < num_ghosts; g++) {
                 const int w = P[num_local + g].wakeup;
                 if (w > 0) {

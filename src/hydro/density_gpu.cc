@@ -4426,10 +4426,10 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 #endif
 }
 
-extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghosts)
+extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghosts, int run_on_host)
 {
     if(num_ghosts <= 0) {return;}
-    if(gizmo_particle_storage_device_reads_in_place() != 0
+    if(!run_on_host && gizmo_particle_storage_device_reads_in_place() != 0
        && gizmo_gpu_default_space_is_host() == 0
        && ((!gizmo_gpu_memory_is_host_coherent() && num_ghosts >= 256)
            || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))) {

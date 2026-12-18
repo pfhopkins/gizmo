@@ -825,6 +825,9 @@ static inline void gx_pack_send_slot(const struct particle_data *src_P,
  * wrong answer. Nothing can corrupt it in the other direction, because no path
  * moves a particle backwards -- drift_particle refuses that outright. */
 static integertime g_ghost_pool_current_ti = -1;
+// A same-time restore has to refresh payload values, but can retain the
+// proof that the owners named by the parked send list have already drifted.
+static integertime g_restored_send_slots_ti = -1;
 integertime ghost_pool_current_ti(void) { return g_ghost_pool_current_ti; }
 
 /* Advance every particle about to be exported to the current time, so nothing
@@ -4154,6 +4157,7 @@ void ghost_exchange_cleanup(void)
     NumGhostParticles = 0;
     NumPart_before_ghost = -1;
     g_ghost_pool_current_ti = -1;   /* the pool the stamp described is gone */
+    g_restored_send_slots_ti = -1;
     /* Free ghost provenance map */
     if(ghost_home_rank_map)  { free(ghost_home_rank_map);  ghost_home_rank_map = NULL; }
     if(ghost_home_index_map) { free(ghost_home_index_map); ghost_home_index_map = NULL; }
@@ -4218,7 +4222,10 @@ static struct {
     int parked, num_local, num_gas_live, num_ghosts, send_home_count;
     int *home_rank, *home_index, *recv_count, *recv_disp, *send_count, *send_disp, *send_home_idx;
     ghost_send_set_t send_home_set;
-} g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, {NULL, 0u, NULL, 0, 0, 0}};
+    integertime current_ti;
+    long long identity_epoch;
+    uint64_t layout_generation;
+} g_parked_pool = {};
 
 static void gx_corridor_plan_park();
 static void gx_corridor_plan_discard_parked();
@@ -4238,6 +4245,9 @@ int ghost_pool_park(void)
     gx_corridor_plan_park();
     if(NumGhostParticles > GhostEpochHighWater) {GhostEpochHighWater = NumGhostParticles;}
     g_parked_pool.parked = 1;
+    g_parked_pool.current_ti = g_ghost_pool_current_ti;
+    g_parked_pool.identity_epoch = g_supply_identity_epoch;
+    g_parked_pool.layout_generation = particle_arena::layout_stamp().generation;
     g_parked_pool.num_local = NumPart_before_ghost;    g_parked_pool.num_gas_live = N_gas;
     g_parked_pool.num_ghosts = NumGhostParticles;      g_parked_pool.send_home_count = ghost_send_home_count;
     g_parked_pool.home_rank = ghost_home_rank_map;     g_parked_pool.home_index = ghost_home_index_map;
@@ -4255,6 +4265,7 @@ int ghost_pool_park(void)
     ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0};
     NumPart = NumPart_before_ghost; N_gas = N_gas_before_ghost;
     NumGhostParticles = 0; NumPart_before_ghost = -1; g_ghost_pool_current_ti = -1;
+    g_restored_send_slots_ti = -1;
     return 1;
 }
 
@@ -4278,6 +4289,9 @@ int ghost_pool_restore(void)
     g_parked_pool.parked = 0;
     g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */
     g_ghost_pool_current_ti = -1; /* values unspecified until refreshed */
+    const bool same_owners = g_parked_pool.identity_epoch == g_supply_identity_epoch
+        && g_parked_pool.layout_generation == particle_arena::layout_stamp().generation;
+    g_restored_send_slots_ti = same_owners ? g_parked_pool.current_ti : -1;
     ghost_corridor_plan_clear();
     return 1;
 }
@@ -4347,7 +4361,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
         if(rec && !restore_mode && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
         if(restore_mode && (!rec || pred != NULL)) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
     }
-    if(rc == GHOST_REFRESH_OK && restore_mode) {
+    if(rc == GHOST_REFRESH_OK && restore_mode && g_restored_send_slots_ti != All.Ti_Current) {
         if(gx_certify_send_list_current(ghost_send_home_idx, ghost_send_home_count, All.Ti_Current) != 0) {
             rc = GHOST_REFRESH_FAIL_POOL_MUTATED;
         }
@@ -4635,7 +4649,8 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
        send order (ghost_send_home_idx) that produced this pool.
        A compact record requires g_ghost_pool_current_ti == All.Ti_Current (checked above),
        so every sent particle is already drifted to the current time. */
-    const int send_list_current = rec ? 0 : gx_certify_send_list_current(ghost_send_home_idx, ns, All.Ti_Current);
+    const int send_list_current = (rec || g_restored_send_slots_ti == All.Ti_Current)
+        ? 0 : gx_certify_send_list_current(ghost_send_home_idx, ns, All.Ti_Current);
     /* Replay ONLY the forward transport, overwriting the EXISTING ghost slots at
        [NumPart_before_ghost, NumPart). Slots land at identical offsets by
        construction, so ghost_home_rank/index maps + any built CSR stay valid. */

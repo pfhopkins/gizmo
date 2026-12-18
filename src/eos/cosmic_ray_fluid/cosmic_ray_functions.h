@@ -734,6 +734,13 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
     /* define a bunch of general-use variables below */
     //double *bin_slopes; bin_slopes = cell[target].CosmicRay_PwrLaw_Slopes_in_Bin; // if directly evolving slope
     double *ntot_evolved; ntot_evolved = cell[target].CosmicRay_Number_in_Bin; double bin_slopes[N_CR_PARTICLE_BINS]; // if directly evolving number
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+    struct SlopeInputs {
+        double energy, number;
+        bool valid = false;
+    };
+    SlopeInputs slope_inputs[N_CR_PARTICLE_BINS];
+#endif
     double *Ucr, Ucr_tot=0; if(mode_driftkick==0) {Ucr=cell[target].CosmicRayEnergy;} else {Ucr=cell[target].CosmicRayEnergyPred;}
     int k; for(k=0;k<N_CR_PARTICLE_BINS;k++) {Ucr_tot+=Ucr[k];} // check total energy since some fluid cells can have no CRs
     if(Ucr_tot < MIN_REAL_NUMBER) {return true;} // catch - nothing to do here //
@@ -786,6 +793,9 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
         const int NR_key = CR_check_if_bin_is_nonrelativistic(k);
         bin_slopes[k] = CR_return_slope_from_number_and_energy_in_bin(Ucr[k], ntot_evolved[k], E_GeV, k); // initialize slopes to use below from LUT, if not directly evolving them
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+        slope_inputs[k] = {Ucr[k], ntot_evolved[k], Ucr[k] > 0 && ntot_evolved[k] > 0};
+#endif
         if(All.CR_species_ID_in_bin[k] < 0) {if(R0<min_R_e) {min_R_e=R0;}} else {if(R0<min_R_p) {min_R_p=R0;}} // record minimum rigidity to use in limits applied below
         if(All.CR_species_ID_in_bin[k] < 0) {if(R0>max_R_e) {max_R_e=R0;}} else {if(R0>max_R_p) {max_R_p=R0;}} // record minimum rigidity to use in limits applied below
         double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(target,k, cell); // get the closure function
@@ -1004,6 +1014,10 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
     /* Host-only uniform-substep quadrature caches (L1-resident, zero GPU scratch impact).
      * Across all uniform substeps (dt == dt_target, up to 1e4), the 10-point quadrature grid,
      * denominators 1/(1+tau*x) or (x^3-3*tau)^(2/3), log-ratios, and x_to_edge are invariant. */
+    struct CrIntegralCache {
+        double slope, rate, inside, outgoing;
+        bool valid = false;
+    };
     struct CrQuadBinCache {
         int valid = 0; // 1 = ready, -1 = fallback
         int mode = 0;
@@ -1039,6 +1053,8 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         if(species_ID<0) {dt_target = DMIN(dtime_cgs, dt_min_e);} else {dt_target = DMIN(dtime_cgs, dt_min_p);} // allow separate timesteps for e and p, since there is no direct exchange between them in the subcycle below
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
         CrQuadBinCache quad_cache[N_CR_PARTICLE_BINS];
+        CrIntegralCache edge_fraction[N_CR_PARTICLE_BINS];
+        CrIntegralCache quad_integral[N_CR_PARTICLE_BINS];
         double had_exp_cache[N_CR_PARTICLE_BINS];
         double had_dfac_cache[N_CR_PARTICLE_BINS];
         unsigned char had_cache_valid[N_CR_PARTICLE_BINS] = {};
@@ -1143,6 +1159,9 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
 
                                     Ucr[j_s] += U_donor; // update energy in secondary bin
                                     ntot_evolved[j_s] += N_donor; // update number in secondary bin
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                    slope_inputs[j_s] = {Ucr[j_s], ntot_evolved[j_s], Ucr[j_s] > 0 && ntot_evolved[j_s] > 0};
+#endif
                                     bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV_s,j_s); // get the updated slope for this bin
 
                                     if(split_two_bin==1) {j_s -= 1;
@@ -1158,6 +1177,9 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
 
                                         //ntot_evolved[j_s] += facN * N_donor;
                                         ntot_evolved[j_s] += N_donor; // update number in secondary bin
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                        slope_inputs[j_s] = {Ucr[j_s], ntot_evolved[j_s], Ucr[j_s] > 0 && ntot_evolved[j_s] > 0};
+#endif
                                         bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV_s,j_s);
                                     }
 
@@ -1176,6 +1198,9 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                             N_donor = (U_donor/E_GeV_s) * ((gamma_one_s + egy_slopemode_s) / (gamma_one_s)) * (xp_gamma_one_s - xm_gamma_one_s) / (xp_gamma_one_s*xp_e_s - xm_gamma_one_s*xm_e_s); // injected number in bin
                                             Ucr[j_s] += U_donor;
                                             ntot_evolved[j_s] += N_donor;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                            slope_inputs[j_s] = {Ucr[j_s], ntot_evolved[j_s], Ucr[j_s] > 0 && ntot_evolved[j_s] > 0};
+#endif
                                             bin_slopes[j_s] = CR_return_slope_from_number_and_energy_in_bin(Ucr[j_s],ntot_evolved[j_s],E_GeV_s,j_s); j_s++;
                                         }}
                                 }
@@ -1184,6 +1209,13 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                         }
 #else
                         if(E_GeV_bin[j] > 0.28) {double fac=exp(-DMIN(hadronic_coeff*dt*speed_corr, 60.)); Ucr[j]*=fac; ntot_evolved[j]*=fac;} // only >~GeV trigger threshold for collisions //
+#endif
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                        auto &input = slope_inputs[j];
+                        if(input.valid && (__builtin_memcmp(&input.energy, &Ucr[j], sizeof(double)) ||
+                                           __builtin_memcmp(&input.number, &ntot_evolved[j], sizeof(double)))) {
+                            input.valid = false;
+                        }
 #endif
                         dn_flux=0; de_flux=0; // make sure these are zero'd for next step
                         continue; // these -destroy- CRs, decreasing N and E identically [ignoring secondary production for now], leaving slope un-modified and -no- bin-to-bin fluxes: easy to solve, just modify total energy+number identically in the bin //
@@ -1252,8 +1284,24 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                 }
 #endif
                             }
-                            dn_lostfrombin = ntot * CR_adiabatic_edge_fraction(direction * gamma_one, edge_width, bin_width);
-                            const double energy_fraction = CR_adiabatic_edge_fraction(direction * (gamma_one + kinetic_power), edge_width, bin_width);
+                            double number_fraction, energy_fraction;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                            auto &edge = edge_fraction[j];
+                            if(uniform_dt && edge.valid &&
+                               !__builtin_memcmp(&edge.slope, &slope_gamma, sizeof(double)) &&
+                               !__builtin_memcmp(&edge.rate, &rate_dt, sizeof(double))) {
+                                number_fraction = edge.inside;
+                                energy_fraction = edge.outgoing;
+                            } else
+#endif
+                            {
+                                number_fraction = CR_adiabatic_edge_fraction(direction * gamma_one, edge_width, bin_width);
+                                energy_fraction = CR_adiabatic_edge_fraction(direction * (gamma_one + kinetic_power), edge_width, bin_width);
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                                if(uniform_dt) {edge = {slope_gamma, rate_dt, number_fraction, energy_fraction, true};}
+#endif
+                            }
+                            dn_lostfrombin = ntot * number_fraction;
                             etot_final_allparticlesfrombin = etot * norm_fac;
                             direct_outgoing_energy = etot_final_allparticlesfrombin * energy_fraction;
                             etot_final_inbin = etot_final_allparticlesfrombin * (1. - energy_fraction);
@@ -1301,6 +1349,7 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                     double u_int = 0., u_int_xe = 0.;
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
                                     if(uniform_dt && (quad_cache[j].valid == 0 || quad_cache[j].mode != 2)) {
+                                        quad_integral[j].valid = false;
                                         CrQuadBinCache &cc = quad_cache[j];
                                         cc.mode = 2;
                                         cc.xe_step = -1;
@@ -1350,26 +1399,35 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                         cc.valid = ok ? 1 : -1;
                                     }
                                     if(uniform_dt && quad_cache[j].valid == 1 && quad_cache[j].mode == 2) {
-                                        const CrQuadBinCache &cc = quad_cache[j];
-                                        const double pow_step = exp(gamma_one * dlnx);
-                                        double pow_x = cc.xmin_is_xm ? xm_gamma_one : exp(gamma_one * cc.ln_xmin);
-                                        double f0 = pow_x * cc.val0;
-                                        for(int m = 0; m < cc.n_steps; ++m) {
-                                            pow_x = cc.clipped[m] ? xp_gamma_one : (pow_x * pow_step);
-                                            const double f1 = pow_x * cc.val[m];
-                                            const double u_int_fac = cr_log_mean_step(
-                                                cc.step_dlnx[m], f0, f1,
-                                                gamma_one * cc.step_dlnx[m] + cc.ln_val_ratio[m], true);
-                                            u_int += u_int_fac;
-                                            if(m == cc.xe_step) {
-                                                const double f1_e = xe_gamma_one * cc.val_xe;
-                                                u_int_xe += cr_log_mean_step(
-                                                    cc.dlnx_xe, f0, f1_e,
-                                                    gamma_one * cc.dlnx_xe + cc.ln_val_ratio_xe, true);
-                                            } else if(cc.le_xe[m]) {
-                                                u_int_xe += u_int_fac;
+                                        auto &integral = quad_integral[j];
+                                        if(integral.valid &&
+                                           !__builtin_memcmp(&integral.slope, &slope_gamma, sizeof(double)) &&
+                                           !__builtin_memcmp(&integral.rate, &rate_dt, sizeof(double))) {
+                                            u_int = integral.inside;
+                                            u_int_xe = integral.outgoing;
+                                        } else {
+                                            const CrQuadBinCache &cc = quad_cache[j];
+                                            const double pow_step = exp(gamma_one * dlnx);
+                                            double pow_x = cc.xmin_is_xm ? xm_gamma_one : exp(gamma_one * cc.ln_xmin);
+                                            double f0 = pow_x * cc.val0;
+                                            for(int m = 0; m < cc.n_steps; ++m) {
+                                                pow_x = cc.clipped[m] ? xp_gamma_one : (pow_x * pow_step);
+                                                const double f1 = pow_x * cc.val[m];
+                                                const double u_int_fac = cr_log_mean_step(
+                                                    cc.step_dlnx[m], f0, f1,
+                                                    gamma_one * cc.step_dlnx[m] + cc.ln_val_ratio[m], true);
+                                                u_int += u_int_fac;
+                                                if(m == cc.xe_step) {
+                                                    const double f1_e = xe_gamma_one * cc.val_xe;
+                                                    u_int_xe += cr_log_mean_step(
+                                                        cc.dlnx_xe, f0, f1_e,
+                                                        gamma_one * cc.dlnx_xe + cc.ln_val_ratio_xe, true);
+                                                } else if(cc.le_xe[m]) {
+                                                    u_int_xe += u_int_fac;
+                                                }
+                                                f0 = f1;
                                             }
-                                            f0 = f1;
+                                            integral = {slope_gamma, rate_dt, u_int, u_int_xe, true};
                                         }
                                     } else
 #endif
@@ -1499,6 +1557,7 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                 double u_int = 0., u_int_xe = 0.;
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
                                 if(uniform_dt && (quad_cache[j].valid == 0 || quad_cache[j].mode != 3)) {
+                                    quad_integral[j].valid = false;
                                     CrQuadBinCache &cc = quad_cache[j];
                                     cc.mode = 3;
                                     cc.xe_step = -1;
@@ -1537,26 +1596,35 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                     cc.valid = ok ? 1 : -1;
                                 }
                                 if(uniform_dt && quad_cache[j].valid == 1 && quad_cache[j].mode == 3) {
-                                    const CrQuadBinCache &cc = quad_cache[j];
-                                    const double pow_step = exp(g1 * dlnx);
-                                    double pow_x = xm_gamma_one * xm;
-                                    double f0 = pow_x * cc.val0;
-                                    for(int m = 0; m < cc.n_steps; ++m) {
-                                        pow_x = cc.clipped[m] ? (xp_gamma_one * xp) : (pow_x * pow_step);
-                                        const double f1 = pow_x * cc.val[m];
-                                        const double u_int_fac = cr_log_mean_step(
-                                            cc.step_dlnx[m], f0, f1,
-                                            g1 * cc.step_dlnx[m] + cc.ln_val_ratio[m], true);
-                                        u_int += u_int_fac;
-                                        if(m == cc.xe_step) {
-                                            const double f1_e = (xe_gamma_one * x_to_edge) * cc.val_xe;
-                                            u_int_xe += cr_log_mean_step(
-                                                cc.dlnx_xe, f0, f1_e,
-                                                g1 * cc.dlnx_xe + cc.ln_val_ratio_xe, true);
-                                        } else if(cc.le_xe[m]) {
-                                            u_int_xe += u_int_fac;
+                                    auto &integral = quad_integral[j];
+                                    if(integral.valid &&
+                                       !__builtin_memcmp(&integral.slope, &slope_gamma, sizeof(double)) &&
+                                       !__builtin_memcmp(&integral.rate, &rate_dt, sizeof(double))) {
+                                        u_int = integral.inside;
+                                        u_int_xe = integral.outgoing;
+                                    } else {
+                                        const CrQuadBinCache &cc = quad_cache[j];
+                                        const double pow_step = exp(g1 * dlnx);
+                                        double pow_x = xm_gamma_one * xm;
+                                        double f0 = pow_x * cc.val0;
+                                        for(int m = 0; m < cc.n_steps; ++m) {
+                                            pow_x = cc.clipped[m] ? (xp_gamma_one * xp) : (pow_x * pow_step);
+                                            const double f1 = pow_x * cc.val[m];
+                                            const double u_int_fac = cr_log_mean_step(
+                                                cc.step_dlnx[m], f0, f1,
+                                                g1 * cc.step_dlnx[m] + cc.ln_val_ratio[m], true);
+                                            u_int += u_int_fac;
+                                            if(m == cc.xe_step) {
+                                                const double f1_e = (xe_gamma_one * x_to_edge) * cc.val_xe;
+                                                u_int_xe += cr_log_mean_step(
+                                                    cc.dlnx_xe, f0, f1_e,
+                                                    g1 * cc.dlnx_xe + cc.ln_val_ratio_xe, true);
+                                            } else if(cc.le_xe[m]) {
+                                                u_int_xe += u_int_fac;
+                                            }
+                                            f0 = f1;
                                         }
-                                        f0 = f1;
+                                        integral = {slope_gamma, rate_dt, u_int, u_int_xe, true};
                                     }
                                 } else
 #endif
@@ -1626,7 +1694,20 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                     if(do_cooling_ops || dn_flux_fromprevbin != 0 || de_flux_fromprevbin != 0) {
                         ntot += dn_flux_fromprevbin; // update the bin with the -already cooled- CRs from the previous bin
                         etot += de_flux_fromprevbin; // update the bin with the -already cooled- CRs from the previous bin
-                        if(ntot > 0 && etot > 0) {slope_gamma = CR_return_slope_from_number_and_energy_in_bin(etot, ntot, E_bin_NtoE, j);} else {slope_gamma=0;} // get the updated slope for this bin
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                        // Compare after adding incoming flux. The carried slope can be stale
+                        // after catastrophic losses, even when the current sweep changes nothing.
+                        auto &input = slope_inputs[j];
+                        if(!input.valid || __builtin_memcmp(&input.energy, &etot, sizeof(double)) ||
+                                           __builtin_memcmp(&input.number, &ntot, sizeof(double)))
+#endif
+                        {
+                            slope_gamma = (ntot > 0 && etot > 0)
+                                ? CR_return_slope_from_number_and_energy_in_bin(etot, ntot, E_bin_NtoE, j) : 0.;
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                            input = {etot, ntot, true};
+#endif
+                        }
 
                         ntot_evolved[j] = ntot; // set finalized updated number in bin
                         Ucr[j] = etot; // set finalized updated energy in bin

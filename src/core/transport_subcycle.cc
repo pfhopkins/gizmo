@@ -55,7 +55,7 @@ extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char
 extern int  hydro_substep_dev_cache_pack_ghosts_device(const int *, char *, int, size_t);
 extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char *, int, size_t, const int *, int);
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
-extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int);
+extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int, int);
 extern "C" int  transport_subcycle_check_active_subseq_gpu(const int *, int, const int *, int, int *, int *);
 bool transport_subcycle_check_resident_active_subseq(const int *, int, const int *, int, int &, int &);
 extern "C" int  transport_subcycle_check_ghosts_eligible_gpu(int, int, int *);
@@ -219,6 +219,7 @@ const int64_t *transport_subcycle_pair_starts(void)
     return g_transport_pair_starts.empty() ? nullptr : g_transport_pair_starts.data();
 }
 
+static int g_substep_run_on_host = 0;
 static int g_substep_ghosts_compact_only = 0;
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
@@ -823,6 +824,9 @@ static int transport_substep_ghost_unpack_device(const int *d_slots, const char 
 #else
 static int transport_substep_generic_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
+#ifdef COSMIC_RAY_FLUID
+    if(g_substep_run_on_host) {return 0;}
+#endif
     if(g_transport_substep_flush_failed || hydro_substep_dev_cache_is_cells_active()
        || transport_substep_kick_hbm_is_active()) {return 0;}
     return transport_substep_generic_ghost_pack_device(d_slots, d_buf, n, rb);
@@ -830,6 +834,9 @@ static int transport_substep_generic_pack_device_guarded(const int *d_slots, cha
 static int transport_substep_generic_unpack_device_guarded(const int *d_slots, const char *d_buf, int n,
                                                            size_t rb, const int *h_slots, int class_id)
 {
+#ifdef COSMIC_RAY_FLUID
+    if(g_substep_run_on_host) {return 0;}
+#endif
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     if(hydro_substep_dev_cache_is_cells_active() || transport_substep_kick_hbm_is_active()) {return 0;}
     return transport_substep_generic_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
@@ -855,12 +862,18 @@ static void transport_gradient_ghost_unpack(int index, const char *src)
 }
 static int transport_gradient_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
+#ifdef COSMIC_RAY_FLUID
+    if(g_substep_run_on_host) {return 0;}
+#endif
     if(g_transport_substep_flush_failed) {return 0;}
     return transport_gradient_ghost_pack_device(d_slots, d_buf, n, rb);
 }
 static int transport_gradient_unpack_device_guarded(const int *d_slots, const char *d_buf, int n,
                                                     size_t rb, const int *h_slots, int class_id)
 {
+#ifdef COSMIC_RAY_FLUID
+    if(g_substep_run_on_host) {return 0;}
+#endif
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     return transport_gradient_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
 }
@@ -884,7 +897,6 @@ static int64_t g_substep_geom_pairs = 0;
 static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
 static int64_t g_substep_grad_weight_pairs = 0;
-static int g_substep_run_on_host = 0;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
 static int *g_level_gradient_neighbors = nullptr;
 static size_t g_level_gradient_neighbors_cap = 0;
@@ -1178,7 +1190,9 @@ static void transport_substep_rebuild_topology(void)
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
     gizmo_exit_bad_stop_if_requested("transport_substep:after_kick_flush");
     const double gsl_safety = gizmo_ghost_safety_factor();
+    const int run_on_host = g_substep_run_on_host;
     transport_substep_cache_release();   /* drains the last reader of the borrowed CSR */
+    g_substep_run_on_host = run_on_host;  /* re-import keeps the original active rows */
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
 }
@@ -1531,10 +1545,19 @@ static void transport_level_assign(void)
     const int n_rows = gizmo_sym_num_active;
     const int64_t n_pairs = gizmo_sym_neighbor_list.total_pairs;
     const double level_begin_start = my_second();
-    int gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
-        gizmo_sym_csr_offsets(), gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
-        IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()),
-        &gizmo_sym_neighbor_list_device);
+    bool keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
+    int gpu_levels = 0;
+#ifdef COSMIC_RAY_FLUID
+    // Small CR rounds consume host rows and host pair weights throughout. Avoid
+    // building device levels and immediately exporting them to the host solver.
+    if(keep_gpu_csr)
+#endif
+    {
+        gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
+            gizmo_sym_csr_offsets(), gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
+            IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()),
+            &gizmo_sym_neighbor_list_device);
+    }
     std::vector<double> own_step, hydro_dt;
     if(!gpu_levels) {
         own_step.resize((size_t)n_rows);
@@ -1554,7 +1577,18 @@ static void transport_level_assign(void)
     static struct ghost_compact_record tdt_record = {
         transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack,
         NULL, transport_subcycle_gpu_finish_setup,
+#ifdef COSMIC_RAY_FLUID
+        [](const int *slots, char *buf, int count, size_t bytes) -> int {
+            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) {return 0;}
+            return transport_level_tdt_pack_device(slots, buf, count, bytes);
+        },
+        [](const int *slots, const char *buf, int count, size_t bytes, const int *host_slots, int cls) -> int {
+            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) {return 0;}
+            return transport_level_tdt_unpack_device(slots, buf, count, bytes, host_slots, cls);
+        }
+#else
         transport_level_tdt_pack_device, transport_level_tdt_unpack_device
+#endif
     };
     const double tdt_exchange_start = my_second();
     const int same_topology = transport_level_ghost_send(&tdt_record);
@@ -1612,7 +1646,6 @@ static void transport_level_assign(void)
         All.Transport_Subcycle_N = need_max; All.Transport_Subcycle_dt_fraction = 1.0 / (double)need_max;
     }
     const int n_sub = All.Transport_Subcycle_N;
-    bool keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
     if(n_sub <= 1 || need_out[2]) {
         g_level_touched_rows.clear();
         transport_level_gpu_end(keep_gpu_csr ? (transport_device_csr_neighbors() ? transport_device_csr_neighbors() : gizmo_sym_neighbor_list.neighbors) : nullptr, n_pairs);
@@ -1876,7 +1909,10 @@ static void transport_level_assign(void)
                 const double plan_start = my_second();
                 if(ghost_refresh_stride_plan_build(g_level_slot_stride.data(), (int)g_level_slot_stride.size(),
                                                    n_classes, max_rb)) {
-                    ghost_refresh_stride_plan_preupload_device();
+#ifdef COSMIC_RAY_FLUID
+                    if(keep_gpu_csr)
+#endif
+                    {ghost_refresh_stride_plan_preupload_device();}
                 }
                 g_tsub_topo_diag.plan_build += timediff(plan_start, my_second());
             }
@@ -2098,7 +2134,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
-    else if(transport_sub > 0) {
+    else if(transport_sub > 0 &&
+            (hydro_substep_dev_cache_is_cells_active() || transport_substep_kick_hbm_is_active() || csr_pairs_now > 16000000LL)) {
         if(!hydro_substep_dev_cache_flush_ghosts_to_host(CellP, ghost_get_num_local(), ghost_get_num_ghosts())) {g_transport_substep_flush_failed = 1;}
         if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
         hydro_substep_dev_cache_release();
@@ -2183,7 +2220,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
             const int num_ghosts_wb = ghost_get_num_ghosts();
-            if(!ghost_wakeups_zeroed) {hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb);}
+            if(!ghost_wakeups_zeroed) {
+                hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb, g_substep_run_on_host);
+            }
             if(tsub_prezeroed_gpu_wb) {
                 ghost_writeback_begin_wakeup_prezeroed_gpu();
             } else {
@@ -2250,7 +2289,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int skip_local_scan = (g_transport_substep_flush_failed || n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
             if(tsub_prezeroed_gpu_wb) {
-                ghost_writeback_end_wakeup_prezeroed_gpu("transport_substep", skip_local_scan);
+                ghost_writeback_end_wakeup_prezeroed_gpu("transport_substep", skip_local_scan, g_substep_run_on_host);
             } else {
                 ghost_writeback_end_bundle_ex(transport_substep_ghost_writeback_bundle_ptr(), skip_local_scan);
             }

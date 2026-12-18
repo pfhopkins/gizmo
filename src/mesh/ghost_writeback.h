@@ -130,7 +130,7 @@ void ghost_writeback_end_bundle_ex(const struct ghost_writeback_bundle *bundle, 
  * + host wakeup_sidecar_mark / NeedToWakeupParticles_local. Never used when MFV dMass is
  * bundled alongside wakeup. */
 void ghost_writeback_begin_wakeup_prezeroed_gpu(void);
-void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan);
+void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan, int scan_on_host = 0);
 
 /* Per-physics compatibility wrappers retired:
  *   - ghost_writeback_{zero_,}hydro      — hydro corridor commit 8b retired
