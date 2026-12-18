@@ -1480,6 +1480,8 @@ static int *g_ghost_home_dev = nullptr;
 static size_t g_ghost_home_dev_cap = 0;
 static unsigned long long g_ghost_home_dev_epoch = 0;
 static int g_ghost_home_dev_complete = 0;   /* set by the last import's transport */
+static int *g_gx_home_bad_dev = nullptr;
+static int *g_gx_home_bad_pin = nullptr;
 
 /* Home tail of n device-packed slots.  Launched before pack_device, whose fence completes both.  A
    source slot outside the sender's particles [0, n_local) goes out as INT_MIN, which the receiver's
@@ -1496,13 +1498,18 @@ static void gx_wire_home_tail_write(char *d_buf, const int *d_slots, int n, size
 
 /* Scatter the received home tails to their pool positions (asynchronous, same queue as the unpack). */
 static void gx_wire_home_extract(const char *d_rbuf, const int *d_recv_slots, int n, size_t rb, size_t off,
-                                 int slot_base, int *d_home, int n_home)
+                                 int slot_base, int *d_home, int n_home, int *d_bad)
 {
     Kokkos::parallel_for("gx_wire_home_extract", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
         const int pos = d_recv_slots[k] - slot_base;
         int h;
         memcpy(&h, d_rbuf + (size_t)k * rb + off, sizeof(int));
-        if(pos >= 0 && pos < n_home) {d_home[pos] = h;}
+        if(pos >= 0 && pos < n_home) {
+            d_home[pos] = h;
+            if(h < 0 && d_bad) {Kokkos::atomic_store(d_bad, 1);}
+        } else if(d_bad) {
+            Kokkos::atomic_store(d_bad, 1);
+        }
     });
 }
 
@@ -1644,6 +1651,10 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        before the probe so the agreed round size can respect them. */
     GizmoLetMpiWindows win = {};
     bool win_capable = false;
+    bool dev_home_fast_check = false;
+    bool dev_home_sentinel_skipped = false;
+    long long dev_home_written_slots = 0;
+    long long host_home_written_slots = 0;
     if(piggyback_home && !home_out_missing && gizmo_controlled_stop_local_reason() == NULL && NTask > 1
        && rec->pack_device != nullptr && rec->unpack_device != nullptr
        && rec->unpack_batch == nullptr && (rec->native_hydro || rec->prepare_host_pack == nullptr)
@@ -1656,22 +1667,47 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                              (32u << 20) / (size_t)GizmoRanksPerGpu))
        && gizmo_gpu_let_mpi_windows(&win) != 0) {
         win_capable = true;
-        /* Owner indices land in this device array (sentinel-filled so a hole is detected below). */
+        /* Owner indices land in this device array. When recv_target_slots is NULL, each round
+         * covers disjoint peer slices partitioning [0, total_recv_slots), so gx_wire_home_extract
+         * validates owner >= 0 and slot bounds directly into g_gx_home_bad_dev without launching
+         * gx_fill_int_device or a trailing parallel_reduce fence. */
         if(total_recv_slots > 0) {
             if(!gx_ensure_dev_slots(g_ghost_home_dev, g_ghost_home_dev_cap, (size_t)total_recv_slots * sizeof(int),
                                     "gx_ghost_home_dev")) {
                 win_capable = false;
             } else {
-                try {gx_fill_int_device(g_ghost_home_dev, (int)total_recv_slots, INT_MIN);}
-                catch(...) {
-                    gizmo_request_controlled_stop(90009001, "ghost exchange: device owner initialization failed",
-                                                  __FILE__, __LINE__, __FUNCTION__);
-                    win_capable = false;
+                if(!recv_target_slots) {
+                    if(!g_gx_home_bad_dev) {
+                        g_gx_home_bad_dev = (int *)gizmo_gpu_alloc_device(sizeof(int), "gx_home_bad_dev");
+                    }
+                    if(!g_gx_home_bad_pin) {
+                        g_gx_home_bad_pin = (int *)gizmo_gpu_alloc_pinned_host(sizeof(int), "gx_home_bad_pin");
+                    }
+                }
+                if(!recv_target_slots && g_gx_home_bad_dev && g_gx_home_bad_pin) {
+                    try {
+                        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                        Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
+                            Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(g_gx_home_bad_dev, 1), 0);
+                        dev_home_fast_check = true;
+                        dev_home_sentinel_skipped = true;
+                    } catch(...) {
+                        dev_home_fast_check = false;
+                    }
+                }
+                if(!dev_home_fast_check) {
+                    try {gx_fill_int_device(g_ghost_home_dev, (int)total_recv_slots, INT_MIN);}
+                    catch(...) {
+                        gizmo_request_controlled_stop(90009001, "ghost exchange: device owner initialization failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                        win_capable = false;
+                    }
                 }
             }
         }
     }
     bool any_dev_home_round = false, any_host_home_round = false, win_fenced = false;
+    std::vector<unsigned char> host_home_set;
     const auto begin_host_home = [&]() {
         if(piggyback_home && !any_host_home_round) {
             any_host_home_round = true;
@@ -1684,6 +1720,14 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             }
             std::fill_n(recv_home_host, (size_t)total_recv_slots, INT_MIN);
             *recv_home_idx_out = recv_home_host;
+            if(dev_home_sentinel_skipped) {
+                try {host_home_set.assign((size_t)total_recv_slots, 0);}
+                catch(const std::bad_alloc &) {
+                    local_exchange_ok = false;
+                    gizmo_request_controlled_stop(90009004, "ghost exchange: host owner mask allocation failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
         }
     };
     if(!host_pack_prepared && rec && rec->prepare_host_pack) {
@@ -2276,16 +2320,21 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                         if(unp_rc > 0 && piggyback_home && gpu_direct_elig) {
                             /* Same queue as unpack, and covered by the same receive-window event. */
                             gx_wire_home_extract(d_rbuf, d_recv_slots, staged_total, rb, home_off, slot_base,
-                                                 g_ghost_home_dev, (int)total_recv_slots);
+                                                 g_ghost_home_dev, (int)total_recv_slots,
+                                                 dev_home_fast_check ? g_gx_home_bad_dev : nullptr);
+                            dev_home_written_slots += staged_total;
                             any_dev_home_round = true;
                         } else if(unp_rc > 0 && piggyback_home) {
                             begin_host_home();
                             for(int t = 0; t < NTask; t++) {
                                 for(int k = 0; k < round_recv_count[t]; k++) {
                                     const char *wire_record = recv_rec + (size_t)(staged_disp[t] + k) * rb;
-                                    if(recv_home_host) {memcpy(&recv_home_host[round_recv_disp[t] + k], wire_record + home_off, sizeof(int));}
+                                    const int dst_h = round_recv_disp[t] + k;
+                                    if(recv_home_host) {memcpy(&recv_home_host[dst_h], wire_record + home_off, sizeof(int));}
+                                    if(!host_home_set.empty()) {host_home_set[(size_t)dst_h] = 1;}
                                 }
                             }
+                            host_home_written_slots += staged_total;
                         }
                     } catch(...) {
                         unp_rc = -1;
@@ -2326,12 +2375,15 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                 for(int k = 0; k < round_recv_count[t]; k++)
                                 {
                                     const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
-                                    if(recv_home_host) {memcpy(&recv_home_host[round_recv_disp[t] + k], src + home_off, sizeof(int));}
-                                    const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
-                                                                           : (slot_base + round_recv_disp[t] + k);
+                                    const int dst_h = round_recv_disp[t] + k;
+                                    if(recv_home_host) {memcpy(&recv_home_host[dst_h], src + home_off, sizeof(int));}
+                                    if(!host_home_set.empty()) {host_home_set[(size_t)dst_h] = 1;}
+                                    const int dst_slot = recv_target_slots ? recv_target_slots[dst_h]
+                                                                           : (slot_base + dst_h);
                                     rec->unpack(dst_slot, src);
                                 }
                             }
+                            if(piggyback_home) {host_home_written_slots += staged_total;}
                         } else {
                             local_exchange_ok = false;
                             gizmo_request_controlled_stop(90009001,
@@ -2358,18 +2410,31 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     for(int k = 0; k < round_recv_count[t]; k++)
                     {
                         const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
-                        if(recv_home_host) {memcpy(&recv_home_host[round_recv_disp[t] + k], src + home_off, sizeof(int));}
-                        const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
-                                                               : (slot_base + round_recv_disp[t] + k);
+                        const int dst_h = round_recv_disp[t] + k;
+                        if(recv_home_host) {memcpy(&recv_home_host[dst_h], src + home_off, sizeof(int));}
+                        if(!host_home_set.empty()) {host_home_set[(size_t)dst_h] = 1;}
+                        const int dst_slot = recv_target_slots ? recv_target_slots[dst_h]
+                                                               : (slot_base + dst_h);
                         rec->unpack(dst_slot, src);
                     }
                 }
+                if(piggyback_home && staged_total > 0) {host_home_written_slots += staged_total;}
             }
 
             if(recv_rec) {myfree(recv_rec);}
             if(send_rec) {myfree(send_rec);}
             /* Keep the unpack completion asynchronous until the receive buffer is reused. */
             if(device_unpack_launched) {
+                if(dev_home_fast_check && any_dev_home_round) {
+                    try {
+                        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                        Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
+                            Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_gx_home_bad_pin, 1),
+                            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(g_gx_home_bad_dev, 1));
+                    } catch(...) {
+                        dev_home_fast_check = false;
+                    }
+                }
                 if(!unpack_done_event) {unpack_done_event = gizmo_gpu_stream_event_create();}
                 if(!unpack_done_event || gizmo_gpu_stream_event_record(unpack_done_event) != 0) {
                     if(unpack_done_event) {
@@ -2514,7 +2579,9 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                         break;
                     }
                     for(int k = 0; k < n; ++k) {
-                        if(recv_home_host[base + k] == INT_MIN) {recv_home_host[base + k] = home[k];}
+                        const bool from_dev = !host_home_set.empty() ? (host_home_set[(size_t)(base + k)] == 0)
+                                                                     : (recv_home_host[base + k] == INT_MIN);
+                        if(from_dev) {recv_home_host[base + k] = home[k];}
                     }
                 }
             } catch(const std::bad_alloc &) {
@@ -2523,21 +2590,34 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         }
         long long holes = 0;
         if(local_exchange_ok && any_dev_home_round && !any_host_home_round) {
-            const int *owners = g_ghost_home_dev;
-            try {
-                Kokkos::parallel_reduce("gx_validate_import_owners",
-                    Kokkos::RangePolicy<>(0, (int)total_recv_slots), KOKKOS_LAMBDA(int i, long long &bad) {
-                        bad += owners[i] < 0;
-                    }, holes);
+            if(dev_home_fast_check && dev_home_written_slots == total_recv_slots) {
+                /* Every slot in [0, total_recv_slots) was covered disjointly and unpack_done_event
+                 * has already synced both gx_wire_home_extract and the 4-byte bad-owner readback. */
+                holes = (*g_gx_home_bad_pin != 0) ? 1 : 0;
                 local_exchange_ok = gizmo_gpu_check_last_error("gx_validate_import_owners", (int)total_recv_slots) == 0;
-            } catch(...) {
-                local_exchange_ok = false;
+            } else {
+                const int *owners = g_ghost_home_dev;
+                try {
+                    Kokkos::parallel_reduce("gx_validate_import_owners",
+                        Kokkos::RangePolicy<>(0, (int)total_recv_slots), KOKKOS_LAMBDA(int i, long long &bad) {
+                            bad += owners[i] < 0;
+                        }, holes);
+                    local_exchange_ok = gizmo_gpu_check_last_error("gx_validate_import_owners", (int)total_recv_slots) == 0;
+                } catch(...) {
+                    local_exchange_ok = false;
+                }
             }
         } else if(local_exchange_ok && any_host_home_round) {
+            if(dev_home_sentinel_skipped && any_dev_home_round
+               && (!dev_home_fast_check || dev_home_written_slots + host_home_written_slots != total_recv_slots
+                   || *g_gx_home_bad_pin != 0)) {
+                holes = 1;
+            } else {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) reduction(+:holes) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, total_recv_slots))
 #endif
-            for(long long i = 0; i < total_recv_slots; i++) {holes += recv_home_host[i] < 0;}
+                for(long long i = 0; i < total_recv_slots; i++) {holes += recv_home_host[i] < 0;}
+            }
         } else if(local_exchange_ok) {
             holes = total_recv_slots;
         }
@@ -5390,6 +5470,16 @@ void ghost_refresh_stride_plan_release_all(void)
         gx_stride_fence_device_safe(dev_fenced);
         gizmo_gpu_free_device_unfenced(g_ghost_home_dev);
         g_ghost_home_dev = nullptr; g_ghost_home_dev_cap = 0;
+    }
+    if(g_gx_home_bad_dev) {
+        gx_stride_fence_device_safe(dev_fenced);
+        gizmo_gpu_free_device_unfenced(g_gx_home_bad_dev);
+        g_gx_home_bad_dev = nullptr;
+    }
+    if(g_gx_home_bad_pin) {
+        gx_stride_fence_device_safe(dev_fenced);
+        gizmo_gpu_free_pinned_host(g_gx_home_bad_pin);
+        g_gx_home_bad_pin = nullptr;
     }
     gx_corridor_plan_discard_parked();
     gx_plan_release_single(g_stride_plan, dev_fenced);
