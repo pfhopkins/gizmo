@@ -709,7 +709,7 @@ static void gpu_gravtree_sync_active_ranks_on_gpu(const int *idx, int num_active
     }
     g_grav_active_ranks_on_gpu = active_on_gpu;
     g_grav_local_heavy_on_gpu  = local_heavy;
-    gpu_gravtree_s3_node_entry(num_active_cands);
+    gpu_gravtree_s3_node_entry(idx, num_active_cands);
 }
 
 extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_active)
@@ -766,7 +766,7 @@ extern "C" int gravity_walk_should_override_host_to_gpu(const int *idx, int n_ac
  * low-work steps stay strictly O(N_active). Populated via the SSOT
  * gpu_grav_particle_source_at() and gpu_force_softening_kernel_radius() helpers
  * in double precision for 0-ULP parity. */
-#if !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SPECIAL_POINT_MOTION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !defined(HERMITE_INTEGRATION) && !defined(DM_SCALARFIELD_SCREENING) && !defined(GRAVITY_SPHERICAL_SYMMETRY)
+#if !defined(SPECIAL_POINT_MOTION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !defined(HERMITE_INTEGRATION) && !defined(DM_SCALARFIELD_SCREENING) && !defined(GRAVITY_SPHERICAL_SYMMETRY)
 #define GIZMO_GPU_GRAV_LEAF_PACK_ENABLED 1
 #if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE) || defined(SINK_CALC_DISTANCES) || defined(STELLAR_DILATION_LOCAL_FRAME)
 #define GIZMO_GPU_GRAV_LEAF_PACK_WITH_VEL 1
@@ -784,10 +784,17 @@ struct alignas(32) gpu_grav_leaf_pack_t {
 #else
     double _pad1;
 #endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    MyFloat tidal_tensorps_prevstep[6];
+#endif
 };
-static_assert(sizeof(gpu_grav_leaf_pack_t) == 96, "gpu_grav_leaf_pack_t with velocity must span 96 bytes");
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+static_assert((sizeof(gpu_grav_leaf_pack_t) % 32) == 0, "gpu_grav_leaf_pack_t with tidal must be 32-byte aligned");
 #else
-struct alignas(64) gpu_grav_leaf_pack_t {
+static_assert(sizeof(gpu_grav_leaf_pack_t) == 96, "gpu_grav_leaf_pack_t with velocity must span 96 bytes");
+#endif
+#else
+struct alignas(32) gpu_grav_leaf_pack_t {
     double pos[3];
     double mass;
     double h_p;
@@ -799,8 +806,15 @@ struct alignas(64) gpu_grav_leaf_pack_t {
 #else
     double _pad1;
 #endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    MyFloat tidal_tensorps_prevstep[6];
+#endif
 };
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+static_assert((sizeof(gpu_grav_leaf_pack_t) % 32) == 0, "gpu_grav_leaf_pack_t with tidal must be 32-byte aligned");
+#else
 static_assert(sizeof(gpu_grav_leaf_pack_t) == 64, "gpu_grav_leaf_pack_t must span one 64-byte cache line");
+#endif
 #endif
 
 static gpu_grav_leaf_pack_t *g_grav_leaf_pack = NULL;
@@ -809,9 +823,7 @@ static int                   g_grav_leaf_pack_in_use = 0;
 
 #if ((defined(__HIPCC__) && defined(KOKKOS_ENABLE_HIP)) || (defined(__CUDACC__) && defined(KOKKOS_ENABLE_CUDA))) \
     && defined(GIZMO_GPU_GRAV_LEAF_PACK_ENABLED) \
-    && !defined(RT_USE_GRAVTREE) && !defined(COSMIC_RAY_SUBGRID_LEBRON) \
-    && !defined(SINK_PHOTONMOMENTUM) && !defined(HERMITE_INTEGRATION) \
-    && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) \
+    && !defined(HERMITE_INTEGRATION) \
     && !defined(SPECIAL_POINT_MOTION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION) \
     && !defined(DM_SCALARFIELD_SCREENING) \
     && !(defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH))
@@ -2136,6 +2148,9 @@ gpu_grav_load_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_member
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
     double src_dustmass = 0.0;
 #endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    MyFloat src_tidal_prev[6] = {0, 0, 0, 0, 0, 0};
+#endif
     bool leaf_pack_used = false;
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_ENABLED
     if(ctx.d_leaf_pack && no < ctx.leaf_pack_count) {
@@ -2148,6 +2163,9 @@ gpu_grav_load_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_member
         src.zeta_sec = lp.zeta_sec;
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
         src_dustmass = lp.dustmass;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        for(int kk = 0; kk < 6; kk++) {src_tidal_prev[kk] = lp.tidal_tensorps_prevstep[kk];}
 #endif
 #ifdef GIZMO_GPU_GRAV_LEAF_PACK_WITH_VEL
         src_vel = Vec3<double>{lp.vel[0], lp.vel[1], lp.vel[2]};
@@ -2189,7 +2207,9 @@ gpu_grav_load_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_member
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
     /* the secondary's previous-step tidal tensor (mirrors forcetree.cc) */
-    {
+    if(leaf_pack_used) {
+        for(int kk = 0; kk < 6; kk++) src.j_zeta_tidal_tensorps_prevstep.data[kk] = (double) src_tidal_prev[kk];
+    } else {
         SymmetricTensor2<MyFloat> tmp = P_dev[no].tidal_tensorps_prevstep;
         for(int kk = 0; kk < 6; kk++) src.j_zeta_tidal_tensorps_prevstep.data[kk] = (double) tmp.data[kk];
     }
@@ -3965,18 +3985,24 @@ static inline bool grav_ipc_close_handle(void *ptr)
 }
 #endif
 
-static constexpr int GRAV_S3_MAX_NODE_RANKS = 32;
-static constexpr int GRAV_S3_MIN_DONOR_ACT  = 1024;
-static constexpr int GRAV_S3_MIN_SLICE_ACT  = 128;
-static constexpr int GRAV_S3_TAG_READY      = 7101;
-static constexpr int GRAV_S3_TAG_DONE       = 7102;
+static constexpr int       GRAV_S3_MAX_NODE_RANKS = 32;
+static constexpr int       GRAV_S3_MIN_DONOR_ACT  = 512;
+static constexpr int       GRAV_S3_MIN_SLICE_ACT  = 64;
+static constexpr long long GRAV_S3_MIN_DONOR_WORK = 4000000LL; /* ~10-15 ms floor; rejects tiny walks */
+static constexpr long long GRAV_S3_MIN_EXCESS_WORK = 2000000LL; /* minimum donor excess to justify prep */
+static constexpr long long GRAV_S3_MIN_SLICE_WORK = 750000LL;  /* minimum per-helper slice work */
+static constexpr int       GRAV_S3_TAG_READY      = 7101;
+static constexpr int       GRAV_S3_TAG_DONE       = 7102;
 
 struct GravS3OfferMsg {
-    int      n_active;
-    int      eligible;
-    int      has_retired;
-    int      close_failed;
-    uint64_t live_gen[2]; /* 0=tree_buf, 1=io_buf */
+    long long est_work;
+    int       n_active;
+    int       eligible;
+    int       can_donor;
+    int       has_retired;
+    int       close_failed;
+    int       _pad;
+    uint64_t  live_gen[2]; /* 0=tree_buf, 1=io_buf */
 };
 
 struct GravS3ReadyMsg {
@@ -4004,6 +4030,21 @@ struct GravS3ReadyMsg {
     size_t          off_foreign;
     size_t          off_nextnode;
     size_t          off_leaf_pack;
+#ifdef RT_USE_GRAVTREE
+    size_t          off_rt_lum;
+#ifdef CHIMES_STELLAR_FLUXES
+    size_t          off_rt_g0;
+    size_t          off_rt_ion;
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    size_t          off_bh_lum;
+    size_t          off_bh_angle;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    size_t          off_cr_inject;
+    double          cr_t_max_cr;
+#endif
     size_t          off_io_results;
     uint64_t        gen[2];
     GravIpcHandle_t handles[2];
@@ -4024,10 +4065,10 @@ struct GravS3PeerCacheEntry {
 };
 
 struct GravS3DonorHelperSlot {
-    int helper_node_rank;
-    int planned_cap;
-    int slice_offset;
-    int slice_len;
+    int       helper_node_rank;
+    long long planned_cap_work;
+    int       slice_offset;
+    int       slice_len;
 };
 
 struct GravS3State {
@@ -4035,7 +4076,7 @@ struct GravS3State {
     int        ready_sent;
     int        assigned_donor;
     int        n_helpers;
-    int        planned_total_lease;
+    long long  planned_total_lease_work;
     GravS3DonorHelperSlot helpers[GRAV_S3_MAX_NODE_RANKS];
 
     /* In-flight donor state between donor_launch() and donor_collect() */
@@ -4045,6 +4086,7 @@ struct GravS3State {
     MPI_Request    active_recv_reqs[GRAV_S3_MAX_NODE_RANKS];
     int            active_n_recv;
     int            active_assigned;
+    int            active_walk_mode;
     size_t         active_off_io_results;
 
     /* Persistent donor raw-device IPC slabs (slot 0 = tree_buf, slot 1 = io_buf) */
@@ -4067,13 +4109,9 @@ struct GravS3State {
     /* Helper peer IPC handle cache indexed by donor_node_rank */
     GravS3PeerCacheEntry peer_cache[GRAV_S3_MAX_NODE_RANKS];
 
-    /* Cached static tree-generation metadata inside tree_buf (SlabC + Nextnode) */
-    int    cached_static_valid;
-    long   cached_static_tree_gen;
-    size_t cached_off_foreign;
-    size_t cached_foreign_bytes;
-    size_t cached_off_nextnode;
-    size_t cached_nextnode_bytes;
+    /* Last treebuild generation + slab base for which donor bulk-prefetched SharedSpace tree slabs */
+    long        last_prefetched_tree_gen;
+    const void *last_prefetched_walk_slab;
 
     /* Window telemetry */
     unsigned long long win_leased_calls;
@@ -4089,51 +4127,64 @@ struct GravS3State {
 
 static GravS3State g_s3 = {};
 
+static inline long long grav_s3_particle_work(int p)
+{
+    if(!gravity_last_ninter_is_enabled()) {return 100LL;}
+    const unsigned int known = gravity_last_ninter_get(p);
+    if(known > 0u) {return (long long) known;}
+    const int tb = P[p].TimeBin;
+    const long long imp = (tb >= 0 && tb < TIMEBINS && g_last_mean_ia_by_bin[tb] > 0)
+                              ? g_last_mean_ia_by_bin[tb]
+                              : g_last_max_known_mean_ia;
+    return (imp > 0LL) ? imp : 100LL;
+}
+
 /* Vectorized GPU-CU copy kernel: reads HBM-resident SharedSpace (hipMallocManaged) at
  * full device HBM bandwidth (~1.2 TB/s on MI250X) instead of ROCm's hipMemcpyDefault
- * UVM coherent/SDMA fallback (~2 GB/s). Portable across HIP and CUDA. */
+ * UVM coherent/SDMA fallback (~2 GB/s). Uses memcpy for strict-aliasing compliance;
+ * compiles to identical 64-bit / 32-bit loads/stores on HIP and CUDA. */
 static void grav_s3_copy_gpu_bytes(const Kokkos::DefaultExecutionSpace &exec,
                                    void *dst, const void *src, size_t bytes, const char *label)
 {
     if(bytes == 0 || !dst || !src) {return;}
+    unsigned char *d_base = (unsigned char *) dst;
+    const unsigned char *s_base = (const unsigned char *) src;
     const uintptr_t align_bits = ((uintptr_t) dst) | ((uintptr_t) src);
     if((align_bits & 7ULL) == 0ULL) {
         const size_t n8 = bytes >> 3;
         if(n8 > 0) {
-            uint64_t *d8 = (uint64_t *) dst;
-            const uint64_t *s8 = (const uint64_t *) src;
             Kokkos::parallel_for(label, Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(exec, 0, n8),
-                KOKKOS_LAMBDA(const size_t i) { d8[i] = s8[i]; });
+                KOKKOS_LAMBDA(const size_t i) {
+                    uint64_t v;
+                    memcpy(&v, s_base + (i << 3), sizeof(v));
+                    memcpy(d_base + (i << 3), &v, sizeof(v));
+                });
         }
         const size_t rem = bytes & 7ULL;
         if(rem > 0) {
             const size_t off = n8 << 3;
-            unsigned char *d1 = (unsigned char *) dst + off;
-            const unsigned char *s1 = (const unsigned char *) src + off;
             Kokkos::parallel_for("grav_s3_copy_tail", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(exec, 0, rem),
-                KOKKOS_LAMBDA(const size_t i) { d1[i] = s1[i]; });
+                KOKKOS_LAMBDA(const size_t i) { d_base[off + i] = s_base[off + i]; });
         }
     } else if((align_bits & 3ULL) == 0ULL) {
         const size_t n4 = bytes >> 2;
         if(n4 > 0) {
-            uint32_t *d4 = (uint32_t *) dst;
-            const uint32_t *s4 = (const uint32_t *) src;
             Kokkos::parallel_for(label, Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(exec, 0, n4),
-                KOKKOS_LAMBDA(const size_t i) { d4[i] = s4[i]; });
+                KOKKOS_LAMBDA(const size_t i) {
+                    uint32_t v;
+                    memcpy(&v, s_base + (i << 2), sizeof(v));
+                    memcpy(d_base + (i << 2), &v, sizeof(v));
+                });
         }
         const size_t rem = bytes & 3ULL;
         if(rem > 0) {
             const size_t off = n4 << 2;
-            unsigned char *d1 = (unsigned char *) dst + off;
-            const unsigned char *s1 = (const unsigned char *) src + off;
             Kokkos::parallel_for("grav_s3_copy_tail", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(exec, 0, rem),
-                KOKKOS_LAMBDA(const size_t i) { d1[i] = s1[i]; });
+                KOKKOS_LAMBDA(const size_t i) { d_base[off + i] = s_base[off + i]; });
         }
     } else {
-        unsigned char *d1 = (unsigned char *) dst;
-        const unsigned char *s1 = (const unsigned char *) src;
         Kokkos::parallel_for(label, Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(exec, 0, bytes),
-            KOKKOS_LAMBDA(const size_t i) { d1[i] = s1[i]; });
+            KOKKOS_LAMBDA(const size_t i) { d_base[i] = s_base[i]; });
     }
 }
 
@@ -4203,7 +4254,6 @@ static bool grav_s3_ensure_donor_slab(int slot, size_t need_bytes, const char *l
     g_s3.local_gen[slot]++;
     g_s3.exported[slot] = 0;
     g_s3.cached_handle_valid[slot] = 0;
-    if(slot == 0) {g_s3.cached_static_valid = 0;}
     return true;
 }
 
@@ -4403,13 +4453,13 @@ static bool gpu_gravtree_run_s3_helper_walk(const gpu_grav_walk_ctx_t &peer_ctx,
     return true;
 }
 
-extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
+extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
 {
     g_s3.role = S3_ROLE_NONE;
     g_s3.ready_sent = 0;
     g_s3.assigned_donor = -1;
     g_s3.n_helpers = 0;
-    g_s3.planned_total_lease = 0;
+    g_s3.planned_total_lease_work = 0;
 
     if(GizmoNodeComm == MPI_COMM_NULL || GizmoRanksThisNode <= 1
        || GizmoRanksThisNode > GRAV_S3_MAX_NODE_RANKS) {return;}
@@ -4421,9 +4471,35 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
                       && gizmo_controlled_stop_local_reason() == nullptr
                       && gizmo_gpu_device_has_error() == 0) ? 1 : 0;
 
+    const int act = (local_n_active > 0) ? local_n_active : 0;
+    long long my_work = 0LL;
+    if(act > 0) {
+        if(idx != nullptr) {
+            my_work = gravity_walk_estimate_work(idx, act, nullptr);
+        }
+        if(my_work <= 0LL) {
+            const long long fallback_ia = (g_last_max_known_mean_ia > 0) ? g_last_max_known_mean_ia : 100LL;
+            my_work = (long long) act * fallback_ia;
+        }
+    }
+
+    const bool coherent_dev =
+        gizmo_gpu_memory_is_host_coherent() && gizmo_particle_storage_is_device_resident();
+    const int lp_min_act = coherent_dev ? 4096 : 257;
+    const long long lp_work_mult = coherent_dev ? 16LL : 4LL;
+    const bool native_can_lp = (act >= lp_min_act && NumPart > 0
+                                && (((long long) act * 64LL >= (long long) NumPart)
+                                    || (my_work >= lp_work_mult * (long long) NumPart)));
+    const bool will_host = (idx != nullptr && act > 0 && gravity_walk_route_to_host_ex(idx, act) != 0);
+    const int can_donor = (elig && native_can_lp && !will_host
+                           && act >= GRAV_S3_MIN_DONOR_ACT
+                           && my_work >= GRAV_S3_MIN_DONOR_WORK) ? 1 : 0;
+
     GravS3OfferMsg my_offer{};
-    my_offer.n_active     = (local_n_active > 0) ? local_n_active : 0;
+    my_offer.est_work     = my_work;
+    my_offer.n_active     = act;
     my_offer.eligible     = elig;
+    my_offer.can_donor    = can_donor;
     my_offer.has_retired  = g_s3.retired_ptrs.empty() ? 0 : 1;
     my_offer.close_failed = g_s3.close_failed_sticky ? 1 : 0;
     my_offer.live_gen[0]  = g_s3.local_gen[0];
@@ -4459,34 +4535,38 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
     /* Once any peer IPC close fails on this node, disable new S3 leases so retired slabs cannot accumulate. */
     if(any_close_failed) {return;}
 
-    long long sum_act = 0;
-    int max_act = 0;
+    long long sum_work = 0LL;
+    long long max_donor_work = 0LL;
     int n_elig = 0;
     for(int r = 0; r < n_node; r++) {
         if(!offers[r].eligible) {continue;}
         n_elig++;
-        sum_act += offers[r].n_active;
-        if(offers[r].n_active > max_act) {max_act = offers[r].n_active;}
+        sum_work += offers[r].est_work;
+        if(offers[r].can_donor && offers[r].est_work > max_donor_work) {
+            max_donor_work = offers[r].est_work;
+        }
     }
-    if(n_elig < 2 || max_act < GRAV_S3_MIN_DONOR_ACT) {return;}
-    /* Gate: max_act > 1.35 * node_mean across eligible ranks. */
-    if(20LL * (long long) n_elig * (long long) max_act <= 27LL * sum_act) {return;}
+    if(n_elig < 2 || max_donor_work < GRAV_S3_MIN_DONOR_WORK) {return;}
+    /* Gate: max_donor_work > 1.35 * node_mean_work across eligible ranks. */
+    if(20.0 * (double) n_elig * (double) max_donor_work <= 27.0 * (double) sum_work) {return;}
 
-    const int target_load = IMAX(GRAV_S3_MIN_DONOR_ACT, (int) ((sum_act + n_elig - 1) / n_elig));
+    long long target_work = (sum_work + n_elig - 1) / n_elig;
+    if(target_work < GRAV_S3_MIN_SLICE_WORK) {target_work = GRAV_S3_MIN_SLICE_WORK;}
+
     int donors[GRAV_S3_MAX_NODE_RANKS], n_donors = 0;
     int helpers[GRAV_S3_MAX_NODE_RANKS], n_helpers = 0;
-    int donor_rem[GRAV_S3_MAX_NODE_RANKS];
-    int helper_cap[GRAV_S3_MAX_NODE_RANKS];
+    long long donor_rem[GRAV_S3_MAX_NODE_RANKS];
+    long long helper_cap[GRAV_S3_MAX_NODE_RANKS];
 
     for(int r = 0; r < n_node; r++) {
         if(!offers[r].eligible) {continue;}
-        if(offers[r].n_active > target_load + GRAV_S3_MIN_SLICE_ACT) {
+        if(offers[r].can_donor && offers[r].est_work >= target_work + GRAV_S3_MIN_EXCESS_WORK) {
             donors[n_donors++] = r;
-            donor_rem[r] = offers[r].n_active - target_load;
-        } else if(offers[r].n_active + GRAV_S3_MIN_SLICE_ACT < target_load) {
+            donor_rem[r] = offers[r].est_work - target_work;
+        } else if(offers[r].est_work + GRAV_S3_MIN_SLICE_WORK <= target_work) {
             /* 0.95x factor accounts for xGMI peer-read + result copy overhead on helpers. */
-            const int cap = (int) (0.95 * (double) (target_load - offers[r].n_active));
-            if(cap >= GRAV_S3_MIN_SLICE_ACT) {
+            const long long cap = (long long) (0.95 * (double) (target_work - offers[r].est_work));
+            if(cap >= GRAV_S3_MIN_SLICE_WORK) {
                 helpers[n_helpers++] = r;
                 helper_cap[r] = cap;
             }
@@ -4495,10 +4575,10 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
     if(n_donors == 0 || n_helpers == 0) {return;}
 
     std::sort(donors, donors + n_donors, [&](int a, int b) {
-        return (offers[a].n_active != offers[b].n_active) ? (offers[a].n_active > offers[b].n_active) : (a < b);
+        return (offers[a].est_work != offers[b].est_work) ? (offers[a].est_work > offers[b].est_work) : (a < b);
     });
     std::sort(helpers, helpers + n_helpers, [&](int a, int b) {
-        return (offers[a].n_active != offers[b].n_active) ? (offers[a].n_active < offers[b].n_active) : (a < b);
+        return (offers[a].est_work != offers[b].est_work) ? (offers[a].est_work < offers[b].est_work) : (a < b);
     });
 
     /* Greedy 2-level DAG assignment: each helper serves at most one donor. */
@@ -4507,22 +4587,22 @@ extern "C" void gpu_gravtree_s3_node_entry(int local_n_active)
         int best_d = -1;
         for(int di = 0; di < n_donors; di++) {
             const int d = donors[di];
-            if(donor_rem[d] >= GRAV_S3_MIN_SLICE_ACT && (best_d < 0 || donor_rem[d] > donor_rem[best_d])) {
+            if(donor_rem[d] >= GRAV_S3_MIN_SLICE_WORK && (best_d < 0 || donor_rem[d] > donor_rem[best_d])) {
                 best_d = d;
             }
         }
         if(best_d < 0) {break;}
-        const int grant = IMIN(helper_cap[h], donor_rem[best_d]);
-        if(grant < GRAV_S3_MIN_SLICE_ACT) {continue;}
+        const long long grant = (helper_cap[h] < donor_rem[best_d]) ? helper_cap[h] : donor_rem[best_d];
+        if(grant < GRAV_S3_MIN_SLICE_WORK) {continue;}
         donor_rem[best_d] -= grant;
         if(my_nr == best_d) {
             g_s3.role = S3_ROLE_DONOR;
             auto &slot = g_s3.helpers[g_s3.n_helpers++];
             slot.helper_node_rank = h;
-            slot.planned_cap = grant;
+            slot.planned_cap_work = grant;
             slot.slice_offset = 0;
             slot.slice_len = 0;
-            g_s3.planned_total_lease += grant;
+            g_s3.planned_total_lease_work += grant;
         } else if(my_nr == h) {
             g_s3.role = S3_ROLE_HELPER;
             g_s3.assigned_donor = best_d;
@@ -4560,12 +4640,12 @@ static int gpu_gravtree_s3_select_walk_mode(int full_num_active)
     return 0; /* flat */
 }
 
-static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active,
-                                         int cap_steps, int *kept_n_out, int *walk_mode_out)
+static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const int *idx_host, const int *d_idx,
+                                         int num_active, int cap_steps, int *kept_n_out, int *walk_mode_out)
 {
     if(kept_n_out) {*kept_n_out = num_active;}
     if(walk_mode_out) {*walk_mode_out = -1;}
-    if(g_s3.role != S3_ROLE_DONOR || g_s3.n_helpers <= 0) {return false;}
+    if(g_s3.role != S3_ROLE_DONOR || g_s3.n_helpers <= 0 || g_s3.planned_total_lease_work <= 0LL) {return false;}
     auto decline_early = [&]() -> bool {
         g_s3.win_fallbacks++;
         grav_s3_send_donor_abort();
@@ -4574,7 +4654,23 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     if(num_active < GRAV_S3_MIN_DONOR_ACT || !ctx.d_leaf_pack || ctx.leaf_pack_count <= 0
        || !ctx.tree_soa.nextnode_aux || ctx.treeParticleSlots <= 0
        || !gpu_gravity_tree_aos_canonical_retired()
-       || (ctx.Extnodes == NULL && !ctx.tree_soa.dp)) {
+       || (ctx.Extnodes == NULL && !ctx.tree_soa.dp)
+#if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+       || ctx.use_lazy_source
+#endif
+#ifdef RT_USE_GRAVTREE
+       || !ctx.rt_data.src_lum
+#ifdef CHIMES_STELLAR_FLUXES
+       || !ctx.rt_data.src_lum_G0 || !ctx.rt_data.src_lum_ion
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+       || !ctx.sink_data.bh_lum || !ctx.sink_data.bh_angle
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+       || !ctx.cr_data.cr_inject
+#endif
+       ) {
         return decline_early();
     }
 
@@ -4584,37 +4680,85 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     const int walk_mode = gpu_gravtree_s3_select_walk_mode(num_active);
     const int q_align = (walk_mode == 2) ? gpu_grav_coop_packet_width(g_grav_coop_rows[0].team) : 1;
 
-    const int max_lease = num_active - GRAV_S3_MIN_SLICE_ACT;
-    if(max_lease < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
-    int n_lease_total = IMIN(g_s3.planned_total_lease, max_lease);
-    int kept_n = num_active - n_lease_total;
-    if(q_align > 1) {
-        /* Align kept_n to a multiple of q_align so every packet on donor and helpers
-         * has the exact same target membership and addition order as the unleased walk. */
-        kept_n = ((kept_n + q_align - 1) / q_align) * q_align;
-        n_lease_total = num_active - kept_n;
-    }
-    if(kept_n < GRAV_S3_MIN_SLICE_ACT || n_lease_total < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
-
     const double t_prep0 = my_second();
 
-    /* Partition [kept_n .. num_active) proportionally across assigned helpers, aligning
-     * every non-last helper slice to a multiple of q_align. */
+    /* Partition [0 .. num_active) by cumulative estimated particle work (or count fallback
+     * if idx_host is absent), aligning kept_n and every non-last helper boundary to q_align
+     * so packet membership and addition order remain 0-ULP bit-exact. */
+    int kept_n = num_active;
     int assigned = 0;
-    for(int h = 0; h < g_s3.n_helpers; h++) {
-        int len = (h + 1 == g_s3.n_helpers)
-            ? (n_lease_total - assigned)
-            : (int) (((long long) n_lease_total * (long long) g_s3.helpers[h].planned_cap) / (long long) g_s3.planned_total_lease);
-        if(h + 1 != g_s3.n_helpers && q_align > 1) {
-            len = (len / q_align) * q_align;
+    if(idx_host != nullptr) {
+        static std::vector<long long> w_pref;
+        try {
+            w_pref.resize((size_t) num_active + 1u);
+        } catch(...) {
+            return decline_early();
         }
-        if(len < 0) {len = 0;}
-        if(assigned + len > n_lease_total) {len = n_lease_total - assigned;}
-        g_s3.helpers[h].slice_offset = assigned;
-        g_s3.helpers[h].slice_len    = len;
-        assigned += len;
+        w_pref[0] = 0LL;
+        for(int a = 0; a < num_active; a++) {
+            w_pref[(size_t) a + 1u] = w_pref[(size_t) a] + grav_s3_particle_work(idx_host[a]);
+        }
+        const long long total_w = w_pref[(size_t) num_active];
+        long long keep_w = total_w - g_s3.planned_total_lease_work;
+        if(keep_w < total_w / (g_s3.n_helpers + 1)) {keep_w = total_w / (g_s3.n_helpers + 1);}
+        auto it_k = std::lower_bound(w_pref.begin() + 1, w_pref.end(), keep_w);
+        kept_n = (int) (it_k - w_pref.begin());
+        if(q_align > 1) {kept_n = ((kept_n + q_align - 1) / q_align) * q_align;}
+        if(kept_n < GRAV_S3_MIN_SLICE_ACT) {
+            kept_n = (q_align > 1) ? (((GRAV_S3_MIN_SLICE_ACT + q_align - 1) / q_align) * q_align) : GRAV_S3_MIN_SLICE_ACT;
+        }
+        if(kept_n > num_active - GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
+
+        const long long lease_w = total_w - w_pref[(size_t) kept_n];
+        if(lease_w <= 0LL) {return decline_early();}
+        long long cum_cap = 0LL;
+        int cur_pos = kept_n;
+        for(int h = 0; h < g_s3.n_helpers; h++) {
+            int next_pos = num_active;
+            if(h + 1 < g_s3.n_helpers) {
+                cum_cap += g_s3.helpers[h].planned_cap_work;
+                const long long target_pref = w_pref[(size_t) kept_n]
+                    + (long long) (((double) lease_w * (double) cum_cap) / (double) g_s3.planned_total_lease_work);
+                auto it = std::lower_bound(w_pref.begin() + cur_pos, w_pref.end(), target_pref);
+                next_pos = (int) (it - w_pref.begin());
+                if(q_align > 1) {
+                    int rel = ((next_pos - cur_pos) / q_align) * q_align;
+                    next_pos = cur_pos + rel;
+                }
+                if(next_pos < cur_pos) {next_pos = cur_pos;}
+                if(next_pos > num_active) {next_pos = num_active;}
+            }
+            const int len = next_pos - cur_pos;
+            g_s3.helpers[h].slice_offset = cur_pos - kept_n;
+            g_s3.helpers[h].slice_len    = len;
+            cur_pos = next_pos;
+        }
+        assigned = num_active - kept_n;
+    } else {
+        const long long fallback_ia = (g_last_max_known_mean_ia > 0) ? g_last_max_known_mean_ia : 100LL;
+        const int max_lease = num_active - GRAV_S3_MIN_SLICE_ACT;
+        if(max_lease < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
+        const long long est_lease_n = g_s3.planned_total_lease_work / fallback_ia;
+        int n_lease_total = (est_lease_n > max_lease) ? max_lease : (int) est_lease_n;
+        kept_n = num_active - n_lease_total;
+        if(q_align > 1) {
+            kept_n = ((kept_n + q_align - 1) / q_align) * q_align;
+            n_lease_total = num_active - kept_n;
+        }
+        if(kept_n < GRAV_S3_MIN_SLICE_ACT || n_lease_total < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
+        for(int h = 0; h < g_s3.n_helpers; h++) {
+            int len = (h + 1 == g_s3.n_helpers)
+                ? (n_lease_total - assigned)
+                : (int) (((double) n_lease_total * (double) g_s3.helpers[h].planned_cap_work) / (double) g_s3.planned_total_lease_work);
+            if(h + 1 != g_s3.n_helpers && q_align > 1) {len = (len / q_align) * q_align;}
+            if(len < 0) {len = 0;}
+            if(assigned + len > n_lease_total) {len = n_lease_total - assigned;}
+            g_s3.helpers[h].slice_offset = assigned;
+            g_s3.helpers[h].slice_len    = len;
+            assigned += len;
+        }
     }
-    if(assigned <= 0) {return decline_early();}
+    if(assigned < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
 
     /* Compute 256-byte-aligned layout inside handle 0 (tree_buf) and handle 1 (io_buf). */
     const size_t nextnode_bytes  = (size_t) ctx.treeParticleSlots * sizeof(int);
@@ -4624,7 +4768,33 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     const size_t off_foreign   = grav_s3_align256(off_build + desc.build_bytes);
     const size_t off_nextnode  = grav_s3_align256(off_foreign + desc.foreign_bytes);
     const size_t off_leaf_pack = grav_s3_align256(off_nextnode + nextnode_bytes);
-    const size_t tree_need     = grav_s3_align256(off_leaf_pack + leaf_pack_bytes);
+    size_t       tree_cur      = grav_s3_align256(off_leaf_pack + leaf_pack_bytes);
+#ifdef RT_USE_GRAVTREE
+    const size_t rt_lum_bytes  = (size_t) ctx.leaf_pack_count * (size_t) N_RT_FREQ_BINS * sizeof(MyFloat);
+    const size_t off_rt_lum    = tree_cur;
+    tree_cur = grav_s3_align256(off_rt_lum + rt_lum_bytes);
+#ifdef CHIMES_STELLAR_FLUXES
+    const size_t rt_chimes_bytes = (size_t) ctx.leaf_pack_count * (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double);
+    const size_t off_rt_g0     = tree_cur;
+    tree_cur = grav_s3_align256(off_rt_g0 + rt_chimes_bytes);
+    const size_t off_rt_ion    = tree_cur;
+    tree_cur = grav_s3_align256(off_rt_ion + rt_chimes_bytes);
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    const size_t bh_lum_bytes   = (size_t) ctx.leaf_pack_count * sizeof(MyFloat);
+    const size_t bh_angle_bytes = (size_t) ctx.leaf_pack_count * sizeof(Vec3<MyFloat>);
+    const size_t off_bh_lum     = tree_cur;
+    tree_cur = grav_s3_align256(off_bh_lum + bh_lum_bytes);
+    const size_t off_bh_angle   = tree_cur;
+    tree_cur = grav_s3_align256(off_bh_angle + bh_angle_bytes);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    const size_t cr_inj_bytes   = (size_t) ctx.leaf_pack_count * sizeof(MyFloat);
+    const size_t off_cr_inject  = tree_cur;
+    tree_cur = grav_s3_align256(off_cr_inject + cr_inj_bytes);
+#endif
+    const size_t tree_need = tree_cur;
 
     const size_t targets_bytes  = (size_t) assigned * sizeof(GravS3TargetIn);
     const size_t off_io_results = grav_s3_align256(targets_bytes);
@@ -4648,24 +4818,40 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
             const double t_copy0 = my_second();
             d_targets = (GravS3TargetIn *) g_s3.io_buf;
             Kokkos::DefaultExecutionSpace exec;
+            /* Once per treebuild generation, bulk-prefetch SharedSpace tree slabs to device HBM
+             * so post-treebuild host-written pages (e.g. Nextnode) move via SDMA instead of 4KB XNACK faults. */
             const long cur_tree_gen = force_treebuild_generation();
-            const bool static_hit = (g_s3.cached_static_valid != 0
-                                     && g_s3.cached_static_tree_gen == cur_tree_gen
-                                     && g_s3.cached_off_foreign == off_foreign
-                                     && g_s3.cached_foreign_bytes == desc.foreign_bytes
-                                     && g_s3.cached_off_nextnode == off_nextnode
-                                     && g_s3.cached_nextnode_bytes == nextnode_bytes);
-            /* Copy only the walk-hot prefix of SlabA (skipping father/hmax/divVmax) via GPU CU kernel. */
-            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_walk, desc.walk_slab, desc.walk_hot_bytes, "grav_s3_copy_walk");
-            /* Skip bulk SlabB copy (suns_backup/hmax_per_type/ti_lastkicked/flag are never read by walks);
-             * copy pending kicks only for kicked local nodes below. */
-            if(!static_hit) {
-                if(desc.foreign_bytes > 0) {
-                    grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_foreign, desc.foreign_slab, desc.foreign_bytes, "grav_s3_copy_foreign");
-                }
-                grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_nextnode, ctx.tree_soa.nextnode_aux, nextnode_bytes, "grav_s3_copy_nextnode");
+            if(cur_tree_gen != g_s3.last_prefetched_tree_gen || desc.walk_slab != g_s3.last_prefetched_walk_slab) {
+                void *pf_ptrs[3]  = {const_cast<void *>(desc.walk_slab),
+                                     const_cast<void *>(desc.foreign_slab),
+                                     const_cast<void *>((const void *) ctx.tree_soa.nextnode_aux)};
+                size_t pf_lens[3] = {desc.walk_hot_bytes, desc.foreign_bytes, nextnode_bytes};
+                gizmo_gpu_prefetch_shared_to_device(3, pf_ptrs, pf_lens, "grav_s3_tree_slabs");
+                g_s3.last_prefetched_tree_gen  = cur_tree_gen;
+                g_s3.last_prefetched_walk_slab = desc.walk_slab;
             }
+            /* Always copy walk-hot SlabA, SlabC (foreign), Nextnode, and leaf_pack via GPU CU kernels
+             * so live star insertions and in-place LET repairs are never stale on helpers. */
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_walk, desc.walk_slab, desc.walk_hot_bytes, "grav_s3_copy_walk");
+            if(desc.foreign_bytes > 0) {
+                grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_foreign, desc.foreign_slab, desc.foreign_bytes, "grav_s3_copy_foreign");
+            }
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_nextnode, ctx.tree_soa.nextnode_aux, nextnode_bytes, "grav_s3_copy_nextnode");
             grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_leaf_pack, ctx.d_leaf_pack, leaf_pack_bytes, "grav_s3_copy_leaf_pack");
+#ifdef RT_USE_GRAVTREE
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_rt_lum, ctx.rt_data.src_lum, rt_lum_bytes, "grav_s3_copy_rt_lum");
+#ifdef CHIMES_STELLAR_FLUXES
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_rt_g0,  ctx.rt_data.src_lum_G0,  rt_chimes_bytes, "grav_s3_copy_rt_g0");
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_rt_ion, ctx.rt_data.src_lum_ion, rt_chimes_bytes, "grav_s3_copy_rt_ion");
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_bh_lum,   ctx.sink_data.bh_lum,   bh_lum_bytes,   "grav_s3_copy_bh_lum");
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_bh_angle, ctx.sink_data.bh_angle, bh_angle_bytes, "grav_s3_copy_bh_ang");
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+            grav_s3_copy_gpu_bytes(exec, g_s3.tree_buf + off_cr_inject, ctx.cr_data.cr_inject, cr_inj_bytes, "grav_s3_copy_cr_inj");
+#endif
 
             /* Mirror pending kicks for kicked local nodes into donor_s3_soa.dp (SlabB) from
              * ctx.Extnodes (if host AoS was materialized) or ctx.tree_soa.dp (if AoS is retired). */
@@ -4744,13 +4930,6 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
                 if(gizmo_gpu_check_last_error("grav_s3_pack_targets", assigned)
                    || gizmo_controlled_stop_local_reason() != nullptr) {
                     prep_ok = false;
-                } else if(!static_hit) {
-                    g_s3.cached_static_valid    = 1;
-                    g_s3.cached_static_tree_gen = cur_tree_gen;
-                    g_s3.cached_off_foreign     = off_foreign;
-                    g_s3.cached_foreign_bytes   = desc.foreign_bytes;
-                    g_s3.cached_off_nextnode    = off_nextnode;
-                    g_s3.cached_nextnode_bytes  = nextnode_bytes;
                 }
             } else {
                 exec.fence("grav_s3_donor_prep_abort");
@@ -4774,6 +4953,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
     /* Post READY(ok=1) to all assigned helpers and pre-post DONE receives. */
     g_s3.active_n_recv = 0;
     g_s3.active_assigned = assigned;
+    g_s3.active_walk_mode = walk_mode;
     g_s3.active_off_io_results = off_io_results;
 
     for(int h = 0; h < g_s3.n_helpers; h++) {
@@ -4807,6 +4987,21 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
         m.off_foreign       = off_foreign;
         m.off_nextnode      = off_nextnode;
         m.off_leaf_pack     = off_leaf_pack;
+#ifdef RT_USE_GRAVTREE
+        m.off_rt_lum        = off_rt_lum;
+#ifdef CHIMES_STELLAR_FLUXES
+        m.off_rt_g0         = off_rt_g0;
+        m.off_rt_ion        = off_rt_ion;
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+        m.off_bh_lum        = off_bh_lum;
+        m.off_bh_angle      = off_bh_angle;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        m.off_cr_inject     = off_cr_inject;
+        m.cr_t_max_cr       = ctx.cr_data.t_max_cr;
+#endif
         m.off_io_results    = off_io_results;
         m.gen[0]            = g_s3.local_gen[0];
         m.gen[1]            = g_s3.local_gen[1];
@@ -4832,7 +5027,8 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
 
 static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active,
                                           int kept_n, bool donor_walk_threw,
-                                          Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed)
+                                          Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
+                                          int *d_fail_by_reason)
 {
     const double t_wait0 = my_second();
     MPI_Waitall(g_s3.n_helpers, g_s3.active_send_reqs, MPI_STATUSES_IGNORE);
@@ -4856,7 +5052,8 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
     auto *d_targets = (GravS3TargetIn *) g_s3.io_buf;
     auto *d_results = (GravS3ResultOut *) (g_s3.io_buf + g_s3.active_off_io_results);
 
-    /* Commit completed helper slices and replay any failed/declined/packet-giveup targets natively. */
+    /* Commit completed helper slices and replay any failed/declined/packet-giveup targets natively
+     * (preserving cooperative packet schedule and addition order on helper declines). */
     int total_replay = 0;
     int accepted_helpers = 0;
     int accepted_targets = 0;
@@ -4894,12 +5091,40 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
                 total_replay += n_slice_replay;
             } else {
                 g_s3.win_fallbacks++;
-                total_replay += len;
                 const int begin_a = kept_n + off;
-                Kokkos::parallel_for("grav_s3_mark_fallback", Kokkos::RangePolicy<>(0, len),
-                    KOKKOS_LAMBDA(const int k) {
-                        d_failed[begin_a + k] = 4;
-                    });
+                int coop_rc = 1;
+                if(g_s3.active_walk_mode == 1) {
+                    GpuGravPacketWalk<GravPacketSingleTeamPolicy> f;
+                    f.ctx = ctx; f.d_idx = d_idx + begin_a; f.n_cand = len;
+                    f.d_acc = d_acc + begin_a; f.d_ninter = d_ninter + begin_a; f.d_pot = d_pot + begin_a;
+                    f.d_failed = d_failed + begin_a; f.d_fail_by_reason = d_fail_by_reason;
+                    coop_rc = gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
+                                                         "grav_s3_decline_packets_single", nullptr);
+                } else if(g_s3.active_walk_mode == 2) {
+                    GpuGravPacketWalk<GravPacketMaskedTeamPolicy> f;
+                    f.ctx = ctx; f.d_idx = d_idx + begin_a; f.n_cand = len;
+                    f.d_acc = d_acc + begin_a; f.d_ninter = d_ninter + begin_a; f.d_pot = d_pot + begin_a;
+                    f.d_failed = d_failed + begin_a; f.d_fail_by_reason = d_fail_by_reason;
+                    coop_rc = gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
+                                                         "grav_s3_decline_packets_team", nullptr);
+                }
+                if(coop_rc == 0) {
+                    int n_pkt_fail = 0;
+                    Kokkos::parallel_reduce("grav_s3_decline_pkt_scan", Kokkos::RangePolicy<>(0, len),
+                        KOKKOS_LAMBDA(const int k, int &nf) {
+                            if(d_failed[begin_a + k] == 1) {
+                                d_failed[begin_a + k] = 4;
+                                nf++;
+                            }
+                        }, n_pkt_fail);
+                    total_replay += n_pkt_fail;
+                } else {
+                    total_replay += len;
+                    Kokkos::parallel_for("grav_s3_mark_fallback", Kokkos::RangePolicy<>(0, len),
+                        KOKKOS_LAMBDA(const int k) {
+                            d_failed[begin_a + k] = 4;
+                        });
+                }
             }
         }
         Kokkos::fence("grav_s3_commit_done");
@@ -5070,6 +5295,21 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
                 peer_ctx.ewald_pot         = ewald_snap;
                 peer_ctx.d_leaf_pack       = (const gpu_grav_leaf_pack_t *) ((char *) peer_tree_raw + msg.off_leaf_pack);
                 peer_ctx.leaf_pack_count   = msg.leaf_pack_count;
+#ifdef RT_USE_GRAVTREE
+                peer_ctx.rt_data.src_lum   = (MyFloat *) ((char *) peer_tree_raw + msg.off_rt_lum);
+#ifdef CHIMES_STELLAR_FLUXES
+                peer_ctx.rt_data.src_lum_G0  = (double *) ((char *) peer_tree_raw + msg.off_rt_g0);
+                peer_ctx.rt_data.src_lum_ion = (double *) ((char *) peer_tree_raw + msg.off_rt_ion);
+#endif
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+                peer_ctx.sink_data.bh_lum   = (MyFloat *) ((char *) peer_tree_raw + msg.off_bh_lum);
+                peer_ctx.sink_data.bh_angle = (Vec3<MyFloat> *) ((char *) peer_tree_raw + msg.off_bh_angle);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+                peer_ctx.cr_data.cr_inject = (MyFloat *) ((char *) peer_tree_raw + msg.off_cr_inject);
+                peer_ctx.cr_data.t_max_cr  = msg.cr_t_max_cr;
+#endif
 
                 const auto *peer_targets = (const GravS3TargetIn *) peer_io_raw + msg.slice_offset;
                 auto *peer_results = (GravS3ResultOut *) ((char *) peer_io_raw + msg.off_io_results) + msg.slice_offset;
@@ -5132,7 +5372,7 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
     g_s3.ready_sent = 0;
     g_s3.assigned_donor = -1;
     g_s3.n_helpers = 0;
-    g_s3.planned_total_lease = 0;
+    g_s3.planned_total_lease_work = 0;
 }
 
 extern "C" void gpu_gravtree_s3_report_window(long long call_count)
@@ -5155,7 +5395,7 @@ extern "C" void gpu_gravtree_s3_report_window(long long call_count)
 }
 
 #else /* !GIZMO_GRAV_S3_LEASE_ENABLED */
-extern "C" void gpu_gravtree_s3_node_entry(int local_n_active) {(void) local_n_active;}
+extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active) {(void) idx; (void) local_n_active;}
 extern "C" void gpu_gravtree_s3_node_finish(void) {}
 extern "C" void gpu_gravtree_s3_report_window(long long call_count) {(void) call_count;}
 extern "C" void gpu_gravtree_s3_shutdown_release(void) {}
@@ -5754,9 +5994,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     const bool want_leaf_pack =
         (gizmo_gpu_default_space_is_host() == 0 && num_active >= leaf_pack_min_active && NumPart > 0 &&
          (((long long) num_active * 64LL >= (long long) NumPart) ||
-#ifdef GIZMO_GRAV_S3_LEASE_ENABLED
-          grav_s3_is_current_donor() ||
-#endif
           (gravity_walk_estimate_work(idx_host ? idx_host : d_idx, num_active, nullptr)
            >= leaf_pack_work_mult * (long long) NumPart)));
 
@@ -5938,6 +6175,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                     lp._pad0  = (P_dev[p].Ti_current > ti_lp) ? 1 : 0;
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
                     lp.dustmass = treecol_pixels_dust_mass_readonly(p, motion.mass, P_dev, CellP_dev);
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+                    for(int kk = 0; kk < 6; kk++) {lp.tidal_tensorps_prevstep[kk] = P_dev[p].tidal_tensorps_prevstep.data[kk];}
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
                     lp.zeta_sec = (lp.type == 0) ? gpu_get_ags_zeta(P_dev, p) : 0.0;
@@ -6145,6 +6385,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
                     lp.dustmass = treecol_pixels_dust_mass_readonly(p, motion.mass, P_dev, CellP_dev);
 #endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+                    for(int kk = 0; kk < 6; kk++) {lp.tidal_tensorps_prevstep[kk] = P_dev[p].tidal_tensorps_prevstep.data[kk];}
+#endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
                     lp.zeta_sec = (lp.type == 0) ? gpu_get_ags_zeta(P_dev, p) : 0.0;
 #elif defined(ADAPTIVE_GRAVSOFT_FORALL)
@@ -6180,7 +6423,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
     if(grav_s3_is_current_donor()) {
         const int s3_cap_steps = (!gizmo_gpu_default_space_is_host()) ? GRAV_FLAT_STRAGGLER_STEP_CAP : 0;
-        s3_donor_active = gpu_gravtree_s3_donor_launch(ctx, d_idx, num_active, s3_cap_steps, &s3_kept_n, &s3_walk_mode);
+        s3_donor_active = gpu_gravtree_s3_donor_launch(ctx, idx_host, d_idx, num_active, s3_cap_steps, &s3_kept_n, &s3_walk_mode);
     }
 #endif
     const int walk_n = s3_donor_active ? s3_kept_n : num_active;
@@ -6433,7 +6676,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
     }
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
     if(s3_donor_active) {
-        gpu_gravtree_s3_donor_collect(ctx, d_idx, num_active, s3_kept_n, s3_donor_threw, d_acc, d_ninter, d_pot, d_failed);
+        gpu_gravtree_s3_donor_collect(ctx, d_idx, num_active, s3_kept_n, s3_donor_threw, d_acc, d_ninter, d_pot, d_failed, d_fail_by_reason);
     }
 #endif
     g_gpu_gravity_walk_s = timediff(gpu_walk_start, my_second());
