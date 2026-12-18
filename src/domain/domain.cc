@@ -1537,7 +1537,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
     domain_records_drop();
     domain_dest_forget();
-    gpu_domain_retire_light();   /* retain bounded device scratch across decompositions */
+    gpu_domain_retire_full();    /* retain bounded device scratch across decompositions, release large pinned send slabs */
     cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Per-rank particle-type validation. A bad type must not continue into

@@ -1607,7 +1607,7 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
     const integertime ti_now = All.Ti_Current;
     const int oneway = (search_mode == MODE_B_SEARCH_ONEWAY) ? 1 : 0;
     const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
-    if(!hv && gpu_tree_node_arrays_on_device()) {return -1;}
+    if(!hv && (gpu_tree_node_arrays_on_device() || gpu_gravity_tree_host_aos_stale())) {return -1;}
     integertime last_node_ti = ti_now;
     double last_dt_widen = 0.0;
     static constexpr int MAX_FILTER_NODES = 16384;
@@ -1616,7 +1616,8 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
 
     auto node_props = [&](int no, double center[3], double *len_out, double *h_out, int *child_out, int *sib_out) -> bool {
         const int off = no - tree_base;
-        if(hv && off >= 0 && off < hv->num_nodes) {
+        if(hv) {
+            if(off < 0 || off >= hv->num_nodes) {return false;}
             const ModeBHostNode &hn = hv->nodes[off];
             double nlen = 0.0, nh = 0.0;
             mode_b_predict_host_node_bounds(hn, no, ti_now, oneway, supply_mask, j_reach_scale,
@@ -1628,7 +1629,7 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
             *sib_out = hn.sibling;
             return true;
         }
-        if(no < tree_base || no >= foreign_start) {return false;}
+        if(gpu_gravity_tree_host_aos_stale() || no < tree_base || no >= foreign_start) {return false;}
         struct NODE *nop = &Nodes[no];
         double nlen = 0.0, nh = 0.0;
         mode_b_predict_node_bounds(no, ti_now, oneway, supply_mask, j_reach_scale,
@@ -1671,7 +1672,12 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
         while(c >= 0 && c != sib) {
             if(++guard > 262144) {aborted = true; return false;}
             if(c < tree_slots) {
-                c = hv ? hv->nextnode[c] : Nextnode[c];
+                if(hv) {
+                    if(c >= hv->particle_links) {aborted = true; return false;}
+                    c = hv->nextnode[c];
+                } else {
+                    c = Nextnode[c];
+                }
             } else if(c < tree_base) {
                 aborted = true; return false;
             } else if(c < foreign_start) {
@@ -1691,9 +1697,13 @@ int mode_b_build_remote_top_filter(int search_mode, unsigned int supply_mask, do
                     conservative_remote = true;
                     break;
                 }
-                c = (hv && pleaf >= 0 && pleaf < hv->ntopleaves)
-                    ? hv->nextnode[tree_slots + pleaf]
-                    : Nextnode[tree_slots + pleaf];
+                if(hv) {
+                    if(pleaf < 0 || pleaf >= hv->ntopleaves) {aborted = true; return false;}
+                    c = hv->nextnode[hv->tree_slots + pleaf];
+                } else {
+                    if(pleaf < 0 || pleaf >= NTopleaves) {aborted = true; return false;}
+                    c = Nextnode[tree_slots + pleaf];
+                }
             }
         }
         if(conservative_remote) {

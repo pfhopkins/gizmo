@@ -1247,6 +1247,7 @@ int  gpu_domain_zero_swallow_id(int n);
 #endif
 void gpu_domain_release(void);                                                        /* device scratch, at shutdown */
 void gpu_domain_retire_light(void);                                                   /* retain bounded device scratch across decompositions */
+void gpu_domain_retire_full(void);                                                    /* full-decomp boundary: keep bounded device scratch, release pinned send slabs */
 peanokey peano_hilbert_key(peano1D x, peano1D y, peano1D z, int bits);
 peanokey peano_and_morton_key(peano1D x, peano1D y, peano1D z, int bits, peanokey *morton);
 peanokey morton_key(peano1D x, peano1D y, peano1D z, int bits);

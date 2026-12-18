@@ -5345,6 +5345,7 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
                     gizmo_gpu_free_device_unfenced(wire.stage_recv.buf);
                     wire.stage_recv.buf = nullptr;
                     wire.stage_recv.cap = 0;
+                    wire.stage_recv.in_use = 0;
                 }
                 trimmed = 1;
             }
@@ -5987,11 +5988,8 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             const int ok = gpu_mpi_on
                 ? (int)gx_plan_grow_wire(wire, wire.d_send_buf, wire.d_send_cap,
                                          (size_t)tot_send * rb, "gx_stride_dev_sbuf")
-                : chunk_host_stage
-                    ? gx_stride_ensure_stage_dev_buf(wire.d_stage_send_buf, wire.d_stage_send_cap,
-                                                     (size_t)send_chunk_n * rb, "gx_stride_stage_sbuf")
-                    : (int)gx_plan_grow_wire(wire, wire.d_stage_send_buf, wire.d_stage_send_cap,
-                                            (size_t)tot_send * rb, "gx_stride_stage_sbuf");
+                : gx_stride_ensure_stage_dev_buf(wire.d_stage_send_buf, wire.d_stage_send_cap,
+                                                 (size_t)send_chunk_n * rb, "gx_stride_stage_sbuf");
             if(ok) {dev_send_buf = gpu_mpi_on ? wire.d_send_buf : wire.d_stage_send_buf;}
             else   {use_dev_send = false;}
         }
@@ -6011,11 +6009,8 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     recv_chunk_n = (int)std::min((size_t)tot_recv, max_rec);
                 }
                 use_dev_recv = recv_chunk_n > 0 && gx_plan_recv_slot_wait(wire.stage_recv)
-                    && (chunk_host_stage
-                        ? gx_stride_ensure_stage_dev_buf(wire.stage_recv.buf, wire.stage_recv.cap,
-                                                         (size_t)recv_chunk_n * rb, "gx_stride_stage_rbuf")
-                        : (int)gx_plan_grow_wire(wire, wire.stage_recv.buf, wire.stage_recv.cap,
-                                                (size_t)tot_recv * rb, "gx_stride_stage_rbuf"));
+                    && gx_stride_ensure_stage_dev_buf(wire.stage_recv.buf, wire.stage_recv.cap,
+                                                      (size_t)recv_chunk_n * rb, "gx_stride_stage_rbuf");
                 if(use_dev_recv) {dev_recv_buf = wire.stage_recv.buf;}
             }
         }

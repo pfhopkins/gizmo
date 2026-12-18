@@ -4823,7 +4823,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
             for(int a = 0; a < num_active; a++) {
                 if(d_failed[a] == 1) {n_fail++;}
             }
-            if(n_fail > 0) {
+            if(n_fail > 0 && (gizmo_gpu_memory_is_host_coherent() || n_fail >= 256)) {
                 const struct grav_walk_scratch_plan sp = grav_walk_scratch_plan_for(n_fail, 1);
                 const size_t pos_off = grav_walk_scratch_align(sp.bytes, alignof(int));
                 const size_t slab_bytes = pos_off + (size_t) n_fail * sizeof(int);
@@ -4894,6 +4894,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left, const StepAc
                     gpu_gravtree_run_flat_pass(ctx, d_idx, NULL, num_active, /*filter_status=*/1, /*max_steps=*/0,
                                                d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
                 }
+            } else if(n_fail > 0) {
+                gpu_gravtree_run_flat_pass(ctx, d_idx, NULL, num_active, /*filter_status=*/1, /*max_steps=*/0,
+                                           d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
             }
         } else {
         const int filter_status = walked_as_packets ? 1 : 0;

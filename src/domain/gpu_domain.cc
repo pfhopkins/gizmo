@@ -683,6 +683,7 @@ static size_t g_pin_send_part_cap = 0;
 static char  *g_pin_send_gas      = nullptr;
 static size_t g_pin_send_gas_cap  = 0;
 static constexpr size_t g_pin_send_slab_limit = (size_t) 640 * 1024 * 1024;
+static constexpr size_t g_pin_send_retain_cap = (size_t) 128 * 1024 * 1024;
 
 static size_t gpu_domain_pin_growth(size_t requested, size_t current)
 {
@@ -2268,6 +2269,13 @@ int gpu_domain_peano_reorder(const peanokey *keys_host, int lo, int n, int with_
 }
 
 
+static void dd_release_pinned_host_buffers(void)
+{
+    if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part); g_pin_send_part = nullptr; g_pin_send_part_cap = 0;}
+    if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
+    dd_xdesc_pin_free();
+}
+
 void gpu_domain_retire_light(void)
 {
     const size_t retain_limit = GPU_DOMAIN_SCRATCH_RETAIN_CAP;
@@ -2299,6 +2307,10 @@ void gpu_domain_retire_light(void)
         for(int i = 0; i < nbuf; i++) {if(release[i]) {dd_buf_free_unfenced(*buffers[i]);}}
         if(!g_topwalk.p) {g_topwalk_valid = 0; g_topwalk_ntop = 0;}
     }
+    if(g_pin_send_part_cap + g_pin_send_gas_cap > g_pin_send_retain_cap) {
+        if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part); g_pin_send_part = nullptr; g_pin_send_part_cap = 0;}
+        if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
+    }
 
     g_dest_n = -1;
     g_keys_n = g_walk_n = -1;
@@ -2307,21 +2319,34 @@ void gpu_domain_retire_light(void)
     g_domain_scratch_idle = true;
 }
 
+void gpu_domain_retire_full(void)
+{
+    gpu_domain_retire_light();
+    dd_release_pinned_host_buffers();
+}
+
 extern "C" int gpu_domain_trim_if_idle(void)
 {
     if(!g_domain_scratch_idle) {return 0;}
-    if(!g_bulk.p && !g_dest.p && !g_small.p && !g_pack.p && !g_keys.p && !g_xkeys.p && !g_xdesc.p) {return 0;}
-    try {Kokkos::fence("gpu_domain_trim_if_idle");}
-    catch(...) {return 0;}
-    for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc}) {
-        dd_buf_free_unfenced(*buf);
+    const bool have_dev = g_bulk.p || g_dest.p || g_small.p || g_pack.p || g_keys.p || g_xkeys.p || g_xdesc.p || g_topwalk.p;
+    const bool have_pin = g_pin_send_part || g_pin_send_gas || g_xdesc_pin;
+    if(!have_dev && !have_pin) {return 0;}
+    if(have_dev) {
+        try {Kokkos::fence("gpu_domain_trim_if_idle");}
+        catch(...) {return 0;}
+        for(DdBuf *buf : {&g_bulk, &g_dest, &g_small, &g_pack, &g_keys, &g_xkeys, &g_xdesc, &g_topwalk}) {
+            dd_buf_free_unfenced(*buf);
+        }
+        g_topwalk_valid = 0;
+        g_topwalk_ntop = 0;
     }
+    if(have_pin) {dd_release_pinned_host_buffers();}
     return 1;
 }
 
 void gpu_domain_release(void)
 {
-    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p;
+    const bool have_scratch = g_bulk.p || g_keys.p || g_dest.p || g_small.p || g_pack.p || g_xkeys.p || g_xdesc.p || g_topwalk.p;
     if(have_scratch) {Kokkos::fence("gpu_domain_release");}
     dd_buf_free_unfenced(g_bulk);
     dd_buf_free_unfenced(g_keys);
@@ -2330,9 +2355,10 @@ void gpu_domain_release(void)
     dd_buf_free_unfenced(g_pack);
     dd_buf_free_unfenced(g_xkeys);
     dd_buf_free_unfenced(g_xdesc);
-    if(g_pin_send_part) {gizmo_gpu_free_pinned_host(g_pin_send_part); g_pin_send_part = nullptr; g_pin_send_part_cap = 0;}
-    if(g_pin_send_gas) {gizmo_gpu_free_pinned_host(g_pin_send_gas); g_pin_send_gas = nullptr; g_pin_send_gas_cap = 0;}
-    dd_xdesc_pin_free();
+    dd_buf_free_unfenced(g_topwalk);
+    g_topwalk_valid = 0;
+    g_topwalk_ntop = 0;
+    dd_release_pinned_host_buffers();
     g_dest_n = -1;
     g_keys_n = g_walk_n = -1;
     g_order_n = g_order_m = -1;

@@ -1730,12 +1730,25 @@ void cooling_poll_device(void)
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     if(!cool_native_pending) {return;}
     bool completed = false;
+    bool drained = false;
     if(cool_native_end_recorded) {
         completed = cool_native_end.synchronize() == 0;
+        drained = completed;
+        if(!drained) {
+            try {
+                Kokkos::DefaultExecutionSpace().fence("cool_native_sync_recovery");
+                drained = true;
+            } catch(const std::exception &) {}
+        }
     } else {
         try {
             Kokkos::DefaultExecutionSpace().fence("cool_native_failed_submission");
+            drained = true;
         } catch(const std::exception &) {}
+    }
+    if(!drained) {
+        gizmo_fatal_hard_exit_reviewed(90009003, "cooling: device queue did not drain during poll",
+                                       __FILE__, __LINE__, __FUNCTION__);
     }
     const char *tag = cool_native_solve ? "cooling_native" : "cool_subcycle_zero_dtu";
     const int error = gizmo_gpu_check_last_error(tag, cool_native_pending);

@@ -324,6 +324,24 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 
 static constexpr long long FORCE_UPDATE_HOST_OMP_MIN_KICKS = 256;
 
+/* On discrete HBM, keeping Nodes[] AoS retired across hundreds of consecutive tiny steps
+ * (e.g. M13 FIRE-3) pays far more in fenced micro-kernels than materializing AoS once.
+ * Allow isolated tiny steps (< 8 on the same treebuild generation) to keep the mirror
+ * canonical, then yield to the host route on the 8th tiny update of that tree generation. */
+static bool force_update_discrete_tiny_yield_host(long long n_active)
+{
+    if(!step_discrete_particle_storage() || n_active <= 0 || n_active >= 256) {return false;}
+    static long tiny_gen = -1;
+    static int tiny_hits = 0;
+    const long gen = force_treebuild_generation();
+    if(gen != tiny_gen) {
+        tiny_gen = gen;
+        tiny_hits = 0;
+    }
+    ++tiny_hits;
+    return tiny_hits >= 8;
+}
+
 void force_update_tree(void)
 {
     const bool host_lazy = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
@@ -347,7 +365,8 @@ void force_update_tree(void)
     /* Host AoS retired: W65A updates the canonical mirror at every size; the host route below would first
      * have to materialize the whole tree, which no step size repays.  An explicit host-only setting
      * (TreeUpdateHostBelowActive = INT_MAX, begrun) is still honoured: the host route materializes the AoS. */
-    const bool in_mirror = wave65a && gpu_gravity_tree_mirror_canonical();
+    const bool in_mirror = wave65a && gpu_gravity_tree_mirror_canonical()
+                           && !force_update_discrete_tiny_yield_host(n_kicks);
     const bool device_candidate = device_backend && cutoff != INT_MAX && (in_mirror || n_update >= cutoff);
     bool on_gpu = false;
     if(device_candidate && !host_lazy) {
@@ -1969,6 +1988,7 @@ static int force_update_hmax_on_device(void)
      && (All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted)
      && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))) {return 1;}
   if(canonical) {
+      if(force_update_discrete_tiny_yield_host(n_act)) {return 0;}
       return All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted;
   }
 #if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
