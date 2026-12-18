@@ -636,6 +636,24 @@ void grav_host_tree_set_nextnode(int no, int new_nextnode);
 void grav_host_tree_set_sibling(int no, int new_sibling);
 void grav_host_tree_set_bitflags(int no, unsigned int new_bitflags);
 void grav_host_tree_set_foreign_leaf_tag(int no, int new_tag);
+
+/* S3 same-node GPU gravity work-lease slab descriptors & node-local handshake (OTH-08). */
+struct gpu_gravity_tree_slab_desc_t {
+    const void *walk_slab;    size_t walk_bytes;
+    const void *build_slab;   size_t build_bytes;
+    const void *foreign_slab; size_t foreign_bytes;
+    int nnodes;
+    int suns_cap;
+    int foreign_cap;
+};
+int  gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_t *out);
+int  gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,
+                                 void *walk_base, void *build_base, void *foreign_base,
+                                 int *nextnode_aux, struct gpu_gravity_tree_soa_t *out_soa);
+void gpu_gravtree_s3_node_entry(int local_n_active);
+void gpu_gravtree_s3_node_finish(void);
+void gpu_gravtree_s3_report_window(long long call_count);
+void gpu_gravtree_s3_shutdown_release(void);
 #ifdef __cplusplus
 }
 #endif

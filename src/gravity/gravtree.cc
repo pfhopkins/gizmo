@@ -634,7 +634,9 @@ gravity_walk_attempt:
         int host_candidates = 0;   /* the Ewald-correction walk takes every target alone, so its host loop needs no packets */
         int gpu_walk_succeeded = 0;
         if(Ewald_iter == 0) {
+            gpu_gravtree_s3_node_entry(GravPrimaryLoopLen);
             gpu_walk_succeeded = gpu_gravtree_walk_primary(&host_candidates, walk_resident ? &walk_active : nullptr, &processed_zeroed);
+            gpu_gravtree_s3_node_finish();
         } else {
             gpu_ewald_walk_primary();
         }
@@ -1298,6 +1300,16 @@ gravity_walk_attempt:
         ext_local[2].v = (walk_active_acc > 0.0) ? walk_s_acc / walk_active_acc : 0.0;
         for(int k = 0; k < 3; k++) {ext_local[k].r = ThisTask;}
         MPI_Allreduce(ext_local, ext_global, 3, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
+        /* Intra-node vs inter-node slack readout (OTH-08 S3 work-lease sizing). */
+        double my_node_walk_mean = walk_s_acc;
+        if(GizmoNodeComm != MPI_COMM_NULL && GizmoRanksThisNode > 1) {
+            double node_walk_sum = 0.0;
+            MPI_Allreduce(&walk_s_acc, &node_walk_sum, 1, MPI_DOUBLE, MPI_SUM, GizmoNodeComm);
+            my_node_walk_mean = node_walk_sum / (double) GizmoRanksThisNode;
+        }
+        double node_ext_local[2] = {my_node_walk_mean, (ThisTask == ext_global[0].r) ? my_node_walk_mean : 0.0};
+        double node_ext_global[2] = {0.0, 0.0};
+        MPI_Allreduce(node_ext_local, node_ext_global, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if(ThisTask == 0) {
             const double neligible = sample_global[3];
             const double mean_walk = (NTask > 0) ? sample_global[0] / (double) NTask : 0.0;
@@ -1306,14 +1318,22 @@ gravity_walk_attempt:
             const double act_imbal = (mean_active > 0.0) ? ext_global[1].v / mean_active : 0.0;
             const double mean_rate = (sample_global[2] > 0.0) ? sample_global[0] / sample_global[2] : 0.0;
             const double rate_imbal = (mean_rate > 0.0) ? ext_global[2].v / mean_rate : 0.0;
-            printf("..grav_imbal (calls=%lld, n_elig_calls=%.0f): walk_ms max/mean=%.2f/%.2f (%.2fx, r%d) | act max/mean=%.0f/%.0f (%.2fx, r%d) | us/target max/mean=%.3f/%.3f (%.2fx, r%d) | act/walk imbal=%.2f\n",
+            const double max_node_mean = node_ext_global[0];
+            const double hot_node_mean = node_ext_global[1];
+            const double intra_imbal = (hot_node_mean > 0.0) ? ext_global[0].v / hot_node_mean : 0.0;
+            const double excess_walk = ext_global[0].v - mean_walk;
+            const double s3_save = (ext_global[0].v > max_node_mean) ? (ext_global[0].v - max_node_mean) : 0.0;
+            const double s3_recov_pct = (excess_walk > 1.0e-6 * ext_global[0].v) ? (100.0 * s3_save / excess_walk) : 0.0;
+            printf("..grav_imbal (calls=%lld, n_elig_calls=%.0f): walk_ms max/mean=%.2f/%.2f (%.2fx, r%d) | act max/mean=%.0f/%.0f (%.2fx, r%d) | us/target max/mean=%.3f/%.3f (%.2fx, r%d) | act/walk imbal=%.2f | node_mean max=%.2f hot_node=%.2f (intra=%.2fx) s3_recov=%.0f%%\n",
                    gravity_call_count, neligible,
                    1.0e3 * ext_global[0].v, 1.0e3 * mean_walk, walk_imbal, ext_global[0].r,
                    ext_global[1].v, mean_active, act_imbal, ext_global[1].r,
                    1.0e6 * ext_global[2].v, 1.0e6 * mean_rate, rate_imbal, ext_global[2].r,
-                   (walk_imbal > 0.0) ? act_imbal / walk_imbal : 0.0);
+                   (walk_imbal > 0.0) ? act_imbal / walk_imbal : 0.0,
+                   1.0e3 * max_node_mean, 1.0e3 * hot_node_mean, intra_imbal, s3_recov_pct);
             fflush(stdout);
         }
+        gpu_gravtree_s3_report_window(gravity_call_count);
         walk_s_acc = 0.0;
         walk_work_acc = 0.0;
         walk_active_acc = 0.0;

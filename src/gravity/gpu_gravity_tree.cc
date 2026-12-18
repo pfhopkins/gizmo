@@ -1163,6 +1163,40 @@ extern "C" struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void) {return soa
 extern "C" int gpu_gravity_tree_capacity(void)                       {return soa_capacity_;}
 extern "C" int gpu_gravity_tree_foreign_leaf_cap(void)               {return soa_.foreign_leaf_cap;}
 extern "C" int gpu_gravity_tree_valid(void)                          {return soa_valid_;}
+
+extern "C" int gpu_gravity_tree_get_slab_desc(struct gpu_gravity_tree_slab_desc_t *out)
+{
+    if(!out) {return 0;}
+    memset(out, 0, sizeof(*out));
+    if(!soa_valid_ || !soa_walk_slab_ || !soa_build_slab_ || soa_capacity_ <= 0 || soa_suns_cap_ <= 0) {return 0;}
+    size_t w_bytes = 0, b_bytes = 0, f_bytes = 0;
+    const int fcap = soa_.foreign_leaf_cap;
+    if(!tree_soa_layout_(soa_capacity_, soa_suns_cap_, fcap, &w_bytes, &b_bytes, &f_bytes, NULL, NULL, NULL, NULL)) {return 0;}
+    if(f_bytes > 0 && !soa_foreign_slab_) {return 0;}
+    out->walk_slab     = soa_walk_slab_;
+    out->walk_bytes    = w_bytes;
+    out->build_slab    = soa_build_slab_;
+    out->build_bytes   = b_bytes;
+    out->foreign_slab  = soa_foreign_slab_;
+    out->foreign_bytes = f_bytes;
+    out->nnodes        = soa_capacity_;
+    out->suns_cap      = soa_suns_cap_;
+    out->foreign_cap   = fcap;
+    return 1;
+}
+
+extern "C" int gpu_gravity_tree_rebind_soa(int n, int suns_cap, int foreign_cap,
+                                           void *walk_base, void *build_base, void *foreign_base,
+                                           int *nextnode_aux, struct gpu_gravity_tree_soa_t *out_soa)
+{
+    if(!out_soa || !walk_base || !build_base || !nextnode_aux || n <= 0 || suns_cap <= 0 || foreign_cap < 0) {return 0;}
+    if(foreign_cap > 0 && !foreign_base) {return 0;}
+    memset(out_soa, 0, sizeof(*out_soa));
+    if(!tree_soa_layout_(n, suns_cap, foreign_cap, NULL, NULL, NULL, out_soa, walk_base, build_base, foreign_base)) {return 0;}
+    out_soa->nnodes       = n;
+    out_soa->nextnode_aux = nextnode_aux;
+    return 1;
+}
 extern "C" int gpu_gravity_tree_mirror_slot(int no)
 {
     const int k = no - All.TreeNodeIndexBase;

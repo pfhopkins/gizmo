@@ -5904,6 +5904,7 @@ void gizmo_kokkos_finalize(void)
     sidx_raise_workspace_release();
     gpu_node_dirty_release();
     gpu_gravtree_tables_release();
+    gpu_gravtree_s3_shutdown_release();
     force_tree_release_retained();
     gpu_let_install_ring_release();
     gpu_ngb_build_scratch_release();
