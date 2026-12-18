@@ -739,6 +739,7 @@ struct MemberEntry
     int          native_bin;
     int          peak_id;   /* -1 = smooth straggler */
     int          n_sub;
+    uint8_t      used_op1 = 0;
     Vec3<double> x0;
     Vec3<double> v0;
     Vec3<double> a0_exact;
@@ -892,6 +893,7 @@ static long long g_stat_op0_expand_rej = 0;
 #ifdef ML_NEURAL_POTENTIAL
 static long long g_stat_op1_dkd2_wins = 0;
 static uint64_t  g_last_failed_expand_sig = 0ULL;
+static long long g_last_failed_expand_win = -1000000LL;
 static bool      g_has_failed_expand_sig = false;
 #endif
 
@@ -1106,6 +1108,26 @@ static inline double do_op1_mode_code(bool residual_valid, int n_base_steps)
     return (double)(2 * n_base_steps + (residual_valid ? 1 : 0));
 }
 
+static inline bool do_op1_member_smooth(const LearnedPeak &pk, const Vec3<double> &x0,
+                                        const Vec3<double> &v0, double dt_drift)
+{
+    /* Member-specific smoothness & cusp-avoidance bound (shared by op1 training & inference):
+     * compute the member's own relative speed |v - v_ctr| and conservative minimum radius over
+     * the step r_min_est = r - max(0, -(dx . v_rel) / r) * dt_drift, requiring r_min_est >=
+     * max(3.0 * max(|v_rel|, 0.5 * v_scale) * dt_drift, 4.0 * soft_med) so fast or inward-plunging
+     * stars stay on exact GPU symplectic KDK while smooth outer orbits run op1_flow. */
+    const Vec3<double> dx = do_min_image(x0, pk.ctr);
+    const double r = dx.norm();
+    if(!(r > 1.0e-30)) {return false;}
+    const Vec3<double> vrel = v0 - pk.v_ctr;
+    const double vmag = vrel.norm();
+    const double v_rad = (dx[0] * vrel[0] + dx[1] * vrel[1] + dx[2] * vrel[2]) / r;
+    const double v_in = (v_rad < 0.0) ? (-v_rad) : 0.0;
+    const double r_min_est = r - v_in * dt_drift;
+    const double step_dist = std::max(vmag, 0.5 * pk.v_scale) * dt_drift;
+    return (r_min_est >= std::max(3.0 * step_dist, 4.0 * pk.soft_med));
+}
+
 /* Inline 1- or 2-step 2nd-order symplectic midpoint DKD baseline for op1_flow (shared by host training & device inference).
  * Delegates neural residual evaluation to zero-spill do_eval_nn_accel_noinline. */
 KOKKOS_INLINE_FUNCTION
@@ -1126,7 +1148,11 @@ static void do_eval_op1_dkd_base_dev(const LearnedPeak &pk,
     double vx = v0x, vy = v0y, vz = v0z;
     double cx = pk.ctr[0], cy = pk.ctr[1], cz = pk.ctr[2];
     double vcx = pk.v_ctr[0], vcy = pk.v_ctr[1], vcz = pk.v_ctr[2];
-    double t_elap = 0.0;
+    /* op1_flow explicitly forbids rotating/bar peaks (pk.has_rotation()==false):
+     * evaluate spline + out-of-line neural residual directly without duplicating the corotation branch. */
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll 1
+#endif
     for(int s = 0; s < ns; s++) {
         const double xm = x + vx * half_dt;
         const double ym = y + vy * half_dt;
@@ -1135,8 +1161,13 @@ static void do_eval_op1_dkd_base_dev(const LearnedPeak &pk,
         const double cy_mid = cy + vcy * half_dt;
         const double cz_mid = cz + vcz * half_dt;
         double ax = 0.0, ay = 0.0, az = 0.0;
-        do_eval_peak_corot_dev(pk, nn_ptr, xm, ym, zm, cx_mid, cy_mid, cz_mid,
-                               t_elap + half_dt, wx, wy, wz, bx, by, bz, ax, ay, az);
+        pk.eval_accel_dev(xm, ym, zm, cx_mid, cy_mid, cz_mid, wx, wy, wz, bx, by, bz, ax, ay, az);
+        if(nn_ptr != nullptr) {
+            double dax = 0.0, day = 0.0, daz = 0.0;
+            do_eval_nn_accel_noinline(nn_ptr, xm, ym, zm, cx_mid, cy_mid, cz_mid,
+                                      wx, wy, wz, bx, by, bz, dax, day, daz);
+            ax += dax; ay += day; az += daz;
+        }
         vx += ax * dk_s;
         vy += ay * dk_s;
         vz += az * dk_s;
@@ -1150,7 +1181,6 @@ static void do_eval_op1_dkd_base_dev(const LearnedPeak &pk,
             cx = cx_mid + vcx * half_dt;
             cy = cy_mid + vcy * half_dt;
             cz = cz_mid + vcz * half_dt;
-            t_elap += dt_s;
         }
     }
     xbx = x; xby = y; xbz = z;
@@ -1357,6 +1387,7 @@ struct Op0SampleRing
     void clear() { head = 0; count = 0; valid = false; }
 };
 static std::vector<Op0SampleRing> g_op0_ring;
+static std::vector<Op0SampleRing> g_op0_spec_ring; /* separate bounded ring for speculative expanded-scale peaks so classical windows never evict expanded-scale history */
 #endif
 
 static std::vector<PrevPeakOrient> g_prev_orient;
@@ -1505,6 +1536,9 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
             prev_unc_cnt[p] = cnt;
         }
 
+        struct RejIsoProbe { double x, y, z, soft, r_iso; };
+        std::vector<RejIsoProbe> rej_probes;
+        rej_probes.reserve(64);
         int seed = -1;
         for(int idx : order) {
             if(claimed[idx] || !all_samps[idx].is_deep) {continue;}
@@ -1520,16 +1554,33 @@ static void discover_peaks_rank0(const std::vector<SampleRec> &all_samps, std::v
                     int n_nb = 0;
                     if(prev_unc_cnt[p] >= DO_MIN_PEAK_SAMPS) {
                         const double r_iso = 0.15 * d_pk;
-                        const double r_iso_hi = r_iso * (1.0 + 1.0e-12);
-                        const double r_iso_hi2 = r_iso_hi * r_iso_hi;
-                        for(int q = 0; q < n_unc; q++) {
-                            if(claimed[unclaimed_ids[q]] || !do_soft_compat(usoft[q], s_soft)) {continue;}
-                            double ddx = ux[q] - sx0, ddy = uy[q] - sy0, ddz = uz[q] - sz0;
-                            gravity_box_nearest_image(ddx, ddy, ddz, -1);
-                            const double r2 = ddx*ddx + ddy*ddy + ddz*ddz;
-                            if(r2 <= r_iso_hi2 && sqrt(r2) <= r_iso) {
-                                n_nb++;
-                                if(n_nb >= DO_MIN_PEAK_SAMPS) {break;}
+                        bool covered_by_rej = false;
+                        for(const auto &rp : rej_probes) {
+                            if(rp.r_iso >= r_iso && rp.soft == s_soft) {
+                                double ddx = sx0 - rp.x, ddy = sy0 - rp.y, ddz = sz0 - rp.z;
+                                gravity_box_nearest_image(ddx, ddy, ddz, -1);
+                                const double margin = rp.r_iso - r_iso;
+                                if(ddx*ddx + ddy*ddy + ddz*ddz <= margin * margin) {
+                                    covered_by_rej = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if(!covered_by_rej) {
+                            const double r_iso_hi = r_iso * (1.0 + 1.0e-12);
+                            const double r_iso_hi2 = r_iso_hi * r_iso_hi;
+                            for(int q = 0; q < n_unc; q++) {
+                                if(claimed[unclaimed_ids[q]] || !do_soft_compat(usoft[q], s_soft)) {continue;}
+                                double ddx = ux[q] - sx0, ddy = uy[q] - sy0, ddz = uz[q] - sz0;
+                                gravity_box_nearest_image(ddx, ddy, ddz, -1);
+                                const double r2 = ddx*ddx + ddy*ddy + ddz*ddz;
+                                if(r2 <= r_iso_hi2 && sqrt(r2) <= r_iso) {
+                                    n_nb++;
+                                    if(n_nb >= DO_MIN_PEAK_SAMPS) {break;}
+                                }
+                            }
+                            if(n_nb < DO_MIN_PEAK_SAMPS && (int)rej_probes.size() < 64) {
+                                rej_probes.push_back(RejIsoProbe{sx0, sy0, sz0, s_soft, r_iso});
                             }
                         }
                     }
@@ -2390,30 +2441,13 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             }
         }
         MPI_Allreduce(gen_loc, gen_all, n_snap_slots, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        int leg_valid_loc[DO_MAX_PEAKS] = {0};
-        int leg_valid_all[DO_MAX_PEAKS] = {0};
         for(int s = 0; s < n_snap_slots; s++) {
             if(gen_all[s] != 0) {
                 pre_got_generic_op0[s] = 1;
             } else {
                 pre_got_generic_op0[s] = 0;
-                /* Reset on ALL ranks before owner lookup so partial generic leases never diverge across ranks. */
+                /* Reset on ALL ranks so partial generic leases never diverge across ranks. */
                 pre_slot_neural[s] = MLNeuralPotential{};
-                const int owner = s % NTask;
-                if(ThisTask == owner) {
-                    MLNeuralPotential tmp{};
-                    if(ml_engine_get_active_model_host(s, tmp, /*do_poll=*/false) && tmp.valid != 0) {
-                        pre_slot_neural[s] = tmp;
-                        leg_valid_loc[s] = 1;
-                    }
-                }
-            }
-        }
-        MPI_Allreduce(leg_valid_loc, leg_valid_all, n_snap_slots, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        for(int s = 0; s < n_snap_slots; s++) {
-            if(gen_all[s] == 0 && leg_valid_all[s] != 0) {
-                const int owner = s % NTask;
-                MPI_Bcast(&pre_slot_neural[s], (int)sizeof(MLNeuralPotential), MPI_BYTE, owner, MPI_COMM_WORLD);
             }
         }
     }
@@ -2426,9 +2460,28 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             : 0ULL;
         expand_sig = (expand_sig ^ (v + (uint64_t)(s + 1) * 0x9E3779B97F4A7C15ULL)) * 0x100000001B3ULL;
     }
-    if(try_spec_ml && best_b_cls > 0 && g_has_failed_expand_sig && expand_sig == g_last_failed_expand_sig) {
+    if(try_spec_ml && best_b_cls > 0 && g_has_failed_expand_sig &&
+       expand_sig == g_last_failed_expand_sig &&
+       (g_neural_win_count - g_last_failed_expand_win) < 16) {
         try_spec_ml = false;
     }
+    struct SpecTrainCand {
+        int slot_id = -1;
+        LearnedPeak pk{};
+        MLNeuralPotential nn{};
+        bool cand_ok = false;
+        double r_95 = 0.0;
+        std::vector<SampleRec> samps;
+    };
+    std::vector<SpecTrainCand> spec_train_cands;
+    double op0_min_spp = 2.0;
+    if(op0_id_snap >= 0) {
+        MlOperatorSpec op0_spec_chk{};
+        if(ml_engine_get_operator_spec(op0_id_snap, op0_spec_chk) && op0_spec_chk.gate.min_samples_per_param > 0.0) {
+            op0_min_spp = op0_spec_chk.gate.min_samples_per_param;
+        }
+    }
+    const int min_generic_op0_val = (int)ceil((op0_min_spp * (double)ML_MLP_NPARAMS) / 0.80);
 #endif
     int best_b = 0;
     bool can_open_bin[TIMEBINS] = {false};
@@ -2587,9 +2640,13 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             MLNeuralPotential try_active_neural[DO_MAX_PEAKS] = {};
             int try_use_neural_pk[DO_MAX_PEAKS] = {0};
             double try_hyb_med_rel[DO_MAX_PEAKS];
+            double try_in_med_rel[DO_MAX_PEAKS];
+            double try_out_med_rel[DO_MAX_PEAKS];
             for(int k = 0; k < DO_MAX_PEAKS; k++) {
                 try_use_neural_pk[k] = 0;
                 try_hyb_med_rel[k] = 1.0;
+                try_in_med_rel[k] = 1.0;
+                try_out_med_rel[k] = 1.0;
                 op0_expand_ok_pk[k] = 0;
             }
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)
@@ -2627,28 +2684,45 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
 
             std::vector<int> pk_idx_cache[DO_MAX_PEAKS];
             bool cand_ok_cache[DO_MAX_PEAKS] = {false};
+            double pk_r95_cache[DO_MAX_PEAKS] = {0.0};
             if(ThisTask == 0) {
                 for(int k = 0; k < n_slots; k++) {
                     const LearnedPeak &pk = try_peaks[k];
                     const MLNeuralPotential &nn = try_active_neural[k];
                     const bool has_pub = (nn.valid != 0);
-                    const double ctr_drift = has_pub
-                        ? do_min_image(Vec3<double>{nn.ctr[0], nn.ctr[1], nn.ctr[2]}, pk.ctr).norm()
-                        : 1.0e30;
-                    const bool cand_ok = has_pub && (ctr_drift < 0.35 * pk.r_max);
-                    cand_ok_cache[k] = cand_ok;
 
                     std::vector<int> &pk_idx = pk_idx_cache[k];
+                    std::vector<double> pk_r;
                     const double r_cut = 1.2 * pk.r_max;
                     for(int s = 0; s < (int)all_samps.size(); s++) {
                         if(!do_soft_compat(all_samps[s].soft, pk.soft_med)) {continue;}
                         const Vec3<double> sp{all_samps[s].pos[0], all_samps[s].pos[1], all_samps[s].pos[2]};
-                        if(do_min_image(sp, pk.ctr).norm() <= r_cut) {pk_idx.push_back(s);}
+                        const double r = do_min_image(sp, pk.ctr).norm();
+                        if(r <= r_cut) {
+                            pk_idx.push_back(s);
+                            pk_r.push_back(r);
+                        }
                     }
+                    double r_95 = pk.r_max;
+                    if(!pk_r.empty()) {
+                        /* Use robust 90th-percentile radius * 1.20 so cuspy cores fill the unit
+                         * training ball (|u| <= 1.0 exact identity domain of ml_compact_u) while
+                         * covering ~94% of peak members without distortion by rare escaping stars. */
+                        const size_t i90 = std::min(pk_r.size() - 1, (pk_r.size() * 90u) / 100u);
+                        std::nth_element(pk_r.begin(), pk_r.begin() + i90, pk_r.end());
+                        r_95 = std::max(0.05 * pk.r_max, std::min(pk.r_max, pk_r[i90] * 1.20));
+                    }
+                    pk_r95_cache[k] = r_95;
+
+                    const double ctr_drift = has_pub
+                        ? do_min_image(Vec3<double>{nn.ctr[0], nn.ctr[1], nn.ctr[2]}, pk.ctr).norm()
+                        : 1.0e30;
+                    const bool scale_ok = has_pub && (nn.r_scale >= 0.55 * r_95) && (nn.r_scale <= 12.0 * r_95);
+                    const bool cand_ok = has_pub && scale_ok && (ctr_drift < 0.35 * std::max(r_95, nn.r_scale));
+                    cand_ok_cache[k] = cand_ok;
 
                     try_hyb_med_rel[k] = pk.med_rel_res;
-                    if(cand_ok && (int)pk_idx.size() >= 32) {
-                        const double r_in_cut2 = (0.25 * pk.r_max) * (0.25 * pk.r_max);
+                    if((int)pk_idx.size() >= 32) {
                         const double a_rel_fl  = 0.02 * std::max(pk.a_scale, 1.0e-30);
                         double err2_spl = 0.0, err2_hyb = 0.0;
                         double err2_spl_in = 0.0, err2_hyb_in = 0.0;
@@ -2659,7 +2733,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                         const int n_take = std::min(n_pk, 256);
                         std::vector<double> hyb_rel_errs((size_t)n_take, 0.0);
                         std::vector<double> v_e2s((size_t)n_take, 0.0), v_e2h((size_t)n_take, 0.0), v_ia2((size_t)n_take, 0.0);
-                        std::vector<uint8_t> v_in((size_t)n_take, 0u);
+                        std::vector<double> v_r2((size_t)n_take, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(n_take >= 64)
 #endif
@@ -2671,11 +2745,15 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                                               pk.ctr[0], pk.ctr[1], pk.ctr[2],
                                               wx, wy, wz, bx, by, bz, asx, asy, asz);
                             double dax = 0.0, day = 0.0, daz = 0.0;
-                            nn.eval_accel_dev(sr.pos[0], sr.pos[1], sr.pos[2],
-                                              pk.ctr[0], pk.ctr[1], pk.ctr[2],
-                                              wx, wy, wz, bx, by, bz, dax, day, daz);
+                            if(cand_ok) {
+                                nn.eval_accel_dev(sr.pos[0], sr.pos[1], sr.pos[2],
+                                                  pk.ctr[0], pk.ctr[1], pk.ctr[2],
+                                                  wx, wy, wz, bx, by, bz, dax, day, daz);
+                            }
                             const double ex_s = sr.acc[0] - asx, ey_s = sr.acc[1] - asy, ez_s = sr.acc[2] - asz;
-                            const double ex_h = ex_s - dax, ey_h = ey_s - day, ez_h = ez_s - daz;
+                            const double ex_h = sr.acc[0] - (asx + dax);
+                            const double ey_h = sr.acc[1] - (asy + day);
+                            const double ez_h = sr.acc[2] - (asz + daz);
                             const double e2s = ex_s*ex_s + ey_s*ey_s + ez_s*ez_s;
                             const double e2h = ex_h*ex_h + ey_h*ey_h + ez_h*ez_h;
                             const double inv_a = 1.0 / std::max(sr.anorm, a_rel_fl);
@@ -2684,27 +2762,56 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                             v_ia2[u] = inv_a * inv_a;
                             hyb_rel_errs[u] = std::sqrt(e2h) * inv_a;
                             const Vec3<double> sp{sr.pos[0], sr.pos[1], sr.pos[2]};
-                            v_in[u] = (do_min_image(sp, pk.ctr).norm_sq() < r_in_cut2) ? 1u : 0u;
+                            v_r2[u] = do_min_image(sp, pk.ctr).norm_sq();
                         }
+                        /* Split inner/outer at max(r_med, 0.25 * r_train) so samples strictly inside
+                         * 0.25 * r_train are never mislabeled as outer coverage while escaping outliers
+                         * still cannot starve the outer half when r_med >= 0.25 * r_train. */
+                        std::vector<double> r2_sort = v_r2;
+                        const size_t r_mid = r2_sort.size() / 2;
+                        std::nth_element(r2_sort.begin(), r2_sort.begin() + r_mid, r2_sort.end());
+                        const double r_in_cut = std::max(std::sqrt(r2_sort[r_mid]), 0.25 * r_95);
+                        const double r_in_cut2 = r_in_cut * r_in_cut;
+                        std::vector<double> spl_in_errs, spl_out_errs, hyb_in_errs, hyb_out_errs;
+                        spl_in_errs.reserve((size_t)n_take); spl_out_errs.reserve((size_t)n_take);
+                        hyb_in_errs.reserve((size_t)n_take); hyb_out_errs.reserve((size_t)n_take);
                         for(int u = 0; u < n_take; u++) {
                             const double e2s = v_e2s[u], e2h = v_e2h[u], ia2 = v_ia2[u];
+                            const double es_rel = std::sqrt(e2s * ia2);
+                            const double eh_rel = hyb_rel_errs[u];
                             err2_spl += e2s; err2_hyb += e2h;
                             rel2_spl += e2s * ia2; rel2_hyb += e2h * ia2;
                             n_chk++;
-                            if(v_in[u]) {
-                                err2_spl_in += e2s; err2_hyb_in += e2h; n_chk_in++;
+                            if(v_r2[u] < r_in_cut2) {
+                                err2_spl_in += e2s; err2_hyb_in += e2h;
+                                spl_in_errs.push_back(es_rel);
+                                hyb_in_errs.push_back(eh_rel);
+                                n_chk_in++;
                             } else {
-                                rel2_spl_out += e2s * ia2; rel2_hyb_out += e2h * ia2; n_chk_out++;
+                                rel2_spl_out += e2s * ia2; rel2_hyb_out += e2h * ia2;
+                                spl_out_errs.push_back(es_rel);
+                                hyb_out_errs.push_back(eh_rel);
+                                n_chk_out++;
                             }
                         }
+                        auto vec_med = [](std::vector<double> &v) -> double {
+                            if(v.size() < 8u) {return 1.0;}
+                            const size_t m = v.size() / 2u;
+                            std::nth_element(v.begin(), v.begin() + m, v.end());
+                            return std::isfinite(v[m]) ? v[m] : 1.0;
+                        };
+                        try_in_med_rel[k]  = vec_med(spl_in_errs);
+                        try_out_med_rel[k] = vec_med(spl_out_errs);
                         const bool inner_ok = (n_chk_in >= 4) && (err2_hyb_in <= 1.02 * err2_spl_in);
                         const bool outer_ok = (n_chk_out < 4) || (rel2_hyb_out <= 1.02 * rel2_spl_out);
-                        if(n_chk >= 16 && std::isfinite(err2_hyb) && std::isfinite(rel2_hyb) &&
+                        if(cand_ok && n_chk >= 16 && std::isfinite(err2_hyb) && std::isfinite(rel2_hyb) &&
                            err2_hyb < 0.98 * err2_spl && rel2_hyb <= 0.98 * rel2_spl && inner_ok && outer_ok) {
                             try_use_neural_pk[k] = 1;
                             const size_t mid = hyb_rel_errs.size() / 2;
                             std::nth_element(hyb_rel_errs.begin(), hyb_rel_errs.begin() + mid, hyb_rel_errs.end());
                             if(std::isfinite(hyb_rel_errs[mid])) {try_hyb_med_rel[k] = hyb_rel_errs[mid];}
+                            try_in_med_rel[k]  = vec_med(hyb_in_errs);
+                            try_out_med_rel[k] = vec_med(hyb_out_errs);
                             /* Strict expanded-superstep gate: requires adequate inner & outer
                              * sample coverage AND strict <= 0.98 improvement in BOTH regions independently. */
                             if(n_chk_in >= 8 && n_chk_out >= 8 &&
@@ -2720,14 +2827,19 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 MPI_Bcast(try_use_neural_pk, n_slots, MPI_INT,    0, MPI_COMM_WORLD);
                 MPI_Bcast(op0_expand_ok_pk,  n_slots, MPI_INT,    0, MPI_COMM_WORLD);
                 MPI_Bcast(try_hyb_med_rel,   n_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                MPI_Bcast(try_in_med_rel,    n_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+                MPI_Bcast(try_out_med_rel,   n_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
             }
 
             /* Evaluate whether speculative ML expansion clears BOTH the strict collective op0 gate
-             * (including hybrid median <= 0.040) AND all encounter / Wisdom-Holman COM-jerk window
-             * safeguards BEFORE committing any model, orientation, sample-ring, or training state. */
+             * (at least one peak strictly improved in BOTH inner & outer regions by live op0, every
+             * other valid peak either op0-expanded or already at the <=2.5% shot-noise floor, and
+             * overall hybrid median <= 0.040) AND all encounter / Wisdom-Holman COM-jerk safeguards
+             * BEFORE committing any model, orientation, sample-ring, or training state. */
             int n_valid_check = 0;
-            bool all_expand_ok = true;
-            bool spec_has_rot = false;
+            bool any_expand_ok = false;
+            bool all_ultra_ok  = true;
+            bool spec_has_rot  = false;
             double worst_rel_hyb_own = 0.0;
             for(int k = 0; k < n_peaks; k++) {
                 const bool v_ok = (try_peaks[k].valid != 0) &&
@@ -2735,13 +2847,19 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 if(!v_ok) {continue;}
                 n_valid_check++;
                 spec_has_rot = spec_has_rot || try_peaks[k].has_rotation() || (try_peaks[k].is_bar != 0);
-                if(k >= n_slots || op0_expand_ok_pk[k] == 0) {
-                    all_expand_ok = false;
-                } else {
-                    worst_rel_hyb_own = std::max(worst_rel_hyb_own, try_hyb_med_rel[k]);
+                const double eff_k = (k < n_slots && try_use_neural_pk[k] != 0)
+                    ? try_hyb_med_rel[k]
+                    : try_peaks[k].med_rel_res;
+                worst_rel_hyb_own = std::max(worst_rel_hyb_own, eff_k);
+                if(k < n_slots && op0_expand_ok_pk[k] != 0) {
+                    any_expand_ok = true;
+                } else if(eff_k > 0.025 || k >= n_slots ||
+                          !(try_in_med_rel[k] <= 0.040) || !(try_out_med_rel[k] <= 0.040)) {
+                    all_ultra_ok = false;
                 }
             }
-            const bool strict_expand_pass = (n_valid_check >= 1) && !spec_has_rot && all_expand_ok &&
+            const bool strict_expand_pass = (n_valid_check >= 1) && !spec_has_rot &&
+                                            any_expand_ok && all_ultra_ok &&
                                             (worst_rel_hyb_own <= 0.040);
             const int strict_q_cap = strict_expand_pass
                 ? ((worst_rel_hyb_own <= 0.025) ? 8 : 7)
@@ -2779,11 +2897,14 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                         const integertime max_cand_dti = GET_INTEGERTIME_FROM_TIMEBIN(std::min(best_b_ml, min_coll + strict_q_cap));
                         const double dt_cand_max = get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + max_cand_dti);
                         std::vector<uint8_t> used_mj(g_prev_macro_jerk.size(), 0);
-                        bool any_unmatched = false;
+                        std::vector<uint8_t> pk_valid_arr(n_peaks, 0);
+                        std::vector<uint8_t> pk_matched(n_peaks, 0);
+                        std::vector<int>     pk_match_mj(n_peaks, -1);
                         for(int k = 0; k < n_peaks; k++) {
                             const bool vk = (try_peaks[k].valid != 0) &&
                                 !(try_peaks[k].rescued_by_op0 != 0 && (k >= n_slots || try_use_neural_pk[k] == 0));
                             if(!vk) {continue;}
+                            pk_valid_arr[k] = 1;
                             const LearnedPeak &pk = try_peaks[k];
                             int best_j = -1;
                             double best_d = 2.0 * pk.r_max;
@@ -2798,6 +2919,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                             }
                             if(best_j >= 0) {
                                 used_mj[best_j] = 1;
+                                pk_matched[k] = 1;
+                                pk_match_mj[k] = best_j;
                                 const MacroComJerk &mj = g_prev_macro_jerk[best_j];
                                 if(mj.da_mag > 1.0e-30 && mj.dt_win > 1.0e-30 &&
                                    mj.a0_mag >= 0.03 * pk.a_scale && pk.v_scale > 1.0e-30) {
@@ -2806,9 +2929,39 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                                         spec_max_dtdk_wh = std::min(spec_max_dtdk_wh, lim);
                                     }
                                 }
-                            } else {
-                                any_unmatched = true;
                             }
+                        }
+                        bool any_unmatched = false;
+                        for(int k = 0; k < n_peaks; k++) {
+                            if(!pk_valid_arr[k] || pk_matched[k]) {continue;}
+                            /* Co-moving concentric species share the matched host core's external COM jerk
+                             * ONLY when isolated (a0_k <= 15% a_ref, |a0_k - a0_m| <= 10% a_ref) AND after
+                             * enforcing the conservative COM-jerk bound evaluated with pk_k's OWN v_scale. */
+                            bool conc_to_matched = false;
+                            for(int m = 0; m < n_peaks; m++) {
+                                if(m == k || !pk_matched[m] || pk_match_mj[m] < 0) {continue;}
+                                const double dist = do_min_image(try_peaks[k].ctr, try_peaks[m].ctr).norm();
+                                const double vrel = (try_peaks[k].v_ctr - try_peaks[m].v_ctr).norm();
+                                const double a0_k = try_peaks[k].a0.norm();
+                                const double da0  = (try_peaks[k].a0 - try_peaks[m].a0).norm();
+                                const double a_ref = std::max(try_peaks[k].a_scale, try_peaks[m].a_scale);
+                                if(do_concentric_species(try_peaks[k], try_peaks[m], dist) &&
+                                   vrel < 0.5 * std::max(try_peaks[k].v_scale, try_peaks[m].v_scale) &&
+                                   a0_k <= 0.15 * a_ref &&
+                                   da0  <= 0.10 * a_ref) {
+                                    const MacroComJerk &mj = g_prev_macro_jerk[pk_match_mj[m]];
+                                    if(mj.da_mag > 1.0e-30 && mj.dt_win > 1.0e-30 && try_peaks[k].v_scale > 1.0e-30 &&
+                                       (mj.a0_mag >= 0.03 * try_peaks[k].a_scale || a0_k >= 0.03 * try_peaks[k].a_scale)) {
+                                        const double lim_k = (0.12 * try_peaks[k].v_scale * mj.dt_win) / mj.da_mag;
+                                        if(std::isfinite(lim_k) && lim_k > 0.0) {
+                                            spec_max_dtdk_wh = std::min(spec_max_dtdk_wh, lim_k);
+                                        }
+                                    }
+                                    conc_to_matched = true;
+                                    break;
+                                }
+                            }
+                            if(!conc_to_matched) {any_unmatched = true;}
                         }
                         int min_open_b = -1;
                         for(int b = min_coll + DO_MIN_JUMP_BINS; b <= best_b_ml; b++) {
@@ -2832,9 +2985,36 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     }
                 }
                 if(!spec_useful) {
+                    /* Break the expanded-peak training deadlock: capture rank-0 samples for any
+                     * valid expanded peak that lacked a scale-matched/validated op0 model so the
+                     * classical fallback step stages background DAG training at the expanded scale. */
+                    if(ThisTask == 0 && !strict_expand_pass) {
+                        for(int k = 0; k < n_slots; k++) {
+                            if(try_peaks[k].valid == 0 || op0_expand_ok_pk[k] != 0) {continue;}
+                            if((int)pk_idx_cache[k].size() < 32) {continue;}
+                            const int dst_slot = (try_peaks[k].neural_slot >= 0 && try_peaks[k].neural_slot < DO_MAX_PEAKS)
+                                ? try_peaks[k].neural_slot : k;
+                            if(dst_slot < 0 || dst_slot >= DO_MAX_PEAKS) {continue;}
+                            SpecTrainCand sc{};
+                            sc.slot_id = dst_slot;
+                            sc.pk      = try_peaks[k];
+                            sc.nn      = try_active_neural[k];
+                            sc.cand_ok = cand_ok_cache[k];
+                            sc.r_95    = pk_r95_cache[k];
+                            const int n_pk = (int)pk_idx_cache[k].size();
+                            const int n_cp = std::min(n_pk, 1024);
+                            sc.samps.reserve(n_cp);
+                            for(int u = 0; u < n_cp; u++) {
+                                const int j = (int)(((long long)u * n_pk) / n_cp);
+                                sc.samps.push_back(all_samps[pk_idx_cache[k][j]]);
+                            }
+                            spec_train_cands.push_back(std::move(sc));
+                        }
+                    }
                     /* ZERO globals were modified during speculation — cleanly fall back to classical census. */
                     g_stat_op0_expand_rej++;
                     g_last_failed_expand_sig = expand_sig;
+                    g_last_failed_expand_win = g_neural_win_count;
                     g_has_failed_expand_sig = true;
                     continue;
                 }
@@ -2862,6 +3042,11 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 g_use_neural_pk[k] = try_use_neural_pk[k];
                 g_hyb_med_rel[k]   = try_hyb_med_rel[k];
             }
+            for(int s = 0; s < n_snap_slots; s++) {
+                if(pre_slot_neural[s].valid != 0) {
+                    g_slot_neural[s] = pre_slot_neural[s];
+                }
+            }
             for(int k = 0; k < n_slots; k++) {
                 const int src_slot = g_peaks[k].neural_slot;
                 if(src_slot >= 0 && src_slot < n_snap_slots) {
@@ -2874,12 +3059,10 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     g_slot_neural[rs] = pre_slot_neural[rs];
                 }
             }
-            int (&got_generic_op0)[DO_MAX_PEAKS] = pre_got_generic_op0;
 
             /* Commit sample ring updates and training submissions ONLY for the chosen attempt! */
             g_neural_win_count++;
             int need_train[DO_MAX_PEAKS] = {0};
-            int need_train_fresh[DO_MAX_PEAKS] = {0};
             int train_warm[DO_MAX_PEAKS] = {0};
             double train_rscale[DO_MAX_PEAKS] = {0.0};
             double train_ascale[DO_MAX_PEAKS] = {0.0};
@@ -2891,40 +3074,50 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
 
             if(ThisTask == 0) {
                 auto stage_slot_training = [&](int slot_id, const LearnedPeak &pk, const MLNeuralPotential &nn,
-                                               bool cand_ok, bool use_active, const std::vector<int> &pk_idx) {
+                                               bool cand_ok, bool use_active, double r_95,
+                                               const std::vector<SampleRec> &src_samps,
+                                               const std::vector<int> &pk_idx, bool is_spec_cand) {
                     if(slot_id < 0 || slot_id >= DO_MAX_PEAKS || slot_staged_this_step[slot_id]) {return;}
-                    slot_staged_this_step[slot_id] = true;
+                    const double r_train = std::max(r_95, 1.0e-30);
                     const bool has_pub = (nn.valid != 0);
                     const double ctr_drift = has_pub
                         ? do_min_image(Vec3<double>{nn.ctr[0], nn.ctr[1], nn.ctr[2]}, pk.ctr).norm()
                         : 1.0e30;
-                    const double r_ref = has_pub ? std::max(pk.r_max, nn.r_scale) : std::max(pk.r_max, 1.0e-30);
-                    const double r_cut = 1.2 * pk.r_max;
+                    /* Never shrink a well-aligned larger-scale op0 model down to a tiny q=4 sub-window
+                     * when the smaller window either actively uses op0 OR is already accurately modeled
+                     * by the classical spline (med_rel_res <= 0.025); if a smaller window truly fails
+                     * accuracy without op0 or the model is oversized/drifted, allow retraining cleanly. */
+                    if(has_pub && (use_active || pk.med_rel_res <= 0.025) && !is_spec_cand &&
+                       r_train < 0.65 * nn.r_scale && nn.r_scale <= 12.0 * r_train &&
+                       ctr_drift < 0.35 * nn.r_scale) {return;}
+                    const bool scale_mismatch = has_pub && (nn.r_scale < 0.55 * r_train || nn.r_scale > 12.0 * r_train);
+                    const double r_ref = has_pub ? std::max(r_train, nn.r_scale) : r_train;
+                    std::vector<Op0SampleRing> &ring_vec = is_spec_cand ? g_op0_spec_ring : g_op0_ring;
                     {
-                        if((int)g_op0_ring.size() < DO_MAX_PEAKS) {g_op0_ring.resize(DO_MAX_PEAKS);}
-                        Op0SampleRing &ring = g_op0_ring[slot_id];
+                        if((int)ring_vec.size() < DO_MAX_PEAKS) {ring_vec.resize(DO_MAX_PEAKS);}
+                        Op0SampleRing &ring = ring_vec[slot_id];
                         if(ring.valid &&
                            (!do_soft_compat(pk.soft_med, ring.ref_soft) ||
-                            do_min_image(pk.ctr, ring.ref_ctr).norm() > 0.25 * std::max(pk.r_max, ring.ref_r_max) ||
-                            pk.r_max < 0.75 * ring.ref_r_max || pk.r_max > 1.33 * ring.ref_r_max)) {
+                            do_min_image(pk.ctr, ring.ref_ctr).norm() > 0.25 * std::max(r_train, ring.ref_r_max) ||
+                            r_train < 0.75 * ring.ref_r_max || r_train > 1.33 * ring.ref_r_max)) {
                             ring.clear();
                         }
                         ring.ref_ctr   = pk.ctr;
                         ring.ref_soft  = pk.soft_med;
-                        ring.ref_r_max = pk.r_max;
+                        ring.ref_r_max = r_train;
                         ring.valid     = true;
                         const int n_pk_cur = (int)pk_idx.size();
                         const int n_push   = std::min(n_pk_cur, 256);
                         for(int u = 0; u < n_push; u++) {
                             const int j = (int)(((long long)u * n_pk_cur) / n_push);
-                            const SampleRec &sr = all_samps[pk_idx[j]];
+                            const SampleRec &sr = src_samps[pk_idx[j]];
                             Op0RawSample &dst = ring.buf[ring.head];
                             dst.pos[0] = sr.pos[0]; dst.pos[1] = sr.pos[1]; dst.pos[2] = sr.pos[2];
                             dst.ctr[0] = pk.ctr[0]; dst.ctr[1] = pk.ctr[1]; dst.ctr[2] = pk.ctr[2];
                             dst.acc[0] = sr.acc[0]; dst.acc[1] = sr.acc[1]; dst.acc[2] = sr.acc[2];
                             dst.a0[0]  = pk.a0[0];  dst.a0[1]  = pk.a0[1];  dst.a0[2]  = pk.a0[2];
                             dst.soft   = sr.soft;
-                            dst.r_max  = pk.r_max;
+                            dst.r_max  = r_train;
                             dst.key    = sr.key;
                             dst.ti     = All.Ti_Current;
                             ring.head = (ring.head + 1) % Op0SampleRing::CAP;
@@ -2935,18 +3128,38 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     bool want = false;
                     if(cand_ok) {
                         g_neural_oor_streak[slot_id] = 0;
-                        want = (wins_since >= 64) && ((ctr_drift > 0.15 * r_ref) || !use_active || (wins_since >= 256));
+                        if(!use_active) {
+                            want = (wins_since >= 16);
+                        } else {
+                            want = (wins_since >= 64) && ((ctr_drift > 0.15 * r_ref) || (wins_since >= 256));
+                        }
                     } else if(has_pub) {
                         g_neural_oor_streak[slot_id]++;
-                        want = (g_neural_oor_streak[slot_id] >= 16) && (wins_since >= 64);
+                        if(scale_mismatch || is_spec_cand) {
+                            want = (wins_since >= 8);
+                        } else {
+                            want = (g_neural_oor_streak[slot_id] >= 4) && (wins_since >= 16);
+                        }
                     } else {
                         g_neural_oor_streak[slot_id] = 0;
-                        want = (g_neural_init_tries[slot_id] < 6) || (wins_since >= 32);
+                        want = (g_neural_init_tries[slot_id] < 6) || (wins_since >= 16);
                     }
                     if(!want || (int)pk_idx.size() < 32) {return;}
-                    const int n_pk = (int)pk_idx.size();
+                    /* Select strictly in-ball samples (r <= r_train, |u| <= 1.0) so op0 training,
+                     * holdout evaluation, and inference share the exact identity coordinate domain
+                     * (ml_compact_u is exact identity on |u| <= 1.0 and C^2-bounded only outside). */
+                    std::vector<int> fit_idx;
+                    fit_idx.reserve(pk_idx.size());
+                    const double r_fit_max = r_train;
+                    for(int s_id : pk_idx) {
+                        const SampleRec &sr = src_samps[s_id];
+                        const Vec3<double> dx = do_min_image(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
+                        if(dx.norm() <= r_fit_max) {fit_idx.push_back(s_id);}
+                    }
+                    if((int)fit_idx.size() < 32) {return;}
+                    const int n_pk = (int)fit_idx.size();
                     const int n_take = std::min(n_pk, 1024);
-                    const double inv_r = 1.0 / std::max(pk.r_max, 1.0e-30);
+                    const double inv_r = 1.0 / r_train;
                     double res_rms2 = 0.0;
                     auto &sbuf = train_samps[slot_id];
                     auto &kbuf = train_pkeys[slot_id];
@@ -2959,7 +3172,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     int n_emitted = 0;
                     for(int u = 0; u < n_take; u++) {
                         const int j = (int)(((long long)u * n_pk) / n_take);
-                        const SampleRec &sr = all_samps[pk_idx[j]];
+                        const SampleRec &sr = src_samps[fit_idx[j]];
                         const Vec3<double> dx = do_min_image(Vec3<double>{sr.pos[0], sr.pos[1], sr.pos[2]}, pk.ctr);
                         double asx = 0.0, asy = 0.0, asz = 0.0;
                         pk.eval_accel_dev(sr.pos[0], sr.pos[1], sr.pos[2],
@@ -2982,11 +3195,11 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     seen_keys.erase(std::unique(seen_keys.begin(), seen_keys.end()), seen_keys.end());
                     std::vector<MLForceSample> s_ring_extra;
                     std::vector<uint64_t> k_ring_extra;
-                    const Op0SampleRing &ring = g_op0_ring[slot_id];
+                    const Op0SampleRing &ring = ring_vec[slot_id];
                     if(n_emitted < 1024 && ring.valid && ring.count > 0) {
                         const double a_drift = std::max(
                             pk.a_scale * (All.ComovingIntegrationOn ? std::max(All.Time, 1.0e-12) : 1.0), 1.0e-30);
-                        const double t_dyn = std::sqrt(std::max(pk.r_max, 1.0e-12) / a_drift);
+                        const double t_dyn = std::sqrt(std::max(r_train, 1.0e-12) / a_drift);
                         const double max_age = 0.50 * t_dyn;
                         s_ring_extra.reserve(1024 - n_emitted);
                         k_ring_extra.reserve(1024 - n_emitted);
@@ -2995,8 +3208,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                             const int idx_r = (ring.head - back + Op0SampleRing::CAP) % Op0SampleRing::CAP;
                             const Op0RawSample &raw = ring.buf[idx_r];
                             if(raw.ti >= All.Ti_Current) {continue;}
-                            if(raw.r_max < 0.80 * pk.r_max || raw.r_max > 1.25 * pk.r_max) {continue;}
-                            if(do_min_image(Vec3<double>{raw.ctr[0], raw.ctr[1], raw.ctr[2]}, pk.ctr).norm() > 0.10 * pk.r_max) {continue;}
+                            if(raw.r_max < 0.80 * r_train || raw.r_max > 1.25 * r_train) {continue;}
+                            if(do_min_image(Vec3<double>{raw.ctr[0], raw.ctr[1], raw.ctr[2]}, pk.ctr).norm() > 0.10 * r_train) {continue;}
                             const double age = get_drift_factor_undilated(raw.ti, All.Ti_Current);
                             if(!(age > 0.0 && age <= max_age)) {continue;}
                             if(!do_soft_compat(raw.soft, pk.soft_med)) {continue;}
@@ -3004,7 +3217,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                             if(ring_added.count(raw.key) != 0) {continue;}
                             const Vec3<double> dx = do_min_image(Vec3<double>{raw.pos[0], raw.pos[1], raw.pos[2]},
                                                                  Vec3<double>{raw.ctr[0], raw.ctr[1], raw.ctr[2]});
-                            if(dx.norm() > r_cut) {continue;}
+                            if(dx.norm() > r_fit_max) {continue;}
                             const double px = pk.ctr[0] + dx[0];
                             const double py = pk.ctr[1] + dx[1];
                             const double pz = pk.ctr[2] + dx[2];
@@ -3025,15 +3238,17 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                             n_emitted++;
                         }
                     }
-                    sbuf.reserve(s_tr.size() + s_ho.size() + s_ring_extra.size());
-                    sbuf.insert(sbuf.end(), s_tr.begin(), s_tr.end());
-                    sbuf.insert(sbuf.end(), s_ho.begin(), s_ho.end());
-                    sbuf.insert(sbuf.end(), s_ring_extra.begin(), s_ring_extra.end());
-                    kbuf.reserve(k_tr.size() + k_ho.size() + k_ring_extra.size());
-                    kbuf.insert(kbuf.end(), k_tr.begin(), k_tr.end());
-                    kbuf.insert(kbuf.end(), k_ho.begin(), k_ho.end());
-                    kbuf.insert(kbuf.end(), k_ring_extra.begin(), k_ring_extra.end());
-                    if(n_fresh_only >= 32) {
+                    const int n_total_stage = (int)(s_tr.size() + s_ho.size() + s_ring_extra.size());
+                    if(n_fresh_only >= 32 && n_total_stage >= min_generic_op0_val) {
+                        slot_staged_this_step[slot_id] = true;
+                        sbuf.reserve(n_total_stage);
+                        sbuf.insert(sbuf.end(), s_tr.begin(), s_tr.end());
+                        sbuf.insert(sbuf.end(), s_ho.begin(), s_ho.end());
+                        sbuf.insert(sbuf.end(), s_ring_extra.begin(), s_ring_extra.end());
+                        kbuf.reserve(n_total_stage);
+                        kbuf.insert(kbuf.end(), k_tr.begin(), k_tr.end());
+                        kbuf.insert(kbuf.end(), k_ho.begin(), k_ho.end());
+                        kbuf.insert(kbuf.end(), k_ring_extra.begin(), k_ring_extra.end());
                         const double res_scale = std::max(std::sqrt(res_rms2 / (double)n_fresh_only),
                                                           0.02 * std::max(pk.a_scale, 1.0e-30));
                         const double inv_res = 1.0 / res_scale;
@@ -3041,9 +3256,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                             fs.a_target[0] *= inv_res; fs.a_target[1] *= inv_res; fs.a_target[2] *= inv_res;
                         }
                         need_train[slot_id] = (int)sbuf.size();
-                        need_train_fresh[slot_id] = n_fresh_only;
                         train_warm[slot_id] = cand_ok ? 1 : 0;
-                        train_rscale[slot_id] = pk.r_max;
+                        train_rscale[slot_id] = r_train;
                         train_ascale[slot_id] = res_scale;
                         for(int d = 0; d < 3; d++) {train_ctr[slot_id][d] = pk.ctr[d]; train_vctr[slot_id][d] = pk.v_ctr[d];}
                         g_neural_last_enq_win[slot_id] = g_neural_win_count;
@@ -3051,12 +3265,22 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     }
                 };
 
+                /* Stage speculative expanded-peak candidates FIRST when they lack a scale-matched
+                 * op0 model so multi-scale halos break the expansion training deadlock promptly. */
+                for(const auto &sc : spec_train_cands) {
+                    if(sc.slot_id < 0 || sc.slot_id >= DO_MAX_PEAKS) {continue;}
+                    std::vector<int> sc_idx(sc.samps.size());
+                    for(size_t i = 0; i < sc.samps.size(); i++) {sc_idx[i] = (int)i;}
+                    stage_slot_training(sc.slot_id, sc.pk, sc.nn, sc.cand_ok, false, sc.r_95,
+                                        sc.samps, sc_idx, /*is_spec_cand=*/true);
+                }
                 for(int k = 0; k < n_slots; k++) {
                     const LearnedPeak &pk = g_peaks[k];
                     const int dst_slot = (pk.neural_slot >= 0 && pk.neural_slot < DO_MAX_PEAKS) ? pk.neural_slot : k;
                     if(dst_slot >= 0 && dst_slot < DO_MAX_PEAKS) {
                         stage_slot_training(dst_slot, pk, g_active_neural[k], cand_ok_cache[k],
-                                            g_use_neural_pk[k] != 0, pk_idx_cache[k]);
+                                            g_use_neural_pk[k] != 0, pk_r95_cache[k],
+                                            all_samps, pk_idx_cache[k], /*is_spec_cand=*/false);
                     }
                 }
                 for(int r = 0; r < n_rescue && r < DO_MAX_RESCUE_SLOTS; r++) {
@@ -3065,23 +3289,32 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     const LearnedPeak &rpk = g_rej_rescue_cands[r].pk;
                     const MLNeuralPotential &rnn = g_slot_neural[rs];
                     const bool r_has = (rnn.valid != 0);
-                    const double r_drift = r_has
-                        ? do_min_image(Vec3<double>{rnn.ctr[0], rnn.ctr[1], rnn.ctr[2]}, rpk.ctr).norm()
-                        : 1.0e30;
-                    const bool r_cand_ok = r_has && (r_drift < 0.35 * rpk.r_max);
                     std::vector<int> r_idx;
+                    std::vector<double> r_rad;
                     const double r_cut = 1.2 * rpk.r_max;
                     for(int s = 0; s < (int)all_samps.size(); s++) {
                         if(!do_soft_compat(all_samps[s].soft, rpk.soft_med)) {continue;}
                         const Vec3<double> sp{all_samps[s].pos[0], all_samps[s].pos[1], all_samps[s].pos[2]};
-                        if(do_min_image(sp, rpk.ctr).norm() <= r_cut) {r_idx.push_back(s);}
+                        const double rdist = do_min_image(sp, rpk.ctr).norm();
+                        if(rdist <= r_cut) {r_idx.push_back(s); r_rad.push_back(rdist);}
                     }
-                    stage_slot_training(rs, rpk, rnn, r_cand_ok, false, r_idx);
+                    double r_95_r = rpk.r_max;
+                    if(!r_rad.empty()) {
+                        const size_t i85 = std::min(r_rad.size() - 1, (r_rad.size() * 85u) / 100u);
+                        std::nth_element(r_rad.begin(), r_rad.begin() + i85, r_rad.end());
+                        r_95_r = std::max(0.05 * rpk.r_max, std::min(rpk.r_max, r_rad[i85] * 1.15));
+                    }
+                    const double r_drift = r_has
+                        ? do_min_image(Vec3<double>{rnn.ctr[0], rnn.ctr[1], rnn.ctr[2]}, rpk.ctr).norm()
+                        : 1.0e30;
+                    const bool r_cand_ok = r_has && (rnn.r_scale >= 0.55 * r_95_r) &&
+                                           (rnn.r_scale <= 12.0 * r_95_r) && (r_drift < 0.35 * std::max(r_95_r, rnn.r_scale));
+                    stage_slot_training(rs, rpk, rnn, r_cand_ok, false, r_95_r,
+                                        all_samps, r_idx, /*is_spec_cand=*/false);
                 }
             }
             const int n_bcast_slots = std::min(DO_MAX_PEAKS, ML_ENGINE_MAX_SLOTS);
             MPI_Bcast(need_train,      n_bcast_slots, MPI_INT, 0, MPI_COMM_WORLD);
-            MPI_Bcast(need_train_fresh,n_bcast_slots, MPI_INT, 0, MPI_COMM_WORLD);
             MPI_Bcast(train_warm,      n_bcast_slots, MPI_INT, 0, MPI_COMM_WORLD);
             MPI_Bcast(train_rscale,    n_bcast_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
             MPI_Bcast(train_ascale,    n_bcast_slots, MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -3094,16 +3327,14 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                 const int owner = k % NTask;
                 const double c0[3] = {train_ctr[k][0], train_ctr[k][1], train_ctr[k][2]};
                 const double vc0[3] = {train_vctr[k][0], train_vctr[k][1], train_vctr[k][2]};
-                const double zero_a0[3] = {0.0, 0.0, 0.0};
-                const int n_steps_train = train_warm[k] ? 30 : 60;
+                const int n_steps_train = train_warm[k] ? 45 : 90;
                 long long topo_d = 0, topo_r = 0;
                 ghost_exchange_topology_stamp(&topo_d, &topo_r);
                 const uint64_t topo_ep = ml_engine_pack_topology_epoch(topo_d, topo_r);
-                const int min_generic_op0 = (int)ceil((2.0 * (double)ML_MLP_NPARAMS) / 0.80);
+                const int min_generic_op0 = min_generic_op0_val;
                 if(owner == 0) {
                     if(ThisTask == 0) {
                         const int op0 = ml_engine_builtin_op_neural_potential();
-                        bool submitted_generic = false;
                         if(op0 >= 0 && ns >= min_generic_op0) {
                             std::vector<double> rec((size_t)ns * 7);
                             std::vector<uint64_t> keys((size_t)ns);
@@ -3135,15 +3366,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                                     dreq.meta.A_coord[d][d] = inv_r;
                                     dreq.meta.in_min[d] = -1.5; dreq.meta.in_max[d] = 1.5;
                                 }
-                                submitted_generic = (ml_engine_dag_submit(op0, k, dreq) != 0ULL);
+                                (void)ml_engine_dag_submit(op0, k, dreq);
                             }
-                        }
-                        if(!submitted_generic || got_generic_op0[k] == 0) {
-                            const int n_leg = std::max(32, std::min(ns, need_train_fresh[k]));
-                            ml_engine_enqueue_train_task(k, train_samps[k].data(), n_leg,
-                                                         c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
-                                                         n_steps_train, 0.012, 0.75, train_warm[k] != 0,
-                                                         ML_LOSS_HUBER_ABS);
                         }
                     }
                 } else {
@@ -3156,7 +3380,6 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                         MPI_Recv(rbuf.data(), ns * (int)sizeof(MLForceSample), MPI_BYTE, 0, 9100 + k, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
                         MPI_Recv(rkeys.data(), ns, MPI_UINT64_T, 0, 9200 + k, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
                         const int op0 = ml_engine_builtin_op_neural_potential();
-                        bool submitted_generic = false;
                         if(op0 >= 0 && ns >= min_generic_op0) {
                             std::vector<double> rec((size_t)ns * 7);
                             std::vector<uint32_t> gids((size_t)ns);
@@ -3185,15 +3408,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                                     dreq.meta.A_coord[d][d] = inv_r;
                                     dreq.meta.in_min[d] = -1.5; dreq.meta.in_max[d] = 1.5;
                                 }
-                                submitted_generic = (ml_engine_dag_submit(op0, k, dreq) != 0ULL);
+                                (void)ml_engine_dag_submit(op0, k, dreq);
                             }
-                        }
-                        if(!submitted_generic || got_generic_op0[k] == 0) {
-                            const int n_leg = std::max(32, std::min(ns, need_train_fresh[k]));
-                            ml_engine_enqueue_train_task(k, rbuf.data(), n_leg,
-                                                         c0, vc0, zero_a0, train_rscale[k], train_ascale[k],
-                                                         n_steps_train, 0.012, 0.75, train_warm[k] != 0,
-                                                         ML_LOSS_HUBER_ABS);
                         }
                     }
                 }
@@ -3296,7 +3512,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             g_prev_macro_jerk.end());
 
         std::vector<uint8_t> used_mj(g_prev_macro_jerk.size(), 0);
-        bool any_unmatched_pk = false;
+        std::vector<uint8_t> pk_matched(g_peaks.size(), 0);
+        std::vector<int>     pk_match_mj(g_peaks.size(), -1);
         for(size_t k = 0; k < g_peaks.size(); k++) {
             const auto &pk = g_peaks[k];
             if(!pk.valid) {continue;}
@@ -3309,6 +3526,8 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             }
             if(best_j >= 0) {
                 used_mj[best_j] = 1;
+                pk_matched[k] = 1;
+                pk_match_mj[k] = best_j;
                 const MacroComJerk &mj = g_prev_macro_jerk[best_j];
                 if(k < (size_t)DO_MAX_PEAKS) {g_pk_a_ext_exact[k] = mj.a0_mag;}
                 /* Comoving-exact 2nd-order Wisdom-Holman COM velocity-error cap using the candidate
@@ -3320,9 +3539,41 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                         max_dtdk_wh = std::min(max_dtdk_wh, lim);
                     }
                 }
-            } else {
-                any_unmatched_pk = true;
             }
+        }
+        bool any_unmatched_pk = false;
+        for(size_t k = 0; k < g_peaks.size(); k++) {
+            if(!g_peaks[k].valid || pk_matched[k]) {continue;}
+            bool conc_to_matched = false;
+            if(ml_expand_accepted) {
+                for(size_t m = 0; m < g_peaks.size(); m++) {
+                    if(m == k || !pk_matched[m] || pk_match_mj[m] < 0) {continue;}
+                    const double dist = do_min_image(g_peaks[k].ctr, g_peaks[m].ctr).norm();
+                    const double vrel = (g_peaks[k].v_ctr - g_peaks[m].v_ctr).norm();
+                    const double a0_k = g_peaks[k].a0.norm();
+                    const double da0  = (g_peaks[k].a0 - g_peaks[m].a0).norm();
+                    const double a_ref = std::max(g_peaks[k].a_scale, g_peaks[m].a_scale);
+                    if(do_concentric_species(g_peaks[k], g_peaks[m], dist) &&
+                       vrel < 0.5 * std::max(g_peaks[k].v_scale, g_peaks[m].v_scale) &&
+                       a0_k <= 0.15 * a_ref &&
+                       da0  <= 0.10 * a_ref) {
+                        const MacroComJerk &mj = g_prev_macro_jerk[pk_match_mj[m]];
+                        if(k < (size_t)DO_MAX_PEAKS) {
+                            g_pk_a_ext_exact[k] = std::max(mj.a0_mag, a0_k);
+                        }
+                        if(mj.da_mag > 1.0e-30 && mj.dt_win > 1.0e-30 && g_peaks[k].v_scale > 1.0e-30 &&
+                           (mj.a0_mag >= 0.03 * g_peaks[k].a_scale || a0_k >= 0.03 * g_peaks[k].a_scale)) {
+                            const double lim_k = (0.12 * g_peaks[k].v_scale * mj.dt_win) / mj.da_mag;
+                            if(std::isfinite(lim_k) && lim_k > 0.0) {
+                                max_dtdk_wh = std::min(max_dtdk_wh, lim_k);
+                            }
+                        }
+                        conc_to_matched = true;
+                        break;
+                    }
+                }
+            }
+            if(!conc_to_matched) {any_unmatched_pk = true;}
         }
         int min_open_b = -1;
         for(int b = min_coll + DO_MIN_JUMP_BINS; b <= best_b; b++) {
@@ -3847,13 +4098,17 @@ void ml_deep_orbit_open_windows(void)
                         ok_loc = 0;
                     } else {
                         for(int m = 0; m < n_mem; m++) {
-                            if(g_members[m].peak_id == k) {
+                            if(g_members[m].peak_id == k &&
+                               do_op1_member_smooth(pk, g_members[m].x0, g_members[m].v0, dt_drift_op1)) {
                                 if(n_k >= DO_OP1_MAX_LOCAL_BATCH) {ok_loc = 0; break;}
                                 g_do_op1_mems[n_k++] = m;
                             }
                         }
                     }
                 }
+                int n_k_glob = 0;
+                MPI_Allreduce(&n_k, &n_k_glob, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                if(n_k_glob < 256) {ok_loc = 0;}
                 bool submitted_dev = false;
                 /* 3-state admission outcome: -1 = fatal GPU/copy failure, 0 = model refusal, +1 = pass. */
                 int status_loc = ok_loc ? 1 : 0;
@@ -3935,7 +4190,11 @@ void ml_deep_orbit_open_windows(void)
 #endif
                             const int n_teams = std::max(1, std::min(DO_OP1_MAX_TEAMS, (n_k + op1_team_threads - 1) / op1_team_threads));
                             const size_t team_smem_bytes = (size_t)op1_team_threads * 10u * sizeof(double);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+                            using Op1TeamPolicy = Kokkos::TeamPolicy<DOExecSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
                             using Op1TeamPolicy = Kokkos::TeamPolicy<DOExecSpace>;
+#endif
                             using Op1TeamMember = typename Op1TeamPolicy::member_type;
                             Op1TeamPolicy tp(op1_exec, n_teams, op1_team_threads);
                             tp.set_scratch_size(0, Kokkos::PerTeam(team_smem_bytes));
@@ -4107,6 +4366,7 @@ void ml_deep_orbit_open_windows(void)
                         const double *csrc = &g_do_op1_cand.h(u * 6);
                         me.x_end = Vec3<double>{csrc[0], csrc[1], csrc[2]};
                         me.v_end = Vec3<double>{csrc[3], csrc[4], csrc[5]};
+                        me.used_op1 = 1;
                     }
                 } else {
                     g_peak_op1_streak[k] = 0;
@@ -4121,8 +4381,7 @@ void ml_deep_orbit_open_windows(void)
     sub_idx.reserve(n_mem);
     for(int m = 0; m < n_mem; m++) {
 #ifdef ML_NEURAL_POTENTIAL
-        const int pk_id = g_members[m].peak_id;
-        if(pk_id >= 0 && pk_id < DO_MAX_PEAKS && g_peak_used_op1_flow[pk_id] != 0) {continue;}
+        if(g_members[m].used_op1 != 0) {continue;}
 #endif
         sub_idx.push_back(m);
     }
@@ -4471,7 +4730,10 @@ void ml_deep_orbit_close_due_windows(void)
 
                 std::vector<int> loc_idx;
                 for(int m = 0; m < n_mem; m++) {
-                    if(g_members[m].peak_id == k) {loc_idx.push_back(m);}
+                    if(g_members[m].peak_id == k &&
+                       do_op1_member_smooth(pk, g_members[m].x0, g_members[m].v0, dt_drift)) {
+                        loc_idx.push_back(m);
+                    }
                 }
                 const int n_loc_raw = (int)loc_idx.size();
                 const int n_loc = std::min(n_loc_raw, 1024);
@@ -4772,8 +5034,11 @@ void ml_deep_orbit_finalize(void)
 #ifdef ML_NEURAL_POTENTIAL
     g_op0_ring.clear();
     g_op0_ring.shrink_to_fit();
+    g_op0_spec_ring.clear();
+    g_op0_spec_ring.shrink_to_fit();
     g_has_failed_expand_sig = false;
     g_last_failed_expand_sig = 0ULL;
+    g_last_failed_expand_win = -1000000LL;
 #endif
 
     long long loc[10] = {g_stat_windows, g_stat_promoted_parts, g_stat_peaks_fit, g_stat_stragglers, g_stat_early_closes, g_stat_rej_r, g_stat_rej_rel, g_stat_fit_attempts, g_stat_fit_ok, g_stat_fit_rej_med};

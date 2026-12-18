@@ -27,10 +27,12 @@
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 
-constexpr int ML_HALO_N_BASIS = 10; /* uniform C^2 cubic B-splines on [0, 1] (7 segments) */
+constexpr int ML_HALO_N_BASIS = 10; /* uniform C^2 cubic B-splines on [0, 1] (7 segments, full radial resolution) */
 constexpr int ML_HALO_N_SEG   = ML_HALO_N_BASIS - 3; /* 7 */
-constexpr int ML_HALO_N_HARM  = 9;  /* real spherical harmonics l=0 (1) + l=1 (3) + l=2 (5) */
-constexpr int ML_HALO_N_PARAM = ML_HALO_N_BASIS * ML_HALO_N_HARM; /* 90 */
+constexpr int ML_HALO_N_HARM  = 16; /* real spherical harmonics l=0 (1) + l=1 (3) + l=2 (5) + l=3 (7) */
+constexpr int ML_HALO_N_PARAM = ML_HALO_N_BASIS * ML_HALO_N_HARM; /* 160 */
+constexpr int ML_HALO_N_ACT   = 4 * ML_HALO_N_HARM; /* 64 active basis entries per point */
+constexpr int ML_HALO_N_PAIRS = (ML_HALO_N_ACT * (ML_HALO_N_ACT + 1)) / 2; /* 2080 lower-triangle pairs */
 
 /* Device-callable POD surrogate for one cluster softening halo. */
 struct MLHaloSurrogate
@@ -99,6 +101,7 @@ struct MLHaloSurrogate
         const double inv_r2 = inv_r * inv_r;
         const double inv_r3 = inv_r2 * inv_r;
         const double inv_r4 = inv_r2 * inv_r2;
+        const double inv_r5 = inv_r4 * inv_r;
         const double n[3] = {x * inv_r, y * inv_r, z * inv_r};
 
         const double alpha = inv_log_ratio;
@@ -107,12 +110,10 @@ struct MLHaloSurrogate
         double w[4], ws[4], wss[4];
         eval_bspline_active(s, b0, w, ws, wss);
 
-        /* Collapse the 4 active B-splines for each of the 9 real harmonics */
-        double F[ML_HALO_N_HARM], Fr[ML_HALO_N_HARM], Frr[ML_HALO_N_HARM];
         const double a_r = alpha * inv_r;
         const double a2_r2 = a_r * a_r;
         const double a_r2 = alpha * inv_r2;
-        for(int m = 0; m < ML_HALO_N_HARM; m++) {
+        auto eval_radial_mode = [&](int m, double &fm, double &fr, double &frr) {
             double f0 = 0.0, fs = 0.0, fss = 0.0;
             for(int k = 0; k < 4; k++) {
                 const double ck = c[(b0 + k) * ML_HALO_N_HARM + m];
@@ -120,19 +121,22 @@ struct MLHaloSurrogate
                 fs  += ck * ws[k];
                 fss += ck * wss[k];
             }
-            F[m]   = f0;
-            Fr[m]  = a_r * fs;
-            Frr[m] = a2_r2 * fss - a_r2 * fs;
-        }
+            fm  = f0;
+            fr  = a_r * fs;
+            frr = a2_r2 * fss - a_r2 * fs;
+        };
 
         /* Homogeneous polynomial representation:
          *   Phi(x) = G_0(r) + sum_{m=1..3} G_m(r) p_m(x) + sum_{m=4..8} G_m(r) q_m(x)
+         *            + sum_{m=9..15} G_m(r) h_m(x)
          * where G_m(r) = F_m(r) / r^l. */
-        double phi = F[0];
-        double grad[3] = {Fr[0] * n[0], Fr[0] * n[1], Fr[0] * n[2]};
+        double f0m = 0.0, fr0 = 0.0, frr0 = 0.0;
+        eval_radial_mode(0, f0m, fr0, frr0);
+        double phi = f0m;
+        double grad[3] = {fr0 * n[0], fr0 * n[1], fr0 * n[2]};
         double H[3][3];
-        const double c0_nn = Frr[0] - Fr[0] * inv_r;
-        const double c0_id = Fr[0] * inv_r;
+        const double c0_nn = frr0 - fr0 * inv_r;
+        const double c0_id = fr0 * inv_r;
         for(int i = 0; i < 3; i++) {
             for(int j = 0; j < 3; j++) {
                 H[i][j] = c0_nn * n[i] * n[j] + ((i == j) ? c0_id : 0.0);
@@ -142,7 +146,8 @@ struct MLHaloSurrogate
         /* l = 1 harmonics: p_1 = x, p_2 = y, p_3 = z */
         const double p1[3] = {x, y, z};
         for(int m = 0; m < 3; m++) {
-            const double fm = F[1 + m], fr = Fr[1 + m], frr = Frr[1 + m];
+            double fm = 0.0, fr = 0.0, frr = 0.0;
+            eval_radial_mode(1 + m, fm, fr, frr);
             const double G   = fm * inv_r;
             const double Gr  = (r * fr - fm) * inv_r2;
             const double Grr = (r2 * frr - 2.0 * r * fr + 2.0 * fm) * inv_r3;
@@ -165,7 +170,8 @@ struct MLHaloSurrogate
 
         /* l = 2 harmonics:
          *   m=4: xy,  m=5: yz,  m=6: zx,  m=7: x^2 - y^2,  m=8: 2z^2 - x^2 - y^2 */
-        const double q[5] = {x * y, y * z, z * x, x * x - y * y, 2.0 * z * z - x * x - y * y};
+        const double x2 = x * x, y2 = y * y, z2 = z * z;
+        const double q[5] = {x * y, y * z, z * x, x2 - y2, 2.0 * z2 - x2 - y2};
         const double dq[5][3] = {
             { y,  x,  0.0},
             {0.0, z,  y  },
@@ -181,7 +187,8 @@ struct MLHaloSurrogate
             {{-2,0, 0}, {0,-2, 0}, {0, 0, 4}}
         };
         for(int m = 0; m < 5; m++) {
-            const double fm = F[4 + m], fr = Fr[4 + m], frr = Frr[4 + m];
+            double fm = 0.0, fr = 0.0, frr = 0.0;
+            eval_radial_mode(4 + m, fm, fr, frr);
             const double G   = fm * inv_r2;
             const double Gr  = (r * fr - 2.0 * fm) * inv_r3;
             const double Grr = (r2 * frr - 4.0 * r * fr + 6.0 * fm) * inv_r4;
@@ -201,6 +208,65 @@ struct MLHaloSurrogate
             }
         }
 
+        /* l = 3 octupole real solid harmonics (trace-free homogeneous degree-3):
+         *   m=9:  x^3 - 3xy^2          m=10: 3x^2y - y^3          m=11: z(x^2 - y^2)
+         *   m=12: xyz                  m=13: x(4z^2 - x^2 - y^2)  m=14: y(4z^2 - x^2 - y^2)
+         *   m=15: z(2z^2 - 3x^2 - 3y^2) */
+        for(int m = 0; m < 7; m++) {
+            double fm = 0.0, fr = 0.0, frr = 0.0;
+            eval_radial_mode(9 + m, fm, fr, frr);
+            const double G   = fm * inv_r3;
+            const double Gr  = (r * fr - 3.0 * fm) * inv_r4;
+            const double Grr = (r2 * frr - 6.0 * r * fr + 12.0 * fm) * inv_r5;
+            double hm = 0.0, dh[3] = {0.0, 0.0, 0.0}, Hh[3][3] = {{0.0}};
+            if(m == 0) {
+                hm = x * (x2 - 3.0 * y2);
+                dh[0] = 3.0 * (x2 - y2); dh[1] = -6.0 * x * y; dh[2] = 0.0;
+                Hh[0][0] =  6.0 * x; Hh[0][1] = -6.0 * y; Hh[1][0] = -6.0 * y; Hh[1][1] = -6.0 * x;
+            } else if(m == 1) {
+                hm = y * (3.0 * x2 - y2);
+                dh[0] = 6.0 * x * y; dh[1] = 3.0 * (x2 - y2); dh[2] = 0.0;
+                Hh[0][0] =  6.0 * y; Hh[0][1] =  6.0 * x; Hh[1][0] =  6.0 * x; Hh[1][1] = -6.0 * y;
+            } else if(m == 2) {
+                hm = z * (x2 - y2);
+                dh[0] = 2.0 * x * z; dh[1] = -2.0 * y * z; dh[2] = x2 - y2;
+                Hh[0][0] =  2.0 * z; Hh[0][2] =  2.0 * x; Hh[2][0] =  2.0 * x;
+                Hh[1][1] = -2.0 * z; Hh[1][2] = -2.0 * y; Hh[2][1] = -2.0 * y;
+            } else if(m == 3) {
+                hm = x * y * z;
+                dh[0] = y * z; dh[1] = z * x; dh[2] = x * y;
+                Hh[0][1] = z; Hh[1][0] = z; Hh[0][2] = y; Hh[2][0] = y; Hh[1][2] = x; Hh[2][1] = x;
+            } else if(m == 4) {
+                hm = x * (4.0 * z2 - x2 - y2);
+                dh[0] = 4.0 * z2 - 3.0 * x2 - y2; dh[1] = -2.0 * x * y; dh[2] = 8.0 * x * z;
+                Hh[0][0] = -6.0 * x; Hh[0][1] = -2.0 * y; Hh[1][0] = -2.0 * y;
+                Hh[1][1] = -2.0 * x; Hh[0][2] =  8.0 * z; Hh[2][0] =  8.0 * z; Hh[2][2] = 8.0 * x;
+            } else if(m == 5) {
+                hm = y * (4.0 * z2 - x2 - y2);
+                dh[0] = -2.0 * x * y; dh[1] = 4.0 * z2 - x2 - 3.0 * y2; dh[2] = 8.0 * y * z;
+                Hh[0][0] = -2.0 * y; Hh[0][1] = -2.0 * x; Hh[1][0] = -2.0 * x;
+                Hh[1][1] = -6.0 * y; Hh[1][2] =  8.0 * z; Hh[2][1] =  8.0 * z; Hh[2][2] = 8.0 * y;
+            } else {
+                hm = z * (2.0 * z2 - 3.0 * x2 - 3.0 * y2);
+                dh[0] = -6.0 * x * z; dh[1] = -6.0 * y * z; dh[2] = 6.0 * z2 - 3.0 * x2 - 3.0 * y2;
+                Hh[0][0] = -6.0 * z; Hh[0][2] = -6.0 * x; Hh[2][0] = -6.0 * x;
+                Hh[1][1] = -6.0 * z; Hh[1][2] = -6.0 * y; Hh[2][1] = -6.0 * y; Hh[2][2] = 12.0 * z;
+            }
+            phi += G * hm;
+            for(int i = 0; i < 3; i++) {
+                grad[i] += Gr * hm * n[i] + G * dh[i];
+            }
+            const double cnn = (Grr - Gr * inv_r) * hm;
+            const double cid = (Gr * inv_r) * hm;
+            for(int i = 0; i < 3; i++) {
+                for(int j = 0; j < 3; j++) {
+                    H[i][j] += cnn * n[i] * n[j] + ((i == j) ? cid : 0.0)
+                             + Gr * (n[i] * dh[j] + n[j] * dh[i])
+                             + G * Hh[i][j];
+                }
+            }
+        }
+
         /* Optional uniform background acceleration a0 -> Phi_bg = -a0 . dx */
         phi_out = phi0 + phi - (a0[0] * x + a0[1] * y + a0[2] * z);
         for(int i = 0; i < 3; i++) {
@@ -212,21 +278,23 @@ struct MLHaloSurrogate
         return true;
     }
 
-    /* SSOT evaluation of the 36 active basis entries (4 active B-splines b0..b0+3 x 9 real harmonics)
+    /* SSOT evaluation of the 64 active basis entries (4 active B-splines b0..b0+3 x 16 real harmonics)
      * for Phi and a = -grad Phi at displacement dx = x - ctr. Shared by ml_halo_surrogate.cc and ml_engine.cc. */
     KOKKOS_INLINE_FUNCTION
     static bool eval_basis_rows(const double dx[3], double r_min_in, double r_max_in, double inv_lr_in,
-                                int &b0_out, double phi_row[36],
-                                double ax_row[36], double ay_row[36], double az_row[36])
+                                int &b0_out, double phi_row[ML_HALO_N_ACT],
+                                double ax_row[ML_HALO_N_ACT], double ay_row[ML_HALO_N_ACT], double az_row[ML_HALO_N_ACT])
     {
         const double x = dx[0], y = dx[1], z = dx[2];
-        const double r2 = x * x + y * y + z * z;
+        const double x2 = x * x, y2 = y * y, z2 = z * z;
+        const double r2 = x2 + y2 + z2;
         const double r = sqrt(r2);
         if(!(r >= r_min_in && r <= r_max_in) || !(r > 1.0e-30)) {return false;}
 
         const double inv_r = 1.0 / r;
         const double inv_r2 = inv_r * inv_r;
         const double inv_r3 = inv_r2 * inv_r;
+        const double inv_r4 = inv_r2 * inv_r2;
         const double n[3] = {x * inv_r, y * inv_r, z * inv_r};
 
         const double s = log(r / r_min_in) * inv_lr_in;
@@ -235,13 +303,31 @@ struct MLHaloSurrogate
         const double a_r = inv_lr_in * inv_r;
 
         const double p1[3] = {x, y, z};
-        const double q[5] = {x * y, y * z, z * x, x * x - y * y, 2.0 * z * z - x * x - y * y};
+        const double q[5] = {x * y, y * z, z * x, x2 - y2, 2.0 * z2 - x2 - y2};
         const double dq[5][3] = {
             { y,  x,  0.0},
             {0.0, z,  y  },
             { z,  0.0, x },
             { 2.0 * x, -2.0 * y, 0.0},
             {-2.0 * x, -2.0 * y, 4.0 * z}
+        };
+        const double h3[7] = {
+            x * (x2 - 3.0 * y2),
+            y * (3.0 * x2 - y2),
+            z * (x2 - y2),
+            x * y * z,
+            x * (4.0 * z2 - x2 - y2),
+            y * (4.0 * z2 - x2 - y2),
+            z * (2.0 * z2 - 3.0 * x2 - 3.0 * y2)
+        };
+        const double dh3[7][3] = {
+            { 3.0 * (x2 - y2),           -6.0 * x * y,                0.0                           },
+            { 6.0 * x * y,                3.0 * (x2 - y2),            0.0                           },
+            { 2.0 * x * z,               -2.0 * y * z,                x2 - y2                       },
+            { y * z,                      z * x,                      x * y                         },
+            { 4.0 * z2 - 3.0 * x2 - y2,  -2.0 * x * y,                8.0 * x * z                   },
+            {-2.0 * x * y,                4.0 * z2 - x2 - 3.0 * y2,   8.0 * y * z                   },
+            {-6.0 * x * z,               -6.0 * y * z,                6.0 * z2 - 3.0 * x2 - 3.0 * y2}
         };
 
         for(int k = 0; k < 4; k++) {
@@ -274,6 +360,17 @@ struct MLHaloSurrogate
                 ax_row[idx]  = -(Gr2 * qm * n[0] + G2 * dq[m][0]);
                 ay_row[idx]  = -(Gr2 * qm * n[1] + G2 * dq[m][1]);
                 az_row[idx]  = -(Gr2 * qm * n[2] + G2 * dq[m][2]);
+            }
+
+            const double G3  = fk * inv_r3;
+            const double Gr3 = (r * fr - 3.0 * fk) * inv_r4;
+            for(int m = 0; m < 7; m++) {
+                const int idx = base + 9 + m;
+                const double hm = h3[m];
+                phi_row[idx] = G3 * hm;
+                ax_row[idx]  = -(Gr3 * hm * n[0] + G3 * dh3[m][0]);
+                ay_row[idx]  = -(Gr3 * hm * n[1] + G3 * dh3[m][1]);
+                az_row[idx]  = -(Gr3 * hm * n[2] + G3 * dh3[m][2]);
             }
         }
         return true;

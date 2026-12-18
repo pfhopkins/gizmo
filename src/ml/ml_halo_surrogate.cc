@@ -1,8 +1,8 @@
 /* Single-Source-of-Truth Device-Resident Curl-Free Softening-Halo Field Surrogate.
  *
- * Fits the 90-parameter C^2 cubic B-spline x real-harmonic (l=0,1,2) scalar potential
- * directly on Kokkos::DefaultExecutionSpace using sparse 36-active-basis normal equations
- * and SSOT ml_solve_spd_cholesky_team<90>, then validates on device against holdout samples. */
+ * Fits the 160-parameter C^2 cubic B-spline x real-harmonic (l=0..3) scalar potential
+ * directly on Kokkos::DefaultExecutionSpace using sparse 64-active-basis normal equations
+ * and SSOT ml_solve_spd_cholesky_team<ML_HALO_N_PARAM>, then validates on device against holdout samples. */
 
 #include <mpi.h>
 #include <math.h>
@@ -176,22 +176,23 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
     auto d_ha    = g_dev_hold_a.d;
     auto d_hp    = g_dev_hold_p.d;
 
-    /* 1. Assemble 90 x 90 normal equations on device with 2-level TeamPolicy parallelism
-     *    (Codex P2-2): 1 team per fit sample computes the 36 active basis rows into team scratch
-     *    (144 doubles = 1.15 KB SMEM), then TeamThreadRange distributes the 666 lower-triangle
-     *    outer-product updates across team lanes. Pure math kernel: no device-side All reads. */
+    /* 1. Assemble ML_HALO_N_PARAM x ML_HALO_N_PARAM normal equations on device with 2-level TeamPolicy:
+     *    1 team per fit sample computes the ML_HALO_N_ACT active basis rows into team scratch
+     *    (4 * ML_HALO_N_ACT + 8 doubles including 8 metadata doubles), then TeamThreadRange distributes
+     *    all ML_HALO_N_PAIRS lower-triangle outer-product updates across team lanes. Pure math kernel:
+     *    no device-side All reads. */
     using ScratchBuf = Kokkos::View<double*, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     TeamPolicy asm_pol(exec, n_fit, Kokkos::AUTO);
-    asm_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(4 * 36 + 8)));
+    asm_pol.set_scratch_size(0, Kokkos::PerTeam(ScratchBuf::shmem_size(4 * ML_HALO_N_ACT + 8)));
     Kokkos::parallel_for("ml_halo_assemble_normal", asm_pol,
         KOKKOS_LAMBDA(const TeamMember &team) {
             const int k = team.league_rank();
-            ScratchBuf scr(team.team_scratch(0), 4 * 36 + 8);
+            ScratchBuf scr(team.team_scratch(0), 4 * ML_HALO_N_ACT + 8);
             double *phi_r = scr.data();
-            double *ax_r  = phi_r + 36;
-            double *ay_r  = ax_r  + 36;
-            double *az_r  = ay_r  + 36;
-            double *meta  = az_r  + 36; /* [0]=valid, [1]=b0, [2]=wa, [3]=wp, [4..6]=a_t, [7]=phi_t */
+            double *ax_r  = phi_r + ML_HALO_N_ACT;
+            double *ay_r  = ax_r  + ML_HALO_N_ACT;
+            double *az_r  = ay_r  + ML_HALO_N_ACT;
+            double *meta  = az_r  + ML_HALO_N_ACT; /* [0]=valid, [1]=b0, [2]=wa, [3]=wp, [4..6]=a_t, [7]=phi_t */
             Kokkos::single(Kokkos::PerTeam(team), [&]() {
                 const MLHaloSample s = d_samps(k);
                 int b0 = 0;
@@ -221,14 +222,14 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
             const double wa = meta[2], wp = meta[3];
             const double ax_t = meta[4], ay_t = meta[5], az_t = meta[6], phi_t = meta[7];
 
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 36), [&](const int i) {
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_HALO_N_ACT), [&](const int i) {
                 const int gi = off + i;
                 const double rhs_i = wp * phi_r[i] * phi_t
                                    + wa * (ax_r[i] * ax_t + ay_r[i] * ay_t + az_r[i] * az_t);
                 Kokkos::atomic_add(&d_b(gi), rhs_i);
             });
-            /* Distribute all 666 = 36*37/2 lower-triangle (i, j) pairs across team threads */
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 666), [&](const int idx) {
+            /* Distribute all ML_HALO_N_PAIRS = 64*65/2 = 2080 lower-triangle (i, j) pairs across team threads */
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_HALO_N_PAIRS), [&](const int idx) {
                 int i = (int)((sqrt(1.0 + 8.0 * (double)idx) - 1.0) * 0.5);
                 while((i + 1) * (i + 2) / 2 <= idx) {i++;}
                 while(i * (i + 1) / 2 > idx) {i--;}
@@ -242,7 +243,7 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
         });
 
     /* 2. Symmetrize lower triangle -> full, add Tikhonov ridge (1e-6 * mean diag), and solve
-     *    via SSOT ml_solve_spd_cholesky_team<90> on device. */
+     *    via SSOT ml_solve_spd_cholesky_team<ML_HALO_N_PARAM> on device. */
     TeamPolicy solve_pol(exec, 1, Kokkos::AUTO);
     Kokkos::parallel_for("ml_halo_cholesky_solve", solve_pol, KOKKOS_LAMBDA(const TeamMember &team) {
         double trace = 0.0;
@@ -250,9 +251,12 @@ bool ml_halo_surrogate_fit_and_validate(const MLHaloSample *h_samples, int n_fit
             lsum += d_A(i * ML_HALO_N_PARAM + i);
         }, trace);
         team.team_barrier();
-        const double reg = 1.0e-6 * ((trace > 1.0e-30) ? (trace / (double)ML_HALO_N_PARAM) : 1.0);
+        const double mean_diag = (trace > 1.0e-30) ? (trace / (double)ML_HALO_N_PARAM) : 1.0;
+        const double reg_lo = 1.0e-6 * mean_diag;
+        const double reg_l3 = 1.0e-2 * mean_diag; /* spectral Tikhonov ridge on l=3 octupole modes (damps 2nd-deriv noise while keeping clumpy-halo octupole capacity on the full 7-segment radial grid) */
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ML_HALO_N_PARAM), [&](const int i) {
-            d_A(i * ML_HALO_N_PARAM + i) += reg;
+            const int harm = i % ML_HALO_N_HARM;
+            d_A(i * ML_HALO_N_PARAM + i) += (harm >= 9) ? reg_l3 : reg_lo;
             for(int j = 0; j < i; j++) {
                 d_A(j * ML_HALO_N_PARAM + i) = d_A(i * ML_HALO_N_PARAM + j);
             }

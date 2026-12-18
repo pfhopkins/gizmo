@@ -191,7 +191,11 @@ struct MLNeuralPotential
         }
     }
 
-    /* Evaluate physical acceleration a(x) at moving peak center c_now with per-axis wrap flags. */
+    /* Evaluate physical acceleration a(x) at moving peak center c_now with per-axis wrap flags.
+     * Applies a strictly conservative C^2 coordinate compactification u~(u) = (f(r)/r) * u outside
+     * the unit ball (f(r)=r for r<=1, f(r)=1+0.5*tanh(2*(r-1)) in (1,1.5) for r>1) so a = -grad Phi_hat(u~(u))
+     * is exact identity on |u|<=1, C^2-smooth at |u|=1, strictly curl-free everywhere, gauge-independent,
+     * and bounded strictly inside |u~|<1.5 forever (preventing OOD extrapolation blowup). */
     KOKKOS_INLINE_FUNCTION
     void eval_accel_dev(double px, double py, double pz,
                         double cx, double cy, double cz,
@@ -206,9 +210,29 @@ struct MLNeuralPotential
         if(wz && bz > 0.0) { if(dz > 0.5*bz) dz -= bz; else if(dz < -0.5*bz) dz += bz; }
         const double inv_r = 1.0 / (r_scale > 1.0e-30 ? r_scale : 1.0);
         const double u[3] = {dx * inv_r, dy * inv_r, dz * inv_r};
+        const double u2 = u[0]*u[0] + u[1]*u[1] + u[2]*u[2];
+        double u_eval[3] = {u[0], u[1], u[2]};
+        double s_t = 1.0, df_dr = 1.0;
+        if(u2 > 1.0) {
+            const double ru = sqrt(u2);
+            const double th = tanh(2.0 * (ru - 1.0));
+            const double f_r = 1.0 + 0.5 * th;
+            df_dr = 1.0 - th * th;
+            s_t = f_r / ru;
+            u_eval[0] = u[0] * s_t;
+            u_eval[1] = u[1] * s_t;
+            u_eval[2] = u[2] * s_t;
+        }
         double phi_hat = 0.0, g_u[3] = {0.0, 0.0, 0.0};
-        eval_phi_grad_u(u, phi_hat, g_u);
-        /* Physical acceleration: a = -a_scale * g_u + a0 */
+        eval_phi_grad_u(u_eval, phi_hat, g_u);
+        if(u2 > 1.0) {
+            const double ug = (u[0]*g_u[0] + u[1]*g_u[1] + u[2]*g_u[2]) / u2;
+            const double c_r = (df_dr - s_t) * ug;
+            g_u[0] = s_t * g_u[0] + c_r * u[0];
+            g_u[1] = s_t * g_u[1] + c_r * u[1];
+            g_u[2] = s_t * g_u[2] + c_r * u[2];
+        }
+        /* Physical acceleration: a = -a_scale * grad_u[Phi_hat(u~(u))] + a0 */
         ax = -a_scale * g_u[0] + a0[0];
         ay = -a_scale * g_u[1] + a0[1];
         az = -a_scale * g_u[2] + a0[2];

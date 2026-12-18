@@ -153,10 +153,11 @@ static void ml_parallel_sort(std::vector<T> &vec, Cmp cmp)
     std::sort(vec.begin(), vec.end(), cmp);
 }
 
-/* Shared SSOT team-parallel in-place N x N Cholesky (A = L L^T) solver in team scratch memory.
- * Operates on row-major flat scratch array A[N * N] (lower triangle overwritten with L).
- * Uses 2*N team barriers and certifies cond_2(L) = sqrt(cond_2(A)) <= ||L||_F * ||L^{-1}||_F < cond_max
- * without allocating any extra N x N matrix. Set cond_max <= 0 to skip the Frobenius bound. */
+/* Shared SSOT team-parallel in-place N x N Cholesky (A = L L^T) solver in team scratch/device memory.
+ * Operates on row-major flat array A[N * N] (lower triangle overwritten with L; strict upper triangle
+ * used as scratch workspace for L^{-1} when cond_max > 0).
+ * Certifies cond_2(L) = sqrt(cond_2(A)) <= ||L||_F * ||L^{-1}||_F < cond_max in parallel across the
+ * team without allocating any extra N x N matrix. Set cond_max <= 0 to skip the Frobenius bound. */
 template <int N, class TeamMemberT>
 KOKKOS_INLINE_FUNCTION
 static bool ml_solve_spd_cholesky_team(const TeamMemberT &team,
@@ -202,41 +203,55 @@ static bool ml_solve_spd_cholesky_team(const TeamMemberT &team,
         team.team_barrier();
     }
 
-    Kokkos::single(Kokkos::PerTeam(team), [&]() {
-        bool ok = (rot_scr[0] > 1.0e-15) && (rot_scr[1] > 0.0);
-        if(ok && cond_max > 0.0) {
-            double norm_L2 = 0.0, norm_Linv2 = 0.0;
-            for(int i = 0; i < N; i++) {
-                for(int j = 0; j <= i; j++) {
-                    const double lij = A[i * N + j];
-                    norm_L2 += lij * lij;
-                }
+    if(!(rot_scr[0] > 1.0e-15 && rot_scr[1] > 0.0)) {return false;}
+
+    if(cond_max > 0.0) {
+        double norm_L2 = 0.0;
+        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, N), [&](const int i, double &lsum) {
+            double s = 0.0;
+            for(int j = 0; j <= i; j++) {
+                const double lij = A[i * N + j];
+                s += lij * lij;
             }
-            for(int col = 0; col < N; col++) {
-                y_scr[col] = 1.0 / A[col * N + col];
-                norm_Linv2 += y_scr[col] * y_scr[col];
-                for(int i = col + 1; i < N; i++) {
-                    double s = 0.0;
-                    for(int j = col; j < i; j++) {s -= A[i * N + j] * y_scr[j];}
-                    y_scr[i] = s / A[i * N + i];
-                    norm_Linv2 += y_scr[i] * y_scr[i];
-                }
+            lsum += s;
+        }, norm_L2);
+        double norm_Linv2 = 0.0;
+        /* Each column col of L^{-1} is independent; store off-diagonal entries (L^{-1})_{i,col}
+         * for i > col in the strictly unused upper triangle A[col * N + i] (zero extra memory,
+         * zero lower-triangle mutation, zero thread conflicts). */
+        Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, N), [&](const int col, double &lsum) {
+            const double d_cc = 1.0 / A[col * N + col];
+            double csum = d_cc * d_cc;
+            for(int i = col + 1; i < N; i++) {
+                double s = -A[i * N + col] * d_cc;
+                for(int j = col + 1; j < i; j++) {s -= A[i * N + j] * A[col * N + j];}
+                const double val = s / A[i * N + i];
+                A[col * N + i] = val;
+                csum += val * val;
             }
+            lsum += csum;
+        }, norm_Linv2);
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
             const double cond_upper = sqrt(norm_L2 * norm_Linv2);
-            if(!isfinite(cond_upper) || cond_upper >= cond_max) {ok = false;}
+            if(!isfinite(cond_upper) || cond_upper >= cond_max) {rot_scr[2] = 0.0;}
+        });
+        team.team_barrier();
+        if(rot_scr[2] < 0.5) {return false;}
+        team.team_barrier(); /* ensure all warps finish reading rot_scr[2] before triangular solve overwrites it */
+    }
+
+    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+        bool ok = true;
+        for(int i = 0; i < N; i++) {
+            double s = ATb[i];
+            for(int j = 0; j < i; j++) {s -= A[i * N + j] * y_scr[j];}
+            y_scr[i] = s / A[i * N + i];
         }
-        if(ok) {
-            for(int i = 0; i < N; i++) {
-                double s = ATb[i];
-                for(int j = 0; j < i; j++) {s -= A[i * N + j] * y_scr[j];}
-                y_scr[i] = s / A[i * N + i];
-            }
-            for(int i = N - 1; i >= 0; i--) {
-                double s = y_scr[i];
-                for(int j = i + 1; j < N; j++) {s -= A[j * N + i] * coef_out[j];}
-                coef_out[i] = s / A[i * N + i];
-                if(!isfinite(coef_out[i])) {ok = false; break;}
-            }
+        for(int i = N - 1; i >= 0; i--) {
+            double s = y_scr[i];
+            for(int j = i + 1; j < N; j++) {s -= A[j * N + i] * coef_out[j];}
+            coef_out[i] = s / A[i * N + i];
+            if(!isfinite(coef_out[i])) {ok = false; break;}
         }
         rot_scr[2] = ok ? 1.0 : 0.0;
     });
