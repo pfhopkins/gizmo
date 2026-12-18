@@ -8245,17 +8245,20 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
         }
     }
 #endif
-    if(!direct) {pinned.release();}
-    if(try_window && !direct && !let_require_host_aos("fallback after device LET admission")) {
-        myfree(send_hdr_count);
-        myfree(send_units);
-        myfree(send_count);
-        myfree(send_hdr_per_rank);
-        myfree(send_payload_bytes);
-        myfree(send_kinds_per_rank);
-        myfree(send_per_rank);
+    if(!direct) {
+        pinned.release();
+        if(try_window && !gizmo_gpu_is_host_backend()) {++g_let_host_fallbacks;}
+        if(!let_require_host_aos("fallback to reference LET transport")) {
+            myfree(send_hdr_count);
+            myfree(send_units);
+            myfree(send_count);
+            myfree(send_hdr_per_rank);
+            myfree(send_payload_bytes);
+            myfree(send_kinds_per_rank);
+            myfree(send_per_rank);
 
-        return LET_UNPACK_INTERNAL;
+            return LET_UNPACK_INTERNAL;
+        }
     }
 #ifndef SUBFIND
     if(!direct && native_rc >= 0 && n_workers > 0 && n_own > 1 && n_cover_dest > 0 && let_cover_bounds_enabled(0)) {
@@ -8849,6 +8852,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
          * been published. The staged exchange can reuse the same slots. */
         gpu_let_pack_native_trim_device_if_idle();
         pinned.release();
+        setup.reset();
         return let_run_exchange_impl(foreign_needed_out, native_eligible, pinned_transport ? LetWindowAttempt::Reference : LetWindowAttempt::Pinned, refreshed);
     }
     if(g_let_pack_oom) return LET_PACK_OOM;

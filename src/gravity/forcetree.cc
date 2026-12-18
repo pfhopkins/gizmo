@@ -408,6 +408,7 @@ void force_bump_hmax_refresh_generation(void) { g_force_hmax_refresh_generation+
 static int g_force_global_topology_valid = 0;
 static long g_gpu_publication_generation = -1;
 static integertime g_gpu_publication_ti;
+static bool g_gpu_publication_membership_valid = false;
 
 bool force_tree_published_gpu_view(ForcePublishedGpuTree &view)
 {
@@ -415,8 +416,10 @@ bool force_tree_published_gpu_view(ForcePublishedGpuTree &view)
     if(g_gpu_publication_generation != force_treebuild_generation() ||
        !g_force_global_topology_valid || !gpu_gravity_tree_mirror_canonical() ||
        gpu_topology_build_particle_topleaf_full_npart() != NumPart) {return false;}
-    view = {gpu_gravity_tree_soa(), gpu_topology_build_sorted_idx(),
-            gpu_topology_build_topleaf_start(), gpu_topology_build_topleaf_count(),
+    view = {gpu_gravity_tree_soa(),
+            g_gpu_publication_membership_valid ? gpu_topology_build_sorted_idx() : nullptr,
+            g_gpu_publication_membership_valid ? gpu_topology_build_topleaf_start() : nullptr,
+            g_gpu_publication_membership_valid ? gpu_topology_build_topleaf_count() : nullptr,
             g_gpu_publication_generation, mode_b_host_tree_bound_epoch(),
             g_gpu_publication_ti, tree_lifetime_dti(),
             All.TreeParticleSlots, All.TreeNodeIndexBase, Numnodestree,
@@ -424,7 +427,7 @@ bool force_tree_published_gpu_view(ForcePublishedGpuTree &view)
     return true;
 }
 int  force_tree_global_topology_valid(void) {return g_force_global_topology_valid;}
-void force_tree_invalidate_global_topology(void) {g_force_global_topology_valid = 0;}
+void force_tree_invalidate_global_topology(void) {g_force_global_topology_valid = 0; g_gpu_publication_membership_valid = false;}
 
 /*! Let a particle keep its parent when it changes slots.  Re-sequencing moves particles between
  *  slots without moving what the tree says about them, so without this the record stops describing
@@ -453,6 +456,7 @@ void force_tree_swap_attachment_slots(int i, int j)
         return;
     }
     const int no = Father[i]; Father[i] = Father[j]; Father[j] = no;
+    g_gpu_publication_membership_valid = false;
 }
 
 /* How much the foreign-node index ceiling is padded above measured demand when it grows.  It is
@@ -570,6 +574,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
     source_reach_map_invalidate();   /* until rebuilt below, symmetric exports use the node bound */
     grav_host_tree_invalidate();
     mode_b_host_tree_invalidate(!preserve_shadow);   /* the canonical node topology is about to change */
+    g_gpu_publication_membership_valid = false;
     /* Adaptive LET foreign-arena retry: force_treebuild owns the rebuild loop (same
      * idiom as the TreeAllocFactor-overflow retry below). On a retryable LET overflow
      * we grow the adaptive floor and rebuild the whole tree from scratch -- the foreign
@@ -668,6 +673,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
     }
 
     g_gpu_publication_generation = -1;
+    g_gpu_publication_membership_valid = false;
     struct ForceTreeLeafChainGuard {
         ~ForceTreeLeafChainGuard() { gpu_topology_build_release_leaf_chain(); }
     } force_tree_leaf_chain_guard;
@@ -1108,6 +1114,7 @@ let_build_attempt:
        !gizmo_controlled_stop_local_reason()) {
         g_gpu_publication_ti = All.Ti_Current;
         g_gpu_publication_generation = g_force_treebuild_generation;
+        g_gpu_publication_membership_valid = true;
     }
     static double tree_phase_cum[4] = {0, 0, 0, 0};
     tree_phase_cum[0] += host_topo_s;
