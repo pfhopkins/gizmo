@@ -2372,7 +2372,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
 
     bool gather_ok = false;
     {
-        auto phase = device_begin(fields(FG_TIMEBIN) | fields(FG_GRAD) | writes, 0, "cool_scoped_gather");
+        auto phase = device_begin(all_fields, 0, "cool_scoped_gather");
         const auto *kp = phase.p;
         const auto *kc = phase.cell;
         const int *d_ids = g_cool_sc.d_ids;
