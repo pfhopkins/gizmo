@@ -2162,6 +2162,40 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 
 #if defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
 
+/* The implicit growing-wave equation is a*y^3 + b*y^2 + c*y = d,
+ * with a >= 0, b > 0 and d > 0. After division by y, its left minus
+ * right side is strictly increasing for y > 0. */
+KOKKOS_INLINE_FUNCTION static double cr_wave_positive_root(double a, double b, double c, double d)
+{
+    double balance = sqrt(d) / sqrt(b);
+    if(a > 0) {balance = fmin(balance, cbrt(d) / cbrt(a));}
+    if(c > 0) {
+        balance = fmin(balance, d / c);
+    } else if(c < 0) {
+        double linear_balance = -c / b;
+        if(a > 0) {linear_balance = fmin(linear_balance, sqrt(-c) / sqrt(a));}
+        balance = fmax(balance, linear_balance);
+    }
+    /* At a quarter of the larger balance, all positive terms are below
+     * their corresponding share of the source. At twice that balance, a
+     * positive term suffices to balance the source and any negative c*y. */
+    double lower = 0.25 * balance, upper = 2 * balance;
+    double y = balance;
+    for(int k = 0; k < 56; ++k) {
+        const double gain = (a*y+b)*y;
+        const double loss = d/y;
+        const double residual = gain+c-loss;
+        if(fabs(residual) <= 8*DBL_EPSILON*(gain+fabs(c)+loss)) {break;}
+        if(residual > 0) {upper = y;} else {lower = y;}
+        const double slope_times_y = (2*a*y+b)*y+loss;
+        const double trial = y - y*(residual/slope_times_y);
+        const double next = (trial > lower && trial < upper) ? trial : lower + 0.5*(upper-lower);
+        if(next == y) {break;}
+        y = next;
+    }
+    return y;
+}
+
 /*! To Do: with new RSOL scheme, needs some RSOL factors more carefully placed, here.
     generally can be updated to be a bit more flexible
     to handle newer damping rate estimates more modularly, and to deal with extinsic turbulence as well
@@ -2379,37 +2413,23 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
             //  components of the system (namely, the flux and eA term corresponding to the multiplicative direction)
             //  [the other terms, e.g. the damped energy change and the CR energy change, can be dealt with after]
             //
-            double x_dum=0, x_out=0; n_eqm_loops=1.; // (if we enter this,  we need to terminate the parent loop above)
-            if(f_eqm>0) {x_dum=x_um;} else {x_dum=x_up;}
-            double q0 = 1.+ceff2_va2*dtaux*x_dum, g00 = gammCR*x_e + gamma_in_t_ll, psi00 = psifac + x_dum*x_e;
-            double a_m1 = -x_up_prev/dtaux, a_0 = g00 + 1./dtaux , a_1 = gamma_nll, c2dt = ceff2_va2*dtaux;
-            if(f_eqm<0) {psi00=psifac-x_dum*x_e; a_1=-gamma_nll; a_0=-(g00 + 1./dtaux); a_m1=x_um_prev/dtaux;}
-            double d0 = -a_m1*q0, c0 = x_f_prev - a_0*q0 - c2dt*(a_m1 + psi00), b0 = -a_1*q0 - c2dt*(a_0-x_e), a0 = -a_1*c2dt;
-            if(f_eqm<0) {b0 = -a_1*q0 - c2dt*(a_0+x_e);}
-            if(fabs(a0) < EPSILON_SMALL)
-            {
-                if(fabs(b0) < EPSILON_SMALL)
-                {
-                    x_out = fabs(d0/c0); // linear solve
-                } else {
-                    d0/=c0; b0/=c0; c0=fabs(4.*b0*d0); if(c0<1.e-4) {c0*=0.5;} else {c0=sqrt(1.+c0)-1.;}
-                    x_out = c0/(2.*fabs(b0)); // quadratic solve
-                }
-            } else {
-                // cubic solve
-                double p0=-b0/(3.*a0), q0=p0*p0*p0 + (b0*c0-3.*a0*d0)/(6.*a0*a0), r0=c0/(3.*a0), f0=r0-p0*p0, g0=q0*q0 + f0*f0*f0;
-                if(g0 >= 0.)
-                {
-                    g0=sqrt(g0); a0=q0+g0; b0=q0-g0;
-                    q0=pow(fabs(a0),1./3.); if(a0<0) {q0*=-1.;}
-                    r0=pow(fabs(b0),1./3.); if(b0<0) {r0*=-1.;}
-                } else {
-                    g0=sqrt(-g0); a0=sqrt(q0*q0+g0*g0); b0=atan(g0/q0); r0=0.; q0=2.*a0*cos(b0/3.);
-                }
-                x_out = fabs(p0 + q0 + r0);
-            }
-            x_f = a_m1/x_out + a_0 + a_1*x_out;
-            if(f_eqm>0) {x_up=x_out;} else {x_um=x_out;}
+            n_eqm_loops=1.;
+            const bool plus = f_eqm > 0;
+            const double sign = plus ? 1. : -1.;
+            const double x_dum = plus ? x_um : x_up;
+            const double previous_wave_rate = (plus ? x_up_prev : x_um_prev) / dtaux;
+            const double c2dt = ceff2_va2*dtaux;
+            const double q0 = fma(c2dt, x_dum, 1.);
+            const double psi00 = fma(sign*x_dum, x_e, psifac);
+            const double a = gammCR*x_e+gamma_in_t_ll+1./dtaux;
+            const double flux_rhs = sign * fma(-c2dt, psi00, x_f_prev);
+            const double x_out = cr_wave_positive_root(gamma_nll*c2dt,
+                fma(c2dt, a-x_e, gamma_nll*q0),
+                fma(a, q0, -fma(previous_wave_rate, c2dt, flux_rhs)), previous_wave_rate*q0);
+            /* Recover the flux from its own equation, avoiding cancellation
+             * between the wave's inverse-energy term and its damping rate. */
+            x_f = sign * fma(c2dt*x_e, x_out, flux_rhs) / fma(c2dt, x_out, q0);
+            if(plus) {x_up=x_out;} else {x_um=x_out;}
 
         }
 
