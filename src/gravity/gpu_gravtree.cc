@@ -2706,14 +2706,23 @@ static int gpu_grav_walk_team_size_max(const F &f, size_t scratch_bytes)
 }
 
 template <int MaxLanes, class F>
-static void gpu_grav_walk_team_launch(const char *tag, int league, int team, size_t scratch_bytes, const F &f, size_t continuation_bytes = 0)
+static int gpu_grav_walk_team_launch(const char *tag, int league, int team, size_t scratch_bytes, const F &f, size_t continuation_bytes = 0)
 {
     GravWalkTeamPolicy<MaxLanes> policy(league, team, 1);
     policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
-    if(continuation_bytes) {policy.set_scratch_size(1, Kokkos::PerTeam(continuation_bytes));}
-    Kokkos::parallel_for(tag, policy, f);
+    if(continuation_bytes) {
+        policy.set_scratch_size(1, Kokkos::PerTeam(continuation_bytes));
+        try {
+            Kokkos::parallel_for(tag, policy, f);
+        } catch(const std::exception &) {
+            return 1;
+        }
+    } else {
+        Kokkos::parallel_for(tag, policy, f);
+    }
     Kokkos::fence();
     gizmo_gpu_check_last_error(tag, league, -1);
+    return 0;
 }
 
 #ifdef GRAV_PAIR_HAS_OPTIONAL_ACC
@@ -3681,7 +3690,7 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy, IsS3> &f, const 
         f.traversal.mask_words   = device_packet_mask_words(f.q_dev);
         using Walk = GpuGravPacketWalk<Policy, IsS3>;
         if constexpr (Walk::compact) {
-            if(row_effective != 0 || team != GRAV_COOP_TEAM) {return 1;}
+            if(row_effective != 0 || team != GRAV_COOP_TEAM || r.frontier_mul != 4) {return 1;}
             f.plan = Walk::compact_plan;
         } else {
             f.plan = gpu_grav_packet_scratch_plan<typename Walk::MaskWord>(
@@ -3691,7 +3700,7 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy, IsS3> &f, const 
         constexpr int max_lanes = GpuGravPacketWalk<Policy, IsS3>::launch_lanes;
         if(gpu_grav_walk_team_size_max<max_lanes>(f, f.plan.bytes) < team) {return 1;}   /* this row does not fit this backend */
         const int league = (f.n_cand + f.q_dev - 1) / f.q_dev;
-        gpu_grav_walk_team_launch<max_lanes>(kernel_name, league, team, f.plan.bytes, f, f.plan.continuation_bytes);
+        if(gpu_grav_walk_team_launch<max_lanes>(kernel_name, league, team, f.plan.bytes, f, f.plan.continuation_bytes) != 0) {return 1;}
         if(shape_out) {
             shape_out->mode = (int) r.mode;
             shape_out->team = team; shape_out->q_dev = f.q_dev;
@@ -5152,6 +5161,7 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
     /* Commit completed helper slices and replay any failed/declined/packet-giveup targets natively
      * (preserving cooperative packet schedule and addition order on helper declines). */
     int total_replay = 0;
+    int had_decline = 0;
     int accepted_helpers = 0;
     int accepted_targets = 0;
     try {
@@ -5187,6 +5197,7 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
                     }, n_slice_replay);
                 total_replay += n_slice_replay;
             } else {
+                had_decline = 1;
                 g_s3.win_fallbacks++;
                 const int begin_a = kept_n + off;
                 int coop_rc = 1;
@@ -5244,7 +5255,7 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
 
     if(accepted_helpers > 0) {
         const double kept_s = timediff(g_s3.active_ready_at, t_wait0);
-        if(total_replay == 0 && kept_s > 0.0 && g_s3.active_kept_work > 0) {
+        if(total_replay == 0 && !had_decline && kept_s > 0.0 && g_s3.active_kept_work > 0) {
             const double rate = g_s3.active_kept_work / kept_s;
             const double prep_work = rate * g_s3.active_prep_s;
             const double result_work = rate * timediff(t_commit0, my_second());
