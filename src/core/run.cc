@@ -430,8 +430,10 @@ void run(void)
             }
             /* Reclaim deferred GPU frees strictly at this synchronized step boundary (never in hot poll hooks). */
             ml_engine_drain_deferred_frees_safe();
-#if defined(GRAVITY_DEEP_ORBIT) && !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
-            /* Bounded CPU/OpenMP production entry point outside foreground idle hooks for Deep Orbit builds. */
+#ifdef GRAVITY_DEEP_ORBIT
+            /* Bounded CPU/OpenMP training entry point outside the foreground idle hooks for Deep Orbit
+             * builds; it returns at once on GPU builds, where the idle hooks do this work. (This file
+             * is a host translation unit, so KOKKOS_ENABLE_* cannot be tested here.) */
             (void)ml_engine_step_cpu_bounded();
 #endif
         }

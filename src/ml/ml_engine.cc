@@ -107,6 +107,7 @@ static bool       g_end_event_recorded = false;
 static bool       g_job_inflight = false;
 
 /* Per-phase dispatch/completion counters & per-stage host/GPU latency telemetry (Epoch 1). */
+static long long g_stat_leases_granted[ML_MAX_OPERATORS] = {0};
 static long long g_phase_dispatches[ML_IDLE_N_PHASES]  = {0};
 static long long g_phase_completions[ML_IDLE_N_PHASES] = {0};
 static int       g_dag_inflight_phase = -1;
@@ -405,6 +406,20 @@ int ml_engine_consume_hermite_publish_ready(void)
     return r;
 }
 
+void ml_engine_hermite_reduce_import_tally(const long long local[3], long long total[3],
+                                           int carry_readiness, MPI_Comm comm)
+{
+    if(carry_readiness) {
+        long long loc4[4] = {local[0], local[1], local[2], ml_engine_has_staged_publish() ? 1LL : 0LL};
+        long long tot4[4] = {0, 0, 0, 0};
+        MPI_Allreduce(loc4, tot4, 4, MPI_LONG_LONG, MPI_SUM, comm);
+        for(int k = 0; k < 3; k++) {total[k] = tot4[k];}
+        ml_engine_set_hermite_publish_ready(tot4[3] > 0 ? 1 : 0);
+    } else {
+        MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, comm);
+    }
+}
+
 void ml_engine_release_device_pools(void)
 {
     ml_engine_release_generic_pools();
@@ -523,6 +538,18 @@ void ml_engine_finalize(void)
                    g_stage_host_lat[k].max_ms, g_stage_host_lat[k].overruns_200us,
                    g_stage_gpu_lat[k].quantile(0.50), g_stage_gpu_lat[k].quantile(0.95),
                    g_stage_gpu_lat[k].max_ms, g_stage_gpu_lat[k].overruns_200us);
+        }
+        printf("\n");
+        fflush(stdout);
+    }
+    /* Published-model leases granted to foreground consumers, per operator (summed over ranks). */
+    long long lease_glob[ML_MAX_OPERATORS] = {0};
+    MPI_Reduce(g_stat_leases_granted, lease_glob, ML_MAX_OPERATORS, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0 && glob[9] + g_stat_gen_published > 0) {
+        printf("ML_ENGINE leases_granted:");
+        for(int k = 0; k < ml_engine_num_operators() && k < ML_MAX_OPERATORS; k++) {
+            MlOperatorSpec sp{};
+            if(ml_engine_get_operator_spec(k, sp)) {printf(" %s=%lld", sp.name, lease_glob[k]);}
         }
         printf("\n");
         fflush(stdout);
@@ -2842,6 +2869,7 @@ bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlMode
     out_lease.dev_params     = g_gen_d_pub_params.d.data() + p_off;
     out_lease.dev_aux        = g_gen_d_pub_aux.d.data() + a_off;
     out_lease.host_aux       = g_gen_h_pub_aux.h.data() + a_off;
+    if(op_id >= 0 && op_id < ML_MAX_OPERATORS) {g_stat_leases_granted[op_id]++;}
     return true;
 }
 
@@ -6004,6 +6032,27 @@ static void ml_s08_launch_legacy_mlp_grad(const ExecSpace &exec,
     ml_s08_launch_team_grad_kernel(exec, n_teams, team_threads, ga);
 }
 
+/* Deterministic Xavier-uniform cold start of a generic operator slot (dense/residual weights,
+ * zero biases): the single definition used by training and by any caller that needs the exact
+ * initial weights. out[] must hold arch.n_params values. */
+static void ml_generic_cold_init_params(const MlArchSpec &arch, int gslot, int op_id, double *out)
+{
+    uint64_t seed = 0x9E3779B97F4A7C15ULL + (uint64_t)gslot * 1315423911ULL + (uint64_t)op_id * 2654435761ULL;
+    auto next_u = [&seed]() -> double {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        return ((double)(seed & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+    };
+    for(uint32_t i = 0; i < arch.n_params; i++) {out[i] = 0.0;}
+    for(int l = 0; l < arch.n_layers; l++) {
+        const MlLayerDesc &L = arch.layers[l];
+        if(L.kind == ML_LAYER_DENSE || L.kind == ML_LAYER_RESIDUAL) {
+            const double sc = sqrt(6.0 / (double)(L.in_dim + L.out_dim));
+            const int nw = L.out_dim * L.in_dim;
+            for(int i = 0; i < nw; i++) {out[(int)L.param_offset + i] = sc * next_u();}
+        }
+    }
+}
+
 static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, int n_steps,
                                                        bool init_weights, bool warm_start,
                                                        bool use_local_priv,
@@ -6053,20 +6102,7 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
         }
     }
     if(need_cold_params_h2d) {
-        uint64_t seed = 0x9E3779B97F4A7C15ULL + (uint64_t)gslot * 1315423911ULL + (uint64_t)op_id * 2654435761ULL;
-        auto next_u = [&seed]() -> double {
-            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-            return ((double)(seed & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
-        };
-        for(int i = 0; i < n_p; i++) {g_gen_h_train_params.h(i) = 0.0;}
-        for(int l = 0; l < spec.arch.n_layers; l++) {
-            const MlLayerDesc &L = spec.arch.layers[l];
-            if(L.kind == ML_LAYER_DENSE || L.kind == ML_LAYER_RESIDUAL) {
-                const double sc = sqrt(6.0 / (double)(L.in_dim + L.out_dim));
-                const int nw = L.out_dim * L.in_dim;
-                for(int i = 0; i < nw; i++) {g_gen_h_train_params.h((int)L.param_offset + i) = sc * next_u();}
-            }
-        }
+        ml_generic_cold_init_params(spec.arch, gslot, op_id, g_gen_h_train_params.h.data());
     }
     if(need_aux_h2d) {
         for(uint32_t i = 0; i < spec.arch.n_aux; i++) {g_gen_h_train_aux.h((int)i) = aux_host[i];}
@@ -6834,6 +6870,66 @@ static double    g_smoke_init_med[2]  = {-1.0, -1.0};
 static double    g_smoke_last_med[2]  = {1.0e30, 1.0e30};
 static uint64_t  g_smoke_gens[2]      = {0, 0};
 static uint32_t  g_smoke_steps[2]     = {0, 0};
+static long long g_smoke_zero_active_completions = 0;
+static long long g_smoke_prev_completions = 0;
+/* Independent held-out test set per operator (never staged to the engine) and the mean squared
+ * error of the exact Xavier initial weights on it. */
+constexpr int    SMOKE_N_TEST = 512;
+static std::vector<double> g_smoke_test_x[2];
+static std::vector<double> g_smoke_test_y[2];
+static double    g_smoke_xavier_mse[2] = {-1.0, -1.0};
+
+static void ml_smoke_target(int which, const double *x, double *y)
+{
+    if(which == 0) {
+        y[0] = 0.6 * sin(M_PI * x[0]) * cos(M_PI * x[1]) + 0.4 * x[2] * x[2] - 0.2 * x[0] * x[1];
+    } else {
+        y[0] = cos(1.5 * x[0]) * x[1] + 0.5 * x[2] * x[2];
+        y[1] = sin(1.5 * x[2]) - 0.5 * x[3] * x[0];
+    }
+}
+
+static long long ml_smoke_stage_completions(void)
+{
+    long long c = 0;
+    for(int p = 0; p < ML_IDLE_N_PHASES; p++) {c += g_phase_completions[p];}
+    return c;
+}
+
+static double ml_smoke_test_mse(int which, const MlArchSpec &arch, const double *params)
+{
+    const int d_in = arch.in_dim, d_out = arch.val_target_dim;
+    const int n = (int)g_smoke_test_y[which].size() / d_out;
+    if(n <= 0) {return -1.0;}
+    double buf_a[ML_MAX_ONLINE_WIDTH], buf_b[ML_MAX_ONLINE_WIDTH], y[ML_MAX_DIM];
+    double sse = 0.0;
+    for(int i = 0; i < n; i++) {
+        ml_eval_forward(arch, params, nullptr, &g_smoke_test_x[which][(size_t)i * d_in], y, buf_a, buf_b);
+        for(int k = 0; k < d_out; k++) {
+            const double e = y[k] - g_smoke_test_y[which][(size_t)i * d_out + k];
+            sse += e * e;
+        }
+    }
+    return sse / (double)(n * d_out);
+}
+
+/* Final held-out MSE from the rank's active committed private snapshot (finalize only: blocking copy). */
+static double ml_smoke_final_test_mse(int which, int op_id)
+{
+    MlOperatorSpec sp{};
+    const int gslot = ml_resolve_global_slot(op_id, 0, &sp);
+    if(gslot < 0 || gslot >= g_gen_slots_alloc || !g_gen_slots[gslot].local_priv_valid || !g_train_space) {
+        return g_smoke_xavier_mse[which];
+    }
+    const int n_p  = (int)sp.arch.n_params;
+    const int snap = (g_gen_slots[gslot].local_priv_active_snap == 1) ? 1 : 0;
+    std::vector<double> hp_v((size_t)n_p, 0.0);
+    Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hp(hp_v.data(), n_p);
+    const int po = ml_local_priv_params_off(gslot, snap);
+    Kokkos::deep_copy(*g_train_space, hp, g_gen_d_pub_params.d_range(po, po + n_p));
+    g_train_space->fence();
+    return ml_smoke_test_mse(which, sp.arch, hp_v.data());
+}
 
 static MlDagRequest ml_smoke_make_req(int which, uint64_t seq)
 {
@@ -6879,6 +6975,7 @@ static void ml_engine_smoke_on_local_commit(int op_id, int slot_id, uint64_t gen
 static void ml_engine_smoke_print_summary(void)
 {
     if(g_smoke_op0 < 0 || g_smoke_op1 < 0) {return;}
+    ml_engine_smoke_note_step_active(-1); /* credit the final step before reducing */
     long long loc_g0 = (long long)g_smoke_gens[0],  loc_g1 = (long long)g_smoke_gens[1];
     long long loc_t0 = (long long)g_smoke_steps[0], loc_t1 = (long long)g_smoke_steps[1];
     long long min_g0 = 0, max_g0 = 0, min_g1 = 0, max_g1 = 0;
@@ -6908,6 +7005,80 @@ static void ml_engine_smoke_print_summary(void)
                sum_za_steps, sum_za_disp);
         fflush(stdout);
     }
+
+    /* Held-out MSE on the independent test set: exact Xavier initial weights vs final committed weights. */
+    const int ops[2] = {g_smoke_op0, g_smoke_op1};
+    int n_ranks = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &n_ranks);
+    for(int w = 0; w < 2; w++) {
+        const double mse0 = g_smoke_xavier_mse[w];
+        const double mse1 = ml_smoke_final_test_mse(w, ops[w]);
+        const double ratio = (mse1 > 0.0 && mse0 > 0.0) ? (mse0 / mse1) : 0.0;
+        double r_min = 0.0, r_max = 0.0, m0_max = 0.0, m1_max = 0.0;
+        int pass_loc = (ratio >= 5.0) ? 1 : 0, pass_cnt = 0;
+        MPI_Reduce(&ratio, &r_min, 1, MPI_DOUBLE, MPI_MIN, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&ratio, &r_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&mse0, &m0_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&mse1, &m1_max, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&pass_loc, &pass_cnt, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+        if(ThisTask == 0) {
+            printf("ML_SMOKE_MSE op%d: n_test=%d xavier_mse_max=%.5e final_mse_max=%.5e reduction(min=%.2fx max=%.2fx) ranks_ge_5x=%d/%d\n",
+                   w, SMOKE_N_TEST, m0_max, m1_max, r_min, r_max, pass_cnt, n_ranks);
+        }
+    }
+
+    /* Zero-active coverage per rank: count ranks that had zero-active steps and of those how many
+     * dispatched and completed background stages during them. */
+    long long za_c_sum = 0;
+    MPI_Reduce(&g_smoke_zero_active_completions, &za_c_sum, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    int za_ind[3] = {g_smoke_zero_active_steps > 0 ? 1 : 0,
+                     (g_smoke_zero_active_steps > 0 && g_smoke_zero_active_dispatches > 0) ? 1 : 0,
+                     (g_smoke_zero_active_steps > 0 && g_smoke_zero_active_completions > 0) ? 1 : 0};
+    int za_cnt[3] = {0, 0, 0};
+    MPI_Reduce(za_ind, za_cnt, 3, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        printf("ML_SMOKE_ZERO_ACTIVE completions=%lld ranks_with_zero_active_steps=%d ranks_dispatching=%d ranks_completing=%d\n",
+               za_c_sum, za_cnt[0], za_cnt[1], za_cnt[2]);
+    }
+
+    /* Idle-hook reach: timed windows, dispatches, completions and the largest per-rank p25 window. */
+    long long hk_loc[3 * ML_IDLE_N_PHASES], hk_sum[3 * ML_IDLE_N_PHASES];
+    double p25_loc[ML_IDLE_N_PHASES], p25_max[ML_IDLE_N_PHASES];
+    for(int ph = 0; ph < ML_IDLE_N_PHASES; ph++) {
+        hk_loc[3 * ph + 0] = g_phase_dur_cnt[ph];
+        hk_loc[3 * ph + 1] = g_phase_dispatches[ph];
+        hk_loc[3 * ph + 2] = g_phase_completions[ph];
+        p25_loc[ph] = ml_phase_p25_ms(ph);
+    }
+    MPI_Reduce(hk_loc, hk_sum, 3 * ML_IDLE_N_PHASES, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(p25_loc, p25_max, ML_IDLE_N_PHASES, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        static const char *kPh[ML_IDLE_N_PHASES] = {"DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING"};
+        printf("ML_SMOKE_HOOKS (windows/disp/comp/p25max_ms):");
+        for(int ph = 0; ph < ML_IDLE_N_PHASES; ph++) {
+            printf(" %s=%lld/%lld/%lld/%.3f", kPh[ph], hk_sum[3 * ph], hk_sum[3 * ph + 1], hk_sum[3 * ph + 2], p25_max[ph]);
+        }
+        printf("\n");
+    }
+
+    /* Per-stage latency over ALL ranks: total samples, overruns (>0.2 ms), worst per-rank p50/p95/max. */
+    if(ThisTask == 0) {printf("ML_SMOKE_STAGE_LAT_ALLRANKS (ms):");}
+    static const char *kSt[ML_DAG_N_STAGES] = {"FREEZE", "TRAIN", "VALIDATE", "PUBLISH"};
+    for(int k = 0; k < ML_DAG_N_STAGES; k++) {
+        for(int hg = 0; hg < 2; hg++) {
+            const MlStageLatTracker &T = (hg == 0) ? g_stage_host_lat[k] : g_stage_gpu_lat[k];
+            long long cnt_loc[2] = {T.count, T.overruns_200us}, cnt_sum[2] = {0, 0};
+            double q_loc[3] = {T.quantile(0.50), T.quantile(0.95), T.max_ms}, q_max[3] = {0.0, 0.0, 0.0};
+            MPI_Reduce(cnt_loc, cnt_sum, 2, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+            MPI_Reduce(q_loc, q_max, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+            if(ThisTask == 0) {
+                printf(" %s.%s[n=%lld p50=%.3f p95=%.3f max=%.3f ovr=%lld(%.2f%%)]", kSt[k], (hg == 0) ? "h" : "g",
+                       cnt_sum[0], q_max[0], q_max[1], q_max[2], cnt_sum[1],
+                       (cnt_sum[0] > 0) ? 100.0 * (double)cnt_sum[1] / (double)cnt_sum[0] : 0.0);
+            }
+        }
+    }
+    if(ThisTask == 0) {printf("\n"); fflush(stdout);}
 }
 } /* anonymous namespace */
 
@@ -6978,11 +7149,12 @@ bool ml_engine_smoke_arm_initial_tasks(void)
     std::vector<double> rec0((size_t)N_SAMP * 5u);
     std::vector<uint64_t> key0((size_t)N_SAMP);
     for(int i = 0; i < N_SAMP; i++) {
-        const double x = next_u(), y = next_u(), z = next_u();
-        const double yt = 0.6 * sin(M_PI * x) * cos(M_PI * y) + 0.4 * z * z - 0.2 * x * y;
-        rec0[(size_t)i * 5u + 0u] = x;
-        rec0[(size_t)i * 5u + 1u] = y;
-        rec0[(size_t)i * 5u + 2u] = z;
+        const double xin[3] = {next_u(), next_u(), next_u()};
+        double yt = 0.0;
+        ml_smoke_target(0, xin, &yt);
+        rec0[(size_t)i * 5u + 0u] = xin[0];
+        rec0[(size_t)i * 5u + 1u] = xin[1];
+        rec0[(size_t)i * 5u + 2u] = xin[2];
         rec0[(size_t)i * 5u + 3u] = yt;
         rec0[(size_t)i * 5u + 4u] = 1.0;
         key0[(size_t)i] = (uint64_t)(i + 1);
@@ -6993,37 +7165,63 @@ bool ml_engine_smoke_arm_initial_tasks(void)
     std::vector<double> rec1((size_t)N_SAMP * 7u);
     std::vector<uint64_t> key1((size_t)N_SAMP);
     for(int i = 0; i < N_SAMP; i++) {
-        const double u0 = next_u(), u1 = next_u(), u2 = next_u(), u3 = next_u();
-        const double y0 = cos(1.5 * u0) * u1 + 0.5 * u2 * u2;
-        const double y1 = sin(1.5 * u2) - 0.5 * u3 * u0;
-        rec1[(size_t)i * 7u + 0u] = u0;
-        rec1[(size_t)i * 7u + 1u] = u1;
-        rec1[(size_t)i * 7u + 2u] = u2;
-        rec1[(size_t)i * 7u + 3u] = u3;
-        rec1[(size_t)i * 7u + 4u] = y0;
-        rec1[(size_t)i * 7u + 5u] = y1;
+        const double uin[4] = {next_u(), next_u(), next_u(), next_u()};
+        double yv[2] = {0.0, 0.0};
+        ml_smoke_target(1, uin, yv);
+        for(int d = 0; d < 4; d++) {rec1[(size_t)i * 7u + (size_t)d] = uin[d];}
+        rec1[(size_t)i * 7u + 4u] = yv[0];
+        rec1[(size_t)i * 7u + 5u] = yv[1];
         rec1[(size_t)i * 7u + 6u] = 1.0;
         key1[(size_t)i] = (uint64_t)(i + 1);
     }
     if(!ml_engine_stage_samples_host(g_smoke_op1, 0, rec1.data(), key1.data(), nullptr, N_SAMP, false)) {return false;}
 
+    /* Independent held-out test set (separate random stream, never staged) and the MSE of the exact
+     * Xavier initial weights the first (cold) chain of each operator starts from. */
+    uint64_t trng = 0x2545F4914F6CDD1DULL + (uint64_t)(ThisTask + 1) * 0xBF58476D1CE4E5B9ULL;
+    auto test_u = [&trng]() -> double {
+        trng ^= trng << 13; trng ^= trng >> 7; trng ^= trng << 17;
+        return ((double)(trng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+    };
+    const int smoke_ops[2] = {g_smoke_op0, g_smoke_op1};
+    for(int w = 0; w < 2; w++) {
+        MlOperatorSpec sp{};
+        const int gslot = ml_resolve_global_slot(smoke_ops[w], 0, &sp);
+        if(gslot < 0) {return false;}
+        const int d_in = sp.arch.in_dim, d_out = sp.arch.val_target_dim;
+        g_smoke_test_x[w].assign((size_t)SMOKE_N_TEST * d_in, 0.0);
+        g_smoke_test_y[w].assign((size_t)SMOKE_N_TEST * d_out, 0.0);
+        for(int i = 0; i < SMOKE_N_TEST; i++) {
+            for(int d = 0; d < d_in; d++) {g_smoke_test_x[w][(size_t)i * d_in + d] = test_u();}
+            ml_smoke_target(w, &g_smoke_test_x[w][(size_t)i * d_in], &g_smoke_test_y[w][(size_t)i * d_out]);
+        }
+        std::vector<double> p0((size_t)sp.arch.n_params, 0.0);
+        ml_generic_cold_init_params(sp.arch, gslot, smoke_ops[w], p0.data());
+        g_smoke_xavier_mse[w] = ml_smoke_test_mse(w, sp.arch, p0.data());
+    }
+
     const MlDagRequest r0 = ml_smoke_make_req(0, 0);
     const MlDagRequest r1 = ml_smoke_make_req(1, 0);
     if(ml_engine_dag_submit(g_smoke_op0, 0, r0) == 0ULL) {return false;}
     if(ml_engine_dag_submit(g_smoke_op1, 0, r1) == 0ULL) {return false;}
-    g_smoke_prev_quanta = g_dag_stats.quanta_dispatched;
+    g_smoke_prev_quanta      = g_dag_stats.quanta_dispatched;
+    g_smoke_prev_completions = ml_smoke_stage_completions();
     return true;
 }
 
 void ml_engine_smoke_note_step_active(int n_active_local)
 {
     /* Credit quanta dispatched during the previous step if this rank had 0 active particles. */
+    const long long comp_now = ml_smoke_stage_completions();
     if(g_smoke_cur_active == 0) {
         const long long dq = g_dag_stats.quanta_dispatched - g_smoke_prev_quanta;
         if(dq > 0) {g_smoke_zero_active_dispatches += dq;}
+        const long long dc = comp_now - g_smoke_prev_completions;
+        if(dc > 0) {g_smoke_zero_active_completions += dc;}
     }
-    g_smoke_prev_quanta = g_dag_stats.quanta_dispatched;
-    g_smoke_cur_active  = n_active_local;
+    g_smoke_prev_quanta      = g_dag_stats.quanta_dispatched;
+    g_smoke_prev_completions = comp_now;
+    g_smoke_cur_active       = n_active_local;
     if(n_active_local == 0) {g_smoke_zero_active_steps++;}
 }
 #endif /* ML_ENGINE_IDLE_SMOKE_TEST */
@@ -7371,6 +7569,135 @@ bool ml_engine_self_test_epoch1_quarantine_and_local(MPI_Comm comm)
     ml_engine_set_hermite_publish_ready(0);
     ml_engine_set_hermite_publish_ready(1); /* later retry sets ready */
     if(ml_engine_consume_hermite_publish_ready() != 1 || ml_engine_consume_hermite_publish_ready() != 0) {ok = 0;}
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    return all_ok(ok);
+}
+
+/* Hermite step-boundary publication handoff, driven through the same reduction gravity_tree() calls:
+ * a candidate staged on a non-root owner after the HermiteOnlyFlag pass waits exactly one step; a
+ * candidate staged before (or between repair retries of) that pass publishes in the same step; the
+ * final retry's bit wins whether an earlier attempt's bit was clear or set; a non-Hermite pass leaves
+ * the readiness untouched; and every rank consumes the same value. */
+bool ml_engine_self_test_epoch1_hermite_boundary(MPI_Comm comm)
+{
+    int my_rank = 0, n_ranks = 1;
+    MPI_Comm_rank(comm, &my_rank);
+    MPI_Comm_size(comm, &n_ranks);
+    auto all_ok = [&](int v) -> bool {
+        int g = 0;
+        MPI_Allreduce(&v, &g, 1, MPI_INT, MPI_MIN, comm);
+        return g == 1;
+    };
+    auto same_everywhere = [&](int v) -> bool {
+        int lo = 0, hi = 0;
+        MPI_Allreduce(&v, &lo, 1, MPI_INT, MPI_MIN, comm);
+        MPI_Allreduce(&v, &hi, 1, MPI_INT, MPI_MAX, comm);
+        return lo == hi;
+    };
+
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+
+    MlOperatorSpec op{};
+    snprintf(op.name, sizeof(op.name), "epoch1_hermite_boundary");
+    op.n_slots              = 1;
+    op.topology_invariant   = 1;
+    op.arch.in_dim          = 3;
+    op.arch.raw_out_dim     = 1;
+    op.arch.val_target_dim  = 1;
+    op.arch.grad_target_dim = 0;
+    op.arch.head_kind       = ML_HEAD_VECTOR;
+    op.arch.n_layers        = 2;
+    op.arch.layers[0]       = {ML_LAYER_DENSE, 3, 8, ML_ACT_TANH,   0, 0, 0, 0};
+    op.arch.layers[1]       = {ML_LAYER_DENSE, 8, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    const int id = ml_engine_register_operator(op, false);
+    const int owner = n_ranks - 1;
+    int ok = (id >= 0 && ml_engine_set_slot_owner(id, 0, owner) && ml_engine_alloc_generic_pools()) ? 1 : 0;
+    if(!all_ok(ok)) {ml_engine_reset_registry(); return false;}
+
+    MlOperatorSpec sp{};
+    ml_engine_get_operator_spec(id, sp);
+    std::vector<double> prm(sp.arch.n_params, 0.05);
+    MlModelMeta mm{};
+    mm.valid = 1;
+    mm.ood_max_norm = 2.0;
+    for(int d = 0; d < 3; d++) {mm.in_min[d] = -1.0; mm.in_max[d] = 1.0;}
+    const uint64_t epoch = 100ULL;
+    uint64_t pub_gen = 0ULL, token = 20ULL;
+    auto stage_on_owner = [&]() -> int {
+        int st = 1;
+        if(my_rank == owner) {
+            prm[0] += 0.01;
+            st = ml_engine_stage_publish_candidate(id, 0, ++token, pub_gen, epoch, mm, nullptr,
+                                                   prm.data(), nullptr, nullptr, 0u, 0u) ? 1 : 0;
+        }
+        return st;
+    };
+    const long long imp_loc[3] = {(long long)my_rank, 1LL, 2LL};
+    const long long want0 = (long long)n_ranks * (long long)(n_ranks - 1) / 2;
+    auto hermite_pass = [&](int carry) -> int {
+        long long tot[3] = {-1, -1, -1};
+        ml_engine_hermite_reduce_import_tally(imp_loc, tot, carry, comm);
+        return (tot[0] == want0 && tot[1] == (long long)n_ranks && tot[2] == 2LL * (long long)n_ranks) ? 1 : 0;
+    };
+    /* Step boundary as in run(): consume, and publish only when every rank consumed 1. */
+    auto step_boundary = [&](int expect_ready, int expect_pub) -> int {
+        const int r = ml_engine_consume_hermite_publish_ready();
+        int good = (r == expect_ready && same_everywhere(r)) ? 1 : 0;
+        if(r) {
+            const int npub = ml_engine_collective_publish(comm, epoch);
+            if(npub != expect_pub || !same_everywhere(npub)) {good = 0;}
+            if(npub > 0) {pub_gen++;}
+        }
+        if(ml_engine_consume_hermite_publish_ready() != 0) {good = 0;} /* consume-once */
+        return good;
+    };
+    auto owner_staged = [&]() -> int {
+        const int st = ml_engine_has_staged_publish() ? 1 : 0;
+        int any = 0;
+        MPI_Allreduce(&st, &any, 1, MPI_INT, MPI_MAX, comm);
+        return any;
+    };
+
+    ml_engine_set_hermite_publish_ready(0);
+    /* (a) Late candidate: staged after the Hermite pass reduced a clear bit -> waits one step. */
+    ok &= hermite_pass(1);
+    ok &= stage_on_owner();
+    ok &= step_boundary(0, 0);
+    if(owner_staged() != 1) {ok = 0;}
+    /* Next step: the bit is carried and the candidate publishes exactly once. */
+    ok &= hermite_pass(1);
+    ok &= step_boundary(1, 1);
+    if(owner_staged() != 0 || pub_gen != 1ULL) {ok = 0;}
+
+    /* (b) Earlier attempt clear, candidate staged between repair retries -> same-step publish. */
+    ok &= hermite_pass(1);
+    ok &= stage_on_owner();
+    ok &= hermite_pass(1);
+    ok &= step_boundary(1, 1);
+    if(owner_staged() != 0 || pub_gen != 2ULL) {ok = 0;}
+
+    /* (c) Earlier attempt set, retry still set -> publishes once. */
+    ok &= stage_on_owner();
+    ok &= hermite_pass(1);
+    ok &= hermite_pass(1);
+    ok &= step_boundary(1, 1);
+    if(owner_staged() != 0 || pub_gen != 3ULL) {ok = 0;}
+
+    /* (d) Earlier bit set but nothing staged at the final retry -> the retry clears it, no publish. */
+    ml_engine_set_hermite_publish_ready(1);
+    ok &= hermite_pass(1);
+    ok &= step_boundary(0, 0);
+
+    /* (e) A non-Hermite gravity pass leaves the readiness untouched (both values). */
+    ml_engine_set_hermite_publish_ready(1);
+    ok &= hermite_pass(0);
+    if(ml_engine_consume_hermite_publish_ready() != 1) {ok = 0;}
+    ml_engine_set_hermite_publish_ready(0);
+    ok &= hermite_pass(0);
+    if(ml_engine_consume_hermite_publish_ready() != 0) {ok = 0;}
 
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();

@@ -259,6 +259,11 @@ bool ml_engine_step_cpu_bounded(void);
 bool ml_engine_has_staged_publish(void);
 void ml_engine_set_hermite_publish_ready(int ready);
 int  ml_engine_consume_hermite_publish_ready(void);
+/* Gravity import-completeness reduction (sum of local[0..2] into total[0..2]) used by Hermite builds.
+ * With carry_readiness=1 the same MPI_Allreduce also carries this rank's staged-publish bit and sets
+ * the readiness consumed at the step-boundary publish; with 0 it leaves the readiness untouched. */
+void ml_engine_hermite_reduce_import_tally(const long long local[3], long long total[3],
+                                           int carry_readiness, MPI_Comm comm);
 
 /* Host-bound idle-GPU phase IDs where queued ML training tasks may be safely dispatched
  * onto the secondary stream without contending with foreground production GPU kernels. */
@@ -1339,6 +1344,8 @@ void ml_engine_smoke_note_step_active(int n_active_local);
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 /* Epoch 1 self-test: record/H2D/query quarantine paths, local_only warm-start continuity, & Hermite handoff */
 bool ml_engine_self_test_epoch1_quarantine_and_local(MPI_Comm comm);
+/* Epoch 1 self-test: Hermite step-boundary readiness handoff through the gravity import reduction */
+bool ml_engine_self_test_epoch1_hermite_boundary(MPI_Comm comm);
 #endif
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

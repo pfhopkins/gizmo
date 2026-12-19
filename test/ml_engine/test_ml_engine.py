@@ -713,6 +713,13 @@ int main(int argc, char **argv)
         if(!e1_ok && local_rc == 0) {local_rc = 24;}
     }
 
+    /* 16. Epoch 1 Hermite step-boundary readiness handoff (late candidate, repair retries, consume-once) */
+    {
+        bool hb_ok = ml_engine_self_test_epoch1_hermite_boundary(MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("EPOCH1_HERMITE_BOUNDARY ok=%d\n", hb_ok ? 1 : 0);}
+        if(!hb_ok && local_rc == 0) {local_rc = 25;}
+    }
+
     int global_rc = 0;
     MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ml_engine_finalize();
@@ -787,6 +794,7 @@ def test_ml_engine_autodiff_and_async_training():
         assert "S09_BUILTINS ok=1" in r_run.stdout
         assert "S14_STAGE1_CONTRACT ok=1" in r_run.stdout
         assert "EPOCH1_QUARANTINE_LOCAL ok=1" in r_run.stdout
+        assert "EPOCH1_HERMITE_BOUNDARY ok=1" in r_run.stdout
         assert "TRAIN valid=1 gen=1" in r_run.stdout
         assert "WARM_START valid=1 gen=2" in r_run.stdout
         assert "PERSIST_CAND published=1" in r_run.stdout
