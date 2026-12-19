@@ -1104,7 +1104,12 @@ int mechfb_eventrates_device(double diag[6], long *bad_age_bins)
         exec.fence("mechfb_event_draws");
         ok = !gizmo_gpu_check_last_error("mechfb_event_draws", n_act, 0);
     } catch (const std::exception &) {
-        try { exec.fence("mechfb_event_draws_failed"); } catch (const std::exception &) {}
+        try { exec.fence("mechfb_event_draws_failed"); } catch (...) {
+            /* Pending kernels can still touch the active list, scratch and particle fields.
+               Do not release the phase or enter collective cleanup with a live queue. */
+            gizmo_fatal_hard_exit_reviewed(90009003, "mechfb_eventrates_device: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
         ok = false;
     }
     device_end(phase);
