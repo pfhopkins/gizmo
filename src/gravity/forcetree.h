@@ -159,7 +159,7 @@ struct DomainKickPacked
     struct TopNodeKick kick;
 };
 
-void force_finish_kick_nodes(bool apply = true, bool device_source = false, bool sort_device_send = false);
+void force_finish_kick_nodes(const struct DomainKickPacked *rec_loc = nullptr, bool apply = true);
 constexpr int FORCE_UPDATE_DEVICE_DEFAULT = 8192;
 int force_update_tree_wave65a_storage(void);
 bool gpu_force_update_tree_wave65a(void);

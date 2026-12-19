@@ -408,7 +408,6 @@ int  gpu_device_node_list_bring_current(const int *list, int n, int base, int ca
 /* Unique device-only list. Optional drifted[i] selects full Mode-B publication.
  * Marks canonical_apply_started before launching drift, which can fold pending kicks.
  * Returns 1 for a preflight refusal and 2 for invalid state or a device error. */
-bool gpu_force_kick_preflight_drift_table(void);
 int gpu_device_node_list_bring_current_device(const int *list, int n, integertime time1,
                                               unsigned char *drifted, bool certified, bool &canonical_apply_started);
 /* Publish the listed nodes' mirrors again from their canonical state, without drifting: for a caller that changed the

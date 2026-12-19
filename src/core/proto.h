@@ -170,11 +170,12 @@ void make_list_of_active_particles(bool prefer_host = false);
 bool step_drift_candidates(integertime time);
 bool step_publish_active();
 // Returns true when reconstruction must also build the active list on the host.
-bool step_rebuild_timebins_device(int chunks);
+bool step_rebuild_timebins_device();
 bool step_rebuild_timebin_membership(bool prefer_host);
 void step_timebin_layout_published(bool storage_only = false);
 void step_discard_timebins_for_layout_change();
 void step_sync_legacy_timebin_links();
+void step_collect_active_bin_members(std::vector<int> &out);
 void step_timebins_host_edit();
 bool step_prepare_timestep_membership();
 void step_finish_timestep_membership(const int *counts);
@@ -191,7 +192,7 @@ const int *step_woken_device_ids(int *count);
 void step_release_wakeups();
 bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved_out);
 
-void domain_reset_work_history(void);
+void domain_reset_work_history(int prefer_host = 0);
 void domain_clear_work_history(int i);
 void domain_record_step_work(int i);
 void domain_arm_step_prepay(int on);

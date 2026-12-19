@@ -4,12 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-struct DomainKickPacked;
-bool gpu_force_kick_direct_candidate(bool apply, bool device_source, int local_count);
-bool gpu_force_kick_exchange_device(int local_count, int total, int *counts,
-                                    int *offsets, bool sort_send);
-const DomainKickPacked *gpu_force_kick_stage_send(int count, bool sort_send);
-
 struct GpuPmFftGeometry {
     int grid;
     ptrdiff_t nx, x_first, ny, y_first;

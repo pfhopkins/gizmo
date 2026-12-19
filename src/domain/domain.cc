@@ -5027,9 +5027,9 @@ void domain_clear_work_history(int i)
 }
 
 /* Clear the work recorded since the last production decomposition, which has just balanced on it. */
-void domain_reset_work_history(void)
+void domain_reset_work_history(int prefer_host)
 {
-    if(gpu_domain_reset_work_history(NumPart)) {return;}
+    if(!prefer_host && gpu_domain_reset_work_history(NumPart)) {return;}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif

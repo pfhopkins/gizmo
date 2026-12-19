@@ -1030,17 +1030,26 @@ constexpr int bin_key_stride = 256;
 constexpr int bin_gas_flag = 1, bin_sink_flag = 2, bin_positive_flag = 4;
 static_assert(TIMEBINS <= bin_key_stride);
 #if defined(GALSF) || defined(SINK_PARTICLES)
-struct BinChunkSums {
+struct BinDiagnosticSums {
 #ifdef GALSF
     double sfr;
 #endif
 #ifdef SINK_PARTICLES
     double sink_mass, sink_dynmass, sink_mdot, sink_medd;
 #endif
-};
-struct BinSumTerm {
-    BinChunkSums fields;
-    int flags;
+
+    KOKKOS_INLINE_FUNCTION void add(const BinDiagnosticSums &other)
+    {
+#ifdef GALSF
+        sfr += other.sfr;
+#endif
+#ifdef SINK_PARTICLES
+        sink_mass += other.sink_mass;
+        sink_dynmass += other.sink_dynmass;
+        sink_mdot += other.sink_mdot;
+        sink_medd += other.sink_medd;
+#endif
+    }
 };
 #endif
 int *step_drift_outside = nullptr;
@@ -1368,7 +1377,7 @@ void step_release_lists()
 
 static bool step_publish_active_impl(const int *rebuild_ranks);
 
-bool step_rebuild_timebins_device(int chunks)
+bool step_rebuild_timebins_device()
 try
 {
     if(!step_device_storage_accessible() || NumPart < 256 || !gizmo_particle_storage_is_device_resident()) {return false;}
@@ -1407,113 +1416,86 @@ try
     });
 
 #if defined(GALSF) || defined(SINK_PARTICLES)
-    // Each (chunk, bin) owns the same serial double recurrence as the host.
-    // Search the ordered members for the original slot boundaries.
-    const int jobs = chunks * TIMEBINS;
-    using SumsView = Kokkos::View<BinChunkSums *, GIZMO_KOKKOS_DEVICE_SPACE>;
-    const SumsView sums(Kokkos::view_alloc(Kokkos::WithoutInitializing, "timebin_chunk_sums"), jobs);
-    const auto counts = bin_ranges(TimeBinCount);
+    // Each team reduces a contiguous tile of bin members. Use a fixed
+    // reduction tree and fold the tile totals in ascending order on the host.
+    constexpr int tile_size = 1024, lanes = 64;
+    BinRanges tile_ranges{};
+    BinSizes sizes{};
+    for(int b = 0; b < TIMEBINS; ++b) {
+        sizes.size[b] = TimeBinCount[b];
+#ifndef SINK_PARTICLES
+        if(!TimeBinCountGas[b]) {sizes.size[b] = 0;}
+#endif
+        const int size = sizes.size[b];
+        tile_ranges.offset[b + 1] = tile_ranges.offset[b] + size / tile_size + (size % tile_size != 0);
+    }
+    const int jobs = tile_ranges.offset[TIMEBINS];
+    using SumsView = Kokkos::View<BinDiagnosticSums *, GIZMO_KOKKOS_DEVICE_SPACE>;
+    const SumsView sums(Kokkos::view_alloc(Kokkos::WithoutInitializing, "timebin_tile_sums"), jobs);
+#ifdef GALSF
     const auto *cells = CellP;
+#endif
+#ifdef SINK_PARTICLES
     const auto *p = P;
-    (void) cells;
-    (void) p;
+#endif
     using Team = Kokkos::TeamPolicy<>;
     using Member = Team::member_type;
-    using Scratch = Kokkos::View<BinSumTerm *, Member::scratch_memory_space, Kokkos::MemoryUnmanaged>;
-    constexpr int batch = 256;
-    Kokkos::parallel_for("timebin_ordered_sums",
-        Team(exec, jobs, 64).set_scratch_size(0, Kokkos::PerTeam(Scratch::shmem_size(batch))),
-        KOKKOS_LAMBDA(const Member &team) {
-        const int job = team.league_rank();
-        const int b = job % TIMEBINS, chunk = job / TIMEBINS;
-        const int lo = (int)((long long)chunk * n / chunks);
-        const int hi = (int)((long long)(chunk + 1) * n / chunks);
-        const int size = counts.offset[b + 1] - counts.offset[b];
-        int begin = 0, end = size;
-        while(begin < end) {
-            const int mid = begin + (end - begin) / 2;
-            if(bins.entries[bins.index(b, mid)] < lo) {begin = mid + 1;}
-            else {end = mid;}
-        }
-        int first_above = size;
-        while(end < first_above) {
-            const int mid = end + (first_above - end) / 2;
-            if(bins.entries[bins.index(b, mid)] < hi) {end = mid + 1;}
-            else {first_above = mid;}
-        }
-#ifndef SINK_PARTICLES
-        if(!summary[TIMEBINS + 1 + b]) {end = begin;}
-#endif
-        Scratch values(team.team_scratch(0), batch);
-        BinChunkSums sum{};
-        // Load the fields cooperatively, then fold each batch in slot order.
-        for(int row = begin; row < end;) {
-            const int len = IMIN(batch, end - row);
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, len), [&](int k) {
-                const int i = bins.entries[bins.index(b, row + k)];
-                const int flags = ranks[i] / (bin_tile_size * bin_key_stride);
-                BinChunkSums term{};
+    using Scratch = Kokkos::View<BinDiagnosticSums *, Member::scratch_memory_space, Kokkos::MemoryUnmanaged>;
+    if(jobs) {
+        Kokkos::parallel_for("timebin_tile_sums",
+            Team(exec, jobs, lanes).set_scratch_size(0, Kokkos::PerTeam(Scratch::shmem_size(lanes))),
+            KOKKOS_LAMBDA(const Member &team) {
+            const int job = team.league_rank(), b = tile_ranges.bin(job);
+            const int begin = (job - tile_ranges.offset[b]) * tile_size;
+            const int len = IMIN(tile_size, sizes.size[b] - begin);
+            Scratch partial(team.team_scratch(0), lanes);
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, lanes), [&](int lane) {
+                BinDiagnosticSums sum{};
+                for(int k = lane; k < len; k += lanes) {
+                    const int i = bins.entries[bins.index(b, begin + k)];
+                    const int flags = ranks[i] / (bin_tile_size * bin_key_stride);
 #ifdef GALSF
-                if(flags & bin_gas_flag) {term.sfr = (double) cells[i].Sfr;}
+                    if(flags & bin_gas_flag) {sum.sfr += (double) cells[i].Sfr;}
 #endif
 #ifdef SINK_PARTICLES
-                if(flags & bin_sink_flag) {
-                    term.sink_mass = (double) p[i].Sink_Mass;
-                    term.sink_dynmass = (double) p[i].Mass;
-                    term.sink_mdot = (double) p[i].Sink_Mdot;
-                    if(term.sink_mass > 0) {term.sink_medd = term.sink_mdot / term.sink_mass;}
-                }
-#endif
-                values(k) = {term, flags};
-            });
-            team.team_barrier();
-            Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                for(int k = 0; k < len; ++k) {
-                    const auto &term = values(k);
-#ifdef GALSF
-                    if(term.flags & bin_gas_flag) {sum.sfr += term.fields.sfr;}
-#endif
-#ifdef SINK_PARTICLES
-                    if(term.flags & bin_sink_flag) {
-                        sum.sink_mass += term.fields.sink_mass;
-                        sum.sink_dynmass += term.fields.sink_dynmass;
-                        sum.sink_mdot += term.fields.sink_mdot;
-                        sum.sink_medd += term.fields.sink_medd;
+                    if(flags & bin_sink_flag) {
+                        const double sink_mass = (double) p[i].Sink_Mass;
+                        const double sink_mdot = (double) p[i].Sink_Mdot;
+                        sum.sink_mass += sink_mass;
+                        sum.sink_dynmass += (double) p[i].Mass;
+                        sum.sink_mdot += sink_mdot;
+                        if(sink_mass > 0) {sum.sink_medd += sink_mdot / sink_mass;}
                     }
 #endif
                 }
+                partial(lane) = sum;
             });
-            team.team_barrier();
-            row += len;
-        }
-        Kokkos::single(Kokkos::PerTeam(team), [&]() {sums(job) = sum;});
-    });
+            for(int stride = lanes / 2; stride > 0; stride /= 2) {
+                team.team_barrier();
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, stride), [&](int lane) {
+                    partial(lane).add(partial(lane + stride));
+                });
+            }
+            Kokkos::single(Kokkos::PerTeam(team), [&]() {sums(job) = partial(0);});
+        });
+    } else {
+        exec.fence("timebin_rebuild_scatter");
+    }
     const auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), sums);
     for(int b = 0; b < TIMEBINS; ++b) {
+        BinDiagnosticSums sum{};
+        for(int t = tile_ranges.offset[b]; t < tile_ranges.offset[b + 1]; ++t) {sum.add(h(t));}
 #ifdef GALSF
-        TimeBinSfr[b] = h(b).sfr;
+        TimeBinSfr[b] = sum.sfr;
 #endif
 #ifdef SINK_PARTICLES
-        TimeBin_Sink_mass[b] = h(b).sink_mass;
-        TimeBin_Sink_dynamicalmass[b] = h(b).sink_dynmass;
-        TimeBin_Sink_Mdot[b] = h(b).sink_mdot;
-        TimeBin_Sink_Medd[b] = h(b).sink_medd;
+        TimeBin_Sink_mass[b] = sum.sink_mass;
+        TimeBin_Sink_dynamicalmass[b] = sum.sink_dynmass;
+        TimeBin_Sink_Mdot[b] = sum.sink_mdot;
+        TimeBin_Sink_Medd[b] = sum.sink_medd;
 #endif
-        for(int t = 1; t < chunks; ++t) {
-            const auto &sum = h(t * TIMEBINS + b);
-#ifdef GALSF
-            TimeBinSfr[b] += sum.sfr;
-#endif
-#ifdef SINK_PARTICLES
-            TimeBin_Sink_mass[b] += sum.sink_mass;
-            TimeBin_Sink_dynamicalmass[b] += sum.sink_dynmass;
-            TimeBin_Sink_Mdot[b] += sum.sink_mdot;
-            TimeBin_Sink_Medd[b] += sum.sink_medd;
-#endif
-        }
     }
 #else
-    (void) chunks;
     exec.fence("timebin_rebuild_scatter");
 #endif
     if(gizmo_gpu_check_last_error("timebin_rebuild", n)) {return false;}
@@ -1593,6 +1575,32 @@ void step_sync_legacy_timebin_links()
         }
     }
     bin_links_dirty = false;
+}
+
+void step_collect_active_bin_members(std::vector<int> &out)
+{
+    out.clear();
+    if(bin_membership_valid && bin_links_dirty) {
+        if(!membership_current()) {gizmo_fatal_fast_exit(7726, "time-bin membership used after particle layout change");}
+        const int count = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
+        if(!count) {return;}
+        if(!bin_rebuild_ids.reserve(count, "timebin_active_export")) {
+            gizmo_fatal_fast_exit(7726, "could not reserve active time-bin export");
+        }
+        // Stored slots may include wakeup tombstones. Gather compacts them
+        // without changing the bin or slot order of the living members.
+        gather_bin_members(bin_ranges(bin_sizes, TimeBinActive), count, bin_rebuild_ids.ids);
+        out.resize(count);
+        if(!gizmo_gpu_copy_from_device_staged(out.data(), bin_rebuild_ids.ids, size_t(count) * sizeof(int))) {
+            gizmo_fatal_fast_exit(7726, "could not export active time-bin membership");
+        }
+        return;
+    }
+    for(int b = 0; b < TIMEBINS; ++b) {
+        if(TimeBinActive[b]) {
+            for(int i = FirstInTimeBin[b]; i >= 0; i = NextInTimeBin[i]) {out.push_back(i);}
+        }
+    }
 }
 
 void step_timebins_host_edit()

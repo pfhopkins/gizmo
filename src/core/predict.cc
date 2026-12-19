@@ -227,20 +227,7 @@ void reconstruct_timebins(int prefer_host)
     step_invalidate_active();
     bool rebuilt = false;
     if(!prefer_host && NumPart >= 256 && gizmo_particle_storage_is_device_resident()) {
-        int chunks = 1;
-#ifdef _OPENMP
-        if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart)) {
-            const int requested = omp_get_max_threads();
-            if(requested > 1) {
-#pragma omp parallel num_threads(requested)
-                {
-#pragma omp master
-                    chunks = omp_get_num_threads();
-                }
-            }
-        }
-#endif
-        rebuilt = step_rebuild_timebins_device(chunks);
+        rebuilt = step_rebuild_timebins_device();
     }
     if(!rebuilt) {reconstruct_timebins_host(prefer_host);}
     step_materialize_active();
