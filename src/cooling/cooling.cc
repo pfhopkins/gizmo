@@ -7918,9 +7918,6 @@ int transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, s
                 }
                 int scatter_err = 0;
                 try {
-#if !TSUB_KICK_TRACK_ET
-                    GIZMO_GPU_ENSURE_ALL_FRESH();
-#endif
                     const struct transport_substep_kick_static_tile *kstat = g_kick_dev_static;
                     const struct transport_substep_kick_dyn_tile *kdyn = g_kick_dev_dyn;
                     struct particle_data *P_d = P_host;
@@ -8297,7 +8294,8 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                                        const int *active_indices, int n_rows_all, [[maybe_unused]] unsigned wire_classes)
 {
     transport_substep_kick_hbm_device_release(/*already_fenced=*/0, /*free_dev_pool=*/0);
-    if(gizmo_gpu_default_space_is_host() != 0 || n_rows_all < 2048 || active_indices == nullptr) {return 0;}
+    // The packed first-compact cache carries the admission decision through to the kick.
+    if(active_indices == nullptr || n_rows_all <= 0) {return 0;}
     int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0, cells_packed = 0;
     int *dev_active = nullptr;
     void *dev_out = nullptr, *dev_cells = nullptr;
@@ -8410,48 +8408,40 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 /* Common case: every active row is valid live gas -> g_kick_cell_idx == active_indices. */
                 memcpy(cidx_ptr, active_indices, (size_t)n_rows_all * sizeof(int));
             } else {
-                /* Rare case: some rows have i < 0 or Type != 0 or Mass <= 0; build filtered cidx on GPU. */
-                const size_t cidx_b = (size_t)n_rows_all * sizeof(int);
-                int *d_cidx = gizmo_device_has_room(cidx_b, 0.5)
-                    ? (int *)gizmo_gpu_alloc_device(cidx_b, "tsub_kick_cidx_tmp") : nullptr;
-                bool gpu_cidx_ok = false;
-                if(d_cidx) {
-                    try {
-                        Kokkos::DefaultExecutionSpace cexec;
-                        const int *d_act = dev_active;
-                        const struct particle_data *P_d = P_host;
-                        const int num_part_k = NumPart;
-                        int *d_out = d_cidx;
-                        Kokkos::parallel_for("tsub_kick_cidx_filter",
-                            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(cexec, 0, n_rows_all),
-                            KOKKOS_LAMBDA(const int aa) {
-                                const int i = d_act[aa];
-                                d_out[aa] = (i >= 0 && i < num_part_k && P_d[i].Type == 0 && P_d[i].Mass > 0) ? i : -1;
-                            });
-                        cexec.fence("tsub_kick_cidx_filter_fence");
-                        if(!gizmo_gpu_check_last_error("tsub_kick_cidx_filter", n_rows_all, 0)
-                           && gizmo_gpu_copy_from_device_staged(cidx_ptr, d_cidx, cidx_b)) {
-                            gpu_cidx_ok = true;
-                        }
-                    } catch(...) {
-                        try { Kokkos::fence(g_tsub_kick_err_recover_lbl); }
-                        catch(...) {
-                            gizmo_fatal_hard_exit_reviewed(90009003,
-                                "transport_substep_kick_hbm_prepare: cidx filter recovery fence failed",
-                                __FILE__, __LINE__, __FUNCTION__);
-                        }
-                        gpu_cidx_ok = false;
-                    }
-                    gizmo_gpu_free_device_unfenced(d_cidx);
+                // Only the filtered row IDs cross to the host for export metadata.
+                const size_t cidx_bytes = (size_t)n_rows_all * sizeof(int);
+                auto *filtered = static_cast<int *>(gizmo_gpu_alloc_shared(cidx_bytes, "tsub_kick_cidx"));
+                if(!filtered) {
+                    transport_substep_kick_hbm_device_release();
+                    return 0;
                 }
-                if(!gpu_cidx_ok) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_all))
-#endif
-                    for(int aa = 0; aa < n_rows_all; aa++) {
-                        const int i = active_indices[aa];
-                        cidx_ptr[aa] = (i >= 0 && i < NumPart && P_host[i].Type == 0 && P_host[i].Mass > 0) ? i : -1;
+                Kokkos::DefaultExecutionSpace exec;
+                bool ok = false;
+                try {
+                    const struct particle_data *p = P_host;
+                    const int num_part = NumPart;
+                    Kokkos::parallel_for("tsub_kick_cidx_filter", Kokkos::RangePolicy<>(exec, 0, n_rows_all),
+                        KOKKOS_LAMBDA(int aa) {
+                            const int i = dev_active[aa];
+                            filtered[aa] = (i >= 0 && i < num_part && p[i].Type == 0 && p[i].Mass > 0) ? i : -1;
+                        });
+                    exec.fence("tsub_kick_cidx_filter_fence");
+                    ok = gizmo_gpu_check_last_error("tsub_kick_cidx_filter", n_rows_all, 0) == 0;
+                } catch(...) {
+                    try { exec.fence(g_tsub_kick_err_recover_lbl); }
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "transport_substep_kick_hbm_prepare: cidx filter recovery fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
                     }
+                }
+                if(ok) {memcpy(cidx_ptr, filtered, cidx_bytes);}
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(filtered);
+                if(!ok) {
+                    gizmo_request_controlled_stop(90009001, "transport kick row filter failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    transport_substep_kick_hbm_device_release();
+                    return 0;
                 }
             }
             if(check_exp) {
@@ -8632,19 +8622,6 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
             transport_substep_kick_exp_lookup_release();
             return 0;
         }
-    } else if(NTask > 1 && n_rows_all > 0) {
-        /* All rows are interior (zero exports on this rank): populate ascending 0..n_rows_all-1
-         * so kick-only dual-stream MPI overlap can still post receives ahead of kick_int. */
-        try {
-            g_kick_interior_rows.resize((size_t)n_rows_all);
-            int *int_rows_p = g_kick_interior_rows.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rows_all))
-#endif
-            for(int aa = 0; aa < n_rows_all; aa++) {int_rows_p[aa] = aa;}
-        } catch(const std::bad_alloc &) {
-            g_kick_interior_rows.clear();
-        }
     }
     const int n_exp = (int)g_kick_export_rows.size();
     const int n_int = (int)g_kick_interior_rows.size();
@@ -8652,7 +8629,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     void *pin_slots[2] = {NULL, NULL};
     size_t pin_slot_bytes = 0;
     const size_t raw_sz = sizeof(struct transport_substep_kick_raw_in);
-    const int can_stream = gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
+    const int can_stream = !in_place_gpu && gizmo_gpu_copy_staging_get_slots(&pin_slots[0], &pin_slots[1], &pin_slot_bytes)
                         && pin_slot_bytes >= raw_sz + 64;
     const size_t chunk_cap = can_stream
         ? ((pin_slot_bytes < GIZMO_KICK_RAW_CHUNK_CAP_BYTES) ? pin_slot_bytes : GIZMO_KICK_RAW_CHUNK_CAP_BYTES)
@@ -8822,6 +8799,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     /* Release any legacy giant whole-array host buffers if previously allocated. */
 
     try {
+        // Subcycle setup has finalized All for the lifetime of these kick buffers.
         GIZMO_GPU_ENSURE_ALL_FRESH();
     } catch(...) {
         try {
@@ -9395,7 +9373,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
          * zero H2D upload, zero per-step memset, and O(1) lookup in tsub_pack_kicked_boundary). */
         const int lut_need = N_gas;
         bool need_zero = false;
-        if(g_kick_wire_lookup_cap < lut_need) {
+        // Small steps can initialize an active-work-sized LUT or reuse the current generation.
+        const bool can_clear_lut = n_rows_all >= 2048 || lut_need <= 4 * n_rows_all;
+        if(g_kick_wire_lookup_cap < lut_need && can_clear_lut) {
             const size_t bytes = (size_t)lut_need * sizeof(uint64_t);
             if(gizmo_device_has_room(bytes, 0.5)) {
                 if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
@@ -9405,7 +9385,9 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                 need_zero = (g_kick_wire_lookup != nullptr);
             }
         }
-        if(g_kick_wire_lookup && g_kick_wire_lookup_cap >= lut_need) {
+        if(g_kick_wire_lookup && g_kick_wire_lookup_cap >= lut_need
+           && (g_kick_wire_lookup_gen != UINT32_MAX
+               || n_rows_all >= 2048 || g_kick_wire_lookup_cap <= 4 * n_rows_all)) {
             if(++g_kick_wire_lookup_gen == 0u) {g_kick_wire_lookup_gen = 1u; need_zero = true;}
             try {
                 Kokkos::DefaultExecutionSpace exec;
@@ -10126,6 +10108,8 @@ static int transport_substep_kick_overlap_interior_count(int n_act, int n_exp, i
     /* Every updating row is an export. Use the contiguous prefix and send
      * immediately, even though this rank has no interior work to overlap. */
     if(n_exp == n_act) {return 0;}
+    // With no exporting rows in this prefix, the interior uses the original row order.
+    if(n_exp == 0) {return n_act;}
     if(!g_kick_row_maps_valid || !g_kick_dev_int_rows
        || (n_exp > 0 && (!g_kick_dev_exp_rows || n_exp > g_kick_dev_exp_rows_cap))) {return -1;}
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
@@ -10264,25 +10248,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
         return 1;
     }
-    try {
-        GIZMO_GPU_ENSURE_ALL_FRESH();
-    } catch(...) {
-#ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-        abort_pipeline();
-#endif
-        try {
-            Kokkos::fence(g_tsub_kick_err_recover_lbl);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(90009003,
-                "transport_substep_kick_hbm_run: All-mirror sync recovery fence failed",
-                __FILE__, __LINE__, __FUNCTION__);
-        }
-        gizmo_request_controlled_stop(7717,
-            "transport_substep_kick_hbm_run: All-mirror synchronization failed",
-            __FILE__, __LINE__, __FUNCTION__);
-        transport_substep_kick_hbm_device_release(/*already_fenced=*/1);
-        return 1;
-    }
     int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0, cells_packed = 0;
     int *dev_active = nullptr;
     void *dev_out_v = nullptr, *dev_cells_v = nullptr;
@@ -10334,6 +10299,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                                                                       &d_send_slots, &d_send_buf, &tot_send)) {
             Kokkos::DefaultExecutionSpace exec;
             const int *halo_rows = n_int_now == 0 ? nullptr : g_kick_dev_exp_rows;
+            const int *interior_rows = n_exp_now == 0 ? nullptr : g_kick_dev_int_rows;
             const bool defer_boundary_publish = split_flux && n_int_now > 0;
             int ov_err = 0;
             double halo_fence_s = 0.;
@@ -10461,14 +10427,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 }
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                 if(defer_boundary_publish) {
-                    hydro_substep_cached_launch_slice(exec, n_int_now, g_kick_dev_int_rows, levels_now,
+                    hydro_substep_cached_launch_slice(exec, n_int_now, interior_rows, levels_now,
                                                       pipeline.geom, pipeline.geom_pairs,
                                                       transport_substep_kick_long_slice(false, n_act));
                     ghost_refresh_stride_plan_progress_async();
                 }
 #endif
                 transport_substep_kick_launch_slice(
-                    exec, g_tsub_kick_int_kernel_lbl, n_int_now, g_kick_dev_int_rows,
+                    exec, g_tsub_kick_int_kernel_lbl, n_int_now, interior_rows,
                     kstat, kdyn, kir_arr, kout, kcells, nullptr, 0,
                     g_kick_dev_warn_flags,
                     cells_slots, levels_now, sub_frac, use_levels, k_update_cells);

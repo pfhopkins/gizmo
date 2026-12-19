@@ -919,14 +919,22 @@ extern "C" int gx_qbuild_pool_trim_if_idle(void);
 extern "C" void gx_qbuild_pool_release(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
-/* SSOT CPU-OpenMP vs GPU-compact-HBM active-set cutoff for transport subcycling. */
-static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs)
+/* Lower the compact HBM cutoff only when resident storage and repeated work
+ * can amortize setup. */
+static inline bool transport_substep_resident_work(int n_rows, int n_substeps)
+{
+    return n_rows >= 256 && n_substeps >= 4 && (long long)n_rows * n_substeps >= 4096
+        && gizmo_particle_storage_is_device_resident();
+}
+
+static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs, int n_substeps)
 {
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-    (void)n_rows; (void)n_pairs;
+    (void)n_rows; (void)n_pairs; (void)n_substeps;
     return 0;
 #else
-    return (n_rows > 0 && n_rows < 2048 && n_pairs < 262144) ? 1 : 0;
+    return n_rows > 0 && n_rows < 2048 && n_pairs < 262144
+        && !transport_substep_resident_work(n_rows, n_substeps);
 #endif
 }
 void nlr_mode_a_staging_release(void);

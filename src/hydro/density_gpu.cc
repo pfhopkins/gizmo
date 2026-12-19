@@ -284,14 +284,16 @@ static void hydro_substep_dev_csr_free_unfenced(void)
     g_substep_dev_csr_active    = 0;
 }
 
-/* Fence before freeing transport device buffers: if the first fence throws (e.g. a
- * recoverable host exception), establish device completion with a pre-allocated recovery
+/* Fence before publishing or freeing transport device buffers: if the first fence
+ * throws, establish device completion with a pre-allocated recovery
  * fence and request a controlled stop rather than hard-exiting one rank prematurely.
  * Only hard-exit if the recovery fence itself fails to establish device completion. */
-static void hydro_substep_release_fence_checked(const std::string &fence_lbl, const char *site)
+static void hydro_substep_release_fence_checked(const std::string &fence_lbl, const char *site,
+                                                bool default_stream_only = false)
 {
     try {
-        Kokkos::fence(fence_lbl);
+        if(default_stream_only) {Kokkos::DefaultExecutionSpace().fence(fence_lbl);}
+        else {Kokkos::fence(fence_lbl);}
     } catch(const std::exception &e) {
         try {
             Kokkos::fence(g_substep_release_recover_lbl);
@@ -1238,7 +1240,7 @@ extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *, int) {}
 #endif
 #endif
 
-void hydro_substep_dev_cache_release(void)
+bool hydro_substep_dev_cache_release(void)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     g_substep_long_ids_valid = false;
@@ -1268,7 +1270,6 @@ void hydro_substep_dev_cache_release(void)
 #if defined(TRANSPORT_SUBCYCLE) && defined(KOKKOS_ENABLE_CUDA)
     tsub_hbm_mirror_invalidate();
 #endif
-    (void)did_fence;
     if(free_csr_pool) {
         hydro_substep_dev_csr_free_unfenced();
     } else {
@@ -1279,6 +1280,7 @@ void hydro_substep_dev_cache_release(void)
         g_substep_borrowed_active = nullptr;
         g_substep_borrowed_offsets = nullptr;
     }
+    return did_fence;
 }
 
 void hydro_substep_dev_pool_trim(void)
@@ -1564,40 +1566,69 @@ int hydro_substep_dev_cache_is_cells_active(void)
 #endif
 }
 
-#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-static inline bool hydro_substep_first_geom_pool_ready(int n_slots)
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+static int hydro_substep_gas_slots(int n_slots, int num_ghosts)
 {
-    return (g_substep_dev_geom_cells != nullptr && g_substep_dev_geom_cap >= n_slots);
+    const int gas_slots = N_gas + std::max(num_ghosts, 0);
+    return gas_slots > 0 ? std::min(gas_slots, n_slots) : n_slots;
 }
-static inline bool hydro_substep_first_amortizes_alloc_rule(int n_rows_all, int n_slots)
+
+static bool hydro_substep_cells_pool_ready(int n_slots)
 {
-    return (n_slots > 0 && n_rows_all >= 2048 && (long long)n_rows_all * 4LL >= (long long)n_slots);
+    return g_substep_dev_cells && g_substep_dev_cells_cap >= n_slots;
+}
+
+static bool hydro_substep_later_dense_work(int rows, long long total_rows, int span, int substeps)
+{
+    return span > 0 && (rows >= 2048 || transport_substep_resident_work(rows, substeps))
+        && total_rows >= (span + 1LL) / 2;
 }
 #endif
 
-/* Conservative pre-acquire hint sharing hydro_substep_dev_cache_acquire()'s pool and
- * allocation predicates: returns 1 when this rank will not take first-compact HBM
- * (host backend, host-OpenMP small-step dispatch, or non-cell-level sparse step without
- * resident pools and without enough later-substep work to amortize fresh allocation). */
-int hydro_substep_dev_cache_needs_full_ghosts_early(int n_rows_all, int64_t n_pairs_all, int n_slots, int n_sub_known)
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+enum class FirstCompact { disabled, sparse, dense };
+
+static FirstCompact hydro_substep_first_compact(int rows, int64_t pairs, int n_slots, int gas_slots,
+                                                 int substeps, int later_rows, long long total_later_rows)
 {
-    if(gizmo_gpu_default_space_is_host() != 0) {return 1;}
-    if(n_rows_all <= 0) {return 0;}
-    if(hydro_substep_use_host_omp(n_rows_all, n_pairs_all)) {return 1;}
-#if defined(TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM) && !defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
-    if(n_slots > 0) {
-        const bool cells_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
-        const bool pool_ready  = (cells_ready && hydro_substep_first_geom_pool_ready(n_slots));
-        const bool amortizes_alloc = hydro_substep_first_amortizes_alloc_rule(n_rows_all, n_slots);
-        const long long later_rows = (n_sub_known > 1) ? (long long)n_rows_all * (long long)(n_sub_known - 1) : 0LL;
-        const bool later_may_amortize = (n_rows_all >= 2048 && later_rows > 0
-                                         && (cells_ready || later_rows * 2LL >= (long long)n_slots));
-        if(!pool_ready && !amortizes_alloc && !later_may_amortize) {return 1;}
+    if(rows <= 0 || n_slots <= 0 || hydro_substep_use_host_omp(rows, pairs, substeps)) {
+        return FirstCompact::disabled;
     }
-#else
-    (void)n_slots; (void)n_sub_known;
+    const bool pools_ready = hydro_substep_cells_pool_ready(n_slots)
+        && g_substep_dev_geom_cells && g_substep_dev_geom_cap >= n_slots;
+    // Cold allocation covers every slot. With warm pools a dense pack only visits gas and ghosts.
+    const int span = pools_ready ? gas_slots : n_slots;
+    const bool enough_rows = rows >= 2048 || transport_substep_resident_work(rows, substeps);
+    if((enough_rows && 4LL * rows >= span)
+       || hydro_substep_later_dense_work(later_rows, total_later_rows, span, substeps)) {
+        return FirstCompact::dense;
+    }
+    if(pools_ready && hydro_substep_first_sparse_eligible(rows, gas_slots)) {
+        return FirstCompact::sparse;
+    }
+    return FirstCompact::disabled;
+}
 #endif
-    return 0;
+
+int hydro_substep_dev_cache_needs_full_ghosts_early(int rows, int64_t pairs, int n_slots,
+                                                    int num_ghosts, int substeps)
+{
+    if(rows <= 0) {return 0;}
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+    if(gizmo_gpu_default_space_is_host() != 0) {return 1;}
+    // Cell-level prefixes are unknown until level assignment. Use only guaranteed first-round work.
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    const int later_rows = 0;
+#else
+    const int later_rows = substeps > 1 ? rows : 0;
+#endif
+    const long long total_later_rows = (long long)later_rows * (substeps - 1);
+    return hydro_substep_first_compact(rows, pairs, n_slots, hydro_substep_gas_slots(n_slots, num_ghosts),
+                                       substeps, later_rows, total_later_rows) == FirstCompact::disabled;
+#else
+    (void)pairs; (void)n_slots; (void)num_ghosts; (void)substeps;
+    return 1;
+#endif
 }
 
 void hydro_substep_dev_cache_get_kick_views(int *n_csr_rows_out, int **dev_active_out,
@@ -1762,7 +1793,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
      * check only the incremental CSR allocation against available device headroom. */
     (void)prior_cache_bytes;
     if(n_rows_all > 0) {
-        const bool worth_full_csr = (n_rows_later > 0) || !hydro_substep_use_host_omp(n_rows_all, n_pairs_all);
+        const bool worth_full_csr = (n_rows_later > 0) || !hydro_substep_use_host_omp(n_rows_all, n_pairs_all, All.Transport_Subcycle_N);
         if(worth_full_csr && has_room_for_csr(n_rows_all, n_pairs_all, 0.5)) {
             csr_rows  = n_rows_all;
             csr_pairs = n_pairs_all;
@@ -1925,47 +1956,18 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long tota
     g_substep_dev_csr_active = 1;
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
-    /* Stage 2 (rank-local, amortized O(n_gas_slots) gate): Compact HBM cell snapshot + pinned sparse-delta
-     * staging + pinned output buffer. The initial pack only touches gas + ghosts (N_gas + num_ghosts),
-     * not dark matter or stars, so gate against n_gas_slots instead of total NumPart-sized n_slots. */
-    /* Gate full-slot dense compact allocation/packing on cumulative multi-round later work
-     * (total_later_rows >= 0.5 * span, with n_rows_later >= 2048 so tiny-N steps never touch
-     * device pools): a 30-substep step with 5-20% active gas cells does 1.5-6x N_gas row
-     * evaluations and amortizes the one-time O(N_gas) dense pack many times over. */
-    const int n_gas_slots_raw = N_gas + ((num_ghosts > 0) ? num_ghosts : 0);
-    const int n_gas_slots = (n_gas_slots_raw > 0 && n_gas_slots_raw < n_slots) ? n_gas_slots_raw : n_slots;
-    const bool cells_pool_ready = (g_substep_dev_cells != nullptr && g_substep_dev_cells_cap >= n_slots);
-    /* Gate fresh O(n_slots) HBM allocation on the actual allocation span n_slots; once the pool
-     * is already resident at >= n_slots, dense packing touches only gas+ghost slots (n_gas_slots). */
-    const bool later_amortizes_alloc = (n_slots > 0 && n_rows_later >= 2048
-                                        && total_later_rows * 2LL >= (long long)n_slots);
-    const bool later_amortizes_pack  = (n_slots > 0 && n_rows_later >= 2048
-                                        && total_later_rows * 2LL >= (long long)n_gas_slots);
-    const bool want_later_compact = cells_pool_ready ? later_amortizes_pack : later_amortizes_alloc;
+    /* Stage 2: compact cells use the full slot index space. A resident pool
+     * only needs packing over gas and ghosts. */
+    const int n_gas_slots = hydro_substep_gas_slots(n_slots, num_ghosts);
+    const int later_span = hydro_substep_cells_pool_ready(n_slots) ? n_gas_slots : n_slots;
+    const bool want_later_compact = hydro_substep_later_dense_work(
+        n_rows_later, total_later_rows, later_span, All.Transport_Subcycle_N);
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
-    /* Classify sub-step 0 sparsity using distinct active rows (n_rows_all) when later
-     * sub-steps do not independently amortize dense packing (!want_later_compact):
-     * sparse steps only enter first-compact when both compact and geometry pools are
-     * already retained (zero fresh O(n_slots) HBM allocation) and never fall through to
-     * an O(N_gas) full pack. When want_later_compact is true, later sub-steps already
-     * amortize dense packing so sub-step 0 packs both compact + geom once up front and
-     * enables HBM kicks. */
-    const bool geom_pool_ready = hydro_substep_first_geom_pool_ready(n_slots);
-    const bool pool_ready_for_first = (cells_pool_ready && geom_pool_ready);
-    const bool first_amortizes_alloc = hydro_substep_first_amortizes_alloc_rule(n_rows_all, n_slots);
-    const bool first_amortizes_pack  = (n_slots > 0 && n_rows_all >= 2048
-                                        && (long long)n_rows_all * 4LL >= (long long)n_gas_slots);
-    const bool can_alloc_geom = geom_pool_ready || first_amortizes_alloc || want_later_compact;
-    const bool first_amortizes_dense = pool_ready_for_first ? first_amortizes_pack : first_amortizes_alloc;
-    const bool first_is_sparse = (!want_later_compact && !first_amortizes_dense);
-    const int first_sparse_only = first_is_sparse ? 1 : 0;
-    const bool want_first_compact = (n_slots > 0
-                                     && n_rows_all > 0
-                                     && !hydro_substep_use_host_omp(n_rows_all, n_pairs_all)
-                                     && csr_rows >= n_rows_all && csr_pairs >= n_pairs_all
-                                     && can_alloc_geom
-                                     && (!first_is_sparse
-                                         || (pool_ready_for_first && hydro_substep_first_sparse_eligible(n_rows_all, n_gas_slots))));
+    const FirstCompact first = hydro_substep_first_compact(n_rows_all, n_pairs_all, n_slots, n_gas_slots,
+        All.Transport_Subcycle_N, n_rows_later, total_later_rows);
+    const bool want_first_compact = first != FirstCompact::disabled
+        && csr_rows >= n_rows_all && csr_pairs >= n_pairs_all;
+    const int first_sparse_only = want_first_compact && first == FirstCompact::sparse;
 #else
     const bool want_first_compact = false;
     const int first_sparse_only = 0;
@@ -2195,7 +2197,8 @@ struct TransportTouchedCount {
  * the hash on device and export just the touched ghost IDs for the existing
  * host-side ghost filters. Neither the CSR nor packed cell data crosses back. */
 static bool hydro_substep_pack_first_resident(int rows, int64_t pairs, int n_gas, int ghost_base, int ghosts,
-                                              uint64_t active_bins, int &any_inactive)
+                                              uint64_t active_bins, bool prepare_kick, bool zero_ghost_wakeups,
+                                              int &any_inactive)
 {
     const int64_t *offsets = transport_substep_device_offsets();
     const int *active = transport_substep_device_active();
@@ -2272,10 +2275,21 @@ static bool hydro_substep_pack_first_resident(int rows, int64_t pairs, int n_gas
         const gas_cell_data *c = CellP;
         auto *cells = g_substep_dev_cells;
         auto *geom = g_substep_dev_geom_cells;
-        Kokkos::parallel_reduce("tsub_first_pack_resident", Kokkos::RangePolicy<>(exec, 0, cap),
+        const int kick_rows = prepare_kick ? rows : 0;
+        const int num_part = NumPart;
+        const int cell_slots = g_substep_dev_cells_slots;
+        const int wakeup_rows = zero_ghost_wakeups ? ghosts : 0;
+        const int work = std::max(cap, std::max(kick_rows, wakeup_rows));
+        Kokkos::parallel_reduce("tsub_first_pack_resident", Kokkos::RangePolicy<>(exec, 0, work),
             KOKKOS_LAMBDA(int q, int &flags) {
+                if(!summary[0]) {return;}
+                if(q < wakeup_rows) {p[ghost_base + q].wakeup = 0;}
+                if(q < kick_rows) {
+                    flags |= transport_kick_row_flag(active[q], p, c, num_part, n_gas, cell_slots) << 1;
+                }
+                if(q >= cap) {return;}
                 const int s = hash[q];
-                if(s < 0 || !summary[0]) {return;}
+                if(s < 0) {return;}
                 pack_substep_cell_full(cells[s], s, p, c);
                 pack_substep_cell_geom(geom[s], s, p, c);
                 if(p[s].Type == 0 && p[s].Mass > 0) {
@@ -2287,7 +2301,9 @@ static bool hydro_substep_pack_first_resident(int rows, int64_t pairs, int n_gas
             g_substep_touched_ghosts.assign(summary + 2, summary + 2 + summary[1]);
             std::sort(g_substep_touched_ghosts.begin(), g_substep_touched_ghosts.end());
             g_substep_touch_active = 1;
-            any_inactive = packed;
+            any_inactive = packed & 1;
+            g_substep_first_kick_rows = kick_rows;
+            g_substep_first_kick_flags = packed >> 1;
             ok = true;
         }
     } catch(const std::bad_alloc &) {
@@ -2369,7 +2385,8 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
         const int64_t pairs = n_rows_all == g_substep_dev_csr_rows
             ? g_substep_dev_csr_pairs : offsets_host[n_rows_all];
         used_sparse = hydro_substep_pack_first_resident(n_rows_all, pairs, n_gas, num_local, num_ghosts,
-                                                       tb_active_mask, any_inactive);
+                                                       tb_active_mask, prepare_kick, zero_ghost_wakeups, any_inactive);
+        if(used_sparse) {ghost_wakeups_zeroed = zero_ghost_wakeups;}
         if(gizmo_controlled_stop_local_reason()) {return 0;}
     }
 
@@ -2771,7 +2788,7 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
             Kokkos::DefaultExecutionSpace exec;
             int dense_err = 0;
             int dense_flags = 0;
-            const int kick_rows = prepare_kick && n_rows_all >= 2048 && n_rows_all <= n_total_pack
+            const int kick_rows = prepare_kick && n_rows_all <= n_total_pack
                 ? n_rows_all : 0;
             const int *kick_active = transport_substep_device_active();
             const int num_part = NumPart;
@@ -4274,7 +4291,9 @@ static bool g_transport_setup_pending = false;
 void transport_subcycle_gpu_finish_setup(void)
 {
     if(g_transport_setup_pending) {
-        hydro_substep_release_fence_checked("tsub_setup_publish", "transport_subcycle_gpu_finish_setup");
+        // The pending Tier-2, transport-dt and own-step kernels use the default stream.
+        hydro_substep_release_fence_checked("tsub_setup_publish", "transport_subcycle_gpu_finish_setup",
+                                             /*default_stream_only=*/true);
         ghost_plan_device_recv_fenced();
         g_transport_setup_pending = false;
     }
@@ -5345,6 +5364,13 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
     if(rows <= 0 || slots <= 0 || gizmo_gpu_default_space_is_host()
        || !gizmo_particle_storage_device_reads_in_place()
        || !((hbm_discrete && rows >= 256) || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, rows))) {return 0;}
+
+#ifdef COSMIC_RAY_FLUID
+    // Below the original crossover, require initialized strides that can be reused without a full clear.
+    if(rows < 2048 && pairs < 262144
+       && (!g_substep_level_stride || !g_substep_level_stride_alt || g_substep_level_stride_cap < slots
+           || g_substep_level_generation == 0 || g_substep_level_generation == UINT32_MAX)) {return 0;}
+#endif
 
     int sends = 0;
     const int *send_slots = ghost_get_send_home_idx(&sends);

@@ -43,10 +43,10 @@ extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct ga
 extern int  hydro_substep_dev_cache_can_prepack_kick(int);
 extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_data *, const struct gas_cell_data *);
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
-extern void hydro_substep_dev_cache_release(void);
+extern bool hydro_substep_dev_cache_release(void);
 extern void hydro_substep_dev_cache_clear_uploaded_csr(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
-extern int  hydro_substep_dev_cache_needs_full_ghosts_early(int, int64_t, int, int);
+extern int  hydro_substep_dev_cache_needs_full_ghosts_early(int, int64_t, int, int, int);
 extern void hydro_substep_dev_cache_set_direct_ghost_recv(int);
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device(void);
@@ -483,7 +483,8 @@ static int transport_subcycle_reuse_kept_topology(void)
     flags[has_inactive] = gizmo_sym_num_active < g_kept_topology.num_gas_local;
     const int n_slots_est = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
     flags[need_full] = hydro_substep_dev_cache_needs_full_ghosts_early(
-        gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, n_slots_est, All.Transport_Subcycle_N);
+        gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, n_slots_est,
+        ghost_get_num_ghosts(), All.Transport_Subcycle_N);
 #endif
     if(NTask > 1) {
         const double allred_t0 = my_second();
@@ -953,13 +954,13 @@ static void transport_substep_cache_release(void)
         (void)ghost_refresh_stride_plan_finish_async(NULL);
     }
     if(!transport_substep_kick_hbm_flush_and_release(P, CellP)) {g_transport_substep_flush_failed = 1;}
-    hydro_substep_dev_cache_release();
+    const bool device_drained = hydro_substep_dev_cache_release();
     if(g_substep_run_on_host) {
         if(g_substep_grad_weights) {free(g_substep_grad_weights); g_substep_grad_weights = NULL;}
         if(g_substep_geom) {free(g_substep_geom); g_substep_geom = NULL;}
         if(g_substep_vsig) {free(g_substep_vsig); g_substep_vsig = NULL;}
     } else {
-        if(g_substep_grad_weights || (g_substep_geom_active && g_substep_geom) || g_substep_vsig) {
+        if(!device_drained && (g_substep_grad_weights || (g_substep_geom_active && g_substep_geom) || g_substep_vsig)) {
             gizmo_gpu_fence_device();
         }
         if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
@@ -1021,13 +1022,10 @@ static void transport_substep_vsig_acquire(void)
 static void transport_substep_cache_acquire(void)
 {
     transport_substep_cache_release();
-    /* Per-step rank-local host dispatch for small active sets: shares the SSOT predicate
-     * (hydro_substep_use_host_omp in proto.h, including dust-chemistry exclusion) with GPU
-     * compact HBM admission. Ranks above this cutoff with < 25% active cells use sparse
-     * compact HBM when the retained device pools are already resident, and fall back to
-     * standard GPU evaluation after a pool trim until a denser step repopulates the pools. */
+    /* Choose the flux backend first. Compact HBM admission also checks whether the
+     * available pools or the active work can support its cell and geometry cache. */
     g_substep_run_on_host = (hydro_substep_default_space_is_host() == 0
-                             && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) ? 1 : 0;
+                             && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N)) ? 1 : 0;
     if(All.Transport_Subcycle_N <= 1 &&
        (g_substep_run_on_host || hydro_substep_default_space_is_host())) {return;}
     long long total_later_rows = 0;
@@ -1250,7 +1248,7 @@ static int g_level_ghost_strides_valid = 0;    /* 1 iff g_level_slot_stride matc
 static unsigned long long g_level_ghost_epoch = 0;
 static struct transport_level_rows g_level_rows = {0, 1, {0}};
 static int g_level_round_step = 1;
-static unsigned int g_level_overlap_class_mask = 0u; /* bit c set iff global max active rows in classes <= c meets overlap threshold */
+static unsigned int g_level_overlap_class_mask = 0u; /* bit c set when any rank has enough rows in classes <= c for overlap */
 static constexpr int TSUB_OVERLAP_MIN_ROWS_PER_RANK = 8192;
 
 static void transport_level_clear_strides(void)
@@ -1559,7 +1557,7 @@ static void transport_level_assign(void)
     const int n_rows = gizmo_sym_num_active;
     const int64_t n_pairs = gizmo_sym_neighbor_list.total_pairs;
     const double level_begin_start = my_second();
-    bool keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs);
+    bool keep_gpu_csr = !hydro_substep_use_host_omp(n_rows, n_pairs, All.Transport_Subcycle_N);
     int gpu_levels = 0;
 #ifdef COSMIC_RAY_FLUID
     // Small CR rounds consume host rows and host pair weights throughout. Avoid
@@ -1593,11 +1591,11 @@ static void transport_level_assign(void)
         NULL, transport_subcycle_gpu_finish_setup,
 #ifdef COSMIC_RAY_FLUID
         [](const int *slots, char *buf, int count, size_t bytes) -> int {
-            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) {return 0;}
+            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N)) {return 0;}
             return transport_level_tdt_pack_device(slots, buf, count, bytes);
         },
         [](const int *slots, const char *buf, int count, size_t bytes, const int *host_slots, int cls) -> int {
-            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs)) {return 0;}
+            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N)) {return 0;}
             return transport_level_tdt_unpack_device(slots, buf, count, bytes, host_slots, cls);
         }
 #else
@@ -1854,9 +1852,9 @@ static void transport_level_assign(void)
             } catch(const std::bad_alloc &) {sort_alloc_ok = 0;}
         }
     }
-    /* Piggyback negated cumulative row counts per stride class onto the existing MPI_MIN
-     * collective (zero extra collectives) so every rank agrees on which classes carry
-     * enough interior work to justify two-phase boundary-first overlap. */
+    /* Piggyback per-class overlap eligibility onto the existing MPI_MIN collective.
+     * The lowered cutoff applies to resident multi-round work. Every rank uses the
+     * same class mask, including ranks that end up taking the synchronous fallback. */
     int min_in[2 + TRANSPORT_LEVEL_MAX_CLASSES];
     int min_out[2 + TRANSPORT_LEVEL_MAX_CLASSES];
     min_in[0] = k_min_local;
@@ -1865,7 +1863,9 @@ static void transport_level_assign(void)
         int cum = 0;
         for(int c = 0; c < n_classes; c++) {
             cum += class_counts[c];
-            min_in[2 + c] = -cum;
+            const bool overlap = cum >= TSUB_OVERLAP_MIN_ROWS_PER_RANK
+                || (n_rows_now < 2048 && transport_substep_resident_work(cum, All.Transport_Subcycle_N));
+            min_in[2 + c] = overlap ? -1 : 0;
         }
     }
     min_out[0] = sentinel;
@@ -1907,8 +1907,7 @@ static void transport_level_assign(void)
         g_tsub_topo_diag.sort_rows += timediff(sort_start, my_second());
         unsigned int ov_mask = 0u;
         for(int c = 0; c < n_classes; c++) {
-            const int global_max_rows = -min_out[2 + c];
-            if(global_max_rows >= TSUB_OVERLAP_MIN_ROWS_PER_RANK) {ov_mask |= (1u << c);}
+            if(min_out[2 + c] < 0) {ov_mask |= (1u << c);}
         }
         g_level_overlap_class_mask = ov_mask;
         g_level_ghost_strides_valid = 1;
