@@ -281,7 +281,8 @@ long   force_treebuild_generation(void);
 /* Borrowed read view of a fully published GPU tree. Hold it only across work
  * that excludes tree rebuild, slot rearrangement, and node updates. The
  * membership arrays are indexed by replicated top leaf and contain only
- * particles in the build's local particle layout. */
+ * particles in the build's local particle layout. Their pointers are null
+ * after a slot change until the next build publishes the new membership. */
 struct ForcePublishedGpuTree {
     const struct gpu_gravity_tree_soa_t *nodes;
     const int *sorted_particles, *leaf_start, *leaf_count;
@@ -291,6 +292,8 @@ struct ForcePublishedGpuTree {
     int particle_slots, node_base, local_nodes, foreign_start, foreign_nodes, topleaves;
 };
 bool force_tree_published_gpu_view(ForcePublishedGpuTree &view);
+/* Slot edits can retire the build's membership arrays without invalidating its nodes. */
+void force_tree_invalidate_gpu_membership(void);
 
 /* How long the tree being built is expected to stand (forcetree.cc): collective.  Computed in every build that builds a LET,
  * otherwise by tree_lifetime_ensure when the source-reach map is about to build (once per tree, rank-uniform callers).

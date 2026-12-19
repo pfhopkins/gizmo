@@ -434,6 +434,7 @@ bool force_tree_published_gpu_view(ForcePublishedGpuTree &view)
     return true;
 }
 int  force_tree_global_topology_valid(void) {return g_force_global_topology_valid;}
+void force_tree_invalidate_gpu_membership(void) {g_gpu_publication_membership_valid = false;}
 void force_tree_invalidate_global_topology(void) {g_force_global_topology_valid = 0; g_gpu_publication_membership_valid = false;}
 
 /*! Let a particle keep its parent when it changes slots.  Re-sequencing moves particles between
@@ -463,7 +464,7 @@ void force_tree_swap_attachment_slots(int i, int j)
         return;
     }
     const int no = Father[i]; Father[i] = Father[j]; Father[j] = no;
-    g_gpu_publication_membership_valid = false;
+    force_tree_invalidate_gpu_membership();
 }
 
 /* How much the foreign-node index ceiling is padded above measured demand when it grows.  It is

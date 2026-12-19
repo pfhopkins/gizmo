@@ -2018,6 +2018,10 @@ struct TreeRearrangeBatch {
         if(slots.empty()) {return;}
         if(!Nextnode || !Nodes_base) {slots.clear(); return;}
 
+        /* Link repair preserves the tree, but the published sorted leaf ranges
+         * still contain the old particle slots. The next build replaces them. */
+        force_tree_invalidate_gpu_membership();
+
         std::vector<MapPair> active;
         active.reserve(slots.size());
         for(size_t k = 0; k < slots.size(); k++) {
