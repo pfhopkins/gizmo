@@ -2165,6 +2165,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         OTH_CONTROL_SITE(WakeCommitFence);
         Kokkos::DefaultExecutionSpace().fence("step_wake_commit");
         if(gizmo_gpu_check_last_error("step_wake_commit", blocks_count)) {
+            host_walk_shadow_invalidate();
             gizmo_request_controlled_stop(7726, "device wakeup phase failed", __FILE__, __LINE__, __FUNCTION__);
             device_end(phase);
             return true;
@@ -2173,6 +2174,7 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         try {Kokkos::fence("step_wake_commit_failure");}
         catch(...) {gizmo_fatal_fast_exit(7726, "could not drain device wakeup phase");}
         device_end(phase);
+        host_walk_shadow_invalidate();
         gizmo_request_controlled_stop(7726, "device wakeup phase failed", __FILE__, __LINE__, __FUNCTION__);
         return true;
     }
@@ -2219,6 +2221,8 @@ bool step_commit_wakeups(int max_next_bin, int floor_bin, int offset, int *moved
         bin_links_dirty = true;
         candidate_layout = {};
         gizmo_note_device_geometry_write();
+        /* A wakeup may both drift and kick the particle before it moves bins. */
+        host_walk_shadow_update_device_indices(output, moved_count);
     }
     summary->bins.store_totals();
     wake_count = *moved_out = moved_count;
