@@ -4397,6 +4397,8 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
             for(int m = 0; m < n_members; m++)
             {
                 if(resume_of(m) != GRAV_WALK_MEMBER_IN_PLAY) {continue;}
+                /* A target's own leaf does not contribute, regardless of prediction roundoff. */
+                if(no == members[m].target) {continue;}
 #ifdef SINGLE_STAR_DIRECT_GRAVITY
                 /* star-star pairs are summed exactly in star_direct_gravity_compute(); taking them
                    here as well would double every such force */
