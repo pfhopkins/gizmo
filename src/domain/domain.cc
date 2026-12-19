@@ -3667,7 +3667,7 @@ static bool domain_polish_fresh_overlap_bytes(int multipledomains, const std::ve
 
 /* Compute exact global export bytes from the pre-reduced local leaf counts without
  * rescanning particles. Pack live maps for the leaf loop, keeping the fixed result indices. */
-constexpr int DOMAIN_EXPORT_MAPS = 9;
+constexpr int DOMAIN_EXPORT_MAPS = 10;
 static void domain_measure_export_bytes_multi(int n_maps, const int *const *maps, unsigned long long *global_bytes_out)
 {
     const unsigned long long p_bytes = sizeof(struct particle_data) + sizeof(peanokey);
@@ -4303,6 +4303,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     std::vector<int> cand1_rep_owner, cand1_rep_map, cand2_pol_owner, cand2_pol_map;
     std::vector<int> cand2_relabel_owner, cand2_relabel_map;
     std::vector<int> snapped_start, snapped_end, cand2_snap_owner, cand2_snap_map;
+    std::vector<int> cand2_snap_pol_owner, cand2_snap_pol_map;
     bool cand2_used_hungarian = false;
     const bool time_split = ThisTask == 0;
     int alloc_ok = (g_local_leaf_counts_valid && g_local_leaf_counts && g_local_leaf_counts_n == NTopleaves) ? 1 : 0;
@@ -4507,19 +4508,15 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                 if(!snapped_start.empty())
                                 {
                                     std::vector<double> snapped_table;
-                                    std::vector<int> polished_owner;
                                     domain_keep_owners_fill_seg_table(n_segments, snapped_start.data(), snapped_end.data(),
                                                                       n_quantities, base_quantities, has_subcycle, snapped_table);
                                     if(solve_fresh(snapped_start.data(), snapped_end.data(), snapped_table,
-                                                   cand2_snap_owner, polished_owner, cand2_snap_map))
+                                                   cand2_snap_owner, cand2_snap_pol_owner, cand2_snap_pol_map))
                                     {
-                                        if(!cand2_snap_map.empty()) {cand2_snap_owner.swap(polished_owner);}
-                                        else
-                                        {
-                                            domain_build_verified_segment_map(multipledomains, snapped_start.data(), snapped_end.data(),
-                                                                              snapped_table, n_quantities, bound, roundoff,
-                                                                              cand2_snap_owner, cand2_snap_map);
-                                        }
+                                        /* Previous-owner overlap guides polish. Current residence can favor the raw map. */
+                                        domain_build_verified_segment_map(multipledomains, snapped_start.data(), snapped_end.data(),
+                                                                          snapped_table, n_quantities, bound, roundoff,
+                                                                          cand2_snap_owner, cand2_snap_map);
                                     }
                                 }
                             }
@@ -4527,7 +4524,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                              * when no previous owner map exists or Cand2Snapped did not produce a
                              * verified map, avoiding doubling split_c2 host OMP work when snapped
                              * cuts already dominate. */
-                            if(cand2_snap_map.empty() &&
+                            if(cand2_snap_map.empty() && cand2_snap_pol_map.empty() &&
                                solve_fresh(fresh_start, fresh_end, seg_tbl, cand2_owner, cand2_pol_owner, cand2_pol_map))
                             {
                                 cand2_map.resize((size_t) NTopleaves);
@@ -4546,6 +4543,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                             c2_alloc_bad = 1;
                             cand2_map.clear();
                             cand2_snap_map.clear();
+                            cand2_snap_pol_map.clear();
                         }
                         if(time_split) {g_domain_phase_diag.split_c2 += timediff(c2_t0, section_time());}
                     }
@@ -4572,7 +4570,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 }
                 std::vector<double>().swap(seg_tbl);
                 if(c2_alloc_bad || c3_alloc_bad) {alloc_ok = 0;}
-                if(cand2_map.empty() && cand2_snap_map.empty()) {domain_keep_owners_diag_cand2_infeas++;}
+                if(cand2_map.empty() && cand2_snap_map.empty() && cand2_snap_pol_map.empty()) {domain_keep_owners_diag_cand2_infeas++;}
             }
         }
         catch(const std::bad_alloc &)
@@ -4589,7 +4587,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     const int has2 = !cand2_map.empty() ? 1 : 0;
     const int has3 = !cand3_map.empty() ? 1 : 0;
     const int has_prev = (prev_valid && current_memory_safe && prev_leaf_owner != NULL) ? 1 : 0;
-    if(!has1 && !has2 && !has3 && !has_prev && cand1_rep_map.empty() && cand2_snap_map.empty())
+    if(!has1 && !has2 && !has3 && !has_prev && cand1_rep_map.empty() && cand2_snap_map.empty() && cand2_snap_pol_map.empty())
     {
         report_domain_keep_diag(KeepFresh, 0);
         return 0;
@@ -4599,7 +4597,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 
     /* Measure all fresh variants together because
      * the previous-owner overlap only approximates current residence. */
-    enum {FreshMap, Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, PrevMap, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap, MapCount};
+    enum {FreshMap, Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, PrevMap, Cand1RepairMap, Cand2PolishMap,
+          Cand2SnapMap, Cand2SnapPolishMap, MapCount};
     static_assert(MapCount <= DOMAIN_EXPORT_MAPS, "export map capacity");
     const int *maps[MapCount] = {
         DomainTask,
@@ -4610,13 +4609,15 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         has_prev ? prev_leaf_owner : NULL,
         cand1_rep_map.empty() ? NULL : cand1_rep_map.data(),
         cand2_pol_map.empty() ? NULL : cand2_pol_map.data(),
-        cand2_snap_map.empty() ? NULL : cand2_snap_map.data()
+        cand2_snap_map.empty() ? NULL : cand2_snap_map.data(),
+        cand2_snap_pol_map.empty() ? NULL : cand2_snap_pol_map.data()
     };
     unsigned long long gbytes[MapCount] = {};
     domain_measure_export_bytes_multi(MapCount, maps, gbytes);
 
     auto winner_map_index = FreshMap;
-    for(const auto candidate : {Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap})
+    for(const auto candidate : {Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, Cand1RepairMap, Cand2PolishMap,
+                                Cand2SnapMap, Cand2SnapPolishMap})
     {
         if(maps[candidate] && gbytes[candidate] < gbytes[winner_map_index]) {winner_map_index = candidate;}
     }
@@ -4652,9 +4653,10 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 winner = repaired ? KeepCand1Repair : KeepCand1;
             }
         }
-        else if(winner_map_index == Cand2SnapMap)
+        else if(winner_map_index == Cand2SnapMap || winner_map_index == Cand2SnapPolishMap)
         {
-            if(domain_install_verified_candidate(multipledomains, snapped_start.data(), snapped_end.data(), cand2_snap_owner, 0))
+            const auto &owner = winner_map_index == Cand2SnapPolishMap ? cand2_snap_pol_owner : cand2_snap_owner;
+            if(domain_install_verified_candidate(multipledomains, snapped_start.data(), snapped_end.data(), owner, 0))
             {
                 winner = KeepCand2Snap;
             }
