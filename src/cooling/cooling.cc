@@ -9428,6 +9428,34 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
 
 /* Single-source device kick launcher shared by unified kick, halo kick, and interior kick
  * (top-level function so nvcc extended-lambda rules are satisfied on CUDA as well as HIP/OpenMP). */
+/* File-scope launch descriptor & scratch record so NVCC extended-lambda rules
+ * and 8-byte Kokkos team-scratch alignment hold across HIP, CUDA, and OpenMP. */
+struct TsubKickLaunchDesc {
+    const int *row_map;
+    const struct transport_substep_kick_static_tile *stat;
+    struct transport_substep_kick_dyn_tile *dyn;
+    struct transport_substep_kick_ir_cache_tile *ir_cache;
+    const struct transport_substep_out *out;
+    struct transport_substep_cell_compact *cells;
+    struct transport_substep_kick_ghost_export *exports;
+    int *warn;
+    int export_limit, cell_slots;
+    bool update_cells;
+};
+
+struct TsubKickIRState {
+    double dust_temp, radiation_temp, a0_abs;
+    double donated, net_emission, opacity, dust_opacity, gas_opacity;
+#ifdef COOLING
+    union {
+        double absorption_rate;
+        double opacity_dust_temp;
+    };
+#else
+    double gas_temp;
+#endif
+};
+
 static void transport_substep_kick_launch_slice(
     const Kokkos::DefaultExecutionSpace &space, const std::string &lbl,
     int count, const int *d_row_map,
@@ -9442,34 +9470,12 @@ static void transport_substep_kick_launch_slice(
     double ksub_frac, int kuse_levels, int k_update_cells)
 {
     if(count <= 0) {return;}
-    const struct {
-        const int *row_map;
-        const transport_substep_kick_static_tile *stat;
-        transport_substep_kick_dyn_tile *dyn;
-        transport_substep_kick_ir_cache_tile *ir_cache;
-        const transport_substep_out *out;
-        transport_substep_cell_compact *cells;
-        transport_substep_kick_ghost_export *exports;
-        int *warn;
-        int export_limit, cell_slots;
-        bool update_cells;
-    } kick{d_row_map, kstat, kdyn, kir_arr, kout, kcells, kexp_buf, kwarn,
-           k_exp_limit, kcells_slots, k_update_cells != 0};
-    /* One lane-local record in team scratch keeps the band and opacity
-     * intermediates out of the dust solver's register frame. */
-    struct IRState {
-        double dust_temp, radiation_temp, a0_abs;
-        double donated, net_emission, opacity, dust_opacity, gas_opacity;
-#ifdef COOLING
-        union {
-            double absorption_rate;
-            double opacity_dust_temp;
-        };
-#else
-        double gas_temp;
-#endif
-    };
+    const TsubKickLaunchDesc kick{d_row_map, kstat, kdyn, kir_arr, kout, kcells, kexp_buf, kwarn,
+                                  k_exp_limit, kcells_slots, k_update_cells != 0};
     using Policy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
+    using ScratchView = Kokkos::View<TsubKickIRState *,
+        typename Kokkos::DefaultExecutionSpace::scratch_memory_space,
+        Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
     constexpr int team_size = 64;
 #else
@@ -9477,10 +9483,10 @@ static void transport_substep_kick_launch_slice(
 #endif
     const int teams = (count - 1) / team_size + 1;
     Policy policy(space, teams, team_size);
-    policy.set_scratch_size(0, Kokkos::PerTeam(team_size * sizeof(IRState)));
+    policy.set_scratch_size(0, Kokkos::PerTeam(ScratchView::shmem_size(team_size)));
     Kokkos::parallel_for(lbl, policy, KOKKOS_LAMBDA(const Policy::member_type &team) {
-            auto *ir_state = static_cast<IRState *>(team.team_shmem().get_shmem(team_size * sizeof(IRState)));
-            auto &state = ir_state[team.team_rank()];
+            ScratchView ir_state(team.team_scratch(0), team_size);
+            auto &state = ir_state(team.team_rank());
             const int q_idx = team.league_rank() * team_size + team.team_rank();
             const bool valid = q_idx < count;
             const int aa = valid ? ((kick.row_map != nullptr) ? kick.row_map[q_idx] : q_idx) : 0;
