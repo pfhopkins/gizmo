@@ -18,6 +18,9 @@
 #include "gravtree_ewald.h"          /* shared CPU/GPU Ewald image-correction trilinear interp (SSOT) */
 #include "pm_highres_region.h"       /* pmforce_is_particle_high_res SSOT (device-callable) */
 #include "let_data.h"   /* LET wire format + per-rank payload structs */
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"
+#endif
 #include "force_node_drift_sync.h"   /* tree_node_bring_current: the walks' lazy node drift */
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
@@ -782,6 +785,17 @@ let_build_attempt:
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     tree_lifetime_compute();   /* the LET plans for it in every build; the source-reach map reuses it */
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+    /* Idle-GPU window for background training: the pseudo-data exchange and the LET round below
+     * (payload all-gather, per-rank pack of the local tree, all-to-all, unpack and install) run on
+     * the host, a large share of tree-build time. Main gravity tree only; dispatch first so the
+     * window timer measures only the host work. */
+    const bool ml_tb_window = (building_gravity_tree != 0);
+    if(ml_tb_window) {
+        ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEBUILD);
+        ml_engine_idle_window_begin(ML_IDLE_PHASE_TREEBUILD);
+    }
+#endif
     force_exchange_pseudodata_issue();
     /* LET exchange returns a typed status + (on overflow) the foreign-node capacity the
      * receiver needed. The pseudodata Iallgatherv posted just above must still be
@@ -793,6 +807,9 @@ let_build_attempt:
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
 #endif
     int pseudo_status = force_exchange_pseudodata_complete();
+#ifdef ML_NEURAL_POTENTIAL
+    if(ml_tb_window) {ml_engine_idle_window_end(ML_IDLE_PHASE_TREEBUILD);}
+#endif
 
     /* Classify globally (worst status wins). A send-buffer malloc failure
      * (LET_PACK_OOM), a malformed exchange (LET_UNPACK_INTERNAL), or a pseudodata

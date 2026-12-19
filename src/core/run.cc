@@ -607,16 +607,7 @@ void run(void)
                 cpu_charge_child(CPU_DRIFT,
                                  cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
             }
-#ifdef ML_NEURAL_POTENTIAL
-            /* Dispatch and bracket AFTER gizmo_full_drift_to() so a GPU drift offload never
-             * collides with secondary-stream training or pollutes the idle-window timer. */
-            ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEBUILD);
-            ml_engine_idle_window_begin(ML_IDLE_PHASE_TREEBUILD);
-#endif
             make_list_of_active_particles();
-#ifdef ML_NEURAL_POTENTIAL
-            ml_engine_idle_window_end(ML_IDLE_PHASE_TREEBUILD);
-#endif
             gravity_clear_pending_motion_bounds();
             reconstructed_tree = 1;
         }
