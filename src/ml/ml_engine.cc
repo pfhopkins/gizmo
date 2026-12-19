@@ -6217,6 +6217,7 @@ static void ml_s08_launch_legacy_mlp_grad(const ExecSpace &exec,
         huber_delta, rel_floor, 0.0, 1.0,
         team_bytes, w_dbls, lane_dbls,
         n_p, n_train, n_workers, active_lanes, 7, stride_n, raw_pad, loss_kind,
+        0, (n_train + n_workers - 1) / n_workers,   /* whole step: every row */
         use_smem_wg ? (uint8_t)1 : (uint8_t)0,
         (uint8_t)1, (uint8_t)0
     };
