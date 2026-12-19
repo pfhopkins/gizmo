@@ -4538,12 +4538,10 @@ struct LetNodeCovers {
 };
 static LetNodeCovers g_node_covers;
 
-static bool let_copy_node_cover(int owner, GpuLetPeerCover &peer, bool direct,
-                                const GpuPseudoTopGeometry *geometry, double *real, int *integer,
-                                size_t stride, bool &assembled)
+static bool let_node_cover_peer_matches(int owner, const GpuLetPeerCover &peer,
+                                        const GpuPseudoTopGeometry *geometry)
 {
     using Builder = LETNativeCoverBuilder;
-    using Layout = GpuLetCoverLayout;
     if(!g_node_covers.owners) {return false;}
     const auto &shared = g_node_covers.owners[owner];
     if(shared.peer.spatial_count != peer.spatial_count) {return false;}
@@ -4562,6 +4560,51 @@ static bool let_copy_node_cover(int owner, GpuLetPeerCover &peer, bool direct,
                memcmp(box.bmax, leaf.bmax, sizeof(box.bmax))) {return false;}
         }
     }
+    return true;
+}
+
+static bool let_bind_node_covers_direct(std::vector<GpuLetPeerCover> &peers, bool direct,
+                                        const GpuPseudoTopGeometry *geometry, int ncover,
+                                        unsigned long long &owner_used)
+{
+    using Layout = GpuLetCoverLayout;
+    if(!g_node_covers.owners || !g_node_covers.real || !g_node_covers.integer || !g_node_covers.stride) {
+        return false;
+    }
+    if(g_node_covers.stride > (size_t) INT_MAX ||
+       g_node_covers.stride > GIZMO_LET_HOST_COVER_CAP / Layout::BytesPerNode ||
+       g_node_covers.stride > (size_t) ncover + (size_t) ncover / 4 + 4096) {
+        return false;
+    }
+    unsigned long long used = 0;
+    for(int r = 0; r < NTask; ++r) {
+        if(!peers[(size_t) r].spatial_count) {continue;}
+        if(!let_node_cover_peer_matches(r, peers[(size_t) r], geometry)) {return false;}
+        const auto &shared = g_node_covers.owners[r];
+        if(shared.peer.offset < 0 ||
+           (size_t) shared.peer.offset + (size_t) shared.peer.spatial_count > g_node_covers.stride) {
+            return false;
+        }
+        used += shared.assembled ? 1ULL : 0ULL;
+    }
+    for(int r = 0; r < NTask; ++r) {
+        if(!peers[(size_t) r].spatial_count) {continue;}
+        const auto &shared = g_node_covers.owners[r];
+        peers[(size_t) r].offset = shared.peer.offset;
+        peers[(size_t) r].max_depth = shared.peer.max_depth;
+        if(direct) {peers[(size_t) r].root = shared.peer.root;}
+    }
+    owner_used = used;
+    return true;
+}
+
+static bool let_copy_node_cover(int owner, GpuLetPeerCover &peer, bool direct,
+                                const GpuPseudoTopGeometry *geometry, double *real, int *integer,
+                                size_t stride, bool &assembled)
+{
+    using Layout = GpuLetCoverLayout;
+    if(!let_node_cover_peer_matches(owner, peer, geometry)) {return false;}
+    const auto &shared = g_node_covers.owners[owner];
     const size_t count = peer.spatial_count;
     const size_t src = shared.peer.offset, dst = peer.offset;
     for(int f = 0; f < Layout::RealFields; ++f) {
@@ -4812,12 +4855,26 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         }
         if(runs.empty() || runs.size() > INT_MAX) {return let_native_decline(GpuLetDeclineFrontier);}
         ncover = (int) cover_capacity;
+    }
+    catch(const std::bad_alloc &)
+    {
+        return let_native_decline(GpuLetDeclineAlloc);
+    }
+
+    unsigned long long owner_used = 0, owner_local = 0;
+    bool direct_node_covers = false;
+#if !defined(LET_GPU_VERIFY_BITWISE)
+    if(ncover > 0) {
+        direct_node_covers = let_bind_node_covers_direct(peers, direct, top_geometry, ncover, owner_used);
+    }
+#endif
+    try {
 #ifdef LET_GPU_VERIFY_BITWISE
         /* The wire verifier uses the staged dispatcher. Exercise compact
          * assembly there too so its output goes through the same comparison. */
         const bool try_compact = true;
 #else
-        const bool try_compact = direct;
+        const bool try_compact = direct && !direct_node_covers;
 #endif
         if(try_compact) {let_stage_compact_covers(compact.data, compact_layout, ncover, peers, top_geometry, n_workers);}
     }
@@ -4826,7 +4883,6 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         return let_native_decline(GpuLetDeclineAlloc);
     }
 
-    unsigned long long owner_used = 0, owner_local = 0;
 #ifdef LET_GPU_VERIFY_BITWISE
     std::vector<LETCoverNode> compact_verify_roots;
 #endif
@@ -4882,7 +4938,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
 #ifdef LET_GPU_VERIFY_BITWISE
     const bool need_host_covers = true;
 #else
-    const bool need_host_covers = !compact.data;
+    const bool need_host_covers = !compact.data && !direct_node_covers;
 #endif
     try {
         if(need_host_covers && !build_host_covers()) {return let_native_decline(GpuLetDeclineCoverOom);}
@@ -4892,12 +4948,22 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
 
     GpuLetPackInput input = {};
     input.top = top.data(); input.runs = runs.data(); input.peers = peers.data();
-    input.cover_real = cover.real; input.cover_int = cover.integer; input.ranges = source_root;
+    if(direct_node_covers) {
+        input.cover_real = g_node_covers.real;
+        input.cover_int = g_node_covers.integer;
+        input.ncover = (int) g_node_covers.stride;
+        input.cover_host_pageable = 1;
+    } else {
+        input.cover_real = cover.real;
+        input.cover_int = cover.integer;
+        input.ncover = ncover;
+    }
+    input.ranges = source_root;
     input.compact_cover = compact.data; input.compact_cover_leaves = compact_layout.nleaves;
 #ifdef LET_GPU_VERIFY_BITWISE
     input.compact_verify_roots = compact_verify_roots.data();
 #endif
-    input.ntop = n_own; input.nruns = (int) runs.size(); input.nranks = NTask; input.ncover = ncover;
+    input.ntop = n_own; input.nruns = (int) runs.size(); input.nranks = NTask;
     input.ti_build = All.Ti_Current; input.lifetime_dti = tree_lifetime_dti(); input.lifetime_drift = tree_lifetime_drift();
     input.rcut = g_let_open.rcut; input.rcut2 = g_let_open.rcut2;
     input.err_tol_force_acc = g_let_open.err_tol_force_acc; input.theta = All.ErrTolTheta;
@@ -8149,15 +8215,26 @@ struct LetNodeArena {
     {
         if(allocation_failed) {return nullptr;}
         if(bytes > capacity) {
-            const size_t rounded = (bytes + (1u << 20) - 1) & ~size_t((1u << 20) - 1);
-            const size_t alloc_total = 2 * rounded;
-            const MPI_Aint allocation = GizmoNodeRankOfTask == 0 ? (MPI_Aint) alloc_total : 0;
+            /* Grow geometrically (~1.5x, 16 MiB aligned) so steady-state treebuild growth
+             * does not repeatedly re-create and page-fault /dev/shm windows; fall back to
+             * exact 1 MiB rounding if the geometric size exceeds RAM or /dev/shm headroom. */
+            const size_t min_rounded = (bytes + (1u << 20) - 1) & ~size_t((1u << 20) - 1);
+            const size_t geom_target = std::max(bytes + bytes / 2, capacity + capacity / 2);
+            const size_t geom_rounded = (geom_target + (16u << 20) - 1) & ~size_t((16u << 20) - 1);
+            size_t rounded = geom_rounded;
+            size_t alloc_total = 2 * rounded;
+            MPI_Aint allocation = GizmoNodeRankOfTask == 0 ? (MPI_Aint) alloc_total : 0;
             /* Check physical RAM + /dev/shm headroom globally BEFORE MPI_Win_allocate_shared so
              * we never call MPI_Win_allocate_shared under tight memory (avoids Open MPI 5.0.11
              * asymmetric leader-failure hangs under MPI_ERRORS_RETURN). */
             if(!gizmo_node_headroom_admits(allocation) || !shm_headroom_ok(alloc_total)) {
-                release();
-                return nullptr;
+                rounded = min_rounded;
+                alloc_total = 2 * rounded;
+                allocation = GizmoNodeRankOfTask == 0 ? (MPI_Aint) alloc_total : 0;
+                if(!gizmo_node_headroom_admits(allocation) || !shm_headroom_ok(alloc_total)) {
+                    release();
+                    return nullptr;
+                }
             }
 
             MPI_Win next = MPI_WIN_NULL;

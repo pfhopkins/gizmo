@@ -1827,8 +1827,13 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         let_native_upload(ex, d_runs, in->runs, input.nruns);
         if(!compact) {
             let_native_upload(ex, d_peers, in->peers, input.nranks);
-            let_native_upload<LetPinned>(ex, d_cover_real, in->cover_real, real_count);
-            let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
+            if(in->cover_host_pageable) {
+                let_native_upload(ex, d_cover_real, in->cover_real, real_count);
+                let_native_upload(ex, d_cover_int, in->cover_int, int_count);
+            } else {
+                let_native_upload<LetPinned>(ex, d_cover_real, in->cover_real, real_count);
+                let_native_upload<LetPinned>(ex, d_cover_int, in->cover_int, int_count);
+            }
         }
         let_build_device_source_ranges(ex, input, d_ranges, in->ranges, source);
         if(direct) {let_prefilter_device_covers(ex, input, d_runs, d_ranges);}

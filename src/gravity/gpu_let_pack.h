@@ -167,6 +167,7 @@ struct GpuLetPackInput {
     double lifetime_drift, rcut, rcut2, err_tol_force_acc, theta;
     double periodic_half[3], cover_half_limit;
     int first_step, bounds_enabled;
+    int cover_host_pageable;
     int particle_slots, node_base, max_nodes, max_foreign, live_nodes, npart, ngas;
 };
 
