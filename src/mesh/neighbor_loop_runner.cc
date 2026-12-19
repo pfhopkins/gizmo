@@ -10565,6 +10565,19 @@ extern "C" void nlr_mode_d_workspace_growth_bounds(size_t *growth_out, size_t *r
     if(growth_out) {*growth_out = 0u;}
     if(retire_out) {*retire_out = 0u;}
     if(NTask <= 1) {return;}
+    /* The bound is a pure function of these inputs (compile-time spec sizes aside), and the ML deferral
+     * admission asks for it on every background dispatch: recompute only when one of them changes. */
+    static bool   s_memo_valid = false;
+    static long long s_memo_numpart = -1, s_memo_maxnodes = -1, s_memo_chunk = -1, s_memo_lanes = -1;
+    static size_t s_memo_growth = 0u;
+    const long long k_numpart = (long long) NumPart, k_maxnodes = (long long) MaxNodes;
+    const long long k_chunk = (long long) comm_chunk_bytes(), k_lanes = (long long) gizmo_gpu_lane_count();
+    if(s_memo_valid && k_numpart == s_memo_numpart && k_maxnodes == s_memo_maxnodes &&
+       k_chunk == s_memo_chunk && k_lanes == s_memo_lanes) {
+        if(growth_out) {*growth_out = s_memo_growth;}
+        if(retire_out) {*retire_out = s_memo_growth;}
+        return;
+    }
     ModeDColdBoundAccum acc;
 #ifdef SINK_PARTICLES
     mode_d_bound_consider<SinkEnv1Spec>(acc);
@@ -10641,6 +10654,8 @@ extern "C" void nlr_mode_d_workspace_growth_bounds(size_t *growth_out, size_t *r
     mode_d_bound_consider<GrainRTGrainSpec>(acc);
 #endif
     const size_t growth_b = acc.overflow ? SIZE_MAX : acc.max_spec_bytes;
+    s_memo_valid = true; s_memo_numpart = k_numpart; s_memo_maxnodes = k_maxnodes;
+    s_memo_chunk = k_chunk; s_memo_lanes = k_lanes; s_memo_growth = growth_b;
     if(growth_out) {*growth_out = growth_b;}
     if(retire_out) {*retire_out = growth_b;}
 }

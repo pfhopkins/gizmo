@@ -16,6 +16,7 @@
 #include <math.h>
 #include <algorithm>
 #include <vector>
+#include <atomic>
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
@@ -2153,6 +2154,72 @@ bool ml_engine_init_runtime(void)
     return ml_engine_alloc_generic_pools();
 }
 
+/* One-launch replay of a background TRAIN quantum (CUDA): a quantum of 1..ML_TRAIN_GRAPH_MAX_STEPS whole
+ * optimizer steps (grad + optimizer kernels per step) is captured once per (slot, steps, n_train, teams,
+ * stride) and replayed with cudaGraphLaunch, cutting the host launch cost on the hook's critical path. The
+ * per-step Adam bias corrections are computed on the host exactly as in the direct path and read by the
+ * replayed kernels from a pinned per-slot buffer (identical arithmetic in both paths). */
+constexpr int ML_TRAIN_GRAPH_MAX_STEPS = 8;
+static Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> g_gen_train_bc; /* [slot][step][2] */
+#if defined(KOKKOS_ENABLE_CUDA)
+struct MlTrainGraph {
+    bool            valid = false;
+    int             n_train = 0, n_teams = 0, stride = 0;
+    cudaGraphExec_t exec = nullptr;
+};
+static MlTrainGraph g_train_graph[ML_MAX_SLOTS_TOTAL][ML_TRAIN_GRAPH_MAX_STEPS];
+static bool         g_train_graphs_enabled = true;
+static long long    g_stat_train_graph_captures = 0, g_stat_train_graph_replays = 0;
+static void ml_train_graphs_destroy(void)
+{
+    for(int s = 0; s < ML_MAX_SLOTS_TOTAL; s++) {
+        for(int k = 0; k < ML_TRAIN_GRAPH_MAX_STEPS; k++) {
+            MlTrainGraph &G = g_train_graph[s][k];
+            if(G.valid && G.exec) {(void)cudaGraphExecDestroy(G.exec);}
+            G = MlTrainGraph{};
+        }
+    }
+}
+#else
+static void ml_train_graphs_destroy(void) {}
+#endif
+
+/* Optimizer update of one parameter from the per-team gradient rows (shared by the direct and the
+ * graph-replayed TRAIN paths so both run identical arithmetic). */
+template <class VG, class VW>
+KOKKOS_INLINE_FUNCTION static void ml_opt_update_param(const int p, const VG &d_pgrad, const VW &d_wp, const VW &d_wm,
+                                                       const VW &d_wv, const int n_teams, const int n_p, const int p_off,
+                                                       const double inv_n, const double gclip, const double lr,
+                                                       const double wd, const int opt_kind, const double bc1, const double bc2)
+{
+    double g = 0.0;
+    for(int t = 0; t < n_teams; t++) {
+        g += d_pgrad((size_t)t * (size_t)n_p + (size_t)p);
+    }
+    g *= inv_n;
+    if(g > gclip) {g = gclip;}
+    else if(g < -gclip) {g = -gclip;}
+    double w = d_wp(p_off + p);
+    if(opt_kind == ML_OPT_RMSPROP) {
+        const double v = 0.99 * d_wv(p_off + p) + 0.01 * g * g;
+        d_wv(p_off + p) = v;
+        w = w * (1.0 - lr * wd) - lr * g / (sqrt(v) + 1.0e-8);
+    } else if(opt_kind == ML_OPT_SGD_MOMENTUM) {
+        const double m = 0.9 * d_wm(p_off + p) + g;
+        d_wm(p_off + p) = m;
+        w = w * (1.0 - lr * wd) - lr * m;
+    } else {
+        const double m = 0.9 * d_wm(p_off + p) + 0.1 * g;
+        const double v = 0.999 * d_wv(p_off + p) + 0.001 * g * g;
+        d_wm(p_off + p) = m;
+        d_wv(p_off + p) = v;
+        const double m_hat = m / bc1;
+        const double v_hat = v / bc2;
+        w = w * (1.0 - lr * wd) - lr * m_hat / (sqrt(v_hat) + 1.0e-8);
+    }
+    d_wp(p_off + p) = w;
+}
+
 bool ml_engine_alloc_generic_pools(void)
 {
     int S = 0;
@@ -2196,6 +2263,7 @@ bool ml_engine_alloc_generic_pools(void)
         g_gen_d_pub_m.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_pub_m");
         g_gen_d_pub_v.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_pub_v");
         g_gen_d_team_pgrad.ensure_exact(ML_ENGINE_N_TEAMS * ML_ENGINE_PGRAD_MULT * ML_MAX_ONLINE_PARAMS, "ml_gen_d_team_pgrad");
+        g_gen_train_bc = Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>("ml_gen_train_bc", (size_t)S * 2u * ML_TRAIN_GRAPH_MAX_STEPS);
         g_gen_d_samples.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE * max_stride, "ml_gen_d_samples");
         g_gen_d_keys.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_keys");
         g_gen_d_groups.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_groups");
@@ -2334,6 +2402,8 @@ void ml_engine_release_generic_pools(void)
     g_gen_d_pub_m.release();
     g_gen_d_pub_v.release();
     g_gen_d_team_pgrad.release();
+    ml_train_graphs_destroy();   /* captured graphs hold the pointers being released */
+    g_gen_train_bc = Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>();
     g_gen_d_samples.release();
     g_gen_d_keys.release();
     g_gen_d_groups.release();
@@ -3697,6 +3767,7 @@ struct MlDagNode
  * 30 rows at 0.055 ms per row (1.64 ms whole), linear in rows, so one row per block (~0.06 ms) is the
  * granularity that fits the 0.10 ms quantum target. */
 constexpr int ML_TRAIN_ROW_BLOCK = 1;
+
 
 struct MlDagSlot
 {
@@ -6578,42 +6649,66 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
 
     const int opt_kind = opt.opt_kind;
     const RangePolicy adam_rp(exec, 0, n_p);
+    const double inv_n = 1.0 / (double)n_train;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if(!split_step && apply_update && n_steps <= ML_TRAIN_GRAPH_MAX_STEPS && g_train_graphs_enabled &&
+       g_gen_train_bc.data() != nullptr) {
+        double *bc = g_gen_train_bc.data() + (size_t)gslot * 2u * ML_TRAIN_GRAPH_MAX_STEPS;
+        for(int k = 0; k < n_steps; k++) {
+            const double t_step = (double)(st.work_adam_t + 1u + (uint32_t)k);
+            bc[2 * k]     = 1.0 - pow(0.9, t_step);
+            bc[2 * k + 1] = 1.0 - pow(0.999, t_step);
+        }
+        std::atomic_thread_fence(std::memory_order_release); /* host writes precede the launch that reads them */
+        MlTrainGraph &G = g_train_graph[gslot][n_steps - 1];
+        const cudaStream_t sm = exec.cuda_stream();
+        bool ok_graph = true;
+        if(!G.valid || G.n_train != n_train || G.n_teams != n_teams || G.stride != stride) {
+            if(G.valid && G.exec) {(void)cudaGraphExecDestroy(G.exec);}
+            G = MlTrainGraph{};
+            cudaGraph_t graph = nullptr;
+            ok_graph = (cudaStreamBeginCapture(sm, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+            if(ok_graph) {
+                for(int k = 0; k < n_steps; k++) {
+                    ml_s08_launch_team_grad_kernel(exec, n_teams, team_threads, ga);
+                    const double *bck = bc + 2 * k;
+                    Kokkos::parallel_for("ml_s08_adam_step", adam_rp, KOKKOS_LAMBDA(const int p) {
+                        ml_opt_update_param(p, d_pgrad, d_wp, d_wm, d_wv, n_teams, n_p, p_off, inv_n, gclip, lr, wd, opt_kind, bck[0], bck[1]);
+                    });
+                }
+            }
+            const cudaError_t end_st = cudaStreamEndCapture(sm, &graph);
+            cudaGraphExec_t gexec = nullptr;
+            ok_graph = ok_graph && end_st == cudaSuccess && graph != nullptr &&
+                       cudaGraphInstantiate(&gexec, graph, 0) == cudaSuccess;
+            if(graph) {(void)cudaGraphDestroy(graph);}
+            if(ok_graph) {
+                G.valid = true; G.n_train = n_train; G.n_teams = n_teams; G.stride = stride; G.exec = gexec;
+                g_stat_train_graph_captures++;
+            } else {
+                (void)cudaGetLastError();
+                g_train_graphs_enabled = false; /* capture unsupported here: keep the direct path */
+            }
+        }
+        if(ok_graph) {
+            if(cudaGraphLaunch(G.exec, sm) != cudaSuccess) {(void)cudaGetLastError(); return ML_LAUNCH_QUARANTINED;}
+            st.work_adam_t += (uint32_t)n_steps;
+            g_stat_train_graph_replays++;
+            if(sync_after) {exec.fence();}
+            return ML_LAUNCH_OK;
+        }
+    }
+#endif
     for(int step = 0; step < n_steps; step++) {
         ml_s08_launch_team_grad_kernel(exec, n_teams, team_threads, ga);
         if(!apply_update) {break;} /* split step: more row blocks follow in later quanta */
 
         st.work_adam_t++;
         const uint32_t t_step = st.work_adam_t;
-        const double inv_n = 1.0 / (double)n_train;
         const double bc1 = 1.0 - pow(0.9, (double)t_step);
         const double bc2 = 1.0 - pow(0.999, (double)t_step);
         Kokkos::parallel_for("ml_s08_adam_step", adam_rp, KOKKOS_LAMBDA(const int p) {
-            double g = 0.0;
-            for(int t = 0; t < n_teams; t++) {
-                g += d_pgrad((size_t)t * (size_t)n_p + (size_t)p);
-            }
-            g *= inv_n;
-            if(g > gclip) {g = gclip;}
-            else if(g < -gclip) {g = -gclip;}
-            double w = d_wp(p_off + p);
-            if(opt_kind == ML_OPT_RMSPROP) {
-                const double v = 0.99 * d_wv(p_off + p) + 0.01 * g * g;
-                d_wv(p_off + p) = v;
-                w = w * (1.0 - lr * wd) - lr * g / (sqrt(v) + 1.0e-8);
-            } else if(opt_kind == ML_OPT_SGD_MOMENTUM) {
-                const double m = 0.9 * d_wm(p_off + p) + g;
-                d_wm(p_off + p) = m;
-                w = w * (1.0 - lr * wd) - lr * m;
-            } else {
-                const double m = 0.9 * d_wm(p_off + p) + 0.1 * g;
-                const double v = 0.999 * d_wv(p_off + p) + 0.001 * g * g;
-                d_wm(p_off + p) = m;
-                d_wv(p_off + p) = v;
-                const double m_hat = m / bc1;
-                const double v_hat = v / bc2;
-                w = w * (1.0 - lr * wd) - lr * m_hat / (sqrt(v_hat) + 1.0e-8);
-            }
-            d_wp(p_off + p) = w;
+            ml_opt_update_param(p, d_pgrad, d_wp, d_wm, d_wv, n_teams, n_p, p_off, inv_n, gclip, lr, wd, opt_kind, bc1, bc2);
         });
     }
     if(sync_after) {exec.fence();}
@@ -7393,6 +7488,10 @@ static void ml_engine_smoke_print_summary(void)
     MPI_Reduce(g_smoke_comp_ms, cp_sum, ML_SMOKE_N_COMP, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(g_smoke_comp_n, cn_sum, ML_SMOKE_N_COMP, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
+#if defined(KOKKOS_ENABLE_CUDA)
+        printf("ML_SMOKE_TRAIN_GRAPHS rank0: enabled=%d captures=%lld replays=%lld\n",
+               g_train_graphs_enabled ? 1 : 0, g_stat_train_graph_captures, g_stat_train_graph_replays);
+#endif
         static const char *kCp[ML_SMOKE_N_COMP] = {"wrapper_poll", "dispatch_poll", "primary_idle", "select", "headroom", "launch"};
         printf("ML_SMOKE_DISPATCH_COMPONENTS (sum ms over ranks / calls / us per call):");
         for(int c = 0; c < ML_SMOKE_N_COMP; c++) {
