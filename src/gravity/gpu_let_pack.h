@@ -266,6 +266,9 @@ int gpu_let_compute_local_payload(struct LETPerRankPayload *out,
                                   long long *unbucketable_first_id_out);
 
 int gpu_let_pack_native_available(void);
+/* Best-effort host-DMA pinning for a persistent shared host arena (returns 1 if pinned, 0 otherwise). */
+int gpu_let_host_register(void *ptr, size_t bytes);
+void gpu_let_host_unregister(void *ptr);
 /* Rank-local borrow of pinned H2D scratch. A nonempty successful borrow stays
  * live through gpu_let_pack_native(), which fences uploads before returning. */
 int gpu_let_pack_cover_acquire(size_t ncover, double **real, int **integer);

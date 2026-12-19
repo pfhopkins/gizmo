@@ -4535,6 +4535,7 @@ struct LetNodeCovers {
     const double *real = nullptr;
     const int *integer = nullptr;
     size_t stride = 0;
+    bool pinned = false;
 };
 static LetNodeCovers g_node_covers;
 
@@ -4952,7 +4953,7 @@ static int let_try_pack_native(int n_workers, int n_cover_dest, bool split_all,
         input.cover_real = g_node_covers.real;
         input.cover_int = g_node_covers.integer;
         input.ncover = (int) g_node_covers.stride;
-        input.cover_host_pageable = 1;
+        input.cover_host_pageable = g_node_covers.pinned ? 0 : 1;
     } else {
         input.cover_real = cover.real;
         input.cover_int = cover.integer;
@@ -8173,10 +8174,15 @@ struct LetNodeArena {
     unsigned char *base = nullptr;
     size_t capacity = 0;
     int slot = 1;
+    bool pinned = false;
     bool allocation_failed = false;
 
     void release()
     {
+        if(pinned && base) {
+            gpu_let_host_unregister(base);
+            pinned = false;
+        }
         if(win != MPI_WIN_NULL) {
             check(MPI_Win_unlock_all(win), "LET node window unlock");
             check(MPI_Win_free(&win), "LET node window free");
@@ -8262,6 +8268,7 @@ struct LetNodeArena {
             win = next;
             base = static_cast<unsigned char *>(mapping);
             capacity = rounded;
+            pinned = gpu_let_host_register(base, alloc_total) != 0;
         }
         slot ^= 1;
         return base + slot * capacity;
@@ -8667,7 +8674,7 @@ struct LetTreeSetup {
             g_node_clusters = node.clusters;
             g_node_orphans = node.orphans;
             g_node_topology = node.topology;
-            g_node_covers = {node.owners, node.boxes, node.real, node.integer, node.stride};
+            g_node_covers = {node.owners, node.boxes, node.real, node.integer, node.stride, g_let_node_arena.pinned};
         }
     }
 

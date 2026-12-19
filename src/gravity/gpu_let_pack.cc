@@ -2461,6 +2461,34 @@ int gpu_let_map_pinned_windows(const GizmoLetMpiWindows &host, GizmoLetMpiWindow
     return send && recv;
 }
 
+int gpu_let_host_register(void *ptr, size_t bytes)
+{
+    if(!ptr || !bytes) {return 0;}
+#if GIZMO_GPU_LET_NATIVE_ENABLED && defined(KOKKOS_ENABLE_HIP)
+    if(gizmo_gpu_memory_is_host_coherent()) {return 0;}
+    if(hipHostRegister(ptr, bytes, hipHostRegisterDefault) == hipSuccess) {return 1;}
+    (void)hipGetLastError();
+    return 0;
+#elif GIZMO_GPU_LET_NATIVE_ENABLED && defined(KOKKOS_ENABLE_CUDA)
+    if(gizmo_gpu_memory_is_host_coherent()) {return 0;}
+    if(cudaHostRegister(ptr, bytes, cudaHostRegisterDefault) == cudaSuccess) {return 1;}
+    (void)cudaGetLastError();
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+void gpu_let_host_unregister(void *ptr)
+{
+    if(!ptr) {return;}
+#if GIZMO_GPU_LET_NATIVE_ENABLED && defined(KOKKOS_ENABLE_HIP)
+    if(hipHostUnregister(ptr) != hipSuccess) {(void)hipGetLastError();}
+#elif GIZMO_GPU_LET_NATIVE_ENABLED && defined(KOKKOS_ENABLE_CUDA)
+    if(cudaHostUnregister(ptr) != cudaSuccess) {(void)cudaGetLastError();}
+#endif
+}
+
 int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window,
                           GpuLetEncodePipeline *pipeline)
 {
