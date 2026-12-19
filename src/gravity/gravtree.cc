@@ -715,7 +715,7 @@ gravity_walk_attempt:
                         }
                     }
                 }
-                if(!let_foreign_aos_is_lazy()) {grav_host_tree_ensure_built(ght_cands);}
+                grav_host_tree_ensure_built(ght_cands);
                 /* In a GR build where drift can change Mass, the exception's Mass test
                  * must be serialized with those writes. GR currently disables self-gravity. */
 #if defined(_OPENMP) && !(defined(GENERAL_RELATIVITY) && defined(GR_DRIFT_REINVERTS) && \

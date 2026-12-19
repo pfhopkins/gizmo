@@ -1306,6 +1306,10 @@ extern "C" void grav_host_tree_ensure_built(int host_candidates)
             return;
         }
     }
+    const bool foreign_lazy = let_foreign_aos_is_lazy();
+    if(foreign_lazy && (!gizmo_gpu_memory_is_host_coherent() || gizmo_particle_storage_is_device_resident())) {
+        return;
+    }
 
     const int num_local   = Numnodestree;
     const int num_foreign = Numforeignnodes;
@@ -1341,6 +1345,13 @@ extern "C" void grav_host_tree_ensure_built(int host_candidates)
         } else {
             s_ght_nodes_cap = alloc_nodes;
         }
+    }
+
+    /* ATS host walks amortize the foreign-node lease across this tree generation.
+     * Materialize only once a non-tiny host walk has reserved its compact view. */
+    if(foreign_lazy) {
+        let_ensure_foreign_aos_materialized();
+        if(let_foreign_aos_is_lazy()) {return;}
     }
 
     GravHostNode *dst_nodes      = s_ght_nodes;
