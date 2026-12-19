@@ -2348,6 +2348,8 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 
     // now we are ready to actually integrate these equations, in a numerically-stable manner, with protection from over/under-shooting
     double dtau_max = 1.e-5;
+    const double gradient_drive = fabs(psifac);
+    const double nonlinear_drive = sqrt(gamma_nll)*sqrt(gradient_drive);
     double dx_e,dx_f,dx_up,dx_um,x_e_0=x_e,x_f_0=x_f,x_up_0=x_up,x_um_0=x_um,dtaux=0.,efmax=50.,expfac;
     double x_e_prev,x_f_prev,x_up_prev,x_um_prev,n_eqm_loops=1.; fmax=1./EPSILON_SMALL; // (need to set initial fmax to large value)
     long n_iter=0, n_iter_max=100000; // sets the maximum number of sub-cycles which we will allow below for any sub-process
@@ -2363,20 +2365,15 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 
         // for eqm: if psi>0, f<0, um->grows, up->pure-damping //
         double f_eqm, up_eqm, um_eqm, tinv_u, tinv_f;
-        const bool zero_gradient = psifac == 0.;
         const double q_tmp = (gammCR-1.)*x_e + gamma_in_t_ll;
-        double x_nonzero = 0.;
-        double x_f_magnitude = x_e + q_tmp;
-        if(!zero_gradient) {
-            double q_inner = (4.*gamma_nll*fabs(psifac)) / (q_tmp*q_tmp);
-            if(q_inner < 1.e-4) {q_inner=q_inner/2.;} else {q_inner=sqrt(1.+q_inner)-1.;}
-            x_nonzero = q_tmp * q_inner / (2.*gamma_nll);
-            if(fabs(gamma_nll) < EPSILON_SMALL) {x_nonzero = fabs(psifac)/q_tmp;}
-            x_f_magnitude = x_e + fabs(psifac)/x_nonzero;
-        }
-        // Without gradient forcing, orient the direct implicit solve by the existing flux.
-        // If the flux vanishes as well, the larger wave determines its initial direction.
-        const bool grow_minus = psifac > 0. || (zero_gradient && (x_f < 0. || (x_f == 0. && x_um > x_up)));
+        // Rationalize the positive equilibrium root to preserve tiny gradient sources.
+        const double half_q = 0.5*q_tmp;
+        const double x_nonzero = gradient_drive > 0 ? gradient_drive/(half_q+hypot(half_q, nonlinear_drive)) : 0.;
+        const bool forced_equilibrium = x_nonzero > 0 && isfinite(x_nonzero);
+        const double x_f_magnitude = x_e + q_tmp + (forced_equilibrium ? gamma_nll*x_nonzero : 0.);
+        // With no representable driven wave, orient the implicit solve by the flux,
+        // or by the larger wave when the initial flux is zero.
+        const bool grow_minus = forced_equilibrium ? psifac > 0. : (x_f < 0. || (x_f == 0. && x_um > x_up));
         if(grow_minus)
         {
             up_eqm=xkappa_min; um_eqm=x_nonzero; f_eqm=-x_f_magnitude;
@@ -2395,15 +2392,22 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 
         double jump_fac = 0.5; // fraction towards equilibrium to 'jump' each time
         //if(dtaux >= 0.33*jump_fac*t_eqm)
-        // A homogeneous zero-gradient state has zero forced wave equilibrium; do not take its log.
-        if(!zero_gradient && dtau >= jump_fac*t_eqm)
+        if(forced_equilibrium && dtau >= jump_fac*t_eqm)
         {
             // timestep is larger than the timescale to approach the equilibrium solution,
             //  so move the systems towards equilibrium, strictly
             //
-            if(dtaux > jump_fac*t_eqm) {dtaux = jump_fac*t_eqm;} else {jump_fac = dtaux/t_eqm;} // initial 'step' is small fraction of equilibrium
-            dtaux = n_eqm_loops * t_eqm; jump_fac = 1. + (jump_fac-1.)/n_eqm_loops; n_eqm_loops*=1.1; // each sub-cycle consecutively in eqm, allow longer step
-            if((x_f<=-fmax && f_eqm<=-fmax) || (x_f>=+fmax && f_eqm>=+fmax)) {t_eqm=1./EPSILON_SMALL; jump_fac=1.; dtaux=dtau;} // if slamming into limits, terminate cycle with big step
+            jump_fac = DMIN(jump_fac, dtaux/t_eqm);
+            const double equilibrium_step = n_eqm_loops*t_eqm;
+            jump_fac = 1. + (jump_fac-1.)/n_eqm_loops;
+            n_eqm_loops *= 1.1;
+            dtaux = DMIN(dtau, equilibrium_step);
+            if(dtaux < equilibrium_step) {
+                // The interpolation leaves a fraction (1-jump_fac) of the
+                // displacement to equilibrium. Apply just the elapsed fraction.
+                jump_fac = -expm1(log1p(-jump_fac) * (dtaux/equilibrium_step));
+            }
+            if((x_f<=-fmax && f_eqm<=-fmax) || (x_f>=+fmax && f_eqm>=+fmax)) {jump_fac=1.; dtaux=dtau;}
             if(f_eqm > 0)
             {
                 x_up = exp( log(x_up)*(1.-jump_fac) + log(up_eqm)*jump_fac );
@@ -2452,7 +2456,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
                 expfac=g0*dtaux; if(expfac>efmax) {expfac=efmax;}
                 if(expfac>1.e-6) {expfac=exp(expfac)-1.;}
                 x_um /= (1. + (1.+gamma_nll*x_um/g0)*expfac);
-            } else {x_um -= x_um*(g0 + gamma_nll*x_up)*dtaux;} // (linear if x_f hasn't behaved yet)
+            } else {x_um -= x_um*(g0 + gamma_nll*x_um)*dtaux;} // (linear if x_f hasn't behaved yet)
         } else {
             double g0 = gammCR*x_e + gamma_in_t_ll - x_f; // pure-damping for up
             if(g0 > 0) {
