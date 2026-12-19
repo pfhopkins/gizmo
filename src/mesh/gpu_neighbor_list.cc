@@ -511,13 +511,15 @@ static gpu_spatial_index_t g_step_sidx_alltypes{};
 struct GxSenderLeafPair { int peer, node; };
 struct GxSenderTopWalkNode { double center[3], half_len; float half_enclose; int leaf, next_rel, sib_rel; };
 struct GxSenderOwnLeaf { int leaf; float half_len; int64_t recv_first, recv_end; };
-struct GxSenderReachEntry { int t_leaf, u_leaf; float lo[3], hi[3], reach[6]; };
+using GxSenderReachEntry = SourceReachDeviceSnapshot::ReachEntry;
+struct SourceReachReverseSpan { int own_slot, first, count; };
 struct GxSenderRemoteLeaf { double center[3], half_len, widen, growth, node_h; unsigned char fallback; };
 struct GxSenderMirror {
     GxSenderTopWalkNode *top;
     GxSenderOwnLeaf *own;
     int *leaf_to_slot;
     GxSenderReachEntry *recv;
+    bool recv_borrowed;
     GxSenderRemoteLeaf *remote;
     int *fallback_leaves;
     SourceReachFallbackCluster *fb_l1, *fb_l2;
@@ -573,7 +575,8 @@ static void gx_sender_mirror_release()
 {
     Kokkos::fence("gx_sender_mirror_release");
     gx_sender_free_ptr(g_gx_sender_ws.mirror.top); gx_sender_free_ptr(g_gx_sender_ws.mirror.own);
-    gx_sender_free_ptr(g_gx_sender_ws.mirror.leaf_to_slot); gx_sender_free_ptr(g_gx_sender_ws.mirror.recv);
+    gx_sender_free_ptr(g_gx_sender_ws.mirror.leaf_to_slot);
+    if(!g_gx_sender_ws.mirror.recv_borrowed) {gx_sender_free_ptr(g_gx_sender_ws.mirror.recv);}
     gx_sender_free_ptr(g_gx_sender_ws.mirror.remote); gx_sender_free_ptr(g_gx_sender_ws.mirror.fallback_leaves);
     gx_sender_free_ptr(g_gx_sender_ws.mirror.fb_l1); gx_sender_free_ptr(g_gx_sender_ws.mirror.fb_l2);
     gx_sender_free_ptr(g_gx_sender_ws.mirror.reverse_spans);
@@ -581,6 +584,17 @@ static void gx_sender_mirror_release()
     gx_sender_free_ptr(g_gx_sender_ws.mirror.reverse_l2);
     g_gx_sender_ws.mirror = GxSenderMirror{};
 }
+void gx_sender_invalidate_srm_recv()
+{
+    auto &m = g_gx_sender_ws.mirror;
+    if(m.recv_borrowed) {
+        /* The sender fences its readers before returning. SRM owns this buffer. */
+        m.recv = nullptr;
+        m.recv_borrowed = false;
+        m.build_gen = 0;
+    }
+}
+
 static void gx_sender_workspace_release()
 {
     gx_sender_mirror_release();
@@ -1333,6 +1347,144 @@ static bool gx_sender_grow_mirror_buffer(T *&ptr, int capacity, int needed, cons
     return ptr != nullptr;
 }
 
+struct GxReverseRange { int first, count; };
+
+template<class Bounds>
+KOKKOS_INLINE_FUNCTION
+static SourceReachFallbackCluster gx_sender_reverse_cover(GxReverseRange range, Bounds bounds)
+{
+    SourceReachFallbackCluster c{};
+    c.first = range.first;
+    c.count = range.count;
+    for(int d = 0; d < 3; ++d) {
+        double lo = INFINITY, hi = -INFINITY;
+        for(int k = range.first; k < range.first + range.count; ++k) {
+            double a, b;
+            bounds(k, d, a, b);
+            if(!isfinite(a) || !isfinite(b) || a > b) {
+                c.half_ext[0] = -1.0;
+                return c;
+            }
+            lo = DMIN(lo, a);
+            hi = DMAX(hi, b);
+        }
+        c.center[d] = lo + 0.5 * (hi - lo);
+        const double half = DMAX(c.center[d] - lo, hi - c.center[d]);
+        c.half_ext[d] = nextafter(half + 1.e-12 * (fabs(lo) + fabs(hi) + half), INFINITY);
+        if(!isfinite(c.half_ext[d])) {
+            c.half_ext[0] = -1.0;
+            return c;
+        }
+    }
+    return c;
+}
+
+/* Plan contiguous Peano-ordered ranges from the host row offsets. Construct
+ * their covers on the device, where both the entries and live bounds reside. */
+static void gx_sender_build_reverse_index(GxSenderMirror &m, const SourceReachDeviceSnapshot &s,
+                                          const Kokkos::DefaultExecutionSpace &exec)
+{
+    m.n_reverse_spans = 0;
+#if !(defined(BOX_SHEARING) && BOX_SHEARING > 1)
+    constexpr size_t budget = 4u << 20;
+    constexpr int fanout = SOURCE_REACH_FB_CLUSTER_FANOUT;
+    std::vector<SourceReachReverseSpan> spans;
+    std::vector<GxReverseRange> l1, l2;
+    size_t bytes = 0;
+    for(int slot = 0; slot < s.n_own; ++slot) {
+        const auto &row = s.own[slot];
+        const auto n = row.recv_end - row.recv_first;
+        if(n <= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {continue;}
+        const int low = (n + fanout - 1) / fanout, high = (low + fanout - 1) / fanout;
+        const size_t extra = sizeof(SourceReachReverseSpan) + (size_t)(low + high) * sizeof(SourceReachFallbackCluster);
+        if(extra > budget - bytes) {break;}
+        bytes += extra;
+        const int first_l1 = (int)l1.size();
+        spans.push_back({slot, (int)l2.size(), high});
+        for(int i = 0; i < low; ++i) {
+            const int64_t first = row.recv_first + (int64_t)i * fanout;
+            l1.push_back({(int)first, (int)std::min<int64_t>(fanout, row.recv_end - first)});
+        }
+        for(int i = 0; i < low; i += fanout) {
+            l2.push_back({first_l1 + i, std::min(fanout, low - i)});
+        }
+    }
+    if(spans.empty()) {return;}
+    if(spans.size() > (size_t)m.cap_reverse_spans || l1.size() > (size_t)m.cap_reverse_l1 ||
+       l2.size() > (size_t)m.cap_reverse_l2) {
+        gx_sender_free_ptr(m.reverse_spans); m.reverse_spans = nullptr; m.cap_reverse_spans = 0;
+        gx_sender_free_ptr(m.reverse_l1); m.reverse_l1 = nullptr; m.cap_reverse_l1 = 0;
+        gx_sender_free_ptr(m.reverse_l2); m.reverse_l2 = nullptr; m.cap_reverse_l2 = 0;
+    }
+    if(!gx_sender_grow_mirror_buffer(m.reverse_spans, m.cap_reverse_spans, spans.size(), "gx_reverse_spans") ||
+       !gx_sender_grow_mirror_buffer(m.reverse_l1, m.cap_reverse_l1, l1.size(), "gx_reverse_l1") ||
+       !gx_sender_grow_mirror_buffer(m.reverse_l2, m.cap_reverse_l2, l2.size(), "gx_reverse_l2")) {return;}
+    m.cap_reverse_spans = std::max(m.cap_reverse_spans, (int)spans.size());
+    m.cap_reverse_l1 = std::max(m.cap_reverse_l1, (int)l1.size());
+    m.cap_reverse_l2 = std::max(m.cap_reverse_l2, (int)l2.size());
+    using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    using Device = GIZMO_KOKKOS_DEVICE_SPACE;
+    const int n1 = (int)l1.size(), n2 = (int)l2.size();
+    Kokkos::View<GxReverseRange *, Device> ranges(Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "gx_reverse_ranges"), n1 + n2);
+    const auto entries = m.recv;
+    const auto remote = m.remote;
+    const auto cover1 = m.reverse_l1, cover2 = m.reverse_l2;
+    const auto mask = s.type_mask;
+    const double scale = s.j_reach_scale;
+    const double max_radius = All.MaxKernelRadius;
+    using Policy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+    try {
+        Kokkos::deep_copy(exec, Kokkos::View<SourceReachReverseSpan *, Device, Unmanaged>(m.reverse_spans, spans.size()),
+            Kokkos::View<const SourceReachReverseSpan *, Kokkos::HostSpace, Unmanaged>(spans.data(), spans.size()));
+        Kokkos::deep_copy(exec, Kokkos::View<GxReverseRange *, Device, Unmanaged>(ranges.data(), n1),
+            Kokkos::View<const GxReverseRange *, Kokkos::HostSpace, Unmanaged>(l1.data(), n1));
+        Kokkos::deep_copy(exec, Kokkos::View<GxReverseRange *, Device, Unmanaged>(ranges.data() + n1, n2),
+            Kokkos::View<const GxReverseRange *, Kokkos::HostSpace, Unmanaged>(l2.data(), n2));
+        Kokkos::parallel_for("gx_reverse_cover_entries", Policy(exec, 0, n1), KOKKOS_LAMBDA(int i) {
+            cover1[i] = gx_sender_reverse_cover(ranges(i), [&](int k, int d, double &lo, double &hi) {
+                const auto &e = entries[k];
+                const auto &rp = remote[e.t_leaf];
+                double reach = -1.0;
+                for(int t = 0; t < 6; ++t) {
+                    if((mask & (1u << t)) && e.reach[t] > reach) {reach = e.reach[t];}
+                }
+                if(reach < 0.0 || rp.fallback || !(rp.node_h > 0.0)) {
+                    lo = hi = rp.center[d];
+                    return;
+                }
+                int invalid = 0;
+                const double grown = aggregate_radius_bound(reach, rp.growth, 1.0, max_radius, &invalid);
+                if(invalid) {
+                    lo = -INFINITY;
+                    hi = INFINITY;
+                    return;
+                }
+                const double center = rp.center[d] + 0.5 * ((double)e.lo[d] + (double)e.hi[d]);
+                double half = 0.5 * ((double)e.hi[d] - (double)e.lo[d]) + rp.widen;
+                half += 1.e-12 * (fabs(rp.center[d]) + half);
+                const double extent = half + scale * grown;
+                lo = center - extent;
+                hi = center + extent;
+            });
+        });
+        Kokkos::parallel_for("gx_reverse_cover_clusters", Policy(exec, 0, n2), KOKKOS_LAMBDA(int i) {
+            cover2[i] = gx_sender_reverse_cover(ranges(n1 + i), [&](int k, int d, double &lo, double &hi) {
+                const auto &c = cover1[k];
+                lo = c.half_ext[0] < 0.0 ? -INFINITY : c.center[d] - c.half_ext[d];
+                hi = c.half_ext[0] < 0.0 ? INFINITY : c.center[d] + c.half_ext[d];
+            });
+        });
+        exec.fence("gx_sender_reverse_build");
+    } catch(...) {
+        exec.fence("gx_sender_reverse_recover");
+        throw;
+    }
+    m.n_reverse_spans = (int)spans.size();
+#else
+    (void)s; (void)exec;
+#endif
+}
+
 static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)
 {
     if(s.n_recv < 0 || s.n_recv > (int64_t)INT_MAX || s.n_top_walk <= 0 || s.n_own <= 0 || s.n_leaf_to_own_slot <= 0 || s.n_remote <= 0) {
@@ -1350,11 +1502,24 @@ static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)
     m.tree_epoch = -1;
     m.map_gen = -1;
     try {
+        if(!static_same) {
+            if(s.recv_on_device) {
+                if(!m.recv_borrowed && m.recv) {
+                    Kokkos::fence("gx_sender_release_owned_recv");
+                    gx_sender_free_ptr(m.recv);
+                }
+                m.recv = const_cast<GxSenderReachEntry *>(s.recv);
+                m.cap_recv = 0;
+                m.recv_borrowed = true;
+            } else {
+                gx_sender_invalidate_srm_recv();
+            }
+        }
         if((!static_same &&
             (!gx_sender_grow_mirror_buffer(m.top, m.cap_top, s.n_top_walk, "gx_sender_top") ||
              !gx_sender_grow_mirror_buffer(m.own, m.cap_own, s.n_own, "gx_sender_own") ||
              !gx_sender_grow_mirror_buffer(m.leaf_to_slot, m.cap_leaf, s.n_leaf_to_own_slot, "gx_sender_leaf_slot") ||
-             !gx_sender_grow_mirror_buffer(m.recv, m.cap_recv, (int)s.n_recv, "gx_sender_recv"))) ||
+             (!m.recv_borrowed && !gx_sender_grow_mirror_buffer(m.recv, m.cap_recv, (int)s.n_recv, "gx_sender_recv")))) ||
            !gx_sender_grow_mirror_buffer(m.remote, m.cap_remote, s.n_remote, "gx_sender_remote") ||
            !gx_sender_grow_mirror_buffer(m.fallback_leaves, m.cap_fallback, s.fallback_count, "gx_sender_fallback") ||
            !gx_sender_grow_mirror_buffer(m.fb_l1, m.cap_fb_l1, s.n_fb_l1, "gx_sender_fb_l1") ||
@@ -1363,7 +1528,7 @@ static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)
             return 0;
         }
         m.cap_top = std::max(m.cap_top, s.n_top_walk); m.cap_own = std::max(m.cap_own, s.n_own);
-        m.cap_leaf = std::max(m.cap_leaf, s.n_leaf_to_own_slot); m.cap_recv = std::max(m.cap_recv, (int)s.n_recv);
+        m.cap_leaf = std::max(m.cap_leaf, s.n_leaf_to_own_slot); if(!m.recv_borrowed) {m.cap_recv = std::max(m.cap_recv, (int)s.n_recv);}
         m.cap_remote = std::max(m.cap_remote, s.n_remote); m.cap_fallback = std::max(m.cap_fallback, s.fallback_count);
         m.cap_fb_l1 = std::max(m.cap_fb_l1, s.n_fb_l1); m.cap_fb_l2 = std::max(m.cap_fb_l2, s.n_fb_l2);
         const Kokkos::DefaultExecutionSpace exec;
@@ -1377,42 +1542,13 @@ static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)
             copy(m.top, s.top_walk, (size_t)s.n_top_walk * sizeof(*m.top));
             copy(m.own, s.own, (size_t)s.n_own * sizeof(*m.own));
             copy(m.leaf_to_slot, s.leaf_to_own_slot, (size_t)s.n_leaf_to_own_slot * sizeof(*m.leaf_to_slot));
-            if(s.n_recv > 0) copy(m.recv, s.recv, (size_t)s.n_recv * sizeof(*m.recv));
-        }
-        if(!reverse_same) {
-            m.n_reverse_spans = 0;
-            if(s.n_reverse_spans > m.cap_reverse_spans || s.n_reverse_l1 > m.cap_reverse_l1 ||
-               s.n_reverse_l2 > m.cap_reverse_l2) {
-                /* Reset all capacities together so their high-water marks
-                 * cannot add up beyond the snapshot budget across epochs. */
-                if(m.reverse_spans || m.reverse_l1 || m.reverse_l2) {
-                    Kokkos::fence("gx_sender_reverse_free");
-                }
-                gx_sender_free_ptr(m.reverse_spans); m.reverse_spans = nullptr; m.cap_reverse_spans = 0;
-                gx_sender_free_ptr(m.reverse_l1); m.reverse_l1 = nullptr; m.cap_reverse_l1 = 0;
-                gx_sender_free_ptr(m.reverse_l2); m.reverse_l2 = nullptr; m.cap_reverse_l2 = 0;
-            }
-            if(s.n_reverse_spans > 0 &&
-               gx_sender_grow_mirror_buffer(m.reverse_spans, m.cap_reverse_spans, s.n_reverse_spans, "gx_reverse_spans") &&
-               gx_sender_grow_mirror_buffer(m.reverse_l1, m.cap_reverse_l1, s.n_reverse_l1, "gx_reverse_l1") &&
-               gx_sender_grow_mirror_buffer(m.reverse_l2, m.cap_reverse_l2, s.n_reverse_l2, "gx_reverse_l2")) {
-                m.cap_reverse_spans = std::max(m.cap_reverse_spans, s.n_reverse_spans);
-                m.cap_reverse_l1 = std::max(m.cap_reverse_l1, s.n_reverse_l1);
-                m.cap_reverse_l2 = std::max(m.cap_reverse_l2, s.n_reverse_l2);
-                copy(m.reverse_spans, s.reverse_spans, (size_t)s.n_reverse_spans * sizeof(*m.reverse_spans));
-                copy(m.reverse_l1, s.reverse_l1, (size_t)s.n_reverse_l1 * sizeof(*m.reverse_l1));
-                copy(m.reverse_l2, s.reverse_l2, (size_t)s.n_reverse_l2 * sizeof(*m.reverse_l2));
-                m.n_reverse_spans = s.n_reverse_spans;
-            } else {
-                gx_sender_free_ptr(m.reverse_spans); m.reverse_spans = nullptr; m.cap_reverse_spans = 0;
-                gx_sender_free_ptr(m.reverse_l1); m.reverse_l1 = nullptr; m.cap_reverse_l1 = 0;
-                gx_sender_free_ptr(m.reverse_l2); m.reverse_l2 = nullptr; m.cap_reverse_l2 = 0;
-            }
+            if(!m.recv_borrowed && s.n_recv > 0) copy(m.recv, s.recv, (size_t)s.n_recv * sizeof(*m.recv));
         }
         copy(m.remote, s.remote, (size_t)s.n_remote * sizeof(*m.remote));
         if(s.fallback_count > 0) copy(m.fallback_leaves, s.fallback_leaves, (size_t)s.fallback_count * sizeof(*m.fallback_leaves));
         if(s.n_fb_l1 > 0) copy(m.fb_l1, s.fb_l1, (size_t)s.n_fb_l1 * sizeof(*m.fb_l1));
         if(s.n_fb_l2 > 0) copy(m.fb_l2, s.fb_l2, (size_t)s.n_fb_l2 * sizeof(*m.fb_l2));
+        if(!reverse_same) {gx_sender_build_reverse_index(m, s, exec);}
         exec.fence("gx_sender_mirror_upload");
     } catch(...) {
         gx_sender_mirror_release();
