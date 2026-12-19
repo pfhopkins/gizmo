@@ -8446,7 +8446,9 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
             settle();
         }
         if(A.steps_done != 2) {fail("A step 2 done");}
-        if(g_stat_train_chain_inits != inits_after_first || A.base_published_gen != parent_gen || adam_t0 != 0u ||
+        /* exactly one more chain init since A's first chunk: B's own chain (A is never re-initialized) */
+        if(g_stat_train_chain_inits != inits_after_first + 1 || !Bs.chain_initialized ||
+           A.base_published_gen != parent_gen || adam_t0 != 0u ||
            g_gen_slots[gsa].work_adam_t != 2u) {
             printf("EPOCH1_SPLIT_DAG FAIL chain continuity inits=%lld/%lld parent=%llu/%llu adam_t=%u->%u\n",
                    g_stat_train_chain_inits, inits_after_first, (unsigned long long)A.base_published_gen,
