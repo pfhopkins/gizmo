@@ -445,6 +445,7 @@ void merge_and_split_particles(void)
          * lists, which are intact here (this runs before the re-sequencing), not from a scan of every
          * local element. The visit order is grouped by timebin; that changes which of several possible
          * partners is claimed first, which carries no meaning here. */
+        step_sync_legacy_timebin_links();
         std::vector<int> ms_active;
         for(int bin = 0; bin < TIMEBINS; bin++) {if(TimeBinActive[bin]) {for(int ip = FirstInTimeBin[bin]; ip >= 0; ip = NextInTimeBin[ip]) {ms_active.push_back(ip);}}}
         const int ms_num_active = (int) ms_active.size();

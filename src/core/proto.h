@@ -170,8 +170,10 @@ void make_list_of_active_particles(bool prefer_host = false);
 bool step_drift_candidates(integertime time);
 bool step_publish_active();
 // Returns true when reconstruction must also build the active list on the host.
+bool step_rebuild_timebins_device(int chunks);
 bool step_rebuild_timebin_membership(bool prefer_host);
 void step_timebin_layout_published(bool storage_only = false);
+void step_discard_timebins_for_layout_change();
 void step_sync_legacy_timebin_links();
 void step_timebins_host_edit();
 bool step_prepare_timestep_membership();
@@ -1209,19 +1211,6 @@ struct GpuDeadMeta {
     short timebin;
     int   star_idx;
 };
-struct GpuTimeBinRec {
-    short       timebin;
-    short       type;
-    signed char mass_pos;
-#ifdef GALSF
-    double      sfr;
-#endif
-#ifdef SINK_PARTICLES
-    double      sink_mass;
-    double      sink_dynmass;
-    double      sink_mdot;
-#endif
-};
 int  gpu_domain_move_records(const int *dst, const int *src, int n_moves, int with_cells, bool direct = false, bool cells_only = false); /* 1=done, 0=declined unmutated, -1=post-launch error */
 int  gpu_domain_swap_records(const int *a, const int *b, int n_swaps, int with_cells);     /* 1=done, 0=declined unmutated, -1=post-launch error */
 int  gpu_domain_move_records_two_phase(const int *gas_dst, const int *gas_src, int n_gas_moves,
@@ -1232,14 +1221,10 @@ int  gpu_domain_rearrange_scan_dead(int n, int ngas, int *first_bad_out,
                                     long long *n_dead_gas_out, long long *n_dead_nongas_out);
 int  gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *meta_out,
                                       int max_meta, int *n_meta_out);
-int  gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out);
 int  gpu_domain_filter_active_gas(const int *cand, int n_cand, int *gas_out, int *n_gas_out, bool *all_gas_eligible);
 int  gpu_domain_extract_ghost_wakeups(int num_local, int num_ghosts, int **out_g, int **out_w, int *out_count);
 int  gpu_domain_apply_home_wakeups(const int *home_idx, const int *val, int n);
 int  gpu_domain_move_range(int dst_start, int src_start, int n, bool direct = false);                     /* P[dst_start+i] = P[src_start+i], ranges disjoint */
-int  gpu_domain_timebin_compact(int n, uint16_t **tags_out, double *sfr_by_bin,
-                                double *sink_mass_by_bin, double *sink_dynmass_by_bin,
-                                double *sink_mdot_by_bin, double *sink_medd_by_bin);
 int  gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out);
 #ifdef SINK_PARTICLES
 int  gpu_domain_zero_swallow_id(int n);

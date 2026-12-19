@@ -28,6 +28,15 @@
 #endif
 #define DOMAIN_COST_FUNCTION GIZMO_GPU_FUNCTION inline
 
+DOMAIN_COST_FUNCTION void domain_clear_work_history_core(int i, particle_data *p, gas_cell_data *cells)
+{
+    p[i].GravWork = 0; p[i].MinGravWorkBin = -1;
+#if defined(GALSF) && !defined(CHIMES)
+    p[i].ExtraWorkEstimate = 0; p[i].MinExtraWorkBin = -1;
+#endif
+    if(p[i].Type == 0) {cells[i].HydroWorkEstimate = 0; cells[i].MinHydroWorkBin = -1;}
+}
+
 /* Per-particle inputs of the domain costing, gathered once per decomposition (32 bytes). */
 struct domain_particle_record
 {

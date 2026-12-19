@@ -832,6 +832,14 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
 
 /* The list and drift mask may live in HIPSpace. The device reads the current
  * refinement centers through this translation unit's All mirror. */
+extern "C" bool gpu_force_kick_preflight_drift_table(void)
+{
+    if(drift_kick_table_dev_ || !All.ComovingIntegrationOn) {return true;}
+    if(!gizmo_gpu_let_hbm_fits(2u * (size_t)DRIFT_TABLE_LENGTH * sizeof(double))) {return false;}
+    DriftKickTableView table;
+    return drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &table, false) == 0;
+}
+
 extern "C" int gpu_device_node_list_bring_current_device(const int *list, int n, integertime time1,
                                                         unsigned char *drifted, bool certified, bool &canonical_apply_started)
 {

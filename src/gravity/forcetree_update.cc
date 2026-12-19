@@ -7,6 +7,7 @@
 #include <time.h>
 #include <cstring>
 #include <cstdint>
+#include <climits>
 #include <algorithm>
 #include <new>
 #include <vector>
@@ -1380,7 +1381,7 @@ void gravity_flush_pending_motion_bounds(void)
     gravity_clear_pending_motion_bounds();
 }
 
-void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
+void force_finish_kick_nodes(bool apply, bool device_source, bool sort_device_send)
 {
   int i, no, ta, totDomainNumChanged;
   int *counts, *offset_dp;
@@ -1396,11 +1397,23 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
    * totDomainNumChanged==0 every rank's payload is empty, so all that work is
    * mathematically a no-op; the early-out is exact, and symmetric across ranks
    * (totDomainNumChanged is the same global sum on every rank). */
-  MPI_Allgather(&DomainNumChanged, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
+  // A negative encoded count is also a veto on the device-buffer collective.
+  // This advertises the route even on ranks that have no local payload.
+  const int announced = gpu_force_kick_direct_candidate(apply, device_source, DomainNumChanged)
+                            ? DomainNumChanged : ~DomainNumChanged;
+  MPI_Allgather(&announced, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
 
-  for(ta = 0, totDomainNumChanged = 0; ta < NTask; ta++)
-    totDomainNumChanged += counts[ta];
-
+  bool direct = true;
+  long long total = 0;
+  for(ta = 0; ta < NTask; ++ta)
+    {
+      if(counts[ta] < 0) {direct = false; counts[ta] = ~counts[ta];}
+      if(total > INT_MAX) {gizmo_fatal_fast_exit(929703, "kick record displacement overflow");}
+      offset_dp[ta] = (int) total;
+      total += counts[ta];
+    }
+  if(total > INT_MAX) {gizmo_fatal_fast_exit(929703, "kick record count overflow");}
+  totDomainNumChanged = (int) total;
 
   if(totDomainNumChanged == 0)
     {   /* no rank changed a top-level node: nothing to pack/exchange/apply */
@@ -1408,6 +1421,18 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
       myfree(counts);
       return;
     }
+
+  constexpr int direct_min_records = 256;
+  if(direct && totDomainNumChanged >= direct_min_records &&
+     (size_t)totDomainNumChanged <= INT_MAX / sizeof(DomainKickPacked) &&
+     gpu_force_kick_exchange_device(DomainNumChanged, totDomainNumChanged, counts, offset_dp, sort_device_send))
+    {
+      myfree(offset_dp);
+      myfree(counts);
+      return;
+    }
+  const DomainKickPacked *rec_loc = device_source && DomainNumChanged > 0
+    ? gpu_force_kick_stage_send(DomainNumChanged, sort_device_send) : nullptr;
 
   /* Packed single-Allgatherv path: pack each changed node's fields into one
    * contiguous record and exchange in ONE collective instead of 2-5 separate
@@ -1452,10 +1477,6 @@ void force_finish_kick_nodes(const DomainKickPacked *rec_loc, bool apply)
     }
     const DomainKickPacked empty_record{};
     if(!rec_loc) {rec_loc = &empty_record;}
-    /* element offsets for the fixed-size records */
-    offset_dp[0] = 0;
-    for(ta = 1; ta < NTask; ta++)
-      offset_dp[ta] = offset_dp[ta - 1] + counts[ta - 1];
     PRINT_STATUS(" ..exchanged kick momenta for %d top-level nodes out of %d", totDomainNumChanged, NTopleaves);
     struct DomainKickPacked *rec_all = (struct DomainKickPacked *)
         mymalloc("fut_rec_all", (size_t) totDomainNumChanged * sizeof(struct DomainKickPacked));
