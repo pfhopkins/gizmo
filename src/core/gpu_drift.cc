@@ -1795,41 +1795,61 @@ void step_materialize_active()
 
 static bool step_publish_active_impl(const int *rebuild_ranks)
 {
+    if(!step_device_available()) {return false;}
     const auto pre_layout = particle_arena::layout_stamp();
     const bool reused_candidates = (candidate_time == All.Ti_Current
         && candidate_layout.generation == pre_layout.generation);
-    if(!step_device_available() || !collect_step_candidates(All.Ti_Current) ||
-       !next_force.reserve(next_drift.count, "step_next_force")) {return false;}
-    const int count = next_drift.count;
-    const int *input = next_drift.ids;
-    int *output = next_force.ids;
-    const auto *p = P;
+    const bool host_bins = !rebuild_ranks && gizmo_gpu_memory_is_host_coherent() &&
+        !membership_current() && !bin_links_dirty;
     int positive_mass = 0;
     bool scan_ok = true;
-    if(count) {
-        Kokkos::parallel_scan("step_select_positive_mass", count, KOKKOS_LAMBDA(int k, int &sum, bool final) {
-            const int i = input[k];
-            const bool positive = rebuild_ranks ?
-                ((rebuild_ranks[i] / (bin_tile_size * bin_key_stride)) & bin_positive_flag) != 0 : p[i].Mass > 0;
-            if(positive) {
-                if(final) {output[sum] = i;}
-                ++sum;
+    if(host_bins) {
+        // Publish the current active IDs without importing every host bin.
+        // Source operations can require this view after changing particle slots.
+        try {
+            ActiveParticleList.reserve(bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS]);
+            make_list_of_active_particles(/*prefer_host=*/true);
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7726, "could not rebuild the host active list",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return false;
+        }
+        positive_mass = int(ActiveParticleList.size());
+        if(!next_force.reserve(positive_mass, "step_next_force") ||
+           (positive_mass && !gizmo_gpu_copy_to_device_staged(next_force.ids, ActiveParticleList.data(),
+                                                              size_t(positive_mass) * sizeof(int)))) {return false;}
+    } else {
+        if(!collect_step_candidates(All.Ti_Current) ||
+           !next_force.reserve(next_drift.count, "step_next_force")) {return false;}
+        const int count = next_drift.count;
+        const int *input = next_drift.ids;
+        int *output = next_force.ids;
+        const auto *p = P;
+        if(count) {
+            Kokkos::parallel_scan("step_select_positive_mass", count, KOKKOS_LAMBDA(int k, int &sum, bool final) {
+                const int i = input[k];
+                const bool positive = rebuild_ranks ?
+                    ((rebuild_ranks[i] / (bin_tile_size * bin_key_stride)) & bin_positive_flag) != 0 : p[i].Mass > 0;
+                if(positive) {
+                    if(final) {output[sum] = i;}
+                    ++sum;
+                }
+            }, positive_mass);
+            if(gizmo_gpu_check_last_error("step_select_positive_mass", count)) {
+                gizmo_request_controlled_stop(7726, "active list construction failed", __FILE__, __LINE__, __FUNCTION__);
+                positive_mass = 0;
+                scan_ok = false;
             }
-        }, positive_mass);
-        if(gizmo_gpu_check_last_error("step_select_positive_mass", count)) {
-            gizmo_request_controlled_stop(7726, "active list construction failed", __FILE__, __LINE__, __FUNCTION__);
-            positive_mass = 0;
-            scan_ok = false;
         }
     }
     next_force.count = positive_mass;
     std::swap(next_force, current_kick);
     active_layout = particle_arena::layout_stamp();
     active_on_device = true;
-    active_on_host = false;
+    active_on_host = host_bins;
     published_active_time = All.Ti_Current;
     published_active_step = All.NumCurrentTiStep;
-    active_drifted_current = scan_ok && reused_candidates
+    active_drifted_current = !host_bins && scan_ok && reused_candidates
         && drifted_candidates_time == All.Ti_Current
         && drifted_candidates_step == All.NumCurrentTiStep
         && drifted_candidates_layout.generation == active_layout.generation;
