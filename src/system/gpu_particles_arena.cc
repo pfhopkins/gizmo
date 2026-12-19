@@ -1353,6 +1353,56 @@ static size_t device_deferral_rank_hbm_bytes(size_t tot_b)
     const int ranks_per_gpu = std::max(1, (node_ranks + n_devs - 1) / n_devs);
     return tot_b / (size_t)ranks_per_gpu;
 }
+
+/* Device memory snapshot for the background-training deferral checks. The driver's free-memory query
+ * costs ~0.4 ms per call on GB200 (more than the training quantum it guards), so it is taken at most
+ * once per step: the synchronized step-boundary drain marks it stale, and the first check of the next
+ * step that needs it (only while background work is admitted or running) retakes it together with the
+ * bytes this allocator had issued. Later checks subtract any growth of those issued bytes and every byte
+ * currently held by deferred frees (already counted once if deferred before the snapshot: conservative). */
+static size_t g_hr_snap_free_b   = 0;
+static size_t g_hr_snap_tot_b    = 0;
+static size_t g_hr_snap_rank_hbm = 0;
+static size_t g_hr_snap_issued_b = 0;
+static int    g_hr_snap_valid    = 0;
+
+static size_t device_issued_bytes_locked(void)
+{
+    return g_device_large_issued_bytes + g_shared_issued_bytes + g_device_cache_issued_bytes;
+}
+
+static void device_headroom_snapshot_refresh(void)
+{
+    size_t free_b = 0, tot_b = 0;
+    const int ok = (gizmo_gpu_device_memory(&free_b, &tot_b) != 0 && tot_b > 0) ? 1 : 0;
+    const size_t rank_hbm = ok ? device_deferral_rank_hbm_bytes(tot_b) : 0u;
+    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+    g_hr_snap_valid    = ok;
+    g_hr_snap_free_b   = free_b;
+    g_hr_snap_tot_b    = tot_b;
+    g_hr_snap_rank_hbm = rank_hbm;
+    g_hr_snap_issued_b = device_issued_bytes_locked();
+}
+
+/* Current (free, total, per-rank share) estimate; false if no device snapshot can be taken. */
+static bool device_headroom_values(size_t *free_b, size_t *tot_b, size_t *rank_hbm)
+{
+    int valid = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        valid = g_hr_snap_valid;
+    }
+    if(!valid) {device_headroom_snapshot_refresh();}
+    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+    if(!g_hr_snap_valid) {return false;}
+    const size_t issued_now = device_issued_bytes_locked();
+    const size_t grown_b    = (issued_now > g_hr_snap_issued_b) ? (issued_now - g_hr_snap_issued_b) : 0u;
+    const size_t held_b     = grown_b + g_device_deferred_bytes;
+    *free_b   = (g_hr_snap_free_b > held_b) ? (g_hr_snap_free_b - held_b) : 0u;
+    *tot_b    = g_hr_snap_tot_b;
+    *rank_hbm = g_hr_snap_rank_hbm;
+    return true;
+}
 static bool device_try_defer_free_locked(void *ptr, size_t blk_bytes,
                                          size_t rank_hbm, size_t cur_cap)
 {
@@ -1432,10 +1482,9 @@ extern "C" void gizmo_gpu_free_shared(void *ptr)
     }
 #ifdef ML_NEURAL_POTENTIAL
     if(was_tracked && ml_engine_bg_stream_is_busy()) {
-        size_t free_b = 0, tot_b = 0;
-        const bool have_mem = (gizmo_gpu_device_memory(&free_b, &tot_b) != 0 && tot_b > 0);
+        size_t free_b = 0, tot_b = 0, rank_hbm = 0;
+        const bool have_mem = device_headroom_values(&free_b, &tot_b, &rank_hbm);
         if(have_mem) {
-            const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
             const size_t cur_cap = (free_b > (tot_b / 8u)) ? std::min(rank_hbm / 4u, free_b / 2u) : 0u;
             bool deferred = false;
             {
@@ -1510,6 +1559,7 @@ extern "C" void gizmo_gpu_device_deferred_drain_if_idle(void)
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         g_device_reserved_deferral_cap = 0;
+        g_hr_snap_valid = 0; /* new step: the next headroom check retakes the device snapshot */
         if(g_device_deferred_frees.empty() && g_shared_deferred_frees.empty()) {return;}
         local_deferred.swap(g_device_deferred_frees);
         local_shared_deferred.swap(g_shared_deferred_frees);
@@ -1601,9 +1651,8 @@ static inline size_t sat_add_size(size_t a, size_t b)
 extern "C" int gizmo_gpu_device_has_deferral_headroom(void)
 {
 #if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
-    size_t free_b = 0, tot_b = 0;
-    if(gizmo_gpu_device_memory(&free_b, &tot_b) == 0 || tot_b == 0) {return 0;}
-    const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
+    size_t free_b = 0, tot_b = 0, rank_hbm = 0;
+    if(!device_headroom_values(&free_b, &tot_b, &rank_hbm)) {return 0;}
     size_t cold_growth_b = 0u, cold_retire_b = 0u;
     nlr_mode_d_workspace_growth_bounds(&cold_growth_b, &cold_retire_b);
     std::lock_guard<std::mutex> guard(g_device_cache_mutex);
@@ -1808,10 +1857,9 @@ static void gizmo_gpu_free_device_impl(void *ptr, int do_fence)
         }
         if(was_large && ml_engine_bg_stream_is_busy()) {
             if(do_fence && !fenced_fg) {gizmo_gpu_fence_foreground(); fenced_fg = true;}
-            size_t free_b = 0, tot_b = 0;
-            const bool have_mem = (gizmo_gpu_device_memory(&free_b, &tot_b) != 0 && tot_b > 0);
+            size_t free_b = 0, tot_b = 0, rank_hbm = 0;
+            const bool have_mem = device_headroom_values(&free_b, &tot_b, &rank_hbm);
             if(have_mem) {
-                const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
                 const size_t cur_cap = (free_b > (tot_b / 8u)) ? std::min(rank_hbm / 4u, free_b / 2u) : 0u;
                 bool deferred = false;
                 {
