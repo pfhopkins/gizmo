@@ -186,9 +186,18 @@ KOKKOS_INLINE_FUNCTION double return_cosmic_ray_anisotropic_closure_function_thr
 #if defined(CRFLUID_ALT_RSOL_FORM)
     double v_eff_cr = CRFLUID_REDUCED_C_CODE(k_CRegy); // universal reduction factor
 #else
-    double kappa=cell[target].CosmicRayDiffusionCoeff[k_CRegy], Lgrad_inv=cell[target].Gradients.CosmicRayPressure[k_CRegy].norm_sq();
-    Lgrad_inv = (sqrt(Lgrad_inv) / Get_Gas_CosmicRayPressure(target, k_CRegy, cell)) / All.cf_atime;
-    double v_eff_cr = DMIN(DMAX(CRFLUID_REDUCED_C_CODE(k_CRegy) , kappa*Lgrad_inv) , C_LIGHT_CODE); // more complicated factor b/c transport not universally slowed-down
+    const double pressure = Get_Gas_CosmicRayPressure(target, k_CRegy, cell);
+    const double grad_sq = cell[target].Gradients.CosmicRayPressure[k_CRegy].norm_sq();
+    double v_eff_cr = DMIN(CRFLUID_REDUCED_C_CODE(k_CRegy), C_LIGHT_CODE);
+    if(pressure > 0 && grad_sq > 0) {
+        const double inv_length = (sqrt(grad_sq) / pressure) / All.cf_atime;
+        const double kappa = cell[target].CosmicRayDiffusionCoeff[k_CRegy];
+        /* A wave-free bin has infinite diffusivity. It reaches the light speed
+         * cap for a nonzero gradient, with no diffusive speed at zero gradient. */
+        if(inv_length > 0 && kappa > 0) {
+            v_eff_cr = DMIN(DMAX(v_eff_cr, kappa*inv_length), C_LIGHT_CODE);
+        }
+    }
 #endif
     ecrv=ecr*v_eff_cr; f=fluxmag2/(ecrv*ecrv); mu1_2=DMAX(0,DMIN(1,f));
     if(!isfinite(mu1_2) || fluxmag2 < MIN_REAL_NUMBER || ecrv < MIN_REAL_NUMBER || !isfinite(f) || f < MIN_REAL_NUMBER || !isfinite(ecrv) || !isfinite(fluxmag2)) {mu1_2=0;} else {if(isfinite(f) && f > 1) {mu1_2=1;}} // safety checks for initialization where may have 0's, etc.
@@ -2478,7 +2487,10 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
     for(k=0;k<2;k++) {if(mode==0) {cell[i].CosmicRayAlfvenEnergy[k_CRegy][k]=eA[k];} else {cell[i].CosmicRayAlfvenEnergyPred[k_CRegy][k]=eA[k];}} // Alfven energy
     {Vec3<double> flux_out = bhat*f_CR; if(mode==0) {for(k=0;k<3;k++) {cell[i].CosmicRayFlux[k_CRegy][k]=flux_out[k];}} else {for(k=0;k<3;k++) {cell[i].CosmicRayFluxPred[k_CRegy][k]=flux_out[k];}}} // assign to flux vector
     if(mode==0) {cell[i].InternalEnergy+=thermal_heating/pp[i].Mass;} else {cell[i].InternalEnergyPred+=thermal_heating/pp[i].Mass;} // heating term from damping
-    cell[i].CosmicRayDiffusionCoeff[k_CRegy] = 1. / (fac_Omega*((eA[0]+eA[1])/E_B)/(clight_code*clight_code)); // effective diffusion coefficient in code units
+    const double inv_kappa = fac_Omega*((eA[0]+eA[1])/E_B)/(clight_code*clight_code);
+    /* Damping can exhaust the waves even after the stiffness solver's wave floor.
+     * Infinite diffusivity represents exactly zero scattering in that limit. */
+    cell[i].CosmicRayDiffusionCoeff[k_CRegy] = inv_kappa == 0 ? HUGE_VAL : 1. / inv_kappa;
 
 
     } // complete loop over CR bins

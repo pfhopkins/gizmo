@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <stddef.h>
+#include <limits>
 #include <vector>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -1380,7 +1381,18 @@ static int fill_write_rows(enum iofields blocknr, int *startindex, int pc, int t
             for(n = 0; n < pc && pindex < row_end; pindex++)
                 if(Prow[pindex].Type == type)
                 {
-                    for(k=0;k<N_CR_PARTICLE_BINS;k++) {fp[k] = (MyOutputFloat) Crow[pindex].CosmicRayDiffusionCoeff[k];}
+                    for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+                        const MyFloat kappa = Crow[pindex].CosmicRayDiffusionCoeff[k];
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                        /* Saturate this diagnostic at the largest value its snapshot type can
+                         * store, including the zero-scattering limit. The evolved state keeps
+                         * its native precision and uses no cap from the output type. */
+                        const MyOutputFloat max_output = std::numeric_limits<MyOutputFloat>::max();
+                        fp[k] = (kappa > max_output) ? max_output : (MyOutputFloat) kappa;
+#else
+                        fp[k] = (MyOutputFloat) kappa;
+#endif
+                    }
                     fp += N_CR_PARTICLE_BINS;
                     n++;
                 }
