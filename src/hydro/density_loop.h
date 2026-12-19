@@ -56,6 +56,7 @@
  * accessors; misordered includes must compile-fail loudly, not silently
  * resolve to host-only `inline`. Same convention as neighbor_loop_runner.h. */
 
+#include <cfloat>
 #include <vector>
 
 /* Shared host+device power helpers for NUMDIMS-dependent density normalization (single source of truth
@@ -109,6 +110,28 @@ struct DensityNvtCache {
     MyFloat face_closure_error;  /* populated when !HYDRO_KERNEL_SURFACE_VOLCORR */
 };
 
+/* The moment is a sum of weighted outer products. Test its LDL^T pivots
+ * against roundoff before using the cofactor inverse: a cancellation-dominated
+ * determinant and cofactors can otherwise give a small apparent condition number. */
+KOKKOS_INLINE_FUNCTION static bool density_moment_has_full_rank(const Mat3<double> &moment, double trace)
+{
+    const double roundoff = 16.0 * DBL_EPSILON * trace;
+    const double first_pivot = moment[0][0];
+    if (!(first_pivot > roundoff)) { return false; }
+#if (NUMDIMS >= 2)
+    const double first_y = moment[1][0] / first_pivot;
+    const double second_pivot = moment[1][1] - first_y * moment[1][0];
+    if (!(second_pivot > roundoff)) { return false; }
+#endif
+#if (NUMDIMS == 3)
+    const double first_z = moment[2][0] / first_pivot;
+    const double yz = moment[2][1] - first_z * moment[1][0];
+    const double third_pivot = (moment[2][2] - first_z * moment[2][0]) - yz * (yz / second_pivot);
+    if (!(third_pivot > roundoff)) { return false; }
+#endif
+    return true;
+}
+
 /* Single-source-of-truth NV_T conditioning, 3x3 inversion, and non-volcorr FaceClosureError
  * shared by DensitySpec::after_iter_body (device & host) and density_finalize_post_runner.
  * Returns 1 on successful conditioning, 0 on conditioning failure. */
@@ -124,7 +147,7 @@ KOKKOS_INLINE_FUNCTION static int density_compute_nvt_and_closure(
     const double h_ndims = density_pow_ndims(h);
     const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
     const double dimensional_NV_T_normalizer = density_pow_2_minus_ndims(h);
-    double NV_T_local[3][3];
+    Mat3<double> NV_T_local{};
     for (int k1 = 0; k1 < 3; ++k1) {
         for (int k2 = 0; k2 < 3; ++k2) {
             NV_T_local[k1][k2] = (double)raw_NV_T[k1][k2] / dimensional_NV_T_normalizer;
@@ -134,21 +157,21 @@ KOKKOS_INLINE_FUNCTION static int density_compute_nvt_and_closure(
     const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
     if (trace_initial_out) { *trace_initial_out = trace_initial; }
     double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
-    double Tinv[3][3] = {};
+    Mat3<double> Tinv{};
     double ConditionNumber = 0.0;
     int conditioned = 0;
-    for (int cond_iter = 0; cond_iter < 200; ++cond_iter) {
-        ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-        if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; break; }
-        if (!(conditioning_term_to_add > 0) || !isfinite(conditioning_term_to_add)) { break; }
+    for (int cond_iter = 0; cond_iter <= 200; ++cond_iter) {
+        /* With only a self-pair the moment is zero. Preserve the empty-stencil
+         * inverse convention so the neighbor iteration can increase h. */
+        if (trace_initial == 0.0 || density_moment_has_full_rank(NV_T_local, trace_initial)) {
+            ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
+            if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; break; }
+        }
+        if (cond_iter == 200 || !(conditioning_term_to_add > 0) || !isfinite(conditioning_term_to_add)) { break; }
         for (int k1 = 0; k1 < NUMDIMS; ++k1) {
             NV_T_local[k1][k1] += conditioning_term_to_add;
         }
         conditioning_term_to_add *= 1.2;
-    }
-    if (!conditioned) {
-        ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-        if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; }
     }
     if (!conditioned) {
         for (int k1 = 0; k1 < 3; ++k1) { for (int k2 = 0; k2 < 3; ++k2) { Tinv_scaled_out[k1][k2] = 0.0; } }
@@ -163,7 +186,9 @@ KOKKOS_INLINE_FUNCTION static int density_compute_nvt_and_closure(
     }
     if (cond_num_out) { *cond_num_out = ConditionNumber; }
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
-    if (face_closure_out) {
+    if (face_closure_out && trace_initial == 0.0) {
+        *face_closure_out = 0.0;
+    } else if (face_closure_out) {
         const double trace_raw_NV_T = (double)raw_NV_T[0][0] + (double)raw_NV_T[1][1] + (double)raw_NV_T[2][2];
         const double dx_i = sqrt(V_i * trace_raw_NV_T);
         const double face_in[3] = { (double)face_weights[0], (double)face_weights[1], (double)face_weights[2] };
