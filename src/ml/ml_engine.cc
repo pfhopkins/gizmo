@@ -2154,38 +2154,8 @@ bool ml_engine_init_runtime(void)
     return ml_engine_alloc_generic_pools();
 }
 
-/* One-launch replay of a background TRAIN quantum (CUDA): a quantum of 1..ML_TRAIN_GRAPH_MAX_STEPS whole
- * optimizer steps (grad + optimizer kernels per step) is captured once per (slot, steps, n_train, teams,
- * stride) and replayed with cudaGraphLaunch, cutting the host launch cost on the hook's critical path. The
- * per-step Adam bias corrections are computed on the host exactly as in the direct path and read by the
- * replayed kernels from a pinned per-slot buffer (identical arithmetic in both paths). */
-constexpr int ML_TRAIN_GRAPH_MAX_STEPS = 8;
-static Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> g_gen_train_bc; /* [slot][step][2] */
-#if defined(KOKKOS_ENABLE_CUDA)
-struct MlTrainGraph {
-    bool            valid = false;
-    int             n_train = 0, n_teams = 0, stride = 0;
-    cudaGraphExec_t exec = nullptr;
-};
-static MlTrainGraph g_train_graph[ML_MAX_SLOTS_TOTAL][ML_TRAIN_GRAPH_MAX_STEPS];
-static bool         g_train_graphs_enabled = true;
-static long long    g_stat_train_graph_captures = 0, g_stat_train_graph_replays = 0;
-static void ml_train_graphs_destroy(void)
-{
-    for(int s = 0; s < ML_MAX_SLOTS_TOTAL; s++) {
-        for(int k = 0; k < ML_TRAIN_GRAPH_MAX_STEPS; k++) {
-            MlTrainGraph &G = g_train_graph[s][k];
-            if(G.valid && G.exec) {(void)cudaGraphExecDestroy(G.exec);}
-            G = MlTrainGraph{};
-        }
-    }
-}
-#else
-static void ml_train_graphs_destroy(void) {}
-#endif
 
-/* Optimizer update of one parameter from the per-team gradient rows (shared by the direct and the
- * graph-replayed TRAIN paths so both run identical arithmetic). */
+/* Optimizer update of one parameter from the per-team gradient rows. */
 template <class VG, class VW>
 KOKKOS_INLINE_FUNCTION static void ml_opt_update_param(const int p, const VG &d_pgrad, const VW &d_wp, const VW &d_wm,
                                                        const VW &d_wv, const int n_teams, const int n_p, const int p_off,
@@ -2263,7 +2233,6 @@ bool ml_engine_alloc_generic_pools(void)
         g_gen_d_pub_m.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_pub_m");
         g_gen_d_pub_v.ensure_exact(S * ML_MAX_ONLINE_PARAMS, "ml_gen_d_pub_v");
         g_gen_d_team_pgrad.ensure_exact(ML_ENGINE_N_TEAMS * ML_ENGINE_PGRAD_MULT * ML_MAX_ONLINE_PARAMS, "ml_gen_d_team_pgrad");
-        g_gen_train_bc = Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>("ml_gen_train_bc", (size_t)S * 2u * ML_TRAIN_GRAPH_MAX_STEPS);
         g_gen_d_samples.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE * max_stride, "ml_gen_d_samples");
         g_gen_d_keys.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_keys");
         g_gen_d_groups.ensure_exact(S * 2 * ML_MAX_SAMPLES_PER_SLICE, "ml_gen_d_groups");
@@ -2402,8 +2371,6 @@ void ml_engine_release_generic_pools(void)
     g_gen_d_pub_m.release();
     g_gen_d_pub_v.release();
     g_gen_d_team_pgrad.release();
-    ml_train_graphs_destroy();   /* captured graphs hold the pointers being released */
-    g_gen_train_bc = Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>();
     g_gen_d_samples.release();
     g_gen_d_keys.release();
     g_gen_d_groups.release();
@@ -3792,6 +3759,7 @@ struct MlDagSlot
     int          owner_refusals = 0;  /* consecutive refusals while owning d_pgrad mid-step */
     int          geo_teams_limit = 0; /* team limit step_rows/step_teams were derived for (re-derived while rows_done == 0) */
     int          cost_refusals = 0;   /* consecutive cost refusals of a measured slot (stale-estimate recovery) */
+    int          freeze_defers = 0;   /* FREEZE readiness seen outside a host-waiting window (starvation guard) */
     bool         chain_initialized = false; /* weights/optimizer/parent generation taken for this chain */
     double       est_step_ms = -1.0;  /* per-slot GPU cost of one whole step (excl. fixed); < 0 = use global */
     double       est_row_ms = -1.0;   /* per-slot GPU cost per row of a split chunk, launch overhead included; < 0 = unmeasured */
@@ -3856,6 +3824,7 @@ static void ml_dag_arm_chain(MlDagSlot &ds, int op_id, int slot_id, uint64_t tok
     ds.owner_refusals     = 0;
     ds.geo_teams_limit    = 0;
     ds.cost_refusals      = 0;
+    ds.freeze_defers      = 0;
     ds.chain_initialized  = false;
     ds.base_published_gen = 0;
     ds.last_val_med       = 1.0e30;
@@ -4621,6 +4590,16 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                     if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;} /* a whole step after all */
                 }
             } else if(stg == ML_DAG_FREEZE) {
+                /* FREEZE is the host-heavy stage (sample sort/split + staging copy, ~0.1 ms host on GB200):
+                 * it runs where the host is already waiting (the gravity-wait hook, a rank that finished
+                 * and blocks in the all-reduce), never in windows where the host thread itself is the
+                 * critical path (domain decomposition, LET pack, timestep, Mode B host loops). A slot that
+                 * has seen 64 such deferrals (e.g. a single-rank run, where the wait hook never fires) may
+                 * freeze in any window. */
+                if(phase_id != ML_IDLE_PHASE_TREEWAIT && cand.freeze_defers < 64) {
+                    cand.freeze_defers++;
+                    continue;
+                }
                 /* Non-subdivisible one-shot stage: bounded above by 0.50 ms AND 50% of the measured
                  * idle window so full 4,096-sample slices (~0.225 ms) remain dispatchable in ms-scale windows
                  * while short sub-millisecond windows never admit an oversized freeze. */
@@ -5079,7 +5058,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
         /* 3b. Non-explicit DAG budget & deferral headroom gate test (Codex S0-06 P1-2/4): verify
          *     insufficient-budget refusal, deferral-headroom refusal, and positive-budget clamping. */
         {
-            const int ph = ML_IDLE_PHASE_TIMESTEP;
+            const int ph = ML_IDLE_PHASE_TREEWAIT; /* a host-waiting window: every stage is admissible */
             double saved_dur[ML_PHASE_HIST];
             for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
             const int saved_cnt = g_phase_dur_cnt[ph];
@@ -5133,11 +5112,11 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
         }
 
         /* 4. Drive remaining op0 stages (remaining TRAIN_QUANTUM, VALIDATE, PUBLISH) + coalesced FREEZE
-         *    on non-explicit ML_IDLE_PHASE_TIMESTEP while an intentionally delayed ~6 ms GPU kernel is
+         *    on non-explicit ML_IDLE_PHASE_TREEWAIT while an intentionally delayed ~6 ms GPU kernel is
          *    pending on *g_train_space (Codex S0-06 P1-3): verify EVERY GPU DAG stage returns immediately
          *    without blocking the foreground thread, remains pending until completion, and finishes cleanly. */
         {
-            const int ph = ML_IDLE_PHASE_TIMESTEP;
+            const int ph = ML_IDLE_PHASE_TREEWAIT; /* a host-waiting window: every stage is admissible */
             double saved_dur[ML_PHASE_HIST];
             for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
             const int saved_cnt = g_phase_dur_cnt[ph];
@@ -5337,7 +5316,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
      *    committed gen 1 and cleared has_staged_publish, last_coal's warm-start TRAIN_QUANTUM
      *    MUST dispatch non-blockingly under a ~6.5 ms delay and see base_published_gen == 1! */
     if(my_rank == 0 && gs0_chk >= 0) {
-        const int ph = ML_IDLE_PHASE_TIMESTEP;
+        const int ph = ML_IDLE_PHASE_TREEWAIT; /* a host-waiting window: every stage is admissible */
         double saved_dur[ML_PHASE_HIST];
         for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
         const int saved_cnt = g_phase_dur_cnt[ph];
@@ -6654,55 +6633,6 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
     const int opt_kind = opt.opt_kind;
     const RangePolicy adam_rp(exec, 0, n_p);
     const double inv_n = 1.0 / (double)n_train;
-#if defined(KOKKOS_ENABLE_CUDA)
-    if(!split_step && apply_update && n_steps <= ML_TRAIN_GRAPH_MAX_STEPS && g_train_graphs_enabled &&
-       g_gen_train_bc.data() != nullptr) {
-        double *bc = g_gen_train_bc.data() + (size_t)gslot * 2u * ML_TRAIN_GRAPH_MAX_STEPS;
-        for(int k = 0; k < n_steps; k++) {
-            const double t_step = (double)(st.work_adam_t + 1u + (uint32_t)k);
-            bc[2 * k]     = 1.0 - pow(0.9, t_step);
-            bc[2 * k + 1] = 1.0 - pow(0.999, t_step);
-        }
-        std::atomic_thread_fence(std::memory_order_release); /* host writes precede the launch that reads them */
-        MlTrainGraph &G = g_train_graph[gslot][n_steps - 1];
-        const cudaStream_t sm = exec.cuda_stream();
-        bool ok_graph = true;
-        if(!G.valid || G.n_train != n_train || G.n_teams != n_teams || G.stride != stride) {
-            if(G.valid && G.exec) {(void)cudaGraphExecDestroy(G.exec);}
-            G = MlTrainGraph{};
-            cudaGraph_t graph = nullptr;
-            ok_graph = (cudaStreamBeginCapture(sm, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
-            if(ok_graph) {
-                for(int k = 0; k < n_steps; k++) {
-                    ml_s08_launch_team_grad_kernel(exec, n_teams, team_threads, ga);
-                    const double *bck = bc + 2 * k;
-                    Kokkos::parallel_for("ml_s08_adam_step", adam_rp, KOKKOS_LAMBDA(const int p) {
-                        ml_opt_update_param(p, d_pgrad, d_wp, d_wm, d_wv, n_teams, n_p, p_off, inv_n, gclip, lr, wd, opt_kind, bck[0], bck[1]);
-                    });
-                }
-            }
-            const cudaError_t end_st = cudaStreamEndCapture(sm, &graph);
-            cudaGraphExec_t gexec = nullptr;
-            ok_graph = ok_graph && end_st == cudaSuccess && graph != nullptr &&
-                       cudaGraphInstantiate(&gexec, graph, 0) == cudaSuccess;
-            if(graph) {(void)cudaGraphDestroy(graph);}
-            if(ok_graph) {
-                G.valid = true; G.n_train = n_train; G.n_teams = n_teams; G.stride = stride; G.exec = gexec;
-                g_stat_train_graph_captures++;
-            } else {
-                (void)cudaGetLastError();
-                g_train_graphs_enabled = false; /* capture unsupported here: keep the direct path */
-            }
-        }
-        if(ok_graph) {
-            if(cudaGraphLaunch(G.exec, sm) != cudaSuccess) {(void)cudaGetLastError(); return ML_LAUNCH_QUARANTINED;}
-            st.work_adam_t += (uint32_t)n_steps;
-            g_stat_train_graph_replays++;
-            if(sync_after) {exec.fence();}
-            return ML_LAUNCH_OK;
-        }
-    }
-#endif
     for(int step = 0; step < n_steps; step++) {
         ml_s08_launch_team_grad_kernel(exec, n_teams, team_threads, ga);
         if(!apply_update) {break;} /* split step: more row blocks follow in later quanta */
@@ -7492,10 +7422,6 @@ static void ml_engine_smoke_print_summary(void)
     MPI_Reduce(g_smoke_comp_ms, cp_sum, ML_SMOKE_N_COMP, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(g_smoke_comp_n, cn_sum, ML_SMOKE_N_COMP, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if(ThisTask == 0) {
-#if defined(KOKKOS_ENABLE_CUDA)
-        printf("ML_SMOKE_TRAIN_GRAPHS rank0: enabled=%d captures=%lld replays=%lld\n",
-               g_train_graphs_enabled ? 1 : 0, g_stat_train_graph_captures, g_stat_train_graph_replays);
-#endif
         static const char *kCp[ML_SMOKE_N_COMP] = {"wrapper_poll", "dispatch_poll", "primary_idle", "select", "headroom", "launch"};
         printf("ML_SMOKE_DISPATCH_COMPONENTS (sum ms over ranks / calls / us per call):");
         for(int c = 0; c < ML_SMOKE_N_COMP; c++) {
@@ -7873,7 +7799,7 @@ bool ml_engine_self_test_epoch1_quarantine_and_local(MPI_Comm comm)
             grps_full[(size_t)i] = (i < 512) ? 1u : 2u;
         }
         if(!ml_engine_stage_samples_host(id, 0, rec_full.data(), keys_full.data(), grps_full.data(), N_FULL, true)) {ok = 0;}
-        const int ph = ML_IDLE_PHASE_TIMESTEP;
+        const int ph = ML_IDLE_PHASE_TREEWAIT; /* a host-waiting window: every stage is admissible */
         double saved_dur[ML_PHASE_HIST];
         for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i]; g_phase_dur_ms[ph][i] = 5.0;}
         const int saved_cnt = g_phase_dur_cnt[ph];
@@ -8487,7 +8413,7 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         for(int d = 0; d < 4; d++) {rq.meta.in_min[d] = -2.0; rq.meta.in_max[d] = 2.0;}
         for(int d = 0; d < 3; d++) {rq.meta.A_coord[d][d] = 1.0;}
 
-        const int ph = ML_IDLE_PHASE_TIMESTEP;
+        const int ph = ML_IDLE_PHASE_TREEWAIT; /* a host-waiting window: every stage is admissible */
         double saved_dur[ML_PHASE_HIST];
         for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
         const int saved_cnt = g_phase_dur_cnt[ph];
@@ -8675,6 +8601,19 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
             const int gsc = ml_resolve_global_slot(idc, 0);
             MlDagSlot &C = g_dag_slots[gsc];
             MlDagSlotStatus scs{};
+            /* FREEZE is host-heavy: deferred (and counted) in a host-critical window such as DOMAIN */
+            {
+                double saved_dom[ML_PHASE_HIST];
+                for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dom[i] = g_phase_dur_ms[ML_IDLE_PHASE_DOMAIN][i]; g_phase_dur_ms[ML_IDLE_PHASE_DOMAIN][i] = 50.0;}
+                const int saved_dom_cnt = g_phase_dur_cnt[ML_IDLE_PHASE_DOMAIN];
+                g_phase_dur_cnt[ML_IDLE_PHASE_DOMAIN] = ML_PHASE_HIST;
+                (void)ml_engine_dag_dispatch(ML_IDLE_PHASE_DOMAIN, false);
+                settle();
+                ml_engine_dag_get_slot_status(idc, 0, scs);
+                if(scs.stage_state[ML_DAG_FREEZE] != ML_TASK_QUEUED || C.freeze_defers != 1) {fail("FREEZE deferred in DOMAIN window");}
+                for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ML_IDLE_PHASE_DOMAIN][i] = saved_dom[i];}
+                g_phase_dur_cnt[ML_IDLE_PHASE_DOMAIN] = saved_dom_cnt;
+            }
             for(int guard = 0; guard < 64; guard++) {
                 ml_engine_dag_get_slot_status(idc, 0, scs);
                 if(scs.stage_state[ML_DAG_FREEZE] == ML_TASK_DONE) {break;}

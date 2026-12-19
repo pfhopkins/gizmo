@@ -1394,8 +1394,8 @@ static void device_headroom_snapshot_refresh(void)
 
 /* Routine (age-based) snapshot refreshes run on a small helper thread: the driver's free-memory query
  * costs ~0.4 ms with tails of tens of ms, and a background-dispatch check sits on the host's critical
- * path. The helper does nothing but that query on this rank's device; it reads the allocator's issued
- * bytes before and after the query and keeps the sample only if no allocation landed in between. The
+ * path. The helper does nothing but that query on this rank's device, taking the allocator's issued
+ * bytes from before the query as the sample's baseline (conservative under concurrent churn). The
  * first snapshot, the retake after a pressure drain, and the tight-memory retake stay synchronous. */
 static std::mutex              g_hr_thread_mutex;
 static std::condition_variable g_hr_thread_cv;
@@ -1424,7 +1424,10 @@ static void device_headroom_refresh_worker(int dev)
         if(!ok) {continue;}
         const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-        if(device_issued_bytes_locked() != issued_before || g_device_cache_closed) {continue;} /* raced an allocation: drop */
+        if(g_device_cache_closed) {continue;}
+        /* Baseline = issued bytes BEFORE the query: an allocation during the query is then either already
+         * in the driver's figure and subtracted again, or not yet in it and subtracted once; a free during
+         * it is either counted as free or not. Every case errs toward less free memory. */
         g_hr_snap_valid    = 1;
         g_hr_snap_free_b   = free_b;
         g_hr_snap_tot_b    = tot_b;
