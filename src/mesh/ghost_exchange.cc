@@ -5162,17 +5162,26 @@ static int gx_plan_ensure_dev_flat(GhostStridePlan &plan, int c_idx, const int *
     const size_t cur_r_bytes = plan.d_recv_flat_cap[c_idx] * sizeof(int);
     const size_t proj_s_bytes = (need_s_bytes > cur_s_bytes) ? need_s_bytes : cur_s_bytes;
     const size_t proj_r_bytes = (need_r_bytes > cur_r_bytes) ? need_r_bytes : cur_r_bytes;
+    const size_t projected_class_bytes = proj_s_bytes + proj_r_bytes;
+    if(projected_class_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return 0;}
     const size_t cur_c_bytes = cur_s_bytes + cur_r_bytes;
     size_t other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
+    const size_t other_limit = GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES - projected_class_bytes;
     int fenced = 0;
-    if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
-        for(int c = 0; c < 16; c++) {
-            if(c == c_idx) {continue;}
-            if(!plan.dev_flat_built[c]) {if(!gx_plan_free_dev_flat_class(plan, c, fenced)) {return 0;}}
+    if(other_bytes > other_limit) {
+        /* Cleared plans retain their maps for reuse. Reclaim only unbuilt
+         * classes so the shared cap cannot strand that idle capacity. */
+        for(auto *cached : {&g_stride_plan, &g_corridor_plan, &g_parked_corridor_plan}) {
+            for(int c = 0; c < 16 && other_bytes > other_limit; c++) {
+                if((cached == &plan && c == c_idx) || cached->dev_flat_built[c]) {continue;}
+                const size_t bytes = (cached->d_send_flat_cap[c] + cached->d_recv_flat_cap[c]) * sizeof(int);
+                if(!bytes) {continue;}
+                if(!gx_plan_free_dev_flat_class(*cached, c, fenced)) {return 0;}
+                other_bytes -= bytes;
+            }
         }
-        other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
     }
-    if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return 0;}
+    if(other_bytes > other_limit) {return 0;}
     const size_t add_s = (ns > plan.d_send_flat_cap[c_idx]) ? need_s_bytes : 0;
     const size_t add_r = (nr > plan.d_recv_flat_cap[c_idx]) ? need_r_bytes : 0;
     if(add_s + add_r > 0 && !gizmo_device_has_room(add_s + add_r, 0.5)) {return 0;}
