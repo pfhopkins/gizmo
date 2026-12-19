@@ -786,10 +786,11 @@ let_build_attempt:
     tree_lifetime_compute();   /* the LET plans for it in every build; the source-reach map reuses it */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-    /* Idle-GPU window for background training: the pseudo-data exchange and the LET round below
-     * (payload all-gather, per-rank pack of the local tree, all-to-all, unpack and install) run on
-     * the host, a large share of tree-build time. Main gravity tree only; dispatch first so the
-     * window timer measures only the host work. */
+    /* Idle-GPU window for background training over the host-only part of the build's exchanges: the
+     * pseudo-data Iallgatherv and the LET payload all-gather and per-rank pack of the local tree (a large
+     * share of tree-build time). let_run_exchange() closes it before its node exchange/install, which can
+     * grow the device tree mirror and unpack on the device; the close below covers early exits and
+     * builds without a LET. Main gravity tree only; dispatch first so the timer measures host work. */
     const bool ml_tb_window = (building_gravity_tree != 0);
     if(ml_tb_window) {
         ml_engine_dispatch_idle_tasks(ML_IDLE_PHASE_TREEBUILD);
@@ -808,7 +809,7 @@ let_build_attempt:
 #endif
     int pseudo_status = force_exchange_pseudodata_complete();
 #ifdef ML_NEURAL_POTENTIAL
-    if(ml_tb_window) {ml_engine_idle_window_end(ML_IDLE_PHASE_TREEBUILD);}
+    if(ml_tb_window) {ml_engine_idle_window_end(ML_IDLE_PHASE_TREEBUILD);}   /* no-op if LET already closed it */
 #endif
 
     /* Classify globally (worst status wins). A send-buffer malloc failure

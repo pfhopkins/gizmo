@@ -67,6 +67,9 @@
 #include "gpu_topology_finalize.h"       /* gpu_tree_alloc_bytes / gpu_tree_free_bytes */
 #include "gpu_gravity_tree.h"            /* suns_backup: the tree's own direct-child slots; the node mirror's foreign capacity */
 #include "gpu_topology_build.h"          /* gpu_topology_build_particle_topleaf_host_ptr */
+#ifdef ML_NEURAL_POTENTIAL
+#include "../ml/ml_engine.h"             /* TREEBUILD idle window closes before the GPU-capable install */
+#endif
 
 static void let_collect_owned_topleaves(std::vector<int> &out)
 {
@@ -5273,6 +5276,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
 
+#ifdef ML_NEURAL_POTENTIAL
+    /* End of the host-only part of the build's TREEBUILD idle window (opened in force_treebuild for the
+     * main gravity tree; a no-op otherwise): the exchange below can grow the device tree mirror and run
+     * the device unpack, which must neither overlap admitted training nor count as idle time. */
+    ml_engine_idle_window_end(ML_IDLE_PHASE_TREEBUILD);
+#endif
     let_exchange_status_t exch_status = let_exchange_nodes_impl(send_per_rank, send_kinds_per_rank, send_payload_bytes,
                        send_count, send_units,
                        send_hdr_per_rank, send_hdr_count, foreign_needed_out);

@@ -269,7 +269,7 @@ void ml_engine_hermite_reduce_import_tally(const long long local[3], long long t
  * onto the secondary stream without contending with foreground production GPU kernels. */
 enum MlIdlePhase : int {
     ML_IDLE_PHASE_DOMAIN    = 0,
-    ML_IDLE_PHASE_TREEBUILD = 1,   /* main gravity tree build: host-side pseudo-data + LET exchange (forcetree.cc) */
+    ML_IDLE_PHASE_TREEBUILD = 1,   /* main gravity tree build: host-side pseudo-data issue + LET payload/pack (forcetree.cc, let_pack.cc) */
     ML_IDLE_PHASE_TIMESTEP  = 2,
     ML_IDLE_PHASE_EXPLICIT  = 3,
     ML_IDLE_PHASE_TREEWAIT  = 4,
