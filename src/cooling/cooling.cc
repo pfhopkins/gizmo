@@ -9442,92 +9442,88 @@ static void transport_substep_kick_launch_slice(
     double ksub_frac, int kuse_levels, int k_update_cells)
 {
     if(count <= 0) {return;}
-    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(space, 0, count);
-    Kokkos::parallel_for(lbl, kick_policy, KOKKOS_LAMBDA(int q_idx) {
-            if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
-            const int aa = (d_row_map != nullptr) ? d_row_map[q_idx] : q_idx;
+    const struct {
+        const int *row_map;
+        const transport_substep_kick_static_tile *stat;
+        transport_substep_kick_dyn_tile *dyn;
+        transport_substep_kick_ir_cache_tile *ir_cache;
+        const transport_substep_out *out;
+        transport_substep_cell_compact *cells;
+        transport_substep_kick_ghost_export *exports;
+        int *warn;
+        int export_limit, cell_slots;
+        bool update_cells;
+    } kick{d_row_map, kstat, kdyn, kir_arr, kout, kcells, kexp_buf, kwarn,
+           k_exp_limit, kcells_slots, k_update_cells != 0};
+    /* One lane-local record in team scratch keeps the band and opacity
+     * intermediates out of the dust solver's register frame. */
+    struct IRState {
+        double dust_temp, radiation_temp, a0_abs;
+        double donated, net_emission, opacity, dust_opacity, gas_opacity;
+#ifdef COOLING
+        union {
+            double absorption_rate;
+            double opacity_dust_temp;
+        };
+#else
+        double gas_temp;
+#endif
+    };
+    using Policy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    constexpr int team_size = 64;
+#else
+    constexpr int team_size = 1;
+#endif
+    const int teams = (count - 1) / team_size + 1;
+    Policy policy(space, teams, team_size);
+    policy.set_scratch_size(0, Kokkos::PerTeam(team_size * sizeof(IRState)));
+    Kokkos::parallel_for(lbl, policy, KOKKOS_LAMBDA(const Policy::member_type &team) {
+            auto *ir_state = static_cast<IRState *>(team.team_shmem().get_shmem(team_size * sizeof(IRState)));
+            auto &state = ir_state[team.team_rank()];
+            const int q_idx = team.league_rank() * team_size + team.team_rank();
+            const bool valid = q_idx < count;
+            const int aa = valid ? ((kick.row_map != nullptr) ? kick.row_map[q_idx] : q_idx) : 0;
+            const int tile = aa >> kick_tile_shift;
             const int lane = aa & kick_tile_mask;
-            const struct transport_substep_kick_static_tile &ks = kstat[aa >> kick_tile_shift];
+            const struct transport_substep_kick_static_tile &ks = kick.stat[tile];
             const int i = ks.cell_idx[lane];
             auto export_slot = [&]() {
-                if(kexp_buf == nullptr) {return -1;}
+                if(kick.exports == nullptr) {return -1;}
                 const int slot = ks.exp_slot[lane];
-                return (slot >= 0 && slot < k_exp_limit) ? slot : -1;
+                return (slot >= 0 && slot < kick.export_limit) ? slot : -1;
             };
-            if(i < 0) {
-                const int exp_q = export_slot();
-                if(exp_q >= 0) {kexp_buf[exp_q].cell_idx = -1;}
-                return;
-            }
-            struct transport_substep_kick_dyn_tile &kd = kdyn[aa >> kick_tile_shift];
-            struct transport_substep_kick_ir_cache_tile &kir = kir_arr[aa >> kick_tile_shift];
-            const struct transport_substep_out &tout = kout[aa];
-
-            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-#ifdef RT_RAD_PRESSURE_FORCES
-                const double dte = (double)tout.Dt_Rad_E_gamma[kf] + (double)ks.Dt_Rad_E_gamma_Work[kf][lane];
-#else
-                const double dte = (double)tout.Dt_Rad_E_gamma[kf];
-#endif
-                kd.Last_Dt_Rad_E_gamma[kf][lane] = (MyFloat)dte;
-            }
-            const double dt_ir_tw = (double)tout.Dt_Rad_E_gamma_T_weighted_IR;
-            kd.Last_Dt_Rad_E_gamma_T_weighted_IR[lane] = (MyFloat)dt_ir_tw;
-
-            const int span = kuse_levels ? transport_level_span_of_row(klevels, aa) : 1;
-            const double dt_entr = ks.dt_phys[lane] * ksub_frac * (double)span;
-            if(!(dt_entr > 0.0)) {
-                if(k_update_cells && i >= 0 && i < kcells_slots) {
-                    struct transport_substep_cell_compact &dst = kcells[i];
+            auto &kd = kick.dyn[tile];
+            auto &kir = kick.ir_cache[tile];
+            const auto &tout = kick.out[aa];
+            const auto publish = [&]() {
+                if(kick.update_cells && i < kick.cell_slots) {
+                    auto &dst = kick.cells[i];
                     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                         dst.Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf][lane];
-                        dst.Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf].load(lane);
+                        dst.Rad_Flux_Pred[kf] = kd.Rad_Flux[kf].load(lane);
                     }
                     dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = kd.Rad_Kappa_IR[lane];
-                    dst.Radiation_Temperature           = kd.Radiation_Temperature[lane];
+                    dst.Radiation_Temperature = kd.Radiation_Temperature[lane];
                 }
                 const int exp_q = export_slot();
                 if(exp_q >= 0) {
-                    struct transport_substep_kick_ghost_export &edst = kexp_buf[exp_q];
-                    edst.cell_idx = i;
+                    auto &dst = kick.exports[exp_q];
+                    dst.cell_idx = i;
                     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                        edst.Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf][lane];
-                        edst.Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf].load(lane);
+                        dst.Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf][lane];
+                        dst.Rad_Flux_Pred[kf] = kd.Rad_Flux[kf].load(lane);
                     }
-                    edst.Rad_Kappa_IR          = kd.Rad_Kappa_IR[lane];
-                    edst.Radiation_Temperature = kd.Radiation_Temperature[lane];
-                    edst.Dust_Temperature      = kd.Dust_Temperature[lane];
+                    dst.Rad_Kappa_IR = kd.Rad_Kappa_IR[lane];
+                    dst.Radiation_Temperature = kd.Radiation_Temperature[lane];
+                    dst.Dust_Temperature = kd.Dust_Temperature[lane];
                 }
-                return;
-            }
-
-            double total_erad_emission_minus_absorption = 0.0;
-            double E_abs_tot_toIR = 0.0;
-            const double T_min = get_min_allowed_dustIRrad_temperature();
-            double Tdust_cur = (double)kd.Dust_Temperature[lane];
-#if !defined(COOLING)
-            {
-                double Rad_E_gamma_tot = 0.0;
-                for(int j = 0; j < N_RT_FREQ_BINS; j++) {Rad_E_gamma_tot += (double)kd.Rad_E_gamma[j][lane];}
-                const double a_rad_inverse = C_LIGHT_CGS / (4. * 5.67e-5);
-                const double u_gamma = Rad_E_gamma_tot * ks.vol_inv_phys[lane] * UNIT_PRESSURE_IN_CGS;
-                Tdust_cur = sqrt(sqrt(u_gamma * a_rad_inverse));
-            }
-#endif
-            if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
-#ifndef COOLING
-            const double T_gas = Tdust_cur;
-#endif
-            double ir_fdust_T = -1.0, ir_fdust_val = 0.0;
-            auto eval_fdust_cached = [&](double td) -> double {
-                if(td != ir_fdust_T) {ir_fdust_val = rt_ir_fdust_vs_solar_pure(td); ir_fdust_T = td;}
-                return ir_fdust_val;
             };
-#if !TSUB_KICK_TRACK_ET
-            SymmetricTensor2<MyFloat> ET_iso;
-            ET_iso.set_isotropic(1. / 3.);
-#endif
-
+            const auto dt_for_row = [&]() {
+                const int span = kuse_levels ? transport_level_span_of_row(klevels, aa) : 1;
+                return ks.dt_phys[lane] * ksub_frac * (double)span;
+            };
+            const double dt_entr = valid && i >= 0 ? dt_for_row() : 0.;
             auto band_transport_rate = [&](int kf, double e0) {
 #ifdef RT_RAD_PRESSURE_FORCES
                 double dt_e_gamma_band = (double)tout.Dt_Rad_E_gamma[kf] + (double)ks.Dt_Rad_E_gamma_Work[kf][lane];
@@ -9554,7 +9550,7 @@ static void transport_substep_kick_launch_slice(
                 if(fabs(a0_abs) * dt_entr > 50.) {a0_abs *= 50. / (fabs(a0_abs) * dt_entr);}
                 double abs_0 = DMAX(0., fabs(a0_abs) * dt_entr);
                 double slabfac = slab_averaging_function(abs_0);
-                double e_abs_0 = (abs_0 > 100.) ? 0. : exp(-abs_0);
+                double e_abs_0 = (abs_0 > 100.) ? 0. : rt_dust_exp(-abs_0);
                 if((dt_entr <= 0.) || (a0_abs >= 0.) || (abs_0 <= 0.)) {abs_0 = 0.; slabfac = e_abs_0 = 1.;}
                 else if(abs_0 < 1.e-5) {slabfac = 1. - 0.5 * abs_0; e_abs_0 = 1. - abs_0;}
                 else if(abs_0 > 100.)  {slabfac = 1. / abs_0; e_abs_0 = 0.;}
@@ -9563,20 +9559,24 @@ static void transport_substep_kick_launch_slice(
 
                 ef = e0 * e_abs_0 + total_de_dt * dt_entr * slabfac;
                 if(!isfinite(ef) || !isfinite(total_de_dt)) {
-                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    if(kick.warn) {Kokkos::atomic_inc(&kick.warn[0]);}
                     return false;
                 }
                 if(ef < 0.) {ef = 0.;}
                 de_abs = e0 + total_de_dt * dt_entr - ef;
                 de_emission_minus_absorption = ef - DMAX(0., (e0 + dt_e_gamma_band * dt_entr * slabfac));
                 if(!isfinite(de_abs) || !isfinite(de_emission_minus_absorption)) {
-                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    if(kick.warn) {Kokkos::atomic_inc(&kick.warn[0]);}
                     return false;
                 }
                 if(de_abs <= 0.) {de_abs = 0.;}
                 return true;
             };
 
+#if !TSUB_KICK_TRACK_ET
+            SymmetricTensor2<MyFloat> ET_iso;
+            ET_iso.set_isotropic(1. / 3.);
+#endif
             auto band_flux = [&](int kf, double kappa_band, double e0, double ef, double de_emission_minus_absorption) {
                 /* Compact HBM requires explicit flux evolution. */
                 const double E_rad_forflux = 0.5 * (e0 + ef);
@@ -9591,7 +9591,7 @@ static void transport_substep_kick_launch_slice(
 
                 const double tau = dt_entr * teqm_inv;
                 if(tau > 0. && isfinite(tau)) {
-                    double f00 = exp(-tau), f11 = 1. - f00;
+                    double f00 = rt_dust_exp(-tau), f11 = 1. - f00;
                     if(tau <= 0.04) {f11 = tau - 0.5 * tau * tau + tau * tau * tau / 6.; f00 = 1. - f11;}
                     if(!isfinite(f00) || !isfinite(f11)) {f00 = 1.; f11 = 0.;}
                     if(tau >= 20.) {f00 = DMAX(0., DMIN(1.e-11, f00)); f11 = 1. - f00;}
@@ -9621,74 +9621,117 @@ static void transport_substep_kick_launch_slice(
                 }
             };
 
+            const auto prepare_ir = [&]() -> bool {
+                if(!valid || (kick.warn && Kokkos::atomic_load(&kick.warn[0]) > 0)) {return false;}
+                if(i < 0) {
+                    const int exp_q = export_slot();
+                    if(exp_q >= 0) {kick.exports[exp_q].cell_idx = -1;}
+                    return false;
+                }
+                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+#ifdef RT_RAD_PRESSURE_FORCES
+                    const double dte = (double)tout.Dt_Rad_E_gamma[kf] + (double)ks.Dt_Rad_E_gamma_Work[kf][lane];
+#else
+                    const double dte = (double)tout.Dt_Rad_E_gamma[kf];
+#endif
+                    kd.Last_Dt_Rad_E_gamma[kf][lane] = (MyFloat)dte;
+                }
+                const double dt_ir_tw = (double)tout.Dt_Rad_E_gamma_T_weighted_IR;
+                kd.Last_Dt_Rad_E_gamma_T_weighted_IR[lane] = (MyFloat)dt_ir_tw;
+
+                if(!(dt_entr > 0.0)) {publish(); return false;}
+                const double T_min = get_min_allowed_dustIRrad_temperature();
+                double total_erad_emission_minus_absorption = 0.0;
+                double E_abs_tot_toIR = 0.0;
+                double Tdust_cur = (double)kd.Dust_Temperature[lane];
+#if !defined(COOLING)
+                {
+                    double Rad_E_gamma_tot = 0.0;
+                    for(int j = 0; j < N_RT_FREQ_BINS; j++) {Rad_E_gamma_tot += (double)kd.Rad_E_gamma[j][lane];}
+                    const double a_rad_inverse = C_LIGHT_CGS / (4. * 5.67e-5);
+                    const double u_gamma = Rad_E_gamma_tot * ks.vol_inv_phys[lane] * UNIT_PRESSURE_IN_CGS;
+                    Tdust_cur = sqrt(sqrt(u_gamma * a_rad_inverse));
+                }
+#endif
+                if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
+#ifndef COOLING
+                const double T_gas = Tdust_cur;
+#endif
+                double ir_fdust_T = -1.0, ir_fdust_val = 0.0;
+                auto eval_fdust_cached = [&](double td) -> double {
+                    if(td != ir_fdust_T) {ir_fdust_val = rt_ir_fdust_vs_solar_pure(td); ir_fdust_T = td;}
+                    return ir_fdust_val;
+                };
 #if RT_FREQ_BIN_INFRARED > 0
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
 #pragma unroll 1
 #endif
-            for(int kf = 0; kf < RT_FREQ_BIN_INFRARED; kf++) {
-                double a0_abs = 0.0;
-                bool handled_dust_band = false;
+                for(int kf = 0; kf < RT_FREQ_BIN_INFRARED; kf++) {
+                    double a0_abs = 0.0;
+                    bool handled_dust_band = false;
 #ifdef RT_PHOTOELECTRIC
-                if(kf == RT_FREQ_BIN_PHOTOELECTRIC) {
-                    const double z_d = ks.nonir_Zfac[lane] * eval_fdust_cached(Tdust_cur);
-                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 720. * DMAX(1.e-4, z_d)) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
-                    handled_dust_band = true;
-                }
+                    if(kf == RT_FREQ_BIN_PHOTOELECTRIC) {
+                        const double z_d = ks.nonir_Zfac[lane] * eval_fdust_cached(Tdust_cur);
+                        a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 720. * DMAX(1.e-4, z_d)) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
+                        handled_dust_band = true;
+                    }
 #endif
 #ifdef RT_LYMAN_WERNER
-                if(!handled_dust_band && kf == RT_FREQ_BIN_LYMAN_WERNER) {
-                    const double fd = eval_fdust_cached(Tdust_cur);
-                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 900. * ks.nonir_Zfac[lane] * fd) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
-                    handled_dust_band = true;
-                }
+                    if(!handled_dust_band && kf == RT_FREQ_BIN_LYMAN_WERNER) {
+                        const double fd = eval_fdust_cached(Tdust_cur);
+                        a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 900. * ks.nonir_Zfac[lane] * fd) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
+                        handled_dust_band = true;
+                    }
 #endif
 #ifdef RT_NUV
-                if(!handled_dust_band && kf == RT_FREQ_BIN_NUV) {
-                    const double fd = eval_fdust_cached(Tdust_cur);
-                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 480. * ks.nonir_Zfac[lane] * fd) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
-                    handled_dust_band = true;
-                }
+                    if(!handled_dust_band && kf == RT_FREQ_BIN_NUV) {
+                        const double fd = eval_fdust_cached(Tdust_cur);
+                        a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 480. * ks.nonir_Zfac[lane] * fd) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
+                        handled_dust_band = true;
+                    }
 #endif
 #ifdef RT_OPTICAL_NIR
-                if(!handled_dust_band && kf == RT_FREQ_BIN_OPTICAL_NIR) {
-                    const double fd = eval_fdust_cached(Tdust_cur);
-                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 180. * ks.nonir_Zfac[lane] * fd) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
-                    handled_dust_band = true;
-                }
+                    if(!handled_dust_band && kf == RT_FREQ_BIN_OPTICAL_NIR) {
+                        const double fd = eval_fdust_cached(Tdust_cur);
+                        a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(ks.nonir_kappa_HHe[lane], 180. * ks.nonir_Zfac[lane] * fd) * UNIT_SURFDEN_IN_CGS) * ks.rho_phys[lane]));
+                        handled_dust_band = true;
+                    }
 #endif
 #if TSUB_KICK_FIXED_BANDS > 0
-                if(!handled_dust_band) {a0_abs = ks.a0_abs_fixed[kick_fixed_band_slot(kf)][lane];}
+                    if(!handled_dust_band) {a0_abs = ks.a0_abs_fixed[kick_fixed_band_slot(kf)][lane];}
 #endif
 
-                const double e0 = (double)kd.Rad_E_gamma[kf][lane];
-                const double dt_e_gamma_band = band_transport_rate(kf, e0);
-                const double total_de_dt = (double)ks.Rad_Je[kf][lane] + dt_e_gamma_band;
-                double ef, de_abs, de_emission_minus_absorption;
-                if(!band_energy(a0_abs, e0, total_de_dt, dt_e_gamma_band, ef, de_abs, de_emission_minus_absorption)) {return;}
+                    const double e0 = (double)kd.Rad_E_gamma[kf][lane];
+                    const double dt_e_gamma_band = band_transport_rate(kf, e0);
+                    const double total_de_dt = (double)ks.Rad_Je[kf][lane] + dt_e_gamma_band;
+                    double ef, de_abs, de_emission_minus_absorption;
+                    if(!band_energy(a0_abs, e0, total_de_dt, dt_e_gamma_band, ef, de_abs, de_emission_minus_absorption)) {return false;}
 
-                const int donation_target_bin = rt_get_donation_target_bin(kf);
-                if(donation_target_bin == RT_FREQ_BIN_INFRARED) {
-                    E_abs_tot_toIR += de_abs / (MIN_REAL_NUMBER + dt_entr);
-                } else if(donation_target_bin >= 0) {
-                    kd.Rad_E_gamma[donation_target_bin][lane] += (MyFloat)de_abs;
+                    const int donation_target_bin = rt_get_donation_target_bin(kf);
+                    if(donation_target_bin == RT_FREQ_BIN_INFRARED) {
+                        E_abs_tot_toIR += de_abs / (MIN_REAL_NUMBER + dt_entr);
+                    } else if(donation_target_bin >= 0) {
+                        kd.Rad_E_gamma[donation_target_bin][lane] += (MyFloat)de_abs;
+                    }
+                    if(ef < 0.) {ef = 0.;}
+                    kd.Rad_E_gamma[kf][lane] = (MyFloat)DMAX(ef, 0.);
+                    band_flux(kf, (double)ks.Rad_Kappa_static[kf][lane], e0, ef, de_emission_minus_absorption);
+                    total_erad_emission_minus_absorption += de_emission_minus_absorption;
                 }
-                if(ef < 0.) {ef = 0.;}
-                kd.Rad_E_gamma[kf][lane] = (MyFloat)DMAX(ef, 0.);
-                band_flux(kf, (double)ks.Rad_Kappa_static[kf][lane], e0, ef, de_emission_minus_absorption);
-                total_erad_emission_minus_absorption += de_emission_minus_absorption;
-            }
 #endif
 
-            /* IR consumes the ordered non-IR donations in this same kick. */
-            double Trad_cur = (double)kd.Radiation_Temperature[lane];
-            struct rt_ir_trad_gas_cache ir_trad_tc;
-            ir_trad_tc.Trad_eval = -1.0;
-            ir_trad_tc.have_k_electron = 0;
-            ir_trad_tc.k_electron = 0.0;
-            double ir_last_ktot, ir_last_kd_abs, ir_last_kg_abs, ir_last_tdust, ir_last_trad;
-            {
+                /* IR consumes the ordered non-IR donations in this same kick. */
+                double Trad_cur = (double)kd.Radiation_Temperature[lane];
+                struct rt_ir_trad_gas_cache ir_trad_tc;
+                ir_trad_tc.Trad_eval = -1.0;
+                ir_trad_tc.have_k_electron = 0;
+                ir_trad_tc.k_electron = 0.0;
                 constexpr int kf = RT_FREQ_BIN_INFRARED;
                 double ir_ktot, ir_kd_abs, ir_kgas_abs, ir_tdust_eval, ir_trad_eval;
+                double a0_abs;
+#ifdef COOLING
+                double dust_absorption_rate;
+#endif
                 if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                 if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                 if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
@@ -9710,13 +9753,13 @@ static void transport_substep_kick_launch_slice(
                     ir_kgas_abs = kg_abs;
                 }
                 const double k_abs = ir_kd_abs + ir_kgas_abs;
-                double a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys[lane]));
+                a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys[lane]));
                 const double e0 = (double)kd.Rad_E_gamma[kf][lane];
                 const double dt_e_gamma_band = band_transport_rate(kf, e0);
                 if(dt_e_gamma_band != 0.0) {
                     double dE_fac  = dt_e_gamma_band * dt_entr;
                     double dTE_fac = dt_ir_tw * dt_entr;
-                    const double dE_abs = -e0 * (1. - exp(a0_abs * dt_entr));
+                    const double dE_abs = -e0 * (1. - rt_dust_exp(a0_abs * dt_entr));
                     const double T_max = (dTE_fac != 0.0) ? DMAX(Trad_cur, dE_fac / dTE_fac)
                                                           : ((dE_fac > 0.0) ? MAX_REAL_NUMBER : Trad_cur);
                     double rfac = 1.0;
@@ -9744,14 +9787,75 @@ static void transport_substep_kick_launch_slice(
                     }
                 }
 #ifdef COOLING
-                const double T_gas = ks.T_gas[lane];
                 const double total_absorption_rate = E_abs_tot_toIR + fabs(a0_abs) * e0;
-                Tdust_cur = rt_eqm_dust_temp_from_context_pure(i, T_gas, total_absorption_rate * ks.vol_inv_phys[lane] * C_LIGHT_CODE / C_LIGHT_CODE_REDUCED, Tdust_cur, ks.dedt_ctx.load(lane));
+                dust_absorption_rate = total_absorption_rate * ks.vol_inv_phys[lane] * C_LIGHT_CODE / C_LIGHT_CODE_REDUCED;
 #endif
+                state.dust_temp = Tdust_cur;
+                state.radiation_temp = Trad_cur;
+#ifdef COOLING
+                state.absorption_rate = dust_absorption_rate;
+#else
+                state.gas_temp = T_gas;
+#endif
+                state.a0_abs = a0_abs;
+                state.donated = E_abs_tot_toIR;
+                state.net_emission = total_erad_emission_minus_absorption;
+                state.opacity = ir_ktot;
+                state.dust_opacity = ir_kd_abs;
+                state.gas_opacity = ir_kgas_abs;
+                return true;
+            };
+            const bool advance = prepare_ir();
+#ifdef COOLING
+            // Separate the producer and consumer scopes even for partially active teams.
+            team.team_barrier();
+            if(advance) {
+                const double old_dust_temp = state.dust_temp;
+                const double dust_temp = rt_eqm_dust_temp_from_context_pure(ks.cell_idx[lane], ks.T_gas[lane],
+                    state.absorption_rate, old_dust_temp, ks.dedt_ctx.load(lane));
+                state.opacity_dust_temp = old_dust_temp;
+                state.dust_temp = dust_temp;
+            }
+            team.team_barrier();
+#endif
+            if(!advance) {return;}
+            // Reload band state after the root solve. The ordinary rate expression
+            // retains its original precision, even when the stored rate is MyFloat.
+            const double a0_abs = state.a0_abs;
+            const double E_abs_tot_toIR = state.donated;
+            double total_erad_emission_minus_absorption = state.net_emission;
+            double Tdust_cur = state.dust_temp;
+#ifdef COOLING
+            const double opacity_dust_temp = state.opacity_dust_temp;
+#else
+            const double opacity_dust_temp = Tdust_cur;
+#endif
+            double Trad_cur = state.radiation_temp;
+#ifdef COOLING
+            const double T_gas = ks.T_gas[lane];
+#else
+            const double T_gas = state.gas_temp;
+#endif
+            const double T_min = get_min_allowed_dustIRrad_temperature();
+            double ir_fdust_T = -1.0, ir_fdust_val = 0.0;
+            auto eval_fdust_cached = [&](double td) -> double {
+                if(td != ir_fdust_T) {ir_fdust_val = rt_ir_fdust_vs_solar_pure(td); ir_fdust_T = td;}
+                return ir_fdust_val;
+            };
+            // Rebuild the gas-opacity cache on demand after the solve.
+            rt_ir_trad_gas_cache ir_trad_tc;
+            ir_trad_tc.Trad_eval = -1.0;
+            ir_trad_tc.have_k_electron = 0;
+            ir_trad_tc.k_electron = 0.0;
+            double ir_last_ktot, ir_last_kd_abs, ir_last_kg_abs, ir_last_tdust, ir_last_trad;
+            {
+                constexpr int kf = RT_FREQ_BIN_INFRARED;
+                const double e0 = (double)kd.Rad_E_gamma[kf][lane];
+                const double dt_e_gamma_band = band_transport_rate(kf, e0);
                 if(Tdust_cur < T_min) {Tdust_cur = T_min;}
                 const double Tdust_eff = Tdust_cur, Trad_eff = Trad_cur;
-                double kappa_gas = ir_kgas_abs, kappa_dust_abs = ir_kd_abs, kappa_total = ir_ktot;
-                if(Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
+                double kappa_gas = state.gas_opacity, kappa_dust_abs = state.dust_opacity, kappa_total = state.opacity;
+                if(Tdust_eff != opacity_dust_temp || Trad_eff != state.radiation_temp) {
                     const double fd2 = eval_fdust_cached(Tdust_eff);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                     rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,
@@ -9769,7 +9873,7 @@ static void transport_substep_kick_launch_slice(
                 const double total_de_dt = (E_abs_tot_toIR + (double)ks.Rad_Je[kf][lane]) + dt_e_gamma_band;
                 if(Tdust_eff <= MAX_DUST_TEMP) {
                     const double T_max = DMAX(DMAX(Trad_eff, Tdust_eff), T_gas);
-                    const double frac_unabsorbed = exp(-fabs(a0_abs * dt_entr));
+                    const double frac_unabsorbed = rt_dust_exp(-fabs(a0_abs * dt_entr));
                     const double e_absorbed = E_abs_tot_toIR * dt_entr + e0 * (1. - frac_unabsorbed);
                     const double e_unabsorbed = e0 * frac_unabsorbed + DMAX(dt_e_gamma_band * dt_entr, 0.);
                     const double etot_em_gas = e_absorbed * IRBand_opacity_fraction_from_gas_absorption + (double)ks.Rad_Je[kf][lane] * dt_entr;
@@ -9787,7 +9891,7 @@ static void transport_substep_kick_launch_slice(
                 ef += de_reemit;
                 const double next_u_ir_pending = kd.InternalEnergy_FromIR_Pending[lane] + de_heat;
                 if(!isfinite(ef) || !isfinite(next_u_ir_pending)) {
-                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    if(kick.warn) {Kokkos::atomic_inc(&kick.warn[0]);}
                     return;
                 }
                 kd.InternalEnergy_FromIR_Pending[lane] = next_u_ir_pending;
@@ -9795,7 +9899,7 @@ static void transport_substep_kick_launch_slice(
                 const double de_reemit = e0 + total_de_dt * dt_entr - ef;
                 ef += de_reemit;
                 if(!isfinite(ef)) {
-                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    if(kick.warn) {Kokkos::atomic_inc(&kick.warn[0]);}
                     return;
                 }
 #endif
@@ -9808,7 +9912,7 @@ static void transport_substep_kick_launch_slice(
             const double mom_fac = 1. - RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS * total_erad_emission_minus_absorption
                                    / (ks.Mass[lane] * C_LIGHT_CODE_REDUCED * C_LIGHT_CODE_REDUCED);
             if(!(mom_fac > 0. && mom_fac <= 2.)) {
-                if(kwarn) {Kokkos::atomic_inc(&kwarn[1]);}
+                if(kick.warn) {Kokkos::atomic_inc(&kick.warn[1]);}
             }
             for(int k_dir = 0; k_dir < 3; k_dir++) {
                 kd.dp.component[k_dir][lane]  += kd.Vel.component[k_dir][lane] * (mom_fac - 1.) * ks.Mass[lane];
@@ -9871,6 +9975,9 @@ static void transport_substep_kick_launch_slice(
 #if defined(RT_M1) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(RT_OTVET)
             {
                 const double V_j_inv = ks.Density[lane] / ks.Mass[lane];
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+#pragma unroll 1
+#endif
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                     Vec3<double> n_flux_j = {};
                     Vec3<double> flux_vol = Vec3<double>{(double)kd.Rad_Flux[kf].component[0][lane], (double)kd.Rad_Flux[kf].component[1][lane], (double)kd.Rad_Flux[kf].component[2][lane]} * V_j_inv;
@@ -9892,41 +9999,25 @@ static void transport_substep_kick_launch_slice(
 #elif !defined(RT_OTVET) && TSUB_KICK_TRACK_ET
             SymmetricTensor2<MyFloat> iso;
             iso.set_isotropic(1. / 3.);
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+#pragma unroll 1
+#endif
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {kd.ET[kf].store(lane, iso);}
 #endif
 
             /* Validate final radiation energies after re-emission, bin donations, and optional ISRF
              * background before publishing to compact device cells or allowing host export/flush. */
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+#pragma unroll 1
+#endif
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                 if(!isfinite((double)kd.Rad_E_gamma[kf][lane])) {
-                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    if(kick.warn) {Kokkos::atomic_inc(&kick.warn[0]);}
                     return;
                 }
             }
 
-            /* Write updated dynamic fields directly into g_substep_dev_cells[i] in HBM. */
-            if(k_update_cells && i >= 0 && i < kcells_slots) {
-                struct transport_substep_cell_compact &dst = kcells[i];
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                    dst.Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf][lane];
-                    dst.Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf].load(lane);
-                }
-                dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = kd.Rad_Kappa_IR[lane];
-                dst.Radiation_Temperature           = kd.Radiation_Temperature[lane];
-            }
-            /* Fused boundary export in the existing AoS format. */
-            const int exp_q = export_slot();
-            if(exp_q >= 0) {
-                struct transport_substep_kick_ghost_export &edst = kexp_buf[exp_q];
-                edst.cell_idx = i;
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                    edst.Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf][lane];
-                    edst.Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf].load(lane);
-                }
-                edst.Rad_Kappa_IR          = kd.Rad_Kappa_IR[lane];
-                edst.Radiation_Temperature = kd.Radiation_Temperature[lane];
-                edst.Dust_Temperature      = kd.Dust_Temperature[lane];
-            }
+            publish();
     });
 }
 

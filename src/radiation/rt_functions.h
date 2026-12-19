@@ -44,6 +44,27 @@
 KOKKOS_INLINE_FUNCTION double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 
+/* Keep the HIP device math temporaries out of the fused kick's register frame. */
+template <typename T>
+static KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
+auto rt_dust_exp(T value) -> decltype(exp(value))
+{
+    return exp(value);
+}
+
+template <typename T>
+static KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
+auto rt_dust_pow(T value, double exponent) -> decltype(pow(value, exponent))
+{
+    return pow(value, exponent);
+}
+
 /* ========================================================================
  * dust_planck_mean_opacity — Semenov 2003 table interpolation
  * (moved from radiation/rt_dust_opacity.cc)
@@ -62,6 +83,9 @@ KOKKOS_INLINE_FUNCTION double rt_kappa(int i, int k_freq, struct particle_data *
  kappa_dust: Planck-mean dust opacity in cm^2/g assuming Solar metallicity
  */
 KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
 MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
     static constexpr int N_TRAD_loc = 15;
     static constexpr int N_TDUST_loc = 5;
@@ -288,12 +312,12 @@ void rt_ir_trad_gas_eval(const struct rt_ir_gas_cell_state &st, double Trad, int
         double r_fe1 = 0.8e4 * inv_Trad; r_fe1 *= r_fe1; r_fe1 *= r_fe1;
         double r_fe2 = Trad * (1.0 / 0.7e6); r_fe2 *= r_fe2;
         const double x_hm = 8760. * inv_Trad;
-        const double exp_hm = exp(-DMIN(x_hm, 40.));
+        const double exp_hm = rt_dust_exp(-DMIN(x_hm, 40.));
         tc->Trad_eval = Trad;
         tc->inv_Trad = inv_Trad;
         tc->Trad2 = Trad2;
-        tc->exp_fe = exp(-DMIN(r_fe1, 40.) - DMIN(r_fe2, 40.));
-        tc->exp_kr = exp(-DMIN(1.5e5 * inv_Trad, 40.));
+        tc->exp_fe = rt_dust_exp(-DMIN(r_fe1, 40.) - DMIN(r_fe2, 40.));
+        tc->exp_kr = rt_dust_exp(-DMIN(1.5e5 * inv_Trad, 40.));
         tc->k_Rayleigh = st.f_neutral_approx * DMIN(5.e-19 * (Trad2 * Trad2), 0.2 * (1. + HYDROGEN_MASSFRAC));
 #ifdef COOLING
         const double k_Hminus_bf = 4.2e7 * (x_hm * sqrt(x_hm)) * exp_hm;
@@ -308,7 +332,7 @@ void rt_ir_trad_gas_eval(const struct rt_ir_gas_cell_state &st, double Trad, int
     if(want_tot && !tc->have_k_electron)
     {
         tc->k_electron = (st.x_elec != 0.0)
-            ? (0.4 * HYDROGEN_MASSFRAC * st.x_elec / (st.k_electron_T_denom * (1. + pow(Trad / 4.5e8, 0.86))))
+            ? (0.4 * HYDROGEN_MASSFRAC * st.x_elec / (st.k_electron_T_denom * (1. + rt_dust_pow(Trad / 4.5e8, 0.86))))
             : 0.0;
         tc->have_k_electron = 1;
     }
@@ -438,10 +462,10 @@ double gas_dust_heating_coeff_T_Z_vals(double Z_sol, double T, double *sputter_o
 {
     double sputter = 1.0;
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
-    if(T > 3.e5) {double dx = (T - 3.e5) / 2.e5; sputter = exp(-DMIN(dx * dx, 40.));}
+    if(T > 3.e5) {double dx = (T - 3.e5) / 2.e5; sputter = rt_dust_exp(-DMIN(dx * dx, 40.));}
 #endif
     if(sputter_out) {*sputter_out = sputter;}
-    return 1.116e-32 * sqrt(T) * (1. - 0.8 * exp(-75. / T)) * Z_sol;
+    return 1.116e-32 * sqrt(T) * (1. - 0.8 * rt_dust_exp(-75. / T)) * Z_sol;
 }
 
 /* Temperature- and metallicity-dependent prefactor of gas_dust_heating_coeff()
@@ -557,35 +581,35 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
         if(dEdt >= 0) {return Tmax;}
     }
     const int bracket_cooling = (dEdt < 0) ? 1 : 0;
-    if(bracket_cooling)
-    {
-        scalefac = 0.9;
-        const double Tdust_floor = 2.73 / All.cf_atime; // CMB temperature floor
+    const double Tdust_floor = bracket_cooling ? 2.73 / All.cf_atime : 0.;
+    const double scale_step = bracket_cooling ? 0.9 : 1.1;
+    scalefac = scale_step;
+    if(bracket_cooling) {
         T_upper = Tdust; dEdt_upper = dEdt;
-        while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
-            T_upper = Tdust; dEdt_upper = dEdt; /* carry previous point along as near end of bracket */
-            Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
-            dEdt = eval_dEdt(Tdust);
-            if(dEdt == 0) {return Tdust;}
-            scalefac *= 0.9;
-            n_iter++;
+    } else {
+        T_lower = Tdust; dEdt_lower = dEdt_guess;
+    }
+    while((bracket_cooling ? dEdt < 0 && Tdust > Tdust_floor : dEdt > 0 && Tdust < Tmax)
+          && n_iter < MAXITER) {
+        if(bracket_cooling) {
+            T_upper = Tdust; dEdt_upper = dEdt;
+        } else {
+            T_lower = Tdust; dEdt_lower = dEdt;
         }
+        Tdust *= scalefac;
+        Tdust = bracket_cooling ? DMAX(Tdust, Tdust_floor) : DMIN(Tdust, Tmax);
+        dEdt = eval_dEdt(Tdust);
+        if(dEdt == 0) {return Tdust;}
+        scalefac *= scale_step;
+        n_iter++;
+    }
+    if(bracket_cooling) {
         if(dEdt < 0) {
             if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
             return DMAX(Tdust, Tdust_floor);
         }
         T_lower = Tdust; dEdt_lower = dEdt;
     } else {
-        T_lower = Tdust; dEdt_lower = dEdt_guess;
-        scalefac = 1.1;
-        while(dEdt > 0 && Tdust < Tmax && n_iter < MAXITER) {
-            T_lower = Tdust; dEdt_lower = dEdt; /* carry previous point along as near end of bracket */
-            Tdust *= scalefac; Tdust = DMIN(Tdust, Tmax);
-            dEdt = eval_dEdt(Tdust);
-            if(dEdt == 0) {return Tdust;}
-            scalefac *= 1.1;
-            n_iter++;
-        }
         if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
         T_upper = Tdust; dEdt_upper = dEdt;
     }
@@ -640,6 +664,9 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
 /* Pure dust-to-metals ratio vs solar for RT_INFRARED (zero P/CellP reads; identical to
  * return_dust_to_metals_ratio_vs_solar() lines 313-317). */
 static KOKKOS_INLINE_FUNCTION
+#if defined(__HIP_DEVICE_COMPILE__)
+__attribute__((noinline))
+#endif
 double rt_ir_fdust_vs_solar_pure(double T_dust)
 {
     const double Tdust_Tsub = T_dust / 1500.;
