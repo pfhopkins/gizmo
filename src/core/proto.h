@@ -168,6 +168,7 @@ void compute_statistics(void);
 void execute_resubmit_command(void);
 void make_list_of_active_particles(bool prefer_host = false);
 bool step_drift_candidates(integertime time);
+bool step_device_available();
 bool step_publish_active();
 // Returns true when reconstruction must also build the active list on the host.
 bool step_rebuild_timebin_membership(bool prefer_host);

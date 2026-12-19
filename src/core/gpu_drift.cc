@@ -1033,11 +1033,6 @@ bool step_device_storage_accessible()
         && Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
 }
 
-bool step_device_available()
-{
-    return !gizmo_gpu_memory_is_host_coherent() && step_device_storage_accessible();
-}
-
 bool membership_current()
 {
     return bin_membership_valid && bin_layout.generation == particle_arena::layout_stamp().generation;
@@ -1322,6 +1317,14 @@ void step_release_lists()
 
 } // namespace
 
+bool step_device_available()
+{
+    // Coherent host storage is visible to kernels, but repeated bin and
+    // particle accesses across the host link dominate short timesteps.
+    return step_device_storage_accessible() && (!gizmo_gpu_memory_is_host_coherent()
+        || gizmo_particle_storage_is_device_resident());
+}
+
 bool step_rebuild_timebin_membership(bool prefer_host)
 {
     bin_membership_valid = bin_links_dirty = bin_host_import_pending = false;
@@ -1349,6 +1352,9 @@ void step_timebin_layout_published(bool storage_only)
     if(storage_only) {
         if(active_on_device) {active_layout = particle_arena::layout_stamp();}
         candidate_layout = {};
+        // On a return to HBM, import the host links when the next step
+        // needs membership. While on the host, bin edits update those links.
+        if(!bin_membership_valid && step_device_available()) {bin_host_import_pending = true;}
     }
 }
 

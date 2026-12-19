@@ -1027,9 +1027,7 @@ void calculate_non_standard_physics(void)
     // Slot-changing source modules can invalidate the publication. Rebuild it
     // from the current bin membership before RT, transport and cooling borrow it.
     StepActiveDeviceView active;
-    if(!step_borrow_active_device(active) && gizmo_particle_storage_device_reads_in_place()
-       && !gizmo_gpu_is_host_backend() && !step_publish_active()
-       && !gizmo_gpu_memory_is_host_coherent()) {
+    if(step_device_available() && !step_borrow_active_device(active) && !step_publish_active()) {
         gizmo_request_controlled_stop(7726, "run: active publication could not be repaired after source operations",
                                       __FILE__, __LINE__, __FUNCTION__);
     }

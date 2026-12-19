@@ -1598,9 +1598,7 @@ static void cooling_finish_cell_on_host(int i);
 
 static bool cooling_native_storage()
 {
-    return !gizmo_gpu_memory_is_host_coherent()
-        && gizmo_particle_storage_device_reads_in_place()
-        && !gizmo_gpu_default_space_is_host();
+    return step_device_available();
 }
 
 static char cool_native_submit_error[512];

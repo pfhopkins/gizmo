@@ -1602,6 +1602,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 #endif
     summary.bins.load_totals();
     if(count == 0) {return true;}
+    if(!step_device_available()) {return false;}
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
     } catch(const std::exception &) {
