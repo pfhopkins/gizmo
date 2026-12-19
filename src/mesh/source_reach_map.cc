@@ -515,6 +515,7 @@ KOKKOS_INLINE_FUNCTION float srm_device_round(double x, bool up)
 }
 
 constexpr int SRM_DEVICE_TILE = 32;
+constexpr int SRM_DEVICE_WIDE_LEAF_CANDS = 8192;
 constexpr int SRM_DEVICE_KEY_BITS = 21;
 constexpr uint64_t SRM_DEVICE_KEY_MASK = (uint64_t{1} << SRM_DEVICE_KEY_BITS) - 1;
 
@@ -523,6 +524,12 @@ struct SrmDeviceCandidates {
     const SrmBuildLeaf *leaves;
     const double *max_test;
     int own_rank, ntop;
+
+    KOKKOS_INLINE_FUNCTION uint64_t key(int t, int u) const
+    {
+        return (uint64_t(leaves[u].owner) << (2 * SRM_DEVICE_KEY_BITS))
+             | (uint64_t(t) << SRM_DEVICE_KEY_BITS) | uint64_t(u);
+    }
 
     /* One bounded walk per source leaf. Particle work is partitioned separately. */
     KOKKOS_INLINE_FUNCTION int walk(int t, uint64_t *keys) const
@@ -539,10 +546,30 @@ struct SrmDeviceCandidates {
                                           dst.center[2] - src.center[2], half, half, half, reach);
             const int u = dst.leaf;
             if(near && u >= 0 && leaves[u].owner != own_rank) {
-                if(keys) {
-                    keys[n] = (uint64_t(leaves[u].owner) << (2 * SRM_DEVICE_KEY_BITS))
-                            | (uint64_t(t) << SRM_DEVICE_KEY_BITS) | uint64_t(u);
-                }
+                if(keys) {keys[n] = key(t, u);}
+                ++n;
+            }
+            at = (near && u < 0) ? dst.next_rel : dst.sib_rel;
+        }
+        return n;
+    }
+
+    KOKKOS_INLINE_FUNCTION int walk_particle(int t, double x, double y, double z, double reach,
+                                             uint64_t *keys, int *particles, int p) const
+    {
+        if(reach < 0) {return 0;}
+        int at = 0, n = 0, visits = 0;
+        while(at >= 0) {
+            if(at >= ntop || ++visits > ntop) {return -1;}
+            const auto &dst = top[at];
+            const int u = dst.leaf;
+            /* Prune with enclosing cubes, then use the same actual leaf
+             * cube as the tile predicate for the exact destination test. */
+            const double h = u < 0 ? (double) dst.half_enclose : dst.half_len;
+            const bool near = map_overlap(dst.center[0] - x, dst.center[1] - y, dst.center[2] - z,
+                                          h, h, h, reach);
+            if(near && u >= 0 && leaves[u].owner != own_rank) {
+                if(keys) {keys[n] = key(t, u); particles[n] = p;}
                 ++n;
             }
             at = (near && u < 0) ? dst.next_rel : dst.sib_rel;
@@ -559,6 +586,130 @@ struct SrmDeviceMember {
 KOKKOS_INLINE_FUNCTION int srm_device_source(uint64_t key) {return (key >> SRM_DEVICE_KEY_BITS) & SRM_DEVICE_KEY_MASK;}
 KOKKOS_INLINE_FUNCTION int srm_device_dest(uint64_t key) {return key & SRM_DEVICE_KEY_MASK;}
 
+KOKKOS_INLINE_FUNCTION void srm_init_bound(SourceReachEntry &e, uint64_t key)
+{
+    e.t_leaf = srm_device_source(key); e.u_leaf = srm_device_dest(key);
+    for(int d = 0; d < 3; ++d) {e.lo[d] = INFINITY; e.hi[d] = -INFINITY;}
+    for(int k = 0; k < 6; ++k) {e.reach[k] = -1.0f;}
+}
+
+KOKKOS_INLINE_FUNCTION int srm_lower_bound(const uint64_t *keys, int n, uint64_t key)
+{
+    int lo = 0, hi = n;
+    while(lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if(keys[mid] < key) {lo = mid + 1;} else {hi = mid;}
+    }
+    return lo;
+}
+
+struct SrmWideScratch {
+    SrmBuildBuffer<int> hit_counts, hit_particles, runs;
+    SrmBuildBuffer<long long> hit_offsets;
+    SrmBuildBuffer<uint64_t> hit_keys;
+};
+
+struct SrmWideBounds {
+    SrmBuildBuffer<uint64_t> keys;
+    SrmBuildBuffer<SourceReachEntry> bounds;
+    int size = 0;
+};
+
+template<class Complete>
+bool srm_build_wide_bounds(const SrmExec &exec, const SrmDeviceCandidates &walk,
+                           const int *wide, int *offsets, const int *starts, const int *counts,
+                           const int *sorted, const int *membership, const SrmDeviceMember *members,
+                           int np, int nl, int *error, const Complete &complete,
+                           SrmWideScratch &scratch, SrmWideBounds &result, long long &n_hits)
+{
+    long long n_particles = 0;
+    Kokkos::parallel_scan("srm_scan_wide_particles", SrmRange(exec, 0, nl),
+                          KOKKOS_LAMBDA(int t, long long &sum, bool final) {
+        if(final) {offsets[t] = sum <= INT_MAX ? (int) sum : 0;}
+        if(wide[t]) {sum += counts[t];}
+    }, n_particles);
+    if(!complete("srm_scan_wide_particles", nl) || n_particles <= 0 || n_particles > np) {return false;}
+
+    auto &[hit_counts, hit_particles, runs, hit_offsets, hit_keys] = scratch;
+    const int n = (int) n_particles;
+    if(!hit_counts.reserve(n, "srm_wide_hit_counts") || !hit_offsets.reserve(n, "srm_wide_hit_offsets")) {return false;}
+    auto *d_counts = hit_counts.data;
+    auto *d_offsets = hit_offsets.data;
+    const auto *pp = P;
+    const auto walk_member = KOKKOS_LAMBDA(int i, uint64_t *keys, int *particles) {
+        int lo = 0, hi = nl;
+        while(lo + 1 < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if(offsets[mid] <= i) {lo = mid;} else {hi = mid;}
+        }
+        const int p = sorted[starts[lo] + (i - offsets[lo])];
+        if(p < 0 || p >= np) {return -1;}
+        if(members[p].test < 0) {return 0;}
+        if(membership[p] != lo) {return -1;}
+        return walk.walk_particle(lo, pp[p].Pos[0], pp[p].Pos[1], pp[p].Pos[2],
+                                  members[p].test, keys, particles, p);
+    };
+    Kokkos::parallel_for("srm_count_wide_hits", SrmRange(exec, 0, n), KOKKOS_LAMBDA(int i) {
+        const int hits = walk_member(i, nullptr, nullptr);
+        if(hits < 0) {Kokkos::atomic_exchange(error, 1);}
+        d_counts[i] = hits < 0 ? 0 : hits;
+    });
+    Kokkos::parallel_scan("srm_scan_wide_hits", SrmRange(exec, 0, n),
+                          KOKKOS_LAMBDA(int i, long long &sum, bool final) {
+        if(final) {d_offsets[i] = sum;}
+        sum += d_counts[i];
+    }, n_hits);
+    if(!complete("srm_scan_wide_hits", n) || n_hits > INT_MAX) {return false;}
+    if(n_hits == 0) {return true;}
+    const int nh = (int) n_hits;
+    /* Admit the sort's transient key/value workspace with the hit buffers. */
+    if(!hit_particles.reserve(nh, "srm_wide_hit_particles") ||
+       !runs.reserve(nh, "srm_wide_runs") ||
+       !hit_keys.reserve(nh, "srm_wide_hit_keys", size_t(nh) * 2 * (sizeof(uint64_t) + sizeof(int)))) {return false;}
+    auto *keys = hit_keys.data;
+    auto *particles = hit_particles.data;
+    auto *first = runs.data;
+    Kokkos::parallel_for("srm_write_wide_hits", SrmRange(exec, 0, n), KOKKOS_LAMBDA(int i) {
+        if(d_counts[i] > 0) {walk_member(i, keys + d_offsets[i], particles + d_offsets[i]);}
+    });
+    Kokkos::Experimental::sort_by_key(exec, SrmBuildView<uint64_t>(keys, nh), SrmBuildView<int>(particles, nh));
+    int unique = 0;
+    Kokkos::parallel_scan("srm_find_wide_runs", SrmRange(exec, 0, nh),
+                          KOKKOS_LAMBDA(int i, int &sum, bool final) {
+        if(i == 0 || keys[i] != keys[i - 1]) {
+            if(final) {first[sum] = i;}
+            ++sum;
+        }
+    }, unique);
+    if(!complete("srm_find_wide_runs", nh) || !result.keys.reserve(unique, "srm_wide_keys") ||
+       !result.bounds.reserve(unique, "srm_wide_bounds")) {return false;}
+    auto *out_keys = result.keys.data;
+    auto *out = result.bounds.data;
+    Kokkos::parallel_for("srm_reduce_wide_hits", SrmRange(exec, 0, unique), KOKKOS_LAMBDA(int i) {
+        const int begin = first[i], end = i + 1 < unique ? first[i + 1] : nh;
+        const uint64_t key = keys[begin];
+        out_keys[i] = key;
+        auto &e = out[i];
+        srm_init_bound(e, key);
+        const auto &src = walk.top[walk.leaves[e.t_leaf].node];
+        for(int j = begin; j < end; ++j) {
+            const int p = particles[j];
+            double dx = pp[p].Pos[0] - src.center[0], dy = pp[p].Pos[1] - src.center[1], dz = pp[p].Pos[2] - src.center[2];
+            nearest_image(dx, dy, dz);
+            const double delta[3] = {dx, dy, dz};
+            for(int d = 0; d < 3; ++d) {
+                e.lo[d] = fminf(e.lo[d], srm_device_round(delta[d], false));
+                e.hi[d] = fmaxf(e.hi[d], srm_device_round(delta[d], true));
+            }
+            const int type = pp[p].Type;
+            e.reach[type] = fmaxf(e.reach[type], members[p].reach);
+        }
+    });
+    if(!complete("srm_reduce_wide_hits", unique)) {return false;}
+    result.size = unique;
+    return true;
+}
+
 enum SrmDeviceListDecline : unsigned {
     SRM_DEC_UNAVAILABLE = 1u << 0,
     SRM_DEC_TREE_VIEW   = 1u << 1,
@@ -571,6 +722,7 @@ enum SrmDeviceListDecline : unsigned {
     SRM_DEC_TILE        = 1u << 8,
     SRM_DEC_OUTPUT      = 1u << 9,
     SRM_DEC_DEADLINE    = 1u << 10,
+    SRM_DEC_WIDE        = 1u << 11,
 };
 
 unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> &send_offsets,
@@ -597,7 +749,9 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
     SrmBuildBuffer<SrmBuildLeaf> leaves;
     SrmBuildBuffer<SrmDeviceMember> member;
     SrmBuildBuffer<double> max_test;
-    SrmBuildBuffer<int> leaf_counts, leaf_offsets, status, rank_counts;
+    SrmBuildBuffer<int> leaf_counts, leaf_offsets, wide_flags, status, rank_counts, merge_order;
+    SrmWideBounds wide_bounds;
+    SrmWideScratch wide_scratch;
     SrmBuildBuffer<uint64_t> pairs;
     SrmBuildBuffer<long long> tile_offsets;
     SrmBuildBuffer<SourceReachEntry> bounds;
@@ -613,7 +767,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         if((!resident_top && !top.reserve(ntop, "srm_top")) || !leaves.reserve(nl, "srm_leaves") ||
            !member.reserve(np, "srm_members") || !max_test.reserve(nl, "srm_max_test") ||
            !leaf_counts.reserve(nl, "srm_leaf_counts") || !leaf_offsets.reserve(nl, "srm_leaf_offsets") ||
-           !status.reserve(1, "srm_status") ||
+           !wide_flags.reserve(nl, "srm_wide_flags") || !status.reserve(1, "srm_status") ||
            !rank_counts.reserve(nranks, "srm_rank_counts")) {return decline();}
         std::vector<SrmBuildLeaf> leaf_host(nl);
         for(int t = 0; t < nl; ++t) {
@@ -633,6 +787,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         auto *d_max = max_test.data;
         auto *d_counts = leaf_counts.data;
         auto *d_offsets = leaf_offsets.data;
+        auto *d_wide = wide_flags.data;
         auto *d_rank_counts = rank_counts.data;
         auto *covered = g_covered;
         const auto *pp = P;
@@ -671,24 +826,34 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         });
         Kokkos::parallel_for("srm_count_candidates", SrmRange(exec, 0, nl), KOKKOS_LAMBDA(int t) {
             d_counts[t] = 0;
+            d_wide[t] = 0;
             const int count = walk.walk(t, nullptr);
             if(count < 0 || (count > 0 && (counts[t] <= 0 || starts[t] < 0 || starts[t] > np - counts[t]))) {
                 Kokkos::atomic_exchange(d_error, 1);
+            } else if(count > SRM_DEVICE_WIDE_LEAF_CANDS) {
+                d_wide[t] = 1;
             } else {
                 d_counts[t] = count;
             }
         });
+        // Each field fits in the scan total: both the leaf and destination
+        // indices use 21 bits. Fuse the wide-leaf tally with the normal scan.
+        constexpr long long wide_unit = 1LL << (2 * SRM_DEVICE_KEY_BITS);
+        long long candidate_totals = 0;
         Kokkos::parallel_scan("srm_scan_candidates", SrmRange(exec, 0, nl),
                               KOKKOS_LAMBDA(int t, long long &sum, bool final) {
-            if(final) {d_offsets[t] = sum <= INT_MAX ? (int) sum : 0;}
-            sum += d_counts[t];
-        }, n_pairs);
+            if(final) {d_offsets[t] = (sum & (wide_unit - 1)) <= INT_MAX ? (int) (sum & (wide_unit - 1)) : 0;}
+            sum += d_counts[t] + d_wide[t] * wide_unit;
+        }, candidate_totals);
+        const int n_wide = candidate_totals / wide_unit;
+        n_pairs = candidate_totals & (wide_unit - 1);
+        const int n_normal = n_pairs <= INT_MAX ? (int) n_pairs : 0;
         int error = 0;
         if(!complete("srm_count_candidates", nl) ||
            !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
         if(n_pairs > INT_MAX) {return SRM_DEC_PAIRS_CAP;}
         if(expired()) {return SRM_DEC_DEADLINE;}
-        if(n_pairs == 0) {
+        if(n_normal == 0 && n_wide == 0) {
             device_outgoing = nullptr;
             return 0;
         }
@@ -702,108 +867,147 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         auto *d_pairs = pairs.data;
         auto *d_tiles = tile_offsets.data;
         auto *d_bounds = bounds.data;
-        Kokkos::parallel_for("srm_write_candidates", SrmRange(exec, 0, nl), KOKKOS_LAMBDA(int t) {
-            if(d_counts[t] > 0) {walk.walk(t, d_pairs + d_offsets[t]);}
-        });
-        Kokkos::sort(exec, SrmBuildView<uint64_t>(d_pairs, (size_t) n_pairs));
-        long long n_tiles = 0;
-        Kokkos::parallel_scan("srm_scan_tiles", SrmRange(exec, 0, (int) n_pairs),
-                              KOKKOS_LAMBDA(int i, long long &sum, bool final) {
-            if(final) {d_tiles[i] = sum;}
-            const int t = srm_device_source(d_pairs[i]);
-            const long long count = counts[t];
-            sum += (count + SRM_DEVICE_TILE - 1) / SRM_DEVICE_TILE;
-        }, n_tiles);
-        if(!complete("srm_scan_tiles", (int) n_pairs)) {return decline();}
-        /* Kokkos HIP requires league_size < maxGridSize[0]. */
-        if(n_tiles >= INT_MAX) {return SRM_DEC_TILES_CAP;}
-        Kokkos::parallel_for("srm_init_envelopes", SrmRange(exec, 0, (int) n_pairs), KOKKOS_LAMBDA(int i) {
-            auto &e = d_bounds[i];
-            e.t_leaf = srm_device_source(d_pairs[i]); e.u_leaf = srm_device_dest(d_pairs[i]);
-            for(int d = 0; d < 3; ++d) {e.lo[d] = INFINITY; e.hi[d] = -INFINITY;}
-            for(int d = 0; d < 6; ++d) {e.reach[d] = -1.0f;}
-        });
-        using TileTeam = Kokkos::TeamPolicy<SrmExec>;
-        using TileScratch = Kokkos::View<float[12][SRM_DEVICE_TILE], Kokkos::LayoutRight,
-                                         typename SrmExec::scratch_memory_space,
-                                         Kokkos::MemoryUnmanaged>;
-        const int team_size = gizmo_gpu_default_space_is_host() ? 1 : SRM_DEVICE_TILE;
-        const auto tile_policy = TileTeam(exec, (int) n_tiles, team_size)
-                                 .set_scratch_size(0, Kokkos::PerTeam(TileScratch::shmem_size()));
-        Kokkos::parallel_for("srm_tile_envelopes", tile_policy, KOKKOS_LAMBDA(const TileTeam::member_type &team) {
-            const int i = team.league_rank();
-            int lo = 0, hi = (int) n_pairs;
-            while(lo + 1 < hi) {
-                const int mid = lo + (hi - lo) / 2;
-                if(d_tiles[mid] <= i) {lo = mid;} else {hi = mid;}
-            }
-            auto &e = d_bounds[lo];
-            const int t = e.t_leaf, u = e.u_leaf;
-            const auto &src = walk.top[walk.leaves[t].node], &dst = walk.top[walk.leaves[u].node];
-            const int offset = (int) (i - d_tiles[lo]) * SRM_DEVICE_TILE;
-            const int first = starts[t] + offset;
-            const int remaining = counts[t] - offset;
-            const TileScratch tile(team.team_scratch(0));
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, SRM_DEVICE_TILE), [&](int lane) {
-                for(int d = 0; d < 3; ++d) {tile(d, lane) = INFINITY; tile(d + 3, lane) = -INFINITY;}
-                for(int k = 0; k < 6; ++k) {tile(k + 6, lane) = -1.0f;}
-                if(lane >= remaining) {return;}
-                const int p = sorted[first + lane];
-                if(p < 0 || p >= np) {Kokkos::atomic_exchange(d_error, 1); return;}
-                const auto &m = d_mem[p];
-                if(m.test < 0) {return;}
-                if(membership[p] != t) {Kokkos::atomic_exchange(d_error, 1); return;}
-                const double x = pp[p].Pos[0], y = pp[p].Pos[1], z = pp[p].Pos[2];
-                const double h = dst.half_len;
-                if(!map_overlap(dst.center[0] - x, dst.center[1] - y, dst.center[2] - z, h, h, h, m.test)) {return;}
-                double dx = x - src.center[0], dy = y - src.center[1], dz = z - src.center[2];
-                nearest_image(dx, dy, dz);
-                tile(0, lane) = srm_device_round(dx, false); tile(3, lane) = srm_device_round(dx, true);
-                tile(1, lane) = srm_device_round(dy, false); tile(4, lane) = srm_device_round(dy, true);
-                tile(2, lane) = srm_device_round(dz, false); tile(5, lane) = srm_device_round(dz, true);
-                tile(6 + pp[p].Type, lane) = m.reach;
+        if(n_normal > 0) {
+            Kokkos::parallel_for("srm_write_candidates", SrmRange(exec, 0, nl), KOKKOS_LAMBDA(int t) {
+                if(d_counts[t] > 0) {walk.walk(t, d_pairs + d_offsets[t]);}
             });
-            /* Directional float rounding commutes with extrema. Reduce in
-             * team scratch and publish one set of atomics for the whole tile. */
-            team.team_barrier();
-            for(int stride = SRM_DEVICE_TILE / 2; stride > 0; stride /= 2) {
-                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, stride), [&](int lane) {
-                    for(int d = 0; d < 3; ++d) {tile(d, lane) = fminf(tile(d, lane), tile(d, lane + stride));}
-                    for(int k = 3; k < 12; ++k) {tile(k, lane) = fmaxf(tile(k, lane), tile(k, lane + stride));}
+            Kokkos::sort(exec, SrmBuildView<uint64_t>(d_pairs, (size_t) n_pairs));
+            long long n_tiles = 0;
+            Kokkos::parallel_scan("srm_scan_tiles", SrmRange(exec, 0, n_normal),
+                                  KOKKOS_LAMBDA(int i, long long &sum, bool final) {
+                if(final) {d_tiles[i] = sum;}
+                const int t = srm_device_source(d_pairs[i]);
+                const long long count = counts[t];
+                sum += (count + SRM_DEVICE_TILE - 1) / SRM_DEVICE_TILE;
+            }, n_tiles);
+            if(!complete("srm_scan_tiles", n_normal)) {return decline();}
+            /* Kokkos HIP requires league_size < maxGridSize[0]. */
+            if(n_tiles >= INT_MAX) {return SRM_DEC_TILES_CAP;}
+            Kokkos::parallel_for("srm_init_envelopes", SrmRange(exec, 0, n_normal), KOKKOS_LAMBDA(int i) {
+                srm_init_bound(d_bounds[i], d_pairs[i]);
+            });
+            using TileTeam = Kokkos::TeamPolicy<SrmExec>;
+            using TileScratch = Kokkos::View<float[12][SRM_DEVICE_TILE], Kokkos::LayoutRight,
+                                             typename SrmExec::scratch_memory_space,
+                                             Kokkos::MemoryUnmanaged>;
+            const int team_size = gizmo_gpu_default_space_is_host() ? 1 : SRM_DEVICE_TILE;
+            const auto tile_policy = TileTeam(exec, (int) n_tiles, team_size)
+                                     .set_scratch_size(0, Kokkos::PerTeam(TileScratch::shmem_size()));
+            Kokkos::parallel_for("srm_tile_envelopes", tile_policy, KOKKOS_LAMBDA(const TileTeam::member_type &team) {
+                const int i = team.league_rank();
+                int lo = 0, hi = n_normal;
+                while(lo + 1 < hi) {
+                    const int mid = lo + (hi - lo) / 2;
+                    if(d_tiles[mid] <= i) {lo = mid;} else {hi = mid;}
+                }
+                auto &e = d_bounds[lo];
+                const int t = e.t_leaf, u = e.u_leaf;
+                const auto &src = walk.top[walk.leaves[t].node], &dst = walk.top[walk.leaves[u].node];
+                const int offset = (int) (i - d_tiles[lo]) * SRM_DEVICE_TILE;
+                const int first = starts[t] + offset;
+                const int remaining = counts[t] - offset;
+                const TileScratch tile(team.team_scratch(0));
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, SRM_DEVICE_TILE), [&](int lane) {
+                    for(int d = 0; d < 3; ++d) {tile(d, lane) = INFINITY; tile(d + 3, lane) = -INFINITY;}
+                    for(int k = 0; k < 6; ++k) {tile(k + 6, lane) = -1.0f;}
+                    if(lane >= remaining) {return;}
+                    const int p = sorted[first + lane];
+                    if(p < 0 || p >= np) {Kokkos::atomic_exchange(d_error, 1); return;}
+                    const auto &m = d_mem[p];
+                    if(m.test < 0) {return;}
+                    if(membership[p] != t) {Kokkos::atomic_exchange(d_error, 1); return;}
+                    const double x = pp[p].Pos[0], y = pp[p].Pos[1], z = pp[p].Pos[2];
+                    const double h = dst.half_len;
+                    if(!map_overlap(dst.center[0] - x, dst.center[1] - y, dst.center[2] - z, h, h, h, m.test)) {return;}
+                    double dx = x - src.center[0], dy = y - src.center[1], dz = z - src.center[2];
+                    nearest_image(dx, dy, dz);
+                    tile(0, lane) = srm_device_round(dx, false); tile(3, lane) = srm_device_round(dx, true);
+                    tile(1, lane) = srm_device_round(dy, false); tile(4, lane) = srm_device_round(dy, true);
+                    tile(2, lane) = srm_device_round(dz, false); tile(5, lane) = srm_device_round(dz, true);
+                    tile(6 + pp[p].Type, lane) = m.reach;
                 });
+                /* Directional float rounding commutes with extrema. Reduce in
+                 * team scratch and publish one set of atomics for the whole tile. */
                 team.team_barrier();
-            }
-            Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                if(tile(0, 0) > tile(3, 0)) {return;}
-                for(int d = 0; d < 3; ++d) {
-                    Kokkos::atomic_min(&e.lo[d], tile(d, 0));
-                    Kokkos::atomic_max(&e.hi[d], tile(d + 3, 0));
+                for(int stride = SRM_DEVICE_TILE / 2; stride > 0; stride /= 2) {
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, stride), [&](int lane) {
+                        for(int d = 0; d < 3; ++d) {tile(d, lane) = fminf(tile(d, lane), tile(d, lane + stride));}
+                        for(int k = 3; k < 12; ++k) {tile(k, lane) = fmaxf(tile(k, lane), tile(k, lane + stride));}
+                    });
+                    team.team_barrier();
                 }
-                for(int k = 0; k < 6; ++k) {
-                    if(tile(k + 6, 0) >= 0) {Kokkos::atomic_max(&e.reach[k], tile(k + 6, 0));}
+                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                    if(tile(0, 0) > tile(3, 0)) {return;}
+                    for(int d = 0; d < 3; ++d) {
+                        Kokkos::atomic_min(&e.lo[d], tile(d, 0));
+                        Kokkos::atomic_max(&e.hi[d], tile(d + 3, 0));
+                    }
+                    for(int k = 0; k < 6; ++k) {
+                        if(tile(k + 6, 0) >= 0) {Kokkos::atomic_max(&e.reach[k], tile(k + 6, 0));}
+                    }
+                });
+            });
+        }
+        if(n_wide > 0) {
+            stage = SRM_DEC_WIDE;
+            long long wide_hits = 0;
+            const bool built = srm_build_wide_bounds(exec, walk, d_wide, d_offsets, starts, counts, sorted,
+                                                     membership, d_mem, np, nl, d_error, complete, wide_scratch, wide_bounds, wide_hits);
+            n_pairs += wide_hits; // Broad-phase normal pairs plus exact wide particle/destination hits.
+            if(!built || n_normal > INT_MAX - wide_bounds.size) {return decline();}
+            wide_scratch.hit_counts.release();
+            wide_scratch.hit_offsets.release();
+            wide_scratch.hit_keys.release();
+            wide_scratch.hit_particles.release();
+            wide_scratch.runs.release();
+        }
+        const int n_wide_bounds = wide_bounds.size;
+        const int n_bounds = n_normal + n_wide_bounds;
+        const auto *d_wide_bounds = wide_bounds.bounds.data;
+        auto *d_order = merge_order.data;
+        if(n_normal > 0 && n_wide_bounds > 0) {
+            if(!merge_order.reserve(n_bounds, "srm_merge_order")) {return decline();}
+            d_order = merge_order.data;
+            const auto *wide_keys = wide_bounds.keys.data;
+            /* The streams have disjoint source leaves. Each row's merged
+             * position is its own index plus the number of smaller keys
+             * in the other stream. Preserve rank/source/destination order. */
+            Kokkos::parallel_for("srm_merge_bounds", SrmRange(exec, 0, n_bounds), KOKKOS_LAMBDA(int i) {
+                if(i < n_normal) {
+                    d_order[i + srm_lower_bound(wide_keys, n_wide_bounds, d_pairs[i])] = i;
+                } else {
+                    const int j = i - n_normal;
+                    d_order[j + srm_lower_bound(d_pairs, n_normal, wide_keys[j])] = i;
                 }
             });
-        });
+        }
+        const auto bound_at = KOKKOS_LAMBDA(int i) -> const SourceReachEntry & {
+            const int j = d_order ? d_order[i] : i;
+            return j < n_normal ? d_bounds[j] : d_wide_bounds[j - n_normal];
+        };
         /* Exact post-filter surviving destination counts per source leaf: abort ONLY
          * leaves whose true surviving hit count exceeds SRM_BUILD_MAX_DESTS_PER_LEAF,
          * matching host build_own_lists() with zero false node-bound fallbacks. */
         Kokkos::deep_copy(exec, SrmBuildView<int>(d_counts, nl), 0);
-        Kokkos::parallel_for("srm_leaf_hits", SrmRange(exec, 0, (int) n_pairs), KOKKOS_LAMBDA(int i) {
-            const auto &e = d_bounds[i];
+        Kokkos::parallel_for("srm_leaf_hits", SrmRange(exec, 0, n_bounds), KOKKOS_LAMBDA(int i) {
+            const auto &e = bound_at(i);
             if(e.lo[0] <= e.hi[0]) {Kokkos::atomic_inc(&d_counts[e.t_leaf]);}
         });
+        if(n_bounds > n_normal && !complete("srm_leaf_hits", n_bounds)) {return decline();}
+        if(!tile_offsets.reserve(n_bounds, "srm_pack_offsets")) {return decline();}
+        auto *d_pack_offsets = tile_offsets.data;
         int n_entries = 0;
-        Kokkos::parallel_scan("srm_scan_outgoing", SrmRange(exec, 0, (int) n_pairs),
+        Kokkos::parallel_scan("srm_scan_outgoing", SrmRange(exec, 0, n_bounds),
                               KOKKOS_LAMBDA(int i, int &sum, bool final) {
-            const auto &e = d_bounds[i];
+            const auto &e = bound_at(i);
             const bool keep = e.lo[0] <= e.hi[0] && d_counts[e.t_leaf] <= SRM_BUILD_MAX_DESTS_PER_LEAF;
             if(final) {
                 if(keep) {Kokkos::atomic_inc(&d_rank_counts[walk.leaves[e.u_leaf].owner]);}
-                d_tiles[i] = keep ? sum : -1;
+                d_pack_offsets[i] = keep ? sum : -1;
             }
             sum += keep;
         }, n_entries);
-        if(!complete("srm_scan_outgoing", (int) n_pairs) ||
+        if(!complete("srm_scan_outgoing", n_bounds) ||
            !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
         stage = SRM_DEC_OUTPUT;
         std::vector<int> hit_counts(nl);
@@ -814,9 +1018,9 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         if(n_entries > SRM_MAX_ENTRIES_PER_RANK || n_entries > INT_MAX / (int) sizeof(SourceReachEntry) ||
            !g_srm_device_outgoing.reserve(n_entries, "srm_outgoing")) {return decline();}
         auto *out = g_srm_device_outgoing.data;
-        Kokkos::parallel_for("srm_pack_outgoing", SrmRange(exec, 0, (int) n_pairs), KOKKOS_LAMBDA(int i) {
-            const long long off = d_tiles[i];
-            if(off >= 0) {out[off] = d_bounds[i];}
+        Kokkos::parallel_for("srm_pack_outgoing", SrmRange(exec, 0, n_bounds), KOKKOS_LAMBDA(int i) {
+            const long long off = d_pack_offsets[i];
+            if(off >= 0) {out[off] = bound_at(i);}
         });
 
         if(!complete("srm_pack_outgoing", n_entries) ||
