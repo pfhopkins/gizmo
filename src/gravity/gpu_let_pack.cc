@@ -797,6 +797,11 @@ using LetNativeRange = Kokkos::RangePolicy<LetExSpace, Kokkos::LaunchBounds<256,
 /* Optional RT/CR/sink fields increase projection register pressure. */
 using LetProjectionRange = Kokkos::RangePolicy<LetExSpace, Kokkos::LaunchBounds<256, 0>>;
 
+struct LetFrontierLevel {
+    uint32_t count;  /* Reservation cursor written by the preceding launch. */
+    int next_begin, failed;
+};
+
 struct LetNativeRunLayout {
     int root_begin, root_end;
     int peer_record_bias;
@@ -1673,9 +1678,14 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
     std::vector<int> replay;
     std::vector<uint64_t> run_tests, run_prefix;
     std::vector<LetNativePeerLayout> peer;
+    constexpr int batch_levels = 4;
+    /* Leave room for a guarded batch even if an exhausted-depth cursor
+     * unexpectedly contains work. */
+    constexpr int frontier_slots =
+        (gpu_let_source_depth / batch_levels + 1) * batch_levels + 1;
+    LetFrontierLevel batch[batch_levels + 1];
     int projection_failed = 0;
     GpuLetDiagnostics diag = {INT_MAX, INT_MAX, INT_MAX, 0, 0, 0};
-    uint32_t count = 0;
     const size_t installer_bytes = gpu_let_install_device_bytes();
     out->decline = GpuLetDeclineHbmCap;
     if(installer_bytes >= GIZMO_LET_TOTAL_DEV_CAP) {
@@ -1794,7 +1804,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         auto *d_prefix = buffers.alloc<uint64_t>(size_t(roots) + 1, "let_native_root_prefix");
         auto *d_replay = buffers.alloc<int>(replay.size(), "let_native_replay");
         auto *d_tests = buffers.alloc<uint64_t>(run_tests.size(), "let_native_tests");
-        auto *d_cursor = buffers.alloc<uint32_t>(gpu_let_source_depth + 1, "let_native_cursors");
+        auto *d_frontier = buffers.alloc<LetFrontierLevel>(frontier_slots, "let_native_frontier");
         auto *d_failed = buffers.alloc<int>(1, "let_native_projection_failed");
         auto *d_diag = buffers.alloc<GpuLetDiagnostics>(1, "let_native_diagnostics");
         /* The arena is uninitialized. Its capacity does not add per-build
@@ -1840,7 +1850,8 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         let_native_upload(ex, d_layout, layout.data(), layout.size());
         Kokkos::deep_copy(ex, Kokkos::View<int *, LetDevSpace, LetUnmanaged>(d_replay, replay.size()), 0);
         Kokkos::deep_copy(ex, Kokkos::View<uint64_t *, LetDevSpace, LetUnmanaged>(d_tests, run_tests.size()), uint64_t(0));
-        Kokkos::deep_copy(ex, Kokkos::View<uint32_t *, LetDevSpace, LetUnmanaged>(d_cursor, gpu_let_source_depth + 1), uint32_t(0));
+        Kokkos::deep_copy(ex, Kokkos::View<LetFrontierLevel *, LetDevSpace, LetUnmanaged>(
+            d_frontier, frontier_slots), LetFrontierLevel{});
         let_device_wait(ex);
 
         /* Even the worst permitted child group for every contributor must
@@ -1848,7 +1859,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         constexpr uint32_t max_contributors = UINT32_MAX / gpu_let_child_visits;
         if(uint32_t(roots) > max_contributors) {return 0;}
         GpuLetFrontierSelect select = {input, source, d_tasks, {{}, d_cover_real, d_cover_int, input.ncover},
-                                      d_replay, d_tests, d_diag, d_cursor, capacity};
+                                      d_replay, d_tests, d_diag, &d_frontier[0].count, capacity};
         const int nruns = input.nruns;
         const double t_seed = my_second();
         out->h2d_s = timediff(t_select, t_seed) - out->cover_gpu_s;
@@ -1870,40 +1881,58 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             }
             select.seed(i, lo, d_runs[lo].begin + i - d_layout[lo].root_begin, d_roots[i]);
         });
-        count = 0;
-        let_native_read(ex, &count, d_cursor, 1);
-        let_device_wait(ex);
-        if(let_native_check_error("gpu_let_seed")) {return 0;}
         const double t_bfs = my_second();
-        out->seed_s = timediff(t_seed, t_bfs);
-
         int level_start[gpu_let_source_depth + 1] = {};
         int levels = 0, end = 0;
-        while(count) {
-            if(count > uint32_t(capacity - end) || count > let_level_cap || count > max_contributors) {
+        constexpr size_t max_stride = 128 * 1024;
+        size_t launch_bound = size_t(roots) * gpu_let_child_visits;
+        for(int base = 0;; base += batch_levels) {
+            for(int level = base; level < base + batch_levels; ++level) {
+                select.cursor = &d_frontier[level + 1].count;
+                const int stride = int(std::max(size_t(1), std::min(launch_bound, max_stride)));
+                Kokkos::parallel_for("gpu_let_classify_level", LetNativeRange(ex, 0, stride),
+                    KOKKOS_LAMBDA(int i) {
+                        const uint32_t count = d_frontier[level].count;
+                        const int begin = level ? d_frontier[level - 1].next_begin : 0;
+                        const bool failed = (level && d_frontier[level - 1].failed) ||
+                            begin < 0 || begin > capacity || count > uint32_t(capacity - begin) ||
+                            count > let_level_cap || count > max_contributors ||
+                            (count && level >= gpu_let_source_depth);
+                        const int next = failed ? begin : begin + int(count);
+                        if(i == 0) {
+                            d_frontier[level].next_begin = next;
+                            d_frontier[level].failed = failed;
+                        }
+                        if(failed) {return;}
+                        for(int j = begin + i; j < next; j += stride) {
+                            select.classify(j, level, next);
+                        }
+                    });
+                /* Only needed to size the next launch. The device cursor
+                 * supplies the actual range, including an empty tail. */
+                launch_bound = size_t(stride) * gpu_let_child_visits;
+            }
+            let_native_read(ex, batch, d_frontier + base, batch_levels + 1);
+            let_device_wait(ex);
+            if(let_native_check_error("gpu_let_classify_batch") || batch[batch_levels - 1].failed) {
                 return 0;
             }
-            const int begin = end;
-            end += int(count);
-            level_start[++levels] = end;
-            select.cursor = d_cursor + levels;
-            Kokkos::parallel_for("gpu_let_classify_level", LetNativeRange(ex, begin, end),
-                KOKKOS_LAMBDA(int i) {select.classify(i, levels - 1, end);});
-            let_native_read(ex, &count, select.cursor, 1);
-            let_device_wait(ex);
-            if(let_native_check_error("gpu_let_classify_level")) {return 0;}
+            for(int k = 0; k < batch_levels && batch[k].count; ++k) {
+                end = level_start[++levels] = batch[k].next_begin;
+            }
+            launch_bound = batch[batch_levels].count;
+            if(!launch_bound) {break;}
         }
+        /* Seed and the first classify batch share a completion point. */
+        out->seed_s = timediff(t_seed, t_bfs);
         out->levels = levels;
         out->tasks = end;
-        const double t_cert = my_second();
-        out->bfs_s = timediff(t_bfs, t_cert);
+        const double t_order = my_second();
+        out->bfs_s = timediff(t_bfs, t_order);
+        /* Certification and ordering share the prefix completion point. */
         select.tests = d_tests + test_slots;
         Kokkos::parallel_for("gpu_let_certify_closes", LetNativeRange(ex, 0, end),
             KOKKOS_LAMBDA(int i) {select.certify_close(i);});
-        let_device_wait(ex);
-        if(let_native_check_error("gpu_let_certify_closes")) {return 0;}
-        const double t_order = my_second();
-        out->cert_s = timediff(t_cert, t_order);
 
         for(int level = levels - 1; level >= 0; --level) {
             Kokkos::parallel_for("gpu_let_count_level", LetNativeRange(ex, level_start[level], level_start[level + 1]),
@@ -1934,7 +1963,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         let_native_read(ex, run_tests.data(), d_tests, run_tests.size());
         let_native_read(ex, &diag, d_diag, 1);
         let_device_wait(ex);
-        if(let_native_check_error("gpu_let_root_offsets")) {return 0;}
+        if(let_native_check_error("gpu_let_certify_and_root_offsets")) {return 0;}
         for(int r = 0; r < nruns; ++r) {
             for(int lane = 0; lane < gpu_let_test_stripes; ++lane) {
                 const size_t i = size_t(r) * gpu_let_test_stripes + lane;
@@ -2310,6 +2339,11 @@ struct GpuLetEncodePipeline {
     int *failure;
     size_t slice_bytes_cap;
     bool in_use;
+    GizmoGpuEvent completion{};
+    bool event_created = false;
+    bool event_recorded = false;
+
+    ~GpuLetEncodePipeline() {completion.destroy();}
 };
 
 #if GIZMO_GPU_LET_NATIVE_ENABLED
@@ -2379,6 +2413,17 @@ bool gpu_let_encode_pipeline_open(GpuLetEncodePipeline **pipeline)
         try {
             auto *p = new GpuLetEncodePipeline{LetExSpace(stream), host,
                 reinterpret_cast<int *>(reinterpret_cast<unsigned char *>(host) + bytes), bytes, true};
+            if(!GizmoGpuEvent::error_pending()) {
+                p->event_created = !p->completion.create();
+                if(!p->event_created) {
+                    /* Event setup is optional. The encoder can still fence. */
+#ifdef KOKKOS_ENABLE_HIP
+                    (void) hipGetLastError();
+#else
+                    (void) cudaGetLastError();
+#endif
+                }
+            }
             if(!let_encode_pipeline_cache) {let_encode_pipeline_cache = p;}
             *pipeline = p;
             return true;
@@ -2436,6 +2481,28 @@ int gpu_let_encode_window_finish(GpuLetEncodePipeline *pipeline)
     (void) pipeline;
 #endif
     return 0;
+}
+
+bool gpu_let_encode_window_query(GpuLetEncodePipeline *pipeline, int &ok)
+{
+    ok = 0;
+#if GIZMO_GPU_LET_NATIVE_ENABLED
+    const int result = pipeline->event_recorded ? pipeline->completion.query() : GIZMO_GPU_EVENT_ERROR;
+    if(result == GIZMO_GPU_EVENT_NOT_READY) {return false;}
+    try {
+        /* A missing event or query error does not relinquish buffer ownership. */
+        if(result != GIZMO_GPU_EVENT_COMPLETE) {pipeline->ex.fence(g_lbl_let_cover_fence);}
+        const bool failed = let_native_check_error("let_encode_window");
+        ok = !(pipeline->event_recorded && result == GIZMO_GPU_EVENT_ERROR) &&
+             !failed && !*pipeline->failure;
+    } catch(...) {
+        let_dev_fence_recover(pipeline->ex, g_lbl_let_cover_recover);
+        (void) let_native_check_error("let_encode_window_recover");
+    }
+#else
+    (void) pipeline;
+#endif
+    return true;
 }
 
 int gpu_let_map_pinned_windows(const GizmoLetMpiWindows &host, GizmoLetMpiWindows &device)
@@ -2561,6 +2628,21 @@ int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigne
         if(pipeline) {
             Kokkos::deep_copy(ex, Kokkos::View<int *, LetPinned, LetUnmanaged>(pipeline->failure, 1),
                 Kokkos::View<const int *, LetDevSpace, LetUnmanaged>(failed, 1));
+            pipeline->event_recorded = false;
+            if(pipeline->event_created && !GizmoGpuEvent::error_pending()) {
+                if(!pipeline->completion.record(ex)) {
+                    pipeline->event_recorded = true;
+                } else {
+                    /* Event-only record failure (no error was pending before record):
+                     * clear the event error so the stream-fence fallback does not
+                     * misclassify an event failure as an encode kernel failure. */
+#ifdef KOKKOS_ENABLE_HIP
+                    (void) hipGetLastError();
+#elif defined(KOKKOS_ENABLE_CUDA)
+                    (void) cudaGetLastError();
+#endif
+                }
+            }
             return 1;
         }
         let_native_read(ex, &failure, failed, 1);

@@ -147,6 +147,9 @@ int gpu_let_map_pinned_windows(const GizmoLetMpiWindows &host, GizmoLetMpiWindow
 int gpu_let_encode_window(const GizmoLetWindowSlice *slices, int nslice, unsigned char *window,
                           GpuLetEncodePipeline *pipeline = nullptr);
 int gpu_let_encode_window_finish(GpuLetEncodePipeline *pipeline);
+/* True when the encoder has released its buffers, with the verdict in ok.
+ * Falls back to finish if the completion event could not be recorded. */
+bool gpu_let_encode_window_query(GpuLetEncodePipeline *pipeline, int &ok);
 
 /* The host supplies compact metadata in peer and source order. The dispatcher
  * uploads these arrays and supplies the live source extents. */

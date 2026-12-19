@@ -331,8 +331,8 @@ static KOKKOS_INLINE_FUNCTION void tree_mirror_put_moments(const struct gpu_grav
 
 namespace {
 
-/* The borrowers finish their copies and kernels before returning. Busy also
- * protects the slab if the allocator re-enters the idle trim on OOM. */
+/* A borrow spans the copies, kernels and readback. Busy also protects the
+ * slab if the allocator re-enters the idle trim on OOM. */
 struct LetDirectInstallPool {
     unsigned char *data = nullptr;
     size_t capacity = 0;
@@ -361,8 +361,9 @@ LetDirectInstallPool let_direct_install_pool, pseudo_top_pool;
 
 struct LetScratchBorrow {
     LetDirectInstallPool &pool;
+    bool deferred = false;
     explicit LetScratchBorrow(LetDirectInstallPool &p) : pool(p) {pool.busy = true;}
-    ~LetScratchBorrow() {pool.busy = false;}
+    ~LetScratchBorrow() {if(!deferred) {pool.busy = false;}}
 };
 
 struct LetScratchLayout {
@@ -3492,16 +3493,104 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
     return (bad_host < (long long) nblocks) ? bad_host : -1;
 }
 
+struct LetInstallReadback {
+    long long *bad_pair;
+    const int *ids;
+    const let_install_dev_block *blocks;
+    int *remote_ids;
+    int n_peers, n_blocks, first_slot, foreign_cap, remote_cap;
+
+    long long status(int *bad_peer_out) const
+    {
+        if(gizmo_gpu_check_last_error("let_install_dev_decode", n_blocks) != 0) {return -3;}
+        if(bad_pair[0] < (long long) n_peers) {
+            if(bad_peer_out) {*bad_peer_out = (int) bad_pair[0];}
+            return -4;
+        }
+        return bad_pair[1] < (long long) n_blocks ? bad_pair[1] : -1;
+    }
+
+    void publish_ids() const
+    {
+        if(ids) {
+            for(int b = 0; b < n_blocks; ++b) {
+                const auto &block = blocks[b];
+                const int slot_start = block.slot_base + block.j0 - first_slot;
+                for(int q = 0; q < block.j1 - block.j0; ++q) {
+                    const int slot = slot_start + q;
+                    if(slot >= 0 && slot < foreign_cap && slot < remote_cap) {
+                        remote_ids[slot] = ids[block.rid_off + size_t(q)];
+                    }
+                }
+            }
+        }
+    }
+};
+
+struct GpuLetInstallPipeline {
+    Kokkos::DefaultExecutionSpace ex;
+    GizmoGpuEvent completion;
+    long long *pinned = nullptr;
+    size_t pinned_bytes = 0;
+    LetInstallReadback readback{};
+    bool event_created = false;
+    bool pending = false;
+
+    ~GpuLetInstallPipeline() {
+        completion.destroy();
+        gizmo_gpu_free_pinned_host(pinned);
+    }
+};
+
+static void let_install_window_recover(Kokkos::DefaultExecutionSpace &ex)
+{
+    try {ex.fence(g_let_install_recover_lbl);}
+    catch(const std::exception &e) {
+        char fmsg[256];
+        snprintf(fmsg, sizeof(fmsg), "gpu_let_install_device_window: recovery fence failed: %s", e.what());
+        gizmo_fatal_hard_exit_reviewed(7713, fmsg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(7713, "gpu_let_install_device_window: recovery fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    gizmo_request_controlled_stop(7713, "gpu_let_install_device_window: device copy/launch/completion failed",
+                                  __FILE__, __LINE__, __FUNCTION__);
+}
+
+bool gpu_let_install_window_query(GpuLetInstallPipeline *pipeline, long long &result)
+{
+    const int completion = pipeline->completion.query();
+    if(completion == GIZMO_GPU_EVENT_NOT_READY) {return false;}
+    if(completion == GIZMO_GPU_EVENT_COMPLETE) {
+        result = pipeline->readback.status(nullptr);
+        if(result == -1) {pipeline->readback.publish_ids();}
+    } else {
+        let_install_window_recover(pipeline->ex);
+        result = -3;
+    }
+    pipeline->pending = false;
+    let_direct_install_pool.busy = false;
+    return true;
+}
+
+void gpu_let_install_pipeline_close(GpuLetInstallPipeline *pipeline)
+{
+    delete pipeline;
+}
+
 static long long let_install_device_window(const unsigned char *d_recv_buf, size_t recv_bytes,
                                                    const struct let_install_dev_peer *peers_host, int n_peers,
                                                    const struct let_install_dev_block *blocks_host, int n_blocks,
                                                    integertime ti_build, struct let_wire_kind_sizes kind_sizes,
                                                    int foreign_id_cap, int *foreign_remote_id_host,
-                                                   int foreign_remote_id_cap, int *bad_peer_out, bool chunked)
+                                                   int foreign_remote_id_cap, int *bad_peer_out, bool chunked,
+                                                   GpuLetInstallPipeline *pipeline = nullptr)
 {
     if(bad_peer_out) {*bad_peer_out = -1;}
     if(n_peers <= 0 || n_blocks <= 0) {return -1;}
     if(!d_recv_buf || !peers_host || !blocks_host) {return -2;}
+    auto &pool = let_direct_install_pool;
+    if(pool.busy) {return -3;}
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
     } catch(...) {
@@ -3573,10 +3662,42 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
 
     /* Host staging declared OUTSIDE try so catch fences before any destructor runs. */
     std::vector<int> rid_stage_host;
-    long long bad_pair_host[2] = {(long long) n_peers, (long long) n_blocks};
-    if(stage_rid) {
+    long long bad_pair_local[2];
+    long long *bad_pair_host = bad_pair_local;
+    int *ids_host = nullptr;
+    bool async = pipeline && pipeline->event_created;
+    if(async) {
+        try {
+            const size_t bytes = sizeof(bad_pair_local) + (stage_rid ? rid_total_nodes * sizeof(int) : 0);
+            if(bytes > pipeline->pinned_bytes) {
+                gizmo_gpu_free_pinned_host(pipeline->pinned);
+                pipeline->pinned = nullptr;
+                pipeline->pinned_bytes = 0;
+                const size_t used = gpu_let_pack_pinned_bytes() + let_mpi_recv_pinned_bytes() +
+                                    gpu_let_install_pinned_bytes();
+                if(used <= GIZMO_LET_TOTAL_PIN_CAP && bytes <= GIZMO_LET_TOTAL_PIN_CAP - used) {
+                    pipeline->pinned = static_cast<long long *>(
+                        gizmo_gpu_alloc_pinned_host(bytes, "let_direct_install_readback"));
+                    if(pipeline->pinned) {pipeline->pinned_bytes = bytes;}
+                }
+            }
+            async = pipeline->pinned != nullptr;
+            if(async) {
+                bad_pair_host = pipeline->pinned;
+                if(stage_rid) {ids_host = reinterpret_cast<int *>(bad_pair_host + 2);}
+            }
+        } catch(...) {
+            async = false;
+            bad_pair_host = bad_pair_local;
+            ids_host = nullptr;
+        }
+    }
+    bad_pair_host[0] = n_peers;
+    bad_pair_host[1] = n_blocks;
+    if(stage_rid && !async) {
         try {
             rid_stage_host.resize(rid_total_nodes);
+            ids_host = rid_stage_host.data();
         } catch(const std::bad_alloc &) {
             return -2;
         }
@@ -3592,9 +3713,8 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
     const auto bad_pair_off = layout.add<long long>(2);
     const auto rid_off = layout.add<int>(stage_rid ? rid_total_nodes : 0);
 
-    auto &pool = let_direct_install_pool;
     LetScratchBorrow borrow(pool);
-    Kokkos::DefaultExecutionSpace ex;
+    auto ex = async ? pipeline->ex : Kokkos::DefaultExecutionSpace{};
     try
     {
         const bool ready = pool.reserve(layout.bytes, "let_direct_install_scratch", chunked);
@@ -3754,56 +3874,52 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
             if(failed) {Kokkos::atomic_min(&d_bad_pair[1], (long long) b_idx);}
         });
 
-        Kokkos::deep_copy(ex,
-                          Kokkos::View<long long *, Kokkos::HostSpace, Unm>(bad_pair_host, 2),
+        const LetInstallReadback readback = {bad_pair_host, ids_host, blocks_host, foreign_remote_id_host,
+            n_peers, n_blocks, tree_base + max_nodes, n_foreign, foreign_remote_id_cap};
+        if(async) {
+            using Pinned = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+            Kokkos::deep_copy(ex, Kokkos::View<long long *, Pinned, Unm>(bad_pair_host, 2),
+                              Kokkos::View<const long long *, DevSpace, Unm>(d_bad_pair, 2));
+            if(stage_rid) {
+                Kokkos::deep_copy(ex, Kokkos::View<int *, Pinned, Unm>(ids_host, rid_total_nodes),
+                                  Kokkos::View<const int *, DevSpace, Unm>(d_rid, rid_total_nodes));
+            }
+            if(!GizmoGpuEvent::error_pending()) {
+                if(!pipeline->completion.record(ex)) {
+                    pipeline->readback = readback;
+                    pipeline->pending = true;
+                    borrow.deferred = true;
+                    return -1;
+                }
+#ifdef KOKKOS_ENABLE_HIP
+                (void) hipGetLastError();
+#elif defined(KOKKOS_ENABLE_CUDA)
+                (void) cudaGetLastError();
+#endif
+            }
+            ex.fence();
+            const long long result = readback.status(bad_peer_out);
+            if(result == -1) {readback.publish_ids();}
+            return result;
+        }
+
+        Kokkos::deep_copy(ex, Kokkos::View<long long *, Kokkos::HostSpace, Unm>(bad_pair_host, 2),
                           Kokkos::View<const long long *, DevSpace, Unm>(d_bad_pair, 2));
         ex.fence();
-        if(gizmo_gpu_check_last_error("let_install_dev_decode", n_blocks) != 0) {
-            return -3;
-        }
-
-        if(bad_pair_host[0] < (long long) n_peers) {
-            if(bad_peer_out) {*bad_peer_out = (int) bad_pair_host[0];}
-            return -4;
-        }
-        if(bad_pair_host[1] < (long long) n_blocks) {
-            return bad_pair_host[1];
-        }
-
-        if(stage_rid) {
-            Kokkos::deep_copy(ex,
-                              Kokkos::View<int *, Kokkos::HostSpace, Unm>(rid_stage_host.data(), rid_total_nodes),
+        const long long result = readback.status(bad_peer_out);
+        if(result == -1 && stage_rid) {
+            Kokkos::deep_copy(ex, Kokkos::View<int *, Kokkos::HostSpace, Unm>(ids_host, rid_total_nodes),
                               Kokkos::View<const int *, DevSpace, Unm>(d_rid, rid_total_nodes));
             ex.fence();
-            for(int b = 0; b < n_blocks; b++) {
-                const int cnt = blocks_host[b].j1 - blocks_host[b].j0;
-                const size_t r_base = blocks_host[b].rid_off;
-                const int slot_start = blocks_host[b].slot_base + blocks_host[b].j0 - (tree_base + max_nodes);
-                for(int q = 0; q < cnt; q++) {
-                    const int foreign_slot = slot_start + q;
-                    if(foreign_slot >= 0 && foreign_slot < n_foreign && foreign_slot < foreign_remote_id_cap) {
-                        foreign_remote_id_host[foreign_slot] = rid_stage_host[r_base + (size_t) q];
-                    }
-                }
-            }
+            readback.publish_ids();
         }
+        return result;
     }
     catch(...)
     {
-        try { ex.fence(g_let_install_recover_lbl); }
-        catch(const std::exception &e) {
-            char fmsg[256];
-            snprintf(fmsg, sizeof(fmsg), "gpu_let_install_device_window: recovery fence failed: %s", e.what());
-            gizmo_fatal_hard_exit_reviewed(7713, fmsg, __FILE__, __LINE__, __FUNCTION__);
-        } catch(...) {
-            gizmo_fatal_hard_exit_reviewed(7713, "gpu_let_install_device_window: recovery fence failed",
-                                           __FILE__, __LINE__, __FUNCTION__);
-        }
-        gizmo_request_controlled_stop(7713, "gpu_let_install_device_window: device copy/launch/fence failed",
-                                      __FILE__, __LINE__, __FUNCTION__);
+        let_install_window_recover(ex);
         return -3;
     }
-    return -1;
 }
 
 extern "C" long long gpu_let_install_device_window(const unsigned char *buf, size_t bytes,
@@ -3816,10 +3932,25 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *buf, siz
 
 long long gpu_let_install_direct_chunks(const unsigned char *buf, size_t bytes,
     const let_install_dev_peer *peers, int np, const let_install_dev_block *blocks, int nb,
-    integertime ti, let_wire_kind_sizes sizes, int id_cap, int *remote_ids, int remote_cap)
+    integertime ti, let_wire_kind_sizes sizes, int id_cap, int *remote_ids, int remote_cap,
+    GpuLetInstallPipeline **pipeline, bool *pending)
 {
-    return let_install_device_window(buf, bytes, peers, np, blocks, nb, ti, sizes,
-                                     id_cap, remote_ids, remote_cap, nullptr, true);
+    if(pending) {*pending = false;}
+    if(pipeline && pending && np > 0 && !*pipeline && !GizmoGpuEvent::error_pending()) {
+        try {*pipeline = new GpuLetInstallPipeline;}
+        catch(...) {*pipeline = nullptr;}
+        if(*pipeline) {
+            (*pipeline)->event_created = !(*pipeline)->completion.create();
+            if(!(*pipeline)->event_created) {
+                (void) gizmo_gpu_check_last_error("let_install_event_create", 0, -1, false);
+            }
+        }
+    }
+    auto *async = pipeline && pending ? *pipeline : nullptr;
+    const long long result = let_install_device_window(buf, bytes, peers, np, blocks, nb, ti, sizes,
+                                      id_cap, remote_ids, remote_cap, nullptr, true, async);
+    if(async) {*pending = async->pending;}
+    return result;
 }
 
 /* Each pair carries the local node index and a link or a subtree

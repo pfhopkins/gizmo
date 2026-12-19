@@ -4504,10 +4504,6 @@ int gpu_let_direct_census(int peer, uint64_t *header_bytes, int *topology);
 int gpu_let_direct_topleaves(int *pairs, int count, int base, bool redirect, bool has_subtree = false,
                               bool *capacity_refused = nullptr);
 int gpu_let_finalize_device_topleaves();
-long long gpu_let_install_direct_chunks(const unsigned char *buf, size_t bytes,
-    const let_install_dev_peer *peers, int np, const let_install_dev_block *blocks, int nb,
-    integertime ti, let_wire_kind_sizes sizes, int id_cap, int *remote_ids, int remote_cap);
-
 static bool let_has_host_aos();
 
 /* Owner-built cover topologies (see LETNativeCoverBuilder), gathered after the clusters. */
@@ -5799,16 +5795,19 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         auto &win = lane[w];
         int req = 0;
         for(const auto &r : win.recv) {
-            MPI_Irecv(windows.recv[w] + r.offset, r.bytes, MPI_BYTE, r.peer,
-                      TAG_LET_KINDS, MPI_COMM_WORLD, &win.requests[req++]);
+            const int rc = MPI_Irecv(windows.recv[w] + r.offset, r.bytes, MPI_BYTE, r.peer,
+                                     TAG_LET_KINDS, MPI_COMM_WORLD, &win.requests[req++]);
+            if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "LET direct MPI_Irecv failed");}
         }
     };
     auto post_sends = [&](int w, bool send_empty = false) {
         auto &win = lane[w];
         size_t req = win.recv.size();
         for(const auto &s : win.send) {
-            MPI_Isend(windows.send[w] + s.offset, send_empty ? 0 : s.bytes, MPI_BYTE, s.peer,
-                      TAG_LET_KINDS, MPI_COMM_WORLD, &win.requests[req++]);
+            const int rc = MPI_Isend(send_empty ? nullptr : windows.send[w] + s.offset,
+                                     send_empty ? 0 : s.bytes, MPI_BYTE, s.peer,
+                                     TAG_LET_KINDS, MPI_COMM_WORLD, &win.requests[req++]);
+            if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "LET direct MPI_Isend failed");}
         }
     };
     auto cancel_recvs = [&](int w) {
@@ -5847,7 +5846,10 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         } catch(const std::bad_alloc &) {return install_oom;}
         return 0;
     };
-    auto install = [&](int w) {
+    const auto install_status = [=](long long result) {
+        return result == -1 ? 0 : (result == -2 ? install_oom : install_internal);
+    };
+    auto install = [&](int w, GpuLetInstallPipeline **pipeline = nullptr, bool *pending = nullptr) {
         const auto &win = lane[w];
         int id_cap = 0;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
@@ -5855,8 +5857,9 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
 #endif
         const long long result = gpu_let_install_direct_chunks(device_windows.recv[w], win.in_bytes,
             peers.data(), (int) peers.size(), blocks.data(), (int) blocks.size(), All.Ti_Current,
-            kind_sizes, id_cap, g_foreign_remote_id.data(), (int) g_foreign_remote_id.size());
-        return result == -1 ? 0 : (result == -2 ? install_oom : install_internal);
+            kind_sizes, id_cap, g_foreign_remote_id.data(), (int) g_foreign_remote_id.size(),
+            pipeline, pending);
+        return install_status(result);
     };
 
     int step = 1, end = -admission[2], status = 0;
@@ -5864,6 +5867,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
     GpuLetEncodePipeline *encoder = nullptr;
     int serial = 1;
     std::vector<std::pair<int, int>> precomputed_sched;
+    std::vector<MPI_Status> recv_statuses;
     if(admission[3] && !device_aliases) {
         const size_t extra_per_rank = 2 * (sizeof(GizmoLetWindowSlice) + sizeof(MPI_Request));
         if(size_t(NTask) <= 16 * 1024 * 1024 / extra_per_rank) {
@@ -5889,6 +5893,7 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
             std::vector<int> my_sb, all_sb;
             try {
                 precomputed_sched.reserve((size_t)n_steps);
+                recv_statuses.resize(NTask);
                 my_sb.assign((size_t)stride, 0);
                 all_sb.resize((size_t)NTask * (size_t)stride);
                 for(int s = 1; s < n_steps; ++s) {
@@ -5955,103 +5960,161 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
         MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     } else if(precomputed_sched.size() >= 2) {
-        /* Zero-Allreduce precomputed double-buffered LET exchange:
-         * every peer appears in a unique round, so each rank posts next-round sends as
-         * soon as its GPU encode finishes (before local install(w)), overlapping network
-         * transfer of round ri+1 with GPU decode+install of round ri with zero global
-         * per-round credit_vote barriers. On any local error, remaining scheduled
-         * sends/recvs still drain hang-free before the single final status Allreduce. */
-        double encode_s = 0;
-        auto begin_encode = [&](int w) {
-            const auto &send = lane[w].send;
-            if(send.empty()) {return true;}
-            const double begin = my_second();
-            const bool ok = gpu_let_encode_window(send.data(), (int) send.size(), windows.send[w], encoder);
-            encode_s += timediff(begin, my_second());
-            return ok;
+        /* Each peer occurs once in this schedule. Independent windows can
+         * post sends and install in readiness order into fixed foreign slots. */
+        enum class SendState {Queued, Encoding, Posted, Done};
+        struct Progress {
+            int round = -1;
+            SendState send = SendState::Queued;
+            bool received = false, installed = false;
+            double recv_begin = 0, send_begin = 0;
+        } progress[2];
+        GpuLetInstallPipeline *installer = nullptr;
+        int encoding = -1, installing = -1;
+        int next_round = 0;
+        const int n_rounds = (int) precomputed_sched.size();
+        double encode_s = 0, install_begin = 0;
+
+        auto refill = [&](int w) {
+            if(next_round == n_rounds) {return;}
+            auto &p = progress[w];
+            const auto &span = precomputed_sched[next_round];
+            prepare(lane[w], span.first, span.second);
+            p = {};
+            p.round = next_round++;
+            p.recv_begin = my_second();
+            post_recvs(w);
         };
-        auto finish_encode = [&](int w) {
-            if(lane[w].send.empty()) {return true;}
-            const double begin = my_second();
-            const bool ok = gpu_let_encode_window_finish(encoder);
-            encode_s += timediff(begin, my_second());
-            return ok;
+        auto send_window = [&](int w, bool encoded) {
+            auto &p = progress[w];
+            p.send_begin = my_second();
+            /* A failed producer still matches every posted receive. A short
+             * frame prevents a peer from decoding an uninitialized window. */
+            post_sends(w, !encoded);
+            p.send = SendState::Posted;
+        };
+        auto test = [](int n, MPI_Request *req, MPI_Status *statuses) {
+            if(!n) {return true;}
+            int done = 0;
+            const int rc = MPI_Testall(n, req, &done, statuses);
+            if(rc != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc, "LET direct MPI_Testall failed");}
+            return done != 0;
         };
 
-        const int n_rounds = (int)precomputed_sched.size();
-        std::vector<MPI_Status> recv_statuses;
-        try {recv_statuses.resize((size_t)NTask);} catch(const std::bad_alloc &) {status = install_oom;}
-        bool encode_ok[2] = {false, false};
-        prepare(lane[0], precomputed_sched[0].first, precomputed_sched[0].second);
-        prepare(lane[1], precomputed_sched[1].first, precomputed_sched[1].second);
-        post_recvs(0);
-        post_recvs(1);
-        if(status == 0 || status == install_oom) {
-            encode_ok[0] = begin_encode(0) && finish_encode(0);
-            if(!encode_ok[0]) {status = prepare_failed;}
-        }
-        if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
-
-        for(int ri = 0; ri < n_rounds; ++ri) {
-            const int w = ri & 1;
-            const int other = w ^ 1;
-            const bool has_next = (ri + 1 < n_rounds);
-            const bool has_next2 = (ri + 2 < n_rounds);
-            auto &win = lane[w];
-            if(ri == 0) {post_sends(0, !encode_ok[0]);}
-            /* Keep encoding outgoing slices even after a local install_oom so healthy
-             * peers receive valid wire records and never convert install_oom (-2) into
-             * install_internal (-3) in the final status reduction. */
-            const bool can_encode_next = has_next && (status == 0 || status == install_oom)
-                                      && !gizmo_controlled_stop_local_reason();
-            const bool launched = can_encode_next && begin_encode(other);
-
-            if(!status && !gizmo_controlled_stop_local_reason()) {status = plan_install(win);}
-            double wait_begin = my_second();
-            MPI_Status *st_ptr = (!recv_statuses.empty() && win.recv.size() <= recv_statuses.size())
-                               ? recv_statuses.data() : MPI_STATUSES_IGNORE;
-            MPI_Waitall((int) win.recv.size(), win.requests.data(), st_ptr);
-            const double recv_wait = timediff(wait_begin, my_second());
-            recv_s += recv_wait;
-            wait_s += recv_wait;
-            if(st_ptr != MPI_STATUSES_IGNORE && status == 0) {
-                for(size_t r_idx = 0; r_idx < win.recv.size(); ++r_idx) {
-                    int got = 0;
-                    MPI_Get_count(&st_ptr[r_idx], MPI_BYTE, &got);
-                    if(got != win.recv[r_idx].bytes) {status = prepare_failed; break;}
+        refill(0);
+        refill(1);
+        const double progress_begin = my_second();
+        while(rounds < n_rounds) {
+            if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
+            if(encoding >= 0) {
+                int ok = 0;
+                if(gpu_let_encode_window_query(encoder, ok)) {
+                    if(!ok || gizmo_controlled_stop_local_reason()) {status = install_internal;}
+                    send_window(encoding, ok && status != install_internal);
+                    encoding = -1;
                 }
             }
 
-            if(has_next) {
-                const bool encoded = launched ? finish_encode(other) : false;
-                encode_ok[other] = can_encode_next && encoded;
-                if(can_encode_next && !encoded) {status = prepare_failed;}
-                /* Post round ri+1 sends immediately onto lane[other]'s disjoint send buffer
-                 * so network transfer overlaps with local GPU install(w) below. Send 0-byte
-                 * abort frames if encode failed so healthy peers never decode stale bytes. */
-                post_sends(other, !encode_ok[other]);
+            for(int w = 0; w < 2; ++w) {
+                auto &p = progress[w];
+                auto &win = lane[w];
+                if(p.round < 0) {continue;}
+                if(!p.received && test((int) win.recv.size(), win.requests.data(), recv_statuses.data())) {
+                    p.received = true;
+                    recv_s += timediff(p.recv_begin, my_second());
+                    for(size_t r = 0; r < win.recv.size(); ++r) {
+                        int got = 0;
+                        if(MPI_Get_count(&recv_statuses[r], MPI_BYTE, &got) != MPI_SUCCESS ||
+                           got != win.recv[r].bytes) {status = install_internal;}
+                    }
+                }
+                if(p.send == SendState::Posted &&
+                   test((int) win.send.size(), win.requests.data() + win.recv.size(), MPI_STATUSES_IGNORE)) {
+                    p.send = SendState::Done;
+                    send_s += timediff(p.send_begin, my_second());
+                }
             }
 
-            const double install_begin = my_second();
-            if(!status && !gizmo_controlled_stop_local_reason()) {status = install(w);}
-            install_s += timediff(install_begin, my_second());
-
-            wait_begin = my_second();
-            MPI_Waitall((int) win.send.size(), win.requests.data() + win.recv.size(), MPI_STATUSES_IGNORE);
-            const double send_wait = timediff(wait_begin, my_second());
-            send_s += send_wait;
-            wait_s += send_wait;
-            ++rounds;
-            sent_bytes += win.out_bytes;
-
-            if(has_next2) {
-                prepare(win, precomputed_sched[ri + 2].first, precomputed_sched[ri + 2].second);
-                post_recvs(w);
+            if(installing >= 0) {
+                long long result;
+                if(gpu_let_install_window_query(installer, result)) {
+                    status = std::min(status, install_status(result));
+                    install_s += timediff(install_begin, my_second());
+                    progress[installing].installed = true;
+                    installing = -1;
+                }
             }
+            if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
+            if(installing < 0) {
+                for(int w = 0; w < 2; ++w) {
+                    auto &p = progress[w];
+                    if(p.round < 0 || !p.received || p.installed) {continue;}
+                    if(!status && !lane[w].recv.empty()) {
+                        install_begin = my_second();
+                        bool pending = false;
+                        try {
+                            status = plan_install(lane[w]);
+                            if(!status) {status = install(w, &installer, &pending);}
+                        } catch(...) {
+                            status = install_internal;
+                            pending = false;
+                        }
+                        if(pending) {
+                            installing = w;
+                            break;
+                        }
+                        install_s += timediff(install_begin, my_second());
+                    }
+                    p.installed = true;
+                }
+            }
+
+            for(int w = 0; w < 2; ++w) {
+                auto &p = progress[w];
+                if(p.round < 0 || !p.installed || p.send != SendState::Done) {continue;}
+                ++rounds;
+                sent_bytes += lane[w].out_bytes;
+                p.round = -1;
+                refill(w);
+            }
+
+            if(encoding < 0) {
+                // Prefer an older queued window when both need the shared encoder.
+                const int first = progress[1].round < progress[0].round ? 1 : 0;
+                for(int i = 0; i < 2; ++i) {
+                    const int w = first ^ i;
+                    auto &p = progress[w];
+                    const auto &send = lane[w].send;
+                    if(p.round < 0 || p.send != SendState::Queued) {continue;}
+                    if(send.empty() || status == install_internal || gizmo_controlled_stop_local_reason()) {
+                        send_window(w, send.empty());
+                        continue;
+                    }
+                    /* A local scratch refusal still permits valid outgoing data. */
+                    const double begin = my_second();
+                    const bool ok = gpu_let_encode_window(send.data(), (int) send.size(), windows.send[w], encoder);
+                    encode_s += timediff(begin, my_second());
+                    if(ok) {
+                        p.send = SendState::Encoding;
+                        encoding = w;
+                        break;
+                    }
+                    status = install_internal;
+                    send_window(w, false);
+                }
+            }
+            force_exchange_pseudodata_progress();
         }
+        /* Install time is elapsed time through the readback. Charge the
+         * remaining pipeline wall time to progress, with overlap counted once. */
+        wait_s += std::max(0., timediff(progress_begin, my_second()) - install_s - encode_s);
+        gpu_let_install_pipeline_close(installer);
         if(gizmo_controlled_stop_local_reason()) {status = install_internal;}
         const double final_vote_begin = my_second();
-        MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Request final_vote;
+        const int rc_vote = MPI_Iallreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD, &final_vote);
+        if(rc_vote != MPI_SUCCESS) {gizmo_fatal_fast_exit(rc_vote, "LET direct MPI_Iallreduce failed");}
+        while(!test(1, &final_vote, MPI_STATUSES_IGNORE)) {force_exchange_pseudodata_progress();}
         credit_s += timediff(final_vote_begin, my_second());
         gpu_let_encode_pipeline_close(encoder);
         g_let_pipe_windows += rounds;

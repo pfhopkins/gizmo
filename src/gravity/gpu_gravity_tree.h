@@ -673,5 +673,20 @@ void gpu_gravtree_s3_shutdown_release(void);
 }
 #endif
 
+#ifdef __cplusplus
+struct let_install_dev_peer;
+struct let_install_dev_block;
+struct let_wire_kind_sizes;
+struct GpuLetInstallPipeline;
+/* With pipeline and pending supplied, a pending install borrows its input
+ * window and descriptors until query returns true. The final result then uses
+ * the synchronous install's status codes. Close after draining the installer. */
+long long gpu_let_install_direct_chunks(const unsigned char *buf, size_t bytes,
+    const let_install_dev_peer *peers, int np, const let_install_dev_block *blocks, int nb,
+    integertime ti, let_wire_kind_sizes sizes, int id_cap, int *remote_ids, int remote_cap,
+    GpuLetInstallPipeline **pipeline = nullptr, bool *pending = nullptr);
+bool gpu_let_install_window_query(GpuLetInstallPipeline *pipeline, long long &result);
+void gpu_let_install_pipeline_close(GpuLetInstallPipeline *pipeline);
+#endif
 
 #endif /* GIZMO_GPU_GRAVITY_TREE_H */
