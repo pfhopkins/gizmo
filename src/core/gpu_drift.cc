@@ -1965,7 +1965,7 @@ struct DeviceWakeSummary {
 DeviceWakeSummary *wake_summary = nullptr;
 
 #if !defined(TURB_DRIVING) && !defined(SPECIAL_POINT_WEIGHTED_MOTION) && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH)
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5)
 KOKKOS_FUNCTION __attribute__((noinline))
 static void step_wake_kick(int i, integertime start, integertime end, int mode, particle_data *p,
                            gas_cell_data *cell, const KickTimeBinActiveCopy &active,
@@ -1990,8 +1990,10 @@ bool step_wake_one(int i, particle_data *p, gas_cell_data *cell, DeviceWakeSumma
     const int flag = p[i].wakeup;
     const int waker = flag > 0 ? wakeup_timebin_from_flag(flag) : -1;
     int bin = flag > 0 ? IMAX(floor_bin, IMAX(0, waker - offset)) : max_next_bin;
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5)
     const bool starts_now = p[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(old);
+#endif
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
     const bool hydro_starts_now = flag > 0 && bin < TIMEBINS && active.active[bin] && starts_now;
 #else
     const bool hydro_starts_now = false;
@@ -2011,7 +2013,7 @@ bool step_wake_one(int i, particle_data *p, gas_cell_data *cell, DeviceWakeSumma
         }
     }
     const integertime tstart = IMAX(p[i].Ti_begstep + p[i].integertime_step(), p[i].Ti_current);
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5)
     const integertime midpoint = p[i].Ti_begstep + p[i].integertime_step() / 2;
 #endif
     step_move_timebin(summary->bins, i, bin, p, cell, false);
@@ -2021,7 +2023,7 @@ bool step_wake_one(int i, particle_data *p, gas_cell_data *cell, DeviceWakeSumma
     Kokkos::atomic_add(&summary->incoming[bin], 1);
     moved = i;
     gpu_dirty_mark_device(targets, i);
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5)
     if(starts_now) {step_wake_kick(i, midpoint, now, 1, p, cell, active, tables, eos);}
 #endif
     if(now < tstart) {set_predicted_quantities_for_extra_physics_impl(i, p, cell, &eos);}
@@ -2030,9 +2032,12 @@ bool step_wake_one(int i, particle_data *p, gas_cell_data *cell, DeviceWakeSumma
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     p[i].TimestepDilationFactor = timestep_live_dilation(i, p);
 #endif
-#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5)
     if(starts_now) {
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
         step_wake_kick(i, now, now + p[i].integertime_step() / 2, 0, p, cell, active, tables, eos);
+#endif
+        // MFV's normal time-bin kick opens the shortened step.
         if(flag > 0) {p[i].wakeup = 0; dirty.dirty[i] = 0;}
     }
 #endif
