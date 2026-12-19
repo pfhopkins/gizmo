@@ -1355,16 +1355,20 @@ static size_t device_deferral_rank_hbm_bytes(size_t tot_b)
 }
 
 /* Device memory snapshot for the background-training deferral checks. The driver's free-memory query
- * costs ~0.4 ms per call on GB200 (more than the training quantum it guards), so it is taken at most
- * once per step: the synchronized step-boundary drain marks it stale, and the first check of the next
- * step that needs it (only while background work is admitted or running) retakes it together with the
- * bytes this allocator had issued. Later checks subtract any growth of those issued bytes and every byte
- * currently held by deferred frees (already counted once if deferred before the snapshot: conservative). */
+ * costs ~0.4 ms per call on GB200 (tails >10 ms; more than the training quantum it guards, and a per-step
+ * call lands on the slowest rank's domain collective), so it is retaken only every HR_SNAP_MAX_AGE_STEPS
+ * steps, or the first time in a step that the estimate drops below a third of the device (the regime where
+ * the tot/6 admission floor decides). Every check subtracts the growth of the bytes this allocator has
+ * issued since the snapshot and every byte currently held by deferred frees (already counted once if
+ * deferred before the snapshot: conservative), so only allocations made outside this allocator can drift
+ * the estimate between snapshots; an overestimate there costs at most a synchronous pressure drain. */
+static constexpr int HR_SNAP_MAX_AGE_STEPS = 64;
 static size_t g_hr_snap_free_b   = 0;
 static size_t g_hr_snap_tot_b    = 0;
 static size_t g_hr_snap_rank_hbm = 0;
 static size_t g_hr_snap_issued_b = 0;
 static int    g_hr_snap_valid    = 0;
+static int    g_hr_snap_age      = 0; /* step-boundary drains since the snapshot was taken */
 
 static size_t device_issued_bytes_locked(void)
 {
@@ -1382,26 +1386,32 @@ static void device_headroom_snapshot_refresh(void)
     g_hr_snap_tot_b    = tot_b;
     g_hr_snap_rank_hbm = rank_hbm;
     g_hr_snap_issued_b = device_issued_bytes_locked();
+    g_hr_snap_age      = 0;
 }
 
 /* Current (free, total, per-rank share) estimate; false if no device snapshot can be taken. */
 static bool device_headroom_values(size_t *free_b, size_t *tot_b, size_t *rank_hbm)
 {
-    int valid = 0;
-    {
-        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-        valid = g_hr_snap_valid;
+    for(int pass = 0; ; pass++) {
+        bool stale = false;
+        {
+            std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+            stale = !g_hr_snap_valid || g_hr_snap_age >= HR_SNAP_MAX_AGE_STEPS;
+            if(!stale || pass > 0) {
+                if(!g_hr_snap_valid) {return false;}
+                const size_t issued_now = device_issued_bytes_locked();
+                const size_t grown_b    = (issued_now > g_hr_snap_issued_b) ? (issued_now - g_hr_snap_issued_b) : 0u;
+                const size_t held_b     = grown_b + g_device_deferred_bytes;
+                *free_b   = (g_hr_snap_free_b > held_b) ? (g_hr_snap_free_b - held_b) : 0u;
+                *tot_b    = g_hr_snap_tot_b;
+                *rank_hbm = g_hr_snap_rank_hbm;
+                /* tight regime: decide on a snapshot taken this step */
+                stale = (pass == 0 && g_hr_snap_age > 0 && *free_b < g_hr_snap_tot_b / 3u);
+                if(!stale) {return true;}
+            }
+        }
+        device_headroom_snapshot_refresh(); /* pass 1 always returns above */
     }
-    if(!valid) {device_headroom_snapshot_refresh();}
-    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-    if(!g_hr_snap_valid) {return false;}
-    const size_t issued_now = device_issued_bytes_locked();
-    const size_t grown_b    = (issued_now > g_hr_snap_issued_b) ? (issued_now - g_hr_snap_issued_b) : 0u;
-    const size_t held_b     = grown_b + g_device_deferred_bytes;
-    *free_b   = (g_hr_snap_free_b > held_b) ? (g_hr_snap_free_b - held_b) : 0u;
-    *tot_b    = g_hr_snap_tot_b;
-    *rank_hbm = g_hr_snap_rank_hbm;
-    return true;
 }
 static bool device_try_defer_free_locked(void *ptr, size_t blk_bytes,
                                          size_t rank_hbm, size_t cur_cap)
@@ -1559,7 +1569,7 @@ extern "C" void gizmo_gpu_device_deferred_drain_if_idle(void)
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         g_device_reserved_deferral_cap = 0;
-        g_hr_snap_valid = 0; /* new step: the next headroom check retakes the device snapshot */
+        if(g_hr_snap_age < HR_SNAP_MAX_AGE_STEPS) {g_hr_snap_age++;} /* snapshot ages one step */
         if(g_device_deferred_frees.empty() && g_shared_deferred_frees.empty()) {return;}
         local_deferred.swap(g_device_deferred_frees);
         local_shared_deferred.swap(g_shared_deferred_frees);
