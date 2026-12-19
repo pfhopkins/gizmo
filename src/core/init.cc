@@ -198,7 +198,7 @@ void init(void)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
 
-    domain_reset_work_history();
+    domain_reset_work_history(/*prefer_host=*/1);
 
     if(All.ComovingIntegrationOn)	/*  change to new velocity variable */
         {for(i=0;i<NumPart;i++) {P[i].Vel *= sqrt(All.Time)*All.Time;}}

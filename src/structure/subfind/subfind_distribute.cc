@@ -413,6 +413,7 @@ void subfind_exchange(void)
   single_star_xfer_finish(ssx, P, offset_recv, count_recv);
 #endif
   NumPart += count_get;
+  step_discard_timebins_for_layout_change();
   particle_arena::layout_changed("subfind_exchange");
   wakeup_sidecar_invalidate();   /* particles redistributed → rebuild WakeupDirty from P[] next scan */
   if(NumPart > All.MaxPart)

@@ -12,7 +12,6 @@
 #include "../core/proto.h"
 #include "../core/timestep_control.h"
 #include "../system/gpu_particles_arena.h"
-#include "../domain/gpu_domain.h"   /* gpu_domain_timebin_links */
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_* */
 #include "../mesh/kernel.h"
 #include "../gravity/gravtree_force_kernel.h" /* shared weight-function SSOT (grav_weight_function_for_weighted_motion_smoothing) */
@@ -31,16 +30,9 @@
  * different mesh-motion options added.
  */
 
-void reconstruct_timebins(int prefer_host)
+static void reconstruct_timebins_host(int prefer_host)
 {
-    step_invalidate_active();
     int bin;
-    long long glob_sum;
-
-    static std::vector<GpuTimeBinRec> gpu_recs;
-    if(gpu_recs.capacity() > 4ULL * (size_t) NumPart && gpu_recs.capacity() > 4000000ULL)
-        std::vector<GpuTimeBinRec>().swap(gpu_recs);
-    
     for(bin = 0; bin < TIMEBINS; bin++)
     {
         TimeBinCount[bin] = 0;
@@ -56,38 +48,6 @@ void reconstruct_timebins(int prefer_host)
         TimeBin_Sink_Mdot[bin] = 0;
         TimeBin_Sink_Medd[bin] = 0;
 #endif
-    }
-
-    /* The device threads the bins exactly as the loops below would (ascending slot order within a
-     * bin; the active list bin by bin). Only the order-dependent float sums are then left to the
-     * loops, which keep their legacy chunking over the gathered records. */
-    const int have_device_links = (!prefer_host && gpu_domain_takes(NumPart)) ?
-        gpu_domain_timebin_links(NumPart, TimeBinActive, NextInTimeBin, PrevInTimeBin, FirstInTimeBin, LastInTimeBin,
-                                 TimeBinCount, TimeBinCountGas, ActiveParticleList) : 0;
-#if defined(GALSF) || defined(SINK_PARTICLES)
-    const int need_host_pass = 1;
-#else
-    const int need_host_pass = !have_device_links;
-#endif
-
-    uint16_t *gpu_tags = nullptr;
-    double gpu_sfr[TIMEBINS] = {0};
-    double gpu_sink_mass[TIMEBINS] = {0}, gpu_sink_dynmass[TIMEBINS] = {0};
-    double gpu_sink_mdot[TIMEBINS] = {0}, gpu_sink_medd[TIMEBINS] = {0};
-    bool have_ordered_records = false;
-    bool have_gpu_recs = false;
-    if(need_host_pass && !prefer_host && gpu_domain_takes(NumPart))
-    {
-        if(!gizmo_gpu_memory_is_host_coherent()) {
-            try {
-                gpu_recs.resize(NumPart);
-                have_ordered_records = gpu_domain_timebin_records(NumPart, gpu_recs.data());
-            } catch(const std::bad_alloc &) {}
-        }
-        if(!have_ordered_records) {
-            have_gpu_recs = gpu_domain_timebin_compact(NumPart, &gpu_tags, gpu_sfr, gpu_sink_mass,
-                                                       gpu_sink_dynmass, gpu_sink_mdot, gpu_sink_medd);
-        }
     }
 
 #ifdef _OPENMP
@@ -110,8 +70,8 @@ void reconstruct_timebins(int prefer_host)
     if(chunks.capacity() > 4ULL * (size_t) NumPart && chunks.capacity() > 4000000ULL)
         std::vector<TimeBinChunkState>().swap(chunks);
 
-    const int n_thr = (need_host_pass && NumPart > 0 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart)) ? omp_get_max_threads() : 1;
-    int par_rebuilt = !need_host_pass;
+    const int n_thr = (NumPart > 0 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart)) ? omp_get_max_threads() : 1;
+    int par_rebuilt = 0;
     if(n_thr > 1)
     {
         int chunks_ok = 1;
@@ -145,10 +105,9 @@ void reconstruct_timebins(int prefer_host)
             const int i1 = (int)(((long long)(tid + 1) * NumPart) / nth);
             for(int i = i0; i < i1; i++)
             {
-                const int b = have_ordered_records ? gpu_recs[i].timebin : have_gpu_recs ? (int)(gpu_tags[i] & 0xFFu) : (int) P[i].TimeBin;
-                const int tp = have_ordered_records ? gpu_recs[i].type : have_gpu_recs ? ((gpu_tags[i] & 0x100u) ? 0 : 1) : (int) P[i].Type;
-                if(have_device_links) {}
-                else if(st.count[b] > 0)
+                const int b = (int) P[i].TimeBin;
+                const int tp = (int) P[i].Type;
+                if(st.count[b] > 0)
                 {
                     PrevInTimeBin[i] = st.last[b];
                     NextInTimeBin[i] = -1;
@@ -165,19 +124,19 @@ void reconstruct_timebins(int prefer_host)
                 {
                     st.count_gas[b]++;
 #ifdef GALSF
-                    st.sfr[b] += have_ordered_records ? gpu_recs[i].sfr : have_gpu_recs ? 0.0 : (double) CellP[i].Sfr;
+                    st.sfr[b] += (double) CellP[i].Sfr;
 #endif
                 }
 #ifdef SINK_PARTICLES
-                if(tp == 5 && !have_gpu_recs)
+                if(tp == 5)
                 {
-                    const double sm  = have_ordered_records ? gpu_recs[i].sink_mass : (double) P[i].Sink_Mass;
-                    const double sdm = have_ordered_records ? gpu_recs[i].sink_dynmass : (double) P[i].Mass;
-                    const double smd = have_ordered_records ? gpu_recs[i].sink_mdot : (double) P[i].Sink_Mdot;
+                    const double sm  = (double) P[i].Sink_Mass;
+                    const double sdm = (double) P[i].Mass;
+                    const double smd = (double) P[i].Sink_Mdot;
                     st.sink_mass[b]    += sm;
                     st.sink_dynmass[b] += sdm;
                     st.sink_mdot[b]    += smd;
-                    st.sink_medd[b]    += smd / sm;
+                    if(sm > 0) {st.sink_medd[b] += smd / sm;}
                 }
 #endif
             }
@@ -189,8 +148,7 @@ void reconstruct_timebins(int prefer_host)
             for(bin = 0; bin < TIMEBINS; bin++)
             {
                 if(st.count[bin] == 0) {continue;}
-                if(have_device_links) {}
-                else if(FirstInTimeBin[bin] < 0)
+                if(FirstInTimeBin[bin] < 0)
                 {
                     FirstInTimeBin[bin] = st.first[bin];
                     LastInTimeBin[bin]  = st.last[bin];
@@ -201,11 +159,8 @@ void reconstruct_timebins(int prefer_host)
                     PrevInTimeBin[st.first[bin]]      = LastInTimeBin[bin];
                     LastInTimeBin[bin]                = st.last[bin];
                 }
-                if(!have_device_links)
-                {
-                    TimeBinCount[bin]    += st.count[bin];
-                    TimeBinCountGas[bin] += st.count_gas[bin];
-                }
+                TimeBinCount[bin]    += st.count[bin];
+                TimeBinCountGas[bin] += st.count_gas[bin];
 #ifdef GALSF
                 TimeBinSfr[bin]      += st.sfr[bin];
 #endif
@@ -222,15 +177,13 @@ void reconstruct_timebins(int prefer_host)
     }
     if(!par_rebuilt)
 #endif
-    if(need_host_pass)
     {
         for(int i = 0; i < NumPart; i++)
         {
-            bin = have_ordered_records ? gpu_recs[i].timebin : have_gpu_recs ? (int)(gpu_tags[i] & 0xFFu) : (int) P[i].TimeBin;
-            const int tp = have_ordered_records ? gpu_recs[i].type : have_gpu_recs ? ((gpu_tags[i] & 0x100u) ? 0 : 1) : (int) P[i].Type;
+            bin = (int) P[i].TimeBin;
+            const int tp = (int) P[i].Type;
             
-            if(have_device_links) {}
-            else if(TimeBinCount[bin] > 0)
+            if(TimeBinCount[bin] > 0)
             {
                 PrevInTimeBin[i] = LastInTimeBin[bin];
                 NextInTimeBin[i] = -1;
@@ -242,80 +195,58 @@ void reconstruct_timebins(int prefer_host)
                 FirstInTimeBin[bin] = LastInTimeBin[bin] = i;
                 PrevInTimeBin[i] = NextInTimeBin[i] = -1;
             }
-            if(!have_device_links)
-            {
-                TimeBinCount[bin]++;
-                if(tp == 0)
-                    TimeBinCountGas[bin]++;
-            }
+            TimeBinCount[bin]++;
+            if(tp == 0)
+                TimeBinCountGas[bin]++;
             
 #ifdef GALSF
             if(tp == 0)
-                TimeBinSfr[bin] += have_ordered_records ? gpu_recs[i].sfr : have_gpu_recs ? 0.0 : (double) CellP[i].Sfr;
+                TimeBinSfr[bin] += (double) CellP[i].Sfr;
 #endif
 #ifdef SINK_PARTICLES
-            if(tp == 5 && !have_gpu_recs)
+            if(tp == 5)
             {
-                const double sm  = have_ordered_records ? gpu_recs[i].sink_mass : (double) P[i].Sink_Mass;
-                const double sdm = have_ordered_records ? gpu_recs[i].sink_dynmass : (double) P[i].Mass;
-                const double smd = have_ordered_records ? gpu_recs[i].sink_mdot : (double) P[i].Sink_Mdot;
+                const double sm  = (double) P[i].Sink_Mass;
+                const double sdm = (double) P[i].Mass;
+                const double smd = (double) P[i].Sink_Mdot;
                 TimeBin_Sink_mass[bin]          += sm;
                 TimeBin_Sink_dynamicalmass[bin] += sdm;
                 TimeBin_Sink_Mdot[bin]          += smd;
-                TimeBin_Sink_Medd[bin]          += smd / sm;
+                if(sm > 0) {TimeBin_Sink_Medd[bin] += smd / sm;}
             }
 #endif
         }
     }
     
     const bool host_active = step_rebuild_timebin_membership(prefer_host != 0);
+    make_list_of_active_particles(host_active);
+}
 
-    if(have_gpu_recs) {
-#ifdef GALSF
-        for(bin = 0; bin < TIMEBINS; bin++) {TimeBinSfr[bin] = gpu_sfr[bin];}
-#endif
-#ifdef SINK_PARTICLES
-        for(bin = 0; bin < TIMEBINS; bin++) {
-            TimeBin_Sink_mass[bin] = gpu_sink_mass[bin];
-            TimeBin_Sink_dynamicalmass[bin] = gpu_sink_dynmass[bin];
-            TimeBin_Sink_Mdot[bin] = gpu_sink_mdot[bin];
-            TimeBin_Sink_Medd[bin] = gpu_sink_medd[bin];
-        }
-#endif
+void reconstruct_timebins(int prefer_host)
+{
+    step_invalidate_active();
+    bool rebuilt = false;
+    if(!prefer_host && NumPart >= 256 && gizmo_particle_storage_is_device_resident()) {
+        rebuilt = step_rebuild_timebins_device();
     }
-    if(have_device_links) {}   /* ActiveParticleList came with the links */
-    else if(have_ordered_records || have_gpu_recs)
+    if(!rebuilt) {reconstruct_timebins_host(prefer_host);}
+    step_materialize_active();
+
+    long long glob_sum;
+    NumForceUpdate = (int) ActiveParticleList.size();
+    if(!rebuilt)
     {
-        ActiveParticleList.clear();
-        for(int n = 0; n < TIMEBINS; n++)
+        for(int i : ActiveParticleList)
         {
-            if(TimeBinActive[n])
+            if(i >= NumPart)
             {
-                for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i])
-                {
-                    if(have_ordered_records ? gpu_recs[i].mass_pos : (gpu_tags[i] & 0x200u)) {ActiveParticleList.push_back(i);}
-                }
+                printf("inconsistent active list: i=%d >= NumPart=%d (task=%d)\n", i, NumPart, ThisTask); fflush(stdout);
+                endrun(90001003);
+                break; /* All ranks still reach the collective error drain below. */
             }
         }
     }
-    else
-    {
-        make_list_of_active_particles(host_active);
-    }
-    
-    step_materialize_active();
-    NumForceUpdate = 0;
-    for (int i : ActiveParticleList)
-    {
-        NumForceUpdate++;
-        if(i >= NumPart)
-        {
-            printf("inconsistent active list: i=%d >= NumPart=%d (task=%d)\n", i, NumPart, ThisTask); fflush(stdout);
-            endrun(90001003);
-            break;   /* graceful: stop scanning the bad list; all ranks still reach sumup_large_ints below, then drain at the next phase poll */
-        }
-    }
-    
+
     sumup_large_ints(1, &NumForceUpdate, &glob_sum);
     GlobNumForceUpdate = glob_sum;
     gizmo_exit_bad_stop_if_requested("predict:reconstruct_timebins_active_list");  /* drain a bad active-list (line ~93) before callers use GlobNumForceUpdate; collective-safe (every call reaches sumup_large_ints above) */

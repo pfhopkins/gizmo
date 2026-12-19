@@ -446,7 +446,7 @@ void merge_and_split_particles(void)
          * local element. The visit order is grouped by timebin; that changes which of several possible
          * partners is claimed first, which carries no meaning here. */
         std::vector<int> ms_active;
-        for(int bin = 0; bin < TIMEBINS; bin++) {if(TimeBinActive[bin]) {for(int ip = FirstInTimeBin[bin]; ip >= 0; ip = NextInTimeBin[ip]) {ms_active.push_back(ip);}}}
+        step_collect_active_bin_members(ms_active);
         const int ms_num_active = (int) ms_active.size();
         /* One chunk per thread, sized explicitly: with a chunk size given, chunks go to
          * threads in order of thread number, so each thread takes one contiguous block

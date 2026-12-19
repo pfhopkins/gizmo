@@ -1307,7 +1307,6 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
     {
-        step_sync_legacy_timebin_links();
         merge_and_split_particles();
     }
     t_mergesplit = timediff(t_drift_start, my_second());
@@ -1351,6 +1350,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 
     /* The one point in a step where the particle capacity may be raised or lowered freely: the tree
      * is down, no ghosts are imported, and the active list has not been rebuilt. */
+    // This decomposition reconstructs the lists after exchange and ordering.
+    step_discard_timebins_for_layout_change();
     const double capacity_begin = time_startup ? my_second() : 0;
     if(resize_particle_storage_at_domain_boundary(domain_target_particle_capacity()) == 0) {
         ghost_reset_epoch_high_water();   /* the window this decision consumed ends here */
@@ -1606,7 +1607,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
   gizmo_exit_bad_stop_if_requested("domain:treeallocate"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
   const double startup_timebins_begin = time_startup ? my_second() : 0;
-  reconstruct_timebins(peano_on_host); /* only a host reorder leaves P[]/CellP[] hot on host; a device one stays in HBM */
+  reconstruct_timebins(peano_on_host && !gizmo_particle_storage_is_device_resident());
   gpu_particles_arena_invalidate(); /* P[] reordered across ranks; arena stale */
   wakeup_sidecar_invalidate();      /* P[] reindexed across ranks → rebuild WakeupDirty from P[] next scan */
   const double startup_publish_begin = time_startup ? my_second() : 0;
@@ -1686,7 +1687,6 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #endif
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
     {
-        step_sync_legacy_timebin_links();
 #if defined(OTH_P0_SCOREBOARD) && defined(OTH_B0_CENSUS)
         const int pre_split_count = NumPart;
 #endif
@@ -5024,16 +5024,13 @@ static double domain_star_age_work_weight(int i)
 /* Clear one particle's work history: a particle with no parent to inherit from starts here. */
 void domain_clear_work_history(int i)
 {
-    P[i].GravWork = 0; P[i].MinGravWorkBin = -1;
-#if defined(GALSF) && !defined(CHIMES)
-    P[i].ExtraWorkEstimate = 0; P[i].MinExtraWorkBin = -1;
-#endif
-    if(P[i].Type == 0) {CellP[i].HydroWorkEstimate = 0; CellP[i].MinHydroWorkBin = -1;}
+    domain_clear_work_history_core(i, P, CellP);
 }
 
 /* Clear the work recorded since the last production decomposition, which has just balanced on it. */
-void domain_reset_work_history(void)
+void domain_reset_work_history(int prefer_host)
 {
+    if(!prefer_host && gpu_domain_reset_work_history(NumPart)) {return;}
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif

@@ -3,8 +3,6 @@
 #ifndef GIZMO_GPU_DOMAIN_H
 #define GIZMO_GPU_DOMAIN_H
 
-#include <vector>
-
 constexpr int GIZMO_DOMAIN_MIGRATION_WINDOW_BYTES = 256 * 1024 * 1024;
 
 /* Generate resident keys, with explicit publication for a host consumer. */
@@ -47,11 +45,7 @@ void *gpu_domain_resize_device_rows(const void *src, size_t bytes, size_t prefix
                                     struct GpuResizeTiming *timing);
 int resize_particle_storage_at_domain_boundary(int new_maxpart);
 
-/* Exact device build of reconstruct_timebins' threading: next/prev[0, n), first/last/count/count_gas
- * per bin, and the active list (active bins ascending, slots ascending, positive mass). 1 when done;
- * 0 when declined or failed, after which the caller rebuilds every output on the host. */
-int  gpu_domain_timebin_links(int n, const int *active_bins, int *next, int *prev, int *first, int *last,
-                              int *count, int *count_gas, std::vector<int> &active);
+bool gpu_domain_reset_work_history(int n);
 
 /* Fallback pack reusing the export order a declined direct exchange already left on the device.
  * Returns 0 (untouched) if that order is not current for (n, count_togo). */

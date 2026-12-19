@@ -84,7 +84,6 @@ static DdBuf g_topwalk;
 static int   g_topwalk_valid = 0;
 static int   g_topwalk_ntop  = 0;
 static bool g_domain_scratch_idle = false;
-static std::vector<uint16_t> g_timebin_tags;
 
 static void dd_buf_free(DdBuf &b) {if(b.p) {gizmo_gpu_free_device(b.p);} b.p = nullptr; b.cap = 0;}
 
@@ -1577,245 +1576,16 @@ int gpu_domain_rearrange_gather_dead(int first_bad, int n, struct GpuDeadMeta *m
 }
 
 
-int gpu_domain_timebin_records(int n, struct GpuTimeBinRec *rec_out)
+bool gpu_domain_reset_work_history(int n)
 {
-    if(!rec_out || !gpu_domain_takes(n)) {return 0;}
-    struct GpuTimeBinRec *d_rec = (struct GpuTimeBinRec *)
-        dd_buf_reserve(g_bulk, (size_t) n * sizeof(struct GpuTimeBinRec), "gpu_domain_bulk");
-    if(!d_rec) {return 0;}
-    const struct particle_data *pp = P;
-    const struct gas_cell_data *cp = CellP;
-    (void) cp;
-    if(!dd_for("gpu_domain_timebin_records", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int i) {
-        struct GpuTimeBinRec r{};
-        const short tp = (short) pp[i].Type;
-        r.timebin  = (short) pp[i].TimeBin;
-        r.type     = tp;
-        r.mass_pos = (pp[i].Mass > 0) ? (signed char) 1 : (signed char) 0;
-#ifdef GALSF
-        r.sfr = (tp == 0) ? (double) cp[i].Sfr : 0.0;
-#endif
-#ifdef SINK_PARTICLES
-        if(tp == 5) {
-            r.sink_mass    = (double) pp[i].Sink_Mass;
-            r.sink_dynmass = (double) pp[i].Mass;
-            r.sink_mdot    = (double) pp[i].Sink_Mdot;
-        } else {
-            r.sink_mass    = 0.0;
-            r.sink_dynmass = 0.0;
-            r.sink_mdot    = 0.0;
-        }
-#endif
-        d_rec[i] = r;
-    }, n)) {return 0;}
-    return gizmo_gpu_copy_from_device_staged(rec_out, d_rec, (size_t) n * sizeof(struct GpuTimeBinRec)) ? 1 : 0;
-}
-
-
-int gpu_domain_timebin_compact(int n, uint16_t **tags_out, double *sfr_by_bin,
-                               double *sink_mass_by_bin, double *sink_dynmass_by_bin,
-                               double *sink_mdot_by_bin, double *sink_medd_by_bin)
-{
-    if(tags_out) {*tags_out = nullptr;}
-    if(!tags_out || n <= 0 || !gpu_domain_takes(n)) {return 0;}
-    try {if(g_timebin_tags.size() < (size_t)n) {g_timebin_tags.resize((size_t)n);}}
-    catch(const std::bad_alloc &) {return 0;}
-    // This pass replaces the resident leaf IDs or export order in g_bulk.
-    g_order_n = g_order_m = g_walk_n = -1;
-    uint16_t *d_tags = (uint16_t *) dd_buf_reserve(g_bulk, (size_t)n * sizeof(uint16_t), "gpu_domain_timebin_tags");
-    double *d_sum = (double *) dd_buf_reserve(g_small, (size_t)5 * TIMEBINS * sizeof(double), "gpu_domain_timebin_sums");
-    if(!d_tags || !d_sum) {return 0;}
-    double h_sum[5 * TIMEBINS] = {0};
-    const int team_size = gizmo_gpu_default_space_is_host() ? 1 : 256;
-    const int n_teams = (n < 256) ? n : 256;
-    const struct particle_data *pp = P;
-    const struct gas_cell_data *cp = CellP;
-    using TeamPol = Kokkos::TeamPolicy<DdExec>;
-    using Scratch = Kokkos::View<double*, Kokkos::DefaultExecutionSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-    const size_t scratch_bytes = Scratch::shmem_size((size_t)5 * TIMEBINS);
-    try {
-        Kokkos::deep_copy(Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_sum, (size_t)5 * TIMEBINS), 0.0);
-        TeamPol pol(DdExec(), n_teams, team_size);
-        pol.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
-        Kokkos::parallel_for("gpu_domain_timebin_compact", pol, KOKKOS_LAMBDA(const TeamPol::member_type &team) {
-            Scratch s(team.team_scratch(0), (size_t)5 * TIMEBINS);
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 5 * TIMEBINS), [&](int k) {s(k) = 0.0;});
-            team.team_barrier();
-            const int lo = (int)(((long long)team.league_rank() * n) / n_teams);
-            const int hi = (int)(((long long)(team.league_rank() + 1) * n) / n_teams);
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, lo, hi), [&](int i) {
-                const short tp = (short) pp[i].Type;
-                const int tb = (int) pp[i].TimeBin;
-                const bool mass_pos = pp[i].Mass > 0;
-                d_tags[i] = (uint16_t)((tb & 0xFF) | (tp == 0 ? 0x100u : 0u) | (mass_pos ? 0x200u : 0u));
-#ifdef GALSF
-                if(tp == 0 && tb >= 0 && tb < TIMEBINS) {Kokkos::atomic_add(&s(tb), (double)cp[i].Sfr);}
-#endif
-#ifdef SINK_PARTICLES
-                if(tp == 5 && tb >= 0 && tb < TIMEBINS) {
-                    const double sm = (double)pp[i].Sink_Mass;
-                    const double smd = (double)pp[i].Sink_Mdot;
-                    Kokkos::atomic_add(&s[TIMEBINS + tb], sm);
-                    Kokkos::atomic_add(&s[2 * TIMEBINS + tb], (double)pp[i].Mass);
-                    Kokkos::atomic_add(&s[3 * TIMEBINS + tb], smd);
-                    if(sm > 0.0) {Kokkos::atomic_add(&s[4 * TIMEBINS + tb], smd / sm);}
-                }
-#endif
-            });
-            team.team_barrier();
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 5 * TIMEBINS), [&](int k) {
-                if(s(k) != 0.0) {Kokkos::atomic_add(&d_sum[k], s(k));}
-            });
-        });
-        Kokkos::fence("gpu_domain_timebin_compact");
-        if(gizmo_gpu_check_last_error("gpu_domain_timebin_compact", n)) {return 0;}
-        if(!gizmo_gpu_copy_from_device_staged(g_timebin_tags.data(), d_tags, (size_t)n * sizeof(uint16_t))) {return 0;}
-        if(!gizmo_gpu_copy_from_device_staged(h_sum, d_sum, sizeof(h_sum))) {return 0;}
-    } catch(...) {dd_recover(); return 0;}
-    if(sfr_by_bin) {for(int b=0;b<TIMEBINS;b++) sfr_by_bin[b]=h_sum[b];}
-    if(sink_mass_by_bin) {for(int b=0;b<TIMEBINS;b++) sink_mass_by_bin[b]=h_sum[TIMEBINS+b];}
-    if(sink_dynmass_by_bin) {for(int b=0;b<TIMEBINS;b++) sink_dynmass_by_bin[b]=h_sum[2*TIMEBINS+b];}
-    if(sink_mdot_by_bin) {for(int b=0;b<TIMEBINS;b++) sink_mdot_by_bin[b]=h_sum[3*TIMEBINS+b];}
-    if(sink_medd_by_bin) {for(int b=0;b<TIMEBINS;b++) sink_medd_by_bin[b]=h_sum[4*TIMEBINS+b];}
-    *tags_out = g_timebin_tags.data();
-    return 1;
-}
-
-
-/* Exact device build of the legacy time-bin threading of reconstruct_timebins: every particle is
- * linked into its bin in ascending slot order, and the active list runs bin by bin in that order.
- * That is a stable counting sort by bin. Each tile of DD_TB_TILE slots holds one bitmask per bin;
- * a popcount below a slot's bit ranks it within its tile, and the bin-major scan of the tile counts
- * places the tile. Integer-only, so the links equal the host's for any thread count. */
-namespace {
-
-constexpr int DD_TB_TILE = 1024;
-constexpr int DD_TB_WORDS = DD_TB_TILE / 32;
-static_assert(TIMEBINS <= 255, "time bins are staged as bytes");
-enum {DD_TB_GAS = 1, DD_TB_MASS_POS = 2};
-struct DdBinMask {int on[TIMEBINS];};
-
-/* In: bins[n] and flags[n] staged from P. Out (device): sorted[n], next[n], prev[n], active[0, *n_active),
- * small[4 * TIMEBINS] = count | count_gas | first | last; tile_off holds TIMEBINS * tiles + 1 ints. */
-static bool dd_timebin_thread(int n, const unsigned char *bins, const unsigned char *flags, const DdBinMask active_bins,
-                              int team_size, int *tile_off, int *sorted, int *next, int *prev, int *active, int *small,
-                              int *n_active)
-{
-    using Team = Kokkos::TeamPolicy<DdExec>;
-    using Scratch = Kokkos::View<unsigned *, Team::member_type::scratch_memory_space, Kokkos::MemoryUnmanaged>;
-    constexpr int mask_size = TIMEBINS * DD_TB_WORDS;
-    const int tiles = (n + DD_TB_TILE - 1) / DD_TB_TILE;
-    const int m = TIMEBINS * tiles + 1;
-    int *rank = next;   /* within-tile rank, until the links overwrite it */
-    Kokkos::parallel_for("gpu_domain_timebin_reset", Kokkos::RangePolicy<DdExec>(0, 4 * TIMEBINS), KOKKOS_LAMBDA(const int k) {
-        small[k] = (k < 2 * TIMEBINS) ? 0 : -1;
-    });
-    Kokkos::parallel_for("gpu_domain_timebin_tiles",
-        Team(tiles, team_size).set_scratch_size(0, Kokkos::PerTeam(Scratch::shmem_size(mask_size + TIMEBINS))),
-        KOKKOS_LAMBDA(const Team::member_type &team) {
-            Scratch scratch(team.team_scratch(0), mask_size + TIMEBINS);
-            unsigned *mask = scratch.data();
-            unsigned *gas = mask + mask_size;
-            const int tile = team.league_rank();
-            const int start = tile * DD_TB_TILE;
-            const int len = (n - start < DD_TB_TILE) ? n - start : DD_TB_TILE;
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, mask_size + TIMEBINS), [&](const int k) {mask[k] = 0;});
-            team.team_barrier();
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, len), [&](const int k) {
-                const int b = bins[start + k];
-                Kokkos::atomic_fetch_or(&mask[b * DD_TB_WORDS + k / 32], 1u << (k % 32));
-                if(flags[start + k] & DD_TB_GAS) {Kokkos::atomic_fetch_add(&gas[b], 1u);}
-            });
-            team.team_barrier();
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, len), [&](const int k) {
-                const int b = bins[start + k];
-                const int word = k / 32;
-                int r = Kokkos::Experimental::popcount_builtin(mask[b * DD_TB_WORDS + word] & ((1u << (k % 32)) - 1u));
-                for(int w = 0; w < word; ++w) {r += Kokkos::Experimental::popcount_builtin(mask[b * DD_TB_WORDS + w]);}
-                rank[start + k] = r;
-            });
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, TIMEBINS), [&](const int b) {
-                int c = 0;
-                for(int w = 0; w < DD_TB_WORDS; ++w) {c += Kokkos::Experimental::popcount_builtin(mask[b * DD_TB_WORDS + w]);}
-                tile_off[b * tiles + tile] = c;
-                if(gas[b]) {Kokkos::atomic_fetch_add(&small[TIMEBINS + b], (int) gas[b]);}
-            });
-        });
-    Kokkos::parallel_scan("gpu_domain_timebin_scan", Kokkos::RangePolicy<DdExec>(0, m),
-        KOKKOS_LAMBDA(const int k, int &sum, const bool final) {
-            const int c = (k + 1 < m) ? tile_off[k] : 0;
-            if(final) {tile_off[k] = sum;}
-            sum += c;
-        });
-    Kokkos::parallel_for("gpu_domain_timebin_scatter", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int i) {
-        sorted[tile_off[bins[i] * tiles + i / DD_TB_TILE] + rank[i]] = i;
-    });
-    Kokkos::parallel_for("gpu_domain_timebin_links", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int k) {
-        const int i = sorted[k];
-        const int b = bins[i];
-        const int first = tile_off[b * tiles], end = tile_off[(b + 1) * tiles];
-        next[i] = (k + 1 < end) ? sorted[k + 1] : -1;
-        prev[i] = (k > first) ? sorted[k - 1] : -1;
-        if(k == first) {small[2 * TIMEBINS + b] = i; small[b] = end - first;}
-        if(k + 1 == end) {small[3 * TIMEBINS + b] = i;}
-    });
-    int taken = 0;
-    Kokkos::parallel_scan("gpu_domain_timebin_active", Kokkos::RangePolicy<DdExec>(0, n),
-        KOKKOS_LAMBDA(const int k, int &sum, const bool final) {
-            const int i = sorted[k];
-            if(active_bins.on[bins[i]] && (flags[i] & DD_TB_MASS_POS)) {
-                if(final) {active[sum] = i;}
-                ++sum;
-            }
-        }, taken);
-    *n_active = taken;
+    if(n < 256 || gizmo_gpu_default_space_is_host() || !gizmo_particle_storage_is_device_resident()) {return false;}
+    auto *p = P;
+    auto *cells = CellP;
+    if(!dd_for("gpu_domain_reset_work_history", Kokkos::RangePolicy<DdExec>(0, n),
+               KOKKOS_LAMBDA(int i) {domain_clear_work_history_core(i, p, cells);}, n)) {
+        gizmo_request_controlled_stop(7726, "device work history reset failed", __FILE__, __LINE__, __FUNCTION__);
+    }
     return true;
-}
-
-} // namespace
-
-int gpu_domain_timebin_links(int n, const int *active_bins, int *next, int *prev, int *first, int *last,
-                             int *count, int *count_gas, std::vector<int> &active)
-{
-    if(n <= 0 || !next || !prev || !gpu_domain_takes(n)) {return 0;}
-    const int tiles = (n + DD_TB_TILE - 1) / DD_TB_TILE;
-    const size_t staged = ((2 * (size_t) n + 7) / 8) * 8;
-    const size_t words = 4 * (size_t) n + 4 * TIMEBINS + (size_t) TIMEBINS * tiles + 1;
-    unsigned char *base = (unsigned char *) dd_buf_reserve(g_bulk, staged + words * sizeof(int), "gpu_domain_bulk");
-    if(!base) {return 0;}
-    unsigned char *bins = base, *flags = base + n;
-    int *sorted = (int *) (base + staged), *d_next = sorted + n, *d_prev = d_next + n, *d_active = d_prev + n;
-    int *small = d_active + n, *tile_off = small + 4 * TIMEBINS;
-    DdBinMask mask;
-    for(int b = 0; b < TIMEBINS; ++b) {mask.on[b] = active_bins[b] ? 1 : 0;}
-    const struct particle_data *pp = P;
-    int bad = 0, n_active = 0;
-    try {
-        Kokkos::parallel_reduce("gpu_domain_timebin_stage", Kokkos::RangePolicy<DdExec>(0, n), KOKKOS_LAMBDA(const int i, int &err) {
-            const int b = pp[i].TimeBin;
-            if(b < 0 || b >= TIMEBINS) {++err; bins[i] = 0;} else {bins[i] = (unsigned char) b;}
-            flags[i] = (unsigned char) ((pp[i].Type == 0 ? DD_TB_GAS : 0) | (pp[i].Mass > 0 ? DD_TB_MASS_POS : 0));
-        }, bad);
-        if(bad) {return 0;}   /* the host path reproduces whatever it does with such a bin */
-        dd_timebin_thread(n, bins, flags, mask, gizmo_gpu_default_space_is_host() ? 1 : 64,
-                          tile_off, sorted, d_next, d_prev, d_active, small, &n_active);
-    } catch(...) {dd_recover(); return 0;}
-    if(gizmo_gpu_check_last_error("gpu_domain_timebin_links", n)) {return 0;}
-    int host_small[4 * TIMEBINS];
-    try {active.resize((size_t) n_active);} catch(const std::bad_alloc &) {return 0;}
-    /* A failed copy declines: the host path rewrites every link and the active list from scratch. */
-    if(!gizmo_gpu_copy_from_device_staged(host_small, small, sizeof(host_small)) ||
-       !gizmo_gpu_copy_from_device_staged(next, d_next, (size_t) n * sizeof(int)) ||
-       !gizmo_gpu_copy_from_device_staged(prev, d_prev, (size_t) n * sizeof(int)) ||
-       (n_active && !gizmo_gpu_copy_from_device_staged(active.data(), d_active, (size_t) n_active * sizeof(int)))) {return 0;}
-    for(int b = 0; b < TIMEBINS; ++b)
-      {
-        count[b] = host_small[b];
-        count_gas[b] = host_small[TIMEBINS + b];
-        first[b] = host_small[2 * TIMEBINS + b];
-        last[b] = host_small[3 * TIMEBINS + b];
-      }
-    return 1;
 }
 
 int gpu_domain_filter_positive_mass(const int *cand, int n_cand, unsigned char *keep_out)
@@ -2316,7 +2086,6 @@ void gpu_domain_retire_light(void)
     g_dest_n = -1;
     g_keys_n = g_walk_n = -1;
     g_order_n = g_order_m = -1;
-    g_timebin_tags.clear();
     g_domain_scratch_idle = true;
 }
 
@@ -2363,5 +2132,4 @@ void gpu_domain_release(void)
     g_dest_n = -1;
     g_keys_n = g_walk_n = -1;
     g_order_n = g_order_m = -1;
-    std::vector<uint16_t>().swap(g_timebin_tags);
 }
