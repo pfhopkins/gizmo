@@ -4925,6 +4925,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
              * -> MUST dispatch and clamp strictly to exact 2 additional steps (total steps_done == 3) */
             const double saved_est_step = g_dag_stats.est_step_ms;
             g_dag_stats.est_step_ms = 0.025; /* 0.02 + 2.5 * 0.025 = 0.0825 ms <= 0.10 ms target */
+            g_dag_slots[ml_resolve_global_slot(id0, 0)].est_step_ms = -1.0; /* slot unmeasured: global estimate prices it */
             g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].record(0.045);
             const double mod_ms = 2.0 * (g_dag_stats.est_fixed_ms + 2.5 * g_dag_stats.est_step_ms);
             for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = mod_ms;}
@@ -4997,6 +4998,9 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
                     const int gs1 = ml_resolve_global_slot(id1, 0);
                     const double freeze_need = g_dag_stats.est_fixed_ms + 0.00005 * (double)g_gen_slots[gs1].collect_n;
                     g_dag_stats.est_step_ms = 5.0; /* makes op0 TRAIN_QUANTUM cost > 5 ms while op1 FREEZE ~0.03 ms */
+                    const int gs0_h = ml_resolve_global_slot(id0, 0);
+                    const double saved_slot_est = g_dag_slots[gs0_h].est_step_ms;
+                    g_dag_slots[gs0_h].est_step_ms = -1.0; /* slot unmeasured: the global estimate prices it */
                     for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 2.0 * (freeze_need + 0.02);}
                     fg_exec.fence();
                     const bool hol_disp = ml_engine_dag_dispatch(ph, false);
@@ -5007,6 +5011,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
                     if(!hol_disp || s1.stage_state[ML_DAG_FREEZE] != ML_TASK_DONE ||
                        s0.stage_state[ML_DAG_TRAIN_QUANTUM] != ML_TASK_QUEUED) {ok = 0;}
                     g_dag_stats.est_step_ms = saved_step_ms;
+                    g_dag_slots[gs0_h].est_step_ms = saved_slot_est;
                     for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 50.0;}
                     hol_nonblock_checked = true;
                     continue;
@@ -7941,19 +7946,25 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
 
-    const int widths[2] = {16, 36}; /* 353 params: SMEM lanes; 1513 params: one-lane global accumulator */
+    /* op 0: 3->16->16->1 value head (353 params, SMEM multi-lane path);
+     * op 1: 3->32->32->1 conservative potential trained on forces (1217 params, Deep Orbit-like; its
+     *       4x training tape overflows SMEM -> one-lane global-accumulator path). */
+    const int widths[2] = {16, 32};
     int ids[2] = {-1, -1};
     for(int k = 0; k < 2; k++) {
         MlOperatorSpec op{};
         snprintf(op.name, sizeof(op.name), "epoch1_split_w%d", widths[k]);
         op.n_slots = 1;
-        op.arch.in_dim = 3; op.arch.raw_out_dim = 1; op.arch.val_target_dim = 1;
-        op.arch.head_kind = ML_HEAD_VECTOR;
+        op.arch.in_dim = 3; op.arch.raw_out_dim = 1;
+        if(k == 0) {op.arch.val_target_dim = 1; op.arch.head_kind = ML_HEAD_VECTOR;}
+        else       {op.arch.grad_target_dim = 3; op.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;}
         op.arch.n_layers = 3;
         op.arch.layers[0] = {ML_LAYER_DENSE, 3,         widths[k], ML_ACT_TANH,   0, 0, 0, 0};
         op.arch.layers[1] = {ML_LAYER_DENSE, widths[k], widths[k], ML_ACT_TANH,   0, 0, 0, 0};
         op.arch.layers[2] = {ML_LAYER_DENSE, widths[k], 1,         ML_ACT_LINEAR, 0, 0, 0, 0};
-        op.loss = {ML_LOSS_HUBER_ABS, 1.0e30, 0.1, 1.0, 0.0};   /* plain L2: host reference is exact */
+        /* plain L2 (Huber delta never reached): the host reference is exact */
+        op.loss = (k == 0) ? MlLossSpec{ML_LOSS_HUBER_ABS, 1.0e30, 0.1, 1.0, 0.0}
+                           : MlLossSpec{ML_LOSS_HUBER_ABS, 1.0e30, 0.1, 0.0, 1.0};
         op.opt  = {ML_OPT_SGD_MOMENTUM, 1.0, 0.0, 1.0e30};     /* step 1: w1 = w0 - g */
         op.gate = {0.15, 0.30, 0.50, 0.0, 0.05};
         ids[k] = ml_engine_register_operator(op, false);
@@ -7969,22 +7980,26 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
             return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
         };
-        std::vector<double> rec((size_t)N * 5);
+        std::vector<double> recs[2] = {std::vector<double>((size_t)N * 5), std::vector<double>((size_t)N * 7)};
         std::vector<uint64_t> keys((size_t)N);
         for(int i = 0; i < N; i++) {
             keys[i] = (uint64_t)(i + 1);
-            double *q = rec.data() + (size_t)i * 5;
+            double *q = recs[0].data() + (size_t)i * 5;
             q[0] = ru(); q[1] = ru(); q[2] = ru();
             q[3] = sin(1.3 * q[0]) + 0.5 * q[1] * q[2];
             q[4] = 1.0;
+            double *c = recs[1].data() + (size_t)i * 7;   /* Plummer acceleration targets */
+            c[0] = 0.8 * ru(); c[1] = 0.8 * ru(); c[2] = 0.8 * ru();
+            const double den = pow(1.0 + c[0]*c[0] + c[1]*c[1] + c[2]*c[2], 1.5);
+            c[3] = -c[0] / den; c[4] = -c[1] / den; c[5] = -c[2] / den; c[6] = 1.0;
         }
         for(int k = 0; k < 2 && ok; k++) {
             const int id = ids[k];
             MlOperatorSpec sp{};
             const int gslot = ml_resolve_global_slot(id, 0, &sp);
-            if(gslot < 0) {ok = 0; break;}
-            if(!ml_engine_stage_samples_host(id, 0, rec.data(), keys.data(), nullptr, N, false) ||
-               !ml_engine_freeze_samples_raw(id, 0, nullptr, 500ULL, 33ULL + (uint64_t)k)) {ok = 0; break;}
+            if(gslot < 0) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL gslot op=%d\n", k); break;}
+            if(!ml_engine_stage_samples_host(id, 0, recs[k].data(), keys.data(), nullptr, N, false) ||
+               !ml_engine_freeze_samples_raw(id, 0, nullptr, 500ULL, 33ULL + (uint64_t)k)) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL stage/freeze op=%d\n", k); break;}
             const int n_p = (int)sp.arch.n_params;
             const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
             auto read_w = [&]() -> std::vector<double> {
@@ -8000,7 +8015,7 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
                         MlTrainRows tr{};
                         MlTrainRows *trp = nullptr;
                         if(plan[st][c].first >= 0) {tr.row_begin = plan[st][c].first; tr.row_end = plan[st][c].second; trp = &tr;}
-                        if(ml_engine_train_generic_quantum_device_impl(id, 0, 1, init, false, false, nullptr, true, 0, trp) != ML_LAUNCH_OK) {ok = 0;}
+                        {const int lr_ = ml_engine_train_generic_quantum_device_impl(id, 0, 1, init, false, false, nullptr, true, 0, trp); if(lr_ != ML_LAUNCH_OK) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL launch=%d op=%d step=%d chunk=%d [%d,%d)\n", lr_, k, (int)st, (int)c, plan[st][c].first, plan[st][c].second);}}
                         if(trp && tr.rows_total > 0) {rows_total = tr.rows_total;}
                     }
                 }
@@ -8010,7 +8025,7 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             /* probe the geometry with one split launch covering the whole step */
             const std::vector<double> w_single = run({{{0, 1 << 30}}, {{0, 1 << 30}}});
             const int R = rows_total, B = ML_TRAIN_ROW_BLOCK;
-            if(R <= 2 * B) {ok = 0; break;}
+            if(R <= 2 * B) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL rows=%d op=%d\n", R, k); break;}
             if(R % B != 0) {short_tail = 1;}
             auto blocks_of = [&](int nb) {
                 std::vector<std::pair<int,int>> v;
@@ -8025,9 +8040,10 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             const size_t nb = (size_t)n_p * sizeof(double);
             if(memcmp(w_whole.data(), w_single.data(), nb) != 0 ||
                memcmp(w_whole.data(), w_b1.data(), nb) != 0 ||
-               memcmp(w_whole.data(), w_b3.data(), nb) != 0) {ok = 0;}
+               memcmp(w_whole.data(), w_b3.data(), nb) != 0) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL identity op=%d single=%d b1=%d b3=%d\n", k,
+                   memcmp(w_whole.data(), w_single.data(), nb) != 0, memcmp(w_whole.data(), w_b1.data(), nb) != 0, memcmp(w_whole.data(), w_b3.data(), nb) != 0);}
             if(memcmp(w_whole.data(), w_skip.data(), nb) == 0 ||
-               memcmp(w_whole.data(), w_dup.data(), nb) == 0) {ok = 0;}
+               memcmp(w_whole.data(), w_dup.data(), nb) == 0) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL known-positive op=%d\n", k);}
 
             /* Host reference for the first step's gradient: g = (w0 - w1) for SGD-momentum lr=1. */
             const std::vector<double> w1 = run({whole});
@@ -8040,9 +8056,10 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
                            g_gen_d_samples.d_range(sample_base, sample_base + n_train * stride));
             std::vector<uint32_t> perm((size_t)n_train);
             int n_perm = 0;
-            if(!ml_engine_read_frozen_perm_host(id, 0, perm.data(), n_train, n_perm) || n_perm != n_train) {ok = 0; break;}
+            if(!ml_engine_read_frozen_perm_host(id, 0, perm.data(), n_train, n_perm) || n_perm != n_train) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL perm n=%d/%d op=%d\n", n_perm, n_train, k); break;}
             const MlArchSpec &a = sp.arch;
-            const int stride_n = a.max_width, raw_pad = std::max(4, std::min(ML_MAX_DIM, a.raw_out_dim));
+            const bool hg = (k == 1);
+            const int stride_n = (hg ? 4 : 1) * a.max_width, raw_pad = std::max(4, std::min(ML_MAX_DIM, a.raw_out_dim));
             const size_t lane_dbls = (ml_engine_smem_bytes_for_arch(a, true) + sizeof(double) - 1u) / sizeof(double);
             std::vector<double> tape(std::max((size_t)(2 * a.n_layers + 2) * (size_t)stride_n + 2 * (size_t)raw_pad, lane_dbls) + 16, 0.0);
             double *x_h = tape.data(), *z_h = x_h + (size_t)a.n_layers * stride_n, *adj_a = z_h + (size_t)a.n_layers * stride_n;
@@ -8050,10 +8067,16 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             std::vector<double> g_host((size_t)n_p, 0.0);
             for(int idx = 0; idx < n_train; idx++) {
                 const double *r = h_s.data() + (size_t)perm[idx] * (size_t)stride;
-                ml_eval_forward_tape(a, w0.data(), nullptr, r, false, x_h, z_h, adj_a, y_p, nullptr);
+                double g_p[3] = {0.0, 0.0, 0.0}, bar_gy[3] = {0.0, 0.0, 0.0};
+                ml_eval_forward_tape(a, w0.data(), nullptr, r, hg, x_h, z_h, adj_a, y_p, hg ? g_p : nullptr);
                 for(int j = 0; j < a.raw_out_dim; j++) {bar_y[j] = 0.0;}
-                bar_y[0] = r[a.in_dim + a.val_target_dim] * (y_p[0] - r[a.in_dim]);
-                ml_eval_backward_tape(a, w0.data(), nullptr, false, bar_y, nullptr, g_host.data(), x_h, z_h, adj_a, adj_b);
+                const double w_s = r[a.in_dim + a.val_target_dim + a.grad_target_dim];
+                if(hg) {   /* kernel: r = -grad(phi) - g_tgt, bar_gy = -w * r */
+                    for(int d = 0; d < 3; d++) {bar_gy[d] = -w_s * (-g_p[d] - r[a.in_dim + d]);}
+                } else {
+                    bar_y[0] = w_s * (y_p[0] - r[a.in_dim]);
+                }
+                ml_eval_backward_tape(a, w0.data(), nullptr, hg, bar_y, hg ? bar_gy : nullptr, g_host.data(), x_h, z_h, adj_a, adj_b);
             }
             double gmax = 0.0, emax = 0.0;
             for(int p = 0; p < n_p; p++) {
@@ -8061,7 +8084,7 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
                 gmax = std::max(gmax, fabs(gh));
                 emax = std::max(emax, fabs(gh - gd));
             }
-            if(!(gmax > 0.0) || emax > 1.0e-9 * gmax) {ok = 0;}
+            if(!(gmax > 0.0) || emax > 1.0e-9 * gmax) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL host-sum op=%d gmax=%.3e emax=%.3e\n", k, gmax, emax);}
             MlTrainGeometry geo{};
             ml_train_step_geometry(sp.arch, n_train, 0, geo);
             path_ok[k] = (k == 0) ? (geo.use_smem_wg && geo.active_lanes > 1) : (!geo.use_smem_wg);
@@ -8072,9 +8095,9 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
         }
         /* Direct training entry refuses while a split step owns the shared gradient rows. */
         g_dag_train_owner_gslot = 0;
-        if(ml_engine_train_generic_quantum_device(ids[0], 0, 1, true, false)) {ok = 0;}
+        if(ml_engine_train_generic_quantum_device(ids[0], 0, 1, true, false)) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL owner-refusal\n");}
         g_dag_train_owner_gslot = -1;
-        if(!path_ok[0] || !path_ok[1] || !short_tail) {ok = 0;}
+        if(!path_ok[0] || !path_ok[1] || !short_tail) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coverage smem=%d global=%d short_tail=%d\n", path_ok[0], path_ok[1], short_tail);}
     }
     const bool pass = all_ok(ok);
     ml_engine_release_generic_pools();
