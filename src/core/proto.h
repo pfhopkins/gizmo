@@ -921,11 +921,15 @@ int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
 /* Lower the compact HBM cutoff only when the cached-geometry overlapped HBM
  * transport pipeline exists and resident storage + repeated substeps amortize setup.
- * Configs that refresh gradients per substep (e.g. M13 COSMIC_RAY_FLUID) keep the
- * original 2048-row / 262144-pair host OpenMP crossover. */
+ * Note: HYDRO_PAIR_SUBSTEP_CACHED_GEOM is defined later in hydro_pair_types.h, so
+ * check the exact Config.sh/precompiler_logic.h predicates directly here.
+ * Configs that refresh gradients per substep or evolve cosmic-ray fluids (e.g. M13)
+ * keep the original 2048-row / 262144-pair host OpenMP crossover. */
 static inline bool transport_substep_resident_work(int n_rows, int n_substeps)
 {
-#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) \
+    && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) \
+    && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(COSMIC_RAY_FLUID)
     return n_rows >= 256 && n_substeps >= 4 && (long long)n_rows * n_substeps >= 4096
         && gizmo_particle_storage_is_device_resident();
 #else
