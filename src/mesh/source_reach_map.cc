@@ -546,6 +546,7 @@ struct SrmDeviceCandidates {
                                           dst.center[2] - src.center[2], half, half, half, reach);
             const int u = dst.leaf;
             if(near && u >= 0 && leaves[u].owner != own_rank) {
+                if(n == SRM_DEVICE_WIDE_LEAF_CANDS) {return n + 1;}
                 if(keys) {keys[n] = key(t, u);}
                 ++n;
             }
@@ -846,7 +847,11 @@ bool srm_build_wide_bounds(const SrmExec &exec, const SrmDeviceCandidates &walk,
                     const double g = gs[d] - b.bhw[d];
                     if(g > gmax) {gmax = g;}
                 }
-                const double glim = gmax * (1.0 - 1.0e-9) - uh;
+                const double box_scale = fabs(ux) + fabs(uy) + fabs(uz)
+                                       + fabs(b.bc[0]) + fabs(b.bc[1]) + fabs(b.bc[2])
+                                       + boxSize_X + boxSize_Y + boxSize_Z;
+                const double glim = gmax * (1.0 - 1.0e-9) - uh
+                                  - 16.0 * std::numeric_limits<double>::epsilon() * box_scale;
                 if(b.max_test < glim) {continue;}
                 for(int k = b.p_begin; k < b.p_end; ++k) {
                     const auto &wp = d_wp[k];
@@ -956,7 +961,11 @@ bool srm_build_wide_bounds(const SrmExec &exec, const SrmDeviceCandidates &walk,
             const double g = gs[d] - b.bhw[d];
             if(g > gmax) {gmax = g;}
         }
-        const double glim = gmax * (1.0 - 1.0e-9) - uh;
+        const double box_scale = fabs(ux) + fabs(uy) + fabs(uz)
+                               + fabs(b.bc[0]) + fabs(b.bc[1]) + fabs(b.bc[2])
+                               + boxSize_X + boxSize_Y + boxSize_Z;
+        const double glim = gmax * (1.0 - 1.0e-9) - uh
+                          - 16.0 * std::numeric_limits<double>::epsilon() * box_scale;
         const TileScratch tile(team.team_scratch(0));
         Kokkos::parallel_for(Kokkos::TeamThreadRange(team, SRM_DEVICE_TILE), [&](int lane) {
             float lo[3] = {INFINITY, INFINITY, INFINITY};
