@@ -355,6 +355,13 @@ void begrun(void)
 				   copied in the way below.
 				   Note:  All.PartAllocFactor is treated in restart() separately.
 				 */
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+      /* The startup tables are derived from the current spectrum. Old restart files can contain
+       * invalid secondary routes, so keep the three tables initialized above when resuming. */
+      memcpy(All.CR_secondary_species_listref, all.CR_secondary_species_listref, sizeof(All.CR_secondary_species_listref));
+      memcpy(All.CR_secondary_target_bin, all.CR_secondary_target_bin, sizeof(All.CR_secondary_target_bin));
+      memcpy(All.CR_frag_secondary_coeff, all.CR_frag_secondary_coeff, sizeof(All.CR_frag_secondary_coeff));
+#endif
       check_child_identities(); /* star-forming builds: (ID, child number) unique, old-rule state converted if asked; empty otherwise */
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
       /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */
