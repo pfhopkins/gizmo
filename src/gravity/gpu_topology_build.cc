@@ -250,8 +250,7 @@ static int *grow_int_buffer(int *buf, int old_cap, int new_cap, const char *labe
     return buf;
 }
 
-static int topo_grow_topleaf_pair(int *&first, int *&second, int &capacity, int need, bool device,
-                                 const char *first_label, const char *second_label)
+static void topo_free_topleaf_pair(int *&first, int *&second, int &capacity, bool device)
 {
     if(device) {
         topo_free_device_pair_with_fence(first, second, "topo_topleaf_scratch_grow");
@@ -261,9 +260,15 @@ static int topo_grow_topleaf_pair(int *&first, int *&second, int &capacity, int 
     }
     first = second = NULL;
     capacity = 0;
+}
+
+static int topo_grow_topleaf_pair(int *&first, int *&second, int &capacity, int need, bool device,
+                                 const char *first_label, const char *second_label, bool allow_padding)
+{
+    topo_free_topleaf_pair(first, second, capacity, device);
     const int pad = MaxTopNodes > NTopnodes ? MaxTopNodes - NTopnodes : 0;
     int target = need;
-    if(pad > 0 && need <= INT_MAX - pad && !gizmo_gpu_default_space_is_host()
+    if(allow_padding && pad > 0 && need <= INT_MAX - pad && !gizmo_gpu_default_space_is_host()
        && gizmo_gpu_let_hbm_fits((size_t)(need + pad) * 2 * sizeof(int))) {target += pad;}
 
     auto alloc = device ? gizmo_gpu_alloc_device : gizmo_gpu_alloc_shared;
@@ -377,16 +382,30 @@ static int topo_acquire_(int npart, const struct unbind_data *mp, const char *si
         for(int s = 0; s < npart; s++) {g_slot_to_particle[s] = mp[s].index;}
         g_slot_map_active = 1;
     }
+    /* Reserve the mandatory counter block before attempting scratch padding. */
+    if(!topo_counters_dev()) {printf("gpu_topology_build: device counter block alloc failed\n"); return 1;}
     /* Grow the backing storage, leaving logical leaf ranges and sentinels unchanged. */
     const int leaf_slots = NTopleaves + 1;
-    if(g_topleaf_cap < leaf_slots &&
-       topo_grow_topleaf_pair(g_topleaf_start, g_topleaf_count, g_topleaf_cap, leaf_slots, false,
-                             "treescratch_build_topleaf_start", "treescratch_build_topleaf_count")) {return 1;}
-    if(g_topleaf_dev_cap < leaf_slots &&
-       topo_grow_topleaf_pair(g_topleaf_count_dev, g_topleaf_cursor_dev, g_topleaf_dev_cap, leaf_slots, true,
-                             "treescratch_build_topleaf_count_dev", "treescratch_build_topleaf_cursor_dev")) {return 1;}
-    if(!topo_counters_dev()) {printf("gpu_topology_build: device counter block alloc failed\n"); return 1;}
-    return 0;
+    const auto acquire_leaf_scratch = [&](bool allow_padding) {
+        if(g_topleaf_cap < leaf_slots &&
+           topo_grow_topleaf_pair(g_topleaf_start, g_topleaf_count, g_topleaf_cap, leaf_slots, false,
+                                 "treescratch_build_topleaf_start", "treescratch_build_topleaf_count", allow_padding)) {return 1;}
+        if(g_topleaf_dev_cap < leaf_slots &&
+           topo_grow_topleaf_pair(g_topleaf_count_dev, g_topleaf_cursor_dev, g_topleaf_dev_cap, leaf_slots, true,
+                                 "treescratch_build_topleaf_count_dev", "treescratch_build_topleaf_cursor_dev", allow_padding)) {return 1;}
+        return 0;
+    };
+    if(!acquire_leaf_scratch(true)) {return 0;}
+    if(g_topleaf_cap <= leaf_slots && g_topleaf_dev_cap <= leaf_slots) {return 1;}
+    /* A padded pair can leave insufficient space even for an exact allocation
+     * of the other pair. Drop the excess, then reacquire at exact size. */
+    if(g_topleaf_cap > leaf_slots) {
+        topo_free_topleaf_pair(g_topleaf_start, g_topleaf_count, g_topleaf_cap, false);
+    }
+    if(g_topleaf_dev_cap > leaf_slots) {
+        topo_free_topleaf_pair(g_topleaf_count_dev, g_topleaf_cursor_dev, g_topleaf_dev_cap, true);
+    }
+    return acquire_leaf_scratch(false);
 }
 
 /* Morton order within each top-leaf range, one sort per range. */
