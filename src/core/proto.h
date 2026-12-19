@@ -567,6 +567,7 @@ extern MPI_Comm GizmoNodeLaneComm;
 extern int GizmoNodeRankOfTask;
 extern int GizmoRanksThisNode;
 extern int GizmoRanksPerGpu;
+extern int GizmoNodeSingleRankGpuCount;  /* node-uniform count, -1 if topology is unknown */
 extern int GizmoNodeCount;
 extern int GizmoHierCommEnabled;
 extern int GizmoUniformNodeSize;

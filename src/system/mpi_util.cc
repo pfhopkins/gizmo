@@ -34,6 +34,7 @@ MPI_Comm GizmoNodeLaneComm   = MPI_COMM_NULL; /* cross-node communicator linking
 int      GizmoNodeRankOfTask = 0;   /* this task's rank within its node */
 int      GizmoRanksThisNode  = 1;   /* MPI tasks sharing this node */
 int      GizmoRanksPerGpu    = 1;   /* MPI tasks sharing this rank's physical GPU/GCD */
+int      GizmoNodeSingleRankGpuCount = -1; /* node-uniform number of GPUs with one rank, or unknown */
 int      GizmoNodeCount      = 1;   /* number of distinct shared-memory nodes */
 int      GizmoHierCommEnabled = 0;  /* communicator-wide: >1 nodes AND >1 rank on at least one node */
 int      GizmoUniformNodeSize = 0;  /* >1 iff all nodes have identical rank count K and GizmoNodeLaneComm is ready */
@@ -118,6 +119,7 @@ void gizmo_init_gpu_topology(void)
 {
     if(GizmoGpuComm != MPI_COMM_NULL) {return;}
     GizmoRanksPerGpu = 1;
+    GizmoNodeSingleRankGpuCount = -1;
     if(GizmoNodeComm == MPI_COMM_NULL || GizmoRanksThisNode <= 1) {return;}
     char my_bus[32];
     memset(my_bus, 0, sizeof(my_bus));
@@ -142,6 +144,21 @@ void gizmo_init_gpu_topology(void)
         }
     }
     GizmoRanksPerGpu = (count > 1) ? count : 1;
+
+    /* Every rank already has the same validated PCI identities. Group them
+     * after saving first_r so the GPU communicator keeps its original color. */
+    qsort(all_bus, (size_t)GizmoRanksThisNode, sizeof(my_bus), [](const void *a, const void *b) {
+        return strncmp(static_cast<const char *>(a), static_cast<const char *>(b), sizeof(my_bus));
+    });
+    GizmoNodeSingleRankGpuCount = 0;
+    for(int first = 0; first < GizmoRanksThisNode;) {
+        int end = first + 1;
+        while(end < GizmoRanksThisNode &&
+              strncmp(all_bus + (size_t)first * sizeof(my_bus), all_bus + (size_t)end * sizeof(my_bus), sizeof(my_bus)) == 0) {end++;}
+        if(end == first + 1) {GizmoNodeSingleRankGpuCount++;}
+        first = end;
+    }
+
     free(all_bus);
     MPI_Comm_split(GizmoNodeComm, first_r, GizmoNodeRankOfTask, &GizmoGpuComm);
     if(GizmoGpuComm != MPI_COMM_NULL) {gizmo_mpi_set_failfast_errhandler(GizmoGpuComm);}
