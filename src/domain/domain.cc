@@ -740,8 +740,9 @@ static unsigned long long domain_keep_owners_diag_fresh = 0ULL;
 static unsigned long long domain_keep_owners_diag_prev_kept = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_infeas = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand2_move15 = 0ULL;
-enum DomainKeepWinner {KeepFresh, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish};
+enum DomainKeepWinner {KeepFresh, KeepCand1, KeepCand2, KeepCand3, KeepCand1Repair, KeepCand2Polish, KeepCand2Snap};
 static DomainKeepWinner domain_keep_owners_diag_last_winner = KeepFresh;
+static unsigned long long domain_keep_owners_diag_cand2_snap = 0ULL;
 static unsigned long long domain_keep_owners_diag_cand1_rep = 0ULL, domain_keep_owners_diag_cand2_pol = 0ULL;
 struct DomainPhaseDiag {
     double prep = 0, cost = 0, toptree = 0, sumcost = 0, split = 0, exch = 0, post_ph = 0;
@@ -755,7 +756,7 @@ struct DomainPhaseDiag {
     unsigned long long direct_ok = 0, direct_rounds = 0, direct_bytes = 0;
     int win_mb = 0;
     unsigned long long fb_dev = 0, fb_ord = 0, fb_win = 0, fb_park = 0, fb_r0 = 0, fb_reuse = 0;   /* direct declines; fallback packs reusing its order */
-    double total_mig_mb = 0, cand1_mig_mb = 0, cand2_mig_mb = 0, cand1_rep_mig_mb = 0, cand2_pol_mig_mb = 0;
+    double total_mig_mb = 0, cand1_mig_mb = 0, cand2_mig_mb = 0, cand1_rep_mig_mb = 0, cand2_pol_mig_mb = 0, cand2_snap_mig_mb = 0;
 };
 static DomainPhaseDiag g_domain_phase_diag;
 static int g_domain_assign_stopped_early = 0;
@@ -2052,6 +2053,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     if(domain_keep_owners_diag_last_winner == KeepCand2) {g_domain_phase_diag.cand2_mig_mb += migrated_mb;}
     if(domain_keep_owners_diag_last_winner == KeepCand1Repair) {g_domain_phase_diag.cand1_rep_mig_mb += migrated_mb;}
     if(domain_keep_owners_diag_last_winner == KeepCand2Polish) {g_domain_phase_diag.cand2_pol_mig_mb += migrated_mb;}
+    if(domain_keep_owners_diag_last_winner == KeepCand2Snap) {g_domain_phase_diag.cand2_snap_mig_mb += migrated_mb;}
     domain_keep_owners_diag_last_winner = KeepFresh;
 
     /* exchange particles */
@@ -3665,7 +3667,7 @@ static bool domain_polish_fresh_overlap_bytes(int multipledomains, const std::ve
 
 /* Compute exact global export bytes from the pre-reduced local leaf counts without
  * rescanning particles. Pack live maps for the leaf loop, keeping the fixed result indices. */
-constexpr int DOMAIN_EXPORT_MAPS = 8;
+constexpr int DOMAIN_EXPORT_MAPS = 9;
 static void domain_measure_export_bytes_multi(int n_maps, const int *const *maps, unsigned long long *global_bytes_out)
 {
     const unsigned long long p_bytes = sizeof(struct particle_data) + sizeof(peanokey);
@@ -4104,8 +4106,127 @@ static int domain_install_verified_candidate(int multipledomains, const int *seg
     return installed;
 }
 
+/* Adaptive weights are updated after each decomposition from measured imbalance. */
+static void domain_work_split_factors(int ndomain, double &fac_work, double &fac_load, double &fac_workgas)
+{
+    double work = 0.0, load = 0.0, workgas = 0.0;
+    for(int leaf = 0; leaf < ndomain; leaf++)
+    {
+        work += domainWork[leaf];
+        load += domainCount[leaf];
+        workgas += domainWorkGas[leaf];
+    }
+    const double total = All.DomainFacWork + All.DomainFacLoad + All.DomainFacWorkGas;
+    if(workgas <= 0)
+    {
+        /* Redistribute the gas weight to gravity and load when there is no gas work. */
+        fac_work = (All.DomainFacWork + 0.5 * All.DomainFacWorkGas) / (total * work);
+        fac_load = (All.DomainFacLoad + 0.5 * All.DomainFacWorkGas) / (total * load);
+        fac_workgas = 0.0;
+    }
+    else
+    {
+        fac_work = All.DomainFacWork / (total * work);
+        fac_load = All.DomainFacLoad / (total * load);
+        fac_workgas = All.DomainFacWorkGas / (total * workgas);
+    }
+}
+
+/* Build a fresh global split in Peano order. Cut positions and owner-run ends
+ * are exclusive, matching the prefix indices. Only the output ranges are inclusive. */
+static void domain_findSplit_work_balanced_snapped(int ncpu, int ndomain, const int *prev_owner,
+                                                 std::vector<int> &out_start, std::vector<int> &out_end)
+{
+    if(ncpu <= 0 || ncpu > ndomain || !prev_owner) {return;}
+    double fac_work, fac_load, fac_workgas;
+    domain_work_split_factors(ndomain, fac_work, fac_load, fac_workgas);
+    if(!std::isfinite(fac_work) || !std::isfinite(fac_load) || !std::isfinite(fac_workgas)) {return;}
+
+    const long long p_bytes = sizeof(struct particle_data) + sizeof(peanokey);
+    const long long g_bytes = sizeof(struct gas_cell_data);
+    std::vector<double> cum_w((size_t) ndomain + 1, 0.0);
+    std::vector<long long> cum_b((size_t) ndomain + 1, 0);
+    std::vector<int> run_ends;
+    for(int leaf = 0; leaf < ndomain; leaf++)
+    {
+        cum_w[leaf + 1] = cum_w[leaf] + (fac_work * domainWork[leaf] + fac_load * domainCount[leaf] + fac_workgas * domainWorkGas[leaf]);
+        cum_b[leaf + 1] = cum_b[leaf] + p_bytes * domainCount[leaf] + g_bytes * domainCountGas[leaf];
+        if(leaf + 1 == ndomain || prev_owner[leaf] != prev_owner[leaf + 1]) {run_ends.push_back(leaf + 1);}
+    }
+
+    out_start.resize(ncpu);
+    out_end.resize(ncpu);
+    std::vector<long long> owner_bytes((size_t) NTask, 0);
+    std::vector<int> owner_segment((size_t) NTask, -1);
+    const double workavg = 1.0 / ncpu;
+    int start = 0, nominal = 1;
+    size_t first_run = 0, window_run = 0;
+    for(int i = 0; i < ncpu - 1; i++)
+    {
+        const double target = (i + 1) * workavg;
+        const int max_cut = ndomain - (ncpu - i - 1);
+        nominal = std::max(nominal, start + 1);
+        while(nominal < max_cut && cum_w[nominal] < target) {nominal++;}
+
+        const double lo = std::max(cum_w[start] + 0.30 * workavg, target - 0.45 * workavg);
+        const double hi = std::min(cum_w[start] + 1.50 * workavg, target + 0.45 * workavg);
+        while(run_ends[first_run] <= start) {first_run++;}
+        window_run = std::max(window_run, first_run);
+        while(run_ends[window_run] <= max_cut && cum_w[run_ends[window_run]] < lo) {window_run++;}
+
+        int cut = nominal;
+        if(run_ends[window_run] <= max_cut && cum_w[run_ends[window_run]] <= hi)
+        {
+            if(window_run == first_run)
+            {
+                /* The first run end yields a wholly single-owner segment. */
+                cut = run_ends[window_run];
+            }
+            else
+            {
+                /* The work windows are disjoint and advance along the Peano curve.
+                 * Accumulate overlap by run to break distance ties by retained-byte fraction. */
+                long long dominant_bytes = 0;
+                double best_distance = HUGE_VAL, best_fraction = 0.0;
+                int run_start = start;
+                for(size_t r = first_run; run_ends[r] <= max_cut && cum_w[run_ends[r]] <= hi; r++)
+                {
+                    const int run_end = run_ends[r], owner = prev_owner[run_start];
+                    if(owner >= 0 && owner < NTask)
+                    {
+                        if(owner_segment[owner] != i)
+                        {
+                            owner_segment[owner] = i;
+                            owner_bytes[owner] = 0;
+                        }
+                        owner_bytes[owner] += cum_b[run_end] - cum_b[run_start];
+                        dominant_bytes = std::max(dominant_bytes, owner_bytes[owner]);
+                    }
+                    run_start = run_end;
+                    if(r < window_run) {continue;}
+
+                    const double distance = std::abs(cum_w[run_end] - target);
+                    const long long bytes = cum_b[run_end] - cum_b[start];
+                    const double fraction = bytes > 0 ? (double) dominant_bytes / bytes : 1.0;
+                    if(distance < best_distance || (distance == best_distance && fraction > best_fraction))
+                    {
+                        cut = run_end;
+                        best_distance = distance;
+                        best_fraction = fraction;
+                    }
+                }
+            }
+        }
+        out_start[i] = start;
+        out_end[i] = cut - 1;
+        start = cut;
+    }
+    out_start[ncpu - 1] = start;
+    out_end[ncpu - 1] = ndomain - 1;
+}
+
 /* Lightweight repartition locality preservation: tries (1) targeted swaps on the previous boundaries,
- * (2) locality-seeded ownership on the fresh split, with and without bundle relabeling, and
+ * (2) locality-seeded ownership on the fresh and boundary-snapped splits, and
  * (3) bundle relabeling of the baseline fresh split. Candidate 1 and incumbent retention use the 4% band;
  * fresh candidates retain the 2% fair-share floor. Every candidate keeps both strict memory caps. Candidate export bytes are
  * measured from `g_local_leaf_counts` in O(NTopleaves) and reduced collectively so only a candidate that
@@ -4129,24 +4250,25 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         else if(winner == KeepCand3) {domain_keep_owners_diag_cand3++;}
         else if(winner == KeepCand1Repair) {domain_keep_owners_diag_cand1_rep++;}
         else if(winner == KeepCand2Polish) {domain_keep_owners_diag_cand2_pol++;}
+        else if(winner == KeepCand2Snap) {domain_keep_owners_diag_cand2_snap++;}
         else {domain_keep_owners_diag_fresh++;}
         if(ThisTask == 0 && (domain_keep_owners_diag_calls % 20ULL) == 0ULL)
         {
             printf("..domain_keep (rank0, cum): calls=%llu cand1=%llu cand2=%llu cand2_hung_win=%llu cand3=%llu fresh=%llu prev_kept=%llu"
-                   " cand1_rep=%llu cand2_pol=%llu"
+                   " cand1_rep=%llu cand2_pol=%llu cand2_snap=%llu"
                    " prep=%.3f cost=%.3f toptree=%.3f sumcost=%.3f split=%.3f exch=%.3f post_ph=%.3f cand2_infeas=%llu cand2_move15=%llu"
-                   " total_mig_MB=%.3f cand1_mig_MB=%.3f cand2_mig_MB=%.3f cand1_rep_mig_MB=%.3f cand2_pol_mig_MB=%.3f"
+                   " total_mig_MB=%.3f cand1_mig_MB=%.3f cand2_mig_MB=%.3f cand1_rep_mig_MB=%.3f cand2_pol_mig_MB=%.3f cand2_snap_mig_MB=%.3f"
                    " cand1_fail_qty=(grav=%llu,part=%llu,hydro=%llu,gas=%llu,subcycle=%llu,mem=%llu)\n",
                    domain_keep_owners_diag_calls, domain_keep_owners_diag_cand1, domain_keep_owners_diag_cand2,
                    domain_keep_owners_diag_cand2_hung_win, domain_keep_owners_diag_cand3,
                    domain_keep_owners_diag_fresh, domain_keep_owners_diag_prev_kept,
-                   domain_keep_owners_diag_cand1_rep, domain_keep_owners_diag_cand2_pol,
+                   domain_keep_owners_diag_cand1_rep, domain_keep_owners_diag_cand2_pol, domain_keep_owners_diag_cand2_snap,
                    g_domain_phase_diag.prep, g_domain_phase_diag.cost, g_domain_phase_diag.toptree,
                    g_domain_phase_diag.sumcost, g_domain_phase_diag.split, g_domain_phase_diag.exch,
                    g_domain_phase_diag.post_ph, domain_keep_owners_diag_cand2_infeas,
                    domain_keep_owners_diag_cand2_move15, g_domain_phase_diag.total_mig_mb,
                    g_domain_phase_diag.cand1_mig_mb, g_domain_phase_diag.cand2_mig_mb,
-                   g_domain_phase_diag.cand1_rep_mig_mb, g_domain_phase_diag.cand2_pol_mig_mb,
+                   g_domain_phase_diag.cand1_rep_mig_mb, g_domain_phase_diag.cand2_pol_mig_mb, g_domain_phase_diag.cand2_snap_mig_mb,
                    cand1_fail_qty[0], cand1_fail_qty[1], cand1_fail_qty[2], cand1_fail_qty[3],
                    cand1_fail_qty[4], cand1_fail_qty[5]);
             printf("..domain_exch split (rank0, cum s): alloc=%.3f pack=%.3f comp=%.3f mpi=%.3f post=%.3f pin_ok=%llu pin_fb=%llu direct_ok=%llu direct_rounds=%llu win_mb=%d direct_GB=%.3f"
@@ -4175,11 +4297,12 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     int prev_valid = 1;
     int current_memory_safe = 0;
     std::vector<int> per_task;
-    std::vector<double> bound, roundoff, incumbent_bound, incumbent_roundoff, seg_tbl, prev_bytes, pref_bytes;
-    std::vector<int> prev_owner_vec, pref_owner, init_fresh_owner, cand1_owner, cand2_owner, cand3_owner;
+    std::vector<double> bound, roundoff, incumbent_bound, incumbent_roundoff, seg_tbl, prev_bytes;
+    std::vector<int> prev_owner_vec, cand1_owner, cand2_owner, cand3_owner;
     std::vector<int> cand1_map, cand2_map, cand3_map;
     std::vector<int> cand1_rep_owner, cand1_rep_map, cand2_pol_owner, cand2_pol_map;
     std::vector<int> cand2_relabel_owner, cand2_relabel_map;
+    std::vector<int> snapped_start, snapped_end, cand2_snap_owner, cand2_snap_map;
     bool cand2_used_hungarian = false;
     const bool time_split = ThisTask == 0;
     int alloc_ok = (g_local_leaf_counts_valid && g_local_leaf_counts && g_local_leaf_counts_n == NTopleaves) ? 1 : 0;
@@ -4281,9 +4404,8 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             /* Candidate 2: fresh segment boundaries seeded from previous leaf ownership (zero extra MPI).
              * Run when Candidate 1 failed or swapped >15% of segments. */
             if(cand1_moved15) {domain_keep_owners_diag_cand2_move15++;}
-            /* Build the shared fresh segment table first with full OpenMP width, then run the two
-             * independent serial solvers — Candidate 2 (fresh split seeded from prev_leaf_owner)
-             * and Candidate 3 (baseline bundle relabeling) — concurrently on 2 OpenMP threads.
+            /* Build the shared fresh segment table with full OpenMP width. Then solve the
+             * locality-seeded cuts in one section and relabel baseline bundles in the other.
              * Their elapsed timers can overlap. */
             if(run_fresh_candidates && prev_leaf_owner)
             {
@@ -4296,6 +4418,78 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 #endif
                     return my_second();
                 };
+                const auto solve_fresh = [&](const int *start, const int *end, const std::vector<double> &table,
+                                             std::vector<int> &owner, std::vector<int> &pol_owner, std::vector<int> &pol_map) {
+                    std::vector<int> pref_owner((size_t) n_segments, -1), init_fresh_owner;
+                    std::vector<double> pref_bytes((size_t) n_segments, 0.0);
+                    /* Each segment needs at most one sparse entry per leaf in its own range. */
+                    std::vector<DomainOwnerPrefs::Entry> overlap((size_t) NTopleaves);
+                    std::vector<DomainOwnerPrefs> prefs((size_t) n_segments);
+#ifdef _OPENMP
+                    const int c2_threads = omp_get_max_threads();
+                    std::vector<long long> rank_acc((size_t) c2_threads * (size_t) NTask, 0);
+                    std::vector<int> touched((size_t) c2_threads * (size_t) NTask, 0);
+                    std::vector<int> touched_count((size_t) c2_threads, 0);
+#else
+                    std::vector<long long> rank_acc((size_t) NTask, 0);
+                    std::vector<int> touched((size_t) NTask, 0);
+                    int touched_count = 0;
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
+#endif
+                    for(int s = 0; s < n_segments; s++)
+                    {
+#ifdef _OPENMP
+                        const int tid = omp_get_thread_num();
+                        long long *rank_acc_local = rank_acc.data() + (size_t) tid * (size_t) NTask;
+                        int *touched_local = touched.data() + (size_t) tid * (size_t) NTask;
+                        int &n_touched = touched_count[(size_t) tid];
+                        n_touched = 0;
+#else
+                        long long *rank_acc_local = rank_acc.data();
+                        int *touched_local = touched.data();
+                        int &n_touched = touched_count;
+                        n_touched = 0;
+#endif
+                        for(int leaf = start[s]; leaf <= end[s]; leaf++)
+                        {
+                            const int r = prev_leaf_owner[leaf];
+                            if(r < 0 || r >= NTask) {continue;}
+                            const long long b = domainCount[leaf] * p_bytes + domainCountGas[leaf] * g_bytes;
+                            if(b <= 0) {continue;}
+                            if(rank_acc_local[r] == 0) {touched_local[n_touched++] = r;}
+                            rank_acc_local[r] += b;
+                        }
+                        auto &row = prefs[s];
+                        row.overlap = overlap.data() + start[s];
+                        for(int j = 0; j < n_touched; j++)
+                        {
+                            const int r = touched_local[j];
+                            const long long b = rank_acc_local[r];
+                            rank_acc_local[r] = 0;
+                            row.insert(r, b);
+                        }
+                        pref_owner[s] = row.entries[0].owner;
+                        pref_bytes[s] = row.entries[0].bytes;
+                    }
+                    int c2_ok = 0;
+                    if(domain_seed_owners_from_prefs(multipledomains, table, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_fresh_owner, &prefs))
+                    {
+                        c2_ok = domain_targeted_keep_owners_solve(multipledomains, table, n_quantities, bound, roundoff,
+                                                                  init_fresh_owner, pref_owner, pref_bytes, owner);
+                    }
+                    if(!c2_ok || !domain_candidate_fits_memory(multipledomains, table, n_quantities, owner)) {return false;}
+                    const double polish_t0 = time_split ? section_time() : 0.0;
+                    if(domain_polish_fresh_overlap_bytes(multipledomains, table, n_quantities, bound, roundoff,
+                                                         prefs, owner, pol_owner))
+                    {
+                        domain_build_verified_segment_map(multipledomains, start, end, table, n_quantities,
+                                                          bound, roundoff, pol_owner, pol_map);
+                    }
+                    if(time_split) {g_domain_phase_diag.split_c2p += timediff(polish_t0, section_time());}
+                    return true;
+                };
 #ifdef _OPENMP
 #pragma omp parallel sections num_threads(2) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_segments))
 #endif
@@ -4307,66 +4501,34 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                         const double c2_t0 = time_split ? section_time() : 0.0;
                         try
                         {
-                            pref_owner.assign((size_t) n_segments, -1);
-                            pref_bytes.assign((size_t) n_segments, 0.0);
-                            /* Each segment needs at most one sparse entry per leaf in its own range. */
-                            std::vector<DomainOwnerPrefs::Entry> overlap((size_t) NTopleaves);
-                            std::vector<DomainOwnerPrefs> prefs((size_t) n_segments);
-#ifdef _OPENMP
-                            const int c2_threads = omp_get_max_threads();
-                            std::vector<long long> rank_acc((size_t) c2_threads * (size_t) NTask, 0);
-                            std::vector<int> touched((size_t) c2_threads * (size_t) NTask, 0);
-                            std::vector<int> touched_count((size_t) c2_threads, 0);
-#else
-                            std::vector<long long> rank_acc((size_t) NTask, 0);
-                            std::vector<int> touched((size_t) NTask, 0);
-                            int touched_count = 0;
-#endif
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
-#endif
-                            for(int s = 0; s < n_segments; s++)
+                            if(prev_valid)
                             {
-#ifdef _OPENMP
-                                const int tid = omp_get_thread_num();
-                                long long *rank_acc_local = rank_acc.data() + (size_t) tid * (size_t) NTask;
-                                int *touched_local = touched.data() + (size_t) tid * (size_t) NTask;
-                                int &n_touched = touched_count[(size_t) tid];
-                                n_touched = 0;
-#else
-                                long long *rank_acc_local = rank_acc.data();
-                                int *touched_local = touched.data();
-                                int &n_touched = touched_count;
-                                n_touched = 0;
-#endif
-                                for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++)
+                                domain_findSplit_work_balanced_snapped(n_segments, NTopleaves, prev_leaf_owner, snapped_start, snapped_end);
+                                if(!snapped_start.empty())
                                 {
-                                    const int r = prev_leaf_owner[leaf];
-                                    if(r < 0 || r >= NTask) {continue;}
-                                    const long long b = domainCount[leaf] * p_bytes + domainCountGas[leaf] * g_bytes;
-                                    if(b <= 0) {continue;}
-                                    if(rank_acc_local[r] == 0) {touched_local[n_touched++] = r;}
-                                    rank_acc_local[r] += b;
+                                    std::vector<double> snapped_table;
+                                    std::vector<int> polished_owner;
+                                    domain_keep_owners_fill_seg_table(n_segments, snapped_start.data(), snapped_end.data(),
+                                                                      n_quantities, base_quantities, has_subcycle, snapped_table);
+                                    if(solve_fresh(snapped_start.data(), snapped_end.data(), snapped_table,
+                                                   cand2_snap_owner, polished_owner, cand2_snap_map))
+                                    {
+                                        if(!cand2_snap_map.empty()) {cand2_snap_owner.swap(polished_owner);}
+                                        else
+                                        {
+                                            domain_build_verified_segment_map(multipledomains, snapped_start.data(), snapped_end.data(),
+                                                                              snapped_table, n_quantities, bound, roundoff,
+                                                                              cand2_snap_owner, cand2_snap_map);
+                                        }
+                                    }
                                 }
-                                auto &row = prefs[s];
-                                row.overlap = overlap.data() + fresh_start[s];
-                                for(int j = 0; j < n_touched; j++)
-                                {
-                                    const int r = touched_local[j];
-                                    const long long b = rank_acc_local[r];
-                                    rank_acc_local[r] = 0;
-                                    row.insert(r, b);
-                                }
-                                pref_owner[s] = row.entries[0].owner;
-                                pref_bytes[s] = row.entries[0].bytes;
                             }
-                            int c2_ok = 0;
-                            if(domain_seed_owners_from_prefs(multipledomains, seg_tbl, n_quantities, bound, roundoff, pref_owner, pref_bytes, init_fresh_owner, &prefs))
-                            {
-                                c2_ok = domain_targeted_keep_owners_solve(multipledomains, seg_tbl, n_quantities, bound, roundoff,
-                                                                          init_fresh_owner, pref_owner, pref_bytes, cand2_owner);
-                            }
-                            if(c2_ok && domain_candidate_fits_memory(multipledomains, seg_tbl, n_quantities, cand2_owner))
+                            /* Only run the unsnapped global fresh solver as the feasibility fallback
+                             * when no previous owner map exists or Cand2Snapped did not produce a
+                             * verified map, avoiding doubling split_c2 host OMP work when snapped
+                             * cuts already dominate. */
+                            if(cand2_snap_map.empty() &&
+                               solve_fresh(fresh_start, fresh_end, seg_tbl, cand2_owner, cand2_pol_owner, cand2_pol_map))
                             {
                                 cand2_map.resize((size_t) NTopleaves);
                                 for(int s = 0; s < n_segments; s++)
@@ -4377,21 +4539,13 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                 domain_build_relabel_candidate(multipledomains, fresh_start, fresh_end,
                                                                prev_leaf_owner, seg_tbl, n_quantities, cand2_owner,
                                                                cand2_relabel_owner, cand2_relabel_map, &cand2_used_hungarian);
-
-                                const double polish_t0 = time_split ? section_time() : 0.0;
-                                if(domain_polish_fresh_overlap_bytes(multipledomains, seg_tbl, n_quantities, bound, roundoff,
-                                                                     prefs, cand2_owner, cand2_pol_owner))
-                                {
-                                    domain_build_verified_segment_map(multipledomains, fresh_start, fresh_end, seg_tbl, n_quantities,
-                                                                      bound, roundoff, cand2_pol_owner, cand2_pol_map);
-                                }
-                                if(time_split) {g_domain_phase_diag.split_c2p += timediff(polish_t0, section_time());}
                             }
                         }
                         catch(const std::bad_alloc &)
                         {
                             c2_alloc_bad = 1;
                             cand2_map.clear();
+                            cand2_snap_map.clear();
                         }
                         if(time_split) {g_domain_phase_diag.split_c2 += timediff(c2_t0, section_time());}
                     }
@@ -4418,7 +4572,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 }
                 std::vector<double>().swap(seg_tbl);
                 if(c2_alloc_bad || c3_alloc_bad) {alloc_ok = 0;}
-                if(cand2_map.empty()) {domain_keep_owners_diag_cand2_infeas++;}
+                if(cand2_map.empty() && cand2_snap_map.empty()) {domain_keep_owners_diag_cand2_infeas++;}
             }
         }
         catch(const std::bad_alloc &)
@@ -4435,7 +4589,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
     const int has2 = !cand2_map.empty() ? 1 : 0;
     const int has3 = !cand3_map.empty() ? 1 : 0;
     const int has_prev = (prev_valid && current_memory_safe && prev_leaf_owner != NULL) ? 1 : 0;
-    if(!has1 && !has2 && !has3 && !has_prev && cand1_rep_map.empty())
+    if(!has1 && !has2 && !has3 && !has_prev && cand1_rep_map.empty() && cand2_snap_map.empty())
     {
         report_domain_keep_diag(KeepFresh, 0);
         return 0;
@@ -4443,9 +4597,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 
     const double eval_t0 = time_split ? my_second() : 0.0;
 
-    /* Measure the original, relabeled, and polished Candidate 2 together because
+    /* Measure all fresh variants together because
      * the previous-owner overlap only approximates current residence. */
-    enum {FreshMap, Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, PrevMap, Cand1RepairMap, Cand2PolishMap, MapCount};
+    enum {FreshMap, Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, PrevMap, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap, MapCount};
     static_assert(MapCount <= DOMAIN_EXPORT_MAPS, "export map capacity");
     const int *maps[MapCount] = {
         DomainTask,
@@ -4455,13 +4609,14 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
         has3 ? cand3_map.data() : NULL,
         has_prev ? prev_leaf_owner : NULL,
         cand1_rep_map.empty() ? NULL : cand1_rep_map.data(),
-        cand2_pol_map.empty() ? NULL : cand2_pol_map.data()
+        cand2_pol_map.empty() ? NULL : cand2_pol_map.data(),
+        cand2_snap_map.empty() ? NULL : cand2_snap_map.data()
     };
     unsigned long long gbytes[MapCount] = {};
     domain_measure_export_bytes_multi(MapCount, maps, gbytes);
 
     auto winner_map_index = FreshMap;
-    for(const auto candidate : {Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, Cand1RepairMap, Cand2PolishMap})
+    for(const auto candidate : {Cand1Map, Cand2Map, Cand2RelabelMap, Cand3Map, Cand1RepairMap, Cand2PolishMap, Cand2SnapMap})
     {
         if(maps[candidate] && gbytes[candidate] < gbytes[winner_map_index]) {winner_map_index = candidate;}
     }
@@ -4495,6 +4650,13 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
             if(domain_install_verified_candidate(multipledomains, prev_start, prev_end, owner, 1))
             {
                 winner = repaired ? KeepCand1Repair : KeepCand1;
+            }
+        }
+        else if(winner_map_index == Cand2SnapMap)
+        {
+            if(domain_install_verified_candidate(multipledomains, snapped_start.data(), snapped_end.data(), cand2_snap_owner, 0))
+            {
+                winner = KeepCand2Snap;
             }
         }
         else if(winner_map_index != FreshMap)
@@ -7431,31 +7593,9 @@ void domain_findSplit_work_balanced(int ncpu, int ndomain)
 {
   const double fresh_t0 = my_second();
   int i, start, end;
-  double work, workgas, workavg, work_before, workavg_before;
-  double load, fac_work, fac_load, fac_workgas;
-
-  for(i = 0, work = load = workgas = 0; i < ndomain; i++)
-    {
-      work += domainWork[i];
-      load += domainCount[i];
-      workgas += domainWorkGas[i];
-    }
- 
-      /* Use adaptive weights that are updated after each decomposition based on measured
-         imbalance (GADGET-4 approach). All.DomainFacWork/WorkGas/Load are adjusted in
-         domain_update_adaptive_weights() after each decomposition. */
-      if(workgas <= 0) {
-          /* no gas work: redistribute gas weight to gravity and load */
-          double total = All.DomainFacWork + All.DomainFacLoad + All.DomainFacWorkGas;
-          fac_work = (All.DomainFacWork + 0.5 * All.DomainFacWorkGas) / (total * work);
-          fac_load = (All.DomainFacLoad + 0.5 * All.DomainFacWorkGas) / (total * load);
-          fac_workgas = 0.0;
-      } else {
-          double total = All.DomainFacWork + All.DomainFacLoad + All.DomainFacWorkGas;
-          fac_work = All.DomainFacWork / (total * work);
-          fac_load = All.DomainFacLoad / (total * load);
-          fac_workgas = All.DomainFacWorkGas / (total * workgas);
-      }
+  double work, workavg, work_before, workavg_before;
+  double fac_work, fac_load, fac_workgas;
+  domain_work_split_factors(ndomain, fac_work, fac_load, fac_workgas);
 
   workavg = 1.0 / ncpu;
 
