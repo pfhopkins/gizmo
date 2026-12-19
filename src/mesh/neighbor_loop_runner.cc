@@ -632,6 +632,18 @@ static inline void nlr_walk_for_sources(const char *tag, int n, F &&body)
 enum class EvalOMPPolicy { AllowProduction, ForceSerialReference };
 
 
+template <typename Spec>
+static void nlr_prepare_mode_b_particle_shadow(int work)
+{
+    if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec>) {
+        /* This cache is only for one-way, read-only iterations. A cold shadow
+         * packs all local particles, while small walks can read just the rows
+         * they touch. Any ready shadow is still used by the walker. */
+        if(work < MODE_B_HOST_PACK_MIN_QUERIES) {return;}
+    }
+    host_walk_shadow_ensure_built();
+}
+
 /* WALK-ONLY. Does NOT mutate P[].Pos/Vel — drift_particle must not be
  * called from inside this helper. (Audited 2026-05-08: walker calls only
  * force_drift_node on tree-internal nodes, which is search-side state.)
@@ -639,18 +651,6 @@ enum class EvalOMPPolicy { AllowProduction, ForceSerialReference };
  * Per-active variant: walks args.P[i].Pos at radii[aa] for each
  * aa in [0,args.num_active). Self-rank queries.
  */
-template <typename Spec>
-static void nlr_prepare_mode_b_particle_shadow(int work)
-{
-    if constexpr (std::is_same_v<Spec, DensitySpec>) {
-        /* A cold shadow packs all local particles. Small density walks can read
-         * the coherent particle rows they touch and still use any current shadow. */
-        if(work < MODE_B_HOST_PACK_MIN_QUERIES && gizmo_particle_storage_is_device_resident() &&
-           gizmo_gpu_memory_is_host_coherent()) {return;}
-    }
-    host_walk_shadow_ensure_built();
-}
-
 template <typename Spec>
 static void collect_candidates_pre_drift(const neighbor_loop_args& args,
                                           const double *radii,
