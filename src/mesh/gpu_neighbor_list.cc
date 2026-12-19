@@ -571,6 +571,14 @@ static int gx_device_tree_view_build_impl(struct GxDeviceTreeView *out, int loca
                                           const char *caller, bool widen_on_open);
 
 static void gx_sender_free_ptr(void *p) {if(p) {gizmo_gpu_free_device_unfenced(p);}}
+static void gx_sender_release_reverse_index(GxSenderMirror &m)
+{
+    gx_sender_free_ptr(m.reverse_spans); m.reverse_spans = nullptr; m.cap_reverse_spans = 0;
+    gx_sender_free_ptr(m.reverse_l1); m.reverse_l1 = nullptr; m.cap_reverse_l1 = 0;
+    gx_sender_free_ptr(m.reverse_l2); m.reverse_l2 = nullptr; m.cap_reverse_l2 = 0;
+    m.n_reverse_spans = 0;
+}
+
 static void gx_sender_mirror_release()
 {
     Kokkos::fence("gx_sender_mirror_release");
@@ -579,9 +587,7 @@ static void gx_sender_mirror_release()
     if(!g_gx_sender_ws.mirror.recv_borrowed) {gx_sender_free_ptr(g_gx_sender_ws.mirror.recv);}
     gx_sender_free_ptr(g_gx_sender_ws.mirror.remote); gx_sender_free_ptr(g_gx_sender_ws.mirror.fallback_leaves);
     gx_sender_free_ptr(g_gx_sender_ws.mirror.fb_l1); gx_sender_free_ptr(g_gx_sender_ws.mirror.fb_l2);
-    gx_sender_free_ptr(g_gx_sender_ws.mirror.reverse_spans);
-    gx_sender_free_ptr(g_gx_sender_ws.mirror.reverse_l1);
-    gx_sender_free_ptr(g_gx_sender_ws.mirror.reverse_l2);
+    gx_sender_release_reverse_index(g_gx_sender_ws.mirror);
     g_gx_sender_ws.mirror = GxSenderMirror{};
 }
 void gx_sender_invalidate_srm_recv()
@@ -1382,7 +1388,7 @@ static SourceReachFallbackCluster gx_sender_reverse_cover(GxReverseRange range, 
 /* Plan contiguous Peano-ordered ranges from the host row offsets. Construct
  * their covers on the device, where both the entries and live bounds reside. */
 static void gx_sender_build_reverse_index(GxSenderMirror &m, const SourceReachDeviceSnapshot &s,
-                                          const Kokkos::DefaultExecutionSpace &exec)
+                                          const Kokkos::DefaultExecutionSpace &exec) try
 {
     m.n_reverse_spans = 0;
 #if !(defined(BOX_SHEARING) && BOX_SHEARING > 1)
@@ -1410,24 +1416,35 @@ static void gx_sender_build_reverse_index(GxSenderMirror &m, const SourceReachDe
         }
     }
     if(spans.empty()) {return;}
-    if(spans.size() > (size_t)m.cap_reverse_spans || l1.size() > (size_t)m.cap_reverse_l1 ||
-       l2.size() > (size_t)m.cap_reverse_l2) {
-        gx_sender_free_ptr(m.reverse_spans); m.reverse_spans = nullptr; m.cap_reverse_spans = 0;
-        gx_sender_free_ptr(m.reverse_l1); m.reverse_l1 = nullptr; m.cap_reverse_l1 = 0;
-        gx_sender_free_ptr(m.reverse_l2); m.reverse_l2 = nullptr; m.cap_reverse_l2 = 0;
-    }
+    const bool grow = spans.size() > (size_t)m.cap_reverse_spans || l1.size() > (size_t)m.cap_reverse_l1 ||
+                      l2.size() > (size_t)m.cap_reverse_l2;
+    if(grow) {gx_sender_release_reverse_index(m);}
+    const size_t ranges_bytes = (l1.size() + l2.size()) * sizeof(GxReverseRange);
+    const size_t total_bytes = (grow ? bytes : 0) + ranges_bytes;
+    if(!gizmo_gpu_let_hbm_fits(total_bytes)) {return;}
     if(!gx_sender_grow_mirror_buffer(m.reverse_spans, m.cap_reverse_spans, spans.size(), "gx_reverse_spans") ||
        !gx_sender_grow_mirror_buffer(m.reverse_l1, m.cap_reverse_l1, l1.size(), "gx_reverse_l1") ||
-       !gx_sender_grow_mirror_buffer(m.reverse_l2, m.cap_reverse_l2, l2.size(), "gx_reverse_l2")) {return;}
+       !gx_sender_grow_mirror_buffer(m.reverse_l2, m.cap_reverse_l2, l2.size(), "gx_reverse_l2")) {
+        gx_sender_release_reverse_index(m);
+        return;
+    }
     m.cap_reverse_spans = std::max(m.cap_reverse_spans, (int)spans.size());
     m.cap_reverse_l1 = std::max(m.cap_reverse_l1, (int)l1.size());
     m.cap_reverse_l2 = std::max(m.cap_reverse_l2, (int)l2.size());
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     using Device = GIZMO_KOKKOS_DEVICE_SPACE;
     const int n1 = (int)l1.size(), n2 = (int)l2.size();
-    Kokkos::View<GxReverseRange *, Device> ranges(Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "gx_reverse_ranges"), n1 + n2);
+    Kokkos::View<GxReverseRange *, Device> ranges;
+    try {
+        ranges = Kokkos::View<GxReverseRange *, Device>(
+            Kokkos::view_alloc(exec, Kokkos::WithoutInitializing, "gx_reverse_ranges"), n1 + n2);
+    } catch(...) {
+        gx_sender_release_reverse_index(m);
+        return;
+    }
     const auto entries = m.recv;
     const auto remote = m.remote;
+    const int n_remote = s.n_remote;
     const auto cover1 = m.reverse_l1, cover2 = m.reverse_l2;
     const auto mask = s.type_mask;
     const double scale = s.j_reach_scale;
@@ -1443,6 +1460,11 @@ static void gx_sender_build_reverse_index(GxSenderMirror &m, const SourceReachDe
         Kokkos::parallel_for("gx_reverse_cover_entries", Policy(exec, 0, n1), KOKKOS_LAMBDA(int i) {
             cover1[i] = gx_sender_reverse_cover(ranges(i), [&](int k, int d, double &lo, double &hi) {
                 const auto &e = entries[k];
+                if(e.t_leaf < 0 || e.t_leaf >= n_remote) {
+                    lo = -INFINITY;
+                    hi = INFINITY;
+                    return;
+                }
                 const auto &rp = remote[e.t_leaf];
                 double reach = -1.0;
                 for(int t = 0; t < 6; ++t) {
@@ -1483,6 +1505,8 @@ static void gx_sender_build_reverse_index(GxSenderMirror &m, const SourceReachDe
 #else
     (void)s; (void)exec;
 #endif
+} catch(const std::bad_alloc &) {
+    gx_sender_release_reverse_index(m);
 }
 
 static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)

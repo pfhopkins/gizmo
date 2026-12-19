@@ -2585,7 +2585,7 @@ void build_now(int usable)
             if(t < 0 || t >= NTopleaves || g_stale[(size_t) t]) {continue;}
             /* Mark permanent fan-out exclusion on node bound without inflating g_stale_count
              * (which drives the post-density 5% refresh trigger for newly drifted/widened leaves). */
-            g_stale[(size_t) t] = 1;
+            g_stale[(size_t) t] = (unsigned char) 2;
         }
         if(ThisTask == 0) {printf("source-reach map: %lld top leaves left on the node bound (lists to more than %lld leaves)\n", ab_total, SRM_BUILD_MAX_DESTS_PER_LEAF); fflush(stdout);}
     }
@@ -3102,11 +3102,13 @@ void source_reach_map_measure_decay(const long long *a, const char *caller,
         tree_cost = g_tb_warm;
     }
     const double rebuild_cost = tree_cost + std::max(g_B_all, 0.0);
-    if(sample.debt > rebuild_cost) {
+    const bool rapid_decay = (current.fresh_time > 0.10 && current.fresh_time > 3.0 * allowed &&
+                              sample.debt > 0.5 * rebuild_cost);
+    if(sample.debt > rebuild_cost || rapid_decay) {
         TreeReconstructFlag = 1;
         if(ThisTask == 0) {
-            printf("source-reach map: tree rebuild requested (map decay %g s > tree + map build %g s)\n",
-                   sample.debt, rebuild_cost);
+            printf("source-reach map: tree rebuild requested (%s, debt %g s, tree + map build %g s)\n",
+                   rapid_decay ? "rapid map decay" : "map decay", sample.debt, rebuild_cost);
             fflush(stdout);
         }
         sample.debt = 0;
@@ -3213,12 +3215,19 @@ static bool source_reach_build_clusters(std::vector<SourceReachFallbackCluster> 
     return true;
 }
 
-/* Use exactly the same certificate as split prep, including unordered bounds. */
+/* Coverage certificate for split prep, including unordered bounds. */
 KOKKOS_INLINE_FUNCTION
 static bool srm_coverage_failed(unsigned char stale, double widen, double growth,
                                 float widen_allowed, float growth_allowed)
 {
     return stale || !(widen <= (double)widen_allowed) || !(growth <= (double)growth_allowed);
+}
+
+KOKKOS_INLINE_FUNCTION
+static bool srm_preflight_decayed(unsigned char stale, double widen, double growth,
+                                 float widen_allowed, float growth_allowed)
+{
+    return stale != 2 && (stale == 1 || widen > widen_allowed || growth > growth_allowed);
 }
 
 struct SrmPreflightLeaf {
@@ -3233,7 +3242,9 @@ static int srm_count_decayed_leaves(double drift)
     const bool aos_stale = gpu_gravity_tree_host_aos_stale();
     if(aos_stale) {
         ForcePublishedGpuTree tree{};
-        if(force_tree_published_gpu_view(tree) && tree.nodes && tree.local_nodes >= NTopnodes) {
+        const size_t bytes = (size_t) NTopleaves * sizeof(SrmPreflightLeaf);
+        if(force_tree_published_gpu_view(tree) && tree.nodes && tree.local_nodes >= NTopnodes &&
+           gizmo_gpu_let_hbm_fits(bytes)) {
             try {
                 std::vector<SrmPreflightLeaf> leaves(NTopleaves);
                 for(int t = 0; t < NTopleaves; ++t) {
@@ -3250,13 +3261,17 @@ static int srm_count_decayed_leaves(double drift)
                 Kokkos::parallel_reduce("srm_preflight_decay", Kokkos::RangePolicy<Exec>(0, NTopleaves),
                     KOKKOS_LAMBDA(int t, int &sum) {
                         const auto leaf = input(t);
-                        sum += srm_coverage_failed(leaf.stale, TREE_NODE_WIDENING_DELTA(vmax[leaf.node], drift),
+                        sum += srm_preflight_decayed(leaf.stale, TREE_NODE_WIDENING_DELTA(vmax[leaf.node], drift),
                                                    (double)divvmax[leaf.node] * drift,
                                                    leaf.widen_allowed, leaf.growth_allowed);
                     }, failed);
                 return failed;
             } catch(...) {
-                Kokkos::fence("srm_preflight_recover");
+                try {Kokkos::fence("srm_preflight_recover");} catch(...) {
+                    gizmo_fatal_fast_exit(90009201, "SRM preflight recovery fence failed");
+                }
+                (void) gizmo_gpu_check_last_error("srm_preflight_recover", NTopleaves, -1, false);
+                return -1;
             }
         }
     }
@@ -3274,7 +3289,7 @@ static int srm_count_decayed_leaves(double drift)
             vmax = Extnodes[node].vmax;
             divvmax = Extnodes[node].divVmax;
         }
-        failed += srm_coverage_failed(g_stale[t], TREE_NODE_WIDENING_DELTA(vmax, drift), divvmax * drift,
+        failed += srm_preflight_decayed(g_stale[t], TREE_NODE_WIDENING_DELTA(vmax, drift), divvmax * drift,
                                       g_widen_allowed[t], g_growth_allowed[t]);
     }
     return failed;
@@ -3654,7 +3669,9 @@ void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query
 int source_reach_map_mark_stale(int leaf)
 {
     if(leaf < 0 || leaf >= (int) g_stale.size()) {return 0;}
-    if(__atomic_exchange_n(&g_stale[leaf], (unsigned char) 1, __ATOMIC_RELAXED) == 0) {
+    unsigned char expected = 0;
+    if(__atomic_compare_exchange_n(&g_stale[leaf], &expected, (unsigned char) 1, false,
+                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
         __atomic_fetch_add(&g_stale_count, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_stale_epoch, (uint64_t) 1, __ATOMIC_RELEASE);
         return 1;
@@ -3664,7 +3681,7 @@ int source_reach_map_mark_stale(int leaf)
 
 int source_reach_map_is_stale(int leaf)
 {
-    return (leaf >= 0 && leaf < (int) g_stale.size()) ? (int) __atomic_load_n(&g_stale[leaf], __ATOMIC_RELAXED) : 0;
+    return leaf >= 0 && leaf < (int) g_stale.size() && __atomic_load_n(&g_stale[leaf], __ATOMIC_RELAXED) != 0;
 }
 
 int source_reach_map_tests_members(void)
