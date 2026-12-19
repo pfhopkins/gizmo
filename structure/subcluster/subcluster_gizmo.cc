@@ -57,10 +57,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
     sp.search_per_host = 1;
 #endif
     hbt_tree_params tp = hbt_tree_params_default(); tp.theta = SUBFIND_HBT_TREE_THETA;
-    hbt_history_params hp = hbt_history_params_default();
-#ifdef SUBFIND_HBT_NO_LINEAGE
-    hp.lineage = 0;
-#endif
+    hbt_history_params hp = hbt_history_params_default();   /* stars are looked up by their own key only, with or without SUBFIND_HBT_NO_LINEAGE (subcluster_track.h) */
     const hbt_gizmo_pair_potential phi{};
 
     /* flat arrays of the group members (index = global member index) */
