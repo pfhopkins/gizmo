@@ -295,6 +295,8 @@ void gpu_gravity_tree_retire(void);
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);
+/* Backing slots excluding the unused top-node growth reserve. */
+int gpu_gravity_tree_capacity_unpadded(void);
 int gpu_gravity_tree_foreign_leaf_cap(void);
 int gpu_gravity_tree_valid(void);
 size_t gpu_gravity_tree_slab_bytes_for(int n, int foreign_cap);
