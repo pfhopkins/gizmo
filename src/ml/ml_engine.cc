@@ -271,6 +271,7 @@ static long long g_stat_adam_steps = 0;
 static long long g_stat_idle_dispatches = 0;
 static long long g_stat_split_steps_completed = 0; /* optimizer steps completed across >1 TRAIN quanta */
 static long long g_stat_split_step_discards   = 0; /* partial steps dropped after 256 owner refusals */
+static long long g_stat_train_chain_inits     = 0; /* TRAIN launches that initialized a chain's weights */
 static long long g_stat_primary_busy_skips = 0;
 static long long g_stat_budget_skips = 0;
 static long long g_stat_gen_published = 0;
@@ -407,9 +408,9 @@ void ml_engine_init(void)
 
 void ml_engine_drain_deferred_frees_safe(void)
 {
-    if(g_deferred_free_drain_cb && !ml_engine_bg_stream_is_busy()) {
-        g_deferred_free_drain_cb();
-    }
+    /* Called at every synchronized step boundary. The registered arena callback ages its device-memory
+     * snapshot first and itself returns before reclaiming anything while the background stream is busy. */
+    if(g_deferred_free_drain_cb) {g_deferred_free_drain_cb();}
 }
 
 void ml_engine_set_hermite_publish_ready(int ready)
@@ -3701,6 +3702,7 @@ struct MlDagSlot
     int          cost_refusals = 0;   /* consecutive cost refusals of a measured slot (stale-estimate recovery) */
     bool         chain_initialized = false; /* weights/optimizer/parent generation taken for this chain */
     double       est_step_ms = -1.0;  /* per-slot GPU cost of one whole step (excl. fixed); < 0 = use global */
+    double       est_row_ms = -1.0;   /* per-slot GPU cost per row of a split chunk, launch overhead included; < 0 = unmeasured */
     uint64_t     base_published_gen = 0;
     double       last_val_med = 1.0e30;
     MlDagNode    nodes[ML_DAG_N_STAGES];
@@ -3920,29 +3922,32 @@ static void ml_dag_finish_inflight_stage(void)
 
     if(stage == ML_DAG_TRAIN_QUANTUM) {
         ds.train_budget_skips = 0;
-        if(!had_init && gpu_ms > 0.0) {
-            /* Whole-step cost observed: per step for whole steps, scaled from the chunk's rows for a split
-             * chunk (conservative: a final chunk also carries the optimizer update). */
-            const int nst = std::max(1, n_steps_done);
-            const double per_step = (chunk_rows > 0)
-                ? std::max(0.002, (gpu_ms - g_dag_stats.est_fixed_ms) * (double)std::max(1, ds.step_rows) / (double)chunk_rows)
-                : std::max(0.002, (gpu_ms - g_dag_stats.est_fixed_ms) / (double)nst);
-            /* Clamp single-sample preemption / cold-clock spikes so a low-priority yield to a
-             * foreground kernel cannot poison est_step_ms and permanently starve future quanta. */
-            const double capped_obs = std::min(per_step, std::max(0.15, 2.5 * g_dag_stats.est_step_ms));
-            g_dag_stats.est_step_ms = 0.80 * g_dag_stats.est_step_ms + 0.20 * capped_obs;
-            /* Per-slot estimate (operators differ by ~10x in step cost): the first observation seeds it
-             * unclamped (an outlier only shrinks the next chunks), later ones use the same spike clamp. */
-            const bool short_update_chunk = (chunk_rows > 0 && ds.rows_done + chunk_rows >= ds.step_rows &&
-                                             chunk_rows < ds.step_rows);
-            if(phase == ML_IDLE_PHASE_EXPLICIT || short_update_chunk) {
-                /* explicit dispatch uses another geometry; a short update-bearing chunk would extrapolate
-                 * the optimizer update over the whole step: neither prices background chunks */
-            } else if(ds.est_step_ms <= 0.0) {
-                ds.est_step_ms = per_step;
-            } else {
-                const double cap_slot = std::min(per_step, std::max(0.15, 2.5 * ds.est_step_ms));
-                ds.est_step_ms = 0.80 * ds.est_step_ms + 0.20 * cap_slot;
+        if(!had_init && gpu_ms > 0.0 && phase != ML_IDLE_PHASE_EXPLICIT) {
+            /* Background observations only (explicit dispatch uses another geometry). */
+            if(chunk_rows == 0) {
+                /* whole steps: per-step cost after the fixed charge, global and per slot */
+                const int nst = std::max(1, n_steps_done);
+                const double per_step = std::max(0.002, (gpu_ms - g_dag_stats.est_fixed_ms) / (double)nst);
+                /* Clamp single-sample preemption / cold-clock spikes so a low-priority yield to a
+                 * foreground kernel cannot poison est_step_ms and permanently starve future quanta. */
+                const double capped_obs = std::min(per_step, std::max(0.15, 2.5 * g_dag_stats.est_step_ms));
+                g_dag_stats.est_step_ms = 0.80 * g_dag_stats.est_step_ms + 0.20 * capped_obs;
+                if(ds.est_step_ms <= 0.0) {
+                    ds.est_step_ms = per_step;
+                } else {
+                    const double cap_slot = std::min(per_step, std::max(0.15, 2.5 * ds.est_step_ms));
+                    ds.est_step_ms = 0.80 * ds.est_step_ms + 0.20 * cap_slot;
+                }
+            } else if(ds.rows_done + chunk_rows < ds.step_rows) {
+                /* split chunk without the optimizer update: per-row cost with launch overhead included
+                 * (first observation seeds it; later ones use the spike clamp) */
+                const double per_row = gpu_ms / (double)chunk_rows;
+                if(ds.est_row_ms <= 0.0) {
+                    ds.est_row_ms = per_row;
+                } else {
+                    const double cap_row = std::min(per_row, std::max(0.05, 2.5 * ds.est_row_ms));
+                    ds.est_row_ms = 0.80 * ds.est_row_ms + 0.20 * cap_row;
+                }
             }
         }
         if(chunk_rows > 0) {
@@ -4431,13 +4436,16 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #endif
         if(check_budget) {
             if(stg == ML_DAG_TRAIN_QUANTUM) {
-                /* Whole steps pack under ML_ENGINE_TARGET_QUANTUM_MS (100 us), or one whole step if it fits
-                 * the 200 us hard cap. Otherwise the step is split into chunks of ML_TRAIN_ROW_BLOCK-row
-                 * blocks priced from this slot's own step cost: as many blocks as fit the target, one block
-                 * if it fits the hard cap, else (after 32 refusals) a one-block stale-estimator probe only
-                 * when it fits half the observed window. A slot with no measurement of its own and more than
-                 * one block per step calibrates with a single block first. Steps of one block keep the
-                 * original whole-step rules exactly. */
+                /* Whole steps (priced from this slot's whole-step cost, else the global estimate) pack under
+                 * ML_ENGINE_TARGET_QUANTUM_MS (100 us), or one whole step if it fits the 200 us hard cap.
+                 * Otherwise the step is split into chunks of ML_TRAIN_ROW_BLOCK-row blocks priced from this
+                 * slot's measured per-row cost (launch overhead included, so multi-row chunks are priced
+                 * conservatively), plus a reserve for the optimizer update on the chunk that ends the step:
+                 * as many blocks as fit the target, else one block if it fits the hard cap. An unmeasured
+                 * slot calibrates with one block when the hard cap is fully available. No path admits an
+                 * estimated launch above the hard cap; a slot refused on cost 64 times in a row drops its
+                 * estimates and recalibrates. Steps of one block keep the whole-step rules. */
+                constexpr double ML_TRAIN_UPDATE_RESERVE_MS = 0.02;
                 const double fixed_ms  = g_dag_stats.est_fixed_ms;
                 const bool   slot_meas = (cand.est_step_ms > 0.0);
                 const double est_step  = slot_meas ? cand.est_step_ms : g_dag_stats.est_step_ms;
@@ -4454,34 +4462,34 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                     }
                 }
                 if(!whole) {
-                    /* Chunks are priced by their actual rows (a short final block costs less). */
-                    const double est_row   = est_step / (double)rows;
-                    const int    rem_rows  = rows - cand.rows_done;
-                    const int    min_rows  = std::min(rem_rows, ML_TRAIN_ROW_BLOCK);
-                    const int    fit_rows  = (est_row > 1.0e-12 && q_budget_ms - fixed_ms > 0.0)
-                                           ? (int)std::min<double>((double)rem_rows, floor((q_budget_ms - fixed_ms) / est_row)) : 0;
-                    int chunk_rows = (fit_rows >= rem_rows) ? rem_rows : (fit_rows / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK;
-                    const double est_min = fixed_ms + est_row * (double)min_rows;
-                    if(chunk_rows < min_rows && est_min <= q_hard_ms) {chunk_rows = min_rows;}
-                    if(chunk_rows < min_rows && half_avail_ms >= est_min) {
-                        /* one-block stale-estimator probe, bounded by half the observed window */
-                        if(cand.train_budget_skips >= 32) {
-                            chunk_rows = min_rows;
-                        } else {
-                            cand.train_budget_skips++;
+                    const int  rem_rows = rows - cand.rows_done;
+                    const int  min_rows = std::min(rem_rows, ML_TRAIN_ROW_BLOCK);
+                    const bool row_meas = (cand.est_row_ms > 0.0);
+                    auto chunk_cost = [&](int r) -> double {
+                        return cand.est_row_ms * (double)r + ((r >= rem_rows) ? ML_TRAIN_UPDATE_RESERVE_MS : 0.0);
+                    };
+                    int chunk_rows = 0;
+                    if(row_meas) {
+                        int r = std::min(rem_rows, (int)floor(q_budget_ms / cand.est_row_ms));
+                        if(r < rem_rows) {r = (r / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK;}
+                        while(r > 0 && chunk_cost(r) > q_budget_ms) {
+                            r = (r >= rem_rows && rem_rows % ML_TRAIN_ROW_BLOCK) ? (rem_rows / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK
+                                                                                 : r - ML_TRAIN_ROW_BLOCK;
                         }
+                        chunk_rows = (r >= min_rows) ? r : ((chunk_cost(min_rows) <= q_hard_ms) ? min_rows : 0);
+                    } else if(q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                        chunk_rows = min_rows; /* calibration: one block when the full hard cap is available */
                     }
                     if(chunk_rows < min_rows) {
-                        /* A measured slot refused on cost 64 times in a row returns to unmeasured: it is
-                         * then priced by the global estimate and recalibrates with a single block. */
-                        if(slot_meas && ++cand.cost_refusals >= 64) {
+                        if((row_meas || slot_meas) && ++cand.cost_refusals >= 64) {
+                            cand.est_row_ms = -1.0;
                             cand.est_step_ms = -1.0;
                             cand.cost_refusals = 0;
                         }
                         ml_dag_owner_refused(cand, s);
                         continue;
                     }
-                    if(cold_phase_or_est || !slot_meas) {chunk_rows = min_rows;}
+                    if(cold_phase_or_est || !row_meas) {chunk_rows = min_rows;}
                     cand_q_steps = 1;
                     cand_rows    = chunk_rows;
                     if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;} /* a whole step after all */
@@ -4663,7 +4671,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         commit_dispatch_bookkeeping();
         ds.train_budget_skips = 0;
         ds.cost_refusals = 0;
-        if(do_init) {ds.chain_initialized = true;}
+        if(do_init) {ds.chain_initialized = true; g_stat_train_chain_inits++;}
         if(best_rows > 0) {
             if(tr.rows_total != ds.step_rows || tr.teams_used != ds.step_teams) {
                 /* geometry drift would change the sample -> row mapping mid-step: never continue it */
@@ -8329,11 +8337,44 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         if(A.rows_done != ML_TRAIN_ROW_BLOCK || g_dag_train_owner_gslot != gsa || A.steps_done != 0 ||
            !A.chain_initialized || A.step_rows <= 2 * ML_TRAIN_ROW_BLOCK) {fail("A owns after first chunk");}
         const int pinned_teams = A.step_teams;
+        const long long inits_after_first = g_stat_train_chain_inits;
+        const uint64_t parent_gen = A.base_published_gen;
+        const uint32_t adam_t0 = g_gen_slots[gsa].work_adam_t;
+
+        /* (h) Headroom refusals while A owns: A is otherwise admissible; the 256th drops the partial step. */
+        {
+            const long long d0 = g_stat_split_step_discards;
+            g_deferral_headroom_cb = []() -> int { return 0; };
+            for(int r = 1; r <= 256 && ok; r++) {
+                A.est_row_ms = -1.0; /* calibration chunk would be admitted on cost */
+                const bool d = ml_engine_dag_dispatch(ph, false);
+                if(d || (r < 256 && (A.rows_done != ML_TRAIN_ROW_BLOCK || g_dag_train_owner_gslot != gsa))) {
+                    printf("EPOCH1_SPLIT_DAG FAIL headroom r=%d d=%d a_rows=%d owner=%d\n", r, d ? 1 : 0, A.rows_done, g_dag_train_owner_gslot);
+                    ok = 0;
+                }
+            }
+            g_deferral_headroom_cb = nullptr;
+            if(A.rows_done != 0 || g_dag_train_owner_gslot != -1 || g_stat_split_step_discards != d0 + 1 || !A.chain_initialized) {fail("headroom drop at 256");}
+            /* A takes its first chunk again without re-initializing */
+            A.est_row_ms = -1.0;
+            if(!ml_engine_dag_dispatch(ph, false)) {fail("A re-own after headroom drop");}
+            settle();
+            if(A.rows_done != ML_TRAIN_ROW_BLOCK || g_dag_train_owner_gslot != gsa || g_stat_train_chain_inits != inits_after_first) {fail("A re-own state");}
+        }
+        /* (e) Stale estimate left to recover on its own: 64 cost refusals reset it to unmeasured. */
+        {
+            A.est_row_ms = 1.0e6; A.cost_refusals = 0; A.owner_refusals = 0;
+            for(int r = 1; r <= 64 && ok; r++) {
+                if(ml_engine_dag_dispatch(ph, false)) {printf("EPOCH1_SPLIT_DAG FAIL stale r=%d dispatched\n", r); ok = 0;}
+            }
+            if(A.est_row_ms > 0.0 || A.cost_refusals != 0) {fail("stale estimate not reset after 64");}
+            A.owner_refusals = 0;
+        }
 
         /* B: FREEZE may run while A owns (it does not touch the gradient rows) */
         rq.priority = 1.0;
         if(ml_engine_dag_submit(idb, 0, rq) == 0ULL) {fail("submit B");}
-        A.est_step_ms = 1.0e6; /* A refused on cost here so B's FREEZE is the stage that runs */
+        A.est_row_ms = 1.0e6; /* A refused on cost here so B's FREEZE is the stage that runs */
         if(!ml_engine_dag_dispatch(ph, false)) {fail("B freeze while A owns");}
         settle();
         A.owner_refusals = 0;
@@ -8346,7 +8387,7 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         g_dag_stats.est_step_ms = 0.005;
         const long long drops0 = g_stat_split_step_discards;
         for(int r = 1; r <= 256 && ok; r++) {
-            A.est_step_ms = 1.0e6;
+            A.est_row_ms = 1.0e6;
             const bool d = ml_engine_dag_dispatch(ph, false);
             settle();
             ml_engine_dag_get_slot_status(idb, 0, sb);
@@ -8371,14 +8412,14 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         for(int guard = 0; guard < 4096; guard++) {
             ml_engine_dag_get_slot_status(idb, 0, sb);
             if(sb.stage_state[ML_DAG_TRAIN_QUANTUM] == ML_TASK_DONE && g_dag_train_owner_gslot != gsb) {break;}
-            A.est_step_ms = 1.0e6; A.owner_refusals = 0; A.cost_refusals = 0;
+            A.est_row_ms = 1.0e6; A.owner_refusals = 0; A.cost_refusals = 0;
             if(!ml_engine_dag_dispatch(ph, false)) {fail("B train dispatch"); break;}
             settle();
         }
 
         /* A resumes: one budgeted chunk (no re-init), then explicit dispatch finishes step 1 with the
          * pinned geometry, then step 2 budgeted. */
-        A.est_step_ms = -1.0;
+        A.est_step_ms = -1.0; A.est_row_ms = -1.0;
         g_dag_stats.est_step_ms = saved_glob;
         if(!ml_engine_dag_dispatch(ph, false)) {fail("A resume chunk");}
         settle();
@@ -8389,7 +8430,7 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         if(A.steps_done != 1 || A.rows_done != 0 || g_dag_train_owner_gslot != -1) {fail("A step 1 done");}
         int misses = 0;
         for(int guard = 0; guard < 4096 && A.steps_done < 2; guard++) {
-            A.est_step_ms = -1.0; /* keep A on single-block calibration chunks: exercises many resumes */
+            A.est_step_ms = -1.0; A.est_row_ms = -1.0; /* keep A on single-block calibration chunks: many resumes */
             if(ml_engine_dag_dispatch(ph, false)) {misses = 0;}
             else if(++misses >= 64) {
                 MlDagSlotStatus sa{};
@@ -8405,6 +8446,13 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
             settle();
         }
         if(A.steps_done != 2) {fail("A step 2 done");}
+        if(g_stat_train_chain_inits != inits_after_first || A.base_published_gen != parent_gen || adam_t0 != 0u ||
+           g_gen_slots[gsa].work_adam_t != 2u) {
+            printf("EPOCH1_SPLIT_DAG FAIL chain continuity inits=%lld/%lld parent=%llu/%llu adam_t=%u->%u\n",
+                   g_stat_train_chain_inits, inits_after_first, (unsigned long long)A.base_published_gen,
+                   (unsigned long long)parent_gen, adam_t0, g_gen_slots[gsa].work_adam_t);
+            ok = 0;
+        }
 
         /* unsplit reference at the same geometry from the same cold init */
         const int p_off = gsa * ML_MAX_ONLINE_PARAMS;
