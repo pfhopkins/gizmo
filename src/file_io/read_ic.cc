@@ -1352,10 +1352,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                other block above IO_U. */
             break;
 
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
         case IO_PHOTOIONIZED:
             /* Output only: the first photoionisation solve marks the cells, and the reader skips this
                block before reaching the switch. Listed so the choice is visible. */
             break;
+#endif
 
         case IO_LASTENTRY:
             /* Internal "can't happen": unknown iofield. Pure-local void function (no MPI),
