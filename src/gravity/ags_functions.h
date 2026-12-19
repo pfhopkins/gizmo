@@ -242,7 +242,7 @@ struct AgsNvtInversion { double cn_expansion; double cn_final; int status; };
  * Robustness: matrix_invert_ndims() returns Tinv=0 and
  * ConditionNumber=1 for an exactly-singular matrix (Mat3::invert sets inv=0 on
  * det==0). So acceptance CANNOT key off the condition number alone — we also
- * require a finite, non-zero inverse, and we report a large cn_expansion for
+ * require full rank and a finite, non-zero inverse, and we report a large cn_expansion for
  * the singular case so the neighbor iteration expands (a singular matrix needs
  * MORE neighbors, the opposite of what CN=1 would imply). */
 KOKKOS_INLINE_FUNCTION
@@ -255,7 +255,7 @@ AgsNvtInversion ags_invert_nvt_for_faces(const double sym6[6], double h, double 
     double dimensional_NV_T_normalizer = pow(h, 2 - NUMDIMS);
     double inv_norm = ((dimensional_NV_T_normalizer != 0) && !isnan(dimensional_NV_T_normalizer))
                       ? 1.0 / dimensional_NV_T_normalizer : 1.0;
-    MyDouble NV_T[3][3], Tinv[3][3];
+    Mat3<double> NV_T, Tinv{};
     NV_T[0][0] = sym6[0]*inv_norm; NV_T[0][1] = sym6[1]*inv_norm; NV_T[0][2] = sym6[2]*inv_norm;
     NV_T[1][0] = sym6[1]*inv_norm; NV_T[1][1] = sym6[3]*inv_norm; NV_T[1][2] = sym6[4]*inv_norm;
     NV_T[2][0] = sym6[2]*inv_norm; NV_T[2][1] = sym6[4]*inv_norm; NV_T[2][2] = sym6[5]*inv_norm;
@@ -270,10 +270,16 @@ AgsNvtInversion ags_invert_nvt_for_faces(const double sym6[6], double h, double 
     const int MAXIT = 50; int ok = 0, regularized = 0; int j,k;
     for(int it = 0; it < MAXIT; it++)
     {
-        double ConditionNumber = matrix_invert_ndims(NV_T, Tinv);
-        double frob_inv = 0; int finite_inv = 1;
-        for(j=0;j<3;j++) {for(k=0;k<3;k++) {double e = Tinv[j][k]; if(!isfinite(e)) {finite_inv = 0;} frob_inv += e*e;}}
-        int inversion_ok = finite_inv && (frob_inv > 0) && isfinite(ConditionNumber);
+        double ConditionNumber = ConditionNumber_threshold;
+        int inversion_ok = 0;
+        /* A cancellation-dominated cofactor inverse can report a small condition number for a
+         * rank-deficient moment; test the pivots first. An exactly-zero moment also fails here. */
+        if(moment_has_full_rank(NV_T, trace_initial)) {
+            ConditionNumber = matrix_invert_ndims(NV_T, Tinv);
+            double frob_inv = 0; int finite_inv = 1;
+            for(j=0;j<3;j++) {for(k=0;k<3;k++) {double e = Tinv[j][k]; if(!isfinite(e)) {finite_inv = 0;} frob_inv += e*e;}}
+            inversion_ok = finite_inv && (frob_inv > 0) && isfinite(ConditionNumber);
+        }
         if(it == 0) {result.cn_expansion = inversion_ok ? ConditionNumber : ConditionNumber_threshold;}
         if(inversion_ok && (ConditionNumber < ConditionNumber_threshold)) {
             result.cn_final = ConditionNumber;

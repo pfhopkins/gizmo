@@ -1,6 +1,7 @@
 #ifndef ALLVARS_H
 #include "../declarations/allvars.h"
 #endif
+#include <cfloat>
 #include <stdint.h>
 #include <string.h>
 #include "../gravity/forcetree.h"
@@ -92,6 +93,26 @@ inline void check_child_identities(void) {}
 #endif
 void do_first_halfstep_kick(bool defer_completion = false);
 void do_second_halfstep_kick(void);
+/* Test the moment's LDL^T pivots against roundoff before cofactor inversion. */
+KOKKOS_INLINE_FUNCTION static bool moment_has_full_rank(const Mat3<double> &moment, double trace)
+{
+    const double roundoff = 16.0 * DBL_EPSILON * trace;
+    const double first_pivot = moment[0][0];
+    if (!(first_pivot > roundoff)) { return false; }
+#if (NUMDIMS >= 2)
+    const double first_y = moment[1][0] / first_pivot;
+    const double second_pivot = moment[1][1] - first_y * moment[1][0];
+    if (!(second_pivot > roundoff)) { return false; }
+#endif
+#if (NUMDIMS == 3)
+    const double first_z = moment[2][0] / first_pivot;
+    const double yz = moment[2][1] - first_z * moment[1][0];
+    const double third_pivot = (moment[2][2] - first_z * moment[2][0]) - yz * (yz / second_pivot);
+    if (!(third_pivot > roundoff)) { return false; }
+#endif
+    return true;
+}
+
 /* routine to invert square matrices of side Ndims x Ndims, used in a number of places in code for e.g. gradients, etc.
    Callable on host and device, so the per-particle solvers that use it run unchanged in either place. */
 GIZMO_GPU_FUNCTION static inline double matrix_invert_ndims(Mat3<double>& T, Mat3<double>& Tinv)

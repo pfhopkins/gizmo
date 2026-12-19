@@ -56,7 +56,6 @@
  * accessors; misordered includes must compile-fail loudly, not silently
  * resolve to host-only `inline`. Same convention as neighbor_loop_runner.h. */
 
-#include <cfloat>
 #include <vector>
 
 /* Shared host+device power helpers for NUMDIMS-dependent density normalization (single source of truth
@@ -110,28 +109,6 @@ struct DensityNvtCache {
     MyFloat face_closure_error;  /* populated when !HYDRO_KERNEL_SURFACE_VOLCORR */
 };
 
-/* The moment is a sum of weighted outer products. Test its LDL^T pivots
- * against roundoff before using the cofactor inverse: a cancellation-dominated
- * determinant and cofactors can otherwise give a small apparent condition number. */
-KOKKOS_INLINE_FUNCTION static bool density_moment_has_full_rank(const Mat3<double> &moment, double trace)
-{
-    const double roundoff = 16.0 * DBL_EPSILON * trace;
-    const double first_pivot = moment[0][0];
-    if (!(first_pivot > roundoff)) { return false; }
-#if (NUMDIMS >= 2)
-    const double first_y = moment[1][0] / first_pivot;
-    const double second_pivot = moment[1][1] - first_y * moment[1][0];
-    if (!(second_pivot > roundoff)) { return false; }
-#endif
-#if (NUMDIMS == 3)
-    const double first_z = moment[2][0] / first_pivot;
-    const double yz = moment[2][1] - first_z * moment[1][0];
-    const double third_pivot = (moment[2][2] - first_z * moment[2][0]) - yz * (yz / second_pivot);
-    if (!(third_pivot > roundoff)) { return false; }
-#endif
-    return true;
-}
-
 /* Single-source-of-truth NV_T conditioning, 3x3 inversion, and non-volcorr FaceClosureError
  * shared by DensitySpec::after_iter_body (device & host) and density_finalize_post_runner.
  * Returns 1 on successful conditioning, 0 on conditioning failure. */
@@ -163,7 +140,7 @@ KOKKOS_INLINE_FUNCTION static int density_compute_nvt_and_closure(
     for (int cond_iter = 0; cond_iter <= 200; ++cond_iter) {
         /* With only a self-pair the moment is zero. Preserve the empty-stencil
          * inverse convention so the neighbor iteration can increase h. */
-        if (trace_initial == 0.0 || density_moment_has_full_rank(NV_T_local, trace_initial)) {
+        if (trace_initial == 0.0 || moment_has_full_rank(NV_T_local, trace_initial)) {
             ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
             if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; break; }
         }
