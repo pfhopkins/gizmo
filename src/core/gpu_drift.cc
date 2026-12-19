@@ -1332,6 +1332,9 @@ bool collect_step_candidates(integertime time, BinRanges *deferred = nullptr)
     if(candidate_time == time && candidate_layout.generation == particle_arena::layout_stamp().generation) {return true;}
     if(!membership_current()) {
         if(NumPart == 0) {next_drift.count = 0; return true;}
+        // A coherent host timestep can leave the legacy links authoritative.
+        // Leave bulk import to a device timestep that can keep them resident.
+        if(gizmo_gpu_memory_is_host_coherent()) {next_drift.count = 0; return false;}
         if(!bin_host_import_pending || bin_links_dirty) {next_drift.count = 0; return false;}
         bin_host_import_pending = false;
         if(!initialize_bin_membership(false)) {next_drift.count = 0; return false;}
@@ -1624,6 +1627,9 @@ bool step_prepare_timestep_membership()
     const int count = step_borrow_active_device(active) ? active.count : int(ActiveParticleList.size());
     if(!membership_current()) {
         if(!bin_host_import_pending || bin_links_dirty) {return false;}
+        const int candidates = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
+        if(count > candidates || !next_drift.reserve(candidates, "step_drift_candidates") ||
+           !reserve_bin_partition(candidates)) {return false;}
         bin_host_import_pending = false;
         if(!initialize_bin_membership(false)) {return false;}
     }
