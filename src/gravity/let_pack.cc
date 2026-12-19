@@ -41,6 +41,9 @@
 #include <math.h>
 #include <float.h>
 #include <limits.h>
+#if defined(__linux__)
+#include <sys/statvfs.h>
+#endif
 #include <new>
 #include <numeric>
 #include <atomic>
@@ -8121,42 +8124,58 @@ struct LetNodeArena {
         if(err != MPI_SUCCESS) {gizmo_fatal_fast_exit(err, where);}
     }
 
+    static bool shm_headroom_ok(size_t allocation_bytes)
+    {
+        int local_ok = 1;
+#if defined(__linux__)
+        if(GizmoNodeRankOfTask == 0 && allocation_bytes > 0) {
+            struct statvfs sv;
+            if(statvfs("/dev/shm", &sv) == 0) {
+                const unsigned long long avail =
+                    (unsigned long long) sv.f_bavail * (unsigned long long) sv.f_frsize;
+                const unsigned long long margin = 256ULL << 20;
+                if(avail < (unsigned long long) allocation_bytes + margin) {local_ok = 0;}
+            }
+        }
+#else
+        (void) allocation_bytes;
+#endif
+        int all_ok = 0;
+        check(MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD), "LET shm headroom check");
+        return all_ok != 0;
+    }
+
     unsigned char *acquire(size_t bytes)
     {
         if(allocation_failed) {return nullptr;}
         if(bytes > capacity) {
             const size_t rounded = (bytes + (1u << 20) - 1) & ~size_t((1u << 20) - 1);
-            const MPI_Aint allocation = GizmoNodeRankOfTask == 0 ? (MPI_Aint)(2 * rounded) : 0;
-            if(!gizmo_node_headroom_admits(allocation)) {return nullptr;}
+            const size_t alloc_total = 2 * rounded;
+            const MPI_Aint allocation = GizmoNodeRankOfTask == 0 ? (MPI_Aint) alloc_total : 0;
+            /* Check physical RAM + /dev/shm headroom globally BEFORE MPI_Win_allocate_shared so
+             * we never call MPI_Win_allocate_shared under tight memory (avoids Open MPI 5.0.11
+             * asymmetric leader-failure hangs under MPI_ERRORS_RETURN). */
+            if(!gizmo_node_headroom_admits(allocation) || !shm_headroom_ok(alloc_total)) {
+                release();
+                return nullptr;
+            }
 
             MPI_Win next = MPI_WIN_NULL;
             void *mapping = nullptr;
-            MPI_Errhandler old;
-            check(MPI_Comm_get_errhandler(GizmoNodeComm, &old), "LET node error handler get");
-            check(MPI_Comm_set_errhandler(GizmoNodeComm, MPI_ERRORS_RETURN), "LET node error handler set");
-            const int err = MPI_Win_allocate_shared(allocation, 1, MPI_INFO_NULL, GizmoNodeComm, &mapping, &next);
-            check(MPI_Comm_set_errhandler(GizmoNodeComm, old), "LET node error handler restore");
-            check(MPI_Errhandler_free(&old), "LET node error handler release");
-
-            int have = err == MPI_SUCCESS && next != MPI_WIN_NULL, node_have = 0;
-            check(MPI_Allreduce(&have, &node_have, 1, MPI_INT, MPI_MIN, GizmoNodeComm), "LET node window status");
-            int usable = node_have;
-            if(node_have) {
-                check(MPI_Win_set_errhandler(next, MPI_ERRORS_RETURN), "LET window error handler set");
-                MPI_Aint mapped = 0;
-                int disp = 0, has_model = 0;
-                int *model = nullptr;
-                usable = MPI_Win_shared_query(next, 0, &mapped, &disp, &mapping) == MPI_SUCCESS &&
-                    mapping && mapped >= (MPI_Aint)(2 * rounded) &&
-                    MPI_Win_get_attr(next, MPI_WIN_MODEL, &model, &has_model) == MPI_SUCCESS &&
-                    has_model && model && *model == MPI_WIN_UNIFIED;
-            }
+            check(MPI_Win_allocate_shared(allocation, 1, MPI_INFO_NULL, GizmoNodeComm, &mapping, &next),
+                  "LET node window allocate");
+            MPI_Aint mapped = 0;
+            int disp = 0, has_model = 0;
+            int *model = nullptr;
+            int usable = next != MPI_WIN_NULL &&
+                MPI_Win_shared_query(next, 0, &mapped, &disp, &mapping) == MPI_SUCCESS &&
+                mapping && mapped >= (MPI_Aint) alloc_total &&
+                MPI_Win_get_attr(next, MPI_WIN_MODEL, &model, &has_model) == MPI_SUCCESS &&
+                has_model && model && *model == MPI_WIN_UNIFIED;
             int all_usable = 0;
             check(MPI_Allreduce(&usable, &all_usable, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD), "LET window admission");
             if(!all_usable) {
-                /* A failed MPI allocation has no usable collective window on
-                 * that node. Other nodes can retire their completed allocation. */
-                if(node_have) {check(MPI_Win_free(&next), "LET unused node window free");}
+                if(next != MPI_WIN_NULL) {check(MPI_Win_free(&next), "LET unused node window free");}
                 release();
                 allocation_failed = true;
                 return nullptr;
@@ -8499,8 +8518,11 @@ struct LetTreeSetup {
         const auto *geometry = g_orphan_off[NTask] && !host_aos
             ? force_exchange_pseudodata_top_geometry() : nullptr;
         const double start = my_second();
+        const int nthr = workers > 0 ? workers : 1;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nthr)
+#else
+        (void) nthr;
 #endif
         for(int r = GizmoNodeRankOfTask; r < NTask; r += GizmoRanksThisNode) {
             auto &out = node.owners[r];
