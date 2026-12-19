@@ -919,12 +919,19 @@ extern "C" int gx_qbuild_pool_trim_if_idle(void);
 extern "C" void gx_qbuild_pool_release(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
-/* Lower the compact HBM cutoff only when resident storage and repeated work
- * can amortize setup. */
+/* Lower the compact HBM cutoff only when the cached-geometry overlapped HBM
+ * transport pipeline exists and resident storage + repeated substeps amortize setup.
+ * Configs that refresh gradients per substep (e.g. M13 COSMIC_RAY_FLUID) keep the
+ * original 2048-row / 262144-pair host OpenMP crossover. */
 static inline bool transport_substep_resident_work(int n_rows, int n_substeps)
 {
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
     return n_rows >= 256 && n_substeps >= 4 && (long long)n_rows * n_substeps >= 4096
         && gizmo_particle_storage_is_device_resident();
+#else
+    (void)n_rows; (void)n_substeps;
+    return false;
+#endif
 }
 
 static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs, int n_substeps)
