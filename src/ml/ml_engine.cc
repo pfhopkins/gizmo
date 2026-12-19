@@ -3921,7 +3921,7 @@ static void ml_dag_finish_inflight_stage(void)
     }
 
     if(stage == ML_DAG_TRAIN_QUANTUM) {
-            if(!had_init && gpu_ms > 0.0 && phase != ML_IDLE_PHASE_EXPLICIT) {
+        if(!had_init && gpu_ms > 0.0 && phase != ML_IDLE_PHASE_EXPLICIT) {
             /* Background observations only (explicit dispatch uses another geometry). */
             if(chunk_rows == 0) {
                 /* whole steps: per-step cost after the fixed charge, global and per slot */
@@ -4467,6 +4467,13 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                     cand_q_steps = 1;
                     whole = true;
                 }
+                if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 && q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                    /* An unmeasured one-block slot calibrates with one whole step when the full hard cap is
+                     * available, whatever other slots have taught the shared estimate; its own measured cost
+                     * then prices it (and, if above the cap, counts toward the 64-refusal reset below). */
+                    cand_q_steps = 1;
+                    whole = true;
+                }
                 if(!whole && !multi_blk) {
                     /* A one-block step never takes the split path (its single chunk is the whole step).
                      * Only a whole step priced above the full hard cap counts toward estimate invalidation;
@@ -4687,7 +4694,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         }
 
         commit_dispatch_bookkeeping();
-            ds.cost_refusals = 0;
+        ds.cost_refusals = 0;
         if(do_init) {
             ds.chain_initialized = true;
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
@@ -8542,8 +8549,24 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
             (void)ml_engine_dag_dispatch(ph, false); /* 64th refusal resets the estimate */
             settle();
             if(C.step_rows != 1 || C.est_step_ms > 0.0 || C.steps_done != 0) {fail("one-row reset at 64");}
-            for(int guard = 0; guard < 64 && C.steps_done == 0; guard++) {(void)ml_engine_dag_dispatch(ph, false); settle();}
-            if(C.steps_done < 1) {fail("one-row slot recalibrates after reset");}
+            /* the reset slot recalibrates even with the shared estimate above the cap */
+            const double glob_keep = g_dag_stats.est_step_ms;
+            for(int guard = 0; guard < 64 && C.steps_done == 0; guard++) {
+                g_dag_stats.est_step_ms = 1.0;
+                (void)ml_engine_dag_dispatch(ph, false);
+                settle();
+            }
+            if(C.steps_done < 1) {fail("one-row slot recalibrates after reset (shared estimate above cap)");}
+            /* a fresh (never-measured) one-row slot does too: forget C's estimate and run its second step */
+            C.est_step_ms = -1.0;
+            const int c_steps = C.steps_done;
+            for(int guard = 0; guard < 64 && C.steps_done == c_steps && C.steps_done < C.active_req.total_steps; guard++) {
+                g_dag_stats.est_step_ms = 1.0; C.est_step_ms = -1.0;
+                (void)ml_engine_dag_dispatch(ph, false);
+                settle();
+            }
+            if(C.steps_done == c_steps) {fail("fresh one-row slot calibrates with shared estimate above cap");}
+            g_dag_stats.est_step_ms = glob_keep;
         }
         printf("EPOCH1_SPLIT_DAG rows=%d teams=%d drops=%lld\n", A.step_rows, pinned_teams, g_stat_split_step_discards);
 
