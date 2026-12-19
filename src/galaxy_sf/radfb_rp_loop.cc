@@ -706,6 +706,9 @@ void radiation_pressure_winds_consolidated(void)
     double glob_pre[4] = {0.0, 0.0, 0.0, 0.0};
     MPI_Allreduce(loc_pre, glob_pre, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     if (glob_pre[1] <= 0.0) {radfb_rp_write_momwinds_log(glob_pre, /*ran_runner=*/0); return;}
+#ifdef GALSF_FB_AFTER_CLOSING_KICK_ANY_DEPOSIT
+    FBRepeatsHydroPass = 1; /* sources fire this step (glob_pre is the same on every rank) */
+#endif
 
     /* Aux carries non-owning pointers to the toplevel-owned active arrays.
      * iter_index is set by reset_per_iter_device_context on every iter.

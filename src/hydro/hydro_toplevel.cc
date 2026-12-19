@@ -326,6 +326,9 @@ void hydro_final_operations_and_cleanup(void)
 
 
 #if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* update the metal masses from exchange */
+#ifdef GALSF_FB_AFTER_CLOSING_KICK
+            if(HydroPassIsRepeat) {for(k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;}} /* applied once per step, by the first pass */
+#endif
             for(k=0;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] = DMAX(P[i].Metallicity[k] + CellP[i].Dyield[k] / P[i].Mass , 0.01*P[i].Metallicity[k]);}
 #if defined(GALSF_ISMDUSTCHEM_MODEL) /* update the dust masses from exchange: offsets within Dyield match Metallicity layout */
             {int dc0 = ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY; /* base offset for dustchem in Metallicity/Dyield */
@@ -467,6 +470,9 @@ void hydro_final_operations_and_cleanup(void)
         CellP[i].MetalExchangeNumPairs = 0; /* counted anew by the next gradient pass */
         const double m_metal_ref = P[i].Mass;
         if(P[i].Type != 0 || P[i].Mass <= 0 || m_metal_ref <= 0) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;} continue;}
+#ifdef GALSF_FB_AFTER_CLOSING_KICK
+        if(HydroPassIsRepeat) {for(int k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;}} /* applied once per step, by the first pass */
+#endif
         int floored = 0;
         for(int k=0;k<NUM_METAL_SPECIES;k++) {
             if(CellP[i].Dyield[k] == 0) {continue;}

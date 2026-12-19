@@ -137,6 +137,11 @@ void find_timesteps(void);
 #ifdef GALSF
 void compute_stellar_feedback(void);
 #endif
+#ifdef GALSF_FB_AFTER_CLOSING_KICK
+extern int FBRepeatsHydroPass; /* set alike on every rank by a feedback loop whose deposit this step asks for the hydro pass to be repeated */
+extern int HydroPassIsRepeat; /* 1 during that repeat: the metal exchange was applied by the step's first pass */
+void galsf_fb_after_closing_kick(void);
+#endif
 void compute_hydro_densities_and_forces(void);
 void compute_grav_accelerations(void);
 

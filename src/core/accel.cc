@@ -96,7 +96,7 @@ void compute_hydro_densities_and_forces(void)
         interpolate_fluxes_opacities_gasgrains(); /* this must be called here for the computation of opacities and radiative quantity gradients below to be correct */
         cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
-#ifdef GALSF /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc) */
+#if defined(GALSF) && !defined(GALSF_FB_AFTER_CLOSING_KICK) /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc); with GALSF_FB_AFTER_CLOSING_KICK these follow it there */
         compute_stellar_feedback();
 #endif
 
@@ -308,3 +308,24 @@ void compute_stellar_feedback(void)
     cpu_charge(CPU_MISC, measure_time());
 }
 #endif // GALSF //
+
+
+#ifdef GALSF_FB_AFTER_CLOSING_KICK
+int FBRepeatsHydroPass = 0;
+int HydroPassIsRepeat = 0;
+
+/* called at the end of mechanical_fb_calc_toplevel, after the closing kick and the mechanical deposit: the rest of the stellar feedback, then the hydro pass again if a
+   deposit of this step asks for it (supernovae and Type Ia; with GALSF_FB_AFTER_CLOSING_KICK_ANY_DEPOSIT any deposit), so the next
+   opening kick uses forces of the gas as the feedback left it. FBRepeatsHydroPass is set from counts the feedback loops already
+   reduce over all ranks, so every rank takes the same branch here without a collective of its own. */
+void galsf_fb_after_closing_kick(void)
+{
+    compute_stellar_feedback();
+    if(FBRepeatsHydroPass)
+    {
+        FBRepeatsHydroPass = 0;
+        if(ThisTask == 0) {printf("GALSF_FB_AFTER_CLOSING_KICK: feedback deposit this step, repeating the hydro pass\n");}
+        HydroPassIsRepeat = 1; compute_hydro_densities_and_forces(); HydroPassIsRepeat = 0;
+    }
+}
+#endif

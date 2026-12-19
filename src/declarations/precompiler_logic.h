@@ -2450,6 +2450,21 @@
 #if defined(GALSF_RESOLVEDISM_RADPRESSURE) && defined(RT_RAD_PRESSURE_FORCES)
 #error "GALSF_RESOLVEDISM_RADPRESSURE: the M1 radiation transport pushes the gas itself (RT_RAD_PRESSURE_FORCES); set RT_DISABLE_RAD_PRESSURE or leave this flag off"
 #endif
+#if defined(GALSF_FB_AFTER_CLOSING_KICK_ANY_DEPOSIT) && !defined(GALSF_FB_AFTER_CLOSING_KICK)
+#error "GALSF_FB_AFTER_CLOSING_KICK_ANY_DEPOSIT extends the hydro repeat of GALSF_FB_AFTER_CLOSING_KICK: set both"
+#endif
+#if defined(GALSF_FB_AFTER_CLOSING_KICK) && (!defined(GALSF_FB_MECHANICAL) || defined(GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW))
+#error "GALSF_FB_AFTER_CLOSING_KICK needs GALSF_FB_MECHANICAL, without GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW (its cadence is decided in compute_stellar_feedback, which then runs after the mechanical deposit)"
+#endif
+#if defined(GALSF_FB_AFTER_CLOSING_KICK) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#error "GALSF_FB_AFTER_CLOSING_KICK repeats the hydro pass on feedback steps: MFV mass fluxes are applied in that pass and would be applied twice"
+#endif
+#if defined(GALSF_FB_AFTER_CLOSING_KICK) && defined(DM_HEATING)
+#error "GALSF_FB_AFTER_CLOSING_KICK repeats the hydro pass, which resets DtInternalEnergy: DM_HEATING's addition after the first pass would be lost"
+#endif
+#if defined(GALSF_RESOLVEDISM_FB_WAKES_RECEIVERS) && !(defined(WAKEUP_GENERIC_FROM_OWN_TIMESTEP) && defined(GALSF_FB_MECHANICAL) && defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES))
+#error "GALSF_RESOLVEDISM_FB_WAKES_RECEIVERS acts on the single-star table feedback (GALSF_FB_MECHANICAL, GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES) and needs WAKEUP_GENERIC_FROM_OWN_TIMESTEP: without it a woken receiver takes the highest active bin whatever its heated state"
+#endif
 
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))

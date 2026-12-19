@@ -872,6 +872,9 @@ int hydro_force_final_gpu(void)
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct particle_data *kp = P;
     struct gas_cell_data *kc = CellP;
+#if defined(GALSF_FB_AFTER_CLOSING_KICK) && defined(TURB_DIFF_METALS) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* MFV is refused with the flag */
+    const int repeat_pass = HydroPassIsRepeat; /* captured by value */
+#endif
     try {
     Kokkos::parallel_for("hf_final_gpu", Kokkos::RangePolicy<>(exec, 0, n_act), KOKKOS_LAMBDA(const int idx) {
         const int i = d_act[idx];
@@ -1059,6 +1062,9 @@ int hydro_force_final_gpu(void)
 #endif
 
 #if (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE) /* exact exchange: applied once per touched cell after the loop, as on the host */
+#ifdef GALSF_FB_AFTER_CLOSING_KICK
+        if(repeat_pass) { for(int k = 0; k < NUM_METAL_SPECIES; k++) { kc[i].Dyield[k] = 0; } } /* applied once per step, by the first pass */
+#endif
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { kp[i].Metallicity[k] = DMAX(kp[i].Metallicity[k] + kc[i].Dyield[k] / kp[i].Mass, 0.01 * kp[i].Metallicity[k]); }
 #endif
 

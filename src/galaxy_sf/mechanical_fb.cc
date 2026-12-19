@@ -308,7 +308,12 @@ void verify_and_assign_local_mechfb_integrals(void)
             }
 #endif /* COSMIC_RAY_FLUID */
             refresh_eos_and_project(j, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED); /* the deposit is an accepted change to both state copies */
+#ifdef GALSF_RESOLVEDISM_FB_WAKES_RECEIVERS
+            if(!TimeBinActive[P[j].TimeBin]) {P[j].wakeup = -1; wakeup_sidecar_mark(j); local_wakeup = 1;} /* generic request: it starts a step from its own timestep of the heated state (WAKEUP_GENERIC_FROM_OWN_TIMESTEP) */
+            /* every receiver, active or not, has its signal speed raised: an inactive one starts its new step from it */
+#else
             if(TimeBinActive[P[j].TimeBin]) /* its next step is chosen right after this, from a signal speed the hydro pass set before the deposit: raise it to the new state. An inactive cell keeps its own, which its active neighbours' wakeup check compares against */
+#endif
                 {CellP[j].MaxSignalVel = DMAX(CellP[j].MaxSignalVel, 2.*CellP[j].effective_soundspeed()) + sqrt((P[j].Vel - vel_before_deposit).norm_sq()) / All.cf_atime;}
             /* apply to every home gas cell with pending deltas (N_injected>0):
                this buffer is the single source of truth for received feedback,
@@ -404,6 +409,9 @@ void verify_and_assign_local_mechfb_integrals(void)
 void mechanical_fb_calc_toplevel(void)
 {
     PRINT_STATUS("Start mechanical feedback computation...");
+#ifdef GALSF_FB_AFTER_CLOSING_KICK
+    struct fb_after_closing_kick_on_exit {~fb_after_closing_kick_on_exit() {galsf_fb_after_closing_kick();}} fb_after_closing_kick_on_exit_; /* at every exit, after the deposit: the rest of the stellar feedback, then the hydro pass again if a deposit asks for it */
+#endif
 
     /* GPU port: dispatch all 6 modes at once on the GPU, sharing a single
        neighbor list across modes. See galaxy_sf/mechfb_loop.{h,cc} (runner-template
@@ -484,6 +492,13 @@ void mechanical_fb_calc_toplevel(void)
         int deposit_buffer_missing = (LocalGasMechFBInfoTemp == NULL) ? 1 : 0, any_missing = 0;
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(any_missing) { return; }
+#ifdef GALSF_FB_AFTER_CLOSING_KICK
+#ifdef GALSF_FB_AFTER_CLOSING_KICK_ANY_DEPOSIT
+        if(mode_glob[0]) {FBRepeatsHydroPass = 1;} /* any deposit, on every rank alike (mode_glob is the reduced activity) */
+#else
+        if(mode_glob[2]) {FBRepeatsHydroPass = 1;} /* mode 0: supernovae and Type Ia, on every rank alike */
+#endif
+#endif
         int dummy_active = 0;
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         single_star_feedback_prepare(num_active > 0 ? nl_active_vec.data() : &dummy_active, num_active);

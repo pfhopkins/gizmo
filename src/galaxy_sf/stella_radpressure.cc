@@ -154,6 +154,9 @@ void stella_radiation_pressure(void)
     long long n = (long long)src.size(), ntot = 0;
     MPI_Allreduce(&n, &ntot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(ntot == 0) {return;}
+#ifdef GALSF_FB_AFTER_CLOSING_KICK_ANY_DEPOSIT
+    FBRepeatsHydroPass = 1; /* stars push this step (ntot is the same on every rank) */
+#endif
     StellaRadpSpec::Aux aux{}; aux.iter_index = -1; aux.host_locals = loc.data();
     NlrSubgroup sg{}; sg.j_type_bitmask = (1u << 0); sg.active_indices = src.data(); sg.num_active_local = (int)n;
     neighbor_loop_args_iterative args{};

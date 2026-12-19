@@ -837,6 +837,12 @@ void process_wake_ups(void)
 	    } else {
 		/* generic wakeup (sinks, merge, etc.): the highest bin active at the next kick, lowered below to one active now */
 		bin = max_time_bin_active;
+#ifdef WAKEUP_GENERIC_FROM_OWN_TIMESTEP
+		{ /* or the cell's own step from its current state, if shorter: a heated or merged cell does not keep a step sized for its old state */
+		    double aphys_own; integertime ti_own = get_timestep(idx_p, &aphys_own, 0), ti_p2 = TIMEBASE; while(ti_p2 > ti_own) {ti_p2 >>= 1;}
+		    int bin_own = get_timestep_bin(ti_p2); if(bin_own < bin) {bin = bin_own;}
+		}
+#endif
 	    }
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 	    /* a hydro-woken cell that closes its old step and opens the new one now (new_step_starts_now below) needs only a bin
