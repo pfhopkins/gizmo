@@ -1686,7 +1686,9 @@ extern "C" void gizmo_gpu_device_cache_release(void)
 {
 #ifdef DEVICE_CACHE_ENABLED
     {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_closed = 1;}
+#ifdef ML_NEURAL_POTENTIAL
     device_headroom_refresh_thread_stop();   /* no device query may outlive the release */
+#endif
     gizmo_gpu_device_cache_drain();
 #endif
 }
