@@ -1540,6 +1540,7 @@ static int device_cache_drain_any(void)
             g_device_deferred_bytes = 0;
         }
         g_device_reserved_deferral_cap = 0;
+        g_hr_snap_valid = 0; /* after a pressure drain the next headroom check retakes the device snapshot */
 #endif
     }
     for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
@@ -1563,13 +1564,17 @@ static int device_cache_drain_any(void)
 extern "C" void gizmo_gpu_device_deferred_drain_if_idle(void)
 {
 #if defined(DEVICE_CACHE_ENABLED) && defined(ML_NEURAL_POTENTIAL)
+    {
+        /* the snapshot ages at every step boundary, including ones where background work is still running */
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        if(g_hr_snap_age < HR_SNAP_MAX_AGE_STEPS) {g_hr_snap_age++;}
+    }
     if(ml_engine_bg_stream_is_busy()) {return;}
     std::vector<std::pair<void *, size_t>> local_deferred;
     std::vector<std::pair<void *, SharedIssuedMeta>> local_shared_deferred;
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         g_device_reserved_deferral_cap = 0;
-        if(g_hr_snap_age < HR_SNAP_MAX_AGE_STEPS) {g_hr_snap_age++;} /* snapshot ages one step */
         if(g_device_deferred_frees.empty() && g_shared_deferred_frees.empty()) {return;}
         local_deferred.swap(g_device_deferred_frees);
         local_shared_deferred.swap(g_shared_deferred_frees);

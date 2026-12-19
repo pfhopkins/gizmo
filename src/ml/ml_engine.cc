@@ -543,7 +543,7 @@ void ml_engine_finalize(void)
         }
         printf("\n");
         static const char *kStageNames[ML_DAG_N_STAGES] = {"FREEZE", "TRAIN", "VALIDATE", "PUBLISH"};
-        printf("ML_ENGINE stage_lat_rank0 (ms, p50/p95/max/ovr>0.2ms):");
+        printf("ML_ENGINE stage_lat_rank0 (ms, p50/p95 of latest 512 samples, full-run max/ovr>0.2ms):");
         for(int k = 0; k < ML_DAG_N_STAGES; k++) {
             printf(" %s[h:%.3f/%.3f/%.3f/%lld g:%.3f/%.3f/%.3f/%lld]",
                    kStageNames[k],
@@ -3680,6 +3680,9 @@ struct MlDagSlot
     int          step_rows = 0;       /* rows per step at the pinned geometry (0 = not yet known) */
     int          step_teams = 0;      /* pinned team count of the step in progress */
     int          owner_refusals = 0;  /* consecutive refusals while owning d_pgrad mid-step */
+    int          geo_teams_limit = 0; /* team limit step_rows/step_teams were derived for (re-derived while rows_done == 0) */
+    int          cost_refusals = 0;   /* consecutive cost refusals of a measured slot (stale-estimate recovery) */
+    bool         chain_initialized = false; /* weights/optimizer/parent generation taken for this chain */
     double       est_step_ms = -1.0;  /* per-slot GPU cost of one whole step (excl. fixed); < 0 = use global */
     uint64_t     base_published_gen = 0;
     double       last_val_med = 1.0e30;
@@ -3741,6 +3744,9 @@ static void ml_dag_arm_chain(MlDagSlot &ds, int op_id, int slot_id, uint64_t tok
     ds.step_rows          = 0;
     ds.step_teams         = 0;
     ds.owner_refusals     = 0;
+    ds.geo_teams_limit    = 0;
+    ds.cost_refusals      = 0;
+    ds.chain_initialized  = false;
     ds.base_published_gen = 0;
     ds.last_val_med       = 1.0e30;
     for(int k = 0; k < ML_DAG_N_STAGES; k++) {
@@ -3910,7 +3916,12 @@ static void ml_dag_finish_inflight_stage(void)
             g_dag_stats.est_step_ms = 0.80 * g_dag_stats.est_step_ms + 0.20 * capped_obs;
             /* Per-slot estimate (operators differ by ~10x in step cost): the first observation seeds it
              * unclamped (an outlier only shrinks the next chunks), later ones use the same spike clamp. */
-            if(ds.est_step_ms <= 0.0) {
+            const bool short_update_chunk = (chunk_rows > 0 && ds.rows_done + chunk_rows >= ds.step_rows &&
+                                             chunk_rows < ds.step_rows);
+            if(phase == ML_IDLE_PHASE_EXPLICIT || short_update_chunk) {
+                /* explicit dispatch uses another geometry; a short update-bearing chunk would extrapolate
+                 * the optimizer update over the whole step: neither prices background chunks */
+            } else if(ds.est_step_ms <= 0.0) {
                 ds.est_step_ms = per_step;
             } else {
                 const double cap_slot = std::min(per_step, std::max(0.15, 2.5 * ds.est_step_ms));
@@ -4292,6 +4303,18 @@ bool ml_engine_dag_poll(void)
     return true;
 }
 
+/* A mid-step owner that could not be dispatched (cost or headroom): after 256 consecutive refusals drop
+ * the partial step (weights and optimizer state are untouched until the update; the chain stays
+ * initialized) so the shared gradient rows are released; the step restarts from row 0. */
+static void ml_dag_owner_refused(MlDagSlot &ds, int gslot)
+{
+    if(ds.rows_done <= 0 || ++ds.owner_refusals < 256) {return;}
+    ds.rows_done = 0;
+    ds.owner_refusals = 0;
+    if(g_dag_train_owner_gslot == gslot) {g_dag_train_owner_gslot = -1;}
+    g_stat_split_step_discards++;
+}
+
 bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 {
     if(g_job_inflight) {ml_engine_poll_and_publish();}
@@ -4368,13 +4391,15 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         if(stg == ML_DAG_TRAIN_QUANTUM) {
             /* A split step owns the shared per-team gradient rows until its optimizer update. */
             if(g_dag_train_owner_gslot >= 0 && g_dag_train_owner_gslot != s) {continue;}
-            if(cand.step_rows <= 0) {
+            /* Geometry for this dispatch's team limit; pinned only once a partial step has launched. */
+            if(cand.rows_done == 0 && (cand.step_rows <= 0 || cand.geo_teams_limit != bg_teams)) {
                 MlOperatorSpec csp{};
                 if(!ml_engine_get_operator_spec(cand.op_id, csp)) {continue;}
                 MlTrainGeometry cg{};
                 ml_train_step_geometry(csp.arch, gst.frozen_meta.n_train, bg_teams, cg);
-                cand.step_rows  = cg.rows;
-                cand.step_teams = cg.n_teams;
+                cand.step_rows       = cg.rows;
+                cand.step_teams      = cg.n_teams;
+                cand.geo_teams_limit = bg_teams;
             }
         }
         any_ready_unfiltered = true;
@@ -4412,35 +4437,36 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                     }
                 }
                 if(!whole) {
-                    const double est_block  = est_step * (double)std::min(rows, ML_TRAIN_ROW_BLOCK) / (double)rows;
-                    const int    rem_rows   = rows - cand.rows_done;
-                    const int    rem_blocks = (rem_rows + ML_TRAIN_ROW_BLOCK - 1) / ML_TRAIN_ROW_BLOCK;
-                    int fit_blocks = (est_block > 1.0e-9 && q_budget_ms - fixed_ms > 0.0)
-                                   ? (int)floor((q_budget_ms - fixed_ms) / est_block) : 0;
-                    if(fit_blocks < 1 && fixed_ms + est_block <= q_hard_ms) {fit_blocks = 1;}
-                    if(fit_blocks < 1 && half_avail_ms >= fixed_ms + est_block) {
+                    /* Chunks are priced by their actual rows (a short final block costs less). */
+                    const double est_row   = est_step / (double)rows;
+                    const int    rem_rows  = rows - cand.rows_done;
+                    const int    min_rows  = std::min(rem_rows, ML_TRAIN_ROW_BLOCK);
+                    const int    fit_rows  = (est_row > 1.0e-12 && q_budget_ms - fixed_ms > 0.0)
+                                           ? (int)std::min<double>((double)rem_rows, floor((q_budget_ms - fixed_ms) / est_row)) : 0;
+                    int chunk_rows = (fit_rows >= rem_rows) ? rem_rows : (fit_rows / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK;
+                    const double est_min = fixed_ms + est_row * (double)min_rows;
+                    if(chunk_rows < min_rows && est_min <= q_hard_ms) {chunk_rows = min_rows;}
+                    if(chunk_rows < min_rows && half_avail_ms >= est_min) {
+                        /* one-block stale-estimator probe, bounded by half the observed window */
                         if(cand.train_budget_skips >= 32) {
-                            fit_blocks = 1;
+                            chunk_rows = min_rows;
                         } else {
                             cand.train_budget_skips++;
                         }
                     }
-                    if(fit_blocks < 1) {
-                        /* Mid-step owner that cannot place a block: after a bounded number of refusals drop
-                         * the partial step (weights and optimizer state are untouched until the update) so
-                         * the shared gradient rows are released; the step restarts from row 0. */
-                        if(cand.rows_done > 0 && ++cand.owner_refusals >= 256) {
-                            cand.rows_done = 0;
-                            cand.owner_refusals = 0;
-                            if(g_dag_train_owner_gslot == s) {g_dag_train_owner_gslot = -1;}
-                            g_stat_split_step_discards++;
+                    if(chunk_rows < min_rows) {
+                        /* A measured slot refused on cost 64 times in a row returns to unmeasured: it is
+                         * then priced by the global estimate and recalibrates with a single block. */
+                        if(slot_meas && ++cand.cost_refusals >= 64) {
+                            cand.est_step_ms = -1.0;
+                            cand.cost_refusals = 0;
                         }
+                        ml_dag_owner_refused(cand, s);
                         continue;
                     }
-                    if(cold_phase_or_est || !slot_meas) {fit_blocks = 1;}
-                    fit_blocks   = std::min(fit_blocks, rem_blocks);
+                    if(cold_phase_or_est || !slot_meas) {chunk_rows = min_rows;}
                     cand_q_steps = 1;
-                    cand_rows    = (fit_blocks >= rem_blocks) ? rem_rows : fit_blocks * ML_TRAIN_ROW_BLOCK;
+                    cand_rows    = chunk_rows;
                     if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;} /* a whole step after all */
                 }
             } else if(stg == ML_DAG_FREEZE) {
@@ -4498,6 +4524,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     }
     if(check_budget && g_deferral_headroom_cb && !g_deferral_headroom_cb()) {
         g_stat_budget_skips++;
+        if(best_stage == ML_DAG_TRAIN_QUANTUM) {ml_dag_owner_refused(g_dag_slots[best_gslot], best_gslot);}
         return false;
     }
 
@@ -4586,7 +4613,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                               ? ds.active_req.aux : nullptr;
         /* Initialize (and capture the parent generation) only on the chain's first chunk: a resumed
          * first step must keep the weights its accumulated gradient rows were computed against. */
-        const bool do_init = (ds.steps_done == 0 && ds.rows_done == 0);
+        const bool do_init = !ds.chain_initialized;
         if(do_init) {ds.base_published_gen = g_gen_slots[best_gslot].published_gen;}
         MlTrainRows tr{};
         if(best_rows > 0) {
@@ -4618,6 +4645,8 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 
         commit_dispatch_bookkeeping();
         ds.train_budget_skips = 0;
+        ds.cost_refusals = 0;
+        if(do_init) {ds.chain_initialized = true;}
         if(best_rows > 0) {
             if(tr.rows_total != ds.step_rows || tr.teams_used != ds.step_teams) {
                 /* geometry drift would change the sample -> row mapping mid-step: never continue it */
@@ -8101,17 +8130,211 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             if(!(gmax > 0.0) || emax > 1.0e-9 * gmax) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL host-sum op=%d gmax=%.3e emax=%.3e\n", k, gmax, emax);}
             MlTrainGeometry geo{};
             ml_train_step_geometry(sp.arch, n_train, 0, geo);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             path_ok[k] = (k == 0) ? (geo.use_smem_wg && geo.active_lanes > 1) : (!geo.use_smem_wg);
+#else
+            path_ok[k] = !geo.use_smem_wg; /* host backends have only the one-lane global-accumulator path */
+#endif
             printf("EPOCH1_SPLIT_STEP op=%s n_p=%d n_train=%d rows=%d smem=%d lanes=%d teams=%d grad_rel_err=%.3e\n",
                    sp.name, n_p, n_train, R, geo.use_smem_wg ? 1 : 0, geo.active_lanes, geo.n_teams,
                    (gmax > 0.0) ? emax / gmax : -1.0);
+            if(k == 0) {
+                /* Direct training entry refuses while a split step owns the shared gradient rows (valid
+                 * frozen inputs, so only the guard can refuse), and accepts the same call once released. */
+                g_dag_train_owner_gslot = gslot;
+                if(ml_engine_train_generic_quantum_device(id, 0, 1, true, false)) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL owner-refusal\n");}
+                g_dag_train_owner_gslot = -1;
+                if(!ml_engine_train_generic_quantum_device(id, 0, 1, true, false)) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL owner-released control\n");}
+            }
             ml_engine_release_frozen_samples_raw(id, 0, g_train_space);
         }
-        /* Direct training entry refuses while a split step owns the shared gradient rows. */
-        g_dag_train_owner_gslot = 0;
-        if(ml_engine_train_generic_quantum_device(ids[0], 0, 1, true, false)) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL owner-refusal\n");}
-        g_dag_train_owner_gslot = -1;
         if(!path_ok[0] || !path_ok[1] || !short_tail) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coverage smem=%d global=%d short_tail=%d\n", path_ok[0], path_ok[1], short_tail);}
+    }
+    const bool pass = all_ok(ok);
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    return pass;
+}
+
+/* Epoch 1: split steps through the DAG scheduler (rank 0 local_only chains, no collectives). Slot A
+ * (Deep Orbit-sized, one-lane path, multi-block) runs one budgeted chunk and owns the gradient rows;
+ * slot B's ready TRAIN is refused while A owns them; A's partial step survives 255 refusals and is dropped
+ * at the 256th (B then runs in that dispatch) without re-initializing A's chain; A then finishes step 1
+ * through an explicit dispatch (pinned background geometry) and step 2 budgeted, and its weights equal an
+ * unsplit two-step run at the same geometry bit for bit. */
+bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
+{
+    int my_rank = 0;
+    MPI_Comm_rank(comm, &my_rank);
+    auto all_ok = [&](int lok) -> bool {
+        int g = 0;
+        MPI_Allreduce(&lok, &g, 1, MPI_INT, MPI_MIN, comm);
+        return g == 1;
+    };
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    MlOperatorSpec oa{};
+    snprintf(oa.name, sizeof(oa.name), "epoch1_split_dag_a");
+    oa.n_slots = 1;
+    oa.arch.in_dim = 3; oa.arch.raw_out_dim = 1; oa.arch.grad_target_dim = 3;
+    oa.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+    oa.arch.n_layers = 3;
+    oa.arch.layers[0] = {ML_LAYER_DENSE, 3,  32, ML_ACT_TANH,   0, 0, 0, 0};
+    oa.arch.layers[1] = {ML_LAYER_DENSE, 32, 32, ML_ACT_TANH,   0, 0, 0, 0};
+    oa.arch.layers[2] = {ML_LAYER_DENSE, 32,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    oa.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.1, 0.0, 1.0};
+    oa.opt  = {ML_OPT_ADAM, 0.01, 0.0, 10.0};
+    oa.gate = {0.15, 0.30, 0.50, 0.0, 0.05};
+    MlOperatorSpec ob = oa;
+    snprintf(ob.name, sizeof(ob.name), "epoch1_split_dag_b");
+    ob.arch.layers[0] = {ML_LAYER_DENSE, 3, 8, ML_ACT_TANH,   0, 0, 0, 0};
+    ob.arch.layers[1] = {ML_LAYER_DENSE, 8, 1, ML_ACT_LINEAR, 0, 0, 0, 0};
+    ob.arch.n_layers = 2;
+    const int ida = ml_engine_register_operator(oa, false);
+    const int idb = ml_engine_register_operator(ob, false);
+    int ok = (ida >= 0 && idb >= 0 && ml_engine_alloc_generic_pools()) ? 1 : 0;
+    if(!all_ok(ok)) {ml_engine_reset_registry(); return false;}
+
+    if(my_rank == 0) {
+        auto fail = [&](const char *w) {ok = 0; printf("EPOCH1_SPLIT_DAG FAIL %s\n", w);};
+        const int N = 3600;
+        uint64_t rng = 0xD1A6B00C5EEDULL;
+        auto ru = [&rng]() -> double {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+        };
+        std::vector<double> rec((size_t)N * 7);
+        std::vector<uint64_t> keys((size_t)N);
+        for(int i = 0; i < N; i++) {
+            keys[i] = (uint64_t)(i + 1);
+            double *c = rec.data() + (size_t)i * 7;
+            c[0] = 0.8 * ru(); c[1] = 0.8 * ru(); c[2] = 0.8 * ru();
+            const double den = pow(1.0 + c[0]*c[0] + c[1]*c[1] + c[2]*c[2], 1.5);
+            c[3] = -c[0] / den; c[4] = -c[1] / den; c[5] = -c[2] / den; c[6] = 1.0;
+        }
+        if(!ml_engine_stage_samples_host(ida, 0, rec.data(), keys.data(), nullptr, N, false) ||
+           !ml_engine_stage_samples_host(idb, 0, rec.data(), keys.data(), nullptr, N, false)) {fail("stage");}
+        MlDagRequest rq{};
+        rq.topology_epoch = 600ULL; rq.split_seed = 9ULL;
+        rq.total_steps = 2; rq.quantum_steps = 1; rq.warm_start = 0; rq.local_only = 1;
+        rq.meta.phi_scale = 1.0; rq.meta.ood_max_norm = 5.0; rq.meta.valid = 1;
+        for(int d = 0; d < 4; d++) {rq.meta.in_min[d] = -2.0; rq.meta.in_max[d] = 2.0;}
+        for(int d = 0; d < 3; d++) {rq.meta.A_coord[d][d] = 1.0;}
+
+        const int ph = ML_IDLE_PHASE_TIMESTEP;
+        double saved_dur[ML_PHASE_HIST];
+        for(int i = 0; i < ML_PHASE_HIST; i++) {saved_dur[i] = g_phase_dur_ms[ph][i];}
+        const int saved_cnt = g_phase_dur_cnt[ph];
+        const double saved_glob = g_dag_stats.est_step_ms;
+        auto saved_hr = g_deferral_headroom_cb;
+        g_deferral_headroom_cb = nullptr;
+        auto window = [&](double ms) {
+            for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = ms;}
+            g_phase_dur_cnt[ph] = ML_PHASE_HIST;
+        };
+        auto settle = [&]() {
+            if(g_train_space) {g_train_space->fence();}
+            while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
+        };
+        if(g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].count < 1) {g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].record(0.05);}
+        const int gsa = ml_resolve_global_slot(ida, 0), gsb = ml_resolve_global_slot(idb, 0);
+        MlDagSlot &A = g_dag_slots[gsa];
+        MlDagSlot &Bs = g_dag_slots[gsb];
+
+        /* A: FREEZE, then its first (init) chunk: unmeasured multi-block slot -> one block */
+        rq.priority = 5.0;
+        if(ml_engine_dag_submit(ida, 0, rq) == 0ULL) {fail("submit A");}
+        window(50.0);
+        if(!ml_engine_dag_dispatch(ph, false)) {fail("A freeze");}
+        settle();
+        if(!ml_engine_dag_dispatch(ph, false)) {fail("A chunk 1");}
+        settle();
+        if(A.rows_done != ML_TRAIN_ROW_BLOCK || g_dag_train_owner_gslot != gsa || A.steps_done != 0 ||
+           !A.chain_initialized || A.step_rows <= 2 * ML_TRAIN_ROW_BLOCK) {fail("A owns after first chunk");}
+        const int pinned_teams = A.step_teams;
+
+        /* B: FREEZE may run while A owns (it does not touch the gradient rows) */
+        rq.priority = 1.0;
+        if(ml_engine_dag_submit(idb, 0, rq) == 0ULL) {fail("submit B");}
+        A.est_step_ms = 1000.0; /* A refused on cost here so B's FREEZE is the stage that runs */
+        if(!ml_engine_dag_dispatch(ph, false)) {fail("B freeze while A owns");}
+        settle();
+        A.owner_refusals = 0;
+        MlDagSlotStatus sb{};
+        ml_engine_dag_get_slot_status(idb, 0, sb);
+        if(sb.stage_state[ML_DAG_FREEZE] != ML_TASK_DONE) {fail("B freeze state");}
+
+        /* A refused on cost (huge slot estimate) while B's whole step would fit: B must stay refused. */
+        g_dag_stats.est_step_ms = 0.005;
+        const long long drops0 = g_stat_split_step_discards;
+        for(int r = 1; r <= 256 && ok; r++) {
+            A.est_step_ms = 1000.0;
+            const bool d = ml_engine_dag_dispatch(ph, false);
+            settle();
+            ml_engine_dag_get_slot_status(idb, 0, sb);
+            if(r < 256) {
+                if(d || sb.steps_done != 0 || A.rows_done != ML_TRAIN_ROW_BLOCK || g_dag_train_owner_gslot != gsa) {
+                    printf("EPOCH1_SPLIT_DAG FAIL refusal r=%d d=%d b_steps=%d a_rows=%d owner=%d\n", r, d ? 1 : 0,
+                           sb.steps_done, A.rows_done, g_dag_train_owner_gslot);
+                    ok = 0;
+                }
+            } else {
+                /* 256th: A's partial step dropped, rows released, chain still initialized; B's TRAIN runs */
+                if(A.rows_done != 0 || !A.chain_initialized || A.steps_done != 0 || !d ||
+                   !(Bs.rows_done > 0 || sb.steps_done >= 1) || g_stat_split_step_discards != drops0 + 1) {
+                    printf("EPOCH1_SPLIT_DAG FAIL drop at 256 a_rows=%d a_init=%d d=%d b_rows=%d b_steps=%d drops=%lld\n",
+                           A.rows_done, A.chain_initialized ? 1 : 0, d ? 1 : 0, Bs.rows_done, sb.steps_done,
+                           g_stat_split_step_discards - drops0);
+                    ok = 0;
+                }
+            }
+        }
+        /* let B finish its TRAIN (and release the rows) before A resumes */
+        for(int guard = 0; guard < 4096; guard++) {
+            ml_engine_dag_get_slot_status(idb, 0, sb);
+            if(sb.stage_state[ML_DAG_TRAIN_QUANTUM] == ML_TASK_DONE && g_dag_train_owner_gslot != gsb) {break;}
+            A.est_step_ms = 1000.0; A.owner_refusals = 0; A.cost_refusals = 0;
+            if(!ml_engine_dag_dispatch(ph, false)) {fail("B train dispatch"); break;}
+            settle();
+        }
+
+        /* A resumes: one budgeted chunk (no re-init), then explicit dispatch finishes step 1 with the
+         * pinned geometry, then step 2 budgeted. */
+        A.est_step_ms = -1.0;
+        g_dag_stats.est_step_ms = saved_glob;
+        if(!ml_engine_dag_dispatch(ph, false)) {fail("A resume chunk");}
+        settle();
+        if(A.rows_done != ML_TRAIN_ROW_BLOCK || A.step_teams != pinned_teams) {fail("A resume state");}
+        Bs.age_dispatches = 0; A.age_dispatches = 0;
+        if(!ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {fail("A explicit finish");}
+        settle();
+        if(A.steps_done != 1 || A.rows_done != 0 || g_dag_train_owner_gslot != -1) {fail("A step 1 done");}
+        for(int guard = 0; guard < 4096 && A.steps_done < 2; guard++) {
+            A.est_step_ms = -1.0; /* keep A on single-block calibration chunks: exercises many resumes */
+            if(!ml_engine_dag_dispatch(ph, false)) {fail("A step 2 dispatch"); break;}
+            settle();
+        }
+        if(A.steps_done != 2) {fail("A step 2 done");}
+
+        /* unsplit reference at the same geometry from the same cold init */
+        const int p_off = gsa * ML_MAX_ONLINE_PARAMS;
+        MlOperatorSpec spa{};
+        ml_engine_get_operator_spec(ida, spa);
+        const int n_p = (int)spa.arch.n_params;
+        auto hd = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_gen_d_work_params.d_range(p_off, p_off + n_p));
+        const std::vector<double> w_dag(hd.data(), hd.data() + n_p);
+        MlTrainRows tr{};
+        tr.row_begin = 0; tr.row_end = 1 << 30; tr.pinned_teams = pinned_teams;
+        if(ml_engine_train_generic_quantum_device_impl(ida, 0, 1, true, false, true, nullptr, true, 0, &tr) != ML_LAUNCH_OK ||
+           ml_engine_train_generic_quantum_device_impl(ida, 0, 1, false, false, true, nullptr, true, 0, &tr) != ML_LAUNCH_OK) {fail("reference launch");}
+        auto hr = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_gen_d_work_params.d_range(p_off, p_off + n_p));
+        if(memcmp(w_dag.data(), hr.data(), (size_t)n_p * sizeof(double)) != 0) {fail("DAG result != unsplit reference");}
+        printf("EPOCH1_SPLIT_DAG rows=%d teams=%d drops=%lld\n", A.step_rows, pinned_teams, g_stat_split_step_discards);
+
+        g_deferral_headroom_cb = saved_hr;
+        g_dag_stats.est_step_ms = saved_glob;
+        g_phase_dur_cnt[ph] = saved_cnt;
+        for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = saved_dur[i];}
     }
     const bool pass = all_ok(ok);
     ml_engine_release_generic_pools();

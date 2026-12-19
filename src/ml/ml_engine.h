@@ -1348,6 +1348,8 @@ bool ml_engine_self_test_epoch1_quarantine_and_local(MPI_Comm comm);
 bool ml_engine_self_test_epoch1_hermite_boundary(MPI_Comm comm);
 /* Epoch 1 self-test: split optimizer steps (block-chunked gradient) bit-identical to unsplit steps */
 bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm);
+/* Epoch 1 self-test: split steps through the DAG scheduler (ownership, 256-refusal drop, resume, explicit finish) */
+bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm);
 #endif
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
