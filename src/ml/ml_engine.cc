@@ -8333,7 +8333,7 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         /* B: FREEZE may run while A owns (it does not touch the gradient rows) */
         rq.priority = 1.0;
         if(ml_engine_dag_submit(idb, 0, rq) == 0ULL) {fail("submit B");}
-        A.est_step_ms = 1000.0; /* A refused on cost here so B's FREEZE is the stage that runs */
+        A.est_step_ms = 1.0e6; /* A refused on cost here so B's FREEZE is the stage that runs */
         if(!ml_engine_dag_dispatch(ph, false)) {fail("B freeze while A owns");}
         settle();
         A.owner_refusals = 0;
@@ -8341,11 +8341,12 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         ml_engine_dag_get_slot_status(idb, 0, sb);
         if(sb.stage_state[ML_DAG_FREEZE] != ML_TASK_DONE) {fail("B freeze state");}
 
-        /* A refused on cost (huge slot estimate) while B's whole step would fit: B must stay refused. */
+        /* A refused on cost (slot estimate so large that even one row exceeds half the 50 ms window, so the
+         * stale-estimator probe cannot admit it) while B would fit: B must stay refused. */
         g_dag_stats.est_step_ms = 0.005;
         const long long drops0 = g_stat_split_step_discards;
         for(int r = 1; r <= 256 && ok; r++) {
-            A.est_step_ms = 1000.0;
+            A.est_step_ms = 1.0e6;
             const bool d = ml_engine_dag_dispatch(ph, false);
             settle();
             ml_engine_dag_get_slot_status(idb, 0, sb);
@@ -8370,7 +8371,7 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         for(int guard = 0; guard < 4096; guard++) {
             ml_engine_dag_get_slot_status(idb, 0, sb);
             if(sb.stage_state[ML_DAG_TRAIN_QUANTUM] == ML_TASK_DONE && g_dag_train_owner_gslot != gsb) {break;}
-            A.est_step_ms = 1000.0; A.owner_refusals = 0; A.cost_refusals = 0;
+            A.est_step_ms = 1.0e6; A.owner_refusals = 0; A.cost_refusals = 0;
             if(!ml_engine_dag_dispatch(ph, false)) {fail("B train dispatch"); break;}
             settle();
         }
