@@ -53,12 +53,34 @@ void drift_extra_physics_P(int i, integertime tstart, integertime tend, double d
 #ifdef DIVBCLEANING_DEDNER
     double PhiphysVolphys_to_PhicodeVolCode = 1 / All.cf_a3inv; // for mass-based phi fluxes (otherwise coefficient is 1)
     double dtphi_code = (PhiphysVolphys_to_PhicodeVolCode) * cell[i].DtPhi;
+#ifdef SELFGRAVITY_OFF
+    /* Advance the frozen source and damping together. Here the damping rate
+     * is independent of phi, so an intermediate neighbor prediction need not
+     * change the solution when the force is evaluated. */
+    const double damping_rate = Get_Gas_PhiField_DampingTimeInv_P(i, pp, cell);
+    const double x = dt_entr * damping_rate;
+    if(x > 0) {
+        double decay, source_time;
+        if(x < 1) {
+            const double loss = -expm1(-x);
+            decay = 1 - loss;
+            source_time = dt_entr * (loss / x);
+        } else {
+            decay = exp(-x);
+            source_time = (1 - decay) / damping_rate;
+        }
+        cell[i].PhiPred = cell[i].PhiPred * decay + dtphi_code * source_time;
+    } else {
+        cell[i].PhiPred += dtphi_code * dt_entr;
+    }
+#else
     cell[i].PhiPred += dtphi_code  * dt_entr;
     double t_damp = Get_Gas_PhiField_DampingTimeInv_P(i, pp, cell);
     if((t_damp>0) && (!isnan(t_damp)))
     {
         cell[i].PhiPred *= exp( -dt_entr * t_damp );
     }
+#endif
 #endif
 #ifdef MHD_ALTERNATIVE_LEAPFROG_SCHEME
     cell[i].B = cell[i].BPred;
