@@ -1175,6 +1175,43 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(const struct Input_vec_Rieman
         if((P_M > 0)&&(!isnan(P_M)))
         {
             /* alright, we have a valid solution! we can now compute the HLLD fluxes */
+#if defined(HYDRO_MESHLESS_FINITE_MASS)
+            const double dL = S_L - S_M, dR = S_R - S_M;
+            const double degeneracy = SMALL_NUMBER * P_M;
+            if(0.5*Bx2 >= degeneracy && dL < 0 && dR > 0
+               && rho_wt_L*dL - Bx2 >= degeneracy && rho_wt_R*dR - Bx2 >= degeneracy)
+            {
+                /* At the contact, combine the tangential characteristics before forming the
+                 * star-star state. On each side, rho_star*(S-S_M)^2-Bx^2 factors into the
+                 * product of the sum and difference of the fast and Alfven wave offsets.
+                 * The small factor cancels in sqrt(rho_star)*v_t^* +/- sign(Bx)*B_t^*. */
+                const double aL = sqrt(rho_wt_L / dL), aR = sqrt(rho_wt_R / dR);
+                const double sign_Bx = (Bx < 0) ? -1.0 : 1.0;
+                const double inv_sum = 1 / (aL + aR);
+                const double bL = sign_Bx * (1 + (S_M-vxL) / (dL-fabs(Bx)/aL));
+                const double bR = sign_Bx * (1 + (S_M-vxR) / (dR+fabs(Bx)/aR));
+                U_ss.v[0] = S_M;
+                U_ss.B[0] = Bx;
+                for(k=1;k<3;k++)
+                {
+                    const double cL = aL*Riemann_vec.L.v[k] - bL*B_L[k];
+                    const double cR = aR*Riemann_vec.R.v[k] + bR*B_R[k];
+                    U_ss.v[k] = (cL+cR)*inv_sum;
+                    U_ss.B[k] = sign_Bx*(aL*cR-aR*cL)*inv_sum;
+                    Riemann_out->Fluxes.v[k] = -Bx*U_ss.B[k];
+                    Riemann_out->Fluxes.B[k] = -Bx*U_ss.v[k];
+                }
+                /* Evaluate F(U**) - S_M U** directly. The Rankine-Hugoniot sum
+                 * otherwise subtracts divergent star energies when the waves coalesce. */
+                Riemann_out->Fluxes.rho = 0;
+                Riemann_out->Fluxes.v[0] = P_M-Bx2;
+                Riemann_out->Fluxes.p = P_M*S_M-Bx*dot(U_ss.v, U_ss.B);
+                face_magnetic_pressure = 0.5 * U_ss.B.norm_sq();
+#ifdef SAVE_FACE_VFIELD
+                face_velocity = U_ss.v;
+#endif
+            } else
+#endif
             if(v_frame <= S_M)
             {
                 /* v_frame <= S_M : we're in the left fan */
