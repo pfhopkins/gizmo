@@ -75,6 +75,8 @@ int source_reach_map_can_build_now(void);
 void source_reach_map_gate_apply(const long long *vote_all, int symmetric);
 /* Bring the map to the current time; outside parallel regions, before a walk that uses it. */
 void source_reach_map_prepare(void);
+/* Collective after step control has agreed on the existing rebuild flags. */
+void source_reach_map_preflight_decay();
 
 /* The query's own top leaf for the map: the leaf of this rank whose cube at the build holds pos, or -1 (no verdict). */
 int  source_reach_map_query_leaf(const double pos[3]);
@@ -111,14 +113,8 @@ struct SourceReachSplitPrep {
     std::vector<SourceReachFallbackCluster> fb_l2;
 };
 
-/* Read-only host snapshot consumed by the GPU sender.  The pointed-to storage is
- * owned by the source-reach map and remains valid until the next map rebuild or
- * release.  Keeping this interface host-only is intentional: the GPU TU uploads
- * these POD ranges into its persistent mirrors. */
-struct SourceReachReverseSpan {
-    int own_slot, first, count;  /* active range in level 2 */
-};
-
+/* Read-only sender snapshot. SRM owns all ranges until invalidation or rebuild.
+ * The receive range lives in device memory when recv_on_device is true. */
 struct SourceReachDeviceSnapshot {
     struct TopWalkNode {
         double center[3];
@@ -148,9 +144,7 @@ struct SourceReachDeviceSnapshot {
     int n_leaf_to_own_slot;
     const ReachEntry *recv;
     int64_t n_recv;
-    const SourceReachReverseSpan *reverse_spans;
-    const SourceReachFallbackCluster *reverse_l1, *reverse_l2;
-    int n_reverse_spans, n_reverse_l1, n_reverse_l2;
+    bool recv_on_device;
     const SourceReachRemoteLeafPrep *remote;
     const int *fallback_leaves;
     int fallback_count;

@@ -508,6 +508,7 @@ int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           double j_radius_scale, double safety_factor,
                           struct gx_walk_export_device_result *out, bool queries_device,
                           struct gx_export_envelope_t *send_window = nullptr, size_t window_records = 0);
+void gx_sender_invalidate_srm_recv();
 void gx_device_sender_result_release(struct gx_walk_export_device_result *out);
 struct gx_candidate_row {
     const struct gx_export_envelope_t *envelope;

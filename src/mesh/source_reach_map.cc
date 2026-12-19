@@ -37,6 +37,7 @@
 #include "../gravity/gpu_gravity_tree.h"  /* host AoS lease for the node-array fallbacks */
 #include "../system/gpu_particles_arena.h" /* gizmo_gpu_memory_is_host_coherent */
 #include "source_reach_map.h"
+#include "gpu_neighbor_list.h"      /* gx_sender_invalidate_srm_recv */
 
 namespace {
 
@@ -147,9 +148,6 @@ struct SplitPrepCache {
     int valid = 0;
 };
 SplitPrepCache g_split_prep_cache;
-std::vector<SourceReachReverseSpan> g_reverse_spans;
-std::vector<SourceReachFallbackCluster> g_reverse_l1, g_reverse_l2;
-bool g_reverse_built = false;
 
 /* Room the lists leave for a member's radius to rise other than by drift (the density update sets a new one at the time of the
  * build): a member is listed as if its radius were this factor larger, so a rise within it keeps the map valid.  Larger lists
@@ -2200,14 +2198,11 @@ void srm_exchange_device(const SourceReachEntry *outgoing, SourceReachEntry *inc
 
 void release_all(void)
 {
-    std::vector<SourceReachReverseSpan>().swap(g_reverse_spans);
-    std::vector<SourceReachFallbackCluster>().swap(g_reverse_l1);
-    std::vector<SourceReachFallbackCluster>().swap(g_reverse_l2);
-    g_reverse_built = false;
     g_valid = 0;
     g_build_hmax_gen = -1;
     __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
     std::vector<SourceReachEntry>().swap(g_recv);
+    gx_sender_invalidate_srm_recv();
     g_device_receive.release();
     g_recv_host_ready.store(true, std::memory_order_relaxed);
     std::vector<OwnLeaf>().swap(g_own);
@@ -2258,9 +2253,9 @@ void build_now(int usable)
     } wire_cleanup;
     g_valid = 0;
     g_now_ti = -1;
+    gx_sender_invalidate_srm_recv();
     g_device_receive.release();
     g_recv_host_ready.store(true, std::memory_order_relaxed);
-    g_reverse_built = false;
     const double t_call = MPI_Wtime();
     const double t_wall0 = wall_seconds();
     double t_lists_start = 0.0, t_device_attempt = 0.0;
@@ -2599,7 +2594,7 @@ void build_now(int usable)
             if(t < 0 || t >= NTopleaves || g_stale[(size_t) t]) {continue;}
             /* Mark permanent fan-out exclusion on node bound without inflating g_stale_count
              * (which drives the post-density 5% refresh trigger for newly drifted/widened leaves). */
-            g_stale[(size_t) t] = 1;
+            g_stale[(size_t) t] = (unsigned char) 2;
         }
         if(ThisTask == 0) {printf("source-reach map: %lld top leaves left on the node bound (lists to more than %lld leaves)\n", ab_total, SRM_BUILD_MAX_DESTS_PER_LEAF); fflush(stdout);}
     }
@@ -2823,11 +2818,20 @@ void build_now(int usable)
 } /* namespace */
 
 /* a tree build starts here, or the tree is freed: only a completed build or moment refresh re-arms the deferred build */
-void source_reach_map_invalidate(void) {g_valid = 0; g_build_gen++; g_split_prep_cache.valid = 0; g_tree_ti = -1; g_t_tree0 = MPI_Wtime();}
+void source_reach_map_invalidate(void)
+{
+    gx_sender_invalidate_srm_recv();
+    g_valid = 0;
+    g_build_gen++;
+    g_split_prep_cache.valid = 0;
+    g_tree_ti = -1;
+    g_t_tree0 = MPI_Wtime();
+}
 
 
 void source_reach_map_build(int usable)
 {
+    gx_sender_invalidate_srm_recv();
     g_valid = 0;
     g_now_ti = -1;
     const double t_call = MPI_Wtime();
@@ -2872,6 +2876,10 @@ void source_reach_map_build(int usable)
                         g_E_nogain = 0.0;
                         if(ThisTask == 0) {printf("source-reach map: off (cost %g s per tree > twice the tree build %g s, unmeasured baseline)\n", g_B_all, g_tb_all); fflush(stdout);}
                     }
+                } else if(g_off_vol_censored && g_B_all <= DMAX(0.25 * g_tb_all, 0.05) && g_B_all < 0.15) {
+                    /* The probe stopped on volume, so its rate cannot price the flood.
+                     * Keep the map while the cost of preventing that flood is low. */
+                    g_vol_censored_nogain_trees = 0;
                 } else if(!(saved > g_B_all) && !skip_once) {
                     if(g_off_vol_censored) {
                         g_vol_censored_nogain_trees++;
@@ -3103,11 +3111,13 @@ void source_reach_map_measure_decay(const long long *a, const char *caller,
         tree_cost = g_tb_warm;
     }
     const double rebuild_cost = tree_cost + std::max(g_B_all, 0.0);
-    if(sample.debt > rebuild_cost) {
+    const bool rapid_decay = (current.fresh_time > 0.10 && current.fresh_time > 3.0 * allowed &&
+                              sample.debt > 0.5 * rebuild_cost);
+    if(sample.debt > rebuild_cost || rapid_decay) {
         TreeReconstructFlag = 1;
         if(ThisTask == 0) {
-            printf("source-reach map: tree rebuild requested (map decay %g s > tree + map build %g s)\n",
-                   sample.debt, rebuild_cost);
+            printf("source-reach map: tree rebuild requested (%s, debt %g s, tree + map build %g s)\n",
+                   rapid_decay ? "rapid map decay" : "map decay", sample.debt, rebuild_cost);
             fflush(stdout);
         }
         sample.debt = 0;
@@ -3214,6 +3224,109 @@ static bool source_reach_build_clusters(std::vector<SourceReachFallbackCluster> 
     return true;
 }
 
+/* Coverage certificate for split prep, including unordered bounds. */
+KOKKOS_INLINE_FUNCTION
+static bool srm_coverage_failed(unsigned char stale, double widen, double growth,
+                                float widen_allowed, float growth_allowed)
+{
+    return stale || !(widen <= (double)widen_allowed) || !(growth <= (double)growth_allowed);
+}
+
+KOKKOS_INLINE_FUNCTION
+static bool srm_preflight_decayed(unsigned char stale, double widen, double growth,
+                                 float widen_allowed, float growth_allowed)
+{
+    return stale != 2 && (stale == 1 || widen > widen_allowed || growth > growth_allowed);
+}
+
+struct SrmPreflightLeaf {
+    int node;
+    float widen_allowed, growth_allowed;
+    unsigned char stale;
+};
+
+static int srm_count_decayed_leaves(double drift)
+{
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    const bool aos_stale = gpu_gravity_tree_host_aos_stale();
+    if(aos_stale) {
+        ForcePublishedGpuTree tree{};
+        const size_t bytes = (size_t) NTopleaves * sizeof(SrmPreflightLeaf);
+        if(force_tree_published_gpu_view(tree) && tree.nodes && tree.local_nodes >= NTopnodes &&
+           gizmo_gpu_let_hbm_fits(bytes)) {
+            try {
+                std::vector<SrmPreflightLeaf> leaves(NTopleaves);
+                for(int t = 0; t < NTopleaves; ++t) {
+                    const int node = DomainNodeIndex[t] - tree.node_base;
+                    if(node < 0 || node >= NTopnodes) {return -1;}
+                    leaves[t] = {node, g_widen_allowed[t], g_growth_allowed[t], g_stale[t]};
+                }
+                using Exec = Kokkos::DefaultExecutionSpace;
+                Kokkos::View<SrmPreflightLeaf *, GIZMO_KOKKOS_DEVICE_SPACE> input(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "srm_preflight_leaves"), NTopleaves);
+                Kokkos::deep_copy(input, SrmHostView<const SrmPreflightLeaf>(leaves.data(), NTopleaves));
+                const auto vmax = tree.nodes->vmax, divvmax = tree.nodes->divVmax;
+                int failed = 0;
+                Kokkos::parallel_reduce("srm_preflight_decay", Kokkos::RangePolicy<Exec>(0, NTopleaves),
+                    KOKKOS_LAMBDA(int t, int &sum) {
+                        const auto leaf = input(t);
+                        sum += srm_preflight_decayed(leaf.stale, TREE_NODE_WIDENING_DELTA(vmax[leaf.node], drift),
+                                                   (double)divvmax[leaf.node] * drift,
+                                                   leaf.widen_allowed, leaf.growth_allowed);
+                    }, failed);
+                return failed;
+            } catch(...) {
+                try {Kokkos::fence("srm_preflight_recover");} catch(...) {
+                    gizmo_fatal_fast_exit(90009201, "SRM preflight recovery fence failed");
+                }
+                (void) gizmo_gpu_check_last_error("srm_preflight_recover", NTopleaves, -1, false);
+                return -1;
+            }
+        }
+    }
+    if(!hv && (aos_stale || !Extnodes)) {return -1;}
+    int failed = 0;
+    for(int t = 0; t < NTopleaves; ++t) {
+        const int node = DomainNodeIndex[t];
+        double vmax, divvmax;
+        if(hv && node >= hv->tree_base && node - hv->tree_base < hv->num_nodes) {
+            const auto &leaf = hv->nodes[node - hv->tree_base];
+            vmax = leaf.vmax;
+            divvmax = leaf.divVmax;
+        } else {
+            if(aos_stale || !Extnodes) {return -1;}
+            vmax = Extnodes[node].vmax;
+            divvmax = Extnodes[node].divVmax;
+        }
+        failed += srm_preflight_decayed(g_stale[t], TREE_NODE_WIDENING_DELTA(vmax, drift), divvmax * drift,
+                                      g_widen_allowed[t], g_growth_allowed[t]);
+    }
+    return failed;
+}
+
+void source_reach_map_preflight_decay()
+{
+    constexpr int min_failed = 4096;
+    const long long min_activity = std::max(4096LL, (All.TotNumPart + 399) / 400);
+    if(!g_valid || !g_map_this_tree || TreeReconstructFlag || All.Ti_Current <= g_build_ti ||
+       GlobNumForceUpdate < min_activity || NTopleaves < min_failed) {return;}
+
+    const double drift = get_drift_factor_undilated(g_build_ti, All.Ti_Current);
+    const int local = srm_count_decayed_leaves(drift);
+    int failed = local;
+    if(NTask > 1) {MPI_Allreduce(&local, &failed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);}
+    /* Isolated failures already use conservative node bounds. Preempt discovery
+     * only for broad decay, on the scale of the split sender's fallback budget. */
+    if(failed >= min_failed && 10LL * failed >= NTopleaves) {
+        TreeReconstructFlag = 1;
+        if(ThisTask == 0) {
+            printf("source-reach map: preflight tree rebuild requested (%d/%d leaves decayed, drift %.6g, lifetime %.6g)\n",
+                   failed, NTopleaves, drift, g_lifetime_drift);
+            fflush(stdout);
+        }
+    }
+}
+
 void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int type_mask, double j_reach_scale)
 {
     prep.valid = 0;
@@ -3247,8 +3360,8 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
             }
         } catch(const std::bad_alloc &) {}
     }
-    /* Without the host view the threaded per-leaf pass below reads the node arrays: lease them here. */
-    if(!hv && !gpu_gravity_tree_ensure_host_aos("source_reach_map_split_prep")) {return;}
+    /* Split prep can read a compact snapshot or current host nodes. */
+    if(!hv && (gpu_gravity_tree_host_aos_stale() || !Nodes || !Extnodes)) {return;}
     const integertime ti_now = All.Ti_Current;
     /* Single-source-of-truth per-leaf read-only bound prediction and fallback eligibility predicate. */
     auto eval_leaf = [&](int leaf, integertime &last_ti, double &last_dt_widen) -> bool {
@@ -3266,8 +3379,8 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
         rp.half_len = 0.5 * leaf_len;
         rp.widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
         rp.growth = leaf_divvmax * g_now_drift;
-        const unsigned char fb = (g_stale[leaf] || !(rp.widen <= (double) g_widen_allowed[leaf]) ||
-                                  !(rp.growth <= (double) g_growth_allowed[leaf])) ? (unsigned char) 1 : (unsigned char) 0;
+        const bool fb = srm_coverage_failed(g_stale[leaf], rp.widen, rp.growth,
+                                            g_widen_allowed[leaf], g_growth_allowed[leaf]);
         rp.fallback = fb;
         return fb && rp.node_h > 0.0;
     };
@@ -3383,7 +3496,6 @@ const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_ma
     {
         return g_split_prep_cache.prep;
     }
-    g_reverse_built = false;
     source_reach_map_build_split_prep(g_split_prep_cache.prep, type_mask, j_reach_scale);
     g_split_prep_cache.build_gen     = g_build_gen;
     g_split_prep_cache.stale_epoch   = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
@@ -3393,109 +3505,6 @@ const SourceReachSplitPrep &source_reach_map_get_split_prep(unsigned int type_ma
     g_split_prep_cache.j_reach_scale = j_reach_scale;
     g_split_prep_cache.valid         = g_split_prep_cache.prep.valid;
     return g_split_prep_cache.prep;
-}
-
-/* Entries are already sorted by remote Peano leaf. Cluster contiguous ranges
- * in that order and retain the original entry predicate at the bottom. Covers
- * live in unwrapped coordinates. Taking the periodic image of their union
- * also covers children that cross a seam, including covers wider than a box. */
-static void source_reach_build_reverse_index(const SourceReachSplitPrep &prep)
-{
-    g_reverse_built = true;
-    g_reverse_spans.clear(); g_reverse_l1.clear(); g_reverse_l2.clear();
-#if !(defined(BOX_SHEARING) && BOX_SHEARING > 1)
-    constexpr size_t budget = 4u << 20;
-    constexpr int fanout = SOURCE_REACH_FB_CLUSTER_FANOUT;
-    size_t bytes = 0, nspan = 0, nl1 = 0, nl2 = 0;
-    auto groups = [](long long n) {return (n + fanout - 1) / fanout;};
-    try {
-        for(const auto &own : g_own) {
-            const auto n = own.recv_end - own.recv_first;
-            if(n <= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {continue;}
-            const size_t a = groups(n), b = groups(a);
-            const size_t extra = sizeof(SourceReachReverseSpan) + (a + b) * sizeof(SourceReachFallbackCluster);
-            if(extra > budget - bytes) {break;}
-            bytes += extra;
-            ++nspan; nl1 += a; nl2 += b;
-        }
-        if(nspan == 0) {return;}
-        /* Release previous capacities before growing to keep the peak bounded. */
-        if(nspan > g_reverse_spans.capacity() || nl1 > g_reverse_l1.capacity() || nl2 > g_reverse_l2.capacity()) {
-            std::vector<SourceReachReverseSpan>().swap(g_reverse_spans);
-            std::vector<SourceReachFallbackCluster>().swap(g_reverse_l1);
-            std::vector<SourceReachFallbackCluster>().swap(g_reverse_l2);
-            g_reverse_spans.reserve(nspan); g_reverse_l1.reserve(nl1); g_reverse_l2.reserve(nl2);
-        }
-        auto entry_bounds = [&](int i, int d, double &lo, double &hi) {
-            const auto &e = g_recv[i];
-            const auto &rp = prep.remote[e.t_leaf];
-            double reach = -1.0;
-            for(int t = 0; t < 6; ++t) {
-                if(prep.type_mask & (1u << t)) {reach = std::max(reach, (double)e.reach[t]);}
-            }
-            const double grown = grown_radius(reach, rp.growth);
-            if(reach < 0.0 || rp.fallback || !(rp.node_h > 0.0)) {
-                lo = hi = rp.center[d];
-            } else if(!(grown >= 0.0)) {
-                lo = rp.center[d] - (rp.half_len + rp.node_h);
-                hi = rp.center[d] + (rp.half_len + rp.node_h);
-            } else {
-                const double center = rp.center[d] + 0.5 * ((double)e.lo[d] + (double)e.hi[d]);
-                double half = 0.5 * ((double)e.hi[d] - (double)e.lo[d]) + rp.widen;
-                half += 1.e-12 * (fabs(rp.center[d]) + half);
-                const double expanded = half + prep.j_reach_scale * grown;
-                lo = center - expanded;
-                hi = center + expanded;
-            }
-        };
-        auto add_cover = [](auto &level, int first, int count, auto bounds) {
-            SourceReachFallbackCluster c{};
-            c.first = first;
-            c.count = count;
-            for(int d = 0; d < 3; ++d) {
-                double lo = INFINITY, hi = -INFINITY;
-                for(int k = first; k < first + count; ++k) {
-                    double a, b;
-                    bounds(k, d, a, b);
-                    if(!std::isfinite(a) || !std::isfinite(b) || a > b) {
-                        /* An unbounded child opens this entire cover. */
-                        c.half_ext[0] = -1.0;
-                        level.push_back(c);
-                        return;
-                    }
-                    lo = std::min(lo, a);
-                    hi = std::max(hi, b);
-                }
-                c.center[d] = lo + 0.5 * (hi - lo);
-                const double half = std::max(c.center[d] - lo, hi - c.center[d]);
-                c.half_ext[d] = nextafter(half + 1.e-12 * (fabs(lo) + fabs(hi) + half), INFINITY);
-            }
-            level.push_back(c);
-        };
-        auto child_bounds = [&](int i, int d, double &lo, double &hi) {
-            const auto &c = g_reverse_l1[i];
-            lo = c.half_ext[0] < 0.0 ? -INFINITY : c.center[d] - c.half_ext[d];
-            hi = c.half_ext[0] < 0.0 ? INFINITY : c.center[d] + c.half_ext[d];
-        };
-        for(size_t slot = 0; slot < g_own.size() && g_reverse_spans.size() < nspan; ++slot) {
-            const auto &own = g_own[slot];
-            if(own.recv_end - own.recv_first <= SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {continue;}
-            const int low = (int)g_reverse_l1.size(), high = (int)g_reverse_l2.size();
-            for(int i = (int)own.recv_first; i < own.recv_end; i += fanout) {
-                add_cover(g_reverse_l1, i, (int)std::min<long long>(fanout, own.recv_end - i), entry_bounds);
-            }
-            const int end = (int)g_reverse_l1.size();
-            for(int i = low; i < end; i += fanout) {
-                add_cover(g_reverse_l2, i, std::min(fanout, end - i), child_bounds);
-            }
-            g_reverse_spans.push_back({(int)slot, high, (int)g_reverse_l2.size() - high});
-        }
-    } catch(const std::bad_alloc &) {
-        g_reverse_spans.clear(); g_reverse_l1.clear(); g_reverse_l2.clear();
-    }
-#else
-    (void)prep;
-#endif
 }
 
 bool srm_device_recv_view(SourceReachDeviceRecvView &out)
@@ -3515,22 +3524,17 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
     source_reach_map_prepare();
     if(!source_reach_map_split_prep_is_cached(type_mask, j_reach_scale)) {return 0;}
     const SourceReachSplitPrep &prep = source_reach_map_get_split_prep(type_mask, j_reach_scale);
-    if(!prep.valid || (int) prep.remote.size() != NTopleaves || !srm_ensure_host_recv()) {return 0;}
+    if(!prep.valid || (int) prep.remote.size() != NTopleaves) {return 0;}
     out->top_walk = reinterpret_cast<const SourceReachDeviceSnapshot::TopWalkNode *>(g_top_walk.data());
     out->n_top_walk = (int) g_top_walk.size();
     out->own = reinterpret_cast<const SourceReachDeviceSnapshot::OwnLeaf *>(g_own.data());
     out->n_own = (int) g_own.size();
     out->leaf_to_own_slot = g_leaf_to_own_slot.data();
     out->n_leaf_to_own_slot = (int) g_leaf_to_own_slot.size();
-    out->recv = reinterpret_cast<const SourceReachDeviceSnapshot::ReachEntry *>(g_recv.data());
-    out->n_recv = (int64_t) g_recv.size();
-    if(!g_reverse_built) {source_reach_build_reverse_index(prep);}
-    out->reverse_spans = g_reverse_spans.data();
-    out->reverse_l1 = g_reverse_l1.data();
-    out->reverse_l2 = g_reverse_l2.data();
-    out->n_reverse_spans = (int)g_reverse_spans.size();
-    out->n_reverse_l1 = (int)g_reverse_l1.size();
-    out->n_reverse_l2 = (int)g_reverse_l2.size();
+    SourceReachDeviceRecvView device_recv{};
+    out->recv_on_device = srm_device_recv_view(device_recv);
+    out->recv = out->recv_on_device ? device_recv.entries : g_recv.data();
+    out->n_recv = out->recv_on_device ? device_recv.n_entries : (int64_t)g_recv.size();
     out->remote = prep.remote.data();
     out->fallback_leaves = prep.fallback_leaves.empty() ? nullptr : prep.fallback_leaves.data();
     out->fallback_count = (int) prep.fallback_leaves.size();
@@ -3570,7 +3574,10 @@ bool source_reach_map_own_leaf_has_active_recv(int leaf, const SourceReachSplitP
     const OwnLeaf &own = g_own[(size_t)slot];
     const long long linear_work = own.recv_end - own.recv_first
         + (prep.fb_l2.empty() ? (long long)prep.fallback_leaves.size() : 0LL);
-    if(linear_work > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK || !srm_ensure_host_recv()) {return true;}
+    if(linear_work > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {return true;}
+    /* An occupied device row passes this host prefilter. The sender evaluates
+     * its exact entry predicates in HBM. An empty row needs no payload. */
+    if(g_device_receive.offsets) {return own.recv_first != own.recv_end;}
     for(long long idx = own.recv_first; idx < own.recv_end; idx++) {
         const SourceReachEntry &e = g_recv[(size_t)idx];
         if(e.t_leaf < 0 || e.t_leaf >= (int)prep.remote.size()) {return true;}
@@ -3671,7 +3678,9 @@ void source_reach_map_collect_j_side(const SourceReachSplitPrep &prep, int query
 int source_reach_map_mark_stale(int leaf)
 {
     if(leaf < 0 || leaf >= (int) g_stale.size()) {return 0;}
-    if(__atomic_exchange_n(&g_stale[leaf], (unsigned char) 1, __ATOMIC_RELAXED) == 0) {
+    unsigned char expected = 0;
+    if(__atomic_compare_exchange_n(&g_stale[leaf], &expected, (unsigned char) 1, false,
+                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
         __atomic_fetch_add(&g_stale_count, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_stale_epoch, (uint64_t) 1, __ATOMIC_RELEASE);
         return 1;
@@ -3681,7 +3690,7 @@ int source_reach_map_mark_stale(int leaf)
 
 int source_reach_map_is_stale(int leaf)
 {
-    return (leaf >= 0 && leaf < (int) g_stale.size()) ? (int) __atomic_load_n(&g_stale[leaf], __ATOMIC_RELAXED) : 0;
+    return leaf >= 0 && leaf < (int) g_stale.size() && __atomic_load_n(&g_stale[leaf], __ATOMIC_RELAXED) != 0;
 }
 
 int source_reach_map_tests_members(void)
@@ -3726,6 +3735,8 @@ SourceReachCoverage source_reach_map_coverage()
 void source_reach_map_release()
 {
     release_all();
+    g_build_gen++;
+    g_split_prep_cache.valid = 0;
     g_srm_device_outgoing.release();
     g_srm_device_incoming.release();
 }

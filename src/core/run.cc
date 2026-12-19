@@ -604,6 +604,8 @@ void run(void)
             }
         }
 #endif
+        /* Rebuild requests are rank-uniform here, and discovery has yet to run. */
+        if(!DomainReconstructFlag && !domain_cadence_reached) {source_reach_map_preflight_decay();}
 #ifdef RANDOMIZE_GRAVTREE
         /* The randomization is a change of the domain frame: it moves DomainCorner and DomainLen,
          * and DomainFac with them, and those are what turn a position into a Peano key and place
