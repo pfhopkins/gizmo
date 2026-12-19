@@ -300,7 +300,8 @@ AgsNvtInversion ags_invert_nvt_for_faces(const double sym6[6], double h, double 
     {
         result.status = 2; result.cn_final = result.cn_expansion;
         PRINT_WARNING("AGS NV_T inversion could not be conditioned after %d diagonal-load steps "
-                      "(raw trace=%g); storing best-effort regularized inverse. The CBE/DMGrad "
+                      "(raw trace=%g); storing the last regularized inverse (zero if the moment was "
+                      "never invertible, e.g. non-finite). The CBE/DMGrad "
                       "faces for this particle are degraded -- check its neighbor count.",
                       MAXIT, trace_initial);
     }
