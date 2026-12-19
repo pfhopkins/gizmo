@@ -4460,6 +4460,13 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                         cand_q_steps = std::min(cand_q_steps, cold_phase_or_est ? 1 : fit_steps);
                         whole = true;
                     }
+                } else if(cand.rows_done == 0 && cand.est_row_ms > 0.0 &&
+                          cand.est_row_ms * (double)rows + ML_TRAIN_UPDATE_RESERVE_MS <= q_hard_ms) {
+                    /* A multi-block step with no whole-step measurement whose per-row price (overhead
+                     * included) fits the hard cap runs as one whole step, which measures the whole-step
+                     * cost so later quanta can pack whole steps again. */
+                    cand_q_steps = 1;
+                    whole = true;
                 }
                 if(!whole) {
                     const int  rem_rows = rows - cand.rows_done;
