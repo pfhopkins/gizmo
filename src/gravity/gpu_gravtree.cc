@@ -2829,6 +2829,9 @@ static_assert(sizeof(gpu_grav_member_sums_t) == sizeof(gpu_grav_member_sums_with
 /* Production cooperative row. Both the kernel and the launcher use these dimensions. */
 static constexpr int GRAV_COOP_TEAM = 64;
 static constexpr int GRAV_COOP_FRONTIER_PER_LANE = 4;
+#if defined(KOKKOS_ENABLE_CUDA)
+static constexpr int GRAV_COOP_CUDA_FRONTIER_PER_LANE = 8;
+#endif
 static constexpr int GRAV_COOP_CHUNK = 128;
 static constexpr int GRAV_COOP_STEPS = 32;
 
@@ -3070,9 +3073,14 @@ struct GpuGravPacketWalk {
     static constexpr int PEND_SF_CAP = 8;
     using MaskWord = std::conditional_t<compact, unsigned char, device_packet_mask_word_t>;
     using Open = std::conditional_t<compact, gpu_grav_member_inputs_t, gpu_grav_open_inputs_t>;
-    static constexpr auto compact_plan = gpu_grav_packet_scratch_plan<MaskWord>(
-        Policy::packet_size, 1, GRAV_COOP_TEAM, GRAV_COOP_TEAM * GRAV_COOP_FRONTIER_PER_LANE,
+    template <int FrontierPerLane>
+    static constexpr auto compact_plan_for = gpu_grav_packet_scratch_plan<MaskWord>(
+        Policy::packet_size, 1, GRAV_COOP_TEAM, GRAV_COOP_TEAM * FrontierPerLane,
         GRAV_COOP_CHUNK, Policy::local_stack, true, true, true, PEND_SF_CAP);
+    static constexpr auto compact_plan = compact_plan_for<GRAV_COOP_FRONTIER_PER_LANE>;
+#if defined(KOKKOS_ENABLE_CUDA)
+    static constexpr auto compact_wide_plan = compact_plan_for<GRAV_COOP_CUDA_FRONTIER_PER_LANE>;
+#endif
 
 
     KOKKOS_INLINE_FUNCTION static const gpu_grav_open_inputs_t &open_at(const Open *inputs, int member)
@@ -3104,7 +3112,11 @@ struct GpuGravPacketWalk {
     KOKKOS_INLINE_FUNCTION DevicePacketTraversal<Policy::local_stack, MaskWord> device_traversal() const
     {
         if constexpr (compact) {
+#if defined(KOKKOS_ENABLE_CUDA)
+            return {GRAV_COOP_TEAM, GRAV_COOP_STEPS, traversal.frontier_cap, GRAV_COOP_CHUNK, 1};
+#else
             return {GRAV_COOP_TEAM, GRAV_COOP_STEPS, GRAV_COOP_TEAM * GRAV_COOP_FRONTIER_PER_LANE, GRAV_COOP_CHUNK, 1};
+#endif
         }
         auto trav = traversal;
         if constexpr (launch_lanes <= DEVICE_PACKET_MASK_BITS) {trav.mask_words = 1;}
@@ -3230,7 +3242,13 @@ struct GpuGravPacketWalk {
         const int first = p * width;
         const int q_eff = (n_cand - first < width) ? (n_cand - first) : width;
         const int t = team.team_rank();
+#if defined(KOKKOS_ENABLE_CUDA)
+        const auto plan = compact ?
+            (trav.frontier_cap == GRAV_COOP_TEAM * GRAV_COOP_CUDA_FRONTIER_PER_LANE
+                ? compact_wide_plan : compact_plan) : this->plan;
+#else
         const auto plan = compact ? compact_plan : this->plan;
+#endif
         char *scratch = (char *) team.team_scratch(0).get_shmem(plan.bytes);
         auto *member_inputs = (gpu_grav_member_inputs_t *) (scratch + plan.member_inputs);
         Open *open = (Open *) (scratch + (compact ? plan.member_inputs : plan.open_inputs));
@@ -3691,8 +3709,12 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy, IsS3> &f, const 
         f.traversal.mask_words   = device_packet_mask_words(f.q_dev);
         using Walk = GpuGravPacketWalk<Policy, IsS3>;
         if constexpr (Walk::compact) {
-            if(row_effective != 0 || team != GRAV_COOP_TEAM || r.frontier_mul != 4) {return 1;}
-            f.plan = Walk::compact_plan;
+            if(row_effective != 0 || team != GRAV_COOP_TEAM) {return 1;}
+            if(r.frontier_mul == GRAV_COOP_FRONTIER_PER_LANE) {f.plan = Walk::compact_plan;}
+#if defined(KOKKOS_ENABLE_CUDA)
+            else if(r.frontier_mul == GRAV_COOP_CUDA_FRONTIER_PER_LANE) {f.plan = Walk::compact_wide_plan;}
+#endif
+            else {return 1;}
         } else {
             f.plan = gpu_grav_packet_scratch_plan<typename Walk::MaskWord>(
                 f.q_dev, f.traversal.mask_words, team, f.traversal.frontier_cap, f.traversal.chunk_cap,
@@ -3725,13 +3747,21 @@ static int gpu_grav_packet_launch(GpuGravPacketWalk<Policy, IsS3> &f, const char
                                   struct gpu_grav_packet_shape_t *shape_out)
 {
     if constexpr (Policy::team_evaluates) {
-        /* The flavour for a team wider than its packet is taken only where the criterion gives
-         * every target a whole team, so this is the cooperative row.  ONE attempt, at the row the
-         * criterion chose. There is deliberately no step-down to a narrower cooperative team: a
-         * partial team is the shape that was measured to lose, so a backend that cannot launch
-         * the full one takes the ordinary device schedule instead. */
+        /* The cooperative row keeps its full team on every backend. CUDA can
+         * try a wider frontier at the same team width before its ordinary row. */
         const int first_row = gpu_grav_coop_first_row(f.n_cand);
         if(first_row < 0) {return 1;}
+#if defined(KOKKOS_ENABLE_CUDA)
+        /* The wider CUDA row avoids repeating dense-subtree walks after a full
+         * continuation frontier. Keep the narrow row for devices that cannot launch it. */
+        if(first_row == 0 && !gizmo_gpu_default_space_is_host()) {
+            auto wide_row = g_grav_coop_rows[0];
+            wide_row.frontier_mul = GRAV_COOP_CUDA_FRONTIER_PER_LANE;
+            if(gpu_grav_packet_launch_row(f, wide_row, first_row, first_row, kernel_name, shape_out) == 0) {
+                return 0;
+            }
+        }
+#endif
         return gpu_grav_packet_launch_row(f, g_grav_coop_rows[first_row], first_row, first_row,
                                           kernel_name, shape_out);
     } else {
