@@ -170,6 +170,25 @@ double Get_Gas_PhiField_DampingTimeInv_P(int i_particle_id, struct particle_data
 #endif
     return damping_tinv;
 }
+#ifdef SELFGRAVITY_OFF
+/* Integrate a constant Dedner source and phi-independent damping together. */
+KOKKOS_INLINE_FUNCTION
+double advance_dedner_phi(double phi, double source, double dt, double damping_rate)
+{
+    const double x = dt * damping_rate;
+    if(!(x > 0)) {return phi + source * dt;}
+    double decay, source_time;
+    if(x < 1) {
+        const double loss = -expm1(-x);
+        decay = 1 - loss;
+        source_time = dt * (loss / x);
+    } else {
+        decay = exp(-x);
+        source_time = (1 - decay) / damping_rate;
+    }
+    return phi * decay + source * source_time;
+}
+#endif
 #endif /* DIVBCLEANING_DEDNER */
 /* How many times box_wrap_position_to_primary_image folded the x axis, in the order it folded it: first up
  * from below zero, then down from at or above the box.  Kept as two counts, not one net count, because a

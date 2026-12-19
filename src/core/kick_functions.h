@@ -58,6 +58,9 @@ void do_kick_for_extra_physics_impl(int i, integertime tstart, integertime tend,
     cell[i].B += cell[i].DtB * (dt_entr * BphysVolphys_to_BcodeVolCode);
 #ifdef DIVBCLEANING_DEDNER
     double PhiphysVolphys_to_PhicodeVolCode = 1 / All.cf_a3inv;
+#ifdef SELFGRAVITY_OFF
+    bool damp_phi = true;
+#endif
     if(cell[i].Density > 0)
     {
         double cs_phys = cell[i].effective_soundspeed();
@@ -87,18 +90,32 @@ void do_kick_for_extra_physics_impl(int i, integertime tstart, integertime tend,
                     double dtphi_code = dt_entr * PhiphysVolphys_to_PhicodeVolCode * cell[i].DtPhi;
                     if(cell[i].Phi != 0) {cell[i].Phi *= exp(-fabs(dtphi_code) / fabs(cell[i].Phi));}
                 } else {
-                    double dtphi_code = dt_entr * PhiphysVolphys_to_PhicodeVolCode * cell[i].DtPhi;
-                    cell[i].Phi += dtphi_code;
+#ifdef SELFGRAVITY_OFF
+                    if(dt_entr > 0) {
+                        const double source = PhiphysVolphys_to_PhicodeVolCode * cell[i].DtPhi;
+                        cell[i].Phi = advance_dedner_phi(cell[i].Phi, source, dt_entr,
+                                                       Get_Gas_PhiField_DampingTimeInv_P(i, pp, cell));
+                        damp_phi = false;
+                    } else
+#endif
+                    {
+                        double dtphi_code = dt_entr * PhiphysVolphys_to_PhicodeVolCode * cell[i].DtPhi;
+                        cell[i].Phi += dtphi_code;
+                    }
                 }
             }
         }
     } else {
         cell[i].Phi = cell[i].PhiPred = cell[i].DtPhi = 0;
     }
-    double t_damp = Get_Gas_PhiField_DampingTimeInv_P(i, pp, cell);
-    if((t_damp > 0) && (!isnan(t_damp)) && (dt_entr > 0))
+#ifdef SELFGRAVITY_OFF
+    if(damp_phi)
+#endif
     {
-        cell[i].Phi *= exp(-dt_entr * t_damp);
+        double t_damp = Get_Gas_PhiField_DampingTimeInv_P(i, pp, cell);
+        if((t_damp > 0) && (!isnan(t_damp)) && (dt_entr > 0)) {
+            cell[i].Phi *= exp(-dt_entr * t_damp);
+        }
     }
     if(isnan(cell[i].DtPhi)) {cell[i].DtPhi = 0;}
     if(isnan(cell[i].Phi)) {cell[i].Phi = 0;}
