@@ -171,10 +171,17 @@ double Get_Gas_PhiField_DampingTimeInv_P(int i_particle_id, struct particle_data
     return damping_tinv;
 }
 #ifdef SELFGRAVITY_OFF
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__) && !defined(__NVCOMPILER)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 /* Integrate a constant Dedner source and phi-independent damping together. */
 KOKKOS_INLINE_FUNCTION
 double advance_dedner_phi(double phi, double source, double dt, double damping_rate)
 {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
     const double x = dt * damping_rate;
     if(!(x > 0)) {return phi + source * dt;}
     double decay, source_time;
@@ -188,6 +195,9 @@ double advance_dedner_phi(double phi, double source, double dt, double damping_r
     }
     return phi * decay + source * source_time;
 }
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__) && !defined(__NVCOMPILER)
+#pragma GCC pop_options
+#endif
 #endif
 #endif /* DIVBCLEANING_DEDNER */
 /* How many times box_wrap_position_to_primary_image folded the x axis, in the order it folded it: first up
