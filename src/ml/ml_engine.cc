@@ -114,15 +114,21 @@ static int       g_dag_inflight_phase = -1;
 
 struct MlStageLatTracker {
     static constexpr int CAP = 512;
+    /* Full-run histogram, 5 us bins to 1 ms plus one overflow bin: quantiles from it are upper bin edges
+     * over every sample of the run (the ring only holds the latest CAP samples). */
+    static constexpr int    HIST_BINS = 201;
+    static constexpr double HIST_BIN_MS = 0.005;
     long long count = 0;
     long long overruns_200us = 0;
     double    max_ms = 0.0;
     double    ring[CAP] = {0.0};
     int       n_ring = 0;
+    long long hist[HIST_BINS] = {0};
 
-    void reset(void) { count = 0; overruns_200us = 0; max_ms = 0.0; n_ring = 0; }
+    void reset(void) { count = 0; overruns_200us = 0; max_ms = 0.0; n_ring = 0; for(int b = 0; b < HIST_BINS; b++) {hist[b] = 0;} }
     void record(double ms) {
         if(!(ms >= 0.0) || !std::isfinite(ms)) {return;}
+        hist[std::min(HIST_BINS - 1, (int)(ms / HIST_BIN_MS))]++;
         ring[count % CAP] = ms;
         if(n_ring < CAP) {n_ring++;}
         count++;
@@ -499,12 +505,16 @@ void ml_engine_finalize(void)
 
     /* Collective across ALL ranks: rank 0 may have initialized/submitted jobs while
      * non-root ranks never called ml_engine_init() (prevents MPI_Reduce deadlock). */
-    long long loc[12] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
-                         g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps,
-                         g_stat_idle_dispatches, g_stat_primary_busy_skips, g_stat_budget_skips,
-                         dst.submitted, dst.quanta_dispatched, dst.chains_completed, dst.chains_failed};
-    long long glob[12] = {0};
-    MPI_Reduce(loc, glob, 12, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    /* 12 engine counters, then the published-model leases granted per operator, in one reduction. */
+    constexpr int N_FIN = 12 + ML_MAX_OPERATORS;
+    long long loc[N_FIN] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
+                            g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps,
+                            g_stat_idle_dispatches, g_stat_primary_busy_skips, g_stat_budget_skips,
+                            dst.submitted, dst.quanta_dispatched, dst.chains_completed, dst.chains_failed};
+    for(int k = 0; k < ML_MAX_OPERATORS; k++) {loc[12 + k] = g_stat_leases_granted[k];}
+    long long glob[N_FIN] = {0};
+    MPI_Reduce(loc, glob, N_FIN, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    const long long *lease_glob = glob + 12;
     double dag_step_max = dst.est_step_ms, dag_step_glob = 0.0;
     MPI_Reduce(&dag_step_max, &dag_step_glob, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0 || glob[7] > 0 || glob[8] > 0 || g_stat_gen_published > 0)) {
@@ -542,9 +552,7 @@ void ml_engine_finalize(void)
         printf("\n");
         fflush(stdout);
     }
-    /* Published-model leases granted to foreground consumers, per operator (summed over ranks). */
-    long long lease_glob[ML_MAX_OPERATORS] = {0};
-    MPI_Reduce(g_stat_leases_granted, lease_glob, ML_MAX_OPERATORS, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    /* Published-model leases granted to foreground consumers, per operator (summed over ranks above). */
     if(ThisTask == 0 && glob[9] + g_stat_gen_published > 0) {
         printf("ML_ENGINE leases_granted:");
         for(int k = 0; k < ml_engine_num_operators() && k < ML_MAX_OPERATORS; k++) {
@@ -7061,19 +7069,35 @@ static void ml_engine_smoke_print_summary(void)
         printf("\n");
     }
 
-    /* Per-stage latency over ALL ranks: total samples, overruns (>0.2 ms), worst per-rank p50/p95/max. */
+    /* Per-stage latency over ALL ranks: total samples, overruns (>0.2 ms), full-run p50/p95 pooled over every
+     * sample of every rank (histogram upper bin edge; ">1.000" if in the overflow bin), worst per-rank max, and
+     * the worst per-rank p95 of the latest-512-sample ring (ring95). */
     if(ThisTask == 0) {printf("ML_SMOKE_STAGE_LAT_ALLRANKS (ms):");}
     static const char *kSt[ML_DAG_N_STAGES] = {"FREEZE", "TRAIN", "VALIDATE", "PUBLISH"};
     for(int k = 0; k < ML_DAG_N_STAGES; k++) {
         for(int hg = 0; hg < 2; hg++) {
             const MlStageLatTracker &T = (hg == 0) ? g_stage_host_lat[k] : g_stage_gpu_lat[k];
             long long cnt_loc[2] = {T.count, T.overruns_200us}, cnt_sum[2] = {0, 0};
-            double q_loc[3] = {T.quantile(0.50), T.quantile(0.95), T.max_ms}, q_max[3] = {0.0, 0.0, 0.0};
+            long long hist_sum[MlStageLatTracker::HIST_BINS] = {0};
+            double q_loc[2] = {T.quantile(0.95), T.max_ms}, q_max[2] = {0.0, 0.0};
             MPI_Reduce(cnt_loc, cnt_sum, 2, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-            MPI_Reduce(q_loc, q_max, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+            MPI_Reduce(T.hist, hist_sum, MlStageLatTracker::HIST_BINS, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+            MPI_Reduce(q_loc, q_max, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
             if(ThisTask == 0) {
-                printf(" %s.%s[n=%lld p50=%.3f p95=%.3f max=%.3f ovr=%lld(%.2f%%)]", kSt[k], (hg == 0) ? "h" : "g",
-                       cnt_sum[0], q_max[0], q_max[1], q_max[2], cnt_sum[1],
+                char qs[2][16];
+                const double qq[2] = {0.50, 0.95};
+                for(int qi = 0; qi < 2; qi++) {
+                    long long n_tot = 0, acc = 0;
+                    for(int b = 0; b < MlStageLatTracker::HIST_BINS; b++) {n_tot += hist_sum[b];}
+                    const long long want = (long long)ceil(qq[qi] * (double)n_tot);
+                    int b = 0;
+                    for(; b < MlStageLatTracker::HIST_BINS - 1; b++) {acc += hist_sum[b]; if(acc >= want) {break;}}
+                    if(n_tot == 0) {snprintf(qs[qi], sizeof(qs[qi]), "0.000");}
+                    else if(b >= MlStageLatTracker::HIST_BINS - 1) {snprintf(qs[qi], sizeof(qs[qi]), ">1.000");}
+                    else {snprintf(qs[qi], sizeof(qs[qi]), "%.3f", (b + 1) * MlStageLatTracker::HIST_BIN_MS);}
+                }
+                printf(" %s.%s[n=%lld p50=%s p95=%s max=%.3f ring95=%.3f ovr=%lld(%.2f%%)]", kSt[k], (hg == 0) ? "h" : "g",
+                       cnt_sum[0], qs[0], qs[1], q_max[1], q_max[0], cnt_sum[1],
                        (cnt_sum[0] > 0) ? 100.0 * (double)cnt_sum[1] / (double)cnt_sum[0] : 0.0);
             }
         }
@@ -7642,15 +7666,21 @@ bool ml_engine_self_test_epoch1_hermite_boundary(MPI_Comm comm)
         ml_engine_hermite_reduce_import_tally(imp_loc, tot, carry, comm);
         return (tot[0] == want0 && tot[1] == (long long)n_ranks && tot[2] == 2LL * (long long)n_ranks) ? 1 : 0;
     };
-    /* Step boundary as in run(): consume, and publish only when every rank consumed 1. */
+    /* Step boundary as in run(): consume, and publish only when every rank consumed 1. Every rank runs
+     * each agreement collective and the publish branch follows the reduced value, so a disagreement
+     * fails the test instead of leaving a subset of ranks in a collective. */
     auto step_boundary = [&](int expect_ready, int expect_pub) -> int {
         const int r = ml_engine_consume_hermite_publish_ready();
-        int good = (r == expect_ready && same_everywhere(r)) ? 1 : 0;
-        if(r) {
+        const int r_same = same_everywhere(r) ? 1 : 0;
+        int r_all = 0;
+        MPI_Allreduce(&r, &r_all, 1, MPI_INT, MPI_MIN, comm);
+        int good = (r == expect_ready && r_same) ? 1 : 0;
+        if(r_same && r_all) {
             const int npub = ml_engine_collective_publish(comm, epoch);
-            if(npub != expect_pub || !same_everywhere(npub)) {good = 0;}
+            const int npub_same = same_everywhere(npub) ? 1 : 0;
+            if(npub != expect_pub || !npub_same) {good = 0;}
             if(npub > 0) {pub_gen++;}
-        }
+        } else if(expect_pub != 0) {good = 0;}
         if(ml_engine_consume_hermite_publish_ready() != 0) {good = 0;} /* consume-once */
         return good;
     };
@@ -7686,10 +7716,15 @@ bool ml_engine_self_test_epoch1_hermite_boundary(MPI_Comm comm)
     ok &= step_boundary(1, 1);
     if(owner_staged() != 0 || pub_gen != 3ULL) {ok = 0;}
 
-    /* (d) Earlier bit set but nothing staged at the final retry -> the retry clears it, no publish. */
-    ml_engine_set_hermite_publish_ready(1);
+    /* (d) Earlier attempt reduced a set bit from a real staged candidate; the owner then withdraws it
+     * before the final repair retry, which must reduce a clear bit -> no publish, nothing left staged. */
+    ok &= stage_on_owner();
+    ok &= hermite_pass(1);
+    if(owner_staged() != 1) {ok = 0;}
+    if(my_rank == owner) {ml_clear_staged_candidates();}
     ok &= hermite_pass(1);
     ok &= step_boundary(0, 0);
+    if(owner_staged() != 0 || pub_gen != 3ULL) {ok = 0;}
 
     /* (e) A non-Hermite gravity pass leaves the readiness untouched (both values). */
     ml_engine_set_hermite_publish_ready(1);
