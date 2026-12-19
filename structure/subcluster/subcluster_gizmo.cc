@@ -144,7 +144,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         if(hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data()) != 0)
         {printf("SUBCLUSTER: WARNING: a member key occurs twice in the previous catalogue %d; no tracking at this output\n", prevnum); tk.clear(); tsub.clear(); trank.clear(); nprevc = 0; prevnum = -1;}
         std::vector<std::vector<long> > hs(hosts.size()), hg(hosts.size());
-        for(size_t ih = 0; ih < hosts.size(); ih++) {hs[ih] = hosts[ih].stars; hg[ih] = hosts[ih].gas;}
+        for(size_t ih = 0; ih < hosts.size(); ih++) {if(unit_failed[ih]) {continue;} hs[ih] = hosts[ih].stars; hg[ih] = hosts[ih].gas;}   /* a unit that could not be searched takes no part: a whole group's stars are in its host-by-host units, a failed host's are not counted */
         subcluster_track(sp, up, tp, hp, q, pkey.data(), (long)nm, hs, hg, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprevc, phi, cat, tr);
         if(tr.status != 0) {printf("SUBCLUSTER: inconsistent previous table\n"); endrun(1212);}
     }
