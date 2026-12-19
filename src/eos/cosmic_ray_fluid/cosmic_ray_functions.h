@@ -2363,11 +2363,21 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 
         // for eqm: if psi>0, f<0, um->grows, up->pure-damping //
         double f_eqm, up_eqm, um_eqm, tinv_u, tinv_f;
-        double q_tmp = (gammCR-1.)*x_e + gamma_in_t_ll, q_inner = (4.*gamma_nll*fabs(psifac)) / (q_tmp*q_tmp);
-        if(q_inner < 1.e-4) {q_inner=q_inner/2.;} else {q_inner=sqrt(1.+q_inner)-1.;}
-        double x_nonzero = q_tmp * q_inner / (2.*gamma_nll); if(fabs(gamma_nll) < EPSILON_SMALL) {x_nonzero = fabs(psifac)/q_tmp;}
-        double x_f_magnitude = x_e + fabs(psifac) / x_nonzero;
-        if(psifac > 0)
+        const bool zero_gradient = psifac == 0.;
+        const double q_tmp = (gammCR-1.)*x_e + gamma_in_t_ll;
+        double x_nonzero = 0.;
+        double x_f_magnitude = x_e + q_tmp;
+        if(!zero_gradient) {
+            double q_inner = (4.*gamma_nll*fabs(psifac)) / (q_tmp*q_tmp);
+            if(q_inner < 1.e-4) {q_inner=q_inner/2.;} else {q_inner=sqrt(1.+q_inner)-1.;}
+            x_nonzero = q_tmp * q_inner / (2.*gamma_nll);
+            if(fabs(gamma_nll) < EPSILON_SMALL) {x_nonzero = fabs(psifac)/q_tmp;}
+            x_f_magnitude = x_e + fabs(psifac)/x_nonzero;
+        }
+        // Without gradient forcing, orient the direct implicit solve by the existing flux.
+        // If the flux vanishes as well, the larger wave determines its initial direction.
+        const bool grow_minus = psifac > 0. || (zero_gradient && (x_f < 0. || (x_f == 0. && x_um > x_up)));
+        if(grow_minus)
         {
             up_eqm=xkappa_min; um_eqm=x_nonzero; f_eqm=-x_f_magnitude;
             tinv_u = EPSILON_SMALL + fabs(gammCR*x_e + gamma_in_t_ll + gamma_nll*x_um + x_f);
@@ -2385,7 +2395,8 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
 
         double jump_fac = 0.5; // fraction towards equilibrium to 'jump' each time
         //if(dtaux >= 0.33*jump_fac*t_eqm)
-        if(dtau >= jump_fac*t_eqm)
+        // A homogeneous zero-gradient state has zero forced wave equilibrium; do not take its log.
+        if(!zero_gradient && dtau >= jump_fac*t_eqm)
         {
             // timestep is larger than the timescale to approach the equilibrium solution,
             //  so move the systems towards equilibrium, strictly
