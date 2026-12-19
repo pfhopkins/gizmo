@@ -160,7 +160,9 @@ static inline std::string stella_tables_build_env(const char *path)
             const htri_t variable = H5Tis_variable_str(t);
             if(variable > 0) {
                 hid_t m = H5Tcopy(H5T_C_S1); char *v = NULL;
-                if(m >= 0 && H5Tset_size(m, H5T_VARIABLE) >= 0 && H5Aread(a, m, &v) >= 0 && v) {out = v; H5free_memory(v);}
+                /* match the file's character set (h5py writes UTF-8): HDF5 has no ASCII<->UTF-8 conversion path */
+                if(m >= 0 && H5Tset_size(m, H5T_VARIABLE) >= 0 && H5Tset_cset(m, H5Tget_cset(t)) >= 0 &&
+                   H5Aread(a, m, &v) >= 0 && v) {out = v; H5free_memory(v);}
                 if(m >= 0) {H5Tclose(m);}
             } else if(variable == 0) {
                 const size_t sz = H5Tget_size(t);
