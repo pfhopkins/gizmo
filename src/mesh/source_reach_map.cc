@@ -642,11 +642,24 @@ struct SrmWideBounds {
     int size = 0;
 };
 
-template<class Complete>
+/* Keep the enclosing type of the wide-list CUDA device lambdas at file scope. */
+struct SrmBuildCompletion {
+    const SrmExec &exec;
+    double deadline;
+
+    bool expired() const {return deadline > 0 && wall_seconds() > deadline;}
+
+    bool operator()(const char *label, int n) const
+    {
+        exec.fence(label);
+        return gizmo_gpu_check_last_error(label, n, -1, false) == 0 && !expired();
+    }
+};
+
 bool srm_build_wide_bounds(const SrmExec &exec, const SrmDeviceCandidates &walk,
                            const int *wide, int *offsets, const int *starts, const int *counts,
                            const int *sorted, const int *membership, const SrmDeviceMember *members,
-                           int np, int nl, int *error, const Complete &complete,
+                           int np, int nl, int *error, const SrmBuildCompletion &complete,
                            SrmWideScratch &scratch, SrmWideBounds &result,
                            std::vector<int> &aborted_ids, long long &n_hits)
 {
@@ -1051,15 +1064,11 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
     SrmBuildBuffer<uint64_t> pairs;
     SrmBuildBuffer<long long> tile_offsets;
     SrmBuildBuffer<SourceReachEntry> bounds;
-    const auto expired = [&]() {return deadline > 0 && wall_seconds() > deadline;};
-    const auto complete = [&](const char *label, int n) {
-        exec.fence(label);
-        return gizmo_gpu_check_last_error(label, n, -1, false) == 0 && !expired();
-    };
+    const SrmBuildCompletion complete{exec, deadline};
     unsigned stage = SRM_DEC_INIT;
-    const auto decline = [&]() -> unsigned {return expired() ? SRM_DEC_DEADLINE : stage;};
+    const auto decline = [&]() -> unsigned {return complete.expired() ? SRM_DEC_DEADLINE : stage;};
     try {
-        if(expired()) {return SRM_DEC_DEADLINE;}
+        if(complete.expired()) {return SRM_DEC_DEADLINE;}
         if((!resident_top && !top.reserve(ntop, "srm_top")) || !leaves.reserve(nl, "srm_leaves") ||
            !member.reserve(np, "srm_members") || !max_test.reserve(nl, "srm_max_test") ||
            !leaf_counts.reserve(nl, "srm_leaf_counts") || !leaf_offsets.reserve(nl, "srm_leaf_offsets") ||
@@ -1148,7 +1157,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         if(!complete("srm_count_candidates", nl) ||
            !gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
         if(n_pairs > INT_MAX) {return SRM_DEC_PAIRS_CAP;}
-        if(expired()) {return SRM_DEC_DEADLINE;}
+        if(complete.expired()) {return SRM_DEC_DEADLINE;}
         if(n_normal == 0 && n_wide == 0) {
             device_outgoing = nullptr;
             return 0;
@@ -1259,7 +1268,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
         if(n_bounds == 0) {
             if(!gizmo_gpu_copy_from_device_staged(&error, d_error, sizeof(error)) || error) {return decline();}
             device_outgoing = nullptr;
-            return expired() ? SRM_DEC_DEADLINE : 0u;
+            return complete.expired() ? SRM_DEC_DEADLINE : 0u;
         }
         const auto *d_wide_bounds = wide_bounds.bounds.data;
         auto *d_order = merge_order.data;
@@ -1330,7 +1339,7 @@ unsigned srm_device_build_lists(std::vector<int> &send_counts, std::vector<int> 
             byte_offset += send_counts[r];
         }
         device_outgoing = out;
-        return expired() ? SRM_DEC_DEADLINE : 0u;
+        return complete.expired() ? SRM_DEC_DEADLINE : 0u;
     } catch(...) {
         try {exec.fence("srm device build recovery");} catch(...) {
             gizmo_fatal_fast_exit(90009201, "SRM envelope build recovery fence failed");
