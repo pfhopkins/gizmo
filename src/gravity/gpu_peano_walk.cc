@@ -10,13 +10,14 @@
  *     via force_create_empty_nodes).  We mirror them into device-only HBM
  *     (on discrete GPUs; SharedSpace on coherent APU/host backends) after
  *     both are valid -- typically just before the GPU build kernel fires.
- *   - Mirrors are sized to MaxTopNodes + 1 / NTopleaves so the realloc
+ *   - Mirrors reserve room for the domain high-water mark when HBM allows, so the realloc
  *     path is rare.  Free + re-alloc when host arrays grow beyond the
  *     mirror capacity.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
+#include <climits>
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "gpu_peano_walk.h"
 #include "gpu_peano_walk_functions.h"  /* syntax-check device-side header */
 
@@ -83,6 +85,26 @@ static void *peano_alloc_buf(size_t bytes, const char *label, int want_hbm, int 
     }
     *is_hbm_out = 0;
     return gizmo_gpu_alloc_shared(bytes, label);
+}
+
+static void *peano_alloc_mirror(int count, size_t stride, const char *label, int want_hbm,
+                                int *is_hbm, int *capacity)
+{
+    const int pad = MaxTopNodes > NTopnodes ? MaxTopNodes - NTopnodes : 0;
+    if(pad > 0 && count <= INT_MAX - pad && !gizmo_gpu_default_space_is_host()) {
+        const size_t bytes = (size_t)(count + pad) * stride;
+        if(gizmo_gpu_let_hbm_fits(bytes)) {
+            void *buf = want_hbm ? gizmo_gpu_alloc_device(bytes, label) : gizmo_gpu_alloc_shared(bytes, label);
+            if(buf) {
+                *is_hbm = want_hbm;
+                *capacity = count + pad;
+                return buf;
+            }
+        }
+    }
+    void *buf = peano_alloc_buf((size_t)count * stride, label, want_hbm, is_hbm);
+    if(buf) {*capacity = count;}
+    return buf;
 }
 
 static int peano_upload_buf(Kokkos::DefaultExecutionSpace &exec, void *dst, const void *src, size_t bytes, int is_hbm, int *need_fence)
@@ -150,13 +172,13 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_topnodes_dev = NULL; g_topnodes_hbm = 0; g_topnodes_cap = 0;
         g_topnodes_uploaded_epoch = 0; g_topnodes_uploaded_n = -1; g_topnodes_uploaded_src = NULL;
         long bytes = (long)NTopnodes * (long)sizeof(struct topnode_data);
-        g_topnodes_dev = (struct topnode_data *) peano_alloc_buf((size_t)bytes, "treescratch_build_topnodes", want_hbm, &g_topnodes_hbm);
+        g_topnodes_dev = (struct topnode_data *) peano_alloc_mirror(NTopnodes, sizeof(struct topnode_data), "treescratch_build_topnodes",
+                                                            want_hbm, &g_topnodes_hbm, &g_topnodes_cap);
         if(!g_topnodes_dev) {
             printf("gpu_peano_walk: TopNodes mirror alloc failed (NTopnodes=%d, %ld B)\n",
                    NTopnodes, bytes);
             return 1;
         }
-        g_topnodes_cap = NTopnodes;
     }
 
     if(grow_di) {
@@ -164,13 +186,13 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_domain_idx_dev = NULL; g_domain_idx_hbm = 0; g_domain_idx_cap = 0;
         g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
-        g_domain_idx_dev = (int *) peano_alloc_buf((size_t)bytes, "treescratch_build_domainidx", want_hbm, &g_domain_idx_hbm);
+        g_domain_idx_dev = (int *) peano_alloc_mirror(NTopleaves, sizeof(int), "treescratch_build_domainidx",
+                                                            want_hbm, &g_domain_idx_hbm, &g_domain_idx_cap);
         if(!g_domain_idx_dev) {
             printf("gpu_peano_walk: DomainNodeIndex mirror alloc failed (NTopleaves=%d, %ld B)\n",
                    NTopleaves, bytes);
             return 1;
         }
-        g_domain_idx_cap = NTopleaves;
     }
 
     if(grow_dt) {
@@ -178,13 +200,13 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_domain_task_dev = NULL; g_domain_task_hbm = 0; g_domain_task_cap = 0;
         g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
-        g_domain_task_dev = (int *) peano_alloc_buf((size_t)bytes, "treescratch_build_domaintask", want_hbm, &g_domain_task_hbm);
+        g_domain_task_dev = (int *) peano_alloc_mirror(NTopleaves, sizeof(int), "treescratch_build_domaintask",
+                                                            want_hbm, &g_domain_task_hbm, &g_domain_task_cap);
         if(!g_domain_task_dev) {
             printf("gpu_peano_walk: DomainTask mirror alloc failed (NTopleaves=%d, %ld B)\n",
                    NTopleaves, bytes);
             return 1;
         }
-        g_domain_task_cap = NTopleaves;
     }
 
     /* Copy host -> Device HBM (staged DMA for large arrays, single-fence async for small) or SharedSpace,

@@ -44,6 +44,7 @@ extern "C" {
  * Returns 0 on success. */
 struct unbind_data;
 int gpu_topology_build_data_path(int npart, const struct unbind_data *mp);
+int gpu_topology_take_sort_fallback_ranges(void);
 
 /* Read-only accessors.  Return NULL / 0 before data_path has run.
  * Buffers live in SharedSpace -- safe for both host and device reads. */

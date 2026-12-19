@@ -36,6 +36,7 @@
 #include "gpu_peano_walk_functions.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_topology_build.h"
+#include <climits>
 
 
 namespace {
@@ -249,6 +250,40 @@ static int *grow_int_buffer(int *buf, int old_cap, int new_cap, const char *labe
     return buf;
 }
 
+static int topo_grow_topleaf_pair(int *&first, int *&second, int &capacity, int need, bool device,
+                                 const char *first_label, const char *second_label)
+{
+    if(device) {
+        topo_free_device_pair_with_fence(first, second, "topo_topleaf_scratch_grow");
+    } else {
+        if(first) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(first);}
+        if(second) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(second);}
+    }
+    first = second = NULL;
+    capacity = 0;
+    const int pad = MaxTopNodes > NTopnodes ? MaxTopNodes - NTopnodes : 0;
+    int target = need;
+    if(pad > 0 && need <= INT_MAX - pad && !gizmo_gpu_default_space_is_host()
+       && gizmo_gpu_let_hbm_fits((size_t)(need + pad) * 2 * sizeof(int))) {target += pad;}
+
+    auto alloc = device ? gizmo_gpu_alloc_device : gizmo_gpu_alloc_shared;
+    while(true) {
+        first = (int *) alloc((size_t)target * sizeof(int), first_label);
+        second = first ? (int *) alloc((size_t)target * sizeof(int), second_label) : NULL;
+        if(second) {capacity = target; return 0;}
+        if(first) {
+            if(device) {gizmo_gpu_free_device_unfenced(first);}
+            else {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(first);}
+            first = NULL;
+        }
+        if(target == need) {break;}
+        target = need;
+    }
+    printf("gpu_topology_build: leaf scratch allocation failed for %s / %s (n=%d)\n",
+           first_label, second_label, need);
+    return 1;
+}
+
 /* The device's route from a position to a (Peano, Morton) key pair.  The position -> integer
  * coordinate mapping is the shared one in domain_key_functions.h, the same source the host
  * decomposition keys with; the bucketing kernel, the retained-attachment recovery and the clamp
@@ -342,33 +377,28 @@ static int topo_acquire_(int npart, const struct unbind_data *mp, const char *si
         for(int s = 0; s < npart; s++) {g_slot_to_particle[s] = mp[s].index;}
         g_slot_map_active = 1;
     }
-    /* Grow per-topleaf scratch. */
-    if(g_topleaf_cap < NTopleaves + 1) {
-        int newcap = NTopleaves + 1;
-        g_topleaf_start  = grow_int_buffer(g_topleaf_start,  g_topleaf_cap, newcap, "treescratch_build_topleaf_start");
-        g_topleaf_count  = grow_int_buffer(g_topleaf_count,  g_topleaf_cap, newcap, "treescratch_build_topleaf_count");
-        if(!g_topleaf_start || !g_topleaf_count) {g_topleaf_cap = 0; return 1;}
-        g_topleaf_cap = newcap;
-    }
-    if(g_topleaf_dev_cap < NTopleaves + 1) {
-        const int newcap = NTopleaves + 1;
-        topo_free_device_pair_with_fence(g_topleaf_count_dev, g_topleaf_cursor_dev, "topo_topleaf_scratch_grow");
-        g_topleaf_count_dev  = (int *) gizmo_gpu_alloc_device((size_t) newcap * sizeof(int), "treescratch_build_topleaf_count_dev");
-        g_topleaf_cursor_dev = (int *) gizmo_gpu_alloc_device((size_t) newcap * sizeof(int), "treescratch_build_topleaf_cursor_dev");
-        if(!g_topleaf_count_dev || !g_topleaf_cursor_dev) {printf("gpu_topology_build: device bucket counters alloc failed (n=%d)\n", newcap); g_topleaf_dev_cap = 0; return 1;}
-        g_topleaf_dev_cap = newcap;
-    }
+    /* Grow the backing storage, leaving logical leaf ranges and sentinels unchanged. */
+    const int leaf_slots = NTopleaves + 1;
+    if(g_topleaf_cap < leaf_slots &&
+       topo_grow_topleaf_pair(g_topleaf_start, g_topleaf_count, g_topleaf_cap, leaf_slots, false,
+                             "treescratch_build_topleaf_start", "treescratch_build_topleaf_count")) {return 1;}
+    if(g_topleaf_dev_cap < leaf_slots &&
+       topo_grow_topleaf_pair(g_topleaf_count_dev, g_topleaf_cursor_dev, g_topleaf_dev_cap, leaf_slots, true,
+                             "treescratch_build_topleaf_count_dev", "treescratch_build_topleaf_cursor_dev")) {return 1;}
     if(!topo_counters_dev()) {printf("gpu_topology_build: device counter block alloc failed\n"); return 1;}
     return 0;
 }
 
 /* Morton order within each top-leaf range, one sort per range. */
-static int topo_sort_ranges_one_by_one(int ntl)
+static int g_topo_sort_fallback_ranges = 0;
+
+static int topo_sort_ranges_one_by_one(int ntl, bool gpu_fallback = false)
 {
     for(int t = 0; t < ntl; t++) {
         int start = g_topleaf_start[t];
         int count = g_topleaf_count[t];
         if(count > 1) {
+            if(gpu_fallback) {++g_topo_sort_fallback_ranges;}
             int rc2 = gpu_morton_sort_indices(count, g_sorted_idx + start);
             if(rc2) {return rc2;}
         }
@@ -471,7 +501,11 @@ static const std::string g_lbl_topo_scatter("topo_scatter");
 static int topo_sort_ranges_one_pass(int ntl, int total)
 {
     if(total <= 1 || ntl <= 0) {return 0;}
-    if(!gizmo_device_has_room((size_t) total * TOPO_RANGESORT_BYTES_PER_ELEMENT, TOPO_RANGESORT_DEVICE_FREE_FRACTION)) {return 1;}
+    const size_t scratch = (size_t)total * (TOPO_RANGESORT_BYTES_PER_ELEMENT / 2);
+    /* Resident key/value buffers already reduce the free-byte count. Admission
+     * must charge only the incremental sort workspace when they can be reused. */
+    const bool retained = g_topo_rangesort_keys && g_topo_rangesort_vals && g_topo_rangesort_retained_bytes >= scratch;
+    if(!gizmo_device_has_room(retained ? scratch : 2 * scratch, TOPO_RANGESORT_DEVICE_FREE_FRACTION)) {return 1;}
     TopoRangeKey *key_buf = NULL;
     int *val_buf = NULL;
     bool temporary_scratch = false;
@@ -570,6 +604,13 @@ extern "C" void gpu_topology_build_optional_device_bytes(long long npart, long l
     const long long buffers = topo_sort_ranges_in_one_pass ? npart * (long long) (TOPO_RANGESORT_BYTES_PER_ELEMENT / 2) : 0;
     *sort_buffers = buffers;
     *workspace_estimate = buffers;
+}
+
+extern "C" int gpu_topology_take_sort_fallback_ranges(void)
+{
+    const int count = g_topo_sort_fallback_ranges;
+    g_topo_sort_fallback_ranges = 0;
+    return count;
 }
 
 extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data *mp)
@@ -831,7 +872,7 @@ extern "C" int gpu_topology_build_data_path(int npart, const struct unbind_data 
     int sort_rc = 0;
     if(topo_sort_ranges_in_one_pass) {
         const int one_pass = topo_sort_ranges_one_pass(ntl, tsta[ntl]);
-        sort_rc = (one_pass != 1) ? one_pass : topo_sort_ranges_one_by_one(ntl);
+        sort_rc = (one_pass != 1) ? one_pass : topo_sort_ranges_one_by_one(ntl, true);
     } else {
         sort_rc = topo_sort_ranges_one_by_one(ntl);
     }

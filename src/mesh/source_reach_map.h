@@ -170,6 +170,20 @@ struct SourceReachDeviceSnapshot {
     double j_reach_scale;
 };
 
+/* Borrowed device CSR for the current build, in the same own-slot order as
+ * SourceReachDeviceSnapshot::own. Offsets has n_own + 1 elements, including
+ * the terminal n_entries. SRM owns the storage. Finish device readers before
+ * invalidation, rebuild or release, and reacquire for each build generation.
+ * Returns false and clears out when this build has only a host CSR. */
+struct SourceReachDeviceRecvView {
+    const SourceReachDeviceSnapshot::ReachEntry *entries;
+    const int *offsets;
+    int n_entries, n_own;
+    uint64_t build_gen;
+};
+
+bool srm_device_recv_view(SourceReachDeviceRecvView &out);
+
 int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
                                           unsigned int type_mask,
                                           double j_reach_scale);
