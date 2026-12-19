@@ -109,6 +109,16 @@ static bool       g_job_inflight = false;
 /* Per-phase dispatch/completion counters & per-stage host/GPU latency telemetry (Epoch 1). */
 static long long g_stat_leases_granted[ML_MAX_OPERATORS] = {0};
 static long long g_phase_dispatches[ML_IDLE_N_PHASES]  = {0};
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+/* Smoke telemetry: host time spent inside the idle-hook dispatch and the window-end harvest, per hook. */
+static double g_smoke_hook_disp_ms[ML_IDLE_N_PHASES] = {0.0};
+static double g_smoke_hook_end_ms[ML_IDLE_N_PHASES]  = {0.0};
+struct MlSmokeHostTimer {
+    double *acc; double t0;
+    explicit MlSmokeHostTimer(double *a) : acc(a), t0(MPI_Wtime()) {}
+    ~MlSmokeHostTimer() { if(acc) {*acc += (MPI_Wtime() - t0) * 1.0e3;} }
+};
+#endif
 static long long g_phase_completions[ML_IDLE_N_PHASES] = {0};
 static int       g_dag_inflight_phase = -1;
 
@@ -591,6 +601,9 @@ void ml_engine_idle_window_end(int phase_id)
     }
     /* Non-blocking completion/quarantine harvest at phase end (zero blocking fences, zero deferred-free drains). */
     if(g_bg_stream_quarantined || g_dag_has_work) {
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+        MlSmokeHostTimer smoke_host_t(&g_smoke_hook_end_ms[phase_id]);
+#endif
         (void)ml_engine_dag_poll();
     }
 }
@@ -646,6 +659,9 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
 #endif
     /* O(1) empty-queue fast return before any stream query, event query, slot scan, or allocation. */
     if(!is_explicit && !g_dag_has_work && !g_bg_stream_quarantined) {return false;}
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    MlSmokeHostTimer smoke_host_t((phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) ? &g_smoke_hook_disp_ms[phase_id] : nullptr);
+#endif
 
     if(g_job_inflight) {ml_engine_poll_and_publish();}
     (void)ml_engine_dag_poll();
@@ -3657,10 +3673,11 @@ struct MlDagNode
     uint64_t token = 0;
 };
 
-/* Lane-iteration rows per gradient block (split-step granularity; see MlTrainRows). A Deep Orbit-sized
- * step (~3.5k samples over 32 teams x 1-2 lanes, ~0.01 ms/row on GB200) splits into ~0.04 ms blocks;
- * steps of <= ML_TRAIN_ROW_BLOCK rows (the smoke operators) are a single block, numerically unchanged. */
-constexpr int ML_TRAIN_ROW_BLOCK = 4;
+/* Lane-iteration rows per gradient block (split-step granularity; see MlTrainRows). Measured on GB200
+ * (unit job 143119, idle GPU, 32 background teams): the built-in neural_potential_conservative step is
+ * 30 rows at 0.055 ms per row (1.64 ms whole), linear in rows, so one row per block (~0.06 ms) is the
+ * granularity that fits the 0.10 ms quantum target. */
+constexpr int ML_TRAIN_ROW_BLOCK = 1;
 
 struct MlDagSlot
 {
@@ -7288,6 +7305,19 @@ static void ml_engine_smoke_print_summary(void)
         }
         printf("\n");
     }
+    /* Host time inside dispatch and window-end harvest per hook: summed over ranks, and the largest rank. */
+    double hh_loc[2 * ML_IDLE_N_PHASES], hh_sum[2 * ML_IDLE_N_PHASES], hh_max[2 * ML_IDLE_N_PHASES];
+    for(int ph = 0; ph < ML_IDLE_N_PHASES; ph++) {hh_loc[2 * ph] = g_smoke_hook_disp_ms[ph]; hh_loc[2 * ph + 1] = g_smoke_hook_end_ms[ph];}
+    MPI_Reduce(hh_loc, hh_sum, 2 * ML_IDLE_N_PHASES, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(hh_loc, hh_max, 2 * ML_IDLE_N_PHASES, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        static const char *kPh2[ML_IDLE_N_PHASES] = {"DOMAIN", "TREEBUILD", "TIMESTEP", "EXPLICIT", "TREEWAIT", "NLR_WAIT", "COOLING"};
+        printf("ML_SMOKE_HOOK_HOST_MS (dispatch sum/maxrank, window-end sum/maxrank):");
+        for(int ph = 0; ph < ML_IDLE_N_PHASES; ph++) {
+            printf(" %s=%.1f/%.1f,%.1f/%.1f", kPh2[ph], hh_sum[2 * ph], hh_max[2 * ph], hh_sum[2 * ph + 1], hh_max[2 * ph + 1]);
+        }
+        printf("\n");
+    }
 
     /* Per-stage latency over ALL ranks: total samples, overruns (>0.2 ms), full-run p50/p95 pooled over every
      * sample of every rank (histogram upper bin edge; ">1.000" if in the overflow bin), worst per-rank max, and
@@ -8073,7 +8103,7 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             const std::vector<double> w_single = run({{{0, 1 << 30}}, {{0, 1 << 30}}});
             const int R = rows_total, B = ML_TRAIN_ROW_BLOCK;
             if(R <= 2 * B) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL rows=%d op=%d\n", R, k); break;}
-            if(R % B != 0) {short_tail = 1;}
+            if(R % B != 0 || B == 1) {short_tail = 1;} /* one-row blocks have no short final block */
             auto blocks_of = [&](int nb) {
                 std::vector<std::pair<int,int>> v;
                 for(int r = 0; r < R; r += nb * B) {v.push_back({r, std::min(R, r + nb * B)});}
