@@ -288,6 +288,9 @@ struct global_data_all_processes
      on steps that keep the existing decomposition. */
   double TreeRebuild_ActiveFraction;	/*!< rebuild the gravity tree once this fraction of the system is active */
   double DomainBuild_ActiveFraction;	/*!< redo the domain decomposition once this fraction of the system is active */
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+  int    MLSmokeMode;                   /*!< Epoch 1 single-binary smoke mode: 0=idle (Arm B), 1=active guarded (Arm C), 2=forced interference (Arm D) */
+#endif
   /* Adaptive load-balance weights: exponential moving averages over the decomposition history
      (domain_update_adaptive_weights). Cross-step state, kept in All so a resume carries them: reset to
      their seeds, the next split lands on different topnode boundaries and every rank gets a different

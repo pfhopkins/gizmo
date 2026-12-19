@@ -1094,6 +1094,9 @@ struct MlSampleSliceMeta
     int      held_by_train;
 };
 
+struct MlModelLease;
+bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space);
+
 /* Non-copyable, move-only reader lease handle (prevents double-release / stale refcount decrements). */
 struct MlModelLease
 {
@@ -1132,6 +1135,9 @@ struct MlModelLease
     MlModelLease &operator=(MlModelLease &&o) noexcept
     {
         if(this != &o) {
+            /* Fail closed if overwriting a live lease: release its reader refcount (marking async readers
+             * sticky_unreusable so device buffers are never reclaimed while foreground GPU work may read). */
+            if(active) {(void)ml_engine_release_lease_raw(*this, nullptr);}
             op_id = o.op_id; slot_id = o.slot_id; global_slot = o.global_slot;
             buf_idx = o.buf_idx; reader_slot = o.reader_slot; active = o.active;
             host_sync_only = o.host_sync_only; generation = o.generation;
@@ -1335,7 +1341,10 @@ void ml_engine_dag_reset(void);
 
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
 /* Epoch 1 zero-deployment 2-operator smoke harness (registered before pool sizing in begrun.cc;
- * zero write handle to P[]/CellP[], local_only = 1, continuous warm-started chains). */
+ * zero write handle to P[]/CellP[], local_only = 1, continuous warm-started chains).
+ * Runtime mode (0=idle/Arm B, 1=active guarded/Arm C, 2=forced interference/Arm D) keeps all
+ * comparison arms in one single binary to eliminate link-alignment confounders. */
+void ml_engine_smoke_set_mode(int mode);
 bool ml_engine_smoke_register_operators(MPI_Comm comm);
 bool ml_engine_smoke_arm_initial_tasks(void);
 void ml_engine_smoke_note_step_active(int n_active_local);
@@ -1350,6 +1359,8 @@ bool ml_engine_self_test_epoch1_hermite_boundary(MPI_Comm comm);
 bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm);
 /* Epoch 1 self-test: split steps through the DAG scheduler (ownership, 256-refusal drop, resume, explicit finish) */
 bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm);
+/* Epoch 1 self-test: read-only precheck before primary-idle query (busy-stream no-mutation vs idle launch) + lease safety */
+bool ml_engine_self_test_epoch1_precheck_and_lease(MPI_Comm comm);
 #endif
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

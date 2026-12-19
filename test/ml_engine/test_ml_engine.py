@@ -734,6 +734,13 @@ int main(int argc, char **argv)
         if(!sd_ok && local_rc == 0) {local_rc = 27;}
     }
 
+    /* 19. Epoch 1 read-only precheck (busy-stream zero-mutation vs idle launch) & MlModelLease overwrite safety */
+    {
+        bool pl_ok = ml_engine_self_test_epoch1_precheck_and_lease(MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("EPOCH1_PRECHECK_LEASE ok=%d\n", pl_ok ? 1 : 0);}
+        if(!pl_ok && local_rc == 0) {local_rc = 28;}
+    }
+
     int global_rc = 0;
     MPI_Allreduce(&local_rc, &global_rc, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ml_engine_finalize();

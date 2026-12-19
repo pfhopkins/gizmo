@@ -332,6 +332,7 @@ void begrun(void)
                                     __FILE__, __LINE__, __FUNCTION__);
     }
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
+  ml_engine_smoke_set_mode(All.MLSmokeMode);
   if(!ml_engine_smoke_register_operators(MPI_COMM_WORLD))
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register Epoch 1 smoke ML_ENGINE operators",
@@ -489,6 +490,9 @@ void begrun(void)
         All.NumFilesPerSnapshot = all.NumFilesPerSnapshot;
         All.NumFilesWrittenInParallel = all.NumFilesWrittenInParallel;
         All.TreeRebuild_ActiveFraction = all.TreeRebuild_ActiveFraction;
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+        All.MLSmokeMode = all.MLSmokeMode;
+#endif
         All.DomainBuild_ActiveFraction = all.DomainBuild_ActiveFraction;
 #ifdef MHD_MODIFIED_GRADIENT
         All.ActiveFractionForMGSweep = all.ActiveFractionForMGSweep;
@@ -1808,6 +1812,12 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "TreeRebuild_ActiveFraction");
       addr[nt] = &All.TreeRebuild_ActiveFraction;
       id[nt++] = REAL;
+
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+      strcpy(tag[nt], "MLSmokeMode");
+      addr[nt] = &All.MLSmokeMode;
+      id[nt++] = INT;
+#endif
 
 #ifdef MHD_MODIFIED_GRADIENT
       strcpy(tag[nt], "ActiveFractionForMGSweep");
@@ -3475,6 +3485,9 @@ void read_parameter_file(char *fname)
 #endif
                 if(strcmp("DomainBuild_ActiveFraction",tag[i])==0) {*((double *)addr[i])=0.05; printf("Tag %s (%s) not set in parameter file: defaulting to guess that we should re-decompose whenever 5 percent of the system is active. But this should be adjusted manually for performance and accuracy in most cases (=%g) \n",tag[i],alternate_tag[i],All.DomainBuild_ActiveFraction); continue;}
                 if(strcmp("TreeRebuild_ActiveFraction",tag[i])==0) {*((double *)addr[i])=All.DomainBuild_ActiveFraction; printf("Tag %s (%s) not set in parameter file: defaulting to rebuild the gravity tree on the same active fraction the domain is decomposed on (=%g). A decomposition always brings a new tree with it, so a larger value here has no effect; a smaller one rebuilds the tree on steps that keep the existing decomposition. \n",tag[i],alternate_tag[i],All.TreeRebuild_ActiveFraction); continue;}
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+                if(strcmp("MLSmokeMode",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to active guarded Epoch 1 smoke training (=%d; 0=idle, 1=active, 2=forced interference) \n",tag[i],alternate_tag[i],All.MLSmokeMode); continue;}
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
                 if(strcmp("ActiveFractionForMGSweep",tag[i])==0) {*((double *)addr[i])=DMIN(All.TreeRebuild_ActiveFraction, All.DomainBuild_ActiveFraction); printf("Tag %s (%s) not set in parameter file: defaulting to run the MG global solve on steps where at least the fraction of gas is active at which the tree or domain is rebuilt (=%g, the smaller of TreeRebuild_ActiveFraction=%g and DomainBuild_ActiveFraction=%g), i.e. when the step already does work over every element; on smaller steps the retained MG correction plus the local CG correction is used. Set 0 to solve on every step with active gas (much more expensive with a deep timestep hierarchy). \n",tag[i],alternate_tag[i],All.ActiveFractionForMGSweep,All.TreeRebuild_ActiveFraction,All.DomainBuild_ActiveFraction); continue;}
 #endif
