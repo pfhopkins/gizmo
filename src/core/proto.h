@@ -94,7 +94,7 @@ inline void check_child_identities(void) {}
 void do_first_halfstep_kick(bool defer_completion = false);
 void do_second_halfstep_kick(void);
 /* Test the moment's LDL^T pivots against roundoff before cofactor inversion. */
-KOKKOS_INLINE_FUNCTION static bool moment_has_full_rank(const Mat3<double> &moment, double trace)
+GIZMO_GPU_FUNCTION static inline bool moment_has_full_rank(const Mat3<double> &moment, double trace)
 {
     const double roundoff = 16.0 * DBL_EPSILON * trace;
     const double first_pivot = moment[0][0];
