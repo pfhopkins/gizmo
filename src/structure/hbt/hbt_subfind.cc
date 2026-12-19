@@ -1023,10 +1023,32 @@ void hbt_restart_parameters(double time_between_catalogues)
     All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.Time * All.TimeBetOnTheFlySubfind : All.Time + All.TimeBetOnTheFlySubfind;
 }
 
+/* collective: 0 if a KETJU chain member or a RUMI++ star is part-way through its step. It then sits on the chord of that step (drift velocity =
+   displacement / step, ketju_set_final_velocities, rumi_finish_drift), and its state at this time is kept for snapshot times only
+   (ketju_swap_output_velocities, rumi_swap_output_state): a catalogue-only output waits for the next synchronisation point without such a star */
+static int hbt_stars_on_true_state(void)
+{
+    int loc = 1, all = 1;
+#if defined(KETJU_REGULARIZATION) || defined(STARS_INTEGRATED_BY_RUMI)
+    for(int i = 0; i < NumPart && loc; i++)
+    {
+#ifdef KETJU_REGULARIZATION
+        if(P[i].KetjuIntegrated && P[i].Mass > 0 && !TimeBinActive[P[i].TimeBin]) {loc = 0;}   /* a member on an active bin got its MSTAR velocity back after the drift */
+#endif
+#ifdef STARS_INTEGRATED_BY_RUMI
+        if(P[i].Type == 4 && P[i].RumiIntegrated) {loc = 0;}   /* the flag is cleared where the star's step ends */
+#endif
+    }
+    MPI_Allreduce(&loc, &all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    return all;
+}
+
 /* calculate_non_standard_physics: catalogue-only output between snapshots (a denser history than the snapshots give) */
 void hbt_run_cadence(void)
 {
     if(!(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind)) {return;}
+    if(!hbt_stars_on_true_state()) {return;}   /* held back to the next synchronisation point; the schedule does not advance */
     const int nr = hbt_next_catalogue_only_number(All.TimeNextOnTheFlySubfind);   /* -1: a snapshot's catalogue was written since the scheduled time */
     if(nr >= 0) {gizmo_full_drift_to(All.Ti_Current); fof_fof(nr);}
     while(All.Time >= All.TimeNextOnTheFlySubfind) {if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlySubfind *= All.TimeBetOnTheFlySubfind;} else {All.TimeNextOnTheFlySubfind += All.TimeBetOnTheFlySubfind;}}
