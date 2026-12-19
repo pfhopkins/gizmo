@@ -259,6 +259,8 @@ static long long g_stat_published = 0;
 static long long g_stat_rejected_holdout = 0;
 static long long g_stat_adam_steps = 0;
 static long long g_stat_idle_dispatches = 0;
+static long long g_stat_split_steps_completed = 0; /* optimizer steps completed across >1 TRAIN quanta */
+static long long g_stat_split_step_discards   = 0; /* partial steps dropped after 256 owner refusals */
 static long long g_stat_primary_busy_skips = 0;
 static long long g_stat_budget_skips = 0;
 static long long g_stat_gen_published = 0;
@@ -505,25 +507,26 @@ void ml_engine_finalize(void)
 
     /* Collective across ALL ranks: rank 0 may have initialized/submitted jobs while
      * non-root ranks never called ml_engine_init() (prevents MPI_Reduce deadlock). */
-    /* 12 engine counters, then the published-model leases granted per operator, in one reduction. */
-    constexpr int N_FIN = 12 + ML_MAX_OPERATORS;
+    /* 14 engine counters, then the published-model leases granted per operator, in one reduction. */
+    constexpr int N_FIN = 14 + ML_MAX_OPERATORS;
     long long loc[N_FIN] = {g_stat_jobs_submitted, g_stat_jobs_skipped_busy,
                             g_stat_published, g_stat_rejected_holdout, g_stat_adam_steps,
                             g_stat_idle_dispatches, g_stat_primary_busy_skips, g_stat_budget_skips,
-                            dst.submitted, dst.quanta_dispatched, dst.chains_completed, dst.chains_failed};
-    for(int k = 0; k < ML_MAX_OPERATORS; k++) {loc[12 + k] = g_stat_leases_granted[k];}
+                            dst.submitted, dst.quanta_dispatched, dst.chains_completed, dst.chains_failed,
+                            g_stat_split_steps_completed, g_stat_split_step_discards};
+    for(int k = 0; k < ML_MAX_OPERATORS; k++) {loc[14 + k] = g_stat_leases_granted[k];}
     long long glob[N_FIN] = {0};
     MPI_Reduce(loc, glob, N_FIN, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    const long long *lease_glob = glob + 12;
+    const long long *lease_glob = glob + 14;
     double dag_step_max = dst.est_step_ms, dag_step_glob = 0.0;
     MPI_Reduce(&dag_step_max, &dag_step_glob, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
     if(ThisTask == 0 && (glob[0] > 0 || glob[6] > 0 || glob[7] > 0 || glob[8] > 0 || g_stat_gen_published > 0)) {
-        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f dag_step=%.4f) dag(sub=%lld q=%lld done=%lld fail=%lld) gen_pub=%lld low_prio=%d quar(%lld/%lld)\n",
+        printf("ML_ENGINE summary: async_jobs=%lld idle_disp=%lld prim_busy=%lld budget_skips=%lld busy_skips=%lld published=%lld rejected=%lld adam_steps=%lld est_ms(fix=%.3f step=%.4f dag_step=%.4f) dag(sub=%lld q=%lld done=%lld fail=%lld) gen_pub=%lld low_prio=%d quar(%lld/%lld) split_steps(done=%lld dropped=%lld)\n",
                glob[0], glob[5], glob[6], glob[7], glob[1], glob[2], glob[3], glob[4],
                g_est_fixed_ms, g_est_step_ms, dag_step_glob,
                glob[8], glob[9], glob[10], glob[11], g_stat_gen_published,
                low_prio_flag,
-               g_stat_quarantine_entries, g_stat_quarantine_recoveries);
+               g_stat_quarantine_entries, g_stat_quarantine_recoveries, glob[12], glob[13]);
         fflush(stdout);
     }
     /* Per-phase dispatch/completion & per-stage host/GPU latency summary (Epoch 1). */
@@ -3654,6 +3657,11 @@ struct MlDagNode
     uint64_t token = 0;
 };
 
+/* Lane-iteration rows per gradient block (split-step granularity; see MlTrainRows). A Deep Orbit-sized
+ * step (~3.5k samples over 32 teams x 1-2 lanes, ~0.01 ms/row on GB200) splits into ~0.04 ms blocks;
+ * steps of <= ML_TRAIN_ROW_BLOCK rows (the smoke operators) are a single block, numerically unchanged. */
+constexpr int ML_TRAIN_ROW_BLOCK = 4;
+
 struct MlDagSlot
 {
     int          op_id = -1;
@@ -3668,6 +3676,11 @@ struct MlDagSlot
     int          val_done = 0;
     int          age_dispatches = 0;
     int          train_budget_skips = 0;
+    int          rows_done = 0;       /* rows of the current optimizer step already accumulated (split step) */
+    int          step_rows = 0;       /* rows per step at the pinned geometry (0 = not yet known) */
+    int          step_teams = 0;      /* pinned team count of the step in progress */
+    int          owner_refusals = 0;  /* consecutive refusals while owning d_pgrad mid-step */
+    double       est_step_ms = -1.0;  /* per-slot GPU cost of one whole step (excl. fixed); < 0 = use global */
     uint64_t     base_published_gen = 0;
     double       last_val_med = 1.0e30;
     MlDagNode    nodes[ML_DAG_N_STAGES];
@@ -3682,6 +3695,8 @@ static int           g_dag_inflight_val_nhold = 0;
 static int           g_dag_inflight_val_ntrain = 0;
 static int           g_dag_inflight_local_snap = -1;
 static int           g_dag_val_owner_gslot = -1;
+static int           g_dag_train_owner_gslot = -1; /* slot whose split step owns g_gen_d_team_pgrad */
+static int           g_dag_inflight_rows = 0;      /* > 0: in-flight TRAIN is a split-step chunk of this many rows */
 static GizmoGpuEvent g_dag_start_ev;
 static GizmoGpuEvent g_dag_end_ev;
 static bool          g_dag_start_ev_created = false;
@@ -3722,6 +3737,10 @@ static void ml_dag_arm_chain(MlDagSlot &ds, int op_id, int slot_id, uint64_t tok
     ds.val_done           = 0;
     ds.age_dispatches     = 0;
     ds.train_budget_skips = 0;
+    ds.rows_done          = 0;
+    ds.step_rows          = 0;
+    ds.step_teams         = 0;
+    ds.owner_refusals     = 0;
     ds.base_published_gen = 0;
     ds.last_val_med       = 1.0e30;
     for(int k = 0; k < ML_DAG_N_STAGES; k++) {
@@ -3793,6 +3812,9 @@ static void ml_dag_fail_chain(MlDagSlot &ds, int failed_stage, bool proven_idle 
     g_dag_stats.chains_failed++;
     const int gs_fail = ml_resolve_global_slot(ds.op_id, ds.slot_id);
     if(gs_fail >= 0 && gs_fail == g_dag_val_owner_gslot) {g_dag_val_owner_gslot = -1;}
+    if(gs_fail >= 0 && gs_fail == g_dag_train_owner_gslot) {g_dag_train_owner_gslot = -1;}
+    ds.rows_done = 0;
+    ds.owner_refusals = 0;
     if(proven_idle) {
         if(gs_fail >= 0 && gs_fail < ML_MAX_SLOTS_TOTAL) {
             g_gen_slots[gs_fail].frozen_meta.held_by_train = 0;
@@ -3836,6 +3858,7 @@ static void ml_dag_finish_inflight_stage(void)
     MlDagSlot &ds = g_dag_slots[gs];
 
     const int n_steps_done = g_dag_inflight_steps;
+    const int chunk_rows   = g_dag_inflight_rows;
     const int val_nhold    = g_dag_inflight_val_nhold;
     const int val_ntrain   = g_dag_inflight_val_ntrain;
     const int local_snap   = g_dag_inflight_local_snap;
@@ -3849,6 +3872,7 @@ static void ml_dag_finish_inflight_stage(void)
     g_dag_inflight_stage      = -1;
     g_dag_inflight_phase      = -1;
     g_dag_inflight_steps      = 0;
+    g_dag_inflight_rows       = 0;
     g_dag_inflight_val_nhold  = 0;
     g_dag_inflight_val_ntrain = 0;
     g_dag_inflight_local_snap = -1;
@@ -3874,14 +3898,36 @@ static void ml_dag_finish_inflight_stage(void)
     if(stage == ML_DAG_TRAIN_QUANTUM) {
         ds.train_budget_skips = 0;
         if(!had_init && gpu_ms > 0.0) {
+            /* Whole-step cost observed: per step for whole steps, scaled from the chunk's rows for a split
+             * chunk (conservative: a final chunk also carries the optimizer update). */
             const int nst = std::max(1, n_steps_done);
-            const double per_step = std::max(0.002, (gpu_ms - g_dag_stats.est_fixed_ms) / (double)nst);
+            const double per_step = (chunk_rows > 0)
+                ? std::max(0.002, (gpu_ms - g_dag_stats.est_fixed_ms) * (double)std::max(1, ds.step_rows) / (double)chunk_rows)
+                : std::max(0.002, (gpu_ms - g_dag_stats.est_fixed_ms) / (double)nst);
             /* Clamp single-sample preemption / cold-clock spikes so a low-priority yield to a
              * foreground kernel cannot poison est_step_ms and permanently starve future quanta. */
             const double capped_obs = std::min(per_step, std::max(0.15, 2.5 * g_dag_stats.est_step_ms));
             g_dag_stats.est_step_ms = 0.80 * g_dag_stats.est_step_ms + 0.20 * capped_obs;
+            /* Per-slot estimate (operators differ by ~10x in step cost): the first observation seeds it
+             * unclamped (an outlier only shrinks the next chunks), later ones use the same spike clamp. */
+            if(ds.est_step_ms <= 0.0) {
+                ds.est_step_ms = per_step;
+            } else {
+                const double cap_slot = std::min(per_step, std::max(0.15, 2.5 * ds.est_step_ms));
+                ds.est_step_ms = 0.80 * ds.est_step_ms + 0.20 * cap_slot;
+            }
         }
-        ds.steps_done += n_steps_done;
+        if(chunk_rows > 0) {
+            ds.rows_done += chunk_rows;
+            if(ds.rows_done >= ds.step_rows) { /* this chunk carried the optimizer update */
+                ds.rows_done = 0;
+                ds.steps_done += 1;
+                if(g_dag_train_owner_gslot == gs) {g_dag_train_owner_gslot = -1;}
+                g_stat_split_steps_completed++;
+            }
+        } else {
+            ds.steps_done += n_steps_done;
+        }
         if(ds.steps_done >= ds.active_req.total_steps) {
             ds.nodes[ML_DAG_TRAIN_QUANTUM].state = ML_TASK_DONE;
         } else {
@@ -4022,12 +4068,53 @@ enum MlTrainLaunchStatus : int {
     ML_LAUNCH_QUARANTINED        = 3
 };
 
+/* Split optimizer steps: one step's gradient is accumulated over lane-iteration rows in fixed blocks of
+ * ML_TRAIN_ROW_BLOCK rows, so a step may be spread over several TRAIN quanta (each launch covers a block
+ * range; the optimizer update runs only with the last block). row_end <= 0 requests whole steps. */
+struct MlTrainRows {
+    int row_begin    = 0;
+    int row_end      = 0;
+    int pinned_teams = 0;   /* > 0: team count fixed for the whole step (worker -> sample mapping) */
+    int rows_total   = 0;   /* out: rows in one step at the launched geometry */
+    int teams_used   = 0;   /* out */
+};
+
+/* Gradient-kernel geometry for one optimizer step (single source for the launcher and the scheduler). */
+struct MlTrainGeometry {
+    bool use_smem_wg  = false;
+    int  active_lanes = 1;
+    int  n_teams      = 1;
+    int  rows         = 1;   /* lane-iteration rows = ceil(n_train / (n_teams * active_lanes)) */
+};
+static void ml_train_step_geometry(const MlArchSpec &arch, int n_train, int max_teams_override, MlTrainGeometry &g)
+{
+    const size_t lane_bytes = ml_engine_smem_bytes_for_arch(arch, true);
+    const size_t w_bytes    = (size_t)arch.n_params * sizeof(double);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    constexpr int max_lanes = ML_ENGINE_MAX_GRAD_LANES;
+    g.use_smem_wg           = (w_bytes + lane_bytes + w_bytes <= 24576u);
+    const int max_teams_def = ML_ENGINE_TRAIN_TEAMS;
+#else
+    constexpr int max_lanes = 1;
+    g.use_smem_wg           = false;
+    const int max_teams_def = ML_ENGINE_N_TEAMS;
+#endif
+    const int max_teams = (max_teams_override > 0 && max_teams_override < max_teams_def)
+                        ? max_teams_override : max_teams_def;
+    g.active_lanes = g.use_smem_wg
+        ? std::max(1, std::min(max_lanes, (int)((24576u - w_bytes) / std::max<size_t>(lane_bytes + w_bytes, 64u))))
+        : 1;
+    const int n_tr = std::max(1, n_train);
+    g.n_teams = std::max(1, std::min(max_teams, (n_tr + g.active_lanes - 1) / g.active_lanes));
+    g.rows    = (n_tr + g.n_teams * g.active_lanes - 1) / (g.n_teams * g.active_lanes);
+}
 static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, int n_steps,
                                                        bool init_weights, bool warm_start,
                                                        bool use_local_priv,
                                                        const double *aux_host,
                                                        bool sync_after,
-                                                       int max_teams_override);
+                                                       int max_teams_override,
+                                                       MlTrainRows *rows = nullptr);
 
 static bool ml_engine_launch_generic_holdout_device(int op_id, int slot_id,
                                                     const double *aux_host, bool sync_aux,
@@ -4079,6 +4166,8 @@ void ml_engine_dag_reset(void)
     g_dag_inflight_val_ntrain = 0;
     g_dag_inflight_local_snap = -1;
     g_dag_val_owner_gslot     = -1;
+    g_dag_train_owner_gslot   = -1;
+    g_dag_inflight_rows       = 0;
     g_dag_next_token          = 1ULL;
     g_bg_stream_quarantined   = false;
     g_bg_quarantine_gslot     = -1;
@@ -4241,10 +4330,25 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     const bool cold_phase_or_est = check_budget &&
         ((phase_id >= 0 && phase_id < ML_IDLE_N_PHASES && g_phase_dur_cnt[phase_id] < 4) ||
          g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].count < 1);
+    /* Bounded background SM/CU occupancy (1,024 active threads across both CUDA & HIP at lowest
+     * hardware stream priority): 32x32 on CUDA (~21.6% of GB200 SMs, empirically 72.9 us median
+     * vs 132 us at 16 teams, +0.000% treewalk & -0.11% GpuGravPacketWalk); 16x64 on HIP (~14.5% of
+     * MI250X CUs). Applied uniformly to BOTH background TRAIN_QUANTUM and VALIDATE. */
+#if defined(KOKKOS_ENABLE_HIP)
+    constexpr int ML_ENGINE_BG_TRAIN_TEAMS = 16;
+#else
+    constexpr int ML_ENGINE_BG_TRAIN_TEAMS = 32;
+#endif
+#ifdef ML_ENGINE_SMOKE_FORCE_INTERFERE
+    const int bg_teams = ML_ENGINE_TRAIN_TEAMS;
+#else
+    const int bg_teams = is_explicit ? ML_ENGINE_TRAIN_TEAMS : ML_ENGINE_BG_TRAIN_TEAMS;
+#endif
     bool any_ready_unfiltered = false;
     int best_gslot = -1;
     int best_stage = -1;
     int best_clamped_steps = 1;
+    int best_rows = 0;
     double best_score = -1.0e30;
     for(int s = 0; s < g_gen_slots_alloc; s++) {
         const int stg = ml_dag_next_ready_stage(g_dag_slots[s]);
@@ -4260,6 +4364,19 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         /* Exclusive ownership of shared holdout error buffer g_gen_h_dag_hold_errs across multi-chunk VALIDATE:
          * once a slot starts chunked VALIDATE, hold other slots' VALIDATE until the owner finishes or fails. */
         if(stg == ML_DAG_VALIDATE && g_dag_val_owner_gslot >= 0 && g_dag_val_owner_gslot != s) {continue;}
+        int cand_rows = 0; /* > 0: TRAIN chunk of a split optimizer step (rows of the pinned geometry) */
+        if(stg == ML_DAG_TRAIN_QUANTUM) {
+            /* A split step owns the shared per-team gradient rows until its optimizer update. */
+            if(g_dag_train_owner_gslot >= 0 && g_dag_train_owner_gslot != s) {continue;}
+            if(cand.step_rows <= 0) {
+                MlOperatorSpec csp{};
+                if(!ml_engine_get_operator_spec(cand.op_id, csp)) {continue;}
+                MlTrainGeometry cg{};
+                ml_train_step_geometry(csp.arch, gst.frozen_meta.n_train, bg_teams, cg);
+                cand.step_rows  = cg.rows;
+                cand.step_teams = cg.n_teams;
+            }
+        }
         any_ready_unfiltered = true;
         int cand_q_steps = (stg == ML_DAG_VALIDATE)
                          ? std::max(1, gst.frozen_meta.n_hold - cand.val_done)
@@ -4272,28 +4389,60 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #endif
         if(check_budget) {
             if(stg == ML_DAG_TRAIN_QUANTUM) {
-                const double budget_for_steps = q_budget_ms - g_dag_stats.est_fixed_ms;
-                int fit_steps = (g_dag_stats.est_step_ms > 1.0e-6 && budget_for_steps > 0.0)
-                              ? (int)floor(budget_for_steps / g_dag_stats.est_step_ms) : 0;
-                const double est_one_step_ms = g_dag_stats.est_fixed_ms + g_dag_stats.est_step_ms;
-                /* Multi-step packing strictly obeys ML_ENGINE_TARGET_QUANTUM_MS (100 us). If 1 step
-                 * slightly exceeds 100 us (e.g. cold clock) yet fits inside 200 us AND 50% of the
-                 * idle window, admit a single 1-step probe so the estimator can self-correct.
-                 * Per-slot bounded stale-estimator recovery: if preemption outliers pushed est_step_ms
-                 * above 200 us, count refusals per waiting TRAIN slot even while other slots dispatch,
-                 * and admit a 1-step calibration probe ONLY when it strictly fits the observed half-window
-                 * (half_avail_ms >= est_one_step_ms). */
-                if(fit_steps < 1 && est_one_step_ms <= q_hard_ms) {
-                    fit_steps = 1;
-                } else if(fit_steps < 1 && half_avail_ms >= est_one_step_ms) {
-                    if(cand.train_budget_skips >= 32) {
-                        fit_steps = 1;
-                    } else {
-                        cand.train_budget_skips++;
+                /* Whole steps pack under ML_ENGINE_TARGET_QUANTUM_MS (100 us), or one whole step if it fits
+                 * the 200 us hard cap. Otherwise the step is split into chunks of ML_TRAIN_ROW_BLOCK-row
+                 * blocks priced from this slot's own step cost: as many blocks as fit the target, one block
+                 * if it fits the hard cap, else (after 32 refusals) a one-block stale-estimator probe only
+                 * when it fits half the observed window. A slot with no measurement of its own and more than
+                 * one block per step calibrates with a single block first. Steps of one block keep the
+                 * original whole-step rules exactly. */
+                const double fixed_ms  = g_dag_stats.est_fixed_ms;
+                const bool   slot_meas = (cand.est_step_ms > 0.0);
+                const double est_step  = slot_meas ? cand.est_step_ms : g_dag_stats.est_step_ms;
+                const int    rows      = std::max(1, cand.step_rows);
+                const bool   multi_blk = (rows > ML_TRAIN_ROW_BLOCK);
+                bool whole = false;
+                if(cand.rows_done == 0 && (slot_meas || !multi_blk)) {
+                    int fit_steps = (est_step > 1.0e-6 && q_budget_ms - fixed_ms > 0.0)
+                                  ? (int)floor((q_budget_ms - fixed_ms) / est_step) : 0;
+                    if(fit_steps < 1 && fixed_ms + est_step <= q_hard_ms) {fit_steps = 1;}
+                    if(fit_steps >= 1) {
+                        cand_q_steps = std::min(cand_q_steps, cold_phase_or_est ? 1 : fit_steps);
+                        whole = true;
                     }
                 }
-                if(fit_steps < 1) {continue;}
-                cand_q_steps = std::min(cand_q_steps, cold_phase_or_est ? 1 : fit_steps);
+                if(!whole) {
+                    const double est_block  = est_step * (double)std::min(rows, ML_TRAIN_ROW_BLOCK) / (double)rows;
+                    const int    rem_rows   = rows - cand.rows_done;
+                    const int    rem_blocks = (rem_rows + ML_TRAIN_ROW_BLOCK - 1) / ML_TRAIN_ROW_BLOCK;
+                    int fit_blocks = (est_block > 1.0e-9 && q_budget_ms - fixed_ms > 0.0)
+                                   ? (int)floor((q_budget_ms - fixed_ms) / est_block) : 0;
+                    if(fit_blocks < 1 && fixed_ms + est_block <= q_hard_ms) {fit_blocks = 1;}
+                    if(fit_blocks < 1 && half_avail_ms >= fixed_ms + est_block) {
+                        if(cand.train_budget_skips >= 32) {
+                            fit_blocks = 1;
+                        } else {
+                            cand.train_budget_skips++;
+                        }
+                    }
+                    if(fit_blocks < 1) {
+                        /* Mid-step owner that cannot place a block: after a bounded number of refusals drop
+                         * the partial step (weights and optimizer state are untouched until the update) so
+                         * the shared gradient rows are released; the step restarts from row 0. */
+                        if(cand.rows_done > 0 && ++cand.owner_refusals >= 256) {
+                            cand.rows_done = 0;
+                            cand.owner_refusals = 0;
+                            if(g_dag_train_owner_gslot == s) {g_dag_train_owner_gslot = -1;}
+                            g_stat_split_step_discards++;
+                        }
+                        continue;
+                    }
+                    if(cold_phase_or_est || !slot_meas) {fit_blocks = 1;}
+                    fit_blocks   = std::min(fit_blocks, rem_blocks);
+                    cand_q_steps = 1;
+                    cand_rows    = (fit_blocks >= rem_blocks) ? rem_rows : fit_blocks * ML_TRAIN_ROW_BLOCK;
+                    if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;} /* a whole step after all */
+                }
             } else if(stg == ML_DAG_FREEZE) {
                 /* Non-subdivisible one-shot stage: bounded above by 0.50 ms AND 50% of the measured
                  * idle window so full 4,096-sample slices (~0.225 ms) remain dispatchable in ms-scale windows
@@ -4328,12 +4477,17 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                 if(q_budget_ms < g_dag_stats.est_fixed_ms) {continue;}
             }
         }
+        if(stg == ML_DAG_TRAIN_QUANTUM && !check_budget && cand.rows_done > 0) {
+            cand_q_steps = 1;
+            cand_rows    = cand.step_rows - cand.rows_done;
+        }
         const double score = cand.active_req.priority + 0.25 * (double)cand.age_dispatches;
         if(score > best_score) {
             best_score = score;
             best_gslot = s;
             best_stage = stg;
             best_clamped_steps = cand_q_steps;
+            best_rows = cand_rows;
         }
     }
     if(best_gslot < 0) {
@@ -4363,20 +4517,6 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     if(!sync_now && !g_dag_end_ev_created) {return false;}
 #else
     const bool sync_now = true;
-#endif
-    /* Bounded background SM/CU occupancy (1,024 active threads across both CUDA & HIP at lowest
-     * hardware stream priority): 32x32 on CUDA (~21.6% of GB200 SMs, empirically 72.9 us median
-     * vs 132 us at 16 teams, +0.000% treewalk & -0.11% GpuGravPacketWalk); 16x64 on HIP (~14.5% of
-     * MI250X CUs). Applied uniformly to BOTH background TRAIN_QUANTUM and VALIDATE. */
-#if defined(KOKKOS_ENABLE_HIP)
-    constexpr int ML_ENGINE_BG_TRAIN_TEAMS = 16;
-#else
-    constexpr int ML_ENGINE_BG_TRAIN_TEAMS = 32;
-#endif
-#ifdef ML_ENGINE_SMOKE_FORCE_INTERFERE
-    const int bg_teams = ML_ENGINE_TRAIN_TEAMS;
-#else
-    const int bg_teams = is_explicit ? ML_ENGINE_TRAIN_TEAMS : ML_ENGINE_BG_TRAIN_TEAMS;
 #endif
 
     auto record_tail_ev = [&](const ExecSpace &e) -> bool {
@@ -4444,11 +4584,20 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         const bool rec_start = g_dag_start_ev_created && (g_dag_start_ev.record(exec) == 0);
         const double *aux_ptr = (spec.arch.n_aux > 0 && ds.active_req.n_aux == spec.arch.n_aux)
                               ? ds.active_req.aux : nullptr;
-        const bool do_init = (ds.steps_done == 0);
+        /* Initialize (and capture the parent generation) only on the chain's first chunk: a resumed
+         * first step must keep the weights its accumulated gradient rows were computed against. */
+        const bool do_init = (ds.steps_done == 0 && ds.rows_done == 0);
         if(do_init) {ds.base_published_gen = g_gen_slots[best_gslot].published_gen;}
+        MlTrainRows tr{};
+        if(best_rows > 0) {
+            tr.row_begin    = ds.rows_done;
+            tr.row_end      = ds.rows_done + best_rows;
+            tr.pinned_teams = ds.step_teams;
+        }
         const int lstat = ml_engine_train_generic_quantum_device_impl(
             ds.op_id, ds.slot_id, q_steps, do_init, ds.active_req.warm_start != 0,
-            ds.active_req.local_only != 0, aux_ptr, sync_now, bg_teams);
+            ds.active_req.local_only != 0, aux_ptr, sync_now, bg_teams,
+            (best_rows > 0) ? &tr : nullptr);
         if(lstat == ML_LAUNCH_DEFERRED_NOT_READY) {
             /* Prior async H2D still in flight: leave stage QUEUED without failing chain or fencing! */
             ds.nodes[ML_DAG_TRAIN_QUANTUM].state = ML_TASK_QUEUED;
@@ -4469,6 +4618,16 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 
         commit_dispatch_bookkeeping();
         ds.train_budget_skips = 0;
+        if(best_rows > 0) {
+            if(tr.rows_total != ds.step_rows || tr.teams_used != ds.step_teams) {
+                /* geometry drift would change the sample -> row mapping mid-step: never continue it */
+                if(g_train_space) {g_train_space->fence();}
+                ml_dag_fail_chain(ds, ML_DAG_TRAIN_QUANTUM, true);
+                return true;
+            }
+            g_dag_train_owner_gslot = best_gslot;
+            ds.owner_refusals = 0;
+        }
         const bool rec_end = !sync_now && record_tail_ev(exec);
         g_stage_host_lat[ML_DAG_TRAIN_QUANTUM].record((MPI_Wtime() - th0) * 1000.0);
         if(!sync_now && !rec_end) {
@@ -4481,6 +4640,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         g_dag_inflight_stage    = ML_DAG_TRAIN_QUANTUM;
         g_dag_inflight_phase    = phase_id;
         g_dag_inflight_steps    = q_steps;
+        g_dag_inflight_rows     = best_rows;
         g_dag_inflight_had_init = do_init;
         if(sync_now) {
             ml_dag_finish_inflight_stage();
@@ -5823,6 +5983,8 @@ struct MlS08GradArgs {
     int               stride_n;
     int               raw_pad;
     int               loss_kind;
+    int               row_begin;   /* first lane-iteration row of this launch (multiple of ML_TRAIN_ROW_BLOCK) */
+    int               row_end;     /* one past the last row (block multiple, or the step's last row) */
     uint8_t           use_smem_wg;
     uint8_t           has_grad;
     uint8_t           has_val;
@@ -5883,11 +6045,9 @@ static void ml_s08_launch_team_grad_kernel(const ExecSpace &exec, int n_teams, i
             Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.n_p), [&](const int p) {
                 w_sh[p] = ga.w_glob[p];
             });
-            const int n_gz = ga.active_lanes * ga.n_p;
-            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_gz), [&](const int k) {
-                g_sh_base[k] = 0.0;
-            });
-        } else {
+        } else if(ga.row_begin == 0) {
+            /* one-lane global-accumulator path: zeroed once per optimizer step, then accumulated in
+             * sample order across every launch of the step (identical order split or unsplit) */
             Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.n_p), [&](const int p) {
                 team_g_glob[p] = 0.0;
             });
@@ -5898,6 +6058,19 @@ static void ml_s08_launch_team_grad_kernel(const ExecSpace &exec, int n_teams, i
         const bool k_has_grad = (ga.has_grad != 0);
         const bool k_has_val  = (ga.has_val != 0);
 
+        /* Rows are processed in fixed blocks of ML_TRAIN_ROW_BLOCK lane iterations. In the SMEM path each
+         * block starts from zeroed lane accumulators and its fixed-lane-order reduction is assigned (first
+         * block of the step) or added (later blocks) to this team's d_pgrad row, so a step split across
+         * launches at block boundaries performs exactly the additions of the unsplit step. */
+        for(int rb = ga.row_begin; rb < ga.row_end; rb += ML_TRAIN_ROW_BLOCK) {
+        const int rb_end = (rb + ML_TRAIN_ROW_BLOCK < ga.row_end) ? (rb + ML_TRAIN_ROW_BLOCK) : ga.row_end;
+        if(ga.use_smem_wg) {
+            const int n_gz = ga.active_lanes * ga.n_p;
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, n_gz), [&](const int k) {
+                g_sh_base[k] = 0.0;
+            });
+            tm.team_barrier();
+        }
         Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.active_lanes), [&](const int lt) {
             const int worker_id = tid * ga.active_lanes + lt;
             double *lane_g = ga.use_smem_wg ? (g_sh_base + (size_t)lt * ga.w_dbls) : team_g_glob;
@@ -5909,7 +6082,9 @@ static void ml_s08_launch_team_grad_kernel(const ExecSpace &exec, int n_teams, i
             double *bar_y  = adj_b + (size_t)ga.stride_n;
             double *y_p    = bar_y + (size_t)ga.raw_pad;
 
-            for(int idx = worker_id; idx < ga.n_train; idx += ga.n_workers) {
+            for(int r = rb; r < rb_end; r++) {
+                const int idx = worker_id + r * ga.n_workers;
+                if(idx >= ga.n_train) {break;}
                 const int s_i = (ga.d_perm != nullptr) ? (int)ga.d_perm[idx] : idx;
                 const double *rec = ga.d_samp + (size_t)s_i * (size_t)ga.stride;
                 const double *x_in = rec;
@@ -5973,14 +6148,17 @@ static void ml_s08_launch_team_grad_kernel(const ExecSpace &exec, int n_teams, i
 
         if(ga.use_smem_wg) {
             tm.team_barrier();
+            const bool first_block = (rb == 0);
             Kokkos::parallel_for(Kokkos::TeamThreadRange(tm, ga.n_p), [&](const int p) {
                 double s = 0.0;
                 for(int lt = 0; lt < ga.active_lanes; lt++) {
                     s += g_sh_base[(size_t)lt * ga.w_dbls + (size_t)p];
                 }
-                team_g_glob[p] = s;
+                team_g_glob[p] = first_block ? s : (team_g_glob[p] + s);
             });
+            tm.team_barrier(); /* reduction reads g_sh before the next block zeroes it */
         }
+        } /* row blocks */
     });
 }
 
@@ -6066,7 +6244,8 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
                                                        bool use_local_priv,
                                                        const double *aux_host,
                                                        bool sync_after,
-                                                       int max_teams_override)
+                                                       int max_teams_override,
+                                                       MlTrainRows *rows)
 {
     MlOperatorSpec spec{};
     const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
@@ -6077,6 +6256,7 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
     if(spec.arch.max_width > ML_MAX_ONLINE_WIDTH || spec.arch.n_layers > ML_MAX_LAYERS) {return ML_LAUNCH_FAILED;}
     if(spec.arch.n_aux > 0 && aux_host == nullptr) {return ML_LAUNCH_FAILED;}
     if(!init_weights && !st.work_initialized) {return ML_LAUNCH_FAILED;}
+    if(rows != nullptr && rows->row_end > 0 && init_weights && rows->row_begin != 0) {return ML_LAUNCH_FAILED;}
 
     const bool do_warm_priv = (init_weights && warm_start && use_local_priv && st.local_priv_valid);
     const bool do_warm_pub  = (init_weights && warm_start && !use_local_priv &&
@@ -6208,23 +6388,15 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
     const size_t w_bytes    = w_dbls * sizeof(double);
 
 #if defined(KOKKOS_ENABLE_HIP)
-    constexpr int max_lanes  = ML_ENGINE_MAX_GRAD_LANES;
     const int team_threads   = 64;
-    const bool use_smem_wg   = (w_bytes + lane_bytes + w_bytes <= 24576u);
-    const int max_teams_def  = ML_ENGINE_TRAIN_TEAMS;
 #elif defined(KOKKOS_ENABLE_CUDA)
-    constexpr int max_lanes  = ML_ENGINE_MAX_GRAD_LANES;
     const int team_threads   = 32;
-    const bool use_smem_wg   = (w_bytes + lane_bytes + w_bytes <= 24576u);
-    const int max_teams_def  = ML_ENGINE_TRAIN_TEAMS;
 #else
-    constexpr int max_lanes  = 1;
     const int team_threads   = 1;
-    const bool use_smem_wg   = false;
-    const int max_teams_def  = ML_ENGINE_N_TEAMS;
 #endif
-    const int max_teams = (max_teams_override > 0 && max_teams_override < max_teams_def)
-                        ? max_teams_override : max_teams_def;
+    MlTrainGeometry geo{};
+    ml_train_step_geometry(arch, n_train, max_teams_override, geo);
+    const bool use_smem_wg = geo.use_smem_wg;
     /* SMEM-tiled multi-lane gradient kernel (zero atomics, zero global weight reads / gradient RMWs
      * during sample loop, coalesced 1-row/team flush into d_pgrad <= 0.75 MiB, <= 24 KiB SMEM/LDS):
      * - Each team runs 1 warp/wavefront (32 CUDA / 64 HIP threads) so parameter-wide loads, reductions,
@@ -6234,14 +6406,24 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
      * - Fast path (use_smem_wg): stages w_sh[n_p] + active_lanes * (g_sh[n_p] + tape) in SMEM,
      *   cooperatively reduces active_lanes g_sh rows into d_pgrad[tid * n_p + p] in fixed order.
      * - Fallback (huge n_p): 1 lane/team writing d_pgrad[tid * n_p + p] directly. */
-    const int active_lanes = use_smem_wg
-        ? std::max(1, std::min(max_lanes, (int)((24576u - w_bytes) / std::max<size_t>(lane_bytes + w_bytes, 64u))))
-        : 1;
+    const int active_lanes = geo.active_lanes;
     const size_t team_bytes = use_smem_wg
         ? (w_dbls + (size_t)active_lanes * (w_dbls + lane_dbls)) * sizeof(double)
         : lane_dbls * sizeof(double);
-    const int n_teams       = std::max(1, std::min(max_teams, (n_train + active_lanes - 1) / active_lanes));
+    const int n_teams       = (rows != nullptr && rows->pinned_teams > 0)
+                            ? rows->pinned_teams
+                            : geo.n_teams;
+    if(n_teams > ML_ENGINE_TRAIN_TEAMS) {return ML_LAUNCH_FAILED;} /* d_pgrad holds one row per team */
     const int n_workers     = n_teams * active_lanes;
+    const int rows_total    = (n_train + n_workers - 1) / n_workers;
+    const bool split_step   = (rows != nullptr && rows->row_end > 0);
+    const int row_begin     = split_step ? rows->row_begin : 0;
+    const int row_end       = split_step ? std::min(rows->row_end, rows_total) : rows_total;
+    if(split_step && (n_steps != 1 || row_begin < 0 || row_begin >= row_end ||
+                      (row_begin % ML_TRAIN_ROW_BLOCK) != 0 ||
+                      (row_end < rows_total && (row_end % ML_TRAIN_ROW_BLOCK) != 0))) {return ML_LAUNCH_FAILED;}
+    const bool apply_update = (row_end >= rows_total);
+    if(rows != nullptr) {rows->rows_total = rows_total; rows->teams_used = n_teams;}
 
     const double *wp_ptr    = g_gen_d_work_params.d.data() + p_off;
     double *pgrad_ptr       = g_gen_d_team_pgrad.d.data();
@@ -6267,6 +6449,7 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
         hdelta, rfloor, loss.val_weight, loss.grad_weight,
         team_bytes, w_dbls, lane_dbls,
         n_p, n_train, n_workers, active_lanes, stride, stride_n, raw_pad, loss.loss_kind,
+        row_begin, row_end,
         use_smem_wg ? (uint8_t)1 : (uint8_t)0,
         has_grad ? (uint8_t)1 : (uint8_t)0,
         has_val ? (uint8_t)1 : (uint8_t)0
@@ -6276,6 +6459,7 @@ static int ml_engine_train_generic_quantum_device_impl(int op_id, int slot_id, i
     const RangePolicy adam_rp(exec, 0, n_p);
     for(int step = 0; step < n_steps; step++) {
         ml_s08_launch_team_grad_kernel(exec, n_teams, team_threads, ga);
+        if(!apply_update) {break;} /* split step: more row blocks follow in later quanta */
 
         st.work_adam_t++;
         const uint32_t t_step = st.work_adam_t;
@@ -6320,6 +6504,7 @@ bool ml_engine_train_generic_quantum_device(int op_id, int slot_id, int n_steps,
                                             const double *aux_host,
                                             bool sync_after)
 {
+    if(g_dag_train_owner_gslot >= 0) {return false;} /* a split step owns the shared gradient buffer */
     return ml_engine_train_generic_quantum_device_impl(
                op_id, slot_id, n_steps, init_weights, warm_start, false,
                aux_host, sync_after, 0) == ML_LAUNCH_OK;
@@ -7737,6 +7922,164 @@ bool ml_engine_self_test_epoch1_hermite_boundary(MPI_Comm comm)
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
     return all_ok(ok);
+}
+
+/* Epoch 1: split optimizer steps. For a smem-path and a global-accumulator-path operator (steps of
+ * > 2 row blocks with a short final block): any chunking of a step at block boundaries gives weights
+ * bit-identical to the unsplit step; a skipped or duplicated block changes them (known positive); the
+ * unsplit gradient matches an independent host sum over the frozen training set; the direct training
+ * entry refuses while a split step owns the shared gradient rows. */
+bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
+{
+    int my_rank = 0;
+    MPI_Comm_rank(comm, &my_rank);
+    auto all_ok = [&](int lok) -> bool {
+        int g = 0;
+        MPI_Allreduce(&lok, &g, 1, MPI_INT, MPI_MIN, comm);
+        return g == 1;
+    };
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+
+    const int widths[2] = {16, 36}; /* 353 params: SMEM lanes; 1513 params: one-lane global accumulator */
+    int ids[2] = {-1, -1};
+    for(int k = 0; k < 2; k++) {
+        MlOperatorSpec op{};
+        snprintf(op.name, sizeof(op.name), "epoch1_split_w%d", widths[k]);
+        op.n_slots = 1;
+        op.arch.in_dim = 3; op.arch.raw_out_dim = 1; op.arch.val_target_dim = 1;
+        op.arch.head_kind = ML_HEAD_VECTOR;
+        op.arch.n_layers = 3;
+        op.arch.layers[0] = {ML_LAYER_DENSE, 3,         widths[k], ML_ACT_TANH,   0, 0, 0, 0};
+        op.arch.layers[1] = {ML_LAYER_DENSE, widths[k], widths[k], ML_ACT_TANH,   0, 0, 0, 0};
+        op.arch.layers[2] = {ML_LAYER_DENSE, widths[k], 1,         ML_ACT_LINEAR, 0, 0, 0, 0};
+        op.loss = {ML_LOSS_HUBER_ABS, 1.0e30, 0.1, 1.0, 0.0};   /* plain L2: host reference is exact */
+        op.opt  = {ML_OPT_SGD_MOMENTUM, 1.0, 0.0, 1.0e30};     /* step 1: w1 = w0 - g */
+        op.gate = {0.15, 0.30, 0.50, 0.0, 0.05};
+        ids[k] = ml_engine_register_operator(op, false);
+    }
+    int ok = (ids[0] >= 0 && ids[1] >= 0 && ml_engine_alloc_generic_pools()) ? 1 : 0;
+    if(!all_ok(ok)) {ml_engine_reset_registry(); return false;}
+
+    int path_ok[2] = {0, 0}, short_tail = 0;
+    if(my_rank == 0) {
+        const int N = 3600;
+        uint64_t rng = 0x5EEDF00DCAFE1234ULL;
+        auto ru = [&rng]() -> double {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return ((double)(rng & 0xFFFFFFFFULL) / 4294967296.0) * 2.0 - 1.0;
+        };
+        std::vector<double> rec((size_t)N * 5);
+        std::vector<uint64_t> keys((size_t)N);
+        for(int i = 0; i < N; i++) {
+            keys[i] = (uint64_t)(i + 1);
+            double *q = rec.data() + (size_t)i * 5;
+            q[0] = ru(); q[1] = ru(); q[2] = ru();
+            q[3] = sin(1.3 * q[0]) + 0.5 * q[1] * q[2];
+            q[4] = 1.0;
+        }
+        for(int k = 0; k < 2 && ok; k++) {
+            const int id = ids[k];
+            MlOperatorSpec sp{};
+            const int gslot = ml_resolve_global_slot(id, 0, &sp);
+            if(gslot < 0) {ok = 0; break;}
+            if(!ml_engine_stage_samples_host(id, 0, rec.data(), keys.data(), nullptr, N, false) ||
+               !ml_engine_freeze_samples_raw(id, 0, nullptr, 500ULL, 33ULL + (uint64_t)k)) {ok = 0; break;}
+            const int n_p = (int)sp.arch.n_params;
+            const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
+            auto read_w = [&]() -> std::vector<double> {
+                auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), g_gen_d_work_params.d_range(p_off, p_off + n_p));
+                return std::vector<double>(h.data(), h.data() + n_p);
+            };
+            /* Two optimizer steps under a chunk plan; plan entries are row ranges, {-1,-1} = whole step. */
+            int rows_total = 0;
+            auto run = [&](const std::vector<std::vector<std::pair<int,int>>> &plan) -> std::vector<double> {
+                for(size_t st = 0; st < plan.size(); st++) {
+                    for(size_t c = 0; c < plan[st].size(); c++) {
+                        const bool init = (st == 0 && c == 0);
+                        MlTrainRows tr{};
+                        MlTrainRows *trp = nullptr;
+                        if(plan[st][c].first >= 0) {tr.row_begin = plan[st][c].first; tr.row_end = plan[st][c].second; trp = &tr;}
+                        if(ml_engine_train_generic_quantum_device_impl(id, 0, 1, init, false, false, nullptr, true, 0, trp) != ML_LAUNCH_OK) {ok = 0;}
+                        if(trp && tr.rows_total > 0) {rows_total = tr.rows_total;}
+                    }
+                }
+                return read_w();
+            };
+            const std::vector<std::pair<int,int>> whole = {{-1, -1}};
+            /* probe the geometry with one split launch covering the whole step */
+            const std::vector<double> w_single = run({{{0, 1 << 30}}, {{0, 1 << 30}}});
+            const int R = rows_total, B = ML_TRAIN_ROW_BLOCK;
+            if(R <= 2 * B) {ok = 0; break;}
+            if(R % B != 0) {short_tail = 1;}
+            auto blocks_of = [&](int nb) {
+                std::vector<std::pair<int,int>> v;
+                for(int r = 0; r < R; r += nb * B) {v.push_back({r, std::min(R, r + nb * B)});}
+                return v;
+            };
+            const std::vector<double> w_whole = run({whole, whole});
+            const std::vector<double> w_b1    = run({blocks_of(1), blocks_of(2)});
+            const std::vector<double> w_b3    = run({blocks_of(3), blocks_of(1)});
+            const std::vector<double> w_skip  = run({{{0, B}, {2 * B, R}}, whole});
+            const std::vector<double> w_dup   = run({{{0, 2 * B}, {B, R}}, whole});
+            const size_t nb = (size_t)n_p * sizeof(double);
+            if(memcmp(w_whole.data(), w_single.data(), nb) != 0 ||
+               memcmp(w_whole.data(), w_b1.data(), nb) != 0 ||
+               memcmp(w_whole.data(), w_b3.data(), nb) != 0) {ok = 0;}
+            if(memcmp(w_whole.data(), w_skip.data(), nb) == 0 ||
+               memcmp(w_whole.data(), w_dup.data(), nb) == 0) {ok = 0;}
+
+            /* Host reference for the first step's gradient: g = (w0 - w1) for SGD-momentum lr=1. */
+            const std::vector<double> w1 = run({whole});
+            std::vector<double> w0((size_t)n_p, 0.0);
+            ml_generic_cold_init_params(sp.arch, gslot, id, w0.data());
+            const MlGenericSlotState &gs = g_gen_slots[gslot];
+            const int n_train = gs.frozen_meta.n_train, stride = gs.frozen_meta.stride;
+            const int sample_base = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE * g_gen_max_stride;
+            auto h_s = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                           g_gen_d_samples.d_range(sample_base, sample_base + n_train * stride));
+            std::vector<uint32_t> perm((size_t)n_train);
+            int n_perm = 0;
+            if(!ml_engine_read_frozen_perm_host(id, 0, perm.data(), n_train, n_perm) || n_perm != n_train) {ok = 0; break;}
+            const MlArchSpec &a = sp.arch;
+            const int stride_n = a.max_width, raw_pad = std::max(4, std::min(ML_MAX_DIM, a.raw_out_dim));
+            const size_t lane_dbls = (ml_engine_smem_bytes_for_arch(a, true) + sizeof(double) - 1u) / sizeof(double);
+            std::vector<double> tape(std::max((size_t)(2 * a.n_layers + 2) * (size_t)stride_n + 2 * (size_t)raw_pad, lane_dbls) + 16, 0.0);
+            double *x_h = tape.data(), *z_h = x_h + (size_t)a.n_layers * stride_n, *adj_a = z_h + (size_t)a.n_layers * stride_n;
+            double *adj_b = adj_a + stride_n, *bar_y = adj_b + stride_n, *y_p = bar_y + raw_pad;
+            std::vector<double> g_host((size_t)n_p, 0.0);
+            for(int idx = 0; idx < n_train; idx++) {
+                const double *r = h_s.data() + (size_t)perm[idx] * (size_t)stride;
+                ml_eval_forward_tape(a, w0.data(), nullptr, r, false, x_h, z_h, adj_a, y_p, nullptr);
+                for(int j = 0; j < a.raw_out_dim; j++) {bar_y[j] = 0.0;}
+                bar_y[0] = r[a.in_dim + a.val_target_dim] * (y_p[0] - r[a.in_dim]);
+                ml_eval_backward_tape(a, w0.data(), nullptr, false, bar_y, nullptr, g_host.data(), x_h, z_h, adj_a, adj_b);
+            }
+            double gmax = 0.0, emax = 0.0;
+            for(int p = 0; p < n_p; p++) {
+                const double gh = g_host[p] / (double)n_train, gd = w0[p] - w1[p];
+                gmax = std::max(gmax, fabs(gh));
+                emax = std::max(emax, fabs(gh - gd));
+            }
+            if(!(gmax > 0.0) || emax > 1.0e-9 * gmax) {ok = 0;}
+            MlTrainGeometry geo{};
+            ml_train_step_geometry(sp.arch, n_train, 0, geo);
+            path_ok[k] = (k == 0) ? (geo.use_smem_wg && geo.active_lanes > 1) : (!geo.use_smem_wg);
+            printf("EPOCH1_SPLIT_STEP op=%s n_p=%d n_train=%d rows=%d smem=%d lanes=%d teams=%d grad_rel_err=%.3e\n",
+                   sp.name, n_p, n_train, R, geo.use_smem_wg ? 1 : 0, geo.active_lanes, geo.n_teams,
+                   (gmax > 0.0) ? emax / gmax : -1.0);
+            ml_engine_release_frozen_samples_raw(id, 0, g_train_space);
+        }
+        /* Direct training entry refuses while a split step owns the shared gradient rows. */
+        g_dag_train_owner_gslot = 0;
+        if(ml_engine_train_generic_quantum_device(ids[0], 0, 1, true, false)) {ok = 0;}
+        g_dag_train_owner_gslot = -1;
+        if(!path_ok[0] || !path_ok[1] || !short_tail) {ok = 0;}
+    }
+    const bool pass = all_ok(ok);
+    ml_engine_release_generic_pools();
+    ml_engine_reset_registry();
+    return pass;
 }
 #endif /* ML_ENGINE_ENABLE_SELF_TESTS */
 
