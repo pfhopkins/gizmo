@@ -71,26 +71,29 @@ static void node_bound_invalid_report(const int *flag, const char *venue)
  * fixed, and pending kicks do not change vmax or the box. Use the host
  * predictor arithmetic with outward rounding for stale bounds. */
 template <typename Center>
-static KOKKOS_INLINE_FUNCTION int sender_routing_node(
+static KOKKOS_INLINE_FUNCTION uint64_t sender_routing_node(
     GxSenderRoutingNode &out, const Center &center, double len, double vmax,
     integertime ti, integertime now, const DriftKickTableView &tables,
     unsigned int flags, int next, int sibling, int base, int count,
     int foreign_base, int pseudo_base)
 {
-    if(!(flags & (1u << BITFLAG_TOPLEVEL)) || ti < 0 || ti > now) {return 1;}
+    constexpr uint64_t kInvalidBit = (1ULL << 32);
+    if(!(flags & (1u << BITFLAG_TOPLEVEL)) || ti < 0 || ti > now) {return kInvalidBit;}
     const bool internal = (flags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) != 0;
     /* Match the host's foreign-child skip. Any other escape from the compact
      * topology (including a pseudo transition outside a leaf cut) declines
      * the certificate. The host can handle those layouts using its full walk. */
     if(!internal || (next >= foreign_base && next < pseudo_base)) {next = sibling;}
     if((next >= 0 && (next < base || next - base >= count)) ||
-       (sibling >= 0 && (sibling < base || sibling - base >= count))) {return 1;}
+       (sibling >= 0 && (sibling < base || sibling - base >= count))) {return kInvalidBit;}
+    uint64_t dilated = 0ULL;
     if(ti != now) {
         const double delta = motion_bound_widening(vmax, ti, now, &tables);
-        if(!motion_bound_widening_is_valid(delta)) {return 1;}
+        if(!motion_bound_widening_is_valid(delta)) {return kInvalidBit;}
+        if(delta > len) {dilated = 1ULL;}
         len += delta;
     }
-    if(!(len >= 0.0 && len < 1.e30)) {return 1;}
+    if(!(len >= 0.0 && len < 1.e30)) {return kInvalidBit;}
     for(int d = 0; d < 3; ++d) {out.center[d] = (double)center[d];}
     out.len = (MyFloat)len;
     if(ti != now) {
@@ -102,7 +105,7 @@ static KOKKOS_INLINE_FUNCTION int sender_routing_node(
     }
     out.child = internal ? (next >= 0 ? next - base : -1) : GX_SENDER_TOP_LEAF;
     out.sibling = sibling >= 0 ? sibling - base : -1;
-    return 0;
+    return dilated;
 }
 
 extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int count)
@@ -118,25 +121,31 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
     const auto *ext = Extnodes_base;
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     using DeviceNodes = Kokkos::View<GxSenderRoutingNode *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>;
-    int bad = 0;
+    uint64_t stat = 0ULL;
+    auto too_stale_or_invalid = [count](uint64_t s) -> int {
+        const uint64_t invalid = s >> 32;
+        const uint64_t dilated = s & 0xffffffffULL;
+        return (invalid != 0ULL || dilated * 20ULL > (uint64_t)count) ? 1 : 0;
+    };
     if(host_view || (!retired && !device_aos)) {
         if(!host_view && (!nodes || !ext)) {return 1;}
         const auto tables = drift_kick_table_view_host();
         std::unique_ptr<GxSenderRoutingNode[]> packed(new GxSenderRoutingNode[count]);
 #ifdef _OPENMP
-#pragma omp parallel for reduction(|:bad) schedule(static) if(count >= 8192)
+#pragma omp parallel for reduction(+:stat) schedule(static) if(count >= 8192)
 #endif
         for(int k = 0; k < count; ++k) {
             if(host_view) {
                 const auto &n = hv->nodes[k];
-                bad |= sender_routing_node(packed[k], n.center, n.len, n.vmax, n.ti_current, now, tables,
-                                           n.bitflags, n.nextnode, n.sibling, base, count, foreign, pseudo);
+                stat += sender_routing_node(packed[k], n.center, n.len, n.vmax, n.ti_current, now, tables,
+                                            n.bitflags, n.nextnode, n.sibling, base, count, foreign, pseudo);
             } else {
                 const auto &n = nodes[k];
-                bad |= sender_routing_node(packed[k], n.center, n.len, ext[k].vmax, n.Ti_current, now, tables,
-                                           n.u.d.bitflags, n.u.d.nextnode, n.u.d.sibling, base, count, foreign, pseudo);
+                stat += sender_routing_node(packed[k], n.center, n.len, ext[k].vmax, n.Ti_current, now, tables,
+                                            n.u.d.bitflags, n.u.d.nextnode, n.u.d.sibling, base, count, foreign, pseudo);
             }
         }
+        const int bad = too_stale_or_invalid(stat);
         if(!bad) {
             using HostNodes = Kokkos::View<const GxSenderRoutingNode *, Kokkos::HostSpace, Unmanaged>;
             Kokkos::deep_copy(DeviceNodes(out, count), HostNodes(packed.get(), count));
@@ -151,20 +160,20 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
     DriftKickTableView tables{};
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables, /*stop_on_oom=*/false) != 0) {return 1;}
     const auto soa = retired ? *m : gpu_gravity_tree_soa_t{};
-    Kokkos::parallel_reduce("gx_sender_routing_nodes", count, KOKKOS_LAMBDA(int k, int &invalid) {
+    Kokkos::parallel_reduce("gx_sender_routing_nodes", count, KOKKOS_LAMBDA(int k, uint64_t &acc) {
         if(retired) {
-            invalid |= sender_routing_node(out[k], soa.center[k], soa.len[k], soa.vmax[k],
-                                           soa.node_ti[k], now, tables, soa.bitflags[k],
-                                           soa.nextnode[k], soa.sibling[k], base, count, foreign, pseudo);
+            acc += sender_routing_node(out[k], soa.center[k], soa.len[k], soa.vmax[k],
+                                       soa.node_ti[k], now, tables, soa.bitflags[k],
+                                       soa.nextnode[k], soa.sibling[k], base, count, foreign, pseudo);
         } else {
             const auto &n = nodes[k];
-            invalid |= sender_routing_node(out[k], n.center, n.len, ext[k].vmax, n.Ti_current,
-                                           now, tables, n.u.d.bitflags, n.u.d.nextnode, n.u.d.sibling,
-                                           base, count, foreign, pseudo);
+            acc += sender_routing_node(out[k], n.center, n.len, ext[k].vmax, n.Ti_current,
+                                       now, tables, n.u.d.bitflags, n.u.d.nextnode, n.u.d.sibling,
+                                       base, count, foreign, pseudo);
         }
-    }, Kokkos::BOr<int>(bad));
+    }, Kokkos::Sum<uint64_t>(stat));
     const int error = gizmo_gpu_check_last_error("gx_sender_routing_nodes", count, -1, false);
-    return bad || error;
+    return too_stale_or_invalid(stat) || error;
 }
 
 /* --- dispatcher ---------------------------------------------------------- */

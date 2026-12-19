@@ -89,9 +89,9 @@ static inline int srm_discrete_hbm_world(void)
     return g_srm_discrete_hbm_world;
 }
 /* The censored baseline provides no savings estimate. On discrete HBM
- * start far enough out to avoid retrying a recently stopped envelope flood. */
-static inline int srm_release_initial(void) { return srm_discrete_hbm_world() ? 16 : 2; }
-static inline int srm_release_max(void)     { return srm_discrete_hbm_world() ? 64 : 16; }
+ * start far enough out to avoid repeatedly triggering catastrophic envelope floods. */
+static inline int srm_release_initial(void) { return srm_discrete_hbm_world() ? 64 : 2; }
+static inline int srm_release_max(void)     { return srm_discrete_hbm_world() ? 256 : 16; }
 int g_vol_censored_release_backoff = 0; /* zero until the first volume stop in this probe series */
 integertime g_build_ti = 0;
 double g_lifetime_drift = 0.0;    /* undilated drift factor over the tree's expected lifetime, from the build */
@@ -1701,7 +1701,7 @@ void source_reach_map_measure_decay(const long long *a, const char *caller,
 {
     if(!g_map_this_tree || !g_valid) {return;}
     constexpr long long min_queries = 4096;
-    const long long min_activity = (All.TotNumPart + 99) / 100;
+    const long long min_activity = (All.TotNumPart + 399) / 400;
     if(GlobNumForceUpdate < min_activity ||
        -a[5] * NTask < std::max(min_queries, min_activity)) {return;}
 
@@ -1718,22 +1718,26 @@ void source_reach_map_measure_decay(const long long *a, const char *caller,
     auto &sample = g_decay_samples[(caller_hash ^ radius_policy ^ supply_mask) % 8];
     const SrmDecaySample current{caller_hash, radius_policy, supply_mask, reach_scale,
                                  {global_queries, -a[5], max_sent, max_received}, -a[0] * 1.e-6, 0};
-    bool comparable = sample.caller == caller_hash && sample.radius_policy == radius_policy &&
+    const bool same_caller = sample.caller == caller_hash && sample.radius_policy == radius_policy &&
         sample.supply_mask == supply_mask && sample.reach_scale == reach_scale;
-    for(int k = 0; k < 4 && comparable; ++k) {
-        const long long lo = std::min(sample.workload[k], current.workload[k]);
-        const long long hi = std::max(sample.workload[k], current.workload[k]);
-        comparable = hi <= 2 * lo;
+    if(!same_caller || sample.workload[0] <= 0) {sample = current; return;}
+    if(All.Ti_Current == g_build_ti) {
+        /* Refresh baseline on same-timestamp fresh-tree calls (never charge decay on a fresh tree). */
+        if(global_queries >= sample.workload[0]) {sample = current;}
+        return;
     }
-    if(!comparable) {sample = current; return;}
-    if(All.Ti_Current == g_build_ti) {return;}
 
-    /* Compare global query volumes within a similar peak workload. Faster
-     * calls pay debt down, and ordinary timing noise gets 25% headroom. */
+    /* Scale fresh discovery time linearly by global query count (with a 20 ms
+     * fixed launch/collective floor and 25% headroom). Ignore sub-50 ms calls
+     * so small-step jitter never accumulates spurious rebuild debt. */
     const double fixed = std::min(sample.fresh_time, 0.02);
-    const double allowed = 1.25 * (fixed + (sample.fresh_time - fixed) *
-                                   (double)global_queries / sample.workload[0]);
-    sample.debt = std::max(sample.debt + current.fresh_time - allowed, 0.0);
+    const double scale = (double)global_queries / (double)sample.workload[0];
+    const double allowed = 1.25 * (fixed + std::max(sample.fresh_time - fixed, 0.0) * scale);
+    if(current.fresh_time > 0.05 && current.fresh_time > allowed) {
+        sample.debt += current.fresh_time - allowed;
+    } else if(current.fresh_time < allowed) {
+        sample.debt = std::max(sample.debt - 0.5 * (allowed - current.fresh_time), 0.0);
+    }
     /* The startup timing includes one-time allocation and is a poor predictor
      * of replacing the first long-lived tree. Price that replacement with a
      * startup ceiling until steady-state build timings are available. */
