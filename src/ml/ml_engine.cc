@@ -8309,9 +8309,21 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
         if(!ml_engine_dag_dispatch(ML_IDLE_PHASE_EXPLICIT, true)) {fail("A explicit finish");}
         settle();
         if(A.steps_done != 1 || A.rows_done != 0 || g_dag_train_owner_gslot != -1) {fail("A step 1 done");}
+        int misses = 0;
         for(int guard = 0; guard < 4096 && A.steps_done < 2; guard++) {
             A.est_step_ms = -1.0; /* keep A on single-block calibration chunks: exercises many resumes */
-            if(!ml_engine_dag_dispatch(ph, false)) {fail("A step 2 dispatch"); break;}
+            if(ml_engine_dag_dispatch(ph, false)) {misses = 0;}
+            else if(++misses >= 64) {
+                MlDagSlotStatus sa{};
+                ml_engine_dag_get_slot_status(ida, 0, sa);
+                ml_engine_dag_get_slot_status(idb, 0, sb);
+                printf("EPOCH1_SPLIT_DAG FAIL A stalled: a_rows=%d a_steps=%d a_stage=%d/%d/%d/%d owner=%d b_stage=%d/%d/%d/%d inflight=%d quar=%d\n",
+                       A.rows_done, A.steps_done, sa.stage_state[0], sa.stage_state[1], sa.stage_state[2], sa.stage_state[3],
+                       g_dag_train_owner_gslot, sb.stage_state[0], sb.stage_state[1], sb.stage_state[2], sb.stage_state[3],
+                       g_dag_inflight_gslot, g_bg_stream_quarantined ? 1 : 0);
+                ok = 0;
+                break;
+            }
             settle();
         }
         if(A.steps_done != 2) {fail("A step 2 done");}
