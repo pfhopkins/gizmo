@@ -4505,7 +4505,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                             if(prev_valid)
                             {
                                 domain_findSplit_work_balanced_snapped(n_segments, NTopleaves, prev_leaf_owner, snapped_start, snapped_end);
-                                if(!snapped_start.empty())
+                                if(!snapped_start.empty() &&
+                                   (!std::equal(snapped_start.begin(), snapped_start.end(), fresh_start) ||
+                                    !std::equal(snapped_end.begin(), snapped_end.end(), fresh_end)))
                                 {
                                     std::vector<double> snapped_table;
                                     domain_keep_owners_fill_seg_table(n_segments, snapped_start.data(), snapped_end.data(),
@@ -4520,12 +4522,9 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                     }
                                 }
                             }
-                            /* Only run the unsnapped global fresh solver as the feasibility fallback
-                             * when no previous owner map exists or Cand2Snapped did not produce a
-                             * verified map, avoiding doubling split_c2 host OMP work when snapped
-                             * cuts already dominate. */
-                            if(cand2_snap_map.empty() && cand2_snap_pol_map.empty() &&
-                               solve_fresh(fresh_start, fresh_end, seg_tbl, cand2_owner, cand2_pol_owner, cand2_pol_map))
+                            /* Feasible cuts can move more bytes. Let each distinct cut compete using
+                             * current rank residence, with the existing unsnapped relabel as well. */
+                            if(solve_fresh(fresh_start, fresh_end, seg_tbl, cand2_owner, cand2_pol_owner, cand2_pol_map))
                             {
                                 cand2_map.resize((size_t) NTopleaves);
                                 for(int s = 0; s < n_segments; s++)
