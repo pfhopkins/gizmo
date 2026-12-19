@@ -3174,7 +3174,10 @@ static void gx_walk_export_discover(
             }
         } else if(vol_probe_armed) {
             const bool high_fanout = envelope_count > 4LL * std::max(65536LL, (long long)n_local_queries);
-            if(!env_range_ok || env_bytes > (1024LL << 20) || (env_bytes > (256LL << 20) && high_fanout)) {
+            /* The fanout heuristic is for a cold probe. After a measured
+               map release, take the ordinary route within the hard limits. */
+            const bool cold_fanout = probe_budget >= 0.0 && env_bytes > (256LL << 20) && high_fanout;
+            if(!env_range_ok || env_bytes > (1024LL << 20) || cold_fanout) {
                 probe_stopped = 2;
             }
         }
