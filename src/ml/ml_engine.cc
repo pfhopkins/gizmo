@@ -3767,6 +3767,10 @@ struct MlDagNode
  * 30 rows at 0.055 ms per row (1.64 ms whole), linear in rows, so one row per block (~0.06 ms) is the
  * granularity that fits the 0.10 ms quantum target. */
 constexpr int ML_TRAIN_ROW_BLOCK = 1;
+/* Steps of at most this many rows always run whole (priced by their whole-step cost): splitting is for
+ * large steps, and a small step split into one-row chunks pays the per-launch overhead several times per
+ * optimizer step (measured: a 1-row smoke chunk costs ~0.07 ms GPU, almost all of it launch overhead). */
+constexpr int ML_TRAIN_SMALL_STEP_ROWS = 4;
 
 
 struct MlDagSlot
@@ -4545,7 +4549,7 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                 const bool   slot_meas = (cand.est_step_ms > 0.0);
                 const double est_step  = slot_meas ? cand.est_step_ms : g_dag_stats.est_step_ms;
                 const int    rows      = std::max(1, cand.step_rows);
-                const bool   multi_blk = (rows > ML_TRAIN_ROW_BLOCK);
+                const bool   multi_blk = (rows > ML_TRAIN_SMALL_STEP_ROWS); /* only large steps are split */
                 bool whole = false;
                 if(cand.rows_done == 0 && (slot_meas || !multi_blk)) {
                     int fit_steps = (est_step > 1.0e-6 && q_budget_ms - fixed_ms > 0.0)

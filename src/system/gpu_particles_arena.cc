@@ -16,6 +16,9 @@
 #include <exception>
 #include <string>
 #include <mutex>
+#include <thread>
+#include <condition_variable>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 #if defined(KOKKOS_ENABLE_HIP)
@@ -1389,14 +1392,90 @@ static void device_headroom_snapshot_refresh(void)
     g_hr_snap_age      = 0;
 }
 
+/* Routine (age-based) snapshot refreshes run on a small helper thread: the driver's free-memory query
+ * costs ~0.4 ms with tails of tens of ms, and a background-dispatch check sits on the host's critical
+ * path. The helper does nothing but that query on this rank's device; it reads the allocator's issued
+ * bytes before and after the query and keeps the sample only if no allocation landed in between. The
+ * first snapshot, the retake after a pressure drain, and the tight-memory retake stay synchronous. */
+static std::mutex              g_hr_thread_mutex;
+static std::condition_variable g_hr_thread_cv;
+static bool                    g_hr_thread_started = false;
+static bool                    g_hr_req = false;
+static bool                    g_hr_stop = false;
+static bool                    g_hr_stopped = false;   /* worker acknowledged the stop */
+static void device_headroom_refresh_worker(int dev)
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    (void)cudaSetDevice(dev);
+#elif defined(KOKKOS_ENABLE_HIP)
+    (void)hipSetDevice(dev);
+#endif
+    for(;;) {
+        {
+            std::unique_lock<std::mutex> lk(g_hr_thread_mutex);
+            g_hr_thread_cv.wait(lk, []{ return g_hr_req || g_hr_stop; });
+            if(g_hr_stop) {g_hr_stopped = true; g_hr_thread_cv.notify_all(); return;}
+            g_hr_req = false;
+        }
+        size_t issued_before = 0;
+        {std::lock_guard<std::mutex> guard(g_device_cache_mutex); issued_before = device_issued_bytes_locked();}
+        size_t free_b = 0, tot_b = 0;
+        const int ok = (gizmo_gpu_device_memory(&free_b, &tot_b) != 0 && tot_b > 0) ? 1 : 0;
+        if(!ok) {continue;}
+        const size_t rank_hbm = device_deferral_rank_hbm_bytes(tot_b);
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        if(device_issued_bytes_locked() != issued_before || g_device_cache_closed) {continue;} /* raced an allocation: drop */
+        g_hr_snap_valid    = 1;
+        g_hr_snap_free_b   = free_b;
+        g_hr_snap_tot_b    = tot_b;
+        g_hr_snap_rank_hbm = rank_hbm;
+        g_hr_snap_issued_b = issued_before;
+        g_hr_snap_age      = 0;
+    }
+}
+/* Post a routine retake to the helper; false if it cannot run (the caller then retakes synchronously). */
+static bool device_headroom_request_refresh(void)
+{
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    std::lock_guard<std::mutex> lk(g_hr_thread_mutex);
+    if(g_hr_stop) {return false;}
+    if(!g_hr_thread_started) {
+        int dev = 0;
+#if defined(KOKKOS_ENABLE_CUDA)
+        if(cudaGetDevice(&dev) != cudaSuccess) {dev = 0;}
+#else
+        if(hipGetDevice(&dev) != hipSuccess) {dev = 0;}
+#endif
+        /* detached: a run that stops without the teardown release must not std::terminate on a joinable thread */
+        try {std::thread(device_headroom_refresh_worker, dev).detach(); g_hr_thread_started = true;}
+        catch(...) {return false;}
+    }
+    g_hr_req = true;
+    g_hr_thread_cv.notify_one();
+    return true;
+#else
+    return false;
+#endif
+}
+static void device_headroom_refresh_thread_stop(void)
+{
+    std::unique_lock<std::mutex> lk(g_hr_thread_mutex);
+    g_hr_stop = true;
+    g_hr_thread_cv.notify_all();
+    if(g_hr_thread_started) {g_hr_thread_cv.wait(lk, []{ return g_hr_stopped; });} /* no device query after this */
+    g_hr_thread_started = false;
+}
+
 /* Current (free, total, per-rank share) estimate; false if no device snapshot can be taken. */
 static bool device_headroom_values(size_t *free_b, size_t *tot_b, size_t *rank_hbm)
 {
     for(int pass = 0; ; pass++) {
         bool stale = false;
+        bool age_only = false;
         {
             std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-            stale = !g_hr_snap_valid || g_hr_snap_age >= HR_SNAP_MAX_AGE_STEPS;
+            age_only = g_hr_snap_valid && g_hr_snap_age >= HR_SNAP_MAX_AGE_STEPS;
+            stale = !g_hr_snap_valid;
             if(!stale || pass > 0) {
                 if(!g_hr_snap_valid) {return false;}
                 const size_t issued_now = device_issued_bytes_locked();
@@ -1405,9 +1484,13 @@ static bool device_headroom_values(size_t *free_b, size_t *tot_b, size_t *rank_h
                 *free_b   = (g_hr_snap_free_b > held_b) ? (g_hr_snap_free_b - held_b) : 0u;
                 *tot_b    = g_hr_snap_tot_b;
                 *rank_hbm = g_hr_snap_rank_hbm;
-                /* tight regime: decide on a snapshot taken this step */
+                /* tight regime: decide on a snapshot taken this step (synchronously) */
                 stale = (pass == 0 && g_hr_snap_age > 0 && *free_b < g_hr_snap_tot_b / 3u);
-                if(!stale) {return true;}
+                if(!stale) {
+                    /* routine retake off the critical path; synchronous only if the helper cannot run */
+                    if(!age_only || device_headroom_request_refresh()) {return true;}
+                    stale = true;
+                }
             }
         }
         device_headroom_snapshot_refresh(); /* pass 1 always returns above */
@@ -1600,6 +1683,7 @@ extern "C" void gizmo_gpu_device_cache_release(void)
 {
 #ifdef DEVICE_CACHE_ENABLED
     {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_closed = 1;}
+    device_headroom_refresh_thread_stop();   /* no device query may outlive the release */
     gizmo_gpu_device_cache_drain();
 #endif
 }
