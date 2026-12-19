@@ -3,6 +3,8 @@
 /* SUBCLUSTER between two outputs (host code, no MPI, no GIZMO globals):
    - links between the previous and the current clusters by GADGET-4's scores over the member keys
      (structure/hbt/hbt_history_core.h): main progenitor of every current cluster, descendant of every previous one;
+     a star is looked up by its own key only (no lineage rule, whatever hbt_history_params.lineage says): stars neither
+     split nor spawn, so a key that descends from a member's key belongs to another particle, which was no member;
    - recovery (subcluster_params.track_previous): the stars of a previous cluster that are in no current cluster are
      tried again as a candidate, in the host that holds most of them, if they are at least min_stars and more than
      the cluster's stars inside its descendant (none if it has no descendant; the descendant is decided by its 16
@@ -58,7 +60,7 @@ static inline void subcluster_track(const subcluster_params &sp, const hbt_unbin
     {
         for(long p : host_stars[h])
         {
-            int exact; long idx = hbt_history_lookup(tkeys, ntable, pkey[p], hp.lineage, &exact);
+            int exact; long idx = hbt_history_lookup(tkeys, ntable, pkey[p], 0, &exact);   /* own key only */
             if(idx >= 0 && tsub[idx] == HBT_NONE) {idx = -1;}
             if(idx >= 0 && (tsub[idx] < 0 || tsub[idx] >= nprev)) {res.status = 1; return;}   /* table does not belong to a catalogue of nprev clusters */
             if(idx >= 0) {psub[p] = tsub[idx]; prank[p] = trank[idx]; pidx[p] = idx; res.nmatched++;}
@@ -138,7 +140,7 @@ static inline void subcluster_link(const hbt_history_params &hp, const hbt_key_t
     {
         for(long j = cat.member_offset[c]; j < cat.member_end(c); j++)
         {
-            int exact = 0; const long ix = (ntable > 0) ? hbt_history_lookup(tk, ntable, key[cat.member[j]], hp.lineage, &exact) : -1;
+            int exact = 0; const long ix = (ntable > 0) ? hbt_history_lookup(tk, ntable, key[cat.member[j]], 0, &exact) : -1;   /* own key only */
             if(ix < 0 || tsub[ix] == HBT_NONE) {continue;}
             ps.push_back(tsub[ix]); pr.push_back(trank[ix]); cs.push_back(c); cr.push_back(j - cat.member_offset[c]); ms.push_back(mass[cat.member[j]]); ridx.push_back(ix);
         }
