@@ -695,7 +695,7 @@ static void report_memory_ledger_impl(const char *when, int always)
                           "  kokkos %.0f cur / %.0f hw: SoA %.0f tree-AoS %.0f tree-SoA %.0f walk %.0f runner %.0f sidecar %.0f"
                           " tscratch-b %.0f tscratch-m %.0f ngl-sidx %.0f ngl-pairs %.0f ngl-packet %.0f (peak %.0f) ngl-moded %.0f (peak %.0f) ngl-other %.0f"
                           " mg-graph %.0f (peak %.0f) mg-insert %.0f (peak %.0f; HYPRE's own memory is not observed) dev-cache %.0f (peak %.0f)"
-                          " unclass %.0f\n",
+                          " domain %.0f timestep %.0f ghost %.0f unclass %.0f\n",
                           node_kok_cur / (1024.0 * 1024.0), node_kok_hw / (1024.0 * 1024.0),
                           bkt_mb[GIZMO_KOKBUCKET_PARTICLE_SOA], bkt_mb[GIZMO_KOKBUCKET_TREE_ARRAYS],
                           bkt_mb[GIZMO_KOKBUCKET_GRAVITY_TREE_SOA], bkt_mb[GIZMO_KOKBUCKET_GRAVITY_WALK],
@@ -708,6 +708,7 @@ static void report_memory_ledger_impl(const char *when, int always)
                           bkt_mb[GIZMO_KOKBUCKET_MG_GRAPH], bkt_hw_mb[GIZMO_KOKBUCKET_MG_GRAPH],
                           bkt_mb[GIZMO_KOKBUCKET_MG_INSERT], bkt_hw_mb[GIZMO_KOKBUCKET_MG_INSERT],
                           bkt_mb[GIZMO_KOKBUCKET_DEVICE_CACHE], bkt_hw_mb[GIZMO_KOKBUCKET_DEVICE_CACHE],
+                          bkt_mb[GIZMO_KOKBUCKET_DOMAIN], bkt_mb[GIZMO_KOKBUCKET_TIMESTEP], bkt_mb[GIZMO_KOKBUCKET_GHOST],
                           bkt_mb[GIZMO_KOKBUCKET_UNCLASSIFIED]);
             /* Space split only when more than one space class is nonzero (on a CPU/OpenMP
                backend everything is host/shared, so this line is suppressed). */

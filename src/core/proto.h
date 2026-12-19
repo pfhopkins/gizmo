@@ -750,6 +750,9 @@ enum {
   GIZMO_KOKBUCKET_MG_GRAPH,             /* label prefix mg_graph_  (MG div(B) face graph, its per-row values and build scratch) */
   GIZMO_KOKBUCKET_MG_INSERT,            /* label prefix mg_insert_ (MG solver insertion arrays, freed once HYPRE has assembled) */
   GIZMO_KOKBUCKET_DEVICE_CACHE,         /* label gpu_device_cache (reusable device blocks of a call's lifetime, in use or kept) */
+  GIZMO_KOKBUCKET_DOMAIN,              /* domain migration windows and repartitioning workspace */
+  GIZMO_KOKBUCKET_TIMESTEP,            /* device timebin membership and step workspace */
+  GIZMO_KOKBUCKET_GHOST,               /* ghost exchange maps, envelopes, and wire buffers */
   GIZMO_KOKBUCKET_UNCLASSIFIED,
   GIZMO_KOKBUCKET_COUNT
 };

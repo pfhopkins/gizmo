@@ -112,6 +112,14 @@ static int classify_bucket(const char *label)
     if(!strncmp(label, "mg_graph_",           9)) {return GIZMO_KOKBUCKET_MG_GRAPH;}
     if(!strncmp(label, "mg_insert_",         10)) {return GIZMO_KOKBUCKET_MG_INSERT;}
     if(!strcmp(label, "gpu_device_cache"))         {return GIZMO_KOKBUCKET_DEVICE_CACHE;}
+    if(!strncmp(label, "domain_",            7) ||
+       !strncmp(label, "gpu_domain_",       11)) {return GIZMO_KOKBUCKET_DOMAIN;}
+    if(!strncmp(label, "timebin_",           8) ||
+       !strncmp(label, "timestep_",          9) ||
+       !strncmp(label, "step_",              5) ||
+       !strcmp(label, "next_timebin_link") ||
+       !strcmp(label, "previous_timebin_link"))   {return GIZMO_KOKBUCKET_TIMESTEP;}
+    if(!strncmp(label, "gx_",                 3)) {return GIZMO_KOKBUCKET_GHOST;}
     return GIZMO_KOKBUCKET_UNCLASSIFIED;
 }
 
