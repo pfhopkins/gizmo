@@ -2706,10 +2706,11 @@ static int gpu_grav_walk_team_size_max(const F &f, size_t scratch_bytes)
 }
 
 template <int MaxLanes, class F>
-static void gpu_grav_walk_team_launch(const char *tag, int league, int team, size_t scratch_bytes, const F &f)
+static void gpu_grav_walk_team_launch(const char *tag, int league, int team, size_t scratch_bytes, const F &f, size_t continuation_bytes = 0)
 {
     GravWalkTeamPolicy<MaxLanes> policy(league, team, 1);
     policy.set_scratch_size(0, Kokkos::PerTeam(scratch_bytes));
+    if(continuation_bytes) {policy.set_scratch_size(1, Kokkos::PerTeam(continuation_bytes));}
     Kokkos::parallel_for(tag, policy, f);
     Kokkos::fence();
     gizmo_gpu_check_last_error(tag, league, -1);
@@ -2815,10 +2816,16 @@ static_assert(sizeof(gpu_grav_member_sums_t) == sizeof(gpu_grav_member_sums_with
  * ---------------------------------------------------------------------- */
 
 #define GRAV_PACKET_Q_DEV_MAX 256               /* members per packet on the device; a larger configured packet size is walked as several packets */
+/* Production cooperative row. Both the kernel and the launcher use these dimensions. */
+static constexpr int GRAV_COOP_TEAM = 64;
+static constexpr int GRAV_COOP_FRONTIER_PER_LANE = 4;
+static constexpr int GRAV_COOP_CHUNK = 128;
+static constexpr int GRAV_COOP_STEPS = 32;
+
 #define GRAV_PACKET_LOCAL_STACK 16              /* continuations a walker keeps itself; the oldest moves to the frontier when full */
 
 struct gpu_grav_packet_scratch_plan_t {
-    size_t open_inputs, member_inputs, lane_sums, frontier, frontier_masks, records, record_masks, local, local_masks, walker_masks, counters, bytes;
+    size_t open_inputs, member_inputs, lane_sums, frontier, frontier_masks, records, record_masks, local, local_masks, walker_masks, counters, bytes, continuation_bytes, shortfalls;
 };
 
 /* The scratch a team needs for one launch shape: q_dev members, team_size threads,
@@ -2829,14 +2836,15 @@ struct gpu_grav_packet_scratch_plan_t {
  * team asks for none.  Zero leaves the region empty rather than merely unused -- the scratch
  * request is what team_size_max is asked about, so an unused region is a real cost in
  * occupancy, not just in bytes. */
-static struct gpu_grav_packet_scratch_plan_t
-gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int frontier_cap, int chunk_cap, int local_stack, int shares_member_state, int sums_in_scratch)
+template <class MaskWord>
+static constexpr gpu_grav_packet_scratch_plan_t
+gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int frontier_cap, int chunk_cap, int local_stack, bool shares_member_state, bool sums_in_scratch, bool compact, int pending_shortfalls = 0)
 {
     static_assert(alignof(gpu_grav_member_sums_t) <= 16,
                   "overlaying the post-walk fold buffer at scratch offset 0 requires <= 16-byte alignment");
-    struct gpu_grav_packet_scratch_plan_t p;
+    gpu_grav_packet_scratch_plan_t p{};
     DevicePacketScratchLayout layout;
-    p.open_inputs    = layout.take((size_t) q_dev * sizeof(gpu_grav_open_inputs_t), alignof(gpu_grav_open_inputs_t));
+    p.open_inputs    = layout.take(compact ? 0 : (size_t) q_dev * sizeof(gpu_grav_open_inputs_t), alignof(gpu_grav_open_inputs_t));
     /* a flavour whose whole team evaluates, or that keeps its sums in scratch, publishes each member's
        full inputs, which every lane working on that member reads.  When sums live in scratch throughout
        the walk (sums_in_scratch), lane_sums needs its own non-overlapping region; when sums stay in
@@ -2846,14 +2854,18 @@ gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int front
     p.member_inputs  = layout.take(shares_member_state ? (size_t) q_dev * sizeof(gpu_grav_member_inputs_t) : 0, alignof(gpu_grav_member_inputs_t));
     p.lane_sums      = sums_in_scratch ? layout.take((size_t) team_size * sizeof(gpu_grav_member_sums_t), alignof(gpu_grav_member_sums_t)) : 0;
     p.frontier       = layout.take((size_t) frontier_cap * sizeof(device_packet_item_t), alignof(device_packet_item_t));
-    p.frontier_masks = layout.take((size_t) frontier_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
+    DevicePacketScratchLayout continuations;
+    auto &local_layout = compact ? continuations : layout;
+    p.frontier_masks = local_layout.take((size_t) frontier_cap * mask_words * sizeof(MaskWord), alignof(MaskWord));
     /* The evaluator derives the leaf tag and node kind from the index. */
     p.records        = layout.take((size_t) chunk_cap * sizeof(int), alignof(int));
-    p.record_masks   = layout.take((size_t) chunk_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
-    p.local          = layout.take((size_t) team_size * local_stack * sizeof(device_packet_item_t), alignof(device_packet_item_t));
-    p.local_masks    = layout.take((size_t) team_size * local_stack * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
-    p.walker_masks   = layout.take((size_t) team_size * 3 * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));   /* a walker's item mask + its two scratch masks */
+    p.record_masks   = layout.take((size_t) chunk_cap * mask_words * sizeof(MaskWord), alignof(MaskWord));
+    p.local          = local_layout.take((size_t) team_size * local_stack * sizeof(device_packet_item_t), alignof(device_packet_item_t));
+    p.local_masks    = local_layout.take((size_t) team_size * local_stack * mask_words * sizeof(MaskWord), alignof(MaskWord));
+    p.walker_masks   = layout.take((size_t) team_size * 3 * mask_words * sizeof(MaskWord), alignof(MaskWord));   /* a walker's item mask + its two scratch masks */
     p.counters       = layout.take(DEVICE_PACKET_COUNTER_SLOTS * sizeof(int), alignof(long long));
+    p.shortfalls = continuations.take((size_t) team_size * pending_shortfalls * sizeof(int), alignof(int));
+    p.continuation_bytes = continuations.bytes;
     const size_t fold_bytes = (!sums_in_scratch && shares_member_state)
                                   ? ((size_t) (team_size / 2) * sizeof(gpu_grav_member_sums_t))
                                   : 0;
@@ -2925,17 +2937,17 @@ struct GravPacketMaskedPolicy {
     static constexpr int  packet_size      = TREE_QUERY_PACKET_SIZE;
 
     /* Which members take this particle leaf, and the record that the flush evaluates. */
-    template <class Engine>
+    template <class Engine, class Open, class MaskWord>
     KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
-    visit_leaf(const Engine &e, int no, const gpu_grav_open_inputs_t *open,
-               const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
-               int *ctr, int *records, device_packet_mask_word_t *rmasks) const
+    visit_leaf(const Engine &e, int no, const Open *open,
+               const MaskWord *mask, MaskWord *accept_mask,
+               int *ctr, int *records, MaskWord *rmasks) const
     {
         const int W = e.device_traversal().mask_words;
         device_packet_mask_clear(accept_mask, W);
         for(int m = 0; m < e.device_packet_width(); m++) {
             if(!device_packet_mask_test(mask, m)) {continue;}
-            if(gpu_grav_leaf_member_accepts(e.ctx, no, open[m])) {device_packet_mask_set(accept_mask, m);}
+            if(gpu_grav_leaf_member_accepts(e.ctx, no, e.open_at(open, m))) {device_packet_mask_set(accept_mask, m);}
         }
         if(!device_packet_mask_any(accept_mask, W)) {return GRAV_PACKET_STEP_CONTINUE;}
         const int r = e.device_traversal().record_reserve(ctr);
@@ -2947,12 +2959,12 @@ struct GravPacketMaskedPolicy {
 
     /* Which members accept this node's multipole and which must descend into it, and the record
      * for the accepting ones.  `open_mask` is the engine's: it decides the continuation from it. */
-    template <class Engine>
+    template <class Engine, class Open, class MaskWord>
     KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
-    visit_node(const Engine &e, int no, const gpu_grav_node_prelude_t &nd, const gpu_grav_open_inputs_t *open,
-               const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
-               device_packet_mask_word_t *open_mask, int *ctr, int *records,
-               device_packet_mask_word_t *rmasks, int &n_note, int &n_unship, int &has_trunc) const
+    visit_node(const Engine &e, int no, const gpu_grav_node_prelude_t &nd, const Open *open,
+               const MaskWord *mask, MaskWord *accept_mask,
+               MaskWord *open_mask, int *ctr, int *records,
+               MaskWord *rmasks, int &n_note, int &n_unship, int &has_trunc) const
     {
         const int W = e.device_traversal().mask_words;
         device_packet_mask_clear(accept_mask, W); device_packet_mask_clear(open_mask, W);
@@ -2960,9 +2972,9 @@ struct GravPacketMaskedPolicy {
         for(int m = 0; m < e.device_packet_width(); m++) {
             if(!device_packet_mask_test(mask, m)) {continue;}
             Vec3<MyFloat> s_node; MyFloat mass_node; Vec3<double> dr; double r2;
-            if(!gpu_grav_node_member_geometry(e.ctx, nd, open[m], s_node, mass_node, dr, r2)) {continue;}   /* a star member is done with a pure-star node */
+            if(!gpu_grav_node_member_geometry(e.ctx, nd, e.open_at(open, m), s_node, mass_node, dr, r2)) {continue;}   /* a star member is done with a pure-star node */
             int note;
-            const gravtree_open_t pred = gpu_grav_node_member_decide(e.ctx, nd, open[m], mass_node, r2, note);
+            const gravtree_open_t pred = gpu_grav_node_member_decide(e.ctx, nd, e.open_at(open, m), mass_node, r2, note);
             if(note != GPU_GRAV_NOTE_NONE) {
                 n_note++;
                 if(note == GPU_GRAV_NOTE_TRUNCATED) {has_trunc = 1;}
@@ -2994,10 +3006,7 @@ struct GravPacketMaskedPolicy {
  * at large N under the FIRE physics). */
 struct GravPacketMaskedTeamPolicy : GravPacketMaskedPolicy {
     static constexpr bool team_evaluates = true;
-    /* Cooperative teams back up each walker's local ring with a shared frontier,
-     * so a 4-deep local stack keeps total team scratch under 32 KiB (allowing
-     * 2 resident teams per 64 KiB CU/SM) while overflowing excess continuations
-     * directly to idle walkers via the full frontier. */
+    /* Only a full frontier sends a continuation to this lane's four-entry ring. */
     static constexpr int  local_stack    = 4;
 };
 
@@ -3037,6 +3046,31 @@ struct GpuGravPacketWalk {
        (g_grav_coop_rows), or one thread per member of a packet. */
     static constexpr int launch_lanes = Policy::team_evaluates ? GRAV_WALK_LAUNCH_LANES
                                       : ((Policy::packet_size < GRAV_PACKET_Q_DEV_MAX) ? Policy::packet_size : GRAV_PACKET_Q_DEV_MAX);
+    /* Narrow GPU teams that hold lane sums in LDS compact their masks and use
+     * level 1 for the frontier's masks, the full-frontier continuation ring and
+     * rare LET shortfalls. The frontier indices, record chunk and force fold stay
+     * in level 0. Leave room for Kokkos' team-reduction scratch prefix. */
+#ifdef GIZMO_GPU_COMPILER
+    static constexpr bool gpu_backend = true;
+#else
+    static constexpr bool gpu_backend = false;
+#endif
+    static constexpr bool compact = gpu_backend && Policy::team_evaluates
+                                    && Policy::packet_size <= 8 && Policy::sums_in_scratch;
+    static constexpr int PEND_SF_CAP = 8;
+    using MaskWord = std::conditional_t<compact, unsigned char, device_packet_mask_word_t>;
+    using Open = std::conditional_t<compact, gpu_grav_member_inputs_t, gpu_grav_open_inputs_t>;
+    static constexpr auto compact_plan = gpu_grav_packet_scratch_plan<MaskWord>(
+        Policy::packet_size, 1, GRAV_COOP_TEAM, GRAV_COOP_TEAM * GRAV_COOP_FRONTIER_PER_LANE,
+        GRAV_COOP_CHUNK, Policy::local_stack, true, true, true, PEND_SF_CAP);
+
+
+    KOKKOS_INLINE_FUNCTION static const gpu_grav_open_inputs_t &open_at(const Open *inputs, int member)
+    {
+        if constexpr (compact) {return inputs[member].open;}
+        else {return inputs[member];}
+    }
+
     gpu_grav_walk_ctx_t ctx;
     const int *d_idx;   /* candidates in ActiveParticleList order */
     int n_cand, q_dev;
@@ -3049,16 +3083,19 @@ struct GpuGravPacketWalk {
      * team with a narrow packet is a team where most threads only traverse, which is the shape a
      * step with few targets and a deep tree wants.  steps_per_round is a column of the launch table,
      * not a knob. */
-    DevicePacketTraversal<Policy::local_stack> traversal;
+    DevicePacketTraversal<Policy::local_stack, MaskWord> traversal;
 
     KOKKOS_INLINE_FUNCTION int device_packet_width() const
     {
-        if constexpr (Policy::packet_size == 1) {return 1;}
+        if constexpr (compact || Policy::packet_size == 1) {return Policy::packet_size;}
         return q_dev;
     }
 
-    KOKKOS_INLINE_FUNCTION DevicePacketTraversal<Policy::local_stack> device_traversal() const
+    KOKKOS_INLINE_FUNCTION DevicePacketTraversal<Policy::local_stack, MaskWord> device_traversal() const
     {
+        if constexpr (compact) {
+            return {GRAV_COOP_TEAM, GRAV_COOP_STEPS, GRAV_COOP_TEAM * GRAV_COOP_FRONTIER_PER_LANE, GRAV_COOP_CHUNK, 1};
+        }
         auto trav = traversal;
         if constexpr (launch_lanes <= DEVICE_PACKET_MASK_BITS) {trav.mask_words = 1;}
         return trav;
@@ -3111,15 +3148,13 @@ struct GpuGravPacketWalk {
      *
      * Running out of work is not the end of the traversal -- another walker may be about to
      * publish -- so the walker simply comes back idle and the round boundary decides. */
-    static constexpr int PEND_SF_CAP = 8;
-
-    KOKKOS_INLINE_FUNCTION void walk(int &no, int &exit, device_packet_mask_word_t *mask, int &item_live,
-                                     device_packet_mask_word_t *accept_mask, device_packet_mask_word_t *open_mask,
+    KOKKOS_INLINE_FUNCTION void walk(int &no, int &exit, MaskWord *mask, int &item_live,
+                                     MaskWord *accept_mask, MaskWord *open_mask,
                                      int &local_head, int &local_count,
-                                     device_packet_item_t *local, device_packet_mask_word_t *lmasks,
-                                     const gpu_grav_open_inputs_t *open,
-                                     device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
-                                     int *records, device_packet_mask_word_t *rmasks, int *ctr,
+                                     device_packet_item_t *local, MaskWord *lmasks,
+                                     const Open *open,
+                                     device_packet_item_t *frontier, MaskWord *fmasks,
+                                     int *records, MaskWord *rmasks, int *ctr,
                                      int *pend_sf, int &n_pend_sf, int &pend_sf_ovf) const
     {
         const auto trav = device_traversal();
@@ -3185,15 +3220,21 @@ struct GpuGravPacketWalk {
         const int first = p * width;
         const int q_eff = (n_cand - first < width) ? (n_cand - first) : width;
         const int t = team.team_rank();
+        const auto plan = compact ? compact_plan : this->plan;
         char *scratch = (char *) team.team_scratch(0).get_shmem(plan.bytes);
-        gpu_grav_open_inputs_t    *open     = (gpu_grav_open_inputs_t *)    (scratch + plan.open_inputs);
+        auto *member_inputs = (gpu_grav_member_inputs_t *) (scratch + plan.member_inputs);
+        Open *open = (Open *) (scratch + (compact ? plan.member_inputs : plan.open_inputs));
+        char *local_scratch = scratch;
+        if constexpr (compact) {
+            local_scratch = (char *) team.team_scratch(1).get_shmem(plan.continuation_bytes);
+        }
         device_packet_item_t      *frontier = (device_packet_item_t *)      (scratch + plan.frontier);
-        device_packet_mask_word_t *fmasks   = (device_packet_mask_word_t *) (scratch + plan.frontier_masks);
+        MaskWord *fmasks   = (MaskWord *) (local_scratch + plan.frontier_masks);
         int                       *records  = (int *)        (scratch + plan.records);
-        device_packet_mask_word_t *rmasks   = (device_packet_mask_word_t *) (scratch + plan.record_masks);
-        device_packet_item_t      *local    = (device_packet_item_t *)      (scratch + plan.local) + (size_t) t * Policy::local_stack;
-        device_packet_mask_word_t *lmasks   = (device_packet_mask_word_t *) (scratch + plan.local_masks) + (size_t) t * Policy::local_stack * W;
-        device_packet_mask_word_t *wmasks   = (device_packet_mask_word_t *) (scratch + plan.walker_masks) + (size_t) t * 3 * W;
+        MaskWord *rmasks   = (MaskWord *) (scratch + plan.record_masks);
+        device_packet_item_t      *local    = (device_packet_item_t *)      (local_scratch + plan.local) + (size_t) t * Policy::local_stack;
+        MaskWord *lmasks   = (MaskWord *) (local_scratch + plan.local_masks) + (size_t) t * Policy::local_stack * W;
+        MaskWord *wmasks   = (MaskWord *) (scratch + plan.walker_masks) + (size_t) t * 3 * W;
         int                       *ctr      = (int *)                       (scratch + plan.counters);
 
         /* the member this thread owns, if any; every thread publishes an entry so the
@@ -3215,37 +3256,32 @@ struct GpuGravPacketWalk {
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
             if constexpr (IsS3) {
                 const GravS3TargetIn &src_t = s3_targets[first + t];
-                gpu_grav_member_inputs_t tmp = src_t.in;
-                if(!src_t.alive) {tmp.open.alive = 0;}
+                static_assert(shares_member_state, "leased cooperative walks publish member inputs");
+                auto &dst = member_inputs[t];
+                dst = src_t.in;
+                if(!src_t.alive) {dst.open.alive = 0;}
 #ifdef PMGRID
-                tmp.tgt.pm.shortrange_tab = ctx.pm.shortrange_tab;
+                dst.tgt.pm.shortrange_tab = ctx.pm.shortrange_tab;
 #ifdef EVALPOTENTIAL
-                tmp.tgt.pm.shortrange_pot_tab = ctx.pm.shortrange_pot_tab;
+                dst.tgt.pm.shortrange_pot_tab = ctx.pm.shortrange_pot_tab;
 #endif
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                tmp.tgt.pm.shortrange_tidal_tab = ctx.pm.shortrange_tidal_tab;
+                dst.tgt.pm.shortrange_tidal_tab = ctx.pm.shortrange_tidal_tab;
 #endif
 #endif
-                if constexpr (shares_member_state) {
-                    gpu_grav_member_inputs_t *member_inputs = (gpu_grav_member_inputs_t *) (scratch + plan.member_inputs);
-                    member_inputs[t] = tmp;
-                    open[t] = tmp.open;
-                } else {
-                    in = tmp;
-                    open[t] = tmp.open;
-                }
+                if constexpr (!compact) {open[t] = dst.open;}
             } else
 #endif
             if constexpr (shares_member_state) {   /* published, for every lane working on this member */
-                gpu_grav_member_inputs_t *member_inputs = (gpu_grav_member_inputs_t *) (scratch + plan.member_inputs);
                 (void) gpu_grav_member_inputs_init(ctx, d_idx[first + t], member_inputs[t]);
-                open[t] = member_inputs[t].open;
+                if constexpr (!compact) {open[t] = member_inputs[t].open;}
             } else {               /* this thread is the member's only lane */
                 (void) gpu_grav_member_inputs_init(ctx, d_idx[first + t], in);
                 open[t] = in.open;
             }
         } else if(t < width) {
-            open[t].alive = 0;
+            if constexpr (compact) {open[t].open.alive = 0;}
+            else {open[t].alive = 0;}
         }
         /* Kept in scratch, a lane's sums start at the identity before the barrier below and so before
            anything is evaluated; a lane that then evaluates nothing still holds the identity, which is
@@ -3270,11 +3306,15 @@ struct GpuGravPacketWalk {
          * rank has few targets and a deep tree. */
         const int is_walker = (t < trav.n_walkers);
         int no = ctx.treeBase, exit = -1;
-        device_packet_mask_word_t *mask = wmasks, *accept_mask = wmasks + W, *open_mask = wmasks + 2 * W; device_packet_mask_clear(mask, W);
-        for(int m = 0; m < width; m++) {if(open[m].alive) {device_packet_mask_set(mask, m);}}
+        MaskWord *mask = wmasks, *accept_mask = wmasks + W, *open_mask = wmasks + 2 * W; device_packet_mask_clear(mask, W);
+        for(int m = 0; m < width; m++) {if(open_at(open, m).alive) {device_packet_mask_set(mask, m);}}
         int item_live = (t == 0) ? device_packet_mask_any(mask, W) : 0;   /* a packet of massless targets walks nothing */
         int local_head = 0, local_count = 0;
-        int pend_sf[PEND_SF_CAP];
+        int private_shortfalls[compact ? 1 : PEND_SF_CAP];
+        int *pend_sf = private_shortfalls;
+        if constexpr (compact) {
+            pend_sf = (int *) (local_scratch + plan.shortfalls) + t * PEND_SF_CAP;
+        }
         int n_pend_sf = 0, pend_sf_ovf = 0;
 
         while(1)
@@ -3402,7 +3442,7 @@ struct GpuGravPacketWalk {
         if(serves && sub_lane == 0) {
 #ifdef GIZMO_GRAV_S3_LEASE_ENABLED
             if constexpr (IsS3) {
-                GravS3ResultOut res{};
+                GravS3ResultOut &res = s3_results[first + member];
                 if constexpr (Policy::sums_in_scratch) {
                     gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
                     res.core = slot.core; res.pair = slot.pair; res.optional = slot.optional;
@@ -3410,7 +3450,6 @@ struct GpuGravPacketWalk {
                     res.core = sums.core; res.pair = sums.pair; res.optional = sums.optional;
                 }
                 res.status = 0;
-                s3_results[first + member] = res;
             } else
 #endif
             {
@@ -3538,7 +3577,7 @@ struct gpu_grav_sched_row_t {
  * to GRAV_SCHED_FLAT -- still on the device -- rather than quietly narrowing, which would answer a
  * pricing arm with a shape nobody chose. */
 static constexpr struct gpu_grav_sched_row_t g_grav_coop_rows[] = {
-    {GRAV_SCHED_COOPERATIVE, 64, 64, 4, 128, 32},
+    {GRAV_SCHED_COOPERATIVE, GRAV_COOP_TEAM, GRAV_COOP_TEAM, GRAV_COOP_FRONTIER_PER_LANE, GRAV_COOP_CHUNK, GRAV_COOP_STEPS},
     {GRAV_SCHED_COOPERATIVE, 32, 32, 4, 256, 64},
     {GRAV_SCHED_COOPERATIVE, 16, 16, 4, 256, 64},
     {GRAV_SCHED_COOPERATIVE,  8,  8, 4, 256, 64},
@@ -3640,13 +3679,19 @@ static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy, IsS3> &f, const 
                                   ? ((r.frontier_mul * team > 16) ? r.frontier_mul * team : 16) : 0;
         f.traversal.chunk_cap    = r.chunk;
         f.traversal.mask_words   = device_packet_mask_words(f.q_dev);
-        f.plan = gpu_grav_packet_scratch_plan(f.q_dev, f.traversal.mask_words, team, f.traversal.frontier_cap, f.traversal.chunk_cap,
-                                              Policy::local_stack, GpuGravPacketWalk<Policy, IsS3>::shares_member_state,
-                                              Policy::sums_in_scratch ? 1 : 0);
+        using Walk = GpuGravPacketWalk<Policy, IsS3>;
+        if constexpr (Walk::compact) {
+            if(row_effective != 0 || team != GRAV_COOP_TEAM) {return 1;}
+            f.plan = Walk::compact_plan;
+        } else {
+            f.plan = gpu_grav_packet_scratch_plan<typename Walk::MaskWord>(
+                f.q_dev, f.traversal.mask_words, team, f.traversal.frontier_cap, f.traversal.chunk_cap,
+                Policy::local_stack, Walk::shares_member_state, Policy::sums_in_scratch, false);
+        }
         constexpr int max_lanes = GpuGravPacketWalk<Policy, IsS3>::launch_lanes;
         if(gpu_grav_walk_team_size_max<max_lanes>(f, f.plan.bytes) < team) {return 1;}   /* this row does not fit this backend */
         const int league = (f.n_cand + f.q_dev - 1) / f.q_dev;
-        gpu_grav_walk_team_launch<max_lanes>(kernel_name, league, team, f.plan.bytes, f);
+        gpu_grav_walk_team_launch<max_lanes>(kernel_name, league, team, f.plan.bytes, f, f.plan.continuation_bytes);
         if(shape_out) {
             shape_out->mode = (int) r.mode;
             shape_out->team = team; shape_out->q_dev = f.q_dev;
@@ -4005,7 +4050,8 @@ struct GravS3OfferMsg {
     int       can_donor;
     int       has_retired;
     int       close_failed;
-    int       _pad;
+    double    prep_work;    /* measured duration in owner work units */
+    double    result_work;  /* measured commit duration in owner work units */
     uint64_t  live_gen[2]; /* 0=tree_buf, 1=io_buf */
 };
 
@@ -4092,6 +4138,11 @@ struct GravS3State {
     int            active_assigned;
     int            active_walk_mode;
     size_t         active_off_io_results;
+    long long      active_kept_work;
+    double         active_prep_s;
+    double         active_ready_at;
+    double         prep_work;
+    double         result_work;
 
     /* Persistent donor raw-device IPC slabs (slot 0 = tree_buf, slot 1 = io_buf) */
     char    *tree_buf;      size_t tree_cap;
@@ -4122,6 +4173,7 @@ struct GravS3State {
     unsigned long long win_slices;
     unsigned long long win_leased_targets;
     unsigned long long win_fallbacks;
+    unsigned long long win_declined_offers;
     double             win_donor_prep_s;
     double             win_prep_alloc_s;
     double             win_prep_copy_s;
@@ -4228,12 +4280,12 @@ static bool grav_s3_ensure_donor_slab(int slot, size_t need_bytes, const char *l
 {
     char *&buf = (slot == 0) ? g_s3.tree_buf : g_s3.io_buf;
     size_t &cap = (slot == 0) ? g_s3.tree_cap : g_s3.io_cap;
-    if(buf && cap >= need_bytes) {return true;}
+    if(buf && cap >= need_bytes) {return gizmo_gpu_let_hbm_fits(0);}
     size_t want = need_bytes + (need_bytes >> 2);
     if(want < need_bytes) {want = need_bytes;}
-    if(!gizmo_device_has_room(want, 0.70)) {
+    if(!gizmo_device_has_room(want, 0.70) || !gizmo_gpu_let_hbm_fits(want)) {
         want = need_bytes;
-        if(!gizmo_device_has_room(want, 0.70)) {return false;}
+        if(!gizmo_device_has_room(want, 0.70) || !gizmo_gpu_let_hbm_fits(want)) {return false;}
     }
     if(buf && g_s3.exported[slot]) {
         try { g_s3.retired_ptrs.reserve(g_s3.retired_ptrs.size() + 1); }
@@ -4468,6 +4520,9 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
     if(GizmoNodeComm == MPI_COMM_NULL || GizmoRanksThisNode <= 1
        || GizmoRanksThisNode > GRAV_S3_MAX_NODE_RANKS) {return;}
     if(gizmo_gpu_default_space_is_host() != 0) {return;}
+    /* The sync-point count is rank-uniform. A globally tiny step cannot supply
+     * even one donor. Keep idle exported slabs for the next eligible handshake. */
+    if(GlobNumForceUpdate < GRAV_S3_MIN_DONOR_ACT) {return;}
 
     const int n_node = GizmoRanksThisNode;
     const int my_nr  = GizmoNodeRankOfTask;
@@ -4506,6 +4561,8 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
     my_offer.can_donor    = can_donor;
     my_offer.has_retired  = g_s3.retired_ptrs.empty() ? 0 : 1;
     my_offer.close_failed = g_s3.close_failed_sticky ? 1 : 0;
+    my_offer.prep_work    = g_s3.prep_work;
+    my_offer.result_work  = g_s3.result_work;
     my_offer.live_gen[0]  = g_s3.local_gen[0];
     my_offer.live_gen[1]  = g_s3.local_gen[1];
 
@@ -4550,9 +4607,15 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
             max_donor_work = offers[r].est_work;
         }
     }
-    if(n_elig < 2 || max_donor_work < GRAV_S3_MIN_DONOR_WORK) {return;}
+    if(n_elig < 2 || max_donor_work < GRAV_S3_MIN_DONOR_WORK) {
+        g_s3.win_declined_offers += can_donor;
+        return;
+    }
     /* Gate: max_donor_work > 1.35 * node_mean_work across eligible ranks. */
-    if(20.0 * (double) n_elig * (double) max_donor_work <= 27.0 * (double) sum_work) {return;}
+    if(20.0 * (double) n_elig * (double) max_donor_work <= 27.0 * (double) sum_work) {
+        g_s3.win_declined_offers += can_donor;
+        return;
+    }
 
     long long target_work = (sum_work + n_elig - 1) / n_elig;
     if(target_work < GRAV_S3_MIN_SLICE_WORK) {target_work = GRAV_S3_MIN_SLICE_WORK;}
@@ -4561,6 +4624,7 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
     int helpers[GRAV_S3_MAX_NODE_RANKS], n_helpers = 0;
     long long donor_rem[GRAV_S3_MAX_NODE_RANKS];
     long long helper_cap[GRAV_S3_MAX_NODE_RANKS];
+    double helper_finish[GRAV_S3_MAX_NODE_RANKS] = {};
 
     for(int r = 0; r < n_node; r++) {
         if(!offers[r].eligible) {continue;}
@@ -4576,7 +4640,10 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
             }
         }
     }
-    if(n_donors == 0 || n_helpers == 0) {return;}
+    if(n_donors == 0 || n_helpers == 0) {
+        g_s3.win_declined_offers += can_donor;
+        return;
+    }
 
     std::sort(donors, donors + n_donors, [&](int a, int b) {
         return (offers[a].est_work != offers[b].est_work) ? (offers[a].est_work > offers[b].est_work) : (a < b);
@@ -4585,20 +4652,38 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
         return (offers[a].est_work != offers[b].est_work) ? (offers[a].est_work < offers[b].est_work) : (a < b);
     });
 
-    /* Greedy 2-level DAG assignment: each helper serves at most one donor. */
+    /* Estimate each helper's ready time from its own walk, using the existing
+     * peer-read throughput factor. Charge the donor's full preparation cost
+     * until all of its tree data have an authoritative publication stamp. */
     for(int hi = 0; hi < n_helpers; hi++) {
         const int h = helpers[hi];
         int best_d = -1;
+        long long grant = 0;
+        double best_gain = 0.0, best_finish = 0.0;
         for(int di = 0; di < n_donors; di++) {
             const int d = donors[di];
-            if(donor_rem[d] >= GRAV_S3_MIN_SLICE_WORK && (best_d < 0 || donor_rem[d] > donor_rem[best_d])) {
+            const long long work = std::min(helper_cap[h], donor_rem[d]);
+            if(work < GRAV_S3_MIN_SLICE_WORK) {continue;}
+            const auto &donor = offers[d];
+            const double leased = (double) (donor.est_work - target_work - donor_rem[d]);
+            const double kept = (double) donor.est_work - leased;
+            const double ready = donor.prep_work;
+            const double finish_h = std::max(ready, (double) offers[h].est_work) + work / 0.95;
+            const double finish = std::max({ready + kept - work, helper_finish[d], finish_h}) + donor.result_work;
+            const double prior = leased > 0.0
+                ? std::max(ready + kept, helper_finish[d]) + donor.result_work
+                : kept;
+            const double gain = prior - finish;
+            if(gain > best_gain) {
                 best_d = d;
+                grant = work;
+                best_gain = gain;
+                best_finish = finish_h;
             }
         }
-        if(best_d < 0) {break;}
-        const long long grant = (helper_cap[h] < donor_rem[best_d]) ? helper_cap[h] : donor_rem[best_d];
-        if(grant < GRAV_S3_MIN_SLICE_WORK) {continue;}
+        if(best_d < 0) {continue;}
         donor_rem[best_d] -= grant;
+        helper_finish[best_d] = std::max(helper_finish[best_d], best_finish);
         if(my_nr == best_d) {
             g_s3.role = S3_ROLE_DONOR;
             auto &slot = g_s3.helpers[g_s3.n_helpers++];
@@ -4612,6 +4697,7 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
             g_s3.assigned_donor = best_d;
         }
     }
+    if(can_donor && g_s3.role == S3_ROLE_NONE) {g_s3.win_declined_offers++;}
 }
 
 static void grav_s3_send_donor_abort(void)
@@ -4691,6 +4777,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
      * so packet membership and addition order remain 0-ULP bit-exact. */
     int kept_n = num_active;
     int assigned = 0;
+    long long kept_work = 0;
     if(idx_host != nullptr) {
         static std::vector<long long> w_pref;
         try {
@@ -4713,7 +4800,8 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
         }
         if(kept_n > num_active - GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
 
-        const long long lease_w = total_w - w_pref[(size_t) kept_n];
+        kept_work = w_pref[(size_t) kept_n];
+        const long long lease_w = total_w - kept_work;
         if(lease_w <= 0LL) {return decline_early();}
         long long cum_cap = 0LL;
         int cur_pos = kept_n;
@@ -4750,6 +4838,7 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
             n_lease_total = num_active - kept_n;
         }
         if(kept_n < GRAV_S3_MIN_SLICE_ACT || n_lease_total < GRAV_S3_MIN_SLICE_ACT) {return decline_early();}
+        kept_work = (long long) kept_n * fallback_ia;
         for(int h = 0; h < g_s3.n_helpers; h++) {
             int len = (h + 1 == g_s3.n_helpers)
                 ? (n_lease_total - assigned)
@@ -5023,7 +5112,10 @@ static bool gpu_gravtree_s3_donor_launch(const gpu_grav_walk_ctx_t &ctx, const i
         }
     }
     g_s3.ready_sent = 1;
-    g_s3.win_donor_prep_s += timediff(t_prep0, my_second());
+    g_s3.active_kept_work = kept_work;
+    g_s3.active_ready_at = my_second();
+    g_s3.active_prep_s = timediff(t_prep0, g_s3.active_ready_at);
+    g_s3.win_donor_prep_s += g_s3.active_prep_s;
     if(kept_n_out) {*kept_n_out = kept_n;}
     if(walk_mode_out) {*walk_mode_out = walk_mode;}
     return true;
@@ -5053,6 +5145,7 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
         return;
     }
 
+    const double t_commit0 = my_second();
     auto *d_targets = (GravS3TargetIn *) g_s3.io_buf;
     auto *d_results = (GravS3ResultOut *) (g_s3.io_buf + g_s3.active_off_io_results);
 
@@ -5150,6 +5243,15 @@ static void gpu_gravtree_s3_donor_collect(const gpu_grav_walk_ctx_t &ctx, const 
     }
 
     if(accepted_helpers > 0) {
+        const double kept_s = timediff(g_s3.active_ready_at, t_wait0);
+        if(total_replay == 0 && kept_s > 0.0 && g_s3.active_kept_work > 0) {
+            const double rate = g_s3.active_kept_work / kept_s;
+            const double prep_work = rate * g_s3.active_prep_s;
+            const double result_work = rate * timediff(t_commit0, my_second());
+            /* Smooth isolated queue or allocator delays without adding a calibration pass. */
+            g_s3.prep_work = 0.75 * g_s3.prep_work + 0.25 * prep_work;
+            g_s3.result_work = 0.75 * g_s3.result_work + 0.25 * result_work;
+        }
         g_s3.win_leased_calls++;
         g_s3.win_slices += (unsigned long long) accepted_helpers;
         g_s3.win_leased_targets += (unsigned long long) accepted_targets;
@@ -5201,10 +5303,13 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
                 && gpu_ewald_pot_table_is_ready()
 #endif
                 ;
+            /* Cover status allocations and the backend's level-1 team pool. */
+            constexpr size_t helper_headroom = 64ULL << 20;
             const bool helper_healthy = (tables_prewarmed
                                          && gizmo_controlled_stop_local_reason() == nullptr
                                          && gizmo_gpu_device_has_error() == 0
-                                         && gizmo_device_has_room(64ULL << 20, 0.5));
+                                         && gizmo_gpu_let_hbm_fits(helper_headroom)
+                                         && gizmo_device_has_room(helper_headroom, 0.5));
             if(helper_healthy) {
             void *peer_tree_raw = grav_s3_open_peer_slot(msg.donor_node_rank, 0, msg.gen[0], msg.handles[0]);
             void *peer_io_raw   = grav_s3_open_peer_slot(msg.donor_node_rank, 1, msg.gen[1], msg.handles[1]);
@@ -5237,11 +5342,11 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
             if(buf_ok && ((size_t) msg.slice_len > g_s3.helper_res_cap || !g_s3.helper_res_dev)) {
                 size_t want_n = (size_t) msg.slice_len + ((size_t) msg.slice_len >> 2);
                 size_t want_b = want_n * sizeof(GravS3ResultOut);
-                if(!gizmo_device_has_room(want_b, 0.70)) {
+                if(!gizmo_device_has_room(want_b, 0.70) || !gizmo_gpu_let_hbm_fits(want_b + helper_headroom)) {
                     want_n = (size_t) msg.slice_len;
                     want_b = want_n * sizeof(GravS3ResultOut);
                 }
-                if(gizmo_device_has_room(want_b, 0.70)) {
+                if(gizmo_device_has_room(want_b, 0.70) && gizmo_gpu_let_hbm_fits(want_b + helper_headroom)) {
                     if(g_s3.helper_res_dev) {
                         Kokkos::fence("grav_s3_helper_res_grow");
                         gizmo_gpu_free_device_unfenced(g_s3.helper_res_dev);
@@ -5381,20 +5486,21 @@ extern "C" void gpu_gravtree_s3_node_finish(void)
 
 extern "C" void gpu_gravtree_s3_report_window(long long call_count)
 {
-    unsigned long long loc_u[4] = {g_s3.win_leased_calls, g_s3.win_slices, g_s3.win_leased_targets, g_s3.win_fallbacks};
-    unsigned long long glob_u[4] = {0, 0, 0, 0};
+    unsigned long long loc_u[5] = {g_s3.win_leased_calls, g_s3.win_slices, g_s3.win_leased_targets,
+                                   g_s3.win_fallbacks, g_s3.win_declined_offers};
+    unsigned long long glob_u[5] = {};
     double loc_d[5] = {g_s3.win_donor_prep_s, g_s3.win_prep_alloc_s, g_s3.win_prep_copy_s,
                        g_s3.win_helper_walk_s, g_s3.win_donor_wait_s};
     double glob_d[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    MPI_Allreduce(loc_u, glob_u, 4, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(loc_u, glob_u, 5, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(loc_d, glob_d, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    if(ThisTask == 0 && (glob_u[0] > 0 || glob_u[3] > 0)) {
-        printf("..grav_s3 (calls=%lld): donor_calls=%llu slices=%llu leased_targets=%llu fallbacks=%llu | sum_ms prep=%.2f(alloc=%.2f copy=%.2f) help=%.2f wait=%.2f\n",
-               call_count, glob_u[0], glob_u[1], glob_u[2], glob_u[3],
+    if(ThisTask == 0 && (glob_u[0] > 0 || glob_u[3] > 0 || glob_u[4] > 0)) {
+        printf("..grav_s3 (calls=%lld): donor_calls=%llu slices=%llu leased_targets=%llu fallbacks=%llu declined_offers=%llu | sum_ms prep=%.2f(alloc=%.2f copy=%.2f) help=%.2f wait=%.2f\n",
+               call_count, glob_u[0], glob_u[1], glob_u[2], glob_u[3], glob_u[4],
                1.0e3 * glob_d[0], 1.0e3 * glob_d[1], 1.0e3 * glob_d[2], 1.0e3 * glob_d[3], 1.0e3 * glob_d[4]);
         fflush(stdout);
     }
-    g_s3.win_leased_calls = g_s3.win_slices = g_s3.win_leased_targets = g_s3.win_fallbacks = 0;
+    g_s3.win_leased_calls = g_s3.win_slices = g_s3.win_leased_targets = g_s3.win_fallbacks = g_s3.win_declined_offers = 0;
     g_s3.win_donor_prep_s = g_s3.win_prep_alloc_s = g_s3.win_prep_copy_s = g_s3.win_helper_walk_s = g_s3.win_donor_wait_s = 0.0;
 }
 

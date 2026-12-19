@@ -28,9 +28,9 @@
  * is the cooperative traversal: every opened subtree is offered through the frontier, and the order
  * is free.
  *
- * Everything a team holds lives in its level-0 scratch, laid out by the client with
- * DevicePacketScratchLayout so that the legality check (team_size_max on the scratch request) sees
- * the whole request.
+ * The client lays out the traversal arrays with DevicePacketScratchLayout and
+ * passes their addresses here. The level-0 request is also used for the
+ * team's launchability check.
  *
  * Include after <Kokkos_Core.hpp>.
  */
@@ -48,12 +48,21 @@ struct device_packet_item_t { int no, exit; };
 /* mask words for a packet of q members */
 KOKKOS_INLINE_FUNCTION int device_packet_mask_words(int q) {return (q + DEVICE_PACKET_MASK_BITS - 1) / DEVICE_PACKET_MASK_BITS;}
 
-KOKKOS_INLINE_FUNCTION void device_packet_mask_clear(device_packet_mask_word_t *m, int words) {for(int w = 0; w < words; w++) {m[w] = 0ULL;}}
-KOKKOS_INLINE_FUNCTION void device_packet_mask_copy(device_packet_mask_word_t *dst, const device_packet_mask_word_t *src, int words) {for(int w = 0; w < words; w++) {dst[w] = src[w];}}
-KOKKOS_INLINE_FUNCTION int  device_packet_mask_test(const device_packet_mask_word_t *m, int b) {return (int)((m[b / DEVICE_PACKET_MASK_BITS] >> (b % DEVICE_PACKET_MASK_BITS)) & 1ULL);}
-KOKKOS_INLINE_FUNCTION void device_packet_mask_set(device_packet_mask_word_t *m, int b) {m[b / DEVICE_PACKET_MASK_BITS] |= (1ULL << (b % DEVICE_PACKET_MASK_BITS));}
-KOKKOS_INLINE_FUNCTION int  device_packet_mask_any(const device_packet_mask_word_t *m, int words) {for(int w = 0; w < words; w++) {if(m[w]) {return 1;}} return 0;}
-KOKKOS_INLINE_FUNCTION int  device_packet_mask_equal(const device_packet_mask_word_t *a, const device_packet_mask_word_t *b, int words) {for(int w = 0; w < words; w++) {if(a[w] != b[w]) {return 0;}} return 1;}
+template <class Word>
+constexpr int device_packet_word_bits = 8 * sizeof(Word);
+
+template <class Word>
+KOKKOS_INLINE_FUNCTION void device_packet_mask_clear(Word *m, int words) {for(int w = 0; w < words; w++) {m[w] = 0;}}
+template <class Word>
+KOKKOS_INLINE_FUNCTION void device_packet_mask_copy(Word *dst, const Word *src, int words) {for(int w = 0; w < words; w++) {dst[w] = src[w];}}
+template <class Word>
+KOKKOS_INLINE_FUNCTION int device_packet_mask_test(const Word *m, int b) {return (m[b / device_packet_word_bits<Word>] >> (b % device_packet_word_bits<Word>)) & 1;}
+template <class Word>
+KOKKOS_INLINE_FUNCTION void device_packet_mask_set(Word *m, int b) {m[b / device_packet_word_bits<Word>] |= (Word(1) << (b % device_packet_word_bits<Word>));}
+template <class Word>
+KOKKOS_INLINE_FUNCTION int device_packet_mask_any(const Word *m, int words) {for(int w = 0; w < words; w++) {if(m[w]) {return 1;}} return 0;}
+template <class Word>
+KOKKOS_INLINE_FUNCTION int device_packet_mask_equal(const Word *a, const Word *b, int words) {for(int w = 0; w < words; w++) {if(a[w] != b[w]) {return 0;}} return 1;}
 
 /* The team's counters, one int slot each, in a block of DEVICE_PACKET_COUNTER_SLOTS.  The traversal
  * owns the slots below DEVICE_PACKET_CTR_CLIENT_BASE; a client numbers its own counters from that
@@ -93,7 +102,7 @@ static_assert(DEVICE_PACKET_CTR_CLIENT_BASE <= DEVICE_PACKET_COUNTER_SLOTS, "the
  * cost in occupancy, not just in bytes. */
 struct DevicePacketScratchLayout {
     size_t bytes = 0;
-    size_t take(size_t region_bytes, size_t alignment)
+    constexpr size_t take(size_t region_bytes, size_t alignment)
     {
         bytes = ((bytes + alignment - 1) / alignment) * alignment;
         const size_t here = bytes;
@@ -113,7 +122,7 @@ KOKKOS_INLINE_FUNCTION int device_packet_lanes_saturated(int n_queries, int rati
 
 /* The traversal state a team shares, and the operations on it.  `LocalStack` is compile-time so a
  * walker's ring index stays a mask rather than a division. */
-template <int LocalStack>
+template <int LocalStack, class MaskWord = device_packet_mask_word_t>
 struct DevicePacketTraversal {
     static_assert(LocalStack > 0 && (LocalStack & (LocalStack - 1)) == 0, "the local stack depth must be a power of two");
     using TeamMember = Kokkos::TeamPolicy<>::member_type;
@@ -160,8 +169,8 @@ struct DevicePacketTraversal {
      * counter is left where it is and clamped once, at the round boundary, by the one thread doing
      * the compaction.  Handing a failed index back would be the race -- two overflowing pushers
      * each decrementing can leave the counter below a slot that already holds a live continuation. */
-    KOKKOS_INLINE_FUNCTION int frontier_push(int *ctr, device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
-                                             const device_packet_item_t &item, const device_packet_mask_word_t *item_mask) const
+    KOKKOS_INLINE_FUNCTION int frontier_push(int *ctr, device_packet_item_t *frontier, MaskWord *fmasks,
+                                             const device_packet_item_t &item, const MaskWord *item_mask) const
     {
         const int W = mask_words;
         int slot;
@@ -180,8 +189,8 @@ struct DevicePacketTraversal {
 
     /* Take a published item, if this walker gets one.  A claim past the published block is not
      * handed back either: the compaction clamps it against what was actually published. */
-    KOKKOS_INLINE_FUNCTION int frontier_pop(int *ctr, const device_packet_item_t *frontier, const device_packet_mask_word_t *fmasks,
-                                            int &no, int &exit, device_packet_mask_word_t *mask) const
+    KOKKOS_INLINE_FUNCTION int frontier_pop(int *ctr, const device_packet_item_t *frontier, const MaskWord *fmasks,
+                                            int &no, int &exit, MaskWord *mask) const
     {
         const int W = mask_words;
         const int pub = ctr[DEVICE_PACKET_CTR_FR_PUB];
@@ -213,10 +222,10 @@ struct DevicePacketTraversal {
      * published.  Returns 1 with the item live, or 0 when the walker has nothing -- which is not the
      * end of the traversal, since another walker may be about to publish, so the walker simply comes
      * back idle and the round boundary decides. */
-    KOKKOS_INLINE_FUNCTION int next_item(int &no, int &exit, device_packet_mask_word_t *mask, int &item_live,
+    KOKKOS_INLINE_FUNCTION int next_item(int &no, int &exit, MaskWord *mask, int &item_live,
                                          int &local_head, int &local_count,
-                                         const device_packet_item_t *local, const device_packet_mask_word_t *lmasks,
-                                         int *ctr, const device_packet_item_t *frontier, const device_packet_mask_word_t *fmasks) const
+                                         const device_packet_item_t *local, const MaskWord *lmasks,
+                                         int *ctr, const device_packet_item_t *frontier, const MaskWord *fmasks) const
     {
         const int W = mask_words;
         item_live = 0;
@@ -249,10 +258,10 @@ struct DevicePacketTraversal {
      * An empty continuation (the node's sibling IS the item's exit) is not worth a slot in either
      * regime. */
     KOKKOS_INLINE_FUNCTION int descend(int child, int sibling, int &no, int &exit,
-                                       device_packet_mask_word_t *mask, const device_packet_mask_word_t *open_mask,
+                                       MaskWord *mask, const MaskWord *open_mask,
                                        int &local_head, int &local_count,
-                                       device_packet_item_t *local, device_packet_mask_word_t *lmasks,
-                                       int *ctr, device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
+                                       device_packet_item_t *local, MaskWord *lmasks,
+                                       int *ctr, device_packet_item_t *frontier, MaskWord *fmasks,
                                        int no_room_reason) const
     {
         const int W = mask_words;
@@ -293,7 +302,7 @@ struct DevicePacketTraversal {
      * stack stays newest-on-top and holds no gap.  When nothing was popped the two blocks are already
      * adjacent and nothing moves at all. */
     KOKKOS_INLINE_FUNCTION int round_boundary(const TeamMember &team, int *ctr,
-                                              device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
+                                              device_packet_item_t *frontier, MaskWord *fmasks,
                                               int no_progress_reason) const
     {
         const int W = mask_words;
