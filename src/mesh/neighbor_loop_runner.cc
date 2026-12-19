@@ -640,6 +640,18 @@ enum class EvalOMPPolicy { AllowProduction, ForceSerialReference };
  * aa in [0,args.num_active). Self-rank queries.
  */
 template <typename Spec>
+static void nlr_prepare_mode_b_particle_shadow(int work)
+{
+    if constexpr (std::is_same_v<Spec, DensitySpec>) {
+        /* A cold shadow packs all local particles. Small density walks can read
+         * the coherent particle rows they touch and still use any current shadow. */
+        if(work < MODE_B_HOST_PACK_MIN_QUERIES && gizmo_particle_storage_is_device_resident() &&
+           gizmo_gpu_memory_is_host_coherent()) {return;}
+    }
+    host_walk_shadow_ensure_built();
+}
+
+template <typename Spec>
 static void collect_candidates_pre_drift(const neighbor_loop_args& args,
                                           const double *radii,
                                           unsigned int neighbor_type_mask,
@@ -668,7 +680,7 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
         return;
     }
     if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
-        if(N > 0) {host_walk_shadow_ensure_built();}
+        if(N > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(N);}
     }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     /* Thread the tree walk above the work threshold; below it stays serial. */
@@ -777,7 +789,7 @@ static void collect_candidates_for_remote_queries(
         return;
     }
     if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
-        if(K > 0) {host_walk_shadow_ensure_built();}
+        if(K > 0) {nlr_prepare_mode_b_particle_shadow<Spec>(K);}
     }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     /* Thread the received-query tree walk above the work threshold; brute
@@ -2715,7 +2727,7 @@ static void mode_b_remote_evaluate_into_buffer(
     bool use_flat_self_cands = false;
     if(n_miss > 0) {
         if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
-            host_walk_shadow_ensure_built();
+            nlr_prepare_mode_b_particle_shadow<Spec>(n_miss);
         }
         if(nt > 1) {
             use_flat_self_cands = true;

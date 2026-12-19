@@ -949,7 +949,7 @@ void mode_b_host_tree_ensure_for_host_fallback(void)
 
 void mode_b_host_tree_ensure_for_host_fallback_if_worth(long work_count)
 {
-    if(work_count >= 256) {mode_b_host_tree_ensure_for_host_fallback();}
+    if(work_count >= MODE_B_HOST_PACK_MIN_QUERIES) {mode_b_host_tree_ensure_for_host_fallback();}
 }
 
 static inline const ModeBHostNode *mode_b_read_node(const ModeBHostTreeView *view,
