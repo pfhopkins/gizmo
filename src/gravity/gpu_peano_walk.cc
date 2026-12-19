@@ -88,10 +88,10 @@ static void *peano_alloc_buf(size_t bytes, const char *label, int want_hbm, int 
 }
 
 static void *peano_alloc_mirror(int count, size_t stride, const char *label, int want_hbm,
-                                int *is_hbm, int *capacity)
+                                int *is_hbm, int *capacity, bool allow_padding)
 {
     const int pad = MaxTopNodes > NTopnodes ? MaxTopNodes - NTopnodes : 0;
-    if(pad > 0 && count <= INT_MAX - pad && !gizmo_gpu_default_space_is_host()) {
+    if(allow_padding && pad > 0 && count <= INT_MAX - pad && !gizmo_gpu_default_space_is_host()) {
         const size_t bytes = (size_t)(count + pad) * stride;
         if(gizmo_gpu_let_hbm_fits(bytes)) {
             void *buf = want_hbm ? gizmo_gpu_alloc_device(bytes, label) : gizmo_gpu_alloc_shared(bytes, label);
@@ -143,9 +143,9 @@ static int peano_upload_buf(Kokkos::DefaultExecutionSpace &exec, void *dst, cons
 
 }  /* anonymous namespace */
 
-extern "C" int gpu_peano_walk_acquire(void)
+/* Status 2 is an allocation refusal before any uploads were queued. */
+static int peano_walk_acquire(bool allow_padding)
 {
-    GIZMO_GPU_ENSURE_ALL_FRESH();
     const int want_hbm = (!gizmo_gpu_default_space_is_host() && !gizmo_particle_storage_device_reads_in_place()) ? 1 : 0;
 
     /* Grow any undersized mirrors after at most one device fence. */
@@ -173,11 +173,11 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_topnodes_uploaded_epoch = 0; g_topnodes_uploaded_n = -1; g_topnodes_uploaded_src = NULL;
         long bytes = (long)NTopnodes * (long)sizeof(struct topnode_data);
         g_topnodes_dev = (struct topnode_data *) peano_alloc_mirror(NTopnodes, sizeof(struct topnode_data), "treescratch_build_topnodes",
-                                                            want_hbm, &g_topnodes_hbm, &g_topnodes_cap);
+                                                            want_hbm, &g_topnodes_hbm, &g_topnodes_cap, allow_padding);
         if(!g_topnodes_dev) {
             printf("gpu_peano_walk: TopNodes mirror alloc failed (NTopnodes=%d, %ld B)\n",
                    NTopnodes, bytes);
-            return 1;
+            return 2;
         }
     }
 
@@ -187,11 +187,11 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
         g_domain_idx_dev = (int *) peano_alloc_mirror(NTopleaves, sizeof(int), "treescratch_build_domainidx",
-                                                            want_hbm, &g_domain_idx_hbm, &g_domain_idx_cap);
+                                                            want_hbm, &g_domain_idx_hbm, &g_domain_idx_cap, allow_padding);
         if(!g_domain_idx_dev) {
             printf("gpu_peano_walk: DomainNodeIndex mirror alloc failed (NTopleaves=%d, %ld B)\n",
                    NTopleaves, bytes);
-            return 1;
+            return 2;
         }
     }
 
@@ -201,11 +201,11 @@ extern "C" int gpu_peano_walk_acquire(void)
         g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
         g_domain_task_dev = (int *) peano_alloc_mirror(NTopleaves, sizeof(int), "treescratch_build_domaintask",
-                                                            want_hbm, &g_domain_task_hbm, &g_domain_task_cap);
+                                                            want_hbm, &g_domain_task_hbm, &g_domain_task_cap, allow_padding);
         if(!g_domain_task_dev) {
             printf("gpu_peano_walk: DomainTask mirror alloc failed (NTopleaves=%d, %ld B)\n",
                    NTopleaves, bytes);
-            return 1;
+            return 2;
         }
     }
 
@@ -256,6 +256,19 @@ extern "C" int gpu_peano_walk_acquire(void)
         if(need_dt) {g_domain_task_uploaded_epoch = g_domain_task_epoch; g_domain_task_uploaded_n = NTopleaves; g_domain_task_uploaded_src = (const void *)DomainTask;}
     }
     return upload_err;
+}
+
+extern "C" int gpu_peano_walk_acquire(void)
+{
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    int rc = peano_walk_acquire(true);
+    if(rc == 2 && (g_topnodes_cap > NTopnodes || g_domain_idx_cap > NTopleaves || g_domain_task_cap > NTopleaves)) {
+        /* An earlier mirror may have used memory needed by a required mirror.
+         * Rebuild the group with only its live extents after releasing the old views. */
+        gpu_peano_walk_release();
+        rc = peano_walk_acquire(false);
+    }
+    return rc != 0;
 }
 
 extern "C" void gpu_peano_walk_mark_topnodes_dirty(void)
