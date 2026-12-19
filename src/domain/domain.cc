@@ -4501,18 +4501,6 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                         const double c2_t0 = time_split ? section_time() : 0.0;
                         try
                         {
-                            if(solve_fresh(fresh_start, fresh_end, seg_tbl, cand2_owner, cand2_pol_owner, cand2_pol_map))
-                            {
-                                cand2_map.resize((size_t) NTopleaves);
-                                for(int s = 0; s < n_segments; s++)
-                                {
-                                    const int t = cand2_owner[(size_t) s];
-                                    for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++) {cand2_map[(size_t) leaf] = t;}
-                                }
-                                domain_build_relabel_candidate(multipledomains, fresh_start, fresh_end,
-                                                               prev_leaf_owner, seg_tbl, n_quantities, cand2_owner,
-                                                               cand2_relabel_owner, cand2_relabel_map, &cand2_used_hungarian);
-                            }
                             if(prev_valid)
                             {
                                 domain_findSplit_work_balanced_snapped(n_segments, NTopleaves, prev_leaf_owner, snapped_start, snapped_end);
@@ -4535,11 +4523,29 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                                     }
                                 }
                             }
+                            /* Only run the unsnapped global fresh solver as the feasibility fallback
+                             * when no previous owner map exists or Cand2Snapped did not produce a
+                             * verified map, avoiding doubling split_c2 host OMP work when snapped
+                             * cuts already dominate. */
+                            if(cand2_snap_map.empty() &&
+                               solve_fresh(fresh_start, fresh_end, seg_tbl, cand2_owner, cand2_pol_owner, cand2_pol_map))
+                            {
+                                cand2_map.resize((size_t) NTopleaves);
+                                for(int s = 0; s < n_segments; s++)
+                                {
+                                    const int t = cand2_owner[(size_t) s];
+                                    for(int leaf = fresh_start[s]; leaf <= fresh_end[s]; leaf++) {cand2_map[(size_t) leaf] = t;}
+                                }
+                                domain_build_relabel_candidate(multipledomains, fresh_start, fresh_end,
+                                                               prev_leaf_owner, seg_tbl, n_quantities, cand2_owner,
+                                                               cand2_relabel_owner, cand2_relabel_map, &cand2_used_hungarian);
+                            }
                         }
                         catch(const std::bad_alloc &)
                         {
                             c2_alloc_bad = 1;
                             cand2_map.clear();
+                            cand2_snap_map.clear();
                         }
                         if(time_split) {g_domain_phase_diag.split_c2 += timediff(c2_t0, section_time());}
                     }
@@ -4566,7 +4572,7 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
                 }
                 std::vector<double>().swap(seg_tbl);
                 if(c2_alloc_bad || c3_alloc_bad) {alloc_ok = 0;}
-                if(cand2_map.empty()) {domain_keep_owners_diag_cand2_infeas++;}
+                if(cand2_map.empty() && cand2_snap_map.empty()) {domain_keep_owners_diag_cand2_infeas++;}
             }
         }
         catch(const std::bad_alloc &)
