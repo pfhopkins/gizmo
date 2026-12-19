@@ -1023,8 +1023,13 @@ INCL    += 	declarations/allvars.h \
 			structure/hbt/hbt_history_core.h \
 			structure/hbt/hbt_tree_potential.h \
 			structure/hbt/hbt_group_core.h \
+			structure/hbt/hbt_sfr_core.h \
+			structure/hbt/hbt_so_core.h \
+			structure/hbt/hbt_collective_mpi.h \
+			structure/hbt/hbt_unbind_dist.h \
 			structure/subcluster/subcluster_core.h \
 			structure/subcluster/subcluster_search.h \
+			structure/subcluster/subcluster_props.h \
 			structure/subcluster/subcluster_track.h \
 			structure/subcluster/subcluster_io.h \
 			structure/subcluster/subcluster_gizmo.h \

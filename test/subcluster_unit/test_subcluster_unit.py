@@ -3,7 +3,9 @@ cluster search with unbinding, gas in the binding energy, properties. Compiles t
 them serially. No GIZMO build or simulation is needed.
 """
 
+import os
 import random
+import re
 import struct
 import subprocess
 from os.path import abspath, dirname, join
@@ -25,6 +27,16 @@ def test_subcluster_unit():
     result = subprocess.run([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, cwd=TEST_DIR)
     print(result.stdout)
     assert result.returncode == 0, "subcluster unit test failed:\n%s\n%s" % (result.stdout, result.stderr)
+
+
+def test_makefile_lists_finder_headers():
+    """Objects are rebuilt when a header of INCL changes: every header of the finders (structure/hbt, subcluster, subcloud) must be listed there."""
+    makefile = open(join(REPO, "Makefile")).read()
+    incl = makefile[re.search(r"\nINCL\s*\+=", makefile).start():]; incl = incl[:incl.index("\n\n")].split()   # the list of include files, up to the first empty line
+    headers = sorted("structure/%s/%s" % (d, f) for d in ("hbt", "subcluster", "subcloud") for f in os.listdir(join(REPO, "structure", d)) if f.endswith(".h"))
+    missing = [h for h in headers if h not in incl]
+    print("%d finder headers, missing from INCL: %s" % (len(headers), missing))
+    assert len(headers) >= 25 and not missing, "headers not in the Makefile's INCL (a change to them rebuilds nothing): %s" % missing
 
 
 def test_subcluster_file_driver(tmp_path):
