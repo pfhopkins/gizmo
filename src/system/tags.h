@@ -137,4 +137,5 @@
 #define TAG_DOMAIN_MIGRATION_CREDIT  331      /*!< domain.cc: sparse credit-based GPU-direct domain migration control (330 reserved for ghost indices) */
 #define TAG_LET_COVER_CLUSTERS       332      /*!< let_pack.cc: requested receiver target clusters */
 #define TAG_LET_COVER_TOPOLOGY       333      /*!< let_pack.cc: requested receiver cover topology */
+#define TAG_LET_COVER_ORPHANS        334      /*!< let_pack.cc: node-shared receiver orphan records */
 

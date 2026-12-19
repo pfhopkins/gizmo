@@ -208,6 +208,7 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
 #ifdef GALSF_RESOLVEDISM_RECORDS
     single_star_records_free_all(); /* Kokkos shared space: before Kokkos is finalised */
 #endif
+    let_pack_free_node_arena();
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
 #endif

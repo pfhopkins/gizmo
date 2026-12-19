@@ -1915,6 +1915,7 @@ int         gizmo_collect_controlled_stop_and_max(int value);   /* the same coll
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
 [[noreturn]] void gizmo_clean_exit(int status);  /* collective clean teardown (AMG + Kokkos + MPI_Finalize) then exit(status) */
+void let_pack_free_node_arena(); /* collective on the node, before MPI_Finalize */
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 void stellar_evolution_tables_init(void);  /* start-up check of the installed tables (rank 0) */
 void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
