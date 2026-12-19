@@ -612,7 +612,6 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
         T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
         T_secant = DMAX(DMIN(T_secant, T_upper), T_lower);
         dEdt_old = dEdt;
-        dEdt = eval_dEdt(T_secant);
         fac = fabs(T_secant - Tdust) / (MIN_REAL_NUMBER + fabs(Tdust - T_old));
         if(fac < 0.5) {
             T_old = Tdust;
@@ -620,9 +619,11 @@ double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, doubl
         } else {
             T_old = Tdust;
             Tdust = sqrt(T_lower * T_upper);
-            dEdt = eval_dEdt(Tdust);
             fac = 0.5;
         }
+        // The safeguard depends only on temperatures. Evaluate the selected
+        // point once so the legacy bracket and accepted iterates stay identical.
+        dEdt = eval_dEdt(Tdust);
         if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
         n_iter++;
         if(n_iter > MAXITER - 10) {
@@ -1759,28 +1760,31 @@ void rt_eddington_update_calculation(int j, struct particle_data *pp, struct gas
  * Reads All.RadiationBackgroundRedshift, All.InterstellarRadiationFieldStrength.
  * ======================================================================== */
 KOKKOS_INLINE_FUNCTION
-void get_background_isrf_urad(int i, double *urad){
-    int k;
-    for(k = 0; k < N_RT_FREQ_BINS; k++)
-    {
-        urad[k] = MIN_REAL_NUMBER;
+double get_background_isrf_urad_band(int k)
+{
 #ifdef RT_INFRARED
-	double fac_uCMB = 1.;
-	fac_uCMB = pow(1+All.RadiationBackgroundRedshift, 4);
-        if(k==RT_FREQ_BIN_INFRARED){urad[k] = (All.InterstellarRadiationFieldStrength * 0.39 + fac_uCMB * 0.26) * ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS;} // 0.33 eV/cm^3 is dust emission peak, 0.26 is CMB - note how this bin actually lumps the two together
+    if(k == RT_FREQ_BIN_INFRARED) {
+        const double fac_uCMB = pow(1 + All.RadiationBackgroundRedshift, 4);
+        return (All.InterstellarRadiationFieldStrength * 0.39 + fac_uCMB * 0.26) * ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS;
+    }
 #endif
 #ifdef RT_OPTICAL_NIR
-        if(k==RT_FREQ_BIN_OPTICAL_NIR){urad[k] = All.InterstellarRadiationFieldStrength * 0.54 * ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS;} // stellar emission
+    if(k == RT_FREQ_BIN_OPTICAL_NIR) {return All.InterstellarRadiationFieldStrength * 0.54 * ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS;}
 #endif
 #ifdef RT_NUV
-        if(k==RT_FREQ_BIN_NUV){urad[k] = All.InterstellarRadiationFieldStrength * 0.024 * ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS;} // stellar emission
+    if(k == RT_FREQ_BIN_NUV) {return All.InterstellarRadiationFieldStrength * 0.024 * ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS;}
 #endif
 #ifdef RT_PHOTOELECTRIC
-        if(k==RT_FREQ_BIN_PHOTOELECTRIC){urad[k] = All.InterstellarRadiationFieldStrength * 1.7  / UNIT_EGY_DENSITY_IN_HABING;} // Draine 1978 value = 1.7 Habing
+    if(k == RT_FREQ_BIN_PHOTOELECTRIC) {return All.InterstellarRadiationFieldStrength * 1.7 / UNIT_EGY_DENSITY_IN_HABING;}
 #endif
-    }
+    return MIN_REAL_NUMBER;
 }
 
+KOKKOS_INLINE_FUNCTION
+void get_background_isrf_urad(int i, double *urad)
+{
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {urad[k] = get_background_isrf_urad_band(k);}
+}
 
 /* ========================================================================
  * background_isrf_cmb_Teff — energy-weighted effective temperature of the
