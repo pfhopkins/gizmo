@@ -4470,7 +4470,8 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
                 if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 && q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
                     /* An unmeasured one-block slot calibrates with one whole step when the full hard cap is
                      * available, whatever other slots have taught the shared estimate; its own measured cost
-                     * then prices it (and, if above the cap, counts toward the 64-refusal reset below). */
+                     * (from the first launch without chain initialization, whose timing is excluded) then prices
+                     * it, and if above the cap counts toward the 64-refusal reset below. */
                     cand_q_steps = 1;
                     whole = true;
                 }
@@ -8557,15 +8558,16 @@ bool ml_engine_self_test_epoch1_split_dag(MPI_Comm comm)
                 settle();
             }
             if(C.steps_done < 1) {fail("one-row slot recalibrates after reset (shared estimate above cap)");}
-            /* a fresh (never-measured) one-row slot does too: forget C's estimate and run its second step */
+            /* an initialized but unmeasured one-row slot (its first launch carried chain initialization, whose
+             * timing is excluded) calibrates too, and its timed completion seeds its own estimate */
             C.est_step_ms = -1.0;
             const int c_steps = C.steps_done;
             for(int guard = 0; guard < 64 && C.steps_done == c_steps && C.steps_done < C.active_req.total_steps; guard++) {
-                g_dag_stats.est_step_ms = 1.0; C.est_step_ms = -1.0;
+                g_dag_stats.est_step_ms = 1.0;
                 (void)ml_engine_dag_dispatch(ph, false);
                 settle();
             }
-            if(C.steps_done == c_steps) {fail("fresh one-row slot calibrates with shared estimate above cap");}
+            if(C.steps_done == c_steps || !(C.est_step_ms > 0.0)) {fail("unmeasured one-row slot calibrates and seeds its estimate");}
             g_dag_stats.est_step_ms = glob_keep;
         }
         printf("EPOCH1_SPLIT_DAG rows=%d teams=%d drops=%lld\n", A.step_rows, pinned_teams, g_stat_split_step_discards);
