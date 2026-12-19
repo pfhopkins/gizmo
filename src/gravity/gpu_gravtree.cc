@@ -5560,7 +5560,7 @@ bool gpu_gravtree_refresh_active_softening()
         shadow = host_walk_shadow_writable_ptr(&shadow_count);
     }
     try {
-        gizmo_gpu_kernel_launch("gravity_active_softening", active.count, KOKKOS_LAMBDA(int k) {
+        Kokkos::parallel_for("gravity_active_softening", active.count, KOKKOS_LAMBDA(int k) {
             const int i = ids[k];
             p[i].ForceSoftening = compute_force_softening_kernel_radius_P(p[i]);
             /* The host walk can use this same field from a current shadow row. */
@@ -5569,7 +5569,6 @@ bool gpu_gravtree_refresh_active_softening()
         Kokkos::DefaultExecutionSpace().fence("gravity_active_softening");
         if(gizmo_gpu_check_last_error("gravity_active_softening", active.count)) {
             host_walk_shadow_invalidate();
-            gizmo_request_controlled_stop(90009001, "gravity active softening kernel failed", __FILE__, __LINE__, __FUNCTION__);
         }
     } catch(const std::exception &e) {
         host_walk_shadow_invalidate();
