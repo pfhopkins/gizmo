@@ -1225,7 +1225,7 @@ void scatter_bin_members(const int *ids, int count, const int *base, int *summar
                 const int i = ids ? ids[start + k] : start + k;
                 int b = p[i].TimeBin;
                 int flags = 0;
-                if constexpr(Rebuild) {
+                if(Rebuild) {
                     if(b < 0 || b >= TIMEBINS) {
                         Kokkos::atomic_store(summary + 2 * TIMEBINS + 1, 1);
                         b = 0;
@@ -1254,7 +1254,7 @@ void scatter_bin_members(const int *ids, int count, const int *base, int *summar
                     int sum = 0;
                     for(int w = 0; w < bin_tile_words; ++w) {sum += Kokkos::Experimental::popcount_builtin(mask[b * bin_tile_words + w]);}
                     counts[size_t(b) * tiles + tile] = sum;
-                    if constexpr(Rebuild) {
+                    if(Rebuild) {
                         if(gas[b]) {Kokkos::atomic_add(summary + TIMEBINS + 1 + b, int(gas[b]));}
                     }
                 });
@@ -1263,7 +1263,7 @@ void scatter_bin_members(const int *ids, int count, const int *base, int *summar
     if(tiles == 1) {return;}
     Kokkos::parallel_scan("timebin_scan_tiles", tiles * TIMEBINS + (Rebuild ? 1 : 0), KOKKOS_LAMBDA(int k, int &sum, bool final) {
         const int n = k < tiles * TIMEBINS ? counts[k] : 0;
-        if constexpr(Rebuild) {
+        if(Rebuild) {
             if(final && k % tiles == 0) {summary[k / tiles] = sum;}
         }
         if(final && k < tiles * TIMEBINS) {counts[k] = sum;}
