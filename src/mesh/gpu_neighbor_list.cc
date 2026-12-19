@@ -2045,7 +2045,12 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
         out->send_displs_pin = g_gx_sender_ws.send_displs_pin;
         out->fallback_pin = fb_cnt > 0 ? g_gx_sender_ws.fallback_pin : nullptr;
     } catch(...) {
-        try { Kokkos::fence("gx_sender_recover"); } catch(...) {}
+        try { Kokkos::fence("gx_sender_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "gx_device_sender_walk: recovery fence failed while sender buffers may still be in use",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
         gx_device_sender_result_release(out);
         return decline(GX_SENDER_SETUP);
     }
