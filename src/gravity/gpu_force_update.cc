@@ -1607,7 +1607,6 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     } catch(const std::exception &) {
         return false;
     }
-    if(!step_prepare_timestep_membership()) {return false;}
     StepActiveDeviceView active;
     const int *indices = step_borrow_active_device(active) && active.count == count
                        ? active.ids : step_active_device_ids();
@@ -1624,6 +1623,11 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
             gizmo_gpu_alloc_shared(sizeof(TimestepCommitSummary), "step_timestep_summary"));
     }
     if(!timestep_summary_device) {
+        if(transient) {gpu_force_update_safe_free_device(scratch);}
+        return false;
+    }
+    // Reserve the proposal buffers before adopting a host-owned bin epoch.
+    if(!step_prepare_timestep_membership()) {
         if(transient) {gpu_force_update_safe_free_device(scratch);}
         return false;
     }

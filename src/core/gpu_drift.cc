@@ -1329,10 +1329,24 @@ bool initialize_bin_membership(bool slot_order, bool startup_import = false)
 // pays one launch for collection and drift together instead of one for each.
 constexpr int fused_drift_rows = 4096;
 
+void recover_step_candidate_collection()
+{
+    try {Kokkos::DefaultExecutionSpace().fence("timebin_prepare_recovery");}
+    catch(...) {
+        gizmo_fatal_hard_exit_reviewed(7726, "could not drain failed time-bin preparation",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    // Particle writes have not started. Retain any already-published bins for
+    // the host fallback and discard only the unfinished candidate cache.
+    candidate_layout = {};
+    next_drift.count = 0;
+}
+
 // With `deferred`, a gather of at most fused_drift_rows rows is left to the caller, which
 // must enqueue it next (before any other reader of next_drift); *deferred then holds the
 // rows to gather. Otherwise *deferred keeps zero rows and next_drift is filled here.
 bool collect_step_candidates(integertime time, BinRanges *deferred = nullptr)
+try
 {
     if(deferred) {*deferred = BinRanges{};}
     if(candidate_time == time && candidate_layout.generation == particle_arena::layout_stamp().generation) {return true;}
@@ -1351,6 +1365,10 @@ bool collect_step_candidates(integertime time, BinRanges *deferred = nullptr)
     candidate_layout = particle_arena::layout_stamp();
     candidate_time = time;
     return true;
+}
+catch(const std::exception &) {
+    recover_step_candidate_collection();
+    return false;
 }
 
 void step_release_lists()
@@ -1614,6 +1632,7 @@ void step_timebins_host_edit()
 }
 
 bool step_prepare_timestep_membership()
+try
 {
     // Coherent HBM uses host relinking to preserve mover order and ordered totals.
     if(gizmo_gpu_memory_is_host_coherent()) {return false;}
@@ -1621,10 +1640,17 @@ bool step_prepare_timestep_membership()
     const int count = step_borrow_active_device(active) ? active.count : int(ActiveParticleList.size());
     if(!membership_current()) {
         if(!bin_host_import_pending || bin_links_dirty) {return false;}
+        const int candidates = bin_ranges(TimeBinCount, TimeBinActive).offset[TIMEBINS];
+        if(count > candidates || !next_drift.reserve(candidates, "step_drift_candidates") ||
+           !reserve_bin_partition(candidates)) {return false;}
         bin_host_import_pending = false;
         if(!initialize_bin_membership(false)) {return false;}
     }
     return collect_step_candidates(All.Ti_Current) && count <= next_drift.count && reserve_bin_partition(next_drift.count);
+}
+catch(const std::exception &) {
+    recover_step_candidate_collection();
+    return false;
 }
 
 void step_finish_timestep_membership(const int *counts)
