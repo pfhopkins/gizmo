@@ -93,7 +93,7 @@ extern void transport_substep_kick_init_causal_trace(void);
 extern void transport_substep_kick_note_causal_round(void);
 extern void transport_substep_kick_report_causal_window(unsigned long long topo_calls);
 extern int  transport_substep_kick_hbm_is_active(void);
-extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int);
+extern int  transport_substep_kick_hbm_prepare(struct particle_data *, struct gas_cell_data *, const int *, int, unsigned);
 extern int  transport_substep_kick_hbm_run(struct particle_data *, struct gas_cell_data *, int, double, struct transport_level_rows, int, int, int overlap_c_max = -1);
 extern int  transport_substep_kick_prepare_round(int, int, int, const struct transport_substep_pair_geom *, int64_t);
 extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *, struct gas_cell_data *);
@@ -2177,7 +2177,15 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             /* Prepare pure-HBM GPU kick state (O(n_rows_now)) when multi-substep loop runs in HBM;
              * sets defer_out_dl=1 so Dt_Rad_* stays in HBM across all sub-steps. */
             if(prepare_kick) {
-                transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now);
+                unsigned wire_classes = 0;
+#if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE)
+                // The boundary pipeline runs only on nonfinal cached-flux rounds.
+                if(All.Transport_Subcycle_N > 2 && g_level_ghost_strides_valid) {
+                    const int last_class = transport_level_floor_log2(All.Transport_Subcycle_N - 2);
+                    wire_classes = g_level_overlap_class_mask & ((1u << (last_class + 1)) - 1);
+                }
+#endif
+                transport_substep_kick_hbm_prepare(P, CellP, gizmo_sym_active_indices, n_rows_now, wire_classes);
                 const int enable_direct_gh = (!g_substep_run_on_host && hydro_substep_dev_cache_is_cells_active()
                                               && transport_substep_kick_hbm_is_active()) ? 1 : 0;
                 hydro_substep_dev_cache_set_direct_ghost_recv(enable_direct_gh);

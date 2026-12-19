@@ -6869,6 +6869,11 @@ void transport_subcycle_inplace_kick_gpu_buffers_release(void)
 #if defined(TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE) && defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) \
     && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA))
 #define TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+/* The fused CAAR kick meets the three-wave resource gate. GMC retains its
+ * separate wire gather because its kick exceeds the register limit. */
+#ifdef FIF_CAAR_RESOLUTION_LEVEL
+#define TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+#endif
 #endif
 #if (defined(RT_M1) && !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(RT_OTVET)) || defined(RT_OTVET)
 #define TSUB_KICK_TRACK_ET 1
@@ -7232,10 +7237,12 @@ static std::vector<int> g_kick_row_to_exp_slot;
 static std::vector<uint8_t> g_kick_is_exp_scratch;
 static int g_kick_exp_lookup_deferred = 0;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+#ifndef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
 static uint64_t *g_kick_wire_lookup = nullptr;
 static int g_kick_wire_lookup_cap = 0;
 static uint32_t g_kick_wire_lookup_gen = 0;
-static bool g_kick_wire_lookup_ready = false;
+#endif
+static bool g_kick_wire_map_ready = false;
 static struct {
     const struct transport_substep_pair_geom *geom = nullptr;
     int64_t geom_pairs = 0;
@@ -7243,6 +7250,9 @@ static struct {
     const int *send_slots = nullptr;
     char *send_buf = nullptr;
     int send_count = 0;
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+    GhostStrideKickSend fanout;
+#endif
 } g_kick_pipeline;
 #endif
 static int g_kick_row_maps_valid = 0;
@@ -7590,7 +7600,9 @@ static size_t transport_substep_kick_dev_pool_bytes(void)
     if(g_kick_dev_exp_rows)        {b += (size_t)g_kick_dev_exp_rows_cap * sizeof(int);}
     if(g_kick_dev_int_rows)        {b += (size_t)g_kick_dev_int_rows_cap * sizeof(int);}
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+#ifndef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
     b += (size_t)g_kick_wire_lookup_cap * sizeof(uint64_t);
+#endif
     b += g_kick_dev_long_cap * sizeof(int);
 #endif
     if(g_kick_dev_row_to_exp_slot) {b += (size_t)g_kick_dev_row_to_exp_cap * sizeof(int);}
@@ -7607,10 +7619,12 @@ static void transport_substep_kick_dev_free_unfenced(void)
     g_kick_dev_long_ids = nullptr;
     g_kick_dev_long_cap = 0;
     g_kick_long_ids_valid = false;
+#ifndef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
     if(g_kick_wire_lookup) {gizmo_gpu_free_device_unfenced(g_kick_wire_lookup);}
     g_kick_wire_lookup = nullptr;
     g_kick_wire_lookup_cap = 0;
     g_kick_wire_lookup_gen = 0;
+#endif
 #endif
     if(g_kick_dev_row_to_exp_slot) {gizmo_gpu_free_device_unfenced(g_kick_dev_row_to_exp_slot); g_kick_dev_row_to_exp_slot = nullptr;}
     if(g_kick_dev_int_rows)        {gizmo_gpu_free_device_unfenced(g_kick_dev_int_rows);        g_kick_dev_int_rows = nullptr;}
@@ -7669,7 +7683,7 @@ void transport_substep_kick_hbm_release_all(void)
     g_kick_exp_lookup_deferred = 0;
     g_kick_row_maps_valid = 0;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    g_kick_wire_lookup_ready = false;
+    g_kick_wire_map_ready = false;
     g_kick_pipeline = {};
 #endif
     hydro_substep_dev_cache_set_defer_out_dl(0);
@@ -7720,7 +7734,7 @@ static void transport_substep_kick_hbm_device_release(int already_fenced = 0, in
     g_kick_long_ids_valid = false;
     g_kick_exp_long_ids.clear();
     g_kick_int_long_ids.clear();
-    g_kick_wire_lookup_ready = false;
+    g_kick_wire_map_ready = false;
     g_kick_pipeline = {};
 #endif
     g_kick_exp_ht_key.clear();
@@ -8278,7 +8292,7 @@ static int transport_substep_kick_build_exp_lookup(const int *cell_idx_map, int 
 }
 
 int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host,
-                                       const int *active_indices, int n_rows_all)
+                                       const int *active_indices, int n_rows_all, [[maybe_unused]] unsigned wire_classes)
 {
     transport_substep_kick_hbm_device_release(/*already_fenced=*/0, /*free_dev_pool=*/0);
     if(gizmo_gpu_default_space_is_host() != 0 || n_rows_all < 2048 || active_indices == nullptr) {return 0;}
@@ -8509,7 +8523,7 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     g_kick_exp_lookup_deferred = 0;
     g_kick_row_maps_valid = 0;
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    g_kick_wire_lookup_ready = false;
+    g_kick_wire_map_ready = false;
     g_kick_pipeline = {};
 #endif
     if(check_exp && q_exp_cnt > 0) {
@@ -9368,6 +9382,12 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
     }
 
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+    if(wire_classes && g_kick_row_maps_valid && n_exp > 0 && n_int > 0 && ghost_refresh_stride_plan_gpu_direct_ready()) {
+        g_kick_wire_map_ready = ghost_refresh_stride_plan_build_kick_send(
+            g_kick_cell_idx.data(), g_kick_export_rows.data(), n_exp, wire_classes);
+    }
+#else
     if(g_kick_row_maps_valid && n_exp > 0 && n_int > 0 && N_gas > 0 && ghost_refresh_stride_plan_gpu_direct_ready()) {
         /* Direct O(1) generation-tagged cell_idx -> exp_slot LUT built on GPU (zero host sort,
          * zero H2D upload, zero per-step memset, and O(1) lookup in tsub_pack_kicked_boundary). */
@@ -9405,12 +9425,13 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
                         }
                     });
                 exec.fence("tsub_kick_build_exp_lut");
-                g_kick_wire_lookup_ready = (gizmo_gpu_check_last_error("tsub_kick_build_exp_lut", n_exp, 0) == 0);
+                g_kick_wire_map_ready = (gizmo_gpu_check_last_error("tsub_kick_build_exp_lut", n_exp, 0) == 0);
             } catch(...) {
-                g_kick_wire_lookup_ready = false;
+                g_kick_wire_map_ready = false;
             }
         }
     }
+#endif
 #endif
     g_kick_hbm_active = 1;
     g_kick_hbm_rows   = n_rows_all;
@@ -9428,6 +9449,15 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
  * (top-level function so nvcc extended-lambda rules are satisfied on CUDA as well as HIP/OpenMP). */
 /* File-scope launch descriptor & scratch record so NVCC extended-lambda rules
  * and 8-byte Kokkos team-scratch alignment hold across HIP, CUDA, and OpenMP. */
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+struct TsubKickWire {
+    transport_substep_direct_ghost_wire_rec *records = nullptr;
+    const int *row_end = nullptr;
+    const int *offsets = nullptr;
+};
+
+#endif
+
 struct TsubKickLaunchDesc {
     const int *row_map;
     const struct transport_substep_kick_static_tile *stat;
@@ -9439,6 +9469,9 @@ struct TsubKickLaunchDesc {
     int *warn;
     int export_limit, cell_slots;
     bool update_cells;
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+    TsubKickWire wire;
+#endif
 };
 
 struct TsubKickIRState {
@@ -9465,11 +9498,19 @@ static void transport_substep_kick_launch_slice(
     struct transport_substep_kick_ghost_export *kexp_buf,
     int k_exp_limit, int *kwarn,
     int kcells_slots, struct transport_level_rows klevels,
-    double ksub_frac, int kuse_levels, int k_update_cells)
+    double ksub_frac, int kuse_levels, int k_update_cells
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+    , TsubKickWire wire = {}
+#endif
+    )
 {
     if(count <= 0) {return;}
     const TsubKickLaunchDesc kick{d_row_map, kstat, kdyn, kir_arr, kout, kcells, kexp_buf, kwarn,
-                                  k_exp_limit, kcells_slots, k_update_cells != 0};
+                                  k_exp_limit, kcells_slots, k_update_cells != 0
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+                                  , wire
+#endif
+    };
     using Policy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 2>>;
     using ScratchView = Kokkos::View<TsubKickIRState *,
         typename Kokkos::DefaultExecutionSpace::scratch_memory_space,
@@ -9521,6 +9562,21 @@ static void transport_substep_kick_launch_slice(
                     dst.Rad_Kappa_IR = kd.Rad_Kappa_IR[lane];
                     dst.Radiation_Temperature = kd.Radiation_Temperature[lane];
                     dst.Dust_Temperature = kd.Dust_Temperature[lane];
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+                    if(kick.wire.records) {
+                        const int begin = exp_q ? kick.wire.row_end[exp_q - 1] : 0;
+                        const int end = kick.wire.row_end[exp_q];
+                        for(int w = begin; w < end; ++w) {
+                            auto &rec = kick.wire.records[kick.wire.offsets[w]];
+                            for(int kf = 0; kf < N_RT_FREQ_BINS; ++kf) {
+                                rec.Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf][lane];
+                                rec.Rad_Flux_Pred[kf] = kd.Rad_Flux[kf].load(lane);
+                            }
+                            rec.Rad_Kappa_IR = kd.Rad_Kappa_IR[lane];
+                            rec.Radiation_Temperature = kd.Radiation_Temperature[lane];
+                        }
+                    }
+#endif
                 }
             };
             const auto dt_for_row = [&]() {
@@ -10071,7 +10127,7 @@ static int transport_substep_kick_overlap_interior_count(int n_act, int n_exp, i
     if(!g_kick_row_maps_valid || !g_kick_dev_int_rows
        || (n_exp > 0 && (!g_kick_dev_exp_rows || n_exp > g_kick_dev_exp_rows_cap))) {return -1;}
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
-    if(split_flux && n_exp > 0 && !g_kick_wire_lookup_ready) {return -1;}
+    if(split_flux && n_exp > 0 && !g_kick_wire_map_ready) {return -1;}
 #else
     (void)split_flux;
 #endif
@@ -10087,6 +10143,9 @@ int transport_substep_kick_prepare_round(int n_act, int c_max, int is_last_round
 {
     const int n_exp = transport_substep_kick_export_count(n_act, is_last_round);
     if(!geom || transport_substep_kick_overlap_interior_count(n_act, n_exp, c_max, is_last_round, true) < 0) {return 0;}
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+    if(n_exp < n_act && n_exp > 0 && !ghost_refresh_stride_plan_kick_send(c_max, n_exp, g_kick_pipeline.fanout)) {return 0;}
+#endif
     if(!ghost_refresh_stride_plan_async_prepare_send(c_max, TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE_BYTES,
                                                      &g_kick_pipeline.send_slots, &g_kick_pipeline.send_buf,
                                                      &g_kick_pipeline.send_count)) {return 0;}
@@ -10096,6 +10155,40 @@ int transport_substep_kick_prepare_round(int n_act, int c_max, int is_last_round
     return 1;
 }
 
+KOKKOS_INLINE_FUNCTION
+static void transport_substep_encode_compact_wire(const transport_substep_cell_compact &src,
+                                                   transport_substep_direct_ghost_wire_rec &dst)
+{
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+        dst.Rad_E_gamma_Pred[kf] = (MyFloat)src.Rad_E_gamma_Pred[kf];
+        dst.Rad_Flux_Pred[kf] = Vec3<MyFloat>{(MyFloat)src.Rad_Flux_Pred[kf][0],
+                                             (MyFloat)src.Rad_Flux_Pred[kf][1],
+                                             (MyFloat)src.Rad_Flux_Pred[kf][2]};
+    }
+    dst.Rad_Kappa_IR = (MyFloat)src.Rad_Kappa[RT_FREQ_BIN_INFRARED];
+    dst.Radiation_Temperature = (MyFloat)src.Radiation_Temperature;
+}
+
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+static void transport_substep_pack_unchanged_boundary(const Kokkos::DefaultExecutionSpace &exec,
+    const int *slots, char *buf, int count, const GhostStrideKickSend &fanout,
+    const transport_substep_cell_compact *cells, int cell_count)
+{
+    const int *offsets = fanout.wire_offsets;
+    auto *wire = reinterpret_cast<transport_substep_direct_ghost_wire_rec *>(buf);
+    Kokkos::parallel_for("tsub_pack_unchanged_boundary", Kokkos::RangePolicy<>(exec, fanout.first_unchanged, count),
+        KOKKOS_LAMBDA(int pos) {
+            const int k = offsets ? offsets[pos] : pos;
+            const int slot = slots[k];
+            auto &dst = wire[k];
+            if(slot >= 0 && slot < cell_count) {
+                transport_substep_encode_compact_wire(cells[slot], dst);
+            } else {
+                dst = {};
+            }
+        });
+}
+#else
 static void transport_substep_pack_kicked_boundary(const Kokkos::DefaultExecutionSpace &exec,
     const int *slots, char *buf, int count, const struct transport_substep_kick_ghost_export *exports,
     int n_exp_now, const struct transport_substep_cell_compact *cells, int cell_count)
@@ -10123,20 +10216,13 @@ static void transport_substep_pack_kicked_boundary(const Kokkos::DefaultExecutio
                 dst.Rad_Kappa_IR = src.Rad_Kappa_IR;
                 dst.Radiation_Temperature = src.Radiation_Temperature;
             } else if(slot >= 0 && slot < cell_count) {
-                const auto &src = cells[slot];
-                for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
-                    dst.Rad_E_gamma_Pred[kf] = (MyFloat)src.Rad_E_gamma_Pred[kf];
-                    dst.Rad_Flux_Pred[kf] = Vec3<MyFloat>{(MyFloat)src.Rad_Flux_Pred[kf][0],
-                                                         (MyFloat)src.Rad_Flux_Pred[kf][1],
-                                                         (MyFloat)src.Rad_Flux_Pred[kf][2]};
-                }
-                dst.Rad_Kappa_IR = (MyFloat)src.Rad_Kappa[RT_FREQ_BIN_INFRARED];
-                dst.Radiation_Temperature = (MyFloat)src.Radiation_Temperature;
+                transport_substep_encode_compact_wire(cells[slot], dst);
             } else {
                 dst = {};
             }
         });
 }
+#endif
 #endif
 
 int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host,
@@ -10269,19 +10355,37 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 }
 #endif
                 if(events_ok) {events_ok = g_tsub_kick_split.events[1].record(exec) == 0;}
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+                TsubKickWire kick_wire{};
+                if(defer_boundary_publish && tot_send > 0) {
+                    kick_wire = {reinterpret_cast<transport_substep_direct_ghost_wire_rec *>(d_send_buf),
+                                 pipeline.fanout.row_end, pipeline.fanout.wire_offsets};
+                }
+#endif
                 if(n_exp_now > 0) {
                     transport_substep_kick_launch_slice(
                         exec, g_tsub_kick_halo_kernel_lbl, n_exp_now, halo_rows,
                         kstat, kdyn, kir_arr, kout, kcells, kexp_buf, n_exp_now,
                         g_kick_dev_warn_flags,
-                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells && !defer_boundary_publish);
+                        cells_slots, levels_now, sub_frac, use_levels, k_update_cells && !defer_boundary_publish
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+                        , kick_wire
+#endif
+                    );
                 }
                 if(events_ok) {events_ok = g_tsub_kick_split.events[2].record(exec) == 0;}
                 if(tot_send > 0) {
 #ifdef TRANSPORT_SUBSTEP_BOUNDARY_PIPELINE
                     if(defer_boundary_publish) {
+#ifdef TRANSPORT_SUBSTEP_FUSED_BOUNDARY_WIRE
+                        if(pipeline.fanout.first_unchanged < tot_send) {
+                            transport_substep_pack_unchanged_boundary(exec, d_send_slots, d_send_buf, tot_send,
+                                                                      pipeline.fanout, kcells, cells_slots);
+                        }
+#else
                         transport_substep_pack_kicked_boundary(exec, d_send_slots, d_send_buf, tot_send,
                                                                kexp_buf, n_exp_now, kcells, cells_slots);
+#endif
                     } else
 #endif
                     if(hydro_substep_dev_cache_pack_ghosts_device_enqueue(exec, d_send_slots, d_send_buf, tot_send, wire_rb) != 1) {
@@ -10791,7 +10895,7 @@ extern "C" int transport_substep_kick_pool_trim_if_idle(void) {return 0;}
 void transport_substep_kick_hbm_release_all(void) {}
 int  transport_substep_kick_hbm_is_active(void) {return 0;}
 int  transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host; return 1;}
-int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host, const int *active_indices, int n_rows_all) {(void)P_host; (void)CellP_host; (void)active_indices; (void)n_rows_all; return 0;}
+int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host, const int *active_indices, int n_rows_all, unsigned) {(void)P_host; (void)CellP_host; (void)active_indices; (void)n_rows_all; return 0;}
 int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell_data *CellP_host, int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int is_last_round, int overlap_c_max) {(void)P_host; (void)CellP_host; (void)n_act; (void)sub_frac; (void)levels_now; (void)use_levels; (void)is_last_round; (void)overlap_c_max; return 0;}
 int  transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb) {(void)index; (void)dst; (void)rb; return 0;}
 void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSpace *) {}

@@ -47,7 +47,8 @@ void rt_diffusion_explicit_compute_pair_impl(
     const double *tau_c_i,
     double dt_hydrostep,
     OutT &out,
-    const struct transport_pair_reciprocals *pre = nullptr)
+    const struct transport_pair_reciprocals *pre = nullptr,
+    double *unscaled_energy = nullptr, unsigned char *energy_mask = nullptr)
 {
 #if defined(RT_SOLVER_EXPLICIT) && !defined(RT_EVOLVE_INTENSITIES)
     (void)ParticleVel_j; (void)kernel_ptr; (void)rinv; (void)tau_c_i;
@@ -367,8 +368,14 @@ void rt_diffusion_explicit_compute_pair_impl(
                 thold_hll_z = DMIN(thold_hll_z, 0.25 * DMAX(e_donor, 0.));
             }
             if(fabs(cmag) > thold_hll_z) { cmag = (cmag > 0) ? thold_hll_z : -thold_hll_z; }
+            // A cooperative short-row fold needs the two operands of the
+            // GPU serial path's FMA. IR weighting still uses the rounded rate.
+            if(unscaled_energy) {
+                unscaled_energy[k_freq] = cmag;
+                *energy_mask |= (unsigned char)(1u << k_freq);
+            }
             cmag *= inv_dt;
-            out.Dt_Rad_E_gamma[k_freq] += cmag;
+            if(!unscaled_energy) {out.Dt_Rad_E_gamma[k_freq] += cmag;}
 #ifdef RT_INFRARED
             if(k_freq == RT_FREQ_BIN_INFRARED) {
                 if(cmag > 0) { out.Dt_Rad_E_gamma_T_weighted_IR += cmag / (MIN_REAL_NUMBER + CellP[j].Radiation_Temperature); }

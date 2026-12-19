@@ -101,7 +101,7 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
  * later sub-steps restore kernel.vsig and compute only the face geometry and the
  * transport fluxes. No sub-step computes the other modules, the hydro fluxes or the
  * MFV mass flux to the neighbour. */
-template <bool IsSubstep = false>
+template <bool IsSubstep = false, bool WakeupOnly = false>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor(
     struct INPUT_STRUCT_NAME &local,
@@ -368,8 +368,13 @@ void hydro_accumulate_neighbor(
 #ifndef HYDRO_SPH
     struct Input_vec_Riemann Riemann_vec;
     struct Riemann_outputs Riemann_out;
-    memset(&Riemann_vec, 0, sizeof(struct Input_vec_Riemann));
-    memset(&Riemann_out, 0, sizeof(struct Riemann_outputs));
+    if constexpr(WakeupOnly) {
+        Riemann_vec = {};
+        Riemann_out = {};
+    } else {
+        memset(&Riemann_vec, 0, sizeof(struct Input_vec_Riemann));
+        memset(&Riemann_out, 0, sizeof(struct Riemann_outputs));
+    }
     double face_area_dot_vel = 0;
 #endif
 
