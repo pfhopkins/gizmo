@@ -1352,6 +1352,11 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                other block above IO_U. */
             break;
 
+        case IO_PHOTOIONIZED:
+            /* Output only: the first photoionisation solve marks the cells, and the reader skips this
+               block before reaching the switch. Listed so the choice is visible. */
+            break;
+
         case IO_LASTENTRY:
             /* Internal "can't happen": unknown iofield. Pure-local void function (no MPI),
              * and every rank unpacking a given block hits the identical iofield, so a soft
