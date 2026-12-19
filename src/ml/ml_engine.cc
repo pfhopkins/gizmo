@@ -8054,9 +8054,19 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             const int sample_base = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE * g_gen_max_stride;
             auto h_s = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
                            g_gen_d_samples.d_range(sample_base, sample_base + n_train * stride));
-            std::vector<uint32_t> perm((size_t)n_train);
-            int n_perm = 0;
-            if(!ml_engine_read_frozen_perm_host(id, 0, perm.data(), n_train, n_perm) || n_perm != n_train) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL perm n=%d/%d op=%d\n", n_perm, n_train, k); break;}
+            /* the training permutation exactly as the gradient kernel reads it */
+            const int perm_base = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE;
+            auto h_perm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                              g_gen_d_perm.d_range(perm_base, perm_base + n_train));
+            std::vector<uint32_t> perm(h_perm.data(), h_perm.data() + n_train);
+            {
+                std::vector<char> seen((size_t)n_train, 0);
+                for(int i = 0; i < n_train; i++) {
+                    if(perm[i] >= (uint32_t)n_train || seen[perm[i]]) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL perm not a permutation op=%d\n", k); break;}
+                    seen[perm[i]] = 1;
+                }
+                if(!ok) {break;}
+            }
             const MlArchSpec &a = sp.arch;
             const bool hg = (k == 1);
             const int stride_n = (hg ? 4 : 1) * a.max_width, raw_pad = std::max(4, std::min(ML_MAX_DIM, a.raw_out_dim));
