@@ -7999,7 +7999,24 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
         op.gate = {0.15, 0.30, 0.50, 0.0, 0.05};
         ids[k] = ml_engine_register_operator(op, false);
     }
-    int ok = (ids[0] >= 0 && ids[1] >= 0 && ml_engine_alloc_generic_pools()) ? 1 : 0;
+    /* op 2 (timing only): the built-in neural_potential_conservative architecture */
+    int id_t = -1;
+    {
+        MlOperatorSpec op{};
+        snprintf(op.name, sizeof(op.name), "epoch1_split_timing");
+        op.n_slots = 1;
+        op.arch.in_dim = 3; op.arch.raw_out_dim = 1; op.arch.grad_target_dim = 3;
+        op.arch.head_kind = ML_HEAD_CONSERVATIVE_POTENTIAL;
+        op.arch.n_layers = 3;
+        op.arch.layers[0] = {ML_LAYER_DENSE, 3,  16, ML_ACT_TANH,   0, 0, 0, 0};
+        op.arch.layers[1] = {ML_LAYER_DENSE, 16, 16, ML_ACT_TANH,   0, 0, 0, 0};
+        op.arch.layers[2] = {ML_LAYER_DENSE, 16,  1, ML_ACT_LINEAR, 0, 0, 0, 0};
+        op.loss = {ML_LOSS_HUBER_ABS, 1.0, 0.75, 0.0, 1.0};
+        op.opt  = {ML_OPT_ADAM, 0.015, 1.0e-4, 10.0};
+        op.gate = {0.55, 1.05, 1.75, 0.0, 0.05};
+        id_t = ml_engine_register_operator(op, false);
+    }
+    int ok = (ids[0] >= 0 && ids[1] >= 0 && id_t >= 0 && ml_engine_alloc_generic_pools()) ? 1 : 0;
     if(!all_ok(ok)) {ml_engine_reset_registry(); return false;}
 
     int path_ok[2] = {0, 0}, short_tail = 0;
@@ -8147,6 +8164,36 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
                 if(!ml_engine_train_generic_quantum_device(id, 0, 1, true, false)) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL owner-released control\n");}
             }
             ml_engine_release_frozen_samples_raw(id, 0, g_train_space);
+        }
+        /* Timing (report only): idle-GPU cost of 1, 2, 4 blocks and a whole step at the background geometry */
+        if(ml_engine_stage_samples_host(id_t, 0, recs[1].data(), keys.data(), nullptr, N, false) &&
+           ml_engine_freeze_samples_raw(id_t, 0, nullptr, 501ULL, 44ULL)) {
+            MlTrainRows tr0{};
+            tr0.row_begin = 0; tr0.row_end = ML_TRAIN_ROW_BLOCK; tr0.pinned_teams = 32;
+            (void)ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, true, false, false, nullptr, true, 0, &tr0);
+            const int R = tr0.rows_total;
+            const int nblk[4] = {1, 2, 4, (R + ML_TRAIN_ROW_BLOCK - 1) / ML_TRAIN_ROW_BLOCK};
+            double best[4] = {1.0e30, 1.0e30, 1.0e30, 1.0e30};
+            for(int rep_i = 0; rep_i < 20; rep_i++) {
+                for(int q = 0; q < 4; q++) {
+                    MlTrainRows tq{};
+                    tq.row_begin = 0; tq.row_end = std::min(R, nblk[q] * ML_TRAIN_ROW_BLOCK); tq.pinned_teams = 32;
+                    if(tq.row_end >= R) {tq.row_end = R;}
+                    if(g_train_space) {g_train_space->fence();}
+                    const double t0 = MPI_Wtime();
+                    (void)ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, false, false, false, nullptr, true, 0, &tq);
+                    best[q] = std::min(best[q], (MPI_Wtime() - t0) * 1.0e3);
+                }
+            }
+            MlOperatorSpec spt{};
+            ml_engine_get_operator_spec(id_t, spt);
+            MlTrainGeometry gt{};
+            ml_train_step_geometry(spt.arch, g_gen_slots[ml_resolve_global_slot(id_t, 0)].frozen_meta.n_train, 32, gt);
+            printf("EPOCH1_SPLIT_TIMING op=neural_potential_conservative_arch n_p=%u rows=%d smem=%d lanes=%d teams=%d "
+                   "min_ms(1blk=%.4f 2blk=%.4f 4blk=%.4f whole[%d blk]=%.4f)\n",
+                   spt.arch.n_params, R, gt.use_smem_wg ? 1 : 0, gt.active_lanes, gt.n_teams,
+                   best[0], best[1], best[2], nblk[3], best[3]);
+            ml_engine_release_frozen_samples_raw(id_t, 0, g_train_space);
         }
         if(!path_ok[0] || !path_ok[1] || !short_tail) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coverage smem=%d global=%d short_tail=%d\n", path_ok[0], path_ok[1], short_tail);}
     }
