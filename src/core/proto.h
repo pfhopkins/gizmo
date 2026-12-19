@@ -1358,6 +1358,13 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
 int  ghost_refresh_stride_plan_build(const int *slot_stride, int slot_stride_len, int n_classes, size_t max_rec_bytes);
 void ghost_refresh_stride_plan_preupload_device(void);
 int  ghost_refresh_stride_plan_run(const struct ghost_compact_record *rec, int max_class);
+struct GhostStrideKickSend {
+    const int *row_end = nullptr;
+    const int *wire_offsets = nullptr;
+    int first_unchanged = 0;
+};
+bool ghost_refresh_stride_plan_build_kick_send(const int *cell_indices, const int *export_rows, int count, unsigned class_mask);
+bool ghost_refresh_stride_plan_kick_send(int max_class, int export_count, GhostStrideKickSend &send);
 int  ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,
                                                   const int **d_send_slots_out, char **d_send_buf_out,
                                                   int *tot_send_out);

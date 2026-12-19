@@ -35,6 +35,7 @@
 #include <stdint.h>
 #include <vector>
 #include <unordered_set>
+#include <unordered_map>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -4746,6 +4747,11 @@ struct GhostStridePlan {
     size_t d_send_flat_cap[16] = {0};
     int   *d_recv_flat[16] = {nullptr};
     size_t d_recv_flat_cap[16] = {0};
+    // The stride plan and kick export rows share the lifetime of this subcycle.
+    int *d_kick_send = nullptr;
+    size_t d_kick_send_bytes = 0;
+    size_t kick_send_base[16] = {};
+    std::vector<int> kick_send_end[16];
     /* One round in flight. Receives can be posted before the producer kernels. */
     int    async_prepared = 0;
     int    async_tag = 0;
@@ -4920,7 +4926,7 @@ static void gx_stride_free_buf(char *&buf, size_t &cap, int &pinned)
 
 static size_t gx_plan_dev_flat_total_cap_bytes(const GhostStridePlan &plan)
 {
-    size_t tot = 0;
+    size_t tot = plan.d_kick_send_bytes;
     for(int c = 0; c < 16; c++) {
         tot += (plan.d_send_flat_cap[c] + plan.d_recv_flat_cap[c]) * sizeof(int);
     }
@@ -5157,19 +5163,14 @@ static int gx_plan_ensure_dev_flat(GhostStridePlan &plan, int c_idx, const int *
     const size_t proj_s_bytes = (need_s_bytes > cur_s_bytes) ? need_s_bytes : cur_s_bytes;
     const size_t proj_r_bytes = (need_r_bytes > cur_r_bytes) ? need_r_bytes : cur_r_bytes;
     const size_t cur_c_bytes = cur_s_bytes + cur_r_bytes;
-    auto plan_dev_flat_bytes = [](const GhostStridePlan &p) -> size_t {
-        size_t total = 0;
-        for(int c = 0; c < 16; c++) {total += (p.d_send_flat_cap[c] + p.d_recv_flat_cap[c]) * sizeof(int);}
-        return total;
-    };
-    size_t other_bytes = plan_dev_flat_bytes(plan) - cur_c_bytes;
+    size_t other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
     int fenced = 0;
     if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
         for(int c = 0; c < 16; c++) {
             if(c == c_idx) {continue;}
             if(!plan.dev_flat_built[c]) {if(!gx_plan_free_dev_flat_class(plan, c, fenced)) {return 0;}}
         }
-        other_bytes = plan_dev_flat_bytes(plan) - cur_c_bytes;
+        other_bytes = gx_stride_dev_flat_total_cap_bytes() - cur_c_bytes;
     }
     if(other_bytes + proj_s_bytes + proj_r_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return 0;}
     const size_t add_s = (ns > plan.d_send_flat_cap[c_idx]) ? need_s_bytes : 0;
@@ -5314,6 +5315,13 @@ static void gx_plan_clear_single(GhostStridePlan &plan, GhostPlanBuffers &wire, 
                                            __FILE__, __LINE__, __FUNCTION__);
         }
     }
+    if(plan.d_kick_send) {
+        gx_stride_fence_device_safe(dev_fenced);
+        gizmo_gpu_free_device_unfenced(plan.d_kick_send);
+        plan.d_kick_send = nullptr;
+        plan.d_kick_send_bytes = 0;
+        for(auto &ends : plan.kick_send_end) {std::vector<int>().swap(ends);}
+    }
     plan.valid = 0;
     plan.n_classes = 0;
     plan.device_maps = false;
@@ -5336,8 +5344,7 @@ static void gx_plan_clear_single(GhostStridePlan &plan, GhostPlanBuffers &wire, 
             plan.recv_peer_off[c].clear();
         }
     }
-    size_t dev_flat_cap_bytes = 0;
-    for(int c = 0; c < 16; c++) {dev_flat_cap_bytes += (plan.d_send_flat_cap[c] + plan.d_recv_flat_cap[c]) * sizeof(int);}
+    const size_t dev_flat_cap_bytes = gx_plan_dev_flat_total_cap_bytes(plan);
     for(int c = 0; c < 16; c++) {
         if(dev_flat_cap_bytes > GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {
             gx_plan_free_dev_flat_class(plan, c, dev_fenced);
@@ -7101,6 +7108,94 @@ static int gx_compact_unfiltered_gpu_direct_exchange(const struct ghost_compact_
         if(!gx_stride_fence_device_safe(dev_fenced)) {exch_ok = false;}
     }
     return (exch_ok && gizmo_controlled_stop_local_reason() == NULL) ? 1 : 0;
+}
+
+bool ghost_refresh_stride_plan_build_kick_send(const int *cell_indices, const int *export_rows, int count, unsigned class_mask)
+{
+    auto &plan = g_stride_plan;
+    if(!plan.valid || plan.d_kick_send || count <= 0) {return false;}
+    const size_t retained_bytes = gx_stride_dev_flat_total_cap_bytes();
+    if(retained_bytes >= GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES) {return false;}
+    size_t remaining = (GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES - retained_bytes) / sizeof(int);
+    size_t total = 0;
+    unsigned eligible_classes = 0;
+    for(int c = 0; c < plan.n_classes; ++c) {
+        if(!(class_mask & (1u << c)) || !plan.flat_built[c] || !plan.dev_flat_built[c]) {continue;}
+        const size_t slots = plan.send_flat[c].size();
+        if((size_t)count > remaining || slots > remaining - (size_t)count) {return false;}
+        const size_t entries = (size_t)count + slots;
+        total += entries;
+        remaining -= entries;
+        eligible_classes |= 1u << c;
+    }
+    const size_t bytes = total * sizeof(int);
+    if(!eligible_classes || !gizmo_device_has_room(bytes, 0.5)) {return false;}
+    try {
+        std::unordered_map<int, int> export_slot;
+        export_slot.reserve((size_t)count);
+        for(int q = 0; q < count; ++q) {
+            const int cell = cell_indices[export_rows[q]];
+            // An ineligible kick row has no fresh record. Pack its old compact value.
+            if(cell >= 0 && !export_slot.emplace(cell, q).second) {return false;}
+        }
+        std::vector<int> packed(total);
+        std::vector<int> ends[16];
+        size_t bases[16] = {};
+        size_t base = 0;
+        for(int c = 0; c < plan.n_classes; ++c) {
+            if(!(eligible_classes & (1u << c))) {continue;}
+            const auto &slots = plan.send_flat[c];
+            bases[c] = base;
+            auto &end = ends[c];
+            end.resize((size_t)count + 1, 0);
+            std::vector<int> bin(slots.size());
+            for(size_t k = 0; k < slots.size(); ++k) {
+                const auto entry = export_slot.find(slots[k]);
+                const int q = entry == export_slot.end() ? count : entry->second;
+                bin[k] = q;
+                ++end[q];
+            }
+            int start = 0;
+            for(int &n : end) {
+                const int size = n;
+                n = start;
+                start += size;
+            }
+            int *wire = packed.data() + base + count;
+            for(size_t k = 0; k < bin.size(); ++k) {wire[end[bin[k]]++] = (int)k;}
+            end.pop_back();
+            std::copy(end.begin(), end.end(), packed.data() + base);
+            base += (size_t)count + slots.size();
+        }
+        int *device = (int *)gizmo_gpu_alloc_device(bytes, "tsub_kick_wire_fanout");
+        if(!device) {return false;}
+        if(!gizmo_gpu_copy_to_device_staged(device, packed.data(), bytes)) {
+            gizmo_gpu_free_device_unfenced(device);
+            return false;
+        }
+        for(int c = 0; c < plan.n_classes; ++c) {
+            plan.kick_send_base[c] = bases[c];
+            plan.kick_send_end[c].swap(ends[c]);
+        }
+        plan.d_kick_send = device;
+        plan.d_kick_send_bytes = bytes;
+        return true;
+    } catch(const std::bad_alloc &) {
+        return false;
+    }
+}
+
+bool ghost_refresh_stride_plan_kick_send(int max_class, int export_count, GhostStrideKickSend &send)
+{
+    const auto &plan = g_stride_plan;
+    if(!plan.valid || !plan.d_kick_send || export_count < 0) {return false;}
+    const int c = std::min(std::max(max_class, 0), plan.n_classes - 1);
+    const auto &end = plan.kick_send_end[c];
+    if(end.empty() || (size_t)export_count > end.size()) {return false;}
+    send.row_end = plan.d_kick_send + plan.kick_send_base[c];
+    send.wire_offsets = send.row_end + end.size();
+    send.first_unchanged = export_count > 0 ? end[export_count - 1] : 0;
+    return true;
 }
 
 int ghost_refresh_stride_plan_async_prepare_send(int max_class, size_t rb,

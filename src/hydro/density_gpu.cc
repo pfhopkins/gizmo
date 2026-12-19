@@ -3004,10 +3004,10 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
             }
         }
         if(!g_substep_first_host_any_wakeup) {
-            g_substep_first_host_any_wakeup = (int *) gizmo_gpu_alloc_pinned_host(g_substep_host_wakeup_limit * sizeof(int), "tsub_first_hany");
+            g_substep_first_host_any_wakeup = (int *) gizmo_gpu_alloc_pinned_host((g_substep_host_wakeup_limit + 1) * sizeof(int), "tsub_first_hany");
             if(g_substep_first_host_any_wakeup) {g_substep_first_host_any_wakeup_pinned = 1;}
             else {
-                g_substep_first_host_any_wakeup = (int *) malloc(g_substep_host_wakeup_limit * sizeof(int));
+                g_substep_first_host_any_wakeup = (int *) malloc((g_substep_host_wakeup_limit + 1) * sizeof(int));
                 g_substep_first_host_any_wakeup_pinned = 0;
             }
         }
@@ -6528,6 +6528,23 @@ static void hydro_substep_fold_pair(transport_substep_out &sum, const transport_
     sum.Dt_Rad_E_gamma_T_weighted_IR += pair.Dt_Rad_E_gamma_T_weighted_IR;
 }
 
+template<int Boundaries = transport_flux_tiled_level_boundaries()>
+KOKKOS_INLINE_FUNCTION
+static int transport_tiled_row_span(const transport_level_rows &levels, int aa)
+{
+    if(levels.n_classes <= 0) {return 1;}
+    int c = 0;
+    // Count sorted class ends with constant subscripts so HIP can
+    // read the launch arguments without a lane-private array.
+#pragma unroll
+    for(int k = 0; k < Boundaries; ++k) {
+        c += k < levels.n_classes - 1 && aa >= levels.row_end[k];
+    }
+    const int stride = 1 << c;
+    return stride < levels.sub_steps_left ? stride : levels.sub_steps_left;
+}
+
+
 template<int Width>
 struct TransportTiledFlux {
     static constexpr int rows_per_team = transport_flux_tiled_team_size / Width;
@@ -6556,20 +6573,6 @@ struct TransportTiledFlux {
     int64_t geom_pairs;
     double inv_a3inv, inv_atime;
 
-    KOKKOS_INLINE_FUNCTION int row_span(int aa) const
-    {
-        if(levels.n_classes <= 0) {return 1;}
-        int c = 0;
-        // Count sorted class ends with constant subscripts so HIP can
-        // read the launch arguments without a lane-private array.
-#pragma unroll
-        for(int k = 0; k < transport_flux_tiled_level_boundaries(); ++k) {
-            c += k < levels.n_classes - 1 && aa >= levels.row_end[k];
-        }
-        const int stride = 1 << c;
-        return stride < levels.sub_steps_left ? stride : levels.sub_steps_left;
-    }
-
     KOKKOS_INLINE_FUNCTION void operator()(const Team &team) const
     {
         auto &tile = *static_cast<Tile *>(
@@ -6591,7 +6594,7 @@ struct TransportTiledFlux {
                     row.aa = aa;
                     row.sum = {};
                     if(begin < end) {
-                        const int span = row_span(aa);
+                        const int span = transport_tiled_row_span(levels, aa);
                         hydro_substep_load_center(row.center, cells[active[aa]], span, inv_a3inv);
                         if(row.center.valid) {
                             row.begin = begin;
@@ -6736,194 +6739,478 @@ struct TransportFirstLocal {
 #endif
 };
 
+struct TransportFirstCenter {
+    int64_t begin, end, pair_shift;
+    int cell;
+    bool valid;
+    double V_i, V_i_phys, inv_V_i_phys, Particle_Size_i, dt_i;
+    double hinv_i, hinv3_i, hinv4_i;
+};
+
+template <bool StoreGeometry, bool CheckWakeup>
+struct TransportFirstFlux {
+    const int64_t *offsets, *pair_starts;
+    const int *neighbors, *active;
+    const transport_substep_cell_compact *cells;
+    const transport_substep_cell_geom *gcells;
+    transport_substep_out *out;
+    transport_substep_pair_geom *geom;
+    int64_t kgeom_pairs;
+    transport_level_rows levels;
+    double k_inv_a3inv, k_inv_atime;
+    const int *kTimeBinActive;
+    unsigned char *row_wakeup;
+    int *any_wakeup;
+
+    KOKKOS_INLINE_FUNCTION void load_center(int aa, int span, TransportFirstCenter &center) const
+    {
+        center.begin = offsets[aa];
+        center.end = offsets[aa + 1];
+        center.pair_shift = pair_starts ? pair_starts[aa] - center.begin : 0;
+        center.cell = active[aa];
+        const auto &ci = cells[center.cell];
+        center.valid = ci.Mass > 0 && ci.Density > 0;
+        if(!center.valid) {return;}
+        center.V_i = (double)ci.Mass / (double)ci.Density;
+        center.V_i_phys = center.V_i * k_inv_a3inv;
+        center.inv_V_i_phys = All.cf_a3inv * (double)ci.Density / (double)ci.Mass;
+        center.dt_i = ci.dt_phys * (double)span;
+#if (NUMDIMS == 3)
+        center.Particle_Size_i = cbrt(center.V_i) * All.cf_atime;
+#elif (NUMDIMS == 2)
+        center.Particle_Size_i = sqrt(center.V_i) * All.cf_atime;
+#else
+        center.Particle_Size_i = center.V_i * All.cf_atime;
+#endif
+        kernel_hinv(gcells[center.cell].KernelRadius, &center.hinv_i, &center.hinv3_i, &center.hinv4_i);
+    }
+
+    KOKKOS_INLINE_FUNCTION void pair(const TransportFirstCenter &center, int64_t idx,
+                                     transport_substep_out &tout, int &row_needs_wakeup,
+                                     double *raw_energy = nullptr, unsigned char *mask = nullptr,
+                                     double *inv_dt = nullptr) const
+    {
+        const auto &ci = cells[center.cell];
+        const auto &gi = gcells[center.cell];
+        const double h_i = gi.KernelRadius;
+        struct transport_substep_pair_geom *geom_slot =
+            (StoreGeometry && idx < kgeom_pairs) ? &geom[idx] : nullptr;
+        if(geom_slot) {geom_slot->Face_Area_Norm = 0.0;}
+        if(!center.valid) {return;}
+        const int j = neighbors[idx + center.pair_shift];
+        const struct transport_substep_cell_compact &cj = cells[j];
+        const struct transport_substep_cell_geom &gj = gcells[j];
+#ifdef HYDRO_MULTIFLUID
+        if(!same_lagrangian_fluid_id(gi.FluidType, gj.FluidType)) {return;}
+#endif
+        if(!(cj.Mass > 0 && cj.Density > 0)) {return;}
+#ifdef GALSF_SUBGRID_WINDS
+        if(gj.DelayTime > 0) {return;}
+#endif
+        double V_j, Particle_Size_j, half_dfvel, Face_Area_Norm = 0.0;
+        Vec3<double> Face_Area_Vec = {};
+        Vec3<MyDouble> VelPred_j;
+        {
+            struct kernel_hydra kernel;
+            kernel.dp = gi.Pos - gj.Pos;
+            nearest_xyz(kernel.dp);
+            const double r2 = kernel.dp.norm_sq();
+            const double h_j = gj.KernelRadius;
+            if((r2 >= h_i * h_i) && (r2 >= h_j * h_j)) {return;}
+            if(!(r2 > 0.0)) {return;}
+            if(CheckWakeup) {
+                if(!kTimeBinActive[(int)gj.TimeBin]) {row_needs_wakeup = 1;}
+            }
+
+            kernel.r = sqrt(r2);
+            const double rinv = 1.0 / kernel.r;
+            if(kernel.r < h_i) {
+                kernel_main(kernel.r * center.hinv_i, center.hinv3_i, center.hinv4_i, &kernel.wk_i, &kernel.dwk_i, 0);
+            } else {
+                kernel.wk_i = kernel.dwk_i = 0.0;
+            }
+            double hinv_j = 0.0, hinv3_j = 0.0, hinv4_j = 0.0;
+            kernel_hinv(h_j, &hinv_j, &hinv3_j, &hinv4_j);
+            if(kernel.r < h_j) {
+                kernel_main(kernel.r * hinv_j, hinv3_j, hinv4_j, &kernel.wk_j, &kernel.dwk_j, 0);
+            } else {
+                kernel.wk_j = kernel.dwk_j = 0.0;
+            }
+
+            V_j = (double)cj.Mass / (double)cj.Density;
+#if (NUMDIMS == 3)
+            Particle_Size_j = cbrt(V_j) * All.cf_atime;
+#elif (NUMDIMS == 2)
+            Particle_Size_j = sqrt(V_j) * All.cf_atime;
+#else
+            Particle_Size_j = V_j * All.cf_atime;
+#endif
+
+            double Vi_inv_corr = 1.0, Vj_inv_corr = 1.0;
+            const double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER) * ((double)CONDITION_NUMBER_DANGER)
+                                   - (double)gi.ConditionNumber * (double)gi.ConditionNumber;
+            compute_finitevol_faces(TransportFluxFaceLocal{gi.NV_T}, gj, kernel, rinv, r2, center.V_i, V_j,
+                                    center.Particle_Size_i, Particle_Size_j, cnumcrit2,
+                                    Face_Area_Vec, Face_Area_Norm, Vi_inv_corr, Vj_inv_corr);
+            if(!(Face_Area_Norm > 0.0) || isnan(Face_Area_Norm)) {return;}
+
+            VelPred_j = cj.VelPred;
+#ifdef SHEARING_BOX
+            NGB_SHEARBOX_BOUNDARY_VELCORR_(gi.Pos, gj.Pos, VelPred_j, -1);
+#endif
+            const Vec3<double> n_unit = Face_Area_Vec / Face_Area_Norm;
+            const double face_vel_i = dot(ci.VelPred, n_unit) / All.cf_atime;
+            const double face_vel_j = dot(VelPred_j, n_unit) / All.cf_atime;
+            half_dfvel = 0.5 * fabs(face_vel_i - face_vel_j);
+
+            if(geom_slot) {
+                geom_slot->Face_Area_Vec[0] = Face_Area_Vec[0];
+                geom_slot->Face_Area_Vec[1] = Face_Area_Vec[1];
+                geom_slot->Face_Area_Vec[2] = Face_Area_Vec[2];
+                geom_slot->half_dfvel       = half_dfvel;
+#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+                geom_slot->vsig             = 0.0;
+                geom_slot->r                = kernel.r;
+#endif
+                geom_slot->Particle_Size_j  = Particle_Size_j;
+                geom_slot->Face_Area_Norm   = Face_Area_Norm;
+            }
+        }
+
+        const TransportFirstLocal local{
+            ci.Mass, center.dt_i, ci.VelPred,
+#ifdef SINK_WIND_SPAWN
+            (MyFloat)ci.ConditionNumber,
+#endif
+            ci.Rad_E_gamma_Pred, {ci, (double)ci.Density * All.cf_a3inv},
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            ci.ET,
+#endif
+            ci.Rad_Flux_Pred,
+#ifdef RT_INFRARED
+            ci.Radiation_Temperature,
+#endif
+        };
+        const double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, cj.dt_phys) * All.Transport_Subcycle_dt_fraction;
+        const double inv_V_j = (double)cj.Density / (double)cj.Mass;
+        const double L_min = DMIN(center.Particle_Size_i, Particle_Size_j);
+        struct transport_pair_reciprocals pre;
+        pre.V_i_phys     = center.V_i_phys;
+        pre.V_j_phys     = V_j * k_inv_a3inv;
+        pre.inv_V_i_phys = center.inv_V_i_phys;
+        pre.inv_V_j_phys = All.cf_a3inv * inv_V_j;
+        pre.inv_dt       = (dt_hydrostep > 0.0) ? (1.0 / dt_hydrostep) : 0.0;
+        pre.L_min        = L_min;
+        pre.inv_L_min    = (L_min > 0.0) ? (1.0 / L_min) : 0.0;
+        pre.inv_atime    = k_inv_atime;
+        if(inv_dt) {*inv_dt = pre.inv_dt;}
+        rt_diffusion_explicit_compute_pair_impl(
+            local, j, cells, cells, VelPred_j, Vec3<MyDouble>{},
+            nullptr, 0.0, Face_Area_Vec, Face_Area_Norm,
+            center.V_i, V_j, center.Particle_Size_i, Particle_Size_j,
+            half_dfvel, nullptr, dt_hydrostep, tout, &pre, raw_energy, mask);
+    }
+
+    KOKKOS_INLINE_FUNCTION void publish(int aa, const TransportPairFlux &sum) const
+    {
+        out[aa] = sum.flux;
+        if(CheckWakeup && sum.wakeup) {
+            row_wakeup[aa] = 1;
+            Kokkos::atomic_store(any_wakeup, 1);
+        }
+    }
+};
+
+#ifdef TRANSPORT_SUBSTEP_TILED_FLUX
+#ifdef __HIPCC__
+using TransportFirstTilePolicy = Kokkos::TeamPolicy<TransportFluxExec, Kokkos::LaunchBounds<64, 4>>;
+#else
+using TransportFirstTilePolicy = Kokkos::TeamPolicy<TransportFluxExec>;
+#endif
+
+template<int Width, int TileWidth, bool StoreGeometry, bool CheckWakeup>
+struct TransportTiledFirstFlux {
+    static constexpr int team_size = transport_flux_tiled_team_size;
+    static constexpr int rows_per_team = team_size / Width;
+    static constexpr bool long_rows = rows_per_team == 1;
+
+    struct Row {
+        TransportFirstCenter center;
+        int aa;
+    };
+    struct Tile {
+        Row rows[rows_per_team];
+        struct Edge {
+            double energy[N_RT_FREQ_BINS], inv_dt;
+            MyFloat weighted_ir;
+        } edges[rows_per_team * TileWidth];
+        unsigned char masks[rows_per_team * TileWidth];
+    };
+    static constexpr size_t scratch_bytes = sizeof(Tile) + alignof(Tile);
+    // Kokkos reserves team storage before user scratch on HIP and CUDA.
+    static constexpr size_t team_scratch_bytes = scratch_bytes + sizeof(double) * (team_size + 2);
+    TransportFirstFlux<StoreGeometry, CheckWakeup> flux;
+    int count;
+    const int *long_ids;
+
+    KOKKOS_INLINE_FUNCTION void operator()(const TransportFirstTilePolicy::member_type &team) const
+    {
+        auto &tile = *static_cast<Tile *>(
+            team.team_scratch(0).get_shmem_aligned(sizeof(Tile), alignof(Tile)));
+        const int rank = team.team_rank();
+        const int slot = rank / Width;
+        const int lane = rank % Width;
+        const int q = team.league_rank() * rows_per_team + slot;
+        auto &row = tile.rows[slot];
+        TransportPairFlux sum = {};
+        if(lane == 0) {
+            row.aa = -1;
+            row.center.begin = row.center.end = 0;
+            if(q < count) {
+                const int aa = long_ids ? long_ids[q] : q;
+                const int64_t degree = flux.offsets[aa + 1] - flux.offsets[aa];
+                if((degree > transport_flux_serial_degree) == long_rows) {
+                    row.aa = aa;
+                    if(degree > 0) {
+                        const int span = flux.levels.n_classes <= transport_flux_tiled_level_boundaries() + 1
+                            ? transport_tiled_row_span(flux.levels, aa)
+                            : transport_tiled_row_span<TRANSPORT_LEVEL_MAX_CLASSES - 1>(flux.levels, aa);
+                        flux.load_center(aa, span, row.center);
+                    }
+                }
+            }
+        }
+        team.team_barrier();
+        int64_t max_degree = 0;
+        for(int i = 0; i < rows_per_team; ++i) {
+            const auto &c = tile.rows[i].center;
+            const int64_t degree = c.end - c.begin;
+            if(degree > max_degree) {max_degree = degree;}
+        }
+        for(int64_t base = 0; base < max_degree; base += TileWidth) {
+            const int64_t idx = row.center.begin + base + lane;
+            if(lane < TileWidth && idx < row.center.end) {
+                TransportPairFlux pair = {};
+                unsigned char mask = 0;
+                typename Tile::Edge edge{};
+                if constexpr(long_rows) {
+                    flux.pair(row.center, idx, pair.flux, pair.wakeup);
+                    for(int k = 0; k < N_RT_FREQ_BINS; ++k) {edge.energy[k] = pair.flux.Dt_Rad_E_gamma[k];}
+                } else {
+                    flux.pair(row.center, idx, pair.flux, pair.wakeup, edge.energy, &mask, &edge.inv_dt);
+                }
+                edge.weighted_ir = pair.flux.Dt_Rad_E_gamma_T_weighted_IR;
+                const int p = slot * TileWidth + lane;
+                tile.edges[p] = edge;
+                tile.masks[p] = mask | (pair.wakeup ? 0x80 : 0);
+            }
+            team.team_barrier();
+            if(lane == 0 && row.aa >= 0) {
+                const int64_t remaining = row.center.end - row.center.begin - base;
+                const int len = remaining < TileWidth ? (int)remaining : TileWidth;
+                for(int k = 0; k < len; ++k) {
+                    const int p = slot * TileWidth + k;
+                    const auto &edge = tile.edges[p];
+                    const unsigned char mask = tile.masks[p];
+                    // Short rows previously accumulated directly in the RT
+                    // routine. Long rows previously added rounded pair rates.
+                    for(int band = 0; band < N_RT_FREQ_BINS; ++band) {
+                        if constexpr(long_rows) {
+                            sum.flux.Dt_Rad_E_gamma[band] += edge.energy[band];
+                        } else if(mask & (1u << band)) {
+                            sum.flux.Dt_Rad_E_gamma[band] = fma(edge.energy[band], edge.inv_dt,
+                                                               sum.flux.Dt_Rad_E_gamma[band]);
+                        }
+                    }
+                    sum.flux.Dt_Rad_E_gamma_T_weighted_IR += edge.weighted_ir;
+                    if(CheckWakeup) {sum.wakeup |= (mask & 0x80) != 0;}
+                }
+            }
+            team.team_barrier();
+        }
+        if(lane == 0 && row.aa >= 0) {flux.publish(row.aa, sum);}
+    }
+};
+#endif
+
 template <bool StoreGeometry, bool CheckWakeup>
 static void hydro_substep_launch_first_flux(
-    const Kokkos::DefaultExecutionSpace &exec, const std::string &first_k_lbl,
+    const TransportFluxExec &exec, const std::string &first_k_lbl,
     int num_active, transport_substep_pair_geom *substep_geom, int64_t substep_geom_pairs,
     transport_level_rows levels)
 {
-    const int64_t *offsets   = transport_substep_device_offsets();
-    const int64_t *pair_starts = g_substep_dev_pair_starts;
-    const int     *neighbors = transport_substep_device_neighbors();
-    const int     *active    = transport_substep_device_active();
-    struct transport_substep_cell_compact *cells = g_substep_dev_cells;
-    const struct transport_substep_cell_geom *gcells = g_substep_dev_geom_cells;
-    struct transport_substep_out *kout_c = g_substep_dev_out;
-    struct transport_substep_pair_geom *kgeom = substep_geom;
-    const int64_t kgeom_pairs = substep_geom_pairs;
-    const struct transport_level_rows klevels = levels;
-    const double k_inv_a3inv = 1.0 / All.cf_a3inv;
-    const double k_inv_atime = 1.0 / All.cf_atime;
-    const int *kTimeBinActive = g_substep_first_tb_active;
-    unsigned char *k_row_wakeup = g_substep_first_row_wakeup;
-    int *k_any_wakeup = g_substep_first_any_wakeup;
-
-    auto first_body = KOKKOS_LAMBDA(int aa, const TransportFluxRow &row) {
-        const int ii = active[aa];
-        const struct transport_substep_cell_compact &ci = cells[ii];
-        const struct transport_substep_cell_geom &gi = gcells[ii];
-        const MyFloat mass = ci.Mass;
-        const bool valid_i = (mass > 0 && ci.Density > 0);
-        const int64_t row_beg = offsets[aa], row_end = offsets[aa + 1];
-        const int64_t pair_shift = pair_starts ? pair_starts[aa] - row_beg : 0;
-        if(!valid_i) {
-            if(StoreGeometry) {
-                for(int64_t idx = row_beg + row.lane(); idx < row_end && idx < kgeom_pairs; idx += row.width()) {
-                    kgeom[idx].Face_Area_Norm = 0.0;
-                }
+    const TransportFirstFlux<StoreGeometry, CheckWakeup> flux{
+        transport_substep_device_offsets(), g_substep_dev_pair_starts,
+        transport_substep_device_neighbors(), transport_substep_device_active(),
+        g_substep_dev_cells, g_substep_dev_geom_cells, g_substep_dev_out,
+        substep_geom, substep_geom_pairs, levels, 1.0 / All.cf_a3inv, 1.0 / All.cf_atime,
+        g_substep_first_tb_active, g_substep_first_row_wakeup, g_substep_first_any_wakeup};
+    const auto long_rows = hydro_substep_prefix_long_rows(num_active);
+#ifdef TRANSPORT_SUBSTEP_TILED_FLUX
+    // Leave room for fixed shared memory (8 bytes on HIP, 16 on CUDA).
+    constexpr size_t scratch_limit = 4080 - 16;
+    using FullShort = TransportTiledFirstFlux<16, 16, StoreGeometry, CheckWakeup>;
+    using FullLong = TransportTiledFirstFlux<64, 64, StoreGeometry, CheckWakeup>;
+    using Short = std::conditional_t<FullShort::team_scratch_bytes <= scratch_limit, FullShort,
+                                     TransportTiledFirstFlux<16, 12, StoreGeometry, CheckWakeup>>;
+    using Long = std::conditional_t<FullLong::team_scratch_bytes <= scratch_limit, FullLong,
+                                    TransportTiledFirstFlux<64, 48, StoreGeometry, CheckWakeup>>;
+    if constexpr(N_RT_FREQ_BINS <= 7 && Short::team_scratch_bytes <= scratch_limit
+                 && Long::team_scratch_bytes <= scratch_limit) {
+        if(long_rows.host_count >= 0) {
+            TransportFirstTilePolicy short_policy(exec, (num_active - 1) / Short::rows_per_team + 1, Short::team_size);
+            short_policy.set_scratch_size(0, Kokkos::PerTeam(Short::scratch_bytes));
+            Kokkos::parallel_for("hydro_substep_first_tiled_short", short_policy, Short{flux, num_active, nullptr});
+            if(long_rows.host_count > 0) {
+                TransportFirstTilePolicy long_policy(exec, long_rows.host_count, Long::team_size);
+                long_policy.set_scratch_size(0, Kokkos::PerTeam(Long::scratch_bytes));
+                Kokkos::parallel_for("hydro_substep_first_tiled_long", long_policy,
+                                     Long{flux, long_rows.host_count, long_rows.device_ids});
             }
-            if(row.lane() == 0) {kout_c[aa] = {};}
             return;
         }
-        const double V_i = (double)mass / (double)ci.Density;
-        const double V_i_phys = V_i * k_inv_a3inv;
-        const double inv_V_i_phys = All.cf_a3inv * (double)ci.Density / (double)mass;
-        const double dt_i = ci.dt_phys * (double)transport_level_span_of_row(klevels, aa);
-        const Vec3<MyFloat> vel_i = ci.VelPred;
-#if (NUMDIMS == 3)
-        const double Particle_Size_i = cbrt(V_i) * All.cf_atime;
-#elif (NUMDIMS == 2)
-        const double Particle_Size_i = sqrt(V_i) * All.cf_atime;
-#else
-        const double Particle_Size_i = V_i * All.cf_atime;
+    }
 #endif
-        const double h_i = gi.KernelRadius;
-        const double h2_i = h_i * h_i;
-        double hinv_i = 0.0, hinv3_i = 0.0, hinv4_i = 0.0;
-        kernel_hinv(h_i, &hinv_i, &hinv3_i, &hinv4_i);
-        const double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER) * ((double)CONDITION_NUMBER_DANGER)
-                               - (double)gi.ConditionNumber * (double)gi.ConditionNumber;
-        const TransportFluxFaceLocal face_local{gi.NV_T};
-        const Vec3<MyDouble> zero_pvel = {};
-
-        TransportPairFlux sum = {};
-        row.accumulate(row_beg, row_end, [&](int64_t idx, transport_substep_out &tout, int &row_needs_wakeup) {
-            struct transport_substep_pair_geom *geom_slot =
-                (StoreGeometry && idx < kgeom_pairs) ? &kgeom[idx] : nullptr;
-            if(geom_slot) {geom_slot->Face_Area_Norm = 0.0;}
-            const int j = neighbors[idx + pair_shift];
-            const struct transport_substep_cell_compact &cj = cells[j];
-            const struct transport_substep_cell_geom &gj = gcells[j];
-#ifdef HYDRO_MULTIFLUID
-            if(!same_lagrangian_fluid_id(gi.FluidType, gj.FluidType)) {return;}
-#endif
-            if(!(cj.Mass > 0 && cj.Density > 0)) {return;}
-#ifdef GALSF_SUBGRID_WINDS
-            if(gj.DelayTime > 0) {return;}
-#endif
-            double V_j, Particle_Size_j, half_dfvel, Face_Area_Norm = 0.0;
-            Vec3<double> Face_Area_Vec = {};
-            Vec3<MyDouble> VelPred_j;
-            {
-                struct kernel_hydra kernel;
-                kernel.dp = gi.Pos - gj.Pos;
-                nearest_xyz(kernel.dp);
-                const double r2 = kernel.dp.norm_sq();
-                const double h_j = gj.KernelRadius;
-                if((r2 >= h2_i) && (r2 >= h_j * h_j)) {return;}
-                if(!(r2 > 0.0)) {return;}
-                if(CheckWakeup) {
-                    if(!kTimeBinActive[(int)gj.TimeBin]) {row_needs_wakeup = 1;}
-                }
-
-                kernel.r = sqrt(r2);
-                const double rinv = 1.0 / kernel.r;
-                if(kernel.r < h_i) {
-                    kernel_main(kernel.r * hinv_i, hinv3_i, hinv4_i, &kernel.wk_i, &kernel.dwk_i, 0);
-                } else {
-                    kernel.wk_i = kernel.dwk_i = 0.0;
-                }
-                double hinv_j = 0.0, hinv3_j = 0.0, hinv4_j = 0.0;
-                kernel_hinv(h_j, &hinv_j, &hinv3_j, &hinv4_j);
-                if(kernel.r < h_j) {
-                    kernel_main(kernel.r * hinv_j, hinv3_j, hinv4_j, &kernel.wk_j, &kernel.dwk_j, 0);
-                } else {
-                    kernel.wk_j = kernel.dwk_j = 0.0;
-                }
-
-                V_j = (double)cj.Mass / (double)cj.Density;
-#if (NUMDIMS == 3)
-                Particle_Size_j = cbrt(V_j) * All.cf_atime;
-#elif (NUMDIMS == 2)
-                Particle_Size_j = sqrt(V_j) * All.cf_atime;
-#else
-                Particle_Size_j = V_j * All.cf_atime;
-#endif
-
-                double Vi_inv_corr = 1.0, Vj_inv_corr = 1.0;
-                compute_finitevol_faces(face_local, gj, kernel, rinv, r2, V_i, V_j,
-                                        Particle_Size_i, Particle_Size_j, cnumcrit2,
-                                        Face_Area_Vec, Face_Area_Norm, Vi_inv_corr, Vj_inv_corr);
-                if(!(Face_Area_Norm > 0.0) || isnan(Face_Area_Norm)) {return;}
-
-                VelPred_j = cj.VelPred;
-#ifdef SHEARING_BOX
-                NGB_SHEARBOX_BOUNDARY_VELCORR_(gi.Pos, gj.Pos, VelPred_j, -1);
-#endif
-                const Vec3<double> n_unit = Face_Area_Vec / Face_Area_Norm;
-                const double face_vel_i = dot(vel_i, n_unit) / All.cf_atime;
-                const double face_vel_j = dot(VelPred_j, n_unit) / All.cf_atime;
-                half_dfvel = 0.5 * fabs(face_vel_i - face_vel_j);
-
-                if(geom_slot) {
-                    geom_slot->Face_Area_Vec[0] = Face_Area_Vec[0];
-                    geom_slot->Face_Area_Vec[1] = Face_Area_Vec[1];
-                    geom_slot->Face_Area_Vec[2] = Face_Area_Vec[2];
-                    geom_slot->half_dfvel       = half_dfvel;
-#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
-                    geom_slot->vsig             = 0.0;
-                    geom_slot->r                = kernel.r;
-#endif
-                    geom_slot->Particle_Size_j  = Particle_Size_j;
-                    geom_slot->Face_Area_Norm   = Face_Area_Norm;
+    {
+        auto first_body = KOKKOS_LAMBDA(int aa, const TransportFluxRow &row) {
+            TransportFirstCenter center;
+            flux.load_center(aa, transport_level_span_of_row(flux.levels, aa), center);
+            TransportPairFlux sum = {};
+            if(center.valid) {
+                row.accumulate(center.begin, center.end, [&](int64_t idx, transport_substep_out &out, int &wakeup) {
+                    flux.pair(center, idx, out, wakeup);
+                }, sum);
+            } else if(StoreGeometry) {
+                for(int64_t idx = center.begin + row.lane(); idx < center.end && idx < flux.kgeom_pairs; idx += row.width()) {
+                    flux.geom[idx].Face_Area_Norm = 0.0;
                 }
             }
-
-            const TransportFirstLocal local{
-                mass, dt_i, vel_i,
-#ifdef SINK_WIND_SPAWN
-                (MyFloat)ci.ConditionNumber,
-#endif
-                ci.Rad_E_gamma_Pred, {ci, (double)ci.Density * All.cf_a3inv},
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-                ci.ET,
-#endif
-                ci.Rad_Flux_Pred,
-#ifdef RT_INFRARED
-                ci.Radiation_Temperature,
-#endif
-            };
-            const double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, cj.dt_phys) * All.Transport_Subcycle_dt_fraction;
-            const double inv_V_j = (double)cj.Density / (double)cj.Mass;
-            const double L_min = DMIN(Particle_Size_i, Particle_Size_j);
-            struct transport_pair_reciprocals pre;
-            pre.V_i_phys     = V_i_phys;
-            pre.V_j_phys     = V_j * k_inv_a3inv;
-            pre.inv_V_i_phys = inv_V_i_phys;
-            pre.inv_V_j_phys = All.cf_a3inv * inv_V_j;
-            pre.inv_dt       = (dt_hydrostep > 0.0) ? (1.0 / dt_hydrostep) : 0.0;
-            pre.L_min        = L_min;
-            pre.inv_L_min    = (L_min > 0.0) ? (1.0 / L_min) : 0.0;
-            pre.inv_atime    = k_inv_atime;
-            rt_diffusion_explicit_compute_pair_impl(
-                local, j, cells, cells, VelPred_j, zero_pvel,
-                nullptr, 0.0, Face_Area_Vec, Face_Area_Norm,
-                V_i, V_j, Particle_Size_i, Particle_Size_j,
-                half_dfvel, nullptr, dt_hydrostep, tout, &pre);
-        }, sum);
-        if(row.lane() == 0) {
-            kout_c[aa] = sum.flux;
-            if(CheckWakeup) {
-                if(sum.wakeup) {
-                    k_row_wakeup[aa] = 1;
-                    Kokkos::atomic_store(k_any_wakeup, 1);
-                }
-            }
-        }
-    };
-    hydro_substep_launch_flux_rows(exec, first_k_lbl, num_active, nullptr, offsets,
-                                  g_substep_first_long_lbl, hydro_substep_prefix_long_rows(num_active), first_body);
+            if(row.lane() == 0) {flux.publish(aa, sum);}
+        };
+        hydro_substep_launch_flux_rows(exec, first_k_lbl, num_active, nullptr, flux.offsets,
+                                      g_substep_first_long_lbl, long_rows, first_body);
+    }
 }
+
+#endif
+
+#ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+KOKKOS_INLINE_FUNCTION
+static void eval_transport_wakeup_row(int aa, const int64_t *offsets, const int *neighbors,
+                                      const int *active, const int64_t *pair_starts,
+                                      particle_data *kp, gas_cell_data *kc, int *kTimeBinActive,
+                                      int *kNeedWakeup, const WakeupDirtyDeviceView &kWakeupDirty, int span)
+{
+    const int ii = active[aa];
+    if(!(kp[ii].Mass > 0) || !(kc[ii].Density > 0)) {return;}
+    const int64_t pair_shift = pair_starts ? pair_starts[aa] - offsets[aa] : 0;
+    for(int64_t idx = offsets[aa]; idx < offsets[aa + 1]; idx++) {
+        const int j = neighbors[idx + pair_shift];
+        if(kTimeBinActive[kp[j].TimeBin]) {continue;}
+#ifdef HYDRO_MULTIFLUID
+        if(!same_lagrangian_fluid_id(kp[ii].FluidType, kp[j].FluidType)) {continue;}
+#endif
+        struct hydro_data_in local{};
+        local.Pos = kp[ii].Pos;
+        local.Vel = kc[ii].VelPred;
+        local.KernelRadius = kp[ii].KernelRadius;
+        local.Mass = kp[ii].Mass;
+        local.Density = kc[ii].Density;
+        local.Pressure = kc[ii].Pressure;
+        local.ConditionNumber = kc[ii].ConditionNumber;
+#ifdef MHD_CONSTRAINED_GRADIENT
+        if(kc[ii].FlagForConstrainedGradients == 0) {local.ConditionNumber *= -1;}
+#endif
+        local.FaceClosureError = kc[ii].FaceClosureError;
+        local.InternalEnergyPred = kc[ii].InternalEnergyPred;
+        local.SoundSpeed = kc[ii].effective_soundspeed();
+        local.dt_hydrostep_i = get_particle_timestep_in_physical(ii, kp)
+                             * (double)span;
+        local.DrkernNgbFactor = kp[ii].DrkernNgbFactor;
+#ifdef EOS_ANEOS
+        local.Temperature = kc[ii].Temperature;
+#endif
+        local.Gradients.Density = kc[ii].Gradients.Density;
+        local.Gradients.Pressure = kc[ii].Gradients.Pressure;
+        local.Gradients.Velocity = kc[ii].Gradients.Velocity;
+        local.NV_T = kc[ii].NV_T;
+        local.TimeBin = kp[ii].TimeBin;
+#ifdef MAGNETIC
+        local.BPred = kc[ii].Bfield();
+        local.Gradients.B = kc[ii].Gradients.B;
+#ifdef DIVBCLEANING_DEDNER
+        local.PhiPred = kc[ii].PhiPred / kp[ii].Mass;
+        local.Gradients.Phi = kc[ii].Gradients.Phi;
+#endif
+#ifdef MHD_MODIFIED_GRADIENT
+        local.MG_cgcoeff = kc[ii].MG_cgcoeff;
+        local.MG_piece_token = kc[ii].MG_piece_token;
+        local.MG_envelope = kc[ii].MG_envelope;
+#endif
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+        local.Gradients.InternalEnergy = kc[ii].Gradients.InternalEnergy;
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+        local.Gradients.SoundSpeed = kc[ii].Gradients.SoundSpeed;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+        local.CompositionType = kc[ii].CompositionType;
+#endif
+#ifdef GALSF_SUBGRID_WINDS
+        local.DelayTime = kc[ii].DelayTime;
+#endif
+        struct hydro_data_out out{};
+        struct kernel_hydra kernel{};
+        struct Conserved_var_Riemann Fluxes;
+        kernel.h_i = local.KernelRadius;
+        kernel.sound_i = local.SoundSpeed;
+        kernel.spec_egy_u_i = local.InternalEnergyPred;
+        out.MaxSignalVel = kernel.sound_i;
+#ifdef MAGNETIC
+        {
+            const double fac_magnetic_pressure_loc = 1.0 / All.cf_atime;
+            kernel.b2_i = local.BPred.norm_sq();
+            kernel.alfven2_i = kernel.b2_i * fac_magnetic_pressure_loc / local.Density;
+            kernel.alfven2_i = DMIN(kernel.alfven2_i, 1000. * kernel.sound_i * kernel.sound_i);
+        }
+#endif
+        const struct hydro_row_precomp row_precomp = hydro_row_precomp_init(local);
+        hydro_accumulate_neighbor<true, true>(local, out, kernel, Fluxes, j,
+                                  local.dt_hydrostep_i, kp, kc,
+                                  kTimeBinActive, kNeedWakeup, kWakeupDirty,
+                                  HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY, nullptr,
+                                  row_precomp, nullptr);
+    }
+}
+
+struct TransportWakeupReplay {
+    const int64_t *offsets, *pair_starts;
+    const int *neighbors, *active, *rows, *count;
+    particle_data *particles;
+    gas_cell_data *cells;
+    int *timebin_active, *need_wakeup;
+    WakeupDirtyDeviceView dirty;
+    transport_level_rows levels;
+
+    KOKKOS_INLINE_FUNCTION void operator()(int w) const
+    {
+        if(count && (*count < g_substep_host_wakeup_limit || w >= *count)) {return;}
+        const int aa = rows[w];
+#ifdef TRANSPORT_SUBSTEP_TILED_FLUX
+        const int span = transport_tiled_row_span<TRANSPORT_LEVEL_MAX_CLASSES - 1>(levels, aa);
+#else
+        const int span = transport_level_span_of_row(levels, aa);
+#endif
+        eval_transport_wakeup_row(aa, offsets, neighbors, active, pair_starts, particles, cells,
+                                  timebin_active, need_wakeup, dirty, span);
+    }
+};
+#ifdef __HIPCC__
+using TransportWakeupPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<64, 1>>;
+#else
+using TransportWakeupPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#endif
 #endif
 
 /* The same row evaluator serves the full-hydro and transport-only launches. */
@@ -7395,6 +7682,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         int resident_wake_count = 0;
         const bool compact_wake_rows = gizmo_particle_storage_device_reads_in_place()
             && P_host == P && CellP_host == CellP && g_substep_first_wk_rows_cap > num_active;
+        const bool chain_wakeup_replay = compact_wake_rows && g_substep_first_host_any_wakeup_pinned
+            && num_active >= g_substep_host_wakeup_limit;
+        bool wakeup_replayed = false;
         bool wakeup_all_rows_fallback = false;
         bool first_kernel_fenced = false;
         std::vector<int> wakeup_rows;
@@ -7459,6 +7749,23 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                             }
                         });
                 }
+                if(check_wakeup && chain_wakeup_replay) {
+                    // The count selects the same host/device crossover as the host fallback.
+                    // The replay consumes the scan's device worklist and writes in-place wakeups.
+                    using U = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                    using DevInt = Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, U>;
+                    using HostInt = Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, U>;
+                    Kokkos::deep_copy(exec, DevInt(d_any_wakeup, 1), 0);
+                    Kokkos::parallel_for(g_substep_first_wk_kernel_lbl,
+                        TransportWakeupPolicy(exec, 0, num_active),
+                        TransportWakeupReplay{transport_substep_device_offsets(), g_substep_dev_pair_starts,
+                            transport_substep_device_neighbors(), transport_substep_device_active(),
+                            g_substep_first_wk_rows, wake_result, P_host, CellP_host,
+                            d_tb_active, d_any_wakeup, wakeup_sidecar_device_view(), levels});
+                    Kokkos::deep_copy(exec,
+                        HostInt(g_substep_first_host_any_wakeup + g_substep_host_wakeup_limit, 1),
+                        DevInt(d_any_wakeup, 1));
+                }
                 if(scatter_on_device) {
                     const int *active = transport_substep_device_active();
                     const transport_substep_out *kout_c = g_substep_dev_out;
@@ -7498,16 +7805,18 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         Kokkos::deep_copy(exec, h_aw, v_aw_c);
                         if(compact_wake_rows) {
                             const int n_small = std::min(num_active, g_substep_host_wakeup_limit - 1);
-                            // The scan produces just the initialized prefix. Fill the
-                            // remainder on device before copying a fixed-size window.
                             const int *count = wake_result;
-                            int *ids = g_substep_first_wk_rows;
+                            const int *ids = g_substep_first_wk_rows;
+                            int *host_ids = g_substep_first_host_any_wakeup + 1;
+                            static_assert(Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
+                                GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible,
+                                "wakeup host window requires mapped pinned memory");
                             Kokkos::parallel_for("tsub_first_wakeup_host_window", Kokkos::RangePolicy<>(exec, 0, n_small),
-                                KOKKOS_LAMBDA(int w) {if(w >= *count) {ids[w] = -1;}});
-                            using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-                            Kokkos::deep_copy(exec,
-                                Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unmanaged>(g_substep_first_host_any_wakeup + 1, n_small),
-                                Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(ids, n_small));
+                                KOKKOS_LAMBDA(int w) {
+                                    if(*count < g_substep_host_wakeup_limit && w < *count) {
+                                        host_ids[w] = ids[w];
+                                    }
+                                });
                         }
                     } else {
                         Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_aw(g_substep_first_host_any_wakeup, 1);
@@ -7564,7 +7873,14 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(check_wakeup) {
                 any_wakeup_host = *g_substep_first_host_any_wakeup;
                 if(compact_wake_rows && any_wakeup_host >= g_substep_host_wakeup_limit) {
-                    resident_wake_count = any_wakeup_host;
+                    if(chain_wakeup_replay) {
+                        const int wake = g_substep_first_host_any_wakeup[g_substep_host_wakeup_limit];
+                        if(wake) {NeedToWakeupParticles_local = 1;}
+                        g_hydro_eval_last_call_had_wakeup = (wake != 0);
+                        wakeup_replayed = true;
+                    } else {
+                        resident_wake_count = any_wakeup_host;
+                    }
                 } else if(compact_wake_rows && any_wakeup_host > 0) {
                     // Keep the existing host Riemann backend for the small wakeup set.
                     try {
@@ -7698,97 +8014,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         if(wakeup_all_rows_fallback || !wakeup_rows.empty() || resident_wake_count > 0) {
             const int n_wake = wakeup_all_rows_fallback ? num_active
                 : (resident_wake_count > 0 ? resident_wake_count : (int)wakeup_rows.size());
-            auto eval_wakeup_row = KOKKOS_LAMBDA(int aa,
-                                                 const int64_t *offsets, const int *neighbors, const int *active,
-                                                 const int64_t *pair_starts,
-                                                 struct particle_data *kp, struct gas_cell_data *kc,
-                                                 int *kTimeBinActive, int *kNeedWakeup, const WakeupDirtyDeviceView &kWakeupDirty,
-                                                 const struct transport_level_rows &klevels) {
-                const int ii = active[aa];
-                if(!(kp[ii].Mass > 0) || !(kc[ii].Density > 0)) {return;}
-                struct hydro_data_in local;
-                memset(&local, 0, sizeof(local));
-                local.Pos = kp[ii].Pos;
-                local.Vel = kc[ii].VelPred;
-                local.KernelRadius = kp[ii].KernelRadius;
-                local.Mass = kp[ii].Mass;
-                local.Density = kc[ii].Density;
-                local.Pressure = kc[ii].Pressure;
-                local.ConditionNumber = kc[ii].ConditionNumber;
-#ifdef MHD_CONSTRAINED_GRADIENT
-                if(kc[ii].FlagForConstrainedGradients == 0) {local.ConditionNumber *= -1;}
-#endif
-                local.FaceClosureError = kc[ii].FaceClosureError;
-                local.InternalEnergyPred = kc[ii].InternalEnergyPred;
-                local.SoundSpeed = kc[ii].effective_soundspeed();
-                local.dt_hydrostep_i = get_particle_timestep_in_physical(ii, kp)
-                                     * (double)transport_level_span_of_row(klevels, aa);
-                local.DrkernNgbFactor = kp[ii].DrkernNgbFactor;
-#ifdef EOS_ANEOS
-                local.Temperature = kc[ii].Temperature;
-#endif
-                local.Gradients.Density = kc[ii].Gradients.Density;
-                local.Gradients.Pressure = kc[ii].Gradients.Pressure;
-                local.Gradients.Velocity = kc[ii].Gradients.Velocity;
-                local.NV_T = kc[ii].NV_T;
-                local.TimeBin = kp[ii].TimeBin;
-#ifdef MAGNETIC
-                local.BPred = kc[ii].Bfield();
-                local.Gradients.B = kc[ii].Gradients.B;
-#ifdef DIVBCLEANING_DEDNER
-                local.PhiPred = kc[ii].PhiPred / kp[ii].Mass;
-                local.Gradients.Phi = kc[ii].Gradients.Phi;
-#endif
-#ifdef MHD_MODIFIED_GRADIENT
-                local.MG_cgcoeff = kc[ii].MG_cgcoeff;
-                local.MG_piece_token = kc[ii].MG_piece_token;
-                local.MG_envelope = kc[ii].MG_envelope;
-#endif
-#endif
-#ifdef DOGRAD_INTERNAL_ENERGY
-                local.Gradients.InternalEnergy = kc[ii].Gradients.InternalEnergy;
-#endif
-#ifdef DOGRAD_SOUNDSPEED
-                local.Gradients.SoundSpeed = kc[ii].Gradients.SoundSpeed;
-#endif
-#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
-                local.CompositionType = kc[ii].CompositionType;
-#endif
-#ifdef GALSF_SUBGRID_WINDS
-                local.DelayTime = kc[ii].DelayTime;
-#endif
-                struct hydro_data_out out;
-                memset(&out, 0, sizeof(out));
-                struct kernel_hydra kernel;
-                memset(&kernel, 0, sizeof(kernel));
-                struct Conserved_var_Riemann Fluxes;
-                kernel.h_i = local.KernelRadius;
-                kernel.sound_i = local.SoundSpeed;
-                kernel.spec_egy_u_i = local.InternalEnergyPred;
-                out.MaxSignalVel = kernel.sound_i;
-#ifdef MAGNETIC
-                {
-                    const double fac_magnetic_pressure_loc = 1.0 / All.cf_atime;
-                    kernel.b2_i = local.BPred.norm_sq();
-                    kernel.alfven2_i = kernel.b2_i * fac_magnetic_pressure_loc / local.Density;
-                    kernel.alfven2_i = DMIN(kernel.alfven2_i, 1000. * kernel.sound_i * kernel.sound_i);
-                }
-#endif
-                const struct hydro_row_precomp row_precomp = hydro_row_precomp_init(local);
-                const int64_t pair_shift = pair_starts ? pair_starts[aa] - offsets[aa] : 0;
-                for(int64_t idx = offsets[aa]; idx < offsets[aa + 1]; idx++) {
-                    const int j = neighbors[idx + pair_shift];
-                    if(kTimeBinActive[kp[j].TimeBin]) {continue;}
-#ifdef HYDRO_MULTIFLUID
-                    if(!same_lagrangian_fluid_id(kp[ii].FluidType, kp[j].FluidType)) {continue;}
-#endif
-                    hydro_accumulate_neighbor<true>(local, out, kernel, Fluxes, j,
-                                              local.dt_hydrostep_i, kp, kc,
-                                              kTimeBinActive, kNeedWakeup, kWakeupDirty,
-                                              HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY, nullptr,
-                                              row_precomp, nullptr);
-                }
-            };
+
 
             if(wakeup_all_rows_fallback) {
                 if(csr_total_pairs > 0 && !csr_neighbors_host) {
@@ -7813,8 +8039,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     for(int k = 0; k < cnt; k++) {
                         if(!wk_chunk[k]) {continue;}
                         int local_nw = 0;
-                        eval_wakeup_row(base + k, csr_offsets_host, csr_neighbors_host, active_indices_host, host_pair_starts,
-                                        P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(), klevels);
+                        eval_transport_wakeup_row(base + k, csr_offsets_host, csr_neighbors_host, active_indices_host, host_pair_starts,
+                                        P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(),
+                                        transport_level_span_of_row(klevels, base + k));
                         if(local_nw) {need_wakeup_host |= 1;}
                     }
                     base += cnt;
@@ -7835,8 +8062,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
                 for(int w = 0; w < n_wake; w++) {
                     int local_nw = 0;
-                    eval_wakeup_row(wk_ptr[w], csr_offsets_host, csr_neighbors_host, active_indices_host, host_pair_starts,
-                                    P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(), klevels);
+                    eval_transport_wakeup_row(wk_ptr[w], csr_offsets_host, csr_neighbors_host, active_indices_host, host_pair_starts,
+                                    P_host, CellP_host, TimeBinActive, &local_nw, wakeup_sidecar_device_view(),
+                                              transport_level_span_of_row(klevels, wk_ptr[w]));
                     if(local_nw) {need_wakeup_host |= 1;}
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
@@ -7893,11 +8121,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     g_substep_first_wakeup_inflight = 1;
                     Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v_nw(d_nw_s, 1);
                     Kokkos::deep_copy(exec, v_nw, 0);
-                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace> wk_pol(exec, 0, n_wake);
-                    Kokkos::parallel_for(g_substep_first_wk_kernel_lbl, wk_pol, KOKKOS_LAMBDA(int w) {
-                        eval_wakeup_row(wk_rows[w], offsets, neighbors, active, pair_starts,
-                                        P_gpu, CellP_gpu, d_tb_s, d_nw_s, kWakeupDirty, klevels);
-                    });
+                    Kokkos::parallel_for(g_substep_first_wk_kernel_lbl,
+                        TransportWakeupPolicy(exec, 0, n_wake),
+                        TransportWakeupReplay{offsets, pair_starts, neighbors, active, wk_rows, nullptr,
+                            P_gpu, CellP_gpu, d_tb_s, d_nw_s, kWakeupDirty, klevels});
                     Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v_nw_c(d_nw_s, 1);
                     if(g_substep_first_host_any_wakeup_pinned) {
                         Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_nw(g_substep_first_host_any_wakeup, 1);
@@ -7965,7 +8192,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 gpu_particles_arena_invalidate();
             }
         } else {
-            g_hydro_eval_last_call_had_wakeup = 0;
+            if(!wakeup_replayed) {g_hydro_eval_last_call_had_wakeup = 0;}
             finish_wakeup_cleanup(/*force_free=*/false);
         }
         return;
