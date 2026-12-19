@@ -1155,7 +1155,7 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                                     int split_two_bin=0, j2=-1, js2=-1; /* for some species where we have a big energy jump in the parent and not secondary (e.g. hadrons -> leptons) we get 'jumps' in the spectrum, which produce artificial features; attempt to smooth these out by distributing over a pair of bins */
                                     if((All.CR_species_ID_in_bin[j_s]<0 || All.CR_species_ID_in_bin[j_s]==7) && (k<n_active-1) && k>0) {
                                         j2=bins_sorted[n_active-1-(k+1)]; if(All.CR_species_ID_in_bin[j2]==All.CR_species_ID_in_bin[j]) {
-                                            js2=All.CR_secondary_target_bin[j2][m]; if(All.CR_species_ID_in_bin[j_s]==All.CR_species_ID_in_bin[js2]) {
+                                            js2=All.CR_secondary_target_bin[j2][m]; if(js2 >= 0 && js2 < N_CR_PARTICLE_BINS && All.CR_species_ID_in_bin[j_s]==All.CR_species_ID_in_bin[js2]) {
                                                 if(js2 < j_s-1) {split_two_bin=1; U_donor *= 0.5; N_donor *= 0.5;}}}}
 
                                     /* instead of conserving U and N separately, which can cause problems in this step with unphysical slopes owing to discreteness, conserve U and dN/dp */
