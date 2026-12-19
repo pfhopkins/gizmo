@@ -232,6 +232,17 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         };
         std::vector<double> clmass_unit(hosts.size() + 1, 0.), clyoung_unit(hosts.size() + 1, 0.);
         int have_elem = 0, have_tag = 0;
+        /* the analysis columns, created here so that a catalogue without clusters has the same datasets (with zero rows) as every other */
+        const std::pair<const char *, int> analysis_cols[] = {
+            {"ClusterCM", 3}, {"ClusterVelCM", 3}, {"ClusterHalfmassRadProjected", 3}, {"ClusterAngularMomentum", 3}, {"ClusterRotationAxis", 3}, {"ClusterDensityCentre", 3},
+            {"ClusterEffectiveRadius", 1}, {"ClusterSurfaceDensityEff", 1}, {"ClusterHalfmassDensity", 1}, {"ClusterVelDisp1D", 1}, {"ClusterVelDisp3D", 1}, {"ClusterCrossingTime", 1},
+            {"ClusterRelaxationTime", 1}, {"ClusterKineticEnergy", 1}, {"ClusterPotentialEnergy", 1}, {"ClusterVirialRatio", 1}, {"ClusterSpecificAngularMomentum", 1}, {"ClusterRotationVelocity", 1},
+            {"ClusterVrotOverSigma", 1}, {"ClusterRotationAngleToCentralGalaxy", 1}, {"ClusterAxisRatioB", 1}, {"ClusterAxisRatioC", 1}, {"ClusterEllipticity", 1}, {"ClusterCoreRadius", 1},
+            {"ClusterCoreDensity", 1}, {"ClusterAgePercentiles", 3}, {"ClusterSFRStars", HBT_SFR_NWIN}, {"ClusterBirthMass", 1}, {"ClusterMaxStarMass", 1}, {"ClusterMembersWithStarRecord", 1},
+            {"ClusterBirthMassAboveThreshold", HBT_STAR_NTHRESH}, {"ClusterNremnants", 1}, {"ClusterNblackholes", 1}, {"ClusterElementMean", HBT_STAR_NELEM}, {"ClusterElementStd", HBT_STAR_NELEM},
+            {"ClusterNhardBinaries", 1}, {"ClusterHardBinaryFraction", 1}, {"ClusterFOFStellarMass", 1}, {"ClusterFOFNstars", 1}, {"ClusterBoundFraction", 1}, {"ClusterMassYoung", 1}};
+        for(const auto &ac : analysis_cols) {f.col(ac.first, ac.second);}
+        const size_t n_analysis_cols = f.extra.size();
         for(long c = 0; c < cat.ncluster(); c++)
         {
             const long *cm = cat.member.data() + cat.member_offset[c]; const long ncm = cat.member_end(c) - cat.member_offset[c]; const long long g = hosts[cat.host[c]].group;
@@ -288,6 +299,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
             f.col("ClusterMassYoung", 1).push_back(myoung);
             clmass_unit[cat.host[c]] += cat.mass[c]; clyoung_unit[cat.host[c]] += myoung;
         }
+        if(f.extra.size() != n_analysis_cols) {printf("SUBCLUSTER: an analysis column is filled that is not in the list above the cluster loop\n"); endrun(1217);}
         /* per searched unit (FOF group, or host): stellar mass, recently formed stellar mass, mass in bound clusters, and of that the recently formed part */
         double tot[4] = {0, 0, 0, 0};
         for(size_t ih = 0; ih < hosts.size(); ih++)
