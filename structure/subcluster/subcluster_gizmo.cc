@@ -323,8 +323,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         snprintf(pn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_prog_%03d.hdf5", All.OutputDir, num, num); remove(pn);
         if(prevnum >= 0)
         {
-            subcluster_links L; subcluster_link(hp, pkey.data(), mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprevc, L);
-            if(L.status != 0) {printf("SUBCLUSTER: links: cluster number out of range\n"); endrun(1215);}
+            const subcluster_links &L = tr.links;   /* computed once by subcluster_track: ClusterPrevNr of the catalogue above is L.prog */
             snprintf(dn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_desc_%03d.hdf5", All.OutputDir, prevnum, prevnum);
             if(subcluster_write_links(dn, pn, L, nprevc, cat.ncluster(), prevnum, num) != 0) {printf("SUBCLUSTER: cannot write the link files %s, %s\n", dn, pn); endrun(1216);}
             for(long long c = 0; c < nprevc; c++) {nwithdesc += (L.desc[c] != HBT_NONE); ndissolved += L.dissolved[c];}
