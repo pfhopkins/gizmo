@@ -113,6 +113,19 @@ static long long g_phase_dispatches[ML_IDLE_N_PHASES]  = {0};
 /* Smoke telemetry: host time spent inside the idle-hook dispatch and the window-end harvest, per hook. */
 static double g_smoke_hook_disp_ms[ML_IDLE_N_PHASES] = {0.0};
 static double g_smoke_hook_end_ms[ML_IDLE_N_PHASES]  = {0.0};
+/* Component breakdown of the dispatch host path (smoke only): 0 hook-wrapper polls, 1 dispatch polls,
+ * 2 primary-stream idle query, 3 candidate selection, 4 headroom callback, 5 stage launch + bookkeeping. */
+static constexpr int ML_SMOKE_N_COMP = 6;
+static double    g_smoke_comp_ms[ML_SMOKE_N_COMP] = {0.0};
+static long long g_smoke_comp_n[ML_SMOKE_N_COMP]  = {0};
+struct MlSmokeProf {
+    double t_last; int seg;
+    MlSmokeProf() : t_last(MPI_Wtime()), seg(-1) {}
+    void mark(int next_seg) { const double t = MPI_Wtime(); if(seg >= 0) {g_smoke_comp_ms[seg] += (t - t_last) * 1.0e3; g_smoke_comp_n[seg]++;} t_last = t; seg = next_seg; }
+    ~MlSmokeProf() { mark(-1); }
+};
+#define ML_SMOKE_PROF_DECL(nm, first) MlSmokeProf nm; nm.mark(first)
+#define ML_SMOKE_PROF_MARK(nm, seg) nm.mark(seg)
 struct MlSmokeHostTimer {
     double *acc; double t0;
     explicit MlSmokeHostTimer(double *a) : acc(a), t0(MPI_Wtime()) {}
@@ -664,10 +677,13 @@ bool ml_engine_dispatch_idle_tasks(int phase_id)
     if(!is_explicit && !g_dag_has_work && !g_bg_stream_quarantined) {return false;}
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     MlSmokeHostTimer smoke_host_t((phase_id >= 0 && phase_id < ML_IDLE_N_PHASES) ? &g_smoke_hook_disp_ms[phase_id] : nullptr);
+    {ML_SMOKE_PROF_DECL(sp_w, 0);
 #endif
-
     if(g_job_inflight) {ml_engine_poll_and_publish();}
     (void)ml_engine_dag_poll();
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    }
+#endif
     if(g_job_inflight || ml_engine_dag_is_inflight() || g_bg_stream_quarantined) {return false;}
     if(ml_engine_num_operators() > 0 && ml_engine_dag_dispatch(phase_id, false)) {
         g_stat_idle_dispatches++;
@@ -4338,6 +4354,9 @@ static void ml_dag_owner_refused(MlDagSlot &ds, int gslot)
 
 bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 {
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    ML_SMOKE_PROF_DECL(sp_d, 1);
+#endif
     if(g_job_inflight) {ml_engine_poll_and_publish();}
     (void)ml_engine_dag_poll();
     if(g_job_inflight || g_dag_inflight_gslot >= 0 || g_bg_stream_quarantined) {return false;}
@@ -4354,11 +4373,17 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     if(!is_explicit) {ignore_budget = true;}
 #endif
 
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    ML_SMOKE_PROF_MARK(sp_d, 2);
+#endif
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     if(!ignore_budget && !ml_primary_stream_is_idle()) {
         g_stat_primary_busy_skips++;
         return false;
     }
+#endif
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    ML_SMOKE_PROF_MARK(sp_d, 3);
 #endif
 
     /* Budget-filtered candidate selection with stage-universal 100 us admission target:
@@ -4573,12 +4598,18 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
         }
         return false;
     }
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    ML_SMOKE_PROF_MARK(sp_d, 4);
+#endif
     if(check_budget && g_deferral_headroom_cb && !g_deferral_headroom_cb()) {
         g_stat_budget_skips++;
         if(best_stage == ML_DAG_TRAIN_QUANTUM) {ml_dag_owner_refused(g_dag_slots[best_gslot], best_gslot);}
         return false;
     }
 
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    ML_SMOKE_PROF_MARK(sp_d, 5);
+#endif
     MlDagSlot &ds = g_dag_slots[best_gslot];
     const int clamped_q_steps = best_clamped_steps;
 
@@ -7353,6 +7384,19 @@ static void ml_engine_smoke_print_summary(void)
         printf("ML_SMOKE_HOOK_HOST_MS (dispatch sum/maxrank, window-end sum/maxrank):");
         for(int ph = 0; ph < ML_IDLE_N_PHASES; ph++) {
             printf(" %s=%.1f/%.1f,%.1f/%.1f", kPh2[ph], hh_sum[2 * ph], hh_max[2 * ph], hh_sum[2 * ph + 1], hh_max[2 * ph + 1]);
+        }
+        printf("\n");
+    }
+    /* Dispatch host-path components summed over ranks: ms and per-call us. */
+    double cp_sum[ML_SMOKE_N_COMP] = {0.0};
+    long long cn_sum[ML_SMOKE_N_COMP] = {0};
+    MPI_Reduce(g_smoke_comp_ms, cp_sum, ML_SMOKE_N_COMP, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(g_smoke_comp_n, cn_sum, ML_SMOKE_N_COMP, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        static const char *kCp[ML_SMOKE_N_COMP] = {"wrapper_poll", "dispatch_poll", "primary_idle", "select", "headroom", "launch"};
+        printf("ML_SMOKE_DISPATCH_COMPONENTS (sum ms over ranks / calls / us per call):");
+        for(int c = 0; c < ML_SMOKE_N_COMP; c++) {
+            printf(" %s=%.1f/%lld/%.2f", kCp[c], cp_sum[c], cn_sum[c], (cn_sum[c] > 0) ? 1.0e3 * cp_sum[c] / (double)cn_sum[c] : 0.0);
         }
         printf("\n");
     }
