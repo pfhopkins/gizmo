@@ -5426,7 +5426,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     double u;
     struct retained_tree_pool_t retained = g_retained_tree_pool;
     memset(&g_retained_tree_pool, 0, sizeof(g_retained_tree_pool));
-    const int had_retained_soa = retained.has_retained;
+    bool had_retained_soa = retained.has_retained;
     auto abort_cleanup_retained = [&]() {
         release_retained_pool_contents(&retained);
         if(had_retained_soa) {gpu_gravity_tree_release();}
@@ -5604,18 +5604,28 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     long long total_node_slots = (long long) MaxNodes + 1LL + (long long) foreign_slots;   /* the local tree, then the foreign storage asked for */
     node_arrays_foreign_slots = foreign_slots;
     /* Secure mandatory index storage before attempting fresh node padding.
-     * A retained padded pair may still be consuming the headroom. Drop it
-     * on allocation refusal and admit only exact backing for this build. */
+     * Release retained padding on allocation refusal and retry at exact size. */
     bool retry_exact = false;
     const auto discard_retained_padding = [&]() {
-        if(retained.node_slots <= total_node_slots) {return false;}
-        void *buffers[2] = {retained.extnodes_base, retained.nodes_base};
-        retained.extnodes_base = NULL;
-        retained.nodes_base = NULL;
-        retained.node_slots = retained.node_slots_unpadded = 0;
-        gpu_tree_free_bytes_batch(buffers, 2);
-        retry_exact = true;
-        return true;
+        bool discarded = false;
+        if(retained.node_slots > total_node_slots) {
+            void *buffers[2] = {retained.extnodes_base, retained.nodes_base};
+            retained.extnodes_base = NULL;
+            retained.nodes_base = NULL;
+            retained.node_slots = retained.node_slots_unpadded = 0;
+            gpu_tree_free_bytes_batch(buffers, 2);
+            discarded = true;
+        }
+        /* Repartition has already withdrawn the old SoA and its Nextnode alias.
+         * The release routine drains any queued LET installs before freeing it. */
+        if(had_retained_soa && !gpu_gravity_tree_valid() &&
+           gpu_gravity_tree_capacity() > gpu_gravity_tree_capacity_unpadded()) {
+            gpu_gravity_tree_release();
+            had_retained_soa = false;
+            discarded = true;
+        }
+        retry_exact |= discarded;
+        return discarded;
     };
     /* Nextnode also in SharedSpace; soa->nextnode_aux is aliased to
      * this pointer (no separate buffer, no per-walk memcpy).
@@ -5725,8 +5735,11 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
             }
             /* A refused speculative allocation retries at the exact capacity.
              * If the exact foreign reserve fails, LET can grow it on demand. */
-            if(total_node_slots == exact_slots && foreign_slots <= 0) {break;}
-            if(total_node_slots == (long long) MaxNodes + 1LL) {break;}
+            if(total_node_slots == (long long) MaxNodes + 1LL) {
+                if(!discard_retained_padding()) {break;}
+                if(Nodes_base) {gpu_tree_free_bytes(Nodes_base); Nodes_base = NULL;}
+                continue;
+            }
             if(Nodes_base) {gpu_tree_free_bytes(Nodes_base); Nodes_base = NULL;}
             if(total_node_slots > exact_slots) {
                 total_node_slots = exact_slots;
