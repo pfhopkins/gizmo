@@ -8052,21 +8052,24 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             const MlGenericSlotState &gs = g_gen_slots[gslot];
             const int n_train = gs.frozen_meta.n_train, stride = gs.frozen_meta.stride;
             const int sample_base = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE * g_gen_max_stride;
-            auto h_s = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
-                           g_gen_d_samples.d_range(sample_base, sample_base + n_train * stride));
             /* the training permutation exactly as the gradient kernel reads it */
             const int perm_base = (gslot * 2 + 1) * ML_MAX_SAMPLES_PER_SLICE;
             auto h_perm = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
                               g_gen_d_perm.d_range(perm_base, perm_base + n_train));
             std::vector<uint32_t> perm(h_perm.data(), h_perm.data() + n_train);
+            /* the training permutation indexes records anywhere in the frozen slice (holdout included):
+             * its entries must be distinct and inside the slice */
+            const int n_slice = n_train + gs.frozen_meta.n_hold;
             {
-                std::vector<char> seen((size_t)n_train, 0);
+                std::vector<char> seen((size_t)n_slice, 0);
                 for(int i = 0; i < n_train; i++) {
-                    if(perm[i] >= (uint32_t)n_train || seen[perm[i]]) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL perm not a permutation op=%d\n", k); break;}
+                    if(perm[i] >= (uint32_t)n_slice || seen[perm[i]]) {ok = 0; printf("EPOCH1_SPLIT_STEP FAIL perm entry %d=%u slice=%d op=%d\n", i, perm[i], n_slice, k); break;}
                     seen[perm[i]] = 1;
                 }
                 if(!ok) {break;}
             }
+            auto h_s = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),
+                           g_gen_d_samples.d_range(sample_base, sample_base + n_slice * stride));
             const MlArchSpec &a = sp.arch;
             const bool hg = (k == 1);
             const int stride_n = (hg ? 4 : 1) * a.max_width, raw_pad = std::max(4, std::min(ML_MAX_DIM, a.raw_out_dim));
