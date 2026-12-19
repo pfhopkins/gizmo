@@ -239,6 +239,15 @@ struct gpu_tree_node_view_t {
     int           sibling, nextnode, father;
     integertime   ti_current;
 };
+/* Read-only sender geometry in top-node slot order. Links are relative to
+ * this array and terminate at mapped top leaves. */
+enum {GX_SENDER_TOP_LEAF = -2};
+struct GxSenderRoutingNode {
+    double center[3];
+    MyFloat len;
+    int child, sibling;
+};
+int gpu_build_sender_routing_nodes(struct GxSenderRoutingNode *out, int count);
 int gpu_gravity_tree_read_root_count(long *count);
 int gpu_gravity_tree_read_node_soa(int no, struct gpu_tree_node_view_t *out);
 

@@ -54,6 +54,10 @@ int g_tree_usable = 0;            /* that build's usable flag */
 double g_t_tree0 = -1;                           /* local wall clock: start of the current tree build */
 long g_last_tree_gen = -1;                       /* force_treebuild_generation() of the tree whose account is open (rank-uniform) */
 double g_tb_local = 0, g_b_local = -1;           /* local: last tree build time; map build time summed over the last mapped tree (-1: never built) */
+bool g_tree_build_is_warm = false;
+long g_warm_sample_gen = -1;
+int g_warm_samples = 0;
+double g_tb_warm = 0;            /* one rank-maximum sample per post-startup topology */
 double g_tb_all = 0;                             /* the slowest rank's tree build time, from the last discovery vote */
 double g_E_tree = 0;              /* corridor imbalance (slowest - fastest rank) summed over the current tree so far */
 int g_n_tree = 0;                 /* the symmetric discoveries in that sum */
@@ -62,8 +66,14 @@ double g_E_off_last = 0;          /* that sum over the last tree, or tree part, 
 int g_n_off_last = 0;             /* its discoveries */
 double g_E_nogain = -1;           /* the unmapped imbalance at which the map last proved not worth its cost */
 double g_B_all = -1;              /* the map's build cost, slowest rank (-1: never built) */
-double g_e_fresh = -1;            /* corridor imbalance of the first discovery on the current map (-1: none yet) */
-double g_q_fresh = 0;             /* that discovery's largest per-rank query count */
+struct SrmDecaySample {
+    uint64_t caller = 0;
+    unsigned int radius_policy = 0, supply_mask = 0;
+    double reach_scale = 0;
+    long long workload[4] = {};  /* global queries, peak queries, peak sent and received envelopes */
+    double fresh_time = 0, debt = 0;
+};
+SrmDecaySample g_decay_samples[8];
 int g_cur_censored = 0;           /* the current tree's no-map imbalance includes a stopped cold call (a lower bound) */
 int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such a lower bound */
 int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
@@ -78,12 +88,11 @@ static inline int srm_discrete_hbm_world(void)
     }
     return g_srm_discrete_hbm_world;
 }
-static inline int srm_release_initial(void) { return srm_discrete_hbm_world() ? 4 : 2; }
-static inline int srm_release_factor(void)  { return srm_discrete_hbm_world() ? 4 : 2; }
-static inline int srm_release_max(void)     { return srm_discrete_hbm_world() ? 1024 : 16; }
-int g_vol_censored_release_backoff = 0; /* initialized lazily via srm_release_initial() */
-int g_vol_censored_released = 0;  /* 1 after releasing a volume-censored latch, until an unmapped tree completes cleanly */
-double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
+/* The censored baseline provides no savings estimate. On discrete HBM
+ * start far enough out to avoid retrying a recently stopped envelope flood. */
+static inline int srm_release_initial(void) { return srm_discrete_hbm_world() ? 16 : 2; }
+static inline int srm_release_max(void)     { return srm_discrete_hbm_world() ? 64 : 16; }
+int g_vol_censored_release_backoff = 0; /* zero until the first volume stop in this probe series */
 integertime g_build_ti = 0;
 double g_lifetime_drift = 0.0;    /* undilated drift factor over the tree's expected lifetime, from the build */
 double g_scale_max = 1.0;         /* the largest j-side reach scale the lists cover */
@@ -1428,7 +1437,7 @@ void build_now(int usable)
     g_build_gen++;
     g_split_prep_cache.valid = 0;
     g_build_hmax_gen = force_hmax_refresh_generation();
-    g_e_fresh = -1; g_E_decay = 0;
+    for(auto &sample : g_decay_samples) {sample = {};}
     const double t_build = MPI_Wtime() - t_call;
     g_b_local = g_map_this_tree ? g_b_local + t_build : t_build;   /* every map build of this tree (moment refreshes too) */
     double b_all = g_b_local;
@@ -1467,9 +1476,11 @@ void source_reach_map_build(int usable)
     g_valid = 0;
     g_now_ti = -1;
     const double t_call = MPI_Wtime();
-    if(g_vol_censored_release_backoff <= 0) {g_vol_censored_release_backoff = srm_release_initial();}
     const long tree_gen = force_treebuild_generation();
     if(tree_gen != g_last_tree_gen) {   /* rank-uniform: new tree topology (not a moment refresh); close the last tree's account */
+        /* Startup can rebuild more than once at the same sync point (e.g.
+         * after the first light domain decomposition). */
+        g_tree_build_is_warm = tree_gen >= 3 && All.NumCurrentTiStep > 1;
         g_tb_local = (g_t_tree0 >= 0.0 && t_call > g_t_tree0) ? (t_call - g_t_tree0) : 0.0;
         if(g_b_dirty) {
             /* Publish cumulative build/attempt cost if a build or failed attempt ran after the last discovery vote. */
@@ -1492,20 +1503,17 @@ void source_reach_map_build(int usable)
                    g_E_off_last) so the next unmapped tree runs without the time-budget cold probe and re-enables the map
                    whenever real unmapped imbalance exceeds g_B_all. Hard memory-safety envelope aborts stay armed
                    independently in ghost_exchange.cc and back off the next release. */
-                if(g_vol_censored_release_backoff <= 0) {g_vol_censored_release_backoff = srm_release_initial();}
                 if(g_off_vol_censored && g_B_all > DMAX(2.0 * g_tb_all, 4.0)) {
                     /* the map's own cost per tree is beyond twice the tree build and several seconds, which no unmeasured
-                       baseline can justify (`saved` is extrapolated from that baseline, so it has no say): release on the
-                       first expensive tree, then honor the backoff if repeated envelope floods abort later probes. */
-                    const int cost_thresh = (g_vol_censored_release_backoff <= srm_release_initial())
-                                                ? 1
-                                                : std::min(g_vol_censored_release_backoff, 16);
+                       baseline can justify (`saved` is extrapolated from that baseline). Allow an earlier probe for
+                       these expensive builds while retaining backoff after repeated floods. */
+                    const int cost_thresh = std::max(1, std::min(16, g_vol_censored_release_backoff /
+                        srm_release_initial()));
                     g_vol_censored_nogain_trees++;
                     if(g_vol_censored_nogain_trees >= cost_thresh) {
                         g_wanted = 0;
                         g_off_vol_censored = 0;
                         g_vol_censored_nogain_trees = 0;
-                        g_vol_censored_released = 1;
                         g_E_nogain = 0.0;
                         if(ThisTask == 0) {printf("source-reach map: off (cost %g s per tree > twice the tree build %g s, unmeasured baseline)\n", g_B_all, g_tb_all); fflush(stdout);}
                     }
@@ -1516,7 +1524,6 @@ void source_reach_map_build(int usable)
                             g_wanted = 0;
                             g_off_vol_censored = 0;
                             g_vol_censored_nogain_trees = 0;
-                            g_vol_censored_released = 1;
                             g_E_nogain = 0.0;
                             if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree; measuring unmapped baseline)\n", saved, g_B_all); fflush(stdout);}
                         }
@@ -1545,8 +1552,7 @@ void source_reach_map_build(int usable)
             g_E_off_last = g_E_tree; g_n_off_last = g_n_tree;
             g_off_censored = g_cur_censored; g_off_vol_censored = g_cur_vol_censored;
             if(!g_cur_vol_censored) {
-                g_vol_censored_release_backoff = srm_release_initial();
-                g_vol_censored_released = 0;
+                g_vol_censored_release_backoff = 0;
             }
         }
         g_cur_censored = 0;
@@ -1642,40 +1648,27 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
     if(!symmetric) {return;}
     const double tmax = -a[0] * 1.0e-6, tmin = a[1] * 1.0e-6, tb = -a[2] * 1.0e-6;
     g_tb_all = tb;
+    if(g_tree_build_is_warm && tb > 0.0 && g_warm_sample_gen != g_last_tree_gen) {
+        g_tb_warm = g_tb_warm > 0.0 ? 0.75 * g_tb_warm + 0.25 * tb : tb;
+        ++g_warm_samples;
+        g_warm_sample_gen = g_last_tree_gen;
+    }
     g_B_all = (a[3] > 0) ? -1.0 : -a[3] * 1.0e-6;
     g_b_dirty = 0;
     /* Do not mix unmapped discoveries (e.g. after a failed stale refresh cleared g_valid) into mapped savings. */
     if(!g_map_this_tree || g_valid) {g_E_tree += DMAX(tmax - tmin, 0.0); g_n_tree++;}
-    if(g_map_this_tree && g_valid) {
-        /* a map decays on a long-lived tree (members past what it allowed for fall back to the node bound); once the imbalance it has
-           let back exceeds what a tree build and a map build cost, the tree is rebuilt, and the map with it (rank-uniform) */
-        const double e = DMAX(tmax - tmin, 0.0);
-        const double q = (double) (-a[5]);
-        if(g_e_fresh < 0) {g_e_fresh = e; g_q_fresh = q;}
-        /* what a fresh map lets through at this call's size: the first call's imbalance, scaled up with the query count */
-        const double allowed = g_e_fresh * DMAX(1.0, q / DMAX(1.0, g_q_fresh));
-        g_E_decay += DMAX(e - allowed, 0.0);
-        const double rebuild_cost = tb + DMAX(g_B_all, 0.0);
-        if(g_E_decay > rebuild_cost && !TreeReconstructFlag) {
-            TreeReconstructFlag = 1;
-            if(ThisTask == 0) {printf("source-reach map: tree rebuild requested (map decay %g s > tree + map build %g s)\n", g_E_decay, rebuild_cost); fflush(stdout);}
-            g_E_decay = 0;
-        }
-    }
     if(a[SOURCE_REACH_GATE_STOPPED] < 0) {
         g_cur_censored = 1;
         if(a[SOURCE_REACH_GATE_STOPPED] <= -2) {
-            g_cur_vol_censored = 1;
-            /* When a cold volume-abort fires, build_if_due() immediately builds the map on this
-             * same tree (setting g_map_this_tree = 1), bypassing the unmapped tree-close path.
-             * Set g_off_vol_censored here so subsequent mapped trees never drop g_wanted using
-             * this truncated (or zero) unmapped baseline until an uncensored off-rate exists.
-             * Increase the delay after another volume-aborted probe to avoid repeatedly rebuilding the map. */
-            if(g_vol_censored_release_backoff <= 0) {g_vol_censored_release_backoff = srm_release_initial();}
-            if(g_vol_censored_released && g_vol_censored_release_backoff < srm_release_max()) {
-                g_vol_censored_release_backoff = std::min(srm_release_max(), g_vol_censored_release_backoff * srm_release_factor());
+            /* A stopped probe can build a map on this very tree, bypassing
+             * the unmapped close path. Preserve the censored baseline there
+             * and increase backoff only when another probe actually fails. */
+            if(!g_cur_vol_censored) {
+                g_vol_censored_release_backoff = g_vol_censored_release_backoff == 0
+                    ? srm_release_initial()
+                    : std::min(srm_release_max(), 2 * g_vol_censored_release_backoff);
             }
-            g_vol_censored_released = 0;
+            g_cur_vol_censored = 1;
             g_off_vol_censored = 1;
             g_vol_censored_nogain_trees = 0;
         }
@@ -1696,6 +1689,69 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
     if(g_E_tree > cost && g_E_tree > g_E_nogain) {
         g_wanted = 1;
         if(ThisTask == 0) {printf("source-reach map: on (corridor imbalance %g s this tree > cost %g s)\n", g_E_tree, cost); fflush(stdout);}
+    }
+}
+
+/* Entered collectively after a successful symmetric discovery. The ordinary
+ * imbalance/probe vote above also runs on unsuccessful calls. */
+void source_reach_map_measure_decay(const long long *a, const char *caller,
+                                    unsigned int radius_policy, unsigned int supply_mask,
+                                    double reach_scale, long long local_queries,
+                                    long long max_sent, long long max_received)
+{
+    if(!g_map_this_tree || !g_valid) {return;}
+    constexpr long long min_queries = 4096;
+    const long long min_activity = (All.TotNumPart + 99) / 100;
+    if(GlobNumForceUpdate < min_activity ||
+       -a[5] * NTask < std::max(min_queries, min_activity)) {return;}
+
+    long long global_queries = 0;
+    MPI_Allreduce(&local_queries, &global_queries, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(global_queries < std::max(min_queries, min_activity) || !caller) {return;}
+
+    /* The caller name and policy are collective inputs. A fixed cache keeps
+     * histories independent without allocating on the discovery path. */
+    uint64_t caller_hash = 14695981039346656037ULL;
+    for(const unsigned char *c = reinterpret_cast<const unsigned char *>(caller); *c; ++c) {
+        caller_hash = (caller_hash ^ *c) * 1099511628211ULL;
+    }
+    auto &sample = g_decay_samples[(caller_hash ^ radius_policy ^ supply_mask) % 8];
+    const SrmDecaySample current{caller_hash, radius_policy, supply_mask, reach_scale,
+                                 {global_queries, -a[5], max_sent, max_received}, -a[0] * 1.e-6, 0};
+    bool comparable = sample.caller == caller_hash && sample.radius_policy == radius_policy &&
+        sample.supply_mask == supply_mask && sample.reach_scale == reach_scale;
+    for(int k = 0; k < 4 && comparable; ++k) {
+        const long long lo = std::min(sample.workload[k], current.workload[k]);
+        const long long hi = std::max(sample.workload[k], current.workload[k]);
+        comparable = hi <= 2 * lo;
+    }
+    if(!comparable) {sample = current; return;}
+    if(All.Ti_Current == g_build_ti) {return;}
+
+    /* Compare global query volumes within a similar peak workload. Faster
+     * calls pay debt down, and ordinary timing noise gets 25% headroom. */
+    const double fixed = std::min(sample.fresh_time, 0.02);
+    const double allowed = 1.25 * (fixed + (sample.fresh_time - fixed) *
+                                   (double)global_queries / sample.workload[0]);
+    sample.debt = std::max(sample.debt + current.fresh_time - allowed, 0.0);
+    /* The startup timing includes one-time allocation and is a poor predictor
+     * of replacing the first long-lived tree. Price that replacement with a
+     * startup ceiling until steady-state build timings are available. */
+    double tree_cost = std::min(g_tb_all, 0.35);
+    if(g_tree_build_is_warm) {
+        tree_cost = g_warm_samples >= 2 ? std::max(g_tb_all, g_tb_warm) : g_tb_all;
+    } else if(g_warm_samples >= 2) {
+        tree_cost = g_tb_warm;
+    }
+    const double rebuild_cost = tree_cost + std::max(g_B_all, 0.0);
+    if(sample.debt > rebuild_cost) {
+        TreeReconstructFlag = 1;
+        if(ThisTask == 0) {
+            printf("source-reach map: tree rebuild requested (map decay %g s > tree + map build %g s)\n",
+                   sample.debt, rebuild_cost);
+            fflush(stdout);
+        }
+        sample.debt = 0;
     }
 }
 

@@ -104,7 +104,7 @@ struct GxCorridorDiag {
     long long sender_captured_envelopes = 0, sender_capture_overflows = 0;
     long long fullrec_win_ok = 0, fullrec_rounds = 0, lazy_prov_skips = 0;
     double forward_s = 0, reverse_s = 0;
-    long long sender_widened = 0, sender_retry = 0, sender_retry_reach = 0;
+    long long sender_retry = 0, sender_retry_reach = 0;
     double sender_walk = 0, env_mpi = 0, recv_gpu = 0, recv_host_walk = 0;
     double accept_rows = 0, payload_mpi = 0;
     double query_build = 0, supply_cache = 0, walk_pro = 0, env_prep = 0;
@@ -171,7 +171,7 @@ static void gx_corridor_diag_report()
     long long sum_wire[5], max_wire[5];
     const long long local_sender[] = {d.sender_declines[GX_SENDER_SETUP], d.sender_declines[GX_SENDER_TREE_VIEW],
         d.sender_declines[GX_SENDER_TREE_TIME], d.sender_declines[GX_SENDER_REACH],
-        d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_widened, d.sender_retry, d.sender_retry_reach,
+        d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_retry, d.sender_retry_reach,
         d.sender_captured_envelopes, d.sender_capture_overflows};
     long long global_sender[sizeof(local_sender) / sizeof(local_sender[0])] = {};
     double sum_times[4], max_times[4];
@@ -226,11 +226,11 @@ static void gx_corridor_diag_report()
            local_counts[0], max_counts[0], local_counts[1], max_counts[1],
            local_counts[2], max_counts[2], local_counts[3], max_counts[3]);
     printf("..gi_corridor_sender (cumulative, rank sum except fb3_indexed_rows rank0): setup=%lld tree_view=%lld tree_time=%lld "
-           "reach=%lld reach_upload=%lld widened=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld "
+           "reach=%lld reach_upload=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld "
            "captured_envelopes=%lld capture_overflows=%lld\n",
            global_sender[0], global_sender[1], global_sender[2], global_sender[3],
-           global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows,
-           global_sender[8], global_sender[9]);
+           global_sender[4], global_sender[5], global_sender[6], d.fb3_indexed_rows,
+           global_sender[7], global_sender[8]);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -2765,6 +2765,11 @@ static bool gx_prepare_dense_supply_pool()
     return true;
 }
 
+void source_reach_map_measure_decay(const long long *vote, const char *caller,
+                                    unsigned int radius_policy, unsigned int supply_mask,
+                                    double reach_scale, long long local_queries,
+                                    long long max_sent, long long max_received);
+
 static void gx_walk_export_discover(
     const struct ghost_exchange_spec_t *spec,
     gx_query_t *&local_queries, const gx_query_t *device_queries, int n_local_queries,
@@ -2908,12 +2913,14 @@ static void gx_walk_export_discover(
     struct gx_walk_export_device_result device_sender_result{};
     int device_sender_done = 0;
     GizmoLetMpiWindows envelope_windows{};
-    const bool envelope_direct = allow_resident && search_mode == NGB_SEARCH_SYMMETRIC && NTask <= (1 << 16)
+    const bool symmetric_gpu_receiver = search_mode == NGB_SEARCH_SYMMETRIC && !gizmo_gpu_memory_is_host_coherent();
+    const bool envelope_direct = allow_resident && res && symmetric_gpu_receiver && NTask <= (1 << 16)
         && GizmoRanksPerGpu > 0 && GizmoRanksPerGpu <= 2;
-    const bool sender_window = envelope_direct && n_local_queries >= GX_SENDER_MIN_QUERIES &&
-        gizmo_gpu_let_mpi_windows(&envelope_windows);
+    const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
+        n_local_queries >= GX_SENDER_MIN_QUERIES && (long long)n_local_queries * 16 >= NTopnodes;
+    const bool sender_window = try_gpu_sender && envelope_direct && gizmo_gpu_let_mpi_windows(&envelope_windows);
     constexpr size_t window_envelopes = GIZMO_LET_WINDOW_BYTES / sizeof(gx_export_envelope_t);
-    if(walk_alloc_ok && map_ptr && n_local_queries >= GX_SENDER_MIN_QUERIES && probe_budget <= 0.0) {
+    if(try_gpu_sender) {
         const int ds = gx_device_sender_walk(device_queries ? device_queries : local_queries, n_local_queries,
                                              supply_mask, search_mode, spec->radius_policy, walker_j_reach_scale, 1.0,
                                              &device_sender_result, device_queries != nullptr,
@@ -2921,7 +2928,6 @@ static void gx_walk_export_discover(
                                              window_envelopes);
         if(ds == GX_SENDER_COMPLETED) {
             g_gx_corridor_diag.gpu_sender_ok++;
-            g_gx_corridor_diag.sender_widened += device_sender_result.widened_tree;
             g_gx_corridor_diag.sender_retry += device_sender_result.retry_queries;
             g_gx_corridor_diag.sender_retry_reach += device_sender_result.retry_reach_queries;
             g_gx_corridor_diag.fb3_indexed_rows += device_sender_result.fb3_indexed_rows;
@@ -3308,8 +3314,7 @@ static void gx_walk_export_discover(
     g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
     int receiver_done_on_device = 0;
     if(recv_in_window) {
-        if(receiver_ok && dense && res &&
-           (search_mode != NGB_SEARCH_SYMMETRIC || !gizmo_gpu_memory_is_host_coherent())) {
+        if(receiver_ok && dense) {
             const double started = MPI_Wtime();
             int outcome = GX_RECEIVER_FAILED;
             try {
@@ -3342,8 +3347,7 @@ static void gx_walk_export_discover(
         }
     }
     if(receiver_ok && !receiver_done_on_device && dense &&
-       (search_mode == NGB_SEARCH_ONEWAY ||
-        (search_mode == NGB_SEARCH_SYMMETRIC && !gizmo_gpu_memory_is_host_coherent()))) {
+       (search_mode == NGB_SEARCH_ONEWAY || symmetric_gpu_receiver)) {
         std::vector<int> &envelope_peer = scratch.envelope_peer;
         envelope_peer.clear();
         int ep_ok = 1;
@@ -3527,13 +3531,19 @@ static void gx_walk_export_discover(
      * now.  Agree it here, where every rank arrives whichever backend it used, before
      * the count and payload exchanges that follow. */
     /* the same vote carries the source-reach map gate's timings (its decision is taken from the result, on every rank) */
-    long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];
+    constexpr int sent_vote = 1 + SOURCE_REACH_GATE_NVOTE, received_vote = sent_vote + 1;
+    long long gate_vote[received_vote + 1], gate_all[received_vote + 1];
     gate_vote[0] = (long long) receiver_ok;
     source_reach_map_gate_fill(gate_vote + 1, MPI_Wtime() - gate_t0, probe_stopped, (long long) n_local_queries);
-    int receiver_ok_all = 0;
-    MPI_Allreduce(gate_vote, gate_all, 1 + SOURCE_REACH_GATE_NVOTE, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
-    receiver_ok_all = (int) gate_all[0];
+    gate_vote[sent_vote] = -tot_s;
+    gate_vote[received_vote] = -tot_r;
+    MPI_Allreduce(gate_vote, gate_all, received_vote + 1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+    const int receiver_ok_all = (int) gate_all[0];
     source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
+    if(receiver_ok_all && search_mode == NGB_SEARCH_SYMMETRIC && gate_all[1 + SOURCE_REACH_GATE_STOPPED] == 0) {
+        source_reach_map_measure_decay(gate_all + 1, spec->caller_name, spec->radius_policy, supply_mask,
+                                       walker_j_reach_scale, n_local_queries, -gate_all[sent_vote], -gate_all[received_vote]);
+    }
     if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] < 0) {
         if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] <= -2) {g_gx_corridor_diag.vol_aborts++;}
         /* some rank stopped its cold walk (only possible while g_wanted==0 && g_E_nogain<0):
@@ -3858,7 +3868,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
      * or drifted at all (it may be shorter than its counts), and the rank goes straight to that poll. */
 
     /* === Step 5: work out which local particle fills each send position ===
-     * The send set already lists each peer's pool slots in send order -- destination
+     * The resident receiver passes ordered home indices directly to payload packing.
+     * The host send set lists each peer's pool slots in send order -- destination
      * rank ascending, then pool index ascending -- in one contiguous run per peer,
      * starting where send_disp[t] says, so mapping it through the pool in place IS
      * the send list.  It is trimmed to its length first: it outlives this call as
