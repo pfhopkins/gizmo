@@ -1908,6 +1908,9 @@ bool step_drift_candidates(integertime time)
     }
     device_end(phase);
     gizmo_note_device_geometry_write();
+    /* Host walkers may still read the shadow after a resident drift. Publish the
+     * advanced rows before they can predict again from the pre-drift state. */
+    if(!drift_err) {host_walk_shadow_update_device_indices(ids, count);}
     if(*step_drift_outside > 0) {DomainExtentOutgrownLocal = 1;}
     return true;
 }
