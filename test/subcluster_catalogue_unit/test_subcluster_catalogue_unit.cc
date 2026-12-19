@@ -112,6 +112,17 @@ int main(int argc, char **argv)
         const int wb0 = subcluster_write((dir + "/empty.hdf5").c_str(), e0), rb0 = subcluster_read((dir + "/empty.hdf5").c_str(), e1);
         check("T-F1 catalogue without clusters: valid file, identical after the round trip", wb0 == 0 && rb0 == 0 && subcluster_file_differences(e0, e1) == 0 && e1.len.empty(), wb0 + rb0, 0);
         check("T-F1 reading a missing file fails", subcluster_read((dir + "/none.hdf5").c_str(), e1) != 0, 0, 0);
+        /* analysis columns of a catalogue without clusters (subcluster_gizmo.cc creates them before its cluster loop): written as datasets with zero rows */
+        subcluster_file e2; e2.params = f.params; e2.col("ClusterCM", 3); e2.col("ClusterMassYoung", 1);
+        const int wb2 = subcluster_write((dir + "/empty_columns.hdf5").c_str(), e2); hsize_t d3[2] = {9, 9}, d1[2] = {9, 9}; int r3 = -1, r1 = -1;
+        const hid_t fh = H5Fopen((dir + "/empty_columns.hdf5").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        if(fh >= 0 && H5Lexists(fh, "/Cluster/ClusterCM", H5P_DEFAULT) > 0 && H5Lexists(fh, "/Cluster/ClusterMassYoung", H5P_DEFAULT) > 0)
+        {
+            const hid_t a3 = H5Dopen2(fh, "/Cluster/ClusterCM", H5P_DEFAULT), a1 = H5Dopen2(fh, "/Cluster/ClusterMassYoung", H5P_DEFAULT), s3 = H5Dget_space(a3), s1 = H5Dget_space(a1);
+            r3 = H5Sget_simple_extent_dims(s3, d3, NULL); r1 = H5Sget_simple_extent_dims(s1, d1, NULL); H5Sclose(s3); H5Sclose(s1); H5Dclose(a3); H5Dclose(a1);
+        }
+        if(fh >= 0) {H5Fclose(fh);}
+        check("T-F1 catalogue without clusters: analysis columns are datasets of shape (0, 3) and (0)", wb2 == 0 && r3 == 2 && d3[0] == 0 && d3[1] == 3 && r1 == 1 && d1[0] == 0, r3 == 2 ? (double)d3[1] : -1, 3);
     }
 
     { /* T-F2: statistics */
