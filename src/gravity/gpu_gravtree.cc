@@ -58,6 +58,7 @@
 #define GPU_TREE_STORAGE_PLACEMENT 0
 #endif
 #include "../mesh/gpu_neighbor_list.h"            /* the particle touched set's epoch lifecycle (host side) */
+#include "../mesh/mode_b_local_walker.h"  /* live host particle shadow */
 #include "gpu_gravtree.h"
 #include "forcetree.h"
 #include "gravity_box_distance.h"   /* shared CPU/GPU gravity box-distance SSOT */
@@ -5553,16 +5554,25 @@ bool gpu_gravtree_refresh_active_softening()
     auto phase = device_begin(fields(FG_HYDRO_PRIM), fields(FG_GEOM), "gravity_active_softening");
     auto *p = phase.p;
     const auto *ids = active.ids;
+    int shadow_count = 0;
+    HostWalkShadowParticle *shadow = nullptr;
+    if constexpr (Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        shadow = host_walk_shadow_writable_ptr(&shadow_count);
+    }
     try {
         gizmo_gpu_kernel_launch("gravity_active_softening", active.count, KOKKOS_LAMBDA(int k) {
             const int i = ids[k];
             p[i].ForceSoftening = compute_force_softening_kernel_radius_P(p[i]);
+            /* The host walk can use this same field from a current shadow row. */
+            if(shadow && i < shadow_count) {shadow[i].Softening = ForceSoftening_KernelRadius_P(i, p);}
         });
         Kokkos::DefaultExecutionSpace().fence("gravity_active_softening");
         if(gizmo_gpu_check_last_error("gravity_active_softening", active.count)) {
+            host_walk_shadow_invalidate();
             gizmo_request_controlled_stop(90009001, "gravity active softening kernel failed", __FILE__, __LINE__, __FUNCTION__);
         }
     } catch(const std::exception &e) {
+        host_walk_shadow_invalidate();
         gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
     }
     device_end(phase);
