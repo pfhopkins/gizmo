@@ -1478,6 +1478,14 @@ const ghost_compact_record gx_full_import_record = {
 };
 }
 
+/* Compact forward transport follows the particle placement. On ATS, use the
+   host codec and host MPI for both the import and the following refresh. */
+static bool gx_compact_hydro_host_transport(const ghost_compact_record *rec)
+{
+    return rec && rec->native_hydro && rec != &gx_full_import_record
+        && gizmo_particle_storage_is_host_resident();
+}
+
 /* The owner index of every received ghost, on the device, for the reverse writeback. Valid only
    while g_ghost_home_dev_epoch equals the provenance epoch of the live pool. */
 static int *g_ghost_home_dev = nullptr;
@@ -1636,6 +1644,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        (one collective instead of two); a stop drains there on every rank together. */
     const int piggyback_home = (rec != NULL && inline_home_wire) ? 1 : 0;
     const bool full_record = (rec == &gx_full_import_record);
+    const bool host_compact = gx_compact_hydro_host_transport(rec);
     bool all_window = true;
     std::unique_ptr<int, decltype(&free)> staged_send_home(nullptr, &free);
     const long long total_send_slots = device_send_home
@@ -1659,7 +1668,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     bool dev_home_sentinel_skipped = false;
     long long dev_home_written_slots = 0;
     long long host_home_written_slots = 0;
-    if(piggyback_home && !home_out_missing && gizmo_controlled_stop_local_reason() == NULL && NTask > 1
+    if(!host_compact && piggyback_home && !home_out_missing && gizmo_controlled_stop_local_reason() == NULL && NTask > 1
        && rec->pack_device != nullptr && rec->unpack_device != nullptr
        && rec->unpack_batch == nullptr && (rec->native_hydro || rec->prepare_host_pack == nullptr)
        && gizmo_particle_storage_device_reads_in_place() != 0
@@ -1999,7 +2008,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             /* Optional per-rank GPU-direct compact forward exchange (zero host-IF round-trip).  The wire
              * stride is the same on host-staged and GPU-direct peers (rec->bytes for a refresh, the
              * home-carrying gx_home_wire_bytes for an import), so either side may stage on the host. */
-            const bool gpu_direct_elig = (local_exchange_ok && rec->pack_device != nullptr && rec->unpack_device != nullptr
+            const bool gpu_direct_elig = (!host_compact && local_exchange_ok && rec->pack_device != nullptr && rec->unpack_device != nullptr
                 && rec->unpack_batch == nullptr && (rec->native_hydro || rec->prepare_host_pack == nullptr)
                 && gizmo_particle_storage_device_reads_in_place() != 0
                 && gizmo_gpu_is_host_backend() == 0
@@ -2012,7 +2021,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             const bool win_send_fits = !gpu_direct_elig || !piggyback_home || (size_t)staged * rb <= (size_t)GIZMO_LET_WINDOW_BYTES;
             const bool win_recv_fits = !gpu_direct_elig || !piggyback_home || (size_t)staged_total * rb <= (size_t)GIZMO_LET_WINDOW_BYTES;
 
-            const bool gpu_host_stage_elig = (local_exchange_ok && !gpu_direct_elig && rec->pack_device != nullptr && rec->unpack_device != nullptr
+            const bool gpu_host_stage_elig = (!host_compact && local_exchange_ok && !gpu_direct_elig && rec->pack_device != nullptr && rec->unpack_device != nullptr
                 && rec->unpack_batch == nullptr && rec->prepare_host_pack == nullptr
                 && gizmo_particle_storage_device_reads_in_place() != 0
                 && gizmo_gpu_is_host_backend() == 0
@@ -4502,7 +4511,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
              * h_slots/unpack_batch/prepare_host_pack (excludes the substep flux record) and when
              * the corridor wire owner is idle. Pre-allocate host metadata BEFORE the
              * collective vote so no rank can throw std::bad_alloc mid-exchange. */
-            const bool allow_unfilt_gpu_direct = (!pred
+            const bool allow_unfilt_gpu_direct = (!pred && !gx_compact_hydro_host_transport(rec)
                 && (rec->pack_device != nullptr || rec->unpack_device != nullptr)
                 && rec->unpack_batch == nullptr
                 && rec->prepare_host_pack == nullptr);
@@ -6011,7 +6020,9 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
     if(&plan == &g_stride_plan) {g_tsub_diag_sync_calls++;}
     const int n_peers = (int)plan.peers.size();
     const int tag = tag_base + (int)(wire.seq++ & 63u);
-    if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled() && rec->native_hydro) {
+    const bool native_corridor = &wire == &g_corridor_bufs && rec->native_hydro;
+    const bool host_corridor = native_corridor && gx_compact_hydro_host_transport(rec);
+    if(native_corridor && !host_corridor && gizmo_mpi_gpu_direct_enabled()) {
         return n_peers ? gx_corridor_run_direct(plan, wire, *rec, lo, hi, flat_idx, tag) : 1;
     }
     if(plan.device_maps) {
@@ -6096,7 +6107,8 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         const bool stage_native = !gpu_mpi_on && rec->native_hydro && &wire == &g_corridor_bufs;
         const bool host_stage_gpu_pack = (!gpu_mpi_on
                                           && gizmo_particle_storage_is_device_resident() != 0);
-        const bool safe_in_place = gizmo_particle_storage_device_reads_in_place() && !gizmo_gpu_is_host_backend();
+        const bool safe_in_place = !host_corridor
+            && gizmo_particle_storage_device_reads_in_place() && !gizmo_gpu_is_host_backend();
         bool use_dev_send = (!local_aborted && safe_in_place && rec->pack_device != nullptr && tot_send > 0
                              && (gpu_mpi_on || stage_native || (host_stage_gpu_pack && tot_send >= 256 && wire.send_buf != nullptr))
                              && rec->pack_device(nullptr, nullptr, 0, rb) != 0);
