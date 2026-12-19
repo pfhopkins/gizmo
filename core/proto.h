@@ -708,6 +708,7 @@ double time_since_code_time_in_physical(double t_code);
 
 #if defined(FOF) && defined(SUBFIND_HBT)
 int hbt_next_catalogue_only_number(double scheduled);
+int hbt_stars_on_true_state(void);
 #endif
 #ifdef GALSF
 #ifdef SINGLE_STAR_SINK_DYNAMICS

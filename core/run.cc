@@ -1302,8 +1302,8 @@ void calculate_non_standard_physics(void)
         if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlyFoF *= All.TimeBetOnTheFlyFoF;} else {All.TimeNextOnTheFlyFoF += All.TimeBetOnTheFlyFoF;}}
 #endif
 #if defined(FOF) && defined(SUBFIND_HBT)
-    if(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind)
-    {   /* catalogue-only output of the finders between snapshots (denser history than the snapshots give) */
+    if(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind && hbt_stars_on_true_state())
+    {   /* catalogue-only output of the finders between snapshots (denser history than the snapshots give); held back while a KETJU or RUMI++ star is mid-step */
         const int hbt_nr = hbt_next_catalogue_only_number(All.TimeNextOnTheFlySubfind);   /* -1: a snapshot's catalogue was written since the scheduled time */
         if(hbt_nr >= 0) {fof_fof(hbt_nr);}
         while(All.Time >= All.TimeNextOnTheFlySubfind) {if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlySubfind *= All.TimeBetOnTheFlySubfind;} else {All.TimeNextOnTheFlySubfind += All.TimeBetOnTheFlySubfind;}}

@@ -55,6 +55,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
 void hbt_register_catalogue(int num);
 std::vector<int> hbt_previous_catalogues(int num);
 int hbt_next_catalogue_only_number(double scheduled);
+int hbt_stars_on_true_state(void);   /* collective: 0 while a KETJU member or RUMI++ star is part-way through its step (catalogue-only outputs wait) */
 #endif
 #endif
 
