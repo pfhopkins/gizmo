@@ -114,7 +114,8 @@ int gizmo_mpi_gpu_direct_enabled(void)
     gizmo_kokkos_initialize() so each rank is already bound to its device.
     Sets GizmoRanksPerGpu = -1 when node topology could not be determined
     collectively (any rank failed allocation or PCI bus ID query), signaling
-    callers to decline automatic discrete-HIP DEVICE placement. */
+    callers to decline automatic discrete-HIP DEVICE placement.
+    Sets GizmoNodeSingleRankGpuCount uniformly, or -1 for unknown topology. */
 void gizmo_init_gpu_topology(void)
 {
     if(GizmoGpuComm != MPI_COMM_NULL) {return;}

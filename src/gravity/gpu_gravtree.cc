@@ -4563,11 +4563,10 @@ extern "C" void gpu_gravtree_s3_node_entry(const int *idx, int local_n_active)
     /* The sync-point count is rank-uniform. A globally tiny step cannot supply
      * even one donor. Keep idle exported slabs for the next eligible handshake. */
     if(GlobNumForceUpdate < GRAV_S3_MIN_DONOR_ACT) {return;}
-    /* The startup GPU topology is fixed for this node communicator. With
-     * fewer than two single-rank GPUs, no S3 lease can have been published
-     * here. Mixed layouts with two such GPUs and unknown layouts still
-     * enter the offer exchange and its retirement protocol together. */
-    if(GizmoNodeSingleRankGpuCount >= 0 && GizmoNodeSingleRankGpuCount < 2) {return;}
+    /* The startup GPU topology is fixed for this node communicator. Fewer
+     * than two single-rank GPUs cannot publish an S3 lease. A failed lookup
+     * leaves all ranks ineligible for the lifetime of the communicator. */
+    if(GizmoNodeSingleRankGpuCount < 2) {return;}
 
     const int n_node = GizmoRanksThisNode;
     const int my_nr  = GizmoNodeRankOfTask;
