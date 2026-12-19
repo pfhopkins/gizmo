@@ -2036,8 +2036,9 @@ bool step_wake_one(int i, particle_data *p, gas_cell_data *cell, DeviceWakeSumma
     if(starts_now) {
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
         step_wake_kick(i, now, now + p[i].integertime_step() / 2, 0, p, cell, active, tables, eos);
+#else
+        // The time-bin first half-kick opens the new step for MFV gas.
 #endif
-        // MFV's normal time-bin kick opens the shortened step.
         if(flag > 0) {p[i].wakeup = 0; dirty.dirty[i] = 0;}
     }
 #endif
