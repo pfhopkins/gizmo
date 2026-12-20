@@ -3169,8 +3169,10 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
 #ifdef ML_NEURAL_POTENTIAL
     /* Track slots that actually staged/dispatched a training request across the classical attempt
      * and any deferred cold-speculation fallback so at most one request is submitted per slot per
-     * step, while a below-floor classical ring touch never blocks a viable deferred submission. */
+     * step, while a below-floor classical ring touch never blocks a viable deferred submission.
+     * Guard g_neural_win_count so the retry clock advances at most once per prepare step. */
     bool step_slot_staged[DO_MAX_PEAKS] = {false};
+    bool step_win_count_bumped = false;
 #endif
     auto run_attempt_bins = [&](const std::vector<int> &attempt_bins) {
     for(size_t attempt = 0; attempt < attempt_bins.size(); attempt++) {
@@ -3862,7 +3864,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             }
 
             /* Commit sample ring updates and training submissions ONLY for the chosen attempt! */
-            g_neural_win_count++;
+            if(!step_win_count_bumped) {g_neural_win_count++; step_win_count_bumped = true;}
             Op0TrainStageBuf tb{};
             if(ThisTask == 0) {
                 for(int s = 0; s < DO_MAX_PEAKS; s++) {tb.slot_ring_touched[s] = step_slot_staged[s];}
@@ -3990,7 +3992,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         MPI_Bcast(&has_spec_cands, 1, MPI_INT, 0, MPI_COMM_WORLD);
         if(has_spec_cands) {
             Op0TrainStageBuf tb{};
-            g_neural_win_count++; /* rank-symmetric increment under broadcast has_spec_cands */
+            if(!step_win_count_bumped) {g_neural_win_count++; step_win_count_bumped = true;} /* rank-symmetric increment under broadcast has_spec_cands, at most once per step */
             if(ThisTask == 0) {
                 for(int s = 0; s < DO_MAX_PEAKS; s++) {tb.slot_ring_touched[s] = step_slot_staged[s];}
                 for(int pass = 0; pass < 2; pass++) {
