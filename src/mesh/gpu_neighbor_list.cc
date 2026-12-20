@@ -6937,7 +6937,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         "ngl_build_impl: GPU drift/trim recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
-                drift_pool_guard.release();
                 if(async_ngb_drift_used) {
                     if(!gizmo_gpu_memory_is_host_coherent()) {host_walk_shadow_mark_dirty_epoch();}
                     gizmo_note_device_geometry_write();
@@ -9897,7 +9896,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                     break;
                                 }
                                 behind_host = peer_slots_h.data();
-                                Kokkos::deep_copy(UmHostI(behind_host, (size_t)n_behind), UmDevI(behind_ids_d, (size_t)n_behind));
+                                Kokkos::deep_copy(UmHostI(behind_host, (size_t)n_behind),
+                                                  Kokkos::View<const int *, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(behind_ids_d, (size_t)n_behind));
                             }
                             drift_status = drift_particles_batch(behind_host, (int)n_behind, ti_now);
                             if(drift_status == 0) {
