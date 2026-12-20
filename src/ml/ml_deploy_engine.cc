@@ -2778,8 +2778,9 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
               fabs(y_pred_g2 - y_true_g2) < 0.20 && fabs(y_pred_g2 - y_pred_g1) > 0.15,
               "sc3 committed actual trained gen2 weights");
 
-        /* Direct saturation check: doubling cooldown_steps > INT_MAX/2 on a second rejection of the
-         * same model identity saturates cleanly at cooldown_max_steps (INT_MAX) with no signed overflow. */
+        /* Direct saturation check: verify int64_t-widened doubling in apply_replicated_rejection_and_cooldown()
+         * saturates cleanly at cooldown_max_steps (INT_MAX) without signed overflow (same-identity cooldown
+         * expiry and shadow reverification are exercised by the live Scenario 3 lifecycle above). */
         {
             MlDeployRegionState sat_r{};
             sat_r.policy.max_consec_rejections = 1;
@@ -2789,12 +2790,12 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
             apply_replicated_rejection_and_cooldown(sat_r, ML_DEPLOY_VETO_OOD, false);
             const int cd1 = sat_r.cooldown_steps;
             sat_r.cooldown_remaining = 0;
-            sat_r.state              = ML_DEPLOY_READY; /* same model identity after cooldown completes */
+            sat_r.state              = ML_DEPLOY_READY;
             apply_replicated_rejection_and_cooldown(sat_r, ML_DEPLOY_VETO_OOD, false);
             check(cd1 == (std::numeric_limits<int>::max() / 2) + 10 &&
                   sat_r.cooldown_steps == std::numeric_limits<int>::max() &&
                   sat_r.cooldown_remaining == std::numeric_limits<int>::max(),
-                  "sc3 same-identity cooldown doubling saturates cleanly at INT_MAX");
+                  "sc3 direct cooldown doubling saturation at INT_MAX");
         }
         if(rank == 0) {printf("EPOCH2_SCENARIO3 ok=%d\n", all_ok);}
     }

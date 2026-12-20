@@ -33,14 +33,18 @@ namespace {
 using ExecSpace  = Kokkos::DefaultExecutionSpace;
 #if defined(KOKKOS_ENABLE_HIP)
 /* On AMD gfx90a, 64 threads/block (1 wavefront) unlocks 256 ArchVGPRs/lane (matching NVIDIA sm_100)
- * instead of the default 128-VGPR cap at 256 threads/block that forces heavy scratch spills. */
-using TeamPolicy  = Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
-using RangePolicy = Kokkos::RangePolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
+ * instead of the default 128-VGPR cap at 256 threads/block that forces heavy scratch spills.
+ * Multi-warp cooperative gradient kernels use their own 512-thread launch bound (up to 8x64 lanes). */
+using TeamPolicy     = Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
+using CoopTeamPolicy = Kokkos::TeamPolicy<ExecSpace, Kokkos::LaunchBounds<512, 1>>;
+using RangePolicy    = Kokkos::RangePolicy<ExecSpace, Kokkos::LaunchBounds<64, 1>>;
 #else
-using TeamPolicy  = Kokkos::TeamPolicy<ExecSpace>;
-using RangePolicy = Kokkos::RangePolicy<ExecSpace>;
+using TeamPolicy     = Kokkos::TeamPolicy<ExecSpace>;
+using CoopTeamPolicy = Kokkos::TeamPolicy<ExecSpace>;
+using RangePolicy    = Kokkos::RangePolicy<ExecSpace>;
 #endif
-using TeamMember = TeamPolicy::member_type;
+using TeamMember     = TeamPolicy::member_type;
+using CoopTeamMember = CoopTeamPolicy::member_type;
 
 #ifndef GIZMO_ML_STANDALONE_TEST
 extern "C" int  gizmo_gpu_foreground_is_idle(void);
@@ -6498,9 +6502,9 @@ static void ml_s08_launch_team_grad_kernel(const ExecSpace &exec, int n_teams, i
          * runs forward + loss + local reverse adjoints independently via ThreadVectorRange, then all
          * (active_lanes * vec_len) threads flush the layer outer product into g_sh via TeamVectorRange. */
         const int vec_len = (team_threads > 1) ? team_threads : 1;
-        TeamPolicy tp_coop(exec, n_teams, ga.active_lanes, vec_len);
+        CoopTeamPolicy tp_coop(exec, n_teams, ga.active_lanes, vec_len);
         tp_coop.set_scratch_size(0, Kokkos::PerTeam(ga.team_bytes));
-        Kokkos::parallel_for("ml_s08_team_grad_coop", tp_coop, KOKKOS_LAMBDA(const TeamMember &tm) {
+        Kokkos::parallel_for("ml_s08_team_grad_coop", tp_coop, KOKKOS_LAMBDA(const CoopTeamMember &tm) {
             const MlArchSpec &arch = *ga.d_arch;
             const int tid = tm.league_rank();
             double *team_smem   = static_cast<double *>(tm.team_shmem().get_shmem(ga.team_bytes));
@@ -8979,8 +8983,10 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
         }
         /* Timing & cooperative-kernel verification on 3->16->16->1 conservative arch:
          * verify split-vs-unsplit bit-identity, <1e-12 host-gradient parity, coop dispatch > 0, and timing. */
-        if(ml_engine_stage_samples_host(id_t, 0, recs[1].data(), keys.data(), nullptr, N, false) &&
-           ml_engine_freeze_samples_raw(id_t, 0, nullptr, 501ULL, 44ULL)) {
+        if(!ml_engine_stage_samples_host(id_t, 0, recs[1].data(), keys.data(), nullptr, N, false) ||
+           !ml_engine_freeze_samples_raw(id_t, 0, nullptr, 501ULL, 44ULL)) {
+            ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coop timing stage/freeze\n");
+        } else {
             const long long coop_before = g_test_coop_grad_launches;
             MlOperatorSpec spt{};
             ml_engine_get_operator_spec(id_t, spt);
@@ -8993,7 +8999,9 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
             /* Unsplit 1-step reference at pinned 32-team geometry */
             MlTrainRows tr_whole{};
             tr_whole.row_begin = 0; tr_whole.row_end = gt.rows; tr_whole.pinned_teams = 32;
-            (void)ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, true, false, false, nullptr, true, 0, &tr_whole);
+            if(ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, true, false, false, nullptr, true, 0, &tr_whole) != ML_LAUNCH_OK) {
+                ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coop unsplit launch\n");
+            }
             std::vector<double> wt_unsplit((size_t)np_t);
             {
                 const int po = gs_t * ML_MAX_ONLINE_PARAMS;
@@ -9010,7 +9018,9 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
                 if(bounds[ch] >= bounds[ch + 1]) {continue;}
                 MlTrainRows tc{};
                 tc.row_begin = bounds[ch]; tc.row_end = bounds[ch + 1]; tc.pinned_teams = 32;
-                (void)ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, ch == 0, false, false, nullptr, true, 0, &tc);
+                if(ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, ch == 0, false, false, nullptr, true, 0, &tc) != ML_LAUNCH_OK) {
+                    ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coop split chunk=%d launch\n", ch);
+                }
             }
             std::vector<double> wt_split((size_t)np_t);
             {
@@ -9037,7 +9047,9 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
                     if(tq.row_end >= R) {tq.row_end = R;}
                     if(g_train_space) {g_train_space->fence();}
                     const double t0 = MPI_Wtime();
-                    (void)ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, false, false, false, nullptr, true, 0, &tq);
+                    if(ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, false, false, false, nullptr, true, 0, &tq) != ML_LAUNCH_OK) {
+                        ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coop timing q=%d launch\n", q);
+                    }
                     best[q] = std::min(best[q], (MPI_Wtime() - t0) * 1.0e3);
                 }
             }
