@@ -529,6 +529,36 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne, doub
 #else /* !EOS_SUBSTELLAR_ISM: default convert_u_to_temp */
 
 KOKKOS_INLINE_FUNCTION
+bool temperature_iteration_continues(double temp, double temp_old, int iter)
+{
+#if defined(RT_INFRARED)
+    (void)iter;
+    return fabs(temp - temp_old) > 1e-3 * temp;
+#else
+    return (fabs(temp - temp_old) > 0.25 * temp) ||
+           ((fabs(temp - temp_old) > 0.1 * temp) && (temp > 20.)) ||
+           ((fabs(temp - temp_old) > 0.05 * temp) && (temp > 200.)) ||
+           ((fabs(temp - temp_old) > 0.01 * temp) && (temp > 200.) && (iter < 100)) ||
+           ((fabs(temp - temp_old) > 1.0e-3 * temp) && (temp > 200.) && (iter < 10));
+#endif
+}
+
+/* Recheck the finite iterate independently of the divergent loop exit.
+   Use the strictest step tolerance because a lane reaching this path may
+   have left the iteration early. Keep the call out of line so the compiler
+   cannot fold the recheck away using the loop's control-flow assumptions. */
+static KOKKOS_FUNCTION __attribute__((noinline))
+void report_temperature_exhaustion(double temp, double temp_old, double u, double rho,
+                                   double ne, int target, unsigned long long id)
+{
+    if(isfinite(temp) && isfinite(temp_old) && temp > 0. && temp_old > 0. &&
+       !temperature_iteration_continues(temp, temp_old, 1)) {return;}
+    printf("failed to converge in convert_u_to_temp(): u_input=%.17g rho_input=%.17g n_elec_out=%.17g temp=%.17g temp_old=%.17g iter_cap=%d target=%d ID=%llu\n",
+           u, rho, ne, temp, temp_old, MAXITER, target, id);
+    endrun(12);
+}
+
+KOKKOS_INLINE_FUNCTION
 double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
                               const double *rt_ion_sums_opt = nullptr, double local_gammamult_opt = -1.0)
 {
@@ -588,21 +618,11 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
         /* Same AMD ROCm 7.0.2 (gfx90a) nested-exec hostcall printf guard as find_abundances_and_rates_impl(). */
         if(iter > (MAXITER - 10)) {printf("-> temp_next/new/old/oldold=%g/%g/%g/%g ne=%g mu=%g rho=%g iter=%d target=%d err_new/prev=%g/%g gamma_minus_1_mu_new/prev=%g/%g Brackets: Error_bracket_positive=%g Error_bracket_negative=%g T_bracket_Min/Max=%g/%g fac_for_SecantDT=%g \n", temp,temp_new,temp_old,temp_old_old,*ne_guess, (*mu_guess) ,rho,iter,target,err_new,err_old,prefac_fun,prefac_fun_old,T_bracket_errpos,T_bracket_errneg,T_bracket_min,T_bracket_max,fac);}
 #endif
-#if defined(RT_INFRARED)
-        if(!(fabs(temp - temp_old) > 1e-3 * temp)) { goto converged; }
-#else
-        if(!((fabs(temp - temp_old) > 0.25 * temp) ||
-             ((fabs(temp - temp_old) > 0.1 * temp) && (temp > 20.)) ||
-             ((fabs(temp - temp_old) > 0.05 * temp) && (temp > 200.)) ||
-             ((fabs(temp - temp_old) > 0.01 * temp) && (temp > 200.) && (iter<100)) ||
-             ((fabs(temp - temp_old) > 1.0e-3 * temp) && (temp > 200.) && (iter<10)))) { goto converged; }
-#endif
+        if(!temperature_iteration_continues(temp, temp_old, iter)) { goto converged; }
     }
     while(iter < MAXITER);
-    // Keep the failure path on loop exhaustion. ROCm 7.0.2 can read a stale
-    // per-lane convergence flag after divergent exits from this loop.
-    printf("failed to converge in convert_u_to_temp(): u_input= %g rho_input=%g n_elec_input=%g temp=%g temp_old=%g iter=%d target=%d ID=%ld\n", u_input, rho_input, *ne_guess, temp, temp_old, iter, target, (long)(long long)target);
-    endrun(12);
+    report_temperature_exhaustion(temp, temp_old, u_input, rho_input, *ne_guess, target,
+                                  target >= 0 ? (unsigned long long)pp[target].ID : 0ULL);
 
 converged:
     if(temp<=0) temp=pow(10.0,tables->cooling->Tmin);
