@@ -345,7 +345,18 @@ void gravity_tree(void)
             /* A particle has left the extent the domain was built on.  A full decomposition re-measures
              * it, and drifts, wraps and re-lists every particle on the way.  The refinement pass is
              * suppressed: this is a recovery, not the step's merge/split. */
-#ifdef ML_NEURAL_POTENTIAL
+#ifdef ML_SUPERSTEP
+            {
+                long long ml_dc = 0, ml_rr = 0;
+                ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                if(!ml_superstep_handle_gravtree_recovery(build_status, ml_engine_pack_topology_epoch(ml_dc + 1, ml_rr)))
+                {
+                    gizmo_request_controlled_stop(7890, "gravtree: ml_superstep_handle_gravtree_recovery fatal before domain rebuild",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_dom");
+                }
+            }
+#elif defined(ML_NEURAL_POTENTIAL)
             if(ml_deploy_active_open_windows() > 0)
             {
                 long long ml_dc = 0, ml_rr = 0;
@@ -359,6 +370,9 @@ void gravity_tree(void)
             }
 #endif
             domain_Decomposition(0, 0, 0, 1);
+#ifdef ML_SUPERSTEP
+            ml_superstep_after_domain_decomp();
+#endif
             gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
             build_status = force_treebuild_gravity();
             if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91572);}
@@ -372,7 +386,18 @@ void gravity_tree(void)
              * ordinary build has nothing to retain.  The refinement pass is suppressed: this is a
              * recovery, not the step's merge/split, and running it here would refine twice. */
             if(ThisTask == 0) {printf("Tree build: restoring geometric particle ownership before rebuilding.\n"); fflush(stdout);}
-#ifdef ML_NEURAL_POTENTIAL
+#ifdef ML_SUPERSTEP
+            {
+                long long ml_dc = 0, ml_rr = 0;
+                ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                if(!ml_superstep_handle_gravtree_recovery(build_status, ml_engine_pack_topology_epoch(ml_dc + 1, ml_rr)))
+                {
+                    gizmo_request_controlled_stop(7890, "gravtree: ml_superstep_handle_gravtree_recovery fatal before ownership restore",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_own");
+                }
+            }
+#elif defined(ML_NEURAL_POTENTIAL)
             if(ml_deploy_active_open_windows() > 0)
             {
                 long long ml_dc = 0, ml_rr = 0;
@@ -386,6 +411,9 @@ void gravity_tree(void)
             }
 #endif
             domain_Decomposition_light(0, 0);
+#ifdef ML_SUPERSTEP
+            ml_superstep_after_domain_decomp();
+#endif
             const int retry_status = force_treebuild_gravity();
             if(retry_status < 0)
             {
@@ -878,7 +906,18 @@ gravity_walk_attempt:
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
 #endif
-#ifdef ML_NEURAL_POTENTIAL
+#ifdef ML_SUPERSTEP
+                    {
+                        long long ml_dc = 0, ml_rr = 0;
+                        ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                        if(!ml_superstep_handle_gravtree_recovery(repair_status, ml_engine_pack_topology_epoch(ml_dc + 1, ml_rr)))
+                        {
+                            gizmo_request_controlled_stop(7890, "gravtree: ml_superstep_handle_gravtree_recovery fatal before walk-repair decomp",
+                                                          __FILE__, __LINE__, __FUNCTION__);
+                            gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_repair");
+                        }
+                    }
+#elif defined(ML_NEURAL_POTENTIAL)
                     if(ml_deploy_active_open_windows() > 0)
                     {
                         long long ml_dc = 0, ml_rr = 0;
@@ -892,6 +931,9 @@ gravity_walk_attempt:
                     }
 #endif
                     domain_Decomposition(0, 0, 0, 1);
+#ifdef ML_SUPERSTEP
+                    ml_superstep_after_domain_decomp();
+#endif
                     gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
                     repair_status = force_treebuild_gravity();
                     if(repair_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD) {endrun(91573);}

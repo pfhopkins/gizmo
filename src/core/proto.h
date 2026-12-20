@@ -114,6 +114,7 @@ void gravity_freeze_treeforce_candidates(void); /* freeze needs_new_treeforce() 
 int gravity_treeforce_candidate_frozen(int ii);
 #endif
 void find_timesteps(void);
+void gizmo_resolve_step_and_bin_for_particle(int ii, integertime raw_step, integertime *ti_out, int *bin_out);
 #ifdef GALSF
 void compute_stellar_feedback(void);
 #endif

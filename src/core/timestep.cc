@@ -78,6 +78,31 @@ static inline void resolve_step_and_bin(int ii, integertime raw_step,
     *bin_out = bin;
 }
 
+/* Public SSOT wrapper around resolve_step_and_bin() + error handling for callers
+ * (e.g. ML_SUPERSTEP Late Pre-Drift Tier-1 handoff) needing native bin assignment. */
+void gizmo_resolve_step_and_bin_for_particle(int ii, integertime raw_step,
+                                             integertime *ti_out, int *bin_out)
+{
+    integertime ts = 0;
+    int bin = 0, hit_one = 0, hit_end = 0;
+    resolve_step_and_bin(ii, raw_step, &ts, &bin, &hit_one, &hit_end);
+    if(hit_one) {(void)get_timestep_bin(1);}
+    if(hit_end) {
+        printf("we are beyond the end of the timeline (task=%d) -- clamping ti_step and requesting controlled stop\n", ThisTask);
+        fflush(stdout);
+        endrun(90001005);
+    }
+    if(All.Ti_Current < TIMEBASE && (TIMEBASE - All.Ti_Current) < ts) {
+        ts = TIMEBASE - All.Ti_Current;
+        integertime tmin = TIMEBASE;
+        while(tmin > ts && tmin > 1) {tmin >>= 1;}
+        ts = tmin;
+        bin = get_timestep_bin(ts);
+    }
+    *ti_out  = ts;
+    *bin_out = bin;
+}
+
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
 static inline void update_sink_gas_search_schedule(int idx)
 {

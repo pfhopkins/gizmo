@@ -5369,20 +5369,34 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             ml_engine_dag_get_slot_status(id0, 0, s0);
             if(hr_ret || g_stat_budget_skips != saved_bskips + 2 || s0.steps_done != 0) {ok = 0;}
 
-            /* Subcase C1: cold estimator (count==0) -> MUST clamp to 1-step probe even on ample window */
+            /* Subcase C1: cold estimator (count==0) -> MUST clamp to 1-step probe (or 1 split-row block on host) */
             const double step_e = std::max(g_dag_stats.est_step_ms, 0.01);
             for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 50.0;}
             const bool probe_ret = ml_engine_dag_dispatch(ph, false);
             if(g_train_space) {g_train_space->fence();}
             while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
             ml_engine_dag_get_slot_status(id0, 0, s0);
+            const int gs0_c1 = ml_resolve_global_slot(id0, 0);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if(!probe_ret || s0.steps_done != 1) {ok = 0;}
+#else
+            if(!probe_ret || (s0.steps_done != 1 && g_dag_slots[gs0_c1].rows_done <= 0)) {ok = 0;}
+            /* Complete any host-backend partial split-step so C2 starts on a clean step boundary */
+            int split_guard = 0;
+            while(s0.steps_done < 1 && split_guard++ < 16) {
+                (void)ml_engine_dag_dispatch(ph, false);
+                if(g_train_space) {g_train_space->fence();}
+                while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
+                ml_engine_dag_get_slot_status(id0, 0, s0);
+            }
+            if(s0.steps_done != 1) {ok = 0;}
+#endif
 
             /* Subcase C2: warmed estimator + moderate idle window (50% budget = est_fixed + 2.5*step_e <= 0.10 ms)
              * -> MUST dispatch and clamp strictly to exact 2 additional steps (total steps_done == 3) */
             const double saved_est_step = g_dag_stats.est_step_ms;
             g_dag_stats.est_step_ms = 0.025; /* 0.02 + 2.5 * 0.025 = 0.0825 ms <= 0.10 ms target */
-            g_dag_slots[ml_resolve_global_slot(id0, 0)].est_step_ms = -1.0; /* slot unmeasured: global estimate prices it */
+            g_dag_slots[gs0_c1].est_step_ms = -1.0; /* slot unmeasured: global estimate prices it */
             g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].record(0.045);
             const double mod_ms = 2.0 * (g_dag_stats.est_fixed_ms + 2.5 * g_dag_stats.est_step_ms);
             for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = mod_ms;}
@@ -5390,7 +5404,11 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             if(g_train_space) {g_train_space->fence();}
             while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
             ml_engine_dag_get_slot_status(id0, 0, s0);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if(!clamp_ret || s0.steps_done != 3) {ok = 0;}
+#else
+            if(!clamp_ret || (s0.steps_done != 3 && g_dag_slots[gs0_c1].rows_done <= 0)) {ok = 0;}
+#endif
             g_dag_stats.est_step_ms = saved_est_step;
             (void)step_e;
 

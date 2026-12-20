@@ -242,6 +242,7 @@ bool           ml_superstep_force_fresh_grav_walk(void);
 
 /* Domain decomposition & shutdown hooks. */
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch);
+bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_epoch);
 void ml_superstep_after_domain_decomp(void);
 void ml_superstep_finalize(void);
 

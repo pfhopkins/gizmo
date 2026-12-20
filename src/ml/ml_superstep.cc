@@ -28,6 +28,14 @@
 #include "../mesh/kernel.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../system/gpu_particles_arena.h"
+#include "../gravity/forcetree.h"
+#else
+#ifndef FORCE_TREE_NEEDS_OWNERSHIP_RESTORE
+#define FORCE_TREE_NEEDS_OWNERSHIP_RESTORE (-2)
+#endif
+#ifndef FORCE_TREE_NEEDS_DOMAIN_REBUILD
+#define FORCE_TREE_NEEDS_DOMAIN_REBUILD (-4)
+#endif
 #endif
 
 #include "ml_superstep.h"
@@ -1998,6 +2006,7 @@ struct MlSsLiveCtx
     std::vector<MlParticleKey> member_keys;
     std::vector<MlParticleKey> closing_keys_local;
     std::vector<MlSsMemberSnap> open_snaps_local;
+    std::vector<MlSsMemberProp> open_props_local;
     std::vector<double>      pending_chord_vel;
     std::vector<uint8_t>     is_opening_suppressed;
     std::vector<uint8_t>     is_closing_suppressed;
@@ -2037,7 +2046,6 @@ static int detect_fixed_pot_kind(void)
 #endif
 }
 
-#ifndef GIZMO_ML_STANDALONE_TEST
 static uint64_t ml_ss_compute_bundle_digest(const MlSsPot3dShells &mp,
                                             const MlModelIdentity id_pot[ML_SS_POT_SHELLS])
 {
@@ -2057,6 +2065,147 @@ static uint64_t ml_ss_compute_bundle_digest(const MlSsPot3dShells &mp,
         mix(&id_pot[s].content_hash,   sizeof(id_pot[s].content_hash));
     }
     return h;
+}
+
+/* Shared SSOT 6-shell companion bundle verifier & lease pinner (used identically by
+ * production ss_propose_into_scratch AND ml_superstep_self_test_all!). */
+static bool ml_ss_verify_and_pin_6shell_bundle(const MlModelLease &tor_lease,
+                                               const MlSsPot3dShells &mp_state,
+                                               int op_pot3d, int op_secular,
+                                               const void *fg_exec, bool allow_null_exec,
+                                               MlModelLease l_pot_out[ML_SS_POT_SHELLS],
+                                               MlModelLease &l_sec_out)
+{
+    l_sec_out = MlModelLease{};
+    for(int s = 0; s < ML_SS_POT_SHELLS; s++) {l_pot_out[s] = MlModelLease{};}
+    if(!tor_lease.active || !tor_lease.host_aux || tor_lease.arch.n_aux < ML_SS_USER_AUX_COUNT) {
+        return false;
+    }
+    MlModelIdentity exp_pot{}, exp_sec{};
+    if(!ml_ss_decode_identity(&tor_lease.host_aux[0], exp_pot) ||
+       !ml_ss_decode_identity(&tor_lease.host_aux[6], exp_sec)) {
+        return false;
+    }
+    MlModelIdentity id_pot_pinned[ML_SS_POT_SHELLS]{};
+    bool pin_ok = ml_engine_acquire_lease_pinned_raw(op_pot3d, 0, fg_exec, exp_pot, l_pot_out[0], allow_null_exec) &&
+                  ml_engine_acquire_lease_pinned_raw(op_secular, 0, fg_exec, exp_sec, l_sec_out, allow_null_exec);
+    id_pot_pinned[0] = exp_pot;
+    for(int s = 1; s < ML_SS_POT_SHELLS && pin_ok; s++) {
+        const double g_aux = tor_lease.host_aux[48 + s];
+        const uint64_t exp_gen_s = (g_aux >= 0.0 && isfinite(g_aux)) ? (uint64_t)llround(g_aux) : 0ULL;
+        MlModelIdentity id_s{};
+        if(!ml_engine_get_published_identity(op_pot3d, s, id_s) ||
+           exp_gen_s == 0ULL || id_s.generation != exp_gen_s ||
+           id_s.topology_epoch != exp_pot.topology_epoch ||
+           !ml_engine_acquire_lease_pinned_raw(op_pot3d, s, fg_exec, id_s, l_pot_out[s], allow_null_exec)) {
+            pin_ok = false;
+        } else {
+            id_pot_pinned[s] = id_s;
+        }
+    }
+    uint64_t exp_digest = 0ULL;
+    const bool digest_ok = pin_ok &&
+                           ml_ss_decode_u64_pair(tor_lease.host_aux[46], tor_lease.host_aux[47], exp_digest) &&
+                           (ml_ss_compute_bundle_digest(mp_state, id_pot_pinned) == exp_digest);
+    if(!digest_ok) {
+        if(l_sec_out.active) {(void)ml_engine_release_lease_raw(l_sec_out, fg_exec);}
+        for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
+            if(l_pot_out[s].active) {(void)ml_engine_release_lease_raw(l_pot_out[s], fg_exec);}
+        }
+        return false;
+    }
+    return true;
+}
+
+/* Shared SSOT gravtree recovery dispatcher for named forcetree.h statuses (-4 / -2). */
+static bool ml_ss_handle_gravtree_recovery_status(MPI_Comm comm, int build_status, uint64_t next_topo)
+{
+    if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD ||
+       build_status == FORCE_TREE_NEEDS_OWNERSHIP_RESTORE) {
+        if(ml_deploy_active_open_windows() > 0) {
+            return ml_deploy_on_topology_change(comm, next_topo);
+        }
+    }
+    return true;
+}
+
+#ifndef GIZMO_ML_STANDALONE_TEST
+/* Exact continuous minimum of |r + v*tau + 0.5*a*tau^2| over tau in [0, dt_rem],
+ * combined with hyperbolic gravitational focusing pericenter bound for inbound orbits. */
+static double ml_ss_tier2_min_sep_bound(const double r[3], const double v[3], const double a[3],
+                                        double dt_rem, double gm_core)
+{
+    auto eval_d = [&](double tau) -> double {
+        const double px = r[0] + v[0]*tau + 0.5*a[0]*tau*tau;
+        const double py = r[1] + v[1]*tau + 0.5*a[1]*tau*tau;
+        const double pz = r[2] + v[2]*tau + 0.5*a[2]*tau*tau;
+        return sqrt(px*px + py*py + pz*pz);
+    };
+    const double r0 = sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
+    double d_min = r0;
+    if(!(dt_rem > 0.0)) {return d_min;}
+    const double d_end = eval_d(dt_rem);
+    if(d_end < d_min) {d_min = d_end;}
+
+    /* Exact derivative of 0.5 * |p(tau)|^2: g(tau) = A*tau^3 + B*tau^2 + C*tau + D */
+    const double A = 0.5 * (a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+    const double B = 1.5 * (v[0]*a[0] + v[1]*a[1] + v[2]*a[2]);
+    const double C = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]) + (r[0]*a[0] + r[1]*a[1] + r[2]*a[2]);
+    const double D = r[0]*v[0] + r[1]*v[1] + r[2]*v[2];
+    auto eval_g = [&](double t) -> double {return ((A*t + B)*t + C)*t + D;};
+
+    /* Partition [0, dt_rem] at critical points of g(tau) (roots of 3*A*t^2 + 2*B*t + C = 0)
+     * so g(tau) is strictly monotone on every sub-interval -> guaranteed to find ALL real roots! */
+    double pts[4] = {0.0, dt_rem, dt_rem, dt_rem};
+    int n_pts = 2;
+    if(A > 1.0e-30) {
+        const double disc = B*B - 3.0*A*C;
+        if(disc > 0.0) {
+            const double sq = sqrt(disc);
+            const double t1 = (-B - sq) / (3.0 * A);
+            const double t2 = (-B + sq) / (3.0 * A);
+            if(t1 > 0.0 && t1 < dt_rem) {pts[n_pts++] = t1;}
+            if(t2 > 0.0 && t2 < dt_rem) {pts[n_pts++] = t2;}
+        }
+    } else if(fabs(B) > 1.0e-30) {
+        const double t1 = -C / (2.0 * B);
+        if(t1 > 0.0 && t1 < dt_rem) {pts[n_pts++] = t1;}
+    }
+    std::sort(pts, pts + n_pts);
+    for(int s = 0; s < n_pts - 1; s++) {
+        double lo = pts[s], hi = pts[s + 1];
+        if(hi <= lo) {continue;}
+        double glo = eval_g(lo), ghi = eval_g(hi);
+        if(glo * ghi <= 0.0) {
+            for(int it = 0; it < 40; it++) {
+                const double mid = 0.5 * (lo + hi);
+                const double gmid = eval_g(mid);
+                if(glo * gmid <= 0.0) {hi = mid; ghi = gmid;} else {lo = mid; glo = gmid;}
+            }
+            const double dm = eval_d(0.5 * (lo + hi));
+            if(dm < d_min) {d_min = dm;}
+        }
+    }
+
+    /* Exact hyperbolic gravitational focusing pericenter bound for inbound trajectories
+     * whose closest approach occurs within remaining window [0, dt_rem]! */
+    const double v2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+    if(D < 0.0 && v2 > 1.0e-30 && gm_core > 0.0) {
+        const double t_ca_lin = -D / v2;
+        if(t_ca_lin <= dt_rem) {
+            const double Lx = r[1]*v[2] - r[2]*v[1];
+            const double Ly = r[2]*v[0] - r[0]*v[2];
+            const double Lz = r[0]*v[1] - r[1]*v[0];
+            const double L2 = Lx*Lx + Ly*Ly + Lz*Lz;
+            const double E2 = 0.5 * v2 - gm_core / (r0 > 1.0e-30 ? r0 : 1.0e-30);
+            const double rad = gm_core*gm_core + 2.0*E2*L2;
+            if(rad >= 0.0) {
+                const double r_foc = L2 / (gm_core + sqrt(rad) + 1.0e-30);
+                if(r_foc < d_min) {d_min = r_foc;}
+            }
+        }
+    }
+    return d_min;
 }
 
 static MlParticleKey make_particle_key(int i)
@@ -2163,51 +2312,24 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         : default_exec;
 
     if(c->mode == 1) {
-        /* Mode 1 (Engine 1+2 3D Neural): decode & pin companion leases in BOTH shadow and deploy! */
-        MlModelIdentity exp_pot{}, exp_sec{};
-        if(!ml_ss_decode_identity(&lease.host_aux[0], exp_pot) ||
-           !ml_ss_decode_identity(&lease.host_aux[6], exp_sec)) {
+        /* Mode 1 (Engine 1+2 3D Neural): verify & pin all 6 companion shells + secular via shared SSOT helper! */
+        MlModelLease l_pot[ML_SS_POT_SHELLS];
+        MlModelLease l_sec{};
+        if(!ml_ss_verify_and_pin_6shell_bundle(lease, c->mp_state, g_ss_op_pot3d, g_ss_op_secular,
+                                               fg_exec, false, l_pot, l_sec)) {
             rep.valid = 1;
             rep.veto_mask = ML_DEPLOY_VETO_LEASE;
             return true;
         }
-        MlModelLease l_pot[ML_SS_POT_SHELLS];
-        MlModelIdentity id_pot_pinned[ML_SS_POT_SHELLS]{};
-        MlModelLease l_sec{};
-        bool pin_ok = ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, 0, fg_exec, exp_pot, l_pot[0], false) &&
-                      ml_engine_acquire_lease_pinned_raw(g_ss_op_secular, 0, fg_exec, exp_sec, l_sec, false);
-        id_pot_pinned[0] = exp_pot;
-        for(int s = 1; s < ML_SS_POT_SHELLS && pin_ok; s++) {
-            const uint64_t exp_gen_s = (lease.host_aux[48 + s] >= 0.0 && isfinite(lease.host_aux[48 + s]))
-                                     ? (uint64_t)llround(lease.host_aux[48 + s]) : 0ULL;
-            MlModelIdentity id_s{};
-            if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_s) ||
-               exp_gen_s == 0ULL || id_s.generation != exp_gen_s ||
-               id_s.topology_epoch != exp_pot.topology_epoch ||
-               !ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, s, fg_exec, id_s, l_pot[s], false)) {
-                pin_ok = false;
-            } else {
-                id_pot_pinned[s] = id_s;
-            }
-        }
-        uint64_t exp_digest = 0ULL;
-        const bool digest_ok = pin_ok &&
-                               ml_ss_decode_u64_pair(lease.host_aux[46], lease.host_aux[47], exp_digest) &&
-                               (ml_ss_compute_bundle_digest(c->mp_state, id_pot_pinned) == exp_digest);
         auto release_companions = [&]() {
             if(l_sec.active) {(void)ml_engine_release_lease_raw(l_sec, fg_exec);}
             for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
                 if(l_pot[s].active) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
             }
         };
-        if(!digest_ok) {
-            release_companions();
-            rep.valid = 1;
-            rep.veto_mask = ML_DEPLOY_VETO_LEASE;
-            return true;
-        }
         if(n_local == 0) {
             release_companions();
+            c->open_props_local.clear();
             rep.valid = 1;
             rep.scratch_bytes_used = 0u;
             rep.eval_ms = 0.001;
@@ -2306,6 +2428,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             dst[k].ok    = h_ok(k);
             if(!h_ok(k)) {all_part_ok = 0;}
         }
+        c->open_props_local.assign(dst, dst + n_local);
 
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         rep.valid              = 1;
@@ -2317,6 +2440,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
     }
 
     if(n_local == 0) {
+        c->open_props_local.clear();
         rep.valid = 1;
         rep.scratch_bytes_used = 0u;
         rep.eval_ms = 0.001;
@@ -2399,6 +2523,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         dst[k].ok    = h_ok(k);
         if(!h_ok(k)) {all_part_ok = 0;}
     }
+    c->open_props_local.assign(dst, dst + n_local);
 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     rep.valid              = 1;
@@ -3864,13 +3989,17 @@ void ml_superstep_pre_timestep_layout(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pot_kind != 0 || g_ss_ctx.window_open) {return;}
     /* Complete any pending local layout BEFORE find_timesteps() Pass 1 collects candidates so
-     * ActiveParticleList, step_bin_arr, and P[] remain 100% immutable across Pass 1 -> Vote -> Pass 2. */
+     * ActiveParticleList, step_bin_arr, and P[] remain 100% immutable across Pass 1 -> Vote -> Pass 2.
+     * Reduce layout-change flag globally across ranks so reconstruct_timebins() is never rank-divergent! */
     long long dc0 = 0, rr0 = 0, dc1 = 0, rr1 = 0;
     ghost_exchange_topology_stamp(&dc0, &rr0);
     move_particles(All.Ti_Current);
     rearrange_particle_sequence(1);
     ghost_exchange_topology_stamp(&dc1, &rr1);
-    if(rr1 != rr0 || dc1 != dc0) {
+    int loc_chg = (rr1 != rr0 || dc1 != dc0) ? 1 : 0;
+    int glob_chg = 0;
+    MPI_Allreduce(&loc_chg, &glob_chg, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if(glob_chg) {
         reconstruct_timebins();
         make_list_of_active_particles();
     }
@@ -3903,6 +4032,29 @@ bool ml_superstep_is_kick_suppressed(int i, int mode)
 
 void ml_superstep_clear_closing_suppression(void)
 {
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.pending_modeb_e2_close) {
+        /* Mode B Phase E2 finalization (strictly AFTER exterior closing kick in do_second_halfstep_kick()!):
+         * BOTH exterior closing kick (already applied) AND core reciprocal closing impulse (staged in
+         * pending_dp_close) are now paired -> atomically commit core (x1, v1 + dv_rec) via Engine 2,
+         * clear the Mode B source mask, release the fence, and drain deferred writes! */
+        g_ss_ctx.pending_modeb_e2_close = 0;
+        uint64_t gint = 0ULL;
+        const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
+            MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
+        if(po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+            gizmo_request_controlled_stop(7896, "ml_superstep: fatal recovery in Mode B Phase E2 close",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e2_close");
+            return;
+        }
+        if(po == ML_DEPLOY_POLL_ROLLED_BACK) {
+            reconstruct_timebins();
+            make_list_of_active_particles();
+            g_ss_ctx.pending_modeb_e2_refresh = 1;
+        }
+    }
+#endif
     if(g_ss_ctx.has_closing_supp || g_ss_ctx.has_closing_supp_global) {
         if(!g_ss_ctx.is_closing_suppressed.empty()) {
             std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
@@ -3913,11 +4065,10 @@ void ml_superstep_clear_closing_suppression(void)
     }
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pending_modeb_e2_refresh) {
-        /* Phase E2 post-closing-kick core gravity refresh: Mode B tree mask was cleared during
-         * Phase E2 atomic commit BEFORE the exterior closing kick; now that the exterior closing
-         * kick has completed, run one unmasked fresh-walk compute_grav_accelerations() so all
-         * committed core members have exact live unmasked GravAccel & Potential BEFORE
-         * find_timesteps() and do_first_halfstep_kick()! */
+        /* Phase E2 post-closing-kick core gravity refresh: both exterior closing kick and core
+         * atomic E2 commit have completed and the Mode B tree mask is cleared; run one unmasked
+         * fresh-walk compute_grav_accelerations() so all committed core members have exact live
+         * unmasked GravAccel & Potential BEFORE find_timesteps() and do_first_halfstep_kick()! */
         g_ss_ctx.pending_modeb_e2_refresh = 0;
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
@@ -4246,7 +4397,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #if !defined(PERIODIC) && !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
     !defined(PMGRID) && !defined(GRAVITY_ANALYTIC) && !defined(HERMITE_INTEGRATION) && \
     !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && \
-    !defined(COSMIC_RAYS) && !defined(TURB_DRIVING) && !defined(CBE_INTEGRATOR)
+    !defined(COSMIC_RAYS) && !defined(TURB_DRIVING) && !defined(CBE_INTEGRATOR) && \
+    !defined(STELLAR_DILATION_LOCAL_FRAME)
         allow_modeb = modeb_gap_clean && far_field_ok && (glob_n_ext > 0) &&
                       (All.ComovingIntegrationOn == 0) && (glob_core_gas == 0);
 #else
@@ -4276,20 +4428,52 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
     const bool want_modeb = (g_ss_ctx.pot_kind == 0) && allow_modeb && (b_cut > glob_min_ext_bin);
 
+    /* Single canonical member set used identically for admission, Tier-1 certification,
+     * member capture, and Mode B source masking (zero predicate disagreement!). */
+    std::vector<uint8_t> is_member_cand((size_t)NumPart, 0u);
+    std::vector<int> cand_indices;
+    std::vector<int> cand_native_bins;
+    std::vector<int64_t> cand_native_dt_steps;
+    std::vector<MlParticleKey> cand_keys;
+    cand_indices.reserve((size_t)n_act);
+    cand_native_bins.reserve((size_t)n_act);
+    cand_native_dt_steps.reserve((size_t)n_act);
+    cand_keys.reserve((size_t)n_act);
+    for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+        const int i = ActiveParticleList[(size_t)k];
+        if(native_bins[k] >= b_cut && !want_modeb) {continue;}
+        double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
+        if(P[i].Ti_current != All.Ti_Current) {
+            const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
+            pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
+        }
+        const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
+        if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {
+            is_member_cand[(size_t)i] = 1u;
+            int nb = native_bins[k];
+            integertime nts = GET_INTEGERTIME_FROM_TIMEBIN(nb);
+            if(All.Ti_Current < TIMEBASE && (TIMEBASE - All.Ti_Current) < nts) {
+                nts = TIMEBASE - All.Ti_Current;
+                integertime tmin = TIMEBASE;
+                while(tmin > nts && tmin > 1) {tmin >>= 1;}
+                nts = tmin;
+                nb = (nts <= 1) ? 0 : get_timestep_bin(nts);
+            }
+            cand_indices.push_back(i);
+            cand_native_bins.push_back(nb);
+            cand_native_dt_steps.push_back((int64_t)nts);
+            cand_keys.push_back(make_particle_key(i));
+        }
+    }
+
     /* Zero-mutation Mode B opening Tier-1 drift certificate (v15 §2.5):
-     * Certify first exterior sub-step [t_0, ti_next] using exact scheduler next-sync,
-     * lazy-drifted current-time positions, unconditional softening ceiling a_cap_glob,
-     * and strict 11.0 * R_CUT separation BEFORE mutating ANY tree or particle state! */
+     * Certify first exterior sub-step [t_0, ti_next] over the EXACT complement of is_member_cand,
+     * using exact scheduler next-sync, lazy-drifted current-time positions, full exterior-source
+     * reach (|dx_j| + max_m |dx_m|) + a_cap_glob * df^2, and strict 11.0 * R_CUT separation! */
     if(want_modeb) {
         int64_t ti_next_loc = (int64_t)(All.Ti_Current + ti_step_cut);
         for(int i = 0; i < NumPart; i++) {
-            double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
-            if(P[i].Ti_current != All.Ti_Current) {
-                const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
-                pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
-            }
-            const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
-            if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {continue;}
+            if(is_member_cand[(size_t)i]) {continue;}
             const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
             if(b_i > 0 && b_i < TIMEBINS) {
                 const int64_t dt_b = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_i);
@@ -4301,18 +4485,36 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&ti_next_loc, &ti_next_ext_i64, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
         const integertime ti_next_ext = (integertime)ti_next_ext_i64;
 
+        /* Pass 1: global max exterior drift displacement max_m |dx_m| for v15 exterior-source reach */
+        double loc_max_ext_disp = 0.0;
+        for(int i = 0; i < NumPart; i++) {
+            if(is_member_cand[(size_t)i]) {continue;}
+            const double df_i = get_drift_factor(All.Ti_Current, ti_next_ext, i, 0);
+            const double dk_i = (act_bin_by_p[(size_t)i] >= 0 && P[i].Mass > 0)
+                              ? get_gravkick_factor(All.Ti_Current,
+                                                    All.Ti_Current + (GET_INTEGERTIME_FROM_TIMEBIN(act_bin_by_p[(size_t)i]) >> 1),
+                                                    i, 0)
+                              : 0.0;
+            const double vx = P[i].Vel[0] + dk_i * P[i].GravAccel[0];
+            const double vy = P[i].Vel[1] + dk_i * P[i].GravAccel[1];
+            const double vz = P[i].Vel[2] + dk_i * P[i].GravAccel[2];
+            const double dm = sqrt(vx*vx + vy*vy + vz*vz) * df_i;
+            if(dm > loc_max_ext_disp) {loc_max_ext_disp = dm;}
+        }
+        double glob_max_ext_disp = 0.0;
+        MPI_Allreduce(&loc_max_ext_disp, &glob_max_ext_disp, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
         const double df_com = get_drift_factor_undilated(All.Ti_Current, ti_next_ext);
-        const double a_com_mag = sqrt(a_com[0]*a_com[0] + a_com[1]*a_com[1] + a_com[2]*a_com[2]);
+        const double a_com_mag = sqrt(a_com[0]*a_com[0] + a_com[1]*a_com[1] + a_com[2]*a_com[2]) + 0.01 * g_mono_cut;
         int loc_t1_ok = 1;
         for(int i = 0; i < NumPart; i++) {
+            if(is_member_cand[(size_t)i]) {continue;}
             double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
             if(P[i].Ti_current != All.Ti_Current) {
                 const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
                 pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
             }
             const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
-            const double r = sqrt(dx*dx + dy*dy + dz*dz);
-            if(r <= R_CUT) {continue;}
             const double df_i = get_drift_factor(All.Ti_Current, ti_next_ext, i, 0);
             const double dk_i = (act_bin_by_p[(size_t)i] >= 0 && P[i].Mass > 0)
                               ? get_gravkick_factor(All.Ti_Current,
@@ -4324,6 +4526,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 P[i].Vel[1] + dk_i * P[i].GravAccel[1],
                 P[i].Vel[2] + dk_i * P[i].GravAccel[2]
             };
+            const double dx_i_mag = sqrt(vi_d[0]*vi_d[0] + vi_d[1]*vi_d[1] + vi_d[2]*vi_d[2]) * df_i;
             const double disp_x = vi_d[0] * df_i - v_com[0] * df_com;
             const double disp_y = vi_d[1] * df_i - v_com[1] * df_com;
             const double disp_z = vi_d[2] * df_i - v_com[2] * df_com;
@@ -4336,9 +4539,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
             const double mx = dx + s_star * disp_x, my = dy + s_star * disp_y, mz = dz + s_star * disp_z;
             const double d_lin_min = sqrt(mx*mx + my*my + mz*mz);
-            const double margin_disp = (a_cap_glob * dk_i + 0.5 * a_com_mag * df_com) * df_i
-                                     + 0.5 * a_cap_glob * df_i * df_i;
-            if(d_lin_min - margin_disp < 11.0 * R_CUT) {
+            const double reach_i = (dx_i_mag + glob_max_ext_disp)
+                                 + (a_cap_glob * dk_i + 0.5 * a_com_mag * df_com) * df_i
+                                 + a_cap_glob * df_i * df_i;
+            if(d_lin_min - reach_i < 11.0 * R_CUT) {
                 loc_t1_ok = 0;
                 break;
             }
@@ -4363,31 +4567,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         g_ss_ctx.open_a_com[d] = a_com[d];
     }
 
-    g_ss_ctx.member_indices.clear();
-    g_ss_ctx.member_native_bins.clear();
-    g_ss_ctx.member_native_dt_steps.clear();
-    g_ss_ctx.member_keys.clear();
-    for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
-        const int i = ActiveParticleList[(size_t)k];
-        if(native_bins[k] >= b_cut && !want_modeb) {continue;}
-        const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
-        const double r2 = dx*dx + dy*dy + dz*dz;
-        if(r2 <= R_CUT * R_CUT) {
-            int nb = native_bins[k];
-            integertime nts = GET_INTEGERTIME_FROM_TIMEBIN(nb);
-            if(All.Ti_Current < TIMEBASE && (TIMEBASE - All.Ti_Current) < nts) {
-                nts = TIMEBASE - All.Ti_Current;
-                integertime tmin = TIMEBASE;
-                while(tmin > nts && tmin > 1) {tmin >>= 1;}
-                nts = tmin;
-                nb = (nts <= 1) ? 0 : get_timestep_bin(nts);
-            }
-            g_ss_ctx.member_indices.push_back(i);
-            g_ss_ctx.member_native_bins.push_back(nb);
-            g_ss_ctx.member_native_dt_steps.push_back((int64_t)nts);
-            g_ss_ctx.member_keys.push_back(make_particle_key(i));
-        }
-    }
+    g_ss_ctx.member_indices         = std::move(cand_indices);
+    g_ss_ctx.member_native_bins     = std::move(cand_native_bins);
+    g_ss_ctx.member_native_dt_steps = std::move(cand_native_dt_steps);
+    g_ss_ctx.member_keys            = std::move(cand_keys);
 
     g_ss_ctx.eta_acc      = All.ErrTolIntAccuracy;
     g_ss_ctx.eps_soft_kdk = KERNEL_CORE_SIZE * ((g_ss_ctx.pot_kind == 0) ? All.ForceSoftening[4] : All.ForceSoftening[1]);
@@ -4635,6 +4818,27 @@ void ml_superstep_before_opening_kick(void)
                                     g_ss_ctx.open_a_com[2]*g_ss_ctx.open_a_com[2])
                              + 0.01 * g_ss_ctx.open_g_mono_cut;
 
+    /* Pass 1: global max exterior drift displacement max_m |dx_m| for v15 §2.5 exterior-source reach */
+    double loc_max_ext_disp = 0.0;
+    for(int j = 0; j < NumPart; j++) {
+        if(ml_superstep_tree_source_excluded(j)) {continue;}
+        double dk_open = 0.0;
+        if(P[j].Mass > 0 && TimeBinActive[P[j].TimeBin]) {
+            const integertime ti_j = P[j].integertime_step();
+            const integertime t0_j = P[j].Ti_begstep;
+            const integertime t1_j = P[j].Ti_begstep + ti_j / 2;
+            if(t1_j > t0_j) {dk_open = get_gravkick_factor(t0_j, t1_j, j, 0);}
+        }
+        const double vx = P[j].Vel[0] + dk_open * P[j].GravAccel[0];
+        const double vy = P[j].Vel[1] + dk_open * P[j].GravAccel[1];
+        const double vz = P[j].Vel[2] + dk_open * P[j].GravAccel[2];
+        const double df_j = get_drift_factor(All.Ti_Current, ti_next, j, 0);
+        const double dm = sqrt(vx*vx + vy*vy + vz*vz) * df_j;
+        if(dm > loc_max_ext_disp) {loc_max_ext_disp = dm;}
+    }
+    double glob_max_ext_disp = 0.0;
+    MPI_Allreduce(&loc_max_ext_disp, &glob_max_ext_disp, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
     int loc_t1_ok = 1;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {continue;}
@@ -4661,6 +4865,7 @@ void ml_superstep_before_opening_kick(void)
             P[j].Vel[2] + dk_open * P[j].GravAccel[2]
         };
         const double df_j = get_drift_factor(All.Ti_Current, ti_next, j, 0);
+        const double dx_j_mag = sqrt(vj_drift[0]*vj_drift[0] + vj_drift[1]*vj_drift[1] + vj_drift[2]*vj_drift[2]) * df_j;
         const double disp_x = vj_drift[0] * df_j - vc_drift[0] * df_com;
         const double disp_y = vj_drift[1] * df_j - vc_drift[1] * df_com;
         const double disp_z = vj_drift[2] * df_j - vc_drift[2] * df_com;
@@ -4673,7 +4878,9 @@ void ml_superstep_before_opening_kick(void)
         }
         const double mx = dx + s_star * disp_x, my = dy + s_star * disp_y, mz = dz + s_star * disp_z;
         const double d_lin_min = sqrt(mx*mx + my*my + mz*mz);
-        const double reach_j   = 0.5 * (g_ss_ctx.open_a_cap_glob * df_j * df_j + a_com_bound * df_com * df_com);
+        const double reach_j   = (dx_j_mag + glob_max_ext_disp)
+                               + g_ss_ctx.open_a_cap_glob * df_j * df_j
+                               + 0.5 * a_com_bound * df_com * df_com;
         if(d_lin_min - reach_j < 11.0 * g_ss_ctx.open_r_cut) {loc_t1_ok = 0; break;}
     }
     int glob_t1_ok = 0;
@@ -4707,25 +4914,14 @@ void ml_superstep_before_opening_kick(void)
         g_ss_ctx.force_fresh_walk = 1;
         compute_grav_accelerations();
         g_ss_ctx.force_fresh_walk = 0;
-        /* Assign fresh native opening bins to restored core members at t_k using exact downward bin resolver! */
+        /* Assign fresh native opening bins via shared SSOT gizmo_resolve_step_and_bin_for_particle()! */
         for(int i : g_ss_ctx.member_indices) {
             if(i < 0 || i >= NumPart) {continue;}
             double aphys_loc = 0.0;
             const integertime raw_step = get_timestep(i, &aphys_loc, 0);
-            integertime tmin = TIMEBASE;
-            while(tmin > raw_step && tmin > 1) {tmin >>= 1;}
-            integertime ts = tmin;
-            int bin_n = (ts <= 1) ? 0 : get_timestep_bin(ts);
-            while(bin_n > 1 && !TimeBinActive[bin_n]) {bin_n--;}
-            ts = GET_INTEGERTIME_FROM_TIMEBIN(bin_n);
-            if(All.Ti_Current >= TIMEBASE) {ts = 0; bin_n = 0;}
-            else if((TIMEBASE - All.Ti_Current) < ts) {
-                ts = TIMEBASE - All.Ti_Current;
-                tmin = TIMEBASE;
-                while(tmin > ts && tmin > 1) {tmin >>= 1;}
-                ts = tmin;
-                bin_n = (ts <= 1) ? 0 : get_timestep_bin(ts);
-            }
+            integertime ts = 0;
+            int bin_n = 0;
+            gizmo_resolve_step_and_bin_for_particle(i, raw_step, &ts, &bin_n);
             P[i].TimeBin    = bin_n;
             P[i].Ti_begstep = All.Ti_Current;
             P[i].dt_step    = ts;
@@ -4750,40 +4946,28 @@ void ml_superstep_after_gravity_before_closing_kick(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(!g_ss_modeb_active) {return;}
 
-    /* Case 1: Mode B Atomic Fenced Endpoint Close (Phase E2 at t_1)!
-     * Engine 2 transaction stayed OPEN & FENCED across closing gravity walk so no mandatory
-     * domain decomposition could corrupt the mask/layout. Add replacement monopole, compute
-     * exact paired closing impulse dp_close, then commit atomically through Engine 2 (which
-     * folds dp_close into core velocities, clears the Mode B mask, arms E2 core refresh,
-     * releases the fence, and drains deferred writes!). */
+    /* Case 1: Mode B Paired Endpoint Close — Stage BOTH exterior monopole force AND paired core
+     * reciprocal closing impulse dp_close while STILL FENCED in Engine 2!
+     * do_second_halfstep_kick() runs immediately next to apply the exterior closing kick (skipping
+     * core members via is_closing_suppressed), and ml_superstep_clear_closing_suppression() then
+     * commits atomically via Engine 2 (applying core dp_close + releasing fence + draining writes
+     * strictly AFTER both endpoint impulses have applied!). */
     if(g_ss_ctx.pending_modeb_e2_close) {
-        g_ss_ctx.pending_modeb_e2_close = 0;
         ss_modeb_add_monopole_to_active_exterior();
         double dp_close[3] = {0.0, 0.0, 0.0};
         ss_modeb_pair_exterior_kick(/*is_opening=*/0, dp_close);
         for(int d = 0; d < 3; d++) {g_ss_ctx.pending_dp_close[d] = dp_close[d];}
-        uint64_t gint = 0ULL;
-        const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
-            MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
-        if(po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
-            gizmo_request_controlled_stop(7896, "ml_superstep: fatal recovery in Mode B Phase E2 close",
-                                          __FILE__, __LINE__, __FUNCTION__);
-            gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e2_close");
-            return;
-        }
-        if(po == ML_DEPLOY_POLL_ROLLED_BACK) {
-            /* Rolled back before exterior closing kick: refresh unmasked gravity on active cohort! */
-            reconstruct_timebins();
-            make_list_of_active_particles();
-            TreeReconstructFlag = 1;
-            gpu_step_sidx_invalidate();
-            g_ss_ctx.force_fresh_walk = 1;
-            compute_grav_accelerations();
-            g_ss_ctx.force_fresh_walk = 0;
+        if((int)g_ss_ctx.is_closing_suppressed.size() < NumPart) {
+            g_ss_ctx.is_closing_suppressed.assign((size_t)NumPart, 0u);
         } else {
-            TreeReconstructFlag = 1;
-            gpu_step_sidx_invalidate();
+            std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
         }
+        g_ss_ctx.closing_keys_local = g_ss_ctx.member_keys;
+        for(int i : g_ss_ctx.member_indices) {
+            if(i >= 0 && i < NumPart) {g_ss_ctx.is_closing_suppressed[(size_t)i] = 1u;}
+        }
+        g_ss_ctx.has_closing_supp        = g_ss_ctx.member_indices.empty() ? 0 : 1;
+        g_ss_ctx.has_closing_supp_global = 1;
         return;
     }
 
@@ -4817,25 +5001,12 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         if(r < loc_min_d) {loc_min_d = r;}
         if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[j].Mass * g_ss_ctx.open_r_cut / (r * r * r);}
 
-        /* Predictive remaining-window [t_k, t_1] trajectory check using live (r, v, a) -> catches
-         * outer-halo deflection P2 -> P1 strictly BEFORE P1 crosses 11 R_cut (Rung 3b-i)! */
-        const double vx = P[j].Vel[0] - vc_now[0];
-        const double vy = P[j].Vel[1] - vc_now[1];
-        const double vz = P[j].Vel[2] - vc_now[2];
-        const double ax = P[j].GravAccel[0];
-        const double ay = P[j].GravAccel[1];
-        const double az = P[j].GravAccel[2];
-        double d_min_j = r;
-        if(dt_rem > 0.0) {
-            for(int q = 1; q <= 8; q++) {
-                const double tau = dt_rem * ((double)q / 8.0);
-                const double px = rx + vx * tau + 0.5 * ax * tau * tau;
-                const double py = ry + vy * tau + 0.5 * ay * tau * tau;
-                const double pz = rz + vz * tau + 0.5 * az * tau * tau;
-                const double dp = sqrt(px*px + py*py + pz*pz);
-                if(dp < d_min_j) {d_min_j = dp;}
-            }
-        }
+        /* Exact continuous minimum over remaining window [t_k, t_1] + hyperbolic gravitational focusing
+         * pericenter bound -> catches outer-halo deflections P2 -> P1 strictly BEFORE 11 R_cut! */
+        const double r_rel[3] = {rx, ry, rz};
+        const double v_rel[3] = {P[j].Vel[0] - vc_now[0], P[j].Vel[1] - vc_now[1], P[j].Vel[2] - vc_now[2]};
+        const double a_rel[3] = {P[j].GravAccel[0], P[j].GravAccel[1], P[j].GravAccel[2]};
+        const double d_min_j  = ml_ss_tier2_min_sep_bound(r_rel, v_rel, a_rel, dt_rem, All.G * g_ss_ctx.open_m_core);
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
     }
 
@@ -4922,9 +5093,45 @@ void ml_superstep_close_due_windows(void)
     if((int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {return;}
 
     if(g_ss_ctx.window_is_modeb) {
-        /* Mode B Two-Phase Paired Endpoint Close: keep Engine 2 transaction OPEN & FENCED
-         * across closing gravity walk (protecting against any mandatory domain_Decomposition
-         * in between!) and commit atomically in Phase E2 AFTER pairing dp_close! */
+        /* Mode B Two-Phase Paired Endpoint Close — Phase E1 at t_1 (BEFORE closing gravity walk!):
+         * Advance reaction-advanced COM ledger to t_1 and publish validated endpoint positions x_1
+         * while keeping Engine 2 OPEN & FENCED and Mode B source mask active across the closing walk!
+         * (If a mandatory domain_Decomposition runs before E2, Engine 2 is still fenced and restores
+         * cleanly from snapshot; otherwise E2 pairs BOTH endpoint impulses before release & drain!) */
+        ss_advance_com_ledger(&g_ss_ctx, (int64_t)All.Ti_Current);
+        double dx_rec[3] = {0.0, 0.0, 0.0};
+        if(g_ss_ctx.open_m_core > 0.0) {
+            for(int d = 0; d < 3; d++) {
+                const double x_ball = g_ss_ctx.open_x_com[d] + g_ss_ctx.open_v_com[d] * g_ss_ctx.open_dt_phys;
+                dx_rec[d] = g_ss_ctx.x_rec_base[d] - x_ball;
+            }
+        }
+        int e1_ok_loc = ((int)g_ss_ctx.open_props_local.size() == (int)g_ss_ctx.member_keys.size()) ? 1 : 0;
+        if(e1_ok_loc) {
+            for(size_t k = 0; k < g_ss_ctx.open_props_local.size(); k++) {
+                const int i = g_ss_ctx.open_props_local[k].p_idx;
+                if(i < 0 || i >= NumPart || make_particle_key(i) != g_ss_ctx.member_keys[k]) {
+                    e1_ok_loc = 0;
+                    break;
+                }
+            }
+        }
+        int e1_ok_glob = 0;
+        MPI_Allreduce(&e1_ok_loc, &e1_ok_glob, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!e1_ok_glob) {
+            gizmo_request_controlled_stop(7897, "ml_superstep: Mode B Phase E1 key mismatch",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e1");
+            return;
+        }
+        for(size_t k = 0; k < g_ss_ctx.open_props_local.size(); k++) {
+            const int i = g_ss_ctx.open_props_local[k].p_idx;
+            for(int d = 0; d < 3; d++) {
+                P[i].Pos[d] = g_ss_ctx.open_props_local[k].x1[d] + dx_rec[d];
+            }
+            P[i].Ti_current = All.Ti_Current;
+        }
+        gpu_particles_arena_invalidate();
         g_ss_ctx.pending_modeb_e2_close = 1;
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
@@ -4959,6 +5166,15 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
     }
 #else
     (void)next_topo_epoch;
+#endif
+}
+
+bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_epoch)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    return ml_ss_handle_gravtree_recovery_status(MPI_COMM_WORLD, build_status, next_topo_epoch);
+#else
+    return ml_ss_handle_gravtree_recovery_status(MPI_COMM_WORLD, build_status, next_topo_epoch);
 #endif
 }
 
@@ -5152,16 +5368,21 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_pot_s[s])) {ok = 0;}
         }
         if(!ml_engine_get_published_identity(g_ss_op_secular, 0, id_sec1)) {ok = 0;}
+        MlSsPot3dShells unit_mp{};
+        unit_mp.mp_hash = 0x123456789ABCDEF0ULL;
         double tor_aux[ML_SS_USER_AUX_COUNT] = {0.0};
         ml_ss_encode_identity(id_pot_s[0], &tor_aux[0]);
         ml_ss_encode_identity(id_sec1, &tor_aux[6]);
+        const uint64_t unit_digest = ml_ss_compute_bundle_digest(unit_mp, id_pot_s);
+        ml_ss_encode_u64_pair(unit_digest, tor_aux[46], tor_aux[47]);
         for(int s = 0; s < ML_SS_POT_SHELLS; s++) {tor_aux[48 + s] = (double)id_pot_s[s].generation;}
         if(!pub_op(g_ss_op_torus, 0, 30ULL, 0ULL, tor_aux)) {ok = 0;}
 
         struct CompCtx {
             int op_pot, op_sec;
+            MlSsPot3dShells mp;
             double x[2] = {1.0, 2.0};
-        } cctx{g_ss_op_pot3d, g_ss_op_secular};
+        } cctx{g_ss_op_pot3d, g_ss_op_secular, unit_mp};
         MlDeployGatePolicy pol{};
         pol.k_shadow_passes = 1;
         pol.cooldown_min_steps = 1;
@@ -5180,34 +5401,15 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             CompCtx *c = static_cast<CompCtx *>(v);
             rep = MlDeployProposalReport{};
             const size_t need = (size_t)n * sizeof(double);
-            if(!lease.active || !lease.host_aux || lease.arch.n_aux < 54u || need > cap) {
-                rep.valid = 1; rep.veto_mask = ML_DEPLOY_VETO_LEASE; return true;
-            }
-            MlModelIdentity exp_pot{}, exp_sec{};
-            if(!ml_ss_decode_identity(&lease.host_aux[0], exp_pot) ||
-               !ml_ss_decode_identity(&lease.host_aux[6], exp_sec)) {
-                rep.valid = 1; rep.veto_mask = ML_DEPLOY_VETO_LEASE; return true;
-            }
+            if(need > cap) {rep.valid = 1; rep.veto_mask = ML_DEPLOY_VETO_LEASE; return true;}
             MlModelLease lpot[ML_SS_POT_SHELLS]{};
             MlModelLease lsec{};
-            bool p_ok = ml_engine_acquire_lease_pinned_raw(c->op_pot, 0, nullptr, exp_pot, lpot[0], true);
-            for(int s = 1; s < ML_SS_POT_SHELLS && p_ok; s++) {
-                const uint64_t exp_g = (uint64_t)llround(lease.host_aux[48 + s]);
-                MlModelIdentity ids{};
-                if(!ml_engine_get_published_identity(c->op_pot, s, ids) ||
-                   ids.generation != exp_g || ids.topology_epoch != exp_pot.topology_epoch ||
-                   !ml_engine_acquire_lease_pinned_raw(c->op_pot, s, nullptr, ids, lpot[s], true)) {
-                    p_ok = false;
-                }
-            }
-            const bool s_ok = p_ok && ml_engine_acquire_lease_pinned_raw(c->op_sec, 0, nullptr, exp_sec, lsec, true);
-            if(s_ok) { (void)ml_engine_release_lease_raw(lsec, nullptr); }
-            for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
-                if(lpot[s].active) { (void)ml_engine_release_lease_raw(lpot[s], nullptr); }
-            }
-            if(!p_ok || !s_ok) {
+            /* Calls the EXACT production 6-shell + digest verifier ml_ss_verify_and_pin_6shell_bundle! */
+            if(!ml_ss_verify_and_pin_6shell_bundle(lease, c->mp, c->op_pot, c->op_sec, nullptr, true, lpot, lsec)) {
                 rep.valid = 1; rep.veto_mask = ML_DEPLOY_VETO_LEASE; return true;
             }
+            (void)ml_engine_release_lease_raw(lsec, nullptr);
+            for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {(void)ml_engine_release_lease_raw(lpot[s], nullptr);}
             memcpy(b, c->x, need);
             rep.valid = 1; rep.scratch_bytes_used = need; rep.eval_ms = 0.01;
             return true;
@@ -5444,9 +5646,11 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
         if(ml_superstep_is_modeb_active() || mbctx.apply_calls != 1 || mbctx.led.consumed != 1 ||
            fabs(mbctx.led.dP[0] + p_ext[0]) > 1.0e-15 || fabs(mbctx.state[0] - 1.1) > 1.0e-12) {ok = 0;}
 
-        /* (d-ii & d-iii) Named gravtree recovery statuses (-100 = DOMAIN_REBUILD, -101 = OWNERSHIP_RESTORE):
-         * roll back open window & clear Mode B mask BEFORE decomp with ZERO paired impulses applied! */
-        const int rec_codes[2] = {-100, -101};
+        /* (d-ii & d-iii) Named forcetree.h recovery statuses (FORCE_TREE_NEEDS_DOMAIN_REBUILD=-4,
+         * FORCE_TREE_NEEDS_OWNERSHIP_RESTORE=-2) via shared production dispatcher
+         * ml_ss_handle_gravtree_recovery_status(): roll back open window & clear Mode B mask
+         * BEFORE decomp with ZERO paired impulses applied! */
+        const int rec_codes[2] = {FORCE_TREE_NEEDS_DOMAIN_REBUILD, FORCE_TREE_NEEDS_OWNERSHIP_RESTORE};
         for(int case_rec = 0; case_rec < 2; case_rec++) {
             const uint64_t t_prev = (case_rec == 0) ? topo_a : topo_b;
             const uint64_t t_next = (case_rec == 0) ? topo_b : ml_engine_pack_topology_epoch(12, 0);
@@ -5460,9 +5664,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             mbctx.dp_pending[0] = -0.5;
             const int prev_rest = mbctx.restore_calls;
             const int prev_kicks = mbctx.paired_kicks_applied;
-            if(rec_codes[case_rec] < 0) {
-                if(!ml_deploy_on_topology_change(comm, t_next)) {ok = 0;}
-            }
+            if(!ml_ss_handle_gravtree_recovery_status(comm, rec_codes[case_rec], t_next)) {ok = 0;}
             if(ml_superstep_is_modeb_active() || mbctx.restore_calls != prev_rest + 1 ||
                mbctx.paired_kicks_applied != prev_kicks || mbctx.dp_pending[0] != 0.0 ||
                ml_deploy_active_open_windows() != 0) {ok = 0;}
