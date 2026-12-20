@@ -4878,6 +4878,8 @@ Some quantities are also specific to sink particle particles (Type=5), including
 
 **Sink\_Mass\_Reservoir**: [N]-array (only included if `SINK_ALPHADISK_ACCRETION` is active); the mass in the sub-grid viscous accretion disk (legacy name `BH_Mass_AlphaDisk`).
 
+**Sink\_AccretionDeficit**: [N]-array (HDF5 only, with `SINK_SWALLOWGAS` enabled and `SINK_GRAVCAPTURE_GAS` disabled). The signed difference between accumulated target gas accretion and actual gas swallowing, stored in double precision in code mass units. Reading an older HDF5 snapshot that lacks this field initializes the deficit to zero and emits a warning.
+
 **Sink\_InitialMass**: [N]-array (if `SINK_PARTICLES`): the total particle mass of the sink when it formed (code units).
 
 **Sink\_Specific\_AngMom**: [N,3]-array (only included if `SINK_FOLLOW_ACCRETED_ANGMOM` is set): the specific angular momentum vector of the material accreted by the sink, as a mass-weighted running average, in code units.
