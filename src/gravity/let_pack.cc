@@ -70,6 +70,9 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"             /* TREEBUILD idle window closes before the GPU-capable install */
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 static void let_collect_owned_topleaves(std::vector<int> &out)
 {
@@ -1342,6 +1345,9 @@ static void let_fill_particle_src(int p_idx, moment_particle_src<MyFloat> *src_o
     memset(src_out, 0, sizeof(*src_out));
     moment_particle_src<MyFloat> &src = *src_out;
     src.mass              = pa->GravitatingMass();
+#ifdef ML_SUPERSTEP
+    if(ml_superstep_tree_source_excluded(p_idx)) {src.mass = 0.0;}
+#endif
     src.pos[0] = (double) pa->Pos[0]; src.pos[1] = (double) pa->Pos[1]; src.pos[2] = (double) pa->Pos[2];
     src.vel[0] = (double) pa->Vel[0]; src.vel[1] = (double) pa->Vel[1]; src.vel[2] = (double) pa->Vel[2];
     src.motion_bound      = particle_motion_speed_bound(p_idx, P, CellP);
@@ -5493,6 +5499,9 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
         src.mass = pa_gravitates ? motion.mass_ : 0.0;
 #else
         src.mass = motion.mass_;
+#endif
+#ifdef ML_SUPERSTEP
+        if(ml_superstep_tree_source_excluded(p_idx)) {src.mass = 0.0;}
 #endif
     }
     struct LETNodeWire w;

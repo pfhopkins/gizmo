@@ -18,6 +18,9 @@
 #include "../mesh/mode_b_local_walker.h" /* top-leaf map */
 #include "../mesh/source_reach_map.h"   /* its members re-tested where the bands are raised */
 #include "../system/mpi_allgatherv_chunked.h"
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 /* GPU replacement for force_update_tree. */
 extern "C" void gpu_force_update_tree(void);
@@ -226,6 +229,9 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
             const int i = ActiveParticleList[idx];
             Vec3<MyDouble> dp = P[i].dp;
             P[i].dp = {};
+#ifdef ML_SUPERSTEP
+            if(ml_superstep_tree_source_excluded(i)) {continue;}
+#endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
             double lum[N_RT_FREQ_BINS];
             Vec3<MyDouble> rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};
@@ -408,6 +414,9 @@ static inline void force_soa_mark_kick(int no, MyFloat vmax_aos)
 
 void force_kick_node(int i, Vec3<MyDouble>& dp)
 {
+#ifdef ML_SUPERSTEP
+    if(ml_superstep_tree_source_excluded(i)) {return;}
+#endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
     double lum[N_RT_FREQ_BINS];
     Vec3<MyDouble> rt_source_lum_dp = rt_get_source_luminosity(i, -1, lum, P, CellP) ? dp : Vec3<MyDouble>{};

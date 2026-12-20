@@ -233,6 +233,9 @@ void run(void)
 #ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_apply_closing_com_kick();
 #endif
+#ifdef ML_SUPERSTEP
+        ml_superstep_after_gravity_before_closing_kick();
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
         compute_transport_subcycle_count();
@@ -426,6 +429,9 @@ void run(void)
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
         HermiteOnlyFlag = 0;
 #endif
+#ifdef ML_SUPERSTEP
+        ml_superstep_before_opening_kick();
+#endif
         do_first_halfstep_kick();	/* half-step kick at beginning of timestep for synchronous particles */
 #ifdef ML_NEURAL_POTENTIAL
         /* Synchronized all-rank publication boundary bound to authoritative ghost_exchange topology epoch:
@@ -538,7 +544,15 @@ void run(void)
         if(DomainExtentOutgrownLocal) {DomainReconstructFlag = 2;}
         MPI_Allreduce(MPI_IN_PLACE, &DomainReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(DomainReconstructFlag == 2 && ThisTask == 0) {printf("Domain: a particle has drifted outside the extent the domain was built on; doing a full decomposition.\n"); fflush(stdout);}
-        const int domain_cadence_reached = (GlobNumForceUpdate > All.DomainBuild_ActiveFraction * All.TotNumPart);
+        int domain_cadence_reached = (GlobNumForceUpdate > All.DomainBuild_ActiveFraction * All.TotNumPart);
+#ifdef ML_SUPERSTEP
+        if(domain_cadence_reached && !DomainReconstructFlag && ml_superstep_is_modeb_active()) {
+            /* Defer optional cadence-only domain load-rebalance until Mode B window close t_1;
+             * rebuild the masked gravity tree cleanly on the standing decomposition instead. */
+            domain_cadence_reached = 0;
+            TreeReconstructFlag = 1;
+        }
+#endif
 #ifdef RANDOMIZE_GRAVTREE
         /* The randomization is a change of the domain frame: it moves DomainCorner and DomainLen,
          * and DomainFac with them, and those are what turn a position into a Peano key and place
@@ -686,6 +700,9 @@ void run(void)
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 #ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_apply_closing_com_kick();
+#endif
+#ifdef ML_SUPERSTEP
+        ml_superstep_after_gravity_before_closing_kick();
 #endif
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE

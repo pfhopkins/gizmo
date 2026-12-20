@@ -53,6 +53,9 @@
 #include "ags_functions.h"                /* particle_radius_drifts_with_divergence_P */
 #include "../mesh/nlr_radius_policy.h"    /* force_hmax_per_type_radius */
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 
 /* Atomic max for MyFloat via 64-bit CAS (MyFloat = double in GIZMO typedefs). */
@@ -537,6 +540,9 @@ extern "C" void gpu_force_update_tree(void)
 #endif
 
         /* Stage 2: GPU kick kernel — per-active-particle Father-chain walk. */
+#ifdef ML_SUPERSTEP
+        const uint8_t *ss_mask_dev = ml_superstep_tree_source_mask_device();
+#endif
         Kokkos::parallel_for("gpu_force_kick", num_active,
             KOKKOS_LAMBDA(const int idx) {
                 const int i = active_dev[idx];
@@ -544,6 +550,9 @@ extern "C" void gpu_force_update_tree(void)
                 /* Read and zero P[i].dp (the arena is P itself on every build). */
                 Vec3<MyDouble> dp = Pp[i].dp;
                 Pp[i].dp = Vec3<MyDouble>{};
+#ifdef ML_SUPERSTEP
+                if(ss_mask_dev && ss_mask_dev[i]) {return;}
+#endif
 
                 /* How fast this particle can now move, for the ancestors' widening bound. */
                 const MyFloat vmax = (MyFloat) particle_motion_speed_bound(i, Pp, Cp);

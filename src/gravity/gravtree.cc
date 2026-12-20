@@ -23,6 +23,9 @@
 #include "../ml/ml_engine.h"
 #include "../ml/ml_deploy_engine.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #include "gpu_topology_finalize.h"   /* gpu_tree_alloc_bytes: the Hermite ghost table is SharedSpace */
 #include <vector>
 #include <algorithm>
@@ -307,20 +310,27 @@ void gravity_tree(void)
         PRINT_STATUS("Tree construction initiated (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
         cpu_charge(CPU_MISC, measure_time());
         move_particles(All.Ti_Current);
-#ifdef ML_NEURAL_POTENTIAL
-        if(ml_deploy_active_open_windows() > 0)
-        {
-            long long ml_dc = 0, ml_rr = 0;
-            ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
-            if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_dc, ml_rr + 1)))
-            {
-                gizmo_request_controlled_stop(7890, "gravtree: ml_deploy_on_topology_change fatal recovery before rearrange",
-                                              __FILE__, __LINE__, __FUNCTION__);
-                gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_rearrange");
-            }
-        }
+        bool skip_ml_rearrange = false;
+#ifdef ML_SUPERSTEP
+        skip_ml_rearrange = ml_superstep_skip_rearrange_in_gravtree();
 #endif
-        rearrange_particle_sequence(1);   /* the tree is rebuilt just below */
+        if(!skip_ml_rearrange)
+        {
+#ifdef ML_NEURAL_POTENTIAL
+            if(ml_deploy_active_open_windows() > 0)
+            {
+                long long ml_dc = 0, ml_rr = 0;
+                ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_dc, ml_rr + 1)))
+                {
+                    gizmo_request_controlled_stop(7890, "gravtree: ml_deploy_on_topology_change fatal recovery before rearrange",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_rearrange");
+                }
+            }
+#endif
+            rearrange_particle_sequence(1);   /* the tree is rebuilt just below */
+        }
         refresh_old_acceleration_for_tree_opening();
         gizmo_exit_bad_stop_if_requested("gravtree:before_treebuild"); cpu_charge(CPU_DRIFT, measure_time()); /* sync before we do the treebuild */
         int build_status = force_treebuild_gravity();

@@ -21,6 +21,9 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #include "force_node_drift_sync.h"   /* tree_node_bring_current: the walks' lazy node drift */
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
@@ -3309,6 +3312,9 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                     r2 = dr.norm_sq();
                     mass = P[no].GravitatingMass();
+#ifdef ML_SUPERSTEP
+                    if(ml_superstep_tree_source_excluded(no)) {mass = 0.0;}
+#endif
 
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
                     r_source = grav_spherical_symmetry_r_from_center(src_pos[0],src_pos[1],src_pos[2],center[0],center[1],center[2]);
@@ -4150,6 +4156,9 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
 
                 dr = P[no].Pos - pos;
                 mass = P[no].GravitatingMass();
+#ifdef ML_SUPERSTEP
+                if(ml_superstep_tree_source_excluded(no)) {mass = 0.0;}
+#endif
             }
             else            /* we have an  internal node */
             {
@@ -4401,6 +4410,9 @@ int subfind_force_treeevaluate_potential(int target)
             dy = P[no].Pos[1] - pos_y;
             dz = P[no].Pos[2] - pos_z;
             mass = P[no].GravitatingMass();
+#ifdef ML_SUPERSTEP
+            if(ml_superstep_tree_source_excluded(no)) {mass = 0.0;}
+#endif
         }
         else
         {

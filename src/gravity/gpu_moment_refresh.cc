@@ -73,6 +73,9 @@
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "gravtree_moment_kernel.h"
 #include "gravtree_moment_sources.h" /* shared host-only per-particle source-input physics gates (SSOT) */
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 #ifdef RT_USE_GRAVTREE
 #include "../radiation/rt_functions.h"
@@ -951,6 +954,9 @@ extern "C" int gpu_moment_refresh(int active_root_node)
                                  tree_base, tree_base + n);
 
         /* ---------------- Kernel 3: particle pass -------------------------- */
+#ifdef ML_SUPERSTEP
+        const uint8_t *ss_mask_dev = ml_superstep_tree_source_mask_device();
+#endif
         Kokkos::parallel_for(g_lbl_mr_part_accum, N, KOKKOS_LAMBDA(int i) {
         int f = fmirror[i];
         if(f < tree_base || f >= tree_base + n) {return;}
@@ -962,6 +968,9 @@ extern "C" int gpu_moment_refresh(int active_root_node)
          * formulas live in moment_source_from_particle. */
         moment_particle_src<MyGravFloat> ps = {};
         ps.mass = pa->GravitatingMass();
+#ifdef ML_SUPERSTEP
+        if(ss_mask_dev && ss_mask_dev[i]) {ps.mass = 0.0;}
+#endif
         for(int kk = 0; kk < 3; kk++) {ps.pos[kk] = pa->Pos[kk]; ps.vel[kk] = pa->Vel[kk];}
         ps.motion_bound      = particle_motion_speed_bound(i, P_dev, CellP_dev);
         ps.type              = (int) pa->Type;

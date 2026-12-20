@@ -28,6 +28,9 @@
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 /* This TU alone exposes the device-callable gravtree source-payload helpers
@@ -894,6 +897,9 @@ struct gpu_grav_walk_ctx_t {
     struct extNODE *Extnodes;   /* the node arrays (shifted like Nodes), read only for the pending momenta of a kicked node */
     struct DriftKickTableView tables;   /* the drift/kick factors a prediction reads */
     struct gpu_grav_time_fault_t *time_fault;   /* sources found ahead of the walk time (see its definition) */
+#ifdef ML_SUPERSTEP
+    const uint8_t *ss_mask_dev;   /* Mode B tree-only source mask (NULL when Mode B is inactive) */
+#endif
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
     int is_first_step;   /* hybrid opening: relative criterion applies only after step 0 */
 #endif
@@ -1265,13 +1271,15 @@ gpu_grav_member_inputs_init(const gpu_grav_walk_ctx_t &ctx, int target, gpu_grav
 struct gpu_grav_particle_now_t { Vec3<double> pos, vel; double mass; };   /* what a walk keeps of a particle source */
 static KOKKOS_INLINE_FUNCTION gpu_grav_particle_now_t
 gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *CellP_dev, int no, integertime ti,
-                            const struct DriftKickTableView &tables, struct gpu_grav_time_fault_t *time_fault)
+                            const struct DriftKickTableView &tables, struct gpu_grav_time_fault_t *time_fault,
+                            const uint8_t *ss_mask_dev = nullptr)
 {
     gpu_grav_particle_now_t out;
     const integertime ti_source = P_dev[no].Ti_current;
     if(ti_source >= ti) {   /* read as stored, without building the predictor (which also loads the cell under MFV) */
         if(ti_source > ti && time_fault) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
         out.pos = P_dev[no].Pos; out.vel = P_dev[no].Vel; out.mass = P_dev[no].GravitatingMass();
+        if(ss_mask_dev && ss_mask_dev[no]) {out.mass = 0.0;}
         return out;
     }
     struct particle_motion_prediction motion(P_dev, CellP_dev, no);
@@ -1283,6 +1291,7 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
 #else
     out.mass = motion.mass_;
 #endif
+    if(ss_mask_dev && ss_mask_dev[no]) {out.mass = 0.0;}
     return out;
 }
 
@@ -1675,7 +1684,12 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     }
 #endif
     if(!leaf_pack_used) {
-        const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault);
+        const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(
+            P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault
+#ifdef ML_SUPERSTEP
+            , ctx.ss_mask_dev
+#endif
+        );
         src_pos = motion.pos;
         src_vel = motion.vel;   /* unconditional, mirroring forcetree.cc: the sink-proximity block reads it under SINK_CALC_DISTANCES, which several flags reach without the jerk or dynamical-friction terms */
         src_mass_val = motion.mass;
@@ -3586,6 +3600,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     ctx.maxNodes = maxNodes_snap; ctx.maxForeignNodes = maxForeignNodes_snap;
     ctx.P_dev = P_dev; ctx.CellP_dev = CellP_dev; ctx.ti = ti_curr_host; ctx.tree_soa = soa_snap;
     ctx.Extnodes = Extnodes; ctx.tables = tables_snap; ctx.time_fault = time_fault;
+#ifdef ML_SUPERSTEP
+    ctx.ss_mask_dev = ml_superstep_tree_source_mask_device();
+#endif
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
     ctx.is_first_step = is_first_step_snap;
 #endif
@@ -3908,10 +3925,18 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             const int n_lp = NumPart;
             const integertime ti_lp = ctx.ti;
             const struct DriftKickTableView tables_lp = ctx.tables;
+#ifdef ML_SUPERSTEP
+            const uint8_t *ss_mask_lp = ctx.ss_mask_dev;
+#endif
             Kokkos::parallel_for("grav_fill_leaf_pack", Kokkos::RangePolicy<>(0, n_lp),
                 KOKKOS_LAMBDA(const int p) {
                     gpu_grav_leaf_pack_t lp{};
-                    const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, CellP_dev, p, ti_lp, tables_lp, nullptr);
+                    const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(
+                        P_dev, CellP_dev, p, ti_lp, tables_lp, nullptr
+#ifdef ML_SUPERSTEP
+                        , ss_mask_lp
+#endif
+                    );
                     lp.pos[0] = motion.pos[0];
                     lp.pos[1] = motion.pos[1];
                     lp.pos[2] = motion.pos[2];
