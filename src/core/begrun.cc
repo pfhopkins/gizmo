@@ -20,6 +20,10 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #endif
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+/* Startup-local Epoch 1 smoke mode parameter (kept outside struct All so binary restart layout is unchanged). */
+static int g_ml_smoke_mode_param = 1;
+#endif
 
 
 /*! \file begrun.c
@@ -332,7 +336,7 @@ void begrun(void)
                                     __FILE__, __LINE__, __FUNCTION__);
     }
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
-  ml_engine_smoke_set_mode(All.MLSmokeMode);
+  ml_engine_smoke_set_mode(g_ml_smoke_mode_param);
   if(!ml_engine_smoke_register_operators(MPI_COMM_WORLD))
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register Epoch 1 smoke ML_ENGINE operators",
@@ -490,9 +494,6 @@ void begrun(void)
         All.NumFilesPerSnapshot = all.NumFilesPerSnapshot;
         All.NumFilesWrittenInParallel = all.NumFilesWrittenInParallel;
         All.TreeRebuild_ActiveFraction = all.TreeRebuild_ActiveFraction;
-#ifdef ML_ENGINE_IDLE_SMOKE_TEST
-        All.MLSmokeMode = all.MLSmokeMode;
-#endif
         All.DomainBuild_ActiveFraction = all.DomainBuild_ActiveFraction;
 #ifdef MHD_MODIFIED_GRADIENT
         All.ActiveFractionForMGSweep = all.ActiveFractionForMGSweep;
@@ -1815,7 +1816,7 @@ void read_parameter_file(char *fname)
 
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
       strcpy(tag[nt], "MLSmokeMode");
-      addr[nt] = &All.MLSmokeMode;
+      addr[nt] = &g_ml_smoke_mode_param;
       id[nt++] = INT;
 #endif
 
@@ -3486,7 +3487,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("DomainBuild_ActiveFraction",tag[i])==0) {*((double *)addr[i])=0.05; printf("Tag %s (%s) not set in parameter file: defaulting to guess that we should re-decompose whenever 5 percent of the system is active. But this should be adjusted manually for performance and accuracy in most cases (=%g) \n",tag[i],alternate_tag[i],All.DomainBuild_ActiveFraction); continue;}
                 if(strcmp("TreeRebuild_ActiveFraction",tag[i])==0) {*((double *)addr[i])=All.DomainBuild_ActiveFraction; printf("Tag %s (%s) not set in parameter file: defaulting to rebuild the gravity tree on the same active fraction the domain is decomposed on (=%g). A decomposition always brings a new tree with it, so a larger value here has no effect; a smaller one rebuilds the tree on steps that keep the existing decomposition. \n",tag[i],alternate_tag[i],All.TreeRebuild_ActiveFraction); continue;}
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
-                if(strcmp("MLSmokeMode",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to active guarded Epoch 1 smoke training (=%d; 0=idle, 1=active, 2=forced interference) \n",tag[i],alternate_tag[i],All.MLSmokeMode); continue;}
+                if(strcmp("MLSmokeMode",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to active guarded Epoch 1 smoke training (=%d; 0=idle, 1=active, 2=forced interference) \n",tag[i],alternate_tag[i],g_ml_smoke_mode_param); continue;}
 #endif
 #ifdef MHD_MODIFIED_GRADIENT
                 if(strcmp("ActiveFractionForMGSweep",tag[i])==0) {*((double *)addr[i])=DMIN(All.TreeRebuild_ActiveFraction, All.DomainBuild_ActiveFraction); printf("Tag %s (%s) not set in parameter file: defaulting to run the MG global solve on steps where at least the fraction of gas is active at which the tree or domain is rebuilt (=%g, the smaller of TreeRebuild_ActiveFraction=%g and DomainBuild_ActiveFraction=%g), i.e. when the step already does work over every element; on smaller steps the retained MG correction plus the local CG correction is used. Set 0 to solve on every step with active gas (much more expensive with a deep timestep hierarchy). \n",tag[i],alternate_tag[i],All.ActiveFractionForMGSweep,All.TreeRebuild_ActiveFraction,All.DomainBuild_ActiveFraction); continue;}
@@ -3731,6 +3732,9 @@ void read_parameter_file(char *fname)
 
     /* now communicate the relevant parameters to the other processes */
     MPI_Bcast(&All, sizeof(struct global_data_all_processes), MPI_BYTE, 0, MPI_COMM_WORLD);
+#ifdef ML_ENGINE_IDLE_SMOKE_TEST
+    MPI_Bcast(&g_ml_smoke_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
+#endif
 #ifdef CHIMES
     if(ThisTask == 0)
     {

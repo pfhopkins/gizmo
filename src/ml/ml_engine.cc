@@ -4410,37 +4410,82 @@ static void ml_dag_owner_refused(MlDagSlot &ds, int gslot)
     g_stat_split_step_discards++;
 }
 
-/* Read-only precheck before querying foreground stream idleness: returns false ONLY when zero ready slots
- * can launch AND zero ready slots would update any scheduler counter (cost_refusals, freeze_defers,
- * owner_refusals). Guarantees zero behavioral drift on busy streams while skipping driver stream queries on
- * short windows where no ready work can fit. */
-static bool ml_dag_needs_primary_idle_check(int phase_id, double half_avail_ms, double q_budget_ms,
-                                            double q_hard_ms, int bg_teams, bool &any_ready_out)
+struct MlDagSlotAdmission
+{
+    bool ready                  = false;
+    bool can_launch             = false;
+    bool mutates_cost_refusals  = false;
+    bool mutates_owner_refusals = false;
+    bool mutates_freeze_defers  = false;
+    bool geo_update             = false;
+    int  stage                  = -1;
+    int  q_steps                = 1;
+    int  rows                   = 0;
+    int  geo_rows               = 0;
+    int  geo_teams              = 0;
+};
+
+/* Single-source-of-truth read-only admission evaluation for slot s, shared by both the
+ * pre-idle-query skip check and the post-idle-query selection loop so pricing rules and
+ * counter-mutation triggers can never drift apart. */
+static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool check_budget,
+                                                     bool force_interfere, bool is_explicit,
+                                                     bool cold_phase_or_est,
+                                                     double half_avail_ms, double q_budget_ms,
+                                                     double q_hard_ms, int bg_teams)
 {
     constexpr double ML_ENGINE_HARD_QUANTUM_CAP_MS = 0.20;
     constexpr double ML_TRAIN_UPDATE_RESERVE_MS    = 0.02;
-    any_ready_out = false;
-    for(int s = 0; s < g_gen_slots_alloc; s++) {
-        const MlDagSlot &cand = g_dag_slots[s];
-        const int stg = ml_dag_next_ready_stage(cand);
-        if(stg < 0) {continue;}
-        const MlGenericSlotState &gst = g_gen_slots[s];
-        if(cand.active_req.local_only == 0 && stg == ML_DAG_TRAIN_QUANTUM &&
-           cand.steps_done == 0 && gst.has_staged_publish) {continue;}
-        if(stg == ML_DAG_VALIDATE && g_dag_val_owner_gslot >= 0 && g_dag_val_owner_gslot != s) {continue;}
-        int local_step_rows = cand.step_rows;
-        if(stg == ML_DAG_TRAIN_QUANTUM) {
-            if(g_dag_train_owner_gslot >= 0 && g_dag_train_owner_gslot != s) {continue;}
-            if(cand.rows_done == 0 && (local_step_rows <= 0 || cand.geo_teams_limit != bg_teams)) {
-                MlOperatorSpec csp{};
-                if(!ml_engine_get_operator_spec(cand.op_id, csp)) {continue;}
-                MlTrainGeometry cg{};
-                ml_train_step_geometry(csp.arch, gst.frozen_meta.n_train, bg_teams, cg);
-                local_step_rows = cg.rows;
-            }
+    MlDagSlotAdmission res{};
+    const MlDagSlot &cand = g_dag_slots[s];
+    const int stg = ml_dag_next_ready_stage(cand);
+    if(stg < 0) {return res;}
+    const MlGenericSlotState &gst = g_gen_slots[s];
+    /* For collective-publish operators (local_only==0), keep a same-slot coalesced successor's
+     * first TRAIN_QUANTUM queued until collective publish resolves the staged predecessor so
+     * warm-start sees the newly committed generation and optimizer state. Local-only operators
+     * commit privately with zero collective wait and never stall here! */
+    if(cand.active_req.local_only == 0 && stg == ML_DAG_TRAIN_QUANTUM &&
+       cand.steps_done == 0 && gst.has_staged_publish) {return res;}
+    /* Exclusive ownership of shared holdout error buffer g_gen_h_dag_hold_errs across multi-chunk VALIDATE:
+     * once a slot starts chunked VALIDATE, hold other slots' VALIDATE until the owner finishes or fails. */
+    if(stg == ML_DAG_VALIDATE && g_dag_val_owner_gslot >= 0 && g_dag_val_owner_gslot != s) {return res;}
+    int local_step_rows = cand.step_rows;
+    if(stg == ML_DAG_TRAIN_QUANTUM) {
+        /* A split step owns the shared per-team gradient rows until its optimizer update. */
+        if(g_dag_train_owner_gslot >= 0 && g_dag_train_owner_gslot != s) {return res;}
+        /* Geometry for this dispatch's team limit; pinned only once a partial step has launched. */
+        if(cand.rows_done == 0 && (local_step_rows <= 0 || cand.geo_teams_limit != bg_teams)) {
+            MlOperatorSpec csp{};
+            if(!ml_engine_get_operator_spec(cand.op_id, csp)) {return res;}
+            MlTrainGeometry cg{};
+            ml_train_step_geometry(csp.arch, gst.frozen_meta.n_train, bg_teams, cg);
+            local_step_rows = cg.rows;
+            res.geo_update  = true;
+            res.geo_rows    = cg.rows;
+            res.geo_teams   = cg.n_teams;
         }
-        any_ready_out = true;
+    }
+
+    res.ready = true;
+    res.stage = stg;
+    int cand_rows = 0;
+    int cand_q_steps = (stg == ML_DAG_VALIDATE)
+                     ? std::max(1, gst.frozen_meta.n_hold - cand.val_done)
+                     : std::min(std::max(1, cand.active_req.total_steps - cand.steps_done),
+                                std::max(1, cand.active_req.quantum_steps));
+    if(force_interfere && !is_explicit && stg == ML_DAG_TRAIN_QUANTUM) {
+        cand_q_steps = std::min(std::max(1, cand.active_req.total_steps - cand.steps_done), 256);
+    }
+
+    if(check_budget) {
         if(stg == ML_DAG_TRAIN_QUANTUM) {
+            /* Whole steps (priced from this slot's whole-step cost, else the global estimate) pack under
+             * ML_ENGINE_TARGET_QUANTUM_MS (100 us), or one whole step if it fits the 200 us hard cap.
+             * Otherwise the step is split into chunks of ML_TRAIN_ROW_BLOCK-row blocks priced from this
+             * slot's measured per-row cost (launch overhead included), plus a reserve for the optimizer
+             * update on the chunk that ends the step. A slot refused on cost 64 times in a row drops its
+             * estimates and recalibrates. Steps of one block keep the whole-step rules. */
             const double fixed_ms  = g_dag_stats.est_fixed_ms;
             const bool   slot_meas = (cand.est_step_ms > 0.0);
             const double est_step  = slot_meas ? cand.est_step_ms : g_dag_stats.est_step_ms;
@@ -4451,45 +4496,117 @@ static bool ml_dag_needs_primary_idle_check(int phase_id, double half_avail_ms, 
                 int fit_steps = (est_step > 1.0e-6 && q_budget_ms - fixed_ms > 0.0)
                               ? (int)floor((q_budget_ms - fixed_ms) / est_step) : 0;
                 if(fit_steps < 1 && fixed_ms + est_step <= q_hard_ms) {fit_steps = 1;}
-                if(fit_steps >= 1) {whole = true;}
+                if(fit_steps >= 1) {
+                    cand_q_steps = std::min(cand_q_steps, cold_phase_or_est ? 1 : fit_steps);
+                    whole = true;
+                }
             } else if(cand.rows_done == 0 && cand.est_row_ms > 0.0 &&
                       cand.est_row_ms * (double)rows + ML_TRAIN_UPDATE_RESERVE_MS <= q_hard_ms) {
+                cand_q_steps = 1;
                 whole = true;
             }
             if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 && q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                cand_q_steps = 1;
                 whole = true;
             }
-            if(whole) {return true;}
-            if(!multi_blk) {
-                if(slot_meas && fixed_ms + est_step > ML_ENGINE_HARD_QUANTUM_CAP_MS) {return true;} /* mutates cost_refusals */
-                continue;
+            if(!whole && !multi_blk) {
+                if(slot_meas && fixed_ms + est_step > ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                    res.mutates_cost_refusals = true;
+                }
+                return res;
             }
-            const int  rem_rows = rows - cand.rows_done;
-            const int  min_rows = std::min(rem_rows, ML_TRAIN_ROW_BLOCK);
-            const bool row_meas = (cand.est_row_ms > 0.0);
-            const double min_cost = cand.est_row_ms * (double)min_rows
-                                  + ((min_rows >= rem_rows) ? ML_TRAIN_UPDATE_RESERVE_MS : 0.0);
-            if(row_meas) {
-                if(min_cost <= q_hard_ms) {return true;}
-                if(min_cost > ML_ENGINE_HARD_QUANTUM_CAP_MS) {return true;} /* mutates cost_refusals */
-            } else if(q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
-                return true;
+            if(!whole) {
+                const int  rem_rows = rows - cand.rows_done;
+                const int  min_rows = std::min(rem_rows, ML_TRAIN_ROW_BLOCK);
+                const bool row_meas = (cand.est_row_ms > 0.0);
+                auto chunk_cost = [&](int r) -> double {
+                    return cand.est_row_ms * (double)r + ((r >= rem_rows) ? ML_TRAIN_UPDATE_RESERVE_MS : 0.0);
+                };
+                int chunk_rows = 0;
+                if(row_meas) {
+                    int r = std::min(rem_rows, (int)floor(q_budget_ms / cand.est_row_ms));
+                    if(r < rem_rows) {r = (r / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK;}
+                    while(r > 0 && chunk_cost(r) > q_budget_ms) {
+                        r = (r >= rem_rows && rem_rows % ML_TRAIN_ROW_BLOCK) ? (rem_rows / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK
+                                                                             : r - ML_TRAIN_ROW_BLOCK;
+                    }
+                    chunk_rows = (r >= min_rows) ? r : ((chunk_cost(min_rows) <= q_hard_ms) ? min_rows : 0);
+                } else if(q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                    chunk_rows = min_rows;
+                }
+                if(chunk_rows < min_rows) {
+                    if(row_meas && chunk_cost(min_rows) > ML_ENGINE_HARD_QUANTUM_CAP_MS) {
+                        res.mutates_cost_refusals = true;
+                    }
+                    if(cand.rows_done > 0) {
+                        res.mutates_owner_refusals = true;
+                    }
+                    return res;
+                }
+                if(cold_phase_or_est || !row_meas) {chunk_rows = min_rows;}
+                cand_q_steps = 1;
+                cand_rows    = chunk_rows;
+                if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;}
             }
-            if(g_dag_train_owner_gslot == s) {return true;} /* ml_dag_owner_refused mutates owner_refusals */
         } else if(stg == ML_DAG_FREEZE) {
-            if(phase_id != ML_IDLE_PHASE_TREEWAIT && cand.freeze_defers < 64) {return true;} /* mutates freeze_defers */
+            if(phase_id != ML_IDLE_PHASE_TREEWAIT && cand.freeze_defers < 64) {
+                res.mutates_freeze_defers = true;
+                return res;
+            }
             constexpr double ML_ENGINE_FREEZE_CAP_MS = 0.50;
             const double freeze_ms = g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n);
-            if(std::min(ML_ENGINE_FREEZE_CAP_MS, half_avail_ms) >= freeze_ms) {return true;}
+            const double freeze_budget_ms = std::min(ML_ENGINE_FREEZE_CAP_MS, half_avail_ms);
+            if(freeze_budget_ms < freeze_ms) {return res;}
         } else if(stg == ML_DAG_VALIDATE) {
-            constexpr int    ML_VAL_MIN_CHUNK   = 64;
-            constexpr double ML_VAL_PER_ITEM_MS = 0.00012;
+            constexpr int    ML_VAL_MAX_CHUNK    = 512;
+            constexpr int    ML_VAL_MIN_CHUNK    = 64;
+            constexpr double ML_VAL_PER_ITEM_MS  = 0.00012;
             const int rem_hold = std::max(0, gst.frozen_meta.n_hold - cand.val_done);
-            if(rem_hold <= 0) {continue;}
+            if(rem_hold <= 0) {return res;}
+            const double val_budget_items = q_budget_ms - g_dag_stats.est_fixed_ms;
+            int fit_items = (val_budget_items > 0.0) ? (int)floor(val_budget_items / ML_VAL_PER_ITEM_MS) : 0;
             const int min_need = std::min(rem_hold, ML_VAL_MIN_CHUNK);
-            if(g_dag_stats.est_fixed_ms + ML_VAL_PER_ITEM_MS * (double)min_need <= q_hard_ms) {return true;}
+            if(fit_items < min_need) {
+                if((g_dag_stats.est_fixed_ms + ML_VAL_PER_ITEM_MS * (double)min_need) <= q_hard_ms) {
+                    fit_items = min_need;
+                } else {
+                    return res;
+                }
+            }
+            cand_q_steps = std::min(rem_hold, std::min(ML_VAL_MAX_CHUNK, fit_items));
         } else { /* ML_DAG_PUBLISH */
-            if(q_budget_ms >= g_dag_stats.est_fixed_ms) {return true;}
+            if(q_budget_ms < g_dag_stats.est_fixed_ms) {return res;}
+        }
+    }
+    if(stg == ML_DAG_TRAIN_QUANTUM && !check_budget && cand.rows_done > 0) {
+        cand_q_steps = 1;
+        cand_rows    = cand.step_rows - cand.rows_done;
+    }
+    res.can_launch = true;
+    res.q_steps    = cand_q_steps;
+    res.rows       = cand_rows;
+    return res;
+}
+
+/* Read-only precheck before querying foreground stream idleness: returns false ONLY when zero ready slots
+ * can launch AND zero ready slots would mutate per-slot scheduler counters (cost_refusals, freeze_defers,
+ * owner_refusals). On such ineligible short windows, skipping the stream query avoids CUDA/HIP driver calls
+ * and attributes the skip to budget_skips rather than primary_busy_skips. */
+static bool ml_dag_needs_primary_idle_check(int phase_id, bool force_interfere, bool is_explicit,
+                                            bool cold_phase_or_est, double half_avail_ms,
+                                            double q_budget_ms, double q_hard_ms, int bg_teams,
+                                            bool &any_ready_out)
+{
+    any_ready_out = false;
+    for(int s = 0; s < g_gen_slots_alloc; s++) {
+        const MlDagSlotAdmission adm = ml_dag_eval_slot_admission(
+            s, phase_id, true, force_interfere, is_explicit, cold_phase_or_est,
+            half_avail_ms, q_budget_ms, q_hard_ms, bg_teams);
+        if(!adm.ready) {continue;}
+        any_ready_out = true;
+        if(adm.can_launch || adm.mutates_cost_refusals ||
+           adm.mutates_owner_refusals || adm.mutates_freeze_defers) {
+            return true;
         }
     }
     return false;
@@ -4551,7 +4668,8 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #endif
     if(check_budget) {
         bool any_ready_pre = false;
-        if(!ml_dag_needs_primary_idle_check(phase_id, half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, any_ready_pre)) {
+        if(!ml_dag_needs_primary_idle_check(phase_id, force_interfere, is_explicit, cold_phase_or_est,
+                                            half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, any_ready_pre)) {
             if(any_ready_pre) {g_stat_budget_skips++;}
             return false;
         }
@@ -4576,184 +4694,34 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     int best_rows = 0;
     double best_score = -1.0e30;
     for(int s = 0; s < g_gen_slots_alloc; s++) {
-        const int stg = ml_dag_next_ready_stage(g_dag_slots[s]);
-        if(stg < 0) {continue;}
+        const MlDagSlotAdmission adm = ml_dag_eval_slot_admission(
+            s, phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
+            half_avail_ms, q_budget_ms, q_hard_ms, bg_teams);
+        if(!adm.ready) {continue;}
         MlDagSlot &cand = g_dag_slots[s];
-        const MlGenericSlotState &gst = g_gen_slots[s];
-        /* For collective-publish operators (local_only==0), keep a same-slot coalesced successor's
-         * first TRAIN_QUANTUM queued until collective publish resolves the staged predecessor so
-         * warm-start sees the newly committed generation and optimizer state. Local-only operators
-         * commit privately with zero collective wait and never stall here! */
-        if(cand.active_req.local_only == 0 && stg == ML_DAG_TRAIN_QUANTUM &&
-           cand.steps_done == 0 && gst.has_staged_publish) {continue;}
-        /* Exclusive ownership of shared holdout error buffer g_gen_h_dag_hold_errs across multi-chunk VALIDATE:
-         * once a slot starts chunked VALIDATE, hold other slots' VALIDATE until the owner finishes or fails. */
-        if(stg == ML_DAG_VALIDATE && g_dag_val_owner_gslot >= 0 && g_dag_val_owner_gslot != s) {continue;}
-        int cand_rows = 0; /* > 0: TRAIN chunk of a split optimizer step (rows of the pinned geometry) */
-        if(stg == ML_DAG_TRAIN_QUANTUM) {
-            /* A split step owns the shared per-team gradient rows until its optimizer update. */
-            if(g_dag_train_owner_gslot >= 0 && g_dag_train_owner_gslot != s) {continue;}
-            /* Geometry for this dispatch's team limit; pinned only once a partial step has launched. */
-            if(cand.rows_done == 0 && (cand.step_rows <= 0 || cand.geo_teams_limit != bg_teams)) {
-                MlOperatorSpec csp{};
-                if(!ml_engine_get_operator_spec(cand.op_id, csp)) {continue;}
-                MlTrainGeometry cg{};
-                ml_train_step_geometry(csp.arch, gst.frozen_meta.n_train, bg_teams, cg);
-                cand.step_rows       = cg.rows;
-                cand.step_teams      = cg.n_teams;
-                cand.geo_teams_limit = bg_teams;
-            }
+        if(adm.geo_update) {
+            cand.step_rows       = adm.geo_rows;
+            cand.step_teams      = adm.geo_teams;
+            cand.geo_teams_limit = bg_teams;
         }
         any_ready_unfiltered = true;
-        int cand_q_steps = (stg == ML_DAG_VALIDATE)
-                         ? std::max(1, gst.frozen_meta.n_hold - cand.val_done)
-                         : std::min(std::max(1, cand.active_req.total_steps - cand.steps_done),
-                                    std::max(1, cand.active_req.quantum_steps));
-        if(force_interfere && !is_explicit && stg == ML_DAG_TRAIN_QUANTUM) {
-            cand_q_steps = std::min(std::max(1, cand.active_req.total_steps - cand.steps_done), 256);
-        }
-        if(check_budget) {
-            if(stg == ML_DAG_TRAIN_QUANTUM) {
-                /* Whole steps (priced from this slot's whole-step cost, else the global estimate) pack under
-                 * ML_ENGINE_TARGET_QUANTUM_MS (100 us), or one whole step if it fits the 200 us hard cap.
-                 * Otherwise the step is split into chunks of ML_TRAIN_ROW_BLOCK-row blocks priced from this
-                 * slot's measured per-row cost (launch overhead included, so multi-row chunks are priced
-                 * conservatively), plus a reserve for the optimizer update on the chunk that ends the step:
-                 * as many blocks as fit the target, else one block if it fits the hard cap. An unmeasured
-                 * slot calibrates with one block when the hard cap is fully available. No path admits an
-                 * estimated launch above the hard cap; a slot refused on cost 64 times in a row drops its
-                 * estimates and recalibrates. Steps of one block keep the whole-step rules. */
-                constexpr double ML_TRAIN_UPDATE_RESERVE_MS = 0.02;
-                const double fixed_ms  = g_dag_stats.est_fixed_ms;
-                const bool   slot_meas = (cand.est_step_ms > 0.0);
-                const double est_step  = slot_meas ? cand.est_step_ms : g_dag_stats.est_step_ms;
-                const int    rows      = std::max(1, cand.step_rows);
-                const bool   multi_blk = (rows > ML_TRAIN_SMALL_STEP_ROWS); /* only large steps are split */
-                bool whole = false;
-                if(cand.rows_done == 0 && (slot_meas || !multi_blk)) {
-                    int fit_steps = (est_step > 1.0e-6 && q_budget_ms - fixed_ms > 0.0)
-                                  ? (int)floor((q_budget_ms - fixed_ms) / est_step) : 0;
-                    if(fit_steps < 1 && fixed_ms + est_step <= q_hard_ms) {fit_steps = 1;}
-                    if(fit_steps >= 1) {
-                        cand_q_steps = std::min(cand_q_steps, cold_phase_or_est ? 1 : fit_steps);
-                        whole = true;
-                    }
-                } else if(cand.rows_done == 0 && cand.est_row_ms > 0.0 &&
-                          cand.est_row_ms * (double)rows + ML_TRAIN_UPDATE_RESERVE_MS <= q_hard_ms) {
-                    /* A multi-block step with no whole-step measurement whose per-row price (overhead
-                     * included) fits the hard cap runs as one whole step, which measures the whole-step
-                     * cost so later quanta can pack whole steps again. */
-                    cand_q_steps = 1;
-                    whole = true;
-                }
-                if(!whole && !multi_blk && !slot_meas && cand.rows_done == 0 && q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
-                    /* An unmeasured one-block slot calibrates with one whole step when the full hard cap is
-                     * available, whatever other slots have taught the shared estimate; its own measured cost
-                     * (from the first launch without chain initialization, whose timing is excluded) then prices
-                     * it, and if above the cap counts toward the 64-refusal reset below. */
-                    cand_q_steps = 1;
-                    whole = true;
-                }
-                if(!whole && !multi_blk) {
-                    /* A one-block step never takes the split path (its single chunk is the whole step).
-                     * Only a whole step priced above the full hard cap counts toward estimate invalidation;
-                     * a window that is merely too short is no evidence the estimate is stale. */
-                    if(slot_meas && fixed_ms + est_step > ML_ENGINE_HARD_QUANTUM_CAP_MS && ++cand.cost_refusals >= 64) {
-                        cand.est_step_ms = -1.0;
-                        cand.est_row_ms = -1.0;
-                        cand.cost_refusals = 0;
-                    }
-                    continue;
-                }
-                if(!whole) {
-                    const int  rem_rows = rows - cand.rows_done;
-                    const int  min_rows = std::min(rem_rows, ML_TRAIN_ROW_BLOCK);
-                    const bool row_meas = (cand.est_row_ms > 0.0);
-                    auto chunk_cost = [&](int r) -> double {
-                        return cand.est_row_ms * (double)r + ((r >= rem_rows) ? ML_TRAIN_UPDATE_RESERVE_MS : 0.0);
-                    };
-                    int chunk_rows = 0;
-                    if(row_meas) {
-                        int r = std::min(rem_rows, (int)floor(q_budget_ms / cand.est_row_ms));
-                        if(r < rem_rows) {r = (r / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK;}
-                        while(r > 0 && chunk_cost(r) > q_budget_ms) {
-                            r = (r >= rem_rows && rem_rows % ML_TRAIN_ROW_BLOCK) ? (rem_rows / ML_TRAIN_ROW_BLOCK) * ML_TRAIN_ROW_BLOCK
-                                                                                 : r - ML_TRAIN_ROW_BLOCK;
-                        }
-                        chunk_rows = (r >= min_rows) ? r : ((chunk_cost(min_rows) <= q_hard_ms) ? min_rows : 0);
-                    } else if(q_hard_ms >= ML_ENGINE_HARD_QUANTUM_CAP_MS) {
-                        chunk_rows = min_rows; /* calibration: one block when the full hard cap is available */
-                    }
-                    if(chunk_rows < min_rows) {
-                        /* only a minimum chunk priced above the full hard cap is evidence of a stale estimate */
-                        if(row_meas && chunk_cost(min_rows) > ML_ENGINE_HARD_QUANTUM_CAP_MS && ++cand.cost_refusals >= 64) {
-                            cand.est_row_ms = -1.0;
-                            cand.est_step_ms = -1.0;
-                            cand.cost_refusals = 0;
-                        }
-                        ml_dag_owner_refused(cand, s);
-                        continue;
-                    }
-                    if(cold_phase_or_est || !row_meas) {chunk_rows = min_rows;}
-                    cand_q_steps = 1;
-                    cand_rows    = chunk_rows;
-                    if(cand.rows_done == 0 && cand_rows >= rows) {cand_rows = 0;} /* a whole step after all */
-                }
-            } else if(stg == ML_DAG_FREEZE) {
-                /* FREEZE is the host-heavy stage (sample sort/split + staging copy, ~0.1 ms host on GB200):
-                 * it runs where the host is already waiting (the gravity-wait hook, a rank that finished
-                 * and blocks in the all-reduce), never in windows where the host thread itself is the
-                 * critical path (domain decomposition, LET pack, timestep, Mode B host loops). A slot that
-                 * has seen 64 such deferrals (e.g. a single-rank run, where the wait hook never fires) may
-                 * freeze in any window. */
-                if(phase_id != ML_IDLE_PHASE_TREEWAIT && cand.freeze_defers < 64) {
-                    cand.freeze_defers++;
-                    continue;
-                }
-                /* Non-subdivisible one-shot stage: bounded above by 0.50 ms AND 50% of the measured
-                 * idle window so full 4,096-sample slices (~0.225 ms) remain dispatchable in ms-scale windows
-                 * while short sub-millisecond windows never admit an oversized freeze. */
-                constexpr double ML_ENGINE_FREEZE_CAP_MS = 0.50;
-                const double freeze_ms = g_dag_stats.est_fixed_ms + 0.00005 * (double)std::max(0, gst.collect_n);
-                const double freeze_budget_ms = std::min(ML_ENGINE_FREEZE_CAP_MS, half_avail_ms);
-                if(freeze_budget_ms < freeze_ms) {continue;}
-            } else if(stg == ML_DAG_VALIDATE) {
-                /* Bounded multi-quantum holdout evaluation: split large holdouts (up to 4,096 items,
-                 * e.g. grouped 3,584-holdout / 512-train splits) into <= 512-item forward-only quanta
-                 * priced independently of TRAIN est_step_ms so VALIDATE obeys 100 us target and can
-                 * NEVER permanently strand a supported chain! */
-                constexpr int    ML_VAL_MAX_CHUNK    = 512;
-                constexpr int    ML_VAL_MIN_CHUNK    = 64;
-                constexpr double ML_VAL_PER_ITEM_MS  = 0.00012;
-                const int rem_hold = std::max(0, gst.frozen_meta.n_hold - cand.val_done);
-                if(rem_hold <= 0) {continue;}
-                const double val_budget_items = q_budget_ms - g_dag_stats.est_fixed_ms;
-                int fit_items = (val_budget_items > 0.0) ? (int)floor(val_budget_items / ML_VAL_PER_ITEM_MS) : 0;
-                const int min_need = std::min(rem_hold, ML_VAL_MIN_CHUNK);
-                if(fit_items < min_need) {
-                    if((g_dag_stats.est_fixed_ms + ML_VAL_PER_ITEM_MS * (double)min_need) <= q_hard_ms) {
-                        fit_items = min_need;
-                    } else {
-                        continue;
-                    }
-                }
-                cand_q_steps = std::min(rem_hold, std::min(ML_VAL_MAX_CHUNK, fit_items));
-            } else { /* ML_DAG_PUBLISH */
-                /* Lightweight D2H + commit stage (~0.03 ms): strictly gated by 100 us target & half-window. */
-                if(q_budget_ms < g_dag_stats.est_fixed_ms) {continue;}
+        if(!adm.can_launch) {
+            if(adm.mutates_cost_refusals && ++cand.cost_refusals >= 64) {
+                cand.est_step_ms   = -1.0;
+                cand.est_row_ms    = -1.0;
+                cand.cost_refusals = 0;
             }
-        }
-        if(stg == ML_DAG_TRAIN_QUANTUM && !check_budget && cand.rows_done > 0) {
-            cand_q_steps = 1;
-            cand_rows    = cand.step_rows - cand.rows_done;
+            if(adm.mutates_owner_refusals) {ml_dag_owner_refused(cand, s);}
+            if(adm.mutates_freeze_defers)  {cand.freeze_defers++;}
+            continue;
         }
         const double score = cand.active_req.priority + 0.25 * (double)cand.age_dispatches;
         if(score > best_score) {
             best_score = score;
             best_gslot = s;
-            best_stage = stg;
-            best_clamped_steps = cand_q_steps;
-            best_rows = cand_rows;
+            best_stage = adm.stage;
+            best_clamped_steps = adm.q_steps;
+            best_rows = adm.rows;
         }
     }
     if(best_gslot < 0) {
