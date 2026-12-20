@@ -956,6 +956,13 @@ static inline bool transport_substep_resident_work(int n_rows, int n_substeps)
     && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(COSMIC_RAY_FLUID)
     return n_rows >= 256 && n_substeps >= 4 && (long long)n_rows * n_substeps >= 4096
         && gizmo_particle_storage_is_device_resident();
+#elif defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) \
+    && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) \
+    && defined(COSMIC_RAY_FLUID)
+    /* Under OTH-01 device-canonical discrete HBM (drift/density/gradients/hydro/kicks in HBM),
+     * keep medium-N spectral-CR transport substeps resident on GPU instead of bouncing back to CPU. */
+    return !gizmo_gpu_memory_is_host_coherent() && gizmo_particle_storage_device_reads_in_place()
+        && n_rows >= 256 && n_substeps >= 4 && (long long)n_rows * n_substeps >= 4096;
 #else
     (void)n_rows; (void)n_substeps;
     return false;

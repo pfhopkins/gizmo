@@ -78,7 +78,7 @@ extern int  transport_level_tdt_unpack_device(const int *, const char *, int, si
 extern int  transport_level_stride_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_stride_unpack_device(const int *, const char *, int, size_t, const int *, int);
 extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int, const struct gpu_neighbor_list_t *);
-extern int transport_level_gpu_needs(int, int *);
+extern int transport_level_gpu_needs(int, int *, int *);
 extern int transport_level_gpu_copy_steps(double *, double *);
 extern int transport_level_gpu_init_strides(int, int, int);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool);
@@ -912,6 +912,10 @@ static constexpr size_t GIZMO_SUBSTEP_GEOM_DEV_RETAIN_CAP_BYTES = 2048ULL * 1024
 static int64_t g_substep_geom_pairs = 0;
 static int g_substep_geom_active = 0;
 static struct transport_grad_pair_weight *g_substep_grad_weights = NULL;
+static struct transport_grad_pair_weight *g_substep_grad_weights_dev_pool = NULL;
+static int64_t g_substep_grad_weights_dev_cap = 0;
+static int g_substep_grad_weights_pool_acquiring = 0;
+static constexpr size_t GIZMO_SUBSTEP_GRAD_DEV_RETAIN_CAP_BYTES = 1024ULL * 1024ULL * 1024ULL;
 static int64_t g_substep_grad_weight_pairs = 0;
 #if defined(TRANSPORT_SUBCYCLE_CELL_LEVELS) && defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
 static int *g_level_gradient_neighbors = nullptr;
@@ -921,12 +925,23 @@ static constexpr size_t GIZMO_LEVEL_SORT_RETAIN_CAP_BYTES = 256ULL * 1024ULL * 1
 
 extern "C" int transport_substep_geom_pool_trim_if_idle(void)
 {
-    if(g_substep_geom_pool_acquiring || (g_substep_geom_active && g_substep_geom == g_substep_geom_dev_pool)) {return 0;}
-    if(!g_substep_geom_dev_pool) {return 0;}
-    gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
-    g_substep_geom_dev_pool = NULL;
-    g_substep_geom_dev_cap = 0;
-    return 1;
+    int trimmed = 0;
+    if(!g_substep_geom_pool_acquiring && !(g_substep_geom_active && g_substep_geom == g_substep_geom_dev_pool)
+       && g_substep_geom_dev_pool) {
+        gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+        g_substep_geom_dev_pool = NULL;
+        g_substep_geom_dev_cap = 0;
+        trimmed = 1;
+    }
+    if(!g_substep_grad_weights_pool_acquiring
+       && !(g_substep_grad_weights && g_substep_grad_weights == g_substep_grad_weights_dev_pool)
+       && g_substep_grad_weights_dev_pool) {
+        gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
+        g_substep_grad_weights_dev_pool = NULL;
+        g_substep_grad_weights_dev_cap = 0;
+        trimmed = 1;
+    }
+    return trimmed;
 }
 
 void transport_substep_geom_pool_release_all(void)
@@ -936,16 +951,25 @@ void transport_substep_geom_pool_release_all(void)
     g_level_gradient_neighbors = nullptr;
     g_level_gradient_neighbors_cap = 0;
 #endif
-    if(g_substep_geom_dev_pool) {
+    if(g_substep_geom_dev_pool || g_substep_grad_weights_dev_pool) {
         gizmo_gpu_fence_device();
-        gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
-        g_substep_geom_dev_pool = NULL;
-        g_substep_geom_dev_cap = 0;
+        if(g_substep_geom_dev_pool) {
+            gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+            g_substep_geom_dev_pool = NULL;
+            g_substep_geom_dev_cap = 0;
+        }
+        if(g_substep_grad_weights_dev_pool) {
+            gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
+            g_substep_grad_weights_dev_pool = NULL;
+            g_substep_grad_weights_dev_cap = 0;
+        }
     }
     if(!g_substep_run_on_host) {
         g_substep_geom = NULL;
         g_substep_geom_active = 0;
         g_substep_geom_pairs = 0;
+        g_substep_grad_weights = NULL;
+        g_substep_grad_weight_pairs = 0;
     }
 }
 
@@ -961,13 +985,23 @@ static void transport_substep_cache_release(void)
         if(g_substep_geom) {free(g_substep_geom); g_substep_geom = NULL;}
         if(g_substep_vsig) {free(g_substep_vsig); g_substep_vsig = NULL;}
     } else {
-        if(!device_drained && (g_substep_grad_weights || (g_substep_geom_active && g_substep_geom) || g_substep_vsig)) {
+        const bool free_geom_pool = g_substep_geom_dev_pool
+            && (size_t)g_substep_geom_dev_cap * sizeof(struct transport_substep_pair_geom) > GIZMO_SUBSTEP_GEOM_DEV_RETAIN_CAP_BYTES;
+        const bool free_grad_pool = g_substep_grad_weights_dev_pool
+            && (size_t)g_substep_grad_weights_dev_cap * sizeof(struct transport_grad_pair_weight) > GIZMO_SUBSTEP_GRAD_DEV_RETAIN_CAP_BYTES;
+        const bool free_unpooled_grad = g_substep_grad_weights && g_substep_grad_weights != g_substep_grad_weights_dev_pool;
+        if(!device_drained && (free_geom_pool || free_grad_pool || free_unpooled_grad || g_substep_vsig)) {
             gizmo_gpu_fence_device();
         }
-        if(g_substep_grad_weights) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+        if(free_unpooled_grad) {gizmo_gpu_free_device_unfenced(g_substep_grad_weights);}
+        g_substep_grad_weights = NULL;
+        if(free_grad_pool) {
+            gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
+            g_substep_grad_weights_dev_pool = NULL;
+            g_substep_grad_weights_dev_cap = 0;
+        }
         g_substep_geom = NULL;
-        if(g_substep_geom_dev_pool &&
-           (size_t)g_substep_geom_dev_cap * sizeof(struct transport_substep_pair_geom) > GIZMO_SUBSTEP_GEOM_DEV_RETAIN_CAP_BYTES) {
+        if(free_geom_pool) {
             gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
             g_substep_geom_dev_pool = NULL;
             g_substep_geom_dev_cap = 0;
@@ -1166,6 +1200,11 @@ static void transport_substep_cache_acquire(void)
 
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
     if(All.Transport_Subcycle_N > 1) {
+        struct GradAcqGuard {
+            int &flag;
+            explicit GradAcqGuard(int &f) : flag(f) { flag = 1; }
+            ~GradAcqGuard() { flag = 0; }
+        } grad_acq_guard(g_substep_grad_weights_pool_acquiring);
         const size_t max_pairs_w = max_sz / sizeof(struct transport_grad_pair_weight);
         int64_t n_pairs_grad_req = n_pairs_later;
 #if defined(COSMIC_RAY_FLUID) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) \
@@ -1178,7 +1217,9 @@ static void transport_substep_cache_acquire(void)
             if(full_pairs <= (int64_t)max_pairs_w) {
                 const size_t full_bytes = (size_t)full_pairs * sizeof(struct transport_grad_pair_weight);
                 if(full_bytes <= max_sz - substep_staging && full_bytes + substep_staging <= max_sz - prior_cache_bytes) {
-                    if(gizmo_device_has_room(full_bytes + substep_staging + prior_cache_bytes, 0.5)) {
+                    const size_t need_bytes = (g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= full_pairs)
+                        ? (substep_staging + prior_cache_bytes) : (full_bytes + substep_staging + prior_cache_bytes);
+                    if(gizmo_device_has_room(need_bytes, 0.5)) {
                         n_pairs_grad_req = full_pairs;
                     }
                 }
@@ -1206,10 +1247,26 @@ static void transport_substep_cache_acquire(void)
                 } else if(g_substep_run_on_host) {
                     g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(try_bytes);
                     got = (g_substep_grad_weights != NULL) ? 1 : 0;
-                } else if(gizmo_device_has_room(req_bytes, 0.5)) {
-                    g_substep_grad_weights = (struct transport_grad_pair_weight *)
-                        gizmo_gpu_alloc_device(try_bytes, "transport_grad_weights");
-                    got = (g_substep_grad_weights != NULL) ? 1 : 0;
+                } else if(g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= try_pairs) {
+                    if(gizmo_device_has_room(substep_staging + prior_cache_bytes, 0.5)) {
+                        g_substep_grad_weights = g_substep_grad_weights_dev_pool;
+                        got = 1;
+                    }
+                } else {
+                    if(g_substep_grad_weights_dev_pool) {
+                        gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
+                        g_substep_grad_weights_dev_pool = NULL;
+                        g_substep_grad_weights_dev_cap = 0;
+                    }
+                    if(gizmo_device_has_room(req_bytes, 0.5)) {
+                        g_substep_grad_weights_dev_pool = (struct transport_grad_pair_weight *)
+                            gizmo_gpu_alloc_device(try_bytes, "transport_grad_weights");
+                        if(g_substep_grad_weights_dev_pool) {
+                            g_substep_grad_weights_dev_cap = try_pairs;
+                            g_substep_grad_weights = g_substep_grad_weights_dev_pool;
+                            got = 1;
+                        }
+                    }
                 }
             }
             if(got) {
@@ -1222,10 +1279,17 @@ static void transport_substep_cache_acquire(void)
         if(all_got) {
             g_substep_grad_weight_pairs = n_pairs_grad_req;
             if(!g_substep_run_on_host) {prior_cache_bytes += nbytes;}
-        } else if(g_substep_grad_weights) {
-            if(g_substep_run_on_host) {free(g_substep_grad_weights);}
-            else                      {gizmo_gpu_free_device(g_substep_grad_weights);}
-            g_substep_grad_weights = NULL;
+        } else {
+            if(g_substep_run_on_host) {
+                if(g_substep_grad_weights) {free(g_substep_grad_weights); g_substep_grad_weights = NULL;}
+            } else {
+                g_substep_grad_weights = NULL;
+                if(g_substep_grad_weights_dev_pool) {
+                    gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
+                    g_substep_grad_weights_dev_pool = NULL;
+                    g_substep_grad_weights_dev_cap = 0;
+                }
+            }
         }
     }
 #endif
@@ -1662,9 +1726,10 @@ static void transport_level_assign(void)
     g_tsub_topo_diag.tdt_exch += timediff(tdt_exchange_start, my_second());
     std::vector<int> need;
     int need_max_local = 1;
+    int need_min_local = INT_MAX;
     int need_failed = 0;
     if(gpu_levels && same_topology) {
-        need_failed = !transport_level_gpu_needs(TRANSPORT_SUBCYCLE, &need_max_local);
+        need_failed = !transport_level_gpu_needs(TRANSPORT_SUBCYCLE, &need_max_local, &need_min_local);
     } else {
         transport_subcycle_gpu_finish_setup();
         if(gpu_levels) {
@@ -1681,7 +1746,7 @@ static void transport_level_assign(void)
         const int64_t *offsets = gizmo_sym_csr_offsets();
         const int *neighbors = gizmo_sym_neighbor_list.neighbors;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(max:need_max_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#pragma omp parallel for schedule(static) reduction(max:need_max_local) reduction(min:need_min_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
         for(int aa = 0; aa < n_rows; aa++) {
             if(need_failed) {continue;}
@@ -1694,20 +1759,27 @@ static void transport_level_assign(void)
             }
             need[aa] = transport_subcycle_need(hydro_dt[aa], tdt, TRANSPORT_SUBCYCLE);
             if(need[aa] > need_max_local) {need_max_local = need[aa];}
+            if(need[aa] < need_min_local) {need_min_local = need[aa];}
         }
     }
     int touched_oom = 0;
     try {g_level_touched_rows.resize((size_t)n_rows);}
     catch(const std::bad_alloc &) {touched_oom = 1;}
-    int need_in[3] = {need_max_local, need_failed || gizmo_controlled_stop_local_reason() != nullptr, touched_oom};
-    int need_out[3] = {1, 0, 0};
-    MPI_Allreduce(need_in, need_out, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int need_in[4] = {
+        need_max_local,
+        need_failed || gizmo_controlled_stop_local_reason() != nullptr,
+        touched_oom,
+        (n_rows > 0 && need_min_local > 0 && need_min_local < INT_MAX) ? -need_min_local : INT_MIN
+    };
+    int need_out[4] = {1, 0, 0, INT_MIN};
+    MPI_Allreduce(need_in, need_out, 4, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(need_out[1]) {
         g_level_touched_rows.clear();
         transport_level_gpu_end(nullptr, 0);
         return;
     }
     const int need_max = need_out[0];
+    const int need_min_global = (need_out[3] > INT_MIN) ? -need_out[3] : need_max;
     if(need_max > All.Transport_Subcycle_N) {
         if(ThisTask == 0) {printf("Transport subcycling: %d sub-steps (raised from %d by a cell's need after source injection)\n", need_max, All.Transport_Subcycle_N);}
         All.Transport_Subcycle_N = need_max; All.Transport_Subcycle_dt_fraction = 1.0 / (double)need_max;
@@ -1754,7 +1826,19 @@ static void transport_level_assign(void)
         NULL, transport_level_stride_prepare_host_pack,
         transport_level_stride_pack_device, transport_level_stride_unpack_device
     };
+    auto stride_from_need = [sentinel, n_sub](int nd) -> int {
+        int s = sentinel;
+        if(nd > 1) {s = 1; while(2LL * s * nd <= n_sub) {s <<= 1;}}
+        return s;
+    };
+    const int uniform_stride_val = stride_from_need(need_max);
+    const bool globally_uniform_stride = (uniform_stride_val == stride_from_need(need_min_global));
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
+    if(globally_uniform_stride && strides_ok) {
+        /* Every active cell on every rank shares the exact same initial stride (and inactive
+         * neighbors carry stride 0), so 2:1 smoothing is an exact mathematical no-op. */
+        converged = 1;
+    } else {
     int *next_stride = (!gpu_levels && n_rows > 0) ? (int *)malloc((size_t)n_rows * sizeof(int)) : NULL;
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
         g_tsub_diag_topo_smooth_rounds++;
@@ -1829,10 +1913,12 @@ static void transport_level_assign(void)
         g_tsub_topo_diag.smooth_mpi += timediff(smooth_mpi_start, my_second());
     }
     free(next_stride);
+    }
     int stride_download_ok = 1;
     if(gpu_levels && strides_ok && converged) {
+        const bool ghosts_already_on_host = (g_level_host_ghosts_dirty.exchange(0, std::memory_order_relaxed) != 0);
         stride_download_ok = transport_level_gpu_export_strides(gizmo_sym_active_indices,
-                                                               g_level_slot_stride.data(), true, true);
+                                                               g_level_slot_stride.data(), true, !ghosts_already_on_host);
     }
     g_level_gpu_active_host = 0;
     int sort_alloc_ok = stride_download_ok;

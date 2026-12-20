@@ -5620,7 +5620,7 @@ bool transport_level_gpu_sort_rows(const int *class_counts, int classes, int *ho
     return true;
 }
 
-int transport_level_gpu_needs(int n_cap, int *max_need)
+int transport_level_gpu_needs(int n_cap, int *max_need, int *min_need)
 {
     const int rows = g_level_device.rows, ngas = N_gas;
     const int ghost_base = g_level_device.ghost_base, nghost = g_level_device.ghosts;
@@ -5632,7 +5632,9 @@ int transport_level_gpu_needs(int n_cap, int *max_need)
     const struct particle_data *p = P;
     const struct gas_cell_data *c = CellP;
     int *need = g_level_device.need;
-    int local_max = 1;
+    Kokkos::MinMax<int>::value_type minmax;
+    minmax.min_val = INT_MAX;
+    minmax.max_val = 1;
     try {
         Kokkos::DefaultExecutionSpace exec;
         if(slot_tdt) {
@@ -5642,25 +5644,29 @@ int transport_level_gpu_needs(int n_cap, int *max_need)
                     slot_tdt[q] = p[s].Type == 0 ? (double)c[s].Transport_Dt_Subcycle : 0.0;
                 });
         }
-        Kokkos::parallel_reduce("tsub_level_need", Kokkos::RangePolicy<>(exec, 0, rows),
-            KOKKOS_LAMBDA(int aa, int &maximum) {
-                double tdt = dt[rows + aa];
-                for(int64_t q = offsets[aa]; q < offsets[aa + 1]; q++) {
-                    const int j = neighbors[q];
-                    const double cj = slot_tdt
-                        ? (j < ngas ? slot_tdt[j] : (j >= ghost_base && j < ghost_end ? slot_tdt[ngas + j - ghost_base] : 0.0))
-                        : (p[j].Type == 0 ? (double)c[j].Transport_Dt_Subcycle : 0.0);
-                    if(cj > 0.0) {tdt = DMIN(tdt, cj);}
-                }
-                const int n = transport_subcycle_need(dt[aa], tdt, n_cap);
-                need[aa] = n;
-                if(n > maximum) {maximum = n;}
-            }, Kokkos::Max<int>(local_max));
+        if(rows > 0) {
+            Kokkos::parallel_reduce("tsub_level_need", Kokkos::RangePolicy<>(exec, 0, rows),
+                KOKKOS_LAMBDA(int aa, Kokkos::MinMax<int>::value_type &mm) {
+                    double tdt = dt[rows + aa];
+                    for(int64_t q = offsets[aa]; q < offsets[aa + 1]; q++) {
+                        const int j = neighbors[q];
+                        const double cj = slot_tdt
+                            ? (j < ngas ? slot_tdt[j] : (j >= ghost_base && j < ghost_end ? slot_tdt[ngas + j - ghost_base] : 0.0))
+                            : (p[j].Type == 0 ? (double)c[j].Transport_Dt_Subcycle : 0.0);
+                        if(cj > 0.0) {tdt = DMIN(tdt, cj);}
+                    }
+                    const int n = transport_subcycle_need(dt[aa], tdt, n_cap);
+                    need[aa] = n;
+                    if(n < mm.min_val) {mm.min_val = n;}
+                    if(n > mm.max_val) {mm.max_val = n;}
+                }, Kokkos::MinMax<int>(minmax));
+        }
         g_transport_setup_pending = false;
         ghost_plan_device_recv_fenced();
     } catch(...) {return transport_level_gpu_error("transport level need reduction failed");}
     if(gizmo_gpu_check_last_error("tsub_level_need", rows)) {return 0;}
-    *max_need = local_max;
+    *max_need = rows > 0 ? minmax.max_val : 1;
+    if(min_need) {*min_need = rows > 0 ? minmax.min_val : INT_MAX;}
     return 1;
 }
 
