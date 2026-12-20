@@ -708,28 +708,36 @@ bool ml_deploy_sync_readiness(MPI_Comm comm, int region_id, uint64_t current_top
 
     if(r.state == ML_DEPLOY_READY) {
         if(agreed_id != r.verified_id) {
-            r.state             = ML_DEPLOY_SHADOW_VERIFY;
-            r.pending_verify_id = agreed_id;
-            r.verified_id       = MlModelIdentity{};
-            r.shadow_passes     = 0;
-            r.consec_rejections = 0;
+            r.state              = ML_DEPLOY_SHADOW_VERIFY;
+            r.pending_verify_id  = agreed_id;
+            r.verified_id        = MlModelIdentity{};
+            r.shadow_passes      = 0;
+            r.consec_rejections  = 0;
+            r.cooldown_steps     = 0;
+            r.cooldown_remaining = 0;
         }
         return true;
     }
 
     if(r.state == ML_DEPLOY_SHADOW_VERIFY) {
         if(agreed_id != r.pending_verify_id) {
-            r.pending_verify_id = agreed_id;
-            r.shadow_passes     = 0;
+            r.pending_verify_id  = agreed_id;
+            r.shadow_passes      = 0;
+            r.consec_rejections  = 0;
+            r.cooldown_steps     = 0;
+            r.cooldown_remaining = 0;
         }
         return true;
     }
 
     /* ML_DEPLOY_TRAINING -> ML_DEPLOY_SHADOW_VERIFY */
-    r.state             = ML_DEPLOY_SHADOW_VERIFY;
-    r.pending_verify_id = agreed_id;
-    r.verified_id       = MlModelIdentity{};
-    r.shadow_passes     = 0;
+    r.state              = ML_DEPLOY_SHADOW_VERIFY;
+    r.pending_verify_id  = agreed_id;
+    r.verified_id        = MlModelIdentity{};
+    r.shadow_passes      = 0;
+    r.consec_rejections  = 0;
+    r.cooldown_steps     = 0;
+    r.cooldown_remaining = 0;
     return true;
 }
 
@@ -810,9 +818,10 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
     if(global_veto == 0ULL) {
         r.shadow_passes++;
         if(r.shadow_passes >= r.policy.k_shadow_passes) {
+            /* Keep cooldown_steps intact so same-model retry backoff doubles up to cooldown_max_steps;
+             * cooldown_steps is cleared only when the model identity is abandoned or replaced. */
             r.verified_id        = r.pending_verify_id;
             r.consec_rejections  = 0;
-            r.cooldown_steps     = 0;
             r.cooldown_remaining = 0;
             r.state              = ML_DEPLOY_READY;
         }
@@ -2166,6 +2175,8 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         MlDeployGatePolicy pol{};
         pol.k_shadow_passes       = 1;
         pol.max_consec_rejections = 10;
+        pol.cooldown_min_steps    = 2;
+        pol.cooldown_max_steps    = 4;
         const int r0 = ml_deploy_register_region("sc1_reg0", op0, 0, pol, make_test_adapter(&ctx0, false));
         const int r1 = ml_deploy_register_region("sc1_reg1", op1, 0, pol, make_test_adapter(&ctx1, false));
         check(r0 == 0 && r1 == 1 && ml_deploy_finalize_registry(comm), "sc1 finalize");
@@ -2314,6 +2325,43 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         const MlDeployPollOutcome p1e = ml_deploy_poll_interrupt_or_commit(comm, r1, 108ULL, 0ULL, (rank == 0), &gint);
         check(p1e == ML_DEPLOY_POLL_ROLLED_BACK && (gint & ML_DEPLOY_INT_PROTOCOL_DIVERGENCE) != 0ULL &&
               ml_deploy_active_open_windows() == 0, "sc1e finish conflict rollback");
+
+        /* (1e1) Same-model retry backoff doubling & cap: r1 rolled back once (cooldown=2) ->
+         *       expire cooldown -> re-pass shadow verify on SAME gen=1 -> roll back 2nd time (doubles to 4) ->
+         *       expire cooldown -> re-pass shadow verify -> roll back 3rd time (capped at cooldown_max_steps=4)! */
+        {
+            MlDeployRegionStatus st_bo{};
+            ml_deploy_get_region_status(r1, st_bo);
+            check(st_bo.state == ML_DEPLOY_FALLBACK_AND_RETRAIN && st_bo.cooldown_steps == 2 && st_bo.cooldown_remaining == 2,
+                  "sc1e1 1st rollback cooldown=2");
+            check(ml_deploy_sync_readiness(comm, r1, topo1), "sc1e1 tick1");
+            check(ml_deploy_sync_readiness(comm, r1, topo1), "sc1e1 tick2 -> SHADOW_VERIFY");
+            check(ml_deploy_shadow_step_raw(comm, r1, keys1.data(), (int)keys1.size(), 0.01, topo1, nullptr, true),
+                  "sc1e1 same-model shadow reverify");
+            ml_deploy_get_region_status(r1, st_bo);
+            check(st_bo.state == ML_DEPLOY_READY && st_bo.cooldown_steps == 2, "sc1e1 READY retains backoff=2");
+            /* 2nd rollback on SAME gen=1 -> doubles 2 -> 4 */
+            check(ml_deploy_begin_window_raw(r1, 1081ULL, keys1.data(), (int)keys1.size(), 0.01, 1, topo1, nullptr, true), "sc1e1 rb2 begin");
+            check(ml_deploy_propose(r1), "sc1e1 rb2 prop");
+            check(ml_deploy_global_vote(comm, r1, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc1e1 rb2 acc");
+            check(ml_deploy_poll_interrupt_or_commit(comm, r1, 1081ULL, ML_DEPLOY_INT_USER, false, &gint) == ML_DEPLOY_POLL_ROLLED_BACK,
+                  "sc1e1 rb2 rolled back");
+            ml_deploy_get_region_status(r1, st_bo);
+            check(st_bo.state == ML_DEPLOY_FALLBACK_AND_RETRAIN && st_bo.cooldown_steps == 4 && st_bo.cooldown_remaining == 4,
+                  "sc1e1 2nd same-model rollback doubled cooldown 2->4");
+            /* Expire 4 ticks -> re-pass shadow verify -> 3rd rollback stays capped at cooldown_max_steps=4 */
+            for(int t = 0; t < 4; t++) {check(ml_deploy_sync_readiness(comm, r1, topo1), "sc1e1 tick4");}
+            check(ml_deploy_shadow_step_raw(comm, r1, keys1.data(), (int)keys1.size(), 0.01, topo1, nullptr, true),
+                  "sc1e1 same-model shadow reverify 2");
+            check(ml_deploy_begin_window_raw(r1, 1082ULL, keys1.data(), (int)keys1.size(), 0.01, 1, topo1, nullptr, true), "sc1e1 rb3 begin");
+            check(ml_deploy_propose(r1), "sc1e1 rb3 prop");
+            check(ml_deploy_global_vote(comm, r1, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc1e1 rb3 acc");
+            check(ml_deploy_poll_interrupt_or_commit(comm, r1, 1082ULL, ML_DEPLOY_INT_USER, false, &gint) == ML_DEPLOY_POLL_ROLLED_BACK,
+                  "sc1e1 rb3 rolled back");
+            ml_deploy_get_region_status(r1, st_bo);
+            check(st_bo.state == ML_DEPLOY_FALLBACK_AND_RETRAIN && st_bo.cooldown_steps == 4 && st_bo.cooldown_remaining == 4,
+                  "sc1e1 3rd same-model rollback capped at cooldown_max_steps=4");
+        }
 
         /* (1e2) Single-rank topology stamp advance on FALLBACK region with active cooldown:
          *       MUST unanimously invalidate BOTH ranks to TRAINING AND clear superseded cooldown
