@@ -4696,8 +4696,14 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
     int best_clamped_steps = 1;
     int best_rows = 0;
     double best_score = -1.0e30;
+    const int owner_snap = g_dag_train_owner_gslot;
     for(int s = 0; s < g_gen_slots_alloc; s++) {
-        const MlDagSlotAdmission &adm = adms[s];
+        /* Reuse cached pass-1 admission; re-evaluate only if an earlier slot just released
+         * split-step ownership (1-in-256 refusal drop) so a waiting slot can launch immediately. */
+        const MlDagSlotAdmission adm = (g_dag_train_owner_gslot == owner_snap)
+            ? adms[s]
+            : ml_dag_eval_slot_admission(s, phase_id, check_budget, force_interfere, is_explicit,
+                                         cold_phase_or_est, half_avail_ms, q_budget_ms, q_hard_ms, bg_teams);
         if(!adm.ready) {continue;}
         MlDagSlot &cand = g_dag_slots[s];
         if(adm.geo_update) {
