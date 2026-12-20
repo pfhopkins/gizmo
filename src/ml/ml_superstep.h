@@ -170,6 +170,8 @@ static inline double ml_ss_compute_network_force_bound(const MlArchSpec &arch,
 
 struct MlSsMonopoleSpline
 {
+    double M_c   = 0.0;   /* central point-mass/Plummer core GM_c (subtracted before splining residual!) */
+    double eps_c = 0.0;   /* central core softening (0 for exact Kepler point mass) */
     double r_min = 1.0e-3;
     double r_max = 1.0;
     double u_min = -6.907755278982137;
@@ -177,13 +179,17 @@ struct MlSsMonopoleSpline
     double du    = 1.0;
     double y[ML_SS_SPLINE_KNOTS] = {};
     double m[ML_SS_SPLINE_KNOTS] = {}; /* second derivatives wrt u at knots (natural: m[0]=m[K-1]=0) */
-    double phi_rmin_dr = 0.0;          /* dPhi/dr at r = r_min+ */
-    double core_phi0   = 0.0;          /* Phi(0) under C^1 even-quadratic splice on [0, r_min] */
-    double core_c0     = 0.0;          /* Phi'(r_min) / r_min */
+    double phi_rmin_dr = 0.0;          /* dPhi_res/dr at r = r_min+ */
+    double core_phi0   = 0.0;          /* Phi_res(0) under C^1 even-quadratic splice on [0, r_min] */
+    double core_c0     = 0.0;          /* Phi_res'(r_min) / r_min */
+    double ext_A       = 0.0;          /* C^2 shifted-pole exterior tail -A/(r+B) for r > r_max */
+    double ext_B       = 0.0;
     int    valid       = 0;
 };
 
 bool   ml_ss_spline_build(double r_min, double r_max, const double phi_knots[ML_SS_SPLINE_KNOTS], MlSsMonopoleSpline &out);
+bool   ml_ss_spline_build_ex(double M_c, double eps_c, double r_min, double r_max,
+                             const double phi_res_knots[ML_SS_SPLINE_KNOTS], MlSsMonopoleSpline &out);
 void   ml_ss_spline_eval_d012(const MlSsMonopoleSpline &sp, double r, double &phi_out, double &dphi_dr_out, double &d2phi_dr2_out);
 double ml_ss_spline_global_min(const MlSsMonopoleSpline &sp, double r_cut);
 
