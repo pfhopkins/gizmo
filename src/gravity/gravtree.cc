@@ -131,6 +131,12 @@ void gravity_freeze_treeforce_candidates(void)
     TreeforceCandidateFrozen.assign(ActiveParticleList.size(), 0);
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++)
     {
+#ifdef ML_SUPERSTEP
+        if(ml_superstep_is_modeb_active() || ml_superstep_force_fresh_grav_walk()) {
+            TreeforceCandidateFrozen[ii] = 1;
+            continue;
+        }
+#endif
         if(needs_new_treeforce(ActiveParticleList[ii])) {TreeforceCandidateFrozen[ii] = 1;}
     }
 }

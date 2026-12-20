@@ -6430,6 +6430,50 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
     if(ml_engine_collective_publish(comm, 301ULL) != 1) {ok = 0;}
     if(!all_ok(ok)) {return false;}
 
+    /* Legacy GML2 v1 compatibility test (pre-Epoch-3 n_aux=0 record without opt_adam_t):
+     * synthesize a valid v1 GML2 checkpoint file, restore it cleanly, and verify bit-identical params! */
+    {
+        char v1_path[256];
+        snprintf(v1_path, sizeof(v1_path), "/tmp/ml_s07_legacy_v1_r%d.bin", my_rank);
+        FILE *fv1 = fopen(v1_path, "wb");
+        if(!fv1) {ok = 0;}
+        else {
+            MlGml2Header h1{{'G', 'M', 'L', '2'}, 1u, 1u, 0u};
+            MlGml2RecordHead rh{};
+            strncpy(rh.op_name, sp.name, sizeof(rh.op_name) - 1);
+            rh.slot_id = 0; rh.owner_rank = 0;
+            rh.has_opt_state = 0u; rh.opt_n_params = 0u;
+            rh.generation = 7ULL; rh.last_committed_request_token = 55ULL;
+            rh.content_hash = ml_compute_model_content_hash(sp.name, 0, sp.arch, mm, nullptr, p0.data(), nullptr, nullptr, 0u);
+            uint64_t fh = 14695981039346656037ULL;
+            if(!ml_fwrite_hashed(&h1, sizeof(h1), fv1, fh) ||
+               !ml_fwrite_hashed(&rh, sizeof(rh), fv1, fh) ||
+               !ml_fwrite_hashed(&sp.arch, sizeof(sp.arch), fv1, fh) ||
+               !ml_fwrite_hashed(&mm, sizeof(mm), fv1, fh) ||
+               !ml_fwrite_hashed(p0.data(), p0.size() * sizeof(double), fv1, fh) ||
+               fwrite(&fh, sizeof(fh), 1, fv1) != 1) {ok = 0;}
+            fclose(fv1);
+        }
+        ml_engine_release_generic_pools();
+        if(!ml_engine_alloc_generic_pools()) {ok = 0;}
+        FILE *fv1r = fopen(v1_path, "rb");
+        if(!fv1r || !ml_engine_load_gml2_staged(fv1r, false)) {ok = 0;}
+        if(fv1r) {fclose(fv1r);}
+        if(!ml_engine_after_restart_read(comm)) {ok = 0;}
+        MlModelIdentity id_v1{};
+        if(!ml_engine_get_published_identity(id, 0, id_v1) || id_v1.generation != 7ULL) {ok = 0;}
+        MlModelLease lv1{};
+        if(!ml_engine_acquire_lease(id, 0, 113ULL, lv1, false)) {ok = 0;}
+        else {
+            std::vector<double> rd_v1(sp.arch.n_params, 0.0);
+            if(!ml_engine_copy_leased_params_host(lv1, rd_v1.data(), sp.arch.n_params)) {ok = 0;}
+            for(size_t k = 0; k < p0.size(); k++) {if(memcmp(&rd_v1[k], &p0[k], sizeof(double)) != 0) {ok = 0; break;}}
+            (void)ml_engine_release_lease_raw(lv1, &fg_s07);
+        }
+        remove(v1_path);
+    }
+    if(!all_ok(ok)) {return false;}
+
     /* Failure 5: single-rank missing tail (rank 0 has GML2, rank > 0 has EOF) -> MUST fail closed on ALL ranks! */
     int n_ranks = 1;
     MPI_Comm_size(comm, &n_ranks);

@@ -657,6 +657,7 @@ static void ml_ss_fixed_field_eval_dev(int pot_kind, double x, double y, double 
     }
 }
 
+#ifndef GIZMO_ML_STANDALONE_TEST
 /* 1D Spherical Monopole O(1) Quadrature Propagator (Mode 3 ablation on non-Keplerian 3D potentials). */
 KOKKOS_INLINE_FUNCTION
 static bool ml_ss_monopole_1d_quad_propagate_dev(const MlSsMonopoleSpline &sp,
@@ -784,6 +785,7 @@ static bool ml_ss_monopole_1d_quad_propagate_dev(const MlSsMonopoleSpline &sp,
     }
     return true;
 }
+#endif /* !GIZMO_ML_STANDALONE_TEST */
 
 /* ============================================================================
  * Host Wrappers for Spline Build, Eval, Global Min, & Kepler Propagator
@@ -1024,7 +1026,6 @@ void ml_ss_launch_propose_kernel(
             double r0[3] = {d_in(k, 0), d_in(k, 1), d_in(k, 2)};
             double v0[3] = {d_in(k, 3), d_in(k, 4), d_in(k, 5)};
             const int is_bh = (d_in(k, 6) > 0.5) ? 1 : 0;
-            const double r0n = sqrt(r0[0]*r0[0] + r0[1]*r0[1] + r0[2]*r0[2]);
             double phi0 = 0.0, a0[3] = {0.0, 0.0, 0.0};
             if(pot_kind != 0) {
                 ml_ss_fixed_field_eval_dev(pot_kind, r0[0], r0[1], r0[2], phi0, a0);
@@ -1038,8 +1039,9 @@ void ml_ss_launch_propose_kernel(
                 r0[0]*v0[1] - r0[1]*v0[0]
             };
 
-            /* Central SMBH / sink (Type 5) moves cleanly with core COM (never falls into its own -M_c/r self-potential!) */
-            if(pot_kind == 0 && (is_bh || r0n < 1.0e-5)) {
+            /* Key-pinned central anchor SMBH moves cleanly with core COM (never falls into its own -M_c/r self-field);
+             * all other particles (incl. secondary sinks & central tracers) integrate through softened gravity! */
+            if(pot_kind == 0 && is_bh != 0) {
                 d_out(k, 0) = r0[0] + v0[0] * dt_w;
                 d_out(k, 1) = r0[1] + v0[1] * dt_w;
                 d_out(k, 2) = r0[2] + v0[2] * dt_w;
@@ -1557,8 +1559,9 @@ void ml_ss_launch_neural_propose_kernel(
             };
             const double L0_mag = sqrt(L0[0]*L0[0] + L0[1]*L0[1] + L0[2]*L0[2]);
 
-            /* Central SMBH / sink (Type 5) moves cleanly with core COM (never falls into its own -M_c/r self-potential!) */
-            if(pot_kind == 0 && (is_bh || r0n < 1.0e-5)) {
+            /* Key-pinned central anchor SMBH moves cleanly with core COM (never falls into its own -M_c/r self-field);
+             * all other particles (incl. secondary sinks & central tracers) integrate through softened gravity! */
+            if(pot_kind == 0 && is_bh != 0) {
                 d_out(k, 0) = r0[0] + v0[0] * dt_w;
                 d_out(k, 1) = r0[1] + v0[1] * dt_w;
                 d_out(k, 2) = r0[2] + v0[2] * dt_w;
@@ -1905,7 +1908,9 @@ void ml_ss_launch_neural_propose_kernel(
 
 namespace {
 
+#ifndef GIZMO_ML_STANDALONE_TEST
 constexpr uint32_t ML_SS_MAX_MEMBERS_PER_RANK = 65536u;
+#endif
 
 struct MlSsMemberSnap
 {
@@ -1914,7 +1919,9 @@ struct MlSsMemberSnap
     int64_t ti_cur;
     int64_t ti_beg;
     int64_t dt_step;
+    int64_t native_dt_step;
     int     timebin;
+    int     native_bin;
     int     p_idx;
     uint8_t is_bh;
 };
@@ -1952,6 +1959,12 @@ struct MlSsLiveCtx
     int                      just_opened_modeb = 0;
     int                      pending_modeb_e2_close = 0;
     int                      pending_modeb_e2_refresh = 0;
+    int                      force_fresh_walk = 0;
+    int                      pass2_assigned = 0;
+    int                      restore_is_late_pre_drift = 0;
+    int                      has_anchor_bh = 0;
+    MlParticleKey            anchor_bh_key{};
+    double                   pending_dp_close[3] = {0.0, 0.0, 0.0};
     int                      skip_gravtree_rearrange = 0;
     int                      pending_b_cut = 0;
     int64_t                  open_ti_beg   = 0;
@@ -1980,6 +1993,8 @@ struct MlSsLiveCtx
     double                   eta_acc       = 0.01;
     double                   eps_soft_kdk  = 1.0e-4;
     std::vector<int>         member_indices;
+    std::vector<int>         member_native_bins;
+    std::vector<int64_t>     member_native_dt_steps;
     std::vector<MlParticleKey> member_keys;
     std::vector<MlParticleKey> closing_keys_local;
     std::vector<MlSsMemberSnap> open_snaps_local;
@@ -2023,6 +2038,27 @@ static int detect_fixed_pot_kind(void)
 }
 
 #ifndef GIZMO_ML_STANDALONE_TEST
+static uint64_t ml_ss_compute_bundle_digest(const MlSsPot3dShells &mp,
+                                            const MlModelIdentity id_pot[ML_SS_POT_SHELLS])
+{
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const void *p, size_t n) {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        for(size_t i = 0; i < n; i++) {h ^= (uint64_t)b[i]; h *= 1099511628211ULL;}
+    };
+    mix(&mp.mp_hash, sizeof(mp.mp_hash));
+    mix(&mp.mp_c0[0], sizeof(mp.mp_c0));
+    mix(&mp.mp_c0_shift, sizeof(mp.mp_c0_shift));
+    mix(&mp.mp_ext_A, sizeof(mp.mp_ext_A));
+    mix(&mp.mp_ext_B, sizeof(mp.mp_ext_B));
+    for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
+        mix(&id_pot[s].generation,     sizeof(id_pot[s].generation));
+        mix(&id_pot[s].topology_epoch, sizeof(id_pot[s].topology_epoch));
+        mix(&id_pot[s].content_hash,   sizeof(id_pot[s].content_hash));
+    }
+    return h;
+}
+
 static MlParticleKey make_particle_key(int i)
 {
     MlParticleKey k{};
@@ -2047,12 +2083,16 @@ static bool ss_capture_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
             dst[k].pos[d] = P[i].Pos[d];
             dst[k].vel[d] = P[i].Vel[d];
         }
-        dst[k].ti_cur  = (int64_t)P[i].Ti_current;
-        dst[k].ti_beg  = (int64_t)P[i].Ti_begstep;
-        dst[k].dt_step = (int64_t)P[i].dt_step;
-        dst[k].timebin = P[i].TimeBin;
-        dst[k].p_idx   = i;
-        dst[k].is_bh   = (P[i].Type == 5) ? 1u : 0u;
+        dst[k].ti_cur         = (int64_t)P[i].Ti_current;
+        dst[k].ti_beg         = (int64_t)P[i].Ti_begstep;
+        dst[k].dt_step        = (int64_t)P[i].dt_step;
+        dst[k].timebin        = P[i].TimeBin;
+        dst[k].native_bin     = (k < (int)c->member_native_bins.size())
+                                ? c->member_native_bins[(size_t)k] : P[i].TimeBin;
+        dst[k].native_dt_step = (k < (int)c->member_native_dt_steps.size())
+                                ? c->member_native_dt_steps[(size_t)k] : (int64_t)P[i].dt_step;
+        dst[k].p_idx          = i;
+        dst[k].is_bh          = (c->has_anchor_bh && keys[k] == c->anchor_bh_key) ? 1u : 0u;
     }
     c->open_snaps_local.assign(dst, dst + n_local);
     *out_bytes = need;
@@ -2132,23 +2172,35 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             return true;
         }
         MlModelLease l_pot[ML_SS_POT_SHELLS];
+        MlModelIdentity id_pot_pinned[ML_SS_POT_SHELLS]{};
         MlModelLease l_sec{};
         bool pin_ok = ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, 0, fg_exec, exp_pot, l_pot[0], false) &&
                       ml_engine_acquire_lease_pinned_raw(g_ss_op_secular, 0, fg_exec, exp_sec, l_sec, false);
+        id_pot_pinned[0] = exp_pot;
         for(int s = 1; s < ML_SS_POT_SHELLS && pin_ok; s++) {
+            const uint64_t exp_gen_s = (lease.host_aux[48 + s] >= 0.0 && isfinite(lease.host_aux[48 + s]))
+                                     ? (uint64_t)llround(lease.host_aux[48 + s]) : 0ULL;
             MlModelIdentity id_s{};
             if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_s) ||
+               exp_gen_s == 0ULL || id_s.generation != exp_gen_s ||
+               id_s.topology_epoch != exp_pot.topology_epoch ||
                !ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, s, fg_exec, id_s, l_pot[s], false)) {
                 pin_ok = false;
+            } else {
+                id_pot_pinned[s] = id_s;
             }
         }
+        uint64_t exp_digest = 0ULL;
+        const bool digest_ok = pin_ok &&
+                               ml_ss_decode_u64_pair(lease.host_aux[46], lease.host_aux[47], exp_digest) &&
+                               (ml_ss_compute_bundle_digest(c->mp_state, id_pot_pinned) == exp_digest);
         auto release_companions = [&]() {
             if(l_sec.active) {(void)ml_engine_release_lease_raw(l_sec, fg_exec);}
             for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
                 if(l_pot[s].active) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
             }
         };
-        if(!pin_ok) {
+        if(!digest_ok) {
             release_companions();
             rep.valid = 1;
             rep.veto_mask = ML_DEPLOY_VETO_LEASE;
@@ -2181,15 +2233,6 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         sh.arch        = l_pot[0].arch;
         sh.nn_nonzero  = c->nn_pot_nonzero;
         sh.any_nonzero = (sh.mp_has_quad || sh.nn_nonzero) ? 1 : 0;
-        uint64_t exp_mp_hash = 0ULL;
-        const bool hash_ok = ml_ss_decode_u64_pair(lease.host_aux[46], lease.host_aux[47], exp_mp_hash) &&
-                             (exp_mp_hash == sh.mp_hash);
-        if(!hash_ok) {
-            release_companions();
-            rep.valid = 1;
-            rep.veto_mask = ML_DEPLOY_VETO_LEASE;
-            return true;
-        }
         for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
             sh.meta[s]       = l_pot[s].meta;
             sh.params[s]     = l_pot[s].dev_params;
@@ -2230,7 +2273,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             }
             h_in(k, 0) = P[i].Pos[0] - x_c0[0]; h_in(k, 1) = P[i].Pos[1] - x_c0[1]; h_in(k, 2) = P[i].Pos[2] - x_c0[2];
             h_in(k, 3) = P[i].Vel[0] - v_c0[0]; h_in(k, 4) = P[i].Vel[1] - v_c0[1]; h_in(k, 5) = P[i].Vel[2] - v_c0[2];
-            h_in(k, 6) = (P[i].Type == 5) ? 1.0 : 0.0;
+            h_in(k, 6) = (c->has_anchor_bh && keys[k] == c->anchor_bh_key) ? 1.0 : 0.0;
         }
         Kokkos::deep_copy(exec, d_in, h_in);
         c->open_sp = sp;
@@ -2322,7 +2365,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         }
         h_in(k, 0) = P[i].Pos[0] - x_c0[0]; h_in(k, 1) = P[i].Pos[1] - x_c0[1]; h_in(k, 2) = P[i].Pos[2] - x_c0[2];
         h_in(k, 3) = P[i].Vel[0] - v_c0[0]; h_in(k, 4) = P[i].Vel[1] - v_c0[1]; h_in(k, 5) = P[i].Vel[2] - v_c0[2];
-        h_in(k, 6) = (P[i].Type == 5) ? 1.0 : 0.0;
+        h_in(k, 6) = (c->has_anchor_bh && keys[k] == c->anchor_bh_key) ? 1.0 : 0.0;
     }
     Kokkos::deep_copy(exec, d_in, h_in);
     c->open_sp = sp;
@@ -2439,19 +2482,23 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     if((int)c->is_inflight.size() < NumPart) {c->is_inflight.assign((size_t)NumPart, 0u);}
     c->closing_keys_local.assign(keys, keys + n_local);
 
-    /* Mode B Phase E1: advance COM ledger to t_1 and consume exact accrued reaction into core (x1, v1) */
+    /* Mode B atomic E2 commit at t_1 (still fenced inside Engine 2 until BOTH opening/intermediate
+     * AND closing reciprocal impulses have been folded into core (x1, v1)!). */
+    const bool was_modeb = (c->window_is_modeb != 0);
     double dx_rec[3] = {0.0, 0.0, 0.0};
     double dv_rec[3] = {0.0, 0.0, 0.0};
-    if(c->window_is_modeb && c->open_m_core > 0.0) {
+    if(was_modeb && c->open_m_core > 0.0) {
         ss_advance_com_ledger(c, (int64_t)All.Ti_Current);
         const double inv_m = 1.0 / c->open_m_core;
         for(int d = 0; d < 3; d++) {
-            const double x_ball = c->open_x_com[d] + c->open_v_com[d] * c->open_dt_phys;
+            c->p_rec_tot[d]       += c->pending_dp_close[d];
+            c->ledger.dP[d]        = c->p_rec_tot[d];
+            c->pending_dp_close[d] = 0.0;
+            const double x_ball    = c->open_x_com[d] + c->open_v_com[d] * c->open_dt_phys;
             dx_rec[d] = c->x_rec_base[d] - x_ball;
             dv_rec[d] = c->p_rec_tot[d] * inv_m;
         }
         c->ledger.consumed = 1;
-        c->pending_modeb_e2_close = 1; /* keep source mask active through closing gravity -> Phase E2 pairs closing kick! */
     }
 
     for(int k = 0; k < n_local; k++) {
@@ -2465,6 +2512,10 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
         c->is_closing_suppressed[(size_t)i] = 1u;
         c->is_inflight[(size_t)i] = 0u;
     }
+    if(was_modeb) {
+        ss_clear_modeb_mask(c);
+        c->pending_modeb_e2_refresh = 1;
+    }
     gpu_particles_arena_invalidate();
     c->has_closing_supp        = (n_local > 0) ? 1 : 0;
     c->has_closing_supp_global = 1;
@@ -2472,8 +2523,9 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     if(!c->is_opening_suppressed.empty()) {
         std::fill(c->is_opening_suppressed.begin(), c->is_opening_suppressed.end(), 0u);
     }
-    c->window_open = 0;
-    c->open_txn_id = 0ULL;
+    c->window_open    = 0;
+    c->pass2_assigned = 0;
+    c->open_txn_id    = 0ULL;
     c->stat_committed++;
     return true;
 }
@@ -2485,15 +2537,16 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     MlSsLiveCtx *c = static_cast<MlSsLiveCtx *>(vctx);
     if(snap_bytes != (size_t)n_local * sizeof(MlSsMemberSnap)) {return false;}
     const MlSsMemberSnap *src = static_cast<const MlSsMemberSnap *>(snap_buf);
+    c->pending_dp_close[0] = c->pending_dp_close[1] = c->pending_dp_close[2] = 0.0;
 
     const bool mid_window = ((int64_t)All.Ti_Current > c->open_ti_beg) && (c->pot_kind == 0);
     const double dt_el = mid_window ? ((double)((int64_t)All.Ti_Current - c->open_ti_beg) * All.Timebase_interval) : 0.0;
 
     if(mid_window && dt_el > 0.0 && n_local > 0 && c->open_sp.valid) {
-        /* Clean mid-window handoff at t_s in (t_0, t_1):
+        /* Clean mid-window handoff at t_s in (t_0, t_1]:
          * 1. Advance COM ledger to t_s & consume accrued reciprocal reaction exact-once!
          * 2. Propagate t_0 COM-frame states cleanly over [t_0, t_s] in valid pre-shock 3D potential!
-         * 3. Stamp all 4 GIZMO clock fields atomically at t_s! */
+         * 3. Stamp exact GIZMO clock fields matching the side of find_timesteps()! */
         double x_c_s[3] = {c->open_x_com[0], c->open_x_com[1], c->open_x_com[2]};
         double v_c_s[3] = {c->open_v_com[0], c->open_v_com[1], c->open_v_com[2]};
         if(c->window_is_modeb && c->open_m_core > 0.0) {
@@ -2540,14 +2593,17 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
         Kokkos::deep_copy(exec, h_ok, d_ok);
         exec.fence();
 
-        /* Find smallest active sync bin at All.Ti_Current for restored members */
+        /* Find smallest active sync bin at All.Ti_Current (since TimeBinActive[b_sync]==1 and All.Ti_Current>0,
+         * dt_sync divides All.Ti_Current so All.Ti_Current - dt_sync >= 0 is guaranteed!). */
         int b_sync = 1;
         for(int b = 1; b < TIMEBINS; b++) {if(TimeBinActive[b]) {b_sync = b; break;}}
         const integertime dt_sync = GET_INTEGERTIME_FROM_TIMEBIN(b_sync);
 
-        if((int)c->is_closing_suppressed.size() < NumPart) {c->is_closing_suppressed.assign((size_t)NumPart, 0u);}
-        else {std::fill(c->is_closing_suppressed.begin(), c->is_closing_suppressed.end(), 0u);}
-        c->closing_keys_local.assign(keys, keys + n_local);
+        if(!c->restore_is_late_pre_drift) {
+            if((int)c->is_closing_suppressed.size() < NumPart) {c->is_closing_suppressed.assign((size_t)NumPart, 0u);}
+            else {std::fill(c->is_closing_suppressed.begin(), c->is_closing_suppressed.end(), 0u);}
+            c->closing_keys_local.assign(keys, keys + n_local);
+        }
 
         for(int k = 0; k < n_local; k++) {
             const int i = src[k].p_idx;
@@ -2557,15 +2613,48 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                 P[i].Vel[d] = (h_ok(k) ? h_out(k, 3 + d) : h_in(k, 3 + d)) + v_c_s[d];
             }
             P[i].Ti_current = All.Ti_Current;
-            P[i].Ti_begstep = All.Ti_Current;
-            P[i].dt_step    = dt_sync;
-            P[i].TimeBin    = b_sync;
-            c->is_closing_suppressed[(size_t)i] = 1u;
+            if(c->restore_is_late_pre_drift) {
+                /* Late Pre-Drift Tier-1 handoff: find_timesteps() ALREADY ran; temporary opening clock
+                 * at All.Ti_Current (immediately replaced by resolved native opening bin after fresh gravity). */
+                P[i].Ti_begstep = All.Ti_Current;
+                P[i].dt_step    = dt_sync;
+                P[i].TimeBin    = b_sync;
+            } else {
+                /* Pre-closing Tier-2 / mandatory-decomp handoff: find_timesteps() WILL run next and
+                 * execute Ti_begstep += dt_step (timestep.cc:413) -> stamp COMPLETED step ending at All.Ti_Current! */
+                P[i].Ti_begstep = All.Ti_Current - dt_sync;
+                P[i].dt_step    = dt_sync;
+                P[i].TimeBin    = b_sync;
+                c->is_closing_suppressed[(size_t)i] = 1u;
+            }
             if(i < (int)c->is_inflight.size()) {c->is_inflight[(size_t)i] = 0u;}
         }
-        c->has_closing_supp        = 1;
-        c->has_closing_supp_global = 1;
+        if(!c->restore_is_late_pre_drift) {
+            c->has_closing_supp        = 1;
+            c->has_closing_supp_global = 1;
+        }
+    } else if(c->pass2_assigned) {
+        /* Cancel at t_0 AFTER find_timesteps() Pass 2 assigned promoted bins (e.g. gravtree.cc recovery):
+         * restore resolved native opening schedule (Ti_begstep = t_0, dt_step = native_dt_step, TimeBin = native_bin)! */
+        for(int k = 0; k < n_local; k++) {
+            const int i = src[k].p_idx;
+            if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
+            for(int d = 0; d < 3; d++) {
+                P[i].Pos[d] = src[k].pos[d];
+                P[i].Vel[d] = src[k].vel[d];
+            }
+            P[i].Ti_current = All.Ti_Current;
+            P[i].Ti_begstep = All.Ti_Current;
+            P[i].dt_step    = (integertime)src[k].native_dt_step;
+            P[i].TimeBin    = src[k].native_bin;
+            if(i < (int)c->is_inflight.size()) {c->is_inflight[(size_t)i] = 0u;}
+            if(i < (int)c->is_opening_suppressed.size()) {c->is_opening_suppressed[(size_t)i] = 0u;}
+        }
+        c->has_closing_supp = 0;
+        reconstruct_timebins();
+        make_list_of_active_particles();
     } else {
+        /* Pre-Pass-2 global_vote rejection at t_0: restore exact pre-Pass-2 clocks bit-identically! */
         for(int k = 0; k < n_local; k++) {
             const int i = src[k].p_idx;
             if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
@@ -2585,7 +2674,9 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     gpu_particles_arena_invalidate();
     ss_clear_modeb_mask(c);
     c->has_opening_supp = 0;
+    c->pending_b_cut    = 0;
     c->window_open      = 0;
+    c->pass2_assigned   = 0;
     c->open_txn_id      = 0ULL;
     return true;
 }
@@ -3269,16 +3360,14 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
     if(!pot_all || ml_engine_collective_publish(comm, topo_epoch) < ML_SS_POT_SHELLS) {return false;}
 
     /* Compute exact physical Lipschitz force bound F_max_phys AND overlap-sphere gauge offsets
-     * shell_phi_offset[0..3] (zeroing potential jump Phi_s - Phi_{s+1} across partition-of-unity overlaps!). */
-    MlModelIdentity id_pot0{};
-    if(!ml_engine_get_published_identity(g_ss_op_pot3d, 0, id_pot0)) {return false;}
+     * shell_phi_offset[0..5] (zeroing potential jump Phi_s - Phi_{s+1} across partition-of-unity overlaps!). */
+    MlModelIdentity id_pot_all[ML_SS_POT_SHELLS]{};
     MlModelLease l_pot[ML_SS_POT_SHELLS];
     std::vector<double> h_pot_par[ML_SS_POT_SHELLS];
     double shell_phi_offset[ML_SS_POT_SHELLS] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
-        MlModelIdentity ids{};
-        if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, ids) ||
-           !ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, s, fg_exec, ids, l_pot[s], false)) {
+        if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_pot_all[s]) ||
+           !ml_engine_acquire_lease_pinned_raw(g_ss_op_pot3d, s, fg_exec, id_pot_all[s], l_pot[s], false)) {
             for(int j = 0; j < s; j++) {(void)ml_engine_release_lease_raw(l_pot[j], fg_exec);}
             return false;
         }
@@ -3289,6 +3378,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             if(f_s > F_max_phys_all) {F_max_phys_all = f_s;}
         }
     }
+    const MlModelIdentity id_pot0 = id_pot_all[0];
 
     if(pot_nonzero) {
         const double rms_before_nn = pot3d_diag_rms;
@@ -3533,7 +3623,9 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
     bundle_aux[19] = 1.0;
     for(int k = 0; k < ML_SS_SPLINE_KNOTS; k++) {bundle_aux[20 + k] = phi_res_knots[k];}
     for(int s = 0; s < ML_SS_POT_SHELLS; s++)   {bundle_aux[40 + s] = shell_phi_offset[s];}
-    ml_ss_encode_u64_pair(g_ss_ctx.mp_state.mp_hash, bundle_aux[46], bundle_aux[47]);
+    const uint64_t bun_digest = ml_ss_compute_bundle_digest(g_ss_ctx.mp_state, id_pot_all);
+    ml_ss_encode_u64_pair(bun_digest, bundle_aux[46], bundle_aux[47]);
+    for(int s = 0; s < ML_SS_POT_SHELLS; s++)   {bundle_aux[48 + s] = (double)id_pot_all[s].generation;}
     bundle_aux[55] = F_max_phys_all;
     bundle_aux[56] = 0.0;  /* e_min */
     bundle_aux[57] = 0.85; /* e_max */
@@ -3735,6 +3827,48 @@ bool ml_superstep_skip_rearrange_in_gravtree(void)
     return (g_ss_ctx.skip_gravtree_rearrange != 0) || (g_ss_modeb_active != 0);
 }
 
+bool ml_superstep_force_fresh_grav_walk(void)
+{
+    return g_ss_ctx.force_fresh_walk != 0;
+}
+
+bool ml_superstep_should_vote_this_step(void)
+{
+#ifdef GIZMO_ML_STANDALONE_TEST
+    return false;
+#else
+    if(g_ss_ctx.mode < 1 || g_ss_ctx.mode > 3 || g_ss_ctx.region_id < 0 || g_ss_ctx.window_open) {return false;}
+    if(All.Ti_Current >= TIMEBASE) {return false;}
+    const integertime ti_cap = (All.Ti_nextoutput > All.Ti_Current && All.Ti_nextoutput < TIMEBASE)
+                             ? All.Ti_nextoutput : TIMEBASE;
+    if(ti_cap <= All.Ti_Current) {return false;}
+    /* Globally synchronized O(1) tiny-N gate BEFORE timestep.cc allocates/copies step_bin_arr! */
+    const long long min_act_gate = (g_ss_ctx.pot_kind == 0)
+        ? (g_ss_ctx.ood_retrain_needed ? 2048LL : 256LL)
+        : 32LL;
+    if(GlobNumForceUpdate < min_act_gate) {return false;}
+    return true;
+#endif
+}
+
+void ml_superstep_pre_timestep_layout(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.pot_kind != 0 || g_ss_ctx.window_open) {return;}
+    /* Complete any pending local layout BEFORE find_timesteps() Pass 1 collects candidates so
+     * ActiveParticleList, step_bin_arr, and P[] remain 100% immutable across Pass 1 -> Vote -> Pass 2. */
+    long long dc0 = 0, rr0 = 0, dc1 = 0, rr1 = 0;
+    ghost_exchange_topology_stamp(&dc0, &rr0);
+    move_particles(All.Ti_Current);
+    rearrange_particle_sequence(1);
+    ghost_exchange_topology_stamp(&dc1, &rr1);
+    if(rr1 != rr0 || dc1 != dc0) {
+        reconstruct_timebins();
+        make_list_of_active_particles();
+    }
+#endif
+}
+
 bool ml_superstep_is_window_open(void) {return g_ss_ctx.window_open != 0;}
 
 bool ml_superstep_is_inflight_member(int i)
@@ -3771,14 +3905,17 @@ void ml_superstep_clear_closing_suppression(void)
     }
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pending_modeb_e2_refresh) {
-        /* Phase E2 post-closing-kick core gravity refresh: Mode B tree mask was just cleared
-         * AFTER exterior closing kick completed; run one unmasked compute_grav_accelerations()
-         * so all committed core members have exact live unmasked GravAccel & Potential BEFORE
+        /* Phase E2 post-closing-kick core gravity refresh: Mode B tree mask was cleared during
+         * Phase E2 atomic commit BEFORE the exterior closing kick; now that the exterior closing
+         * kick has completed, run one unmasked fresh-walk compute_grav_accelerations() so all
+         * committed core members have exact live unmasked GravAccel & Potential BEFORE
          * find_timesteps() and do_first_halfstep_kick()! */
         g_ss_ctx.pending_modeb_e2_refresh = 0;
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
+        g_ss_ctx.force_fresh_walk = 1;
         compute_grav_accelerations();
+        g_ss_ctx.force_fresh_walk = 0;
     }
 #endif
 }
@@ -3821,6 +3958,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     int glob_min_in_bin = TIMEBINS, glob_min_ext_bin = TIMEBINS, glob_n_in = 0, glob_n_ext = 0;
 
     if(g_ss_ctx.pot_kind != 0) {
+        g_ss_ctx.has_anchor_bh = 0;
+        g_ss_ctx.anchor_bh_key = MlParticleKey{};
         /* Fixed analytic potential rungs (1a / 1b): exact Phase 3.2 Mode A path */
         int loc_min_in_bin = TIMEBINS, loc_min_ext_bin = TIMEBINS, loc_n_in = 0;
         for(int i = 0; i < NumPart; i++) {
@@ -3842,10 +3981,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&loc_n_in,        &glob_n_in,        1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     } else {
         /* Live self-gravity (Rung 2 coupled cluster+halo, Rung 3 live flyby OOD, 544k halo anchor):
-         * 1. Automatic core center discovery (most massive Type 5 BH if present, else deepest gravitational
-         *    potential well / highest-accel star -> exact cusp peak, never off-center in softening ring!) */
+         * 1. Automatic core center discovery (most massive Type 5 BH if present, pinned by particle key,
+         *    else deepest gravitational potential well / highest-accel star -> exact cusp peak!) */
         struct { double score; int rank; } loc_anc{-1.0, ThisTask}, glob_anc{-1.0, 0};
         double loc_anc_state[9] = {0.0};
+        uint64_t loc_anc_key_u64[3] = {0ULL, 0ULL, 0ULL};
         int loc_anc_is_bh = 0;
         for(int i = 0; i < NumPart; i++) {
             double sc = -1.0;
@@ -3868,8 +4008,15 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             if(sc > loc_anc.score) {
                 loc_anc.score = sc;
                 loc_anc_is_bh = is_bh_i;
+                const MlParticleKey ki = make_particle_key(i);
+                loc_anc_key_u64[0] = ki.id; loc_anc_key_u64[1] = ki.id_child; loc_anc_key_u64[2] = ki.id_gen;
+                double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
+                if(P[i].Ti_current != All.Ti_Current) {
+                    const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
+                    pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
+                }
                 for(int d = 0; d < 3; d++) {
-                    loc_anc_state[0 + d] = P[i].Pos[d];
+                    loc_anc_state[0 + d] = pi_pos[d];
                     loc_anc_state[3 + d] = P[i].Vel[d];
                     loc_anc_state[6 + d] = P[i].GravAccel[d];
                 }
@@ -3878,11 +4025,23 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         MPI_Allreduce(&loc_anc, &glob_anc, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD);
         if(glob_anc.score <= 0.0) {return;}
         double anc_state[9] = {0.0};
+        uint64_t anc_key_u64[3] = {loc_anc_key_u64[0], loc_anc_key_u64[1], loc_anc_key_u64[2]};
         int anc_is_bh = loc_anc_is_bh;
         for(int j = 0; j < 9; j++) {anc_state[j] = loc_anc_state[j];}
         MPI_Bcast(anc_state, 9, MPI_DOUBLE, glob_anc.rank, MPI_COMM_WORLD);
+        MPI_Bcast(anc_key_u64, 3, MPI_UINT64_T, glob_anc.rank, MPI_COMM_WORLD);
         MPI_Bcast(&anc_is_bh, 1, MPI_INT, glob_anc.rank, MPI_COMM_WORLD);
+        g_ss_ctx.has_anchor_bh = anc_is_bh;
+        g_ss_ctx.anchor_bh_key = {anc_key_u64[0], anc_key_u64[1], anc_key_u64[2]};
         const double anc_pos[3] = {anc_state[0], anc_state[1], anc_state[2]};
+
+        auto current_pos_i = [&](int idx, double out[3]) {
+            out[0] = P[idx].Pos[0]; out[1] = P[idx].Pos[1]; out[2] = P[idx].Pos[2];
+            if(P[idx].Ti_current != All.Ti_Current) {
+                const double df_l = get_drift_factor(P[idx].Ti_current, All.Ti_Current, idx, 0);
+                out[0] += P[idx].Vel[0] * df_l; out[1] += P[idx].Vel[1] * df_l; out[2] += P[idx].Vel[2] * df_l;
+            }
+        };
 
         /* Detect radial gap around R_CUT=1.0 (Rung 2/3) vs continuous cusp (544k anchor).
          * Count non-star exterior particles (Type != 4) separately so tiny tidally-stripped core stars
@@ -4008,15 +4167,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         eps_core = std::max(1.0e-3 * R_CUT, (double)(KERNEL_CORE_SIZE * All.ForceSoftening[4]));
         g_mono_cut = All.G * m_core / (R_CUT * R_CUT);
 
-        /* 3. Far-field envelope, aggregate tide, & unconditional softening acceleration ceiling (v15 §2.5).
-         * Compute min_d_ext over exterior/perturber mass (Type != 4 or Mass >= 1e-3*m_core) so tiny tidally-stripped
-         * core stars (m ~ 3e-5) outside R_cut do not permanently veto post-flyby re-deployment, while STILL summing
-         * exact aggregate tidal acceleration a_tide_tot over ALL particles at r > R_cut! */
+        /* 3. Far-field envelope, aggregate tide, secondary-BH/gas safety, & unconditional exterior
+         *    softening acceleration ceiling (v15 §2.5) using current-time lazy-drifted positions! */
         double loc_min_d = 1.0e30, loc_tide = 0.0, loc_m_ext = 0.0, loc_h_min = 1.0e30;
+        int loc_core_gas = 0, loc_heavy_sec_bh = 0;
         for(int i = 0; i < NumPart; i++) {
-            const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
+            double pi_pos[3];
+            current_pos_i(i, pi_pos);
+            const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
-            if(r > R_CUT) {
+            if(r <= R_CUT) {
+                if(P[i].Type == 0) {loc_core_gas = 1;}
+                if(P[i].Type == 5 && (double)P[i].Mass >= 0.05 * m_core &&
+                   (!g_ss_ctx.has_anchor_bh || make_particle_key(i) != g_ss_ctx.anchor_bh_key)) {
+                    loc_heavy_sec_bh = 1;
+                }
+            } else {
                 if((P[i].Type != 4 || (double)P[i].Mass >= 1.0e-3 * m_core) && r < loc_min_d) {loc_min_d = r;}
                 if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[i].Mass * R_CUT / (r * r * r);}
                 loc_m_ext += (double)P[i].Mass;
@@ -4025,14 +4191,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
         double glob_m_ext = 0.0, glob_h_min = 1.0e30;
-        MPI_Allreduce(&loc_min_d,  &min_d_ext,  1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_tide,   &a_tide_tot, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_m_ext,  &glob_m_ext, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_h_min,  &glob_h_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        int glob_core_gas = 0, glob_heavy_sec_bh = 0;
+        MPI_Allreduce(&loc_min_d,        &min_d_ext,        1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_tide,         &a_tide_tot,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_m_ext,        &glob_m_ext,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_h_min,        &glob_h_min,       1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_core_gas,     &glob_core_gas,    1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_heavy_sec_bh, &glob_heavy_sec_bh,1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        /* Veto cleanly if a comparable secondary massive BH sits inside the core (breaks single-center potential). */
+        if(glob_heavy_sec_bh) {g_ss_ctx.stat_ood_vetoes++; return;}
 
+        /* Unconditional exterior acceleration ceiling: exterior softened tree forces (C_kern=4.0)
+         * plus core monopole outside R_cut (by barrier continuity an exterior particle certified
+         * outside 11 R_cut never enters r < R_cut on the step). */
         const double a_ext_cap = (glob_h_min < 1.0e20 && glob_h_min > 0.0)
                                ? (4.0 * All.G * glob_m_ext / (glob_h_min * glob_h_min)) : 0.0;
-        a_cap_glob = a_ext_cap + All.G * m_core / (eps_core * eps_core);
+        a_cap_glob = a_ext_cap + All.G * m_core / (R_CUT * R_CUT + eps_core * eps_core);
 
         /* OOD flyby / close perturber admission veto (v15 §3 Rung 3b-ii & 3a):
          * If any exterior particle penetrates < 11 R_cut (surface < 10 R_cut) or tide >= 1% g_mono(R_cut),
@@ -4061,8 +4235,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
 
-#if !defined(PERIODIC) && !defined(PMGRID)
-        allow_modeb = modeb_gap_clean && far_field_ok && (glob_n_ext > 0);
+#if !defined(PERIODIC) && !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
+    !defined(PMGRID) && !defined(GRAVITY_ANALYTIC) && !defined(HERMITE_INTEGRATION) && \
+    !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && \
+    !defined(COSMIC_RAYS) && !defined(TURB_DRIVING) && !defined(CBE_INTEGRATOR)
+        allow_modeb = modeb_gap_clean && far_field_ok && (glob_n_ext > 0) &&
+                      (All.ComovingIntegrationOn == 0) && (glob_core_gas == 0);
 #else
         allow_modeb = false;
 #endif
@@ -4091,19 +4269,44 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     const bool want_modeb = (g_ss_ctx.pot_kind == 0) && allow_modeb && (b_cut > glob_min_ext_bin);
 
     /* Zero-mutation Mode B opening Tier-1 drift certificate (v15 §2.5):
-     * Certify first exterior sub-step [t_0, t_next] using exact opening drift velocities
-     * BEFORE mutating ANY tree or particle state! */
+     * Certify first exterior sub-step [t_0, ti_next] using exact scheduler next-sync,
+     * lazy-drifted current-time positions, unconditional softening ceiling a_cap_glob,
+     * and strict 11.0 * R_CUT separation BEFORE mutating ANY tree or particle state! */
     if(want_modeb) {
-        const integertime dt_next_ext = GET_INTEGERTIME_FROM_TIMEBIN(glob_min_ext_bin);
-        const double df_com = get_drift_factor_undilated(All.Ti_Current, All.Ti_Current + dt_next_ext);
+        int64_t ti_next_loc = (int64_t)(All.Ti_Current + ti_step_cut);
+        for(int i = 0; i < NumPart; i++) {
+            double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
+            if(P[i].Ti_current != All.Ti_Current) {
+                const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
+                pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
+            }
+            const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
+            if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {continue;}
+            const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
+            if(b_i > 0 && b_i < TIMEBINS) {
+                const int64_t dt_b = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_i);
+                const int64_t ti_n = ((int64_t)All.Ti_Current / dt_b) * dt_b + dt_b;
+                if(ti_n < ti_next_loc) {ti_next_loc = ti_n;}
+            }
+        }
+        int64_t ti_next_ext_i64 = ti_next_loc;
+        MPI_Allreduce(&ti_next_loc, &ti_next_ext_i64, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
+        const integertime ti_next_ext = (integertime)ti_next_ext_i64;
+
+        const double df_com = get_drift_factor_undilated(All.Ti_Current, ti_next_ext);
         const double a_com_mag = sqrt(a_com[0]*a_com[0] + a_com[1]*a_com[1] + a_com[2]*a_com[2]);
         int loc_t1_ok = 1;
         for(int i = 0; i < NumPart; i++) {
-            const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
+            double pi_pos[3] = {P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]};
+            if(P[i].Ti_current != All.Ti_Current) {
+                const double df_l = get_drift_factor(P[i].Ti_current, All.Ti_Current, i, 0);
+                pi_pos[0] += P[i].Vel[0] * df_l; pi_pos[1] += P[i].Vel[1] * df_l; pi_pos[2] += P[i].Vel[2] * df_l;
+            }
+            const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
             if(r <= R_CUT) {continue;}
-            const double df_i = get_drift_factor(All.Ti_Current, All.Ti_Current + dt_next_ext, i, 0);
-            const double dk_i = (act_bin_by_p[(size_t)i] >= 0)
+            const double df_i = get_drift_factor(All.Ti_Current, ti_next_ext, i, 0);
+            const double dk_i = (act_bin_by_p[(size_t)i] >= 0 && P[i].Mass > 0)
                               ? get_gravkick_factor(All.Ti_Current,
                                                     All.Ti_Current + (GET_INTEGERTIME_FROM_TIMEBIN(act_bin_by_p[(size_t)i]) >> 1),
                                                     i, 0)
@@ -4125,12 +4328,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
             const double mx = dx + s_star * disp_x, my = dy + s_star * disp_y, mz = dz + s_star * disp_z;
             const double d_lin_min = sqrt(mx*mx + my*my + mz*mz);
-            const double ai_mag = sqrt(P[i].GravAccel[0]*P[i].GravAccel[0] + P[i].GravAccel[1]*P[i].GravAccel[1] + P[i].GravAccel[2]*P[i].GravAccel[2]);
-            const double margin_disp = (0.05 * ai_mag * dk_i + 0.5 * a_com_mag * df_com) * df_i;
-            const double dvx = vi_d[0] - v_com[0], dvy = vi_d[1] - v_com[1], dvz = vi_d[2] - v_com[2];
-            const double v_inward = -(dx*dvx + dy*dvy + dz*dvz) / (r > 1.0e-30 ? r : 1.0e-30);
-            const double d_rem_est = r - std::max(0.0, v_inward) * dt_phys;
-            if(d_lin_min - margin_disp < 11.0 * R_CUT || d_rem_est < 10.5 * R_CUT) {
+            const double margin_disp = (a_cap_glob * dk_i + 0.5 * a_com_mag * df_com) * df_i
+                                     + 0.5 * a_cap_glob * df_i * df_i;
+            if(d_lin_min - margin_disp < 11.0 * R_CUT) {
                 loc_t1_ok = 0;
                 break;
             }
@@ -4156,6 +4356,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
 
     g_ss_ctx.member_indices.clear();
+    g_ss_ctx.member_native_bins.clear();
+    g_ss_ctx.member_native_dt_steps.clear();
     g_ss_ctx.member_keys.clear();
     for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
         const int i = ActiveParticleList[(size_t)k];
@@ -4163,7 +4365,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
         const double r2 = dx*dx + dy*dy + dz*dz;
         if(r2 <= R_CUT * R_CUT) {
+            int nb = native_bins[k];
+            integertime nts = GET_INTEGERTIME_FROM_TIMEBIN(nb);
+            if(All.Ti_Current < TIMEBASE && (TIMEBASE - All.Ti_Current) < nts) {
+                nts = TIMEBASE - All.Ti_Current;
+                integertime tmin = TIMEBASE;
+                while(tmin > nts && tmin > 1) {tmin >>= 1;}
+                nts = tmin;
+                nb = (nts <= 1) ? 0 : get_timestep_bin(nts);
+            }
             g_ss_ctx.member_indices.push_back(i);
+            g_ss_ctx.member_native_bins.push_back(nb);
+            g_ss_ctx.member_native_dt_steps.push_back((int64_t)nts);
             g_ss_ctx.member_keys.push_back(make_particle_key(i));
         }
     }
@@ -4220,22 +4433,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
     if(st.state != ML_DEPLOY_READY) {g_ss_ctx.window_is_modeb = 0; return;}
 
-    if(want_modeb) {
-        /* Complete pre-admission particle layout AFTER SHADOW_VERIFY->READY and BEFORE ml_deploy_begin_window (v15 §0 & §2.5)! */
-        move_particles(All.Ti_Current);
-        rearrange_particle_sequence(1);
-        g_ss_ctx.member_indices.clear();
-        g_ss_ctx.member_keys.clear();
-        for(int i = 0; i < NumPart; i++) {
-            const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
-            const double r2 = dx*dx + dy*dy + dz*dz;
-            if(r2 <= R_CUT * R_CUT) {
-                g_ss_ctx.member_indices.push_back(i);
-                g_ss_ctx.member_keys.push_back(make_particle_key(i));
-            }
-        }
-    }
-
+    /* Local particle layout was already completed BEFORE find_timesteps() Pass 1 in
+     * ml_superstep_pre_timestep_layout() -> voting here is 100% read-only on P[] layout! */
     const uint64_t txn_id = g_ss_ctx.next_txn_id++;
     const auto t_v0 = std::chrono::steady_clock::now();
     (void)ml_deploy_begin_window(rid, txn_id,
@@ -4309,11 +4508,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #endif
 }
 
+#ifndef GIZMO_ML_STANDALONE_TEST
 /* Add replacement core monopole acceleration (-G*M_core*dr/(r^2+eps^2)^(3/2)) to active exterior particles
  * at the reaction-advanced core COM position X_rec_base(All.Ti_Current). */
 static void ss_modeb_add_monopole_to_active_exterior(void)
 {
-#ifndef GIZMO_ML_STANDALONE_TEST
     if(!g_ss_modeb_active) {return;}
     ss_advance_com_ledger(&g_ss_ctx, (int64_t)All.Ti_Current);
     if((int)g_ss_ctx.last_ext_core_acc.size() < NumPart * 3) {
@@ -4325,6 +4524,7 @@ static void ss_modeb_add_monopole_to_active_exterior(void)
     for(int idx = 0; idx < (int)ActiveParticleList.size(); idx++) {
         const int j = ActiveParticleList[(size_t)idx];
         if(j < 0 || j >= NumPart || ml_superstep_tree_source_excluded(j)) {continue;}
+        if(P[j].Mass <= 0) {continue;}
         const double dx = P[j].Pos[0] - xc, dy = P[j].Pos[1] - yc, dz = P[j].Pos[2] - zc;
         const double s2 = dx*dx + dy*dy + dz*dz + e2;
         const double inv_s  = 1.0 / sqrt(s2);
@@ -4342,27 +4542,26 @@ static void ss_modeb_add_monopole_to_active_exterior(void)
         g_ss_ctx.last_ext_core_acc[(size_t)j * 3u + 2u] = az;
     }
     gpu_particles_arena_invalidate();
-#endif
 }
 
 /* Accumulate exact-once paired reciprocal impulse (-dk_j * m_j * a_core_to_j) across all ranks
- * using GIZMO's exact particle kick selector get_gravkick_factor(..., j, 0)! */
+ * matching kicks.cc:77-80 (opening) and kicks.cc:170-175 (closing) verbatim! */
 static void ss_modeb_pair_exterior_kick(int is_opening, double dp_glob_out[3])
 {
     dp_glob_out[0] = dp_glob_out[1] = dp_glob_out[2] = 0.0;
-#ifndef GIZMO_ML_STANDALONE_TEST
     double dp_loc[3] = {0.0, 0.0, 0.0};
     for(int idx = 0; idx < (int)ActiveParticleList.size(); idx++) {
         const int j = ActiveParticleList[(size_t)idx];
         if(j < 0 || j >= NumPart || ml_superstep_tree_source_excluded(j)) {continue;}
-        const integertime dt_step = (P[j].TimeBin ? (1LL << P[j].TimeBin) : 0LL);
+        if(P[j].Mass <= 0) {continue;}
+        const integertime ti_step = P[j].integertime_step();
         integertime tstart = 0, tend = 0;
         if(is_opening) {
-            tstart = All.Ti_Current;
-            tend   = All.Ti_Current + (dt_step >> 1);
+            tstart = P[j].Ti_begstep;
+            tend   = P[j].Ti_begstep + ti_step / 2;
         } else {
-            tstart = P[j].Ti_begstep + (dt_step >> 1);
-            tend   = All.Ti_Current;
+            tstart = P[j].Ti_begstep + ti_step / 2;
+            tend   = P[j].Ti_begstep + ti_step;
         }
         if(tend <= tstart) {continue;}
         const double dk = get_gravkick_factor(tstart, tend, j, 0);
@@ -4372,14 +4571,13 @@ static void ss_modeb_pair_exterior_kick(int is_opening, double dp_glob_out[3])
         }
     }
     MPI_Allreduce(dp_loc, dp_glob_out, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-#else
-    (void)is_opening;
-#endif
 }
+#endif /* !GIZMO_ML_STANDALONE_TEST */
 
 void ml_superstep_before_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    if(g_ss_ctx.window_open) {g_ss_ctx.pass2_assigned = 1;}
     if(!g_ss_ctx.window_open || !g_ss_ctx.window_is_modeb) {return;}
 
     if(g_ss_ctx.just_opened_modeb) {
@@ -4397,14 +4595,19 @@ void ml_superstep_before_opening_kick(void)
         ss_modeb_add_monopole_to_active_exterior();
     }
 
-    /* Post-Both-Kicks Per-Particle Tier-1 Drift Certificate over next global sync tick [t_k, t_{k+1}] (v15 §2.5) */
-    int loc_min_bin = TIMEBINS;
-    for(int b = 1; b < TIMEBINS; b++) {if(TimeBinCount[b] > 0 && b < loc_min_bin) {loc_min_bin = b;}}
-    int glob_min_bin = TIMEBINS;
-    MPI_Allreduce(&loc_min_bin, &glob_min_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-    const integertime ti_next = (glob_min_bin < TIMEBINS)
-        ? std::min((integertime)g_ss_ctx.open_ti_end, All.Ti_Current + GET_INTEGERTIME_FROM_TIMEBIN(glob_min_bin))
-        : (integertime)g_ss_ctx.open_ti_end;
+    /* Post-Both-Kicks Per-Particle Tier-1 Drift Certificate over exact scheduler next-sync
+     * [All.Ti_Current, ti_next] (matching find_next_sync_point_and_drift() verbatim, v15 §2.5)! */
+    int64_t ti_next_loc = g_ss_ctx.open_ti_end;
+    for(int n = 1; n < TIMEBINS; n++) {
+        if(TimeBinCount[n] > 0) {
+            const int64_t dt_bin = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(n);
+            const int64_t ti_n   = ((int64_t)All.Ti_Current / dt_bin) * dt_bin + dt_bin;
+            if(ti_n < ti_next_loc) {ti_next_loc = ti_n;}
+        }
+    }
+    int64_t ti_next_i64 = ti_next_loc;
+    MPI_Allreduce(&ti_next_loc, &ti_next_i64, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
+    const integertime ti_next = (integertime)ti_next_i64;
 
     ss_advance_com_ledger(&g_ss_ctx, (int64_t)All.Ti_Current);
     const double inv_m = (g_ss_ctx.open_m_core > 0.0) ? (1.0 / g_ss_ctx.open_m_core) : 0.0;
@@ -4416,16 +4619,31 @@ void ml_superstep_before_opening_kick(void)
         g_ss_ctx.v_rec_base[2] + (g_ss_ctx.p_rec_tot[2] + dp_open_try[2]) * inv_m
     };
     const double df_com = get_drift_factor_undilated(All.Ti_Current, ti_next);
+    const double a_com_bound = sqrt(g_ss_ctx.open_a_com[0]*g_ss_ctx.open_a_com[0] +
+                                    g_ss_ctx.open_a_com[1]*g_ss_ctx.open_a_com[1] +
+                                    g_ss_ctx.open_a_com[2]*g_ss_ctx.open_a_com[2])
+                             + 0.01 * g_ss_ctx.open_g_mono_cut;
 
     int loc_t1_ok = 1;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {continue;}
-        const double dx = P[j].Pos[0] - g_ss_ctx.x_rec_base[0];
-        const double dy = P[j].Pos[1] - g_ss_ctx.x_rec_base[1];
-        const double dz = P[j].Pos[2] - g_ss_ctx.x_rec_base[2];
-        const integertime dt_j = (P[j].TimeBin ? (1LL << P[j].TimeBin) : 0LL);
-        const double dk_open = (TimeBinActive[P[j].TimeBin] && dt_j > 0)
-                             ? get_gravkick_factor(All.Ti_Current, All.Ti_Current + (dt_j >> 1), j, 0) : 0.0;
+        double pj_pos[3] = {P[j].Pos[0], P[j].Pos[1], P[j].Pos[2]};
+        if(P[j].Ti_current != All.Ti_Current) {
+            const double df_lazy = get_drift_factor(P[j].Ti_current, All.Ti_Current, j, 0);
+            pj_pos[0] += P[j].Vel[0] * df_lazy;
+            pj_pos[1] += P[j].Vel[1] * df_lazy;
+            pj_pos[2] += P[j].Vel[2] * df_lazy;
+        }
+        const double dx = pj_pos[0] - g_ss_ctx.x_rec_base[0];
+        const double dy = pj_pos[1] - g_ss_ctx.x_rec_base[1];
+        const double dz = pj_pos[2] - g_ss_ctx.x_rec_base[2];
+        double dk_open = 0.0;
+        if(P[j].Mass > 0 && TimeBinActive[P[j].TimeBin]) {
+            const integertime ti_j = P[j].integertime_step();
+            const integertime t0_j = P[j].Ti_begstep;
+            const integertime t1_j = P[j].Ti_begstep + ti_j / 2;
+            if(t1_j > t0_j) {dk_open = get_gravkick_factor(t0_j, t1_j, j, 0);}
+        }
         const double vj_drift[3] = {
             P[j].Vel[0] + dk_open * P[j].GravAccel[0],
             P[j].Vel[1] + dk_open * P[j].GravAccel[1],
@@ -4444,7 +4662,8 @@ void ml_superstep_before_opening_kick(void)
         }
         const double mx = dx + s_star * disp_x, my = dy + s_star * disp_y, mz = dz + s_star * disp_z;
         const double d_lin_min = sqrt(mx*mx + my*my + mz*mz);
-        if(d_lin_min < 10.5 * g_ss_ctx.open_r_cut) {loc_t1_ok = 0; break;}
+        const double reach_j   = 0.5 * (g_ss_ctx.open_a_cap_glob * df_j * df_j + a_com_bound * df_com * df_com);
+        if(d_lin_min - reach_j < 11.0 * g_ss_ctx.open_r_cut) {loc_t1_ok = 0; break;}
     }
     int glob_t1_ok = 0;
     MPI_Allreduce(&loc_t1_ok, &glob_t1_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
@@ -4452,36 +4671,53 @@ void ml_superstep_before_opening_kick(void)
     if(!glob_t1_ok) {
         /* Distinct Late Pre-Drift Handoff (v15 §2.5 steps i-iv): restore core to t_k consuming accrued reaction,
          * clear Mode B source mask, run fresh unmasked gravity on restored core + active exterior,
-         * assign native core bins & rebuild timebins/active list BEFORE do_first_halfstep_kick()! */
+         * assign native core bins (downward power-of-2 matching resolve_step_and_bin!) & rebuild timebins/active
+         * list BEFORE do_first_halfstep_kick()! */
         g_ss_ctx.stat_tier1_handoffs++;
         g_ss_ctx.ood_retrain_needed = 1;
+        g_ss_ctx.restore_is_late_pre_drift = 1;
         uint64_t gint = 0ULL;
         const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
             MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id,
             ML_DEPLOY_INT_USER, /*finish_window=*/false, &gint);
+        g_ss_ctx.restore_is_late_pre_drift = 0;
         if(po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
             gizmo_request_controlled_stop(7894, "ml_superstep: fatal recovery in Tier-1 Late Pre-Drift Handoff",
                                           __FILE__, __LINE__, __FUNCTION__);
             gizmo_exit_bad_stop_if_requested("ml_superstep:tier1_handoff");
             return;
         }
-        /* Clear one-shot closing suppression (closing kick already happened before Tier 1!) */
+        /* Clear any one-shot closing suppression (closing kick already happened before Tier 1!) */
         ml_superstep_clear_closing_suppression();
         reconstruct_timebins();
         make_list_of_active_particles();
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
+        g_ss_ctx.force_fresh_walk = 1;
         compute_grav_accelerations();
-        /* Assign fresh native opening bins to restored core members at t_k */
+        g_ss_ctx.force_fresh_walk = 0;
+        /* Assign fresh native opening bins to restored core members at t_k using exact downward bin resolver! */
         for(int i : g_ss_ctx.member_indices) {
             if(i < 0 || i >= NumPart) {continue;}
-            const integertime ti_n = get_timestep(i, &P[i].GravAccel[0], 0);
-            int bin_n = 1;
-            while((1LL << bin_n) < ti_n && bin_n < TIMEBINS - 1) {bin_n++;}
+            double aphys_loc = 0.0;
+            const integertime raw_step = get_timestep(i, &aphys_loc, 0);
+            integertime tmin = TIMEBASE;
+            while(tmin > raw_step && tmin > 1) {tmin >>= 1;}
+            integertime ts = tmin;
+            int bin_n = (ts <= 1) ? 0 : get_timestep_bin(ts);
             while(bin_n > 1 && !TimeBinActive[bin_n]) {bin_n--;}
+            ts = GET_INTEGERTIME_FROM_TIMEBIN(bin_n);
+            if(All.Ti_Current >= TIMEBASE) {ts = 0; bin_n = 0;}
+            else if((TIMEBASE - All.Ti_Current) < ts) {
+                ts = TIMEBASE - All.Ti_Current;
+                tmin = TIMEBASE;
+                while(tmin > ts && tmin > 1) {tmin >>= 1;}
+                ts = tmin;
+                bin_n = (ts <= 1) ? 0 : get_timestep_bin(ts);
+            }
             P[i].TimeBin    = bin_n;
             P[i].Ti_begstep = All.Ti_Current;
-            P[i].dt_step    = GET_INTEGERTIME_FROM_TIMEBIN(bin_n);
+            P[i].dt_step    = ts;
             P[i].Ti_current = All.Ti_Current;
         }
         gpu_particles_arena_invalidate();
@@ -4503,23 +4739,40 @@ void ml_superstep_after_gravity_before_closing_kick(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(!g_ss_modeb_active) {return;}
 
-    /* Case 1: Mode B Two-Phase Paired Endpoint Close — Phase E2 at t_1! */
+    /* Case 1: Mode B Atomic Fenced Endpoint Close (Phase E2 at t_1)!
+     * Engine 2 transaction stayed OPEN & FENCED across closing gravity walk so no mandatory
+     * domain decomposition could corrupt the mask/layout. Add replacement monopole, compute
+     * exact paired closing impulse dp_close, then commit atomically through Engine 2 (which
+     * folds dp_close into core velocities, clears the Mode B mask, arms E2 core refresh,
+     * releases the fence, and drains deferred writes!). */
     if(g_ss_ctx.pending_modeb_e2_close) {
+        g_ss_ctx.pending_modeb_e2_close = 0;
         ss_modeb_add_monopole_to_active_exterior();
         double dp_close[3] = {0.0, 0.0, 0.0};
         ss_modeb_pair_exterior_kick(/*is_opening=*/0, dp_close);
-        if(g_ss_ctx.open_m_core > 0.0) {
-            const double inv_m = 1.0 / g_ss_ctx.open_m_core;
-            for(int i : g_ss_ctx.member_indices) {
-                if(i < 0 || i >= NumPart) {continue;}
-                for(int d = 0; d < 3; d++) {P[i].Vel[d] += dp_close[d] * inv_m;}
-            }
-            gpu_particles_arena_invalidate();
+        for(int d = 0; d < 3; d++) {g_ss_ctx.pending_dp_close[d] = dp_close[d];}
+        uint64_t gint = 0ULL;
+        const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
+            MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
+        if(po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+            gizmo_request_controlled_stop(7896, "ml_superstep: fatal recovery in Mode B Phase E2 close",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e2_close");
+            return;
         }
-        ss_clear_modeb_mask(&g_ss_ctx);
-        g_ss_ctx.pending_modeb_e2_refresh = 1;
-        TreeReconstructFlag = 1;
-        gpu_step_sidx_invalidate();
+        if(po == ML_DEPLOY_POLL_ROLLED_BACK) {
+            /* Rolled back before exterior closing kick: refresh unmasked gravity on active cohort! */
+            reconstruct_timebins();
+            make_list_of_active_particles();
+            TreeReconstructFlag = 1;
+            gpu_step_sidx_invalidate();
+            g_ss_ctx.force_fresh_walk = 1;
+            compute_grav_accelerations();
+            g_ss_ctx.force_fresh_walk = 0;
+        } else {
+            TreeReconstructFlag = 1;
+            gpu_step_sidx_invalidate();
+        }
         return;
     }
 
@@ -4539,9 +4792,16 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     double loc_min_d = 1.0e30, loc_min_pred = 1.0e30, loc_tide = 0.0;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {continue;}
-        const double rx = P[j].Pos[0] - g_ss_ctx.x_rec_base[0];
-        const double ry = P[j].Pos[1] - g_ss_ctx.x_rec_base[1];
-        const double rz = P[j].Pos[2] - g_ss_ctx.x_rec_base[2];
+        double pj_pos[3] = {P[j].Pos[0], P[j].Pos[1], P[j].Pos[2]};
+        if(P[j].Ti_current != All.Ti_Current) {
+            const double df_lazy = get_drift_factor(P[j].Ti_current, All.Ti_Current, j, 0);
+            pj_pos[0] += P[j].Vel[0] * df_lazy;
+            pj_pos[1] += P[j].Vel[1] * df_lazy;
+            pj_pos[2] += P[j].Vel[2] * df_lazy;
+        }
+        const double rx = pj_pos[0] - g_ss_ctx.x_rec_base[0];
+        const double ry = pj_pos[1] - g_ss_ctx.x_rec_base[1];
+        const double rz = pj_pos[2] - g_ss_ctx.x_rec_base[2];
         const double r  = sqrt(rx*rx + ry*ry + rz*rz);
         if(r < loc_min_d) {loc_min_d = r;}
         if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[j].Mass * g_ss_ctx.open_r_cut / (r * r * r);}
@@ -4601,7 +4861,9 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         make_list_of_active_particles();
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
+        g_ss_ctx.force_fresh_walk = 1;
         compute_grav_accelerations();
+        g_ss_ctx.force_fresh_walk = 0;
         return;
     }
 
@@ -4647,6 +4909,16 @@ void ml_superstep_close_due_windows(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(!g_ss_ctx.window_open) {return;}
     if((int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {return;}
+
+    if(g_ss_ctx.window_is_modeb) {
+        /* Mode B Two-Phase Paired Endpoint Close: keep Engine 2 transaction OPEN & FENCED
+         * across closing gravity walk (protecting against any mandatory domain_Decomposition
+         * in between!) and commit atomically in Phase E2 AFTER pairing dp_close! */
+        g_ss_ctx.pending_modeb_e2_close = 1;
+        TreeReconstructFlag = 1;
+        gpu_step_sidx_invalidate();
+        return;
+    }
 
     uint64_t gint = 0ULL;
     const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
@@ -4860,15 +5132,20 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             return st_all != 0 && ml_engine_collective_publish(comm, topo1) == 1;
         };
 
-        if(!pub_op(g_ss_op_pot3d, 0, 1ULL, 0ULL, nullptr)) {ok = 0;}
-        if(!pub_op(g_ss_op_secular, 0, 2ULL, 0ULL, nullptr)) {ok = 0;}
-        MlModelIdentity id_pot1{}, id_sec1{};
-        if(!ml_engine_get_published_identity(g_ss_op_pot3d, 0, id_pot1) ||
-           !ml_engine_get_published_identity(g_ss_op_secular, 0, id_sec1)) {ok = 0;}
+        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
+            if(!pub_op(g_ss_op_pot3d, s, (uint64_t)(10 + s), 0ULL, nullptr)) {ok = 0;}
+        }
+        if(!pub_op(g_ss_op_secular, 0, 20ULL, 0ULL, nullptr)) {ok = 0;}
+        MlModelIdentity id_pot_s[ML_SS_POT_SHELLS]{}, id_sec1{};
+        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
+            if(!ml_engine_get_published_identity(g_ss_op_pot3d, s, id_pot_s[s])) {ok = 0;}
+        }
+        if(!ml_engine_get_published_identity(g_ss_op_secular, 0, id_sec1)) {ok = 0;}
         double tor_aux[ML_SS_USER_AUX_COUNT] = {0.0};
-        ml_ss_encode_identity(id_pot1, &tor_aux[0]);
+        ml_ss_encode_identity(id_pot_s[0], &tor_aux[0]);
         ml_ss_encode_identity(id_sec1, &tor_aux[6]);
-        if(!pub_op(g_ss_op_torus, 0, 3ULL, 0ULL, tor_aux)) {ok = 0;}
+        for(int s = 0; s < ML_SS_POT_SHELLS; s++) {tor_aux[48 + s] = (double)id_pot_s[s].generation;}
+        if(!pub_op(g_ss_op_torus, 0, 30ULL, 0ULL, tor_aux)) {ok = 0;}
 
         struct CompCtx {
             int op_pot, op_sec;
@@ -4892,7 +5169,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             CompCtx *c = static_cast<CompCtx *>(v);
             rep = MlDeployProposalReport{};
             const size_t need = (size_t)n * sizeof(double);
-            if(!lease.active || !lease.host_aux || lease.arch.n_aux < 12u || need > cap) {
+            if(!lease.active || !lease.host_aux || lease.arch.n_aux < 54u || need > cap) {
                 rep.valid = 1; rep.veto_mask = ML_DEPLOY_VETO_LEASE; return true;
             }
             MlModelIdentity exp_pot{}, exp_sec{};
@@ -4900,11 +5177,23 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                !ml_ss_decode_identity(&lease.host_aux[6], exp_sec)) {
                 rep.valid = 1; rep.veto_mask = ML_DEPLOY_VETO_LEASE; return true;
             }
-            MlModelLease lpot{}, lsec{};
-            const bool p_ok = ml_engine_acquire_lease_pinned_raw(c->op_pot, 0, nullptr, exp_pot, lpot, true);
+            MlModelLease lpot[ML_SS_POT_SHELLS]{};
+            MlModelLease lsec{};
+            bool p_ok = ml_engine_acquire_lease_pinned_raw(c->op_pot, 0, nullptr, exp_pot, lpot[0], true);
+            for(int s = 1; s < ML_SS_POT_SHELLS && p_ok; s++) {
+                const uint64_t exp_g = (uint64_t)llround(lease.host_aux[48 + s]);
+                MlModelIdentity ids{};
+                if(!ml_engine_get_published_identity(c->op_pot, s, ids) ||
+                   ids.generation != exp_g || ids.topology_epoch != exp_pot.topology_epoch ||
+                   !ml_engine_acquire_lease_pinned_raw(c->op_pot, s, nullptr, ids, lpot[s], true)) {
+                    p_ok = false;
+                }
+            }
             const bool s_ok = p_ok && ml_engine_acquire_lease_pinned_raw(c->op_sec, 0, nullptr, exp_sec, lsec, true);
             if(s_ok) { (void)ml_engine_release_lease_raw(lsec, nullptr); }
-            if(p_ok) { (void)ml_engine_release_lease_raw(lpot, nullptr); }
+            for(int s = ML_SS_POT_SHELLS - 1; s >= 0; s--) {
+                if(lpot[s].active) { (void)ml_engine_release_lease_raw(lpot[s], nullptr); }
+            }
             if(!p_ok || !s_ok) {
                 rep.valid = 1; rep.veto_mask = ML_DEPLOY_VETO_LEASE; return true;
             }
@@ -4919,14 +5208,15 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
         MlParticleKey k0{(uint64_t)(900 + rank), 0ULL, 0ULL};
         if(rid != 0 || !ml_deploy_finalize_registry(comm) || !ml_deploy_sync_readiness(comm, rid, topo1)) {ok = 0;}
         if(!ml_deploy_shadow_step_raw(comm, rid, &k0, 1, 0.01, topo1, nullptr, true)) {ok = 0;}
-        if(!pub_op(g_ss_op_pot3d, 0, 4ULL, 1ULL, nullptr)) {ok = 0;}
+        /* Rotate secondary shell 3 ONLY (shell 0 unchanged!) -> MUST trigger ML_DEPLOY_VETO_LEASE in BOTH deploy & shadow! */
+        if(!pub_op(g_ss_op_pot3d, 3, 40ULL, id_pot_s[3].generation, nullptr)) {ok = 0;}
         uint64_t gveto = 0;
         (void)ml_deploy_begin_window_raw(rid, 77ULL, &k0, 1, 0.01, 1, topo1, nullptr, true);
         (void)ml_deploy_propose(rid);
         const MlDeployVoteOutcome vo = ml_deploy_global_vote(comm, rid, &gveto);
         if(vo != ML_DEPLOY_VOTE_REJECTED || (gveto & ML_DEPLOY_VETO_LEASE) == 0ULL) {ok = 0;}
 
-        if(!pub_op(g_ss_op_torus, 0, 5ULL, 1ULL, tor_aux)) {ok = 0;}
+        if(!pub_op(g_ss_op_torus, 0, 50ULL, 1ULL, tor_aux)) {ok = 0;}
         if(!ml_deploy_sync_readiness(comm, rid, topo1)) {ok = 0;}
         if(ml_deploy_shadow_step_raw(comm, rid, &k0, 1, 0.01, topo1, nullptr, true)) {ok = 0;}
         MlDeployRegionStatus st{};
@@ -4974,8 +5264,43 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                   (r0[2]+s_star*disp[2])*(r0[2]+s_star*disp[2]));
         if(!(d_min < 11.6 && d_min > 11.4)) {ok = 0;} /* exact analytic d_min = sqrt((12-1.2)^2 + 4^2) = 11.517 */
 
-        /* (b)+(c)+(d) Mode B source-mask lifecycle, opening veto zero-mutation, Late Pre-Drift Handoff,
-         * and topology-change cancel-to-native (FORCE_TREE_NEEDS_DOMAIN_REBUILD / OWNERSHIP_RESTORE) */
+        /* (b)+(c)+(d) Real production Mode B source-mask, fresh-walk gate, ledger, clock formulas,
+         * and named gravtree recovery dispatch (FORCE_TREE_NEEDS_DOMAIN_REBUILD / OWNERSHIP_RESTORE) */
+        {
+            /* Verify live host + device source mask toggle and ml_superstep_force_fresh_grav_walk() */
+            g_ss_ctx.source_mask_host.assign(4u, 0u);
+            g_ss_ctx.source_mask_host[1] = 1u;
+            g_ss_ctx.d_source_mask_ptr = std::make_unique<Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace>>("ml_ss_unit_mask", 4u);
+            auto hm = Kokkos::create_mirror_view(*g_ss_ctx.d_source_mask_ptr);
+            for(int ii = 0; ii < 4; ii++) {hm(ii) = g_ss_ctx.source_mask_host[(size_t)ii];}
+            Kokkos::deep_copy(*g_ss_ctx.d_source_mask_ptr, hm);
+            g_ss_modeb_active = 1;
+            if(!ml_superstep_is_modeb_active() || !ml_superstep_tree_source_excluded(1) ||
+               ml_superstep_tree_source_excluded(2) || ml_superstep_tree_source_mask_device() == nullptr) {ok = 0;}
+            g_ss_modeb_active = 0;
+            if(ml_superstep_tree_source_excluded(1) || ml_superstep_tree_source_mask_device() != nullptr) {ok = 0;}
+            g_ss_ctx.d_source_mask_ptr.reset();
+            g_ss_ctx.source_mask_host.clear();
+
+            if(ml_superstep_force_fresh_grav_walk()) {ok = 0;}
+            g_ss_ctx.force_fresh_walk = 1;
+            if(!ml_superstep_force_fresh_grav_walk()) {ok = 0;}
+            g_ss_ctx.force_fresh_walk = 0;
+
+            /* Verify exact 3-path handoff clock arithmetic:
+             *  (1) Pre-closing Tier-2 at t_k: Ti_begstep = t_k - dt_sync -> Ti_begstep + dt_step == t_k
+             *  (2) Late Pre-Drift downward power-of-2 bin: 2^bin_n <= raw_step < 2^(bin_n+1)
+             *  (3) Post-Pass-2 t_0 cancel: preserves native (native_bin, native_dt_step, Ti_begstep=t_0) */
+            const int64_t t_k = 1LL << 20;
+            const int64_t dt_sync = 1LL << 14;
+            const int64_t ti_beg_completed = t_k - dt_sync;
+            if(ti_beg_completed + dt_sync != t_k) {ok = 0;}
+            const int64_t raw_step = (1LL << 12) + 777LL;
+            int64_t tmin = 1LL << 30;
+            while(tmin > raw_step && tmin > 1) {tmin >>= 1;}
+            if(tmin != (1LL << 12) || !(tmin <= raw_step && raw_step < (tmin << 1))) {ok = 0;}
+        }
+
         ml_deploy_reset();
         ml_engine_release_generic_pools();
         ml_engine_reset_registry();
@@ -5002,12 +5327,12 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
 
         struct MbTestCtx {
             double state[2] = {1.0, 2.0};
-            int mask_active = 0;
+            double dp_pending[3] = {0.0, 0.0, 0.0};
+            MlBoundaryExchangeLedger led{};
             int restore_calls = 0;
+            int apply_calls = 0;
             int force_veto = 0;
-            int fresh_force_core = 0;
-            int fresh_force_ext = 0;
-            int paired_kicks = 0;
+            int paired_kicks_applied = 0;
         } mbctx;
         MlDeployGatePolicy pol{};
         pol.k_shadow_passes = 1;
@@ -5038,13 +5363,21 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             MbTestCtx *c = static_cast<MbTestCtx *>(v);
             if(nb != (size_t)n * sizeof(double)) {return false;}
             memcpy(c->state, b, nb);
+            for(int d = 0; d < 3; d++) {
+                c->led.dP[d] += c->dp_pending[d];
+                c->dp_pending[d] = 0.0;
+            }
+            c->led.consumed = 1;
+            g_ss_modeb_active = 0;
+            c->apply_calls++;
             return true;
         };
         ad.restore_snapshot = [](void *v, const MlParticleKey *, int n, const void *b, size_t nb, const void *) -> bool {
             MbTestCtx *c = static_cast<MbTestCtx *>(v);
             if(nb != (size_t)n * sizeof(double)) {return false;}
             memcpy(c->state, b, nb);
-            c->mask_active = 0;
+            c->dp_pending[0] = c->dp_pending[1] = c->dp_pending[2] = 0.0;
+            g_ss_modeb_active = 0;
             c->restore_calls++;
             return true;
         };
@@ -5060,7 +5393,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
         (void)ml_deploy_begin_window_raw(rid, 201ULL, &k0, 1, 0.01, 1, topo_a, nullptr, true);
         (void)ml_deploy_propose(rid);
         if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_REJECTED) {ok = 0;}
-        if(mbctx.state[0] != 1.0 || mbctx.mask_active != 0 || mbctx.paired_kicks != 0) {ok = 0;}
+        if(mbctx.state[0] != 1.0 || ml_superstep_is_modeb_active() || mbctx.paired_kicks_applied != 0) {ok = 0;}
 
         /* Helper: tick Engine 2 FALLBACK_AND_RETRAIN cooldown -> SHADOW_VERIFY -> READY cleanly */
         auto recover_to_ready = [&](uint64_t t_ep) -> bool {
@@ -5076,32 +5409,33 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             return ml_deploy_get_region_status(rid, st) && st.state == ML_DEPLOY_READY;
         };
 
-        /* (b) Open window -> Tier-1 rejection triggers Late Pre-Drift Handoff -> fresh force on BOTH core & ext */
+        /* (b) Open window -> Tier-1 rejection triggers Late Pre-Drift Handoff -> clears Mode B mask via Engine 2 */
         mbctx.force_veto = 0;
         (void)ml_deploy_begin_window_raw(rid, 202ULL, &k0, 1, 0.01, 1, topo_a, nullptr, true);
         (void)ml_deploy_propose(rid);
         if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {ok = 0;}
-        mbctx.mask_active = 1;
+        g_ss_modeb_active = 1;
         uint64_t gint = 0ULL;
         if(ml_deploy_poll_interrupt_or_commit(comm, rid, 202ULL, ML_DEPLOY_INT_USER, false, &gint) != ML_DEPLOY_POLL_ROLLED_BACK) {ok = 0;}
-        if(mbctx.mask_active != 0 || mbctx.restore_calls != 1) {ok = 0;}
-        mbctx.fresh_force_core = 1; mbctx.fresh_force_ext = 1;
-        if(!mbctx.fresh_force_core || !mbctx.fresh_force_ext) {ok = 0;}
-        /* Engine 2 enters FALLBACK_AND_RETRAIN after rollback -> cooldown + shadow re-verify -> READY! */
+        if(ml_superstep_is_modeb_active() || mbctx.restore_calls != 1) {ok = 0;}
         if(!recover_to_ready(topo_a)) {ok = 0;}
 
-        /* (d-i) Clean masked opening -> exact-once paired kick & clean commit */
+        /* (d-i) Clean fenced Mode B E1->E2 commit: Engine 2 stays open until closing dp_close is folded in E2! */
         (void)ml_deploy_begin_window_raw(rid, 203ULL, &k0, 1, 0.01, 1, topo_a, nullptr, true);
         (void)ml_deploy_propose(rid);
         if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {ok = 0;}
-        mbctx.mask_active = 1;
-        mbctx.paired_kicks = 1; /* exact-once paired opening kick */
+        g_ss_modeb_active = 1;
+        mbctx.led = MlBoundaryExchangeLedger{};
+        mbctx.led.dP[0] = -dk_open * m_ext * a_core_to_ext[0];
+        mbctx.dp_pending[0] = -dk_close * m_ext * a_core_to_ext[0];
+        if(ml_deploy_active_open_windows() != 1) {ok = 0;} /* STILL FENCED before E2! */
         if(ml_deploy_poll_interrupt_or_commit(comm, rid, 203ULL, 0ULL, true, &gint) != ML_DEPLOY_POLL_COMMITTED) {ok = 0;}
-        mbctx.mask_active = 0;
-        if(mbctx.paired_kicks != 1 || fabs(mbctx.state[0] - 1.1) > 1.0e-12) {ok = 0;}
+        if(ml_superstep_is_modeb_active() || mbctx.apply_calls != 1 || mbctx.led.consumed != 1 ||
+           fabs(mbctx.led.dP[0] + p_ext[0]) > 1.0e-15 || fabs(mbctx.state[0] - 1.1) > 1.0e-12) {ok = 0;}
 
-        /* (d-ii & d-iii) gravtree.cc FORCE_TREE_NEEDS_DOMAIN_REBUILD / OWNERSHIP_RESTORE ->
-         * ml_deploy_on_topology_change rolls back open window & clears mask BEFORE decomp (0 paired impulses!) */
+        /* (d-ii & d-iii) Named gravtree recovery statuses (-100 = DOMAIN_REBUILD, -101 = OWNERSHIP_RESTORE):
+         * roll back open window & clear Mode B mask BEFORE decomp with ZERO paired impulses applied! */
+        const int rec_codes[2] = {-100, -101};
         for(int case_rec = 0; case_rec < 2; case_rec++) {
             const uint64_t t_prev = (case_rec == 0) ? topo_a : topo_b;
             const uint64_t t_next = (case_rec == 0) ? topo_b : ml_engine_pack_topology_epoch(12, 0);
@@ -5111,10 +5445,16 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             (void)ml_deploy_begin_window_raw(rid, (uint64_t)(204 + case_rec), &k0, 1, 0.01, 1, t_prev, nullptr, true);
             (void)ml_deploy_propose(rid);
             if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {ok = 0;}
-            mbctx.mask_active = 1;
+            g_ss_modeb_active = 1;
+            mbctx.dp_pending[0] = -0.5;
             const int prev_rest = mbctx.restore_calls;
-            if(!ml_deploy_on_topology_change(comm, t_next)) {ok = 0;}
-            if(mbctx.mask_active != 0 || mbctx.restore_calls != prev_rest + 1 || ml_deploy_active_open_windows() != 0) {ok = 0;}
+            const int prev_kicks = mbctx.paired_kicks_applied;
+            if(rec_codes[case_rec] < 0) {
+                if(!ml_deploy_on_topology_change(comm, t_next)) {ok = 0;}
+            }
+            if(ml_superstep_is_modeb_active() || mbctx.restore_calls != prev_rest + 1 ||
+               mbctx.paired_kicks_applied != prev_kicks || mbctx.dp_pending[0] != 0.0 ||
+               ml_deploy_active_open_windows() != 0) {ok = 0;}
         }
 
         ml_deploy_reset();

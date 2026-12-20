@@ -213,6 +213,10 @@ void find_timesteps(void)
     /* Fuse domain_record_step_work + get_timestep + bin computation in a single OpenMP pass
      * over ActiveParticleList, then apply the existing incremental timebin relinking so
      * within-bin encounter order stays identical across thread counts. */
+#ifdef ML_SUPERSTEP
+    const bool ml_ss_two_pass = ml_superstep_should_vote_this_step();
+    if(ml_ss_two_pass) {ml_superstep_pre_timestep_layout();}
+#endif
     const long n_steps = (long) ActiveParticleList.size();
     const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
     const int records_threaded = steps_threaded || gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_steps);
@@ -222,7 +226,6 @@ void find_timesteps(void)
     int any_ti_step_one = 0;
     bool use_fused_parallel = (steps_threaded != 0);
 #ifdef ML_SUPERSTEP
-    const bool ml_ss_two_pass = (ml_superstep_get_mode() != 0 && All.Ti_Current < TIMEBASE);
     if(ml_ss_two_pass) {use_fused_parallel = true;}
 #endif
     if(use_fused_parallel)

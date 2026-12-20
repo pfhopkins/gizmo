@@ -211,8 +211,12 @@ bool ml_superstep_register_operators(MPI_Comm comm);
 bool ml_superstep_register_deploy_regions(MPI_Comm comm);
 void ml_superstep_preflight_bytes(long long *dev_bytes, long long *pin_bytes);
 
-/* Two-pass find_timesteps() integration: called after Pass 1 computes native_bins[0..n_act-1]
- * without mutating P[i].TimeBin / TimeBinCount / FirstInTimeBin / Ti_begstep / dt_step. */
+/* Two-pass find_timesteps() integration:
+ *  - ml_superstep_should_vote_this_step(): O(1) fast gate before Pass-1 staging (0 allocs / 0 MPI on tiny-N).
+ *  - ml_superstep_pre_timestep_layout(): completes required particle layout BEFORE Pass-1 candidate scan.
+ *  - ml_superstep_prepare_and_vote(): strictly read-only on P[] layout after Pass 1 computes native_bins[]. */
+bool ml_superstep_should_vote_this_step(void);
+void ml_superstep_pre_timestep_layout(void);
 void ml_superstep_prepare_and_vote(const int *native_bins, int n_act);
 int  ml_superstep_maybe_promote_bin(int i, int native_bin);
 
@@ -234,6 +238,7 @@ bool           ml_superstep_is_modeb_active(void);
 bool           ml_superstep_tree_source_excluded(int i);
 const uint8_t *ml_superstep_tree_source_mask_device(void);
 bool           ml_superstep_skip_rearrange_in_gravtree(void);
+bool           ml_superstep_force_fresh_grav_walk(void);
 
 /* Domain decomposition & shutdown hooks. */
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch);
