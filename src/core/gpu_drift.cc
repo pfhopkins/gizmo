@@ -406,7 +406,8 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
 
 /* Stream-ordered device-only drift for an already-deduplicated device index list
  * (e.g. gx_device_receiver_walk's behind candidates). Zero H2D copy, zero compaction
- * scan, zero trailing fence; returns 0 on success or -1 to let caller fall back. */
+ * scan, zero trailing fence.
+ * Returns: 0 on success, -1 on prelaunch refusal (safe to fall back), >0 on postlaunch failure. */
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
                                         int *outside_flag_dev)
 {
@@ -421,16 +422,21 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
     struct EosTableView eos_tables = eos_tables_view();
     struct DriftKickTableView tables;
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {return -1;}
+    using namespace particle_arena;
+    DevicePhase phase{};
+    bool phase_open = false;
+    bool launched = false;
     try {
         GIZMO_GPU_ENSURE_ALL_FRESH();
         const Kokkos::DefaultExecutionSpace exec;
-        using namespace particle_arena;
-        auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN),
-                                  fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL) | fields(FG_RT),
-                                  "drift_unique_async");
+        phase = device_begin(fields(FG_HYDRO_ACCUM),
+                             fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL) | fields(FG_RT),
+                             "drift_unique_async");
+        phase_open = true;
         auto *kp = phase.p;
         auto *kc = phase.cell;
         const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+        launched = true;
         Kokkos::parallel_for("drift_particles_unique_inplace", Kokkos::RangePolicy<>(exec, 0, n_idx),
             KOKKOS_LAMBDA(int k) {
                 const int i = idx_dev[k];
@@ -441,10 +447,29 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
                 }
             });
         device_end(phase);
-        host_walk_shadow_mark_dirty_epoch();
+        phase_open = false;
+        if(gizmo_gpu_memory_is_host_coherent()) {
+            host_walk_shadow_update_device_indices(idx_dev, n_idx);
+        } else {
+            host_walk_shadow_mark_dirty_epoch();
+        }
         return 0;
     } catch(const std::exception &) {
-        try {Kokkos::DefaultExecutionSpace().fence("drift_unique_async_err");} catch(...) {}
+        try {
+            Kokkos::DefaultExecutionSpace().fence("drift_unique_async_err");
+        } catch(const std::exception &) {
+            if(launched) {
+                gizmo_fatal_hard_exit_reviewed(90001017,
+                    "drift_particles_device_unique_async: recovery fence failed with writes in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+        if(phase_open) {device_end(phase);}
+        if(launched) {
+            gizmo_request_controlled_stop(7739, "drift_particles_device_unique_async: in-place drift exception",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 1;
+        }
         return -1;
     }
 #else

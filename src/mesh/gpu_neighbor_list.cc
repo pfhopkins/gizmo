@@ -950,6 +950,7 @@ struct SidxGhostDevPool {
     int             *h_leaf_pin     = nullptr;
     size_t           cap_h_leaf     = 0;
     bool             in_use         = false;
+    bool             bvh_growing    = false;
 
     static constexpr size_t MAX_RETAIN_BYTES = (size_t)32 << 20;
 
@@ -965,6 +966,9 @@ struct SidxGhostDevPool {
         if(in_use || gizmo_gpu_default_space_is_host()) {return false;}
         const size_t total = b_tiles + b_bvh + b_pool + b_rows;
         if(total > MAX_RETAIN_BYTES) {return false;}
+        /* Mark in_use BEFORE the first allocation so HBM pressure reclamation during
+         * a later grow_buf call cannot trim earlier buffers out from under this build. */
+        in_use = true;
         const bool need_grow = (b_tiles > cap_tiles) || (b_bvh > cap_bvh) || (b_pool > cap_pool) || (b_rows > cap_rows);
         if(need_grow) {
             if(device_bytes() > 0) {Kokkos::fence("sidx_ghost_pool_grow");}
@@ -982,10 +986,10 @@ struct SidxGhostDevPool {
                !grow_buf((void **)&d_bvh,   cap_bvh,   b_bvh,   "ngl_sidx_gpool_bvh")   ||
                !grow_buf((void **)&d_pool,  cap_pool,  b_pool,  "ngl_sidx_gpool_pool")  ||
                !grow_buf((void **)&d_rows,  cap_rows,  b_rows,  "ngl_sidx_gpool_rows")) {
+                in_use = false;
                 return false;
             }
         }
-        in_use = true;
         seg->d_tiles = d_tiles;
         seg->d_bvh = d_bvh;
         seg->d_pool = d_pool;
@@ -998,6 +1002,11 @@ struct SidxGhostDevPool {
         const size_t b_lvl = nnodes * sizeof(int);
         const size_t b_leaf = ntiles * sizeof(int);
         if(b_lvl + b_leaf > MAX_RETAIN_BYTES) {return false;}
+        struct BvhGrowGuard {
+            bool &flag;
+            explicit BvhGrowGuard(bool &f) : flag(f) {flag = true;}
+            ~BvhGrowGuard() {flag = false;}
+        } grow_guard(bvh_growing);
         const bool grow_dev = (b_lvl > cap_level_tmp) || (b_leaf > cap_leaf_tmp);
         const bool grow_pin = (b_bvh > cap_h_bvh) || (b_lvl > cap_h_level) || (b_leaf > cap_h_leaf);
         if(grow_dev || grow_pin) {
@@ -1036,7 +1045,7 @@ struct SidxGhostDevPool {
     }
 
     int trim_if_idle(bool force) {
-        if(in_use && !force) {return 0;}
+        if((in_use || bvh_growing) && !force) {return 0;}
         if(!d_tiles && !d_bvh && !d_pool && !d_rows && !d_level_tmp && !d_leaf_tmp &&
            !h_bvh_pin && !h_level_pin && !h_leaf_pin) {return 0;}
         Kokkos::fence("sidx_ghost_pool_release");
@@ -7729,6 +7738,7 @@ struct GxRecvDevicePool {
     bool                         send_slots_busy[2] = {false, false};
     int                         *flags_d       = nullptr; /* [0]=anomaly, [1]=has_undrifted, [2]=unmapped, [3]=outside_extent */
     bool                         in_use        = false;
+    bool                         growing       = false;
 
     static constexpr size_t kSendSlotsPoolMaxElems = 4ULL * 1024ULL * 1024ULL; /* 16 MiB per ping-pong slot */
 
@@ -7812,6 +7822,11 @@ struct GxRecvDevicePool {
     }
 
     bool ensure_resident(size_t need_rkeys, size_t need_tasks) {
+        struct RecvGrowGuard {
+            bool &flag;
+            explicit RecvGrowGuard(bool &f) : flag(f) {flag = true;}
+            ~RecvGrowGuard() {flag = false;}
+        } grow_guard(growing);
         if(!subpass_d) {
             subpass_d = (int64_t *) gizmo_gpu_alloc_device(3u * sizeof(int64_t), "gx_recv_subpass");
             if(!subpass_d) {return false;}
@@ -7857,7 +7872,12 @@ struct GxRecvDevicePool {
     }
 
     bool ensure(size_t need_leaf, size_t need_node, size_t need_j2p, size_t need_batch, size_t need_pair) {
-        if(in_use) {return false;}
+        if(in_use || growing) {return false;}
+        struct RecvGrowGuard {
+            bool &flag;
+            explicit RecvGrowGuard(bool &f) : flag(f) {flag = true;}
+            ~RecvGrowGuard() {flag = false;}
+        } grow_guard(growing);
         if(!flags_d) {
             flags_d = (int *) gizmo_gpu_alloc_device(4u * sizeof(int), "gx_recv_flags");
             if(!flags_d) {return false;}
@@ -7937,7 +7957,7 @@ int gx_device_receiver_last_diag(void) { return g_gx_receiver_last_diag; }
 
 extern "C" int gx_device_receiver_pool_trim_if_idle(void)
 {
-    if(g_gx_recv_pool.in_use || g_gx_recv_pool.device_bytes() == 0) {return 0;}
+    if(g_gx_recv_pool.in_use || g_gx_recv_pool.growing || g_gx_recv_pool.device_bytes() == 0) {return 0;}
     g_gx_recv_pool.release();
     return 1;
 }
@@ -9496,12 +9516,15 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     }
                     if(n_behind > 0) {
                         /* Stream-ordered device-only drift directly from behind_ids_d:
-                         * zero H2D copy, zero drift compaction scan, zero trailing fence. */
+                         * zero H2D copy, zero drift compaction scan, zero trailing fence.
+                         * Return <0 = prelaunch refusal (safe to fall back); >0 = postlaunch failure. */
                         int drift_status = drift_particles_device_unique_async(behind_ids_d, (int)n_behind, ti_now, outside_d);
                         if(drift_status < 0) {
                             drift_status = drift_particles_batch(behind_host, (int)n_behind, ti_now);
                         }
-                        gizmo_mark_lazy_drift_dirty_indices(behind_host, (int)n_behind);
+                        if(drift_status == 0) {
+                            gizmo_mark_lazy_drift_dirty_indices(behind_host, (int)n_behind);
+                        }
                         if(drift_status != 0) {status = GX_RECEIVER_FAILED; break;}
                         if(!lazy_soa) {
                             struct particle_data *pp_now = P;
@@ -9740,13 +9763,18 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     const bool resident_fast_epilogue = (resident && status == GX_RECEIVER_COMPLETED && accepted_total > 0);
     int anomaly = 0;
     int outside_extent = 0;
-    if(!resident_fast_epilogue) {
+    auto drain_device_flags = [&]() -> int {
         int flags_h[4] = {0, 0, 0, 0};
-        Kokkos::deep_copy(UmHostI(flags_h, 4), UmDevI(flags_d, 4));
+        try {
+            Kokkos::deep_copy(UmHostI(flags_h, 4), UmDevI(flags_d, 4));
+        } catch(...) {
+            if(used_device_undrift) {DomainExtentOutgrownLocal = 1;}
+            return GX_RECEIVER_FAILED;
+        }
         anomaly = flags_h[0];
         outside_extent = flags_h[3];
         if(outside_extent) {DomainExtentOutgrownLocal = 1;}
-        /* Stop on a malformed tree, including any walk link into an unstaged node. */
+        if(gizmo_gpu_check_last_error("gx_recv_flags", 4) != 0) {return GX_RECEIVER_FAILED;}
         if(anomaly) {
             printf("gx_device_receiver_walk: task %d encountered an invalid tree index or node bound\n",
                    ThisTask);
@@ -9754,6 +9782,10 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             endrun(90001024);
             return GX_RECEIVER_FAILED;
         }
+        return GX_RECEIVER_COMPLETED;
+    };
+    if(!resident_fast_epilogue) {
+        if(drain_device_flags() != GX_RECEIVER_COMPLETED) {return GX_RECEIVER_FAILED;}
     }
     if(resident && status == GX_RECEIVER_COMPLETED && accepted_total == 0) {
         *device_send_size = 0;
@@ -9765,7 +9797,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             uint64_t *keys = resident_keys.data();
             const size_t slot_capacity = (size_t)std::min<int64_t>(accepted_total, resident_used);
             slots_raw = g_gx_recv_pool.acquire_send_slots(slot_capacity);
-            if(!slots_raw) {return GX_RECEIVER_DECLINED;}
+            if(!slots_raw) {
+                /* Drain async drift + flags BEFORE declining so DomainExtentOutgrownLocal
+                 * and malformed-tree checks are never lost and host replay sees fenced writes. */
+                if(drain_device_flags() != GX_RECEIVER_COMPLETED) {return GX_RECEIVER_FAILED;}
+                return GX_RECEIVER_DECLINED;
+            }
             int *const owners = slots_raw;
             const int *const anom_ptr = anomaly_d;
             const int *const out_ptr = outside_d;
@@ -9891,11 +9928,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             *device_send_size = n_unique;
         } catch(...) {
             try {gizmo_gpu_fence_device();} catch(...) {
+                if(used_device_undrift) {DomainExtentOutgrownLocal = 1;}
                 g_gx_recv_pool.release_send_slots(slots_raw);
                 return GX_RECEIVER_FAILED;
             }
             g_gx_recv_pool.release_send_slots(slots_raw);
             std::fill_n(device_send_counts, n_tasks, 0);
+            if(drain_device_flags() != GX_RECEIVER_COMPLETED) {return GX_RECEIVER_FAILED;}
             return GX_RECEIVER_DECLINED;
         }
     }

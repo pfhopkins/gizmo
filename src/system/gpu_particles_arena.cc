@@ -1012,7 +1012,7 @@ void device_end(DevicePhase &phase)
 {
     require(phase.layout.generation == current_layout.generation, "stale particle arena device phase");
     std::uint64_t seq = 0;
-    if(phase.writes && is_discrete_device()) {
+    if(phase.writes && !gizmo_gpu_default_space_is_host()) {
         const Exec exec;
         seq = record_device_write(exec);
     }

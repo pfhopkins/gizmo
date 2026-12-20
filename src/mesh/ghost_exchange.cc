@@ -1820,8 +1820,6 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     }
     if(piggyback_home && slot_bytes > 0) {
         g_ghost_wb_max_rank_slots = (probe_most[0] == 0) ? 0LL : (probe_most[1] / (long long)slot_bytes);
-    } else if(!recv_target_slots) {
-        g_ghost_wb_max_rank_slots = -1;
     }
     if(probe_most[0] == 0) {return 1;}   /* nothing to send or receive on any rank */
     window_greedy = (probe_most[4] || full_record) && window_slots > 0
@@ -3538,7 +3536,7 @@ static void gx_walk_export_discover(
     if(!receiver_ok) {gx_send_set_abandon(send_set);}
     auto release_resident = [&]() {
         if(res && res->device_send_slots) {
-            gizmo_gpu_free_device_unfenced(res->device_send_slots);
+            gx_recv_release_send_slots(res->device_send_slots);
             res->device_send_slots = nullptr;
         }
     };
@@ -3993,6 +3991,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
     const double diag_payload_t0 = MPI_Wtime();
     g_gx_corridor_diag.post_disc += MPI_Wtime() - post_disc_t0;
     const double post_pay_t0 = MPI_Wtime();
+    g_ghost_wb_max_rank_slots = -1;
     const int fwd_exch_ok = gx_pack_and_forward_particle_exchange(
         send_home_idx, send_count, send_disp,
         &P[NumPart], &CellP[NumPart], recv_count, recv_disp,
