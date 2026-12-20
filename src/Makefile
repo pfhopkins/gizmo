@@ -1319,8 +1319,8 @@ GPU_OBJS += system/timing_breakdown.o
 
 # Device-resident asynchronous Kokkos ML engine (gated strictly on real ML flags)
 ifneq (,$(filter ML_NEURAL_POTENTIAL,$(CONFIGVARS)))
-GPU_OBJS += ml/ml_engine.o
-INCL     += ml/ml_engine.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h
+GPU_OBJS += ml/ml_engine.o ml/ml_deploy_engine.o
+INCL     += ml/ml_engine.h ml/ml_deploy_engine.h ml/ml_solvers.h ml/ml_backend.h ml/ml_device_arena.h
 endif
 
 # classical shared softened-field spatial patches (GRAVITY_SHARED_FIELD_PATCHES or GRAVITY_NBODY_ACCELERATION)
@@ -1585,6 +1585,8 @@ ml/shared_field_patches.o: ml/shared_field_patches.cc $(INCL) $(CONFIG) compile_
 ml/sfp_sparse_poisson.o: ml/sfp_sparse_poisson.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_engine.o: ml/ml_engine.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+ml/ml_deploy_engine.o: ml/ml_deploy_engine.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 ml/ml_halo_surrogate.o: ml/ml_halo_surrogate.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

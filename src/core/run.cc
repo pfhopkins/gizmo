@@ -30,6 +30,7 @@
 #endif
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
+#include "../ml/ml_deploy_engine.h"
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
@@ -325,6 +326,7 @@ void run(void)
             rearrange_particle_sequence(); /* fold the last step's promoted grains into the gas block, so the restart carries their cells */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
+            (void)ml_deploy_before_restart_write(MPI_COMM_WORLD);
             ml_engine_before_restart_write();
 #endif
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
@@ -760,6 +762,7 @@ void run(void)
             rearrange_particle_sequence(); /* fold this step's promoted grains into the gas block, so the restart carries their cells */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
+            (void)ml_deploy_before_restart_write(MPI_COMM_WORLD);
             ml_engine_before_restart_write();
 #endif
             restart(0);		/* write restart file */
@@ -806,6 +809,7 @@ void run(void)
             rearrange_particle_sequence(); /* as above */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
+            (void)ml_deploy_before_restart_write(MPI_COMM_WORLD);
             ml_engine_before_restart_write();
 #endif
             restart(0);		/* write an occasional restart file */

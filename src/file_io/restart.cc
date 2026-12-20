@@ -19,6 +19,7 @@
 #include "../mesh/mode_b_local_walker.h"
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
+#include "../ml/ml_deploy_engine.h"
 #endif
 
 static FILE *fd;
@@ -746,7 +747,7 @@ void restart(int modus)
             {
               if(modus == 0)
                 {
-                  if(!ml_engine_save_state(fd) || !ml_engine_save_gml2(fd))
+                  if(!ml_engine_save_state(fd) || !ml_engine_save_gml2(fd) || !ml_deploy_save_state(fd))
                     {
                       gizmo_request_controlled_stop(7885, "restart: failed to write ML_ENGINE state", __FILE__, __LINE__, __FUNCTION__);
                     }
@@ -772,16 +773,34 @@ void restart(int modus)
                                 {
                                   gizmo_request_controlled_stop(7886, "restart: corrupted or incompatible ML_ENGINE GML2 state", __FILE__, __LINE__, __FUNCTION__);
                                 }
+                              else
+                                {
+                                  const int peek3 = fgetc(fd);
+                                  if(peek3 != EOF)
+                                    {
+                                      ungetc(peek3, fd);
+                                      if(!ml_deploy_load_state_staged(fd, false))
+                                        {
+                                          gizmo_request_controlled_stop(7886, "restart: corrupted or incompatible ML_DEPLOY GMLD state", __FILE__, __LINE__, __FUNCTION__);
+                                        }
+                                    }
+                                  else
+                                    {
+                                      (void)ml_deploy_load_state_staged(fd, true);
+                                    }
+                                }
                             }
                           else
                             {
                               (void)ml_engine_load_gml2_staged(fd, true);
+                              (void)ml_deploy_load_state_staged(fd, true);
                             }
                         }
                     }
                   else
                     {
                       (void)ml_engine_load_gml2_staged(fd, true);
+                      (void)ml_deploy_load_state_staged(fd, true);
                     }
                 }
             }
@@ -835,6 +854,15 @@ void restart(int modus)
         {
           gizmo_request_controlled_stop(7887, "restart: collective ML_ENGINE GML2 validation failed", __FILE__, __LINE__, __FUNCTION__);
           gizmo_exit_bad_stop_if_requested("restart:ml_engine_after_restart_read");
+        }
+      long long ml_d_decomps = 0, ml_d_rearranges = 0;
+      ghost_exchange_topology_stamp(&ml_d_decomps, &ml_d_rearranges);
+      if(!ml_deploy_rebind_after_restart(MPI_COMM_WORLD,
+                                         ml_engine_pack_topology_epoch(ml_d_decomps, ml_d_rearranges),
+                                         true))
+        {
+          gizmo_request_controlled_stop(7887, "restart: collective ML_DEPLOY GMLD validation failed", __FILE__, __LINE__, __FUNCTION__);
+          gizmo_exit_bad_stop_if_requested("restart:ml_deploy_rebind_after_restart");
         }
     }
 #endif

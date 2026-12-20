@@ -1792,10 +1792,35 @@ static int ml_stream_wait_event(const ExecSpace &dst_space, const GizmoGpuEvent 
 #endif
 }
 
+static void *ml_exec_stream_ptr(const void *fg_exec_space)
+{
+    if(!fg_exec_space) {return nullptr;}
+#if defined(KOKKOS_ENABLE_CUDA)
+    const ExecSpace *fexec = static_cast<const ExecSpace *>(fg_exec_space);
+    return reinterpret_cast<void *>(fexec->cuda_stream());
+#elif defined(KOKKOS_ENABLE_HIP)
+    const ExecSpace *fexec = static_cast<const ExecSpace *>(fg_exec_space);
+    return reinterpret_cast<void *>(fexec->hip_stream());
+#else
+    return const_cast<void *>(fg_exec_space);
+#endif
+}
+
+static uint64_t ml_exec_stream_key(const void *fg_exec_space, bool host_sync_only)
+{
+    constexpr uint64_t ML_HOST_SYNC_READER_KEY = 0x8000000000000001ULL;
+    if(host_sync_only) {return ML_HOST_SYNC_READER_KEY;}
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ml_exec_stream_ptr(fg_exec_space));
+    /* Mix raw stream handle with non-zero tag so default stream (0) maps to a canonical key != 0. */
+    return 0x4000000000000000ULL ^ (uint64_t)p;
+}
+
 struct MlReaderSlotState
 {
     bool          used = false;
     uint64_t      exec_id = 0;
+    bool          stream_bound = false;
+    void         *bound_stream = nullptr;
     int           slot_refcount = 0;
     bool          event_created = false;
     bool          event_recorded = false;
@@ -2338,6 +2363,8 @@ void ml_engine_release_generic_pools(void)
                     st.pub_bufs[b].readers[r].event_created = false;
                 }
                 st.pub_bufs[b].readers[r].used = false;
+                st.pub_bufs[b].readers[r].stream_bound = false;
+                st.pub_bufs[b].readers[r].bound_stream = nullptr;
                 st.pub_bufs[b].readers[r].slot_refcount = 0;
                 st.pub_bufs[b].readers[r].event_recorded = false;
                 st.pub_bufs[b].readers[r].sticky_unreusable = false;
@@ -2905,11 +2932,14 @@ bool ml_engine_read_frozen_perm_host(int op_id, int slot_id, uint32_t *out_perm,
     return true;
 }
 
-bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlModelLease &out_lease,
-                             bool host_sync_only)
+static bool ml_engine_acquire_lease_impl(int op_id, int slot_id, uint64_t fg_exec_id,
+                                         bool stream_bound, void *raw_stream,
+                                         const MlModelIdentity *expected_id,
+                                         MlModelLease &out_lease, bool host_sync_only)
 {
     /* Require an empty destination handle so an active reader lease can never be overwritten and leaked. */
     if(out_lease.active) {return false;}
+    if(expected_id != nullptr && !expected_id->is_valid()) {return false;}
     out_lease = MlModelLease{};
     MlOperatorSpec spec{};
     const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
@@ -2918,13 +2948,24 @@ bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlMode
     MlGenericSlotState &st = g_gen_slots[gslot];
     if(st.active_pub_buf < 0 || st.active_pub_buf >= ML_SLOT_BUFFERS) {return false;}
     MlPublishedBufState &buf = st.pub_bufs[st.active_pub_buf];
-    if(!buf.occupied || !buf.meta.valid || buf.quarantined) {return false;}
+    if(!buf.occupied || !buf.meta.valid || buf.quarantined || buf.generation == 0ULL) {return false;}
+    if(expected_id != nullptr) {
+        if(buf.generation != expected_id->generation ||
+           buf.topology_epoch != expected_id->topology_epoch ||
+           buf.content_hash != expected_id->content_hash) {
+            return false;
+        }
+    }
 
-    /* Find existing reader slot for fg_exec_id or an unused/completed slot (never overwrite active/pending!) */
+    /* Find existing reader slot matching exact exec_id (and bound_stream when stream-bound) or an
+     * unused/completed slot. Never alias two distinct streams onto one active/pending reader slot! */
     int r_idx = -1;
     for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
-        if(buf.readers[r].used && buf.readers[r].exec_id == fg_exec_id) {
-            if(buf.readers[r].sticky_unreusable) {return false;}
+        const MlReaderSlotState &rs = buf.readers[r];
+        if(rs.used && rs.exec_id == fg_exec_id) {
+            if(rs.sticky_unreusable) {return false;}
+            if(stream_bound && (!rs.stream_bound || rs.bound_stream != raw_stream)) {continue;}
+            if(!stream_bound && rs.stream_bound) {continue;}
             r_idx = r;
             break;
         }
@@ -2943,6 +2984,10 @@ bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlMode
     if(r_idx < 0) {return false;} /* 5th distinct active/pending reader instance cleanly refused */
 
     MlReaderSlotState &rs = buf.readers[r_idx];
+    if(!rs.used || rs.slot_refcount == 0) {
+        rs.stream_bound = stream_bound;
+        rs.bound_stream = raw_stream;
+    }
     rs.used    = true;
     rs.exec_id = fg_exec_id;
     rs.slot_refcount++;
@@ -2970,6 +3015,40 @@ bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlMode
     return true;
 }
 
+bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlModelLease &out_lease,
+                             bool host_sync_only)
+{
+    return ml_engine_acquire_lease_impl(op_id, slot_id, fg_exec_id, false, nullptr, nullptr,
+                                        out_lease, host_sync_only);
+}
+
+bool ml_engine_acquire_lease_pinned_raw(int op_id, int slot_id, const void *fg_exec_space,
+                                        const MlModelIdentity &expected_id, MlModelLease &out_lease,
+                                        bool host_sync_only)
+{
+    if(!host_sync_only && fg_exec_space == nullptr) {return false;}
+    const bool bind_stream = !host_sync_only;
+    void *raw_stream = bind_stream ? ml_exec_stream_ptr(fg_exec_space) : nullptr;
+    const uint64_t key = ml_exec_stream_key(fg_exec_space, host_sync_only);
+    return ml_engine_acquire_lease_impl(op_id, slot_id, key, bind_stream, raw_stream, &expected_id,
+                                        out_lease, host_sync_only);
+}
+
+bool ml_engine_get_published_identity(int op_id, int slot_id, MlModelIdentity &out_id)
+{
+    out_id = MlModelIdentity{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
+    const MlGenericSlotState &st = g_gen_slots[gslot];
+    if(st.active_pub_buf < 0 || st.active_pub_buf >= ML_SLOT_BUFFERS) {return false;}
+    const MlPublishedBufState &buf = st.pub_bufs[st.active_pub_buf];
+    if(!buf.occupied || !buf.meta.valid || buf.quarantined || buf.generation == 0ULL) {return false;}
+    out_id.generation     = buf.generation;
+    out_id.topology_epoch = buf.topology_epoch;
+    out_id.content_hash   = buf.content_hash;
+    return true;
+}
+
 bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space)
 {
     if(!lease.active) {return false;}
@@ -2988,6 +3067,11 @@ bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space)
     if(lease.host_sync_only) {return true;}
     if(fg_exec_space == nullptr) {
         /* Async reader released without execution space: fail closed as sticky_unreusable! */
+        rs.sticky_unreusable = true;
+        return false;
+    }
+    if(rs.stream_bound && ml_exec_stream_ptr(fg_exec_space) != rs.bound_stream) {
+        /* Anti-aliasing guard: async lease released on a DIFFERENT stream than acquired -> fail closed! */
         rs.sticky_unreusable = true;
         return false;
     }
@@ -3032,6 +3116,8 @@ bool ml_engine_quiesce_slot_leases_raw(int op_id, int slot_id, const void *fg_ex
             rs.sticky_unreusable = false;
             rs.used              = false;
             rs.exec_id           = 0;
+            rs.stream_bound      = false;
+            rs.bound_stream      = nullptr;
         }
     }
     return true;
@@ -6106,8 +6192,9 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
     if(fr) {fclose(fr);}
     if(!ml_engine_after_restart_read(comm)) {ok = 0;}
 
+    const ExecSpace fg_s07;
     MlModelLease lease{};
-    if(!ml_engine_acquire_lease(id, 0, 111ULL, lease, true)) {ok = 0;}
+    if(!ml_engine_acquire_lease(id, 0, 111ULL, lease, false)) {ok = 0;}
     else {
         if(lease.generation != 1ULL || lease.meta.phi_scale != 1.5) {ok = 0;}
         if(my_rank == 0 && (!g_gen_slots[lease.global_slot].pub_opt_valid ||
@@ -6122,7 +6209,6 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
         }
         /* Verify restored device-resident MlModelMeta enforces OOD bounds BEFORE republish (Codex P2-1). */
         {
-            const ExecSpace fg;
             ml_arena::DeviceBuf1D<double>  q_in, q_out;
             ml_arena::DeviceBuf1D<uint8_t> q_ood;
             q_in.ensure(2 * sp.arch.in_dim, "ml_s07_rst_in_d", "ml_s07_rst_in_h", 16);
@@ -6132,14 +6218,14 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
                 q_in.h(d) = 0.0;                  /* inside [-1, 1] */
                 q_in.h(sp.arch.in_dim + d) = 5.0; /* outside [-1, 1] */
             }
-            q_in.copy_to_device(fg, 2 * sp.arch.in_dim);
-            if(!ml_engine_eval_batch_device_raw(lease, q_in.d.data(), q_out.d.data(), q_ood.d.data(), 2, &fg)) {ok = 0;}
-            q_ood.copy_to_host(fg, 2);
-            fg.fence();
+            q_in.copy_to_device(fg_s07, 2 * sp.arch.in_dim);
+            if(!ml_engine_eval_batch_device_raw(lease, q_in.d.data(), q_out.d.data(), q_ood.d.data(), 2, &fg_s07)) {ok = 0;}
+            q_ood.copy_to_host(fg_s07, 2);
+            fg_s07.fence();
             if(q_ood.h(0) != 1u || q_ood.h(1) != 0u) {ok = 0;}
             q_in.release(); q_out.release(); q_ood.release();
         }
-        if(!ml_engine_release_lease_raw(lease, nullptr)) {ok = 0;}
+        if(!ml_engine_release_lease_raw(lease, &fg_s07)) {ok = 0;}
     }
     if(!all_ok(ok)) {return false;}
 
@@ -6885,10 +6971,17 @@ bool ml_engine_eval_batch_device_raw(const MlModelLease &lease, const double *d_
                                      double *d_outputs, uint8_t *d_ood_ok, int n_queries,
                                      const void *fg_exec_space)
 {
-    if(!lease.active || !lease.dev_params || !d_inputs || !d_outputs || n_queries < 0) {return false;}
+    if(!lease.active || lease.host_sync_only || !lease.dev_params || !d_inputs || !d_outputs || n_queries < 0) {return false;}
     if(!g_gen_pools_alloc || lease.op_id < 0 || lease.op_id >= ML_MAX_OPERATORS ||
        lease.global_slot < 0 || lease.global_slot >= g_gen_slots_alloc ||
-       lease.buf_idx < 0 || lease.buf_idx >= ML_SLOT_BUFFERS) {return false;}
+       lease.buf_idx < 0 || lease.buf_idx >= ML_SLOT_BUFFERS ||
+       lease.reader_slot < 0 || lease.reader_slot >= ML_MAX_READER_INSTANCES) {return false;}
+    {
+        const MlReaderSlotState &rs = g_gen_slots[lease.global_slot].pub_bufs[lease.buf_idx].readers[lease.reader_slot];
+        if(rs.stream_bound) {
+            if(fg_exec_space == nullptr || ml_exec_stream_ptr(fg_exec_space) != rs.bound_stream) {return false;}
+        }
+    }
     if(n_queries == 0) {return true;}
 
     const ExecSpace exec = fg_exec_space ? *static_cast<const ExecSpace *>(fg_exec_space) : ExecSpace();

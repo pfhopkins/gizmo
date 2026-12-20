@@ -1097,6 +1097,21 @@ struct MlSampleSliceMeta
 struct MlModelLease;
 bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space);
 
+/* Exact immutable published-model identity pinned across Engine 1 <-> Engine 2 transactions. */
+struct MlModelIdentity
+{
+    uint64_t generation     = 0;
+    uint64_t topology_epoch = 0;
+    uint64_t content_hash   = 0;
+
+    KOKKOS_INLINE_FUNCTION bool is_valid(void) const {return generation != 0ULL;}
+    KOKKOS_INLINE_FUNCTION bool operator==(const MlModelIdentity &o) const
+    {
+        return generation == o.generation && topology_epoch == o.topology_epoch && content_hash == o.content_hash;
+    }
+    KOKKOS_INLINE_FUNCTION bool operator!=(const MlModelIdentity &o) const {return !(*this == o);}
+};
+
 /* Non-copyable, move-only reader lease handle (prevents double-release / stale refcount decrements). */
 struct MlModelLease
 {
@@ -1237,6 +1252,10 @@ bool ml_engine_read_frozen_perm_host(int op_id, int slot_id, uint32_t *out_perm,
 /* Host-serialized multi-instance reader leases on triple-buffered published pool */
 bool ml_engine_acquire_lease(int op_id, int slot_id, uint64_t fg_exec_id, MlModelLease &out_lease,
                              bool host_sync_only = false);
+bool ml_engine_acquire_lease_pinned_raw(int op_id, int slot_id, const void *fg_exec_space,
+                                        const MlModelIdentity &expected_id, MlModelLease &out_lease,
+                                        bool host_sync_only = false);
+bool ml_engine_get_published_identity(int op_id, int slot_id, MlModelIdentity &out_id);
 bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space);
 bool ml_engine_quiesce_slot_leases_raw(int op_id, int slot_id, const void *fg_exec_space = nullptr);
 
@@ -1538,6 +1557,16 @@ inline bool ml_engine_freeze_samples(int op_id, int slot_id,
 {
     return ml_engine_freeze_samples_raw(op_id, slot_id, static_cast<const void *>(prod_exec),
                                         topology_epoch, split_seed, out_meta);
+}
+
+inline bool ml_engine_acquire_lease_pinned(int op_id, int slot_id,
+                                           const Kokkos::DefaultExecutionSpace *fg_exec,
+                                           const MlModelIdentity &expected_id,
+                                           MlModelLease &out_lease,
+                                           bool host_sync_only = false)
+{
+    return ml_engine_acquire_lease_pinned_raw(op_id, slot_id, static_cast<const void *>(fg_exec),
+                                              expected_id, out_lease, host_sync_only);
 }
 
 inline bool ml_engine_release_lease(MlModelLease &lease, const Kokkos::DefaultExecutionSpace *fg_exec)
