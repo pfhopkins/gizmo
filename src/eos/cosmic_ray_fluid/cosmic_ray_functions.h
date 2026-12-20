@@ -1943,196 +1943,211 @@ KOKKOS_INLINE_FUNCTION void cr_shock_deposit_paid_energy(int i, double energy, s
 
 /* routine to do the drift/kick operations for CRs: mode=0 is kick, mode=1 is drift */
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
-{
-    if(dt_entr <= 0) {return 0;} // no update
-
-    const double V_i = pp[i].Mass / cell[i].Density;
-    const double inv_V_i = cell[i].Density / pp[i].Mass;
-    const double inv_L_phys_10 = 10.0 / (pp[i].Get_Particle_Size() * All.cf_atime);
-    const double v_Alfven_gas = Get_Gas_ion_Alfven_speed_i(i, pp, cell);
+struct cr_driftkick_cell_precomp {
+    double V_i;
+    double inv_L_phys_10;
+    double v_Alfven_gas;
 #ifdef MAGNETIC
-    const Vec3<double> B0 = ((mode == 0) ? cell[i].B : cell[i].BPred) * inv_V_i;
-    const double Bmag2 = B0.norm_sq();
-    Vec3<double> bhat = {};
-    double Bmag = 0., inv_Bmag2 = 0., bbGB = 0.;
-    if(Bmag2 > 0) {
-        Bmag = sqrt(Bmag2);
+    Vec3<double> B0;
+    double Bmag2;
+    double inv_Bmag2;
+    Vec3<double> bhat;
+    double bbGB;
+#endif
+};
+
+KOKKOS_INLINE_FUNCTION struct cr_driftkick_cell_precomp CosmicRay_DriftKick_CellPrecomp(
+    int i, int mode, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    struct cr_driftkick_cell_precomp pre = {};
+    pre.V_i = pp[i].Mass / cell[i].Density;
+    pre.inv_L_phys_10 = 10.0 / (pp[i].Get_Particle_Size() * All.cf_atime);
+    pre.v_Alfven_gas = Get_Gas_ion_Alfven_speed_i(i, pp, cell);
+#ifdef MAGNETIC
+    const double inv_V_i = cell[i].Density / pp[i].Mass;
+    pre.B0 = ((mode == 0) ? cell[i].B : cell[i].BPred) * inv_V_i;
+    pre.Bmag2 = pre.B0.norm_sq();
+    if(pre.Bmag2 > 0) {
+        const double Bmag = sqrt(pre.Bmag2);
         const double inv_Bmag = 1.0 / Bmag;
-        inv_Bmag2 = inv_Bmag * inv_Bmag;
-        bhat = B0 * inv_Bmag;
-        bbGB = -dot(bhat, cell[i].Gradients.B.matvec(bhat)) * inv_Bmag;
+        pre.inv_Bmag2 = inv_Bmag * inv_Bmag;
+        pre.bhat = pre.B0 * inv_Bmag;
+        pre.bbGB = -dot(pre.bhat, cell[i].Gradients.B.matvec(pre.bhat)) * inv_Bmag;
+    }
+#endif
+    return pre;
+}
+
+KOKKOS_INLINE_FUNCTION void CosmicRay_Update_DriftKick_Bin(
+    int i, int k_CRegy, double dt_entr, int mode,
+    const struct cr_driftkick_cell_precomp &pre,
+    struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double eCR, u0;
+    if(mode==0) {eCR=cell[i].CosmicRayEnergy[k_CRegy]; u0=cell[i].InternalEnergy;}
+    else {eCR=cell[i].CosmicRayEnergyPred[k_CRegy]; u0=cell[i].InternalEnergyPred;}
+    if(u0<All.MinEgySpec) {u0=All.MinEgySpec;}
+    if(eCR < 0) {eCR=0;}
+    double closure_f1, closure_f2; closure_f1=1; closure_f2=0;
+    double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i,k_CRegy, cell);
+    closure_f1 = 3.-2.*three_chi; closure_f2 = 1.-three_chi;
+
+    Vec3<double> DtCosmicRayFlux={}, flux={};
+    double q_cr=0, cr_m1_k=CRFLUID_REDUCED_C_CODE(k_CRegy), rsol_correction_factor=cosmicrayfluid_rsol_corrfac(k_CRegy);
+    double P0_cr=Get_Gas_CosmicRayPressure(i, k_CRegy, cell);
+    double kappa_abs = fabs(cell[i].CosmicRayDiffusionCoeff[k_CRegy]);
+    double cr_speed = DMAX(cell[i].MaxSignalVel , DMIN(cr_m1_k , kappa_abs * pre.inv_L_phys_10));
+    double gamma_cr = GAMMA_COSMICRAY(k_CRegy);
+    double fac_for_DtCosmicRayFlux = -rsol_correction_factor * kappa_abs * pre.V_i / (gamma_cr-1.);
+    DtCosmicRayFlux = cell[i].Gradients.CosmicRayPressure[k_CRegy];
+#ifdef MAGNETIC
+    if(pre.Bmag2 > 0) {
+        double DtCRDotBhat = dot(DtCosmicRayFlux, pre.B0);
+        DtCosmicRayFlux = fac_for_DtCosmicRayFlux * ((closure_f1*DtCRDotBhat*pre.inv_Bmag2)*pre.B0 + pre.bhat*(closure_f2*P0_cr*pre.bbGB));
+    } else {DtCosmicRayFlux = fac_for_DtCosmicRayFlux * closure_f1 * DtCosmicRayFlux;}
+#else
+    DtCosmicRayFlux = fac_for_DtCosmicRayFlux * closure_f1 * DtCosmicRayFlux;
+#endif
+    double v_Alfven = three_chi * pre.v_Alfven_gas * return_CRbin_nuplusminus_asymmetry(i,k_CRegy, cell);
+    double dt_f_m=DtCosmicRayFlux.norm_sq();
+    double dt_f_mag = (dt_f_m > 0) ? sqrt(dt_f_m) : 0.;
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    double flux_diff=dt_f_mag, flux_stream=fabs(rsol_correction_factor*v_Alfven*(gamma_cr*eCR));
+    const double flux_sum = flux_diff + flux_stream;
+    const double frac_diff = (flux_sum > 0. && isfinite(flux_sum)) ? DMIN(1., DMAX(0., flux_diff / flux_sum)) : 0.;
+    double alpha_v=0.,alpha_qN=0.,alpha_qE=1.,alpha_nu=-0.6,alpha_L=0.,alpha_f0=CR_return_spectral_slope_target(i,k_CRegy, cell);
+    double xi = All.CR_global_max_rigidity_in_bin[k_CRegy] / All.CR_global_min_rigidity_in_bin[k_CRegy];
+    double ln_xi = log(xi);
+    int kCR_m = -1, kCR_p = -1;
+    if(k_CRegy + 1 < N_CR_PARTICLE_BINS && All.CR_species_ID_in_bin[k_CRegy + 1] == All.CR_species_ID_in_bin[k_CRegy]) {
+        kCR_m = k_CRegy; kCR_p = k_CRegy + 1;
+    } else if(k_CRegy > 0 && All.CR_species_ID_in_bin[k_CRegy - 1] == All.CR_species_ID_in_bin[k_CRegy]) {
+        kCR_m = k_CRegy - 1; kCR_p = k_CRegy;
+    }
+    const double beta_k = return_CRbin_beta_factor(-1, k_CRegy, cell);
+    if(kCR_m >= 0 && kCR_p >= 0) {
+        const double xi_pm_sq = (All.CR_global_min_rigidity_in_bin[kCR_p]*All.CR_global_max_rigidity_in_bin[kCR_p])/(All.CR_global_min_rigidity_in_bin[kCR_m]*All.CR_global_max_rigidity_in_bin[kCR_m]);
+        const double beta_p = (kCR_p == k_CRegy) ? beta_k : return_CRbin_beta_factor(-1, kCR_p, cell);
+        const double beta_m = (kCR_m == k_CRegy) ? beta_k : return_CRbin_beta_factor(-1, kCR_m, cell);
+        const double kappa_m = fabs(cell[i].CosmicRayDiffusionCoeff[kCR_m]);
+        const double kappa_p = fabs(cell[i].CosmicRayDiffusionCoeff[kCR_p]);
+        if(xi_pm_sq > 0. && xi_pm_sq != 1. && beta_p > 0. && beta_m > 0. && kappa_m > 0. && kappa_p > 0. && isfinite(kappa_m) && isfinite(kappa_p)) {
+            const double alpha_nu_cand = 2.0 * log((beta_p*beta_p*kappa_m) / (beta_m*beta_m*kappa_p)) / log(xi_pm_sq);
+            if(isfinite(alpha_nu_cand)) {alpha_nu = alpha_nu_cand;}
+        }
+    }
+    if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {alpha_v=1.; alpha_qE=2.;}
+    if(beta_k<1. && beta_k>0.) {double one_minus_beta2=1.-beta_k*beta_k; alpha_v=one_minus_beta2*one_minus_beta2; alpha_qE=1.+sqrt(one_minus_beta2);}
+    alpha_L = -0.5*alpha_nu;
+    double alpha_mu = alpha_v - (alpha_nu + 0*alpha_L);
+    double flux_n_over_e_factor_approx = 1. + ((alpha_qN-alpha_qE)*(alpha_v+alpha_mu)/12.)*ln_xi*ln_xi;
+    double c0_a=1.+DMAX(DMIN(alpha_f0,0.),-6.)-alpha_L, d_ab=2.*alpha_v-alpha_nu, c0_b=c0_a+d_ab, c0_a_e=c0_a+alpha_qE, c0_b_e=c0_b+alpha_qE;
+    const double half_ln_xi = 0.5 * ln_xi;
+    const double log_omega_e = CR_log_sinhc(half_ln_xi * c0_b_e) - CR_log_sinhc(half_ln_xi * c0_a_e);
+    const double log_omega_n = CR_log_sinhc(half_ln_xi * c0_b)   - CR_log_sinhc(half_ln_xi * c0_a);
+    const double omega_k_e = isfinite(log_omega_e) ? exp(log_omega_e) : 0.;
+    if(omega_k_e>0.1 && omega_k_e<2. && isfinite(omega_k_e)) {DtCosmicRayFlux *= omega_k_e;}
+    const double log_ratio = log_omega_n - log_omega_e;
+    double flux_n_over_e_factor = isfinite(log_ratio) ? exp(log_ratio) : 0.;
+    if(!(flux_n_over_e_factor > 0.) || !isfinite(flux_n_over_e_factor)) {flux_n_over_e_factor = isfinite(flux_n_over_e_factor_approx) ? flux_n_over_e_factor_approx : 1.0;}
+    double flux_n_over_e_factor_modulated = 1. + (flux_n_over_e_factor-1.) * frac_diff;
+    if(!isfinite(flux_n_over_e_factor_modulated)) {flux_n_over_e_factor_modulated = 1.0;}
+    cell[i].Flux_Number_to_Energy_Correction_Factor[k_CRegy] = DMAX(DMIN(flux_n_over_e_factor_modulated, 2.0), 0.5);
+#endif
+    if(dt_f_mag>0) {DtCosmicRayFlux *= (1.0 + rsol_correction_factor * v_Alfven * (gamma_cr * eCR) / dt_f_mag);}
+
+    if(mode==0) {flux=cell[i].CosmicRayFlux[k_CRegy];} else {flux=cell[i].CosmicRayFluxPred[k_CRegy];}
+#ifdef MAGNETIC
+    if(pre.Bmag2>0) {
+        double fluxmag=flux.norm_sq(), fluxdot=dot(flux, pre.B0);
+        if(fluxmag>0) {fluxmag=sqrt(fluxmag);} else {fluxmag=0;}
+        if(fluxdot<0) {fluxmag*=-1;}
+        flux = fluxmag * pre.bhat;
     }
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-    double beta_bins[N_CR_PARTICLE_BINS];
-    for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {beta_bins[kb] = return_CRbin_beta_factor(-1, kb, cell);}
-#endif
-
-    int k_CRegy;
-    for(k_CRegy=0;k_CRegy<N_CR_PARTICLE_BINS;k_CRegy++)
-    {
-        double eCR, u0; if(mode==0) {eCR=cell[i].CosmicRayEnergy[k_CRegy]; u0=cell[i].InternalEnergy;} else {eCR=cell[i].CosmicRayEnergyPred[k_CRegy]; u0=cell[i].InternalEnergyPred;} // initial energy
-        if(u0<All.MinEgySpec) {u0=All.MinEgySpec;} // enforced throughout code
-        if(eCR < 0) {eCR=0;} // limit to physical values
-        double closure_f1, closure_f2; closure_f1=1, closure_f2=0; // prefactors for below
-        double three_chi = return_cosmic_ray_anisotropic_closure_function_threechi(i,k_CRegy, cell); // 3*chi = 3*(1-<mu^2>)/2 closure function //
-        closure_f1 = 3.-2.*three_chi; closure_f2 = 1.-three_chi; // prefactors for both terms below //
-
-        // this is the exact solution for the CR flux-update equation over a finite timestep dt: it needs to be solved this way [implicitly] as opposed to explicitly for dt because in the limit of dt_cr_dimless being large, the problem exactly approaches the diffusive solution
-        Vec3<double> DtCosmicRayFlux={}, flux={}; double q_cr=0, cr_m1_k=CRFLUID_REDUCED_C_CODE(k_CRegy), rsol_correction_factor=cosmicrayfluid_rsol_corrfac(k_CRegy), P0_cr, fac_for_DtCosmicRayFlux; P0_cr=Get_Gas_CosmicRayPressure(i, k_CRegy, cell);
-        double kappa_abs = fabs(cell[i].CosmicRayDiffusionCoeff[k_CRegy]);
-        double cr_speed = DMAX(cell[i].MaxSignalVel , DMIN(cr_m1_k , kappa_abs * inv_L_phys_10));
-        double gamma_cr = GAMMA_COSMICRAY(k_CRegy);
-        fac_for_DtCosmicRayFlux = -rsol_correction_factor * kappa_abs * V_i / (gamma_cr-1.);
-        DtCosmicRayFlux = cell[i].Gradients.CosmicRayPressure[k_CRegy];
-#ifdef MAGNETIC // do projection onto field lines
-        if(Bmag2 > 0) {
-            double DtCRDotBhat = dot(DtCosmicRayFlux, B0);
-            DtCosmicRayFlux = fac_for_DtCosmicRayFlux * ((closure_f1*DtCRDotBhat*inv_Bmag2)*B0 + bhat*(closure_f2*P0_cr*bbGB));
-        } else {DtCosmicRayFlux = fac_for_DtCosmicRayFlux * closure_f1 * DtCosmicRayFlux;} // zero-field cell: no direction to project onto, so the isotropic form below
-#else // no field: isotropic, the same form along grad(P_cr) (the field-line curvature term has no counterpart)
-        DtCosmicRayFlux = fac_for_DtCosmicRayFlux * closure_f1 * DtCosmicRayFlux;
-#endif
-        double v_Alfven = three_chi * v_Alfven_gas * return_CRbin_nuplusminus_asymmetry(i,k_CRegy, cell); /* define naive streaming and Alfven speeds */
-        double dt_f_m=DtCosmicRayFlux.norm_sq();
-        double dt_f_mag = (dt_f_m > 0) ? sqrt(dt_f_m) : 0.;
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-        double flux_diff=dt_f_mag, flux_stream=fabs(rsol_correction_factor*v_Alfven*(gamma_cr*eCR)); // estimate contribution to flux from both diffusive and streaming components
-        const double flux_sum = flux_diff + flux_stream;
-        const double frac_diff = (flux_sum > 0. && isfinite(flux_sum)) ? DMIN(1., DMAX(0., flux_diff / flux_sum)) : 0.; // fraction of flux from diffusive term
-        double alpha_v=0.,alpha_qN=0.,alpha_qE=1.,alpha_nu=-0.6,alpha_L=0.,alpha_f0=CR_return_spectral_slope_target(i,k_CRegy, cell); // values of coefficients: replace hard-coded alpha_nu with lookup to actual function numerically, below
-        double xi = All.CR_global_max_rigidity_in_bin[k_CRegy] / All.CR_global_min_rigidity_in_bin[k_CRegy]; // bin width in our units
-        double ln_xi = log(xi);
-        int kCR_m = -1, kCR_p = -1; // want two neighboring bins with same species
-        if(k_CRegy + 1 < N_CR_PARTICLE_BINS && All.CR_species_ID_in_bin[k_CRegy + 1] == All.CR_species_ID_in_bin[k_CRegy]) {
-            kCR_m = k_CRegy; kCR_p = k_CRegy + 1;
-        } else if(k_CRegy > 0 && All.CR_species_ID_in_bin[k_CRegy - 1] == All.CR_species_ID_in_bin[k_CRegy]) {
-            kCR_m = k_CRegy - 1; kCR_p = k_CRegy;
-        }
-        double beta_k = beta_bins[k_CRegy];
-        if(kCR_m >= 0 && kCR_p >= 0) {
-            const double xi_pm_sq = (All.CR_global_min_rigidity_in_bin[kCR_p]*All.CR_global_max_rigidity_in_bin[kCR_p])/(All.CR_global_min_rigidity_in_bin[kCR_m]*All.CR_global_max_rigidity_in_bin[kCR_m]); // square of bin ratio to next bin for numerical derivative
-            const double beta_p = beta_bins[kCR_p], beta_m = beta_bins[kCR_m];
-            const double kappa_m = fabs(cell[i].CosmicRayDiffusionCoeff[kCR_m]);
-            const double kappa_p = fabs(cell[i].CosmicRayDiffusionCoeff[kCR_p]);
-            if(xi_pm_sq > 0. && xi_pm_sq != 1. && beta_p > 0. && beta_m > 0. && kappa_m > 0. && kappa_p > 0. && isfinite(kappa_m) && isfinite(kappa_p)) {
-                const double alpha_nu_cand = 2.0 * log((beta_p*beta_p*kappa_m) / (beta_m*beta_m*kappa_p)) / log(xi_pm_sq); // numerically calculate the slope of the scattering-rate dependence for any functional form
-                if(isfinite(alpha_nu_cand)) {alpha_nu = alpha_nu_cand;}
-            }
-        }
-        if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {alpha_v=1.; alpha_qE=2.;} // correct to non-relativistic values as needed
-        if(beta_k<1. && beta_k>0.) {double one_minus_beta2=1.-beta_k*beta_k; alpha_v=one_minus_beta2*one_minus_beta2; alpha_qE=1.+sqrt(one_minus_beta2);} // these are exact in terms of beta, so good approx here using bin-centered beta values
-        alpha_L = -0.5*alpha_nu; // this is an approximate model, since usually in steady state we end up with alpha_L roughly following this scaling -- but note that to leading order in the most important quantity here which is the -ratio- of omega_n to omega_e, the alpha_L term factors out //
-        double alpha_mu = alpha_v - (alpha_nu + 0*alpha_L); // use value of alpha-mu for diffusive equilibrium, the regime where this term matters [alpha_L term zero'd here because we're taking really the ratio of omega_1 over omega_delta, more like omega_kappa in the reference]
-        double flux_n_over_e_factor_approx = 1. + ((alpha_qN-alpha_qE)*(alpha_v+alpha_mu)/12.)*ln_xi*ln_xi; // approximate series expansion, should use full expressions here
-        double c0_a=1.+DMAX(DMIN(alpha_f0,0.),-6.)-alpha_L, d_ab=2.*alpha_v-alpha_nu, c0_b=c0_a+d_ab, c0_a_e=c0_a+alpha_qE, c0_b_e=c0_b+alpha_qE; // define a bunch of the coefficients we'll need (alpha_qN == 0 so c0_a_n == c0_a, c0_b_n == c0_b)
-        // Exact identity: ((exp(x_b)-1)/x_b) / ((exp(x_a)-1)/x_a) * exp(-0.5*(x_b-x_a)) == sinhc(x_b/2)/sinhc(x_a/2),
-        // evaluated in log-domain so both omega_e and omega_n/omega_e are singularity-free and overflow-free for any finite alpha_nu.
-        const double half_ln_xi = 0.5 * ln_xi;
-        const double log_omega_e = CR_log_sinhc(half_ln_xi * c0_b_e) - CR_log_sinhc(half_ln_xi * c0_a_e);
-        const double log_omega_n = CR_log_sinhc(half_ln_xi * c0_b)   - CR_log_sinhc(half_ln_xi * c0_a);
-        const double omega_k_e = isfinite(log_omega_e) ? exp(log_omega_e) : 0.;
-        if(omega_k_e>0.1 && omega_k_e<2. && isfinite(omega_k_e)) {DtCosmicRayFlux *= omega_k_e;} // correct the energy flux (what we evolve by default) by its omega [this absolute correction is less important than the relative correction below, but since we have it, let's use it]
-        const double log_ratio = log_omega_n - log_omega_e;
-        double flux_n_over_e_factor = isfinite(log_ratio) ? exp(log_ratio) : 0.; // exact value
-        if(!(flux_n_over_e_factor > 0.) || !isfinite(flux_n_over_e_factor)) {flux_n_over_e_factor = isfinite(flux_n_over_e_factor_approx) ? flux_n_over_e_factor_approx : 1.0;}
-        double flux_n_over_e_factor_modulated = 1. + (flux_n_over_e_factor-1.) * frac_diff;
-        if(!isfinite(flux_n_over_e_factor_modulated)) {flux_n_over_e_factor_modulated = 1.0;}
-        cell[i].Flux_Number_to_Energy_Correction_Factor[k_CRegy] = DMAX(DMIN(flux_n_over_e_factor_modulated, 2.0), 0.5); // equilibrium streaming solution is alpha_mu->-alpha_v such that bin-centered is exact, so mean correction applies only to flux 'portion' of this
-#endif
-        if(dt_f_mag>0) {DtCosmicRayFlux *= (1.0 + rsol_correction_factor * v_Alfven * (gamma_cr * eCR) / dt_f_mag);} // (tilde[c]/c) * v_a * (ecr+Pcr), in same direction as gradient wants to 'push' naturally [natural direction of F]
-
-        if(mode==0) {flux=cell[i].CosmicRayFlux[k_CRegy];} else {flux=cell[i].CosmicRayFluxPred[k_CRegy];}
-#ifdef MAGNETIC // do projection onto field lines
-        if(Bmag2>0) {
-            double fluxmag=flux.norm_sq(), fluxdot=dot(flux, B0);
-            if(fluxmag>0) {fluxmag=sqrt(fluxmag);} else {fluxmag=0;}
-            if(fluxdot<0) {fluxmag*=-1;} // points down-field
-            flux = fluxmag * bhat; // re-assign to be along field
-        }
-#endif
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-        double beta_fac = beta_k; // velocity beta, to account for non-relativistic CRs
+    double beta_fac = beta_k;
 #else
-        double beta_fac = return_CRbin_beta_factor(-1,k_CRegy,cell); // velocity beta, to account for non-relativistic CRs
+    double beta_fac = return_CRbin_beta_factor(-1,k_CRegy,cell);
 #endif
-        double dt_cr_dimless = dt_entr * beta_fac*beta_fac * cr_speed*cr_speed * (1./3.) / (MIN_REAL_NUMBER + fabs(cell[i].CosmicRayDiffusionCoeff[k_CRegy] * rsol_correction_factor));
-        dt_cr_dimless = DMIN(dt_cr_dimless , 0.1); // arbitrary limiter here for some additional numerical stability
-        if((dt_cr_dimless > 0)&&(dt_cr_dimless < 20.)) {q_cr = exp(-dt_cr_dimless);} // factor for CR interpolation
-        flux = q_cr*flux + (1.-q_cr)*DtCosmicRayFlux; // updated flux
-        CR_scale_and_limit_flux(flux, 1.0, eCR, cr_m1_k); // limit flux to free-streaming speed without norm_sq overflow
+    double dt_cr_dimless = dt_entr * beta_fac*beta_fac * cr_speed*cr_speed * (1./3.) / (MIN_REAL_NUMBER + fabs(cell[i].CosmicRayDiffusionCoeff[k_CRegy] * rsol_correction_factor));
+    dt_cr_dimless = DMIN(dt_cr_dimless , 0.1);
+    if((dt_cr_dimless > 0)&&(dt_cr_dimless < 20.)) {q_cr = exp(-dt_cr_dimless);}
+    flux = q_cr*flux + (1.-q_cr)*DtCosmicRayFlux;
+    CR_scale_and_limit_flux(flux, 1.0, eCR, cr_m1_k);
 
-        /* update scalar CR energy. first update the CR energies from fluxes. since this is positive-definite, some additional care is needed */
-        double dCR_dt = cell[i].DtCosmicRayEnergy[k_CRegy], eCR_tmp = eCR;
-        double dCR = dCR_dt*dt_entr, dCRmax = 1.e10*(eCR_tmp+MIN_REAL_NUMBER);
+    double dCR_dt = cell[i].DtCosmicRayEnergy[k_CRegy], eCR_tmp = eCR;
+    double dCR = dCR_dt*dt_entr, dCRmax = 1.e10*(eCR_tmp+MIN_REAL_NUMBER);
 #if defined(GALSF)
-        dCRmax = DMAX(2.0*eCR_tmp , 0.1*u0*pp[i].Mass);
+    dCRmax = DMAX(2.0*eCR_tmp , 0.1*u0*pp[i].Mass);
 #endif
-        if(dCR > dCRmax) {dCR=dCRmax;} // don't allow excessively large values
-        if(dCR < -eCR_tmp) {dCR=-eCR_tmp;} // don't allow it to go negative
-        double eCR_0, eCR_00; eCR_00 = eCR_tmp;
-        if(!isfinite(dCR) || !isfinite(eCR_tmp + dCR)) {
-            if(CR_should_log_nonfinite_warning()) {
-                printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy update: ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
-                       (unsigned long long)pp[i].ID, k_CRegy, mode, eCR, dCR);
-            }
-            eCR_tmp = (isfinite(eCR) && eCR > 0.) ? eCR : 0.;
-        } else {
-            eCR_tmp += dCR;
-            if(!(eCR_tmp > 0.)) {eCR_tmp = 0.;}
+    if(dCR > dCRmax) {dCR=dCRmax;}
+    if(dCR < -eCR_tmp) {dCR=-eCR_tmp;}
+    if(!isfinite(dCR) || !isfinite(eCR_tmp + dCR)) {
+        if(CR_should_log_nonfinite_warning()) {
+            printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy update: ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
+                   (unsigned long long)pp[i].ID, k_CRegy, mode, eCR, dCR);
         }
-        if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy]=eCR_tmp;} else {cell[i].CosmicRayEnergyPred[k_CRegy]=eCR_tmp;} // updated energy
-        if(eCR_tmp == 0.) {
-            flux = {}; // a drained bin cannot carry directed flux
-        } else if(eCR_tmp < eCR) {
-            CR_scale_and_limit_flux(flux, 1.0, eCR_tmp, cr_m1_k); // enforce |flux| <= c_red * eCR_tmp after transport energy drain
-        }
-        if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
-        eCR_0 = eCR_tmp; // save this value for below
+        eCR_tmp = (isfinite(eCR) && eCR > 0.) ? eCR : 0.;
+    } else {
+        eCR_tmp += dCR;
+        if(!(eCR_tmp > 0.)) {eCR_tmp = 0.;}
+    }
+    if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy]=eCR_tmp;} else {cell[i].CosmicRayEnergyPred[k_CRegy]=eCR_tmp;}
+    if(eCR_tmp == 0.) {
+        flux = {};
+    } else if(eCR_tmp < eCR) {
+        CR_scale_and_limit_flux(flux, 1.0, eCR_tmp, cr_m1_k);
+    }
+    if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
 
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-        // add update for CR number if evolved explicitly //
-        if(mode==0) // only update on kicks, since we worth with a drift-conserved slope determining the ratio of N and E
-        {
-            double dN = cell[i].DtCosmicRay_Number_in_Bin[k_CRegy]*dt_entr, n0 = cell[i].CosmicRay_Number_in_Bin[k_CRegy], n_new = n0+dN;
-            double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k_CRegy), xm = All.CR_global_min_rigidity_in_bin[k_CRegy] / All.CR_global_rigidity_at_bin_center[k_CRegy], xp = All.CR_global_max_rigidity_in_bin[k_CRegy] / All.CR_global_rigidity_at_bin_center[k_CRegy], xm_e=xm, xp_e=xp;
-            if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {xm_e = xm*xm; xp_e = xp*xp;} // extra power of p in energy equation accounted for here, all that's needed
-            double N_min = eCR_tmp / (E_GeV * xp_e * (1.-1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at highest energy
-            double N_max = eCR_tmp / (E_GeV * xm_e * (1.+1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at lowest energy
-            if(!isfinite(n_new)) {
-                if(CR_should_log_nonfinite_warning()) {
-                    printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
-                           (unsigned long long)pp[i].ID, k_CRegy, n0, dN, eCR_tmp);
-                }
-                n_new = (eCR_tmp > 0.) ? (eCR_tmp / E_GeV) : 0.;
+    if(mode==0)
+    {
+        double dN = cell[i].DtCosmicRay_Number_in_Bin[k_CRegy]*dt_entr, n0 = cell[i].CosmicRay_Number_in_Bin[k_CRegy], n_new = n0+dN;
+        double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k_CRegy), xm = All.CR_global_min_rigidity_in_bin[k_CRegy] / All.CR_global_rigidity_at_bin_center[k_CRegy], xp = All.CR_global_max_rigidity_in_bin[k_CRegy] / All.CR_global_rigidity_at_bin_center[k_CRegy], xm_e=xm, xp_e=xp;
+        if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {xm_e = xm*xm; xp_e = xp*xp;}
+        double N_min = eCR_tmp / (E_GeV * xp_e * (1.-1.e-4));
+        double N_max = eCR_tmp / (E_GeV * xm_e * (1.+1.e-4));
+        if(!isfinite(n_new)) {
+            if(CR_should_log_nonfinite_warning()) {
+                printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
+                       (unsigned long long)pp[i].ID, k_CRegy, n0, dN, eCR_tmp);
             }
-            n_new = DMIN(DMAX(n_new,N_min),N_max); if(!(n_new > 0.) || !isfinite(n_new)) {n_new=0;}
-            cell[i].CosmicRay_Number_in_Bin[k_CRegy] = n_new; // alright, updated CR number for evolution equations
+            n_new = (eCR_tmp > 0.) ? (eCR_tmp / E_GeV) : 0.;
         }
+        n_new = DMIN(DMAX(n_new,N_min),N_max); if(!(n_new > 0.) || !isfinite(n_new)) {n_new=0;}
+        cell[i].CosmicRay_Number_in_Bin[k_CRegy] = n_new;
+    }
 #endif
 
 #if defined(COOLING_OPERATOR_SPLIT)
-        /* now need to account for the adiabatic heating/cooling of the 'fluid', here, with gamma=GAMMA_COSMICRAY(k_CRegy) */
-        double dCR_div = CR_calculate_adiabatic_gasCR_exchange_term(i, dt_entr, (GAMMA_COSMICRAY(k_CRegy)-1.)*eCR_tmp, mode, pp, cell); // this will handle the update below - separate subroutine b/c we want to allow it to appear in a couple different places
+    double dCR_div = CR_calculate_adiabatic_gasCR_exchange_term(i, dt_entr, (GAMMA_COSMICRAY(k_CRegy)-1.)*eCR_tmp, mode, pp, cell);
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
-        if(!isfinite(dCR_div)) {dCR_div = 0.;}
-        dCR_div = DMAX(dCR_div, -eCR_tmp);
+    if(!isfinite(dCR_div)) {dCR_div = 0.;}
+    dCR_div = DMAX(dCR_div, -eCR_tmp);
 #endif
-        double uf = DMAX(u0 - dCR_div/pp[i].Mass , All.MinEgySpec); // final updated value of internal energy per above
-        if(mode==0) {cell[i].InternalEnergy = uf;} else {cell[i].InternalEnergyPred = uf;} // update gas
+    double uf = DMAX(u0 - dCR_div/pp[i].Mass , All.MinEgySpec);
+    if(mode==0) {cell[i].InternalEnergy = uf;} else {cell[i].InternalEnergyPred = uf;}
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
-        double eCR_post_ad = eCR_tmp + dCR_div;
-        if(!(eCR_post_ad > 0.) || !isfinite(eCR_post_ad)) {eCR_post_ad = 0.;}
-        if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy] = eCR_post_ad;} else {cell[i].CosmicRayEnergyPred[k_CRegy] = eCR_post_ad;} // update CRs: note if explicitly evolving spectrum, this is done separately below //
-        if(eCR_post_ad < eCR_tmp) {
-            CR_scale_and_limit_flux(flux, 1.0, eCR_post_ad, cr_m1_k);
-            if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
-        }
+    double eCR_post_ad = eCR_tmp + dCR_div;
+    if(!(eCR_post_ad > 0.) || !isfinite(eCR_post_ad)) {eCR_post_ad = 0.;}
+    if(mode==0) {cell[i].CosmicRayEnergy[k_CRegy] = eCR_post_ad;} else {cell[i].CosmicRayEnergyPred[k_CRegy] = eCR_post_ad;}
+    if(eCR_post_ad < eCR_tmp) {
+        CR_scale_and_limit_flux(flux, 1.0, eCR_post_ad, cr_m1_k);
+        if(mode==0) {cell[i].CosmicRayFlux[k_CRegy]=flux;} else {cell[i].CosmicRayFluxPred[k_CRegy]=flux;}
+    }
 #endif
 #endif
+}
 
-    } // loop over CR bins complete
+KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(dt_entr <= 0) {return 0;}
+    const struct cr_driftkick_cell_precomp pre = CosmicRay_DriftKick_CellPrecomp(i, mode, pp, cell);
+    for(int k_CRegy = 0; k_CRegy < N_CR_PARTICLE_BINS; k_CRegy++) {
+        CosmicRay_Update_DriftKick_Bin(i, k_CRegy, dt_entr, mode, pre, pp, cell);
+    }
 
     cosmic_ray_inject_from_resolved_shocks(i, dt_entr, mode, pp, cell);
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
@@ -2972,13 +2987,60 @@ KOKKOS_INLINE_FUNCTION double Get_CosmicRayGradientLength(int i, int k_CRegy, st
 
 #if ((CRFLUID_DIFFUSION_MODEL <= 0) || (CRFLUID_DIFFUSION_MODEL == 8))
 #define CRFLUID_DIFFUSION_SIMPLE_DEVICE
-/* Device-callable cosmic-ray diffusion coefficient assignment for models 0, 8, and <0
- * (all dependencies are device-callable, allowing fusion into the transport gradient kernel). */
-KOKKOS_INLINE_FUNCTION void CR_assign_diffusion_coeff_simple(int i, struct particle_data *pp, struct gas_cell_data *cell)
+/* Per-bin cosmic-ray diffusion coefficient assignment for models 0, 8, and <0
+ * (SSOT helper shared by both per-cell and bin-parallel transport gradient kernels). */
+KOKKOS_INLINE_FUNCTION double CR_compute_diffusion_coeff_simple_bin(
+    int i, int k_CRegy,
+    const struct particle_data *pp, const struct gas_cell_data *cell,
+    double cr_L_grad_min_sq, double cr_inv_L_grad_max, double cr_inv_vol_i,
+    const Vec3<double> &cr_grad_Bvec, double cr_grad_B2_inv)
 {
+    double DiffusionCoeff = 0.0;
+#if (CRFLUID_DIFFUSION_MODEL == 0) || (CRFLUID_DIFFUSION_MODEL == 8)
+    double dimensionless_kappa = 1.0;
+#if (N_CR_PARTICLE_BINS > 1)
+    dimensionless_kappa = All.CR_diffusion_coeff_bin_factor[k_CRegy];
+#endif
+    DiffusionCoeff = All.CosmicRayDiffusionCoeff * dimensionless_kappa;
+#endif
+#if (CRFLUID_DIFFUSION_MODEL == 8)
+    {
+        const double l00 = 4. / UNIT_LENGTH_IN_KPC;
 #ifdef MAGNETIC
-    const Vec3<double> cr_grad_Bvec = cell[i].Bfield();
-    const double cr_grad_B2_inv = 1.0 / (1.e-46 + cr_grad_Bvec.norm_sq());
+        double gdotB = dot(cr_grad_Bvec, cell[i].Gradients.CosmicRayPressure[k_CRegy]);
+        double CRPressureGradMag = sqrt((1.e-40 + gdotB * gdotB) * cr_grad_B2_inv);
+#else
+        (void)cr_grad_Bvec; (void)cr_grad_B2_inv;
+        double CRPressureGradMag = sqrt(1.e-46 + cell[i].Gradients.CosmicRayPressure[k_CRegy].norm_sq());
+#endif
+        double ecr_i = cell[i].CosmicRayEnergyPred[k_CRegy];
+        double pcr_i = (ecr_i > 0) ? ((GAMMA_COSMICRAY(k_CRegy) - 1.) * ecr_i * cr_inv_vol_i) : 0.0;
+        double L_tmp = pcr_i / CRPressureGradMag * All.cf_atime;
+        if(L_tmp > 0) {L_tmp = 1.0 / (1.0 / L_tmp + cr_inv_L_grad_max);} else {L_tmp = 0;}
+        double lstar = sqrt(cr_L_grad_min_sq + L_tmp * L_tmp);
+        double RGV = return_CRbin_CR_rigidity_in_GV(i, k_CRegy, const_cast<struct gas_cell_data *>(cell));
+        double beta = return_CRbin_beta_factor_at_rigidity(i, k_CRegy, RGV);
+        double l0 = l00 * (0.1 + beta * sqrt(RGV));
+        DiffusionCoeff *= (1. + lstar / l0);
+    }
+#else
+    (void)i; (void)k_CRegy; (void)pp; (void)cell;
+    (void)cr_L_grad_min_sq; (void)cr_inv_L_grad_max; (void)cr_inv_vol_i;
+    (void)cr_grad_Bvec; (void)cr_grad_B2_inv;
+#endif
+    if((DiffusionCoeff <= 0) || isnan(DiffusionCoeff)) {DiffusionCoeff = 0;}
+    return DiffusionCoeff;
+}
+
+KOKKOS_INLINE_FUNCTION void CR_assign_diffusion_coeff_simple_bin(
+    int i, int k_CRegy, struct particle_data *pp, struct gas_cell_data *cell,
+    struct gas_cell_data *cell_write)
+{
+    Vec3<double> cr_grad_Bvec = {};
+    double cr_grad_B2_inv = 0.0;
+#ifdef MAGNETIC
+    cr_grad_Bvec = cell[i].Bfield();
+    cr_grad_B2_inv = 1.0 / (1.e-46 + cr_grad_Bvec.norm_sq());
 #endif
     const double cr_L_grad_min = pp[i].Get_Particle_Size() * All.cf_atime;
     const double cr_L_grad_min_sq = cr_L_grad_min * cr_L_grad_min;
@@ -2986,46 +3048,33 @@ KOKKOS_INLINE_FUNCTION void CR_assign_diffusion_coeff_simple(int i, struct parti
     const double cr_L_grad_max = DMIN(DMAX(1000. * cr_L_grad_min, 500.0 * pp[i].KernelRadius * All.cf_atime), (3.e25 / cr_nH_cgs) / UNIT_LENGTH_IN_CGS);
     const double cr_inv_L_grad_max = 1.0 / cr_L_grad_max;
     const double cr_inv_vol_i = (cell[i].Mass > 0 && cell[i].Density > 0) ? (cell[i].Density / cell[i].Mass) : 0.0;
-#if (CRFLUID_DIFFUSION_MODEL == 8)
-    const double l00 = 4. / UNIT_LENGTH_IN_KPC;
+    cell_write[i].CosmicRayDiffusionCoeff[k_CRegy] = CR_compute_diffusion_coeff_simple_bin(
+        i, k_CRegy, pp, cell, cr_L_grad_min_sq, cr_inv_L_grad_max, cr_inv_vol_i,
+        cr_grad_Bvec, cr_grad_B2_inv);
+}
+
+/* Device-callable cosmic-ray diffusion coefficient assignment for models 0, 8, and <0
+ * (all dependencies are device-callable, allowing fusion into the transport gradient kernel). */
+KOKKOS_INLINE_FUNCTION void CR_assign_diffusion_coeff_simple(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    Vec3<double> cr_grad_Bvec = {};
+    double cr_grad_B2_inv = 0.0;
+#ifdef MAGNETIC
+    cr_grad_Bvec = cell[i].Bfield();
+    cr_grad_B2_inv = 1.0 / (1.e-46 + cr_grad_Bvec.norm_sq());
 #endif
+    const double cr_L_grad_min = pp[i].Get_Particle_Size() * All.cf_atime;
+    const double cr_L_grad_min_sq = cr_L_grad_min * cr_L_grad_min;
+    const double cr_nH_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS;
+    const double cr_L_grad_max = DMIN(DMAX(1000. * cr_L_grad_min, 500.0 * pp[i].KernelRadius * All.cf_atime), (3.e25 / cr_nH_cgs) / UNIT_LENGTH_IN_CGS);
+    const double cr_inv_L_grad_max = 1.0 / cr_L_grad_max;
+    const double cr_inv_vol_i = (cell[i].Mass > 0 && cell[i].Density > 0) ? (cell[i].Density / cell[i].Mass) : 0.0;
 
     for(int k_CRegy = 0; k_CRegy < N_CR_PARTICLE_BINS; k_CRegy++)
     {
-        double DiffusionCoeff = 0.0;
-#if (CRFLUID_DIFFUSION_MODEL == 0) || (CRFLUID_DIFFUSION_MODEL == 8)
-        double dimensionless_kappa = 1.0;
-#if (N_CR_PARTICLE_BINS > 1)
-        dimensionless_kappa = All.CR_diffusion_coeff_bin_factor[k_CRegy];
-#endif
-        DiffusionCoeff = All.CosmicRayDiffusionCoeff * dimensionless_kappa;
-#endif
-#if (CRFLUID_DIFFUSION_MODEL == 8)
-        {
-#ifdef MAGNETIC
-            double gdotB = dot(cr_grad_Bvec, cell[i].Gradients.CosmicRayPressure[k_CRegy]);
-            double CRPressureGradMag = sqrt((1.e-40 + gdotB * gdotB) * cr_grad_B2_inv);
-#else
-            double CRPressureGradMag = sqrt(1.e-46 + cell[i].Gradients.CosmicRayPressure[k_CRegy].norm_sq());
-#endif
-            double ecr_i = cell[i].CosmicRayEnergyPred[k_CRegy];
-            double pcr_i = (ecr_i > 0) ? ((GAMMA_COSMICRAY(k_CRegy) - 1.) * ecr_i * cr_inv_vol_i) : 0.0;
-            double L_tmp = pcr_i / CRPressureGradMag * All.cf_atime;
-            if(L_tmp > 0) {L_tmp = 1.0 / (1.0 / L_tmp + cr_inv_L_grad_max);} else {L_tmp = 0;}
-            double lstar = sqrt(cr_L_grad_min_sq + L_tmp * L_tmp);
-            double RGV = return_CRbin_CR_rigidity_in_GV(i, k_CRegy, cell);
-            double beta = return_CRbin_beta_factor_at_rigidity(i, k_CRegy, RGV);
-            double l0 = l00 * (0.1 + beta * sqrt(RGV));
-            DiffusionCoeff *= (1. + lstar / l0);
-        }
-#else
-        (void)cr_L_grad_min_sq; (void)cr_inv_L_grad_max; (void)cr_inv_vol_i;
-#ifdef MAGNETIC
-        (void)cr_grad_Bvec; (void)cr_grad_B2_inv;
-#endif
-#endif
-        if((DiffusionCoeff <= 0) || isnan(DiffusionCoeff)) {DiffusionCoeff = 0;}
-        cell[i].CosmicRayDiffusionCoeff[k_CRegy] = DiffusionCoeff;
+        cell[i].CosmicRayDiffusionCoeff[k_CRegy] = CR_compute_diffusion_coeff_simple_bin(
+            i, k_CRegy, pp, cell, cr_L_grad_min_sq, cr_inv_L_grad_max, cr_inv_vol_i,
+            cr_grad_Bvec, cr_grad_B2_inv);
     }
 }
 #endif

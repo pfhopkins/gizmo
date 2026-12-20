@@ -6778,15 +6778,83 @@ void transport_substep_kick_inplace_gpu_invalidate(void)
     }
 }
 
-int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act)
+#if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER) && !defined(COOLING_OPERATOR_SPLIT) \
+    && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_INJECTION_AT_SHOCKS) \
+    && (N_CR_PARTICLE_BINS >= 4)
+#define TSUB_CR_BIN_KICK_GPU 1
+struct TransportSubstepCrKickBin {
+    struct particle_data *P_d;
+    struct gas_cell_data *C_d;
+    const int *active_d;
+    double sub_frac;
+    struct transport_level_rows levels_now;
+    int use_levels_d;
+
+    KOKKOS_INLINE_FUNCTION
+    void operator()(int64_t flat_idx) const
+    {
+        const int aa = (int)(flat_idx / N_CR_PARTICLE_BINS);
+        const int k  = (int)(flat_idx - (int64_t)aa * N_CR_PARTICLE_BINS);
+        const int i  = active_d[aa];
+        if(P_d[i].Type != 0 || !(P_d[i].Mass > 0)) {return;}
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+        if(C_d[i].Sink_CR_Energy_Available_For_Injection > 0) {return;}
+#endif
+        const int span = use_levels_d ? transport_level_span_of_row(levels_now, aa) : 1;
+        const double sub_dt = get_particle_timestep_in_physical(i, P_d) * sub_frac;
+        if(!(sub_dt > 0)) {return;}
+        const struct cr_driftkick_cell_precomp pre = CosmicRay_DriftKick_CellPrecomp(i, 0, P_d, C_d);
+        for(int s_cov = 0; s_cov < span; s_cov++) {
+            CosmicRay_Update_DriftKick_Bin(i, k, sub_dt, 0, pre, P_d, C_d);
+            C_d[i].CosmicRayEnergyPred[k] = C_d[i].CosmicRayEnergy[k];
+            C_d[i].CosmicRayFluxPred[k] = C_d[i].CosmicRayFlux[k];
+        }
+    }
+};
+
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+struct TransportSubstepCrKickSinkEpilogue {
+    struct particle_data *P_d;
+    struct gas_cell_data *C_d;
+    const int *active_d;
+    double sub_frac;
+    struct transport_level_rows levels_now;
+    int use_levels_d;
+
+    KOKKOS_INLINE_FUNCTION
+    void operator()(int aa) const
+    {
+        const int i = active_d[aa];
+        if(P_d[i].Type != 0 || !(P_d[i].Mass > 0)) {return;}
+        if(!(C_d[i].Sink_CR_Energy_Available_For_Injection > 0)) {return;}
+        const int span = use_levels_d ? transport_level_span_of_row(levels_now, aa) : 1;
+        const double sub_dt = get_particle_timestep_in_physical(i, P_d) * sub_frac;
+        if(!(sub_dt > 0)) {return;}
+        for(int s_cov = 0; s_cov < span; s_cov++) {
+            CosmicRay_Update_DriftKick(i, sub_dt, 0, P_d, C_d);
+            for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
+                C_d[i].CosmicRayEnergyPred[kb] = C_d[i].CosmicRayEnergy[kb];
+                C_d[i].CosmicRayFluxPred[kb] = C_d[i].CosmicRayFlux[kb];
+            }
+        }
+    }
+};
+#endif
+#endif /* TSUB_CR_BIN_KICK_GPU */
+
+int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int force_gpu_backend)
 {
     g_tsub_inplace_kick_valid = 0;
     g_tsub_inplace_active_n = 0;
-    if(n_act <= 0 || !active || (!gizmo_gpu_memory_is_host_coherent() && n_act < 256)
+    if(force_gpu_backend < 0) {return 0;}
+    const bool offload_ok = (force_gpu_backend > 0)
+        ? (All.GPUParticleLoopOffloadMinCount != INT_MAX)
+        : ((!gizmo_gpu_memory_is_host_coherent() ? (n_act >= 256) : true)
+           && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act));
+    if(n_act <= 0 || !active || !offload_ok
        || !gizmo_particle_storage_device_reads_in_place()
        || gizmo_particle_storage_is_host_resident()
        || gizmo_gpu_default_space_is_host()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)
        || hydro_substep_dev_cache_is_cells_active()) {return 0;}
     if(n_act > g_tsub_inplace_active_cap) {
         int *next = (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "tsub_inplace_active");
@@ -6804,15 +6872,19 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act)
     return 1;
 }
 
-int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels)
+int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct transport_level_rows levels_now, int use_levels, int force_gpu_backend)
 {
+    if(force_gpu_backend < 0) {return 0;}
     if(!g_tsub_inplace_kick_valid || n_act <= 0 || n_act > g_tsub_inplace_active_n
        || n_act > g_tsub_inplace_active_cap || !g_tsub_inplace_active_device
        || hydro_substep_dev_cache_is_cells_active()) {return 0;}
-    if((!gizmo_gpu_memory_is_host_coherent() && n_act < 256)
+    const bool offload_ok = (force_gpu_backend > 0)
+        ? (All.GPUParticleLoopOffloadMinCount != INT_MAX)
+        : ((!gizmo_gpu_memory_is_host_coherent() ? (n_act >= 256) : true)
+           && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act));
+    if(!offload_ok
        || !gizmo_particle_storage_device_reads_in_place() || gizmo_particle_storage_is_host_resident()
-       || gizmo_gpu_default_space_is_host()
-       || !gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act)) {return 0;}
+       || gizmo_gpu_default_space_is_host()) {return 0;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct particle_data *P_d = P;
     struct gas_cell_data *C_d = CellP;
@@ -6820,6 +6892,22 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
     const int use_levels_d = use_levels;
     Kokkos::DefaultExecutionSpace exec;
     try {
+#ifdef TSUB_CR_BIN_KICK_GPU
+        const TransportSubstepCrKickBin cr_kick_body{P_d, C_d, active_d, sub_frac, levels_now, use_levels_d};
+#ifdef KOKKOS_ENABLE_HIP
+        using CrKickBinPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>, Kokkos::LaunchBounds<64, 1>>;
+#else
+        using CrKickBinPolicy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int64_t>>;
+#endif
+        Kokkos::parallel_for("transport_substep_inplace_kick_cr_bin",
+            CrKickBinPolicy(exec, 0, (int64_t)n_act * N_CR_PARTICLE_BINS),
+            cr_kick_body);
+#if defined(SINK_CR_INJECTION_AT_TERMINATION)
+        const TransportSubstepCrKickSinkEpilogue sink_epilogue{P_d, C_d, active_d, sub_frac, levels_now, use_levels_d};
+        Kokkos::parallel_for("transport_substep_inplace_kick_cr_sink",
+            Kokkos::RangePolicy<>(exec, 0, n_act), sink_epilogue);
+#endif
+#else
         Kokkos::parallel_for("transport_substep_inplace_kick", Kokkos::RangePolicy<>(exec, 0, n_act),
             KOKKOS_LAMBDA(const int aa) {
                 const int i = active_d[aa];
@@ -6865,6 +6953,7 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
                 }
 #endif
             });
+#endif
         exec.fence("transport_substep_inplace_kick_fence");
     } catch(...) {
         gizmo_request_controlled_stop(90009001, "transport_subcycle_kick_inplace_gpu: kernel failed", __FILE__, __LINE__, __FUNCTION__);

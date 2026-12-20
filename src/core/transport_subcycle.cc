@@ -100,8 +100,8 @@ extern int  transport_substep_kick_hbm_flush_and_release(struct particle_data *,
 extern int  transport_substep_kick_hbm_try_pack_ghost(int, char *, size_t);
 extern void transport_substep_kick_hbm_ensure_host_export(void);
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
-extern int transport_substep_kick_inplace_gpu_prepare(const int *, int);
-extern int transport_subcycle_kick_inplace_gpu(int, double, struct transport_level_rows, int);
+extern int transport_substep_kick_inplace_gpu_prepare(const int *, int, int);
+extern int transport_subcycle_kick_inplace_gpu(int, double, struct transport_level_rows, int, int);
 extern void transport_substep_kick_inplace_gpu_invalidate(void);
 #endif
 
@@ -220,6 +220,7 @@ const int64_t *transport_subcycle_pair_starts(void)
 }
 
 static int g_substep_run_on_host = 0;
+static int g_substep_kick_run_on_host = 0;
 static int g_substep_ghosts_compact_only = 0;
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
@@ -840,7 +841,7 @@ static int transport_substep_ghost_unpack_device(const int *d_slots, const char 
 static int transport_substep_generic_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
 #ifdef COSMIC_RAY_FLUID
-    if(g_substep_run_on_host) {return 0;}
+    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
 #endif
     if(g_transport_substep_flush_failed || hydro_substep_dev_cache_is_cells_active()
        || transport_substep_kick_hbm_is_active()) {return 0;}
@@ -850,7 +851,7 @@ static int transport_substep_generic_unpack_device_guarded(const int *d_slots, c
                                                            size_t rb, const int *h_slots, int class_id)
 {
 #ifdef COSMIC_RAY_FLUID
-    if(g_substep_run_on_host) {return 0;}
+    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
 #endif
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     if(hydro_substep_dev_cache_is_cells_active() || transport_substep_kick_hbm_is_active()) {return 0;}
@@ -878,7 +879,7 @@ static void transport_gradient_ghost_unpack(int index, const char *src)
 static int transport_gradient_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
 #ifdef COSMIC_RAY_FLUID
-    if(g_substep_run_on_host) {return 0;}
+    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
 #endif
     if(g_transport_substep_flush_failed) {return 0;}
     return transport_gradient_ghost_pack_device(d_slots, d_buf, n, rb);
@@ -887,7 +888,7 @@ static int transport_gradient_unpack_device_guarded(const int *d_slots, const ch
                                                     size_t rb, const int *h_slots, int class_id)
 {
 #ifdef COSMIC_RAY_FLUID
-    if(g_substep_run_on_host) {return 0;}
+    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
 #endif
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     return transport_gradient_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
@@ -1026,6 +1027,7 @@ static void transport_substep_cache_acquire(void)
      * available pools or the active work can support its cell and geometry cache. */
     g_substep_run_on_host = (hydro_substep_default_space_is_host() == 0
                              && hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N)) ? 1 : 0;
+    g_substep_kick_run_on_host = g_substep_run_on_host;
     if(All.Transport_Subcycle_N <= 1 &&
        (g_substep_run_on_host || hydro_substep_default_space_is_host())) {return;}
     long long total_later_rows = 0;
@@ -1064,43 +1066,70 @@ static void transport_substep_cache_acquire(void)
             ~GeomAcqGuard() { flag = 0; }
         } geom_acq_guard(g_substep_geom_pool_acquiring);
         const size_t max_pairs_geom = max_sz / sizeof(struct transport_substep_pair_geom);
-        int overflow = (staging_overflow || n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_geom) ? 1 : 0;
-        const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_substep_pair_geom));
-        if(!overflow && nbytes > max_sz - substep_staging) {overflow = 1;}
-
+        int64_t n_pairs_geom_req = n_pairs_later;
+#if defined(COSMIC_RAY_FLUID) && !defined(RT_SOLVER_EXPLICIT) \
+    && !(defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)) \
+    && !defined(CBE_INTEGRATOR_RADIATION) && (N_CR_PARTICLE_BINS >= 4)
+        /* On GPU CR steps, opportunistically cover all sub-step-0 pairs so sub-step 0
+         * splits cleanly into scalar face/Riemann + flat (row, CR_bin) flux. If full
+         * expansion fails allocation locally, fall back to n_pairs_later before Allreduce. */
+        if(!g_substep_run_on_host && gizmo_sym_neighbor_list.total_pairs > n_pairs_geom_req) {
+            const int64_t full_pairs = gizmo_sym_neighbor_list.total_pairs;
+            if(full_pairs <= (int64_t)max_pairs_geom) {
+                const size_t full_bytes = (size_t)full_pairs * sizeof(struct transport_substep_pair_geom);
+                if(full_bytes <= max_sz - substep_staging) {
+                    const size_t need_bytes = (g_substep_geom_dev_pool && g_substep_geom_dev_cap >= full_pairs)
+                        ? substep_staging : (full_bytes + substep_staging);
+                    if(gizmo_device_has_room(need_bytes, 0.5)) {n_pairs_geom_req = full_pairs;}
+                }
+            }
+        }
+#endif
         int got = 0;
-        if(!overflow) {
-            if(n_pairs_later == 0) {
-                got = 1; /* zero-byte prefix is valid and needs no allocation */
-            } else if(g_substep_run_on_host) {
-                g_substep_geom = (struct transport_substep_pair_geom *) malloc(nbytes);
-                got = (g_substep_geom != NULL) ? 1 : 0;
-            } else if(g_substep_geom_dev_pool && g_substep_geom_dev_cap >= n_pairs_later) {
-                if(gizmo_device_has_room(substep_staging, 0.5)) {
-                    g_substep_geom = g_substep_geom_dev_pool;
-                    got = 1;
-                }
-            } else {
-                if(g_substep_geom_dev_pool) {
-                    gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
-                    g_substep_geom_dev_pool = NULL;
-                    g_substep_geom_dev_cap = 0;
-                }
-                if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
-                    g_substep_geom_dev_pool = (struct transport_substep_pair_geom *)
-                        gizmo_gpu_alloc_device(nbytes, "transport_substep_geom");
-                    if(g_substep_geom_dev_pool) {
-                        g_substep_geom_dev_cap = n_pairs_later;
+        size_t nbytes = 0;
+        for(int attempt = 0; attempt < 2 && !got; attempt++) {
+            const int64_t try_pairs = (attempt == 0) ? n_pairs_geom_req : n_pairs_later;
+            if(attempt == 1 && try_pairs == n_pairs_geom_req) {break;}
+            int overflow = (staging_overflow || try_pairs < 0 || (size_t)try_pairs > max_pairs_geom) ? 1 : 0;
+            const size_t try_bytes = overflow ? 0 : ((size_t)try_pairs * sizeof(struct transport_substep_pair_geom));
+            if(!overflow && try_bytes > max_sz - substep_staging) {overflow = 1;}
+            if(!overflow) {
+                if(try_pairs == 0) {
+                    got = 1; /* zero-byte prefix is valid and needs no allocation */
+                } else if(g_substep_run_on_host) {
+                    g_substep_geom = (struct transport_substep_pair_geom *) malloc(try_bytes);
+                    got = (g_substep_geom != NULL) ? 1 : 0;
+                } else if(g_substep_geom_dev_pool && g_substep_geom_dev_cap >= try_pairs) {
+                    if(gizmo_device_has_room(substep_staging, 0.5)) {
                         g_substep_geom = g_substep_geom_dev_pool;
                         got = 1;
                     }
+                } else {
+                    if(g_substep_geom_dev_pool) {
+                        gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+                        g_substep_geom_dev_pool = NULL;
+                        g_substep_geom_dev_cap = 0;
+                    }
+                    if(gizmo_device_has_room(try_bytes + substep_staging, 0.5)) {
+                        g_substep_geom_dev_pool = (struct transport_substep_pair_geom *)
+                            gizmo_gpu_alloc_device(try_bytes, "transport_substep_geom");
+                        if(g_substep_geom_dev_pool) {
+                            g_substep_geom_dev_cap = try_pairs;
+                            g_substep_geom = g_substep_geom_dev_pool;
+                            got = 1;
+                        }
+                    }
                 }
+            }
+            if(got) {
+                n_pairs_geom_req = try_pairs;
+                nbytes = try_bytes;
             }
         }
         int all_got = 0;
         MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(all_got) {
-            g_substep_geom_pairs = n_pairs_later;
+            g_substep_geom_pairs = n_pairs_geom_req;
             g_substep_geom_active = 1;
             prior_cache_bytes = g_substep_run_on_host ? 0 : nbytes;
         } else {
@@ -1138,34 +1167,60 @@ static void transport_substep_cache_acquire(void)
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
     if(All.Transport_Subcycle_N > 1) {
         const size_t max_pairs_w = max_sz / sizeof(struct transport_grad_pair_weight);
-        int overflow = (staging_overflow || n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_w) ? 1 : 0;
-        const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_grad_pair_weight));
-        size_t req_bytes = 0;
-        if(!overflow) {
-            if(nbytes > max_sz - substep_staging || nbytes + substep_staging > max_sz - prior_cache_bytes) {
-                overflow = 1;
-            } else {
-                req_bytes = nbytes + substep_staging + prior_cache_bytes;
+        int64_t n_pairs_grad_req = n_pairs_later;
+#if defined(COSMIC_RAY_FLUID) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) \
+    && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU) && (N_CR_PARTICLE_BINS >= 4)
+        /* On GPU CR steps, opportunistically cache pair weights for all sub-step-0 pairs
+         * so flat (row, CR_bin) gradient accumulation never recomputes kernels per bin.
+         * If full expansion fails locally, fall back to n_pairs_later before Allreduce. */
+        if(!g_substep_run_on_host && gizmo_sym_neighbor_list.total_pairs > n_pairs_grad_req) {
+            const int64_t full_pairs = gizmo_sym_neighbor_list.total_pairs;
+            if(full_pairs <= (int64_t)max_pairs_w) {
+                const size_t full_bytes = (size_t)full_pairs * sizeof(struct transport_grad_pair_weight);
+                if(full_bytes <= max_sz - substep_staging && full_bytes + substep_staging <= max_sz - prior_cache_bytes) {
+                    if(gizmo_device_has_room(full_bytes + substep_staging + prior_cache_bytes, 0.5)) {
+                        n_pairs_grad_req = full_pairs;
+                    }
+                }
             }
         }
-
+#endif
         int got = 0;
-        if(!overflow) {
-            if(n_pairs_later == 0) {
-                got = 1;
-            } else if(g_substep_run_on_host) {
-                g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(nbytes);
-                got = (g_substep_grad_weights != NULL) ? 1 : 0;
-            } else if(gizmo_device_has_room(req_bytes, 0.5)) {
-                g_substep_grad_weights = (struct transport_grad_pair_weight *)
-                    gizmo_gpu_alloc_device(nbytes, "transport_grad_weights");
-                got = (g_substep_grad_weights != NULL) ? 1 : 0;
+        size_t nbytes = 0;
+        for(int attempt = 0; attempt < 2 && !got; attempt++) {
+            const int64_t try_pairs = (attempt == 0) ? n_pairs_grad_req : n_pairs_later;
+            if(attempt == 1 && try_pairs == n_pairs_grad_req) {break;}
+            int overflow = (staging_overflow || try_pairs < 0 || (size_t)try_pairs > max_pairs_w) ? 1 : 0;
+            const size_t try_bytes = overflow ? 0 : ((size_t)try_pairs * sizeof(struct transport_grad_pair_weight));
+            size_t req_bytes = 0;
+            if(!overflow) {
+                if(try_bytes > max_sz - substep_staging || try_bytes + substep_staging > max_sz - prior_cache_bytes) {
+                    overflow = 1;
+                } else {
+                    req_bytes = try_bytes + substep_staging + prior_cache_bytes;
+                }
+            }
+            if(!overflow) {
+                if(try_pairs == 0) {
+                    got = 1;
+                } else if(g_substep_run_on_host) {
+                    g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(try_bytes);
+                    got = (g_substep_grad_weights != NULL) ? 1 : 0;
+                } else if(gizmo_device_has_room(req_bytes, 0.5)) {
+                    g_substep_grad_weights = (struct transport_grad_pair_weight *)
+                        gizmo_gpu_alloc_device(try_bytes, "transport_grad_weights");
+                    got = (g_substep_grad_weights != NULL) ? 1 : 0;
+                }
+            }
+            if(got) {
+                n_pairs_grad_req = try_pairs;
+                nbytes = try_bytes;
             }
         }
         int all_got = 0;
         MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(all_got) {
-            g_substep_grad_weight_pairs = n_pairs_later;
+            g_substep_grad_weight_pairs = n_pairs_grad_req;
             if(!g_substep_run_on_host) {prior_cache_bytes += nbytes;}
         } else if(g_substep_grad_weights) {
             if(g_substep_run_on_host) {free(g_substep_grad_weights);}
@@ -2435,10 +2490,16 @@ void transport_subcycle_kick(int transport_sub)
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
+#ifdef COSMIC_RAY_FLUID
+    const int kick_gpu_mode = 1; /* keep CR kick on GPU across stride substeps to avoid XNACK bounce */
+#else
+    const int kick_gpu_mode = 0; /* preserve original GPUParticleLoopOffloadMinCount threshold for RT-only */
+#endif
+    const int kick_backend = (g_substep_kick_run_on_host || gizmo_sym_num_active <= 0) ? -1 : kick_gpu_mode;
     if(!was_hbm_active && transport_sub == 0) {
-        (void)transport_substep_kick_inplace_gpu_prepare(gizmo_sym_active_indices, gizmo_sym_num_active);
+        (void)transport_substep_kick_inplace_gpu_prepare(gizmo_sym_active_indices, gizmo_sym_num_active, kick_backend);
     }
-    if(!was_hbm_active && transport_subcycle_kick_inplace_gpu(n_act, sub_frac, levels_now, 1)) {
+    if(!was_hbm_active && transport_subcycle_kick_inplace_gpu(n_act, sub_frac, levels_now, 1, kick_backend)) {
         if(gizmo_controlled_stop_local_reason() != NULL) {
             g_transport_substep_flush_failed = 1;
         } else {
@@ -2518,12 +2579,18 @@ void transport_subcycle_kick(int transport_sub)
     step_materialize_active();
     const int n_act = (int)ActiveParticleList.size();
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
+#ifdef COSMIC_RAY_FLUID
+    const int kick_gpu_mode = 1;
+#else
+    const int kick_gpu_mode = 0;
+#endif
+    const int kick_backend = (g_substep_kick_run_on_host || n_act <= 0) ? -1 : kick_gpu_mode;
     if(!was_hbm_active && transport_sub == 0) {
-        (void)transport_substep_kick_inplace_gpu_prepare(ActiveParticleList.data(), n_act);
+        (void)transport_substep_kick_inplace_gpu_prepare(ActiveParticleList.data(), n_act, kick_backend);
     }
     if(!was_hbm_active) {
         const struct transport_level_rows no_levels = {0, 1, {0}};
-        if(transport_subcycle_kick_inplace_gpu(n_act, sub_frac, no_levels, 0)) {
+        if(transport_subcycle_kick_inplace_gpu(n_act, sub_frac, no_levels, 0, kick_backend)) {
             if(gizmo_controlled_stop_local_reason() != NULL) {
                 g_transport_substep_flush_failed = 1;
             } else {

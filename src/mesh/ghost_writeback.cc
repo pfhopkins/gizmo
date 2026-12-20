@@ -931,7 +931,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
                     ridx[(size_t)r] = rbuf[(size_t)r].home_idx;
                     rval[(size_t)r] = rbuf[(size_t)r].val;
                 }
-                if (!gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
+                constexpr int kWakeupHostDirectMax = 256;
+if ((scan_on_host && total_recv < kWakeupHostDirectMax) || !gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
                     for (int r = 0; r < total_recv; r++) {
                         if (rval[(size_t)r] > P[ridx[(size_t)r]].wakeup) {
                             P[ridx[(size_t)r]].wakeup = rval[(size_t)r];
@@ -992,7 +993,8 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
             ridx[(size_t)r] = rbuf[(size_t)r].home_idx;
             rval[(size_t)r] = rbuf[(size_t)r].val;
         }
-        if (!gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
+        constexpr int kWakeupHostDirectMax = 256;
+if ((scan_on_host && total_recv < kWakeupHostDirectMax) || !gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
             for (int r = 0; r < total_recv; r++) {
                 if (rval[(size_t)r] > P[ridx[(size_t)r]].wakeup) {
                     P[ridx[(size_t)r]].wakeup = rval[(size_t)r];
