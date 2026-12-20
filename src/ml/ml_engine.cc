@@ -3091,27 +3091,72 @@ bool ml_engine_quiesce_slot_leases_raw(int op_id, int slot_id, const void *fg_ex
     const int gslot = ml_resolve_global_slot(op_id, slot_id);
     if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
     MlGenericSlotState &st = g_gen_slots[gslot];
-    bool any_sticky = false;
     for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
         if(st.pub_bufs[b].refcount != 0) {return false;}
-        if(st.pub_bufs[b].quarantined) {any_sticky = true;}
-        for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
-            if(st.pub_bufs[b].readers[r].sticky_unreusable) {any_sticky = true;}
-        }
     }
-    /* If any reader failed event-record or a buffer was quarantined, prove completion on the bound instance first! */
-    if(any_sticky) {
-        if(fg_exec_space == nullptr) {return false;}
+
+    void *caller_stream = fg_exec_space ? ml_exec_stream_ptr(fg_exec_space) : nullptr;
+    if(fg_exec_space != nullptr) {
         static_cast<const ExecSpace *>(fg_exec_space)->fence();
         if(g_train_space) {g_train_space->fence();}
     }
+
+    bool all_cleared = true;
+    for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+        bool buf_still_sticky = false;
+        for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
+            MlReaderSlotState &rs = st.pub_bufs[b].readers[r];
+            if(rs.sticky_unreusable) {
+                /* A sticky reader can ONLY be cleared after fencing its exact bound stream
+                 * (or via backend-wide ml_engine_quiesce_slot_leases_all_streams). */
+                const bool stream_proven = (fg_exec_space != nullptr) &&
+                                           (!rs.stream_bound || rs.bound_stream == caller_stream);
+                if(!stream_proven) {
+                    buf_still_sticky = true;
+                    all_cleared      = false;
+                    continue;
+                }
+            }
+            if(rs.event_recorded && rs.event_created) {
+                if(rs.ev.synchronize() != 0) {
+                    rs.sticky_unreusable = true;
+                    buf_still_sticky     = true;
+                    all_cleared          = false;
+                    continue;
+                }
+            }
+            rs.event_recorded    = false;
+            rs.sticky_unreusable = false;
+            rs.used              = false;
+            rs.exec_id           = 0;
+            rs.stream_bound      = false;
+            rs.bound_stream      = nullptr;
+        }
+        if(st.pub_bufs[b].quarantined) {
+            if(fg_exec_space != nullptr && !buf_still_sticky) {
+                st.pub_bufs[b].quarantined = false;
+            } else {
+                all_cleared = false;
+            }
+        }
+    }
+    return all_cleared;
+}
+
+bool ml_engine_quiesce_slot_leases_all_streams(int op_id, int slot_id)
+{
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
+        if(st.pub_bufs[b].refcount != 0) {return false;}
+    }
+    /* Backend-wide completion fence proves completion on EVERY device/host stream before clearing sticky state. */
+    Kokkos::fence();
     for(int b = 0; b < ML_SLOT_BUFFERS; b++) {
         st.pub_bufs[b].quarantined = false;
         for(int r = 0; r < ML_MAX_READER_INSTANCES; r++) {
             MlReaderSlotState &rs = st.pub_bufs[b].readers[r];
-            if(rs.event_recorded && rs.event_created) {
-                if(rs.ev.synchronize() != 0) {return false;}
-            }
             rs.event_recorded    = false;
             rs.sticky_unreusable = false;
             rs.used              = false;
@@ -3122,6 +3167,43 @@ bool ml_engine_quiesce_slot_leases_raw(int op_id, int slot_id, const void *fg_ex
     }
     return true;
 }
+
+bool ml_engine_stage_trained_candidate(int op_id, int slot_id,
+                                       uint64_t request_token, uint64_t parent_generation,
+                                       uint64_t topology_epoch, const MlModelMeta &meta,
+                                       const double *aux, uint32_t opt_adam_t)
+{
+    MlOperatorSpec spec{};
+    const int gslot = ml_resolve_global_slot(op_id, slot_id, &spec);
+    if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc || !g_train_space) {return false;}
+    if(!g_gen_slots[gslot].work_initialized || spec.arch.n_params == 0u ||
+       spec.arch.n_params > (uint32_t)ML_MAX_ONLINE_PARAMS) {
+        return false;
+    }
+    const int p_off = gslot * ML_MAX_ONLINE_PARAMS;
+    const ExecSpace &exec = *g_train_space;
+    Kokkos::deep_copy(exec, g_gen_h_stage_params.h_sub((int)spec.arch.n_params),
+                      g_gen_d_work_params.d_range(p_off, p_off + (int)spec.arch.n_params));
+    exec.fence();
+    return ml_engine_stage_publish_candidate(op_id, slot_id, request_token, parent_generation,
+                                             topology_epoch, meta, aux,
+                                             g_gen_h_stage_params.h.data(),
+                                             nullptr, nullptr, 0u, opt_adam_t);
+}
+
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+bool ml_engine_test_perturb_published_hash_local(int op_id, int slot_id)
+{
+    const int gslot = ml_resolve_global_slot(op_id, slot_id);
+    if(gslot < 0 || !g_gen_pools_alloc || gslot >= g_gen_slots_alloc) {return false;}
+    MlGenericSlotState &st = g_gen_slots[gslot];
+    if(st.active_pub_buf < 0 || st.active_pub_buf >= ML_SLOT_BUFFERS) {return false;}
+    MlPublishedBufState &buf = st.pub_bufs[st.active_pub_buf];
+    if(!buf.occupied || buf.generation == 0ULL) {return false;}
+    buf.content_hash ^= 0x5A5A5A5A5A5A5A5AULL;
+    return true;
+}
+#endif
 
 bool ml_engine_stage_publish_candidate(int op_id, int slot_id,
                                        uint64_t request_token, uint64_t parent_generation,

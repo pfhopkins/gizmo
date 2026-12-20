@@ -1258,6 +1258,19 @@ bool ml_engine_acquire_lease_pinned_raw(int op_id, int slot_id, const void *fg_e
 bool ml_engine_get_published_identity(int op_id, int slot_id, MlModelIdentity &out_id);
 bool ml_engine_release_lease_raw(MlModelLease &lease, const void *fg_exec_space);
 bool ml_engine_quiesce_slot_leases_raw(int op_id, int slot_id, const void *fg_exec_space = nullptr);
+bool ml_engine_quiesce_slot_leases_all_streams(int op_id, int slot_id);
+
+/* Stage the owner's device-trained work_params (from ml_engine_train_generic_quantum_device)
+ * as a collective publish candidate after fencing g_train_space. */
+bool ml_engine_stage_trained_candidate(int op_id, int slot_id,
+                                       uint64_t request_token, uint64_t parent_generation,
+                                       uint64_t topology_epoch, const MlModelMeta &meta,
+                                       const double *aux, uint32_t opt_adam_t = 0u);
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+/* Self-test hook: locally perturb active published content_hash on calling rank only
+ * to exercise 1-rank post-GML2 identity mismatch collective reconciliation. */
+bool ml_engine_test_perturb_published_hash_local(int op_id, int slot_id);
+#endif
 
 /* All-rank collective publication boundary (5-step canonical protocol) */
 bool ml_engine_stage_publish_candidate(int op_id, int slot_id,

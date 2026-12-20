@@ -144,6 +144,7 @@ struct MlDeployRegionState
 
     /* Active transaction state (PROPOSING or OPEN_WINDOW). */
     bool               in_proposing         = false;
+    bool               proposal_completed   = false;
     bool               exterior_published   = false;
     MlDeployTxnDesc    active_desc{};
     MlModelLease       active_lease{};
@@ -159,9 +160,13 @@ struct MlDeployRegionState
 static MlDeployRegionState g_regions[ML_DEPLOY_MAX_REGIONS];
 static int                 g_n_regions              = 0;
 static bool                g_registry_finalized     = false;
+static bool                g_fatal_recovery_fault   = false;
+static int                 g_active_proposing_region = -1;
 static int                 g_active_exterior_windows = 0;
 static int                 g_open_region_stack[ML_DEPLOY_MAX_REGIONS]; /* open order; rollback pops LIFO */
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 static int                 g_last_fence_probes      = 0;
+#endif
 
 /* GMLD v1 staged restart state (never mutates live g_regions during file-turn read). */
 enum GmldStageStatus : int {
@@ -246,7 +251,9 @@ static void clear_txn_resources(MlDeployRegionState &r)
         (void)ml_engine_release_lease_raw(r.active_lease, r.active_host_sync ? nullptr : r.active_fg_exec);
     }
     r.in_proposing         = false;
+    r.proposal_completed   = false;
     r.exterior_published   = false;
+    if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
     r.active_desc          = MlDeployTxnDesc{};
     r.active_fg_exec       = nullptr;
     r.active_host_sync     = false;
@@ -264,6 +271,44 @@ static void discard_proposing_local(MlDeployRegionState &r)
     if(!r.in_proposing) {return;}
     fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
     clear_txn_resources(r);
+}
+
+static void discard_all_proposing_local(void)
+{
+    for(int i = 0; i < g_n_regions; i++) {
+        if(g_regions[i].used && g_regions[i].in_proposing) {
+            discard_proposing_local(g_regions[i]);
+        }
+    }
+    g_active_proposing_region = -1;
+}
+
+static bool has_overlapping_open_members(const MlDeployRegionState &r)
+{
+    int dummy_probes = 0;
+    for(const MlParticleKey &k : r.local_keys) {
+        for(int o = 0; o < g_ml_deploy_active_open_windows; o++) {
+            const MlDeployRegionState &open_r = g_regions[g_open_region_stack[o]];
+            if(open_r.region_id == r.region_id) {continue;}
+            if(open_r.member_hash.contains(k, dummy_probes)) {return true;}
+        }
+    }
+    return false;
+}
+
+static bool drain_all_deferred_writes_collective(MPI_Comm comm)
+{
+    bool ok_drain_loc = true;
+    for(int i = 0; i < g_n_regions; i++) {
+        MlDeployRegionState &r = g_regions[i];
+        if(r.used && r.adapter.drain_deferred_writes) {
+            if(!r.adapter.drain_deferred_writes(r.adapter.user_ctx)) {ok_drain_loc = false;}
+        }
+    }
+    int ok_i = ok_drain_loc ? 1 : 0, ok_all = 0;
+    MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
+    if(!ok_all) {g_fatal_recovery_fault = true;}
+    return ok_all != 0;
 }
 
 static void apply_replicated_rejection_and_cooldown(MlDeployRegionState &r, uint64_t reason_mask, bool force_fallback)
@@ -337,6 +382,7 @@ static bool rollback_open_region_collective(MPI_Comm comm, MlDeployRegionState &
     r.econ.rolled_back++;
     r.econ.total_rollback_ms += rb_ms_max;
     apply_replicated_rejection_and_cooldown(r, interrupt_mask, true);
+    if(!ok_all) {g_fatal_recovery_fault = true;}
     return ok_all != 0;
 }
 
@@ -478,9 +524,13 @@ void ml_deploy_reset(void)
     }
     g_n_regions                     = 0;
     g_registry_finalized            = false;
+    g_fatal_recovery_fault          = false;
+    g_active_proposing_region       = -1;
     g_ml_deploy_active_open_windows = 0;
     g_active_exterior_windows       = 0;
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
     g_last_fence_probes             = 0;
+#endif
     g_staged_gmld                   = GmldStaged{};
 }
 
@@ -576,11 +626,16 @@ bool ml_deploy_finalize_registry(MPI_Comm comm)
 
 bool ml_deploy_is_registry_finalized(void) {return g_registry_finalized;}
 int  ml_deploy_num_regions(void) {return g_n_regions;}
+bool ml_deploy_has_fatal_fault(void) {return g_fatal_recovery_fault;}
 
 bool ml_deploy_sync_readiness(MPI_Comm comm, int region_id, uint64_t current_topo_epoch)
 {
-    const uint64_t rid_u = (region_id >= 0 && valid_region_id(region_id)) ? (uint64_t)region_id : UINT64_MAX;
-    const uint64_t arg_loc[3] = {rid_u, current_topo_epoch, g_registry_finalized ? 1ULL : 0ULL};
+    const bool valid_r = valid_region_id(region_id);
+    const bool busy_r  = valid_r && (g_regions[region_id].state == ML_DEPLOY_OPEN_WINDOW || g_regions[region_id].in_proposing);
+    const uint64_t rid_u = valid_r ? (uint64_t)region_id : UINT64_MAX;
+    const uint64_t topo_cmp = (valid_r && g_regions[region_id].op_topology_invariant != 0) ? 0ULL : current_topo_epoch;
+    const uint64_t ok_loc = (g_registry_finalized && !g_fatal_recovery_fault && valid_r && !busy_r) ? 1ULL : 0ULL;
+    const uint64_t arg_loc[3] = {rid_u, topo_cmp, ok_loc};
     uint64_t arg_mn[3] = {0}, arg_mx[3] = {0};
     MPI_Allreduce(arg_loc, arg_mn, 3, MPI_UINT64_T, MPI_MIN, comm);
     MPI_Allreduce(arg_loc, arg_mx, 3, MPI_UINT64_T, MPI_MAX, comm);
@@ -589,7 +644,6 @@ bool ml_deploy_sync_readiness(MPI_Comm comm, int region_id, uint64_t current_top
     }
 
     MlDeployRegionState &r = g_regions[region_id];
-    if(r.state == ML_DEPLOY_OPEN_WINDOW || r.in_proposing) {return false;}
 
     MlModelIdentity cur_id{};
     const bool has_pub = ml_engine_get_published_identity(r.op_id, r.slot_id, cur_id);
@@ -669,9 +723,14 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
                                double window_dt, uint64_t current_topo_epoch,
                                const void *fg_exec_space, bool host_sync_only)
 {
-    const uint64_t rid_u = valid_region_id(region_id) ? (uint64_t)region_id : UINT64_MAX;
+    const bool valid_r = valid_region_id(region_id);
+    const bool elig_r  = valid_r && (g_regions[region_id].state == ML_DEPLOY_SHADOW_VERIFY) &&
+                         g_regions[region_id].pending_verify_id.is_valid() && !g_regions[region_id].in_proposing;
+    const uint64_t rid_u = valid_r ? (uint64_t)region_id : UINT64_MAX;
+    const uint64_t topo_cmp = (valid_r && g_regions[region_id].op_topology_invariant != 0) ? 0ULL : current_topo_epoch;
     const uint64_t dt_u  = double_to_u64_bits(window_dt);
-    const uint64_t arg_loc[4] = {rid_u, current_topo_epoch, dt_u, g_registry_finalized ? 1ULL : 0ULL};
+    const uint64_t ok_loc = (g_registry_finalized && !g_fatal_recovery_fault && elig_r) ? 1ULL : 0ULL;
+    const uint64_t arg_loc[4] = {rid_u, topo_cmp, dt_u, ok_loc};
     uint64_t arg_mn[4] = {0}, arg_mx[4] = {0};
     MPI_Allreduce(arg_loc, arg_mn, 4, MPI_UINT64_T, MPI_MIN, comm);
     MPI_Allreduce(arg_loc, arg_mx, 4, MPI_UINT64_T, MPI_MAX, comm);
@@ -681,7 +740,6 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
     }
 
     MlDeployRegionState &r = g_regions[region_id];
-    if(r.state != ML_DEPLOY_SHADOW_VERIFY || !r.pending_verify_id.is_valid()) {return false;}
 
     uint64_t veto = 0ULL;
     if(!(window_dt > 0.0) || !std::isfinite(window_dt) || window_dt > r.policy.max_window_dt) {
@@ -749,12 +807,16 @@ bool ml_deploy_begin_window_raw(int region_id, uint64_t txn_id, const MlParticle
                                 double window_dt, int multi_step, uint64_t current_topo_epoch,
                                 const void *fg_exec_space, bool host_sync_only)
 {
-    if(!valid_region_id(region_id)) {return false;}
+    if(g_fatal_recovery_fault || !valid_region_id(region_id)) {return false;}
+    /* Enforce single in-flight PROPOSING region per rank (concurrent disjoint OPEN_WINDOWs remain allowed). */
+    if(g_active_proposing_region >= 0) {return false;}
     MlDeployRegionState &r = g_regions[region_id];
     if(r.state == ML_DEPLOY_OPEN_WINDOW || r.in_proposing) {return false;}
 
     clear_txn_resources(r);
     r.in_proposing               = true;
+    r.proposal_completed         = false;
+    g_active_proposing_region    = region_id;
     r.active_fg_exec             = fg_exec_space;
     r.active_host_sync           = host_sync_only;
     r.active_desc.region_id      = region_id;
@@ -847,7 +909,7 @@ bool ml_deploy_begin_window_raw(int region_id, uint64_t txn_id, const MlParticle
 
 bool ml_deploy_propose(int region_id)
 {
-    if(!valid_region_id(region_id)) {return false;}
+    if(g_fatal_recovery_fault || !valid_region_id(region_id)) {return false;}
     MlDeployRegionState &r = g_regions[region_id];
     if(!r.in_proposing) {return false;}
     if(r.local_veto_mask != 0ULL) {return false;}
@@ -873,18 +935,42 @@ bool ml_deploy_propose(int region_id)
     const uint64_t v = validate_proposal_report(r.policy, rep);
     r.local_veto_mask |= v;
     if(v != 0ULL) {return false;}
-    r.scratch_bytes = rep.scratch_bytes_used;
+    r.scratch_bytes      = rep.scratch_bytes_used;
+    r.proposal_completed = true;
     return true;
 }
 
 MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t *out_global_veto_mask)
 {
     if(out_global_veto_mask) {*out_global_veto_mask = 0ULL;}
+    int fatal_loc = g_fatal_recovery_fault ? 1 : 0, fatal_any = 0;
+    MPI_Allreduce(&fatal_loc, &fatal_any, 1, MPI_INT, MPI_LOR, comm);
+    if(fatal_any) {
+        g_fatal_recovery_fault = true;
+        discard_all_proposing_local();
+        if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
+        return ML_DEPLOY_VOTE_FATAL_RECOVERY;
+    }
+
     const bool valid_r = valid_region_id(region_id);
     MlDeployRegionState *rp = valid_r ? &g_regions[region_id] : nullptr;
     const bool has_prop = (rp != nullptr && rp->in_proposing);
 
-    const uint64_t loc_veto = has_prop ? rp->local_veto_mask : ML_DEPLOY_VETO_PROTOCOL_MISMATCH;
+    uint64_t loc_veto = has_prop ? rp->local_veto_mask : ML_DEPLOY_VETO_PROTOCOL_MISMATCH;
+    if(has_prop) {
+        /* Require explicit successful ml_deploy_propose() completion before acceptance. */
+        if(!rp->proposal_completed && loc_veto == 0ULL) {
+            loc_veto |= ML_DEPLOY_VETO_PROPOSAL_FAILED;
+        }
+        /* Defense-in-depth: recheck exterior mutual exclusion & member overlap against current open windows. */
+        if((rp->policy.exterior_mode != ML_EXTERIOR_NONE && g_ml_deploy_active_open_windows > 0) ||
+           g_active_exterior_windows > 0) {
+            loc_veto |= ML_DEPLOY_VETO_EXTERIOR_SERIALIZED;
+        }
+        if(has_overlapping_open_members(*rp)) {
+            loc_veto |= ML_DEPLOY_VETO_OVERLAPPING_MEMBERS;
+        }
+    }
     const uint64_t loc_int  = has_prop ? rp->local_interrupt_mask : 0ULL;
     const uint64_t bor_in[3] = {
         (loc_veto != 0ULL || !has_prop) ? 1ULL : 0ULL,
@@ -895,6 +981,7 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
     MPI_Allreduce(bor_in, bor_out, 3, MPI_UINT64_T, MPI_BOR, comm);
 
     const MlDeployTxnDesc d = has_prop ? rp->active_desc : MlDeployTxnDesc{};
+    const uint64_t topo_desc_cmp = (has_prop && rp->op_topology_invariant != 0) ? 0ULL : d.current_topo_epoch;
     const uint64_t desc_in[10] = {
         valid_r ? (uint64_t)region_id : UINT64_MAX,
         (d.op_id >= 0) ? (uint64_t)d.op_id : UINT64_MAX,
@@ -905,28 +992,32 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
         d.expected_id.generation,
         d.expected_id.topology_epoch,
         d.expected_id.content_hash,
-        d.current_topo_epoch
+        topo_desc_cmp
     };
     uint64_t desc_mn[10] = {0}, desc_mx[10] = {0};
     MPI_Allreduce(desc_in, desc_mn, 10, MPI_UINT64_T, MPI_MIN, comm);
     MPI_Allreduce(desc_in, desc_mx, 10, MPI_UINT64_T, MPI_MAX, comm);
 
     const double eval_in  = has_prop ? rp->local_eval_ms : 0.0;
-    const double saved_in = has_prop ? rp->local_saved_est_ms : 0.0;
+    /* Zero-member ranks use +infinity identity for MPI_MIN saved_est_ms so they never clobber member savings. */
+    const double saved_in = (has_prop && !rp->local_keys.empty())
+                          ? rp->local_saved_est_ms
+                          : std::numeric_limits<double>::infinity();
     double max_eval_ms = 0.0, min_saved_ms = 0.0;
     MPI_Allreduce(&eval_in,  &max_eval_ms,  1, MPI_DOUBLE, MPI_MAX, comm);
     MPI_Allreduce(&saved_in, &min_saved_ms, 1, MPI_DOUBLE, MPI_MIN, comm);
+    if(!std::isfinite(min_saved_ms)) {min_saved_ms = 0.0;}
     const long long n_loc_ll = has_prop ? (long long)rp->local_keys.size() : 0LL;
     long long n_tot_ll = 0LL;
     MPI_Allreduce(&n_loc_ll, &n_tot_ll, 1, MPI_LONG_LONG, MPI_SUM, comm);
 
-    /* Wrong-region / op / slot protocol-error isolation: discard rank-local PROPOSING state
-     * WITHOUT mutating any region's replicated consec_rejections, cooldown, or lifecycle state! */
+    /* Wrong-region / op / slot protocol-error isolation: discard ALL rank-local PROPOSING state
+     * (never stranding a proposal on another region!) WITHOUT mutating replicated counters/lifecycle. */
     const bool region_mismatch = (desc_mn[0] != desc_mx[0]) || (desc_mn[0] == UINT64_MAX) ||
                                  (desc_mn[1] != desc_mx[1]) || (desc_mn[1] == UINT64_MAX) ||
                                  (desc_mn[2] != desc_mx[2]) || (desc_mn[2] == UINT64_MAX);
     if(region_mismatch) {
-        if(rp && rp->in_proposing) {discard_proposing_local(*rp);}
+        discard_all_proposing_local();
         if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROTOCOL_MISMATCH;}
         return ML_DEPLOY_VOTE_PROTOCOL_ERROR;
     }
@@ -958,18 +1049,25 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
             r.adapter.user_ctx,
             r.scratch_buf.empty() ? nullptr : r.scratch_buf.data(),
             r.scratch_bytes, r.active_fg_exec);
-        r.exterior_published = pub_ok;
+        r.exterior_published = true; /* Attempted on every rank -> undo every attempted publication on failure! */
         int pub_i = pub_ok ? 1 : 0, pub_all = 0;
         MPI_Allreduce(&pub_i, &pub_all, 1, MPI_INT, MPI_LAND, comm);
         if(!pub_all) {
-            if(r.exterior_published && r.adapter.rollback_exterior_proposal) {
-                (void)r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec);
+            bool undo_ok = true;
+            if(r.adapter.rollback_exterior_proposal) {
+                undo_ok = r.adapter.rollback_exterior_proposal(r.adapter.user_ctx, r.active_fg_exec);
             }
             fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
+            int u_i = undo_ok ? 1 : 0, u_all = 0;
+            MPI_Allreduce(&u_i, &u_all, 1, MPI_INT, MPI_LAND, comm);
             clear_txn_resources(r);
             r.econ.rejected++;
-            apply_replicated_rejection_and_cooldown(r, ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL, false);
+            apply_replicated_rejection_and_cooldown(r, ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL, !u_all);
             if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_EXTERIOR_PUBLISH_FAIL;}
+            if(!u_all) {
+                g_fatal_recovery_fault = true;
+                return ML_DEPLOY_VOTE_FATAL_RECOVERY;
+            }
             return ML_DEPLOY_VOTE_REJECTED;
         }
     }
@@ -997,9 +1095,9 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
         int ok_i = (ok_app && ok_ext) ? 1 : 0, ok_all = 0;
         MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
         if(!ok_all) {
-            (void)rollback_open_region_collective(comm, r, ML_DEPLOY_VETO_PROPOSAL_FAILED);
+            const bool rb_ok = rollback_open_region_collective(comm, r, ML_DEPLOY_VETO_PROPOSAL_FAILED);
             if(out_global_veto_mask) {*out_global_veto_mask = ML_DEPLOY_VETO_PROPOSAL_FAILED;}
-            return ML_DEPLOY_VOTE_REJECTED;
+            return rb_ok ? ML_DEPLOY_VOTE_REJECTED : ML_DEPLOY_VOTE_FATAL_RECOVERY;
         }
         clear_txn_resources(r);
         r.econ.committed++;
@@ -1011,6 +1109,8 @@ MlDeployVoteOutcome ml_deploy_global_vote(MPI_Comm comm, int region_id, uint64_t
 
     /* Multi-step window opens! */
     r.in_proposing        = false;
+    r.proposal_completed  = false;
+    if(g_active_proposing_region == r.region_id) {g_active_proposing_region = -1;}
     r.state               = ML_DEPLOY_OPEN_WINDOW;
     r.agreed_saved_est_ms = min_saved_ms;
     r.local_interrupt_mask = 0ULL;
@@ -1025,6 +1125,14 @@ MlDeployPollOutcome ml_deploy_poll_interrupt_or_commit(MPI_Comm comm, int region
                                                        uint64_t *out_interrupt_mask)
 {
     if(out_interrupt_mask) {*out_interrupt_mask = 0ULL;}
+    int fatal_loc = g_fatal_recovery_fault ? 1 : 0, fatal_any = 0;
+    MPI_Allreduce(&fatal_loc, &fatal_any, 1, MPI_INT, MPI_LOR, comm);
+    if(fatal_any) {
+        g_fatal_recovery_fault = true;
+        if(out_interrupt_mask) {*out_interrupt_mask = ML_DEPLOY_INT_PROTOCOL_DIVERGENCE;}
+        return ML_DEPLOY_POLL_FATAL_RECOVERY;
+    }
+
     const bool valid_r = valid_region_id(region_id);
     const bool is_open = valid_r && (g_regions[region_id].state == ML_DEPLOY_OPEN_WINDOW);
 
@@ -1059,8 +1167,8 @@ MlDeployPollOutcome ml_deploy_poll_interrupt_or_commit(MPI_Comm comm, int region
 
     if(global_int != 0ULL) {
         if(out_interrupt_mask) {*out_interrupt_mask = global_int;}
-        (void)rollback_open_region_collective(comm, r, global_int);
-        return ML_DEPLOY_POLL_ROLLED_BACK;
+        const bool rb_ok = rollback_open_region_collective(comm, r, global_int);
+        return rb_ok ? ML_DEPLOY_POLL_ROLLED_BACK : ML_DEPLOY_POLL_FATAL_RECOVERY;
     }
 
     if(mn[4] == 1ULL) {
@@ -1083,9 +1191,9 @@ MlDeployPollOutcome ml_deploy_poll_interrupt_or_commit(MPI_Comm comm, int region
         int ok_i = (ok_app && ok_ext) ? 1 : 0, ok_all = 0;
         MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
         if(!ok_all) {
-            (void)rollback_open_region_collective(comm, r, ML_DEPLOY_INT_PROTOCOL_DIVERGENCE);
+            const bool rb_ok = rollback_open_region_collective(comm, r, ML_DEPLOY_INT_PROTOCOL_DIVERGENCE);
             if(out_interrupt_mask) {*out_interrupt_mask = ML_DEPLOY_INT_PROTOCOL_DIVERGENCE;}
-            return ML_DEPLOY_POLL_ROLLED_BACK;
+            return rb_ok ? ML_DEPLOY_POLL_ROLLED_BACK : ML_DEPLOY_POLL_FATAL_RECOVERY;
         }
         remove_open_window(r);
         clear_txn_resources(r);
@@ -1112,18 +1220,17 @@ bool ml_deploy_get_open_txn_desc(int region_id, MlDeployTxnDesc &out_desc)
 
 bool ml_deploy_emergency_abort_all(MPI_Comm comm, uint64_t reason_mask)
 {
+    int fatal_loc = g_fatal_recovery_fault ? 1 : 0, fatal_any = 0;
+    MPI_Allreduce(&fatal_loc, &fatal_any, 1, MPI_INT, MPI_LOR, comm);
+    if(fatal_any) {g_fatal_recovery_fault = true; return false;}
     if(g_n_regions == 0) {return true;}
-    for(int i = 0; i < g_n_regions; i++) {
-        if(g_regions[i].used && g_regions[i].in_proposing) {
-            discard_proposing_local(g_regions[i]);
-        }
-    }
+    discard_all_proposing_local();
     /* Verify identical open-window count across ranks, then pop in strict LIFO order. */
     int n_open = g_ml_deploy_active_open_windows;
     int n_min = 0, n_max = 0;
     MPI_Allreduce(&n_open, &n_min, 1, MPI_INT, MPI_MIN, comm);
     MPI_Allreduce(&n_open, &n_max, 1, MPI_INT, MPI_MAX, comm);
-    if(n_min != n_max) {return false;}
+    if(n_min != n_max) {g_fatal_recovery_fault = true; return false;}
 
     bool all_ok = true;
     while(g_ml_deploy_active_open_windows > 0) {
@@ -1131,16 +1238,28 @@ bool ml_deploy_emergency_abort_all(MPI_Comm comm, uint64_t reason_mask)
         int r_min = 0, r_max = 0;
         MPI_Allreduce(&rid, &r_min, 1, MPI_INT, MPI_MIN, comm);
         MPI_Allreduce(&rid, &r_max, 1, MPI_INT, MPI_MAX, comm);
-        if(r_min != r_max || !valid_region_id(rid)) {return false;}
+        if(r_min != r_max || !valid_region_id(rid)) {g_fatal_recovery_fault = true; return false;}
         if(!rollback_open_region_collective(comm, g_regions[rid], reason_mask)) {all_ok = false;}
     }
+    if(!all_ok) {g_fatal_recovery_fault = true;}
     return all_ok;
 }
 
 bool ml_deploy_on_topology_change(MPI_Comm comm, uint64_t new_topo_epoch)
 {
-    if(g_n_regions == 0) {return true;}
+    if(g_n_regions == 0) {return !g_fatal_recovery_fault;}
+    /* Strict restore-then-drain contract: roll back all open windows FIRST; only if ALL restores
+     * succeed, replay deferred native writes before topology/particle-order mutation! */
     const bool ok_abort = ml_deploy_emergency_abort_all(comm, ML_DEPLOY_INT_TOPOLOGY_CHANGE);
+    if(!ok_abort) {
+        g_fatal_recovery_fault = true;
+        return false;
+    }
+    const bool ok_drain = drain_all_deferred_writes_collective(comm);
+    if(!ok_drain) {
+        g_fatal_recovery_fault = true;
+        return false;
+    }
     for(int i = 0; i < g_n_regions; i++) {
         MlDeployRegionState &r = g_regions[i];
         if(!r.used || r.op_topology_invariant != 0) {continue;}
@@ -1151,20 +1270,26 @@ bool ml_deploy_on_topology_change(MPI_Comm comm, uint64_t new_topo_epoch)
             r.state             = ML_DEPLOY_TRAINING;
         }
     }
-    return ok_abort;
+    return true;
 }
 
 bool ml_deploy_write_fence_hit_and_signal_slow(const MlParticleKey &key, uint64_t interrupt_reason,
                                                int *out_hit_region_id)
 {
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
     int total_probes = 0;
+#endif
     bool hit_any = false;
     int first_hit = -1;
     for(int i = 0; i < g_ml_deploy_active_open_windows; i++) {
         MlDeployRegionState &r = g_regions[g_open_region_stack[i]];
         int p = 0;
         const bool hit = r.member_hash.contains(key, p);
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
         total_probes += p;
+#else
+        (void)p;
+#endif
         if(hit) {
             r.local_interrupt_mask |= interrupt_reason;
             if(!hit_any) {first_hit = r.region_id;}
@@ -1173,7 +1298,9 @@ bool ml_deploy_write_fence_hit_and_signal_slow(const MlParticleKey &key, uint64_
             break;
         }
     }
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
     g_last_fence_probes = total_probes;
+#endif
     if(hit_any && out_hit_region_id) {*out_hit_region_id = first_hit;}
     return hit_any;
 }
@@ -1187,7 +1314,9 @@ void ml_deploy_signal_interrupt(int region_id, uint64_t interrupt_reason)
     }
 }
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 int ml_deploy_last_fence_probes(void) {return g_last_fence_probes;}
+#endif
 
 bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out)
 {
@@ -1216,34 +1345,29 @@ bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out)
 
 bool ml_deploy_before_restart_write(MPI_Comm comm)
 {
+    int fatal_loc = g_fatal_recovery_fault ? 1 : 0, fatal_any = 0;
+    MPI_Allreduce(&fatal_loc, &fatal_any, 1, MPI_INT, MPI_LOR, comm);
+    if(fatal_any) {g_fatal_recovery_fault = true; return false;}
     if(g_n_regions == 0) {return true;}
 
     /* Step 1: Discard any PROPOSING regions (never call restore_snapshot on PROPOSING!). */
-    for(int i = 0; i < g_n_regions; i++) {
-        if(g_regions[i].used && g_regions[i].in_proposing) {
-            discard_proposing_local(g_regions[i]);
-        }
-    }
+    discard_all_proposing_local();
 
     /* Step 2: Roll back ALL OPEN_WINDOW regions in strict LIFO order BEFORE any deferred replay. */
     const bool ok_rb = ml_deploy_emergency_abort_all(comm, ML_DEPLOY_INT_RESTART);
-
-    /* Step 3: Drain all pending deferred native writes on every region before restart(0) serializes P[]. */
-    bool ok_drain_loc = true;
-    for(int i = 0; i < g_n_regions; i++) {
-        MlDeployRegionState &r = g_regions[i];
-        if(r.used && r.adapter.drain_deferred_writes) {
-            if(!r.adapter.drain_deferred_writes(r.adapter.user_ctx)) {ok_drain_loc = false;}
-        }
+    if(!ok_rb) {
+        /* NEVER replay deferred writes onto partially restored state! */
+        g_fatal_recovery_fault = true;
+        return false;
     }
-    int ok_i = (ok_rb && ok_drain_loc) ? 1 : 0, ok_all = 0;
-    MPI_Allreduce(&ok_i, &ok_all, 1, MPI_INT, MPI_LAND, comm);
-    return ok_all != 0;
+
+    /* Step 3: ONLY after all restores succeeded, drain pending deferred native writes before restart(0). */
+    return drain_all_deferred_writes_collective(comm);
 }
 
 bool ml_deploy_save_state(FILE *fd)
 {
-    if(!fd) {return false;}
+    if(!fd || g_fatal_recovery_fault) {return false;}
     /* Refuse to serialize an active PROPOSING or OPEN_WINDOW region (must drain first). */
     for(int i = 0; i < g_n_regions; i++) {
         if(g_regions[i].used && (g_regions[i].in_proposing || g_regions[i].state == ML_DEPLOY_OPEN_WINDOW)) {
@@ -1441,6 +1565,13 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
         return false;
     }
 
+    /* If zero regions are registered yet, retain validated non-empty staged records so late
+     * post-restart region registration can bind them in a subsequent collective rebind call! */
+    if(n_max == 0) {
+        if(g_staged_gmld.recs.empty()) {g_staged_gmld = GmldStaged{};}
+        return true;
+    }
+
     /* Rebind every live region in canonical live-registry order (identical collective sequence on all ranks). */
     demote_all_regions_to_training();
     for(int i = 0; i < g_n_regions; i++) {
@@ -1472,8 +1603,19 @@ bool ml_deploy_rebind_after_restart(MPI_Comm comm, uint64_t current_topo_epoch, 
         rest_econ.total_rollback_ms = match->econ_f64[1];
         rest_econ.total_saved_ms    = match->econ_f64[2];
 
-        if(match->state == ML_DEPLOY_TRAINING || match->state == ML_DEPLOY_FALLBACK_AND_RETRAIN) {
-            r.state              = match->state;
+        if(match->state == ML_DEPLOY_TRAINING) {
+            r.state              = ML_DEPLOY_TRAINING;
+            r.consec_rejections  = match->consec_rej;
+            r.cooldown_steps     = match->cooldown_steps;
+            r.cooldown_remaining = match->cooldown_rem;
+            r.econ               = rest_econ;
+            continue;
+        }
+        if(match->state == ML_DEPLOY_FALLBACK_AND_RETRAIN) {
+            /* Restore failed model identity so same-model cooldown is preserved across restart! */
+            const MlModelIdentity saved_ver{match->ver_gen, match->ver_topo, match->ver_hash};
+            r.state              = ML_DEPLOY_FALLBACK_AND_RETRAIN;
+            r.verified_id        = saved_ver.is_valid() ? saved_ver : MlModelIdentity{};
             r.consec_rejections  = match->consec_rej;
             r.cooldown_steps     = match->cooldown_steps;
             r.cooldown_remaining = match->cooldown_rem;
@@ -1553,22 +1695,26 @@ struct DeferredWriteOp
 
 struct TestRegionCtx
 {
-    std::vector<TestParticle> *parts             = nullptr;
-    double                    *exterior_target   = nullptr;
-    double                     exterior_delta    = 0.0;
-    double                     exterior_undo_val = 0.0;
-    bool                       exterior_applied  = false;
-    bool                       inject_ood_veto   = false;
+    std::vector<TestParticle> *parts               = nullptr;
+    double                    *exterior_target     = nullptr;
+    double                     exterior_delta      = 0.0;
+    double                     exterior_undo_val   = 0.0;
+    bool                       exterior_applied    = false;
+    bool                       inject_ood_veto     = false;
     bool                       inject_capture_fail = false;
-    double                     proposal_delta    = 1.25;
-    double                     eval_ms_report    = 0.15;
-    double                     saved_ms_report   = 2.50;
-    int                        restore_calls     = 0;
-    int                        apply_calls       = 0;
-    int                        retrain_calls     = 0;
-    uint64_t                   last_retrain_mask = 0;
+    bool                       inject_restore_fail = false;
+    bool                       use_real_device_eval = false;
+    double                     proposal_delta      = 1.25;
+    double                     eval_ms_report      = 0.15;
+    double                     saved_ms_report     = 2.50;
+    int                        restore_calls       = 0;
+    int                        apply_calls         = 0;
+    int                        retrain_calls       = 0;
+    uint64_t                   last_retrain_mask   = 0;
+    int                        tag_id              = -1;
+    std::vector<int>          *restore_order       = nullptr;
     std::vector<DeferredWriteOp> deferred_queue;
-    int                        deferred_replayed = 0;
+    int                        deferred_replayed   = 0;
 
     int find_idx(const MlParticleKey &k) const
     {
@@ -1602,7 +1748,7 @@ static bool test_propose_into_scratch(void *vctx, const MlModelLease &lease,
                                       const MlParticleKey *keys, int n_local,
                                       double /*window_dt*/, int /*multi_step*/,
                                       void *scratch_buf, size_t scratch_cap,
-                                      MlDeployProposalReport &rep, const void * /*fg_exec*/)
+                                      MlDeployProposalReport &rep, const void *fg_exec)
 {
     TestRegionCtx *ctx = static_cast<TestRegionCtx *>(vctx);
     rep = MlDeployProposalReport{};
@@ -1625,10 +1771,45 @@ static bool test_propose_into_scratch(void *vctx, const MlModelLease &lease,
         return true;
     }
     double *dst = static_cast<double *>(scratch_buf);
-    for(int i = 0; i < n_local; i++) {
-        const int idx = ctx->find_idx(keys[i]);
-        if(idx < 0) {return false;}
-        dst[i] = (*ctx->parts)[idx].val + ctx->proposal_delta * (double)lease.generation;
+    if(ctx->use_real_device_eval && n_local > 0) {
+        /* Real Engine 1 device inference via pinned stream-bound lease! */
+        if(!fg_exec) {return false;}
+        const Kokkos::DefaultExecutionSpace &exec = *static_cast<const Kokkos::DefaultExecutionSpace *>(fg_exec);
+        Kokkos::View<double *, Kokkos::DefaultExecutionSpace>  d_in("e2_t_in", 2 * n_local);
+        Kokkos::View<double *, Kokkos::DefaultExecutionSpace>  d_out("e2_t_out", n_local);
+        Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace> d_ood("e2_t_ood", n_local);
+        auto h_in  = Kokkos::create_mirror_view(d_in);
+        auto h_out = Kokkos::create_mirror_view(d_out);
+        auto h_ood = Kokkos::create_mirror_view(d_ood);
+        for(int i = 0; i < n_local; i++) {
+            const int idx = ctx->find_idx(keys[i]);
+            if(idx < 0) {return false;}
+            const double x0 = -0.6 + 0.2 * (double)i;
+            const double x1 = 0.5 * sin(3.0 * x0);
+            h_in(2 * i + 0) = x0;
+            h_in(2 * i + 1) = x1;
+        }
+        Kokkos::deep_copy(exec, d_in, h_in);
+        if(!ml_engine_eval_batch_device_raw(lease, d_in.data(), d_out.data(), d_ood.data(), n_local, fg_exec)) {
+            return false;
+        }
+        Kokkos::deep_copy(exec, h_out, d_out);
+        Kokkos::deep_copy(exec, h_ood, d_ood);
+        exec.fence();
+        for(int i = 0; i < n_local; i++) {
+            if(h_ood(i) == 0u) {
+                rep.valid = 1;
+                rep.veto_mask = ML_DEPLOY_VETO_OOD;
+                return true;
+            }
+            dst[i] = h_out(i);
+        }
+    } else {
+        for(int i = 0; i < n_local; i++) {
+            const int idx = ctx->find_idx(keys[i]);
+            if(idx < 0) {return false;}
+            dst[i] = (*ctx->parts)[idx].val + ctx->proposal_delta * (double)lease.generation;
+        }
     }
     rep.valid              = 1;
     rep.veto_mask          = 0ULL;
@@ -1661,6 +1842,7 @@ static bool test_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_l
                                   const void * /*fg_exec*/)
 {
     TestRegionCtx *ctx = static_cast<TestRegionCtx *>(vctx);
+    if(ctx->inject_restore_fail) {return false;}
     if(snap_bytes != (size_t)n_local * sizeof(double)) {return false;}
     const double *src = static_cast<const double *>(snap_buf);
     for(int i = 0; i < n_local; i++) {
@@ -1669,6 +1851,7 @@ static bool test_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_l
         (*ctx->parts)[idx].val = src[i];
     }
     ctx->restore_calls++;
+    if(ctx->restore_order && ctx->tag_id >= 0) {ctx->restore_order->push_back(ctx->tag_id);}
     return true;
 }
 
@@ -1696,10 +1879,17 @@ static bool test_rollback_exterior_undo(void *vctx, const void * /*fg_exec*/)
 static bool test_drain_deferred_writes(void *vctx)
 {
     TestRegionCtx *ctx = static_cast<TestRegionCtx *>(vctx);
+    /* Validate entire queued batch before mutating any particle so partial failure never leaves applied ops queued. */
+    std::vector<int> idxs;
+    idxs.reserve(ctx->deferred_queue.size());
     for(const DeferredWriteOp &op : ctx->deferred_queue) {
         const int idx = ctx->find_idx(op.key);
         if(idx < 0) {return false;}
-        (*ctx->parts)[idx].val = (*ctx->parts)[idx].val * op.mul + op.add;
+        idxs.push_back(idx);
+    }
+    for(size_t i = 0; i < ctx->deferred_queue.size(); i++) {
+        const DeferredWriteOp &op = ctx->deferred_queue[i];
+        (*ctx->parts)[idxs[i]].val = (*ctx->parts)[idxs[i]].val * op.mul + op.add;
         ctx->deferred_replayed++;
     }
     ctx->deferred_queue.clear();
@@ -1750,9 +1940,9 @@ static int register_test_op(const char *name, uint8_t topo_inv, int n_slots = 4)
     return ml_engine_register_operator(sp, false);
 }
 
-static bool train_and_publish_op(MPI_Comm comm, int op_id, int slot_id, uint64_t req_token,
-                                 uint64_t parent_gen, uint64_t topo_ep, double target_scale,
-                                 bool do_real_train)
+static bool stage_candidate_collective(MPI_Comm comm, int op_id, int slot_id, uint64_t req_token,
+                                       uint64_t parent_gen, uint64_t topo_ep, double target_scale,
+                                       bool do_real_train)
 {
     int rank = 0;
     MPI_Comm_rank(comm, &rank);
@@ -1778,7 +1968,7 @@ static bool train_and_publish_op(MPI_Comm comm, int op_id, int slot_id, uint64_t
             for(int i = 0; i < N; i++) {
                 const double x0 = -1.0 + 2.0 * (double)i / (double)(N - 1);
                 const double x1 = 0.5 * sin(3.0 * x0);
-                const double y  = target_scale * (0.4 * x0 - 0.3 * x1 + 0.1);
+                const double y  = target_scale * (0.5 + 0.4 * x0 - 0.2 * x1);
                 recs[i * sp.sample_stride + 0] = x0;
                 recs[i * sp.sample_stride + 1] = x1;
                 recs[i * sp.sample_stride + 2] = y;
@@ -1788,16 +1978,14 @@ static bool train_and_publish_op(MPI_Comm comm, int op_id, int slot_id, uint64_t
             if(!ml_engine_stage_samples_host(op_id, slot_id, recs.data(), skeys.data(), nullptr, N, false)) {stage_ok = 0;}
             Kokkos::DefaultExecutionSpace fg;
             if(stage_ok && !ml_engine_freeze_samples(op_id, slot_id, &fg, topo_ep, 1234ULL + req_token)) {stage_ok = 0;}
-            if(stage_ok && !ml_engine_train_generic_quantum_device(op_id, slot_id, 80, true, false, nullptr, true)) {stage_ok = 0;}
+            if(stage_ok && !ml_engine_train_generic_quantum_device(op_id, slot_id, 180, true, false, nullptr, true)) {stage_ok = 0;}
             MlGateResult gr{};
             if(stage_ok && (!ml_engine_eval_generic_holdout_device(op_id, slot_id, nullptr, gr) || !gr.passed)) {stage_ok = 0;}
             if(stage_ok && !ml_engine_release_frozen_samples(op_id, slot_id, nullptr)) {stage_ok = 0;}
-            if(stage_ok) {
-                for(uint32_t i = 0; i < np; i++) {params[i] = 0.01 * target_scale * (double)((i % 7) + 1) * (double)req_token;}
-                if(!ml_engine_stage_publish_candidate(op_id, slot_id, req_token, parent_gen, topo_ep,
-                                                      meta, nullptr, params.data(), nullptr, nullptr, 0u, 80u)) {
-                    stage_ok = 0;
-                }
+            /* Stage the ACTUAL trained device weights from g_gen_d_work_params (no fabricated params!). */
+            if(stage_ok && !ml_engine_stage_trained_candidate(op_id, slot_id, req_token, parent_gen,
+                                                              topo_ep, meta, nullptr, 180u)) {
+                stage_ok = 0;
             }
         } else {
             for(uint32_t i = 0; i < np; i++) {params[i] = 0.01 * target_scale * (double)((i % 5) + 1) * (double)req_token;}
@@ -1809,18 +1997,28 @@ static bool train_and_publish_op(MPI_Comm comm, int op_id, int slot_id, uint64_t
     }
     int stage_all = 0;
     MPI_Allreduce(&stage_ok, &stage_all, 1, MPI_INT, MPI_LAND, comm);
-    if(!stage_all) {return false;}
+    return (stage_all != 0);
+}
+
+static bool train_and_publish_op(MPI_Comm comm, int op_id, int slot_id, uint64_t req_token,
+                                 uint64_t parent_gen, uint64_t topo_ep, double target_scale,
+                                 bool do_real_train)
+{
+    if(!stage_candidate_collective(comm, op_id, slot_id, req_token, parent_gen, topo_ep, target_scale, do_real_train)) {
+        return false;
+    }
     const int n_pub = ml_engine_collective_publish(comm, topo_ep);
     return (n_pub == 1);
 }
 
 static bool promote_region_to_ready(MPI_Comm comm, int rid, const std::vector<MlParticleKey> &keys,
-                                    uint64_t topo_ep, int k_shadow)
+                                    uint64_t topo_ep, int k_shadow,
+                                    const void *fg_exec = nullptr, bool host_sync_only = true)
 {
     if(!ml_deploy_sync_readiness(comm, rid, topo_ep)) {return false;}
     for(int s = 0; s < k_shadow; s++) {
         if(!ml_deploy_shadow_step_raw(comm, rid, keys.empty() ? nullptr : keys.data(),
-                                      (int)keys.size(), 0.01, topo_ep, nullptr, true)) {
+                                      (int)keys.size(), 0.01, topo_ep, fg_exec, host_sync_only)) {
             return false;
         }
     }
@@ -1906,16 +2104,37 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         check(v1a == ML_DEPLOY_VOTE_REJECTED && (gveto & ML_DEPLOY_VETO_OOD) != 0ULL && unchanged_1a, "sc1a ood veto");
         check(ml_engine_quiesce_slot_leases_raw(op0, 0, nullptr), "sc1a lease released");
 
-        /* (1b) Zero-member rank (rank 1 has n_local == 0) -> clean accept & commit; plus stale topo veto on empty rank */
+        /* (1b) Zero-member rank (rank 1 has n_local == 0) -> clean accept & commit + member savings NOT clobbered to 0! */
         const std::vector<MlParticleKey> empty_keys;
         const std::vector<MlParticleKey> &k1b = (rank == 1) ? empty_keys : keys0;
+        MlDeployRegionStatus st1b_pre{};
+        ml_deploy_get_region_status(r0, st1b_pre);
         check(ml_deploy_begin_window_raw(r0, 102ULL, k1b.empty() ? nullptr : k1b.data(), (int)k1b.size(),
                                          0.01, 0, topo1, nullptr, true), "sc1b begin");
+        /* Interleaved proposal on r1 while r0 is PROPOSING MUST be refused (P0-4)! */
+        check(!ml_deploy_begin_window_raw(r1, 999ULL, keys1.data(), (int)keys1.size(), 0.01, 0, topo1, nullptr, true),
+              "sc1b interleaved proposal refused");
         check(ml_deploy_propose(r0), "sc1b propose");
         const MlDeployVoteOutcome v1b = ml_deploy_global_vote(comm, r0, &gveto);
+        MlDeployRegionStatus st1b_post{};
+        ml_deploy_get_region_status(r0, st1b_post);
         const bool p1b_ok = (rank == 0) ? (fabs(parts0[0].val - (snap_orig0[0].val + 1.25)) < 1e-12)
                                         : (fabs(parts0[0].val - snap_orig0[0].val) < 1e-12);
-        check(v1b == ML_DEPLOY_VOTE_ACCEPTED && p1b_ok, "sc1b zero-member commit");
+        check(v1b == ML_DEPLOY_VOTE_ACCEPTED && p1b_ok &&
+              fabs((st1b_post.econ.total_saved_ms - st1b_pre.econ.total_saved_ms) - 2.50) < 1e-12,
+              "sc1b zero-member commit preserves non-empty savings");
+
+        /* Missing-propose veto (P0-6): begin -> global_vote WITHOUT ml_deploy_propose MUST reject! */
+        check(ml_deploy_begin_window_raw(r0, 1025ULL, keys0.data(), (int)keys0.size(), 0.01, 0, topo1, nullptr, true), "sc1b noprop begin");
+        const MlDeployVoteOutcome v_noprop = ml_deploy_global_vote(comm, r0, &gveto);
+        check(v_noprop == ML_DEPLOY_VOTE_REJECTED && (gveto & ML_DEPLOY_VETO_PROPOSAL_FAILED) != 0ULL, "sc1b missing-propose rejected");
+
+        /* Divergent rank-local topology stamp on topology_invariant op1 (P1-2) -> clean readiness & commit! */
+        const uint64_t ep_local_inv = (rank == 1) ? topo2 : topo1;
+        check(ml_deploy_sync_readiness(comm, r1, ep_local_inv), "sc1b topo-inv local stamp readiness");
+        check(ml_deploy_begin_window_raw(r1, 1026ULL, keys1.data(), (int)keys1.size(), 0.01, 0, ep_local_inv, nullptr, true), "sc1b topo-inv begin");
+        check(ml_deploy_propose(r1), "sc1b topo-inv propose");
+        check(ml_deploy_global_vote(comm, r1, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc1b topo-inv commit");
 
         /* Stale topology epoch on empty rank 1 -> unanimous reject */
         const uint64_t ep_1b_stale = (rank == 1) ? topo2 : topo1;
@@ -1965,6 +2184,13 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         check(ml_engine_quiesce_slot_leases_raw(op0, 0, nullptr) &&
               ml_engine_quiesce_slot_leases_raw(op1, 0, nullptr), "sc1d wrong-region leases released");
 
+        /* Also verify both ranks begin r0 while READY, rank 1 votes wrong region r1 -> no stranded r0 proposal & sync_readiness succeeds (P0-5)! */
+        check(ml_deploy_begin_window_raw(r0, 1065ULL, keys0.data(), (int)keys0.size(), 0.01, 0, topo1, nullptr, true), "sc1d2 begin r0");
+        check(ml_deploy_propose(r0), "sc1d2 prop r0");
+        const int vote_rid_asym = (rank == 0) ? r0 : r1;
+        check(ml_deploy_global_vote(comm, vote_rid_asym, &gveto) == ML_DEPLOY_VOTE_PROTOCOL_ERROR, "sc1d2 asym vote err");
+        check(ml_deploy_sync_readiness(comm, r0, topo1), "sc1d2 no stranded r0 proposal after asym vote");
+
         /* Open multi-step window on r0, trigger wrong-region terminal poll -> POLL_PROTOCOL_ERROR -> canonical recovery rollback */
         check(ml_deploy_begin_window_raw(r0, 107ULL, keys0.data(), (int)keys0.size(), 0.01, 1, topo1, nullptr, true), "sc1d open begin");
         check(ml_deploy_propose(r0), "sc1d open propose");
@@ -1986,6 +2212,17 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         const MlDeployPollOutcome p1e = ml_deploy_poll_interrupt_or_commit(comm, r1, 108ULL, 0ULL, (rank == 0), &gint);
         check(p1e == ML_DEPLOY_POLL_ROLLED_BACK && (gint & ML_DEPLOY_INT_PROTOCOL_DIVERGENCE) != 0ULL &&
               ml_deploy_active_open_windows() == 0, "sc1e finish conflict rollback");
+
+        /* (1f) Rollback restore failure -> ML_DEPLOY_POLL_FATAL_RECOVERY + latched fatal fault (P0-2) */
+        check(train_and_publish_op(comm, op0, 0, 3ULL, 1ULL, topo1, 1.1, false), "sc1f pub op0 gen2");
+        check(promote_region_to_ready(comm, r0, keys0, topo1, 1), "sc1f promote r0 ready");
+        check(ml_deploy_begin_window_raw(r0, 109ULL, keys0.data(), (int)keys0.size(), 0.01, 1, topo1, nullptr, true), "sc1f open");
+        check(ml_deploy_propose(r0), "sc1f prop");
+        check(ml_deploy_global_vote(comm, r0, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc1f acc");
+        ctx0.inject_restore_fail = (rank == 1);
+        const MlDeployPollOutcome p1f = ml_deploy_poll_interrupt_or_commit(comm, r0, 109ULL, ML_DEPLOY_INT_USER, false, &gint);
+        ctx0.inject_restore_fail = false;
+        check(p1f == ML_DEPLOY_POLL_FATAL_RECOVERY && ml_deploy_has_fatal_fault(), "sc1f restore failure latches fatal fault");
         if(rank == 0) {printf("EPOCH2_SCENARIO1 ok=%d\n", all_ok);}
     }
 
@@ -2132,17 +2369,32 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
             auto streams = Kokkos::Experimental::partition_space(Kokkos::DefaultExecutionSpace(), 1, 1);
             Kokkos::DefaultExecutionSpace streamA = streams[0];
             Kokkos::DefaultExecutionSpace streamB = streams[1];
+#if defined(KOKKOS_ENABLE_CUDA)
+            check(streamA.cuda_stream() != streamB.cuda_stream(), "sc2d distinct CUDA streams");
+#elif defined(KOKKOS_ENABLE_HIP)
+            check(streamA.hip_stream() != streamB.hip_stream(), "sc2d distinct HIP streams");
+#endif
 
             /* Acquire streamA + streamB pinned leases on buf 0 (gen=1) */
-            MlModelLease la{}, lb{};
+            MlModelLease la{}, lb{}, lhost{};
             check(ml_engine_acquire_lease_pinned(op_gpu, 0, &streamA, id_g1, la, false), "sc2d acq la");
             check(ml_engine_acquire_lease_pinned(op_gpu, 0, &streamB, id_g1, lb, false), "sc2d acq lb");
-            /* Reject non-empty destination & wrong identity */
+            /* Reject non-empty destination, wrong identity, null exec on device lease, AND host_sync_only device eval! */
             MlModelIdentity bad_id = id_g1; bad_id.content_hash ^= 1ULL;
             MlModelLease lbad{};
             check(!ml_engine_acquire_lease_pinned(op_gpu, 0, &streamA, id_g1, la, false), "sc2d reject live dest");
             check(!ml_engine_acquire_lease_pinned(op_gpu, 0, &streamA, bad_id, lbad, false), "sc2d reject wrong id");
             check(!ml_engine_acquire_lease_pinned(op_gpu, 0, nullptr, id_g1, lbad, false), "sc2d reject null exec on device lease");
+            check(ml_engine_acquire_lease_pinned(op_gpu, 0, nullptr, id_g1, lhost, true), "sc2d acq host_sync_only");
+            {
+                Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_in("e2_hso_in", 2), d_out("e2_hso_out", 1);
+                Kokkos::View<uint8_t *, Kokkos::DefaultExecutionSpace> d_ood("e2_hso_ood", 1);
+                check(!ml_engine_eval_batch_device_raw(lhost, d_in.data(), d_out.data(), d_ood.data(), 1, &streamA),
+                      "sc2d reject device eval on host_sync_only lease");
+                check(!ml_engine_eval_batch_device_raw(la, d_in.data(), d_out.data(), d_ood.data(), 1, &streamB),
+                      "sc2d reject device eval on wrong stream");
+            }
+            check(ml_engine_release_lease(lhost, nullptr), "sc2d rel lhost");
 
             /* Publish gen=2 -> buf 1 (hold live host lease so buf 1 cannot be reclaimed), gen=3 -> buf 2 (active) */
             check(train_and_publish_op(comm, op_gpu, 0, 11ULL, 1ULL, topo1, 1.1, false), "sc2d pub gen2");
@@ -2153,25 +2405,43 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
             check(train_and_publish_op(comm, op_gpu, 0, 12ULL, 2ULL, topo1, 1.2, false), "sc2d pub gen3");
 
             /* Now buf 0 is the ONLY candidate for gen=4!
-             * (i) Live leases la/lb block reuse of buf 0 -> collective_publish MUST return 0! */
-            check(!train_and_publish_op(comm, op_gpu, 0, 13ULL, 3ULL, topo1, 1.3, false), "sc2d(i) live lease blocks reuse");
+             * (i) Assert candidate staging SUCCEEDS separately, then live leases block collective_publish (returns 0)! */
+            check(stage_candidate_collective(comm, op_gpu, 0, 13ULL, 3ULL, topo1, 1.3, false), "sc2d(i) stage ok");
+            check(ml_engine_collective_publish(comm, topo1) == 0, "sc2d(i) live lease blocks reuse");
 
-            /* (ii) Launch ~6 ms kernel on streamA, release streamA FIRST while pending, then release completed streamB
-             *      so BOTH refcounts on buf 0 drop to 0 -> reuse MUST STILL FAIL while streamA event is pending! */
+            /* (ii) Launch ~30 ms kernel on streamA, release streamA FIRST while pending, then release completed streamB
+             *      so BOTH refcounts on buf 0 drop to 0 -> prove streamA pending & streamB complete -> reuse MUST FAIL! */
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_spin("e2_spin", 1);
-            Kokkos::parallel_for("e2_sc2d_spin_6ms", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(streamA, 0, 1),
-                KOKKOS_LAMBDA(const int) {
-                    double x = 1.000001;
-                    for(int it = 0; it < 2000000; it++) {x = sin(x) + 1.000001;}
-                    d_spin(0) = x;
-                });
+            auto launch_spin = [&](Kokkos::DefaultExecutionSpace &sp) {
+                Kokkos::parallel_for("e2_sc2d_spin", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(sp, 0, 1),
+                    KOKKOS_LAMBDA(const int) {
+                        double x = 1.000001;
+                        for(int it = 0; it < 2000000; it++) {x = sin(x) + 1.000001;}
+                        d_spin(0) = x;
+                    });
+            };
+            launch_spin(streamA);
             check(ml_engine_release_lease(la, &streamA), "sc2d(ii) rel la while pending");
             streamB.fence();
             check(ml_engine_release_lease(lb, &streamB), "sc2d(ii) rel lb completed");
-            /* Both refcounts are now 0, streamB is complete, streamA is still pending (~6ms)! */
-            const bool blocked_while_pending = !train_and_publish_op(comm, op_gpu, 0, 14ULL, 3ULL, topo1, 1.4, false);
-            check(blocked_while_pending, "sc2d(ii) zero-refcount pending streamA event blocks reuse (no aliasing)");
+#if defined(KOKKOS_ENABLE_CUDA)
+            cudaEvent_t evA = nullptr, evB = nullptr;
+            cudaEventCreateWithFlags(&evA, cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&evB, cudaEventDisableTiming);
+            cudaEventRecord(evA, streamA.cuda_stream());
+            cudaEventRecord(evB, streamB.cuda_stream());
+            const bool a_pending = (cudaEventQuery(evA) == cudaErrorNotReady);
+            const bool b_done    = (cudaEventQuery(evB) == cudaSuccess);
+            check(a_pending && b_done, "sc2d(ii) streamA actively pending while streamB complete");
+#endif
+            /* Assert staging succeeded separately, then collective_publish blocked while streamA event is pending! */
+            check(stage_candidate_collective(comm, op_gpu, 0, 14ULL, 3ULL, topo1, 1.4, false), "sc2d(ii) stage ok");
+            check(ml_engine_collective_publish(comm, topo1) == 0, "sc2d(ii) zero-refcount pending streamA event blocks reuse");
+#if defined(KOKKOS_ENABLE_CUDA)
+            cudaEventDestroy(evA);
+            cudaEventDestroy(evB);
+#endif
             /* (iii) After streamA finishes, buf 0 is cleanly reclaimed and reused for gen=4! */
             streamA.fence();
             check(train_and_publish_op(comm, op_gpu, 0, 15ULL, 3ULL, topo1, 1.5, false), "sc2d(iii) reclaim after streamA done");
@@ -2180,14 +2450,16 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
             check(ml_engine_release_lease(lb, &streamB), "sc2d(ii) cpu rel lb");
             check(train_and_publish_op(comm, op_gpu, 0, 15ULL, 3ULL, topo1, 1.5, false), "sc2d(iii) cpu reclaim");
 #endif
-            /* (iv) Wrong-stream release fails closed (sticky_unreusable) until quiesce! */
+            /* (iv) Wrong-stream release fails closed (sticky_unreusable); quiesce on streamB MUST NOT clear streamA! */
             MlModelIdentity id_g4{};
             check(ml_engine_get_published_identity(op_gpu, 0, id_g4) && id_g4.generation == 4ULL, "sc2d(iv) id g4");
             MlModelLease l_wrong{};
             check(ml_engine_acquire_lease_pinned(op_gpu, 0, &streamA, id_g4, l_wrong, false), "sc2d(iv) acq streamA");
-            /* Releasing streamA lease on streamB MUST return false and poison slot sticky_unreusable! */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+            launch_spin(streamA); /* streamA actively running when wrong-stream release happens! */
+#endif
             check(!ml_engine_release_lease(l_wrong, &streamB), "sc2d(iv) wrong-stream release fails closed");
-            /* Publish gen=5 -> active moves off buf 0; try gen=6 -> buf 0 must stay blocked even with refcount==0! */
+            /* Move active buffer off buf 0 (gen5 -> buf 1 held by l_hold_g5, gen6 -> buf 2 active) */
             check(ml_engine_release_lease(l_hold_b1, nullptr), "sc2d(iv) rel buf1");
             check(train_and_publish_op(comm, op_gpu, 0, 16ULL, 4ULL, topo1, 1.6, false), "sc2d(iv) pub gen5");
             MlModelIdentity id_g5{};
@@ -2195,15 +2467,24 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
             MlModelLease l_hold_g5{};
             check(ml_engine_acquire_lease_pinned(op_gpu, 0, nullptr, id_g5, l_hold_g5, true), "sc2d(iv) hold gen5");
             check(train_and_publish_op(comm, op_gpu, 0, 17ULL, 5ULL, topo1, 1.7, false), "sc2d(iv) pub gen6");
-            /* Now buf 0 (sticky_unreusable from wrong-stream release) is the only non-active, non-held buf! */
-            streamA.fence(); streamB.fence();
-            check(!train_and_publish_op(comm, op_gpu, 0, 18ULL, 6ULL, topo1, 1.8, false),
-                  "sc2d(iv) sticky_unreusable blocks reuse after fence");
-            check(ml_engine_release_lease(l_hold_g5, nullptr), "sc2d(iv) rel g5");
-            check(ml_engine_quiesce_slot_leases(op_gpu, 0, &streamA), "sc2d(iv) quiesce clears sticky");
-            /* Verify buf 0 is now reclaimable after quiesce! */
-            check(train_and_publish_op(comm, op_gpu, 0, 19ULL, 6ULL, topo1, 1.9, false),
-                  "sc2d(iv) reclaim succeeds after quiesce");
+            /* Release l_hold_g5 so ALL refcounts == 0: quiesce(&streamB) MUST STILL return false strictly because
+             * buf 0 is sticky_unreusable on streamA, AND buf 0 must remain unreclaimable afterward! */
+            check(ml_engine_release_lease(l_hold_g5, nullptr), "sc2d(iv) rel g5 so all refcounts==0");
+            check(!ml_engine_quiesce_slot_leases(op_gpu, 0, &streamB), "sc2d(iv) quiesce on streamB cannot clear streamA sticky");
+            /* Occupy buf 1 (gen7, held) & buf 2 (gen8, active) so buf 0 is again the ONLY candidate for gen9! */
+            check(train_and_publish_op(comm, op_gpu, 0, 18ULL, 6ULL, topo1, 1.8, false), "sc2d(iv) pub gen7 into buf1");
+            MlModelIdentity id_g7{};
+            check(ml_engine_get_published_identity(op_gpu, 0, id_g7), "sc2d(iv) id g7");
+            MlModelLease l_hold_g7{};
+            check(ml_engine_acquire_lease_pinned(op_gpu, 0, nullptr, id_g7, l_hold_g7, true), "sc2d(iv) hold gen7");
+            check(train_and_publish_op(comm, op_gpu, 0, 19ULL, 7ULL, topo1, 1.9, false), "sc2d(iv) pub gen8 into buf2");
+            check(stage_candidate_collective(comm, op_gpu, 0, 20ULL, 8ULL, topo1, 2.0, false), "sc2d(iv) stage gen9 ok");
+            check(ml_engine_collective_publish(comm, topo1) == 0, "sc2d(iv) sticky_unreusable blocks reuse after wrong-stream quiesce");
+            /* Now release buf 1 hold, quiesce on bound streamA (proving streamA completion!), and verify gen9 SUCCEEDS! */
+            check(ml_engine_release_lease(l_hold_g7, nullptr), "sc2d(iv) rel g7");
+            check(ml_engine_quiesce_slot_leases(op_gpu, 0, &streamA), "sc2d(iv) quiesce on streamA clears sticky");
+            check(train_and_publish_op(comm, op_gpu, 0, 21ULL, 8ULL, topo1, 2.1, false),
+                  "sc2d(iv) reclaim succeeds after bound-stream quiesce");
         }
         if(rank == 0) {printf("EPOCH2_SCENARIO2 ok=%d\n", all_ok);}
     }
@@ -2230,28 +2511,34 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         }
         TestRegionCtx ctx{};
         ctx.parts = &parts;
+        ctx.use_real_device_eval = true; /* Evaluate actual Engine 1 trained weights via ml_engine_eval_batch_device_raw! */
+        Kokkos::DefaultExecutionSpace fg_sc3;
         MlDeployGatePolicy pol{};
         pol.k_shadow_passes       = 2;
         pol.max_consec_rejections = 2;
         const int rid = ml_deploy_register_region("sc3_reg", op0, 0, pol, make_test_adapter(&ctx, false));
         check(rid == 0 && ml_deploy_finalize_registry(comm), "sc3 finalize");
-        check(promote_region_to_ready(comm, rid, keys, topo1, 2), "sc3 gen1 ready after K_shadow=2");
+        check(promote_region_to_ready(comm, rid, keys, topo1, 2, &fg_sc3, false), "sc3 gen1 ready after K_shadow=2");
 
-        /* Commit 2 live windows on gen=1 */
+        /* Commit 2 live windows evaluating actual Engine 1 trained gen=1 weights (target_scale=1.0) */
         uint64_t gveto = 0;
         for(int w = 0; w < 2; w++) {
-            check(ml_deploy_begin_window_raw(rid, 300ULL + (uint64_t)w, keys.data(), (int)keys.size(), 0.01, 0, topo1, nullptr, true), "sc3 commit begin");
+            check(ml_deploy_begin_window_raw(rid, 300ULL + (uint64_t)w, keys.data(), (int)keys.size(), 0.01, 0, topo1, &fg_sc3, false), "sc3 commit begin");
             check(ml_deploy_propose(rid), "sc3 commit propose");
             check(ml_deploy_global_vote(comm, rid, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc3 commit accept");
         }
+        const double x0_chk = -0.6, x1_chk = 0.5 * sin(3.0 * x0_chk);
+        const double y_true_g1 = 1.0 * (0.5 + 0.4 * x0_chk - 0.2 * x1_chk);
+        const double y_pred_g1 = parts[0].val;
         MlDeployRegionStatus st{};
         ml_deploy_get_region_status(rid, st);
-        check(st.econ.committed == 2ULL && st.verified_id.generation == 1ULL, "sc3 2 commits on gen1");
+        check(st.econ.committed == 2ULL && st.verified_id.generation == 1ULL &&
+              fabs(y_pred_g1 - y_true_g1) < 0.12, "sc3 2 commits on trained gen1 weights");
 
         /* Synthetic OOD shock (2 consecutive rejections -> automatic FALLBACK_AND_RETRAIN + on_retrain_requested) */
         ctx.inject_ood_veto = true;
         for(int s = 0; s < 2; s++) {
-            (void)ml_deploy_begin_window_raw(rid, 310ULL + (uint64_t)s, keys.data(), (int)keys.size(), 0.01, 0, topo1, nullptr, true);
+            (void)ml_deploy_begin_window_raw(rid, 310ULL + (uint64_t)s, keys.data(), (int)keys.size(), 0.01, 0, topo1, &fg_sc3, false);
             (void)ml_deploy_propose(rid);
             check(ml_deploy_global_vote(comm, rid, &gveto) == ML_DEPLOY_VOTE_REJECTED, "sc3 ood shock reject");
         }
@@ -2259,14 +2546,18 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         ml_deploy_get_region_status(rid, st);
         check(st.state == ML_DEPLOY_FALLBACK_AND_RETRAIN && ctx.retrain_calls == 1, "sc3 entered fallback+retrain");
 
-        /* Engine 1 trains & collectively publishes gen=2 -> Engine 2 shadow-verifies (K=2) -> re-deploys on gen=2 */
+        /* Engine 1 trains & publishes ACTUAL gen=2 weights on target_scale=2.0 -> shadow verify -> re-deploy */
         check(train_and_publish_op(comm, op0, 0, 22ULL, 1ULL, topo1, 2.0, true), "sc3 train+pub gen2");
-        check(promote_region_to_ready(comm, rid, keys, topo1, 2), "sc3 gen2 ready after K_shadow=2");
-        check(ml_deploy_begin_window_raw(rid, 320ULL, keys.data(), (int)keys.size(), 0.01, 0, topo1, nullptr, true), "sc3 gen2 begin");
+        check(promote_region_to_ready(comm, rid, keys, topo1, 2, &fg_sc3, false), "sc3 gen2 ready after K_shadow=2");
+        check(ml_deploy_begin_window_raw(rid, 320ULL, keys.data(), (int)keys.size(), 0.01, 0, topo1, &fg_sc3, false), "sc3 gen2 begin");
         check(ml_deploy_propose(rid), "sc3 gen2 propose");
         check(ml_deploy_global_vote(comm, rid, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc3 gen2 commit");
+        const double y_true_g2 = 2.0 * (0.5 + 0.4 * x0_chk - 0.2 * x1_chk);
+        const double y_pred_g2 = parts[0].val;
         ml_deploy_get_region_status(rid, st);
-        check(st.econ.committed == 3ULL && st.verified_id.generation == 2ULL, "sc3 committed on gen2");
+        check(st.econ.committed == 3ULL && st.verified_id.generation == 2ULL &&
+              fabs(y_pred_g2 - y_true_g2) < 0.20 && fabs(y_pred_g2 - y_pred_g1) > 0.15,
+              "sc3 committed actual trained gen2 weights");
         if(rank == 0) {printf("EPOCH2_SCENARIO3 ok=%d\n", all_ok);}
     }
 
@@ -2302,6 +2593,27 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         ctx1.parts = &parts1;
         MlDeployGatePolicy pol{};
         pol.k_shadow_passes = 1;
+
+        /* (4z) Zero-region restart path (empty GMLD v1 + legacy EOF + registration stays open!) */
+        {
+            ml_deploy_reset();
+            char fz[128];
+            snprintf(fz, sizeof(fz), "/tmp/gizmo_e2_sc4z_r%d.bin", rank);
+            FILE *fwz = fopen(fz, "wb");
+            const bool wz = fwz && ml_deploy_save_state(fwz);
+            if(fwz) {fclose(fwz);}
+            check(wz, "sc4z save empty GMLD v1");
+            FILE *frz = fopen(fz, "rb");
+            const bool rz = frz && ml_deploy_load_state_staged(frz, false);
+            if(frz) {fclose(frz);}
+            remove(fz);
+            int rz_i = rz ? 1 : 0, rz_all = 0;
+            MPI_Allreduce(&rz_i, &rz_all, 1, MPI_INT, MPI_LAND, comm);
+            check(rz_all == 1 && ml_deploy_rebind_after_restart(comm, topo1, true), "sc4z zero-region empty GMLD rebind");
+            check(ml_deploy_load_state_staged(nullptr, true) && ml_deploy_rebind_after_restart(comm, topo1, true),
+                  "sc4z zero-region legacy EOF rebind");
+            check(!ml_deploy_is_registry_finalized(), "sc4z registration still open after zero-region rebind");
+        }
 
         const int r0 = ml_deploy_register_region("sc4_reg0", op0, 0, pol, make_test_adapter(&ctx0, false));
         const int r1 = ml_deploy_register_region("sc4_reg1", op1, 0, pol, make_test_adapter(&ctx1, false));
@@ -2355,13 +2667,24 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         const bool rd_ok = fr && (fread(&read_p1_val, sizeof(double), 1, fr) == 1) &&
                            ml_engine_load_gml2_staged(fr, false) && ml_deploy_load_state_staged(fr, false);
         if(fr) {fclose(fr);}
-        check(rd_ok && fabs(read_p1_val - (r1_val0_before + 7.25)) < 1e-12, "sc4a read-back payload has deferred write once");
-        check(ml_engine_after_restart_read(comm), "sc4a GML2 after_restart");
-        check(ml_deploy_rebind_after_restart(comm, topo1, true), "sc4a GMLD rebind");
+        int rd_i = rd_ok ? 1 : 0, rd_all = 0;
+        MPI_Allreduce(&rd_i, &rd_all, 1, MPI_INT, MPI_LAND, comm);
+        check(rd_all == 1 && fabs(read_p1_val - (r1_val0_before + 7.25)) < 1e-12, "sc4a read-back payload has deferred write once");
+        if(rd_all) {
+            check(ml_engine_after_restart_read(comm), "sc4a GML2 after_restart");
+            check(ml_deploy_rebind_after_restart(comm, topo1, true), "sc4a GMLD rebind");
+        }
         MlDeployRegionStatus st0_a{}, st1_a{};
         ml_deploy_get_region_status(r0_r, st0_a);
         ml_deploy_get_region_status(r1_r, st1_a);
-        check(st0_a.state == ML_DEPLOY_READY && st1_a.state == ML_DEPLOY_FALLBACK_AND_RETRAIN, "sc4a restored states");
+        /* Verify FALLBACK_AND_RETRAIN persisted cooldown on SAME model (P1-1):
+         * cooldown_remaining starts at 2; first sync_readiness on same gen=1 decrements to 1, staying in FALLBACK! */
+        check(st0_a.state == ML_DEPLOY_READY && st1_a.state == ML_DEPLOY_FALLBACK_AND_RETRAIN &&
+              st1_a.cooldown_remaining == 2, "sc4a restored states + fallback cooldown=2");
+        check(ml_deploy_sync_readiness(comm, r1_r, topo1), "sc4a same-model readiness sync");
+        ml_deploy_get_region_status(r1_r, st1_a);
+        check(st1_a.state == ML_DEPLOY_FALLBACK_AND_RETRAIN && st1_a.cooldown_remaining == 1,
+              "sc4a same-model cooldown preserved across restart (decremented 2->1)");
 
         /* (4b) Clean READY restart + shuffled local particle array indices -> exact restored economics & post-restart commit */
         check(ml_deploy_begin_window_raw(r0_r, 410ULL, keys0.data(), (int)keys0.size(), 0.01, 0, topo1, nullptr, true), "sc4b pre commit");
@@ -2391,7 +2714,12 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         fr = fopen(fname, "rb");
         const bool rd_b = fr && ml_engine_load_gml2_staged(fr, false) && ml_deploy_load_state_staged(fr, false);
         if(fr) {fclose(fr);}
-        check(rd_b && ml_engine_after_restart_read(comm) && ml_deploy_rebind_after_restart(comm, topo1, true), "sc4b rebind");
+        int rdb_i = rd_b ? 1 : 0, rdb_all = 0;
+        MPI_Allreduce(&rdb_i, &rdb_all, 1, MPI_INT, MPI_LAND, comm);
+        check(rdb_all == 1, "sc4b staged load all ranks");
+        if(rdb_all) {
+            check(ml_engine_after_restart_read(comm) && ml_deploy_rebind_after_restart(comm, topo1, true), "sc4b rebind");
+        }
         MlDeployRegionStatus st0_post_b{};
         ml_deploy_get_region_status(r0_b, st0_post_b);
         check(st0_post_b.state == ML_DEPLOY_READY &&
@@ -2422,7 +2750,9 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
             fr = fopen(fname, "rb");
             const bool rd_p = fr && ml_engine_load_gml2_staged(fr, false) && ml_deploy_load_state_staged(fr, false);
             if(fr) {fclose(fr);}
-            check(rd_p && ml_engine_after_restart_read(comm) && ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(ii) rebind");
+            int rdp_i = rd_p ? 1 : 0, rdp_all = 0;
+            MPI_Allreduce(&rdp_i, &rdp_all, 1, MPI_INT, MPI_LAND, comm);
+            check(rdp_all == 1 && ml_engine_after_restart_read(comm) && ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(ii) rebind");
             MlDeployRegionStatus st_p{};
             ml_deploy_get_region_status(r0_p, st_p);
             check(st_p.state == ML_DEPLOY_SHADOW_VERIFY && st_p.shadow_passes == 0, "sc4c(ii) policy-change demotion");
@@ -2469,44 +2799,48 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
             check(!ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(iv) unanimous demotion on corrupt");
         }
 
-        /*  (v) Single-rank valid-checksum-but-different cooldown -> digest mismatch -> unanimous demotion */
+        /*  (v) Single-rank valid-checksum-but-different ONLY in cooldown_remaining -> digest mismatch -> unanimous demotion! */
         {
             char fdiv[128];
             snprintf(fdiv, sizeof(fdiv), "/tmp/gizmo_e2_sc4div_r%d.bin", rank);
-            /* Rank 1 saves a valid GMLD file with a different state/cooldown than Rank 0! */
             fr = fopen(fname, "rb");
-            (void)ml_engine_load_gml2_staged(fr, false);
-            (void)ml_deploy_load_state_staged(fr, false);
-            fclose(fr);
-            check(ml_engine_after_restart_read(comm) && ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(v) prep");
+            const bool rd_v = fr && ml_engine_load_gml2_staged(fr, false) && ml_deploy_load_state_staged(fr, false);
+            if(fr) {fclose(fr);}
+            int rdv_i = rd_v ? 1 : 0, rdv_all = 0;
+            MPI_Allreduce(&rdv_i, &rdv_all, 1, MPI_INT, MPI_LAND, comm);
+            check(rdv_all == 1 && ml_engine_after_restart_read(comm) && ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(v) prep");
+            /* Mutate ONLY cooldown_remaining on rank 1 (keeping state, verified_id, econ, policy_hash bit-identical!) */
             if(rank == 1) {
-                /* Mutate rank-1 local state via a single local rejected write? Better: save from TRAINING on rank 1 only! */
-                demote_all_regions_to_training();
+                g_regions[r1_c].cooldown_remaining += 1;
             }
             fw = fopen(fdiv, "wb");
-            check(fw && ml_deploy_save_state(fw), "sc4c(v) save valid divergent GMLD");
+            check(fw && ml_deploy_save_state(fw), "sc4c(v) save valid cooldown-divergent GMLD");
             fclose(fw);
             fr = fopen(fdiv, "rb");
             check(ml_deploy_load_state_staged(fr, false), "sc4c(v) both ranks stage valid GMLD");
             fclose(fr);
             remove(fdiv);
-            check(!ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(v) divergent valid GMLD rejected unanimously");
+            check(!ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(v) cooldown-only divergent valid GMLD rejected unanimously");
             ml_deploy_get_region_status(r0_c, st0_post_b);
             check(st0_post_b.state == ML_DEPLOY_TRAINING, "sc4c(v) unanimous training");
         }
 
-        /*  (vi) Post-GML2-resume model-identity mismatch -> Engine 1 holds gen=2 while GMLD expects gen=1 -> unanimous demotion! */
-        check(train_and_publish_op(comm, op0_b, 0, 39ULL, 1ULL, topo1, 1.9, false), "sc4c(vi) advance Engine1 to gen2");
+        /*  (vi) Successful collective GML2 resume + 1-rank-only post-GML2 identity mismatch -> unanimous demotion! */
         fr = fopen(fname, "rb");
-        /* Skip GML2 without calling after_restart_read so Engine 1 remains at gen=2 while GMLD expects gen=1! */
-        (void)ml_engine_load_gml2_staged(fr, false);
-        check(ml_deploy_load_state_staged(fr, false), "sc4c(vi) stage gen1 GMLD");
-        fclose(fr);
+        const bool rd_vi = fr && ml_engine_load_gml2_staged(fr, false) && ml_deploy_load_state_staged(fr, false);
+        if(fr) {fclose(fr);}
+        int rdvi_i = rd_vi ? 1 : 0, rdvi_all = 0;
+        MPI_Allreduce(&rdvi_i, &rdvi_all, 1, MPI_INT, MPI_LAND, comm);
+        check(rdvi_all == 1 && ml_engine_after_restart_read(comm), "sc4c(vi) collective GML2 resume succeeds");
+        if(rank == 1) {
+            /* Inject genuine 1-rank-only published content_hash mismatch AFTER collective GML2 resume! */
+            (void)ml_engine_test_perturb_published_hash_local(op0_b, 0);
+        }
         check(ml_deploy_rebind_after_restart(comm, topo1, true), "sc4c(vi) rebind completes");
         ml_deploy_get_region_status(r0_c, st0_post_b);
         check(st0_post_b.state == ML_DEPLOY_TRAINING &&
               st0_post_b.econ.committed == st0_pre_save.econ.committed,
-              "sc4c(vi) post-GML2 mismatch demotes unanimously to TRAINING");
+              "sc4c(vi) 1-rank post-GML2 mismatch demotes BOTH ranks to TRAINING");
         remove(fname);
         if(rank == 0) {printf("EPOCH2_SCENARIO4 ok=%d\n", all_ok);}
     }
@@ -2567,6 +2901,7 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         /* Multi-window probe bounds: 1 and 4 simultaneously open disjoint member-only windows */
         std::vector<TestParticle> p_win[4];
         std::vector<MlParticleKey> k_win[4];
+        std::vector<int> lifo_order;
         TestRegionCtx ctx_win[4];
         int r_win[4] = {-1, -1, -1, -1};
         MlDeployGatePolicy pol{};
@@ -2578,7 +2913,9 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
                 p_win[w].push_back({k, (double)(w + i)});
                 k_win[w].push_back(k);
             }
-            ctx_win[w].parts = &p_win[w];
+            ctx_win[w].parts         = &p_win[w];
+            ctx_win[w].tag_id        = w;
+            ctx_win[w].restore_order = &lifo_order;
             char rname[32];
             snprintf(rname, sizeof(rname), "sc5_w%d", w);
             r_win[w] = ml_deploy_register_region(rname, op0, w, pol, make_test_adapter(&ctx_win[w], false));
@@ -2618,6 +2955,8 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         }
         check(ml_deploy_emergency_abort_all(comm, ML_DEPLOY_INT_USER) && ml_deploy_active_open_windows() == 0,
               "sc5 LIFO abort all 4 open windows");
+        const std::vector<int> expect_lifo = {3, 2, 1, 0};
+        check(lifo_order == expect_lifo, "sc5 observed exact reverse-open LIFO restore order {3,2,1,0}");
 
         /* Forced hash probe-cap overflow (> 16 keys hashing to bucket 0 mod 64) */
         std::vector<MlParticleKey> k_ovf;

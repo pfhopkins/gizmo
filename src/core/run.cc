@@ -322,11 +322,17 @@ void run(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_force_close_now(); /* ensure no open GRAVITY_FEWBODY_MULTIPLES window is written to final restart */
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+            if(!ml_deploy_before_restart_write(MPI_COMM_WORLD))
+            {
+                gizmo_request_controlled_stop(7885, "restart: ML_DEPLOY pre-restart rollback/drain failed", __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("run:ml_deploy_before_restart_write");
+            }
+#endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold the last step's promoted grains into the gas block, so the restart carries their cells */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-            (void)ml_deploy_before_restart_write(MPI_COMM_WORLD);
             ml_engine_before_restart_write();
 #endif
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
@@ -758,11 +764,17 @@ void run(void)
 
         if(stopflag)
         {
+#ifdef ML_NEURAL_POTENTIAL
+            if(!ml_deploy_before_restart_write(MPI_COMM_WORLD))
+            {
+                gizmo_request_controlled_stop(7885, "restart: ML_DEPLOY pre-restart rollback/drain failed", __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("run:ml_deploy_before_restart_write");
+            }
+#endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* fold this step's promoted grains into the gas block, so the restart carries their cells */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-            (void)ml_deploy_before_restart_write(MPI_COMM_WORLD);
             ml_engine_before_restart_write();
 #endif
             restart(0);		/* write restart file */
@@ -805,11 +817,17 @@ void run(void)
 
         if(stopflag == 3)
         {
+#ifdef ML_NEURAL_POTENTIAL
+            if(!ml_deploy_before_restart_write(MPI_COMM_WORLD))
+            {
+                gizmo_request_controlled_stop(7885, "restart: ML_DEPLOY pre-restart rollback/drain failed", __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("run:ml_deploy_before_restart_write");
+            }
+#endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
             rearrange_particle_sequence(); /* as above */
 #endif
 #ifdef ML_NEURAL_POTENTIAL
-            (void)ml_deploy_before_restart_write(MPI_COMM_WORLD);
             ml_engine_before_restart_write();
 #endif
             restart(0);		/* write an occasional restart file */

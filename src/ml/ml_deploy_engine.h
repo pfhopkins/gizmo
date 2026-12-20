@@ -17,6 +17,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "../GIZMO_config.h"
+#endif
 
 #ifdef ML_NEURAL_POTENTIAL
 #include <mpi.h>
@@ -78,14 +81,16 @@ enum MlDeployInterruptBits : uint64_t {
 enum MlDeployVoteOutcome : int {
     ML_DEPLOY_VOTE_ACCEPTED       = 0,
     ML_DEPLOY_VOTE_REJECTED       = 1,
-    ML_DEPLOY_VOTE_PROTOCOL_ERROR = 2
+    ML_DEPLOY_VOTE_PROTOCOL_ERROR = 2,
+    ML_DEPLOY_VOTE_FATAL_RECOVERY = 3
 };
 
 enum MlDeployPollOutcome : int {
     ML_DEPLOY_POLL_CONTINUE       = 0,
     ML_DEPLOY_POLL_COMMITTED      = 1,
     ML_DEPLOY_POLL_ROLLED_BACK    = 2,
-    ML_DEPLOY_POLL_PROTOCOL_ERROR = 3
+    ML_DEPLOY_POLL_PROTOCOL_ERROR = 3,
+    ML_DEPLOY_POLL_FATAL_RECOVERY = 4
 };
 
 /* Stable particle key (invariant across particle array reordering & domain decomposition). */
@@ -212,8 +217,16 @@ struct MlDeployAdapter
     /* Required when exterior_mode == ML_EXTERIOR_STAGED or ML_EXTERIOR_UNDO. */
     bool (*rollback_exterior_proposal)(void *ctx, const void *fg_exec) = nullptr;
 
-    /* Optional: called during ml_deploy_before_restart_write() after rollback to drain pending
-     * deferred native writes before restart serialization. */
+    /* Optional: called during ml_deploy_before_restart_write() and ml_deploy_on_topology_change()
+     * ONLY after all open windows have been cleanly rolled back/closed, to drain caller-owned
+     * deferred native writes in exact FIFO order.
+     * Producer & replay contract:
+     *  - Whenever ml_deploy_write_fence_hit_and_signal() returns true, the producer defers that
+     *    native write into a caller-owned queue sized for any in-flight atomic batch up to
+     *    max_deferred_ops plus that batch's remaining tail; upon reaching max_deferred_ops,
+     *    the producer calls ml_deploy_signal_interrupt(hit_rid, ML_DEPLOY_INT_DEFERRED_FULL).
+     *  - Replay must validate/apply entries in FIFO order without leaving already-applied
+     *    entries queued on error; returning false latches a fatal recovery fault. */
     bool (*drain_deferred_writes)(void *ctx) = nullptr;
 
     /* Optional notification when a region enters FALLBACK_AND_RETRAIN. */
@@ -252,6 +265,7 @@ int  ml_deploy_register_region(const char *region_name, int op_id, int slot_id,
 bool ml_deploy_finalize_registry(MPI_Comm comm);
 bool ml_deploy_is_registry_finalized(void);
 int  ml_deploy_num_regions(void);
+bool ml_deploy_has_fatal_fault(void);
 
 /* Replicated readiness sync & side-effect-free shadow verification (K_shadow consecutive passes). */
 bool ml_deploy_sync_readiness(MPI_Comm comm, int region_id, uint64_t current_topo_epoch);
@@ -277,7 +291,11 @@ bool ml_deploy_get_open_txn_desc(int region_id, MlDeployTxnDesc &out_desc);
 bool ml_deploy_emergency_abort_all(MPI_Comm comm, uint64_t reason_mask = ML_DEPLOY_INT_PROTOCOL_DIVERGENCE);
 bool ml_deploy_on_topology_change(MPI_Comm comm, uint64_t new_topo_epoch);
 
-/* O(1)-when-idle deferred-write fence & interrupt signaling. */
+/* O(1)-when-idle deferred-write fence & interrupt signaling.
+ * Caller contract: when ml_deploy_write_fence_hit_and_signal() returns true, the caller MUST
+ * NOT mutate member state in place; defer the write into a bounded caller-owned queue sized
+ * for any atomic batch (soft cap policy.max_deferred_ops + in-flight batch tail) and signal
+ * ML_DEPLOY_INT_DEFERRED_FULL once queued count reaches policy.max_deferred_ops. */
 extern int g_ml_deploy_active_open_windows;
 inline int  ml_deploy_active_open_windows(void) {return g_ml_deploy_active_open_windows;}
 bool ml_deploy_write_fence_hit_and_signal_slow(const MlParticleKey &key, uint64_t interrupt_reason,
@@ -289,7 +307,9 @@ inline bool ml_deploy_write_fence_hit_and_signal(const MlParticleKey &key, uint6
     return ml_deploy_write_fence_hit_and_signal_slow(key, interrupt_reason, out_hit_region_id);
 }
 void ml_deploy_signal_interrupt(int region_id, uint64_t interrupt_reason);
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
 int  ml_deploy_last_fence_probes(void);
+#endif
 bool ml_deploy_get_region_status(int region_id, MlDeployRegionStatus &out);
 
 /* Restart drain (PROPOSING discard + OPEN_WINDOW LIFO rollback + deferred-write drain),
