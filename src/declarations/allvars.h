@@ -802,6 +802,7 @@ enum iofields
 #endif
 #endif
   IO_SPAWNED_EJECTA_ORIGIN,
+  IO_SINK_ACCRETION_DEFICIT,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

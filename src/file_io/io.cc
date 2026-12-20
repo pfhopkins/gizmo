@@ -45,6 +45,7 @@ static int block_written_in_snapshot(enum iofields blocknr)
     if(blocknr == IO_NONIDEAL_FLUX && All.SnapFormat != 3) {return 0;} /* written to HDF5 snapshots only: legacy binary formats never carry it */
 #endif
     if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.SnapFormat != 3) {return 0;}
+    if(blocknr == IO_SINK_ACCRETION_DEFICIT && (All.SnapFormat != 3 || (RestartFlag == 4 && All.ICFormat != 3))) {return 0;}
 #ifdef GALSF_RESOLVEDISM
     if(All.SnapFormat != 3 && (blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
@@ -1498,6 +1499,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_SINK_ACCRETION_DEFICIT:
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *dp++ = P[pindex].Sink_AccretionDeficit;
+                    n++;
+                }
+#endif
+            break;
+
         case IO_SINKMDOT:
 #ifdef SINK_PARTICLES
             for(n = 0; n < pc; pindex++)
@@ -2304,6 +2316,7 @@ static size_t binary_input_float_bytes(enum iofields blocknr) /* element width o
 {
     if(blocknr == IO_POS) {return sizeof(MyInputPosFloat);}
     if(blocknr == IO_DAMAGE_POROSITY_FLAWSPERMASS) {return sizeof(double);} /* a fixed per-element value: always double, so it round-trips exactly */
+    if(blocknr == IO_SINK_ACCRETION_DEFICIT) {return sizeof(double);}
     if(blocknr == IO_CBE_GAS_MOMENTS) {return sizeof(double);}
     if(blocknr == IO_CBE_RAD_MOMENTS) {return sizeof(double);}
     return sizeof(MyInputFloat);
@@ -2400,6 +2413,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
                 bytes_per_blockelement = sizeof(MyOutputFloat);
             break;
 
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
             bytes_per_blockelement = sizeof(double); /* written and read in double precision always */
             break;
@@ -2790,6 +2804,7 @@ int get_datatype_in_block(enum iofields blocknr)
             typekey = 1;		/* native MyOutputFloat */
             break;
 
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
             typekey = 3;		/* double, whatever the output precision */
             break;
@@ -2900,6 +2915,7 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_ACRB:
         case IO_SINKRAD:
         case IO_SINK_FORM_MASS:
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_SINKMDOT:
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
@@ -3409,6 +3425,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_ACRB:
         case IO_SINKRAD:
         case IO_SINK_FORM_MASS:
+        case IO_SINK_ACCRETION_DEFICIT:
         case IO_SINKMDOT:
         case IO_R_PROTOSTAR:
         case IO_MASS_D_PROTOSTAR:
@@ -3976,6 +3993,12 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+        case IO_SINK_ACCRETION_DEFICIT:
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+            return 1;
+#endif
+            break;
+
         case IO_SINKMDOT:
 #ifdef SINK_PARTICLES
             return 1;
@@ -4539,6 +4562,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_SINK_FORM_MASS:
             strncpy(label, "SMAS", 4);
             break;	    
+        case IO_SINK_ACCRETION_DEFICIT:
+            strncpy(label, "SADF", 4);
+            break;
         case IO_SINKMDOT:
             strncpy(label, "BHMD", 4);
             break;
@@ -5072,6 +5098,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_SINK_FORM_MASS:
             strcpy(buf, "Sink_InitialMass");
             break;	    
+        case IO_SINK_ACCRETION_DEFICIT:
+            strcpy(buf, "Sink_AccretionDeficit");
+            break;
         case IO_SINKMDOT:
             strcpy(buf, "Sink_Mdot");
             break;

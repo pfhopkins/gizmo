@@ -1764,6 +1764,7 @@ void open_sn_details_log(void);
 int peano_hilbert_order(void);   /* 1 if it ordered the particles */
 void predict(double time);
 void read_ic(char *fname);
+bool snapshot_reads_sink_accretion_deficit();
 void input_source_filename(char *out, size_t n);   /* which file set this run reads its particles from (IC, or a snapshot when starting from one) */
 long long peek_total_particles_in_input(const char *fname);   /* particle count from an input header, for startup memory sizing; -1 if unreadable */
 void gizmo_register_hdf5_deflate_filter(void);  /* file_io/hdf5_deflate_filter.cc */
