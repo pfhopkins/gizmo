@@ -6151,7 +6151,9 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             int n_behind = 0;
             const Kokkos::DefaultExecutionSpace dt_ex;
             const struct particle_data *P_dev = P_shared;
+            bool async_ngb_drift_used = false;
             try {
+            NglPoolBorrowGuard drift_pool_guard(g_ngl_scratch_pool.drift_in_use);
             /* Gate O(num_total) GPU lazy-drift scratch on non-sparse pair work so tiny-N
              * queries stay strictly O(total_pairs) without allocating/clearing num_total HBM. */
             const auto &drift_pool = g_ngl_scratch_pool;
@@ -6161,7 +6163,6 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             const bool allow_gpu_drift = can_reuse_tags
                 || (gnl->total_pairs >= 4096 && gnl->total_pairs * 8 >= (int64_t)num_total);
             if(need_drift && allow_gpu_drift && num_total > 0) {
-                NglPoolBorrowGuard drift_pool_guard(g_ngl_scratch_pool.drift_in_use);
                 const size_t nt = (size_t)num_total;
                 bool seen_ok = false, beh_ok = false, cnt_ok = false;
                 auto compute_drift_need = [&]() -> size_t {
@@ -6171,7 +6172,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     size_t b = 0;
                     if(!seen_ok) b += ngl_alloc_rounded_bytes(nt * sizeof(unsigned int));
                     if(!beh_ok)  b += ngl_alloc_rounded_bytes(nt * sizeof(int));
-                    if(!cnt_ok)  b += ngl_alloc_rounded_bytes(sizeof(int));
+                    if(!cnt_ok)  b += ngl_alloc_rounded_bytes(2u * sizeof(int));
                     return b;
                 };
                 /* Preflight while drift_in_use == 0 so undersized prior drift arrays can be
@@ -6227,7 +6228,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                             }
                         }
                         if(seen_ok && beh_ok && !cnt_ok) {
-                            g_ngl_scratch_pool.drift_cnt = (int *) gizmo_gpu_alloc_device(sizeof(int), "ngl_drift_cnt");
+                            g_ngl_scratch_pool.drift_cnt = (int *) gizmo_gpu_alloc_device(2u * sizeof(int), "ngl_drift_cnt");
                             cnt_ok = (g_ngl_scratch_pool.drift_cnt != nullptr);
                         }
                     }
@@ -6235,7 +6236,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 if(seen_ok && beh_ok && cnt_ok) {
                     unsigned int *d_seen = g_ngl_scratch_pool.drift_seen;
                     int *d_behind = g_ngl_scratch_pool.drift_behind;
-                    int *d_cnt = g_ngl_scratch_pool.drift_cnt;
+                    int *d_cnt = g_ngl_scratch_pool.drift_cnt; /* [0]=count, [1]=outside_extent */
                     if(++g_ngl_scratch_pool.drift_seen_gen == 0u) {
                         const size_t cap = g_ngl_scratch_pool.drift_seen_cap;
                         Kokkos::parallel_for("ngb_drift_seen_wrap", Kokkos::RangePolicy<size_t>(dt_ex, 0, cap),
@@ -6244,7 +6245,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     }
                     const unsigned int gen = g_ngl_scratch_pool.drift_seen_gen;
                     Kokkos::deep_copy(dt_ex,
-                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt, 1), 0);
+                        Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_cnt, 2), 0);
                     const int *d_ngb = gnl->neighbors;
                     const int64_t npairs = gnl->total_pairs;
                     const int gh_curr = ghosts_current;
@@ -6261,6 +6262,27 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                 d_behind[pos] = j;
                             }
                         });
+#ifndef GHOST_WRITE_DETECTOR
+                    const bool try_zero_fence_ngb_drift = (!gizmo_gpu_memory_is_host_coherent() && npairs > 0 && npairs <= 8192);
+#else
+                    const bool try_zero_fence_ngb_drift = false;
+#endif
+                    if(try_zero_fence_ngb_drift) {
+                        const int rc_async = drift_particles_device_unique_async(
+                            d_behind, (int)npairs, time1, d_cnt + 1, /*mark_dirty_spatial=*/true, /*count_dev=*/d_cnt);
+                        if(rc_async == 0) {
+                            async_ngb_drift_used = true;
+                            drift_done_on_gpu = true;
+                        } else if(rc_async > 0) {
+                            if(gnl->offsets) {
+                                for(int aa = 0; aa <= num_active; aa++) {gnl->offsets[aa] = 0;}
+                            }
+                            gnl->total_pairs = 0;
+                            drift_done_on_gpu = true;
+                            trim_done_on_gpu  = true;
+                        }
+                    }
+                    if(!drift_done_on_gpu) {
                     n_behind = 0;
                     Kokkos::deep_copy(dt_ex,
                         Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&n_behind, 1),
@@ -6268,6 +6290,24 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     dt_ex.fence("ngb_collect_behind_cnt");
                     if(gizmo_gpu_check_last_error("ngb_collect_behind_gpu", (int)((npairs > 2000000000LL) ? 2000000000LL : npairs), 0) == 0) {
                         if(n_behind > 0) {
+#ifndef GHOST_WRITE_DETECTOR
+                            const int rc_async = !gizmo_gpu_memory_is_host_coherent()
+                                ? drift_particles_device_unique_async(d_behind, n_behind, time1, d_cnt + 1, /*mark_dirty_spatial=*/true, nullptr)
+                                : -1;
+#else
+                            const int rc_async = -1;
+#endif
+                            if(rc_async == 0) {
+                                async_ngb_drift_used = true;
+                                drift_done_on_gpu = true;
+                            } else if(rc_async > 0) {
+                                if(gnl->offsets) {
+                                    for(int aa = 0; aa <= num_active; aa++) {gnl->offsets[aa] = 0;}
+                                }
+                                gnl->total_pairs = 0;
+                                drift_done_on_gpu = true;
+                                trim_done_on_gpu  = true;
+                            } else {
                             NglPoolBorrowGuard drift_host_guard(g_ngl_scratch_pool.drift_host_in_use);
                             drift_host_guard.engage();
                             auto &pool_behind_gpu = g_ngl_scratch_pool.drift_behind_host;
@@ -6295,10 +6335,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                 ghost_write_detector_resnapshot_after_lazy_drift();
                                 drift_done_on_gpu = true;
                             }
+                            }
                         } else {
                             ghost_write_detector_resnapshot_after_lazy_drift();
                             drift_done_on_gpu = true;
                         }
+                    }
                     }
                 }
             }
@@ -6625,6 +6667,27 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     }
                 }
             }
+            if(async_ngb_drift_used && g_ngl_scratch_pool.drift_cnt) {
+                /* Drain async drift + publish DomainExtentOutgrownLocal before drift_pool_guard
+                 * releases d_behind/d_cnt or any host fallback reads P[]. */
+                int ngb_outside = 0;
+                Kokkos::deep_copy(dt_ex,
+                    Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&ngb_outside, 1),
+                    Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ngl_scratch_pool.drift_cnt + 1, 1));
+                dt_ex.fence("ngb_drift_outside");
+                if(ngb_outside) {DomainExtentOutgrownLocal = 1;}
+                if(gizmo_gpu_check_last_error("ngb_drift_unique_async", num_active, 0) != 0) {
+                    if(gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(90009001, "ngb_collect_behind_gpu: async device drift failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    if(gnl->offsets) {
+                        for(int aa = 0; aa <= num_active; aa++) {gnl->offsets[aa] = 0;}
+                    }
+                    gnl->total_pairs = 0;
+                    trim_done_on_gpu = true;
+                }
+            }
             } catch(...) {
                 try { Kokkos::fence("ngb_drift_trim_gpu_recover"); }
                 catch(...) {
@@ -6632,6 +6695,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         "ngl_build_impl: GPU drift/trim recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
+                if(async_ngb_drift_used) {DomainExtentOutgrownLocal = 1;}
                 if(gizmo_controlled_stop_local_reason() == NULL) {
                     gizmo_request_controlled_stop(90009001, "ngl_build_impl: GPU drift/trim failed",
                                                   __FILE__, __LINE__, __FUNCTION__);
@@ -9485,15 +9549,42 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                     behind_d[0] = nb_uniq;
                                 });
                             });
-                        const size_t copy_n = (size_t)sub_total + 1u;
-                        Kokkos::deep_copy(recv_exec,
-                            Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-                                g_gx_recv_pool.behind_pin, copy_n),
-                            UmDevI(behind_d, copy_n));
-                        recv_exec.fence("gx_recv_behind_ready");
-                        n_behind = g_gx_recv_pool.behind_pin[0];
-                        behind_ids_d = behind_d + 1;
-                        behind_host = g_gx_recv_pool.behind_pin + 1;
+                        const int rc_indirect = !gizmo_gpu_memory_is_host_coherent()
+                            ? drift_particles_device_unique_async(behind_d + 1, (int)sub_total, ti_now, outside_d,
+                                                                  /*mark_dirty_spatial=*/true, /*count_dev=*/behind_d)
+                            : -1;
+                        if(rc_indirect == 0) {
+                            /* Zero-fence path: drift + GPU spatial dirty mark already queued on recv_exec. */
+                            if(!lazy_soa) {
+                                struct particle_data *pp_now = P;
+                                const struct gas_cell_data *cell_now = CellP;
+                                struct gx_recv_leaf_t *leaf_w = leaf_d;
+                                const int *b_hdr = behind_d;
+                                Kokkos::parallel_for("gx_recv_restage_drifted", Kokkos::RangePolicy<>(recv_exec, 0, (int)sub_total),
+                                    KOKKOS_LAMBDA(int k) {
+                                        if(k >= b_hdr[0]) {return;}
+                                        const int j = b_hdr[1 + k];
+                                        leaf_w[j] = gx_recv_symmetric_leaf(j, pp_now, cell_now, supply_mask, ti_now, tables,
+                                                                           radius_policy, j_radius_scale, safety_factor,
+                                                                           growth, min_kr);
+                                    });
+                            }
+                            used_device_undrift = true;
+                            n_behind = 0; /* handled on-device without host readback */
+                        } else if(rc_indirect > 0) {
+                            status = GX_RECEIVER_FAILED;
+                            break;
+                        } else {
+                            const size_t copy_n = (size_t)sub_total + 1u;
+                            Kokkos::deep_copy(recv_exec,
+                                Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                                    g_gx_recv_pool.behind_pin, copy_n),
+                                UmDevI(behind_d, copy_n));
+                            recv_exec.fence("gx_recv_behind_ready");
+                            n_behind = g_gx_recv_pool.behind_pin[0];
+                            behind_ids_d = behind_d + 1;
+                            behind_host = g_gx_recv_pool.behind_pin + 1;
+                        }
                     } else {
                         Kokkos::sort(recv_exec, UmDevU64(keys_d, (size_t)sub_total));
                         Kokkos::parallel_scan("gx_recv_behind_unique", Kokkos::RangePolicy<Kokkos::IndexType<int64_t>>(recv_exec, 0, sub_total),
@@ -9503,7 +9594,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                 if(final && keep) {behind_d[update] = (int)(uint32_t)v;}
                                 update += keep;
                             }, n_behind);
-                        if(n_behind > 0) {
+                        if(n_behind > 0 && gizmo_gpu_memory_is_host_coherent()) {
                             try {
                                 if(peer_slots_h.size() < (size_t)n_behind) {peer_slots_h.resize((size_t)n_behind);}
                             } catch(const std::bad_alloc &) {
@@ -9518,12 +9609,23 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                         /* Stream-ordered device-only drift directly from behind_ids_d:
                          * zero H2D copy, zero drift compaction scan, zero trailing fence.
                          * Return <0 = prelaunch refusal (safe to fall back); >0 = postlaunch failure. */
-                        int drift_status = drift_particles_device_unique_async(behind_ids_d, (int)n_behind, ti_now, outside_d);
+                        int drift_status = drift_particles_device_unique_async(behind_ids_d, (int)n_behind, ti_now, outside_d,
+                                                                               /*mark_dirty_spatial=*/true, nullptr);
                         if(drift_status < 0) {
+                            if(!behind_host) {
+                                try {
+                                    if(peer_slots_h.size() < (size_t)n_behind) {peer_slots_h.resize((size_t)n_behind);}
+                                } catch(const std::bad_alloc &) {
+                                    status = GX_RECEIVER_FAILED;
+                                    break;
+                                }
+                                behind_host = peer_slots_h.data();
+                                Kokkos::deep_copy(UmHostI(behind_host, (size_t)n_behind), UmDevI(behind_ids_d, (size_t)n_behind));
+                            }
                             drift_status = drift_particles_batch(behind_host, (int)n_behind, ti_now);
-                        }
-                        if(drift_status == 0) {
-                            gizmo_mark_lazy_drift_dirty_indices(behind_host, (int)n_behind);
+                            if(drift_status == 0) {
+                                gizmo_mark_lazy_drift_dirty_indices(behind_host, (int)n_behind);
+                            }
                         }
                         if(drift_status != 0) {status = GX_RECEIVER_FAILED; break;}
                         if(!lazy_soa) {

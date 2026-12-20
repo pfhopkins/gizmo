@@ -405,11 +405,14 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
 #endif
 
 /* Stream-ordered device-only drift for an already-deduplicated device index list
- * (e.g. gx_device_receiver_walk's behind candidates). Zero H2D copy, zero compaction
- * scan, zero trailing fence.
+ * (e.g. gx_device_receiver_walk's or ngb_collect_behind_gpu's behind candidates).
+ * Zero H2D copy, zero compaction scan, zero trailing fence; optional indirect
+ * device count (`count_dev`) and in-kernel GPU spatial dirty marking eliminate
+ * host readback fences completely on discrete HBM.
  * Returns: 0 on success, -1 on prelaunch refusal (safe to fall back), >0 on postlaunch failure. */
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
-                                        int *outside_flag_dev)
+                                        int *outside_flag_dev, bool mark_dirty_spatial,
+                                        const int *count_dev)
 {
     if(n_idx <= 0) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
@@ -419,9 +422,15 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
        || gizmo_gpu_default_space_is_host() || All.GPUDriftOffloadMinCount == INT_MAX) {
         return -1;
     }
+    /* On coherent memory, indirect device count would prevent exact O(n_idx) shadow update;
+     * refuse prelaunch so coherent callers pass an exact n_idx. */
+    if(count_dev && gizmo_gpu_memory_is_host_coherent()) {return -1;}
     struct EosTableView eos_tables = eos_tables_view();
     struct DriftKickTableView tables;
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {return -1;}
+    const auto dirty_targets = mark_dirty_spatial
+        ? gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_SPATIAL)
+        : GpuDirtyDeviceTargets{};
     using namespace particle_arena;
     DevicePhase phase{};
     bool phase_open = false;
@@ -436,12 +445,15 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         auto *kp = phase.p;
         auto *kc = phase.cell;
         const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+        const bool do_dirty = (mark_dirty_spatial && dirty_targets.size > 0);
         launched = true;
         Kokkos::parallel_for("drift_particles_unique_inplace", Kokkos::RangePolicy<>(exec, 0, n_idx),
             KOKKOS_LAMBDA(int k) {
+                if(count_dev && k >= *count_dev) {return;}
                 const int i = idx_dev[k];
                 if(i < 0 || kp[i].Ti_current == time1) {return;}
                 drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
+                if(do_dirty) {gpu_dirty_mark_device(dirty_targets, i);}
                 if(outside_flag_dev && position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {
                     Kokkos::atomic_store(outside_flag_dev, 1);
                 }
@@ -473,7 +485,7 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         return -1;
     }
 #else
-    (void)idx_dev; (void)time1; (void)outside_flag_dev;
+    (void)idx_dev; (void)time1; (void)outside_flag_dev; (void)mark_dirty_spatial; (void)count_dev;
     return -1;
 #endif
 }
