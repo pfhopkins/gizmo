@@ -300,6 +300,35 @@ static void test_merge_true_mass()
 }
 #endif
 
+/* The merge's weights and the energy it returns as heat (the pair's COM-frame kinetic energy) must not depend on the
+   frame: the same pair merged in a bulk flow V gets the same internal energies and the same velocity less V. */
+static void test_merge_galilean()
+{
+    const double V[3] = {20.0, -10.0, 5.0};
+    double u[2], u_pred[2], v[2][3];
+    for(int b = 0; b < 2; b++)
+    {
+        setup(64, 64);
+        make_gas(0, 0.5, 0.5, 0.5, 0.8, 0.30, 0.40, 0.30, 0.1);
+        make_gas(1, 0.55, 0.5, 0.5, 1.5, 0.74, 0.25, 0.01, 0.7);
+        NumPart = N_gas = 2;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        CellP[0].MassTrue = 0.8 * 1.07; CellP[1].MassTrue = 1.5 * 0.96;
+#endif
+        CellP[0].VelPred[0] += 0.4; CellP[1].VelPred[2] -= 0.3;
+        if(b) {for(int c = 0; c < 2; c++) {for(int k = 0; k < 3; k++) {P[c].Vel[k] += V[k]; CellP[c].VelPred[k] += V[k];}}}
+        int ok = merge_particles_ij(0, 1);
+        check(b ? "merge_galilean:succeeded_in_bulk_flow" : "merge_galilean:succeeded", ok == 1, ok, 1);
+        u[b] = CellP[1].InternalEnergy; u_pred[b] = CellP[1].InternalEnergyPred;
+        for(int k = 0; k < 3; k++) {v[b][k] = P[1].Vel[k] - (b ? V[k] : 0.);}
+    }
+    check_rel("merge_galilean:internal_energy", u[1], u[0], u[0]);
+    check_rel("merge_galilean:internal_energy_pred", u_pred[1], u_pred[0], u_pred[0]);
+    const double vscale = fabs(v[0][0]) + fabs(v[0][1]) + fabs(v[0][2]);
+    char name[256];
+    for(int k = 0; k < 3; k++) {snprintf(name, sizeof(name), "merge_galilean:velocity[%d]", k); check_rel(name, v[1][k], v[0][k], vscale);}
+}
+
 /* the stored rates are specific: the merged cell's momentum and total-energy rates are the sums of the two inputs',
    so with no hydro acceleration its DtInternalEnergy is their mass-weighted mean */
 static void test_merge_rates()
@@ -538,6 +567,7 @@ int main(int argc, char **argv)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     test_merge_true_mass();
 #endif
+    test_merge_galilean();
     test_merge_rates();
     test_hydrogen_massfrac();
     test_nongas_never_touches_CellP();

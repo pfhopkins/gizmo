@@ -4174,6 +4174,8 @@ In Config.sh, enable:
 
 The file `sedov_exact.txt` gives the analytic solution at time $t=30$ Myr, for the density, temperature, and radial velocity, as a function of radial coordinate from the blastwave center. Be careful, if you compare temperature, that you convert correctly (the analytic solution assumes a fully ionized plasma for the mean molecular weight, for example). Note that, because the problem is self-similar, we can compare any Sedov problem, at any time (so long as the shock is still 'inside' the box), and should obtain an identical result (up to the effective resolution of the explosion: obviously, the further the shock propagates through more particles/cells, the better-resolved). 
 
+The test suite (`pytest test/sedov`) also runs two MFV cases on a $32^{3}$ cut-out of these ICs (`make_sedov_small_ics.py`: the central sub-cube of side 1.5 kpc, stretched to the full box, with the same blast energy, so the same exact solution applies): one with merging on, and one in a bulk flow of Mach 90 (merging off; profile and energy taken in the frame of the flow). Each requires the total energy to be conserved to $10^{-3}$.
+
 
 <a name="tests-shocks-noh"></a>
 ### The Noh (Spherical Implosion) Problem 
