@@ -2669,7 +2669,12 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
     auto make_bin_sig = [&](int b) -> uint64_t {
         return (op0_gen_sig ^ ((uint64_t)b * 0x9E3779B97F4A7C15ULL)) * 0x100000001B3ULL;
     };
+    bool any_op0_pub = false;
+    for(int s = 0; s < n_snap_slots; s++) {
+        if(pre_has_full[s] || pre_has_cmp[s]) {any_op0_pub = true; break;}
+    }
     std::vector<int> cand_bins;
+    std::vector<int> deferred_cold_spec_bins;
     if(try_spec_ml) {
         for(int b = best_b_ml; b > best_b_cls; b--) {
             if(!can_open_ml[b]) {continue;}
@@ -2679,7 +2684,15 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                ((long long)All.NumCurrentTiStep - g_failed_expand_win[b]) < 16LL) {
                 continue;
             }
-            cand_bins.push_back(b);
+            /* Epoch 3 Option (a): when zero op0/op2 models are published and a classical bin exists,
+             * evaluate classical first and defer cold q=7,8 speculative discovery so it is skipped
+             * whenever the final classical window actually opens (passing fit, encounter & COM-jerk),
+             * while still falling back to cold speculative staging whenever classical fails. */
+            if(!any_op0_pub && best_b_cls > 0) {
+                deferred_cold_spec_bins.push_back(b);
+            } else {
+                cand_bins.push_back(b);
+            }
         }
     }
     if(best_b_cls > 0) {cand_bins.push_back(best_b_cls);}
@@ -3153,8 +3166,9 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         }
     };
 
-    for(size_t attempt = 0; attempt < cand_bins.size(); attempt++) {
-        const int cand_b = cand_bins[attempt];
+    auto run_attempt_bins = [&](const std::vector<int> &attempt_bins) {
+    for(size_t attempt = 0; attempt < attempt_bins.size(); attempt++) {
+        const int cand_b = attempt_bins[attempt];
         const bool is_spec = (cand_b > best_b_cls);
         if(cand_b <= 0) {continue;}
 
@@ -3994,7 +4008,17 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
         }
     }
 #endif
-    if(final_n_peaks <= 0 || best_b <= 0) {g_time_fit += timediff(t0, my_second()); return;}
+    };
+    run_attempt_bins(cand_bins);
+    if(final_n_peaks <= 0 || best_b <= 0) {
+#ifdef ML_NEURAL_POTENTIAL
+        if(!deferred_cold_spec_bins.empty()) {
+            run_attempt_bins(deferred_cold_spec_bins);
+        }
+#endif
+        g_time_fit += timediff(t0, my_second());
+        return;
+    }
 
     /* Gate the jump ceiling and pairwise encounter time from the same
      * broadcast peak data and undilated clock on every rank.
@@ -4085,7 +4109,18 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             break;
         }
     }
-    if(final_ti_step == 0) {g_time_fit += timediff(t0, my_second()); return;}
+    if(final_ti_step == 0) {
+#ifdef ML_NEURAL_POTENTIAL
+        if(!deferred_cold_spec_bins.empty()) {
+            g_peaks.clear();
+            final_n_peaks = 0;
+            best_b = 0;
+            run_attempt_bins(deferred_cold_spec_bins);
+        }
+#endif
+        g_time_fit += timediff(t0, my_second());
+        return;
+    }
 
     clear_idx_to_slot_sparse();
     g_members.clear();
