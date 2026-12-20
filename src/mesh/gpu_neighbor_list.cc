@@ -7839,8 +7839,27 @@ struct GxRecvSoaNodeProvider {
     bool               pad_fp32;
 
     KOKKOS_INLINE_FUNCTION GxRecvNodeBounds get(int kn) const {
-        const bool stale = (ti_soa[kn] != ti_now);
-        const double dt = stale ? get_drift_factor_impl(ti_soa[kn], ti_now, 1.0, &tables) : 0.0;
+        const integertime nti = ti_soa[kn];
+        const bool stale = (nti != ti_now);
+        const double dt = stale ? get_drift_factor_impl(nti, ti_now, 1.0, &tables) : 0.0;
+        return eval(kn, stale, dt);
+    }
+
+    KOKKOS_INLINE_FUNCTION GxRecvNodeBounds get_cached(int kn, integertime &last_ti, double &last_dt) const {
+        const integertime nti = ti_soa[kn];
+        const bool stale = (nti != ti_now);
+        double dt = 0.0;
+        if(stale) {
+            if(nti != last_ti) {
+                last_dt = get_drift_factor_impl(nti, ti_now, 1.0, &tables);
+                last_ti = nti;
+            }
+            dt = last_dt;
+        }
+        return eval(kn, stale, dt);
+    }
+
+    KOKKOS_INLINE_FUNCTION GxRecvNodeBounds eval(int kn, bool stale, double dt) const {
         GxRecvNodeBounds bounds{len_soa[kn], 0};
         if(stale) {bounds.len = (MyFloat)((double)len_soa[kn] + TREE_NODE_WIDENING_DELTA((double)vmax_soa[kn], dt));}
         double h = (double)hmax_soa[kn];
@@ -7933,6 +7952,8 @@ static void gx_recv_walk_symmetric(const struct gx_export_envelope_t &env, const
                                    const GxRecvNodeBounds *node_bounds, int n_local_nodes, int n_topleaves,
                                    double j_reach_scale, GxRecvCandidates &emit, int *anomaly)
 {
+    integertime last_node_ti = emit.lazy.ti_now;
+    double last_dt_widen = 0.0;
     for(int k = 0; k < env.n_nodes; k++) {
         const int start = env.nodes[k];
         const GxStartNode cls = gx_classify_start_node(start, tree);
@@ -7959,9 +7980,16 @@ static void gx_recv_walk_symmetric(const struct gx_export_envelope_t &env, const
                 Kokkos::atomic_store(anomaly, GX_WALK_ANOMALY_MALFORMED_TREE);
                 return;
             }
-            if(tree.node_bitflags[kn] & (1u << BITFLAG_TOPLEVEL)) {break;}
+            const unsigned int bits = tree.node_bitflags[kn];
+            if(bits & (1u << BITFLAG_TOPLEVEL)) {break;}
             const int sibling = tree.node_sibling[kn];
-            const GxRecvNodeBounds bounds = node_bounds ? node_bounds[kn] : emit.lazy.np_soa.get(kn);
+            if(emit.supply_mask && tree.type_mask_trusted && !(NODE_TYPE_PRESENCE(bits) & emit.supply_mask)) {
+                no = sibling;
+                continue;
+            }
+            const GxRecvNodeBounds bounds = node_bounds
+                ? node_bounds[kn]
+                : emit.lazy.np_soa.get_cached(kn, last_node_ti, last_dt_widen);
             if(bounds.hmax < 0) {
                 Kokkos::atomic_store(anomaly, GX_WALK_ANOMALY_MALFORMED_TREE);
                 return;
@@ -9968,6 +9996,20 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     }
                 };
                 int64_t accepted_count = 0;
+                if(append_direct) {
+                    /* Stream-ordered async exact accept straight into resident_keys:
+                     * eliminates a blocking parallel_reduce round-trip on every direct-append
+                     * resident step; resident epilogue filters UINT64_MAX and reports exact n_unique. */
+                    Kokkos::parallel_for("gx_recv_compact_exact", Kokkos::RangePolicy<>(recv_exec, 0, r1 - r0), KOKKOS_LAMBDA(int t) {
+                        int64_t unused = 0;
+                        accept_row(t, unused);
+                    });
+                    accepted_total += sub_total;
+                    resident_used += (int)sub_total;
+                    resident_sorted = false;
+                    r0 = r1;
+                    continue;
+                }
                 if(resident) {
                     Kokkos::parallel_reduce("gx_recv_compact_exact", Kokkos::RangePolicy<>(recv_exec, 0, r1 - r0), accept_row, accepted_count);
                     accepted_total += accepted_count;
@@ -9977,12 +10019,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                         int64_t unused = 0;
                         accept_row(t, unused);
                     });
-                }
-                if(append_direct) {
-                    resident_used += (int)sub_total;
-                    resident_sorted = false;
-                    r0 = r1;
-                    continue;
                 }
                 if(resident) {
                     /* On large candidate passes, discard rejected rows while

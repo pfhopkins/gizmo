@@ -2301,11 +2301,14 @@ static bool cooling_scoped_replay_rows(const int *orig_ids, int count, CoolingRe
     return true;
 }
 
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
-static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active, double enter)
+static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active, long long active_gas_est, double enter)
 {
     if(active.count <= 0) {return true;}
-    if(!cooling_scoped_reserve_scan(active.count)) {return false;}
+    /* Reserve row capacity BEFORE cool_sc_elig mutates delayed-cooling IR cells so a
+     * capacity/OOM refusal declines cleanly pre-write with zero partial state mutation. */
+    if(active_gas_est > COOL_SCOPED_MAX_CAP) {return false;}
+    const int reserve_rows = (active_gas_est > 0) ? (int)active_gas_est : 1;
+    if(!cooling_scoped_reserve_scan(active.count) || !cooling_scoped_reserve_rows(reserve_rows)) {return false;}
     cooling_tables_sync_host_scalars();
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
@@ -2380,14 +2383,30 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         }
         device_end(phase);
     }
-    if(!scan_ok) {return false;}
+    if(!scan_ok) {
+#if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+        gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: eligibility failed after potential IR mutation",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return true;
+#else
+        return false;
+#endif
+    }
     if(n_elig == 0) {
         const double done_t = my_second();
         cool_rank_totals.cool_total_s_cum += timediff(enter, done_t);
         cool_rank_totals.pre_cool_s_cum   += timediff(cool_step_start, enter);
         return true;
     }
-    if(n_elig > COOL_SCOPED_MAX_CAP || !cooling_scoped_reserve_rows(n_elig)) {return false;}
+    if(n_elig > COOL_SCOPED_MAX_CAP || !cooling_scoped_reserve_rows(n_elig)) {
+#if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+        gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: row reserve failed after potential IR mutation",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return true;
+#else
+        return false;
+#endif
+    }
     OTH_CONTROL_SITE(CoolingScopedHostFallback);
 
     bool gather_ok = false;
@@ -2424,7 +2443,15 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         }
         device_end(phase);
     }
-    if(!gather_ok) {return false;}
+    if(!gather_ok) {
+#if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+        gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: gather failed after potential IR mutation",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return true;
+#else
+        return false;
+#endif
+    }
 
     const double t1 = my_second();
     auto *hp = g_cool_sc.h_p;
@@ -2554,7 +2581,6 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     return true;
 }
 #endif
-#endif
 
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
 /* Finish on the host the device solves that stopped at their budget: the same solve, resumed from the queued record at the
@@ -2612,19 +2638,15 @@ void cooling_parent_routine(void)
         if(!active.count) {return;}
         long long active_gas_est = 0;
         for(int b = 0; b < TIMEBINS; ++b) {if(TimeBinActive[b]) {active_gas_est += TimeBinCountGas[b];}}
-        const bool discrete_non_cr_gpu =
-#if !defined(COSMIC_RAY_FLUID) && !defined(COOL_GRACKLE) && !defined(CHIMES)
-            (!gizmo_gpu_memory_is_host_coherent() && active_gas_est > 0
-             && All.GPUParticleLoopOffloadMinCount != INT_MAX);
-#else
-            false;
-#endif
-        if(discrete_non_cr_gpu || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active_gas_est)) {
+        /* Keep GPU cooling above the configured offload crossover (<4096 stiff-cell
+         * wavefront divergence remains [BLOCKED_ON: OTH-08]); below the crossover,
+         * use O(N_active) scoped pooled gather/scatter on discrete HBM (zero XNACK). */
+        if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active_gas_est)) {
             cooling_native_launch(active, enter);
             return;
         }
-#if !defined(COOL_GRACKLE) && !defined(CHIMES) && defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
-        if(!gizmo_gpu_memory_is_host_coherent() && cooling_scoped_host_solve_native(active, enter)) {
+#if !defined(COOL_GRACKLE) && !defined(CHIMES)
+        if(!gizmo_gpu_memory_is_host_coherent() && cooling_scoped_host_solve_native(active, active_gas_est, enter)) {
             return;
         }
 #endif

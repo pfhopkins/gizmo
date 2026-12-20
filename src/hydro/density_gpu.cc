@@ -4945,7 +4945,9 @@ int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char
                 transport_field_byte_unpacker unpacker{d_buf + (size_t)k * rb};
                 transport_substep_ghost_fields(P_d[s], C_d[s], unpacker);
             });
-        exec.fence("tsub_ghost_unpack_dev_fence");
+        /* Stream-ordered on DefaultExecutionSpace: callers record gx_plan_recv_slot_record /
+         * gx_plan_recv_reader_record to protect d_buf reuse, and downstream GPU consumers execute
+         * on the same default stream (OTH-06 S1). */
         if(gizmo_gpu_check_last_error("tsub_ghost_unpack_dev", n, 0)) {return 1;}
     } catch(...) {
         try { Kokkos::fence("tsub_ghost_unpack_dev_recover"); }
@@ -5030,7 +5032,9 @@ int transport_gradient_ghost_unpack_device(const int *d_slots, const char *d_buf
                 transport_field_byte_unpacker unpacker{d_buf + (size_t)k * rb};
                 transport_gradient_ghost_fields(C_d[s], unpacker);
             });
-        exec.fence("tsub_grad_unpack_dev_fence");
+        /* Stream-ordered on DefaultExecutionSpace: callers record gx_plan_recv_slot_record /
+         * gx_plan_recv_reader_record to protect d_buf reuse, and downstream GPU consumers execute
+         * on the same default stream (OTH-06 S1). */
         if(gizmo_gpu_check_last_error("tsub_grad_unpack_dev", n, 0)) {return 1;}
     } catch(...) {
         try { Kokkos::fence("tsub_grad_unpack_dev_recover"); }
