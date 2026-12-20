@@ -2542,100 +2542,110 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     const bool mid_window = ((int64_t)All.Ti_Current > c->open_ti_beg) && (c->pot_kind == 0);
     const double dt_el = mid_window ? ((double)((int64_t)All.Ti_Current - c->open_ti_beg) * All.Timebase_interval) : 0.0;
 
-    if(mid_window && dt_el > 0.0 && n_local > 0 && c->open_sp.valid) {
-        /* Clean mid-window handoff at t_s in (t_0, t_1]:
+    if(mid_window) {
+        /* Clean mid-window handoff at t_s in (t_0, t_1] (ALL ranks enter this branch even if n_local == 0,
+         * and ss_restore_snapshot stays 100% MPI-free!):
          * 1. Advance COM ledger to t_s & consume accrued reciprocal reaction exact-once!
          * 2. Propagate t_0 COM-frame states cleanly over [t_0, t_s] in valid pre-shock 3D potential!
          * 3. Stamp exact GIZMO clock fields matching the side of find_timesteps()! */
-        double x_c_s[3] = {c->open_x_com[0], c->open_x_com[1], c->open_x_com[2]};
-        double v_c_s[3] = {c->open_v_com[0], c->open_v_com[1], c->open_v_com[2]};
-        if(c->window_is_modeb && c->open_m_core > 0.0) {
-            ss_advance_com_ledger(c, (int64_t)All.Ti_Current);
-            const double inv_m = 1.0 / c->open_m_core;
-            for(int d = 0; d < 3; d++) {
-                x_c_s[d] = c->x_rec_base[d];
-                v_c_s[d] = c->v_rec_base[d] + c->p_rec_tot[d] * inv_m;
-            }
-            c->ledger.consumed = 1;
-        } else {
-            for(int d = 0; d < 3; d++) {
-                x_c_s[d] += v_c_s[d] * dt_el + 0.5 * c->open_a_com[d] * dt_el * dt_el;
-                v_c_s[d] += c->open_a_com[d] * dt_el;
-            }
-        }
-
-        const Kokkos::DefaultExecutionSpace default_exec{};
-        const Kokkos::DefaultExecutionSpace &exec = fg_exec
-            ? *static_cast<const Kokkos::DefaultExecutionSpace *>(fg_exec)
-            : default_exec;
-        Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> d_in("ml_ss_ho_in", n_local);
-        Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> d_out("ml_ss_ho_out", n_local);
-        Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_ok("ml_ss_ho_ok", n_local);
-        auto h_in  = Kokkos::create_mirror_view(d_in);
-        auto h_out = Kokkos::create_mirror_view(d_out);
-        auto h_ok  = Kokkos::create_mirror_view(d_ok);
-        for(int k = 0; k < n_local; k++) {
-            h_in(k, 0) = src[k].pos[0] - c->open_x_com[0];
-            h_in(k, 1) = src[k].pos[1] - c->open_x_com[1];
-            h_in(k, 2) = src[k].pos[2] - c->open_x_com[2];
-            h_in(k, 3) = src[k].vel[0] - c->open_v_com[0];
-            h_in(k, 4) = src[k].vel[1] - c->open_v_com[1];
-            h_in(k, 5) = src[k].vel[2] - c->open_v_com[2];
-            h_in(k, 6) = src[k].is_bh ? 1.0 : 0.0;
-        }
-        Kokkos::deep_copy(exec, d_in, h_in);
-        MlSsPot3dShells sh_ho = c->mp_state;
-        sh_ho.nn_nonzero = 0;
-        sh_ho.any_nonzero = sh_ho.mp_has_quad;
-        const double kdk_fac = sqrt(2.0 * c->eta_acc * c->eps_soft_kdk);
-        ml_ss_launch_propose_kernel(exec, d_in, d_out, d_ok, n_local, /*mode=2 KDK*/ 2, 0, dt_el, kdk_fac, c->open_sp, sh_ho);
-        Kokkos::deep_copy(exec, h_out, d_out);
-        Kokkos::deep_copy(exec, h_ok, d_ok);
-        exec.fence();
-
-        /* Find smallest active sync bin at All.Ti_Current (since TimeBinActive[b_sync]==1 and All.Ti_Current>0,
-         * dt_sync divides All.Ti_Current so All.Ti_Current - dt_sync >= 0 is guaranteed!). */
-        int b_sync = 1;
-        for(int b = 1; b < TIMEBINS; b++) {if(TimeBinActive[b]) {b_sync = b; break;}}
-        const integertime dt_sync = GET_INTEGERTIME_FROM_TIMEBIN(b_sync);
-
-        if(!c->restore_is_late_pre_drift) {
-            if((int)c->is_closing_suppressed.size() < NumPart) {c->is_closing_suppressed.assign((size_t)NumPart, 0u);}
-            else {std::fill(c->is_closing_suppressed.begin(), c->is_closing_suppressed.end(), 0u);}
-            c->closing_keys_local.assign(keys, keys + n_local);
-        }
-
-        for(int k = 0; k < n_local; k++) {
-            const int i = src[k].p_idx;
-            if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
-            for(int d = 0; d < 3; d++) {
-                P[i].Pos[d] = (h_ok(k) ? h_out(k, d) : h_in(k, d)) + x_c_s[d];
-                P[i].Vel[d] = (h_ok(k) ? h_out(k, 3 + d) : h_in(k, 3 + d)) + v_c_s[d];
-            }
-            P[i].Ti_current = All.Ti_Current;
-            if(c->restore_is_late_pre_drift) {
-                /* Late Pre-Drift Tier-1 handoff: find_timesteps() ALREADY ran; temporary opening clock
-                 * at All.Ti_Current (immediately replaced by resolved native opening bin after fresh gravity). */
-                P[i].Ti_begstep = All.Ti_Current;
-                P[i].dt_step    = dt_sync;
-                P[i].TimeBin    = b_sync;
+        if(dt_el > 0.0 && n_local > 0 && c->open_sp.valid) {
+            double x_c_s[3] = {c->open_x_com[0], c->open_x_com[1], c->open_x_com[2]};
+            double v_c_s[3] = {c->open_v_com[0], c->open_v_com[1], c->open_v_com[2]};
+            if(c->window_is_modeb && c->open_m_core > 0.0) {
+                ss_advance_com_ledger(c, (int64_t)All.Ti_Current);
+                const double inv_m = 1.0 / c->open_m_core;
+                for(int d = 0; d < 3; d++) {
+                    x_c_s[d] = c->x_rec_base[d];
+                    v_c_s[d] = c->v_rec_base[d] + c->p_rec_tot[d] * inv_m;
+                }
+                c->ledger.consumed = 1;
             } else {
-                /* Pre-closing Tier-2 / mandatory-decomp handoff: find_timesteps() WILL run next and
-                 * execute Ti_begstep += dt_step (timestep.cc:413) -> stamp COMPLETED step ending at All.Ti_Current! */
-                P[i].Ti_begstep = All.Ti_Current - dt_sync;
-                P[i].dt_step    = dt_sync;
-                P[i].TimeBin    = b_sync;
-                c->is_closing_suppressed[(size_t)i] = 1u;
+                for(int d = 0; d < 3; d++) {
+                    x_c_s[d] += v_c_s[d] * dt_el + 0.5 * c->open_a_com[d] * dt_el * dt_el;
+                    v_c_s[d] += c->open_a_com[d] * dt_el;
+                }
             }
-            if(i < (int)c->is_inflight.size()) {c->is_inflight[(size_t)i] = 0u;}
-        }
-        if(!c->restore_is_late_pre_drift) {
-            c->has_closing_supp        = 1;
+
+            const Kokkos::DefaultExecutionSpace default_exec{};
+            const Kokkos::DefaultExecutionSpace &exec = fg_exec
+                ? *static_cast<const Kokkos::DefaultExecutionSpace *>(fg_exec)
+                : default_exec;
+            Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> d_in("ml_ss_ho_in", n_local);
+            Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> d_out("ml_ss_ho_out", n_local);
+            Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_ok("ml_ss_ho_ok", n_local);
+            auto h_in  = Kokkos::create_mirror_view(d_in);
+            auto h_out = Kokkos::create_mirror_view(d_out);
+            auto h_ok  = Kokkos::create_mirror_view(d_ok);
+            for(int k = 0; k < n_local; k++) {
+                h_in(k, 0) = src[k].pos[0] - c->open_x_com[0];
+                h_in(k, 1) = src[k].pos[1] - c->open_x_com[1];
+                h_in(k, 2) = src[k].pos[2] - c->open_x_com[2];
+                h_in(k, 3) = src[k].vel[0] - c->open_v_com[0];
+                h_in(k, 4) = src[k].vel[1] - c->open_v_com[1];
+                h_in(k, 5) = src[k].vel[2] - c->open_v_com[2];
+                h_in(k, 6) = src[k].is_bh ? 1.0 : 0.0;
+            }
+            Kokkos::deep_copy(exec, d_in, h_in);
+            MlSsPot3dShells sh_ho = c->mp_state;
+            sh_ho.nn_nonzero = 0;
+            sh_ho.any_nonzero = sh_ho.mp_has_quad;
+            const double kdk_fac = sqrt(2.0 * c->eta_acc * c->eps_soft_kdk);
+            ml_ss_launch_propose_kernel(exec, d_in, d_out, d_ok, n_local, /*mode=2 KDK*/ 2, 0, dt_el, kdk_fac, c->open_sp, sh_ho);
+            Kokkos::deep_copy(exec, h_out, d_out);
+            Kokkos::deep_copy(exec, h_ok, d_ok);
+            exec.fence();
+
+            /* Find smallest active sync bin at All.Ti_Current (since TimeBinActive[b_sync]==1 and All.Ti_Current>0,
+             * dt_sync divides All.Ti_Current so All.Ti_Current - dt_sync >= 0 is guaranteed!). */
+            int b_sync = 1;
+            for(int b = 1; b < TIMEBINS; b++) {if(TimeBinActive[b]) {b_sync = b; break;}}
+            const integertime dt_sync = GET_INTEGERTIME_FROM_TIMEBIN(b_sync);
+
+            if(!c->restore_is_late_pre_drift) {
+                if((int)c->is_closing_suppressed.size() < NumPart) {c->is_closing_suppressed.assign((size_t)NumPart, 0u);}
+                else {std::fill(c->is_closing_suppressed.begin(), c->is_closing_suppressed.end(), 0u);}
+                c->closing_keys_local.assign(keys, keys + n_local);
+            }
+
+            for(int k = 0; k < n_local; k++) {
+                const int i = src[k].p_idx;
+                if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
+                for(int d = 0; d < 3; d++) {
+                    P[i].Pos[d] = (h_ok(k) ? h_out(k, d) : h_in(k, d)) + x_c_s[d];
+                    P[i].Vel[d] = (h_ok(k) ? h_out(k, 3 + d) : h_in(k, 3 + d)) + v_c_s[d];
+                }
+                P[i].Ti_current = All.Ti_Current;
+                if(c->restore_is_late_pre_drift) {
+                    /* Late Pre-Drift Tier-1 handoff: find_timesteps() ALREADY ran; temporary opening clock
+                     * at All.Ti_Current (immediately replaced by resolved native opening bin after fresh gravity). */
+                    P[i].Ti_begstep = All.Ti_Current;
+                    P[i].dt_step    = dt_sync;
+                    P[i].TimeBin    = b_sync;
+                } else {
+                    /* Pre-closing Tier-2 / mandatory-decomp handoff: find_timesteps() WILL run next and
+                     * execute Ti_begstep += dt_step (timestep.cc:413) -> stamp COMPLETED step ending at All.Ti_Current! */
+                    P[i].Ti_begstep = All.Ti_Current - dt_sync;
+                    P[i].dt_step    = dt_sync;
+                    P[i].TimeBin    = b_sync;
+                    c->is_closing_suppressed[(size_t)i] = 1u;
+                }
+                if(i < (int)c->is_inflight.size()) {c->is_inflight[(size_t)i] = 0u;}
+            }
+            if(!c->restore_is_late_pre_drift) {
+                c->has_closing_supp        = 1;
+                c->has_closing_supp_global = 1;
+            }
+        } else if(!c->restore_is_late_pre_drift) {
+            /* Zero local members on this rank during mid-window pre-closing handoff: still keep global
+             * closing-suppression flag consistent across ranks in case domain_decomp runs next! */
+            c->closing_keys_local.clear();
+            c->has_closing_supp        = 0;
             c->has_closing_supp_global = 1;
         }
     } else if(c->pass2_assigned) {
         /* Cancel at t_0 AFTER find_timesteps() Pass 2 assigned promoted bins (e.g. gravtree.cc recovery):
-         * restore resolved native opening schedule (Ti_begstep = t_0, dt_step = native_dt_step, TimeBin = native_bin)! */
+         * restore resolved native opening schedule (Ti_begstep = t_0, dt_step = native_dt_step, TimeBin = native_bin)!
+         * Caller rebuilds timebins/active list collectively outside Engine 2 (keeps callback 100% MPI-free!). */
         for(int k = 0; k < n_local; k++) {
             const int i = src[k].p_idx;
             if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
@@ -2651,8 +2661,6 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
             if(i < (int)c->is_opening_suppressed.size()) {c->is_opening_suppressed[(size_t)i] = 0u;}
         }
         c->has_closing_supp = 0;
-        reconstruct_timebins();
-        make_list_of_active_particles();
     } else {
         /* Pre-Pass-2 global_vote rejection at t_0: restore exact pre-Pass-2 clocks bit-identically! */
         for(int k = 0; k < n_local; k++) {
@@ -4589,7 +4597,10 @@ void ml_superstep_before_opening_kick(void)
         compute_grav_accelerations();
         g_ss_ctx.skip_gravtree_rearrange = 0;
         if(!g_ss_ctx.window_open || !g_ss_modeb_active) {
-            /* gravtree.cc recovery cleanly rolled back window to native before decomp -> done! */
+            /* gravtree.cc recovery cleanly rolled back window to native at t_0 -> rebuild timebins &
+             * active list collectively here (outside MPI-free ss_restore_snapshot) before opening kick! */
+            reconstruct_timebins();
+            make_list_of_active_particles();
             return;
         }
         ss_modeb_add_monopole_to_active_exterior();
