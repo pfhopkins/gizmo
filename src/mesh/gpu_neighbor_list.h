@@ -582,6 +582,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             int **device_send_slots = nullptr, int *device_send_counts = nullptr,
                             long *device_send_size = nullptr);
 void gx_device_receiver_release(void);
+void gx_recv_release_send_slots(int *ptr);
 extern "C" int gx_device_receiver_trim_if_idle(void);
 
 /* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its

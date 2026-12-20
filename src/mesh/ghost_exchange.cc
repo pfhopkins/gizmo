@@ -1580,7 +1580,7 @@ bool gx_materialize_send_slots()
 void gx_release_send_slots_device()
 {
     if(g_ghost_send_home_dev) {
-        gizmo_gpu_free_device_unfenced(g_ghost_send_home_dev);
+        gx_recv_release_send_slots(g_ghost_send_home_dev);
         g_ghost_send_home_dev = nullptr;
     }
 }
@@ -2920,7 +2920,8 @@ static void gx_walk_export_discover(
     const bool discrete_hbm_sender = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
-        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0)
+        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0
+          && split_prep_ptr && split_prep_ptr->valid)
          || (n_local_queries >= GX_SENDER_MIN_QUERIES && (long long)n_local_queries * 16 >= NTopnodes));
     const bool sender_window = (try_gpu_sender || (n_local_queries == 0 && walk_alloc_ok && probe_budget <= 0.0))
         && envelope_direct && gizmo_gpu_let_mpi_windows(&envelope_windows);
@@ -3688,7 +3689,11 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             if(active.count == 0) {
                 gpu_q_ok = 1;
             } else {
-                if(n_top_filter == 0 && request_mask == GHOST_TYPE_0 && search_mode == NGB_SEARCH_SYMMETRIC) {
+                const bool sender_prep_ready =
+                    source_reach_map_split_prep_is_cached(supply_mask, spec->j_radius_scale * safety_factor)
+                    || (active.count >= 4096 && (long long)active.count * 16LL >= (long long)NTopleaves);
+                if(n_top_filter == 0 && request_mask == GHOST_TYPE_0 && search_mode == NGB_SEARCH_SYMMETRIC
+                   && sender_prep_ready) {
                     device_queries = gx_sender_build_active_queries(active.ids, active.count, safety_factor,
                                                                      &n_local_queries);
                 }
