@@ -1855,6 +1855,14 @@ int merge_particles_ij(int i, int j, double target_share)
     if(i_rates_already_applied) {dp_ij = dp_j; dm_ij = dm_j; de_ij = de_j;}
 
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    /* The evolved velocity and internal energy belong to MassTrue; the predicted state keeps P.Mass weights. */
+    const double mtrue = CellP[i].MassTrue + CellP[j].MassTrue;
+    const double wtc_i = CellP[i].MassTrue / mtrue, wtc_j = CellP[j].MassTrue / mtrue;
+#else
+    const double mtrue = mtot, wtc_i = wt_i, wtc_j = wt_j;
+#endif
+
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].MassTrue += CellP[i].MassTrue;
     CellP[i].MassTrue = 0;
     CellP[j].DtMass=dm_ij;
@@ -1865,13 +1873,13 @@ int merge_particles_ij(int i, int j, double target_share)
 
     /* make sure to update the conserved variables correctly: mass and momentum are easy, energy is non-trivial */
     double egy_old = 0;
-    egy_old += mtot * (wt_j*CellP[j].InternalEnergy + wt_i*CellP[i].InternalEnergy); // internal energy //
+    egy_old += mtrue * (wtc_j*CellP[j].InternalEnergy + wtc_i*CellP[i].InternalEnergy); // internal energy //
     /* for periodic boxes, we need to (arbitrarily) pick one position as our coordinate center. we pick i. then everything defined in
         position differences relative to i. the final position will be appropriately box-wrapped after these operations are completed */
     Vec3<double> pos_new = merged_position(i, j);
 
-    egy_old += mtot*wt_j * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (j) //
-    egy_old += mtot*wt_i * 0.5 * P[i].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (i) //
+    egy_old += mtrue*wtc_j * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (j) //
+    egy_old += mtrue*wtc_i * 0.5 * P[i].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (i) //
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].GravWorkTerm = {}; /* this accumulates per-pair over a hydro pass, so once a merge changes the cell's mass and identity it describes neither parent. The split path zeroes it on both cells for the same reason; keeping only the survivor's while dropping the other's would be arbitrary */
 #endif
@@ -1900,7 +1908,7 @@ int merge_particles_ij(int i, int j, double target_share)
     egy_old_pred += mtot*wt_i * 0.5 * CellP[i].VelPred.norm_sq() * All.cf_a2inv;
 
 
-    CellP[j].InternalEnergy = wt_j*CellP[j].InternalEnergy + wt_i*CellP[i].InternalEnergy;
+    CellP[j].InternalEnergy = wtc_j*CellP[j].InternalEnergy + wtc_i*CellP[i].InternalEnergy;
     CellP[j].InternalEnergyPred = wt_j*CellP[j].InternalEnergyPred + wt_i*CellP[i].InternalEnergyPred;
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     CellP[j].InternalEnergy_FromIR_Pending = wt_j*CellP[j].InternalEnergy_FromIR_Pending + wt_i*CellP[i].InternalEnergy_FromIR_Pending; /* IR energy not yet given to the cooling solve, mass-weighted like the internal energy */
@@ -1966,7 +1974,7 @@ int merge_particles_ij(int i, int j, double target_share)
     Vec3<double> p_old_i = P[i].Vel * P[i].Mass;
     Vec3<double> p_old_j = P[j].Vel * P[j].Mass;
     P[j].Pos = pos_new; // center-of-mass conserving //
-    P[j].Vel = P[j].Vel * wt_j + P[i].Vel * wt_i; // momentum-conserving //
+    P[j].Vel = P[j].Vel * wtc_j + P[i].Vel * wtc_i; // momentum-conserving //
     CellP[j].VelPred = CellP[j].VelPred * wt_j + CellP[i].VelPred * wt_i; // momentum-conserving //
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].ParticleVel = CellP[j].ParticleVel * wt_j + CellP[i].ParticleVel * wt_i; /* the merged mesh-generating point: its faces move with this until the next density pass sets it */
@@ -2053,8 +2061,8 @@ int merge_particles_ij(int i, int j, double target_share)
        The merge sets the new velocity momentum-conservingly, so the pair's COM-frame kinetic energy
        (1/2)*mu*|dv|^2 leaves the kinetic budget; returning it here as heat is what makes the operation
        energy-conserving. */
-    double egy_new = mtot * CellP[j].InternalEnergy + mtot * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv;
-    egy_new = (egy_old - egy_new) / mtot; /* this residual needs to be put into the thermal energy */
+    double egy_new = mtrue * CellP[j].InternalEnergy + mtrue * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv;
+    egy_new = (egy_old - egy_new) / mtrue; /* this residual needs to be put into the thermal energy */
     if(egy_new < -0.5*CellP[j].InternalEnergy) egy_new = -0.5 * CellP[j].InternalEnergy;
     double egy_new_pred = mtot * CellP[j].InternalEnergyPred + mtot * 0.5 * CellP[j].VelPred.norm_sq() * All.cf_a2inv;
     egy_new_pred = (egy_old_pred - egy_new_pred) / mtot;
