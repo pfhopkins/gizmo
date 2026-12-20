@@ -404,6 +404,55 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
 }
 #endif
 
+/* Stream-ordered device-only drift for an already-deduplicated device index list
+ * (e.g. gx_device_receiver_walk's behind candidates). Zero H2D copy, zero compaction
+ * scan, zero trailing fence; returns 0 on success or -1 to let caller fall back. */
+int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
+                                        int *outside_flag_dev)
+{
+    if(n_idx <= 0) {return 0;}
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    constexpr bool shared_accessible =
+        Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
+    if(!shared_accessible || !idx_dev || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host() || All.GPUDriftOffloadMinCount == INT_MAX) {
+        return -1;
+    }
+    struct EosTableView eos_tables = eos_tables_view();
+    struct DriftKickTableView tables;
+    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables) != 0) {return -1;}
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        const Kokkos::DefaultExecutionSpace exec;
+        using namespace particle_arena;
+        auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN),
+                                  fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL) | fields(FG_RT),
+                                  "drift_unique_async");
+        auto *kp = phase.p;
+        auto *kc = phase.cell;
+        const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
+        Kokkos::parallel_for("drift_particles_unique_inplace", Kokkos::RangePolicy<>(exec, 0, n_idx),
+            KOKKOS_LAMBDA(int k) {
+                const int i = idx_dev[k];
+                if(i < 0 || kp[i].Ti_current == time1) {return;}
+                drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
+                if(outside_flag_dev && position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {
+                    Kokkos::atomic_store(outside_flag_dev, 1);
+                }
+            });
+        device_end(phase);
+        host_walk_shadow_mark_dirty_epoch();
+        return 0;
+    } catch(const std::exception &) {
+        try {Kokkos::DefaultExecutionSpace().fence("drift_unique_async_err");} catch(...) {}
+        return -1;
+    }
+#else
+    (void)idx_dev; (void)time1; (void)outside_flag_dev;
+    return -1;
+#endif
+}
+
 /* A null idx means the contiguous range [0, n_idx), which is what the full-drift
    site hands over: materialising an identity array there would be an extra
    allocation and an extra pass to say nothing. */

@@ -3063,14 +3063,80 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
             if(keys_tally.refused > 0) {report->refused = 1; sidx_segment_free(seg); return SIDX_REFUSED_MEMBER;}
             /* 3. sort: only the key and the member ordinal move */
             if(num_members > 1) {
-                /* The sort allocates its own working space; a refusal of it is a refused allocation like any other
-                 * (a typed one, std::bad_alloc), its size known only by the allowance. */
-                try {
-                    Kokkos::Experimental::sort_by_key(ex, Kokkos::subview(key, std::make_pair(0, num_members)),
-                                                      Kokkos::subview(member, std::make_pair(0, num_members)), Morton128Less{});
-                } catch(const std::bad_alloc &) {
-                    throw SidxAllocationRefused((size_t)num_members * SIDX_SORT_BYTES_PER_MEMBER,
-                                                kStageOnHost ? SIDX_MEM_HOST : SIDX_MEM_DEVICE, 1);
+                /* Small non-maintained device ghost segments: single-team in-LDS bitonic sort
+                 * avoids Kokkos::sort_by_key's temporary allocations and multi-fence BinSort storm. */
+                if constexpr (!kStageOnHost) {
+                    if(!maintained && num_members <= 1024) {
+                        int pow2 = 1;
+                        while(pow2 < num_members) {pow2 <<= 1;}
+                        using ScratchKey = Kokkos::View<Morton128 *, typename Exec::scratch_memory_space, UV>;
+                        using ScratchIdx = Kokkos::View<int *, typename Exec::scratch_memory_space, UV>;
+                        using TeamMember = typename Kokkos::TeamPolicy<Exec>::member_type;
+                        Kokkos::TeamPolicy<Exec> sp(ex, 1, Kokkos::AUTO);
+                        sp.set_scratch_size(0, Kokkos::PerTeam(ScratchKey::shmem_size(pow2) + ScratchIdx::shmem_size(pow2)));
+                        const int nm = num_members;
+                        Kokkos::parallel_for("sidx_sort_keys_small", sp, KOKKOS_LAMBDA(const TeamMember &team) {
+                            ScratchKey s_key(team.team_scratch(0), pow2);
+                            ScratchIdx s_mem(team.team_scratch(0), pow2);
+                            const int tid = team.team_rank();
+                            const int tsize = team.team_size();
+                            for(int idx = tid; idx < pow2; idx += tsize) {
+                                if(idx < nm) {
+                                    s_key(idx) = key(idx);
+                                    s_mem(idx) = member(idx);
+                                } else {
+                                    s_key(idx) = {UINT64_MAX, UINT64_MAX};
+                                    s_mem(idx) = -1;
+                                }
+                            }
+                            team.team_barrier();
+                            Morton128Less less{};
+                            for(int k = 2; k <= pow2; k <<= 1) {
+                                for(int j = k >> 1; j > 0; j >>= 1) {
+                                    for(int i = tid; i < pow2; i += tsize) {
+                                        const int ixj = i ^ j;
+                                        if(ixj > i) {
+                                            const bool asc = ((i & k) == 0);
+                                            const int ma = s_mem(i), mb = s_mem(ixj);
+                                            const bool a_lt_b = (ma >= 0 && mb < 0) ? true
+                                                              : (ma < 0 && mb >= 0) ? false
+                                                              : (ma < 0 && mb < 0) ? false
+                                                              : less(s_key(i), s_key(ixj));
+                                            const bool b_lt_a = (mb >= 0 && ma < 0) ? true
+                                                              : (mb < 0 && ma >= 0) ? false
+                                                              : (ma < 0 && mb < 0) ? false
+                                                              : less(s_key(ixj), s_key(i));
+                                            if(asc ? b_lt_a : a_lt_b) {
+                                                const Morton128 tk = s_key(i); s_key(i) = s_key(ixj); s_key(ixj) = tk;
+                                                s_mem(i) = mb; s_mem(ixj) = ma;
+                                            }
+                                        }
+                                    }
+                                    team.team_barrier();
+                                }
+                            }
+                            for(int idx = tid; idx < nm; idx += tsize) {
+                                key(idx) = s_key(idx);
+                                member(idx) = s_mem(idx);
+                            }
+                        });
+                    } else {
+                        try {
+                            Kokkos::Experimental::sort_by_key(ex, Kokkos::subview(key, std::make_pair(0, num_members)),
+                                                              Kokkos::subview(member, std::make_pair(0, num_members)), Morton128Less{});
+                        } catch(const std::bad_alloc &) {
+                            throw SidxAllocationRefused((size_t)num_members * SIDX_SORT_BYTES_PER_MEMBER,
+                                                        SIDX_MEM_DEVICE, 1);
+                        }
+                    }
+                } else {
+                    try {
+                        Kokkos::Experimental::sort_by_key(ex, Kokkos::subview(key, std::make_pair(0, num_members)),
+                                                          Kokkos::subview(member, std::make_pair(0, num_members)), Morton128Less{});
+                    } catch(const std::bad_alloc &) {
+                        throw SidxAllocationRefused((size_t)num_members * SIDX_SORT_BYTES_PER_MEMBER,
+                                                    SIDX_MEM_HOST, 1);
+                    }
                 }
             }
         }
@@ -3147,21 +3213,23 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         report->all_current = (fold_tally.not_current == 0);
         if(fold_tally.refused > 0) {report->refused = 1; sidx_segment_free(seg); return SIDX_REFUSED_MEMBER;}
         /* 5. Keep the host shape alive through the ordered level launches.
+         * Acquire scratch leaf_of_tile BEFORE host_side.take() so kStageOnHost=true
+         * maintains strict LIFO mymalloc ordering on both normal exit and unwind.
          * For non-maintained device ghost segments backed by the persistent pinned upload
          * pool, the copies and level kernels stay async on `ex` with zero trailing fence. */
-        SidxBvhShape shape;
-        SidxScratch<true> host_side;
-        sidx_bvh_shape(shape, plan, host_side.take(plan.bvh_shape, "ngl_sidx_build_bvh_shape"));
         bool async_ghost_bvh = false;
         if constexpr (!kStageOnHost) {
-            async_ghost_bvh = (!maintained && g_sidx_ghost_pool.ensure_bvh_upload((size_t)shape.nnodes, (size_t)ntiles));
+            async_ghost_bvh = (!maintained && g_sidx_ghost_pool.ensure_bvh_upload((size_t)plan.nnodes, (size_t)ntiles));
         }
         Kokkos::View<int*, Mem, UV> bvh_level_nodes = async_ghost_bvh
-            ? Kokkos::View<int*, Mem, UV>(g_sidx_ghost_pool.d_level_tmp, (size_t)shape.nnodes)
+            ? Kokkos::View<int*, Mem, UV>(g_sidx_ghost_pool.d_level_tmp, (size_t)plan.nnodes)
             : level_nodes;
         Kokkos::View<int*, Mem, UV> leaf_of_tile(
             async_ghost_bvh ? g_sidx_ghost_pool.d_leaf_tmp : (int *)scratch.take(plan.leaf_of_tile, "ngl_sidx_build_leaf_of_tile"),
             (size_t)ntiles);
+        SidxBvhShape shape;
+        SidxScratch<true> host_side;
+        sidx_bvh_shape(shape, plan, host_side.take(plan.bvh_shape, "ngl_sidx_build_bvh_shape"));
         double looseness = 0;
         try {
             if constexpr (!kStageOnHost) {
@@ -7654,10 +7722,12 @@ struct GxRecvDevicePool {
     int                         *env_displs_d  = nullptr;
     int                         *env_displs_pin = nullptr;
     size_t                       env_displs_cap = 0;
+    int                         *behind_pin    = nullptr;
+    size_t                       behind_pin_cap = 0;
     int                         *send_slots_d[2] = {nullptr, nullptr};
     size_t                       send_slots_cap[2] = {0, 0};
     bool                         send_slots_busy[2] = {false, false};
-    int                         *flags_d       = nullptr; /* [0]=anomaly, [1]=has_undrifted, [2]=unmapped */
+    int                         *flags_d       = nullptr; /* [0]=anomaly, [1]=has_undrifted, [2]=unmapped, [3]=outside_extent */
     bool                         in_use        = false;
 
     static constexpr size_t kSendSlotsPoolMaxElems = 4ULL * 1024ULL * 1024ULL; /* 16 MiB per ping-pong slot */
@@ -7672,7 +7742,7 @@ struct GxRecvDevicePool {
              + env_displs_cap * sizeof(int)
              + (send_slots_cap[0] + send_slots_cap[1]) * sizeof(int)
              + (subpass_d ? 3u * sizeof(int64_t) : 0u)
-             + (flags_d ? 3u * sizeof(int) : 0u);
+             + (flags_d ? 4u * sizeof(int) : 0u);
     }
 
     int *acquire_send_slots(size_t need) {
@@ -7733,6 +7803,7 @@ struct GxRecvDevicePool {
         if(subpass_d)       {gizmo_gpu_free_device_unfenced(subpass_d);       subpass_d = nullptr;}
         if(env_displs_d)    {gizmo_gpu_free_device_unfenced(env_displs_d);    env_displs_d = nullptr;}
         if(env_displs_pin)  {gizmo_gpu_free_pinned_host(env_displs_pin);      env_displs_pin = nullptr;}
+        if(behind_pin)      {gizmo_gpu_free_pinned_host(behind_pin);          behind_pin = nullptr; behind_pin_cap = 0;}
         if(flags_d)         {gizmo_gpu_free_device_unfenced(flags_d);         flags_d = nullptr;}
         if(free_s0)         {gizmo_gpu_free_device_unfenced(send_slots_d[0]); send_slots_d[0] = nullptr; send_slots_cap[0] = 0;}
         if(free_s1)         {gizmo_gpu_free_device_unfenced(send_slots_d[1]); send_slots_d[1] = nullptr; send_slots_cap[1] = 0;}
@@ -7755,7 +7826,7 @@ struct GxRecvDevicePool {
             if(!resident_keys_d) {return false;}
             resident_keys_cap = need_rkeys;
         }
-        const size_t need_words = need_tasks + 2u; /* [0..n_tasks-1]=counts/displs, [n_tasks]=anomaly, [n_tasks+1]=n_unique */
+        const size_t need_words = need_tasks + 3u; /* [0..n_tasks-1]=counts/displs, [n_tasks]=anomaly, [n_tasks+1]=n_unique, [n_tasks+2]=outside_extent */
         if(env_displs_cap < need_words) {
             if(env_displs_d || env_displs_pin) {
                 Kokkos::fence("gx_recv_displs_grow");
@@ -7771,13 +7842,24 @@ struct GxRecvDevicePool {
             }
             env_displs_cap = need_words;
         }
+        if(behind_pin_cap < 2049u) {
+            if(behind_pin) {
+                Kokkos::fence("gx_recv_behind_pin_grow");
+                gizmo_gpu_free_pinned_host(behind_pin);
+                behind_pin = nullptr;
+                behind_pin_cap = 0;
+            }
+            behind_pin = (int *) gizmo_gpu_alloc_pinned_host(2049u * sizeof(int), "gx_recv_behind_pin");
+            if(!behind_pin) {return false;}
+            behind_pin_cap = 2049u;
+        }
         return true;
     }
 
     bool ensure(size_t need_leaf, size_t need_node, size_t need_j2p, size_t need_batch, size_t need_pair) {
         if(in_use) {return false;}
         if(!flags_d) {
-            flags_d = (int *) gizmo_gpu_alloc_device(3u * sizeof(int), "gx_recv_flags");
+            flags_d = (int *) gizmo_gpu_alloc_device(4u * sizeof(int), "gx_recv_flags");
             if(!flags_d) {return false;}
         }
         const bool grow_leaf = need_leaf > 0 && leaf_cap < need_leaf;
@@ -8989,6 +9071,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     int                         *anomaly_d     = flags_d;
     int                         *undrifted_d   = flags_d + 1;
     int                         *unmapped_d    = flags_d + 2;
+    int                         *outside_d     = flags_d + 3;
 
     using UmHostI   = Kokkos::View<int*,      Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using UmHostI64 = Kokkos::View<int64_t*,  Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -8998,8 +9081,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     using UmDevU64  = Kokkos::View<uint64_t*, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
     const Kokkos::DefaultExecutionSpace recv_exec;
-    {   /* clear anomaly, has_undrifted, and unmapped flags asynchronously on recv_exec */
-        Kokkos::deep_copy(recv_exec, UmDevI(flags_d, 3), 0);
+    {   /* clear anomaly, has_undrifted, unmapped, and outside_extent flags asynchronously on recv_exec */
+        Kokkos::deep_copy(recv_exec, UmDevI(flags_d, 4), 0);
     }
 
     if(use_j2p) {
@@ -9301,7 +9384,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     /* Materialize this sub-pass's candidates (before this sub-pass re-stages anything) and key
                      * the behind ones of rows from real peers, exactly the host accept's drift set. */
                     const struct particle_data *pp_v = P;
-                    Kokkos::parallel_for("gx_recv_compact_behind", r1 - r0, KOKKOS_LAMBDA(int t) {
+                    Kokkos::parallel_for("gx_recv_compact_behind", Kokkos::RangePolicy<>(recv_exec, 0, r1 - r0), KOKKOS_LAMBDA(int t) {
                         const int b = rr0 + t;
                         const int n = counts_v[b];
                         if(n <= 0) {return;}
@@ -9324,39 +9407,110 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                 ? (uint64_t)(uint32_t)j : UINT64_MAX;
                         }
                     });
-                    Kokkos::sort(Kokkos::DefaultExecutionSpace(), UmDevU64(keys_d, (size_t)sub_total));
-                    /* The drift interface consumes host int indices. Compact to
-                     * that representation on-device and reuse it to restage leaves. */
                     int *behind_d = reinterpret_cast<int *>(uniq_keys_d);
                     int64_t n_behind = 0;
-                    Kokkos::parallel_scan("gx_recv_behind_unique", Kokkos::RangePolicy<Kokkos::IndexType<int64_t>>(0, sub_total),
-                        KOKKOS_LAMBDA(const int64_t k, int64_t &update, const bool final) {
-                            const uint64_t v = keys_v[k];
-                            const int64_t keep = (v != UINT64_MAX && (k == 0 || v != keys_v[k - 1])) ? 1 : 0;
-                            if(final && keep) {behind_d[update] = (int)(uint32_t)v;}
-                            update += keep;
-                        }, n_behind);
-                    if(n_behind > 0) {
-                        try {
-                            if(peer_slots_h.size() < (size_t)n_behind) {peer_slots_h.resize((size_t)n_behind);}
-                        } catch(const std::bad_alloc &) {
-                            status = GX_RECEIVER_FAILED;
-                            break;
+                    const int *behind_ids_d = behind_d;
+                    int *behind_host = nullptr;
+                    constexpr int64_t kLdsBehindMax = 2048;
+                    if(sub_total <= kLdsBehindMax && g_gx_recv_pool.behind_pin && g_gx_recv_pool.behind_pin_cap >= (size_t)sub_total + 1u) {
+                        /* Single-team in-LDS bitonic sort + dedup + single pinned D2H fence:
+                         * eliminates Kokkos::BinSort (4 allocs + 6 fences) and parallel_scan on tiny/medium steps. */
+                        int pow2 = 1;
+                        while(pow2 < (int)sub_total) {pow2 <<= 1;}
+                        using ExecSpace = Kokkos::DefaultExecutionSpace;
+                        using ScratchU64 = Kokkos::View<uint64_t *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        using TeamMember = Kokkos::TeamPolicy<ExecSpace>::member_type;
+                        Kokkos::TeamPolicy<ExecSpace> bpol(recv_exec, 1, Kokkos::AUTO);
+                        bpol.set_scratch_size(0, Kokkos::PerTeam(ScratchU64::shmem_size(pow2)));
+                        const int st = (int)sub_total;
+                        Kokkos::parallel_for("gx_recv_behind_sort_unique_small", bpol,
+                            KOKKOS_LAMBDA(const TeamMember &team) {
+                                ScratchU64 s_keys(team.team_scratch(0), pow2);
+                                const int tid = team.team_rank();
+                                const int tsize = team.team_size();
+                                for(int idx = tid; idx < pow2; idx += tsize) {
+                                    s_keys(idx) = (idx < st) ? keys_v[idx] : UINT64_MAX;
+                                }
+                                team.team_barrier();
+                                if(pow2 > 1) {
+                                    for(int k = 2; k <= pow2; k <<= 1) {
+                                        for(int j = k >> 1; j > 0; j >>= 1) {
+                                            for(int i = tid; i < pow2; i += tsize) {
+                                                const int ixj = i ^ j;
+                                                if(ixj > i) {
+                                                    const bool asc = ((i & k) == 0);
+                                                    const uint64_t a = s_keys(i);
+                                                    const uint64_t b = s_keys(ixj);
+                                                    if(asc ? (a > b) : (a < b)) {
+                                                        s_keys(i) = b;
+                                                        s_keys(ixj) = a;
+                                                    }
+                                                }
+                                            }
+                                            team.team_barrier();
+                                        }
+                                    }
+                                }
+                                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                    int nb_uniq = 0;
+                                    uint64_t prev = UINT64_MAX;
+                                    for(int k = 0; k < st; ++k) {
+                                        const uint64_t key = s_keys(k);
+                                        if(key == UINT64_MAX) {break;}
+                                        if(nb_uniq == 0 || key != prev) {
+                                            behind_d[1 + nb_uniq++] = (int)(uint32_t)key;
+                                            prev = key;
+                                        }
+                                    }
+                                    behind_d[0] = nb_uniq;
+                                });
+                            });
+                        const size_t copy_n = (size_t)sub_total + 1u;
+                        Kokkos::deep_copy(recv_exec,
+                            Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                                g_gx_recv_pool.behind_pin, copy_n),
+                            UmDevI(behind_d, copy_n));
+                        recv_exec.fence("gx_recv_behind_ready");
+                        n_behind = g_gx_recv_pool.behind_pin[0];
+                        behind_ids_d = behind_d + 1;
+                        behind_host = g_gx_recv_pool.behind_pin + 1;
+                    } else {
+                        Kokkos::sort(recv_exec, UmDevU64(keys_d, (size_t)sub_total));
+                        Kokkos::parallel_scan("gx_recv_behind_unique", Kokkos::RangePolicy<Kokkos::IndexType<int64_t>>(recv_exec, 0, sub_total),
+                            KOKKOS_LAMBDA(const int64_t k, int64_t &update, const bool final) {
+                                const uint64_t v = keys_v[k];
+                                const int64_t keep = (v != UINT64_MAX && (k == 0 || v != keys_v[k - 1])) ? 1 : 0;
+                                if(final && keep) {behind_d[update] = (int)(uint32_t)v;}
+                                update += keep;
+                            }, n_behind);
+                        if(n_behind > 0) {
+                            try {
+                                if(peer_slots_h.size() < (size_t)n_behind) {peer_slots_h.resize((size_t)n_behind);}
+                            } catch(const std::bad_alloc &) {
+                                status = GX_RECEIVER_FAILED;
+                                break;
+                            }
+                            behind_host = peer_slots_h.data();
+                            Kokkos::deep_copy(UmHostI(behind_host, (size_t)n_behind), UmDevI(behind_d, (size_t)n_behind));
                         }
-                        int *behind = peer_slots_h.data();
-                        Kokkos::deep_copy(UmHostI(behind, (size_t)n_behind), UmDevI(behind_d, (size_t)n_behind));
-                        /* The host accept's own drift and dirty mark (gx_drift_distinct_to_time). */
-                        const int drift_status = drift_particles_batch(behind, (int)n_behind, ti_now);
-                        gizmo_mark_lazy_drift_dirty_indices(behind, (int)n_behind);
+                    }
+                    if(n_behind > 0) {
+                        /* Stream-ordered device-only drift directly from behind_ids_d:
+                         * zero H2D copy, zero drift compaction scan, zero trailing fence. */
+                        int drift_status = drift_particles_device_unique_async(behind_ids_d, (int)n_behind, ti_now, outside_d);
+                        if(drift_status < 0) {
+                            drift_status = drift_particles_batch(behind_host, (int)n_behind, ti_now);
+                        }
+                        gizmo_mark_lazy_drift_dirty_indices(behind_host, (int)n_behind);
                         if(drift_status != 0) {status = GX_RECEIVER_FAILED; break;}
                         if(!lazy_soa) {
-                            Kokkos::fence("gx_recv_device_drift_done");
                             struct particle_data *pp_now = P;
                             const struct gas_cell_data *cell_now = CellP;
                             struct gx_recv_leaf_t *leaf_w = leaf_d;
-                            Kokkos::parallel_for("gx_recv_restage_drifted", Kokkos::RangePolicy<>(0, (int)n_behind),
+                            const int *b_ids = behind_ids_d;
+                            Kokkos::parallel_for("gx_recv_restage_drifted", Kokkos::RangePolicy<>(recv_exec, 0, (int)n_behind),
                                 KOKKOS_LAMBDA(int k) {
-                                    const int j = behind_d[k];
+                                    const int j = b_ids[k];
                                     leaf_w[j] = gx_recv_symmetric_leaf(j, pp_now, cell_now, supply_mask, ti_now, tables,
                                                                        radius_policy, j_radius_scale, safety_factor,
                                                                        growth, min_kr);
@@ -9585,10 +9739,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
 
     const bool resident_fast_epilogue = (resident && status == GX_RECEIVER_COMPLETED && accepted_total > 0);
     int anomaly = 0;
+    int outside_extent = 0;
     if(!resident_fast_epilogue) {
-        Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ah(&anomaly);
-        Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ad(anomaly_d);
-        Kokkos::deep_copy(ah, ad);
+        int flags_h[4] = {0, 0, 0, 0};
+        Kokkos::deep_copy(UmHostI(flags_h, 4), UmDevI(flags_d, 4));
+        anomaly = flags_h[0];
+        outside_extent = flags_h[3];
+        if(outside_extent) {DomainExtentOutgrownLocal = 1;}
         /* Stop on a malformed tree, including any walk link into an unstaged node. */
         if(anomaly) {
             printf("gx_device_receiver_walk: task %d encountered an invalid tree index or node bound\n",
@@ -9611,12 +9768,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             if(!slots_raw) {return GX_RECEIVER_DECLINED;}
             int *const owners = slots_raw;
             const int *const anom_ptr = anomaly_d;
+            const int *const out_ptr = outside_d;
             int n_unique = 0;
             constexpr int kLdsSortMax = 2048;
             if(resident_used <= kLdsSortMax) {
                 int pow2 = 1;
                 while(pow2 < resident_used) {pow2 <<= 1;}
-                UmDevI counts_ext(g_gx_recv_pool.env_displs_d, (size_t)n_tasks + 2u);
+                UmDevI counts_ext(g_gx_recv_pool.env_displs_d, (size_t)n_tasks + 3u);
                 using ExecSpace = Kokkos::DefaultExecutionSpace;
                 using ScratchU64 = Kokkos::View<uint64_t *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                 using TeamMember = Kokkos::TeamPolicy<ExecSpace>::member_type;
@@ -9670,11 +9828,12 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             }
                             counts_ext(nt) = *anom_ptr;
                             counts_ext(nt + 1) = uniq;
+                            counts_ext(nt + 2) = *out_ptr;
                         });
                     });
                 Kokkos::deep_copy(exec,
                     Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-                        g_gx_recv_pool.env_displs_pin, (size_t)n_tasks + 2u),
+                        g_gx_recv_pool.env_displs_pin, (size_t)n_tasks + 3u),
                     counts_ext);
                 exec.fence("gx_recv_resident_ready");
                 if(gizmo_gpu_check_last_error("gx_recv_resident_ready", resident_used) != 0) {
@@ -9683,15 +9842,19 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 }
                 anomaly = g_gx_recv_pool.env_displs_pin[n_tasks];
                 n_unique = g_gx_recv_pool.env_displs_pin[n_tasks + 1];
+                outside_extent = g_gx_recv_pool.env_displs_pin[n_tasks + 2];
                 memcpy(device_send_counts, g_gx_recv_pool.env_displs_pin, (size_t)n_tasks * sizeof(int));
             } else {
-                UmDevI counts_ext(g_gx_recv_pool.env_displs_d, (size_t)n_tasks + 1u);
+                UmDevI counts_ext(g_gx_recv_pool.env_displs_d, (size_t)n_tasks + 3u);
                 Kokkos::deep_copy(exec, counts_ext, 0);
                 if(!resident_sorted) {Kokkos::sort(exec, UmDevU64(keys, resident_used));}
                 const int nt = n_tasks;
                 Kokkos::parallel_scan("gx_recv_resident_unique", Kokkos::RangePolicy<>(exec, 0, resident_used),
                     KOKKOS_LAMBDA(int k, int &offset, bool final) {
-                        if(final && k == 0) {counts_ext(nt) = *anom_ptr;}
+                        if(final && k == 0) {
+                            counts_ext(nt) = *anom_ptr;
+                            counts_ext(nt + 2) = *out_ptr;
+                        }
                         const uint64_t key = keys[k];
                         if(key != UINT64_MAX && (k == 0 || key != keys[k - 1])) {
                             if(final) {
@@ -9703,7 +9866,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     }, n_unique);
                 Kokkos::deep_copy(exec,
                     Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
-                        g_gx_recv_pool.env_displs_pin, (size_t)n_tasks + 1u),
+                        g_gx_recv_pool.env_displs_pin, (size_t)n_tasks + 3u),
                     counts_ext);
                 exec.fence("gx_recv_resident_ready");
                 if(gizmo_gpu_check_last_error("gx_recv_resident_ready", resident_used) != 0) {
@@ -9711,8 +9874,10 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     return GX_RECEIVER_FAILED;
                 }
                 anomaly = g_gx_recv_pool.env_displs_pin[n_tasks];
+                outside_extent = g_gx_recv_pool.env_displs_pin[n_tasks + 2];
                 memcpy(device_send_counts, g_gx_recv_pool.env_displs_pin, (size_t)n_tasks * sizeof(int));
             }
+            if(outside_extent) {DomainExtentOutgrownLocal = 1;}
             if(anomaly) {
                 g_gx_recv_pool.release_send_slots(slots_raw);
                 printf("gx_device_receiver_walk: task %d encountered an invalid tree index or node bound\n",

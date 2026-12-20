@@ -1577,6 +1577,8 @@ bool gx_materialize_send_slots()
     return ghost_send_home_idx != nullptr;
 }
 
+static long long g_ghost_wb_max_rank_slots = -1;
+
 void gx_release_send_slots_device()
 {
     if(g_ghost_send_home_dev) {
@@ -1815,6 +1817,11 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         /* The caller's poll, folded: every rank sees the same flag and drains together. */
         gizmo_exit_bad_stop_if_requested(fold_stop_poll_site ? fold_stop_poll_site : "ghost_exchange:forward_probe");
         return 0;
+    }
+    if(piggyback_home && slot_bytes > 0) {
+        g_ghost_wb_max_rank_slots = (probe_most[0] == 0) ? 0LL : (probe_most[1] / (long long)slot_bytes);
+    } else if(!recv_target_slots) {
+        g_ghost_wb_max_rank_slots = -1;
     }
     if(probe_most[0] == 0) {return 1;}   /* nothing to send or receive on any rank */
     window_greedy = (probe_most[4] || full_record) && window_slots > 0
@@ -4186,6 +4193,7 @@ void ghost_exchange_cleanup(void)
     NumPart_before_ghost = -1;
     g_ghost_pool_current_ti = -1;   /* the pool the stamp described is gone */
     g_restored_send_slots_ti = -1;
+    g_ghost_wb_max_rank_slots = -1;
     /* Free ghost provenance map */
     if(ghost_home_rank_map)  { free(ghost_home_rank_map);  ghost_home_rank_map = NULL; }
     if(ghost_home_index_map) { free(ghost_home_index_map); ghost_home_index_map = NULL; }
@@ -4228,6 +4236,11 @@ static void ghost_active_peers_rebuild_from_counts(void)
     }
 }
 
+long long ghost_wb_max_rank_slots(void)
+{
+    return g_ghost_wb_max_rank_slots;
+}
+
 /* The native reverse reports completion at the existing window note site. */
 static double g_reverse_payload_started;
 int ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
@@ -4252,6 +4265,7 @@ static struct {
     ghost_send_set_t send_home_set;
     integertime current_ti;
     long long identity_epoch;
+    long long wb_max_rank_slots;
     uint64_t layout_generation;
 } g_parked_pool = {};
 
@@ -4274,6 +4288,8 @@ int ghost_pool_park(void)
     if(NumGhostParticles > GhostEpochHighWater) {GhostEpochHighWater = NumGhostParticles;}
     g_parked_pool.parked = 1;
     g_parked_pool.current_ti = g_ghost_pool_current_ti;
+    g_parked_pool.wb_max_rank_slots = g_ghost_wb_max_rank_slots;
+    g_ghost_wb_max_rank_slots = -1;
     g_parked_pool.identity_epoch = g_supply_identity_epoch;
     g_parked_pool.layout_generation = particle_arena::layout_stamp().generation;
     g_parked_pool.num_local = NumPart_before_ghost;    g_parked_pool.num_gas_live = N_gas;
@@ -4313,6 +4329,7 @@ int ghost_pool_restore(void)
     g_active_peers.swap(g_parked_active_peers);
     g_parked_active_peers.clear();
     g_active_peers_valid = g_parked_active_peers_valid;
+    g_ghost_wb_max_rank_slots = g_parked_pool.wb_max_rank_slots;
     g_parked_active_peers_valid = 0;
     g_parked_pool.parked = 0;
     g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */

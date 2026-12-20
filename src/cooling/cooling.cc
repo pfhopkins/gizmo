@@ -2612,7 +2612,14 @@ void cooling_parent_routine(void)
         if(!active.count) {return;}
         long long active_gas_est = 0;
         for(int b = 0; b < TIMEBINS; ++b) {if(TimeBinActive[b]) {active_gas_est += TimeBinCountGas[b];}}
-        if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active_gas_est)) {
+        const bool discrete_non_cr_gpu =
+#if !defined(COSMIC_RAY_FLUID) && !defined(COOL_GRACKLE) && !defined(CHIMES)
+            (!gizmo_gpu_memory_is_host_coherent() && active_gas_est > 0
+             && All.GPUParticleLoopOffloadMinCount != INT_MAX);
+#else
+            false;
+#endif
+        if(discrete_non_cr_gpu || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, active_gas_est)) {
             cooling_native_launch(active, enter);
             return;
         }

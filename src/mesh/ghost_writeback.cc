@@ -355,19 +355,31 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     hydro_reverse_require(n_touched_ll <= INT_MAX, "hydro reverse touched rows overflow");
     const int n_touched = (int)n_touched_ll;
 
-    /* Every rank votes once, including isolated peers. The global send count
-       also bounds the incoming count on any rank. Only a larger exchange
-       needs a second vote with the exact per-rank counts. */
+    /* Every rank votes once unless the ghost import probe already proved every rank's
+       total forward send/recv slots fit comfortably in one GPU-direct reverse window
+       (fast_no_allreduce): in that common case, isolated ranks return with zero MPI and
+       active peers exchange exact sparse counts P2P with zero MPI_COMM_WORLD collective. */
     constexpr size_t record_bytes = sizeof(HydroReverseRecord);
     constexpr int window_records = GIZMO_LET_WINDOW_BYTES / record_bytes;
+    const long long max_wb_slots = ghost_wb_max_rank_slots();
+    const bool fast_no_allreduce = (max_wb_slots >= 0
+                                    && max_wb_slots * (long long)hydro_reverse_callbacks <= (long long)window_records);
     long long total_touched = 0;
-    hydro_reverse_require(MPI_Allreduce(&n_touched_ll, &total_touched, 1, MPI_LONG_LONG_INT, MPI_SUM,
-                                        MPI_COMM_WORLD) == MPI_SUCCESS,
-                          "hydro reverse touched count reduction failed");
-    if(total_touched == 0) {
-        if(scan_capacity) {particle_arena::device_end(phase);}
-        if(ThisTask == 0) {++hydro_reverse_skip_hits;}
-        return;
+    if(fast_no_allreduce) {
+        if(!n_peers) {
+            if(scan_capacity) {particle_arena::device_end(phase);}
+            if(ThisTask == 0) {++hydro_reverse_skip_hits;}
+            return;
+        }
+    } else {
+        hydro_reverse_require(MPI_Allreduce(&n_touched_ll, &total_touched, 1, MPI_LONG_LONG_INT, MPI_SUM,
+                                            MPI_COMM_WORLD) == MPI_SUCCESS,
+                              "hydro reverse touched count reduction failed");
+        if(total_touched == 0) {
+            if(scan_capacity) {particle_arena::device_end(phase);}
+            if(ThisTask == 0) {++hydro_reverse_skip_hits;}
+            return;
+        }
     }
 
     wire.send_peers.assign(n_peers, {});
@@ -457,13 +469,16 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     const int nr = hydro_reverse_prefix(wire.recv_peers);
     hydro_reverse_require((long long)ns == n_touched_ll, "hydro reverse lost touched ghosts");
     int sliced = 0;
-    if(total_touched > window_records) {
+    if(!fast_no_allreduce && total_touched > window_records) {
         const int local_sliced = std::max(ns, nr) > window_records;
         hydro_reverse_require(MPI_Allreduce(&local_sliced, &sliced, 1, MPI_INT, MPI_LOR,
                                             MPI_COMM_WORLD) == MPI_SUCCESS,
                               "hydro reverse window size reduction failed");
     }
-    if(!n_peers && !sliced) {return;}
+    if((fast_no_allreduce && ns == 0 && nr == 0) || (!n_peers && !sliced)) {
+        if(scan_capacity) {particle_arena::device_end(phase);}
+        return;
+    }
     GizmoLetMpiWindows windows = {};
     const bool on_window = n_peers && gizmo_gpu_let_mpi_windows(&windows) != 0;
     const bool staged_rounds = sliced || !on_window;

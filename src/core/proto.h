@@ -906,6 +906,8 @@ void drift_particle(int i, integertime time1);
    entries leftward and preserves their order. */
 int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
+int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
+                                        int *outside_flag_dev);
 int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1);
 int gizmo_gpu_do_box_wrapping(void);
 int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand);
@@ -1453,6 +1455,7 @@ extern "C" int gizmo_gpu_build_queries_from_active(const int *active_list, int n
 /* Reverse writeback peer topology over the live ghost pool (for zero-Allreduce P2P writeback). */
 int  ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
                             const int **fwd_send_cnt_out, const int **fwd_recv_cnt_out);
+long long ghost_wb_max_rank_slots(void);
 int  hydro_evaluate_gpu_last_call_had_wakeup(void);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.

@@ -1789,8 +1789,10 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
     if(ok) {
         try {
             step_finish_timestep_membership(result->bins.count);
-            OTH_CONTROL_SITE(TimestepMembershipFence);
-            Kokkos::DefaultExecutionSpace().fence("step_timestep_membership");
+            if(!step_discrete_particle_storage()) {
+                OTH_CONTROL_SITE(TimestepMembershipFence);
+                Kokkos::DefaultExecutionSpace().fence("step_timestep_membership");
+            }
             ok = !gizmo_gpu_check_last_error("step_timestep_membership", count);
         } catch(...) {
             scan_recover("step_timestep_membership");
