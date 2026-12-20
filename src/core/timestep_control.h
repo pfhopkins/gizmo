@@ -3,12 +3,21 @@
 
 #include "../system/gpu_particles_arena.h"
 
+enum class StepActiveResidency : unsigned char {
+    Host = 0,
+    CoherentHost = 1,
+    DiscreteDevice = 2,
+};
+
 struct StepActiveDeviceView {
     const int *ids = nullptr;
     int count = 0;
     particle_arena::LayoutStamp layout{};
     integertime time = -1;
     long long step = -1;
+    StepActiveResidency residency = StepActiveResidency::Host;
+
+    bool is_discrete_device() const {return residency == StepActiveResidency::DiscreteDevice;}
 };
 
 // The view borrows the native publication until active lists or local slots change.

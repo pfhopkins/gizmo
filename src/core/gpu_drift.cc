@@ -1688,8 +1688,13 @@ bool step_borrow_active_device(StepActiveDeviceView &view)
     if(!active_on_device || published_active_time != All.Ti_Current
        || published_active_step != All.NumCurrentTiStep
        || active_layout.generation != particle_arena::layout_stamp().generation) {return false;}
+    const StepActiveResidency residency = step_discrete_particle_storage()
+        ? StepActiveResidency::DiscreteDevice
+        : ((gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_default_space_is_host())
+           ? StepActiveResidency::CoherentHost
+           : StepActiveResidency::Host);
     view = {current_kick.count ? current_kick.ids : nullptr, current_kick.count,
-            active_layout, published_active_time, published_active_step};
+            active_layout, published_active_time, published_active_step, residency};
     return true;
 }
 

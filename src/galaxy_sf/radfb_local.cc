@@ -659,9 +659,9 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
         for(int aa = 0; aa < num_src; aa++) {
             src_idx_flat.push_back(src[aa].i);
             src_radii_flat.push_back(src[aa].R_for_NL);
-            src_pos_flat.push_back((double)P[src[aa].i].Pos[0]);
-            src_pos_flat.push_back((double)P[src[aa].i].Pos[1]);
-            src_pos_flat.push_back((double)P[src[aa].i].Pos[2]);
+            src_pos_flat.push_back((double)src[aa].pos[0]);
+            src_pos_flat.push_back((double)src[aa].pos[1]);
+            src_pos_flat.push_back((double)src[aa].pos[2]);
         }
 
         std::vector<int> gnl_neighbors_host;
@@ -679,7 +679,8 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
              * to raw D2H copy for tiny pair counts or host-only Kokkos builds. */
             /* Tracking an ionized cell is equivalent to the shared eligibility check
              * when the stored delay is positive, including in CHIMES. */
-            if(gnl.total_pairs >= 4096 &&
+            const int64_t hii_filter_floor = step_discrete_particle_storage() ? 64 : 4096;
+            if(gnl.total_pairs >= hii_filter_floor &&
                (gizmo_particle_storage_is_device_resident() || gizmo_gpu_memory_is_host_coherent())) {
                 const double delay_cap = 10. / UNIT_TIME_IN_MYR;
                 const bool positive_delays = std::all_of(src.begin(), src.end(), [delay_cap](const HIISourcePrep& a) {
@@ -994,6 +995,9 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
     if(All.HIIRegion_fLum_Coupled<=0) {return;}
     if(All.Time<=0) {return;}
     PRINT_STATUS("Local HII-Region photo-heating/ionization calculation");
+#ifdef OTH_P0_SCOREBOARD
+    const double t_hii_0 = my_second();
+#endif
     double uion = HIIRegion_Temp / (MEAN_MOLECULAR_WEIGHT_IONIZED * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS); /* assume fully-ionized gas with gamma=5/3 */
 
     HIIStats stats = {};
@@ -1133,25 +1137,47 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
      * because total_m_ionized / total_N_ionized / avg_RHII are identically 0. */
     const double loc_pre[3] = {(double)src.size(), stats.total_N_ionizing_part, stats.total_Ndot_ionizing};
     double glob_pre[3] = {0.0, 0.0, 0.0};
+#ifdef OTH_P0_SCOREBOARD
+    const double t_hii_pre = my_second();
+#endif
     MPI_Allreduce(loc_pre, glob_pre, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#ifdef OTH_P0_SCOREBOARD
+    const double t_hii_allred = my_second();
+    double hii_local_s = 0.0, hii_gpu_s = 0.0, hii_postred_s = 0.0;
+#endif
     const long long global_num_src = (long long)glob_pre[0];
 
     double totMPI_N_ionizing_part = glob_pre[1], totMPI_Ndot_ionizing = glob_pre[2];
     double totMPI_m_ionized = 0.0, totMPI_N_ionized = 0.0, totMPI_avg_RHII = 0.0;
     if(global_num_src > 0) {
         int threshold = gizmo_nlr_modeb_threshold_sum_for("hii", /*spec_default=*/256);
+        const bool discrete_hii_gpu = step_discrete_particle_storage()
+            && gizmo_gpu_offload_min_count(GPU_OFFLOAD_PARTICLE_LOOP) != INT_MAX
+            && threshold != INT_MAX;
         if(!src.empty()) {
             const double t_hii_adapt0 = my_second();
-            if(global_num_src <= threshold) {
+            if(!discrete_hii_gpu && global_num_src <= threshold) {
                 hii_local_path(src, uion, stats);
+#ifdef OTH_P0_SCOREBOARD
+                hii_local_s = timediff(t_hii_adapt0, my_second());
+#endif
             } else {
                 hii_gpu_path(src, uion, stats);
+#ifdef OTH_P0_SCOREBOARD
+                hii_gpu_s = timediff(t_hii_adapt0, my_second());
+#endif
             }
             gizmo_particle_storage_note_consumer_time(0, timediff(t_hii_adapt0, my_second()));
         }
         double loc_post[3] = {stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII};
         double glob_post[3] = {0.0, 0.0, 0.0};
+#ifdef OTH_P0_SCOREBOARD
+        const double t_hii_post0 = my_second();
+#endif
         MPI_Reduce(loc_post, glob_post, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+#ifdef OTH_P0_SCOREBOARD
+        hii_postred_s = timediff(t_hii_post0, my_second());
+#endif
         totMPI_m_ionized = glob_post[0];
         totMPI_N_ionized = glob_post[1];
         totMPI_avg_RHII  = glob_post[2];
@@ -1167,6 +1193,31 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
         }
         if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {fflush(FdHIIHeating);}
     } // ThisTask == 0
+#ifdef OTH_P0_SCOREBOARD
+    {
+        static long long hii_split_calls = 0, hii_active_calls = 0;
+        static double hii_cum[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+        hii_cum[0] += timediff(t_hii_0, t_hii_pre);
+        hii_cum[1] += timediff(t_hii_pre, t_hii_allred);
+        hii_cum[2] += hii_local_s;
+        hii_cum[3] += hii_gpu_s;
+        hii_cum[4] += hii_postred_s;
+        if(global_num_src > 0) {++hii_active_calls;}
+        if(++hii_split_calls % 500 == 0) {
+            double mean_s[5] = {0.0, 0.0, 0.0, 0.0, 0.0}, max_s[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+            MPI_Reduce(hii_cum, mean_s, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+            MPI_Reduce(hii_cum, max_s,  5, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+            if(ThisTask == 0) {
+                for(int k = 0; k < 5; ++k) {mean_s[k] /= NTask;}
+                printf("..hii_split (calls=%lld active=%lld) [mean/max s] pre_scan=%.4f/%.4f glob_pre=%.4f/%.4f local_work=%.4f/%.4f gpu_work=%.4f/%.4f post_reduce=%.4f/%.4f\n",
+                       hii_split_calls, hii_active_calls,
+                       mean_s[0], max_s[0], mean_s[1], max_s[1],
+                       mean_s[2], max_s[2], mean_s[3], max_s[3],
+                       mean_s[4], max_s[4]);
+            }
+        }
+    }
+#endif
     cpu_charge(CPU_HIIHEATING, measure_time());
 } // void HII_heating_singledomain(void)
 

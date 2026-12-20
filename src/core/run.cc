@@ -889,7 +889,8 @@ void set_non_standard_physics_for_current_time(void)
 
 #ifdef COOLING
 extern "C" void cooling_get_abandon_totals(long long *elig, long long *queued, long long *ovf);
-static constexpr int cool_imbal_metrics = 8;
+extern "C" void cooling_get_cr_replay_totals(long long *queued, long long *ovf, double *replay_s);
+static constexpr int cool_imbal_metrics = 11;
 
 static void reduce_cooling_imbalance(void *in, void *inout, int *len, MPI_Datatype *)
 {
@@ -910,9 +911,13 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s)
     cooling_get_rank_totals(&cooling);
     long long ab_elig = 0, ab_queued = 0, ab_ovf = 0;
     cooling_get_abandon_totals(&ab_elig, &ab_queued, &ab_ovf);
+    long long cr_queued = 0, cr_ovf = 0;
+    double cr_replay_s = 0.0;
+    cooling_get_cr_replay_totals(&cr_queued, &cr_ovf, &cr_replay_s);
     const double local[cool_imbal_metrics] = {cooling.cool_act_cells_cum, cooling.cool_total_s_cum,
                                               cooling.cool_gpu_s_cum, stop_poll_s, cooling.pre_cool_s_cum,
-                                              (double)ab_elig, (double)ab_queued, (double)ab_ovf};
+                                              (double)ab_elig, (double)ab_queued, (double)ab_ovf,
+                                              cr_replay_s, (double)cr_queued, (double)cr_ovf};
     double send[3][cool_imbal_metrics], reduced[3][cool_imbal_metrics];
     for(auto &row : send) {memcpy(row, local, sizeof(local));}
     MPI_Datatype type;
@@ -928,13 +933,16 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s)
         printf("..cool_imbal (calls=%lld): act r0/mean/max=%.0f/%.1f/%.0f"
                " cool_s r0/mean/max=%.6f/%.6f/%.6f gpu_s r0/mean/max=%.6f/%.6f/%.6f"
                " poll_s r0/mean/max=%.6f/%.6f/%.6f pre_cool_s r0/mean/max=%.6f/%.6f/%.6f"
-               " ab_all=%.0f/%.0f(%.3e) ab_max=%.0f ab_ovf=%.0f\n",
+               " ab_all=%.0f/%.0f(%.3e) ab_max=%.0f ab_ovf=%.0f"
+               " cr_replay_s r0/mean/max=%.6f/%.6f/%.6f cr_ab=%.0f cr_max=%.0f cr_ovf=%.0f\n",
                calls, local[0], reduced[1][0] / NTask, reduced[2][0],
                local[1], reduced[1][1] / NTask, reduced[2][1],
                local[2], reduced[1][2] / NTask, reduced[2][2],
                local[3], reduced[1][3] / NTask, reduced[2][3],
                local[4], reduced[1][4] / NTask, reduced[2][4],
-               reduced[1][6], reduced[1][5], ab_frac, reduced[2][6], reduced[1][7]);
+               reduced[1][6], reduced[1][5], ab_frac, reduced[2][6], reduced[1][7],
+               local[8], reduced[1][8] / NTask, reduced[2][8],
+               reduced[1][9], reduced[2][9], reduced[1][10]);
     }
 }
 #endif

@@ -570,12 +570,21 @@ extern "C" void cooling_set_step_start(double step_start)
 }
 
 static long long cool_ab_elig_cum = 0, cool_ab_queued_cum = 0, cool_ab_ovf_cum = 0;
+static long long cool_cr_ab_queued_cum = 0, cool_cr_ab_ovf_cum = 0;
+static double cool_cr_replay_s_cum = 0.0;
 
 extern "C" void cooling_get_abandon_totals(long long *elig, long long *queued, long long *ovf)
 {
     if(elig) {*elig = cool_ab_elig_cum;}
     if(queued) {*queued = cool_ab_queued_cum;}
     if(ovf) {*ovf = cool_ab_ovf_cum;}
+}
+
+extern "C" void cooling_get_cr_replay_totals(long long *queued, long long *ovf, double *replay_s)
+{
+    if(queued) {*queued = cool_cr_ab_queued_cum;}
+    if(ovf) {*ovf = cool_cr_ab_ovf_cum;}
+    if(replay_s) {*replay_s = cool_cr_replay_s_cum;}
 }
 
 extern "C" void cooling_get_rank_totals(CoolingRankTotals *totals)
@@ -2032,6 +2041,7 @@ void cooling_poll_device(void)
                 cool_rank_totals.cool_total_s_cum += dt_pass2;
             }
             static long long cr_abandoned = 0, cr_overflow = 0;
+            static double tail_cr_s = 0.;
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
             const int cr_queued = cool_cr_abandon_count_host ? *cool_cr_abandon_count_host : 0;
             const int n_cr = std::min(cr_queued, cool_cr_abandon.capacity);
@@ -2064,11 +2074,17 @@ void cooling_poll_device(void)
                     gizmo_request_controlled_stop(90009001, "cooling: abandoned CR host buffer allocation failed", __FILE__, __LINE__, __FUNCTION__);
                 }
                 const double replay_s = timediff(t0, my_second());
-                tail_pass2_s += replay_s;
+                tail_cr_s += replay_s;
+                cool_cr_replay_s_cum += replay_s;
                 cool_rank_totals.cool_total_s_cum += replay_s;
             }
             cr_abandoned += n_cr;
             cr_overflow += cr_queued - n_cr;
+            cool_cr_ab_queued_cum += n_cr;
+            cool_cr_ab_ovf_cum += cr_queued - n_cr;
+#endif
+#if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
+            if(elig_now > 0) {host_walk_shadow_update_device_indices(cool_native_ids, elig_now);}
 #endif
             cool_ab_elig_cum += elig_now;
             cool_ab_queued_cum += n_ab;
@@ -2079,8 +2095,8 @@ void cooling_poll_device(void)
             tail_max = std::max(tail_max, n_ab);
             if(ThisTask == 0 && ++tail_calls % 100 == 0) {
                 const double ab_frac = (tail_elig > 0) ? ((double)tail_abandoned / (double)tail_elig) : 0.;
-                printf("..cool_tail (rank0, calls=%lld) elig=%lld n_ab_sum=%lld frac=%.3e n_ab_max=%d pass2_s=%.6f ab_overflow=%lld thermal_abandoned=%lld cr_abandoned=%lld cr_overflow=%lld\n",
-                       tail_calls, tail_elig, tail_abandoned, ab_frac, tail_max, tail_pass2_s, tail_overflow,
+                printf("..cool_tail (rank0, calls=%lld) elig=%lld n_ab_sum=%lld frac=%.3e n_ab_max=%d pass2_s=%.6f cr_replay_s=%.6f ab_overflow=%lld thermal_abandoned=%lld cr_abandoned=%lld cr_overflow=%lld\n",
+                       tail_calls, tail_elig, tail_abandoned, ab_frac, tail_max, tail_pass2_s, tail_cr_s, tail_overflow,
                        tail_abandoned, cr_abandoned, cr_overflow);
             }
         }
@@ -2372,6 +2388,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
         return true;
     }
     if(n_elig > COOL_SCOPED_MAX_CAP || !cooling_scoped_reserve_rows(n_elig)) {return false;}
+    OTH_CONTROL_SITE(CoolingScopedHostFallback);
 
     bool gather_ok = false;
     {
@@ -2604,6 +2621,7 @@ void cooling_parent_routine(void)
             return;
         }
 #endif
+        OTH_CONTROL_SITE(CoolingNativeCpuFallback);
         try {
             native_cpu_ids.resize(active.count);
         } catch(const std::bad_alloc &) {

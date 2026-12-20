@@ -6746,7 +6746,8 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
 {
     if(!out) {return 0;}
     *out = {};
-    if(!gnl || !gnl->offsets || !gnl->neighbors || gnl->total_pairs < 4096 ||
+    const int64_t hii_filter_floor = step_discrete_particle_storage() ? 64 : 4096;
+    if(!gnl || !gnl->offsets || !gnl->neighbors || gnl->total_pairs < hii_filter_floor ||
        num_src <= 0 || num_src != gnl->num_active || !P_shared || !CellP_shared ||
        !src_pos_host || !src_radii_host || gizmo_gpu_default_space_is_host() ||
        (!gizmo_particle_storage_is_device_resident() && !gizmo_gpu_memory_is_host_coherent()) ||
