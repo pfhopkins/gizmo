@@ -784,6 +784,11 @@ void restart(int modus)
                                           gizmo_request_controlled_stop(7886, "restart: corrupted or incompatible ML_DEPLOY GMLD state", __FILE__, __LINE__, __FUNCTION__);
                                         }
                                     }
+                                  else if(ferror(fd))
+                                    {
+                                      (void)ml_deploy_load_state_staged(nullptr, false);
+                                      gizmo_request_controlled_stop(7886, "restart: I/O error probing ML_DEPLOY GMLD state", __FILE__, __LINE__, __FUNCTION__);
+                                    }
                                   else
                                     {
                                       (void)ml_deploy_load_state_staged(fd, true);

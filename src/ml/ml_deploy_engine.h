@@ -210,11 +210,17 @@ struct MlDeployAdapter
     bool (*publish_exterior_proposal)(void *ctx, const void *scratch_buf, size_t scratch_bytes,
                                       const void *fg_exec) = nullptr;
 
-    /* Required when exterior_mode == ML_EXTERIOR_STAGED. */
+    /* Required when exterior_mode == ML_EXTERIOR_STAGED.
+     * Note: if any rank fails apply_scratch or apply_exterior_commit, Engine 2 invokes
+     * rollback_exterior_proposal on EVERY rank (including ranks where apply_exterior_commit
+     * already succeeded or partially applied). */
     bool (*apply_exterior_commit)(void *ctx, const void *scratch_buf, size_t scratch_bytes,
                                   const void *fg_exec) = nullptr;
 
-    /* Required when exterior_mode == ML_EXTERIOR_STAGED or ML_EXTERIOR_UNDO. */
+    /* Required when exterior_mode == ML_EXTERIOR_STAGED or ML_EXTERIOR_UNDO.
+     * Compensation contract: MUST undo EVERY attempted exterior publication or staged commit
+     * (including partial effects on a failing rank and already-applied commits on peers when
+     * another rank fails); returning false latches a fatal recovery fault. */
     bool (*rollback_exterior_proposal)(void *ctx, const void *fg_exec) = nullptr;
 
     /* Optional: called during ml_deploy_before_restart_write() and ml_deploy_on_topology_change()
