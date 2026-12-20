@@ -134,6 +134,9 @@ static void sink_swk_scatter(const int *active_list, int num_active,
         SCATTER_ADD(SinkTempInfo[t].accreted_Mass,                   accreted_Mass)
         SCATTER_ADD(SinkTempInfo[t].accreted_Sink_Mass,              accreted_Sink_Mass)
         SCATTER_ADD(SinkTempInfo[t].accreted_Sink_Mass_reservoir,    accreted_Sink_Mass_reservoir)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        SCATTER_ADD(SinkTempInfo[t].accreted_unfunded_wind_mass,     accreted_unfunded_wind_mass)
+#endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
         SCATTER_ADD(SinkTempInfo[t].Sink_AccretionDeficit,           Sink_AccretionDeficit)
 #endif
@@ -287,15 +290,7 @@ double sink_spawnable_wind_mass(int i)
     const double bank = *active_unspawned_mass_ptr(i);
 #ifndef SINGLE_STAR_SINK_DYNAMICS
     if(P[i].Type == 5) {
-        // Only dynamical mass already present on the sink can be ejected.
-        double spendable = P[i].Mass;
-#if defined(SINK_SWALLOWGAS) || defined(SINK_GRAVCAPTURE_GAS)
-        spendable -= P[i].Sink_Mass;
-#ifdef SINK_ALPHADISK_ACCRETION
-        spendable -= P[i].Sink_Mass_Reservoir;
-#endif
-#endif
-        return DMIN(bank, DMAX(0., spendable));
+        return DMIN(bank, sink_bh_unassigned_dynamical_mass(P[i], P[i].Mass));
     }
 #endif
     return bank;
@@ -517,7 +512,10 @@ void spawn_sink_wind_feedback(void)
 #else
         TreeReconstructFlag = 1; // otherwise just wipe and rebuild the tree next chance you get - more expensive but more accurate
 #endif
-        if(ThisTask == 0) {printf(" ..Sink-Spawn Event: %d particles spawned \n", MPI_n_particles_split);}
+        if(ThisTask == 0) {
+            printf(" ..Sink-Spawn Event: %d particles spawned \n", MPI_n_particles_split);
+            fflush(stdout);
+        }
     }
 
     /* rearrange_particle_sequence -must- be called immediately after this routine! */
@@ -842,6 +840,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {mass_of_new_particle = total_mass_in_winds/(double) n_particles_split;}} // ejecta will have the gas mass resolution except the last batch which will lower masses
 #endif
     printf("Task %d wants to create %g mass in wind with %d new particles each of mass %g \n .. splitting sink %d using hydro element %d\n", ThisTask,total_mass_in_winds, n_particles_split, mass_of_new_particle, i, dummy_cell_i_to_clone);
+    fflush(stdout);
 
     /* the spawned wind elements are gas, taking a slot in both P[] and CellP[] at the same index, so
        both capacities have to hold them */

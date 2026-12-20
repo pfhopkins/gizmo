@@ -672,7 +672,8 @@ void init(void)
             P[i].do_gas_search_this_timestep = 1;
 #endif 
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
-            if(RestartFlag != 1) {P[i].Sink_AccretionDeficit = 0;}
+            /* HDF5 snapshot reads restore the deficit, defaulting to zero on older files. */
+            if(RestartFlag != 1 && !snapshot_reads_sink_accretion_deficit()) {P[i].Sink_AccretionDeficit = 0;}
 #endif
         }
 #endif

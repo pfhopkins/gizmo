@@ -98,6 +98,11 @@ static void stella_stars_check(void)
 }
 #endif
 
+bool snapshot_reads_sink_accretion_deficit()
+{
+    return All.ICFormat == 3 && (RestartFlag == 2 || RestartFlag == 4);
+}
+
 void read_ic(char *fname)
 {
     long i; int num_files, rest_files, ngroups, gr, filenr, primaryTask, lastTask, groupTaskIterator;
@@ -838,6 +843,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_SINKMASSALPHA:
 #ifdef SINK_ALPHADISK_ACCRETION
             for(n = 0; n < pc; n++) {P[offset + n].Sink_Mass_Reservoir = *fp++;}
+#endif
+            break;
+
+        case IO_SINK_ACCRETION_DEFICIT:
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+            for(n = 0; n < pc; n++) {P[offset + n].Sink_AccretionDeficit = *fp++;}
 #endif
             break;
 
@@ -1786,6 +1797,7 @@ int read_file(char *fname, int readTask, int lastTask)
 
 
             if(blocknr == IO_SPAWNED_EJECTA_ORIGIN && All.ICFormat != 3) {continue;}
+            if(blocknr == IO_SINK_ACCRETION_DEFICIT && !snapshot_reads_sink_accretion_deficit()) {continue;}
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
             if(blocknr == IO_PHOTOIONIZED) {continue;} /* output only: the first solve marks the cells */
 #endif
@@ -1909,6 +1921,7 @@ int read_file(char *fname, int readTask, int lastTask)
             int printed_legacy_alias = 0;   /* limit the legacy-name notice below to one line per block */
             int printed_missing_stress = 0; /* and the missing-stress warning */
             int printed_missing_cbe_gas = 0;
+            int printed_missing_sink_deficit = 0;
 
             bytes_per_blockelement = get_bytes_per_blockelement(blocknr, 1);
             id_bytes_in_file = sizeof(MyIDType); /* binary IDs may be narrower than MyIDType: set from the record length below */
@@ -2172,6 +2185,11 @@ int read_file(char *fname, int readTask, int lastTask)
                                         {
                                             printf("WARNING: the snapshot has no '%s' block for particle type %d: this evolved solid state of these elements restarts from zero, not from its evolved value.\n", buf, type);
                                             printed_missing_stress = 1;
+                                        }
+                                        if(blocknr == IO_SINK_ACCRETION_DEFICIT && ThisTask == readTask && !printed_missing_sink_deficit)
+                                        {
+                                            printf("WARNING: snapshot has no '%s' block; stochastic sink accretion deficits restart from zero.\n", buf);
+                                            printed_missing_sink_deficit = 1;
                                         }
                                         if(RestartFlag == 2 && blocknr == IO_CBE_GAS_MOMENTS && ThisTask == readTask && !printed_missing_cbe_gas)
                                         {

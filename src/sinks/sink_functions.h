@@ -35,6 +35,23 @@ static bool sink_gas_is_available_for_accretion(const Particle& neighbor, MyIDTy
 #endif
 }
 
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+template<typename Particle>
+KOKKOS_INLINE_FUNCTION
+static double sink_bh_unassigned_dynamical_mass(const Particle& sink, double dynamical_mass)
+{
+#if defined(SINK_SWALLOWGAS) || defined(SINK_GRAVCAPTURE_GAS)
+    dynamical_mass -= sink.Sink_Mass;
+#ifdef SINK_ALPHADISK_ACCRETION
+    dynamical_mass -= sink.Sink_Mass_Reservoir;
+#endif
+#else
+    (void)sink;
+#endif
+    return DMAX(0., dynamical_mass);
+}
+#endif
+
 template<typename Particle, typename Cell = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
 static double sink_vesc_gpu(const Particle& kp_j,
