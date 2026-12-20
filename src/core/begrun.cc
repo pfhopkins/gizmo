@@ -49,6 +49,24 @@
 
 void report_parameters_a_restart_cannot_change(const void *from_file);
 
+enum RestartNeighborParameter {
+    RESTART_GAS_NEIGHBORS = 1, RESTART_AGS_NEIGHBORS = 2,
+    RESTART_GAS_NEIGHBOR_TOLERANCE = 4, RESTART_AGS_NEIGHBOR_TOLERANCE = 8
+};
+static int RestartNeighborParametersFromFile = 0;
+
+static void validate_restart_neighbor_settings(double target, double tolerance, const char *name)
+{
+    if(target >= KERNEL_NMIN && target <= KERNEL_NMAX && tolerance > 0 && tolerance <= 0.1 * target) {return;}
+    char reason[256];
+    snprintf(reason, sizeof(reason), "Invalid binary-restart %s=%.17g, tolerance=%.17g on rank %d. "
+             "Expected target in [%d, %d] and positive tolerance no greater than 0.1 times target.",
+             name, target, tolerance, ThisTask, KERNEL_NMIN, KERNEL_NMAX);
+    gizmo_request_controlled_stop(1, reason, __FILE__, __LINE__, __func__);
+}
+
+
+
 void begrun(void)
 {
   struct global_data_all_processes all;
@@ -649,12 +667,66 @@ void begrun(void)
       All.DarkEnergyConstantW = all.DarkEnergyConstantW;
 #endif
 
-      All.MaxNumNgbDeviation = all.MaxNumNgbDeviation;
-#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-      /* Allow the tolerance over the number of neighbours to vary during the run:
-        If it was initially set to a very strict value, convergence in ngb-iteration may at some point fail */
-      All.AGS_MaxNumNgbDeviation = all.AGS_MaxNumNgbDeviation;
+      MPI_Bcast(&RestartNeighborParametersFromFile, 1, MPI_INT, 0, MPI_COMM_WORLD);
+      const double restart_gas_neighbors = All.DesNumNgb;
+      if(RestartNeighborParametersFromFile & RESTART_GAS_NEIGHBORS) {All.DesNumNgb = all.DesNumNgb;}
+#ifdef DEVELOPER_MODE
+      if(RestartNeighborParametersFromFile & RESTART_GAS_NEIGHBOR_TOLERANCE) {
+#else
+      if(RestartNeighborParametersFromFile & RESTART_GAS_NEIGHBORS) {
 #endif
+          All.MaxNumNgbDeviation = all.MaxNumNgbDeviation;
+      }
+      if(ThisTask == 0) {
+          printf("Binary restart DesNumNgb=%g (checkpoint %g, %s); tolerance=%g.\n", All.DesNumNgb,
+                 restart_gas_neighbors, (RestartNeighborParametersFromFile & RESTART_GAS_NEIGHBORS)
+                 ? "explicit parameter" : "retained checkpoint target", All.MaxNumNgbDeviation);
+          fflush(stdout);
+      }
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+      const double restart_ags_neighbors = All.AGS_DesNumNgb;
+      if(RestartNeighborParametersFromFile & RESTART_AGS_NEIGHBORS) {All.AGS_DesNumNgb = all.AGS_DesNumNgb;}
+#ifdef DEVELOPER_MODE
+      if(RestartNeighborParametersFromFile & RESTART_AGS_NEIGHBOR_TOLERANCE) {
+#else
+      if(RestartNeighborParametersFromFile & RESTART_AGS_NEIGHBORS) {
+#endif
+          All.AGS_MaxNumNgbDeviation = all.AGS_MaxNumNgbDeviation;
+      }
+      if(ThisTask == 0) {
+          printf("Binary restart AGS_DesNumNgb=%g (checkpoint %g, %s); tolerance=%g.\n", All.AGS_DesNumNgb,
+                 restart_ags_neighbors, (RestartNeighborParametersFromFile & RESTART_AGS_NEIGHBORS)
+                 ? "explicit parameter" : "retained checkpoint target", All.AGS_MaxNumNgbDeviation);
+          fflush(stdout);
+      }
+#endif
+
+      validate_restart_neighbor_settings(All.DesNumNgb, All.MaxNumNgbDeviation, "DesNumNgb");
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+      validate_restart_neighbor_settings(All.AGS_DesNumNgb, All.AGS_MaxNumNgbDeviation, "AGS_DesNumNgb");
+#endif
+
+      const double local_neighbors[] = {All.DesNumNgb, All.MaxNumNgbDeviation,
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+                                        All.AGS_DesNumNgb, All.AGS_MaxNumNgbDeviation
+#endif
+      };
+      const char *neighbor_names[] = {"DesNumNgb", "MaxNumNgbDeviation",
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+                                      "AGS_DesNumNgb", "AGS_MaxNumNgbDeviation"
+#endif
+      };
+      double root_neighbors[sizeof(local_neighbors) / sizeof(local_neighbors[0])];
+      if(ThisTask == 0) {memcpy(root_neighbors, local_neighbors, sizeof(local_neighbors));}
+      MPI_Bcast(root_neighbors, sizeof(root_neighbors) / sizeof(root_neighbors[0]), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+      for(size_t i = 0; i < sizeof(root_neighbors) / sizeof(root_neighbors[0]); i++) {
+          if(local_neighbors[i] == root_neighbors[i]) {continue;}
+          char reason[256];
+          snprintf(reason, sizeof(reason), "Binary restart %s=%.17g on rank %d differs from rank 0 value %.17g.",
+                   neighbor_names[i], local_neighbors[i], ThisTask, root_neighbors[i]);
+          gizmo_request_controlled_stop(1, reason, __FILE__, __LINE__, __func__);
+      }
+      gizmo_exit_bad_stop_if_requested("begrun:restart_neighbor_settings");
 
       if(All.ComovingIntegrationOn==0) {set_softenings();}
 
@@ -1372,6 +1444,12 @@ static int NParametersFromFile = 0;   /* kind: 0 floating point, 1 integer, 2 te
 
 static void note_parameter_from_file(const char *name, void *address, int kind)
 {
+    if(address == &All.DesNumNgb) {RestartNeighborParametersFromFile |= RESTART_GAS_NEIGHBORS;}
+    if(address == &All.MaxNumNgbDeviation) {RestartNeighborParametersFromFile |= RESTART_GAS_NEIGHBOR_TOLERANCE;}
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+    if(address == &All.AGS_DesNumNgb) {RestartNeighborParametersFromFile |= RESTART_AGS_NEIGHBORS;}
+    if(address == &All.AGS_MaxNumNgbDeviation) {RestartNeighborParametersFromFile |= RESTART_AGS_NEIGHBOR_TOLERANCE;}
+#endif
     if(NParametersFromFile >= PARAMETERS_FROM_FILE_MAX) {return;}
     char *base = (char *) &All, *end = base + sizeof(All), *p = (char *) address;
     if(p < base || p >= end) {return;}
@@ -3756,6 +3834,12 @@ void read_parameter_file(char *fname)
 #ifdef KETJU_REGULARIZATION
                 if(ketju_param_default(tag[i])) {continue;}
 #endif
+#ifdef DEVELOPER_MODE
+                if(RestartFlag == 1 && strcmp(tag[i], "MaxNumNgbDeviation") == 0) {continue;}
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+                if(RestartFlag == 1 && strcmp(tag[i], "AGS_MaxNumNgbDeviation") == 0) {continue;}
+#endif
+#endif
                 printf("ERROR. I miss a required value for tag '%s' (or alternate name '%s') in parameter file '%s'.\n", tag[i], alternate_tag[i], fname);
                 errorFlag = 1;
             }
@@ -4081,32 +4165,35 @@ void read_parameter_file(char *fname)
         if(ThisTask==0) {printf("Divergence-Cleaning Damping Parameter DivBcleanHyperbolicSigma must be >0.5 and <2");} endrun(1);
     }
 #endif
-    if((All.MaxNumNgbDeviation<=0)||(All.MaxNumNgbDeviation>0.1*All.DesNumNgb))
-    {
-        if(ThisTask==0) {printf("MaxNumNgbDeviation must be >0 and <0.1*DesNumNgb \n");} endrun(1);
-    }
-    if(!isnan(All.DesNumNgb))
-    {
-        if((All.DesNumNgb<KERNEL_NMIN)||(All.DesNumNgb>KERNEL_NMAX))
+    /* A binary continuation checks the effective targets and tolerances
+     * after reading its checkpoint, not against unrelated input defaults. */
+    if(RestartFlag != 1) {
+        if((All.MaxNumNgbDeviation<=0)||(All.MaxNumNgbDeviation>0.1*All.DesNumNgb))
         {
-            if(ThisTask==0) {printf("For the kernel chosen, proper sampling and stability requires DesNumNgb must be >%d and <%d \n",KERNEL_NMIN,KERNEL_NMAX);} endrun(1);
+            if(ThisTask==0) {printf("MaxNumNgbDeviation must be >0 and <0.1*DesNumNgb \n");} endrun(1);
         }
-    }
+        if(!isnan(All.DesNumNgb))
+        {
+            if((All.DesNumNgb<KERNEL_NMIN)||(All.DesNumNgb>KERNEL_NMAX))
+            {
+                if(ThisTask==0) {printf("For the kernel chosen, proper sampling and stability requires DesNumNgb must be >%d and <%d \n",KERNEL_NMIN,KERNEL_NMAX);} endrun(1);
+            }
+        }
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-    if((All.AGS_MaxNumNgbDeviation<=0)||(All.AGS_MaxNumNgbDeviation>0.1*All.AGS_DesNumNgb))
-    {
-        if(ThisTask==0) {printf("AGS_MaxNumNgbDeviation must be >0 and <0.1*AGS_DesNumNgb \n");} endrun(1);
-    }
-    if(!isnan(All.AGS_DesNumNgb))
-    {
-        if((All.AGS_DesNumNgb<KERNEL_NMIN)||(All.AGS_DesNumNgb>KERNEL_NMAX))
+        if((All.AGS_MaxNumNgbDeviation<=0)||(All.AGS_MaxNumNgbDeviation>0.1*All.AGS_DesNumNgb))
         {
-            if(ThisTask==0) {printf("For the kernel chosen, proper sampling and stability requires AGS_DesNumNgb must be >%d and <%d \n",KERNEL_NMIN,KERNEL_NMAX);} endrun(1);
+            if(ThisTask==0) {printf("AGS_MaxNumNgbDeviation must be >0 and <0.1*AGS_DesNumNgb \n");} endrun(1);
         }
+        if(!isnan(All.AGS_DesNumNgb))
+        {
+            if((All.AGS_DesNumNgb<KERNEL_NMIN)||(All.AGS_DesNumNgb>KERNEL_NMAX))
+            {
+                if(ThisTask==0) {printf("For the kernel chosen, proper sampling and stability requires AGS_DesNumNgb must be >%d and <%d \n",KERNEL_NMIN,KERNEL_NMAX);} endrun(1);
+            }
 
-    }
+        }
 #endif
-
+    }
 
     if(All.NumFilesWrittenInParallel < 1 || All.NumFilesWrittenInParallel > NTask)
     {
