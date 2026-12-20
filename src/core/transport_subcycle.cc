@@ -840,9 +840,7 @@ static int transport_substep_ghost_unpack_device(const int *d_slots, const char 
 #else
 static int transport_substep_generic_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-#ifdef COSMIC_RAY_FLUID
     if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
-#endif
     if(g_transport_substep_flush_failed || hydro_substep_dev_cache_is_cells_active()
        || transport_substep_kick_hbm_is_active()) {return 0;}
     return transport_substep_generic_ghost_pack_device(d_slots, d_buf, n, rb);
@@ -850,9 +848,7 @@ static int transport_substep_generic_pack_device_guarded(const int *d_slots, cha
 static int transport_substep_generic_unpack_device_guarded(const int *d_slots, const char *d_buf, int n,
                                                            size_t rb, const int *h_slots, int class_id)
 {
-#ifdef COSMIC_RAY_FLUID
     if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
-#endif
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     if(hydro_substep_dev_cache_is_cells_active() || transport_substep_kick_hbm_is_active()) {return 0;}
     return transport_substep_generic_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
@@ -878,18 +874,14 @@ static void transport_gradient_ghost_unpack(int index, const char *src)
 }
 static int transport_gradient_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-#ifdef COSMIC_RAY_FLUID
     if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
-#endif
     if(g_transport_substep_flush_failed) {return 0;}
     return transport_gradient_ghost_pack_device(d_slots, d_buf, n, rb);
 }
 static int transport_gradient_unpack_device_guarded(const int *d_slots, const char *d_buf, int n,
                                                     size_t rb, const int *h_slots, int class_id)
 {
-#ifdef COSMIC_RAY_FLUID
     if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
-#endif
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     return transport_gradient_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
 }

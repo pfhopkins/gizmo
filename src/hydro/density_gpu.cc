@@ -4921,6 +4921,33 @@ int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf,
     return 1;
 }
 
+/* Launch-only runtime error check for unfenced stream-ordered kernels:
+ * avoids touching the __managed__ device sentinel while kernels are in flight
+ * (safe on CUDA concurrentManagedAccess == 0). */
+static inline int tsub_check_launch_error_unfenced(const char *tag, int n)
+{
+#if defined(__CUDACC__)
+    cudaError_t err = cudaGetLastError();
+    if(err != cudaSuccess) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), "%s: CUDA launch error (N=%d): %s", tag, n, cudaGetErrorString(err));
+        gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+#elif defined(__HIPCC__)
+    hipError_t err = hipGetLastError();
+    if(err != hipSuccess) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), "%s: HIP launch error (N=%d): %s", tag, n, hipGetErrorString(err));
+        gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+#else
+    (void)tag; (void)n;
+#endif
+    return 0;
+}
+
 int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                                   const int * /*h_slots*/, int /*class_id*/)
 {
@@ -4947,8 +4974,8 @@ int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char
             });
         /* Stream-ordered on DefaultExecutionSpace: callers record gx_plan_recv_slot_record /
          * gx_plan_recv_reader_record to protect d_buf reuse, and downstream GPU consumers execute
-         * on the same default stream (OTH-06 S1). */
-        if(gizmo_gpu_check_last_error("tsub_ghost_unpack_dev", n, 0)) {return 1;}
+         * on the same default stream (OTH-06 S1). Launch-only check avoids __managed__ read in flight. */
+        if(tsub_check_launch_error_unfenced("tsub_ghost_unpack_dev", n)) {return 1;}
     } catch(...) {
         try { Kokkos::fence("tsub_ghost_unpack_dev_recover"); }
         catch(...) {
@@ -5034,8 +5061,8 @@ int transport_gradient_ghost_unpack_device(const int *d_slots, const char *d_buf
             });
         /* Stream-ordered on DefaultExecutionSpace: callers record gx_plan_recv_slot_record /
          * gx_plan_recv_reader_record to protect d_buf reuse, and downstream GPU consumers execute
-         * on the same default stream (OTH-06 S1). */
-        if(gizmo_gpu_check_last_error("tsub_grad_unpack_dev", n, 0)) {return 1;}
+         * on the same default stream (OTH-06 S1). Launch-only check avoids __managed__ read in flight. */
+        if(tsub_check_launch_error_unfenced("tsub_grad_unpack_dev", n)) {return 1;}
     } catch(...) {
         try { Kokkos::fence("tsub_grad_unpack_dev_recover"); }
         catch(...) {
