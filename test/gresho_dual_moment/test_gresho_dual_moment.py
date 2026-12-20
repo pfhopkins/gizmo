@@ -1,15 +1,16 @@
-"""2D Gresho-Chan vortex dual-moment closure test (default MFM, closed MFM, closed MFV).
+"""2D Gresho-Chan vortex dual-moment closure regression test (default MFM, closed MFM, closed MFV).
 
-Verifies the three core physical results on deterministic equilibrated 2D glasses
-at 64^2 and 128^2:
+Fast, self-contained pytest regression guard on deterministic 2D damped-repulsion
+pseudo-glasses (64^2 and 128^2, normalized 2D cubic-spline kernel area estimates)
+verifying three core physical behaviors:
   1. Closed MFV with mesh steering converges cleanly, reduces effective numerical
-     viscosity by >5x relative to default MFM at 128^2, and preserves glass spacing
-     with zero particle pairing.
+     viscosity by >5x relative to default MFM at 128^2, and preserves regular
+     particle spacing with zero particle pairing.
   2. Default MFM stays ordered (no pairing) via its unclosed-face repulsive force
      at the cost of high numerical dissipation.
   3. Closed MFM removes dissipation before pairing onset (t = 0.2, gamma = 2) but
-     develops shear-driven pairing inside the sheared ring (r in [0.2, 0.4]) by
-     t = 1.0 (gamma = 10) because it lacks mesh regularization.
+     develops shear-driven kinematic pairing inside the sheared ring (r in [0.2, 0.4])
+     by t = 1.0 (gamma = 10) because it lacks mesh regularization.
 """
 from __future__ import annotations
 

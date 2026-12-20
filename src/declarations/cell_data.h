@@ -103,7 +103,7 @@ extern struct gas_cell_data
     MyDouble Volume_Pred;           /*!< drifted/predicted cell volume at current evaluation time */
     MyDouble Volume_Target;         /*!< normalized kernel/PU target cell volume (sum_i Volume_Target == V_box) for pairwise volume-error diffusion */
     MyDouble dVolume;               /*!< pairwise-exchanged swept cell volume increment across active/inactive timestep bins */
-    MyDouble DtVolume;              /*!< swept face-volume rate dV/dt = sum_j A_ij . (v_eff_ij - v_i) from the meshless faces */
+    MyDouble DtVolume;              /*!< pairwise-antisymmetric swept face-volume rate dV/dt = -sum_j A_ij . v_eff_ij */
 #endif
     
 #ifdef HYDRO_VOLUME_CORRECTIONS

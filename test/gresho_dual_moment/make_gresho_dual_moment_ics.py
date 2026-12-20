@@ -1,8 +1,10 @@
-"""Deterministic equilibrated 2D glass and Gresho-Chan vortex IC generator.
+"""Deterministic 2D pseudo-glass and Gresho-Chan vortex IC generator.
 
-Builds a fixed-seed periodic 2D glass on [0, 1)^2 via damped short-range pairwise
-relaxation and initializes the exact 2D Gresho-Chan vortex (P_0 = 5, rho = 1,
-gamma = 1.4, centered at (0.5, 0.5)) with kernel-calibrated masses.
+Builds a fast, self-contained periodic 2D pseudo-glass on [0, 1)^2 from a
+jittered lattice via 45 damped short-range repulsive sweeps in NumPy/SciPy and
+initializes the exact 2D Gresho-Chan vortex (P_0 = 5, rho = 1, gamma = 1.4,
+centered at (0.5, 0.5)) with masses calibrated to normalized 2D cubic-spline
+kernel area estimates.
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ P0 = 5.0
 
 
 def make_periodic_glass_2d(nx: int, seed: int = 42, n_iter: int = 45) -> np.ndarray:
-    """Deterministic equilibrated 2D periodic glass on [0, 1)^2 with N = nx^2 cells."""
+    """Deterministic 2D periodic pseudo-glass (jittered lattice + damped repulsive sweeps) on [0, 1)^2 with N = nx^2 cells."""
     dx = 1.0 / nx
     rng = np.random.default_rng(seed)
     g = (np.arange(nx) + 0.5) * dx

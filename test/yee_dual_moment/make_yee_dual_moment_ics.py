@@ -1,9 +1,11 @@
-"""Deterministic equilibrated 3D glass and Yee isentropic vortex IC generator.
+"""Deterministic 3D pseudo-glass and Yee isentropic vortex IC generator.
 
-Builds a fixed-seed periodic 3D glass on [0, 10)^2 x [0, 2.5) via damped
-short-range pairwise relaxation and initializes the exact 3D Yee isentropic
-vortex (beta = 5, gamma = 1.4, centered at (5, 5)) with masses calibrated to
-local Voronoi/kernel cell volumes.
+Builds a fast, self-contained periodic 3D pseudo-glass on [0, 10)^2 x [0, 2.5)
+from a jittered lattice via 35 damped short-range repulsive sweeps in NumPy/SciPy
+and initializes the exact 3D Yee isentropic vortex (beta = 5, gamma = 1.4,
+centered at (5, 5)) with masses calibrated to normalized cubic-spline kernel
+cell-volume estimates (distinct from the GIZMO-relaxed glasses used in full
+convergence studies).
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ BOX = np.array([10.0, 10.0, 2.5], dtype=np.float64)
 
 
 def make_periodic_glass_3d(nx: int, box: np.ndarray = BOX, seed: int = 42, n_iter: int = 35) -> np.ndarray:
-    """Deterministic equilibrated 3D periodic glass with N = nx * nx * (nx // 4) cells."""
+    """Deterministic 3D periodic pseudo-glass (jittered lattice + damped repulsive sweeps) with N = nx * nx * (nx // 4) cells."""
     nz = max(4, int(round(nx * box[2] / box[0])))
     dx = box[0] / nx
     rng = np.random.default_rng(seed)

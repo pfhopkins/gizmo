@@ -5772,6 +5772,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 local.Gradients.Velocity = kc[ii].Gradients.Velocity;
                 local.NV_T = kc[ii].NV_T;
                 local.TimeBin = kp[ii].TimeBin;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+                local.Volume_Target = kc[ii].Volume_Target;
+#endif
 #ifdef MAGNETIC
                 local.BPred = kc[ii].Bfield();
                 local.Gradients.B = kc[ii].Gradients.B;
@@ -6503,6 +6506,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             local.Gradients.Velocity = kc[ii].Gradients.Velocity;
             local.NV_T = kc[ii].NV_T;
             local.TimeBin = kp[ii].TimeBin;
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+            local.Volume_Target = kc[ii].Volume_Target;
+#endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
             local.CBE_Rad_dt_face=get_particle_timestep_in_physical(ii,kp);
             for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {

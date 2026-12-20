@@ -1,9 +1,12 @@
-"""3D Yee isentropic vortex dual-moment closure convergence test (MFV).
+"""3D Yee isentropic vortex dual-moment closure regression test (MFV).
 
+Fast, self-contained pytest regression guard on a deterministic 3D damped-repulsion
+pseudo-glass (CourantFac = 0.3, normalized cubic-spline kernel volume estimates).
 Verifies that dual-moment closed MFV with mesh steering (HYDRO_DUAL_MOMENT_CLOSURE=1,
-HYDRO_EXPLICIT_SWEPT_VOLUME, HYDRO_FIX_MESH_MOTION=6) achieves second-order L1(rho)
-convergence from 32^3 to 64^3 on a deterministic equilibrated 3D glass, maintains
-uniform glass spacing without pairing, and outperforms default MFV by a wide margin.
+HYDRO_EXPLICIT_SWEPT_VOLUME, HYDRO_PARTITION_UNITY_IMPROVE_FD, HYDRO_FIX_MESH_MOTION=6)
+achieves second-order L1(rho) convergence from 32^3 to 64^3, maintains regular
+particle spacing without pairing, conserves total swept volume, and outperforms
+default MFV.
 """
 from __future__ import annotations
 

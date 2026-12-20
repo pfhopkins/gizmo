@@ -295,7 +295,8 @@ void face_closure_projection_calc(void)
 #ifdef HYDRO_DUAL_MOMENT_CLOSURE
     /* =========================================================================
      * STEP 1: Preconditioned Conjugate Gradient Hodge projection for 0th-order
-     *         exact closure: L * phi = R0  =>  sum_j A_ij = 0 to ~1e-12!
+     *         face closure: L * phi = R0 (default squared-norm tol 1e-9,
+     *         relative residual <= 3.2e-5; or local damped Jacobi under =2).
      * ========================================================================= */
     {
         // Warm-start phi_acc from previous step's FaceClosurePhi!
@@ -486,7 +487,7 @@ void face_closure_projection_calc(void)
 
     /* =========================================================================
      * STEP 2: Update closed edge_A and apply box-compatible 3x3 affine matrix G
-     *         so sum_i sum_j A_ij (x) (-0.5 * dp_ij) == -V_box * I!
+     *         so sum_i sum_j A_ij (x) (-0.5 * dp_ij) == -V_glob * I!
      * ========================================================================= */
     double B_loc[9] = {0}, B_glob[9] = {0};
     double V_loc = 0.0, V_glob = 0.0;

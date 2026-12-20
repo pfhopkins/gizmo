@@ -5,13 +5,15 @@
  * runner (cellcorrections + gradients + hydro_force all on the runner). Pair body
  * `hydro_accumulate_neighbor` is reused verbatim from
  * hydro/hydro_functions.h — physics unchanged. The j-side write block
- * (P[j].wakeup atomic-max, MFV CellP[j].dMass atomic-add, NeedToWakeup_flag
- * store) all happen at the end of that helper.
+ * (P[j].wakeup atomic-max, MFV CellP[j].dMass and HYDRO_EXPLICIT_SWEPT_VOLUME
+ * CellP[j].dVolume atomic-adds, NeedToWakeup_flag store) all happen at the end
+ * of that helper.
  *
  * Ghost writeback (Mode A imported-ghost path): runner's snapshot-diff
- * bundle handles wakeup + MFV dMass reverse-comm via PARTICLE_MAX(wakeup)
- * + GAS_ADD(dMass) declared in hydro_force_loop.cc. Pre-zero of ghost-region
- * P[j].wakeup + CellP[j].dMass happens in `ghost_writeback_begin` (ghost
+ * bundle handles wakeup + MFV dMass / swept-volume dVolume reverse-comm via
+ * PARTICLE_MAX(wakeup) + GAS_ADD(dMass) + GAS_ADD(dVolume) declared in
+ * hydro_force_loop.cc. Pre-zero of ghost-region P[j].wakeup + CellP[j].dMass /
+ * dVolume happens in `ghost_writeback_begin` (ghost
  * region only — home-rank zeroing stays in hydro_force_initial_operations_
  * preloop). Mode B path uses request-driven peer-to-peer routing; j-writes
  * land on the j-owning rank directly inside its local pair_kernel — no
@@ -165,9 +167,11 @@ struct HydroForceSpec
     static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback       = true;
     static constexpr bool           uses_ghost_write_detector  = true;
-#if !defined(HYDRO_MESHLESS_FINITE_VOLUME)
-    /* Under MFM, CellP[j] is strictly read-only and P[j] is only written for
-     * wakeup via P_write; MFV atomic-adds CellP[j].dMass and keeps live storage.
+#if !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+    /* Under MFM without HYDRO_EXPLICIT_SWEPT_VOLUME, CellP[j] is strictly
+     * read-only and P[j] is only written for wakeup via P_write; MFV and
+     * HYDRO_EXPLICIT_SWEPT_VOLUME atomic-add CellP[j].dMass / dVolume across
+     * unequal timestep bins and must keep live storage.
      * P[] fields read by HydroForceSpec are unchanged since grad_iter=0, so reuse
      * the corridor's HBM P[] slice when its freshness tuple matches and stream CellP[] only. */
     static constexpr bool                mode_a_hbm_ro_mirror    = true;

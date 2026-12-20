@@ -157,7 +157,7 @@ void hydro_core_meshless_compute_pair(
 #endif
         /* Pairwise-symmetric orientation & magnitude guard across severe shock/contact jumps:
          * never allow Hodge projection to flip a face's orientation (A_new . A_orig <= 0) or
-         * amplify a tiny outer-kernel pair by > 3x across a 10^3 density jump! Because A_ji = -A_ij,
+         * amplify a tiny outer-kernel pair by > 2.5x across a 10^3 density jump! Because A_ji = -A_ij,
          * both A_new . A_orig and |A_new| / |A_orig| are 100% symmetric between (i,j) and (j,i),
          * preserving exact pairwise conservation while staying 100% inactive on smooth flows! */
         double A_new_norm = sqrt(Face_Area_Vec.norm_sq());
