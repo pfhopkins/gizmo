@@ -348,7 +348,7 @@ void ml_engine_self_test_autodiff(double &max_grad_err, double &max_hess_err);
 
 constexpr int ML_MAX_OPERATORS           = 16;
 constexpr int ML_MAX_SLOTS_PER_OP        = 16;
-constexpr int ML_MAX_SLOTS_TOTAL         = 48;
+constexpr int ML_MAX_SLOTS_TOTAL         = 64; /* 48 Deep Orbit + 16 ML_SUPERSTEP; HBM pools sized strictly by registered S */
 constexpr int ML_MAX_LAYERS              = 8;
 constexpr int ML_MAX_WIDTH               = 64;
 constexpr int ML_MAX_ONLINE_WIDTH        = 32;
@@ -514,6 +514,19 @@ struct MlOperatorSpec
     MlGateSpec gate;
 };
 
+/* Return the deterministic layer-aux offset (start of optional user-defined trailing aux payload). */
+KOKKOS_INLINE_FUNCTION
+static uint32_t ml_arch_user_aux_offset(const MlArchSpec &arch)
+{
+    uint32_t a_off = 0;
+    for(int l = 0; l < arch.n_layers && l < ML_MAX_LAYERS; l++) {
+        if(arch.layers[l].kind == ML_LAYER_AFFINE_NORM) {
+            a_off += (uint32_t)(2 * arch.layers[l].in_dim);
+        }
+    }
+    return a_off;
+}
+
 /* Compute deterministic parameter & auxiliary offsets and validate an MlArchSpec.
  * Returns true iff the architecture satisfies all dimension, layer, head, and capacity invariants. */
 KOKKOS_INLINE_FUNCTION
@@ -570,7 +583,8 @@ static bool ml_arch_finalize(MlArchSpec &arch, bool allow_export_capacity = fals
 
     if(cur_dim != arch.raw_out_dim) {return false;}
     if(!allow_export_capacity && max_w > ML_MAX_ONLINE_WIDTH) {return false;}
-    if(p_off > max_params || a_off > (uint32_t)ML_MAX_AUX_PER_MODEL) {return false;}
+    const uint32_t final_n_aux = (arch.n_aux > a_off) ? arch.n_aux : a_off;
+    if(p_off > max_params || final_n_aux > (uint32_t)ML_MAX_AUX_PER_MODEL) {return false;}
 
     if(arch.head_kind == ML_HEAD_CONSERVATIVE_POTENTIAL) {
         if(arch.in_dim != 3 || arch.raw_out_dim != 1) {return false;}
@@ -582,7 +596,7 @@ static bool ml_arch_finalize(MlArchSpec &arch, bool allow_export_capacity = fals
 
     arch.max_width = max_w;
     arch.n_params  = p_off;
-    arch.n_aux     = a_off;
+    arch.n_aux     = final_n_aux;
     return true;
 }
 

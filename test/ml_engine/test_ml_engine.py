@@ -110,18 +110,22 @@ int main(int argc, char **argv)
         int id_nan = ml_engine_register_operator(op_nan, false);
         MlOperatorSpec op_c = op_b;
         snprintf(op_c.name, sizeof(op_c.name), "compact_cap_op");
-        op_c.n_slots = 16; /* 16 + 16 + 16 == 48 == ML_MAX_SLOTS_TOTAL */
+        op_c.n_slots = 16; /* 16 + 16 + 16 = 48 */
         int id_c = ml_engine_register_operator(op_c, false);
+        MlOperatorSpec op_d = op_b;
+        snprintf(op_d.name, sizeof(op_d.name), "superstep_cap_op");
+        op_d.n_slots = 16; /* 16 + 16 + 16 + 16 == 64 == ML_MAX_SLOTS_TOTAL */
+        int id_d = ml_engine_register_operator(op_d, false);
         MlOperatorSpec op_over = op_b;
         snprintf(op_over.name, sizeof(op_over.name), "slot_overflow");
-        op_over.n_slots = 1; /* 16 + 16 + 16 + 1 > 48 -> must reject */
+        op_over.n_slots = 1; /* ML_MAX_SLOTS_TOTAL + 1 -> must reject */
         int id_over = ml_engine_register_operator(op_over, false);
         MlOperatorSpec op_intmax = op_b;
         snprintf(op_intmax.name, sizeof(op_intmax.name), "slot_intmax");
         op_intmax.n_slots = 2147483647; /* INT_MAX overflow -> must reject */
         int id_intmax = ml_engine_register_operator(op_intmax, false);
-        bool reg_ok = (id_a == 0 && id_b == 1 && id_c == 2 && id_bad1 == -1 && id_dup == -1 &&
-                       id_over == -1 && id_intmax == -1 && id_nan == -1 && ml_engine_num_operators() == 3);
+        bool reg_ok = (id_a == 0 && id_b == 1 && id_c == 2 && id_d == 3 && id_bad1 == -1 && id_dup == -1 &&
+                       id_over == -1 && id_intmax == -1 && id_nan == -1 && ml_engine_num_operators() == 4);
         ml_engine_reset_registry();
         printf("AUTODIFF max_grad_err=%.3e max_hess_err=%.3e\n", g_err, h_err);
         printf("GENERIC_AUTODIFF ok=%d reg=%d g=%.3e h=%.3e pg=%.3e phys=%.3e\n",

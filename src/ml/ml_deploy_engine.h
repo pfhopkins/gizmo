@@ -27,6 +27,7 @@
 
 constexpr int      ML_DEPLOY_MAX_REGIONS            = 32;
 constexpr int      ML_DEPLOY_MAX_PROBE              = 16;
+constexpr int      ML_DEPLOY_MAX_COLLECTIVE_DOUBLES = 16;
 constexpr uint32_t ML_DEPLOY_DEFAULT_MAX_MEMBERS    = 8192u;
 constexpr uint32_t ML_DEPLOY_DEFAULT_SNAPSHOT_BYTES = 1024u * 1024u;
 constexpr uint32_t ML_DEPLOY_DEFAULT_SCRATCH_BYTES  = 1024u * 1024u;
@@ -137,6 +138,7 @@ struct MlDeployGatePolicy
     uint32_t max_snapshot_bytes    = ML_DEPLOY_DEFAULT_SNAPSHOT_BYTES;
     uint32_t max_scratch_bytes     = ML_DEPLOY_DEFAULT_SCRATCH_BYTES;
     uint32_t max_deferred_ops      = ML_DEPLOY_DEFAULT_DEFERRED_CAP;
+    int      default_multi_step    = 0;
 };
 
 /* Canonical replicated transaction descriptor verified across all ranks at vote and poll boundaries. */
@@ -235,6 +237,26 @@ struct MlDeployAdapter
      *    entries queued on error; returning false latches a fatal recovery fault. */
     bool (*drain_deferred_writes)(void *ctx) = nullptr;
 
+    /* Optional 3-stage MPI-free collective finalization protocol (invoked identically in BOTH
+     * ml_deploy_shadow_step_raw() and ml_deploy_global_vote() when registered; capability bits
+     * are hashed into ml_deploy_finalize_registry()). Zero-member ranks participate with n_local == 0. */
+    bool (*reduce_scratch_moments)(void *ctx, const MlParticleKey *keys, int n_local,
+                                   const void *scratch_buf, size_t scratch_bytes,
+                                   double *out_local_sums, int *out_n_dbls,
+                                   const void *fg_exec) = nullptr;
+
+    bool (*apply_collective_projection)(void *ctx, const MlParticleKey *keys, int n_local,
+                                        const double *global_sums, int n_dbls,
+                                        void *scratch_buf, size_t scratch_bytes,
+                                        double *out_post_local_sums, int *out_post_n_dbls,
+                                        const void *fg_exec) = nullptr;
+
+    bool (*finalize_post_metrics)(void *ctx, const MlParticleKey *keys, int n_local,
+                                  const double *post_global_sums, int post_n_dbls,
+                                  const void *scratch_buf, size_t scratch_bytes,
+                                  MlDeployProposalReport &inout_report,
+                                  const void *fg_exec) = nullptr;
+
     /* Optional notification when a region enters FALLBACK_AND_RETRAIN. */
     void (*on_retrain_requested)(void *ctx, int region_id, uint64_t reason_mask) = nullptr;
 };
@@ -311,6 +333,12 @@ inline bool ml_deploy_write_fence_hit_and_signal(const MlParticleKey &key, uint6
 {
     if(g_ml_deploy_active_open_windows == 0) {return false;}
     return ml_deploy_write_fence_hit_and_signal_slow(key, interrupt_reason, out_hit_region_id);
+}
+bool ml_deploy_is_key_fenced_slow(const MlParticleKey &key);
+inline bool ml_deploy_is_key_fenced(const MlParticleKey &key)
+{
+    if(g_ml_deploy_active_open_windows == 0) {return false;}
+    return ml_deploy_is_key_fenced_slow(key);
 }
 void ml_deploy_signal_interrupt(int region_id, uint64_t interrupt_reason);
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

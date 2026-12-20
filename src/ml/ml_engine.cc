@@ -3616,11 +3616,12 @@ bool ml_engine_self_test_s05_dataplane(MPI_Comm comm)
     ml_engine_release_generic_pools();
     ml_engine_reset_registry();
 
-    /* 1. Verify worst-case memory budget <= 64 MiB device (48 slots = 62.5 MiB) & <= 2 MiB pinned host */
+    /* 1. Verify worst-case memory budget <= 96 MiB device (64 slots = ~83 MiB; live HBM scales strictly with S)
+     *    & <= 4 MiB pinned host */
     MlMemoryBudget worst{};
     ml_engine_compute_worst_case_budget(worst);
-    int ok = (worst.device_bytes > 0 && worst.device_bytes <= 64ULL * 1024ULL * 1024ULL &&
-              worst.pinned_host_bytes > 0 && worst.pinned_host_bytes <= 2048ULL * 1024ULL) ? 1 : 0;
+    int ok = (worst.device_bytes > 0 && worst.device_bytes <= 96ULL * 1024ULL * 1024ULL &&
+              worst.pinned_host_bytes > 0 && worst.pinned_host_bytes <= 4096ULL * 1024ULL) ? 1 : 0;
     if(!all_ok_reduce(ok)) {return false;}
 
     /* 2. Register 2 distinct operators sharing the data plane (WITHOUT preallocating pools yet: cold-start test!) */
@@ -6279,20 +6280,58 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
     MlOperatorSpec sp{};
     ml_engine_get_operator_spec(id, sp);
 
+    /* Second operator: pure-dense conservative potential with trailing user aux payload (n_aux = 64). */
+    MlOperatorSpec op_aux = op;
+    snprintf(op_aux.name, sizeof(op_aux.name), "s07_gml2_daux");
+    op_aux.arch.n_aux = 64u;
+    const int id_aux = ml_engine_register_operator(op_aux, false);
+    MlOperatorSpec sp_aux{};
+    if(id_aux < 0 || !ml_engine_get_operator_spec(id_aux, sp_aux) ||
+       sp_aux.arch.n_aux != 64u || ml_arch_user_aux_offset(sp_aux.arch) != 0u) {ok = 0;}
+
     std::vector<double> p0(sp.arch.n_params), m0(sp.arch.n_params), v0(sp.arch.n_params);
     for(uint32_t i = 0; i < sp.arch.n_params; i++) {
         p0[i] = 0.2 + 0.005 * (double)i;
         m0[i] = 0.003 * (double)(i + 1);
         v0[i] = 0.007 * (double)(i + 1);
     }
+    std::vector<double> aux64(64u, 0.0);
+    for(uint32_t i = 0; i < 64u; i++) {aux64[i] = -3.25 + 0.125 * (double)i + 1.0e-7 * (double)(i * i);}
     MlModelMeta mm{};
     mm.phi_scale = 1.5; mm.ood_max_norm = 3.0; mm.valid = 1;
     for(int d = 0; d < 3; d++) {mm.in_min[d] = -2.0; mm.in_max[d] = 2.0; mm.A_coord[d][d] = 1.0;}
     if(my_rank == 0) {
         if(!ml_engine_stage_publish_candidate(id, 0, 42ULL, 0ULL, 300ULL, mm, nullptr,
                                               p0.data(), m0.data(), v0.data(), sp.arch.n_params, 137u)) {ok = 0;}
+        if(!ml_engine_stage_publish_candidate(id_aux, 0, 43ULL, 0ULL, 300ULL, mm, aux64.data(),
+                                              p0.data(), nullptr, nullptr, 0u, 0u)) {ok = 0;}
     }
-    if(ml_engine_collective_publish(comm, 300ULL) != 1) {ok = 0;}
+    if(ml_engine_collective_publish(comm, 300ULL) != 2) {ok = 0;}
+
+    /* Capture pre-restart conservative potential + force for bit-identical round-trip check. */
+    const ExecSpace fg_s07_pre;
+    double pre_out_aux[4] = {0, 0, 0, 0};
+    {
+        MlModelLease lpre{};
+        if(!ml_engine_acquire_lease(id_aux, 0, 110ULL, lpre, false)) {ok = 0;}
+        else {
+            ml_arena::DeviceBuf1D<double>  q_in, q_out;
+            ml_arena::DeviceBuf1D<uint8_t> q_ood;
+            q_in.ensure(3, "ml_s07_pre_in_d", "ml_s07_pre_in_h", 16);
+            q_out.ensure(4, "ml_s07_pre_out_d", "ml_s07_pre_out_h", 16);
+            q_ood.ensure(1, "ml_s07_pre_ood_d", "ml_s07_pre_ood_h", 16);
+            q_in.h(0) = 0.25; q_in.h(1) = -0.35; q_in.h(2) = 0.15;
+            q_in.copy_to_device(fg_s07_pre, 3);
+            if(!ml_engine_eval_batch_device_raw(lpre, q_in.d.data(), q_out.d.data(), q_ood.d.data(), 1, &fg_s07_pre)) {ok = 0;}
+            q_out.copy_to_host(fg_s07_pre, 4);
+            q_ood.copy_to_host(fg_s07_pre, 1);
+            fg_s07_pre.fence();
+            if(q_ood.h(0) != 1u) {ok = 0;}
+            for(int k = 0; k < 4; k++) {pre_out_aux[k] = q_out.h(k);}
+            q_in.release(); q_out.release(); q_ood.release();
+            if(!ml_engine_release_lease_raw(lpre, &fg_s07_pre)) {ok = 0;}
+        }
+    }
 
     char gml2_path[64];
     snprintf(gml2_path, sizeof(gml2_path), "gml2_test_rank%d.bin", my_rank);
@@ -6343,6 +6382,36 @@ bool ml_engine_self_test_s07_gates_and_gml2(MPI_Comm comm)
             q_in.release(); q_out.release(); q_ood.release();
         }
         if(!ml_engine_release_lease_raw(lease, &fg_s07)) {ok = 0;}
+    }
+    /* Verify dense-aux (n_aux = 64) GML2 restore: bit-identical aux[0..63] AND bit-identical force! */
+    {
+        MlModelLease laux{};
+        if(!ml_engine_acquire_lease(id_aux, 0, 112ULL, laux, false)) {ok = 0;}
+        else {
+            if(laux.arch.n_aux != 64u || !laux.host_aux) {ok = 0;}
+            else {
+                for(uint32_t k = 0; k < 64u; k++) {
+                    if(memcmp(&laux.host_aux[k], &aux64[k], sizeof(double)) != 0) {ok = 0; break;}
+                }
+            }
+            ml_arena::DeviceBuf1D<double>  q_in, q_out;
+            ml_arena::DeviceBuf1D<uint8_t> q_ood;
+            q_in.ensure(3, "ml_s07_pst_in_d", "ml_s07_pst_in_h", 16);
+            q_out.ensure(4, "ml_s07_pst_out_d", "ml_s07_pst_out_h", 16);
+            q_ood.ensure(1, "ml_s07_pst_ood_d", "ml_s07_pst_ood_h", 16);
+            q_in.h(0) = 0.25; q_in.h(1) = -0.35; q_in.h(2) = 0.15;
+            q_in.copy_to_device(fg_s07, 3);
+            if(!ml_engine_eval_batch_device_raw(laux, q_in.d.data(), q_out.d.data(), q_ood.d.data(), 1, &fg_s07)) {ok = 0;}
+            q_out.copy_to_host(fg_s07, 4);
+            q_ood.copy_to_host(fg_s07, 1);
+            fg_s07.fence();
+            if(q_ood.h(0) != 1u) {ok = 0;}
+            for(int k = 0; k < 4; k++) {
+                if(memcmp(&q_out.h(k), &pre_out_aux[k], sizeof(double)) != 0) {ok = 0; break;}
+            }
+            q_in.release(); q_out.release(); q_ood.release();
+            if(!ml_engine_release_lease_raw(laux, &fg_s07)) {ok = 0;}
+        }
     }
     if(!all_ok(ok)) {return false;}
 

@@ -8,6 +8,9 @@
 
 #include "ml_engine.h"
 #include "ml_deploy_engine.h"
+#ifdef ML_SUPERSTEP
+#include "ml_superstep.h"
+#endif
 
 /* Minimal GIZMO symbol stubs for standalone unit-test builds (-DGIZMO_ML_STANDALONE_TEST). */
 int ThisTask = 0;
@@ -24,7 +27,10 @@ int main(int argc, char **argv)
     Kokkos::initialize(argc, argv);
 
     ml_engine_init();
-    const bool ok = ml_deploy_self_test_all(MPI_COMM_WORLD);
+    bool ok = ml_deploy_self_test_all(MPI_COMM_WORLD);
+#ifdef ML_SUPERSTEP
+    if(ok) {ok = ml_superstep_self_test_all(MPI_COMM_WORLD);}
+#endif
     ml_engine_finalize();
 
     Kokkos::finalize();
