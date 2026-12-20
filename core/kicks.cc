@@ -208,6 +208,40 @@ void apply_long_range_kick(integertime tstart, integertime tend, int mode)
 #endif
 
 
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE)
+/* MFV kicks consistent with the mass they apply (mfv_kick_conserved). Not with the energy-entropy switch: mass delivered
+   to an inactive cell dilutes its u (do_the_kick), but whether the switch fires is decided only at the cell's next active
+   kick, and the entropy form then adds no energy for the mass flux, so the dilution would cool the cold,
+   gravity-dominated cells the switch exists to protect. Undoing it would need the cell's mass at its last active kick,
+   a stored field, so those builds keep the primitive kick. */
+#define MFV_KICK_CONSERVED
+#endif
+#ifdef MFV_KICK_CONSERVED
+/* MFV hydro kick consistent with the mass the kick applies. The hydro pass converts its flux sums into dv/dt and du/dt
+   for a cell of mass m_p, velocity v_p and internal energy u_p whose mass changes at DtMass, but the kicks apply the
+   budget dMass, which differs from DtMass*dt: nothing moves at the first opening kick, later opening kicks apply a budget
+   booked with the previous step, and inactive cells receive mass from neighbours on shorter steps. Applying the specific
+   rates gives that difference the cell's own u, creating or destroying thermal energy. Here the rates are turned back
+   into fluxes with (m_p, v_p, u_p) and applied in the frame of the cell's velocity: the momentum change and the thermal
+   energy (that of m_ref plus what the fluxes brought) are divided by the cell's present mass m_new. The mass difference
+   keeps the cell's velocity; dropping its momentum too would conserve energy and momentum exactly, but would make the
+   result frame dependent.
+   (m_p, v_p, u_p) is the predicted state, which is what the hydro pass used until the closing kick resets it: exact at
+   closing kicks and at the first opening kick, the post-closing-kick state at later opening kicks. m_ref is the mass
+   before this kick's update; mass delivered while the cell was inactive carries no thermal energy (do_the_kick dilutes u).
+   Returns the momentum change (code units) and the specific internal energy before gravity work. */
+static void mfv_kick_conserved(int i, double m_ref, double m_new, double dt, double du_rate, Vec3<double> &dp_hydro, double &u_hydro)
+{
+    const double m_p = P[i].Mass, u_p = CellP[i].InternalEnergyPred, fm_dt = CellP[i].DtMass * dt;
+    const Vec3<double> v_p = CellP[i].VelPred / All.cf_atime, dv_p = v_p - P[i].Vel / All.cf_atime, acc = CellP[i].HydroAccel; /* physical */
+    const Vec3<double> q = acc * (m_p * dt) + dv_p * fm_dt; /* momentum change in the cell's frame */
+    const double e_th = m_ref * CellP[i].InternalEnergy + fm_dt * (u_p + 0.5 * dv_p.norm_sq())
+                      + m_p * dt * (du_rate + dot(dv_p, acc)) - 0.5 * q.norm_sq() / m_new;
+    dp_hydro = q * All.cf_atime; u_hydro = e_th / m_new;
+}
+#endif
+
+
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode, bool regular_closing_kick)
 {
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
@@ -218,9 +252,16 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
     mass_old = mass_pred = mass_new = P[i].Mass;    
     
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#ifdef MFV_KICK_CONSERVED
+    double kick_mass_ref = -1; /* reference mass of the conserved kick (mfv_kick_conserved); <= 0: none, use the primitive kick */
+    bool kick_conserved = false; Vec3<double> kick_dp_hydro = {};
+#endif
     /* need to do the slightly more complicated update scheme to maintain exact mass conservation */
     if(P[i].Type==0)
     {
+#ifdef MFV_KICK_CONSERVED
+        kick_mass_ref = CellP[i].MassTrue;
+#endif
         if(CellP[i].dMass != 0) //ent_old = CellP[i].InternalEnergy; for(j=0;j<3;j++) v_old[j] = P[i].Vel[j];
         {
             double dMass=0; // fraction of delta_conserved to couple per kick step (each 'kick' is 1/2-timestep) // double dv[3], v_old[3], dMass, ent_old=0, d_inc = 0.5;
@@ -234,6 +275,15 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 
             /* load and update the particle masses : particle mass update here, from hydro fluxes */
             mass_old = CellP[i].MassTrue; mass_pred = P[i].Mass; mass_new = mass_old + dMass; CellP[i].MassTrue = mass_new; // UNITS: remember all time derivatives (DtX, dX) are in -physical- units; as are mass, entropy/internal energy, but -not- velocity //
+#ifdef MFV_KICK_CONSERVED
+            {   /* mass delivered while the cell is inactive brings no thermal energy: its next active kick adds what its fluxes brought */
+                bool dilute = !TimeBinActive[P[i].TimeBin] && (mass_old > 0) && (mass_new > 0);
+#ifdef BOX_BND_PARTICLES
+                if(P[i].ID == 0) {dilute = false;} /* frozen boundary cell */
+#endif
+                if(dilute) {CellP[i].InternalEnergy *= mass_old / mass_new;}
+            }
+#endif
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
             if(mass_old > 0 && mass_new > 0 && CellP[i].Density_ExplicitInt > 0) {CellP[i].Density_ExplicitInt *= mass_new / mass_old;} /* the exchanged mass changes the density at fixed volume; -rho div(v) is applied below */
 #endif
@@ -332,6 +382,20 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
                 dEnt = CellP[i].InternalEnergy + CellP[i].DtInternalEnergy * dt_hydrokick; /* gravity term not included here, as it makes this unstable */
             }
 #endif // closes ENERGY_ENTROPY_SWITCH_IS_ACTIVE
+#ifdef MFV_KICK_CONSERVED
+#ifdef BOX_BND_PARTICLES
+            if(P[i].ID == 0) {kick_mass_ref = -1;} /* frozen boundary cell: primitive kick */
+#endif
+            if(kick_mass_ref > 0 && CellP[i].MassTrue > 0 && P[i].Mass > 0)
+            {
+                double du_rate = CellP[i].DtInternalEnergy, du_grav = dEnt_Gravity, u_hydro;
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+                if(CellP[i].CoolingIsOperatorSplitThisTimestep==0) {du_rate = du_grav = 0;} /* the cooling step applies DtInternalEnergy */
+#endif
+                mfv_kick_conserved(i, kick_mass_ref, CellP[i].MassTrue, dt_hydrokick, du_rate, kick_dp_hydro, u_hydro);
+                dEnt = u_hydro + du_grav; kick_conserved = true;
+            }
+#endif
             
 #if defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) && !defined(FREEZE_HYDRO_FULL) /* frozen gas keeps its density */
             CellP[i].Density_ExplicitInt *= exp(-DMIN(1.5,DMAX(-1.5,P[i].Particle_DivVel*All.cf_a2inv * dt_hydrokick))); /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
@@ -382,6 +446,9 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         if(P[i].Type==0)
         {
             dp += P[i].GravAccel * (mass_pred * dt_gravkick);
+#ifdef MFV_KICK_CONSERVED
+            if(kick_conserved) {dp += kick_dp_hydro * (mass_new / CellP[i].MassTrue);} else /* P[i].Vel takes dp/mass_new below */
+#endif
             dp += CellP[i].HydroAccel * (mass_pred * All.cf_atime * dt_hydrokick); // convert to code units
 #ifdef TURB_DRIVING
             dp += CellP[i].TurbAccel * (mass_pred * dt_gravkick);

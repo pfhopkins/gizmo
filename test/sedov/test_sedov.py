@@ -4,6 +4,8 @@ Compares radial profiles of the blast wave against the analytic Sedov solution.
 The exact solution file has columns: radius, temperature, density, radial_velocity.
 """
 
+from os import chdir, getcwd
+from os.path import isfile
 import pytest
 import numpy as np
 from scipy.interpolate import interp1d
@@ -16,10 +18,12 @@ from gizmo.test import (
     assert_energy_conserved,
     build_and_run_test,
     default_mpi_ranks,
+    download_test_files,
     flush_colorbar,
     assert_final_time,
     get_final_snapshot,
     default_omp_threads,
+    variant_output_dir,
 )
 
 
@@ -39,6 +43,32 @@ def plot_sedov_density_slice(coords, rho, output_dir="."):
     plt.close(fig)
 
 
+# MFV energy check, merging on: kicks that applied the mass budget with the cell's own u and v created 7e-3 of the blast
+# energy here (first order in the step) and merges discarded the merged pairs' centre-of-mass kinetic energy (-2.8e-3);
+# with both fixed, about 2e-4 remains.
+MFV_ENERGY_TOL = 1e-3
+# per case: extra Config flags, parameter overrides, energy-conservation tolerance. The MFV case runs a 32^3 cut-out of
+# the same glass (make_sedov_small_ics.py), to stay cheap; it has the same blast energy and exact solution.
+CASES = [
+    pytest.param((), None, 0.1, id="mfm"),
+    pytest.param(("HYDRO_MESHLESS_FINITE_VOLUME",), {"InitCondFile": "sedov_small_ics"}, MFV_ENERGY_TOL, id="mfv_small"),
+]
+
+
+def generate_small_ics(test_name, ic_name):
+    """Cut the small ICs out of the downloaded glass (once)."""
+    if isfile(f"test/{test_name}/{ic_name}.hdf5"):
+        return
+    from make_sedov_small_ics import make_sedov_small_ics
+    cwd = getcwd()
+    chdir(f"test/{test_name}/")
+    try:
+        download_test_files(test_name)
+        make_sedov_small_ics(f"{test_name}_ics.hdf5", f"{ic_name}.hdf5")
+    finally:
+        chdir(cwd)
+
+
 # Sedov is the control for the wakeup kick-reversal work: a strong adiabatic shock generates many hydro
 # wakeups, but with no sinks, spawning or merging the reversal never fires, so it conserves here and any
 # candidate mitigation must leave the L1 error against the exact Sedov-Taylor solution untouched.
@@ -46,11 +76,15 @@ def plot_sedov_density_slice(coords, rho, output_dir="."):
     "num_mpi_ranks,num_omp_threads",
     [(default_mpi_ranks(), default_omp_threads())],
 )
-def test_sedov(num_mpi_ranks, num_omp_threads):
+@pytest.mark.parametrize("extra_config_flags,param_overrides,energy_tol", CASES)
+def test_sedov(num_mpi_ranks, num_omp_threads, extra_config_flags, param_overrides, energy_tol):
     test_name = "sedov"
-    build_and_run_test(test_name, num_mpi_ranks, num_omp_threads)
+    if param_overrides:
+        generate_small_ics(test_name, param_overrides["InitCondFile"])
+    build_and_run_test(test_name, num_mpi_ranks, num_omp_threads, extra_config_flags, param_overrides=param_overrides)
+    plot_dir = variant_output_dir(test_name, extra_config_flags) if extra_config_flags else f"test/{test_name}"
 
-    final_snap = get_final_snapshot(test_name)
+    final_snap = get_final_snapshot(test_name, extra_config_flags)
     assert_final_time(final_snap, test_name)
 
     # Load simulation data
@@ -80,7 +114,7 @@ def test_sedov(num_mpi_ranks, num_omp_threads):
     rho_exact_interp = interp1d(r_exact, rho_exact, bounds_error=False, fill_value="extrapolate")(r_centers)
     vr_exact_interp = interp1d(r_exact, vr_exact, bounds_error=False, fill_value="extrapolate")(r_centers)
 
-    plot_sedov_density_slice(coords, rho_sim, output_dir=f"test/{test_name}")
+    plot_sedov_density_slice(coords, rho_sim, output_dir=plot_dir)
 
     # Plot comparison
     for label, binned, exact_vals in [
@@ -93,7 +127,7 @@ def test_sedov(num_mpi_ranks, num_omp_threads):
         plt.xlabel("r")
         plt.ylabel(label)
         plt.legend()
-        plt.savefig(f"test/{test_name}/{label}.png")
+        plt.savefig(f"{plot_dir}/{label}.png")
         plt.close()
 
     # Check that the binned density profile roughly matches the exact solution
@@ -107,4 +141,5 @@ def test_sedov(num_mpi_ranks, num_omp_threads):
 
     # Energy conservation: Sedov deposits its blast energy in the ICs with no source afterwards, so the
     # total must be constant. Checked separately, since a failure shows up in the profile only indirectly.
-    assert_energy_conserved(test_name, tol=0.1)
+    e_ratio = assert_energy_conserved(test_name, extra_config_flags, tol=energy_tol)
+    print(f"sedov[{extra_config_flags}]: E_final/E_initial - 1 = {e_ratio - 1:.3e}")
