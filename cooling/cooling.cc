@@ -627,6 +627,141 @@ double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_e
 }
 
 
+/* Inverse of ThermalProperties: the internal energy [code units] at which the cell's temperature is temp_target, searched
+   for from u_guess. Returns a negative number if temp_target cannot be bracketed. */
+static double internal_energy_at_temperature(double temp_target, double u_guess, int target, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double rho = cell[target].Density * All.cf_a3inv;
+    auto residual = [&](double ln_u) {double mu=1, ne=1, nH0=0, nHp=0, nHe0=0, nHep=0, nHepp=0;
+        return log(ThermalProperties(exp(ln_u), rho, target, &mu, &ne, &nH0, &nHp, &nHe0, &nHep, &nHepp, pp, cell) / temp_target);};
+    double x_a = log(u_guess), f_a = residual(x_a), x_b = x_a, f_b = f_a; int iter = 0;
+    if(!isfinite(f_a)) {return -1;}
+    while(f_a * f_b > 0) /* T is nearly proportional to u: step past the target, further each time it is missed */
+    {
+        if(++iter > MAXITER) {return -1;}
+        x_a = x_b; f_a = f_b;
+        x_b -= 1.5 * f_b + ((f_b > 0) ? 0.1 : -0.1) * iter;
+        f_b = residual(x_b);
+        if(!isfinite(f_b)) {return -1;}
+    }
+    if(f_b == 0) {return exp(x_b);}
+    return exp(brent_rootfind(residual, x_a, x_b, f_a, f_b, 0., 1.e-6, MAXITER).x);
+}
+
+
+#if defined(INITIALIZE_EQM_COOLING)
+/* Internal energy [code units] at which the cell's heating and cooling balance: the first equilibrium met from u_guess,
+   moving the way the gas heats or cools there. Terms the rate function integrates over a timestep use that of pp[target].
+   cell[target] must be a private copy: it is left with the dust temperature, electron abundance and scratch fields of
+   the solution. Returns a negative number if no equilibrium is bracketed. */
+static double thermal_equilibrium_internal_energy(double u_guess, int target, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double rho = cell[target].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS, u_min = All.MinEgySpec * UNIT_SPECEGY_IN_CGS;
+    double ne_guess = cell[target].Ne, ne_eval = ne_guess;
+#ifdef RT_INFRARED
+    const double Tdust_entry = cell[target].Dust_Temperature; /* each trial energy enters the dust solve from the same temperature, as in DoCooling */
+#endif
+    auto net_heating = [&](double ln_u) {
+#ifdef RT_INFRARED
+        cell[target].Dust_Temperature = Tdust_entry;
+#endif
+        return CoolingRateFromU(exp(ln_u), rho, ne_guess, &ne_eval, target, pp, cell);};
+    const double x_min = (u_min > 0) ? log(u_min) : -MAX_REAL_NUMBER;
+    double x_a = DMAX(log(u_guess * UNIT_SPECEGY_IN_CGS), x_min), q_a = net_heating(x_a), x_b = x_a, q_b = q_a, step = 0.05; int iter = 0;
+    if(!isfinite(q_a)) {return -1;}
+    while(q_a * q_b > 0) /* short steps, so that the bracket holds the nearest equilibrium and no other */
+    {
+        if(q_b < 0 && x_b <= x_min) {x_a = x_b; q_b = 0; break;} /* still cooling at the energy floor: start there */
+        if(++iter > 4*MAXITER) {return -1;}
+        x_a = x_b; q_a = q_b;
+        x_b = DMAX(x_a + ((q_a > 0) ? step : -step), x_min); step = DMIN(1.1 * step, 0.4);
+        q_b = net_heating(x_b);
+        if(!isfinite(q_b)) {return -1;}
+    }
+    double x = x_b;
+    if(q_b != 0) {x = brent_rootfind(net_heating, x_a, x_b, q_a, q_b, 0., 1.e-5, MAXITER).x;}
+    net_heating(x); /* leave the cell with the dust temperature and electron abundance of the solution */
+    cell[target].Ne = ne_eval;
+    return exp(x) / UNIT_SPECEGY_IN_CGS;
+}
+#endif
+
+
+/* Thermal state of gas read from initial conditions, set once after the first density, gravity and gradient pass, which
+   give the densities, shielding columns and radiation fields it depends on. With INITIALIZE_EQM_COOLING every cell
+   starts in thermal equilibrium, searched for from its IC or InitGasTemp energy. Otherwise InitGasTemp > 0 becomes the
+   actual temperature: the energy read_ic derives from it assumes a mean molecular weight and adiabatic index this
+   build's chemistry need not share. Returns 1 if energies were changed (pressure gradients are then stale), else 0. */
+int cooling_set_initial_thermal_state(void)
+{
+#if defined(INITIALIZE_EQM_COOLING)
+    const int eqm = 1;
+#else
+    const int eqm = 0;
+    if(All.InitGasTemp <= 0) {return 0;}
+#endif
+    if(All.TotN_gas == 0) {return 0;}
+    double stats[4] = {0, 0, 0, 0}, t_range[2] = {MAX_REAL_NUMBER, 0}; /* mass, mass*T before, mass*T after, cells left unchanged; lowest and highest T */
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        double stats_thread[4] = {0, 0, 0, 0}, t_range_thread[2] = {MAX_REAL_NUMBER, 0};
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic,64)
+#endif
+        for(int i = 0; i < N_gas; i++)
+        {
+            if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+            struct particle_data p = P[i]; struct gas_cell_data c = CellP[i]; /* private copies for the solve */
+            double u = -1, temp_before = CellP[i].Temperature;
+            if(eqm)
+            {
+#if defined(INITIALIZE_EQM_COOLING)
+#ifndef COOLING_OPERATOR_SPLIT
+                c.CoolingIsOperatorSplitThisTimestep = 1; /* leaves the hydro work out of the rate */
+#endif
+                p.TimeBin = 1; /* shortest timestep: terms integrated over the step (dust-radiation exchange, non-equilibrium ionization) reduce to their rates */
+#ifdef WAKEUP
+                p.dt_step = GET_INTEGERTIME_FROM_TIMEBIN(p.TimeBin); /* the step the timestep functions read with WAKEUP */
+#endif
+                u = thermal_equilibrium_internal_energy(c.InternalEnergy, 0, &p, &c);
+#endif
+            } else {u = internal_energy_at_temperature(All.InitGasTemp, c.InternalEnergy, 0, &p, &c);}
+            if(u > 0)
+            {
+                CellP[i].InternalEnergy = CellP[i].InternalEnergyPred = DMAX(u, All.MinEgySpec);
+#if defined(INITIALIZE_EQM_COOLING)
+                CellP[i].Ne = c.Ne;
+#ifdef RT_INFRARED
+                CellP[i].Dust_Temperature = c.Dust_Temperature;
+#endif
+#endif
+                set_eos_pressure(i, P, CellP);
+            } else {stats_thread[3] += 1;}
+            stats_thread[0] += P[i].Mass; stats_thread[1] += P[i].Mass * temp_before; stats_thread[2] += P[i].Mass * CellP[i].Temperature;
+            t_range_thread[0] = DMIN(t_range_thread[0], CellP[i].Temperature); t_range_thread[1] = DMAX(t_range_thread[1], CellP[i].Temperature);
+        }
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+        {for(int k = 0; k < 4; k++) {stats[k] += stats_thread[k];} t_range[0] = DMIN(t_range[0], t_range_thread[0]); t_range[1] = DMAX(t_range[1], t_range_thread[1]);}
+    }
+    double stats_global[4], t_min, t_max;
+    MPI_Allreduce(stats, stats_global, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&t_range[0], &t_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD); MPI_Allreduce(&t_range[1], &t_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    if(ThisTask == 0)
+    {
+        if(eqm) {printf("Initial thermal state: gas set to thermal equilibrium (INITIALIZE_EQM_COOLING); the energies from the ICs or InitGasTemp were only the starting guess.\n");}
+        else {printf("Initial thermal state: gas set to InitGasTemp=%g K.\n", All.InitGasTemp);}
+        printf(" ..mass-weighted mean temperature %g K (was %g K), range %g - %g K\n", stats_global[2]/stats_global[0], stats_global[1]/stats_global[0], t_min, t_max);
+        if(stats_global[3] > 0) {PRINT_WARNING("Initial thermal state: no solution found for %g cells, left at their initial energies", stats_global[3]);}
+        fflush(stdout);
+    }
+    return 1;
+}
+
+
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */

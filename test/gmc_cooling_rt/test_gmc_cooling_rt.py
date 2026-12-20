@@ -60,10 +60,10 @@ def _load_gmc_data(f):
         }
 
 
-# Reference from the cold neutral start (InitGasTemp 100), regenerated 2026-12 with the pre-2024 MFM face-weight
-# limiter: urad_FUV is 2.2-3.5x and T 1.2-1.5x the previous reference (2026-12b) across the n_H bins. Four rank/thread
-# layouts agree with it to 1.7%. Versioned so older checkouts keep their reference.
-BENCHMARK = "gmc_cooling_rt_exact_2026-12c.hdf5"
+# Reference from gas started in thermal equilibrium (INITIALIZE_EQM_COOLING, the default for this setup). The previous
+# reference (2026-12c) started the gas at 61 K: this one's T is up to 6% higher below n_H ~ 50, and the other statistics
+# agree to 4%. Versioned so older checkouts keep their reference.
+BENCHMARK = "gmc_cooling_rt_exact_2026-12d.hdf5"
 
 
 def _render_combined_gmc_plots(test_dir):
@@ -252,3 +252,55 @@ def test_gmc_cooling_rt_decomposition_repeat_invariance():
             if not np.array_equal(A[f"PartType0/{key}"][:][ia], B[f"PartType0/{key}"][:][ib]):
                 differ.append(key)
     assert not differ, f"two runs at {nranks} ranks x {nthreads} threads differ in {differ}"
+
+
+def test_gmc_cooling_rt_initial_thermal_state():
+    """The thermal state a run starts from, read from the snapshot written at the start time. OUTPUT_COOLRATE writes
+    each cell's net cooling rate -du/dt there.
+    With INITIALIZE_EQM_COOLING_OFF every cell must be at InitGasTemp. The energy used to be set from InitGasTemp with a
+    fully molecular mean molecular weight and an adiabatic index of 5/3, for gas this chemistry starts atomic: 61 K for
+    InitGasTemp 100.
+    By default (INITIALIZE_EQM_COOLING, with the STARFORGE defaults and COOLING) the gas must start in thermal
+    equilibrium: |du/dt|/u a small fraction of what the same gas has at InitGasTemp, on the cold branch in the cloud
+    and on the warm branch in the diffuse gas around it."""
+    import os
+    import shutil
+    from gizmo.test import build_gizmo_for_test, download_test_files, run_test, parse_params
+    if os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
+        pytest.skip("compares two runs it makes itself")
+    name, nthreads = "gmc_cooling_rt", min(4, len(os.sched_getaffinity(0)))
+    variants = {"output_init_fixed_temp": ("OUTPUT_COOLRATE", "INITIALIZE_EQM_COOLING_OFF"), "output_init_eqm": ("OUTPUT_COOLRATE",)}
+    start = {}
+    cwd = os.getcwd()
+    for outdir, flags in variants.items():
+        build_gizmo_for_test(name, num_openmp_threads=nthreads, extra_config_flags=flags)
+        try:
+            os.chdir(f"test/{name}")
+            download_test_files(name, ())
+            get_cooling_tables()
+            shutil.rmtree(outdir, ignore_errors=True)
+            run_test(name, 1, nthreads, param_overrides={"OutputDir": outdir, "TimeMax": 1e-3, "TimeBetSnapshot": 1e-3})
+            with h5py.File(f"{outdir}/snapshot_000.hdf5", "r") as F:
+                order = np.argsort(F["PartType0/ParticleIDs"][:])
+                XH = 1 - F["PartType0/Metallicity"][:, 0] - F["PartType0/Metallicity"][:, 1]
+                start[outdir] = {
+                    "T": F["PartType0/Temperature"][:][order],
+                    "nH": (F["PartType0/Density"][:] * XH * (u.Msun / u.pc**3).to(c.m_p / u.cm**3))[order],
+                    "rate": np.abs(F["PartType0/CoolingRate"][:] / F["PartType0/InternalEnergy"][:])[order],
+                }
+            T_init = float(parse_params(f"{name}.params")["InitGasTemp"])
+        finally:
+            os.chdir(cwd)
+
+    fixed, eqm = start["output_init_fixed_temp"], start["output_init_eqm"]
+    print(f"InitGasTemp {T_init}: T in [{fixed['T'].min():.6g}, {fixed['T'].max():.6g}] K")
+    assert fixed["T"] == pytest.approx(T_init, rel=1e-3), "gas does not start at InitGasTemp"
+
+    cloud, diffuse = eqm["nH"] > 30, eqm["nH"] < 1
+    assert cloud.sum() > 1000 and diffuse.sum() > 1000
+    for label, sel in (("cloud", cloud), ("diffuse", diffuse)):
+        r_eqm, r_fixed = np.median(eqm["rate"][sel]), np.median(fixed["rate"][sel])
+        print(f"{label}: median T {np.median(eqm['T'][sel]):.5g} K, median |du/dt|/u {r_eqm:.3g} (at InitGasTemp: {r_fixed:.3g})")
+        assert r_eqm < 0.05 * r_fixed, f"{label} gas does not start in thermal equilibrium"
+    assert np.median(eqm["T"][cloud]) < 0.5 * T_init, "cloud gas is not on the cold branch"
+    assert np.median(eqm["T"][diffuse]) > 30 * T_init, "diffuse gas is not on the warm branch"

@@ -44,9 +44,12 @@ def _variant_label(extra_config_flags):
     return "+".join(extra_config_flags) if extra_config_flags else "baseline"
 
 
-# Regression reference, regenerated 2026-12 (2 ranks x 6 threads): three runs in two rank/thread layouts agree with it to
-# 4% in the innermost bin and 1.3% elsewhere, sink mass to 0.2%. Versioned so older checkouts keep their reference.
-BENCHMARK = "shu_M120_exact_2026-12.hdf5"
+# Regression reference from gas started in thermal equilibrium (INITIALIZE_EQM_COOLING, the default for this setup), made
+# with 6 ranks x 2 threads. Beyond 0.1 pc the envelope sits at 43 K, its balance with the interstellar radiation field. The
+# previous reference (2026-12) started at 12 K: it has 19 K there, and agrees to 5% inside 0.05 pc and to 0.1% in sink mass.
+# A run with 4 ranks x 2 threads agrees with this one to 6% (innermost bins), sink mass to 0.01%. Versioned so older
+# checkouts keep their reference.
+BENCHMARK = "shu_M120_exact_2026-12b.hdf5"
 
 
 def _load_shu_data(f):
@@ -145,6 +148,17 @@ def test_shu_M120(num_mpi_ranks, num_omp_threads, extra_config_flags):
     # Accumulate this variant and re-render combined comparison plots
     _variant_data[_variant_label(extra_config_flags)] = _load_shu_data(test_snap)
     _render_combined_shu_plots(test_dir)
+
+    # The gas starts in thermal equilibrium (INITIALIZE_EQM_COOLING). Above n_H = 1e6 collisions with the dust set its
+    # temperature, so the two start close (median T / T_dust 1.09). With the dust left out of the balance the gas started
+    # near 1000 K, 30 times the dust's.
+    with h5py.File(variant_output_dir(test_name, extra_config_flags) + "/snapshot_000.hdf5", "r") as F:
+        Z = F["PartType0/Metallicity"][:]
+        nH = F["PartType0/Density"][:] * (1 - Z[:, 0] - Z[:, 1]) * (u.Msun / u.pc**3 / u.M_p).to(u.cm**-3)
+        dense = nH > 1e6
+        t_ratio = np.median(F["PartType0/Temperature"][:][dense] / F["PartType0/Dust_Temperature"][:][dense])
+    assert dense.sum() > 1000 and 0.9 < t_ratio < 1.5, f"gas above n_H = 1e6 starts at {t_ratio:.2f} x its dust temperature"
+
     for name in test_stats:
         assert test_stats[name] == pytest.approx(benchmark_stats[name], rel=0.1), \
             f"{name}: max rel diff = {np.max(np.abs(test_stats[name] - benchmark_stats[name]) / np.abs(benchmark_stats[name] + 1e-300)):.3f}"
