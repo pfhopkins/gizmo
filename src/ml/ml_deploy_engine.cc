@@ -2780,7 +2780,7 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
 
         /* Direct saturation check: verify int64_t-widened doubling in apply_replicated_rejection_and_cooldown()
          * saturates cleanly at cooldown_max_steps (INT_MAX) without signed overflow (same-identity cooldown
-         * expiry and shadow reverification are exercised by the live Scenario 3 lifecycle above). */
+         * expiry and shadow reverification are exercised by Scenario 1e1 above). */
         {
             MlDeployRegionState sat_r{};
             sat_r.policy.max_consec_rejections = 1;

@@ -3167,9 +3167,10 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
     };
 
 #ifdef ML_NEURAL_POTENTIAL
-    /* Preserve per-slot training reservations across the classical attempt and any deferred
-     * cold-speculation fallback so at most one training request is staged per slot per step. */
-    bool step_slot_reserved[DO_MAX_PEAKS] = {false};
+    /* Track slots that actually staged/dispatched a training request across the classical attempt
+     * and any deferred cold-speculation fallback so at most one request is submitted per slot per
+     * step, while a below-floor classical ring touch never blocks a viable deferred submission. */
+    bool step_slot_staged[DO_MAX_PEAKS] = {false};
 #endif
     auto run_attempt_bins = [&](const std::vector<int> &attempt_bins) {
     for(size_t attempt = 0; attempt < attempt_bins.size(); attempt++) {
@@ -3864,11 +3865,11 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             g_neural_win_count++;
             Op0TrainStageBuf tb{};
             if(ThisTask == 0) {
-                for(int s = 0; s < DO_MAX_PEAKS; s++) {tb.slot_ring_touched[s] = step_slot_reserved[s];}
+                for(int s = 0; s < DO_MAX_PEAKS; s++) {tb.slot_ring_touched[s] = step_slot_staged[s];}
                 /* Reserve all accepted peak home/training/rescue slots BEFORE staging rejected
                  * speculative candidates so a throttled accepted peak's slot is never overwritten. */
                 bool accepted_reserved_slot[DO_MAX_PEAKS] = {false};
-                for(int s = 0; s < DO_MAX_PEAKS; s++) {accepted_reserved_slot[s] = step_slot_reserved[s];}
+                for(int s = 0; s < DO_MAX_PEAKS; s++) {accepted_reserved_slot[s] = step_slot_staged[s];}
                 for(int k = 0; k < n_slots; k++) {
                     const LearnedPeak &pk = g_peaks[k];
                     const int home_s = orig_home_slot[k];
@@ -3947,7 +3948,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     }
                 }
                 for(int s = 0; s < DO_MAX_PEAKS; s++) {
-                    if(accepted_reserved_slot[s] || tb.slot_ring_touched[s]) {step_slot_reserved[s] = true;}
+                    if(tb.need_train[s] != 0) {step_slot_staged[s] = true;}
                 }
                 spec_train_cands.clear();
             }
@@ -3991,7 +3992,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
             Op0TrainStageBuf tb{};
             g_neural_win_count++; /* rank-symmetric increment under broadcast has_spec_cands */
             if(ThisTask == 0) {
-                for(int s = 0; s < DO_MAX_PEAKS; s++) {tb.slot_ring_touched[s] = step_slot_reserved[s];}
+                for(int s = 0; s < DO_MAX_PEAKS; s++) {tb.slot_ring_touched[s] = step_slot_staged[s];}
                 for(int pass = 0; pass < 2; pass++) {
                     for(size_t ri = spec_train_cands.size(); ri > 0; ri--) {
                         const auto &sc = spec_train_cands[ri - 1];
@@ -4012,7 +4013,7 @@ void ml_deep_orbit_prepare_step(double dt_displacement)
                     }
                 }
                 for(int s = 0; s < DO_MAX_PEAKS; s++) {
-                    if(tb.slot_ring_touched[s]) {step_slot_reserved[s] = true;}
+                    if(tb.need_train[s] != 0) {step_slot_staged[s] = true;}
                 }
                 spec_train_cands.clear();
             }

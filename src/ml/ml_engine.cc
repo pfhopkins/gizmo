@@ -9049,8 +9049,9 @@ bool ml_engine_self_test_epoch1_split_step(MPI_Comm comm)
                     const double t0 = MPI_Wtime();
                     if(ml_engine_train_generic_quantum_device_impl(id_t, 0, 1, false, false, false, nullptr, true, 0, &tq) != ML_LAUNCH_OK) {
                         ok = 0; printf("EPOCH1_SPLIT_STEP FAIL coop timing q=%d launch\n", q);
+                    } else {
+                        best[q] = std::min(best[q], (MPI_Wtime() - t0) * 1.0e3);
                     }
-                    best[q] = std::min(best[q], (MPI_Wtime() - t0) * 1.0e3);
                 }
             }
             printf("EPOCH1_SPLIT_TIMING op=neural_potential_conservative_arch n_p=%u rows=%d smem=%d coop=%d lanes=%d teams=%d coop_launches=%lld "
