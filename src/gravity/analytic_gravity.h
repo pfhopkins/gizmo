@@ -30,6 +30,8 @@ void GravAccel_SpecialCustomNuclearZoomBoundaryConditions(void);
 void GravAccel_GMCTurbInit(void);
 void GravAccel_FilamentTurbInit(void);
 void GravAccel_Harmonic1D(void);
+void GravAccel_Kepler3D(void);
+void GravAccel_CuspQ3D(void);
 
 /* The analytic terms go onto an acceleration this gravity call has just rebuilt. One it kept (a walk skipped under
    ADAPTIVE_TREEFORCE_UPDATE, or a non-Hermite element in the Hermite re-evaluation) still carries them from its last
@@ -100,6 +102,12 @@ void add_analytic_gravitational_forces()
 #ifdef GRAVITY_ANALYTIC_HARMONIC
     GravAccel_Harmonic1D();               // 1D harmonic-oscillator confining potential (analytic CBE hot-equilibrium test)
 #endif
+#ifdef GRAVITY_ANALYTIC_3D_KEPLER
+    GravAccel_Kepler3D();                 // exact fixed 3D Kepler SMBH potential (GM=1, eps=0, Epoch 3 Rung 1a)
+#endif
+#ifdef GRAVITY_ANALYTIC_3D_CUSPQ
+    GravAccel_CuspQ3D();                  // fixed non-Keplerian 3D softened SMBH + Hernquist cusp + 5% oblate quadrupole (Epoch 3 Rung 1b)
+#endif
 }
 
 
@@ -142,6 +150,81 @@ void GravAccel_Harmonic1D()
     {
         int i = ActiveParticleList[ii]; if(!analytic_gravity_adds_to(i, ii)) {continue;}
         P[i].GravAccel[0] += -Omega2 * (P[i].Pos[0] - xc);
+    }
+#endif
+}
+
+/* Exact fixed 3D Kepler point-mass SMBH potential: Phi = -GM / r, a = -GM r / r^3
+ * with GM = 1.0, eps = 0.0 centered at origin (Epoch 3 Rung 1a shared force hook). */
+void GravAccel_Kepler3D()
+{
+#ifdef GRAVITY_ANALYTIC_3D_KEPLER
+    constexpr double GM = 1.0;
+    const int n_act = (int)ActiveParticleList.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_act >= 256)
+#endif
+    for(int ii = 0; ii < n_act; ii++)
+    {
+        const int i = ActiveParticleList[ii];
+        if(!analytic_gravity_adds_to(i, ii)) {continue;}
+        const Vec3<double> dp = P[i].Pos;
+        const double r2 = dp.norm_sq();
+        if(!(r2 > 1.0e-60)) {continue;}
+        const double r = sqrt(r2);
+        const double fac = -GM / (r2 * r);
+        P[i].GravAccel += dp * fac;
+#if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
+        P[i].Potential += -GM / r;
+#endif
+    }
+#endif
+}
+
+/* Fixed non-Keplerian 3D potential: softened SMBH (GM_bh=1, eps_bh=1e-3) + Hernquist cusp
+ * (GM_h=0.5, a_h=0.25) + smooth 5% oblate quadrupole (alpha_Q=0.05, r_q=5e-3) centered at origin.
+ * Produces genuine 3D apsidal & nodal precession with no closed-form analytic propagator (Epoch 3 Rung 1b). */
+void GravAccel_CuspQ3D()
+{
+#ifdef GRAVITY_ANALYTIC_3D_CUSPQ
+    constexpr double GM_BH   = 1.0;
+    constexpr double EPS_BH2 = 1.0e-6;  /* (1e-3)^2 */
+    constexpr double GM_H    = 0.5;
+    constexpr double A_H     = 0.25;
+    constexpr double C_Q     = 0.5 * 0.05 * GM_BH;
+    constexpr double R_Q2    = 2.5e-5;  /* (5e-3)^2 */
+    const int n_act = (int)ActiveParticleList.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_act >= 256)
+#endif
+    for(int ii = 0; ii < n_act; ii++)
+    {
+        const int i = ActiveParticleList[ii];
+        if(!analytic_gravity_adds_to(i, ii)) {continue;}
+        const double x = P[i].Pos[0], y = P[i].Pos[1], z = P[i].Pos[2];
+        const double r2 = x * x + y * y + z * z;
+        const double r  = sqrt(r2 > 1.0e-60 ? r2 : 1.0e-60);
+
+        const double s_bh   = r2 + EPS_BH2;
+        const double inv_bh = 1.0 / sqrt(s_bh);
+        const double fac_bh = -GM_BH * inv_bh / s_bh;
+
+        const double rh     = r + A_H;
+        const double fac_h  = -GM_H / (rh * rh * r);
+
+        const double s_q     = r2 + R_Q2;
+        const double inv_sq  = 1.0 / sqrt(s_q);
+        const double inv_sq3 = inv_sq / s_q;
+        const double inv_sq5 = inv_sq3 / s_q;
+        const double q_val   = 2.0 * z * z - x * x - y * y;
+
+        const double fac_rad = fac_bh + fac_h;
+        P[i].GravAccel[0] += fac_rad * x + C_Q * inv_sq5 * (3.0 * q_val * x + 2.0 * s_q * x);
+        P[i].GravAccel[1] += fac_rad * y + C_Q * inv_sq5 * (3.0 * q_val * y + 2.0 * s_q * y);
+        P[i].GravAccel[2] += fac_rad * z + C_Q * inv_sq5 * (3.0 * q_val * z - 4.0 * s_q * z);
+#if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
+        P[i].Potential += -GM_BH * inv_bh - GM_H / rh + C_Q * inv_sq3 * q_val;
+#endif
     }
 #endif
 }

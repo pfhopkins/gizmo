@@ -227,6 +227,7 @@ bool ml_superstep_tree_source_excluded(int i);
 
 /* Domain decomposition & shutdown hooks. */
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch);
+void ml_superstep_after_domain_decomp(void);
 void ml_superstep_finalize(void);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

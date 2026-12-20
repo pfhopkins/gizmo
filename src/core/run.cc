@@ -32,6 +32,9 @@
 #include "../ml/ml_engine.h"
 #include "../ml/ml_deploy_engine.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -135,6 +138,9 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
     ml_fewbody_release_device_pools();
 #endif
 #ifdef ML_NEURAL_POTENTIAL
+#ifdef ML_SUPERSTEP
+    ml_superstep_finalize();
+#endif
     ml_engine_release_device_pools();
 #endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
@@ -438,16 +444,18 @@ void run(void)
             }
             /* Reclaim deferred GPU frees strictly at this synchronized step boundary (never in hot poll hooks). */
             ml_engine_drain_deferred_frees_safe();
-#ifdef GRAVITY_DEEP_ORBIT
+#if defined(GRAVITY_DEEP_ORBIT) || defined(ML_SUPERSTEP)
             /* Bounded CPU/OpenMP training entry point outside the foreground idle hooks for Deep Orbit
-             * builds; it returns at once on GPU builds, where the idle hooks do this work. (This file
-             * is a host translation unit, so KOKKOS_ENABLE_* cannot be tested here.) */
+             * and ML_SUPERSTEP builds; returns at once on GPU builds where idle hooks do this work. */
             (void)ml_engine_step_cpu_bounded();
 #endif
         }
 #endif
 #ifdef GRAVITY_DEEP_ORBIT
         ml_deep_orbit_open_windows();
+#endif
+#ifdef ML_SUPERSTEP
+        ml_superstep_arm_drift_after_opening_kick();
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_open_windows();
@@ -482,6 +490,9 @@ void run(void)
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_close_due_windows();
+#endif
+#ifdef ML_SUPERSTEP
+        ml_superstep_close_due_windows();
 #endif
         cpu_charge(CPU_DRIFT, measure_time());
         {   /* new sync point: the gas SIDX is kept across the drift (every walk
@@ -576,6 +587,22 @@ void run(void)
 #ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_before_domain_decomp();
 #endif
+#ifdef ML_NEURAL_POTENTIAL
+            {
+                long long ml_dc = 0, ml_rr = 0;
+                ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                const uint64_t next_topo = ml_engine_pack_topology_epoch(ml_dc + 1, ml_rr);
+#ifdef ML_SUPERSTEP
+                ml_superstep_before_domain_decomp(next_topo);
+#else
+                if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, next_topo)) {
+                    gizmo_request_controlled_stop(7890, "run: ml_deploy_on_topology_change fatal recovery before domain decomp",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("run:ml_deploy_topo");
+                }
+#endif
+            }
+#endif
             domain_arm_step_prepay(1);   /* these also cost the step they are made for (domain.cc) */
 #ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
             /* Which of the two the step gets is a domain question.  This once keyed on
@@ -592,6 +619,9 @@ void run(void)
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
             ml_fewbody_after_domain_decomp();
+#endif
+#ifdef ML_SUPERSTEP
+            ml_superstep_after_domain_decomp();
 #endif
             /* Cleared here rather than inside the decomposition, because the request is made to
                this loop: group finding raises it and then runs decompositions of its own, which
@@ -694,6 +724,9 @@ void run(void)
 #endif
 
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
+#ifdef ML_SUPERSTEP
+        ml_superstep_clear_closing_suppression();
+#endif
         cpu_charge(CPU_KICKS, measure_time());
 
 #if defined(GALSF) && defined(GALSF_FB_MECHANICAL)
@@ -734,6 +767,9 @@ void run(void)
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
            && !ml_fewbody_is_window_open()
+#endif
+#ifdef ML_SUPERSTEP
+           && !ml_superstep_is_window_open()
 #endif
            )
         {

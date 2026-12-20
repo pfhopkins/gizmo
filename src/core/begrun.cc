@@ -19,6 +19,10 @@
 #endif
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
+#include "../ml/ml_deploy_engine.h"
+#endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
 #endif
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
 /* Startup-local Epoch 1 smoke mode parameter (kept outside struct All so binary restart layout is unchanged). */
@@ -340,6 +344,20 @@ void begrun(void)
   if(!ml_engine_smoke_register_operators(MPI_COMM_WORLD))
     {
       gizmo_request_controlled_stop(7888, "begrun: failed to register Epoch 1 smoke ML_ENGINE operators",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+#endif
+#ifdef ML_SUPERSTEP
+  ml_superstep_set_params(g_ml_superstep_mode_param, g_ml_superstep_max_jump_param);
+  if(!ml_superstep_register_operators(MPI_COMM_WORLD))
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to register ML_SUPERSTEP operators",
+                                    __FILE__, __LINE__, __FUNCTION__);
+    }
+  if(!ml_superstep_register_deploy_regions(MPI_COMM_WORLD) ||
+     !ml_deploy_finalize_registry(MPI_COMM_WORLD))
+    {
+      gizmo_request_controlled_stop(7888, "begrun: failed to register/finalize ML_SUPERSTEP Engine 2 regions",
                                     __FILE__, __LINE__, __FUNCTION__);
     }
 #endif
@@ -1817,6 +1835,15 @@ void read_parameter_file(char *fname)
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
       strcpy(tag[nt], "MLSmokeMode");
       addr[nt] = &g_ml_smoke_mode_param;
+      id[nt++] = INT;
+#endif
+#ifdef ML_SUPERSTEP
+      strcpy(tag[nt], "MLSuperstepMode");
+      addr[nt] = &g_ml_superstep_mode_param;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "MLSuperstepMaxJumpBins");
+      addr[nt] = &g_ml_superstep_max_jump_param;
       id[nt++] = INT;
 #endif
 
@@ -3489,6 +3516,10 @@ void read_parameter_file(char *fname)
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
                 if(strcmp("MLSmokeMode",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to active guarded Epoch 1 smoke training (=%d; 0=idle, 1=active, 2=forced interference) \n",tag[i],alternate_tag[i],g_ml_smoke_mode_param); continue;}
 #endif
+#ifdef ML_SUPERSTEP
+                if(strcmp("MLSuperstepMode",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to Native GIZMO (=%d; 0=Native, 1=Neural, 2=Classical KDK, 3=Classical Fast Map) \n",tag[i],alternate_tag[i],g_ml_superstep_mode_param); continue;}
+                if(strcmp("MLSuperstepMaxJumpBins",tag[i])==0) {*((int *)addr[i])=ML_SS_MAX_JUMP_DEF; printf("Tag %s (%s) not set in parameter file: defaulting to %d timestep levels\n",tag[i],alternate_tag[i],g_ml_superstep_max_jump_param); continue;}
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
                 if(strcmp("ActiveFractionForMGSweep",tag[i])==0) {*((double *)addr[i])=DMIN(All.TreeRebuild_ActiveFraction, All.DomainBuild_ActiveFraction); printf("Tag %s (%s) not set in parameter file: defaulting to run the MG global solve on steps where at least the fraction of gas is active at which the tree or domain is rebuilt (=%g, the smaller of TreeRebuild_ActiveFraction=%g and DomainBuild_ActiveFraction=%g), i.e. when the step already does work over every element; on smaller steps the retained MG correction plus the local CG correction is used. Set 0 to solve on every step with active gas (much more expensive with a deep timestep hierarchy). \n",tag[i],alternate_tag[i],All.ActiveFractionForMGSweep,All.TreeRebuild_ActiveFraction,All.DomainBuild_ActiveFraction); continue;}
 #endif
@@ -3734,6 +3765,10 @@ void read_parameter_file(char *fname)
     MPI_Bcast(&All, sizeof(struct global_data_all_processes), MPI_BYTE, 0, MPI_COMM_WORLD);
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     MPI_Bcast(&g_ml_smoke_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
+#endif
+#ifdef ML_SUPERSTEP
+    MPI_Bcast(&g_ml_superstep_mode_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&g_ml_superstep_max_jump_param, 1, MPI_INT, 0, MPI_COMM_WORLD);
 #endif
 #ifdef CHIMES
     if(ThisTask == 0)

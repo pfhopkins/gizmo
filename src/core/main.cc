@@ -29,6 +29,9 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -281,6 +284,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
   ml_fewbody_finalize();
+#endif
+#ifdef ML_SUPERSTEP
+  ml_superstep_finalize();
 #endif
 #ifdef ML_NEURAL_POTENTIAL
   ml_engine_finalize();

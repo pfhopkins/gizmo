@@ -52,6 +52,9 @@
 #ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -600,6 +603,9 @@ static int gpu_kicks_stage_skip_(const int *active_list, int n_active, int mode)
         if((mode == 0 && ml_fewbody_is_opening_member(i)) ||
            (mode == 1 && ml_fewbody_is_closing_member(i))) {s = 1;}
 #endif
+#ifdef ML_SUPERSTEP
+        if(ml_superstep_is_kick_suppressed(i, mode)) {s = 1;}
+#endif
         if(s) {h_skip[k] = 1; any_skip = 1;}
     }
     if(!any_skip) {return 2;} /* none suppressed in this batch -> no device copy needed */
@@ -674,6 +680,9 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
 #endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
     if(ml_fewbody_has_kick_suppression(mode)) {need_skip_stage = true;}
+#endif
+#ifdef ML_SUPERSTEP
+    if(ml_superstep_has_kick_suppression(mode)) {need_skip_stage = true;}
 #endif
     if(need_skip_stage) {
         const int sr = gpu_kicks_stage_skip_(active_list, n_active, mode);

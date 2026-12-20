@@ -21,6 +21,7 @@
 #include "../ml/shared_field_patches.h"
 #ifdef ML_NEURAL_POTENTIAL
 #include "../ml/ml_engine.h"
+#include "../ml/ml_deploy_engine.h"
 #endif
 #include "gpu_topology_finalize.h"   /* gpu_tree_alloc_bytes: the Hermite ghost table is SharedSpace */
 #include <vector>
@@ -306,6 +307,19 @@ void gravity_tree(void)
         PRINT_STATUS("Tree construction initiated (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
         cpu_charge(CPU_MISC, measure_time());
         move_particles(All.Ti_Current);
+#ifdef ML_NEURAL_POTENTIAL
+        if(ml_deploy_active_open_windows() > 0)
+        {
+            long long ml_dc = 0, ml_rr = 0;
+            ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+            if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_dc, ml_rr + 1)))
+            {
+                gizmo_request_controlled_stop(7890, "gravtree: ml_deploy_on_topology_change fatal recovery before rearrange",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_rearrange");
+            }
+        }
+#endif
         rearrange_particle_sequence(1);   /* the tree is rebuilt just below */
         refresh_old_acceleration_for_tree_opening();
         gizmo_exit_bad_stop_if_requested("gravtree:before_treebuild"); cpu_charge(CPU_DRIFT, measure_time()); /* sync before we do the treebuild */
@@ -315,6 +329,19 @@ void gravity_tree(void)
             /* A particle has left the extent the domain was built on.  A full decomposition re-measures
              * it, and drifts, wraps and re-lists every particle on the way.  The refinement pass is
              * suppressed: this is a recovery, not the step's merge/split. */
+#ifdef ML_NEURAL_POTENTIAL
+            if(ml_deploy_active_open_windows() > 0)
+            {
+                long long ml_dc = 0, ml_rr = 0;
+                ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_dc + 1, ml_rr)))
+                {
+                    gizmo_request_controlled_stop(7890, "gravtree: ml_deploy_on_topology_change fatal before domain rebuild",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_dom");
+                }
+            }
+#endif
             domain_Decomposition(0, 0, 0, 1);
             gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
             build_status = force_treebuild_gravity();
@@ -329,6 +356,19 @@ void gravity_tree(void)
              * ordinary build has nothing to retain.  The refinement pass is suppressed: this is a
              * recovery, not the step's merge/split, and running it here would refine twice. */
             if(ThisTask == 0) {printf("Tree build: restoring geometric particle ownership before rebuilding.\n"); fflush(stdout);}
+#ifdef ML_NEURAL_POTENTIAL
+            if(ml_deploy_active_open_windows() > 0)
+            {
+                long long ml_dc = 0, ml_rr = 0;
+                ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_dc + 1, ml_rr)))
+                {
+                    gizmo_request_controlled_stop(7890, "gravtree: ml_deploy_on_topology_change fatal before ownership restore",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_own");
+                }
+            }
+#endif
             domain_Decomposition_light(0, 0);
             const int retry_status = force_treebuild_gravity();
             if(retry_status < 0)
@@ -821,6 +861,19 @@ gravity_walk_attempt:
 #endif
 #ifdef STELLAR_DILATION_LOCAL_FRAME
                     for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].StellarDilationRadius = stellar_r_at_call_start[ii]; P[ActiveParticleList[ii]].StellarDilationCandidate = stellar_cand_at_call_start[ii];}
+#endif
+#ifdef ML_NEURAL_POTENTIAL
+                    if(ml_deploy_active_open_windows() > 0)
+                    {
+                        long long ml_dc = 0, ml_rr = 0;
+                        ghost_exchange_topology_stamp(&ml_dc, &ml_rr);
+                        if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, ml_engine_pack_topology_epoch(ml_dc + 1, ml_rr)))
+                        {
+                            gizmo_request_controlled_stop(7890, "gravtree: ml_deploy_on_topology_change fatal before walk-repair decomp",
+                                                          __FILE__, __LINE__, __FUNCTION__);
+                            gizmo_exit_bad_stop_if_requested("gravtree:ml_deploy_repair");
+                        }
+                    }
 #endif
                     domain_Decomposition(0, 0, 0, 1);
                     gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */

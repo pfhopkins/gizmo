@@ -10,6 +10,9 @@
 #ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -351,6 +354,9 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #ifdef GRAVITY_FEWBODY_MULTIPLES
     if((mode == 0 && ml_fewbody_is_opening_member(i)) ||
        (mode == 1 && ml_fewbody_is_closing_member(i))) {skip_grav_kick = true;}
+#endif
+#ifdef ML_SUPERSTEP
+    if(ml_superstep_is_kick_suppressed(i, mode)) {skip_grav_kick = true;}
 #endif
     do_the_kick_impl(i, tstart, tend, tcurrent, mode, P, CellP, TimeBinActive, &tables, &eos_tables, regular_closing_kick, skip_grav_kick);
 }

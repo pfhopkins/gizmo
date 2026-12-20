@@ -15,6 +15,9 @@
 #ifdef GRAVITY_DEEP_ORBIT
 #include "../ml/deep_orbit.h"
 #endif
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 #ifdef GRAVITY_FEWBODY_MULTIPLES
 #include "../gravity/fewbody_multiples.h"
 #endif
@@ -218,6 +221,10 @@ void find_timesteps(void)
     int any_past_timeline_end = 0;
     int any_ti_step_one = 0;
     bool use_fused_parallel = (steps_threaded != 0);
+#ifdef ML_SUPERSTEP
+    const bool ml_ss_two_pass = (ml_superstep_get_mode() != 0 && All.Ti_Current < TIMEBASE);
+    if(ml_ss_two_pass) {use_fused_parallel = true;}
+#endif
     if(use_fused_parallel)
     {
         try {
@@ -279,6 +286,19 @@ void find_timesteps(void)
 #endif
         for(long k = 0; k < n_steps; k++) {domain_record_step_work(act[k]);}
     }
+#ifdef ML_SUPERSTEP
+    if(ml_ss_two_pass) {
+        /* Pass 1 complete (zero P[]/TimeBin mutation yet): run read-only discovery & Engine 2 global vote
+         * unconditionally across all ranks (passing n_act = -1 on local OOM so all ranks unanimously veto). */
+        if(use_fused_parallel) {
+            std::vector<int> native_bins((size_t)n_steps);
+            for(long k = 0; k < n_steps; k++) {native_bins[(size_t)k] = step_bin_arr[(size_t)k].bin;}
+            ml_superstep_prepare_and_vote(native_bins.empty() ? nullptr : native_bins.data(), (int)n_steps);
+        } else {
+            ml_superstep_prepare_and_vote(nullptr, -1);
+        }
+    }
+#endif
 
     /* Now assign new timesteps (preserving exact incremental timebin chain order). */
     for(long k_act = 0; k_act < n_steps; k_act++)
@@ -317,6 +337,16 @@ void find_timesteps(void)
                 if(fb_bin > 0 && fb_bin < TIMEBINS && TimeBinActive[fb_bin])
                 {
                     bin = fb_bin;
+                    ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+                }
+            }
+#endif
+#ifdef ML_SUPERSTEP
+            if(ml_ss_two_pass) {
+                const int ss_bin = ml_superstep_maybe_promote_bin(i, bin);
+                if(ss_bin > 0 && ss_bin < TIMEBINS && TimeBinActive[ss_bin])
+                {
+                    bin = ss_bin;
                     ti_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
                 }
             }
