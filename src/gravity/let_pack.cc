@@ -1601,6 +1601,34 @@ static void let_build_cover_frontier(LETPackContext *pk, LETCoverFrontier &front
     }
 }
 
+/* Conservative envelope test matching gpu_let_cover_may_open() (gpu_let_select.h):
+ * pads internal BVH node half-widths by source-dependent FP rounding error and guards
+ * the periodic single-wrap interval so internal rejections can never hide an opening leaf. */
+static inline int let_cover_node_may_open(const struct LETPackContext *pk, const struct LETCoverNode *cn,
+                                          double cx, double cy, double cz,
+                                          double sx, double sy, double sz,
+                                          double len, double mass, double maxsoft, int node_nsink)
+{
+    if(!pk->open.cover_bounds_enabled || !(cn->aold_min >= 0 && cn->aold_min < 1e50 &&
+       cn->min_soft >= 0 && cn->max_soft >= cn->min_soft && cn->max_soft < 1e50)) {return 1;}
+    double half_pad[3];
+    const double qcen[3] = {cx, cy, cz}, qcom[3] = {sx, sy, sz};
+    for(int d = 0; d < 3; ++d) {
+        const double half_period = pk->open.periodic_half[d];
+        const double center_dist = fabs(qcen[d] - cn->cen[d]);
+        const double com_dist    = fabs(qcom[d] - cn->cen[d]);
+        const double scale = fabs(cn->cen[d]) + cn->half[d] + fabs(qcen[d]) + fabs(qcom[d])
+            + (half_period == DBL_MAX ? 0.0 : half_period);
+        if(!(scale < 1e50 && cn->half[d] >= 0)) {return 1;}
+        half_pad[d] = cn->half[d] + 16.0 * DBL_EPSILON * scale + 1e-30;
+        const double md = (center_dist > com_dist) ? center_dist : com_dist;
+        if(!(md + half_pad[d] <= 3.0 * half_period)) {return 1;}
+    }
+    return gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
+        node_nsink, cn->cen, half_pad, cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink,
+        pk->open.rcut, pk->open.rcut2, pk->open.is_first_step) == GRAV_OPEN_NODE;
+}
+
 /* The wire walk prunes a subtree whose aggregate does not open, and stops as
  * soon as a leaf opens. Keep its original traversal order and stack guard. */
 static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, double cz,
@@ -1613,11 +1641,12 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
     if(pk->cover_lazy_rank >= 0) {
         const struct LETCoverNode *cn = &pk->cover_root_stub;
         pk->open_evals++;
-        gravtree_open_t d = gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
-            node_nsink, cn->cen, cn->half,
-            cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink,
-            pk->open.rcut, pk->open.rcut2, pk->open.is_first_step);
-        if(d != GRAV_OPEN_NODE) return 0;           /* root aggregate does not open -> skip BVH build entirely */
+        const int opens = (cn->c0 != -1)
+            ? let_cover_node_may_open(pk, cn, cx, cy, cz, sx, sy, sz, len, mass, maxsoft, node_nsink)
+            : (gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
+                  node_nsink, cn->cen, cn->half, cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink,
+                  pk->open.rcut, pk->open.rcut2, pk->open.is_first_step) == GRAV_OPEN_NODE);
+        if(!opens) return 0;           /* root aggregate does not open -> skip BVH build entirely */
         if(cn->c0 == -1) {pk->last_open_leaf = 0; if(opener_out) {*opener_out = 0;} return 1;} /* single-leaf cover opened */
         const int R = pk->cover_lazy_rank;
         let_build_cover_tree(pk, R, pk->cover_build_balanced);
@@ -1666,9 +1695,12 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
         if(children == -2) {continue;}
         if(children == -1) {
             pk->open_evals++;
-            if(gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
-                 node_nsink, cn->cen, cn->half, cn->max_soft, cn->min_soft, cn->aold_min,
-                 cn->has_sink, pk->open.rcut, pk->open.rcut2, pk->open.is_first_step) != GRAV_OPEN_NODE) {continue;}
+            const int opens = (cn->c0 >= 0)
+                ? let_cover_node_may_open(pk, cn, cx, cy, cz, sx, sy, sz, len, mass, maxsoft, node_nsink)
+                : (gravtree_open_decision_cell_ch(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
+                     node_nsink, cn->cen, cn->half, cn->max_soft, cn->min_soft, cn->aold_min,
+                     cn->has_sink, pk->open.rcut, pk->open.rcut2, pk->open.is_first_step) == GRAV_OPEN_NODE);
+            if(!opens) {continue;}
         }
         if(cn->c0 < 0) { pk->last_open_leaf = ci; if(opener_out) {*opener_out = ci;} return 1; } /* a real topleaf opens -> essential */
         if(sp + 2 <= 64) {
@@ -1756,7 +1788,7 @@ struct LETLeafCache {
     size_t         next_off[LET_WIRE_KIND_COUNT];
     int            n;
 };
-static struct LETLeafCache g_let_leaf_cache = {NULL, NULL, 0, {0,0,0,0,0}, {0,0,0,0,0}, {0,0,0,0,0}, 0};
+static struct LETLeafCache g_let_leaf_cache = {NULL, NULL, 0, {0}, {0}, {0}, 0};
 
 static inline int let_leaf_cache_state_to_kind(unsigned char st)
 {
@@ -1777,7 +1809,7 @@ static inline unsigned char let_leaf_cache_kind_to_state(int kind)
 static inline int let_leaf_cache_store_compact(int p_idx, const struct LETNodeWire *w)
 {
     const int kind = let_wire_classify_leaf(w);
-    if(kind != LET_WIRE_KIND_FULL && g_let_leaf_cache.kind_bytes[kind] > 0 &&
+    if(let_wire_kind_is_leaf(kind) && g_let_leaf_cache.kind_bytes[kind] > 0 &&
        g_let_leaf_cache.kind_bytes[kind] <= g_let_leaf_cache.slot_stride)
     {
         unsigned char *dst = g_let_leaf_cache.wire_bytes + (size_t) p_idx * g_let_leaf_cache.slot_stride;
@@ -2820,11 +2852,11 @@ static inline void let_wire_tally_leaf(struct LETPackContext *pk, int kind)
 
 static inline struct let_wire_kind_sizes let_wire_build_kind_sizes(void)
 {
-    struct let_wire_kind_sizes ks = {{0, 0, 0, 0, 0}};
-    ks.bytes[LET_WIRE_KIND_FULL]       = (int) let_wire_record_bytes(LET_WIRE_KIND_FULL);
-    ks.bytes[LET_WIRE_KIND_LEAF]       = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF);
-    ks.bytes[LET_WIRE_KIND_LEAF_PLAIN] = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF_PLAIN);
-    ks.bytes[LET_WIRE_KIND_LEAF_RT]    = (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF_RT);
+    struct let_wire_kind_sizes ks = {};
+    for(int k = LET_WIRE_KIND_FULL; k < LET_WIRE_KIND_COUNT; k++)
+    {
+        ks.bytes[k] = (int) let_wire_record_bytes(k);
+    }
     return ks;
 }
 
@@ -5144,7 +5176,7 @@ static long g_foreign_aos_lazy_generation = -1;
 static unsigned long long g_foreign_aos_mat_count = 0;
 static int g_let_recv_buf_is_pinned = 0;
 
-static int let_foreign_device_resident_runtime(void)
+int let_foreign_device_resident_runtime(void)
 {
 #if LET_FOREIGN_NODES_DEVICE_RESIDENT
     return (!gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent() && gpu_tree_uses_staged_aos_writeback());
@@ -5164,17 +5196,23 @@ int let_foreign_aos_is_lazy(void)
 
 unsigned long long let_foreign_aos_mat_count(void) {return g_foreign_aos_mat_count;}
 
-void let_ensure_foreign_aos_materialized(void)
+int let_ensure_foreign_aos_materialized(void)
 {
-    if(!let_foreign_aos_is_lazy()) {return;}
+    if(!let_foreign_aos_is_lazy()) {return 0;}
+    if(Numforeignnodes > 0 && force_tree_ensure_host_foreign_backing(Numforeignnodes) != 0) {
+        gizmo_request_controlled_stop(7713, "LET: foreign AoS host backing allocation failed", __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    g_foreign_aos_lazy_nodes = Nodes_base;
     if(gpu_let_materialize_foreign_aos_from_soa(Numforeignnodes,
                                                 (g_foreign_remote_ids_on_host || g_foreign_remote_id.empty()) ? nullptr : g_foreign_remote_id.data(),
                                                 (int)g_foreign_remote_id.size()) != 0) {
         gizmo_request_controlled_stop(7713, "LET: foreign AoS materialization failed", __FILE__, __LINE__, __FUNCTION__);
-        return;
+        return -1;
     }
     g_foreign_aos_lazy = 0;
     g_foreign_aos_mat_count++;
+    return 0;
 }
 
 void let_release_foreign_receive_buffer(void)
@@ -5488,9 +5526,10 @@ void oth_b0_let_direct_streams(const int *records, const int *units,
 {
     if(!b0_let_streams) {b0_let_streams = new(std::nothrow) B0LetStreams[2];}
     const auto sizes = let_wire_build_kind_sizes();
-    size_t sibling[LET_WIRE_KIND_COUNT], next[LET_WIRE_KIND_COUNT], tag;
+    size_t sibling[LET_WIRE_KIND_COUNT], next[LET_WIRE_KIND_COUNT], tag[LET_WIRE_KIND_COUNT] = {};
     for(int k = 1; k < LET_WIRE_KIND_COUNT; ++k) {let_wire_kind_link_offsets(k, &sibling[k], &next[k]);}
-    let_wire_full_patch_offsets(&sibling[LET_WIRE_KIND_FULL], &next[LET_WIRE_KIND_FULL], &tag);
+    let_wire_node_patch_offsets(LET_WIRE_KIND_FULL, &sibling[LET_WIRE_KIND_FULL], &next[LET_WIRE_KIND_FULL], &tag[LET_WIRE_KIND_FULL]);
+    let_wire_node_patch_offsets(LET_WIRE_KIND_NODE_COMPACT, &sibling[LET_WIRE_KIND_NODE_COMPACT], &next[LET_WIRE_KIND_NODE_COMPACT], &tag[LET_WIRE_KIND_NODE_COMPACT]);
     for(int step = 1; step <= b0_let_peer_limit; ++step) {
         const int p = ThisTask ^ step;
         if(p >= NTask || !records[p] || !header_count[p]) {continue;}
@@ -5519,7 +5558,7 @@ void oth_b0_let_direct_streams(const int *records, const int *units,
                 auto *payload = pending.stream + off;
                 memcpy(payload + sibling[kind], value + 1, sizeof(int));
                 if(next[kind] != size_t(-1)) {memcpy(payload + next[kind], value + 2, sizeof(int));}
-                if(kind == LET_WIRE_KIND_FULL) {memcpy(payload + tag, value + 3, 2 * sizeof(int));}
+                if(let_wire_kind_is_node(kind)) {memcpy(payload + tag[kind], value + 3, 2 * sizeof(int));}
                 off += sizes.bytes[kind];
             }
             pending.records = nr;
@@ -5545,12 +5584,13 @@ void oth_b0_let_commit()
     if(!same_epoch) {return;}
 
     const let_wire_kind_sizes kind_sizes = let_wire_build_kind_sizes();
-    size_t sibling[LET_WIRE_KIND_COUNT], next[LET_WIRE_KIND_COUNT], tag;
+    size_t sibling[LET_WIRE_KIND_COUNT], next[LET_WIRE_KIND_COUNT], tag[LET_WIRE_KIND_COUNT] = {};
     for(int kind = 1; kind < LET_WIRE_KIND_COUNT; kind++)
     {
         let_wire_kind_link_offsets(kind, &sibling[kind], &next[kind]);
     }
-    let_wire_full_patch_offsets(&sibling[LET_WIRE_KIND_FULL], &next[LET_WIRE_KIND_FULL], &tag);
+    let_wire_node_patch_offsets(LET_WIRE_KIND_FULL, &sibling[LET_WIRE_KIND_FULL], &next[LET_WIRE_KIND_FULL], &tag[LET_WIRE_KIND_FULL]);
+    let_wire_node_patch_offsets(LET_WIRE_KIND_NODE_COMPACT, &sibling[LET_WIRE_KIND_NODE_COMPACT], &next[LET_WIRE_KIND_NODE_COMPACT], &tag[LET_WIRE_KIND_NODE_COMPACT]);
     for(int slot = 0; slot < b0_let_peer_limit; slot++)
     {
         const auto &current = b0_let_streams[b0_let_prior].peers[slot];
@@ -5598,10 +5638,10 @@ void oth_b0_let_commit()
                         matches = !memcmp(a + next[kind], b + next[kind], sizeof(int));
                         static_bytes += sizeof(int);
                     }
-                    if(matches && kind == LET_WIRE_KIND_FULL)
+                    if(matches && let_wire_kind_is_node(kind))
                     {
-                        /* leaf_tag and sender-side remote_id are adjacent in the FULL codec. */
-                        matches = !memcmp(a + tag, b + tag, 2 * sizeof(int));
+                        /* leaf_tag and sender-side remote_id are adjacent in node codecs. */
+                        matches = !memcmp(a + tag[kind], b + tag[kind], 2 * sizeof(int));
                     }
                     static_bytes += 1 + sizeof(int);   /* kind and sibling */
                 }
@@ -6219,7 +6259,8 @@ static let_exchange_status_t let_exchange_direct(const GizmoLetMpiWindows &windo
         for(int j = 0; j < n_headers; ++j) {Nodes[leaf_links[2 * j]].u.d.nextnode = leaf_links[2 * j + 1];}
     }
     Numforeignnodes = (int) foreign_needed;
-    if(Numforeignnodes && Nodes_base && gpu_gravity_tree_host_aos_stale()) {
+    const bool host_foreign_missing = (force_tree_host_foreign_slots() < Numforeignnodes) || gpu_gravity_tree_host_aos_stale();
+    if(Numforeignnodes && Nodes_base && host_foreign_missing) {
         g_foreign_remote_ids_on_host = true;
         g_foreign_aos_lazy = 1;
         g_foreign_aos_lazy_nodes = Nodes_base;
@@ -6404,11 +6445,13 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * retryable case and only this one: force_treebuild raises the ceiling and rebuilds, which
      * genuinely fixes it.  It is a rank-local question whose answer is reduced before any rank
      * returns, since a rank that left on its own would strand the others in a later collective. */
+    const int direct_device_only = (direct && gpu_gravity_tree_host_aos_stale()
+                                    && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent()) ? 1 : 0;
     long long foreign_needed = (long long) Numforeignnodes + total_recv;
     if(foreign_needed_out) *foreign_needed_out = foreign_needed;
     long long foreign_vote_local[3] = {
         (foreign_needed > (long long) MaxForeignNodes) ? 1 : 0,
-        force_tree_foreign_needs_physical_grow(foreign_needed),
+        force_tree_foreign_needs_physical_grow_mode(foreign_needed, direct_device_only),
         foreign_needed
     };
     long long foreign_vote_any[3] = {0, 0, 0};
@@ -6428,13 +6471,16 @@ static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_pe
      * and falls back silently to exact foreign_needed under memory pressure. */
     const double grow_begin = my_second();
     force_tree_set_sync_grow_hint(foreign_vote_any[2]);
+    force_tree_set_device_only_foreign_grow(direct_device_only);
     int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed, foreign_vote_any[1] != 0) != 0) ? 1 : 0;
-    if(!grow_failed_local && AllocatedForeignNodes > 0)
+    if(!grow_failed_local && foreign_needed > 0 && AllocatedForeignNodes > 0)
     {
         /* Every foreign slot with storage must have its leaf identity on both sides before anything is installed: the
            install and its mirror copy skip a missing sidecar silently, and the device walk then reads garbage tags. */
         const struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
-        const int host_ok = (direct && !Nodes_base) || (ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft);
+        const int host_ok = direct_device_only
+                            || (Nodes_base && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft
+                                && force_tree_host_foreign_slots() >= AllocatedForeignNodes);
         const int mirror_ok = (!mirror || !mirror->center)
                               || (mirror->foreign_leaf_tag && mirror->foreign_leaf_cap >= AllocatedForeignNodes
                                   && gpu_gravity_tree_capacity() >= MaxNodes + AllocatedForeignNodes);
@@ -9456,13 +9502,15 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
     const int cache_npart = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
     if(n_workers > 0 && n_cpu_dests >= 2 && !own_topleaves.empty() && cache_npart > 0)
     {
-        size_t lc_kind_bytes[LET_WIRE_KIND_COUNT] = {0, 0, 0, 0, 0};
-        size_t lc_sib_off[LET_WIRE_KIND_COUNT]    = {(size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1};
-        size_t lc_next_off[LET_WIRE_KIND_COUNT]   = {(size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1};
+        size_t lc_kind_bytes[LET_WIRE_KIND_COUNT] = {0};
+        size_t lc_sib_off[LET_WIRE_KIND_COUNT];
+        size_t lc_next_off[LET_WIRE_KIND_COUNT];
+        for(int k = 0; k < LET_WIRE_KIND_COUNT; k++) {lc_sib_off[k] = (size_t)-1; lc_next_off[k] = (size_t)-1;}
         size_t max_leaf_rec_bytes = 0;
         int lc_ok = 1;
         for(int k = LET_WIRE_KIND_LEAF; k < LET_WIRE_KIND_COUNT; k++)
         {
+            if(!let_wire_kind_is_leaf(k)) {continue;}
             lc_kind_bytes[k] = let_wire_record_bytes(k);
             let_wire_kind_link_offsets(k, &lc_sib_off[k], &lc_next_off[k]);
             if(lc_kind_bytes[k] == 0 || lc_sib_off[k] + sizeof(int) > lc_kind_bytes[k] ||
@@ -10291,7 +10339,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     int local_nodes[512];
     int overflow = 0;
     const int n_local = gravity_get_incomplete_import_nodes(local_nodes, 512, &overflow);
-    if(n_local > 0) {let_ensure_foreign_aos_materialized();}
+    if(n_local > 0 && let_ensure_foreign_aos_materialized() != 0) {local_ok = 0;}
     if(gizmo_controlled_stop_local_reason()) {local_ok = 0;}
     if(overflow || (gravity_incomplete_import_count() > 0 && n_local == 0)) {local_ok = 0;}
 
@@ -10551,10 +10599,20 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     int room_ok = 1;
     if(w_rtot > 0)
     {
-        room_ok = (ForeignLeafTag && mirror->foreign_leaf_tag
-                   && (long long) Numforeignnodes + (long long) w_rtot <= (long long) AllocatedForeignNodes
-                   && (long long) MaxNodes + (long long) Numforeignnodes + (long long) w_rtot <= (long long) gpu_gravity_tree_capacity()
-                   && (long long) Numforeignnodes + (long long) w_rtot <= (long long) mirror->foreign_leaf_cap) ? 1 : 0;
+        const long long post_foreign = (long long) Numforeignnodes + (long long) w_rtot;
+        if(post_foreign <= (long long) AllocatedForeignNodes
+           && post_foreign > (long long) force_tree_host_foreign_slots())
+        {
+            if(force_tree_ensure_host_foreign_backing((int) post_foreign) != 0) {room_ok = 0;}
+        }
+        if(room_ok)
+        {
+            room_ok = (ForeignLeafTag && mirror->foreign_leaf_tag
+                       && post_foreign <= (long long) force_tree_host_foreign_slots()
+                       && post_foreign <= (long long) AllocatedForeignNodes
+                       && (long long) MaxNodes + post_foreign <= (long long) gpu_gravity_tree_capacity()
+                       && post_foreign <= (long long) mirror->foreign_leaf_cap) ? 1 : 0;
+        }
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
         if(Numforeignnodes + w_rtot > ForeignLeafIDCap) {room_ok = 0;}
 #endif

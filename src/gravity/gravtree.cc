@@ -682,7 +682,7 @@ gravity_walk_attempt:
         }
         if(GravPrimaryLoopLen > 0) {gravity_walk_workspace_allocate(host_candidates);}
         if(Ewald_iter > 0 || (host_candidates > 0 && let_foreign_aos_is_lazy() && !gpu_gravity_tree_soa())) {
-            let_ensure_foreign_aos_materialized();
+            if(let_ensure_foreign_aos_materialized() != 0) {NextParticle = GravPrimaryLoopLen;}
         }
         do /* primary point-element loop */
         {

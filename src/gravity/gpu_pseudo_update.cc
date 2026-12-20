@@ -2137,7 +2137,7 @@ static KOKKOS_INLINE_FUNCTION bool let_install_decode(int kind, LetInstallReader
 
     let_wire_fields(rd, w, kind);
     if(rd.bad) {return false;}
-    if(kind != LET_WIRE_KIND_FULL) {
+    if(let_wire_kind_is_leaf(kind)) {
         w.remote_id = -1;
         LetInstallAssign set;
         let_leaf_derived_fields(set, w, ti);
@@ -2146,6 +2146,9 @@ static KOKKOS_INLINE_FUNCTION bool let_install_decode(int kind, LetInstallReader
             const Vec3<MyFloat> raw_v = w.extnode.vs;
             let_leaf_rt_derived_fields(set, w, raw_v);
         }
+    } else if(kind == LET_WIRE_KIND_NODE_COMPACT) {
+        LetInstallAssign set;
+        let_node_compact_zero_fields(set, w);
     }
 
     auto &links = w.node.u.d;
@@ -3814,14 +3817,18 @@ static long long let_install_device_window(const unsigned char *d_recv_buf, size
         });
 
         /* Decode directly from the receive window. Planning has validated all
-         * kind and span bounds before any node or identity write. */
-        const bool mirror_only = gpu_gravity_tree_host_aos_stale();
-        struct NODE    *No = Nodes_base && !mirror_only ? Nodes : nullptr;
-        struct extNODE *Ex = No && Extnodes_base ? Extnodes : nullptr;
-        int     *f_tag  = ForeignLeafTag;
-        int     *f_type = ForeignLeafType;
-        MyFloat *f_zeta = ForeignLeafZeta;
-        MyFloat *f_soft = ForeignLeafSoft;
+         * kind and span bounds before any node or identity write. Gate host AoS
+         * writes on physical host foreign backing as well as the stale flag so
+         * an intervening local-AoS lease can never cause OOB host writes. */
+        const bool host_foreign_ready = (Nodes_base != NULL && Extnodes_base != NULL
+                                         && force_tree_host_foreign_slots() >= AllocatedForeignNodes);
+        const bool mirror_only = gpu_gravity_tree_host_aos_stale() || !host_foreign_ready;
+        struct NODE    *No = !mirror_only ? Nodes : nullptr;
+        struct extNODE *Ex = !mirror_only ? Extnodes : nullptr;
+        int     *f_tag  = !mirror_only ? ForeignLeafTag  : nullptr;
+        int     *f_type = !mirror_only ? ForeignLeafType : nullptr;
+        MyFloat *f_zeta = !mirror_only ? ForeignLeafZeta : nullptr;
+        MyFloat *f_soft = !mirror_only ? ForeignLeafSoft : nullptr;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
         MyIDType *f_id = ForeignLeafID;
         const int f_id_cap = foreign_id_cap;

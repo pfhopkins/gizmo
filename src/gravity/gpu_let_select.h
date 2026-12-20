@@ -247,8 +247,8 @@ struct GpuLetFrontierSelect {
             if(--budget < 0) {return false;}
             const auto &c = stub ? peer.root : cover.node(peer.offset + ci);
             GpuLetBoundDistances dist;
-            /* Check the single-wrap limit for descendants of a materialized node. */
-            if(!gpu_let_bound_distances(in, b, c, dist, /*bound_cover_descendants=*/!stub)) {return false;}
+            /* Check the single-wrap limit for descendants of any non-leaf node (including multi-leaf lazy stubs). */
+            if(!gpu_let_bound_distances(in, b, c, dist, /*bound_cover_descendants=*/(c.c0 != -1))) {return false;}
             if(!gpu_let_bound_opens(in, stats, c, dist.lower, b.max_len, b.max_mass, b.max_soft, b.has_sink)) {
                 if(stub) {return true;}
                 ci = cover.field(GpuLetCoverViews::Escape, peer.offset + ci);
@@ -282,32 +282,40 @@ struct GpuLetFrontierSelect {
         return parent_task < 0 ? ~parent_task : tasks[parent_task].source;
     }
 
-    /* Test every ancestor on the path to a preferred leaf before allowing
-     * it to short-circuit the spatial BVH. A miss resumes at the original root. */
+    KOKKOS_INLINE_FUNCTION bool root_may_open(const GpuLetPeerCover &peer, const GpuLetSourceQuery &q,
+                                              GpuLetQueryStats &stats) const
+    {
+        return (peer.root.c0 != -1) ? gpu_let_cover_may_open(in, stats, peer.root, q)
+                                    : gpu_let_exact_opens(in, stats, peer.root, q);
+    }
+
+    /* Sound BVH traversal: internal cover nodes (and multi-leaf lazy stubs with c0 == -2)
+     * use gpu_let_cover_may_open() (with source-dependent FP rounding pad and periodic
+     * single-wrap guard) while leaf nodes (c0 == -1) use gpu_let_exact_opens(). Because
+     * every internal node is a mathematically sound superset of its descendant leaves,
+     * opener() == -1 provably certifies that no cover leaf opens q and the open decision
+     * is independent of hint_leaf (no hint ancestor re-walk or certify_close pass needed). */
     KOKKOS_INLINE_FUNCTION int opener(const GpuLetRun &run, const GpuLetSourceQuery &q,
                                       int hint, bool maybe_lazy, GpuLetQueryStats &stats) const
     {
         const auto &peer = in.peers[run.peer];
         if(!peer.spatial_count) {return -1;}
         if((run.flags & GpuLetRunLazy) && peer.spatial_count == 1) {
-            return gpu_let_exact_opens(in, stats, peer.root, q) ? 0 : -1;
+            return root_may_open(peer, q, stats) ? 0 : -1;
         }
 
         if(hint >= 0 && peer.spatial_count > 1 && gpu_let_exact_opens(in, stats, cover.node(peer.offset + hint), q)) {
-            int ci = 0;
-            while(ci != hint) {
-                const auto c = cover.node(peer.offset + ci);
-                if(!gpu_let_exact_opens(in, stats, c, q)) {break;}
-                ci = hint < c.c1 ? c.c0 : c.c1;
-            }
-            if(ci == hint) {return hint;}
+            if(maybe_lazy && !root_may_open(peer, q, stats)) {fail(run.peer, GpuLetReplayLazy);}
+            return hint;
         }
 
         for(int ci = 0; ci >= 0; ) {
             const auto c = cover.node(peer.offset + ci);
-            if(!gpu_let_exact_opens(in, stats, c, q)) {ci = cover.field(GpuLetCoverViews::Escape, peer.offset + ci); continue;}
+            const bool opens = (c.c0 >= 0) ? gpu_let_cover_may_open(in, stats, c, q)
+                                           : gpu_let_exact_opens(in, stats, c, q);
+            if(!opens) {ci = cover.field(GpuLetCoverViews::Escape, peer.offset + ci); continue;}
             if(c.c0 >= 0) {ci = c.c0; continue;}
-            if(maybe_lazy && !gpu_let_exact_opens(in, stats, peer.root, q)) {fail(run.peer, GpuLetReplayLazy);}
+            if(maybe_lazy && !root_may_open(peer, q, stats)) {fail(run.peer, GpuLetReplayLazy);}
             return ci;
         }
         return -1;
@@ -436,7 +444,8 @@ struct GpuLetFrontierSelect {
         return n;
     }
 
-    KOKKOS_INLINE_FUNCTION void seed(int index, int run_id, int top, GpuLetRoot &root) const
+    KOKKOS_INLINE_FUNCTION void seed(int index, int run_id, int top, GpuLetRoot &root,
+                                     const uint8_t *top_pruned = nullptr) const
     {
         const auto &run = in.runs[run_id];
         const auto &peer = in.peers[run.peer];
@@ -447,7 +456,7 @@ struct GpuLetFrontierSelect {
             fail(run.peer, GpuLetReplayDepth);
         } else if(!src.is_node(node)) {
             invalid(node);
-        } else if(!top_range_closed(run, top, stats)) {
+        } else if(!(top_pruned ? (top_pruned[index] != 0) : top_range_closed(run, top, stats))) {
             const int i = node - in.node_base;
             if((src.tree.bitflags[i] & (1u << BITFLAG_MULTIPLEPARTICLES)) && src.tree.mass[i] > 0) {
                 hint = opener(run, node_query(i), -1, run.flags & GpuLetRunLazy, stats);

@@ -1467,9 +1467,10 @@ extern "C" int gpu_nextnode_backup_suns(int n, const GpuTreeTopologySeed *seed, 
  * phases.  No kernel reads any of it, so its pages stay on the host.  The claim is
  * a relaxed atomic rather than a plain store because several threads claim at once.
  * ========================================================================== */
-static unsigned int *nd_seen_   = NULL;   /* [cap] generation stamps, never cleared */
-static int          *nd_list_   = NULL;   /* [cap] compacted node indices */
-static int           nd_cap_    = 0;
+static unsigned int *nd_seen_   = NULL;   /* [alloc_cap] generation stamps, never cleared */
+static int          *nd_list_   = NULL;   /* [alloc_cap] compacted node indices */
+static int           nd_cap_    = 0;      /* logical live range [0, nd_cap_) */
+static int           nd_alloc_cap_ = 0;   /* allocated backing slots in nd_seen_/nd_list_ */
 static int           nd_count_  = 0;      /* append cursor into nd_list_ */
 static unsigned int  nd_gen_    = 0;      /* stamps equal to this are claimed in the current epoch */
 static int           nd_unsafe_ = 0;      /* sticky for the epoch: out of range, overflow, or no storage */
@@ -1487,12 +1488,12 @@ static inline void nd_release_storage_(void)
     if(nd_seen_) {free(nd_seen_); nd_seen_ = NULL;}
     if(nd_list_) {free(nd_list_); nd_list_ = NULL;}
     nd_cap_ = 0;
+    nd_alloc_cap_ = 0;
 }
 
-/* Size to the LIVE installed range, and rebuild if it moved. Growing loses the
-   epoch on purpose: the slot->index mapping itself changed, so held claims would
-   describe different nodes. Host-only allocation: no kernel ever reads nd_seen_/nd_list_,
-   so keeping them in plain host DRAM prevents C2C atomics under GPU_TREE_STORAGE_PLACEMENT=2. */
+/* Size to the LIVE installed range, reusing retained backing unless it grew or shrank by >2x.
+   Host-only allocation: no kernel ever reads nd_seen_/nd_list_, so keeping them in plain host
+   DRAM prevents C2C atomics under GPU_TREE_STORAGE_PLACEMENT=2. */
 static int nd_ensure_(void)
 {
     /* The answer writes the SoA, so the set can only be as large as the mirror it
@@ -1502,13 +1503,14 @@ static int nd_ensure_(void)
     const int soa_cap = gpu_gravity_tree_capacity();
     if(soa_cap > 0 && soa_cap < cap) {cap = soa_cap;}
     if(cap <= 0) {return 1;}
-    if(cap != nd_cap_) {
+    if(!nd_seen_ || !nd_list_ || cap > nd_alloc_cap_ || cap < nd_alloc_cap_ / 2) {
         nd_release_storage_();
         nd_seen_ = (unsigned int *) calloc((size_t) cap, sizeof(unsigned int));
         nd_list_ = (int *)          malloc((size_t) cap * sizeof(int));
         if(!nd_seen_ || !nd_list_) {nd_release_storage_(); return 1;}
-        nd_cap_ = cap; nd_gen_ = 0; nd_count_ = 0;
+        nd_alloc_cap_ = cap; nd_gen_ = 0; nd_count_ = 0;
     }
+    nd_cap_ = cap;
     return 0;
 }
 
@@ -1522,7 +1524,7 @@ void gpu_node_dirty_begin_epoch(void)
        still holding the old maximum would read as claimed and its node would go
        unrepaired. */
     if(++nd_gen_ == 0u) {
-        for(int k = 0; k < nd_cap_; k++) {nd_seen_[k] = 0u;}
+        for(int k = 0; k < nd_alloc_cap_; k++) {nd_seen_[k] = 0u;}
         nd_gen_ = 1u;
     }
     nd_count_ = 0;
@@ -1570,6 +1572,13 @@ struct gpu_node_dirty_view_t gpu_node_dirty_view(void)
 void gpu_node_dirty_grow_to(int cap)
 {
     if(!nd_seen_ || !nd_list_ || cap <= nd_cap_) {return;}
+    const int soa_cap = gpu_gravity_tree_capacity();
+    if(soa_cap > 0 && cap > soa_cap) {cap = soa_cap;}
+    if(cap <= nd_cap_) {return;}
+    if(cap <= nd_alloc_cap_) {
+        nd_cap_ = cap;
+        return;
+    }
     unsigned int *seen = (unsigned int *) calloc((size_t) cap, sizeof(unsigned int));
     int          *list = (int *)          malloc((size_t) cap * sizeof(int));
     if(!seen || !list) {
@@ -1582,7 +1591,7 @@ void gpu_node_dirty_grow_to(int cap)
     const int n = (nd_count_ < nd_cap_) ? nd_count_ : nd_cap_;
     if(n > 0) {memcpy(list, nd_list_, (size_t) n * sizeof(int));}
     free(nd_seen_); free(nd_list_);
-    nd_seen_ = seen; nd_list_ = list; nd_cap_ = cap;
+    nd_seen_ = seen; nd_list_ = list; nd_cap_ = cap; nd_alloc_cap_ = cap;
 }
 
 void gpu_node_dirty_release(void) {nd_release_storage_();}

@@ -1808,7 +1808,9 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         auto *d_failed = buffers.alloc<int>(1, "let_native_projection_failed");
         auto *d_diag = buffers.alloc<GpuLetDiagnostics>(1, "let_native_diagnostics");
         /* The arena is uninitialized. Its capacity does not add per-build
-         * memory traffic, and the first build has the same ceiling as later ones. */
+         * memory traffic, and the first build has the same ceiling as later ones.
+         * Admit d_tasks BEFORE optional top-range prepass scratch so the prepass
+         * can never crowd out task capacity. */
         size_t task_cap = let_task_cap;
         if(direct) {
             int active_peers = 0;
@@ -1824,6 +1826,13 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         }
         if(!capacity) {out->decline = GpuLetDeclineHbmCap; return 0;}
         auto *d_tasks = buffers.alloc<GpuLetTask>(capacity, "let_native_tasks");
+        const size_t range_closed_bytes = (ranges_used && nrange > 0) ? size_t(input.nruns) * nrange : 0;
+        const bool use_top_range_prepass = ranges_used && nrange > 0 &&
+            buffers.can_fit(size_t(roots) + range_closed_bytes);
+        uint8_t *d_top_pruned = use_top_range_prepass
+            ? buffers.alloc<uint8_t>(roots, "let_native_top_pruned") : nullptr;
+        uint8_t *d_range_closed = use_top_range_prepass
+            ? buffers.alloc<uint8_t>(range_closed_bytes, "let_native_range_closed") : nullptr;
         input.top = d_top;
         input.runs = d_runs;
         input.peers = d_peers;
@@ -1863,6 +1872,58 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         const int nruns = input.nruns;
         const double t_seed = my_second();
         out->h2d_s = timediff(t_select, t_seed) - out->cover_gpu_s;
+        if(use_top_range_prepass) {
+            Kokkos::deep_copy(ex, Kokkos::View<uint8_t *, LetDevSpace, LetUnmanaged>(d_top_pruned, roots), uint8_t(0));
+            Kokkos::deep_copy(ex, Kokkos::View<uint8_t *, LetDevSpace, LetUnmanaged>(d_range_closed, range_closed_bytes), uint8_t(0));
+            int range_depth = 0;
+            while((1 << range_depth) < input.ntop) {++range_depth;}
+            const int ntop_l = input.ntop;
+            const size_t nrange_l = nrange;
+            Kokkos::parallel_for("gpu_let_eval_ranges",
+                Kokkos::TeamPolicy<LetExSpace>(ex, nruns, 128),
+                KOKKOS_LAMBDA(const Kokkos::TeamPolicy<LetExSpace>::member_type &team) {
+                    const int r = team.league_rank();
+                    const auto &run = d_runs[r];
+                    if(!(run.flags & GpuLetRunRange) || (run.flags & GpuLetRunRootClosed)) {return;}
+                    const auto &peer = input.peers[run.peer];
+                    if(peer.max_depth >= 62) {return;}
+                    const bool stub = (run.flags & GpuLetRunLazy) && peer.spatial_count == 1;
+                    uint8_t *rclosed = d_range_closed + size_t(r) * nrange_l;
+                    for(int level = 0; level < range_depth; ++level) {
+                        const int n_level = 1 << level;
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, 0, n_level), [&](int path) {
+                            int lo = 0, hi = ntop_l, index = 0, parent_idx = -1;
+                            for(int bit = level - 1; bit >= 0; --bit) {
+                                if(hi - lo <= 1 || hi <= run.begin || lo >= run.end) {return;}
+                                parent_idx = index;
+                                const int mid = lo + (hi - lo) / 2;
+                                if(path & (1 << bit)) {index += 2 * (mid - lo); lo = mid;}
+                                else {++index; hi = mid;}
+                            }
+                            if(hi - lo <= 1 || hi <= run.begin || lo >= run.end) {return;}
+                            if(parent_idx >= 0 && rclosed[parent_idx]) {rclosed[index] = 1; return;}
+                            GpuLetQueryStats stats;
+                            if(d_ranges[index].can_prune && select.range_closed(peer, d_ranges[index].bounds, stats, stub)) {
+                                rclosed[index] = 1;
+                            }
+                            select.tally(r, path, stats);
+                        });
+                        team.team_barrier();
+                    }
+                    const int rbeg = d_layout[r].root_begin;
+                    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, run.begin, run.end), [&](int top) {
+                        int lo = 0, hi = ntop_l, index = 0;
+                        uint8_t pruned = 0;
+                        while(hi - lo > 1) {
+                            if(rclosed[index]) {pruned = 1; break;}
+                            const int mid = lo + (hi - lo) / 2;
+                            if(top < mid) {hi = mid; ++index;}
+                            else {index += 2 * (mid - lo); lo = mid;}
+                        }
+                        d_top_pruned[rbeg + (top - run.begin)] = pruned;
+                    });
+                });
+        }
         Kokkos::parallel_for("gpu_let_seed", LetNativeRange(ex, 0, roots), KOKKOS_LAMBDA(int i) {
             int lo = 0, hi = nruns;
             while(lo < hi) {
@@ -1879,7 +1940,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
                 }
                 return;
             }
-            select.seed(i, lo, d_runs[lo].begin + i - d_layout[lo].root_begin, d_roots[i]);
+            select.seed(i, lo, d_runs[lo].begin + i - d_layout[lo].root_begin, d_roots[i], d_top_pruned);
         });
         const double t_bfs = my_second();
         int level_start[gpu_let_source_depth + 1] = {};
@@ -1929,10 +1990,14 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
         out->tasks = end;
         const double t_order = my_second();
         out->bfs_s = timediff(t_bfs, t_order);
-        /* Certification and ordering share the prefix completion point. */
+        /* With sound internal cover envelopes (gpu_let_cover_may_open on internal BVH nodes),
+         * opener() == -1 already certifies that no cover leaf opens q; certify_close is only
+         * retained under existing LET_GPU_VERIFY_BITWISE verification builds. */
+#ifdef LET_GPU_VERIFY_BITWISE
         select.tests = d_tests + test_slots;
         Kokkos::parallel_for("gpu_let_certify_closes", LetNativeRange(ex, 0, end),
             KOKKOS_LAMBDA(int i) {select.certify_close(i);});
+#endif
 
         for(int level = levels - 1; level >= 0; --level) {
             Kokkos::parallel_for("gpu_let_count_level", LetNativeRange(ex, level_start[level], level_start[level + 1]),
@@ -2088,7 +2153,7 @@ static int let_pack_native(const GpuLetPackInput *in, GpuLetPackOutput *out, boo
             KOKKOS_LAMBDA(int i, int &plain, int &rt, int &compact, int &full) {
             const GpuLetSelection s = d_selections[i];
             if((s.source < 0 && s.aux >= 0) || (s.source >= 0 && s.aux != LET_LEAF_TAG_REAL_LEAF)) {
-                d_kinds[i] = LET_WIRE_KIND_FULL;
+                d_kinds[i] = (unsigned char) source.classify_node_selection(s);
                 return;
             }
             LETNodeWire wire;

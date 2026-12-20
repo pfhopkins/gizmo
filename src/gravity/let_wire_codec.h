@@ -172,7 +172,45 @@ struct let_leaf_matches {
     template <class T> KOKKOS_INLINE_FUNCTION void apply(const T &field, const T &value) {if(!let_bytes_equal(&field, &value, sizeof(T))) {ok = 0;}}
 };
 
-enum {LET_WIRE_KIND_FULL = 1, LET_WIRE_KIND_LEAF = 2, LET_WIRE_KIND_LEAF_PLAIN = 3, LET_WIRE_KIND_LEAF_RT = 4, LET_WIRE_KIND_COUNT = 5};
+enum {LET_WIRE_KIND_FULL = 1, LET_WIRE_KIND_LEAF = 2, LET_WIRE_KIND_LEAF_PLAIN = 3, LET_WIRE_KIND_LEAF_RT = 4, LET_WIRE_KIND_NODE_COMPACT = 5, LET_WIRE_KIND_COUNT = 6};
+
+KOKKOS_INLINE_FUNCTION int let_wire_kind_is_leaf(int kind)
+{
+    return kind == LET_WIRE_KIND_LEAF || kind == LET_WIRE_KIND_LEAF_PLAIN || kind == LET_WIRE_KIND_LEAF_RT;
+}
+
+KOKKOS_INLINE_FUNCTION int let_wire_kind_is_node(int kind)
+{
+    return kind == LET_WIRE_KIND_FULL || kind == LET_WIRE_KIND_NODE_COMPACT;
+}
+
+/* Fields omitted by LET_WIRE_KIND_NODE_COMPACT (all must hold canonical zero bits).
+ * Used with let_leaf_matches on encode and let_leaf_assign / LetInstallAssign on decode
+ * so reused SoA slots are explicitly zeroed without leaving stale sink or leaf metadata. */
+template <class V, class R>
+KOKKOS_INLINE_FUNCTION void let_node_compact_zero_fields(V &v, R &w)
+{
+    (void) v; (void) w;
+#ifdef SINK_CALC_DISTANCES
+    v.apply(w.node.sink_mass, (MyFloat) 0);
+    v.apply(w.node.sink_pos, Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0});
+#if defined(SINK_NODE_MOTION_TRACKED)
+    v.apply(w.node.sink_vel, Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0});
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    v.apply(w.node.sink_acc, Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0});
+#endif
+#if defined(SINK_NODE_MOTION_TRACKED)
+    v.apply(w.node.N_SINK, (int) 0);
+#endif
+#endif
+    v.apply(w.leaf_type, (int) 0);
+    v.apply(w.leaf_ags_zeta, (MyFloat) 0);
+    v.apply(w.leaf_force_softening, (MyFloat) 0);
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    v.apply(w.leaf_id, (MyIDType) 0);
+#endif
+}
 
 struct let_wire_kind_sizes {
     int bytes[LET_WIRE_KIND_COUNT];
@@ -200,16 +238,18 @@ struct let_wire_reader {
 template <class C, class R>
 KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 {
-    const int full    = (kind == LET_WIRE_KIND_FULL);
-    const int plain   = (kind == LET_WIRE_KIND_LEAF_PLAIN);
-    const int compact = (kind == LET_WIRE_KIND_LEAF_PLAIN || kind == LET_WIRE_KIND_LEAF_RT);
+    const int full         = (kind == LET_WIRE_KIND_FULL);
+    const int compact_node = (kind == LET_WIRE_KIND_NODE_COMPACT);
+    const int node_like    = (full || compact_node);
+    const int plain        = (kind == LET_WIRE_KIND_LEAF_PLAIN);
+    const int compact      = (kind == LET_WIRE_KIND_LEAF_PLAIN || kind == LET_WIRE_KIND_LEAF_RT);
     c.field(w.node.center);
-    if(full) {c.field(w.node.len); c.field(w.node.u.d.s);}
+    if(node_like) {c.field(w.node.len); c.field(w.node.u.d.s);}
     c.field(w.node.u.d.mass);
-    if(full) {c.field(w.node.u.d.bitflags);}
+    if(node_like) {c.field(w.node.u.d.bitflags);}
     c.field(w.node.u.d.sibling);
     if(!compact) {c.field(w.node.u.d.nextnode);}
-    if(full) {c.field(w.node.Ti_current); c.field(w.node.N_part);}
+    if(node_like) {c.field(w.node.Ti_current); c.field(w.node.N_part);}
     if(!compact) {c.field(w.node.maxsoft);}
 #if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
     if(!compact) {c.field(w.node.gasmass);}
@@ -235,7 +275,7 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
     }
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    if(full) {c.field(w.node.sink_lum); c.field(w.node.sink_lum_grad);}
+    if(node_like) {c.field(w.node.sink_lum); c.field(w.node.sink_lum_grad);}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     if(!compact) {c.field(w.node.cr_injection);}
@@ -268,17 +308,20 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 #endif
     c.field(w.extnode.vs);
     c.field(w.extnode.vmax);
-    if(full) {c.field(w.leaf_tag); c.field(w.remote_id);}
-    c.field(w.leaf_type);
+    if(node_like) {c.field(w.leaf_tag); c.field(w.remote_id);}
+    if(!compact_node)
+    {
+        c.field(w.leaf_type);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
-    c.field(w.leaf_ags_zeta);
+        c.field(w.leaf_ags_zeta);
 #else
-    if(!compact) {c.field(w.leaf_ags_zeta);}
+        if(!compact) {c.field(w.leaf_ags_zeta);}
 #endif
-    c.field(w.leaf_force_softening);
+        c.field(w.leaf_force_softening);
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    c.field(w.leaf_id);
+        c.field(w.leaf_id);
 #endif
+    }
 }
 
 struct let_wire_link_offset_finder {
@@ -326,18 +369,24 @@ struct let_wire_full_patch_offset_finder {
     }
 };
 
-/* Exact byte offsets of sibling, nextnode, and leaf_tag inside a LET_WIRE_KIND_FULL wire
- * record, derived from let_wire_fields() for closed-form non-recursive pop patching on GPU. */
-KOKKOS_INLINE_FUNCTION void let_wire_full_patch_offsets(size_t *sib_off, size_t *next_off, size_t *tag_off)
+/* Exact byte offsets of sibling, nextnode, and leaf_tag inside a node wire record
+ * (LET_WIRE_KIND_FULL or LET_WIRE_KIND_NODE_COMPACT), derived from let_wire_fields()
+ * for closed-form non-recursive pop patching on GPU. */
+KOKKOS_INLINE_FUNCTION void let_wire_node_patch_offsets(int kind, size_t *sib_off, size_t *next_off, size_t *tag_off)
 {
     struct LETNodeWire dummy;
     memset(&dummy, 0, sizeof(dummy));
     let_wire_full_patch_offset_finder f = {&dummy.node.u.d.sibling, &dummy.node.u.d.nextnode, &dummy.leaf_tag,
                                            0, (size_t) -1, (size_t) -1, (size_t) -1};
-    let_wire_fields(f, dummy, LET_WIRE_KIND_FULL);
+    let_wire_fields(f, dummy, kind);
     *sib_off  = f.sib_off;
     *next_off = f.next_off;
     *tag_off  = f.tag_off;
+}
+
+KOKKOS_INLINE_FUNCTION void let_wire_full_patch_offsets(size_t *sib_off, size_t *next_off, size_t *tag_off)
+{
+    let_wire_node_patch_offsets(LET_WIRE_KIND_FULL, sib_off, next_off, tag_off);
 }
 
 /* Classify a leaf record into its most compact exact wire kind (shared SSOT across host
@@ -348,7 +397,12 @@ KOKKOS_INLINE_FUNCTION int let_wire_classify_leaf_ex(const struct LETNodeWire *w
                                                      const Vec3<MyFloat> &raw_v, int has_raw_v)
 {
     (void) raw_v; (void) has_raw_v;
-    if(w->leaf_tag != LET_LEAF_TAG_REAL_LEAF) {return LET_WIRE_KIND_FULL;}
+    if(w->leaf_tag != LET_LEAF_TAG_REAL_LEAF)
+    {
+        let_leaf_matches same = {1};
+        let_node_compact_zero_fields(same, *w);
+        return same.ok ? LET_WIRE_KIND_NODE_COMPACT : LET_WIRE_KIND_FULL;
+    }
     {
         let_leaf_matches same = {1};
         let_leaf_derived_fields(same, *w, ti_build);
@@ -376,18 +430,18 @@ KOKKOS_INLINE_FUNCTION int let_wire_classify_leaf_ex(const struct LETNodeWire *w
 KOKKOS_INLINE_FUNCTION int let_wire_decode(int kind, let_wire_reader &rd, struct LETNodeWire *w, integertime ti_build)
 {
     memset(w, 0, sizeof(*w));
-    if(kind != LET_WIRE_KIND_FULL && kind != LET_WIRE_KIND_LEAF &&
-       kind != LET_WIRE_KIND_LEAF_PLAIN && kind != LET_WIRE_KIND_LEAF_RT) {return 0;}
+    if(kind != LET_WIRE_KIND_FULL && kind != LET_WIRE_KIND_NODE_COMPACT &&
+       !let_wire_kind_is_leaf(kind)) {return 0;}
     let_wire_fields(rd, *w, kind);
     if(rd.bad) {return 0;}
     /* Not sent, because no reader of an imported node uses them: father (an imported node has no
      * father here); the momentum gathered since a kick and the kick time (read only behind the
      * kicked bit, which no shipped record carries); the kernel-length and divergence bounds (drifted,
-     * read by nothing); Flag.  FULL records carry the sender's remote_id so targeted shortfall
-     * patching can request missing children in place; compact leaf kinds leave remote_id = -1
-     * and restore derived leaf fields here. */
+     * read by nothing); Flag.  FULL and NODE_COMPACT records carry the sender's remote_id so
+     * targeted shortfall patching can request missing children in place; compact leaf kinds leave
+     * remote_id = -1 and restore derived leaf fields here. */
     w->node.u.d.father = -1;
-    if(kind == LET_WIRE_KIND_LEAF || kind == LET_WIRE_KIND_LEAF_PLAIN || kind == LET_WIRE_KIND_LEAF_RT)
+    if(let_wire_kind_is_leaf(kind))
     {
         w->remote_id = -1;
         let_leaf_assign set;

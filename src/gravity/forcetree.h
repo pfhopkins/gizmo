@@ -112,8 +112,9 @@ void let_read_foreign_node_from_soa(
  *  the dynamic tree update routes on its own count and guard in force_update_tree. */
 int gravity_walk_route_to_host(long long n_local_active);
 int gravity_walk_route_to_host_ex(const int *idx_list, long long n_local_active);
+int let_foreign_device_resident_runtime(void);
 int let_foreign_aos_is_lazy(void);
-void let_ensure_foreign_aos_materialized(void);
+int let_ensure_foreign_aos_materialized(void);
 unsigned long long let_foreign_aos_mat_count(void);
 unsigned long long let_host_fallbacks(void);
 void let_release_foreign_receive_buffer(void);
@@ -353,7 +354,11 @@ int    force_tree_is_allocated(void);   /* nonzero while tree storage is held */
  *  build, before the first foreign node is installed; a rank importing nothing passes 0 and
  *  does nothing.  Leaves the tree untouched and returns nonzero if the memory is not there. */
 int    force_tree_foreign_needs_physical_grow(long long foreign_needed);
+int    force_tree_foreign_needs_physical_grow_mode(long long foreign_needed, int device_only);
 int    force_tree_grow_foreign_storage(long long foreign_needed, int sync_grow_any = 0);
+void   force_tree_set_device_only_foreign_grow(int enable);
+int    force_tree_host_foreign_slots(void);
+int    force_tree_ensure_host_foreign_backing(int need_foreign);
 
 /*! Can a particle created at this index be carried by the tree that is standing right now?
  *  Father[] and Nextnode[]'s particle segment span All.TreeParticleSlots entries and are NOT resized

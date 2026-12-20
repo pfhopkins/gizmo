@@ -234,6 +234,52 @@ struct GpuLetSource {
         return true;
     }
 
+    KOKKOS_INLINE_FUNCTION int classify_node_selection(const GpuLetSelection &selection) const
+    {
+        /* Fast O(1) classifier for non-real-leaf selections (NODE, TRUNC_NODE, TRUNC_BUCKET)
+         * matching let_wire_classify_leaf_ex() bit-for-bit without full record materialization. */
+        if(selection.source >= 0) {
+            if(!is_node(selection.source)) {return LET_WIRE_KIND_FULL;}
+#ifdef SINK_CALC_DISTANCES
+            const int k = selection.source - node_base;
+            const MyFloat zero_f = (MyFloat) 0;
+            const Vec3<MyFloat> zero_v = {(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
+            const MyFloat sm = (MyFloat) tree.sink_mass[k];
+            if(!let_bytes_equal(&sm, &zero_f, sizeof(MyFloat))) {return LET_WIRE_KIND_FULL;}
+            const Vec3<MyFloat> sp = {(MyFloat) tree.sink_pos[k][0], (MyFloat) tree.sink_pos[k][1], (MyFloat) tree.sink_pos[k][2]};
+            if(!let_bytes_equal(&sp, &zero_v, sizeof(Vec3<MyFloat>))) {return LET_WIRE_KIND_FULL;}
+#ifdef SINK_NODE_MOTION_TRACKED
+            const Vec3<MyFloat> sv = {(MyFloat) tree.sink_vel[k][0], (MyFloat) tree.sink_vel[k][1], (MyFloat) tree.sink_vel[k][2]};
+            if(!let_bytes_equal(&sv, &zero_v, sizeof(Vec3<MyFloat>))) {return LET_WIRE_KIND_FULL;}
+            const int ns = tree.N_SINK[k];
+            if(ns != 0) {return LET_WIRE_KIND_FULL;}
+#endif
+#ifdef SPECIAL_POINT_MOTION
+            const Vec3<MyFloat> sa = {(MyFloat) tree.sink_acc[k][0], (MyFloat) tree.sink_acc[k][1], (MyFloat) tree.sink_acc[k][2]};
+            if(!let_bytes_equal(&sa, &zero_v, sizeof(Vec3<MyFloat>))) {return LET_WIRE_KIND_FULL;}
+#endif
+#endif
+            return LET_WIRE_KIND_NODE_COMPACT;
+        }
+#if TREE_LEAF_BUCKET_SIZE > 1
+        if(selection.aux >= 0 && is_node(selection.aux)) {
+#ifdef SINK_CALC_DISTANCES
+            const int head = ~selection.source;
+            int boundary = tree.sibling[selection.aux - node_base];
+            const int slot = bucket_slot(selection.aux, head, boundary);
+            if(slot < 0) {return LET_WIRE_KIND_FULL;}
+            int n = 0;
+            for(int p = head; p != boundary; p = tree.nextnode_aux[p]) {
+                if(!is_particle(p) || p >= tree.nextnode_aux_size || ++n > TREE_LEAF_BUCKET_SIZE) {return LET_WIRE_KIND_FULL;}
+                if(particles[p].Type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {return LET_WIRE_KIND_FULL;}
+            }
+#endif
+            return LET_WIRE_KIND_NODE_COMPACT;
+        }
+#endif
+        return LET_WIRE_KIND_FULL;
+    }
+
     KOKKOS_INLINE_FUNCTION int classify(const LETNodeWire &wire) const
     {
         Vec3<MyFloat> raw_v = {};

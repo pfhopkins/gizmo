@@ -1091,7 +1091,10 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
             if(let_foreign_aos_is_lazy()) {
                 const int lo = All.TreeNodeIndexBase + MaxNodes;
                 for(int i = 0; i < n; i++) {
-                    if(v.list[i] >= lo && v.list[i] < lo + Numforeignnodes) {let_ensure_foreign_aos_materialized(); break;}
+                    if(v.list[i] >= lo && v.list[i] < lo + Numforeignnodes) {
+                        if(let_ensure_foreign_aos_materialized() != 0) {return 1;}
+                        break;
+                    }
                 }
             }
             /* The host now writes node records and mirror slots a kernel launched earlier may still

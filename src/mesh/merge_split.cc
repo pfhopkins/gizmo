@@ -2052,8 +2052,12 @@ struct TreeRearrangeBatch {
         }
 
         if(!active.empty()) {
-            let_ensure_foreign_aos_materialized();
-            gpu_gravity_tree_ensure_host_aos("merge_split_rearrange");   /* the scan below reads the local node links */
+            if(let_ensure_foreign_aos_materialized() != 0 || !gpu_gravity_tree_ensure_host_aos("merge_split_rearrange")) {
+                failed = true;
+                mode_b_host_tree_invalidate();
+                slots.clear();
+                return;
+            }
             const MapPair *pairs = active.data();
             const int npairs = (int) active.size();
             const int min_k = pairs[0].key;
