@@ -62,6 +62,9 @@
  *   NeighborData is DEVICE-CALLABLE (and host-callable in Mode B):
  *     KOKKOS_INLINE_FUNCTION
  *     load_neighbor(ctx, j, id, active) -> NeighborData
+ *       Optional cache_mode_b_neighbor = true declares that load_neighbor is
+ *       side-effect-free, depends only on ctx and j, and that its loaded fields
+ *       remain stable throughout host pair evaluation (including self-pairs).
  *     Receives a DeviceContext containing UVM-resident pointers (P, CellP,
  *     plus spec-specific extension if Spec::DeviceContext extends the
  *     base). Same function called from device (Mode A) and host (Mode B,
@@ -719,6 +722,13 @@ struct nlr_spec_writes_neighbour_motion<Spec, std::void_t<decltype(Spec::writes_
     : std::integral_constant<bool, Spec::writes_neighbour_motion> {};
 template <typename Spec>
 constexpr bool nlr_spec_writes_neighbour_motion_v = nlr_spec_writes_neighbour_motion<Spec>::value;
+
+/* Whether the existing motion-target list must also refresh shadow masses. */
+template <typename Spec, typename = void>
+struct nlr_spec_writes_neighbour_mass : std::false_type {};
+template <typename Spec>
+struct nlr_spec_writes_neighbour_mass<Spec, std::void_t<decltype(Spec::writes_neighbour_mass)>>
+    : std::integral_constant<bool, Spec::writes_neighbour_mass> {};
 
 /* Optional Spec::marks_motion_targets_inline: when true alongside
  * writes_neighbour_motion, pair_kernel calls gx_motion_target_mark itself only
@@ -2119,6 +2129,7 @@ struct NlrIterDriver {
     bool                              ghost_import_done    = false;     /* Mode A only; cleaned in destructor */
     bool                              radii_active_on_host = false;     /* true on Mode B / Mode D where device never reads radii_uvm / active_set_uvm */
     bool                              host_radii_seeded    = true;      /* false when Mode D will seed L.iter_slot_radius directly on device */
+    bool                              host_buffers_deferred = false;    /* true when large Mode D defers host scratch/accum/radii/active_set allocation unless a host fallback fires */
     std::vector<gpu_neighbor_list_t>  mode_a_cached_gnl;             /* [num_subgroups] */
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
@@ -2142,7 +2153,11 @@ struct NlrIterDriver {
     explicit NlrIterDriver(neighbor_loop_args_iterative& a,
                            const typename Spec::CallScalars& s,
                            bool device_radii_active = true,
-                           bool skip_host_radii_seed = false);
+                           bool skip_host_radii_seed = false,
+                           bool defer_host_buffers = false);
+
+    /* Materialize deferred host per-subgroup arrays lazily before any Mode-B or host fallback. */
+    bool ensure_host_buffers(bool seed_radii_and_active);
 
     /* Destructor frees all UVM allocations + cleans DeviceContext IF
      * ctx_initialized. */
@@ -2442,22 +2457,26 @@ bool nlr_mode_b_rule(long long sum_active, int max_active, int default_sum, int 
  * search mode (MODE_B_SEARCH_ONEWAY / _SYMMETRIC), used where neither the
  * parameterfile nor the Spec sets one.  The symmetric sum scales with NTask. */
 void nlr_default_modeb_thresholds(int search_mode, int *threshold_sum, int *threshold_max);
-/* The Mode-D lower bounds (summed, per-rank max) from the parameterfile pair
- * NeighborLoopModeDThreshold{Sum,Max}; unset, 0 summed and the built-in busiest-rank bound.  Either output may be null. */
+/* The Mode-D lower bounds (summed, rank-local) from the parameterfile pair
+ * NeighborLoopModeDThreshold{Sum,Max}; unset, 0 summed and a placement-dependent rank bound.
+ * Either output may be null. */
 void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max);
+/* The local Mode-D bound, including the offload batch floor. Reduce with MPI_MAX before routing. */
+int nlr_mode_d_rank_bound(void);
 
 /* The three ways the runner answers a neighbour query. */
 enum class NlrMode { A, B, D };
 /* The runner's adaptive mode for Spec at these GLOBAL active counts (summed,
  * per-rank max): B by the Mode-B rule; else D when the loop can be answered by
- * the fused device walk and both Mode-D lower bounds are met; else A.  D is a
+ * the fused device walk and both Mode-D lower bounds are met, with the rank
+ * bound agreed across ranks by MPI_MAX; else A.  D is a
  * request: the caller still needs every rank able to walk on the device, and
  * answers A otherwise.  The one rule both runner entries use; a caller
  * deciding for a span of loops at once (a corridor) asks it for the loop whose
  * choice it stands in for.  Instantiated in neighbor_loop_runner.cc for the
  * Specs a caller asks about. */
 template <typename Spec>
-NlrMode nlr_select_mode(long long sum_active, int max_active);
+NlrMode nlr_select_mode(long long sum_active, int max_active, int agreed_d_rank_bound);
 /* The union ghost import a subgrouped Mode-A call of Spec makes (actives and
  * their unpadded search radii, the OR of the subgroup masks); collective.  The
  * iterative driver's recipe, for a caller importing in Spec's place.

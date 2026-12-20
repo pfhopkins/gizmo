@@ -237,23 +237,15 @@ int hydro_corridor_gather_query_radii_gpu(const int *active_list, const int *dev
 /* Byte size of pre_hydro_force_ghost_payload (0 when compact pre-hydro refresh is disabled). */
 size_t hydro_corridor_pre_hydro_force_payload_bytes(void);
 
-#if !defined(GENERAL_RELATIVITY) && \
-    !defined(HYDRO_SPH) && \
+#if !defined(HYDRO_SPH) && \
     !defined(HYDRO_VOLUME_CORRECTIONS) && \
     !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && \
     !defined(HYDRO_EXACT_FACE_CLOSURE) && \
     !defined(HYDRO_SHIFTED_FACE_CENTROID) && \
-    !defined(TURB_DIFF_DYNAMIC) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
-    !defined(MHD_NON_IDEAL_EVOLVED_FLUX) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(CBE_INTEGRATOR_ON_GAS_MESH) && \
-    !defined(EOS_ELASTIC) && \
     !defined(SOLID_OWN_VELOCITY_GRADIENT) && \
-    !defined(EOS_TILLOTSON) && \
-    !defined(EOS_ANEOS) && \
-    !defined(EOS_HELMHOLTZ) && \
     !defined(CHIMES) && \
     !defined(CHIMES_TURB_DIFF_IONS) && \
     !defined(SHEARING_BOX) && \
@@ -292,10 +284,43 @@ struct corridor_import_payload {
     decltype(gas_cell_data::ConditionNumber) ConditionNumber;
     decltype(gas_cell_data::MaxSignalVel) MaxSignalVel;
     decltype(gas_cell_data::Gradients) Gradients;
+#ifdef GENERAL_RELATIVITY
+    decltype(gas_cell_data::gr) gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     decltype(gas_cell_data::FaceClosureError) FaceClosureError;
 #endif
     decltype(gas_cell_data::InternalEnergyPred) InternalEnergyPred;
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    decltype(gas_cell_data::CompositionType) CompositionType;
+#endif
+#ifdef EOS_CARRIES_YE
+    decltype(gas_cell_data::Ye) Ye;
+#endif
+#ifdef EOS_CARRIES_ABAR
+    decltype(gas_cell_data::Abar) Abar;
+#endif
+#ifdef EOS_ANEOS
+    decltype(gas_cell_data::PhaseID) PhaseID;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+    decltype(gas_cell_data::Temperature) Temperature;
+#endif
+#ifdef EOS_ELASTIC
+    decltype(gas_cell_data::Elastic_Stress_Tensor_Pred) Elastic_Stress_Tensor_Pred;
+    decltype(gas_cell_data::RecentYieldMemory) RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    decltype(gas_cell_data::StrengthFractionPred) StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    decltype(gas_cell_data::Damage) Damage;
+    decltype(gas_cell_data::Distention) Distention;
+    decltype(gas_cell_data::ActiveCracks) ActiveCracks;
+#if ((EOS_DAMAGE_POROSITY) & 1)
+    decltype(gas_cell_data::TensileFlawsPerMass) TensileFlawsPerMass;
+#endif
+#endif
+#endif
 #if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
     decltype(gas_cell_data::Mass) CellMass;
 #endif
@@ -321,8 +346,27 @@ struct corridor_import_payload {
     decltype(gas_cell_data::PhiPred) PhiPred;
 #endif
 #endif
+#ifdef MHD_NON_IDEAL
+    decltype(gas_cell_data::Eta_MHD_OhmicResistivity_Coeff) Eta_MHD_OhmicResistivity_Coeff;
+    decltype(gas_cell_data::Eta_MHD_HallEffect_Coeff) Eta_MHD_HallEffect_Coeff;
+    decltype(gas_cell_data::Eta_MHD_AmbiPolarDiffusion_Coeff) Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    decltype(gas_cell_data::NonIdealMHDFluxPred) NonIdealMHDFluxPred;
+#endif
 #ifdef TURB_DIFFUSION
     decltype(gas_cell_data::TD_DiffCoeff) TD_DiffCoeff;
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+    decltype(gas_cell_data::Norm_hat) Norm_hat;
+    decltype(gas_cell_data::Velocity_bar) Velocity_bar;
+    decltype(gas_cell_data::Velocity_hat) Velocity_hat;
+    decltype(gas_cell_data::Dynamic_numerator) Dynamic_numerator;
+    decltype(gas_cell_data::Dynamic_denominator) Dynamic_denominator;
+    decltype(gas_cell_data::FilterWidth_bar) FilterWidth_bar;
+    decltype(gas_cell_data::TD_DynDiffCoeff) TD_DynDiffCoeff;
+    decltype(gas_cell_data::MagShear_bar) MagShear_bar;
+    decltype(gas_cell_data::VelShear_bar) VelShear_bar;
 #endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     decltype(gas_cell_data::Kappa_Conduction) Kappa_Conduction;
@@ -423,10 +467,41 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.ConditionNumber = c.ConditionNumber;
     dst.MaxSignalVel    = c.MaxSignalVel;
     memcpy(&dst.Gradients, &c.Gradients, sizeof(dst.Gradients));
+#ifdef GENERAL_RELATIVITY
+    dst.gr = c.gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     dst.FaceClosureError = c.FaceClosureError;
 #endif
     dst.InternalEnergyPred = c.InternalEnergyPred;
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    dst.CompositionType = c.CompositionType;
+#endif
+#ifdef EOS_CARRIES_YE
+    dst.Ye = c.Ye;
+#endif
+#ifdef EOS_CARRIES_ABAR
+    dst.Abar = c.Abar;
+#endif
+#ifdef EOS_ANEOS
+    dst.PhaseID = c.PhaseID;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+    dst.Temperature = c.Temperature;
+#endif
+#ifdef EOS_ELASTIC
+    dst.Elastic_Stress_Tensor_Pred = c.Elastic_Stress_Tensor_Pred;
+    dst.RecentYieldMemory = c.RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    dst.StrengthFractionPred = c.StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    dst.Damage = c.Damage; dst.Distention = c.Distention; dst.ActiveCracks = c.ActiveCracks;
+#if ((EOS_DAMAGE_POROSITY) & 1)
+    dst.TensileFlawsPerMass = c.TensileFlawsPerMass;
+#endif
+#endif
+#endif
 #if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
     dst.CellMass = c.Mass;
 #endif
@@ -455,8 +530,27 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_one(
     dst.PhiPred = c.PhiPred;
 #endif
 #endif
+#ifdef MHD_NON_IDEAL
+    dst.Eta_MHD_OhmicResistivity_Coeff = c.Eta_MHD_OhmicResistivity_Coeff;
+    dst.Eta_MHD_HallEffect_Coeff = c.Eta_MHD_HallEffect_Coeff;
+    dst.Eta_MHD_AmbiPolarDiffusion_Coeff = c.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    dst.NonIdealMHDFluxPred = c.NonIdealMHDFluxPred;
+#endif
 #ifdef TURB_DIFFUSION
     dst.TD_DiffCoeff = c.TD_DiffCoeff;
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+    dst.Norm_hat            = c.Norm_hat;
+    dst.Velocity_bar        = c.Velocity_bar;
+    dst.Velocity_hat        = c.Velocity_hat;
+    dst.Dynamic_numerator   = c.Dynamic_numerator;
+    dst.Dynamic_denominator = c.Dynamic_denominator;
+    dst.FilterWidth_bar     = c.FilterWidth_bar;
+    dst.TD_DynDiffCoeff     = c.TD_DynDiffCoeff;
+    dst.MagShear_bar        = c.MagShear_bar;
+    dst.VelShear_bar        = c.VelShear_bar;
 #endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     dst.Kappa_Conduction = c.Kappa_Conduction;
@@ -557,10 +651,41 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
     c.ConditionNumber = src.ConditionNumber;
     c.MaxSignalVel    = src.MaxSignalVel;
     memcpy(&c.Gradients, &src.Gradients, sizeof(c.Gradients));
+#ifdef GENERAL_RELATIVITY
+    c.gr = src.gr;
+#endif
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR) && !defined(EOS_ELASTIC)
     c.FaceClosureError = src.FaceClosureError;
 #endif
     c.InternalEnergyPred = src.InternalEnergyPred;
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    c.CompositionType = src.CompositionType;
+#endif
+#ifdef EOS_CARRIES_YE
+    c.Ye = src.Ye;
+#endif
+#ifdef EOS_CARRIES_ABAR
+    c.Abar = src.Abar;
+#endif
+#ifdef EOS_ANEOS
+    c.PhaseID = src.PhaseID;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+    c.Temperature = src.Temperature;
+#endif
+#ifdef EOS_ELASTIC
+    c.Elastic_Stress_Tensor_Pred = src.Elastic_Stress_Tensor_Pred;
+    c.RecentYieldMemory = src.RecentYieldMemory;
+#ifdef EOS_ELASTIC_MELT
+    c.StrengthFractionPred = src.StrengthFractionPred;
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    c.Damage = src.Damage; c.Distention = src.Distention; c.ActiveCracks = src.ActiveCracks;
+#if ((EOS_DAMAGE_POROSITY) & 1)
+    c.TensileFlawsPerMass = src.TensileFlawsPerMass;
+#endif
+#endif
+#endif
 #if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
     c.Mass = src.CellMass;
 #endif
@@ -589,8 +714,27 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
     c.PhiPred = src.PhiPred;
 #endif
 #endif
+#ifdef MHD_NON_IDEAL
+    c.Eta_MHD_OhmicResistivity_Coeff = src.Eta_MHD_OhmicResistivity_Coeff;
+    c.Eta_MHD_HallEffect_Coeff = src.Eta_MHD_HallEffect_Coeff;
+    c.Eta_MHD_AmbiPolarDiffusion_Coeff = src.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    c.NonIdealMHDFluxPred = src.NonIdealMHDFluxPred;
+#endif
 #ifdef TURB_DIFFUSION
     c.TD_DiffCoeff = src.TD_DiffCoeff;
+#endif
+#ifdef TURB_DIFF_DYNAMIC
+    c.Norm_hat            = src.Norm_hat;
+    c.Velocity_bar        = src.Velocity_bar;
+    c.Velocity_hat        = src.Velocity_hat;
+    c.Dynamic_numerator   = src.Dynamic_numerator;
+    c.Dynamic_denominator = src.Dynamic_denominator;
+    c.FilterWidth_bar     = src.FilterWidth_bar;
+    c.TD_DynDiffCoeff     = src.TD_DynDiffCoeff;
+    c.MagShear_bar        = src.MagShear_bar;
+    c.VelShear_bar        = src.VelShear_bar;
 #endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
     c.Kappa_Conduction = src.Kappa_Conduction;

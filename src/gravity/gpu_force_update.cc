@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <limits.h>
 #include <string.h>
+#include <cstring>
 #include <math.h>
 #include <algorithm>
 #include <memory>
@@ -112,6 +113,7 @@ static size_t g_finish_kick_dev_cap      = 0;
 static constexpr size_t GIZMO_FORCE_UPDATE_RETAIN_CAP = 32ULL * 1024ULL * 1024ULL;
 
 extern "C" void gpu_force_update_hmax_scratch_release(void);
+extern "C" void gpu_hmax_gather_release(void);
 extern "C" int  gpu_pm_pool_trim_if_idle(void);
 
 extern "C" int gpu_force_update_backend_is_device(void)
@@ -134,6 +136,7 @@ void gpu_force_update_release(void)
         g_finish_kick_dev_cap = 0;
     }
     gpu_force_update_hmax_scratch_release();
+    gpu_hmax_gather_release();
     (void) gpu_pm_pool_trim_if_idle();
 }
 
@@ -656,7 +659,16 @@ extern "C" void gpu_force_update_tree(void)
             if(flags_dev[4] || !vmax_raised_dev) {
                 mode_b_host_tree_refresh_nodes_from_device();
             } else if(flags_dev[3] > 0) {
-                mode_b_host_tree_sync_nodes_from_device(vmax_raised_dev, flags_dev[3], vmax_raised_dev);
+                /* vmax_raised_dev is a subset of the kicked chains handled immediately below for GravHostTreeView. */
+                mode_b_host_tree_sync_nodes_from_device(vmax_raised_dev, flags_dev[3], vmax_raised_dev, false);
+            }
+        }
+        /* GravHostTreeView carries dp[] and bitflags for every kicked node (not only vmax raises). */
+        if(grav_host_tree_is_active() && num_active > 0) {
+            if(bring_chains_only && !flags_dev[1] && claim_list_dev && flags_dev[0] > 0) {
+                grav_host_tree_sync_nodes_from_device(claim_list_dev, flags_dev[0], claim_list_dev);
+            } else {
+                grav_host_tree_invalidate();
             }
         }
 
@@ -710,7 +722,18 @@ finish_mpi:
  * ========================================================================= */
 namespace {
 
-using DeviceBuffer = std::unique_ptr<void, decltype(&gizmo_gpu_free_device)>;
+void gpu_force_update_safe_free_device(void *ptr)
+{
+    if(!ptr) {return;}
+    try {
+        gizmo_gpu_free_device(ptr);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90001020, "gpu_force_update: DeviceBuffer free fence failed",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+using DeviceBuffer = std::unique_ptr<void, decltype(&gpu_force_update_safe_free_device)>;
 
 /* Rank-local scratch failures may fall back. Drain the default execution space
  * before unwinding allocations that a submitted kernel could still reference. */
@@ -727,7 +750,7 @@ void scan_recover(const char *site)
 DeviceBuffer scan_active_indices(int count, const char *label)
 {
     const size_t bytes = (size_t) count * sizeof(int);
-    DeviceBuffer active(gizmo_gpu_alloc_device(bytes, label), gizmo_gpu_free_device);
+    DeviceBuffer active(gizmo_gpu_alloc_device(bytes, label), gpu_force_update_safe_free_device);
     if(active && !gizmo_gpu_copy_to_device_staged(active.get(), ActiveParticleList.data(), bytes)) {active.reset();}
     return active;
 }
@@ -775,13 +798,17 @@ bool gpu_timestep_assignment_takes(long count)
 
 bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacement, double dt_turb_driving)
 {
-#ifdef GIZMO_TIMESTEP_DEVICE_SUPPORTED
+#if defined(GIZMO_TIMESTEP_DEVICE_SUPPORTED) && !defined(SUPER_TIMESTEP_DIFFUSION)
     const size_t bytes = (size_t) count * sizeof(TimestepBinEntry);
     if(!gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &) {
+        return false;
+    }
     auto active = scan_active_indices(count, "timestep_active_indices");
     if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "timestep_bins"), gizmo_gpu_free_device);
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "timestep_bins"), gpu_force_update_safe_free_device);
     if(!output) {return false;}
     const int *indices = static_cast<const int *>(active.get());
     auto *bins_out = static_cast<TimestepBinEntry *>(output.get());
@@ -810,7 +837,7 @@ bool gpu_timestep_assign(TimestepBinEntry *steps, int count, double dt_displacem
 #endif
             if(uses_host_physics) {bins_out[j] = {-1, 0, 0}; return;}
             double aphys;
-            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
+            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell, active_bins.mask);
             bins_out[j] = raw < 0 ? TimestepBinEntry{-1, 0, 0}
                                   : timestep_resolve_bin(raw, pp[i].TimeBin, now, active_bins);
         });
@@ -856,13 +883,17 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
     const size_t flg_b = (size_t) count * sizeof(unsigned char);
     if(!gizmo_device_has_room(idx_b + 2u * ev_b + flg_b + 64u, 0.5)) {return false;}
 
-    GIZMO_GPU_ENSURE_ALL_FRESH();
+    try {
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+    } catch(const std::exception &) {
+        return false;
+    }
     auto active = scan_active_indices(count, "timestep_inplace_act");
     if(!active) {return false;}
-    DeviceBuffer d_tmp_buf(gizmo_gpu_alloc_device(ev_b, "timestep_ev_tmp"), gizmo_gpu_free_device);
-    DeviceBuffer d_out_buf(d_tmp_buf ? gizmo_gpu_alloc_device(ev_b, "timestep_ev_out") : nullptr, gizmo_gpu_free_device);
-    DeviceBuffer d_need_buf(d_out_buf ? gizmo_gpu_alloc_device(flg_b, "timestep_ev_need") : nullptr, gizmo_gpu_free_device);
-    DeviceBuffer d_meta_buf(d_need_buf ? gizmo_gpu_alloc_device(2u * sizeof(int), "timestep_ev_meta") : nullptr, gizmo_gpu_free_device);
+    DeviceBuffer d_tmp_buf(gizmo_gpu_alloc_device(ev_b, "timestep_ev_tmp"), gpu_force_update_safe_free_device);
+    DeviceBuffer d_out_buf(d_tmp_buf ? gizmo_gpu_alloc_device(ev_b, "timestep_ev_out") : nullptr, gpu_force_update_safe_free_device);
+    DeviceBuffer d_need_buf(d_out_buf ? gizmo_gpu_alloc_device(flg_b, "timestep_ev_need") : nullptr, gpu_force_update_safe_free_device);
+    DeviceBuffer d_meta_buf(d_need_buf ? gizmo_gpu_alloc_device(2u * sizeof(int), "timestep_ev_meta") : nullptr, gpu_force_update_safe_free_device);
     if(!d_meta_buf) {return false;}
 
     static_assert(TIMEBINS <= 64, "active time bins must fit the device mask");
@@ -885,6 +916,9 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
     bool ok = false;
     TimestepChangeEvent *h_events = nullptr;
 
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    const SuperTimestepDenoms super_denoms = make_super_timestep_denoms();
+#endif
     try {
         Kokkos::deep_copy(exec,
                           Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(d_meta, 2),
@@ -921,7 +955,11 @@ bool gpu_timestep_assign_inplace(int count, double dt_displacement, double dt_tu
             }
 #endif
             double aphys;
-            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell);
+            const integertime raw = timestep_raw_step(i, &aphys, 0, dt_displacement, dt_turb_driving, pp, cell, active_bins.mask
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                                                      , super_denoms
+#endif
+                                                      );
             if(raw < 0) {
                 d_need[j] = 1;
                 d_tmp[j] = {i, -1, -1, 0, 2, 0.0};
@@ -1031,30 +1069,147 @@ bool gpu_timestep_zoom_minmax(int count, integertime *ti_min_out, integertime *t
 #endif
 }
 
+static int             *g_hmax_gather_idx_dev = NULL;
+static int              g_hmax_gather_idx_cap = 0;
+static GpuHmaxParticle *g_hmax_gather_out_dev = NULL;
+static int              g_hmax_gather_out_cap = 0;
+static GpuHmaxParticle *g_hmax_gather_out_pin = NULL;
+static int              g_hmax_gather_pin_cap = 0;
+static bool             g_hmax_gather_in_use  = false;
+static constexpr int    GIZMO_HMAX_GATHER_RETAIN_MAX = 262144;
+
+extern "C" int gpu_hmax_gather_trim_if_idle(void)
+{
+    if(g_hmax_gather_in_use) {return 0;}
+    if(!g_hmax_gather_idx_dev && !g_hmax_gather_out_dev && !g_hmax_gather_out_pin) {return 0;}
+    Kokkos::fence("gpu_hmax_gather_trim");
+    if(g_hmax_gather_idx_dev) { gizmo_gpu_free_device(g_hmax_gather_idx_dev); g_hmax_gather_idx_dev = NULL; }
+    g_hmax_gather_idx_cap = 0;
+    if(g_hmax_gather_out_dev) { gizmo_gpu_free_device(g_hmax_gather_out_dev); g_hmax_gather_out_dev = NULL; }
+    g_hmax_gather_out_cap = 0;
+    if(g_hmax_gather_out_pin) { Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_hmax_gather_out_pin); g_hmax_gather_out_pin = NULL; }
+    g_hmax_gather_pin_cap = 0;
+    return 1;
+}
+
+extern "C" void gpu_hmax_gather_release(void)
+{
+    g_hmax_gather_in_use = false;
+    (void) gpu_hmax_gather_trim_if_idle();
+}
+
 bool gpu_hmax_gather_particles(GpuHmaxParticle *result, int count)
 {
-    const size_t bytes = (size_t) count * sizeof(GpuHmaxParticle);
-    if(!gpu_domain_takes(count) || !gizmo_device_has_room(bytes + (size_t) count * sizeof(int), 0.5)) {return false;}
+    if(!result || count <= 0 || (size_t) count > ActiveParticleList.size() || gizmo_gpu_default_space_is_host()) {return false;}
+    const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
+    const bool hbm_default_hmax =
+        (host_all->GPUParticleLoopOffloadMinCount < 0 && host_all->GPUElementOffloadMinCount < 0 && count >= 1024);
+    const bool allow = gpu_domain_takes(count) ||
+        (gizmo_particle_storage_is_device_resident() && hbm_default_hmax);
+    if(!allow) {return false;}
+    const size_t idx_bytes = (size_t) count * sizeof(int);
+    const size_t out_bytes = (size_t) count * sizeof(GpuHmaxParticle);
+    const bool retain = (!g_hmax_gather_in_use && count <= GIZMO_HMAX_GATHER_RETAIN_MAX);
+    const size_t grow_bytes =
+        ((!retain || count > g_hmax_gather_idx_cap) ? idx_bytes : 0u) +
+        ((!retain || count > g_hmax_gather_out_cap) ? out_bytes : 0u);
+    if(grow_bytes > 0 && !gizmo_device_has_room(grow_bytes, 0.5)) {return false;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    auto active = scan_active_indices(count, "hmax_active_indices");
-    if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "hmax_particle_inputs"), gizmo_gpu_free_device);
-    if(!output) {return false;}
-    const auto *indices = static_cast<const int *>(active.get());
-    auto *records = static_cast<GpuHmaxParticle *>(output.get());
+
+    int *d_idx = NULL;
+    GpuHmaxParticle *d_out = NULL;
+    DeviceBuffer tmp_idx(NULL, gpu_force_update_safe_free_device);
+    DeviceBuffer tmp_out(NULL, gpu_force_update_safe_free_device);
+    struct HmaxGatherGuard {
+        bool &flag;
+        bool active;
+        explicit HmaxGatherGuard(bool &f) : flag(f), active(false) {}
+        void engage() { flag = true; active = true; }
+        ~HmaxGatherGuard() { if(active) { flag = false; } }
+    } gather_guard(g_hmax_gather_in_use);
+    if(retain) {
+        gather_guard.engage();
+        if(count > g_hmax_gather_idx_cap || !g_hmax_gather_idx_dev) {
+            if(g_hmax_gather_idx_dev) {
+                Kokkos::fence();
+                gizmo_gpu_free_device(g_hmax_gather_idx_dev);
+                g_hmax_gather_idx_dev = NULL;
+                g_hmax_gather_idx_cap = 0;
+            }
+            const int cap = (count < 1024) ? 1024 : std::min(GIZMO_HMAX_GATHER_RETAIN_MAX, count + (count >> 1));
+            g_hmax_gather_idx_dev = (int *) gizmo_gpu_alloc_device((size_t) cap * sizeof(int), "hmax_active_indices");
+            if(!g_hmax_gather_idx_dev) {return false;}
+            g_hmax_gather_idx_cap = cap;
+        }
+        if(count > g_hmax_gather_out_cap || !g_hmax_gather_out_dev) {
+            if(g_hmax_gather_out_dev) {
+                Kokkos::fence();
+                gizmo_gpu_free_device(g_hmax_gather_out_dev);
+                g_hmax_gather_out_dev = NULL;
+                g_hmax_gather_out_cap = 0;
+            }
+            const int cap = (count < 1024) ? 1024 : std::min(GIZMO_HMAX_GATHER_RETAIN_MAX, count + (count >> 1));
+            g_hmax_gather_out_dev = (GpuHmaxParticle *) gizmo_gpu_alloc_device((size_t) cap * sizeof(GpuHmaxParticle), "hmax_particle_inputs");
+            if(!g_hmax_gather_out_dev) {return false;}
+            g_hmax_gather_out_cap = cap;
+        }
+        if(count > g_hmax_gather_pin_cap || !g_hmax_gather_out_pin) {
+            if(g_hmax_gather_out_pin) {
+                Kokkos::fence();
+                Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_hmax_gather_out_pin);
+                g_hmax_gather_out_pin = NULL;
+                g_hmax_gather_pin_cap = 0;
+            }
+            const int cap = (count < 1024) ? 1024 : std::min(GIZMO_HMAX_GATHER_RETAIN_MAX, count + (count >> 1));
+            try {
+                g_hmax_gather_out_pin = (GpuHmaxParticle *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>("hmax_particle_pin", (size_t) cap * sizeof(GpuHmaxParticle));
+                if(g_hmax_gather_out_pin) {g_hmax_gather_pin_cap = cap;}
+            } catch(...) {
+                g_hmax_gather_out_pin = NULL;
+                g_hmax_gather_pin_cap = 0;
+            }
+        }
+        d_idx = g_hmax_gather_idx_dev;
+        d_out = g_hmax_gather_out_dev;
+    } else {
+        tmp_idx.reset(gizmo_gpu_alloc_device(idx_bytes, "hmax_active_indices"));
+        if(!tmp_idx) {return false;}
+        tmp_out.reset(gizmo_gpu_alloc_device(out_bytes, "hmax_particle_inputs"));
+        if(!tmp_out) {return false;}
+        d_idx = static_cast<int *>(tmp_idx.get());
+        d_out = static_cast<GpuHmaxParticle *>(tmp_out.get());
+    }
+
+    const int *indices = d_idx;
+    GpuHmaxParticle *records = d_out;
     const particle_data *pp = P;
     const double radius = All.MaxKernelRadius;
+    const Kokkos::DefaultExecutionSpace exec;
+    using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     try {
-        Kokkos::parallel_for("gpu_hmax_pack_inputs", count, KOKKOS_LAMBDA(int j) {
-            records[j] = hmax_particle(indices[j], pp, radius);
-        });
-        Kokkos::fence("gpu_hmax_pack_inputs");
+        Kokkos::deep_copy(exec,
+                          Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_idx, (size_t) count),
+                          Kokkos::View<const int *, Kokkos::HostSpace, Mem>(ActiveParticleList.data(), (size_t) count));
+        Kokkos::parallel_for("gpu_hmax_pack_inputs", Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<int>>(exec, 0, count),
+            KOKKOS_LAMBDA(int j) {
+                records[j] = hmax_particle(indices[j], pp, radius);
+            });
+        if(retain && g_hmax_gather_out_pin && g_hmax_gather_pin_cap >= count) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<GpuHmaxParticle *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>(g_hmax_gather_out_pin, (size_t) count),
+                              Kokkos::View<const GpuHmaxParticle *, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_out, (size_t) count));
+            exec.fence("gpu_hmax_pack_inputs");
+            if(gizmo_gpu_check_last_error("gpu_hmax_pack_inputs", count)) {return false;}
+            std::memcpy(result, g_hmax_gather_out_pin, out_bytes);
+            return true;
+        }
+        exec.fence("gpu_hmax_pack_inputs");
     } catch(...) {
         scan_recover("gpu_hmax_pack_inputs");
         return false;
     }
     return !gizmo_gpu_check_last_error("gpu_hmax_pack_inputs", count)
-           && gizmo_gpu_copy_from_device_staged(result, records, bytes);
+           && gizmo_gpu_copy_from_device_staged(result, records, out_bytes);
 }
 
 #ifdef RT_SOURCE_INJECTION
@@ -1065,7 +1220,7 @@ bool gpu_rt_source_candidates(std::vector<int> &candidates)
     if(!gpu_domain_takes(count) || !gizmo_device_has_room(2 * bytes, 0.5)) {return false;}
     auto active = scan_active_indices(count, "rt_source_active_indices");
     if(!active) {return false;}
-    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"), gizmo_gpu_free_device);
+    DeviceBuffer output(gizmo_gpu_alloc_device(bytes, "rt_source_candidates"), gpu_force_update_safe_free_device);
     if(!output) {return false;}
     const int *indices = static_cast<const int *>(active.get());
     int *selected = static_cast<int *>(output.get());
@@ -1177,9 +1332,9 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         if(!gizmo_gpu_memory_is_host_coherent() && !gizmo_device_has_room(need_bytes, 0.5)) {return 1;}
         g_hmax_update_scratch = (char *) gizmo_gpu_alloc_shared(need_bytes, "hmax_update_scratch");
         if(!g_hmax_update_scratch) {return 1;}
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
-        gizmo_gpu_place_shared(g_hmax_update_scratch, need_bytes, /*host*/ 1, "hmax_update_scratch");
-#endif
+        if(gizmo_particle_storage_is_host_resident()) {
+            gizmo_gpu_place_shared(g_hmax_update_scratch, need_bytes, /*host*/ 1, "hmax_update_scratch");
+        }
         g_hmax_update_scratch_cap = need_bytes;
     }
     char *scratch = g_hmax_update_scratch;
@@ -1312,7 +1467,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
             if(gpu_device_node_list_publish(raised_list_dev, n_raised, All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
                 for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
             }
-            mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, raised_list_dev);
+            mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, raised_list_dev, false);
         }
     }
     DomainNumChanged = domain_count_dev[0];
@@ -1402,7 +1557,9 @@ int gpu_compute_all_force_softening(int mode)
             try {Kokkos::fence();} catch(...) {}
             return 0;
         }
-        return gizmo_gpu_check_last_error("gpu_compute_all_force_softening_all", n) == 0 ? 1 : 0;
+        if(gizmo_gpu_check_last_error("gpu_compute_all_force_softening_all", n) != 0) {return 0;}
+        host_walk_shadow_update_device_indices(nullptr, n);
+        return 1;
     }
 
     const size_t bytes = (size_t) n * sizeof(int);
@@ -1454,8 +1611,10 @@ int gpu_compute_all_force_softening(int mode)
         cleanup();
         return 0;
     }
+    const bool ok = gizmo_gpu_check_last_error("gpu_compute_all_force_softening_active", n) == 0;
+    if(ok) {host_walk_shadow_update_device_indices(d_idx, n);}
     cleanup();
-    return gizmo_gpu_check_last_error("gpu_compute_all_force_softening_active", n) == 0 ? 1 : 0;
+    return ok;
 }
 
 #if defined(PMGRID)
@@ -2688,6 +2847,7 @@ int gpu_gravaccel_special_nuclear_zoom(const int *active_list, int n_active)
         catch(const std::exception &) {}
         ok = false;
     }
+    if(ok) {host_walk_shadow_update_device_indices(d_act, n_active);}
     gizmo_gpu_free_device(d_act);
     if(!ok && launched) {
         gizmo_request_controlled_stop(90009001, "gpu_gravaccel_special_nuclear_zoom: kernel failed after launch",

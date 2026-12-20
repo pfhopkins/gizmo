@@ -844,10 +844,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     UseAllParticles = UseAllTimeBins;
 
     t_tmp = my_second();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
-#endif
-    for(i = 0; i < NumPart; i++) {if(P[i].Ti_current != All.Ti_Current) {drift_particle(i, All.Ti_Current);}}
+    drift_particles_batch(NULL, NumPart, All.Ti_Current);
+    gizmo_exit_bad_stop_if_requested("domain:drift");
     gizmo_mark_kernel_radius_dirty_range(0, NumPart);
     t_drift_loop = timediff(t_tmp, my_second());
     /* The merge/split, the reordering and the drift above are what this row is
@@ -1059,7 +1057,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
     domain_records_drop();
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this decomposition */
+    gpu_domain_end_decomp();   /* retain bounded device scratch across decompositions */
     cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Per-rank particle-type validation. A bad type must not continue into
@@ -1169,10 +1167,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     UseAllParticles = UseAllTimeBins;
 
     double t_tmp2 = my_second();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 256)
-#endif
-    for(i = 0; i < NumPart; i++) {if(P[i].Ti_current != All.Ti_Current) {drift_particle(i, All.Ti_Current);}}
+    drift_particles_batch(NULL, NumPart, All.Ti_Current);
+    gizmo_exit_bad_stop_if_requested("domain:light_drift");
     gizmo_mark_kernel_radius_dirty_range(0, NumPart);
     t_light_drift = timediff(t_tmp2, my_second());
 
@@ -1183,7 +1179,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #endif
 
     t_tmp2 = my_second();
-    MPI_Barrier(MPI_COMM_WORLD);
+    /* This poll is itself an all-rank reduction, so it synchronizes like the barrier it replaces
+     * and drains any stop raised by drift/box-wrapping before extent checks or key generation. */
+    gizmo_exit_bad_stop_if_requested("domain:light_boxwrap");
     t_light_barrier = timediff(t_tmp2, my_second());
     const double t_light_end = my_second();
     double t_light_total = cpu_minus_children(timediff(t_light_start, t_light_end), child0_light);
@@ -1519,7 +1517,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     g_local_leaf_counts_valid = 0;
     domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
     domain_dest_forget();
-    gpu_domain_release();   /* the device scratch of this repartition */
+    gpu_domain_end_decomp();   /* retain bounded device scratch across repartitions */
 
     t1 = my_second();
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");

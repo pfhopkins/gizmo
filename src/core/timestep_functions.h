@@ -197,7 +197,9 @@ static inline struct DriftKickTableView drift_kick_table_view_host(void)
 
 /* The one interpolator. Returns the time integral over [time0, time1] with no
    dilation applied; callers multiply in the factor for the particle or node
-   they are drifting. */
+   they are drifting. table[k] is the cumulative integral at u = k + 1.
+   Only the first interval starts at the implicit zero; the second must
+   interpolate between table[0] and table[1] to stay continuous. */
 KOKKOS_INLINE_FUNCTION
 double drift_kick_table_factor(const double *table, integertime time0, integertime time1,
                                const struct DriftKickTableView *view)
@@ -217,7 +219,7 @@ double drift_kick_table_factor(const double *table, integertime time0, integerti
     if(i1 >= DRIFT_TABLE_LENGTH)
         i1 = DRIFT_TABLE_LENGTH - 1;
 
-    if(i1 <= 1)
+    if(i1 <= 0)
         df1 = u1 * table[0];
     else
         df1 = table[i1 - 1] + (table[i1] - table[i1 - 1]) * (u1 - i1);
@@ -230,7 +232,7 @@ double drift_kick_table_factor(const double *table, integertime time0, integerti
     if(i2 >= DRIFT_TABLE_LENGTH)
         i2 = DRIFT_TABLE_LENGTH - 1;
 
-    if(i2 <= 1)
+    if(i2 <= 0)
         df2 = u2 * table[0];
     else
         df2 = table[i2 - 1] + (table[i2] - table[i2 - 1]) * (u2 - i2);
@@ -1212,9 +1214,8 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 
 /* These builds use host-only physics, shared state or a non-idempotent update
  * before the integer-timeline checks. Keep their full host assignment. */
-#if !defined(FORCE_EQUAL_TIMESTEPS) && !defined(COSMIC_RAY_FLUID) && !defined(GENERAL_RELATIVITY) \
-    && !defined(DM_SIDM) && !defined(EOS_ELASTIC) && !defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) \
-    && !defined(CBE_INTEGRATOR_OWN_MESH) && !defined(SUPER_TIMESTEP_DIFFUSION) \
+#if !defined(FORCE_EQUAL_TIMESTEPS) \
+    && !defined(CBE_INTEGRATOR_OWN_MESH) \
     && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) \
     && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
 #define GIZMO_TIMESTEP_DEVICE_SUPPORTED
@@ -1237,6 +1238,29 @@ inline bool predict_neighbor_position(int i, struct particle_data *particles, st
 #include "predict_functions.h"
 #ifdef GIZMO_TIMESTEP_STELLAR_AGE_DEVICE
 #include "../galaxy_sf/stellar_evolution_functions.h"
+#endif
+#if defined(DM_SIDM)
+#include "../sidm/sidm_helper_functions.h"
+#ifdef GRAIN_COLLISIONS
+#include "../solids/grain_helper_functions.h"
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+static KOKKOS_INLINE_FUNCTION double cosmic_ray_courant_dt_impl(double L_particle, double cr_speed)
+{
+    return 0.4 * (L_particle * All.cf_atime) / cr_speed;
+}
+static KOKKOS_INLINE_FUNCTION double cosmic_ray_transport_dt_impl(int p, int k_CRegy, double L_particle,
+                                                                  struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double kappa_cr_eff = fabs(cell[p].CosmicRayDiffusionCoeff[k_CRegy]);
+    kappa_cr_eff *= cosmicrayfluid_rsol_corrfac(k_CRegy);
+    double cr_m1_speed = CRFLUID_REDUCED_C_CODE(k_CRegy);
+    double cr_speed = DMAX(DMIN(cr_m1_speed, cell[p].MaxSignalVel),
+                           DMIN(cr_m1_speed, kappa_cr_eff / (pp[p].Get_Particle_Size() * All.cf_atime)));
+    return cosmic_ray_courant_dt_impl(L_particle, cr_speed);
+}
 #endif
 template<class ActiveBins>
 static KOKKOS_INLINE_FUNCTION TimestepBinEntry timestep_resolve_bin(integertime raw_step, int binold,
@@ -1477,16 +1501,49 @@ static KOKKOS_INLINE_FUNCTION double timestep_radiation_transport(int p, double 
 }
 #endif
 
+#ifdef SUPER_TIMESTEP_DIFFUSION
+/* Host-evaluated super-timestepping stage denominators shared verbatim with device kernels so
+ * host and GPU never disagree by 1 ULP across libm cos() implementations. */
+struct SuperTimestepDenoms {
+    static constexpr int N_SUBSTEPS = 5;
+    double denom[N_SUBSTEPS];
+};
+static inline SuperTimestepDenoms make_super_timestep_denoms(void)
+{
+    SuperTimestepDenoms s = {};
+    const double nu_substeps = 0.04;
+    for(int j = 0; j < SuperTimestepDenoms::N_SUBSTEPS; ++j) {
+        const double j_p_super = (double)(j + 1);
+        s.denom[j] = (nu_substeps + 1.0) + (nu_substeps - 1.0) * cos(M_PI * (2.0 * j_p_super - 1.0) / (2.0 * (double)SuperTimestepDenoms::N_SUBSTEPS));
+    }
+    return s;
+}
+#endif
+
 static KOKKOS_INLINE_FUNCTION integertime timestep_raw_step(int p, double *aphys, int flag,
                                       double dt_displacement, double dt_turb_driving,
-                                      particle_data *pp, gas_cell_data *cell)
+                                      particle_data *pp, gas_cell_data *cell
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                                      , uint64_t active_bins_mask
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                                      , SuperTimestepDenoms super_denoms
+#endif
+#endif
+                                      )
 {
-    (void) dt_turb_driving;
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    (void) dt_turb_driving;
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+    (void) active_bins_mask;
+#endif
     double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
+#if defined(SUPER_TIMESTEP_DIFFUSION) && defined(GIZMO_TIMESTEP_ASSIGN_DEVICE)
+    const int old_super_j = (pp[p].Type == 0) ? cell[p].Super_Timestep_j : 0;
+    const MyFloat old_super_dt = (pp[p].Type == 0) ? cell[p].Super_Timestep_Dt_Explicit : (MyFloat)0;
+#endif
 #ifdef TRANSPORT_SUBCYCLE
     if(pp[p].Type == 0) {cell[p].Transport_Dt_Subcycle = MAX_REAL_NUMBER;}
 #endif
@@ -2056,11 +2113,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     {
                         if(cell[p].CosmicRayEnergy[k_CRegy] > 0)
                         {
-                            double dt_courant_CR = cosmic_ray_transport_dt(p, k_CRegy, L_particle);
+                            double dt_courant_CR = cosmic_ray_transport_dt_impl(p, k_CRegy, L_particle, pp, cell);
                             dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
                         } else {dt_conduction=10.*dt;}
                     } else {
-                        double dt_courant_CR = cosmic_ray_courant_dt(L_particle, cr_m1_speed);
+                        double dt_courant_CR = cosmic_ray_courant_dt_impl(L_particle, cr_m1_speed);
                         dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
                     }
                     if(dt_conduction < dt) {
@@ -2188,13 +2245,22 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef SUPER_TIMESTEP_DIFFUSION
             /* now use the timestep information above to limit the super-stepping timestep */
             {
-                int N_substeps = 5; /*!< number of sub-steps per super-timestep for super-timestepping algorithm */
-                double nu_substeps = 0.04; /*!< damping parameter (0<nu<1), optimal behavior around ~1/sqrt[N_substeps] */
+                const int N_substeps = SuperTimestepDenoms::N_SUBSTEPS; /*!< number of sub-steps per super-timestep for super-timestepping algorithm */
+#ifndef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                static const SuperTimestepDenoms super_denoms = make_super_timestep_denoms();
+#endif
 
                 /*!< pre-calculate the multipliers needed for the super-timestep sub-step */
                 if(cell[p].Super_Timestep_j == 0) {cell[p].Super_Timestep_Dt_Explicit = dt_superstep_explicit;} // reset dt_explicit //
-                double j_p_super = (double)(cell[p].Super_Timestep_j + 1);
-                double dt_superstep = cell[p].Super_Timestep_Dt_Explicit / ((nu_substeps+1) + (nu_substeps-1) * cos(M_PI * (2*j_p_super - 1) / (2*(double)N_substeps)));
+                const int j_idx = cell[p].Super_Timestep_j;
+                double dt_superstep = 0.0;
+                if(j_idx >= 0 && j_idx < N_substeps) {
+                    dt_superstep = cell[p].Super_Timestep_Dt_Explicit / super_denoms.denom[j_idx];
+                } else {
+                    const double nu_substeps = 0.04;
+                    const double j_p_super = (double)(j_idx + 1);
+                    dt_superstep = cell[p].Super_Timestep_Dt_Explicit / ((nu_substeps+1) + (nu_substeps-1) * cos(M_PI * (2*j_p_super - 1) / (2*(double)N_substeps)));
+                }
 
                 double dt_touse = dt_superstep;
                 if((dt <= dt_superstep)||(cell[p].Super_Timestep_j > 0))
@@ -2214,12 +2280,17 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     if(ti_step>=TIMEBASE) {ti_step=TIMEBASE-1;}
                     while(ti_min > ti_step) {ti_min >>= 1;}  /* make it a power 2 subdivision */
                     ti_step = ti_min;
-                    /* now turn it into a timebin */
-                    int bin = get_timestep_bin(ti_step);
+                    /* now turn it into a timebin (ti_step is a power of 2 in [2, TIMEBASE/2]) */
+                    int bin = 0;
+                    for(integertime ts_bin = ti_step; ts_bin > 1; ts_bin >>= 1) {++bin;}
                     int binold = pp[p].TimeBin;
                     if(bin > binold)  /* timestep wants to increase: check whether it wants to move into a valid timebin */
                     {
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+                        while(((active_bins_mask >> bin) & 1ULL) == 0 && bin > binold) {bin--;} /* make sure the new step is synchronized */
+#else
                         while(TimeBinActive[bin] == 0 && bin > binold) {bin--;} /* make sure the new step is synchronized */
+#endif
                     }
                     /* now convert this -back- to a physical timestep */
                     double dt_allowed = GET_INTEGERTIME_FROM_TIMEBIN(bin) * unit_integertime_in_physical(-1, pp);
@@ -2254,6 +2325,10 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
 
         } // closes if(pp[p].Type == 0) [gas particle check] //
+
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* the solve of this step precedes the assignment, so its marks are above Ti_Current */
+    if(pp[p].Type == 0 && All.PhotoionMaxTimestep > 0) {if(cell[p].PhotoionizedUntil > All.Ti_Current) {dt = DMIN(dt, All.PhotoionMaxTimestep / UNIT_TIME_IN_YR);}}
+#endif
 
 
 #if defined(DM_SIDM)
@@ -2310,6 +2385,27 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         dt_stellar_evol *= timestep_dilation_factor(p, pp);
 #endif
         if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
+    }
+#endif
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
+    if(pp[p].StarIdx > 0 && All.MaxStellarTimestep > 0) { /* living single stars: a cap in physical time, not a step to the death */
+        double dt_star = All.MaxStellarTimestep / UNIT_TIME_IN_YR;
+#ifdef STELLAR_DILATION_LOCAL_FRAME
+        dt_star *= timestep_dilation_factor(p, pp);
+#endif
+#ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
+        if(dt > dt_star) { /* the star's state is in its record, which this kernel does not hold: replay on the host */
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+            pp[p].TimestepDilationFactor = old_dilation;
+#endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+            if(pp[p].Type == 0) {cell[p].Super_Timestep_j = old_super_j; cell[p].Super_Timestep_Dt_Explicit = old_super_dt;}
+#endif
+            return -1;
+        }
+#else
+        if(dt > dt_star && single_star_is_alive(p)) {dt = dt_star;}
+#endif
     }
 #endif
 
@@ -2429,6 +2525,21 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     /* convert the physical timestep to dloga if needed. Note: If comoving integration has not been selected, All.cf_hubble_a=1. */
     dt *= All.cf_hubble_a;
 
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GIZMO_TIMESTEP_ASSIGN_HOST)
+    if(pp[p].Type == 5) {
+        const double wind_mdot = sink_bh_wind_mdot(pp[p]);
+        if(wind_mdot > 0.) {
+            // Accrue approximately one STARFORGE-style launch packet per step.
+            const double packet_mass = sink_bh_wind_packet_size() * target_mass_for_wind_spawning(p);
+            const double min_ticks = 2. * All.Timebase_interval * timestep_dilation_factor(p, pp);
+            const double min_step = 1.01 * DMAX(All.MinSizeTimestep, min_ticks);
+            if(packet_mass > 0.) {
+                dt = DMIN(dt, DMAX(min_step, (packet_mass / wind_mdot) * All.cf_hubble_a));
+            }
+        }
+    }
+#endif
+
     if(dt >= All.MaxSizeTimestep) {dt = All.MaxSizeTimestep;}
 
     if(dt >= dt_displacement) {dt = dt_displacement;}
@@ -2461,6 +2572,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         pp[p].TimestepDilationFactor = old_dilation;
+#endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        if(pp[p].Type == 0) {cell[p].Super_Timestep_j = old_super_j; cell[p].Super_Timestep_Dt_Explicit = old_super_dt;}
 #endif
         return -1;  /* replay this particle on the host for the diagnostic and stop policy */
 #else
@@ -2525,6 +2639,9 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef GIZMO_TIMESTEP_ASSIGN_DEVICE
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         pp[p].TimestepDilationFactor = old_dilation;
+#endif
+#ifdef SUPER_TIMESTEP_DIFFUSION
+        if(pp[p].Type == 0) {cell[p].Super_Timestep_j = old_super_j; cell[p].Super_Timestep_Dt_Explicit = old_super_dt;}
 #endif
         return -1;
 #else

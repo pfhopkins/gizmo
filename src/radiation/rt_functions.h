@@ -23,7 +23,9 @@
  * but not eos_functions.h see only the core/proto.h __host__-only forward
  * declaration, and nvc++ emits warning #20011-D (silent physics error on the
  * device pass). Self-contained header avoids per-caller pre-include burden. */
+#ifndef EOS_FUNCTIONS_HOST_OWNER_TU
 #include "../eos/eos_functions.h"
+#endif
 /* Neutrino opacity / absorbed-fraction / Ye-feedback bodies, called below from
    rt_kappa, rt_absorb_frac_albedo and rt_update_driftkick. Defined inline there
    so the device pass has a definition rather than an unresolvable extern call. */
@@ -756,7 +758,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
  * via its existing #undef KOKKOS_INLINE_FUNCTION re-include of rt_functions.h.
  * ======================================================================== */
 KOKKOS_INLINE_FUNCTION
-double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+double get_equilibrium_dust_temperature_estimate_impl(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell, bool write_dust_temp)
 {
 #if defined(RT_INFRARED)
     if(i >= 0) {return cell[i].Dust_Temperature;} // this is pre-computed -- simply return it
@@ -822,10 +824,25 @@ double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_
     } else { // IR term is not vanishingly small. we will assume the IR radiation temperature is equal to the local Tdust. lacking any direct evolution of that field, this is a good proxy, and exact in the locally-IR-optically-thick limit. in the locally-IR-thin limit it slightly under-estimates Tdust, but usually in that limit the other terms dominate anyways, so this is pretty safe //
         double T0=2.92, q=pow(T0*e_IR,0.25), y=(T_cmb*e_CMB + T_hiegy*e_HiEgy)/(T0*e_IR*q); if(y<=1) {Tdust_eqm=T0*q*(0.8+sqrt(0.04+0.1*y));} else {double y5=pow(y,0.2), y5_3=y5*y5*y5, y5_4=y5_3*y5; Tdust_eqm=T0*q*(1.+15.*y5_4+sqrt(1.+30.*y5_4+25.*y5_4*y5_4))/(20.*y5_3);} // this gives an extremely accurate and exactly-joined solution to the full quintic equation assuming T_rad_IR=T_dust
     }
+    const double Tdust_clamped = DMAX(DMIN(Tdust_eqm , 2000.) , 1.); // limit at sublimation temperature or some very low temp //
 #if defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-    cell[i].Dust_Temperature = DMAX(DMIN(Tdust_eqm , 2000.) , 1.);
+    if(write_dust_temp && i >= 0) {cell[i].Dust_Temperature = Tdust_clamped;}
+#else
+    (void)write_dust_temp;
 #endif
-    return DMAX(DMIN(Tdust_eqm , 2000.) , 1.); // limit at sublimation temperature or some very low temp //
+    return Tdust_clamped;
+}
+
+KOKKOS_INLINE_FUNCTION
+double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return get_equilibrium_dust_temperature_estimate_impl(i, shielding_factor_for_exgalbg, T, pp, cell, true);
+}
+
+KOKKOS_INLINE_FUNCTION
+double get_equilibrium_dust_temperature_estimate_readonly(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return get_equilibrium_dust_temperature_estimate_impl(i, shielding_factor_for_exgalbg, T, pp, cell, false);
 }
 #endif /* COOLING */
 
@@ -2618,6 +2635,7 @@ double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_d
 #include "../galaxy_sf/stellar_evolution_functions.h"
 #include "../sinks/sink_functions.h"
 #include "../core/predict_functions.h"
+#include "../galaxy_sf/stellar_evolution_tables.h"
 
 #define SET_ACTIVE_RT_CHECK() if(mode<0) {return 1;} else {active_check=1;}
 
@@ -2770,6 +2788,55 @@ KOKKOS_INLINE_FUNCTION int rt_get_lum_band_stellarpopulation(int i, int mode, do
 {
     if(!is_galsf_stellar_candidate_type(pp[i].Type, All.ComovingIntegrationOn)) {return 0;} // only star-type particles act in this subroutine //
     if(pp[i].Mass <= 0 || !isfinite(pp[i].Mass)) {return 0;} // (P[].Mass is SSOT for particle mass; CellP[].Mass is gas-only and uninitialized for stars)
+#ifdef GALSF_RESOLVEDISM /* single stars: band luminosities from the stellar tables at the drawn mass, birth metallicity and age (pfhopkins/gizmo#69) */
+    {
+        if(pp[i].StarIdx <= 0) {return 0;} // no record: no source
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const StellarTablesView T = All.StellarTablesDev;
+#else
+        const StellarTablesView T = stellar_tables_host_view();
+#endif
+        const int s = pp[i].StarIdx - 1; int active_check = 0;
+        StblCell c; stbl_idx_ZM(T, log10(All.SingleStarRecDev.M_drawn[s]), log10(All.SingleStarRecDev.Z_birth[s]), &c.iz, &c.fz, &c.im, &c.fm); // one grid search per star, read by every lookup below
+        const double t_ms = evaluate_time_since_t_initial_in_Gyr_core(pp[i].StellarAge) * 1.e9 - stbl_interp2d_at(T.t_PMS, c); // table age [yr]: since the start of the main sequence
+        if(!(t_ms > 0) || t_ms >= stbl_interp2d_at(T.lifetime_yr, c)) {return 0;} // dark before the main sequence and after death
+#if defined(RT_OPTICAL_NIR) || defined(RT_NUV) || defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_CHEM_PHOTOION)
+        SET_ACTIVE_RT_CHECK(); // a table band shines: mode < 0 is answered here, before any band lookup
+#endif
+        stbl_idx_bsearch(T.log_age, STBL_NAGE, log10(t_ms), &c.ia, &c.fa);
+#define STAR_TABLE_LUM(col) (stbl_unlog(stbl_interp3d_at(T.col, c)) / UNIT_LUM_IN_CGS) /* table [erg/s] to code units; the caller applies the reduced speed of light */
+#ifdef RT_INFRARED
+        lum[RT_FREQ_BIN_INFRARED] = 0; // no direct infrared
+#endif
+#ifdef RT_OPTICAL_NIR
+        lum[RT_FREQ_BIN_OPTICAL_NIR] = STAR_TABLE_LUM(log_L_OPT_NIR); // table: 0.4-3.4 eV
+#endif
+#ifdef RT_NUV
+        lum[RT_FREQ_BIN_NUV] = STAR_TABLE_LUM(log_L_NUV); // table: 3.4-8 eV
+#endif
+#ifdef RT_PHOTOELECTRIC
+        lum[RT_FREQ_BIN_PHOTOELECTRIC] = STAR_TABLE_LUM(log_L_FUV_M1); // 8-13.6 eV
+#endif
+#ifdef RT_LYMAN_WERNER
+        lum[RT_FREQ_BIN_LYMAN_WERNER] = STAR_TABLE_LUM(log_L_LW); // 11.2-13.6 eV, inside the photoelectric band
+#endif
+#ifdef RT_CHEM_PHOTOION
+#ifdef RT_PHOTOION_MULTIFREQUENCY /* each bin: the table's photon rate [1/s] at the bin's mean photon energy, since the chemistry counts photons */
+        lum[RT_FREQ_BIN_H0] = STAR_TABLE_LUM(log_Q_ion_H0) * All.rt_nu_eff_eV[RT_FREQ_BIN_H0] * ELECTRONVOLT_IN_ERGS; // 13.6-24.6 eV
+        lum[RT_FREQ_BIN_He0] = STAR_TABLE_LUM(log_Q_ion_He0) * All.rt_nu_eff_eV[RT_FREQ_BIN_He0] * ELECTRONVOLT_IN_ERGS; // 24.6-54.4 eV
+        {   /* one table rate above 54.4 eV: split into 54.4-70 and > 70 eV as the band energies L_ion_He1 : L_ion_He2, each over its bin's mean photon energy */
+            const double q = STAR_TABLE_LUM(log_Q_He1) * ELECTRONVOLT_IN_ERGS, n1 = STAR_TABLE_LUM(log_L_ion_He1) / All.rt_nu_eff_eV[RT_FREQ_BIN_He1], n2 = STAR_TABLE_LUM(log_L_ion_He2) / All.rt_nu_eff_eV[RT_FREQ_BIN_He2];
+            const double f1 = (n1 + n2 > 0) ? n1 / (n1 + n2) : 1; // no band energy: all in the lower bin
+            lum[RT_FREQ_BIN_He1] = q * f1 * All.rt_nu_eff_eV[RT_FREQ_BIN_He1]; lum[RT_FREQ_BIN_He2] = q * (1 - f1) * All.rt_nu_eff_eV[RT_FREQ_BIN_He2];
+        }
+#else
+        lum[RT_FREQ_BIN_H0] = STAR_TABLE_LUM(log_Q_ion) * All.rt_nu_eff_eV[RT_FREQ_BIN_H0] * ELECTRONVOLT_IN_ERGS; // one band: the table's photon rate [1/s] at the bin's mean photon energy, since the chemistry counts photons
+#endif
+#endif
+#undef STAR_TABLE_LUM
+        return active_check;
+    }
+#endif
     int active_check = 0; // default to inactive //
 #if defined(GALSF) /* basically none of these modules make sense without the GALSF module active */
     double star_age = evaluate_stellar_age_Gyr_core(i, pp), m_sol = pp[i].Mass * UNIT_MASS_IN_SOLAR; // (P[].Mass is SSOT for stellar mass; CellP[].Mass is zero for Type 4)

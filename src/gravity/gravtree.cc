@@ -85,8 +85,17 @@ static int GravWalkPacketCap = 1, GravWalkBatchCap = GRAVITY_PRIMARY_LOOP_BATCH_
 static size_t GravWalkThreadBytes = 0, GravWalkBatchBytes = 0;
 static void gravity_walk_workspace_allocate(int host_candidates)
 {
-    GravWalkPacketCap = (host_candidates < TREE_QUERY_PACKET_SIZE) ? host_candidates : TREE_QUERY_PACKET_SIZE;
-    GravWalkBatchCap = (GravWalkPacketCap > GRAVITY_PRIMARY_LOOP_BATCH_SIZE) ? GravWalkPacketCap : GRAVITY_PRIMARY_LOOP_BATCH_SIZE;
+    const int nthr = (maxThreads > 1) ? maxThreads : 1;
+    const long long twice_nthr = 2LL * nthr;
+    const int packet_max = TREE_QUERY_PACKET_SIZE;
+    int batch_min = GRAVITY_PRIMARY_LOOP_BATCH_SIZE;
+    GravWalkPacketCap = std::max(0, std::min(host_candidates, packet_max));
+    if(host_candidates > 0 && nthr > 1 && host_candidates < twice_nthr * packet_max) {
+        const int packet_cap = (host_candidates + twice_nthr - 1) / twice_nthr;
+        GravWalkPacketCap = std::min(GravWalkPacketCap, packet_cap);
+        if(host_candidates < twice_nthr * batch_min) {batch_min = 1;}
+    }
+    GravWalkBatchCap = std::max(1, std::max(GravWalkPacketCap, batch_min));
     GravWalkBatchBytes = ((3 * GravWalkBatchCap * sizeof(int)) + 63) & ~((size_t) 63);   /* indices, list positions, interaction counts */
     GravWalkThreadBytes = GravWalkBatchBytes + ((GravWalkPacketCap > 0) ? force_treewalk_workspace_bytes_per_thread(GravWalkPacketCap) : 0);
     GravWalkWorkspace = (char *) mymalloc("GravWalkWorkspace", (size_t) maxThreads * GravWalkThreadBytes);
@@ -528,6 +537,9 @@ void gravity_tree(void)
     }
     gravity_last_ninter_prepare(NumPart);
 gravity_walk_attempt:
+#ifdef GRAVTREE_STELLAR_SOURCE_CACHE
+    force_treewalk_begin_stellar_source_cache();
+#endif
 
     /* begin main communication and tree-walk loop. note the ewald-iter terms here allow for multiple iterations for periodic-tree corrections if needed */
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
@@ -557,11 +569,18 @@ gravity_walk_attempt:
          * walk that actually happened on both accelerated and host-only builds. */
         tstart = my_second();
         int host_candidates = 0;   /* the Ewald-correction walk takes every target alone, so its host loop needs no packets */
-        if(Ewald_iter == 0) {gpu_gravtree_walk_primary(&host_candidates);}
-        else                {gpu_ewald_walk_primary();}
+        if(Ewald_iter == 0) {
+            gpu_gravtree_walk_primary(&host_candidates);
+        } else {
+            gpu_ewald_walk_primary();
+        }
         tend = my_second();
-        if(Ewald_iter == 0) {timetree1 += timediff(tstart, tend);}
-        else                {timetree2 += timediff(tstart, tend);}
+        const double dt_grav_primary_dispatch = timediff(tstart, tend);
+        if(Ewald_iter == 0) {timetree1 += dt_grav_primary_dispatch;}
+        else                {timetree2 += dt_grav_primary_dispatch;}
+        if(Ewald_iter == 0 && host_candidates == 0) {
+            gizmo_particle_storage_note_consumer_time(1, dt_grav_primary_dispatch);
+        }
         if(Ewald_iter == 0) {
             if(host_candidates == 0) {
                 /* Device walk completed all candidates or candidacy skipped every active particle;
@@ -586,7 +605,25 @@ gravity_walk_attempt:
             BufferFullFlag = 0; Nexport = 0; tstart = my_second();
 
             if(NextParticle < GravPrimaryLoopLen) {
-#ifdef _OPENMP
+                /* Both host walks can read the coherent shadow and compact host-DRAM gravity mirror before any leaf is drifted. */
+                host_walk_shadow_ensure_built();
+                int ght_cands = host_candidates;
+                if(Ewald_iter != 0) {
+                    ght_cands = 0;
+                    for(int q = NextParticle; q < GravPrimaryLoopLen; q++) {
+                        const int active_pos = GravPrimaryCandPos ? GravPrimaryCandPos[q] : q;
+                        const int pi = ActiveParticleList[active_pos];
+                        if(!ProcessedFlag[pi] && gravity_treewalk_candidate_prewalk(pi, active_pos)) {
+                            ght_cands++;
+                            if(ght_cands >= 32) {break;}
+                        }
+                    }
+                }
+                grav_host_tree_ensure_built(ght_cands);
+                /* In a GR build where drift can change Mass, the exception's Mass test
+                 * must be serialized with those writes. GR currently disables self-gravity. */
+#if defined(_OPENMP) && !(defined(GENERAL_RELATIVITY) && defined(GR_DRIFT_REINVERTS) && \
+                         (defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(GR_TEST_PARTICLE)))
 #pragma omp parallel
 #endif
                 {
@@ -598,7 +635,10 @@ gravity_walk_attempt:
                     gravity_primary_loop(&mainthreadid);	/* do local particles and prepare export list */
                 }
             }
-            tend = my_second(); timetree1 += timediff(tstart, tend);
+            tend = my_second();
+            const double dt_grav_host_walk = timediff(tstart, tend);
+            timetree1 += dt_grav_host_walk;
+            if(host_candidates > 0) {gizmo_particle_storage_note_consumer_time(0, dt_grav_host_walk);}
 
             /* ============================================================
              * CPU gravity export round-trip is RETIRED.
@@ -1108,8 +1148,9 @@ gravity_walk_attempt:
      * unattributed. */
     cpu_charge(CPU_TREEWALK1, timeall - timewait2);
     cpu_charge(CPU_TREEWAIT2, timewait2);
+    double gravwork_new = 0.0;
 #ifndef SELFGRAVITY_OFF
-    gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data());
+    gravity_last_ninter_note_active_means(ActiveParticleList.data(), (int) ActiveParticleList.size(), grav_work_at_call_start.data(), &gravwork_new);
 #endif
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
     /* Everything below feeds only rank 0's timings report, so it is reduced to rank 0, only in builds that
@@ -1159,10 +1200,6 @@ gravity_walk_attempt:
     const int maxnumnodes = (int) packet_fail_max[slot_numnodes];
     /* The real-valued report, one sum and one maximum. The interaction total the walks recorded into GravWork
      * is summed beside Costtotal for the consistency check below. */
-    double gravwork_new = 0;
-#ifndef SELFGRAVITY_OFF
-    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {gravwork_new += (double) P[ActiveParticleList[ii]].GravWork - (double) grav_work_at_call_start[ii];}
-#endif
     const double timetree = timetree1 + timetree2, plb = (NumPart / ((double) All.TotNumPart)) * NTask;
     double sum_local[6] = {timetree, timetree1, timetree2, Costtotal, gravwork_new, Ewaldcount}, sum_tot[6] = {0};
     double max_local[4] = {timetree, timetree1, timetree2, plb}, max_tot[4] = {0};
@@ -1241,6 +1278,7 @@ void *gravity_primary_loop(void *p)
     int *batch = (int *) thread_ws, *batch_pos = batch + GravWalkBatchCap, *ninter = batch + 2 * GravWalkBatchCap;
     void *walk_ws = thread_ws + GravWalkBatchBytes;   /* present only when packet_cap > 0, i.e. when the primary walk has host candidates */
     const int packet_cap = GravWalkPacketCap;
+    double local_cost = 0;
     /* what a completed walk hands to the rest of the step: the interaction count is work for the
      * next domain decomposition (gravity_record_walk_work, which the device walk records through
      * too); each thread writes only its own targets, so no synchronization is needed beyond the
@@ -1249,10 +1287,7 @@ void *gravity_primary_loop(void *p)
     {
         gravity_record_walk_work(target, n_interactions);
         gravity_last_ninter_record(target, n_interactions);
-#ifdef _OPENMP
-#pragma omp atomic
-#endif
-        Costtotal += n_interactions;
+        local_cost += n_interactions;
         ProcessedFlag[target] = 1;
     };
     while(1)
@@ -1326,6 +1361,12 @@ void *gravity_primary_loop(void *p)
         }
         if(buffer_full) {break;}
     } // while loop
+    if(local_cost > 0) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+        Costtotal += local_cost;
+    }
     return NULL;
 }
 

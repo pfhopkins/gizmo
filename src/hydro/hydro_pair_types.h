@@ -27,10 +27,11 @@
 
 /* What one call of the hydro pair function (hydro_accumulate_neighbor) computes:
    the full hydro pass, or the first / a later transport sub-step (TRANSPORT_SUBCYCLE). */
-#define HYDRO_PAIR_HYDRO_PASS         0
-#define HYDRO_PAIR_SUBSTEP_FIRST      1
-#define HYDRO_PAIR_SUBSTEP_LATER      2
-#define HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY 3
+#define HYDRO_PAIR_HYDRO_PASS             0
+#define HYDRO_PAIR_SUBSTEP_FIRST          1
+#define HYDRO_PAIR_SUBSTEP_LATER          2
+#define HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY    3
+#define HYDRO_PAIR_SUBSTEP_COOLING_REPLAY 4
 /* Later sub-steps may skip the reconstruction and Riemann solve only where nothing they
    feed into the transport fluxes changes between sub-steps: not with MFV (each sub-step's
    mass flux carries cosmic rays across the face), not with cooling inside the sub-steps
@@ -41,38 +42,80 @@
 #define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
 #endif
 
+#if defined(TRANSPORT_SUBCYCLE) && (defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID)) \
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) \
+    && !defined(CHIMES) && !defined(COOL_GRACKLE)
+#define TRANSPORT_SUBSTEP_KICK_INPLACE_GPU 1
+#endif
+
 /* Later transport sub-steps can replay cached pair geometry (written on sub-step 0)
  * when every enabled transport consumer reads only those cached pair scalars plus
- * current per-cell transport fields (no kernel.dp, rinv, bhat, or alfven2). */
+ * current per-cell transport fields (or, for !RT_EVOLVE_FLUX diffusion, canonical
+ * wrapped dp/r computed directly from P[j].Pos). */
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
     !defined(CBE_INTEGRATOR_RADIATION) && \
-    !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
     !(defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 1)) && \
     !defined(RT_EVOLVE_INTENSITIES) && \
-    (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION)))
+    (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && !defined(RT_M1_SECONDORDER) && (!defined(RT_EVOLVE_FLUX) || defined(RT_ENHANCED_NUMERICAL_DIFFUSION))))
 #define HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+#endif
+
+/* Under TRANSPORT_SUBCYCLE_COOLING + MFM (where post-cooling Pressure/SoundSpeed require
+ * re-running the Riemann solve on every sub-step), mesh positions, masses, densities,
+ * NV_T, and VelPred are still frozen across all sub-steps: cache the 64-byte finite-volume
+ * face geometry on sub-step 0 and replay it on s > 0 (0-ULP exact, skipping kernel_main,
+ * cbrt(V_j), CellP[j].NV_T loads, compute_finitevol_faces, and zero-area/out-of-radius pairs). */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING) && \
+    defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY) && \
+    !defined(CBE_INTEGRATOR_RADIATION) && !defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION)
+#define HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE 1
+#endif
+
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE)
+static_assert(false, "HYDRO_PAIR_SUBSTEP_CACHED_GEOM and HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE must be mutually exclusive");
 #endif
 
 /* Compact POD caching frozen pair geometry from transport sub-step 0
  * for the prefix of CSR pairs that execute on later sub-steps (s > 0).
  * Without COSMIC_RAY_FLUID, r and vsig are never read by the cached RT evaluator,
- * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth). */
-#if !defined(COSMIC_RAY_FLUID)
+ * so the struct shrinks from 64 B -> 48 B (25% less HBM footprint & pair bandwidth).
+ * Under CRFLUID_EVOLVE_SCATTERINGWAVES, vsig/r are unused and replaced by A_dot_bhat
+ * + capped Alfven speeds (72 B).
+ * Under HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE, caches Face_Area_Vec, Face_Area_Norm
+ * (<0 early-skip sentinel, 0 zero-face sentinel, >0 valid face), and Particle_Size_j
+ * (48 B; face_vel_i/j are recomputed from live VelPred to stay exact if radiation
+ * cooling modifies velocities). */
+#if !defined(COSMIC_RAY_FLUID) && !defined(HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE)
 #define HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY 1
 #endif
 struct transport_substep_pair_geom {
     double Face_Area_Vec[3];
-    double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
+    double Face_Area_Norm;   /* 0.0 (or <0.0 cooling early-skip) sentinel */
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+    double Particle_Size_j;
+    double pad_;             /* 48-byte alignment */
+#else
     double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
-#ifndef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+#if defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    double A_dot_bhat;       /* Face_Area_Vec . bhat from sub-step 0 */
+    double alfven_i;         /* sqrt(kernel.alfven2_i) (capped) from sub-step 0 */
+    double alfven_j;         /* sqrt(kernel.alfven2_j) (capped) from sub-step 0 */
+#elif !defined(HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY)
     double vsig;             /* kernel.vsig from sub-step 0 Riemann solve */
     double r;                /* kernel.r */
 #endif
     double Particle_Size_j;  /* cell size of neighbor j */
+#endif
 };
-#ifdef HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
+static_assert(sizeof(struct transport_substep_pair_geom) == 48,
+              "Cooling-substep transport_substep_pair_geom must be 48 bytes");
+#elif defined(HYDRO_PAIR_SUBSTEP_GEOM_RT_ONLY)
 static_assert(sizeof(struct transport_substep_pair_geom) == 48,
               "RT-only transport_substep_pair_geom must be 48 bytes");
+#elif defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+static_assert(sizeof(struct transport_substep_pair_geom) == 72,
+              "Scattering-wave transport_substep_pair_geom must be 72 bytes");
 #else
 static_assert(sizeof(struct transport_substep_pair_geom) == 64,
               "transport_substep_pair_geom must be 64 bytes");
@@ -90,14 +133,22 @@ static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value
 #define GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
 #endif
 
-/* Direct fused Kokkos kernel + cached 24-byte pair weight vector for the
- * transported-fields-only gradient refresh when neither slope-limiter extrema
- * nor in-loop Eddington-tensor differencing is active (covers MFM/MFV CR and
- * first-order M1 RT builds). */
+/* Direct fused Kokkos kernel + cached 24-byte pair weight vector (plus 1-byte
+ * pair mask & MyFloat MaxDistance under GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED)
+ * for the transported-fields-only gradient refresh across MFM/MFV CR, first-order
+ * M1 RT, FLD, and OTVET builds. */
 #if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
-    !defined(GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED) && \
-    !defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+    !(defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX))
 #define TRANSPORT_GRADIENTS_DIRECT_FASTPATH
+#endif
+
+/* Fuse rt_update_kappas_for_cell() directly into transport_gradients_evaluate_gpu()
+ * whenever every opacity branch is device-callable (eliminates a full-array host C2C
+ * sweep on every RADTRANSFER transport sub-step). */
+#if defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH) && defined(RADTRANSFER) && \
+    !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(COOL_GRACKLE) && !defined(CHIMES) && \
+    !(defined(RT_INFRARED) && defined(COOLING) && !defined(RT_CHEM_PHOTOION))
+#define TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU 1
 #endif
 
 /* Frozen 24-byte pair gradient weight vector (-wk_for_grad * dp) cached on
@@ -143,6 +194,11 @@ struct transport_pair_reciprocals {
     double inv_atime;
 #ifdef COSMIC_RAY_FLUID
     double cr_inv_vol_j_phys;
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    double A_dot_bhat;
+    double alfven_i;
+    double alfven_j;
+#endif
 #endif
 };
 
@@ -184,6 +240,11 @@ double hll_correction_fn(double ui, double uj, double wt, double kappa,
     return -1.0 * k_hll * Face_Area_Norm * v_hll * (ui - uj);
 }
 
+/* ownership of a pair exchange (METALS_EXACT_PAIRWISE_EXCHANGE): the endpoint in the lower time bin (always active when the other is)
+   applies it to both cells; in equal bins each side applies half; otherwise the other side does it */
+#define PAIR_EXCHANGE_I_OWNS(bin_i, bin_j) ((bin_i) < (bin_j))
+#define PAIR_EXCHANGE_SPLIT(bin_i, bin_j)  ((bin_i) == (bin_j))
+
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
 struct transport_substep_out {
 #if defined(RT_SOLVER_EXPLICIT)
@@ -199,6 +260,9 @@ struct transport_substep_out {
 #endif
 #ifdef COSMIC_RAY_FLUID
     MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    MyDouble DtCosmicRayAlfvenEnergy[N_CR_PARTICLE_BINS][2];
+#endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
     MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
 #endif
@@ -208,7 +272,7 @@ struct transport_substep_out {
 #endif
 };
 
-#if defined(TRANSPORT_SUBCYCLE) && defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID) && !defined(CBE_INTEGRATOR_RADIATION)
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(COSMIC_RAY_FLUID) && !defined(CBE_INTEGRATOR_RADIATION)
 #define TRANSPORT_SUBSTEP_COMPACT_HBM
 /* Compact device-resident cell snapshot (~312 B/cell vs ~3,336 B/cell for P+CellP)
  * holding every per-cell field read by hydro_substep_cached_kernel on later sub-steps.
@@ -279,7 +343,6 @@ struct transport_substep_cell_geom {
     !defined(EOS_TILLOTSON) && \
     !defined(EOS_HELMHOLTZ) && \
     !defined(MHD_MODIFIED_GRADIENT) && \
-    !defined(MHD_NON_IDEAL) && \
     !defined(KERNEL_CRK_FACES) && \
     !defined(COSMIC_RAY_FLUID) && \
     !defined(CBE_INTEGRATOR_RADIATION) && \
@@ -304,6 +367,14 @@ struct transport_restore_tier1_payload {
     decltype(gas_cell_data::VelPred) VelPred;
     decltype(gas_cell_data::NV_T) NV_T;
     decltype(gas_cell_data::ConditionNumber) ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    decltype(gas_cell_data::Eta_MHD_OhmicResistivity_Coeff) Eta_MHD_OhmicResistivity_Coeff;
+    decltype(gas_cell_data::Eta_MHD_HallEffect_Coeff) Eta_MHD_HallEffect_Coeff;
+    decltype(gas_cell_data::Eta_MHD_AmbiPolarDiffusion_Coeff) Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    decltype(gas_cell_data::NonIdealMHDFluxPred) NonIdealMHDFluxPred;
+#endif
     decltype(gas_cell_data::Rad_E_gamma_Pred) Rad_E_gamma_Pred;
     decltype(gas_cell_data::Rad_Flux_Pred) Rad_Flux_Pred;
     decltype(gas_cell_data::Rad_Kappa) Rad_Kappa;
@@ -356,6 +427,14 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_pack_one(
     dst.VelPred         = c.VelPred;
     dst.NV_T            = c.NV_T;
     dst.ConditionNumber = c.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    dst.Eta_MHD_OhmicResistivity_Coeff = c.Eta_MHD_OhmicResistivity_Coeff;
+    dst.Eta_MHD_HallEffect_Coeff = c.Eta_MHD_HallEffect_Coeff;
+    dst.Eta_MHD_AmbiPolarDiffusion_Coeff = c.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    dst.NonIdealMHDFluxPred = c.NonIdealMHDFluxPred;
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     dst.FlagForConstrainedGradients = c.FlagForConstrainedGradients;
 #endif
@@ -405,6 +484,14 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_unpack_one(
     c.VelPred         = src.VelPred;
     c.NV_T            = src.NV_T;
     c.ConditionNumber = src.ConditionNumber;
+#ifdef MHD_NON_IDEAL
+    c.Eta_MHD_OhmicResistivity_Coeff = src.Eta_MHD_OhmicResistivity_Coeff;
+    c.Eta_MHD_HallEffect_Coeff = src.Eta_MHD_HallEffect_Coeff;
+    c.Eta_MHD_AmbiPolarDiffusion_Coeff = src.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    c.NonIdealMHDFluxPred = src.NonIdealMHDFluxPred;
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     c.FlagForConstrainedGradients = src.FlagForConstrainedGradients;
 #endif
@@ -618,5 +705,165 @@ static inline void transport_substep_direct_ghost_unpack_wire(
 #endif
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
+
+#ifdef TRANSPORT_SUBCYCLE
+/* Single-source-of-truth sub-step ghost field visitors shared between host packing
+ * (transport_subcycle.cc) and device HBM packing/unpacking (density_gpu.cc).
+ * Every field visited is trivially copyable; functors carry KOKKOS_INLINE_FUNCTION
+ * so nvcc/hipcc emit zero host/device call warnings. */
+struct transport_field_byte_counter {
+    size_t bytes;
+    template <typename T>
+    KOKKOS_INLINE_FUNCTION void operator()(const T &field) { bytes += sizeof(field); }
+};
+struct transport_field_byte_packer {
+    char *dst;
+    template <typename T>
+    KOKKOS_INLINE_FUNCTION void operator()(const T &field) { memcpy(dst, &field, sizeof(field)); dst += sizeof(field); }
+};
+struct transport_field_byte_unpacker {
+    const char *src;
+    template <typename T>
+    KOKKOS_INLINE_FUNCTION void operator()(T &field) { memcpy(&field, src, sizeof(field)); src += sizeof(field); }
+};
+
+template <typename Visit>
+static KOKKOS_INLINE_FUNCTION void transport_substep_ghost_fields(struct particle_data &p, struct gas_cell_data &c, Visit &&visit)
+{
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    visit(c.InternalEnergy); visit(c.InternalEnergyPred);
+    visit(c.Pressure); visit(c.Temperature); visit(c.Gamma); visit(c.MeanMolecularWeight);
+    visit(c.Ne); visit(c.HI);
+#if defined(RT_SOLVER_EXPLICIT)
+    /* Mixed-frame radiative cooling back-reaction updates both Vel and VelPred. */
+    visit(p.Vel); visit(c.VelPred);
+#endif
+#if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)
+    visit(c.HII);
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    visit(c.u_anchor);
+#endif
+#ifdef EOS_GENERAL
+    visit(c.SoundSpeed);
+#ifdef EOS_CARRIES_YE
+    visit(c.Ye);
+#endif
+#ifdef EOS_CARRIES_ABAR
+    visit(c.Abar);
+#endif
+#endif
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2)
+    visit(c.MolecularMassFraction);
+#if defined(COOL_MOLECFRAC_NONEQM)
+    visit(c.MolecularMassFraction_perNeutralH);
+#endif
+#endif
+#ifdef GIZMO_TRACK_ELECTRON_STATE
+    visit(c.n_e_cell); visit(c.T_e_cell);
+#ifdef TWO_TEMPERATURE_PLASMA
+    visit(c.u_e_cell);
+#endif
+#endif
+#ifdef RT_CHEM_PHOTOION
+    visit(c.HII);
+#ifdef RT_CHEM_PHOTOION_HE
+    visit(c.HeI); visit(c.HeII); visit(c.HeIII);
+#endif
+#endif
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature_CoolingWeighted);
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    visit(c.CosmicRayEnergyPred); visit(c.CosmicRayFluxPred); visit(c.CosmicRayEnergy);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    visit(c.CosmicRay_Number_in_Bin); visit(c.Flux_Number_to_Energy_Correction_Factor);
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    visit(c.CosmicRayAlfvenEnergyPred); visit(c.CosmicRayDiffusionCoeff);
+#endif
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_E_gamma_Pred);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    visit(c.CBE_Rad_moments_pred);
+#ifdef RT_INFRARED
+    visit(c.CBE_Rad_IR_S_pred);
+#endif
+#endif
+#ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+#if !defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(CBE_INTEGRATOR_RADIATION) && defined(RT_INFRARED)
+    visit(c.Rad_Kappa[RT_FREQ_BIN_INFRARED]);
+    visit(c.Radiation_Temperature);
+#else
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
+#endif
+#ifdef RT_EVOLVE_FLUX
+    visit(c.Rad_Flux_Pred);
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+    visit(c.Rad_Intensity_Pred);
+#endif
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+    visit(c.ET);
+#endif
+#endif
+    (void)p; (void)c; (void)visit;
+}
+
+static inline size_t transport_substep_ghost_record_bytes_ssot(void)
+{
+    static struct particle_data p_probe;
+    static struct gas_cell_data probe;
+    transport_field_byte_counter counter{0};
+    transport_substep_ghost_fields(p_probe, probe, counter);
+    return counter.bytes;
+}
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+template <typename Visit>
+static KOKKOS_INLINE_FUNCTION void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    visit(c.CBE_Rad_gradients);
+#ifdef RT_INFRARED
+    visit(c.CBE_Rad_IR_S_gradients);
+#endif
+#endif
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    visit(c.CosmicRayDiffusionCoeff);
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    visit(c.Rad_Flux_Limiter);
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_ET);
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_Grad); visit(c.Gradients.Rad_Flux_Grad);
+#endif
+    (void)c; (void)visit;
+}
+
+static inline size_t transport_gradient_ghost_record_bytes_ssot(void)
+{
+    static struct gas_cell_data probe;
+    transport_field_byte_counter counter{0};
+    transport_gradient_ghost_fields(probe, counter);
+    return counter.bytes;
+}
+#endif /* TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS */
+#endif /* TRANSPORT_SUBCYCLE */
 
 #endif /* HYDRO_PAIR_TYPES_H */

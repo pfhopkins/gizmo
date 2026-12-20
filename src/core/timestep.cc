@@ -22,6 +22,9 @@
 #include "../solids/grain_helper_functions.h"
 #endif
 #endif
+#ifdef COSMIC_RAY_FLUID
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
+#endif
 
 /*! \file timestep.c
  *  routines for assigning new timesteps
@@ -492,7 +495,7 @@ void find_timesteps(void)
     {
         if(xyz_global[k][0] > -1.e10) { // this indicates that the special particle was active on one task
             All.SpecialParticle_Position_ForRefinement[k] = {xyz_global[k][0], xyz_global[k][1], xyz_global[k][2]}; // variable was updated, update global variable as needed
-            if(special_particle_active_with_this_index[k]>=0) {P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global[k]; special_particle_mass_local[k] += mass_to_sum_global[k];} // the special particle lives here with this id, so we can update it with this mass
+            if(special_particle_active_with_this_index[k]>=0) {P[special_particle_active_with_this_index[k]].Mass += mass_to_sum_global[k]; host_walk_shadow_update_particle(special_particle_active_with_this_index[k]); special_particle_mass_local[k] += mass_to_sum_global[k];} // the special particle lives here with this id, so we can update it with this mass
             All.Mass_Accreted_By_SpecialParticle[k] = 0; // reset this variable on all processors because we have added it now to the special particle, to conserve mass properly
         }
     }
@@ -531,7 +534,11 @@ void find_timesteps(void)
      * after its full active-particle timestep loop has drained. No MPI
      * inside get_timestep() — ranks complete that loop at different
      * cumulative counts so any per-particle collective would deadlock. */
+#ifdef KETJU_REGULARIZATION
+    ketju_find_regions(); /* does this collective, with a flag of its own in it */
+#else
     gizmo_collect_controlled_stop();
+#endif
 
     cpu_charge(CPU_FIND_TIMESTEPS, measure_time());
 }
