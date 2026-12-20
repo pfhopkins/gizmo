@@ -908,7 +908,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
                                         int *outside_flag_dev, bool mark_dirty_spatial = false,
-                                        const int *count_dev = NULL);
+                                        const int *count_dev = NULL, bool defer_shadow_dirty = false);
 int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1);
 int gizmo_gpu_do_box_wrapping(void);
 int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand);
@@ -943,12 +943,9 @@ extern "C" int gx_qbuild_pool_trim_if_idle(void);
 extern "C" void gx_qbuild_pool_release(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
-/* Lower the compact HBM cutoff only when the cached-geometry overlapped HBM
- * transport pipeline exists and resident storage + repeated substeps amortize setup.
- * Note: HYDRO_PAIR_SUBSTEP_CACHED_GEOM is defined later in hydro_pair_types.h, so
- * check the exact Config.sh/precompiler_logic.h predicates directly here.
- * Configs that refresh gradients per substep or evolve cosmic-ray fluids (e.g. M13)
- * keep the original 2048-row / 262144-pair host OpenMP crossover. */
+/* Lower the compact HBM cutoff when resident storage + repeated substeps amortize
+ * setup (RT cached-geometry overlapped pipeline, or discrete-HBM cosmic-ray fluid
+ * under OTH-01 where drift/density/gradients/hydro/kicks already execute in HBM). */
 static inline bool transport_substep_resident_work(int n_rows, int n_substeps)
 {
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) \

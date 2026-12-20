@@ -321,6 +321,9 @@ void     mode_b_host_tree_note_bound_change(void);
 static inline uint64_t mode_b_tree_bound_epoch(void) { return mode_b_host_tree_bound_epoch(); }
 static inline void     mode_b_tree_note_bound_change(void) { mode_b_host_tree_note_bound_change(); }
 
+/* Canonical node-open drift slack shared by host Mode-B walks and GPU sender remote-leaf prediction. */
+static constexpr double MODE_B_NODE_H_SLACK = 0.0;
+
 /* Read-only top-leaf geometry and canonical symmetric node-bound prediction at `ti_now`.
  * Uses the host tree snapshot `hv` when available and falls back to live Nodes[]/Extnodes[],
  * sharing the exact drift-widening, radius-growth, and MODE_B_NODE_H_SLACK logic of the walker. */

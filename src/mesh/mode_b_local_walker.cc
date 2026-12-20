@@ -576,7 +576,7 @@ static inline int sphere_aabb_overlap_len(const double pos[3],
  * (particle_radius_drifts_with_divergence_P): uncapped over the node's interval,
  * since a member may drift several times inside it. Over-search is safe (extra
  * candidates filter at the leaf); under-search is a correctness bug. */
-static constexpr double MODE_B_NODE_H_SLACK = 0.0;  /* no node-open drift slack; legacy has none (relies on force_update_hmax cadence + 0.866*len node term) */
+/* MODE_B_NODE_H_SLACK is defined in mode_b_local_walker.h (SSOT for host walks and GPU sender prep). */
 
 /* Read-only node box-length and SYMMETRIC per-type radius prediction at ti_now.
  *

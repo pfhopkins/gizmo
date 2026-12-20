@@ -412,7 +412,7 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
  * Returns: 0 on success, -1 on prelaunch refusal (safe to fall back), >0 on postlaunch failure. */
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
                                         int *outside_flag_dev, bool mark_dirty_spatial,
-                                        const int *count_dev)
+                                        const int *count_dev, bool defer_shadow_dirty)
 {
     if(n_idx <= 0) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
@@ -462,7 +462,7 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         phase_open = false;
         if(gizmo_gpu_memory_is_host_coherent()) {
             host_walk_shadow_update_device_indices(idx_dev, n_idx);
-        } else {
+        } else if(!defer_shadow_dirty) {
             host_walk_shadow_mark_dirty_epoch();
         }
         return 0;
@@ -485,7 +485,7 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         return -1;
     }
 #else
-    (void)idx_dev; (void)time1; (void)outside_flag_dev; (void)mark_dirty_spatial; (void)count_dev;
+    (void)idx_dev; (void)time1; (void)outside_flag_dev; (void)mark_dirty_spatial; (void)count_dev; (void)defer_shadow_dirty;
     return -1;
 #endif
 }

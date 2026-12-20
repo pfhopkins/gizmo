@@ -1216,9 +1216,9 @@ static void transport_substep_cache_acquire(void)
             const int64_t full_pairs = gizmo_sym_neighbor_list.total_pairs;
             if(full_pairs <= (int64_t)max_pairs_w) {
                 const size_t full_bytes = (size_t)full_pairs * sizeof(struct transport_grad_pair_weight);
-                if(full_bytes <= max_sz - substep_staging && full_bytes + substep_staging <= max_sz - prior_cache_bytes) {
+                if(full_bytes <= max_sz - substep_staging) {
                     const size_t need_bytes = (g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= full_pairs)
-                        ? (substep_staging + prior_cache_bytes) : (full_bytes + substep_staging + prior_cache_bytes);
+                        ? substep_staging : (full_bytes + substep_staging);
                     if(gizmo_device_has_room(need_bytes, 0.5)) {
                         n_pairs_grad_req = full_pairs;
                     }
@@ -1235,10 +1235,10 @@ static void transport_substep_cache_acquire(void)
             const size_t try_bytes = overflow ? 0 : ((size_t)try_pairs * sizeof(struct transport_grad_pair_weight));
             size_t req_bytes = 0;
             if(!overflow) {
-                if(try_bytes > max_sz - substep_staging || try_bytes + substep_staging > max_sz - prior_cache_bytes) {
+                if(try_bytes > max_sz - substep_staging) {
                     overflow = 1;
                 } else {
-                    req_bytes = try_bytes + substep_staging + prior_cache_bytes;
+                    req_bytes = try_bytes + substep_staging;
                 }
             }
             if(!overflow) {
@@ -1248,23 +1248,28 @@ static void transport_substep_cache_acquire(void)
                     g_substep_grad_weights = (struct transport_grad_pair_weight *) malloc(try_bytes);
                     got = (g_substep_grad_weights != NULL) ? 1 : 0;
                 } else if(g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= try_pairs) {
-                    if(gizmo_device_has_room(substep_staging + prior_cache_bytes, 0.5)) {
+                    if(gizmo_device_has_room(substep_staging, 0.5)) {
                         g_substep_grad_weights = g_substep_grad_weights_dev_pool;
                         got = 1;
                     }
                 } else {
-                    if(g_substep_grad_weights_dev_pool) {
-                        gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
-                        g_substep_grad_weights_dev_pool = NULL;
-                        g_substep_grad_weights_dev_cap = 0;
-                    }
-                    if(gizmo_device_has_room(req_bytes, 0.5)) {
-                        g_substep_grad_weights_dev_pool = (struct transport_grad_pair_weight *)
-                            gizmo_gpu_alloc_device(try_bytes, "transport_grad_weights");
+                    const size_t pool_bytes = g_substep_grad_weights_dev_pool
+                        ? (size_t)g_substep_grad_weights_dev_cap * sizeof(struct transport_grad_pair_weight) : 0;
+                    const size_t delta_bytes = (req_bytes > pool_bytes) ? (req_bytes - pool_bytes) : 0;
+                    if(gizmo_device_has_room(delta_bytes, 0.5)) {
                         if(g_substep_grad_weights_dev_pool) {
-                            g_substep_grad_weights_dev_cap = try_pairs;
-                            g_substep_grad_weights = g_substep_grad_weights_dev_pool;
-                            got = 1;
+                            gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
+                            g_substep_grad_weights_dev_pool = NULL;
+                            g_substep_grad_weights_dev_cap = 0;
+                        }
+                        if(gizmo_device_has_room(req_bytes, 0.5)) {
+                            g_substep_grad_weights_dev_pool = (struct transport_grad_pair_weight *)
+                                gizmo_gpu_alloc_device(try_bytes, "transport_grad_weights");
+                            if(g_substep_grad_weights_dev_pool) {
+                                g_substep_grad_weights_dev_cap = try_pairs;
+                                g_substep_grad_weights = g_substep_grad_weights_dev_pool;
+                                got = 1;
+                            }
                         }
                     }
                 }

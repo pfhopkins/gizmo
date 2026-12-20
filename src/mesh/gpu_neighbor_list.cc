@@ -529,6 +529,8 @@ struct GxSenderMirror {
     float *widen_allowed, *growth_allowed;
     unsigned char *stale, *fb_flag;
     int cap_leaf_meta;
+    long meta_tree_gen;
+    uint64_t meta_build_gen;
     uint64_t stale_uploaded_epoch;
     bool reverse_built;
     int n_reverse_spans, cap_reverse_spans, cap_reverse_l1, cap_reverse_l2;
@@ -1664,13 +1666,27 @@ static void gx_sender_build_reverse_index(GxSenderMirror &m, const SourceReachDe
     gx_sender_release_reverse_index(m);
 }
 
-static constexpr int GX_SENDER_REVERSE_INDEX_MIN_QUERIES = 4096;
+bool gx_sender_mirror_is_current(unsigned int supply_mask, double j_reach_scale)
+{
+    SourceReachDeviceSnapshot s{};
+    if(!source_reach_map_get_device_raw_snapshot(&s, supply_mask, j_reach_scale, nullptr)) {return false;}
+    const GxSenderMirror &m = g_gx_sender_ws.mirror;
+    const long tree_gen = force_treebuild_generation();
+    return m.top && m.tree_epoch == tree_gen && m.map_gen == tree_gen &&
+           m.build_gen == s.build_gen && m.stale_epoch == s.stale_epoch &&
+           m.bound_epoch == s.bound_epoch && m.ti_now == s.ti_now &&
+           m.type_mask == s.type_mask && m.j_reach_scale == s.j_reach_scale &&
+           m.n_top == s.n_top_walk && m.n_own == s.n_own &&
+           m.n_leaf == s.n_leaf_to_own_slot && m.n_recv == (int)s.n_recv &&
+           m.n_remote == s.n_remote && m.reverse_built;
+}
 
 /* Build GxSenderMirror's per-step remote bounds, fallback list, and fallback clusters
  * directly on the GPU from gpu_gravity_tree_soa() / device AoS without invoking CPU
- * source_reach_map_build_split_prep() or D2H top-node packing. Reverse index is built
- * lazily only when n_queries >= GX_SENDER_REVERSE_INDEX_MIN_QUERIES. */
-static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double now_drift, int n_queries)
+ * source_reach_map_build_split_prep() or D2H top-node packing. Always builds the reverse
+ * index on update (amortized by the caller's work-proportional admission gate) so long-span
+ * own leaves never bounce queries back to the CPU with fallback=3. */
+static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double now_drift)
 {
     if(s.n_recv < 0 || s.n_recv > (int64_t)INT_MAX || s.n_top_walk <= 0 || s.n_own <= 0 ||
        s.n_leaf_to_own_slot <= 0 || s.n_remote <= 0 || !s.widen_allowed || !s.growth_allowed || !s.stale) {
@@ -1679,13 +1695,13 @@ static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double
     GxSenderMirror &m = g_gx_sender_ws.mirror;
     const long tree_gen = force_treebuild_generation();
     const bool static_same = m.top && m.leaf_node_off && m.tree_epoch == tree_gen && m.map_gen == tree_gen &&
+        m.meta_tree_gen == tree_gen && m.meta_build_gen == s.build_gen &&
         m.build_gen == s.build_gen && m.n_top == s.n_top_walk && m.n_own == s.n_own &&
         m.n_leaf == s.n_leaf_to_own_slot && m.n_recv == (int)s.n_recv && m.n_remote == s.n_remote;
     const bool prep_same = static_same && m.stale_epoch == s.stale_epoch &&
         m.bound_epoch == s.bound_epoch && m.ti_now == s.ti_now &&
         m.type_mask == s.type_mask && m.j_reach_scale == s.j_reach_scale;
-    const bool want_reverse = (n_queries >= GX_SENDER_REVERSE_INDEX_MIN_QUERIES);
-    if(prep_same && (!want_reverse || m.reverse_built)) {return 1;}
+    if(prep_same && m.reverse_built) {return 1;}
 
     const Kokkos::DefaultExecutionSpace exec;
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
@@ -1766,6 +1782,8 @@ static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double
             copy(m.stale, s.stale, (size_t)s.n_remote * sizeof(unsigned char));
             /* Fence before h_leaf_off leaves scope. */
             exec.fence("gx_sender_mirror_static_upload");
+            m.meta_tree_gen = tree_gen;
+            m.meta_build_gen = s.build_gen;
             m.stale_uploaded_epoch = s.stale_epoch;
         } else if(!stale_same) {
             copy(m.stale, s.stale, (size_t)s.n_remote * sizeof(unsigned char));
@@ -1826,9 +1844,9 @@ static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double
                                 hi = rp.center[d] + extent;
                             });
                         l1[i] = c;
-                        if(c.half_ext[0] < 0.0) {bad = 1;}
-                    }, Kokkos::Max<int>(bad1));
-                if(gizmo_gpu_check_last_error("gx_sender_fb_l1", n_l1) || bad1) {return 0;}
+                        if(c.half_ext[0] < 0.0) {bad += 1;}
+                    }, Kokkos::Sum<int>(bad1));
+                if(gizmo_gpu_check_last_error("gx_sender_fb_l1", n_l1) || bad1 > 0) {return 0;}
                 Kokkos::parallel_reduce("gx_sender_fb_l2", Policy(exec, 0, n_l2),
                     KOKKOS_LAMBDA(int i, int &bad) {
                         const int first = i * fanout;
@@ -1840,15 +1858,13 @@ static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double
                                 hi = ch.half_ext[0] < 0.0 ? INFINITY : ch.center[d] + ch.half_ext[d];
                             });
                         l2[i] = c;
-                        if(c.half_ext[0] < 0.0) {bad = 1;}
-                    }, Kokkos::Max<int>(bad2));
-                if(gizmo_gpu_check_last_error("gx_sender_fb_l2", n_l2) || bad2) {return 0;}
+                        if(c.half_ext[0] < 0.0) {bad += 1;}
+                    }, Kokkos::Sum<int>(bad2));
+                if(gizmo_gpu_check_last_error("gx_sender_fb_l2", n_l2) || bad2 > 0) {return 0;}
             }
         }
-        if(want_reverse) {
-            gx_sender_build_reverse_index(m, s, exec);
-            m.reverse_built = true;
-        }
+        gx_sender_build_reverse_index(m, s, exec);
+        m.reverse_built = true;
     } catch(...) {
         gx_sender_mirror_release();
         return 0;
@@ -1862,7 +1878,7 @@ static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double
     return 1;
 }
 
-static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s, int n_queries)
+static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s)
 {
     if(s.n_recv < 0 || s.n_recv > (int64_t)INT_MAX || s.n_top_walk <= 0 || s.n_own <= 0 || s.n_leaf_to_own_slot <= 0 || s.n_remote <= 0) {
         return 0;
@@ -1876,8 +1892,7 @@ static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s, int n_quer
     const bool reverse_same = static_same && m.stale_epoch == s.stale_epoch &&
         m.bound_epoch == s.bound_epoch && m.ti_now == s.ti_now &&
         m.type_mask == s.type_mask && m.j_reach_scale == s.j_reach_scale;
-    const bool want_reverse = (n_queries >= GX_SENDER_REVERSE_INDEX_MIN_QUERIES);
-    if(reverse_same && (!want_reverse || m.reverse_built)) {return 1;}
+    if(reverse_same && m.reverse_built) {return 1;}
     m.tree_epoch = -1;
     m.map_gen = -1;
     if(!reverse_same) {m.reverse_built = false; m.n_reverse_spans = 0;}
@@ -1930,7 +1945,7 @@ static int gx_sender_alloc_mirror(const SourceReachDeviceSnapshot &s, int n_quer
             if(s.n_fb_l1 > 0) copy(m.fb_l1, s.fb_l1, (size_t)s.n_fb_l1 * sizeof(*m.fb_l1));
             if(s.n_fb_l2 > 0) copy(m.fb_l2, s.fb_l2, (size_t)s.n_fb_l2 * sizeof(*m.fb_l2));
         }
-        if(want_reverse && !m.reverse_built) {
+        if(!m.reverse_built) {
             gx_sender_build_reverse_index(m, s, exec);
             m.reverse_built = true;
         }
@@ -2086,11 +2101,11 @@ int gx_device_sender_walk(const struct gx_query_t *h_queries, int n_queries,
         bool raw_ok = false;
         double now_drift = 0.0;
         if(source_reach_map_get_device_raw_snapshot(&snap, supply_mask, jscale, &now_drift)) {
-            raw_ok = (gx_sender_alloc_mirror_gpu(snap, now_drift, n_queries) != 0);
+            raw_ok = (gx_sender_alloc_mirror_gpu(snap, now_drift) != 0);
         }
         if(!raw_ok) {
             if(!source_reach_map_get_device_snapshot(&snap, supply_mask, jscale)) return decline(GX_SENDER_REACH);
-            if(!gx_sender_alloc_mirror(snap, n_queries)) return decline(GX_SENDER_REACH_UPLOAD);
+            if(!gx_sender_alloc_mirror(snap)) return decline(GX_SENDER_REACH_UPLOAD);
         }
     }
     GxTopLeafMapView leafmap;
@@ -6489,7 +6504,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 #endif
                     if(try_zero_fence_ngb_drift) {
                         const int rc_async = drift_particles_device_unique_async(
-                            d_behind, (int)npairs, time1, d_cnt + 1, /*mark_dirty_spatial=*/true, /*count_dev=*/d_cnt);
+                            d_behind, (int)npairs, time1, d_cnt + 1, /*mark_dirty_spatial=*/true,
+                            /*count_dev=*/d_cnt, /*defer_shadow_dirty=*/true);
                         if(rc_async == 0) {
                             async_ngb_drift_used = true;
                             drift_done_on_gpu = true;
@@ -6888,14 +6904,20 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                 }
             }
             if(async_ngb_drift_used && g_ngl_scratch_pool.drift_cnt) {
-                /* Drain async drift + publish DomainExtentOutgrownLocal before drift_pool_guard
-                 * releases d_behind/d_cnt or any host fallback reads P[]. */
-                int ngb_outside = 0;
+                /* Drain async drift + publish count & DomainExtentOutgrownLocal before releasing
+                 * drift_pool_guard (avoids redundant whole-device destructor fence and empty shadow bump). */
+                int ngb_cnt_ext[2] = {0, 0};
                 Kokkos::deep_copy(dt_ex,
-                    Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&ngb_outside, 1),
-                    Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ngl_scratch_pool.drift_cnt + 1, 1));
+                    Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(ngb_cnt_ext, 2),
+                    Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(g_ngl_scratch_pool.drift_cnt, 2));
                 dt_ex.fence("ngb_drift_outside");
-                if(ngb_outside) {DomainExtentOutgrownLocal = 1;}
+                drift_pool_guard.release();
+                if(ngb_cnt_ext[0] > 0) {
+                    if(!gizmo_gpu_memory_is_host_coherent()) {host_walk_shadow_mark_dirty_epoch();}
+                    gizmo_note_device_geometry_write();
+                    nlr_mode_b_sym_step_cache_invalidate();
+                }
+                if(ngb_cnt_ext[1]) {DomainExtentOutgrownLocal = 1;}
                 if(gizmo_gpu_check_last_error("ngb_drift_unique_async", num_active, 0) != 0) {
                     if(gizmo_controlled_stop_local_reason() == NULL) {
                         gizmo_request_controlled_stop(90009001, "ngb_collect_behind_gpu: async device drift failed",
@@ -6915,7 +6937,13 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         "ngl_build_impl: GPU drift/trim recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
-                if(async_ngb_drift_used) {DomainExtentOutgrownLocal = 1;}
+                drift_pool_guard.release();
+                if(async_ngb_drift_used) {
+                    if(!gizmo_gpu_memory_is_host_coherent()) {host_walk_shadow_mark_dirty_epoch();}
+                    gizmo_note_device_geometry_write();
+                    nlr_mode_b_sym_step_cache_invalidate();
+                    DomainExtentOutgrownLocal = 1;
+                }
                 if(gizmo_controlled_stop_local_reason() == NULL) {
                     gizmo_request_controlled_stop(90009001, "ngl_build_impl: GPU drift/trim failed",
                                                   __FILE__, __LINE__, __FUNCTION__);
@@ -9537,6 +9565,33 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
     int status = status_staging_failed ? GX_RECEIVER_FAILED : GX_RECEIVER_COMPLETED;
     const int me = ThisTask;
     bool used_device_undrift = false;
+    struct GxRecvExtentGuard {
+        bool pending;
+        int *outside_dev;
+        void arm() {pending = true;}
+        void disarm() {pending = false;}
+        ~GxRecvExtentGuard() {
+            if(!pending) {return;}
+            try {
+                Kokkos::fence("gx_recv_extent_guard_recover");
+                int flag = 0;
+                if(outside_dev) {
+                    Kokkos::deep_copy(
+                        Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&flag),
+                        Kokkos::View<const int, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(outside_dev));
+                    if(flag) {DomainExtentOutgrownLocal = 1;}
+                } else {
+                    DomainExtentOutgrownLocal = 1;
+                }
+            } catch(...) {
+                DomainExtentOutgrownLocal = 1;
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "gx_device_receiver_walk: extent recovery fence failed with async drift in flight",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            pending = false;
+        }
+    } extent_guard{false, outside_d};
 
     for(long base = 0; base < n_env && status == GX_RECEIVER_COMPLETED; base += GX_RECV_BATCH) {
         const int nb = (int)((n_env - base < GX_RECV_BATCH) ? (n_env - base) : GX_RECV_BATCH);
@@ -9774,6 +9829,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                                                   /*mark_dirty_spatial=*/true, /*count_dev=*/behind_d)
                             : -1;
                         if(rc_indirect == 0) {
+                            extent_guard.arm();
                             /* Zero-fence path: drift + GPU spatial dirty mark already queued on recv_exec. */
                             if(!lazy_soa) {
                                 struct particle_data *pp_now = P;
@@ -9831,6 +9887,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                          * Return <0 = prelaunch refusal (safe to fall back); >0 = postlaunch failure. */
                         int drift_status = drift_particles_device_unique_async(behind_ids_d, (int)n_behind, ti_now, outside_d,
                                                                                /*mark_dirty_spatial=*/true, nullptr);
+                        if(drift_status == 0) {extent_guard.arm();}
                         if(drift_status < 0) {
                             if(!behind_host) {
                                 try {
@@ -10096,6 +10153,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         anomaly = flags_h[0];
         outside_extent = flags_h[3];
         if(outside_extent) {DomainExtentOutgrownLocal = 1;}
+        extent_guard.disarm();
         if(gizmo_gpu_check_last_error("gx_recv_flags", 4) != 0) {return GX_RECEIVER_FAILED;}
         if(anomaly) {
             printf("gx_device_receiver_walk: task %d encountered an invalid tree index or node bound\n",
@@ -10237,6 +10295,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 memcpy(device_send_counts, g_gx_recv_pool.env_displs_pin, (size_t)n_tasks * sizeof(int));
             }
             if(outside_extent) {DomainExtentOutgrownLocal = 1;}
+            extent_guard.disarm();
             if(anomaly) {
                 g_gx_recv_pool.release_send_slots(slots_raw);
                 printf("gx_device_receiver_walk: task %d encountered an invalid tree index or node bound\n",

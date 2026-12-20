@@ -272,7 +272,7 @@ extern "C" int gpu_build_sender_remote_leaves(SourceReachRemoteLeafPrep *out_rem
                     packed[leaf] = rp; packed_fb[leaf] = 0; stat += kInvalidBit; continue;
                 }
                 rp.half_len = 0.5 * len_now;
-                rp.node_h = rmax * j_reach_scale;
+                rp.node_h = rmax * (1.0 + MODE_B_NODE_H_SLACK) * j_reach_scale;
                 rp.widen = TREE_NODE_WIDENING_DELTA(vmax, now_drift);
                 rp.growth = divvmax * now_drift;
                 const bool fb = stale_host[leaf] || !(rp.widen <= (double)widen_allowed_host[leaf])
@@ -392,7 +392,7 @@ extern "C" int gpu_build_sender_remote_leaves(SourceReachRemoteLeafPrep *out_rem
                     return;
                 }
                 rp.half_len = 0.5 * len_now;
-                rp.node_h = rmax * j_reach_scale;
+                rp.node_h = rmax * (1.0 + MODE_B_NODE_H_SLACK) * j_reach_scale;
                 rp.widen = TREE_NODE_WIDENING_DELTA(vmax, now_drift);
                 rp.growth = divvmax * now_drift;
                 const bool fb = stale_dev[leaf] || !(rp.widen <= (double)widen_allowed_dev[leaf])

@@ -500,6 +500,7 @@ struct gx_walk_export_device_result {
 };
 
 /* Borrowed from the sender workspace until this discovery completes. */
+bool gx_sender_mirror_is_current(unsigned int supply_mask, double j_reach_scale);
 const struct gx_query_t *gx_sender_build_active_queries(const int *device_active, int n_active,
                                                          double safety, int *n_queries, bool all_gas = false);
 int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,

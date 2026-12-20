@@ -2917,8 +2917,10 @@ static void gx_walk_export_discover(
         && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
     const bool srm_gpu_ready = (search_mode == NGB_SEARCH_SYMMETRIC)
         && source_reach_map_is_valid_for_gpu_sender(supply_mask, walker_j_reach_scale);
+    const bool srm_work_ok = gx_sender_mirror_is_current(supply_mask, walker_j_reach_scale)
+        || (n_local_queries >= 64 && (long long)n_local_queries * 16LL >= (long long)NTopleaves);
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
-        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0 && srm_gpu_ready)
+        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0 && srm_gpu_ready && srm_work_ok)
          || (n_local_queries >= GX_SENDER_MIN_QUERIES && (long long)n_local_queries * 16 >= NTopnodes));
     const bool sender_window = (try_gpu_sender || (n_local_queries == 0 && walk_alloc_ok && probe_budget <= 0.0))
         && envelope_direct && gizmo_gpu_let_mpi_windows(&envelope_windows);
@@ -3688,9 +3690,12 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         double srm_root_half = 0.0;
         const bool discrete_hbm_q = gizmo_particle_storage_device_reads_in_place()
             && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+        const double q_jscale = spec->j_radius_scale * safety_factor;
         const bool srm_gpu_q_ready = discrete_hbm_q && request_mask == GHOST_TYPE_0
             && search_mode == NGB_SEARCH_SYMMETRIC
-            && source_reach_map_is_valid_for_gpu_sender(supply_mask, spec->j_radius_scale * safety_factor);
+            && source_reach_map_is_valid_for_gpu_sender(supply_mask, q_jscale)
+            && (gx_sender_mirror_is_current(supply_mask, q_jscale)
+                || (n_active >= 64u && (long long)n_active * 16LL >= (long long)NTopleaves));
         if(gizmo_particle_storage_is_device_resident() && n_active >= 4096u
            && !(borrow_active && !gizmo_gpu_memory_is_host_coherent()
                 && ((import_rec && import_rec->native_hydro) || srm_gpu_q_ready))) {
