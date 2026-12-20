@@ -223,6 +223,47 @@ static void test_merge()
     check("merge:no_CellP_write_past_MaxPartGas", canary_intact(), canary_intact(), 1);
 }
 
+/* thermal + kinetic energy of the live gas cells, from the true state (InternalEnergy, Vel) or the predicted one */
+static double gas_energy(int n, bool pred)
+{
+    double E = 0;
+    for(int i = 0; i < n; i++)
+    {
+        if((P[i].Type != 0) || (P[i].Mass <= 0)) {continue;}
+        Vec3<double> v; double u;
+        if(pred) {v = CellP[i].VelPred; u = CellP[i].InternalEnergyPred;} else {v = P[i].Vel; u = CellP[i].InternalEnergy;}
+        E += P[i].Mass * (u + 0.5 * v.norm_sq() * All.cf_a2inv);
+    }
+    return E;
+}
+
+/* A merge sets the velocity momentum-conservingly, which removes the pair's COM-frame kinetic energy (1/2)*mu*|dv|^2.
+   By default (MERGE_SPLIT_CONSERVE_ENERGY) that goes into heat, so thermal + kinetic energy is conserved, in the true
+   state and separately in the predicted state (which differs mid-step). MERGE_SPLIT_DISCARD_ENERGY drops it.
+   No gravity here, so no work term. */
+static void test_merge_energy()
+{
+    setup(64, 64);
+    make_gas(0, 0.5, 0.5, 0.5, 0.8, 0.30, 0.40, 0.30, 0.1);
+    make_gas(1, 0.55, 0.5, 0.5, 1.5, 0.74, 0.25, 0.01, 0.7);
+    NumPart = N_gas = 2;
+    CellP[0].VelPred[0] += 0.4; CellP[1].VelPred[2] -= 0.3; /* mid-step: predicted state != true state */
+    CellP[0].InternalEnergyPred *= 1.1; CellP[1].InternalEnergyPred *= 0.95;
+    const double mu = P[0].Mass * P[1].Mass / (P[0].Mass + P[1].Mass);
+    Vec3<double> dv = P[0].Vel - P[1].Vel, dv_pred = CellP[0].VelPred - CellP[1].VelPred;
+    const double ke_com = 0.5 * mu * dv.norm_sq() * All.cf_a2inv, ke_com_pred = 0.5 * mu * dv_pred.norm_sq() * All.cf_a2inv;
+    const double E0 = gas_energy(2, false), E0_pred = gas_energy(2, true);
+    int ok = merge_particles_ij(0, 1);
+    check("merge_energy:succeeded", ok == 1, ok, 1);
+#ifdef MERGE_SPLIT_DISCARD_ENERGY
+    check_rel("merge_energy:total_energy_loses_KE_com", gas_energy(2, false), E0 - ke_com, E0);
+    check_rel("merge_energy:total_energy_pred_loses_KE_com", gas_energy(2, true), E0_pred - ke_com_pred, E0_pred);
+#else
+    check_rel("merge_energy:total_energy", gas_energy(2, false), E0, E0);
+    check_rel("merge_energy:total_energy_pred", gas_energy(2, true), E0_pred, E0_pred);
+#endif
+}
+
 /* the stored rates are specific: the merged cell's momentum and total-energy rates are the sums of the two inputs',
    so with no hydro acceleration its DtInternalEnergy is their mass-weighted mean */
 static void test_merge_rates()
@@ -457,6 +498,7 @@ int main(int argc, char **argv)
 
     test_split();
     test_merge();
+    test_merge_energy();
     test_merge_rates();
     test_hydrogen_massfrac();
     test_nongas_never_touches_CellP();

@@ -1090,8 +1090,8 @@ int merge_particles_ij(int i, int j)
        energy-conserving. Without this the residual is computed and then discarded -- the line had
        been commented out (originally marked '//???') since the earliest revision in this repo, so
        every merge silently destroyed that energy: ~23% of the injected energy in the adiabatic
-       wind_singlestar test, where E_kin+E_th = L*t exactly. Auto-enabled with SINK_WIND_SPAWN
-       (precompiler_logic.h); MERGE_SPLIT_DISCARD_ENERGY opts back out. */
+       wind_singlestar test, where E_kin+E_th = L*t exactly. On by default (precompiler_logic.h);
+       MERGE_SPLIT_DISCARD_ENERGY opts back out. */
     double egy_new_pred = mtot * CellP[j].InternalEnergyPred + mtot * 0.5 * CellP[j].VelPred.norm_sq() * All.cf_a2inv;
     egy_new_pred = (egy_old_pred - egy_new_pred) / mtot;
     if(egy_new_pred < -0.5*CellP[j].InternalEnergyPred) egy_new_pred = -0.5 * CellP[j].InternalEnergyPred;
