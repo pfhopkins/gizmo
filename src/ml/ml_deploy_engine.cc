@@ -335,7 +335,8 @@ static void apply_replicated_rejection_and_cooldown(MlDeployRegionState &r, uint
     if(force_fallback || r.consec_rejections >= r.policy.max_consec_rejections) {
         const int next_cd = (r.cooldown_steps <= 0)
                           ? r.policy.cooldown_min_steps
-                          : std::min(r.policy.cooldown_max_steps, r.cooldown_steps * 2);
+                          : (int)std::min<int64_t>((int64_t)r.policy.cooldown_max_steps,
+                                                   (int64_t)r.cooldown_steps * 2LL);
         r.cooldown_steps     = std::max(1, next_cd);
         r.cooldown_remaining = r.cooldown_steps;
         r.state              = ML_DEPLOY_FALLBACK_AND_RETRAIN;
@@ -2776,6 +2777,25 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         check(st.econ.committed == 3ULL && st.verified_id.generation == 2ULL &&
               fabs(y_pred_g2 - y_true_g2) < 0.20 && fabs(y_pred_g2 - y_pred_g1) > 0.15,
               "sc3 committed actual trained gen2 weights");
+
+        /* Direct saturation check: doubling cooldown_steps > INT_MAX/2 on a second rejection of the
+         * same model identity saturates cleanly at cooldown_max_steps (INT_MAX) with no signed overflow. */
+        {
+            MlDeployRegionState sat_r{};
+            sat_r.policy.max_consec_rejections = 1;
+            sat_r.policy.cooldown_min_steps    = (std::numeric_limits<int>::max() / 2) + 10;
+            sat_r.policy.cooldown_max_steps    = std::numeric_limits<int>::max();
+            sat_r.state                        = ML_DEPLOY_READY;
+            apply_replicated_rejection_and_cooldown(sat_r, ML_DEPLOY_VETO_OOD, false);
+            const int cd1 = sat_r.cooldown_steps;
+            sat_r.cooldown_remaining = 0;
+            sat_r.state              = ML_DEPLOY_READY; /* same model identity after cooldown completes */
+            apply_replicated_rejection_and_cooldown(sat_r, ML_DEPLOY_VETO_OOD, false);
+            check(cd1 == (std::numeric_limits<int>::max() / 2) + 10 &&
+                  sat_r.cooldown_steps == std::numeric_limits<int>::max() &&
+                  sat_r.cooldown_remaining == std::numeric_limits<int>::max(),
+                  "sc3 same-identity cooldown doubling saturates cleanly at INT_MAX");
+        }
         if(rank == 0) {printf("EPOCH2_SCENARIO3 ok=%d\n", all_ok);}
     }
 
