@@ -2917,9 +2917,13 @@ static void gx_walk_export_discover(
     const bool symmetric_gpu_receiver = search_mode == NGB_SEARCH_SYMMETRIC && !gizmo_gpu_memory_is_host_coherent();
     const bool envelope_direct = allow_resident && res && symmetric_gpu_receiver && NTask <= (1 << 16)
         && GizmoRanksPerGpu > 0 && GizmoRanksPerGpu <= 2;
+    const bool discrete_hbm_sender = gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
-        n_local_queries >= GX_SENDER_MIN_QUERIES && (long long)n_local_queries * 16 >= NTopnodes;
-    const bool sender_window = try_gpu_sender && envelope_direct && gizmo_gpu_let_mpi_windows(&envelope_windows);
+        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0)
+         || (n_local_queries >= GX_SENDER_MIN_QUERIES && (long long)n_local_queries * 16 >= NTopnodes));
+    const bool sender_window = (try_gpu_sender || (n_local_queries == 0 && walk_alloc_ok && probe_budget <= 0.0))
+        && envelope_direct && gizmo_gpu_let_mpi_windows(&envelope_windows);
     constexpr size_t window_envelopes = GIZMO_LET_WINDOW_BYTES / sizeof(gx_export_envelope_t);
     if(try_gpu_sender) {
         const int ds = gx_device_sender_walk(device_queries ? device_queries : local_queries, n_local_queries,
@@ -3200,7 +3204,7 @@ static void gx_walk_export_discover(
     const gx_export_envelope_t *sendbuf = direct_device_send ? device_sender_result.envelopes_pin : nullptr;
     if(direct_device_send && device_sender_result.envelopes_device) {sendbuf = device_sender_result.envelopes_device;}
     gx_export_envelope_t *host_sendbuf = nullptr;
-    const bool recv_in_window = envelope_direct && tot_r >= GX_RECV_HBM_SOA_MIN_ENVELOPES
+    const bool recv_in_window = envelope_direct && tot_r > 0
         && (uint64_t)tot_r <= window_envelopes && rc[ThisTask] == 0
         && (sender_window || gizmo_gpu_let_mpi_windows(&envelope_windows));
     struct gx_export_envelope_t *recv = nullptr;
@@ -3314,14 +3318,18 @@ static void gx_walk_export_discover(
                                          dense ? g_glt_cache.j_to_pool : nullptr, NumPart) == 0);
     g_gx_corridor_diag.supply_cache += MPI_Wtime() - supply_cache_t0;
     int receiver_done_on_device = 0;
+    const bool allow_lazy_resident_recv = recv_in_window && discrete && symmetric_gpu_receiver
+        && supply_mask == GHOST_TYPE_0 && tot_r < GX_RECV_HBM_SOA_MIN_ENVELOPES;
     if(recv_in_window) {
-        if(receiver_ok && dense) {
+        if(receiver_ok && (dense || allow_lazy_resident_recv)) {
             const double started = MPI_Wtime();
             int outcome = GX_RECEIVER_FAILED;
             try {
                 outcome = gx_device_receiver_walk(recv, tot_r, nullptr, supply_mask, search_mode,
                     spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
-                    g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built, num_pool, send_set, g_glt_cache.build_seq,
+                    dense ? g_glt_cache.j_to_pool : nullptr,
+                    dense ? g_glt_cache.NumPart_when_built : NumPart,
+                    num_pool, send_set, dense ? g_glt_cache.build_seq : 0,
                     rd, &res->device_send_slots, send_set->count, &send_set->used);
             } catch(...) {
                 try {gizmo_gpu_fence_device();}
@@ -5492,9 +5500,13 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
     return trimmed;
 }
 
+static int gx_corridor_map_scratch_trim(bool force);
+
 extern "C" int ghost_device_staging_trim_if_idle(void)
 {
-    return gx_mpi_buffers_trim_if_idle(false);
+    int trimmed = gx_mpi_buffers_trim_if_idle(false);
+    if(gx_corridor_map_scratch_trim(false)) {trimmed = 1;}
+    return trimmed;
 }
 
 int ghost_mpi_buffers_trim_if_idle(void)
@@ -5506,6 +5518,7 @@ void ghost_refresh_stride_plan_release_all(void)
 {
     ghost_refresh_stride_plan_clear();
     ghost_corridor_plan_clear();
+    (void)gx_corridor_map_scratch_trim(true);
     for(auto *wire : {&g_stride_bufs, &g_corridor_bufs}) {
         gx_plan_trim_host(*wire, true);
         std::vector<MPI_Request>().swap(wire->reqs);
@@ -6487,40 +6500,88 @@ int ghost_corridor_plan_is_valid(void)
             && g_corridor_plan.built_ti == All.Ti_Current) ? 1 : 0;
 }
 
-/* Drains the device when a scope unwinds by exception, so no queued copy outlives the host buffers it borrows. */
-class GxUnwindFence {
-    const int exceptions_ = std::uncaught_exceptions();
-public:
-    ~GxUnwindFence()
-    {
-        if(std::uncaught_exceptions() > exceptions_) {int fenced = 0; (void)gx_stride_fence_device_safe(fenced);}
-    }
-};
+template<class T> using GxPlanPinned = Kokkos::View<T *, GIZMO_KOKKOS_PINNED_HOST_SPACE>;
 
 struct GxCorridorMapScratch {
     GxPlanDevice<int> upload;
     GxPlanDevice<unsigned char> classes;
     GxPlanDevice<long long> prefix;
+    GxPlanDevice<int> d_offsets;
+    GxPlanPinned<int> h_offsets;
+    GxPlanPinned<int> h_upload;
+    std::vector<int> host_tmp;
+
+    void reset() {
+        upload = {};
+        classes = {};
+        prefix = {};
+        d_offsets = {};
+        h_offsets = {};
+        h_upload = {};
+        std::vector<int>().swap(host_tmp);
+    }
+    size_t device_bytes() const {
+        return upload.extent(0) * sizeof(int)
+             + classes.extent(0) * sizeof(unsigned char)
+             + prefix.extent(0) * sizeof(long long)
+             + d_offsets.extent(0) * sizeof(int);
+    }
 };
 
-static bool gx_corridor_build_device_side(GhostStridePlan &plan, GxCorridorMapScratch &scratch,
-                                          bool sending, size_t max_bytes,
-                                          const GxPlanExec &exec, const particle_data *particles,
-                                          uint64_t active_bins)
+static GxCorridorMapScratch g_corridor_map_scratch[2];
+static bool g_corridor_map_scratch_busy = false;
+static constexpr size_t GX_CORRIDOR_MAP_SCRATCH_RETAIN_BYTES = (size_t)16 << 20;
+
+static int gx_corridor_map_scratch_trim(bool force)
 {
+    if(g_corridor_map_scratch_busy) {return 0;}
+    int trimmed = 0;
+    int fenced = 0;
+    for(auto &s : g_corridor_map_scratch) {
+        if(s.device_bytes() > 0 || s.h_offsets.extent(0) > 0 || s.h_upload.extent(0) > 0) {
+            if(force || s.device_bytes() > GX_CORRIDOR_MAP_SCRATCH_RETAIN_BYTES) {
+                gx_stride_fence_device_safe(fenced);
+                s.reset();
+                trimmed = 1;
+            }
+        }
+    }
+    return trimmed;
+}
+
+struct GxCorridorSideWork {
+    bool active = false;
+    bool sending = false;
+    int n = 0;
+    int first = 0;
+    int n_peers = 0;
+    int stride = 0;
+    int flag_at = 0;
+    const int *raw = nullptr;
+    size_t max_bytes = 0;
+};
+
+static bool gx_corridor_classify_device_side(GhostStridePlan &plan, GxCorridorMapScratch &scratch,
+                                             bool sending, size_t max_bytes,
+                                             const GxPlanExec &exec, const particle_data *particles,
+                                             uint64_t active_bins, GxCorridorSideWork &work)
+{
+    work = {};
+    work.sending = sending;
+    work.max_bytes = max_bytes;
     const int n = sending ? ghost_send_home_count : NumGhostParticles;
     const int first = NumPart_before_ghost;
     const int n_peers = (int)plan.peers.size();
     const int *peer_disp = sending ? ghost_wb_send_disp : ghost_wb_recv_disp;
     const int *peer_count = sending ? ghost_wb_send_count : ghost_wb_recv_count;
     auto &offsets = sending ? plan.send_peer_off : plan.recv_peer_off;
-    auto &slots = sending ? plan.d_send_flat : plan.d_recv_flat;
-    auto &caps = sending ? plan.d_send_flat_cap : plan.d_recv_flat_cap;
     constexpr int n_ranges = GHOST_CORRIDOR_INACTIVE_GAS - GHOST_CORRIDOR_ACTIVE_GAS + 1;
     if(n < 0) {return false;}
     const int *resident_slots = sending ? g_ghost_send_home_dev : nullptr;
     const bool upload_slots = sending && !resident_slots;
-    std::vector<int> host((size_t)n_peers + 2 + (upload_slots ? (size_t)n : 0));  // peer boundaries, bad-slot flag, export slots
+    const size_t host_n = (size_t)n_peers + 2 + (upload_slots ? (size_t)n : 0);
+    std::vector<int> &host = scratch.host_tmp;
+    host.resize(host_n);
     long long pos = 0;
     for(int k = 0; k < n_peers; ++k) {
         const int peer = plan.peers[k].peer;
@@ -6537,29 +6598,59 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, GxCorridorMapSc
     }
     /* No slot on this side: every range is empty and there is nothing to classify or compact. */
     if(n == 0) {return true;}
-    if(!gizmo_device_has_room((size_t)n * (sizeof(int) + sizeof(unsigned char) + sizeof(long long)), 0.5)) {return false;}
     if(upload_slots) {memcpy(host.data() + n_peers + 2, ghost_send_home_idx, (size_t)n * sizeof(int));}
     const int stride = n_peers + 1, flag_at = n_ranges * stride;
-    std::vector<int> h_offsets((size_t)flag_at + 1);
-    const GxUnwindFence unwind_fence;  // declared after host/h_offsets: drains their async copies before they unwind
-    scratch.upload = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_wire_upload"), host.size());
-    const auto &d_ints = scratch.upload;
-    const size_t upload_bytes = host.size() * sizeof(int);
+    const size_t off_n = (size_t)flag_at + 1;
+    const size_t need_upload = host_n;
+    const size_t need_prefix = (size_t)n + 1;
+    const bool grow_dev = scratch.upload.extent(0) < need_upload
+                       || scratch.classes.extent(0) < (size_t)n
+                       || scratch.prefix.extent(0) < need_prefix
+                       || scratch.d_offsets.extent(0) < off_n;
+    if(grow_dev) {
+        exec.fence("corridor_scratch_grow");
+        const size_t add_bytes =
+            (scratch.upload.extent(0) < need_upload ? need_upload * sizeof(int) : 0) +
+            (scratch.classes.extent(0) < (size_t)n ? (size_t)n * sizeof(unsigned char) : 0) +
+            (scratch.prefix.extent(0) < need_prefix ? need_prefix * sizeof(long long) : 0) +
+            (scratch.d_offsets.extent(0) < off_n ? off_n * sizeof(int) : 0);
+        if(!gizmo_device_has_room(add_bytes, 0.5)) {return false;}
+        if(scratch.upload.extent(0) < need_upload) {
+            const size_t cap = std::max(need_upload, need_upload + (need_upload >> 2));
+            scratch.upload = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_wire_upload"), cap);
+        }
+        if(scratch.classes.extent(0) < (size_t)n) {
+            const size_t cap = std::max((size_t)n, (size_t)n + ((size_t)n >> 2));
+            scratch.classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), cap);
+        }
+        if(scratch.prefix.extent(0) < need_prefix) {
+            const size_t cap = std::max(need_prefix, need_prefix + (need_prefix >> 2));
+            scratch.prefix = GxPlanDevice<long long>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_prefix"), cap);
+        }
+        if(scratch.d_offsets.extent(0) < off_n) {
+            scratch.d_offsets = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_offsets"), off_n);
+        }
+    }
+    if(scratch.h_offsets.extent(0) < off_n) {
+        scratch.h_offsets = GxPlanPinned<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_offsets_pin"), off_n);
+    }
+    const size_t upload_bytes = host_n * sizeof(int);
+    auto d_ints_sub = Kokkos::subview(scratch.upload, std::make_pair(size_t(0), host_n));
     if(upload_bytes <= ((size_t)1 << 20)) {
-        Kokkos::deep_copy(exec, d_ints, GxPlanHostInts(host.data(), host.size()));  // drained by the offsets fence below
-    } else if(!gizmo_gpu_copy_to_device_staged(d_ints.data(), host.data(), upload_bytes)) {
+        if(scratch.h_upload.extent(0) < host_n) {
+            const size_t cap = std::max(host_n, host_n + (host_n >> 2));
+            scratch.h_upload = GxPlanPinned<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_wire_upload_pin"), cap);
+        }
+        memcpy(scratch.h_upload.data(), host.data(), upload_bytes);
+        Kokkos::deep_copy(exec, d_ints_sub, Kokkos::subview(scratch.h_upload, std::make_pair(size_t(0), host_n)));
+    } else if(!gizmo_gpu_copy_to_device_staged(scratch.upload.data(), host.data(), upload_bytes)) {
         return false;
     }
-    const int *boundary = d_ints.data();
-    int *bad_flag = d_ints.data() + n_peers + 1;
-    const int *raw = resident_slots ? resident_slots : d_ints.data() + n_peers + 2;
-    scratch.classes = GxPlanDevice<unsigned char>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_classes"), n);
-    const auto classes = scratch.classes;
-    /* One scan classifies every slot (0 active gas, 1 inactive gas, 2 non-gas, 3 invalid) and keeps the
-       running count of classes 0 (low word) and 1 (high word); a valid slot k has k slots before it, so
-       the prefix of every range follows: active c0, all gas c0+c1, all ghosts k, inactive gas c1. */
-    scratch.prefix = GxPlanDevice<long long>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_slot_prefix"), (size_t)n + 1);
-    const auto prefix = scratch.prefix;
+    const int *boundary = scratch.upload.data();
+    int *bad_flag = scratch.upload.data() + n_peers + 1;
+    const int *raw = resident_slots ? resident_slots : scratch.upload.data() + n_peers + 2;
+    auto *classes = scratch.classes.data();
+    auto *prefix = scratch.prefix.data();
     Kokkos::parallel_scan("corridor_wire_classify_prefix", Kokkos::RangePolicy<>(exec, 0, n),
         KOKKOS_LAMBDA(int k, long long &sum, bool final) {
             if(final) {prefix[k] = sum;}
@@ -6579,31 +6670,49 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, GxCorridorMapSc
             sum += (cls == 0) ? 1LL : (cls == 1) ? (1LL << 32) : 0LL;
             if(final && k == n - 1) {prefix[n] = sum;}
         });
-    auto d_offsets = GxPlanDevice<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_offsets"),
-                                       (size_t)flag_at + 1);
+    int *d_off = scratch.d_offsets.data();
     Kokkos::parallel_for("corridor_wire_peer_offsets", Kokkos::RangePolicy<>(exec, 0, stride),
         KOKKOS_LAMBDA(int p) {
             const int b = boundary[p];
             const long long v = prefix[b];
             const int c0 = (int)(v & 0xffffffffLL), c1 = (int)(v >> 32);
-            d_offsets[0 * stride + p] = c0;
-            d_offsets[1 * stride + p] = c0 + c1;
-            d_offsets[2 * stride + p] = b;
-            d_offsets[3 * stride + p] = c1;
-            if(p == 0) {d_offsets[flag_at] = *bad_flag;}
+            d_off[0 * stride + p] = c0;
+            d_off[1 * stride + p] = c0 + c1;
+            d_off[2 * stride + p] = b;
+            d_off[3 * stride + p] = c1;
+            if(p == 0) {d_off[flag_at] = *bad_flag;}
         });
-    Kokkos::deep_copy(exec, GxPlanHostInts(h_offsets.data(), h_offsets.size()), d_offsets);
-    OTH_CONTROL_SITE(CorridorPlanFence);
-    exec.fence("corridor wire offsets ready");
-    if(h_offsets[flag_at]) {return false;}
+    Kokkos::deep_copy(exec,
+                      Kokkos::subview(scratch.h_offsets, std::make_pair(size_t(0), off_n)),
+                      Kokkos::subview(scratch.d_offsets, std::make_pair(size_t(0), off_n)));
+    work.active = true;
+    work.n = n;
+    work.first = first;
+    work.n_peers = n_peers;
+    work.stride = stride;
+    work.flag_at = flag_at;
+    work.raw = raw;
+    return true;
+}
+
+static bool gx_corridor_compact_device_side(GhostStridePlan &plan, GxCorridorMapScratch &scratch,
+                                            const GxCorridorSideWork &work, const GxPlanExec &exec)
+{
+    if(!work.active) {return true;}
+    const int *h_off = scratch.h_offsets.data();
+    if(h_off[work.flag_at]) {return false;}
+    auto &offsets = work.sending ? plan.send_peer_off : plan.recv_peer_off;
+    auto &slots = work.sending ? plan.d_send_flat : plan.d_recv_flat;
+    auto &caps = work.sending ? plan.d_send_flat_cap : plan.d_recv_flat_cap;
+    constexpr int n_ranges = GHOST_CORRIDOR_INACTIVE_GAS - GHOST_CORRIDOR_ACTIVE_GAS + 1;
     int *dest[n_ranges];
     for(int range = GHOST_CORRIDOR_ACTIVE_GAS; range <= GHOST_CORRIDOR_INACTIVE_GAS; ++range) {
-        const int *src = h_offsets.data() + (size_t)range * stride;
-        std::copy(src, src + stride, offsets[range].begin());
-        for(int p = 0; p < n_peers; ++p) {
-            if((size_t)(offsets[range][p + 1] - offsets[range][p]) > INT_MAX / max_bytes) {return false;}
+        const int *src = h_off + (size_t)range * work.stride;
+        std::copy(src, src + work.stride, offsets[range].begin());
+        for(int p = 0; p < work.n_peers; ++p) {
+            if((size_t)(offsets[range][p + 1] - offsets[range][p]) > INT_MAX / work.max_bytes) {return false;}
         }
-        const int count = offsets[range][n_peers];
+        const int count = offsets[range][work.n_peers];
         if(caps[range] < (size_t)count) {
             const size_t bytes = (size_t)count * sizeof(int);
             if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
@@ -6617,7 +6726,12 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, GxCorridorMapSc
     }
     int *active = dest[GHOST_CORRIDOR_ACTIVE_GAS], *gas = dest[GHOST_CORRIDOR_ALL_GAS];
     int *all = dest[GHOST_CORRIDOR_ALL_GHOSTS], *inactive = dest[GHOST_CORRIDOR_INACTIVE_GAS];
-    Kokkos::parallel_for("corridor_compact_wire_slots", Kokkos::RangePolicy<>(exec, 0, n),
+    const auto *classes = scratch.classes.data();
+    const auto *prefix = scratch.prefix.data();
+    const bool sending = work.sending;
+    const int first = work.first;
+    const int *raw = work.raw;
+    Kokkos::parallel_for("corridor_compact_wire_slots", Kokkos::RangePolicy<>(exec, 0, work.n),
         KOKKOS_LAMBDA(int k) {
             const int cls = classes[k];
             const long long v = prefix[k];
@@ -6628,7 +6742,7 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, GxCorridorMapSc
             all[k] = slot;
             if(cls == 1) {inactive[c1] = slot;}
         });
-    return !gizmo_gpu_check_last_error("corridor_device_maps", n, 0);
+    return !gizmo_gpu_check_last_error("corridor_device_maps", work.n, 0);
 }
 
 static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffers &wire, size_t max_bytes)
@@ -6653,23 +6767,28 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
     using namespace particle_arena;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "corridor_wire_maps");
-    GxCorridorMapScratch send_scratch, recv_scratch;
+    g_corridor_map_scratch_busy = true;
+    GxCorridorSideWork send_work{}, recv_work{};
     bool ready = false;
     try {
-        ready = gx_corridor_build_device_side(plan, send_scratch, true, max_bytes, exec, phase.p, active_bins)
-             && gx_corridor_build_device_side(plan, recv_scratch, false, max_bytes, exec, phase.p, active_bins);
-        if(send_scratch.prefix.data() || recv_scratch.prefix.data()) {
+        ready = gx_corridor_classify_device_side(plan, g_corridor_map_scratch[0], true, max_bytes, exec, phase.p, active_bins, send_work)
+             && gx_corridor_classify_device_side(plan, g_corridor_map_scratch[1], false, max_bytes, exec, phase.p, active_bins, recv_work);
+        if(ready && (send_work.active || recv_work.active)) {
             OTH_CONTROL_SITE(CorridorPlanFence);
-            exec.fence("corridor device maps ready");
-        }
-        if(ready && gizmo_gpu_check_last_error("corridor_device_maps_fence", 0, 0)) {
-            ready = false;
+            exec.fence("corridor wire offsets ready");
+            ready = !gizmo_gpu_check_last_error("corridor_wire_offsets", 0, 0)
+                 && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[0], send_work, exec)
+                 && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[1], recv_work, exec);
+        } else if(!ready && (send_work.active || recv_work.active)) {
+            int fenced = 0;
+            gx_stride_fence_device_safe(fenced);
         }
     } catch(...) {
         ready = false;
         int fenced = 0;
         gx_stride_fence_device_safe(fenced);
     }
+    g_corridor_map_scratch_busy = false;
     device_end(phase);
     if(!ready) {return false;}
     for(int c = GHOST_CORRIDOR_ACTIVE_GAS; c <= GHOST_CORRIDOR_INACTIVE_GAS; ++c) {

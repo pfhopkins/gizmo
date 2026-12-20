@@ -418,8 +418,10 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
      * XNACK faults on discrete HIP) while preserving exact input order for out_drifted and
      * routing tiny survivor sets back to host OpenMP. */
     constexpr bool shared_accessible = Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
+    const bool allow_discrete_batch = step_discrete_particle_storage()
+        && All.GPUDriftOffloadMinCount != INT_MAX;
     if(shared_accessible && gizmo_particle_storage_is_device_resident()
-       && gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_idx))
+       && (allow_discrete_batch || gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_idx)))
     {
         const size_t want = (size_t)n_idx;
         try {
@@ -520,8 +522,9 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                     return 1;
                 };
 
-                /* Tiny survivor set: run host OpenMP instead of launching a tiny GPU drift kernel. */
-                if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_need)) {
+                /* Tiny survivor set: run host OpenMP on coherent/host storage,
+                 * but stay resident on discrete HBM to avoid CPU XNACK bounces. */
+                if(!allow_discrete_batch && !gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_need)) {
                     if(fallback_host_drifted()) {
                         gpu_drift_trim_oversized_scratch_();
                         return drift_batch_status_();
@@ -827,7 +830,7 @@ int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime
     constexpr bool shared_accessible = Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible;
     if(!shared_accessible || !gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host()) {return 0;}
     const bool allow_discrete = step_discrete_particle_storage()
-        && n_active >= 256
+        && n_active > 0
         && All.GPUDriftOffloadMinCount != INT_MAX;
     if(!allow_discrete && !gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
 
@@ -2301,7 +2304,7 @@ int gpu_kicks_run(bool all_particles, int mode, bool defer_completion)
     const int n_active = all_particles ? NumPart : have_device_active ? active.count : int(ActiveParticleList.size());
     if(n_active == 0) {return 1;}
     const bool discrete_active = have_device_active && step_discrete_particle_storage();
-    if(!all_particles && n_active < 256) {return 0;}
+    if(!all_particles && !discrete_active && n_active < 256) {return 0;}
     if(gizmo_particle_storage_is_host_resident()) {return 0;}
     if(gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_offload_takes(GPU_OFFLOAD_DRIFT, n_active)) {return 0;}
     if(gizmo_gpu_default_space_is_host()) {return 0;}
