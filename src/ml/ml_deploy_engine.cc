@@ -268,12 +268,23 @@ static void clear_txn_resources(MlDeployRegionState &r)
 }
 
 /* Discard rank-local PROPOSING scratch/snapshot/hash/lease WITHOUT calling restore_snapshot
- * and WITHOUT mutating any region's replicated lifecycle state or counters. */
+ * and WITHOUT mutating any region's replicated lifecycle state or counters.
+ * (clear_txn_resources fences active_fg_exec before releasing buffers/leases.) */
 static void discard_proposing_local(MlDeployRegionState &r)
 {
     if(!r.in_proposing) {return;}
-    fence_exec_if_needed(r.active_fg_exec, r.active_host_sync);
     clear_txn_resources(r);
+}
+
+static void abandon_model_identity_to_training(MlDeployRegionState &r)
+{
+    r.verified_id        = MlModelIdentity{};
+    r.pending_verify_id  = MlModelIdentity{};
+    r.shadow_passes      = 0;
+    r.consec_rejections  = 0;
+    r.cooldown_steps     = 0;
+    r.cooldown_remaining = 0;
+    r.state              = ML_DEPLOY_TRAINING;
 }
 
 static void discard_all_proposing_local(void)
@@ -665,10 +676,7 @@ bool ml_deploy_sync_readiness(MPI_Comm comm, int region_id, uint64_t current_top
                                  (id_mn[2] == id_mx[2]) &&
                                  (id_mn[3] == id_mx[3]);
     if(!unanimous_valid) {
-        r.state             = ML_DEPLOY_TRAINING;
-        r.verified_id       = MlModelIdentity{};
-        r.pending_verify_id = MlModelIdentity{};
-        r.shadow_passes     = 0;
+        abandon_model_identity_to_training(r);
         return false;
     }
 
@@ -802,8 +810,11 @@ bool ml_deploy_shadow_step_raw(MPI_Comm comm, int region_id, const MlParticleKey
     if(global_veto == 0ULL) {
         r.shadow_passes++;
         if(r.shadow_passes >= r.policy.k_shadow_passes) {
-            r.verified_id = r.pending_verify_id;
-            r.state       = ML_DEPLOY_READY;
+            r.verified_id        = r.pending_verify_id;
+            r.consec_rejections  = 0;
+            r.cooldown_steps     = 0;
+            r.cooldown_remaining = 0;
+            r.state              = ML_DEPLOY_READY;
         }
         return true;
     }
@@ -1290,14 +1301,22 @@ bool ml_deploy_on_topology_change(MPI_Comm comm, uint64_t new_topo_epoch)
         g_fatal_recovery_fault = true;
         return false;
     }
+    /* Collectively reduce per-region topology invalidation across all ranks so a rank-local
+     * stamp advance on one rank never splits replicated lifecycle state across ranks! */
+    static_assert(ML_DEPLOY_MAX_REGIONS <= 64, "inv_loc bitmask requires ML_DEPLOY_MAX_REGIONS <= 64");
+    uint64_t inv_loc = 0ULL;
     for(int i = 0; i < g_n_regions; i++) {
-        MlDeployRegionState &r = g_regions[i];
+        const MlDeployRegionState &r = g_regions[i];
         if(!r.used || r.op_topology_invariant != 0) {continue;}
-        if(r.verified_id.is_valid() && r.verified_id.topology_epoch != new_topo_epoch) {
-            r.verified_id       = MlModelIdentity{};
-            r.pending_verify_id = MlModelIdentity{};
-            r.shadow_passes     = 0;
-            r.state             = ML_DEPLOY_TRAINING;
+        const bool ver_stale  = r.verified_id.is_valid() && (r.verified_id.topology_epoch != new_topo_epoch);
+        const bool pend_stale = r.pending_verify_id.is_valid() && (r.pending_verify_id.topology_epoch != new_topo_epoch);
+        if(ver_stale || pend_stale) {inv_loc |= (1ULL << (uint64_t)i);}
+    }
+    uint64_t inv_all = 0ULL;
+    MPI_Allreduce(&inv_loc, &inv_all, 1, MPI_UINT64_T, MPI_BOR, comm);
+    for(int i = 0; i < g_n_regions; i++) {
+        if((inv_all & (1ULL << (uint64_t)i)) != 0ULL) {
+            abandon_model_identity_to_training(g_regions[i]);
         }
     }
     return true;
@@ -2296,10 +2315,32 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         check(p1e == ML_DEPLOY_POLL_ROLLED_BACK && (gint & ML_DEPLOY_INT_PROTOCOL_DIVERGENCE) != 0ULL &&
               ml_deploy_active_open_windows() == 0, "sc1e finish conflict rollback");
 
+        /* (1e2) Single-rank topology stamp advance on FALLBACK region with active cooldown:
+         *       MUST unanimously invalidate BOTH ranks to TRAINING AND clear superseded cooldown
+         *       so a freshly published & shadow-verified model at topo2 commits immediately! */
+        {
+            MlDeployRegionStatus st_pre_inv{};
+            ml_deploy_get_region_status(r0, st_pre_inv);
+            check(st_pre_inv.state == ML_DEPLOY_FALLBACK_AND_RETRAIN && st_pre_inv.cooldown_remaining > 0,
+                  "sc1e2 r0 in fallback with active cooldown before topo change");
+            const uint64_t asym_topo = (rank == 1) ? topo2 : topo1;
+            check(ml_deploy_on_topology_change(comm, asym_topo), "sc1e2 asym 1-rank topo invalidation ok");
+            MlDeployRegionStatus st_post_inv{};
+            ml_deploy_get_region_status(r0, st_post_inv);
+            check(st_post_inv.state == ML_DEPLOY_TRAINING &&
+                  st_post_inv.cooldown_remaining == 0 && st_post_inv.cooldown_steps == 0 &&
+                  st_post_inv.consec_rejections == 0,
+                  "sc1e2 both ranks unanimously TRAINING with stale cooldown cleared");
+            check(train_and_publish_op(comm, op0, 0, 3ULL, 1ULL, topo2, 1.1, false), "sc1e2 pub op0 gen2 at topo2");
+            check(promote_region_to_ready(comm, r0, keys0, topo2, 1), "sc1e2 promote r0 ready at topo2");
+            check(ml_deploy_begin_window_raw(r0, 1085ULL, keys0.data(), (int)keys0.size(), 0.01, 0, topo2, nullptr, true),
+                  "sc1e2 new model not blocked by old cooldown");
+            check(ml_deploy_propose(r0), "sc1e2 prop");
+            check(ml_deploy_global_vote(comm, r0, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc1e2 commit at topo2");
+        }
+
         /* (1f) Rollback restore failure -> ML_DEPLOY_POLL_FATAL_RECOVERY + latched fatal fault (P0-2) */
-        check(train_and_publish_op(comm, op0, 0, 3ULL, 1ULL, topo1, 1.1, false), "sc1f pub op0 gen2");
-        check(promote_region_to_ready(comm, r0, keys0, topo1, 1), "sc1f promote r0 ready");
-        check(ml_deploy_begin_window_raw(r0, 109ULL, keys0.data(), (int)keys0.size(), 0.01, 1, topo1, nullptr, true), "sc1f open");
+        check(ml_deploy_begin_window_raw(r0, 109ULL, keys0.data(), (int)keys0.size(), 0.01, 1, topo2, nullptr, true), "sc1f open");
         check(ml_deploy_propose(r0), "sc1f prop");
         check(ml_deploy_global_vote(comm, r0, &gveto) == ML_DEPLOY_VOTE_ACCEPTED, "sc1f acc");
         ctx0.inject_restore_fail = (rank == 1);
