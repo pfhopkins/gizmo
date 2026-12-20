@@ -1774,7 +1774,8 @@ static int gx_sender_alloc_mirror_gpu(const SourceReachDeviceSnapshot &s, double
         }
 
         if(gpu_build_sender_remote_leaves(m.remote, m.fb_flag, m.leaf_node_off, m.widen_allowed,
-                                          m.growth_allowed, m.stale, s.n_remote, s.type_mask,
+                                          m.growth_allowed, m.stale, s.widen_allowed, s.growth_allowed,
+                                          s.stale, s.n_remote, s.type_mask,
                                           s.j_reach_scale, now_drift, &fb_count) != 0 ||
            fb_count < 0 || fb_count > SOURCE_REACH_SPLIT_MAX_FALLBACK) {
             return 0;
