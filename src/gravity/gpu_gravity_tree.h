@@ -247,7 +247,19 @@ struct GxSenderRoutingNode {
     MyFloat len;
     int child, sibling;
 };
+struct SourceReachRemoteLeafPrep;
 int gpu_build_sender_routing_nodes(struct GxSenderRoutingNode *out, int count);
+int gpu_build_sender_remote_leaves(struct SourceReachRemoteLeafPrep *out_remote,
+                                   unsigned char *out_fb_flag,
+                                   const int *leaf_node_off_dev,
+                                   const float *widen_allowed_dev,
+                                   const float *growth_allowed_dev,
+                                   const unsigned char *stale_dev,
+                                   int n_leaves,
+                                   unsigned int type_mask,
+                                   double j_reach_scale,
+                                   double now_drift,
+                                   int *out_fb_count);
 int gpu_gravity_tree_read_root_count(long *count);
 int gpu_gravity_tree_read_node_soa(int no, struct gpu_tree_node_view_t *out);
 

@@ -2839,15 +2839,6 @@ static void gx_walk_export_discover(
     const SourceReachSplitPrep *split_prep_ptr = nullptr;
     try {
         if(n_local_queries > 0) {map_ptr = &mode_b_topleaf_map_current();}
-        /* Gate O(NTopleaves) split prep on both an absolute floor and O(n_local_queries) scaling
-         * so small-active steps never scan the global top-leaf table; reuse epoch-cached prep when
-         * already built at the current tree/time/bound epoch. */
-        if(n_local_queries > 0 && search_mode != NGB_SEARCH_ONEWAY &&
-           (source_reach_map_split_prep_is_cached(supply_mask, walker_j_reach_scale) ||
-            (n_local_queries >= 4096 && (long long) n_local_queries * 16LL >= (long long) NTopleaves))) {
-            const SourceReachSplitPrep &cached = source_reach_map_get_split_prep(supply_mask, walker_j_reach_scale);
-            if(cached.valid) {split_prep_ptr = &cached;}
-        }
     } catch(const std::bad_alloc &) {
         walk_alloc_ok = 0;
     }
@@ -2924,9 +2915,10 @@ static void gx_walk_export_discover(
         && GizmoRanksPerGpu > 0 && GizmoRanksPerGpu <= 2;
     const bool discrete_hbm_sender = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+    const bool srm_gpu_ready = (search_mode == NGB_SEARCH_SYMMETRIC)
+        && source_reach_map_is_valid_for_gpu_sender(supply_mask, walker_j_reach_scale);
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
-        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0
-          && split_prep_ptr && split_prep_ptr->valid)
+        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0 && srm_gpu_ready)
          || (n_local_queries >= GX_SENDER_MIN_QUERIES && (long long)n_local_queries * 16 >= NTopnodes));
     const bool sender_window = (try_gpu_sender || (n_local_queries == 0 && walk_alloc_ok && probe_budget <= 0.0))
         && envelope_direct && gizmo_gpu_let_mpi_windows(&envelope_windows);
@@ -2988,6 +2980,17 @@ static void gx_walk_export_discover(
         }
     }
     if(walk_alloc_ok && need_cpu_walk && map_ptr && n_local_queries > 0) {
+        /* Build CPU split_prep only on host fallback (GPU sender computes remote bounds on GPU). */
+        try {
+            if(search_mode != NGB_SEARCH_ONEWAY &&
+               (source_reach_map_split_prep_is_cached(supply_mask, walker_j_reach_scale) ||
+                (n_local_queries >= 4096 && (long long) n_local_queries * 16LL >= (long long) NTopleaves))) {
+                const SourceReachSplitPrep &cached = source_reach_map_get_split_prep(supply_mask, walker_j_reach_scale);
+                if(cached.valid) {split_prep_ptr = &cached;}
+            }
+        } catch(const std::bad_alloc &) {
+            split_prep_ptr = nullptr;
+        }
         mode_b_host_tree_ensure_for_host_fallback_if_worth(device_sender_done ? 0 : (long)n_local_queries);
         const ModeBTopleafMap &map = *map_ptr;
         auto &tsink = s_tsink;
@@ -3683,8 +3686,14 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         std::vector<GxTopFilterNode> top_filter;
         int n_top_filter = 0;
         double srm_root_half = 0.0;
+        const bool discrete_hbm_q = gizmo_particle_storage_device_reads_in_place()
+            && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+        const bool srm_gpu_q_ready = discrete_hbm_q && request_mask == GHOST_TYPE_0
+            && search_mode == NGB_SEARCH_SYMMETRIC
+            && source_reach_map_is_valid_for_gpu_sender(supply_mask, spec->j_radius_scale * safety_factor);
         if(gizmo_particle_storage_is_device_resident() && n_active >= 4096u
-           && !(borrow_active && import_rec && import_rec->native_hydro && !gizmo_gpu_memory_is_host_coherent())) {
+           && !(borrow_active && !gizmo_gpu_memory_is_host_coherent()
+                && ((import_rec && import_rec->native_hydro) || srm_gpu_q_ready))) {
             const double j_reach_scale = spec->j_radius_scale * safety_factor;
             const int nf = mode_b_build_remote_top_filter(search_mode, supply_mask, j_reach_scale, top_filter,
                                                          n_active * 16ULL >= (size_t)NTopleaves ? &srm_root_half : nullptr);
@@ -3694,8 +3703,8 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
             if(active.count == 0) {
                 gpu_q_ok = 1;
             } else {
-                const bool sender_prep_ready =
-                    source_reach_map_split_prep_is_cached(supply_mask, spec->j_radius_scale * safety_factor)
+                const bool sender_prep_ready = srm_gpu_q_ready
+                    || source_reach_map_split_prep_is_cached(supply_mask, spec->j_radius_scale * safety_factor)
                     || (active.count >= 4096 && (long long)active.count * 16LL >= (long long)NTopleaves);
                 if(n_top_filter == 0 && request_mask == GHOST_TYPE_0 && search_mode == NGB_SEARCH_SYMMETRIC
                    && sender_prep_ready) {

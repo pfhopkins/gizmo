@@ -3555,6 +3555,55 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
     return 1;
 }
 
+int source_reach_map_is_valid_for_gpu_sender(unsigned int type_mask,
+                                             double j_reach_scale)
+{
+    (void)type_mask;
+    if(!g_valid || g_top_walk.empty() || g_own.empty() || NTopleaves <= 0) {return 0;}
+    source_reach_map_prepare();
+    if(!g_valid || g_now_ti != All.Ti_Current || !(j_reach_scale <= g_scale_max)) {return 0;}
+    if((int) g_stale.size() < NTopleaves || (int) g_widen_allowed.size() < NTopleaves ||
+       (int) g_growth_allowed.size() < NTopleaves) {return 0;}
+    return 1;
+}
+
+int source_reach_map_get_device_raw_snapshot(SourceReachDeviceSnapshot *out,
+                                             unsigned int type_mask,
+                                             double j_reach_scale,
+                                             double *now_drift_out)
+{
+    if(!out || !source_reach_map_is_valid_for_gpu_sender(type_mask, j_reach_scale)) {return 0;}
+    out->top_walk = reinterpret_cast<const SourceReachDeviceSnapshot::TopWalkNode *>(g_top_walk.data());
+    out->n_top_walk = (int) g_top_walk.size();
+    out->own = reinterpret_cast<const SourceReachDeviceSnapshot::OwnLeaf *>(g_own.data());
+    out->n_own = (int) g_own.size();
+    out->leaf_to_own_slot = g_leaf_to_own_slot.data();
+    out->n_leaf_to_own_slot = (int) g_leaf_to_own_slot.size();
+    SourceReachDeviceRecvView device_recv{};
+    out->recv_on_device = srm_device_recv_view(device_recv);
+    out->recv = out->recv_on_device ? device_recv.entries : g_recv.data();
+    out->n_recv = out->recv_on_device ? device_recv.n_entries : (int64_t)g_recv.size();
+    out->remote = nullptr;
+    out->fallback_leaves = nullptr;
+    out->fallback_count = 0;
+    out->fb_l1 = nullptr;
+    out->n_fb_l1 = 0;
+    out->fb_l2 = nullptr;
+    out->n_fb_l2 = 0;
+    out->widen_allowed = g_widen_allowed.data();
+    out->growth_allowed = g_growth_allowed.data();
+    out->stale = g_stale.data();
+    out->n_remote = NTopleaves;
+    out->build_gen = g_build_gen;
+    out->stale_epoch = __atomic_load_n(&g_stale_epoch, __ATOMIC_ACQUIRE);
+    out->bound_epoch = mode_b_tree_bound_epoch();
+    out->ti_now = All.Ti_Current;
+    out->type_mask = type_mask;
+    out->j_reach_scale = j_reach_scale;
+    if(now_drift_out) {*now_drift_out = g_now_drift;}
+    return 1;
+}
+
 long long source_reach_map_own_recv_count(int query_leaf)
 {
     if(query_leaf < 0 || query_leaf >= (int) g_own.size()) {return 0;}

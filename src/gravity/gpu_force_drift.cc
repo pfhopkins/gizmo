@@ -36,6 +36,7 @@
 #include "../core/proto.h"
 #include "gpu_topology_finalize.h"
 #include "../mesh/mode_b_local_walker.h"
+#include "../mesh/source_reach_map.h"
 #include "../core/timestep_functions.h"
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
@@ -174,6 +175,137 @@ extern "C" int gpu_build_sender_routing_nodes(GxSenderRoutingNode *out, int coun
     }, Kokkos::Sum<uint64_t>(stat));
     const int error = gizmo_gpu_check_last_error("gx_sender_routing_nodes", count, -1, false);
     return too_stale_or_invalid(stat) || error;
+}
+
+extern "C" int gpu_build_sender_remote_leaves(SourceReachRemoteLeafPrep *out_remote,
+                                              unsigned char *out_fb_flag,
+                                              const int *leaf_node_off_dev,
+                                              const float *widen_allowed_dev,
+                                              const float *growth_allowed_dev,
+                                              const unsigned char *stale_dev,
+                                              int n_leaves,
+                                              unsigned int type_mask,
+                                              double j_reach_scale,
+                                              double now_drift,
+                                              int *out_fb_count)
+{
+    if(out_fb_count) {*out_fb_count = 0;}
+    if(!out_remote || !out_fb_flag || !leaf_node_off_dev || !widen_allowed_dev || !growth_allowed_dev ||
+       !stale_dev || !out_fb_count || n_leaves <= 0 || NTopnodes <= 0 || NTopnodes > Numnodestree) {return 1;}
+    const bool retired = gpu_gravity_tree_host_aos_stale();
+    const bool device_aos = gpu_tree_node_arrays_on_device();
+    if(!retired && !device_aos) {return 1;}
+    const int top_count = NTopnodes;
+    const auto *m = gpu_gravity_tree_soa();
+    if(retired && (!gpu_gravity_tree_valid() || !m || top_count > gpu_gravity_tree_capacity() ||
+                   top_count > m->hmax_per_type_cap || !m->center || !m->len || !m->vmax ||
+                   !m->divVmax || !m->node_ti || !m->hmax_per_type)) {return 1;}
+    const auto *nodes = Nodes_base;
+    const auto *ext = Extnodes_base;
+    if(!retired && (!nodes || !ext)) {return 1;}
+    DriftKickTableView tables{};
+    if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &tables, /*stop_on_oom=*/false) != 0) {return 1;}
+    const auto soa = retired ? *m : gpu_gravity_tree_soa_t{};
+    const integertime now = All.Ti_Current;
+    const double max_kr = (double)All.MaxKernelRadius;
+    constexpr uint64_t kInvalidBit = (1ULL << 32);
+    uint64_t stat = 0ULL;
+    try {
+        Kokkos::parallel_reduce("gx_sender_remote_leaves", n_leaves,
+            KOKKOS_LAMBDA(int leaf, uint64_t &acc) {
+                SourceReachRemoteLeafPrep rp{};
+                const int k = leaf_node_off_dev[leaf];
+                if(k < 0) {
+                    out_remote[leaf] = rp;
+                    out_fb_flag[leaf] = 0;
+                    return;
+                }
+                if(k >= top_count) {
+                    out_remote[leaf] = rp;
+                    out_fb_flag[leaf] = 0;
+                    acc += kInvalidBit;
+                    return;
+                }
+                integertime node_ti = 0;
+                double len_now = 0.0, vmax = 0.0, divvmax = 0.0;
+                if(retired) {
+                    rp.center[0] = (double)soa.center[k][0];
+                    rp.center[1] = (double)soa.center[k][1];
+                    rp.center[2] = (double)soa.center[k][2];
+                    len_now = (double)soa.len[k];
+                    vmax = (double)soa.vmax[k];
+                    divvmax = (double)soa.divVmax[k];
+                    node_ti = soa.node_ti[k];
+                } else {
+                    const auto &n = nodes[k];
+                    const auto &e = ext[k];
+                    rp.center[0] = (double)n.center[0];
+                    rp.center[1] = (double)n.center[1];
+                    rp.center[2] = (double)n.center[2];
+                    len_now = (double)n.len;
+                    vmax = (double)e.vmax;
+                    divvmax = (double)e.divVmax;
+                    node_ti = n.Ti_current;
+                }
+                if(node_ti < 0 || node_ti > now) {
+                    out_remote[leaf] = rp;
+                    out_fb_flag[leaf] = 0;
+                    acc += kInvalidBit;
+                    return;
+                }
+                double dt_widen = 0.0;
+                if(node_ti != now) {
+                    dt_widen = get_drift_factor_impl(node_ti, now, 1.0, &tables);
+                    if(!isfinite(dt_widen) || dt_widen < 0.0) {
+                        out_remote[leaf] = rp;
+                        out_fb_flag[leaf] = 0;
+                        acc += kInvalidBit;
+                        return;
+                    }
+                    len_now = (double)(MyFloat)(len_now + TREE_NODE_WIDENING_DELTA(vmax, dt_widen));
+                }
+                const double divv_eff = (node_ti != now) ? divvmax : 0.0;
+                double rmax = 0.0;
+                int invalid = 0;
+                for(int t = 0; t < 6; ++t) {
+                    if(!(type_mask & (1u << t))) {continue;}
+                    double v = retired ? (double)soa.hmax_per_type[(size_t)k * 6u + (size_t)t]
+                                       : (double)ext[k].hmax_per_type[t];
+                    if(node_ti != now) {
+                        if(!(v >= 0.0)) {invalid = 1; v = max_kr;}
+#if defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION > 0)
+                        else if(t == 0 && v > 0.0 && v < max_kr) {v = (double)(MyFloat)max_kr;}
+#endif
+                        else if(v > 0.0) {v = (double)(MyFloat)aggregate_radius_bound(v, divv_eff, dt_widen, max_kr, &invalid);}
+                    }
+                    if(v > rmax) {rmax = v;}
+                }
+                if(invalid || !(len_now >= 0.0 && len_now < 1.e30) || !isfinite(rmax)) {
+                    out_remote[leaf] = rp;
+                    out_fb_flag[leaf] = 0;
+                    acc += kInvalidBit;
+                    return;
+                }
+                rp.half_len = 0.5 * len_now;
+                rp.node_h = rmax * j_reach_scale;
+                rp.widen = TREE_NODE_WIDENING_DELTA(vmax, now_drift);
+                rp.growth = divvmax * now_drift;
+                const bool fb = stale_dev[leaf] || !(rp.widen <= (double)widen_allowed_dev[leaf])
+                    || !(rp.growth <= (double)growth_allowed_dev[leaf]);
+                rp.fallback = fb ? 1u : 0u;
+                out_remote[leaf] = rp;
+                const unsigned char want_fb = (fb && rp.node_h > 0.0) ? 1u : 0u;
+                out_fb_flag[leaf] = want_fb;
+                acc += (uint64_t)want_fb;
+            }, Kokkos::Sum<uint64_t>(stat));
+    } catch(...) {
+        try {Kokkos::fence("gx_sender_remote_leaves_err");} catch(...) {}
+        return 1;
+    }
+    const int error = gizmo_gpu_check_last_error("gx_sender_remote_leaves", n_leaves, -1, false);
+    if(error || (stat >> 32) != 0ULL) {return 1;}
+    *out_fb_count = (int)(stat & 0xffffffffULL);
+    return 0;
 }
 
 /* --- dispatcher ---------------------------------------------------------- */

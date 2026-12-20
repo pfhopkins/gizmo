@@ -181,6 +181,12 @@ bool srm_device_recv_view(SourceReachDeviceRecvView &out);
 int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
                                           unsigned int type_mask,
                                           double j_reach_scale);
+int source_reach_map_is_valid_for_gpu_sender(unsigned int type_mask,
+                                             double j_reach_scale);
+int source_reach_map_get_device_raw_snapshot(SourceReachDeviceSnapshot *out,
+                                             unsigned int type_mask,
+                                             double j_reach_scale,
+                                             double *now_drift_out);
 
 static constexpr long long SOURCE_REACH_SPLIT_MAX_LINEAR_WORK = 64;
 static constexpr long long SOURCE_REACH_SPLIT_MAX_FALLBACK = 16384;
