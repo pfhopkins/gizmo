@@ -113,7 +113,6 @@ static long long g_phase_dispatches[ML_IDLE_N_PHASES]  = {0};
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
 /* Epoch 1 single-binary runtime smoke mode: 0=idle (no smoke operators), 1=active guarded, 2=forced interference. */
 static int g_smoke_mode = 1;
-void ml_engine_smoke_set_mode(int mode) { g_smoke_mode = (mode == 0 || mode == 2) ? mode : 1; }
 static inline bool ml_smoke_force_interfere_active(void)
 {
 #ifdef ML_ENGINE_SMOKE_FORCE_INTERFERE
@@ -7577,6 +7576,11 @@ static void ml_engine_smoke_print_summary(void)
     if(ThisTask == 0) {printf("\n"); fflush(stdout);}
 }
 } /* anonymous namespace */
+
+void ml_engine_smoke_set_mode(int mode)
+{
+    g_smoke_mode = (mode == 0 || mode == 2) ? mode : 1;
+}
 
 bool ml_engine_smoke_register_operators(MPI_Comm comm)
 {
