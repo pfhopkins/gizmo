@@ -134,6 +134,9 @@ static void sink_swk_scatter(const int *active_list, int num_active,
         SCATTER_ADD(SinkTempInfo[t].accreted_Mass,                   accreted_Mass)
         SCATTER_ADD(SinkTempInfo[t].accreted_Sink_Mass,              accreted_Sink_Mass)
         SCATTER_ADD(SinkTempInfo[t].accreted_Sink_Mass_reservoir,    accreted_Sink_Mass_reservoir)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        SCATTER_ADD(SinkTempInfo[t].accreted_unfunded_wind_mass,     accreted_unfunded_wind_mass)
+#endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
         SCATTER_ADD(SinkTempInfo[t].Sink_AccretionDeficit,           Sink_AccretionDeficit)
 #endif
@@ -287,15 +290,7 @@ double sink_spawnable_wind_mass(int i)
     const double bank = *active_unspawned_mass_ptr(i);
 #ifndef SINGLE_STAR_SINK_DYNAMICS
     if(P[i].Type == 5) {
-        // Only dynamical mass already present on the sink can be ejected.
-        double spendable = P[i].Mass;
-#if defined(SINK_SWALLOWGAS) || defined(SINK_GRAVCAPTURE_GAS)
-        spendable -= P[i].Sink_Mass;
-#ifdef SINK_ALPHADISK_ACCRETION
-        spendable -= P[i].Sink_Mass_Reservoir;
-#endif
-#endif
-        return DMIN(bank, DMAX(0., spendable));
+        return DMIN(bank, sink_bh_unassigned_dynamical_mass(P[i], P[i].Mass));
     }
 #endif
     return bank;

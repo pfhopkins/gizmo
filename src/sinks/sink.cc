@@ -742,6 +742,9 @@ void sink_final_operations(void)
             P[n].Sink_AccretionDeficit += SinkTempInfo[i].Sink_AccretionDeficit;
 #endif
             P[n].Sink_Mass += SinkTempInfo[i].accreted_Sink_Mass;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+            *active_unspawned_mass_ptr(n) += SinkTempInfo[i].accreted_unfunded_wind_mass;
+#endif
 #ifdef SINK_ALPHADISK_ACCRETION
             P[n].Sink_Mass_Reservoir += SinkTempInfo[i].accreted_Sink_Mass_reservoir;
 #endif

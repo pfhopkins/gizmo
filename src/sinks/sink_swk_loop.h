@@ -99,6 +99,9 @@ struct SinkSwallowOut {
     MyDouble accreted_Mass;
     MyDouble accreted_Sink_Mass;
     MyDouble accreted_Sink_Mass_reservoir;
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    MyDouble accreted_unfunded_wind_mass;
+#endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
     MyDouble Sink_AccretionDeficit;
 #endif
@@ -400,12 +403,11 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
         if(neighbor_particle.Type == 5) {
             /* Sink-sink merger */
 #ifdef SINK_INCREASE_DYNAMIC_MASS
-            double acc_mass = ((double)neighbor_particle.Sink_Mass > Mass_j / SINK_INCREASE_DYNAMIC_MASS)
-                                ? (double)neighbor_particle.Sink_Mass : (Mass_j / SINK_INCREASE_DYNAMIC_MASS);
-            out.accreted_Mass += acc_mass;
+            const double accreted_dynamical_mass = DMAX((double)neighbor_particle.Sink_Mass, Mass_j / SINK_INCREASE_DYNAMIC_MASS);
 #else
-            out.accreted_Mass += Mass_j;
+            const double accreted_dynamical_mass = Mass_j;
 #endif
+            out.accreted_Mass += accreted_dynamical_mass;
             out.accreted_Sink_Mass += (double)neighbor_particle.Sink_Mass;
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
             out.Sink_AccretionDeficit += (double)neighbor_particle.Sink_AccretionDeficit;
@@ -419,10 +421,18 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #else
             const double swallowed_unspawned = (double)neighbor_particle.unspawned_wind_mass;
 #endif
-#ifdef SINK_ALPHADISK_ACCRETION
-            out.accreted_Sink_Mass_reservoir += swallowed_unspawned;
+#ifndef SINGLE_STAR_SINK_DYNAMICS
+            // Recycle only wind mass backed by the donor's dynamical mass.
+            // Keep any remainder pending as wind on the surviving sink.
+            const double recycled_wind = DMIN(swallowed_unspawned, sink_bh_unassigned_dynamical_mass(neighbor_particle, accreted_dynamical_mass));
+            out.accreted_unfunded_wind_mass += swallowed_unspawned - recycled_wind;
 #else
-            out.accreted_Sink_Mass          += swallowed_unspawned;
+            const double recycled_wind = swallowed_unspawned;
+#endif
+#ifdef SINK_ALPHADISK_ACCRETION
+            out.accreted_Sink_Mass_reservoir += recycled_wind;
+#else
+            out.accreted_Sink_Mass          += recycled_wind;
 #endif
 #endif
 #ifdef SINK_COUNTPROGS
@@ -822,6 +832,9 @@ struct SinkSwkSpec {
         ACCUM_ADD(accreted_Mass)
         ACCUM_ADD(accreted_Sink_Mass)
         ACCUM_ADD(accreted_Sink_Mass_reservoir)
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+        ACCUM_ADD(accreted_unfunded_wind_mass)
+#endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
         ACCUM_ADD(Sink_AccretionDeficit)
 #endif
