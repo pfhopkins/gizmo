@@ -990,6 +990,13 @@ int merge_particles_ij(int i, int j)
     dp_ij = dp_i + dp_j;
     dm_ij = dm_i+dm_j;
     de_ij = de_i+de_j;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    /* the evolved state (Vel, InternalEnergy) is combined with the true masses, so that sum MassTrue*v and
+       sum MassTrue*(u+v^2/2) are conserved; the predicted state (VelPred, InternalEnergyPred) keeps the predicted P[].Mass */
+    double mtrue = CellP[i].MassTrue + CellP[j].MassTrue, wtc_i = CellP[i].MassTrue / mtrue, wtc_j = CellP[j].MassTrue / mtrue;
+#else
+    double mtrue = mtot, wtc_i = wt_i, wtc_j = wt_j;
+#endif
 
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].MassTrue += CellP[i].MassTrue;
@@ -1002,7 +1009,7 @@ int merge_particles_ij(int i, int j)
 
     /* make sure to update the conserved variables correctly: mass and momentum are easy, energy is non-trivial */
     double egy_old = 0;
-    egy_old += mtot * (wt_j*CellP[j].InternalEnergy + wt_i*CellP[i].InternalEnergy); // internal energy //
+    egy_old += mtrue * (wtc_j*CellP[j].InternalEnergy + wtc_i*CellP[i].InternalEnergy); // internal energy //
     /* for periodic boxes, we need to (arbitrarily) pick one position as our coordinate center. we pick i. then everything defined in
         position differences relative to i. the final position will be appropriately box-wrapped after these operations are completed */
     Vec3<double> dp = P[j].Pos - P[i].Pos;
@@ -1015,15 +1022,15 @@ int merge_particles_ij(int i, int j)
     Vec3<double> dr_j = (P[i].Pos + dp - pos_new) * All.cf_atime; // displacement of j relative to new pos (physical)
     Vec3<double> dr_i = (P[i].Pos - pos_new) * All.cf_atime;       // displacement of i relative to new pos (physical)
 
-    egy_old += mtot*wt_j * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (j) //
-    egy_old += mtot*wt_i * 0.5 * P[i].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (i) //
+    egy_old += mtrue*wtc_j * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (j) //
+    egy_old += mtrue*wtc_i * 0.5 * P[i].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (i) //
     // gravitational energy terms need to be added (including work for moving particles 'together') //
     // Egrav = m*g*h = m * (-grav_acc) * (position relative to zero point) //
-    egy_old -= mtot*wt_j * dot(dr_j, P[j].GravAccel) * All.cf_a2inv; // work (j) //
-    egy_old -= mtot*wt_i * dot(dr_i, P[i].GravAccel) * All.cf_a2inv; // work (i) //
+    egy_old -= mtrue*wtc_j * dot(dr_j, P[j].GravAccel) * All.cf_a2inv; // work (j) //
+    egy_old -= mtrue*wtc_i * dot(dr_i, P[i].GravAccel) * All.cf_a2inv; // work (i) //
 #ifdef PMGRID
-    egy_old -= mtot*wt_j * dot(dr_j, P[j].GravPM) * All.cf_a2inv; // work (j) [PMGRID] //
-    egy_old -= mtot*wt_i * dot(dr_i, P[i].GravPM) * All.cf_a2inv; // work (i) [PMGRID] //
+    egy_old -= mtrue*wtc_j * dot(dr_j, P[j].GravPM) * All.cf_a2inv; // work (j) [PMGRID] //
+    egy_old -= mtrue*wtc_i * dot(dr_i, P[i].GravPM) * All.cf_a2inv; // work (i) [PMGRID] //
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].GravWorkTerm = {}; // since we're accounting for the work above and dont want to accidentally double-count //
@@ -1047,7 +1054,7 @@ int merge_particles_ij(int i, int j)
 #endif
 
 
-    CellP[j].InternalEnergy = wt_j*CellP[j].InternalEnergy + wt_i*CellP[i].InternalEnergy;
+    CellP[j].InternalEnergy = wtc_j*CellP[j].InternalEnergy + wtc_i*CellP[i].InternalEnergy;
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     CellP[j].InternalEnergy_FromIR_Pending = wt_j*CellP[j].InternalEnergy_FromIR_Pending + wt_i*CellP[i].InternalEnergy_FromIR_Pending; /* IR energy not yet given to the cooling solve, mass-weighted like the internal energy */
 #endif
@@ -1055,7 +1062,7 @@ int merge_particles_ij(int i, int j)
     Vec3<double> p_old_i = P[i].Vel * P[i].Mass;
     Vec3<double> p_old_j = P[j].Vel * P[j].Mass;
     P[j].Pos = pos_new; // center-of-mass conserving //
-    P[j].Vel = P[j].Vel * wt_j + P[i].Vel * wt_i; // momentum-conserving //
+    P[j].Vel = P[j].Vel * wtc_j + P[i].Vel * wtc_i; // momentum-conserving //
     CellP[j].VelPred = CellP[j].VelPred * wt_j + CellP[i].VelPred * wt_i; // momentum-conserving //
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     CellP[j].ParticleVel = CellP[j].ParticleVel * wt_j + CellP[i].ParticleVel * wt_i; /* the merged mesh-generating point, which the fluxes read before the next density pass resets it */
@@ -1081,8 +1088,8 @@ int merge_particles_ij(int i, int j)
 #endif
 
     /* correct our 'guess' for the internal energy with the residual from exact energy conservation */
-    double egy_new = mtot * CellP[j].InternalEnergy + mtot * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv;
-    egy_new = (egy_old - egy_new) / mtot; /* this residual needs to be put into the thermal energy */
+    double egy_new = mtrue * CellP[j].InternalEnergy + mtrue * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv;
+    egy_new = (egy_old - egy_new) / mtrue; /* this residual needs to be put into the thermal energy */
     if(egy_new < -0.5*CellP[j].InternalEnergy) egy_new = -0.5 * CellP[j].InternalEnergy;
 #ifdef MERGE_SPLIT_CONSERVE_ENERGY
     /* The merge sets the velocity momentum-conservingly, so the pair's COM-frame kinetic energy

@@ -59,6 +59,9 @@ static bool canary_intact()
 static void make_gas(int i, double x, double y, double z, double mass, double X_H, double Y_He, double Z_met, double seed)
 {
     P[i].Type = 0; P[i].ID = i + 1; P[i].Mass = CellP[i].Mass = mass;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    CellP[i].MassTrue = mass;
+#endif
     P[i].Pos[0] = x; P[i].Pos[1] = y; P[i].Pos[2] = z;
     P[i].Vel[0] = 1.0 + seed; P[i].Vel[1] = -2.0 * seed; P[i].Vel[2] = 0.5;
     CellP[i].VelPred = P[i].Vel;
@@ -263,6 +266,39 @@ static void test_merge_energy()
     check_rel("merge_energy:total_energy_pred", gas_energy(2, true), E0_pred, E0_pred);
 #endif
 }
+
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+/* MFV evolves MassTrue; P.Mass is the drift-predicted mass, which differs from it mid-step. A merge must conserve the
+   true state's momentum sum(MassTrue v) and energy sum(MassTrue (u + v^2/2)) (less the COM-frame kinetic energy of the
+   pair under MERGE_SPLIT_DISCARD_ENERGY). */
+static void test_merge_true_mass()
+{
+    setup(64, 64);
+    make_gas(0, 0.5, 0.5, 0.5, 0.8, 0.30, 0.40, 0.30, 0.1);
+    make_gas(1, 0.55, 0.5, 0.5, 1.5, 0.74, 0.25, 0.01, 0.7);
+    NumPart = N_gas = 2;
+    CellP[0].MassTrue = 0.8 * 1.07; CellP[1].MassTrue = 1.5 * 0.96;
+    double M0 = 0, E0 = 0, p0[3] = {0, 0, 0}, pscale = 0;
+    for(int c = 0; c < 2; c++)
+    {
+        const double m = CellP[c].MassTrue; M0 += m; E0 += m * (CellP[c].InternalEnergy + 0.5 * P[c].Vel.norm_sq() * All.cf_a2inv);
+        for(int k = 0; k < 3; k++) {p0[k] += m * P[c].Vel[k]; pscale += fabs(m * P[c].Vel[k]);}
+    }
+    const double mu = CellP[0].MassTrue * CellP[1].MassTrue / M0, ke_com = 0.5 * mu * (P[0].Vel - P[1].Vel).norm_sq() * All.cf_a2inv;
+    int ok = merge_particles_ij(0, 1);
+    check("merge_true_mass:succeeded", ok == 1, ok, 1);
+    const double m = CellP[1].MassTrue;
+    check_rel("merge_true_mass:mass", m, M0, M0);
+    char name[256];
+    for(int k = 0; k < 3; k++) {snprintf(name, sizeof(name), "merge_true_mass:momentum[%d]", k); check_rel(name, m * P[1].Vel[k], p0[k], pscale);}
+    const double E1 = m * (CellP[1].InternalEnergy + 0.5 * P[1].Vel.norm_sq() * All.cf_a2inv);
+#ifdef MERGE_SPLIT_DISCARD_ENERGY
+    check_rel("merge_true_mass:total_energy_loses_KE_com", E1, E0 - ke_com, E0);
+#else
+    check_rel("merge_true_mass:total_energy", E1, E0, E0);
+#endif
+}
+#endif
 
 /* the stored rates are specific: the merged cell's momentum and total-energy rates are the sums of the two inputs',
    so with no hydro acceleration its DtInternalEnergy is their mass-weighted mean */
@@ -499,6 +535,9 @@ int main(int argc, char **argv)
     test_split();
     test_merge();
     test_merge_energy();
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    test_merge_true_mass();
+#endif
     test_merge_rates();
     test_hydrogen_massfrac();
     test_nongas_never_touches_CellP();
