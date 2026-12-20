@@ -4588,28 +4588,31 @@ static MlDagSlotAdmission ml_dag_eval_slot_admission(int s, int phase_id, bool c
     return res;
 }
 
-/* Read-only precheck before querying foreground stream idleness: returns false ONLY when zero ready slots
- * can launch AND zero ready slots would mutate per-slot scheduler counters (cost_refusals, freeze_defers,
- * owner_refusals). On such ineligible short windows, skipping the stream query avoids CUDA/HIP driver calls
- * and attributes the skip to budget_skips rather than primary_busy_skips. */
-static bool ml_dag_needs_primary_idle_check(int phase_id, bool force_interfere, bool is_explicit,
-                                            bool cold_phase_or_est, double half_avail_ms,
-                                            double q_budget_ms, double q_hard_ms, int bg_teams,
-                                            bool &any_ready_out)
+/* Single-pass read-only precheck before querying foreground stream idleness: populates cached
+ * per-slot admissions adms[0..n_slots-1] and returns false ONLY when zero ready slots can launch
+ * AND zero ready slots would mutate per-slot scheduler counters (cost_refusals, freeze_defers,
+ * owner_refusals). On such ineligible short windows, skipping the stream query avoids CUDA/HIP
+ * driver calls and attributes the skip to budget_skips rather than primary_busy_skips. */
+static bool ml_dag_eval_all_admissions(int phase_id, bool check_budget, bool force_interfere,
+                                       bool is_explicit, bool cold_phase_or_est,
+                                       double half_avail_ms, double q_budget_ms,
+                                       double q_hard_ms, int bg_teams,
+                                       MlDagSlotAdmission *adms, bool &any_ready_out)
 {
     any_ready_out = false;
+    bool needs_idle_check = false;
     for(int s = 0; s < g_gen_slots_alloc; s++) {
-        const MlDagSlotAdmission adm = ml_dag_eval_slot_admission(
-            s, phase_id, true, force_interfere, is_explicit, cold_phase_or_est,
+        adms[s] = ml_dag_eval_slot_admission(
+            s, phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
             half_avail_ms, q_budget_ms, q_hard_ms, bg_teams);
-        if(!adm.ready) {continue;}
+        if(!adms[s].ready) {continue;}
         any_ready_out = true;
-        if(adm.can_launch || adm.mutates_cost_refusals ||
-           adm.mutates_owner_refusals || adm.mutates_freeze_defers) {
-            return true;
+        if(adms[s].can_launch || adms[s].mutates_cost_refusals ||
+           adms[s].mutates_owner_refusals || adms[s].mutates_freeze_defers) {
+            needs_idle_check = true;
         }
     }
-    return false;
+    return needs_idle_check;
 }
 
 bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
@@ -4666,13 +4669,14 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     ML_SMOKE_PROF_MARK(sp_d, 3);
 #endif
-    if(check_budget) {
-        bool any_ready_pre = false;
-        if(!ml_dag_needs_primary_idle_check(phase_id, force_interfere, is_explicit, cold_phase_or_est,
-                                            half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, any_ready_pre)) {
-            if(any_ready_pre) {g_stat_budget_skips++;}
-            return false;
-        }
+    MlDagSlotAdmission adms[ML_MAX_SLOTS_TOTAL];
+    bool any_ready_unfiltered = false;
+    const bool needs_idle_check = ml_dag_eval_all_admissions(
+        phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
+        half_avail_ms, q_budget_ms, q_hard_ms, bg_teams, adms, any_ready_unfiltered);
+    if(check_budget && !needs_idle_check) {
+        if(any_ready_unfiltered) {g_stat_budget_skips++;}
+        return false;
     }
 
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
@@ -4687,16 +4691,13 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
     ML_SMOKE_PROF_MARK(sp_d, 3);
 #endif
-    bool any_ready_unfiltered = false;
     int best_gslot = -1;
     int best_stage = -1;
     int best_clamped_steps = 1;
     int best_rows = 0;
     double best_score = -1.0e30;
     for(int s = 0; s < g_gen_slots_alloc; s++) {
-        const MlDagSlotAdmission adm = ml_dag_eval_slot_admission(
-            s, phase_id, check_budget, force_interfere, is_explicit, cold_phase_or_est,
-            half_avail_ms, q_budget_ms, q_hard_ms, bg_teams);
+        const MlDagSlotAdmission &adm = adms[s];
         if(!adm.ready) {continue;}
         MlDagSlot &cand = g_dag_slots[s];
         if(adm.geo_update) {
@@ -4704,7 +4705,6 @@ bool ml_engine_dag_dispatch(int phase_id, bool ignore_budget)
             cand.step_teams      = adm.geo_teams;
             cand.geo_teams_limit = bg_teams;
         }
-        any_ready_unfiltered = true;
         if(!adm.can_launch) {
             if(adm.mutates_cost_refusals && ++cand.cost_refusals >= 64) {
                 cand.est_step_ms   = -1.0;

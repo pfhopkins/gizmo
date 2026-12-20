@@ -1557,6 +1557,7 @@ These options all pertain to the gravity solver in the code. They determine how 
 - **GRAVITY\_DEEP\_ORBIT**: Classical multi-center fitted-potential deep-rung orbit sub-integrator for collisionless particles (Types 1–4); do not use for rotating-bar secular torque studies.
 - **GRAVITY\_FEWBODY\_MULTIPLES**: Opt-in deterministic adaptive 4th-order Hermite PECEC few-body sub-integrator for Type-5 sink multiples (non-cosmological; requires `HERMITE_INTEGRATION` with Type-5 bit 32).
 - **ML\_NEURAL\_POTENTIAL**: Device-resident asynchronous Kokkos idle-GPU ML training engine inside `src/ml/ml_engine.{h,cc}` (compiles standalone for Engine 1 or paired with `GRAVITY_DEEP_ORBIT` / `GRAVITY_NBODY_ACCELERATION`). See `docs/ml_nbody_acceleration.md` for details.
+- **ML\_ENGINE\_IDLE\_SMOKE\_TEST**: Verification-only zero-deployment smoke harness (requires `ML_NEURAL_POTENTIAL`) for single-binary Engine 1 overhead and interference checks. Controlled by runtime parameter `MLSmokeMode` (`0` = idle baseline, `1` = active guarded training [default], `2` = unguarded forced-interference positive control).
 
 ```bash
 # --------------------------------------- TreePM Options (recommended for cosmological sims)
