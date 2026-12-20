@@ -499,7 +499,10 @@ void spawn_sink_wind_feedback(void)
 #else
         TreeReconstructFlag = 1; // otherwise just wipe and rebuild the tree next chance you get - more expensive but more accurate
 #endif
-        if(ThisTask == 0) {printf(" ..Sink-Spawn Event: %d particles spawned \n", MPI_n_particles_split);}
+        if(ThisTask == 0) {
+            printf(" ..Sink-Spawn Event: %d particles spawned \n", MPI_n_particles_split);
+            fflush(stdout);
+        }
     }
 
     /* rearrange_particle_sequence -must- be called immediately after this routine! */
@@ -824,6 +827,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {mass_of_new_particle = total_mass_in_winds/(double) n_particles_split;}} // ejecta will have the gas mass resolution except the last batch which will lower masses
 #endif
     printf("Task %d wants to create %g mass in wind with %d new particles each of mass %g \n .. splitting sink %d using hydro element %d\n", ThisTask,total_mass_in_winds, n_particles_split, mass_of_new_particle, i, dummy_cell_i_to_clone);
+    fflush(stdout);
 
     /* the spawned wind elements are gas, taking a slot in both P[] and CellP[] at the same index, so
        both capacities have to hold them */
