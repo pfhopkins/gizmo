@@ -111,6 +111,8 @@ HostWalkShadowParticle *host_walk_shadow_writable_ptr(int *n_out);
 int host_walk_shadow_is_populated(void);
 void host_walk_shadow_rebuild_all(void);
 void host_walk_shadow_ensure_built(void);
+void host_walk_shadow_mark_dirty_epoch(void);
+void host_walk_shadow_ensure_current(void);
 void host_walk_shadow_update_device_indices(const int *idx, int n);
 /* At a quiescent layout change, new_n_local includes the entire initialized tail. */
 void host_walk_shadow_update_or_grow_indices(const int *idx, int n, int new_n_local);

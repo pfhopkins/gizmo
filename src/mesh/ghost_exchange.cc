@@ -6593,6 +6593,7 @@ static bool gx_corridor_build_device_side(GhostStridePlan &plan, GxCorridorMapSc
             if(p == 0) {d_offsets[flag_at] = *bad_flag;}
         });
     Kokkos::deep_copy(exec, GxPlanHostInts(h_offsets.data(), h_offsets.size()), d_offsets);
+    OTH_CONTROL_SITE(CorridorPlanFence);
     exec.fence("corridor wire offsets ready");
     if(h_offsets[flag_at]) {return false;}
     int *dest[n_ranges];
@@ -6658,6 +6659,7 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
         ready = gx_corridor_build_device_side(plan, send_scratch, true, max_bytes, exec, phase.p, active_bins)
              && gx_corridor_build_device_side(plan, recv_scratch, false, max_bytes, exec, phase.p, active_bins);
         if(send_scratch.prefix.data() || recv_scratch.prefix.data()) {
+            OTH_CONTROL_SITE(CorridorPlanFence);
             exec.fence("corridor device maps ready");
         }
         if(ready && gizmo_gpu_check_last_error("corridor_device_maps_fence", 0, 0)) {

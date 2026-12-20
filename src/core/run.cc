@@ -890,7 +890,7 @@ void set_non_standard_physics_for_current_time(void)
 #ifdef COOLING
 extern "C" void cooling_get_abandon_totals(long long *elig, long long *queued, long long *ovf);
 extern "C" void cooling_get_cr_replay_totals(long long *queued, long long *ovf, double *replay_s);
-static constexpr int cool_imbal_metrics = 11;
+static constexpr int cool_imbal_metrics = 13;
 
 static void reduce_cooling_imbalance(void *in, void *inout, int *len, MPI_Datatype *)
 {
@@ -905,7 +905,7 @@ static void reduce_cooling_imbalance(void *in, void *inout, int *len, MPI_Dataty
     }
 }
 
-static void print_cooling_imbalance(long long calls, double stop_poll_s)
+static void print_cooling_imbalance(long long calls, double stop_poll_s, double drain_s, double stop_mpi_s)
 {
     CoolingRankTotals cooling;
     cooling_get_rank_totals(&cooling);
@@ -917,7 +917,8 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s)
     const double local[cool_imbal_metrics] = {cooling.cool_act_cells_cum, cooling.cool_total_s_cum,
                                               cooling.cool_gpu_s_cum, stop_poll_s, cooling.pre_cool_s_cum,
                                               (double)ab_elig, (double)ab_queued, (double)ab_ovf,
-                                              cr_replay_s, (double)cr_queued, (double)cr_ovf};
+                                              cr_replay_s, (double)cr_queued, (double)cr_ovf,
+                                              drain_s, stop_mpi_s};
     double send[3][cool_imbal_metrics], reduced[3][cool_imbal_metrics];
     for(auto &row : send) {memcpy(row, local, sizeof(local));}
     MPI_Datatype type;
@@ -932,13 +933,16 @@ static void print_cooling_imbalance(long long calls, double stop_poll_s)
         const double ab_frac = (reduced[1][5] > 0.0) ? (reduced[1][6] / reduced[1][5]) : 0.0;
         printf("..cool_imbal (calls=%lld): act r0/mean/max=%.0f/%.1f/%.0f"
                " cool_s r0/mean/max=%.6f/%.6f/%.6f gpu_s r0/mean/max=%.6f/%.6f/%.6f"
-               " poll_s r0/mean/max=%.6f/%.6f/%.6f pre_cool_s r0/mean/max=%.6f/%.6f/%.6f"
+               " poll_s r0/mean/max=%.6f/%.6f/%.6f drain_s r0/mean/max=%.6f/%.6f/%.6f"
+               " stop_mpi_s r0/mean/max=%.6f/%.6f/%.6f pre_cool_s r0/mean/max=%.6f/%.6f/%.6f"
                " ab_all=%.0f/%.0f(%.3e) ab_max=%.0f ab_ovf=%.0f"
                " cr_replay_s r0/mean/max=%.6f/%.6f/%.6f cr_ab=%.0f cr_max=%.0f cr_ovf=%.0f\n",
                calls, local[0], reduced[1][0] / NTask, reduced[2][0],
                local[1], reduced[1][1] / NTask, reduced[2][1],
                local[2], reduced[1][2] / NTask, reduced[2][2],
                local[3], reduced[1][3] / NTask, reduced[2][3],
+               local[11], reduced[1][11] / NTask, reduced[2][11],
+               local[12], reduced[1][12] / NTask, reduced[2][12],
                local[4], reduced[1][4] / NTask, reduced[2][4],
                reduced[1][6], reduced[1][5], ab_frac, reduced[2][6], reduced[1][7],
                local[8], reduced[1][8] / NTask, reduced[2][8],
@@ -954,6 +958,8 @@ static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = f
 {
     static long long calls = 0;
     static double stop_poll_s = 0.0;
+    static double drain_s = 0.0;
+    static double stop_mpi_s = 0.0;
 #ifdef COOLING
     const bool time_poll = true;
 #else
@@ -966,16 +972,21 @@ static void poll_cooling_stop_and_charge([[maybe_unused]] bool after_cooling = f
 #ifdef COOLING
     cooling_poll_device();
 #endif
+    const double t1 = time_poll ? MPI_Wtime() : 0.0;
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr");
+    const double t2 = time_poll ? MPI_Wtime() : 0.0;
     OTH_SPLIT_FINISH();
     if(time_poll) {
-        stop_poll_s += MPI_Wtime() - t0;
+        drain_s += t1 - t0;
+        stop_mpi_s += t2 - t1;
+        stop_poll_s += t2 - t0;
         if(++calls % 100 == 0) {
             if(ThisTask == 0) {
-                printf("..sfr_split (rank0, cooling_polls=%lld) cooling_stop_poll_s=%.6f\n", calls, stop_poll_s);
+                printf("..sfr_split (rank0, cooling_polls=%lld) cooling_stop_poll_s=%.6f drain_s=%.6f stop_mpi_s=%.6f\n",
+                       calls, stop_poll_s, drain_s, stop_mpi_s);
             }
 #ifdef COOLING
-            print_cooling_imbalance(calls, stop_poll_s);
+            print_cooling_imbalance(calls, stop_poll_s, drain_s, stop_mpi_s);
 #endif
         }
     }

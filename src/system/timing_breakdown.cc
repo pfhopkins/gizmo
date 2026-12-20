@@ -412,7 +412,10 @@ const char *const oth_control_site_names[] = {
     "DensityFinalizeFence",
     "DensityModeDFinalizeFence",
     "CoolingScopedHostFallback",
-    "CoolingNativeCpuFallback"
+    "CoolingNativeCpuFallback",
+    "ArenaHostAcquireWait",
+    "NglBuildFence",
+    "CorridorPlanFence"
 };
 static_assert(sizeof(oth_control_site_names) / sizeof(*oth_control_site_names) == OTH_CONTROL_SITES);
 

@@ -56,6 +56,8 @@ int walk_shadow_capacity = 0;
 int walk_shadow_count = 0;
 int *walk_shadow_indices_dev = nullptr;
 int walk_shadow_indices_capacity = 0;
+uint64_t walk_shadow_dirty_epoch = 0;
+uint64_t walk_shadow_synced_epoch = 0;
 
 KOKKOS_INLINE_FUNCTION
 void pack_walk_shadow_fields(HostWalkShadowParticle &dst, particle_data *particles, int i,
@@ -194,6 +196,7 @@ bool pack_walk_shadow_device(const int *indices, int n, int bound)
 
 const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out)
 {
+    host_walk_shadow_ensure_current();
     /* Scatter loops may process more queries before their touched masses are gathered. */
     const int count = walk_shadow_count && !gx_motion_target_tracks_shadow() ? walk_shadow_count : 0;
     if(n_out) {*n_out = count;}
@@ -202,6 +205,7 @@ const HostWalkShadowParticle *host_walk_shadow_ptr(int *n_out)
 
 const HostWalkShadowParticle *host_walk_shadow_geometry_ptr(int *n_out)
 {
+    host_walk_shadow_ensure_current();
     if(n_out) {*n_out = walk_shadow_count;}
     return walk_shadow_count > 0 ? walk_shadow_data : nullptr;
 }
@@ -220,6 +224,7 @@ int host_walk_shadow_is_populated(void)
 void host_walk_shadow_invalidate(void)
 {
     walk_shadow_count = 0;
+    walk_shadow_synced_epoch = walk_shadow_dirty_epoch;
 }
 
 void host_walk_shadow_release(void)
@@ -261,11 +266,30 @@ void host_walk_shadow_rebuild_all(void)
 #ifdef GALSF_FB_THERMAL
     if(gx_motion_target_ensure(n_local) != 0) {return;}
 #endif
-    if(pack_walk_shadow_device(nullptr, n_local, n_local)) {walk_shadow_count = n_local;}
+    if(pack_walk_shadow_device(nullptr, n_local, n_local)) {
+        walk_shadow_count = n_local;
+        walk_shadow_synced_epoch = walk_shadow_dirty_epoch;
+    }
+}
+
+void host_walk_shadow_mark_dirty_epoch(void)
+{
+    if(walk_shadow_count > 0) {++walk_shadow_dirty_epoch;}
+}
+
+void host_walk_shadow_ensure_current(void)
+{
+    if(walk_shadow_synced_epoch == walk_shadow_dirty_epoch) {return;}
+    if(walk_shadow_count > 0) {
+        host_walk_shadow_rebuild_all();
+    } else {
+        walk_shadow_synced_epoch = walk_shadow_dirty_epoch;
+    }
 }
 
 void host_walk_shadow_ensure_built(void)
 {
+    host_walk_shadow_ensure_current();
     if(walk_shadow_count > 0 || gx_motion_target_tracks_shadow()) {return;}
     host_walk_shadow_rebuild_all();
 }

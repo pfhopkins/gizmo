@@ -50,7 +50,6 @@
 
 
 #include <memory>
-#include <unordered_set>
 
 namespace particle_arena {
 namespace {
@@ -271,9 +270,10 @@ struct Lease {
 #ifdef OTH_P0_SCOREBOARD
     int site_index = -1;
 #endif
-    int count, gas_prefix, unique_rows = 0, cell_rows = 0;
+    int count = 0, gas_prefix = 0, unique_rows = 0, cell_rows = 0;
+    int pool_slot = -1;
     std::size_t stride = 1;
-    bool device;
+    bool device = false;
     bool ids_on_device = false;  // device_ids was filled from the caller's device selection
     bool whole_rows = false;     // edit() was used: every leased row is published
     HostBuffer<int> ids;
@@ -289,8 +289,107 @@ struct Lease {
 struct GroupState {
     int host_readers = 0, device_readers = 0;
     bool host_writer = false, device_writer = false;
-    std::unique_ptr<Lease> pending;
+    Residency residency = Residency::DeviceCanonical;
+    std::uint64_t write_seq = 0;
 };
+
+constexpr int arena_event_ring_size = 16;
+struct ProducerEventRing {
+    GizmoGpuEvent events[arena_event_ring_size];
+    bool created[arena_event_ring_size] = {};
+    std::uint64_t slot_seq[arena_event_ring_size] = {};
+    std::uint64_t next_seq = 0;
+    std::uint64_t retired_seq = 0;
+    bool sync_required = false;
+};
+ProducerEventRing producer_ring;
+std::vector<std::pair<std::uint64_t, std::unique_ptr<Lease>>> pending_transient_leases;
+
+constexpr int arena_lease_pool_slots = 2;
+constexpr std::size_t arena_lease_pool_max_slot_bytes = std::size_t(32) << 20;  // 32 MiB/slot (64 MiB combined cap)
+struct ArenaLeasePoolSlot {
+    bool in_use = false;
+    std::uint64_t publish_seq = 0;
+    HostBuffer<int> ids;
+    HostBuffer<unsigned char> values;
+    HostBuffer<PackedMember> columns;
+    DeviceBuffer<int> device_ids;
+    DeviceBuffer<unsigned char> device_values;
+    DeviceBuffer<PackedMember> device_columns;
+
+    void reset_buffers() {
+        ids = {};
+        values = {};
+        columns = {};
+        device_ids = {};
+        device_values = {};
+        device_columns = {};
+        publish_seq = 0;
+    }
+    bool has_buffers() const {
+        return ids.extent(0) > 0 || values.extent(0) > 0 || columns.extent(0) > 0 ||
+               device_ids.extent(0) > 0 || device_values.extent(0) > 0 || device_columns.extent(0) > 0;
+    }
+};
+ArenaLeasePoolSlot arena_lease_pool[arena_lease_pool_slots];
+std::vector<std::uint32_t> arena_unique_stamp;
+std::uint32_t arena_unique_epoch = 0;
+
+bool is_discrete_device()
+{
+    return !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent();
+}
+
+void prune_retired_transient_leases()
+{
+    if(pending_transient_leases.empty()) {return;}
+    size_t keep = 0;
+    for(size_t k = 0; k < pending_transient_leases.size(); ++k) {
+        if(pending_transient_leases[k].first > producer_ring.retired_seq) {
+            if(keep != k) {pending_transient_leases[keep] = std::move(pending_transient_leases[k]);}
+            ++keep;
+        }
+    }
+    pending_transient_leases.resize(keep);
+}
+
+void poll_retired_events()
+{
+    if(producer_ring.sync_required || producer_ring.retired_seq >= producer_ring.next_seq) {return;}
+    if(producer_ring.next_seq - producer_ring.retired_seq > arena_event_ring_size) {return;}
+    while(producer_ring.retired_seq < producer_ring.next_seq) {
+        const std::uint64_t probe = producer_ring.retired_seq + 1;
+        const size_t s = size_t(probe) & (arena_event_ring_size - 1);
+        if(!producer_ring.created[s] || producer_ring.slot_seq[s] != probe) {break;}
+        const int rc = producer_ring.events[s].query();
+        if(rc == GIZMO_GPU_EVENT_COMPLETE) {
+            producer_ring.retired_seq = probe;
+        } else {
+            if(rc == GIZMO_GPU_EVENT_ERROR) {producer_ring.sync_required = true;}
+            break;
+        }
+    }
+    prune_retired_transient_leases();
+}
+
+std::uint64_t record_device_write(const Exec &exec)
+{
+    const std::uint64_t seq = ++producer_ring.next_seq;
+    const size_t s = size_t(seq) & (arena_event_ring_size - 1);
+    if(!producer_ring.created[s]) {
+        if(producer_ring.events[s].create() != 0) {
+            producer_ring.sync_required = true;
+            return seq;
+        }
+        producer_ring.created[s] = true;
+    }
+    if(producer_ring.events[s].record(exec) != 0) {
+        producer_ring.sync_required = true;
+        return seq;
+    }
+    producer_ring.slot_seq[s] = seq;
+    return seq;
+}
 
 #ifdef OTH_P0_SCOREBOARD
 /* Per-rank lease sites. Module leases are checked against the rank's active count: a module's host
@@ -395,13 +494,75 @@ void release_lease(const Lease &lease)
     for_groups(expand(fields(lease.group)), [&](GroupState &state) {
         if(lease.access == Access::Read) {--state.host_readers;}
         else {state.host_writer = false;}
+        if(!state.host_readers && !state.host_writer) {state.residency = Residency::DeviceCanonical;}
     });
+}
+
+void wait_for_seq(std::uint64_t need_seq, bool record_control_site, bool force_fence = false)
+{
+    if(!force_fence && !producer_ring.sync_required && need_seq <= producer_ring.retired_seq) {
+        prune_retired_transient_leases();
+        return;
+    }
+    if(!force_fence) {
+        poll_retired_events();
+        if(!producer_ring.sync_required && need_seq <= producer_ring.retired_seq) {return;}
+    }
+    if(record_control_site) {OTH_CONTROL_SITE(ArenaHostAcquireWait);}
+    if(!force_fence && !producer_ring.sync_required && need_seq > 0 &&
+       producer_ring.next_seq >= need_seq && (producer_ring.next_seq - need_seq) < arena_event_ring_size) {
+        const size_t s = size_t(need_seq) & (arena_event_ring_size - 1);
+        if(producer_ring.created[s] && producer_ring.slot_seq[s] == need_seq &&
+           producer_ring.events[s].synchronize() == 0) {
+            if(need_seq > producer_ring.retired_seq) {producer_ring.retired_seq = need_seq;}
+            prune_retired_transient_leases();
+            return;
+        }
+    }
+    Kokkos::fence("particle_arena_host");
+    producer_ring.retired_seq = producer_ring.next_seq;
+    producer_ring.sync_required = false;
+    pending_transient_leases.clear();
+}
+
+void wait_for_groups(FieldMask mask, bool record_control_site)
+{
+    std::uint64_t need_seq = 0;
+    for_groups(expand(mask), [&](const GroupState &state) {
+        if(state.write_seq > need_seq) {need_seq = state.write_seq;}
+    });
+    wait_for_seq(need_seq, record_control_site, false);
 }
 
 void wait_for_producers()
 {
-    Kokkos::fence("particle_arena_host");
-    for(auto &state : group_state) {state.pending.reset();}
+    wait_for_seq(producer_ring.next_seq, false, true);
+}
+
+void arena_events_destroy()
+{
+    for(int s = 0; s < arena_event_ring_size; ++s) {
+        if(producer_ring.created[s]) {
+            producer_ring.events[s].destroy();
+            producer_ring.created[s] = false;
+            producer_ring.slot_seq[s] = 0;
+        }
+    }
+    producer_ring.sync_required = false;
+    producer_ring.retired_seq = producer_ring.next_seq;
+}
+
+std::uint32_t next_unique_epoch(int nlocal)
+{
+    if(arena_unique_stamp.size() < size_t(nlocal)) {
+        arena_unique_stamp.assign(size_t(nlocal), 0u);
+        arena_unique_epoch = 0u;
+    }
+    if(++arena_unique_epoch == 0u) {
+        std::fill(arena_unique_stamp.begin(), arena_unique_stamp.end(), 0u);
+        arena_unique_epoch = 1u;
+    }
+    return arena_unique_epoch;
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -786,6 +947,49 @@ ColdResult cold_stream(Record record, int first, int count, const char *site, bo
 
 LayoutStamp layout_stamp() {return current_layout;}
 
+Residency group_residency(FieldGroup group)
+{
+    if(group >= FG_COLD_ALL) {
+        for(unsigned g = 0; g < FG_COLD_ALL; ++g) {
+            if(group_state[g].residency == Residency::HostLeased) {return Residency::HostLeased;}
+        }
+        return Residency::DeviceCanonical;
+    }
+    return group_state[group].residency;
+}
+
+int arena_lease_pool_trim_if_idle()
+{
+    poll_retired_events();
+    int trimmed = 0;
+    for(int s = 0; s < arena_lease_pool_slots; ++s) {
+        auto &slot = arena_lease_pool[s];
+        if(!slot.in_use && slot.publish_seq <= producer_ring.retired_seq && slot.has_buffers()) {
+            slot.reset_buffers();
+            trimmed = 1;
+        }
+    }
+    if(arena_unique_stamp.capacity() > 65536u) {
+        std::vector<std::uint32_t>().swap(arena_unique_stamp);
+        arena_unique_epoch = 0u;
+        trimmed = 1;
+    }
+    return trimmed;
+}
+
+void arena_lease_pool_release()
+{
+    if(Kokkos::is_initialized()) {wait_for_producers();}
+    pending_transient_leases.clear();
+    for(int s = 0; s < arena_lease_pool_slots; ++s) {
+        arena_lease_pool[s].in_use = false;
+        arena_lease_pool[s].reset_buffers();
+    }
+    std::vector<std::uint32_t>().swap(arena_unique_stamp);
+    arena_unique_epoch = 0u;
+    arena_events_destroy();
+}
+
 DevicePhase device_begin(FieldMask reads, FieldMask writes, const char *site)
 {
     (void)site;
@@ -795,6 +999,7 @@ DevicePhase device_begin(FieldMask reads, FieldMask writes, const char *site)
         require(!state.host_readers && !state.host_writer && !state.device_readers && !state.device_writer,
                 "conflicting particle arena writer");
         state.device_writer = true;
+        state.residency = Residency::DeviceCanonical;
     });
     for_groups(reads, [](GroupState &state) {
         require(!state.host_writer && !state.device_writer, "conflicting particle arena reader");
@@ -806,7 +1011,15 @@ DevicePhase device_begin(FieldMask reads, FieldMask writes, const char *site)
 void device_end(DevicePhase &phase)
 {
     require(phase.layout.generation == current_layout.generation, "stale particle arena device phase");
-    for_groups(phase.writes, [](GroupState &state) {state.device_writer = false;});
+    std::uint64_t seq = 0;
+    if(phase.writes && is_discrete_device()) {
+        const Exec exec;
+        seq = record_device_write(exec);
+    }
+    for_groups(phase.writes, [&](GroupState &state) {
+        state.device_writer = false;
+        if(seq) {state.write_seq = seq;}
+    });
     for_groups(phase.reads, [](GroupState &state) {--state.device_readers;});
     phase = {};
 }
@@ -826,7 +1039,7 @@ bool host_acquire(FieldGroup group, Slots slots, Side index_side,
     });
     if(conflict) {return false;}
 
-    wait_for_producers();
+    wait_for_groups(fields(group), true);
     auto lease = std::unique_ptr<Lease>(new (std::nothrow) Lease{});
     if(!lease) {return false;}
     lease->group = group;
@@ -834,8 +1047,15 @@ bool host_acquire(FieldGroup group, Slots slots, Side index_side,
     lease->use = use;
     lease->count = slots.count;
     lease->gas_prefix = N_gas;
-    lease->device = !gizmo_gpu_default_space_is_host() && !gizmo_gpu_memory_is_host_coherent();
+    lease->device = is_discrete_device();
     double dma_bytes = 0.;
+    int acquired_pool_slot = -1;
+    auto release_pool_on_error = [&]() {
+        if(acquired_pool_slot >= 0) {
+            arena_lease_pool[acquired_pool_slot].in_use = false;
+            acquired_pool_slot = -1;
+        }
+    };
     try {
         using Kokkos::view_alloc;
         using Kokkos::WithoutInitializing;
@@ -844,28 +1064,89 @@ bool host_acquire(FieldGroup group, Slots slots, Side index_side,
         for(const auto &member : members) {ncols += member.group == group;}
         constexpr size_t alignment = alignof(particle_data) > alignof(gas_cell_data)
             ? alignof(particle_data) : alignof(gas_cell_data);
-        lease->columns = HostBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns"), ncols);
-        int c = 0;
+        size_t stride = 1;
         for(const auto &member : members) {
             if(member.group != group) {continue;}
-            lease->stride = (lease->stride + alignment - 1) & ~(alignment - 1);
-            lease->columns(c++) = {member, lease->stride, false};
-            lease->stride += member.bytes;
+            stride = (stride + alignment - 1) & ~(alignment - 1);
+            stride += member.bytes;
         }
-        lease->stride = (lease->stride + alignment - 1) & ~(alignment - 1);
-        const size_t bytes = size_t(slots.count) * lease->stride;
-        lease->ids = HostBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids"), slots.count);
-        lease->values = HostBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values"), bytes);
-        if(lease->device) {
-            if(!gizmo_device_has_room(bytes + size_t(slots.count) * sizeof(int), 0.5)) {return false;}
-            lease->device_values = DeviceBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values_device"), bytes);
-            lease->device_ids = DeviceBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids_device"), slots.count);
-            lease->device_columns = DeviceBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns_device"), ncols);
-            dma_bytes = double(bytes) + double(ncols) * sizeof(PackedMember);
+        stride = (stride + alignment - 1) & ~(alignment - 1);
+        lease->stride = stride;
+        const size_t bytes = size_t(slots.count) * stride;
+        const size_t id_bytes = size_t(slots.count) * sizeof(int);
+        const size_t col_bytes = size_t(ncols) * sizeof(PackedMember);
+
+        /* Borrow a persistent pooled slot when the request fits within the per-slot cap,
+         * waiting on any in-flight publish from that slot before touching its backing storage. */
+        int chosen_slot = -1;
+        if(bytes + id_bytes + col_bytes <= arena_lease_pool_max_slot_bytes) {
+            poll_retired_events();
+            for(int s = 0; s < arena_lease_pool_slots; ++s) {
+                if(!arena_lease_pool[s].in_use) {
+                    if(chosen_slot < 0 || arena_lease_pool[s].publish_seq <= producer_ring.retired_seq) {
+                        chosen_slot = s;
+                        if(arena_lease_pool[s].publish_seq <= producer_ring.retired_seq) {break;}
+                    }
+                }
+            }
+        }
+        if(chosen_slot >= 0) {
+            auto &slot = arena_lease_pool[chosen_slot];
+            if(slot.publish_seq > producer_ring.retired_seq) {
+                wait_for_seq(slot.publish_seq, true, false);
+            }
+            const bool need_h_ids = slot.ids.extent(0) < size_t(slots.count);
+            const bool need_h_val = slot.values.extent(0) < bytes;
+            const bool need_h_col = slot.columns.extent(0) < size_t(ncols);
+            const bool need_d_ids = lease->device && slot.device_ids.extent(0) < size_t(slots.count);
+            const bool need_d_val = lease->device && slot.device_values.extent(0) < bytes;
+            const bool need_d_col = lease->device && slot.device_columns.extent(0) < size_t(ncols);
+            if(need_d_ids || need_d_val || need_d_col) {
+                const size_t grow_dev_bytes =
+                    (need_d_val ? bytes : 0) + (need_d_ids ? id_bytes : 0) + (need_d_col ? col_bytes : 0);
+                if(!gizmo_device_has_room(grow_dev_bytes, 0.5)) {return false;}
+            }
+            if(need_h_ids) {slot.ids = HostBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids"), slots.count);}
+            if(need_h_val) {slot.values = HostBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values"), bytes);}
+            if(need_h_col) {slot.columns = HostBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns"), ncols);}
+            if(need_d_ids) {slot.device_ids = DeviceBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids_device"), slots.count);}
+            if(need_d_val) {slot.device_values = DeviceBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values_device"), bytes);}
+            if(need_d_col) {slot.device_columns = DeviceBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns_device"), ncols);}
+            slot.in_use = true;
+            acquired_pool_slot = chosen_slot;
+            lease->pool_slot = chosen_slot;
+            lease->ids = Kokkos::subview(slot.ids, std::make_pair(size_t(0), size_t(slots.count)));
+            lease->values = Kokkos::subview(slot.values, std::make_pair(size_t(0), bytes));
+            lease->columns = Kokkos::subview(slot.columns, std::make_pair(size_t(0), size_t(ncols)));
+            if(lease->device) {
+                lease->device_ids = Kokkos::subview(slot.device_ids, std::make_pair(size_t(0), size_t(slots.count)));
+                lease->device_values = Kokkos::subview(slot.device_values, std::make_pair(size_t(0), bytes));
+                lease->device_columns = Kokkos::subview(slot.device_columns, std::make_pair(size_t(0), size_t(ncols)));
+                dma_bytes = double(bytes) + double(col_bytes);
+            }
+        } else {
+            lease->columns = HostBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns"), ncols);
+            lease->ids = HostBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids"), slots.count);
+            lease->values = HostBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values"), bytes);
+            if(lease->device) {
+                if(!gizmo_device_has_room(bytes + id_bytes + col_bytes, 0.5)) {return false;}
+                lease->device_values = DeviceBuffer<unsigned char>(view_alloc(WithoutInitializing, "particle_fields_values_device"), bytes);
+                lease->device_ids = DeviceBuffer<int>(view_alloc(WithoutInitializing, "particle_fields_ids_device"), slots.count);
+                lease->device_columns = DeviceBuffer<PackedMember>(view_alloc(WithoutInitializing, "particle_fields_columns_device"), ncols);
+                dma_bytes = double(bytes) + double(col_bytes);
+            }
+        }
+        int c = 0;
+        size_t col_off = 1;
+        for(const auto &member : members) {
+            if(member.group != group) {continue;}
+            col_off = (col_off + alignment - 1) & ~(alignment - 1);
+            lease->columns(c++) = {member, col_off, false};
+            col_off += member.bytes;
         }
         if(!slots.ids) {
             for(int row = 0; row < slots.count; ++row) {lease->ids(row) = slots.first + row;}
-            dma_bytes += lease->device ? double(slots.count) * sizeof(int) : 0.;
+            dma_bytes += lease->device ? double(id_bytes) : 0.;
         } else if(index_side == Side::Device) {
             /* A device selection is gathered from where it lies; only the host copy crosses. */
             DeviceIDs selected(slots.ids, slots.count);
@@ -874,30 +1155,50 @@ bool host_acquire(FieldGroup group, Slots slots, Side index_side,
                 lease->ids_on_device = true;
             }
             Kokkos::deep_copy(lease->ids, selected);
-            dma_bytes += double(slots.count) * sizeof(int);
+            dma_bytes += double(id_bytes);
         } else {
-            memcpy(lease->ids.data(), slots.ids, size_t(slots.count) * sizeof(int));
-            dma_bytes += lease->device ? double(slots.count) * sizeof(int) : 0.;
+            memcpy(lease->ids.data(), slots.ids, id_bytes);
+            dma_bytes += lease->device ? double(id_bytes) : 0.;
         }
-        std::unordered_set<int> unique;
-        for(int row = 0; row < slots.count; ++row) {
-            const int i = lease->ids(row);
-            if(i < 0 || i >= nlocal) {return false;}
-            if(slots.ids && !unique.insert(i).second && access == Access::ReadWrite) {return false;}
-        }
-        lease->unique_rows = slots.ids ? int(unique.size()) : slots.count;
-        gather(*lease);
-        for(int row = 0; row < slots.count; ++row) {
-            if(lease->values(size_t(row) * lease->stride) &&
-               (!slots.ids || unique.erase(lease->ids(row)))) {++lease->cell_rows;}
+        if(!slots.ids) {
+            lease->unique_rows = slots.count;
+            gather(*lease);
+            for(int row = 0; row < slots.count; ++row) {
+                if(lease->values(size_t(row) * lease->stride)) {++lease->cell_rows;}
+            }
+        } else {
+            const std::uint32_t epoch = next_unique_epoch(nlocal);
+            int unique_count = 0;
+            for(int row = 0; row < slots.count; ++row) {
+                const int i = lease->ids(row);
+                if(i < 0 || i >= nlocal) {release_pool_on_error(); return false;}
+                if(arena_unique_stamp[size_t(i)] == epoch) {
+                    if(access == Access::ReadWrite) {release_pool_on_error(); return false;}
+                } else {
+                    arena_unique_stamp[size_t(i)] = epoch;
+                    ++unique_count;
+                }
+            }
+            lease->unique_rows = unique_count;
+            gather(*lease);
+            const std::uint32_t cell_epoch = next_unique_epoch(nlocal);
+            for(int row = 0; row < slots.count; ++row) {
+                const int i = lease->ids(row);
+                if(lease->values(size_t(row) * lease->stride) && arena_unique_stamp[size_t(i)] != cell_epoch) {
+                    arena_unique_stamp[size_t(i)] = cell_epoch;
+                    ++lease->cell_rows;
+                }
+            }
         }
     } catch(const std::exception &) {
+        release_pool_on_error();
         wait_for_producers();
         return false;
     }
     for_groups(expand(fields(group)), [&](GroupState &state) {
         if(access == Access::Read) {++state.host_readers;}
         else {state.host_writer = true;}
+        state.residency = Residency::HostLeased;
     });
 #ifdef OTH_P0_SCOREBOARD
     OTH_HOST_ACQ_IF(true);
@@ -996,7 +1297,10 @@ void HostFields::discard()
 {
     std::unique_ptr<Lease> lease(static_cast<Lease *>(lease_));
     lease_ = nullptr;
-    if(lease) {release_lease(*lease);}
+    if(lease) {
+        if(lease->pool_slot >= 0) {arena_lease_pool[lease->pool_slot].in_use = false;}
+        release_lease(*lease);
+    }
 }
 
 void HostFields::publish()
@@ -1007,13 +1311,17 @@ void HostFields::publish()
     release_lease(*lease);
     bool edited = false;
     for(unsigned c = 0; c < lease->columns.extent(0); ++c) {edited |= lease->columns(c).edited;}
-    if(!edited) {return;}
+    if(!edited) {
+        if(lease->pool_slot >= 0) {arena_lease_pool[lease->pool_slot].in_use = false;}
+        return;
+    }
     int rows = 0, cell_rows = 0;
     double dma_bytes = 0.;
     try {
         publish_rows(*lease, rows, cell_rows, dma_bytes);
     } catch(const std::exception &) {
         wait_for_producers();
+        if(lease->pool_slot >= 0) {arena_lease_pool[lease->pool_slot].in_use = false;}
         gizmo_request_controlled_stop(7726, "particle arena scatter failed", __FILE__, __LINE__, __FUNCTION__);
         return;
     }
@@ -1036,8 +1344,22 @@ void HostFields::publish()
     (void)dma_bytes;
 #endif
     if(lease->device && rows > 0) {
-        const FieldGroup owner = lease->group == FG_COLD_ALL ? FG_GEOM : lease->group;
-        group_state[owner].pending = std::move(lease);  // its buffers back the queued publication
+        const Exec exec;
+        const std::uint64_t seq = record_device_write(exec);
+        for_groups(expand(fields(lease->group)), [&](GroupState &state) {state.write_seq = seq;});
+        if(lease->pool_slot >= 0) {
+            auto &slot = arena_lease_pool[lease->pool_slot];
+            slot.publish_seq = seq;
+            slot.in_use = false;
+        } else {
+            try {
+                pending_transient_leases.emplace_back(seq, std::move(lease));
+            } catch(const std::bad_alloc &) {
+                wait_for_producers();
+            }
+        }
+    } else if(lease->pool_slot >= 0) {
+        arena_lease_pool[lease->pool_slot].in_use = false;
     }
 }
 
@@ -1408,6 +1730,7 @@ extern "C" int particle_staging_pool_trim_if_idle(void)
         particle_staging_free_host2();
         trimmed = 1;
     }
+    if(particle_arena::arena_lease_pool_trim_if_idle()) {trimmed = 1;}
     return trimmed;
 }
 
@@ -1418,6 +1741,7 @@ extern "C" void particle_staging_pool_release(void)
     particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
     g_stage_pool_in_use = 0;
     g_stage_pool_pinned = 0;
+    particle_arena::arena_lease_pool_release();
     particle_arena::cold_staging_release();
 }
 

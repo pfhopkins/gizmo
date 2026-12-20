@@ -314,6 +314,7 @@ enum class Side : std::uint8_t { Host, Device };
 enum class Access : std::uint8_t { Read, ReadWrite };
 enum class Record : std::uint8_t { Particle, Cell };
 enum class HostUse : std::uint8_t { Legacy, Module, Cold };
+enum class Residency : std::uint8_t { DeviceCanonical, HostLeased };
 
 struct DevicePhase {
     particle_data *p;
@@ -352,6 +353,9 @@ private:
 };
 
 LayoutStamp layout_stamp();
+Residency group_residency(FieldGroup group);
+int arena_lease_pool_trim_if_idle();
+void arena_lease_pool_release();
 #ifdef OTH_P0_SCOREBOARD
 void report_host_leases();
 #endif

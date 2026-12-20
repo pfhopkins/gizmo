@@ -2103,6 +2103,9 @@ enum class OthControlSite {
     DensityModeDFinalizeFence,
     CoolingScopedHostFallback,
     CoolingNativeCpuFallback,
+    ArenaHostAcquireWait,
+    NglBuildFence,
+    CorridorPlanFence,
     Count
 };
 constexpr int OTH_CONTROL_SITES = static_cast<int>(OthControlSite::Count);

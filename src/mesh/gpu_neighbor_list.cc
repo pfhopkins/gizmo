@@ -5852,12 +5852,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                          gnl->neighbors, required_pairs, search_mode, search_radius_factor,
                          j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view,
                          gnl->d_active, P_shared, radius_policy, raw_query_kernel_radius);
-        if(!queue_compact()) {exec.fence("ngb_compact");}
+        if(!queue_compact()) {OTH_CONTROL_SITE(NglBuildFence); exec.fence("ngb_compact");}
     } else if(!speculate) {
         ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
                          gnl->neighbors, gnl->pair_capacity, search_mode, search_radius_factor,
                          j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view);
-        if(!queue_compact()) {exec.fence("ngb_compact");}
+        if(!queue_compact()) {OTH_CONTROL_SITE(NglBuildFence); exec.fence("ngb_compact");}
     }
     gizmo_gpu_check_last_error("ngb_compact", num_active);
 

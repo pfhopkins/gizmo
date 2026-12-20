@@ -1986,6 +1986,9 @@ void hydro_force(void)
     double t_preloop_start = my_second();
     hydro_force_initial_operations_preloop();
     double t_preloop = timediff(t_preloop_start, my_second());
+#ifdef OTH_P0_SCOREBOARD
+    const double hf_t_ref0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#endif
     (void)t_preloop;
 
     /* Corridor ghost refresh FIRST, view fetch AFTER: owner-side values
@@ -2013,6 +2016,9 @@ void hydro_force(void)
     }
 #else
     gizmo_hydro_corridor_refresh_ghost_values("pre_hydro_force");
+#endif
+#ifdef OTH_P0_SCOREBOARD
+    const double hf_t_nlr0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
 #endif
     const nlr_external_csr        *corridor_csr  = gizmo_hydro_corridor_external_csr();
     const GizmoHydroCorridorMode   corridor_mode = gizmo_hydro_corridor_get_mode();
@@ -2047,6 +2053,9 @@ void hydro_force(void)
         run_neighbor_loop<HydroForceSpec>(args);
     }
 
+#ifdef OTH_P0_SCOREBOARD
+    const double hf_t_cr0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#endif
     /* Model 2 requests authoritative shock endpoints to estimate crossing
      * balances. The closing kick and cooling pay them from applied heat. */
     cr_shock_surface_reconstruction();
@@ -2056,6 +2065,9 @@ void hydro_force(void)
     double t_postloop = timediff(t_postloop_start, my_second());
     (void)t_postloop;
 
+#ifdef OTH_P0_SCOREBOARD
+    const double hf_t_clean0 = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#endif
     gizmo_hydro_cleanup_symlist_and_ghosts();
     if(g_hf_final_pending) {
         if(gizmo_gpu_stream_event_query(g_hf_final_done) != 1 && gizmo_gpu_stream_event_sync(g_hf_final_done) != 0) {
@@ -2066,6 +2078,23 @@ void hydro_force(void)
     }
     hf_trim_oversized_act_dev();
 
+#ifdef OTH_P0_SCOREBOARD
+    if(ThisTask == 0) {
+        const double hf_t_end = MPI_Wtime();
+        static long long hf_calls = 0;
+        static double hf_pre_s = 0.0, hf_ref_s = 0.0, hf_nlr_s = 0.0, hf_cr_s = 0.0, hf_post_s = 0.0, hf_clean_s = 0.0;
+        hf_pre_s += t_preloop;
+        hf_ref_s += hf_t_nlr0 - hf_t_ref0;
+        hf_nlr_s += hf_t_cr0 - hf_t_nlr0;
+        hf_cr_s += (hf_t_clean0 - hf_t_cr0) - t_postloop;
+        hf_post_s += t_postloop;
+        hf_clean_s += hf_t_end - hf_t_clean0;
+        if(++hf_calls % 100 == 0) {
+            printf("..oth_hydro_split (rank0, calls=%lld): pre=%.6f refresh=%.6f nlr=%.6f cr_shock=%.6f post=%.6f cleanup=%.6f\n",
+                   hf_calls, hf_pre_s, hf_ref_s, hf_nlr_s, hf_cr_s, hf_post_s, hf_clean_s);
+        }
+    }
+#endif
     double t1 = my_second(); cpu_chain_sync(t1);
     (void)t1; (void)t00_truestart;
 }
