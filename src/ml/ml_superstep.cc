@@ -4900,6 +4900,13 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
                 }
                 tree_node_bring_current(no, All.Ti_Current);
                 const struct NODE *nd = &Nodes[no];
+                /* During an open Mode B window, all core members have mass masked to 0 in the tree
+                 * while every exterior particle with Mass > 0 contributes positive mass to its ancestors.
+                 * Hence a subtree with nd->u.d.mass <= 0 contains ZERO exterior particles -> exact prune! */
+                if(g_ss_modeb_active && !is_recovery_exact && (double)nd->u.d.mass <= 0.0) {
+                    no = nd->u.d.sibling;
+                    continue;
+                }
                 const double half = 0.5 * (double)nd->len;
                 const double hmax_n = (double)Extnodes[no].hmax;
                 /* Minimum distance from xc to axis-aligned node cube */
