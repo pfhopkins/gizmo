@@ -5938,9 +5938,18 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
                 if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {
                     is_member_cand[(size_t)i] = 1u;
+                    int nb = native_bins[k];
+                    integertime nts = GET_INTEGERTIME_FROM_TIMEBIN(nb);
+                    if(All.Ti_Current < TIMEBASE && (TIMEBASE - All.Ti_Current) < nts) {
+                        nts = TIMEBASE - All.Ti_Current;
+                        integertime tmin = TIMEBASE;
+                        while(tmin > nts && tmin > 1) {tmin >>= 1;}
+                        nts = tmin;
+                        nb = (nts <= 1) ? 0 : get_timestep_bin(nts);
+                    }
                     cand_indices.push_back(i);
-                    cand_native_bins.push_back(native_bins[k]);
-                    cand_native_dt_steps.push_back(native_dt_steps[k]);
+                    cand_native_bins.push_back(nb);
+                    cand_native_dt_steps.push_back((int64_t)nts);
                     cand_keys.push_back(make_particle_key(i));
                 }
             }
