@@ -5730,8 +5730,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
     if(b_cut <= glob_min_in_bin) {return;}
 
-    const integertime ti_step_cut = GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
-    const double dt_phys = (double)ti_step_cut * All.Timebase_interval;
+    integertime ti_step_cut = GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
+    double dt_phys = (double)ti_step_cut * All.Timebase_interval;
     if(!(dt_phys > 0.0) || !isfinite(dt_phys)) {return;}
 
     /* Stage 4.1 per-cell gas boundary timestep-ratio limiter (|b_ext - b_cut| <= 2 within R_cut + 4*max(h_core, h_j))
@@ -5762,7 +5762,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         if(glob_gas_adm_bad) {g_ss_ctx.stat_ood_vetoes++; return;}
     }
 
-    const bool want_modeb = (g_ss_ctx.pot_kind == 0) && allow_modeb && (b_cut > glob_min_ext_bin);
+    bool want_modeb = (g_ss_ctx.pot_kind == 0) && allow_modeb && (b_cut > glob_min_ext_bin);
 
     /* Single canonical member set used identically for admission, Tier-1 certification,
      * member capture, and Mode B source masking (zero predicate disagreement!). */
@@ -5907,8 +5907,46 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         int glob_t1_ok = 0;
         MPI_Allreduce(&loc_t1_ok, &glob_t1_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
         if(!glob_t1_ok) {
-            g_ss_ctx.stat_ood_vetoes++;
-            return;
+            /* Mode B Tier-1 cannot certify intermediate exterior steps (e.g. deep L=15 softening);
+             * gracefully fall back to synchronous Mode A (b_cut <= glob_min_ext_bin) instead of
+             * dropping all the way to native fine steps! */
+            int b_cut_a = -1;
+            const int max_a_bin = std::min(glob_min_ext_bin, max_target_bin);
+            for(int b = max_a_bin; b > glob_min_in_bin; b--) {
+                if(!TimeBinActive[b]) {continue;}
+                const integertime ts = GET_INTEGERTIME_FROM_TIMEBIN(b);
+                const double dt_try = (double)ts * All.Timebase_interval;
+                if(All.MaxSizeTimestep > 0.0 && dt_try > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
+                if(ts > 0 && All.Ti_Current + ts < ti_cap) {b_cut_a = b; break;}
+            }
+            if(b_cut_a <= glob_min_in_bin) {
+                g_ss_ctx.stat_ood_vetoes++;
+                return;
+            }
+            want_modeb  = false;
+            b_cut       = b_cut_a;
+            ti_step_cut = GET_INTEGERTIME_FROM_TIMEBIN(b_cut);
+            dt_phys     = (double)ti_step_cut * All.Timebase_interval;
+            cand_indices.clear();
+            cand_native_bins.clear();
+            cand_native_dt_steps.clear();
+            cand_keys.clear();
+            std::fill(is_member_cand.begin(), is_member_cand.end(), 0u);
+            for(int k = 0; k < n_act && k < (int)ActiveParticleList.size(); k++) {
+                const int i = ActiveParticleList[(size_t)k];
+                if(native_bins[k] >= b_cut) {continue;}
+                const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
+                if(dx*dx + dy*dy + dz*dz <= R_CUT * R_CUT) {
+                    is_member_cand[(size_t)i] = 1u;
+                    cand_indices.push_back(i);
+                    cand_native_bins.push_back(native_bins[k]);
+                    cand_native_dt_steps.push_back(native_dt_steps[k]);
+                    cand_keys.push_back(make_particle_key(i));
+                }
+            }
+            int loc_ca = (int)cand_indices.size(), glob_ca = 0;
+            MPI_Allreduce(&loc_ca, &glob_ca, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            if(glob_ca <= 0) {g_ss_ctx.stat_ood_vetoes++; return;}
         }
     }
 
