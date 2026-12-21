@@ -1730,6 +1730,9 @@ int metal_exchange_take_touched(const int **list);
 void metal_exchange_release_touched(void);
 #endif
 void init(void);
+#ifdef HYDRO_REGULAR_GRID
+void init_regular_grid_geometry(void);
+#endif
 double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
