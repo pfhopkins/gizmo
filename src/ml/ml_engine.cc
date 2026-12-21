@@ -5459,8 +5459,9 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             int async_checked_mask = 0; /* bit 0=FREEZE, 1=TRAIN, 2=VALIDATE, 3=PUBLISH */
             bool hol_nonblock_checked = false;
             bool val_refusal_checked  = false;
-            /* Drive tok2 (TRAIN -> VALIDATE -> PUBLISH) + coalesced last_coal FREEZE (plus op1). */
-            for(int step = 0; step < 400; step++) {
+            /* Drive tok2 (TRAIN -> VALIDATE -> PUBLISH) + coalesced last_coal FREEZE (plus op1).
+             * Host OpenMP split-stepping processes 1 row/dispatch (~8 dispatches/step -> ~1300 dispatches). */
+            for(int step = 0; step < 2400; step++) {
                 ml_engine_dag_get_slot_status(id0, 0, s0);
                 if(s0.active_token == last_coal && s0.stage_state[ML_DAG_FREEZE] == ML_TASK_DONE &&
                    async_checked_mask == 0xF && hol_nonblock_checked && val_refusal_checked) {break;}
@@ -5589,7 +5590,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
                (s1_chk.steps_done <= 0 && g_dag_slots[gs1].rows_done <= 0)) {ok = 0;}
             /* Complete any host-backend partial split-step on op1 so op1 releases train ownership before Step 6 */
             int split_guard_op1 = 0;
-            while(g_dag_slots[gs1].rows_done > 0 && split_guard_op1++ < 16) {
+            while(g_dag_slots[gs1].rows_done > 0 && split_guard_op1++ < 32) {
                 (void)ml_engine_dag_dispatch(ph, false);
                 if(g_train_space) {g_train_space->fence();}
                 while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
