@@ -8306,6 +8306,9 @@ static bool ss_gated_recovery_tree_rebuild(void)
     if(!ss_reresolve_modeb_cohort_collective(saved_cohort, g_ss_ctx.open_m_core_expected, false)) {
         return false;
     }
+    if(g_ss_ctx.recovery_cohort_active) {
+        ss_arm_recovery_cohort(&g_ss_ctx, g_ss_ctx.member_keys);
+    }
     reconstruct_timebins();
     make_list_of_active_particles();
     set_softenings();
@@ -9214,7 +9217,23 @@ int ml_superstep_maybe_promote_bin(int i, int native_bin)
 void ml_superstep_arm_drift_after_opening_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    if(!g_ss_ctx.window_open || !g_ss_ctx.has_opening_supp) {return;}
+    if(!g_ss_ctx.window_open) {return;}
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if((int64_t)All.Ti_Current == g_ss_ctx.open_ti_beg) {
+        if(g_e4_mprb_probe_done && !g_e4_b1_split_done && !g_e4_b1_split_active &&
+           g_ss_ctx.window_is_modeb && g_ss_ctx.window_has_gas) {
+            /* Probe Stage 1 (P1-3): Force mandatory domain_Decomposition(0,0,1,1) on next intermediate Mode B sync
+             * with a live mass-conserving core gas split exercising merge_and_split_particles() + Phase (b1)! */
+            g_e4_b1_split_active = 1;
+            DomainReconstructFlag = 1;
+        } else if(g_e4_b1_split_done && g_e4_b1_end_done && !g_e4_b1_probe_done && !g_e4_b1_probe_active &&
+                  g_ss_ctx.window_is_modeb && g_ss_ctx.window_has_gas) {
+            /* Probe Stage 3 (P1-3): Force intermediate Mode B tree rebuild -> injected gravtree ownership repair! */
+            TreeReconstructFlag = 1;
+        }
+    }
+#endif
+    if(!g_ss_ctx.has_opening_supp) {return;}
     const size_t n_mem = g_ss_ctx.member_indices.size();
     if(g_ss_ctx.pending_chord_vel.size() == n_mem * 3u) {
         for(size_t k = 0; k < n_mem; k++) {
@@ -9241,19 +9260,6 @@ void ml_superstep_arm_drift_after_opening_kick(void)
             if(!ml_superstep_tree_source_excluded(j)) {P[j].TimestepDilationFactor = 0.5;}
         }
         gpu_particles_arena_invalidate();
-    }
-#endif
-#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
-    if(g_e4_mprb_probe_done && !g_e4_b1_split_done && !g_e4_b1_split_active &&
-       g_ss_ctx.window_is_modeb && g_ss_ctx.window_has_gas) {
-        /* Probe Stage 1 (P1-3): Force mandatory domain_Decomposition(0,0,1,1) on next intermediate Mode B sync
-         * with a live mass-conserving core gas split exercising merge_and_split_particles() + Phase (b1)! */
-        g_e4_b1_split_active = 1;
-        DomainReconstructFlag = 1;
-    } else if(g_e4_b1_split_done && g_e4_b1_end_done && !g_e4_b1_probe_done && !g_e4_b1_probe_active &&
-              g_ss_ctx.window_is_modeb && g_ss_ctx.window_has_gas) {
-        /* Probe Stage 3 (P1-3): Force intermediate Mode B tree rebuild -> injected gravtree ownership repair! */
-        TreeReconstructFlag = 1;
     }
 #endif
     g_ss_ctx.pending_b_cut    = 0;
@@ -9403,14 +9409,14 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
             endrun(7897);
             return;
         }
-        g_ss_ctx.ref_tracker.arm(cohort_pre);
+        g_ss_ctx.ref_tracker.arm(g_ss_ctx.member_keys);
         g_ss_ctx.pending_pre_grav_recovery_pair = 1;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
         if(g_e4_b1_split_active && !g_e4_b1_split_done) {
             /* Conservatively redistribute mass within 16 core gas cells on rank 0 so ONE core cell
              * exceeds All.MaxMassForParticleSplit while total M_core stays bitwise invariant ->
              * exercises REAL native merge_and_split_particles() split + ml_superstep_on_particle_split()! */
-            long long loc_np = (long long)cohort_pre.size(), glob_np = 0;
+            long long loc_np = (long long)g_ss_ctx.member_keys.size(), glob_np = 0;
             MPI_Allreduce(&loc_np, &glob_np, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
             g_e4_b1_split_n_pre = glob_np;
             if(ThisTask == 0 && All.MaxMassForParticleSplit > 0.0) {
@@ -9441,10 +9447,10 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
                         }
                         P[i_tgt].Mass += (MyFloat)transferred;
                         CellP[i_tgt].Mass = P[i_tgt].Mass;
-                        gpu_particles_arena_invalidate();
                     }
                 }
             }
+            gpu_particles_arena_invalidate();
             /* Recompute exact conserved open_m_core_expected collectively across ALL ranks after MyFloat rounding! */
             double loc_mc = 0.0, glob_mc = 0.0;
             for(int idx_m : g_ss_ctx.member_indices) {
