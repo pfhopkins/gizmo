@@ -14,6 +14,12 @@
 #ifdef CBE_INTEGRATOR_RADIATION
 #include "../radiation/rt_functions.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include <algorithm>
+#include <vector>
+#include "../hydro/regular_grid_hydro.h"
+#include "../declarations/gpu_all_mirror.h"
+#endif
 
 
 /*! \file init.c
@@ -722,6 +728,10 @@ void init(void)
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+        CellP[i].dHydroMomentum = {};
+        CellP[i].dHydroEnergy = 0;
+#endif
 #endif
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
@@ -1137,6 +1147,10 @@ void init(void)
 
     All.Ti_Current = 0;
 
+#ifdef HYDRO_REGULAR_GRID
+    init_regular_grid_geometry();
+#endif
+
     if(RestartFlag != 3 && RestartFlag != 5) {setup_smoothinglengths();}
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
@@ -1304,6 +1318,10 @@ void init(void)
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+        CellP[i].dHydroMomentum = {};
+        CellP[i].dHydroEnergy = 0;
+#endif
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
         P[i].AGS_zeta = 0;
@@ -1565,6 +1583,113 @@ void check_omega(void)
  *  of the kernel length is provided to the function density(), which will
  *  then iterate if needed to find the right kernel length.
  */
+#ifdef HYDRO_REGULAR_GRID
+void init_regular_grid_geometry(void)
+{
+    All.RegularGridDx[0] = All.RegularGridDx[1] = All.RegularGridDx[2] = 0.0;
+    All.RegularGridCellVol = 0.0;
+    All.RegularGridKernelRadius = 0.0;
+    if(All.TotN_gas <= 0) {
+        gizmo_gpu_sync_all();
+        return;
+    }
+
+    const double box_len[3] = {
+#ifdef BOX_PERIODIC
+        boxSize_X, boxSize_Y, boxSize_Z
+#else
+        All.BoxSize, All.BoxSize, All.BoxSize
+#endif
+    };
+
+    for(int d = 0; d < NUMDIMS; ++d) {
+        double cmin_loc =  MAX_REAL_NUMBER;
+        double cmax_loc = -MAX_REAL_NUMBER;
+        std::vector<double> coords;
+        coords.reserve((size_t)N_gas);
+        for(int i = 0; i < N_gas; ++i) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                const double x = (double)P[i].Pos[d];
+                coords.push_back(x);
+                if(x < cmin_loc) { cmin_loc = x; }
+                if(x > cmax_loc) { cmax_loc = x; }
+            }
+        }
+        double cmin = cmin_loc, cmax = cmax_loc;
+        MPI_Allreduce(&cmin_loc, &cmin, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&cmax_loc, &cmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        const double span = (box_len[d] > 0.0) ? DMAX(box_len[d], cmax - cmin) : DMAX(1.0e-30, cmax - cmin);
+        const double tol = 1.0e-6 * (span / cbrt((double)DMAX(1LL, (long long)All.TotN_gas)));
+
+        std::sort(coords.begin(), coords.end());
+        std::vector<double> uniq_loc;
+        for(double x : coords) {
+            if(uniq_loc.empty() || fabs(x - uniq_loc.back()) > tol) {
+                uniq_loc.push_back(x);
+            }
+        }
+
+        int n_loc = (int)uniq_loc.size();
+        std::vector<int> counts(NTask, 0), displs(NTask, 0);
+        MPI_Allgather(&n_loc, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        int total_gather = 0;
+        for(int r = 0; r < NTask; ++r) {
+            displs[r] = total_gather;
+            total_gather += counts[r];
+        }
+
+        double dx_d = 0.0;
+        if(total_gather > 0 && total_gather <= 2000000) {
+            std::vector<double> all_c((size_t)total_gather);
+            MPI_Allgatherv(uniq_loc.data(), n_loc, MPI_DOUBLE,
+                           all_c.data(), counts.data(), displs.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+            std::sort(all_c.begin(), all_c.end());
+            std::vector<double> uniq_glob;
+            for(double x : all_c) {
+                if(uniq_glob.empty() || fabs(x - uniq_glob.back()) > tol) {
+                    uniq_glob.push_back(x);
+                }
+            }
+            const size_t n_planes = uniq_glob.size();
+            if(n_planes >= 2) {
+#ifdef BOX_PERIODIC
+                if(box_len[d] > 0.0) {
+                    dx_d = box_len[d] / (double)n_planes;
+                } else
+#endif
+                {
+                    dx_d = (uniq_glob.back() - uniq_glob.front()) / (double)(n_planes - 1);
+                }
+            }
+        }
+        if(!(dx_d > 0.0)) {
+            double vol_est = 1.0;
+            for(int k = 0; k < NUMDIMS; ++k) {
+                vol_est *= (box_len[k] > 0.0) ? box_len[k] : DMAX(1.0, cmax - cmin);
+            }
+            dx_d = pow(vol_est / (double)All.TotN_gas, 1.0 / (double)NUMDIMS);
+        }
+        All.RegularGridDx[d] = dx_d;
+    }
+
+    double cell_vol = 1.0;
+    for(int d = 0; d < NUMDIMS; ++d) {
+        cell_vol *= All.RegularGridDx[d];
+    }
+    All.RegularGridCellVol = cell_vol;
+    All.RegularGridKernelRadius = gizmo_regular_grid::compact_kernel_radius(
+        All.RegularGridDx, NUMDIMS, HYDRO_REGULAR_GRID_LIMITER);
+    gizmo_gpu_sync_all();
+
+    if(ThisTask == 0) {
+        printf("HYDRO_REGULAR_GRID initialized: dx=(%g, %g, %g), V_cell=%g, h_compact=%g (limiter=%d, static=%d)\n",
+               All.RegularGridDx[0], All.RegularGridDx[1], All.RegularGridDx[2],
+               All.RegularGridCellVol, All.RegularGridKernelRadius,
+               (int)HYDRO_REGULAR_GRID_LIMITER, (int)HYDRO_REGULAR_GRID_STATIC);
+    }
+}
+#endif
+
 void setup_smoothinglengths(void)
 {
     int i, no, p;
@@ -1642,6 +1767,13 @@ void setup_smoothinglengths(void)
 
 #ifdef GRAIN_FLUID
     if(RestartFlag==0 || RestartFlag==2) {for(i=0;i<NumPart;i++) {P[i].KernelRadius *= pow(2.,1./NUMDIMS);}} /* very rough correction assuming comparable numbers of dust and gas elements */
+#endif
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+    if((RestartFlag == 0 || RestartFlag == 2) && All.RegularGridKernelRadius > 0.0) {
+        for(i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0) { P[i].KernelRadius = All.RegularGridKernelRadius; }
+        }
+    }
 #endif
 
     /* density() handles its own ghost prep/redo internally via ghost_symlist_lifecycle.

@@ -765,6 +765,10 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     c.ParticleVel = src.ParticleVel;
     c.dMass       = 0;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+    c.dHydroMomentum = {};
+    c.dHydroEnergy   = 0;
+#endif
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 1)
     c.n_e_cell = src.n_e_cell;

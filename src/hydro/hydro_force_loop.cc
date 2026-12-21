@@ -83,6 +83,10 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(hydro_force)
     GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     GHOST_WRITEBACK_GAS_ADD(dMass)
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+    GHOST_WRITEBACK_GAS_ADD_VEC3(dHydroMomentum)
+    GHOST_WRITEBACK_GAS_ADD(dHydroEnergy)
+#endif
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Dyield, NUM_METAL_SPECIES)
@@ -267,6 +271,10 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                     const int j = nl + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     kc[j].dMass = 0;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+                    kc[j].dHydroMomentum = {};
+                    kc[j].dHydroEnergy   = 0;
+#endif
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
                     for(int k = 0; k < NUM_METAL_SPECIES; k++) {kc[j].Dyield[k] = 0;}
@@ -290,6 +298,10 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                 int j = num_local + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[j].dMass = 0;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+                CellP[j].dHydroMomentum = {};
+                CellP[j].dHydroEnergy   = 0;
+#endif
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
                 for(int k = 0; k < NUM_METAL_SPECIES; k++) {CellP[j].Dyield[k] = 0;}
@@ -438,6 +450,10 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
     CellP[i].DtMass       += out->DtMass;
     CellP[i].dMass        += out->dMass;
     CellP[i].GravWorkTerm += out->GravWorkTerm;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+    CellP[i].dHydroMomentum += out->dHydroMomentum;
+    CellP[i].dHydroEnergy   += out->dHydroEnergy;
+#endif
 #endif
     /* MaxSignalVel — legacy seeded `out.MaxSignalVel = kernel.sound_i`
      * before the pair loop. Replicate by flooring with effective_soundspeed
@@ -634,6 +650,10 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
         kc[i].DtMass       += out.DtMass;
         kc[i].dMass        += out.dMass;
         kc[i].GravWorkTerm += out.GravWorkTerm;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+        kc[i].dHydroMomentum += out.dHydroMomentum;
+        kc[i].dHydroEnergy   += out.dHydroEnergy;
+#endif
 #endif
         {
             const double max_sig = fmax((double)out.MaxSignalVel, kc[i].effective_soundspeed());
@@ -784,6 +804,9 @@ int hydro_force_preloop_gpu(void)
         kc[i].HydroAccel = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].DtMass = 0; kc[i].dMass = 0; kc[i].GravWorkTerm = {};
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+        kc[i].dHydroMomentum = {}; kc[i].dHydroEnergy = 0;
+#endif
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
         kc[i].ElasticImpedanceNeighbour = 0;
@@ -966,6 +989,15 @@ int hydro_force_final_gpu(void)
         kc[i].DtInternalEnergy_FromConduction /= kp[i].Mass;
 #endif
 #endif
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+        /* Conserved Mass/Momentum/Energy updates are applied directly in the
+         * closing kick (mode == 1) via dMass/dHydroMomentum/dHydroEnergy;
+         * zero primitive hydro rates here so drift/kick only integrate any
+         * auxiliary non-hydro source terms added below (RT, CR, Hubble). */
+        kc[i].HydroAccel = {};
+        kc[i].DtInternalEnergy = 0;
+        kc[i].DtMass = 0;
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].GravWorkTerm /= kp[i].Mass;
 #endif
@@ -1145,6 +1177,10 @@ int hydro_force_final_gpu(void)
             kc[i].DtMass = 0;
             kc[i].dMass = 0;
             kc[i].GravWorkTerm = {};
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+            kc[i].dHydroMomentum = {};
+            kc[i].dHydroEnergy = 0;
+#endif
 #endif
             kc[i].DtInternalEnergy = 0;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)

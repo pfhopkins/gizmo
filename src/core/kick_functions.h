@@ -39,6 +39,9 @@
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
 #include "../hydro/nonideal_mhd_functions.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include "../hydro/regular_grid_hydro.h"
+#endif
 
 
 KOKKOS_INLINE_FUNCTION
@@ -272,7 +275,60 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
     double mass_old, mass_pred, mass_new;
     mass_old = mass_pred = mass_new = pp[i].Mass;
 
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if HYDRO_REGULAR_GRID_STATIC
+    if(pp[i].Type == 0)
+    {
+        /* In closing kick (mode != 0), commit any accumulated pairwise-antisymmetric
+         * conserved (dMass, dHydroMomentum, dHydroEnergy) updates across active AND
+         * inactive-neighbor cells so Mass, Momentum, and Total Energy remain exact
+         * across both uniform and adaptive/hierarchical timesteps. */
+        if(mode != 0 && regular_closing_kick)
+        {
+            const bool has_cons_flux = (cell[i].dMass != 0)
+                                    || (cell[i].dHydroMomentum[0] != 0)
+                                    || (cell[i].dHydroMomentum[1] != 0)
+                                    || (cell[i].dHydroMomentum[2] != 0)
+                                    || (cell[i].dHydroEnergy != 0);
+            if(has_cons_flux)
+            {
+                double m_upd = cell[i].MassTrue, u_upd = cell[i].InternalEnergy, rho_upd = cell[i].Density;
+                Vec3<double> v_upd{(double)pp[i].Vel[0], (double)pp[i].Vel[1], (double)pp[i].Vel[2]};
+                const Vec3<double> dmom_in{(double)cell[i].dHydroMomentum[0],
+                                           (double)cell[i].dHydroMomentum[1],
+                                           (double)cell[i].dHydroMomentum[2]};
+                gizmo_regular_grid::apply_conserved_cell_update(
+                    (double)cell[i].MassTrue,
+                    v_upd,
+                    (double)cell[i].InternalEnergy,
+                    (double)cell[i].dMass,
+                    dmom_in,
+                    (double)cell[i].dHydroEnergy,
+                    All.RegularGridCellVol,
+                    All.cf_atime,
+                    All.MinEgySpec,
+                    m_upd, v_upd, u_upd, rho_upd);
+
+                cell[i].dMass = 0;
+                cell[i].dHydroMomentum = {};
+                cell[i].dHydroEnergy = 0;
+
+                cell[i].MassTrue = m_upd;
+                pp[i].Mass       = m_upd;
+                cell[i].Mass     = m_upd;
+                if(rho_upd > 0.0) { cell[i].Density = rho_upd; }
+                pp[i].Vel              = v_upd;
+                cell[i].VelPred        = v_upd;
+                cell[i].InternalEnergy = u_upd;
+                cell[i].enforce_temperature_floor();
+                cell[i].InternalEnergyPred = cell[i].InternalEnergy;
+                mass_old = mass_pred = mass_new = m_upd;
+                if(!timebin_active[pp[i].TimeBin]) {
+                    set_eos_pressure_impl(i, pp, cell, eos_tables);
+                }
+            }
+        }
+    }
+#elif defined(HYDRO_MESHLESS_FINITE_VOLUME)
     if(pp[i].Type == 0)
     {
         if(cell[i].dMass != 0)
@@ -611,6 +667,14 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         {
             do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, pp, cell);
 
+#if HYDRO_REGULAR_GRID_STATIC
+            if(mode == 0)
+            {
+                /* Keep VelPred in sync with post-opening-gravity-kick Vel for
+                 * Strang-split gravity + MUSCL-Hancock hydro. */
+                cell[i].VelPred = pp[i].Vel;
+            }
+#endif
             if(mode == 1)
             {
                 cell[i].VelPred = pp[i].Vel;

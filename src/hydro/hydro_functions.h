@@ -61,6 +61,9 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
     struct hydro_row_precomp p = {};
     if(local.Mass > 0 && local.Density > 0) {
         p.V_i = (double)local.Mass / (double)local.Density;
+#if HYDRO_REGULAR_GRID_STATIC
+        if(All.RegularGridCellVol > 0.0) { p.V_i = All.RegularGridCellVol; }
+#endif
 #if (NUMDIMS == 3)
         p.Particle_Size_i = cbrt(p.V_i) * All.cf_atime;
 #elif (NUMDIMS == 2)
@@ -394,6 +397,9 @@ void hydro_accumulate_neighbor(
 
     double V_i = precomp.V_i;
     double V_j = P[j].Mass / CellP[j].Density;
+#if HYDRO_REGULAR_GRID_STATIC
+    if(All.RegularGridCellVol > 0.0) { V_j = All.RegularGridCellVol; }
+#endif
     double Face_Area_Norm = 0;
     Vec3<double> Face_Area_Vec = {};
     double face_vel_i = 0, face_vel_j = 0;
@@ -636,7 +642,35 @@ void hydro_accumulate_neighbor(
     /* ---- Flux assignment to particle i (hydro pass only; compile-time DCE when IsSubstep == true) ---- */
     if constexpr (!IsSubstep) {
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#if HYDRO_REGULAR_GRID_STATIC
+    {
+        /* Exact pairwise-antisymmetric conserved (Mass, Momentum, Total Energy)
+         * exchange across static Cartesian faces (without the 10% mass-only clipper
+         * that would otherwise break momentum/energy consistency at strong shocks). */
+        const double dt_j_loc = get_particle_timestep_in_physical(j, P);
+        const double dm_i = Fluxes.rho * dt_hydrostep_i;
+        const Vec3<double> dp_i = Fluxes.v * dt_hydrostep_i;
+        const double dE_i = Fluxes.p * dt_hydrostep_i;
+        double dmass_holder = 0.0;
+        if(local.dt_hydrostep_i < dt_j_loc) {
+            dmass_holder = dm_i;
+            out.dMass += dm_i;
+            out.dHydroMomentum += dp_i;
+            out.dHydroEnergy += dE_i;
+        } else if(local.dt_hydrostep_i == dt_j_loc) {
+            dmass_holder = 0.5 * dm_i;
+            out.dMass += 0.5 * dm_i;
+            out.dHydroMomentum += 0.5 * dp_i;
+            out.dHydroEnergy += 0.5 * dE_i;
+        }
+        out.DtMass += Fluxes.rho;
+#ifdef METALS
+        if(Fluxes.rho > 0) { for(k=0;k<NUM_METAL_SPECIES;k++) {out.Dyield[k] += (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;} }
+#else
+        (void)dmass_holder;
+#endif
+    }
+#elif defined(HYDRO_MESHLESS_FINITE_VOLUME)
     {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
@@ -738,6 +772,22 @@ void hydro_accumulate_neighbor(
        sub-steps re-evaluate the same pairs for their transport fluxes. */
     if constexpr (!IsSubstep) {
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+#if HYDRO_REGULAR_GRID_STATIC
+        const double dt_j_loc = get_particle_timestep_in_physical(j, P);
+        double w_j = 0.0;
+        if(local.dt_hydrostep_i < dt_j_loc) {
+            w_j = -dt_hydrostep_i;
+        } else if(local.dt_hydrostep_i == dt_j_loc) {
+            w_j = -0.5 * dt_hydrostep_i;
+        }
+        if(w_j != 0.0) {
+            HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(w_j * Fluxes.rho));
+            HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[0], (MyDouble)(w_j * Fluxes.v[0]));
+            HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[1], (MyDouble)(w_j * Fluxes.v[1]));
+            HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[2], (MyDouble)(w_j * Fluxes.v[2]));
+            HYDRO_ATOMIC_ADD(&CellP[j].dHydroEnergy, (MyDouble)(w_j * Fluxes.p));
+        }
+#else
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
         dmass_limiter *= 0.1;
@@ -751,6 +801,7 @@ void hydro_accumulate_neighbor(
             HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(-0.5 * dmass_holder));
         }
         /* if dt_i > dt_j: j will handle this pair when it's active */
+#endif
     }
     }
 #endif

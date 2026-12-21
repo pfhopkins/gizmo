@@ -41,6 +41,9 @@
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
 #include "../hydro/nonideal_mhd_functions.h"
 #endif
+#ifdef HYDRO_REGULAR_GRID
+#include "../hydro/regular_grid_hydro.h"
+#endif
 
 
 KOKKOS_INLINE_FUNCTION
@@ -167,11 +170,20 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
             gr_predict_impl(i, dt_hydrokick, pp, cell); /* predicts VelPred/InternalEnergyPred from the conserved variables (and zeroes HydroAccel/DtInternalEnergy) */
 #endif
             
+#if HYDRO_REGULAR_GRID_STATIC
+            /* Static regular Cartesian grid: VelPred was already synced to the
+             * post-opening-gravity-kick Vel in do_first_halfstep_kick, while
+             * MUSCL-Hancock handles the half-step hydrodynamic predictor inside
+             * the pair kernel. Only drift any auxiliary non-gravity/non-hydro
+             * accelerations (e.g. TurbAccel / Rad_Accel / HydroAccel from RT/CR). */
+            cell[i].VelPred += cell[i].HydroAccel * (dt_hydrokick * All.cf_atime);
+#else
 #ifdef PMGRID
             dt_gravkick_pm = get_gravkick_factor_impl(time0, time1, timestep_dilation_factor(-1, pp), tables);
             cell[i].VelPred += pp[i].GravAccel*dt_gravkick + pp[i].GravPM*dt_gravkick_pm + cell[i].HydroAccel*(dt_hydrokick*All.cf_atime); /* make sure v is in code units */
 #else
             cell[i].VelPred += pp[i].GravAccel * dt_gravkick + cell[i].HydroAccel * (dt_hydrokick*All.cf_atime); /* make sure v is in code units */
+#endif
 #endif
 #if (SINGLE_STAR_TIMESTEPPING > 0)
 	        if(super_timestepped_sink) {cell[i].VelPred += fewbody_kick_dv;}
@@ -191,6 +203,16 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
             const double gr_volume_before_drift = pp[i].Mass / cell[i].Density;
             const double gr_log_volume_change = cell[i].DtVolume * dt_hydrokick / gr_volume_before_drift;
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+            pp[i].Mass = cell[i].MassTrue;
+            cell[i].Mass = pp[i].Mass;
+            if(All.RegularGridCellVol > 0.0) {
+                cell[i].Density = pp[i].Mass / All.RegularGridCellVol;
+            }
+            (void)dt_gravkick;
+            (void)dt_gravkick_pm;
+            (void)divv_fac;
+#else
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             pp[i].Mass = mfv_drifted_mass(pp[i].Mass, cell[i].DtMass, cell[i].MassTrue, dt_entr); cell[i].Mass = pp[i].Mass;
 #endif
@@ -204,6 +226,7 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
 #endif
             cell[i].Density *= exp(-divv_fac_density);
 #endif
+#endif /* HYDRO_REGULAR_GRID_STATIC */
             double etmp = cell[i].InternalEnergyPred + cell[i].DtInternalEnergy * dt_entr;
             double u_floor = 0; /* the lowest energy the material's equation of state is valid at (0: none), at the predicted density */
 #ifdef EOS_ANEOS

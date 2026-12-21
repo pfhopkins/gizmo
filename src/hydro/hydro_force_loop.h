@@ -319,6 +319,13 @@ struct HydroForceSpec
 #endif
         local.NV_T                = kc[i].NV_T;
         local.TimeBin             = kp[i].TimeBin;
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+        local.GammaEos            = (MyFloat)kc[i].gamma_eos_value();
+        local.GravAccel           = kp[i].GravAccel;
+#ifdef PMGRID
+        local.GravAccel          += kp[i].GravPM;
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #ifdef CBE_INTEGRATOR_DUST
         local.CBE_GrainSize = (kp[i].Grain_Size > 0) ? kp[i].Grain_Size : All.Grain_Size_Min;
@@ -643,6 +650,10 @@ struct HydroForceSpec
         MERGE_ADD(DtMass);
         MERGE_ADD(dMass);
         for(int kv = 0; kv < 3; kv++) { dst.GravWorkTerm[kv] += src.GravWorkTerm[kv]; }
+#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+        for(int kv = 0; kv < 3; kv++) { dst.dHydroMomentum[kv] += src.dHydroMomentum[kv]; }
+        MERGE_ADD(dHydroEnergy);
+#endif
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
         for(int k = 0; k < NUM_METAL_SPECIES; k++) { dst.Dyield[k] += src.Dyield[k]; }

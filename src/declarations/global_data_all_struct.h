@@ -846,6 +846,11 @@ struct global_data_all_processes
     double NuclearBurningFloor_rho;
     double NuclearNSE_T_threshold;
 #endif
+#ifdef HYDRO_REGULAR_GRID
+    double RegularGridDx[3];         /* exact Cartesian lattice spacings in code units */
+    double RegularGridCellVol;       /* exact Cartesian cell volume in code units */
+    double RegularGridKernelRadius;  /* compact kernel support radius in code units */
+#endif
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_global_fields.h"
 #endif

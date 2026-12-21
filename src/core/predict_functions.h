@@ -37,19 +37,58 @@ double evaluate_NH_from_GradRho(MyFloat gradrho[3], double rkern, double rho, do
 KOKKOS_INLINE_FUNCTION
 double calculate_face_area_for_cartesian_mesh(const Vec3<double>& dp, double rinv, double l_side, Vec3<double>& Face_Area_Vec)
 {
-    Face_Area_Vec = {}; double Face_Area_Norm;
+#ifdef HYDRO_REGULAR_GRID
+    (void)rinv;
+    Face_Area_Vec = {};
+    if(!(l_side > 0.)) {return 0.;}
 #if (NUMDIMS==1)
-    Face_Area_Norm = 1; Face_Area_Vec[0] = Face_Area_Norm * dp[0]/fabs(dp[0]);
+    if(!(fabs(dp[0]) > 0.5 * l_side && fabs(dp[0]) < 1.5 * l_side)) {return 0.;}
+    Face_Area_Vec[0] = (dp[0] >= 0.) ? 1. : -1.;
+    return 1.;
 #elif (NUMDIMS==2)
-    if(fabs(dp[0]) > fabs(dp[1])) {Face_Area_Vec[0] = Face_Area_Norm = DMAX(0.,l_side-fabs(dp[1])) * dp[0]/fabs(dp[0]) * All.cf_atime;} else {Face_Area_Vec[1] = Face_Area_Norm = DMAX(0.,l_side-fabs(dp[0])) * dp[1]/fabs(dp[1]) * All.cf_atime;}
+    const double ax = fabs(dp[0]), ay = fabs(dp[1]);
+    if(fabs(ax - ay) <= 1.e-12 * l_side) {return 0.;}
+    const int kdir = (ax > ay) ? 0 : 1, kperp = 1 - kdir;
+    const double dnorm = (kdir == 0) ? ax : ay, dperp = (kperp == 0) ? ax : ay;
+    if(!(dnorm > 0.5 * l_side && dnorm < 1.5 * l_side) || !(dperp < l_side)) {return 0.;}
+    const double area = (l_side - dperp) * All.cf_atime;
+    Face_Area_Vec[kdir] = area * ((dp[kdir] >= 0.) ? 1. : -1.);
+    return area;
 #else
-    Vec3<double> dp_abs = {fabs(dp[0]), fabs(dp[1]), fabs(dp[2])};
-    int kdir;
-    if((dp_abs[0]>=dp_abs[1])&&(dp_abs[0]>=dp_abs[2])) {kdir=0;} else if ((dp_abs[1]>=dp_abs[0])&&(dp_abs[1]>=dp_abs[2])) {kdir=1;} else {kdir=2;}
-    Face_Area_Norm=1; for(int k=0;k<3;k++) {if(k!=kdir) {Face_Area_Norm *= DMAX(0.,l_side-dp_abs[k]) * All.cf_atime*All.cf_atime;}}
-    Face_Area_Vec[kdir] = Face_Area_Norm * dp[kdir]/fabs(dp[kdir]);
+    const double dp_abs[3] = {fabs(dp[0]), fabs(dp[1]), fabs(dp[2])};
+    int kdir = 0;
+    if(dp_abs[1] > dp_abs[kdir]) {kdir = 1;}
+    if(dp_abs[2] > dp_abs[kdir]) {kdir = 2;}
+    if(!(dp_abs[kdir] > 0.5 * l_side && dp_abs[kdir] < 1.5 * l_side)) {return 0.;}
+    double area = 1.;
+    for(int k = 0; k < 3; k++) {
+        if(k != kdir) {
+            if(fabs(dp_abs[kdir] - dp_abs[k]) <= 1.e-12 * l_side || !(dp_abs[k] < l_side)) {return 0.;}
+            area *= (l_side - dp_abs[k]) * All.cf_atime;
+        }
+    }
+    Face_Area_Vec[kdir] = area * ((dp[kdir] >= 0.) ? 1. : -1.);
+    return area;
 #endif
-    return fabs(Face_Area_Norm);
+#else
+    (void)rinv;
+    Face_Area_Vec = {};
+#if (NUMDIMS==1)
+    Face_Area_Vec[0] = (dp[0] >= 0) ? 1. : -1.;
+    return 1.;
+#elif (NUMDIMS==2)
+    int kdir = (fabs(dp[0]) > fabs(dp[1])) ? 0 : 1, kperp = (kdir == 0) ? 1 : 0;
+    double area = DMAX(0., l_side - fabs(dp[kperp])) * All.cf_atime;
+    Face_Area_Vec[kdir] = area * ((dp[kdir] >= 0) ? 1. : -1.);
+    return area;
+#else
+    double dp_abs[3] = {fabs(dp[0]), fabs(dp[1]), fabs(dp[2])};
+    int kdir = 0; if(dp_abs[1] > dp_abs[kdir]) {kdir = 1;} if(dp_abs[2] > dp_abs[kdir]) {kdir = 2;}
+    double area = 1.; for(int k=0; k<3; k++) {if(k != kdir) {area *= DMAX(0., l_side - dp_abs[k]) * All.cf_atime;}}
+    Face_Area_Vec[kdir] = area * ((dp[kdir] >= 0) ? 1. : -1.);
+    return area;
+#endif
+#endif
 }
 #endif
 
