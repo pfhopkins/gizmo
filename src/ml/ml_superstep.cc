@@ -1351,12 +1351,14 @@ void ml_ss_launch_propose_kernel(
                 r0[0]*v0[1] - r0[1]*v0[0]
             };
 
-            /* Key-pinned central anchor SMBH moves cleanly with core COM (never falls into its own -M_c/r self-field);
-             * all other particles (incl. secondary sinks & central tracers) integrate through softened gravity! */
+            /* Key-pinned central anchor SMBH stays bound to the core COM frame (never drifts ballistically
+             * out of its own potential well over hundreds of orbits; COM translation x_c1 + dx_rec carries
+             * all exterior gravity & Mode B reciprocal impulse, while collective Step A closes exact P_tot).
+             * All other particles (incl. secondary sinks & central tracers) integrate through softened gravity! */
             if(pot_kind == 0 && is_bh != 0) {
-                d_out(k, 0) = r0[0] + v0[0] * dt_w;
-                d_out(k, 1) = r0[1] + v0[1] * dt_w;
-                d_out(k, 2) = r0[2] + v0[2] * dt_w;
+                d_out(k, 0) = r0[0];
+                d_out(k, 1) = r0[1];
+                d_out(k, 2) = r0[2];
                 d_out(k, 3) = v0[0]; d_out(k, 4) = v0[1]; d_out(k, 5) = v0[2];
                 d_out(k, 6) = E0;    d_out(k, 7) = E0;
                 d_out(k, 8) = L0[0]; d_out(k, 9) = L0[1]; d_out(k, 10) = L0[2];
@@ -2596,12 +2598,14 @@ void ml_ss_launch_neural_propose_kernel(
             };
             const double L0_mag = sqrt(L0[0]*L0[0] + L0[1]*L0[1] + L0[2]*L0[2]);
 
-            /* Key-pinned central anchor SMBH moves cleanly with core COM (never falls into its own -M_c/r self-field);
-             * all other particles (incl. secondary sinks & central tracers) integrate through softened gravity! */
+            /* Key-pinned central anchor SMBH stays bound to the core COM frame (never drifts ballistically
+             * out of its own potential well over hundreds of orbits; COM translation x_c1 + dx_rec carries
+             * all exterior gravity & Mode B reciprocal impulse, while collective Step A closes exact P_tot).
+             * All other particles (incl. secondary sinks & central tracers) integrate through softened gravity! */
             if(pot_kind == 0 && is_bh != 0) {
-                d_out(k, 0) = r0[0] + v0[0] * dt_w;
-                d_out(k, 1) = r0[1] + v0[1] * dt_w;
-                d_out(k, 2) = r0[2] + v0[2] * dt_w;
+                d_out(k, 0) = r0[0];
+                d_out(k, 1) = r0[1];
+                d_out(k, 2) = r0[2];
                 d_out(k, 3) = v0[0]; d_out(k, 4) = v0[1]; d_out(k, 5) = v0[2];
                 d_out(k, 6) = E0_phys; d_out(k, 7) = E0_phys;
                 d_out(k, 8) = L0[0]; d_out(k, 9) = L0[1]; d_out(k, 10) = L0[2];
