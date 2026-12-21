@@ -6,14 +6,6 @@
  *         distributed slab backend (HYDRO_PSEUDOSPECTRAL_FFTW_MPI).
  */
 
-#include "../declarations/gpu_all_mirror.h"
-#include "../declarations/allvars.h"
-#include "../core/proto.h"
-
-#ifdef HYDRO_PSEUDOSPECTRAL
-
-#include "pseudospectral_hydro.h"
-
 #include <mpi.h>
 #include <algorithm>
 #include <array>
@@ -22,6 +14,15 @@
 #include <cstdio>
 #include <memory>
 #include <vector>
+#include <Kokkos_Core.hpp>
+
+#include "../declarations/gpu_all_mirror.h"  /* before allvars.h, as in the other GPU translation units */
+#include "../declarations/allvars.h"
+#include "../core/proto.h"
+
+#ifdef HYDRO_PSEUDOSPECTRAL
+
+#include "pseudospectral_hydro.h"
 
 #ifdef HYDRO_PSEUDOSPECTRAL_FFTW_MPI
 #include "../gravity/myfftw3.h"
@@ -59,11 +60,7 @@ constexpr ps::FilterMode configured_filter_mode()
 
 inline double configured_gamma()
 {
-#ifdef EOS_GAMMA
-    return static_cast<double>(GAMMA);
-#else
-    return static_cast<double>(GAMMA_DEFAULT);
-#endif
+    return static_cast<double>(GAMMA_DEFAULT); /* EOS_GAMMA, or GIZMO's default */
 }
 
 inline long long particle_cartesian_gid(int i)
@@ -242,7 +239,7 @@ void refresh_local_cell_primitives_and_zero_rates()
         CellP[i].HydroAccel         = {};
         CellP[i].DtInternalEnergy   = 0;
         P[i].Particle_DivVel        = 0;
-        set_eos_pressure(i);
+        set_eos_pressure(i, P, CellP);
         CellP[i].MaxSignalVel       = 2.0 * CellP[i].effective_soundspeed();
     }
 }
