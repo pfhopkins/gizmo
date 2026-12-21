@@ -2304,22 +2304,24 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 v_mer_tgt_sq = 2.0 * (E0_out - phi1_phys) - vt1_d * vt1_d;
             }
         }
-        if(v_mer_tgt_sq < 0.0 && rc_d > 1.0e-12) {
-            /* Radial turning-point overshoot at z=0: bisect R1n toward circular minimum rc_d
-             * updating vt1_d = L_2d_mag / R_try at every step so L_z = R * vt is BITWISE-EXACT! */
-            double r_c_vec[3];
+        if(v_mer_tgt_sq < 0.0 && R0n > 1.0e-12) {
+            /* Radial turning-point overshoot at z=0 (e.g., near r_min spline boundary): bisect R1n
+             * toward R0n updating vt1_d = L_2d_mag / R_try at every step so L_z = R * vt is BITWISE-EXACT!
+             * At (R0n, z=0), 2*(E0_out - Phi_eff(R0n, 0)) - (L_2d/R0n)^2 = vR0^2 + vz0^2 + 2*(Phi(R0,z0)-Phi(R0,0)) >= 0
+             * holds identically in ml_ss_eval_learned_3d_dev even across spline/c0 boundaries! */
+            double r_0_vec[3];
             for(int d = 0; d < 3; d++) {
                 const double eR1 = cpd * eR0[d] + spd * eT0[d];
-                r_c_vec[d] = rc_d * eR1;
+                r_0_vec[d] = R0n * eR1;
             }
-            double phi_rc = 0.0, a_rc[3] = {0, 0, 0};
-            ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_c_vec[0], r_c_vec[1], r_c_vec[2], phi_rc, a_rc);
-            const double vt_rc = L_2d_mag / rc_d;
-            if(2.0 * (E0_out - phi_rc) - vt_rc * vt_rc >= 0.0) {
+            double phi_r0 = 0.0, a_r0[3] = {0, 0, 0};
+            ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_0_vec[0], r_0_vec[1], r_0_vec[2], phi_r0, a_r0);
+            const double vt_r0 = L_2d_mag / R0n;
+            if(2.0 * (E0_out - phi_r0) - vt_r0 * vt_r0 >= 0.0) {
                 double t_lo = 0.0, t_hi = 1.0;
                 for(int it = 0; it < 16; it++) {
                     const double t_mid = 0.5 * (t_lo + t_hi);
-                    const double R_try = (1.0 - t_mid) * R1n + t_mid * rc_d;
+                    const double R_try = (1.0 - t_mid) * R1n + t_mid * R0n;
                     const double vt_try = L_2d_mag / R_try;
                     double r_try[3];
                     for(int d = 0; d < 3; d++) {
@@ -2330,8 +2332,8 @@ static bool ml_ss_eval_neural_gas_one_dev(
                     ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_try[0], r_try[1], r_try[2], p_try, a_try);
                     if(2.0 * (E0_out - p_try) - vt_try * vt_try >= 0.0) {t_hi = t_mid;} else {t_lo = t_mid;}
                 }
-                const double R_new = (1.0 - t_hi) * R1n + t_hi * rc_d;
-                if(fabs(R_new - R1n) <= 0.12 * R1n) {
+                const double R_new = (1.0 - t_hi) * R1n + t_hi * R0n;
+                if(fabs(R_new - R1n) <= 0.05 * R1n) {
                     R1n   = R_new;
                     vt1_d = L_2d_mag / R1n;
                     z1    = 0.0;
@@ -2349,7 +2351,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
         const double v_mer_sq = vr1_d * vr1_d + vz1 * vz1;
         const double v_tot_sq = vt1_d * vt1_d + v_mer_sq;
         if(v_mer_tgt_sq >= 0.0 && isfinite(v_mer_tgt_sq) &&
-           fabs(v_mer_tgt_sq - v_mer_sq) <= 0.12 * (v_tot_sq + 1.0e-30)) {
+           fabs(v_mer_tgt_sq - v_mer_sq) <= 0.05 * (v_tot_sq + 1.0e-30)) {
             if(v_mer_sq > 1.0e-30) {
                 const double sm = sqrt(v_mer_tgt_sq / v_mer_sq);
                 vr1_d *= sm;
