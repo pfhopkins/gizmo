@@ -1,10 +1,8 @@
 /* solids/pic_mhd_functions.h — Header-clean inline helpers for PIC_MHD
  * (Ji, Squire & Hopkins 2022, arXiv:2112.00752; Ji & Hopkins 2021, arXiv:2111.14704).
  *
- * Extracted from core/timestep_functions.h and solids/grain_drag.cc so that
- * host/device kernels share a single source of truth and standalone C++17 unit
- * tests (test/unit/test_pic_mhd_safety.cc) can exercise the exact production
- * functions directly. */
+ * Shared by core/timestep_functions.h and solids/grain_drag.cc, so host and device kernels use one source.
+ * Uses GIZMO's DMAX / DMIN / MIN_REAL_NUMBER / MAX_REAL_NUMBER: include it after allvars.h. */
 
 #pragma once
 
@@ -15,18 +13,6 @@
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 
-#ifndef DMAX
-#define DMAX(a, b) ((a) > (b) ? (a) : (b))
-#endif
-#ifndef DMIN
-#define DMIN(a, b) ((a) < (b) ? (a) : (b))
-#endif
-#ifndef MIN_REAL_NUMBER
-#define MIN_REAL_NUMBER 1.0e-37
-#endif
-#ifndef MAX_REAL_NUMBER
-#define MAX_REAL_NUMBER 1.0e+37
-#endif
 
 /* Safe Lorentz factor 1 / sqrt(max(1 - clamp(beta2, 0, 1), MIN_REAL_NUMBER)).
  * Prevents NaN when linear 3-velocity KDK half-kicks or timebin changes push
