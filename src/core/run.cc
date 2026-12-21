@@ -583,9 +583,11 @@ void run(void)
         if(DomainReconstructFlag == 2 && ThisTask == 0) {printf("Domain: a particle has drifted outside the extent the domain was built on; doing a full decomposition.\n"); fflush(stdout);}
         int domain_cadence_reached = (GlobNumForceUpdate > All.DomainBuild_ActiveFraction * All.TotNumPart);
 #ifdef ML_SUPERSTEP
-        if(domain_cadence_reached && !DomainReconstructFlag && ml_superstep_is_modeb_active()) {
-            /* Defer optional cadence-only domain load-rebalance until Mode B window close t_1;
-             * rebuild the masked gravity tree cleanly on the standing decomposition instead. */
+        if(domain_cadence_reached && !DomainReconstructFlag &&
+           (ml_superstep_is_modeb_active() || ml_superstep_is_window_open())) {
+            /* Defer optional cadence-only domain load-rebalance until open super-step window closes
+             * (mandatory DomainReconstructFlag != 0 still executes immediately through Phase b1/rollback);
+             * rebuild the gravity tree cleanly on the standing decomposition instead. */
             domain_cadence_reached = 0;
             TreeReconstructFlag = 1;
         }
