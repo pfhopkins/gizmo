@@ -280,11 +280,6 @@ void run(void)
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
     eos_limits_emit(1); /* what startup needed, before any step */
 #endif
-#ifdef HYDRO_DIFFERENTIABLE_SERVE
-    gizmo_diff_serve_loop();
-    gizmo_diff_finalize();
-    return;
-#endif
 
     while(1)			/* main timestep iteration loop */
     {

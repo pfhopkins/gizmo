@@ -3306,6 +3306,27 @@ void read_parameter_file(char *fname)
 #ifdef KETJU_REGULARIZATION
       nt = ketju_register_params(tag, addr, id, nt, MAXTAGS, REAL, INT);
 #endif
+#ifdef HYDRO_DIFFERENTIABLE
+      strcpy(tag[nt], "DiffLimiterMode");
+      addr[nt] = &All.DiffLimiterMode;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "DiffDtMode");
+      addr[nt] = &All.DiffDtMode;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "DiffRevolveSnapshots");
+      addr[nt] = &All.DiffRevolveSnapshots;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "DiffSmoothRiemannEps");
+      addr[nt] = &All.DiffSmoothRiemannEps;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "DiffSmoothCflBeta");
+      addr[nt] = &All.DiffSmoothCflBeta;
+      id[nt++] = REAL;
+#endif
 
         if(nt > MAXTAGS) {printf("Parameter registry overflow: %d tags for room for %d (raise MAXTAGS in begrun.cc)\n", nt, MAXTAGS); errorFlag = 1;}
 
@@ -3755,6 +3776,13 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef KETJU_REGULARIZATION
                 if(ketju_param_default(tag[i])) {continue;}
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+                if(strcmp("DiffLimiterMode",tag[i])==0) {*((int *)addr[i])=1; continue;} /* default: 2nd-order C^1 squared van-Albada */
+                if(strcmp("DiffDtMode",tag[i])==0) {*((int *)addr[i])=0; continue;} /* default: Fixed */
+                if(strcmp("DiffRevolveSnapshots",tag[i])==0) {*((int *)addr[i])=0; continue;} /* default: full tape */
+                if(strcmp("DiffSmoothRiemannEps",tag[i])==0) {*((double *)addr[i])=0.0; continue;} /* default: exact HLLC/HLLD */
+                if(strcmp("DiffSmoothCflBeta",tag[i])==0) {*((double *)addr[i])=0.0; continue;} /* default: exact arg-max CFL */
 #endif
                 printf("ERROR. I miss a required value for tag '%s' (or alternate name '%s') in parameter file '%s'.\n", tag[i], alternate_tag[i], fname);
                 errorFlag = 1;

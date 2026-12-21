@@ -694,9 +694,6 @@ void gizmo_diff_init(void);
 void gizmo_diff_record_step_hook(double dt);
 void gizmo_diff_cooling_hook(int n_active, double dt);
 void gizmo_diff_finalize(void);
-#ifdef HYDRO_DIFFERENTIABLE_SERVE
-void gizmo_diff_serve_loop(void);
-#endif
 #endif
 #ifdef PMGRID
 /* Arena bytes the long-range mesh will want, for startup sizing, split into what it holds for the

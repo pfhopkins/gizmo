@@ -2546,9 +2546,6 @@
  * Enforces synchronous global timesteps (FORCE_EQUAL_TIMESTEPS) because GIZMO's power-of-2 individual
  * TimeBins and asynchronous wakeups are piecewise-constant/discontinuous w.r.t. U, and disables discrete
  * particle merge/split (which changes particle count non-differentiably). */
-#if defined(HYDRO_DIFFERENTIABLE_SERVE) && !defined(HYDRO_DIFFERENTIABLE)
-#error "HYDRO_DIFFERENTIABLE_SERVE requires HYDRO_DIFFERENTIABLE"
-#endif
 #ifdef HYDRO_DIFFERENTIABLE
 #if defined(HYDRO_PRESSURE_SPH) || defined(HYDRO_DENSITY_SPH)
 #error "HYDRO_DIFFERENTIABLE supports finite-volume solvers (MFM/MFV/Regular Grid) only; incompatible with SPH"
