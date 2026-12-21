@@ -8372,6 +8372,44 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         return;
     }
 
+    if(g_ss_ctx.window_has_gas) {
+        /* Pre-open collective conservation feasibility gate at t_0 (BEFORE activating Mode B or
+         * suppressing the core!): verifies on a scratch copy of open_props_local that the proposed
+         * gas candidate satisfies the 2% energy and above-floor slack contracts. If infeasible (e.g.,
+         * post-flyby shock or Jeans-collapsed clump), cleanly rolls back at t_0 (dt_el == 0 -> bitwise
+         * restore, zero KDK!) and runs natively with ood_veto++! */
+        const std::vector<MlSsMemberProp> saved_props = g_ss_ctx.open_props_local;
+        const double x_c1_pre[3] = {
+            x_com[0] + v_com[0] * dt_phys,
+            x_com[1] + v_com[1] * dt_phys,
+            x_com[2] + v_com[2] * dt_phys
+        };
+        const double zero_p[3] = {0.0, 0.0, 0.0};
+        MlSsPot3dShells sh_pre = g_ss_ctx.mp_state;
+        sh_pre.nn_nonzero  = 0;
+        sh_pre.any_nonzero = sh_pre.mp_has_quad;
+        const bool ok_pre_cons = ss_project_collective_conservation(
+            &g_ss_ctx, /*from_props=*/true, x_c1_pre, zero_p, 0.0, sh_pre);
+        g_ss_ctx.open_props_local = saved_props;
+        if(!ok_pre_cons) {
+            g_ss_ctx.open_ti_beg = (int64_t)All.Ti_Current;
+            g_ss_ctx.e2_commit_point_of_no_return = 0;
+            ml_deploy_signal_interrupt(rid, ML_DEPLOY_INT_USER);
+            uint64_t gint_pre_c = 0ULL;
+            const MlDeployPollOutcome po_c = ml_deploy_poll_interrupt_or_commit(
+                MPI_COMM_WORLD, rid, txn_id, 0ULL, /*finish_window=*/false, &gint_pre_c);
+            abort_open_cleanup();
+            if(po_c == ML_DEPLOY_POLL_FATAL_RECOVERY || po_c == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+                gizmo_request_controlled_stop(7891, "ml_superstep: fatal recovery in t0 pre-open conservation veto",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:pre_open_cons");
+                return;
+            }
+            g_ss_ctx.stat_ood_vetoes++;
+            return;
+        }
+    }
+
     g_ss_ctx.window_open           = 1;
     g_ss_ctx.cross_cut_contact     = 0;
     g_ss_ctx.staged_dp_close_valid = 0;
