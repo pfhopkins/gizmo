@@ -348,6 +348,142 @@ static inline bool project_gas_energy_slack(double *u_arr, const double *m_arr, 
     return true;
 }
 
+/* Shared collective candidate conservation projection (used identically by Endpoint Commit AND
+ * Mid-Window Recovery — P0-2):
+ *  A. Closes exact collective linear momentum P_1 == P_0 + p_rec_target across all ranks.
+ *  B. When axisym_z == true, closes exact internal L_z == L_z0 (re-zeroing any COM recoil).
+ *  C. Closes inertial-frame regional energy T_inert + W_int(gravity-only) + U_th == E_0 + Q_cool + e_work_target
+ *     strictly through floor-constrained project_gas_energy_slack().
+ * Returns false (fail-closed veto/abort) if non-finite, wildly inconsistent, or floor-infeasible! */
+static inline bool project_collective_conservation_core(
+    int n_local,
+    const double *m_arr, const uint8_t *is_gas, const uint8_t *is_bh,
+    const double (*x0)[3], const double (*v0)[3], const double *u0, const double *w0_grav,
+    const double (*x1)[3], double (*v1)[3], double *u1, const double *w1_grav, const double *du_cool,
+    const double x_c0[3], const double v_c0[3], const double x_c1[3],
+    const double p_rec_target[3], double e_work_target,
+    bool axisym_z, double u_min, MPI_Comm comm)
+{
+    int loc_fin = (std::isfinite(p_rec_target[0]) && std::isfinite(p_rec_target[1]) &&
+                   std::isfinite(p_rec_target[2]) && std::isfinite(e_work_target) &&
+                   std::isfinite(u_min)) ? 1 : 0;
+    double loc_p[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; /* M_mem, P0[3], P1[3] */
+    for(int k = 0; loc_fin && k < n_local; k++) {
+        const double m = m_arr[k];
+        if(!std::isfinite(m) || !(m > 0.0) || !std::isfinite(w0_grav[k]) || !std::isfinite(w1_grav[k])) {
+            loc_fin = 0; break;
+        }
+        for(int d = 0; d < 3; d++) {
+            if(!std::isfinite(x0[k][d]) || !std::isfinite(v0[k][d]) ||
+               !std::isfinite(x1[k][d]) || !std::isfinite(v1[k][d])) {loc_fin = 0; break;}
+        }
+        if(is_gas[k] && (!std::isfinite(u0[k]) || !std::isfinite(u1[k]) || !std::isfinite(du_cool[k]))) {
+            loc_fin = 0; break;
+        }
+        loc_p[0] += m;
+        for(int d = 0; d < 3; d++) {
+            loc_p[1 + d] += m * v0[k][d];
+            loc_p[4 + d] += m * v1[k][d];
+        }
+    }
+    int glob_fin = 0;
+    MPI_Allreduce(&loc_fin, &glob_fin, 1, MPI_INT, MPI_LAND, comm);
+    if(!glob_fin) {return false;}
+
+    double glob_p[7] = {0.0};
+    MPI_Allreduce(loc_p, glob_p, 7, MPI_DOUBLE, MPI_SUM, comm);
+    const double M_mem = glob_p[0];
+    if(!(M_mem > 0.0)) {return true;}
+
+    /* Step A: Collective linear momentum closure P_1 == P_0 + p_rec_target */
+    const double P_tgt[3] = {
+        glob_p[1] + p_rec_target[0],
+        glob_p[2] + p_rec_target[1],
+        glob_p[3] + p_rec_target[2]
+    };
+    const double dv_com[3] = {
+        (P_tgt[0] - glob_p[4]) / M_mem,
+        (P_tgt[1] - glob_p[5]) / M_mem,
+        (P_tgt[2] - glob_p[6]) / M_mem
+    };
+    for(int k = 0; k < n_local; k++) {
+        for(int d = 0; d < 3; d++) {v1[k][d] += dv_com[d];}
+    }
+
+    /* Step B: Collective internal L_z closure when axisymmetric (re-zeroing any tiny COM recoil) */
+    if(axisym_z) {
+        const double V_c1[3] = {P_tgt[0] / M_mem, P_tgt[1] / M_mem, P_tgt[2] / M_mem};
+        double loc_l[3] = {0.0, 0.0, 0.0}; /* Lz0, Lz1, Iz1 */
+        for(int k = 0; k < n_local; k++) {
+            const double m = m_arr[k];
+            const double rx0 = x0[k][0] - x_c0[0], ry0 = x0[k][1] - x_c0[1];
+            const double vx0 = v0[k][0] - v_c0[0], vy0 = v0[k][1] - v_c0[1];
+            const double rx1 = x1[k][0] - x_c1[0], ry1 = x1[k][1] - x_c1[1];
+            const double vx1 = v1[k][0] - V_c1[0], vy1 = v1[k][1] - V_c1[1];
+            loc_l[0] += m * (rx0 * vy0 - ry0 * vx0);
+            loc_l[1] += m * (rx1 * vy1 - ry1 * vx1);
+            if(!is_bh[k]) {loc_l[2] += m * (rx1 * rx1 + ry1 * ry1);}
+        }
+        double glob_l[3] = {0.0, 0.0, 0.0};
+        MPI_Allreduce(loc_l, glob_l, 3, MPI_DOUBLE, MPI_SUM, comm);
+        const double Lz0 = glob_l[0], Lz1 = glob_l[1], Iz1 = glob_l[2];
+        if(Iz1 > 1.0e-20 && fabs(Lz0) > 1.0e-20) {
+            if(fabs(Lz1 - Lz0) / (fabs(Lz0) + 1.0e-30) > 0.05) {return false;}
+            const double d_om = (Lz0 - Lz1) / Iz1;
+            double loc_p2[3] = {0.0, 0.0, 0.0}, glob_p2[3] = {0.0, 0.0, 0.0};
+            for(int k = 0; k < n_local; k++) {
+                if(!is_bh[k]) {
+                    const double rx1 = x1[k][0] - x_c1[0], ry1 = x1[k][1] - x_c1[1];
+                    v1[k][0] += -d_om * ry1;
+                    v1[k][1] +=  d_om * rx1;
+                }
+                for(int d = 0; d < 3; d++) {loc_p2[d] += m_arr[k] * v1[k][d];}
+            }
+            MPI_Allreduce(loc_p2, glob_p2, 3, MPI_DOUBLE, MPI_SUM, comm);
+            const double dv2[3] = {
+                (P_tgt[0] - glob_p2[0]) / M_mem,
+                (P_tgt[1] - glob_p2[1]) / M_mem,
+                (P_tgt[2] - glob_p2[2]) / M_mem
+            };
+            for(int k = 0; k < n_local; k++) {
+                for(int d = 0; d < 3; d++) {v1[k][d] += dv2[d];}
+            }
+        }
+    }
+
+    /* Step C: Inertial-frame regional energy closure (T_inert + W_int_grav + U_th == E_0 + Q_cool + e_work_target) */
+    double loc_e[8] = {0.0}; /* T0, W0, U0, T1, W1, U1, Qcool, E_scale */
+    int loc_has_gas = 0;
+    for(int k = 0; k < n_local; k++) {
+        const double m = m_arr[k];
+        const double ke0 = 0.5 * (v0[k][0]*v0[k][0] + v0[k][1]*v0[k][1] + v0[k][2]*v0[k][2]);
+        const double ke1 = 0.5 * (v1[k][0]*v1[k][0] + v1[k][1]*v1[k][1] + v1[k][2]*v1[k][2]);
+        loc_e[0] += m * ke0;
+        loc_e[1] += m * w0_grav[k];
+        loc_e[3] += m * ke1;
+        loc_e[4] += m * w1_grav[k];
+        if(is_gas[k]) {
+            loc_has_gas = 1;
+            loc_e[2] += m * u0[k];
+            loc_e[5] += m * u1[k];
+            loc_e[6] += m * du_cool[k];
+        }
+        loc_e[7] += m * (ke0 + fabs(w0_grav[k]) + (is_gas[k] ? fabs(u0[k]) : 0.0));
+    }
+    double glob_e[8] = {0.0};
+    int glob_has_gas = 0;
+    MPI_Allreduce(loc_e, glob_e, 8, MPI_DOUBLE, MPI_SUM, comm);
+    MPI_Allreduce(&loc_has_gas, &glob_has_gas, 1, MPI_INT, MPI_LOR, comm);
+    if(!glob_has_gas) {return true;}
+
+    const double E0      = glob_e[0] + glob_e[1] + glob_e[2];
+    const double E1      = glob_e[3] + glob_e[4] + glob_e[5];
+    const double E_tgt   = E0 + glob_e[6] + e_work_target;
+    const double dE_res  = E_tgt - E1;
+    const double E_scale = glob_e[7] + 1.0e-30;
+    return project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E_scale, comm);
+}
+
 /* ============================================================================
  * 6. Two-Tier Separation Certificate & 128 KB-Streaming Exact 3D Pairwise Check
  * ============================================================================ */
@@ -665,6 +801,44 @@ static inline bool self_test_all(MPI_Comm comm)
         /* NaN raw u -> MUST veto BEFORE floor! */
         double u_nan[2] = {std::numeric_limits<double>::quiet_NaN(), 1.0};
         if(project_gas_energy_slack(u_nan, m_vec, g_vec, 2, 0.0, u_min, 100.0 * (double)n_ranks, comm)) {ok = 0;}
+
+        /* Collective conservation projection core: simultaneous P, L_z, and inertial E + e_work_tot closure! */
+        {
+            const double m_c[2] = {1.0, 1.0};
+            const uint8_t g_c[2] = {1u, 1u}, bh_c[2] = {0u, 0u};
+            const double x0_c[2][3] = {{1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}};
+            const double v0_c[2][3] = {{0.2, 1.0, 0.0}, {0.2, -1.0, 0.0}};
+            const double u0_c[2]    = {0.5, 0.5};
+            const double w0_c[2]    = {-1.0, -1.0};
+            const double x1_c[2][3] = {{0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}};
+            /* Perturbed candidate v1 with both momentum error (+0.05) and L_z error (-0.01) */
+            double v1_c[2][3] = {{-0.99 + 0.25, 0.0, 0.0}, {0.99 + 0.25, 0.0, 0.0}};
+            double u1_c[2]    = {0.48, 0.48};
+            const double w1_c[2]    = {-1.0, -1.0};
+            const double duc_c[2]   = {-0.02, -0.02};
+            const double xc0[3] = {0.0, 0.0, 0.0}, vc0[3] = {0.2, 0.0, 0.0}, xc1[3] = {0.0, 0.0, 0.0};
+            const double m_tot = 2.0 * (double)n_ranks;
+            const double dp_ext[3] = {0.1 * (double)n_ranks, 0.0, 0.0};
+            const double ew = discrete_com_work(vc0, dp_ext, m_tot);
+            if(!project_collective_conservation_core(
+                   2, m_c, g_c, bh_c, x0_c, v0_c, u0_c, w0_c, x1_c, v1_c, u1_c, w1_c, duc_c,
+                   xc0, vc0, xc1, dp_ext, ew, /*axisym_z=*/true, 0.01, comm)) {ok = 0;}
+            /* Verify exact post-projection P, L_z, and inertial E closure across all ranks! */
+            double lp[4] = {0, 0, 0, 0}, gp[4] = {0, 0, 0, 0};
+            double P0_x = 0.4 * (double)n_ranks;
+            const double Vc1_x = (P0_x + dp_ext[0]) / m_tot;
+            for(int k = 0; k < 2; k++) {
+                lp[0] += m_c[k] * v1_c[k][0];
+                lp[1] += m_c[k] * (x1_c[k][0] * v1_c[k][1] - x1_c[k][1] * (v1_c[k][0] - Vc1_x));
+                lp[2] += m_c[k] * (0.5 * (v1_c[k][0]*v1_c[k][0] + v1_c[k][1]*v1_c[k][1]) + w1_c[k] + u1_c[k]);
+                lp[3] += m_c[k] * (0.5 * (v0_c[k][0]*v0_c[k][0] + v0_c[k][1]*v0_c[k][1]) + w0_c[k] + u0_c[k] + duc_c[k]);
+            }
+            MPI_Allreduce(lp, gp, 4, MPI_DOUBLE, MPI_SUM, comm);
+            const double Lz0_tot = 2.0 * (double)n_ranks;
+            if(fabs(gp[0] - (P0_x + dp_ext[0])) > 1.0e-12 ||
+               fabs(gp[1] - Lz0_tot) > 1.0e-12 ||
+               fabs(gp[2] - (gp[3] + ew)) > 1.0e-12) {ok = 0;}
+        }
     }
 
     /* Test 6: Common fixed center X_cert = X_0 vs shifting X_rec(t), bidirectional trial expansion

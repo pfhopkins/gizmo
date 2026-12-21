@@ -266,6 +266,7 @@ void ml_superstep_finalize(void);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 bool ml_superstep_self_test_all(MPI_Comm comm);
+int  ml_superstep_self_test_maybe_inject_gravtree_repair(int build_status);
 #endif
 #endif /* ML_SUPERSTEP */
 

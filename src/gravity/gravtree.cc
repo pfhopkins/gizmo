@@ -375,6 +375,9 @@ void gravity_tree(void)
         refresh_old_acceleration_for_tree_opening();
         gizmo_exit_bad_stop_if_requested("gravtree:before_treebuild"); cpu_charge(CPU_DRIFT, measure_time()); /* sync before we do the treebuild */
         int build_status = force_treebuild_gravity();
+#if defined(ML_SUPERSTEP) && defined(ML_ENGINE_ENABLE_SELF_TESTS)
+        build_status = ml_superstep_self_test_maybe_inject_gravtree_repair(build_status);
+#endif
         if(build_status == FORCE_TREE_NEEDS_DOMAIN_REBUILD)
         {
             /* A particle has left the extent the domain was built on.  A full decomposition re-measures
