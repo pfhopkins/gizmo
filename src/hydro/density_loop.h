@@ -1514,11 +1514,17 @@ struct DensitySpec {
                 accum.GasVel[2] += mj_wk * ((double)i_active.Vel[2] - dv[2]);
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
 #if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
-                if(CellPj->Density > 0) accum.Gas_BWeight += mj_wk / CellPj->Density;
-#endif
+                if(CellPj->Density > 0) { /* both sums of the normalised field over the same neighbours */
+                    accum.Gas_BWeight += mj_wk / CellPj->Density;
+                    accum.Gas_B[0] += wk * (double)CellPj->BPred[0];
+                    accum.Gas_B[1] += wk * (double)CellPj->BPred[1];
+                    accum.Gas_B[2] += wk * (double)CellPj->BPred[2];
+                }
+#else
                 accum.Gas_B[0] += wk * (double)CellPj->BPred[0];
                 accum.Gas_B[1] += wk * (double)CellPj->BPred[1];
                 accum.Gas_B[2] += wk * (double)CellPj->BPred[2];
+#endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
                 for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
