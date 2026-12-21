@@ -1031,13 +1031,23 @@ static double ml_ss_native_pair_pot_dev(double r2, double hi, double hj, int ti,
  * the conservative support ceiling max(h_ext_max, max_h) whenever exterior divergence is uncertified! */
 static inline double ss_layer_a_gas_iso_radius(double r_cut, double h_core_max, double h_ext_max,
                                                double gamma_h, double v_shock_cap, double dt_win,
-                                               double max_h, bool ext_divv_certified)
+                                               double max_h, bool ext_divv_certified,
+                                               int max_core_drifts = 0)
 {
     const double dv_glob = (gamma_h > 0.0 && std::isfinite(gamma_h)) ? (3.0 * gamma_h) : 0.0;
-    const double h_core_bnd = ml_ss_mp::multi_drift_radius_bound(
+    double h_core_bnd = ml_ss_mp::multi_drift_radius_bound(
         h_core_max, dv_glob, dt_win, max_h, /*divv_certified_const=*/true);
-    const double h_ext_bnd  = ml_ss_mp::multi_drift_radius_bound(
-        h_ext_max,  dv_glob, dt_win, max_h, ext_divv_certified);
+    if(max_core_drifts > 0 && h_core_max >= 0.0 && std::isfinite(h_core_max)) {
+        /* Exact native per-drift clamp: each lazy drift scales h by at most exp(+0.1) (timestep_functions.h:330) */
+        const double h_step_cap = std::min(max_h, h_core_max * exp(0.1 * (double)max_core_drifts));
+        if(std::isfinite(h_step_cap) && h_step_cap < h_core_bnd) {h_core_bnd = h_step_cap;}
+    }
+    double h_ext_bnd = ml_ss_mp::multi_drift_radius_bound(
+        h_ext_max, dv_glob, dt_win, max_h, ext_divv_certified);
+    if(ext_divv_certified && max_core_drifts == 1 && h_ext_max >= 0.0 && std::isfinite(h_ext_max)) {
+        const double h_ext_1 = std::min(max_h, h_ext_max * exp(0.1));
+        if(std::isfinite(h_ext_1) && h_ext_1 < h_ext_bnd) {h_ext_bnd = h_ext_1;}
+    }
     const double vs_use = (v_shock_cap > 0.0 && std::isfinite(v_shock_cap)) ? v_shock_cap : 0.0;
     return r_cut + h_core_bnd + h_ext_bnd + vs_use * dt_win;
 }
@@ -7790,10 +7800,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
         MPI_Allreduce(&loc_min_ext_gas_bin, &glob_min_ext_gas_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         const bool ext_divv_cert_adm = (glob_min_ext_gas_bin >= b_cut);
+        const int max_drifts_adm = (glob_min_ext_bin < b_cut && (b_cut - glob_min_ext_bin) <= 10)
+                                 ? (1 << (b_cut - glob_min_ext_bin)) : 1;
         const double r_iso_adm = ss_layer_a_gas_iso_radius(
             R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
             g_ss_ctx.open_gamma_h, g_ss_ctx.open_v_shock_cap, dt_phys,
-            (double)All.MaxKernelRadius, ext_divv_cert_adm);
+            (double)All.MaxKernelRadius, ext_divv_cert_adm, max_drifts_adm);
         int loc_gas_adm_bad = 0, glob_gas_adm_bad = 0;
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
@@ -7978,7 +7990,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const double r_iso_t1o = ss_layer_a_gas_iso_radius(
                     R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
                     g_ss_ctx.open_gamma_h, g_ss_ctx.open_v_shock_cap, df_i,
-                    (double)All.MaxKernelRadius, /*ext_divv_certified=*/true);
+                    (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
                 if(r_iso_t1o > sep_floor_i) {sep_floor_i = r_iso_t1o;}
             }
             if(d_lin_min - reach_i < sep_floor_i) {
@@ -8497,7 +8509,7 @@ void ml_superstep_before_opening_kick(void)
             const double r_iso_j = ss_layer_a_gas_iso_radius(
                 g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, glob_t1_h_ext,
                 glob_t1_gam_h, glob_t1_vshk, df_j,
-                (double)All.MaxKernelRadius, /*ext_divv_certified=*/true);
+                (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
             if(r_iso_j > sep_floor_j) {sep_floor_j = r_iso_j;}
         }
         if(d_lin_min - reach_j < sep_floor_j) {loc_t1_ok = 0; break;}
@@ -9250,9 +9262,10 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         MPI_Allreduce(loc_g3, glob_g3, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_ext_gas_next, &glob_ext_gas_next, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
         const bool ext_divv_cert_t2 = (glob_ext_gas_next >= g_ss_ctx.open_ti_end);
+        const int max_drifts_t2 = (dt_rem > 0.0 && g_ss_ctx.open_dt_phys > 0.0) ? 8 : 1;
         const double r_iso_t2 = ss_layer_a_gas_iso_radius(
             g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, glob_g3[0],
-            glob_g3[1], glob_g3[2], dt_rem, (double)All.MaxKernelRadius, ext_divv_cert_t2);
+            glob_g3[1], glob_g3[2], dt_rem, (double)All.MaxKernelRadius, ext_divv_cert_t2, max_drifts_t2);
         if(loc_min_d < r_iso_t2 || loc_min_pred < r_iso_t2) {loc_t2_gas_bad = 1;}
     }
 
