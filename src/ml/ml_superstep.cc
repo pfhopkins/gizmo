@@ -2132,26 +2132,27 @@ static bool ml_ss_handle_gravtree_recovery_status(MPI_Comm comm, int build_statu
 }
 
 /* Provable block-step KDK & continuous lower bound on |r_rel(tau)| over ALL tau in [0, dt_rem]
- * using the first-exit continuity enclosure:
- * For ANY adaptive block-step KDK schedule remaining outside the barrier with |a_rel(s)| <= a_cap,
- * pre-poll accrued closing half-kick width <= dt_pre_max (i.e. max(0, t_poll - (Ti_beg + h/2))
- * across both particle j and all other exterior bins driving COM reaction), and any admissible
- * future opening step <= h_open_max:
- *   W(s) = (total kick weight in (0, s]) <= dt_pre_max + 0.5*h_open_max + s,
- * so integrating |Delta v_rel(s)| <= a_cap * W(s) over s in [0, tau] gives:
- *   |r_rel(tau) - (r + v*tau)| <= a_cap*(dt_pre_max + 0.5*h_open_max)*tau + 0.5*a_cap*tau^2 == err_kdk(tau).
- * Holds unconditionally for active & inactive particles, arbitrary step phases, COM reciprocal kicks,
- * and future admissible opening bins (NO stale GravAccel, NO straight-line time shortcut)! */
+ * using the first-exit continuity enclosure on the global undilated clock:
+ * - v_slope is the native relative position slope (dil_j * v_j - v_com) on the global clock.
+ * - dv_slope_change >= |dil'_j - dil_j| * |v_j| bounds any future dilation factor change on [0, dt_rem]
+ *   (0 when USE_TIMESTEP_DILATION_FOR_ZOOMS is off).
+ * - dt_pre_max bounds pre-poll accrued closing half-kick width across particle j & COM reaction bins.
+ * - h_open_max bounds all admissible future opening bins.
+ * Integrating |u_rel(s) - u_rel(0)| <= dv_slope_change + a_cap*(dt_pre_max + 0.5*h_open_max + s) gives:
+ *   |r_rel(tau) - (r + v_slope*tau)| <= (dv_slope_change + a_cap*(dt_pre_max + 0.5*h_open_max))*tau
+ *                                       + 0.5*a_cap*tau^2 == err_kdk(tau). */
 static double ml_ss_tier2_min_sep_bound(const double r[3], const double v[3],
                                         double dt_rem, double gm_core, double a_rel_cap,
-                                        double dt_pre_max = 0.0, double h_open_max = 0.0)
+                                        double dt_pre_max = 0.0, double h_open_max = 0.0,
+                                        double dv_slope_change = 0.0)
 {
     const double r0 = sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
     if(!(dt_rem > 0.0)) {return r0;}
     const double a_cap  = (a_rel_cap > 0.0 && std::isfinite(a_rel_cap)) ? a_rel_cap : 0.0;
     const double dt_pre = (dt_pre_max > 0.0 && std::isfinite(dt_pre_max)) ? dt_pre_max : 0.0;
     const double h_open = (h_open_max > 0.0 && std::isfinite(h_open_max)) ? h_open_max : 0.0;
-    const double dv_head = a_cap * (dt_pre + 0.5 * h_open);
+    const double dv_slp = (dv_slope_change > 0.0 && std::isfinite(dv_slope_change)) ? dv_slope_change : 0.0;
+    const double dv_head = dv_slp + a_cap * (dt_pre + 0.5 * h_open);
     auto err_kdk = [&](double tau) -> double {
         return dv_head * tau + 0.5 * a_cap * tau * tau;
     };
@@ -4047,6 +4048,16 @@ bool ml_superstep_is_kick_suppressed(int i, int mode)
            g_ss_ctx.is_closing_suppressed[(size_t)i] != 0u;
 }
 
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+/* Self-test-only live endpoint pre-kick rollback probe (compiled OUT of production GIZMO!). */
+static int g_e2rb_probe_done   = 0;
+static int g_e2rb_probe_active = 0;
+static std::vector<int>    g_e2rb_core_idx;
+static std::vector<double> g_e2rb_core_vpre;
+static std::vector<int>    g_e2rb_ext_idx;
+static std::vector<double> g_e2rb_ext_vexp;
+#endif
+
 void ml_superstep_clear_closing_suppression(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
@@ -4077,6 +4088,44 @@ void ml_superstep_clear_closing_suppression(void)
         g_ss_ctx.has_closing_supp        = 0;
         g_ss_ctx.has_closing_supp_global = 0;
     }
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(g_e2rb_probe_active) {
+        g_e2rb_probe_active = 0;
+        double loc_core_dv = 0.0, loc_ext_err = 0.0;
+        long long loc_nc = (long long)g_e2rb_core_idx.size();
+        long long loc_ne = (long long)g_e2rb_ext_idx.size();
+        for(size_t k = 0; k < g_e2rb_core_idx.size(); k++) {
+            const int i = g_e2rb_core_idx[k];
+            for(int d = 0; d < 3; d++) {
+                const double dv = fabs((double)P[i].Vel[d] - g_e2rb_core_vpre[3u * k + (size_t)d]);
+                if(dv > loc_core_dv) {loc_core_dv = dv;}
+            }
+        }
+        for(size_t k = 0; k < g_e2rb_ext_idx.size(); k++) {
+            const int i = g_e2rb_ext_idx[k];
+            for(int d = 0; d < 3; d++) {
+                const double err = fabs((double)P[i].Vel[d] - g_e2rb_ext_vexp[3u * k + (size_t)d]);
+                if(err > loc_ext_err) {loc_ext_err = err;}
+            }
+        }
+        double glob_core_dv = 0.0, glob_ext_err = 0.0;
+        long long glob_nc = 0, glob_ne = 0;
+        MPI_Allreduce(&loc_core_dv,  &glob_core_dv,  1, MPI_DOUBLE,    MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_ext_err,  &glob_ext_err,  1, MPI_DOUBLE,    MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_nc,       &glob_nc,       1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_ne,       &glob_ne,       1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        const int ok_rb = (glob_nc > 0 && glob_ne > 0 && glob_core_dv == 0.0 && glob_ext_err < 1.0e-12 &&
+                           g_ss_ctx.has_closing_supp == 0 && g_ss_ctx.has_closing_supp_global == 0) ? 1 : 0;
+        if(ThisTask == 0) {
+            printf("ML_SS_E2_PREKICK_RB_LIVE ok=%d n_core=%lld max_core_dv=%.3e n_ext=%lld max_ext_err=%.3e\n",
+                   ok_rb, glob_nc, glob_core_dv, glob_ne, glob_ext_err);
+            fflush(stdout);
+        }
+        g_e2rb_core_idx.clear(); g_e2rb_core_vpre.clear();
+        g_e2rb_ext_idx.clear();  g_e2rb_ext_vexp.clear();
+        if(!ok_rb) {endrun(7899);}
+    }
+#endif
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pending_modeb_e2_refresh) {
         /* Phase E2 post-closing-kick core gravity refresh: both exterior closing kick and core
@@ -4100,9 +4149,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #else
     g_ss_ctx.pending_b_cut = 0;
     if(g_ss_ctx.mode == 0 || g_ss_ctx.region_id < 0 || g_ss_ctx.window_open) {return;}
-#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) || defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || \
-    defined(STELLAR_DILATION_LOCAL_FRAME)
-    /* Epoch 3 super-stepping assumes a single global drift/kick clock across core & exterior. */
+#if defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || defined(STELLAR_DILATION_LOCAL_FRAME)
     (void)native_bins; (void)n_act;
     return;
 #endif
@@ -4346,24 +4393,29 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         eps_core = std::max(1.0e-3 * R_CUT, (double)(KERNEL_CORE_SIZE * All.ForceSoftening[4]));
         g_mono_cut = All.G * m_core / (R_CUT * R_CUT);
 
-        /* 3. Far-field envelope, aggregate tide, secondary-BH/gas safety, & unconditional exterior
-         *    softening acceleration ceiling (v15 §2.5) using current-time lazy-drifted positions! */
+        /* 3. Far-field envelope, aggregate tide, secondary-BH/gas safety, dilation-clock envelope,
+         *    & unconditional exterior softening acceleration ceiling (v15 §2.5)! */
         double loc_min_d = 1.0e30, loc_tide = 0.0, loc_m_ext = 0.0, loc_h_min = 1.0e30;
-        int loc_any_gas = 0, loc_bad_soft = 0, loc_heavy_sec_bh = 0;
+        int loc_any_gas = 0, loc_bad_soft = 0, loc_bad_dil = 0, loc_heavy_sec_bh = 0;
         for(int i = 0; i < NumPart; i++) {
             /* Epoch 3 Mode B is strictly collisionless: veto whenever ANY live gas particle exists
              * (core OR exterior, since exterior gas receives HydroAccel in kick_functions.h:530). */
             if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_any_gas = 1;}
+            const double dil_i = timestep_dilation_factor(i, P);
             double pi_pos[3];
             current_pos_i(i, pi_pos);
             const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
             if(r <= R_CUT) {
+                /* Core region must run on the undilated zoom clock (dil == 1.0). */
+                if(fabs(dil_i - 1.0) > 1.0e-12 || !std::isfinite(dil_i)) {loc_bad_dil = 1;}
                 if(P[i].Type == 5 && (double)P[i].Mass >= 0.05 * m_core &&
                    (!g_ss_ctx.has_anchor_bh || make_particle_key(i) != g_ss_ctx.anchor_bh_key)) {
                     loc_heavy_sec_bh = 1;
                 }
             } else {
+                /* Exterior particles in USE_TIMESTEP_DILATION_FOR_ZOOMS may have dil_i in (0, 1]. */
+                if(!(dil_i > 0.0 && dil_i <= 1.0 + 1.0e-12 && std::isfinite(dil_i))) {loc_bad_dil = 1;}
                 if((P[i].Type != 4 || (double)P[i].Mass >= 1.0e-3 * m_core) && r < loc_min_d) {loc_min_d = r;}
                 if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[i].Mass * R_CUT / (r * r * r);}
                 if((double)P[i].Mass > 0.0) {
@@ -4375,13 +4427,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
         double glob_m_ext = 0.0, glob_h_min = 1.0e30;
-        int glob_any_gas = 0, glob_bad_soft = 0, glob_heavy_sec_bh = 0;
+        int glob_any_gas = 0, glob_bad_soft = 0, glob_bad_dil = 0, glob_heavy_sec_bh = 0;
         MPI_Allreduce(&loc_min_d,        &min_d_ext,        1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_tide,         &a_tide_tot,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_m_ext,        &glob_m_ext,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_h_min,        &glob_h_min,       1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_any_gas,      &glob_any_gas,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_bad_soft,     &glob_bad_soft,    1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_bad_dil,      &glob_bad_dil,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_heavy_sec_bh, &glob_heavy_sec_bh,1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         /* Veto cleanly if a comparable secondary massive BH sits inside the core (breaks single-center potential). */
         if(glob_heavy_sec_bh) {g_ss_ctx.stat_ood_vetoes++; return;}
@@ -4426,13 +4479,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     !defined(PMGRID) && !defined(GRAVITY_ANALYTIC) && !defined(HERMITE_INTEGRATION) && \
     !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && \
     !defined(COSMIC_RAYS) && !defined(TURB_DRIVING) && !defined(CBE_INTEGRATOR) && \
-    !defined(STELLAR_DILATION_LOCAL_FRAME) && !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && \
+    !defined(STELLAR_DILATION_LOCAL_FRAME) && \
     !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO) && \
     !(defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) && \
     !defined(SPECIAL_BOUNDARY_CONDITIONS) && !defined(BOX_SHEARING) && \
     !defined(GRAVITY_FEWBODY_MULTIPLES) && !defined(GENERAL_RELATIVITY)
         allow_modeb = modeb_gap_clean && far_field_ok && (glob_n_ext > 0) &&
-                      (All.ComovingIntegrationOn == 0) && (glob_any_gas == 0) && (glob_bad_soft == 0);
+                      (All.ComovingIntegrationOn == 0) && (glob_any_gas == 0) &&
+                      (glob_bad_soft == 0) && (glob_bad_dil == 0);
 #else
         allow_modeb = false;
 #endif
@@ -5002,6 +5056,13 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         };
 
         /* (1) Resolve any pending Engine 2 interrupt BEFORE exterior closing kick fires! */
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+        if(!g_e2rb_probe_done) {
+            g_e2rb_probe_done = 1;
+            g_e2rb_probe_active = 1;
+            ml_deploy_signal_interrupt(g_ss_ctx.region_id, ML_DEPLOY_INT_USER);
+        }
+#endif
         uint64_t gint_pre = 0ULL;
         const MlDeployPollOutcome po_pre = ml_deploy_poll_interrupt_or_commit(
             MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/false, &gint_pre);
@@ -5014,6 +5075,27 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         }
         if(po_pre == ML_DEPLOY_POLL_ROLLED_BACK) {
             abort_pre_kick_rollback();
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+            if(g_e2rb_probe_active) {
+                g_e2rb_core_idx.clear(); g_e2rb_core_vpre.clear();
+                g_e2rb_ext_idx.clear();  g_e2rb_ext_vexp.clear();
+                for(int idx_p : ActiveParticleList) {
+                    if(idx_p < 0 || idx_p >= NumPart || P[idx_p].Mass <= 0.0) {continue;}
+                    if(ml_superstep_is_kick_suppressed(idx_p, 1)) {
+                        g_e2rb_core_idx.push_back(idx_p);
+                        for(int d = 0; d < 3; d++) {g_e2rb_core_vpre.push_back((double)P[idx_p].Vel[d]);}
+                    } else {
+                        const integertime ti_s = P[idx_p].integertime_step();
+                        const double dkc = get_gravkick_factor(P[idx_p].Ti_begstep + ti_s / 2,
+                                                               P[idx_p].Ti_begstep + ti_s, idx_p, 0);
+                        g_e2rb_ext_idx.push_back(idx_p);
+                        for(int d = 0; d < 3; d++) {
+                            g_e2rb_ext_vexp.push_back((double)P[idx_p].Vel[d] + (double)P[idx_p].GravAccel[d] * dkc);
+                        }
+                    }
+                }
+            }
+#endif
             return;
         }
 
@@ -5143,8 +5225,18 @@ void ml_superstep_after_gravity_before_closing_kick(void)
                 if(dpj > dt_pre_j) {dt_pre_j = dpj;}
             }
         }
+        const double dil_j = timestep_dilation_factor(j, P);
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+        const double ddil_j = std::max(dil_j, 1.0 - dil_j);
+#else
+        const double ddil_j = 0.0;
+#endif
         const double r_rel[3] = {rx, ry, rz};
-        const double v_rel_pre[3] = {P[j].Vel[0] - vc_pre[0], P[j].Vel[1] - vc_pre[1], P[j].Vel[2] - vc_pre[2]};
+        const double u_rel_pre[3] = {
+            dil_j * (double)P[j].Vel[0] - vc_pre[0],
+            dil_j * (double)P[j].Vel[1] - vc_pre[1],
+            dil_j * (double)P[j].Vel[2] - vc_pre[2]
+        };
         double dv_ext_close[3] = {0.0, 0.0, 0.0};
         if(TimeBinActive[P[j].TimeBin] && ti_step_j > 0) {
             const integertime ti_beg_j = P[j].Ti_begstep;
@@ -5153,15 +5245,26 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             dv_ext_close[1] = (double)P[j].GravAccel[1] * dk_c;
             dv_ext_close[2] = (double)P[j].GravAccel[2] * dk_c;
         }
-        const double v_rel_post[3] = {
-            (P[j].Vel[0] + dv_ext_close[0]) - vc_post[0],
-            (P[j].Vel[1] + dv_ext_close[1]) - vc_post[1],
-            (P[j].Vel[2] + dv_ext_close[2]) - vc_post[2]
+        const double vj_post[3] = {
+            (double)P[j].Vel[0] + dv_ext_close[0],
+            (double)P[j].Vel[1] + dv_ext_close[1],
+            (double)P[j].Vel[2] + dv_ext_close[2]
         };
+        const double u_rel_post[3] = {
+            dil_j * vj_post[0] - vc_post[0],
+            dil_j * vj_post[1] - vc_post[1],
+            dil_j * vj_post[2] - vc_post[2]
+        };
+        const double dv_slp_pre  = ddil_j * sqrt((double)P[j].Vel[0]*P[j].Vel[0] +
+                                                 (double)P[j].Vel[1]*P[j].Vel[1] +
+                                                 (double)P[j].Vel[2]*P[j].Vel[2]);
+        const double dv_slp_post = ddil_j * sqrt(vj_post[0]*vj_post[0] + vj_post[1]*vj_post[1] + vj_post[2]*vj_post[2]);
         const double d_pre = ml_ss_tier2_min_sep_bound(
-            r_rel, v_rel_pre, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap, dt_pre_j, glob_h_open_max);
+            r_rel, u_rel_pre, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap,
+            dt_pre_j, glob_h_open_max, dv_slp_pre);
         const double d_post = ml_ss_tier2_min_sep_bound(
-            r_rel, v_rel_post, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap, dt_pre_j, glob_h_open_max);
+            r_rel, u_rel_post, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap,
+            dt_pre_j, glob_h_open_max, dv_slp_post);
         const double d_min_j = std::min(d_pre, d_post);
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
     }
@@ -5968,8 +6071,19 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             const double d_foc_in = ml_ss_tier2_min_sep_bound(r_foc_in, v_foc_in, 0.10, 1.0, 200.0, 0.0, 0.05);
             if(!(d_foc_in <= 10.16 && d_foc_in < 11.0)) {ok = 0;}
             const double r_safe[3] = {14.3, 0.0, 0.0}, v_safe[3] = {-1.0, 0.0, 0.0};
-            const double d_safe = ml_ss_tier2_min_sep_bound(r_safe, v_safe, 0.0078, 1.0, 100.0, 0.006, 0.0125);
+            const double d_safe = ml_ss_tier2_min_sep_bound(r_safe, v_safe, 0.0078, 1.0, 100.0, 0.006, 0.0125, 0.0);
             if(!(d_safe > 14.0 && d_safe >= 11.0)) {ok = 0;}
+            /* 4. Equal-stored-velocity, unequal-drift-factor case (Round 6 P0):
+             *    r=(11.2,0,0), v_j=(10,0,0), v_com=(10,0,0), dil_j=0.5 -> native global-clock slope
+             *    u_rel = 0.5*10 - 10 = -5.0, crossing 11.2 -> 8.7 < 11.0 over dt_rem=0.5!
+             *    Also future dilation drop dil_j=1.0 -> 0.0 (u_rel=0, dv_slp=10, dt_rem=0.05 -> 10.7 < 11.0)! */
+            const double r_dil[3] = {11.2, 0.0, 0.0};
+            const double u_dil[3] = {0.5 * 10.0 - 10.0, 0.0, 0.0};
+            const double d_dil = ml_ss_tier2_min_sep_bound(r_dil, u_dil, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5 * 10.0);
+            if(!(d_dil <= 8.7 && d_dil < 11.0)) {ok = 0;}
+            const double u_dil_fut[3] = {0.0, 0.0, 0.0};
+            const double d_dil_fut = ml_ss_tier2_min_sep_bound(r_dil, u_dil_fut, 0.05, 0.0, 0.0, 0.0, 0.0, 1.0 * 10.0);
+            if(!(d_dil_fut <= 10.7 && d_dil_fut < 11.0)) {ok = 0;}
         }
 
         ml_deploy_reset();
