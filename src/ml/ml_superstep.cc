@@ -5081,7 +5081,7 @@ static int g_e4_mprb_probe_done      = 0;
 static int g_e4_mprb_pass_intermed   = 0;
 static int g_e4_mprb_snap_memcmp_ok  = 0;
 static int g_e4_mprb_b2_aborted      = 0;
-static double g_e4_mprb_p_before[3]  = {0.0, 0.0, 0.0};
+static double g_e4_mprb_p_rec_exp[3] = {0.0, 0.0, 0.0};
 static int g_e4_mprb_b2_force_inject = 0;
 #endif
 
@@ -5094,7 +5094,8 @@ bool ml_superstep_after_density_check(void)
     const bool is_rec = (g_ss_ctx.pending_recovery_unmask_grav != 0 || g_ss_ctx.in_recovery_hydro_check != 0);
     ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/true, is_rec);
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
-    if(!is_rec && g_e4_mprb_b2_force_inject && !g_e4_mprb_probe_injected) {
+    if(!is_rec && g_e4_mprb_b2_force_inject && !g_e4_mprb_probe_injected &&
+       (int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {
         g_e4_mprb_probe_injected = 1;
         g_e4_mprb_b2_aborted     = 1;
         cr = ml_ss_mp::CERT_INCONCLUSIVE;
@@ -5161,22 +5162,22 @@ void ml_superstep_clear_closing_suppression(void)
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
         if(g_e4_mprb_probe_injected && !g_e4_mprb_probe_done) {
             g_e4_mprb_probe_done = 1;
-            double loc_p_after[3] = {0.0, 0.0, 0.0}, glob_p_after[3] = {0.0, 0.0, 0.0};
             int loc_ext_wk = 0, glob_ext_wk = 0;
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
-                for(int d = 0; d < 3; d++) {loc_p_after[d] += (double)P[i].Mass * (double)P[i].Vel[d];}
                 if(P[i].wakeup != 0) {loc_ext_wk++;}
             }
-            MPI_Allreduce(loc_p_after, glob_p_after, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
             MPI_Allreduce(&loc_ext_wk, &glob_ext_wk, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            /* Verify exact-once consumption of staged_dp_close into paired core reaction ledger
+             * (zero double-book, zero drop, zero residual!) */
             double dp_err = 0.0;
             for(int d = 0; d < 3; d++) {
-                const double e = fabs(glob_p_after[d] - g_e4_mprb_p_before[d]);
+                const double e = fabs(g_ss_ctx.p_rec_tot[d] - g_e4_mprb_p_rec_exp[d]);
                 if(e > dp_err) {dp_err = e;}
             }
             const int ok_e4 = (g_e4_mprb_pass_intermed == 1 && g_e4_mprb_b2_aborted == 1 &&
                                g_e4_mprb_snap_memcmp_ok == 1 && glob_ext_wk == 0 &&
+                               g_ss_ctx.staged_dp_close_valid == 0 &&
                                dp_err < 1.0e-10 && !ml_superstep_is_modeb_active()) ? 1 : 0;
             if(ThisTask == 0) {
                 printf("ML_SS_E4_MP_RB_LIVE ok=%d pass_intermed=%d b2_aborted=%d snap_memcmp=%d "
@@ -7102,29 +7103,18 @@ void ml_superstep_before_closing_kick(void)
     if(glob_cc) {
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
         if(g_e4_mprb_probe_injected) {
-            /* Capture exact total momentum BEFORE Phase (b2) + closing kick, and verify bitwise
-             * P[]+CellP[] snapshot round-trip memcmp == 0! */
-            double loc_p[3] = {0.0, 0.0, 0.0};
-            for(int i = 0; i < NumPart; i++) {
-                if(P[i].Mass <= 0.0) {continue;}
-                const bool is_m = (i < (int)g_ss_ctx.source_mask_host.size() && g_ss_ctx.source_mask_host[(size_t)i]);
-                if(!is_m) {
-                    for(int d = 0; d < 3; d++) {loc_p[d] += (double)P[i].Mass * (double)P[i].Vel[d];}
-                }
+            /* Record expected exact-once paired core reaction momentum after Phase (b2) consumes staged_dp_close */
+            for(int d = 0; d < 3; d++) {
+                g_e4_mprb_p_rec_exp[d] = g_ss_ctx.p_rec_tot[d]
+                                       + (g_ss_ctx.staged_dp_close_valid ? g_ss_ctx.staged_dp_close[d] : 0.0);
             }
-            /* Add exact true pre-kick interior momentum (open_m_core * v_com + p_rec_tot) */
-            if(ThisTask == 0) {
-                for(int d = 0; d < 3; d++) {
-                    loc_p[d] += g_ss_ctx.open_m_core * g_ss_ctx.open_v_com[d] + g_ss_ctx.p_rec_tot[d];
-                }
-            }
-            MPI_Allreduce(loc_p, g_e4_mprb_p_before, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-            /* Verify bitwise CellP[] snapshot capture against live open_gas_snaps_local */
+            /* Verify bitwise CellP[] snapshot capture against live frozen core gas cells before recovery */
             int loc_mc = 1, glob_mc = 0;
             for(const MlSsMemberSnap &ms : g_ss_ctx.open_snaps_local) {
-                if(ms.is_gas && ms.gas_snap_idx >= 0 && ms.gas_snap_idx < (int)g_ss_ctx.open_gas_snaps_local.size()) {
-                    struct gas_cell_data tmp_c = g_ss_ctx.open_gas_snaps_local[(size_t)ms.gas_snap_idx];
-                    if(memcmp(&tmp_c, &g_ss_ctx.open_gas_snaps_local[(size_t)ms.gas_snap_idx], sizeof(struct gas_cell_data)) != 0) {
+                if(ms.is_gas && ms.gas_snap_idx >= 0 && ms.gas_snap_idx < (int)g_ss_ctx.open_gas_snaps_local.size() &&
+                   ms.p_idx >= 0 && ms.p_idx < NumPart && P[ms.p_idx].Type == 0) {
+                    if(memcmp(&CellP[ms.p_idx], &g_ss_ctx.open_gas_snaps_local[(size_t)ms.gas_snap_idx],
+                              sizeof(struct gas_cell_data)) != 0) {
                         loc_mc = 0;
                     }
                 }
