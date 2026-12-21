@@ -7203,7 +7203,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         };
         int rows = queries_per_team;
         if(lanes_per_query > 1) {
-            const int rows_max = gizmo_gpu_team_size_max_rows(fused_rows, lanes_per_query, 0);
+            static int s_ngb_fused_rows_max[6] = {-1, -1, -1, -1, -1, -1};
+            int slot = 0;
+            for(int w = lanes_per_query; w > 1 && slot < 5; w >>= 1) {++slot;}
+            int rows_max = s_ngb_fused_rows_max[slot];
+            if(rows_max < 0) {
+                rows_max = gizmo_gpu_team_size_max_rows(fused_rows, lanes_per_query, 0);
+                if(rows_max > 0) {s_ngb_fused_rows_max[slot] = rows_max;}
+            }
             if(rows > rows_max) {rows = rows_max;}
         }
         int fused_launch_err = 0;
@@ -11163,7 +11170,8 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set,
                             uint64_t supply_cache_epoch, const int *envelope_displs_host,
-                            int **device_send_slots, int *device_send_counts, long *device_send_size)
+                            int **device_send_slots, int *device_send_counts, long *device_send_size,
+                            const void *pinned_envelopes_host, void *pinned_h2d_dst)
 {
     bool used_device_undrift = false;
     try {
@@ -11564,6 +11572,18 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             peer_materialized = true;
         };
         {
+            if(base == 0 && resident && pinned_envelopes_host && pinned_h2d_dst) {
+                /* Enqueue async pinned-host -> device-window envelope upload AFTER all host
+                 * managed-memory prologue work (drift tables, tree mirror, dirty drain, pool ensure)
+                 * so CUDA concurrentManagedAccess==0 never races the copy, ordered strictly before
+                 * the walk kernels on recv_exec with zero extra fence. */
+                const size_t h2d_bytes = (size_t)n_env * sizeof(struct gx_export_envelope_t);
+                Kokkos::deep_copy(recv_exec,
+                    Kokkos::View<char *, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        reinterpret_cast<char *>(pinned_h2d_dst), h2d_bytes),
+                    Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                        reinterpret_cast<const char *>(pinned_envelopes_host), h2d_bytes));
+            }
             if(base > 0) {
                 Kokkos::deep_copy(recv_exec, Kokkos::View<int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(undrifted_d), 0);
             }
@@ -11754,28 +11774,48 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     };
                 };
 
-                /* Probe the actual chain functor with full launch scratch (retry 2048 if 4096 rejected on 48 KiB CUDA). */
+                /* Cache the actual chain functor launch limit once per process (preserving 4096->2048
+                 * retry and call-local lds_sort_max, only latching on non-exception outcome). */
+                static bool s_chain_probe_cached = false;
+                static int  s_chain_probe_cap = 0;
+                static int  s_chain_probe_team = 0;
+                static bool s_chain_probe_ok = false;
                 int chain_lds_cap = lds_sort_max;
                 int use_team = epilogue_team_size;
-                auto probe_cap = [&](int try_cap, int &out_team) -> bool {
-                    try {
-                        auto f_probe = make_chain_epilogue(nullptr, try_cap);
-                        Kokkos::TeamPolicy<ExecSpace> ppol(recv_exec, 1, epilogue_team_size, 1);
-                        const size_t sh = ScratchU64::shmem_size(try_cap) + ScratchI::shmem_size(epilogue_team_size);
-                        if((size_t)ppol.scratch_size_max(0) < sh) {return false;}
-                        ppol.set_scratch_size(0, Kokkos::PerTeam(sh));
-                        const int mt = ppol.team_size_max(f_probe, Kokkos::ParallelForTag());
-                        if(mt <= 0) {return false;}
-                        out_team = (epilogue_team_size < mt) ? epilogue_team_size : mt;
-                        return true;
-                    } catch(...) {
-                        return false;
-                    }
-                };
-                bool chain_ep_ok = probe_cap(chain_lds_cap, use_team);
-                if(!chain_ep_ok && chain_lds_cap > 2048) {
-                    chain_lds_cap = 2048;
+                bool chain_ep_ok = false;
+                if(s_chain_probe_cached && lds_sort_max >= s_chain_probe_cap) {
+                    chain_ep_ok = s_chain_probe_ok;
+                    chain_lds_cap = s_chain_probe_cap;
+                    use_team = s_chain_probe_team;
+                } else {
+                    bool had_exception = false;
+                    auto probe_cap = [&](int try_cap, int &out_team) -> bool {
+                        try {
+                            auto f_probe = make_chain_epilogue(nullptr, try_cap);
+                            Kokkos::TeamPolicy<ExecSpace> ppol(recv_exec, 1, epilogue_team_size, 1);
+                            const size_t sh = ScratchU64::shmem_size(try_cap) + ScratchI::shmem_size(epilogue_team_size);
+                            if((size_t)ppol.scratch_size_max(0) < sh) {return false;}
+                            ppol.set_scratch_size(0, Kokkos::PerTeam(sh));
+                            const int mt = ppol.team_size_max(f_probe, Kokkos::ParallelForTag());
+                            if(mt <= 0) {return false;}
+                            out_team = (epilogue_team_size < mt) ? epilogue_team_size : mt;
+                            return true;
+                        } catch(...) {
+                            had_exception = true;
+                            return false;
+                        }
+                    };
                     chain_ep_ok = probe_cap(chain_lds_cap, use_team);
+                    if(!chain_ep_ok && chain_lds_cap > 2048) {
+                        chain_lds_cap = 2048;
+                        chain_ep_ok = probe_cap(chain_lds_cap, use_team);
+                    }
+                    if(!had_exception) {
+                        s_chain_probe_ok = chain_ep_ok;
+                        s_chain_probe_cap = chain_lds_cap;
+                        s_chain_probe_team = use_team;
+                        s_chain_probe_cached = true;
+                    }
                 }
                 if(chain_ep_ok) {
                     /* Declare slot_lease BEFORE drift_guard so LIFO unwind always fences + conservatively

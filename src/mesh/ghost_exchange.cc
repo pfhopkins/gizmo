@@ -119,6 +119,7 @@ struct GxCorridorDiag {
     long long win_ok = 0, win_rounds = 0, win_host_rounds = 0, win_bytes = 0, home_piggy = 0;
     long long rev_win_ok = 0, rev_win_rounds = 0, rev_fallback = 0, rev_win_bytes = 0;
     long long recv_gpu_undrift_dev = 0;
+    long long env_agreed_ok = 0, env_pin_recv_ok = 0;
     long long caller_calls[3] = {0, 0, 0}, caller_bytes[3] = {0, 0, 0};
     double caller_s[3] = {0, 0, 0};
 };
@@ -215,8 +216,9 @@ static void gx_corridor_diag_report()
            d.caller_calls[0], d.caller_calls[1], d.caller_calls[2], d.caller_s[0], d.caller_s[1], d.caller_s[2],
            (double)d.caller_bytes[0] * 1e-9, (double)d.caller_bytes[1] * 1e-9, (double)d.caller_bytes[2] * 1e-9);
     printf("..gi_corridor_win (rank0 cum): fullrec_win_ok=%lld fullrec_rounds=%lld lazy_prov_skips=%lld "
-           "forward_s=%.6f reverse_payload_s=%.6f\n",
-           d.fullrec_win_ok, d.fullrec_rounds, d.lazy_prov_skips, d.forward_s, d.reverse_s);
+           "forward_s=%.6f reverse_payload_s=%.6f env_agreed=%lld env_pin_recv=%lld\n",
+           d.fullrec_win_ok, d.fullrec_rounds, d.lazy_prov_skips, d.forward_s, d.reverse_s,
+           d.env_agreed_ok, d.env_pin_recv_ok);
     printf("..gi_corridor_skew (cum s rank0/mean/max, counts rank0/max, calls=%lld): "
            "sender_walk=%.6f/%.6f/%.6f env_prep=%.6f/%.6f/%.6f recv_gpu=%.6f/%.6f/%.6f post_pay=%.6f/%.6f/%.6f "
            "gpu_sender_ok=%lld/%lld gpu_sender_declined=%lld/%lld gpu_sender_fb_q=%lld/%lld vol_aborts=%lld/%lld\n",
@@ -3183,6 +3185,8 @@ static void gx_walk_export_discover(
      * transport guard: detect before mutating anything, agree across ranks, and report
      * a uniform status rather than truncating. */
     long tot_s = 0, tot_r = 0;
+    long tot_s_pre = 0;
+    [[maybe_unused]] bool tot_s_pre_ok = true;
     int env_range_ok = 1;
     if(a_ok_local && direct_device_send) {
         for(int t = 0; t < NTask; t++) {
@@ -3191,28 +3195,41 @@ static void gx_walk_export_discover(
             if(sc[t] < 0 || sd[t] < 0 || (long)sd[t] + sc[t] > INT_MAX) env_range_ok = 0;
         }
         tot_s = device_sender_result.n_envelopes;
+        tot_s_pre = tot_s;
     } else if(a_ok_local) {
         for(int t = 0; t < NTask; t++) {
             long n = 0;
             for(int th = 0; th < nthr; th++) n += (long)tsend[th][t].size();
             if(n > INT_MAX) { env_range_ok = 0; n = 0; }
             sc[t] = (int)n;
+            if(tot_s_pre <= INT_MAX - n) {tot_s_pre += n;}
+            else {tot_s_pre_ok = false;}
         }
     }
     int env_admission = a_ok_local ? -1 : 0;
     if(a_ok_local && envelope_direct && env_range_ok && !probe_stopped
        && probe_budget <= 0.0 && !vol_probe_armed && sc[ThisTask] == 0) {
         const int max_peer_send = *std::max_element(sc, sc + NTask);
+#if defined(KOKKOS_ENABLE_CUDA)
+        const bool host_sender_admit = (max_peer_send == 0);
+#else
+        const bool host_sender_admit = tot_s_pre_ok && ((uint64_t)tot_s_pre <= window_envelopes);
+#endif
         const bool send_ready = direct_device_send
             ? (tot_s == 0 || (device_sender_result.envelopes_device
                             && (uint64_t)tot_s <= window_envelopes))
-            : max_peer_send == 0;
-        if(send_ready && sender_window && (size_t)max_peer_send <= window_envelopes) {
+            : host_sender_admit;
+        if(send_ready && (size_t)max_peer_send <= window_envelopes
+#if defined(KOKKOS_ENABLE_CUDA)
+           && sender_window
+#else
+           && (sender_window || gizmo_gpu_let_mpi_windows(&envelope_windows))
+#endif
+          ) {
             try {
-                /* Keep the host receive route below the device threshold, using
-                 * the pageable scratch and a window already taken for sender work. */
+                /* Reserve host send/receive staging before voting so agreed ranks never fail allocation. */
                 scratch.recvbuf.reserve(GX_RECV_HBM_SOA_MIN_ENVELOPES);
-                if(!direct_device_send) {scratch.sendbuf.reserve(1);}
+                if(!direct_device_send) {scratch.sendbuf.reserve((size_t)std::max(1L, tot_s_pre));}
                 env_admission = max_peer_send + 1;
             } catch(const std::bad_alloc &) {
                 /* The normal agreement can still admit the exact local sizes. */
@@ -3331,6 +3348,7 @@ static void gx_walk_export_discover(
         buf_ok_local = ((sendbuf || tot_s == 0) && recv) ? 1 : 0;
     }
     if(agreed_envelope_window) {
+        g_gx_corridor_diag.env_agreed_ok++;
         g_gx_corridor_diag.env_prep += MPI_Wtime() - env_prep_t0;
     } else {
         int range_probe_loc[3] = {env_range_ok, probe_stopped ? 0 : 1, buf_ok_local};
@@ -3394,10 +3412,44 @@ static void gx_walk_export_discover(
     }
     }
     gx_clear_and_trim_sender_scratch();
+    /* Small-envelope pinned-host MPI staging on discrete GPU (MPICH_GPU_IPC_ENABLED=0):
+     * avoids GTL copy-staging for <=128 KiB envelopes; keeps host copy authoritative on decline. */
+    const bool discrete_env_pin = !gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_is_host_backend();
+    const size_t env_send_bytes = (size_t)std::max(0L, tot_s) * sizeof(struct gx_export_envelope_t);
+    const size_t env_recv_bytes = (size_t)std::max(0L, tot_r) * sizeof(struct gx_export_envelope_t);
+    bool stage_env_send_pin = discrete_env_pin && direct_device_send && device_sender_result.envelopes_device
+        && tot_s > 0 && env_send_bytes <= GX_PLAN_HOST_STAGE_MAX_BYTES
+        && gx_ensure_pin_small(g_forward_mpi_bufs.pin_send_buf, g_forward_mpi_bufs.pin_send_cap,
+                               env_send_bytes, "gx_env_pin_send") != 0;
+    const bool stage_env_recv_pin = discrete_env_pin && recv_in_window && tot_r > 0
+        && env_recv_bytes <= GX_PLAN_HOST_STAGE_MAX_BYTES
+        && gx_ensure_pin_small(g_forward_mpi_bufs.pin_recv_buf, g_forward_mpi_bufs.pin_recv_cap,
+                               env_recv_bytes, "gx_env_pin_recv") != 0;
     const double diag_env_t0 = MPI_Wtime();
-    gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
+    if(stage_env_send_pin) {
+        try {
+            const Kokkos::DefaultExecutionSpace env_exec;
+            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            Kokkos::deep_copy(env_exec,
+                Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_forward_mpi_bufs.pin_send_buf, env_send_bytes),
+                Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(reinterpret_cast<const char *>(sendbuf), env_send_bytes));
+            env_exec.fence("gx_env_pin_send_ready");
+        } catch(...) {
+            try {gizmo_gpu_fence_device();}
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003,
+                    "gx_walk_export_discover: pinned envelope send staging recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            stage_env_send_pin = false;
+        }
+    }
+    const void *env_mpi_send = stage_env_send_pin ? (const void *)g_forward_mpi_bufs.pin_send_buf : (const void *)sendbuf;
+    void *env_mpi_recv = stage_env_recv_pin ? (void *)g_forward_mpi_bufs.pin_recv_buf : (void *)recv;
+    gizmo_mpi_alltoallv_p2p(env_mpi_send, sc, sd, env_mpi_recv, rc, rd,
                             sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
     g_gx_corridor_diag.env_mpi += MPI_Wtime() - diag_env_t0;
+    if(stage_env_recv_pin) {g_gx_corridor_diag.env_pin_recv_ok++;}
     gx_device_sender_result_release(&device_sender_result);
 
     /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
@@ -3437,7 +3489,9 @@ static void gx_walk_export_discover(
                     dense ? g_glt_cache.j_to_pool : nullptr,
                     dense ? g_glt_cache.NumPart_when_built : NumPart,
                     num_pool, send_set, dense ? g_glt_cache.build_seq : 0,
-                    rd, &res->device_send_slots, send_set->count, &send_set->used);
+                    rd, &res->device_send_slots, send_set->count, &send_set->used,
+                    stage_env_recv_pin ? g_forward_mpi_bufs.pin_recv_buf : nullptr,
+                    stage_env_recv_pin ? static_cast<void *>(recv) : nullptr);
             } catch(...) {
                 try {gizmo_gpu_fence_device();}
                 catch(...) {
@@ -3447,7 +3501,16 @@ static void gx_walk_export_discover(
                 gizmo_request_controlled_stop(90009001, "ghost discovery: resident receiver failed",
                                               __FILE__, __LINE__, __FUNCTION__);
             }
-            g_gx_corridor_diag.recv_gpu += MPI_Wtime() - started;
+            if(stage_env_recv_pin && outcome != GX_RECEIVER_COMPLETED) {
+                try {Kokkos::DefaultExecutionSpace().fence("gx_env_pin_h2d_drain");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "ghost discovery: pinned envelope H2D drain fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+            const double recv_elapsed = MPI_Wtime() - started;
+            g_gx_corridor_diag.recv_gpu += recv_elapsed;
             if(outcome == GX_RECEIVER_COMPLETED) {
                 receiver_done_on_device = 1;
                 g_gx_corridor_diag.recv_gpu_ok++;
@@ -3461,8 +3524,13 @@ static void gx_walk_export_discover(
         if(receiver_ok && !receiver_done_on_device) {
             try {recv = scratch.recvbuf.reserve((size_t)tot_r);}
             catch(const std::bad_alloc &) {recv = nullptr;}
-            receiver_ok = recv && gizmo_gpu_copy_from_device_staged(recv, envelope_windows.recv[0],
-                             (size_t)tot_r * sizeof(*recv));
+            if(stage_env_recv_pin) {
+                if(recv) {memcpy(recv, g_forward_mpi_bufs.pin_recv_buf, env_recv_bytes);}
+                receiver_ok = (recv != nullptr);
+            } else {
+                receiver_ok = recv && gizmo_gpu_copy_from_device_staged(recv, envelope_windows.recv[0],
+                                 (size_t)tot_r * sizeof(*recv));
+            }
         }
     }
     if(receiver_ok && !receiver_done_on_device && dense &&
