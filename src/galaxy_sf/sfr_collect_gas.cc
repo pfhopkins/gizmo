@@ -167,7 +167,7 @@ void SscSpecBase::populate_device_context(const neighbor_loop_args& args, Device
 
 void SscSpecBase::cleanup_device_context(const neighbor_loop_args&, DeviceContext& ctx)
 {
-    if(ctx.per_active_local) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(const_cast<SscStarIn *>(ctx.per_active_local)); ctx.per_active_local = nullptr;}
+    if(ctx.per_active_local) {gizmo_gpu_free_shared(const_cast<SscStarIn *>(ctx.per_active_local)); ctx.per_active_local = nullptr;}
 }
 
 void SscCountSpec::apply_active_writeback(const neighbor_loop_args& args, int slot, int, const AccumData& a)

@@ -907,7 +907,7 @@ static char *gpu_grav_replay_slab_acquire(size_t bytes, bool &from_pool_out)
         if(want > GRAV_REPLAY_SLAB_RETAIN_CAP) {want = bytes;}
         if(tu_grav_replay_slab_buf) {
             Kokkos::fence("grav_replay_slab_grow");
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_replay_slab_buf);
+            gizmo_gpu_free_shared(tu_grav_replay_slab_buf);
             tu_grav_replay_slab_buf = NULL;
             tu_grav_replay_slab_cap = 0;
         }
@@ -933,7 +933,7 @@ static void gpu_grav_replay_slab_release(char *slab, bool from_pool)
     if(from_pool) {
         tu_grav_replay_slab_in_use = 0;
     } else {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(slab);
+        gizmo_gpu_free_shared(slab);
     }
 }
 
@@ -956,7 +956,7 @@ extern "C" int gpu_gravtree_hbm_trim_if_idle(void)
 #endif
     if(tu_grav_replay_slab_in_use == 0 && tu_grav_replay_slab_buf != NULL) {
         if(!trimmed) {Kokkos::fence("grav_replay_slab_trim");}
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_replay_slab_buf);
+        gizmo_gpu_free_shared(tu_grav_replay_slab_buf);
         tu_grav_replay_slab_buf = NULL;
         tu_grav_replay_slab_cap = 0;
         trimmed = 1;
@@ -1010,7 +1010,7 @@ extern "C" void gpu_gravtree_tables_release(void)
     }
 #endif
     if(tu_grav_replay_slab_buf) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_replay_slab_buf);
+        gizmo_gpu_free_shared(tu_grav_replay_slab_buf);
         tu_grav_replay_slab_buf = NULL;
         tu_grav_replay_slab_cap = 0;
         tu_grav_replay_slab_in_use = 0;

@@ -3416,7 +3416,7 @@ static void *ngl_shared_pool_acquire(size_t bytes, const char *label)
             if(other_bytes + grow > NGL_SHARED_POOL_MAX_BYTES) {grow = bytes;}
             if(other_bytes + grow <= NGL_SHARED_POOL_MAX_BYTES) {
                 if(g_ngl_shared_pool[idle].ptr) {
-                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_ngl_shared_pool[idle].ptr);
+                    gizmo_gpu_free_shared(g_ngl_shared_pool[idle].ptr);
                     g_ngl_shared_pool[idle].ptr = nullptr;
                     g_ngl_shared_pool[idle].cap = 0;
                 }
@@ -3444,14 +3444,14 @@ static void ngl_shared_pool_release(void *p, bool unfenced)
             }
             g_ngl_shared_pool[s].in_use = 0;
             if(g_ngl_scratch_pool.closed) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);
+                gizmo_gpu_free_shared(p);
                 g_ngl_shared_pool[s].ptr = nullptr;
                 g_ngl_shared_pool[s].cap = 0;
             }
             return;
         }
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);
+    gizmo_gpu_free_shared(p);
 }
 
 static int ngl_shared_pool_trim_if_idle(void)
@@ -3465,7 +3465,7 @@ static int ngl_shared_pool_trim_if_idle(void)
     catch(...) { return 0; }
     for(int s = 0; s < NGL_SHARED_POOL_SLOTS; s++) {
         if(!g_ngl_shared_pool[s].in_use && g_ngl_shared_pool[s].ptr) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_ngl_shared_pool[s].ptr);
+            gizmo_gpu_free_shared(g_ngl_shared_pool[s].ptr);
             g_ngl_shared_pool[s].ptr = nullptr;
             g_ngl_shared_pool[s].cap = 0;
         }

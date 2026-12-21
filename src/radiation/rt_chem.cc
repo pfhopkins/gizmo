@@ -296,7 +296,7 @@ static size_t g_rt_chem_map_cap = 0;
 void rt_chem_gpu_buffers_release(void)
 {
     if(g_rt_chem_map_buf) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_rt_chem_map_buf);
+        gizmo_gpu_free_shared(g_rt_chem_map_buf);
         g_rt_chem_map_buf = NULL;
         g_rt_chem_map_cap = 0;
     }
@@ -404,7 +404,7 @@ void rt_update_chemistry(void)
             if((size_t) N_active > g_rt_chem_map_cap) {
                 Kokkos::fence();
                 if(g_rt_chem_map_buf) {
-                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_rt_chem_map_buf);
+                    gizmo_gpu_free_shared(g_rt_chem_map_buf);
                     g_rt_chem_map_buf = NULL;
                     g_rt_chem_map_cap = 0;
                 }

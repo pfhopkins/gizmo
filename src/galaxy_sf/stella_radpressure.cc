@@ -99,7 +99,7 @@ void StellaRadpSpec::populate_device_context(const neighbor_loop_args& args, Dev
 }
 void StellaRadpSpec::cleanup_device_context(const neighbor_loop_args&, DeviceContext& ctx)
 {
-    if(ctx.per_active_local) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);}
+    if(ctx.per_active_local) {gizmo_gpu_free_shared(ctx.per_active_local);}
     ctx.per_active_local = nullptr;
 }
 void StellaRadpSpec::reset_per_iter_device_context(const neighbor_loop_args_iterative& args, DeviceContext& ctx, int iter_index)

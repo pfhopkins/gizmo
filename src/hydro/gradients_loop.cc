@@ -84,8 +84,8 @@ int metal_exchange_take_touched(const int **list)
 
 void metal_exchange_release_touched(void)
 {
-    if(s_metal_touched_list)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_metal_touched_list);  s_metal_touched_list = nullptr;}
-    if(s_metal_touched_count) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_metal_touched_count); s_metal_touched_count = nullptr;}
+    if(s_metal_touched_list)  {gizmo_gpu_free_shared(s_metal_touched_list);  s_metal_touched_list = nullptr;}
+    if(s_metal_touched_count) {gizmo_gpu_free_shared(s_metal_touched_count); s_metal_touched_count = nullptr;}
 }
 
 /* Mode A: pair counts written to imported ghosts return to their home ranks */

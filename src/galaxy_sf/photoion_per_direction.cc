@@ -68,7 +68,7 @@ void photoion_per_direction_gpu_release(void)
 {
     if(g_pi_src_uvm) {
         try { Kokkos::DefaultExecutionSpace().fence("photoion_src_release"); } catch(...) {}
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_pi_src_uvm);
+        gizmo_gpu_free_shared(g_pi_src_uvm);
         g_pi_src_uvm = nullptr;
         g_pi_src_uvm_cap = 0;
     }
@@ -95,7 +95,7 @@ void PiHistSpec::populate_device_context(const neighbor_loop_args& args, DeviceC
                     "photoion_per_direction: grow recovery fence failed",
                     __FILE__, __LINE__, __FUNCTION__);
             }
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_pi_src_uvm);
+            gizmo_gpu_free_shared(g_pi_src_uvm);
             g_pi_src_uvm = nullptr;
             g_pi_src_uvm_cap = 0;
             want = need;
@@ -105,12 +105,12 @@ void PiHistSpec::populate_device_context(const neighbor_loop_args& args, DeviceC
         if(g_pi_src_uvm) {
             try { Kokkos::DefaultExecutionSpace().fence("photoion_src_grow"); }
             catch(...) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(uvm);
+                gizmo_gpu_free_shared(uvm);
                 gizmo_fatal_hard_exit_reviewed(90009003,
                     "photoion_per_direction: grow fence failed",
                     __FILE__, __LINE__, __FUNCTION__);
             }
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_pi_src_uvm);
+            gizmo_gpu_free_shared(g_pi_src_uvm);
         }
         g_pi_src_uvm = uvm;
         g_pi_src_uvm_cap = want;

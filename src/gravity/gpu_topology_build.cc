@@ -1903,7 +1903,7 @@ extern "C" void gpu_topology_build_release_leaf_chain(void)
 {
 #if TREE_LEAF_BUCKET_SIZE > 1
     if(g_leaf_chain) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_leaf_chain);
+        gizmo_gpu_free_shared(g_leaf_chain);
         g_leaf_chain = NULL;
     }
     g_leaf_chain_cap   = 0;

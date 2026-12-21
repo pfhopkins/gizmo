@@ -41,7 +41,7 @@ static size_t g_cbe_coll_map_cap = 0;
 void cbe_collisions_gpu_buffers_release(void)
 {
     if(g_cbe_coll_map_buf) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cbe_coll_map_buf);
+        gizmo_gpu_free_shared(g_cbe_coll_map_buf);
         g_cbe_coll_map_buf = NULL;
         g_cbe_coll_map_cap = 0;
     }
@@ -145,7 +145,7 @@ void cbe_collision_parent_routine(void)
         if((size_t) n_act > g_cbe_coll_map_cap) {
             Kokkos::fence();
             if(g_cbe_coll_map_buf) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cbe_coll_map_buf);
+                gizmo_gpu_free_shared(g_cbe_coll_map_buf);
                 g_cbe_coll_map_buf = NULL;
                 g_cbe_coll_map_cap = 0;
             }

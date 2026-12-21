@@ -398,7 +398,7 @@ static int *grain_drag_ensure_map_buf(size_t need)
     if(need > g_grain_drag_map_cap) {
         Kokkos::fence();
         if(g_grain_drag_map_buf) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_grain_drag_map_buf);
+            gizmo_gpu_free_shared(g_grain_drag_map_buf);
             g_grain_drag_map_buf = NULL;
             g_grain_drag_map_cap = 0;
         }
@@ -414,7 +414,7 @@ static int *grain_drag_ensure_map_buf(size_t need)
 void grain_drag_gpu_buffers_release(void)
 {
     if(g_grain_drag_map_buf) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_grain_drag_map_buf);
+        gizmo_gpu_free_shared(g_grain_drag_map_buf);
         g_grain_drag_map_buf = NULL;
         g_grain_drag_map_cap = 0;
     }

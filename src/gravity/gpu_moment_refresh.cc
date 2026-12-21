@@ -1095,7 +1095,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
             int *wdst = wsrc ? (int *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("mr_queue_warmup_dst", warmup_bytes) : NULL;
             if(!wsrc || !wdst) {
                 if(wdst) {gizmo_gpu_free_shared(wdst);}
-                if(wsrc) {Kokkos::kokkos_free<MrMemSpace>(wsrc);}
+                if(wsrc) {mr_free<MrMemSpace>(wsrc);}
                 printf("gpu_moment_refresh: queue warmup alloc failed\n");
                 endrun(913306);
                 return 1;

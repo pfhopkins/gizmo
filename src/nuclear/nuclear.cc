@@ -193,7 +193,7 @@ void nuclear_gpu_buffers_release(void)
 {
 #if !defined(CHIMES) && (!defined(NUCLEAR_NETWORK_SOLVER) || (NUCLEAR_NETWORK_SOLVER == 0))
     if (g_nuclear_map_buf) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nuclear_map_buf);
+        gizmo_gpu_free_shared(g_nuclear_map_buf);
         g_nuclear_map_buf = NULL;
         g_nuclear_map_cap = 0;
     }
@@ -285,7 +285,7 @@ void nuclear_parent_routine(void)
         if ((size_t) N_active > g_nuclear_map_cap) {
             Kokkos::fence();
             if (g_nuclear_map_buf) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nuclear_map_buf);
+                gizmo_gpu_free_shared(g_nuclear_map_buf);
                 g_nuclear_map_buf = NULL;
                 g_nuclear_map_cap = 0;
             }
