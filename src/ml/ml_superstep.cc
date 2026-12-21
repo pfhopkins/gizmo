@@ -11022,13 +11022,14 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     ok = 0;
                 }
                 ss_clear_recovery_cohort(&g_ss_ctx);
-                /* P0-3: exterior gas hydro kick + Layer-A shock reach causes veto even when gravity-only passes 11*R_cut */
-                const double R_cut_t = 1.0, d0_t = 15.0, df_t = 0.5, a_hyd_t = 10.0, vs_t = 12.0;
+                /* P0-3: exterior gas hydro kick AND Layer-A shock reach independently veto when grav-only passes */
+                const double R_cut_t = 1.0, d0_t = 15.0, df_t = 0.5, a_hyd_t = 20.0, vs_t = 30.0;
                 const double reach_grav_only = 0.5;
                 const double reach_with_hyd  = reach_grav_only + a_hyd_t * df_t * df_t;
                 const double r_iso_t = (R_cut_t + 0.1) + ml_ss_mp::multi_drift_radius_bound(0.2, 0.0, df_t, 5.0, true) + vs_t * df_t;
                 if(!(d0_t - reach_grav_only >= 11.0 * R_cut_t &&
-                     d0_t - reach_with_hyd  <  std::max(11.0 * R_cut_t, r_iso_t))) {
+                     d0_t - reach_with_hyd  <  11.0 * R_cut_t &&
+                     d0_t - reach_grav_only <  std::max(11.0 * R_cut_t, r_iso_t))) {
                     ok = 0;
                 }
                 if(ML_SS_MAX_EXACT_SELFGRAV_COHORT <= 0 || ML_SS_MAX_EXACT_SELFGRAV_COHORT > 65536) {ok = 0;}
