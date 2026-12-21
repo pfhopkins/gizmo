@@ -2027,6 +2027,8 @@ struct MlSsLiveCtx
     double                   open_a_com[3] = {0.0, 0.0, 0.0};
     double                   open_a_cap_glob = 0.0;
     double                   open_a_rel_cap  = 0.0;
+    double                   open_m_ext_all  = 0.0;
+    double                   open_a_ext_cap  = 0.0;
     double                   open_g_mono_cut = 1.0;
     /* Unified reaction-advanced COM ledger (Mode B exact paired kicks) */
     MlBoundaryExchangeLedger ledger{};
@@ -4863,11 +4865,15 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
     int loc_inconclusive = 0;
     const int max_nodes = is_recovery_exact ? (1 << 29) : std::max(256, 8 * std::max(1, n_act_loc));
     int visited = 0;
-    if(Nodes && Extnodes && All.MaxPart > 0) {
-        int no = All.MaxPart; /* root node */
+    if(Nodes && Extnodes && All.TreeNodeIndexBase > 0 && MaxNodes > 0) {
+        const int t_slots   = All.TreeParticleSlots;
+        const int t_base    = All.TreeNodeIndexBase;
+        const int t_loc_end = t_base + std::min(Numnodestree, MaxNodes);
+        const int t_for_end = t_base + MaxNodes + MaxForeignNodes;
+        int no = t_base; /* canonical root node */
         while(no >= 0) {
-            if(no < All.MaxPart) {
-                /* Leaf particle */
+            if(no < t_slots) {
+                /* Local leaf particle */
                 const int j = no;
                 no = Nextnode[no];
                 if(j < NumPart && P[j].Mass > 0.0 && !is_member_i(j) &&
@@ -4882,7 +4888,11 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
                     const double r = sqrt(dx*dx + dy*dy + dz*dz);
                     if(r - hj < loc_r_ext_min) {loc_r_ext_min = r - hj;}
                 }
-            } else if(no < All.TreeNodeIndexBase + MaxNodes) {
+            } else if(no < t_base) {
+                /* Malformed index gap [TreeParticleSlots, TreeNodeIndexBase) -> fail closed */
+                loc_inconclusive = 1;
+                break;
+            } else if(no < t_loc_end) {
                 visited++;
                 if(!is_recovery_exact && visited > max_nodes) {
                     loc_inconclusive = 1;
@@ -4908,9 +4918,12 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
                 } else {
                     no = nd->u.d.nextnode;
                 }
+            } else if(no < t_for_end) {
+                /* Foreign node (owned & checked on its home rank!) -> skip subtree */
+                no = Nodes[no].u.d.sibling;
             } else {
-                /* Pseudo-particle / foreign node: skip (owned & checked on its home rank!) */
-                no = Nextnode[no - MaxNodes];
+                /* Pseudo-particle (owned & checked on its home rank!) -> advance via canonical pseudo link */
+                no = Nextnode[t_slots + (no - t_for_end)];
             }
         }
     } else {
@@ -5571,6 +5584,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         const double a_ext_cap = (glob_bad_soft == 0) ? glob_a_ext_sum : 0.0;
         glob_m_ext_all = glob_m_ext;
         a_ext_cap_all  = a_ext_cap;
+        g_ss_ctx.open_m_ext_all = glob_m_ext;
+        g_ss_ctx.open_a_ext_cap = a_ext_cap;
         a_cap_glob = a_ext_cap + All.G * m_core / (R_CUT * R_CUT + eps_core * eps_core);
         const double r_bar_sq = (10.0 * R_CUT) * (10.0 * R_CUT) + eps_core * eps_core;
         g_ss_ctx.open_a_rel_cap = a_ext_cap + All.G * (m_core + glob_m_ext) / r_bar_sq;
@@ -5679,6 +5694,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     for(int b = max_target_bin; b > glob_min_in_bin; b--) {
         if(!TimeBinActive[b]) {continue;}
         const integertime ts = GET_INTEGERTIME_FROM_TIMEBIN(b);
+        const double dt_try = (double)ts * All.Timebase_interval;
+        if(All.MaxSizeTimestep > 0.0 && dt_try > All.MaxSizeTimestep * (1.0 + 1.0e-9)) {continue;}
         if(ts > 0 && All.Ti_Current + ts < ti_cap) {
             b_cut = b;
             break;
@@ -6415,6 +6432,7 @@ static bool ss_reresolve_modeb_cohort_collective(const std::vector<MlParticleKey
 static bool ss_gated_recovery_tree_rebuild(void)
 {
     set_softenings();
+    gizmo_full_drift_invalidate();
     gizmo_full_drift_to(All.Ti_Current);
     int st_loc = force_treebuild_gravity();
     int st_glob = 0;
@@ -6711,10 +6729,31 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             }
 #endif
         }
+        /* Per-particle exact symmetric softening cap: |a_grav_ext(j)| <= min(sum_k 4*G*m_k/h_k^2, 4*G*M_ext/h_j^2) */
+        const double hj_soft = ForceSoftening_KernelRadius(j);
+        const double a_ext_j = (hj_soft > 1.0e-12 && std::isfinite(hj_soft) && g_ss_ctx.open_m_ext_all > 0.0)
+                             ? std::min(g_ss_ctx.open_a_ext_cap, 4.0 * All.G * g_ss_ctx.open_m_ext_all / (hj_soft * hj_soft))
+                             : g_ss_ctx.open_a_ext_cap;
+        const double r_bar_sq_t2 = (10.0 * g_ss_ctx.open_r_cut) * (10.0 * g_ss_ctx.open_r_cut)
+                                 + g_ss_ctx.open_eps_core * g_ss_ctx.open_eps_core;
+        const double a_rel_j = a_ext_j + All.G * (g_ss_ctx.open_m_core + g_ss_ctx.open_m_ext_all) / r_bar_sq_t2;
         const double d_min_j = ml_ss_tier2_eval_particle_bound(
             r_rel, v_ext, dv_ext_close, vc_pre, vc_post, dil_j, dil_on,
-            dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap, dt_pre_j, glob_h_open_max);
+            dt_rem, All.G * g_ss_ctx.open_m_core, a_rel_j, dt_pre_j, glob_h_open_max);
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
+        if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
+            const double h_j  = (double)P[j].KernelRadius;
+            const double dv_j = std::max(0.0, (double)P[j].Particle_DivVel);
+            const double cs_j = (double)CellP[j].effective_soundspeed();
+            const double vs_j = std::max(4.0 * cs_j, 2.0 * fabs((double)CellP[j].MaxSignalVel));
+            const double h_j_bnd = ml_ss_mp::multi_drift_radius_bound(
+                h_j, dv_j, dt_rem, (double)All.MaxKernelRadius, /*divv_certified_const=*/true);
+            const double r_iso_j = (g_ss_ctx.open_r_cut + g_ss_ctx.open_h_core_max) + h_j_bnd + vs_j * dt_rem;
+            if(r < r_iso_j || d_min_j < r_iso_j) {
+                if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
+                loc_min_d = std::min(loc_min_d, 0.5 * g_ss_ctx.open_r_cut);
+            }
+        }
     }
 
     double glob_min_d = 1.0e30, glob_min_pred = 1.0e30, glob_tide = 0.0;
@@ -6722,12 +6761,7 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     MPI_Allreduce(&loc_min_pred, &glob_min_pred, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
     MPI_Allreduce(&loc_tide,     &glob_tide,     1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
-    const double r_iso_t2 = g_ss_ctx.window_has_gas
-        ? (g_ss_ctx.open_r_cut + (g_ss_ctx.open_h_core_max + g_ss_ctx.open_h_ext_max)
-           * exp(std::min(20.0, g_ss_ctx.open_gamma_h * dt_rem))
-           + g_ss_ctx.open_v_shock_cap * dt_rem)
-        : 0.0;
-    const double sep_floor_t2 = std::max(11.0 * g_ss_ctx.open_r_cut, r_iso_t2);
+    const double sep_floor_t2 = 11.0 * g_ss_ctx.open_r_cut;
     const bool tier2_violated = (glob_min_d < sep_floor_t2) ||
                                 (glob_min_pred < sep_floor_t2) ||
                                 (glob_tide >= 0.01 * g_ss_ctx.open_g_mono_cut);
