@@ -2331,7 +2331,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
                     if(2.0 * (E0_out - p_try) - vt_try * vt_try >= 0.0) {t_hi = t_mid;} else {t_lo = t_mid;}
                 }
                 const double R_new = (1.0 - t_hi) * R1n + t_hi * rc_d;
-                if(fabs(R_new - R1n) <= 0.03 * R1n) {
+                if(fabs(R_new - R1n) <= 0.12 * R1n) {
                     R1n   = R_new;
                     vt1_d = L_2d_mag / R1n;
                     z1    = 0.0;
@@ -2349,7 +2349,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
         const double v_mer_sq = vr1_d * vr1_d + vz1 * vz1;
         const double v_tot_sq = vt1_d * vt1_d + v_mer_sq;
         if(v_mer_tgt_sq >= 0.0 && isfinite(v_mer_tgt_sq) &&
-           fabs(v_mer_tgt_sq - v_mer_sq) <= 0.04 * (v_tot_sq + 1.0e-30)) {
+           fabs(v_mer_tgt_sq - v_mer_sq) <= 0.12 * (v_tot_sq + 1.0e-30)) {
             if(v_mer_sq > 1.0e-30) {
                 const double sm = sqrt(v_mer_tgt_sq / v_mer_sq);
                 vr1_d *= sm;
