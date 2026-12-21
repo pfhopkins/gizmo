@@ -65,6 +65,9 @@ extern int  transport_restore_tier1_pack_device(const int *, char *, int, size_t
 extern int  transport_restore_tier1_unpack_device(const int *, const char *, int, size_t, const int *, int);
 extern int  transport_restore_tier2_pack_device(const int *, char *, int, size_t);
 extern int  transport_restore_tier2_unpack_device(const int *, const char *, int, size_t, const int *, int);
+#elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
+extern int  transport_restore_full_pack_device(const int *, char *, int, size_t);
+extern int  transport_restore_full_unpack_device(const int *, const char *, int, size_t, const int *, int);
 #endif
 extern int  transport_substep_generic_ghost_pack_device(const int *, char *, int, size_t);
 extern int  transport_substep_generic_ghost_unpack_device(const int *, const char *, int, size_t, const int *, int);
@@ -272,6 +275,25 @@ static int transport_restore_inactive_filter(int slot, const void *vctx)
     const int tb = P[slot].TimeBin;
     if(tb < 0 || tb >= TIMEBINS) {return 0;}
     return !TimeBinActive[tb] ? 1 : 0;
+}
+#elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
+static size_t transport_restore_full_bytes(void)
+{
+    return sizeof(struct transport_restore_full_payload);
+}
+
+static void transport_restore_full_pack(int index, char *dst)
+{
+    struct transport_restore_full_payload rec;
+    transport_restore_full_pack_one(P, CellP, N_gas, index, rec);
+    memcpy(dst, &rec, sizeof(rec));
+}
+
+static void transport_restore_full_unpack(int index, const char *src)
+{
+    struct transport_restore_full_payload rec;
+    memcpy(&rec, src, sizeof(rec));
+    transport_restore_full_unpack_one(P, CellP, All.MaxPartGas, All.Ti_Current, index, rec);
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 
@@ -542,6 +564,21 @@ static int transport_subcycle_reuse_kept_topology(void)
                 if(all_ok && flags[has_halo]) {g_substep_ghosts_compact_only = 1;}
             }
         }
+    }
+#elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
+    if(all_ok && g_kept_topology.parked) {
+        static struct ghost_compact_record restore_full = {
+            transport_restore_full_bytes(), transport_restore_full_pack, transport_restore_full_unpack,
+            NULL, NULL,
+            transport_restore_full_pack_device, transport_restore_full_unpack_device
+        };
+        const double t1_full_t0 = my_second();
+        const int t1_full_rc = ghost_refresh_values_compact_restore(&restore_full);
+        g_tsub_reuse_diag.t1 += timediff(t1_full_t0, my_second());
+        if(t1_full_rc != GHOST_REFRESH_OK) {all_ok = 0;}
+        /* Certified full-consumer restore for audited MFM CR/MG/gradient-refresh builds:
+         * all ghost fields consumed by FIRST, LATER, and gradient refresh are populated. */
+        g_substep_ghosts_compact_only = 0;
     }
 #else
     if(all_ok && g_kept_topology.parked
