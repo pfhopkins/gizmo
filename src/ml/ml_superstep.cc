@@ -7104,12 +7104,13 @@ void ml_superstep_before_opening_kick(void)
 #endif
 }
 
-#ifndef GIZMO_ML_STANDALONE_TEST
-/* Forward declaration of multi-rank key remap helper used by gated recovery repair. */
+/* Forward declaration of multi-rank key remap helper used by gated recovery repair & unit tests. */
 static void ml_ss_remap_closing_suppression_collective(MPI_Comm comm,
                                                        const MlParticleKey *local_keys,
-                                                       int n_local);
+                                                       int n_local,
+                                                       const uint8_t *local_is_gas = nullptr);
 
+#ifndef GIZMO_ML_STANDALONE_TEST
 /* Re-resolve Mode B mask + member_indices collectively by stable MlParticleKey after repair/decomp.
  * Returns false if cohort count or mass fails exact verification (fail-closed!). */
 static bool ss_reresolve_modeb_cohort_collective(const std::vector<MlParticleKey> &local_cohort_keys,
@@ -8281,7 +8282,7 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
 static void ml_ss_remap_closing_suppression_collective(MPI_Comm comm,
                                                        const MlParticleKey *local_keys,
                                                        int n_local,
-                                                       const uint8_t *local_is_gas = nullptr)
+                                                       const uint8_t *local_is_gas)
 {
     if(!g_ss_ctx.has_closing_supp_global) {return;}
     int n_tasks = 1;
