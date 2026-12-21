@@ -1033,20 +1033,22 @@ static double ml_ss_native_pair_pot_dev(double r2, double hi, double hj, int ti,
  * density() calls occur during dt (single-step Tier-1 or b_min_ext_gas >= b_cut), falling back to
  * the conservative support ceiling max(h_ext_max, max_h) whenever exterior divergence is uncertified! */
 static inline double ss_layer_a_gas_iso_radius(double r_cut, double h_core_max, double h_ext_max,
-                                               double gamma_h, double v_shock_cap, double dt_win,
+                                               double gamma_h_core, double gamma_h_ext,
+                                               double v_shock_cap, double dt_win,
                                                double max_h, bool ext_divv_certified,
                                                int max_core_drifts = 0)
 {
-    const double dv_glob = (gamma_h > 0.0 && std::isfinite(gamma_h)) ? (3.0 * gamma_h) : 0.0;
+    const double dv_core = (gamma_h_core > 0.0 && std::isfinite(gamma_h_core)) ? (3.0 * gamma_h_core) : 0.0;
+    const double dv_ext  = (gamma_h_ext  > 0.0 && std::isfinite(gamma_h_ext))  ? (3.0 * gamma_h_ext)  : 0.0;
     double h_core_bnd = ml_ss_mp::multi_drift_radius_bound(
-        h_core_max, dv_glob, dt_win, max_h, /*divv_certified_const=*/true);
+        h_core_max, dv_core, dt_win, max_h, /*divv_certified_const=*/true);
     if(max_core_drifts > 0 && h_core_max >= 0.0 && std::isfinite(h_core_max)) {
         /* Exact native per-drift clamp: each lazy drift scales h by at most exp(+0.1) (timestep_functions.h:330) */
         const double h_step_cap = std::min(max_h, h_core_max * exp(0.1 * (double)max_core_drifts));
         if(std::isfinite(h_step_cap) && h_step_cap < h_core_bnd) {h_core_bnd = h_step_cap;}
     }
     double h_ext_bnd = ml_ss_mp::multi_drift_radius_bound(
-        h_ext_max, dv_glob, dt_win, max_h, ext_divv_certified);
+        h_ext_max, dv_ext, dt_win, max_h, ext_divv_certified);
     if(ext_divv_certified && max_core_drifts == 1 && h_ext_max >= 0.0 && std::isfinite(h_ext_max)) {
         const double h_ext_1 = std::min(max_h, h_ext_max * exp(0.1));
         if(std::isfinite(h_ext_1) && h_ext_1 < h_ext_bnd) {h_ext_bnd = h_ext_1;}
@@ -3053,10 +3055,11 @@ struct MlSsLiveCtx
     int                      open_mem_drift_count = 0; /* exact count of distinct syncs since t_0 */
     int64_t                  open_last_sync_ti    = 0;
     double                   open_cert_center[3] = {0.0, 0.0, 0.0};
-    double                   open_h_core_max = 0.0;
-    double                   open_h_ext_max  = 0.0;
-    double                   open_gamma_h    = 0.0;
-    double                   open_v_shock_cap = 0.0;
+    double                   open_h_core_max    = 0.0;
+    double                   open_h_ext_max     = 0.0;
+    double                   open_gamma_h_core  = 0.0;
+    double                   open_gamma_h_ext   = 0.0;
+    double                   open_v_shock_cap   = 0.0;
     double                   open_u_ref      = 1.0;
     double                   open_v_circ_ref = 1.0;
     double                   open_m_core_expected = 0.0;
@@ -7702,7 +7705,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* Stage 4.1 Positive Multiphysics Admission Whitelist (extends Epoch 3 Mode B predicate
          * ONLY for certified Regime M1 fixed-mass ideal-gas MFM + adiabatic/COOL_DISK_BETA!). */
         int loc_has_gas_in = 0, loc_any_wakeup = (NeedToWakeupParticles != 0) ? 1 : 0;
-        double loc_h_core_max = 0.0, loc_h_ext_max = 0.0, loc_gamma_h = 0.0, loc_v_shock = 0.0;
+        double loc_h_core_max = 0.0, loc_h_ext_max = 0.0, loc_gamma_h_core = 0.0, loc_gamma_h_ext = 0.0, loc_v_shock = 0.0;
         if(glob_any_gas) {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
@@ -7716,12 +7719,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                         loc_has_gas_in = 1;
                         if((double)P[i].KernelRadius > loc_h_core_max) {loc_h_core_max = (double)P[i].KernelRadius;}
                         const double gh = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
-                        if(gh > loc_gamma_h) {loc_gamma_h = gh;}
+                        if(gh > loc_gamma_h_core) {loc_gamma_h_core = gh;}
                     }
                 } else if(P[i].Type == 0) {
                     if((double)P[i].KernelRadius > loc_h_ext_max) {loc_h_ext_max = (double)P[i].KernelRadius;}
                     const double gh = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
-                    if(gh > loc_gamma_h) {loc_gamma_h = gh;}
+                    if(gh > loc_gamma_h_ext) {loc_gamma_h_ext = gh;}
                     const double cs_j = (double)CellP[i].effective_soundspeed();
                     const double vs_j = std::max(4.0 * cs_j, 2.0 * fabs((double)CellP[i].MaxSignalVel));
                     if(vs_j > loc_v_shock) {loc_v_shock = vs_j;}
@@ -7729,23 +7732,25 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
         }
         int glob_has_gas_in = 0, glob_any_wakeup = 0;
-        double glob_h_core_max = 0.0, glob_h_ext_max = 0.0, glob_gamma_h = 0.0, glob_v_shock = 0.0;
-        MPI_Allreduce(&loc_has_gas_in,  &glob_has_gas_in,  1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_any_wakeup,  &glob_any_wakeup,  1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_h_core_max,  &glob_h_core_max,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_h_ext_max,   &glob_h_ext_max,   1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_gamma_h,     &glob_gamma_h,     1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_v_shock,     &glob_v_shock,     1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        double glob_h_core_max = 0.0, glob_h_ext_max = 0.0, glob_gamma_h_core = 0.0, glob_gamma_h_ext = 0.0, glob_v_shock = 0.0;
+        MPI_Allreduce(&loc_has_gas_in,   &glob_has_gas_in,   1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_any_wakeup,   &glob_any_wakeup,   1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_h_core_max,   &glob_h_core_max,   1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_h_ext_max,    &glob_h_ext_max,    1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_gamma_h_core, &glob_gamma_h_core, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_gamma_h_ext,  &glob_gamma_h_ext,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_v_shock,      &glob_v_shock,      1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
         ml_ss_mp::Stage41ConfigFlags s41_cfg = ml_ss_mp::stage41_compile_flags();
         s41_cfg.comoving   = (All.ComovingIntegrationOn != 0);
         s41_cfg.any_wakeup = (glob_any_wakeup != 0);
         const bool gas_stage41_ok = (glob_any_gas == 0) || ml_ss_mp::stage41_admission_allowed(s41_cfg);
-        g_ss_ctx.has_gas_core     = glob_has_gas_in;
-        g_ss_ctx.open_h_core_max  = glob_h_core_max;
-        g_ss_ctx.open_h_ext_max   = glob_h_ext_max;
-        g_ss_ctx.open_gamma_h     = glob_gamma_h;
-        g_ss_ctx.open_v_shock_cap = glob_v_shock;
+        g_ss_ctx.has_gas_core      = glob_has_gas_in;
+        g_ss_ctx.open_h_core_max   = glob_h_core_max;
+        g_ss_ctx.open_h_ext_max    = glob_h_ext_max;
+        g_ss_ctx.open_gamma_h_core = glob_gamma_h_core;
+        g_ss_ctx.open_gamma_h_ext  = glob_gamma_h_ext;
+        g_ss_ctx.open_v_shock_cap  = glob_v_shock;
 
 #if !defined(PERIODIC) && !(defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC)) && \
     !defined(PMGRID) && !defined(GRAVITY_ANALYTIC) && !defined(HERMITE_INTEGRATION) && \
@@ -7807,7 +7812,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                  ? (1 << (b_cut - glob_min_ext_bin)) : 1;
         const double r_iso_adm = ss_layer_a_gas_iso_radius(
             R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
-            g_ss_ctx.open_gamma_h, g_ss_ctx.open_v_shock_cap, dt_phys,
+            g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, dt_phys,
             (double)All.MaxKernelRadius, ext_divv_cert_adm, max_drifts_adm);
         int loc_gas_adm_bad = 0, glob_gas_adm_bad = 0;
         for(int i = 0; i < NumPart; i++) {
@@ -7992,7 +7997,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 /* P0-2: Collective Layer-A swept isolation envelope on single opening drift [t0, ti_next_ext] */
                 const double r_iso_t1o = ss_layer_a_gas_iso_radius(
                     R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
-                    g_ss_ctx.open_gamma_h, g_ss_ctx.open_v_shock_cap, df_i,
+                    g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, df_i,
                     (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
                 if(r_iso_t1o > sep_floor_i) {sep_floor_i = r_iso_t1o;}
             }
@@ -8408,7 +8413,7 @@ void ml_superstep_before_opening_kick(void)
     /* Pass 1: global max exterior drift displacement max_m |dx_m| + live collective Layer-A gas bounds (P0-2/P0-3)! */
     double loc_max_ext_disp = 0.0;
     double loc_t1_h_ext = g_ss_ctx.open_h_ext_max;
-    double loc_t1_gam_h = g_ss_ctx.open_gamma_h;
+    double loc_t1_gam_h = g_ss_ctx.open_gamma_h_ext;
     double loc_t1_vshk  = g_ss_ctx.open_v_shock_cap;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {continue;}
@@ -8511,7 +8516,7 @@ void ml_superstep_before_opening_kick(void)
             /* P0-2: Collective Layer-A swept isolation envelope over single drift [t_k, ti_next] */
             const double r_iso_j = ss_layer_a_gas_iso_radius(
                 g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, glob_t1_h_ext,
-                glob_t1_gam_h, glob_t1_vshk, df_j,
+                g_ss_ctx.open_gamma_h_core, glob_t1_gam_h, glob_t1_vshk, df_j,
                 (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
             if(r_iso_j > sep_floor_j) {sep_floor_j = r_iso_j;}
         }
@@ -9250,9 +9255,10 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     /* P0-2: Collective Layer-A swept isolation envelope at Tier-2 over remaining window dt_rem!
      * Applied strictly to exterior gas cells (loc_min_d_gas, loc_min_pred_gas), matching Admission & Tier-1! */
     int loc_t2_gas_bad = 0;
+    double r_iso_t2_diag = 0.0;
     if(g_ss_ctx.window_has_gas) {
         double loc_t2_h_ext = g_ss_ctx.open_h_ext_max;
-        double loc_t2_gam_h = g_ss_ctx.open_gamma_h;
+        double loc_t2_gam_h = g_ss_ctx.open_gamma_h_ext;
         double loc_t2_vshk  = g_ss_ctx.open_v_shock_cap;
         int64_t loc_ext_gas_next = g_ss_ctx.open_ti_end;
         for(int j = 0; j < NumPart; j++) {
@@ -9279,16 +9285,21 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         const int max_drifts_t2 = (dt_rem > 0.0 && g_ss_ctx.open_dt_phys > 0.0) ? 8 : 1;
         const double r_iso_t2 = ss_layer_a_gas_iso_radius(
             g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, glob_g3[0],
-            glob_g3[1], glob_g3[2], dt_rem, (double)All.MaxKernelRadius, ext_divv_cert_t2, max_drifts_t2);
+            g_ss_ctx.open_gamma_h_core, glob_g3[1], glob_g3[2], dt_rem,
+            (double)All.MaxKernelRadius, ext_divv_cert_t2, max_drifts_t2);
+        r_iso_t2_diag = r_iso_t2;
         if(loc_min_d_gas < r_iso_t2 || loc_min_pred_gas < r_iso_t2) {loc_t2_gas_bad = 1;}
     }
 
     double glob_min_d = 1.0e30, glob_min_pred = 1.0e30, glob_tide = 0.0;
+    double glob_min_d_gas = 1.0e30, glob_min_pred_gas = 1.0e30;
     int glob_t2_gas_bad = 0;
-    MPI_Allreduce(&loc_min_d,      &glob_min_d,      1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_min_pred,   &glob_min_pred,   1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_tide,       &glob_tide,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_t2_gas_bad, &glob_t2_gas_bad, 1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_min_d,        &glob_min_d,        1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_min_pred,     &glob_min_pred,     1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_min_d_gas,    &glob_min_d_gas,    1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_min_pred_gas, &glob_min_pred_gas, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_tide,         &glob_tide,         1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_t2_gas_bad,   &glob_t2_gas_bad,   1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
 
     const double sep_floor_t2 = 11.0 * g_ss_ctx.open_r_cut;
     const bool tier2_violated = (glob_min_d < sep_floor_t2) ||
@@ -9300,9 +9311,10 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         g_ss_ctx.stat_tier2_interrupts++;
         g_ss_ctx.ood_retrain_needed = 1;
         if(ThisTask == 0) {
-            printf("ML_SUPERSTEP TIER2_INTERRUPT ti=%lld min_d_now=%.3f min_d_pred=%.3f R_cut=%.3f tide/g=%.3e\n",
+            printf("ML_SUPERSTEP TIER2_INTERRUPT ti=%lld min_d_now=%.3f min_d_pred=%.3f R_cut=%.3f tide/g=%.3e gas_bad=%d r_iso=%.3f min_dg=%.3f min_pg=%.3f\n",
                    (long long)All.Ti_Current, glob_min_d, glob_min_pred, g_ss_ctx.open_r_cut,
-                   glob_tide / (g_ss_ctx.open_g_mono_cut + 1.0e-30));
+                   glob_tide / (g_ss_ctx.open_g_mono_cut + 1.0e-30), glob_t2_gas_bad,
+                   r_iso_t2_diag, glob_min_d_gas, glob_min_pred_gas);
             fflush(stdout);
         }
         if(g_ss_ctx.window_has_gas) {
@@ -11285,12 +11297,14 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                 const double R_cut_t = 1.0, d0_t = 15.0, df_t = 0.5, a_hyd_t = 20.0, vs_t = 30.0;
                 const double reach_grav_only = 0.5;
                 const double reach_with_hyd  = reach_grav_only + a_hyd_t * df_t * df_t;
-                const double r_iso_cert   = ss_layer_a_gas_iso_radius(R_cut_t, 0.2, 0.3, 0.2, vs_t, df_t, 5.0, true);
-                const double r_iso_uncert = ss_layer_a_gas_iso_radius(R_cut_t, 0.2, 0.3, 0.2, 1.0,  df_t, 5.0, false);
+                const double r_iso_cert   = ss_layer_a_gas_iso_radius(R_cut_t, 0.2, 0.3, 0.2, 0.2, vs_t, df_t, 5.0, true);
+                const double r_iso_uncert = ss_layer_a_gas_iso_radius(R_cut_t, 0.2, 0.3, 0.2, 0.2, 1.0,  df_t, 5.0, false);
+                const double r_iso_sep    = ss_layer_a_gas_iso_radius(R_cut_t, 0.2, 0.3, 50.0, 0.01, 1.0, df_t, 5.0, true, 1);
                 if(!(d0_t - reach_grav_only >= 11.0 * R_cut_t &&
                      d0_t - reach_with_hyd  <  11.0 * R_cut_t &&
                      d0_t - reach_grav_only <  std::max(11.0 * R_cut_t, r_iso_cert) &&
-                     r_iso_uncert >= R_cut_t + 0.2 + 5.0 + 0.5)) {
+                     r_iso_uncert >= R_cut_t + 0.2 + 5.0 + 0.5 &&
+                     r_iso_sep < R_cut_t + 0.3 + 0.4 + 0.6)) {
                     ok = 0;
                 }
                 if(ML_SS_MAX_EXACT_SELFGRAV_COHORT <= 0 || ML_SS_MAX_EXACT_SELFGRAV_COHORT > 65536) {ok = 0;}
