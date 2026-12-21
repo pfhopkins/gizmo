@@ -497,8 +497,24 @@ static inline bool project_collective_conservation_core(
     const double E_tgt   = E0 + glob_e[6] + e_work_target;
     const double dE_res  = E_tgt - E1;
     const double E0_abs  = fabs(E0);
-    if(fabs(dE_res) / (E0_abs + 1.0e-30) > 0.02) {return false;}
-    return project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm);
+    int rank_diag = 0;
+    MPI_Comm_rank(comm, &rank_diag);
+    if(fabs(dE_res) / (E0_abs + 1.0e-30) > 0.02) {
+        if(rank_diag == 0) {
+            printf("ML_SS_PROJ_FAIL reason=dE_E0 dE_res=%.4e E0=%.4e rel=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e\n",
+                   dE_res, E0, fabs(dE_res) / (E0_abs + 1.0e-30),
+                   glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target);
+            fflush(stdout);
+        }
+        return false;
+    }
+    const bool ok_slack = project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm);
+    if(!ok_slack && rank_diag == 0) {
+        printf("ML_SS_PROJ_FAIL reason=slack dE_res=%.4e E0=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e u_min=%.4e\n",
+               dE_res, E0, glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target, u_min);
+        fflush(stdout);
+    }
+    return ok_slack;
 }
 
 /* ============================================================================
@@ -876,10 +892,10 @@ static inline bool self_test_all(MPI_Comm comm)
                    z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.001, comm)) {ok = 0;}
             /* Signed |E0| test: T0=2.0, W0=-2.2, U0=0.4 -> E0=+0.2 (|E0|=0.2, sum=4.6); dE_res=-0.01 (5% of |E0|, 0.2% of sum) -> VETO! */
             const double w_sgn[2] = {-1.1, -1.1}, u_sgn0[2] = {0.2, 0.2};
-            double v_sgn1[2][3] = {{0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}};
+            double v_sgn1[2][3] = {{0.0, 1.4142135623730951, 0.0}, {0.0, -1.4142135623730951, 0.0}};
             double u_sgn1[2] = {0.205, 0.205};
             const double x_sgn[2][3] = {{1.0, 0, 0}, {-1.0, 0, 0}};
-            const double v_sgn0[2][3] = {{0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}};
+            const double v_sgn0[2][3] = {{0.0, 1.4142135623730951, 0.0}, {0.0, -1.4142135623730951, 0.0}};
             const double duc_z2[2] = {0.0, 0.0};
             if(project_collective_conservation_core(
                    2, m_c, g_c, bh_c, x_sgn, v_sgn0, u_sgn0, w_sgn, x_sgn, v_sgn1, u_sgn1, w_sgn, duc_z2,
