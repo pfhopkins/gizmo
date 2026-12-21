@@ -2211,7 +2211,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
         ml_ss_spline_eval_dev(sp_eff, R1n, p1_s, dp1_s, d2p1_s);
         const double vt1_d = L_2d_mag / R1n;
         const double v2_2d = 2.0 * (E_2d - p1_s);
-        const double vr1_d = (v2_2d > vt1_d * vt1_d)
+        double vr1_d = (v2_2d > vt1_d * vt1_d)
             ? (((e_d >= 1.0e-6) ? (sin(eta1_d) >= 0.0 ? 1.0 : -1.0) : (vR0_rad >= 0.0 ? 1.0 : -1.0))
                * sqrt(v2_2d - vt1_d * vt1_d))
             : 0.0;
@@ -2233,6 +2233,32 @@ static bool ml_ss_eval_neural_gas_one_dev(
         }
         double phi1_phys = 0.0, a1_phys[3] = {0, 0, 0};
         ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1_out[0], r1_out[1], r1_out[2], phi1_phys, a1_phys);
+        /* Close 3D orbital energy 0.5*|v1|^2 + phi1_phys == E0_out to machine precision (matching
+         * symplectic M2 KDK) so O(1e-3) 2D-spline vs 3D-potential mismatch never drains cold-disk U_th! */
+        const double v1_tgt_sq = 2.0 * (E0_out - phi1_phys);
+        if(v1_tgt_sq > 0.0 && isfinite(v1_tgt_sq)) {
+            const double v_mer_sq = vr1_d * vr1_d + vz1 * vz1;
+            const double v_mer_tgt_sq = v1_tgt_sq - vt1_d * vt1_d;
+            if(v_mer_sq > 1.0e-30 && v_mer_tgt_sq > 0.0 &&
+               v_mer_tgt_sq >= 0.25 * v_mer_sq && v_mer_tgt_sq <= 4.0 * v_mer_sq) {
+                const double sm = sqrt(v_mer_tgt_sq / v_mer_sq);
+                vr1_d *= sm;
+                vz1   *= sm;
+                for(int d = 0; d < 3; d++) {
+                    const double eR1 =  cpd * eR0[d] + spd * eT0[d];
+                    const double eT1 = -spd * eR0[d] + cpd * eT0[d];
+                    v1_out[d] = vr1_d * eR1 + vt1_d * eT1 + vz1 * sh_eff.disk_axis[d];
+                }
+            } else {
+                const double v1_sq = v1_out[0]*v1_out[0] + v1_out[1]*v1_out[1] + v1_out[2]*v1_out[2];
+                if(v1_sq > 1.0e-30) {
+                    const double sv = sqrt(v1_tgt_sq / v1_sq);
+                    if(isfinite(sv) && fabs(sv - 1.0) <= 0.02) {
+                        v1_out[0] *= sv; v1_out[1] *= sv; v1_out[2] *= sv;
+                    }
+                }
+            }
+        }
         E1_out = 0.5 * (v1_out[0]*v1_out[0] + v1_out[1]*v1_out[1] + v1_out[2]*v1_out[2]) + phi1_phys;
         L1_out[0] = r1_out[1]*v1_out[2] - r1_out[2]*v1_out[1];
         L1_out[1] = r1_out[2]*v1_out[0] - r1_out[0]*v1_out[2];
