@@ -340,6 +340,9 @@ struct DensityIterScratch {
     /* Converged NV_T inverse + ConditionNumber + FaceClosureError handoff to finalize
      * (populated only when P[i].Type==0, conditioned==1, stop_code==0, and new_h == h). */
     DensityNvtCache nvt_cache;
+    /* Maximum trial search radius ever issued across iter=0..final (CPU & GPU).
+     * Zero bytes on P[]/CellP[]; consumed by ML_SUPERSTEP Layer-B (B-iter)/(B2). */
+    double        max_trial_h;
     /* Static per-active particle metadata cached on first after_iter call so iter >= 1
      * avoids redundant C2C reads of P[i].Type / feedback flags / AGS active bit. */
     int           cached_type;
@@ -583,6 +586,10 @@ struct DensitySpec {
         std::vector<double>    per_active_final_h;
         /* Converged NV_T inverse + ConditionNumber + FaceClosureError cached from after_iter_body. */
         std::vector<DensityNvtCache> per_active_final_nvt;
+#ifdef ML_SUPERSTEP
+        /* Max trial search radius per active across all density() iterations (0 bytes when off). */
+        std::vector<double>    per_active_max_trial_h;
+#endif
         int num_active_total         = 0;
         int all_finalized_on_device  = 0;
         int device_finalize_failed   = 0;
@@ -783,6 +790,7 @@ struct DensitySpec {
         double DrkernNgbFactor_eff = (double)accum.DrkernNgb;
         double Particle_DivVel_eff = (double)accum.Particle_DivVel;
         const double h = h_search_current;
+        if (iter == 0 || h > scratch.max_trial_h) { scratch.max_trial_h = h; }
 
         scratch.nvt_cache.valid = 0;
         if (NumNgb_eff > 0) {
@@ -1170,6 +1178,7 @@ struct DensitySpec {
             if (particle_set_to_minrkern_flag == 1) new_h = minsoft;
             if (new_h > maxsoft) new_h = maxsoft;
             if (particle_set_to_maxrkern_flag == 1) new_h = maxsoft;
+            if (new_h > scratch.max_trial_h) { scratch.max_trial_h = new_h; }
 
             scratch.iter_count = iter + 1;
             return IterResult{IterStatus::AdjustRadius, new_h};

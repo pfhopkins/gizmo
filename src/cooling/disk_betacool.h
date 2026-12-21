@@ -32,6 +32,9 @@
  * safe, so we deliberately do not include them here. */
 
 #include <math.h>
+#ifdef ML_SUPERSTEP
+bool ml_superstep_is_cooling_suppressed(int i);
+#endif
 
 static inline void disk_betacool_parent_routine(void)
 {
@@ -49,6 +52,9 @@ static inline void disk_betacool_parent_routine(void)
     {
         int i = ActiveParticleList[idx];
         if(P[i].Type != 0 || P[i].Mass <= 0) continue;
+#ifdef ML_SUPERSTEP
+        if(ml_superstep_is_cooling_suppressed(i)) continue;
+#endif
 #ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
         if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) continue; /* solid materials are not gas: no beta-cooling */
 #endif

@@ -41,6 +41,9 @@
 #include <array>
 #include "../mesh/gpu_neighbor_list.h"
 #include "../core/predict_functions.h" /* box_wrap_position_to_primary_image */
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 static Vec3<double> merged_position(int i, int j);
 #include "../mesh/ghost_writeback.h"
@@ -940,10 +943,19 @@ int split_particle_i(int i, int n_particles_split, double r_near)
 #endif
 
     // need to assign new particle a unique ID: preserve the original "ID" field, but assign a unique -child- ID (particle 'i' retains its child number)
+#ifdef ML_SUPERSTEP
+    const uint64_t ss_old_id = (uint64_t)P[i].ID, ss_old_ch = (uint64_t)P[i].ID_child_number, ss_old_gn = (uint64_t)P[i].ID_generation;
+#endif
 #ifdef GALSF /* star-forming builds: unique within the ID however many children (assign_child_identity) */
     assign_child_identity(i, (int)j);
 #else /* trunk's rule: unique up to ~32 *GENERATIONS* of repeated splitting */
     P[j].ID_child_number = P[i].ID_child_number + (MyIDType)(1 << ((int)P[i].ID_generation)); P[i].ID_generation = P[i].ID_generation + 1; if(P[i].ID_generation > 30) {P[i].ID_generation=0;} P[j].ID_generation = P[i].ID_generation;
+#endif
+#ifdef ML_SUPERSTEP
+    ml_superstep_on_particle_split(
+        ss_old_id, ss_old_ch, ss_old_gn,
+        (uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number, (uint64_t)P[i].ID_generation,
+        (uint64_t)P[j].ID, (uint64_t)P[j].ID_child_number, (uint64_t)P[j].ID_generation);
 #endif
 
     /* assign masses to both particles (so they sum correctly), but first record some numbers in case we need them below */
@@ -1278,7 +1290,17 @@ int merge_particles_ij(int i, int j, double target_share)
     if(P[i].Type == 0 && P[i].ID == All.SpawnedWindCellID) {CellP[i].SpawnedEjectaOrigin = 0;}
 #endif
 #endif
+#ifdef ML_SUPERSTEP
+    const uint64_t ss_mi_id = (uint64_t)P[i].ID, ss_mi_ch = (uint64_t)P[i].ID_child_number, ss_mi_gn = (uint64_t)P[i].ID_generation;
+    const uint64_t ss_mj_id = (uint64_t)P[j].ID, ss_mj_ch = (uint64_t)P[j].ID_child_number, ss_mj_gn = (uint64_t)P[j].ID_generation;
+#endif
     if(swap_ids) {P[j].ID=P[i].ID; P[j].ID_child_number=P[i].ID_child_number; P[j].ID_generation=P[i].ID_generation;} /* swap the ids so save the desired set */
+#ifdef ML_SUPERSTEP
+    ml_superstep_on_particle_merge(
+        ss_mi_id, ss_mi_ch, ss_mi_gn,
+        ss_mj_id, ss_mj_ch, ss_mj_gn,
+        (uint64_t)P[j].ID, (uint64_t)P[j].ID_child_number, (uint64_t)P[j].ID_generation);
+#endif
     domain_merge_work_history(i, j);
     
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES

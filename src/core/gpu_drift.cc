@@ -832,9 +832,10 @@ static int gpu_kicks_stage_skip_(const int *active_list, int n_active, int mode)
            (mode == 1 && ml_fewbody_is_closing_member(i))) {s = 1;}
 #endif
 #ifdef ML_SUPERSTEP
-        if(ml_superstep_is_kick_suppressed(i, mode)) {s = 1;}
+        if(ml_superstep_is_kick_suppressed(i, mode)) {s |= 1u;}
+        if(ml_superstep_is_hydro_kick_suppressed(i, mode)) {s |= 2u;}
 #endif
-        if(s) {h_skip[k] = 1; any_skip = 1;}
+        if(s) {h_skip[k] = s; any_skip = 1;}
     }
     if(!any_skip) {return 2;} /* none suppressed in this batch -> no device copy needed */
     if(n_active > g_kick_skip_cap) {
@@ -951,8 +952,9 @@ int gpu_kicks_run(const int *active_list, int n_active, int mode)
             const integertime ti_step = kp[i].integertime_step();
             const integertime tstart = (kmode == 0) ? kp[i].Ti_begstep : (kp[i].Ti_begstep + ti_step / 2);
             const integertime tend   = (kmode == 0) ? (kp[i].Ti_begstep + ti_step / 2) : (kp[i].Ti_begstep + ti_step);
-            const bool kskip_grav = kskip ? (kskip[k] != 0) : false;
-            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing, kskip_grav);
+            const bool kskip_grav  = kskip ? ((kskip[k] & 1u) != 0) : false;
+            const bool kskip_hydro = kskip ? ((kskip[k] & 2u) != 0) : false;
+            do_the_kick_impl(i, tstart, tend, kp[i].Ti_current, kmode, kp, kc, ktb.active, &tables, &eos_tables, kregular_closing, kskip_grav, kskip_hydro);
             if(kmode != 0) {
                 set_predicted_quantities_for_extra_physics_impl(i, kp, kc, &eos_tables);
             }

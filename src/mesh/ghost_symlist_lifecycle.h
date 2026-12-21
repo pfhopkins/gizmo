@@ -355,6 +355,15 @@ static inline void gizmo_hydro_cleanup_symlist_and_ghosts(void)
     ghost_exchange_cleanup();
 }
 
+/* Unconditional early-exit teardown: frees device/host symlists and ghost pool
+   without ever parking provisional or rejected topology for TRANSPORT_SUBCYCLE. */
+static inline void gizmo_hydro_discard_symlist_and_ghosts(void)
+{
+    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);
+    gizmo_sym_neighbor_list_free();
+    ghost_exchange_cleanup();
+}
+
 /* init.cc only: density() was called for initial h-convergence, no subsequent
    gradients/hydro in this context, so just tear down ghosts. */
 static inline void gizmo_density_init_cleanup(void)

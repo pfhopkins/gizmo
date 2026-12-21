@@ -224,7 +224,8 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                       const struct DriftKickTableView *tables,
                       const struct EosTableView *eos_tables,
                       bool regular_closing_kick = false,
-                      bool skip_grav_kick = false)
+                      bool skip_grav_kick = false,
+                      bool skip_hydro_kick = false)
 {
     (void)tcurrent;
     (void)regular_closing_kick;
@@ -308,7 +309,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         double cr_shock_work = 0., cr_shock_floor = 0.;
 #endif
 
-        if(pp[i].Type == 0)
+        if(pp[i].Type == 0 && !skip_hydro_kick)
         {
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH)
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -530,7 +531,9 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         if(pp[i].Type == 0)
         {
             dp += pp[i].GravAccel * (mass_pred * dt_gravkick);
-            dp += cell[i].HydroAccel * (mass_pred * All.cf_atime * dt_hydrokick);
+            if(!skip_hydro_kick) {
+                dp += cell[i].HydroAccel * (mass_pred * All.cf_atime * dt_hydrokick);
+            }
 #ifdef TURB_DRIVING
             dp += cell[i].TurbAccel * (mass_pred * dt_gravkick);
 #endif

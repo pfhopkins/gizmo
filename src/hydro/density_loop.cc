@@ -32,6 +32,9 @@
 #include "../system/gpu_particles_arena.h"   /* gpu_particles_arena_invalidate — pre-runner prepass mirrors legacy density.cc:183 */
 #include "density_loop.h"
 #include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_indices */
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 /* ====================================================================
  * density_isactive — hydro density active-particle predicate.
@@ -402,6 +405,13 @@ bool DensitySpec::prepare_host_writeback(const neighbor_loop_args& args, int num
         } catch(const std::bad_alloc &) {
             std::vector<DensityNvtCache>().swap(aux->per_active_final_nvt);
         }
+#ifdef ML_SUPERSTEP
+        if (ml_superstep_needs_density_trial_radii()) {
+            aux->per_active_max_trial_h.assign(n, 0.0);
+        } else {
+            aux->per_active_max_trial_h.clear();
+        }
+#endif
         aux->host_buffers_ready = 1;
     }
     return true;
@@ -451,6 +461,11 @@ void DensitySpec::apply_active_writeback_iterative(const neighbor_loop_args& arg
     if ((size_t)active_slot < aux->per_active_final_nvt.size()) {
         aux->per_active_final_nvt[(size_t)active_slot] = scratch.nvt_cache;
     }
+#ifdef ML_SUPERSTEP
+    if ((size_t)active_slot < aux->per_active_max_trial_h.size()) {
+        aux->per_active_max_trial_h[(size_t)active_slot] = DMAX(final_h, scratch.max_trial_h);
+    }
+#endif
 }
 
 #ifdef GIZMO_DENSITY_MODE_D_HBM_MIRROR
@@ -1192,9 +1207,23 @@ int DensitySpec::apply_active_writeback_iterative_device(
 
     DensityNvtFailRecord h_fail = {0, -1, 0.0};
     bool launch_ok = false;
+#ifdef ML_SUPERSTEP
+    const bool record_trial_h = ml_superstep_needs_density_trial_radii();
+    double *d_trial_h = nullptr;
+    if (record_trial_h && n_all > 0) {
+        d_trial_h = (double *) gizmo_gpu_alloc_device((size_t)n_all * sizeof(double), "density_ml_ss_trial_h");
+    }
+#endif
     try {
         Kokkos::parallel_for("density_finalize_mode_d_gpu", Kokkos::RangePolicy<>(exec, 0, n_all),
                              KOKKOS_LAMBDA(const int slot) {
+#ifdef ML_SUPERSTEP
+            if (d_trial_h) {
+                const double rh = d_radius[slot];
+                const double th = d_scratch ? d_scratch[slot].max_trial_h : rh;
+                d_trial_h[slot] = (th > rh) ? th : rh;
+            }
+#endif
             if (d_still_iterating && d_still_iterating[slot] != 0) { return; }
             const int i = d_index[slot];
             const DensityNvtCache *nvt_opt = d_scratch ? &d_scratch[slot].nvt_cache : nullptr;
@@ -1213,6 +1242,14 @@ int DensitySpec::apply_active_writeback_iterative_device(
         Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
         Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
         Kokkos::deep_copy(exec, h_fail_v, d_fail_v);
+#ifdef ML_SUPERSTEP
+        if (d_trial_h) {
+            aux->per_active_max_trial_h.resize((size_t)n_all, 0.0);
+            Kokkos::View<double *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_th_v(aux->per_active_max_trial_h.data(), (size_t)n_all);
+            Kokkos::View<double *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_th_v(d_trial_h, (size_t)n_all);
+            Kokkos::deep_copy(exec, h_th_v, d_th_v);
+        }
+#endif
         exec.fence("density_finalize_mode_d_gpu");
         launch_ok = true;
     } catch (const std::exception &) {
@@ -1222,6 +1259,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
         }
         launch_ok = false;
     }
+#ifdef ML_SUPERSTEP
+    if (d_trial_h) { gizmo_gpu_free_device(d_trial_h); d_trial_h = nullptr; }
+#endif
     release_fail_buf();
 
     if (!launch_ok) {
@@ -2149,6 +2189,13 @@ void density(void)
     if (runner_completed && finalize_ok) {
         host_walk_shadow_update_indices(active_list_concat.data(), (int)active_list_concat.size());
         gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
+#ifdef ML_SUPERSTEP
+        if (ml_superstep_needs_density_trial_radii()) {
+            const double *th_ptr = (aux.per_active_max_trial_h.size() == active_list_concat.size())
+                ? aux.per_active_max_trial_h.data() : nullptr;
+            ml_superstep_record_density_trial_radii(active_list_concat.data(), th_ptr, (int)active_list_concat.size());
+        }
+#endif
     }
 
     /* (7) NO downstream ghost-pool handoff here. Every downstream consumer owns

@@ -139,6 +139,8 @@ void gizmo_resolve_step_and_bin_for_particle(int ii, integertime raw_step, integ
 void compute_stellar_feedback(void);
 #endif
 void compute_hydro_densities_and_forces(void);
+void compute_hydro_derived_fields_source_free(void);
+void compute_hydro_refinement_inputs_no_force(void);
 void compute_grav_accelerations(void);
 
 GIZMO_GPU_FUNCTION void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell);

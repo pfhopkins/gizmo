@@ -220,12 +220,30 @@ void ml_superstep_pre_timestep_layout(void);
 void ml_superstep_prepare_and_vote(const int *native_bins, int n_act);
 int  ml_superstep_maybe_promote_bin(int i, int native_bin);
 
-/* Kick suppression & drift arming (CPU + GPU parity). */
+/* Kick suppression & drift arming (CPU + GPU parity; Stage 4.1 adds hydro kick & cooling suppression). */
 bool ml_superstep_has_kick_suppression(int mode);
 bool ml_superstep_is_kick_suppressed(int i, int mode);
+bool ml_superstep_is_hydro_kick_suppressed(int i, int mode);
+bool ml_superstep_is_cooling_suppressed(int i);
 void ml_superstep_clear_closing_suppression(void);
 void ml_superstep_before_opening_kick(void);
 void ml_superstep_arm_drift_after_opening_kick(void);
+void ml_superstep_before_closing_kick(void);
+void ml_superstep_end_of_step(void);
+
+/* Stage 4.1 Layer-B density trial-radius & pre/post-density separation hooks (0 overhead when inactive). */
+bool ml_superstep_needs_density_trial_radii(void);
+void ml_superstep_record_density_trial_radii(const int *active_idx, const double *max_trial_h, int n_active);
+bool ml_superstep_before_density_check(void);
+bool ml_superstep_after_density_check(void);
+
+/* Stage 4.1 refinement hooks preserving native merge_and_split_particles() across Phase (b1) recovery. */
+void ml_superstep_on_particle_split(uint64_t old_id, uint64_t old_ch, uint64_t old_gn,
+                                    uint64_t new_p_id, uint64_t new_p_ch, uint64_t new_p_gn,
+                                    uint64_t child_id, uint64_t child_ch, uint64_t child_gn);
+void ml_superstep_on_particle_merge(uint64_t id_i, uint64_t ch_i, uint64_t gn_i,
+                                    uint64_t id_j, uint64_t ch_j, uint64_t gn_j,
+                                    uint64_t surv_id, uint64_t surv_ch, uint64_t surv_gn);
 
 /* Endpoint close & intermediate Mode B sub-sync polling (Pre-Kick Tier-2 & Phase E2 close). */
 void ml_superstep_close_due_windows(void);

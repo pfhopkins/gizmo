@@ -7,7 +7,11 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../hydro/hydro_corridor.h" /* gizmo_hydro_corridor_mg_step */
+#include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_hydro_discard_symlist_and_ghosts */
 #include "../mesh/source_reach_map.h" /* source_reach_map_build_if_due: post-hmax build for both Mode A and Mode B hydro */
+#ifdef ML_SUPERSTEP
+#include "../ml/ml_superstep.h"
+#endif
 
 /*! \file accel.c
  *  \brief driver routines to carry out force computation
@@ -66,7 +70,7 @@ void compute_grav_accelerations(void)
 
 
 
-void compute_hydro_densities_and_forces(void)
+static void compute_hydro_densities_and_forces_impl(bool run_discrete_sources, bool run_hydro_force)
 {
   if(All.TotN_gas > 0)
     {
@@ -75,6 +79,14 @@ void compute_hydro_densities_and_forces(void)
          * corridor span (density → cellcorrections → gradients → hydro_force),
          * so every consumer in the span dispatches coherently. */
         gizmo_hydro_corridor_decide_mode();
+#ifdef ML_SUPERSTEP
+        /* Layer B (B1): pre-density separation check + O(N_active) PreTrialDensitySnap save. */
+        if(!ml_superstep_before_density_check()) {
+            gizmo_hydro_discard_symlist_and_ghosts();
+            gizmo_hydro_corridor_end();
+            return;
+        }
+#endif
         /* density() internally handles ghost_exchange prep + redo (neighbor-list path)
            via the ghost_symlist_lifecycle helpers. Same for gradients and hydro_force. */
         double t_bench_density_start = my_second(); double child0_density = CPU_ChildCharged;
@@ -87,8 +99,19 @@ void compute_hydro_densities_and_forces(void)
         source_reach_map_build_if_due();	/* build deferred map with post-density KernelRadius/divVmax before Mode A or Mode B symmetric walks */
         /*! This function updates the hmax-values in tree nodes that hold gas. These values are needed to find all neighbors in the hydro-force computation.  Since the KernelRadius-values are potentially changed in the gas-denity computation, force_update_hmax() should be carried out before the hydrodynamical forces are computed, i.e. after density(). */
 
+#ifdef ML_SUPERSTEP
+        /* Layer B (B2): post-density + max_trial_h separation check strictly BEFORE discrete sources,
+         * gradients(), and hydro_force(). On non-Separated, restores full PreTrialDensitySnap on active
+         * exterior rows and exits cleanly before any wakeup write can fire. */
+        if(!ml_superstep_after_density_check()) {
+            gizmo_hydro_discard_symlist_and_ghosts();
+            gizmo_hydro_corridor_end();
+            return;
+        }
+#endif
         PRINT_STATUS(" ..density & tree-update computation done...");
 
+        if(run_discrete_sources) {
 #if defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
         rt_source_injection(); /* doing source injection here (just before interpolation and hydro gradients) is slightly more accurate for this setup, but not possible in total generality owing to dependence of some injection modules on quantities calculated below */
 #endif
@@ -99,6 +122,7 @@ void compute_hydro_densities_and_forces(void)
 #ifdef GALSF /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc) */
         compute_stellar_feedback();
 #endif
+        }
 
         /* Hydro corridor begin: in Mode A (any rank count) imports the gas
          * ghost pool and builds the shared active list + symmetric gas CSR
@@ -160,9 +184,20 @@ void compute_hydro_densities_and_forces(void)
         cpu_charge(CPU_DENSWAIT, cpu_minus_children(timediff(t_bench_grad_start, my_second()), child0_grad));
         PRINT_STATUS(" ..gradient computation done.");
 
+        if(!run_hydro_force) {
+            /* Force-free pre-refinement refresh: exit strictly BEFORE hydro_force() so zero
+             * P[].wakeup or wakeup_sidecar writes can fire on the provisional particle layout,
+             * discarding any provisional symlist/ghost pool unconditionally. */
+            gizmo_hydro_discard_symlist_and_ghosts();
+            gizmo_hydro_corridor_end();
+            return;
+        }
+
+        if(run_discrete_sources) {
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
         special_rt_feedback_injection(); /* do before proper hydro loop */
 #endif
+        }
 
 #ifdef TURB_DIFF_DYNAMIC
         dynamic_diff_calc(); /* This MUST be called immediately following gradient calculations */
@@ -174,7 +209,9 @@ void compute_hydro_densities_and_forces(void)
          * gizmo_hydro_corridor_get_mode() outside the corridor span will
          * read UNSET and is therefore detectable. */
         gizmo_hydro_corridor_end();
-        compute_additional_forces_for_all_particles(); /* other accelerations that need to be computed are done here */
+        if(run_discrete_sources) {
+            compute_additional_forces_for_all_particles(); /* other accelerations that need to be computed are done here */
+        }
         PRINT_STATUS(" ..hydro force computation done.");
 
     } else {
@@ -183,8 +220,25 @@ void compute_hydro_densities_and_forces(void)
         force_update_hmax();    /* update kernel lengths in tree */
         source_reach_map_build_if_due();
 #endif
-        compute_additional_forces_for_all_particles();
+        if(run_discrete_sources && run_hydro_force) {
+            compute_additional_forces_for_all_particles();
+        }
     }
+}
+
+void compute_hydro_densities_and_forces(void)
+{
+    compute_hydro_densities_and_forces_impl(true, true);
+}
+
+void compute_hydro_derived_fields_source_free(void)
+{
+    compute_hydro_densities_and_forces_impl(false, true);
+}
+
+void compute_hydro_refinement_inputs_no_force(void)
+{
+    compute_hydro_densities_and_forces_impl(false, false);
 }
 
 

@@ -777,6 +777,9 @@ void run(void)
         cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
 
+#ifdef ML_SUPERSTEP
+        ml_superstep_before_closing_kick();
+#endif
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
 #ifdef ML_SUPERSTEP
         ml_superstep_clear_closing_suppression();
@@ -802,6 +805,9 @@ void run(void)
 #endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
+#ifdef ML_SUPERSTEP
+        ml_superstep_end_of_step();
+#endif
 
 #ifdef GRAVITY_FEWBODY_MULTIPLES
         ml_fewbody_before_hermite_step();
