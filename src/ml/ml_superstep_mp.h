@@ -425,45 +425,42 @@ static inline bool project_collective_conservation_core(
     }
     (void)x_c0; (void)v_c0; (void)x_c1;
 
-    /* Step B: Collective internal L_z closure when axisymmetric (re-zeroing any tiny COM recoil) */
-    double Iz1_nonbh = 0.0;
-    if(axisym_z) {
-        double loc_l[3] = {0.0, 0.0, 0.0}; /* Lz0, Lz1, Iz1 */
+    /* Step B: Compute non-BH moment of inertia Iz1_nonbh unconditionally (so Step C ALWAYS
+     * preserves L_z), and close internal L_z == L_z0 when axisymmetric (re-zeroing COM recoil). */
+    double loc_l[3] = {0.0, 0.0, 0.0}; /* Lz0, Lz1, Iz1 */
+    for(int k = 0; k < n_local; k++) {
+        const double m = m_arr[k];
+        const double rx0 = x0[k][0] - X_mem0[0], ry0 = x0[k][1] - X_mem0[1];
+        const double vx0 = v0[k][0] - V_mem0[0], vy0 = v0[k][1] - V_mem0[1];
+        const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
+        const double vx1 = v1[k][0] - V_c1[0],   vy1 = v1[k][1] - V_c1[1];
+        loc_l[0] += m * (rx0 * vy0 - ry0 * vx0);
+        loc_l[1] += m * (rx1 * vy1 - ry1 * vx1);
+        if(!is_bh[k]) {loc_l[2] += m * (rx1 * rx1 + ry1 * ry1);}
+    }
+    double glob_l[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_l, glob_l, 3, MPI_DOUBLE, MPI_SUM, comm);
+    const double Lz0 = glob_l[0], Lz1 = glob_l[1], Iz1_nonbh = glob_l[2];
+    if(axisym_z && Iz1_nonbh > 1.0e-20 && fabs(Lz0) > 1.0e-20) {
+        if(fabs(Lz1 - Lz0) / (fabs(Lz0) + 1.0e-30) > 0.05) {return false;}
+        const double d_om = (Lz0 - Lz1) / Iz1_nonbh;
+        double loc_p2[3] = {0.0, 0.0, 0.0}, glob_p2[3] = {0.0, 0.0, 0.0};
         for(int k = 0; k < n_local; k++) {
-            const double m = m_arr[k];
-            const double rx0 = x0[k][0] - X_mem0[0], ry0 = x0[k][1] - X_mem0[1];
-            const double vx0 = v0[k][0] - V_mem0[0], vy0 = v0[k][1] - V_mem0[1];
-            const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
-            const double vx1 = v1[k][0] - V_c1[0],   vy1 = v1[k][1] - V_c1[1];
-            loc_l[0] += m * (rx0 * vy0 - ry0 * vx0);
-            loc_l[1] += m * (rx1 * vy1 - ry1 * vx1);
-            if(!is_bh[k]) {loc_l[2] += m * (rx1 * rx1 + ry1 * ry1);}
+            if(!is_bh[k]) {
+                const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
+                v1[k][0] += -d_om * ry1;
+                v1[k][1] +=  d_om * rx1;
+            }
+            for(int d = 0; d < 3; d++) {loc_p2[d] += m_arr[k] * v1[k][d];}
         }
-        double glob_l[3] = {0.0, 0.0, 0.0};
-        MPI_Allreduce(loc_l, glob_l, 3, MPI_DOUBLE, MPI_SUM, comm);
-        const double Lz0 = glob_l[0], Lz1 = glob_l[1], Iz1 = glob_l[2];
-        Iz1_nonbh = Iz1;
-        if(Iz1 > 1.0e-20 && fabs(Lz0) > 1.0e-20) {
-            if(fabs(Lz1 - Lz0) / (fabs(Lz0) + 1.0e-30) > 0.05) {return false;}
-            const double d_om = (Lz0 - Lz1) / Iz1;
-            double loc_p2[3] = {0.0, 0.0, 0.0}, glob_p2[3] = {0.0, 0.0, 0.0};
-            for(int k = 0; k < n_local; k++) {
-                if(!is_bh[k]) {
-                    const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
-                    v1[k][0] += -d_om * ry1;
-                    v1[k][1] +=  d_om * rx1;
-                }
-                for(int d = 0; d < 3; d++) {loc_p2[d] += m_arr[k] * v1[k][d];}
-            }
-            MPI_Allreduce(loc_p2, glob_p2, 3, MPI_DOUBLE, MPI_SUM, comm);
-            const double dv2[3] = {
-                (P_tgt[0] - glob_p2[0]) / M_mem,
-                (P_tgt[1] - glob_p2[1]) / M_mem,
-                (P_tgt[2] - glob_p2[2]) / M_mem
-            };
-            for(int k = 0; k < n_local; k++) {
-                for(int d = 0; d < 3; d++) {v1[k][d] += dv2[d];}
-            }
+        MPI_Allreduce(loc_p2, glob_p2, 3, MPI_DOUBLE, MPI_SUM, comm);
+        const double dv2[3] = {
+            (P_tgt[0] - glob_p2[0]) / M_mem,
+            (P_tgt[1] - glob_p2[1]) / M_mem,
+            (P_tgt[2] - glob_p2[2]) / M_mem
+        };
+        for(int k = 0; k < n_local; k++) {
+            for(int d = 0; d < 3; d++) {v1[k][d] += dv2[d];}
         }
     }
 
@@ -519,7 +516,7 @@ static inline bool project_collective_conservation_core(
 
     if(fabs(dE_res) > 0.10 * S_tot && fabs(dE_res) > 1.0e-30) {
         double beta_rot = 0.0;
-        if(axisym_z && Iz1_nonbh > 1.0e-20) {
+        if(Iz1_nonbh > 1.0e-20) {
             double loc_l_nb = 0.0, glob_l_nb = 0.0;
             for(int k = 0; k < n_local; k++) {
                 if(is_bh[k]) {continue;}
@@ -538,7 +535,7 @@ static inline bool project_collective_conservation_core(
                 wx = v1[k][0] - V_c1[0];
                 wy = v1[k][1] - V_c1[1];
                 wz = v1[k][2] - V_c1[2];
-                if(axisym_z && Iz1_nonbh > 1.0e-20) {
+                if(Iz1_nonbh > 1.0e-20) {
                     const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
                     wx -= -beta_rot * ry1;
                     wy -=  beta_rot * rx1;

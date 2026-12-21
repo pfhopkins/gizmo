@@ -89,6 +89,14 @@ struct MlSsPot3dShells
     int           nn_nonzero  = 0;
     int           axisym_z    = 0; /* 1 iff learned 3D potential is axisymmetric around z (Noether L_z!) */
     int           any_nonzero = 0;
+    /* Hydrostatic flattened gas-disk effective potential:
+     *   Phi_eff(r) = (1 - disk_kz) * Phi_mono(R_eff) + disk_kz * Phi_mono(r)
+     * Exact conservative gradient everywhere in R^3, strictly positive-definite vertical restoring
+     * frequency nu_z^2 = disk_kz * Omega^2(R) >= 0 (zero (R/H)^4 quadrupole ill-conditioning!),
+     * and strictly O(1)-in-L separable for neural action-angle + adiabatic vertical evolution. */
+    int           gas_disk_vert = 0;
+    double        disk_axis[3]  = {0.0, 0.0, 1.0};
+    double        disk_kz       = 1.0;
 };
 
 KOKKOS_INLINE_FUNCTION
@@ -370,17 +378,14 @@ static void ml_ss_eval_pot3d_dev(const MlSsPot3dShells &sh, double x, double y, 
     }
 }
 
-/* Total learned 3D potential & conservative force: Phi_mono(r) + Phi_3d(x).
- * When sh.mp_has_c0 == 1, evaluates the exact B-spline l=0 residual directly (eliminating natural-spline
- * boundary error -> 1.88e-5 force accuracy across all radii!). */
+/* Radial monopole helper shared by spherical 3D and flattened hydrostatic gas-disk potentials. */
 KOKKOS_INLINE_FUNCTION
-static void ml_ss_eval_learned_3d_dev(const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh,
-                                      double x, double y, double z,
-                                      double &phi_out, double a_out[3])
+static void ml_ss_eval_mono_only_dev(const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh,
+                                     double r_in, double &pm, double &dpm)
 {
-    const double r2 = x * x + y * y + z * z;
-    const double r  = sqrt(r2 > 1.0e-60 ? r2 : 1.0e-60);
-    double pm = 0.0, dpm = 0.0, d2pm = 0.0;
+    const double r = (r_in > 1.0e-30) ? r_in : 1.0e-30;
+    const double r2 = r * r;
+    pm = 0.0; dpm = 0.0;
     if(sh.mp_has_c0) {
         if(sp.M_c > 0.0) {
             const double s2 = r2 + sp.eps_c * sp.eps_c;
@@ -421,8 +426,42 @@ static void ml_ss_eval_learned_3d_dev(const MlSsMonopoleSpline &sp, const MlSsPo
         pm  += p0;
         dpm += dp0_du / r;
     } else {
+        double d2pm = 0.0;
         ml_ss_spline_eval_dev(sp, r, pm, dpm, d2pm);
     }
+}
+
+/* Total learned 3D potential & conservative force: Phi_mono(r) + Phi_3d(x),
+ * or (when sh.gas_disk_vert != 0) exact cylindrical-spherical interpolation
+ * Phi_eff(r) = (1 - kz) * Phi_mono(R_eff) + kz * Phi_mono(r). */
+KOKKOS_INLINE_FUNCTION
+static void ml_ss_eval_learned_3d_dev(const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh,
+                                      double x, double y, double z,
+                                      double &phi_out, double a_out[3])
+{
+    const double r2 = x * x + y * y + z * z;
+    const double r  = sqrt(r2 > 1.0e-60 ? r2 : 1.0e-60);
+    if(sh.gas_disk_vert) {
+        const double nx = sh.disk_axis[0], ny = sh.disk_axis[1], nz = sh.disk_axis[2];
+        const double zd = x * nx + y * ny + z * nz;
+        const double Rx = x - zd * nx, Ry = y - zd * ny, Rz = z - zd * nz;
+        const double R2 = Rx * Rx + Ry * Ry + Rz * Rz;
+        const double eps_cyl = (sp.r_min > 0.0) ? (1.0e-6 * sp.r_min) : 1.0e-10;
+        const double Reff = sqrt(R2 + eps_cyl * eps_cyl);
+        const double kz   = sh.disk_kz;
+        double pR = 0.0, dpR = 0.0, pr = 0.0, dpr = 0.0;
+        ml_ss_eval_mono_only_dev(sp, sh, Reff, pR, dpR);
+        ml_ss_eval_mono_only_dev(sp, sh, r,    pr, dpr);
+        const double fR = -(1.0 - kz) * (dpR / Reff);
+        const double fr = -kz * (dpr / r);
+        phi_out  = (1.0 - kz) * pR + kz * pr;
+        a_out[0] = fR * Rx + fr * x;
+        a_out[1] = fR * Ry + fr * y;
+        a_out[2] = fR * Rz + fr * z;
+        return;
+    }
+    double pm = 0.0, dpm = 0.0;
+    ml_ss_eval_mono_only_dev(sp, sh, r, pm, dpm);
     const double fm = -dpm / r;
     double p3 = 0.0, a3[3] = {0, 0, 0};
     ml_ss_eval_pot3d_dev(sh, x, y, z, p3, a3);
@@ -1726,6 +1765,138 @@ void ml_ss_launch_neural_propose_kernel(
             if(!(r0n > 1.0e-30) || !(L0_mag > 1.0e-20)) {
                 if(pot_kind == 0) {emit_rk4_fallback(400); return;}
                 d_ok(k) = 0; return;
+            }
+
+            /* Flattened hydrostatic gas-disk separable O(1)-in-L neural action-angle + vertical adiabatic
+             * harmonic oscillator propagator: evolves in-plane (R, phi) via trained ss_torus_map in Phi_0(R)
+             * and vertical (z, v_z) along disk_axis at nu_z(R) = sqrt(disk_kz * Phi_0'(R)/R), eliminating
+             * tilted-plane secular drift while preserving disk scale height H/R and exact L_z! */
+            if(sh.gas_disk_vert) {
+                const double nx = sh.disk_axis[0], ny = sh.disk_axis[1], nz = sh.disk_axis[2];
+                const double z0  = r0[0]*nx + r0[1]*ny + r0[2]*nz;
+                const double vz0 = v0[0]*nx + v0[1]*ny + v0[2]*nz;
+                const double R0[3]  = {r0[0] - z0*nx,  r0[1] - z0*ny,  r0[2] - z0*nz};
+                const double vR0[3] = {v0[0] - vz0*nx, v0[1] - vz0*ny, v0[2] - vz0*nz};
+                const double R0n    = sqrt(R0[0]*R0[0] + R0[1]*R0[1] + R0[2]*R0[2]);
+                const double Lz_2d  = (R0[1]*vR0[2] - R0[2]*vR0[1])*nx
+                                    + (R0[2]*vR0[0] - R0[0]*vR0[2])*ny
+                                    + (R0[0]*vR0[1] - R0[1]*vR0[0])*nz;
+                const double L_2d_mag = fabs(Lz_2d);
+                if(!(R0n > 1.0e-12) || !(L_2d_mag > 1.0e-20)) {
+                    emit_rk4_fallback(400);
+                    return;
+                }
+                const double sgn_L = (Lz_2d >= 0.0) ? 1.0 : -1.0;
+                const double eR0[3] = {R0[0]/R0n, R0[1]/R0n, R0[2]/R0n};
+                const double eT0[3] = {
+                    sgn_L * (ny*eR0[2] - nz*eR0[1]),
+                    sgn_L * (nz*eR0[0] - nx*eR0[2]),
+                    sgn_L * (nx*eR0[1] - ny*eR0[0])
+                };
+                const double vR0_rad = vR0[0]*eR0[0] + vR0[1]*eR0[1] + vR0[2]*eR0[2];
+                double p0_s = 0.0, dp0_s = 0.0, d2p0_s = 0.0;
+                ml_ss_spline_eval_dev(sp, R0n, p0_s, dp0_s, d2p0_s);
+                const double E_2d = 0.5 * (vR0[0]*vR0[0] + vR0[1]*vR0[1] + vR0[2]*vR0[2]) + p0_s;
+                double rp_d = 0.0, ra_d = 0.0, rc_d = 0.0;
+                if(!ml_ss_find_turning_points_dev(sp, E_2d, L_2d_mag, R0n, rp_d, ra_d, rc_d)) {
+                    emit_rk4_fallback(400);
+                    return;
+                }
+                const double a_d = 0.5 * (ra_d + rp_d);
+                const double e_d = (ra_d > rp_d) ? ((ra_d - rp_d) / (ra_d + rp_d)) : 0.0;
+                if(e_d > 0.992 || a_d < sp.r_min * 0.25 || a_d > sp.r_max * 1.5) {
+                    emit_rk4_fallback(400);
+                    return;
+                }
+                const double u_ad = (log(a_d) - ln_a_mid) / (ln_a_half > 1.0e-12 ? ln_a_half : 1.0);
+                const double u_ed = 2.0 * e_d - 1.0;
+                double tor_in[2] = {u_ad, u_ed}, tor_out[10] = {0.0};
+                double buf_a[ML_MAX_ONLINE_WIDTH], buf_b[ML_MAX_ONLINE_WIDTH];
+                ml_eval_forward(tor_arch, d_tor_params, nullptr, tor_in, tor_out, buf_a, buf_b);
+                const double om_k_d    = ml_ss_ref_omega_dev(sp, a_d);
+                const double om_r_d    = om_k_d * exp(tor_out[0]);
+                const double om_phi_d  = om_r_d * (1.0 + tor_out[1]);
+                double a_mon_d[4] = {
+                    e_d * (-1.0 + tor_out[2]), e_d * tor_out[3], e_d * tor_out[4], e_d * tor_out[5]
+                };
+                ml_ss_project_monotone_coeffs_dev(a_mon_d);
+                const double b_az_d[4] = {
+                    e_d * tor_out[6], e_d * tor_out[7], e_d * tor_out[8], e_d * tor_out[9]
+                };
+                double eta0_d = 0.0;
+                if(e_d >= 1.0e-6) {
+                    double ce = (a_d - R0n) / (a_d * e_d);
+                    if(ce >  1.0) {ce =  1.0;}
+                    if(ce < -1.0) {ce = -1.0;}
+                    eta0_d = acos(ce);
+                    if(vR0_rad < 0.0) {eta0_d = -eta0_d;}
+                }
+                auto eval_Md = [&](double eta, double &Mv, double &dpv) {
+                    const double s1 = sin(eta), c1 = cos(eta);
+                    const double s2 = 2.0*s1*c1, c2 = 2.0*c1*c1 - 1.0;
+                    const double s3 = s2*c1 + c2*s1;
+                    const double s4 = 2.0*s2*c2;
+                    Mv = eta + a_mon_d[0]*s1 + 0.5*a_mon_d[1]*s2 + (1.0/3.0)*a_mon_d[2]*s3 + 0.25*a_mon_d[3]*s4;
+                    const double nu_k  = ml_ss_kepler_nu_dev(eta, e_d);
+                    const double M_kep = eta - e_d * s1;
+                    dpv = (nu_k - M_kep) + b_az_d[0]*s1 + b_az_d[1]*s2 + b_az_d[2]*s3 + b_az_d[3]*s4;
+                };
+                double M0_d = 0.0, dpsi0_d = 0.0, eta1_d = 0.0, M1_d = 0.0, dpsi1_d = 0.0;
+                eval_Md(eta0_d, M0_d, dpsi0_d);
+                if(!ml_ss_invert_monotone_M_dev(a_mon_d, M0_d + om_r_d * dt_w, eta1_d)) {
+                    emit_rk4_fallback(400);
+                    return;
+                }
+                eval_Md(eta1_d, M1_d, dpsi1_d);
+                const double R1n = (e_d >= 1.0e-6) ? (a_d * (1.0 - e_d * cos(eta1_d))) : R0n;
+                const double dpsi_d = fmod(om_phi_d * dt_w + (dpsi1_d - dpsi0_d), ML_SS_TWO_PI);
+                const double cpd = cos(dpsi_d), spd = sin(dpsi_d);
+                double p1_s = 0.0, dp1_s = 0.0, d2p1_s = 0.0;
+                ml_ss_spline_eval_dev(sp, R1n, p1_s, dp1_s, d2p1_s);
+                const double vt1_d = L_2d_mag / R1n;
+                const double v2_2d = 2.0 * (E_2d - p1_s);
+                const double vr1_d = (v2_2d > vt1_d * vt1_d)
+                    ? (((e_d >= 1.0e-6) ? (sin(eta1_d) >= 0.0 ? 1.0 : -1.0) : (vR0_rad >= 0.0 ? 1.0 : -1.0))
+                       * sqrt(v2_2d - vt1_d * vt1_d))
+                    : 0.0;
+                const double nu0 = (dp0_s > 0.0 && sh.disk_kz > 0.0) ? sqrt(sh.disk_kz * dp0_s / R0n) : 0.0;
+                const double nu1 = (dp1_s > 0.0 && sh.disk_kz > 0.0) ? sqrt(sh.disk_kz * dp1_s / R1n) : 0.0;
+                double z1 = z0, vz1 = vz0;
+                if(nu0 > 1.0e-12 && nu1 > 1.0e-12) {
+                    const double nu_bar = 0.5 * (nu0 + nu1);
+                    const double th_z   = nu_bar * dt_w;
+                    double s_ad = sqrt(nu0 / nu1);
+                    if(s_ad > 2.0) {s_ad = 2.0;}
+                    if(s_ad < 0.5) {s_ad = 0.5;}
+                    const double cz = cos(th_z), sz = sin(th_z);
+                    z1  = s_ad * (z0 * cz + (vz0 / nu0) * sz);
+                    vz1 = (1.0 / s_ad) * (-nu0 * z0 * sz + vz0 * cz);
+                } else {
+                    z1  = z0 + vz0 * dt_w;
+                    vz1 = vz0;
+                }
+                double r1[3], v1[3];
+                for(int d = 0; d < 3; d++) {
+                    const double eR1 =  cpd * eR0[d] + spd * eT0[d];
+                    const double eT1 = -spd * eR0[d] + cpd * eT0[d];
+                    r1[d] = R1n * eR1 + z1 * sh.disk_axis[d];
+                    v1[d] = vr1_d * eR1 + vt1_d * eT1 + vz1 * sh.disk_axis[d];
+                }
+                double phi1_phys = 0.0, a1_phys[3] = {0, 0, 0};
+                ml_ss_eval_learned_3d_dev(sp, sh, r1[0], r1[1], r1[2], phi1_phys, a1_phys);
+                const double E1_phys = 0.5 * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]) + phi1_phys;
+                const double L1[3] = {
+                    r1[1]*v1[2] - r1[2]*v1[1],
+                    r1[2]*v1[0] - r1[0]*v1[2],
+                    r1[0]*v1[1] - r1[1]*v1[0]
+                };
+                d_out(k, 0) = r1[0]; d_out(k, 1) = r1[1]; d_out(k, 2) = r1[2];
+                d_out(k, 3) = v1[0]; d_out(k, 4) = v1[1]; d_out(k, 5) = v1[2];
+                d_out(k, 6) = E0_phys; d_out(k, 7) = E1_phys;
+                d_out(k, 8) = L0[0]; d_out(k, 9) = L0[1]; d_out(k, 10) = L0[2];
+                d_out(k, 11) = L1[0]; d_out(k, 12) = L1[1]; d_out(k, 13) = L1[2];
+                d_ok(k) = (isfinite(E1_phys) && isfinite(r1[0]) && isfinite(v1[0])) ? 1 : 0;
+                return;
             }
 
             const double er0[3] = {r0[0]/r0n, r0[1]/r0n, r0[2]/r0n};
@@ -3834,7 +4005,9 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                                    double &r_min, double &r_max, double &M_c, double &eps_c,
                                    double phi_res_knots[ML_SS_SPLINE_KNOTS],
                                    MlSsPot3dShells &mp_out, std::vector<double> &all_pa_out, int &tot_cnt_out,
-                                   bool include_hydro_accel = false)
+                                   bool include_hydro_accel = false,
+                                   bool monopole_only = false,
+                                   const double *disk_axis_opt = nullptr)
 {
     int loc_has_bh = 0;
     for(int i = 0; i < NumPart; i++) {
@@ -3859,18 +4032,26 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
          * the fine cusp (never exclude Type 0 gas whose ForceSoftening_KernelRadius is its hydro h!). */
         if(!include_hydro_accel && P[i].Type != 0 && g_ss_ctx.pot_kind == 0 && eps_soft_phys > 0.0 &&
            ForceSoftening_KernelRadius(i) > 2.0 * eps_soft_phys) {continue;}
-        const double dx = P[i].Pos[0] - ctr[0];
-        const double dy = P[i].Pos[1] - ctr[1];
-        const double dz = P[i].Pos[2] - ctr[2];
-        const double r2 = dx*dx + dy*dy + dz*dz;
-        if(r2 > 1.0e-10 && r2 <= r_cut * r_cut) {
-            loc_pa.push_back(dx); loc_pa.push_back(dy); loc_pa.push_back(dz);
+        double dx = P[i].Pos[0] - ctr[0];
+        double dy = P[i].Pos[1] - ctr[1];
+        double dz = P[i].Pos[2] - ctr[2];
+        const double r2_orig = dx*dx + dy*dy + dz*dz;
+        if(r2_orig > 1.0e-10 && r2_orig <= r_cut * r_cut) {
             const double hx = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
             const double hy = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
             const double hz = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[2] : 0.0;
-            loc_pa.push_back((double)P[i].GravAccel[0] + hx - a_ctr[0]);
-            loc_pa.push_back((double)P[i].GravAccel[1] + hy - a_ctr[1]);
-            loc_pa.push_back((double)P[i].GravAccel[2] + hz - a_ctr[2]);
+            double ax = (double)P[i].GravAccel[0] + hx - a_ctr[0];
+            double ay = (double)P[i].GravAccel[1] + hy - a_ctr[1];
+            double az = (double)P[i].GravAccel[2] + hz - a_ctr[2];
+            if(monopole_only && disk_axis_opt != nullptr) {
+                const double zd = dx*disk_axis_opt[0] + dy*disk_axis_opt[1] + dz*disk_axis_opt[2];
+                dx -= zd * disk_axis_opt[0]; dy -= zd * disk_axis_opt[1]; dz -= zd * disk_axis_opt[2];
+                const double azd = ax*disk_axis_opt[0] + ay*disk_axis_opt[1] + az*disk_axis_opt[2];
+                ax -= azd * disk_axis_opt[0]; ay -= azd * disk_axis_opt[1]; az -= azd * disk_axis_opt[2];
+                if(dx*dx + dy*dy + dz*dz <= 1.0e-10) {continue;}
+            }
+            loc_pa.push_back(dx); loc_pa.push_back(dy); loc_pa.push_back(dz);
+            loc_pa.push_back(ax); loc_pa.push_back(ay); loc_pa.push_back(az);
         }
     }
     const int loc_cnt = (int)loc_pa.size();
@@ -4064,18 +4245,20 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                     vals[nnz][0] = f0 * xh; vals[nnz][1] = f0 * yh; vals[nnz][2] = f0 * zh;
                     nnz++;
                 }
-                for(int m = 0; m < 5; m++) {
-                    const double gt0 = g_euc[m][0] - 2.0 * Y[m] * xh;
-                    const double gt1 = g_euc[m][1] - 2.0 * Y[m] * yh;
-                    const double gt2 = g_euc[m][2] - 2.0 * Y[m] * zh;
-                    for(int q = 0; q < 4; q++) {
-                        const double fr = -(dbv[q] * inv_r) * Y[m];
-                        const double ft = -(bv[q] * inv_r);
-                        cols[nnz] = (m + 1) * M + bi[q];
-                        vals[nnz][0] = fr * xh + ft * gt0;
-                        vals[nnz][1] = fr * yh + ft * gt1;
-                        vals[nnz][2] = fr * zh + ft * gt2;
-                        nnz++;
+                if(!monopole_only) {
+                    for(int m = 0; m < 5; m++) {
+                        const double gt0 = g_euc[m][0] - 2.0 * Y[m] * xh;
+                        const double gt1 = g_euc[m][1] - 2.0 * Y[m] * yh;
+                        const double gt2 = g_euc[m][2] - 2.0 * Y[m] * zh;
+                        for(int q = 0; q < 4; q++) {
+                            const double fr = -(dbv[q] * inv_r) * Y[m];
+                            const double ft = -(bv[q] * inv_r);
+                            cols[nnz] = (m + 1) * M + bi[q];
+                            vals[nnz][0] = fr * xh + ft * gt0;
+                            vals[nnz][1] = fr * yh + ft * gt1;
+                            vals[nnz][2] = fr * zh + ft * gt2;
+                            nnz++;
+                        }
                     }
                 }
                 for(int a = 0; a < nnz; a++) {
@@ -4196,15 +4379,23 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                     }
                     q_norm[m] = sqrt(q_norm[m] / (double)n_int);
                 }
-                const double q_tot = sqrt(q_norm[0]*q_norm[0] + q_norm[1]*q_norm[1] + q_norm[2]*q_norm[2]
-                                        + q_norm[3]*q_norm[3] + q_norm[4]*q_norm[4]);
-                mp_has_quad = (q_tot > 1.0e-5) ? 1 : 0;
-                if(mp_has_quad) {
-                    const double q_nonz = std::max(std::max(q_norm[1], q_norm[2]), std::max(q_norm[3], q_norm[4]));
-                    if(q_norm[0] > 1.0e-5 && q_nonz < 1.5e-2 * q_norm[0]) {
-                        axisym_z = 1;
-                        for(int m = 1; m < 5; m++) {
-                            for(int j = 0; j < M; j++) {mp_q[m][j] = 0.0;}
+                if(monopole_only) {
+                    mp_has_quad = 0;
+                    axisym_z    = 1;
+                    for(int m = 0; m < 5; m++) {
+                        for(int j = 0; j < M; j++) {mp_q[m][j] = 0.0;}
+                    }
+                } else {
+                    const double q_tot = sqrt(q_norm[0]*q_norm[0] + q_norm[1]*q_norm[1] + q_norm[2]*q_norm[2]
+                                            + q_norm[3]*q_norm[3] + q_norm[4]*q_norm[4]);
+                    mp_has_quad = (q_tot > 1.0e-5) ? 1 : 0;
+                    if(mp_has_quad) {
+                        const double q_nonz = std::max(std::max(q_norm[1], q_norm[2]), std::max(q_norm[3], q_norm[4]));
+                        if(q_norm[0] > 1.0e-5 && q_nonz < 1.5e-2 * q_norm[0]) {
+                            axisym_z = 1;
+                            for(int m = 1; m < 5; m++) {
+                                for(int j = 0; j < M; j++) {mp_q[m][j] = 0.0;}
+                            }
                         }
                     }
                 }
@@ -4253,19 +4444,91 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
 }
 
 /* Stage 4.1: Fit separate conservative gas effective potential Phi_eff_gas (gravity + pressure)
- * and check baroclinic residual veto (> 0.15) BEFORE admitting Mode 1/2 gas super-stepping! */
+ * and check baroclinic residual veto (> 0.15) BEFORE admitting Mode 1/2 gas super-stepping!
+ * For flattened hydrostatic gas disks (z_rms/R < 0.35 around live gas angular momentum axis n_hat),
+ * fit the well-conditioned conservative cylindrical-spherical interpolation
+ *   Phi_eff(r) = (1 - kappa_z) * Phi_0(R_eff) + kappa_z * Phi_0(r)  (kappa_z in [0.02, 1.0])
+ * avoiding the O((R/H)^4) l=0/l=2 collinearity & repulsive vertical saddle modes of thin disks! */
 static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3], const double a_ctr[3],
                                              double r_cut)
 {
+    /* Step 1: Dynamically measure live core gas angular momentum axis n_hat */
+    double loc_L[4] = {0.0, 0.0, 0.0, 0.0}, glob_L[4] = {0.0, 0.0, 0.0, 0.0};
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+        const double r2 = dx*dx + dy*dy + dz*dz;
+        if(r2 <= 1.0e-10 || r2 > r_cut * r_cut) {continue;}
+        const double vx = (double)P[i].Vel[0] - g_ss_ctx.open_v_com[0];
+        const double vy = (double)P[i].Vel[1] - g_ss_ctx.open_v_com[1];
+        const double vz = (double)P[i].Vel[2] - g_ss_ctx.open_v_com[2];
+        const double m  = (double)P[i].Mass;
+        loc_L[0] += m * (dy * vz - dz * vy);
+        loc_L[1] += m * (dz * vx - dx * vz);
+        loc_L[2] += m * (dx * vy - dy * vx);
+        loc_L[3] += m;
+    }
+    MPI_Allreduce(loc_L, glob_L, 4, MPI_DOUBLE, MPI_SUM, comm);
+    const double L_norm = sqrt(glob_L[0]*glob_L[0] + glob_L[1]*glob_L[1] + glob_L[2]*glob_L[2]);
+    double n_hat[3] = {0.0, 0.0, 1.0};
+    bool is_flat_disk = false;
+    double kappa_z = 1.0;
+    if(L_norm > 1.0e-20 && glob_L[3] > 0.0) {
+        n_hat[0] = glob_L[0] / L_norm;
+        n_hat[1] = glob_L[1] / L_norm;
+        n_hat[2] = glob_L[2] / L_norm;
+        /* Step 2: Measure disk vertical aspect ratio h_disk and hydrostatic stiffness ratio kappa_z */
+        double loc_d[4] = {0.0, 0.0, 0.0, 0.0}, glob_d[4] = {0.0, 0.0, 0.0, 0.0};
+        for(int i = 0; i < NumPart; i++) {
+            if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+            const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+            const double r2 = dx*dx + dy*dy + dz*dz;
+            if(r2 <= 1.0e-10 || r2 > r_cut * r_cut) {continue;}
+            const double zd = dx*n_hat[0] + dy*n_hat[1] + dz*n_hat[2];
+            const double R2 = std::max(0.0, r2 - zd*zd);
+            const double R  = sqrt(R2);
+            if(!(R > 1.0e-8)) {continue;}
+            const double m  = (double)P[i].Mass;
+            const double ag_z = ((double)P[i].GravAccel[0] - a_ctr[0]) * n_hat[0]
+                              + ((double)P[i].GravAccel[1] - a_ctr[1]) * n_hat[1]
+                              + ((double)P[i].GravAccel[2] - a_ctr[2]) * n_hat[2];
+            const double ah_z = (double)CellP[i].HydroAccel[0] * n_hat[0]
+                              + (double)CellP[i].HydroAccel[1] * n_hat[1]
+                              + (double)CellP[i].HydroAccel[2] * n_hat[2];
+            loc_d[0] += m * (zd * zd / R2);
+            loc_d[1] += m;
+            loc_d[2] += m * (-(ag_z + ah_z) * zd);
+            loc_d[3] += m * (-ag_z * zd);
+        }
+        MPI_Allreduce(loc_d, glob_d, 4, MPI_DOUBLE, MPI_SUM, comm);
+        const double h_disk = (glob_d[1] > 0.0) ? sqrt(glob_d[0] / glob_d[1]) : 1.0;
+        if(h_disk < 0.35) {
+            is_flat_disk = true;
+            const double raw_kz = (glob_d[3] > 1.0e-20) ? (glob_d[2] / glob_d[3]) : 1.0;
+            kappa_z = std::max(0.02, std::min(1.0, raw_kz));
+        }
+    }
+
     double r_min_g = 1.0e-3, r_max_g = 2.0, M_c_g = 1.0, eps_c_g = 0.0;
     double phi_knots_g[ML_SS_SPLINE_KNOTS] = {0.0};
     MlSsPot3dShells mp_g{};
     std::vector<double> all_pa_g;
     int tot_cnt_g = 0;
     if(!fit_live_com_multipole(comm, ctr, a_ctr, r_cut, r_min_g, r_max_g, M_c_g, eps_c_g,
-                               phi_knots_g, mp_g, all_pa_g, tot_cnt_g, /*include_hydro_accel=*/true)) {
+                               phi_knots_g, mp_g, all_pa_g, tot_cnt_g,
+                               /*include_hydro_accel=*/true,
+                               /*monopole_only=*/is_flat_disk,
+                               /*disk_axis_opt=*/is_flat_disk ? n_hat : nullptr)) {
         g_ss_ctx.gas_pot_valid = 0;
         return false;
+    }
+    if(is_flat_disk) {
+        mp_g.gas_disk_vert = 1;
+        for(int d = 0; d < 3; d++) {mp_g.disk_axis[d] = n_hat[d];}
+        mp_g.disk_kz       = kappa_z;
+        mp_g.mp_has_quad   = 0;
+        mp_g.any_nonzero   = 0;
+        mp_g.axisym_z      = 1;
     }
     MlSsMonopoleSpline sp_g{};
     if(!ml_ss_spline_build_ex(M_c_g, eps_c_g, r_min_g, r_max_g, phi_knots_g, sp_g)) {
@@ -8139,6 +8402,14 @@ void ml_superstep_arm_drift_after_opening_kick(void)
         gpu_particles_arena_invalidate();
     }
 #endif
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+    if(g_e4_mprb_probe_done && !g_e4_b1_probe_done && !g_e4_b1_probe_active &&
+       g_ss_ctx.window_is_modeb && g_ss_ctx.window_has_gas) {
+        /* Force one intermediate Mode B tree rebuild so ml_superstep_self_test_maybe_inject_gravtree_repair
+         * exercises the live 4-rank Phase (b1) gravtree repair + collective remap + RefinementCohortTracker! */
+        TreeReconstructFlag = 1;
+    }
+#endif
     g_ss_ctx.pending_b_cut    = 0;
 #endif
 }
@@ -9087,6 +9358,41 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                 r_dil, v_dil_eq, dv_zero, vc_p0, vc_p0, /*dil_j=*/1.0, /*dilation_enabled=*/true,
                 0.05, 0.0, 0.0, 0.0, 0.0);
             if(!(d_dil_fut <= 10.7 && d_dil_fut < 11.0)) {ok = 0;}
+
+            /* 5. Flattened hydrostatic gas-disk effective potential exact conservative gradient check
+             *    a = -grad[(1 - kz) * Phi_mono(R_eff) + kz * Phi_mono(r)] across tilted axis & kz */
+            double zknots[ML_SS_SPLINE_KNOTS] = {0.0};
+            MlSsMonopoleSpline sp_gd{};
+            if(!ml_ss_spline_build_ex(1.0, 0.005, 0.01, 2.0, zknots, sp_gd)) {ok = 0;}
+            const double ax_raw[3] = {0.3, -0.4, 0.8660254037844386};
+            const double ax_n = sqrt(ax_raw[0]*ax_raw[0] + ax_raw[1]*ax_raw[1] + ax_raw[2]*ax_raw[2]);
+            const double kzs[3] = {0.02, 0.35, 1.0};
+            for(int ik = 0; ik < 3; ik++) {
+                MlSsPot3dShells sh_gd{};
+                sh_gd.gas_disk_vert = 1;
+                sh_gd.disk_axis[0] = ax_raw[0]/ax_n;
+                sh_gd.disk_axis[1] = ax_raw[1]/ax_n;
+                sh_gd.disk_axis[2] = ax_raw[2]/ax_n;
+                sh_gd.disk_kz = kzs[ik];
+                const double pt[3] = {0.17, -0.09, 0.04};
+                double p_c = 0.0, a_c[3] = {0.0, 0.0, 0.0};
+                ml_ss_eval_learned_3d_dev(sp_gd, sh_gd, pt[0], pt[1], pt[2], p_c, a_c);
+                const double eps_fd = 1.0e-6;
+                double a_fd[3] = {0.0, 0.0, 0.0};
+                for(int d = 0; d < 3; d++) {
+                    double pp = 0.0, pm = 0.0, ad[3];
+                    double xp[3] = {pt[0], pt[1], pt[2]}, xm[3] = {pt[0], pt[1], pt[2]};
+                    xp[d] += eps_fd; xm[d] -= eps_fd;
+                    ml_ss_eval_learned_3d_dev(sp_gd, sh_gd, xp[0], xp[1], xp[2], pp, ad);
+                    ml_ss_eval_learned_3d_dev(sp_gd, sh_gd, xm[0], xm[1], xm[2], pm, ad);
+                    a_fd[d] = -(pp - pm) / (2.0 * eps_fd);
+                }
+                const double err_g = sqrt((a_c[0]-a_fd[0])*(a_c[0]-a_fd[0]) +
+                                          (a_c[1]-a_fd[1])*(a_c[1]-a_fd[1]) +
+                                          (a_c[2]-a_fd[2])*(a_c[2]-a_fd[2]));
+                const double an_g = sqrt(a_fd[0]*a_fd[0] + a_fd[1]*a_fd[1] + a_fd[2]*a_fd[2]);
+                if(!(an_g > 0.0 && err_g / an_g < 1.0e-8)) {ok = 0;}
+            }
         }
 
         ml_deploy_reset();
