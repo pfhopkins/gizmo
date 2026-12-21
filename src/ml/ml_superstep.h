@@ -225,6 +225,7 @@ bool ml_superstep_has_kick_suppression(int mode);
 bool ml_superstep_is_kick_suppressed(int i, int mode);
 bool ml_superstep_is_hydro_kick_suppressed(int i, int mode);
 bool ml_superstep_is_cooling_suppressed(int i);
+void ml_superstep_note_native_betacool_dq(double dq_loc);
 void ml_superstep_clear_closing_suppression(void);
 void ml_superstep_before_opening_kick(void);
 void ml_superstep_arm_drift_after_opening_kick(void);

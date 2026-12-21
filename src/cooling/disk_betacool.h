@@ -34,6 +34,7 @@
 #include <math.h>
 #ifdef ML_SUPERSTEP
 bool ml_superstep_is_cooling_suppressed(int i);
+void ml_superstep_note_native_betacool_dq(double dq_loc);
 #endif
 
 static inline void disk_betacool_parent_routine(void)
@@ -45,8 +46,9 @@ static inline void disk_betacool_parent_routine(void)
      * Loop body is embarrassingly parallel; index-based iteration so OMP can
      * partition cleanly over the std::vector. */
     const int n_act = (int)ActiveParticleList.size();
+    double dq_nat_loc = 0.0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) reduction(+:dq_nat_loc)
 #endif
     for(int idx = 0; idx < n_act; ++idx)
     {
@@ -81,7 +83,13 @@ static inline void disk_betacool_parent_routine(void)
         CellP[i].InternalEnergy     = unew;
         CellP[i].InternalEnergyPred = unew;
         CellP[i].DtInternalEnergy   = 0;
+        dq_nat_loc += (double)P[i].Mass * (unew - uold);
     }
+#ifdef ML_SUPERSTEP
+    ml_superstep_note_native_betacool_dq(dq_nat_loc);
+#else
+    (void)dq_nat_loc;
+#endif
 }
 
 #endif // COOL_DISK_BETA
