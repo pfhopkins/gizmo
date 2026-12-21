@@ -997,7 +997,11 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
 #if HYDRO_REGULAR_GRID_STATIC
         if (k_regular_grid_cell_vol > 0.0) {
             kc[i].Density = (MyFloat)((double)kp[i].Mass / k_regular_grid_cell_vol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+            kc[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
             kc[i].FaceClosureError = 0;
+#endif
         }
 #endif
         double Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
@@ -1796,7 +1800,11 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #if HYDRO_REGULAR_GRID_STATIC
             if (host_all->RegularGridCellVol > 0.0) {
                 CellP[i].Density = (MyFloat)((double)P[i].Mass / host_all->RegularGridCellVol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+                CellP[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
                 CellP[i].FaceClosureError = 0;
+#endif
             }
 #endif
             double Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;

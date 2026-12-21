@@ -284,7 +284,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
          * across both uniform and adaptive/hierarchical timesteps. */
         if(mode != 0 && regular_closing_kick)
         {
-            const bool has_cons_flux = (cell[i].dMass != 0)
+            volatile int has_cons_flux = (cell[i].dMass != 0)
                                     || (cell[i].dHydroMomentum[0] != 0)
                                     || (cell[i].dHydroMomentum[1] != 0)
                                     || (cell[i].dHydroMomentum[2] != 0)

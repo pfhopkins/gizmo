@@ -429,7 +429,7 @@ KOKKOS_INLINE_FUNCTION PrimState reconstruct_face_muscl(
                 + grad_v_phys[k][1] * dx_face_phys[1]
                 + grad_v_phys[k][2] * dx_face_phys[2];
     }
-    if(!(Wf.rho > 0.0) || !(Wf.P > 0.0) || !std::isfinite(Wf.rho) || !std::isfinite(Wf.P)) {
+    if(!(Wf.rho > 0.0) || !(Wf.P > 0.0) || !isfinite(Wf.rho) || !isfinite(Wf.P)) {
         return W_c;
     }
     return Wf;
@@ -709,7 +709,7 @@ KOKKOS_INLINE_FUNCTION void apply_conserved_cell_update(
     const Vec3<double> v_phys_new = p_new * (1.0 / m_new);
     const double ke_new = 0.5 * m_new * v_phys_new.norm_sq();
     double u_new = (E_tot_new - ke_new) / m_new;
-    if(!(u_new > u_floor) || !std::isfinite(u_new)) {
+    if(!(u_new > u_floor) || !isfinite(u_new)) {
         u_new = (u_floor > 0.0) ? u_floor : (0.01 * u_old);
     }
 

@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <vector>
 #include "../hydro/regular_grid_hydro.h"
-#include "../declarations/gpu_all_mirror.h"
 #endif
 
 
@@ -1594,13 +1593,7 @@ void init_regular_grid_geometry(void)
         return;
     }
 
-    const double box_len[3] = {
-#ifdef BOX_PERIODIC
-        boxSize_X, boxSize_Y, boxSize_Z
-#else
-        All.BoxSize, All.BoxSize, All.BoxSize
-#endif
-    };
+    const double box_len[3] = {boxSize_X, boxSize_Y, boxSize_Z}; /* BOX_LONG_* apply with and without periodic boundaries */
 
     for(int d = 0; d < NUMDIMS; ++d) {
         double cmin_loc =  MAX_REAL_NUMBER;
