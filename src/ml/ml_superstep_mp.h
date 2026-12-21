@@ -904,22 +904,23 @@ static inline bool self_test_all(MPI_Comm comm)
             double u_zero_sl[2] = {0.0102, 0.0104};
             if(project_gas_energy_slack(u_zero_sl, m_c, g_c, 2, 0.005 * (double)n_ranks, 0.01, 10.0 * (double)n_ranks, comm)) {ok = 0;}
             const double v_boost[3] = {7.5, -3.2, 1.1};
-            double v0_b[2][3], v1_a[2][3], v1_b[2][3], u1_a[2] = {0.48, 0.24}, u1_b[2] = {0.48, 0.24};
+            const double w0_b[2] = {-2.0, -2.0}, w1_b[2] = {-2.0, -2.0};
+            double v0_b[2][3], v1_a[2][3], v1_b[2][3], u1_a[2] = {0.478, 0.476}, u1_b[2] = {0.478, 0.476};
             const double vc0_b[3] = {vc0[0] + v_boost[0], vc0[1] + v_boost[1], vc0[2] + v_boost[2]};
             for(int k = 0; k < 2; k++) {
                 for(int d = 0; d < 3; d++) {
                     v0_b[k][d] = v0_c[k][d] + v_boost[d];
-                    v1_a[k][d] = (k == 0 ? (d == 0 ? -0.97 + 0.2 : 0.0) : (d == 0 ? 0.97 + 0.2 : 0.0));
+                    v1_a[k][d] = (k == 0 ? (d == 0 ? -0.99 + 0.25 : 0.0) : (d == 0 ? 0.99 + 0.25 : 0.0));
                     v1_b[k][d] = v1_a[k][d] + v_boost[d];
                 }
             }
             const double ew_a = discrete_com_work(vc0,   dp_ext, m_tot);
             const double ew_b = discrete_com_work(vc0_b, dp_ext, m_tot);
             if(!project_collective_conservation_core(
-                   2, m_c, g_c, bh_c, x0_c, v0_c, u0_c, w0_c, x1_c, v1_a, u1_a, w1_c, duc_c,
+                   2, m_c, g_c, bh_c, x0_c, v0_c, u0_c, w0_b, x1_c, v1_a, u1_a, w1_b, duc_c,
                    xc0, vc0,   xc1, dp_ext, ew_a, /*axisym_z=*/true, 0.01, comm) ||
                !project_collective_conservation_core(
-                   2, m_c, g_c, bh_c, x0_c, v0_b, u0_c, w0_c, x1_c, v1_b, u1_b, w1_c, duc_c,
+                   2, m_c, g_c, bh_c, x0_c, v0_b, u0_c, w0_b, x1_c, v1_b, u1_b, w1_b, duc_c,
                    xc0, vc0_b, xc1, dp_ext, ew_b, /*axisym_z=*/true, 0.01, comm)) {ok = 0;}
             if(fabs(u1_a[0] - u1_b[0]) > 1.0e-12 || fabs(u1_a[1] - u1_b[1]) > 1.0e-12) {ok = 0;}
         }

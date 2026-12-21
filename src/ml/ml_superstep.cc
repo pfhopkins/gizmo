@@ -1026,6 +1026,12 @@ static double ml_ss_native_pair_pot_dev(double r2, double hi, double hj, int ti,
     return ml_ss_soft_pot_1d_dev(r2, hij);
 }
 
+/* Hard enforced maximum sync-point drift budget per open gas super-step window:
+ * Tier-2 and Pre-Drift Tier-1 unconditionally interrupt/hand off the window BEFORE any
+ * (ML_SS_MAX_GAS_WINDOW_SYNCS + 1)-th drift can execute, making exp(0.1 * K) a provable
+ * runtime invariant independent of future adaptive exterior timestep shortening (P0-1)! */
+static constexpr int ML_SS_MAX_GAS_WINDOW_SYNCS = 8;
+
 /* Shared Collective Layer-A Gas Isolation Envelope (v14 §2.1 #4, P0-2):
  * Computes R_iso(dt) = R_cut + h_core_bnd(dt) + h_ext_bnd(dt) + v_shock_cap * dt using collective
  * (h_core_max, h_ext_max, gamma_h, v_shock_cap). Core members never run density() while a window is
@@ -7909,10 +7915,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
         MPI_Allreduce(&loc_min_ext_gas_bin, &glob_min_ext_gas_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         const bool ext_divv_cert_adm = (glob_min_ext_gas_bin >= b_cut);
-        /* P0: Apply per-drift exp(0.1*k) cap ONLY when the schedule over [t_0, t_1] is fixed
-         * (zero intermediate exterior syncs: glob_min_ext_bin >= b_cut -> k=1). Otherwise adaptive
-         * exterior steps can shorten, so pass 0 (uncapped pure multi_drift_radius_bound)! */
-        const int max_drifts_adm = (glob_min_ext_bin >= b_cut) ? 1 : 0;
+        /* P0: Enforced per-window sync-drift cap: Tier-2 & Pre-Drift Tier-1 unconditionally interrupt
+         * before any (ML_SS_MAX_GAS_WINDOW_SYNCS + 1)-th drift can occur, so k <= 1 (no intermediate
+         * syncs) or k <= ML_SS_MAX_GAS_WINDOW_SYNCS is a provable runtime invariant even if adaptive
+         * exterior steps shorten! */
+        const int max_drifts_adm = (glob_min_ext_bin >= b_cut) ? 1 : ML_SS_MAX_GAS_WINDOW_SYNCS;
         const double r_iso_adm = ss_layer_a_gas_iso_radius(
             R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
             g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, dt_phys,
@@ -8567,14 +8574,20 @@ void ml_superstep_before_opening_kick(void)
     const double glob_t1_h_ext     = glob_t1_max5[1];
     const double glob_t1_gam_h     = glob_t1_max5[2];
     const double glob_t1_vshk      = glob_t1_max5[3];
-    /* Certified common-time core support bound at t_k (accounts for ALL growth since window opening t_0!): */
+    /* Certified common-time core support bound at t_k using exact observed sync-drift count
+     * open_mem_drift_count (accounts for ALL growth since window opening t_0 without relying on
+     * any assumption about future steps!). Also enforce hard sync budget ML_SS_MAX_GAS_WINDOW_SYNCS! */
     const double dt_el_t1 = std::max(0.0, (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval);
-    const double h_core_tk_t1 = std::max(
-        glob_t1_max5[4],
+    const double h_core_el_cap_t1 = std::min(
+        (double)All.MaxKernelRadius,
+        g_ss_ctx.open_h_core_max * exp(0.1 * (double)g_ss_ctx.open_mem_drift_count) * (1.0 + 1.0e-12));
+    const double h_core_el_bnd_t1 = std::min(
+        h_core_el_cap_t1,
         ml_ss_mp::multi_drift_radius_bound(g_ss_ctx.open_h_core_max, 3.0 * g_ss_ctx.open_gamma_h_core,
                                            dt_el_t1, (double)All.MaxKernelRadius, /*divv_certified_const=*/true));
+    const double h_core_tk_t1 = std::max(glob_t1_max5[4], h_core_el_bnd_t1);
 
-    int loc_t1_ok = 1;
+    int loc_t1_ok = (g_ss_ctx.window_has_gas && g_ss_ctx.open_mem_drift_count >= ML_SS_MAX_GAS_WINDOW_SYNCS) ? 0 : 1;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {continue;}
         double pj_pos[3] = {P[j].Pos[0], P[j].Pos[1], P[j].Pos[2]};
@@ -9337,13 +9350,19 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         glob_t2_vshk     = glob_g4[2];
         ext_divv_cert_t2 = (glob_next2[0] >= g_ss_ctx.open_ti_end);
         const int64_t ti_rem_t2 = g_ss_ctx.open_ti_end - (int64_t)All.Ti_Current;
-        /* Schedule over [t_k, t_1] is fixed ONLY if no intermediate exterior sync occurs before t_1! */
-        max_drifts_t2 = (ti_rem_t2 <= 0 || glob_next2[1] >= g_ss_ctx.open_ti_end) ? 1 : 0;
+        /* Enforced sync-drift budget: if open_mem_drift_count reaches ML_SS_MAX_GAS_WINDOW_SYNCS before
+         * window end, Tier-2 unconditionally interrupts; otherwise remaining drifts are provably <= rem_cap! */
+        const int rem_cap_t2 = ML_SS_MAX_GAS_WINDOW_SYNCS - g_ss_ctx.open_mem_drift_count;
+        max_drifts_t2 = (ti_rem_t2 <= 0 || glob_next2[1] >= g_ss_ctx.open_ti_end) ? 1 : std::max(1, rem_cap_t2);
         const double dt_el_t2 = std::max(0.0, (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval);
-        const double h_core_tk_t2 = std::max(
-            glob_g4[3],
+        const double h_core_el_cap_t2 = std::min(
+            (double)All.MaxKernelRadius,
+            g_ss_ctx.open_h_core_max * exp(0.1 * (double)g_ss_ctx.open_mem_drift_count) * (1.0 + 1.0e-12));
+        const double h_core_el_bnd_t2 = std::min(
+            h_core_el_cap_t2,
             ml_ss_mp::multi_drift_radius_bound(g_ss_ctx.open_h_core_max, 3.0 * g_ss_ctx.open_gamma_h_core,
                                                dt_el_t2, (double)All.MaxKernelRadius, /*divv_certified_const=*/true));
+        const double h_core_tk_t2 = std::max(glob_g4[3], h_core_el_bnd_t2);
         r_iso_t2_diag = ss_layer_a_gas_iso_radius(
             g_ss_ctx.open_r_cut, h_core_tk_t2, glob_t2_h_ext,
             g_ss_ctx.open_gamma_h_core, glob_t2_gam_h, glob_t2_vshk, dt_rem,
@@ -9352,7 +9371,9 @@ void ml_superstep_after_gravity_before_closing_kick(void)
 
     double loc_min_d = 1.0e30, loc_min_pred = 1.0e30, loc_tide = 0.0;
     double loc_min_d_gas = 1.0e30, loc_min_pred_gas = 1.0e30;
-    int loc_t2_gas_bad = 0;
+    int loc_t2_gas_bad = (g_ss_ctx.window_has_gas &&
+                          (int64_t)All.Ti_Current < g_ss_ctx.open_ti_end &&
+                          g_ss_ctx.open_mem_drift_count >= ML_SS_MAX_GAS_WINDOW_SYNCS) ? 1 : 0;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(g_dil_probe_armed && !g_dil_probe_done) {
         g_dil_t2_captured = 1;
