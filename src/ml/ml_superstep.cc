@@ -4096,9 +4096,10 @@ static std::vector<double> g_e2rb_core_vpre;
 static std::vector<int>    g_e2rb_ext_idx;
 static std::vector<double> g_e2rb_ext_vexp;
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-static int                 g_dil_probe_armed = 0;
-static int                 g_dil_probe_done  = 0;
-static long long           g_dil_t2_n_dil    = 0;
+static int                 g_dil_probe_armed   = 0;
+static int                 g_dil_probe_done    = 0;
+static int                 g_dil_t2_captured   = 0;
+static long long           g_dil_t2_n_dil      = 0;
 static std::vector<double> g_dil_t2_dk_close;
 #endif
 #endif
@@ -4948,9 +4949,10 @@ void ml_superstep_before_opening_kick(void)
         ss_modeb_add_monopole_to_active_exterior();
     }
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(GIZMO_ML_STANDALONE_TEST)
-    const bool run_dil_t1_check = (g_dil_probe_armed && !g_dil_probe_done && !g_dil_t2_dk_close.empty());
+    const bool run_dil_t1_check = (g_dil_probe_armed && !g_dil_probe_done && g_dil_t2_captured);
     if(run_dil_t1_check) {
-        g_dil_probe_done = 1;
+        g_dil_probe_done  = 1;
+        g_dil_t2_captured = 0;
         for(int j = 0; j < NumPart; j++) {
             if(!ml_superstep_tree_source_excluded(j)) {P[j].TimestepDilationFactor = 0.75;}
         }
@@ -5399,7 +5401,8 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     double loc_min_d = 1.0e30, loc_min_pred = 1.0e30, loc_tide = 0.0;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(g_dil_probe_armed && !g_dil_probe_done) {
-        g_dil_t2_n_dil = 0;
+        g_dil_t2_captured = 1;
+        g_dil_t2_n_dil    = 0;
         g_dil_t2_dk_close.assign((size_t)NumPart, 0.0);
     }
 #endif

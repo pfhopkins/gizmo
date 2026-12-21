@@ -12313,7 +12313,9 @@ static inline void mode_d_bound_consider(ModeDColdBoundAccum &acc)
     const size_t accum_bytes  = sizeof(typename Spec::AccumData);
     const size_t query_bytes  = sizeof(NlrQueryEnvelope<typename Spec::ActiveData>);
     const size_t reply_bytes  = sizeof(NlrReplyEnvelope<typename Spec::AccumData>);
-    const size_t room = GX_MODE_D_STAGING_MAX_MESSAGE_BYTES - sizeof(ModeDSegmentHeader);
+    const size_t staging_bytes = gx_mode_d_staging_bytes();
+    if(staging_bytes <= sizeof(ModeDSegmentHeader)) {return;}
+    const size_t room = staging_bytes - sizeof(ModeDSegmentHeader);
     if(query_bytes == 0 || reply_bytes == 0 || query_bytes > room || reply_bytes > room) {return;}
 
     const long long pair_bytes  = (long long) query_bytes + (long long) reply_bytes;
