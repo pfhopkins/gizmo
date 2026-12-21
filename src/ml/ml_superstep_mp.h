@@ -464,14 +464,12 @@ static inline bool project_collective_conservation_core(
         }
     }
 
-    /* Step C: Inertial-frame regional energy closure (T_inert + W_int_grav + U_th == E_0 + Q_cool + e_work_target).
-     * - If |dE_res| fits within 10% of above-floor thermal slack S_tot, close purely in gas thermal energy.
-     * - For supersonic thin disks where U_th << |W_grav| (so a tiny 0.2% mechanical residual exceeds 10% of S_tot),
-     *   first project the mechanical residual along the exact zero-dP, zero-dLz velocity direction
-     *   d_k = (v_tilde_k - beta * (z_hat x r_k)) - w_bar (leaving P, L_z, and cold disk temperature intact!),
-     *   then close any floating-point remainder via floor-constrained project_gas_energy_slack(). */
-    const double u_safe_floor = 1.05 * u_min;
-    double loc_e[9] = {0.0}; /* T0, W0, U0, T1, W1, U1, Qcool, E_scale, S_tot */
+    /* Step C: Strict v14 §2.4 inertial-frame regional energy closure:
+     *   T_inert + U_int_self + U_th == E_0 + Q_cool + e_work_target
+     * 1. Pre-correction signed-energy acceptance veto: |dE_res| / (|E_0| + 1e-30) <= 0.02.
+     * 2. Distribute dE_res STRICTLY across above-floor gas slack s_i = m_i * max(0, u_i - 1.05*u_min)
+     *    via project_gas_energy_slack() — ZERO velocity rescue bypassing floor-slack infeasibility! */
+    double loc_e[7] = {0.0}; /* T0, W0, U0, T1, W1, U1, Qcool */
     int loc_has_gas = 0;
     for(int k = 0; k < n_local; k++) {
         const double m = m_arr[k];
@@ -486,106 +484,21 @@ static inline bool project_collective_conservation_core(
             loc_e[2] += m * u0[k];
             loc_e[5] += m * u1[k];
             loc_e[6] += m * du_cool[k];
-            if(u1[k] > u_safe_floor) {loc_e[8] += m * (u1[k] - u_safe_floor);}
         }
-        loc_e[7] += m * (ke0 + fabs(w0_grav[k]) + (is_gas[k] ? fabs(u0[k]) : 0.0));
     }
-    double glob_e[9] = {0.0};
+    double glob_e[7] = {0.0};
     int glob_has_gas = 0;
-    MPI_Allreduce(loc_e, glob_e, 9, MPI_DOUBLE, MPI_SUM, comm);
+    MPI_Allreduce(loc_e, glob_e, 7, MPI_DOUBLE, MPI_SUM, comm);
     MPI_Allreduce(&loc_has_gas, &glob_has_gas, 1, MPI_INT, MPI_LOR, comm);
     if(!glob_has_gas) {return true;}
 
     const double E0      = glob_e[0] + glob_e[1] + glob_e[2];
     const double E1      = glob_e[3] + glob_e[4] + glob_e[5];
     const double E_tgt   = E0 + glob_e[6] + e_work_target;
-    double       dE_res  = E_tgt - E1;
-    const double E_scale = glob_e[7] + 1.0e-30;
-    const double S_tot   = glob_e[8];
-    int rank_diag = 0;
-    MPI_Comm_rank(comm, &rank_diag);
-    if(fabs(dE_res) / E_scale > 0.02) {
-        if(rank_diag == 0) {
-            printf("ML_SS_PROJ_FAIL reason=dE_scale dE_res=%.4e E_scale=%.4e rel=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e\n",
-                   dE_res, E_scale, fabs(dE_res) / E_scale,
-                   glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target);
-            fflush(stdout);
-        }
-        return false;
-    }
-
-    if(fabs(dE_res) > 0.10 * S_tot && fabs(dE_res) > 1.0e-30) {
-        double beta_rot = 0.0;
-        if(Iz1_nonbh > 1.0e-20) {
-            double loc_l_nb = 0.0, glob_l_nb = 0.0;
-            for(int k = 0; k < n_local; k++) {
-                if(is_bh[k]) {continue;}
-                const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
-                const double vx1 = v1[k][0] - V_c1[0],   vy1 = v1[k][1] - V_c1[1];
-                loc_l_nb += m_arr[k] * (rx1 * vy1 - ry1 * vx1);
-            }
-            MPI_Allreduce(&loc_l_nb, &glob_l_nb, 1, MPI_DOUBLE, MPI_SUM, comm);
-            beta_rot = glob_l_nb / Iz1_nonbh;
-        }
-        std::vector<double> d_vec((size_t)n_local * 3u, 0.0);
-        double loc_mw[3] = {0.0, 0.0, 0.0}, glob_mw[3] = {0.0, 0.0, 0.0};
-        for(int k = 0; k < n_local; k++) {
-            double wx = 0.0, wy = 0.0, wz = 0.0;
-            if(!is_bh[k]) {
-                wx = v1[k][0] - V_c1[0];
-                wy = v1[k][1] - V_c1[1];
-                wz = v1[k][2] - V_c1[2];
-                if(Iz1_nonbh > 1.0e-20) {
-                    const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
-                    wx -= -beta_rot * ry1;
-                    wy -=  beta_rot * rx1;
-                }
-            }
-            d_vec[3u * (size_t)k + 0u] = wx;
-            d_vec[3u * (size_t)k + 1u] = wy;
-            d_vec[3u * (size_t)k + 2u] = wz;
-            loc_mw[0] += m_arr[k] * wx;
-            loc_mw[1] += m_arr[k] * wy;
-            loc_mw[2] += m_arr[k] * wz;
-        }
-        MPI_Allreduce(loc_mw, glob_mw, 3, MPI_DOUBLE, MPI_SUM, comm);
-        const double w_bar[3] = {glob_mw[0] / M_mem, glob_mw[1] / M_mem, glob_mw[2] / M_mem};
-        double loc_ab[2] = {0.0, 0.0}, glob_ab[2] = {0.0, 0.0};
-        for(int k = 0; k < n_local; k++) {
-            for(int d = 0; d < 3; d++) {
-                d_vec[3u * (size_t)k + (size_t)d] -= w_bar[d];
-            }
-            const double dx = d_vec[3u * (size_t)k + 0u];
-            const double dy = d_vec[3u * (size_t)k + 1u];
-            const double dz = d_vec[3u * (size_t)k + 2u];
-            loc_ab[0] += m_arr[k] * (v1[k][0] * dx + v1[k][1] * dy + v1[k][2] * dz);
-            loc_ab[1] += 0.5 * m_arr[k] * (dx * dx + dy * dy + dz * dz);
-        }
-        MPI_Allreduce(loc_ab, glob_ab, 2, MPI_DOUBLE, MPI_SUM, comm);
-        const double A_q = glob_ab[0], B_q = glob_ab[1];
-        const double disc = A_q * A_q + 4.0 * B_q * dE_res;
-        if(B_q > 1.0e-30 && fabs(A_q) > 1.0e-30 && disc >= 0.0) {
-            const double sgnA = (A_q >= 0.0) ? 1.0 : -1.0;
-            const double eps_q = (2.0 * dE_res) / (A_q + sgnA * sqrt(disc));
-            if(std::isfinite(eps_q) && fabs(eps_q) <= 0.05) {
-                double loc_t1_new = 0.0, glob_t1_new = 0.0;
-                for(int k = 0; k < n_local; k++) {
-                    for(int d = 0; d < 3; d++) {
-                        v1[k][d] += eps_q * d_vec[3u * (size_t)k + (size_t)d];
-                    }
-                    loc_t1_new += 0.5 * m_arr[k] * (v1[k][0]*v1[k][0] + v1[k][1]*v1[k][1] + v1[k][2]*v1[k][2]);
-                }
-                MPI_Allreduce(&loc_t1_new, &glob_t1_new, 1, MPI_DOUBLE, MPI_SUM, comm);
-                dE_res = E_tgt - (glob_t1_new + glob_e[4] + glob_e[5]);
-            }
-        }
-    }
-    const bool slack_ok = project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E_scale, comm);
-    if(!slack_ok && rank_diag == 0) {
-        printf("ML_SS_PROJ_FAIL reason=slack dE_res=%.4e S_tot=%.4e E_scale=%.4e\n", dE_res, S_tot, E_scale);
-        fflush(stdout);
-    }
-    return slack_ok;
+    const double dE_res  = E_tgt - E1;
+    const double E0_abs  = fabs(E0);
+    if(fabs(dE_res) / (E0_abs + 1.0e-30) > 0.02) {return false;}
+    return project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm);
 }
 
 /* ============================================================================
@@ -943,9 +856,11 @@ static inline bool self_test_all(MPI_Comm comm)
                fabs(gp[1] - Lz0_tot) > 1.0e-12 ||
                fabs(gp[2] - (gp[3] + ew)) > 1.0e-12) {ok = 0;}
 
-            /* Supersonic cold thin disk test (U_th << |W_grav|): negative mechanical residual (-0.015)
-             * is 3x larger than total thermal energy (0.005), yet zero-dP/zero-dLz kinetic projection
-             * closes P, L_z, and inertial E to 1e-12 WITHOUT touching thermal floor u_min! */
+            /* Strict v14 signed-|E0| 2% veto & strict floor-slack feasibility (NO velocity rescue!):
+             * (a) Signed |E0| = |-0.5| vs unsigned sum (T+|W|+U = 5.0): dE = -0.02 is 0.4% of unsigned sum
+             *     but 4% of signed |E0| -> MUST VETO!
+             * (b) Floor-slack infeasibility: dE = -0.005 is < 2% of |E0| = 2.0, but exceeds total thermal
+             *     slack S_tot = 4 * (0.00125 - 0.00105) = 0.0008 -> MUST VETO without velocity rescue! */
             const double m_d[4] = {1.0, 1.0, 1.0, 1.0};
             const uint8_t g_d[4] = {1u, 1u, 1u, 1u}, bh_d[4] = {0u, 0u, 0u, 0u};
             const double x0_d[4][3] = {{0.5, 0, 0}, {-0.5, 0, 0}, {2.0, 0, 0}, {-2.0, 0, 0}};
@@ -956,20 +871,19 @@ static inline bool self_test_all(MPI_Comm comm)
             double u1_d[4]          = {0.00125, 0.00125, 0.00125, 0.00125};
             const double duc_d[4]   = {0.0, 0.0, 0.0, 0.0};
             const double z3[3]      = {0.0, 0.0, 0.0};
-            if(!project_collective_conservation_core(
+            if(project_collective_conservation_core(
                    4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_d, u1_d, w0_d, duc_d,
                    z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.001, comm)) {ok = 0;}
-            double ld[4] = {0, 0, 0, 0}, gd[4] = {0, 0, 0, 0};
-            for(int k = 0; k < 4; k++) {
-                ld[0] += m_d[k] * v1_d[k][0];
-                ld[1] += m_d[k] * (x0_d[k][0] * v1_d[k][1] - x0_d[k][1] * v1_d[k][0]);
-                ld[2] += m_d[k] * (0.5 * (v1_d[k][0]*v1_d[k][0] + v1_d[k][1]*v1_d[k][1]) + w0_d[k] + u1_d[k]);
-                ld[3] += m_d[k] * (0.5 * (v0_d[k][0]*v0_d[k][0] + v0_d[k][1]*v0_d[k][1]) + w0_d[k] + u0_d[k]);
-                if(u1_d[k] < 0.00105) {ok = 0;}
-            }
-            MPI_Allreduce(ld, gd, 4, MPI_DOUBLE, MPI_SUM, comm);
-            const double Lz0_d = (double)n_ranks * (2.0 * 0.5 * 1.41421356 + 2.0 * 2.0 * 0.70710678);
-            if(fabs(gd[0]) > 1.0e-12 || fabs(gd[1] - Lz0_d) > 1.0e-12 || fabs(gd[2] - gd[3]) > 1.0e-12) {ok = 0;}
+            /* Signed |E0| test: T0=2.0, W0=-2.2, U0=0.4 -> E0=+0.2 (|E0|=0.2, sum=4.6); dE_res=-0.01 (5% of |E0|, 0.2% of sum) -> VETO! */
+            const double w_sgn[2] = {-1.1, -1.1}, u_sgn0[2] = {0.2, 0.2};
+            double v_sgn1[2][3] = {{0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}};
+            double u_sgn1[2] = {0.205, 0.205};
+            const double x_sgn[2][3] = {{1.0, 0, 0}, {-1.0, 0, 0}};
+            const double v_sgn0[2][3] = {{0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}};
+            const double duc_z2[2] = {0.0, 0.0};
+            if(project_collective_conservation_core(
+                   2, m_c, g_c, bh_c, x_sgn, v_sgn0, u_sgn0, w_sgn, x_sgn, v_sgn1, u_sgn1, w_sgn, duc_z2,
+                   z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.01, comm)) {ok = 0;}
         }
     }
 
