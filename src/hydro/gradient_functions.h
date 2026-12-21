@@ -26,6 +26,7 @@
 #endif
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
+#include "gradient_self_pair_helpers.h"
 
 #ifndef MINMAX_CHECK
 #define MINMAX_CHECK(x,xmin,xmax) ((x<xmin)?(xmin=x):((x>xmax)?(xmax=x):(1)))
@@ -665,7 +666,10 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
-    for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }
+    {
+        const Vec3<double> glass_term = gradient_glass_acc_pair_term(kernel->dp, kernel->r);
+        for(int k=0;k<3;k++) { out->GlassAcc[k] += glass_term[k]; }
+    }
 #endif
 
 #ifdef DOGRAD_INTERNAL_ENERGY
@@ -733,7 +737,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 #ifdef MAGNETIC
     {
-        double mji_dwk_r = P[j].Mass * kernel->dwk_i / kernel->r;
+        double mji_dwk_r = gradient_sph_mhd_dwk_over_r(P[j].Mass, kernel->dwk_i, kernel->r);
         double B_dot_dp_i = dot(local->GQuant.B, kernel->dp) * mji_dwk_r;
         out->DtB += B_dot_dp_i * dv;
 #ifdef DIVBCLEANING_DEDNER
