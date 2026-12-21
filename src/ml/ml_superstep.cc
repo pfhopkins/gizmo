@@ -5102,7 +5102,26 @@ bool ml_superstep_after_density_check(void)
     }
 #endif
     if(cr != ml_ss_mp::CERT_SEPARATED) {
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+        const std::vector<PreTrialDensitySnap> ref_snaps = g_e4_mprb_probe_injected ? g_ss_ctx.pre_trial_density_snaps : std::vector<PreTrialDensitySnap>{};
+#endif
         ss_restore_pre_trial_density_snaps();
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+        if(g_e4_mprb_probe_injected && !g_e4_mprb_probe_done) {
+            int loc_mc = 1, glob_mc = 0;
+            for(const PreTrialDensitySnap &sn : ref_snaps) {
+                if(sn.p_idx >= 0 && sn.p_idx < NumPart && sn.has_cell && P[sn.p_idx].Type == 0) {
+                    if(memcmp(&CellP[sn.p_idx], &sn.cell_snap, sizeof(struct gas_cell_data)) != 0 ||
+                       P[sn.p_idx].KernelRadius != sn.kernel_radius ||
+                       P[sn.p_idx].NumNgb != sn.num_ngb) {
+                        loc_mc = 0;
+                    }
+                }
+            }
+            MPI_Allreduce(&loc_mc, &glob_mc, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+            g_e4_mprb_snap_memcmp_ok = glob_mc;
+        }
+#endif
         g_ss_ctx.cross_cut_contact = 1;
         return false;
     }
@@ -7108,19 +7127,6 @@ void ml_superstep_before_closing_kick(void)
                 g_e4_mprb_p_rec_exp[d] = g_ss_ctx.p_rec_tot[d]
                                        + (g_ss_ctx.staged_dp_close_valid ? g_ss_ctx.staged_dp_close[d] : 0.0);
             }
-            /* Verify bitwise CellP[] snapshot capture against live frozen core gas cells before recovery */
-            int loc_mc = 1, glob_mc = 0;
-            for(const MlSsMemberSnap &ms : g_ss_ctx.open_snaps_local) {
-                if(ms.is_gas && ms.gas_snap_idx >= 0 && ms.gas_snap_idx < (int)g_ss_ctx.open_gas_snaps_local.size() &&
-                   ms.p_idx >= 0 && ms.p_idx < NumPart && P[ms.p_idx].Type == 0) {
-                    if(memcmp(&CellP[ms.p_idx], &g_ss_ctx.open_gas_snaps_local[(size_t)ms.gas_snap_idx],
-                              sizeof(struct gas_cell_data)) != 0) {
-                        loc_mc = 0;
-                    }
-                }
-            }
-            MPI_Allreduce(&loc_mc, &glob_mc, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            g_e4_mprb_snap_memcmp_ok = glob_mc;
         }
 #endif
         ss_execute_phase_b2_mp_recovery();
