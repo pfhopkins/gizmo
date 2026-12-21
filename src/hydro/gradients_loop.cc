@@ -2070,6 +2070,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
     aux.gpu_in_place      = in_place ? 1 : 0;
     aux.gpu_num_active    = n_act;
 
+    [[maybe_unused]] bool cg_fence_deferred = false;
     for(int grad_iter = 0; grad_iter < NUMBER_OF_GRADIENT_ITERATIONS; grad_iter++) {
         aux.grad_iter = grad_iter;
 
@@ -2175,15 +2176,25 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     }
                     (void)gPhi;
                 });
+#ifndef GIZMO_GPU_ARENA_DEBUG
+                const bool is_last_iter = (grad_iter + 1 == NUMBER_OF_GRADIENT_ITERATIONS);
                 const bool skip_cg_fence = in_place && !need_cg_sync && zero_mass_gas.empty()
-                    && (grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS) && NTask > 1
+                    && (is_last_iter || NTask > 1)
                     && !gizmo_gpu_memory_is_host_coherent();
+#else
+                const bool skip_cg_fence = false;
+#endif
                 if(skip_cg_fence) {
+                    /* Final-iter CG shares the stream drain with grad_gpu_finalize below
+                     * (or the explicit stop drain if finalize is skipped); any CG device
+                     * error is caught by that drain. */
+                    cg_fence_deferred = true;
                     if(gizmo_gpu_check_launch_error("grad_gpu_mhd_cg", n_act)) {
                         gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: MHD-CG kernel launch failed", __FILE__, __LINE__, __FUNCTION__);
                     }
                 } else {
                     Kokkos::fence("grad_gpu_mhd_cg");
+                    cg_fence_deferred = false;
                 }
             } catch(const std::exception &) {
                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: MHD-CG kernel failed", __FILE__, __LINE__, __FUNCTION__);
@@ -2233,6 +2244,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
             const bool cg_async = in_place && zero_mass_gas.empty() && !gizmo_gpu_memory_is_host_coherent();
             gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas(
                 "mhd_cg_iter", cg_async ? &mhd_cg_rec_async : &mhd_cg_rec_sync);
+            cg_fence_deferred = false;
             if(in_place) {
                 d_act = select_device_rows(gizmo_hydro_corridor_external_csr());
             }
@@ -2244,6 +2256,15 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
     /* Post-iter Finalize GPU Kernel (construct_gradient + conduction/viscosity +
      * slope limiters + turb_diff + RT kappas & flux limiters) using the shared
      * single-source-of-truth helpers in gradient_functions.h / rt_functions.h. */
+    if(n_act > 0 && gizmo_controlled_stop_local_reason() != NULL && cg_fence_deferred) {
+        try { Kokkos::fence("grad_gpu_mhd_cg_stop_drain"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "hydro_gradient_calc_gpu_pipeline: deferred CG drain failed on stop",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        cg_fence_deferred = false;
+    }
     if(n_act > 0 && gizmo_controlled_stop_local_reason() == NULL) {
         const int ip = in_place ? 1 : 0;
         GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -2584,7 +2605,17 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 (void)phase_p; (void)d_in; (void)d_out;
             });
             Kokkos::fence("grad_gpu_finalize");
+            cg_fence_deferred = false;
         } catch(const std::exception &) {
+            if(cg_fence_deferred) {
+                try { Kokkos::fence("grad_gpu_finalize_err"); }
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "hydro_gradient_calc_gpu_pipeline: finalize error drain failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                cg_fence_deferred = false;
+            }
             gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: finalize kernel failed", __FILE__, __LINE__, __FUNCTION__);
         }
         if(in_place) {device_end(phase);}
@@ -2831,7 +2862,9 @@ void hydro_gradient_calc(void)
         }
         const bool resident_csr = in_place && !gizmo_gpu_memory_is_host_coherent()
             && (n_act == 0 || (corridor_csr_init && corridor_csr_init->device
-                && corridor_csr_init->device->d_active));
+                && corridor_csr_init->device->d_active
+                && corridor_csr_init->device->num_active == n_act
+                && corridor_csr_init->layout.generation == particle_arena::layout_stamp().generation));
         int gate_in[3]  = { local_ready, -n_act, resident_csr ? 1 : 0 };
         int gate_out[3] = { local_ready, -n_act, resident_csr ? 1 : 0 };
         if(NTask > 1) {

@@ -2184,7 +2184,19 @@ static int pre_hydro_force_ghost_unpack_device(const int *d_slots, const char *d
                                                    HfTeamCopyPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
             });
         device_end(phase);
-        if(class_id < 0 || gizmo_sym_num_active == 0 || !hf_can_queue_ghost_zero(ghost_get_num_ghosts())) {
+#if !defined(GIZMO_GPU_ARENA_DEBUG) && !defined(GHOST_WRITE_DETECTOR) && !defined(GALSF_ISMDUSTCHEM_MODEL)
+        const nlr_external_csr *pre_hf_csr = gizmo_hydro_corridor_external_csr();
+        const bool native_gpu_downstream = hf_uses_native_reverse()
+            && !gizmo_gpu_is_host_backend() && gizmo_particle_storage_device_reads_in_place()
+            && pre_hf_csr != nullptr && pre_hf_csr->device != nullptr && pre_hf_csr->device->d_active != nullptr
+            && pre_hf_csr->layout.generation == particle_arena::layout_stamp().generation;
+#else
+        const bool native_gpu_downstream = false;
+#endif
+        const bool can_defer_unpack = (class_id >= 0 && gizmo_sym_num_active > 0
+                                       && !gizmo_gpu_memory_is_host_coherent()
+                                       && (hf_can_queue_ghost_zero(ghost_get_num_ghosts()) || native_gpu_downstream));
+        if(!can_defer_unpack) {
             exec.fence("pre_hydro_force_unpack_fallback");
             if(gizmo_gpu_check_last_error("pre_hydro_force_unpack_dev", n, 0)) {return 1;}
         } else {

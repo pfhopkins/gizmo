@@ -1240,6 +1240,7 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
 }
 
 /* Forward import owns this wire pool. */
+static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES = 128ULL * 1024ULL;
 struct GxMpiBuffers {
     char *d_send_buf = nullptr;
     size_t d_send_cap = 0;
@@ -1249,10 +1250,26 @@ struct GxMpiBuffers {
     size_t d_send_slots_cap = 0;
     int *d_recv_slots = nullptr;
     size_t d_recv_slots_cap = 0;
+    char *pin_send_buf = nullptr;
+    size_t pin_send_cap = 0;
+    char *pin_recv_buf = nullptr;
+    size_t pin_recv_cap = 0;
 };
 static GxMpiBuffers g_forward_mpi_bufs;
 static GxMpiBuffers g_forward_coherent_bufs;
 static int g_ghost_mpi_buffers_in_use = 0;
+
+static int gx_ensure_pin_small(char *&buf, size_t &cap, size_t need, const char *label)
+{
+    if(need == 0 || need > GX_PLAN_HOST_STAGE_MAX_BYTES) {return 0;}
+    if(buf && cap >= need) {return 1;}
+    char *nb = (char *)gizmo_gpu_alloc_pinned_host(GX_PLAN_HOST_STAGE_MAX_BYTES, label);
+    if(!nb) {return 0;}
+    if(buf) {gizmo_gpu_free_pinned_host(buf);}
+    buf = nb;
+    cap = GX_PLAN_HOST_STAGE_MAX_BYTES;
+    return 1;
+}
 
 static int gx_ensure_dev_slots(int *&buf, size_t &cap_bytes, size_t need_bytes, const char *label)
 {
@@ -2217,6 +2234,45 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     win_fenced = true;
                 }
             }
+            /* Small-payload pinned-host MPI staging on discrete GPU (MPICH_GPU_IPC_ENABLED=0):
+             * keeps pack/unpack at full HBM bandwidth while moving <=128 KiB MPI traffic off
+             * GTL copy-staging onto host shared-memory MPI. */
+            const bool discrete_pin_mpi = gpu_direct_elig && !gizmo_gpu_memory_is_host_coherent()
+                && !gizmo_gpu_is_host_backend();
+            bool stage_send_pin = discrete_pin_mpi && use_dev_send && staged > 0
+                && (size_t)staged * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES
+                && gx_ensure_pin_small(g_forward_mpi_bufs.pin_send_buf, g_forward_mpi_bufs.pin_send_cap,
+                                       (size_t)staged * rb, "gx_fwd_pin_send") != 0;
+            bool stage_recv_pin = discrete_pin_mpi && use_dev_recv && staged_total > 0
+                && (size_t)staged_total * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES
+                && gx_ensure_pin_small(g_forward_mpi_bufs.pin_recv_buf, g_forward_mpi_bufs.pin_recv_cap,
+                                       (size_t)staged_total * rb, "gx_fwd_pin_recv") != 0;
+            if(stage_send_pin) {
+                try {
+                    const Kokkos::DefaultExecutionSpace exec;
+                    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_forward_mpi_bufs.pin_send_buf, (size_t)staged * rb),
+                        Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_sbuf, (size_t)staged * rb));
+                    exec.fence("gx_fwd_pin_send_ready");
+                } catch(...) {
+                    try {gizmo_gpu_fence_device();}
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "gx_pack_and_forward_particle_exchange: pinned send staging recovery fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    stage_send_pin = false;
+                    use_dev_send = false;
+                    pack_aborted = true;
+                    local_exchange_ok = false;
+                    if(gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(90009001,
+                            "gx_pack_and_forward_particle_exchange: pinned send staging failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                }
+            }
             /* A receive window may still be read by an earlier phase's kernel: drain once before posting into it. */
             if(piggyback_home && use_dev_recv && !win_fenced) {
                 Kokkos::fence("gx_import_window_recv_ready");
@@ -2274,26 +2330,53 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t) (staged_total > 0 ? staged_total : 1) * rb);
             }
 
-            gizmo_mpi_alltoallv_p2p((gpu_direct_elig && use_dev_send) ? (const void *)d_sbuf : (const void *)send_rec,
+            gizmo_mpi_alltoallv_p2p((gpu_direct_elig && use_dev_send)
+                                        ? (const void *)(stage_send_pin ? g_forward_mpi_bufs.pin_send_buf : d_sbuf)
+                                        : (const void *)send_rec,
                                     round_send_count, round_send_disp,
-                                    (gpu_direct_elig && use_dev_recv) ? (void *)d_rbuf : (void *)recv_rec,
+                                    (gpu_direct_elig && use_dev_recv)
+                                        ? (void *)(stage_recv_pin ? g_forward_mpi_bufs.pin_recv_buf : d_rbuf)
+                                        : (void *)recv_rec,
                                     round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
             if(piggyback_home) {
+                const bool round_hbm_send = gpu_direct_elig && use_dev_send && !stage_send_pin;
+                const bool round_hbm_recv = gpu_direct_elig && use_dev_recv && !stage_recv_pin;
                 if(!gpu_direct_elig && (staged > 0 || staged_total > 0)) {all_window = false;}
                 if(gpu_direct_elig && (use_dev_send || use_dev_recv)) {
                     g_gx_corridor_diag.win_rounds++;
                     if(full_record) {g_gx_corridor_diag.fullrec_rounds++;}
                 }
                 if((staged > 0 && !use_dev_send) || (staged_total > 0 && !use_dev_recv)) {all_window = false;}
-                if((staged > 0 && !use_dev_send) || (staged_total > 0 && !use_dev_recv)) {g_gx_corridor_diag.win_host_rounds++;}
-                if(gpu_direct_elig && use_dev_send) {g_gx_corridor_diag.win_bytes += (long long)staged * (long long)rb;}
+                if((staged > 0 && !round_hbm_send) || (staged_total > 0 && !round_hbm_recv)) {g_gx_corridor_diag.win_host_rounds++;}
+                if(round_hbm_send) {g_gx_corridor_diag.win_bytes += (long long)staged * (long long)rb;}
             }
 
+            bool pin_recv_h2d_submitted = false;
             if(use_dev_recv) {
                 if(staged_total > 0) {
                     if(gpu_host_stage_elig && !gizmo_gpu_copy_to_device_staged(d_rbuf, recv_rec, (size_t)staged_total * rb)) {
                         use_dev_recv = false; all_rounds_unpacked_on_device = false; local_exchange_ok = false;
                         if(gizmo_controlled_stop_local_reason() == NULL) {gizmo_request_controlled_stop(90009001, "gx_pack_and_forward_particle_exchange: coherent receive staging copy failed", __FILE__, __LINE__, __FUNCTION__);}
+                    } else if(stage_recv_pin) {
+                        /* Async H2D into d_rbuf on the default stream; tracked via unpack_done_event
+                         * independently of the unpack callback return code. */
+                        try {
+                            const Kokkos::DefaultExecutionSpace exec;
+                            using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                            Kokkos::deep_copy(exec,
+                                Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_rbuf, (size_t)staged_total * rb),
+                                Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_forward_mpi_bufs.pin_recv_buf, (size_t)staged_total * rb));
+                            pin_recv_h2d_submitted = true;
+                        } catch(...) {
+                            try {gizmo_gpu_fence_device();}
+                            catch(...) {
+                                gizmo_fatal_hard_exit_reviewed(90009003,
+                                    "gx_pack_and_forward_particle_exchange: pinned H2D recovery fence failed",
+                                    __FILE__, __LINE__, __FUNCTION__);
+                            }
+                            use_dev_recv = false; all_rounds_unpacked_on_device = false; local_exchange_ok = false;
+                            if(gizmo_controlled_stop_local_reason() == NULL) {gizmo_request_controlled_stop(90009001, "gx_pack_and_forward_particle_exchange: pinned H2D staging copy failed", __FILE__, __LINE__, __FUNCTION__);}
+                        }
                     }
                 }
                 if(use_dev_recv && staged_total > 0) {
@@ -2364,12 +2447,23 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                         gizmo_request_controlled_stop(90009001, "native corridor receive declined device unpack",
                                                       __FILE__, __LINE__, __FUNCTION__);
                     } else if(unp_rc == 0) {
+                        if(pin_recv_h2d_submitted) {
+                            try {Kokkos::DefaultExecutionSpace().fence("gx_fwd_pin_recv_fb");}
+                            catch(...) {
+                                gizmo_fatal_hard_exit_reviewed(90009003,
+                                    "gx_pack_and_forward_particle_exchange: pinned H2D fallback fence failed",
+                                    __FILE__, __LINE__, __FUNCTION__);
+                            }
+                            pin_recv_h2d_submitted = false;
+                        }
                         all_rounds_unpacked_on_device = false;
                         begin_host_home();
-                        bool fallback_ready = recv_rec != nullptr;
+                        const char *fb_buf = recv_rec ? recv_rec : (stage_recv_pin ? g_forward_mpi_bufs.pin_recv_buf : nullptr);
+                        bool fallback_ready = (fb_buf != nullptr);
                         if(!fallback_ready) {
                             recv_rec = (char *) mymalloc("gx_fwd_rR_fb", (size_t)staged_total * rb);
                             fallback_ready = gizmo_gpu_copy_from_device_staged(recv_rec, d_rbuf, (size_t)staged_total * rb) != 0;
+                            fb_buf = recv_rec;
                         }
                         if(fallback_ready) {
 #ifdef _OPENMP
@@ -2383,7 +2477,7 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 #endif
                                 for(int k = 0; k < round_recv_count[t]; k++)
                                 {
-                                    const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
+                                    const char *src = fb_buf + (size_t) (staged_disp[t] + k) * rb;
                                     const int dst_h = round_recv_disp[t] + k;
                                     if(recv_home_host) {memcpy(&recv_home_host[dst_h], src + home_off, sizeof(int));}
                                     if(!host_home_set.empty()) {host_home_set[(size_t)dst_h] = 1;}
@@ -2405,36 +2499,39 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     }
                 }
             } else {
+                const char *hb = recv_rec ? recv_rec : (stage_recv_pin ? g_forward_mpi_bufs.pin_recv_buf : nullptr);
                 if(staged_total > 0) {all_rounds_unpacked_on_device = false;}
-                if(staged_total > 0) {begin_host_home();}
+                if(staged_total > 0 && hb != nullptr && local_exchange_ok) {
+                    begin_host_home();
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged_total))
 #endif
-                for(int t = 0; t < NTask; t++)
-                {
-                    if(round_recv_count[t] <= 0) {continue;}
+                    for(int t = 0; t < NTask; t++)
+                    {
+                        if(round_recv_count[t] <= 0) {continue;}
 #ifdef _OPENMP
 #pragma omp for schedule(static) nowait
 #endif
-                    for(int k = 0; k < round_recv_count[t]; k++)
-                    {
-                        const char *src = recv_rec + (size_t) (staged_disp[t] + k) * rb;
-                        const int dst_h = round_recv_disp[t] + k;
-                        if(recv_home_host) {memcpy(&recv_home_host[dst_h], src + home_off, sizeof(int));}
-                        if(!host_home_set.empty()) {host_home_set[(size_t)dst_h] = 1;}
-                        const int dst_slot = recv_target_slots ? recv_target_slots[dst_h]
-                                                               : (slot_base + dst_h);
-                        rec->unpack(dst_slot, src);
+                        for(int k = 0; k < round_recv_count[t]; k++)
+                        {
+                            const char *src = hb + (size_t) (staged_disp[t] + k) * rb;
+                            const int dst_h = round_recv_disp[t] + k;
+                            if(recv_home_host) {memcpy(&recv_home_host[dst_h], src + home_off, sizeof(int));}
+                            if(!host_home_set.empty()) {host_home_set[(size_t)dst_h] = 1;}
+                            const int dst_slot = recv_target_slots ? recv_target_slots[dst_h]
+                                                                   : (slot_base + dst_h);
+                            rec->unpack(dst_slot, src);
+                        }
                     }
+                    if(piggyback_home) {host_home_written_slots += staged_total;}
                 }
-                if(piggyback_home && staged_total > 0) {host_home_written_slots += staged_total;}
             }
 
             if(recv_rec) {myfree(recv_rec);}
             if(send_rec) {myfree(send_rec);}
-            /* Keep the unpack completion asynchronous until the receive buffer is reused. */
-            if(device_unpack_launched) {
-                if(dev_home_fast_check && any_dev_home_round) {
+            /* Keep the unpack (and any async pinned H2D) completion tracked until the receive buffer is reused. */
+            if(device_unpack_launched || pin_recv_h2d_submitted) {
+                if(device_unpack_launched && dev_home_fast_check && any_dev_home_round) {
                     try {
                         using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
                         Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
@@ -4829,6 +4926,8 @@ struct GhostPlanBuffers : GxMpiBuffers {
     struct RecvSlot {
         char *buf = nullptr;
         size_t cap = 0;
+        char *pin_buf = nullptr;
+        size_t pin_cap = 0;
         void *reader_done = nullptr;
         int in_use = 0;
     } recv[2];
@@ -4843,7 +4942,6 @@ static GhostStridePlan  g_stride_plan;
 static GhostStridePlan  g_corridor_plan, g_parked_corridor_plan;
 static constexpr size_t GIZMO_STRIDE_PLAN_PINNED_CAP_BYTES = 64ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_STRIDE_PLAN_FLAT_CAP_BYTES   = 32ULL * 1024ULL * 1024ULL;
-static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES       = 128ULL * 1024ULL;
 static unsigned long long g_tsub_diag_async_ok = 0;
 static unsigned long long g_tsub_diag_async_decline = 0;
 static unsigned long long g_tsub_diag_sync_calls = 0;
@@ -5154,6 +5252,11 @@ static void gx_plan_recv_slots_release(GhostPlanBuffers &wire)
             gizmo_gpu_free_mpi_direct(slot.buf);
             slot.buf = nullptr;
             slot.cap = 0;
+        }
+        if(slot.pin_buf) {
+            gizmo_gpu_free_pinned_host(slot.pin_buf);
+            slot.pin_buf = nullptr;
+            slot.pin_cap = 0;
         }
         slot.in_use = 0;
     }
@@ -5496,6 +5599,22 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
             trimmed |= (pool->d_send_buf || pool->d_recv_buf);
             gx_stride_free_dev_buf(pool->d_send_buf, pool->d_send_cap, dev_fenced);
             gx_stride_free_dev_buf(pool->d_recv_buf, pool->d_recv_cap, dev_fenced);
+        }
+        if(shutdown) {
+            if(pool->pin_send_buf || pool->pin_recv_buf) {
+                gx_stride_fence_device_safe(dev_fenced);
+                if(pool->pin_send_buf) {
+                    gizmo_gpu_free_pinned_host(pool->pin_send_buf);
+                    pool->pin_send_buf = nullptr;
+                    pool->pin_send_cap = 0;
+                }
+                if(pool->pin_recv_buf) {
+                    gizmo_gpu_free_pinned_host(pool->pin_recv_buf);
+                    pool->pin_recv_buf = nullptr;
+                    pool->pin_recv_cap = 0;
+                }
+                trimmed = 1;
+            }
         }
         if(pool->d_send_slots) {
             gx_stride_fence_device_safe(dev_fenced);
@@ -5998,31 +6117,66 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                                  "corridor could not reserve the GPU-direct receive slab");
     }
     // Build admission checks every peer extent at max_rec_bytes.
+    const bool discrete_pin_mpi = !gizmo_gpu_memory_is_host_coherent() && !gizmo_gpu_is_host_backend();
+    const size_t send_bytes = (size_t)ns * rb;
+    const size_t recv_bytes = (size_t)nr * rb;
+    bool stage_send_pin = discrete_pin_mpi && ns > 0 && send_bytes <= GX_PLAN_HOST_STAGE_MAX_BYTES
+        && gx_ensure_pin_small(wire.pin_send_buf, wire.pin_send_cap, send_bytes, "gx_corridor_pin_send") != 0;
+    const bool stage_recv_pin = discrete_pin_mpi && nr > 0 && recv_bytes <= GX_PLAN_HOST_STAGE_MAX_BYTES
+        && gx_ensure_pin_small(wire.recv[slot].pin_buf, wire.recv[slot].pin_cap, recv_bytes, "gx_corridor_pin_recv") != 0;
     MPI_Request *requests = wire.reqs.data();
     MPI_Status *statuses = wire.statuses.data();
     int n_req = 0;
     char *recv = nr ? wire.recv[slot].buf : nullptr;
+    char *recv_mpi = nr ? (stage_recv_pin ? wire.recv[slot].pin_buf : recv) : nullptr;
     for(int peer = 0; peer < peers; ++peer) {
         const int count = roff[peer + 1] - roff[peer];
         if(!count) {continue;}
         gx_corridor_wire_require(
-            MPI_Irecv(recv + (size_t)roff[peer] * rb, (int)((size_t)count * rb), MPI_BYTE,
+            MPI_Irecv(recv_mpi + (size_t)roff[peer] * rb, (int)((size_t)count * rb), MPI_BYTE,
                       plan.peers[peer].peer, tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
             "corridor device receive could not be posted");
-        if(rec.native_hydro) {g_gx_corridor_diag.refresh_device_recv += (long long)count * rb;}
+        if(rec.native_hydro) {
+            if(stage_recv_pin) {g_gx_corridor_diag.refresh_host_recv += (long long)count * rb;}
+            else {g_gx_corridor_diag.refresh_device_recv += (long long)count * rb;}
+        }
     }
     if(ns) {
         gx_corridor_wire_require(rec.pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb) > 0
                                  && gizmo_controlled_stop_local_reason() == nullptr,
                                  "corridor GPU-direct pack failed after receive posting");
+        if(stage_send_pin) {
+            bool d2h_ok = true;
+            try {
+                const GxPlanExec exec;
+                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(wire.pin_send_buf, send_bytes),
+                    Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(wire.d_send_buf, send_bytes));
+                exec.fence("gx_corridor_pin_send_ready");
+            } catch(...) {
+                int fenced = 0;
+                if(!gx_stride_fence_device_safe(fenced)) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "corridor pinned send staging recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                d2h_ok = false;
+            }
+            if(!d2h_ok) {stage_send_pin = false;}
+        }
+        const char *send_mpi = stage_send_pin ? wire.pin_send_buf : wire.d_send_buf;
         for(int peer = 0; peer < peers; ++peer) {
             const int count = soff[peer + 1] - soff[peer];
             if(!count) {continue;}
             gx_corridor_wire_require(
-                MPI_Isend(wire.d_send_buf + (size_t)soff[peer] * rb, (int)((size_t)count * rb), MPI_BYTE,
+                MPI_Isend(send_mpi + (size_t)soff[peer] * rb, (int)((size_t)count * rb), MPI_BYTE,
                           plan.peers[peer].peer, tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
                 "corridor device send could not be posted");
-            if(rec.native_hydro) {g_gx_corridor_diag.refresh_device_send += (long long)count * rb;}
+            if(rec.native_hydro) {
+                if(stage_send_pin) {g_gx_corridor_diag.refresh_host_send += (long long)count * rb;}
+                else {g_gx_corridor_diag.refresh_device_send += (long long)count * rb;}
+            }
         }
     }
     if(n_req) {
@@ -6040,6 +6194,19 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
         ++r;
     }
     if(nr) {
+        if(stage_recv_pin) {
+            bool h2d_ok = true;
+            try {
+                const GxPlanExec exec;
+                using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(recv, recv_bytes),
+                    Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(wire.recv[slot].pin_buf, recv_bytes));
+            } catch(...) {
+                h2d_ok = false;
+            }
+            gx_corridor_wire_require(h2d_ok, "corridor pinned receive H2D staging failed");
+        }
         gx_corridor_wire_require(rec.unpack_device(plan.d_recv_flat[flat_idx], recv, nr, rb, rflat, flat_idx) > 0
                                  && gizmo_controlled_stop_local_reason() == nullptr
                                  && gx_plan_recv_slot_record(wire, slot),
@@ -6782,6 +6949,234 @@ static bool gx_corridor_compact_device_side(GhostStridePlan &plan, GxCorridorMap
     return !gizmo_gpu_check_last_error("corridor_device_maps", work.n, 0);
 }
 
+static int gx_corridor_try_admit_small_fused(GhostStridePlan &plan, size_t max_bytes,
+                                             const GxPlanExec &exec, const particle_data *particles,
+                                             uint64_t active_bins)
+{
+#if !defined(KOKKOS_ENABLE_HIP) && !defined(KOKKOS_ENABLE_CUDA)
+    (void)plan; (void)max_bytes; (void)exec; (void)particles; (void)active_bins;
+    return -1;
+#else
+    if(gizmo_gpu_is_host_backend()
+       || !Kokkos::SpaceAccessibility<GxPlanExec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+        return -1;
+    }
+    constexpr int kSmallMax = 2048;
+    const int n_send = ghost_send_home_count, n_recv = NumGhostParticles;
+    if(n_send < 0 || n_recv < 0) {return 0;}
+    if((n_send == 0 && n_recv == 0) || n_send > kSmallMax || n_recv > kSmallMax) {return -1;}
+    const int n_peers = (int)plan.peers.size();
+    const int first = NumPart_before_ghost;
+    constexpr int n_ranges = GHOST_CORRIDOR_INACTIVE_GAS - GHOST_CORRIDOR_ACTIVE_GAS + 1;
+    const int stride = n_peers + 1;
+    const int flag_at = n_ranges * stride;
+    const size_t off_n = (size_t)flag_at + 1;
+
+    struct SmallSideDesc {
+        bool active = false;
+        bool sending = false;
+        int n = 0;
+        int first = 0;
+        int n_peers = 0;
+        int stride = 0;
+        int flag_at = 0;
+        const int *boundary = nullptr;
+        const int *raw = nullptr;
+        int *h_off = nullptr;
+        int *dest[n_ranges] = {};
+    };
+    SmallSideDesc sides[2]{};
+    bool grew_flat_fenced = false;
+
+    for(int s = 0; s < 2; ++s) {
+        const bool sending = (s == 0);
+        const int n = sending ? n_send : n_recv;
+        const int *peer_disp = sending ? ghost_wb_send_disp : ghost_wb_recv_disp;
+        const int *peer_count = sending ? ghost_wb_send_count : ghost_wb_recv_count;
+        auto &offsets = sending ? plan.send_peer_off : plan.recv_peer_off;
+        auto &slots = sending ? plan.d_send_flat : plan.d_recv_flat;
+        auto &caps = sending ? plan.d_send_flat_cap : plan.d_recv_flat_cap;
+        auto &scratch = g_corridor_map_scratch[s];
+
+        long long pos = 0;
+        std::vector<int> &host = scratch.host_tmp;
+        const int *resident_slots = sending ? g_ghost_send_home_dev : nullptr;
+        const bool upload_slots = sending && !resident_slots;
+        const size_t host_n = (size_t)n_peers + 1 + (upload_slots ? (size_t)n : 0);
+        host.resize(host_n);
+        for(int k = 0; k < n_peers; ++k) {
+            const int peer = plan.peers[k].peer;
+            if(peer_count[peer] < 0 || (peer_count[peer] && peer_disp[peer] != pos)) {return 0;}
+            host[k] = (int)pos;
+            pos += peer_count[peer];
+            if(pos > n) {return 0;}
+        }
+        if(pos != n) {return 0;}
+        host[n_peers] = n;
+        for(int range = GHOST_CORRIDOR_ACTIVE_GAS; range <= GHOST_CORRIDOR_INACTIVE_GAS; ++range) {
+            offsets[range].assign(n_peers + 1, 0);
+        }
+        if(n == 0) {continue;}
+        if(upload_slots) {memcpy(host.data() + n_peers + 1, ghost_send_home_idx, (size_t)n * sizeof(int));}
+
+        size_t add_bytes = 0;
+        for(int range = 0; range < n_ranges; ++range) {
+            if(caps[range] < (size_t)n) {add_bytes += (size_t)n * sizeof(int);}
+        }
+        if(add_bytes && !gizmo_device_has_room(add_bytes, 0.5)) {return -1;}
+        for(int range = 0; range < n_ranges; ++range) {
+            if(caps[range] < (size_t)n) {
+                auto *fresh = (int *)gizmo_gpu_alloc_device((size_t)n * sizeof(int), "corridor_compact_slot_map");
+                if(!fresh) {return -1;}
+                if(slots[range]) {
+                    if(!grew_flat_fenced) {exec.fence("corridor_small_flat_grow"); grew_flat_fenced = true;}
+                    gizmo_gpu_free_device_unfenced(slots[range]);
+                }
+                slots[range] = fresh;
+                caps[range] = (size_t)n;
+            }
+            sides[s].dest[range] = slots[range];
+        }
+        if(scratch.h_upload.extent(0) < host_n) {
+            const size_t cap = std::max(host_n, host_n + (host_n >> 2));
+            scratch.h_upload = GxPlanPinned<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_wire_upload_pin"), cap);
+        }
+        if(scratch.h_offsets.extent(0) < off_n) {
+            scratch.h_offsets = GxPlanPinned<int>(Kokkos::view_alloc(Kokkos::WithoutInitializing, "corridor_peer_offsets_pin"), off_n);
+        }
+        memcpy(scratch.h_upload.data(), host.data(), host_n * sizeof(int));
+
+        sides[s].active = true;
+        sides[s].sending = sending;
+        sides[s].n = n;
+        sides[s].first = first;
+        sides[s].n_peers = n_peers;
+        sides[s].stride = stride;
+        sides[s].flag_at = flag_at;
+        sides[s].boundary = scratch.h_upload.data();
+        sides[s].raw = resident_slots ? resident_slots : (scratch.h_upload.data() + n_peers + 1);
+        sides[s].h_off = scratch.h_offsets.data();
+    }
+
+    using ScratchInt = Kokkos::View<int *, GxPlanExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    const size_t shmem_bytes = ScratchInt::shmem_size(256) * 2 + ScratchInt::shmem_size(1);
+    try {
+    const auto policy = Kokkos::TeamPolicy<GxPlanExec>(exec, 2, 256)
+                            .set_scratch_size(0, Kokkos::PerTeam(shmem_bytes));
+    const SmallSideDesc s0 = sides[0], s1 = sides[1];
+    Kokkos::parallel_for("corridor_admit_small_fused", policy,
+        KOKKOS_LAMBDA(const Kokkos::TeamPolicy<GxPlanExec>::member_type &team) {
+            const SmallSideDesc sd = (team.league_rank() == 0) ? s0 : s1;
+            if(!sd.active) {return;}
+            ScratchInt s_p0(team.team_scratch(0), 256);
+            ScratchInt s_p1(team.team_scratch(0), 256);
+            ScratchInt s_bad(team.team_scratch(0), 1);
+            const int tid = team.team_rank();
+            if(tid == 0) {s_bad(0) = 0;}
+            team.team_barrier();
+
+            int base_c0 = 0, base_c1 = 0;
+            for(int tile_lo = 0; tile_lo < sd.n; tile_lo += 256) {
+                const int tile_hi = (tile_lo + 256 < sd.n) ? (tile_lo + 256) : sd.n;
+                const int tile_n = tile_hi - tile_lo;
+                int cls = 3, slot = -1;
+                if(tid < tile_n) {
+                    const int k = tile_lo + tid;
+                    slot = sd.sending ? sd.raw[k] : (sd.first + k);
+                    if(slot >= 0 && !(sd.sending && slot >= sd.first)) {
+                        if(particles[slot].Type != 0) {cls = 2;}
+                        else {
+                            const int bin = particles[slot].TimeBin;
+                            if(bin >= 0 && bin < TIMEBINS) {cls = (active_bins & (uint64_t{1} << bin)) ? 0 : 1;}
+                        }
+                    }
+                    if(cls == 3) {Kokkos::atomic_or(&s_bad(0), 1);}
+                }
+                s_p0(tid) = (tid < tile_n && cls == 0) ? 1 : 0;
+                s_p1(tid) = (tid < tile_n && cls == 1) ? 1 : 0;
+                team.team_barrier();
+
+                for(int step = 1; step < 256; step <<= 1) {
+                    const int idx = ((tid + 1) * (step << 1)) - 1;
+                    if(idx < 256) {
+                        s_p0(idx) += s_p0(idx - step);
+                        s_p1(idx) += s_p1(idx - step);
+                    }
+                    team.team_barrier();
+                }
+                const int tile_tot0 = s_p0(255), tile_tot1 = s_p1(255);
+                team.team_barrier();
+                if(tid == 255) {s_p0(255) = 0; s_p1(255) = 0;}
+                team.team_barrier();
+                for(int step = 128; step >= 1; step >>= 1) {
+                    const int idx = ((tid + 1) * (step << 1)) - 1;
+                    if(idx < 256) {
+                        const int t0 = s_p0(idx - step); s_p0(idx - step) = s_p0(idx); s_p0(idx) += t0;
+                        const int t1 = s_p1(idx - step); s_p1(idx - step) = s_p1(idx); s_p1(idx) += t1;
+                    }
+                    team.team_barrier();
+                }
+
+                for(int p = tid; p <= sd.n_peers; p += 256) {
+                    const int b = sd.boundary[p];
+                    if(b >= tile_lo && b < tile_hi) {
+                        const int l0 = base_c0 + s_p0(b - tile_lo);
+                        const int l1 = base_c1 + s_p1(b - tile_lo);
+                        sd.h_off[0 * sd.stride + p] = l0;
+                        sd.h_off[1 * sd.stride + p] = l0 + l1;
+                        sd.h_off[2 * sd.stride + p] = b;
+                        sd.h_off[3 * sd.stride + p] = l1;
+                    }
+                }
+                if(tid < tile_n) {
+                    const int k = tile_lo + tid;
+                    const int l0 = base_c0 + s_p0(tid);
+                    const int l1 = base_c1 + s_p1(tid);
+                    if(cls == 0) {sd.dest[0][l0] = slot;}
+                    if(cls <= 1) {sd.dest[1][l0 + l1] = slot;}
+                    sd.dest[2][k] = slot;
+                    if(cls == 1) {sd.dest[3][l1] = slot;}
+                }
+                base_c0 += tile_tot0;
+                base_c1 += tile_tot1;
+                team.team_barrier();
+            }
+            for(int p = tid; p <= sd.n_peers; p += 256) {
+                if(sd.boundary[p] == sd.n) {
+                    sd.h_off[0 * sd.stride + p] = base_c0;
+                    sd.h_off[1 * sd.stride + p] = base_c0 + base_c1;
+                    sd.h_off[2 * sd.stride + p] = sd.n;
+                    sd.h_off[3 * sd.stride + p] = base_c1;
+                }
+            }
+            if(tid == 0) {sd.h_off[sd.flag_at] = s_bad(0);}
+        });
+
+    OTH_CONTROL_SITE(CorridorPlanFence);
+    exec.fence("corridor wire offsets ready");
+    } catch(...) {
+        int fenced = 0;
+        if(!gx_stride_fence_device_safe(fenced)) {return 0;}
+        return -1;
+    }
+    if(gizmo_gpu_check_last_error("corridor_admit_small_fused", n_send + n_recv, 0)) {return 0;}
+    for(int s = 0; s < 2; ++s) {
+        if(!sides[s].active) {continue;}
+        const int *h_off = sides[s].h_off;
+        if(h_off[flag_at]) {return 0;}
+        auto &offsets = (s == 0) ? plan.send_peer_off : plan.recv_peer_off;
+        for(int range = GHOST_CORRIDOR_ACTIVE_GAS; range <= GHOST_CORRIDOR_INACTIVE_GAS; ++range) {
+            const int *src = h_off + (size_t)range * stride;
+            std::copy(src, src + stride, offsets[range].begin());
+            for(int p = 0; p < n_peers; ++p) {
+                if((size_t)(offsets[range][p + 1] - offsets[range][p]) > INT_MAX / max_bytes) {return 0;}
+            }
+        }
+    }
+    return 1;
+#endif
+}
+
 static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffers &wire, size_t max_bytes)
 {
     const GxMpiBufferUse wire_use;   /* installed send provenance stays leased across plan allocations */
@@ -6808,17 +7203,22 @@ static bool gx_corridor_admit_device_maps(GhostStridePlan &plan, GhostPlanBuffer
     GxCorridorSideWork send_work{}, recv_work{};
     bool ready = false;
     try {
-        ready = gx_corridor_classify_device_side(plan, g_corridor_map_scratch[0], true, max_bytes, exec, phase.p, active_bins, send_work)
-             && gx_corridor_classify_device_side(plan, g_corridor_map_scratch[1], false, max_bytes, exec, phase.p, active_bins, recv_work);
-        if(ready && (send_work.active || recv_work.active)) {
-            OTH_CONTROL_SITE(CorridorPlanFence);
-            exec.fence("corridor wire offsets ready");
-            ready = !gizmo_gpu_check_last_error("corridor_wire_offsets", 0, 0)
-                 && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[0], send_work, exec)
-                 && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[1], recv_work, exec);
-        } else if(!ready && (send_work.active || recv_work.active)) {
-            int fenced = 0;
-            gx_stride_fence_device_safe(fenced);
+        const int fused_rc = gx_corridor_try_admit_small_fused(plan, max_bytes, exec, phase.p, active_bins);
+        if(fused_rc >= 0) {
+            ready = (fused_rc > 0);
+        } else {
+            ready = gx_corridor_classify_device_side(plan, g_corridor_map_scratch[0], true, max_bytes, exec, phase.p, active_bins, send_work)
+                 && gx_corridor_classify_device_side(plan, g_corridor_map_scratch[1], false, max_bytes, exec, phase.p, active_bins, recv_work);
+            if(ready && (send_work.active || recv_work.active)) {
+                OTH_CONTROL_SITE(CorridorPlanFence);
+                exec.fence("corridor wire offsets ready");
+                ready = !gizmo_gpu_check_last_error("corridor_wire_offsets", 0, 0)
+                     && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[0], send_work, exec)
+                     && gx_corridor_compact_device_side(plan, g_corridor_map_scratch[1], recv_work, exec);
+            } else if(!ready && (send_work.active || recv_work.active)) {
+                int fenced = 0;
+                gx_stride_fence_device_safe(fenced);
+            }
         }
     } catch(...) {
         ready = false;

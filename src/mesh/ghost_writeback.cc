@@ -120,28 +120,75 @@ struct HydroReversePeer {
 struct HydroReverseHeader {
     int count[hydro_reverse_callbacks];
 };
+constexpr int hydro_reverse_small_max = 1024;
+constexpr size_t hydro_reverse_r2_host_max_bytes = 128ULL * 1024ULL;
+constexpr int hydro_reverse_inline_cap = (sizeof(HydroReverseRecord) <= 16)
+    ? (256 / (int)sizeof(HydroReverseRecord)) : 0;
+struct HydroReverseInlineMsg {
+    int count[hydro_reverse_callbacks];
+    int inline_n;
+#if !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    HydroReverseRecord rec[hydro_reverse_inline_cap > 0 ? hydro_reverse_inline_cap : 1];
+#endif
+};
+
+struct HydroReverseCallState {
+    bool fast_no_allreduce = false;
+    bool ns_fast_packed = false;
+    int base = 0;
+    int n_peers = 0;
+    int ns = 0;
+    int n_req = 0;
+    int n_compact[hydro_reverse_callbacks]{};
+    long long n_touched_ll = 0;
+    long long total_touched = 0;
+    unsigned long long epoch = 0;
+    double t_enter = 0.0;
+    double t_post = 0.0;
+    const int *ranks = nullptr;
+    const std::vector<int> *fast_cb_start = nullptr;
+};
 
 struct HydroReverseBuffers {
     HydroReverseBuffer<unsigned int> seen;
-    HydroReverseBuffer<int> touched, counter, owner, motion_rows;
+    HydroReverseBuffer<int> touched, counter, owner, motion_rows, bad_flag;
     HydroReverseBuffer<int> compact[hydro_reverse_callbacks];
     HydroReverseBuffer<HydroReversePeer> peers;
     HydroReverseBuffer<uint64_t> order;
     HydroReverseBuffer<HydroReverseRecord> stage_send, stage_recv;   // multi-round window staging only
-    std::vector<HydroReverseRecord> host_send, host_recv;
+    std::vector<HydroReverseRecord> host_send, host_recv, host_recv_small;
     std::vector<int> schedule;
     unsigned long long epoch = 0;
     unsigned int generation = 0;
     bool active = false;
     std::vector<HydroReversePeer> send_peers, recv_peers;
-    std::vector<HydroReverseHeader> send_head, recv_head;
+    std::vector<HydroReverseInlineMsg> send_inline, recv_inline;
     std::vector<MPI_Request> requests;
     std::vector<MPI_Status> statuses;
     std::vector<int> host_rows;          // a small exchange's touched rows, counted per peer on the host
     Kokkos::View<uint64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pinned_keys;
+    Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pin_meta;
+    Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pin_send_g;
+    Kokkos::View<HydroReverseRecord *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pin_send_rec;
+    Kokkos::View<HydroReverseRecord *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pin_recv_rec;
+    Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pin_motion_rows;
+    Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pin_run_off;
+    Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE> pin_bad_flag;
 };
 HydroReverseBuffers hydro_reverse;
 long long hydro_reverse_skip_hits = 0;
+#ifdef OTH_P0_SCOREBOARD
+struct HydroReverseSplitDiag {
+    long long calls = 0;
+    long long inline_full = 0;
+    long long round2 = 0;
+    double extract_s = 0.0;
+    double r1_s = 0.0;
+    double r2_s = 0.0;
+    double commit_s = 0.0;
+};
+HydroReverseSplitDiag hydro_reverse_diag;
+#endif
 /* Up to this many rows, a sort or per-peer count is done on the host: a device sort or count kernel
    costs several launches and fences, which on a step with a few active cells exceed the work. */
 constexpr int hydro_reverse_host_rows = 4096;
@@ -263,211 +310,73 @@ HydroGhostTouches ghost_writeback_hydro_device_view()
             ghost_get_num_local(), ghost_get_num_ghosts(), wire.generation};
 }
 
-void ghost_writeback_hydro_device_end(bool extract_wakeups) try
+static void ghost_writeback_hydro_device_complete(const HydroReverseCallState &st,
+                                                  particle_arena::DevicePhase *phase_ptr,
+                                                  bool *phase_open_ptr)
 {
     auto &wire = hydro_reverse;
-    hydro_reverse_require(wire.active, "hydro reverse exchange was not opened");
-    wire.active = false;
-    ghost_write_detector_register_writeback();
-    if(NTask <= 1) {return;}
-    const int *ranks = nullptr, *forward_send = nullptr, *forward_recv = nullptr;
-    int n_peers = 0;
-    hydro_reverse_require(ghost_wb_peer_topology(&ranks, &n_peers, &forward_send, &forward_recv),
-                          "hydro reverse peer map is unavailable");
-
     const auto exec = HydroReverseExec();
-    const int base = ghost_get_num_local(), n_ghost = ghost_get_num_ghosts();
-    hydro_reverse_require(n_peers || !n_ghost, "hydro reverse zero-peer rank has ghosts");
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    constexpr bool mass_callback = true;
-#else
-    constexpr bool mass_callback = false;
+    const bool can_pin_small = !gizmo_gpu_is_host_backend()
+        && Kokkos::SpaceAccessibility<HydroReverseExec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+    const int base = st.base;
+    const int n_peers = st.n_peers;
+    const int ns = st.ns;
+    const int n_req_r1 = st.n_req;
+    const long long n_touched_ll = st.n_touched_ll;
+    const long long total_touched = st.total_touched;
+    const bool fast_no_allreduce = st.fast_no_allreduce;
+    const bool ns_fast_packed = st.ns_fast_packed;
+    const int *ranks = st.ranks;
+    const auto &fast_cb_start = *st.fast_cb_start;
+#ifdef OTH_P0_SCOREBOARD
+    const double t_enter = st.t_enter;
+    const double t_post = st.t_post;
 #endif
-    /* With no callback to extract there is nothing to read back or scan. */
-    int n_seen = 0;
-    if(n_ghost && (extract_wakeups || mass_callback)) {
-        hydro_reverse_require(wire.epoch == ghost_provenance_epoch()
-                              && gizmo_gpu_copy_from_device_staged(&n_seen, wire.counter.data(), sizeof(int))
-                              && n_seen >= 0 && n_seen <= n_ghost,
-                              "hydro reverse invalid touched ghost list");
-    }
-    /* A sparse touched list is sorted and scanned in O(n_seen); a dense one is filtered by one scan of the
-       ghost range's generation stamps, which yields the same ascending order without a sort. */
-#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    /* Metal changes may target an inactive ghost without a wakeup stamp. */
-    const bool sparse = false;
-    const int scan_capacity = n_ghost;
-#else
-    const bool sparse = (long long)n_seen * 8 <= n_ghost;
-    const int scan_capacity = n_seen;
-#endif
-    if(sparse && n_seen > 1) {Kokkos::sort(exec, HydroReverseSlice<int>(wire.touched.data(), n_seen));}
-    particle_arena::DevicePhase phase{};
-    int n_compact[hydro_reverse_callbacks]{};
-    if(scan_capacity) {
-        phase = particle_arena::device_begin(hydro_reverse_fields(), 0, "hydro_reverse_pack");
-        const auto *p = phase.p;
-        [[maybe_unused]] const auto *cell = phase.cell;
-        /* Callback 0 counts in the low word of the running sum, callback 1 in the high word; each
-           callback's rows are a subset of the scan, so scan_capacity bounds each compact buffer. */
-        const bool wakeups = extract_wakeups;
-        const unsigned int generation = wire.generation;
-        const unsigned int *seen = wire.seen.data();
-        const int *ids = wire.touched.data();
-        if(wakeups) {hydro_reverse_reserve(wire.compact[0], scan_capacity, "hydro_reverse_compact");}
-        int *compact0 = wakeups ? wire.compact[0].data() : nullptr;
-        [[maybe_unused]] int *compact1 = nullptr;
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-        hydro_reverse_reserve(wire.compact[1], scan_capacity, "hydro_reverse_compact");
-        compact1 = wire.compact[1].data();
-#endif
-        long long total = 0;
-        Kokkos::parallel_scan("hydro_reverse_compact", Kokkos::RangePolicy<>(exec, 0, sparse ? n_seen : n_ghost),
-            KOKKOS_LAMBDA(int k, long long &sum, bool final) {
-                const int g = sparse ? ids[k] : k;
-#ifndef METALS_EXACT_PAIRWISE_EXCHANGE
-                if(!sparse && seen[g] != generation) {return;}
-#endif
-                if(wakeups && seen[g] == generation && p[base + g].wakeup > 0) {
-                    if(final) {compact0[(int)(sum & 0xffffffffLL)] = g;}
-                    sum += 1;
-                }
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                const bool changed = cell[base + g].dMass != 0;
-#else
-                bool changed = false;
-                for(int m = 0; m < NUM_METAL_SPECIES; ++m) {changed |= cell[base + g].Dyield[m] != 0;}
-#endif
-                if(changed) {
-                    if(final) {compact1[(int)(sum >> 32)] = g;}
-                    sum += 1LL << 32;
-                }
-#endif
-            }, total);
-        n_compact[0] = (int)(total & 0xffffffffLL);
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-        n_compact[1] = (int)(total >> 32);
-#endif
-    }
-    long long n_touched_ll = 0;
-    for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {n_touched_ll += n_compact[cb];}
-    hydro_reverse_require(n_touched_ll <= INT_MAX, "hydro reverse touched rows overflow");
-    const int n_touched = (int)n_touched_ll;
+    auto close_phase = [&]() {
+        if(phase_open_ptr && *phase_open_ptr && phase_ptr) {
+            particle_arena::device_end(*phase_ptr);
+            *phase_open_ptr = false;
+        }
+    };
 
-    /* Every rank votes once unless the ghost import probe already proved every rank's
-       total forward send/recv slots fit comfortably in one GPU-direct reverse window
-       (fast_no_allreduce): in that common case, isolated ranks return with zero MPI and
-       active peers exchange exact sparse counts P2P with zero MPI_COMM_WORLD collective. */
     constexpr size_t record_bytes = sizeof(HydroReverseRecord);
     constexpr int window_records = GIZMO_LET_WINDOW_BYTES / record_bytes;
-    const long long max_wb_slots = ghost_wb_max_rank_slots();
-    const bool fast_no_allreduce = (max_wb_slots >= 0
-                                    && max_wb_slots * (long long)hydro_reverse_callbacks <= (long long)window_records);
-    long long total_touched = 0;
-    if(fast_no_allreduce) {
-        if(!n_peers) {
-            if(scan_capacity) {particle_arena::device_end(phase);}
-            if(ThisTask == 0) {++hydro_reverse_skip_hits;}
-            return;
-        }
-    } else {
-        hydro_reverse_require(MPI_Allreduce(&n_touched_ll, &total_touched, 1, MPI_LONG_LONG_INT, MPI_SUM,
-                                            MPI_COMM_WORLD) == MPI_SUCCESS,
-                              "hydro reverse touched count reduction failed");
-        if(total_touched == 0) {
-            if(scan_capacity) {particle_arena::device_end(phase);}
-            if(ThisTask == 0) {++hydro_reverse_skip_hits;}
-            return;
-        }
-    }
-
-    wire.send_peers.assign(n_peers, {});
-    wire.recv_peers.assign(n_peers, {});
-    wire.requests.resize(2 * (size_t)n_peers * hydro_reverse_callbacks);
-    wire.statuses.resize(wire.requests.size());
-    int first_ghost = 0;
-    for(int peer = 0; peer < n_peers; ++peer) {
-        const int rank = ranks[peer];
-        hydro_reverse_require(!forward_recv[rank] || ghost_get_wb_recv_disp()[rank] == first_ghost,
-                              "hydro reverse ghost provenance is not in peer order");
-        wire.send_peers[peer].first_ghost = first_ghost;
-        first_ghost += forward_recv[rank];
-        wire.send_peers[peer].ghost_count = forward_recv[rank];
-        wire.recv_peers[peer].ghost_count = forward_send[rank];
-    }
-    hydro_reverse_require(first_ghost == n_ghost, "hydro reverse ghost count changed");
-    auto host_peers = HydroReverseHost<HydroReversePeer>(wire.send_peers.data(), n_peers);
-    hydro_reverse_reserve(wire.peers, n_peers, "hydro_reverse_peer_layout");
-    auto device_peers = HydroReverseSlice<HydroReversePeer>(wire.peers.data(), n_peers);
-    if(n_touched && n_touched <= hydro_reverse_host_rows) {
-        /* A few rows: read them back and count each peer's range on the host (one copy and fence
-           instead of an upload, a count kernel per callback and a download). */
-        auto &rows = wire.host_rows;
-        rows.resize(n_touched);
-        int at = 0;
-        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-            if(!n_compact[cb]) {continue;}
-            Kokkos::deep_copy(exec, HydroReverseHost<int>(rows.data() + at, n_compact[cb]),
-                              HydroReverseSlice<int>(wire.compact[cb].data(), n_compact[cb]));
-            at += n_compact[cb];
-        }
-        exec.fence("hydro reverse rows ready");
-        at = 0;
-        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-            const int *first_row = rows.data() + at, *end_row = first_row + n_compact[cb];
-            for(auto &range : wire.send_peers) {
-                range.count[cb] = int(std::lower_bound(first_row, end_row, range.first_ghost + range.ghost_count)
-                                      - std::lower_bound(first_row, end_row, range.first_ghost));
-            }
-            at += n_compact[cb];
-        }
-    } else if(n_touched) {
-        Kokkos::deep_copy(exec, device_peers, host_peers);
-        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-            const int n = n_compact[cb];
-            if(!n) {continue;}
-            const int *rows = wire.compact[cb].data();
-            Kokkos::parallel_for("hydro_reverse_peer_counts", Kokkos::RangePolicy<>(exec, 0, n_peers),
-                KOKKOS_LAMBDA(int peer) {
-                    auto &range = device_peers[peer];
-                    const int first = hydro_reverse_lower_bound(rows, n, range.first_ghost);
-                    const int last = hydro_reverse_lower_bound(rows, n, range.first_ghost + range.ghost_count);
-                    range.count[cb] = last - first;
-                });
-        }
-        Kokkos::deep_copy(exec, host_peers, device_peers);
-        exec.fence("hydro reverse counts ready");
-    }
-
-    /* Exchange exact sparse counts before deciding whether any rank needs slices. */
-    wire.send_head.resize(n_peers);
-    wire.recv_head.resize(n_peers);
-    for(int peer = 0; peer < n_peers; ++peer) {
-        std::copy_n(wire.send_peers[peer].count, hydro_reverse_callbacks, wire.send_head[peer].count);
-    }
-    constexpr int header_ints = (int)(sizeof(HydroReverseHeader) / sizeof(int));
-    static_assert(sizeof(HydroReverseHeader) == header_ints * sizeof(int), "hydro reverse header is not int-packed");
-    int n_req = 0;
+    constexpr int inline_msg_bytes = (int)sizeof(HydroReverseInlineMsg);
     auto *requests = wire.requests.data();
     auto *statuses = wire.statuses.data();
+    hydro_reverse_require(MPI_Waitall(n_req_r1, requests, statuses) == MPI_SUCCESS, "hydro reverse count exchange failed");
     for(int peer = 0; peer < n_peers; ++peer) {
-        hydro_reverse_require(MPI_Irecv(&wire.recv_head[peer], header_ints, MPI_INT, ranks[peer], hydro_reverse_count_tag,
-                                        MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                              "hydro reverse count receive failed");
+        int bytes = 0;
+        hydro_reverse_require(MPI_Get_count(&statuses[peer], MPI_BYTE, &bytes) == MPI_SUCCESS
+                              && statuses[peer].MPI_SOURCE == ranks[peer]
+                              && statuses[peer].MPI_TAG == hydro_reverse_count_tag
+                              && bytes == inline_msg_bytes,
+                              "hydro reverse invalid header length");
+        std::copy_n(wire.recv_inline[peer].count, hydro_reverse_callbacks, wire.recv_peers[peer].count);
     }
-    for(int peer = 0; peer < n_peers; ++peer) {
-        hydro_reverse_require(MPI_Isend(&wire.send_head[peer], header_ints, MPI_INT, ranks[peer], hydro_reverse_count_tag,
-                                        MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                              "hydro reverse count send failed");
-    }
-    hydro_reverse_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS, "hydro reverse count exchange failed");
-    for(int peer = 0; peer < n_peers; ++peer) {
-        std::copy_n(wire.recv_head[peer].count, hydro_reverse_callbacks, wire.recv_peers[peer].count);
-    }
-    const int ns = hydro_reverse_prefix(wire.send_peers);
     const int nr = hydro_reverse_prefix(wire.recv_peers);
     hydro_reverse_require((long long)ns == n_touched_ll, "hydro reverse lost touched ghosts");
+    int ns_rem = 0, nr_rem = 0;
+    bool any_inline_recv = false;
+    for(int peer = 0; peer < n_peers; ++peer) {
+        int s_tot = 0, r_tot = 0;
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            s_tot += wire.send_peers[peer].count[cb];
+            r_tot += wire.recv_peers[peer].count[cb];
+        }
+        const int r_inl = wire.recv_inline[peer].inline_n;
+        hydro_reverse_require(r_inl == 0
+                              || (fast_no_allreduce && hydro_reverse_inline_cap > 0
+                                  && r_inl == r_tot && r_inl <= hydro_reverse_inline_cap),
+                              "hydro reverse invalid inline count");
+        if(wire.send_inline[peer].inline_n == 0) {ns_rem += s_tot;}
+        if(r_inl == 0) {nr_rem += r_tot;}
+        else {any_inline_recv = true;}
+    }
+#ifdef OTH_P0_SCOREBOARD
+    const double t_r2_start = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#endif
+
     int sliced = 0;
     if(!fast_no_allreduce && total_touched > window_records) {
         const int local_sliced = std::max(ns, nr) > window_records;
@@ -476,203 +385,484 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
                               "hydro reverse window size reduction failed");
     }
     if((fast_no_allreduce && ns == 0 && nr == 0) || (!n_peers && !sliced)) {
-        if(scan_capacity) {particle_arena::device_end(phase);}
+        close_phase();
+#ifdef OTH_P0_SCOREBOARD
+        if(ThisTask == 0) {
+            ++hydro_reverse_diag.calls;
+            ++hydro_reverse_diag.inline_full;
+            hydro_reverse_diag.extract_s += t_post - t_enter;
+            hydro_reverse_diag.r1_s += t_r2_start - t_post;
+            if(hydro_reverse_diag.calls % 1000LL == 0LL) {
+                printf("..hydro_rev_split (rank0, calls=%lld): inline_full=%lld round2=%lld extract_s=%.6f r1_s=%.6f r2_s=%.6f commit_s=%.6f\n",
+                       hydro_reverse_diag.calls, hydro_reverse_diag.inline_full, hydro_reverse_diag.round2,
+                       hydro_reverse_diag.extract_s, hydro_reverse_diag.r1_s,
+                       hydro_reverse_diag.r2_s, hydro_reverse_diag.commit_s);
+            }
+        }
+#endif
         return;
     }
+
+    const bool skip_round2 = (fast_no_allreduce && !sliced && ns_rem == 0 && nr_rem == 0);
     GizmoLetMpiWindows windows = {};
     const bool on_window = n_peers && gizmo_gpu_let_mpi_windows(&windows) != 0;
     const bool staged_rounds = sliced || !on_window;
+    const bool r2_send_host = !skip_round2 && !sliced && ns_rem > 0
+        && (size_t)ns * record_bytes <= hydro_reverse_r2_host_max_bytes;
+    const bool r2_recv_host = !skip_round2 && !sliced && nr_rem > 0
+        && (size_t)nr * record_bytes <= hydro_reverse_r2_host_max_bytes;
     char *send_base = nullptr, *recv_base = nullptr;
-    if(ns) {
-        const auto *p = phase.p;
-        [[maybe_unused]] const auto *cell = phase.cell;
-        if(staged_rounds) {
-            hydro_reverse_reserve(wire.stage_send, ns, "hydro_reverse_stage_send");
-            send_base = reinterpret_cast<char *>(wire.stage_send.data());
-        } else {
-            send_base = reinterpret_cast<char *>(windows.send[0]);
-        }
-        Kokkos::deep_copy(exec, device_peers, host_peers);
-        auto *send = reinterpret_cast<HydroReverseRecord *>(send_base);
-        const int *owners = wire.owner.data();
-        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-            const int n = n_compact[cb];
-            if(!n) {continue;}
-            const int *rows = wire.compact[cb].data();
-            Kokkos::parallel_for("hydro_reverse_pack", Kokkos::RangePolicy<>(exec, 0, n),
-                KOKKOS_LAMBDA(int k) {
-                    const int g = rows[k];
-                    int lo = 0, hi = n_peers;
-                    while(lo < hi) {
-                        const int mid = lo + (hi - lo) / 2;
-                        const auto &range = device_peers[mid];
-                        if(range.first_ghost + range.ghost_count <= g) {lo = mid + 1;} else {hi = mid;}
+    int payload_rounds = 0;
+
+    if(!skip_round2) {
+        bool gpu_packed = false;
+        if(ns_rem > 0) {
+            if(ns_fast_packed) {
+                wire.host_send.resize(ns);
+                for(int peer = 0; peer < n_peers; ++peer) {
+                    if(wire.send_inline[peer].inline_n > 0) {continue;}
+                    for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                        const int cnt = wire.send_peers[peer].count[cb];
+                        if(cnt > 0) {
+                            const int src_at = fast_cb_start[(size_t)peer * hydro_reverse_callbacks + cb];
+                            std::copy_n(wire.pin_send_rec.data() + src_at, cnt,
+                                        wire.host_send.data() + wire.send_peers[peer].offset[cb]);
+                        }
                     }
-                    const auto &range = device_peers[lo];
-                    const int i = range.offset[cb] + k - hydro_reverse_lower_bound(rows, n, range.first_ghost);
-                    HydroReverseRecord record{};
-                    record.owner = owners[g];
-                    if(cb == 0) {record.wake = p[base + g].wakeup;}
+                }
+                if(!r2_send_host) {
+                    if(staged_rounds) {
+                        hydro_reverse_reserve(wire.stage_send, ns, "hydro_reverse_stage_send");
+                        send_base = reinterpret_cast<char *>(wire.stage_send.data());
+                    } else {
+                        send_base = reinterpret_cast<char *>(windows.send[0]);
+                    }
+                    hydro_reverse_require(gizmo_gpu_copy_to_device_staged(send_base, wire.host_send.data(),
+                                                                          (size_t)ns * record_bytes),
+                                          "hydro reverse fast-packed tail upload failed");
+                }
+            } else {
+                hydro_reverse_require(phase_ptr != nullptr && phase_open_ptr != nullptr && *phase_open_ptr,
+                                      "hydro reverse missing open phase for sync pack");
+                const auto *p = phase_ptr->p;
+                [[maybe_unused]] const auto *cell = phase_ptr->cell;
+                if(staged_rounds) {
+                    hydro_reverse_reserve(wire.stage_send, ns, "hydro_reverse_stage_send");
+                    send_base = reinterpret_cast<char *>(wire.stage_send.data());
+                } else {
+                    send_base = reinterpret_cast<char *>(windows.send[0]);
+                }
+                auto host_peers = HydroReverseHost<HydroReversePeer>(wire.send_peers.data(), n_peers);
+                hydro_reverse_reserve(wire.peers, n_peers, "hydro_reverse_peer_layout");
+                auto device_peers = HydroReverseSlice<HydroReversePeer>(wire.peers.data(), n_peers);
+                Kokkos::deep_copy(exec, device_peers, host_peers);
+                auto *send = reinterpret_cast<HydroReverseRecord *>(send_base);
+                const int *owners = wire.owner.data();
+                for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                    const int n = st.n_compact[cb];
+                    if(!n) {continue;}
+                    const int *rows = wire.compact[cb].data();
+                    Kokkos::parallel_for("hydro_reverse_pack", Kokkos::RangePolicy<>(exec, 0, n),
+                        KOKKOS_LAMBDA(int k) {
+                            const int g = rows[k];
+                            int lo = 0, hi = n_peers;
+                            while(lo < hi) {
+                                const int mid = lo + (hi - lo) / 2;
+                                const auto &range = device_peers[mid];
+                                if(range.first_ghost + range.ghost_count <= g) {lo = mid + 1;} else {hi = mid;}
+                            }
+                            const auto &range = device_peers[lo];
+                            const int i = range.offset[cb] + k - hydro_reverse_lower_bound(rows, n, range.first_ghost);
+                            HydroReverseRecord record{};
+                            record.owner = owners[g];
+                            if(cb == 0) {record.wake = p[base + g].wakeup;}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                    if(cb == 1) {record.mass = cell[base + g].dMass;}
+                            if(cb == 1) {record.mass = cell[base + g].dMass;}
 #elif defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-                    if(cb == 1) {
-                        for(int m = 0; m < NUM_METAL_SPECIES; ++m) {record.metals[m] = cell[base + g].Dyield[m];}
-                    }
+                            if(cb == 1) {
+                                for(int m = 0; m < NUM_METAL_SPECIES; ++m) {record.metals[m] = cell[base + g].Dyield[m];}
+                            }
 #endif
-                    send[i] = record;
-                });
+                            send[i] = record;
+                        });
+                }
+                gpu_packed = true;
+            }
+        }
+        /* Payload packed, and no earlier phase's kernel still reads a receive window, before MPI. */
+        if(gpu_packed || (nr_rem > 0 && on_window && !r2_recv_host)) {
+            exec.fence("hydro reverse payload ready");
+        }
+        close_phase();
+        if(gpu_packed && r2_send_host && ns_rem > 0) {
+            wire.host_send.resize(ns);
+            hydro_reverse_require(gizmo_gpu_copy_from_device_staged(wire.host_send.data(), send_base,
+                                                                    (size_t)ns * record_bytes),
+                                  "hydro reverse small round-2 send D2H failed");
+        }
+        if(nr_rem > 0) {
+            if(r2_recv_host) {
+                wire.host_recv.resize(nr);
+            } else if(staged_rounds) {
+                hydro_reverse_reserve(wire.stage_recv, nr, "hydro_reverse_stage_recv");
+                recv_base = reinterpret_cast<char *>(wire.stage_recv.data());
+            } else {
+                recv_base = reinterpret_cast<char *>(windows.recv[0]);
+            }
+        }
+        int *pending = nullptr, *offered = nullptr, *send_counts = nullptr, *recv_counts = nullptr;
+        int *send_first = nullptr, *recv_first = nullptr;
+        if(sliced) {
+            wire.schedule.assign(4 * (size_t)NTask + 2 * (size_t)n_peers, 0);
+            pending = wire.schedule.data();
+            offered = pending + NTask;
+            send_counts = offered + NTask;
+            recv_counts = send_counts + NTask;
+            send_first = recv_counts + NTask;
+            recv_first = send_first + n_peers;
+            for(int peer = 0; peer < n_peers; ++peer) {
+                for(int n : wire.send_peers[peer].count) {pending[ranks[peer]] += n;}
+            }
+        }
+        if(!on_window && !r2_send_host) {
+            wire.host_send.resize(std::min(ns, window_records));
+        }
+        if(!on_window && !r2_recv_host) {
+            wire.host_recv.resize(std::min(nr, window_records));
+        }
+        for(int parity = 0, more = 1; more; parity ^= 1) {
+            more = 0;
+            if(sliced) {
+                more = gizmo_peer_window_step(NTask, window_records, window_records, pending, offered,
+                                              send_counts, recv_counts) == PeerWindowStep::More;
+            }
+            char *send_win = (r2_send_host || !on_window) ? reinterpret_cast<char *>(wire.host_send.data())
+                                                          : reinterpret_cast<char *>(windows.send[parity]);
+            char *recv_win = (r2_recv_host || !on_window) ? reinterpret_cast<char *>(wire.host_recv.data())
+                                                          : reinterpret_cast<char *>(windows.recv[parity]);
+            /* A peer's callbacks form one ordered run. Intersect the accepted
+             * peer span with each callback and scatter into the original layout. */
+            auto stream_slice = [&](int peer, int cb, bool sending, int &first, int &n, int &at, size_t &cursor) {
+                const auto &range = sending ? wire.send_peers[peer] : wire.recv_peers[peer];
+                const int inl = sending ? wire.send_inline[peer].inline_n : wire.recv_inline[peer].inline_n;
+                if(inl > 0) {first = 0; n = 0; at = 0; return;}
+                const int count = range.count[cb], offset = range.offset[cb];
+                first = 0;
+                n = count;
+                if(sliced) {
+                    const int start = sending ? send_first[peer] : recv_first[peer];
+                    const int allowed = sending ? send_counts[ranks[peer]] : recv_counts[ranks[peer]];
+                    const int cb_start = offset - range.offset[0];
+                    first = std::clamp(start - cb_start, 0, count);
+                    const int last = std::clamp(start + allowed - cb_start, 0, count);
+                    n = last - first;
+                }
+                if(!staged_rounds || (sending ? r2_send_host : r2_recv_host)) {at = offset; return;}
+                at = (int)cursor;
+                cursor += (size_t)n;
+                hydro_reverse_require(cursor <= (size_t)window_records, "hydro reverse window round overflows");
+            };
+            if(staged_rounds && !r2_send_host) {
+                size_t out = 0;
+                for(int peer = 0; peer < n_peers; ++peer) {
+                    const auto &send = wire.send_peers[peer];
+                    for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                        int first, n, at;
+                        stream_slice(peer, cb, true, first, n, at, out);
+                        if(n <= 0) {continue;}
+                        const auto *src = wire.stage_send.data() + send.offset[cb] + first;
+                        auto *dst = reinterpret_cast<HydroReverseRecord *>(send_win) + at;
+                        if(on_window) {
+                            Kokkos::deep_copy(exec, HydroReverseSlice<HydroReverseRecord>(dst, n),
+                                              HydroReverseSlice<const HydroReverseRecord>(src, n));
+                        } else {
+                            hydro_reverse_require(gizmo_gpu_copy_from_device_staged(dst, src, (size_t)n * record_bytes),
+                                                  "hydro reverse staging send failed");
+                        }
+                    }
+                }
+                if(on_window && out) {exec.fence("hydro reverse window round ready");}
+            }
+            int n_req = 0;
+            size_t in = 0, out = 0;
+            for(int peer = 0; peer < n_peers; ++peer) {
+                for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                    int first, n, at;
+                    stream_slice(peer, cb, false, first, n, at, in);
+                    if(n <= 0) {continue;}
+                    hydro_reverse_require(MPI_Irecv(recv_win + (size_t)at * record_bytes,
+                                                    n * (int)record_bytes, MPI_BYTE, ranks[peer],
+                                                    hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                                          "hydro reverse device receive failed");
+                }
+            }
+            const int n_recv_req = n_req;
+            for(int peer = 0; peer < n_peers; ++peer) {
+                for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                    int first, n, at;
+                    stream_slice(peer, cb, true, first, n, at, out);
+                    if(n <= 0) {continue;}
+                    hydro_reverse_require(MPI_Isend(send_win + (size_t)at * record_bytes,
+                                                    n * (int)record_bytes, MPI_BYTE, ranks[peer],
+                                                    hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                                          "hydro reverse device send failed");
+                }
+            }
+            hydro_reverse_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS, "hydro reverse payload exchange failed");
+            int q = 0;
+            size_t back = 0;
+            for(int peer = 0; peer < n_peers; ++peer) {
+                const auto &receive = wire.recv_peers[peer];
+                for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                    int first, n, at;
+                    stream_slice(peer, cb, false, first, n, at, back);
+                    if(n <= 0) {continue;}
+                    int bytes = 0;
+                    hydro_reverse_require(q < n_recv_req && MPI_Get_count(&statuses[q], MPI_BYTE, &bytes) == MPI_SUCCESS
+                                          && statuses[q].MPI_SOURCE == ranks[peer] && statuses[q].MPI_TAG == hydro_reverse_payload_tag
+                                          && bytes == n * (int)record_bytes, "hydro reverse invalid payload length");
+                    ++q;
+                    if(staged_rounds && !r2_recv_host) {
+                        auto *dst = wire.stage_recv.data() + receive.offset[cb] + first;
+                        const auto *src = reinterpret_cast<const HydroReverseRecord *>(recv_win) + at;
+                        if(on_window) {
+                            Kokkos::deep_copy(exec, HydroReverseSlice<HydroReverseRecord>(dst, n),
+                                              HydroReverseSlice<const HydroReverseRecord>(src, n));
+                        } else {
+                            hydro_reverse_require(gizmo_gpu_copy_to_device_staged(dst, src, (size_t)n * record_bytes),
+                                                  "hydro reverse staging receive failed");
+                        }
+                    }
+                }
+            }
+            if(on_window && staged_rounds && !r2_recv_host && back) {exec.fence("hydro reverse window round drained");}
+            if(n_req) {++payload_rounds;}
+            if(sliced) {
+                for(int peer = 0; peer < n_peers; ++peer) {
+                    send_first[peer] += send_counts[ranks[peer]];
+                    recv_first[peer] += recv_counts[ranks[peer]];
+                }
+            }
+        }
+    } else {
+        close_phase();
+    }
+#ifdef OTH_P0_SCOREBOARD
+    const double t_commit_start = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#endif
+    const long long hbm_win_bytes = (!skip_round2 && !r2_send_host && on_window)
+        ? (long long)ns_rem * (long long)record_bytes : 0LL;
+    if(n_peers) {
+        const int rev_win_used = (!skip_round2 && on_window && !r2_send_host && !r2_recv_host) ? 1 : 0;
+        ghost_exchange_note_reverse_window(rev_win_used, payload_rounds, hbm_win_bytes);
+    }
+    /* Multi-round staging is transient: not held in HBM between exchanges. */
+    if(staged_rounds) {wire.stage_send = {};}
+
+    bool received_wakeups = false;
+    for(int peer = 0; peer < n_peers; ++peer) {received_wakeups |= wire.recv_peers[peer].count[0] > 0;}
+
+    auto finish_diag = [&]() {
+#ifdef OTH_P0_SCOREBOARD
+        if(ThisTask == 0) {
+            const double t_end = MPI_Wtime();
+            ++hydro_reverse_diag.calls;
+            if(skip_round2) {++hydro_reverse_diag.inline_full;} else {++hydro_reverse_diag.round2;}
+            hydro_reverse_diag.extract_s += t_post - t_enter;
+            hydro_reverse_diag.r1_s += t_r2_start - t_post;
+            hydro_reverse_diag.r2_s += t_commit_start - t_r2_start;
+            hydro_reverse_diag.commit_s += t_end - t_commit_start;
+            if(hydro_reverse_diag.calls % 1000LL == 0LL) {
+                printf("..hydro_rev_split (rank0, calls=%lld): inline_full=%lld round2=%lld extract_s=%.6f r1_s=%.6f r2_s=%.6f commit_s=%.6f\n",
+                       hydro_reverse_diag.calls, hydro_reverse_diag.inline_full, hydro_reverse_diag.round2,
+                       hydro_reverse_diag.extract_s, hydro_reverse_diag.r1_s,
+                       hydro_reverse_diag.r2_s, hydro_reverse_diag.commit_s);
+            }
+        }
+#endif
+    };
+
+    if(nr == 0) {wire.stage_recv = {}; finish_diag(); return;}
+
+    const bool all_recv_on_host = !sliced && (nr_rem == 0 || r2_recv_host);
+    bool small_host_commit = all_recv_on_host && can_pin_small && nr <= hydro_reverse_small_max;
+    if(small_host_commit) {
+        try {
+            if(wire.pinned_keys.extent(0) < (size_t)nr) {
+                wire.pinned_keys = decltype(wire.pinned_keys)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_host_keys"), nr);
+            }
+            if(wire.pin_recv_rec.extent(0) < (size_t)hydro_reverse_small_max) {
+                wire.pin_recv_rec = decltype(wire.pin_recv_rec)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_recv_rec"),
+                    hydro_reverse_small_max);
+            }
+            if(wire.pin_motion_rows.extent(0) < (size_t)hydro_reverse_small_max) {
+                wire.pin_motion_rows = decltype(wire.pin_motion_rows)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_motion"),
+                    hydro_reverse_small_max);
+            }
+            if(wire.pin_run_off.extent(0) < (size_t)(hydro_reverse_small_max + 1)) {
+                wire.pin_run_off = decltype(wire.pin_run_off)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_run_off"),
+                    hydro_reverse_small_max + 1);
+            }
+            if(wire.pin_bad_flag.extent(0) < 1) {
+                wire.pin_bad_flag = decltype(wire.pin_bad_flag)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_bad"), 1);
+            }
+            hydro_reverse_reserve(wire.bad_flag, 1, "hydro_reverse_bad_flag");
+        } catch(const std::exception &) {
+            small_host_commit = false;
         }
     }
-    /* Payload packed, and no earlier phase's kernel still reads a receive window, before MPI. */
-    if(ns || (nr && on_window)) {exec.fence("hydro reverse payload ready");}
-    if(scan_capacity) {particle_arena::device_end(phase);}
-    if(nr) {
-        if(staged_rounds) {
+
+    if(small_host_commit) {
+        wire.host_recv_small.resize(nr);
+        for(int peer = 0; peer < n_peers; ++peer) {
+            int peer_tot = 0;
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {peer_tot += wire.recv_peers[peer].count[cb];}
+            if(peer_tot <= 0) {continue;}
+            const int off = wire.recv_peers[peer].offset[0];
+#if !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+            if(wire.recv_inline[peer].inline_n > 0) {
+                std::copy_n(wire.recv_inline[peer].rec, peer_tot, wire.host_recv_small.data() + off);
+            } else
+#endif
+            {
+                std::copy_n(wire.host_recv.data() + off, peer_tot, wire.host_recv_small.data() + off);
+            }
+        }
+        const int owner_gas_end = N_gas;
+        hydro_reverse_require(st.epoch == ghost_provenance_epoch(), "hydro reverse invalid epoch");
+        uint64_t *keys = wire.pinned_keys.data();
+        for(int r = 0; r < nr; ++r) {
+            const int owner = wire.host_recv_small[r].owner;
+            hydro_reverse_require(owner >= 0 && owner < base && owner < owner_gas_end && wire.host_recv_small[r].wake >= 0,
+                                  "hydro reverse invalid owner or wake");
+            keys[r] = (uint64_t(owner) << 32) | uint32_t(r);
+        }
+        if(nr > 1) {std::sort(keys, keys + nr);}
+        int n_motion = 0;
+        for(int r = 0; r < nr; ++r) {
+            const int owner = int(keys[r] >> 32);
+            wire.pin_recv_rec[r] = wire.host_recv_small[uint32_t(keys[r])];
+            if(r == 0 || owner != wire.pin_motion_rows[n_motion - 1]) {
+                wire.pin_run_off[n_motion] = r;
+                wire.pin_motion_rows[n_motion] = owner;
+                ++n_motion;
+            }
+        }
+        wire.pin_run_off[n_motion] = nr;
+        hydro_reverse_require(n_motion >= 1 && n_motion <= nr, "hydro reverse motion count is invalid");
+
+        hydro_reverse_reserve(wire.motion_rows, n_motion, "hydro_reverse_motion");
+        Kokkos::deep_copy(exec, wire.bad_flag, 0);
+        int *d_bad = wire.bad_flag.data();
+        int *d_motion = wire.motion_rows.data();
+        const HydroReverseRecord *pin_recs = wire.pin_recv_rec.data();
+        const int *pin_owners = wire.pin_motion_rows.data();
+        const int *pin_off = wire.pin_run_off.data();
+        GIZMO_GPU_ENSURE_ALL_FRESH();
+        auto commit = particle_arena::device_begin(particle_arena::fields(particle_arena::FG_GEOM),
+                                                   hydro_reverse_fields(), "hydro_reverse_commit_small");
+        auto *owner_p = commit.p;
+        [[maybe_unused]] auto *owner_cell = commit.cell;
+        const auto wakeups = wakeup_sidecar_device_view();
+        Kokkos::parallel_for("hydro_reverse_commit_small", Kokkos::RangePolicy<>(exec, 0, n_motion),
+            KOKKOS_LAMBDA(int u) {
+                const int owner = pin_owners[u];
+                d_motion[u] = owner;
+                if(owner_p[owner].Type != 0) {
+                    Kokkos::atomic_store(d_bad, 1);
+                    return;
+                }
+                int wake = owner_p[owner].wakeup;
+                bool publish_wake = false;
+                const int k0 = pin_off[u], k1 = pin_off[u + 1];
+                for(int k = k0; k < k1; ++k) {
+                    const auto &record = pin_recs[k];
+                    if(record.wake) {
+                        wake = wake > record.wake ? wake : record.wake;
+                        publish_wake = true;
+                    }
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                    else {owner_cell[owner].dMass += record.mass;}
+#elif defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+                    else {
+                        for(int m = 0; m < NUM_METAL_SPECIES; ++m) {owner_cell[owner].Dyield[m] += record.metals[m];}
+                    }
+#endif
+                }
+                if(publish_wake) {
+                    owner_p[owner].wakeup = wake;
+                    wakeup_sidecar_mark_device(wakeups, owner);
+                }
+            });
+        particle_arena::device_end(commit);
+        hydro_reverse_require(gizmo_gpu_check_launch_error("hydro_reverse_commit_small", n_motion) == 0,
+                              "hydro reverse small owner commit launch failed");
+        Kokkos::deep_copy(exec, Kokkos::subview(wire.pin_bad_flag, std::make_pair(size_t(0), size_t(1))),
+                          HydroReverseSlice<int>(d_bad, 1));
+        gpu_step_sidx_raise_motion_device(d_motion, n_motion);
+        bool bounds_drained = false;
+        const bool raised = gpu_step_raise_tree_bounds(d_motion, n_motion, true, bounds_drained);
+        if(!bounds_drained) {exec.fence("hydro reverse owner commit complete");}
+        hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_commit_small", n_motion, 0) == 0,
+                              "hydro reverse small owner commit failed");
+        hydro_reverse_require(wire.pin_bad_flag[0] == 0, "hydro reverse invalid owner type");
+        if(!raised) {
+            OTH_HOST_ACQ_IF(true);
+            OTH_HOT_DEP_IF(true);
+            gravity_note_motion_bound(wire.pin_motion_rows.data(), n_motion);
+        }
+        if(received_wakeups) {NeedToWakeupParticles_local = 1;}
+        if(staged_rounds) {wire.stage_recv = {};}
+        finish_diag();
+        return;
+    }
+
+    /* Large-receive or non-pinned-accessible fallback: materialize all received records in recv_base. */
+    if(!recv_base) {
+        if(!on_window || nr > window_records) {
             hydro_reverse_reserve(wire.stage_recv, nr, "hydro_reverse_stage_recv");
             recv_base = reinterpret_cast<char *>(wire.stage_recv.data());
         } else {
             recv_base = reinterpret_cast<char *>(windows.recv[0]);
         }
     }
-    bool received_wakeups = false;
-    for(int peer = 0; peer < n_peers; ++peer) {received_wakeups |= wire.recv_peers[peer].count[0] > 0;}
-    int *pending = nullptr, *offered = nullptr, *send_counts = nullptr, *recv_counts = nullptr;
-    int *send_first = nullptr, *recv_first = nullptr;
-    if(sliced) {
-        wire.schedule.assign(4 * (size_t)NTask + 2 * (size_t)n_peers, 0);
-        pending = wire.schedule.data();
-        offered = pending + NTask;
-        send_counts = offered + NTask;
-        recv_counts = send_counts + NTask;
-        send_first = recv_counts + NTask;
-        recv_first = send_first + n_peers;
+    if(all_recv_on_host) {
+        wire.host_recv_small.resize(nr);
         for(int peer = 0; peer < n_peers; ++peer) {
-            for(int n : wire.send_peers[peer].count) {pending[ranks[peer]] += n;}
+            int peer_tot = 0;
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {peer_tot += wire.recv_peers[peer].count[cb];}
+            if(peer_tot <= 0) {continue;}
+            const int off = wire.recv_peers[peer].offset[0];
+#if !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+            if(wire.recv_inline[peer].inline_n > 0) {
+                std::copy_n(wire.recv_inline[peer].rec, peer_tot, wire.host_recv_small.data() + off);
+            } else
+#endif
+            {
+                std::copy_n(wire.host_recv.data() + off, peer_tot, wire.host_recv_small.data() + off);
+            }
         }
+        hydro_reverse_require(gizmo_gpu_copy_to_device_staged(recv_base, wire.host_recv_small.data(),
+                                                              (size_t)nr * record_bytes),
+                              "hydro reverse host-assembled receive upload failed");
+    } else if(any_inline_recv) {
+#if !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+        for(int peer = 0; peer < n_peers; ++peer) {
+            const int inl = wire.recv_inline[peer].inline_n;
+            if(inl <= 0) {continue;}
+            const int off = wire.recv_peers[peer].offset[0];
+            hydro_reverse_require(gizmo_gpu_copy_to_device_staged(recv_base + (size_t)off * record_bytes,
+                                                                  wire.recv_inline[peer].rec,
+                                                                  (size_t)inl * record_bytes),
+                                  "hydro reverse inline receive upload failed");
+        }
+#endif
     }
-    if(!on_window) {
-        wire.host_send.resize(std::min(ns, window_records));
-        wire.host_recv.resize(std::min(nr, window_records));
-    }
-    int payload_rounds = 0;
-    for(int parity = 0, more = 1; more; parity ^= 1) {
-        more = 0;
-        if(sliced) {
-            more = gizmo_peer_window_step(NTask, window_records, window_records, pending, offered,
-                                          send_counts, recv_counts) == PeerWindowStep::More;
-        }
-        char *send_win = !on_window ? reinterpret_cast<char *>(wire.host_send.data())
-                                    : reinterpret_cast<char *>(windows.send[parity]);
-        char *recv_win = !on_window ? reinterpret_cast<char *>(wire.host_recv.data())
-                                    : reinterpret_cast<char *>(windows.recv[parity]);
-        /* A peer's callbacks form one ordered run. Intersect the accepted
-         * peer span with each callback and scatter into the original layout. */
-        auto stream_slice = [&](int peer, int cb, bool sending, int &first, int &n, int &at, size_t &cursor) {
-            const auto &range = sending ? wire.send_peers[peer] : wire.recv_peers[peer];
-            const int count = range.count[cb], offset = range.offset[cb];
-            first = 0;
-            n = count;
-            if(sliced) {
-                const int start = sending ? send_first[peer] : recv_first[peer];
-                const int allowed = sending ? send_counts[ranks[peer]] : recv_counts[ranks[peer]];
-                const int cb_start = offset - range.offset[0];
-                first = std::clamp(start - cb_start, 0, count);
-                const int last = std::clamp(start + allowed - cb_start, 0, count);
-                n = last - first;
-            }
-            if(!staged_rounds) {at = offset; return;}
-            at = (int)cursor;
-            cursor += (size_t)n;
-            hydro_reverse_require(cursor <= (size_t)window_records, "hydro reverse window round overflows");
-        };
-        if(staged_rounds) {
-            size_t out = 0;
-            for(int peer = 0; peer < n_peers; ++peer) {
-                const auto &send = wire.send_peers[peer];
-                for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-                    int first, n, at;
-                    stream_slice(peer, cb, true, first, n, at, out);
-                    if(n <= 0) {continue;}
-                    const auto *src = wire.stage_send.data() + send.offset[cb] + first;
-                    auto *dst = reinterpret_cast<HydroReverseRecord *>(send_win) + at;
-                    if(on_window) {
-                        Kokkos::deep_copy(exec, HydroReverseSlice<HydroReverseRecord>(dst, n),
-                                          HydroReverseSlice<const HydroReverseRecord>(src, n));
-                    } else {
-                        hydro_reverse_require(gizmo_gpu_copy_from_device_staged(dst, src, (size_t)n * record_bytes),
-                                              "hydro reverse staging send failed");
-                    }
-                }
-            }
-            if(on_window && out) {exec.fence("hydro reverse window round ready");}
-        }
-        n_req = 0;
-        size_t in = 0, out = 0;
-        for(int peer = 0; peer < n_peers; ++peer) {
-            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-                int first, n, at;
-                stream_slice(peer, cb, false, first, n, at, in);
-                if(n <= 0) {continue;}
-                hydro_reverse_require(MPI_Irecv(recv_win + (size_t)at * record_bytes,
-                                                n * (int)record_bytes, MPI_BYTE, ranks[peer],
-                                                hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                                      "hydro reverse device receive failed");
-            }
-        }
-        const int n_recv_req = n_req;
-        for(int peer = 0; peer < n_peers; ++peer) {
-            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-                int first, n, at;
-                stream_slice(peer, cb, true, first, n, at, out);
-                if(n <= 0) {continue;}
-                hydro_reverse_require(MPI_Isend(send_win + (size_t)at * record_bytes,
-                                                n * (int)record_bytes, MPI_BYTE, ranks[peer],
-                                                hydro_reverse_payload_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
-                                      "hydro reverse device send failed");
-            }
-        }
-        hydro_reverse_require(MPI_Waitall(n_req, requests, statuses) == MPI_SUCCESS, "hydro reverse payload exchange failed");
-        int q = 0;
-        size_t back = 0;
-        for(int peer = 0; peer < n_peers; ++peer) {
-            const auto &receive = wire.recv_peers[peer];
-            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
-                int first, n, at;
-                stream_slice(peer, cb, false, first, n, at, back);
-                if(n <= 0) {continue;}
-                int bytes = 0;
-                hydro_reverse_require(q < n_recv_req && MPI_Get_count(&statuses[q], MPI_BYTE, &bytes) == MPI_SUCCESS
-                                      && statuses[q].MPI_SOURCE == ranks[peer] && statuses[q].MPI_TAG == hydro_reverse_payload_tag
-                                      && bytes == n * (int)record_bytes, "hydro reverse invalid payload length");
-                ++q;
-                if(staged_rounds) {
-                    auto *dst = wire.stage_recv.data() + receive.offset[cb] + first;
-                    const auto *src = reinterpret_cast<const HydroReverseRecord *>(recv_win) + at;
-                    if(on_window) {
-                        Kokkos::deep_copy(exec, HydroReverseSlice<HydroReverseRecord>(dst, n),
-                                          HydroReverseSlice<const HydroReverseRecord>(src, n));
-                    } else {
-                        hydro_reverse_require(gizmo_gpu_copy_to_device_staged(dst, src, (size_t)n * record_bytes),
-                                              "hydro reverse staging receive failed");
-                    }
-                }
-            }
-        }
-        if(on_window && back) {exec.fence("hydro reverse window round drained");}
-        if(n_req) {++payload_rounds;}
-        if(sliced) {
-            for(int peer = 0; peer < n_peers; ++peer) {
-                send_first[peer] += send_counts[ranks[peer]];
-                recv_first[peer] += recv_counts[ranks[peer]];
-            }
-        }
-    }
-    if(n_peers) {ghost_exchange_note_reverse_window(on_window ? 1 : 0, payload_rounds, (long long)ns * (long long)record_bytes);}
-    /* Multi-round staging is transient: not held in HBM between exchanges (the receive side lives until
-       the owner commit below has drained). */
-    if(staged_rounds) {wire.stage_send = {};}
-    if(nr == 0) {wire.stage_recv = {}; return;}
 
     // Small receives use the same host sort as before. The validation reduction publishes
     // the pinned keys to the host, and the commit reads the sorted keys in place.
@@ -701,7 +891,7 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
             keys[r] = (uint64_t(owner) << 32) | uint32_t(r);
         }, bad_owner);
     particle_arena::device_end(validation);
-    hydro_reverse_require(!bad_owner && wire.epoch == ghost_provenance_epoch(), "hydro reverse invalid owner or epoch");
+    hydro_reverse_require(!bad_owner && st.epoch == ghost_provenance_epoch(), "hydro reverse invalid owner or epoch");
     if(host_sort) {
         std::sort(keys, keys + nr);
     } else if(nr > 1) {
@@ -777,6 +967,501 @@ void ghost_writeback_hydro_device_end(bool extract_wakeups) try
     }
     if(received_wakeups) {NeedToWakeupParticles_local = 1;}
     if(staged_rounds) {wire.stage_recv = {};}
+    finish_diag();
+}
+
+void ghost_writeback_hydro_device_end(bool extract_wakeups) try
+{
+    auto &wire = hydro_reverse;
+    hydro_reverse_require(wire.active, "hydro reverse exchange was not opened");
+    wire.active = false;
+    ghost_write_detector_register_writeback();
+    if(NTask <= 1) {return;}
+#ifdef OTH_P0_SCOREBOARD
+    const double t_enter = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#endif
+    const int *ranks = nullptr, *forward_send = nullptr, *forward_recv = nullptr;
+    int n_peers = 0;
+    hydro_reverse_require(ghost_wb_peer_topology(&ranks, &n_peers, &forward_send, &forward_recv),
+                          "hydro reverse peer map is unavailable");
+
+    const auto exec = HydroReverseExec();
+    const int base = ghost_get_num_local(), n_ghost = ghost_get_num_ghosts();
+    hydro_reverse_require(n_peers || !n_ghost, "hydro reverse zero-peer rank has ghosts");
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    constexpr bool mass_callback = true;
+#else
+    constexpr bool mass_callback = false;
+#endif
+    const bool can_pin_small = !gizmo_gpu_is_host_backend()
+        && Kokkos::SpaceAccessibility<HydroReverseExec, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible;
+
+    /* With no callback to extract there is nothing to read back or scan. */
+    int n_seen = 0;
+    int n_compact[hydro_reverse_callbacks]{};
+    particle_arena::DevicePhase phase{};
+    bool phase_open = false;
+    bool ns_fast_packed = false;
+    bool used_small_extract = false;
+    auto close_phase = [&]() {
+        if(phase_open) {
+            particle_arena::device_end(phase);
+            phase_open = false;
+        }
+    };
+
+#if (defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    if(can_pin_small && n_ghost && (extract_wakeups || mass_callback)) {
+        hydro_reverse_require(wire.epoch == ghost_provenance_epoch(),
+                              "hydro reverse provenance epoch mismatch");
+        bool small_extract_ready = true;
+        try {
+            if(wire.pin_meta.extent(0) < 4) {
+                wire.pin_meta = decltype(wire.pin_meta)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_meta"), 4);
+            }
+            if(wire.pin_send_g.extent(0) < (size_t)(2 * hydro_reverse_small_max)) {
+                wire.pin_send_g = decltype(wire.pin_send_g)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_send_g"),
+                    2 * hydro_reverse_small_max);
+            }
+            if(wire.pin_send_rec.extent(0) < (size_t)(2 * hydro_reverse_small_max)) {
+                wire.pin_send_rec = decltype(wire.pin_send_rec)(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, "hydro_reverse_pin_send_rec"),
+                    2 * hydro_reverse_small_max);
+            }
+        } catch(const std::exception &) {
+            small_extract_ready = false;
+        }
+        if(small_extract_ready) {
+        phase = particle_arena::device_begin(hydro_reverse_fields(), 0, "hydro_reverse_pack");
+        phase_open = true;
+        const auto *p = phase.p;
+        [[maybe_unused]] const auto *cell = phase.cell;
+        const bool wakeups = extract_wakeups;
+        const unsigned int generation = wire.generation;
+        const unsigned int *seen = wire.seen.data();
+        const int *touched = wire.touched.data();
+        const int *d_counter = wire.counter.data();
+        const int *owners = wire.owner.data();
+        int *pin_meta = wire.pin_meta.data();
+        int *pin_g = wire.pin_send_g.data();
+        HydroReverseRecord *pin_rec = wire.pin_send_rec.data();
+
+        bool small_launched = false;
+        try {
+        using ScratchInt = Kokkos::View<int *, HydroReverseExec::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        const size_t shmem = ScratchInt::shmem_size(hydro_reverse_small_max) * 3 + ScratchInt::shmem_size(2);
+        const auto policy = Kokkos::TeamPolicy<HydroReverseExec>(exec, 1, 256)
+                                .set_scratch_size(0, Kokkos::PerTeam(shmem));
+        Kokkos::parallel_for("hydro_reverse_extract_small", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<HydroReverseExec>::member_type &team) {
+                ScratchInt s_g(team.team_scratch(0), hydro_reverse_small_max);
+                ScratchInt s_p0(team.team_scratch(0), hydro_reverse_small_max);
+                ScratchInt s_p1(team.team_scratch(0), hydro_reverse_small_max);
+                ScratchInt s_n(team.team_scratch(0), 2);
+                const int tid = team.team_rank();
+                if(tid == 0) {s_n(0) = *d_counter; s_n(1) = 0;}
+                team.team_barrier();
+                const int ns_loc = s_n(0);
+                if(ns_loc < 0 || ns_loc > n_ghost) {
+                    if(tid == 0) {pin_meta[0] = ns_loc; pin_meta[1] = 0; pin_meta[2] = 0; pin_meta[3] = 3;}
+                    return;
+                }
+                if(ns_loc == 0) {
+                    if(tid == 0) {pin_meta[0] = 0; pin_meta[1] = 0; pin_meta[2] = 0; pin_meta[3] = 0;}
+                    return;
+                }
+                if(ns_loc > hydro_reverse_small_max) {
+                    if(tid == 0) {pin_meta[0] = ns_loc; pin_meta[1] = 0; pin_meta[2] = 0; pin_meta[3] = 2;}
+                    return;
+                }
+                int pow2 = 1;
+                while(pow2 < ns_loc) {pow2 <<= 1;}
+                for(int idx = tid; idx < pow2; idx += 256) {
+                    s_g(idx) = (idx < ns_loc) ? touched[idx] : INT_MAX;
+                }
+                team.team_barrier();
+                if(pow2 > 1) {
+                    for(int k = 2; k <= pow2; k <<= 1) {
+                        for(int j = k >> 1; j > 0; j >>= 1) {
+                            for(int idx = tid; idx < pow2; idx += 256) {
+                                const int ixj = idx ^ j;
+                                if(ixj > idx) {
+                                    const bool asc = ((idx & k) == 0);
+                                    const int a = s_g(idx), b = s_g(ixj);
+                                    if((asc && a > b) || (!asc && a < b)) {
+                                        s_g(idx) = b; s_g(ixj) = a;
+                                    }
+                                }
+                            }
+                            team.team_barrier();
+                        }
+                    }
+                }
+                for(int idx = tid; idx < pow2; idx += 256) {
+                    int f0 = 0, f1 = 0;
+                    if(idx < ns_loc) {
+                        const int g = s_g(idx);
+                        if(g < 0 || g >= n_ghost) {
+                            Kokkos::atomic_or(&s_n(1), 1);
+                        } else {
+                            if(wakeups && seen[g] == generation && p[base + g].wakeup > 0) {f0 = 1;}
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                            if(cell[base + g].dMass != 0) {f1 = 1;}
+#endif
+                        }
+                    }
+                    s_p0(idx) = f0;
+                    s_p1(idx) = f1;
+                }
+                team.team_barrier();
+                int tot0 = s_p0(0), tot1 = s_p1(0);
+                if(pow2 > 1) {
+                    for(int step = 1; step < pow2; step <<= 1) {
+                        for(int t = tid; t < (pow2 >> 1); t += 256) {
+                            const int idx = ((t + 1) * (step << 1)) - 1;
+                            if(idx < pow2) {
+                                s_p0(idx) += s_p0(idx - step);
+                                s_p1(idx) += s_p1(idx - step);
+                            }
+                        }
+                        team.team_barrier();
+                    }
+                    tot0 = s_p0(pow2 - 1);
+                    tot1 = s_p1(pow2 - 1);
+                    team.team_barrier();
+                    if(tid == 0) {s_p0(pow2 - 1) = 0; s_p1(pow2 - 1) = 0;}
+                    team.team_barrier();
+                    for(int step = pow2 >> 1; step >= 1; step >>= 1) {
+                        for(int t = tid; t < (pow2 >> 1); t += 256) {
+                            const int idx = ((t + 1) * (step << 1)) - 1;
+                            if(idx < pow2) {
+                                const int a0 = s_p0(idx - step); s_p0(idx - step) = s_p0(idx); s_p0(idx) += a0;
+                                const int a1 = s_p1(idx - step); s_p1(idx - step) = s_p1(idx); s_p1(idx) += a1;
+                            }
+                        }
+                        team.team_barrier();
+                    }
+                } else {
+                    team.team_barrier();
+                    if(tid == 0) {s_p0(0) = 0; s_p1(0) = 0;}
+                    team.team_barrier();
+                }
+                if(s_n(1) == 0) {
+                    for(int idx = tid; idx < ns_loc; idx += 256) {
+                        const int g = s_g(idx);
+                        if(wakeups && seen[g] == generation && p[base + g].wakeup > 0) {
+                            const int pos = s_p0(idx);
+                            HydroReverseRecord rec{};
+                            rec.owner = owners[g];
+                            rec.wake = p[base + g].wakeup;
+                            pin_g[pos] = g;
+                            pin_rec[pos] = rec;
+                        }
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                        if(cell[base + g].dMass != 0) {
+                            const int pos = tot0 + s_p1(idx);
+                            HydroReverseRecord rec{};
+                            rec.owner = owners[g];
+                            rec.mass = cell[base + g].dMass;
+                            pin_g[pos] = g;
+                            pin_rec[pos] = rec;
+                        }
+#endif
+                    }
+                }
+                team.team_barrier();
+                if(tid == 0) {
+                    pin_meta[0] = ns_loc;
+                    pin_meta[1] = tot0;
+                    pin_meta[2] = tot1;
+                    pin_meta[3] = s_n(1) ? 3 : 1;
+                }
+            });
+        exec.fence("hydro reverse extract ready");
+        small_launched = true;
+        } catch(const std::exception &) {
+            exec.fence("hydro reverse extract fallback");
+            close_phase();
+        }
+        if(small_launched) {
+            hydro_reverse_require(gizmo_gpu_check_last_error("hydro_reverse_extract_small", 1, 0) == 0,
+                                  "hydro reverse small extract failed");
+            const int status = wire.pin_meta[3];
+            n_seen = wire.pin_meta[0];
+            hydro_reverse_require(status != 3 && n_seen >= 0 && n_seen <= n_ghost,
+                                  "hydro reverse invalid touched ghost list");
+            used_small_extract = true;
+            if(status == 0) {
+                ns_fast_packed = true;
+                close_phase();
+            } else if(status == 1) {
+                n_compact[0] = wire.pin_meta[1];
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                n_compact[1] = wire.pin_meta[2];
+#endif
+                ns_fast_packed = true;
+                close_phase();
+            }
+        }
+        }
+    }
+#endif
+
+    if(!used_small_extract && n_ghost && (extract_wakeups || mass_callback)) {
+        hydro_reverse_require(wire.epoch == ghost_provenance_epoch()
+                              && gizmo_gpu_copy_from_device_staged(&n_seen, wire.counter.data(), sizeof(int))
+                              && n_seen >= 0 && n_seen <= n_ghost,
+                              "hydro reverse invalid touched ghost list");
+    }
+    if(!ns_fast_packed) {
+        /* A sparse touched list is sorted and scanned in O(n_seen); a dense one is filtered by one scan of the
+           ghost range's generation stamps, which yields the same ascending order without a sort. */
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+        /* Metal changes may target an inactive ghost without a wakeup stamp. */
+        const bool sparse = false;
+        const int scan_capacity = n_ghost;
+#else
+        const bool sparse = (long long)n_seen * 8 <= n_ghost;
+        const int scan_capacity = n_seen;
+#endif
+        if(sparse && n_seen > 1) {Kokkos::sort(exec, HydroReverseSlice<int>(wire.touched.data(), n_seen));}
+        if(scan_capacity) {
+            if(!phase_open) {
+                phase = particle_arena::device_begin(hydro_reverse_fields(), 0, "hydro_reverse_pack");
+                phase_open = true;
+            }
+            const auto *p = phase.p;
+            [[maybe_unused]] const auto *cell = phase.cell;
+            /* Callback 0 counts in the low word of the running sum, callback 1 in the high word; each
+               callback's rows are a subset of the scan, so scan_capacity bounds each compact buffer. */
+            const bool wakeups = extract_wakeups;
+            const unsigned int generation = wire.generation;
+            const unsigned int *seen = wire.seen.data();
+            const int *ids = wire.touched.data();
+            if(wakeups) {hydro_reverse_reserve(wire.compact[0], scan_capacity, "hydro_reverse_compact");}
+            int *compact0 = wakeups ? wire.compact[0].data() : nullptr;
+            [[maybe_unused]] int *compact1 = nullptr;
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+            hydro_reverse_reserve(wire.compact[1], scan_capacity, "hydro_reverse_compact");
+            compact1 = wire.compact[1].data();
+#endif
+            long long total = 0;
+            Kokkos::parallel_scan("hydro_reverse_compact", Kokkos::RangePolicy<>(exec, 0, sparse ? n_seen : n_ghost),
+                KOKKOS_LAMBDA(int k, long long &sum, bool final) {
+                    const int g = sparse ? ids[k] : k;
+#ifndef METALS_EXACT_PAIRWISE_EXCHANGE
+                    if(!sparse && seen[g] != generation) {return;}
+#endif
+                    if(wakeups && seen[g] == generation && p[base + g].wakeup > 0) {
+                        if(final) {compact0[(int)(sum & 0xffffffffLL)] = g;}
+                        sum += 1;
+                    }
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+                    const bool changed = cell[base + g].dMass != 0;
+#else
+                    bool changed = false;
+                    for(int m = 0; m < NUM_METAL_SPECIES; ++m) {changed |= cell[base + g].Dyield[m] != 0;}
+#endif
+                    if(changed) {
+                        if(final) {compact1[(int)(sum >> 32)] = g;}
+                        sum += 1LL << 32;
+                    }
+#endif
+                }, total);
+            n_compact[0] = (int)(total & 0xffffffffLL);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+            n_compact[1] = (int)(total >> 32);
+#endif
+        } else {
+            close_phase();
+        }
+    }
+    long long n_touched_ll = 0;
+    for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {n_touched_ll += n_compact[cb];}
+    hydro_reverse_require(n_touched_ll <= INT_MAX, "hydro reverse touched rows overflow");
+    const int n_touched = (int)n_touched_ll;
+
+    /* Every rank votes once unless the ghost import probe already proved every rank's
+       total forward send/recv slots fit comfortably in one GPU-direct reverse window
+       (fast_no_allreduce): in that common case, isolated ranks return with zero MPI and
+       active peers exchange exact sparse counts P2P with zero MPI_COMM_WORLD collective. */
+    constexpr size_t record_bytes = sizeof(HydroReverseRecord);
+    constexpr int window_records = GIZMO_LET_WINDOW_BYTES / record_bytes;
+    const long long max_wb_slots = ghost_wb_max_rank_slots();
+    const bool fast_no_allreduce = (max_wb_slots >= 0
+                                    && max_wb_slots * (long long)hydro_reverse_callbacks <= (long long)window_records);
+    long long total_touched = 0;
+    if(fast_no_allreduce) {
+        if(!n_peers) {
+            close_phase();
+            if(ThisTask == 0) {
+                ++hydro_reverse_skip_hits;
+#ifdef OTH_P0_SCOREBOARD
+                ++hydro_reverse_diag.calls;
+                ++hydro_reverse_diag.inline_full;
+                hydro_reverse_diag.extract_s += MPI_Wtime() - t_enter;
+#endif
+            }
+            return;
+        }
+    } else {
+        hydro_reverse_require(MPI_Allreduce(&n_touched_ll, &total_touched, 1, MPI_LONG_LONG_INT, MPI_SUM,
+                                            MPI_COMM_WORLD) == MPI_SUCCESS,
+                              "hydro reverse touched count reduction failed");
+        if(total_touched == 0) {
+            close_phase();
+            if(ThisTask == 0) {
+                ++hydro_reverse_skip_hits;
+#ifdef OTH_P0_SCOREBOARD
+                ++hydro_reverse_diag.calls;
+                ++hydro_reverse_diag.inline_full;
+                hydro_reverse_diag.extract_s += MPI_Wtime() - t_enter;
+#endif
+            }
+            return;
+        }
+    }
+
+    wire.send_peers.assign(n_peers, {});
+    wire.recv_peers.assign(n_peers, {});
+    wire.requests.resize(2 * (size_t)n_peers * hydro_reverse_callbacks);
+    wire.statuses.resize(wire.requests.size());
+    int first_ghost = 0;
+    for(int peer = 0; peer < n_peers; ++peer) {
+        const int rank = ranks[peer];
+        hydro_reverse_require(!forward_recv[rank] || ghost_get_wb_recv_disp()[rank] == first_ghost,
+                              "hydro reverse ghost provenance is not in peer order");
+        wire.send_peers[peer].first_ghost = first_ghost;
+        first_ghost += forward_recv[rank];
+        wire.send_peers[peer].ghost_count = forward_recv[rank];
+        wire.recv_peers[peer].ghost_count = forward_send[rank];
+    }
+    hydro_reverse_require(first_ghost == n_ghost, "hydro reverse ghost count changed");
+    std::vector<int> fast_cb_start;
+    if(ns_fast_packed && n_touched) {
+        fast_cb_start.assign((size_t)n_peers * hydro_reverse_callbacks, 0);
+        int at = 0;
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            const int *first_row = wire.pin_send_g.data() + at;
+            const int *end_row = first_row + n_compact[cb];
+            for(int peer = 0; peer < n_peers; ++peer) {
+                auto &range = wire.send_peers[peer];
+                const int *lo = std::lower_bound(first_row, end_row, range.first_ghost);
+                const int *hi = std::lower_bound(first_row, end_row, range.first_ghost + range.ghost_count);
+                range.count[cb] = int(hi - lo);
+                fast_cb_start[(size_t)peer * hydro_reverse_callbacks + cb] = at + int(lo - first_row);
+            }
+            at += n_compact[cb];
+        }
+    } else if(n_touched && n_touched <= hydro_reverse_host_rows) {
+        /* A few rows: read them back and count each peer's range on the host (one copy and fence
+           instead of an upload, a count kernel per callback and a download). */
+        auto &rows = wire.host_rows;
+        rows.resize(n_touched);
+        int at = 0;
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            if(!n_compact[cb]) {continue;}
+            Kokkos::deep_copy(exec, HydroReverseHost<int>(rows.data() + at, n_compact[cb]),
+                              HydroReverseSlice<int>(wire.compact[cb].data(), n_compact[cb]));
+            at += n_compact[cb];
+        }
+        exec.fence("hydro reverse rows ready");
+        at = 0;
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            const int *first_row = rows.data() + at, *end_row = first_row + n_compact[cb];
+            for(auto &range : wire.send_peers) {
+                range.count[cb] = int(std::lower_bound(first_row, end_row, range.first_ghost + range.ghost_count)
+                                      - std::lower_bound(first_row, end_row, range.first_ghost));
+            }
+            at += n_compact[cb];
+        }
+    } else if(n_touched) {
+        auto host_peers = HydroReverseHost<HydroReversePeer>(wire.send_peers.data(), n_peers);
+        hydro_reverse_reserve(wire.peers, n_peers, "hydro_reverse_peer_layout");
+        auto device_peers = HydroReverseSlice<HydroReversePeer>(wire.peers.data(), n_peers);
+        Kokkos::deep_copy(exec, device_peers, host_peers);
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+            const int n = n_compact[cb];
+            if(!n) {continue;}
+            const int *rows = wire.compact[cb].data();
+            Kokkos::parallel_for("hydro_reverse_peer_counts", Kokkos::RangePolicy<>(exec, 0, n_peers),
+                KOKKOS_LAMBDA(int peer) {
+                    auto &range = device_peers[peer];
+                    const int first = hydro_reverse_lower_bound(rows, n, range.first_ghost);
+                    const int last = hydro_reverse_lower_bound(rows, n, range.first_ghost + range.ghost_count);
+                    range.count[cb] = last - first;
+                });
+        }
+        Kokkos::deep_copy(exec, host_peers, device_peers);
+        exec.fence("hydro reverse counts ready");
+    }
+    const int ns = hydro_reverse_prefix(wire.send_peers);
+    hydro_reverse_require((long long)ns == n_touched_ll, "hydro reverse lost touched ghosts");
+
+    /* Exchange exact sparse counts (and all-or-nothing inline records per peer on fast_no_allreduce)
+       before deciding whether any peer needs a Round-2 payload message. */
+    wire.send_inline.assign(n_peers, {});
+    wire.recv_inline.assign(n_peers, {});
+    for(int peer = 0; peer < n_peers; ++peer) {
+        std::copy_n(wire.send_peers[peer].count, hydro_reverse_callbacks, wire.send_inline[peer].count);
+        int peer_tot = 0;
+        for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {peer_tot += wire.send_peers[peer].count[cb];}
+#if !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+        if(fast_no_allreduce && ns_fast_packed && hydro_reverse_inline_cap > 0
+           && peer_tot > 0 && peer_tot <= hydro_reverse_inline_cap) {
+            wire.send_inline[peer].inline_n = peer_tot;
+            int out = 0;
+            for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {
+                const int cnt = wire.send_peers[peer].count[cb];
+                if(cnt > 0) {
+                    const int src_at = fast_cb_start[(size_t)peer * hydro_reverse_callbacks + cb];
+                    std::copy_n(wire.pin_send_rec.data() + src_at, cnt, wire.send_inline[peer].rec + out);
+                    out += cnt;
+                }
+            }
+        }
+#else
+        (void)peer_tot;
+#endif
+    }
+
+    HydroReverseCallState st{};
+    st.fast_no_allreduce = fast_no_allreduce;
+    st.ns_fast_packed = ns_fast_packed;
+    st.base = base;
+    st.n_peers = n_peers;
+    st.ns = ns;
+    st.n_touched_ll = n_touched_ll;
+    st.total_touched = total_touched;
+    st.epoch = wire.epoch;
+#ifdef OTH_P0_SCOREBOARD
+    st.t_enter = t_enter;
+#endif
+    for(int cb = 0; cb < hydro_reverse_callbacks; ++cb) {st.n_compact[cb] = n_compact[cb];}
+    st.ranks = ranks;
+    st.fast_cb_start = &fast_cb_start;
+
+    constexpr int inline_msg_bytes = (int)sizeof(HydroReverseInlineMsg);
+    int n_req = 0;
+    auto *requests = wire.requests.data();
+    for(int peer = 0; peer < n_peers; ++peer) {
+        hydro_reverse_require(MPI_Irecv(&wire.recv_inline[peer], inline_msg_bytes, MPI_BYTE, ranks[peer],
+                                        hydro_reverse_count_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                              "hydro reverse count receive failed");
+    }
+    for(int peer = 0; peer < n_peers; ++peer) {
+        hydro_reverse_require(MPI_Isend(&wire.send_inline[peer], inline_msg_bytes, MPI_BYTE, ranks[peer],
+                                        hydro_reverse_count_tag, MPI_COMM_WORLD, &requests[n_req++]) == MPI_SUCCESS,
+                              "hydro reverse count send failed");
+    }
+    st.n_req = n_req;
+#ifdef OTH_P0_SCOREBOARD
+    st.t_post = (ThisTask == 0) ? MPI_Wtime() : 0.0;
+#endif
+    ghost_writeback_hydro_device_complete(st, &phase, &phase_open);
 } catch(...) {
     gizmo_fatal_hard_exit_reviewed(90009004, "hydro reverse device exchange failed",
                                    __FILE__, __LINE__, __FUNCTION__);
