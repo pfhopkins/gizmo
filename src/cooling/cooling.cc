@@ -5196,6 +5196,9 @@ void gizmo_kokkos_finalize(void)
 #ifdef TURB_DRIVING
     turb_driving_gpu_release();
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+    gizmo_pseudospectral_release();
+#endif
     gpu_gravity_tree_release();
     gpu_leaf_mirror_release();
     gpu_morton_release();

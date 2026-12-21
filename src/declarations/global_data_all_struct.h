@@ -846,6 +846,17 @@ struct global_data_all_processes
     double NuclearBurningFloor_rho;
     double NuclearNSE_T_threshold;
 #endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+    int         PseudospectralN[3];
+    double      PseudospectralOrigin[3];
+    double      PseudospectralBoxLen[3];
+    double      PseudospectralDx[3];
+    double      PseudospectralCellVol;
+    double      PseudospectralRho0;
+    double      PseudospectralP0Mean;
+    integertime Pseudospectral_Ti_Current;
+    int         PseudospectralIncompressibleInitialized;
+#endif
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_global_fields.h"
 #endif

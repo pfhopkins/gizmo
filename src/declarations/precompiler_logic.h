@@ -29,6 +29,58 @@
 #define SLOPE_LIMITER_TOLERANCE 1
 #endif
 
+/* ----- periodic Cartesian pseudospectral Euler hydrodynamics (hydro/pseudospectral_hydro.h) ----- */
+#ifdef HYDRO_PSEUDOSPECTRAL
+#if defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
+#error "HYDRO_PSEUDOSPECTRAL cannot be combined with HYDRO_MESHLESS_FINITE_MASS or SPH hydro solvers"
+#endif
+#ifdef MAGNETIC
+#error "HYDRO_PSEUDOSPECTRAL supports hydrodynamics only: MAGNETIC (MHD) is not supported"
+#endif
+#ifdef GENERAL_RELATIVITY
+#error "HYDRO_PSEUDOSPECTRAL is Newtonian periodic Euler hydrodynamics only: GENERAL_RELATIVITY is not supported"
+#endif
+#if defined(EOS_GENERAL) || defined(EOS_ELASTIC) || defined(EOS_TILLOTSON) || defined(EOS_HELMHOLTZ) || defined(EOS_ANEOS) || defined(COSMIC_RAY_FLUID) || defined(HYDRO_MULTIFLUID)
+#error "HYDRO_PSEUDOSPECTRAL requires an ideal-gas gamma-law EOS (incompatible with EOS_GENERAL, EOS_ELASTIC, EOS_TILLOTSON, EOS_HELMHOLTZ, EOS_ANEOS, COSMIC_RAY_FLUID, HYDRO_MULTIFLUID)"
+#endif
+#if defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 0)
+#error "HYDRO_PSEUDOSPECTRAL requires a static Cartesian grid (HYDRO_FIX_MESH_MOTION must be 0 or unset)"
+#endif
+#if defined(BOX_SHEARING) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+#error "HYDRO_PSEUDOSPECTRAL requires periodic Cartesian boundaries (incompatible with BOX_SHEARING, BOX_REFLECT_*, BOX_OUTFLOW_*)"
+#endif
+#ifndef HYDRO_REGULAR_GRID
+#define HYDRO_REGULAR_GRID
+#endif
+#ifndef BOX_PERIODIC
+#define BOX_PERIODIC
+#endif
+#ifndef HYDRO_FIX_MESH_MOTION
+#define HYDRO_FIX_MESH_MOTION 0
+#endif
+#ifndef PREVENT_PARTICLE_MERGE_SPLIT
+#define PREVENT_PARTICLE_MERGE_SPLIT
+#endif
+#ifndef DOUBLEPRECISION_FFTW
+#define DOUBLEPRECISION_FFTW
+#endif
+#ifndef FORCE_EQUAL_TIMESTEPS
+#define FORCE_EQUAL_TIMESTEPS
+#endif
+#ifndef HYDRO_PSEUDOSPECTRAL_SPLIT
+#define HYDRO_PSEUDOSPECTRAL_SPLIT 1
+#endif
+#if ((HYDRO_PSEUDOSPECTRAL_SPLIT) != 0) && ((HYDRO_PSEUDOSPECTRAL_SPLIT) != 1)
+#error "HYDRO_PSEUDOSPECTRAL_SPLIT must be 0 (conservative divergence) or 1 (Kennedy-Gruber skew-symmetric split)"
+#endif
+#ifndef HYDRO_PSEUDOSPECTRAL_FILTER
+#define HYDRO_PSEUDOSPECTRAL_FILTER 1
+#endif
+#if ((HYDRO_PSEUDOSPECTRAL_FILTER) < 0) || ((HYDRO_PSEUDOSPECTRAL_FILTER) > 3)
+#error "HYDRO_PSEUDOSPECTRAL_FILTER must be 0 (Nyquist-zeroed), 1 (Hou-Li 36th-order), 2 (Orszag 2/3-rule), or 3 (Hou-Li + 2/3-rule)"
+#endif
+#endif /* HYDRO_PSEUDOSPECTRAL */
+
 /* lock the 'default' hydro mode */
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) // default solver is not defined
 #if (defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 7)) || defined(HYDRO_REGULAR_GRID)
@@ -194,6 +246,10 @@
 #ifndef EOS_GENERAL
 #define EOS_GENERAL
 #endif
+#endif
+
+#if defined(HYDRO_PSEUDOSPECTRAL) && (defined(EOS_GENERAL) || defined(EOS_ELASTIC) || defined(EOS_TILLOTSON))
+#error "HYDRO_PSEUDOSPECTRAL requires an ideal-gas gamma-law EOS and is incompatible with EOS_GENERAL / EOS_ELASTIC / EOS_TILLOTSON"
 #endif
 
 #if defined(HYDRO_MULTIFLUID_DM_COOLING) && (!defined(HYDRO_MULTIFLUID_DM) || !defined(COOLING))
@@ -2293,6 +2349,9 @@
 #endif
 #if defined(TURB_DRIVING)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and the turbulent driving field is defined in the box frame: the gas would sample a different phase of it after every shift. Use one or the other."
+#endif
+#ifdef HYDRO_PSEUDOSPECTRAL
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, whereas HYDRO_PSEUDOSPECTRAL indexes cells on the fixed Cartesian box grid. Use one or the other."
 #endif
 #if defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, which a reflecting or outflow boundary is not invariant under. Use one or the other."

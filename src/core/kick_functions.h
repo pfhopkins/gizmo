@@ -611,6 +611,12 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         {
             do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, pp, cell);
 
+#ifdef HYDRO_PSEUDOSPECTRAL
+            if(mode == 0)
+            {
+                cell[i].VelPred = pp[i].Vel;
+            }
+#endif
             if(mode == 1)
             {
                 cell[i].VelPred = pp[i].Vel;

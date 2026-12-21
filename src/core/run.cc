@@ -1051,6 +1051,9 @@ void find_next_sync_point_and_drift(void)
          * legacy compute_potential() (gravity/potential.cc) and
          * OUTPUT_RECOMPUTE_POTENTIAL flag are retired. */
         gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: snapshot writes all-particle predicted state */
+#ifdef HYDRO_PSEUDOSPECTRAL
+        gizmo_pseudospectral_advance_to_ti(All.Ti_Current); /* advance RK4 pseudospectral state to exact snapshot time */
+#endif
         savepositions(All.SnapshotFileCount++);	/* write snapshot file */
         All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
     }
