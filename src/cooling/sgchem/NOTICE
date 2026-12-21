@@ -15,7 +15,9 @@ Terms
   Simon Glover agreed in December 2026 to the C++ version of SGChem being public under this licence.
 
 SUNDIALS/CVODE
-  No file of this directory is derived from it. Code ported from CVODE carries the BSD 3-clause notice of SUNDIALS in its own file.
+  chem_bdf.h is a port of parts of CVODE 6.7.0 and carries the BSD 3-clause licence of SUNDIALS (Lawrence Livermore National Security and
+  Southern Methodist University) in the file. No other file of this directory is derived from it. To cite: Hindmarsh et al. 2005, ACM
+  TOMS 31, 363; Gardner et al. 2022, ACM TOMS 48, 31.
 
 Data behind the tables (chem_tables_data.h, generated from the Fortran, and three files that a run will read)
   H2 cooling: Le Bourlot et al. 1999, MNRAS 305, 802. Shielding of CO: Visser et al. 2009. CO photodissociation: Heays et al. 2017.

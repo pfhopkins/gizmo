@@ -6,6 +6,7 @@
 #include "chem_thermal.h"
 #include "chem_photo.h"
 #include "chem_cooling.h"
+#include "chem_bdf.h"
 
 #ifdef SGCHEM
 #warning "SGCHEM: only library layers of the chemistry exist so far; nothing calls them and gas still cools with the default network"
