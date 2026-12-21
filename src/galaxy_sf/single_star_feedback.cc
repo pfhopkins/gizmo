@@ -20,7 +20,8 @@
  * the loop leaves is the remnant. An AGB death is a source of mode 1 (mass return) with the table ejecta at 30 km/s: each cell takes
  * its share of mass and radial momentum, and the kinetic energy it does not gain as heat. A death that deposited nothing stays
  * pending and is counted. GALSF_RESOLVEDISM_WINDS: a star of 8 Msun and up returns the table's winds on each of its steps through
- * the same mode at the table's wind speed; what it still owes at the end of its life leaves one step before the death.
+ * the same mode at the table's wind speed; what it still owes at the end of its life leaves one step before the death, or with the death,
+ * as wind material, if it found no gas.
  * GALSF_RESOLVEDISM_TYPE_IA: a white dwarf explodes with the probability per step of a t^-1 delay-time distribution, as a supernova (mode
  * 0, 1e51 erg of heat) that leaves nothing: the dwarf leaves as Type Ia ejecta, and what the table's ejecta are more than its mass is
  * gas of the kernel that becomes Type Ia ejecta in place.
@@ -75,6 +76,7 @@ struct single_star_event {
 
 #ifdef GALSF_RESOLVEDISM_WINDS
 #define GALSF_RESOLVEDISM_WIND_MIN_MASS 8. /* drawn mass [Msun] from which a star returns winds during its life */
+#define GALSF_RESOLVEDISM_WIND_OWED_MIN 1.e-6 /* wind [Msun] owed at the end of life that is delivered as wind */
 static inline double single_star_wind_log_age(double t) {return (t > 0) ? log10(DMAX(t, 100.)) : 0;} /* t [yr] since the pre-main sequence; the tables start at 100 yr; 0 = no wind yet */
 
 /* the table's cumulative wind [Msun] of the star up to log_age */
@@ -85,12 +87,12 @@ static double single_star_wind_cumulative(double logM, double logZ, double log_a
 }
 
 /* the wind [Msun] star i owes now: the table's cumulative wind less what it has returned (birth mass less mass), so the total
-   follows the table whatever was skipped in between. la: its table age, at most that of its death */
-static double single_star_wind_owed(int i, int s, double *la)
+   follows the table whatever was skipped in between. M: its mass [Msun]; la: its table age, at most that of its death */
+static double single_star_wind_owed(int i, int s, double M, double *la)
 {
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
     *la = single_star_wind_log_age(DMIN(single_star_age_yr(i) - stellar_t_PMS(logM, logZ), stellar_lifetime(logM, logZ)));
-    return DMAX(single_star_wind_cumulative(logM, logZ, *la) - (SingleStars.M_birth[s] - P[i].Mass * UNIT_MASS_IN_SOLAR), 0);
+    return DMAX(single_star_wind_cumulative(logM, logZ, *la) - (SingleStars.M_birth[s] - M), 0);
 }
 
 /* the delivery of dM [Msun] of wind by star i: element masses and energy. Composition: the table's wind between the last delivery
@@ -100,7 +102,7 @@ static int single_star_wind_of(int i, double dM, struct single_star_event *ev)
 {
     const int s = single_star_slot(P[i].StarIdx); double la, sum = 0, neg = 0; int how = 0;
     const double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10)), la_from = SingleStars.last_wind_log_age[s];
-    memset(ev, 0, sizeof(*ev)); single_star_wind_owed(i, s, &la);
+    memset(ev, 0, sizeof(*ev)); single_star_wind_owed(i, s, 0, &la);
     for(int k = 0; k < STBL_NELEM; k++) {
         const double d = stellar_elem_ej_wind_cumulative(logM, logZ, la, k) - ((la_from > 0) ? stellar_elem_ej_wind_cumulative(logM, logZ, la_from, k) : 0);
         if(d > 0) {ev->y[k] = d; sum += d;} else {neg -= d;}
@@ -123,7 +125,7 @@ static void single_star_wind_state_at_start(int i)
     if(SingleStars.M_birth[s] > 0 && (!has_winds || SingleStars.last_wind_log_age[s] > 0 || RestartFlag == 2 || single_star_age_yr(i) <= 0)) {SingleStars.M_birth[s] = DMAX(SingleStars.M_birth[s], M); return;} /* at least its mass: rounding in the file */
     SingleStars.M_birth[s] = M;
     if(!has_winds) {return;}
-    const double cum = single_star_wind_owed(i, s, &la); /* nothing returned yet: all of it */
+    const double cum = single_star_wind_owed(i, s, M, &la); /* nothing returned yet: all of it */
     SingleStars.M_birth[s] += cum; SingleStars.last_wind_log_age[s] = la;
 }
 #endif
@@ -181,7 +183,13 @@ static void single_star_event_of(int i, struct single_star_event *ev)
     ev->E = (ev->remnant_type == REM_FSN || ev->remnant_type == REM_DBH) ? 0 : 1.e51;
 #endif
 #ifdef GALSF_RESOLVEDISM_WINDS
-    ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_death, ev->y, SingleStars.M_drawn[s] >= GALSF_RESOLVEDISM_WIND_MIN_MASS);
+    const int has_winds = (SingleStars.M_drawn[s] >= GALSF_RESOLVEDISM_WIND_MIN_MASS); double la, owed = has_winds ? single_star_wind_owed(i, s, ev->M_death, &la) : 0;
+    if(!(owed > GALSF_RESOLVEDISM_WIND_OWED_MIN)) {owed = 0;}
+    ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_death - owed, ev->y, has_winds);
+    if(owed > 0) { /* wind that found no gas before the death: it leaves with the ejecta, with the wind's composition */
+        struct single_star_event wind; single_star_wind_of(i, owed, &wind);
+        for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] += wind.y[k];}
+    }
 #else
     ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_death, ev->y);
 #endif
@@ -250,8 +258,8 @@ double single_star_eventrates(int i, double dt)
     const double age = single_star_age_yr(i);
 #ifdef GALSF_RESOLVEDISM_WINDS
     if(!pending && !bad && SingleStars.M_drawn[s] >= GALSF_RESOLVEDISM_WIND_MIN_MASS) {
-        double la; const double dM = single_star_wind_owed(i, s, &la);
-        if(age <= t_pms + t_life ? dM > 1.e-10 : (dM > 1.e-6 && SingleStars.no_deposit_count[s] < 2)) {P[i].MassReturn_ThisTimeStep = DMIN(dM / (P[i].Mass * UNIT_MASS_IN_SOLAR), 1); return 0;}
+        double la; const double dM = single_star_wind_owed(i, s, P[i].Mass * UNIT_MASS_IN_SOLAR, &la);
+        if(age <= t_pms + t_life ? dM > 1.e-10 : (dM > GALSF_RESOLVEDISM_WIND_OWED_MIN && SingleStars.no_deposit_count[s] < 2)) {P[i].MassReturn_ThisTimeStep = DMIN(dM / (P[i].Mass * UNIT_MASS_IN_SOLAR), 1); return 0;}
         SingleStars.no_deposit_count[s] = 0;
     }
 #endif
@@ -349,7 +357,7 @@ static void single_star_winds_finish(int loop_ran)
         const int s = single_star_slot(P[i].StarIdx);
         if(SingleStars.M_at_SN_trigger[s] > 0 || SingleStars.event_bits[s]) {continue;}
         const double f = P[i].MassReturn_ThisTimeStep, M = P[i].Mass * UNIT_MASS_IN_SOLAR; double la, t_pms, t_life;
-        if(single_star_wind_owed(i, s, &la) > 0.5 * f * M) { /* still owed */
+        if(single_star_wind_owed(i, s, M, &la) > 0.5 * f * M) { /* still owed */
             if(loop_ran && SingleStars.no_deposit_count[s] < UINT16_MAX && single_star_death_age(s, &t_pms, &t_life) && single_star_age_yr(i) > t_pms + t_life) {SingleStars.no_deposit_count[s]++;}
             continue;
         }
