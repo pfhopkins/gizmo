@@ -7061,13 +7061,14 @@ static long long           g_e4_b1_split_n_post     = 0;
 static int                 g_e4_b1_split_branch_ok  = 0;
 static int                 g_e4_b1_jeans_parity_ok  = 0;
 static double              g_e4_b1_daughter_dr_err  = -1.0;
-static int                 g_e4_b1_has_tracked_pair = 0;
-static MlParticleKey       g_e4_b1_track_parent_key{};
-static MlParticleKey       g_e4_b1_track_child_key{};
-static double              g_e4_b1_track_pos[3]     = {0.0, 0.0, 0.0};
-static double              g_e4_b1_track_grad[3]    = {0.0, 0.0, 0.0};
-static double              g_e4_b1_track_mass       = 0.0;
-static double              g_e4_b1_track_dr_max     = 0.0;
+static constexpr int       E4_B1_MAX_TRACK          = 16;
+static int                 g_e4_b1_n_tracked        = 0;
+static MlParticleKey       g_e4_b1_track_parent_key[E4_B1_MAX_TRACK];
+static MlParticleKey       g_e4_b1_track_child_key[E4_B1_MAX_TRACK];
+static double              g_e4_b1_track_pos[E4_B1_MAX_TRACK][3];
+static double              g_e4_b1_track_grad[E4_B1_MAX_TRACK][3];
+static double              g_e4_b1_track_mass[E4_B1_MAX_TRACK];
+static double              g_e4_b1_track_dr_exp[E4_B1_MAX_TRACK];
 static int                 g_e4_b1_end_active       = 0;
 static int                 g_e4_b1_end_done        = 0;
 static int                 g_e4_b1_end_branch_ok   = 0;
@@ -10030,7 +10031,7 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
             std::vector<double> b1_rho(b1_probe_idx.size(), 0.0), b1_h(b1_probe_idx.size(), 0.0);
             std::vector<double> b1_nvt0(b1_probe_idx.size(), 0.0), b1_grho0(b1_probe_idx.size(), 0.0);
             int loc_flipped_cnt = 0;
-            int loc_pick_k = -1;
+            std::vector<int> loc_pick_list;
             for(size_t k = 0; k < b1_probe_idx.size(); k++) {
                 const int i = b1_probe_idx[k];
                 const int open_sp = (b1_open_qj[k] > 0.0 && b1_open_qj[k] < j_thresh &&
@@ -10043,7 +10044,7 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
                 b1_grho0[k] = (double)CellP[i].Gradients.Density[0];
                 if(open_sp == 0 && cur_sp == 1) {
                     loc_flipped_cnt++;
-                    if(loc_pick_k < 0) {loc_pick_k = (int)k;}
+                    if((int)loc_pick_list.size() < E4_B1_MAX_TRACK) {loc_pick_list.push_back((int)k);}
                 }
             }
             /* Clean-reset derived density/gradient fields, restore pre-hydro (KernelRadius, ConditionNumber),
@@ -10082,88 +10083,101 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
             MPI_Allreduce(&loc_max_clean_err, &glob_clean_err, 1, MPI_DOUBLE, MPI_MAX,  MPI_COMM_WORLD);
             g_e4_b1_jeans_parity_ok = (glob_flipped >= 1 && glob_dec == 1 && glob_clean_err <= 1.0e-12) ? 1 : 0;
 
-            /* Elect ONE flipped parent globally to track actual post-split keyed parent + child positions! */
-            int loc_owner = (loc_pick_k >= 0) ? ThisTask : NTask;
+            /* Elect up to E4_B1_MAX_TRACK flipped parents on one owner rank to track actual post-split
+             * keyed parent + child positions (immune to individual cells merging in the same pass!). */
+            int loc_owner = (!loc_pick_list.empty()) ? ThisTask : NTask;
             int glob_owner = NTask;
             MPI_Allreduce(&loc_owner, &glob_owner, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-            g_e4_b1_has_tracked_pair = (glob_owner < NTask) ? 1 : 0;
-            if(g_e4_b1_has_tracked_pair) {
-                uint64_t pk6[6] = {0, 0, 0, 0, 0, 0};
-                double   pd8[8] = {0.0};
-                if(ThisTask == glob_owner && loc_pick_k >= 0) {
-                    const int i_tr = b1_probe_idx[(size_t)loc_pick_k];
-                    const uint64_t id0 = (uint64_t)P[i_tr].ID;
-                    const uint64_t ch0 = (uint64_t)P[i_tr].ID_child_number;
-                    const uint64_t gn0 = (uint64_t)P[i_tr].ID_generation;
-                    const uint64_t gn1 = (gn0 + 1ULL > 30ULL) ? 0ULL : (gn0 + 1ULL);
-                    const uint64_t ch_c = ch0 + (1ULL << (unsigned)gn0);
-                    pk6[0] = id0; pk6[1] = ch0;  pk6[2] = gn1;
-                    pk6[3] = id0; pk6[4] = ch_c; pk6[5] = gn1;
-                    pd8[0] = (double)P[i_tr].Pos[0]; pd8[1] = (double)P[i_tr].Pos[1]; pd8[2] = (double)P[i_tr].Pos[2];
-                    /* Compute exact expected unsigned split axis dp_exp from refreshed NV_T + Gradients.Density
-                     * matching merge_split.cc:1154-1186 bit-for-bit! */
-                    double nvt[9] = {0.0}, evals[3] = {0.0}, evecs[9] = {0.0}, dp_exp[3] = {0.0, 0.0, 0.0};
-                    for(int a = 0; a < 3; a++) {for(int b = 0; b < 3; b++) {nvt[3 * a + b] = (double)CellP[i_tr].NV_T[a][b];}}
-                    eigen_symmetric(nvt, evals, evecs, 3);
-                    int idx_max = 0; double ev_max = -1.0e300;
-                    for(int a = 0; a < 3; a++) {if(evals[a] > ev_max) {ev_max = evals[a]; idx_max = a;}}
-                    double dp_n = 0.0;
-                    for(int a = 0; a < 3; a++) {dp_exp[a] = evecs[3 * idx_max + a]; dp_n += dp_exp[a] * dp_exp[a];}
-                    if(dp_n > 0.0) {
-                        dp_n = 1.0 / sqrt(dp_n);
-                        for(int a = 0; a < 3; a++) {dp_exp[a] *= dp_n;}
-                        double gr[3] = {(double)CellP[i_tr].Gradients.Density[0],
-                                        (double)CellP[i_tr].Gradients.Density[1],
-                                        (double)CellP[i_tr].Gradients.Density[2]};
-                        const double gr_n = sqrt(gr[0]*gr[0] + gr[1]*gr[1] + gr[2]*gr[2]);
-                        if(gr_n > 0.0 && CellP[i_tr].Density > 0.0) {
-                            const double rel_g = gr_n * (double)P[i_tr].Get_Particle_Size() / (double)CellP[i_tr].Density;
-                            if(rel_g > 0.1) {
-                                const double dot_g = (dp_exp[0]*gr[0] + dp_exp[1]*gr[1] + dp_exp[2]*gr[2]) / gr_n;
-                                double perp[3] = {dp_exp[0] - dot_g * (gr[0] / gr_n),
-                                                  dp_exp[1] - dot_g * (gr[1] / gr_n),
-                                                  dp_exp[2] - dot_g * (gr[2] / gr_n)};
-                                const double p_n = sqrt(perp[0]*perp[0] + perp[1]*perp[1] + perp[2]*perp[2]);
-                                if(p_n > 0.1) {for(int a = 0; a < 3; a++) {dp_exp[a] = perp[a] / p_n;}}
+            g_e4_b1_n_tracked = 0;
+            if(glob_owner < NTask) {
+                int n_tr = (ThisTask == glob_owner) ? (int)loc_pick_list.size() : 0;
+                MPI_Bcast(&n_tr, 1, MPI_INT, glob_owner, MPI_COMM_WORLD);
+                g_e4_b1_n_tracked = std::min(n_tr, E4_B1_MAX_TRACK);
+                std::vector<uint64_t> pk_all((size_t)g_e4_b1_n_tracked * 6u, 0ULL);
+                std::vector<double>   pd_all((size_t)g_e4_b1_n_tracked * 8u, 0.0);
+                if(ThisTask == glob_owner) {
+                    for(int q = 0; q < g_e4_b1_n_tracked; q++) {
+                        const int i_tr = b1_probe_idx[(size_t)loc_pick_list[(size_t)q]];
+                        const uint64_t id0 = (uint64_t)P[i_tr].ID;
+                        const uint64_t ch0 = (uint64_t)P[i_tr].ID_child_number;
+                        const uint64_t gn0 = (uint64_t)P[i_tr].ID_generation;
+                        const uint64_t gn1 = (gn0 + 1ULL > 30ULL) ? 0ULL : (gn0 + 1ULL);
+                        const uint64_t ch_c = ch0 + (1ULL << (unsigned)gn0);
+                        uint64_t *pk6 = &pk_all[(size_t)q * 6u];
+                        double   *pd8 = &pd_all[(size_t)q * 8u];
+                        pk6[0] = id0; pk6[1] = ch0;  pk6[2] = gn1;
+                        pk6[3] = id0; pk6[4] = ch_c; pk6[5] = gn1;
+                        pd8[0] = (double)P[i_tr].Pos[0]; pd8[1] = (double)P[i_tr].Pos[1]; pd8[2] = (double)P[i_tr].Pos[2];
+                        /* Compute exact expected unsigned split axis dp_exp from refreshed NV_T + Gradients.Density
+                         * matching merge_split.cc:1154-1186 bit-for-bit! */
+                        double nvt[9] = {0.0}, evals[3] = {0.0}, evecs[9] = {0.0}, dp_exp[3] = {0.0, 0.0, 0.0};
+                        for(int a = 0; a < 3; a++) {for(int b = 0; b < 3; b++) {nvt[3 * a + b] = (double)CellP[i_tr].NV_T[a][b];}}
+                        eigen_symmetric(nvt, evals, evecs, 3);
+                        int idx_max = 0; double ev_max = -1.0e300;
+                        for(int a = 0; a < 3; a++) {if(evals[a] > ev_max) {ev_max = evals[a]; idx_max = a;}}
+                        double dp_n = 0.0;
+                        for(int a = 0; a < 3; a++) {dp_exp[a] = evecs[3 * idx_max + a]; dp_n += dp_exp[a] * dp_exp[a];}
+                        if(dp_n > 0.0) {
+                            dp_n = 1.0 / sqrt(dp_n);
+                            for(int a = 0; a < 3; a++) {dp_exp[a] *= dp_n;}
+                            double gr[3] = {(double)CellP[i_tr].Gradients.Density[0],
+                                            (double)CellP[i_tr].Gradients.Density[1],
+                                            (double)CellP[i_tr].Gradients.Density[2]};
+                            const double gr_n = sqrt(gr[0]*gr[0] + gr[1]*gr[1] + gr[2]*gr[2]);
+                            if(gr_n > 0.0 && CellP[i_tr].Density > 0.0) {
+                                const double rel_g = gr_n * (double)P[i_tr].Get_Particle_Size() / (double)CellP[i_tr].Density;
+                                if(rel_g > 0.1) {
+                                    const double dot_g = (dp_exp[0]*gr[0] + dp_exp[1]*gr[1] + dp_exp[2]*gr[2]) / gr_n;
+                                    double perp[3] = {dp_exp[0] - dot_g * (gr[0] / gr_n),
+                                                      dp_exp[1] - dot_g * (gr[1] / gr_n),
+                                                      dp_exp[2] - dot_g * (gr[2] / gr_n)};
+                                    const double p_n = sqrt(perp[0]*perp[0] + perp[1]*perp[1] + perp[2]*perp[2]);
+                                    if(p_n > 0.1) {for(int a = 0; a < 3; a++) {dp_exp[a] = perp[a] / p_n;}}
+                                }
                             }
                         }
-                    }
-                    pd8[3] = dp_exp[0]; pd8[4] = dp_exp[1]; pd8[5] = dp_exp[2];
-                    pd8[6] = (double)P[i_tr].Mass;
-                    /* P1-2: Compute exact expected native daughter separation 2 * d_r_exp matching
-                     * merge_split.cc:771-782 & 911-925 using actual rank-local nearest gas neighbor! */
-                    double r2_near = 1.0e300;
-                    for(int j = 0; j < NumPart; j++) {
-                        if(j == i_tr || P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
-                        const double dxj = (double)P[i_tr].Pos[0] - (double)P[j].Pos[0];
-                        const double dyj = (double)P[i_tr].Pos[1] - (double)P[j].Pos[1];
-                        const double dzj = (double)P[i_tr].Pos[2] - (double)P[j].Pos[2];
-                        const double r2j = dxj*dxj + dyj*dyj + dzj*dzj;
-                        if(r2j > 0.0 && r2j < r2_near) {r2_near = r2j;}
-                    }
-                    const double r_near = (r2_near < 1.0e299) ? sqrt(r2_near) : 0.0;
-                    double dx_eff = (double)P[i_tr].Get_Particle_Size();
-                    double dx_h   = (double)KERNEL_CORE_SIZE * (double)P[i_tr].KernelRadius;
-                    dx_eff = std::max(std::min(dx_eff, 3.0 * dx_h), 0.1 * dx_h);
-                    dx_h   = r_near;
-                    dx_eff = std::max(std::min(dx_eff, 3.0 * dx_h), 0.1 * dx_h);
-                    double d_r_exp = pow(0.5, (NUMDIMS + 1.0) / (double)NUMDIMS) * dx_eff;
-                    d_r_exp = std::min(d_r_exp, 0.4 * r_near);
+                        pd8[3] = dp_exp[0]; pd8[4] = dp_exp[1]; pd8[5] = dp_exp[2];
+                        pd8[6] = (double)P[i_tr].Mass;
+                        /* P1-2: Compute exact expected native daughter separation 2 * d_r_exp matching
+                         * merge_split.cc:771-782 & 911-925 using actual rank-local nearest gas neighbor within KernelRadius! */
+                        const double h2_i = (double)P[i_tr].KernelRadius * (double)P[i_tr].KernelRadius;
+                        double r2_near = 1.0e300;
+                        for(int j = 0; j < NumPart; j++) {
+                            if(j == i_tr || P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
+                            const double dxj = (double)P[i_tr].Pos[0] - (double)P[j].Pos[0];
+                            const double dyj = (double)P[i_tr].Pos[1] - (double)P[j].Pos[1];
+                            const double dzj = (double)P[i_tr].Pos[2] - (double)P[j].Pos[2];
+                            const double r2j = dxj*dxj + dyj*dyj + dzj*dzj;
+                            if(r2j > 0.0 && r2j <= h2_i && r2j < r2_near) {r2_near = r2j;}
+                        }
+                        const double r_near = (r2_near < 1.0e299) ? sqrt(r2_near) : 0.0;
+                        double dx_eff = (double)P[i_tr].Get_Particle_Size();
+                        double dx_h   = (double)KERNEL_CORE_SIZE * (double)P[i_tr].KernelRadius;
+                        dx_eff = std::max(std::min(dx_eff, 3.0 * dx_h), 0.1 * dx_h);
+                        dx_h   = r_near;
+                        dx_eff = std::max(std::min(dx_eff, 3.0 * dx_h), 0.1 * dx_h);
+                        double d_r_exp = pow(0.5, (NUMDIMS + 1.0) / (double)NUMDIMS) * dx_eff;
+                        d_r_exp = std::min(d_r_exp, 0.4 * r_near);
 #ifndef SELFGRAVITY_OFF
-                    d_r_exp = std::max(d_r_exp, 2.0 * (double)EPSILON_FOR_TREERND_SUBNODE_SPLITTING * (double)ForceSoftening_KernelRadius(i_tr));
+                        d_r_exp = std::max(d_r_exp, 2.0 * (double)EPSILON_FOR_TREERND_SUBNODE_SPLITTING * (double)ForceSoftening_KernelRadius(i_tr));
 #endif
-                    pd8[7] = 2.0 * d_r_exp;
+                        pd8[7] = (r_near > 0.0) ? (2.0 * d_r_exp) : 0.0;
+                    }
                 }
-                MPI_Bcast(pk6, 6, MPI_UINT64_T, glob_owner, MPI_COMM_WORLD);
-                MPI_Bcast(pd8, 8, MPI_DOUBLE,   glob_owner, MPI_COMM_WORLD);
-                g_e4_b1_track_parent_key = {pk6[0], pk6[1], pk6[2]};
-                g_e4_b1_track_child_key  = {pk6[3], pk6[4], pk6[5]};
-                for(int d = 0; d < 3; d++) {
-                    g_e4_b1_track_pos[d]  = pd8[d];
-                    g_e4_b1_track_grad[d] = pd8[3 + d];
+                MPI_Bcast(pk_all.data(), g_e4_b1_n_tracked * 6, MPI_UINT64_T, glob_owner, MPI_COMM_WORLD);
+                MPI_Bcast(pd_all.data(), g_e4_b1_n_tracked * 8, MPI_DOUBLE,   glob_owner, MPI_COMM_WORLD);
+                for(int q = 0; q < g_e4_b1_n_tracked; q++) {
+                    const uint64_t *pk6 = &pk_all[(size_t)q * 6u];
+                    const double   *pd8 = &pd_all[(size_t)q * 8u];
+                    g_e4_b1_track_parent_key[q] = {pk6[0], pk6[1], pk6[2]};
+                    g_e4_b1_track_child_key[q]  = {pk6[3], pk6[4], pk6[5]};
+                    for(int d = 0; d < 3; d++) {
+                        g_e4_b1_track_pos[q][d]  = pd8[d];
+                        g_e4_b1_track_grad[q][d] = pd8[3 + d];
+                    }
+                    g_e4_b1_track_mass[q]   = pd8[6];
+                    g_e4_b1_track_dr_exp[q] = pd8[7];
                 }
-                g_e4_b1_track_mass   = pd8[6];
-                g_e4_b1_track_dr_max = pd8[7];
             }
             long long loc_np = (long long)g_ss_ctx.member_keys.size(), glob_np = 0;
             MPI_Allreduce(&loc_np, &glob_np, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -10411,45 +10425,49 @@ void ml_superstep_after_domain_decomp(void)
                 long long loc_npost = (long long)g_ss_ctx.member_indices.size(), glob_npost = 0;
                 MPI_Allreduce(&loc_npost, &glob_npost, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
                 g_e4_b1_split_n_post = glob_npost;
-                /* P1-2: Locate ACTUAL post-split keyed parent + child across all ranks and verify
-                 * midpoint conservation, mass conservation, Voronoi separation & isodensity-plane placement! */
-                double loc_pc[10] = {0.0}, glob_pc[10] = {0.0};
-                if(g_e4_b1_has_tracked_pair) {
+                /* P1-2: Locate ACTUAL post-split keyed parent + child pairs across all ranks and verify
+                 * midpoint conservation, mass conservation, exact NV_T+grad axis AND exact 2*d_r magnitude! */
+                int n_verified = 0;
+                double max_err_all = 0.0;
+                for(int q = 0; q < g_e4_b1_n_tracked; q++) {
+                    double loc_pc[10] = {0.0}, glob_pc[10] = {0.0};
                     for(int i : g_ss_ctx.member_indices) {
                         const MlParticleKey ki = make_particle_key(i);
-                        if(ki == g_e4_b1_track_parent_key) {
+                        if(ki == g_e4_b1_track_parent_key[q]) {
                             loc_pc[0] = (double)P[i].Pos[0]; loc_pc[1] = (double)P[i].Pos[1]; loc_pc[2] = (double)P[i].Pos[2];
                             loc_pc[3] = (double)P[i].Mass;   loc_pc[4] = 1.0;
-                        } else if(ki == g_e4_b1_track_child_key) {
+                        } else if(ki == g_e4_b1_track_child_key[q]) {
                             loc_pc[5] = (double)P[i].Pos[0]; loc_pc[6] = (double)P[i].Pos[1]; loc_pc[7] = (double)P[i].Pos[2];
                             loc_pc[8] = (double)P[i].Mass;   loc_pc[9] = 1.0;
                         }
                     }
+                    MPI_Allreduce(loc_pc, glob_pc, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+                    if(glob_pc[4] == 1.0 && glob_pc[9] == 1.0 && g_e4_b1_track_dr_exp[q] > 1.0e-20) {
+                        const double mid_err = sqrt(
+                            pow(0.5*(glob_pc[0]+glob_pc[5]) - g_e4_b1_track_pos[q][0], 2) +
+                            pow(0.5*(glob_pc[1]+glob_pc[6]) - g_e4_b1_track_pos[q][1], 2) +
+                            pow(0.5*(glob_pc[2]+glob_pc[7]) - g_e4_b1_track_pos[q][2], 2));
+                        const double mass_err = fabs((glob_pc[3] + glob_pc[8]) - g_e4_b1_track_mass[q]) /
+                                                std::max(1.0e-30, g_e4_b1_track_mass[q]);
+                        const double sep_v[3] = {glob_pc[5]-glob_pc[0], glob_pc[6]-glob_pc[1], glob_pc[7]-glob_pc[2]};
+                        const double sep_mag  = sqrt(sep_v[0]*sep_v[0] + sep_v[1]*sep_v[1] + sep_v[2]*sep_v[2]);
+                        const double ax_mag   = sqrt(g_e4_b1_track_grad[q][0]*g_e4_b1_track_grad[q][0] +
+                                                     g_e4_b1_track_grad[q][1]*g_e4_b1_track_grad[q][1] +
+                                                     g_e4_b1_track_grad[q][2]*g_e4_b1_track_grad[q][2]);
+                        const double axis_err = (sep_mag > 1.0e-20 && ax_mag > 1.0e-20)
+                            ? fabs(1.0 - fabs(sep_v[0]*g_e4_b1_track_grad[q][0] +
+                                              sep_v[1]*g_e4_b1_track_grad[q][1] +
+                                              sep_v[2]*g_e4_b1_track_grad[q][2]) / (sep_mag * ax_mag))
+                            : 0.0;
+                        const double mag_err = (sep_mag > 0.0)
+                            ? fabs(sep_mag - g_e4_b1_track_dr_exp[q]) / g_e4_b1_track_dr_exp[q]
+                            : 1.0;
+                        const double eq = std::max(std::max(mid_err, mass_err), std::max(axis_err, mag_err));
+                        if(eq > max_err_all) {max_err_all = eq;}
+                        n_verified++;
+                    }
                 }
-                MPI_Allreduce(loc_pc, glob_pc, 10, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-                if(g_e4_b1_has_tracked_pair && glob_pc[4] == 1.0 && glob_pc[9] == 1.0) {
-                    const double mid_err = sqrt(
-                        pow(0.5*(glob_pc[0]+glob_pc[5]) - g_e4_b1_track_pos[0], 2) +
-                        pow(0.5*(glob_pc[1]+glob_pc[6]) - g_e4_b1_track_pos[1], 2) +
-                        pow(0.5*(glob_pc[2]+glob_pc[7]) - g_e4_b1_track_pos[2], 2));
-                    const double mass_err = fabs((glob_pc[3] + glob_pc[8]) - g_e4_b1_track_mass) /
-                                            std::max(1.0e-30, g_e4_b1_track_mass);
-                    const double sep_v[3] = {glob_pc[5]-glob_pc[0], glob_pc[6]-glob_pc[1], glob_pc[7]-glob_pc[2]};
-                    const double sep_mag  = sqrt(sep_v[0]*sep_v[0] + sep_v[1]*sep_v[1] + sep_v[2]*sep_v[2]);
-                    const double ax_mag   = sqrt(g_e4_b1_track_grad[0]*g_e4_b1_track_grad[0] +
-                                                 g_e4_b1_track_grad[1]*g_e4_b1_track_grad[1] +
-                                                 g_e4_b1_track_grad[2]*g_e4_b1_track_grad[2]);
-                    const double axis_err = (sep_mag > 1.0e-20 && ax_mag > 1.0e-20)
-                        ? fabs(1.0 - fabs(sep_v[0]*g_e4_b1_track_grad[0] + sep_v[1]*g_e4_b1_track_grad[1] + sep_v[2]*g_e4_b1_track_grad[2])
-                                     / (sep_mag * ax_mag))
-                        : 0.0;
-                    const double mag_err = (g_e4_b1_track_dr_max > 1.0e-20 && sep_mag > 0.0)
-                        ? fabs(sep_mag - g_e4_b1_track_dr_max) / g_e4_b1_track_dr_max
-                        : 1.0;
-                    g_e4_b1_daughter_dr_err = std::max(std::max(mid_err, mass_err), std::max(axis_err, mag_err));
-                } else {
-                    g_e4_b1_daughter_dr_err = 1.0;
-                }
+                g_e4_b1_daughter_dr_err = (n_verified >= 1) ? max_err_all : 1.0;
             }
         }
 #endif
