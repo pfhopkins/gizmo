@@ -1450,6 +1450,108 @@ int hydro_corridor_count_active_gas_gpu(const int *active_list, int n_act,
     return 1;
 }
 
+#if defined(HYDRO_CORRIDOR_COMPACT_IMPORT) || defined(HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH)
+/* Strict-aliasing-safe cooperative team byte copy/zero with 4-byte aligned fast path for
+ * coalesced 32-bit loads/stores across AMD HIP, NVIDIA CUDA NVPTX, and CPU OpenMP. */
+template <class TeamMember>
+static KOKKOS_INLINE_FUNCTION void hf_team_copy_bytes(const TeamMember &team, void *dst_v, const void *src_v, size_t nbytes)
+{
+    auto *dst = reinterpret_cast<unsigned char *>(dst_v);
+    const auto *src = reinterpret_cast<const unsigned char *>(src_v);
+    const size_t nwords = nbytes / sizeof(uint32_t);
+    if((((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3u) == 0u)) {
+#if defined(__GNUC__) || defined(__clang__)
+        auto *da = reinterpret_cast<unsigned char *>(__builtin_assume_aligned(dst, 4));
+        const auto *sa = reinterpret_cast<const unsigned char *>(__builtin_assume_aligned(src, 4));
+#else
+        auto *da = dst;
+        const auto *sa = src;
+#endif
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            uint32_t val;
+            memcpy(&val, sa + w * sizeof(uint32_t), sizeof(uint32_t));
+            memcpy(da + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+        });
+    } else {
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            uint32_t val;
+            memcpy(&val, src + w * sizeof(uint32_t), sizeof(uint32_t));
+            memcpy(dst + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+        });
+    }
+    const size_t rem = nbytes - nwords * sizeof(uint32_t);
+    if(rem > 0) {
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            memcpy(dst + nwords * sizeof(uint32_t), src + nwords * sizeof(uint32_t), rem);
+        });
+    }
+}
+
+template <class TeamMember>
+static KOKKOS_INLINE_FUNCTION void hf_team_zero_bytes(const TeamMember &team, void *dst_v, size_t nbytes)
+{
+    auto *dst = reinterpret_cast<unsigned char *>(dst_v);
+    const size_t nwords = nbytes / sizeof(uint32_t);
+    if((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+        auto *da = reinterpret_cast<unsigned char *>(__builtin_assume_aligned(dst, 4));
+#else
+        auto *da = dst;
+#endif
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            const uint32_t z = 0;
+            memcpy(da + w * sizeof(uint32_t), &z, sizeof(uint32_t));
+        });
+    } else {
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            const uint32_t z = 0;
+            memcpy(dst + w * sizeof(uint32_t), &z, sizeof(uint32_t));
+        });
+    }
+    const size_t rem = nbytes - nwords * sizeof(uint32_t);
+    if(rem > 0) {
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+            memset(dst + nwords * sizeof(uint32_t), 0, rem);
+        });
+    }
+}
+
+template <class TeamMember>
+struct HfTeamCopyPolicy {
+    const TeamMember &team;
+    template <class T>
+    KOKKOS_INLINE_FUNCTION void copy(T &dst, const T &src) const {
+        if constexpr (sizeof(T) >= 32) {
+            hf_team_copy_bytes(team, &dst, &src, sizeof(T));
+        } else {
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { dst = src; });
+        }
+    }
+    template <class T, size_t N>
+    KOKKOS_INLINE_FUNCTION void copy(T (&dst)[N], const T (&src)[N]) const {
+        copy_bytes(dst, src, sizeof(dst));
+    }
+    KOKKOS_INLINE_FUNCTION void copy_bytes(void *dst, const void *src, size_t nbytes) const {
+        if(nbytes >= 32) {
+            hf_team_copy_bytes(team, dst, src, nbytes);
+        } else {
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { memcpy(dst, src, nbytes); });
+        }
+    }
+    template <class T>
+    KOKKOS_INLINE_FUNCTION void zero(T &dst) const {
+        Kokkos::single(Kokkos::PerTeam(team), [&]() { dst = 0; });
+    }
+    KOKKOS_INLINE_FUNCTION void zero_bytes(void *dst, size_t nbytes) const {
+        if(nbytes >= 32) {
+            hf_team_zero_bytes(team, dst, nbytes);
+        } else {
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { memset(dst, 0, nbytes); });
+        }
+    }
+};
+#endif
+
 #ifdef HYDRO_CORRIDOR_COMPACT_IMPORT
 /* A slot of the wire is the record followed by transport bytes (the import's owner index, OTH-06 D3):
    records sit at a stride of rb, which keeps their alignment. */
@@ -1467,23 +1569,38 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
     }
     if(!d_slots && !d_buf && n == 0) { return 1; }
     if(n <= 0) { return 1; }
+    if((reinterpret_cast<uintptr_t>(d_buf) % alignof(struct corridor_import_payload)) != 0u) { return 0; }
     auto phase = device_begin(fields(FG_COLD_ALL), 0, "corridor_import_pack");
     const auto *P_d = phase.p;
     const auto *C_d = phase.cell;
     const int ngas = N_gas;
     const int ntot = NumPart;
     try {
-        Kokkos::parallel_for("corridor_import_pack_dev", Kokkos::RangePolicy<>(0, n),
-            KOKKOS_LAMBDA(const int k) {
+        using Exec = Kokkos::DefaultExecutionSpace;
+        const Exec exec;
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("corridor_import_pack_dev", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
                 auto *dst = reinterpret_cast<struct corridor_import_payload *>(d_buf + (size_t)k * rb);
                 const int s = d_slots[k];
-                if(s < 0 || s >= ntot) { memset(dst, 0, sizeof(*dst)); return; }
-                struct corridor_import_payload rec;
-                corridor_import_pack_one(P_d, C_d, ngas, s, rec);
-                memcpy(dst, &rec, sizeof(rec));
+                /* Zero record cooperatively for deterministic wire padding (exact parity with host). */
+                hf_team_zero_bytes(team, dst, sizeof(*dst));
+                if(s < 0 || s >= ntot) { return; }
+                team.team_barrier();
+                const struct particle_data &p = P_d[s];
+                const bool is_gas = (p.Type == 0 && s < ngas);
+                corridor_import_pack_with_policy(p, is_gas ? &C_d[s] : nullptr, is_gas, *dst,
+                                                 HfTeamCopyPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
             });
         device_end(phase);
-        Kokkos::fence("corridor_import_pack_dev_fence");
+        exec.fence("corridor_import_pack_dev_fence");
         if(gizmo_gpu_check_last_error("corridor_import_pack_dev", n, 0)) { return -1; }
     } catch(...) {
         if(phase.p) {device_end(phase);}
@@ -1511,6 +1628,7 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
     if(n == -2) { return 1; }
     if(!d_slots && !d_buf && n == 0) { return 1; }
     if(n <= 0) { return 1; }
+    if((reinterpret_cast<uintptr_t>(d_buf) % alignof(struct corridor_import_payload)) != 0u) { return 0; }
     auto phase = device_begin(0, fields(FG_COLD_ALL), "corridor_import_unpack");
     auto *P_d = phase.p;
     auto *C_d = phase.cell;
@@ -1519,14 +1637,28 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
     const int max_p = All.MaxPart;
     const int max_c = All.MaxPartGas;
     try {
-        Kokkos::parallel_for("corridor_import_unpack_dev", Kokkos::RangePolicy<>(0, n),
-            KOKKOS_LAMBDA(const int k) {
+        using Exec = Kokkos::DefaultExecutionSpace;
+        const Exec exec;
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("corridor_import_unpack_dev", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
                 const int s = d_slots[k];
                 if(s < 0 || s >= max_p) { return; }
-                corridor_import_unpack_one(P_d, C_d, max_c, s,
-                    *reinterpret_cast<const struct corridor_import_payload *>(d_buf + (size_t)k * rb));
+                const auto &src = *reinterpret_cast<const struct corridor_import_payload *>(d_buf + (size_t)k * rb);
+                /* Branch on immutable wire src.Type (never P_d[s].Type written by PerTeam). */
+                const bool is_gas = (src.Type == 0 && s < max_c);
+                corridor_import_unpack_with_policy(P_d[s], is_gas ? &C_d[s] : nullptr, is_gas, src,
+                                                   HfTeamCopyPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
             });
         device_end(phase);
+        if(gizmo_gpu_check_launch_error("corridor_import_unpack_dev", n)) { return -1; }
     } catch(...) {
         if(phase.p) {device_end(phase);}
         try { Kokkos::fence("corridor_import_unpack_dev_recover"); }
@@ -1685,116 +1817,251 @@ struct pre_hydro_force_ghost_payload {
 #endif
 };
 
+struct HfScalarCopyPolicy {
+    template <class T>
+    KOKKOS_INLINE_FUNCTION void copy(T &dst, const T &src) const {
+        if constexpr (sizeof(T) >= 32) {
+            memcpy(&dst, &src, sizeof(T));
+        } else {
+            dst = src;
+        }
+    }
+    template <class T, size_t N>
+    KOKKOS_INLINE_FUNCTION void copy(T (&dst)[N], const T (&src)[N]) const { memcpy(dst, src, sizeof(dst)); }
+    KOKKOS_INLINE_FUNCTION void copy_bytes(void *dst, const void *src, size_t nbytes) const { memcpy(dst, src, nbytes); }
+};
+
+/* SSOT field-copy visitors for pre_hydro_force_ghost_payload shared by host and GPU TeamPolicy.
+ * Callers must zero `p` (pack) before invoking and verify gas slot bounds beforehand. */
+template <class CopyPolicy>
 KOKKOS_INLINE_FUNCTION
-static void pre_hydro_force_pack_one(const struct particle_data *P_d, const struct gas_cell_data *C_d,
-                                     int ngas, int index, struct pre_hydro_force_ghost_payload &p)
+static void pre_hydro_force_pack_with_policy(const struct particle_data &pd, const struct gas_cell_data &cd,
+                                             struct pre_hydro_force_ghost_payload &p, const CopyPolicy &cp)
 {
-    if(P_d[index].Type != 0 || index >= ngas) {
-        p = {};
-    } else {
-        p.Gradients    = C_d[index].Gradients;
+    cp.copy_bytes(&p.Gradients, &cd.Gradients, sizeof(p.Gradients));
 #ifdef GENERAL_RELATIVITY
-        p.gr           = C_d[index].gr;
+    cp.copy(p.gr, cd.gr);
 #endif
-        p.MaxSignalVel = C_d[index].MaxSignalVel;
-        p.wakeup       = P_d[index].wakeup;
+    cp.copy(p.MaxSignalVel, cd.MaxSignalVel);
+    cp.copy(p.wakeup,       pd.wakeup);
 #ifdef EOS_ELASTIC
-        p.Elastic_Stress_Tensor_Pred = C_d[index].Elastic_Stress_Tensor_Pred;
-        p.RecentYieldMemory = C_d[index].RecentYieldMemory;
+    cp.copy(p.Elastic_Stress_Tensor_Pred, cd.Elastic_Stress_Tensor_Pred);
+    cp.copy(p.RecentYieldMemory, cd.RecentYieldMemory);
 #ifdef EOS_ELASTIC_MELT
-        p.StrengthFractionPred = C_d[index].StrengthFractionPred;
+    cp.copy(p.StrengthFractionPred, cd.StrengthFractionPred);
 #endif
 #ifdef EOS_DAMAGE_POROSITY
-        p.Damage = C_d[index].Damage; p.Distention = C_d[index].Distention; p.ActiveCracks = C_d[index].ActiveCracks;
+    cp.copy(p.Damage, cd.Damage);
+    cp.copy(p.Distention, cd.Distention);
+    cp.copy(p.ActiveCracks, cd.ActiveCracks);
 #endif
 #endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
-        p.CBE_MaxSignalVel = C_d[index].CBE_MaxSignalVel;
+    cp.copy(p.CBE_MaxSignalVel, cd.CBE_MaxSignalVel);
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
-        memcpy(p.Gradients_CBE_basis_moments, C_d[index].Gradients_CBE_basis_moments,
-               sizeof(p.Gradients_CBE_basis_moments));
-        memcpy(p.Gradients_CBE_prev_rho, C_d[index].Gradients_CBE_prev_rho,
-               sizeof(p.Gradients_CBE_prev_rho));
+    cp.copy_bytes(p.Gradients_CBE_basis_moments, cd.Gradients_CBE_basis_moments,
+                  sizeof(p.Gradients_CBE_basis_moments));
+    cp.copy_bytes(p.Gradients_CBE_prev_rho, cd.Gradients_CBE_prev_rho,
+                  sizeof(p.Gradients_CBE_prev_rho));
 #endif
 #endif
 #ifdef MHD_CONSTRAINED_GRADIENT
-        p.FlagForConstrainedGradients = C_d[index].FlagForConstrainedGradients;
-        p.Face_Area = C_d[index].Face_Area;
+    cp.copy(p.FlagForConstrainedGradients, cd.FlagForConstrainedGradients);
+    cp.copy(p.Face_Area, cd.Face_Area);
 #endif
 #ifdef MHD_MODIFIED_GRADIENT
-        p.MG_cgcoeff     = C_d[index].MG_cgcoeff;
-        p.MG_piece_token = C_d[index].MG_piece_token;
-        p.MG_envelope    = C_d[index].MG_envelope;
+    cp.copy(p.MG_cgcoeff,     cd.MG_cgcoeff);
+    cp.copy(p.MG_piece_token, cd.MG_piece_token);
+    cp.copy(p.MG_envelope,    cd.MG_envelope);
 #ifdef DIVBCLEANING_DEDNER
-        p.PhiPred        = C_d[index].PhiPred;
+    cp.copy(p.PhiPred,        cd.PhiPred);
 #endif
 #endif
 #ifdef TURB_DIFFUSION
-        p.TD_DiffCoeff = C_d[index].TD_DiffCoeff;
+    cp.copy(p.TD_DiffCoeff, cd.TD_DiffCoeff);
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-        p.MetalExchangeNumPairs = C_d[index].MetalExchangeNumPairs;
+    cp.copy(p.MetalExchangeNumPairs, cd.MetalExchangeNumPairs);
 #endif
 #if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
-        p.Kappa_Conduction = C_d[index].Kappa_Conduction;
+    cp.copy(p.Kappa_Conduction, cd.Kappa_Conduction);
 #endif
 #if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
-        p.Eta_ShearViscosity = C_d[index].Eta_ShearViscosity;
-        p.Zeta_BulkViscosity = C_d[index].Zeta_BulkViscosity;
+    cp.copy(p.Eta_ShearViscosity, cd.Eta_ShearViscosity);
+    cp.copy(p.Zeta_BulkViscosity, cd.Zeta_BulkViscosity);
 #endif
 #ifdef MHD_NON_IDEAL
-        p.Eta_MHD_OhmicResistivity_Coeff   = C_d[index].Eta_MHD_OhmicResistivity_Coeff;
-        p.Eta_MHD_HallEffect_Coeff         = C_d[index].Eta_MHD_HallEffect_Coeff;
-        p.Eta_MHD_AmbiPolarDiffusion_Coeff = C_d[index].Eta_MHD_AmbiPolarDiffusion_Coeff;
+    cp.copy(p.Eta_MHD_OhmicResistivity_Coeff,   cd.Eta_MHD_OhmicResistivity_Coeff);
+    cp.copy(p.Eta_MHD_HallEffect_Coeff,         cd.Eta_MHD_HallEffect_Coeff);
+    cp.copy(p.Eta_MHD_AmbiPolarDiffusion_Coeff, cd.Eta_MHD_AmbiPolarDiffusion_Coeff);
 #endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
-        p.NonIdealMHDFluxPred = C_d[index].NonIdealMHDFluxPred;
+    cp.copy(p.NonIdealMHDFluxPred, cd.NonIdealMHDFluxPred);
 #endif
 #ifdef COSMIC_RAY_FLUID
-        for(int kcr = 0; kcr < N_CR_PARTICLE_BINS; kcr++) { p.CosmicRayDiffusionCoeff[kcr] = C_d[index].CosmicRayDiffusionCoeff[kcr]; }
+    cp.copy_bytes(p.CosmicRayDiffusionCoeff, cd.CosmicRayDiffusionCoeff, sizeof(p.CosmicRayDiffusionCoeff));
 #endif
 #ifdef RADTRANSFER
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = C_d[index].Rad_Kappa[kf]; }
+    cp.copy_bytes(p.Rad_Kappa, cd.Rad_Kappa, sizeof(p.Rad_Kappa));
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
-        memcpy(p.CBE_Rad_moments_pred,C_d[index].CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
+    cp.copy_bytes(p.CBE_Rad_moments_pred, cd.CBE_Rad_moments_pred, sizeof(p.CBE_Rad_moments_pred));
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
-        memcpy(p.CBE_Rad_gradients,C_d[index].CBE_Rad_gradients,sizeof(p.CBE_Rad_gradients));
+    cp.copy_bytes(p.CBE_Rad_gradients, cd.CBE_Rad_gradients, sizeof(p.CBE_Rad_gradients));
 #endif
 #ifdef RT_INFRARED
-        memcpy(p.CBE_Rad_IR_S_pred,C_d[index].CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
+    cp.copy_bytes(p.CBE_Rad_IR_S_pred, cd.CBE_Rad_IR_S_pred, sizeof(p.CBE_Rad_IR_S_pred));
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
-        memcpy(p.CBE_Rad_IR_S_gradients,C_d[index].CBE_Rad_IR_S_gradients,sizeof(p.CBE_Rad_IR_S_gradients));
+    cp.copy_bytes(p.CBE_Rad_IR_S_gradients, cd.CBE_Rad_IR_S_gradients, sizeof(p.CBE_Rad_IR_S_gradients));
 #endif
 #endif
 #endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Flux_Limiter[kf] = C_d[index].Rad_Flux_Limiter[kf]; }
+    cp.copy_bytes(p.Rad_Flux_Limiter, cd.Rad_Flux_Limiter, sizeof(p.Rad_Flux_Limiter));
 #endif
 #ifdef RT_INFRARED
-        p.Radiation_Temperature = C_d[index].Radiation_Temperature;
-        p.Dust_Temperature      = C_d[index].Dust_Temperature;
+    cp.copy(p.Radiation_Temperature, cd.Radiation_Temperature);
+    cp.copy(p.Dust_Temperature,      cd.Dust_Temperature);
 #endif
 #endif
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
-        p.Rad_Flux_UV  = C_d[index].Rad_Flux_UV;
-        p.Rad_Flux_EUV = C_d[index].Rad_Flux_EUV;
+    cp.copy(p.Rad_Flux_UV,  cd.Rad_Flux_UV);
+    cp.copy(p.Rad_Flux_EUV, cd.Rad_Flux_EUV);
 #endif
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-        p.GradRho = P_d[index].GradRho;
+    cp.copy(p.GradRho, pd.GradRho);
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
-        p.AGS_zeta = P_d[index].AGS_zeta;
+    cp.copy(p.AGS_zeta, pd.AGS_zeta);
 #endif
 #if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
-        p.Vorticity = C_d[index].Vorticity;
+    cp.copy(p.Vorticity, cd.Vorticity);
 #endif
 #ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
-        p.Balpha = C_d[index].Balpha;
+    cp.copy(p.Balpha, cd.Balpha);
 #endif
 #if (SINGLE_STAR_SINK_FORMATION & 4)
-        p.Density_Relative_Maximum_in_Kernel = C_d[index].Density_Relative_Maximum_in_Kernel;
+    cp.copy(p.Density_Relative_Maximum_in_Kernel, cd.Density_Relative_Maximum_in_Kernel);
 #endif
-    }
+}
+
+template <class CopyPolicy>
+KOKKOS_INLINE_FUNCTION
+static void pre_hydro_force_unpack_with_policy(struct particle_data &pd, struct gas_cell_data &cd,
+                                               const struct pre_hydro_force_ghost_payload &p, const CopyPolicy &cp)
+{
+    cp.copy_bytes(&cd.Gradients, &p.Gradients, sizeof(cd.Gradients));
+#ifdef GENERAL_RELATIVITY
+    cp.copy(cd.gr, p.gr);
+#endif
+    cp.copy(cd.MaxSignalVel, p.MaxSignalVel);
+    cp.copy(pd.wakeup,       p.wakeup);
+#ifdef EOS_ELASTIC
+    cp.copy(cd.Elastic_Stress_Tensor_Pred, p.Elastic_Stress_Tensor_Pred);
+    cp.copy(cd.RecentYieldMemory, p.RecentYieldMemory);
+#ifdef EOS_ELASTIC_MELT
+    cp.copy(cd.StrengthFractionPred, p.StrengthFractionPred);
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+    cp.copy(cd.Damage, p.Damage);
+    cp.copy(cd.Distention, p.Distention);
+    cp.copy(cd.ActiveCracks, p.ActiveCracks);
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    cp.copy(cd.CBE_MaxSignalVel, p.CBE_MaxSignalVel);
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    cp.copy_bytes(cd.Gradients_CBE_basis_moments, p.Gradients_CBE_basis_moments,
+                  sizeof(p.Gradients_CBE_basis_moments));
+    cp.copy_bytes(cd.Gradients_CBE_prev_rho, p.Gradients_CBE_prev_rho,
+                  sizeof(p.Gradients_CBE_prev_rho));
+#endif
+#endif
+#ifdef MHD_CONSTRAINED_GRADIENT
+    cp.copy(cd.FlagForConstrainedGradients, p.FlagForConstrainedGradients);
+    cp.copy(cd.Face_Area, p.Face_Area);
+#endif
+#ifdef MHD_MODIFIED_GRADIENT
+    cp.copy(cd.MG_cgcoeff,     p.MG_cgcoeff);
+    cp.copy(cd.MG_piece_token, p.MG_piece_token);
+    cp.copy(cd.MG_envelope,    p.MG_envelope);
+#ifdef DIVBCLEANING_DEDNER
+    cp.copy(cd.PhiPred,        p.PhiPred);
+#endif
+#endif
+#ifdef TURB_DIFFUSION
+    cp.copy(cd.TD_DiffCoeff, p.TD_DiffCoeff);
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    cp.copy(cd.MetalExchangeNumPairs, p.MetalExchangeNumPairs);
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    cp.copy(cd.Kappa_Conduction, p.Kappa_Conduction);
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    cp.copy(cd.Eta_ShearViscosity, p.Eta_ShearViscosity);
+    cp.copy(cd.Zeta_BulkViscosity, p.Zeta_BulkViscosity);
+#endif
+#ifdef MHD_NON_IDEAL
+    cp.copy(cd.Eta_MHD_OhmicResistivity_Coeff,   p.Eta_MHD_OhmicResistivity_Coeff);
+    cp.copy(cd.Eta_MHD_HallEffect_Coeff,         p.Eta_MHD_HallEffect_Coeff);
+    cp.copy(cd.Eta_MHD_AmbiPolarDiffusion_Coeff, p.Eta_MHD_AmbiPolarDiffusion_Coeff);
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    cp.copy(cd.NonIdealMHDFluxPred, p.NonIdealMHDFluxPred);
+#endif
+#ifdef COSMIC_RAY_FLUID
+    cp.copy_bytes(cd.CosmicRayDiffusionCoeff, p.CosmicRayDiffusionCoeff, sizeof(cd.CosmicRayDiffusionCoeff));
+#endif
+#ifdef RADTRANSFER
+    cp.copy_bytes(cd.Rad_Kappa, p.Rad_Kappa, sizeof(cd.Rad_Kappa));
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    cp.copy_bytes(cd.CBE_Rad_moments_pred, p.CBE_Rad_moments_pred, sizeof(p.CBE_Rad_moments_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    cp.copy_bytes(cd.CBE_Rad_gradients, p.CBE_Rad_gradients, sizeof(p.CBE_Rad_gradients));
+#endif
+#ifdef RT_INFRARED
+    cp.copy_bytes(cd.CBE_Rad_IR_S_pred, p.CBE_Rad_IR_S_pred, sizeof(p.CBE_Rad_IR_S_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    cp.copy_bytes(cd.CBE_Rad_IR_S_gradients, p.CBE_Rad_IR_S_gradients, sizeof(p.CBE_Rad_IR_S_gradients));
+#endif
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    cp.copy_bytes(cd.Rad_Flux_Limiter, p.Rad_Flux_Limiter, sizeof(cd.Rad_Flux_Limiter));
+#endif
+#ifdef RT_INFRARED
+    cp.copy(cd.Radiation_Temperature, p.Radiation_Temperature);
+    cp.copy(cd.Dust_Temperature,      p.Dust_Temperature);
+#endif
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    cp.copy(cd.Rad_Flux_UV,  p.Rad_Flux_UV);
+    cp.copy(cd.Rad_Flux_EUV, p.Rad_Flux_EUV);
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    cp.copy(pd.GradRho, p.GradRho);
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    cp.copy(pd.AGS_zeta, p.AGS_zeta);
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+    cp.copy(cd.Vorticity, p.Vorticity);
+#endif
+#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
+    cp.copy(cd.Balpha, p.Balpha);
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+    cp.copy(cd.Density_Relative_Maximum_in_Kernel, p.Density_Relative_Maximum_in_Kernel);
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION
+static void pre_hydro_force_pack_one(const struct particle_data *P_d, const struct gas_cell_data *C_d,
+                                     int ngas, int index, struct pre_hydro_force_ghost_payload &p)
+{
+    memset(&p, 0, sizeof(p));
+    if(index < 0 || index >= ngas || P_d[index].Type != 0) { return; }
+    pre_hydro_force_pack_with_policy(P_d[index], C_d[index], p, HfScalarCopyPolicy{});
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -1802,108 +2069,7 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
                                        int max_gas, int index, const struct pre_hydro_force_ghost_payload &p)
 {
     if(index < 0 || index >= max_gas || P_d[index].Type != 0) { return; }
-    C_d[index].Gradients    = p.Gradients;
-#ifdef GENERAL_RELATIVITY
-    C_d[index].gr           = p.gr;
-#endif
-    C_d[index].MaxSignalVel = p.MaxSignalVel;
-    P_d[index].wakeup       = p.wakeup;
-#ifdef EOS_ELASTIC
-    C_d[index].Elastic_Stress_Tensor_Pred = p.Elastic_Stress_Tensor_Pred;
-    C_d[index].RecentYieldMemory = p.RecentYieldMemory;
-#ifdef EOS_ELASTIC_MELT
-    C_d[index].StrengthFractionPred = p.StrengthFractionPred;
-#endif
-#ifdef EOS_DAMAGE_POROSITY
-    C_d[index].Damage = p.Damage; C_d[index].Distention = p.Distention; C_d[index].ActiveCracks = p.ActiveCracks;
-#endif
-#endif
-#ifdef CBE_INTEGRATOR_ON_GAS_MESH
-    C_d[index].CBE_MaxSignalVel = p.CBE_MaxSignalVel;
-#ifdef CBE_INTEGRATOR_WITHGRADIENTS
-    memcpy(C_d[index].Gradients_CBE_basis_moments, p.Gradients_CBE_basis_moments,
-           sizeof(p.Gradients_CBE_basis_moments));
-    memcpy(C_d[index].Gradients_CBE_prev_rho, p.Gradients_CBE_prev_rho,
-           sizeof(p.Gradients_CBE_prev_rho));
-#endif
-#endif
-#ifdef MHD_CONSTRAINED_GRADIENT
-    C_d[index].FlagForConstrainedGradients = p.FlagForConstrainedGradients;
-    C_d[index].Face_Area = p.Face_Area;
-#endif
-#ifdef MHD_MODIFIED_GRADIENT
-    C_d[index].MG_cgcoeff     = p.MG_cgcoeff;
-    C_d[index].MG_piece_token = p.MG_piece_token;
-    C_d[index].MG_envelope    = p.MG_envelope;
-#ifdef DIVBCLEANING_DEDNER
-    C_d[index].PhiPred        = p.PhiPred;
-#endif
-#endif
-#ifdef TURB_DIFFUSION
-    C_d[index].TD_DiffCoeff = p.TD_DiffCoeff;
-#endif
-#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-    C_d[index].MetalExchangeNumPairs = p.MetalExchangeNumPairs;
-#endif
-#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
-    C_d[index].Kappa_Conduction = p.Kappa_Conduction;
-#endif
-#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
-    C_d[index].Eta_ShearViscosity = p.Eta_ShearViscosity;
-    C_d[index].Zeta_BulkViscosity = p.Zeta_BulkViscosity;
-#endif
-#ifdef MHD_NON_IDEAL
-    C_d[index].Eta_MHD_OhmicResistivity_Coeff   = p.Eta_MHD_OhmicResistivity_Coeff;
-    C_d[index].Eta_MHD_HallEffect_Coeff         = p.Eta_MHD_HallEffect_Coeff;
-    C_d[index].Eta_MHD_AmbiPolarDiffusion_Coeff = p.Eta_MHD_AmbiPolarDiffusion_Coeff;
-#endif
-#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
-    C_d[index].NonIdealMHDFluxPred = p.NonIdealMHDFluxPred;
-#endif
-#ifdef COSMIC_RAY_FLUID
-    for(int kcr = 0; kcr < N_CR_PARTICLE_BINS; kcr++) { C_d[index].CosmicRayDiffusionCoeff[kcr] = p.CosmicRayDiffusionCoeff[kcr]; }
-#endif
-#ifdef RADTRANSFER
-    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { C_d[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
-    memcpy(C_d[index].CBE_Rad_moments_pred,p.CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
-#ifdef CBE_INTEGRATOR_WITHGRADIENTS
-    memcpy(C_d[index].CBE_Rad_gradients,p.CBE_Rad_gradients,sizeof(p.CBE_Rad_gradients));
-#endif
-#ifdef RT_INFRARED
-    memcpy(C_d[index].CBE_Rad_IR_S_pred,p.CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
-#ifdef CBE_INTEGRATOR_WITHGRADIENTS
-    memcpy(C_d[index].CBE_Rad_IR_S_gradients,p.CBE_Rad_IR_S_gradients,sizeof(p.CBE_Rad_IR_S_gradients));
-#endif
-#endif
-#endif
-#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { C_d[index].Rad_Flux_Limiter[kf] = p.Rad_Flux_Limiter[kf]; }
-#endif
-#ifdef RT_INFRARED
-    C_d[index].Radiation_Temperature = p.Radiation_Temperature;
-    C_d[index].Dust_Temperature      = p.Dust_Temperature;
-#endif
-#endif
-#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
-    C_d[index].Rad_Flux_UV  = p.Rad_Flux_UV;
-    C_d[index].Rad_Flux_EUV = p.Rad_Flux_EUV;
-#endif
-#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-    P_d[index].GradRho = p.GradRho;
-#endif
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
-    P_d[index].AGS_zeta = p.AGS_zeta;
-#endif
-#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
-    C_d[index].Vorticity = p.Vorticity;
-#endif
-#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
-    C_d[index].Balpha = p.Balpha;
-#endif
-#if (SINGLE_STAR_SINK_FORMATION & 4)
-    C_d[index].Density_Relative_Maximum_in_Kernel = p.Density_Relative_Maximum_in_Kernel;
-#endif
+    pre_hydro_force_unpack_with_policy(P_d[index], C_d[index], p, HfScalarCopyPolicy{});
 }
 
 static void pre_hydro_force_ghost_pack(int index, char *dst)
@@ -1940,24 +2106,41 @@ constexpr FieldMask hf_refresh_fields = fields(FG_GRAD) | fields(FG_TIMEBIN) | f
 
 static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct pre_hydro_force_ghost_payload)
+       || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host()) {return 0;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
+    if((reinterpret_cast<uintptr_t>(d_buf) % alignof(struct pre_hydro_force_ghost_payload)) != 0u) {return 0;}
     auto phase = device_begin(fields(FG_GEOM) | hf_refresh_fields, 0, "pre_hydro_force_pack");
     const auto *P_d = phase.p;
     const auto *C_d = phase.cell;
     const int ngas = N_gas;
     auto *dst_arr = reinterpret_cast<struct pre_hydro_force_ghost_payload *>(d_buf);
     try {
-        const Kokkos::DefaultExecutionSpace exec;
-        Kokkos::parallel_for("pre_hydro_force_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
-            KOKKOS_LAMBDA(const int k) {
-                struct pre_hydro_force_ghost_payload rec;
-                pre_hydro_force_pack_one(P_d, C_d, ngas, d_slots[k], rec);
-                dst_arr[k] = rec;
+        using Exec = Kokkos::DefaultExecutionSpace;
+        const Exec exec;
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("pre_hydro_force_pack_dev", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
+                auto &dst = dst_arr[k];
+                hf_team_zero_bytes(team, &dst, sizeof(dst));
+                const int s = d_slots[k];
+                if(s < 0 || s >= ngas || P_d[s].Type != 0) { return; }
+                team.team_barrier();
+                pre_hydro_force_pack_with_policy(P_d[s], C_d[s], dst,
+                                                 HfTeamCopyPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
             });
         device_end(phase);
         exec.fence("pre_hydro_force_pack_mpi");
+        if(gizmo_gpu_check_last_error("pre_hydro_force_pack_dev", n, 0)) {return -1;}
     } catch(...) {
         if(phase.p) {device_end(phase);}
         gizmo_request_controlled_stop(90009001, "pre_hydro_force_ghost_pack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
@@ -1969,24 +2152,43 @@ static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, in
 static int pre_hydro_force_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
                                                const int * /*h_slots*/, int class_id)
 {
-    if(rb != sizeof(struct pre_hydro_force_ghost_payload) || !gizmo_particle_storage_device_reads_in_place()) {return 0;}
+    if(rb != sizeof(struct pre_hydro_force_ghost_payload)
+       || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_default_space_is_host()) {return 0;}
     if(n == -2) {return 1;} /* Unfiltered unpack is synchronous. */
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
+    if((reinterpret_cast<uintptr_t>(d_buf) % alignof(struct pre_hydro_force_ghost_payload)) != 0u) {return 0;}
     auto phase = device_begin(fields(FG_GEOM), hf_refresh_fields, "pre_hydro_force_unpack");
     auto *P_d = phase.p;
     auto *C_d = phase.cell;
     const int max_gas = All.MaxPartGas;
     const auto *src_arr = reinterpret_cast<const struct pre_hydro_force_ghost_payload *>(d_buf);
     try {
-        const Kokkos::DefaultExecutionSpace exec;
-        Kokkos::parallel_for("pre_hydro_force_unpack_dev", Kokkos::RangePolicy<>(exec, 0, n),
-            KOKKOS_LAMBDA(const int k) {
-                pre_hydro_force_unpack_one(P_d, C_d, max_gas, d_slots[k], src_arr[k]);
+        using Exec = Kokkos::DefaultExecutionSpace;
+        const Exec exec;
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("pre_hydro_force_unpack_dev", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
+                const int s = d_slots[k];
+                /* P_d[s].Type is read-only in pre_hydro_force_unpack_with_policy (race-free). */
+                if(s < 0 || s >= max_gas || P_d[s].Type != 0) { return; }
+                pre_hydro_force_unpack_with_policy(P_d[s], C_d[s], src_arr[k],
+                                                   HfTeamCopyPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
             });
         device_end(phase);
         if(class_id < 0 || gizmo_sym_num_active == 0 || !hf_can_queue_ghost_zero(ghost_get_num_ghosts())) {
             exec.fence("pre_hydro_force_unpack_fallback");
+            if(gizmo_gpu_check_last_error("pre_hydro_force_unpack_dev", n, 0)) {return 1;}
+        } else {
+            if(gizmo_gpu_check_launch_error("pre_hydro_force_unpack_dev", n)) {return 1;}
         }
     } catch(...) {
         if(phase.p) {device_end(phase);}

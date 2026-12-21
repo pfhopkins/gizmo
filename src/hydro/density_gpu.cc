@@ -5025,11 +5025,26 @@ static KOKKOS_INLINE_FUNCTION void tsub_team_copy_bytes(const TeamMember &team, 
     auto *dst = reinterpret_cast<unsigned char *>(dst_v);
     const auto *src = reinterpret_cast<const unsigned char *>(src_v);
     const size_t nwords = nbytes / sizeof(uint32_t);
-    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
-        uint32_t val;
-        memcpy(&val, src + w * sizeof(uint32_t), sizeof(uint32_t));
-        memcpy(dst + w * sizeof(uint32_t), &val, sizeof(uint32_t));
-    });
+    if(((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3u) == 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+        auto *da = reinterpret_cast<unsigned char *>(__builtin_assume_aligned(dst, 4));
+        const auto *sa = reinterpret_cast<const unsigned char *>(__builtin_assume_aligned(src, 4));
+#else
+        auto *da = dst;
+        const auto *sa = src;
+#endif
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            uint32_t val;
+            memcpy(&val, sa + w * sizeof(uint32_t), sizeof(uint32_t));
+            memcpy(da + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+        });
+    } else {
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            uint32_t val;
+            memcpy(&val, src + w * sizeof(uint32_t), sizeof(uint32_t));
+            memcpy(dst + w * sizeof(uint32_t), &val, sizeof(uint32_t));
+        });
+    }
     const size_t rem = nbytes - nwords * sizeof(uint32_t);
     if(rem > 0) {
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
@@ -5043,10 +5058,22 @@ static KOKKOS_INLINE_FUNCTION void tsub_team_zero_bytes(const TeamMember &team, 
 {
     auto *dst = reinterpret_cast<unsigned char *>(dst_v);
     const size_t nwords = nbytes / sizeof(uint32_t);
-    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
-        const uint32_t z = 0;
-        memcpy(dst + w * sizeof(uint32_t), &z, sizeof(uint32_t));
-    });
+    if((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+        auto *da = reinterpret_cast<unsigned char *>(__builtin_assume_aligned(dst, 4));
+#else
+        auto *da = dst;
+#endif
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            const uint32_t z = 0;
+            memcpy(da + w * sizeof(uint32_t), &z, sizeof(uint32_t));
+        });
+    } else {
+        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nwords), [&](const size_t w) {
+            const uint32_t z = 0;
+            memcpy(dst + w * sizeof(uint32_t), &z, sizeof(uint32_t));
+        });
+    }
     const size_t rem = nbytes - nwords * sizeof(uint32_t);
     if(rem > 0) {
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
