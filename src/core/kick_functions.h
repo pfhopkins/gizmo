@@ -640,15 +640,6 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
 
             if(mode == 1)
             {
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION >= 5)
-                /* density() (+ gradients() in mode 6) just populated ParticleVel = VelPred + dv_mesh_smooth,
-                   where dv_mesh_smooth = 0 for fully Lagrangian motion (mode 7) and holds the kernel-smoothing
-                   / regularization offset in modes 5-6. Anchoring to the post-closing-kick pp[i].Vel before
-                   VelPred is overwritten includes the closing half-kick on ParticleVel and keeps the mesh
-                   velocity at the PM midpoint across sub-steps of a longer PM step (and closed across
-                   PM_Ti_endstep right after apply_long_range_kick(..., mode=1)). */
-                if(regular_closing_kick) {cell[i].ParticleVel = pp[i].Vel + (cell[i].ParticleVel - cell[i].VelPred);}
-#endif
                 cell[i].VelPred = pp[i].Vel;
 #if defined(PMGRID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 5 || HYDRO_FIX_MESH_MOTION == 6)
                 /* On interior sync points of a longer PM step, pp[i].Vel carries the PM midpoint half-kick,

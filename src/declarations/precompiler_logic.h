@@ -29,6 +29,10 @@
 #define SLOPE_LIMITER_TOLERANCE 1
 #endif
 
+#if defined(HYDRO_DUAL_MOMENT_CLOSURE) && !defined(HYDRO_EXACT_FACE_CLOSURE)
+#define HYDRO_EXACT_FACE_CLOSURE /* the dual-moment closure is built on the exact zeroth-moment closure */
+#endif
+
 /* lock the 'default' hydro mode */
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) // default solver is not defined
 #if (defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 7)) || defined(HYDRO_REGULAR_GRID)
