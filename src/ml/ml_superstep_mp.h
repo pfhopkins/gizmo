@@ -300,12 +300,11 @@ static inline double discrete_com_work(const double v_com_pre[3], const double d
 
 static inline bool project_gas_energy_slack(double *u_arr, const double *m_arr, const uint8_t *is_gas,
                                             int n_local, double dE_res, double u_min,
-                                            double E0_scale, MPI_Comm comm,
-                                            const double *pos_weights = nullptr)
+                                            double E0_scale, MPI_Comm comm)
 {
     /* Reject any non-finite raw u BEFORE floor or projection! */
     int loc_fin = (std::isfinite(dE_res) && std::isfinite(u_min) && std::isfinite(E0_scale)) ? 1 : 0;
-    double loc_slack = 0.0, loc_mgas = 0.0, loc_wpos = 0.0;
+    double loc_slack = 0.0;
     const double u_safe_floor = 1.05 * u_min;
     for(int k = 0; loc_fin && k < n_local; k++) {
         if(!is_gas[k]) {continue;}
@@ -313,50 +312,30 @@ static inline bool project_gas_energy_slack(double *u_arr, const double *m_arr, 
             loc_fin = 0;
             break;
         }
-        loc_mgas += m_arr[k];
         if(u_arr[k] > u_safe_floor) {
             loc_slack += m_arr[k] * (u_arr[k] - u_safe_floor);
-        }
-        if(pos_weights && std::isfinite(pos_weights[k]) && pos_weights[k] > 0.0) {
-            loc_wpos += pos_weights[k];
         }
     }
     int glob_fin = 0;
     MPI_Allreduce(&loc_fin, &glob_fin, 1, MPI_INT, MPI_LAND, comm);
     if(!glob_fin) {return false;}
 
-    double loc_s[3] = {loc_slack, loc_mgas, loc_wpos}, glob_s[3] = {0.0, 0.0, 0.0};
-    MPI_Allreduce(loc_s, glob_s, 3, MPI_DOUBLE, MPI_SUM, comm);
-    const double S_tot = glob_s[0];
-    const double M_gas = glob_s[1];
-    const double W_pos = glob_s[2];
+    double S_tot = 0.0;
+    MPI_Allreduce(&loc_slack, &S_tot, 1, MPI_DOUBLE, MPI_SUM, comm);
 
     if(fabs(dE_res) / (fabs(E0_scale) + 1.0e-30) > 0.02) {return false;}
     if(fabs(dE_res) <= 1.0e-30) {return true;}
 
-    if(dE_res < 0.0) {
-        const double need = -dE_res;
-        if(S_tot < need || !(S_tot > 0.0)) {return false;} /* infeasible without floor violation -> veto! */
-        const double frac = need / S_tot;
-        for(int k = 0; k < n_local; k++) {
-            if(!is_gas[k] || u_arr[k] <= u_safe_floor) {continue;}
-            u_arr[k] -= frac * (u_arr[k] - u_safe_floor);
-        }
-    } else {
-        if(!(M_gas > 0.0)) {return false;}
-        if(pos_weights && W_pos > 1.0e-30) {
-            for(int k = 0; k < n_local; k++) {
-                if(!is_gas[k]) {continue;}
-                const double wk = (std::isfinite(pos_weights[k]) && pos_weights[k] > 0.0) ? pos_weights[k] : 0.0;
-                if(wk > 0.0) {u_arr[k] += (dE_res * (wk / W_pos)) / m_arr[k];}
-            }
-        } else {
-            const double du_add = dE_res / M_gas;
-            for(int k = 0; k < n_local; k++) {
-                if(!is_gas[k]) {continue;}
-                u_arr[k] += du_add;
-            }
-        }
+    /* Approved v14 frame-invariant above-floor slack allocation for BOTH dE_res < 0 and dE_res > 0:
+     * cells at or below u_safe_floor (zero slack) are NEVER modified, negative residuals exceeding
+     * S_tot fail-closed without floor violation, and positive residuals preserve relative above-floor
+     * thermal structure independently of any Galilean boost! */
+    if(!(S_tot > 0.0)) {return false;}
+    if(dE_res < 0.0 && S_tot < -dE_res) {return false;}
+    const double frac = dE_res / S_tot;
+    for(int k = 0; k < n_local; k++) {
+        if(!is_gas[k] || u_arr[k] <= u_safe_floor) {continue;}
+        u_arr[k] += frac * (u_arr[k] - u_safe_floor);
     }
     return true;
 }
@@ -521,18 +500,8 @@ static inline bool project_collective_conservation_core(
         }
         return false;
     }
-    std::vector<double> heat_w((size_t)std::max(0, n_local), 0.0);
-    if(dE_res > 0.0) {
-        for(int k = 0; k < n_local; k++) {
-            if(!is_gas[k]) {continue;}
-            const double em0 = 0.5 * (v0[k][0]*v0[k][0] + v0[k][1]*v0[k][1] + v0[k][2]*v0[k][2]) + w0_grav[k];
-            const double em1 = 0.5 * (v1[k][0]*v1[k][0] + v1[k][1]*v1[k][1] + v1[k][2]*v1[k][2]) + w1_grav[k];
-            if(em0 > em1) {heat_w[(size_t)k] = m_arr[k] * (em0 - em1);}
-        }
-    }
     const bool ok_slack = project_gas_energy_slack(
-        u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm,
-        (dE_res > 0.0 && !heat_w.empty()) ? heat_w.data() : nullptr);
+        u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm);
     if(!ok_slack && rank_diag == 0) {
         printf("ML_SS_PROJ_FAIL reason=slack dE_res=%.4e E0=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e u_min=%.4e\n",
                dE_res, E0, glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target, u_min);
@@ -925,12 +894,34 @@ static inline bool self_test_all(MPI_Comm comm)
                    2, m_c, g_c, bh_c, x_sgn, v_sgn0, u_sgn0, w_sgn, x_sgn, v_sgn1, u_sgn1, w_sgn, duc_z2,
                    z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.01, comm)) {ok = 0;}
 
-            /* Local mechanical-heat-weighted positive energy closure: cold outer cell with dE_mech==0
-             * receives zero unphysical heat dump while inner cell releasing mechanical energy absorbs it! */
-            double u_loc[2] = {0.5, 0.01};
-            const double w_loc[2] = {0.02, 0.0};
-            if(!project_gas_energy_slack(u_loc, m_c, g_c, 2, 0.02 * (double)n_ranks, 0.001, 10.0 * (double)n_ranks, comm, w_loc)) {ok = 0;}
-            if(fabs(u_loc[0] - 0.52) > 1.0e-13 || fabs(u_loc[1] - 0.01) > 1.0e-15) {ok = 0;}
+            /* Approved v14 above-floor slack positive-energy allocation + Galilean boost invariance:
+             * (a) zero-slack cell at u <= 1.05*u_min receives ZERO heat when dE_res > 0;
+             * (b) all-zero-slack cohort fails closed even for dE_res > 0;
+             * (c) uniform Galilean velocity boost produces identical u1 to machine precision! */
+            double u_pos[2] = {0.5, 0.0102};
+            if(!project_gas_energy_slack(u_pos, m_c, g_c, 2, 0.02 * (double)n_ranks, 0.01, 10.0 * (double)n_ranks, comm)) {ok = 0;}
+            if(fabs(u_pos[0] - 0.52) > 1.0e-13 || u_pos[1] != 0.0102) {ok = 0;}
+            double u_zero_sl[2] = {0.0102, 0.0104};
+            if(project_gas_energy_slack(u_zero_sl, m_c, g_c, 2, 0.005 * (double)n_ranks, 0.01, 10.0 * (double)n_ranks, comm)) {ok = 0;}
+            const double v_boost[3] = {7.5, -3.2, 1.1};
+            double v0_b[2][3], v1_a[2][3], v1_b[2][3], u1_a[2] = {0.48, 0.24}, u1_b[2] = {0.48, 0.24};
+            const double vc0_b[3] = {vc0[0] + v_boost[0], vc0[1] + v_boost[1], vc0[2] + v_boost[2]};
+            for(int k = 0; k < 2; k++) {
+                for(int d = 0; d < 3; d++) {
+                    v0_b[k][d] = v0_c[k][d] + v_boost[d];
+                    v1_a[k][d] = (k == 0 ? (d == 0 ? -0.97 + 0.2 : 0.0) : (d == 0 ? 0.97 + 0.2 : 0.0));
+                    v1_b[k][d] = v1_a[k][d] + v_boost[d];
+                }
+            }
+            const double ew_a = discrete_com_work(vc0,   dp_ext, m_tot);
+            const double ew_b = discrete_com_work(vc0_b, dp_ext, m_tot);
+            if(!project_collective_conservation_core(
+                   2, m_c, g_c, bh_c, x0_c, v0_c, u0_c, w0_c, x1_c, v1_a, u1_a, w1_c, duc_c,
+                   xc0, vc0,   xc1, dp_ext, ew_a, /*axisym_z=*/true, 0.01, comm) ||
+               !project_collective_conservation_core(
+                   2, m_c, g_c, bh_c, x0_c, v0_b, u0_c, w0_c, x1_c, v1_b, u1_b, w1_c, duc_c,
+                   xc0, vc0_b, xc1, dp_ext, ew_b, /*axisym_z=*/true, 0.01, comm)) {ok = 0;}
+            if(fabs(u1_a[0] - u1_b[0]) > 1.0e-12 || fabs(u1_a[1] - u1_b[1]) > 1.0e-12) {ok = 0;}
         }
     }
 
