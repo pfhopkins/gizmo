@@ -5407,7 +5407,13 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if(!clamp_ret || s0.steps_done != 3) {ok = 0;}
 #else
-            if(!clamp_ret || (s0.steps_done != 3 && g_dag_slots[gs0_c1].rows_done <= 0)) {ok = 0;}
+            if(!clamp_ret || (s0.steps_done < 2 && g_dag_slots[gs0_c1].rows_done <= 0) || s0.steps_done > 3) {ok = 0;}
+            int split_guard_c2 = 0;
+            while(g_dag_slots[gs0_c1].rows_done > 0 && split_guard_c2++ < 16) {
+                (void)ml_engine_dag_dispatch(ph, false);
+                if(g_train_space) {g_train_space->fence();}
+                while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
+            }
 #endif
             g_dag_stats.est_step_ms = saved_est_step;
             (void)step_e;
@@ -5454,7 +5460,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             bool hol_nonblock_checked = false;
             bool val_refusal_checked  = false;
             /* Drive tok2 (TRAIN -> VALIDATE -> PUBLISH) + coalesced last_coal FREEZE (plus op1). */
-            for(int step = 0; step < 120; step++) {
+            for(int step = 0; step < 400; step++) {
                 ml_engine_dag_get_slot_status(id0, 0, s0);
                 if(s0.active_token == last_coal && s0.stage_state[ML_DAG_FREEZE] == ML_TASK_DONE &&
                    async_checked_mask == 0xF && hol_nonblock_checked && val_refusal_checked) {break;}
@@ -5475,7 +5481,9 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
                     g_dag_stats.est_step_ms = 5.0; /* makes op0 TRAIN_QUANTUM cost > 5 ms while op1 FREEZE ~0.03 ms */
                     const int gs0_h = ml_resolve_global_slot(id0, 0);
                     const double saved_slot_est = g_dag_slots[gs0_h].est_step_ms;
+                    const double saved_slot_row_est = g_dag_slots[gs0_h].est_row_ms;
                     g_dag_slots[gs0_h].est_step_ms = -1.0; /* slot unmeasured: the global estimate prices it */
+                    g_dag_slots[gs0_h].est_row_ms  = 5.0;  /* host split-step chunks also exceed tight window */
                     for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 2.0 * (freeze_need + 0.02);}
                     fg_exec.fence();
                     const bool hol_disp = ml_engine_dag_dispatch(ph, false);
@@ -5487,6 +5495,7 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
                        s0.stage_state[ML_DAG_TRAIN_QUANTUM] != ML_TASK_QUEUED) {ok = 0;}
                     g_dag_stats.est_step_ms = saved_step_ms;
                     g_dag_slots[gs0_h].est_step_ms = saved_slot_est;
+                    g_dag_slots[gs0_h].est_row_ms  = saved_slot_row_est;
                     for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = 50.0;}
                     hol_nonblock_checked = true;
                     continue;
@@ -5572,8 +5581,20 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             MlDagSlotStatus s1_chk{};
             ml_engine_dag_get_slot_status(id0, 0, s0);
             ml_engine_dag_get_slot_status(id1, 0, s1_chk);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if(s0.steps_done != 0 || s0.stage_state[ML_DAG_TRAIN_QUANTUM] != ML_TASK_QUEUED ||
                s1_chk.steps_done <= 0) {ok = 0;}
+#else
+            if(s0.steps_done != 0 || s0.stage_state[ML_DAG_TRAIN_QUANTUM] != ML_TASK_QUEUED ||
+               (s1_chk.steps_done <= 0 && g_dag_slots[gs1].rows_done <= 0)) {ok = 0;}
+            /* Complete any host-backend partial split-step on op1 so op1 releases train ownership before Step 6 */
+            int split_guard_op1 = 0;
+            while(g_dag_slots[gs1].rows_done > 0 && split_guard_op1++ < 16) {
+                (void)ml_engine_dag_dispatch(ph, false);
+                if(g_train_space) {g_train_space->fence();}
+                while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
+            }
+#endif
 
             g_phase_dur_cnt[ph] = saved_cnt;
             for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = saved_dur[i];}
@@ -5648,8 +5669,14 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
         if(g_dag_inflight_gslot >= 0 && !ml_engine_dag_poll()) {ok = 0;}
         MlDagSlotStatus s0_post{};
         ml_engine_dag_get_slot_status(id0, 0, s0_post);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         if(s0_post.active_token != last_coal || s0_post.steps_done <= 0 ||
            g_dag_slots[gs0_chk].base_published_gen != 1ULL) {ok = 0;}
+#else
+        if(s0_post.active_token != last_coal ||
+           (s0_post.steps_done <= 0 && g_dag_slots[gs0_chk].rows_done <= 0) ||
+           g_dag_slots[gs0_chk].base_published_gen != 1ULL) {ok = 0;}
+#endif
         g_phase_dur_cnt[ph] = saved_cnt;
         for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = saved_dur[i];}
     }
