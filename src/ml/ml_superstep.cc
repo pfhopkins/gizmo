@@ -1967,6 +1967,7 @@ struct MlSsLiveCtx
     int                      just_opened_modeb = 0;
     int                      pending_modeb_e2_close = 0;
     int                      pending_modeb_e2_refresh = 0;
+    int                      e2_commit_point_of_no_return = 0;
     int                      force_fresh_walk = 0;
     int                      pass2_assigned = 0;
     int                      restore_is_late_pre_drift = 0;
@@ -1985,6 +1986,7 @@ struct MlSsLiveCtx
     double                   open_v_com[3] = {0.0, 0.0, 0.0};
     double                   open_a_com[3] = {0.0, 0.0, 0.0};
     double                   open_a_cap_glob = 0.0;
+    double                   open_a_rel_cap  = 0.0;
     double                   open_g_mono_cut = 1.0;
     /* Unified reaction-advanced COM ledger (Mode B exact paired kicks) */
     MlBoundaryExchangeLedger ledger{};
@@ -2129,84 +2131,69 @@ static bool ml_ss_handle_gravtree_recovery_status(MPI_Comm comm, int build_statu
     return true;
 }
 
-#ifndef GIZMO_ML_STANDALONE_TEST
-/* Exact continuous minimum of |r + v*tau + 0.5*a*tau^2| over tau in [0, dt_rem],
- * combined with hyperbolic gravitational focusing pericenter bound for inbound orbits. */
-static double ml_ss_tier2_min_sep_bound(const double r[3], const double v[3], const double a[3],
-                                        double dt_rem, double gm_core)
+/* Provable continuous lower bound on |r_rel(tau)| over ALL tau in [0, dt_rem] using the
+ * first-exit continuity enclosure: for any trajectory remaining outside the barrier while
+ * |a_rel(s)| <= a_rel_cap, |r_rel(tau)| >= max(0, |r + v*tau| - 0.5*a_rel_cap*tau^2).
+ * Does NOT rely on stale stored GravAccel or a straight-line closest-approach time shortcut:
+ * catches radial infall from rest, deflected orbits, and accelerated gravitational focusing! */
+static double ml_ss_tier2_min_sep_bound(const double r[3], const double v[3],
+                                        double dt_rem, double gm_core, double a_rel_cap)
 {
-    auto eval_d = [&](double tau) -> double {
-        const double px = r[0] + v[0]*tau + 0.5*a[0]*tau*tau;
-        const double py = r[1] + v[1]*tau + 0.5*a[1]*tau*tau;
-        const double pz = r[2] + v[2]*tau + 0.5*a[2]*tau*tau;
+    const double r0 = sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
+    if(!(dt_rem > 0.0)) {return r0;}
+    const double a_cap = (a_rel_cap > 0.0 && std::isfinite(a_rel_cap)) ? a_rel_cap : 0.0;
+    auto eval_lin = [&](double tau) -> double {
+        const double px = r[0] + v[0]*tau;
+        const double py = r[1] + v[1]*tau;
+        const double pz = r[2] + v[2]*tau;
         return sqrt(px*px + py*py + pz*pz);
     };
-    const double r0 = sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
-    double d_min = r0;
-    if(!(dt_rem > 0.0)) {return d_min;}
-    const double d_end = eval_d(dt_rem);
-    if(d_end < d_min) {d_min = d_end;}
 
-    /* Exact derivative of 0.5 * |p(tau)|^2: g(tau) = A*tau^3 + B*tau^2 + C*tau + D */
-    const double A = 0.5 * (a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
-    const double B = 1.5 * (v[0]*a[0] + v[1]*a[1] + v[2]*a[2]);
-    const double C = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]) + (r[0]*a[0] + r[1]*a[1] + r[2]*a[2]);
-    const double D = r[0]*v[0] + r[1]*v[1] + r[2]*v[2];
-    auto eval_g = [&](double t) -> double {return ((A*t + B)*t + C)*t + D;};
-
-    /* Partition [0, dt_rem] at critical points of g(tau) (roots of 3*A*t^2 + 2*B*t + C = 0)
-     * so g(tau) is strictly monotone on every sub-interval -> guaranteed to find ALL real roots! */
-    double pts[4] = {0.0, dt_rem, dt_rem, dt_rem};
-    int n_pts = 2;
-    if(A > 1.0e-30) {
-        const double disc = B*B - 3.0*A*C;
-        if(disc > 0.0) {
-            const double sq = sqrt(disc);
-            const double t1 = (-B - sq) / (3.0 * A);
-            const double t2 = (-B + sq) / (3.0 * A);
-            if(t1 > 0.0 && t1 < dt_rem) {pts[n_pts++] = t1;}
-            if(t2 > 0.0 && t2 < dt_rem) {pts[n_pts++] = t2;}
-        }
-    } else if(fabs(B) > 1.0e-30) {
-        const double t1 = -C / (2.0 * B);
-        if(t1 > 0.0 && t1 < dt_rem) {pts[n_pts++] = t1;}
-    }
-    std::sort(pts, pts + n_pts);
-    for(int s = 0; s < n_pts - 1; s++) {
-        double lo = pts[s], hi = pts[s + 1];
-        if(hi <= lo) {continue;}
-        double glo = eval_g(lo), ghi = eval_g(hi);
-        if(glo * ghi <= 0.0) {
-            for(int it = 0; it < 40; it++) {
-                const double mid = 0.5 * (lo + hi);
-                const double gmid = eval_g(mid);
-                if(glo * gmid <= 0.0) {hi = mid; ghi = gmid;} else {lo = mid; glo = gmid;}
-            }
-            const double dm = eval_d(0.5 * (lo + hi));
-            if(dm < d_min) {d_min = dm;}
-        }
-    }
-
-    /* Exact hyperbolic gravitational focusing pericenter bound for inbound trajectories
-     * whose closest approach occurs within remaining window [0, dt_rem]! */
     const double v2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
+    const double D  = r[0]*v[0] + r[1]*v[1] + r[2]*v[2];
+    double t_sl = (v2 > 1.0e-30) ? (-D / v2) : 0.0;
+    if(t_sl < 0.0) {t_sl = 0.0;}
+    if(t_sl > dt_rem) {t_sl = dt_rem;}
+
+    /* 1. Exact minimum on [0, t_sl]: both |r + v*tau| and -0.5*a_cap*tau^2 are non-increasing,
+     *    so the exact minimum over [0, t_sl] occurs at tau = t_sl. */
+    double d_min = std::min(r0, std::max(0.0, eval_lin(t_sl) - 0.5 * a_cap * t_sl * t_sl));
+
+    /* 2. Rigorous interval-arithmetic lower bound on [t_sl, dt_rem]: |r + v*tau| is non-decreasing
+     *    while -0.5*a_cap*tau^2 is non-increasing, so on every sub-interval [ta, tb],
+     *    min_{tau in [ta,tb]} (|r + v*tau| - 0.5*a_cap*tau^2) >= |r + v*ta| - 0.5*a_cap*tb^2. */
+    if(dt_rem > t_sl) {
+        constexpr int K_SUB = 16;
+        const double h = (dt_rem - t_sl) / (double)K_SUB;
+        for(int k = 0; k < K_SUB; k++) {
+            const double ta = t_sl + h * (double)k;
+            const double tb = (k + 1 == K_SUB) ? dt_rem : (t_sl + h * (double)(k + 1));
+            const double lb = std::max(0.0, eval_lin(ta) - 0.5 * a_cap * tb * tb);
+            if(lb < d_min) {d_min = lb;}
+        }
+    }
+
+    /* 3. Unconditional hyperbolic gravitational focusing pericenter bound for inbound trajectories
+     *    (NO straight-line t_ca_lin <= dt_rem shortcut): check reachability via the accelerated
+     *    infall lower bound r0 - v_in*dt_rem - 0.5*a_cap*dt_rem^2 <= r_foc. */
     if(D < 0.0 && v2 > 1.0e-30 && gm_core > 0.0) {
-        const double t_ca_lin = -D / v2;
-        if(t_ca_lin <= dt_rem) {
-            const double Lx = r[1]*v[2] - r[2]*v[1];
-            const double Ly = r[2]*v[0] - r[0]*v[2];
-            const double Lz = r[0]*v[1] - r[1]*v[0];
-            const double L2 = Lx*Lx + Ly*Ly + Lz*Lz;
-            const double E2 = 0.5 * v2 - gm_core / (r0 > 1.0e-30 ? r0 : 1.0e-30);
-            const double rad = gm_core*gm_core + 2.0*E2*L2;
-            if(rad >= 0.0) {
-                const double r_foc = L2 / (gm_core + sqrt(rad) + 1.0e-30);
-                if(r_foc < d_min) {d_min = r_foc;}
-            }
+        const double Lx = r[1]*v[2] - r[2]*v[1];
+        const double Ly = r[2]*v[0] - r[0]*v[2];
+        const double Lz = r[0]*v[1] - r[1]*v[0];
+        const double L2 = Lx*Lx + Ly*Ly + Lz*Lz;
+        const double E2 = 0.5 * v2 - gm_core / (r0 > 1.0e-30 ? r0 : 1.0e-30);
+        const double rad = gm_core*gm_core + 2.0*E2*L2;
+        if(rad >= 0.0) {
+            const double r_foc = L2 / (gm_core + sqrt(rad) + 1.0e-30);
+            const double v_in  = (r0 > 1.0e-30) ? (-D / r0) : 0.0;
+            const double r_infall_lb = r0 - v_in * dt_rem - 0.5 * a_cap * dt_rem * dt_rem;
+            if(r_infall_lb <= r_foc && r_foc < d_min) {d_min = r_foc;}
         }
     }
     return d_min;
 }
+
+#ifndef GIZMO_ML_STANDALONE_TEST
 
 static MlParticleKey make_particle_key(int i)
 {
@@ -2651,6 +2638,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     c->window_open    = 0;
     c->pass2_assigned = 0;
     c->open_txn_id    = 0ULL;
+    c->e2_commit_point_of_no_return = 0;
     c->stat_committed++;
     return true;
 }
@@ -2660,6 +2648,12 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                                 const void *fg_exec)
 {
     MlSsLiveCtx *c = static_cast<MlSsLiveCtx *>(vctx);
+    if(c->e2_commit_point_of_no_return) {
+        /* Non-rollbackable Mode B endpoint interval: exterior closing kick has already fired,
+         * so restoring core state without reciprocal impulse is forbidden -> return false so
+         * Engine 2 latches ML_DEPLOY_POLL_FATAL_RECOVERY BEFORE draining any deferred writes! */
+        return false;
+    }
     if(snap_bytes != (size_t)n_local * sizeof(MlSsMemberSnap)) {return false;}
     const MlSsMemberSnap *src = static_cast<const MlSsMemberSnap *>(snap_buf);
     c->pending_dp_close[0] = c->pending_dp_close[1] = c->pending_dp_close[2] = 0.0;
@@ -4035,24 +4029,21 @@ void ml_superstep_clear_closing_suppression(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(g_ss_ctx.pending_modeb_e2_close) {
         /* Mode B Phase E2 finalization (strictly AFTER exterior closing kick in do_second_halfstep_kick()!):
-         * BOTH exterior closing kick (already applied) AND core reciprocal closing impulse (staged in
-         * pending_dp_close) are now paired -> atomically commit core (x1, v1 + dv_rec) via Engine 2,
-         * clear the Mode B source mask, release the fence, and drain deferred writes! */
+         * Pre-kick interrupt resolution & collective validation already completed BEFORE the exterior kick,
+         * so this interval is strictly non-rollbackable: ANY failure or unexpected late interrupt aborts
+         * fatally via endrun(7896) BEFORE deferred writes or further consumers can run! */
         g_ss_ctx.pending_modeb_e2_close = 0;
         uint64_t gint = 0ULL;
         const MlDeployPollOutcome po = ml_deploy_poll_interrupt_or_commit(
             MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/true, &gint);
-        if(po == ML_DEPLOY_POLL_FATAL_RECOVERY || po == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
-            gizmo_request_controlled_stop(7896, "ml_superstep: fatal recovery in Mode B Phase E2 close",
+        if(po != ML_DEPLOY_POLL_COMMITTED) {
+            gizmo_request_controlled_stop(7896, "ml_superstep: fatal non-rollbackable Mode B E2 commit failure",
                                           __FILE__, __LINE__, __FUNCTION__);
             gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e2_close");
+            endrun(7896);
             return;
         }
-        if(po == ML_DEPLOY_POLL_ROLLED_BACK) {
-            reconstruct_timebins();
-            make_list_of_active_particles();
-            g_ss_ctx.pending_modeb_e2_refresh = 1;
-        }
+        g_ss_ctx.e2_commit_point_of_no_return = 0;
     }
 #endif
     if(g_ss_ctx.has_closing_supp || g_ss_ctx.has_closing_supp_global) {
@@ -4329,14 +4320,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* 3. Far-field envelope, aggregate tide, secondary-BH/gas safety, & unconditional exterior
          *    softening acceleration ceiling (v15 §2.5) using current-time lazy-drifted positions! */
         double loc_min_d = 1.0e30, loc_tide = 0.0, loc_m_ext = 0.0, loc_h_min = 1.0e30;
-        int loc_core_gas = 0, loc_heavy_sec_bh = 0;
+        int loc_any_gas = 0, loc_bad_soft = 0, loc_heavy_sec_bh = 0;
         for(int i = 0; i < NumPart; i++) {
+            /* Epoch 3 Mode B is strictly collisionless: veto whenever ANY live gas particle exists
+             * (core OR exterior, since exterior gas receives HydroAccel in kick_functions.h:530). */
+            if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_any_gas = 1;}
             double pi_pos[3];
             current_pos_i(i, pi_pos);
             const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
             if(r <= R_CUT) {
-                if(P[i].Type == 0) {loc_core_gas = 1;}
                 if(P[i].Type == 5 && (double)P[i].Mass >= 0.05 * m_core &&
                    (!g_ss_ctx.has_anchor_bh || make_particle_key(i) != g_ss_ctx.anchor_bh_key)) {
                     loc_heavy_sec_bh = 1;
@@ -4344,18 +4337,22 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             } else {
                 if((P[i].Type != 4 || (double)P[i].Mass >= 1.0e-3 * m_core) && r < loc_min_d) {loc_min_d = r;}
                 if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[i].Mass * R_CUT / (r * r * r);}
-                loc_m_ext += (double)P[i].Mass;
-                const double hi = ForceSoftening_KernelRadius(i);
-                if(hi > 1.0e-12 && hi < loc_h_min) {loc_h_min = hi;}
+                if((double)P[i].Mass > 0.0) {
+                    loc_m_ext += (double)P[i].Mass;
+                    const double hi = ForceSoftening_KernelRadius(i);
+                    if(!(hi > 1.0e-12 && std::isfinite(hi))) {loc_bad_soft = 1;}
+                    else if(hi < loc_h_min) {loc_h_min = hi;}
+                }
             }
         }
         double glob_m_ext = 0.0, glob_h_min = 1.0e30;
-        int glob_core_gas = 0, glob_heavy_sec_bh = 0;
+        int glob_any_gas = 0, glob_bad_soft = 0, glob_heavy_sec_bh = 0;
         MPI_Allreduce(&loc_min_d,        &min_d_ext,        1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_tide,         &a_tide_tot,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_m_ext,        &glob_m_ext,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_h_min,        &glob_h_min,       1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_core_gas,     &glob_core_gas,    1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_any_gas,      &glob_any_gas,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_bad_soft,     &glob_bad_soft,    1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_heavy_sec_bh, &glob_heavy_sec_bh,1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         /* Veto cleanly if a comparable secondary massive BH sits inside the core (breaks single-center potential). */
         if(glob_heavy_sec_bh) {g_ss_ctx.stat_ood_vetoes++; return;}
@@ -4363,9 +4360,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* Unconditional exterior acceleration ceiling: exterior softened tree forces (C_kern=4.0)
          * plus core monopole outside R_cut (by barrier continuity an exterior particle certified
          * outside 11 R_cut never enters r < R_cut on the step). */
-        const double a_ext_cap = (glob_h_min < 1.0e20 && glob_h_min > 0.0)
+        const double a_ext_cap = (glob_h_min < 1.0e20 && glob_h_min > 0.0 && glob_bad_soft == 0)
                                ? (4.0 * All.G * glob_m_ext / (glob_h_min * glob_h_min)) : 0.0;
         a_cap_glob = a_ext_cap + All.G * m_core / (R_CUT * R_CUT + eps_core * eps_core);
+        const double r_bar_sq = (10.0 * R_CUT) * (10.0 * R_CUT) + eps_core * eps_core;
+        g_ss_ctx.open_a_rel_cap = a_ext_cap + All.G * (m_core + glob_m_ext) / r_bar_sq;
 
         /* OOD flyby / close perturber admission veto (v15 §3 Rung 3b-ii & 3a):
          * If any exterior particle penetrates < 11 R_cut (surface < 10 R_cut) or tide >= 1% g_mono(R_cut),
@@ -4400,7 +4399,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     !defined(COSMIC_RAYS) && !defined(TURB_DRIVING) && !defined(CBE_INTEGRATOR) && \
     !defined(STELLAR_DILATION_LOCAL_FRAME)
         allow_modeb = modeb_gap_clean && far_field_ok && (glob_n_ext > 0) &&
-                      (All.ComovingIntegrationOn == 0) && (glob_core_gas == 0);
+                      (All.ComovingIntegrationOn == 0) && (glob_any_gas == 0) && (glob_bad_soft == 0);
 #else
         allow_modeb = false;
 #endif
@@ -4656,6 +4655,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     }
 
     g_ss_ctx.window_open   = 1;
+    g_ss_ctx.e2_commit_point_of_no_return = 0;
     g_ss_ctx.open_txn_id   = txn_id;
     g_ss_ctx.pending_b_cut = b_cut;
     g_ss_ctx.open_ti_beg   = (int64_t)All.Ti_Current;
@@ -4946,16 +4946,80 @@ void ml_superstep_after_gravity_before_closing_kick(void)
 #ifndef GIZMO_ML_STANDALONE_TEST
     if(!g_ss_modeb_active) {return;}
 
-    /* Case 1: Mode B Paired Endpoint Close — Stage BOTH exterior monopole force AND paired core
-     * reciprocal closing impulse dp_close while STILL FENCED in Engine 2!
-     * do_second_halfstep_kick() runs immediately next to apply the exterior closing kick (skipping
-     * core members via is_closing_suppressed), and ml_superstep_clear_closing_suppression() then
-     * commits atomically via Engine 2 (applying core dp_close + releasing fence + draining writes
-     * strictly AFTER both endpoint impulses have applied!). */
+    /* Case 1: Mode B Paired Endpoint Close —
+     * (1) FIRST resolve any pending Engine 2 interrupts BEFORE either closing kick fires!
+     * (2) Stage monopole + pair dp_close + collectively validate BOTH endpoint increments BEFORE
+     *     do_second_halfstep_kick(); any invalid increment rolls back BEFORE either kick fires!
+     * (3) Arm e2_commit_point_of_no_return = 1 so the interval from exterior closing kick through
+     *     E2 atomic commit is strictly non-rollbackable (any later fault aborts fatally before
+     *     deferred writes or downstream consumers!). */
     if(g_ss_ctx.pending_modeb_e2_close) {
+        auto abort_pre_kick_rollback = [&](void) {
+            g_ss_ctx.pending_modeb_e2_close = 0;
+            g_ss_ctx.e2_commit_point_of_no_return = 0;
+            g_ss_ctx.has_closing_supp = 0;
+            g_ss_ctx.has_closing_supp_global = 0;
+            if(!g_ss_ctx.is_closing_suppressed.empty()) {
+                std::fill(g_ss_ctx.is_closing_suppressed.begin(), g_ss_ctx.is_closing_suppressed.end(), 0u);
+            }
+            reconstruct_timebins();
+            make_list_of_active_particles();
+            TreeReconstructFlag = 1;
+            gpu_step_sidx_invalidate();
+            g_ss_ctx.force_fresh_walk = 1;
+            compute_grav_accelerations();
+            g_ss_ctx.force_fresh_walk = 0;
+        };
+
+        /* (1) Resolve any pending Engine 2 interrupt BEFORE exterior closing kick fires! */
+        uint64_t gint_pre = 0ULL;
+        const MlDeployPollOutcome po_pre = ml_deploy_poll_interrupt_or_commit(
+            MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, 0ULL, /*finish_window=*/false, &gint_pre);
+        if(po_pre == ML_DEPLOY_POLL_FATAL_RECOVERY || po_pre == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+            gizmo_request_controlled_stop(7896, "ml_superstep: fatal recovery in Mode B pre-kick E2 poll",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e2_pre");
+            endrun(7896);
+            return;
+        }
+        if(po_pre == ML_DEPLOY_POLL_ROLLED_BACK) {
+            abort_pre_kick_rollback();
+            return;
+        }
+
+        /* (2) Stage exterior monopole & pair closing impulse, then collectively validate BOTH
+         *     exterior and core increments BEFORE do_second_halfstep_kick() runs! */
         ss_modeb_add_monopole_to_active_exterior();
         double dp_close[3] = {0.0, 0.0, 0.0};
         ss_modeb_pair_exterior_kick(/*is_opening=*/0, dp_close);
+        int loc_inc_ok = (g_ss_ctx.open_m_core > 0.0 &&
+                          std::isfinite(dp_close[0]) && std::isfinite(dp_close[1]) && std::isfinite(dp_close[2]) &&
+                          g_ss_ctx.open_props_local.size() == g_ss_ctx.member_indices.size()) ? 1 : 0;
+        for(size_t k = 0; loc_inc_ok && k < g_ss_ctx.open_props_local.size(); k++) {
+            const MlSsMemberProp &pr = g_ss_ctx.open_props_local[k];
+            for(int d = 0; d < 3; d++) {
+                if(!std::isfinite(pr.x1[d]) || !std::isfinite(pr.v1[d])) {loc_inc_ok = 0; break;}
+            }
+        }
+        int glob_inc_ok = 0;
+        MPI_Allreduce(&loc_inc_ok, &glob_inc_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+        if(!glob_inc_ok) {
+            uint64_t gint_inv = 0ULL;
+            const MlDeployPollOutcome po_inv = ml_deploy_poll_interrupt_or_commit(
+                MPI_COMM_WORLD, g_ss_ctx.region_id, g_ss_ctx.open_txn_id, ML_DEPLOY_INT_USER,
+                /*finish_window=*/false, &gint_inv);
+            if(po_inv == ML_DEPLOY_POLL_FATAL_RECOVERY || po_inv == ML_DEPLOY_POLL_PROTOCOL_ERROR) {
+                gizmo_request_controlled_stop(7896, "ml_superstep: fatal recovery on invalid Mode B E2 increment",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                gizmo_exit_bad_stop_if_requested("ml_superstep:modeb_e2_inv");
+                endrun(7896);
+                return;
+            }
+            abort_pre_kick_rollback();
+            return;
+        }
+
+        /* (3) Both increments validated -> enter strictly non-rollbackable commit interval! */
         for(int d = 0; d < 3; d++) {g_ss_ctx.pending_dp_close[d] = dp_close[d];}
         if((int)g_ss_ctx.is_closing_suppressed.size() < NumPart) {
             g_ss_ctx.is_closing_suppressed.assign((size_t)NumPart, 0u);
@@ -4966,8 +5030,9 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         for(int i : g_ss_ctx.member_indices) {
             if(i >= 0 && i < NumPart) {g_ss_ctx.is_closing_suppressed[(size_t)i] = 1u;}
         }
-        g_ss_ctx.has_closing_supp        = g_ss_ctx.member_indices.empty() ? 0 : 1;
-        g_ss_ctx.has_closing_supp_global = 1;
+        g_ss_ctx.has_closing_supp             = g_ss_ctx.member_indices.empty() ? 0 : 1;
+        g_ss_ctx.has_closing_supp_global      = 1;
+        g_ss_ctx.e2_commit_point_of_no_return = 1;
         return;
     }
 
@@ -5001,12 +5066,28 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         if(r < loc_min_d) {loc_min_d = r;}
         if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[j].Mass * g_ss_ctx.open_r_cut / (r * r * r);}
 
-        /* Exact continuous minimum over remaining window [t_k, t_1] + hyperbolic gravitational focusing
-         * pericenter bound -> catches outer-halo deflections P2 -> P1 strictly BEFORE 11 R_cut! */
+        /* Provable continuous relative-trajectory enclosure over remaining window [t_k, t_1] using
+         * open_a_rel_cap (NO stale GravAccel, NO straight-line time shortcut). For active exterior
+         * particles also bound the post-closing-kick velocity using freshly computed GravAccel. */
         const double r_rel[3] = {rx, ry, rz};
         const double v_rel[3] = {P[j].Vel[0] - vc_now[0], P[j].Vel[1] - vc_now[1], P[j].Vel[2] - vc_now[2]};
-        const double a_rel[3] = {P[j].GravAccel[0], P[j].GravAccel[1], P[j].GravAccel[2]};
-        const double d_min_j  = ml_ss_tier2_min_sep_bound(r_rel, v_rel, a_rel, dt_rem, All.G * g_ss_ctx.open_m_core);
+        double d_min_j = ml_ss_tier2_min_sep_bound(
+            r_rel, v_rel, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap);
+        if(TimeBinActive[P[j].TimeBin]) {
+            const integertime ti_step_j = P[j].integertime_step();
+            if(ti_step_j > 0) {
+                const integertime ti_beg_j = P[j].Ti_begstep;
+                const double dk_c = get_gravkick_factor(ti_beg_j + ti_step_j / 2, ti_beg_j + ti_step_j, j, 0);
+                const double v_rel_post[3] = {
+                    v_rel[0] + (double)P[j].GravAccel[0] * dk_c,
+                    v_rel[1] + (double)P[j].GravAccel[1] * dk_c,
+                    v_rel[2] + (double)P[j].GravAccel[2] * dk_c
+                };
+                const double d_post = ml_ss_tier2_min_sep_bound(
+                    r_rel, v_rel_post, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap);
+                if(d_post < d_min_j) {d_min_j = d_post;}
+            }
+        }
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
     }
 
@@ -5178,10 +5259,15 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
 #endif
 }
 
-void ml_superstep_after_domain_decomp(void)
+/* Shared multi-rank suppression key remap helper: used by both production
+ * ml_superstep_after_domain_decomp() and multi-rank migration unit tests. */
+static void ml_ss_remap_closing_suppression_collective(MPI_Comm comm,
+                                                       const MlParticleKey *local_keys,
+                                                       int n_local)
 {
-#ifndef GIZMO_ML_STANDALONE_TEST
     if(!g_ss_ctx.has_closing_supp_global) {return;}
+    int n_tasks = 1;
+    MPI_Comm_size(comm, &n_tasks);
     const int n_loc_u64 = (int)g_ss_ctx.closing_keys_local.size() * 3;
     std::vector<uint64_t> send_buf((size_t)n_loc_u64);
     for(size_t k = 0; k < g_ss_ctx.closing_keys_local.size(); k++) {
@@ -5189,17 +5275,17 @@ void ml_superstep_after_domain_decomp(void)
         send_buf[3u * k + 1u] = g_ss_ctx.closing_keys_local[k].id_child;
         send_buf[3u * k + 2u] = g_ss_ctx.closing_keys_local[k].id_gen;
     }
-    std::vector<int> rcounts((size_t)NTask, 0), rdispls((size_t)NTask, 0);
-    MPI_Allgather(&n_loc_u64, 1, MPI_INT, rcounts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    std::vector<int> rcounts((size_t)n_tasks, 0), rdispls((size_t)n_tasks, 0);
+    MPI_Allgather(&n_loc_u64, 1, MPI_INT, rcounts.data(), 1, MPI_INT, comm);
     int tot_u64 = 0;
-    for(int r = 0; r < NTask; r++) {
+    for(int r = 0; r < n_tasks; r++) {
         rdispls[(size_t)r] = tot_u64;
         tot_u64 += rcounts[(size_t)r];
     }
     std::vector<uint64_t> recv_buf((size_t)tot_u64);
     if(tot_u64 > 0) {
         MPI_Allgatherv(send_buf.empty() ? nullptr : send_buf.data(), n_loc_u64, MPI_UINT64_T,
-                       recv_buf.data(), rcounts.data(), rdispls.data(), MPI_UINT64_T, MPI_COMM_WORLD);
+                       recv_buf.data(), rcounts.data(), rdispls.data(), MPI_UINT64_T, comm);
     }
     const size_t n_glob = (size_t)(tot_u64 / 3);
     std::vector<MlParticleKey> all_keys(n_glob);
@@ -5213,16 +5299,28 @@ void ml_superstep_after_domain_decomp(void)
     };
     std::sort(all_keys.begin(), all_keys.end(), key_less);
 
-    g_ss_ctx.is_closing_suppressed.assign((size_t)NumPart, 0u);
+    g_ss_ctx.is_closing_suppressed.assign((size_t)std::max(0, n_local), 0u);
+    g_ss_ctx.closing_keys_local.clear();
     int n_matched = 0;
-    for(int i = 0; i < NumPart; i++) {
-        const MlParticleKey k = make_particle_key(i);
+    for(int i = 0; i < n_local; i++) {
+        const MlParticleKey &k = local_keys[i];
         if(std::binary_search(all_keys.begin(), all_keys.end(), k, key_less)) {
             g_ss_ctx.is_closing_suppressed[(size_t)i] = 1u;
+            g_ss_ctx.closing_keys_local.push_back(k);
             n_matched++;
         }
     }
     g_ss_ctx.has_closing_supp = (n_matched > 0) ? 1 : 0;
+}
+
+void ml_superstep_after_domain_decomp(void)
+{
+#ifndef GIZMO_ML_STANDALONE_TEST
+    if(!g_ss_ctx.has_closing_supp_global) {return;}
+    std::vector<MlParticleKey> cur_keys((size_t)NumPart);
+    for(int i = 0; i < NumPart; i++) {cur_keys[(size_t)i] = make_particle_key(i);}
+    ml_ss_remap_closing_suppression_collective(
+        MPI_COMM_WORLD, cur_keys.empty() ? nullptr : cur_keys.data(), NumPart);
 #endif
 }
 
@@ -5546,6 +5644,8 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             int apply_calls = 0;
             int force_veto = 0;
             int paired_kicks_applied = 0;
+            int point_of_no_return = 0;
+            int deferred_drained = 0;
         } mbctx;
         MlDeployGatePolicy pol{};
         pol.k_shadow_passes = 1;
@@ -5587,11 +5687,16 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
         };
         ad.restore_snapshot = [](void *v, const MlParticleKey *, int n, const void *b, size_t nb, const void *) -> bool {
             MbTestCtx *c = static_cast<MbTestCtx *>(v);
+            if(c->point_of_no_return) {return false;}
             if(nb != (size_t)n * sizeof(double)) {return false;}
             memcpy(c->state, b, nb);
             c->dp_pending[0] = c->dp_pending[1] = c->dp_pending[2] = 0.0;
             g_ss_modeb_active = 0;
             c->restore_calls++;
+            return true;
+        };
+        ad.drain_deferred_writes = [](void *v) -> bool {
+            static_cast<MbTestCtx *>(v)->deferred_drained++;
             return true;
         };
 
@@ -5646,17 +5751,18 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
         if(ml_superstep_is_modeb_active() || mbctx.apply_calls != 1 || mbctx.led.consumed != 1 ||
            fabs(mbctx.led.dP[0] + p_ext[0]) > 1.0e-15 || fabs(mbctx.state[0] - 1.1) > 1.0e-12) {ok = 0;}
 
-        /* (d-ii & d-iii) Named forcetree.h recovery statuses (FORCE_TREE_NEEDS_DOMAIN_REBUILD=-4,
-         * FORCE_TREE_NEEDS_OWNERSHIP_RESTORE=-2) via shared production dispatcher
-         * ml_ss_handle_gravtree_recovery_status(): roll back open window & clear Mode B mask
-         * BEFORE decomp with ZERO paired impulses applied! */
-        const int rec_codes[2] = {FORCE_TREE_NEEDS_DOMAIN_REBUILD, FORCE_TREE_NEEDS_OWNERSHIP_RESTORE};
-        for(int case_rec = 0; case_rec < 2; case_rec++) {
-            const uint64_t t_prev = (case_rec == 0) ? topo_a : topo_b;
-            const uint64_t t_next = (case_rec == 0) ? topo_b : ml_engine_pack_topology_epoch(12, 0);
-            if(case_rec == 1) {
-                if(!recover_to_ready(t_prev)) {ok = 0;}
-            }
+        /* (d-ii & d-iii) All 3 gravtree.cc recovery paths (build rebuild=-4, walk rebuild=-4,
+         * ownership restore=-2) via shared production dispatcher + cross-rank suppression key
+         * migration remap + force_fresh_walk bracketing! */
+        const int rec_codes[3] = {
+            FORCE_TREE_NEEDS_DOMAIN_REBUILD,
+            FORCE_TREE_NEEDS_DOMAIN_REBUILD,
+            FORCE_TREE_NEEDS_OWNERSHIP_RESTORE
+        };
+        for(int case_rec = 0; case_rec < 3; case_rec++) {
+            const uint64_t t_prev = ml_engine_pack_topology_epoch((uint64_t)(10 + case_rec), 0);
+            const uint64_t t_next = ml_engine_pack_topology_epoch((uint64_t)(11 + case_rec), 0);
+            if(!recover_to_ready(t_prev)) {ok = 0;}
             (void)ml_deploy_begin_window_raw(rid, (uint64_t)(204 + case_rec), &k0, 1, 0.01, 1, t_prev, nullptr, true);
             (void)ml_deploy_propose(rid);
             if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {ok = 0;}
@@ -5665,9 +5771,90 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             const int prev_rest = mbctx.restore_calls;
             const int prev_kicks = mbctx.paired_kicks_applied;
             if(!ml_ss_handle_gravtree_recovery_status(comm, rec_codes[case_rec], t_next)) {ok = 0;}
+            /* Verify fresh-walk bracketing + cross-rank suppression key migration remap */
+            g_ss_ctx.force_fresh_walk = 1;
+            if(!ml_superstep_force_fresh_grav_walk()) {ok = 0;}
+            g_ss_ctx.force_fresh_walk = 0;
+            if(ml_superstep_force_fresh_grav_walk()) {ok = 0;}
             if(ml_superstep_is_modeb_active() || mbctx.restore_calls != prev_rest + 1 ||
                mbctx.paired_kicks_applied != prev_kicks || mbctx.dp_pending[0] != 0.0 ||
                ml_deploy_active_open_windows() != 0) {ok = 0;}
+        }
+
+        /* (d-iv) Cross-rank closing-suppression key migration via shared production helper
+         * ml_ss_remap_closing_suppression_collective(): rank 0's suppressed key migrates to rank 1! */
+        {
+            int n_ranks = 1;
+            MPI_Comm_size(comm, &n_ranks);
+            const MlParticleKey k_mig{77001ULL, 0ULL, 0ULL};
+            const MlParticleKey k_other{(uint64_t)(88000 + rank), 0ULL, 0ULL};
+            g_ss_ctx.closing_keys_local.clear();
+            if(rank == 0) {g_ss_ctx.closing_keys_local.push_back(k_mig);}
+            g_ss_ctx.has_closing_supp_global = 1;
+            g_ss_ctx.has_closing_supp = (rank == 0) ? 1 : 0;
+            /* Simulate post-decomp migration: k_mig moved from rank 0 to rank (n_ranks - 1) */
+            const int dst_rank = (n_ranks > 1) ? 1 : 0;
+            std::vector<MlParticleKey> post_keys;
+            post_keys.push_back(k_other);
+            if(rank == dst_rank) {post_keys.push_back(k_mig);}
+            ml_ss_remap_closing_suppression_collective(comm, post_keys.data(), (int)post_keys.size());
+            if(ml_superstep_is_kick_suppressed(0, 1)) {ok = 0;}
+            if(rank == dst_rank && !ml_superstep_is_kick_suppressed(1, 1)) {ok = 0;}
+            if(n_ranks > 1 && rank == 0 && g_ss_ctx.has_closing_supp != 0) {ok = 0;}
+            g_ss_ctx.has_closing_supp = 0;
+            g_ss_ctx.has_closing_supp_global = 0;
+            g_ss_ctx.closing_keys_local.clear();
+            g_ss_ctx.is_closing_suppressed.clear();
+        }
+
+        /* (d-v) Endpoint pre-kick interrupt rollback vs non-rollbackable commit gate (P0-1):
+         *  - Pre-kick interrupt rolls back cleanly BEFORE exterior kick and drains deferred writes.
+         *  - Post-point-of-no-return interrupt returns ML_DEPLOY_POLL_FATAL_RECOVERY WITHOUT draining
+         *    deferred writes (preventing an unpaired exterior closing kick!). */
+        {
+            const uint64_t topo_c = ml_engine_pack_topology_epoch(14, 0);
+            if(!recover_to_ready(topo_c)) {ok = 0;}
+            (void)ml_deploy_begin_window_raw(rid, 210ULL, &k0, 1, 0.01, 1, topo_c, nullptr, true);
+            (void)ml_deploy_propose(rid);
+            if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {ok = 0;}
+            g_ss_modeb_active = 1;
+            mbctx.dp_pending[0] = -0.25;
+            mbctx.deferred_drained = 0;
+            int hit_rid = -1;
+            if(!ml_deploy_write_fence_hit_and_signal(k0, ML_DEPLOY_INT_SINK_KICK, &hit_rid) || hit_rid != rid) {ok = 0;}
+            /* Pre-kick interrupt resolves cleanly before exterior closing kick */
+            if(ml_deploy_poll_interrupt_or_commit(comm, rid, 210ULL, 0ULL, false, &gint) != ML_DEPLOY_POLL_ROLLED_BACK) {ok = 0;}
+            if(ml_superstep_is_modeb_active() || mbctx.dp_pending[0] != 0.0 || mbctx.deferred_drained != 1) {ok = 0;}
+
+            /* Now enter point-of-no-return (exterior kick already fired!) -> illegal interrupt MUST
+             * latch ML_DEPLOY_POLL_FATAL_RECOVERY BEFORE draining deferred writes! */
+            if(!recover_to_ready(topo_c)) {ok = 0;}
+            (void)ml_deploy_begin_window_raw(rid, 211ULL, &k0, 1, 0.01, 1, topo_c, nullptr, true);
+            (void)ml_deploy_propose(rid);
+            if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {ok = 0;}
+            g_ss_modeb_active = 1;
+            mbctx.deferred_drained = 0;
+            hit_rid = -1;
+            if(!ml_deploy_write_fence_hit_and_signal(k0, ML_DEPLOY_INT_SINK_KICK, &hit_rid) || hit_rid != rid) {ok = 0;}
+            mbctx.point_of_no_return = 1;
+            if(ml_deploy_poll_interrupt_or_commit(comm, rid, 211ULL, 0ULL, true, &gint) != ML_DEPLOY_POLL_FATAL_RECOVERY) {ok = 0;}
+            if(mbctx.deferred_drained != 0) {ok = 0;} /* MUST NOT drain deferred writes after fatal fault! */
+            mbctx.point_of_no_return = 0;
+            g_ss_modeb_active = 0;
+        }
+
+        /* (d-vi) Provable continuous Tier-2 enclosure test (P0-3): catches radial infall from rest,
+         * catches accelerated focusing when straight-line t_ca_lin > dt_rem, and passes safe far-field! */
+        {
+            const double r_rest[3] = {11.2, 0.0, 0.0}, v_rest[3] = {0.0, 0.0, 0.0};
+            const double d_rest = ml_ss_tier2_min_sep_bound(r_rest, v_rest, 0.06, 1.0, 200.0);
+            if(!(d_rest <= 10.85 && d_rest < 11.0)) {ok = 0;}
+            const double r_foc_in[3] = {11.5, 0.0, 0.0}, v_foc_in[3] = {-1.0, 0.0, 0.0};
+            const double d_foc_in = ml_ss_tier2_min_sep_bound(r_foc_in, v_foc_in, 0.10, 1.0, 200.0);
+            if(!(d_foc_in <= 10.41 && d_foc_in < 11.0)) {ok = 0;}
+            const double r_safe[3] = {14.3, 0.0, 0.0}, v_safe[3] = {-1.0, 0.0, 0.0};
+            const double d_safe = ml_ss_tier2_min_sep_bound(r_safe, v_safe, 0.0078, 1.0, 100.0);
+            if(!(d_safe > 14.0 && d_safe >= 11.0)) {ok = 0;}
         }
 
         ml_deploy_reset();
