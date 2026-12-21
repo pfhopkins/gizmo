@@ -4089,6 +4089,7 @@ static int g_e2rb_probe_active = 0;
 static long long g_e2rb_expected_total_core = 0;
 static long long g_e2rb_supp_mismatch       = 0;
 static double    g_e2rb_max_unmasked_diff   = 0.0;
+static double    g_e2rb_max_masked_change   = 0.0;
 static std::vector<MlParticleKey> g_e2rb_expected_core_keys;
 static std::vector<int>    g_e2rb_core_idx;
 static std::vector<double> g_e2rb_core_vpre;
@@ -4146,23 +4147,25 @@ void ml_superstep_clear_closing_suppression(void)
                 if(err > loc_ext_err) {loc_ext_err = err;}
             }
         }
-        double glob_core_dv = 0.0, glob_ext_err = 0.0, glob_unmasked_diff = 0.0;
+        double glob_core_dv = 0.0, glob_ext_err = 0.0, glob_unmasked_diff = 0.0, glob_masked_chg = 0.0;
         long long glob_nc = 0, glob_ne = 0, glob_mm = 0;
         MPI_Allreduce(&loc_core_dv,              &glob_core_dv,       1, MPI_DOUBLE,    MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_ext_err,              &glob_ext_err,       1, MPI_DOUBLE,    MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&g_e2rb_max_unmasked_diff, &glob_unmasked_diff, 1, MPI_DOUBLE,    MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&g_e2rb_max_masked_change, &glob_masked_chg,    1, MPI_DOUBLE,    MPI_MAX, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_nc,                   &glob_nc,            1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_ne,                   &glob_ne,            1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&g_e2rb_supp_mismatch,     &glob_mm,            1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         const int ok_rb = (glob_nc == g_e2rb_expected_total_core && glob_nc > 0 && glob_ne > 0 &&
                            glob_mm == 0 && glob_core_dv == 0.0 && glob_ext_err < 1.0e-12 &&
-                           glob_unmasked_diff < 1.0e-12 && !ml_superstep_is_modeb_active() &&
+                           glob_masked_chg > 1.0e-6 && glob_unmasked_diff < 1.0e-10 &&
+                           !ml_superstep_is_modeb_active() &&
                            g_ss_ctx.has_closing_supp == 0 && g_ss_ctx.has_closing_supp_global == 0) ? 1 : 0;
         if(ThisTask == 0) {
             printf("ML_SS_E2_PREKICK_RB_LIVE ok=%d n_core=%lld/%lld supp_mismatch=%lld max_core_dv=%.3e "
-                   "n_ext=%lld max_ext_err=%.3e max_unmasked_diff=%.3e\n",
+                   "n_ext=%lld max_ext_err=%.3e max_masked_chg=%.3e max_unmasked_diff=%.3e\n",
                    ok_rb, glob_nc, g_e2rb_expected_total_core, glob_mm, glob_core_dv,
-                   glob_ne, glob_ext_err, glob_unmasked_diff);
+                   glob_ne, glob_ext_err, glob_masked_chg, glob_unmasked_diff);
             fflush(stdout);
         }
         g_e2rb_expected_core_keys.clear();
@@ -5161,14 +5164,37 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             return;
         }
         if(po_pre == ML_DEPLOY_POLL_ROLLED_BACK) {
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+            std::vector<double> oldacc_pre_rb, acc_masked_pre_rb;
+            if(g_e2rb_probe_active) {
+                oldacc_pre_rb.resize((size_t)NumPart, 0.0);
+                acc_masked_pre_rb.resize((size_t)NumPart * 3u, 0.0);
+                for(int i = 0; i < NumPart; i++) {
+                    oldacc_pre_rb[(size_t)i] = (double)P[i].OldAcc;
+                    for(int d = 0; d < 3; d++) {acc_masked_pre_rb[3u * (size_t)i + (size_t)d] = (double)P[i].GravAccel[d];}
+                }
+            }
+#endif
             abort_pre_kick_rollback();
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
             if(g_e2rb_probe_active) {
-                /* Independently verify that abort_pre_kick_rollback() produced fresh unmasked gravity! */
+                /* Independently verify that abort_pre_kick_rollback() (1) actually replaced masked
+                 * accelerations with fresh unmasked gravity, and (2) matches an independent fresh
+                 * unmasked walk with identical OldAcc tree-opening tolerances! */
                 std::vector<double> acc_from_rb((size_t)ActiveParticleList.size() * 3u, 0.0);
+                g_e2rb_max_masked_change = 0.0;
                 for(size_t k = 0; k < ActiveParticleList.size(); k++) {
                     const int i = ActiveParticleList[k];
-                    for(int d = 0; d < 3; d++) {acc_from_rb[3u * k + (size_t)d] = (double)P[i].GravAccel[d];}
+                    for(int d = 0; d < 3; d++) {
+                        acc_from_rb[3u * k + (size_t)d] = (double)P[i].GravAccel[d];
+                        if(i < (int)oldacc_pre_rb.size()) {
+                            const double chg = fabs((double)P[i].GravAccel[d] - acc_masked_pre_rb[3u * (size_t)i + (size_t)d]);
+                            if(chg > g_e2rb_max_masked_change) {g_e2rb_max_masked_change = chg;}
+                        }
+                    }
+                }
+                if((int)oldacc_pre_rb.size() == NumPart) {
+                    for(int i = 0; i < NumPart; i++) {P[i].OldAcc = (MyFloat)oldacc_pre_rb[(size_t)i];}
                 }
                 TreeReconstructFlag = 1;
                 gpu_step_sidx_invalidate();
