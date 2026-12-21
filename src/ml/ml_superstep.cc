@@ -2621,11 +2621,11 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         Kokkos::deep_copy(exec, h_out, d_out);
         Kokkos::deep_copy(exec, h_ok, d_ok);
         exec.fence();
-        release_companions();
 
         /* Stage 4.1 gas effective-potential propagation & Strang-split thermodynamics (when gas present):
          * Gas cells orbit in conservative Phi_eff_gas (gravity + radial/vertical hydrostatic pressure)
-         * and evolve u via 2nd-order Strang-split hydro-work + gravity-only COOL_DISK_BETA! */
+         * via the O(1) neural action-angle torus map + secular operator, and evolve u via 2nd-order
+         * Strang-split hydro-work (ss_mp_thermo_3d) + gravity-only COOL_DISK_BETA! */
         std::vector<double> gas_lam_pred;
         if(c->window_has_gas && c->gas_pot_valid) {
             /* Lease ss_mp_thermo_3d if published to predict bounded log-heating rate d(ln u)/dt */
@@ -2710,10 +2710,10 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 MlSsPot3dShells sh_gas = c->mp_gas_state;
                 sh_gas.nn_nonzero = 0;
                 sh_gas.any_nonzero = sh_gas.mp_has_quad;
-                /* Propagate gas orbits in conservative Phi_eff_gas using fast GPU KDK/torus */
-                const double kdk_fac_g = sqrt(2.0 * c->eta_acc * c->eps_soft_kdk);
-                ml_ss_launch_propose_kernel(exec, dg_in, dg_out, dg_ok, ng, /*mode=2 KDK*/ 2, 0,
-                                            window_dt, kdk_fac_g, c->open_gas_sp, sh_gas);
+                /* Mode 1 (Neural): O(1) learned action-angle torus + secular operator on Phi_eff_gas! */
+                ml_ss_launch_neural_propose_kernel(
+                    exec, dg_in, dg_out, dg_ok, ng, 0, window_dt, r_cut_sp, F_max_p,
+                    c->open_gas_sp, sh_gas, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params);
                 Kokkos::deep_copy(exec, hg_out, dg_out);
                 Kokkos::deep_copy(exec, hg_ok, dg_ok);
                 exec.fence();
@@ -2724,6 +2724,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 }
             }
         }
+        release_companions();
 
         MlSsMemberProp *dst = static_cast<MlSsMemberProp *>(scratch_buf);
         c->pending_chord_vel.resize((size_t)n_local * 3u);
@@ -5522,11 +5523,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 
         /* 3. Far-field envelope, aggregate tide, secondary-BH/gas safety, dilation-clock envelope,
          *    & unconditional exterior softening acceleration ceiling (v15 §2.5)! */
-        double loc_min_d = 1.0e30, loc_tide = 0.0, loc_m_ext = 0.0, loc_h_min = 1.0e30;
+        double loc_min_d = 1.0e30, loc_tide = 0.0, loc_m_ext = 0.0, loc_a_ext_sum = 0.0;
         int loc_any_gas = 0, loc_bad_soft = 0, loc_bad_dil = 0, loc_heavy_sec_bh = 0;
         for(int i = 0; i < NumPart; i++) {
-            /* Epoch 3 Mode B is strictly collisionless: veto whenever ANY live gas particle exists
-             * (core OR exterior, since exterior gas receives HydroAccel in kick_functions.h:530). */
             if(P[i].Type == 0 && (double)P[i].Mass > 0.0) {loc_any_gas = 1;}
             const double dil_i = timestep_dilation_factor(i, P);
             double pi_pos[3];
@@ -5549,16 +5548,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     loc_m_ext += (double)P[i].Mass;
                     const double hi = ForceSoftening_KernelRadius(i);
                     if(!(hi > 1.0e-12 && std::isfinite(hi))) {loc_bad_soft = 1;}
-                    else if(hi < loc_h_min) {loc_h_min = hi;}
+                    else {loc_a_ext_sum += 4.0 * All.G * (double)P[i].Mass / (hi * hi);}
                 }
             }
         }
-        double glob_m_ext = 0.0, glob_h_min = 1.0e30;
+        double glob_m_ext = 0.0, glob_a_ext_sum = 0.0;
         int glob_any_gas = 0, glob_bad_soft = 0, glob_bad_dil = 0, glob_heavy_sec_bh = 0;
         MPI_Allreduce(&loc_min_d,        &min_d_ext,        1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_tide,         &a_tide_tot,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_m_ext,        &glob_m_ext,       1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_h_min,        &glob_h_min,       1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_a_ext_sum,    &glob_a_ext_sum,   1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_any_gas,      &glob_any_gas,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_bad_soft,     &glob_bad_soft,    1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_bad_dil,      &glob_bad_dil,     1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
@@ -5566,11 +5565,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* Veto cleanly if a comparable secondary massive BH sits inside the core (breaks single-center potential). */
         if(glob_heavy_sec_bh) {g_ss_ctx.stat_ood_vetoes++; return;}
 
-        /* Unconditional exterior acceleration ceiling: exterior softened tree forces (C_kern=4.0)
-         * plus core monopole outside R_cut (by barrier continuity an exterior particle certified
-         * outside 11 R_cut never enters r < R_cut on the step). */
-        const double a_ext_cap = (glob_h_min < 1.0e20 && glob_h_min > 0.0 && glob_bad_soft == 0)
-                               ? (4.0 * All.G * glob_m_ext / (glob_h_min * glob_h_min)) : 0.0;
+        /* Unconditional exterior acceleration ceiling via exact triangle-inequality sum over
+         * exterior softened forces (sum_j 4*G*m_j/h_j^2, C_kern=4.0) plus core monopole outside R_cut. */
+        const double a_ext_cap = (glob_bad_soft == 0) ? glob_a_ext_sum : 0.0;
         a_cap_glob = a_ext_cap + All.G * m_core / (R_CUT * R_CUT + eps_core * eps_core);
         const double r_bar_sq = (10.0 * R_CUT) * (10.0 * R_CUT) + eps_core * eps_core;
         g_ss_ctx.open_a_rel_cap = a_ext_cap + All.G * (m_core + glob_m_ext) / r_bar_sq;
@@ -5690,22 +5687,27 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     const double dt_phys = (double)ti_step_cut * All.Timebase_interval;
     if(!(dt_phys > 0.0) || !isfinite(dt_phys)) {return;}
 
-    /* Stage 4.1 gas boundary timestep-ratio limiter (|b_ext - b_cut| <= 2 within R_cut + 4*h_max)
-     * & Layer-A swept isolation check R_iso(dt_phys) at admission! */
+    /* Stage 4.1 per-cell gas boundary timestep-ratio limiter (|b_ext - b_cut| <= 2 within R_cut + 4*max(h_core, h_j))
+     * & Layer-A per-cell swept isolation check R_iso_j(dt_phys) at admission!
+     * (Exact 3D pairwise non-contact is further guaranteed on EVERY intermediate step by Layer-B B1/B-iter/B2.) */
     if(All.TotN_gas > 0 && g_ss_ctx.pot_kind == 0) {
-        const double h_max_sum = g_ss_ctx.open_h_core_max + g_ss_ctx.open_h_ext_max;
-        const double r_bnd = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max);
-        const double r_iso = R_CUT + h_max_sum * exp(std::min(20.0, g_ss_ctx.open_gamma_h * dt_phys))
-                           + g_ss_ctx.open_v_shock_cap * dt_phys;
+        const double r_core_env = R_CUT + g_ss_ctx.open_h_core_max;
         int loc_gas_adm_bad = 0, glob_gas_adm_bad = 0;
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
             const double dx = P[i].Pos[0] - x_com[0], dy = P[i].Pos[1] - x_com[1], dz = P[i].Pos[2] - x_com[2];
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
             if(r > R_CUT) {
+                const double h_j  = (double)P[i].KernelRadius;
+                const double gh_j = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
+                const double cs_j = (double)CellP[i].effective_soundspeed();
+                const double vs_j = std::max(4.0 * cs_j, 2.0 * fabs((double)CellP[i].MaxSignalVel));
+                const double h_j_bnd = ml_ss_mp::multi_drift_radius_bound(h_j, gh_j, dt_phys);
+                const double r_bnd_j = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, h_j);
+                const double r_iso_j = r_core_env + h_j_bnd + vs_j * dt_phys;
                 const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
-                if(r <= r_bnd && abs(b_i - b_cut) > 2) {loc_gas_adm_bad = 1; break;}
-                if(r <= r_iso) {loc_gas_adm_bad = 1; break;}
+                if(r <= r_bnd_j && abs(b_i - b_cut) > 2) {loc_gas_adm_bad = 1; break;}
+                if(r <= r_iso_j) {loc_gas_adm_bad = 1; break;}
             }
         }
         MPI_Allreduce(&loc_gas_adm_bad, &glob_gas_adm_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -7430,7 +7432,7 @@ void ml_superstep_finalize(void)
         if(ThisTask == 0) {
             printf("ML_SUPERSTEP summary: mode=%d pot=%d windows=%llu modeb=%llu committed=%llu rejected=%llu "
                    "tier2_int=%llu tier1_ho=%llu ood_veto=%llu retrains=%llu "
-                   "promoted_parts=%llu max_jump_bins=%d train_maxrank_ms=%.2f propose_maxrank_ms=%.2f\n",
+                   "promoted_parts=%llu max_jump_bins=%d baro_rms=%.4f train_maxrank_ms=%.2f propose_maxrank_ms=%.2f\n",
                    g_ss_ctx.mode, g_ss_ctx.pot_kind,
                    (unsigned long long)g_ss_ctx.stat_windows,
                    (unsigned long long)g_ss_ctx.stat_modeb_windows,
@@ -7440,7 +7442,7 @@ void ml_superstep_finalize(void)
                    (unsigned long long)g_ss_ctx.stat_tier1_handoffs,
                    (unsigned long long)g_ss_ctx.stat_ood_vetoes,
                    (unsigned long long)g_ss_ctx.stat_retrains,
-                   tot_prom, g_ss_ctx.stat_max_jump, max_train_ms, max_prop_ms);
+                   tot_prom, g_ss_ctx.stat_max_jump, g_ss_ctx.gas_baroclinic_rms, max_train_ms, max_prop_ms);
             fflush(stdout);
         }
     }
