@@ -2159,6 +2159,10 @@ struct MlSsLiveCtx
     int                      window_has_gas = 0;
     int                      has_gas_core   = 0;
     double                   open_r_mem_max_win = 0.0; /* fixed-origin X_0 multi-drift member bound */
+    double                   open_r_mem_pos_max = 0.0; /* max_m max(r0_m, r1_m) around X_0 */
+    double                   open_h0_mem_max    = 0.0; /* max_m h0_m for exact per-drift exp(0.1*k) cap */
+    int                      open_mem_drift_count = 0; /* exact count of distinct syncs since t_0 */
+    int64_t                  open_last_sync_ti    = 0;
     double                   open_cert_center[3] = {0.0, 0.0, 0.0};
     double                   open_h_core_max = 0.0;
     double                   open_h_ext_max  = 0.0;
@@ -5329,6 +5333,10 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
     };
 
     /* Common center X_cert: fixed X_0 while open; live X_rec(ti_now) at endpoint/recovery */
+    if(g_ss_ctx.window_open && (int64_t)All.Ti_Current > g_ss_ctx.open_last_sync_ti) {
+        g_ss_ctx.open_mem_drift_count++;
+        g_ss_ctx.open_last_sync_ti = (int64_t)All.Ti_Current;
+    }
     const bool use_live_members = is_recovery_exact || (g_ss_ctx.pending_modeb_e2_close != 0);
     const double xc[3] = {
         use_live_members ? g_ss_ctx.x_rec_base[0] : g_ss_ctx.open_cert_center[0],
@@ -5336,8 +5344,20 @@ static ml_ss_mp::CertResult ss_eval_layer_b_separation(bool is_post_density, boo
         use_live_members ? g_ss_ctx.x_rec_base[2] : g_ss_ctx.open_cert_center[2]
     };
 
+    /* Exact provable member support envelope at sync step k = open_mem_drift_count:
+     * Each drift in drift_particle_functions.h:119 multiplies KernelRadius by AT MOST exp(0.3/3) = exp(0.1),
+     * AND satisfies v14 multi_drift_radius_bound -> min(open_r_mem_max_win, R_pos_max + H0_max * exp(0.1 * k))
+     * is BOTH strictly provable (enclosing k=3 -> e^{0.3}*h_0!) AND immune to 1e30 DivVel blow-up! */
+    double r_mem_open_k = g_ss_ctx.open_r_mem_max_win;
+    if(!use_live_members && g_ss_ctx.open_h0_mem_max > 0.0 && g_ss_ctx.open_mem_drift_count <= 200) {
+        const double h_step_cap = std::min((double)All.MaxKernelRadius,
+                                           g_ss_ctx.open_h0_mem_max * exp(0.1 * (double)g_ss_ctx.open_mem_drift_count) * (1.0 + 1.0e-12));
+        const double r_step_cap = g_ss_ctx.open_r_mem_pos_max + h_step_cap;
+        if(r_step_cap < r_mem_open_k) {r_mem_open_k = r_step_cap;}
+    }
+
     /* Build fast O(N_active) trial-radius lookup for post-density rows */
-    double loc_r_mem_max = use_live_members ? 0.0 : g_ss_ctx.open_r_mem_max_win;
+    double loc_r_mem_max = use_live_members ? 0.0 : r_mem_open_k;
     double loc_r_ext_min = 1.0e30;
     if(is_post_density) {
         const size_t n_tr = g_ss_ctx.last_density_act_idx.size();
@@ -6704,10 +6724,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     g_ss_ctx.open_dt_phys  = dt_phys;
     for(int d = 0; d < 3; d++) {g_ss_ctx.open_cert_center[d] = x_com[d];}
     /* Precompute fixed-origin X_0 multi-drift member support envelope ONCE at window open (O(M_local))
-     * using v14's provable aggregate multi-drift bound (including All.MaxKernelRadius fallback when
-     * divergence is uncertified — P0-6)! */
+     * using v14's provable aggregate multi-drift bound AND exact per-drift clamp components (P0-6)! */
+    g_ss_ctx.open_mem_drift_count = 0;
+    g_ss_ctx.open_last_sync_ti    = (int64_t)All.Ti_Current;
     if(g_ss_ctx.window_has_gas) {
-        double loc_rmem_w = 0.0;
+        double loc_env[3] = {0.0, 0.0, 0.0}; /* r_mem_max_win, r_mem_pos_max, h0_mem_max */
         const size_t n_m = g_ss_ctx.member_indices.size();
         for(size_t k = 0; k < n_m; k++) {
             const int i = g_ss_ctx.member_indices[k];
@@ -6728,19 +6749,27 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const double dz1 = g_ss_ctx.open_props_local[k].x1[2] - x_com[2];
                 r1 = sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1);
             }
+            const double r_pos = std::max(r0, r1);
+            const double h0_i  = (double)P[i].KernelRadius;
             const double divv_raw = (double)P[i].Particle_DivVel;
             const bool divv_cert  = std::isfinite(divv_raw) && (P[i].wakeup == 0);
             const double h_bnd = ml_ss_mp::multi_drift_radius_bound(
-                (double)P[i].KernelRadius, std::max(0.0, divv_raw), dt_phys,
+                h0_i, std::max(0.0, divv_raw), dt_phys,
                 (double)All.MaxKernelRadius, divv_cert);
-            const double rm = std::max(r0, r1) + h_bnd;
-            if(rm > loc_rmem_w) {loc_rmem_w = rm;}
+            const double rm = r_pos + h_bnd;
+            if(rm    > loc_env[0]) {loc_env[0] = rm;}
+            if(r_pos > loc_env[1]) {loc_env[1] = r_pos;}
+            if(h0_i  > loc_env[2]) {loc_env[2] = h0_i;}
         }
-        double glob_rmem_w = 0.0;
-        MPI_Allreduce(&loc_rmem_w, &glob_rmem_w, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        g_ss_ctx.open_r_mem_max_win = glob_rmem_w;
+        double glob_env[3] = {0.0, 0.0, 0.0};
+        MPI_Allreduce(loc_env, glob_env, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        g_ss_ctx.open_r_mem_max_win = glob_env[0];
+        g_ss_ctx.open_r_mem_pos_max = glob_env[1];
+        g_ss_ctx.open_h0_mem_max    = glob_env[2];
     } else {
         g_ss_ctx.open_r_mem_max_win = 0.0;
+        g_ss_ctx.open_r_mem_pos_max = 0.0;
+        g_ss_ctx.open_h0_mem_max    = 0.0;
     }
     g_ss_ctx.stat_windows++;
     if(b_cut - glob_min_in_bin > g_ss_ctx.stat_max_jump) {
@@ -7425,6 +7454,11 @@ static void ss_execute_phase_b2_mp_recovery(void)
 void ml_superstep_after_gravity_before_closing_kick(void)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
+    /* Track distinct sync-point drifts while a window is open (exact upper bound on member drifts!) */
+    if(g_ss_ctx.window_open && (int64_t)All.Ti_Current > g_ss_ctx.open_last_sync_ti) {
+        g_ss_ctx.open_mem_drift_count++;
+        g_ss_ctx.open_last_sync_ti = (int64_t)All.Ti_Current;
+    }
     /* EXCLUSIVE BRANCH (b1) FIRST (v14 P0-2): complete pre-gravity recovery pairing immediately
      * after masked compute_grav_accelerations(), returning directly to bypass normal Tier-2! */
     if(g_ss_ctx.pending_pre_grav_recovery_pair) {

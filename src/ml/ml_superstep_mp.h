@@ -426,7 +426,7 @@ static inline bool project_collective_conservation_core(
     (void)x_c0; (void)v_c0; (void)x_c1;
 
     /* Step B: Collective internal L_z closure when axisymmetric (re-zeroing any tiny COM recoil) */
-    double Lz1_after_b = 0.0, Iz1_nonbh = 0.0;
+    double Iz1_nonbh = 0.0;
     if(axisym_z) {
         double loc_l[3] = {0.0, 0.0, 0.0}; /* Lz0, Lz1, Iz1 */
         for(int k = 0; k < n_local; k++) {
@@ -443,7 +443,6 @@ static inline bool project_collective_conservation_core(
         MPI_Allreduce(loc_l, glob_l, 3, MPI_DOUBLE, MPI_SUM, comm);
         const double Lz0 = glob_l[0], Lz1 = glob_l[1], Iz1 = glob_l[2];
         Iz1_nonbh = Iz1;
-        Lz1_after_b = Lz1;
         if(Iz1 > 1.0e-20 && fabs(Lz0) > 1.0e-20) {
             if(fabs(Lz1 - Lz0) / (fabs(Lz0) + 1.0e-30) > 0.05) {return false;}
             const double d_om = (Lz0 - Lz1) / Iz1;
@@ -465,7 +464,6 @@ static inline bool project_collective_conservation_core(
             for(int k = 0; k < n_local; k++) {
                 for(int d = 0; d < 3; d++) {v1[k][d] += dv2[d];}
             }
-            Lz1_after_b = Lz0;
         }
     }
 
@@ -575,7 +573,6 @@ static inline bool project_collective_conservation_core(
             }
         }
     }
-    (void)Lz1_after_b;
     return project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E_scale, comm);
 }
 
