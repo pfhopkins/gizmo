@@ -56,6 +56,8 @@
 # --------------------------------------- Options to explicitly control the mesh motion (for use with the MFV or grid solvers): only set for non-standard behavior
 #HYDRO_FIX_MESH_MOTION=0        # mesh with arbitrarily-defined mesh-generating velocities: (0=non-moving, 1=fixed-v [set in ICs] cartesian, 2=fixed-v [ICs] cylindrical, 3=fixed-v [ICs] spherical, 4=analytic function, 5=smoothed-Lagrangian, 6=glass-generating, 7=fully-Lagrangian)
 #HYDRO_GENERATE_TARGET_MESH     # use for IC generation (can be used with -any- hydro method: MFM/MFV/SPH/grid): this allows you to specify in the functions 'return_user_desired_target_density' and 'return_user_desired_target_pressure' (in eos.c) the desired initial density/pressure profile, and the code will try to evolve towards this.
+#HYDRO_DIFFERENTIABLE           # enable Kokkos C++20 forward-tangent & reverse-mode adjoint differentiation through Hydro, Ideal MHD (HLLD+Dedner+Powell), Periodic FFT Self-Gravity (implicit adjoint), Softened N-Body Gravity, and Shepard Mechanical+Thermal Stellar Feedback with Revolve binomial checkpointing. Forces FORCE_EQUAL_TIMESTEPS and disables discrete particle merge/split (incompatible with SPH).
+#HYDRO_DIFFERENTIABLE_SERVE     # run GIZMO in interactive binary rollout server mode (stdin/stdout protocol: forward/adjoint/tangent/cfl/geometry/memory/quit) for external Python/JAX/PyTorch optimizers. Requires HYDRO_DIFFERENTIABLE.
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- SPH methods (enable one of these flags to use SPH):
 #HYDRO_PRESSURE_SPH             # solve hydro using SPH with the 'pressure-sph' formulation ('P-SPH')

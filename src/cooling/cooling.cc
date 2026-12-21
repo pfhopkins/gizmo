@@ -1046,6 +1046,9 @@ void cooling_parent_routine(void)
     /* Step 1: Determine indices of active gas particles eligible for cooling. */
     std::vector<int> cool_indices;
     const size_t n_act_all = ActiveParticleList.size();
+#ifdef HYDRO_DIFFERENTIABLE
+    gizmo_diff_cooling_hook((int)n_act_all, All.TimeStep);
+#endif
     int N_active = 0;
     int cool_map_on_device = 0;
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY) && !defined(GALSF_FB_TURNOFF_COOLING)

@@ -269,6 +269,9 @@ void compute_additional_forces_for_all_particles(void)
 #ifdef BOX_SHEARING
     shearing_sheet_coriolis_boris(); /* last: it needs every other acceleration */
 #endif
+#ifdef HYDRO_DIFFERENTIABLE
+    gizmo_diff_record_step_hook(All.TimeStep);
+#endif
 }
 
 

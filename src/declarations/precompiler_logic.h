@@ -2541,3 +2541,22 @@
 #elif defined(CHEMISTRYNETWORK) || defined(SGCHEM_PRIMORDIAL_HELIUM)
 #error "CHEMISTRYNETWORK and SGCHEM_PRIMORDIAL_HELIUM are options of SGCHEM, which is not set"
 #endif
+
+/* Differentiable Hydro + Ideal MHD + Self-Gravity + Feedback module (hydro/differentiable_hydro_mhd.h).
+ * Enforces synchronous global timesteps (FORCE_EQUAL_TIMESTEPS) because GIZMO's power-of-2 individual
+ * TimeBins and asynchronous wakeups are piecewise-constant/discontinuous w.r.t. U, and disables discrete
+ * particle merge/split (which changes particle count non-differentiably). */
+#if defined(HYDRO_DIFFERENTIABLE_SERVE) && !defined(HYDRO_DIFFERENTIABLE)
+#error "HYDRO_DIFFERENTIABLE_SERVE requires HYDRO_DIFFERENTIABLE"
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+#if defined(HYDRO_PRESSURE_SPH) || defined(HYDRO_DENSITY_SPH)
+#error "HYDRO_DIFFERENTIABLE supports finite-volume solvers (MFM/MFV/Regular Grid) only; incompatible with SPH"
+#endif
+#ifndef FORCE_EQUAL_TIMESTEPS
+#define FORCE_EQUAL_TIMESTEPS
+#endif
+#ifdef MERGE_SPLIT_HARDCODE_MIN_MASS
+#error "HYDRO_DIFFERENTIABLE is incompatible with discrete particle merging/splitting (MERGE_SPLIT_HARDCODE_MIN_MASS)"
+#endif
+#endif

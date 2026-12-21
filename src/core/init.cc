@@ -1536,6 +1536,9 @@ void init(void)
 
     /* Prefetch live particle/cell ranges to device HBM after all common host init loops. */
     gpu_particles_arena_prefetch_to_device();
+#ifdef HYDRO_DIFFERENTIABLE
+    gizmo_diff_init();
+#endif
 }
 
 

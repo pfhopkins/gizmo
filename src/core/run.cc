@@ -280,6 +280,11 @@ void run(void)
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
     eos_limits_emit(1); /* what startup needed, before any step */
 #endif
+#ifdef HYDRO_DIFFERENTIABLE_SERVE
+    gizmo_diff_serve_loop();
+    gizmo_diff_finalize();
+    return;
+#endif
 
     while(1)			/* main timestep iteration loop */
     {
@@ -297,6 +302,9 @@ void run(void)
 #endif
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
             if(All.Ti_lastoutput != All.Ti_Current) {savepositions(All.SnapshotFileCount++);} /* make a snapshot at the final time in case none has produced at this time; this will be overwritten if All.TimeMax is increased and the run is continued */
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_finalize();
+#endif
             break;
         }
 

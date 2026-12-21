@@ -849,6 +849,17 @@ struct global_data_all_processes
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_global_fields.h"
 #endif
+#ifdef HYDRO_DIFFERENTIABLE
+  int    DiffLimiterMode;        /*!< 0=1st-order, 1=C^1 squared van-Albada (default), 2=exact piecewise MC */
+  int    DiffDtMode;             /*!< 0=Fixed, 1=AdaptiveStopGrad, 2=AdaptiveDiff */
+  int    DiffRevolveSnapshots;   /*!< Revolve binomial checkpoint slot count (0=full tape) */
+  int    DiffGridNx;             /*!< Cartesian rollout grid Nx (serve mode) */
+  int    DiffGridNy;             /*!< Cartesian rollout grid Ny (serve mode) */
+  int    DiffGridNz;             /*!< Cartesian rollout grid Nz (serve mode) */
+  int    DiffRolloutSteps;       /*!< Fixed/max steps per rollout (serve mode) */
+  double DiffSmoothRiemannEps;   /*!< >0 enables C^inf sigmoid-blended Riemann fan (0=exact production HLLC/HLLD) */
+  double DiffSmoothCflBeta;      /*!< >0 enables smooth log-sum-exp CFL rate under AdaptiveDiff */
+#endif
 };
 
 #endif /* GLOBAL_DATA_ALL_STRUCT_H */
