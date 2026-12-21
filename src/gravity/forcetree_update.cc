@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <cstdint>
 #include <algorithm>
+#include <new>
 #include <vector>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -207,11 +209,13 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef _OPENMP
     if(threaded) {max_t = omp_get_max_threads(); if(max_t < 1) {max_t = 1;}}
 #endif
+    const int grav_host_active = grav_host_tree_is_active();
     std::vector<std::vector<int>> thr_sync;
     int sync_oom = 0;
-    if(hv) {
+    if(hv || grav_host_active) {
         try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
     }
+    const int init_sync_oom = sync_oom;
 #ifdef _OPENMP
 #pragma omp parallel if(threaded) num_threads(max_t)
 #endif
@@ -220,7 +224,7 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
 #ifdef _OPENMP
         if(threaded) {tid = omp_get_thread_num();}
 #endif
-        std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+        std::vector<int> *loc_sync = ((hv || grav_host_active) && !init_sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, chunk)
 #endif
@@ -266,8 +270,9 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
                 __atomic_store_n(&Extnodes[no].Ti_lastkicked, ti_now, __ATOMIC_RELAXED);
                 if(loc_sync && !__atomic_load_n(&sync_oom, __ATOMIC_RELAXED)) {
                     const int off = no - hbase;
-                    if(hnodes && off >= 0 && off < hnum &&
-                       ((double) node_vmax > hnodes[off].vmax || (hnodes[off].bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u)) {
+                    const bool need_mb = (hnodes && off >= 0 && off < hnum &&
+                        ((double) node_vmax > hnodes[off].vmax || (hnodes[off].bitflags & (1u << BITFLAG_NODEHASBEENKICKED)) == 0u));
+                    if(grav_host_active || need_mb) {
                         try { loc_sync->push_back(no); }
                         catch(const std::bad_alloc &) { __atomic_store_n(&sync_oom, 1, __ATOMIC_RELAXED); }
                     }
@@ -288,9 +293,9 @@ static void force_update_tree_local_host_omp(int domain_list_cap)
         }
     }
     if(DomainNumChanged > domain_list_cap) {DomainNumChanged = domain_list_cap;}
-    if(hv) {
+    if(hv || grav_host_active) {
         if(sync_oom) {
-            mode_b_host_tree_invalidate();
+            mode_b_host_tree_invalidate(false);
         } else {
             for(size_t t = 0; t < thr_sync.size(); t++) {
                 if(!thr_sync[t].empty()) {
@@ -886,6 +891,43 @@ static double node_length_to_hold(int no, int i)
     return 2. * DMAX(ax, DMAX(ay, az));
 }
 
+/* Top leaf `no` takes the node bound on every rank's copy from the next flush to the next build (the source-reach map). */
+static inline void list_pending_placed_topnode(int no)
+{
+    pending_topnodes_ensure(); list_pending_topnode(no);
+    const int t = no - All.TreeNodeIndexBase;
+    if(g_pending_topnode_placed && t >= 0 && t < g_pending_topnode_cap) {g_pending_topnode_placed[t] = 1;}
+}
+
+void gravity_note_retyped(int i)
+{
+    if(i < 0 || i >= All.TreeParticleSlots || !force_tree_is_allocated() || !Father || !Nodes || !Extnodes) {return;}
+    const int type = (int) P[i].Type;
+    if(type < 0 || type >= 6) {return;}
+    const MyFloat rad = (P[i].Mass > 0) ? (MyFloat) force_hmax_per_type_particle_radius(i) : (MyFloat) 0;
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+    const int scalar_eligible = (P[i].Mass > 0);
+    const MyFloat scalar_rad = scalar_eligible ? (MyFloat) DMIN(type == 0 ? P[i].KernelRadius : P[i].AGS_KernelRadius, All.MaxKernelRadius) : (MyFloat) 0;
+#else
+    const int scalar_eligible = (P[i].Mass > 0 && type == 0);
+    const MyFloat scalar_rad = scalar_eligible ? (MyFloat) DMIN(P[i].KernelRadius, All.MaxKernelRadius) : (MyFloat) 0;
+#endif
+    int any_changed = 0, top_leaf_listed = 0;
+    for(int no = Father[i]; no >= 0; no = Nodes[no].u.d.father)
+    {
+        int node_changed = 0;
+        if(Extnodes[no].hmax_per_type[type] < rad) {Extnodes[no].hmax_per_type[type] = rad; node_changed = 1;}
+        if(scalar_eligible && Extnodes[no].hmax < scalar_rad) {Extnodes[no].hmax = scalar_rad; node_changed = 1;}
+        if(node_changed) {mode_b_host_tree_sync_node(no); any_changed = 1;}
+        if(!top_leaf_listed && (Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)))
+        {
+            top_leaf_listed = 1;
+            list_pending_placed_topnode(no);
+        }
+    }
+    if(any_changed) {mode_b_tree_note_bound_change();}
+}
+
 void gravity_note_set_positions(const int *idx, int n)
 {
     if(n <= 0 || !idx || !force_tree_is_allocated() || !Father || !Nodes) {return;}
@@ -904,9 +946,7 @@ void gravity_note_set_positions(const int *idx, int n)
             if(!top_leaf_listed && (Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)))
             {
                 top_leaf_listed = 1;
-                pending_topnodes_ensure(); list_pending_topnode(no);
-                const int t = no - All.TreeNodeIndexBase;
-                if(g_pending_topnode_placed && t >= 0 && t < g_pending_topnode_cap) {g_pending_topnode_placed[t] = 1;}
+                list_pending_placed_topnode(no);
             }
             const double need = node_length_to_hold(no, i);
             if(Nodes[no].len >= need) {continue;}
@@ -947,11 +987,12 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
         if(hv) {
             try { thr_sync.resize((size_t) max_t); } catch(const std::bad_alloc &) { sync_oom = 1; }
         }
+        const int init_sync_oom = sync_oom;
         int bad_rate = 0, any_changed = 0;
         #pragma omp parallel num_threads(max_t) reduction(|:bad_rate,any_changed)
         {
             const int tid = omp_get_thread_num();
-            std::vector<int> *loc_sync = (hv && !sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
+            std::vector<int> *loc_sync = (hv && !init_sync_oom && tid < (int) thr_sync.size()) ? &thr_sync[(size_t) tid] : nullptr;
             #pragma omp for schedule(static)
             for(int k = 0; k < n; k++)
             {
@@ -991,7 +1032,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
         }
         if(hv && any_changed) {
             if(sync_oom) {
-                mode_b_host_tree_invalidate();
+                mode_b_host_tree_invalidate(false);
             } else {
                 for(size_t t = 0; t < thr_sync.size(); t++) {
                     if(!thr_sync[t].empty()) {
@@ -1068,6 +1109,7 @@ void gravity_flush_pending_motion_bounds(void)
         g_mb_heap_ready_all = 1;
     }
     struct NodeBound {int node; int placed; MyFloat vmax; MyFloat cover; /* gravity_note_set_positions */
+        MyFloat hmax; MyFloat hmax_per_type[6]; /* gravity_note_retyped */
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
         MyFloat divVmax;   /* gravity_note_radius_growth_rates */
 #endif
@@ -1123,10 +1165,13 @@ void gravity_flush_pending_motion_bounds(void)
         struct NodeBound *all = (struct NodeBound *) mymalloc("mb_all", (size_t)total * sizeof(struct NodeBound));
         for(int k = 0; k < n_local; k++)
         {
-            loc[k].node = g_pending_topnode_list[k]; loc[k].placed = (int) g_pending_topnode_placed[g_pending_topnode_list[k] - All.TreeNodeIndexBase]; loc[k].vmax = Extnodes[g_pending_topnode_list[k]].vmax;
-            loc[k].cover = g_pending_topnode_cover[g_pending_topnode_list[k] - All.TreeNodeIndexBase];
+            const int lno = g_pending_topnode_list[k];
+            loc[k].node = lno; loc[k].placed = (int) g_pending_topnode_placed[lno - All.TreeNodeIndexBase]; loc[k].vmax = Extnodes[lno].vmax;
+            loc[k].cover = g_pending_topnode_cover[lno - All.TreeNodeIndexBase];
+            loc[k].hmax = Extnodes[lno].hmax;
+            for(int b = 0; b < 6; b++) {loc[k].hmax_per_type[b] = Extnodes[lno].hmax_per_type[b];}
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-            loc[k].divVmax = Extnodes[g_pending_topnode_list[k]].divVmax;
+            loc[k].divVmax = Extnodes[lno].divVmax;
 #endif
         }
         offsets[0] = 0;
@@ -1145,17 +1190,27 @@ void gravity_flush_pending_motion_bounds(void)
             /* the same centre on every rank, so the length that holds the placed particle holds it in this copy too */
             if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len); mode_b_host_tree_sync_node(no); any_changed = 1;}
             const MyFloat vmax = all[r].vmax;
+            const int check_hmax = all[r].placed;
             while(no >= 0)
             {
+                int raised_hmax = 0;
+                if(check_hmax)
+                {
+                    if(Extnodes[no].hmax < all[r].hmax) {Extnodes[no].hmax = all[r].hmax; raised_hmax = 1;}
+                    for(int b = 0; b < 6; b++)
+                    {
+                        if(Extnodes[no].hmax_per_type[b] < all[r].hmax_per_type[b]) {Extnodes[no].hmax_per_type[b] = all[r].hmax_per_type[b]; raised_hmax = 1;}
+                    }
+                    if(raised_hmax) {mode_b_host_tree_sync_node(no); any_changed = 1;}
+                }
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
                 const int vmax_bounded = (Extnodes[no].vmax >= vmax), divv_bounded = (Extnodes[no].divVmax >= all[r].divVmax);
-                if(vmax_bounded && divv_bounded) {break;}
+                if(vmax_bounded && divv_bounded && !raised_hmax) {break;}
                 if(!vmax_bounded) {raise_node_motion_bound(no, vmax); any_changed = 1;}
                 if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax; mode_b_host_tree_sync_node(no); any_changed = 1;}
 #else
-                if(Extnodes[no].vmax >= vmax) {break;}
-                raise_node_motion_bound(no, vmax);
-                any_changed = 1;
+                if(Extnodes[no].vmax >= vmax && !raised_hmax) {break;}
+                if(Extnodes[no].vmax < vmax) {raise_node_motion_bound(no, vmax); any_changed = 1;}
 #endif
                 no = Nodes[no].u.d.father;
             }
@@ -1498,6 +1553,28 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
    * ADAPTIVE_GRAVSOFT_FORALL ones. Scalar Extnodes[no].hmax retains its legacy
    * semantics; it is only grown for the AGS-tracked path below. */
   const int n_act_hmax = (int) ActiveParticleList.size();
+  if(n_act_hmax == 0) {
+      *topleaf_map_out = &mode_b_topleaf_map_current();
+      return;
+  }
+  /* With a lazy host tree, keep the two ancestor walks on the host and fetch
+   * the radii + divVel in one pass over the HBM particles (down to n >= 64 on
+   * device-resident storage so tiny/medium steps avoid C2C reads of Particle_DivVel). */
+  std::unique_ptr<GpuHmaxParticle[]> staged_particles;
+  const GpuHmaxParticle *particles = nullptr;
+  const bool hbm_default_hmax =
+      (All.GPUParticleLoopOffloadMinCount < 0 && All.GPUElementOffloadMinCount < 0 && n_act_hmax >= 1024);
+  const bool want_hmax_gather =
+      gpu_domain_takes(n_act_hmax) ||
+      (gizmo_particle_storage_is_device_resident() && !gizmo_gpu_is_host_backend() && hbm_default_hmax);
+  if(want_hmax_gather)
+    {
+      staged_particles.reset(new(std::nothrow) GpuHmaxParticle[n_act_hmax]);
+      if(staged_particles && gpu_hmax_gather_particles(staged_particles.get(), n_act_hmax))
+        {particles = staged_particles.get();}
+    }
+  int shadow_n = 0;
+  const auto *walk_shadow = particles ? nullptr : host_walk_shadow_ptr(&shadow_n);
   const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
   const int *hfath = (hv && hv->father) ? hv->father : Father;
   const ModeBHostNode *hnodes = (hv && hv->nodes) ? hv->nodes : nullptr;
@@ -1511,7 +1588,8 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   for (int idx = 0; idx < n_act_hmax; idx++)
   {
     const int i = ActiveParticleList[idx];
-    if(P[i].Mass > 0)
+    const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, i);
+    if(particles ? particles[idx].type >= 0 : (leaf ? leaf->Mass : P[i].Mass) > 0)
       {
         int pno = hfath[i];
         while(pno >= 0)
@@ -1542,6 +1620,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   if(hv) {
       try { hmax_thr_sync.resize((size_t) hmax_max_t); } catch(const std::bad_alloc &) { hmax_sync_oom = 1; }
   }
+  const int init_hmax_oom = hmax_sync_oom;
 #ifdef _OPENMP
 #pragma omp parallel if(hmax_thr) num_threads(hmax_max_t)
 #endif
@@ -1550,40 +1629,70 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
 #ifdef _OPENMP
     if(hmax_thr) {tid = omp_get_thread_num();}
 #endif
-    std::vector<int> *loc_sync = (hv && !hmax_sync_oom && tid < (int) hmax_thr_sync.size()) ? &hmax_thr_sync[(size_t) tid] : nullptr;
+    std::vector<int> *loc_sync = (hv && !init_hmax_oom && tid < (int) hmax_thr_sync.size()) ? &hmax_thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, hmax_chunk)
 #endif
     for (int idx = 0; idx < n_act_hmax; idx++)
     {
       int i = ActiveParticleList[idx];
-      if(P[i].Mass > 0)
+      const auto *leaf = host_walk_shadow_mode_b_leaf(walk_shadow, shadow_n, i, MODE_B_RADIUS_ALL_SOURCES);
+      if(particles ? particles[idx].type >= 0 : (leaf ? leaf->Mass : P[i].Mass) > 0)
         {
           int no = hfath[i];
-          double divVel = particle_radius_growth_rate(i, P);
 
           /* Mode B per-type band: conservative across every leaf-policy-selectable
            * source. Helper covers KernelRadius / ForceSoftening / AGS_KernelRadius
            * (when defined) uniformly per type. */
-          int per_type_band = (int)P[i].Type;
-          double per_type_htmp = force_hmax_per_type_particle_radius(i);
+          const int per_type_band = particles ? particles[idx].type : (leaf ? leaf->Type : (int)P[i].Type);
+          const double max_radius = All.MaxKernelRadius;
+          double per_type_htmp;
+          if(particles) {per_type_htmp = particles[idx].radius;}
+          else if(leaf) {
+              double kr = leaf->KernelRadius;
+              if(kr > max_radius) {kr = max_radius;}
+              double ags = 0;
+#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+              ags = leaf->AgsKernelRadius;
+              if(ags > max_radius) {ags = max_radius;}
+#endif
+              per_type_htmp = nlr_symmetric_radius_from_fields(per_type_band, kr, ags, leaf->Softening,
+                                                              MODE_B_RADIUS_ALL_SOURCES);
+          } else {per_type_htmp = force_hmax_per_type_particle_radius(i);}
 
           /* Scalar `hmax` eligibility (legacy semantics): non-AGS-FORALL builds -> gas only;
            * AGS-FORALL builds -> any Mass>0 type. */
 #if defined(ADAPTIVE_GRAVSOFT_FORALL)
           const int scalar_eligible = 1;
 #else
-          const int scalar_eligible = (P[i].Type == 0);
+          const int scalar_eligible = (per_type_band == 0);
 #endif
-          const int divv_eligible = particle_radius_drifts_with_divergence_P(i, P);
+          bool divv_eligible;
+          if(particles) {divv_eligible = particles[idx].growth_eligible;}
+          else if(leaf) {
+              /* The AGS softening flag records ags_density_solves_for_P. Gas and grains
+               * also drift their kernel radii, independently of the AGS solve. */
+              divv_eligible = per_type_band == 0 || (leaf->Flags & HOST_WALK_SHADOW_FLAG_FORCE_SOFT_MISMATCH);
+#ifdef GRAIN_FLUID
+              divv_eligible = divv_eligible || ((1u << per_type_band) & GRAIN_PTYPES);
+#endif
+          } else {divv_eligible = particle_radius_drifts_with_divergence_P(i, P);}
+          const double divVel = divv_eligible
+              ? (particles ? particles[idx].growth : particle_radius_growth_rate(i, P)) : 0.;
 
+          double htmp = 0;
+          if(particles) {htmp = particles[idx].scalar_radius;}
+          else if(scalar_eligible)
+            {
 #if defined(ADAPTIVE_GRAVSOFT_FORALL)
-          double kernrad_temp = P[i].AGS_KernelRadius;
-          if(P[i].Type == 0) {kernrad_temp = P[i].KernelRadius;}
-          const double htmp = DMIN(kernrad_temp, All.MaxKernelRadius);
+              const double radius = per_type_band == 0
+                  ? (leaf ? leaf->KernelRadius : (double)P[i].KernelRadius)
+                  : (leaf ? leaf->AgsKernelRadius : P[i].AGS_KernelRadius);
 #else
-          const double htmp = (P[i].Type == 0) ? DMIN(P[i].KernelRadius, All.MaxKernelRadius) : 0.0;
+              const double radius = leaf ? leaf->KernelRadius : (double)P[i].KernelRadius;
 #endif
+              htmp = DMIN(radius, max_radius);
+            }
           if(hnodes && no >= 0) {
               const int off0 = no - hbase;
               if(off0 >= 0 && off0 < hnum) {
@@ -1665,11 +1774,11 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   }
   if(hv) {
       if(hmax_sync_oom) {
-          mode_b_host_tree_invalidate();
+          mode_b_host_tree_invalidate(false);
       } else {
           for(size_t t = 0; t < hmax_thr_sync.size(); t++) {
               if(!hmax_thr_sync[t].empty()) {
-                  mode_b_host_tree_sync_nodes(hmax_thr_sync[t].data(), (int) hmax_thr_sync[t].size());
+                  mode_b_host_tree_sync_nodes(hmax_thr_sync[t].data(), (int) hmax_thr_sync[t].size(), false);
               }
           }
       }
@@ -1685,11 +1794,17 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
   const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();   /* also brings the source-reach map to now */
   *topleaf_map_out = &topleaf_map;
   const int test_members = source_reach_map_tests_members();
-  std::vector<struct gpu_hmax_reach_record> records(test_members ? ActiveParticleList.size() : 0);
+  std::vector<struct gpu_hmax_reach_record> records;
+  if(test_members)
+  {
+    try {records.resize(ActiveParticleList.size());}
+    catch(const std::bad_alloc &) {return 1;}
+  }
   if(gpu_force_update_hmax_local(test_members ? records.data() : NULL) != 0) {return 1;}
   const long long n_records = (long long) records.size();
   const int record_chunk = gizmo_omp_particle_chunk(n_records);
-  #pragma omp parallel for schedule(dynamic, record_chunk)
+  if(n_records == 0) {return 0;}
+  #pragma omp parallel for schedule(dynamic, record_chunk) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_records))
   for(long long idx = 0; idx < n_records; idx++)
   {
     const struct gpu_hmax_reach_record &r = records[idx];
@@ -1710,11 +1825,22 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
 }
 
 /* Where the local part runs: on the device unless the build has none or the coming step is below the size the device
- * update is worth (TreeUpdateHostBelowActive, as for the tree update). */
+ * update is worth (TreeUpdateHostBelowActive, or GPU_OFFLOAD_PARTICLE_LOOP when HBM-in-place particles decouple
+ * hmaxupdate from the host-tree INT_MAX default). */
 static int force_update_hmax_on_device(void)
 {
   if(!gpu_force_update_hmax_available()) {return 0;}
-  return !(All.TreeUpdateHostBelowActive > 0 && (long long) ActiveParticleList.size() < All.TreeUpdateHostBelowActive);
+  const long long n_act = (long long) ActiveParticleList.size();
+  if(n_act == 0) {return 0;}
+#if !(defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE)
+  /* Avoid preparing the device reach records for a lazy tree the device path cannot raise. */
+  if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {return 0;}
+  if(gizmo_particle_storage_device_reads_in_place() && g_tree_update_host_below_default_intmax && All.TreeUpdateHostBelowActive == INT_MAX)
+  {
+    return gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, n_act) ? 1 : 0;
+  }
+#endif
+  return !(All.TreeUpdateHostBelowActive > 0 && n_act < All.TreeUpdateHostBelowActive);
 }
 
 /*! This function updates the hmax-values in tree nodes that hold gas cells. These values are needed to find all neighbors in the
@@ -1818,6 +1944,7 @@ void force_update_hmax(void)
       if(hv_rem) {
           try { rem_thr_sync.resize((size_t) rem_max_t); } catch(const std::bad_alloc &) { rem_sync_oom = 1; }
       }
+      const int init_rem_oom = rem_sync_oom;
 #ifdef _OPENMP
 #pragma omp parallel if(rem_thr) num_threads(rem_max_t)
 #endif
@@ -1826,7 +1953,7 @@ void force_update_hmax(void)
 #ifdef _OPENMP
         if(rem_thr) {tid = omp_get_thread_num();}
 #endif
-        std::vector<int> *loc_sync = (hv_rem && !rem_sync_oom && tid < (int) rem_thr_sync.size()) ? &rem_thr_sync[(size_t) tid] : nullptr;
+        std::vector<int> *loc_sync = (hv_rem && !init_rem_oom && tid < (int) rem_thr_sync.size()) ? &rem_thr_sync[(size_t) tid] : nullptr;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 64)
 #endif
@@ -1860,11 +1987,11 @@ void force_update_hmax(void)
       }
       if(hv_rem) {
           if(rem_sync_oom) {
-              mode_b_host_tree_invalidate();
+              mode_b_host_tree_invalidate(false);
           } else {
               for(size_t t = 0; t < rem_thr_sync.size(); t++) {
                   if(!rem_thr_sync[t].empty()) {
-                      mode_b_host_tree_sync_nodes(rem_thr_sync[t].data(), (int) rem_thr_sync[t].size());
+                      mode_b_host_tree_sync_nodes(rem_thr_sync[t].data(), (int) rem_thr_sync[t].size(), false);
                   }
               }
           }

@@ -265,7 +265,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                          * Multi-type non-runner callers (twopoint with 0xFF)
                          * pass cached_idx=NULL → build local SIDX → policy
                          * doesn't matter for caching. */
-                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT);
+                        mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT,
+                        bool raw_query_kernel_radius = false);
 
 /* Free the list's three arrays and clear them.  Safe on a list that was never
    built, or built empty.  The spatial index is not the list's to free. */
@@ -291,23 +292,63 @@ extern gpu_neighbor_list_t gizmo_sym_neighbor_list_device;
 void gpu_ngb_copy_neighbors_to_host(const gpu_neighbor_list_t *gnl, int *host_dest);
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-/* Shared host/device HII eligibility predicate (single source of truth for
- * radfb_local.cc and GPU candidate pre-filtering). */
+/* Round the three squares and sum in the same order on both backends.
+ * Packed distances are reused by the host at the exact ionization radius. */
 static KOKKOS_INLINE_FUNCTION
-int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
-                                             const struct particle_data *pp,
-                                             const struct gas_cell_data *cell)
+double hii_distance_squared(const Vec3<double>& dr)
 {
-    if(pp[j].Type != 0 || pp[j].Mass <= 0) {return 0;}
-#ifdef HYDRO_MULTIFLUID_DM
-    if(pp[j].FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    KOKKOS_IF_ON_DEVICE((
+        const double x2 = __dmul_rn(dr[0], dr[0]);
+        const double y2 = __dmul_rn(dr[1], dr[1]);
+        const double z2 = __dmul_rn(dr[2], dr[2]);
+        return __dadd_rn(__dadd_rn(x2, y2), z2);
+    ))
+    KOKKOS_IF_ON_HOST((
 #endif
-    if(cell[j].DelayTimeHII > 0) {return 0;}
-#if !defined(CHIMES_HII_REGIONS)
-    const double u = (cell[j].InternalEnergy < cell[j].InternalEnergyPred)
-                         ? cell[j].InternalEnergy : cell[j].InternalEnergyPred;
+        const volatile double x2 = dr[0] * dr[0];
+        const volatile double y2 = dr[1] * dr[1];
+        const volatile double z2 = dr[2] * dr[2];
+        const volatile double xy2 = x2 + y2;
+        return xy2 + z2;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    ))
+#endif
+}
+
+struct HIIHostCandData {
+    Vec3<MyDouble> Pos;
+    decltype(particle_data::Mass) Mass;
+    decltype(gas_cell_data::Density) Density;
+    decltype(gas_cell_data::DelayTimeHII) DelayTimeHII;
+    decltype(particle_data::Type) Type;
+#ifdef HYDRO_MULTIFLUID_DM
+    decltype(particle_data::FluidType) FluidType;
+#endif
+#ifndef CHIMES_HII_REGIONS
+    decltype(gas_cell_data::InternalEnergy) InternalEnergy;
+    decltype(gas_cell_data::InternalEnergyPred) InternalEnergyPred;
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-    if((cell[j].Ne > 0.8) || (u > 50. * uion)) {return 0;}
+    decltype(gas_cell_data::Ne) Ne;
+#endif
+#endif
+};
+
+/* Shared by canonical particles, the GPU prefilter and the host mirror. */
+template<typename Particle, typename Cell>
+static KOKKOS_INLINE_FUNCTION
+int hii_candidate_is_eligible(double uion, const Particle& p, const Cell& cell, double mass)
+{
+    if(p.Type != 0 || mass <= 0) {return 0;}
+#ifdef HYDRO_MULTIFLUID_DM
+    if(p.FluidType == FLUID_DM) {return 0;} /* skip dark-fluid neighbors */
+#endif
+    if(cell.DelayTimeHII > 0) {return 0;}
+#if !defined(CHIMES_HII_REGIONS)
+    const double u = (cell.InternalEnergy < cell.InternalEnergyPred)
+                         ? cell.InternalEnergy : cell.InternalEnergyPred;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    if((cell.Ne > 0.8) || (u > 50. * uion)) {return 0;}
 #else
     if(u > uion) {return 0;}
 #endif
@@ -315,17 +356,45 @@ int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
     return 1;
 }
 
+static KOKKOS_INLINE_FUNCTION
+int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
+                                             const struct particle_data *pp,
+                                             const struct gas_cell_data *cell,
+                                             double mass)
+{
+    return pp[j].Type == 0 && hii_candidate_is_eligible(uion, pp[j], cell[j], mass);
+}
+
+static KOKKOS_INLINE_FUNCTION
+int hii_cell_is_eligible_and_un_ionized_impl(int j, double uion,
+                                             const struct particle_data *pp,
+                                             const struct gas_cell_data *cell)
+{
+    return hii_cell_is_eligible_and_un_ionized_impl(j, uion, pp, cell, pp[j].Mass);
+}
+
+/* Borrows the HII pinned buffer until the next gather, trim, or release. */
+HIIHostCandData *gpu_ngb_gather_hii_host_candidates(const int *indices, int n);
+
+struct gpu_hii_cand_t {
+    double r2;
+    double rho;
+    double mass;
+    int j;
+    int pad;
+};
+static_assert(sizeof(gpu_hii_cand_t) == 32, "HII candidate transfer layout");
+
 struct gpu_hii_filtered_cands_t {
-    int64_t *offsets;    /* host [num_src + 1] */
-    int     *cands;      /* host [total_cands] */
-    int64_t  total_cands;
+    int64_t        *offsets;    /* host [num_src + 1] */
+    gpu_hii_cand_t *cands;      /* host [total_cands], exact r2 <= R_for_NL^2 */
+    signed char    *row_status; /* host [num_src]: 1=ready/sorted, 0=needs host sort, -1=density tie fallback */
+    int64_t         total_cands;
+    int             borrowed_pool;
 };
 
-/* GPU pre-filter for HII_heating_singledomain: keeps only local gas cells
- * passing hii_cell_is_eligible_and_un_ionized_impl and conservative r2 <=
- * rmax^2 * (1 + 1e-12), preserving original per-source walk order and copying
- * only surviving candidate indices to host. Returns 1 if filtered on device,
- * 0 if declined (caller falls back to raw host copy). */
+/* Returns 1 for a device-filtered list of local, initially eligible gas cells.
+ * The host applies its final radius cutoff. A return of 0 leaves the original CSR usable. */
 int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                                   const struct particle_data *P_shared,
                                   const struct gas_cell_data *CellP_shared,
@@ -336,6 +405,7 @@ int gpu_ngb_filter_hii_candidates(const gpu_neighbor_list_t *gnl,
                                   double uion,
                                   gpu_hii_filtered_cands_t *out);
 void gpu_ngb_filter_hii_free(gpu_hii_filtered_cands_t *out);
+void gpu_ngb_filter_hii_release(void);
 #endif
 
 /* Cross-type high-level wrapper: i-list is caller-supplied active indices of
@@ -367,6 +437,7 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
    when the set could not take the slots; it is then failed, and the caller stops
    emitting and reports the failure rather than trying another backend. */
 struct ghost_send_set;
+bool gx_send_set_can_decline(const struct ghost_send_set *send_set);
 int gx_send_set_emit(struct ghost_send_set *send_set, int peer, const int *pool_slots, int n);
 
 /* One received envelope's candidates: the local particles (P[] indices) its walk
@@ -397,18 +468,18 @@ enum {
 };
 
 /* Device traversal of received export envelopes (the supply-rank half of
-   request-driven ghost discovery).  Resumes a bounded subtree walk from each
-   envelope's start nodes, records at every local leaf the particles that may be
-   neighbours once drifted, and hands those candidates to gx_send_set_accept_rows --
-   the same accept the host walk's candidates go through, so the two backends are
-   interchangeable.
+   request-driven ghost discovery). Supports NGB_SEARCH_ONEWAY and
+   NGB_SEARCH_SYMMETRIC. Symmetric discovery uses the scaled per-type node bands
+   and policy-specific leaf reach, predicted to the current time. Both modes
+   resume from each envelope's start nodes and pass candidates to the same
+   gx_send_set_accept_rows used by the host walk.
 
    Returns GX_RECEIVER_DECLINED when it declined, in which case the caller must run
    the host walk instead.  Every decline is decided before anything is emitted, so
    the two backends never interleave in the send set.  Declining is rank-local and
    safe: the window this runs in contains no collectives.  Reasons to decline are a
-   search mode not yet supported here, too little work to be worth staging the
-   local leaves, the node geometry not being certified current on the device, a
+   search mode other than one-way or symmetric, too little work to stage the
+   walk inputs, unavailable current or predictable node geometry, a
    tree mirror that does not cover the range the walk may reach, and allocation
    failure.
 
@@ -422,9 +493,9 @@ enum {
 
    envelope_peer[k] is the task that sent envelope k, non-decreasing in k.
    j_to_pool / npart_bound map a local particle index to its slot in the supply
-   pool (negative = not in the pool).  radius_policy, j_radius_scale and
-   safety_factor are the caller's symmetric-search reach, passed unchanged to the
-   shared accept; ONEWAY ignores them. */
+   pool (negative = not in the pool). radius_policy and the product of
+   j_radius_scale and safety_factor determine the symmetric discovery reach.
+   The shared accept receives those arguments unchanged. */
 int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n_env,
                             const int *envelope_peer,
                             unsigned int supply_mask, int search_mode,
@@ -432,6 +503,16 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                             double j_radius_scale, double safety_factor,
                             const int *j_to_pool, int npart_bound,
                             int num_pool, struct ghost_send_set *send_set);
+void gx_device_receiver_release(void);
+extern "C" int gx_device_receiver_trim_if_idle(void);
+
+/* The ghost supply pool (build_sfc_supply_pool's sfc_pool_member selection of P[0..num_total), in P[] order) and its
+   reverse map, selected on the device where P[] lives, so the host reads no particle record for it.  Fills
+   j_to_pool_out[0..num_total) (pool slot, -1 for a non-member), sets *pool_out to a malloc'd pool the caller owns, and
+   returns its length -- the same pool and map the host selection gives, element for element.  Returns -1 (declined: no
+   discrete device, storage not device-resident or host-coherent, too few particles, no room, failure) with *pool_out NULL
+   and nothing the caller may rely on written: the caller builds on the host.  Rank-local, no collective. */
+int gizmo_gpu_build_supply_pool(int num_total, int type_bitmask, int **pool_out, int *j_to_pool_out);
 
 /* Describe this rank's tree to the device walk, or say why it cannot be
    described.  Returns 0 with *out filled, 1 with *out untouched and a one-shot
@@ -518,15 +599,14 @@ void gx_touched_set_release(void);
    slabs (64 MiB/rank) to protect host pinned-memory budgets. */
 enum GxModeDStagingRole {GX_MODE_D_QUERIES_OUT, GX_MODE_D_QUERIES_IN, GX_MODE_D_REPLIES_OUT, GX_MODE_D_REPLIES_IN,
                          GX_MODE_D_STAGING_ROLES};
-#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
-static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 32 * 1024 * 1024;
-#else
-static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES        = (size_t) 8 * 1024 * 1024;
-#endif
-static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE    = 2;
-static constexpr size_t GX_MODE_D_STAGING_BYTES             = GX_MODE_D_STAGING_SLAB_BYTES * GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_ROLES;
-static constexpr size_t GX_MODE_D_STAGING_MAX_MESSAGE_BYTES = GX_MODE_D_STAGING_SLAB_BYTES / 4;
-static constexpr int    GX_MODE_D_SLOTS_PER_ROLE            = (int) ((GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_SLAB_BYTES) / GX_MODE_D_STAGING_MAX_MESSAGE_BYTES);
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES_COHERENT = (size_t) 32 * 1024 * 1024;
+static constexpr size_t GX_MODE_D_STAGING_SLAB_BYTES_DISCRETE = (size_t)  8 * 1024 * 1024;
+static constexpr int    GX_MODE_D_STAGING_SLABS_PER_ROLE      = 2;
+static constexpr int    GX_MODE_D_SLOTS_PER_ROLE              = GX_MODE_D_STAGING_SLABS_PER_ROLE * 4;
+void   gx_mode_d_staging_init_slab_bytes(void);
+size_t gx_mode_d_staging_slab_bytes(void);
+size_t gx_mode_d_staging_bytes(void);
+size_t gx_mode_d_staging_max_message_bytes(void);
 /* 0 when this rank holds the staging (already, or allocated now); 1 when the allocation was
    refused.  The allocation alone decides: the budget is fixed and small, and a per-rank guess at
    node headroom cannot see what the other ranks already hold.  Rank-local: the caller votes on it. */
@@ -590,10 +670,11 @@ void gpu_step_sidx_finish_motion_raise(void);
  * by the runner around a loop's reverse writeback so the apply loop knows to
  * mark the deltas' targets. */
 int  gx_motion_target_ensure(int local_particle_slots);
-void gx_motion_target_begin_call(void);
+void gx_motion_target_begin_call(bool refresh_shadow = false);
+bool gx_motion_target_tracks_shadow(void);
 struct GxMotionTargetSet gx_motion_target_view(void);
 void gx_motion_target_mark_host(int j);
-void gx_motion_target_consume(int need_device_fence = 1);
+void gx_motion_target_consume(int need_device_fence = 1, bool raise_motion = true);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);

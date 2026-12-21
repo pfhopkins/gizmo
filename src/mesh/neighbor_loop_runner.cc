@@ -62,7 +62,6 @@
 
 #include <vector>
 #include <algorithm>   /* nth_element / max_element (coverage percentiles) */
-#include <unordered_map>
 #include <cmath>
 
 #include "mode_b_p2p_transport.h"  /* ModeBBoundedExchange (query/reply transport) */
@@ -97,6 +96,12 @@
 #ifdef GALSF_FB_THERMAL
 #include "../galaxy_sf/thermal_fb_loop.h"
 #endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+#include "../galaxy_sf/photoion_per_direction.h"
+#endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+#include "../galaxy_sf/sfr_collect_gas_loop.h"
+#endif
 
 #ifdef HYDRO_VOLUME_CORRECTIONS
 #include "../hydro/cellcorrections_loop.h"
@@ -112,6 +117,9 @@
 
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 #include "../galaxy_sf/radfb_rp_loop.h"
+#endif
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+#include "../galaxy_sf/stella_radpressure_loop.h"
 #endif
 #ifdef DM_DISPERSION_LOOP_ACTIVE
 #include "../galaxy_sf/dm_dispersion_loop.h"
@@ -284,7 +292,6 @@ static inline int nlr_mode_d_min_actives_per_rank(void) {const int one_batch = g
  * 1.09 at 1e5-2e5 actives on the busiest rank (1.08 on the slowest rank), 1.4 at 2e5-3e5, 2.2-2.7 above; and on a FIRE
  * run at 128 GPUs every call Mode D lost had 4k-42k on its busiest rank.  Ties go to the device. */
 static constexpr int MODE_D_DEFAULT_RANK_BOUND = 100000;
-static int nlr_mode_d_rank_bound(void);
 
 /* Built-in Mode-B thresholds by search mode, used where neither the parameterfile
  * nor the Spec sets one.
@@ -313,29 +320,33 @@ void nlr_default_modeb_thresholds(int search_mode, int *threshold_sum, int *thre
 void gizmo_nlr_report_dispatch_thresholds(void)
 {
     if(ThisTask != 0) return;
-    int oneway_sum, oneway_max, symm_sum, symm_max, d_sum, d_max;
+    int oneway_sum, oneway_max, symm_sum, symm_max, d_sum;
     nlr_default_modeb_thresholds(MODE_B_SEARCH_ONEWAY, &oneway_sum, &oneway_max);
     nlr_default_modeb_thresholds(MODE_B_SEARCH_SYMMETRIC, &symm_sum, &symm_max);
     oneway_sum = gizmo_nlr_modeb_threshold_sum_for(nullptr, oneway_sum);
     oneway_max = gizmo_nlr_modeb_threshold_max_for(nullptr, oneway_max);
     symm_sum = gizmo_nlr_modeb_threshold_sum_for(nullptr, symm_sum);
     symm_max = gizmo_nlr_modeb_threshold_max_for(nullptr, symm_max);
-    gizmo_nlr_moded_thresholds(&d_sum, &d_max);
-    const int d_rank_bound = nlr_mode_d_rank_bound();
-    printf("Neighbor loops: Mode B at or below summed/per-rank-max active %d/%d (one-way), %d/%d (symmetric); "
-           "eligible one-way loops use Mode D at or above %d summed with at least %d on the busiest rank, when routed and "
-           "after every iteration (below that Mode B when it is on, else the usual path), Mode A otherwise\n",
-           oneway_sum, oneway_max, symm_sum, symm_max, d_sum, d_rank_bound);
+    gizmo_nlr_moded_thresholds(&d_sum, nullptr);
+    const int rank0_d_rank_bound = nlr_mode_d_rank_bound();
+    printf("Neighbor loops: Mode B at or below summed/per-rank-max active %d/%d (one-way), %d/%d (symmetric). "
+           "Eligible one-way loops use Mode D with at least %d summed and the agreed minimum on the busiest rank "
+           "(%d on rank 0 at startup, dispatch takes the highest bound across ranks). Mode D iterations switch to "
+           "Mode B below that minimum when Mode B is enabled\n",
+           oneway_sum, oneway_max, symm_sum, symm_max, d_sum, rank0_d_rank_bound);
 }
 
 void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max)
 {
     const int p_sum = nlr_host_all_ptr()->NeighborLoopModeDThresholdSum;
     const int p_max = nlr_host_all_ptr()->NeighborLoopModeDThresholdMax;
-    /* Unset (-1): 0 summed, and MODE_D_DEFAULT_RANK_BOUND on the busiest rank.  Either output may be null when only the
-     * other is wanted. */
+    /* Unset (-1): 0 summed and a rank-local bound based on particle placement.
+     * Either output may be null when only the other is wanted. */
     if(threshold_sum) {*threshold_sum = (p_sum == -1) ? 0 : p_sum;}
-    if(threshold_max) {*threshold_max = (p_max == -1) ? MODE_D_DEFAULT_RANK_BOUND : p_max;}
+    if(threshold_max) {
+        const int hbm_rank_bound = (NTask <= 8) ? 8192 : 49152;
+        *threshold_max = (p_max == -1) ? (gizmo_particle_storage_is_device_resident() ? hbm_rank_bound : MODE_D_DEFAULT_RANK_BOUND) : p_max;
+    }
 }
 
 
@@ -635,6 +646,9 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
         endrun(81033);
         return;
     }
+    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+        if(N > 0) {host_walk_shadow_ensure_built();}
+    }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     /* Thread the tree walk above the work threshold; below it stays serial. */
     const bool use_omp = (backend == DispatchPath::ModeB_HostWalker) &&
@@ -658,9 +672,21 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
             double pos_arr[3] = {(double)args.P[i].Pos[0],
                                   (double)args.P[i].Pos[1],
                                   (double)args.P[i].Pos[2]};
-            mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                       cands, jscale);
+            if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                if(gizmo_particle_storage_is_device_resident()) {
+                    mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                                   Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                   cands, jscale);
+                } else {
+                    mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                               cands, jscale);
+                }
+            } else {
+                mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                           Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                           cands, jscale);
+            }
         }
         return;
     }
@@ -674,9 +700,21 @@ static void collect_candidates_pre_drift(const neighbor_loop_args& args,
         double pos_arr[3] = {(double)args.P[i].Pos[0],
                               (double)args.P[i].Pos[1],
                               (double)args.P[i].Pos[2]};
-        mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                    cands, jscale);
+        if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+            if(gizmo_particle_storage_is_device_resident()) {
+                mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                               cands, jscale);
+            } else {
+                mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                           Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                           cands, jscale);
+            }
+        } else {
+            mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                       cands, jscale);
+        }
     }
 }
 
@@ -716,6 +754,9 @@ static void collect_candidates_for_remote_queries(
         endrun(81033);
         return;
     }
+    if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+        if(K > 0) {host_walk_shadow_ensure_built();}
+    }
     const double jscale = nlr_spec_symmetric_j_radius_scale<Spec>();
     /* Thread the received-query tree walk above the work threshold; brute
      * below-threshold stays serial (byte-identical). */
@@ -736,14 +777,40 @@ static void collect_candidates_for_remote_queries(
             if(cands.capacity() == 0) cands.reserve(64);
             double pos_arr[3] = {(double)active.pos[0], (double)active.pos[1], (double)active.pos[2]};
             if(peer_nnodes[k] > 0) {
-                mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
-                                             Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                             &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
-                                             peer_nnodes[k], cands, jscale);
+                if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                    if(gizmo_particle_storage_is_device_resident()) {
+                        mode_b_walk_from_start_nodes_raw(pos_arr, h_q, neighbor_type_mask,
+                                                         Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                         &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                         peer_nnodes[k], cands, jscale);
+                    } else {
+                        mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
+                                                     Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                     &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                     peer_nnodes[k], cands, jscale);
+                    }
+                } else {
+                    mode_b_walk_from_start_nodes(pos_arr, h_q, neighbor_type_mask,
+                                                 Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                 &peer_nodelist_flat[(size_t)k * NODELISTLENGTH],
+                                                 peer_nnodes[k], cands, jscale);
+                }
             } else {
-                mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
-                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                            cands, jscale);
+                if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                    if(gizmo_particle_storage_is_device_resident()) {
+                        mode_b_local_neighbor_walk_raw(pos_arr, h_q, neighbor_type_mask,
+                                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                       cands, jscale);
+                    } else {
+                        mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                                   Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                   cands, jscale);
+                    }
+                } else {
+                    mode_b_local_neighbor_walk(pos_arr, h_q, neighbor_type_mask,
+                                               Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                               cands, jscale);
+                }
             }
         }
         return;
@@ -797,9 +864,505 @@ static void drift_and_filter_candidates(std::vector<std::vector<int>>& per_activ
         if(per_active_cands[aa].empty()) continue;
         query_at((int)aa, &queries[4 * aa], queries[4 * aa + 3]);
     }
+    if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+        if(gizmo_particle_storage_is_device_resident()) {
+            size_t total_raw = 0;
+            std::vector<int> raw_off(n_queries + 1, 0), raw;
+            for(size_t aa = 0; aa < n_queries; aa++) {
+                total_raw += per_active_cands[aa].size();
+                if(total_raw > (size_t)INT_MAX) break;
+                raw_off[aa + 1] = (int)total_raw;
+            }
+            if(total_raw == (size_t)raw_off.back() && total_raw >= 4096) {
+                raw.reserve(total_raw);
+                for(const auto& row : per_active_cands) raw.insert(raw.end(), row.begin(), row.end());
+                std::vector<ModeBDeviceQuery> q(n_queries);
+                for(size_t aa = 0; aa < n_queries; aa++) {
+                    q[aa].pos[0] = queries[4 * aa + 0]; q[aa].pos[1] = queries[4 * aa + 1];
+                    q[aa].pos[2] = queries[4 * aa + 2]; q[aa].h_search = queries[4 * aa + 3];
+                }
+                std::vector<int> filtered_off, filtered;
+                if(mode_b_gpu_filter_drift_filter(q.data(), (int)n_queries, raw_off.data(), raw.data(),
+                                                  total_raw, neighbor_type_mask, Spec::search_mode,
+                                                  nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
+                                                  filtered_off, filtered)) {
+                    for(size_t aa = 0; aa < n_queries; aa++) {
+                        per_active_cands[aa].assign(filtered.begin() + filtered_off[aa],
+                                                   filtered.begin() + filtered_off[aa + 1]);
+                    }
+                    return;
+                }
+            }
+        }
+    }
     mode_b_drift_and_filter_candidates_batch(queries.data(), n_queries, neighbor_type_mask,
                                              Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>, jscale,
                                              per_active_cands);
+}
+
+/* Optional Spec opt-in for Mode-B device pair evaluation (evaluate_pairs_mode_b_device)
+ * and runtime predicate (e.g. SinkFeedSpec under SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES). */
+template <typename Spec, typename = void>
+struct NlrSpecModeBDeviceEvalSupported : std::false_type {};
+template <typename Spec>
+struct NlrSpecModeBDeviceEvalSupported<Spec, std::void_t<decltype(Spec::mode_b_device_eval_supported)>>
+    : std::integral_constant<bool, Spec::mode_b_device_eval_supported> {};
+template <typename Spec>
+constexpr bool nlr_spec_mode_b_device_eval_supported_v = NlrSpecModeBDeviceEvalSupported<Spec>::value;
+
+template <typename Spec, typename DeviceCtx, typename = void>
+struct NlrSpecHasModeBDeviceEvalAllowed : std::false_type {};
+template <typename Spec, typename DeviceCtx>
+struct NlrSpecHasModeBDeviceEvalAllowed<
+    Spec, DeviceCtx,
+    std::void_t<decltype(Spec::mode_b_device_eval_allowed(std::declval<const DeviceCtx&>()))>>
+    : std::true_type {};
+
+template <typename Spec, typename DeviceCtx>
+static inline bool nlr_spec_mode_b_device_eval_allowed(const DeviceCtx& ctx)
+{
+    if constexpr (NlrSpecHasModeBDeviceEvalAllowed<Spec, DeviceCtx>::value) {
+        return Spec::mode_b_device_eval_allowed(ctx);
+    } else {
+        (void)ctx;
+        return true;
+    }
+}
+
+/* Persistent grow-only device scratch pool for evaluate_pairs_mode_b_device(),
+ * eliminating per-call cudaMalloc/cudaFree across thousands of tiny/medium Mode-B steps.
+ * Trimmed in nlr_mode_a_hbm_mirror_trim_if_idle() and released in
+ * nlr_mode_b_neighbor_cache_release(). */
+struct ModeBDeviceEvalPool {
+    static constexpr size_t kRetainCapBytes = 32ULL * 1024ULL * 1024ULL;
+    void  *buf = nullptr;
+    size_t cap = 0;
+    bool   in_use = false;
+
+    static size_t align256(size_t n) { return (n + 255u) & ~((size_t)255u); }
+
+    void *acquire(size_t need_bytes, bool &from_pool)
+    {
+        from_pool = false;
+        if(need_bytes == 0) {return nullptr;}
+        if(!in_use && need_bytes <= kRetainCapBytes) {
+            if(need_bytes > cap || !buf) {
+                if(buf) {
+                    Kokkos::fence("modeb_eval_pool_grow");
+                    gizmo_gpu_free_device(buf);
+                    buf = nullptr;
+                    cap = 0;
+                }
+                size_t alloc_b = (need_bytes < (256u << 10)) ? (256u << 10) : (need_bytes + (need_bytes >> 1));
+                if(alloc_b > kRetainCapBytes) {alloc_b = kRetainCapBytes;}
+                buf = gizmo_gpu_alloc_device(alloc_b, "modeb_pair_eval_pool");
+                if(buf) {cap = alloc_b;}
+            }
+            if(buf && cap >= need_bytes) {
+                from_pool = true;
+                return buf;
+            }
+        }
+        return gizmo_gpu_alloc_device(need_bytes, "modeb_pair_eval_tmp");
+    }
+
+    int trim_if_idle()
+    {
+        if(!in_use && buf) {
+            Kokkos::fence("modeb_eval_pool_trim");
+            gizmo_gpu_free_device(buf);
+            buf = nullptr;
+            cap = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    void release()
+    {
+        if(buf) {
+            Kokkos::fence("modeb_eval_pool_release");
+            gizmo_gpu_free_device(buf);
+            buf = nullptr;
+            cap = 0;
+        }
+        in_use = false;
+    }
+};
+
+static ModeBDeviceEvalPool g_mode_b_eval_pool;
+
+/* Flat-scratch Mode-B pair evaluator.  Uses persistent device scratch on one
+ * execution-space stream with one completion fence.  RowSerial and BitwiseReadonly
+ * specs run RangePolicy(0, N) (1 thread per active, exact serial candidate order,
+ * zero lane scratch); TeamRowReduce + EpsilonAtomic specs run TeamPolicy(N, 32)
+ * with flat global-memory lane scratch (no team-scratch shared-memory spills). */
+template <typename Spec, typename DeviceCtx>
+static bool evaluate_pairs_mode_b_device(const DeviceCtx& ctx,
+                                         const typename Spec::ActiveData *actives,
+                                         int N, const std::vector<int>& offsets,
+                                         const std::vector<int>& cands,
+                                         typename Spec::AccumData *accums,
+                                         const typename Spec::CallScalars& cs,
+                                         int min_pairs = 256)
+{
+    using ActiveData = typename Spec::ActiveData;
+    using AccumData = typename Spec::AccumData;
+    using NeighborData = typename Spec::NeighborData;
+    using ScatterData = typename Spec::ScatterData;
+    constexpr bool use_row_serial =
+        (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
+        (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
+    if(!gizmo_particle_storage_is_device_resident() || gizmo_gpu_default_space_is_host() ||
+       N <= 0 || offsets.size() != (size_t)N + 1 || offsets.back() < min_pairs) return false;
+
+    const size_t active_b  = (size_t)N * sizeof(ActiveData);
+    const size_t off_b     = offsets.size() * sizeof(int);
+    const size_t cands_b   = std::max<size_t>(1u, cands.size()) * sizeof(int);
+    const size_t out_b     = (size_t)N * sizeof(AccumData);
+    const size_t scratch_b = use_row_serial ? 0u : ((size_t)N * 32u * sizeof(AccumData));
+
+    size_t total_b = 0;
+    const size_t off_active  = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + active_b);
+    const size_t off_offsets = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + off_b);
+    const size_t off_cands   = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + cands_b);
+    const size_t off_out     = total_b; total_b = ModeBDeviceEvalPool::align256(total_b + out_b);
+    const size_t off_scratch = total_b; if(scratch_b > 0) { total_b = ModeBDeviceEvalPool::align256(total_b + scratch_b); }
+
+    const bool need_grow = (g_mode_b_eval_pool.in_use || total_b > ModeBDeviceEvalPool::kRetainCapBytes ||
+                            total_b > g_mode_b_eval_pool.cap || !g_mode_b_eval_pool.buf);
+    if(need_grow && !gizmo_device_has_room(total_b, 0.5)) return false;
+
+    bool from_pool = false;
+    void *raw_buf = g_mode_b_eval_pool.acquire(total_b, from_pool);
+    if(!raw_buf) return false;
+    struct EvalPoolGuard {
+        ModeBDeviceEvalPool &pool;
+        void *&ptr;
+        bool from_pool;
+        EvalPoolGuard(ModeBDeviceEvalPool &p, void *&r, bool fp) : pool(p), ptr(r), from_pool(fp) {
+            if(from_pool) { pool.in_use = true; }
+        }
+        ~EvalPoolGuard() {
+            if(from_pool) { pool.in_use = false; }
+            else if(ptr)  { gizmo_gpu_free_device(ptr); ptr = nullptr; }
+        }
+    } pool_guard(g_mode_b_eval_pool, raw_buf, from_pool);
+
+    auto *base = static_cast<unsigned char *>(raw_buf);
+    auto *d_active_ptr  = reinterpret_cast<ActiveData *>(base + off_active);
+    auto *d_off_ptr     = reinterpret_cast<int *>(base + off_offsets);
+    auto *d_cands_ptr   = reinterpret_cast<int *>(base + off_cands);
+    auto *d_out_ptr     = reinterpret_cast<AccumData *>(base + off_out);
+    auto *d_scratch_ptr = scratch_b > 0 ? reinterpret_cast<AccumData *>(base + off_scratch) : nullptr;
+
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    using Exec = Kokkos::DefaultExecutionSpace;
+    using Dev  = GIZMO_KOKKOS_DEVICE_SPACE;
+    using Mem  = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+    const Exec exec;
+    bool launched = false;
+    try {
+        Kokkos::View<ActiveData*, Dev, Mem> d_active(d_active_ptr, (size_t)N);
+        Kokkos::View<int*, Dev, Mem> d_off(d_off_ptr, offsets.size());
+        Kokkos::View<int*, Dev, Mem> d_cands(d_cands_ptr, cands.size());
+        Kokkos::View<AccumData*, Dev, Mem> d_out(d_out_ptr, (size_t)N);
+        Kokkos::deep_copy(exec, d_active, Kokkos::View<const ActiveData*, Kokkos::HostSpace, Mem>(actives, (size_t)N));
+        Kokkos::deep_copy(exec, d_off, Kokkos::View<const int*, Kokkos::HostSpace, Mem>(offsets.data(), offsets.size()));
+        if(!cands.empty()) {
+            Kokkos::deep_copy(exec, d_cands, Kokkos::View<const int*, Kokkos::HostSpace, Mem>(cands.data(), cands.size()));
+        }
+        DeviceCtx dctx = ctx;
+        dctx.host_only = 0;
+        const struct GxMotionTargetSet targets = gx_motion_target_view();
+        if constexpr (use_row_serial) {
+            launched = true;
+            Kokkos::parallel_for("modeb_pair_flat_serial",
+                Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>(exec, 0, N),
+                KOKKOS_LAMBDA(const int aa) {
+                    AccumData local;
+                    Spec::zero_accum(local);
+                    ActiveData a = d_active_ptr[aa];
+                    (void)dctx;
+                    (void)targets;
+                    if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) Spec::bind_active_to_eval_context(dctx, a);
+                    ScatterData scatter{};
+                    const int lo = d_off_ptr[aa], hi = d_off_ptr[aa + 1];
+                    for(int k = lo; k < hi; k++) {
+                        const int j = d_cands_ptr[k];
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) gx_motion_target_mark(targets, j);
+                        IdentitySidecar id{};
+                        NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                        Spec::pair_kernel(a, nb, local, scatter, cs);
+                    }
+                    d_out_ptr[aa] = local;
+                });
+        } else {
+            launched = true;
+            Kokkos::TeamPolicy<Exec> policy(exec, N, 32);
+            Kokkos::parallel_for("modeb_pair_flat_team", policy,
+                KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<Exec>::member_type& team) {
+                    const int aa = team.league_rank();
+                    const int lane = team.team_rank();
+                    AccumData &local = d_scratch_ptr[(size_t)aa * 32u + (size_t)lane];
+                    Spec::zero_accum(local);
+                    ActiveData a = d_active_ptr[aa];
+                    (void)dctx;
+                    (void)targets;
+                    if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) Spec::bind_active_to_eval_context(dctx, a);
+                    ScatterData scatter{};
+                    const long long lo = (long long)d_off_ptr[aa], hi = (long long)d_off_ptr[aa + 1];
+                    for(long long k = lo + (long long)lane; k < hi; k += 32LL) {
+                        const int j = d_cands_ptr[k];
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) gx_motion_target_mark(targets, j);
+                        IdentitySidecar id{};
+                        NeighborData nb = Spec::load_neighbor(dctx, j, id, a);
+                        Spec::pair_kernel(a, nb, local, scatter, cs);
+                    }
+                    team.team_barrier();
+                    if(lane == 0) {
+                        Spec::zero_accum(d_out_ptr[aa]);
+                        for(int t = 0; t < 32; t++) Spec::merge_accum(d_out_ptr[aa], d_scratch_ptr[(size_t)aa * 32u + (size_t)t]);
+                    }
+                });
+        }
+        Kokkos::deep_copy(exec, Kokkos::View<AccumData*, Kokkos::HostSpace, Mem>(accums, (size_t)N), d_out);
+        exec.fence("modeb_pair_flat_done");
+        if(gizmo_gpu_check_last_error("modeb_pair_flat", N, 0) != 0) {
+            /* Fail fast after a device error on a submitted kernel so callers never consume
+             * uninitialized accumulators or replay non-idempotent neighbour kicks on host. */
+            gizmo_fatal_hard_exit_reviewed(7791, "evaluate_pairs_mode_b_device: device kernel failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return true;
+    } catch(...) {
+        try { exec.fence("modeb_pair_flat_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(7791, "evaluate_pairs_mode_b_device: recovery fence failed",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        if(launched) {
+            /* Fail fast after a post-launch failure so callers never consume partial accumulators
+             * or replay non-idempotent neighbour writes on host. */
+            gizmo_fatal_hard_exit_reviewed(7791, "evaluate_pairs_mode_b_device: post-launch failure",
+                                           __FILE__, __LINE__, __FUNCTION__);
+        }
+        return false;
+    }
+}
+
+struct ModeBNeighborCacheSnapshot {
+    const void *packed = nullptr;
+    uint32_t epoch = 0;
+};
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+namespace {
+struct ModeBNeighborIndexCache {
+    struct HashSlot {
+        uint32_t epoch;
+        int key;
+        int slot;
+    };
+    uint32_t current_epoch = 0;
+    std::vector<HashSlot> table;
+    std::vector<size_t> row_offsets;
+    std::vector<int> pair_slots;
+    std::vector<int> unique_indices;
+    size_t last_local_pairs = 0;
+
+    int find_slot(int j) const
+    {
+        const size_t mask = table.size() - 1;
+        size_t h = ((uint32_t)j * 2654435761u) & mask;
+        while(table[h].epoch == current_epoch) {
+            if(table[h].key == j) {return table[h].slot;}
+            h = (h + 1) & mask;
+        }
+        return -1;
+    }
+
+    template<typename GetCandSpan>
+    bool build(int n, int local_count, const GetCandSpan& get_cands, bool allow_gpu_pack = false)
+    {
+        last_local_pairs = 0;
+        if(n < (allow_gpu_pack ? 1 : 16) || local_count <= 0) {return false;}
+        size_t total_pairs = 0;
+        for(int aa = 0; aa < n; ++aa) {total_pairs += (size_t)std::max(0, get_cands(aa).second);}
+        if(total_pairs < 4096u) {return false;}
+        const size_t max_unique = std::min(total_pairs, (size_t)local_count);
+        if(max_unique > ((size_t)1 << 20) || total_pairs > ((size_t)1 << 22)) {return false;}
+        size_t need_cap = 16;
+        while(need_cap < max_unique * 2) {need_cap <<= 1;}
+        const bool resized = need_cap > table.size();
+        if(resized) {
+            table.assign(need_cap, HashSlot{0, -1, -1});
+        }
+        if(++current_epoch == 0) {
+            for(auto& e : table) {e.epoch = 0;}
+            current_epoch = 1;
+        }
+        const size_t mask = table.size() - 1;
+        row_offsets.resize((size_t)n + 1);
+        pair_slots.clear();
+        pair_slots.reserve(total_pairs);
+        unique_indices.clear();
+        size_t local_pairs = 0;
+        for(int aa = 0; aa < n; ++aa) {
+            row_offsets[aa] = pair_slots.size();
+            const auto span = get_cands(aa);
+            for(int k = 0; k < span.second; ++k) {
+                const int j = span.first[k];
+                if(j < 0 || j >= local_count) {
+                    pair_slots.push_back(-1);
+                    continue;
+                }
+                ++local_pairs;
+                size_t h = ((uint32_t)j * 2654435761u) & mask;
+                while(table[h].epoch == current_epoch && table[h].key != j) {
+                    h = (h + 1) & mask;
+                }
+                if(table[h].epoch != current_epoch) {
+                    table[h].epoch = current_epoch;
+                    table[h].key = j;
+                    table[h].slot = (int)unique_indices.size();
+                    unique_indices.push_back(j);
+                }
+                pair_slots.push_back(table[h].slot);
+            }
+        }
+        row_offsets[n] = pair_slots.size();
+        last_local_pairs = local_pairs;
+        const bool host_reuse_ok = (n >= 16) && !unique_indices.empty() && local_pairs >= 2 * unique_indices.size();
+        const bool gpu_gather_ok = allow_gpu_pack && unique_indices.size() >= 1024u;
+        const bool reuse_ok = host_reuse_ok || gpu_gather_ok;
+        if(!reuse_ok && table.capacity() > ((size_t)1 << 16)) {
+            std::vector<HashSlot>().swap(table);
+            std::vector<int>().swap(pair_slots);
+            std::vector<int>().swap(unique_indices);
+        }
+        return reuse_ok;
+    }
+};
+
+ModeBNeighborIndexCache mode_b_neighbor_indices;
+
+template<typename Spec, typename = void>
+struct NlrHasModeBCacheEntry : std::false_type {};
+
+template<typename Spec>
+struct NlrHasModeBCacheEntry<Spec, std::void_t<typename Spec::ModeBCacheEntry>> : std::true_type {};
+
+template<typename Spec>
+constexpr bool nlr_mode_b_cache_eligible = NlrHasModeBCacheEntry<Spec>::value &&
+    Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+    !nlr_spec_writes_neighbour_motion_v<Spec> &&
+    !nlr_spec_has_bind_active_to_eval_context_v<Spec>;
+
+template<typename Entry>
+struct ModeBNeighborEntries {
+    std::vector<Entry> host;
+    Kokkos::View<Entry*, GIZMO_KOKKOS_PINNED_HOST_SPACE> pinned;
+    Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE> indices;
+    Kokkos::View<Entry*, GIZMO_KOKKOS_DEVICE_SPACE> dev_entries;
+    bool device_in_use = false;
+
+    template<typename Spec, typename DeviceCtx>
+    const Entry* pack_device(const DeviceCtx& ctx, const std::vector<int>& unique)
+    {
+        using Exec = Kokkos::DefaultExecutionSpace;
+        if constexpr (Kokkos::SpaceAccessibility<Exec, GIZMO_KOKKOS_DEVICE_SPACE>::accessible &&
+                      Kokkos::SpaceAccessibility<Kokkos::DefaultHostExecutionSpace, GIZMO_KOKKOS_PINNED_HOST_SPACE>::accessible) {
+            const int count = (int)unique.size();
+            if(count < 1024 || gizmo_gpu_default_space_is_host()) {return nullptr;}
+            struct BusyGuard {
+                bool& f;
+                explicit BusyGuard(bool& flag) : f(flag) {f = true;}
+                ~BusyGuard() {f = false;}
+            } guard(device_in_use);
+            const bool grow_indices = indices.extent(0) < unique.size();
+            const bool grow_entries = dev_entries.extent(0) < unique.size();
+            const size_t bytes = unique.size() * ((grow_indices ? sizeof(int) : 0) + (grow_entries ? sizeof(Entry) : 0));
+            if(bytes && !gizmo_device_has_room(bytes, 0.5)) {return nullptr;}
+            const Exec exec;
+            try {
+                GIZMO_GPU_ENSURE_ALL_FRESH();
+                if(pinned.extent(0) < unique.size()) {
+                    pinned = decltype(pinned)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_entries"), count);
+                }
+                if(grow_indices) {
+                    indices = decltype(indices)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_indices"), count);
+                }
+                if(grow_entries) {
+                    dev_entries = decltype(dev_entries)(Kokkos::view_alloc(Kokkos::WithoutInitializing, "modeb_cache_device_entries"), count);
+                }
+                int *d_indices = indices.data();
+                Entry *dst = dev_entries.data();
+                using Mem = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                Kokkos::deep_copy(exec, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Mem>(d_indices, count),
+                                  Kokkos::View<const int*, Kokkos::HostSpace, Mem>(unique.data(), count));
+                Kokkos::parallel_for("modeb_cache_pack", Kokkos::RangePolicy<Exec, Kokkos::IndexType<int>>(exec, 0, count),
+                    KOKKOS_LAMBDA(int k) {Spec::pack_mode_b_cache_entry(ctx, d_indices[k], dst[k]);});
+                using HostEntries = Kokkos::View<Entry*, Kokkos::LayoutRight, GIZMO_KOKKOS_PINNED_HOST_SPACE, Mem>;
+                using DeviceEntries = Kokkos::View<const Entry*, Kokkos::LayoutRight, GIZMO_KOKKOS_DEVICE_SPACE, Mem>;
+                const HostEntries pinned_sub(pinned.data(), count);
+                const DeviceEntries dev_sub(dst, count);
+                Kokkos::deep_copy(exec, pinned_sub, dev_sub);
+                exec.fence("modeb_cache_pack");
+                if(gizmo_gpu_check_last_error("modeb_cache_pack", count, 0) == 0) {return pinned.data();}
+            } catch(...) {
+                try { exec.fence("modeb_cache_pack_recover"); }
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(7791, "modeb_cache_pack: recovery fence failed",
+                                                   __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
+        }
+        return nullptr;
+    }
+};
+
+template<typename Entry>
+ModeBNeighborEntries<Entry> mode_b_neighbor_entries;
+
+template<typename Spec>
+void release_mode_b_neighbor_entries()
+{
+    if constexpr (NlrHasModeBCacheEntry<Spec>::value) {
+        mode_b_neighbor_entries<typename Spec::ModeBCacheEntry> = {};
+    }
+}
+
+template<typename Spec>
+int nlr_trim_mode_b_cache_for()
+{
+    if constexpr (NlrHasModeBCacheEntry<Spec>::value) {
+        auto& entries = mode_b_neighbor_entries<typename Spec::ModeBCacheEntry>;
+        if(!entries.device_in_use && (entries.indices.extent(0) > 0 || entries.dev_entries.extent(0) > 0)) {
+            Kokkos::fence("nlr_mode_b_neighbor_cache_trim");
+            entries.indices = {};
+            entries.dev_entries = {};
+            return 1;
+        }
+    }
+    return 0;
+}
+}  // namespace
+#endif
+
+void nlr_mode_b_neighbor_cache_release(void)
+{
+    g_mode_b_eval_pool.release();
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    mode_b_neighbor_indices = {};
+    release_mode_b_neighbor_entries<DensitySpec>();
+#ifdef SINK_PARTICLES
+    release_mode_b_neighbor_entries<SinkEnv1Spec>();
+#if defined(SINK_GRAVACCRETION) && (SINK_GRAVACCRETION == 0)
+    release_mode_b_neighbor_entries<SinkEnv2Spec>();
+#endif
+#endif
+#endif
 }
 
 /* Evaluates pair_kernel POST-DRIFT for a precomputed ActiveData[] paired with
@@ -818,129 +1381,236 @@ static void evaluate_pairs_post_drift_with_getter(const DeviceCtx& ctx,
                                                   GetCandSpan&& get_cands,
                                                   typename Spec::AccumData *accums,
                                                   const typename Spec::CallScalars& cs,
-                                                  EvalOMPPolicy eval_policy)
+                                                  EvalOMPPolicy eval_policy,
+                                                  ModeBNeighborCacheSnapshot *retain = nullptr,
+                                                  const void *local_epoch_entries = nullptr)
 {
     using NeighborData = typename Spec::NeighborData;
     using ScatterData  = typename Spec::ScatterData;
     const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
 
-    /* Per-active evaluation. Writes ONLY accums[aa] plus call-local scratch, so
-     * distinct aa are independent — the invariant the BitwiseReadonly threading
-     * below relies on. */
-    auto eval_one = [&](int aa) {
-        Spec::zero_accum(accums[aa]);
-        ScatterData s{};                              /* NoScatter for ActiveReduceOnly */
-        const auto span = get_cands(aa);
-        const int *cands_ptr = span.first;
-        const int  cands_len = span.second;
-        if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
-            typename Spec::ActiveData a = actives[aa];
-            Spec::bind_active_to_eval_context(ctx, a);
-            for(int kk = 0; kk < cands_len; kk++) {
-                int j = cands_ptr[kk];
-                if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
-                IdentitySidecar id{};                 /* NoIdentity */
-                NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
-                Spec::pair_kernel(a, nb, accums[aa], s, cs);
+    constexpr bool mode_b_dev_eligible =
+        Spec::write_pattern == WritePattern::ActiveReduceOnly &&
+        nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly &&
+        sizeof(typename Spec::AccumData) <= 512u &&
+        (nlr_spec_mode_b_device_eval_supported_v<Spec> ||
+         (!nlr_spec_writes_neighbour_motion_v<Spec> &&
+          nlr_mode_a_pair_policy<Spec>() != ModeAPairAssignment::RowSerial &&
+          !nlr_spec_has_bind_active_to_eval_context_v<Spec> &&
+          nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 &&
+          Spec::search_mode == MODE_B_SEARCH_SYMMETRIC));
+    if constexpr (mode_b_dev_eligible) {
+        constexpr bool use_row_serial =
+            (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::RowSerial) ||
+            (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
+        constexpr int mode_b_min_n     = (use_row_serial && nlr_spec_modeb_omp_work_per_active_v<Spec> < 64) ? 64 : 1;
+        constexpr int mode_b_min_pairs = 4096;
+        if(gizmo_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host() &&
+           ctx.P == P && N >= mode_b_min_n &&
+#ifdef _OPENMP
+           !omp_in_parallel() && omp_get_level() == 0 &&
+#endif
+           nlr_spec_mode_b_device_eval_allowed<Spec>(ctx)) {
+            size_t est_pairs = 0;
+            bool valid = true;
+            for(int aa = 0; aa < N; aa++) {
+                const int len = get_cands(aa).second;
+                if(len < 0 || est_pairs + (size_t)len > (size_t)INT_MAX) {valid = false; break;}
+                est_pairs += (size_t)len;
             }
-        } else {
-            const auto& a = actives[aa];
-            for(int kk = 0; kk < cands_len; kk++) {
-                int j = cands_ptr[kk];
-                if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
-                IdentitySidecar id{};                 /* NoIdentity */
-                NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
-                Spec::pair_kernel(a, nb, accums[aa], s, cs);
+            if(valid && est_pairs >= (size_t)mode_b_min_pairs) {
+                try {
+                    std::vector<int> d_off((size_t)N + 1, 0), d_cands;
+                    d_cands.reserve(est_pairs);
+                    for(int aa = 0; aa < N; aa++) {
+                        const auto span = get_cands(aa);
+                        if(span.second > 0) {d_cands.insert(d_cands.end(), span.first, span.first + span.second);}
+                        d_off[(size_t)aa + 1] = (int)d_cands.size();
+                    }
+                    if(evaluate_pairs_mode_b_device<Spec>(ctx, actives, N, d_off, d_cands, accums, cs, mode_b_min_pairs)) return;
+                } catch(const std::bad_alloc &) {
+                    /* Host staging OOM: fall back directly to the in-place host evaluator below. */
+                }
             }
         }
+    }
+
+    auto load_neighbor = [&](int, int, int j, const typename Spec::ActiveData& active) {
+        return Spec::load_neighbor(ctx, j, IdentitySidecar{}, active);
     };
 
-    if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly) {
-        static_assert(!Spec::uses_ghost_writeback,
-                      "BitwiseReadonly eval tier requires uses_ghost_writeback==false "
-                      "(no j-side ghost scatter)");
-    }
-    const bool omp_eligible =
-        (eval_policy == EvalOMPPolicy::AllowProduction) &&
-        (nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly);
-    long long total_pairs = -1;
-    long long eval_work = (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>;
-    if(omp_eligible && N >= 1 &&
-       (N < 2 || !gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work)))
-    {
-        total_pairs = 0;
-        for(int aa = 0; aa < N; aa++) {total_pairs += (long long)get_cands(aa).second;}
-        const long long pair_equiv = total_pairs / 32;
-        if(pair_equiv > eval_work) {eval_work = pair_equiv;}
-    }
-    const int max_thr = std::max(1, gizmo_host_thread_count());
-    const bool eval_use_omp  =
-        (N >= 2) && omp_eligible &&
-        gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work);
+    auto evaluate = [&](const auto& load) {
+        /* Per-active evaluation. Writes ONLY accums[aa] plus call-local scratch, so
+         * distinct aa are independent — the invariant the BitwiseReadonly threading
+         * below relies on. */
+        auto eval_one = [&](int aa) {
+            Spec::zero_accum(accums[aa]);
+            ScatterData s{};                              /* NoScatter for ActiveReduceOnly */
+            const auto span = get_cands(aa);
+            const int *cands_ptr = span.first;
+            const int  cands_len = span.second;
+            if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                typename Spec::ActiveData a = actives[aa];
+                Spec::bind_active_to_eval_context(ctx, a);
+                for(int kk = 0; kk < cands_len; kk++) {
+                    int j = cands_ptr[kk];
+                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
+                    NeighborData nb = load(aa, kk, j, a);
+                    Spec::pair_kernel(a, nb, accums[aa], s, cs);
+                }
+            } else {
+                const auto& a = actives[aa];
+                for(int kk = 0; kk < cands_len; kk++) {
+                    int j = cands_ptr[kk];
+                    if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
+                    NeighborData nb = load(aa, kk, j, a);
+                    Spec::pair_kernel(a, nb, accums[aa], s, cs);
+                }
+            }
+        };
 
-#ifdef _OPENMP
-    /* When N is much smaller than thread count (e.g. 1-8 active sinks on 36T Grace)
-     * but candidate lists are large, parallelize across disjoint candidate slices of
-     * each active and merge thread-local AccumData in deterministic thread order.
-     * Restricted to EpsilonAtomic specs so BitwiseReadonly specs preserve exact serial
-     * candidate reduction order regardless of thread count. */
-    if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::EpsilonAtomic) {
-    if(omp_eligible && max_thr > 1 && N >= 1 && N < max_thr / 2) {
-        if(total_pairs < 0) {
+        if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly) {
+            static_assert(!Spec::uses_ghost_writeback,
+                          "BitwiseReadonly eval tier requires uses_ghost_writeback==false "
+                          "(no j-side ghost scatter)");
+        }
+        const bool omp_eligible =
+            (eval_policy == EvalOMPPolicy::AllowProduction) &&
+            (nlr_spec_modeb_eval_omp<Spec>() != ModeBEvalOMP::SerialOnly);
+        long long total_pairs = -1;
+        long long eval_work = (long long)N * nlr_spec_modeb_omp_work_per_active_v<Spec>;
+        if(omp_eligible && N >= 1 &&
+           (N < 2 || !gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work)))
+        {
             total_pairs = 0;
             for(int aa = 0; aa < N; aa++) {total_pairs += (long long)get_cands(aa).second;}
+            const long long pair_equiv = total_pairs / 32;
+            if(pair_equiv > eval_work) {eval_work = pair_equiv;}
         }
-        if(total_pairs >= 4096LL) {
-            using AccumData = typename Spec::AccumData;
-            const int nthr = max_thr;
-            std::vector<AccumData> tacc((size_t)nthr);
-            for(int aa = 0; aa < N; aa++) {
-                const auto span = get_cands(aa);
-                const int *cands_ptr = span.first;
-                const int  cands_len = span.second;
-                if(cands_len < 2048) {
-                    eval_one(aa);
-                    continue;
-                }
-                Spec::zero_accum(accums[aa]);
-                for(int th = 0; th < nthr; th++) {Spec::zero_accum(tacc[(size_t)th]);}
-                typename Spec::ActiveData a_bound = actives[aa];
-                if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
-                    Spec::bind_active_to_eval_context(ctx, a_bound);
-                }
-                const auto& a_ref = a_bound;
-#pragma omp parallel num_threads(nthr)
-                {
-                    const int tid = omp_get_thread_num();
-                    AccumData &la = tacc[(size_t)tid];
-                    ScatterData s{};
-                    const int k0 = (int)(((long long)cands_len * (long long)tid) / (long long)nthr);
-                    const int k1 = (int)(((long long)cands_len * (long long)(tid + 1)) / (long long)nthr);
-                    for(int kk = k0; kk < k1; kk++) {
-                        int j = cands_ptr[kk];
-                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
-                        IdentitySidecar id{};
-                        NeighborData nb = Spec::load_neighbor(ctx, j, id, a_ref);
-                        Spec::pair_kernel(a_ref, nb, la, s, cs);
-                    }
-                }
-                for(int th = 0; th < nthr; th++) {Spec::merge_accum(accums[aa], tacc[(size_t)th]);}
+        const int max_thr = std::max(1, gizmo_host_thread_count());
+        const bool eval_use_omp  =
+            (N >= 2) && omp_eligible &&
+            gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, eval_work);
+
+#ifdef _OPENMP
+        /* When N is much smaller than thread count (e.g. 1-8 active sinks on 36T Grace)
+         * but candidate lists are large, parallelize across disjoint candidate slices of
+         * each active and merge thread-local AccumData in deterministic thread order.
+         * Restricted to EpsilonAtomic specs so BitwiseReadonly specs preserve exact serial
+         * candidate reduction order regardless of thread count. */
+        if constexpr (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::EpsilonAtomic) {
+        if(omp_eligible && max_thr > 1 && N >= 1 && N < max_thr / 2) {
+            if(total_pairs < 0) {
+                total_pairs = 0;
+                for(int aa = 0; aa < N; aa++) {total_pairs += (long long)get_cands(aa).second;}
             }
-            return;
+            if(total_pairs >= 4096LL) {
+                using AccumData = typename Spec::AccumData;
+                const int nthr = max_thr;
+                std::vector<AccumData> tacc((size_t)nthr);
+                for(int aa = 0; aa < N; aa++) {
+                    const auto span = get_cands(aa);
+                    const int *cands_ptr = span.first;
+                    const int  cands_len = span.second;
+                    if(cands_len < 2048) {
+                        eval_one(aa);
+                        continue;
+                    }
+                    Spec::zero_accum(accums[aa]);
+                    typename Spec::ActiveData a_bound = actives[aa];
+                    if constexpr (nlr_spec_has_bind_active_to_eval_context_v<Spec>) {
+                        Spec::bind_active_to_eval_context(ctx, a_bound);
+                    }
+                    const auto& a_ref = a_bound;
+                    int used_threads = 0;
+#pragma omp parallel num_threads(nthr)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const int actual_nthr = omp_get_num_threads();
+#pragma omp single nowait
+                        used_threads = actual_nthr;
+                        AccumData &la = tacc[(size_t)tid];
+                        Spec::zero_accum(la);
+                        ScatterData s{};
+                        const int k0 = (int)((long long)cands_len * tid / actual_nthr);
+                        const int k1 = (int)((long long)cands_len * (tid + 1) / actual_nthr);
+                        for(int kk = k0; kk < k1; kk++) {
+                            int j = cands_ptr[kk];
+                            if constexpr (nlr_spec_writes_neighbour_motion_v<Spec> && !nlr_spec_marks_motion_targets_inline_v<Spec>) {gx_motion_target_mark(motion_targets, j);}
+                            NeighborData nb = load(aa, kk, j, a_ref);
+                            Spec::pair_kernel(a_ref, nb, la, s, cs);
+                        }
+                    }
+                    for(int th = 0; th < used_threads; th++) {Spec::merge_accum(accums[aa], tacc[(size_t)th]);}
+                }
+                return;
+            }
         }
-    }
-    }
+        }
 #endif
 
-    if(eval_use_omp) {
-        const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
+        if(eval_use_omp) {
+            const int omp_chunk = nlr_modeb_omp_chunk(N, MODEB_OMP_CHUNK_ACTIVE);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, omp_chunk)
 #endif
-        for(int aa = 0; aa < N; aa++) eval_one(aa);
-    } else {
-        for(int aa = 0; aa < N; aa++) eval_one(aa);
+            for(int aa = 0; aa < N; aa++) eval_one(aa);
+        } else {
+            for(int aa = 0; aa < N; aa++) eval_one(aa);
+        }
+    };
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if constexpr (nlr_mode_b_cache_eligible<Spec>) {
+        using Entry = typename Spec::ModeBCacheEntry;
+        if(local_epoch_entries && N == 1) {
+            const auto *packed = static_cast<const Entry *>(local_epoch_entries);
+            evaluate([&](int aa, int k, int j, const typename Spec::ActiveData& active) -> NeighborData {
+                const int slot = mode_b_neighbor_indices.find_slot(j);
+                return slot >= 0 ? Spec::load_neighbor_cached(ctx, j, packed[slot]) : load_neighbor(aa, k, j, active);
+            });
+            return;
+        }
+        /* The shared cache must stay outside OpenMP regions, including serialized ones.
+         * Keep ForceSerialReference local epochs without a retained snapshot on the direct evaluator. */
+        if(N >= 1 && eval_policy != EvalOMPPolicy::ForceSerialReference &&
+#ifdef _OPENMP
+           !omp_in_parallel() && omp_get_level() == 0 &&
+#endif
+           ctx.P == P && gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent()) {
+            auto& cache = mode_b_neighbor_indices;
+            auto& entries = mode_b_neighbor_entries<Entry>;
+            const bool allow_gpu_pack = !gizmo_gpu_default_space_is_host();
+            const Entry *packed = nullptr;
+            try {
+                if(cache.build(N, std::min(ghost_get_num_local(), ctx.num_total), get_cands, allow_gpu_pack)) {
+                    const auto& unique = cache.unique_indices;
+                    const int count = (int)unique.size();
+                    packed = entries.template pack_device<Spec>(ctx, unique);
+                    if(!packed && count > 0 && N >= 16 && cache.last_local_pairs >= 2 * unique.size()) {
+                        if(entries.host.size() < unique.size()) {entries.host.resize(count);}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(eval_policy == EvalOMPPolicy::AllowProduction && gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, count))
+#endif
+                        for(int k = 0; k < count; ++k) {Spec::pack_mode_b_cache_entry(ctx, unique[k], entries.host[k]);}
+                        packed = entries.host.data();
+                    }
+                }
+            } catch(const std::bad_alloc &) {}
+            if(packed) {
+                if(retain) {*retain = {packed, cache.current_epoch};}
+                evaluate([&](int aa, int k, int j, const typename Spec::ActiveData& active) -> NeighborData {
+                    const int slot = cache.pair_slots[cache.row_offsets[aa] + k];
+                    return slot >= 0 ? Spec::load_neighbor_cached(ctx, j, packed[slot]) : load_neighbor(aa, k, j, active);
+                });
+                return;
+            }
+        }
     }
+#endif
+
+    (void)retain; (void)local_epoch_entries;
+    evaluate(load_neighbor);
 }
 
 template <typename Spec, typename DeviceCtx>
@@ -950,7 +1620,8 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
                                        const std::vector<std::vector<int>>& per_active_cands,
                                        typename Spec::AccumData *accums,
                                        const typename Spec::CallScalars& cs,
-                                       EvalOMPPolicy eval_policy)
+                                       EvalOMPPolicy eval_policy,
+                                       ModeBNeighborCacheSnapshot *retain = nullptr)
 {
     evaluate_pairs_post_drift_with_getter<Spec>(
         ctx, actives, N,
@@ -958,7 +1629,7 @@ static void evaluate_pairs_post_drift(const DeviceCtx& ctx,
             const auto& v = per_active_cands[aa];
             return {v.data(), (int)v.size()};
         },
-        accums, cs, eval_policy);
+        accums, cs, eval_policy, retain);
 }
 
 /* ============================================================================
@@ -1308,7 +1979,8 @@ struct NlrPeerAnswerHostWalk {
                        NlrModeBPeerIterCache *peer_cache = nullptr,
                        const std::vector<NlrModeBPeerIterCache::Key> *peer_cache_keys = nullptr,
                        bool peer_cache_populate = true,
-                       bool peer_cache_exact_match = false)
+                       bool peer_cache_exact_match = false,
+                       ModeBNeighborCacheSnapshot *retain = nullptr)
     {
         const int K = (int)peer_actives.size();
         if(K <= 0) return;
@@ -1406,7 +2078,7 @@ struct NlrPeerAnswerHostWalk {
                         const auto &v = cand_miss[mi];
                         return {v.data(), (int)v.size()};
                     },
-                    peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction);
+                    peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction, retain);
                 return;
             }
         }
@@ -1431,7 +2103,7 @@ struct NlrPeerAnswerHostWalk {
 
         /* Evaluate PEER queries post-drift -> peer_replies, shipped back to home rank. */
         evaluate_pairs_post_drift<Spec>(ctx, peer_actives.data(), K,
-                                          cand_peer_tree, peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction);
+                                          cand_peer_tree, peer_replies_out.data(), cs, EvalOMPPolicy::AllowProduction, retain);
     }
 };
 
@@ -1451,7 +2123,13 @@ static void nlr_motion_targets_open(void)
             endrun(90001040);
             return;
         }
-        gx_motion_target_begin_call();
+        const bool coherent_shadow = gizmo_particle_storage_is_device_resident() && gizmo_gpu_memory_is_host_coherent();
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+        const bool refresh_shadow = coherent_shadow;
+#else
+        const bool refresh_shadow = nlr_spec_writes_neighbour_mass<Spec>::value && coherent_shadow;
+#endif
+        gx_motion_target_begin_call(refresh_shadow);
     }
 }
 template <typename Spec>
@@ -1920,7 +2598,8 @@ static void mode_b_remote_evaluate_into_buffer(
     bool populate_cache = true,                       /* false for read-only consumer hits */
     int iter_index = 0,                               /* current iteration (envelope inflation applies at iter > 0) */
     NlrModeBPeerIterCache *peer_cache = nullptr,      /* optional receiver-side cross-iter/step candidate cache */
-    bool peer_cache_populate = true)                  /* false for read-only peer-cache consumers */
+    bool peer_cache_populate = true,                 /* false for read-only peer-cache consumers */
+    ModeBNeighborCacheSnapshot *retain = nullptr)
 {
     using ActiveData    = typename Spec::ActiveData;
     using AccumData     = typename Spec::AccumData;
@@ -2010,6 +2689,9 @@ static void mode_b_remote_evaluate_into_buffer(
     std::vector<SelfCandRef>      flat_self_refs;
     bool use_flat_self_cands = false;
     if(n_miss > 0) {
+        if constexpr (!nlr_spec_writes_neighbour_mass<Spec>::value) {
+            host_walk_shadow_ensure_built();
+        }
         if(nt > 1) {
             use_flat_self_cands = true;
             flat_self_refs.assign(n_miss, SelfCandRef{0, 0, 0});
@@ -2056,9 +2738,21 @@ static void mode_b_remote_evaluate_into_buffer(
                                              (double)actives[aa].pos[2]};
                         sink.clear_all();
                         scratch.clear();
-                        mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
-                                                Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                                &scratch, topleaf_map, sink, jscale);
+                        if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                            if(gizmo_particle_storage_is_device_resident()) {
+                                mode_b_walk_and_export_raw(pos_arr, h_q, neighbor_type_mask,
+                                                           Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                           &scratch, topleaf_map, sink, jscale);
+                            } else {
+                                mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                        Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                        &scratch, topleaf_map, sink, jscale);
+                            }
+                        } else {
+                            mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                    &scratch, topleaf_map, sink, jscale);
+                        }
                         if(!scratch.empty()) {
                             const size_t off = lcands.size();
                             lcands.insert(lcands.end(), scratch.begin(), scratch.end());
@@ -2122,9 +2816,21 @@ static void mode_b_remote_evaluate_into_buffer(
                                          (double)actives[aa].pos[2]};
                     export_sink.clear_all();
                     scratch.clear();
-                    mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
-                                            Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
-                                            &scratch, topleaf_map, export_sink, jscale);
+                    if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                        if(gizmo_particle_storage_is_device_resident()) {
+                            mode_b_walk_and_export_raw(pos_arr, h_q, neighbor_type_mask,
+                                                       Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                       &scratch, topleaf_map, export_sink, jscale);
+                        } else {
+                            mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                    Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                    &scratch, topleaf_map, export_sink, jscale);
+                        }
+                    } else {
+                        mode_b_walk_and_export(pos_arr, h_q, neighbor_type_mask,
+                                                Spec::search_mode, nlr_spec_modeb_sym_step_cache_policy_v<Spec>,
+                                                &scratch, topleaf_map, export_sink, jscale);
+                    }
                     if(!scratch.empty()) {
                         const size_t off = lcands.size();
                         lcands.insert(lcands.end(), scratch.begin(), scratch.end());
@@ -2191,7 +2897,42 @@ static void mode_b_remote_evaluate_into_buffer(
                         queries[(size_t)mi * 4u + 2] = (double)actives[aa].pos[2];
                         queries[(size_t)mi * 4u + 3] = use_envelope ? miss_walk_radii[mi] : (double)actives[aa].h_search;
                     }
-                    if(mode_b_drift_distinct_candidates(flat_self_cands) == 0) {
+                    bool gpu_filtered_self = false;
+                    if constexpr (nlr_spec_modeb_omp_work_per_active_v<Spec> >= 64 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC) {
+                        if(gizmo_particle_storage_is_device_resident() && total_cands >= 4096 && total_cands <= (size_t)INT_MAX) {
+                            std::vector<int> raw_off((size_t)n_miss + 1, 0), raw;
+                            raw.reserve(total_cands);
+                            std::vector<ModeBDeviceQuery> q((size_t)n_miss);
+                            for(int mi = 0; mi < n_miss; mi++) {
+                                q[(size_t)mi].pos[0] = queries[(size_t)mi * 4u + 0];
+                                q[(size_t)mi].pos[1] = queries[(size_t)mi * 4u + 1];
+                                q[(size_t)mi].pos[2] = queries[(size_t)mi * 4u + 2];
+                                q[(size_t)mi].h_search = queries[(size_t)mi * 4u + 3];
+                                const SelfCandRef &ref = flat_self_refs[mi];
+                                if(ref.len > 0) {
+                                    const int *ptr = flat_self_cands[(size_t)ref.tid].data() + ref.off;
+                                    raw.insert(raw.end(), ptr, ptr + ref.len);
+                                }
+                                raw_off[(size_t)mi + 1] = (int)raw.size();
+                            }
+                            std::vector<int> filtered_off, filtered;
+                            if(mode_b_gpu_filter_drift_filter(q.data(), n_miss, raw_off.data(), raw.data(),
+                                                              raw.size(), neighbor_type_mask, Spec::search_mode,
+                                                              rpol, jscale, filtered_off, filtered)) {
+                                flat_self_cands.resize(1);
+                                flat_self_cands[0].swap(filtered);
+                                for(int mi = 0; mi < n_miss; mi++) {
+                                    const int off0 = filtered_off[(size_t)mi];
+                                    const int len0 = filtered_off[(size_t)mi + 1] - off0;
+                                    flat_self_refs[mi] = SelfCandRef{0, (size_t)off0, len0};
+                                }
+                                gpu_filtered_self = true;
+                            }
+                        }
+                    }
+                    if(gpu_filtered_self) {
+                        /* Already filtered & drifted in HBM3e; flat_self_cands[0] holds exact accepted lists. */
+                    } else if(mode_b_drift_distinct_candidates(flat_self_cands) == 0) {
                         const int nthr = std::max(1, gizmo_host_thread_count());
                         const int chunk = (n_miss < 4 * nthr) ? 1 : gizmo_omp_particle_chunk((long long)n_miss);
                         const bool filter_omp = (n_miss >= 2) &&
@@ -2368,7 +3109,7 @@ static void mode_b_remote_evaluate_into_buffer(
                     const auto& v = cand_self_tree[mi];
                     return {v.data(), (int)v.size()};
                 },
-                accums_out, cs, EvalOMPPolicy::AllowProduction);
+                accums_out, cs, EvalOMPPolicy::AllowProduction, retain);
             if(progress_xch) {progress_xch->progress();}
         }
     };
@@ -2587,7 +3328,7 @@ static void mode_b_remote_evaluate_into_buffer(
                                                 use_peer_cache ? peer_cache : nullptr,
                                                 use_peer_cache ? &peer_cache_keys : nullptr,
                                                 peer_cache_populate,
-                                                kSymPeerCache);
+                                                kSymPeerCache, retain);
             {
                 std::vector<std::vector<XReply>> replies_for_group(group_peers.size());
                 for(size_t gi = 0; gi < group_peers.size(); gi++) {
@@ -3325,8 +4066,18 @@ static inline void nlr_stream_copy_hbm(void *dst, const void *src, size_t nbytes
 
 extern "C" int nlr_mode_a_hbm_mirror_trim_if_idle(void)
 {
-    if(g_nlr_hbm_mirror_in_use > 0) {return 0;}
-    if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return 0;}
+    int trimmed = g_mode_b_eval_pool.trim_if_idle();
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    trimmed |= nlr_trim_mode_b_cache_for<DensitySpec>();
+#ifdef SINK_PARTICLES
+    trimmed |= nlr_trim_mode_b_cache_for<SinkEnv1Spec>();
+#if defined(SINK_GRAVACCRETION) && (SINK_GRAVACCRETION == 0)
+    trimmed |= nlr_trim_mode_b_cache_for<SinkEnv2Spec>();
+#endif
+#endif
+#endif
+    if(g_nlr_hbm_mirror_in_use > 0) {return trimmed;}
+    if(g_nlr_hbm_mirror_c == nullptr && g_nlr_hbm_mirror_p == nullptr) {return trimmed;}
     gx_fence_ngl_streams("nlr_mode_a_hbm_mirror_trim");
     if(g_nlr_hbm_mirror_c != nullptr) {gizmo_gpu_free_device_unfenced(g_nlr_hbm_mirror_c); g_nlr_hbm_mirror_c = nullptr;}
     if(g_nlr_hbm_mirror_p != nullptr) {gizmo_gpu_free_device_unfenced(g_nlr_hbm_mirror_p); g_nlr_hbm_mirror_p = nullptr;}
@@ -3848,9 +4599,16 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     }
     if(d_actives != NULL && use_device_writeback) {
         d_accums = (AccumData *) gizmo_gpu_alloc_device(accum_bytes, "modea_accum_data");
-    } else if(d_actives != NULL
+        if(d_accums == NULL) {
+            /* DeviceSpace HBM pressure: fall back cleanly to host-writeback ladder before stopping. */
+            use_device_writeback = false;
+        }
+    }
+    if(d_actives != NULL
+       && d_accums == NULL
+       && !use_device_writeback
        && !gizmo_gpu_default_space_is_host()
-       && !gizmo_particle_storage_device_reads_in_place()) {
+       && !gizmo_gpu_memory_is_host_coherent()) {
         if(accum_bytes <= NLR_MODE_A_PINNED_ACCUM_CAP_BYTES) {
             void *h_pin = nlr_modea_acquire_pinned_accum(accum_bytes);
             if(h_pin != nullptr) {
@@ -4507,8 +5265,8 @@ static bool nlr_mode_b_switched_on(void)
            gizmo_nlr_modeb_threshold_max_for(nullptr, nlr_spec_threshold_max<Spec>(default_max)) > 0;
 }
 
-/* The per-iteration reduction of a one-subgroup Mode D call: {summed actives, busiest rank's actives, stop code}, as one
- * element of three long longs, summed / maximum / maximum. */
+/* The one-subgroup iteration vote: sum of remaining slots, maximum of a
+ * scheduling value (rank activity or encoded next epoch), maximum stop flag/code. */
 static void nlr_count_triple_reduce(void *in, void *inout, int *len, MPI_Datatype *)
 {
     const long long *a = (const long long *) in;
@@ -4528,24 +5286,22 @@ static MPI_Op nlr_count_triple_op(void)
     return op;
 }
 
-/* Whether a Mode D call's busiest rank still holds enough actives for Mode D: nlr_mode_d_min_actives_per_rank, or the
- * parameter file's per-rank bound (NeighborLoopModeDThresholdMax) when that is larger.  Asked when a call is routed,
- * and again after every iteration of an iterative Mode D call, whose converged actives drop out: a remainder below it
- * finishes on Mode B.  Collective input (a maximum over the ranks), so every rank answers alike. */
-static int nlr_mode_d_rank_bound(void)
+/* The local placement-dependent bound, raised to at least one device batch.
+ * Dispatch reduces it with MPI_MAX alongside the busiest rank's active count. */
+int nlr_mode_d_rank_bound(void)
 {
     int threshold_max = 0;
     gizmo_nlr_moded_thresholds(nullptr, &threshold_max);
     const int one_batch = nlr_mode_d_min_actives_per_rank();
     return (threshold_max > one_batch) ? threshold_max : one_batch;
 }
-static bool nlr_mode_d_feeds_device(int max_active)
+static bool nlr_mode_d_feeds_device(int max_active, int agreed_d_rank_bound)
 {
-    return max_active >= nlr_mode_d_rank_bound();
+    return max_active >= agreed_d_rank_bound;
 }
 
 template <typename Spec>
-NlrMode nlr_select_mode(long long sum_active, int max_active)
+NlrMode nlr_select_mode(long long sum_active, int max_active, int agreed_d_rank_bound)
 {
     int default_sum, default_max;
     nlr_default_modeb_thresholds(Spec::search_mode, &default_sum, &default_max);
@@ -4553,10 +5309,10 @@ NlrMode nlr_select_mode(long long sum_active, int max_active)
         return NlrMode::B;
     }
     if constexpr (nlr_spec_mode_d_eligible_v<Spec>) {
-        int TDS = 0;   /* the per-rank bound is nlr_mode_d_feeds_device's */
+        int TDS = 0;
         gizmo_nlr_moded_thresholds(&TDS, nullptr);
         if(sum_active > 0 && sum_active >= TDS) {
-            if(nlr_mode_d_feeds_device(max_active)) {return NlrMode::D;}
+            if(nlr_mode_d_feeds_device(max_active, agreed_d_rank_bound)) {return NlrMode::D;}
             /* Busiest rank below Mode D's per-rank bound: Mode B, unless the parameter file has
              * switched Mode B off, in which case the call keeps its usual path. */
             if(nlr_mode_b_switched_on<Spec>()) {return NlrMode::B;}
@@ -4769,7 +5525,7 @@ struct ModeDWorkspacePlan {
     long long arena_capacity_limit;          /* the most envelopes the round arena may ever hold: E, within the index range */
     long long arena_min_envelopes;           /* the arena at admission: room for one worst-case active */
     long long segment_records;               /* S: records of one staging message, either kind */
-    long long device_bytes;                  /* what admission allocates on the device */
+    long long device_bytes;                  /* device bytes required at admission, including the GPU-direct ring when selected */
     long long iteration_actives;             /* actives whose iteration state the call keeps on the device (0: the host keeps it) */
     long long scratch_bytes;                 /* one active's iteration scratch */
     long long iteration_subgroups;           /* the subgroups of a call iterating on the device (one live count each) */
@@ -4816,7 +5572,7 @@ static long long mode_d_worst_envelopes_per_active(void)
 }
 
 /* Every message a Mode D call posts is one staging message at most, so MPI's int byte count always holds it. */
-static_assert(GX_MODE_D_STAGING_MAX_MESSAGE_BYTES <= (size_t) INT_MAX,
+static_assert(GX_MODE_D_STAGING_SLAB_BYTES_COHERENT / 4 <= (size_t) INT_MAX,
               "a Mode D staging message must fit one MPI byte count");
 
 /* The round arena: what one round holds per envelope or per record, carved out of one allocation for a capacity of
@@ -4878,6 +5634,24 @@ struct ModeDLeasePool {
 };
 static ModeDLeasePool g_mode_d_lease_pool;
 
+/* Keep the drained MPI ring at a stable device address between leases for GTL's IPC registrations. */
+struct ModeDDeviceRingCache {
+    char *base = nullptr;
+    size_t bytes = 0;
+    bool in_use = false;
+};
+static ModeDDeviceRingCache g_mode_d_device_ring;
+
+int mode_d_gpudirect_ring_trim_if_idle(void)
+{
+    ModeDDeviceRingCache &ring = g_mode_d_device_ring;
+    if(!ring.base || ring.in_use) {return 0;}
+    /* A lease detaches only after all MPI requests and device accesses to its ring have drained. */
+    gizmo_gpu_free_mpi_direct(ring.base);
+    ring = ModeDDeviceRingCache{};
+    return 1;
+}
+
 /* Give a buffer to the pool's row k; whichever of it and what the row held is smaller is freed. */
 static void mode_d_pool_keep(int k, void *ptr, long long bytes)
 {
@@ -4924,11 +5698,364 @@ static void mode_d_lease_pool_release(void)
     pool = ModeDLeasePool{};
 }
 
-/* Everything a Mode D call holds, released together.  On any route out of the call -- the vote declining it,
- * an early return, its normal end -- the destructor gives back the storage and retires the touched-set epoch the
- * walk preparation opened.  A recorder left held would refuse every later epoch, which pins the fused walk to its
- * fallback for the rest of the run while looking exactly like the mechanism working.  The top-leaf map is not
- * the call's: it belongs to the tree (gx_top_leaf_map_*). */
+static void mode_d_copy_async_to_host(const Kokkos::DefaultExecutionSpace &space, void *host_dst, const void *device_src, size_t bytes);
+static void mode_d_copy_async_to_device(const Kokkos::DefaultExecutionSpace &space, void *device_dst, const void *host_src, size_t bytes);
+
+static void mode_d_record_copy(GizmoGpuEvent &event, const Kokkos::DefaultExecutionSpace &space)
+{
+    if(event.record(space) != 0) {
+        gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: a Mode D copy completion event could not be recorded",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+static int mode_d_query_event(const GizmoGpuEvent &event)
+{
+    const int status = event.query();
+    if(status == GIZMO_GPU_EVENT_ERROR) {
+        gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: the device failed during a Mode D copy or evaluation",
+                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    return status;
+}
+
+/* ModeDSegmentStream's host implementation constructs and inspects the wire header on
+ * the CPU. The device variant uses the same count exchange, ring sizes, tags and wire
+ * records. Only the received header is copied to the existing pinned slab for validation. */
+class ModeDExchangeStream {
+    using HostStream = ModeDSegmentStream;
+public:
+    using Segment = HostStream::Segment;
+    enum { SLOTS = HostStream::SLOTS, ROLES = HostStream::ROLES, QUERIES_OUT = HostStream::QUERIES_OUT,
+           QUERIES_IN = HostStream::QUERIES_IN, REPLIES_OUT = HostStream::REPLIES_OUT, REPLIES_IN = HostStream::REPLIES_IN };
+
+    int reserve(int ntask) {return host.reserve(ntask);}
+    void attach(char *const base[ROLES], size_t slot_bytes) {host.attach(base, slot_bytes);}
+
+    static size_t device_bytes(size_t q, size_t r, int segment_records)
+    {
+        if(gizmo_gpu_default_space_is_host() || gizmo_gpu_memory_is_host_coherent()) {return 0;}
+        return 2 * SLOTS * (slot_stride(q, segment_records) + slot_stride(r, segment_records));
+    }
+
+    bool device_direct() const {return device_ != nullptr;}
+    bool try_device(size_t query_bytes, size_t reply_bytes, int segment_records)
+    {
+#if defined(CRAY_MPICH_VERSION)
+        /* Cray MPICH requires MPI_ANY_SOURCE for Mode-D rendezvous progress (MPI_Improbe deadlocks),
+         * while MPI_ANY_SOURCE slot reuse on raw hipMalloc rings triggers Cray GTL IPC=1 faults on
+         * full-domain steps and adds +3,865 per-segment pack launches for only ~0.2 s. Use the
+         * rock-solid pinned host ModeDSegmentStream on Cray MPICH. */
+        (void)query_bytes; (void)reply_bytes; (void)segment_records;
+        return false;
+#endif
+        if(device_) {return true;}
+        ModeDDeviceRingCache &cache = g_mode_d_device_ring;
+        const size_t bytes = device_bytes(query_bytes, reply_bytes, segment_records);
+        if(!bytes || cache.in_use || core_.reserve(NTask)) {return false;}
+        try {
+            for(Ring &ring : rings_) {
+                ring.cursor.reserve(NTask);
+#if !defined(CRAY_MPICH_VERSION)
+                ring.receiving.reserve(NTask);
+#endif
+            }
+        } catch(const std::bad_alloc &) {return false;}
+        cache.in_use = true;
+        if(cache.bytes < bytes
+           && (!gizmo_device_has_room(bytes, MODE_D_DEVICE_FREE_FRACTION)
+               || !gizmo_gpu_grow_mpi_direct(cache.base, cache.bytes, bytes, "ngl_moded_mpi_segments"))) {
+            cache.in_use = false;
+            return false;
+        }
+        size_t offset = 0;
+        for(int role = 0; role < ROLES; role++) {
+            Ring &ring = rings_[role];
+            ring.record_bytes = role <= QUERIES_IN ? query_bytes : reply_bytes;
+            ring.stride = slot_stride(ring.record_bytes, segment_records);
+            ring.offset = offset;
+            offset += SLOTS * ring.stride;
+        }
+        segment_records_ = segment_records;
+        device_ = cache.base;
+        return true;
+    }
+
+    void release_device()
+    {
+        if(round_open_) {broken("REVIEWED_HARD_MID_PROTOCOL: device segment storage retired during a Mode D round");}
+        if(device_) {
+            device_ = nullptr;
+            g_mode_d_device_ring.in_use = false;
+        }
+    }
+
+    void release_storage()
+    {
+        release_device();
+        host.release_storage();
+        core_.release_storage();
+        for(Ring &ring : rings_) {
+            std::vector<int>().swap(ring.cursor);
+#if !defined(CRAY_MPICH_VERSION)
+            std::vector<int>().swap(ring.receiving);
+#endif
+        }
+    }
+
+    int begin_round(int round, const int *counts, int segment_records, size_t q, size_t r)
+    {
+        if(!device_direct()) {return host.begin_round(round, counts, segment_records, q, r);}
+        if(round_open_) {broken("REVIEWED_HARD_MID_PROTOCOL: a Mode D device segment round opened before its predecessor drained");}
+        if(q != rings_[QUERIES_OUT].record_bytes || r != rings_[REPLIES_OUT].record_bytes || segment_records != segment_records_) {
+            broken("REVIEWED_HARD_MID_PROTOCOL: a Mode D device segment round differs from its admitted geometry");
+        }
+        round_ = round; errors_ = 0;
+        core_.exchange_counts(counts);
+        for(int peer = 0; peer < NTask; peer++) {
+            if(sent_count(peer) < 0 || recv_count(peer) < 0) {return 1;}
+        }
+        long long outbound = 0, inbound = 0;
+        for(int peer = 0; peer < NTask; peer++) {outbound += segments_to(peer); inbound += segments_from(peer);}
+        for(int role = 0; role < ROLES; role++) {
+            Ring &ring = rings_[role];
+            ring.expected = (role == QUERIES_OUT || role == REPLIES_IN) ? outbound : inbound;
+            ring.posted = 0;
+            ring.cursor.assign(NTask, 0);
+#if !defined(CRAY_MPICH_VERSION)
+            if(is_inbound(role)) {
+                ring.receiving.assign(NTask, 0);
+                ring.probe_start = (ThisTask + 1) % NTask;
+            }
+#endif
+        }
+        round_open_ = true;
+        post_receives(QUERIES_IN);
+        post_receives(REPLIES_IN);
+        return 0;
+    }
+
+    int sent_count(int p) const {return device_direct() ? core_.sent_counts[p] : host.sent_count(p);}
+    int recv_count(int p) const {return device_direct() ? core_.recv_counts[p] : host.recv_count(p);}
+    int segments_to(int p) const {return device_direct() ? segments(sent_count(p)) : host.segments_to(p);}
+    int segments_from(int p) const {return device_direct() ? segments(recv_count(p)) : host.segments_from(p);}
+    int records_in_segment(int count, int index) const
+    {
+        return device_direct() ? std::min(segment_records_, count - index * segment_records_) : host.records_in_segment(count, index);
+    }
+
+    void progress()
+    {
+        if(!device_direct()) {host.progress(); return;}
+        const auto &space = gx_mode_d_copy_space();
+        for(int role = 0; role < ROLES; role++) {
+            for(int k = 0; k < SLOTS; k++) {
+                Slot &slot = rings_[role].slots[k];
+                if(slot.state != Posted) {continue;}
+                int done = 0;
+                MPI_Status status;
+                MPI_Test(&slot.request, &done, &status);
+                if(!done) {continue;}
+                if(!is_inbound(role)) {slot.state = Free; continue;}
+                slot.source = status.MPI_SOURCE;
+                MPI_Get_count(&status, MPI_BYTE, &slot.bytes);
+                mode_d_copy_async_to_host(space, header_host(role, k), message(role, k), sizeof(ModeDSegmentHeader));
+                mode_d_record_copy(gx_mode_d_copy_event(role, k), space);
+                slot.state = ReadingHeader;
+            }
+        }
+        post_receives(QUERIES_IN);
+        post_receives(REPLIES_IN);
+    }
+
+    int free_slots(int role, int *out)
+    {
+        if(!device_direct()) {return host.free_slots(role, out);}
+        int n = 0;
+        for(int k = 0; k < SLOTS; k++) {if(rings_[role].slots[k].state == Free) {out[n++] = k;}}
+        return n;
+    }
+
+    char *payload(int role, int slot) const
+    {
+        return device_direct() ? message(role, slot) + sizeof(ModeDSegmentHeader) : host.payload(role, slot);
+    }
+
+    template<typename Record, typename Pack>
+    void pack_device(int role, int slot, int index, int records, int status, const Pack &pack)
+    {
+        char *dst = message(role, slot);
+        Record *payload_dst = reinterpret_cast<Record *>(dst + sizeof(ModeDSegmentHeader));
+        const ModeDSegmentHeader header{round_, ThisTask, index, records, status};
+        gizmo_gpu_kernel_launch_async(gx_mode_d_copy_space(), "mode_d_pack_mpi_segment", records, KOKKOS_LAMBDA(int k) {
+            if(k == 0) {memcpy(dst, &header, sizeof(header));}
+            pack(payload_dst + k, k);
+        }, __FILE__, __LINE__);
+    }
+
+    void copy_received(int role, int slot, void *dst, size_t bytes) const
+    {
+        const auto &space = gx_mode_d_copy_space();
+        char *src = payload(role, slot);
+        if(device_direct()) {Kokkos::deep_copy(space, ModeDDeviceBytes((char *) dst, bytes), ModeDDeviceBytes(src, bytes));}
+        else {mode_d_copy_async_to_device(space, dst, src, bytes);}
+    }
+
+    void send_query_segment(int slot, int dest, int index, int records)
+    {
+        if(device_direct()) {send(QUERIES_OUT, slot, dest, index, records, sent_count(dest));}
+        else {host.send_query_segment(slot, dest, index, records);}
+    }
+    void send_reply_segment(int slot, int dest, int index, int records, int status)
+    {
+        if(device_direct()) {send(REPLIES_OUT, slot, dest, index, records, recv_count(dest));}
+        else {host.send_reply_segment(slot, dest, index, records, status);}
+    }
+    bool next_query_segment(Segment &seg) {return device_direct() ? next_ready(QUERIES_IN, seg) : host.next_query_segment(seg);}
+    bool next_reply_segment(Segment &seg) {return device_direct() ? next_ready(REPLIES_IN, seg) : host.next_reply_segment(seg);}
+
+    void release(int role, int slot)
+    {
+        if(device_direct()) {rings_[role].slots[slot].state = Free;}
+        else {host.release(role, slot);}
+    }
+
+    bool round_complete()
+    {
+        if(!device_direct()) {return host.round_complete();}
+        for(const Ring &ring : rings_) {
+            if(ring.posted != ring.expected) {return false;}
+            for(const Slot &slot : ring.slots) {if(slot.state != Free) {return false;}}
+        }
+        round_open_ = false;
+        return true;
+    }
+    int errors_seen() const {return device_direct() ? errors_ : host.errors_seen();}
+
+private:
+    enum State {Free, Posted, ReadingHeader, Ready, Held};
+    struct Slot {
+        MPI_Request request = MPI_REQUEST_NULL;
+        State state = Free;
+        int source = -1, bytes = 0;
+    };
+    struct Ring {
+        Slot slots[SLOTS];
+        std::vector<int> cursor;
+        size_t stride = 0, offset = 0, record_bytes = 0;
+        long long expected = 0, posted = 0;
+#if !defined(CRAY_MPICH_VERSION)
+        std::vector<int> receiving;
+        int probe_start = 0;
+#endif
+    };
+    HostStream host;
+    Ring rings_[ROLES];
+    BoundedPeerExchangeCore core_;
+    char *device_ = nullptr;
+    int round_ = 0, segment_records_ = 0, errors_ = 0;
+    bool round_open_ = false;
+
+    static bool is_inbound(int role) {return role == QUERIES_IN || role == REPLIES_IN;}
+    static int tag(int role) {return role <= QUERIES_IN ? TAG_MODE_D_QUERY_SEGMENT : TAG_MODE_D_REPLY_SEGMENT;}
+    static size_t slot_stride(size_t record_bytes, int segment_records)
+    {
+        const size_t message_bytes = sizeof(ModeDSegmentHeader) + (size_t) segment_records * record_bytes;
+        const size_t alignment = alignof(ModeDSegmentHeader);
+        return ((message_bytes + alignment - 1) / alignment) * alignment;
+    }
+    int segments(int count) const {return count > 0 ? 1 + (count - 1) / segment_records_ : 0;}
+    char *message(int role, int slot) const {return device_ + rings_[role].offset + (size_t) slot * rings_[role].stride;}
+    static char *header_host(int role, int slot) {return gx_mode_d_staging_slab(role, 0) + (size_t) slot * sizeof(ModeDSegmentHeader);}
+
+    [[noreturn]] static void broken(const char *reason)
+    {
+        gizmo_fatal_hard_exit_reviewed(90002004, reason, __FILE__, __LINE__, __FUNCTION__);
+    }
+
+    void post_receives(int role)
+    {
+        Ring &ring = rings_[role];
+#if !defined(CRAY_MPICH_VERSION)
+        int steps = 0, visits = 0;
+#endif
+        for(int k = 0; k < SLOTS && ring.posted < ring.expected; k++) {
+            Slot &slot = ring.slots[k];
+            if(slot.state != Free) {continue;}
+#if defined(CRAY_MPICH_VERSION)
+            MPI_Irecv(message(role, k), (int) ring.stride, MPI_BYTE, MPI_ANY_SOURCE, tag(role), MPI_COMM_WORLD, &slot.request);
+#else
+            MPI_Message matched;
+            int found = 0;
+            while(steps < NTask && visits < SLOTS && !found) {
+                steps++;
+                const int peer = ring.probe_start;
+                ring.probe_start = (peer + 1) % NTask;
+                const int owed = role == QUERIES_IN ? segments_from(peer) : segments_to(peer);
+                if(ring.receiving[peer] >= owed) {continue;}
+                visits++;
+                MPI_Improbe(peer, tag(role), MPI_COMM_WORLD, &found, &matched, MPI_STATUS_IGNORE);
+                if(found) {ring.receiving[peer]++; ring.probe_start = peer;}
+            }
+            if(!found) {break;}
+            MPI_Imrecv(message(role, k), (int) ring.stride, MPI_BYTE, &matched, &slot.request);
+#endif
+            slot.state = Posted;
+            ring.posted++;
+        }
+    }
+
+    void send(int role, int k, int dest, int index, int records, int count)
+    {
+        Ring &ring = rings_[role];
+        Slot &slot = ring.slots[k];
+        const size_t bytes = sizeof(ModeDSegmentHeader) + (size_t) records * ring.record_bytes;
+        if(slot.state != Free || index != ring.cursor[dest] || index >= segments(count) ||
+           records != records_in_segment(count, index) || bytes > ring.stride) {
+            broken("REVIEWED_HARD_MID_PROTOCOL: an outgoing Mode D device segment has the wrong order or size");
+        }
+        /* The progress loop has observed the pack event on copy_space before posting here. */
+        MPI_Isend(message(role, k), (int) bytes, MPI_BYTE, dest, tag(role), MPI_COMM_WORLD, &slot.request);
+        slot.state = Posted; ring.posted++; ring.cursor[dest]++;
+    }
+
+    bool next_ready(int role, Segment &out)
+    {
+        Ring &ring = rings_[role];
+        for(int k = 0; k < SLOTS; k++) {
+            Slot &slot = ring.slots[k];
+            if(slot.state == ReadingHeader && mode_d_query_event(gx_mode_d_copy_event(role, k)) == GIZMO_GPU_EVENT_COMPLETE) {
+                slot.state = Ready;
+            }
+            if(slot.state != Ready) {continue;}
+            const long long body = (long long) slot.bytes - (long long) sizeof(ModeDSegmentHeader);
+            const int record_bytes = (int) ring.record_bytes;
+            if(body <= 0 || body % record_bytes != 0 || body / record_bytes > segment_records_) {
+                broken("REVIEWED_HARD_MID_PROTOCOL: a Mode D device segment is not a header plus whole records");
+            }
+            const int src = slot.source, got = body / record_bytes;
+            const int count = role == QUERIES_IN ? recv_count(src) : sent_count(src);
+            const int nseg = segments(count), cursor = ring.cursor[src];
+            if(cursor >= nseg) {broken("REVIEWED_HARD_MID_PROTOCOL: a sender sent more Mode D device segments than it counted");}
+            ModeDSegmentHeader h;
+            memcpy(&h, header_host(role, k), sizeof(h));
+            const int want = records_in_segment(count, cursor);
+            const bool legal_status = h.status == 0 || (role == REPLIES_IN && h.status == 1);
+            const bool consistent = h.source == src && h.round == round_ && h.records == got && legal_status;
+            if(consistent && h.index > cursor && h.index < nseg) {continue;}
+            out = {k, src, cursor, want, (consistent && h.index == cursor && got == want) ? h.status : 1};
+            if(out.status) {errors_++;}
+            ring.cursor[src]++;
+            slot.state = Held;
+            return true;
+        }
+        return false;
+    }
+};
+
+/* The destructor gives back a Mode D call's storage and retires the touched-set epoch opened by walk preparation,
+ * including on admission refusal and early return. A held recorder would refuse later epochs and pin the fused
+ * walk to its fallback. The top-leaf map belongs to the tree (gx_top_leaf_map_*). */
 struct ModeDCallLease {
     GxDeviceTreeView   tree{};
     GxTopLeafMapView   map{};
@@ -4971,7 +6098,7 @@ struct ModeDCallLease {
     int        iter_on = 0, iter_which = 0;      /* host: whether the device holds the state, which list is current */
     std::vector<int> iter_counts_host;           /* host: iter_count read back (reserved at admission) */
 
-    ModeDSegmentStream stream;   /* the exchange, reused for every round of the call */
+    ModeDExchangeStream stream;   /* the exchange, reused for every round of the call */
     /* Host, reserved at admission so the exchange allocates nothing: per-peer counts and offsets of a round, and
      * the segments each of the two received batches holds. */
     struct BatchSegment {int source, index, records, offset, status;};
@@ -5021,11 +6148,11 @@ struct ModeDCallLease {
     }
 
     /* The arena back to the pool (the larger of it and what the pool holds is kept). */
-    void release_arena()
+    void release_arena(bool already_fenced = false)
     {
         ModeDLeasePool &pool = g_mode_d_lease_pool;
         if(arena.base) {
-            gx_fence_ngl_streams("mode_d_arena_release");
+            if(!already_fenced) {gx_fence_ngl_streams("mode_d_arena_release");}
             if(pool.arena && pool.arena_bytes >= arena.bytes) {gizmo_gpu_free_device_unfenced(arena.base);}
             else {gizmo_gpu_free_device_unfenced(pool.arena); pool.arena = arena.base; pool.arena_bytes = arena.bytes;}
         }
@@ -5034,19 +6161,19 @@ struct ModeDCallLease {
 
     void release()
     {
+        stream.release_storage();
         ModeDLeaseBuffer rows[MODE_D_LEASE_BUFFERS];
         buffers(rows, 0, 0, 0, 0, 0);
-        int any = 0;
+        int any = (arena.base != nullptr) ? 1 : 0;
         for(const ModeDLeaseBuffer &row : rows) {any |= (*row.slot != nullptr);}
-        /* Kernels and copies that use this storage are enqueued, not finished: wait for them. */
+        /* Kernels and copies that use this storage are enqueued, not finished: wait for them once. */
         if(any) {gx_fence_ngl_streams("mode_d_call_lease_release");}
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {mode_d_pool_keep(k, *rows[k].slot, row_bytes[k]); *rows[k].slot = nullptr; row_bytes[k] = 0;}
         batch_capacity[0] = batch_capacity[1] = 0;
         iter_on = 0; iter_which = 0;
         std::vector<int>().swap(iter_counts_host);
         flags = nullptr;
-        release_arena();
-        stream.release_storage();
+        release_arena(/*already_fenced=*/true);
         std::vector<int>().swap(peer_counts); std::vector<int>().swap(peer_offsets);
         for(int m = 0; m < 2; m++) {std::vector<BatchSegment>().swap(batch_segments[m]);}
         if(epoch_held) {gx_touched_set_retire(GX_TOUCHED_OWNER_FUSED_WALK); epoch_held = 0;}
@@ -5135,9 +6262,9 @@ static int mode_d_workspace_plan(long long num_active, size_t query_bytes, size_
 {
     *plan = ModeDWorkspacePlan{};
     if(NTask <= 1) {return 0;}
-    /* Payloads move through the staging in messages of at most GX_MODE_D_STAGING_MAX_MESSAGE_BYTES, a header
+    /* Payloads move through the staging in messages of at most gx_mode_d_staging_max_message_bytes(), a header
      * and whole records: one record must fit in one. */
-    const size_t room = GX_MODE_D_STAGING_MAX_MESSAGE_BYTES - sizeof(ModeDSegmentHeader);
+    const size_t room = gx_mode_d_staging_max_message_bytes() - sizeof(ModeDSegmentHeader);
     if(query_bytes > room || reply_bytes > room) {*why = "one query or reply record is larger than a staging message"; return 1;}
     const long long pair_bytes  = (long long) query_bytes + (long long) reply_bytes;
     const long long chunk_bytes = (long long) comm_chunk_bytes();
@@ -5201,7 +6328,7 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
     if(ok) {
         char *base[ModeDSegmentStream::ROLES];
         for(int r = 0; r < ModeDSegmentStream::ROLES; r++) {base[r] = gx_mode_d_staging_slab(r, 0);}
-        lease->stream.attach(base, GX_MODE_D_STAGING_MAX_MESSAGE_BYTES);
+        lease->stream.attach(base, gx_mode_d_staging_max_message_bytes());
     }
     return ok ? 0 : 1;
 }
@@ -5210,7 +6337,7 @@ static int mode_d_lease_allocate(ModeDCallLease *lease, long long num_active, si
 static_assert((int) GX_MODE_D_QUERIES_OUT == (int) ModeDSegmentStream::QUERIES_OUT && (int) GX_MODE_D_QUERIES_IN == (int) ModeDSegmentStream::QUERIES_IN &&
               (int) GX_MODE_D_REPLIES_OUT == (int) ModeDSegmentStream::REPLIES_OUT && (int) GX_MODE_D_REPLIES_IN == (int) ModeDSegmentStream::REPLIES_IN,
               "the staging roles and the stream's roles are one numbering");
-static_assert((size_t) ModeDSegmentStream::SLOTS * GX_MODE_D_STAGING_MAX_MESSAGE_BYTES == GX_MODE_D_STAGING_SLABS_PER_ROLE * GX_MODE_D_STAGING_SLAB_BYTES,
+static_assert((int) ModeDSegmentStream::SLOTS == GX_MODE_D_SLOTS_PER_ROLE,
               "a role's slabs are exactly its slots, contiguous");
 
 /* The collective verdict on a Mode D call.  A rank that cannot hold the call's storage (or the device would not
@@ -5230,15 +6357,24 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
                                    bool iterates_on_device, size_t scratch_bytes, int num_subgroups, int host_ok)
 {
     if(gx_mode_d_staging_unavailable()) {return ModeDAdmission::StorageRefused;}
+    gx_mode_d_staging_init_slab_bytes();
     const char *why = nullptr;
     int tree_ok = 1, staging_ok = 1, map_granted = 1, map_wellformed = 1;
+#if defined(CRAY_MPICH_VERSION)
+    const bool vote_device = false;
+#else
+    const bool vote_device = NTask > 1 && gizmo_mpi_gpu_direct_enabled() != 0;
+#endif
     int ok = (mode_d_workspace_plan(num_active, query_bytes, reply_bytes, &lease->plan, &why) == 0);
+    const long long ring_bytes = ok && vote_device ?
+        (long long) ModeDExchangeStream::device_bytes(query_bytes, reply_bytes, (int) lease->plan.segment_records) : 0;
     if(ok && !host_ok) {why = "its host per-slot state could not be allocated"; ok = 0;}
     lease->plan.iteration_actives = iterates_on_device ? num_active : 0;
     lease->plan.scratch_bytes = (long long) scratch_bytes;
     lease->plan.iteration_subgroups = iterates_on_device ? num_subgroups : 0;
     if(ok) {
-        lease->plan.device_bytes = mode_d_lease_device_bytes(lease, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes);
+        lease->plan.device_bytes = mode_d_checked_sum(ring_bytes,
+            mode_d_lease_device_bytes(lease, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes));
         if(lease->plan.device_bytes < 0) {why = "the call's storage size leaves 64-bit range"; ok = 0;}
     }
     /* One task sends no messages, so it holds no staging. */
@@ -5250,7 +6386,8 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
         for(int k = 0; k < MODE_D_LEASE_BUFFERS; k++) {row_bytes[k] = rows[k].bytes;}
         const long long arena_bytes = (lease->plan.arena_min_envelopes > 0) ? mode_d_arena_layout(lease->plan.arena_min_envelopes, query_bytes, reply_bytes, offset) : 0;
         const long long fresh = mode_d_pool_shortfall(row_bytes, arena_bytes);
-        if(fresh < 0 || !gizmo_device_has_room((size_t) fresh, MODE_D_DEVICE_FREE_FRACTION)) {why = "the device has no room for its workspace"; ok = 0;}
+        const bool room = fresh >= 0 && gizmo_device_has_room((size_t) fresh, MODE_D_DEVICE_FREE_FRACTION);
+        if(!room) {why = "the device has no room for its workspace"; ok = 0;}
     }
     if(ok && mode_d_lease_allocate(lease, num_active, active_bytes, accum_bytes, query_bytes, reply_bytes) != 0) {why = "its workspace could not be allocated"; ok = 0;}
     /* The tree preparation repairs state and is the expensive half: only a rank holding its
@@ -5261,8 +6398,12 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
         if(status == GX_TOP_LEAF_MAP_REFUSED) {map_granted = 0; why = "the device would not hold its top-leaf map"; ok = 0;}
         if(status == GX_TOP_LEAF_MAP_MALFORMED) {map_wellformed = 0; why = "its top-leaf map does not describe the tree"; ok = 0;}
     }
-    int local[5] = {ok, tree_ok, staging_ok, map_granted, map_wellformed}, all[5] = {0, 0, 0, 0, 0};
-    MPI_Allreduce(local, all, 5, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    /* Capability is already collective. Piggyback optional device-ring admission on
+     * the lease vote, leaving the original vote and allocations alone with GPU MPI off. */
+    const int device_ok = vote_device && ok && lease->stream.try_device(query_bytes, reply_bytes, (int) lease->plan.segment_records);
+    int local[6] = {ok, tree_ok, staging_ok, map_granted, map_wellformed, device_ok}, all[6] = {};
+    MPI_Allreduce(local, all, vote_device ? 6 : 5, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(vote_device && !all[5]) {lease->stream.release_device();}
     if(!all[4]) {
         /* Every rank is here, in step.  Nothing of Mode D is held across the stop, which drains at once. */
         lease->release();
@@ -5289,13 +6430,16 @@ static ModeDAdmission mode_d_admit(ModeDCallLease *lease, long long num_active, 
             printf("%s: task %d declines a device-resident call: %s (%.1f MB device, %.1f MB pinned staging); "
                    "a call declined this way %s on every rank\n",
                    caller, ThisTask, why, (lease->plan.device_bytes > 0 ? lease->plan.device_bytes : 0) / (1024.0 * 1024.0),
-                   (double) GX_MODE_D_STAGING_BYTES / (1024.0 * 1024.0),
+                   (double) gx_mode_d_staging_bytes() / (1024.0 * 1024.0),
                    all[1] ? "goes to Mode B (or keeps its usual path if Mode B is switched off)"
                           : "keeps the path it had before Mode D (another task could not describe its tree)");
             fflush(stdout);
         }
     }
-    if(all[0]) {return ModeDAdmission::Admitted;}
+    if(all[0]) {
+        if(!all[5]) {lease->plan.device_bytes -= ring_bytes;}
+        return ModeDAdmission::Admitted;
+    }
     lease->release();
     if(!all[2]) {gx_mode_d_staging_mark_unavailable();}
     if(!all[3]) {gx_top_leaf_map_discard_for_tree();}
@@ -5389,7 +6533,8 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     const bool force_a   = (force_mode == NlrForceMode::A);
     const bool force_b   = (force_mode == NlrForceMode::B);
 
-    /* Threshold dispatch. Allreduce sum + max of args.num_active.
+    /* Threshold dispatch. Allreduce sum + max of args.num_active, with the
+     * rank-local Mode D bound carried in the maximum reduction.
      * Skipped when the caller supplied a dispatch override (cheap path), which
      * is why the global count is not available on every path: it is computed
      * only where something needs it — the threshold decision itself, and the
@@ -5401,13 +6546,15 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
     NlrMode selected_mode = force_b ? NlrMode::B : NlrMode::A;
     long long global_num_active = -1;       /* -1 = not computed on this path */
     if(!force_a && !force_b) {
-        const int local_act = args.num_active;
-        const long long local_act_64 = local_act;
-        long long sum_act = 0; int max_act = 0;
+        const long long local_act_64 = args.num_active;
+        const int local_max[2] = {args.num_active, nlr_mode_d_rank_bound()};
+        long long sum_act = 0;
+        int global_max[2];
         MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&local_act, &max_act, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(local_max, global_max, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const int max_act = global_max[0], agreed_d_rank_bound = global_max[1];
         global_num_active = sum_act;
-        selected_mode = nlr_select_mode<Spec>(sum_act, max_act);
+        selected_mode = nlr_select_mode<Spec>(sum_act, max_act, agreed_d_rank_bound);
         select_mode_b = (selected_mode == NlrMode::B);
     } else if(force_b) {
         if(!args.global_active_known_nonempty) {
@@ -5490,11 +6637,21 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
         radii[aa] = Spec::search_radius(args, aa, args.active_list[aa]);
     }
     /* Neighbours whose motion this loop changes are raised when the call ends.
-     * Host-only Mode B paths never launch device markers so they skip the GPU fence. */
+     * Host-only Mode B paths skip the GPU fence unless the Spec can launch Mode-B
+     * device pair evaluation that marks motion targets on device. */
     const int motion_needs_device_fence =
-        (plan.path == NeighborLoopPlan::Path::ModeB_Local ||
-         plan.path == NeighborLoopPlan::Path::ModeB_Remote) ? 0 : 1;
+        ((plan.path == NeighborLoopPlan::Path::ModeB_Local ||
+          plan.path == NeighborLoopPlan::Path::ModeB_Remote) &&
+         !(nlr_spec_mode_b_device_eval_supported_v<Spec> && nlr_spec_writes_neighbour_motion_v<Spec>)) ? 0 : 1;
     NlrMotionTargetScope<Spec> motion_target_scope(motion_needs_device_fence);
+    struct NlrAdaptiveTimerGuard {
+        double t0;
+        int on_device;
+        ~NlrAdaptiveTimerGuard() { gizmo_particle_storage_note_consumer_time(on_device, timediff(t0, my_second())); }
+    };
+    const int nlr_on_device = (plan.path == NeighborLoopPlan::Path::ModeA_GpuNgl ||
+                               plan.path == NeighborLoopPlan::Path::ModeD_DeviceFused) ? 1 : 0;
+    NlrAdaptiveTimerGuard adaptive_timer_guard{my_second(), nlr_on_device};
 
     /* ---- Hard-corridor counter snapshot (always-on, every build) ---- */
     /* Mode B paths must NOT enter move_particles, ghost_exchange_impl, or
@@ -5669,7 +6826,9 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
 template <typename Spec>
 NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
                                    const typename Spec::CallScalars& s,
-                                   bool device_radii_active)
+                                   bool device_radii_active,
+                                   bool skip_host_radii_seed,
+                                   bool defer_host_buffers)
     : args(a), cs(s), iter_index(0),
       local_active_total(0), global_active_total(-1),
       local_active_per_sg (a.num_subgroups, 0),
@@ -5681,6 +6840,8 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
       active_set_size (a.num_subgroups, 0),
       call_slot_base  (a.num_subgroups, 0),
       radii_active_on_host(!device_radii_active),
+      host_radii_seeded(!skip_host_radii_seed),
+      host_buffers_deferred(defer_host_buffers && !device_radii_active && skip_host_radii_seed),
       /* Mode A iterative cached-CSR state: zero-init per subgroup;
        * UVM allocations land lazily on first Mode A iter dispatch. */
       mode_a_cached_gnl       (a.num_subgroups, gpu_neighbor_list_t{}),
@@ -5728,6 +6889,15 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         }
     }
 
+    if (host_buffers_deferred) {
+        for (int sg = 0; sg < args.num_subgroups; sg++) {
+            const int n = args.subgroups[sg].num_active_local;
+            active_set_size[sg] = n;
+            if (n > 0) {local_active_total += n;}
+        }
+        return;
+    }
+
     for (int sg = 0; sg < args.num_subgroups; sg++) {
         const NlrSubgroup& sgr = args.subgroups[sg];
         const int n = sgr.num_active_local;
@@ -5771,7 +6941,8 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
             continue;
         }
 
-        /* Byte-zero IterScratch ONCE — persists across iters. */
+        /* Byte-zero IterScratch ONCE — persists across iters (always initialized in host DRAM
+         * so any Mode-A/Mode-B/fallback path sees deterministic state in both release and DEBUG). */
         if (gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n)) {
             const int chunk = 16384;
             const int n_chunks = (n + chunk - 1) / chunk;
@@ -5795,15 +6966,83 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         sub.active_list = sgr.active_indices;
         sub.num_active  = n;
 
+        if (host_radii_seeded) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
 #endif
-        for (int slot = 0; slot < n; slot++) {
-            radii_uvm[sg][slot]      = Spec::search_radius(sub, slot, sgr.active_indices[slot]);
-            active_set_uvm[sg][slot] = slot;     /* {0..n-1} initial */
+            for (int slot = 0; slot < n; slot++) {
+                radii_uvm[sg][slot]      = Spec::search_radius(sub, slot, sgr.active_indices[slot]);
+                active_set_uvm[sg][slot] = slot;     /* {0..n-1} initial */
+            }
+        } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n))
+#endif
+            for (int slot = 0; slot < n; slot++) {
+                active_set_uvm[sg][slot] = slot;     /* {0..n-1} initial; radii_uvm seeded on device in nlr_mode_d_iteration_begin */
+            }
         }
         local_active_total += n;
     }
+}
+
+template <typename Spec>
+bool NlrIterDriver<Spec>::ensure_host_buffers(bool seed_radii_and_active)
+{
+    if (!host_buffers_deferred) {return true;}
+    using IterScratch = typename Spec::IterScratch;
+    using AccumData   = typename Spec::AccumData;
+    bool all_ok = true;
+    for (int sg = 0; sg < args.num_subgroups; sg++) {
+        const NlrSubgroup& sgr = args.subgroups[sg];
+        const int n = sgr.num_active_local;
+        if (n <= 0) {continue;}
+        const size_t sg_bytes = (size_t) n * (sizeof(IterScratch) + sizeof(AccumData)
+                                              + sizeof(double) + sizeof(int));
+        scratch_uvm[sg]    = new (std::nothrow) IterScratch[n];
+        accum_uvm[sg]      = new (std::nothrow) AccumData[n];
+        radii_uvm[sg]      = new (std::nothrow) double[n];
+        active_set_uvm[sg] = new (std::nothrow) int[n];
+        if (!scratch_uvm[sg] || !accum_uvm[sg] || !radii_uvm[sg] || !active_set_uvm[sg]) {
+            if (scratch_uvm[sg])    { delete[] scratch_uvm[sg];    scratch_uvm[sg]    = nullptr; }
+            if (accum_uvm[sg])      { delete[] accum_uvm[sg];      accum_uvm[sg]      = nullptr; }
+            if (radii_uvm[sg])      { delete[] radii_uvm[sg];      radii_uvm[sg]      = nullptr; }
+            if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; active_set_uvm[sg] = nullptr; }
+            active_set_size[sg] = 0;
+            nlr_stop_no_staging_memory(Spec::loop_name, "the deferred per-subgroup iteration state", sg_bytes);
+            all_ok = false;
+            continue;
+        }
+        if (gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n)) {
+            const int chunk = 16384;
+            const int n_chunks = (n + chunk - 1) / chunk;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (int c = 0; c < n_chunks; c++) {
+                const int lo = c * chunk;
+                const int cnt = (lo + chunk < n) ? chunk : (n - lo);
+                std::memset(scratch_uvm[sg] + lo, 0, (size_t)cnt * sizeof(IterScratch));
+            }
+        } else {
+            std::memset(scratch_uvm[sg], 0, (size_t)n * sizeof(IterScratch));
+        }
+        if (seed_radii_and_active) {
+            neighbor_loop_args sub = args;
+            sub.active_list = sgr.active_indices;
+            sub.num_active  = n;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n))
+#endif
+            for (int slot = 0; slot < n; slot++) {
+                radii_uvm[sg][slot]      = Spec::search_radius(sub, slot, sgr.active_indices[slot]);
+                active_set_uvm[sg][slot] = slot;
+            }
+        }
+    }
+    host_buffers_deferred = false;
+    if (seed_radii_and_active) {host_radii_seeded = true;}
+    return all_ok;
 }
 
 template <typename Spec>
@@ -6347,7 +7586,8 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
 template <typename Spec>
 static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, int sg,
                                                      NlrModeBFixedIterCache *iter_cache = nullptr,
-                                                     NlrModeBPeerIterCache *peer_cache = nullptr)
+                                                     NlrModeBPeerIterCache *peer_cache = nullptr,
+                                                     ModeBNeighborCacheSnapshot *retain = nullptr)
 {
     using AccumData = typename Spec::AccumData;
 
@@ -6421,7 +7661,7 @@ static void nlr_iter_dispatch_subgroup_mode_b_remote(NlrIterDriver<Spec>& drv, i
         (n_dispatch > 0) ? subgroup_slots.data() : nullptr,
         /*populate_cache=*/true,
         drv.iter_index,
-        peer_cache);
+        peer_cache, true, retain);
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long)n_dispatch))
@@ -7248,11 +8488,11 @@ static bool nlr_mode_d_packet_run(const Client &cl, const char *label, const int
     f.member_failed = w.member_failed; f.failed_by_reason = w.failed_by_reason;
     f.top_rank = top_rank; f.top_rank_span = top_rank_span;
     int *mf = w.member_failed, *fr = w.failed_by_reason;
-    gizmo_gpu_kernel_launch("ngl_packet_clear", M, KOKKOS_LAMBDA(int k) {
-        mf[k] = 0;
+    const int n_clear = (M > MODE_D_PACKET_FAIL_REASONS) ? M : MODE_D_PACKET_FAIL_REASONS;
+    Kokkos::parallel_for("ngl_packet_clear", Kokkos::RangePolicy<>(0, n_clear), KOKKOS_LAMBDA(int k) {
+        if(k < M) {mf[k] = 0;}
         if(k < MODE_D_PACKET_FAIL_REASONS) {fr[k] = 0;}
     });
-    if(M < MODE_D_PACKET_FAIL_REASONS) {for(int k = M; k < MODE_D_PACKET_FAIL_REASONS; k++) {fr[k] = 0;}}
     gizmo_gpu_team_kernel_launch(label, league, q, f.plan.bytes, f);
     /* Members to replay only when some packet gave up for a reason that replays. */
     int replay = 0;
@@ -7456,7 +8696,7 @@ static void nlr_record_and_drift(const struct particle_data *P,
             return;
         }
     }
-    nlr_mode_d_launch(device_only, label, n, KOKKOS_LAMBDA(int kk) {
+    auto record_body = KOKKOS_LAMBDA(int kk) {
         if(replay && !replay[kk]) {return;}   /* only the members of packets that gave up */
         double qx = 0, qy = 0, qz = 0, reach = 0;
         const int *start_nodes = nullptr;
@@ -7473,7 +8713,14 @@ static void nlr_record_and_drift(const struct particle_data *P,
              * skip the evaluating walk makes at the same data. */
             gx_device_tree_walk(qx, qy, qz, reach, start_nodes, n_start, tree, leaf, anomaly, supply_mask);
         }
-    });
+    };
+    if(device_only) {
+        /* Async on default stream: gx_touched_set_drift_and_mark() immediately below
+         * synchronizes the stream before reading the touched-set count. */
+        Kokkos::parallel_for(label, Kokkos::RangePolicy<>(0, n), record_body);
+    } else {
+        nlr_walk_for_sources(label, n, record_body);
+    }
     gx_touched_set_drift_and_mark(All.Ti_Current, on_drifted, on_drifted_ctx);
 }
 
@@ -7792,14 +9039,23 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
     if(n <= 0) {return;}
     bool ran = false;
     const int *replay = nullptr;
-    if(nlr_mode_d_packets_for(n, 4, true)) {
-        ModeDExportPacketClient<Pass, ActiveData> cl;
-        cl.step = step; cl.queries = queries; cl.n_local = n; cl.n_total = n; cl.tree = tree; cl.anomaly = anomaly;
-        ran = nlr_mode_d_packet_run(cl, "nlr_mode_d_export_packets", &replay);
+    if constexpr (Pass == MODE_D_EXPORT_COUNT) {
+        if(nlr_mode_d_packets_for(n, 4, true)) {
+            ModeDExportPacketClient<Pass, ActiveData> cl;
+            cl.step = step; cl.queries = queries; cl.n_local = n; cl.n_total = n; cl.tree = tree; cl.anomaly = anomaly;
+            ran = nlr_mode_d_packet_run(cl, "nlr_mode_d_export_packets", &replay);
+        }
+        if(ran && !replay) {return;}
     }
-    if(ran && !replay) {return;}
-    gizmo_gpu_kernel_launch("nlr_mode_d_export", n, KOKKOS_LAMBDA(int kk) {
+    const int *fill_nc = nullptr;
+    if constexpr (Pass == MODE_D_EXPORT_FILL) {
+        fill_nc = step.out.node_count;
+    }
+    Kokkos::parallel_for("nlr_mode_d_export", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int kk) {
         if(replay && !replay[kk]) {return;}
+        /* COUNT already walked the exact same frozen tree+queries and proved zero foreign
+         * topleaf overlaps for interior queries (typically 85-95% of actives); skip them. */
+        if(fill_nc && fill_nc[kk] == 0) {return;}
         const ActiveData &a = queries[kk];
         ModeDExportFlatPolicy<Pass> policy{&step, {}};
         step.begin(kk, (double) a.h_search, policy.s);
@@ -7807,7 +9063,44 @@ static void mode_d_export_walk(const ModeDExportStep<Pass> &step, const ActiveDa
                                       tree, policy, anomaly, 0u);
         step.commit(kk, policy.s);
     });
+    (void)gizmo_gpu_check_last_error("nlr_mode_d_export", n, 0);
 }
+
+/* Dual exclusive scan over active_nodes[] and active_envelope_scan[] in a single pass,
+ * returning both totals directly to host without a separate bound scan, totals kernel, or D2H copy. */
+struct ModeDDualScanVal {
+    long long nodes;
+    long long bound;
+    KOKKOS_INLINE_FUNCTION ModeDDualScanVal() : nodes(0), bound(0) {}
+    KOKKOS_INLINE_FUNCTION ModeDDualScanVal(long long n, long long b) : nodes(n), bound(b) {}
+    KOKKOS_INLINE_FUNCTION void operator+=(const ModeDDualScanVal &rhs) {
+        nodes += rhs.nodes;
+        bound += rhs.bound;
+    }
+};
+
+struct ModeDDualScanFunctor {
+    using value_type = ModeDDualScanVal;
+    const int *active_nodes;
+    long long *active_node_scan;
+    long long *active_envelope_scan;
+    int        n;
+    KOKKOS_INLINE_FUNCTION void init(value_type &v) const { v.nodes = 0; v.bound = 0; }
+    KOKKOS_INLINE_FUNCTION void join(value_type &dst, const value_type &src) const {
+        dst.nodes += src.nodes;
+        dst.bound += src.bound;
+    }
+    KOKKOS_INLINE_FUNCTION void operator()(int i, value_type &sum, const bool last) const {
+        const long long vn = (i < n) ? (long long) active_nodes[i] : 0LL;
+        const long long vb = (i < n) ? active_envelope_scan[i] : 0LL;
+        if(last) {
+            active_node_scan[i]     = sum.nodes;
+            active_envelope_scan[i] = sum.bound;
+        }
+        sum.nodes += vn;
+        sum.bound += vb;
+    }
+};
 
 /* An exclusive scan of n counts into out[0..n], out[n] the total. */
 template <class Count, class Total>
@@ -7849,7 +9142,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     using AccumData  = typename Spec::AccumData;
     using Envelope   = NlrQueryEnvelope<ActiveData>;
     using Reply      = NlrReplyEnvelope<AccumData>;
-    using Stream     = ModeDSegmentStream;
+    using Stream     = ModeDExchangeStream;
     static_assert(alignof(Envelope) <= alignof(ModeDSegmentHeader) && alignof(Reply) <= alignof(ModeDSegmentHeader),
                   "records follow the segment header in a staging message");
 
@@ -7868,7 +9161,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
     if(N > 0 && device_queries) {
         const int *live = device_queries->live, *index = device_queries->slot_index;
         const double *radius = device_queries->slot_radius;
-        gizmo_gpu_kernel_launch("nlr_mode_d_build_queries", N, KOKKOS_LAMBDA(int k) {
+        Kokkos::parallel_for("nlr_mode_d_build_queries", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(int k) {
             const int slot = live[k];
             snapshot[k] = Spec::load_active(ctx, slot, index[slot], radius[slot], cs);
         });
@@ -7879,7 +9172,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         if(args.active_call_slot) {mode_d_copy_async_to_device(copy_space, L.active_slot, args.active_call_slot, (size_t) N * sizeof(int));}
         copy_space.fence("mode_d_inputs");
         if(!args.active_call_slot) {Kokkos::parallel_for("mode_d_slots", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(int k) {slot[k] = k;});}
-        gizmo_gpu_kernel_launch("nlr_mode_d_build_queries", N, KOKKOS_LAMBDA(int k) {
+        Kokkos::parallel_for("nlr_mode_d_build_queries", Kokkos::RangePolicy<>(0, N), KOKKOS_LAMBDA(int k) {
             snapshot[k] = Spec::load_active(ctx, slot[k], idx[k], rad[k], cs);
         });
     }
@@ -7891,19 +9184,13 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         ModeDExportStep<MODE_D_EXPORT_COUNT> count;
         count.topo = topo; count.out.nodes = L.active_nodes; count.out.envelope_bound = L.active_envelope_scan;
         mode_d_export_walk(count, snapshot, N, tree, flags + MODE_D_FLAG_WALK);
-        mode_d_exclusive_scan(L.active_nodes, L.active_node_scan, N);
-        long long *bound = L.active_envelope_scan;
-        Kokkos::parallel_scan("mode_d_bound_scan", Kokkos::RangePolicy<>(0, N + 1), KOKKOS_LAMBDA(int i, long long &sum, const bool last) {
-            const long long v = (i < N) ? bound[i] : 0;
-            if(last) {bound[i] = sum;}
-            sum += v;
-        });
         {
-            long long *info = L.round_info; const long long *nscan = L.active_node_scan;
-            Kokkos::parallel_for("mode_d_totals", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
-                info[MODE_D_ROUND_TOTAL_BOUND] = bound[N]; info[MODE_D_ROUND_TOTAL_RECORDS] = nscan[N];
-            });
-            mode_d_copy_to_host(totals, L.round_info + MODE_D_ROUND_TOTAL_BOUND, sizeof(totals));
+            ModeDDualScanVal dual_tot;
+            const ModeDDualScanFunctor scan_fn{L.active_nodes, L.active_node_scan, L.active_envelope_scan, N};
+            Kokkos::parallel_scan("mode_d_dual_scan", Kokkos::RangePolicy<>(0, N + 1), scan_fn, dual_tot);
+            totals[0] = dual_tot.bound;
+            totals[1] = dual_tot.nodes;
+            gizmo_gpu_check_last_error("nlr_mode_d_build_and_totals", N);
         }
         const long long want = (totals[0] < L.plan.arena_capacity_limit) ? totals[0] : L.plan.arena_capacity_limit;
         (void) mode_d_arena_grow(&L, want, q, r);   /* refused: the arena keeps its size, and the call runs more rounds */
@@ -7921,39 +9208,49 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
         ModeDQueryRun *query_runs = nullptr;
         if(a_begin < N) {
             const long long capacity = A.capacity;
-            const long long *bound = L.active_envelope_scan, *node_scan = L.active_node_scan;
             long long *info = L.round_info;
-            const int first = a_begin;
-            /* the largest run of whole actives whose bounds fit: one active always fits (admission) */
-            Kokkos::parallel_for("mode_d_round_end", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
-                int lo = first + 1, hi = N;
-                while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
-                info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
-            });
-            mode_d_copy_to_host(round_info, info, sizeof(round_info));
+            if(a_begin == 0 && totals[0] <= capacity) {
+                /* Single-round fast path: bound[0]==0, bound[N]==totals[0]<=capacity,
+                 * node_scan[0]==0, node_scan[N]==totals[1]. Avoids mode_d_round_end + D2H fence. */
+                round_info[0] = (long long) N;
+                round_info[1] = 0;
+                round_info[2] = totals[1];
+            } else {
+                const long long *bound = L.active_envelope_scan, *node_scan = L.active_node_scan;
+                const int first = a_begin;
+                /* the largest run of whole actives whose bounds fit: one active always fits (admission) */
+                Kokkos::parallel_for("mode_d_round_end", Kokkos::RangePolicy<>(0, 1), KOKKOS_LAMBDA(int) {
+                    int lo = first + 1, hi = N;
+                    while(lo < hi) {const int mid = lo + (hi - lo + 1) / 2; if(bound[mid] - bound[first] <= capacity) {lo = mid;} else {hi = mid - 1;}}
+                    info[0] = lo; info[1] = node_scan[first]; info[2] = node_scan[lo];
+                });
+                mode_d_copy_to_host(round_info, info, sizeof(round_info));
+            }
             a_end = (int) round_info[0]; n_round = a_end - a_begin;
             n_rec = (int) (round_info[2] - round_info[1]);
 
-            ModeDExportStep<MODE_D_EXPORT_FILL> fill;
-            fill.topo = topo; fill.first_active = a_begin;
-            fill.out.node_offset = L.active_node_scan + a_begin; fill.out.node_count = L.active_nodes + a_begin;
-            fill.out.node_offset_base = round_info[1]; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
-            mode_d_export_walk(fill, snapshot + a_begin, n_round, tree, flags + MODE_D_FLAG_WALK);
-
-            int *round_ints = (int *) (info + MODE_D_ROUND_SPLIT);   /* the split point, then (next slot) the envelope count */
-            int *n_env_dev  = (int *) (info + MODE_D_ROUND_ENVELOPES);
-            sorted = mode_d_stable_radix(A.records, A.records_spare, A.scan, n_rec,
-                                         KOKKOS_LAMBDA(const ModeDExportRecord &x) {return (unsigned int) x.peer;}, mode_d_key_bits(nt), round_ints);
-            mode_d_envelope_boundaries(sorted, n_rec, A.scan, A.first_record, A.envelope_of, n_env_dev);
-            query_runs = (ModeDQueryRun *) ((sorted == A.records) ? A.records_spare : A.records);   /* the sort's other half is free */
-            mode_d_query_runs(sorted, n_rec, A.scan, A.envelope_of, a_begin, n_round, L.run_offsets, query_runs);
             int *per_peer = L.per_peer;
-            Kokkos::parallel_for("mode_d_per_peer_clear", Kokkos::RangePolicy<>(0, nt + 1), KOKKOS_LAMBDA(int p) {per_peer[p] = 0;});
-            mode_d_pack_envelopes(sorted, n_rec, A.first_record, n_env_dev, snapshot, me, (Envelope *) A.envelopes, per_peer, nt);
+            if(n_rec > 0) {
+                Kokkos::parallel_for("mode_d_per_peer_clear", Kokkos::RangePolicy<>(0, nt + 1), KOKKOS_LAMBDA(int p) {per_peer[p] = 0;});
+                ModeDExportStep<MODE_D_EXPORT_FILL> fill;
+                fill.topo = topo; fill.first_active = a_begin;
+                fill.out.node_offset = L.active_node_scan + a_begin; fill.out.node_count = L.active_nodes + a_begin;
+                fill.out.node_offset_base = round_info[1]; fill.out.records = A.records; fill.out.anomaly = flags + MODE_D_FLAG_FILL;
+                mode_d_export_walk(fill, snapshot + a_begin, n_round, tree, flags + MODE_D_FLAG_WALK);
+
+                int *round_ints = (int *) (info + MODE_D_ROUND_SPLIT);   /* the split point, then (next slot) the envelope count */
+                int *n_env_dev  = (int *) (info + MODE_D_ROUND_ENVELOPES);
+                sorted = mode_d_stable_radix(A.records, A.records_spare, A.scan, n_rec,
+                                             KOKKOS_LAMBDA(const ModeDExportRecord &x) {return (unsigned int) x.peer;}, mode_d_key_bits(nt), round_ints);
+                mode_d_envelope_boundaries(sorted, n_rec, A.scan, A.first_record, A.envelope_of, n_env_dev);
+                query_runs = (ModeDQueryRun *) ((sorted == A.records) ? A.records_spare : A.records);   /* the sort's other half is free */
+                mode_d_query_runs(sorted, n_rec, A.scan, A.envelope_of, a_begin, n_round, L.run_offsets, query_runs);
+                mode_d_pack_envelopes(sorted, n_rec, A.first_record, n_env_dev, snapshot, me, (Envelope *) A.envelopes, per_peer, nt);
+            }
         }
         /* the per-peer counts and, after them, the flags, in one read (no counts when this rank sent nothing this round) */
         int host_flags[MODE_D_FLAGS];
-        if(a_begin < N) {
+        if(a_begin < N && n_rec > 0) {
             counts.resize((size_t) nt + 1 + MODE_D_FLAGS);   /* within the capacity reserved at admission */
             mode_d_copy_to_host(counts.data(), L.per_peer, ((size_t) nt + 1 + MODE_D_FLAGS) * sizeof(int));
             for(int f = 0; f < MODE_D_FLAGS; f++) {host_flags[f] = counts[(size_t) nt + 1 + f];}
@@ -8023,20 +9320,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
              * and cross-stream (copy_space <-> eval_queue) visibility. */
             static_assert(Stream::SLOTS == GX_MODE_D_SLOTS_PER_ROLE,
                           "ModeDSegmentStream::SLOTS must match GX_MODE_D_SLOTS_PER_ROLE");
-            auto record_copy_ev = [&](GizmoGpuEvent &ev) {
-                if(ev.record(copy_space) != 0) {
-                    gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: a Mode D copy completion event could not be recorded",
-                                                   __FILE__, __LINE__, __FUNCTION__);
-                }
-            };
-            auto query_ev = [&](const GizmoGpuEvent &ev) -> int {
-                const int st = ev.query();
-                if(st == GIZMO_GPU_EVENT_ERROR) {
-                    gizmo_fatal_hard_exit_reviewed(90009003, "REVIEWED_HARD_MID_PROTOCOL: the device failed during a Mode D copy or evaluation",
-                                                   __FILE__, __LINE__, __FUNCTION__);
-                }
-                return st;
-            };
+            auto record_copy_ev = [&](GizmoGpuEvent &ev) {mode_d_record_copy(ev, copy_space);};
             int qout_pending[Stream::SLOTS] = {}, qout_dest[Stream::SLOTS] = {}, qout_seg_idx[Stream::SLOTS] = {}, qout_recs[Stream::SLOTS] = {};
             int qout_fifo[Stream::SLOTS] = {}, qout_head = 0, qout_count = 0;
             int qin_pending[Stream::SLOTS] = {}, qin_inflight = 0;
@@ -8049,33 +9333,33 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
             int rin_pending[Stream::SLOTS] = {}, rin_inflight = 0;
 
             auto drain_copy_completions = [&]() {
-                /* (a) completed QUERIES_OUT D2H copies -> post MPI_Isend in strict FIFO order */
+                /* (a) completed query staging copies or device packs -> post MPI_Isend in FIFO order */
                 while(qout_count > 0) {
                     const int s = qout_fifo[qout_head];
-                    if(query_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_OUT, s)) != GIZMO_GPU_EVENT_COMPLETE) {break;}
+                    if(mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_QUERIES_OUT, s)) != GIZMO_GPU_EVENT_COMPLETE) {break;}
                     qout_head = (qout_head + 1) % Stream::SLOTS;
                     qout_count--;
                     qout_pending[s] = 0;
                     X.send_query_segment(s, qout_dest[s], qout_seg_idx[s], qout_recs[s]);
                 }
-                /* (b) completed QUERIES_IN H2D copies -> release staging slots & clear batch fill flags */
+                /* (b) completed query copies -> release receive slots and clear batch fill flags */
                 if(qin_inflight > 0) {
                     for(int s = 0; s < Stream::SLOTS; s++) {
-                        if(qin_pending[s] && query_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
+                        if(qin_pending[s] && mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_QUERIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
                             qin_pending[s] = 0; qin_inflight--;
                             X.release(Stream::QUERIES_IN, s);
                         }
                     }
                 }
                 for(int b = 0; b < 2; b++) {
-                    if(batch_fill_pending[b] && query_ev(gx_mode_d_batch_fill_event(b)) == GIZMO_GPU_EVENT_COMPLETE) {
+                    if(batch_fill_pending[b] && mode_d_query_event(gx_mode_d_batch_fill_event(b)) == GIZMO_GPU_EVENT_COMPLETE) {
                         batch_fill_pending[b] = 0;
                     }
                 }
-                /* (d) completed REPLIES_OUT D2H copies -> post MPI_Isend in strict FIFO order & recycle finished batches */
+                /* (d) completed reply staging copies or device packs -> post MPI_Isend in FIFO order and recycle batches */
                 while(rout_count > 0) {
                     const int s = rout_fifo[rout_head];
-                    if(rout_needs_ev[s] && query_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_OUT, s)) != GIZMO_GPU_EVENT_COMPLETE) {break;}
+                    if(rout_needs_ev[s] && mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_REPLIES_OUT, s)) != GIZMO_GPU_EVENT_COMPLETE) {break;}
                     rout_head = (rout_head + 1) % Stream::SLOTS;
                     rout_count--;
                     rout_pending[s] = 0;
@@ -8100,10 +9384,10 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                         if(filling < 0) {filling = b; batch[b].state = 1;}
                     }
                 }
-                /* (e) completed REPLIES_IN H2D copies -> release staging slots */
+                /* (e) completed reply copies -> release receive slots */
                 if(rin_inflight > 0) {
                     for(int s = 0; s < Stream::SLOTS; s++) {
-                        if(rin_pending[s] && query_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
+                        if(rin_pending[s] && mode_d_query_event(gx_mode_d_copy_event(GX_MODE_D_REPLIES_IN, s)) == GIZMO_GPU_EVENT_COMPLETE) {
                             rin_pending[s] = 0; rin_inflight--;
                             X.release(Stream::REPLIES_IN, s);
                         }
@@ -8124,8 +9408,14 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                         if(!next_out()) {break;}
                         const int recs = X.records_in_segment(X.sent_count(out_peer), out_index);
                         const size_t first_env = (size_t) peer_off[(size_t) out_peer] + (size_t) out_index * (size_t) S;
-                        mode_d_copy_async_to_host(copy_space, X.payload(Stream::QUERIES_OUT, s),
-                                                  (char *) A.envelopes + first_env * q, (size_t) recs * q);
+                        const Envelope *src = (const Envelope *) A.envelopes + first_env;
+                        if(X.device_direct()) {
+                            X.pack_device<Envelope>(Stream::QUERIES_OUT, s, out_index, recs, 0, KOKKOS_LAMBDA(Envelope *dst, int k) {
+                                *dst = src[k];
+                            });
+                        } else {
+                            mode_d_copy_async_to_host(copy_space, X.payload(Stream::QUERIES_OUT, s), src, (size_t) recs * q);
+                        }
                         record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_OUT, s));
                         qout_pending[s] = 1; qout_dest[s] = out_peer; qout_seg_idx[s] = out_index; qout_recs[s] = recs;
                         qout_fifo[(qout_head + qout_count) % Stream::SLOTS] = s; qout_count++;
@@ -8144,8 +9434,8 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                            segs.size() >= segs.capacity()) {held = seg; have_held = 1; break;}
                         have_held = 0; in_taken++;
                         if(seg.status == 0) {
-                            mode_d_copy_async_to_device(copy_space, (char *) L.group_queries[filling] + (size_t) batch[filling].records * q,
-                                                        X.payload(Stream::QUERIES_IN, seg.slot), (size_t) seg.records * q);
+                            X.copy_received(Stream::QUERIES_IN, seg.slot,
+                                            (char *) L.group_queries[filling] + (size_t) batch[filling].records * q, (size_t) seg.records * q);
                             record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_QUERIES_IN, seg.slot));
                             segs.push_back({seg.source, seg.index, seg.records, batch[filling].records, 0});
                             batch[filling].records += seg.records;
@@ -8165,7 +9455,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                 /* (c') check if the running evaluation (+ trailing 4-byte walk_word D2H on eval_queue) finished */
                 if(running_batch >= 0 || running_locals) {
                     const int ev = (running_batch >= 0) ? 1 + running_batch : 0;
-                    const int status = overlap ? query_ev(gx_mode_d_eval_event(ev)) : GIZMO_GPU_EVENT_COMPLETE;
+                    const int status = overlap ? mode_d_query_event(gx_mode_d_eval_event(ev)) : GIZMO_GPU_EVENT_COMPLETE;
                     if(status == GIZMO_GPU_EVENT_COMPLETE) {
                         if(!overlap) {mode_d_copy_to_host(walk_word_host, flags + MODE_D_FLAG_WALK, sizeof(int));}
                         const int walk_word = *walk_word_host;
@@ -8201,14 +9491,22 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                             if(fi >= n_free) {break;}
                             const int s = rout_free_k[fi++];
                             const ModeDCallLease::BatchSegment &g = segs[(size_t) batch[b].segments_sent];
-                            char *dst = X.payload(Stream::REPLIES_OUT, s);
-                            if(g.status == 0) {
-                                mode_d_copy_async_to_host(copy_space, dst, (char *) L.group_replies[b] + (size_t) g.offset * r, (size_t) g.records * r);
+                            const Reply *src = (g.status == 0) ? (const Reply *) L.group_replies[b] + g.offset : nullptr;
+                            if(X.device_direct()) {
+                                const int origin = g.source;
+                                X.pack_device<Reply>(Stream::REPLIES_OUT, s, g.index, g.records, g.status, KOKKOS_LAMBDA(Reply *dst, int k) {
+                                    if(src) {*dst = src[k];}
+                                    else {dst->origin_slot = 0; dst->origin_rank = origin; Spec::zero_accum(dst->accum);}
+                                });
+                                record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_OUT, s));
+                                rout_needs_ev[s] = 1;
+                            } else if(src) {
+                                mode_d_copy_async_to_host(copy_space, X.payload(Stream::REPLIES_OUT, s), src, (size_t) g.records * r);
                                 record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_OUT, s));
                                 rout_needs_ev[s] = 1;
                             } else {
                                 /* the rank that asked skips every reply of an erroneous segment; these only have to be well formed */
-                                Reply *rep = (Reply *) dst;
+                                Reply *rep = (Reply *) X.payload(Stream::REPLIES_OUT, s);
                                 for(int k = 0; k < g.records; k++) {rep[k].origin_slot = 0; rep[k].origin_rank = g.source; Spec::zero_accum(rep[k].accum);}
                                 rout_needs_ev[s] = 0;
                             }
@@ -8229,7 +9527,7 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                     while(enq_rin < Stream::SLOTS && X.next_reply_segment(seg)) {
                         if(seg.status != 0) {X.release(Stream::REPLIES_IN, seg.slot); continue;}   /* skipped: the stop is already raised */
                         const size_t first_env = (size_t) peer_off[(size_t) seg.source] + (size_t) seg.index * (size_t) S;
-                        mode_d_copy_async_to_device(copy_space, (char *) A.replies + first_env * r, X.payload(Stream::REPLIES_IN, seg.slot), (size_t) seg.records * r);
+                        X.copy_received(Stream::REPLIES_IN, seg.slot, (char *) A.replies + first_env * r, (size_t) seg.records * r);
                         record_copy_ev(gx_mode_d_copy_event(GX_MODE_D_REPLIES_IN, seg.slot));
                         rin_pending[seg.slot] = 1; rin_inflight++;
                         enq_rin++;
@@ -8292,18 +9590,18 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
                    !batch_fill_pending[0] && !batch_fill_pending[1] &&
                    (filling < 0 || L.batch_segments[filling].empty()) && X.round_complete()) {break;}
             }
-            /* Drain copy_space once per round so all A.replies H2D copies are visible to default-stream merge below. */
-            copy_space.fence("mode_d_round_copies");
+            /* Drain copy_space once per round when async peer copies ran so all reply copies are visible to merge. */
+            if(n_rec > 0 || incoming > 0) {copy_space.fence("mode_d_round_copies");}
             /* every evaluation has completed (each was seen to); the device-side endrun record, if any, is read here */
             if(overlap) {eval_queue->fence("mode_d_round_evaluations"); gizmo_gpu_check_last_error("mode_d_round_evaluations", N, -1);}
             if(X.errors_seen() && !stop_code) {stop_code = 90001043;}
             if(!X.errors_seen() && n_rec > 0) {
                 mode_d_merge_replies<Spec>(query_runs, L.run_offsets, a_begin, n_round, (const Reply *) A.replies, me, accums,
                                            flags + MODE_D_FLAG_MERGE);
+                mode_d_copy_to_host(host_flags, flags, sizeof(host_flags));
+                if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
+                if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
             }
-            mode_d_copy_to_host(host_flags, flags, sizeof(host_flags));
-            if(host_flags[MODE_D_FLAG_MERGE] && !stop_code) {stop_code = 90001043;}
-            if(host_flags[MODE_D_FLAG_WALK] && !stop_code) {stop_code = 90001044; walk_anomaly = host_flags[MODE_D_FLAG_WALK];}
         }
         a_begin = a_end;
         /* the round's end: everyone done, or a stop raised anywhere */
@@ -8470,28 +9768,18 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                 drv.mode_a_cached_gnl[sg] = gpu_neighbor_list_t{};
             }
         } else {
-        const size_t radii_oversized_bytes = (size_t) n_compacted * sizeof(double);
-        double *radii_oversized_uvm = (double *) nlr_shared_alloc_bytes(radii_oversized_bytes, "modea_radii");
-        if (radii_oversized_uvm != NULL) {
-        for (int k = 0; k < n_compacted; k++) radii_oversized_uvm[k] = radii_buffered_host_build[k];
-
         gpu_ngb_list_build(drv.ctx.P, drv.ctx.num_total,
                            active_particle_indices_host_build.data(), n_compacted,
                            Spec::search_mode,
                            (int)sgr.j_type_bitmask,
                            &drv.mode_a_cached_gnl[sg], sidx,
-                           1.0, radii_oversized_uvm, nullptr, Spec::loop_name,
+                           1.0, radii_buffered_host_build.data(), nullptr, Spec::loop_name,
                            nlr_spec_symmetric_j_radius_scale<Spec>(),
                            Spec::radius_policy);
-        gizmo_gpu_free_shared(radii_oversized_uvm);
         /* A build that ran out of memory hands back the empty list and has already
          * asked for the stop. Its row index is absent, which is exactly what the
          * kernel below reads first, so the CSR must not be marked valid. */
         listed = (drv.mode_a_cached_gnl[sg].d_active != nullptr);
-        } else {
-            nlr_stop_no_staging_memory(Spec::loop_name, "the oversized per-active search radii",
-                                       radii_oversized_bytes);
-        }
         }   /* list built here */
         if (listed) {
 
@@ -9122,9 +10410,11 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
     int any_copied = 0;
     for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
         const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
-        if(m <= 0 || !drv.radii_uvm[sg]) {continue;}
+        if(m <= 0 || (!drv.host_buffers_deferred && !drv.radii_uvm[sg])) {continue;}
         mode_d_copy_async_to_device(copy_space, L.iter_slot_index + base, drv.args.subgroups[sg].active_indices, (size_t) m * sizeof(int));
-        mode_d_copy_async_to_device(copy_space, L.iter_slot_radius + base, drv.radii_uvm[sg], (size_t) m * sizeof(double));
+        if(drv.host_radii_seeded) {
+            mode_d_copy_async_to_device(copy_space, L.iter_slot_radius + base, drv.radii_uvm[sg], (size_t) m * sizeof(double));
+        }
         any_copied = 1;
     }
     /* Zero per-slot scratch and seed L.iter_live[0] in ascending particle-index (= Peano-Hilbert
@@ -9152,6 +10442,40 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         }
     }
     if(!any_unsorted) {
+        if(!drv.host_radii_seeded) {
+            if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
+            if constexpr (nlr_spec_has_search_radius_device_v<Spec>) {
+                const int *slot_idx = L.iter_slot_index;
+                double *slot_rad = L.iter_slot_radius;
+                const typename Spec::DeviceContext dctx = drv.ctx;
+                const typename Spec::CallScalars dcs = drv.cs;
+                const bool all_sg_live = (drv.local_active_total == n);
+                Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
+                                     KOKKOS_LAMBDA(int k) {
+                    scratch[k] = IterScratch{};
+                    live0[k] = k;
+                    if(all_sg_live) {
+                        const int pid = slot_idx[k];
+                        slot_rad[k] = (pid >= 0 && pid < dctx.num_total) ? Spec::search_radius_device(dctx, k, pid, dcs) : 0.0;
+                    } else {
+                        slot_rad[k] = 0.0;
+                    }
+                });
+                if(!all_sg_live) {
+                    for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
+                        const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
+                        if(m <= 0 || (!drv.host_buffers_deferred && !drv.radii_uvm[sg])) {continue;}
+                        Kokkos::parallel_for("nlr_mode_d_seed_rad_sg", Kokkos::RangePolicy<>(0, m),
+                                             KOKKOS_LAMBDA(int j) {
+                            const int k = base + j;
+                            const int pid = slot_idx[k];
+                            slot_rad[k] = (pid >= 0 && pid < dctx.num_total) ? Spec::search_radius_device(dctx, k, pid, dcs) : 0.0;
+                        });
+                    }
+                }
+            }
+            return;
+        }
         Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, n),
                              KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{}; live0[k] = k;});
         if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
@@ -9160,8 +10484,41 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
 
     if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
     const Kokkos::DefaultExecutionSpace exec{};
-    Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(exec, 0, n),
-                         KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{}; live0[k] = k;});
+    if(!drv.host_radii_seeded) {
+        if constexpr (nlr_spec_has_search_radius_device_v<Spec>) {
+            const int *slot_idx = L.iter_slot_index;
+            double *slot_rad = L.iter_slot_radius;
+            const typename Spec::DeviceContext dctx = drv.ctx;
+            const typename Spec::CallScalars dcs = drv.cs;
+            const bool all_sg_live = (drv.local_active_total == n);
+            Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(exec, 0, n),
+                                 KOKKOS_LAMBDA(int k) {
+                scratch[k] = IterScratch{};
+                live0[k] = k;
+                if(all_sg_live) {
+                    const int pid = slot_idx[k];
+                    slot_rad[k] = (pid >= 0 && pid < dctx.num_total) ? Spec::search_radius_device(dctx, k, pid, dcs) : 0.0;
+                } else {
+                    slot_rad[k] = 0.0;
+                }
+            });
+            if(!all_sg_live) {
+                for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
+                    const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
+                    if(m <= 0 || (!drv.host_buffers_deferred && !drv.radii_uvm[sg])) {continue;}
+                    Kokkos::parallel_for("nlr_mode_d_seed_rad_sg", Kokkos::RangePolicy<>(exec, 0, m),
+                                         KOKKOS_LAMBDA(int j) {
+                        const int k = base + j;
+                        const int pid = slot_idx[k];
+                        slot_rad[k] = (pid >= 0 && pid < dctx.num_total) ? Spec::search_radius_device(dctx, k, pid, dcs) : 0.0;
+                    });
+                }
+            }
+        }
+    } else {
+        Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(exec, 0, n),
+                             KOKKOS_LAMBDA(int k) {scratch[k] = IterScratch{}; live0[k] = k;});
+    }
     const int dev_sort_min = nlr_mode_d_min_actives_per_rank();
     /* exec wrote live0[0..n) in the seed kernel above; fence exec before any copy_space
      * write into live0 to avoid a cross-stream race on HIP/CUDA. Every exec fence goes
@@ -9184,7 +10541,7 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         const int *act_idx = drv.args.subgroups[sg].active_indices;
         if(!subgroup_is_unsorted(act_idx, m)) {continue;}
         int sorted_ok = 0;
-        if(m >= dev_sort_min && live1 != nullptr && drv.radii_uvm[sg] != nullptr) {
+        if(m >= dev_sort_min && live1 != nullptr && (drv.host_buffers_deferred || drv.radii_uvm[sg] != nullptr)) {
             try {
                 const int *slot_idx_dev = L.iter_slot_index + base;
                 int *key_scratch = live1 + base;
@@ -9241,7 +10598,8 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
  * writeback (several host threads) and marked in slot_state (2), so the call's final writeback passes over it; any
  * other Spec's slots go back into the driver's arrays too, for the final writeback in active order. */
 template <typename Spec>
-static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsigned char>& slot_state)
+static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsigned char>& slot_state,
+                                     long long global_still_iterating)
 {
     using AccumData   = typename Spec::AccumData;
     using IterScratch = typename Spec::IterScratch;
@@ -9257,6 +10615,43 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
                                        __FILE__, __LINE__, __FUNCTION__);
     }
     slot_state.assign((size_t) n_all, 0);
+    const AccumData *dev_accum = (const AccumData *) L.iter_slot_accum;
+    const double *dev_radius = L.iter_slot_radius;
+    const IterScratch *dev_scratch = (const IterScratch *) L.iter_slot_scratch;
+
+    /* Optional zero-round-trip device-direct iterative writeback: STRICTLY gated on
+     * global_still_iterating == 0 (every rank fully converged, no Mode-B continuation follows,
+     * so publishing finalized particle/cell fields directly into canonical HBM cannot mutate
+     * j-side neighbor state seen by a peer's remaining iterations). Checked BEFORE materializing
+     * deferred host buffers so converged Mode-D calls never allocate/touch host arrays. */
+    if constexpr (nlr_spec_has_device_iterative_writeback_v<Spec>) {
+        if(global_still_iterating == 0
+           && gizmo_particle_storage_device_reads_in_place()
+           && !gizmo_gpu_default_space_is_host()
+           && Spec::device_iterative_writeback_enabled(drv.args, n_all))
+        {
+            const int dev_wb_rc = Spec::apply_active_writeback_iterative_device(
+                drv.args, drv.ctx, L.iter_slot_index, dev_accum, dev_radius, dev_scratch,
+                nullptr, n_all);
+            if(dev_wb_rc > 0) {
+                slot_state.assign((size_t) n_all, 2);
+                return;
+            }
+            if(dev_wb_rc < 0) {
+                /* Fatal finalize failure after device launch (controlled stop already requested):
+                 * never mark slots as written and never fall back to host writeback. */
+                L.stopped = 1;
+                return;
+            }
+            /* dev_wb_rc == 0: declined cleanly before touching P[]/CellP[]; fall through to standard host path. */
+        }
+    }
+
+    if(drv.host_buffers_deferred && !drv.ensure_host_buffers(false)) {
+        L.stopped = 1;
+        return;
+    }
+
     for(int sg = 0; sg < n_sg; sg++) {
         const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
         if(m <= 0) {continue;}
@@ -9268,15 +10663,21 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
     /* a segment: its slots' results, then radii, then scratch, each part on a 64-byte boundary */
     auto up64 = [](size_t b) {return (b + 63) & ~(size_t) 63;};
     const size_t per_slot = sizeof(AccumData) + sizeof(double) + sizeof(IterScratch);
-    int seg_slots = (int) ((GX_MODE_D_STAGING_SLAB_BYTES - 3 * 64) / per_slot);
+    int seg_slots = (int) ((gx_mode_d_staging_slab_bytes() - 3 * 64) / per_slot);
     if(seg_slots > n_all) {seg_slots = n_all;}
     const size_t off_radius = up64((size_t) seg_slots * sizeof(AccumData));
     const size_t off_scratch = off_radius + up64((size_t) seg_slots * sizeof(double));
     char *slab[2] = {gx_mode_d_staging_slab(GX_MODE_D_REPLIES_IN, 0), gx_mode_d_staging_slab(GX_MODE_D_REPLIES_IN, 1)};
     const Kokkos::DefaultExecutionSpace &copy_space = gx_mode_d_copy_space();
-    const AccumData *dev_accum = (const AccumData *) L.iter_slot_accum;
-    const double *dev_radius = L.iter_slot_radius;
-    const IterScratch *dev_scratch = (const IterScratch *) L.iter_slot_scratch;
+
+    bool host_wb_ready = true;
+    if constexpr (early_writeback && nlr_spec_has_prepare_host_writeback_v<Spec>) {
+        if(!Spec::prepare_host_writeback(drv.args, n_all)) {
+            host_wb_ready = false;
+            L.stopped = 1;
+            if(global_still_iterating == 0) {return;}   /* no Mode-B collectives follow; drain stop cleanly */
+        }
+    }
     auto issue = [&](int seg) {
         const int s0 = seg * seg_slots, m = (n_all - s0 < seg_slots) ? n_all - s0 : seg_slots;
         char *b = slab[seg & 1];
@@ -9316,6 +10717,7 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
                     drv.accum_uvm[sg][sl] = acc[k];   /* read by Mode B, or by the final writeback */
                     continue;
                 }
+                if(!host_wb_ready) {continue;}
                 if constexpr (nlr_spec_has_apply_active_writeback_iterative_v<Spec>) {
                     Spec::apply_active_writeback_iterative(sub, sl, sub.active_list[sl], acc[k], rad[k], scr[k]);
                 } else {
@@ -9374,7 +10776,7 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
             const int *cur = cur_all + base;
             int *next = next_all + base, *keep = keep_all + base;
             const AccumData *accums = accums_all + base;
-            gizmo_gpu_kernel_launch("nlr_mode_d_after_iter", n, KOKKOS_LAMBDA(int k) {
+            Kokkos::parallel_for("nlr_mode_d_after_iter", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
                 const int slot = cur[k];
                 const AccumData acc = accums[k];
                 slot_accum[slot] = acc;
@@ -9396,6 +10798,7 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
         }
         L.iter_counts_host.resize((size_t) n_counts);   /* within the capacity reserved at admission */
         mode_d_copy_to_host(L.iter_counts_host.data(), count, (size_t) n_counts * sizeof(int));
+        gizmo_gpu_check_last_error("nlr_mode_d_after_iter", drv.local_active_total);
         stop_code = L.iter_counts_host[0];
         for(int sg = 0; sg < n_sg; sg++) {if(drv.active_set_size[sg] > 0) {drv.active_set_size[sg] = L.iter_counts_host[1 + sg];}}
     }
@@ -9405,9 +10808,188 @@ static int nlr_mode_d_after_iter_on_device(NlrIterDriver<Spec>& drv)
     return stop_code;
 }
 
+/* Try one sparse Mode D tail without MPI. This is only used when Mode B is
+ * disabled: the baseline would otherwise change evaluators at this boundary.
+ * A rank evaluates the same batches as a globally export-free exchange,
+ * including the usual packet selection and accumulator reduction. Commit
+ * only when every rank has demonstrated that its whole tail is export-free.
+ * Incoming queries would otherwise be able to change local batch arithmetic. */
+template <typename Spec>
+static bool nlr_mode_d_try_local_tail(NlrIterDriver<Spec>& drv)
+{
+    using ActiveData = typename Spec::ActiveData;
+    using AccumData = typename Spec::AccumData;
+    using IterScratch = typename Spec::IterScratch;
+    using Envelope = NlrQueryEnvelope<ActiveData>;
+    ModeDCallLease &L = *drv.mode_d_lease;
+    const int saved_iter = drv.iter_index, saved_which = L.iter_which;
+    const int n = drv.active_set_size[0];
+    /* The full-drift certificate keeps the tree and particle inputs fixed
+     * on replay. The first receive buffer is idle during the trial. Do not allocate
+     * extra HBM, which could change a later packet admission decision. */
+    const bool can_try = n > 0 && gizmo_full_drift_ti() == All.Ti_Current &&
+        (size_t)n * sizeof(IterScratch) <= (size_t)L.batch_capacity[0] * sizeof(Envelope);
+    IterScratch *saved_scratch = can_try ? (IterScratch *)L.group_queries[0] : nullptr;
+    int completed = (n == 0);
+    try {
+        if(saved_scratch) {
+            int *saved_slots = L.active_index;
+            double *saved_radii = L.active_radius;
+            int *original_slots = L.iter_live[saved_which];
+            double *radii = L.iter_slot_radius;
+            IterScratch *scratch = (IterScratch *)L.iter_slot_scratch;
+            const int *index = L.iter_slot_index;
+            gizmo_gpu_kernel_launch("nlr_mode_d_epoch_save", n, KOKKOS_LAMBDA(int k) {
+                const int slot = original_slots[k];
+                saved_slots[k] = slot;
+                saved_radii[k] = radii[slot];
+                saved_scratch[k] = scratch[slot];
+            });
+            const auto ctx = drv.ctx;
+            const auto cs = drv.cs;
+            const auto tree = L.tree;
+            ModeDExportStep<MODE_D_EXPORT_COUNT> count;
+            count.topo = {L.map, ThisTask};
+            ActiveData *queries = (ActiveData *)L.query_snapshot;
+            AccumData *accums = (AccumData *)L.active_accums;
+            int *walk_error = L.flags + MODE_D_FLAG_WALK;
+            const unsigned int mask = drv.args.subgroups[0].j_type_bitmask;
+            const long long chunk = std::max<long long>(gizmo_gpu_lane_count(), L.plan.segment_records);
+            for(drv.iter_index++; drv.iter_index < Spec::max_iters; drv.iter_index++) {
+                const int m = drv.active_set_size[0];
+                const int *slots = L.iter_live[L.iter_which];
+                Kokkos::parallel_for("nlr_mode_d_epoch_clear", Kokkos::RangePolicy<>(0, 1),
+                    KOKKOS_LAMBDA(int) {*walk_error = 0;});
+                int remote = 0;
+                Kokkos::parallel_reduce("nlr_mode_d_epoch_exports", Kokkos::RangePolicy<>(0, m),
+                    KOKKOS_LAMBDA(int k, int &found) {
+                        const int slot = slots[k];
+                        const auto a = Spec::load_active(ctx, slot, index[slot], radii[slot], cs);
+                        queries[k] = a;
+                        ModeDExportFlatPolicy<MODE_D_EXPORT_COUNT> policy{&count, {}};
+                        count.begin(k, (double)a.h_search, policy.s);
+                        gx_device_tree_walk_from_root((double)a.pos[0], (double)a.pos[1], (double)a.pos[2],
+                                                      (double)a.h_search, tree, policy, walk_error, 0u);
+                        found = (found > 0 || policy.s.nodes > 0) ? 1 : 0;
+                    }, Kokkos::Max<int>(remote));
+                int anomaly = 0;
+                mode_d_copy_to_host(&anomaly, walk_error, sizeof(anomaly));
+                if(gizmo_gpu_check_last_error("nlr_mode_d_epoch_exports", m, -1) || remote || anomaly) {break;}
+                /* Leave packet workspace admission to the regular exchange if
+                 * this trial would have to grow it. */
+                if(TREE_QUERY_PACKET_SIZE > 1 && (!g_mode_d_packets.failed_by_reason ||
+                   g_mode_d_packets.member_capacity < std::min<long long>(chunk, m))) {break;}
+                const auto &eval_space = gx_mode_d_eval_space();
+                for(int first = 0; first < m;) {
+                    const int size = (int)std::min<long long>(chunk, m - first);
+                    NlrModeDBatch<Spec>::evaluate(ctx, cs, tree, mask, queries + first, size, accums + first,
+                                                 nullptr, 0, nullptr, walk_error, &eval_space);
+                    first += size;
+                }
+                eval_space.fence("nlr_mode_d_epoch_eval");
+                if(gizmo_gpu_check_last_error("nlr_mode_d_epoch_eval", m, -1) ||
+                   gizmo_controlled_stop_local_reason()) {break;}
+                mode_d_copy_to_host(&anomaly, walk_error, sizeof(anomaly));
+                if(anomaly || nlr_mode_d_after_iter_on_device<Spec>(drv)) {break;}
+                if(drv.local_active_total == 0) {completed = 1; break;}
+            }
+        }
+    } catch(const std::exception &e) {
+        gizmo_request_controlled_stop(90001044, e.what(), __FILE__, __LINE__, __FUNCTION__);
+    }
+    const int mine[2] = {!completed, gizmo_controlled_stop_local_reason() != nullptr};
+    int all[2];
+    MPI_Allreduce(mine, all, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(all[1]) {L.stopped = 1; return true;}
+    if(all[0]) {
+        if(saved_scratch) {
+            int *original_slots = L.iter_live[saved_which];
+            const int *saved_slots = L.active_index;
+            const double *saved_radii = L.active_radius;
+            double *radii = L.iter_slot_radius;
+            IterScratch *scratch = (IterScratch *)L.iter_slot_scratch;
+            try {
+                gizmo_gpu_kernel_launch("nlr_mode_d_epoch_restore", n, KOKKOS_LAMBDA(int k) {
+                    const int slot = saved_slots[k];
+                    original_slots[k] = slot;
+                    radii[slot] = saved_radii[k];
+                    scratch[slot] = saved_scratch[k];
+                });
+            } catch(const std::exception &e) {
+                gizmo_request_controlled_stop(90001044, e.what(), __FILE__, __LINE__, __FUNCTION__);
+            }
+            /* These slots will all be evaluated again before their accumulators
+             * are read. Slots converged before the attempt were never touched. */
+            L.iter_which = saved_which;
+            drv.active_set_size[0] = n;
+            drv.local_active_total = drv.local_active_per_sg[0] = n;
+        }
+        const int restore_failed = gizmo_controlled_stop_local_reason() != nullptr;
+        MPI_Allreduce(&restore_failed, &L.stopped, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(L.stopped) {return true;}
+    }
+    drv.iter_index = saved_iter;
+    if(!all[0]) {drv.global_active_total = drv.global_active_per_sg[0] = 0;}
+    return all[0] == 0;
+}
+
 /* ============================================================================
  * run_neighbor_loop_iterative<Spec> — body (step 2b).
  * ========================================================================== */
+/* Opt in only when advancing a slot changes no inputs to another slot or to
+ * the walk. Host epochs use each slot's logical iteration and device epochs
+ * may replay the after_iter hook from its saved scratch and radius. */
+template <typename Spec, typename = void>
+struct nlr_local_epochs : std::false_type {};
+template <typename Spec>
+struct nlr_local_epochs<Spec, std::void_t<decltype(Spec::independent_local_epochs)>>
+    : std::bool_constant<Spec::independent_local_epochs> {};
+
+struct NlrModeBPendingSlot {
+    int slot;
+    int next_iter;
+};
+
+/* The ordered, drifted local row must cover the query. Require zero exports
+ * for the entire cached envelope, preserving exchange batching and peer
+ * cache admission order when packing accounts for unpruned export nodes. */
+template <typename Spec>
+static int nlr_mode_b_advance_local_slot(NlrIterDriver<Spec>& drv,
+                                        const NlrModeBFixedIterCache& cache, int slot,
+                                        const void *local_epoch_entries)
+{
+    constexpr int sg = 0;
+    const int i = drv.args.subgroups[sg].active_indices[slot];
+    const int call_slot = drv.call_slot_base[sg] + slot;
+    double &radius = drv.radii_uvm[sg][slot];
+    auto &accum = drv.accum_uvm[sg][slot];
+    int iter = drv.iter_index + 1;
+    if(slot >= cache.num_slots || !cache.slot_cached[slot] || cache.rec_cnt[slot] != 0 ||
+       drv.args.P[i].Ti_current != All.Ti_Current) {return iter;}
+    for(; iter < Spec::max_iters; iter++) {
+        const auto a = Spec::load_active(drv.ctx, call_slot, i, radius, drv.cs);
+        const double h = (double)a.h_search;
+        const double pos[3] = {(double)a.pos[0], (double)a.pos[1], (double)a.pos[2]};
+        if(!(h > 0.0) || !std::isfinite(h) || !cache.is_hit(slot, h, pos)) {break;}
+        const int count = cache.cand_cnt[slot];
+        const int *cands = count > 0 ? cache.cand_data.data() + cache.cand_off[slot] : nullptr;
+        evaluate_pairs_post_drift_with_getter<Spec>(drv.ctx, &a, 1,
+            [&](int) {return std::make_pair(cands, count);},
+            &accum, drv.cs, EvalOMPPolicy::ForceSerialReference, nullptr, local_epoch_entries);
+        const AfterIterContext<Spec> ctx{
+            drv.args, sg, slot, call_slot, i, iter, radius, drv.cs, drv.scratch_uvm[sg][slot], drv.ctx
+        };
+        const IterResult result = Spec::after_iter(ctx, accum);
+        switch(result.status) {
+            case IterStatus::Converged: return -1;
+            case IterStatus::NeedsMore: break;
+            case IterStatus::AdjustRadius: radius = result.new_h_search; break;
+            default: endrun(81206); return -1;
+        }
+    }
+    return iter;   /* first iteration that needs the exchange, or exhaustion */
+}
+
 template <typename Spec>
 void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
 {
@@ -9537,6 +11119,9 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * 64-bit since it can exceed 2^31; -1 = not computed (force-A cheap path).
      * Used for the globally-zero-active no-op below. */
     long long global_active_sum = -1;
+    int agreed_d_rank_bound = 0;   /* set on adaptive dispatch and kept across iterations */
+    int initial_max_act = 0;       /* communicator-wide iter-0 busiest rank active count */
+    bool all_ranks_dev_in_place = false;
     if (force_mode == NlrForceMode::A) {
         path = DispatchPath::ModeA_GPU_NGL;
     } else if (force_mode == NlrForceMode::B) {
@@ -9547,15 +11132,22 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
         path = DispatchPath::ModeB_HostWalker;
     } else {
-        /* Threshold dispatch: Allreduce sum + max of base args.num_active
-         * (= union across subgroups). */
-        const int local_act = args.num_active;
-        const long long local_act_64 = local_act;
-        long long sum_act = 0; int max_act = 0;
+        /* Threshold dispatch: sum + max of the subgroup union's active count,
+         * with the rank-local Mode D bound and in-place device residency carried
+         * in the same maximum reduction (zero extra collectives). */
+        const long long local_act_64 = args.num_active;
+        const int local_not_in_place = (gizmo_particle_storage_device_reads_in_place() && !gizmo_gpu_default_space_is_host()) ? 0 : 1;
+        const int local_max[3] = {args.num_active, nlr_mode_d_rank_bound(), local_not_in_place};
+        long long sum_act = 0;
+        int global_max[3];
         MPI_Allreduce(&local_act_64, &sum_act, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&local_act, &max_act, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(local_max, global_max, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        const int max_act = global_max[0];
+        initial_max_act = max_act;
+        agreed_d_rank_bound = global_max[1];
+        all_ranks_dev_in_place = (global_max[2] == 0);
         global_active_sum = sum_act;
-        const NlrMode mode = nlr_select_mode<Spec>(sum_act, max_act);
+        const NlrMode mode = nlr_select_mode<Spec>(sum_act, max_act, agreed_d_rank_bound);
         path = (mode == NlrMode::B) ? DispatchPath::ModeB_HostWalker : DispatchPath::ModeA_GPU_NGL;
         /* Answered where its neighbours live, never on ghost copies (stated at
          * the single-pass entry, nlr_spec_needs_live_neighbours). */
@@ -9620,6 +11212,14 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     if (global_active_sum == 0) {
         return;
     }
+    struct NlrIterAdaptiveTimerGuard {
+        double t0;
+        int on_device;
+        ~NlrIterAdaptiveTimerGuard() { gizmo_particle_storage_note_consumer_time(on_device, timediff(t0, my_second())); }
+    };
+    const int nlr_iter_on_device = (path == DispatchPath::ModeA_GPU_NGL ||
+                                    path == DispatchPath::ModeD_DeviceFused) ? 1 : 0;
+    NlrIterAdaptiveTimerGuard adaptive_timer_guard{my_second(), nlr_iter_on_device};
 
 
     /* ===== CallScalars captured ONCE for whole call ===== */
@@ -9637,7 +11237,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     uint64_t s_ghost0 = g_ghost_import_counter;
     uint64_t s_arena0 = g_gpu_arena_acquire_counter;
     int      s_np0    = NumPart;
-    bool mode_a_iter_stopped = false;
+    bool iter_stopped = false;
 
     /* ===== Driver lifetime wrapped in inner scope =====
      * Driver destructor runs at scope exit; Mode B hard-corridor check fires
@@ -9650,7 +11250,26 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * (destructors run in reverse): the raise sees the final velocities.
      * Host-only Mode B never launches device markers so it skips the GPU fence. */
     NlrMotionTargetScope<Spec> motion_target_scope(path == DispatchPath::ModeB_HostWalker ? 0 : 1);
-    NlrIterDriver<Spec> drv(args, cs, path == DispatchPath::ModeA_GPU_NGL);
+    /* Keep large Mode-D calls with device-direct iterative writeback on device through the sparse
+     * tail instead of switching mid-call to Mode B (which would force a full-N D2H slab drain +
+     * host copy + H2D finalize round-trip for millions of already-converged cells just to finish a
+     * tiny tail). Decision is strictly communicator-wide (agreed initial_max_act + all_ranks_dev_in_place). */
+    const bool keep_mode_d_to_end =
+        nlr_mode_d_iterates_on_device_v<Spec>
+        && nlr_spec_has_device_iterative_writeback_v<Spec>
+        && (path == DispatchPath::ModeD_DeviceFused)
+        && (NTask > 1)
+        && all_ranks_dev_in_place
+        && (agreed_d_rank_bound > 0)
+        && (initial_max_act >= 4 * agreed_d_rank_bound);
+    const bool skip_host_radii_seed = nlr_mode_d_iterates_on_device_v<Spec>
+        && nlr_spec_has_search_radius_device_v<Spec>
+        && (path == DispatchPath::ModeD_DeviceFused)
+        && (NTask > 1)
+        && gizmo_particle_storage_device_reads_in_place()
+        && !gizmo_gpu_default_space_is_host();
+    NlrIterDriver<Spec> drv(args, cs, path == DispatchPath::ModeA_GPU_NGL, skip_host_radii_seed,
+                            skip_host_radii_seed && keep_mode_d_to_end);
 
     /* ===== Path-specific DeviceContext init =====
      * Mode B: bind ctx.P=args.P/CellP directly (no arena).
@@ -9666,6 +11285,9 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             Spec::mode_d_prepare(drv.ctx, args.num_active);
         }
         if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {if(NTask > 1) {nlr_mode_d_iteration_begin<Spec>(drv);}}
+        if (drv.host_buffers_deferred && (!drv.mode_d_lease || !drv.mode_d_lease->iter_on)) {
+            (void) drv.ensure_host_buffers(true);
+        }
     } else if (path == DispatchPath::ModeA_GPU_NGL) {
         /* Both read P/CellP from the device-resident arena; Mode D differs in
          * how it finds the neighbours, not in where the particles live. */
@@ -9739,6 +11361,26 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     if constexpr (nlr_spec_modeb_envelope_iter_cache_v<Spec>) {
         if (NTask > 1) {mode_b_peer_caches.resize(args.num_subgroups);}
     }
+
+    constexpr bool local_epochs = nlr_local_epochs<Spec>::value;
+    if constexpr (local_epochs) {
+        static_assert(nlr_spec_modeb_envelope_iter_cache_v<Spec> &&
+                      !Spec::uses_ghost_writeback &&
+                      !Spec::uses_ghost_write_detector &&
+                      !nlr_spec_writes_neighbour_motion_v<Spec> &&
+                      std::is_same_v<typename Spec::ScatterData, NoScatter> &&
+                      !nlr_spec_has_after_iter_global_v<Spec> &&
+                      !nlr_spec_has_reset_per_iter_device_context_v<Spec> &&
+                      !nlr_spec_mode_a_rebuild_csr_every_iter_v<Spec> &&
+                      !nlr_spec_has_is_active_for_iter_v<Spec> &&
+                      !nlr_spec_actives_partition_by_subgroup_v<Spec>,
+                      "Local epochs require independent slots and the read-only envelope cache");
+    }
+    std::vector<NlrModeBPendingSlot> mode_b_pending;
+    bool mode_b_epoch_storage_refused = false;
+    bool tried_mode_d_tail = false;
+    const bool packed_mode_a_vote = local_epochs && path == DispatchPath::ModeA_GPU_NGL && args.num_subgroups == 1;
+    bool rebuild_mode_a = false;
 
     for (drv.iter_index = 0; drv.iter_index < Spec::max_iters; drv.iter_index++) {
         if(!nlr_args_view_is_live(args)) {
@@ -9823,7 +11465,9 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * mixing old/new arena pools across subgroup dispatches in the same
          * iter. Skips iter 0 (initial arena
          * acquire was via acquire_arena_and_init_ctx_mode_a). */
-        if (path == DispatchPath::ModeA_GPU_NGL && drv.iter_index > 0) {
+        if (packed_mode_a_vote) {
+            if(rebuild_mode_a) {drv.rebuild_mode_a_arena_and_ctx_for_current_active_union();}
+        } else if (path == DispatchPath::ModeA_GPU_NGL && drv.iter_index > 0) {
             /* The sweep must be COLLECTIVE.
              * mode_a_csr_valid is rank-local; a rank with no actives for a
              * globally-active subgroup never builds CSR locally, so its
@@ -9875,6 +11519,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * same DispatchPath::ModeB_HostWalker label; the per-subgroup helper
          * picks local vs remote based on NTask. Mode A iter is still
          * hard-stubbed at the path-selection block. */
+        ModeBNeighborCacheSnapshot mode_b_snapshot;
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             /* Skip globally-converged subgroups. Saves
              * per-iter no-op collectives. On iter 0 global_active_per_sg
@@ -9904,7 +11549,13 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
                     if (NTask == 1) {
                         nlr_iter_dispatch_subgroup_mode_b_local<Spec>(drv, sg, icache);
                     } else {
-                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache);
+                        ModeBNeighborCacheSnapshot *retain = nullptr;
+#if defined(_OPENMP) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+                        if constexpr (local_epochs && nlr_mode_b_cache_eligible<Spec>) {
+                            if(args.num_subgroups == 1) {retain = &mode_b_snapshot;}
+                        }
+#endif
+                        nlr_iter_dispatch_subgroup_mode_b_remote<Spec>(drv, sg, icache, pcache, retain);
                     }
 #ifdef ML_NEURAL_POTENTIAL
                     ml_engine_idle_window_end(ML_IDLE_PHASE_NLR_WAIT);
@@ -9929,13 +11580,19 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         /* A stop agreed in this iteration's exchange: every rank leaves the iterations here, before any
          * result of it is read, and the stop drains at the run's next poll. */
         if (drv.mode_d_lease && drv.mode_d_lease->stopped) break;
+        bool after_iter_ready = true;
         /* Mode A: a staging, CSR, or launch failure is rank-local; agree on it here,
-         * before after_iter reads accumulators that were never filled. */
+         * before after_iter reads accumulators that were never filled. Independent
+         * slots can skip the failed rank locally and agree in the end-of-iteration vote. */
         if (path == DispatchPath::ModeA_GPU_NGL) {
             int local_stop = (gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
-            int global_stop = local_stop;
-            if (NTask > 1) {MPI_Allreduce(&local_stop, &global_stop, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);}
-            if (global_stop) {mode_a_iter_stopped = true; break;}
+            if(packed_mode_a_vote) {
+                after_iter_ready = (local_stop == 0);
+            } else {
+                int global_stop = local_stop;
+                if (NTask > 1) {MPI_Allreduce(&local_stop, &global_stop, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);}
+                if (global_stop) {iter_stopped = true; break;}
+            }
         }
 
         /* (b) Per-active Spec::after_iter — collect IterStatus, compact
@@ -9945,7 +11602,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
             if(drv.mode_d_lease && drv.mode_d_lease->iter_on) {iteration_stop_code = nlr_mode_d_after_iter_on_device<Spec>(drv); after_on_device = true;}
         }
-        if(!after_on_device) {
+        if(!after_on_device && after_iter_ready) {
         drv.local_active_total = 0;
         for (int sg = 0; sg < args.num_subgroups; sg++) {
             int n_compacted   = drv.active_set_size[sg];
@@ -10076,7 +11733,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
          * at last build). If so, invalidate that subgroup's cached CSR;
          * next iter's dispatch will rebuild. Mirrors legacy density_gpu.cc:
          * 152-188 rebuild trigger. */
-        if (path == DispatchPath::ModeA_GPU_NGL) {
+        if (path == DispatchPath::ModeA_GPU_NGL && after_iter_ready) {
             for (int sg = 0; sg < args.num_subgroups; sg++) {
                 if (!drv.mode_a_csr_valid[sg]) continue;
                 int n_compacted = drv.active_set_size[sg];
@@ -10095,6 +11752,84 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
             Spec::after_iter_global(args, drv);
         }
 
+        if constexpr (local_epochs) {
+            if(path == DispatchPath::ModeB_HostWalker && NTask > 1 && args.num_subgroups == 1) {
+                /* Preserve the logical iteration and slot order of every
+                 * exchange. Removed work was already a cache hit with no
+                 * exports, so it changes neither cache admissions nor replies. */
+                const int n = drv.active_set_size[0];
+                int *slots = drv.active_set_uvm[0];
+                if(!mode_b_epoch_storage_refused && !gizmo_controlled_stop_local_reason()) {
+                    if(mode_b_pending.empty()) {
+                        try {
+                            mode_b_pending.resize((size_t)n);
+                            for(int k = 0; k < n; k++) {mode_b_pending[k] = {slots[k], drv.iter_index};}
+                        } catch(const std::bad_alloc &) {
+                            /* This rank has no parked slots yet. It can
+                             * keep ordinary iterations under the same vote. */
+                            mode_b_epoch_storage_refused = true;
+                        }
+                    } else {
+                        /* Reconcile the sorted list of survivors with the
+                         * parked list. Slots scheduled later stay in place. */
+                        int k = 0;
+                        auto keep = mode_b_pending.begin();
+                        for(const auto &p : mode_b_pending) {
+                            if(p.next_iter != drv.iter_index) {*keep++ = p;}
+                            else if(k < n && p.slot == slots[k]) {*keep++ = p; k++;}
+                        }
+                        mode_b_pending.erase(keep, mode_b_pending.end());
+                    }
+                    const int pending = (int)mode_b_pending.size();
+                    const void *local_epoch_entries = nullptr;
+#if defined(_OPENMP) && (defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP))
+                    /* Packing follows drift. Later peer drifts skip these already-current rows,
+                     * and caches rebuilt by a peer batch have their own epoch. The local epoch
+                     * changes only slot state, so it can borrow the final packed rows until join. */
+                    if(mode_b_snapshot.packed && mode_b_snapshot.epoch == mode_b_neighbor_indices.current_epoch &&
+                       !mode_b_neighbor_indices.table.empty()) {
+                        local_epoch_entries = mode_b_snapshot.packed;
+                    }
+#endif
+                    mode_b_snapshot = {};
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n))
+#endif
+                    for(int k = 0; k < pending; k++) {
+                        auto &p = mode_b_pending[k];
+                        if(p.next_iter == drv.iter_index) {
+                            p.next_iter = nlr_mode_b_advance_local_slot(drv, mode_b_iter_caches[0], p.slot, local_epoch_entries);
+                        }
+                    }
+                    mode_b_pending.erase(std::remove_if(mode_b_pending.begin(), mode_b_pending.end(),
+                        [](const NlrModeBPendingSlot& p) {return p.next_iter < 0;}), mode_b_pending.end());
+                }
+                int first_iter = Spec::max_iters;
+                for(const auto& p : mode_b_pending) {first_iter = std::min(first_iter, p.next_iter);}
+                if(mode_b_epoch_storage_refused && n > 0) {first_iter = drv.iter_index + 1;}
+                const int remaining = mode_b_epoch_storage_refused ? n : (int)mode_b_pending.size();
+                const long long mine[3] = {remaining, Spec::max_iters - first_iter,
+                                           gizmo_controlled_stop_local_reason() ? 1 : 0};
+                long long all[3];
+                MPI_Allreduce(mine, all, 1, nlr_count_triple_type(), nlr_count_triple_op(), MPI_COMM_WORLD);
+                if(all[2]) {iter_stopped = true; break;}
+                drv.global_active_total = drv.global_active_per_sg[0] = all[0];
+                drv.local_active_total = drv.local_active_per_sg[0] = remaining;
+                if(drv.iter_index > 10 && ThisTask == 0 && all[0] > 0) {
+                    printf("%s iteration %d: %lld still iterating\n", Spec::loop_name, drv.iter_index, all[0]);
+                }
+                if(all[0] == 0) {break;}
+                const int next_iter = Spec::max_iters - (int)all[1];
+                int ready = mode_b_epoch_storage_refused ? n : 0;
+                for(const auto& p : mode_b_pending) {
+                    if(p.next_iter == next_iter) {slots[ready++] = p.slot;}
+                }
+                drv.active_set_size[0] = ready;
+                drv.iter_index = next_iter - 1;   /* the outer loop advances to the next exchange */
+                continue;
+            }
+        }
+
         /* (d) Per-iter MPI Allreduce on PER-SUBGROUP local_active counts.
          * Single array Allreduce-SUM gives per-sg
          * global activity; sum is global_active_total for the break check.
@@ -10103,7 +11838,18 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         /* A one-subgroup Mode D call reduces, in the same one collective, the busiest rank's actives (its floor) and
          * a device iteration's stop code; a multi-subgroup one reduces both in its one maximum. */
         int busiest_rank_actives = drv.local_active_total, agreed_stop_code = iteration_stop_code;
-        if (NTask > 1 && path == DispatchPath::ModeD_DeviceFused && args.num_subgroups == 1) {
+        if(packed_mode_a_vote) {
+            /* Keep the CSR generation at the legacy logical boundary. A
+             * reimport can reorder rows even on ranks with covered radii. */
+            const long long mine[3] = {drv.local_active_per_sg[0],
+                drv.active_set_size[0] > 0 && !drv.mode_a_csr_valid[0],
+                gizmo_controlled_stop_local_reason() != nullptr};
+            long long all[3] = {mine[0], mine[1], mine[2]};
+            if(NTask > 1) {MPI_Allreduce(mine, all, 1, nlr_count_triple_type(), nlr_count_triple_op(), MPI_COMM_WORLD);}
+            if(all[2]) {iter_stopped = true; break;}
+            drv.global_active_per_sg[0] = all[0];
+            rebuild_mode_a = (all[1] != 0);
+        } else if (NTask > 1 && path == DispatchPath::ModeD_DeviceFused && args.num_subgroups == 1) {
             long long mine[3] = {drv.local_active_per_sg[0], drv.local_active_per_sg[0], iteration_stop_code}, all[3] = {0, 0, 0};
             MPI_Allreduce(mine, all, 1, nlr_count_triple_type(), nlr_count_triple_op(), MPI_COMM_WORLD);
             drv.global_active_per_sg[0] = all[0]; busiest_rank_actives = (int) all[1]; agreed_stop_code = (int) all[2];
@@ -10136,18 +11882,39 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
         if (drv.global_active_total == 0) break;
 
+        if constexpr (local_epochs && nlr_mode_d_iterates_on_device_v<Spec>) {
+            if(path == DispatchPath::ModeD_DeviceFused && NTask > 1 && args.num_subgroups == 1 &&
+               !tried_mode_d_tail && (!nlr_mode_b_switched_on<Spec>() || keep_mode_d_to_end) &&
+               busiest_rank_actives <= nlr_mode_d_min_actives_per_rank() && drv.iter_index + 1 < Spec::max_iters) {
+                tried_mode_d_tail = true;
+                if(nlr_mode_d_try_local_tail(drv)) {break;}
+            }
+        }
+
         /* A Mode D call whose busiest rank no longer meets Mode D's bound finishes on Mode B, the path a
          * call that small takes from the start: the converged actives have dropped out and the rest cannot feed the
          * device.  One way only, decided from the count every rank has just reduced, so every rank switches at the same
          * iteration.  Mode D's storage is given back here.  Mode D's context already reads the caller's particle arrays
          * (the arena acquire aliases them, and no ghosts were imported), so Mode B continues from the same state through
-         * the same context.  With Mode B switched off the call stays on Mode D, as it was routed. */
-        if (path == DispatchPath::ModeD_DeviceFused && !nlr_mode_d_feeds_device(busiest_rank_actives) &&
+         * the same context.  With Mode B switched off (or keep_mode_d_to_end active for large device-direct writeback
+         * calls) the call stays on Mode D, as it was routed. */
+        if (path == DispatchPath::ModeD_DeviceFused && !keep_mode_d_to_end &&
+            !nlr_mode_d_feeds_device(busiest_rank_actives, agreed_d_rank_bound) &&
             nlr_mode_b_switched_on<Spec>()) {
-            if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {nlr_mode_d_iteration_end<Spec>(drv, device_written);}   /* Mode B reads the host's copy */
+            int md_switch_stop = 0;
+            if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
+                nlr_mode_d_iteration_end<Spec>(drv, device_written, drv.global_active_total);   /* Mode B reads the host's copy */
+                int local_stop = ((drv.mode_d_lease && drv.mode_d_lease->stopped)
+                                  || gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+                MPI_Allreduce(&local_stop, &md_switch_stop, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            }
             if constexpr (nlr_spec_has_mode_d_release_v<Spec>) {Spec::mode_d_release(drv.ctx);}
             mode_d_lease.release();
             drv.mode_d_lease = nullptr;
+            if (md_switch_stop) {
+                iter_stopped = true;
+                break;
+            }
             path = DispatchPath::ModeB_HostWalker;
             s_drift0 = g_global_drift_counter;
             s_ghost0 = g_ghost_import_counter;
@@ -10156,18 +11923,35 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         }
     }
 
-    /* A call that iterated on the device to its end: every result written back from the device's copy. */
+    /* A call that iterated on the device to its end: every result written back from the device's copy.
+     * Guarded by the globally-agreed path (not rank-local pointer) so the collective stop reduction
+     * is syntactically guaranteed lockstep across all ranks. */
     if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {
-        if(drv.mode_d_lease && !drv.mode_d_lease->stopped) {nlr_mode_d_iteration_end<Spec>(drv, device_written);}
+        if (path == DispatchPath::ModeD_DeviceFused) {
+            if (drv.mode_d_lease && !drv.mode_d_lease->stopped) {
+                nlr_mode_d_iteration_end<Spec>(drv, device_written, drv.global_active_total);
+            }
+            int local_md_stop = (!drv.mode_d_lease || drv.mode_d_lease->stopped
+                                 || gizmo_controlled_stop_local_reason() != NULL) ? 1 : 0;
+            int any_md_stop = 0;
+            MPI_Allreduce(&local_md_stop, &any_md_stop, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            if (any_md_stop) {
+                if (drv.mode_d_lease) {drv.mode_d_lease->stopped = 1;}
+                iter_stopped = true;
+            }
+        }
     }
 
     /* ===== Max-iter exceeded check (matches legacy density / ags_density endrun(1155)) ===== */
-    if (!mode_a_iter_stopped && !(drv.mode_d_lease && drv.mode_d_lease->stopped) &&
+    if (!iter_stopped && !(drv.mode_d_lease && drv.mode_d_lease->stopped) &&
         drv.iter_index >= Spec::max_iters && drv.global_active_total > 0) {
         if constexpr (nlr_spec_has_on_max_iter_exceeded_v<Spec>) {
             Spec::on_max_iter_exceeded(drv);
         } else {
             nlr_default_on_max_iter_exceeded<Spec>(drv);
+        }
+        if constexpr (local_epochs) {
+            if(path == DispatchPath::ModeB_HostWalker && NTask > 1 && args.num_subgroups == 1) {iter_stopped = true;}
         }
     }
 
@@ -10177,50 +11961,71 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
      * max_iters terminated for everyone). The active_list semantics for
      * apply_active_writeback are the SUBGROUP'S full active_indices —
      * every active particle gets its converged result written back. */
-    bool all_sg_completed = !(mode_a_iter_stopped || (drv.mode_d_lease && drv.mode_d_lease->stopped));
-    for (int sg = 0; sg < args.num_subgroups; sg++) {
-        /* A Mode D or Mode A iteration of this call ended in an agreed stop: no result is written back. */
-        if (mode_a_iter_stopped || (drv.mode_d_lease && drv.mode_d_lease->stopped)) {all_sg_completed = false; break;}
-        const NlrSubgroup& sgr = args.subgroups[sg];
-        const int n_total = sgr.num_active_local;
-        /* This loop is bounded by the subgroup's ORIGINAL active count, not by
-         * how many are still iterating, so it also has to skip a subgroup whose
-         * per-active state could never be staged: there are no results to write
-         * back, and the constructor has already asked for the stop. */
-        if (n_total <= 0) continue;
-        if (drv.accum_uvm[sg] == nullptr) {all_sg_completed = false; continue;}
-        /* Use args: Mode A iterative refreshed
-         * P/CellP/num_total after ghost import; apply_active_writeback hooks
-         * may read these for correctness. Mode B leaves args ==
-         * base args. */
-        neighbor_loop_args sub = drv.args;
-        sub.active_list = sgr.active_indices;
-        sub.num_active  = n_total;
-        auto writeback_one = [&](int slot) {
-            if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) return;   /* written at the device iteration's end */
-            int i = sgr.active_indices[slot];
-            /* If Spec opts into the iterative-variant hook, route the
-             * converged radius + IterScratch through it. Specs that don't
-             * declare the iterative hook fall through to the original. */
-            if constexpr (nlr_spec_has_apply_active_writeback_iterative_v<Spec>) {
-                Spec::apply_active_writeback_iterative(
-                    sub, slot, i,
-                    drv.accum_uvm[sg][slot],
-                    drv.radii_uvm[sg][slot],
-                    drv.scratch_uvm[sg][slot]);
-            } else {
-                Spec::apply_active_writeback(sub, slot, i, drv.accum_uvm[sg][slot]);
+    bool all_sg_completed = !(iter_stopped || (drv.mode_d_lease && drv.mode_d_lease->stopped));
+    bool any_host_wb_needed = false;
+    if (all_sg_completed) {
+        if (device_written.empty()) {
+            for (int sg = 0; sg < args.num_subgroups; sg++) {
+                const int n_total = args.subgroups[sg].num_active_local;
+                if (n_total <= 0) continue;
+                if (drv.accum_uvm[sg] == nullptr) {all_sg_completed = false; continue;}
+                any_host_wb_needed = true;
             }
-        };
-        if constexpr (nlr_spec_writeback_writes_only_own_particle_v<Spec>) {
-            const bool wb_par = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_total);
-            (void) wb_par;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if(wb_par)
-#endif
-            for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
         } else {
-            for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
+            for (size_t k = 0; k < device_written.size(); k++) {
+                if (device_written[k] != 2) {any_host_wb_needed = true; break;}
+            }
+            if (any_host_wb_needed) {
+                for (int sg = 0; sg < args.num_subgroups; sg++) {
+                    if (args.subgroups[sg].num_active_local > 0 && drv.accum_uvm[sg] == nullptr) {
+                        all_sg_completed = false;
+                    }
+                }
+            }
+        }
+    }
+    if (any_host_wb_needed) {
+        bool host_wb_ok = true;
+        if constexpr (nlr_spec_has_prepare_host_writeback_v<Spec>) {
+            host_wb_ok = Spec::prepare_host_writeback(drv.args, drv.args.num_active);
+            if (!host_wb_ok) {all_sg_completed = false;}
+        }
+        if (host_wb_ok) {
+        for (int sg = 0; sg < args.num_subgroups; sg++) {
+            const NlrSubgroup& sgr = args.subgroups[sg];
+            const int n_total = sgr.num_active_local;
+            if (n_total <= 0) continue;
+            if (drv.accum_uvm[sg] == nullptr) {continue;}
+            neighbor_loop_args sub = drv.args;
+            sub.active_list = sgr.active_indices;
+            sub.num_active  = n_total;
+            auto writeback_one = [&](int slot) {
+                if (!device_written.empty() && device_written[(size_t) (drv.call_slot_base[sg] + slot)] == 2) return;   /* written at the device iteration's end */
+                int i = sgr.active_indices[slot];
+                /* If Spec opts into the iterative-variant hook, route the
+                 * converged radius + IterScratch through it. Specs that don't
+                 * declare the iterative hook fall through to the original. */
+                if constexpr (nlr_spec_has_apply_active_writeback_iterative_v<Spec>) {
+                    Spec::apply_active_writeback_iterative(
+                        sub, slot, i,
+                        drv.accum_uvm[sg][slot],
+                        drv.radii_uvm[sg][slot],
+                        drv.scratch_uvm[sg][slot]);
+                } else {
+                    Spec::apply_active_writeback(sub, slot, i, drv.accum_uvm[sg][slot]);
+                }
+            };
+            if constexpr (nlr_spec_writeback_writes_only_own_particle_v<Spec>) {
+                const bool wb_par = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_total);
+                (void) wb_par;
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static) if(wb_par)
+#endif
+                for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
+            } else {
+                for (int slot = 0; slot < n_total; slot++) {writeback_one(slot);}
+            }
+        }
         }
     }
 
@@ -10229,10 +12034,10 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
 
     }  /* end inner scope: driver destructs HERE */
 
-    /* Drain an agreed Mode A iteration stop on every rank after driver cleanup,
+    /* Drain an agreed iteration stop on every rank after driver cleanup,
      * before callers (e.g. density_finalize_post_runner) can read skipped writebacks. */
-    if (mode_a_iter_stopped) {
-        gizmo_exit_bad_stop_if_requested("nlr:mode_a_iter_stop");
+    if (iter_stopped) {
+        gizmo_exit_bad_stop_if_requested("nlr:iter_stop");
     }
 
     /* ===== Mode B hard-corridor enforcement =====
@@ -10297,7 +12102,7 @@ template void run_neighbor_loop_iterative<AgsDensitySpec>(const neighbor_loop_ar
  * gravity/ags_force_loop.{h,cc}. */
 template void run_neighbor_loop_iterative<AgsForceSpec>(const neighbor_loop_args_iterative&);
 /* The CBE corridor decides A/B for CBEGrad + AGSForce together, as AGSForce would. */
-template NlrMode nlr_select_mode<AgsForceSpec>(long long, int);
+template NlrMode nlr_select_mode<AgsForceSpec>(long long, int, int);
 template void nlr_import_union_ghosts<AgsForceSpec>(unsigned int, const std::vector<int>&,
                                                      const std::vector<double>&, double);
 #endif
@@ -10329,6 +12134,14 @@ template void run_neighbor_loop_iterative<MechFBSpec>(const neighbor_loop_args_i
  * otherwise hit an undefined type at this template instantiation site). */
 #ifdef GALSF_FB_THERMAL
 template void run_neighbor_loop<ThermalFBSpec>(const neighbor_loop_args&);
+#endif
+
+/* single-star gas collection: three one-way Specs over the new stars, evaluated where the donors live.
+ * See galaxy_sf/sfr_collect_gas_loop.h. */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+template void run_neighbor_loop<SscCountSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<SscRequestSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<SscGrantSpec>(const neighbor_loop_args&);
 #endif
 
 /* Cellcorrections corridor: CellcorrectionsSpec — first-pass
@@ -10381,6 +12194,10 @@ template void run_neighbor_loop<HydroForceSpec>(const neighbor_loop_args&);
  * galaxy_sf/radfb_rp_loop.{h,cc}. */
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 template void run_neighbor_loop_iterative<RadFBRPSpec>(const neighbor_loop_args_iterative&);
+#endif
+/* StellaRadpSpec: radiation pressure of single stars, three passes (weights, Sum|q|, kicks); galaxy_sf/stella_radpressure_loop.h */
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE
+template void run_neighbor_loop_iterative<StellaRadpSpec>(const neighbor_loop_args_iterative&);
 #endif
 
 /* DMDispersionSpec — DM velocity dispersion runner port.
@@ -10452,6 +12269,10 @@ template void run_neighbor_loop<DynDiffSpec>(const neighbor_loop_args&);
  * sidm/dm_fuzzy_loop.{h,cc}. */
 #ifdef DM_FUZZY
 template void run_neighbor_loop<DMGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION /* one-way star -> gas: i-side reduce; the second also marks the cells */
+template void run_neighbor_loop<PiHistSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<PiMarkSpec>(const neighbor_loop_args&);
 #endif
 
 /* grain_physics: GrainBackrxSpec + GrainRTGasSpec + GrainRTGrainSpec.

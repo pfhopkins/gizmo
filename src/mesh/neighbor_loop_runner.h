@@ -62,6 +62,9 @@
  *   NeighborData is DEVICE-CALLABLE (and host-callable in Mode B):
  *     KOKKOS_INLINE_FUNCTION
  *     load_neighbor(ctx, j, id, active) -> NeighborData
+ *       Optional cache_mode_b_neighbor = true declares that load_neighbor is
+ *       side-effect-free, depends only on ctx and j, and that its loaded fields
+ *       remain stable throughout host pair evaluation (including self-pairs).
  *     Receives a DeviceContext containing UVM-resident pointers (P, CellP,
  *     plus spec-specific extension if Spec::DeviceContext extends the
  *     base). Same function called from device (Mode A) and host (Mode B,
@@ -720,6 +723,13 @@ struct nlr_spec_writes_neighbour_motion<Spec, std::void_t<decltype(Spec::writes_
 template <typename Spec>
 constexpr bool nlr_spec_writes_neighbour_motion_v = nlr_spec_writes_neighbour_motion<Spec>::value;
 
+/* Whether the existing motion-target list must also refresh shadow masses. */
+template <typename Spec, typename = void>
+struct nlr_spec_writes_neighbour_mass : std::false_type {};
+template <typename Spec>
+struct nlr_spec_writes_neighbour_mass<Spec, std::void_t<decltype(Spec::writes_neighbour_mass)>>
+    : std::integral_constant<bool, Spec::writes_neighbour_mass> {};
+
 /* Optional Spec::marks_motion_targets_inline: when true alongside
  * writes_neighbour_motion, pair_kernel calls gx_motion_target_mark itself only
  * on neighbours whose velocity actually changed, so the runner skips blind
@@ -932,6 +942,84 @@ struct nlr_spec_has_device_writeback<
     : std::true_type {};
 template <typename Spec>
 constexpr bool nlr_spec_has_device_writeback_v = nlr_spec_has_device_writeback<Spec>::value;
+
+/* Optional Spec device-direct iterative writeback hook for Mode D:
+ *
+ *   static bool device_iterative_writeback_enabled(const neighbor_loop_args& args, int num_active);
+ *   static int  apply_active_writeback_iterative_device(
+ *                   const neighbor_loop_args& args,
+ *                   const DeviceContext& ctx,
+ *                   const int *d_index,
+ *                   const AccumData *d_accum,
+ *                   const double *d_radius,
+ *                   const IterScratch *d_scratch,
+ *                   const int *d_still_iterating,
+ *                   int n_all);
+ *
+ * When supplied and enabled in nlr_mode_d_iteration_end() with in-place device-readable
+ * particle storage, finalized slots (d_still_iterating == nullptr || d_still_iterating[s] == 0)
+ * are written directly into canonical HBM particle/cell storage on device with zero D2H of
+ * accum/radius/scratch. Return codes:
+ *   > 0 : converged slots finalized on device (caller marks them written back and skips their D2H);
+ *     0 : declined before modifying particle state (caller falls back to standard D2H + host writeback);
+ *   < 0 : fatal finalize failure after device launch (controlled stop already requested). */
+template <typename Spec, typename = void>
+struct nlr_spec_has_device_iterative_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_device_iterative_writeback<
+    Spec,
+    std::void_t<
+        decltype(Spec::device_iterative_writeback_enabled(
+            std::declval<const neighbor_loop_args&>(), 0)),
+        decltype(Spec::apply_active_writeback_iterative_device(
+            std::declval<const neighbor_loop_args&>(),
+            std::declval<const typename Spec::DeviceContext&>(),
+            std::declval<const int *>(),
+            std::declval<const typename Spec::AccumData *>(),
+            std::declval<const double *>(),
+            std::declval<const typename Spec::IterScratch *>(),
+            std::declval<const int *>(),
+            0))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_device_iterative_writeback_v =
+    nlr_spec_has_device_iterative_writeback<Spec>::value;
+
+/* Optional device-callable search_radius hook for Mode D:
+ *   KOKKOS_INLINE_FUNCTION static double search_radius_device(
+ *       const DeviceContext& ctx, int active_slot, int i, const CallScalars& cs);
+ * When present on a device-iterating Spec with in-place device-readable particle storage,
+ * NlrIterDriver skips the host search_radius pass and nlr_mode_d_iteration_begin seeds
+ * L.iter_slot_radius directly on the GPU. */
+template <typename Spec, typename = void>
+struct nlr_spec_has_search_radius_device : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_search_radius_device<
+    Spec,
+    std::void_t<decltype(Spec::search_radius_device(
+        std::declval<const typename Spec::DeviceContext&>(),
+        0, 0,
+        std::declval<const typename Spec::CallScalars&>()))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_search_radius_device_v =
+    nlr_spec_has_search_radius_device<Spec>::value;
+
+/* Optional host writeback preparation hook invoked once on the host thread before any
+ * parallel apply_active_writeback[_iterative] loop, allowing Specs that normally finalize
+ * directly on device to lazily allocate host Aux buffers only when host writeback runs.
+ * Returns bool (true if host writeback buffers are ready, false on OOM with controlled stop). */
+template <typename Spec, typename = void>
+struct nlr_spec_has_prepare_host_writeback : std::false_type {};
+template <typename Spec>
+struct nlr_spec_has_prepare_host_writeback<
+    Spec,
+    std::void_t<decltype(static_cast<bool>(Spec::prepare_host_writeback(
+        std::declval<const neighbor_loop_args&>(), 0)))>>
+    : std::true_type {};
+template <typename Spec>
+constexpr bool nlr_spec_has_prepare_host_writeback_v =
+    nlr_spec_has_prepare_host_writeback<Spec>::value;
 
 /* Optional Spec::after_iter_host_parallel_safe: Spec::after_iter writes nothing
  * outside this active's own per-active scratch / radius / slot / particle i fields
@@ -2040,6 +2128,8 @@ struct NlrIterDriver {
     bool                              arena_acquired       = false;
     bool                              ghost_import_done    = false;     /* Mode A only; cleaned in destructor */
     bool                              radii_active_on_host = false;     /* true on Mode B / Mode D where device never reads radii_uvm / active_set_uvm */
+    bool                              host_radii_seeded    = true;      /* false when Mode D will seed L.iter_slot_radius directly on device */
+    bool                              host_buffers_deferred = false;    /* true when large Mode D defers host scratch/accum/radii/active_set allocation unless a host fallback fires */
     std::vector<gpu_neighbor_list_t>  mode_a_cached_gnl;             /* [num_subgroups] */
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
@@ -2062,7 +2152,12 @@ struct NlrIterDriver {
      * Definition in mesh/neighbor_loop_runner.cc. */
     explicit NlrIterDriver(neighbor_loop_args_iterative& a,
                            const typename Spec::CallScalars& s,
-                           bool device_radii_active = true);
+                           bool device_radii_active = true,
+                           bool skip_host_radii_seed = false,
+                           bool defer_host_buffers = false);
+
+    /* Materialize deferred host per-subgroup arrays lazily before any Mode-B or host fallback. */
+    bool ensure_host_buffers(bool seed_radii_and_active);
 
     /* Destructor frees all UVM allocations + cleans DeviceContext IF
      * ctx_initialized. */
@@ -2362,22 +2457,26 @@ bool nlr_mode_b_rule(long long sum_active, int max_active, int default_sum, int 
  * search mode (MODE_B_SEARCH_ONEWAY / _SYMMETRIC), used where neither the
  * parameterfile nor the Spec sets one.  The symmetric sum scales with NTask. */
 void nlr_default_modeb_thresholds(int search_mode, int *threshold_sum, int *threshold_max);
-/* The Mode-D lower bounds (summed, per-rank max) from the parameterfile pair
- * NeighborLoopModeDThreshold{Sum,Max}; unset, 0 summed and the built-in busiest-rank bound.  Either output may be null. */
+/* The Mode-D lower bounds (summed, rank-local) from the parameterfile pair
+ * NeighborLoopModeDThreshold{Sum,Max}; unset, 0 summed and a placement-dependent rank bound.
+ * Either output may be null. */
 void gizmo_nlr_moded_thresholds(int *threshold_sum, int *threshold_max);
+/* The local Mode-D bound, including the offload batch floor. Reduce with MPI_MAX before routing. */
+int nlr_mode_d_rank_bound(void);
 
 /* The three ways the runner answers a neighbour query. */
 enum class NlrMode { A, B, D };
 /* The runner's adaptive mode for Spec at these GLOBAL active counts (summed,
  * per-rank max): B by the Mode-B rule; else D when the loop can be answered by
- * the fused device walk and both Mode-D lower bounds are met; else A.  D is a
+ * the fused device walk and both Mode-D lower bounds are met, with the rank
+ * bound agreed across ranks by MPI_MAX; else A.  D is a
  * request: the caller still needs every rank able to walk on the device, and
  * answers A otherwise.  The one rule both runner entries use; a caller
  * deciding for a span of loops at once (a corridor) asks it for the loop whose
  * choice it stands in for.  Instantiated in neighbor_loop_runner.cc for the
  * Specs a caller asks about. */
 template <typename Spec>
-NlrMode nlr_select_mode(long long sum_active, int max_active);
+NlrMode nlr_select_mode(long long sum_active, int max_active, int agreed_d_rank_bound);
 /* The union ghost import a subgrouped Mode-A call of Spec makes (actives and
  * their unpadded search radii, the OR of the subgroup masks); collective.  The
  * iterative driver's recipe, for a caller importing in Spec's place.
@@ -2453,18 +2552,24 @@ bool nlr_build_active_list(ActivePredicate is_active,
                            int  *num_local_active_out,
                            const char *malloc_label)
 {
-    int num_local = 0;
-    for(int i : ActiveParticleList) { if(is_active(i)) num_local++; }
+    const long n_act = (long) ActiveParticleList.size();
+    const int *act = ActiveParticleList.data();
+    auto pred = [act, &is_active](long k) { return is_active(act[k]) != 0; };
+    GizmoOrderedSelection sel;
+    const int num_local = (int) sel.count(n_act, HOST_THREAD_BOOKKEEPING, pred);
     int any_local = (num_local > 0) ? 1 : 0, any_global = 0;
     MPI_Allreduce(&any_local, &any_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     *num_local_active_out = num_local;
     if(!any_global) { *list_out = nullptr; return false; }
 
     int alloc_n = (num_local > 0) ? num_local : 1;
-    *list_out = (int *) mymalloc(malloc_label, alloc_n * sizeof(int));
-    int slot = 0;
-    for(int i : ActiveParticleList) {
-        if(is_active(i)) { (*list_out)[slot++] = i; }
+    int *out_buf = (int *) mymalloc(malloc_label, alloc_n * sizeof(int));
+    *list_out = out_buf;
+    if(num_local > 0) {
+        sel.fill(pred, [act, out_buf](long k, long out) {
+            out_buf[out] = act[k];
+            return false;
+        });
     }
     return true;
 }

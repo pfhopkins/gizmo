@@ -28,10 +28,12 @@
    the run, so anything that needs node-scoped grouping (node count, per-node memory
    aggregation) uses the same single communicator rather than re-splitting. */
 MPI_Comm GizmoNodeComm       = MPI_COMM_NULL;
+MPI_Comm GizmoGpuComm        = MPI_COMM_NULL;
 MPI_Comm GizmoNodeLeaderComm = MPI_COMM_NULL;
 MPI_Comm GizmoNodeLaneComm   = MPI_COMM_NULL; /* cross-node communicator linking identical intra-node rank lanes across uniform nodes */
 int      GizmoNodeRankOfTask = 0;   /* this task's rank within its node */
 int      GizmoRanksThisNode  = 1;   /* MPI tasks sharing this node */
+int      GizmoRanksPerGpu    = 1;   /* MPI tasks sharing this rank's physical GPU/GCD */
 int      GizmoNodeCount      = 1;   /* number of distinct shared-memory nodes */
 int      GizmoHierCommEnabled = 0;  /* communicator-wide: >1 nodes AND >1 rank on at least one node */
 int      GizmoUniformNodeSize = 0;  /* >1 iff all nodes have identical rank count K and GizmoNodeLaneComm is ready */
@@ -104,6 +106,45 @@ void gizmo_node_comm_init(void)
 int gizmo_mpi_gpu_direct_enabled(void)
 {
     return GizmoMpiGpuDirectEnabled;
+}
+
+/** Group the MPI ranks sharing each physical GPU/GCD on this node.
+    Must be called collectively AFTER both gizmo_node_comm_init() and
+    gizmo_kokkos_initialize() so each rank is already bound to its device.
+    Sets GizmoRanksPerGpu = -1 when node topology could not be determined
+    collectively (any rank failed allocation or PCI bus ID query), signaling
+    callers to decline automatic discrete-HIP DEVICE placement. */
+void gizmo_init_gpu_topology(void)
+{
+    if(GizmoGpuComm != MPI_COMM_NULL) {return;}
+    GizmoRanksPerGpu = 1;
+    if(GizmoNodeComm == MPI_COMM_NULL || GizmoRanksThisNode <= 1) {return;}
+    char my_bus[32];
+    memset(my_bus, 0, sizeof(my_bus));
+    const int have_bus = gizmo_gpu_get_pci_bus_id(my_bus, (int)sizeof(my_bus));
+    if(!have_bus) {my_bus[0] = '\0';}
+    char *all_bus = (char *) calloc((size_t)GizmoRanksThisNode, sizeof(my_bus));
+    int local_ok = (have_bus && my_bus[0] != '\0' && all_bus != NULL) ? 1 : 0;
+    int node_ok = 0;
+    MPI_Allreduce(&local_ok, &node_ok, 1, MPI_INT, MPI_MIN, GizmoNodeComm);
+    if(!node_ok) {
+        free(all_bus);
+        GizmoRanksPerGpu = -1;
+        return;
+    }
+    MPI_Allgather(my_bus, (int)sizeof(my_bus), MPI_CHAR,
+                  all_bus, (int)sizeof(my_bus), MPI_CHAR, GizmoNodeComm);
+    int count = 0, first_r = MPI_UNDEFINED;
+    for(int r = 0; r < GizmoRanksThisNode; r++) {
+        if(strncmp(my_bus, all_bus + (size_t)r * sizeof(my_bus), sizeof(my_bus)) == 0) {
+            if(count == 0) {first_r = r;}
+            count++;
+        }
+    }
+    GizmoRanksPerGpu = (count > 1) ? count : 1;
+    free(all_bus);
+    MPI_Comm_split(GizmoNodeComm, first_r, GizmoNodeRankOfTask, &GizmoGpuComm);
+    if(GizmoGpuComm != MPI_COMM_NULL) {gizmo_mpi_set_failfast_errhandler(GizmoGpuComm);}
 }
 
 template <typename T>

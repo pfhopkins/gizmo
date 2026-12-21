@@ -42,6 +42,7 @@
  * device-callable inside __host__ __device__ inlining contexts (avoids silent
  * #20011-D physics error on the device pass). */
 KOKKOS_FUNCTION double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
+KOKKOS_FUNCTION double get_equilibrium_dust_temperature_estimate_readonly(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
 
 /* Forward declaration for return_dust_to_metals_ratio_vs_solar (defined below
  * in this header at line ~298). Needed because Get_Gas_Molecular_Mass_Fraction
@@ -261,7 +262,7 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Molecular_Mass_Fraction(int i, double temp
 /* return helium -number- fraction, not mass fraction */
 KOKKOS_INLINE_FUNCTION double yhelium(int target, struct particle_data *pp)
 {
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM) /* the builds that carry a helium slot */
     if(target >= 0) {double ytmp=DMIN(0.5,pp[target].Metallicity[1]); return 0.25*ytmp/(1.-ytmp);} else {return ((1.-HYDROGEN_MASSFRAC)/(4.*HYDROGEN_MASSFRAC));}
 #else
     return ((1.-HYDROGEN_MASSFRAC)/(4.*HYDROGEN_MASSFRAC)); // assume uniform H-He gas
@@ -297,19 +298,22 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, d
  * ======================================================================== */
 
 KOKKOS_INLINE_FUNCTION
-double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+double return_dust_to_metals_ratio_vs_solar_impl(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell, bool write_dust_temp)
 {
     if(i<0 || pp[i].Type!=0) {return 1;}
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+    (void)write_dust_temp;
     double kappa_interp_geo_cgs = cell[i].InterpolatedGeometricDustCrossSection / UNIT_SURFDEN_IN_CGS;
     double kappa_solar_geo_cgs = 3300.;
     double Z_scaled = pp[i].Metallicity[0]/All.SolarAbundances[0];
     return (kappa_interp_geo_cgs / kappa_solar_geo_cgs) / (Z_scaled);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
+    (void)write_dust_temp;
     if(pp[i].Metallicity[0]>0) {return (cell[i].ISMDustChem_Dust_Metal[0]/pp[i].Metallicity[0])/0.5;} else {return 0;}
 #endif
 #if defined(RT_INFRARED)
+    (void)write_dust_temp;
     double T_evap = 1500.;
     double T_dust = T_dust_manual_override; if(T_dust == 0) {T_dust = cell[i].Dust_Temperature;}
     double Tdust_Tsub = T_dust / T_evap;
@@ -317,10 +321,217 @@ double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override
     return DMAX(fdust, 1.e-25);
 #endif
 #if defined(COOL_LOW_TEMPERATURES) && !defined(SINGLE_STAR_SINK_DYNAMICS)
-    double Tdust = T_dust_manual_override; if(Tdust == 0) {Tdust = get_equilibrium_dust_temperature_estimate(i,0,0, pp, cell);}
+    double Tdust = T_dust_manual_override;
+    if(Tdust == 0) {
+        Tdust = write_dust_temp
+            ? get_equilibrium_dust_temperature_estimate(i, 0, 0, pp, cell)
+            : get_equilibrium_dust_temperature_estimate_readonly(i, 0, 0, pp, cell);
+    }
     if(Tdust >= 2000.) {return 1.e-4;} else {return exp(-pow(Tdust/1000.,3));}
 #endif
+    (void)write_dust_temp;
     return 1;
+}
+
+KOKKOS_INLINE_FUNCTION
+double return_dust_to_metals_ratio_vs_solar(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return return_dust_to_metals_ratio_vs_solar_impl(i, T_dust_manual_override, pp, cell, true);
+}
+
+KOKKOS_INLINE_FUNCTION
+double return_dust_to_metals_ratio_vs_solar_readonly(int i, double T_dust_manual_override, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return return_dust_to_metals_ratio_vs_solar_impl(i, T_dust_manual_override, pp, cell, false);
+}
+
+
+#ifdef MHD_NON_IDEAL
+#include "../solids/grain_charge_functions.h"
+
+/* The compact gradient path stages the same cell-derived inputs that the
+ * resident path evaluates directly. The magnetic gradient arrives later. */
+struct NonIdealMhdInputs {
+    decltype(gas_cell_data::Density) density;
+    double bfield_sq, zeta_cr, temperature;
+#ifdef COOLING
+    decltype(gas_cell_data::MeanMolecularWeight) mean_molecular_weight;
+    decltype(gas_cell_data::Ne) ne;
+#endif
+#ifdef METALS
+    double f_dustgas;
+#endif
+};
+
+KOKKOS_FUNCTION double Get_CosmicRayIonizationRate_cgs(int i, struct particle_data *pp, struct gas_cell_data *cell);
+
+KOKKOS_INLINE_FUNCTION
+bool nonideal_mhd_ionization_pending()
+{
+#ifdef COOLING
+    return All.Time <= All.TimeBegin;
+#else
+    return false;
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION
+NonIdealMhdInputs gather_nonideal_mhd_inputs(int i, struct particle_data *pp, struct gas_cell_data *cell, bool gather_ionization = true)
+{
+    NonIdealMhdInputs in{};
+    /* The C-shock test override uses these inputs even on the first step. */
+    in.density = cell[i].Density;
+    in.bfield_sq = cell[i].Bfield().norm_sq();
+    if(nonideal_mhd_ionization_pending()) { return in; }
+#ifdef COOLING
+    in.mean_molecular_weight = cell[i].MeanMolecularWeight;
+    in.ne = cell[i].Ne;
+#endif
+    if(gather_ionization) { in.zeta_cr = Get_CosmicRayIonizationRate_cgs(i, pp, cell); }
+#ifdef METALS
+    in.f_dustgas = 0.5 * pp[i].Metallicity[0] * return_dust_to_metals_ratio_vs_solar(i, 0, pp, cell);
+#endif
+    in.temperature = cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred);
+    return in;
+}
+#endif
+
+/* Conductivities and non-ideal MHD coefficients (Ohmic, Hall, ambipolar). */
+#ifdef MHD_NON_IDEAL
+template<typename Output>
+KOKKOS_INLINE_FUNCTION
+void calculate_and_assign_nonideal_mhd_coefficients(const NonIdealMhdInputs &in, double grad_b_sq, Output &out)
+{
+#ifdef MHD_NON_IDEAL
+    /* The ionization state is available after the first timestep. */
+    if(nonideal_mhd_ionization_pending()) {
+        out.Eta_MHD_OhmicResistivity_Coeff = out.Eta_MHD_HallEffect_Coeff = out.Eta_MHD_AmbiPolarDiffusion_Coeff = 0;
+        return;
+    }
+#ifndef MHD_NON_IDEAL_CORRECTIONTERMS
+    (void)grad_b_sq;
+#endif
+    /* calculations below follow Wardle 2007 and Keith & Wardle 2014, for the equation sets */
+    double mean_molecular_weight = 2.38; // molecular H2, +He with solar mass fractions and metals
+    double a_grain_micron = 0.1, f_dustgas = 0.01; // effective size of grains that matter at these densities
+    double m_ion = 24.3; // Mg dominates ions in dense gas [where this is relevant]; this is ion mass in units of proton mass
+    double zeta_cr = in.zeta_cr; // cosmic ray ionization rate (fixed as constant for non-CR runs)
+#ifdef COOLING
+    mean_molecular_weight = in.mean_molecular_weight; /* the composition the cooling solve determined, rather than a local estimate from Ne */
+#endif
+#ifdef METALS
+    f_dustgas = in.f_dustgas; // appropriate dust-to-metals ratio
+#endif
+    double temperature = in.temperature; // composition from the cooling solve, rather than the local estimate above
+    // now everything should be fully-determined (given the inputs above and the known properties of the gas) //
+    double m_neutral = mean_molecular_weight; // in units of the proton mass
+    double ag01 = a_grain_micron/0.1, m_grain = 7.51e9 * ag01*ag01*ag01; // grain mass [internal density =3 g/cm^3]
+    double rho = in.density*All.cf_a3inv * UNIT_DENSITY_IN_CGS, n_eff = rho / PROTONMASS_CGS; // density in cgs
+    // calculate ionization fraction in dense gas; use rate coefficients k to estimate grain charge
+    double k0 = 1.95e-4 * ag01*ag01 * sqrt(temperature); // prefactor for rate coefficient for electron-grain collisions
+    double ngr_ngas = (m_neutral/m_grain) * f_dustgas; // number of grains per neutral
+    double psi_prefac = 167.1 / (ag01 * temperature); // e*e/(a_grain*k_boltzmann*T): Z_grain = psi/psi_prefac where psi is constant determines charge
+    double y = sqrt(m_ion*PROTONMASS_CGS/ELECTRONMASS_CGS);
+#ifdef COOLING
+    double mu_eff=2.38, x_elec=DMAX(1.e-18, in.ne*HYDROGEN_MASSFRAC*mu_eff);
+    double n_elec_input = x_elec * n_eff / mu_eff; // electron density from ionization state
+#else
+    double n_elec_input = 0.0;
+#endif
+    double Z_grain = grain_charge_equilibrium_simple(a_grain_micron, n_eff, temperature, n_elec_input, ngr_ngas, zeta_cr, m_ion);
+    double psi = Z_grain * psi_prefac; // recover psi from Z for collision-rate derivations below
+    double k_e = k0 * exp(psi); // e-grain collision rate coefficient
+    double k_i = k0 * sqrt(ELECTRONMASS_CGS / (m_ion*PROTONMASS_CGS)) * (1 - psi); // i-grain collision rate coefficient
+    double n_elec, n_ion;
+#ifdef COOLING
+    n_elec = n_elec_input;
+    n_ion = n_elec * y * exp(psi) / (1. - psi);
+#else
+    n_elec = zeta_cr / (ngr_ngas * k_e + MIN_REAL_NUMBER);
+    n_ion  = zeta_cr / (ngr_ngas * k_i + MIN_REAL_NUMBER);
+#endif
+    // now define more variables we will need below //
+    double gizmo2gauss = UNIT_B_IN_GAUSS; // convert to B-field to gauss (units)
+    double B_Gauss = in.bfield_sq; // get magnitude of B //
+    if(B_Gauss<=0) {B_Gauss=0;} else {B_Gauss = sqrt(B_Gauss) * All.cf_a2inv * gizmo2gauss;} // B-field magnitude in Gauss
+    double xe = n_elec / n_eff;
+    double xi = n_ion / n_eff;
+    double xg = ngr_ngas;
+    // get collision rates/cross sections for different species //
+    double nu_g = 7.90e-6 * ag01*ag01 * sqrt(temperature/m_neutral) / (m_neutral+m_grain); // Pinto & Galli 2008
+    double nu_ei = 51.*xe*pow(temperature,-1.5); // Pandey & Wardle 2008 (e-ion)
+    double nu_e = nu_ei + 6.21e-9*pow(temperature/100.,0.65)/m_neutral; // Pinto & Galli 2008 for latter (e-neutral)
+    double nu_ie = ((ELECTRONMASS_CGS*xe)/(m_ion*PROTONMASS_CGS*xi))*nu_ei; // Pandey & Wardle 2008 for former (e-ion)
+    double nu_i = nu_ie + 1.57e-9/(m_neutral+m_ion); // Pandey & Wardle 2008 for former (e-ion), Pinto & Galli 2008 for latter (i-neutral)
+    // use the cross sections to determine the hall parameters and conductivities //
+    double beta_prefac = ELECTRONCHARGE_CGS * B_Gauss / (PROTONMASS_CGS * C_LIGHT_CGS * n_eff);
+    double beta_i = beta_prefac / (m_ion * nu_i); // standard beta factors (Hall parameters)
+    double beta_e = beta_prefac / (ELECTRONMASS_CGS/PROTONMASS_CGS * nu_e);
+    double beta_g = beta_prefac / (m_grain * nu_g) * fabs(Z_grain);
+    double be_inv = 1/(1 + beta_e*beta_e), bi_inv = 1/(1 + beta_i*beta_i), bg_inv = 1/(1 + beta_g*beta_g);
+    double sigma_O = xe*beta_e + xi*beta_i + xg*fabs(Z_grain)*beta_g; // ohmic conductivity
+    double sigma_H = -xe*be_inv + xi*bi_inv + xg*Z_grain*bg_inv; // hall conductivity
+    double sigma_P = xe*beta_e*be_inv + xi*beta_i*bi_inv + xg*fabs(Z_grain)*beta_g*bg_inv; // pedersen conductivity
+    double sign_Zgrain = Z_grain/fabs(Z_grain); if(Z_grain==0) {sign_Zgrain=0;}
+    double sigma_A2 = (xe*beta_e*be_inv)*(xi*beta_i*bi_inv)*pow(beta_i+beta_e,2) +
+    (xe*beta_e*be_inv)*(xg*fabs(Z_grain)*beta_g*bg_inv)*pow(sign_Zgrain*beta_g+beta_e,2) +
+    (xi*beta_i*bi_inv)*(xg*fabs(Z_grain)*beta_g*bg_inv)*pow(sign_Zgrain*beta_g-beta_i,2); // alternative formulation which is automatically positive-definite
+    // now we can finally calculate the diffusivities //
+    double eta_prefac = B_Gauss * C_LIGHT_CGS / (4 * M_PI * ELECTRONCHARGE_CGS * n_eff );
+    double eta_O = eta_prefac / sigma_O;
+    double sigma_perp2 = sigma_H*sigma_H + sigma_P*sigma_P;
+    double eta_H = eta_prefac * sigma_H / sigma_perp2;
+    double eta_A = eta_prefac * (sigma_A2)/(sigma_O*sigma_perp2);
+    eta_O = fabs(eta_O); eta_A = fabs(eta_A); // these depend on the absolute values and should be written as such, so eta is always positive [not true for eta_h]
+    // convert units to code units
+    double x_neutral = DMAX(0., 1-m_ion*xi); // neutral fraction of mass
+    double units_cgs_to_code = UNIT_TIME_IN_CGS / (UNIT_LENGTH_IN_CGS * UNIT_LENGTH_IN_CGS); // convert coefficients (L^2/t) to code units [physical]
+    double eta_ohmic = eta_O*units_cgs_to_code, eta_hall = eta_H*units_cgs_to_code, eta_ad = x_neutral * eta_A*units_cgs_to_code;
+#ifdef MHD_NON_IDEAL_CORRECTIONTERMS /* account for unphysical or not internally self-consistent drift/slip speeds (PFH+Squire 24; arXiv:2405.06026) */
+    double gradbmag2=0,gradbmag=0,L_B=MAX_REAL_NUMBER;
+    gradbmag2 = grad_b_sq; // need to get magnitude of B gradient for below
+    if(gradbmag2>0) {gradbmag=sqrt(gradbmag2)*(All.cf_a2inv/All.cf_atime)*gizmo2gauss; L_B=(B_Gauss/gradbmag)*UNIT_LENGTH_IN_CGS;} // L_B is gradient length in cgs
+    double xi_AbsZi_eff = (xe*beta_e + (xi+1.e-25)*beta_i + xg*fabs(Z_grain)*beta_g) / (beta_e + beta_i + beta_g); // weighted mean xi_qi to use
+    double psi_n = (xe/(1.+beta_e) + xi/(1.+beta_i) + xg*fabs(Z_grain)/(1.+beta_g)) / (xe+xi+xg*fabs(Z_grain) + 1.e-20); // coupling parameter for weight of neutrals in effective speed
+    if(xe+xi+xg < 1.e-20) {psi_n = 1.;}
+    double m_carrier_weighted = PROTONMASS_CGS * (xe*ELECTRONMASS_CGS/PROTONMASS_CGS + xi*m_ion + xg*fabs(Z_grain)*m_grain + psi_n*m_neutral); // effective weight of the dragged carriers for speeds below
+    double vT_crit = sqrt( BOLTZMANN_CGS*temperature * (xe + xi + xg*fabs(Z_grain) + psi_n) / m_carrier_weighted ); // salient thermal speed for superthermal drift
+    double vA_crit = B_Gauss / sqrt(4.*M_PI*m_carrier_weighted*n_eff); // effective Alfven speed to compare as well
+    double vT_an = DMIN(vT_crit, vA_crit); // speed for anomalous term to kick on
+    double vdrift_mag = ((B_Gauss / L_B) * C_LIGHT_CGS) / (4.*M_PI*ELECTRONCHARGE_CGS * n_eff * xi_AbsZi_eff); // drift magnitude in CGS
+    double vslip_mag_over_vT = (eta_A/L_B) / vT_crit; // vslip_perp over vT_crit in CGS
+    double one_plus_vslip2_veff2 = 0.5 + sqrt(0.25 + vslip_mag_over_vT*vslip_mag_over_vT); // 'effective' vslip, accounting for full nonlinear terms
+    eta_ohmic *= sqrt(one_plus_vslip2_veff2 + vdrift_mag*vdrift_mag/(vT_crit*vT_crit)); // epstein-type correction for superthermal drift or slip - here rescaling of Ohmic for drift+slip
+    eta_ad /= sqrt(one_plus_vslip2_veff2); // epstein-type correction for superthermal drift or slip - here rescaling of AD for slip
+    double eta_an = (eta_prefac * units_cgs_to_code / xi_AbsZi_eff) * sqrt(1. + 4.*M_PI*C_LIGHT_CGS*C_LIGHT_CGS*ELECTRONMASS_CGS*n_eff*xe/(B_Gauss*B_Gauss)); // anomalous resistivity, set to max of either gyro frequency or electron plasma frequency (dust plasma frequency should be lower unless in dusty plasma regime, where behavior is much more complicated)
+    if(eta_an < fabs(eta_hall)+fabs(eta_ad)) {eta_an = fabs(eta_hall)+fabs(eta_ad);} // anomalous term should always be largest frequency
+    eta_an *= sqrt(1. + (vdrift_mag*vdrift_mag)/(vT_an*vT_an)); // epstein-type correction for the anomalous term itself
+    if(vdrift_mag > vT_an/40.) {eta_ohmic += eta_an * exp(-vT_an/vdrift_mag);} // factor to represent boosted ohmic to diffuse when exceed critical limit
+    double eta_max_corr = 1.e24 * units_cgs_to_code; // limit maximum value to the diffusivity
+    if(eta_ohmic > eta_max_corr) {double fcorr=eta_max_corr/eta_ohmic; eta_ohmic*=fcorr; eta_hall*=fcorr; eta_ad*=fcorr;} // rescale so relative magnitude is preserved
+#endif
+    double etamag = fabs(eta_ohmic) + fabs(eta_hall) + fabs(eta_ad); // maximum (total) magnitude of the non-ideal terms
+    double etamax = 1.e24 * units_cgs_to_code; // cap coefficients -- this is problem specific but for disks and related problems, can safely assume this cap
+    double etacor = 1.; if(etamag > etamax) {etacor = etamax/etamag;} // suppression factor
+    eta_ohmic *= etacor; eta_hall *= etacor; eta_ad *= etacor; // applied
+
+    out.Eta_MHD_OhmicResistivity_Coeff = eta_ohmic;     /*!< Ohmic resistivity coefficient [physical units of L^2/t] */
+    out.Eta_MHD_HallEffect_Coeff = eta_hall;            /*!< Hall effect coefficient [physical units of L^2/t] */
+    out.Eta_MHD_AmbiPolarDiffusion_Coeff = eta_ad;      /*!< Hall effect coefficient [physical units of L^2/t] */
+#endif
+}
+#endif
+
+KOKKOS_INLINE_FUNCTION
+void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+#ifdef MHD_NON_IDEAL
+    double grad_b_sq = 0;
+#ifdef MHD_NON_IDEAL_CORRECTIONTERMS
+    if(!nonideal_mhd_ionization_pending()) { grad_b_sq = cell[i].Gradients.B.frobenius_norm_sq(); }
+#endif
+    calculate_and_assign_nonideal_mhd_coefficients(gather_nonideal_mhd_inputs(i, pp, cell), grad_b_sq, cell[i]);
+#endif
 }
 
 
@@ -1251,6 +1462,14 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
     beta_i = bmag * bmag * All.cf_a3inv / (All.cf_atime * rho * cs_therm * cs_therm);
     vf_lim *= DMIN(1.e4, sqrt(1. + beta_i));
 #endif
+#if defined(FIRE_MHD) || defined(DIFFUSION_OPTIMIZERS)
+    /* A vanishing resolved gradient gives an infinite gradient scale, even
+     * though the explicit operator must advance cell-scale perturbations.
+     * Use the conduction optimizer's existing maximum resolved scale for
+     * both numerical saturation caps. Keep physical gradient saturation
+     * below, which can impose a shorter scale. */
+    const double max_diffusion_scale = 20. * particle_size * All.cf_atime;
+#endif
 #endif
 
 #ifdef CONDUCTION
@@ -1264,8 +1483,8 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
 #endif
     double temp_scale_length = u_int / sqrt(du_conduction) * All.cf_atime;
     kappa_c /= (1. + (4.2 + 1. / (3. * DMAX(beta_i, MIN_REAL_NUMBER))) * electron_free_path / temp_scale_length);
-#ifdef DIFFUSION_OPTIMIZERS
-    kappa_c = DMIN(kappa_c, 42.85 * rho * vf_lim * DMIN(20. * particle_size * All.cf_atime, temp_scale_length));
+#if defined(FIRE_MHD) || defined(DIFFUSION_OPTIMIZERS)
+    kappa_c = DMIN(kappa_c, 42.85 * rho * vf_lim * DMIN(max_diffusion_scale, temp_scale_length));
 #endif
 #endif
     if(kappa_cond_out != NULL) { *kappa_cond_out = kappa_c; }
@@ -1301,6 +1520,11 @@ static KOKKOS_INLINE_FUNCTION void compute_conduction_and_viscosity_coeffs_impl(
     if(eta_sat <= 0) { eta_v = 0.0; }
     if(eta_v > 0)    { eta_v = 1. / (1. / eta_v + 1. / eta_sat); }
 #endif
+#ifdef FIRE_MHD
+    /* Bound the large-mean-free-path coefficient using the same resolved scale
+     * as conduction. The collisional Braginskii coefficient is already small. */
+    eta_v = DMIN(eta_v, rho * vf_lim * max_diffusion_scale / 4.2);
+#endif
 #endif
     if(eta_visc_out != NULL)  { *eta_visc_out  = eta_v; }
     if(zeta_visc_out != NULL) { *zeta_visc_out = zeta_v; }
@@ -1333,6 +1557,79 @@ static KOKKOS_INLINE_FUNCTION void compute_turb_diff_coeffs_impl(
                                                  grad_v[0][0] * grad_v[2][2])));
         double shearfac_max = 0.5 * sqrt(vel_pred[0] * vel_pred[0] + vel_pred[1] * vel_pred[1] + vel_pred[2] * vel_pred[2]) / h_turb;
         shear_factor = DMIN(shear_factor, shearfac_max * All.cf_atime) * All.cf_a2inv;
+        td_diff = turb_prefactor * shear_factor;
+    }
+    if(td_diff_out != NULL) { *td_diff_out = td_diff; }
+    const double td_diff_stored = (double)(MyFloat)td_diff;
+#ifdef TURB_DIFF_ENERGY
+    if(kappa_cond_inout != NULL) {
+#if !defined(CONDUCTION_SPITZER)
+        *kappa_cond_inout = 0.0;
+#endif
+        *kappa_cond_inout += All.ConductionCoeff * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+#ifdef TURB_DIFF_VELOCITY
+    if(eta_visc_inout != NULL && zeta_visc_inout != NULL) {
+#if !defined(VISCOSITY_BRAGINSKII)
+        *eta_visc_inout = 0.0;
+        *zeta_visc_inout = 0.0;
+#endif
+        *eta_visc_inout  += All.ShearViscosityCoeff * td_diff_stored * density * All.cf_a3inv;
+        *zeta_visc_inout += All.BulkViscosityCoeff  * td_diff_stored * density * All.cf_a3inv;
+    }
+#endif
+    (void)density; (void)td_diff_stored; (void)kappa_cond_inout; (void)eta_visc_inout; (void)zeta_visc_inout;
+}
+#endif
+
+#if defined(TURB_DIFFUSION) && defined(TURB_DIFF_DYNAMIC)
+static KOKKOS_INLINE_FUNCTION void compute_turb_diff_dynamic_coeffs_impl(
+    double density, double particle_size, const Vec3<double>& vel_pred, const Vec3<double>& vel_bar,
+    const Mat3<MyDouble>& grad_v,
+    Mat3<MyDouble>& vel_shear_bar_inout, Vec3<MyDouble>& vel_hat_inout,
+    MyDouble *mag_shear_out, MyDouble *mag_shear_bar_inout,
+    double *td_diff_out, double *kappa_cond_inout, double *eta_visc_inout, double *zeta_visc_inout)
+{
+    double td_diff = 0.0;
+    const double h_turb = particle_size * All.cf_atime;
+    if(h_turb > 0) {
+        const double C_Smagorinsky_Lilly = 0.15;
+        double turb_prefactor = 0.25 * All.TurbDiffusion_Coefficient * C_Smagorinsky_Lilly * C_Smagorinsky_Lilly * sqrt(2.0);
+        turb_prefactor *= h_turb * h_turb;
+        double shear_factor = sqrt((1. / 2.) * ((grad_v[1][0] + grad_v[0][1]) * (grad_v[1][0] + grad_v[0][1]) +
+                                                (grad_v[2][0] + grad_v[0][2]) * (grad_v[2][0] + grad_v[0][2]) +
+                                                (grad_v[2][1] + grad_v[1][2]) * (grad_v[2][1] + grad_v[1][2])) +
+                                   (2. / 3.) * ((grad_v[0][0] * grad_v[0][0] +
+                                                 grad_v[1][1] * grad_v[1][1] +
+                                                 grad_v[2][2] * grad_v[2][2]) -
+                                                (grad_v[1][1] * grad_v[2][2] +
+                                                 grad_v[0][0] * grad_v[1][1] +
+                                                 grad_v[0][0] * grad_v[2][2])));
+        double shearfac_max = 0.5 * sqrt(vel_pred[0] * vel_pred[0] + vel_pred[1] * vel_pred[1] + vel_pred[2] * vel_pred[2]) / h_turb;
+        shear_factor = DMIN(shear_factor, shearfac_max * All.cf_atime) * All.cf_a2inv;
+        double trace = 0.0;
+        shearfac_max = 0.5 * sqrt(vel_bar[0] * vel_bar[0] + vel_bar[1] * vel_bar[1] + vel_bar[2] * vel_bar[2]) * All.cf_atime / h_turb;
+        for(int u = 0; u < 3; u++) {
+            for(int v = 0; v < 3; v++) {
+                if(vel_shear_bar_inout[u][v] < 0) { vel_shear_bar_inout[u][v] = DMAX((double)vel_shear_bar_inout[u][v], -shearfac_max); }
+                else                              { vel_shear_bar_inout[u][v] = DMIN((double)vel_shear_bar_inout[u][v],  shearfac_max); }
+                if(u == v) { trace += vel_shear_bar_inout[u][u]; }
+            }
+        }
+        if(trace != 0 && NUMDIMS > 1) {
+            for(int u = 0; u < NUMDIMS; u++) { vel_shear_bar_inout[u][u] -= (1.0 / NUMDIMS) * trace; }
+        }
+        double mag_bar = (double)(*mag_shear_bar_inout);
+        for(int u = 0; u < 3; u++) {
+            vel_hat_inout[u] *= All.TurbDynamicDiffSmoothing;
+            for(int v = 0; v < 3; v++) {
+                mag_bar += (double)vel_shear_bar_inout[u][v] * (double)vel_shear_bar_inout[u][v];
+            }
+        }
+        *mag_shear_out       = sqrt(2.0) * shear_factor / All.cf_a2inv;
+        *mag_shear_bar_inout = DMIN(sqrt(2.0 * mag_bar), shearfac_max);
+        turb_prefactor /= 0.25;
         td_diff = turb_prefactor * shear_factor;
     }
     if(td_diff_out != NULL) { *td_diff_out = td_diff; }

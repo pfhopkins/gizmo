@@ -231,7 +231,7 @@ FILE *FdSfr;			/*!< file handle for sfr.txt log-file. */
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
 FILE *FdMomWinds;	/*!< file handle for MomWinds.txt log-file */
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
 FILE *FdHIIHeating;	/*!< file handle for HIIheating.txt log-file */
 #endif
 #ifdef GALSF_FB_MECHANICAL
@@ -406,6 +406,7 @@ int *Father;			/*!< gives parent node in tree (Prenodes array) */
 
 
 int maxThreads = 1;
+int g_tree_update_host_below_default_intmax = 0;
 
 #if defined(DM_SIDM)
 #endif

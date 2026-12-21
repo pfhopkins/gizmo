@@ -29,7 +29,7 @@
  * different mesh-motion options added.
  */
 
-void reconstruct_timebins(void)
+void reconstruct_timebins(int prefer_host)
 {
     int bin;
     long long glob_sum;
@@ -49,6 +49,17 @@ void reconstruct_timebins(void)
         TimeBin_Sink_Mdot[bin] = 0;
         TimeBin_Sink_Medd[bin] = 0;
 #endif
+    }
+
+    uint16_t *gpu_tags = nullptr;
+    double gpu_sfr[TIMEBINS] = {0};
+    double gpu_sink_mass[TIMEBINS] = {0}, gpu_sink_dynmass[TIMEBINS] = {0};
+    double gpu_sink_mdot[TIMEBINS] = {0}, gpu_sink_medd[TIMEBINS] = {0};
+    int have_gpu_recs = 0;
+    if(!prefer_host && gpu_domain_takes(NumPart))
+    {
+        if(gpu_domain_timebin_compact(NumPart, &gpu_tags, gpu_sfr, gpu_sink_mass,
+                                      gpu_sink_dynmass, gpu_sink_mdot, gpu_sink_medd)) {have_gpu_recs = 1;}
     }
 
 #ifdef _OPENMP
@@ -103,7 +114,8 @@ void reconstruct_timebins(void)
             const int i1 = (int)(((long long)(tid + 1) * NumPart) / nth);
             for(int i = i0; i < i1; i++)
             {
-                const int b = P[i].TimeBin;
+                const int b = have_gpu_recs ? (int)(gpu_tags[i] & 0xFFu) : (int) P[i].TimeBin;
+                const int tp = have_gpu_recs ? ((gpu_tags[i] & 0x100u) ? 0 : 1) : (int) P[i].Type;
                 if(st.count[b] > 0)
                 {
                     PrevInTimeBin[i] = st.last[b];
@@ -117,20 +129,23 @@ void reconstruct_timebins(void)
                     PrevInTimeBin[i] = NextInTimeBin[i] = -1;
                 }
                 st.count[b]++;
-                if(P[i].Type == 0)
+                if(tp == 0)
                 {
                     st.count_gas[b]++;
 #ifdef GALSF
-                    st.sfr[b] += CellP[i].Sfr;
+                    st.sfr[b] += have_gpu_recs ? 0.0 : (double) CellP[i].Sfr;
 #endif
                 }
 #ifdef SINK_PARTICLES
-                if(P[i].Type == 5)
+                if(tp == 5 && !have_gpu_recs)
                 {
-                    st.sink_mass[b] += P[i].Sink_Mass;
-                    st.sink_dynmass[b] += P[i].Mass;
-                    st.sink_mdot[b] += P[i].Sink_Mdot;
-                    st.sink_medd[b] += P[i].Sink_Mdot / P[i].Sink_Mass;
+                    const double sm  = (double) P[i].Sink_Mass;
+                    const double sdm = (double) P[i].Mass;
+                    const double smd = (double) P[i].Sink_Mdot;
+                    st.sink_mass[b]    += sm;
+                    st.sink_dynmass[b] += sdm;
+                    st.sink_mdot[b]    += smd;
+                    st.sink_medd[b]    += smd / sm;
                 }
 #endif
             }
@@ -174,7 +189,8 @@ void reconstruct_timebins(void)
     {
         for(int i = 0; i < NumPart; i++)
         {
-            bin = P[i].TimeBin;
+            bin = have_gpu_recs ? (int)(gpu_tags[i] & 0xFFu) : (int) P[i].TimeBin;
+            const int tp = have_gpu_recs ? ((gpu_tags[i] & 0x100u) ? 0 : 1) : (int) P[i].Type;
             
             if(TimeBinCount[bin] > 0)
             {
@@ -189,26 +205,57 @@ void reconstruct_timebins(void)
                 PrevInTimeBin[i] = NextInTimeBin[i] = -1;
             }
             TimeBinCount[bin]++;
-            if(P[i].Type == 0)
+            if(tp == 0)
                 TimeBinCountGas[bin]++;
             
 #ifdef GALSF
-            if(P[i].Type == 0)
-                TimeBinSfr[bin] += CellP[i].Sfr;
+            if(tp == 0)
+                TimeBinSfr[bin] += have_gpu_recs ? 0.0 : (double) CellP[i].Sfr;
 #endif
 #ifdef SINK_PARTICLES
-            if(P[i].Type == 5)
+            if(tp == 5 && !have_gpu_recs)
             {
-                TimeBin_Sink_mass[bin] += P[i].Sink_Mass;
-                TimeBin_Sink_dynamicalmass[bin] += P[i].Mass;
-                TimeBin_Sink_Mdot[bin] += P[i].Sink_Mdot;
-                TimeBin_Sink_Medd[bin] += P[i].Sink_Mdot / P[i].Sink_Mass;
+                const double sm  = (double) P[i].Sink_Mass;
+                const double sdm = (double) P[i].Mass;
+                const double smd = (double) P[i].Sink_Mdot;
+                TimeBin_Sink_mass[bin]          += sm;
+                TimeBin_Sink_dynamicalmass[bin] += sdm;
+                TimeBin_Sink_Mdot[bin]          += smd;
+                TimeBin_Sink_Medd[bin]          += smd / sm;
             }
 #endif
         }
     }
     
-    make_list_of_active_particles();
+    if(have_gpu_recs)
+    {
+#ifdef GALSF
+        for(bin = 0; bin < TIMEBINS; bin++) {TimeBinSfr[bin] = gpu_sfr[bin];}
+#endif
+#ifdef SINK_PARTICLES
+        for(bin = 0; bin < TIMEBINS; bin++) {
+            TimeBin_Sink_mass[bin] = gpu_sink_mass[bin];
+            TimeBin_Sink_dynamicalmass[bin] = gpu_sink_dynmass[bin];
+            TimeBin_Sink_Mdot[bin] = gpu_sink_mdot[bin];
+            TimeBin_Sink_Medd[bin] = gpu_sink_medd[bin];
+        }
+#endif
+        ActiveParticleList.clear();
+        for(int n = 0; n < TIMEBINS; n++)
+        {
+            if(TimeBinActive[n])
+            {
+                for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i])
+                {
+                    if(gpu_tags[i] & 0x200u) {ActiveParticleList.push_back(i);}
+                }
+            }
+        }
+    }
+    else
+    {
+        make_list_of_active_particles();
+    }
     
     NumForceUpdate = 0;
     for (int i : ActiveParticleList)
@@ -362,17 +409,17 @@ void move_particles(integertime time1)
  *  also carries the shearing velocity offset into the velocities.
  */
 #ifdef BOX_PERIODIC
-void do_box_wrapping(void)
+void do_box_wrapping(bool refresh_unchanged_shadow)
 {
+    if(NumPart <= 0) {return;}
+    if(gizmo_gpu_do_box_wrapping()) {return;}
 #ifdef _OPENMP
     const int wrap_chunk = gizmo_omp_particle_chunk((long long) NumPart);
 #pragma omp parallel for schedule(dynamic, wrap_chunk)
 #endif
     for(int i = 0; i < NumPart; i++)
     {
-#if defined(HERMITE_INTEGRATION) && !defined(BOX_SHEARING)
         const Vec3<MyDouble> pos_before_wrap = P[i].Pos;
-#endif
         struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(P[i].Pos);
 #if defined(HERMITE_INTEGRATION) && !defined(BOX_SHEARING)
         /* The Hermite passes rebuild Pos from the step's starting position OldPos, so it is moved by the same whole box lengths
@@ -414,6 +461,10 @@ void do_box_wrapping(void)
 #else
         (void)folds;
 #endif
+        if(refresh_unchanged_shadow || folds.up_from_below || folds.down_from_above ||
+           P[i].Pos[0] != pos_before_wrap[0] || P[i].Pos[1] != pos_before_wrap[1] || P[i].Pos[2] != pos_before_wrap[2]) {
+            host_walk_shadow_update_particle(i);
+        }
     }
 }
 #endif
@@ -433,6 +484,7 @@ void drift_particle(int i, integertime time1)
     struct DriftKickTableView tables = drift_kick_table_view_host();
     struct EosTableView eos_tables = eos_tables_view();
     drift_particle_impl(i, time1, P, CellP, &tables, &eos_tables);
+    host_walk_shadow_update_particle(i);
     /* A particle drifted outside the domain extent would get a wrong Peano key from any tree build or
        repartition that reuses this domain; ask for a full decomposition, which re-measures the extent. */
     if(position_outside_domain_extent(P[i].Pos[0], P[i].Pos[1], P[i].Pos[2], DomainCorner[0], DomainCorner[1], DomainCorner[2], DomainLen))
@@ -456,37 +508,7 @@ void drift_particle(int i, integertime time1)
     using boundary conditions that you should not) */
 double Get_DtB_FaceArea_Limiter(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#ifdef HYDRO_SPH
-    (void)i; (void)pp; (void)cell;
-    return 1;
-#else
-    /* define some variables */
-    double dt_entr = get_particle_timestep_in_physical(i, pp);
-    /* check the magnitude of the predicted change in B-fields, vs. B-magnitude */
-    Vec3<double> dB = cell[i].DtB * (dt_entr / All.cf_atime); /* converts to code units of Vol_code*B_code = Vol_phys*B_phys/a */
-    double dBmag = dB.norm(), Bmag = cell[i].BPred.norm();
-    /* also make sure to check the actual pressure, since if P>>B, we will need to allow larger changes in B per timestep */
-    double P_BV_units = sqrt(2.*cell[i].Pressure*All.cf_a3inv)*pp[i].Mass/cell[i].Density / All.cf_a2inv;
-    /* the above should be in CODE Bcode*Vol_code units! */
-    double Bmag_max = DMAX(Bmag, DMIN( P_BV_units, 10.*Bmag ));
-    /* now check how accurately the cell is 'closed': the face areas are ideally zero */
-    double area_sum = fabs(cell[i].Face_Area[0])+fabs(cell[i].Face_Area[1])+fabs(cell[i].Face_Area[2]);
-    /* but this needs to be normalized to the 'expected' area given KernelRadius */
-    double area_norm = Get_Particle_Expected_Area(pp[i].KernelRadius * All.cf_atime);
-    /* ok, with that in hand, define an error tolerance based on this */
-    if(area_norm>0)
-    {
-        double area_norm_min_threshold = 0.001;
-        double area_norm_weight = 200.0;
-        if(area_sum/area_norm > area_norm_min_threshold)
-        {
-            double tol = (All.CourantFac/0.2) * DMAX( 0.01, area_norm/(area_norm_weight * area_sum) );
-            tol *= Bmag_max; /* give the limiter dimensions */
-            if(dBmag > tol) {return tol/dBmag;} /* now actually check if we exceed this */
-        }
-    }
-    return 1;
-#endif
+    return Get_DtB_FaceArea_Limiter_impl(i, get_particle_timestep_in_physical(i, pp), pp, cell);
 }
 
 

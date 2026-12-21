@@ -10,6 +10,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../system/gpu_particles_arena.h"
 #include "../system/mpi_allgatherv_chunked.h"
 #include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
@@ -102,6 +103,16 @@ void gizmo_collect_controlled_stop(void)
     MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     ControlledStop_GlobalCode = global;
 }
+
+#ifdef KETJU_REGULARIZATION
+int gizmo_collect_controlled_stop_and_max(int value)
+{
+    int local[2] = {ControlledStop_LocalCode, value}, global[2] = {0, 0};
+    MPI_Allreduce(local, global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    ControlledStop_GlobalCode = global[0];
+    return global[1];
+}
+#endif
 
 int         gizmo_controlled_stop_code(void)         { return ControlledStop_GlobalCode; }
 const char *gizmo_controlled_stop_local_reason(void) { return (ControlledStop_LocalCode != 0) ? ControlledStop_LocalDiag : NULL; }
@@ -349,6 +360,8 @@ void run(void)
             break;
         }
 
+        gizmo_particle_storage_adaptive_step((long long)All.NumCurrentTiStep);
+
 #ifdef ML_NEURAL_POTENTIAL
 #ifdef ML_ENGINE_IDLE_SMOKE_TEST
         ml_engine_smoke_note_step_active((int)ActiveParticleList.size());
@@ -538,6 +551,30 @@ void run(void)
            no longer there. */
         if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
         MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
+#ifdef MHD_MODIFIED_GRADIENT
+        /* A global MG div(B)=0 solve drifts every inactive local gas cell to All.Ti_Current inside
+         * hydro_corridor (moving Pos and rescaling KernelRadius AFTER force_update_hmax() ran on
+         * active cells only) and then issues an all-gas symmetric ghost exchange that relies on
+         * the gravity tree's per-type node opener bands. On a reused (dynamically updated) tree
+         * those bands are stale for the drifted inactive gas, dropping cross-task faces
+         * asymmetrically (ENDRUN 8801). Request a tree rebuild whenever active gas reaches
+         * ActiveFractionForMGSweep so gizmo_full_drift_to() and force_treebuild() bring every gas
+         * cell and node band current before hydro runs. Placed after the TreeReconstructFlag
+         * Allreduce so every input in the outer guard is rank-uniform and steps that already
+         * rebuild (or cannot reach the MG threshold) skip the extra collective. */
+        if(!TreeReconstructFlag && All.TotN_gas > 0 && All.ActiveFractionForMGSweep <= 1.0 &&
+           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * All.ActiveFractionForMGSweep * (double)All.TotN_gas)
+        {
+            long long active_gas_loc = 0, active_gas_glob = 0;
+            for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
+            if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
+            else {active_gas_glob = active_gas_loc;}
+            if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= All.ActiveFractionForMGSweep)
+            {
+                TreeReconstructFlag = 1;
+            }
+        }
+#endif
         /* A particle drifted outside the domain extent needs the full decomposition, which re-measures it.
            Raised as 2 rather than 1 so the MAX reduction below also says whether this was the reason;
            every reader of the flag only tests it for nonzero. */
@@ -759,6 +796,9 @@ void run(void)
             mechanical_fb_calc_toplevel();
             gizmo_exit_bad_stop_if_requested("run:after_mechanical_fb"); cpu_charge(CPU_SNIIHEATING, measure_time());
         }
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
+        single_star_feedback_finish(mechanical_fb_this_step || All.TotN_gas == 0); /* deaths done or still pending, the step's rows */
+#endif
 #endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion (sinks, cooling, FoF, RT subcycle) */
@@ -945,7 +985,7 @@ void calculate_non_standard_physics(void)
         if(Max_Unspawned_MassUnits_fromSink_global > 1)
         {
             spawn_sink_wind_feedback();
-            rearrange_particle_sequence();
+            rearrange_particle_sequence(0, true);
             Max_Unspawned_MassUnits_fromSink=Max_Unspawned_MassUnits_fromSink_global=0.;
         }
 #endif
@@ -989,6 +1029,9 @@ void calculate_non_standard_physics(void)
 #endif
     gizmo_exit_bad_stop_if_requested("run:after_rt_nonflux"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif // RADTRANSFER block
+#ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    photoionization_per_direction(); cpu_charge(CPU_PHOTOION_PER_DIRECTION, measure_time()); /* marks the cells ionised by single stars until the next step */
+#endif
 
 #ifdef TRANSPORT_SUBCYCLE
     /* Build the topology the subcycle consumes (active list + gas ghost pool +
@@ -1053,10 +1096,7 @@ void calculate_non_standard_physics(void)
 
 #ifdef TRANSPORT_SUBCYCLE
     } /* end transport subcycle loop */
-    /* Free the subcycle topology built by transport_subcycle_prepare_topology()
-       above (active list + shared CSR + gas ghost pool). */
-    gizmo_sym_neighbor_list_free();
-    ghost_exchange_cleanup();
+    transport_subcycle_finish_topology();
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_loop");
@@ -1139,6 +1179,9 @@ void calculate_non_standard_physics(void)
 
 void compute_statistics(void)
 {
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+    energy_step_trace(); /* work and one reduction only at full syncs */
+#endif
     if((All.Time - All.TimeLastStatistics) >= All.TimeBetStatistics)
     {
         /* Lazy-drift global-read sync: energy_statistics sums predicted state
@@ -1331,7 +1374,41 @@ void find_next_sync_point_and_drift(void)
 
 void make_list_of_active_particles(void)
 {
+    static std::vector<int> s_cand;
+    static std::vector<unsigned char> s_keep;
     ActiveParticleList.clear();
+    long long n_cand_est = 0;
+    for(int n = 0; n < TIMEBINS; n++) {
+        if(TimeBinActive[n]) {n_cand_est += TimeBinCount[n];}
+    }
+    const bool coherent_small = gizmo_gpu_memory_is_host_coherent() && n_cand_est < 32768;
+    if(gpu_domain_takes(n_cand_est) && !coherent_small)
+    {
+        bool ok = true;
+        try {
+            if(s_cand.capacity() < (size_t)n_cand_est) {s_cand.reserve((size_t)n_cand_est);}
+            s_cand.clear();
+            for(int n = 0; n < TIMEBINS; n++)
+            {
+                if(TimeBinActive[n])
+                {
+                    for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i]) {s_cand.push_back(i);}
+                }
+            }
+            s_keep.resize(s_cand.size());
+        } catch(const std::bad_alloc &) {
+            ok = false;
+        }
+        if(ok && gpu_domain_filter_positive_mass(s_cand.data(), (int) s_cand.size(), s_keep.data()))
+        {
+            ActiveParticleList.reserve(s_cand.size());
+            for(size_t k = 0; k < s_cand.size(); k++)
+            {
+                if(s_keep[k]) {ActiveParticleList.push_back(s_cand[k]);}
+            }
+            return;
+        }
+    }
     for(int n = 0; n < TIMEBINS; n++)
     {
         if(TimeBinActive[n])
@@ -1790,9 +1867,13 @@ void write_cpu_log(void)
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
           {"hII_fb_loop",   {CPU_HIIHEATING, -1}},
+#elif defined(GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION)
+          {"photoion_dir",  {CPU_PHOTOION_PER_DIRECTION, -1}},
 #endif
 #if defined(GALSF_FB_FIRE_RT_LOCALRP)
           {"localwindkik",  {CPU_LOCALWIND, -1}},
+#elif defined(GALSF_RESOLVEDISM_RADPRESSURE)
+          {"stella_radp",   {CPU_STELLA_RADPRESSURE, -1}},
 #endif
 #if defined(RADTRANSFER)
           {"rt_nonfluxops", {CPU_RTNONFLUXOPS, -1}},

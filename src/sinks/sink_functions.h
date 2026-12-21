@@ -22,9 +22,40 @@
 /* Note: caller must have already included kernel.h, particle_data.h, and allvars.h
  * before including this header (no include guards on those files). */
 
+template<typename Particle>
 KOKKOS_INLINE_FUNCTION
-static double sink_vesc_gpu(const struct particle_data& kp_j,
-                            const struct gas_cell_data *kc_j,
+static bool sink_gas_is_available_for_accretion(const Particle& neighbor, MyIDType spawned_wind_id)
+{
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+    return neighbor.Type != 0 || neighbor.ID != spawned_wind_id;
+#else
+    (void)neighbor;
+    (void)spawned_wind_id;
+    return true;
+#endif
+}
+
+#if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+template<typename Particle>
+KOKKOS_INLINE_FUNCTION
+static double sink_bh_unassigned_dynamical_mass(const Particle& sink, double dynamical_mass)
+{
+#if defined(SINK_SWALLOWGAS) || defined(SINK_GRAVCAPTURE_GAS)
+    dynamical_mass -= sink.Sink_Mass;
+#ifdef SINK_ALPHADISK_ACCRETION
+    dynamical_mass -= sink.Sink_Mass_Reservoir;
+#endif
+#else
+    (void)sink;
+#endif
+    return DMAX(0., dynamical_mass);
+}
+#endif
+
+template<typename Particle, typename Cell = struct gas_cell_data>
+KOKKOS_INLINE_FUNCTION
+static double sink_vesc_gpu(const Particle& kp_j,
+                            const Cell *kc_j,
                             double mass_i, double r_code, double sink_softening)
 {
     double cs_to_add = 10. / UNIT_VEL_IN_KMS;
@@ -51,8 +82,9 @@ static double sink_vesc_gpu(const struct particle_data& kp_j,
 /* Free-fall time of a gas element onto a sink, for gravitational capture. The environment pass keeps the shortest one over all
  * sinks and the feed pass captures only for the sink that set it, so both evaluate it here. The element's size is the larger of
  * its kernel radius and its gravitational softening: the scale of the softened force between the two. */
+template<typename Particle>
 KOKKOS_INLINE_FUNCTION
-static double sink_capture_freefall_time(const struct particle_data& kp_j, double r_code, double ags_h_i, double mass_i, double sink_radius_grav)
+static double sink_capture_freefall_time(const Particle& kp_j, double r_code, double ags_h_i, double mass_i, double sink_radius_grav)
 {
     double soft_j = kp_j.ForceSoftening;
     if(soft_j <= 0) {soft_j = sink_radius_grav;}
@@ -61,9 +93,10 @@ static double sink_capture_freefall_time(const struct particle_data& kp_j, doubl
 }
 
 
+template<typename Particle, typename Cell = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
-static int sink_check_boundedness_gpu(const struct particle_data& kp_j,
-                                      const struct gas_cell_data *kc_j,
+static int sink_check_boundedness_gpu(const Particle& kp_j,
+                                      const Cell *kc_j,
                                       double vrel, double vesc,
                                       double dr_code, double sink_radius)
 {

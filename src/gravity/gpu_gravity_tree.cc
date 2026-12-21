@@ -20,6 +20,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
+#include "gpu_let_pack.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
 
@@ -92,7 +93,7 @@ static void free_arrays_(bool invalidate_stamps = true)
         gpu_gravity_soa_invalidate_born_stamp_();
     }
     /* Role-pure 3-slab release: batch async host-prefetch on at most 3 slabs behind ONE
-     * hipDeviceSynchronize() before freeing, instead of ~26 separate managed allocations. */
+     * stream synchronization before freeing, instead of one wait per managed allocation. */
     void *to_free[3];
     int n_free = 0;
     int any_prefetched = 0;
@@ -225,6 +226,9 @@ static int tree_soa_layout_(int n, int suns_cap, int foreign_cap,
     PLACE_WALK(node_ti,  integertime,       n);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     PLACE_WALK(gasmass, MyGravFloat, n);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    PLACE_WALK(dustmass, MyGravFloat, n);
 #endif
 #ifdef RT_USE_GRAVTREE
     PLACE_WALK(stellar_lum, MyGravFloat, (size_t) n * (size_t) N_RT_FREQ_BINS);
@@ -524,6 +528,9 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int 
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     GIZMO_SOA_COPY(gasmass, n_old);
 #endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    GIZMO_SOA_COPY(dustmass, n_old);
+#endif
 #ifdef RT_USE_GRAVTREE
     GIZMO_SOA_COPY(stellar_lum, (long) n_old * N_RT_FREQ_BINS);
 #ifdef CHIMES_STELLAR_FLUXES
@@ -648,14 +655,11 @@ extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_f
     push_rng(soa_.mass,     sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.sibling,  sizeof(int),               start_slot, count);
     push_rng(soa_.nextnode, sizeof(int),               start_slot, count);
-    push_rng(soa_.father,   sizeof(int),               start_slot, count);
     push_rng(soa_.bitflags, sizeof(unsigned int),      start_slot, count);
     push_rng(soa_.maxsoft,  sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.N_part,   sizeof(long),              start_slot, count);
     push_rng(soa_.node_vs,  sizeof(Vec3<MyGravFloat>), start_slot, count);
-    push_rng(soa_.hmax,     sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.vmax,     sizeof(MyGravFloat),       start_slot, count);
-    push_rng(soa_.divVmax,  sizeof(MyGravFloat),       start_slot, count);
     push_rng(soa_.node_ti,  sizeof(integertime),       start_slot, count);
 
     if(soa_.foreign_leaf_cap > foreign_start) {
@@ -671,6 +675,9 @@ extern "C" void gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_f
 
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     push_rng(soa_.gasmass, sizeof(MyGravFloat), start_slot, count);
+#endif
+#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS
+    push_rng(soa_.dustmass, sizeof(MyGravFloat), start_slot, count);
 #endif
 #ifdef RT_USE_GRAVTREE
     push_rng(soa_.stellar_lum, (size_t) N_RT_FREQ_BINS * sizeof(MyGravFloat), start_slot, count);
