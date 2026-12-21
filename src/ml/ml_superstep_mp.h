@@ -505,7 +505,17 @@ static inline bool project_collective_conservation_core(
     double       dE_res  = E_tgt - E1;
     const double E_scale = glob_e[7] + 1.0e-30;
     const double S_tot   = glob_e[8];
-    if(fabs(dE_res) / E_scale > 0.02) {return false;}
+    int rank_diag = 0;
+    MPI_Comm_rank(comm, &rank_diag);
+    if(fabs(dE_res) / E_scale > 0.02) {
+        if(rank_diag == 0) {
+            printf("ML_SS_PROJ_FAIL reason=dE_scale dE_res=%.4e E_scale=%.4e rel=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e\n",
+                   dE_res, E_scale, fabs(dE_res) / E_scale,
+                   glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target);
+            fflush(stdout);
+        }
+        return false;
+    }
 
     if(fabs(dE_res) > 0.10 * S_tot && fabs(dE_res) > 1.0e-30) {
         double beta_rot = 0.0;
@@ -573,7 +583,12 @@ static inline bool project_collective_conservation_core(
             }
         }
     }
-    return project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E_scale, comm);
+    const bool slack_ok = project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E_scale, comm);
+    if(!slack_ok && rank_diag == 0) {
+        printf("ML_SS_PROJ_FAIL reason=slack dE_res=%.4e S_tot=%.4e E_scale=%.4e\n", dE_res, S_tot, E_scale);
+        fflush(stdout);
+    }
+    return slack_ok;
 }
 
 /* ============================================================================

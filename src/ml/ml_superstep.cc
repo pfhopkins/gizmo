@@ -4401,9 +4401,48 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
     return true;
 }
 
+/* Check whether cached Phi_eff_gas has drifted from live gas GravAccel + HydroAccel
+ * (e.g. after strong beta-cooling between Window 1 and Window 2 in L=15!). */
+static bool ss_check_gas_potential_stale(MPI_Comm comm, const double ctr[3], const double a_ctr[3], double r_cut)
+{
+    if(!g_ss_ctx.gas_pot_valid) {return true;}
+    MlSsPot3dShells sh_g = g_ss_ctx.mp_gas_state;
+    sh_g.nn_nonzero  = 0;
+    sh_g.any_nonzero = sh_g.mp_has_quad;
+    double loc_s[2] = {0.0, 0.0}, glob_s[2] = {0.0, 0.0};
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+        const double r2 = dx*dx + dy*dy + dz*dz;
+        if(r2 <= 1.0e-10 || r2 > r_cut * r_cut) {continue;}
+        const double ax = (double)P[i].GravAccel[0] + (double)CellP[i].HydroAccel[0] - a_ctr[0];
+        const double ay = (double)P[i].GravAccel[1] + (double)CellP[i].HydroAccel[1] - a_ctr[1];
+        const double az = (double)P[i].GravAccel[2] + (double)CellP[i].HydroAccel[2] - a_ctr[2];
+        const double a2 = ax*ax + ay*ay + az*az;
+        if(!(a2 > 1.0e-24)) {continue;}
+        double pv = 0.0, ap[3] = {0.0, 0.0, 0.0};
+        ml_ss_eval_learned_3d_dev(g_ss_ctx.open_gas_sp, sh_g, dx, dy, dz, pv, ap);
+        const double ex = ap[0] - ax, ey = ap[1] - ay, ez = ap[2] - az;
+        loc_s[0] += (ex*ex + ey*ey + ez*ez) / a2;
+        loc_s[1] += 1.0;
+    }
+    MPI_Allreduce(loc_s, glob_s, 2, MPI_DOUBLE, MPI_SUM, comm);
+    const double live_rms = (glob_s[1] > 0.0) ? sqrt(glob_s[0] / glob_s[1]) : 0.0;
+    const double thresh   = std::max(0.06, 1.35 * g_ss_ctx.gas_baroclinic_rms);
+    return !std::isfinite(live_rms) || (live_rms > thresh);
+}
+
 static bool ensure_classical_field_published(MPI_Comm comm, uint64_t topo_epoch)
 {
-    if(g_ss_ctx.cls_published) {return true;}
+    if(g_ss_ctx.cls_published) {
+        if(g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_gas_core &&
+           ss_check_gas_potential_stale(comm, g_ss_ctx.open_x_com, g_ss_ctx.open_a_com, g_ss_ctx.open_r_cut)) {
+            if(!fit_live_gas_effective_potential(comm, g_ss_ctx.open_x_com, g_ss_ctx.open_a_com, g_ss_ctx.open_r_cut)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     const int pk = g_ss_ctx.pot_kind;
     double r_min = 1.0e-3, r_max = 2.0, r_cut = g_ss_ctx.open_r_cut;
@@ -4480,7 +4519,15 @@ static bool ensure_classical_field_published(MPI_Comm comm, uint64_t topo_epoch)
 static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                                             Kokkos::DefaultExecutionSpace *fg_exec)
 {
-    if(g_ss_ctx.nn_published) {return true;}
+    if(g_ss_ctx.nn_published) {
+        if(g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_gas_core &&
+           ss_check_gas_potential_stale(comm, g_ss_ctx.open_x_com, g_ss_ctx.open_a_com, g_ss_ctx.open_r_cut)) {
+            g_ss_ctx.nn_published = 0;
+            g_ss_ctx.stat_retrains++;
+        } else {
+            return true;
+        }
+    }
 
     const auto t_start = std::chrono::steady_clock::now();
     const double R_CUT = (g_ss_ctx.pot_kind == 0) ? g_ss_ctx.open_r_cut : 1.0;
