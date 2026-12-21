@@ -5160,7 +5160,8 @@ const uint8_t *ml_superstep_tree_source_mask_device(void)
 
 bool ml_superstep_skip_rearrange_in_gravtree(void)
 {
-    return (g_ss_ctx.skip_gravtree_rearrange != 0) || (g_ss_modeb_active != 0);
+    return (g_ss_ctx.skip_gravtree_rearrange != 0) || (g_ss_modeb_active != 0) ||
+           (g_ss_ctx.window_open != 0) || (g_ss_ctx.pending_modeb_e2_close != 0);
 }
 
 bool ml_superstep_force_fresh_grav_walk(void)
@@ -5770,7 +5771,9 @@ void ml_superstep_clear_closing_suppression(void)
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
         g_ss_ctx.force_fresh_walk = 1;
+        g_ss_ctx.skip_gravtree_rearrange = 1;
         compute_grav_accelerations();
+        g_ss_ctx.skip_gravtree_rearrange = 0;
         g_ss_ctx.force_fresh_walk = 0;
         g_ss_ctx.window_has_gas = 0;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
@@ -5940,7 +5943,9 @@ void ml_superstep_clear_closing_suppression(void)
         TreeReconstructFlag = 1;
         gpu_step_sidx_invalidate();
         g_ss_ctx.force_fresh_walk = 1;
+        g_ss_ctx.skip_gravtree_rearrange = 1;
         compute_grav_accelerations();
+        g_ss_ctx.skip_gravtree_rearrange = 0;
         g_ss_ctx.force_fresh_walk = 0;
         if(had_gas_commit && All.TotN_gas > 0) {
             compute_hydro_derived_fields_source_free();
