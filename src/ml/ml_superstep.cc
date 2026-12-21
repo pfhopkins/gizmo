@@ -2131,22 +2131,29 @@ static bool ml_ss_handle_gravtree_recovery_status(MPI_Comm comm, int build_statu
     return true;
 }
 
-/* Provable discrete-KDK & continuous lower bound on |r_rel(tau)| over ALL tau in [0, dt_rem]
- * using the first-exit continuity enclosure: for any adaptive KDK trajectory remaining outside the
- * barrier with |a_rel(s)| <= a_rel_cap and step size <= h_kdk, every discrete kick + drift obeys:
- *   |r_rel(tau) - (r + v*tau)| <= 0.5*a_cap*(tau^2 + min(tau*h_kdk, 0.25*h_kdk^2)) == err_kdk(tau)
- * (telescoping sum of KDK half-kicks plus worst-case mid-step opening-kick excess <= 0.125*a_cap*h^2).
- * Does NOT rely on stale stored GravAccel or a straight-line closest-approach time shortcut! */
+/* Provable block-step KDK & continuous lower bound on |r_rel(tau)| over ALL tau in [0, dt_rem]
+ * using the first-exit continuity enclosure:
+ * For ANY adaptive block-step KDK schedule remaining outside the barrier with |a_rel(s)| <= a_cap,
+ * pre-poll accrued closing half-kick width <= dt_pre_max (i.e. max(0, t_poll - (Ti_beg + h/2))
+ * across both particle j and all other exterior bins driving COM reaction), and any admissible
+ * future opening step <= h_open_max:
+ *   W(s) = (total kick weight in (0, s]) <= dt_pre_max + 0.5*h_open_max + s,
+ * so integrating |Delta v_rel(s)| <= a_cap * W(s) over s in [0, tau] gives:
+ *   |r_rel(tau) - (r + v*tau)| <= a_cap*(dt_pre_max + 0.5*h_open_max)*tau + 0.5*a_cap*tau^2 == err_kdk(tau).
+ * Holds unconditionally for active & inactive particles, arbitrary step phases, COM reciprocal kicks,
+ * and future admissible opening bins (NO stale GravAccel, NO straight-line time shortcut)! */
 static double ml_ss_tier2_min_sep_bound(const double r[3], const double v[3],
                                         double dt_rem, double gm_core, double a_rel_cap,
-                                        double dt_kdk_max = 0.0)
+                                        double dt_pre_max = 0.0, double h_open_max = 0.0)
 {
     const double r0 = sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
     if(!(dt_rem > 0.0)) {return r0;}
-    const double a_cap = (a_rel_cap > 0.0 && std::isfinite(a_rel_cap)) ? a_rel_cap : 0.0;
-    const double h_kdk = std::max(dt_rem, (dt_kdk_max > 0.0 && std::isfinite(dt_kdk_max)) ? dt_kdk_max : 0.0);
+    const double a_cap  = (a_rel_cap > 0.0 && std::isfinite(a_rel_cap)) ? a_rel_cap : 0.0;
+    const double dt_pre = (dt_pre_max > 0.0 && std::isfinite(dt_pre_max)) ? dt_pre_max : 0.0;
+    const double h_open = (h_open_max > 0.0 && std::isfinite(h_open_max)) ? h_open_max : 0.0;
+    const double dv_head = a_cap * (dt_pre + 0.5 * h_open);
     auto err_kdk = [&](double tau) -> double {
-        return 0.5 * a_cap * (tau * tau + std::min(tau * h_kdk, 0.25 * h_kdk * h_kdk));
+        return dv_head * tau + 0.5 * a_cap * tau * tau;
     };
     auto eval_lin = [&](double tau) -> double {
         const double px = r[0] + v[0]*tau;
@@ -5072,6 +5079,29 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         g_ss_ctx.v_rec_base[2] + (g_ss_ctx.p_rec_tot[2] + dp_close_try[2]) * inv_m
     };
 
+    /* Collect global maximum pre-poll pending closing half-kick width (across all inactive exterior
+     * bins driving COM reaction) and global maximum exterior step size (bounding future opening bins). */
+    double loc_dt_pre_com = 0.0, loc_h_ext_max = All.MaxSizeTimestep;
+    for(int j = 0; j < NumPart; j++) {
+        if(ml_superstep_tree_source_excluded(j)) {continue;}
+        const integertime ti_step_j = P[j].integertime_step();
+        if(ti_step_j > 0) {
+            const double hj = (double)ti_step_j * All.Timebase_interval;
+            if(hj > loc_h_ext_max) {loc_h_ext_max = hj;}
+            if(!TimeBinActive[P[j].TimeBin]) {
+                const int64_t ti_mid_j = (int64_t)P[j].Ti_begstep + (int64_t)(ti_step_j / 2);
+                const int64_t ti_pre_j = (int64_t)All.Ti_Current - ti_mid_j;
+                if(ti_pre_j > 0) {
+                    const double dpj = (double)ti_pre_j * All.Timebase_interval;
+                    if(dpj > loc_dt_pre_com) {loc_dt_pre_com = dpj;}
+                }
+            }
+        }
+    }
+    double glob_dt_pre_com = 0.0, glob_h_open_max = All.MaxSizeTimestep;
+    MPI_Allreduce(&loc_dt_pre_com, &glob_dt_pre_com, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_h_ext_max,  &glob_h_open_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
     double loc_min_d = 1.0e30, loc_min_pred = 1.0e30, loc_tide = 0.0;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {continue;}
@@ -5089,12 +5119,20 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         if(r < loc_min_d) {loc_min_d = r;}
         if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[j].Mass * g_ss_ctx.open_r_cut / (r * r * r);}
 
-        /* Provable discrete-KDK relative-trajectory enclosure over remaining window [t_k, t_1]:
-         * bounds BOTH pre-closing-kick and post-closing-kick relative velocities (including the
-         * COM reciprocal closing jump vc_post for EVERY active AND inactive exterior particle!)
-         * plus subsequent discrete KDK opening/closing kick jumps via dt_kdk_max! */
+        /* Provable block-step KDK relative-trajectory enclosure over remaining window [t_k, t_1]:
+         * bounds BOTH pre- and post-closing-kick relative velocities (including COM reciprocal
+         * closing jump vc_post for EVERY active AND inactive exterior particle), pre-poll pending
+         * closing half-kick phase (for both particle j and COM reaction bins), and all admissible
+         * future opening bins up to glob_h_open_max! */
         const integertime ti_step_j = P[j].integertime_step();
-        const double dt_kdk_j = std::max(dt_rem, (ti_step_j > 0) ? ((double)ti_step_j * All.Timebase_interval) : 0.0);
+        double dt_pre_j = glob_dt_pre_com;
+        if(!TimeBinActive[P[j].TimeBin] && ti_step_j > 0) {
+            const int64_t ti_pre_j = (int64_t)All.Ti_Current - ((int64_t)P[j].Ti_begstep + (int64_t)(ti_step_j / 2));
+            if(ti_pre_j > 0) {
+                const double dpj = (double)ti_pre_j * All.Timebase_interval;
+                if(dpj > dt_pre_j) {dt_pre_j = dpj;}
+            }
+        }
         const double r_rel[3] = {rx, ry, rz};
         const double v_rel_pre[3] = {P[j].Vel[0] - vc_pre[0], P[j].Vel[1] - vc_pre[1], P[j].Vel[2] - vc_pre[2]};
         double dv_ext_close[3] = {0.0, 0.0, 0.0};
@@ -5111,9 +5149,9 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             (P[j].Vel[2] + dv_ext_close[2]) - vc_post[2]
         };
         const double d_pre = ml_ss_tier2_min_sep_bound(
-            r_rel, v_rel_pre, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap, dt_kdk_j);
+            r_rel, v_rel_pre, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap, dt_pre_j, glob_h_open_max);
         const double d_post = ml_ss_tier2_min_sep_bound(
-            r_rel, v_rel_post, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap, dt_kdk_j);
+            r_rel, v_rel_post, dt_rem, All.G * g_ss_ctx.open_m_core, g_ss_ctx.open_a_rel_cap, dt_pre_j, glob_h_open_max);
         const double d_min_j = std::min(d_pre, d_post);
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
     }
@@ -5847,24 +5885,39 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             mbctx.deferred_drained = 0;
             int hit_rid = -1;
             if(!ml_deploy_write_fence_hit_and_signal(k0, ML_DEPLOY_INT_SINK_KICK, &hit_rid) || hit_rid != rid) {ok = 0;}
-            /* Pre-kick interrupt resolves cleanly before exterior closing kick: verify shared
-             * ml_ss_finalize_pre_kick_rollback_state() PRESERVES closing-kick suppression armed by
-             * ss_restore_snapshot() across force refresh & do_second_halfstep_kick(), and that
-             * production ml_superstep_clear_closing_suppression() clears it post-kick! */
+            /* Pre-kick interrupt resolves cleanly before exterior closing kick: drive snapshot restore
+             * -> ml_ss_finalize_pre_kick_rollback_state() -> unmasked fresh-walk gravity refresh with
+             * cross-rank key migration -> closing kick across BOTH restored core AND exterior ->
+             * production ml_superstep_clear_closing_suppression()! */
             g_ss_ctx.pending_modeb_e2_close = 1;
-            g_ss_ctx.is_closing_suppressed.assign(1u, 1u);
+            g_ss_ctx.is_closing_suppressed.assign(2u, 0u);
+            g_ss_ctx.is_closing_suppressed[0] = 1u; /* index 0 = restored core member, index 1 = exterior */
             g_ss_ctx.closing_keys_local.assign(1u, k0);
             g_ss_ctx.has_closing_supp = 1;
             g_ss_ctx.has_closing_supp_global = 1;
             if(ml_deploy_poll_interrupt_or_commit(comm, rid, 210ULL, 0ULL, false, &gint) != ML_DEPLOY_POLL_ROLLED_BACK) {ok = 0;}
             ml_ss_finalize_pre_kick_rollback_state(g_ss_ctx);
             if(ml_superstep_is_modeb_active() || mbctx.dp_pending[0] != 0.0 || mbctx.deferred_drained != 1) {ok = 0;}
-            if(g_ss_ctx.pending_modeb_e2_close != 0 || !ml_superstep_is_kick_suppressed(0, 1)) {ok = 0;}
-            /* Simulate native closing kick seeing suppression -> zero extra core dv, then post-kick clear! */
-            double core_v_check = 2.5;
-            if(!ml_superstep_is_kick_suppressed(0, 1)) {core_v_check += -0.1;}
+            if(g_ss_ctx.pending_modeb_e2_close != 0 || !ml_superstep_is_kick_suppressed(0, 1) ||
+               ml_superstep_is_kick_suppressed(1, 1)) {ok = 0;}
+            /* Unmasked gravity refresh (with forced fresh walk + cross-rank migration remap) */
+            g_ss_ctx.force_fresh_walk = 1;
+            if(!ml_superstep_force_fresh_grav_walk()) {ok = 0;}
+            const MlParticleKey k_ext{(uint64_t)(99000 + rank), 0ULL, 0ULL};
+            const MlParticleKey post_rb_keys[2] = {k_ext, k0}; /* index swapped after decomp! */
+            ml_ss_remap_closing_suppression_collective(comm, post_rb_keys, 2);
+            g_ss_ctx.force_fresh_walk = 0;
+            /* Closing kick loop across exterior (index 0) and restored core (index 1):
+             * exterior MUST receive exact unmasked kick; restored core MUST receive 0 extra dv! */
+            double vel_after[2] = {1.0, 2.5};
+            const double acc_unmasked[2] = {-0.4, -0.8};
+            const double dk_rb = 0.25;
+            for(int p = 0; p < 2; p++) {
+                if(!ml_superstep_is_kick_suppressed(p, 1)) {vel_after[p] += acc_unmasked[p] * dk_rb;}
+            }
             ml_superstep_clear_closing_suppression();
-            if(core_v_check != 2.5 || ml_superstep_is_kick_suppressed(0, 1)) {ok = 0;}
+            if(fabs(vel_after[0] - (1.0 - 0.1)) > 1.0e-14 || fabs(vel_after[1] - 2.5) > 1.0e-14 ||
+               ml_superstep_is_kick_suppressed(0, 1) || ml_superstep_is_kick_suppressed(1, 1)) {ok = 0;}
 
             /* Now enter point-of-no-return (exterior kick already fired!) -> illegal interrupt MUST
              * latch ML_DEPLOY_POLL_FATAL_RECOVERY BEFORE draining deferred writes! */
@@ -5883,20 +5936,24 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             g_ss_modeb_active = 0;
         }
 
-        /* (d-vi) Provable discrete-KDK & continuous Tier-2 enclosure test (P0-3 & Round 4 P0-2):
-         * catches radial infall from rest, catches discrete opening-kick velocity jump (0.5*a*h_0),
-         * catches accelerated focusing when straight-line t_ca_lin > dt_rem, and passes safe far-field! */
+        /* (d-vi) Provable block-step KDK & continuous Tier-2 enclosure regression (Round 5 P0):
+         *  1. Inactive-particle mid-step phase counterexample: h=1.0, t_beg=0, t_poll=0.875, t_1=2.0
+         *     (dt_rem=1.125, dt_pre=0.375, h_open=1.0, a=1.0) -> true displacement at t_1 is 1.0*a
+         *     (11.9 -> 10.9 < 11.0); enclosure MUST certify <= 10.9 (< 11.0)!
+         *  2. Radial infall from rest + accelerated focusing (t_ca_lin > dt_rem) caught < 11.0.
+         *  3. Safe far-field halo star with small MaxSizeTimestep passes >= 11.0! */
         {
+            const double r_inact[3] = {11.9, 0.0, 0.0}, v_inact[3] = {0.0, 0.0, 0.0};
+            const double d_inact = ml_ss_tier2_min_sep_bound(r_inact, v_inact, 1.125, 0.0, 1.0, 0.375, 1.0);
+            if(!(d_inact <= 10.9 && d_inact < 11.0)) {ok = 0;}
             const double r_rest[3] = {11.2, 0.0, 0.0}, v_rest[3] = {0.0, 0.0, 0.0};
-            const double d_rest = ml_ss_tier2_min_sep_bound(r_rest, v_rest, 0.06, 1.0, 200.0, 0.06);
-            /* Exact KDK half-step jump at tau=0.03: r(0.03) = 11.2 - 0.5*200*0.06*0.03 = 11.02;
-             * at tau=0.06: r(0.06) = 11.2 - 0.5*200*0.06^2 = 10.84; enclosure bounds BOTH <= 10.75 < 10.84! */
-            if(!(d_rest <= 10.76 && d_rest < 11.0)) {ok = 0;}
+            const double d_rest = ml_ss_tier2_min_sep_bound(r_rest, v_rest, 0.06, 1.0, 200.0, 0.0, 0.05);
+            if(!(d_rest <= 10.6 && d_rest < 11.0)) {ok = 0;}
             const double r_foc_in[3] = {11.5, 0.0, 0.0}, v_foc_in[3] = {-1.0, 0.0, 0.0};
-            const double d_foc_in = ml_ss_tier2_min_sep_bound(r_foc_in, v_foc_in, 0.10, 1.0, 200.0, 0.10);
+            const double d_foc_in = ml_ss_tier2_min_sep_bound(r_foc_in, v_foc_in, 0.10, 1.0, 200.0, 0.0, 0.05);
             if(!(d_foc_in <= 10.16 && d_foc_in < 11.0)) {ok = 0;}
             const double r_safe[3] = {14.3, 0.0, 0.0}, v_safe[3] = {-1.0, 0.0, 0.0};
-            const double d_safe = ml_ss_tier2_min_sep_bound(r_safe, v_safe, 0.0078, 1.0, 100.0, 0.0078);
+            const double d_safe = ml_ss_tier2_min_sep_bound(r_safe, v_safe, 0.0078, 1.0, 100.0, 0.006, 0.0125);
             if(!(d_safe > 14.0 && d_safe >= 11.0)) {ok = 0;}
         }
 
