@@ -8351,6 +8351,8 @@ static void ss_modeb_add_monopole_to_active_exterior(void)
     gpu_particles_arena_invalidate();
 }
 
+static bool ss_project_recovered_state_collective(bool was_modeb);
+
 /* Accumulate exact-once paired reciprocal impulse (-dk_j * m_j * a_core_to_j) across all ranks
  * matching kicks.cc:77-80 (opening) and kicks.cc:170-175 (closing) verbatim! */
 static void ss_modeb_pair_exterior_kick(int is_opening, double dp_glob_out[3])
