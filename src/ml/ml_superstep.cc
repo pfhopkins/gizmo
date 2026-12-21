@@ -5307,6 +5307,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     double R_CUT = 1.0;
     double x_com[3] = {0.0, 0.0, 0.0}, v_com[3] = {0.0, 0.0, 0.0}, a_com[3] = {0.0, 0.0, 0.0};
     double m_core = 1.0, eps_core = 1.0e-3, a_cap_glob = 0.0, g_mono_cut = 1.0;
+    double glob_m_ext_all = 0.0, a_ext_cap_all = 0.0;
     double min_d_ext = 1.0e30, a_tide_tot = 0.0;
     bool allow_modeb = false;
     int glob_min_in_bin = TIMEBINS, glob_min_ext_bin = TIMEBINS, glob_n_in = 0, glob_n_ext = 0;
@@ -5568,6 +5569,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         /* Unconditional exterior acceleration ceiling via exact triangle-inequality sum over
          * exterior softened forces (sum_j 4*G*m_j/h_j^2, C_kern=4.0) plus core monopole outside R_cut. */
         const double a_ext_cap = (glob_bad_soft == 0) ? glob_a_ext_sum : 0.0;
+        glob_m_ext_all = glob_m_ext;
+        a_ext_cap_all  = a_ext_cap;
         a_cap_glob = a_ext_cap + All.G * m_core / (R_CUT * R_CUT + eps_core * eps_core);
         const double r_bar_sq = (10.0 * R_CUT) * (10.0 * R_CUT) + eps_core * eps_core;
         g_ss_ctx.open_a_rel_cap = a_ext_cap + All.G * (m_core + glob_m_ext) / r_bar_sq;
@@ -5704,7 +5707,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const double vs_j = std::max(4.0 * cs_j, 2.0 * fabs((double)CellP[i].MaxSignalVel));
                 const double h_j_bnd = ml_ss_mp::multi_drift_radius_bound(
                     h_j, dv_j, dt_phys, (double)All.MaxKernelRadius, /*divv_certified_const=*/true);
-                const double r_bnd_j = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, h_j);
+                const double r_bnd_j = R_CUT + h_j + 4.0 * g_ss_ctx.open_h_core_max;
                 const double r_iso_j = r_core_env + h_j_bnd + vs_j * dt_phys;
                 const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
                 if(r <= r_bnd_j && abs(b_i - b_cut) > 2) {loc_gas_adm_bad = 1; break;}
@@ -5842,9 +5845,16 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             }
             const double mx = dx + s_star * disp_x, my = dy + s_star * disp_y, mz = dz + s_star * disp_z;
             const double d_lin_min = sqrt(mx*mx + my*my + mz*mz);
+            /* Exact symmetric softening ceiling on particle i: max(h_i, h_j) >= h_i ->
+             * |a_grav_ext(i)| <= min(sum_j 4*G*m_j/h_j^2, 4*G*M_ext/h_i^2). */
+            const double hi_soft = ForceSoftening_KernelRadius(i);
+            const double a_ext_i = (hi_soft > 1.0e-12 && std::isfinite(hi_soft))
+                                 ? std::min(a_ext_cap_all, 4.0 * All.G * glob_m_ext_all / (hi_soft * hi_soft))
+                                 : a_ext_cap_all;
+            const double a_cap_i = a_ext_i + All.G * m_core / (R_CUT * R_CUT + eps_core * eps_core);
             const double reach_i = (dx_i_mag + glob_max_ext_disp)
-                                 + (a_cap_glob * dk_i + 0.5 * a_com_mag * df_com) * df_i
-                                 + a_cap_glob * df_i * df_i;
+                                 + (a_cap_i * dk_i + 0.5 * a_com_mag * df_com) * df_i
+                                 + a_cap_i * df_i * df_i;
             if(d_lin_min - reach_i < 11.0 * R_CUT) {
                 loc_t1_ok = 0;
                 break;
