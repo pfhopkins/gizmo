@@ -2239,12 +2239,12 @@ static bool ml_ss_eval_neural_gas_one_dev(
         double eta1_d = 0.0, M1_d = 0.0, dpsi1_d = 0.0;
         if(!ml_ss_invert_monotone_M_dev(a_mon_d, M0_d + om_r_d * dt_w, eta1_d)) {return kdk_fallback();}
         eval_Md(eta1_d, M1_d, dpsi1_d);
-        const double R1n = (e_d >= 1.0e-6) ? (a_d * (1.0 - e_d * cos(eta1_d))) : R0n;
+        double R1n = (e_d >= 1.0e-6) ? (a_d * (1.0 - e_d * cos(eta1_d))) : R0n;
         const double dpsi_d = fmod(om_phi_d * dt_w + (dpsi1_d - dpsi0_d), ML_SS_TWO_PI);
         const double cpd = cos(dpsi_d), spd = sin(dpsi_d);
         double p1_s = 0.0, dp1_s = 0.0, d2p1_s = 0.0;
         ml_ss_spline_eval_dev(sp_eff, R1n, p1_s, dp1_s, d2p1_s);
-        const double vt1_d = L_2d_mag / R1n;
+        double vt1_d = L_2d_mag / R1n;
         const double v2_2d = 2.0 * (E_2d - p1_s);
         double vr1_d = (v2_2d > vt1_d * vt1_d)
             ? (((e_d >= 1.0e-6) ? (sin(eta1_d) >= 0.0 ? 1.0 : -1.0) : (vR0_rad >= 0.0 ? 1.0 : -1.0))
@@ -2302,6 +2302,48 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 }
                 ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1_out[0], r1_out[1], r1_out[2], phi1_phys, a1_phys);
                 v_mer_tgt_sq = 2.0 * (E0_out - phi1_phys) - vt1_d * vt1_d;
+            }
+        }
+        if(v_mer_tgt_sq < 0.0 && rc_d > 1.0e-12) {
+            /* Radial turning-point overshoot at z=0: bisect R1n toward circular minimum rc_d
+             * updating vt1_d = L_2d_mag / R_try at every step so L_z = R * vt is BITWISE-EXACT! */
+            double r_c_vec[3];
+            for(int d = 0; d < 3; d++) {
+                const double eR1 = cpd * eR0[d] + spd * eT0[d];
+                r_c_vec[d] = rc_d * eR1;
+            }
+            double phi_rc = 0.0, a_rc[3] = {0, 0, 0};
+            ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_c_vec[0], r_c_vec[1], r_c_vec[2], phi_rc, a_rc);
+            const double vt_rc = L_2d_mag / rc_d;
+            if(2.0 * (E0_out - phi_rc) - vt_rc * vt_rc >= 0.0) {
+                double t_lo = 0.0, t_hi = 1.0;
+                for(int it = 0; it < 16; it++) {
+                    const double t_mid = 0.5 * (t_lo + t_hi);
+                    const double R_try = (1.0 - t_mid) * R1n + t_mid * rc_d;
+                    const double vt_try = L_2d_mag / R_try;
+                    double r_try[3];
+                    for(int d = 0; d < 3; d++) {
+                        const double eR1 = cpd * eR0[d] + spd * eT0[d];
+                        r_try[d] = R_try * eR1;
+                    }
+                    double p_try = 0.0, a_try[3] = {0, 0, 0};
+                    ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_try[0], r_try[1], r_try[2], p_try, a_try);
+                    if(2.0 * (E0_out - p_try) - vt_try * vt_try >= 0.0) {t_hi = t_mid;} else {t_lo = t_mid;}
+                }
+                const double R_new = (1.0 - t_hi) * R1n + t_hi * rc_d;
+                if(fabs(R_new - R1n) <= 0.03 * R1n) {
+                    R1n   = R_new;
+                    vt1_d = L_2d_mag / R1n;
+                    z1    = 0.0;
+                    for(int d = 0; d < 3; d++) {
+                        const double eR1 =  cpd * eR0[d] + spd * eT0[d];
+                        const double eT1 = -spd * eR0[d] + cpd * eT0[d];
+                        r1_out[d] = R1n * eR1;
+                        v1_out[d] = vr1_d * eR1 + vt1_d * eT1 + vz1 * sh_eff.disk_axis[d];
+                    }
+                    ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1_out[0], r1_out[1], r1_out[2], phi1_phys, a1_phys);
+                    v_mer_tgt_sq = 2.0 * (E0_out - phi1_phys) - vt1_d * vt1_d;
+                }
             }
         }
         const double v_mer_sq = vr1_d * vr1_d + vz1 * vz1;
