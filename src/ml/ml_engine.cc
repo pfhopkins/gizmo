@@ -5396,7 +5396,12 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
              * -> MUST dispatch and clamp strictly to exact 2 additional steps (total steps_done == 3) */
             const double saved_est_step = g_dag_stats.est_step_ms;
             g_dag_stats.est_step_ms = 0.025; /* 0.02 + 2.5 * 0.025 = 0.0825 ms <= 0.10 ms target */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             g_dag_slots[gs0_c1].est_step_ms = -1.0; /* slot unmeasured: global estimate prices it */
+#else
+            /* Host backend has no GPU event timer (est_row_ms stays -1); seed slot cost to test clamping */
+            g_dag_slots[gs0_c1].est_step_ms = 0.025;
+#endif
             g_stage_gpu_lat[ML_DAG_TRAIN_QUANTUM].record(0.045);
             const double mod_ms = 2.0 * (g_dag_stats.est_fixed_ms + 2.5 * g_dag_stats.est_step_ms);
             for(int i = 0; i < ML_PHASE_HIST; i++) {g_phase_dur_ms[ph][i] = mod_ms;}
@@ -5404,16 +5409,9 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             if(g_train_space) {g_train_space->fence();}
             while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
             ml_engine_dag_get_slot_status(id0, 0, s0);
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if(!clamp_ret || s0.steps_done != 3) {ok = 0;}
-#else
-            if(!clamp_ret || (s0.steps_done < 2 && g_dag_slots[gs0_c1].rows_done <= 0) || s0.steps_done > 3) {ok = 0;}
-            int split_guard_c2 = 0;
-            while(g_dag_slots[gs0_c1].rows_done > 0 && split_guard_c2++ < 16) {
-                (void)ml_engine_dag_dispatch(ph, false);
-                if(g_train_space) {g_train_space->fence();}
-                while(!ml_engine_dag_poll() && g_dag_inflight_gslot >= 0) {}
-            }
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+            g_dag_slots[gs0_c1].est_step_ms = -1.0;
 #endif
             g_dag_stats.est_step_ms = saved_est_step;
             (void)step_e;
@@ -5460,8 +5458,8 @@ bool ml_engine_self_test_s06_dag(MPI_Comm comm)
             bool hol_nonblock_checked = false;
             bool val_refusal_checked  = false;
             /* Drive tok2 (TRAIN -> VALIDATE -> PUBLISH) + coalesced last_coal FREEZE (plus op1).
-             * Host OpenMP split-stepping processes 1 row/dispatch (~8 dispatches/step -> ~1300 dispatches). */
-            for(int step = 0; step < 2400; step++) {
+             * Host OpenMP split-stepping processes 1 row/dispatch (~8 dispatches/step across interleaved ops). */
+            for(int step = 0; step < 4000; step++) {
                 ml_engine_dag_get_slot_status(id0, 0, s0);
                 if(s0.active_token == last_coal && s0.stage_state[ML_DAG_FREEZE] == ML_TASK_DONE &&
                    async_checked_mask == 0xF && hol_nonblock_checked && val_refusal_checked) {break;}
