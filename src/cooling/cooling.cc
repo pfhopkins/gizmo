@@ -1963,6 +1963,15 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
          if the flag is not set (default), then the full hydro-heating is accounted for in the cooling loop, so it should be re-zeroed here */
         cell[i].InternalEnergy = unew;
         cell[i].InternalEnergyPred = cell[i].InternalEnergy;
+#ifdef END_AT_OVERHEAT
+        if(cell[i].InternalEnergy > (END_AT_OVERHEAT) * C_LIGHT_CODE * C_LIGHT_CODE) {
+            printf("Likely weird temperature happenen at time=%.17g ,time=%lld, ID=%llu, childID=%llu, hsml=%g, density=%g, position=(%5.4f,%5.4f,%5.4f),vel=(%g,%g,%g),internal energy=%g\n",
+                   All.Time, (long long)All.Ti_Current, (unsigned long long)pp[i].ID,
+                   (unsigned long long)pp[i].ID_child_number, pp[i].KernelRadius, cell[i].Density,
+                   pp[i].Pos[0], pp[i].Pos[1], pp[i].Pos[2], pp[i].Vel[0], pp[i].Vel[1], pp[i].Vel[2], cell[i].InternalEnergy);
+            endrun(55551);
+        }
+#endif
 
 #ifdef TWO_TEMPERATURE_PLASMA
         /* 2-T plasma post-cooling update. Two operations, in order:

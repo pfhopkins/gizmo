@@ -616,6 +616,9 @@ void merge_and_split_particles(void)
                             if (vr_tmp > 0) {do_allow_merger = 0;}
                             if (v2_tmp > 0) {v2_tmp=sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp=0;}
                             if (v2_tmp > DMIN(CellP[i].effective_soundspeed(),CellP[j].effective_soundspeed())) {do_allow_merger = 0;}
+#ifdef CHO_JET
+                            if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
+#endif
 #if !defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINGLE_STAR_SINK_DYNAMICS)
                             if (P[j].ID == All.SpawnedWindCellID) {do_allow_merger = 0;}
 #if !defined(SINGLE_STAR_FB_JETS) && !defined(SINGLE_STAR_FB_WINDS)

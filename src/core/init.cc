@@ -600,6 +600,16 @@ void init(void)
             if(RestartFlag == 0)
             {
                 P[i].Sink_Mass = All.SeedSinkMass;
+                P[i].Sink_Mdot=0;
+#ifdef CHO_JET
+                P[i].unspawned_wind_kappa=0;
+                P[i].unspawned_wind_over=0;
+                P[i].BH_kappa=0;
+                P[i].BH_tospawn_bin=0;
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+                P[i].Sink_Spin=All.Sink_spin;
+#endif
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
                 /* Sink_Formation_Mass: kept as read from the initial conditions (0 when absent); the default is set further below, once the mean gas cell mass is known */
 #elif defined(INPUT_READ_SINKPROPS)

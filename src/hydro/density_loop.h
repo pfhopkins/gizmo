@@ -1169,6 +1169,9 @@ struct DensitySpec {
         if (CellPj->DelayTime > 0) { if (i_active.DelayTime <= 0) return; }
 #endif
         if (Pj.Mass <= 0) return;
+#ifdef CHO_JET
+        if (i_active.Type == 5 && Pj.ID == All.SpawnedWindCellID) return;
+#endif
 
         /* Position delta with periodic wrap (legacy line 195-197). */
         Vec3<double> dp;

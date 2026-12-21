@@ -166,7 +166,12 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
     }
 #endif
 
-    if(neighbor_particle.Type == 0) {
+#ifdef CHO_JET
+    if(neighbor_particle.Type == 0 && neighbor_particle.ID != All.SpawnedWindCellID)
+#else
+    if(neighbor_particle.Type == 0)
+#endif
+    {
 #if (SINGLE_STAR_SINK_FORMATION & 8)
         /* sink-formation veto (sfr_eff.cc): gas inside this sink's kernel and within max(h_j, sink softening) may not
            form a new sink. The density loop clears the flag for active gas earlier in the step. This is the current-step
@@ -181,12 +186,20 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
 #endif
         accum.Mgas_in_Kernel += wt;
         if(neighbor_cell) { accum.Sink_SurroudingGasInternalEnergy += wt * neighbor_cell->InternalEnergy; }
+#ifdef CHO_JET
+        if(neighbor_cell) {
+            const double rho_cgs = neighbor_cell->Density * scalars.common.cf_a3inv * UNIT_DENSITY_IN_CGS;
+            const double nHcgs = HYDROGEN_MASSFRAC * rho_cgs / PROTONMASS_CGS;
+            accum.Gas_CoolingRate_in_Kernel += wt * (nHcgs*nHcgs/rho_cgs) * neighbor_cell->CoolingRate
+                * (UNIT_TIME_IN_CGS/UNIT_SPECEGY_IN_CGS);
+        }
+#endif
         Vec3<double> J_gas = cross(dP, dv);
         for(int kv = 0; kv < 3; kv++) accum.Jgas_in_Kernel[kv] += wt * J_gas[kv];
 #if defined(SINK_OUTPUT_MOREINFO)
         if(neighbor_cell) { accum.Sfr_in_Kernel += neighbor_cell->Sfr; }
 #endif
-#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
+#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING) || defined(CHO_JET)
         for(int kv = 0; kv < 3; kv++) accum.Sink_SurroundingGasVel[kv] += wt * dv[kv];
 #endif
 #ifdef JET_DIRECTION_FROM_KERNEL_AND_SINK
@@ -524,6 +537,9 @@ struct SinkEnv1Spec {
 
         ACCUM_ADD(Sink_SurroudingGasInternalEnergy)
         ACCUM_ADD(Mgas_in_Kernel)
+#ifdef CHO_JET
+        ACCUM_ADD(Gas_CoolingRate_in_Kernel)
+#endif
         ACCUM_ADD(Mstar_in_Kernel)
         ACCUM_ADD(Malt_in_Kernel)
         ACCUM_ADD_VEC3(Jgas_in_Kernel)
@@ -537,7 +553,7 @@ struct SinkEnv1Spec {
 #if defined(SINK_OUTPUT_MOREINFO)
         ACCUM_ADD(Sfr_in_Kernel)
 #endif
-#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
+#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING) || defined(CHO_JET)
         ACCUM_ADD_VEC3(Sink_SurroundingGasVel)
 #endif
 #ifdef JET_DIRECTION_FROM_KERNEL_AND_SINK

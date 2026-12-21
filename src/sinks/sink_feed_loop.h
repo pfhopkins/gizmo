@@ -466,7 +466,12 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
 #endif
             double w = gizmo_gpu_rand_double(gizmo_rng_combine(local.rng_key, gizmo_rng_particle_event_key(neighbor_particle)),
                                              gizmo_rng_event_counter(SINK_SWALLOW_RNG_SALT, scalars.rng_ti, 0));
-            if(w < p) {
+#ifdef CHO_JET
+            if(w < p && neighbor_particle.ID != All.SpawnedWindCellID)
+#else
+            if(w < p)
+#endif
+            {
                 SwallowID_j = local.claim_token;
                 out.mass_markedswallow_scratch += (double)neighbor_particle.Mass * f_accreted;
             }

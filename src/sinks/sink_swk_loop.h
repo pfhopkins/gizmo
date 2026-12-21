@@ -97,6 +97,11 @@ struct SinkSwallowOut {
     MyDouble accreted_Mass;
     MyDouble accreted_Sink_Mass;
     MyDouble accreted_Sink_Mass_reservoir;
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+    MyDouble accreted_unspawned_wind_mass;
+    MyDouble accreted_unspawned_wind_kappa;
+    MyDouble accreted_unspawned_wind_over;
+#endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
     MyDouble Sink_AccretionDeficit;
 #endif
@@ -409,6 +414,11 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #ifdef SINK_ALPHADISK_ACCRETION
             out.accreted_Sink_Mass_reservoir += (double)neighbor_particle.Sink_Mass_Reservoir;
 #endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+            out.accreted_unspawned_wind_mass += (double)neighbor_particle.unspawned_wind_mass;
+            out.accreted_unspawned_wind_kappa += (double)neighbor_particle.unspawned_wind_kappa;
+            out.accreted_unspawned_wind_over += (double)neighbor_particle.unspawned_wind_over;
+#else
 #ifdef SINK_WIND_SPAWN
 #ifdef SINGLE_STAR_FB_JETS
             const double swallowed_unspawned = (double)neighbor_particle.unspawned_wind_mass + (double)neighbor_particle.unspawned_jet_mass; // fold the swallowed sink's jet reservoir in too, so a merger cannot strand or lose it
@@ -419,6 +429,7 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
             out.accreted_Sink_Mass_reservoir += swallowed_unspawned;
 #else
             out.accreted_Sink_Mass          += swallowed_unspawned;
+#endif
 #endif
 #endif
 #ifdef SINK_COUNTPROGS
@@ -435,6 +446,11 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Mass_j = 0;
 #ifdef SINK_ALPHADISK_ACCRETION
             Kokkos::atomic_store(&neighbor_particle.Sink_Mass_Reservoir, (MyFloat)0);
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+            Kokkos::atomic_store(&neighbor_particle.unspawned_wind_mass, (MyFloat)0);
+            Kokkos::atomic_store(&neighbor_particle.unspawned_wind_kappa, (MyFloat)0);
+            Kokkos::atomic_store(&neighbor_particle.unspawned_wind_over, (MyFloat)0);
 #endif
             Kokkos::atomic_store(&neighbor_particle.Sink_Mdot, (MyFloat)0);
             Kokkos::atomic_store(&neighbor_particle.Sink_Mass, (MyFloat)0);
@@ -802,6 +818,11 @@ struct SinkSwkSpec {
         ACCUM_ADD(accreted_Mass)
         ACCUM_ADD(accreted_Sink_Mass)
         ACCUM_ADD(accreted_Sink_Mass_reservoir)
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        ACCUM_ADD(accreted_unspawned_wind_mass)
+        ACCUM_ADD(accreted_unspawned_wind_kappa)
+        ACCUM_ADD(accreted_unspawned_wind_over)
+#endif
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
         ACCUM_ADD(Sink_AccretionDeficit)
 #endif

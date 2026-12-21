@@ -476,6 +476,35 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
                         
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN:
+            for(n=0;n<pc;pindex++) {
+                if(P[pindex].Type==type) {*fp++=(MyOutputFloat)P[pindex].Sink_Spin; n++;}
+            }
+            break;
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER:
+            for(n=0;n<pc;pindex++) {
+                if(P[pindex].Type==type) {*fp++=(MyOutputFloat)P[pindex].unspawned_wind_over; n++;}
+            }
+            break;
+        case IO_UNSPKAPPA:
+            for(n=0;n<pc;pindex++) {
+                if(P[pindex].Type==type) {*fp++=(MyOutputFloat)P[pindex].unspawned_wind_kappa; n++;}
+            }
+            break;
+        case IO_TOSP:
+            for(n=0;n<pc;pindex++) {
+                if(P[pindex].Type==type) {*fp++=(MyOutputFloat)P[pindex].BH_tospawn_bin; n++;}
+            }
+            break;
+        case IO_KAPPA:
+            for(n=0;n<pc;pindex++) {
+                if(P[pindex].Type==type) {*fp++=(MyOutputFloat)P[pindex].BH_kappa; n++;}
+            }
+            break;
+#endif
         case IO_UNSPMASS:
 #if defined(SINK_WIND_SPAWN)
             for(n = 0; n < pc; pindex++)
@@ -2340,6 +2369,15 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_HeII:
         case IO_RAD_TEMP:
         case IO_DUST_TEMP:
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN:
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER:
+        case IO_UNSPKAPPA:
+        case IO_TOSP:
+        case IO_KAPPA:
+#endif
         case IO_UNSPMASS:
         case IO_UNSPJETMASS:
         case IO_CRATE:
@@ -2761,6 +2799,15 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_HeII:
         case IO_RAD_TEMP:
         case IO_DUST_TEMP:
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN:
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER:
+        case IO_UNSPKAPPA:
+        case IO_TOSP:
+        case IO_KAPPA:
+#endif
         case IO_UNSPMASS:
         case IO_UNSPJETMASS:
         case IO_CRATE:
@@ -3281,6 +3328,15 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_SINKDUSTMASSACC:
         case IO_SINKMASSALPHA:
         case IO_SINK_ANGMOM:
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN:
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER:
+        case IO_UNSPKAPPA:
+        case IO_TOSP:
+        case IO_KAPPA:
+#endif
         case IO_UNSPMASS:
         case IO_UNSPJETMASS:
         case IO_ACRB:
@@ -3575,6 +3631,15 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
             
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN: return 1;
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER: return 1;
+        case IO_UNSPKAPPA: return 1;
+        case IO_TOSP: return 1;
+        case IO_KAPPA: return 1;
+#endif
         case IO_UNSPMASS:
 #if defined(SINK_WIND_SPAWN)
             return 1; /* mass already removed from the sink and awaiting spawning: evolving state, so written unconditionally rather than as an optional diagnostic -- otherwise a snapshot restart silently loses it */
@@ -4110,6 +4175,15 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_HeII:
             strncpy(label, "HeII", 4);
             break;
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN: strncpy(label,"BHSP",4); break;
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER: strncpy(label,"USPO",4); break;
+        case IO_UNSPKAPPA: strncpy(label,"USPK",4); break;
+        case IO_TOSP: strncpy(label,"TOSP",4); break;
+        case IO_KAPPA: strncpy(label,"BKAP",4); break;
+#endif
         case IO_UNSPMASS:
             strncpy(label, "USPM", 4);
             break;
@@ -4609,6 +4683,15 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_HeII:
             strcpy(buf, "HeII");
             break;
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN: strcpy(buf,"Sink_Spin"); break;
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER: strcpy(buf,"Unspawned_Wind_Over"); break;
+        case IO_UNSPKAPPA: strcpy(buf,"Unspawned_Wind_KAPPA"); break;
+        case IO_TOSP: strcpy(buf,"BH_tospawn_bin"); break;
+        case IO_KAPPA: strcpy(buf,"BH_KAPPA"); break;
+#endif
         case IO_UNSPMASS:
             strcpy(buf, "Unspawned_Wind_Mass");
             break;
@@ -4616,7 +4699,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             strcpy(buf, "Unspawned_Jet_Mass");
             break;     
         case IO_CRATE:
+#ifdef OUTPUT_COOLRATE
+            strcpy(buf, "CoolingRateCoefficient");
+#else
             strcpy(buf, "CoolingRate");
+#endif
             break;
         case IO_HRATE:
             strcpy(buf, "HeatingRate");

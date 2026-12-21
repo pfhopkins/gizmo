@@ -511,6 +511,9 @@ integertime get_timestep(int p,		/*!< particle index */
 {
     double ax, ay, az, ac, csnd = 0, dt = All.MaxSizeTimestep, dt_courant = 0, dt_divv = 0;
     integertime ti_step; int k; k=0;
+#ifdef CHO_JET
+    const integertime cho_ti_step_old = P[p].dt_step;
+#endif
 #ifdef TRANSPORT_SUBCYCLE
     if(P[p].Type == 0) {CellP[p].Transport_Dt_Subcycle = MAX_REAL_NUMBER;}
 #endif
@@ -1358,10 +1361,21 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             dt_accr *= DMAX(0.1, All.Sink_accreted_fraction);
 #endif
 #else
+#ifndef CHO_JET
             dt_accr = 0.1 * DMIN(P[p].Sink_Mass, All.MaxMassForParticleSplit) / P[p].Sink_Mdot;
+#else
+            dt_accr = 0.01 * DMIN(P[p].Sink_Mass, All.MaxMassForParticleSplit) / P[p].Sink_Mdot;
+#endif
 #endif
 #ifdef SINGLE_STAR_FB_JETS	    
             dt_accr = DMIN(dt_accr, target_mass_for_wind_spawning(p) / P[p].Sink_Mdot); 
+#endif
+#ifdef CHO_JET
+            double cho_mdot_wind = DMAX(P[p].Sink_Mdot_ROI - P[p].Sink_Mdot, 0.);
+            if(cho_mdot_wind > 0) {
+                double cho_dt_wind = 0.5 * SINK_WIND_SPAWN * target_mass_for_wind_spawning(p) / cho_mdot_wind;
+                dt_accr = DMIN(dt_accr, cho_dt_wind);
+            }
 #endif
         } // if(P[p].Sink_Mdot > 0 && P[p].Sink_Mass > 0)
 #if defined(FIRE_BHS)
@@ -1431,8 +1445,31 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
     } // if(P[p].Type == 5)
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR) /* KYSu: here for de-bugging jet injection model right now */
-    if((P[p].Type==5) || (P[p].Type==0 && P[p].ID==All.SpawnedWindCellID && CellP[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)/* KYSu: here for de-bugging jet injection model right now */
+    if(P[p].Type == 5)
+{
+    if(dt > All.Sink_spawn_injectionradius/All.Sink_outflow_velocity &&
+       All.Sink_spawn_injectionradius > 0 &&
+       All.Sink_outflow_velocity > 0)
+    {
+        dt = All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;
+    }
+}
+
+if(P[p].Type == 0 && P[p].ID == All.SpawnedWindCellID && CellP[p].IniDen < 0)
+{
+    double v_spawn = sqrt(P[p].Vel[0]*P[p].Vel[0] +
+                          P[p].Vel[1]*P[p].Vel[1] +
+                          P[p].Vel[2]*P[p].Vel[2]) / All.cf_atime;
+
+    if(dt > All.Sink_spawn_injectionradius/v_spawn &&
+       All.Sink_spawn_injectionradius > 0 &&
+       v_spawn > 0 &&
+       isfinite(v_spawn))
+    {
+        dt = All.Sink_spawn_injectionradius/v_spawn;
+    }
+}
 #endif
 #endif // SINK_PARTICLES
 
@@ -1526,6 +1563,12 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     double dt_timeline = dt / dilation_fac;
     if(dt_timeline > 0.5 * TIMEBASE * All.Timebase_interval) {dt_timeline = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
     ti_step = (integertime) (dt_timeline / All.Timebase_interval);
+#ifdef CHO_JET
+    if(cho_ti_step_old > 0) {
+        if(P[p].Type == 5 && ti_step > 2 * cho_ti_step_old) ti_step = 2 * cho_ti_step_old;
+        if(P[p].Type == 0 && P[p].ID == All.SpawnedWindCellID && CellP[p].IniDen < 0 && ti_step > cho_ti_step_old) ti_step = cho_ti_step_old;
+    }
+#endif
     /* Floor the step on the integer timeline. This is not the MinSizeTimestep policy: a run that
        has asked for a controlled stop still has to reach the next phase boundary to take it, and a
        zero-length step here would instead abort hard from inside a per-particle loop. */

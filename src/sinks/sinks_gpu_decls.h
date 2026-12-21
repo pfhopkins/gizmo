@@ -42,6 +42,9 @@
 struct sink_env_gpu_out {
     MyFloat Sink_SurroudingGasInternalEnergy;
     MyFloat Mgas_in_Kernel;
+#ifdef CHO_JET
+    MyDouble Gas_CoolingRate_in_Kernel;
+#endif
     MyFloat Mstar_in_Kernel;
     MyFloat Malt_in_Kernel;
     MyFloat Jgas_in_Kernel[3];
@@ -55,7 +58,7 @@ struct sink_env_gpu_out {
 #if defined(SINK_OUTPUT_MOREINFO)
     MyFloat Sfr_in_Kernel;
 #endif
-#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
+#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING) || defined(CHO_JET)
     MyFloat Sink_SurroundingGasVel[3];
 #endif
 #if defined(JET_DIRECTION_FROM_KERNEL_AND_SINK)

@@ -799,10 +799,17 @@ struct global_data_all_processes
     code_units GrackleUnits;
 #endif
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
   double Sink_spawn_injectionradius;
   double B_spawn_pol;
   double B_spawn_tor;
+  double B_spawn_z;
+#endif
+#if defined(CHO_JET) && !defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
+  double Sink_spawn_injectionradius;
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+  double Sink_spin;
 #endif
 #ifdef SINK_WIND_SPAWN_SET_JET_PRECESSION
   double Sink_jet_precess_degree;

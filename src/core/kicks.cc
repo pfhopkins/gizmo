@@ -758,6 +758,18 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #endif
                 CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
             }
+#ifdef END_AT_OVERHEAT
+            double vmax = (END_AT_OVERHEAT) * C_LIGHT_CODE;
+            double v2 = P[i].Vel.norm_sq();
+            double vmax_code = vmax * All.cf_atime;
+            if(v2 > vmax_code * vmax_code) {
+                printf("Likely weird velocity happened at time=%.17g ,time=%lld, ID=%llu, childID=%llu, hsml=%g, density=%g, position=(%5.4f,%5.4f,%5.4f),vel=(%g,%g,%g), internal energy=%g\n",
+                       All.Time, (long long)All.Ti_Current, (unsigned long long)P[i].ID,
+                       (unsigned long long)P[i].ID_child_number, P[i].KernelRadius, CellP[i].Density,
+                       P[i].Pos[0], P[i].Pos[1], P[i].Pos[2], P[i].Vel[0], P[i].Vel[1], P[i].Vel[2], CellP[i].InternalEnergy);
+                endrun(55552);
+            }
+#endif
         }
         
         /* set the momentum shift so we know how to move the tree! */

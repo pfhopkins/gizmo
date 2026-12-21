@@ -783,16 +783,18 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
             CellP[i].recent_refinement_flag = 0;
         }
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
         if (P[i].Type == 0) {
             if (P[i].ID == host_all->SpawnedWindCellID && CellP[i].IniDen < 0) {
                 CellP[i].IniDen = CellP[i].Density;
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z
                 const MyFloat scale = (MyFloat)(
                     (host_all->UnitMagneticField_in_gauss / UNIT_B_IN_GAUSS)
                     * ((double)P[i].Mass / (host_all->cf_a2inv * (double)CellP[i].Density)));
                 CellP[i].BPred[0] = CellP[i].B[0] = CellP[i].IniB[0] * scale;
                 CellP[i].BPred[1] = CellP[i].B[1] = CellP[i].IniB[1] * scale;
                 CellP[i].BPred[2] = CellP[i].B[2] = CellP[i].IniB[2] * scale;
+#endif
             }
         }
 #endif
