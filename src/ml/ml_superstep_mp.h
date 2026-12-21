@@ -300,11 +300,12 @@ static inline double discrete_com_work(const double v_com_pre[3], const double d
 
 static inline bool project_gas_energy_slack(double *u_arr, const double *m_arr, const uint8_t *is_gas,
                                             int n_local, double dE_res, double u_min,
-                                            double E0_scale, MPI_Comm comm)
+                                            double E0_scale, MPI_Comm comm,
+                                            const double *pos_weights = nullptr)
 {
     /* Reject any non-finite raw u BEFORE floor or projection! */
     int loc_fin = (std::isfinite(dE_res) && std::isfinite(u_min) && std::isfinite(E0_scale)) ? 1 : 0;
-    double loc_slack = 0.0, loc_mgas = 0.0;
+    double loc_slack = 0.0, loc_mgas = 0.0, loc_wpos = 0.0;
     const double u_safe_floor = 1.05 * u_min;
     for(int k = 0; loc_fin && k < n_local; k++) {
         if(!is_gas[k]) {continue;}
@@ -316,15 +317,19 @@ static inline bool project_gas_energy_slack(double *u_arr, const double *m_arr, 
         if(u_arr[k] > u_safe_floor) {
             loc_slack += m_arr[k] * (u_arr[k] - u_safe_floor);
         }
+        if(pos_weights && std::isfinite(pos_weights[k]) && pos_weights[k] > 0.0) {
+            loc_wpos += pos_weights[k];
+        }
     }
     int glob_fin = 0;
     MPI_Allreduce(&loc_fin, &glob_fin, 1, MPI_INT, MPI_LAND, comm);
     if(!glob_fin) {return false;}
 
-    double loc_s[2] = {loc_slack, loc_mgas}, glob_s[2] = {0.0, 0.0};
-    MPI_Allreduce(loc_s, glob_s, 2, MPI_DOUBLE, MPI_SUM, comm);
+    double loc_s[3] = {loc_slack, loc_mgas, loc_wpos}, glob_s[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_s, glob_s, 3, MPI_DOUBLE, MPI_SUM, comm);
     const double S_tot = glob_s[0];
     const double M_gas = glob_s[1];
+    const double W_pos = glob_s[2];
 
     if(fabs(dE_res) / (fabs(E0_scale) + 1.0e-30) > 0.02) {return false;}
     if(fabs(dE_res) <= 1.0e-30) {return true;}
@@ -339,10 +344,18 @@ static inline bool project_gas_energy_slack(double *u_arr, const double *m_arr, 
         }
     } else {
         if(!(M_gas > 0.0)) {return false;}
-        const double du_add = dE_res / M_gas;
-        for(int k = 0; k < n_local; k++) {
-            if(!is_gas[k]) {continue;}
-            u_arr[k] += du_add;
+        if(pos_weights && W_pos > 1.0e-30) {
+            for(int k = 0; k < n_local; k++) {
+                if(!is_gas[k]) {continue;}
+                const double wk = (std::isfinite(pos_weights[k]) && pos_weights[k] > 0.0) ? pos_weights[k] : 0.0;
+                if(wk > 0.0) {u_arr[k] += (dE_res * (wk / W_pos)) / m_arr[k];}
+            }
+        } else {
+            const double du_add = dE_res / M_gas;
+            for(int k = 0; k < n_local; k++) {
+                if(!is_gas[k]) {continue;}
+                u_arr[k] += du_add;
+            }
         }
     }
     return true;
@@ -508,7 +521,18 @@ static inline bool project_collective_conservation_core(
         }
         return false;
     }
-    const bool ok_slack = project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm);
+    std::vector<double> heat_w((size_t)std::max(0, n_local), 0.0);
+    if(dE_res > 0.0) {
+        for(int k = 0; k < n_local; k++) {
+            if(!is_gas[k]) {continue;}
+            const double em0 = 0.5 * (v0[k][0]*v0[k][0] + v0[k][1]*v0[k][1] + v0[k][2]*v0[k][2]) + w0_grav[k];
+            const double em1 = 0.5 * (v1[k][0]*v1[k][0] + v1[k][1]*v1[k][1] + v1[k][2]*v1[k][2]) + w1_grav[k];
+            if(em0 > em1) {heat_w[(size_t)k] = m_arr[k] * (em0 - em1);}
+        }
+    }
+    const bool ok_slack = project_gas_energy_slack(
+        u1, m_arr, is_gas, n_local, dE_res, u_min, E0_abs, comm,
+        (dE_res > 0.0 && !heat_w.empty()) ? heat_w.data() : nullptr);
     if(!ok_slack && rank_diag == 0) {
         printf("ML_SS_PROJ_FAIL reason=slack dE_res=%.4e E0=%.4e T0=%.4e W0=%.4e U0=%.4e T1=%.4e W1=%.4e U1=%.4e Qc=%.4e Ew=%.4e u_min=%.4e\n",
                dE_res, E0, glob_e[0], glob_e[1], glob_e[2], glob_e[3], glob_e[4], glob_e[5], glob_e[6], e_work_target, u_min);
@@ -900,6 +924,13 @@ static inline bool self_test_all(MPI_Comm comm)
             if(project_collective_conservation_core(
                    2, m_c, g_c, bh_c, x_sgn, v_sgn0, u_sgn0, w_sgn, x_sgn, v_sgn1, u_sgn1, w_sgn, duc_z2,
                    z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.01, comm)) {ok = 0;}
+
+            /* Local mechanical-heat-weighted positive energy closure: cold outer cell with dE_mech==0
+             * receives zero unphysical heat dump while inner cell releasing mechanical energy absorbs it! */
+            double u_loc[2] = {0.5, 0.01};
+            const double w_loc[2] = {0.02, 0.0};
+            if(!project_gas_energy_slack(u_loc, m_c, g_c, 2, 0.02 * (double)n_ranks, 0.001, 10.0 * (double)n_ranks, comm, w_loc)) {ok = 0;}
+            if(fabs(u_loc[0] - 0.52) > 1.0e-13 || fabs(u_loc[1] - 0.01) > 1.0e-15) {ok = 0;}
         }
     }
 

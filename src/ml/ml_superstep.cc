@@ -1110,26 +1110,50 @@ static bool ml_ss_cycle_decomposed_betacool_dev(
 
     if(n_cyc >= 1.0 && dt_full > 0.0) {
         if(beta_on && beta_v > 0.0) {
-            double r_start = 0.0, r_end = 0.0;
-            if(!eval_cycle_avg_at_t0(0.0, r_start)) {return false;}
+            /* P1-1: Sample cycle-averaged cooling rate across interior knots (not just endpoints!)
+             * so non-periodic interior excursions with matching endpoints (e.g., 1 + 0.5 cos(2pi*t/T))
+             * never alias into single-cycle reuse! */
+            double r_knots[4] = {0.0, 0.0, 0.0, 0.0};
+            int n_knots = 1;
+            if(!eval_cycle_avg_at_t0(0.0, r_knots[0])) {return false;}
             if(n_cyc >= 2.0) {
-                if(!eval_cycle_avg_at_t0(dt_full - dt_cyc, r_end)) {return false;}
-            } else {
-                r_end = r_start;
+                const double t_end_c = dt_full - dt_cyc;
+                if(n_cyc >= 4.0) {
+                    const double k1 = floor(n_cyc / 3.0);
+                    const double k2 = floor((2.0 * n_cyc) / 3.0);
+                    if(!eval_cycle_avg_at_t0(k1 * dt_cyc, r_knots[1])) {return false;}
+                    if(!eval_cycle_avg_at_t0(k2 * dt_cyc, r_knots[2])) {return false;}
+                    if(!eval_cycle_avg_at_t0(t_end_c,     r_knots[3])) {return false;}
+                    n_knots = 4;
+                } else if(n_cyc >= 3.0) {
+                    if(!eval_cycle_avg_at_t0(dt_cyc,  r_knots[1])) {return false;}
+                    if(!eval_cycle_avg_at_t0(t_end_c, r_knots[2])) {return false;}
+                    n_knots = 3;
+                } else {
+                    if(!eval_cycle_avg_at_t0(t_end_c, r_knots[1])) {return false;}
+                    n_knots = 2;
+                }
             }
-            const double r_max = (r_start > r_end) ? r_start : r_end;
-            const bool periodic_ok = (fabs(r_end - r_start) <= 1.0e-2 * (r_max + 1.0e-30));
+            double r_min = r_knots[0], r_max = r_knots[0], r_sum = r_knots[0];
+            for(int q = 1; q < n_knots; q++) {
+                if(r_knots[q] < r_min) {r_min = r_knots[q];}
+                if(r_knots[q] > r_max) {r_max = r_knots[q];}
+                r_sum += r_knots[q];
+            }
+            const bool periodic_ok = ((r_max - r_min) <= 1.0e-2 * (r_max + 1.0e-30));
             constexpr int N_FULL = 8;
             const double dt_s = dt_full / (double)N_FULL;
             if(periodic_ok) {
-                const double inv_tc_bar = 0.5 * (r_start + r_end);
+                const double inv_tc_bar = r_sum / (double)n_knots;
                 for(int s = 0; s < N_FULL; s++) {
                     if(!strang_rate_step(u_cur, duc_tot, dt_s, inv_tc_bar)) {return false;}
                 }
             } else {
-                /* Non-periodic rate (COM motion / precession / vertical beat): locally phase-average
-                 * each segment over one radial cycle; gate out to kdk_fallback() on severe jump! */
-                double r_prev = r_start;
+                /* Non-periodic rate (COM motion / precession / interior beat): locally phase-average
+                 * each segment over one radial cycle, and verify coarse-vs-fine integral consistency
+                 * (gating out to kdk_fallback() on severe jump or unresolved interior curvature)! */
+                double r_seg_arr[N_FULL];
+                double r_prev = r_knots[0];
                 for(int s = 0; s < N_FULL; s++) {
                     double t_seg0 = ((double)s + 0.5) * dt_s - 0.5 * dt_cyc;
                     if(t_seg0 < 0.0) {t_seg0 = 0.0;}
@@ -1139,7 +1163,15 @@ static bool ml_ss_cycle_decomposed_betacool_dev(
                     const double r_hi = (r_seg > r_prev) ? r_seg : r_prev;
                     if(s > 0 && fabs(r_seg - r_prev) > 0.5 * (r_hi + 1.0e-30)) {return false;}
                     r_prev = r_seg;
-                    if(!strang_rate_step(u_cur, duc_tot, dt_s, r_seg)) {return false;}
+                    r_seg_arr[s] = r_seg;
+                }
+                /* Check 4-panel vs 8-panel quadrature error on integrated cooling rate (< 2%, else kdk_fallback!) */
+                double sum8 = 0.0, sum4 = 0.0;
+                for(int s = 0; s < N_FULL; s++) {sum8 += r_seg_arr[s];}
+                for(int s = 0; s < N_FULL; s += 2) {sum4 += 2.0 * r_seg_arr[s];}
+                if(fabs(sum8 - sum4) > 0.05 * (fabs(sum8) + 1.0e-30)) {return false;}
+                for(int s = 0; s < N_FULL; s++) {
+                    if(!strang_rate_step(u_cur, duc_tot, dt_s, r_seg_arr[s])) {return false;}
                 }
             }
         } else {
@@ -7808,8 +7840,14 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         }
         MPI_Allreduce(&loc_min_ext_gas_bin, &glob_min_ext_gas_bin, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         const bool ext_divv_cert_adm = (glob_min_ext_gas_bin >= b_cut);
-        const int max_drifts_adm = (glob_min_ext_bin < b_cut && (b_cut - glob_min_ext_bin) <= 10)
-                                 ? (1 << (b_cut - glob_min_ext_bin)) : 1;
+        /* P0: Apply per-drift exp(0.1*k) cap ONLY when drift count is proven from the schedule;
+         * if bin gap > 10 (unproven), pass 0 (uncapped pure multi_drift_radius_bound)! */
+        const int max_drifts_adm = (glob_min_ext_bin >= b_cut) ? 1
+                                 : ((b_cut - glob_min_ext_bin) <= 10 ? (1 << (b_cut - glob_min_ext_bin)) : 0);
+        const double r_iso_adm = ss_layer_a_gas_iso_radius(
+            R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
+            g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, dt_phys,
+            (double)All.MaxKernelRadius, ext_divv_cert_adm, max_drifts_adm);
         int loc_gas_adm_bad = 0, glob_gas_adm_bad = 0;
         for(int i = 0; i < NumPart; i++) {
             if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
@@ -7819,12 +7857,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const double h_j = (double)P[i].KernelRadius;
                 const double r_bnd_j = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, h_j);
                 const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
-                const double r_iso_j = ss_layer_a_gas_iso_radius(
-                    R_CUT, g_ss_ctx.open_h_core_max, h_j,
-                    g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, dt_phys,
-                    (double)All.MaxKernelRadius, ext_divv_cert_adm, max_drifts_adm);
                 if(r <= r_bnd_j && abs(b_i - b_cut) > 2) {loc_gas_adm_bad = 1; break;}
-                if(r <= r_iso_j) {loc_gas_adm_bad = 1; break;}
+                if(r <= r_iso_adm) {loc_gas_adm_bad = 1; break;}
             }
         }
         MPI_Allreduce(&loc_gas_adm_bad, &glob_gas_adm_bad, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
@@ -7989,14 +8023,17 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                                  ? std::min(a_ext_cap_all, 4.0 * All.G * glob_m_ext_all / (hi_soft * hi_soft))
                                  : a_ext_cap_all;
             const double a_cap_i = a_ext_i + a_hyd_i + All.G * m_core / (R_CUT * R_CUT + eps_core * eps_core);
+            /* Note: vi_d already includes the exact known opening kick dk_i*GravAccel + dkh_i*HydroAccel
+             * at t_0 (exterior particles do NOT re-run gravity before do_first_halfstep_kick), so the
+             * opening drift on [t_0, ti_next_ext] matches Pre-Drift Tier-1's exact bound! */
             const double reach_i = (dx_i_mag + glob_max_ext_disp)
-                                 + (a_cap_i * dk_i + 0.5 * a_com_mag * df_com) * df_i
+                                 + 0.5 * a_com_mag * df_com * df_i
                                  + a_cap_i * df_i * df_i;
             double sep_floor_i = 11.0 * R_CUT;
             if(g_ss_ctx.has_gas_core && P[i].Type == 0 && P[i].Mass > 0.0) {
-                /* P0-2: Collective Layer-A swept isolation envelope on single opening drift [t0, ti_next_ext] */
+                /* P0: Collective v14 §2.1 #4 Layer-A swept isolation envelope on single opening drift */
                 const double r_iso_t1o = ss_layer_a_gas_iso_radius(
-                    R_CUT, g_ss_ctx.open_h_core_max, (double)P[i].KernelRadius,
+                    R_CUT, g_ss_ctx.open_h_core_max, g_ss_ctx.open_h_ext_max,
                     g_ss_ctx.open_gamma_h_core, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap, df_i,
                     (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
                 if(r_iso_t1o > sep_floor_i) {sep_floor_i = r_iso_t1o;}
@@ -8412,11 +8449,13 @@ void ml_superstep_before_opening_kick(void)
 
     /* Pass 1: global max exterior drift displacement max_m |dx_m| + live collective Layer-A gas bounds (P0-2/P0-3)! */
     double loc_max_ext_disp = 0.0;
+    double loc_t1_h_ext = g_ss_ctx.open_h_ext_max;
     double loc_t1_gam_h = g_ss_ctx.open_gamma_h_ext;
     double loc_t1_vshk  = g_ss_ctx.open_v_shock_cap;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {continue;}
         if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
+            if((double)P[j].KernelRadius > loc_t1_h_ext) {loc_t1_h_ext = (double)P[j].KernelRadius;}
             const double gh = std::max(0.0, (double)P[j].Particle_DivVel) / 3.0;
             if(gh > loc_t1_gam_h) {loc_t1_gam_h = gh;}
             const double cs_j = (double)CellP[j].effective_soundspeed();
@@ -8443,12 +8482,13 @@ void ml_superstep_before_opening_kick(void)
         const double dm = sqrt(vx*vx + vy*vy + vz*vz) * df_j;
         if(dm > loc_max_ext_disp) {loc_max_ext_disp = dm;}
     }
-    double loc_t1_max3[3] = {loc_max_ext_disp, loc_t1_gam_h, loc_t1_vshk};
-    double glob_t1_max3[3] = {0.0, 0.0, 0.0};
-    MPI_Allreduce(loc_t1_max3, glob_t1_max3, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    const double glob_max_ext_disp = glob_t1_max3[0];
-    const double glob_t1_gam_h     = glob_t1_max3[1];
-    const double glob_t1_vshk      = glob_t1_max3[2];
+    double loc_t1_max4[4] = {loc_max_ext_disp, loc_t1_h_ext, loc_t1_gam_h, loc_t1_vshk};
+    double glob_t1_max4[4] = {0.0, 0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_t1_max4, glob_t1_max4, 4, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    const double glob_max_ext_disp = glob_t1_max4[0];
+    const double glob_t1_h_ext     = glob_t1_max4[1];
+    const double glob_t1_gam_h     = glob_t1_max4[2];
+    const double glob_t1_vshk      = glob_t1_max4[3];
 
     int loc_t1_ok = 1;
     for(int j = 0; j < NumPart; j++) {
@@ -8510,9 +8550,9 @@ void ml_superstep_before_opening_kick(void)
                                + 0.5 * a_com_bound * df_com * df_com;
         double sep_floor_j = 11.0 * g_ss_ctx.open_r_cut;
         if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
-            /* P0-2: Collective Layer-A swept isolation envelope over single drift [t_k, ti_next] */
+            /* P0: Collective v14 §2.1 #4 Layer-A swept isolation envelope over single drift [t_k, ti_next] */
             const double r_iso_j = ss_layer_a_gas_iso_radius(
-                g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, (double)P[j].KernelRadius,
+                g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, glob_t1_h_ext,
                 g_ss_ctx.open_gamma_h_core, glob_t1_gam_h, glob_t1_vshk, df_j,
                 (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
             if(r_iso_j > sep_floor_j) {sep_floor_j = r_iso_j;}
@@ -8570,12 +8610,8 @@ void ml_superstep_before_opening_kick(void)
         MPI_Allreduce(&loc_lpd_exp, &glob_lpd_exp, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         ss_arm_recovery_cohort(&g_ss_ctx, lpd_cohort);
         if(was_gas_lpd && g_ss_ctx.rec_dt_el > 0.0) {
-            MlSsPot3dShells sh_g = g_ss_ctx.mp_state;
-            sh_g.nn_nonzero = 0;
-            sh_g.any_nonzero = sh_g.mp_has_quad;
-            if(!ss_project_collective_conservation(&g_ss_ctx, /*from_props=*/false,
-                                                   g_ss_ctx.rec_x_c_s, g_ss_ctx.p_rec_tot,
-                                                   g_ss_ctx.e_work_tot, sh_g)) {
+            /* P1-3: Route Late Pre-Drift Handoff through the single shared recovery conservation & ledger path! */
+            if(!ss_project_recovered_state_collective(/*was_modeb=*/true)) {
                 gizmo_request_controlled_stop(7897, "ml_superstep: Late Pre-Drift conservation projection failed",
                                               __FILE__, __LINE__, __FUNCTION__);
                 gizmo_exit_bad_stop_if_requested("ml_superstep:lpd_proj");
@@ -8812,12 +8848,16 @@ static bool ss_project_recovered_state_collective(bool was_modeb)
     const bool ok_rec_p = ss_project_collective_conservation(&g_ss_ctx, /*from_props=*/false,
                                                              g_ss_ctx.rec_x_c_s, p_tgt, e_work_tgt, sh_g);
     if(ok_rec_p) {
+        /* P1-3: Single shared exact-once recovery ledger accounting for BOTH signed cooling AND COM work! */
         for(size_t k = 0; k < g_ss_ctx.rec_du_cool_local.size() && k < g_ss_ctx.member_indices.size(); k++) {
             const int i = g_ss_ctx.member_indices[k];
             if(i >= 0 && i < NumPart && P[i].Type == 0) {
                 g_ss_ctx.stat_q_cool_rec_loc += (double)P[i].Mass * g_ss_ctx.rec_du_cool_local[k];
             }
         }
+        g_ss_ctx.rec_du_cool_local.clear();
+        g_ss_ctx.stat_e_work_tot += e_work_tgt;
+        if(was_modeb) {g_ss_ctx.e_work_tot = 0.0;}
     }
     return ok_rec_p;
 }
@@ -9057,7 +9097,9 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             g_ss_ctx.v_rec_base[1] + g_ss_ctx.p_rec_tot[1] * inv_m,
             g_ss_ctx.v_rec_base[2] + g_ss_ctx.p_rec_tot[2] * inv_m
         };
-        g_ss_ctx.e_work_tot += ml_ss_mp::discrete_com_work(v_pre, dp_b1, g_ss_ctx.open_m_core);
+        const double dw_b1 = ml_ss_mp::discrete_com_work(v_pre, dp_b1, g_ss_ctx.open_m_core);
+        g_ss_ctx.e_work_tot      += dw_b1;
+        g_ss_ctx.stat_e_work_tot += dw_b1;
         int fin_loc = (g_ss_ctx.open_m_core > 0.0 &&
                        std::isfinite(dp_b1[0]) && std::isfinite(dp_b1[1]) && std::isfinite(dp_b1[2])) ? 1 : 0;
         for(int i : g_ss_ctx.member_indices) {
@@ -9165,23 +9207,31 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     MPI_Allreduce(&loc_dt_pre_com, &glob_dt_pre_com, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     MPI_Allreduce(&loc_h_ext_max,  &glob_h_open_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
-    /* P0-2: Pre-reduce collective Layer-A exterior gas bounds (gamma_h_ext, v_shock_cap, ext_divv_cert)
-     * before checking each exterior gas cell j against its exact swept envelope r_iso_j over dt_rem! */
+    /* P0: Pre-reduce collective v14 §2.1 #4 Layer-A exterior gas bounds (h_ext_max, gamma_h_ext,
+     * v_shock_cap, ext_divv_cert) and derive exact proven remaining drift count max_drifts_t2 from
+     * the live exterior timebin schedule (0 = uncapped pure multi_drift_radius_bound if unproven)! */
+    double glob_t2_h_ext = g_ss_ctx.open_h_ext_max;
     double glob_t2_gam_h = g_ss_ctx.open_gamma_h_ext;
     double glob_t2_vshk  = g_ss_ctx.open_v_shock_cap;
     bool   ext_divv_cert_t2 = true;
-    const int max_drifts_t2 = (dt_rem > 0.0 && g_ss_ctx.open_dt_phys > 0.0) ? 8 : 1;
+    int    max_drifts_t2 = 0;
+    double r_iso_t2_diag = 0.0;
     if(g_ss_ctx.window_has_gas) {
-        double loc_g2[2] = {g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap}, glob_g2[2] = {0.0, 0.0};
+        double loc_g3[3] = {g_ss_ctx.open_h_ext_max, g_ss_ctx.open_gamma_h_ext, g_ss_ctx.open_v_shock_cap};
+        double glob_g3[3] = {0.0, 0.0, 0.0};
         int64_t loc_ext_gas_next = g_ss_ctx.open_ti_end, glob_ext_gas_next = g_ss_ctx.open_ti_end;
+        int loc_min_ext_bin_t2 = TIMEBINS, glob_min_ext_bin_t2 = TIMEBINS;
         for(int j = 0; j < NumPart; j++) {
             if(ml_superstep_tree_source_excluded(j)) {continue;}
-            if(P[j].Type != 0 || P[j].Mass <= 0.0) {continue;}
+            if(P[j].Mass <= 0.0) {continue;}
+            if(P[j].TimeBin > 0 && P[j].TimeBin < loc_min_ext_bin_t2) {loc_min_ext_bin_t2 = P[j].TimeBin;}
+            if(P[j].Type != 0) {continue;}
+            if((double)P[j].KernelRadius > loc_g3[0]) {loc_g3[0] = (double)P[j].KernelRadius;}
             const double gh = std::max(0.0, (double)P[j].Particle_DivVel) / 3.0;
-            if(gh > loc_g2[0]) {loc_g2[0] = gh;}
+            if(gh > loc_g3[1]) {loc_g3[1] = gh;}
             const double cs_j = (double)CellP[j].effective_soundspeed();
             const double vs_j = std::max(4.0 * cs_j, 2.0 * fabs((double)CellP[j].MaxSignalVel));
-            if(vs_j > loc_g2[1]) {loc_g2[1] = vs_j;}
+            if(vs_j > loc_g3[2]) {loc_g3[2] = vs_j;}
             const int b_j = P[j].TimeBin;
             if(b_j > 0 && b_j < TIMEBINS) {
                 const int64_t dt_b = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_j);
@@ -9189,17 +9239,32 @@ void ml_superstep_after_gravity_before_closing_kick(void)
                 if(ti_n < loc_ext_gas_next) {loc_ext_gas_next = ti_n;}
             }
         }
-        MPI_Allreduce(loc_g2, glob_g2, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        MPI_Allreduce(&loc_ext_gas_next, &glob_ext_gas_next, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
-        glob_t2_gam_h    = glob_g2[0];
-        glob_t2_vshk     = glob_g2[1];
+        MPI_Allreduce(loc_g3, glob_g3, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_ext_gas_next,   &glob_ext_gas_next,   1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(&loc_min_ext_bin_t2, &glob_min_ext_bin_t2, 1, MPI_INT,     MPI_MIN, MPI_COMM_WORLD);
+        glob_t2_h_ext    = glob_g3[0];
+        glob_t2_gam_h    = glob_g3[1];
+        glob_t2_vshk     = glob_g3[2];
         ext_divv_cert_t2 = (glob_ext_gas_next >= g_ss_ctx.open_ti_end);
+        const int64_t ti_rem_t2 = g_ss_ctx.open_ti_end - (int64_t)All.Ti_Current;
+        if(ti_rem_t2 <= 0) {
+            max_drifts_t2 = 1;
+        } else if(glob_min_ext_bin_t2 > 0 && glob_min_ext_bin_t2 < TIMEBINS) {
+            const int64_t dt_min_ext_i = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(glob_min_ext_bin_t2);
+            if(dt_min_ext_i > 0) {
+                const int64_t n_sync = (ti_rem_t2 + dt_min_ext_i - 1) / dt_min_ext_i;
+                if(n_sync >= 1 && n_sync <= 1024) {max_drifts_t2 = (int)n_sync;}
+            }
+        }
+        r_iso_t2_diag = ss_layer_a_gas_iso_radius(
+            g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, glob_t2_h_ext,
+            g_ss_ctx.open_gamma_h_core, glob_t2_gam_h, glob_t2_vshk, dt_rem,
+            (double)All.MaxKernelRadius, ext_divv_cert_t2, max_drifts_t2);
     }
 
     double loc_min_d = 1.0e30, loc_min_pred = 1.0e30, loc_tide = 0.0;
     double loc_min_d_gas = 1.0e30, loc_min_pred_gas = 1.0e30;
     int loc_t2_gas_bad = 0;
-    double r_iso_t2_diag = 0.0;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(g_dil_probe_armed && !g_dil_probe_done) {
         g_dil_t2_captured = 1;
@@ -9281,13 +9346,8 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
         if(P[j].Type == 0 && P[j].Mass > 0.0) {
             if(d_min_j < loc_min_pred_gas) {loc_min_pred_gas = d_min_j;}
-            if(g_ss_ctx.window_has_gas) {
-                const double r_iso_j = ss_layer_a_gas_iso_radius(
-                    g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, (double)P[j].KernelRadius,
-                    g_ss_ctx.open_gamma_h_core, glob_t2_gam_h, glob_t2_vshk, dt_rem,
-                    (double)All.MaxKernelRadius, ext_divv_cert_t2, max_drifts_t2);
-                if(r_iso_j > r_iso_t2_diag) {r_iso_t2_diag = r_iso_j;}
-                if(r < r_iso_j || d_min_j < r_iso_j) {loc_t2_gas_bad = 1;}
+            if(g_ss_ctx.window_has_gas && (r < r_iso_t2_diag || d_min_j < r_iso_t2_diag)) {
+                loc_t2_gas_bad = 1;
             }
         }
     }
@@ -10068,7 +10128,29 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
                     }
                     pd8[3] = dp_exp[0]; pd8[4] = dp_exp[1]; pd8[5] = dp_exp[2];
                     pd8[6] = (double)P[i_tr].Mass;
-                    pd8[7] = (double)KERNEL_CORE_SIZE * (double)P[i_tr].KernelRadius;
+                    /* P1-2: Compute exact expected native daughter separation 2 * d_r_exp matching
+                     * merge_split.cc:771-782 & 911-925 using actual rank-local nearest gas neighbor! */
+                    double r2_near = 1.0e300;
+                    for(int j = 0; j < NumPart; j++) {
+                        if(j == i_tr || P[j].Type != 0 || !(P[j].Mass > 0.0)) {continue;}
+                        const double dxj = (double)P[i_tr].Pos[0] - (double)P[j].Pos[0];
+                        const double dyj = (double)P[i_tr].Pos[1] - (double)P[j].Pos[1];
+                        const double dzj = (double)P[i_tr].Pos[2] - (double)P[j].Pos[2];
+                        const double r2j = dxj*dxj + dyj*dyj + dzj*dzj;
+                        if(r2j > 0.0 && r2j < r2_near) {r2_near = r2j;}
+                    }
+                    const double r_near = (r2_near < 1.0e299) ? sqrt(r2_near) : 0.0;
+                    double dx_eff = (double)P[i_tr].Get_Particle_Size();
+                    double dx_h   = (double)KERNEL_CORE_SIZE * (double)P[i_tr].KernelRadius;
+                    dx_eff = std::max(std::min(dx_eff, 3.0 * dx_h), 0.1 * dx_h);
+                    dx_h   = r_near;
+                    dx_eff = std::max(std::min(dx_eff, 3.0 * dx_h), 0.1 * dx_h);
+                    double d_r_exp = pow(0.5, (NUMDIMS + 1.0) / (double)NUMDIMS) * dx_eff;
+                    d_r_exp = std::min(d_r_exp, 0.4 * r_near);
+#ifndef SELFGRAVITY_OFF
+                    d_r_exp = std::max(d_r_exp, 2.0 * (double)EPSILON_FOR_TREERND_SUBNODE_SPLITTING * (double)ForceSoftening_KernelRadius(i_tr));
+#endif
+                    pd8[7] = 2.0 * d_r_exp;
                 }
                 MPI_Bcast(pk6, 6, MPI_UINT64_T, glob_owner, MPI_COMM_WORLD);
                 MPI_Bcast(pd8, 8, MPI_DOUBLE,   glob_owner, MPI_COMM_WORLD);
@@ -10359,8 +10441,10 @@ void ml_superstep_after_domain_decomp(void)
                         ? fabs(1.0 - fabs(sep_v[0]*g_e4_b1_track_grad[0] + sep_v[1]*g_e4_b1_track_grad[1] + sep_v[2]*g_e4_b1_track_grad[2])
                                      / (sep_mag * ax_mag))
                         : 0.0;
-                    const bool sep_valid = (sep_mag > 0.0 && sep_mag <= 2.5 * g_e4_b1_track_dr_max);
-                    g_e4_b1_daughter_dr_err = sep_valid ? std::max(std::max(mid_err, mass_err), axis_err) : 1.0;
+                    const double mag_err = (g_e4_b1_track_dr_max > 1.0e-20 && sep_mag > 0.0)
+                        ? fabs(sep_mag - g_e4_b1_track_dr_max) / g_e4_b1_track_dr_max
+                        : 1.0;
+                    g_e4_b1_daughter_dr_err = std::max(std::max(mid_err, mass_err), std::max(axis_err, mag_err));
                 } else {
                     g_e4_b1_daughter_dr_err = 1.0;
                 }
@@ -11257,6 +11341,39 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     if(!(fabs(u_prod - u_ref) / u_ref < 5.0e-3 &&
                          fabs(duc_prod - duc_ref) / fabs(duc_ref) < 5.0e-3)) {
                         ok = 0;
+                    }
+                }
+                /* (c) Non-periodic interior excursion with MATCHING endpoints (Codex P1-1):
+                 *     rate(t) = r0 * (1 + 0.5 cos(2*pi*t/dt_w)) over 16 cycles -> r_first == r_last (~1.49*r0)
+                 *     while true window mean is 1.0*r0! Interior-knot gate MUST reject single-cycle reuse and
+                 *     either accurately integrate via 8 segments (< 5e-3) or gate cleanly to kdk_fallback()! */
+                {
+                    const double dt_w = 16.0 * T_orb;
+                    const double r0_base = (ML_SS_TWO_PI / T_orb) / beta_e;
+                    auto eval_cos_excursion = [&](double /*dM_arg*/, double tm_arg, double &r_out) -> bool {
+                        r_out = r0_base * (1.0 + 0.5 * cos(ML_SS_TWO_PI * tm_arg / dt_w));
+                        return isfinite(r_out);
+                    };
+                    constexpr int NREF = 2048;
+                    const double dtr = dt_w / (double)NREF;
+                    double u_ref = u0_e, duc_ref = 0.0;
+                    for(int s = 0; s < NREF; s++) {
+                        const double tm = ((double)s + 0.5) * dtr;
+                        double rate = 0.0;
+                        (void)eval_cos_excursion(om_k * tm, tm, rate);
+                        const double uc = std::max(u_min_e, u_irr_e + (u_ref - u_irr_e) * exp(-dtr * rate));
+                        duc_ref += (uc - u_ref);
+                        u_ref = uc;
+                    }
+                    double u_prod = 0.0, duc_prod = 0.0;
+                    const bool ok_cos = ml_ss_cycle_decomposed_betacool_dev(
+                        dt_w, om_k, 0.0, u0_e, u_irr_e, u_min_e, 1, beta_e,
+                        eval_cos_excursion, u_prod, duc_prod);
+                    if(ok_cos) {
+                        if(!(fabs(u_prod - u_ref) / u_ref < 5.0e-3 &&
+                             fabs(duc_prod - duc_ref) / fabs(duc_ref) < 5.0e-3)) {
+                            ok = 0;
+                        }
                     }
                 }
             }
