@@ -4158,12 +4158,12 @@ void ml_superstep_clear_closing_suppression(void)
         MPI_Allreduce(&g_e2rb_supp_mismatch,     &glob_mm,            1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         const int ok_rb = (glob_nc == g_e2rb_expected_total_core && glob_nc > 0 && glob_ne > 0 &&
                            glob_mm == 0 && glob_core_dv == 0.0 && glob_ext_err < 1.0e-12 &&
-                           glob_masked_chg > 1.0e-6 && glob_unmasked_diff < 1.0e-10 &&
+                           glob_masked_chg > 1.0e-6 && glob_unmasked_diff < 1.0e-12 &&
                            !ml_superstep_is_modeb_active() &&
                            g_ss_ctx.has_closing_supp == 0 && g_ss_ctx.has_closing_supp_global == 0) ? 1 : 0;
         if(ThisTask == 0) {
             printf("ML_SS_E2_PREKICK_RB_LIVE ok=%d n_core=%lld/%lld supp_mismatch=%lld max_core_dv=%.3e "
-                   "n_ext=%lld max_ext_err=%.3e max_masked_chg=%.3e max_unmasked_diff=%.3e\n",
+                   "n_ext=%lld max_ext_err=%.3e max_masked_chg=%.3e max_unmasked_rel=%.3e\n",
                    ok_rb, glob_nc, g_e2rb_expected_total_core, glob_mm, glob_core_dv,
                    glob_ne, glob_ext_err, glob_masked_chg, glob_unmasked_diff);
             fflush(stdout);
@@ -5210,8 +5210,9 @@ void ml_superstep_after_gravity_before_closing_kick(void)
                 for(size_t k = 0; k < ActiveParticleList.size(); k++) {
                     const int i = ActiveParticleList[k];
                     for(int d = 0; d < 3; d++) {
-                        const double df = fabs((double)P[i].GravAccel[d] - acc_from_rb[3u * k + (size_t)d]);
-                        if(df > g_e2rb_max_unmasked_diff) {g_e2rb_max_unmasked_diff = df;}
+                        const double ref = acc_from_rb[3u * k + (size_t)d];
+                        const double rel = fabs((double)P[i].GravAccel[d] - ref) / (1.0 + fabs(ref));
+                        if(rel > g_e2rb_max_unmasked_diff) {g_e2rb_max_unmasked_diff = rel;}
                     }
                 }
 
