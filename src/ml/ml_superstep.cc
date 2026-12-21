@@ -4665,7 +4665,7 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
             for(size_t j = 0; j < ig.size(); j++) {g2v[j] = ig[j] * ig[j];}
             const size_t imid = g2v.size() / 2u;
             std::nth_element(g2v.begin(), g2v.begin() + (ptrdiff_t)imid, g2v.end());
-            g2_floor_core = std::max(1.0e-30, 0.02 * g2v[imid]);
+            g2_floor_core = std::max(1.0e-30, 1.0e-6 * g2v[imid]);
         }
         auto eval_core_loss = [&](double eps_try, double &M_out) -> double {
             double s11 = 0, s12 = 0, s22 = 0, b1 = 0, b2 = 0;
