@@ -33,6 +33,9 @@
 #include "../system/gpu_particles_arena.h"
 #include "../gravity/forcetree.h"
 #include "../gravity/force_node_drift_sync.h"
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+#include "../system/eigen_symmetric.h"
+#endif
 #else
 #ifndef FORCE_TREE_NEEDS_OWNERSHIP_RESTORE
 #define FORCE_TREE_NEEDS_OWNERSHIP_RESTORE (-2)
@@ -9161,6 +9164,7 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     MPI_Allreduce(&loc_h_ext_max,  &glob_h_open_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 
     double loc_min_d = 1.0e30, loc_min_pred = 1.0e30, loc_tide = 0.0;
+    double loc_min_d_gas = 1.0e30, loc_min_pred_gas = 1.0e30;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(g_dil_probe_armed && !g_dil_probe_done) {
         g_dil_t2_captured = 1;
@@ -9182,6 +9186,7 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         const double rz = pj_pos[2] - g_ss_ctx.x_rec_base[2];
         const double r  = sqrt(rx*rx + ry*ry + rz*rz);
         if(r < loc_min_d) {loc_min_d = r;}
+        if(P[j].Type == 0 && P[j].Mass > 0.0 && r < loc_min_d_gas) {loc_min_d_gas = r;}
         if(r > 1.0e-12) {loc_tide += 2.0 * All.G * (double)P[j].Mass * g_ss_ctx.open_r_cut / (r * r * r);}
 
         /* Provable block-step KDK relative-trajectory enclosure over remaining window [t_k, t_1]:
@@ -9227,14 +9232,23 @@ void ml_superstep_after_gravity_before_closing_kick(void)
                              : g_ss_ctx.open_a_ext_cap;
         const double r_bar_sq_t2 = (10.0 * g_ss_ctx.open_r_cut) * (10.0 * g_ss_ctx.open_r_cut)
                                  + g_ss_ctx.open_eps_core * g_ss_ctx.open_eps_core;
-        const double a_rel_j = a_ext_j + All.G * (g_ss_ctx.open_m_core + g_ss_ctx.open_m_ext_all) / r_bar_sq_t2;
+        double a_hyd_t2 = 0.0;
+        if(P[j].Type == 0 && P[j].Mass > 0.0) {
+            const double hx = (double)CellP[j].HydroAccel[0];
+            const double hy = (double)CellP[j].HydroAccel[1];
+            const double hz = (double)CellP[j].HydroAccel[2];
+            a_hyd_t2 = sqrt(hx*hx + hy*hy + hz*hz);
+        }
+        const double a_rel_j = a_ext_j + a_hyd_t2 + All.G * (g_ss_ctx.open_m_core + g_ss_ctx.open_m_ext_all) / r_bar_sq_t2;
         const double d_min_j = ml_ss_tier2_eval_particle_bound(
             r_rel, v_ext, dv_ext_close, vc_pre, vc_post, dil_j, dil_on,
             dt_rem, All.G * g_ss_ctx.open_m_core, a_rel_j, dt_pre_j, glob_h_open_max);
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
+        if(P[j].Type == 0 && P[j].Mass > 0.0 && d_min_j < loc_min_pred_gas) {loc_min_pred_gas = d_min_j;}
     }
 
-    /* P0-2: Collective Layer-A swept isolation envelope at Tier-2 over remaining window dt_rem! */
+    /* P0-2: Collective Layer-A swept isolation envelope at Tier-2 over remaining window dt_rem!
+     * Applied strictly to exterior gas cells (loc_min_d_gas, loc_min_pred_gas), matching Admission & Tier-1! */
     int loc_t2_gas_bad = 0;
     if(g_ss_ctx.window_has_gas) {
         double loc_t2_h_ext = g_ss_ctx.open_h_ext_max;
@@ -9266,7 +9280,7 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         const double r_iso_t2 = ss_layer_a_gas_iso_radius(
             g_ss_ctx.open_r_cut, g_ss_ctx.open_h_core_max, glob_g3[0],
             glob_g3[1], glob_g3[2], dt_rem, (double)All.MaxKernelRadius, ext_divv_cert_t2, max_drifts_t2);
-        if(loc_min_d < r_iso_t2 || loc_min_pred < r_iso_t2) {loc_t2_gas_bad = 1;}
+        if(loc_min_d_gas < r_iso_t2 || loc_min_pred_gas < r_iso_t2) {loc_t2_gas_bad = 1;}
     }
 
     double glob_min_d = 1.0e30, glob_min_pred = 1.0e30, glob_tide = 0.0;
@@ -10011,9 +10025,35 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
                     pk6[0] = id0; pk6[1] = ch0;  pk6[2] = gn1;
                     pk6[3] = id0; pk6[4] = ch_c; pk6[5] = gn1;
                     pd8[0] = (double)P[i_tr].Pos[0]; pd8[1] = (double)P[i_tr].Pos[1]; pd8[2] = (double)P[i_tr].Pos[2];
-                    pd8[3] = (double)CellP[i_tr].Gradients.Density[0];
-                    pd8[4] = (double)CellP[i_tr].Gradients.Density[1];
-                    pd8[5] = (double)CellP[i_tr].Gradients.Density[2];
+                    /* Compute exact expected unsigned split axis dp_exp from refreshed NV_T + Gradients.Density
+                     * matching merge_split.cc:1154-1186 bit-for-bit! */
+                    double nvt[9] = {0.0}, evals[3] = {0.0}, evecs[9] = {0.0}, dp_exp[3] = {0.0, 0.0, 0.0};
+                    for(int a = 0; a < 3; a++) {for(int b = 0; b < 3; b++) {nvt[3 * a + b] = (double)CellP[i_tr].NV_T[a][b];}}
+                    eigen_symmetric(nvt, evals, evecs, 3);
+                    int idx_max = 0; double ev_max = -1.0e300;
+                    for(int a = 0; a < 3; a++) {if(evals[a] > ev_max) {ev_max = evals[a]; idx_max = a;}}
+                    double dp_n = 0.0;
+                    for(int a = 0; a < 3; a++) {dp_exp[a] = evecs[3 * idx_max + a]; dp_n += dp_exp[a] * dp_exp[a];}
+                    if(dp_n > 0.0) {
+                        dp_n = 1.0 / sqrt(dp_n);
+                        for(int a = 0; a < 3; a++) {dp_exp[a] *= dp_n;}
+                        double gr[3] = {(double)CellP[i_tr].Gradients.Density[0],
+                                        (double)CellP[i_tr].Gradients.Density[1],
+                                        (double)CellP[i_tr].Gradients.Density[2]};
+                        const double gr_n = sqrt(gr[0]*gr[0] + gr[1]*gr[1] + gr[2]*gr[2]);
+                        if(gr_n > 0.0 && CellP[i_tr].Density > 0.0) {
+                            const double rel_g = gr_n * (double)P[i_tr].Get_Particle_Size() / (double)CellP[i_tr].Density;
+                            if(rel_g > 0.1) {
+                                const double dot_g = (dp_exp[0]*gr[0] + dp_exp[1]*gr[1] + dp_exp[2]*gr[2]) / gr_n;
+                                double perp[3] = {dp_exp[0] - dot_g * (gr[0] / gr_n),
+                                                  dp_exp[1] - dot_g * (gr[1] / gr_n),
+                                                  dp_exp[2] - dot_g * (gr[2] / gr_n)};
+                                const double p_n = sqrt(perp[0]*perp[0] + perp[1]*perp[1] + perp[2]*perp[2]);
+                                if(p_n > 0.1) {for(int a = 0; a < 3; a++) {dp_exp[a] = perp[a] / p_n;}}
+                            }
+                        }
+                    }
+                    pd8[3] = dp_exp[0]; pd8[4] = dp_exp[1]; pd8[5] = dp_exp[2];
                     pd8[6] = (double)P[i_tr].Mass;
                     pd8[7] = (double)KERNEL_CORE_SIZE * (double)P[i_tr].KernelRadius;
                 }
@@ -10299,15 +10339,15 @@ void ml_superstep_after_domain_decomp(void)
                                             std::max(1.0e-30, g_e4_b1_track_mass);
                     const double sep_v[3] = {glob_pc[5]-glob_pc[0], glob_pc[6]-glob_pc[1], glob_pc[7]-glob_pc[2]};
                     const double sep_mag  = sqrt(sep_v[0]*sep_v[0] + sep_v[1]*sep_v[1] + sep_v[2]*sep_v[2]);
-                    const double gr_mag   = sqrt(g_e4_b1_track_grad[0]*g_e4_b1_track_grad[0] +
+                    const double ax_mag   = sqrt(g_e4_b1_track_grad[0]*g_e4_b1_track_grad[0] +
                                                  g_e4_b1_track_grad[1]*g_e4_b1_track_grad[1] +
                                                  g_e4_b1_track_grad[2]*g_e4_b1_track_grad[2]);
-                    const double iso_err  = (sep_mag > 1.0e-20 && gr_mag > 1.0e-20)
-                        ? fabs(sep_v[0]*g_e4_b1_track_grad[0] + sep_v[1]*g_e4_b1_track_grad[1] + sep_v[2]*g_e4_b1_track_grad[2])
-                          / (sep_mag * gr_mag)
+                    const double axis_err = (sep_mag > 1.0e-20 && ax_mag > 1.0e-20)
+                        ? fabs(1.0 - fabs(sep_v[0]*g_e4_b1_track_grad[0] + sep_v[1]*g_e4_b1_track_grad[1] + sep_v[2]*g_e4_b1_track_grad[2])
+                                     / (sep_mag * ax_mag))
                         : 0.0;
                     const bool sep_valid = (sep_mag > 0.0 && sep_mag <= 2.5 * g_e4_b1_track_dr_max);
-                    g_e4_b1_daughter_dr_err = sep_valid ? std::max(std::max(mid_err, mass_err), iso_err) : 1.0;
+                    g_e4_b1_daughter_dr_err = sep_valid ? std::max(std::max(mid_err, mass_err), axis_err) : 1.0;
                 } else {
                     g_e4_b1_daughter_dr_err = 1.0;
                 }
