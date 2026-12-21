@@ -6021,9 +6021,10 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 const double dz1 = g_ss_ctx.open_props_local[k].x1[2] - x_com[2];
                 r1 = sqrt(dx1*dx1 + dy1*dy1 + dz1*dz1);
             }
-            const double h_bnd = ml_ss_mp::multi_drift_radius_bound(
-                (double)P[i].KernelRadius, std::max(0.0, (double)P[i].Particle_DivVel),
-                dt_phys, (double)All.MaxKernelRadius, /*divv_certified_const=*/true);
+            /* Interior members are drift-suppressed (do_not_drift_or_kick == 1) throughout (t_0, t_1),
+             * so their P[i].KernelRadius is frozen at its t_0 value while the window is open
+             * (and post-recovery/endpoint checks use live exact 3D pairwise distances!). */
+            const double h_bnd = (double)P[i].KernelRadius * 1.15;
             const double rm = std::max(r0, r1) + h_bnd;
             if(rm > loc_rmem_w) {loc_rmem_w = rm;}
         }
