@@ -8280,6 +8280,10 @@ static bool ss_reresolve_modeb_cohort_collective(const std::vector<MlParticleKey
  * retries once, and stops coherently via endrun(7897) BEFORE either kick if retry fails! */
 static bool ss_gated_recovery_tree_rebuild(void)
 {
+    wakeup_sidecar_invalidate();
+    gpu_particles_arena_invalidate();
+    gpu_step_sidx_invalidate();
+    nlr_mode_b_sym_step_cache_invalidate();
     set_softenings();
     gizmo_full_drift_invalidate();
     gizmo_full_drift_to(All.Ti_Current);
@@ -9373,6 +9377,10 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
             endrun(7897);
             return;
         }
+        wakeup_sidecar_invalidate();
+        gpu_particles_arena_invalidate();
+        gpu_step_sidx_invalidate();
+        nlr_mode_b_sym_step_cache_invalidate();
         reconstruct_timebins();
         make_list_of_active_particles();
         if(!ss_gated_recovery_tree_rebuild()) {
@@ -9479,6 +9487,10 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
             if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, next_topo_epoch)) {return false;}
             ss_arm_recovery_cohort(&g_ss_ctx, cohort_pre);
             if(!ss_project_recovered_state_collective(/*was_modeb=*/true)) {return false;}
+            wakeup_sidecar_invalidate();
+            gpu_particles_arena_invalidate();
+            gpu_step_sidx_invalidate();
+            nlr_mode_b_sym_step_cache_invalidate();
             g_ss_ctx.ref_tracker.arm(cohort_pre);
             g_ss_ctx.pending_pre_grav_recovery_pair = 1;
             return true;
@@ -9487,6 +9499,10 @@ bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_
             g_ss_ctx.staged_dp_close_valid = 0;
             if(!ml_deploy_on_topology_change(MPI_COMM_WORLD, next_topo_epoch)) {return false;}
             if(!ss_project_recovered_state_collective(/*was_modeb=*/false)) {return false;}
+            wakeup_sidecar_invalidate();
+            gpu_particles_arena_invalidate();
+            gpu_step_sidx_invalidate();
+            nlr_mode_b_sym_step_cache_invalidate();
             g_ss_ctx.pending_modeb_e2_close       = 0;
             g_ss_ctx.e2_commit_point_of_no_return = 0;
             g_ss_ctx.pending_recovery_unmask_grav = 1;
@@ -9740,7 +9756,8 @@ void ml_superstep_finalize(void)
 int ml_superstep_self_test_maybe_inject_gravtree_repair(int build_status)
 {
 #ifndef GIZMO_ML_STANDALONE_TEST
-    if(build_status >= 0 && g_e4_mprb_probe_done && !g_e4_b1_probe_done && !g_e4_b1_probe_active &&
+    if(build_status >= 0 && g_e4_mprb_probe_done && g_e4_b1_split_done && g_e4_b1_end_done &&
+       !g_e4_b1_probe_done && !g_e4_b1_probe_active &&
        g_ss_ctx.window_open && g_ss_ctx.window_is_modeb && g_ss_ctx.window_has_gas &&
        (int64_t)All.Ti_Current > g_ss_ctx.open_ti_beg && (int64_t)All.Ti_Current < g_ss_ctx.open_ti_end) {
         g_e4_b1_probe_active = 1;
