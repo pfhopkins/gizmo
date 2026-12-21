@@ -4546,19 +4546,39 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
         double dz = P[i].Pos[2] - ctr[2];
         const double r2_orig = dx*dx + dy*dy + dz*dz;
         if(r2_orig > 1.0e-10 && r2_orig <= r_cut * r_cut) {
-            const double hx = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
-            const double hy = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
-            const double hz = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[2] : 0.0;
-            double ax = (double)P[i].GravAccel[0] + hx - a_ctr[0];
-            double ay = (double)P[i].GravAccel[1] + hy - a_ctr[1];
-            double az = (double)P[i].GravAccel[2] + hz - a_ctr[2];
+            double hx = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
+            double hy = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
+            double hz = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[2] : 0.0;
+            double gx = (double)P[i].GravAccel[0] - a_ctr[0];
+            double gy = (double)P[i].GravAccel[1] - a_ctr[1];
+            double gz = (double)P[i].GravAccel[2] - a_ctr[2];
             if(monopole_only && disk_axis_opt != nullptr) {
                 const double zd = dx*disk_axis_opt[0] + dy*disk_axis_opt[1] + dz*disk_axis_opt[2];
                 dx -= zd * disk_axis_opt[0]; dy -= zd * disk_axis_opt[1]; dz -= zd * disk_axis_opt[2];
-                const double azd = ax*disk_axis_opt[0] + ay*disk_axis_opt[1] + az*disk_axis_opt[2];
-                ax -= azd * disk_axis_opt[0]; ay -= azd * disk_axis_opt[1]; az -= azd * disk_axis_opt[2];
-                if(dx*dx + dy*dy + dz*dz <= 1.0e-10) {continue;}
+                const double R2_cyl = dx*dx + dy*dy + dz*dz;
+                if(R2_cyl <= 1.0e-10) {continue;}
+                const double gzd = gx*disk_axis_opt[0] + gy*disk_axis_opt[1] + gz*disk_axis_opt[2];
+                gx -= gzd * disk_axis_opt[0]; gy -= gzd * disk_axis_opt[1]; gz -= gzd * disk_axis_opt[2];
+                const double hzd = hx*disk_axis_opt[0] + hy*disk_axis_opt[1] + hz*disk_axis_opt[2];
+                hx -= hzd * disk_axis_opt[0]; hy -= hzd * disk_axis_opt[1]; hz -= hzd * disk_axis_opt[2];
+                /* Bound static-fit radial pressure gradient to the smooth-disk enthalpy scale
+                 * |a_h,R| <= 2.5*(gamma-1)*u/R so a transient 1-cell vacuum inner-edge pressure cliff
+                 * cannot masquerade as a permanent central-mass boost (raw unclamped HydroAccel is
+                 * still used verbatim in baro_rms OOD gating!). */
+                if(include_hydro_accel && P[i].Type == 0) {
+                    const double R_cyl = sqrt(R2_cyl);
+                    const double u_loc = std::max((double)CellP[i].InternalEnergy, (double)All.MinEgySpec);
+                    const double a_p_cap = 2.5 * std::max(0.1, (double)(GAMMA_DEFAULT - 1.0)) * u_loc / R_cyl;
+                    const double h_mag = sqrt(hx*hx + hy*hy + hz*hz);
+                    if(h_mag > a_p_cap && h_mag > 1.0e-30) {
+                        const double sc = a_p_cap / h_mag;
+                        hx *= sc; hy *= sc; hz *= sc;
+                    }
+                }
             }
+            const double ax = gx + hx;
+            const double ay = gy + hy;
+            const double az = gz + hz;
             loc_pa.push_back(dx); loc_pa.push_back(dy); loc_pa.push_back(dz);
             loc_pa.push_back(ax); loc_pa.push_back(ay); loc_pa.push_back(az);
         }
@@ -6203,12 +6223,12 @@ void ml_superstep_record_density_trial_radii(const int *active_idx, const double
 
 /* Keyed recovery cohort helpers (independent of g_ss_modeb_active and is_inflight — P0-1!):
  * guarantees exact 3D pairwise Layer-B checks ALWAYS identify every member after rollback/decomp! */
+#ifndef GIZMO_ML_STANDALONE_TEST
 static void ss_arm_recovery_cohort(MlSsLiveCtx *c, const std::vector<MlParticleKey> &keys_loc)
 {
     c->recovery_cohort_keys = keys_loc;
     std::sort(c->recovery_cohort_keys.begin(), c->recovery_cohort_keys.end(), ml_ss_key_less);
     c->recovery_cohort_active = 1;
-#ifndef GIZMO_ML_STANDALONE_TEST
     c->recovery_cohort_mask.assign((size_t)std::max(0, NumPart), 0u);
     for(int i = 0; i < NumPart; i++) {
         const MlParticleKey ki = make_particle_key(i);
@@ -6216,8 +6236,8 @@ static void ss_arm_recovery_cohort(MlSsLiveCtx *c, const std::vector<MlParticleK
             c->recovery_cohort_mask[(size_t)i] = 1u;
         }
     }
-#endif
 }
+#endif
 
 static void ss_clear_recovery_cohort(MlSsLiveCtx *c)
 {
@@ -10399,7 +10419,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                 const double r0_e = a_e * (1.0 - e_e);
                 const double v0_e = sqrt(gm * (1.0 + e_e) / r0_e);
                 const double z0_e = 0.2 * a_e, vz0_e = 0.0;
-                const double kz_e = 0.25, u0_e = 2.0, u_irr_e = 0.2, beta_e = 4.0, u_min_e = 1.0e-4;
+                const double kz_e = 0.25, u0_e = 2.0, u_irr_e = 0.01, beta_e = 15.0, u_min_e = 1.0e-4;
                 /* 512-substep fine Kepler+vertical reference */
                 constexpr int NREF = 512;
                 const double dtr = dt_35 / (double)NREF;
