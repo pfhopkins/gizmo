@@ -5699,10 +5699,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             const double r = sqrt(dx*dx + dy*dy + dz*dz);
             if(r > R_CUT) {
                 const double h_j  = (double)P[i].KernelRadius;
-                const double gh_j = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
+                const double dv_j = std::max(0.0, (double)P[i].Particle_DivVel);
                 const double cs_j = (double)CellP[i].effective_soundspeed();
                 const double vs_j = std::max(4.0 * cs_j, 2.0 * fabs((double)CellP[i].MaxSignalVel));
-                const double h_j_bnd = ml_ss_mp::multi_drift_radius_bound(h_j, gh_j, dt_phys);
+                const double h_j_bnd = ml_ss_mp::multi_drift_radius_bound(
+                    h_j, dv_j, dt_phys, (double)All.MaxKernelRadius, /*divv_certified_const=*/true);
                 const double r_bnd_j = R_CUT + 4.0 * std::max(g_ss_ctx.open_h_core_max, h_j);
                 const double r_iso_j = r_core_env + h_j_bnd + vs_j * dt_phys;
                 const int b_i = (act_bin_by_p[(size_t)i] >= 0) ? act_bin_by_p[(size_t)i] : P[i].TimeBin;
