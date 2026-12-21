@@ -911,7 +911,9 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
                                         int *outside_flag_dev, bool mark_dirty_spatial = false,
-                                        const int *count_dev = NULL, bool defer_shadow_dirty = false);
+                                        const int *count_dev = NULL, bool defer_shadow_dirty = false,
+                                        int launch_hint = 0);
+int gpu_drift_check_device_error(const char *tag, int n);
 int gpu_drift_active_device(const int *active_ids_dev, int n_active, integertime time1);
 int gizmo_gpu_do_box_wrapping(void);
 int gizmo_gpu_merge_split_has_any_candidate(int *out_has_cand);

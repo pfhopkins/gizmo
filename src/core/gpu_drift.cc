@@ -412,7 +412,8 @@ static int drift_particles_hbm_slabs_(const int *needs_data, int n_need,
  * Returns: 0 on success, -1 on prelaunch refusal (safe to fall back), >0 on postlaunch failure. */
 int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integertime time1,
                                         int *outside_flag_dev, bool mark_dirty_spatial,
-                                        const int *count_dev, bool defer_shadow_dirty)
+                                        const int *count_dev, bool defer_shadow_dirty,
+                                        int launch_hint)
 {
     if(n_idx <= 0) {return 0;}
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
@@ -446,16 +447,27 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         auto *kc = phase.cell;
         const double dc0 = DomainCorner[0], dc1 = DomainCorner[1], dc2 = DomainCorner[2], dlen = DomainLen;
         const bool do_dirty = (mark_dirty_spatial && dirty_targets.size > 0);
+        int launch_n = n_idx;
+        if(count_dev) {
+            if(launch_hint > 0 && launch_hint < launch_n) {launch_n = launch_hint;}
+            if(launch_n > 65536) {launch_n = 65536;}
+            if(launch_n < 1) {launch_n = 1;}
+        }
+        const int cap_n = n_idx;
         launched = true;
-        Kokkos::parallel_for("drift_particles_unique_inplace", Kokkos::RangePolicy<>(exec, 0, n_idx),
-            KOKKOS_LAMBDA(int k) {
-                if(count_dev && k >= *count_dev) {return;}
-                const int i = idx_dev[k];
-                if(i < 0 || kp[i].Ti_current == time1) {return;}
-                drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
-                if(do_dirty) {gpu_dirty_mark_device(dirty_targets, i);}
-                if(outside_flag_dev && position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {
-                    Kokkos::atomic_store(outside_flag_dev, 1);
+        Kokkos::parallel_for("drift_particles_unique_inplace", Kokkos::RangePolicy<>(exec, 0, launch_n),
+            KOKKOS_LAMBDA(int tid) {
+                const int n_live_raw = count_dev ? *count_dev : cap_n;
+                const int n_live = (n_live_raw < cap_n) ? n_live_raw : cap_n;
+                if(n_live <= 0) {return;}
+                for(int64_t k = (int64_t)tid; k < (int64_t)n_live; k += (int64_t)launch_n) {
+                    const int i = idx_dev[k];
+                    if(i < 0 || kp[i].Ti_current == time1) {continue;}
+                    drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
+                    if(do_dirty) {gpu_dirty_mark_device(dirty_targets, i);}
+                    if(outside_flag_dev && position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {
+                        Kokkos::atomic_store(outside_flag_dev, 1);
+                    }
                 }
             });
         device_end(phase);
@@ -485,9 +497,14 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
         return -1;
     }
 #else
-    (void)idx_dev; (void)time1; (void)outside_flag_dev; (void)mark_dirty_spatial; (void)count_dev; (void)defer_shadow_dirty;
+    (void)idx_dev; (void)time1; (void)outside_flag_dev; (void)mark_dirty_spatial; (void)count_dev; (void)defer_shadow_dirty; (void)launch_hint;
     return -1;
 #endif
+}
+
+int gpu_drift_check_device_error(const char *tag, int n)
+{
+    return gizmo_gpu_check_last_error(tag, n, 0);
 }
 
 /* A null idx means the contiguous range [0, n_idx), which is what the full-drift
