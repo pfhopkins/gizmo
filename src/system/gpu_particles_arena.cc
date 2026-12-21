@@ -133,8 +133,14 @@ constexpr Member members[] = {
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
     PMEMBER(FG_GRAD, GradRho),
 #endif
+#ifdef MAGNETIC
+    CMEMBER(FG_GRAD, Face_Area),
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     CMEMBER(FG_GRAD, FlagForConstrainedGradients),
+#endif
+#ifdef MHD_MODIFIED_GRADIENT
+    CMEMBER(FG_GRAD, MG_cgcoeff), CMEMBER(FG_GRAD, MG_piece_token), CMEMBER(FG_GRAD, MG_envelope),
 #endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
     CMEMBER(FG_GRAD, Gradients_CBE_prev_rho), CMEMBER(FG_GRAD, Gradients_CBE_basis_moments),
@@ -155,6 +161,9 @@ constexpr Member members[] = {
 #endif
 #ifdef MAGNETIC
     CMEMBER(FG_HYDRO_PRIM, B), CMEMBER(FG_HYDRO_PRIM, BPred), CMEMBER(FG_HYDRO_ACCUM, DtB),
+#ifdef DIVBCLEANING_DEDNER
+    CMEMBER(FG_HYDRO_PRIM, Phi), CMEMBER(FG_HYDRO_PRIM, PhiPred), CMEMBER(FG_HYDRO_ACCUM, DtPhi),
+#endif
 #endif
     CMEMBER(FG_THERM_COOL, InternalEnergy), CMEMBER(FG_THERM_COOL, InternalEnergyPred),
     CMEMBER(FG_THERM_COOL, Temperature),

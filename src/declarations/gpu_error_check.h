@@ -63,11 +63,40 @@ static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_s
     return 0;
 }
 
+/* Launch-only runtime error check for unfenced stream-ordered kernels:
+ * avoids reading the __managed__ device error sentinel while kernels are in flight
+ * (safe on CUDA concurrentManagedAccess == 0). */
+static inline int gizmo_gpu_check_launch_error(const char *tag, int N)
+{
+    int have_rt_err = 0;
+    const char *rt_msg = "";
+#if defined(__CUDACC__)
+    cudaError_t err = cudaGetLastError();
+    if(err != cudaSuccess) { have_rt_err = 1; rt_msg = cudaGetErrorString(err); }
+#elif defined(__HIPCC__)
+    hipError_t err = hipGetLastError();
+    if(err != hipSuccess) { have_rt_err = 1; rt_msg = hipGetErrorString(err); }
+#endif
+    if(have_rt_err) {
+        char reason[256];
+        snprintf(reason, sizeof(reason), "GPU kernel '%s' launch error (N=%d): runtime='%s'", tag, N, rt_msg);
+        gizmo_request_controlled_stop(90009001, reason, __FILE__, __LINE__, "gizmo_gpu_check_launch_error");
+        return 1;
+    }
+    return 0;
+}
+
 #else  /* !GIZMO_GPU_COMPILER */
 
 static inline int gizmo_gpu_check_last_error(const char *tag, int N, int batch_start = -1, bool stop_on_error = true)
 {
     (void)tag; (void)N; (void)batch_start; (void)stop_on_error;
+    return 0;
+}
+
+static inline int gizmo_gpu_check_launch_error(const char *tag, int N)
+{
+    (void)tag; (void)N;
     return 0;
 }
 

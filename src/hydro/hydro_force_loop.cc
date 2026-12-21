@@ -61,7 +61,7 @@
 #include "hydro_force_loop.h"
 
 
-#if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
+#if !defined(TURB_DIFF_DYNAMIC) \
     && !defined(HYDRO_SPH) \
     && !defined(SOLID_OWN_VELOCITY_GRADIENT) && !defined(EOS_ELASTIC) \
     && !defined(KERNEL_CRK_FACES) \
@@ -611,6 +611,9 @@ constexpr FieldMask hf_reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(
 #endif
     ;
 constexpr FieldMask hf_pair_writes = fields(FG_HYDRO_ACCUM) | fields(FG_TIMEBIN)
+#ifdef MAGNETIC
+    | fields(FG_GRAD)
+#endif
 #ifdef RADTRANSFER
     | fields(FG_RT)
 #endif
@@ -1607,6 +1610,14 @@ struct pre_hydro_force_ghost_payload {
     int     FlagForConstrainedGradients;
     Vec3<MyDouble> Face_Area;
 #endif
+#ifdef MHD_MODIFIED_GRADIENT
+    decltype(CellP[0].MG_cgcoeff)     MG_cgcoeff;
+    decltype(CellP[0].MG_piece_token) MG_piece_token;
+    decltype(CellP[0].MG_envelope)    MG_envelope;
+#ifdef DIVBCLEANING_DEDNER
+    decltype(CellP[0].PhiPred)        PhiPred;
+#endif
+#endif
 #ifdef TURB_DIFFUSION
     MyFloat TD_DiffCoeff;
 #endif
@@ -1710,6 +1721,14 @@ static void pre_hydro_force_pack_one(const struct particle_data *P_d, const stru
         p.FlagForConstrainedGradients = C_d[index].FlagForConstrainedGradients;
         p.Face_Area = C_d[index].Face_Area;
 #endif
+#ifdef MHD_MODIFIED_GRADIENT
+        p.MG_cgcoeff     = C_d[index].MG_cgcoeff;
+        p.MG_piece_token = C_d[index].MG_piece_token;
+        p.MG_envelope    = C_d[index].MG_envelope;
+#ifdef DIVBCLEANING_DEDNER
+        p.PhiPred        = C_d[index].PhiPred;
+#endif
+#endif
 #ifdef TURB_DIFFUSION
         p.TD_DiffCoeff = C_d[index].TD_DiffCoeff;
 #endif
@@ -1812,6 +1831,14 @@ static void pre_hydro_force_unpack_one(struct particle_data *P_d, struct gas_cel
     C_d[index].FlagForConstrainedGradients = p.FlagForConstrainedGradients;
     C_d[index].Face_Area = p.Face_Area;
 #endif
+#ifdef MHD_MODIFIED_GRADIENT
+    C_d[index].MG_cgcoeff     = p.MG_cgcoeff;
+    C_d[index].MG_piece_token = p.MG_piece_token;
+    C_d[index].MG_envelope    = p.MG_envelope;
+#ifdef DIVBCLEANING_DEDNER
+    C_d[index].PhiPred        = p.PhiPred;
+#endif
+#endif
 #ifdef TURB_DIFFUSION
     C_d[index].TD_DiffCoeff = p.TD_DiffCoeff;
 #endif
@@ -1903,7 +1930,7 @@ static void pre_hydro_force_prepare_host_pack()
 }
 
 constexpr FieldMask hf_refresh_fields = fields(FG_GRAD) | fields(FG_TIMEBIN) | fields(FG_HYDRO_ACCUM)
-#if defined(MHD_NON_IDEAL_EVOLVED_FLUX) || defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+#if defined(MHD_NON_IDEAL_EVOLVED_FLUX) || defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1) || (defined(MHD_MODIFIED_GRADIENT) && defined(DIVBCLEANING_DEDNER))
     | fields(FG_HYDRO_PRIM)
 #endif
 #if defined(RADTRANSFER) || (defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE))
@@ -2011,7 +2038,12 @@ void hydro_force(void)
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
         gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec); /* the pair count of an inactive neighbour changed in the gradient pass too */
 #else
-        gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("pre_hydro_force", &pre_hydro_rec);
+        if(gizmo_hydro_corridor_mg_step()) {
+            /* An MG solve updates MG_* (and Dedner PhiPred on converged reset) on every owned gas cell, active or not. */
+            gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec);
+        } else {
+            gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("pre_hydro_force", &pre_hydro_rec);
+        }
 #endif
     }
 #else

@@ -1306,8 +1306,10 @@ static int mg_pre_mg_pack_device(const int *d_slots, char *d_buf, int n, size_t 
     if(rb != sizeof(mg_pre_mg_ghost_payload) || !mg_particle_storage_is_device_resident()) {return 0;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    const struct particle_data *P_d = P;
-    const struct gas_cell_data *C_d = CellP;
+    using namespace particle_arena;
+    auto phase = device_begin(fields(FG_GEOM) | fields(FG_GRAD), 0, "mg_pre_mg_pack");
+    const struct particle_data *P_d = phase.p;
+    const struct gas_cell_data *C_d = phase.cell;
     const int n_gas = N_gas;
     mg_pre_mg_ghost_payload *dst_arr = reinterpret_cast<mg_pre_mg_ghost_payload *>(d_buf);
     try {
@@ -1319,13 +1321,16 @@ static int mg_pre_mg_pack_device(const int *d_slots, char *d_buf, int n, size_t 
                 dst_arr[k].flag_cg = C_d[i].FlagForConstrainedGradients;
             }
         });
+        device_end(phase);
         Kokkos::fence("mg_pre_mg_pack_fence");
     } catch(const std::exception &e) {
+        if(phase.p) {device_end(phase);}
         char msg[256];
         snprintf(msg, sizeof(msg), "mg_pre_mg_pack_device: kernel launch/fence failed: %s", e.what());
         mg_pre_mg_device_callback_failure(msg);
         return -1;
     } catch(...) {
+        if(phase.p) {device_end(phase);}
         mg_pre_mg_device_callback_failure("mg_pre_mg_pack_device: kernel launch/fence failed");
         return -1;
     }
@@ -1352,8 +1357,10 @@ static int mg_pre_mg_unpack_device(const int *d_slots, const char *d_buf, int n,
     }
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
-    const struct particle_data *P_d = P;
-    struct gas_cell_data *C_d = CellP;
+    using namespace particle_arena;
+    auto phase = device_begin(fields(FG_GEOM), fields(FG_GRAD), "mg_pre_mg_unpack");
+    const struct particle_data *P_d = phase.p;
+    struct gas_cell_data *C_d = phase.cell;
     const mg_pre_mg_ghost_payload *src = reinterpret_cast<const mg_pre_mg_ghost_payload *>(d_buf);
     try {
         Kokkos::parallel_for("mg_pre_mg_unpack_device", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(const int k) {
@@ -1363,13 +1370,16 @@ static int mg_pre_mg_unpack_device(const int *d_slots, const char *d_buf, int n,
                 C_d[i].FlagForConstrainedGradients = src[k].flag_cg;
             }
         });
+        device_end(phase);
         Kokkos::fence("mg_pre_mg_unpack_fence");
     } catch(const std::exception &e) {
+        if(phase.p) {device_end(phase);}
         char msg[256];
         snprintf(msg, sizeof(msg), "mg_pre_mg_unpack_device: kernel launch/fence failed: %s", e.what());
         mg_pre_mg_device_callback_failure(msg);
         return 0;
     } catch(...) {
+        if(phase.p) {device_end(phase);}
         mg_pre_mg_device_callback_failure("mg_pre_mg_unpack_device: kernel launch/fence failed");
         return 0;
     }
@@ -1379,8 +1389,8 @@ static int mg_pre_mg_unpack_device(const int *d_slots, const char *d_buf, int n,
 static void mg_commit_solution(const double *x, const double *envelope)
 {
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-    if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host()
-       && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {
+    if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host() && N_gas > 0
+       && (!gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas))) {
         double *dx = mg_device_alloc<double>((size_t)N_gas, "mg_commit_x");
         double *de = mg_device_alloc<double>((size_t)N_gas, "mg_commit_envelope");
         long long *dp = mg_device_alloc<long long>((size_t)N_gas, "mg_commit_piece");
@@ -1391,13 +1401,16 @@ static void mg_commit_solution(const double *x, const double *envelope)
             gizmo_gpu_copy_to_device(dx, x, (size_t)N_gas * sizeof(double));
             gizmo_gpu_copy_to_device(de, envelope, (size_t)N_gas * sizeof(double));
             gizmo_gpu_copy_to_device(dp, piece.data(), (size_t)N_gas * sizeof(long long));
-            struct particle_data *P_d = P; struct gas_cell_data *C_d = CellP;
+            using namespace particle_arena;
+            auto phase = device_begin(fields(FG_GEOM) | fields(FG_HYDRO_PRIM), fields(FG_GRAD), "mg_commit_solution_gpu");
+            const struct particle_data *P_d = phase.p; struct gas_cell_data *C_d = phase.cell;
             Kokkos::parallel_for("mg_commit_solution_gpu", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i) {
                 const bool in_graph = mg_cell_in_graph(P_d[i], C_d[i]);
                 C_d[i].MG_cgcoeff = in_graph ? dx[i] : 0;
                 C_d[i].MG_piece_token = in_graph ? dp[i] : 0;
                 C_d[i].MG_envelope = in_graph ? de[i] : 0;
             });
+            device_end(phase);
             Kokkos::fence("mg_commit_solution_gpu_fence");
             gpu_committed = 1;
             mg_device_free(dx); mg_device_free(de); mg_device_free(dp);
@@ -1411,12 +1424,14 @@ static void mg_commit_solution(const double *x, const double *envelope)
         }
     }
 #endif
+    particle_arena::layout_drain("mg_commit_solution_host");
     for(int i = 0; i < N_gas; i++) {
         bool in_graph = mg_cell_in_graph(P[i], CellP[i]);
         CellP[i].MG_cgcoeff = in_graph ? x[i] : 0;
         CellP[i].MG_piece_token = in_graph ? (MG_Rows[i].piece + 1) : 0;
         CellP[i].MG_envelope = in_graph ? envelope[i] : 0;
     }
+    gpu_particles_arena_invalidate();
 #ifdef MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT
     All.MG_RelativeFieldInvMeanB2 = MG_CandidateInvMeanB2;   /* the normalisation these coefficients were solved with */
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -1634,17 +1649,26 @@ void mg_gradient_correction_calc(void)
             if(improves) {mg_commit_solution(x.data(), envelope.data());}
 #ifdef DIVBCLEANING_DEDNER
             if(converged && improves) {   /* the face divergence is now zero, so the cleaning potential it sourced is spurious */
+                bool phi_reset_gpu = false;
 #if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-                if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host()
-                   && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas)) {
-                    struct particle_data *P_d = P; struct gas_cell_data *C_d = CellP;
+                if(mg_particle_storage_is_device_resident() && !gizmo_gpu_default_space_is_host() && N_gas > 0
+                   && (!gizmo_gpu_memory_is_host_coherent() || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_gas))) {
+                    using namespace particle_arena;
+                    auto phase = device_begin(fields(FG_GEOM), fields(FG_HYDRO_PRIM) | fields(FG_HYDRO_ACCUM), "mg_reset_dedner_phi");
+                    const struct particle_data *P_d = phase.p; struct gas_cell_data *C_d = phase.cell;
                     Kokkos::parallel_for("mg_reset_dedner_phi", Kokkos::RangePolicy<>(0, N_gas), KOKKOS_LAMBDA(const int i) {
                         if(P_d[i].Type == 0) {C_d[i].Phi = C_d[i].PhiPred = C_d[i].DtPhi = 0;}
                     });
+                    device_end(phase);
                     Kokkos::fence("mg_reset_dedner_phi_fence");
-                } else
+                    phi_reset_gpu = true;
+                }
 #endif
-                for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0) {CellP[i].Phi = CellP[i].PhiPred = CellP[i].DtPhi = 0;}}
+                if(!phi_reset_gpu) {
+                    particle_arena::layout_drain("mg_reset_dedner_phi_host");
+                    for(int i = 0; i < N_gas; i++) {if(P[i].Type == 0) {CellP[i].Phi = CellP[i].PhiPred = CellP[i].DtPhi = 0;}}
+                    gpu_particles_arena_invalidate();
+                }
             }
 #endif
         }

@@ -1704,32 +1704,59 @@ static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n,
     return 1;
 }
 
-static int mhd_cg_iter_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
-                                           const int * /*h_slots*/, int /*class_id*/)
+static void mhd_cg_iter_prepare_host_pack()
+{
+    try {Kokkos::DefaultExecutionSpace().fence("mhd_cg_iter_host_pack");}
+    catch(...) {
+        gizmo_request_controlled_stop(90009001, "MHD-CG completion before host pack failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    }
+}
+
+static int mhd_cg_iter_ghost_unpack_device_impl(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                                const int * /*h_slots*/, int class_id, bool allow_async)
 {
     if(rb != sizeof(struct mhd_cg_iter_ghost_payload)
        || !gizmo_particle_storage_device_reads_in_place()
        || gizmo_gpu_default_space_is_host()) {
         return 0;
     }
-    if(n == -2) {return 1;} /* unpack_device fences before returning, so no async work remains */
+    const Kokkos::DefaultExecutionSpace exec;
+    if(n == -2) {
+        if(!allow_async) {return 1;}
+        try {
+            exec.fence("mhd_cg_iter_unpack_drain");
+            if(gizmo_gpu_check_last_error("mhd_cg_iter_unpack_drain", 0, 0)) {return -1;}
+        } catch(...) {
+            gizmo_request_controlled_stop(90009001, "mhd_cg_iter_ghost_unpack_device: drain fence failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return -1;
+        }
+        return 1;
+    }
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     auto phase = device_begin(fields(FG_GEOM), fields(FG_GRAD), "mhd_cg_iter_ghost_unpack_device");
     const auto *P_d = phase.p;
     struct gas_cell_data *C_d = phase.cell;
     const auto *src_arr = reinterpret_cast<const struct mhd_cg_iter_ghost_payload *>(d_buf);
+    const bool need_fence = !allow_async || class_id < 0 || gizmo_sym_num_active == 0
+        || gizmo_gpu_memory_is_host_coherent();
     try {
-        Kokkos::parallel_for("mhd_cg_iter_unpack_dev", Kokkos::RangePolicy<>(0, n),
+        Kokkos::parallel_for("mhd_cg_iter_unpack_dev", Kokkos::RangePolicy<>(exec, 0, n),
             KOKKOS_LAMBDA(const int k) {
                 mhd_cg_iter_unpack_one(P_d, C_d, d_slots[k], src_arr[k]);
             });
-        Kokkos::fence("mhd_cg_iter_unpack_dev_fence");
         device_end(phase);
-        if(gizmo_gpu_check_last_error("mhd_cg_iter_unpack_dev", n, 0)) {return -1;}
+        if(need_fence) {
+            exec.fence("mhd_cg_iter_unpack_dev_fence");
+            if(gizmo_gpu_check_last_error("mhd_cg_iter_unpack_dev", n, 0)) {return -1;}
+        } else {
+            if(gizmo_gpu_check_launch_error("mhd_cg_iter_unpack_dev", n)) {return -1;}
+        }
     } catch(...) {
         if(phase.p) {device_end(phase);}
-        try { Kokkos::fence("mhd_cg_iter_unpack_dev_recover"); }
+        try { exec.fence("mhd_cg_iter_unpack_dev_recover"); }
         catch(...) {
             gizmo_fatal_hard_exit_reviewed(90009003,
                 "mhd_cg_iter_ghost_unpack_device: recovery fence failed",
@@ -1739,6 +1766,18 @@ static int mhd_cg_iter_ghost_unpack_device(const int *d_slots, const char *d_buf
         return -1;
     }
     return 1;
+}
+
+static int mhd_cg_iter_ghost_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                           const int *h_slots, int class_id)
+{
+    return mhd_cg_iter_ghost_unpack_device_impl(d_slots, d_buf, n, rb, h_slots, class_id, false);
+}
+
+static int mhd_cg_iter_ghost_unpack_device_async(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                                 const int *h_slots, int class_id)
+{
+    return mhd_cg_iter_ghost_unpack_device_impl(d_slots, d_buf, n, rb, h_slots, class_id, true);
 }
 #endif /* MHD_CONSTRAINED_GRADIENT */
 
@@ -2136,7 +2175,16 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                     }
                     (void)gPhi;
                 });
-                Kokkos::fence("grad_gpu_mhd_cg");
+                const bool skip_cg_fence = in_place && !need_cg_sync && zero_mass_gas.empty()
+                    && (grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS) && NTask > 1
+                    && !gizmo_gpu_memory_is_host_coherent();
+                if(skip_cg_fence) {
+                    if(gizmo_gpu_check_launch_error("grad_gpu_mhd_cg", n_act)) {
+                        gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: MHD-CG kernel launch failed", __FILE__, __LINE__, __FUNCTION__);
+                    }
+                } else {
+                    Kokkos::fence("grad_gpu_mhd_cg");
+                }
             } catch(const std::exception &) {
                 gizmo_request_controlled_stop(7711, "hydro_gradient_calc_gpu_pipeline: MHD-CG kernel failed", __FILE__, __LINE__, __FUNCTION__);
             }
@@ -2166,7 +2214,7 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
         }
 
         if(grad_iter + 1 < NUMBER_OF_GRADIENT_ITERATIONS && NTask > 1) {
-            static const struct ghost_compact_record mhd_cg_rec = {
+            static const struct ghost_compact_record mhd_cg_rec_sync = {
                 sizeof(struct mhd_cg_iter_ghost_payload),
                 mhd_cg_iter_ghost_pack,
                 mhd_cg_iter_ghost_unpack,
@@ -2174,7 +2222,17 @@ static void hydro_gradient_calc_gpu_pipeline(const nlr_external_csr *corridor_cs
                 mhd_cg_iter_ghost_pack_device,
                 mhd_cg_iter_ghost_unpack_device, true
             };
-            gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas("mhd_cg_iter", &mhd_cg_rec);
+            static const struct ghost_compact_record mhd_cg_rec_async = {
+                sizeof(struct mhd_cg_iter_ghost_payload),
+                mhd_cg_iter_ghost_pack,
+                mhd_cg_iter_ghost_unpack,
+                NULL, mhd_cg_iter_prepare_host_pack,
+                mhd_cg_iter_ghost_pack_device,
+                mhd_cg_iter_ghost_unpack_device_async, true
+            };
+            const bool cg_async = in_place && zero_mass_gas.empty() && !gizmo_gpu_memory_is_host_coherent();
+            gizmo_hydro_corridor_refresh_ghost_values_compact_active_gas(
+                "mhd_cg_iter", cg_async ? &mhd_cg_rec_async : &mhd_cg_rec_sync);
             if(in_place) {
                 d_act = select_device_rows(gizmo_hydro_corridor_external_csr());
             }
