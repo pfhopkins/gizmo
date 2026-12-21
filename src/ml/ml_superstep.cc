@@ -2269,22 +2269,58 @@ static bool ml_ss_eval_neural_gas_one_dev(
         double phi1_phys = 0.0, a1_phys[3] = {0, 0, 0};
         ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1_out[0], r1_out[1], r1_out[2], phi1_phys, a1_phys);
         /* Strictly L_z-preserving 3D orbital energy closure (P1-2): hold azimuthal velocity vt1_d
-         * strictly fixed (NEVER rescale whole velocity!), adjust ONLY meridional (vr1_d, vz1),
-         * explicitly verify |E1 - E0| <= 1e-4*(|E0|+1e-12), and fall back to kdk_fallback() otherwise! */
-        const double v1_tgt_sq = 2.0 * (E0_out - phi1_phys);
-        if(v1_tgt_sq > 0.0 && isfinite(v1_tgt_sq)) {
-            const double v_mer_sq = vr1_d * vr1_d + vz1 * vz1;
-            const double v_mer_tgt_sq = v1_tgt_sq - vt1_d * vt1_d;
-            if(v_mer_sq > 1.0e-30 && v_mer_tgt_sq >= 0.0 &&
-               v_mer_tgt_sq >= 0.25 * v_mer_sq && v_mer_tgt_sq <= 4.0 * v_mer_sq) {
+         * (and R1n, hence L_z = R1n * vt1_d) strictly fixed! If anharmonic vertical overshoot makes
+         * V_eff(R1n, z1) > E0_out, bisect |z1| toward z=0 at fixed (R1n, vt1_d); then close exact
+         * E1_out == E0_out via meridional-only (vr1_d, vz1), else fall back to kdk_fallback()! */
+        double v_mer_tgt_sq = 2.0 * (E0_out - phi1_phys) - vt1_d * vt1_d;
+        if(v_mer_tgt_sq < 0.0 && fabs(z1) > 1.0e-12) {
+            double r_mid_z[3];
+            for(int d = 0; d < 3; d++) {
+                const double eR1 = cpd * eR0[d] + spd * eT0[d];
+                r_mid_z[d] = R1n * eR1;
+            }
+            double phi_z0 = 0.0, a_z0[3] = {0, 0, 0};
+            ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_mid_z[0], r_mid_z[1], r_mid_z[2], phi_z0, a_z0);
+            if(2.0 * (E0_out - phi_z0) - vt1_d * vt1_d >= 0.0) {
+                double s_lo = 0.0, s_hi = 1.0;
+                for(int it = 0; it < 12; it++) {
+                    const double s_mid = 0.5 * (s_lo + s_hi);
+                    const double z_try = s_mid * z1;
+                    double r_try[3];
+                    for(int d = 0; d < 3; d++) {
+                        const double eR1 = cpd * eR0[d] + spd * eT0[d];
+                        r_try[d] = R1n * eR1 + z_try * sh_eff.disk_axis[d];
+                    }
+                    double p_try = 0.0, a_try[3] = {0, 0, 0};
+                    ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_try[0], r_try[1], r_try[2], p_try, a_try);
+                    if(2.0 * (E0_out - p_try) - vt1_d * vt1_d >= 0.0) {s_lo = s_mid;} else {s_hi = s_mid;}
+                }
+                z1 *= s_lo;
+                for(int d = 0; d < 3; d++) {
+                    const double eR1 = cpd * eR0[d] + spd * eT0[d];
+                    r1_out[d] = R1n * eR1 + z1 * sh_eff.disk_axis[d];
+                }
+                ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1_out[0], r1_out[1], r1_out[2], phi1_phys, a1_phys);
+                v_mer_tgt_sq = 2.0 * (E0_out - phi1_phys) - vt1_d * vt1_d;
+            }
+        }
+        const double v_mer_sq = vr1_d * vr1_d + vz1 * vz1;
+        const double v_tot_sq = vt1_d * vt1_d + v_mer_sq;
+        if(v_mer_tgt_sq >= 0.0 && isfinite(v_mer_tgt_sq) &&
+           fabs(v_mer_tgt_sq - v_mer_sq) <= 0.04 * (v_tot_sq + 1.0e-30)) {
+            if(v_mer_sq > 1.0e-30) {
                 const double sm = sqrt(v_mer_tgt_sq / v_mer_sq);
                 vr1_d *= sm;
                 vz1   *= sm;
-                for(int d = 0; d < 3; d++) {
-                    const double eR1 =  cpd * eR0[d] + spd * eT0[d];
-                    const double eT1 = -spd * eR0[d] + cpd * eT0[d];
-                    v1_out[d] = vr1_d * eR1 + vt1_d * eT1 + vz1 * sh_eff.disk_axis[d];
-                }
+            } else {
+                const double sgn = (e_d >= 1.0e-6) ? (sin(eta1_d) >= 0.0 ? 1.0 : -1.0) : (vR0_rad >= 0.0 ? 1.0 : -1.0);
+                vr1_d = sgn * sqrt(v_mer_tgt_sq);
+                vz1   = 0.0;
+            }
+            for(int d = 0; d < 3; d++) {
+                const double eR1 =  cpd * eR0[d] + spd * eT0[d];
+                const double eT1 = -spd * eR0[d] + cpd * eT0[d];
+                v1_out[d] = vr1_d * eR1 + vt1_d * eT1 + vz1 * sh_eff.disk_axis[d];
             }
         }
         E1_out = 0.5 * (v1_out[0]*v1_out[0] + v1_out[1]*v1_out[1] + v1_out[2]*v1_out[2]) + phi1_phys;
