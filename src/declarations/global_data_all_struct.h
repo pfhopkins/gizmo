@@ -565,6 +565,12 @@ struct global_data_all_processes
     double InitMetallicityinSolar;
     double InitStellarAgeinGyr;
 #endif
+#ifdef SGCHEM_ACTS_ON_GAS
+    char SGChemTablesPath[256];     /*!< directory of energy-table-x.txt, H2-cooling-ratios.dat and wss_z_collis.txt */
+    double SGChemG0;                /*!< uniform far-UV field, 6-13.6 eV, in Habing units (solar neighbourhood 1.7), unattenuated */
+    double SGChemCosmicRayIonRate;  /*!< cosmic-ray ionisation rate of H [s^-1] */
+    double SGChemDustToGasRatio;    /*!< dust-to-gas ratio at solar metallicity, relative to the Milky Way */
+#endif
 
 #if defined(SINK_WIND_KICK) || defined(SINK_WIND_SPAWN)
     double Sink_accreted_fraction;

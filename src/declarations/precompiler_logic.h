@@ -560,10 +560,13 @@
 #endif
 /* a chemistry library that tracks species hands each cell's result to the shared cache (store_solved_chemistry in cell_data.h), which is
    where every other module reads it: the species fractions, and for molecular networks the H2 fraction. A new library defines these two */
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1))
+#if defined(SGCHEM) && (CHEMISTRYNETWORK+0 == 5)
+#define SGCHEM_ACTS_ON_GAS /* SGChem network 5 cools the gas and follows its species (cooling/sgchem/sgchem_gas.h); network 17 is a library only */
+#endif
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_SPECIES
 #endif
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2))
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_H2
 #endif
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)
