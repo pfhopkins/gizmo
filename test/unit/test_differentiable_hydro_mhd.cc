@@ -317,55 +317,63 @@ void test_microkernels() {
         if (!(corrupted_err > 1e-3)) std::exit(1);
     }
 
-    // 1d. MeshlessGeometryDiff (2D & 3D V_i, B_i, A_ij + Adaptive h_i({x}) IFT, ZERO-TAPE!)
+    // 1d. MeshlessGeometryDiff (2D & 3D V_i, B_i, A_ij + Adaptive h_i({x}) IFT, CubicSpline default + WendlandC2, 32 ngb, ZERO-TAPE!)
     double max_mg_fd = 0.0, max_mg_adj = 0.0, max_ift_fd = 0.0, max_ift_adj = 0.0;
-    for (int dim = 2; dim <= 3; ++dim) {
-        const int M = 24;
-        double dx[32][3] = {}, ddx[32][3] = {}, dx_bar[32][3] = {};
-        uint8_t in_mask[32] = {};
-        for (int m = 0; m < M; ++m) {
-            for (int d = 0; d < dim; ++d) {
-                dx[m][d] = rng.unif(-0.28, 0.28);
-                ddx[m][d] = rng.norm();
+    for (int kidx = 0; kidx < 2; ++kidx) {
+        MeshlessKernel mk = (kidx == 0) ? MeshlessKernel::CubicSpline : MeshlessKernel::WendlandC2;
+        for (int dim = 2; dim <= 3; ++dim) {
+            const int M = 64;
+            double dx[64][3] = {}, ddx[64][3] = {}, dx_bar[64][3] = {};
+            uint8_t in_mask[64] = {};
+            for (int m = 0; m < M; ++m) {
+                for (int d = 0; d < dim; ++d) {
+                    dx[m][d] = rng.unif(-0.35, 0.35);
+                    ddx[m][d] = rng.norm();
+                }
             }
+            const double N_tgt = 32.0; // GIZMO default DesNumNgb = 32
+            double hi = MeshlessGeometryDiff::solve_adaptive_h(M, dx, dim, N_tgt, 0.45, 40, mk);
+            double dhi = MeshlessGeometryDiff::adaptive_h_tangent(M, dx, ddx, dim, hi, mk);
+            for (int m = 0; m < M; ++m) {
+                double r2 = dx[m][0]*dx[m][0] + dx[m][1]*dx[m][1] + ((dim == 3) ? dx[m][2]*dx[m][2] : 0.0);
+                in_mask[m] = (r2 < hi * hi) ? 1u : 0u;
+            }
+
+            double Vi = 0.0, dVi = 0.0, Bi[3][3] = {}, dBi[3][3] = {};
+            MeshlessGeometryDiff::cell_volume_and_matrix_tangent(M, dx, ddx, in_mask, hi, dhi, dim, Vi, dVi, Bi, dBi, mk);
+            double Vb = rng.norm(), Bb[3][3] = {}, hb = 0.0;
+            for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) Bb[a][b] = rng.norm();
+            MeshlessGeometryDiff::cell_volume_and_matrix_adjoint(M, dx, in_mask, hi, dim, Vb, Bb, dx_bar, &hb, mk);
+            MeshlessGeometryDiff::adaptive_h_adjoint(M, dx, dim, hi, hb, dx_bar, mk);
+
+            double lhs = Vb * dVi;
+            for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) lhs += Bb[a][b] * dBi[a][b];
+            double rhs = 0.0;
+            for (int m = 0; m < M; ++m) for (int d = 0; d < dim; ++d) rhs += dx_bar[m][d] * ddx[m][d];
+            max_ift_adj = std::max(max_ift_adj, rel_err(lhs, rhs));
+
+            double dxp[64][3] = {}, dxm[64][3] = {}, Vp, Vm, Bp[3][3], Bm[3][3];
+            for (int m = 0; m < M; ++m)
+                for (int d = 0; d < dim; ++d) { dxp[m][d] = dx[m][d] + h*ddx[m][d]; dxm[m][d] = dx[m][d] - h*ddx[m][d]; }
+            double hp = MeshlessGeometryDiff::solve_adaptive_h(M, dxp, dim, N_tgt, hi, 40, mk);
+            double hm_ = MeshlessGeometryDiff::solve_adaptive_h(M, dxm, dim, N_tgt, hi, 40, mk);
+            // Cold-start convergence from tiny h (zero initial neighbors -> df_dh == 0 branch) and large h
+            double h_cold_lo = MeshlessGeometryDiff::solve_adaptive_h(M, dx, dim, N_tgt, 0.02 * hi, 40, mk);
+            double h_cold_hi = MeshlessGeometryDiff::solve_adaptive_h(M, dx, dim, N_tgt, 3.0 * hi, 40, mk);
+            max_ift_fd = std::max(max_ift_fd, rel_err(h_cold_lo, hi));
+            max_ift_fd = std::max(max_ift_fd, rel_err(h_cold_hi, hi));
+            max_ift_fd = std::max(max_ift_fd, rel_err(dhi, (hp - hm_) / (2.0 * h)));
+            MeshlessGeometryDiff::cell_volume_and_matrix(M, dxp, in_mask, hp, dim, Vp, Bp, mk);
+            MeshlessGeometryDiff::cell_volume_and_matrix(M, dxm, in_mask, hm_, dim, Vm, Bm, mk);
+            max_mg_fd = std::max(max_mg_fd, rel_err(dVi, (Vp - Vm) / (2.0 * h)));
+            for (int a = 0; a < dim; ++a)
+                for (int b = 0; b < dim; ++b)
+                    max_mg_fd = std::max(max_mg_fd, rel_err(dBi[a][b], (Bp[a][b] - Bm[a][b]) / (2.0 * h)));
+            max_mg_adj = max_ift_adj;
         }
-        double N_tgt = (dim == 2) ? 6.5 : 5.5;
-        double hi = MeshlessGeometryDiff::solve_adaptive_h(M, dx, dim, N_tgt, 0.45);
-        double dhi = MeshlessGeometryDiff::adaptive_h_tangent(M, dx, ddx, dim, hi);
-        for (int m = 0; m < M; ++m) {
-            double r2 = dx[m][0]*dx[m][0] + dx[m][1]*dx[m][1] + ((dim == 3) ? dx[m][2]*dx[m][2] : 0.0);
-            in_mask[m] = (r2 < hi * hi) ? 1u : 0u;
-        }
-
-        double Vi = 0.0, dVi = 0.0, Bi[3][3] = {}, dBi[3][3] = {};
-        MeshlessGeometryDiff::cell_volume_and_matrix_tangent(M, dx, ddx, in_mask, hi, dhi, dim, Vi, dVi, Bi, dBi);
-        double Vb = rng.norm(), Bb[3][3] = {}, hb = 0.0;
-        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) Bb[a][b] = rng.norm();
-        MeshlessGeometryDiff::cell_volume_and_matrix_adjoint(M, dx, in_mask, hi, dim, Vb, Bb, dx_bar, &hb);
-        MeshlessGeometryDiff::adaptive_h_adjoint(M, dx, dim, hi, hb, dx_bar);
-
-        double lhs = Vb * dVi;
-        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) lhs += Bb[a][b] * dBi[a][b];
-        double rhs = 0.0;
-        for (int m = 0; m < M; ++m) for (int d = 0; d < dim; ++d) rhs += dx_bar[m][d] * ddx[m][d];
-        max_ift_adj = std::max(max_ift_adj, rel_err(lhs, rhs));
-
-        double dxp[32][3] = {}, dxm[32][3] = {}, Vp, Vm, Bp[3][3], Bm[3][3];
-        for (int m = 0; m < M; ++m)
-            for (int d = 0; d < dim; ++d) { dxp[m][d] = dx[m][d] + h*ddx[m][d]; dxm[m][d] = dx[m][d] - h*ddx[m][d]; }
-        double hp = MeshlessGeometryDiff::solve_adaptive_h(M, dxp, dim, N_tgt, hi);
-        double hm_ = MeshlessGeometryDiff::solve_adaptive_h(M, dxm, dim, N_tgt, hi);
-        max_ift_fd = std::max(max_ift_fd, rel_err(dhi, (hp - hm_) / (2.0 * h)));
-        MeshlessGeometryDiff::cell_volume_and_matrix(M, dxp, in_mask, hp, dim, Vp, Bp);
-        MeshlessGeometryDiff::cell_volume_and_matrix(M, dxm, in_mask, hm_, dim, Vm, Bm);
-        max_mg_fd = std::max(max_mg_fd, rel_err(dVi, (Vp - Vm) / (2.0 * h)));
-        for (int a = 0; a < dim; ++a)
-            for (int b = 0; b < dim; ++b)
-                max_mg_fd = std::max(max_mg_fd, rel_err(dBi[a][b], (Bp[a][b] - Bm[a][b]) / (2.0 * h)));
-        max_mg_adj = max_ift_adj;
     }
-    check_bar("MeshlessGeometryDiff (2D+3D V_i,B_i+IFT h_i) vs FD", std::max(max_mg_fd, max_ift_fd), 1e-7);
-    check_bar("MeshlessGeometryDiff (zero-tape + IFT) <y_bar, J dx>", max_mg_adj, 1e-13);
+    check_bar("MeshlessGeometryDiff (CubicSpline+Wendland 32ngb IFT) FD", std::max(max_mg_fd, max_ift_fd), 1e-7);
+    check_bar("MeshlessGeometryDiff (CubicSpline+Wendland IFT) <y_b,Jdx>", max_mg_adj, 1e-13);
 
     // 1e. GravityDiff: Periodic 2D/3D FFT Poisson Implicit Adjoint + KDK Kick + Softened N-Body Particle Gravity
     double max_pg_adj = 0.0, max_pk_fd = 0.0, max_pk_adj = 0.0;
@@ -624,16 +632,18 @@ void test_multistep_rollouts_and_revolve() {
         }
     }
 
-    // 2b. Moving Meshless MFM & MFV 2D Ideal MHD (fixed-h AND adaptive-h IFT + x_bar<->Q_bar cross-coupling!)
+    // 2b. Meshless MFM & MFV 2D Ideal MHD (default CubicSpline + 32 ngb, fixed-h AND adaptive-h IFT, sparse hash O(N) path!)
     for (int mode = 0; mode < 3; ++mode) {
-        bool mfm_flag = (mode == 1);
+        bool mfm_flag = (mode >= 1);
         bool adap_h   = (mode == 2);
         DiffConfig cfg;
         cfg.dim = 2; cfg.mhd = true; cfg.use_hlld = true; cfg.mfm_lagrangian = mfm_flag;
         cfg.powell_source = true; cfg.dedner_damping = true; cfg.ch_dedner = 1.4;
+        // Default cfg.meshless_kernel == MeshlessKernel::CubicSpline, default N_ngb_target == 32.0!
 
-        const int nx_p = 5, ny_p = 5, N = nx_p * ny_p, nv = 9, K = 4;
-        MeshlessDiffSolver msolver(N, 1.0, 1.0, 1.0, 0.48, true, cfg, adap_h, 5.5);
+        const int nx_p = 9, ny_p = 9, N = nx_p * ny_p, nv = 9, K = 4; // N=81 exercises sparse spatial-hash + 32 ngb!
+        const double h_init = std::sqrt(32.0 / (kPi * N)); // exact cubic-spline radius for 32 neighbors
+        MeshlessDiffSolver msolver(N, 1.0, 1.0, 1.0, h_init, true, cfg, adap_h, 32.0);
         std::vector<double> x0(3*N, 0.0), Q0(nv*N, 0.0), dx0(3*N, 0.0), dQ0(nv*N, 0.0), xKb(3*N, 0.0), QKb(nv*N, 0.0);
         for (int j = 0; j < ny_p; ++j) {
             for (int i = 0; i < nx_p; ++i) {
@@ -641,10 +651,16 @@ void test_multistep_rollouts_and_revolve() {
                 x0[3*p+0] = (i + 0.5)/nx_p + 0.025*rng.unif(-1.0, 1.0);
                 x0[3*p+1] = (j + 0.5)/ny_p + 0.025*rng.unif(-1.0, 1.0);
                 double Vapprox = 1.0 / N;
-                double W[9] = {1.0 + 0.2*std::sin(2*kPi*x0[3*p] + 0.13),
-                               0.21 + 0.10*std::cos(2*kPi*x0[3*p+1] + 0.29),
-                               0.16 - 0.08*std::sin(2*kPi*x0[3*p] + 0.47), 0.0,
-                               1.2 + 0.2*std::cos(2*kPi*x0[3*p] + 0.61), 0.35, 0.2, 0.1, 0.0};
+                double xx = x0[3*p+0], yy = x0[3*p+1];
+                double W[9] = {1.0 + 0.2*std::sin(2*kPi*xx + 0.13) + 0.1*std::cos(2*kPi*yy + 0.37),
+                               0.21 + 0.10*std::cos(2*kPi*yy + 0.29) + 0.05*std::sin(2*kPi*xx + 0.71),
+                               0.16 - 0.08*std::sin(2*kPi*xx + 0.47) + 0.06*std::cos(2*kPi*yy + 0.19),
+                               0.05 + 0.07*std::sin(2*kPi*(xx + yy) + 0.53),
+                               1.2 + 0.2*std::cos(2*kPi*xx + 0.61) + 0.12*std::sin(2*kPi*yy + 0.23),
+                               0.35 + 0.08*std::cos(2*kPi*yy + 0.83) + 0.04*std::sin(2*kPi*xx + 0.11),
+                               0.20 + 0.07*std::sin(2*kPi*xx + 0.41) - 0.05*std::cos(2*kPi*yy + 0.97),
+                               0.10 + 0.06*std::cos(2*kPi*(xx - yy) + 0.17),
+                               0.02 + 0.04*std::sin(2*kPi*xx + 0.67) + 0.03*std::cos(2*kPi*yy + 0.31)};
                 double U[9]; PrimConsDiff::prim_to_cons(W, U, cfg);
                 for (int v = 0; v < nv; ++v) { Q0[nv*p+v] = Vapprox*U[v]; dQ0[nv*p+v] = rng.norm(); QKb[nv*p+v] = rng.norm(); }
                 dx0[3*p+0] = 0.1*rng.norm(); dx0[3*p+1] = 0.1*rng.norm();
@@ -663,12 +679,12 @@ void test_multistep_rollouts_and_revolve() {
         double lhs = 0.0, rhs = 0.0;
         for (int k = 0; k < 3*N; ++k) { lhs += xKb[k]*dxc[k]; rhs += xbc[k]*dx0[k]; }
         for (int k = 0; k < nv*N; ++k) { lhs += QKb[k]*dQc[k]; rhs += Qbc[k]*dQ0[k]; }
-        const char* tag = (mode == 0) ? "MFV" : ((mode == 1) ? "MFM" : "MFV+AdaptiveH-IFT");
+        const char* tag = (mode == 0) ? "2nd-Order MFV" : ((mode == 1) ? "2nd-Order MFM" : "2nd-Order MFM+AdaptiveH-IFT");
         char label[128];
-        std::snprintf(label, sizeof(label), "Moving Meshless %s MHD 4-step <bar, J dx>", tag);
+        std::snprintf(label, sizeof(label), "Meshless %s MHD 4-step <bar, J dx>", tag);
         check_bar(label, rel_err(lhs, rhs), 1e-13);
 
-        const double h_m = 1e-7;
+        const double h_m = 1e-8;
         std::vector<double> xp(3*N), xm(3*N), Qp(nv*N), Qm(nv*N);
         for (int k = 0; k < 3*N; ++k) { xp[k] = x0[k] + h_m*dx0[k]; xm[k] = x0[k] - h_m*dx0[k]; }
         for (int k = 0; k < nv*N; ++k) { Qp[k] = Q0[k] + h_m*dQ0[k]; Qm[k] = Q0[k] - h_m*dQ0[k]; }
@@ -679,7 +695,7 @@ void test_multistep_rollouts_and_revolve() {
         double fd_p = 0.0;
         for (int k = 0; k < 3*N; ++k) fd_p += xKb[k]*(xp[k] - xm[k])/(2.0*h_m);
         for (int k = 0; k < nv*N; ++k) fd_p += QKb[k]*(Qp[k] - Qm[k])/(2.0*h_m);
-        std::snprintf(label, sizeof(label), "Moving Meshless %s MHD 4-step vs central FD", tag);
+        std::snprintf(label, sizeof(label), "Meshless %s MHD 4-step vs central FD", tag);
         check_bar(label, rel_err(rhs, fd_p), 1e-6);
 
         // Verify exact mass conservation gradient & non-zero cross-step x_bar <-> Q_bar coupling
@@ -694,7 +710,7 @@ void test_multistep_rollouts_and_revolve() {
                 for (int v = 1; v < nv; ++v) m_err = std::max(m_err, std::abs(Qbc[nv*i+v]));
                 for (int d = 0; d < 3; ++d) m_err = std::max(m_err, std::abs(xbc[3*i+d]));
             }
-            check_bar("Moving Meshless MFM MHD mass-conservation grad", m_err, 1e-13);
+            check_bar("Meshless 2nd-Order MFM MHD mass-conservation grad", m_err, 1e-13);
         }
     }
 }
@@ -774,6 +790,112 @@ void test_coupled_gravity_feedback_mhd() {
                              rel_err(fb_f.eta_E, fb_r.eta_E), rel_err(fb_f.eps_ff, fb_r.eps_ff)});
     for (int i = 0; i < nc; ++i) for (int v = 0; v < nv; ++v) rdiff = std::max(rdiff, rel_err(hf(i,v), hr(i,v)));
     check_bar("Coupled Grav+FB+MHD Revolve (K=16,S=4) vs Full-Tape", rdiff, 1e-14);
+
+    // 3d. Coupled 2nd-order Meshless MFM + Plummer N-Body Self-Gravity + Shepard Feedback + Revolve!
+    {
+        DiffConfig mcfg;
+        mcfg.dim = 2; mcfg.mhd = true; mcfg.use_hlld = true; mcfg.mfm_lagrangian = true;
+        mcfg.limiter_mode = 1; mcfg.ch_dedner = 1.4;
+        GravityConfig mgc; mgc.enabled = true; mgc.G = 0.25; mgc.softening = 0.12;
+        FeedbackConfig mfc; mfc.enabled = true; mfc.h_fb = 0.32; mfc.r_soft = 0.04; mfc.G_sk = 0.25; mfc.e_sk = 0.2;
+        mfc.sources = {{{0.48, 0.52, 0.0}, 1.0}};
+        FeedbackParams mfp{0.20, 0.35, 0.60, 0.08};
+        FeedbackParams dmf{0.15, -0.22, 0.31, -0.05};
+
+        const int nx_p = 9, ny_p = 9, Np = nx_p * ny_p, Km = 3;
+        const double h_m = std::sqrt(32.0 / (kPi * Np));
+        const double dt_m = 0.004;
+        MeshlessDiffSolver msolver(Np, 1.0, 1.0, 1.0, h_m, true, mcfg, true, 32.0, mgc, mfc, mfp);
+
+        std::vector<double> x0(3 * Np, 0.0), Q0(nv * Np, 0.0);
+        std::vector<double> dx0(3 * Np, 0.0), dQ0(nv * Np, 0.0);
+        std::vector<double> xKb(3 * Np, 0.0), QKb(nv * Np, 0.0);
+        for (int j = 0; j < ny_p; ++j) {
+            for (int i = 0; i < nx_p; ++i) {
+                int p = j * nx_p + i;
+                double px = (i + 0.5) / nx_p + 0.015 * rng.unif(-1.0, 1.0);
+                double py = (j + 0.5) / ny_p + 0.015 * rng.unif(-1.0, 1.0);
+                x0[3 * p + 0] = px; x0[3 * p + 1] = py;
+                double W[9] = {
+                    1.0 + 0.25 * std::sin(2 * kPi * px) + 0.15 * std::cos(2 * kPi * py),
+                    0.22 * std::cos(2 * kPi * py) - 0.10 * std::sin(2 * kPi * px),
+                    -0.18 * std::sin(2 * kPi * px) + 0.12 * std::cos(2 * kPi * py),
+                    0.07 * std::sin(2 * kPi * (px + py)),
+                    1.10 + 0.20 * std::cos(2 * kPi * px) + 0.12 * std::sin(2 * kPi * py),
+                    0.35 + 0.10 * std::sin(2 * kPi * py),
+                    0.20 + 0.08 * std::cos(2 * kPi * px),
+                    0.05 + 0.04 * std::sin(2 * kPi * (px - py)),
+                    0.02 * std::cos(2 * kPi * (px + py))
+                };
+                double U[9]; PrimConsDiff::prim_to_cons(W, U, mcfg);
+                for (int v = 0; v < nv; ++v) {
+                    Q0[nv * p + v] = (1.0 / Np) * U[v];
+                    dQ0[nv * p + v] = 0.01 * rng.norm();
+                    QKb[nv * p + v] = rng.norm();
+                }
+                for (int d = 0; d < 2; ++d) {
+                    dx0[3 * p + d] = 0.002 * rng.norm();
+                    xKb[3 * p + d] = rng.norm();
+                }
+            }
+        }
+
+        std::vector<MeshlessStepTape> mtapes;
+        std::vector<double> xK(3 * Np), QK(nv * Np), x0b(3 * Np, 0.0), Q0b(nv * Np, 0.0);
+        FeedbackParams mfb_bar{};
+        msolver.rollout_forward_with_tape(x0.data(), Q0.data(), Km, dt_m, xK.data(), QK.data(), mtapes);
+        msolver.rollout_adjoint_from_tape(mtapes, xKb.data(), QKb.data(), x0b.data(), Q0b.data(), &mfb_bar);
+
+        std::vector<double> dxc = dx0, dQc = dQ0, dxn(3 * Np), dQn(nv * Np);
+        for (int s = 0; s < Km; ++s) {
+            msolver.step_tangent(mtapes[s], dxc.data(), dQc.data(), dxn.data(), dQn.data(), dmf);
+            dxc.swap(dxn); dQc.swap(dQn);
+        }
+        double mlhs = 0.0, mrhs = mfb_bar.eta_M * dmf.eta_M + mfb_bar.eta_p * dmf.eta_p
+                                + mfb_bar.eta_E * dmf.eta_E + mfb_bar.eps_ff * dmf.eps_ff;
+        for (int k = 0; k < 3 * Np; ++k) { mlhs += xKb[k] * dxc[k]; mrhs += x0b[k] * dx0[k]; }
+        for (int k = 0; k < nv * Np; ++k) { mlhs += QKb[k] * dQc[k]; mrhs += Q0b[k] * dQ0[k]; }
+        check_bar("Coupled Grav+FB+2nd-Order MFM 3-step <bar, J(dx0,dQ0,dth)>", rel_err(mlhs, mrhs), 1e-13);
+
+        // Central FD on joint (x0, Q0, theta_fb)
+        const double h_fd = 1e-8;
+        FeedbackParams mfpp{mfp.eta_M + h_fd * dmf.eta_M, mfp.eta_p + h_fd * dmf.eta_p,
+                            mfp.eta_E + h_fd * dmf.eta_E, mfp.eps_ff + h_fd * dmf.eps_ff};
+        FeedbackParams mfpm{mfp.eta_M - h_fd * dmf.eta_M, mfp.eta_p - h_fd * dmf.eta_p,
+                            mfp.eta_E - h_fd * dmf.eta_E, mfp.eps_ff - h_fd * dmf.eps_ff};
+        MeshlessDiffSolver msp(Np, 1.0, 1.0, 1.0, h_m, true, mcfg, true, 32.0, mgc, mfc, mfpp);
+        MeshlessDiffSolver msm(Np, 1.0, 1.0, 1.0, h_m, true, mcfg, true, 32.0, mgc, mfc, mfpm);
+        std::vector<double> xp(3 * Np), xm(3 * Np), Qp(nv * Np), Qm(nv * Np);
+        for (int k = 0; k < 3 * Np; ++k) { xp[k] = x0[k] + h_fd * dx0[k]; xm[k] = x0[k] - h_fd * dx0[k]; }
+        for (int k = 0; k < nv * Np; ++k) { Qp[k] = Q0[k] + h_fd * dQ0[k]; Qm[k] = Q0[k] - h_fd * dQ0[k]; }
+        std::vector<double> xKp(3 * Np), QKp(nv * Np), xKm(3 * Np), QKm(nv * Np);
+        std::vector<MeshlessStepTape> tp_dummy, tm_dummy;
+        msp.rollout_forward_with_tape(xp.data(), Qp.data(), Km, dt_m, xKp.data(), QKp.data(), tp_dummy);
+        msm.rollout_forward_with_tape(xm.data(), Qm.data(), Km, dt_m, xKm.data(), QKm.data(), tm_dummy);
+        double mfd = 0.0;
+        for (int k = 0; k < 3 * Np; ++k) mfd += xKb[k] * (xKp[k] - xKm[k]) / (2.0 * h_fd);
+        for (int k = 0; k < nv * Np; ++k) mfd += QKb[k] * (QKp[k] - QKm[k]) / (2.0 * h_fd);
+        check_bar("Coupled Grav+FB+2nd-Order MFM 3-step adjoint vs central FD", rel_err(mrhs, mfd), 1e-6);
+
+        // Meshless Revolve (K=10, S=3) vs Full-Tape on Coupled Grav+FB+2nd-Order MFM
+        const int Kmr = 10, Smr = 3;
+        std::vector<MeshlessStepTape> mft;
+        std::vector<double> xKf(3 * Np), QKf(nv * Np), x0bf(3 * Np, 0.0), Q0bf(nv * Np, 0.0);
+        std::vector<double> xKr(3 * Np), QKr(nv * Np), x0br(3 * Np, 0.0), Q0br(nv * Np, 0.0);
+        FeedbackParams mfb_f{}, mfb_r{};
+        int fwd_evals = 0;
+        msolver.rollout_forward_with_tape(x0.data(), Q0.data(), Kmr, dt_m, xKf.data(), QKf.data(), mft);
+        msolver.rollout_adjoint_from_tape(mft, xKb.data(), QKb.data(), x0bf.data(), Q0bf.data(), &mfb_f);
+        msolver.rollout_adjoint_revolve(x0.data(), Q0.data(), Kmr, dt_m, Smr, xKr.data(), QKr.data(),
+                                        xKb.data(), QKb.data(), x0br.data(), Q0br.data(), &fwd_evals, &mfb_r);
+        double mrdiff = std::max({rel_err(mfb_f.eta_M, mfb_r.eta_M), rel_err(mfb_f.eta_p, mfb_r.eta_p),
+                                  rel_err(mfb_f.eta_E, mfb_r.eta_E), rel_err(mfb_f.eps_ff, mfb_r.eps_ff)});
+        for (int k = 0; k < 3 * Np; ++k) mrdiff = std::max(mrdiff, rel_err(x0bf[k], x0br[k]));
+        for (int k = 0; k < nv * Np; ++k) mrdiff = std::max(mrdiff, rel_err(Q0bf[k], Q0br[k]));
+        std::printf("  Coupled Grav+FB+MFM Revolve (K=%d, S=%d): fwd_evals=%d (vs %d naive)\n",
+                    Kmr, Smr, fwd_evals, Kmr * (Kmr + 1) / 2);
+        check_bar("Coupled Grav+FB+2nd-Order MFM Revolve (K=10,S=3) vs Full-Tape", mrdiff, 1e-14);
+    }
 }
 
 // ============================================================================
@@ -872,6 +994,30 @@ void test_autodiff_pitfalls_and_modes() {
             CartesianDiffSolver cap_solver(g, cap_cfg, gc);
             double dt_cap = cap_solver.compute_cfl_dt(U0, 0.0, am, mr, cm);
             check_bar("AdaptiveDiff CFL dt_max upper clamp exactness", std::abs(dt_cap - cap_cfg.dt_max), 1e-14);
+
+            // 3D CFL invariant check (exercises 3rd-axis wave speed & active_axes == 3 branch)
+            CartesianGridSpec g3{4, 4, 4, 1.0, 0.9, 0.8};
+            DiffConfig cfg3 = cfg; cfg3.dim = 3;
+            Kokkos::View<double**> U3("U3_cfl", g3.ncells(), nv);
+            fill_generic_mhd_ic(g3, cfg3, U3);
+            CartesianDiffSolver s3(g3, cfg3);
+            int am3 = -1; double mr3 = 0.0; uint32_t cm3 = 0u;
+            (void)s3.compute_cfl_dt(U3, 0.0, am3, mr3, cm3);
+            auto hU3 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), U3);
+            double true_mr3 = 0.0;
+            for (int i = 0; i < g3.ncells(); ++i) {
+                double u[9], w[9];
+                for (int v = 0; v < nv; ++v) u[v] = hU3(i, v);
+                PrimConsDiff::cons_to_prim(u, w, cfg3);
+                double cfx = RiemannDiff::fast_speed_t(w[0], w[4], w[5], w[6], w[7], cfg3.gamma, true);
+                double cfy = RiemannDiff::fast_speed_t(w[0], w[4], w[6], w[7], w[5], cfg3.gamma, true);
+                double cfz = RiemannDiff::fast_speed_t(w[0], w[4], w[7], w[5], w[6], cfg3.gamma, true);
+                double r3 = (std::abs(w[1]) + cfx) / g3.dx()
+                          + (std::abs(w[2]) + cfy) / g3.dy()
+                          + (std::abs(w[3]) + cfz) / g3.dz();
+                true_mr3 = std::max(true_mr3, r3);
+            }
+            check_bar("AdaptiveDiff 3D CFL exact argmax rate vs direct scan", rel_err(mr3, true_mr3), 1e-12);
         }
         std::snprintf(buf, sizeof(buf), "%s <UK_bar, J dU0>", tag);
         check_bar(buf, rel_err(lhs, rhs), 1e-13);
@@ -1144,6 +1290,144 @@ void test_superbubble_feedback_inverse_recovery() {
     check_bar("Superbubble loss reduction L_final / L_init", L_cur / L0, 1e-5);
 }
 
+// ============================================================================
+// [6] Noether / Unit-Scaling Symmetry Test (CGS ISM vs Code Units, 10^-27 rho!)
+// ============================================================================
+void test_unit_scaling_noether_symmetry() {
+    std::printf("\n[6] Unit-Scaling (Noether) Symmetry Test (alpha_L=1e20, alpha_M=1e33, alpha_T=1e14 -> rho~1e-27):\n");
+    Rng rng(314159265ULL);
+
+    // Extreme astrophysical unit rescaling (sim -> CGS ISM scale!)
+    const double aL = 1.0e20;
+    const double aM = 1.0e33;
+    const double aT = 1.0e14;
+    const double aV = aL / aT;                       // 1e6  (velocity)
+    const double aRho = aM / (aL * aL * aL);         // 1e-27 (3D density scale)
+    const double aP = aRho * aV * aV;                // 1e-15 (pressure / energy density)
+    const double aB = std::sqrt(aP);                 // 3.16e-8 (magnetic field)
+    const double aPsi = aB * aV;                     // 3.16e-2 (Dedner psi)
+    const double u_scale[9] = {aRho, aRho * aV, aRho * aV, aRho * aV, aP, aB, aB, aB, aPsi};
+
+    // 6a. Cartesian 2D Ideal MHD (smooth_riemann + AdaptiveDiff + L_p smooth CFL)
+    {
+        CartesianGridSpec g1{10, 8, 1, 1.0, 0.8, 1.0};
+        CartesianGridSpec g2{10, 8, 1, 1.0 * aL, 0.8 * aL, 1.0 * aL};
+        DiffConfig c1, c2;
+        c1.dim = 2; c1.mhd = true; c1.use_hlld = true; c1.limiter_mode = 1;
+        c1.ch_dedner = 1.5; c1.smooth_riemann_eps = 0.02;
+        c1.dt_mode = DtMode::AdaptiveDiff; c1.cfl = 0.25; c1.t_end = 0.03; c1.smooth_cfl_beta = 20.0;
+        c2 = c1; c2.ch_dedner = c1.ch_dedner * aV; c2.t_end = c1.t_end * aT;
+
+        const int nc = g1.ncells(), nv = 9;
+        Kokkos::View<double**> U1("ns_U1", nc, nv), U2("ns_U2", nc, nv);
+        Kokkos::View<double**> UK1("ns_UK1", nc, nv), UK2("ns_UK2", nc, nv);
+        Kokkos::View<double**> bK1("ns_bK1", nc, nv), bK2("ns_bK2", nc, nv);
+        Kokkos::View<double**> b01("ns_b01", nc, nv), b02("ns_b02", nc, nv);
+        fill_generic_mhd_ic(g1, c1, U1);
+        auto h1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), U1);
+        auto h2 = Kokkos::create_mirror_view(U2);
+        auto hb1 = Kokkos::create_mirror_view(bK1), hb2 = Kokkos::create_mirror_view(bK2);
+        for (int i = 0; i < nc; ++i)
+            for (int v = 0; v < nv; ++v) {
+                h2(i, v) = h1(i, v) * u_scale[v];
+                double gval = rng.norm();
+                hb1(i, v) = gval;
+                hb2(i, v) = gval / u_scale[v]; // dimensionless loss J = sum bK * UK
+            }
+        Kokkos::deep_copy(U2, h2); Kokkos::deep_copy(bK1, hb1); Kokkos::deep_copy(bK2, hb2);
+
+        CartesianDiffSolver s1(g1, c1), s2(g2, c2);
+        std::vector<CartesianStepTape> t1, t2;
+        s1.rollout_forward_with_tape(U1, 40, 0.0, UK1, t1);
+        s2.rollout_forward_with_tape(U2, 40, 0.0, UK2, t2);
+        s1.rollout_adjoint_from_tape(t1, bK1, b01);
+        s2.rollout_adjoint_from_tape(t2, bK2, b02);
+
+        auto hK1 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), UK1);
+        auto hK2 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), UK2);
+        auto h01 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), b01);
+        auto h02 = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), b02);
+        double max_fwd = 0.0, max_adj = 0.0;
+        for (int i = 0; i < nc; ++i)
+            for (int v = 0; v < nv; ++v) {
+                max_fwd = std::max(max_fwd, rel_err(hK1(i, v), hK2(i, v) / u_scale[v]));
+                max_adj = std::max(max_adj, rel_err(h01(i, v), h02(i, v) * u_scale[v]));
+            }
+        check_bar("Noether unit-scaling Cartesian MHD forward (rho~1e-27)", max_fwd, 1e-12);
+        check_bar("Noether unit-scaling Cartesian MHD adjoint (rho~1e-27)", max_adj, 1e-12);
+    }
+
+    // 6b. 2nd-Order Meshless MFM & MFV (CubicSpline, 32 ngb, Adaptive-H IFT)
+    for (int mfm_mode = 0; mfm_mode <= 1; ++mfm_mode) {
+        DiffConfig c1, c2;
+        c1.dim = 2; c1.mhd = true; c1.use_hlld = true; c1.mfm_lagrangian = (mfm_mode == 1);
+        c1.limiter_mode = 1; c1.ch_dedner = 1.4;
+        c2 = c1; c2.ch_dedner = c1.ch_dedner * aV;
+
+        const int nx_p = 9, ny_p = 9, N = nx_p * ny_p, nv = 9, K = 3;
+        const double h1 = std::sqrt(32.0 / (kPi * N));
+        const double aVol2 = aL * aL; // 2D cell volume scales as aL^2
+        MeshlessDiffSolver ms1(N, 1.0, 1.0, 1.0, h1, true, c1, true, 32.0);
+        MeshlessDiffSolver ms2(N, aL, aL, aL, h1 * aL, true, c2, true, 32.0);
+
+        std::vector<double> x1(3*N, 0), Q1(nv*N, 0), x2(3*N, 0), Q2(nv*N, 0);
+        std::vector<double> bxK1(3*N, 0), bQK1(nv*N, 0), bxK2(3*N, 0), bQK2(nv*N, 0);
+        for (int j = 0; j < ny_p; ++j)
+            for (int i = 0; i < nx_p; ++i) {
+                int p = j * nx_p + i;
+                x1[3*p+0] = (i + 0.5) / nx_p + 0.02 * rng.unif(-1.0, 1.0);
+                x1[3*p+1] = (j + 0.5) / ny_p + 0.02 * rng.unif(-1.0, 1.0);
+                x2[3*p+0] = x1[3*p+0] * aL;
+                x2[3*p+1] = x1[3*p+1] * aL;
+                double W[9] = {1.0 + 0.25*std::sin(2*kPi*x1[3*p]), 0.2*std::cos(2*kPi*x1[3*p+1]),
+                               -0.15*std::sin(2*kPi*x1[3*p]), 0.0, 1.1 + 0.2*std::cos(2*kPi*x1[3*p]),
+                               0.35, 0.2, 0.05, 0.0};
+                double U[9]; PrimConsDiff::prim_to_cons(W, U, c1);
+                for (int v = 0; v < nv; ++v) {
+                    Q1[nv*p+v] = (1.0 / N) * U[v];
+                    Q2[nv*p+v] = Q1[nv*p+v] * (aVol2 * u_scale[v]);
+                    double gv = rng.norm();
+                    bQK1[nv*p+v] = gv;
+                    bQK2[nv*p+v] = gv / (aVol2 * u_scale[v]);
+                }
+                for (int d = 0; d < 2; ++d) {
+                    double gx = rng.norm();
+                    bxK1[3*p+d] = gx;
+                    bxK2[3*p+d] = gx / aL;
+                }
+            }
+        std::vector<MeshlessStepTape> mt1(K), mt2(K);
+        auto xc1 = x1, Qc1 = Q1, xc2 = x2, Qc2 = Q2;
+        std::vector<double> xn1(3*N), Qn1(nv*N), xn2(3*N), Qn2(nv*N);
+        const double dt1 = 0.004, dt2 = dt1 * aT;
+        for (int s = 0; s < K; ++s) {
+            ms1.step_forward(xc1.data(), Qc1.data(), dt1, xn1.data(), Qn1.data(), &mt1[s]); xc1 = xn1; Qc1 = Qn1;
+            ms2.step_forward(xc2.data(), Qc2.data(), dt2, xn2.data(), Qn2.data(), &mt2[s]); xc2 = xn2; Qc2 = Qn2;
+        }
+        std::vector<double> bx01(3*N), bQ01(nv*N), bx02(3*N), bQ02(nv*N);
+        ms1.rollout_adjoint_from_tape(mt1, bxK1.data(), bQK1.data(), bx01.data(), bQ01.data());
+        ms2.rollout_adjoint_from_tape(mt2, bxK2.data(), bQK2.data(), bx02.data(), bQ02.data());
+
+        double max_fwd = 0.0, max_adj = 0.0;
+        for (int p = 0; p < N; ++p) {
+            for (int d = 0; d < 2; ++d) {
+                max_fwd = std::max(max_fwd, rel_err(xc1[3*p+d], xc2[3*p+d] / aL));
+                max_adj = std::max(max_adj, rel_err(bx01[3*p+d], bx02[3*p+d] * aL));
+            }
+            for (int v = 0; v < nv; ++v) {
+                double qs = aVol2 * u_scale[v];
+                max_fwd = std::max(max_fwd, rel_err(Qc1[nv*p+v], Qc2[nv*p+v] / qs));
+                max_adj = std::max(max_adj, rel_err(bQ01[nv*p+v], bQ02[nv*p+v] * qs));
+            }
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "Noether unit-scaling 2nd-order %s forward (rho~1e-27)", mfm_mode ? "MFM" : "MFV");
+        check_bar(buf, max_fwd, 1e-12);
+        std::snprintf(buf, sizeof(buf), "Noether unit-scaling 2nd-order %s adjoint (rho~1e-27)", mfm_mode ? "MFM" : "MFV");
+        check_bar(buf, max_adj, 1e-12);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1156,6 +1440,7 @@ int main(int argc, char** argv) {
         test_autodiff_pitfalls_and_modes();
         test_brio_wu_inverse_recovery();
         test_superbubble_feedback_inverse_recovery();
+        test_unit_scaling_noether_symmetry();
         std::printf("\nALL DIFFERENTIABLE HYDRO + MHD + GRAVITY + FEEDBACK TESTS PASSED!\n");
     }
     Kokkos::finalize();

@@ -2,41 +2,55 @@
 #define GIZMO_DIFFERENTIABLE_HYDRO_MHD_H
 
 #include <Kokkos_Core.hpp>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 namespace gizmo_diff {
 
-constexpr double kPi = 3.14159265358979323846;
+constexpr double kPi = M_PI;
 
 enum class DtMode : int {
-    Fixed = 0,            // Constant user-specified dt
-    AdaptiveStopGrad = 1, // Global CFL dt(U^n) with stop-gradient (zero tangent through min_i dt_i)
-    AdaptiveDiff = 2      // Exact differentiation through global CFL arg-min dt(U^n) & T_end clamp
+    Fixed = 0,            /*!< constant user-specified timestep */
+    AdaptiveStopGrad = 1, /*!< global CFL timestep with stop-gradient through max wave rate */
+    AdaptiveDiff = 2      /*!< exact differentiation through global CFL timestep and t_end clamp */
+};
+
+enum class MeshlessKernel : int {
+    CubicSpline = 3, /*!< GIZMO default KERNEL_FUNCTION=3 (Morris 1996 cubic spline, C^2 everywhere) */
+    WendlandC2  = 6  /*!< GIZMO KERNEL_FUNCTION=6 (Wendland C2) */
 };
 
 struct DiffConfig {
-    double gamma = 5.0 / 3.0;
-    double rho_floor = 1e-8;
-    double p_floor = 1e-8;
-    double ch_dedner = 1.0;
-    double cp2_ratio = 0.18;
-    bool mhd = false;
-    bool use_hlld = true;
-    bool use_hllc = true;
-    bool powell_source = true;
-    bool dedner_damping = true;
-    bool mfm_lagrangian = false; // true: MFM (zero mass flux); false: MFV/Eulerian
-    int limiter_mode = 1;        // 0: 1st-order, 1: true C^1 squared van-Albada TVD, 2: piecewise MC with bitmask
-    int dim = 2;                 // 2 or 3
-    DtMode dt_mode = DtMode::Fixed;
-    double cfl = 0.3;
-    double dt_max = 1e30;
-    double t_end = -1.0;         // If > 0 in Adaptive* mode, clamps final step dt = t_end - t
-    double smooth_riemann_eps = 0.0; // >0: C^inf sigmoid-blended Riemann fan + smooth wave speeds (eliminates sonic/shock kinks)
-    double smooth_cfl_beta = 0.0;    // >0: smooth log-sum-exp global CFL rate (eliminates arg-max cell jumps under AdaptiveDiff)
+    double gamma = 5.0 / 3.0;                                     /*!< adiabatic index */
+    double rho_floor = 0.0;                                       /*!< optional density floor in code units (0 preserves exact unit-scaling symmetry) */
+    double p_floor = 0.0;                                         /*!< optional thermal pressure floor in code units (0 preserves exact unit-scaling symmetry) */
+    double ch_dedner = 1.0;                                       /*!< Dedner GLM hyperbolic cleaning speed */
+    double cp2_ratio = 0.18;                                      /*!< Dedner parabolic damping ratio c_p^2 / c_h */
+    bool mhd = false;                                             /*!< enable 9-variable ideal MHD + Dedner GLM */
+    bool use_hlld = true;                                         /*!< use 5-wave Miyoshi-Kusano HLLD solver for MHD */
+    bool use_hllc = true;                                         /*!< use HLLC solver for pure hydro */
+    bool powell_source = true;                                    /*!< include Powell div(B) source term */
+    bool dedner_damping = true;                                   /*!< apply exponential Dedner psi damping */
+    bool mfm_lagrangian = false;                                  /*!< true: MFM zero mass flux; false: MFV/Eulerian */
+    MeshlessKernel meshless_kernel = MeshlessKernel::CubicSpline; /*!< default GIZMO cubic spline (32 neighbors) */
+    int limiter_mode = 1;                                         /*!< 0=1st-order, 1=scale-invariant C^1 squared van-Albada, 2=piecewise MC */
+    int dim = 2;                                                  /*!< spatial dimension (2 or 3) */
+    DtMode dt_mode = DtMode::Fixed;                               /*!< timestepping differentiation mode */
+    double cfl = 0.3;                                             /*!< Courant number */
+    double dt_max = 1e30;                                         /*!< maximum timestep cap */
+    double t_end = -1.0;                                          /*!< optional stop time in Adaptive* modes */
+    double smooth_riemann_eps = 0.0;                              /*!< dimensionless (>0) C^inf sigmoid width relative to local wave speed */
+    double smooth_cfl_beta = 0.0;                                 /*!< dimensionless (>0) L_p power-mean exponent for scale-invariant smooth CFL */
 };
 
 struct GravityConfig {
@@ -107,6 +121,8 @@ KOKKOS_INLINE_FUNCTION Dual d_exp(Dual a) {
 KOKKOS_INLINE_FUNCTION Dual d_abs(Dual a, bool pos_mask) {
     return pos_mask ? a : (-a);
 }
+KOKKOS_INLINE_FUNCTION constexpr double primal_val(double x) { return x; }
+KOKKOS_INLINE_FUNCTION constexpr double primal_val(Dual x) { return x.v; }
 
 // Compact SOA LocalTape (20 bytes/node, no unused `val` field, explicit overflow abort!)
 // Used ONLY by RiemannDiff (exact analytical adjoints used for PrimCons, Limiter, HalfStep, MeshlessGeometry, Gravity, Feedback).
@@ -258,18 +274,30 @@ KOKKOS_INLINE_FUNCTION S d_sigmoid(S x, double eps) {
     return 1.0 / (1.0 + d_exp(-z));
 }
 
-// Smooth C^inf softmin(a, b; eps) and softmax(a, b; eps)
+// Scale-invariant C^inf softmin/softmax using dimensionless width eps relative to scale
+template <typename S>
+KOKKOS_INLINE_FUNCTION S d_smooth_min(S a, S b, S scale, double eps) {
+    S diff_norm = (a - b) / scale;
+    S weight = d_sigmoid(diff_norm, eps);
+    return a * (1.0 - weight) + b * weight;
+}
+template <typename S>
+KOKKOS_INLINE_FUNCTION S d_smooth_max(S a, S b, S scale, double eps) {
+    S diff_norm = (a - b) / scale;
+    S weight = d_sigmoid(diff_norm, eps);
+    return a * weight + b * (1.0 - weight);
+}
 template <typename S>
 KOKKOS_INLINE_FUNCTION S d_smooth_min(S a, S b, double eps) {
     S diff = a - b;
-    S s = d_sigmoid(diff, eps); // -> 1 when a > b (picks b), -> 0 when a < b (picks a)
-    return a * (1.0 - s) + b * s - eps * 0.0;
+    S weight = d_sigmoid(diff, eps);
+    return a * (1.0 - weight) + b * weight;
 }
 template <typename S>
 KOKKOS_INLINE_FUNCTION S d_smooth_max(S a, S b, double eps) {
     S diff = a - b;
-    S s = d_sigmoid(diff, eps); // -> 1 when a > b (picks a), -> 0 when a < b (picks b)
-    return a * s + b * (1.0 - s);
+    S weight = d_sigmoid(diff, eps);
+    return a * weight + b * (1.0 - weight);
 }
 
 // ============================================================================
@@ -414,7 +442,6 @@ struct GradientLimiterDiff {
     KOKKOS_INLINE_FUNCTION static uint32_t branches_mc(double dm, double dp) {
         if (dm * dp <= 0.0) return 0u;
         uint32_t m = 1u;
-        if (dm > 0.0) m |= (1u << 3);
         double a = 2.0 * Kokkos::fabs(dm);
         double b = 2.0 * Kokkos::fabs(dp);
         double c = 0.5 * Kokkos::fabs(dm + dp);
@@ -433,14 +460,14 @@ struct GradientLimiterDiff {
             S a2 = dm * dm;
             S b2 = dp * dp;
             S s2 = a2 + b2;
-            S denom = s2 * s2 + 1e-30;
+            if (primal_val(s2) == 0.0) return S(0.0);
+            S denom = s2 * s2;
             return (2.0 * a2 * b2 * (dm + dp)) / denom * inv_dx;
         }
-        bool pos = (mask & (1u << 3)) != 0u;
         uint32_t sel = (mask >> 1) & 3u;
-        S mag = (sel == 0u) ? (2.0 * d_abs(dm, pos))
-              : ((sel == 1u) ? (2.0 * d_abs(dp, pos)) : (0.5 * d_abs(dm + dp, pos)));
-        return (pos ? mag : (-mag)) * inv_dx;
+        S val = (sel == 0u) ? (2.0 * dm)
+              : ((sel == 1u) ? (2.0 * dp) : (0.5 * (dm + dp)));
+        return val * inv_dx;
     }
 
     KOKKOS_INLINE_FUNCTION static uint32_t branches(double wm, double w0, double wp) {
@@ -471,16 +498,17 @@ struct GradientLimiterDiff {
         if (mode == 1) {
             double a2 = dm * dm, b2 = dp * dp;
             double s2 = a2 + b2;
-            double D = s2 * s2 + 1e-30;
-            double invD = 1.0 / D;
+            if (s2 == 0.0) return;
+            double denom = s2 * s2;
+            double inv_denom = 1.0 / denom;
             double num = 2.0 * a2 * b2 * (dm + dp);
-            double q = num * invD;
+            double q = num * inv_denom;
             double dnum_da = 2.0 * b2 * (2.0 * dm * (dm + dp) + a2);
             double dnum_db = 2.0 * a2 * (2.0 * dp * (dm + dp) + b2);
-            double dD_da = 4.0 * s2 * dm;
-            double dD_db = 4.0 * s2 * dp;
-            d_dm = g * (dnum_da - q * dD_da) * invD;
-            d_dp = g * (dnum_db - q * dD_db) * invD;
+            double ddenom_da = 4.0 * s2 * dm;
+            double ddenom_db = 4.0 * s2 * dp;
+            d_dm = g * (dnum_da - q * ddenom_da) * inv_denom;
+            d_dp = g * (dnum_db - q * ddenom_db) * inv_denom;
         } else {
             uint32_t sel = (mask >> 1) & 3u;
             if (sel == 0u)      { d_dm = 2.0 * g; }
@@ -851,19 +879,22 @@ struct RiemannDiff {
             return mask;
         }
 
+        double speed_scale = cfL + cfR + Kokkos::fabs(unL) + Kokkos::fabs(unR);
         double ptL = WL[4] + 0.5 * (Bn_m * Bn_m + Bt1L * Bt1L + Bt2L * Bt2L);
         double ptR = WR[4] + 0.5 * (Bn_m * Bn_m + Bt1R * Bt1R + Bt2R * Bt2R);
         double denom_SM = (SR - unR) * WR[0] - (SL - unL) * WL[0];
         double SM = ((SR - unR) * WR[0] * unR - (SL - unL) * WL[0] * unL - ptR + ptL) / denom_SM;
-        if (Kokkos::fabs(SL - SM) < 1e-12) mask |= (1u << 12);
-        if (Kokkos::fabs(SR - SM) < 1e-12) mask |= (1u << 13);
+        if (Kokkos::fabs(SL - SM) < 1e-12 * speed_scale) mask |= (1u << 12);
+        if (Kokkos::fabs(SR - SM) < 1e-12 * speed_scale) mask |= (1u << 13);
         double rhosL = (mask & (1u << 12)) ? WL[0] : (WL[0] * (SL - unL) / (SL - SM));
         double rhosR = (mask & (1u << 13)) ? WR[0] : (WR[0] * (SR - unR) / (SR - SM));
         double denL = WL[0] * (SL - unL) * (SL - SM) - Bn_m * Bn_m;
         double denR = WR[0] * (SR - unR) * (SR - SM) - Bn_m * Bn_m;
-        if (Kokkos::fabs(denL) < 1e-10 * (ptL + 1.0)) mask |= (1u << 6);
-        if (Kokkos::fabs(denR) < 1e-10 * (ptR + 1.0)) mask |= (1u << 7);
-        if (Kokkos::fabs(Bn_m) < 1e-12) mask |= (1u << 11);
+        double pscaleL = ptL + WL[0] * (SL - unL) * (SL - unL);
+        double pscaleR = ptR + WR[0] * (SR - unR) * (SR - unR);
+        if (Kokkos::fabs(denL) < 1e-10 * pscaleL) mask |= (1u << 6);
+        if (Kokkos::fabs(denR) < 1e-10 * pscaleR) mask |= (1u << 7);
+        if (Kokkos::fabs(Bn_m) < 1e-12 * Kokkos::sqrt(ptL + ptR)) mask |= (1u << 11);
 
         double absBn = Kokkos::fabs(Bn_m);
         double SsL = SM - absBn / Kokkos::sqrt(rhosL);
@@ -913,10 +944,11 @@ struct RiemannDiff {
             Bn_face_out = S(0.0);
             S cL = d_sqrt(cfg.gamma * PL / rhoL);
             S cR = d_sqrt(cfg.gamma * PR / rhoR);
+            S wave_scale = 0.5 * (cL + cR);
             const bool smooth = (cfg.smooth_riemann_eps > 0.0) && !cfg.mfm_lagrangian;
-            S SL = smooth ? d_smooth_min(unL - cL, unR - cR, cfg.smooth_riemann_eps)
+            S SL = smooth ? d_smooth_min(unL - cL, unR - cR, wave_scale, cfg.smooth_riemann_eps)
                           : ((mask & 1u) ? (unL - cL) : (unR - cR));
-            S SR = smooth ? d_smooth_max(unL + cL, unR + cR, cfg.smooth_riemann_eps)
+            S SR = smooth ? d_smooth_max(unL + cL, unR + cR, wave_scale, cfg.smooth_riemann_eps)
                           : ((mask & 2u) ? (unL + cL) : (unR + cR));
 
             S EL = PL / (cfg.gamma - 1.0) + 0.5 * rhoL * (unL * unL + ut1L * ut1L + ut2L * ut2L);
@@ -928,13 +960,14 @@ struct RiemannDiff {
             un_face_out = need_un_face ? (SM + wn) : S(0.0);
 
             if (smooth) {
-                // C^inf sigmoid-blended HLL/HLLC across SL=0, SM=0, SR=0 (eliminates sonic/contact kinks!)
+                // Scale-invariant C^inf sigmoid-blended HLL/HLLC across SL=0, SM=0, SR=0
                 S UL[5] = {rhoL, rhoL * unL, rhoL * ut1L, rhoL * ut2L, EL};
                 S UR[5] = {rhoR, rhoR * unR, rhoR * ut1R, rhoR * ut2R, ER};
                 S FL[5] = {rhoL * unL, rhoL * unL * unL + PL, rhoL * unL * ut1L, rhoL * unL * ut2L, (EL + PL) * unL};
                 S FR[5] = {rhoR * unR, rhoR * unR * unR + PR, rhoR * unR * ut1R, rhoR * unR * ut2R, (ER + PR) * unR};
-                S wL = d_sigmoid(SL, cfg.smooth_riemann_eps);      // -> 1 when SL > 0
-                S wR = d_sigmoid(-SR, cfg.smooth_riemann_eps);     // -> 1 when SR < 0
+                S inv_scale = 1.0 / wave_scale;
+                S wL = d_sigmoid(SL * inv_scale, cfg.smooth_riemann_eps);
+                S wR = d_sigmoid(-SR * inv_scale, cfg.smooth_riemann_eps);
                 S wM = (1.0 - wL) * (1.0 - wR);
                 if (!cfg.use_hllc) {
                     S inv_dS = 1.0 / (SR - SL);
@@ -949,7 +982,7 @@ struct RiemannDiff {
                                 facL * (EL / rhoL + (SM - unL) * (SM + PL / (rhoL * (SL - unL))))};
                     S UsR[5] = {facR, facR * SM, facR * ut1R, facR * ut2R,
                                 facR * (ER / rhoR + (SM - unR) * (SM + PR / (rhoR * (SR - unR))))};
-                    S sSM = d_sigmoid(SM, cfg.smooth_riemann_eps); // -> 1 when SM > 0 (picks left star)
+                    S sSM = d_sigmoid(SM * inv_scale, cfg.smooth_riemann_eps);
                     for (int k = 0; k < 5; ++k) {
                         S FsL = FL[k] + SL * (UsL[k] - UL[k]);
                         S FsR = FR[k] + SR * (UsR[k] - UR[k]);
@@ -1028,10 +1061,11 @@ struct RiemannDiff {
 
         S cfL = fast_speed_t(rhoL, PL, Bn_m, Bt1L, Bt2L, cfg.gamma, (mask & (1u << 8)) != 0u);
         S cfR = fast_speed_t(rhoR, PR, Bn_m, Bt1R, Bt2R, cfg.gamma, (mask & (1u << 9)) != 0u);
+        S wave_scale = 0.5 * (cfL + cfR);
         const bool smooth = (cfg.smooth_riemann_eps > 0.0) && !cfg.mfm_lagrangian;
-        S SL = smooth ? d_smooth_min(unL - cfL, unR - cfR, cfg.smooth_riemann_eps)
+        S SL = smooth ? d_smooth_min(unL - cfL, unR - cfR, wave_scale, cfg.smooth_riemann_eps)
                       : ((mask & 1u) ? (unL - cfL) : (unR - cfR));
-        S SR = smooth ? d_smooth_max(unL + cfL, unR + cfR, cfg.smooth_riemann_eps)
+        S SR = smooth ? d_smooth_max(unL + cfL, unR + cfR, wave_scale, cfg.smooth_riemann_eps)
                       : ((mask & 2u) ? (unL + cfL) : (unR + cfR));
 
         S Bn2 = Bn_m * Bn_m;
@@ -1077,12 +1111,13 @@ struct RiemannDiff {
         };
 
         if (smooth && !cfg.use_hlld) {
-            // Smooth C^inf HLL_MHD solver across SL=0 and SR=0
+            // Scale-invariant C^inf HLL_MHD solver across SL=0 and SR=0
             S EL, vBL, UL[7], FL[7], ER, vBR, UR[7], FR[7];
             eval_left(EL, vBL, UL, FL);
             eval_right(ER, vBR, UR, FR);
-            S wL = d_sigmoid(SL, cfg.smooth_riemann_eps);
-            S wR = d_sigmoid(-SR, cfg.smooth_riemann_eps);
+            S inv_scale = 1.0 / wave_scale;
+            S wL = d_sigmoid(SL * inv_scale, cfg.smooth_riemann_eps);
+            S wR = d_sigmoid(-SR * inv_scale, cfg.smooth_riemann_eps);
             S wM = (1.0 - wL) * (1.0 - wR);
             S inv_dS = 1.0 / (SR - SL);
             for (int k = 0; k < 7; ++k) {
@@ -1170,12 +1205,13 @@ struct RiemannDiff {
                 S UsR[7]  = {rhosR, rhosR * SM, rhosR * ut1sR, rhosR * ut2sR, EsR,  Bt1sR, Bt2sR};
                 S UssR[7] = {rhosR, rhosR * SM, rhosR * ut1ss, rhosR * ut2ss, EssR, Bt1ss, Bt2ss};
 
-                double e = cfg.smooth_riemann_eps;
-                S g1 = d_sigmoid(SL, e);   // 1 if SL > 0
-                S g2 = d_sigmoid(SsL, e);  // 1 if SsL > 0
-                S g3 = d_sigmoid(SM, e);   // 1 if SM > 0
-                S g4 = d_sigmoid(SsR, e);  // 1 if SsR > 0
-                S g5 = d_sigmoid(SR, e);   // 1 if SR > 0
+                double eps_dimless = cfg.smooth_riemann_eps;
+                S inv_scale = 1.0 / wave_scale;
+                S g1 = d_sigmoid(SL * inv_scale, eps_dimless);
+                S g2 = d_sigmoid(SsL * inv_scale, eps_dimless);
+                S g3 = d_sigmoid(SM * inv_scale, eps_dimless);
+                S g4 = d_sigmoid(SsR * inv_scale, eps_dimless);
+                S g5 = d_sigmoid(SR * inv_scale, eps_dimless);
                 // Telescoping smooth partition of unity across 6 HLLD fans:
                 // F = FL + (1-g1)(FsL-FL) + (1-g2)(FssL-FsL) + (1-g3)(FssR-FssL) + (1-g4)(FsR-FssR) + (1-g5)(FR-FsR)
                 for (int k = 0; k < 7; ++k) {
@@ -1368,63 +1404,120 @@ struct RiemannDiff {
 //    Implicit Function Theorem Adjoint — 100% ZERO-TAPE ANALYTICAL ADJOINTS!
 // ============================================================================
 struct MeshlessGeometryDiff {
-    // Wendland-C2 normalized shape hat_w(u) = (1 - u)^4 (1 + 4u) for u in [0, 1)
-    // Smooth C^2 at u = 0 AND u = 1: hat_w(1) = 0, hat_w'(1) = 0, hat_w'(0) = 0!
-    KOKKOS_INLINE_FUNCTION static double wendland_norm(double h, int dim) {
-        return (dim == 2) ? (7.0 / (kPi * h * h)) : (21.0 / (2.0 * kPi * h * h * h));
+    // GIZMO volume normalization coefficient VOLUME_NORM_COEFF_FOR_NDIMS:
+    //   1D: 2, 2D: pi, 3D: 4*pi/3
+    KOKKOS_INLINE_FUNCTION static double volume_norm_coeff(int dim) {
+        return (dim == 1) ? 2.0 : ((dim == 2) ? kPi : (4.0 * kPi / 3.0));
+    }
+
+    // GIZMO KERNEL_NORM (src/mesh/kernel.h):
+    //   CubicSpline (KERNEL_FUNCTION=3, default): 1D=4/3, 2D=40/(7*pi), 3D=8/pi
+    //   WendlandC2  (KERNEL_FUNCTION=6):          1D=5/4, 2D=7/pi,      3D=21/(2*pi)
+    KOKKOS_INLINE_FUNCTION static double kernel_norm_const(int dim, MeshlessKernel k = MeshlessKernel::CubicSpline) {
+        if (k == MeshlessKernel::CubicSpline) {
+            return (dim == 1) ? (4.0 / 3.0) : ((dim == 2) ? (40.0 / (7.0 * kPi)) : (8.0 / kPi));
+        }
+        return (dim == 1) ? (5.0 / 4.0) : ((dim == 2) ? (7.0 / kPi) : (21.0 / (2.0 * kPi)));
+    }
+
+    // Factor relating raw kernel sum to GIZMO effective neighbor count:
+    //   NumNgb_eff = VOLUME_NORM_COEFF_FOR_NDIMS * h^d * sum_j W(r_ij, h)
+    //              = ngb_norm_factor(dim, k) * (1 + sum_{j!=i} hat_w(r_ij / h))
+    KOKKOS_INLINE_FUNCTION static double ngb_norm_factor(int dim, MeshlessKernel k = MeshlessKernel::CubicSpline) {
+        return volume_norm_coeff(dim) * kernel_norm_const(dim, k);
+    }
+
+    KOKKOS_INLINE_FUNCTION static double kernel_norm(double h, int dim, MeshlessKernel k = MeshlessKernel::CubicSpline) {
+        double hpow = (dim == 1) ? h : ((dim == 2) ? (h * h) : (h * h * h));
+        return kernel_norm_const(dim, k) / hpow;
+    }
+
+    // Normalized kernel shape hat_w(u) and d(hat_w)/du for u = r/h in [0, 1):
+    //   CubicSpline (default, C^2 everywhere including u=0.5 and u=1):
+    //     u < 0.5:  1 + 6*(u - 1)*u^2,   d/du = u*(18*u - 12)
+    //     u >= 0.5: 2*(1 - u)^3,         d/du = -6*(1 - u)^2
+    //   WendlandC2:
+    //     (1 - u)^4 * (1 + 4*u),         d/du = -20*u*(1 - u)^3
+    KOKKOS_INLINE_FUNCTION static void hat_w_and_deriv(double u, MeshlessKernel k, double& f, double& df_du) {
+        if (u >= 1.0) { f = 0.0; df_du = 0.0; return; }
+        if (k == MeshlessKernel::CubicSpline) {
+            if (u < 0.5) {
+                f = 1.0 + 6.0 * (u - 1.0) * u * u;
+                df_du = u * (18.0 * u - 12.0);
+            } else {
+                double om = 1.0 - u;
+                double om2 = om * om;
+                f = 2.0 * om2 * om;
+                df_du = -6.0 * om2;
+            }
+        } else {
+            double om = 1.0 - u;
+            double om2 = om * om;
+            f = (om2 * om2) * (1.0 + 4.0 * u);
+            df_du = -20.0 * u * om2 * om;
+        }
     }
 
     KOKKOS_INLINE_FUNCTION static void kernel_w_derivs(double r, double h, int dim, bool inside,
-                                                       double& w_val, double& dw_dr, double& dw_dh) {
+                                                       double& w_val, double& dw_dr, double& dw_dh,
+                                                       MeshlessKernel k = MeshlessKernel::CubicSpline) {
         if (!inside || r >= h) { w_val = 0.0; dw_dr = 0.0; dw_dh = 0.0; return; }
         double inv_h = 1.0 / h;
-        double norm = wendland_norm(h, dim);
+        double norm = kernel_norm(h, dim, k);
         double u = r * inv_h;
-        double om = 1.0 - u;
-        double om2 = om * om;
-        double om3 = om2 * om;
-        double f = (om2 * om2) * (1.0 + 4.0 * u);
-        double df_du = -20.0 * u * om3;
+        double f = 0.0, df_du = 0.0;
+        hat_w_and_deriv(u, k, f, df_du);
         w_val = norm * f;
         dw_dr = norm * df_du * inv_h;
         dw_dh = (-static_cast<double>(dim) * inv_h) * w_val - norm * df_du * (u * inv_h);
     }
 
     template <typename S>
-    KOKKOS_INLINE_FUNCTION static S kernel_w_t(S r, S h, int dim, bool inside) {
-        if (!inside) return S(0.0);
+    KOKKOS_INLINE_FUNCTION static S kernel_w_t(S r, S h, int dim, bool inside,
+                                               MeshlessKernel k = MeshlessKernel::CubicSpline) {
+        if (!inside || primal_val(r) >= primal_val(h)) return S(0.0);
         S inv_h = 1.0 / h;
-        S norm = (dim == 2) ? (7.0 / (kPi * h * h)) : (21.0 / (2.0 * kPi * h * h * h));
+        S hpow_inv = (dim == 1) ? inv_h : ((dim == 2) ? (inv_h * inv_h) : (inv_h * inv_h * inv_h));
+        S norm = kernel_norm_const(dim, k) * hpow_inv;
         S u = r * inv_h;
+        if (k == MeshlessKernel::CubicSpline) {
+            if (primal_val(u) < 0.5) {
+                return norm * (1.0 + 6.0 * (u - 1.0) * u * u);
+            } else {
+                S om = 1.0 - u;
+                return norm * (2.0 * om * om * om);
+            }
+        }
         S om = 1.0 - u;
         S om2 = om * om;
         return norm * (om2 * om2) * (1.0 + 4.0 * u);
     }
 
-    // Solve implicit adaptive smoothing length h_i({x}):
-    //   G(h_i, {r_m}) = sum_m hat_w(r_m / h_i) - N_target = 0  (includes self-term hat_w(0) = 1)
-    // Newton-Raphson with smooth C^2 Wendland-C2 kernel.
+    // Solve implicit adaptive smoothing length h_i({x}) matching GIZMO density_loop.h:
+    //   G(h_i, {r_m}) = ngb_norm_factor(dim, k) * (1 + sum_m hat_w(r_m / h_i)) - N_ngb_target = 0
+    // Default GIZMO kernel: CubicSpline with N_ngb_target = 32 neighbors!
     KOKKOS_INLINE_FUNCTION static double solve_adaptive_h(
-        int M, const double (*dx)[3], int dim, double N_target, double h_init, int max_iter = 30)
+        int M, const double (*dx)[3], int dim, double N_ngb_target, double h_init,
+        int max_iter = 40, MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
+        const double w_target = Kokkos::fmax(1.05, N_ngb_target / ngb_norm_factor(dim, k));
         double h = h_init;
         for (int it = 0; it < max_iter; ++it) {
             double f_sum = 1.0; // self term hat_w(0) = 1
             double df_dh = 0.0;
             for (int m = 0; m < M; ++m) {
                 double r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : 0.0);
-                double r = Kokkos::sqrt(r2 + 1e-30);
+                double r = Kokkos::sqrt(r2);
                 double u = r / h;
                 if (u >= 1.0) continue;
-                double om = 1.0 - u;
-                double om2 = om * om;
-                f_sum += (om2 * om2) * (1.0 + 4.0 * u);
-                double dhat_du = -20.0 * u * om2 * om;
+                double f = 0.0, dhat_du = 0.0;
+                hat_w_and_deriv(u, k, f, dhat_du);
+                f_sum += f;
                 df_dh += dhat_du * (-u / h); // > 0 since dhat_du < 0
             }
-            double res = f_sum - N_target;
-            if (Kokkos::fabs(res) < 1e-13 * N_target) break;
-            if (Kokkos::fabs(df_dh) < 1e-18) { h *= (res < 0.0 ? 1.25 : 0.8); continue; }
+            double res = f_sum - w_target;
+            if (Kokkos::fabs(res) < 1e-13 * w_target) break;
+            if (Kokkos::fabs(df_dh) * h < 1e-14) { h *= (res < 0.0 ? 1.25 : 0.8); continue; }
             double dh = -res / df_dh;
             if (dh < -0.4 * h) dh = -0.4 * h;
             if (dh >  0.5 * h) dh =  0.5 * h;
@@ -1436,46 +1529,52 @@ struct MeshlessGeometryDiff {
     // Implicit Function Theorem tangent for adaptive h_i({x}) (NO Newton unrolling!):
     //   dh_i = [sum_m hat_w'(u_m) dr_m] / [sum_m hat_w'(u_m) u_m]
     KOKKOS_INLINE_FUNCTION static double adaptive_h_tangent(
-        int M, const double (*dx)[3], const double (*ddx)[3], int dim, double h)
+        int M, const double (*dx)[3], const double (*ddx)[3], int dim, double h,
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
         double num = 0.0, den = 0.0;
         for (int m = 0; m < M; ++m) {
             double r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : 0.0);
-            double r = Kokkos::sqrt(r2 + 1e-30);
+            if (r2 <= 0.0) continue;
+            double r = Kokkos::sqrt(r2);
             double u = r / h;
             if (u >= 1.0) continue;
-            double om = 1.0 - u;
-            double dhat_du = -20.0 * u * om * om * om;
+            double f = 0.0, dhat_du = 0.0;
+            hat_w_and_deriv(u, k, f, dhat_du);
             double dr = (dx[m][0] * ddx[m][0] + dx[m][1] * ddx[m][1] + ((dim == 3) ? (dx[m][2] * ddx[m][2]) : 0.0)) / r;
             num += dhat_du * dr;
             den += dhat_du * u;
         }
-        return (Kokkos::fabs(den) > 1e-30) ? (num / den) : 0.0;
+        return (den != 0.0) ? (num / den) : 0.0;
     }
 
     // Implicit Function Theorem reverse-mode adjoint from h_bar to dx_bar[m] (NO Newton unrolling!):
     KOKKOS_INLINE_FUNCTION static void adaptive_h_adjoint(
-        int M, const double (*dx)[3], int dim, double h, double h_bar, double (*dx_bar)[3])
+        int M, const double (*dx)[3], int dim, double h, double h_bar, double (*dx_bar)[3],
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
         if (h_bar == 0.0) return;
         double den = 0.0;
         for (int m = 0; m < M; ++m) {
             double r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : 0.0);
-            double r = Kokkos::sqrt(r2 + 1e-30);
+            if (r2 <= 0.0) continue;
+            double r = Kokkos::sqrt(r2);
             double u = r / h;
             if (u >= 1.0) continue;
-            double om = 1.0 - u;
-            den += (-20.0 * u * om * om * om) * u;
+            double f = 0.0, dhat_du = 0.0;
+            hat_w_and_deriv(u, k, f, dhat_du);
+            den += dhat_du * u;
         }
-        if (Kokkos::fabs(den) <= 1e-30) return;
+        if (den == 0.0) return;
         double scale = h_bar / den;
         for (int m = 0; m < M; ++m) {
             double r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : 0.0);
-            double r = Kokkos::sqrt(r2 + 1e-30);
+            if (r2 <= 0.0) continue;
+            double r = Kokkos::sqrt(r2);
             double u = r / h;
             if (u >= 1.0) continue;
-            double om = 1.0 - u;
-            double dhat_du = -20.0 * u * om * om * om;
+            double f = 0.0, dhat_du = 0.0;
+            hat_w_and_deriv(u, k, f, dhat_du);
             double fac = scale * dhat_du / r;
             for (int d = 0; d < dim; ++d) dx_bar[m][d] += fac * dx[m][d];
         }
@@ -1484,20 +1583,21 @@ struct MeshlessGeometryDiff {
     template <typename S>
     KOKKOS_INLINE_FUNCTION static void cell_volume_and_matrix_t(
         int M, const S (*dx)[3], const uint8_t* in_mask, S h_i, int dim,
-        S& V_i, S B_i[3][3])
+        S& V_i, S B_i[3][3], MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
-        S wsum = kernel_w_t(S(0.0), h_i, dim, true);
+        S w0 = kernel_w_t(S(0.0), h_i, dim, true, k);
+        S wsum = w0;
         S E[3][3];
         for (int a = 0; a < 3; ++a)
             for (int b = 0; b < 3; ++b) E[a][b] = S(0.0);
-        S reg = 1e-10 * h_i * h_i;
+        S reg = 1e-10 * w0 * h_i * h_i;
         for (int a = 0; a < dim; ++a) E[a][a] = reg;
 
         for (int m = 0; m < M; ++m) {
             if (!in_mask[m]) continue;
             S r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : S(0.0));
-            S r = d_sqrt(r2 + 1e-30);
-            S w = kernel_w_t(r, h_i, dim, true);
+            S r = (primal_val(r2) > 0.0) ? d_sqrt(r2) : S(0.0);
+            S w = kernel_w_t(r, h_i, dim, true, k);
             wsum = wsum + w;
             for (int a = 0; a < dim; ++a)
                 for (int b = 0; b < dim; ++b)
@@ -1536,32 +1636,35 @@ struct MeshlessGeometryDiff {
 
     KOKKOS_INLINE_FUNCTION static void cell_volume_and_matrix(
         int M, const double (*dx)[3], const uint8_t* in_mask, double h_i, int dim,
-        double& V_i, double B_i[3][3])
+        double& V_i, double B_i[3][3], MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
-        cell_volume_and_matrix_t(M, dx, in_mask, h_i, dim, V_i, B_i);
+        cell_volume_and_matrix_t(M, dx, in_mask, h_i, dim, V_i, B_i, k);
     }
 
     // Zero-stack-limit tangent supporting arbitrary M and optional dh_i != 0!
     KOKKOS_INLINE_FUNCTION static void cell_volume_and_matrix_tangent(
         int M, const double (*dx)[3], const double (*ddx)[3], const uint8_t* in_mask,
         double h_i, double dh_i, int dim,
-        double& V_i, double& dV_i, double B_i[3][3], double dB_i[3][3])
+        double& V_i, double& dV_i, double B_i[3][3], double dB_i[3][3],
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
-        double w0 = wendland_norm(h_i, dim);
+        double w0 = kernel_norm(h_i, dim, k);
         double dw0_dh = (-static_cast<double>(dim) / h_i) * w0;
         double wsum = w0, dwsum = dw0_dh * dh_i;
         double E_raw[3][3] = {}, dE_raw[3][3] = {};
+        double reg_val = 1e-10 * w0 * h_i * h_i;
+        double dreg_val = 1e-10 * static_cast<double>(2 - dim) * w0 * h_i * dh_i;
         for (int a = 0; a < dim; ++a) {
-            E_raw[a][a]  = 1e-10 * h_i * h_i;
-            dE_raw[a][a] = 2e-10 * h_i * dh_i;
+            E_raw[a][a]  = reg_val;
+            dE_raw[a][a] = dreg_val;
         }
         for (int m = 0; m < M; ++m) {
             if (!in_mask[m]) continue;
             double r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : 0.0);
-            double r = Kokkos::sqrt(r2 + 1e-30);
-            double dr = (dx[m][0] * ddx[m][0] + dx[m][1] * ddx[m][1] + ((dim == 3) ? (dx[m][2] * ddx[m][2]) : 0.0)) / r;
+            double r = Kokkos::sqrt(r2);
+            double dr = (r > 0.0) ? ((dx[m][0] * ddx[m][0] + dx[m][1] * ddx[m][1] + ((dim == 3) ? (dx[m][2] * ddx[m][2]) : 0.0)) / r) : 0.0;
             double w, dw_dr, dw_dh;
-            kernel_w_derivs(r, h_i, dim, true, w, dw_dr, dw_dh);
+            kernel_w_derivs(r, h_i, dim, true, w, dw_dr, dw_dh, k);
             double dw = dw_dr * dr + dw_dh * dh_i;
             wsum += w; dwsum += dw;
             for (int a = 0; a < dim; ++a)
@@ -1610,26 +1713,29 @@ struct MeshlessGeometryDiff {
 
     KOKKOS_INLINE_FUNCTION static void cell_volume_and_matrix_tangent(
         int M, const double (*dx)[3], const double (*ddx)[3], const uint8_t* in_mask, double h_i, int dim,
-        double& V_i, double& dV_i, double B_i[3][3], double dB_i[3][3])
+        double& V_i, double& dV_i, double B_i[3][3], double dB_i[3][3],
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
-        cell_volume_and_matrix_tangent(M, dx, ddx, in_mask, h_i, 0.0, dim, V_i, dV_i, B_i, dB_i);
+        cell_volume_and_matrix_tangent(M, dx, ddx, in_mask, h_i, 0.0, dim, V_i, dV_i, B_i, dB_i, k);
     }
 
     // Exact ZERO-TAPE analytical reverse-mode adjoint (supports arbitrary M & optional h_bar!)
     KOKKOS_INLINE_FUNCTION static void cell_volume_and_matrix_adjoint(
         int M, const double (*dx)[3], const uint8_t* in_mask, double h_i, int dim,
-        double V_bar, const double B_bar[3][3], double (*dx_bar)[3], double* h_bar = nullptr)
+        double V_bar, const double B_bar[3][3], double (*dx_bar)[3], double* h_bar = nullptr,
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
-        double w0 = wendland_norm(h_i, dim);
+        double w0 = kernel_norm(h_i, dim, k);
         double wsum = w0;
         double E_raw[3][3] = {};
-        for (int a = 0; a < dim; ++a) E_raw[a][a] = 1e-10 * h_i * h_i;
+        double reg_val = 1e-10 * w0 * h_i * h_i;
+        for (int a = 0; a < dim; ++a) E_raw[a][a] = reg_val;
         for (int m = 0; m < M; ++m) {
             if (!in_mask[m]) continue;
             double r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : 0.0);
-            double r = Kokkos::sqrt(r2 + 1e-30);
+            double r = Kokkos::sqrt(r2);
             double w, dw_dr, dw_dh;
-            kernel_w_derivs(r, h_i, dim, true, w, dw_dr, dw_dh);
+            kernel_w_derivs(r, h_i, dim, true, w, dw_dr, dw_dh, k);
             wsum += w;
             for (int a = 0; a < dim; ++a)
                 for (int b = 0; b < dim; ++b)
@@ -1678,14 +1784,15 @@ struct MeshlessGeometryDiff {
         double wsum_bar = -V_b_tot * V_i * V_i;
 
         double hb = wsum_bar * (-static_cast<double>(dim) / h_i) * w0;
-        for (int a = 0; a < dim; ++a) hb += E_raw_bar[a][a] * (2e-10 * h_i);
+        double dreg_dh = 1e-10 * static_cast<double>(2 - dim) * w0 * h_i;
+        for (int a = 0; a < dim; ++a) hb += E_raw_bar[a][a] * dreg_dh;
 
         for (int m = 0; m < M; ++m) {
             if (!in_mask[m]) continue;
             double r2 = dx[m][0] * dx[m][0] + dx[m][1] * dx[m][1] + ((dim == 3) ? (dx[m][2] * dx[m][2]) : 0.0);
-            double r = Kokkos::sqrt(r2 + 1e-30);
+            double r = Kokkos::sqrt(r2);
             double w, dw_dr, dw_dh;
-            kernel_w_derivs(r, h_i, dim, true, w, dw_dr, dw_dh);
+            kernel_w_derivs(r, h_i, dim, true, w, dw_dr, dw_dh, k);
 
             double w_bar = wsum_bar;
             for (int a = 0; a < dim; ++a)
@@ -1695,7 +1802,7 @@ struct MeshlessGeometryDiff {
                 }
             double r_bar = w_bar * dw_dr;
             hb += w_bar * dw_dh;
-            double fac = r_bar / r;
+            double fac = (r > 0.0) ? (r_bar / r) : 0.0;
             for (int d = 0; d < dim; ++d) dx_bar[m][d] += fac * dx[m][d];
         }
         if (h_bar) *h_bar += hb;
@@ -1704,12 +1811,13 @@ struct MeshlessGeometryDiff {
     template <typename S>
     KOKKOS_INLINE_FUNCTION static void effective_face_area_t(
         const S dx_ij[3], S V_i, const S B_i[3][3], S h_i,
-        S V_j, const S B_j[3][3], S h_j, int dim, bool in_i, bool in_j, S A_ij[3])
+        S V_j, const S B_j[3][3], S h_j, int dim, bool in_i, bool in_j, S A_ij[3],
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
         S r2 = dx_ij[0] * dx_ij[0] + dx_ij[1] * dx_ij[1] + ((dim == 3) ? (dx_ij[2] * dx_ij[2]) : S(0.0));
-        S r = d_sqrt(r2 + 1e-30);
-        S wi = kernel_w_t(r, h_i, dim, in_i);
-        S wj = kernel_w_t(r, h_j, dim, in_j);
+        S r = (primal_val(r2) > 0.0) ? d_sqrt(r2) : S(0.0);
+        S wi = kernel_w_t(r, h_i, dim, in_i, k);
+        S wj = kernel_w_t(r, h_j, dim, in_j, k);
         S Vi2_wi = V_i * V_i * wi;
         S Vj2_wj = V_j * V_j * wj;
         for (int a = 0; a < 3; ++a) {
@@ -1725,16 +1833,18 @@ struct MeshlessGeometryDiff {
 
     KOKKOS_INLINE_FUNCTION static void effective_face_area(
         const double dx_ij[3], double V_i, const double B_i[3][3], double h_i,
-        double V_j, const double B_j[3][3], double h_j, int dim, bool in_i, bool in_j, double A_ij[3])
+        double V_j, const double B_j[3][3], double h_j, int dim, bool in_i, bool in_j, double A_ij[3],
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
-        effective_face_area_t(dx_ij, V_i, B_i, h_i, V_j, B_j, h_j, dim, in_i, in_j, A_ij);
+        effective_face_area_t(dx_ij, V_i, B_i, h_i, V_j, B_j, h_j, dim, in_i, in_j, A_ij, k);
     }
 
     KOKKOS_INLINE_FUNCTION static void effective_face_area_tangent(
         const double dx_ij[3], const double ddx_ij[3],
         double V_i, double dV_i, const double B_i[3][3], const double dB_i[3][3], double h_i, double dh_i,
         double V_j, double dV_j, const double B_j[3][3], const double dB_j[3][3], double h_j, double dh_j,
-        int dim, bool in_i, bool in_j, double A_ij[3], double dA_ij[3])
+        int dim, bool in_i, bool in_j, double A_ij[3], double dA_ij[3],
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
         Dual dxd[3], Vid(V_i, dV_i), Vjd(V_j, dV_j), Bid[3][3], Bjd[3][3], Ad[3];
         for (int d = 0; d < 3; ++d) dxd[d] = Dual(dx_ij[d], ddx_ij[d]);
@@ -1743,7 +1853,7 @@ struct MeshlessGeometryDiff {
                 Bid[a][b] = Dual(B_i[a][b], dB_i[a][b]);
                 Bjd[a][b] = Dual(B_j[a][b], dB_j[a][b]);
             }
-        effective_face_area_t(dxd, Vid, Bid, Dual(h_i, dh_i), Vjd, Bjd, Dual(h_j, dh_j), dim, in_i, in_j, Ad);
+        effective_face_area_t(dxd, Vid, Bid, Dual(h_i, dh_i), Vjd, Bjd, Dual(h_j, dh_j), dim, in_i, in_j, Ad, k);
         for (int d = 0; d < 3; ++d) { A_ij[d] = Ad[d].v; dA_ij[d] = Ad[d].d; }
     }
 
@@ -1751,10 +1861,11 @@ struct MeshlessGeometryDiff {
         const double dx_ij[3], const double ddx_ij[3],
         double V_i, double dV_i, const double B_i[3][3], const double dB_i[3][3], double h_i,
         double V_j, double dV_j, const double B_j[3][3], const double dB_j[3][3], double h_j,
-        int dim, bool in_i, bool in_j, double A_ij[3], double dA_ij[3])
+        int dim, bool in_i, bool in_j, double A_ij[3], double dA_ij[3],
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
         effective_face_area_tangent(dx_ij, ddx_ij, V_i, dV_i, B_i, dB_i, h_i, 0.0,
-                                    V_j, dV_j, B_j, dB_j, h_j, 0.0, dim, in_i, in_j, A_ij, dA_ij);
+                                    V_j, dV_j, B_j, dB_j, h_j, 0.0, dim, in_i, in_j, A_ij, dA_ij, k);
     }
 
     // Exact ZERO-TAPE analytical reverse-mode adjoint (also accumulates optional hi_bar, hj_bar!)
@@ -1762,13 +1873,14 @@ struct MeshlessGeometryDiff {
         const double dx_ij[3], double V_i, const double B_i[3][3], double h_i,
         double V_j, const double B_j[3][3], double h_j, int dim, bool in_i, bool in_j,
         const double A_bar[3], double dx_bar[3], double& Vi_bar, double Bi_bar[3][3],
-        double& Vj_bar, double Bj_bar[3][3], double* hi_bar = nullptr, double* hj_bar = nullptr)
+        double& Vj_bar, double Bj_bar[3][3], double* hi_bar = nullptr, double* hj_bar = nullptr,
+        MeshlessKernel k = MeshlessKernel::CubicSpline)
     {
         double r2 = dx_ij[0] * dx_ij[0] + dx_ij[1] * dx_ij[1] + ((dim == 3) ? (dx_ij[2] * dx_ij[2]) : 0.0);
-        double r = Kokkos::sqrt(r2 + 1e-30);
+        double r = Kokkos::sqrt(r2);
         double wi, dwi_dr, dwi_dh, wj, dwj_dr, dwj_dh;
-        kernel_w_derivs(r, h_i, dim, in_i, wi, dwi_dr, dwi_dh);
-        kernel_w_derivs(r, h_j, dim, in_j, wj, dwj_dr, dwj_dh);
+        kernel_w_derivs(r, h_i, dim, in_i, wi, dwi_dr, dwi_dh, k);
+        kernel_w_derivs(r, h_j, dim, in_j, wj, dwj_dr, dwj_dh, k);
 
         double bi_dx[3] = {}, bj_dx[3] = {};
         for (int a = 0; a < dim; ++a)
@@ -1793,7 +1905,7 @@ struct MeshlessGeometryDiff {
         if (hi_bar) *hi_bar += wi_bar * dwi_dh;
         if (hj_bar) *hj_bar += wj_bar * dwj_dh;
 
-        double fac = r_bar / r;
+        double fac = (r > 0.0) ? (r_bar / r) : 0.0;
         for (int d = 0; d < dim; ++d) dx_bar[d] += fac * dx_ij[d];
         for (int a = 0; a < dim; ++a)
             for (int b = 0; b < dim; ++b) {
@@ -2256,7 +2368,7 @@ struct GravityDiff {
 
 // ============================================================================
 // 6. Differentiable Stellar / CC85 Mechanical + Thermal Feedback & Smooth SF
-//    Shepard-normalized Wendland-C2 kernel around sources {x_s} with EXACT
+//    Shepard-normalized cubic-spline kernel around sources {x_s} with EXACT
 //    zero-net-momentum subtraction (sum_i V_i dp_i == 0), loading parameters
 //    theta_fb = (eta_M, eta_p, eta_E, eps_ff), and exact tangent & adjoint
 //    w.r.t. (U, x_i, x_s, theta_fb, tau)!
@@ -2282,7 +2394,7 @@ struct FeedbackDiff {
             const auto& src = fcfg.sources[s];
             std::vector<double> w_raw(N, 0.0);
             std::vector<double> rhat(3 * N, 0.0);
-            double wsum = 1e-30;
+            double wsum = 0.0;
             for (int i = 0; i < N; ++i) {
                 double dx[3] = {
                     min_img(x_cell[3 * i + 0] - src.x[0], Lbox[0]),
@@ -2290,7 +2402,7 @@ struct FeedbackDiff {
                     (dim == 3) ? min_img(x_cell[3 * i + 2] - src.x[2], Lbox[2]) : 0.0
                 };
                 double r2 = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
-                double r = std::sqrt(r2 + 1e-30);
+                double r = std::sqrt(r2);
                 double w = 0.0, dw_dr = 0.0, dw_dh = 0.0;
                 if (r < h) MeshlessGeometryDiff::kernel_w_derivs(r, h, dim, true, w, dw_dr, dw_dh);
                 w_raw[i] = w;
@@ -2300,6 +2412,7 @@ struct FeedbackDiff {
                 rhat[3 * i + 1] = dx[1] / rs;
                 rhat[3 * i + 2] = (dim == 3) ? (dx[2] / rs) : 0.0;
             }
+            if (wsum <= 0.0) continue;
             double inv_wsum = 1.0 / wsum;
             double vbar[3] = {0.0, 0.0, 0.0};
             for (int i = 0; i < N; ++i) {
@@ -2384,7 +2497,7 @@ struct FeedbackDiff {
         for (int s = 0; s < ns; ++s) {
             const auto& src = fcfg.sources[s];
             std::vector<Dual> w_raw(N), rhat(3 * N);
-            Dual wsum(1e-30, 0.0);
+            Dual wsum(0.0, 0.0);
             for (int i = 0; i < N; ++i) {
                 Dual d[3];
                 for (int a = 0; a < 3; ++a) {
@@ -2394,7 +2507,7 @@ struct FeedbackDiff {
                     d[a] = Dual(dv, dd);
                 }
                 Dual r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                Dual r = d_sqrt(r2 + 1e-30);
+                Dual r = (r2.v > 0.0) ? d_sqrt(r2) : Dual(0.0, 0.0);
                 bool inside = (r.v < h);
                 Dual w = inside ? MeshlessGeometryDiff::kernel_w_t(r, Dual(h, 0.0), dim, true) : Dual(0.0, 0.0);
                 w_raw[i] = w;
@@ -2402,6 +2515,7 @@ struct FeedbackDiff {
                 Dual rs = d_sqrt(r2 + r_soft2);
                 for (int a = 0; a < 3; ++a) rhat[3 * i + a] = (a < dim) ? (d[a] / rs) : Dual(0.0, 0.0);
             }
+            if (wsum.v <= 0.0) continue;
             Dual inv_wsum = 1.0 / wsum;
             Dual vbar[3];
             for (int i = 0; i < N; ++i) {
@@ -2565,14 +2679,14 @@ struct FeedbackDiff {
             const auto& src = fcfg.sources[s];
             std::vector<double> dx_s(3 * N, 0.0), r_s(N, 0.0), rs_s(N, 0.0);
             std::vector<double> w_raw(N, 0.0), dw_dr(N, 0.0), rhat(3 * N, 0.0);
-            double wsum = 1e-30;
+            double wsum = 0.0;
             for (int i = 0; i < N; ++i) {
                 double dx0 = min_img(x_cell[3 * i + 0] - src.x[0], Lbox[0]);
                 double dx1 = min_img(x_cell[3 * i + 1] - src.x[1], Lbox[1]);
                 double dx2 = (dim == 3) ? min_img(x_cell[3 * i + 2] - src.x[2], Lbox[2]) : 0.0;
                 dx_s[3 * i + 0] = dx0; dx_s[3 * i + 1] = dx1; dx_s[3 * i + 2] = dx2;
                 double r2 = dx0 * dx0 + dx1 * dx1 + dx2 * dx2;
-                double r = std::sqrt(r2 + 1e-30);
+                double r = std::sqrt(r2);
                 r_s[i] = r;
                 double w = 0.0, dwr = 0.0, dwh = 0.0;
                 if (r < h) MeshlessGeometryDiff::kernel_w_derivs(r, h, dim, true, w, dwr, dwh);
@@ -2583,6 +2697,7 @@ struct FeedbackDiff {
                 rhat[3 * i + 1] = dx1 / rs;
                 rhat[3 * i + 2] = (dim == 3) ? (dx2 / rs) : 0.0;
             }
+            if (wsum <= 0.0) continue;
             double inv_wsum = 1.0 / wsum;
             double vbar[3] = {0.0, 0.0, 0.0};
             for (int i = 0; i < N; ++i) {
@@ -2620,7 +2735,8 @@ struct FeedbackDiff {
                     rh_dot_b += rhat_b[d] * rhat[3 * i + d];
                 }
                 for (int d = 0; d < dim; ++d) {
-                    double dxb = r_b * (dx_s[3 * i + d] / r_s[i])
+                    double radial_term = (r_s[i] > 0.0) ? (r_b * (dx_s[3 * i + d] / r_s[i])) : 0.0;
+                    double dxb = radial_term
                                + (rhat_b[d] - rh_dot_b * rhat[3 * i + d]) * inv_rs;
                     if (x_cell_bar) x_cell_bar[3 * i + d] += dxb;
                     if (x_src_bar)  x_src_bar[3 * s + d]  -= dxb;
@@ -2788,12 +2904,13 @@ public:
         for (int i = 1; i < nc; ++i) {
             if (h_r(i) > max_rate) { max_rate = h_r(i); argmax_cell = i; }
         }
-        // Smooth C^inf log-sum-exp global CFL rate when smooth_cfl_beta > 0 (eliminates arg-max cell jumps!)
+        // Scale-invariant C^inf L_p smooth-max CFL rate (homogeneous of degree 1 under time/length rescaling)
         if (cfg.smooth_cfl_beta > 0.0) {
-            double beta = cfg.smooth_cfl_beta;
-            double lse_sum = 0.0;
-            for (int i = 0; i < nc; ++i) lse_sum += std::exp(beta * (h_r(i) - max_rate));
-            max_rate = max_rate + std::log(lse_sum) / beta;
+            double p_exp = cfg.smooth_cfl_beta;
+            double sum_pow = 0.0;
+            double inv_max = 1.0 / max_rate;
+            for (int i = 0; i < nc; ++i) sum_pow += std::pow(h_r(i) * inv_max, p_exp);
+            max_rate = max_rate * std::pow(sum_pow, 1.0 / p_exp);
         }
         cfl_mask = h_m(argmax_cell);
         double dt_raw = cfg.cfl / max_rate;
@@ -3514,8 +3631,7 @@ public:
                 auto h_U = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tape.U_in);
                 auto h_dU = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dU);
                 if (cfg.smooth_cfl_beta > 0.0) {
-                    // Smooth log-sum-exp CFL tangent: d(LSE) = sum_i softmax_i * d(lambda_i)
-                    const double beta = cfg.smooth_cfl_beta;
+                    // Scale-invariant L_p smooth-max CFL tangent
                     std::vector<double> lam_v(nc), dlam_v(nc);
                     double m_r = -1e300;
                     const int active_axes = (cfg.dim == 3 && grid.nz > 1) ? 3 : 2;
@@ -3537,13 +3653,18 @@ public:
                         lam_v[i] = lv.v; dlam_v[i] = lv.d;
                         if (lv.v > m_r) m_r = lv.v;
                     }
-                    double sum_w = 0.0, num_d = 0.0;
+                    double p_exp = cfg.smooth_cfl_beta;
+                    double inv_max = 1.0 / m_r;
+                    double sum_pow = 0.0, num_d = 0.0;
                     for (int i = 0; i < nc; ++i) {
-                        double wi = std::exp(beta * (lam_v[i] - m_r));
-                        sum_w += wi; num_d += wi * dlam_v[i];
+                        double ratio = lam_v[i] * inv_max;
+                        double r_pm1 = std::pow(ratio, p_exp - 1.0);
+                        sum_pow += r_pm1 * ratio;
+                        num_d += r_pm1 * dlam_v[i];
                     }
-                    double lse = m_r + std::log(sum_w) / beta;
-                    double dlse = num_d / sum_w;
+                    double lp_pow = std::pow(sum_pow, 1.0 / p_exp);
+                    double lse = m_r * lp_pow;
+                    double dlse = (lp_pow / sum_pow) * num_d;
                     d_dt = -(dt / lse) * dlse;
                 } else {
                     int idx = tape.cfl_argmax_cell;
@@ -3604,7 +3725,6 @@ public:
                 auto h_U = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), tape.U_in);
                 auto h_Ub = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), U_bar);
                 if (cfg.smooth_cfl_beta > 0.0) {
-                    const double beta = cfg.smooth_cfl_beta;
                     const int active_axes = (cfg.dim == 3 && grid.nz > 1) ? 3 : 2;
                     std::vector<double> lam_v(nc);
                     std::vector<uint32_t> pm_v(nc), cm_v(nc);
@@ -3627,14 +3747,18 @@ public:
                         lam_v[i] = cell_cfl_rate_t(u, pm_v[i], cm, grid, cfg);
                         if (lam_v[i] > m_r) m_r = lam_v[i];
                     }
-                    double sum_w = 0.0;
-                    for (int i = 0; i < nc; ++i) sum_w += std::exp(beta * (lam_v[i] - m_r));
-                    double lse = m_r + std::log(sum_w) / beta;
+                    double p_exp = cfg.smooth_cfl_beta;
+                    double inv_max = 1.0 / m_r;
+                    double sum_pow = 0.0;
+                    for (int i = 0; i < nc; ++i) sum_pow += std::pow(lam_v[i] * inv_max, p_exp);
+                    double lp_pow = std::pow(sum_pow, 1.0 / p_exp);
+                    double lse = m_r * lp_pow;
                     double lse_bar = -dt_bar * (dt / lse);
+                    double weight_scale = lp_pow / sum_pow;
                     for (int i = 0; i < nc; ++i) {
-                        double wi = std::exp(beta * (lam_v[i] - m_r)) / sum_w;
+                        double wi = weight_scale * std::pow(lam_v[i] * inv_max, p_exp - 1.0);
                         double lam_bar = lse_bar * wi;
-                        if (std::abs(lam_bar) < 1e-30) continue;
+                        if (lam_bar == 0.0) continue;
                         LocalTape<128> cfl_tape;
                         TVar<128> ut[9];
                         for (int v = 0; v < nv; ++v) ut[v] = TVar<128>(&cfl_tape, h_U(i, v), true);
@@ -3678,7 +3802,7 @@ public:
         Kokkos::deep_copy(cur, U0);
         double t = 0.0;
         for (int s = 0; s < steps; ++s) {
-            if (cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && t >= cfg.t_end - 1e-14) break;
+            if (cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && t >= cfg.t_end * (1.0 - 1e-14)) break;
             tapes.emplace_back(nc, nv, coupled);
             double dt_used = step_forward(cur, dt_fixed, nxt, &tapes.back(), t);
             t += dt_used;
@@ -3744,14 +3868,14 @@ public:
         double cur_t = 0.0;
         Kokkos::deep_copy(work_a, U0);
         while (cur_step < max_steps) {
-            if (cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && cur_t >= cfg.t_end - 1e-14) break;
+            if (cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && cur_t >= cfg.t_end * (1.0 - 1e-14)) break;
             int slots_left = S - static_cast<int>(snaps.size());
             int rem = max_steps - cur_step;
             int jump = (slots_left > 0 && rem > 1) ? RevolveSchedule::choose_jump(rem, slots_left + 1) : rem;
             if (jump < 1) jump = 1;
             bool hit_end = false;
             for (int m = 0; m < jump; ++m) {
-                if (cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && cur_t >= cfg.t_end - 1e-14) { hit_end = true; break; }
+                if (cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && cur_t >= cfg.t_end * (1.0 - 1e-14)) { hit_end = true; break; }
                 double dt_u = step_forward(work_a, dt_fixed, work_b, nullptr, cur_t);
                 Kokkos::deep_copy(work_a, work_b);
                 cur_t += dt_u;
@@ -3760,7 +3884,7 @@ public:
             }
             if (hit_end) break;
             if (cur_step < max_steps && static_cast<int>(snaps.size()) < S) {
-                if (!(cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && cur_t >= cfg.t_end - 1e-14)) {
+                if (!(cfg.dt_mode != DtMode::Fixed && cfg.t_end > 0.0 && cur_t >= cfg.t_end * (1.0 - 1e-14))) {
                     Kokkos::View<double**> sU("rev_snap", nc, nv);
                     Kokkos::deep_copy(sU, work_a);
                     snaps.push_back({cur_step, cur_t, sU});
@@ -3814,519 +3938,1608 @@ public:
 };
 
 // ============================================================================
-// 9. Moving / Static Unstructured Meshless MFM & MFV Differentiable Engine
-//    Supports FIXED OR ADAPTIVE smoothing lengths h_i({x}) via Implicit Function
-//    Theorem! Evolves (x_i, Q_i) with full dA_{ij}/dx_k, dV_i/dx_k, dh_i/dx_k!
+// 9. Second-Order Unstructured Meshless MFM & MFV Differentiable Engine
+//    Implements Hopkins (2015) kernel-weighted MFM/MFV with cubic spline
+//    default (32 neighbors), optional Wendland-C2, IFT adaptive smoothing
+//    lengths h_i({x}), least-squares meshless gradients, comoving-frame
+//    MUSCL-Hancock half-step prediction, and scale-invariant pairwise face
+//    slope limiting.
 // ============================================================================
 struct MeshlessStepTape {
-    int N = 0;
-    int nvar = 5;
-    double dt = 0.0;
-    std::vector<double> x_in;
-    std::vector<double> Q_in;
-    std::vector<double> h_i;      // [N] per-particle smoothing length (fixed or adaptive!)
-    std::vector<double> V_cell;
-    std::vector<double> B_mat;
-    std::vector<double> W_prim;
-    std::vector<double> w_gen;
-    std::vector<uint32_t> pmask;
-    std::vector<uint8_t> in_i;    // [N*N] 1 if r_{ij} < h_i
-    std::vector<uint32_t> rmask;  // [N*N] for active i < j pairs
+    int num_particles = 0;                 /*!< number of gas elements in this step */
+    int num_vars = 5;                      /*!< number of evolved fluid variables (5 hydro, 9 MHD) */
+    double step_dt = 0.0;                  /*!< timestep duration for this step */
+    bool second_order = true;              /*!< true when meshless gradient reconstruction is active */
+    std::vector<double> pos_in;            /*!< [3*N] input element coordinates */
+    std::vector<double> cons_in;           /*!< [nv*N] input element-integrated conserved quantities */
+    std::vector<double> smoothing_length;  /*!< [N] per-element kernel radius H_i */
+    std::vector<double> cell_volume;       /*!< [N] per-element meshless volume V_i = 1 / omega_i */
+    std::vector<double> shape_matrix;      /*!< [9*N] per-element Hopkins (2015) matrix B_i = E_i^{-1} */
+    std::vector<double> prim_state;        /*!< [nv*N] per-element primitive state at step start */
+    std::vector<double> prim_grad;         /*!< [3*nv*N] least-squares meshless primitive gradients */
+    std::vector<double> grad_raw_sum;      /*!< [3*nv*N] raw kernel-weighted neighbor difference sums */
+    std::vector<double> prim_half;         /*!< [nv*N] comoving-frame half-step predicted primitives */
+    std::vector<double> vel_gen_mid;       /*!< [3*N] midpoint element drift velocity */
+    std::vector<uint32_t> prim_mask;       /*!< [N] cons-to-prim floor branch bitmasks */
+    std::vector<uint32_t> half_step_mask;  /*!< [N] half-step positivity fallback bitmasks */
+    std::vector<int> nbr_offsets;          /*!< [N+1] CSR offsets for active neighbors r_ij < H_i */
+    std::vector<int> nbr_ids;              /*!< [nnz] sorted active neighbor indices */
+    std::vector<int> pair_left;            /*!< [npairs] first element index i < j of active pair */
+    std::vector<int> pair_right;           /*!< [npairs] second element index j > i of active pair */
+    std::vector<uint8_t> pair_flags;       /*!< [npairs] bit0: r < H_i, bit1: r < H_j */
+    std::vector<uint32_t> pair_riemann_mask; /*!< [npairs] Riemann solver branch bitmasks */
+    std::vector<uint8_t> pair_lim_mask_left;  /*!< [npairs*nv] pairwise limiter branch masks (left) */
+    std::vector<uint8_t> pair_lim_mask_right; /*!< [npairs*nv] pairwise limiter branch masks (right) */
+    std::vector<uint8_t> pair_face_clamp;  /*!< [npairs] bit0: left fallback, bit1: right fallback */
+    std::vector<double> pair_prim_left;    /*!< [npairs*nv] reconstructed left face state */
+    std::vector<double> pair_prim_right;   /*!< [npairs*nv] reconstructed right face state */
+    std::vector<double> cons_in_orig;      /*!< [nv*N] pre-opening-half-kick conserved state (coupled mode) */
+    std::vector<double> pos_out_coupled;   /*!< [3*N] post-hydro element positions for closing half-kick */
+    std::vector<double> cons_post_hydro;   /*!< [nv*N] post-hydro conserved state for closing half-kick */
 };
 
 class MeshlessDiffSolver {
 public:
-    int N = 0;
-    double Lbox[3] = {1.0, 1.0, 1.0};
-    double h_smooth = 0.25;
-    bool moving_generators = true;
-    bool adaptive_h = false;
-    double N_ngb_target = 6.0;
-    DiffConfig cfg;
+    int num_particles = 0;           /*!< total number of gas elements */
+    double box_length[3] = {1.0, 1.0, 1.0}; /*!< periodic domain extents */
+    double h_smooth = 0.25;          /*!< fixed or initial-guess kernel radius H */
+    bool moving_generators = true;   /*!< true: Lagrangian particle motion; false: static meshless */
+    bool adaptive_h = false;         /*!< true: solve H_i({x}) for num_ngb_target via Newton + IFT */
+    double num_ngb_target = 32.0;    /*!< GIZMO default cubic-spline effective neighbor count */
+    DiffConfig cfg;                  /*!< physics, Riemann, kernel, and limiter configuration */
+    GravityConfig grav_cfg;          /*!< optional Plummer-softened N-body self-gravity configuration */
+    FeedbackConfig fb_cfg;           /*!< optional Shepard mechanical/thermal feedback configuration */
+    FeedbackParams fb_params;        /*!< optional stellar feedback loading parameters */
 
-    MeshlessDiffSolver(int n_part, double Lx, double Ly, double Lz, double h, bool moving, DiffConfig c,
-                       bool use_adaptive_h = false, double n_ngb_tgt = 6.0)
-        : N(n_part), h_smooth(h), moving_generators(moving), adaptive_h(use_adaptive_h),
-          N_ngb_target(n_ngb_tgt), cfg(c)
+    MeshlessDiffSolver(int n_part, double lx, double ly, double lz, double h_init, bool moving, DiffConfig config,
+                       bool use_adaptive_h = false, double n_ngb_tgt = 32.0,
+                       GravityConfig g_cfg = {}, FeedbackConfig f_cfg = {}, FeedbackParams f_params = {})
+        : num_particles(n_part), h_smooth(h_init), moving_generators(moving), adaptive_h(use_adaptive_h),
+          num_ngb_target(n_ngb_tgt), cfg(config), grav_cfg(g_cfg), fb_cfg(f_cfg), fb_params(f_params)
     {
-        Lbox[0] = Lx; Lbox[1] = Ly; Lbox[2] = Lz;
+        box_length[0] = lx;
+        box_length[1] = ly;
+        box_length[2] = lz;
     }
 
     int nvar() const { return cfg.mhd ? 9 : 5; }
+    bool is_coupled() const { return grav_cfg.enabled || fb_cfg.enabled; }
 
-    inline double min_img(double d, int axis) const {
-        double L = Lbox[axis];
-        return d - L * std::floor(d / L + 0.5);
+    inline double wrap_periodic_delta(double delta, int axis) const {
+        double length = box_length[axis];
+        return delta - length * std::floor(delta / length + 0.5);
     }
 
-    void step_forward(const double* x_in, const double* Q_in, double dt,
-                      double* x_out, double* Q_out, MeshlessStepTape* tape_ptr = nullptr) const
+    double mean_element_volume() const {
+        double vol_tot = box_length[0] * box_length[1] * ((cfg.dim == 3) ? box_length[2] : 1.0);
+        return vol_tot / static_cast<double>(num_particles);
+    }
+
+    // Strang-split half-step source operator: Plummer-softened N-body gravity KDK kick + Shepard stellar feedback
+    void half_sources_forward(const double* pos, const double* cons_in, double half_dt, double* cons_out) const
     {
-        const int nv = nvar();
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        std::vector<double> cur_cons(cons_in, cons_in + n_vars * n_part);
+
+        if (grav_cfg.enabled) {
+            std::vector<double> mass(n_part), accel(3 * n_part, 0.0);
+            for (int i = 0; i < n_part; ++i) mass[i] = cur_cons[n_vars * i + 0];
+            GravityDiff::particle_forward(n_part, mass.data(), pos, grav_cfg.G, grav_cfg.softening, accel.data());
+            for (int i = 0; i < n_part; ++i) {
+                double m_i = mass[i];
+                double px = cur_cons[n_vars * i + 1], py = cur_cons[n_vars * i + 2], pz = cur_cons[n_vars * i + 3];
+                double gx = accel[3 * i + 0], gy = accel[3 * i + 1], gz = (cfg.dim == 3) ? accel[3 * i + 2] : 0.0;
+                double p_dot_g = px * gx + py * gy + pz * gz;
+                double g_sq = gx * gx + gy * gy + gz * gz;
+                cur_cons[n_vars * i + 1] = px + half_dt * m_i * gx;
+                cur_cons[n_vars * i + 2] = py + half_dt * m_i * gy;
+                cur_cons[n_vars * i + 3] = pz + half_dt * m_i * gz;
+                cur_cons[n_vars * i + 4] += half_dt * p_dot_g + 0.5 * half_dt * half_dt * m_i * g_sq;
+            }
+        }
+        if (fb_cfg.enabled) {
+            const double vol_ref = mean_element_volume();
+            const double inv_vol = 1.0 / vol_ref;
+            std::vector<double> vol_vec(n_part, vol_ref);
+            std::vector<double> u_in(n_vars * n_part), u_out(n_vars * n_part);
+            for (int k = 0; k < n_vars * n_part; ++k) u_in[k] = cur_cons[k] * inv_vol;
+            FeedbackDiff::step_forward(n_part, n_vars, cfg.dim, box_length, pos, vol_vec.data(),
+                                       fb_cfg, fb_params, u_in.data(), half_dt, u_out.data());
+            for (int k = 0; k < n_vars * n_part; ++k) cur_cons[k] = u_out[k] * vol_ref;
+        }
+        std::copy(cur_cons.begin(), cur_cons.end(), cons_out);
+    }
+
+    void half_sources_tangent(const double* pos, const double* dpos,
+                              const double* cons_in, const double* dcons_in,
+                              const FeedbackParams& dfb, double half_dt,
+                              double* cons_out, double* dcons_out) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        std::vector<double> cur_cons(cons_in, cons_in + n_vars * n_part);
+        std::vector<double> dcur_cons(dcons_in, dcons_in + n_vars * n_part);
+
+        if (grav_cfg.enabled) {
+            std::vector<double> mass(n_part), dmass(n_part), accel(3 * n_part, 0.0), daccel(3 * n_part, 0.0);
+            for (int i = 0; i < n_part; ++i) {
+                mass[i] = cur_cons[n_vars * i + 0];
+                dmass[i] = dcur_cons[n_vars * i + 0];
+            }
+            GravityDiff::particle_tangent(n_part, mass.data(), pos, dmass.data(), dpos,
+                                          grav_cfg.G, grav_cfg.softening, accel.data(), daccel.data());
+            for (int i = 0; i < n_part; ++i) {
+                double m_i = mass[i], dm_i = dmass[i];
+                double px = cur_cons[n_vars * i + 1], py = cur_cons[n_vars * i + 2], pz = cur_cons[n_vars * i + 3];
+                double dpx = dcur_cons[n_vars * i + 1], dpy = dcur_cons[n_vars * i + 2], dpz = dcur_cons[n_vars * i + 3];
+                double gx = accel[3 * i + 0], gy = accel[3 * i + 1], gz = (cfg.dim == 3) ? accel[3 * i + 2] : 0.0;
+                double dgx = daccel[3 * i + 0], dgy = daccel[3 * i + 1], dgz = (cfg.dim == 3) ? daccel[3 * i + 2] : 0.0;
+                double p_dot_g = px * gx + py * gy + pz * gz;
+                double dp_dot_g = dpx * gx + px * dgx + dpy * gy + py * dgy + dpz * gz + pz * dgz;
+                double g_sq = gx * gx + gy * gy + gz * gz;
+                double dg_sq = 2.0 * (gx * dgx + gy * dgy + gz * dgz);
+                cur_cons[n_vars * i + 1] = px + half_dt * m_i * gx;
+                cur_cons[n_vars * i + 2] = py + half_dt * m_i * gy;
+                cur_cons[n_vars * i + 3] = pz + half_dt * m_i * gz;
+                cur_cons[n_vars * i + 4] += half_dt * p_dot_g + 0.5 * half_dt * half_dt * m_i * g_sq;
+                dcur_cons[n_vars * i + 1] = dpx + half_dt * (dm_i * gx + m_i * dgx);
+                dcur_cons[n_vars * i + 2] = dpy + half_dt * (dm_i * gy + m_i * dgy);
+                dcur_cons[n_vars * i + 3] = dpz + half_dt * (dm_i * gz + m_i * dgz);
+                dcur_cons[n_vars * i + 4] += half_dt * dp_dot_g + 0.5 * half_dt * half_dt * (dm_i * g_sq + m_i * dg_sq);
+            }
+        }
+        if (fb_cfg.enabled) {
+            const double vol_ref = mean_element_volume();
+            const double inv_vol = 1.0 / vol_ref;
+            std::vector<double> vol_vec(n_part, vol_ref);
+            std::vector<double> u_in(n_vars * n_part), du_in(n_vars * n_part), u_out(n_vars * n_part), du_out(n_vars * n_part);
+            for (int k = 0; k < n_vars * n_part; ++k) { u_in[k] = cur_cons[k] * inv_vol; du_in[k] = dcur_cons[k] * inv_vol; }
+            FeedbackDiff::step_tangent(n_part, n_vars, cfg.dim, box_length, pos, dpos, vol_vec.data(),
+                                       fb_cfg, nullptr, fb_params, dfb, u_in.data(), du_in.data(),
+                                       half_dt, 0.0, u_out.data(), du_out.data());
+            for (int k = 0; k < n_vars * n_part; ++k) { cur_cons[k] = u_out[k] * vol_ref; dcur_cons[k] = du_out[k] * vol_ref; }
+        }
+        std::copy(cur_cons.begin(), cur_cons.end(), cons_out);
+        std::copy(dcur_cons.begin(), dcur_cons.end(), dcons_out);
+    }
+
+    void half_sources_adjoint(const double* pos, const double* cons_in, double half_dt,
+                              const double* cons_out_bar,
+                              double* pos_bar_accum, double* cons_in_bar,
+                              FeedbackParams* fb_bar = nullptr) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        std::vector<double> post_grav(cons_in, cons_in + n_vars * n_part);
+        std::vector<double> mass(n_part), accel(3 * n_part, 0.0);
+
+        if (grav_cfg.enabled) {
+            for (int i = 0; i < n_part; ++i) mass[i] = post_grav[n_vars * i + 0];
+            GravityDiff::particle_forward(n_part, mass.data(), pos, grav_cfg.G, grav_cfg.softening, accel.data());
+            for (int i = 0; i < n_part; ++i) {
+                double m_i = mass[i];
+                double px = post_grav[n_vars * i + 1], py = post_grav[n_vars * i + 2], pz = post_grav[n_vars * i + 3];
+                double gx = accel[3 * i + 0], gy = accel[3 * i + 1], gz = (cfg.dim == 3) ? accel[3 * i + 2] : 0.0;
+                double p_dot_g = px * gx + py * gy + pz * gz;
+                double g_sq = gx * gx + gy * gy + gz * gz;
+                post_grav[n_vars * i + 1] = px + half_dt * m_i * gx;
+                post_grav[n_vars * i + 2] = py + half_dt * m_i * gy;
+                post_grav[n_vars * i + 3] = pz + half_dt * m_i * gz;
+                post_grav[n_vars * i + 4] += half_dt * p_dot_g + 0.5 * half_dt * half_dt * m_i * g_sq;
+            }
+        }
+
+        std::vector<double> bar_cur(cons_out_bar, cons_out_bar + n_vars * n_part);
+        if (fb_cfg.enabled) {
+            const double vol_ref = mean_element_volume();
+            const double inv_vol = 1.0 / vol_ref;
+            std::vector<double> vol_vec(n_part, vol_ref);
+            std::vector<double> u_in(n_vars * n_part), u_out_bar(n_vars * n_part), u_in_bar(n_vars * n_part, 0.0);
+            for (int k = 0; k < n_vars * n_part; ++k) {
+                u_in[k] = post_grav[k] * inv_vol;
+                u_out_bar[k] = bar_cur[k] * vol_ref;
+            }
+            FeedbackDiff::step_adjoint(n_part, n_vars, cfg.dim, box_length, pos, vol_vec.data(),
+                                       fb_cfg, fb_params, u_in.data(), half_dt, u_out_bar.data(),
+                                       u_in_bar.data(), pos_bar_accum, nullptr, fb_bar, nullptr);
+            for (int k = 0; k < n_vars * n_part; ++k) bar_cur[k] = u_in_bar[k] * inv_vol;
+        }
+
+        if (grav_cfg.enabled) {
+            std::vector<double> g_bar(3 * n_part, 0.0), m_bar_g(n_part, 0.0);
+            std::vector<double> prev_bar(n_vars * n_part, 0.0);
+            for (int i = 0; i < n_part; ++i) {
+                double m_i = mass[i];
+                double px = cons_in[n_vars * i + 1], py = cons_in[n_vars * i + 2], pz = cons_in[n_vars * i + 3];
+                double gx = accel[3 * i + 0], gy = accel[3 * i + 1], gz = (cfg.dim == 3) ? accel[3 * i + 2] : 0.0;
+                double g_sq = gx * gx + gy * gy + gz * gz;
+                double mb = bar_cur[n_vars * i + 0];
+                double pxb = bar_cur[n_vars * i + 1], pyb = bar_cur[n_vars * i + 2], pzb = bar_cur[n_vars * i + 3];
+                double eb = bar_cur[n_vars * i + 4];
+                g_bar[3 * i + 0] = half_dt * m_i * pxb + eb * (half_dt * px + half_dt * half_dt * m_i * gx);
+                g_bar[3 * i + 1] = half_dt * m_i * pyb + eb * (half_dt * py + half_dt * half_dt * m_i * gy);
+                g_bar[3 * i + 2] = (cfg.dim == 3) ? (half_dt * m_i * pzb + eb * (half_dt * pz + half_dt * half_dt * m_i * gz)) : 0.0;
+                prev_bar[n_vars * i + 0] = mb + half_dt * (pxb * gx + pyb * gy + pzb * gz) + 0.5 * half_dt * half_dt * eb * g_sq;
+                prev_bar[n_vars * i + 1] = pxb + half_dt * eb * gx;
+                prev_bar[n_vars * i + 2] = pyb + half_dt * eb * gy;
+                prev_bar[n_vars * i + 3] = pzb + half_dt * eb * gz;
+                prev_bar[n_vars * i + 4] = eb;
+                for (int v = 5; v < n_vars; ++v) prev_bar[n_vars * i + v] = bar_cur[n_vars * i + v];
+            }
+            GravityDiff::particle_adjoint(n_part, mass.data(), pos, grav_cfg.G, grav_cfg.softening,
+                                          g_bar.data(), nullptr, m_bar_g.data(), pos_bar_accum);
+            for (int i = 0; i < n_part; ++i) prev_bar[n_vars * i + 0] += m_bar_g[i];
+            std::copy(prev_bar.begin(), prev_bar.end(), cons_in_bar);
+        } else {
+            std::copy(bar_cur.begin(), bar_cur.end(), cons_in_bar);
+        }
+    }
+
+    void hydro_step_forward(const double* pos_in, const double* cons_in, double step_dt,
+                            double* pos_out, double* cons_out, MeshlessStepTape* tape_ptr = nullptr) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        const int ndims = cfg.dim;
+        const bool use_second_order = (cfg.limiter_mode > 0);
+
         MeshlessStepTape local_tape;
         if (!tape_ptr) tape_ptr = &local_tape;
-        auto& tp = *tape_ptr;
-        tp.N = N; tp.nvar = nv; tp.dt = dt;
-        tp.x_in.assign(x_in, x_in + 3 * N);
-        tp.Q_in.assign(Q_in, Q_in + nv * N);
-        tp.h_i.assign(N, h_smooth);
-        tp.V_cell.assign(N, 0.0);
-        tp.B_mat.assign(9 * N, 0.0);
-        tp.W_prim.assign(nv * N, 0.0);
-        tp.w_gen.assign(3 * N, 0.0);
-        tp.pmask.assign(N, 0u);
-        tp.in_i.assign(N * N, 0u);
-        tp.rmask.assign(N * N, 0u);
-
-        std::vector<std::array<double, 3>> dx_all(N);
-        std::vector<uint8_t> mask_all(N);
-
-        // 1. Optional adaptive h_i({x}), then kernel volumes V_i and shape matrices B_i
-        for (int i = 0; i < N; ++i) {
-            int M_all = 0;
-            for (int j = 0; j < N; ++j) {
-                if (j == i) continue;
-                dx_all[M_all][0] = min_img(x_in[3 * j + 0] - x_in[3 * i + 0], 0);
-                dx_all[M_all][1] = min_img(x_in[3 * j + 1] - x_in[3 * i + 1], 1);
-                dx_all[M_all][2] = (cfg.dim == 3) ? min_img(x_in[3 * j + 2] - x_in[3 * i + 2], 2) : 0.0;
-                ++M_all;
-            }
-            double hi = adaptive_h
-                ? MeshlessGeometryDiff::solve_adaptive_h(M_all, reinterpret_cast<const double(*)[3]>(dx_all.data()),
-                                                         cfg.dim, N_ngb_target, h_smooth)
-                : h_smooth;
-            tp.h_i[i] = hi;
-
-            int m_idx = 0;
-            for (int j = 0; j < N; ++j) {
-                if (j == i) continue;
-                double r2 = dx_all[m_idx][0] * dx_all[m_idx][0] + dx_all[m_idx][1] * dx_all[m_idx][1]
-                          + dx_all[m_idx][2] * dx_all[m_idx][2];
-                uint8_t inside = (r2 < hi * hi) ? 1u : 0u;
-                tp.in_i[i * N + j] = inside;
-                mask_all[m_idx] = inside;
-                ++m_idx;
-            }
-            double Vi = 0.0, Bi[3][3] = {};
-            MeshlessGeometryDiff::cell_volume_and_matrix(M_all, reinterpret_cast<const double(*)[3]>(dx_all.data()),
-                                                         mask_all.data(), hi, cfg.dim, Vi, Bi);
-            tp.V_cell[i] = Vi;
-            for (int a = 0; a < 3; ++a)
-                for (int b = 0; b < 3; ++b) tp.B_mat[9 * i + 3 * a + b] = Bi[a][b];
-
-            double U_loc[9], W_loc[9];
-            double invV = 1.0 / Vi;
-            for (int v = 0; v < nv; ++v) U_loc[v] = Q_in[nv * i + v] * invV;
-            tp.pmask[i] = PrimConsDiff::cons_to_prim(U_loc, W_loc, cfg);
-            for (int v = 0; v < nv; ++v) tp.W_prim[nv * i + v] = W_loc[v];
-            if (moving_generators) {
-                tp.w_gen[3 * i + 0] = W_loc[1];
-                tp.w_gen[3 * i + 1] = W_loc[2];
-                tp.w_gen[3 * i + 2] = (cfg.dim == 3) ? W_loc[3] : 0.0;
-            }
+        MeshlessStepTape& tape = *tape_ptr;
+        tape.num_particles = n_part;
+        tape.num_vars = n_vars;
+        tape.step_dt = step_dt;
+        tape.second_order = use_second_order;
+        tape.pos_in.assign(pos_in, pos_in + 3 * n_part);
+        tape.cons_in.assign(cons_in, cons_in + n_vars * n_part);
+        tape.smoothing_length.assign(n_part, h_smooth);
+        tape.cell_volume.assign(n_part, 0.0);
+        tape.shape_matrix.assign(9 * n_part, 0.0);
+        tape.prim_state.assign(n_vars * n_part, 0.0);
+        tape.prim_mask.assign(n_part, 0u);
+        tape.prim_half.assign(n_vars * n_part, 0.0);
+        tape.half_step_mask.assign(n_part, 0u);
+        tape.vel_gen_mid.assign(3 * n_part, 0.0);
+        if (use_second_order) {
+            tape.prim_grad.assign(static_cast<size_t>(n_part) * n_vars * 3, 0.0);
+            tape.grad_raw_sum.assign(static_cast<size_t>(n_part) * n_vars * 3, 0.0);
+        } else {
+            tape.prim_grad.clear();
+            tape.grad_raw_sum.clear();
         }
 
-        // 2. Pairwise antisymmetric face fluxes & Powell divB
-        for (int k = 0; k < nv * N; ++k) Q_out[k] = Q_in[k];
-        std::vector<double> divB_V(N, 0.0);
+        // Periodic O(N) cell-linked spatial hash (direct scan fallback when box < 3 cells across)
+        const double h_search = adaptive_h ? (2.6 * h_smooth) : h_smooth;
+        const int ncell_x = (h_search > 0.0) ? std::max(1, static_cast<int>(std::floor(box_length[0] / h_search))) : 1;
+        const int ncell_y = (h_search > 0.0) ? std::max(1, static_cast<int>(std::floor(box_length[1] / h_search))) : 1;
+        const int ncell_z = (ndims == 3 && h_search > 0.0)
+            ? std::max(1, static_cast<int>(std::floor(box_length[2] / h_search))) : 1;
+        const bool use_hash = (n_part > 64) && (ncell_x >= 3) && (ncell_y >= 3) && (ndims == 2 || ncell_z >= 3);
 
-        for (int i = 0; i < N; ++i) {
-            for (int j = i + 1; j < N; ++j) {
-                bool ii = tp.in_i[i * N + j] != 0u;
-                bool jj = tp.in_i[j * N + i] != 0u;
-                if (!ii && !jj) continue;
-                double dx[3] = {
-                    min_img(x_in[3 * j + 0] - x_in[3 * i + 0], 0),
-                    min_img(x_in[3 * j + 1] - x_in[3 * i + 1], 1),
-                    (cfg.dim == 3) ? min_img(x_in[3 * j + 2] - x_in[3 * i + 2], 2) : 0.0
-                };
-                double Bi[3][3], Bj[3][3], A_ij[3];
-                for (int a = 0; a < 3; ++a)
-                    for (int b = 0; b < 3; ++b) {
-                        Bi[a][b] = tp.B_mat[9 * i + 3 * a + b];
-                        Bj[a][b] = tp.B_mat[9 * j + 3 * a + b];
-                    }
-                MeshlessGeometryDiff::effective_face_area(dx, tp.V_cell[i], Bi, tp.h_i[i],
-                                                          tp.V_cell[j], Bj, tp.h_i[j], cfg.dim, ii, jj, A_ij);
-                double area2 = A_ij[0] * A_ij[0] + A_ij[1] * A_ij[1] + A_ij[2] * A_ij[2];
-                if (area2 < 1e-28) continue;
-
-                double w_face[3] = {
-                    0.5 * (tp.w_gen[3 * i + 0] + tp.w_gen[3 * j + 0]),
-                    0.5 * (tp.w_gen[3 * i + 1] + tp.w_gen[3 * j + 1]),
-                    0.5 * (tp.w_gen[3 * i + 2] + tp.w_gen[3 * j + 2])
-                };
-                double F_ij[9] = {}, bnf = 0.0, unf = 0.0;
-                tp.rmask[i * N + j] = RiemannDiff::solve(&tp.W_prim[nv * i], &tp.W_prim[nv * j],
-                                                         A_ij, w_face, cfg, F_ij, bnf, unf);
-                for (int v = 0; v < nv; ++v) {
-                    Q_out[nv * i + v] -= dt * F_ij[v];
-                    Q_out[nv * j + v] += dt * F_ij[v];
+        std::vector<int> cell_head, next_part, part_cell;
+        if (use_hash) {
+            const int n_cells = ncell_x * ncell_y * ncell_z;
+            cell_head.assign(n_cells, -1);
+            next_part.assign(n_part, -1);
+            part_cell.assign(n_part, 0);
+            const double inv_dx = static_cast<double>(ncell_x) / box_length[0];
+            const double inv_dy = static_cast<double>(ncell_y) / box_length[1];
+            const double inv_dz = (ndims == 3) ? (static_cast<double>(ncell_z) / box_length[2]) : 0.0;
+            for (int i = 0; i < n_part; ++i) {
+                double px = pos_in[3 * i + 0]; px -= box_length[0] * std::floor(px / box_length[0]);
+                double py = pos_in[3 * i + 1]; py -= box_length[1] * std::floor(py / box_length[1]);
+                int cx = std::min(ncell_x - 1, std::max(0, static_cast<int>(px * inv_dx)));
+                int cy = std::min(ncell_y - 1, std::max(0, static_cast<int>(py * inv_dy)));
+                int cz = 0;
+                if (ndims == 3) {
+                    double pz = pos_in[3 * i + 2]; pz -= box_length[2] * std::floor(pz / box_length[2]);
+                    cz = std::min(ncell_z - 1, std::max(0, static_cast<int>(pz * inv_dz)));
                 }
-                if (cfg.mhd) {
-                    double area = std::sqrt(area2);
-                    divB_V[i] += area * bnf;
-                    divB_V[j] -= area * bnf;
-                }
+                int cell_id = (cz * ncell_y + cy) * ncell_x + cx;
+                part_cell[i] = cell_id;
+                next_part[i] = cell_head[cell_id];
+                cell_head[cell_id] = i;
             }
         }
 
-        const double psi_damp = (cfg.mhd && cfg.dedner_damping)
-            ? std::exp(-dt * cfg.ch_dedner * cfg.cp2_ratio / h_smooth)
-            : 1.0;
-
-        for (int i = 0; i < N; ++i) {
-            if (cfg.mhd && cfg.powell_source) {
-                const double* Wi = &tp.W_prim[nv * i];
-                double dBV = divB_V[i];
-                double vdotB = Wi[1] * Wi[5] + Wi[2] * Wi[6] + Wi[3] * Wi[7];
-                Q_out[nv * i + 1] -= dt * dBV * Wi[5];
-                Q_out[nv * i + 2] -= dt * dBV * Wi[6];
-                Q_out[nv * i + 3] -= dt * dBV * Wi[7];
-                Q_out[nv * i + 4] -= dt * dBV * vdotB;
-                Q_out[nv * i + 5] -= dt * dBV * Wi[1];
-                Q_out[nv * i + 6] -= dt * dBV * Wi[2];
-                Q_out[nv * i + 7] -= dt * dBV * Wi[3];
-            }
-            if (cfg.mhd) Q_out[nv * i + 8] *= psi_damp;
-
-            x_out[3 * i + 0] = x_in[3 * i + 0] + dt * tp.w_gen[3 * i + 0];
-            x_out[3 * i + 1] = x_in[3 * i + 1] + dt * tp.w_gen[3 * i + 1];
-            x_out[3 * i + 2] = x_in[3 * i + 2] + ((cfg.dim == 3) ? (dt * tp.w_gen[3 * i + 2]) : 0.0);
-        }
-    }
-
-    void step_tangent(const MeshlessStepTape& tp, const double* dx_in, const double* dQ_in,
-                      double* dx_out, double* dQ_out) const
-    {
-        const int nv = tp.nvar;
-        const double dt = tp.dt;
-        std::vector<double> dh(N, 0.0), dV(N, 0.0), dB(9 * N, 0.0), dW(nv * N, 0.0), dw_gen(3 * N, 0.0);
-        std::vector<std::array<double, 3>> dx_all(N), ddx_all(N);
-        std::vector<uint8_t> mask_all(N);
-
-        for (int i = 0; i < N; ++i) {
-            int M_all = 0;
-            for (int j = 0; j < N; ++j) {
-                if (j == i) continue;
-                dx_all[M_all][0] = min_img(tp.x_in[3 * j + 0] - tp.x_in[3 * i + 0], 0);
-                dx_all[M_all][1] = min_img(tp.x_in[3 * j + 1] - tp.x_in[3 * i + 1], 1);
-                dx_all[M_all][2] = (cfg.dim == 3) ? min_img(tp.x_in[3 * j + 2] - tp.x_in[3 * i + 2], 2) : 0.0;
-                ddx_all[M_all][0] = dx_in[3 * j + 0] - dx_in[3 * i + 0];
-                ddx_all[M_all][1] = dx_in[3 * j + 1] - dx_in[3 * i + 1];
-                ddx_all[M_all][2] = (cfg.dim == 3) ? (dx_in[3 * j + 2] - dx_in[3 * i + 2]) : 0.0;
-                mask_all[M_all] = tp.in_i[i * N + j];
-                ++M_all;
-            }
-            double dhi = adaptive_h
-                ? MeshlessGeometryDiff::adaptive_h_tangent(
-                      M_all, reinterpret_cast<const double(*)[3]>(dx_all.data()),
-                      reinterpret_cast<const double(*)[3]>(ddx_all.data()), cfg.dim, tp.h_i[i])
-                : 0.0;
-            dh[i] = dhi;
-
-            double Vi = 0.0, dVi = 0.0, Bi[3][3] = {}, dBi[3][3] = {};
-            MeshlessGeometryDiff::cell_volume_and_matrix_tangent(
-                M_all, reinterpret_cast<const double(*)[3]>(dx_all.data()),
-                reinterpret_cast<const double(*)[3]>(ddx_all.data()),
-                mask_all.data(), tp.h_i[i], dhi, cfg.dim, Vi, dVi, Bi, dBi);
-            dV[i] = dVi;
-            for (int a = 0; a < 3; ++a)
-                for (int b = 0; b < 3; ++b) dB[9 * i + 3 * a + b] = dBi[a][b];
-
-            double U_l[9], dU_l[9], W_l[9], dW_l[9];
-            double invV = 1.0 / Vi;
-            for (int v = 0; v < nv; ++v) {
-                U_l[v]  = tp.Q_in[nv * i + v] * invV;
-                dU_l[v] = (dQ_in[nv * i + v] - U_l[v] * dVi) * invV;
-            }
-            PrimConsDiff::cons_to_prim_tangent(U_l, dU_l, W_l, dW_l, tp.pmask[i], cfg);
-            for (int v = 0; v < nv; ++v) dW[nv * i + v] = dW_l[v];
-            if (moving_generators) {
-                dw_gen[3 * i + 0] = dW_l[1];
-                dw_gen[3 * i + 1] = dW_l[2];
-                dw_gen[3 * i + 2] = (cfg.dim == 3) ? dW_l[3] : 0.0;
-            }
-        }
-
-        for (int k = 0; k < nv * N; ++k) dQ_out[k] = dQ_in[k];
-        std::vector<double> divB_V(N, 0.0), ddivB_V(N, 0.0);
-
-        for (int i = 0; i < N; ++i) {
-            for (int j = i + 1; j < N; ++j) {
-                bool ii = tp.in_i[i * N + j] != 0u;
-                bool jj = tp.in_i[j * N + i] != 0u;
-                if (!ii && !jj) continue;
-                double dx[3] = {
-                    min_img(tp.x_in[3 * j + 0] - tp.x_in[3 * i + 0], 0),
-                    min_img(tp.x_in[3 * j + 1] - tp.x_in[3 * i + 1], 1),
-                    (cfg.dim == 3) ? min_img(tp.x_in[3 * j + 2] - tp.x_in[3 * i + 2], 2) : 0.0
-                };
-                double ddx[3] = {
-                    dx_in[3 * j + 0] - dx_in[3 * i + 0],
-                    dx_in[3 * j + 1] - dx_in[3 * i + 1],
-                    (cfg.dim == 3) ? (dx_in[3 * j + 2] - dx_in[3 * i + 2]) : 0.0
-                };
-                double Bi[3][3], dBi[3][3], Bj[3][3], dBj[3][3], A_ij[3], dA_ij[3];
-                for (int a = 0; a < 3; ++a)
-                    for (int b = 0; b < 3; ++b) {
-                        Bi[a][b] = tp.B_mat[9 * i + 3 * a + b]; dBi[a][b] = dB[9 * i + 3 * a + b];
-                        Bj[a][b] = tp.B_mat[9 * j + 3 * a + b]; dBj[a][b] = dB[9 * j + 3 * a + b];
-                    }
-                MeshlessGeometryDiff::effective_face_area_tangent(
-                    dx, ddx, tp.V_cell[i], dV[i], Bi, dBi, tp.h_i[i], dh[i],
-                    tp.V_cell[j], dV[j], Bj, dBj, tp.h_i[j], dh[j], cfg.dim, ii, jj, A_ij, dA_ij);
-                double area2 = A_ij[0] * A_ij[0] + A_ij[1] * A_ij[1] + A_ij[2] * A_ij[2];
-                if (area2 < 1e-28) continue;
-
-                double wf[3] = {
-                    0.5 * (tp.w_gen[3 * i + 0] + tp.w_gen[3 * j + 0]),
-                    0.5 * (tp.w_gen[3 * i + 1] + tp.w_gen[3 * j + 1]),
-                    0.5 * (tp.w_gen[3 * i + 2] + tp.w_gen[3 * j + 2])
-                };
-                double dwf[3] = {
-                    0.5 * (dw_gen[3 * i + 0] + dw_gen[3 * j + 0]),
-                    0.5 * (dw_gen[3 * i + 1] + dw_gen[3 * j + 1]),
-                    0.5 * (dw_gen[3 * i + 2] + dw_gen[3 * j + 2])
-                };
-                double F_ij[9], dF_ij[9], bnf = 0.0, dbnf = 0.0, unf = 0.0, dunf = 0.0;
-                RiemannDiff::solve_tangent(&tp.W_prim[nv * i], &tp.W_prim[nv * j], A_ij, wf,
-                                           &dW[nv * i], &dW[nv * j], dA_ij, dwf,
-                                           tp.rmask[i * N + j], cfg, F_ij, dF_ij, bnf, dbnf, unf, dunf);
-                for (int v = 0; v < nv; ++v) {
-                    dQ_out[nv * i + v] -= dt * dF_ij[v];
-                    dQ_out[nv * j + v] += dt * dF_ij[v];
-                }
-                if (cfg.mhd) {
-                    double area = std::sqrt(area2);
-                    double darea = (A_ij[0] * dA_ij[0] + A_ij[1] * dA_ij[1] + A_ij[2] * dA_ij[2]) / area;
-                    divB_V[i]  += area * bnf; divB_V[j]  -= area * bnf;
-                    ddivB_V[i] += darea * bnf + area * dbnf;
-                    ddivB_V[j] -= darea * bnf + area * dbnf;
-                }
-            }
-        }
-
-        const double psi_damp = (cfg.mhd && cfg.dedner_damping)
-            ? std::exp(-dt * cfg.ch_dedner * cfg.cp2_ratio / h_smooth)
-            : 1.0;
-
-        for (int i = 0; i < N; ++i) {
-            if (cfg.mhd && cfg.powell_source) {
-                const double* Wi = &tp.W_prim[nv * i];
-                const double* dWi = &dW[nv * i];
-                double dBV = divB_V[i], ddBV = ddivB_V[i];
-                double vdotB = Wi[1] * Wi[5] + Wi[2] * Wi[6] + Wi[3] * Wi[7];
-                double dvdotB = dWi[1] * Wi[5] + Wi[1] * dWi[5] + dWi[2] * Wi[6] + Wi[2] * dWi[6] + dWi[3] * Wi[7] + Wi[3] * dWi[7];
-                dQ_out[nv * i + 1] -= dt * (ddBV * Wi[5] + dBV * dWi[5]);
-                dQ_out[nv * i + 2] -= dt * (ddBV * Wi[6] + dBV * dWi[6]);
-                dQ_out[nv * i + 3] -= dt * (ddBV * Wi[7] + dBV * dWi[7]);
-                dQ_out[nv * i + 4] -= dt * (ddBV * vdotB + dBV * dvdotB);
-                dQ_out[nv * i + 5] -= dt * (ddBV * Wi[1] + dBV * dWi[1]);
-                dQ_out[nv * i + 6] -= dt * (ddBV * Wi[2] + dBV * dWi[2]);
-                dQ_out[nv * i + 7] -= dt * (ddBV * Wi[3] + dBV * dWi[3]);
-            }
-            if (cfg.mhd) dQ_out[nv * i + 8] *= psi_damp;
-
-            dx_out[3 * i + 0] = dx_in[3 * i + 0] + dt * dw_gen[3 * i + 0];
-            dx_out[3 * i + 1] = dx_in[3 * i + 1] + dt * dw_gen[3 * i + 1];
-            dx_out[3 * i + 2] = dx_in[3 * i + 2] + ((cfg.dim == 3) ? (dt * dw_gen[3 * i + 2]) : 0.0);
-        }
-    }
-
-    void step_adjoint(const MeshlessStepTape& tp, const double* x_out_bar, const double* Q_out_bar,
-                      double* x_in_bar, double* Q_in_bar) const
-    {
-        const int nv = tp.nvar;
-        const double dt = tp.dt;
-        const double psi_damp = (cfg.mhd && cfg.dedner_damping)
-            ? std::exp(-dt * cfg.ch_dedner * cfg.cp2_ratio / h_smooth)
-            : 1.0;
-
-        std::vector<double> Qb_base(Q_out_bar, Q_out_bar + nv * N);
-        if (cfg.mhd) {
-            for (int i = 0; i < N; ++i) Qb_base[nv * i + 8] *= psi_damp;
-        }
-        for (int k = 0; k < 3 * N; ++k) x_in_bar[k] = x_out_bar[k];
-        for (int k = 0; k < nv * N; ++k) Q_in_bar[k] = Qb_base[k];
-
-        std::vector<double> W_bar(nv * N, 0.0), w_gen_bar(3 * N, 0.0);
-        std::vector<double> V_bar(N, 0.0), B_bar(9 * N, 0.0), h_bar(N, 0.0);
-        std::vector<double> divBV(N, 0.0), divBV_bar(N, 0.0);
-
-        for (int i = 0; i < N; ++i) {
-            w_gen_bar[3 * i + 0] += dt * x_out_bar[3 * i + 0];
-            w_gen_bar[3 * i + 1] += dt * x_out_bar[3 * i + 1];
-            if (cfg.dim == 3) w_gen_bar[3 * i + 2] += dt * x_out_bar[3 * i + 2];
-        }
-
-        if (cfg.mhd && cfg.powell_source) {
-            for (int i = 0; i < N; ++i) {
-                for (int j = i + 1; j < N; ++j) {
-                    bool ii = tp.in_i[i * N + j] != 0u, jj = tp.in_i[j * N + i] != 0u;
-                    if (!ii && !jj) continue;
-                    double dx[3] = {
-                        min_img(tp.x_in[3 * j + 0] - tp.x_in[3 * i + 0], 0),
-                        min_img(tp.x_in[3 * j + 1] - tp.x_in[3 * i + 1], 1),
-                        (cfg.dim == 3) ? min_img(tp.x_in[3 * j + 2] - tp.x_in[3 * i + 2], 2) : 0.0
-                    };
-                    double Bi[3][3], Bj[3][3], A_ij[3];
-                    for (int a = 0; a < 3; ++a)
-                        for (int b = 0; b < 3; ++b) {
-                            Bi[a][b] = tp.B_mat[9 * i + 3 * a + b];
-                            Bj[a][b] = tp.B_mat[9 * j + 3 * a + b];
+        // Stage 1: Neighbor discovery, kernel radius H_i, volume V_i, shape matrix B_i, primitives W_i
+        std::vector<std::vector<int>> local_nbrs(n_part);
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+            std::vector<int> cand_ids;
+            std::vector<std::array<double, 3>> cand_dx;
+            std::vector<uint8_t> active_mask;
+            cand_ids.reserve(64);
+            cand_dx.reserve(64);
+            active_mask.reserve(64);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 32)
+#endif
+            for (int i = 0; i < n_part; ++i) {
+                cand_ids.clear();
+                cand_dx.clear();
+                if (use_hash) {
+                    int cid = part_cell[i];
+                    int cx = cid % ncell_x;
+                    int cy = (cid / ncell_x) % ncell_y;
+                    int cz = cid / (ncell_x * ncell_y);
+                    int oz_lo = (ndims == 3) ? -1 : 0;
+                    int oz_hi = (ndims == 3) ? 1 : 0;
+                    for (int oz = oz_lo; oz <= oz_hi; ++oz) {
+                        int nz = (ndims == 3) ? ((cz + oz + ncell_z) % ncell_z) : 0;
+                        for (int oy = -1; oy <= 1; ++oy) {
+                            int ny = (cy + oy + ncell_y) % ncell_y;
+                            for (int ox = -1; ox <= 1; ++ox) {
+                                int nx = (cx + ox + ncell_x) % ncell_x;
+                                int ncid = (nz * ncell_y + ny) * ncell_x + nx;
+                                for (int j = cell_head[ncid]; j >= 0; j = next_part[j]) {
+                                    if (j == i) continue;
+                                    double dx0 = wrap_periodic_delta(pos_in[3 * j + 0] - pos_in[3 * i + 0], 0);
+                                    double dx1 = wrap_periodic_delta(pos_in[3 * j + 1] - pos_in[3 * i + 1], 1);
+                                    double dx2 = (ndims == 3) ? wrap_periodic_delta(pos_in[3 * j + 2] - pos_in[3 * i + 2], 2) : 0.0;
+                                    if (dx0 * dx0 + dx1 * dx1 + dx2 * dx2 < h_search * h_search) {
+                                        cand_ids.push_back(j);
+                                        cand_dx.push_back({dx0, dx1, dx2});
+                                    }
+                                }
+                            }
                         }
-                    MeshlessGeometryDiff::effective_face_area(dx, tp.V_cell[i], Bi, tp.h_i[i],
-                                                              tp.V_cell[j], Bj, tp.h_i[j], cfg.dim, ii, jj, A_ij);
-                    double area2 = A_ij[0] * A_ij[0] + A_ij[1] * A_ij[1] + A_ij[2] * A_ij[2];
-                    if (area2 < 1e-28) continue;
-                    double wf[3] = {
-                        0.5 * (tp.w_gen[3 * i + 0] + tp.w_gen[3 * j + 0]),
-                        0.5 * (tp.w_gen[3 * i + 1] + tp.w_gen[3 * j + 1]),
-                        0.5 * (tp.w_gen[3 * i + 2] + tp.w_gen[3 * j + 2])
-                    };
-                    double fl[9], bnf = 0.0, unf = 0.0;
-                    RiemannDiff::face_flux_t(&tp.W_prim[nv * i], &tp.W_prim[nv * j], A_ij, wf,
-                                             tp.rmask[i * N + j], cfg, fl, bnf, unf, false);
-                    double area = std::sqrt(area2);
-                    divBV[i] += area * bnf; divBV[j] -= area * bnf;
+                    }
+                } else {
+                    for (int j = 0; j < n_part; ++j) {
+                        if (j == i) continue;
+                        double dx0 = wrap_periodic_delta(pos_in[3 * j + 0] - pos_in[3 * i + 0], 0);
+                        double dx1 = wrap_periodic_delta(pos_in[3 * j + 1] - pos_in[3 * i + 1], 1);
+                        double dx2 = (ndims == 3) ? wrap_periodic_delta(pos_in[3 * j + 2] - pos_in[3 * i + 2], 2) : 0.0;
+                        cand_ids.push_back(j);
+                        cand_dx.push_back({dx0, dx1, dx2});
+                    }
                 }
-            }
-            for (int i = 0; i < N; ++i) {
-                const double* Wi = &tp.W_prim[nv * i];
-                const double* ub = &Qb_base[nv * i];
-                double dBV = divBV[i];
-                double vdotB = Wi[1] * Wi[5] + Wi[2] * Wi[6] + Wi[3] * Wi[7];
-                divBV_bar[i] = -dt * (ub[1] * Wi[5] + ub[2] * Wi[6] + ub[3] * Wi[7] + ub[4] * vdotB
-                                    + ub[5] * Wi[1] + ub[6] * Wi[2] + ub[7] * Wi[3]);
-                W_bar[nv * i + 1] -= dt * dBV * (ub[4] * Wi[5] + ub[5]);
-                W_bar[nv * i + 2] -= dt * dBV * (ub[4] * Wi[6] + ub[6]);
-                W_bar[nv * i + 3] -= dt * dBV * (ub[4] * Wi[7] + ub[7]);
-                W_bar[nv * i + 5] -= dt * dBV * (ub[1] + ub[4] * Wi[1]);
-                W_bar[nv * i + 6] -= dt * dBV * (ub[2] + ub[4] * Wi[2]);
-                W_bar[nv * i + 7] -= dt * dBV * (ub[3] + ub[4] * Wi[3]);
+
+                double hi = adaptive_h
+                    ? MeshlessGeometryDiff::solve_adaptive_h(
+                          static_cast<int>(cand_dx.size()),
+                          reinterpret_cast<const double(*)[3]>(cand_dx.data()),
+                          ndims, num_ngb_target, h_smooth, 40, cfg.meshless_kernel)
+                    : h_smooth;
+
+                if (use_hash && adaptive_h && hi > h_search * 0.99) {
+                    cand_ids.clear();
+                    cand_dx.clear();
+                    for (int j = 0; j < n_part; ++j) {
+                        if (j == i) continue;
+                        double dx0 = wrap_periodic_delta(pos_in[3 * j + 0] - pos_in[3 * i + 0], 0);
+                        double dx1 = wrap_periodic_delta(pos_in[3 * j + 1] - pos_in[3 * i + 1], 1);
+                        double dx2 = (ndims == 3) ? wrap_periodic_delta(pos_in[3 * j + 2] - pos_in[3 * i + 2], 2) : 0.0;
+                        cand_ids.push_back(j);
+                        cand_dx.push_back({dx0, dx1, dx2});
+                    }
+                    hi = MeshlessGeometryDiff::solve_adaptive_h(
+                        static_cast<int>(cand_dx.size()),
+                        reinterpret_cast<const double(*)[3]>(cand_dx.data()),
+                        ndims, num_ngb_target, hi, 40, cfg.meshless_kernel);
+                }
+                tape.smoothing_length[i] = hi;
+
+                auto& nbrs_i = local_nbrs[i];
+                nbrs_i.clear();
+                const double hi_sq = hi * hi;
+                const int n_cand = static_cast<int>(cand_ids.size());
+                for (int m = 0; m < n_cand; ++m) {
+                    double r_sq = cand_dx[m][0] * cand_dx[m][0] + cand_dx[m][1] * cand_dx[m][1] + cand_dx[m][2] * cand_dx[m][2];
+                    if (r_sq < hi_sq) nbrs_i.push_back(cand_ids[m]);
+                }
+                std::sort(nbrs_i.begin(), nbrs_i.end());
+
+                const int n_act = static_cast<int>(nbrs_i.size());
+                cand_dx.resize(n_act);
+                active_mask.assign(n_act, 1u);
+                for (int m = 0; m < n_act; ++m) {
+                    int j = nbrs_i[m];
+                    cand_dx[m][0] = wrap_periodic_delta(pos_in[3 * j + 0] - pos_in[3 * i + 0], 0);
+                    cand_dx[m][1] = wrap_periodic_delta(pos_in[3 * j + 1] - pos_in[3 * i + 1], 1);
+                    cand_dx[m][2] = (ndims == 3) ? wrap_periodic_delta(pos_in[3 * j + 2] - pos_in[3 * i + 2], 2) : 0.0;
+                }
+
+                double vol_i = 0.0;
+                double bmat_i[3][3] = {};
+                MeshlessGeometryDiff::cell_volume_and_matrix(
+                    n_act, reinterpret_cast<const double(*)[3]>(cand_dx.data()),
+                    active_mask.data(), hi, ndims, vol_i, bmat_i, cfg.meshless_kernel);
+                tape.cell_volume[i] = vol_i;
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 3; ++b) tape.shape_matrix[9 * i + 3 * a + b] = bmat_i[a][b];
+
+                double cons_loc[9], prim_loc[9];
+                double inv_vol = 1.0 / vol_i;
+                for (int v = 0; v < n_vars; ++v) cons_loc[v] = cons_in[n_vars * i + v] * inv_vol;
+                tape.prim_mask[i] = PrimConsDiff::cons_to_prim(cons_loc, prim_loc, cfg);
+                for (int v = 0; v < n_vars; ++v) tape.prim_state[n_vars * i + v] = prim_loc[v];
             }
         }
 
-        for (int i = 0; i < N; ++i) {
-            for (int j = i + 1; j < N; ++j) {
-                bool ii = tp.in_i[i * N + j] != 0u, jj = tp.in_i[j * N + i] != 0u;
-                if (!ii && !jj) continue;
+        // Pack CSR active neighbor list and deduplicated symmetric pairs (i < j)
+        tape.nbr_offsets.assign(n_part + 1, 0);
+        for (int i = 0; i < n_part; ++i) tape.nbr_offsets[i + 1] = tape.nbr_offsets[i] + static_cast<int>(local_nbrs[i].size());
+        tape.nbr_ids.resize(tape.nbr_offsets[n_part]);
+        for (int i = 0; i < n_part; ++i) {
+            std::copy(local_nbrs[i].begin(), local_nbrs[i].end(), tape.nbr_ids.begin() + tape.nbr_offsets[i]);
+        }
+
+        tape.pair_left.clear();
+        tape.pair_right.clear();
+        tape.pair_flags.clear();
+        tape.pair_left.reserve(tape.nbr_ids.size());
+        tape.pair_right.reserve(tape.nbr_ids.size());
+        tape.pair_flags.reserve(tape.nbr_ids.size());
+        for (int i = 0; i < n_part; ++i) {
+            for (int j : local_nbrs[i]) {
+                if (i < j) {
+                    bool j_sees_i = std::binary_search(local_nbrs[j].begin(), local_nbrs[j].end(), i);
+                    tape.pair_left.push_back(i);
+                    tape.pair_right.push_back(j);
+                    tape.pair_flags.push_back(static_cast<uint8_t>(1u | (j_sees_i ? 2u : 0u)));
+                } else if (!std::binary_search(local_nbrs[j].begin(), local_nbrs[j].end(), i)) {
+                    tape.pair_left.push_back(j);
+                    tape.pair_right.push_back(i);
+                    tape.pair_flags.push_back(2u);
+                }
+            }
+        }
+        const int n_pairs = static_cast<int>(tape.pair_left.size());
+        tape.pair_riemann_mask.assign(n_pairs, 0u);
+        tape.pair_face_clamp.assign(n_pairs, 0u);
+        tape.pair_prim_left.assign(static_cast<size_t>(n_pairs) * n_vars, 0.0);
+        tape.pair_prim_right.assign(static_cast<size_t>(n_pairs) * n_vars, 0.0);
+        if (use_second_order) {
+            tape.pair_lim_mask_left.assign(static_cast<size_t>(n_pairs) * n_vars, 0u);
+            tape.pair_lim_mask_right.assign(static_cast<size_t>(n_pairs) * n_vars, 0u);
+        } else {
+            tape.pair_lim_mask_left.clear();
+            tape.pair_lim_mask_right.clear();
+        }
+
+        // Stage 2: Hopkins (2015) least-squares meshless gradients + comoving half-step predictor
+        if (use_second_order) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 32)
+#endif
+            for (int i = 0; i < n_part; ++i) {
+                const int beg = tape.nbr_offsets[i], end = tape.nbr_offsets[i + 1];
+                const double hi = tape.smoothing_length[i];
+                const double vol_i = tape.cell_volume[i];
+                const double* prim_i = &tape.prim_state[n_vars * i];
+
+                double raw_sum[9][3] = {};
+                for (int idx = beg; idx < end; ++idx) {
+                    int j = tape.nbr_ids[idx];
+                    double dx0 = wrap_periodic_delta(pos_in[3 * j + 0] - pos_in[3 * i + 0], 0);
+                    double dx1 = wrap_periodic_delta(pos_in[3 * j + 1] - pos_in[3 * i + 1], 1);
+                    double dx2 = (ndims == 3) ? wrap_periodic_delta(pos_in[3 * j + 2] - pos_in[3 * i + 2], 2) : 0.0;
+                    double r = std::sqrt(dx0 * dx0 + dx1 * dx1 + dx2 * dx2);
+                    double w_val = 0.0, dw_dr = 0.0, dw_dh = 0.0;
+                    MeshlessGeometryDiff::kernel_w_derivs(r, hi, ndims, true, w_val, dw_dr, dw_dh, cfg.meshless_kernel);
+                    const double* prim_j = &tape.prim_state[n_vars * j];
+                    for (int v = 0; v < n_vars; ++v) {
+                        double w_diff = w_val * (prim_j[v] - prim_i[v]);
+                        raw_sum[v][0] += w_diff * dx0;
+                        raw_sum[v][1] += w_diff * dx1;
+                        if (ndims == 3) raw_sum[v][2] += w_diff * dx2;
+                    }
+                }
+
+                double sx[9] = {}, sy[9] = {}, sz[9] = {};
+                for (int v = 0; v < n_vars; ++v) {
+                    size_t base = (static_cast<size_t>(i) * n_vars + v) * 3;
+                    for (int b = 0; b < 3; ++b) tape.grad_raw_sum[base + b] = raw_sum[v][b];
+                    for (int a = 0; a < ndims; ++a) {
+                        double grad_va = 0.0;
+                        for (int b = 0; b < ndims; ++b) grad_va += tape.shape_matrix[9 * i + 3 * a + b] * raw_sum[v][b];
+                        grad_va *= vol_i;
+                        tape.prim_grad[base + a] = grad_va;
+                    }
+                    sx[v] = tape.prim_grad[base + 0];
+                    sy[v] = tape.prim_grad[base + 1];
+                    sz[v] = (ndims == 3) ? tape.prim_grad[base + 2] : 0.0;
+                }
+
+                double prim_comoving[9], prim_half_loc[9];
+                for (int v = 0; v < n_vars; ++v) prim_comoving[v] = prim_i[v];
+                if (moving_generators) {
+                    for (int d = 0; d < ndims; ++d) prim_comoving[1 + d] = 0.0;
+                }
+                tape.half_step_mask[i] = HalfStepDiff::predict(
+                    prim_comoving, sx, sy, sz, 0.0, 0.0, 0.0, 0.5 * step_dt, cfg, prim_half_loc);
+                if (moving_generators) {
+                    for (int d = 0; d < ndims; ++d) prim_half_loc[1 + d] += prim_i[1 + d];
+                }
+                for (int v = 0; v < n_vars; ++v) tape.prim_half[n_vars * i + v] = prim_half_loc[v];
+                if (moving_generators) {
+                    for (int d = 0; d < ndims; ++d) tape.vel_gen_mid[3 * i + d] = prim_half_loc[1 + d];
+                }
+            }
+        } else {
+            tape.prim_half = tape.prim_state;
+            if (moving_generators) {
+                for (int i = 0; i < n_part; ++i)
+                    for (int d = 0; d < ndims; ++d) tape.vel_gen_mid[3 * i + d] = tape.prim_state[n_vars * i + 1 + d];
+            }
+        }
+
+        // Stage 3: Pairwise face reconstruction, Riemann flux, and deterministic conservative scatter
+        std::vector<double> pair_flux(static_cast<size_t>(n_pairs) * n_vars, 0.0);
+        std::vector<double> pair_area_bn(n_pairs, 0.0);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int p = 0; p < n_pairs; ++p) {
+            int i = tape.pair_left[p];
+            int j = tape.pair_right[p];
+            bool in_i = (tape.pair_flags[p] & 1u) != 0u;
+            bool in_j = (tape.pair_flags[p] & 2u) != 0u;
+            double dx[3] = {
+                wrap_periodic_delta(pos_in[3 * j + 0] - pos_in[3 * i + 0], 0),
+                wrap_periodic_delta(pos_in[3 * j + 1] - pos_in[3 * i + 1], 1),
+                (ndims == 3) ? wrap_periodic_delta(pos_in[3 * j + 2] - pos_in[3 * i + 2], 2) : 0.0
+            };
+            double bmat_i[3][3], bmat_j[3][3], face_area[3];
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) {
+                    bmat_i[a][b] = tape.shape_matrix[9 * i + 3 * a + b];
+                    bmat_j[a][b] = tape.shape_matrix[9 * j + 3 * a + b];
+                }
+            MeshlessGeometryDiff::effective_face_area(
+                dx, tape.cell_volume[i], bmat_i, tape.smoothing_length[i],
+                tape.cell_volume[j], bmat_j, tape.smoothing_length[j],
+                ndims, in_i, in_j, face_area, cfg.meshless_kernel);
+            double area_sq = face_area[0] * face_area[0] + face_area[1] * face_area[1] + face_area[2] * face_area[2];
+            if (area_sq == 0.0) continue;
+
+            double prim_left[9], prim_right[9];
+            const double* half_i = &tape.prim_half[n_vars * i];
+            const double* half_j = &tape.prim_half[n_vars * j];
+            if (use_second_order) {
+                for (int v = 0; v < n_vars; ++v) {
+                    size_t gi_base = (static_cast<size_t>(i) * n_vars + v) * 3;
+                    size_t gj_base = (static_cast<size_t>(j) * n_vars + v) * 3;
+                    double delta_lin_left = 0.0, delta_lin_right = 0.0;
+                    for (int a = 0; a < ndims; ++a) {
+                        delta_lin_left  += 0.5 * tape.prim_grad[gi_base + a] * dx[a];
+                        delta_lin_right -= 0.5 * tape.prim_grad[gj_base + a] * dx[a];
+                    }
+                    double jump = half_j[v] - half_i[v];
+                    uint32_t mask_l = GradientLimiterDiff::branches_mc(2.0 * delta_lin_left, jump);
+                    uint32_t mask_r = GradientLimiterDiff::branches_mc(2.0 * delta_lin_right, -jump);
+                    tape.pair_lim_mask_left[static_cast<size_t>(p) * n_vars + v]  = static_cast<uint8_t>(mask_l);
+                    tape.pair_lim_mask_right[static_cast<size_t>(p) * n_vars + v] = static_cast<uint8_t>(mask_r);
+                    double inc_l = GradientLimiterDiff::limit_slope_t(2.0 * delta_lin_left, jump, 0.5, cfg.limiter_mode, mask_l);
+                    double inc_r = GradientLimiterDiff::limit_slope_t(2.0 * delta_lin_right, -jump, 0.5, cfg.limiter_mode, mask_r);
+                    prim_left[v]  = half_i[v] + inc_l;
+                    prim_right[v] = half_j[v] + inc_r;
+                }
+                uint8_t clamp_bits = 0u;
+                if (prim_left[0] <= cfg.rho_floor || prim_left[4] <= cfg.p_floor) {
+                    clamp_bits |= 1u;
+                    for (int v = 0; v < n_vars; ++v) prim_left[v] = half_i[v];
+                }
+                if (prim_right[0] <= cfg.rho_floor || prim_right[4] <= cfg.p_floor) {
+                    clamp_bits |= 2u;
+                    for (int v = 0; v < n_vars; ++v) prim_right[v] = half_j[v];
+                }
+                tape.pair_face_clamp[p] = clamp_bits;
+            } else {
+                for (int v = 0; v < n_vars; ++v) {
+                    prim_left[v]  = half_i[v];
+                    prim_right[v] = half_j[v];
+                }
+            }
+            for (int v = 0; v < n_vars; ++v) {
+                tape.pair_prim_left[static_cast<size_t>(p) * n_vars + v]  = prim_left[v];
+                tape.pair_prim_right[static_cast<size_t>(p) * n_vars + v] = prim_right[v];
+            }
+
+            double face_vel[3] = {
+                0.5 * (tape.vel_gen_mid[3 * i + 0] + tape.vel_gen_mid[3 * j + 0]),
+                0.5 * (tape.vel_gen_mid[3 * i + 1] + tape.vel_gen_mid[3 * j + 1]),
+                0.5 * (tape.vel_gen_mid[3 * i + 2] + tape.vel_gen_mid[3 * j + 2])
+            };
+            double flux_loc[9] = {}, bn_face = 0.0, un_face = 0.0;
+            tape.pair_riemann_mask[p] = RiemannDiff::solve(prim_left, prim_right, face_area, face_vel, cfg, flux_loc, bn_face, un_face);
+            for (int v = 0; v < n_vars; ++v) pair_flux[static_cast<size_t>(p) * n_vars + v] = flux_loc[v];
+            if (cfg.mhd) pair_area_bn[p] = std::sqrt(area_sq) * bn_face;
+        }
+
+        // Stage 4: Conservative update, Powell div(B) source, Dedner damping, and element drift
+        for (int k = 0; k < n_vars * n_part; ++k) cons_out[k] = cons_in[k];
+        std::vector<double> div_b_vol(n_part, 0.0);
+        for (int p = 0; p < n_pairs; ++p) {
+            int i = tape.pair_left[p], j = tape.pair_right[p];
+            const double* flux_p = &pair_flux[static_cast<size_t>(p) * n_vars];
+            for (int v = 0; v < n_vars; ++v) {
+                cons_out[n_vars * i + v] -= step_dt * flux_p[v];
+                cons_out[n_vars * j + v] += step_dt * flux_p[v];
+            }
+            if (cfg.mhd) {
+                div_b_vol[i] += pair_area_bn[p];
+                div_b_vol[j] -= pair_area_bn[p];
+            }
+        }
+
+        const double psi_damp = (cfg.mhd && cfg.dedner_damping)
+            ? std::exp(-step_dt * cfg.ch_dedner * cfg.cp2_ratio / h_smooth) : 1.0;
+        for (int i = 0; i < n_part; ++i) {
+            if (cfg.mhd && cfg.powell_source) {
+                const double* prim_i = &tape.prim_half[n_vars * i];
+                double div_bv = div_b_vol[i];
+                double v_dot_b = prim_i[1] * prim_i[5] + prim_i[2] * prim_i[6] + prim_i[3] * prim_i[7];
+                cons_out[n_vars * i + 1] -= step_dt * div_bv * prim_i[5];
+                cons_out[n_vars * i + 2] -= step_dt * div_bv * prim_i[6];
+                cons_out[n_vars * i + 3] -= step_dt * div_bv * prim_i[7];
+                cons_out[n_vars * i + 4] -= step_dt * div_bv * v_dot_b;
+                cons_out[n_vars * i + 5] -= step_dt * div_bv * prim_i[1];
+                cons_out[n_vars * i + 6] -= step_dt * div_bv * prim_i[2];
+                cons_out[n_vars * i + 7] -= step_dt * div_bv * prim_i[3];
+            }
+            if (cfg.mhd) cons_out[n_vars * i + 8] *= psi_damp;
+
+            pos_out[3 * i + 0] = pos_in[3 * i + 0] + step_dt * tape.vel_gen_mid[3 * i + 0];
+            pos_out[3 * i + 1] = pos_in[3 * i + 1] + step_dt * tape.vel_gen_mid[3 * i + 1];
+            pos_out[3 * i + 2] = pos_in[3 * i + 2] + ((ndims == 3) ? (step_dt * tape.vel_gen_mid[3 * i + 2]) : 0.0);
+        }
+    }
+
+    void hydro_step_tangent(const MeshlessStepTape& tape, const double* dpos_in, const double* dcons_in,
+                            double* dpos_out, double* dcons_out) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = tape.num_vars;
+        const int ndims = cfg.dim;
+        const double step_dt = tape.step_dt;
+        const bool use_second_order = tape.second_order;
+
+        std::vector<double> d_h(n_part, 0.0), d_vol(n_part, 0.0), d_bmat(9 * n_part, 0.0);
+        std::vector<double> d_prim(n_vars * n_part, 0.0), d_prim_half(n_vars * n_part, 0.0);
+        std::vector<double> d_vel_gen_mid(3 * n_part, 0.0);
+        std::vector<double> d_prim_grad(use_second_order ? (static_cast<size_t>(n_part) * n_vars * 3) : 0, 0.0);
+
+        // Stage 1 tangent: adaptive H_i, volume V_i, shape matrix B_i, primitives W_i
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+            std::vector<std::array<double, 3>> dx_act, ddx_act;
+            std::vector<uint8_t> active_mask;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 32)
+#endif
+            for (int i = 0; i < n_part; ++i) {
+                int beg = tape.nbr_offsets[i], end = tape.nbr_offsets[i + 1];
+                int n_act = end - beg;
+                dx_act.resize(n_act);
+                ddx_act.resize(n_act);
+                active_mask.assign(n_act, 1u);
+                for (int m = 0; m < n_act; ++m) {
+                    int j = tape.nbr_ids[beg + m];
+                    dx_act[m][0] = wrap_periodic_delta(tape.pos_in[3 * j + 0] - tape.pos_in[3 * i + 0], 0);
+                    dx_act[m][1] = wrap_periodic_delta(tape.pos_in[3 * j + 1] - tape.pos_in[3 * i + 1], 1);
+                    dx_act[m][2] = (ndims == 3) ? wrap_periodic_delta(tape.pos_in[3 * j + 2] - tape.pos_in[3 * i + 2], 2) : 0.0;
+                    ddx_act[m][0] = dpos_in[3 * j + 0] - dpos_in[3 * i + 0];
+                    ddx_act[m][1] = dpos_in[3 * j + 1] - dpos_in[3 * i + 1];
+                    ddx_act[m][2] = (ndims == 3) ? (dpos_in[3 * j + 2] - dpos_in[3 * i + 2]) : 0.0;
+                }
+                double dhi = adaptive_h
+                    ? MeshlessGeometryDiff::adaptive_h_tangent(
+                          n_act, reinterpret_cast<const double(*)[3]>(dx_act.data()),
+                          reinterpret_cast<const double(*)[3]>(ddx_act.data()), ndims,
+                          tape.smoothing_length[i], cfg.meshless_kernel)
+                    : 0.0;
+                d_h[i] = dhi;
+
+                double vol_i = 0.0, dvol_i = 0.0, bmat_i[3][3] = {}, dbmat_i[3][3] = {};
+                MeshlessGeometryDiff::cell_volume_and_matrix_tangent(
+                    n_act, reinterpret_cast<const double(*)[3]>(dx_act.data()),
+                    reinterpret_cast<const double(*)[3]>(ddx_act.data()),
+                    active_mask.data(), tape.smoothing_length[i], dhi, ndims,
+                    vol_i, dvol_i, bmat_i, dbmat_i, cfg.meshless_kernel);
+                d_vol[i] = dvol_i;
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 3; ++b) d_bmat[9 * i + 3 * a + b] = dbmat_i[a][b];
+
+                double cons_loc[9], dcons_loc[9], prim_loc[9], dprim_loc[9];
+                double inv_vol = 1.0 / vol_i;
+                for (int v = 0; v < n_vars; ++v) {
+                    cons_loc[v]  = tape.cons_in[n_vars * i + v] * inv_vol;
+                    dcons_loc[v] = (dcons_in[n_vars * i + v] - cons_loc[v] * dvol_i) * inv_vol;
+                }
+                PrimConsDiff::cons_to_prim_tangent(cons_loc, dcons_loc, prim_loc, dprim_loc, tape.prim_mask[i], cfg);
+                for (int v = 0; v < n_vars; ++v) d_prim[n_vars * i + v] = dprim_loc[v];
+            }
+        }
+
+        // Stage 2 tangent: least-squares meshless gradients + comoving half-step predictor
+        if (use_second_order) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 32)
+#endif
+            for (int i = 0; i < n_part; ++i) {
+                const int beg = tape.nbr_offsets[i], end = tape.nbr_offsets[i + 1];
+                const double hi = tape.smoothing_length[i], dhi = d_h[i];
+                const double vol_i = tape.cell_volume[i], dvol_i = d_vol[i];
+                const double* prim_i = &tape.prim_state[n_vars * i];
+                const double* dprim_i = &d_prim[n_vars * i];
+
+                double d_raw_sum[9][3] = {};
+                for (int idx = beg; idx < end; ++idx) {
+                    int j = tape.nbr_ids[idx];
+                    double dx0 = wrap_periodic_delta(tape.pos_in[3 * j + 0] - tape.pos_in[3 * i + 0], 0);
+                    double dx1 = wrap_periodic_delta(tape.pos_in[3 * j + 1] - tape.pos_in[3 * i + 1], 1);
+                    double dx2 = (ndims == 3) ? wrap_periodic_delta(tape.pos_in[3 * j + 2] - tape.pos_in[3 * i + 2], 2) : 0.0;
+                    double ddx0 = dpos_in[3 * j + 0] - dpos_in[3 * i + 0];
+                    double ddx1 = dpos_in[3 * j + 1] - dpos_in[3 * i + 1];
+                    double ddx2 = (ndims == 3) ? (dpos_in[3 * j + 2] - dpos_in[3 * i + 2]) : 0.0;
+                    double r = std::sqrt(dx0 * dx0 + dx1 * dx1 + dx2 * dx2);
+                    double dr = (r > 0.0) ? ((dx0 * ddx0 + dx1 * ddx1 + dx2 * ddx2) / r) : 0.0;
+                    double w_val = 0.0, dw_dr = 0.0, dw_dh = 0.0;
+                    MeshlessGeometryDiff::kernel_w_derivs(r, hi, ndims, true, w_val, dw_dr, dw_dh, cfg.meshless_kernel);
+                    double dw_val = dw_dr * dr + dw_dh * dhi;
+
+                    const double* prim_j = &tape.prim_state[n_vars * j];
+                    const double* dprim_j = &d_prim[n_vars * j];
+                    for (int v = 0; v < n_vars; ++v) {
+                        double diff_w = prim_j[v] - prim_i[v];
+                        double ddiff_w = dprim_j[v] - dprim_i[v];
+                        double wd = w_val * diff_w;
+                        double dwd = dw_val * diff_w + w_val * ddiff_w;
+                        d_raw_sum[v][0] += dwd * dx0 + wd * ddx0;
+                        d_raw_sum[v][1] += dwd * dx1 + wd * ddx1;
+                        if (ndims == 3) d_raw_sum[v][2] += dwd * dx2 + wd * ddx2;
+                    }
+                }
+
+                double sx[9] = {}, sy[9] = {}, sz[9] = {};
+                double dsx[9] = {}, dsy[9] = {}, dsz[9] = {};
+                for (int v = 0; v < n_vars; ++v) {
+                    size_t base = (static_cast<size_t>(i) * n_vars + v) * 3;
+                    for (int a = 0; a < ndims; ++a) {
+                        double bs_val = 0.0, dbs_val = 0.0;
+                        for (int b = 0; b < ndims; ++b) {
+                            double bm = tape.shape_matrix[9 * i + 3 * a + b];
+                            double dbm = d_bmat[9 * i + 3 * a + b];
+                            double rs = tape.grad_raw_sum[base + b];
+                            bs_val  += bm * rs;
+                            dbs_val += dbm * rs + bm * d_raw_sum[v][b];
+                        }
+                        d_prim_grad[base + a] = dvol_i * bs_val + vol_i * dbs_val;
+                    }
+                    sx[v]  = tape.prim_grad[base + 0]; sy[v]  = tape.prim_grad[base + 1]; sz[v]  = (ndims == 3) ? tape.prim_grad[base + 2] : 0.0;
+                    dsx[v] = d_prim_grad[base + 0];    dsy[v] = d_prim_grad[base + 1];    dsz[v] = (ndims == 3) ? d_prim_grad[base + 2] : 0.0;
+                }
+
+                double prim_com[9], dprim_com[9], half_out[9], dhalf_out[9];
+                for (int v = 0; v < n_vars; ++v) { prim_com[v] = prim_i[v]; dprim_com[v] = dprim_i[v]; }
+                if (moving_generators) {
+                    for (int d = 0; d < ndims; ++d) { prim_com[1 + d] = 0.0; dprim_com[1 + d] = 0.0; }
+                }
+                HalfStepDiff::predict_tangent(prim_com, sx, sy, sz, dprim_com, dsx, dsy, dsz,
+                                              0.0, 0.0, 0.0, 0.5 * step_dt, cfg, tape.half_step_mask[i],
+                                              half_out, dhalf_out);
+                if (moving_generators) {
+                    for (int d = 0; d < ndims; ++d) dhalf_out[1 + d] += dprim_i[1 + d];
+                }
+                for (int v = 0; v < n_vars; ++v) d_prim_half[n_vars * i + v] = dhalf_out[v];
+                if (moving_generators) {
+                    for (int d = 0; d < ndims; ++d) d_vel_gen_mid[3 * i + d] = dhalf_out[1 + d];
+                }
+            }
+        } else {
+            d_prim_half = d_prim;
+            if (moving_generators) {
+                for (int i = 0; i < n_part; ++i)
+                    for (int d = 0; d < ndims; ++d) d_vel_gen_mid[3 * i + d] = d_prim[n_vars * i + 1 + d];
+            }
+        }
+
+        // Stage 3 tangent: pairwise reconstruction + Riemann flux tangent
+        const int n_pairs = static_cast<int>(tape.pair_left.size());
+        std::vector<double> pair_dflux(static_cast<size_t>(n_pairs) * n_vars, 0.0);
+        std::vector<double> pair_area_bn(n_pairs, 0.0), pair_darea_bn(n_pairs, 0.0);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int p = 0; p < n_pairs; ++p) {
+            int i = tape.pair_left[p], j = tape.pair_right[p];
+            bool in_i = (tape.pair_flags[p] & 1u) != 0u;
+            bool in_j = (tape.pair_flags[p] & 2u) != 0u;
+            double dx[3] = {
+                wrap_periodic_delta(tape.pos_in[3 * j + 0] - tape.pos_in[3 * i + 0], 0),
+                wrap_periodic_delta(tape.pos_in[3 * j + 1] - tape.pos_in[3 * i + 1], 1),
+                (ndims == 3) ? wrap_periodic_delta(tape.pos_in[3 * j + 2] - tape.pos_in[3 * i + 2], 2) : 0.0
+            };
+            double ddx[3] = {
+                dpos_in[3 * j + 0] - dpos_in[3 * i + 0],
+                dpos_in[3 * j + 1] - dpos_in[3 * i + 1],
+                (ndims == 3) ? (dpos_in[3 * j + 2] - dpos_in[3 * i + 2]) : 0.0
+            };
+            double bmat_i[3][3], dbmat_i[3][3], bmat_j[3][3], dbmat_j[3][3], face_area[3], dface_area[3];
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) {
+                    bmat_i[a][b] = tape.shape_matrix[9 * i + 3 * a + b]; dbmat_i[a][b] = d_bmat[9 * i + 3 * a + b];
+                    bmat_j[a][b] = tape.shape_matrix[9 * j + 3 * a + b]; dbmat_j[a][b] = d_bmat[9 * j + 3 * a + b];
+                }
+            MeshlessGeometryDiff::effective_face_area_tangent(
+                dx, ddx, tape.cell_volume[i], d_vol[i], bmat_i, dbmat_i, tape.smoothing_length[i], d_h[i],
+                tape.cell_volume[j], d_vol[j], bmat_j, dbmat_j, tape.smoothing_length[j], d_h[j],
+                ndims, in_i, in_j, face_area, dface_area, cfg.meshless_kernel);
+            double area_sq = face_area[0] * face_area[0] + face_area[1] * face_area[1] + face_area[2] * face_area[2];
+            if (area_sq == 0.0) continue;
+
+            double dprim_left[9], dprim_right[9];
+            const double* half_i = &tape.prim_half[n_vars * i];
+            const double* half_j = &tape.prim_half[n_vars * j];
+            const double* dhalf_i = &d_prim_half[n_vars * i];
+            const double* dhalf_j = &d_prim_half[n_vars * j];
+            if (use_second_order) {
+                uint8_t clamp_bits = tape.pair_face_clamp[p];
+                for (int v = 0; v < n_vars; ++v) {
+                    size_t gi_base = (static_cast<size_t>(i) * n_vars + v) * 3;
+                    size_t gj_base = (static_cast<size_t>(j) * n_vars + v) * 3;
+                    double dl = 0.0, ddl = 0.0, dr_lin = 0.0, ddr_lin = 0.0;
+                    for (int a = 0; a < ndims; ++a) {
+                        dl      += 0.5 * tape.prim_grad[gi_base + a] * dx[a];
+                        ddl     += 0.5 * (d_prim_grad[gi_base + a] * dx[a] + tape.prim_grad[gi_base + a] * ddx[a]);
+                        dr_lin  -= 0.5 * tape.prim_grad[gj_base + a] * dx[a];
+                        ddr_lin -= 0.5 * (d_prim_grad[gj_base + a] * dx[a] + tape.prim_grad[gj_base + a] * ddx[a]);
+                    }
+                    double jump = half_j[v] - half_i[v];
+                    double djump = dhalf_j[v] - dhalf_i[v];
+                    if (clamp_bits & 1u) {
+                        dprim_left[v] = dhalf_i[v];
+                    } else {
+                        uint32_t mask_l = tape.pair_lim_mask_left[static_cast<size_t>(p) * n_vars + v];
+                        Dual inc_l = GradientLimiterDiff::limit_slope_t(
+                            Dual(2.0 * dl, 2.0 * ddl), Dual(jump, djump), 0.5, cfg.limiter_mode, mask_l);
+                        dprim_left[v] = dhalf_i[v] + inc_l.d;
+                    }
+                    if (clamp_bits & 2u) {
+                        dprim_right[v] = dhalf_j[v];
+                    } else {
+                        uint32_t mask_r = tape.pair_lim_mask_right[static_cast<size_t>(p) * n_vars + v];
+                        Dual inc_r = GradientLimiterDiff::limit_slope_t(
+                            Dual(2.0 * dr_lin, 2.0 * ddr_lin), Dual(-jump, -djump), 0.5, cfg.limiter_mode, mask_r);
+                        dprim_right[v] = dhalf_j[v] + inc_r.d;
+                    }
+                }
+            } else {
+                for (int v = 0; v < n_vars; ++v) {
+                    dprim_left[v]  = dhalf_i[v];
+                    dprim_right[v] = dhalf_j[v];
+                }
+            }
+
+            double face_vel[3] = {
+                0.5 * (tape.vel_gen_mid[3 * i + 0] + tape.vel_gen_mid[3 * j + 0]),
+                0.5 * (tape.vel_gen_mid[3 * i + 1] + tape.vel_gen_mid[3 * j + 1]),
+                0.5 * (tape.vel_gen_mid[3 * i + 2] + tape.vel_gen_mid[3 * j + 2])
+            };
+            double dface_vel[3] = {
+                0.5 * (d_vel_gen_mid[3 * i + 0] + d_vel_gen_mid[3 * j + 0]),
+                0.5 * (d_vel_gen_mid[3 * i + 1] + d_vel_gen_mid[3 * j + 1]),
+                0.5 * (d_vel_gen_mid[3 * i + 2] + d_vel_gen_mid[3 * j + 2])
+            };
+            double flux_loc[9], dflux_loc[9], bn_f = 0.0, dbn_f = 0.0, un_f = 0.0, dun_f = 0.0;
+            RiemannDiff::solve_tangent(
+                &tape.pair_prim_left[static_cast<size_t>(p) * n_vars],
+                &tape.pair_prim_right[static_cast<size_t>(p) * n_vars],
+                face_area, face_vel, dprim_left, dprim_right, dface_area, dface_vel,
+                tape.pair_riemann_mask[p], cfg, flux_loc, dflux_loc, bn_f, dbn_f, un_f, dun_f);
+            for (int v = 0; v < n_vars; ++v) pair_dflux[static_cast<size_t>(p) * n_vars + v] = dflux_loc[v];
+            if (cfg.mhd) {
+                double area = std::sqrt(area_sq);
+                double darea = (face_area[0] * dface_area[0] + face_area[1] * dface_area[1] + face_area[2] * dface_area[2]) / area;
+                pair_area_bn[p]  = area * bn_f;
+                pair_darea_bn[p] = darea * bn_f + area * dbn_f;
+            }
+        }
+
+        // Stage 4 tangent: scatter, Powell source, Dedner damping, element drift
+        for (int k = 0; k < n_vars * n_part; ++k) dcons_out[k] = dcons_in[k];
+        std::vector<double> div_b_vol(n_part, 0.0), ddiv_b_vol(n_part, 0.0);
+        for (int p = 0; p < n_pairs; ++p) {
+            int i = tape.pair_left[p], j = tape.pair_right[p];
+            const double* dflux_p = &pair_dflux[static_cast<size_t>(p) * n_vars];
+            for (int v = 0; v < n_vars; ++v) {
+                dcons_out[n_vars * i + v] -= step_dt * dflux_p[v];
+                dcons_out[n_vars * j + v] += step_dt * dflux_p[v];
+            }
+            if (cfg.mhd) {
+                div_b_vol[i]  += pair_area_bn[p];  div_b_vol[j]  -= pair_area_bn[p];
+                ddiv_b_vol[i] += pair_darea_bn[p]; ddiv_b_vol[j] -= pair_darea_bn[p];
+            }
+        }
+
+        const double psi_damp = (cfg.mhd && cfg.dedner_damping)
+            ? std::exp(-step_dt * cfg.ch_dedner * cfg.cp2_ratio / h_smooth) : 1.0;
+        for (int i = 0; i < n_part; ++i) {
+            if (cfg.mhd && cfg.powell_source) {
+                const double* prim_i = &tape.prim_half[n_vars * i];
+                const double* dprim_i = &d_prim_half[n_vars * i];
+                double div_bv = div_b_vol[i], ddiv_bv = ddiv_b_vol[i];
+                double v_dot_b = prim_i[1] * prim_i[5] + prim_i[2] * prim_i[6] + prim_i[3] * prim_i[7];
+                double dv_dot_b = dprim_i[1] * prim_i[5] + prim_i[1] * dprim_i[5]
+                                + dprim_i[2] * prim_i[6] + prim_i[2] * dprim_i[6]
+                                + dprim_i[3] * prim_i[7] + prim_i[3] * dprim_i[7];
+                dcons_out[n_vars * i + 1] -= step_dt * (ddiv_bv * prim_i[5] + div_bv * dprim_i[5]);
+                dcons_out[n_vars * i + 2] -= step_dt * (ddiv_bv * prim_i[6] + div_bv * dprim_i[6]);
+                dcons_out[n_vars * i + 3] -= step_dt * (ddiv_bv * prim_i[7] + div_bv * dprim_i[7]);
+                dcons_out[n_vars * i + 4] -= step_dt * (ddiv_bv * v_dot_b + div_bv * dv_dot_b);
+                dcons_out[n_vars * i + 5] -= step_dt * (ddiv_bv * prim_i[1] + div_bv * dprim_i[1]);
+                dcons_out[n_vars * i + 6] -= step_dt * (ddiv_bv * prim_i[2] + div_bv * dprim_i[2]);
+                dcons_out[n_vars * i + 7] -= step_dt * (ddiv_bv * prim_i[3] + div_bv * dprim_i[3]);
+            }
+            if (cfg.mhd) dcons_out[n_vars * i + 8] *= psi_damp;
+
+            dpos_out[3 * i + 0] = dpos_in[3 * i + 0] + step_dt * d_vel_gen_mid[3 * i + 0];
+            dpos_out[3 * i + 1] = dpos_in[3 * i + 1] + step_dt * d_vel_gen_mid[3 * i + 1];
+            dpos_out[3 * i + 2] = dpos_in[3 * i + 2] + ((ndims == 3) ? (step_dt * d_vel_gen_mid[3 * i + 2]) : 0.0);
+        }
+    }
+
+    void hydro_step_adjoint(const MeshlessStepTape& tape, const double* pos_out_bar, const double* cons_out_bar,
+                            double* pos_in_bar, double* cons_in_bar) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = tape.num_vars;
+        const int ndims = cfg.dim;
+        const double step_dt = tape.step_dt;
+        const bool use_second_order = tape.second_order;
+        const int n_pairs = static_cast<int>(tape.pair_left.size());
+        const double psi_damp = (cfg.mhd && cfg.dedner_damping)
+            ? std::exp(-step_dt * cfg.ch_dedner * cfg.cp2_ratio / h_smooth) : 1.0;
+
+        std::vector<double> cons_bar_base(cons_out_bar, cons_out_bar + n_vars * n_part);
+        if (cfg.mhd) {
+            for (int i = 0; i < n_part; ++i) cons_bar_base[n_vars * i + 8] *= psi_damp;
+        }
+        for (int k = 0; k < 3 * n_part; ++k) pos_in_bar[k] = pos_out_bar[k];
+        for (int k = 0; k < n_vars * n_part; ++k) cons_in_bar[k] = cons_bar_base[k];
+
+        std::vector<double> prim_bar(n_vars * n_part, 0.0), prim_half_bar(n_vars * n_part, 0.0);
+        std::vector<double> vel_gen_mid_bar(3 * n_part, 0.0);
+        std::vector<double> vol_bar(n_part, 0.0), bmat_bar(9 * n_part, 0.0), h_bar(n_part, 0.0);
+        std::vector<double> prim_grad_bar(use_second_order ? (static_cast<size_t>(n_part) * n_vars * 3) : 0, 0.0);
+        std::vector<double> div_bv(n_part, 0.0), div_bv_bar(n_part, 0.0);
+
+        // Reverse Stage 4: drift + Powell source
+        for (int i = 0; i < n_part; ++i) {
+            vel_gen_mid_bar[3 * i + 0] += step_dt * pos_out_bar[3 * i + 0];
+            vel_gen_mid_bar[3 * i + 1] += step_dt * pos_out_bar[3 * i + 1];
+            if (ndims == 3) vel_gen_mid_bar[3 * i + 2] += step_dt * pos_out_bar[3 * i + 2];
+        }
+
+        std::vector<double> pair_bn_face;
+        if (cfg.mhd && cfg.powell_source) {
+            pair_bn_face.assign(n_pairs, 0.0);
+            std::vector<double> pair_area_bn(n_pairs, 0.0);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (int p = 0; p < n_pairs; ++p) {
+                int i = tape.pair_left[p], j = tape.pair_right[p];
+                bool in_i = (tape.pair_flags[p] & 1u) != 0u, in_j = (tape.pair_flags[p] & 2u) != 0u;
                 double dx[3] = {
-                    min_img(tp.x_in[3 * j + 0] - tp.x_in[3 * i + 0], 0),
-                    min_img(tp.x_in[3 * j + 1] - tp.x_in[3 * i + 1], 1),
-                    (cfg.dim == 3) ? min_img(tp.x_in[3 * j + 2] - tp.x_in[3 * i + 2], 2) : 0.0
+                    wrap_periodic_delta(tape.pos_in[3 * j + 0] - tape.pos_in[3 * i + 0], 0),
+                    wrap_periodic_delta(tape.pos_in[3 * j + 1] - tape.pos_in[3 * i + 1], 1),
+                    (ndims == 3) ? wrap_periodic_delta(tape.pos_in[3 * j + 2] - tape.pos_in[3 * i + 2], 2) : 0.0
                 };
-                double Bi[3][3], Bj[3][3], A_ij[3];
+                double bmat_i[3][3], bmat_j[3][3], face_area[3];
                 for (int a = 0; a < 3; ++a)
                     for (int b = 0; b < 3; ++b) {
-                        Bi[a][b] = tp.B_mat[9 * i + 3 * a + b];
-                        Bj[a][b] = tp.B_mat[9 * j + 3 * a + b];
+                        bmat_i[a][b] = tape.shape_matrix[9 * i + 3 * a + b];
+                        bmat_j[a][b] = tape.shape_matrix[9 * j + 3 * a + b];
                     }
-                MeshlessGeometryDiff::effective_face_area(dx, tp.V_cell[i], Bi, tp.h_i[i],
-                                                          tp.V_cell[j], Bj, tp.h_i[j], cfg.dim, ii, jj, A_ij);
-                double area2 = A_ij[0] * A_ij[0] + A_ij[1] * A_ij[1] + A_ij[2] * A_ij[2];
-                if (area2 < 1e-28) continue;
-                double area = std::sqrt(area2);
-
-                double wf[3] = {
-                    0.5 * (tp.w_gen[3 * i + 0] + tp.w_gen[3 * j + 0]),
-                    0.5 * (tp.w_gen[3 * i + 1] + tp.w_gen[3 * j + 1]),
-                    0.5 * (tp.w_gen[3 * i + 2] + tp.w_gen[3 * j + 2])
+                MeshlessGeometryDiff::effective_face_area(
+                    dx, tape.cell_volume[i], bmat_i, tape.smoothing_length[i],
+                    tape.cell_volume[j], bmat_j, tape.smoothing_length[j],
+                    ndims, in_i, in_j, face_area, cfg.meshless_kernel);
+                double area_sq = face_area[0] * face_area[0] + face_area[1] * face_area[1] + face_area[2] * face_area[2];
+                if (area_sq == 0.0) continue;
+                double face_vel[3] = {
+                    0.5 * (tape.vel_gen_mid[3 * i + 0] + tape.vel_gen_mid[3 * j + 0]),
+                    0.5 * (tape.vel_gen_mid[3 * i + 1] + tape.vel_gen_mid[3 * j + 1]),
+                    0.5 * (tape.vel_gen_mid[3 * i + 2] + tape.vel_gen_mid[3 * j + 2])
                 };
-                double F_bar[9];
-                for (int v = 0; v < nv; ++v) F_bar[v] = dt * (Qb_base[nv * j + v] - Qb_base[nv * i + v]);
+                double flux_tmp[9], bn_f = 0.0, un_f = 0.0;
+                RiemannDiff::face_flux_t(
+                    &tape.pair_prim_left[static_cast<size_t>(p) * n_vars],
+                    &tape.pair_prim_right[static_cast<size_t>(p) * n_vars],
+                    face_area, face_vel, tape.pair_riemann_mask[p], cfg, flux_tmp, bn_f, un_f, false);
+                pair_bn_face[p] = bn_f;
+                pair_area_bn[p] = std::sqrt(area_sq) * bn_f;
+            }
+            for (int p = 0; p < n_pairs; ++p) {
+                div_bv[tape.pair_left[p]]  += pair_area_bn[p];
+                div_bv[tape.pair_right[p]] -= pair_area_bn[p];
+            }
+            for (int i = 0; i < n_part; ++i) {
+                const double* prim_i = &tape.prim_half[n_vars * i];
+                const double* cb = &cons_bar_base[n_vars * i];
+                double d_bv = div_bv[i];
+                double v_dot_b = prim_i[1] * prim_i[5] + prim_i[2] * prim_i[6] + prim_i[3] * prim_i[7];
+                div_bv_bar[i] = -step_dt * (cb[1] * prim_i[5] + cb[2] * prim_i[6] + cb[3] * prim_i[7]
+                                          + cb[4] * v_dot_b
+                                          + cb[5] * prim_i[1] + cb[6] * prim_i[2] + cb[7] * prim_i[3]);
+                prim_half_bar[n_vars * i + 1] -= step_dt * d_bv * (cb[4] * prim_i[5] + cb[5]);
+                prim_half_bar[n_vars * i + 2] -= step_dt * d_bv * (cb[4] * prim_i[6] + cb[6]);
+                prim_half_bar[n_vars * i + 3] -= step_dt * d_bv * (cb[4] * prim_i[7] + cb[7]);
+                prim_half_bar[n_vars * i + 5] -= step_dt * d_bv * (cb[1] + cb[4] * prim_i[1]);
+                prim_half_bar[n_vars * i + 6] -= step_dt * d_bv * (cb[2] + cb[4] * prim_i[2]);
+                prim_half_bar[n_vars * i + 7] -= step_dt * d_bv * (cb[3] + cb[4] * prim_i[3]);
+            }
+        }
+
+        // Reverse Stage 3: parallel pairwise Riemann + face limiter + face area adjoint
+#ifdef _OPENMP
+        const int n_threads = omp_get_max_threads();
+#else
+        const int n_threads = 1;
+#endif
+        std::vector<std::vector<double>> thr_half_bar(n_threads, std::vector<double>(n_vars * n_part, 0.0));
+        std::vector<std::vector<double>> thr_vel_bar(n_threads, std::vector<double>(3 * n_part, 0.0));
+        std::vector<std::vector<double>> thr_pos_bar(n_threads, std::vector<double>(3 * n_part, 0.0));
+        std::vector<std::vector<double>> thr_vol_bar(n_threads, std::vector<double>(n_part, 0.0));
+        std::vector<std::vector<double>> thr_bmat_bar(n_threads, std::vector<double>(9 * n_part, 0.0));
+        std::vector<std::vector<double>> thr_h_bar(n_threads, std::vector<double>(adaptive_h ? n_part : 1, 0.0));
+        std::vector<std::vector<double>> thr_grad_bar(
+            n_threads, std::vector<double>(use_second_order ? (static_cast<size_t>(n_part) * n_vars * 3) : 1, 0.0));
+
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            auto& loc_half_bar = thr_half_bar[tid];
+            auto& loc_vel_bar  = thr_vel_bar[tid];
+            auto& loc_pos_bar  = thr_pos_bar[tid];
+            auto& loc_vol_bar  = thr_vol_bar[tid];
+            auto& loc_bmat_bar = thr_bmat_bar[tid];
+            auto& loc_h_bar    = thr_h_bar[tid];
+            auto& loc_grad_bar = thr_grad_bar[tid];
+
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int p = 0; p < n_pairs; ++p) {
+                int i = tape.pair_left[p], j = tape.pair_right[p];
+                bool in_i = (tape.pair_flags[p] & 1u) != 0u, in_j = (tape.pair_flags[p] & 2u) != 0u;
+                double dx[3] = {
+                    wrap_periodic_delta(tape.pos_in[3 * j + 0] - tape.pos_in[3 * i + 0], 0),
+                    wrap_periodic_delta(tape.pos_in[3 * j + 1] - tape.pos_in[3 * i + 1], 1),
+                    (ndims == 3) ? wrap_periodic_delta(tape.pos_in[3 * j + 2] - tape.pos_in[3 * i + 2], 2) : 0.0
+                };
+                double bmat_i[3][3], bmat_j[3][3], face_area[3];
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 3; ++b) {
+                        bmat_i[a][b] = tape.shape_matrix[9 * i + 3 * a + b];
+                        bmat_j[a][b] = tape.shape_matrix[9 * j + 3 * a + b];
+                    }
+                MeshlessGeometryDiff::effective_face_area(
+                    dx, tape.cell_volume[i], bmat_i, tape.smoothing_length[i],
+                    tape.cell_volume[j], bmat_j, tape.smoothing_length[j],
+                    ndims, in_i, in_j, face_area, cfg.meshless_kernel);
+                double area_sq = face_area[0] * face_area[0] + face_area[1] * face_area[1] + face_area[2] * face_area[2];
+                if (area_sq == 0.0) continue;
+                double area = std::sqrt(area_sq);
+
+                double face_vel[3] = {
+                    0.5 * (tape.vel_gen_mid[3 * i + 0] + tape.vel_gen_mid[3 * j + 0]),
+                    0.5 * (tape.vel_gen_mid[3 * i + 1] + tape.vel_gen_mid[3 * j + 1]),
+                    0.5 * (tape.vel_gen_mid[3 * i + 2] + tape.vel_gen_mid[3 * j + 2])
+                };
+                double flux_bar[9];
+                for (int v = 0; v < n_vars; ++v) flux_bar[v] = step_dt * (cons_bar_base[n_vars * j + v] - cons_bar_base[n_vars * i + v]);
 
                 double bn_bar = 0.0;
-                double A_bar[3] = {0.0, 0.0, 0.0};
+                double area_bar[3] = {0.0, 0.0, 0.0};
                 if (cfg.mhd && cfg.powell_source) {
-                    double fl[9], bnf = 0.0, unf = 0.0;
-                    RiemannDiff::face_flux_t(&tp.W_prim[nv * i], &tp.W_prim[nv * j], A_ij, wf,
-                                             tp.rmask[i * N + j], cfg, fl, bnf, unf, false);
-                    double g_ab = divBV_bar[i] - divBV_bar[j];
+                    double bn_f = pair_bn_face[p];
+                    double g_ab = div_bv_bar[i] - div_bv_bar[j];
                     bn_bar = area * g_ab;
-                    double g_area = bnf * g_ab / area;
-                    A_bar[0] += g_area * A_ij[0]; A_bar[1] += g_area * A_ij[1]; A_bar[2] += g_area * A_ij[2];
+                    double g_area = bn_f * g_ab / area;
+                    area_bar[0] += g_area * face_area[0];
+                    area_bar[1] += g_area * face_area[1];
+                    area_bar[2] += g_area * face_area[2];
                 }
 
-                double w_bar[3] = {0.0, 0.0, 0.0};
-                RiemannDiff::solve_adjoint(&tp.W_prim[nv * i], &tp.W_prim[nv * j], A_ij, wf,
-                                           F_bar, bn_bar, 0.0, tp.rmask[i * N + j], cfg,
-                                           &W_bar[nv * i], &W_bar[nv * j], A_bar, w_bar);
+                double prim_left_bar[9] = {}, prim_right_bar[9] = {}, face_vel_bar[3] = {};
+                RiemannDiff::solve_adjoint(
+                    &tape.pair_prim_left[static_cast<size_t>(p) * n_vars],
+                    &tape.pair_prim_right[static_cast<size_t>(p) * n_vars],
+                    face_area, face_vel, flux_bar, bn_bar, 0.0, tape.pair_riemann_mask[p], cfg,
+                    prim_left_bar, prim_right_bar, area_bar, face_vel_bar);
                 for (int d = 0; d < 3; ++d) {
-                    w_gen_bar[3 * i + d] += 0.5 * w_bar[d];
-                    w_gen_bar[3 * j + d] += 0.5 * w_bar[d];
+                    loc_vel_bar[3 * i + d] += 0.5 * face_vel_bar[d];
+                    loc_vel_bar[3 * j + d] += 0.5 * face_vel_bar[d];
                 }
 
-                double dx_bar[3] = {}, Bi_b[3][3] = {}, Bj_b[3][3] = {};
+                double dx_bar[3] = {0.0, 0.0, 0.0};
+                if (use_second_order) {
+                    uint8_t clamp_bits = tape.pair_face_clamp[p];
+                    const double* half_i = &tape.prim_half[n_vars * i];
+                    const double* half_j = &tape.prim_half[n_vars * j];
+                    for (int v = 0; v < n_vars; ++v) {
+                        size_t gi_base = (static_cast<size_t>(i) * n_vars + v) * 3;
+                        size_t gj_base = (static_cast<size_t>(j) * n_vars + v) * 3;
+                        double dl = 0.0, dr_lin = 0.0;
+                        for (int a = 0; a < ndims; ++a) {
+                            dl     += 0.5 * tape.prim_grad[gi_base + a] * dx[a];
+                            dr_lin -= 0.5 * tape.prim_grad[gj_base + a] * dx[a];
+                        }
+                        double jump = half_j[v] - half_i[v];
+
+                        if (clamp_bits & 1u) {
+                            loc_half_bar[n_vars * i + v] += prim_left_bar[v];
+                        } else {
+                            loc_half_bar[n_vars * i + v] += prim_left_bar[v];
+                            double wm_b = 0.0, w0_b = 0.0, wp_b = 0.0;
+                            uint32_t mask_l = tape.pair_lim_mask_left[static_cast<size_t>(p) * n_vars + v];
+                            GradientLimiterDiff::limit_adjoint(
+                                -2.0 * dl, 0.0, jump, prim_left_bar[v], 0.5, cfg.limiter_mode, mask_l,
+                                wm_b, w0_b, wp_b);
+                            double dl_bar = -2.0 * wm_b;
+                            double jump_bar = wp_b;
+                            loc_half_bar[n_vars * j + v] += jump_bar;
+                            loc_half_bar[n_vars * i + v] -= jump_bar;
+                            for (int a = 0; a < ndims; ++a) {
+                                loc_grad_bar[gi_base + a] += 0.5 * dl_bar * dx[a];
+                                dx_bar[a]                 += 0.5 * dl_bar * tape.prim_grad[gi_base + a];
+                            }
+                        }
+
+                        if (clamp_bits & 2u) {
+                            loc_half_bar[n_vars * j + v] += prim_right_bar[v];
+                        } else {
+                            loc_half_bar[n_vars * j + v] += prim_right_bar[v];
+                            double wm_b = 0.0, w0_b = 0.0, wp_b = 0.0;
+                            uint32_t mask_r = tape.pair_lim_mask_right[static_cast<size_t>(p) * n_vars + v];
+                            GradientLimiterDiff::limit_adjoint(
+                                -2.0 * dr_lin, 0.0, -jump, prim_right_bar[v], 0.5, cfg.limiter_mode, mask_r,
+                                wm_b, w0_b, wp_b);
+                            double dr_bar = -2.0 * wm_b;
+                            double neg_jump_bar = wp_b;
+                            loc_half_bar[n_vars * i + v] += neg_jump_bar;
+                            loc_half_bar[n_vars * j + v] -= neg_jump_bar;
+                            for (int a = 0; a < ndims; ++a) {
+                                loc_grad_bar[gj_base + a] -= 0.5 * dr_bar * dx[a];
+                                dx_bar[a]                 -= 0.5 * dr_bar * tape.prim_grad[gj_base + a];
+                            }
+                        }
+                    }
+                } else {
+                    for (int v = 0; v < n_vars; ++v) {
+                        loc_half_bar[n_vars * i + v] += prim_left_bar[v];
+                        loc_half_bar[n_vars * j + v] += prim_right_bar[v];
+                    }
+                }
+
+                double bi_b[3][3] = {}, bj_b[3][3] = {};
                 MeshlessGeometryDiff::effective_face_area_adjoint(
-                    dx, tp.V_cell[i], Bi, tp.h_i[i], tp.V_cell[j], Bj, tp.h_i[j],
-                    cfg.dim, ii, jj, A_bar, dx_bar, V_bar[i], Bi_b, V_bar[j], Bj_b,
-                    adaptive_h ? &h_bar[i] : nullptr, adaptive_h ? &h_bar[j] : nullptr);
-                for (int d = 0; d < cfg.dim; ++d) {
-                    x_in_bar[3 * j + d] += dx_bar[d];
-                    x_in_bar[3 * i + d] -= dx_bar[d];
+                    dx, tape.cell_volume[i], bmat_i, tape.smoothing_length[i],
+                    tape.cell_volume[j], bmat_j, tape.smoothing_length[j],
+                    ndims, in_i, in_j, area_bar, dx_bar, loc_vol_bar[i], bi_b, loc_vol_bar[j], bj_b,
+                    adaptive_h ? &loc_h_bar[i] : nullptr, adaptive_h ? &loc_h_bar[j] : nullptr,
+                    cfg.meshless_kernel);
+                for (int d = 0; d < ndims; ++d) {
+                    loc_pos_bar[3 * j + d] += dx_bar[d];
+                    loc_pos_bar[3 * i + d] -= dx_bar[d];
                 }
                 for (int a = 0; a < 3; ++a)
                     for (int b = 0; b < 3; ++b) {
-                        B_bar[9 * i + 3 * a + b] += Bi_b[a][b];
-                        B_bar[9 * j + 3 * a + b] += Bj_b[a][b];
+                        loc_bmat_bar[9 * i + 3 * a + b] += bi_b[a][b];
+                        loc_bmat_bar[9 * j + 3 * a + b] += bj_b[a][b];
                     }
             }
         }
 
-        std::vector<std::array<double, 3>> dx_all(N), dx_all_bar(N);
-        std::vector<uint8_t> mask_all(N);
-        std::vector<int> nbr_id(N);
-
-        for (int i = 0; i < N; ++i) {
-            if (moving_generators) {
-                W_bar[nv * i + 1] += w_gen_bar[3 * i + 0];
-                W_bar[nv * i + 2] += w_gen_bar[3 * i + 1];
-                if (cfg.dim == 3) W_bar[nv * i + 3] += w_gen_bar[3 * i + 2];
-            }
-            double Vi = tp.V_cell[i], invV = 1.0 / Vi;
-            double U_l[9], U_bar_l[9] = {};
-            for (int v = 0; v < nv; ++v) U_l[v] = tp.Q_in[nv * i + v] * invV;
-            PrimConsDiff::cons_to_prim_adjoint(U_l, &W_bar[nv * i], U_bar_l, tp.pmask[i], cfg);
-            for (int v = 0; v < nv; ++v) {
-                Q_in_bar[nv * i + v] += U_bar_l[v] * invV;
-                V_bar[i] -= U_bar_l[v] * tp.Q_in[nv * i + v] * invV * invV;
-            }
-
-            int M_all = 0;
-            for (int j = 0; j < N; ++j) {
-                if (j == i) continue;
-                dx_all[M_all][0] = min_img(tp.x_in[3 * j + 0] - tp.x_in[3 * i + 0], 0);
-                dx_all[M_all][1] = min_img(tp.x_in[3 * j + 1] - tp.x_in[3 * i + 1], 1);
-                dx_all[M_all][2] = (cfg.dim == 3) ? min_img(tp.x_in[3 * j + 2] - tp.x_in[3 * i + 2], 2) : 0.0;
-                dx_all_bar[M_all] = {0.0, 0.0, 0.0};
-                mask_all[M_all] = tp.in_i[i * N + j];
-                nbr_id[M_all] = j;
-                ++M_all;
-            }
-            double Bi_b[3][3];
-            for (int a = 0; a < 3; ++a)
-                for (int b = 0; b < 3; ++b) Bi_b[a][b] = B_bar[9 * i + 3 * a + b];
-            MeshlessGeometryDiff::cell_volume_and_matrix_adjoint(
-                M_all, reinterpret_cast<const double(*)[3]>(dx_all.data()),
-                mask_all.data(), tp.h_i[i], cfg.dim, V_bar[i], Bi_b,
-                reinterpret_cast<double(*)[3]>(dx_all_bar.data()),
-                adaptive_h ? &h_bar[i] : nullptr);
+        // Deterministic thread reduction from Stage 3
+        for (int t = 0; t < n_threads; ++t) {
+            for (int k = 0; k < n_vars * n_part; ++k) prim_half_bar[k]   += thr_half_bar[t][k];
+            for (int k = 0; k < 3 * n_part; ++k)      vel_gen_mid_bar[k] += thr_vel_bar[t][k];
+            for (int k = 0; k < 3 * n_part; ++k)      pos_in_bar[k]      += thr_pos_bar[t][k];
+            for (int k = 0; k < n_part; ++k)          vol_bar[k]         += thr_vol_bar[t][k];
+            for (int k = 0; k < 9 * n_part; ++k)      bmat_bar[k]        += thr_bmat_bar[t][k];
             if (adaptive_h) {
-                MeshlessGeometryDiff::adaptive_h_adjoint(
-                    M_all, reinterpret_cast<const double(*)[3]>(dx_all.data()),
-                    cfg.dim, tp.h_i[i], h_bar[i],
-                    reinterpret_cast<double(*)[3]>(dx_all_bar.data()));
+                for (int k = 0; k < n_part; ++k) h_bar[k] += thr_h_bar[t][k];
             }
-            for (int m = 0; m < M_all; ++m) {
-                int j = nbr_id[m];
-                for (int d = 0; d < cfg.dim; ++d) {
-                    x_in_bar[3 * j + d] += dx_all_bar[m][d];
-                    x_in_bar[3 * i + d] -= dx_all_bar[m][d];
+            if (use_second_order) {
+                size_t gsize = static_cast<size_t>(n_part) * n_vars * 3;
+                for (size_t k = 0; k < gsize; ++k) prim_grad_bar[k] += thr_grad_bar[t][k];
+            }
+            std::fill(thr_pos_bar[t].begin(), thr_pos_bar[t].end(), 0.0);
+            std::fill(thr_half_bar[t].begin(), thr_half_bar[t].end(), 0.0);
+        }
+
+        // Reverse Stage 2: half-step predictor + meshless least-squares gradient adjoint
+        if (use_second_order) {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+            {
+#ifdef _OPENMP
+                const int tid = omp_get_thread_num();
+#else
+                const int tid = 0;
+#endif
+                auto& loc_prim_bar = thr_half_bar[tid];
+                auto& loc_pos_bar  = thr_pos_bar[tid];
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 32)
+#endif
+                for (int i = 0; i < n_part; ++i) {
+                    const double hi = tape.smoothing_length[i];
+                    const double vol_i = tape.cell_volume[i];
+                    const double inv_vol_i = 1.0 / vol_i;
+                    const double* prim_i = &tape.prim_state[n_vars * i];
+
+                    double half_bar_loc[9];
+                    for (int v = 0; v < n_vars; ++v) half_bar_loc[v] = prim_half_bar[n_vars * i + v];
+                    if (moving_generators) {
+                        for (int d = 0; d < ndims; ++d) {
+                            half_bar_loc[1 + d] += vel_gen_mid_bar[3 * i + d];
+                            loc_prim_bar[n_vars * i + 1 + d] += half_bar_loc[1 + d];
+                        }
+                    }
+
+                    double prim_com[9], sx[9] = {}, sy[9] = {}, sz[9] = {};
+                    for (int v = 0; v < n_vars; ++v) {
+                        prim_com[v] = prim_i[v];
+                        size_t base = (static_cast<size_t>(i) * n_vars + v) * 3;
+                        sx[v] = tape.prim_grad[base + 0];
+                        sy[v] = tape.prim_grad[base + 1];
+                        sz[v] = (ndims == 3) ? tape.prim_grad[base + 2] : 0.0;
+                    }
+                    if (moving_generators) {
+                        for (int d = 0; d < ndims; ++d) prim_com[1 + d] = 0.0;
+                    }
+
+                    double prim_com_bar[9] = {}, sx_bar[9] = {}, sy_bar[9] = {}, sz_bar[9] = {};
+                    HalfStepDiff::predict_adjoint(prim_com, sx, sy, sz, half_bar_loc,
+                                                  0.0, 0.0, 0.0, 0.5 * step_dt, cfg, tape.half_step_mask[i],
+                                                  prim_com_bar, sx_bar, sy_bar, sz_bar);
+                    for (int v = 0; v < n_vars; ++v) {
+                        if (!(moving_generators && v >= 1 && v <= ndims)) {
+                            loc_prim_bar[n_vars * i + v] += prim_com_bar[v];
+                        }
+                    }
+
+                    // Combine gradient bars from pairwise limiter + half-step predictor
+                    double grad_bar_i[9][3] = {};
+                    double raw_sum_bar[9][3] = {};
+                    for (int v = 0; v < n_vars; ++v) {
+                        size_t base = (static_cast<size_t>(i) * n_vars + v) * 3;
+                        grad_bar_i[v][0] = prim_grad_bar[base + 0] + sx_bar[v];
+                        grad_bar_i[v][1] = prim_grad_bar[base + 1] + sy_bar[v];
+                        grad_bar_i[v][2] = (ndims == 3) ? (prim_grad_bar[base + 2] + sz_bar[v]) : 0.0;
+                        for (int a = 0; a < ndims; ++a) {
+                            vol_bar[i] += grad_bar_i[v][a] * (tape.prim_grad[base + a] * inv_vol_i);
+                            for (int b = 0; b < ndims; ++b) {
+                                bmat_bar[9 * i + 3 * a + b] += vol_i * grad_bar_i[v][a] * tape.grad_raw_sum[base + b];
+                                raw_sum_bar[v][b] += vol_i * tape.shape_matrix[9 * i + 3 * a + b] * grad_bar_i[v][a];
+                            }
+                        }
+                    }
+
+                    // Backpropagate raw_sum_bar -> prim_bar, pos_in_bar, h_bar
+                    const int beg = tape.nbr_offsets[i], end = tape.nbr_offsets[i + 1];
+                    for (int idx = beg; idx < end; ++idx) {
+                        int j = tape.nbr_ids[idx];
+                        double dx[3] = {
+                            wrap_periodic_delta(tape.pos_in[3 * j + 0] - tape.pos_in[3 * i + 0], 0),
+                            wrap_periodic_delta(tape.pos_in[3 * j + 1] - tape.pos_in[3 * i + 1], 1),
+                            (ndims == 3) ? wrap_periodic_delta(tape.pos_in[3 * j + 2] - tape.pos_in[3 * i + 2], 2) : 0.0
+                        };
+                        double r = std::sqrt(dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]);
+                        double w_val = 0.0, dw_dr = 0.0, dw_dh = 0.0;
+                        MeshlessGeometryDiff::kernel_w_derivs(r, hi, ndims, true, w_val, dw_dr, dw_dh, cfg.meshless_kernel);
+                        const double* prim_j = &tape.prim_state[n_vars * j];
+
+                        double w_bar = 0.0;
+                        double dx_bar_m[3] = {0.0, 0.0, 0.0};
+                        for (int v = 0; v < n_vars; ++v) {
+                            double diff_w = prim_j[v] - prim_i[v];
+                            double s_dot_dx = 0.0;
+                            for (int b = 0; b < ndims; ++b) {
+                                s_dot_dx    += raw_sum_bar[v][b] * dx[b];
+                                dx_bar_m[b] += w_val * raw_sum_bar[v][b] * diff_w;
+                            }
+                            w_bar += diff_w * s_dot_dx;
+                            double q_mv = w_val * s_dot_dx;
+                            loc_prim_bar[n_vars * j + v] += q_mv;
+                            loc_prim_bar[n_vars * i + v] -= q_mv;
+                        }
+                        if (adaptive_h) h_bar[i] += w_bar * dw_dh;
+                        double radial_fac = (r > 0.0) ? (w_bar * dw_dr / r) : 0.0;
+                        for (int d = 0; d < ndims; ++d) {
+                            double dxb = dx_bar_m[d] + radial_fac * dx[d];
+                            loc_pos_bar[3 * j + d] += dxb;
+                            loc_pos_bar[3 * i + d] -= dxb;
+                        }
+                    }
+                }
+            }
+            for (int t = 0; t < n_threads; ++t) {
+                for (int k = 0; k < n_vars * n_part; ++k) prim_bar[k]   += thr_half_bar[t][k];
+                for (int k = 0; k < 3 * n_part; ++k)      pos_in_bar[k] += thr_pos_bar[t][k];
+                std::fill(thr_pos_bar[t].begin(), thr_pos_bar[t].end(), 0.0);
+            }
+        } else {
+            prim_bar = prim_half_bar;
+            if (moving_generators) {
+                for (int i = 0; i < n_part; ++i)
+                    for (int d = 0; d < ndims; ++d) prim_bar[n_vars * i + 1 + d] += vel_gen_mid_bar[3 * i + d];
+            }
+        }
+
+        // Reverse Stage 1: cons_to_prim + cell volume/matrix + IFT adaptive H_i adjoint
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            auto& loc_pos_bar = thr_pos_bar[tid];
+            std::vector<std::array<double, 3>> dx_act, dx_act_bar;
+            std::vector<uint8_t> active_mask;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 32)
+#endif
+            for (int i = 0; i < n_part; ++i) {
+                double vol_i = tape.cell_volume[i], inv_vol = 1.0 / vol_i;
+                double cons_loc[9], cons_bar_loc[9] = {};
+                for (int v = 0; v < n_vars; ++v) cons_loc[v] = tape.cons_in[n_vars * i + v] * inv_vol;
+                PrimConsDiff::cons_to_prim_adjoint(cons_loc, &prim_bar[n_vars * i], cons_bar_loc, tape.prim_mask[i], cfg);
+                for (int v = 0; v < n_vars; ++v) {
+                    cons_in_bar[n_vars * i + v] += cons_bar_loc[v] * inv_vol;
+                    vol_bar[i] -= cons_bar_loc[v] * tape.cons_in[n_vars * i + v] * inv_vol * inv_vol;
+                }
+
+                int beg = tape.nbr_offsets[i], end = tape.nbr_offsets[i + 1];
+                int n_act = end - beg;
+                dx_act.resize(n_act);
+                dx_act_bar.assign(n_act, {0.0, 0.0, 0.0});
+                active_mask.assign(n_act, 1u);
+                for (int m = 0; m < n_act; ++m) {
+                    int j = tape.nbr_ids[beg + m];
+                    dx_act[m][0] = wrap_periodic_delta(tape.pos_in[3 * j + 0] - tape.pos_in[3 * i + 0], 0);
+                    dx_act[m][1] = wrap_periodic_delta(tape.pos_in[3 * j + 1] - tape.pos_in[3 * i + 1], 1);
+                    dx_act[m][2] = (ndims == 3) ? wrap_periodic_delta(tape.pos_in[3 * j + 2] - tape.pos_in[3 * i + 2], 2) : 0.0;
+                }
+                double bmat_bar_i[3][3];
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 3; ++b) bmat_bar_i[a][b] = bmat_bar[9 * i + 3 * a + b];
+                MeshlessGeometryDiff::cell_volume_and_matrix_adjoint(
+                    n_act, reinterpret_cast<const double(*)[3]>(dx_act.data()),
+                    active_mask.data(), tape.smoothing_length[i], ndims, vol_bar[i], bmat_bar_i,
+                    reinterpret_cast<double(*)[3]>(dx_act_bar.data()),
+                    adaptive_h ? &h_bar[i] : nullptr, cfg.meshless_kernel);
+                if (adaptive_h) {
+                    MeshlessGeometryDiff::adaptive_h_adjoint(
+                        n_act, reinterpret_cast<const double(*)[3]>(dx_act.data()),
+                        ndims, tape.smoothing_length[i], h_bar[i],
+                        reinterpret_cast<double(*)[3]>(dx_act_bar.data()), cfg.meshless_kernel);
+                }
+                for (int m = 0; m < n_act; ++m) {
+                    int j = tape.nbr_ids[beg + m];
+                    for (int d = 0; d < ndims; ++d) {
+                        loc_pos_bar[3 * j + d] += dx_act_bar[m][d];
+                        loc_pos_bar[3 * i + d] -= dx_act_bar[m][d];
+                    }
                 }
             }
         }
+        for (int t = 0; t < n_threads; ++t) {
+            for (int k = 0; k < 3 * n_part; ++k) pos_in_bar[k] += thr_pos_bar[t][k];
+        }
+    }
+
+    // Full Strang-split step: half_sources -> hydro_step -> half_sources (zero overhead when uncoupled)
+    void step_forward(const double* pos_in, const double* cons_in, double step_dt,
+                      double* pos_out, double* cons_out, MeshlessStepTape* tape_ptr = nullptr) const
+    {
+        if (!is_coupled()) {
+            hydro_step_forward(pos_in, cons_in, step_dt, pos_out, cons_out, tape_ptr);
+            return;
+        }
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        std::vector<double> cons_mid(n_vars * n_part), cons_post_h(n_vars * n_part);
+        half_sources_forward(pos_in, cons_in, 0.5 * step_dt, cons_mid.data());
+        hydro_step_forward(pos_in, cons_mid.data(), step_dt, pos_out, cons_post_h.data(), tape_ptr);
+        half_sources_forward(pos_out, cons_post_h.data(), 0.5 * step_dt, cons_out);
+        if (tape_ptr) {
+            tape_ptr->cons_in_orig.assign(cons_in, cons_in + n_vars * n_part);
+            tape_ptr->pos_out_coupled.assign(pos_out, pos_out + 3 * n_part);
+            tape_ptr->cons_post_hydro = std::move(cons_post_h);
+        }
+    }
+
+    void step_tangent(const MeshlessStepTape& tape, const double* dpos_in, const double* dcons_in,
+                      double* dpos_out, double* dcons_out, const FeedbackParams& dfb = {}) const
+    {
+        if (!is_coupled()) {
+            hydro_step_tangent(tape, dpos_in, dcons_in, dpos_out, dcons_out);
+            return;
+        }
+        const int n_part = num_particles;
+        const int n_vars = tape.num_vars;
+        const double step_dt = tape.step_dt;
+        std::vector<double> cons_mid(n_vars * n_part), dcons_mid(n_vars * n_part);
+        std::vector<double> dcons_post_h(n_vars * n_part), cons_end(n_vars * n_part);
+        half_sources_tangent(tape.pos_in.data(), dpos_in, tape.cons_in_orig.data(), dcons_in,
+                             dfb, 0.5 * step_dt, cons_mid.data(), dcons_mid.data());
+        hydro_step_tangent(tape, dpos_in, dcons_mid.data(), dpos_out, dcons_post_h.data());
+        half_sources_tangent(tape.pos_out_coupled.data(), dpos_out, tape.cons_post_hydro.data(), dcons_post_h.data(),
+                             dfb, 0.5 * step_dt, cons_end.data(), dcons_out);
+    }
+
+    void step_adjoint(const MeshlessStepTape& tape, const double* pos_out_bar, const double* cons_out_bar,
+                      double* pos_in_bar, double* cons_in_bar, FeedbackParams* fb_bar = nullptr) const
+    {
+        if (!is_coupled()) {
+            hydro_step_adjoint(tape, pos_out_bar, cons_out_bar, pos_in_bar, cons_in_bar);
+            return;
+        }
+        const int n_part = num_particles;
+        const int n_vars = tape.num_vars;
+        const double step_dt = tape.step_dt;
+        std::vector<double> pos_bar_post(pos_out_bar, pos_out_bar + 3 * n_part);
+        std::vector<double> cons_bar_post(n_vars * n_part, 0.0), cons_bar_mid(n_vars * n_part, 0.0);
+        half_sources_adjoint(tape.pos_out_coupled.data(), tape.cons_post_hydro.data(), 0.5 * step_dt,
+                             cons_out_bar, pos_bar_post.data(), cons_bar_post.data(), fb_bar);
+        hydro_step_adjoint(tape, pos_bar_post.data(), cons_bar_post.data(), pos_in_bar, cons_bar_mid.data());
+        half_sources_adjoint(tape.pos_in.data(), tape.cons_in_orig.data(), 0.5 * step_dt,
+                             cons_bar_mid.data(), pos_in_bar, cons_in_bar, fb_bar);
+    }
+
+    void rollout_forward_with_tape(const double* pos0, const double* cons0, int steps, double step_dt,
+                                   double* pos_final, double* cons_final,
+                                   std::vector<MeshlessStepTape>& tapes) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        tapes.resize(steps);
+        std::vector<double> cur_pos(pos0, pos0 + 3 * n_part), nxt_pos(3 * n_part);
+        std::vector<double> cur_cons(cons0, cons0 + n_vars * n_part), nxt_cons(n_vars * n_part);
+        for (int s = 0; s < steps; ++s) {
+            step_forward(cur_pos.data(), cur_cons.data(), step_dt, nxt_pos.data(), nxt_cons.data(), &tapes[s]);
+            cur_pos.swap(nxt_pos);
+            cur_cons.swap(nxt_cons);
+        }
+        std::copy(cur_pos.begin(), cur_pos.end(), pos_final);
+        std::copy(cur_cons.begin(), cur_cons.end(), cons_final);
+    }
+
+    void rollout_adjoint_from_tape(const std::vector<MeshlessStepTape>& tapes,
+                                   const double* pos_final_bar, const double* cons_final_bar,
+                                   double* pos_init_bar, double* cons_init_bar,
+                                   FeedbackParams* fb_bar = nullptr) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        std::vector<double> pos_bar_cur(pos_final_bar, pos_final_bar + 3 * n_part);
+        std::vector<double> cons_bar_cur(cons_final_bar, cons_final_bar + n_vars * n_part);
+        std::vector<double> pos_bar_prev(3 * n_part, 0.0), cons_bar_prev(n_vars * n_part, 0.0);
+        for (int s = static_cast<int>(tapes.size()) - 1; s >= 0; --s) {
+            step_adjoint(tapes[s], pos_bar_cur.data(), cons_bar_cur.data(),
+                         pos_bar_prev.data(), cons_bar_prev.data(), fb_bar);
+            pos_bar_cur.swap(pos_bar_prev);
+            cons_bar_cur.swap(cons_bar_prev);
+        }
+        std::copy(pos_bar_cur.begin(), pos_bar_cur.end(), pos_init_bar);
+        std::copy(cons_bar_cur.begin(), cons_bar_cur.end(), cons_init_bar);
+    }
+
+    // Griewank & Walther (2000) Revolve binomial-checkpointed adjoint rollout for Meshless MFM/MFV
+    void rollout_adjoint_revolve(const double* pos0, const double* cons0, int steps, double step_dt,
+                                 int max_snaps, double* pos_final, double* cons_final,
+                                 const double* pos_final_bar, const double* cons_final_bar,
+                                 double* pos_init_bar, double* cons_init_bar,
+                                 int* forward_evals_out = nullptr,
+                                 FeedbackParams* fb_bar = nullptr) const
+    {
+        const int n_part = num_particles;
+        const int n_vars = nvar();
+        if (steps <= 0) {
+            std::copy(pos0, pos0 + 3 * n_part, pos_final);
+            std::copy(cons0, cons0 + n_vars * n_part, cons_final);
+            std::copy(pos_final_bar, pos_final_bar + 3 * n_part, pos_init_bar);
+            std::copy(cons_final_bar, cons_final_bar + n_vars * n_part, cons_init_bar);
+            if (forward_evals_out) *forward_evals_out = 0;
+            return;
+        }
+        const int n_slots = std::max(1, max_snaps);
+        struct MeshlessSnap {
+            int step = -1;
+            std::vector<double> pos;
+            std::vector<double> cons;
+        };
+        std::vector<MeshlessSnap> snaps;
+        snaps.reserve(n_slots);
+        snaps.push_back({0, std::vector<double>(pos0, pos0 + 3 * n_part),
+                            std::vector<double>(cons0, cons0 + n_vars * n_part)});
+
+        int fwd_count = 0;
+        std::vector<double> work_pos(pos0, pos0 + 3 * n_part), nxt_pos(3 * n_part);
+        std::vector<double> work_cons(cons0, cons0 + n_vars * n_part), nxt_cons(n_vars * n_part);
+
+        int cur_step = 0;
+        while (cur_step < steps) {
+            int slots_left = n_slots - static_cast<int>(snaps.size());
+            int rem = steps - cur_step;
+            int jump = (slots_left > 0 && rem > 1) ? RevolveSchedule::choose_jump(rem, slots_left + 1) : rem;
+            if (jump < 1) jump = 1;
+            for (int m = 0; m < jump; ++m) {
+                step_forward(work_pos.data(), work_cons.data(), step_dt, nxt_pos.data(), nxt_cons.data(), nullptr);
+                work_pos.swap(nxt_pos);
+                work_cons.swap(nxt_cons);
+                ++cur_step;
+                ++fwd_count;
+            }
+            if (cur_step < steps && static_cast<int>(snaps.size()) < n_slots) {
+                snaps.push_back({cur_step, work_pos, work_cons});
+            }
+        }
+        std::copy(work_pos.begin(), work_pos.end(), pos_final);
+        std::copy(work_cons.begin(), work_cons.end(), cons_final);
+
+        std::vector<double> pos_bar_cur(pos_final_bar, pos_final_bar + 3 * n_part), pos_bar_prev(3 * n_part, 0.0);
+        std::vector<double> cons_bar_cur(cons_final_bar, cons_final_bar + n_vars * n_part), cons_bar_prev(n_vars * n_part, 0.0);
+        MeshlessStepTape one_tape;
+
+        for (int target = steps - 1; target >= 0; --target) {
+            while (snaps.back().step > target) snaps.pop_back();
+            int s_step = snaps.back().step;
+            work_pos = snaps.back().pos;
+            work_cons = snaps.back().cons;
+            while (s_step < target) {
+                int slots_left = n_slots - static_cast<int>(snaps.size());
+                int rem = target - s_step;
+                int jump = (slots_left > 0 && rem > 1) ? RevolveSchedule::choose_jump(rem, slots_left + 1) : rem;
+                if (jump < 1) jump = 1;
+                if (s_step + jump > target) jump = target - s_step;
+                for (int m = 0; m < jump; ++m) {
+                    step_forward(work_pos.data(), work_cons.data(), step_dt, nxt_pos.data(), nxt_cons.data(), nullptr);
+                    work_pos.swap(nxt_pos);
+                    work_cons.swap(nxt_cons);
+                    ++s_step;
+                    ++fwd_count;
+                }
+                if (s_step < target && static_cast<int>(snaps.size()) < n_slots) {
+                    snaps.push_back({s_step, work_pos, work_cons});
+                }
+            }
+            step_forward(work_pos.data(), work_cons.data(), step_dt, nxt_pos.data(), nxt_cons.data(), &one_tape);
+            ++fwd_count;
+            step_adjoint(one_tape, pos_bar_cur.data(), cons_bar_cur.data(),
+                         pos_bar_prev.data(), cons_bar_prev.data(), fb_bar);
+            pos_bar_cur.swap(pos_bar_prev);
+            cons_bar_cur.swap(cons_bar_prev);
+            if (snaps.back().step == target && snaps.size() > 1) snaps.pop_back();
+        }
+        std::copy(pos_bar_cur.begin(), pos_bar_cur.end(), pos_init_bar);
+        std::copy(cons_bar_cur.begin(), cons_bar_cur.end(), cons_init_bar);
+        if (forward_evals_out) *forward_evals_out = fwd_count;
     }
 };
 
