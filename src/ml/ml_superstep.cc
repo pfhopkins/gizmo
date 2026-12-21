@@ -5165,12 +5165,14 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         }
         if(po_pre == ML_DEPLOY_POLL_ROLLED_BACK) {
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
-            std::vector<double> oldacc_pre_rb, acc_masked_pre_rb;
+            std::vector<double> oldacc_pre_rb, oldacc_lw_pre_rb, acc_masked_pre_rb;
             if(g_e2rb_probe_active) {
                 oldacc_pre_rb.resize((size_t)NumPart, 0.0);
+                oldacc_lw_pre_rb.resize((size_t)NumPart, 0.0);
                 acc_masked_pre_rb.resize((size_t)NumPart * 3u, 0.0);
                 for(int i = 0; i < NumPart; i++) {
-                    oldacc_pre_rb[(size_t)i] = (double)P[i].OldAcc;
+                    oldacc_pre_rb[(size_t)i]    = (double)P[i].OldAcc;
+                    oldacc_lw_pre_rb[(size_t)i] = (double)P[i].OldAcc_LatestWalk;
                     for(int d = 0; d < 3; d++) {acc_masked_pre_rb[3u * (size_t)i + (size_t)d] = (double)P[i].GravAccel[d];}
                 }
             }
@@ -5180,7 +5182,7 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             if(g_e2rb_probe_active) {
                 /* Independently verify that abort_pre_kick_rollback() (1) actually replaced masked
                  * accelerations with fresh unmasked gravity, and (2) matches an independent fresh
-                 * unmasked walk with identical OldAcc tree-opening tolerances! */
+                 * unmasked walk with identical OldAcc/OldAcc_LatestWalk tree-opening tolerances! */
                 std::vector<double> acc_from_rb((size_t)ActiveParticleList.size() * 3u, 0.0);
                 g_e2rb_max_masked_change = 0.0;
                 for(size_t k = 0; k < ActiveParticleList.size(); k++) {
@@ -5194,7 +5196,10 @@ void ml_superstep_after_gravity_before_closing_kick(void)
                     }
                 }
                 if((int)oldacc_pre_rb.size() == NumPart) {
-                    for(int i = 0; i < NumPart; i++) {P[i].OldAcc = (MyFloat)oldacc_pre_rb[(size_t)i];}
+                    for(int i = 0; i < NumPart; i++) {
+                        P[i].OldAcc            = (MyFloat)oldacc_pre_rb[(size_t)i];
+                        P[i].OldAcc_LatestWalk = (MyFloat)oldacc_lw_pre_rb[(size_t)i];
+                    }
                 }
                 TreeReconstructFlag = 1;
                 gpu_step_sidx_invalidate();
