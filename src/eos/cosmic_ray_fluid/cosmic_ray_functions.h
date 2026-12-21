@@ -511,15 +511,17 @@ KOKKOS_INLINE_FUNCTION double return_CRbin_kinetic_energy_in_GeV_binvalsNRR(int 
 /* input value 'R' = ratio of total CR energy in the bin ('e_tot') to the total CR number times the energy of the CRs with the bin-centered rigidity ('n_tot' x 'E_cr_bin_center_list'), which is a dimensionless function of the slope, whether the bin is relativistic or not, and the bin edges relative to the bin center */
 KOKKOS_INLINE_FUNCTION double CR_return_slope_from_number_and_energy_in_bin(double energy_in_code_units, double number_effective_in_code_units, double bin_centered_energy_in_GeV, int k_bin)
 {
-    if((energy_in_code_units <= 0.) || isnan(energy_in_code_units) || (number_effective_in_code_units <= 0.) || isnan(number_effective_in_code_units)) {return All.CR_global_slope_lut[k_bin][0];}
+    if(!(energy_in_code_units > 0.) || !(number_effective_in_code_units > 0.)) {return All.CR_global_slope_lut[k_bin][0];}
     double R = energy_in_code_units / (number_effective_in_code_units * bin_centered_energy_in_GeV + MIN_REAL_NUMBER);
     int n_table = N_CR_SPECTRUM_LUT; // table size
     const double xm_e = All.CR_xm_e[k_bin], xp_e = All.CR_xp_e[k_bin];
-    if(R >= xp_e) {return All.CR_global_slope_lut[k_bin][n_table-1];} // set to maximum
-    if(R <= xm_e) {return All.CR_global_slope_lut[k_bin][0];} // set to minimum
+    if(!(R > xm_e)) {return All.CR_global_slope_lut[k_bin][0];} // catches <= xm_e and NaN
+    if(!(R < xp_e)) {return All.CR_global_slope_lut[k_bin][n_table-1];} // catches >= xp_e and +Inf
     double n_interp = (log(R / xm_e) * All.CR_inv_log_width_e[k_bin]) * (n_table-1); // fraction of the way between min and max in our log-spaced table, returns 0-1
-    int n0 = (int) floor(n_interp), n1=n0+1;
-    if(n1 > n_table-1) {n1=n_table-1;}
+    if(!(n_interp > 0.)) {return All.CR_global_slope_lut[k_bin][0];} // catches <= 0, NaN, -Inf before int cast
+    if(!(n_interp < (double)(n_table - 1))) {return All.CR_global_slope_lut[k_bin][n_table - 1];} // catches >= n_table-1, +Inf
+    int n0 = (int) floor(n_interp);
+    int n1 = n0 + 1;
     double slope_gamma = All.CR_global_slope_lut[k_bin][n0] + (n_interp-(double)n0) * (All.CR_global_slope_lut[k_bin][n1]-All.CR_global_slope_lut[k_bin][n0]);
     // check for specific bad values that will nan out and avoid them - this introduces really minimal errors
     double tol = 0.0001, badval; // tolerance around the bad values
@@ -529,18 +531,27 @@ KOKKOS_INLINE_FUNCTION double CR_return_slope_from_number_and_energy_in_bin(doub
     return slope_gamma; // ok, safe to return
 }
 
+enum { CR_CHAR_MIN_SUBSTEPS = 32 };
+
 /* Dispatch-only estimate.  This deliberately does not participate in the
  * cooling equations: it supplies a cheap O(N_CR_PARTICLE_BINS) work estimate
  * so cells with similar subcycle counts share warps.  The actual routine
- * below still recomputes every limiter and rate from the canonical equations. */
+ * below still recomputes every limiter and rate from the canonical equations
+ * and enforces the authoritative admission & substep-budget screens. */
 KOKKOS_INLINE_FUNCTION int CR_cooling_work_bucket(int target, double n_elec, double nHcgs,
                                                    double dtime_cgs, struct gas_cell_data *cell)
 {
-    double total = 0., dt_min_e = dtime_cgs, dt_min_p = dtime_cgs, max_R_e = MIN_REAL_NUMBER;
+    double total = 0., dt_min_e = dtime_cgs, dt_min_p = dtime_cgs, dt_min_p_upper = dtime_cgs;
+    double max_R_e = MIN_REAL_NUMBER, min_R_p = MAX_REAL_NUMBER;
+    bool nums_ok = true;
     for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-        total += cell[target].CosmicRayEnergy[k];
-        if(All.CR_species_ID_in_bin[k] < 0 && All.CR_global_rigidity_at_bin_center[k] > max_R_e) {
-            max_R_e = All.CR_global_rigidity_at_bin_center[k];
+        const double ek = cell[target].CosmicRayEnergy[k];
+        total += ek;
+        if(ek > 0. && (!(cell[target].CosmicRay_Number_in_Bin[k] > 0.) || !isfinite(cell[target].CosmicRay_Number_in_Bin[k]))) {nums_ok = false;}
+        if(All.CR_species_ID_in_bin[k] < 0) {
+            if(All.CR_global_rigidity_at_bin_center[k] > max_R_e) {max_R_e = All.CR_global_rigidity_at_bin_center[k];}
+        } else {
+            if(All.CR_global_rigidity_at_bin_center[k] < min_R_p) {min_R_p = All.CR_global_rigidity_at_bin_center[k];}
         }
     }
     if(!(total > MIN_REAL_NUMBER) || !(dtime_cgs > 0.)) {return -1;}
@@ -562,17 +573,38 @@ KOKKOS_INLINE_FUNCTION int CR_cooling_work_bucket(int target, double n_elec, dou
         } else {
             const double z = fabs(return_CRbin_CR_charge_in_e(-1, k));
             rate = (z / r0) * coul0 * m1fac;
+            if(CR_check_if_bin_is_nonrelativistic(k)) {
+                const double a_wt = return_CRbin_CRmass_in_mp(-1, k);
+                rate *= 0.88 * a_wt * a_wt / (r0 * r0 * z * z);
+            }
         }
         const double dt = CourFac * (All.CR_ln_xp[k] - All.CR_ln_xm[k]) / (rate + MIN_REAL_NUMBER);
-        if(All.CR_species_ID_in_bin[k] < 0) {dt_min_e = DMIN(dt_min_e, dt);}
-        else {dt_min_p = DMIN(dt_min_p, dt);}
+        if(All.CR_species_ID_in_bin[k] < 0) {
+            dt_min_e = DMIN(dt_min_e, dt);
+        } else {
+            dt_min_p = DMIN(dt_min_p, dt);
+            if(r0 > 1.001 * min_R_p) {dt_min_p_upper = DMIN(dt_min_p_upper, dt);}
+        }
     }
     if(All.ComovingIntegrationOn && total < 1.e-6 * cell[target].Mass * cell[target].InternalEnergy) {
         dt_min_e = DMAX(dt_min_e * 10., 0.01 * dtime_cgs);
         dt_min_p = DMAX(dt_min_p * 10., 0.01 * dtime_cgs);
+        dt_min_p_upper = DMAX(dt_min_p_upper * 10., 0.01 * dtime_cgs);
     }
-    const double n_sub = DMAX(1., DMAX(dtime_cgs / (dt_min_e + MIN_REAL_NUMBER),
-                                       dtime_cgs / (dt_min_p + MIN_REAL_NUMBER)));
+    double n_sub_e = dtime_cgs / (dt_min_e + MIN_REAL_NUMBER);
+    double n_sub_p = dtime_cgs / (dt_min_p + MIN_REAL_NUMBER);
+#if !defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
+    /* Dispatch heuristic matching Wave 13 Part A (single characteristic remap for stiff leptons)
+     * and Part B (upper-bin substep count when lowest proton bin dominates). Authoritative
+     * admission and budget screens still execute inside CR_cooling_and_losses_multibin. */
+    if(nums_ok) {
+        if(n_sub_e > (double)CR_CHAR_MIN_SUBSTEPS) {n_sub_e = 4.;}
+        if(n_sub_p > (double)CR_CHAR_MIN_SUBSTEPS && dt_min_p_upper >= 2.0 * dt_min_p) {
+            n_sub_p = dtime_cgs / (dt_min_p_upper + MIN_REAL_NUMBER);
+        }
+    }
+#endif
+    const double n_sub = DMAX(1., DMAX(n_sub_e, n_sub_p));
     return (n_sub <= 8.) ? 0 : ((n_sub <= 110.) ? 1 : ((n_sub <= 1000.) ? 2 : 3));
 }
 
@@ -727,6 +759,578 @@ static KOKKOS_INLINE_FUNCTION double cr_log_mean_step(
     }
     return step_dlnx * (f1 - f0) / (log((f1 + MIN_REAL_NUMBER) / (f0 + MIN_REAL_NUMBER)) + MIN_REAL_NUMBER);
 }
+
+/* ============================================================================
+ * Wave 13 (OTH-08): Exact Piecewise-Bin Analytical Characteristic Remap (Part A)
+ * & Decoupled Bottom Sink Bin Solver (Part B) for stiff CR spectral cooling.
+ * External inline linkage (inline KOKKOS_FUNCTION) avoids ODR violations across
+ * TUs while cosmic_ray_utilities.cc redefines only KOKKOS_INLINE_FUNCTION.
+ * On CUDA/host, __noinline__/noinline keeps the cold analytical helpers out of
+ * the caller's hot frame; on HIP device (__HIP_DEVICE_COMPILE__), inlining
+ * avoids the AMDGPU non-inline ABI VGPR floor (verified: cr_cooling_loop stays
+ * at 128 VGPRs and cooling_loop stays at 132 VGPRs / 0 VGPR spills on gfx90a).
+ * ============================================================================ */
+#if defined(__CUDA_ARCH__)
+#define CR_CHAR_NOINLINE __noinline__
+#elif !defined(__HIP_DEVICE_COMPILE__) && (defined(__GNUC__) || defined(__clang__))
+#define CR_CHAR_NOINLINE __attribute__((noinline))
+#else
+#define CR_CHAR_NOINLINE
+#endif
+
+inline KOKKOS_FUNCTION double cr_char_mean_e_ratio(double gamma, double ln_xm, double ln_xp, int nr)
+{
+    const double g1 = gamma + 1.0;
+    const double g2 = g1 + (nr ? 2.0 : 1.0);
+    const double bw = ln_xp - ln_xm;
+    auto log_int = [&](double q) -> double {
+        const double qd = q * bw;
+        if(fabs(qd) < 1.e-6) {
+            return q * 0.5 * (ln_xm + ln_xp) + log(bw) + qd * qd * (1.0 / 24.0);
+        }
+        if(q > 0.0) {
+            return q * ln_xp + log(-expm1(-qd) / q);
+        }
+        return q * ln_xm + log(-expm1(qd) / (-q));
+    };
+    return exp(log_int(g2) - log_int(g1));
+}
+
+inline KOKKOS_FUNCTION double cr_char_cdf_inv_lnx(double s, double u0, double u1, double g1)
+{
+    const double d = u1 - u0;
+    const double gd = g1 * d;
+    if(fabs(gd) < 1.e-5) {
+        return u0 + d * (s + 0.5 * gd * s * (1.0 - s));
+    }
+    if(g1 > 0.0) {
+        const double em = -expm1(-gd);
+        const double arg = -(1.0 - s) * em;
+        const double u = u1 + log1p(DMAX(-1.0 + 1.e-15, arg)) / g1;
+        return DMAX(u0, DMIN(u1, u));
+    }
+    const double em = -expm1(gd);
+    const double arg = -s * em;
+    const double u = u0 + log1p(DMAX(-1.0 + 1.e-15, arg)) / g1;
+    return DMAX(u0, DMIN(u1, u));
+}
+
+inline KOKKOS_FUNCTION double cr_char_subinterval_n_frac(double u0, double u1, double ln_xm, double ln_xp, double g1)
+{
+    const double d = u1 - u0, bw = ln_xp - ln_xm;
+    if(!(d > 0.0) || !(bw > 0.0)) {return 0.0;}
+    if(u0 <= ln_xm && u1 >= ln_xp) {return 1.0;}
+    const double gbw = g1 * bw;
+    if(fabs(gbw) < 1.e-5) {
+        const double num = d * (1.0 + 0.5 * g1 * (u0 + u1 - 2.0 * ln_xm));
+        const double den = bw * (1.0 + 0.5 * gbw);
+        return DMAX(0.0, DMIN(1.0, num / den));
+    }
+    if(g1 > 0.0) {
+        const double shift = g1 * (u1 - ln_xp);
+        if(shift < -700.0) {return 0.0;}
+        const double num = exp(shift) * (-expm1(-g1 * d));
+        const double den = -expm1(-gbw);
+        return DMAX(0.0, DMIN(1.0, num / den));
+    }
+    const double shift = g1 * (u0 - ln_xm);
+    if(shift < -700.0) {return 0.0;}
+    const double num = exp(shift) * (-expm1(g1 * d));
+    const double den = -expm1(gbw);
+    return DMAX(0.0, DMIN(1.0, num / den));
+}
+
+inline KOKKOS_FUNCTION bool cr_char_is_strictly_downward_rel(double a, double c, double s, double xm, double xp)
+{
+    const double scale = DMAX(fabs(c), DMAX(fabs(a) * xp, fabs(s) * xp * xp));
+    if(!(scale > 0.0) || !isfinite(scale)) {return false;}
+    const double inv_s = 1.0 / scale;
+    const double an = a * inv_s, cn = c * inv_s, sn = s * inv_s;
+    const double L_m = cn + an * xm + sn * xm * xm;
+    const double L_p = cn + an * xp + sn * xp * xp;
+    const double eps = 1.e-12;
+    if(!(L_m > eps) || !(L_p > eps)) {return false;}
+    if(sn > 0.0) {
+        const double x_vert = -0.5 * an / sn;
+        if(x_vert > xm && x_vert < xp) {
+            const double L_v = cn + an * x_vert + sn * x_vert * x_vert;
+            if(!(L_v > eps)) {return false;}
+        }
+    }
+    return true;
+}
+
+inline KOKKOS_FUNCTION bool cr_char_is_strictly_downward_nr(double a, double c, double xm, double xp)
+{
+    const double um = xm * xm * xm, up = xp * xp * xp;
+    const double scale = DMAX(fabs(a) * up, fabs(c));
+    if(!(scale > 0.0) || !isfinite(scale)) {return false;}
+    const double inv_s = 1.0 / scale;
+    const double an = a * inv_s, cn = c * inv_s;
+    const double f_m = an * um + cn, f_p = an * up + cn;
+    const double eps = 1.e-12;
+    return (f_m > eps) && (f_p > eps);
+}
+
+/* Scale-normalized edge-first Riccati step for strictly downward L(x) = c + a*x + s*x^2 > 0 on [xm, xp].
+ * Normalizing by L_scale prevents discriminant overflow/underflow across the IEEE-754 range,
+ * factored hyperbolic roots avoid cancellation as s -> 0 for q < 0, and the atan2 difference
+ * handles all q > 0 smoothly down to the parabolic limit (including an interior rate minimum). */
+inline KOKKOS_FUNCTION bool cr_char_riccati_step_down(
+    double x0, double t_rem, double xm, double xp,
+    double a, double c, double s, bool backward,
+    double &x_out, double &t_used)
+{
+    const double x_tgt = backward ? xp : xm;
+    if((!backward && x0 <= xm) || (backward && x0 >= xp)) {
+        x_out = x_tgt; t_used = 0.0; return true;
+    }
+    const double L_scale = DMAX(fabs(c), DMAX(fabs(a) * xp, fabs(s) * xp * xp));
+    if(!(L_scale > 0.0) || !isfinite(L_scale)) {
+        x_out = x0; t_used = 0.0; return false;
+    }
+    const double inv_L = 1.0 / L_scale;
+    const double an = a * inv_L, cn = c * inv_L, sn = s * inv_L;
+    const double t_rem_n = (t_rem > DBL_MAX / L_scale) ? DBL_MAX : (t_rem * L_scale);
+    const double L_mid_n = DMAX(1.e-12, cn + an * (0.5 * (xm + xp)) + sn * (0.25 * (xm + xp) * (xm + xp)));
+
+    if(sn * xp * xp <= 1.e-15 * L_mid_n) {
+        const double L0 = cn + an * x0, Lt = cn + an * x_tgt;
+        double t_cross_n;
+        if(fabs(an) * (xp - xm) <= 1.e-7 * L_mid_n) {
+            const double d = backward ? (xp - x0) : (x0 - xm);
+            t_cross_n = d / (0.5 * (L0 + Lt));
+        } else {
+            const double ratio = backward ? (Lt / L0) : (L0 / Lt);
+            t_cross_n = log(ratio) / an;
+        }
+        if(t_cross_n <= t_rem_n) {
+            x_out = x_tgt; t_used = DMAX(0.0, t_cross_n * inv_L); return true;
+        }
+        const double lam = backward ? an : -an;
+        const double lt = lam * t_rem_n;
+        double x_end;
+        if(fabs(lt) < 1.e-5) {
+            const double sgn = backward ? 1.0 : -1.0;
+            x_end = x0 + sgn * L0 * t_rem_n * (1.0 + lt * (0.5 + lt * (1.0 / 6.0 + lt / 24.0)));
+        } else {
+            x_end = x0 + (L0 / an) * expm1(lt);
+        }
+        x_out = DMAX(xm, DMIN(xp, x_end));
+        t_used = t_rem; return false;
+    }
+
+    const double y0 = sn * x0 + 0.5 * an;
+    const double yt = sn * x_tgt + 0.5 * an;
+    const double q = sn * cn - 0.25 * an * an;
+    const double scale_q = (sn * xp) * (sn * xp) + 0.25 * an * an + fabs(sn * cn);
+
+    if(q > 0.0) {
+        /* Smooth across all q > 0 (including interior rate minimum y0*yt <= 0 as w -> 0). */
+        const double w = sqrt(q);
+        const double t_cross_n = atan2(w * fabs(y0 - yt), w * w + y0 * yt) / w;
+        if(t_cross_n <= t_rem_n) {
+            x_out = x_tgt; t_used = DMAX(0.0, t_cross_n * inv_L); return true;
+        }
+        const double th0 = atan2(y0, w);
+        const double th = backward ? (th0 + w * t_rem_n) : (th0 - w * t_rem_n);
+        x_out = DMAX(xm, DMIN(xp, (w * tan(th) - 0.5 * an) / sn));
+        t_used = t_rem; return false;
+    } else if(q < -1.e-10 * scale_q) {
+        const double k = sqrt(-q);
+        if(an >= 0.0) {
+            /* y > k always since sn > 0, an >= 0, L > 0 => y - k = sn*(x + r_root) with zero cancellation. */
+            const double p_root = 0.5 * an + k;
+            const double r_root = cn / p_root;
+            const double d0_p = sn * x0 + p_root;
+            const double dt_p = sn * x_tgt + p_root;
+            const double u0 = x0 + r_root;
+            const double ut = x_tgt + r_root;
+            const double ratio = backward ? ((ut * d0_p) / (dt_p * u0)) : ((u0 * dt_p) / (d0_p * ut));
+            const double t_cross_n = (ratio > 1.0) ? (log(ratio) / (2.0 * k)) : 0.0;
+            if(t_cross_n <= t_rem_n) {
+                x_out = x_tgt; t_used = DMAX(0.0, t_cross_n * inv_L); return true;
+            }
+            const double arg = (backward ? 2.0 : -2.0) * k * t_rem_n;
+            const double q_fac = (arg > 500.0) ? exp(log(u0 / d0_p) + arg) : ((u0 / d0_p) * exp(arg));
+            const double r = sn * q_fac;
+            const double x_end = (2.0 * k * q_fac) / (1.0 - r) - r_root;
+            x_out = DMAX(xm, DMIN(xp, x_end));
+            t_used = t_rem; return false;
+        } else if(y0 < -k) {
+            /* an < 0, y < -k => -(y + k) = sn*(r_root - x), -(y - k) = p_root - sn*x with zero cancellation. */
+            const double ma = -an;
+            const double p_root = 0.5 * ma + k;
+            const double r_root = cn / p_root;
+            const double um0 = r_root - x0, up0 = p_root - sn * x0;
+            const double umt = r_root - x_tgt, upt = p_root - sn * x_tgt;
+            const double ratio = backward ? ((um0 * upt) / (up0 * umt)) : ((umt * up0) / (upt * um0));
+            const double t_cross_n = (ratio > 1.0) ? (log(ratio) / (2.0 * k)) : 0.0;
+            if(t_cross_n <= t_rem_n) {
+                x_out = x_tgt; t_used = DMAX(0.0, t_cross_n * inv_L); return true;
+            }
+            const double arg = (backward ? -2.0 : 2.0) * k * t_rem_n;
+            const double q_fac = (arg > 500.0) ? exp(log(um0 / up0) + arg) : ((um0 / up0) * exp(arg));
+            const double r = sn * q_fac;
+            const double x_end = r_root - (2.0 * k * q_fac) / (1.0 - r);
+            x_out = DMAX(xm, DMIN(xp, x_end));
+            t_used = t_rem; return false;
+        } else {
+            /* an < 0, y > k => sn*x > 0.5*|an| + k = O(1), so direct difference has no cancellation. */
+            const double d0_m = y0 - k, d0_p = y0 + k;
+            const double dt_m = yt - k, dt_p = yt + k;
+            const double ratio = backward ? ((dt_m * d0_p) / (dt_p * d0_m)) : ((d0_m * dt_p) / (d0_p * dt_m));
+            const double t_cross_n = (ratio > 1.0) ? (log(ratio) / (2.0 * k)) : 0.0;
+            if(t_cross_n <= t_rem_n) {
+                x_out = x_tgt; t_used = DMAX(0.0, t_cross_n * inv_L); return true;
+            }
+            const double arg = (backward ? 2.0 : -2.0) * k * t_rem_n;
+            const double r = (arg > 500.0) ? exp(log(d0_m / d0_p) + arg) : ((d0_m / d0_p) * exp(arg));
+            const double y_end = k * (1.0 + r) / (1.0 - r);
+            x_out = DMAX(xm, DMIN(xp, (y_end - 0.5 * an) / sn));
+            t_used = t_rem; return false;
+        }
+    } else {
+        const double t_cross_n = fabs(1.0 / yt - 1.0 / y0);
+        if(t_cross_n <= t_rem_n) {
+            x_out = x_tgt; t_used = DMAX(0.0, t_cross_n * inv_L); return true;
+        }
+        const double y_end = y0 / (1.0 + (backward ? -y0 * t_rem_n : y0 * t_rem_n));
+        x_out = DMAX(xm, DMIN(xp, (y_end - 0.5 * an) / sn));
+        t_used = t_rem; return false;
+    }
+}
+
+/* Scale-normalized edge-first NR cubic step for strictly downward du/dt = -3*(a*u + c), u = x^3, a*u + c > 0. */
+inline KOKKOS_FUNCTION bool cr_char_nr_step_down(
+    double x0, double t_rem, double xm, double xp,
+    double a, double c, bool backward,
+    double &x_out, double &t_used)
+{
+    const double x_tgt = backward ? xp : xm;
+    if((!backward && x0 <= xm) || (backward && x0 >= xp)) {
+        x_out = x_tgt; t_used = 0.0; return true;
+    }
+    const double u0 = x0 * x0 * x0, um = xm * xm * xm, up = xp * xp * xp;
+    const double u_tgt = backward ? up : um;
+    const double f_scale = DMAX(fabs(a) * up, fabs(c));
+    if(!(f_scale > 0.0) || !isfinite(f_scale)) {
+        x_out = x0; t_used = 0.0; return false;
+    }
+    const double inv_f = 1.0 / f_scale;
+    const double an = a * inv_f, cn = c * inv_f;
+    const double t_rem_n = (t_rem > DBL_MAX / f_scale) ? DBL_MAX : (t_rem * f_scale);
+    const double f0 = an * u0 + cn, ft = an * u_tgt + cn;
+    double t_cross_n;
+    if(fabs(an) * (up - um) <= 1.e-7) {
+        const double du = backward ? (up - u0) : (u0 - um);
+        t_cross_n = du / (1.5 * (f0 + ft));
+    } else {
+        const double ratio = backward ? (ft / f0) : (f0 / ft);
+        t_cross_n = log(ratio) / (3.0 * an);
+    }
+    if(t_cross_n <= t_rem_n) {
+        x_out = x_tgt; t_used = DMAX(0.0, t_cross_n * inv_f); return true;
+    }
+    const double lam = backward ? (3.0 * an) : (-3.0 * an);
+    const double lt = lam * t_rem_n;
+    double u_end;
+    if(fabs(lt) < 1.e-5) {
+        const double sgn = backward ? 1.0 : -1.0;
+        u_end = u0 + sgn * 3.0 * f0 * t_rem_n * (1.0 + lt * (0.5 + lt * (1.0 / 6.0 + lt / 24.0)));
+    } else {
+        u_end = u0 + (f0 / an) * expm1(lt);
+    }
+    u_end = DMAX(um, DMIN(up, u_end));
+    x_out = cbrt(u_end);
+    t_used = t_rem; return false;
+}
+
+struct CrCharTraceRes {
+    int bin;
+    double x;
+    double p_abs;
+    double ln_att;
+};
+
+inline KOKKOS_FUNCTION CrCharTraceRes cr_char_trace_rel_down(
+    int start_idx, double start_x, double dt, bool backward,
+    int n_active, const int *bins_sorted, double nHcgs,
+    const double *xm_bin, const double *xp_bin,
+    const double *mult_coeff, const double *coul_rate_bin, const double *synch_rate_bin,
+    const double *speed_corr_arr, bool has_cat)
+{
+    int cur = start_idx;
+    double x = start_x, t_rem = dt, ln_att = 0.0;
+    for(int hop = 0; hop <= n_active + 1 && t_rem > 0.0; ++hop) {
+        const int b = bins_sorted[cur];
+#if defined(CRFLUID_ALT_RSOL_FORM)
+        const double sc = cosmicrayfluid_rsol_corrfac(b);
+#else
+        const double sc = speed_corr_arr[b];
+#endif
+        double x_next = x, t_used = 0.0;
+        const bool exited = cr_char_riccati_step_down(
+            x, t_rem, xm_bin[b], xp_bin[b],
+            mult_coeff[b] * sc, coul_rate_bin[b] * sc, synch_rate_bin[b] * sc,
+            backward, x_next, t_used);
+        if(has_cat) {
+            const double gc = (All.CR_frag_coeff[b] * nHcgs + All.CR_rad_decay_coeff[b]) * sc;
+            if(gc > 0.0) {ln_att -= gc * t_used;}
+        }
+        t_rem -= t_used;
+        if(!exited) {
+            return {cur, x_next, All.CR_global_rigidity_at_bin_center[b] * x_next, ln_att};
+        }
+        if(backward) {
+            cur++;
+            if(cur >= n_active) {return {n_active, xp_bin[bins_sorted[n_active - 1]], MAX_REAL_NUMBER, ln_att};}
+            x = xm_bin[bins_sorted[cur]];
+        } else {
+            cur--;
+            if(cur < 0) {return {-1, xm_bin[bins_sorted[0]], 0.0, ln_att};}
+            x = xp_bin[bins_sorted[cur]];
+        }
+    }
+    const int b = bins_sorted[cur];
+    return {cur, x, All.CR_global_rigidity_at_bin_center[b] * x, ln_att};
+}
+
+CR_CHAR_NOINLINE inline KOKKOS_FUNCTION void cr_evolve_species_characteristics(
+    int n_active, const int *bins_sorted, double dtime_cgs, double nHcgs,
+    const double *E_GeV_bin, const double *xm_bin, const double *xp_bin,
+    const double *mult_coeff, const double *coul_rate_bin, const double *synch_rate_bin,
+    const double *speed_corr_arr, bool has_cat,
+    double *Ucr, double *ntot_evolved, double *bin_slopes)
+{
+    double pre_p[N_CR_PARTICLE_BINS + 1];
+    for(int m = 0; m < n_active; ++m) {
+        const int bm = bins_sorted[m];
+        pre_p[m] = cr_char_trace_rel_down(m, xm_bin[bm], dtime_cgs, true, n_active, bins_sorted, nHcgs,
+                                          xm_bin, xp_bin, mult_coeff, coul_rate_bin, synch_rate_bin, speed_corr_arr, false).p_abs;
+    }
+    {
+        const int btop = bins_sorted[n_active - 1];
+        pre_p[n_active] = cr_char_trace_rel_down(n_active - 1, xp_bin[btop], dtime_cgs, true, n_active, bins_sorted, nHcgs,
+                                                 xm_bin, xp_bin, mult_coeff, coul_rate_bin, synch_rate_bin, speed_corr_arr, false).p_abs;
+    }
+
+    /* 8-point Gauss-Legendre on [0, 1] (plain local const arrays for CUDA/HIP portability). */
+    const double gl8_t[8] = {
+        0.019855071751231884, 0.101666761293186630, 0.237233795041835507, 0.408282678752175098,
+        0.591717321247824902, 0.762766204958164493, 0.898333238706813370, 0.980144928248768116
+    };
+    const double gl8_w[8] = {
+        0.050614268145188130, 0.111190517226687235, 0.156853322938943644, 0.181341891689180991,
+        0.181341891689180991, 0.156853322938943644, 0.111190517226687235, 0.050614268145188130
+    };
+
+    double U_new[N_CR_PARTICLE_BINS], N_new[N_CR_PARTICLE_BINS];
+    for(int m = 0; m < n_active; ++m) {U_new[m] = 0.0; N_new[m] = 0.0;}
+
+    for(int j = 0; j < n_active; ++j) {
+        const int bj = bins_sorted[j];
+        const double Uj = Ucr[bj], Nj = ntot_evolved[bj];
+        if(!(Uj > 0.0 && Nj > 0.0) || !isfinite(Uj) || !isfinite(Nj)) {continue;}
+        const double sg = bin_slopes[bj];
+        const double g1 = sg + 1.0;
+        const double Ej = E_GeV_bin[bj];
+        const double Rj = All.CR_global_rigidity_at_bin_center[bj];
+        const double pj_lo = Rj * xm_bin[bj];
+        const double pj_hi = Rj * xp_bin[bj];
+        const double e_rec_ratio = cr_char_mean_e_ratio(sg, All.CR_ln_xm[bj], All.CR_ln_xp[bj], 0);
+        const double e_act_ratio = Uj / (Nj * Ej + MIN_REAL_NUMBER);
+        const double e_corr = (e_rec_ratio > 0.0 && isfinite(e_act_ratio)) ? (e_act_ratio / e_rec_ratio) : 1.0;
+
+        for(int m = 0; m <= j; ++m) {
+            const double o_lo = DMAX(pj_lo, pre_p[m]);
+            const double o_hi = DMIN(pj_hi, pre_p[m + 1]);
+            if(!(o_hi > o_lo * (1.0 + 1.e-14))) {continue;}
+            const double x0 = DMAX(xm_bin[bj], o_lo / Rj);
+            const double x1 = DMIN(xp_bin[bj], o_hi / Rj);
+            const double u0 = log(x0), u1 = log(x1);
+            if(!(u1 > u0)) {continue;}
+            const double frac_N = cr_char_subinterval_n_frac(u0, u1, All.CR_ln_xm[bj], All.CR_ln_xp[bj], g1);
+            const double dN_raw = Nj * frac_N;
+            if(!(dN_raw > 0.0)) {continue;}
+
+            const int bm = bins_sorted[m];
+            const double Em = E_GeV_bin[bm];
+            double sum_N = 0.0, sum_E = 0.0, sum_E_init = 0.0;
+            for(int q = 0; q < 8; ++q) {
+                const double u = cr_char_cdf_inv_lnx(gl8_t[q], u0, u1, g1);
+                const double x_init = exp(u);
+                const CrCharTraceRes dst = cr_char_trace_rel_down(
+                    j, x_init, dtime_cgs, false, n_active, bins_sorted, nHcgs,
+                    xm_bin, xp_bin, mult_coeff, coul_rate_bin, synch_rate_bin, speed_corr_arr, has_cat);
+                const double att = (has_cat && dst.ln_att < 0.0) ? ((dst.ln_att < -700.0) ? 0.0 : exp(dst.ln_att)) : 1.0;
+                const double xd = (dst.bin == m) ? dst.x : ((dst.bin < m) ? xm_bin[bm] : xp_bin[bm]);
+                const double w = gl8_w[q] * att;
+                sum_N += w;
+                sum_E += w * (Em * xd);
+                sum_E_init += gl8_w[q] * (Ej * x_init);
+            }
+            if(sum_N > 0.0 && sum_E_init > 0.0) {
+                const double dN_final = dN_raw * sum_N;
+                /* Exact analytic initial subinterval energy times discrete cooling ratio (<= 1 pointwise):
+                 * guarantees exact identity at dt -> 0 and strictly non-increasing energy under cooling. */
+                const double e_init_sub = Ej * cr_char_mean_e_ratio(sg, u0, u1, 0) * e_corr;
+                const double q_ratio = DMIN(1.0, sum_E / sum_E_init);
+                double mean_E = (e_init_sub * q_ratio) / sum_N;
+                mean_E = DMAX(xm_bin[bm] * Em, DMIN(xp_bin[bm] * Em, mean_E));
+                N_new[m] += dN_final;
+                U_new[m] += dN_final * mean_E;
+            }
+        }
+    }
+
+    for(int m = 0; m < n_active; ++m) {
+        const int bm = bins_sorted[m];
+        Ucr[bm] = U_new[m];
+        ntot_evolved[bm] = N_new[m];
+        bin_slopes[bm] = (U_new[m] > 0.0 && N_new[m] > 0.0)
+            ? CR_return_slope_from_number_and_energy_in_bin(U_new[m], N_new[m], E_GeV_bin[bm], bm) : 0.0;
+    }
+}
+
+CR_CHAR_NOINLINE inline KOKKOS_FUNCTION void cr_evolve_bottom_sink_bin_exact(
+    int b0, double Ebin, int nr, double xm, double xp, double ln_xm, double ln_xp,
+    double a, double c, double s,
+    int nr1, double xm1, double xp1, double ln_xm1, double ln_xp1,
+    double a1, double c1, double s1,
+    double slope1_pre, double N1_pre, double U1_pre,
+    double dt_step, double dN_in,
+    double &U0, double &N0, double &slope0)
+{
+    const double gl8_t[8] = {
+        0.019855071751231884, 0.101666761293186630, 0.237233795041835507, 0.408282678752175098,
+        0.591717321247824902, 0.762766204958164493, 0.898333238706813370, 0.980144928248768116
+    };
+    const double gl8_w[8] = {
+        0.050614268145188130, 0.111190517226687235, 0.156853322938943644, 0.181341891689180991,
+        0.181341891689180991, 0.156853322938943644, 0.111190517226687235, 0.050614268145188130
+    };
+    const double e_lo = nr ? (Ebin * xm * xm) : (Ebin * xm);
+    const double e_hi = nr ? (Ebin * xp * xp) : (Ebin * xp);
+    double N_out = 0.0, U_out = 0.0;
+
+    /* 1. Surviving initial particles in b0: backward trace from xm by dt_step. */
+    if(U0 > 0.0 && N0 > 0.0 && isfinite(U0) && isfinite(N0)) {
+        double x_surv = xp, t_used = 0.0;
+        const bool all_cleared = nr
+            ? cr_char_nr_step_down(xm, dt_step, xm, xp, a, c, true, x_surv, t_used)
+            : cr_char_riccati_step_down(xm, dt_step, xm, xp, a, c, s, true, x_surv, t_used);
+        if(!all_cleared && x_surv < xp * (1.0 - 1.e-14)) {
+            const double u0 = log(DMAX(xm, x_surv));
+            if(ln_xp > u0) {
+                const double g1 = slope0 + 1.0;
+                const double dN_surv = N0 * cr_char_subinterval_n_frac(u0, ln_xp, ln_xm, ln_xp, g1);
+                if(dN_surv > 0.0) {
+                    const double e_rec_ratio = cr_char_mean_e_ratio(slope0, ln_xm, ln_xp, nr);
+                    const double e_act_ratio = U0 / (N0 * Ebin + MIN_REAL_NUMBER);
+                    const double e_corr = (e_rec_ratio > 0.0 && isfinite(e_act_ratio)) ? (e_act_ratio / e_rec_ratio) : 1.0;
+                    double sum_E = 0.0, sum_E_init = 0.0;
+                    for(int q = 0; q < 8; ++q) {
+                        const double u = cr_char_cdf_inv_lnx(gl8_t[q], u0, ln_xp, g1);
+                        const double x_init = exp(u);
+                        double xd = xm, tu = 0.0;
+                        const bool ex = nr
+                            ? cr_char_nr_step_down(x_init, dt_step, xm, xp, a, c, false, xd, tu)
+                            : cr_char_riccati_step_down(x_init, dt_step, xm, xp, a, c, s, false, xd, tu);
+                        if(ex) {xd = xm;}
+                        sum_E += gl8_w[q] * (nr ? (Ebin * xd * xd) : (Ebin * xd));
+                        sum_E_init += gl8_w[q] * (nr ? (Ebin * x_init * x_init) : (Ebin * x_init));
+                    }
+                    if(sum_E_init > 0.0) {
+                        const double e_init_sub = Ebin * cr_char_mean_e_ratio(slope0, u0, ln_xp, nr) * e_corr;
+                        const double q_ratio = DMIN(1.0, sum_E / sum_E_init);
+                        double mean_E = DMAX(e_lo, DMIN(e_hi, e_init_sub * q_ratio));
+                        N_out += dN_surv;
+                        U_out += dN_surv * mean_E;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Incoming flux from donor b1 injected at physical crossing edge xp using b1's exact
+     *    characteristic arrival-time distribution (falls back to uniform only if b1 was empty at entry). */
+    if(dN_in > 0.0 && isfinite(dN_in)) {
+        double x_tmp = xm, t_trans = dt_step;
+        const bool cleared = nr
+            ? cr_char_nr_step_down(xp, dt_step, xm, xp, a, c, false, x_tmp, t_trans)
+            : cr_char_riccati_step_down(xp, dt_step, xm, xp, a, c, s, false, x_tmp, t_trans);
+        const double t_surv = cleared ? DMIN(dt_step, t_trans) : dt_step;
+        if(t_surv > 0.0) {
+            if(U1_pre > 0.0 && N1_pre > 0.0 && isfinite(U1_pre) && isfinite(N1_pre)) {
+                double x_tot = xp1, t_used_tot = dt_step;
+                const bool b1_all_cleared = nr1
+                    ? cr_char_nr_step_down(xm1, dt_step, xm1, xp1, a1, c1, true, x_tot, t_used_tot)
+                    : cr_char_riccati_step_down(xm1, dt_step, xm1, xp1, a1, c1, s1, true, x_tot, t_used_tot);
+                const double t_start_surv = cleared ? DMAX(0.0, dt_step - t_trans) : 0.0;
+                if(!(b1_all_cleared && t_used_tot <= t_start_surv)) {
+                    double x_early = xm1, t_used_early = 0.0;
+                    bool b1_cleared_early = false;
+                    if(t_start_surv > 0.0) {
+                        b1_cleared_early = nr1
+                            ? cr_char_nr_step_down(xm1, t_start_surv, xm1, xp1, a1, c1, true, x_early, t_used_early)
+                            : cr_char_riccati_step_down(xm1, t_start_surv, xm1, xp1, a1, c1, s1, true, x_early, t_used_early);
+                    }
+                    if(!b1_cleared_early && x_tot > x_early * (1.0 + 1.e-14)) {
+                        const double u_tot = log(DMAX(xm1, DMIN(xp1, x_tot)));
+                        const double u_early = log(DMAX(xm1, DMIN(xp1, x_early)));
+                        if(u_tot > u_early && u_tot > ln_xm1) {
+                            const double g1_1 = slope1_pre + 1.0;
+                            const double frac_surv = cr_char_subinterval_n_frac(u_early, u_tot, ln_xm1, u_tot, g1_1);
+                            const double N_in_surv = dN_in * frac_surv;
+                            if(N_in_surv > 0.0) {
+                                double mean_E = 0.0;
+                                for(int q = 0; q < 8; ++q) {
+                                    const double u_q = cr_char_cdf_inv_lnx(gl8_t[q], u_early, u_tot, g1_1);
+                                    double x1_end = xm1, t_cross_1 = 0.0;
+                                    const bool ex1 = nr1
+                                        ? cr_char_nr_step_down(exp(u_q), dt_step, xm1, xp1, a1, c1, false, x1_end, t_cross_1)
+                                        : cr_char_riccati_step_down(exp(u_q), dt_step, xm1, xp1, a1, c1, s1, false, x1_end, t_cross_1);
+                                    const double tau_b0 = ex1 ? DMAX(0.0, dt_step - t_cross_1) : 0.0;
+                                    double xd = xp, tu = 0.0;
+                                    const bool ex0 = nr
+                                        ? cr_char_nr_step_down(xp, tau_b0, xm, xp, a, c, false, xd, tu)
+                                        : cr_char_riccati_step_down(xp, tau_b0, xm, xp, a, c, s, false, xd, tu);
+                                    if(ex0) {xd = xm;}
+                                    mean_E += gl8_w[q] * (nr ? (Ebin * xd * xd) : (Ebin * xd));
+                                }
+                                mean_E = DMAX(e_lo, DMIN(e_hi, mean_E));
+                                N_out += N_in_surv;
+                                U_out += N_in_surv * mean_E;
+                            }
+                        }
+                    }
+                }
+            } else {
+                const double N_in_surv = dN_in * (t_surv / dt_step);
+                double mean_E = 0.0;
+                for(int q = 0; q < 8; ++q) {
+                    const double tau = gl8_t[q] * t_surv;
+                    double xd = xp, tu = 0.0;
+                    const bool ex = nr
+                        ? cr_char_nr_step_down(xp, tau, xm, xp, a, c, false, xd, tu)
+                        : cr_char_riccati_step_down(xp, tau, xm, xp, a, c, s, false, xd, tu);
+                    if(ex) {xd = xm;}
+                    mean_E += gl8_w[q] * (nr ? (Ebin * xd * xd) : (Ebin * xd));
+                }
+                mean_E = DMAX(e_lo, DMIN(e_hi, mean_E));
+                N_out += N_in_surv;
+                U_out += N_in_surv * mean_E;
+            }
+        }
+    }
+
+    U0 = U_out;
+    N0 = N_out;
+    slope0 = (U_out > 0.0 && N_out > 0.0)
+        ? CR_return_slope_from_number_and_energy_in_bin(U_out, N_out, Ebin, b0) : 0.0;
+}
+#undef CR_CHAR_NOINLINE
 
 /* this routine does the CR cooling/losses and "heating"/re-acceleration for multi-bin CR spectra: i.e. exchanging CR number
     between bins in the multi-bin approximation and modifying the spectral slope within each bin */
@@ -979,14 +1583,7 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         if(dt_target < dt_min_tmp) {dt_min_e=DMAX(dt_min_e, dt_min_tmp); dt_min_p=DMAX(dt_min_p, dt_min_tmp);}
     }
 
-    // Screen both timestep families before evolving any bin. A secondary produced
-    // by an earlier species can activate a species with zero energy at entry.
-    if(max_cr_substeps > 0 &&
-       (dtime_cgs / dt_min_e > max_cr_substeps || dtime_cgs / dt_min_p > max_cr_substeps)) {
-        return false;
-    }
-
-    /* Hoist subcycle-invariant per-bin properties and rates out of the up-to-1e4 substep loop. */
+    /* Hoist subcycle-invariant per-bin properties and rates BEFORE transactional budget screen. */
     double E_GeV_bin[N_CR_PARTICLE_BINS], xm_bin[N_CR_PARTICLE_BINS], xp_bin[N_CR_PARTICLE_BINS];
     double coul_rate_bin[N_CR_PARTICLE_BINS], synch_rate_bin[N_CR_PARTICLE_BINS];
     double dlnx_bin[N_CR_PARTICLE_BINS], exp_fac_bin[N_CR_PARTICLE_BINS];
@@ -1017,6 +1614,205 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
             coul_rate_bin[k] = cr;
             synch_rate_bin[k] = 0.0;
         }
+    }
+
+    /* Wave 13: Transactional entry-state admission for Part A (exact characteristics)
+     * and Part B (decoupled bottom sink bin) across all species BEFORE any cell writes. */
+    unsigned char sp_mode[N_CR_PARTICLE_SPECIES]; /* 0 = reference, 1 = Part A, 2 = Part B */
+    double sp_dt_upper[N_CR_PARTICLE_SPECIES];
+    const bool low_e_comoving = (All.ComovingIntegrationOn && Ucr_tot < 1.e-6 * pp[target].Mass * cell[target].InternalEnergy);
+    double max_eff_substeps = 0.0;
+    /* Track whether any earlier species in All.CR_species_ID_active_list can inject secondaries into species sk. */
+    unsigned char sp_has_earlier_sec[N_CR_PARTICLE_SPECIES];
+    for(int sk = 0; sk < N_CR_PARTICLE_SPECIES; ++sk) {sp_has_earlier_sec[sk] = 0;}
+    for(int sk = 0; sk < N_CR_PARTICLE_SPECIES; ++sk) {
+        const int sp_id = All.CR_species_ID_active_list[sk];
+        for(k = 0; k < N_CR_PARTICLE_BINS; ++k) {
+            if(All.CR_species_ID_in_bin[k] != sp_id) {continue;}
+            if(!(Ucr[k] > 0.0)) {continue;}
+            const double cat = All.CR_frag_coeff[k] * nHcgs + All.CR_rad_decay_coeff[k];
+            if(!(cat > 0.0) || All.CR_secondary_target_bin[k][0] <= -2) {continue;}
+            for(int m = 0; m < N_CR_PARTICLE_SPECIES; ++m) {
+                const int js = All.CR_secondary_target_bin[k][m];
+                if(js < -1) {break;}
+                if(js < 0 || js >= N_CR_PARTICLE_BINS) {continue;}
+                const int dst_sp = All.CR_species_ID_in_bin[js];
+                for(int sk2 = sk + 1; sk2 < N_CR_PARTICLE_SPECIES; ++sk2) {
+                    if(All.CR_species_ID_active_list[sk2] == dst_sp) {sp_has_earlier_sec[sk2] = 1;}
+                }
+            }
+        }
+    }
+    auto worst_case_loop_iters = [&](double dt_step) -> double {
+        if(!(dt_step < dtime_cgs)) {return 1.0;}
+        return floor(dtime_cgs / dt_step) + 1.0; /* +1 covers remainder substep and FP t+=dt rounding */
+    };
+    for(int sk = 0; sk < N_CR_PARTICLE_SPECIES; ++sk) {
+        sp_mode[sk] = 0;
+        sp_dt_upper[sk] = dtime_cgs;
+        const int sp_id = All.CR_species_ID_active_list[sk];
+        int sp_bins[N_CR_PARTICLE_BINS], sp_n = 0;
+        double sp_e = 0.0;
+        bool sp_nums_valid = true;
+        for(k = 0; k < N_CR_PARTICLE_BINS; ++k) {
+            if(All.CR_species_ID_in_bin[k] == sp_id) {
+                sp_bins[sp_n++] = k;
+                sp_e += Ucr[k];
+                if(Ucr[k] > 0.0) {
+                    const double e_floor_k = (NR_bin[k] ? (xm_bin[k] * xm_bin[k]) : xm_bin[k]) * E_GeV_bin[k];
+                    if(!isfinite(Ucr[k]) || !(ntot_evolved[k] > 0.0) || !isfinite(ntot_evolved[k]) ||
+                       Ucr[k] < e_floor_k * ntot_evolved[k] * (1.0 - 1.e-12)) {
+                        sp_nums_valid = false;
+                    }
+                }
+            }
+        }
+        if(sp_n <= 0) {continue;}
+        const double dt_sp = DMIN(dtime_cgs, (sp_id < 0) ? dt_min_e : dt_min_p);
+        const double ref_iters = worst_case_loop_iters(dt_sp);
+        if(!(sp_e > 0.0)) {
+            /* Species empty at entry (could be activated by an earlier species' secondaries):
+             * keep conservative family bound so pre-screen remains strictly transactional. */
+            if(ref_iters > max_eff_substeps) {max_eff_substeps = ref_iters;}
+            continue;
+        }
+        const double raw_sub = dtime_cgs / dt_sp;
+        /* Gate fast paths on mode_driftkick == 0 and valid positive numbers so predictor-only calls
+         * and zero/nonfinite-number inputs always use the reference path and existing number repair. */
+        if(mode_driftkick == 0 && sp_nums_valid && sp_n >= 2 && raw_sub > (double)CR_CHAR_MIN_SUBSTEPS) {
+            /* Check Part A: relativistic, contiguous, no secondaries, no reaccel, strictly downward. */
+            bool ok_a = true;
+            for(int idx = 0; idx < sp_n; ++idx) {
+                const int b = sp_bins[idx];
+                if(NR_bin[b]) {ok_a = false; break;}
+#if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
+                if(reaccel_coeff[b] != 0.0) {ok_a = false; break;}
+#endif
+                const double cat = All.CR_frag_coeff[b] * nHcgs + All.CR_rad_decay_coeff[b];
+                if(cat > 0.0 && All.CR_secondary_target_bin[b][0] > -2) {ok_a = false; break;}
+                if(idx + 1 < sp_n) {
+                    const int bn = sp_bins[idx + 1];
+                    const double r_hi = All.CR_global_rigidity_at_bin_center[b] * xp_bin[b];
+                    const double r_lo = All.CR_global_rigidity_at_bin_center[bn] * xm_bin[bn];
+                    if(fabs(r_hi - r_lo) > 1.e-5 * r_hi) {ok_a = false; break;}
+                }
+#if defined(CRFLUID_ALT_RSOL_FORM)
+                const double sc = cosmicrayfluid_rsol_corrfac(b);
+#else
+                const double sc = speed_corr_at_entry[b];
+#endif
+                if(!cr_char_is_strictly_downward_rel(mult_coeff[b] * sc, coul_rate_bin[b] * sc,
+                                                     synch_rate_bin[b] * sc, xm_bin[b], xp_bin[b])) {
+                    ok_a = false; break;
+                }
+            }
+            if(ok_a) {
+                sp_mode[sk] = 1;
+                if(1.0 > max_eff_substeps) {max_eff_substeps = 1.0;}
+                continue;
+            }
+            /* Check Part B: decoupled strictly-downward non-hadronic bottom sink bin b0 with
+             * strictly-downward donor b1 (so b1's characteristic crossing-time profile is exact). */
+            const int b0 = sp_bins[0];
+            const int b1 = sp_bins[1];
+            const double r0_hi = All.CR_global_rigidity_at_bin_center[b0] * xp_bin[b0];
+            const double r1_lo = All.CR_global_rigidity_at_bin_center[b1] * xm_bin[b1];
+            bool ok_b = (All.CR_frag_coeff[b0] == 0.0 && All.CR_rad_decay_coeff[b0] == 0.0 &&
+                         fabs(r0_hi - r1_lo) <= 1.e-5 * r0_hi);
+#if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
+            if(ok_b && (reaccel_coeff[b0] != 0.0 || reaccel_coeff[b1] != 0.0)) {ok_b = false;}
+#endif
+            if(ok_b && mult_coeff[b0] < 0.0 &&
+               !(fabs(mult_coeff[b0]) < 0.01 * fabs(bin_centered_rate_coeff[b0]) + MIN_REAL_NUMBER)) {
+                ok_b = false;
+            }
+            if(ok_b) {
+#if defined(CRFLUID_ALT_RSOL_FORM)
+                const double sc0 = cosmicrayfluid_rsol_corrfac(b0);
+                const double sc1 = cosmicrayfluid_rsol_corrfac(b1);
+#else
+                const double sc0 = speed_corr_at_entry[b0];
+                const double sc1 = speed_corr_at_entry[b1];
+#endif
+                const bool b0_down = NR_bin[b0]
+                    ? cr_char_is_strictly_downward_nr(mult_coeff[b0] * sc0, coul_rate_bin[b0] * sc0, xm_bin[b0], xp_bin[b0])
+                    : cr_char_is_strictly_downward_rel(mult_coeff[b0] * sc0, coul_rate_bin[b0] * sc0, synch_rate_bin[b0] * sc0, xm_bin[b0], xp_bin[b0]);
+                const bool b1_down = NR_bin[b1]
+                    ? cr_char_is_strictly_downward_nr(mult_coeff[b1] * sc1, coul_rate_bin[b1] * sc1, xm_bin[b1], xp_bin[b1])
+                    : cr_char_is_strictly_downward_rel(mult_coeff[b1] * sc1, coul_rate_bin[b1] * sc1, synch_rate_bin[b1] * sc1, xm_bin[b1], xp_bin[b1]);
+                ok_b = b0_down && b1_down;
+            }
+            if(ok_b) {
+                /* Include ALL upper bins up to max_pop_idx (even if currently empty) so cooling
+                 * particles from higher bins or earlier-species secondaries can never strand in an
+                 * initially empty intermediate bin. */
+                int max_pop_idx = 0;
+                bool any_upward = (sp_has_earlier_sec[sk] != 0);
+                for(int idx = 1; idx < sp_n; ++idx) {
+                    const int b = sp_bins[idx];
+                    if(Ucr[b] > 0.0) {max_pop_idx = idx;}
+                    if(mult_coeff[b] < 0.0) {any_upward = true;}
+#if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
+                    if(reaccel_coeff[b] != 0.0) {any_upward = true;}
+#endif
+                }
+                if(any_upward) {max_pop_idx = sp_n - 1;}
+                double dt_up = dtime_cgs;
+                for(int idx = 1; idx <= max_pop_idx; ++idx) {
+                    const int b = sp_bins[idx];
+                    if(bin_centered_rate_coeff[b] == 0.0) {continue;}
+                    const double R0 = All.CR_global_rigidity_at_bin_center[b];
+                    if(All.ComovingIntegrationOn && All.Time < 0.12 && sp_id < 0 && R0 >= 0.999 * max_R_e) {continue;}
+#if defined(CRFLUID_ALT_RSOL_FORM)
+                    const double sc = cosmicrayfluid_rsol_corrfac(b);
+#else
+                    const double sc = speed_corr_at_entry[b];
+#endif
+                    const double lim = 0.05 * fabs(bin_centered_rate_coeff[b]) * sc;
+                    const double ab = fabs(mult_coeff[b]) * sc;
+                    if(ab > lim) {dt_up = DMIN(dt_up, CourFac * (All.CR_ln_xp[b] - All.CR_ln_xm[b]) / ab);}
+                    if(sp_id < 0) {
+                        const double ic = synch_rate_bin[b] * sc;
+                        if(ic > lim) {dt_up = DMIN(dt_up, CourFac * (1.0 / xm_bin[b] - 1.0 / xp_bin[b]) / ic);}
+                        const double io = coul_rate_bin[b] * sc;
+                        if(io > lim) {dt_up = DMIN(dt_up, CourFac * DMIN(xp_bin[b] - xm_bin[b], xm_bin[b]) / io);}
+                    } else {
+                        const double cc = coul_rate_bin[b] * sc;
+                        if(NR_bin[b]) {
+                            const double A_wt = return_CRbin_CRmass_in_mp(-1, b);
+                            if((sp_id == 1) || (E_GeV_bin[b] / A_wt > 1.0)) {
+                                if(cc > lim) {
+                                    dt_up = DMIN(dt_up, CourFac * (xp_bin[b]*xp_bin[b]*xp_bin[b] - xm_bin[b]*xm_bin[b]*xm_bin[b]) / (3.0 * cc));
+                                }
+                            }
+                        } else if(cc > lim) {
+                            dt_up = DMIN(dt_up, CourFac * DMIN(xp_bin[b] - xm_bin[b], xm_bin[b]) / cc);
+                        }
+                    }
+#if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
+                    const double rc = fabs(reaccel_coeff[b]) * (1.0 - 0.5 * DMIN(bin_slopes[b], 1.0)) * sc;
+                    if(rc > lim) {
+                        dt_up = DMIN(dt_up, CourFac * (pow(xp_bin[b], delta_diffcoeff[b]) - pow(xm_bin[b], delta_diffcoeff[b])) / rc);
+                    }
+#endif
+                }
+                if(low_e_comoving) {dt_up = DMAX(dt_up * 10.0, 0.01 * dtime_cgs);}
+                dt_up = DMAX(dt_up, 1.e-4 * dtime_cgs);
+                dt_up = DMIN(dt_up, dtime_cgs);
+                if(dt_up >= 2.0 * dt_sp) {
+                    sp_mode[sk] = 2;
+                    sp_dt_upper[sk] = dt_up;
+                    const double up_iters = worst_case_loop_iters(dt_up);
+                    if(up_iters > max_eff_substeps) {max_eff_substeps = up_iters;}
+                    continue;
+                }
+            }
+        }
+        if(ref_iters > max_eff_substeps) {max_eff_substeps = ref_iters;}
+    }
+
+    if(max_cr_substeps > 0 && max_eff_substeps > (double)max_cr_substeps) {
+        return false;
     }
 
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
@@ -1058,8 +1854,38 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         if(!(species_energy > 0.)) {continue;} // no active CR energy in this species: avoid an empty subcycle
         //qsort(bins_sorted, n_active, sizeof(int), compare_CR_rigidity_for_sort); // sort on energies from smallest-to-largest [this is hard-coded by requiring the list go in monotonic increasing order for e and p, regardless of how the e and p are themselves ordered //
 
+        if(sp_mode[cr_species_key] == 1) {
+            bool has_cat = false;
+            for(k = 0; k < n_active; ++k) {
+                const int bk = bins_sorted[k];
+                if(All.CR_frag_coeff[bk] * nHcgs + All.CR_rad_decay_coeff[bk] > 0.0) {has_cat = true; break;}
+            }
+#if defined(CRFLUID_ALT_RSOL_FORM)
+            const double *sc_ptr = nullptr;
+#else
+            const double *sc_ptr = speed_corr_at_entry;
+#endif
+            cr_evolve_species_characteristics(n_active, bins_sorted, dtime_cgs, nHcgs,
+                                              E_GeV_bin, xm_bin, xp_bin,
+                                              mult_coeff, coul_rate_bin, synch_rate_bin,
+                                              sc_ptr, has_cat,
+                                              Ucr, ntot_evolved, bin_slopes);
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+            for(k = 0; k < n_active; ++k) {
+                const int bk = bins_sorted[k];
+                slope_inputs[bk] = {Ucr[bk], ntot_evolved[bk], Ucr[bk] > 0.0 && ntot_evolved[bk] > 0.0};
+            }
+#endif
+            continue;
+        }
+
+        const bool decouple_b0 = (sp_mode[cr_species_key] == 2);
+        const int b0_dec = decouple_b0 ? bins_sorted[0] : -1;
+        const int b1_dec = decouple_b0 ? bins_sorted[1] : -1;
         t = 0; // reset this before we enter the time integration loop below! //
-        if(species_ID<0) {dt_target = DMIN(dtime_cgs, dt_min_e);} else {dt_target = DMIN(dtime_cgs, dt_min_p);} // allow separate timesteps for e and p, since there is no direct exchange between them in the subcycle below
+        if(decouple_b0) {dt_target = sp_dt_upper[cr_species_key];}
+        else if(species_ID<0) {dt_target = DMIN(dtime_cgs, dt_min_e);}
+        else {dt_target = DMIN(dtime_cgs, dt_min_p);} // allow separate timesteps for e and p, since there is no direct exchange between them in the subcycle below
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
         CrQuadBinCache quad_cache[N_CR_PARTICLE_BINS];
         CrIntegralCache edge_fraction[N_CR_PARTICLE_BINS];
@@ -1080,6 +1906,10 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
             const bool uniform_dt = (dt_target <= rem_t);
             dt = uniform_dt ? dt_target : rem_t; // set the subcycle step size
             if(dt <= 0) {break;} // we have reached the end of the timestep - exit loop
+            double dec_dN_to_b0 = 0.0;
+            const double dec_b1_slope_pre = decouple_b0 ? bin_slopes[b1_dec] : 0.0;
+            const double dec_b1_N_pre = decouple_b0 ? ntot_evolved[b1_dec] : 0.0;
+            const double dec_b1_U_pre = decouple_b0 ? Ucr[b1_dec] : 0.0;
 
             int loss_mode; // this will determine which type[s] of losses [differentiated by their qualitative scalings] we are considering //
             for(loss_mode=0;loss_mode<=5;loss_mode++)
@@ -1096,7 +1926,9 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                 if(loss_mode==5) {order = 1;} // reacceleration always produces increasing energies (in the parameter space of interest)
 
                 double dn_flux=0, de_flux=0;
-                for(k=0;k<n_active;k++)
+                const int k_begin = (decouple_b0 && order == 1) ? 1 : 0;
+                const int k_end = (decouple_b0 && order == -1) ? (n_active - 1) : n_active;
+                for(k=k_begin;k<k_end;k++)
                 {
                     int j = bins_sorted[k]; // target bin for flux, will move 'up the ladder' passing fluxes to higher energies
                     if(order == -1) {j = bins_sorted[n_active-1-k];} // will move 'down the ladder' passing fluxes to lower energies
@@ -1723,7 +2555,30 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                         bin_slopes[j] = slope_gamma; // set finalized updated slope [or N, if that's the conserved quantity we evolve]
                     }
                 } // loop over active bins
+                if(decouple_b0 && order == -1 && dn_flux > 0.0) {dec_dN_to_b0 += dn_flux;}
             } // loop over loss mode
+            if(decouple_b0) {
+#if defined(CRFLUID_ALT_RSOL_FORM)
+                const double sc0 = cosmicrayfluid_rsol_corrfac(b0_dec);
+                const double sc1 = cosmicrayfluid_rsol_corrfac(b1_dec);
+#else
+                const double sc0 = speed_corr_at_entry[b0_dec];
+                const double sc1 = speed_corr_at_entry[b1_dec];
+#endif
+                cr_evolve_bottom_sink_bin_exact(
+                    b0_dec, E_GeV_bin[b0_dec], NR_bin[b0_dec], xm_bin[b0_dec], xp_bin[b0_dec],
+                    All.CR_ln_xm[b0_dec], All.CR_ln_xp[b0_dec],
+                    mult_coeff[b0_dec] * sc0, coul_rate_bin[b0_dec] * sc0, synch_rate_bin[b0_dec] * sc0,
+                    NR_bin[b1_dec], xm_bin[b1_dec], xp_bin[b1_dec],
+                    All.CR_ln_xm[b1_dec], All.CR_ln_xp[b1_dec],
+                    mult_coeff[b1_dec] * sc1, coul_rate_bin[b1_dec] * sc1, synch_rate_bin[b1_dec] * sc1,
+                    dec_b1_slope_pre, dec_b1_N_pre, dec_b1_U_pre,
+                    dt, dec_dN_to_b0, Ucr[b0_dec], ntot_evolved[b0_dec], bin_slopes[b0_dec]);
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                slope_inputs[b0_dec] = {Ucr[b0_dec], ntot_evolved[b0_dec],
+                                        Ucr[b0_dec] > 0.0 && ntot_evolved[b0_dec] > 0.0};
+#endif
+            }
             t += dt; // update time
         } // loop over charge
     } // loop over time

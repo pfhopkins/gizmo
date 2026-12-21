@@ -1315,6 +1315,7 @@ INCL    += 	declarations/allvars.h \
 			system/myqsort.h \
 			mesh/kernel.h \
 			eos/eos.h \
+			eos/cosmic_ray_fluid/cosmic_ray_functions.h \
 			sinks/sink.h \
 			structure/fof.h \
 			structure/subfind/subfind.h \
