@@ -395,12 +395,26 @@ static inline bool project_collective_conservation_core(
     const double M_mem = glob_p[0];
     if(!(M_mem > 0.0)) {return true;}
 
-    /* Step A: Collective linear momentum closure P_1 == P_0 + p_rec_target */
+    /* Step A: Collective linear momentum closure P_1 == P_0 + p_rec_target, plus exact member COMs X_mem0, X_mem1 */
+    double loc_x[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, glob_x[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    for(int k = 0; k < n_local; k++) {
+        const double m = m_arr[k];
+        for(int d = 0; d < 3; d++) {
+            loc_x[0 + d] += m * x0[k][d];
+            loc_x[3 + d] += m * x1[k][d];
+        }
+    }
+    MPI_Allreduce(loc_x, glob_x, 6, MPI_DOUBLE, MPI_SUM, comm);
+    const double X_mem0[3] = {glob_x[0] / M_mem, glob_x[1] / M_mem, glob_x[2] / M_mem};
+    const double X_mem1[3] = {glob_x[3] / M_mem, glob_x[4] / M_mem, glob_x[5] / M_mem};
+    const double V_mem0[3] = {glob_p[1] / M_mem, glob_p[2] / M_mem, glob_p[3] / M_mem};
+
     const double P_tgt[3] = {
         glob_p[1] + p_rec_target[0],
         glob_p[2] + p_rec_target[1],
         glob_p[3] + p_rec_target[2]
     };
+    const double V_c1[3] = {P_tgt[0] / M_mem, P_tgt[1] / M_mem, P_tgt[2] / M_mem};
     const double dv_com[3] = {
         (P_tgt[0] - glob_p[4]) / M_mem,
         (P_tgt[1] - glob_p[5]) / M_mem,
@@ -409,17 +423,18 @@ static inline bool project_collective_conservation_core(
     for(int k = 0; k < n_local; k++) {
         for(int d = 0; d < 3; d++) {v1[k][d] += dv_com[d];}
     }
+    (void)x_c0; (void)v_c0; (void)x_c1;
 
     /* Step B: Collective internal L_z closure when axisymmetric (re-zeroing any tiny COM recoil) */
+    double Lz1_after_b = 0.0, Iz1_nonbh = 0.0;
     if(axisym_z) {
-        const double V_c1[3] = {P_tgt[0] / M_mem, P_tgt[1] / M_mem, P_tgt[2] / M_mem};
         double loc_l[3] = {0.0, 0.0, 0.0}; /* Lz0, Lz1, Iz1 */
         for(int k = 0; k < n_local; k++) {
             const double m = m_arr[k];
-            const double rx0 = x0[k][0] - x_c0[0], ry0 = x0[k][1] - x_c0[1];
-            const double vx0 = v0[k][0] - v_c0[0], vy0 = v0[k][1] - v_c0[1];
-            const double rx1 = x1[k][0] - x_c1[0], ry1 = x1[k][1] - x_c1[1];
-            const double vx1 = v1[k][0] - V_c1[0], vy1 = v1[k][1] - V_c1[1];
+            const double rx0 = x0[k][0] - X_mem0[0], ry0 = x0[k][1] - X_mem0[1];
+            const double vx0 = v0[k][0] - V_mem0[0], vy0 = v0[k][1] - V_mem0[1];
+            const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
+            const double vx1 = v1[k][0] - V_c1[0],   vy1 = v1[k][1] - V_c1[1];
             loc_l[0] += m * (rx0 * vy0 - ry0 * vx0);
             loc_l[1] += m * (rx1 * vy1 - ry1 * vx1);
             if(!is_bh[k]) {loc_l[2] += m * (rx1 * rx1 + ry1 * ry1);}
@@ -427,13 +442,15 @@ static inline bool project_collective_conservation_core(
         double glob_l[3] = {0.0, 0.0, 0.0};
         MPI_Allreduce(loc_l, glob_l, 3, MPI_DOUBLE, MPI_SUM, comm);
         const double Lz0 = glob_l[0], Lz1 = glob_l[1], Iz1 = glob_l[2];
+        Iz1_nonbh = Iz1;
+        Lz1_after_b = Lz1;
         if(Iz1 > 1.0e-20 && fabs(Lz0) > 1.0e-20) {
             if(fabs(Lz1 - Lz0) / (fabs(Lz0) + 1.0e-30) > 0.05) {return false;}
             const double d_om = (Lz0 - Lz1) / Iz1;
             double loc_p2[3] = {0.0, 0.0, 0.0}, glob_p2[3] = {0.0, 0.0, 0.0};
             for(int k = 0; k < n_local; k++) {
                 if(!is_bh[k]) {
-                    const double rx1 = x1[k][0] - x_c1[0], ry1 = x1[k][1] - x_c1[1];
+                    const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
                     v1[k][0] += -d_om * ry1;
                     v1[k][1] +=  d_om * rx1;
                 }
@@ -448,11 +465,18 @@ static inline bool project_collective_conservation_core(
             for(int k = 0; k < n_local; k++) {
                 for(int d = 0; d < 3; d++) {v1[k][d] += dv2[d];}
             }
+            Lz1_after_b = Lz0;
         }
     }
 
-    /* Step C: Inertial-frame regional energy closure (T_inert + W_int_grav + U_th == E_0 + Q_cool + e_work_target) */
-    double loc_e[8] = {0.0}; /* T0, W0, U0, T1, W1, U1, Qcool, E_scale */
+    /* Step C: Inertial-frame regional energy closure (T_inert + W_int_grav + U_th == E_0 + Q_cool + e_work_target).
+     * - If |dE_res| fits within 10% of above-floor thermal slack S_tot, close purely in gas thermal energy.
+     * - For supersonic thin disks where U_th << |W_grav| (so a tiny 0.2% mechanical residual exceeds 10% of S_tot),
+     *   first project the mechanical residual along the exact zero-dP, zero-dLz velocity direction
+     *   d_k = (v_tilde_k - beta * (z_hat x r_k)) - w_bar (leaving P, L_z, and cold disk temperature intact!),
+     *   then close any floating-point remainder via floor-constrained project_gas_energy_slack(). */
+    const double u_safe_floor = 1.05 * u_min;
+    double loc_e[9] = {0.0}; /* T0, W0, U0, T1, W1, U1, Qcool, E_scale, S_tot */
     int loc_has_gas = 0;
     for(int k = 0; k < n_local; k++) {
         const double m = m_arr[k];
@@ -467,20 +491,91 @@ static inline bool project_collective_conservation_core(
             loc_e[2] += m * u0[k];
             loc_e[5] += m * u1[k];
             loc_e[6] += m * du_cool[k];
+            if(u1[k] > u_safe_floor) {loc_e[8] += m * (u1[k] - u_safe_floor);}
         }
         loc_e[7] += m * (ke0 + fabs(w0_grav[k]) + (is_gas[k] ? fabs(u0[k]) : 0.0));
     }
-    double glob_e[8] = {0.0};
+    double glob_e[9] = {0.0};
     int glob_has_gas = 0;
-    MPI_Allreduce(loc_e, glob_e, 8, MPI_DOUBLE, MPI_SUM, comm);
+    MPI_Allreduce(loc_e, glob_e, 9, MPI_DOUBLE, MPI_SUM, comm);
     MPI_Allreduce(&loc_has_gas, &glob_has_gas, 1, MPI_INT, MPI_LOR, comm);
     if(!glob_has_gas) {return true;}
 
     const double E0      = glob_e[0] + glob_e[1] + glob_e[2];
     const double E1      = glob_e[3] + glob_e[4] + glob_e[5];
     const double E_tgt   = E0 + glob_e[6] + e_work_target;
-    const double dE_res  = E_tgt - E1;
+    double       dE_res  = E_tgt - E1;
     const double E_scale = glob_e[7] + 1.0e-30;
+    const double S_tot   = glob_e[8];
+    if(fabs(dE_res) / E_scale > 0.02) {return false;}
+
+    if(fabs(dE_res) > 0.10 * S_tot && fabs(dE_res) > 1.0e-30) {
+        double beta_rot = 0.0;
+        if(axisym_z && Iz1_nonbh > 1.0e-20) {
+            double loc_l_nb = 0.0, glob_l_nb = 0.0;
+            for(int k = 0; k < n_local; k++) {
+                if(is_bh[k]) {continue;}
+                const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
+                const double vx1 = v1[k][0] - V_c1[0],   vy1 = v1[k][1] - V_c1[1];
+                loc_l_nb += m_arr[k] * (rx1 * vy1 - ry1 * vx1);
+            }
+            MPI_Allreduce(&loc_l_nb, &glob_l_nb, 1, MPI_DOUBLE, MPI_SUM, comm);
+            beta_rot = glob_l_nb / Iz1_nonbh;
+        }
+        std::vector<double> d_vec((size_t)n_local * 3u, 0.0);
+        double loc_mw[3] = {0.0, 0.0, 0.0}, glob_mw[3] = {0.0, 0.0, 0.0};
+        for(int k = 0; k < n_local; k++) {
+            double wx = 0.0, wy = 0.0, wz = 0.0;
+            if(!is_bh[k]) {
+                wx = v1[k][0] - V_c1[0];
+                wy = v1[k][1] - V_c1[1];
+                wz = v1[k][2] - V_c1[2];
+                if(axisym_z && Iz1_nonbh > 1.0e-20) {
+                    const double rx1 = x1[k][0] - X_mem1[0], ry1 = x1[k][1] - X_mem1[1];
+                    wx -= -beta_rot * ry1;
+                    wy -=  beta_rot * rx1;
+                }
+            }
+            d_vec[3u * (size_t)k + 0u] = wx;
+            d_vec[3u * (size_t)k + 1u] = wy;
+            d_vec[3u * (size_t)k + 2u] = wz;
+            loc_mw[0] += m_arr[k] * wx;
+            loc_mw[1] += m_arr[k] * wy;
+            loc_mw[2] += m_arr[k] * wz;
+        }
+        MPI_Allreduce(loc_mw, glob_mw, 3, MPI_DOUBLE, MPI_SUM, comm);
+        const double w_bar[3] = {glob_mw[0] / M_mem, glob_mw[1] / M_mem, glob_mw[2] / M_mem};
+        double loc_ab[2] = {0.0, 0.0}, glob_ab[2] = {0.0, 0.0};
+        for(int k = 0; k < n_local; k++) {
+            for(int d = 0; d < 3; d++) {
+                d_vec[3u * (size_t)k + (size_t)d] -= w_bar[d];
+            }
+            const double dx = d_vec[3u * (size_t)k + 0u];
+            const double dy = d_vec[3u * (size_t)k + 1u];
+            const double dz = d_vec[3u * (size_t)k + 2u];
+            loc_ab[0] += m_arr[k] * (v1[k][0] * dx + v1[k][1] * dy + v1[k][2] * dz);
+            loc_ab[1] += 0.5 * m_arr[k] * (dx * dx + dy * dy + dz * dz);
+        }
+        MPI_Allreduce(loc_ab, glob_ab, 2, MPI_DOUBLE, MPI_SUM, comm);
+        const double A_q = glob_ab[0], B_q = glob_ab[1];
+        const double disc = A_q * A_q + 4.0 * B_q * dE_res;
+        if(B_q > 1.0e-30 && fabs(A_q) > 1.0e-30 && disc >= 0.0) {
+            const double sgnA = (A_q >= 0.0) ? 1.0 : -1.0;
+            const double eps_q = (2.0 * dE_res) / (A_q + sgnA * sqrt(disc));
+            if(std::isfinite(eps_q) && fabs(eps_q) <= 0.05) {
+                double loc_t1_new = 0.0, glob_t1_new = 0.0;
+                for(int k = 0; k < n_local; k++) {
+                    for(int d = 0; d < 3; d++) {
+                        v1[k][d] += eps_q * d_vec[3u * (size_t)k + (size_t)d];
+                    }
+                    loc_t1_new += 0.5 * m_arr[k] * (v1[k][0]*v1[k][0] + v1[k][1]*v1[k][1] + v1[k][2]*v1[k][2]);
+                }
+                MPI_Allreduce(&loc_t1_new, &glob_t1_new, 1, MPI_DOUBLE, MPI_SUM, comm);
+                dE_res = E_tgt - (glob_t1_new + glob_e[4] + glob_e[5]);
+            }
+        }
+    }
+    (void)Lz1_after_b;
     return project_gas_energy_slack(u1, m_arr, is_gas, n_local, dE_res, u_min, E_scale, comm);
 }
 
@@ -838,6 +933,34 @@ static inline bool self_test_all(MPI_Comm comm)
             if(fabs(gp[0] - (P0_x + dp_ext[0])) > 1.0e-12 ||
                fabs(gp[1] - Lz0_tot) > 1.0e-12 ||
                fabs(gp[2] - (gp[3] + ew)) > 1.0e-12) {ok = 0;}
+
+            /* Supersonic cold thin disk test (U_th << |W_grav|): negative mechanical residual (-0.015)
+             * is 3x larger than total thermal energy (0.005), yet zero-dP/zero-dLz kinetic projection
+             * closes P, L_z, and inertial E to 1e-12 WITHOUT touching thermal floor u_min! */
+            const double m_d[4] = {1.0, 1.0, 1.0, 1.0};
+            const uint8_t g_d[4] = {1u, 1u, 1u, 1u}, bh_d[4] = {0u, 0u, 0u, 0u};
+            const double x0_d[4][3] = {{0.5, 0, 0}, {-0.5, 0, 0}, {2.0, 0, 0}, {-2.0, 0, 0}};
+            const double v0_d[4][3] = {{0, 1.41421356, 0}, {0, -1.41421356, 0}, {0, 0.70710678, 0}, {0, -0.70710678, 0}};
+            const double u0_d[4]    = {0.00125, 0.00125, 0.00125, 0.00125};
+            const double w0_d[4]    = {-2.0, -2.0, -0.5, -0.5};
+            double v1_d[4][3]       = {{0, 1.422, 0}, {0, -1.422, 0}, {0, 0.705, 0}, {0, -0.705, 0}};
+            double u1_d[4]          = {0.00125, 0.00125, 0.00125, 0.00125};
+            const double duc_d[4]   = {0.0, 0.0, 0.0, 0.0};
+            const double z3[3]      = {0.0, 0.0, 0.0};
+            if(!project_collective_conservation_core(
+                   4, m_d, g_d, bh_d, x0_d, v0_d, u0_d, w0_d, x0_d, v1_d, u1_d, w0_d, duc_d,
+                   z3, z3, z3, z3, 0.0, /*axisym_z=*/true, 0.001, comm)) {ok = 0;}
+            double ld[4] = {0, 0, 0, 0}, gd[4] = {0, 0, 0, 0};
+            for(int k = 0; k < 4; k++) {
+                ld[0] += m_d[k] * v1_d[k][0];
+                ld[1] += m_d[k] * (x0_d[k][0] * v1_d[k][1] - x0_d[k][1] * v1_d[k][0]);
+                ld[2] += m_d[k] * (0.5 * (v1_d[k][0]*v1_d[k][0] + v1_d[k][1]*v1_d[k][1]) + w0_d[k] + u1_d[k]);
+                ld[3] += m_d[k] * (0.5 * (v0_d[k][0]*v0_d[k][0] + v0_d[k][1]*v0_d[k][1]) + w0_d[k] + u0_d[k]);
+                if(u1_d[k] < 0.00105) {ok = 0;}
+            }
+            MPI_Allreduce(ld, gd, 4, MPI_DOUBLE, MPI_SUM, comm);
+            const double Lz0_d = (double)n_ranks * (2.0 * 0.5 * 1.41421356 + 2.0 * 2.0 * 0.70710678);
+            if(fabs(gd[0]) > 1.0e-12 || fabs(gd[1] - Lz0_d) > 1.0e-12 || fabs(gd[2] - gd[3]) > 1.0e-12) {ok = 0;}
         }
     }
 
