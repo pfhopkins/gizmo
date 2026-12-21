@@ -8404,6 +8404,19 @@ static void ss_complete_mp_post_rollback_b2(bool was_modeb)
         return;
     }
 
+#if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
+    std::vector<int>    probe_pre_idx;
+    std::vector<double> probe_pre_hk; /* pre-hydro (KernelRadius, ConditionNumber) inputs */
+    if(g_e4_mprb_probe_injected && !g_e4_mprb_probe_done) {
+        for(int idx_p : ActiveParticleList) {
+            if(idx_p < 0 || idx_p >= NumPart || P[idx_p].Type != 0 || P[idx_p].Mass <= 0.0) {continue;}
+            if(ml_superstep_is_kick_suppressed(idx_p, 1)) {continue;}
+            probe_pre_idx.push_back(idx_p);
+            probe_pre_hk.push_back((double)P[idx_p].KernelRadius);
+            probe_pre_hk.push_back((double)CellP[idx_p].ConditionNumber);
+        }
+    }
+#endif
     /* Run source-free hydro refresh WITH exact 3D pairwise Layer-B monitoring (Mode B gravity mask
      * & exterior P[j].GravAccel = a_ext_ext + a_mono remain intact through do_second_halfstep_kick()!). */
     g_ss_ctx.in_recovery_hydro_check = 1;
@@ -8422,15 +8435,14 @@ static void ss_complete_mp_post_rollback_b2(bool was_modeb)
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(g_e4_mprb_probe_injected && !g_e4_mprb_probe_done) {
         /* 1. Independent clean-state full-field hydro parity on active exterior gas cells (P1-3!):
-         *    Record ALL registered hydro fields (KernelRadius, Density, Pressure, ConditionNumber,
-         *    FaceClosureError, HydroAccel[0..2], DtInternalEnergy, MaxSignalVel), zero derived fields
-         *    from a clean reset, rerun source-free hydro, and compare every single field! */
-        std::vector<int> ext_g_idx;
+         *    Record ALL 10 registered hydro fields (KernelRadius, Density, Pressure, ConditionNumber,
+         *    FaceClosureError, HydroAccel[0..2], DtInternalEnergy, MaxSignalVel), restore pre-hydro
+         *    density inputs (KernelRadius, ConditionNumber) and zero all derived hydro outputs from
+         *    a clean reset, rerun source-free hydro, and compare every single field! */
         std::vector<double> ext_g_ref;
-        for(int idx_p : ActiveParticleList) {
-            if(idx_p < 0 || idx_p >= NumPart || P[idx_p].Type != 0 || P[idx_p].Mass <= 0.0) {continue;}
-            if(ml_superstep_is_kick_suppressed(idx_p, 1)) {continue;}
-            ext_g_idx.push_back(idx_p);
+        ext_g_ref.reserve(probe_pre_idx.size() * 10u);
+        for(size_t q = 0; q < probe_pre_idx.size(); q++) {
+            const int idx_p = probe_pre_idx[q];
             ext_g_ref.push_back((double)P[idx_p].KernelRadius);
             ext_g_ref.push_back((double)CellP[idx_p].Density);
             ext_g_ref.push_back((double)CellP[idx_p].Pressure);
@@ -8441,10 +8453,11 @@ static void ss_complete_mp_post_rollback_b2(bool was_modeb)
             ext_g_ref.push_back((double)CellP[idx_p].HydroAccel[2]);
             ext_g_ref.push_back((double)CellP[idx_p].DtInternalEnergy);
             ext_g_ref.push_back((double)CellP[idx_p].MaxSignalVel);
-            /* Zero derived fields so the rerun computes strictly from clean primary state! */
+            /* Restore clean pre-hydro density inputs & zero all derived hydro outputs! */
+            P[idx_p].KernelRadius         = probe_pre_hk[2u * q + 0u];
+            CellP[idx_p].ConditionNumber  = probe_pre_hk[2u * q + 1u];
             CellP[idx_p].Density          = 0;
             CellP[idx_p].Pressure         = 0;
-            CellP[idx_p].ConditionNumber  = 0;
             CellP[idx_p].FaceClosureError = 0;
             CellP[idx_p].HydroAccel[0]    = 0;
             CellP[idx_p].HydroAccel[1]    = 0;
@@ -8458,8 +8471,8 @@ static void ss_complete_mp_post_rollback_b2(bool was_modeb)
         compute_hydro_derived_fields_source_free();
         g_ss_ctx.in_recovery_hydro_check = 0;
         double loc_herr = 0.0;
-        for(size_t q = 0; q < ext_g_idx.size(); q++) {
-            const int i = ext_g_idx[q];
+        for(size_t q = 0; q < probe_pre_idx.size(); q++) {
+            const int i = probe_pre_idx[q];
             const double cur[10] = {
                 (double)P[i].KernelRadius, (double)CellP[i].Density, (double)CellP[i].Pressure,
                 (double)CellP[i].ConditionNumber, (double)CellP[i].FaceClosureError,
