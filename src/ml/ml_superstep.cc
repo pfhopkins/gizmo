@@ -2436,10 +2436,16 @@ static bool ss_eval_gas_thermo_step(const MlSsLiveCtx *c, double u0_raw, double 
     MlSsPot3dShells sh_g = c->mp_state;
     sh_g.nn_nonzero = 0;
     sh_g.any_nonzero = sh_g.mp_has_quad;
+    const double R0 = sqrt(r0_rel[0]*r0_rel[0] + r0_rel[1]*r0_rel[1]);
+    const double R1 = sqrt(r1_rel[0]*r1_rel[0] + r1_rel[1]*r1_rel[1]);
+    const double phi0 = atan2(r0_rel[1], r0_rel[0]);
     for(int m = 0; m < N_COOL; m++) {
         const double f = ((double)m + 0.5) / (double)N_COOL;
-        const double xr = (1.0 - f) * r0_rel[0] + f * r1_rel[0];
-        const double yr = (1.0 - f) * r0_rel[1] + f * r1_rel[1];
+        /* Orbit-annulus radial interpolation: keeps quadrature on the physical orbital annulus
+         * even across multi-orbit super-steps (never cutting through r ~ 0 along a straight chord!). */
+        const double Rm = (1.0 - f) * R0 + f * R1;
+        const double xr = Rm * cos(phi0);
+        const double yr = Rm * sin(phi0);
         const double zr = (1.0 - f) * r0_rel[2] + f * r1_rel[2];
         double phi_g = 0.0, a_g[3] = {0.0, 0.0, 0.0};
         ml_ss_eval_learned_3d_dev(c->open_sp, sh_g, xr, yr, zr, phi_g, a_g);
@@ -2616,13 +2622,47 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         Kokkos::deep_copy(exec, d_in, h_in);
         c->open_sp = sp;
 
-        ml_ss_launch_neural_propose_kernel(
-            exec, d_in, d_out, d_ok, n_local, c->pot_kind, window_dt, r_cut_sp, F_max_p,
-            sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params);
-
-        Kokkos::deep_copy(exec, h_out, d_out);
-        Kokkos::deep_copy(exec, h_ok, d_ok);
-        exec.fence();
+        const bool split_gas_mode1 = (c->window_has_gas && c->gas_pot_valid);
+        if(!split_gas_mode1) {
+            ml_ss_launch_neural_propose_kernel(
+                exec, d_in, d_out, d_ok, n_local, c->pot_kind, window_dt, r_cut_sp, F_max_p,
+                sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params);
+            Kokkos::deep_copy(exec, h_out, d_out);
+            Kokkos::deep_copy(exec, h_ok, d_ok);
+            exec.fence();
+        } else {
+            /* Propagate only non-gas members (e.g. central BH / stars) in Phi_grav;
+             * gas members are propagated ONCE below in Phi_eff_gas! */
+            std::vector<int> ng_slots;
+            for(int k = 0; k < n_local; k++) {
+                if(P[c->member_indices[(size_t)k]].Type != 0) {ng_slots.push_back(k);}
+            }
+            if(!ng_slots.empty()) {
+                const int nn = (int)ng_slots.size();
+                Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> dn_in("ml_ss_ng_in", nn);
+                Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dn_out("ml_ss_ng_out", nn);
+                Kokkos::View<int *, Kokkos::DefaultExecutionSpace> dn_ok("ml_ss_ng_ok", nn);
+                auto hn_in = Kokkos::create_mirror_view(dn_in);
+                auto hn_out = Kokkos::create_mirror_view(dn_out);
+                auto hn_ok = Kokkos::create_mirror_view(dn_ok);
+                for(int q = 0; q < nn; q++) {
+                    const int k = ng_slots[(size_t)q];
+                    for(int j = 0; j < 7; j++) {hn_in(q, j) = h_in(k, j);}
+                }
+                Kokkos::deep_copy(exec, dn_in, hn_in);
+                ml_ss_launch_neural_propose_kernel(
+                    exec, dn_in, dn_out, dn_ok, nn, c->pot_kind, window_dt, r_cut_sp, F_max_p,
+                    sp, sh, lease.arch, lease.dev_params, l_sec.arch, l_sec.dev_params);
+                Kokkos::deep_copy(exec, hn_out, dn_out);
+                Kokkos::deep_copy(exec, hn_ok, dn_ok);
+                exec.fence();
+                for(int q = 0; q < nn; q++) {
+                    const int k = ng_slots[(size_t)q];
+                    for(int j = 0; j < 14; j++) {h_out(k, j) = hn_out(q, j);}
+                    h_ok(k) = hn_ok(q);
+                }
+            }
+        }
 
         /* Stage 4.1 gas effective-potential propagation & Strang-split thermodynamics (when gas present):
          * Gas cells orbit in conservative Phi_eff_gas (gravity + radial/vertical hydrostatic pressure)
@@ -2688,7 +2728,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                             lam = (double)CellP[i].DtInternalEnergy / u0;
                         }
                     }
-                    const double lam_cap = (window_dt > 1.0e-30) ? (1.5 / window_dt) : 0.0;
+                    const double lam_cap = (window_dt > 1.0e-30) ? (0.35 / window_dt) : 0.0;
                     if(lam >  lam_cap) {lam =  lam_cap;}
                     if(lam < -lam_cap) {lam = -lam_cap;}
                     gas_lam_pred[(size_t)k] = lam;
@@ -2897,7 +2937,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             const double u_safe = std::max(dst[k].u0, (double)All.MinEgySpec);
             double lam_cls = (u_safe > 0.0 && std::isfinite((double)CellP[i].DtInternalEnergy))
                            ? ((double)CellP[i].DtInternalEnergy / u_safe) : 0.0;
-            const double lam_cap = (window_dt > 1.0e-30) ? (1.5 / window_dt) : 0.0;
+            const double lam_cap = (window_dt > 1.0e-30) ? (0.35 / window_dt) : 0.0;
             if(lam_cls >  lam_cap) {lam_cls =  lam_cap;}
             if(lam_cls < -lam_cap) {lam_cls = -lam_cap;}
             const double r0_rel[3] = {h_in(k, 0), h_in(k, 1), h_in(k, 2)};
@@ -3817,7 +3857,7 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
         const double u0 = std::max((double)CellP[i].InternalEnergy, (double)All.MinEgySpec);
         double lam = (u0 > 0.0 && std::isfinite((double)CellP[i].DtInternalEnergy))
                    ? ((double)CellP[i].DtInternalEnergy / u0) : 0.0;
-        const double lam_cap = (g_ss_ctx.open_dt_phys > 1.0e-30) ? (1.5 / g_ss_ctx.open_dt_phys) : 10.0;
+        const double lam_cap = (g_ss_ctx.open_dt_phys > 1.0e-30) ? (0.35 / g_ss_ctx.open_dt_phys) : 10.0;
         if(lam >  lam_cap) {lam =  lam_cap;}
         if(lam < -lam_cap) {lam = -lam_cap;}
         loc_s.push_back(std::max(-3.0, std::min(1.0, log(r / std::max(r_cut, 1.0e-6)))));
@@ -4246,6 +4286,18 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         }
     }
 
+    /* Stage 4.1: Fit separate conservative gas effective potential Phi_eff_gas BEFORE training
+     * ss_torus_map & ss_secular_3d so gas-dominated cores train their neural torus & secular
+     * operators directly on the exact Phi_eff_gas they actually orbit in! */
+    if(g_ss_ctx.has_gas_core) {
+        if(!fit_live_gas_effective_potential(comm, ctr_use, a_ctr_use, R_CUT)) {
+            for(int s = 0; s < ML_SS_POT_SHELLS; s++) {(void)ml_engine_release_lease_raw(l_pot[s], fg_exec);}
+            return false;
+        }
+    }
+    const bool use_gas_torus = (g_ss_ctx.has_gas_core && g_ss_ctx.gas_pot_valid);
+    const MlSsMonopoleSpline &sp_tor = use_gas_torus ? g_ss_ctx.open_gas_sp : sp;
+
     /* Step 3: Train `ss_torus_map` (slot 0) on GPU-generated monopole torus probes via Engine 1! */
     const double t_pot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pot0).count();
     const auto t_tor0 = std::chrono::steady_clock::now();
@@ -4259,7 +4311,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         constexpr int N_TOR_PROBES = 1024;
         Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_trecs("ml_ss_trecs", N_TOR_PROBES * 13);
         Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_tval("ml_ss_tval", N_TOR_PROBES);
-        ml_ss_launch_torus_probe_kernel(*fg_exec, d_trecs, d_tval, N_TOR_PROBES, sp);
+        ml_ss_launch_torus_probe_kernel(*fg_exec, d_trecs, d_tval, N_TOR_PROBES, sp_tor);
         auto h_trecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_trecs);
         auto h_tval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_tval);
         fg_exec->fence();
@@ -4330,16 +4382,17 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
         MlModelMeta mm{};
         mm.valid = 1; mm.phi_scale = 1.0; mm.ood_max_norm = 6.0; mm.topology_epoch = topo_epoch;
         for(int d = 0; d < 8; d++) {mm.in_min[d] = -1.5; mm.in_max[d] = 1.5;}
-        if(!mp_has_quad && !pot_nonzero) {
+        const bool sec_has_nonmono = use_gas_torus ? (g_ss_ctx.mp_gas_state.mp_has_quad != 0) : (mp_has_quad || pot_nonzero);
+        if(!sec_has_nonmono) {
             std::vector<double> zsec(op_sec.arch.n_params, 0.0);
             if(!ml_engine_stage_publish_candidate(g_ss_op_secular, 0, tok_sec, pgen_sec, topo_epoch,
                                                   mm, nullptr, zsec.data(), nullptr, nullptr, 0u, 1u)) {
                 stage_sec_ok = 0;
             }
         } else {
-            MlSsPot3dShells sh = g_ss_ctx.mp_state;
+            MlSsPot3dShells sh = use_gas_torus ? g_ss_ctx.mp_gas_state : g_ss_ctx.mp_state;
             sh.arch        = l_pot[0].arch;
-            sh.nn_nonzero  = pot_nonzero;
+            sh.nn_nonzero  = use_gas_torus ? 0 : pot_nonzero;
             sh.any_nonzero = 1;
             for(int s = 0; s < ML_SS_POT_SHELLS; s++) {
                 sh.meta[s]       = l_pot[s].meta;
@@ -4350,7 +4403,7 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
             Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_srecs("ml_ss_srecs", N_SEC_PROBES * 15);
             Kokkos::View<int *, Kokkos::DefaultExecutionSpace> d_sval("ml_ss_sval", N_SEC_PROBES);
             ml_ss_launch_secular_probe_kernel(*fg_exec, d_srecs, d_sval, N_SEC_PROBES,
-                                              sp, sh, l_tor_pre.arch, l_tor_pre.dev_params);
+                                              sp_tor, sh, l_tor_pre.arch, l_tor_pre.dev_params);
             auto h_srecs = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_srecs);
             auto h_sval  = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_sval);
             fg_exec->fence();
@@ -4426,10 +4479,8 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
     MPI_Allreduce(&stage_bun_ok, &bun_all, 1, MPI_INT, MPI_LAND, comm);
     if(!bun_all || ml_engine_collective_publish(comm, topo_epoch) < 1) {return false;}
 
-    /* Stage 4.1: when core contains gas, fit separate conservative Phi_eff_gas (vetoing baroclinic
-     * residual > 0.15) and train Engine 1 ss_mp_thermo_3d on live gas d(ln u)/dt_hydro! */
+    /* Stage 4.1: train Engine 1 ss_mp_thermo_3d on live gas d(ln u)/dt_hydro! */
     if(g_ss_ctx.has_gas_core) {
-        if(!fit_live_gas_effective_potential(comm, ctr_use, a_ctr_use, R_CUT)) {return false;}
         (void)train_live_gas_thermo_operator(comm, topo_epoch, fg_exec, ctr_use,
                                              g_ss_ctx.open_v_com, R_CUT);
     }
