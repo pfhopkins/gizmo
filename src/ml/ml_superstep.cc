@@ -4545,6 +4545,8 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
         double dy = P[i].Pos[1] - ctr[1];
         double dz = P[i].Pos[2] - ctr[2];
         const double r2_orig = dx*dx + dy*dy + dz*dz;
+        /* Never fit the central SMBH against its own zero self-gravity when recoil shifts it > 1e-5 from x_com! */
+        if(glob_has_bh && P[i].Type == 5 && r2_orig < 0.01 * r_cut * r_cut) {continue;}
         if(r2_orig > 1.0e-10 && r2_orig <= r_cut * r_cut) {
             double hx = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
             double hy = (include_hydro_accel && P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
@@ -4624,15 +4626,13 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                 if(r > r_hi_obs) {r_hi_obs = r;}
             }
         }
+        double r_p01 = r_lo_obs;
         if(!rs_all.empty() && r_lo_obs < r_hi_obs && r_lo_obs > 0.0) {
-            if(g_ss_ctx.pot_kind == 0 && !glob_has_bh) {
+            if(g_ss_ctx.pot_kind == 0) {
                 const size_t i01 = std::min(rs_all.size() - 1u, std::max((size_t)0u, rs_all.size() / 100u));
                 std::nth_element(rs_all.begin(), rs_all.begin() + (ptrdiff_t)i01, rs_all.end());
-                const double r_p01 = rs_all[i01];
+                r_p01 = rs_all[i01];
                 r_min = std::max(1.0e-5 * r_cut, std::max(0.5 * eps_soft_phys, 0.85 * r_p01));
-                r_max = std::max(r_min * 4.0, std::max(1.15 * r_hi_obs, 1.05 * r_cut));
-            } else if(g_ss_ctx.pot_kind == 0) {
-                r_min = std::max(1.0e-5 * r_cut, std::max(0.5 * eps_soft_phys, 0.85 * r_lo_obs));
                 r_max = std::max(r_min * 4.0, std::max(1.15 * r_hi_obs, 1.05 * r_cut));
             } else {
                 r_min = std::max(1.0e-5 * r_cut, 0.85 * r_lo_obs);
@@ -4642,16 +4642,30 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
             mp_du = (log(r_max) - log(r_min)) / (double)(ML_SS_MP_KNOTS - 1);
         }
 
-        const double r_inner_cut = (g_ss_ctx.pot_kind != 0) ? 0.012 : std::max(0.012 * r_cut, 8.0 * std::max(r_lo_obs, eps_soft_phys));
+        const double r_inner_cut = (g_ss_ctx.pot_kind != 0) ? 0.012 : std::max(0.012 * r_cut, 8.0 * std::max(r_p01, eps_soft_phys));
+        const double r_core_lo   = (g_ss_ctx.pot_kind == 0) ? std::max(1.0e-10, 1.5 * eps_soft_phys) : 1.0e-10;
         std::vector<double> ir, ig;
-        for(int k = 0; k < n_all; k++) {
-            const double x = all_pa_out[6*k+0], y = all_pa_out[6*k+1], z = all_pa_out[6*k+2];
-            const double ax = all_pa_out[6*k+3], ay = all_pa_out[6*k+4], az = all_pa_out[6*k+5];
-            const double r = sqrt(x*x + y*y + z*z);
-            if(r > 1.0e-10 && r < r_inner_cut) {
-                const double g_rad = -(ax*x + ay*y + az*z) / r;
-                if(g_rad > 0.0) {ir.push_back(r); ig.push_back(g_rad);}
+        for(int pass = 0; pass < 2; pass++) {
+            const double r_lo_use = (pass == 0) ? r_core_lo : 1.0e-10;
+            ir.clear(); ig.clear();
+            for(int k = 0; k < n_all; k++) {
+                const double x = all_pa_out[6*k+0], y = all_pa_out[6*k+1], z = all_pa_out[6*k+2];
+                const double ax = all_pa_out[6*k+3], ay = all_pa_out[6*k+4], az = all_pa_out[6*k+5];
+                const double r = sqrt(x*x + y*y + z*z);
+                if(r > r_lo_use && r < r_inner_cut) {
+                    const double g_rad = -(ax*x + ay*y + az*z) / r;
+                    if(g_rad > 0.0) {ir.push_back(r); ig.push_back(g_rad);}
+                }
             }
+            if(ir.size() >= 16u || r_lo_use <= 1.0e-10) {break;}
+        }
+        double g2_floor_core = 1.0e-30;
+        if(g_ss_ctx.pot_kind == 0 && !ig.empty()) {
+            std::vector<double> g2v(ig.size(), 0.0);
+            for(size_t j = 0; j < ig.size(); j++) {g2v[j] = ig[j] * ig[j];}
+            const size_t imid = g2v.size() / 2u;
+            std::nth_element(g2v.begin(), g2v.begin() + (ptrdiff_t)imid, g2v.end());
+            g2_floor_core = std::max(1.0e-30, 0.02 * g2v[imid]);
         }
         auto eval_core_loss = [&](double eps_try, double &M_out) -> double {
             double s11 = 0, s12 = 0, s22 = 0, b1 = 0, b2 = 0;
@@ -4659,7 +4673,8 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
                 const double r = ir[j], g = ig[j];
                 if(!(g > 1.0e-12)) {continue;}
                 const double f1 = r / pow(r*r + eps_try*eps_try, 1.5);
-                const double w  = 1.0 / (g * g);
+                const double g2w = (g * g > g2_floor_core) ? (g * g) : g2_floor_core;
+                const double w  = 1.0 / g2w;
                 s11 += w * f1 * f1; s12 += w * f1; s22 += w;
                 b1  += w * f1 * g;  b2  += w * g;
             }
@@ -4674,8 +4689,8 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
             for(size_t j = 0; j < ir.size(); j++) {
                 const double r = ir[j], g = ig[j];
                 const double pred = M * r / pow(r*r + eps_try*eps_try, 1.5) + cbg;
-                const double rel = (pred - g) / (g + 1.0e-30);
-                loss += rel * rel;
+                const double g2w = (g * g > g2_floor_core) ? (g * g) : g2_floor_core;
+                loss += (pred - g) * (pred - g) / g2w;
             }
             M_out = M;
             return loss;
@@ -4686,7 +4701,7 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
             eps_c = eps_soft_phys;
         } else {
             const double eps_lo_scan = (g_ss_ctx.pot_kind == 0) ? eps_soft_phys : 0.0;
-            const double eps_hi_scan = (g_ss_ctx.pot_kind != 0) ? 5.0e-3 : std::max(5.0e-3 * r_cut, 4.0 * std::max(r_lo_obs, eps_soft_phys));
+            const double eps_hi_scan = (g_ss_ctx.pot_kind != 0) ? 5.0e-3 : std::max(5.0e-3 * r_cut, 4.0 * std::max(r_p01, eps_soft_phys));
             double best_M = 1.0, best_eps = eps_lo_scan;
             double best_loss = eval_core_loss(eps_lo_scan, best_M);
             for(int ie = 0; ie <= 40; ie++) {
@@ -4969,6 +4984,46 @@ static bool fit_live_com_multipole(MPI_Comm comm, const double ctr[3], const dou
     }
     mp_out.mp_hash     = mp_h;
     mp_out.any_nonzero = mp_has_quad;
+
+    /* Fail-closed gravity potential fit quality gate: refuse to publish a violently disrupted
+     * or poorly conditioned live potential (relative RMS > 0.35 -> clean fallback to Native)! */
+    if(g_ss_ctx.pot_kind == 0 && !include_hydro_accel) {
+        int fit_ok = 1;
+        if(ThisTask == 0 && tot_cnt >= 36) {
+            MlSsMonopoleSpline sp_chk{};
+            if(!ml_ss_spline_build_ex(M_c, eps_c, r_min, r_max, phi_res_knots, sp_chk)) {
+                fit_ok = 0;
+            } else {
+                const int n_all = tot_cnt / 6;
+                std::vector<double> a2v((size_t)n_all, 0.0);
+                for(int k = 0; k < n_all; k++) {
+                    const double ax = all_pa_out[6*k+3], ay = all_pa_out[6*k+4], az = all_pa_out[6*k+5];
+                    a2v[(size_t)k] = ax*ax + ay*ay + az*az;
+                }
+                const size_t imid = a2v.size() / 2u;
+                std::nth_element(a2v.begin(), a2v.begin() + (ptrdiff_t)imid, a2v.end());
+                const double a2_fl = std::max(1.0e-30, 0.02 * a2v[imid]);
+                double res_sq = 0.0;
+                for(int k = 0; k < n_all; k++) {
+                    const double x = all_pa_out[6*k+0], y = all_pa_out[6*k+1], z = all_pa_out[6*k+2];
+                    const double ax = all_pa_out[6*k+3], ay = all_pa_out[6*k+4], az = all_pa_out[6*k+5];
+                    double pl = 0.0, al[3] = {0.0, 0.0, 0.0};
+                    ml_ss_eval_learned_3d_dev(sp_chk, mp_out, x, y, z, pl, al);
+                    const double rx = ax - al[0], ry = ay - al[1], rz = az - al[2];
+                    const double a2 = ax*ax + ay*ay + az*az;
+                    res_sq += (rx*rx + ry*ry + rz*rz) / (a2 > a2_fl ? a2 : a2_fl);
+                }
+                const double fit_rms = sqrt(res_sq / (double)n_all);
+                if(!(fit_rms <= 0.35) || !std::isfinite(fit_rms)) {
+                    fit_ok = 0;
+                    printf("ML_SUPERSTEP POT_FIT_VETO rms=%.4f (> 0.35)\n", fit_rms);
+                    fflush(stdout);
+                }
+            }
+        }
+        MPI_Bcast(&fit_ok, 1, MPI_INT, 0, comm);
+        if(!fit_ok) {return false;}
+    }
     return true;
 }
 
