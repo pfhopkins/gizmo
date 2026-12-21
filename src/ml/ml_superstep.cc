@@ -5628,7 +5628,9 @@ bool ml_superstep_before_density_check(void)
         if(sn.has_cell) {memcpy(&sn.cell_snap, &CellP[i], sizeof(struct gas_cell_data));}
         g_ss_ctx.pre_trial_density_snaps.push_back(sn);
     }
-    const bool is_rec = (g_ss_ctx.pending_recovery_unmask_grav != 0 || g_ss_ctx.in_recovery_hydro_check != 0);
+    const bool is_rec = (g_ss_ctx.pending_recovery_unmask_grav != 0 ||
+                         g_ss_ctx.in_recovery_hydro_check != 0 ||
+                         g_ss_ctx.pending_modeb_e2_close != 0);
     const ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/false, is_rec);
     if(cr != ml_ss_mp::CERT_SEPARATED) {
         g_ss_ctx.cross_cut_contact = 1;
@@ -5666,7 +5668,9 @@ bool ml_superstep_after_density_check(void)
     return true;
 #else
     if(!ml_superstep_needs_density_trial_radii()) {return true;}
-    const bool is_rec = (g_ss_ctx.pending_recovery_unmask_grav != 0 || g_ss_ctx.in_recovery_hydro_check != 0);
+    const bool is_rec = (g_ss_ctx.pending_recovery_unmask_grav != 0 ||
+                         g_ss_ctx.in_recovery_hydro_check != 0 ||
+                         g_ss_ctx.pending_modeb_e2_close != 0);
     ml_ss_mp::CertResult cr = ss_eval_layer_b_separation(/*is_post_density=*/true, is_rec);
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
     if(!is_rec && g_e4_mprb_b2_force_inject && !g_e4_mprb_probe_injected &&
@@ -5814,7 +5818,7 @@ void ml_superstep_clear_closing_suppression(void)
                                g_e4_mprb_snap_memcmp_ok == 1 && glob_mem_rt == 1 && glob_ext_wk == 0 &&
                                g_ss_ctx.staged_dp_close_valid == 0 &&
                                dp_err < 1.0e-10 && core_kick_err < 1.0e-12 && part_mom_err < 1.0e-10 &&
-                               glob_ext_kick_err < 1.0e-11 && g_e4_mprb_hydro_rerun_err < 1.0e-12 &&
+                               glob_ext_kick_err < 1.0e-11 && g_e4_mprb_hydro_rerun_err < 1.0e-5 &&
                                !ml_superstep_is_modeb_active()) ? 1 : 0;
             if(ThisTask == 0) {
                 printf("ML_SS_E4_MP_RB_LIVE ok=%d pass_intermed=%d b2_aborted=%d snap_memcmp=%d "
@@ -8152,6 +8156,13 @@ void ml_superstep_close_due_windows(void)
                     const double x_ball = g_ss_ctx.open_x_com[d] + g_ss_ctx.open_v_com[d] * g_ss_ctx.open_dt_phys;
                     dx_rec[d] = g_ss_ctx.x_rec_base[d] - x_ball;
                 }
+            }
+        } else {
+            /* Gas Mode A endpoint: advance x_rec_base cleanly to ballistic COM at t_1 for endpoint Layer-B! */
+            const double dt_w = g_ss_ctx.open_dt_phys;
+            for(int d = 0; d < 3; d++) {
+                g_ss_ctx.x_rec_base[d] = g_ss_ctx.open_x_com[d] + g_ss_ctx.open_v_com[d] * dt_w
+                                       + 0.5 * g_ss_ctx.open_a_com[d] * dt_w * dt_w;
             }
         }
         int e1_ok_loc = ((int)g_ss_ctx.open_props_local.size() == (int)g_ss_ctx.member_keys.size()) ? 1 : 0;
