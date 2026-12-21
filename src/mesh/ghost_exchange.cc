@@ -3355,6 +3355,9 @@ static void gx_walk_export_discover(
             if(outcome == GX_RECEIVER_COMPLETED) {
                 receiver_done_on_device = 1;
                 g_gx_corridor_diag.recv_gpu_ok++;
+                if(gx_device_receiver_last_diag() == GX_RECEIVER_DIAG_UNDRIFT_DEVICE) {
+                    g_gx_corridor_diag.recv_gpu_undrift_dev++;
+                }
             } else if(outcome == GX_RECEIVER_FAILED) {
                 receiver_ok = 0;
             }

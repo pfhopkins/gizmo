@@ -8040,6 +8040,13 @@ static int gx_recv_walk_one(const struct gx_export_envelope_t &env,
  * changes nothing about the result. */
 static const long GX_RECV_BATCH  = 65536;  /* envelopes per walk launch */
 static const int  GX_RECV_STRIDE = 512;    /* per-row scratch slots before a re-walk */
+static const int  GX_RECV_FRONTIER_CAP = 65536; /* pooled BFS frontier entries per ping-pong buffer */
+
+struct GxRecvFrontierItem {
+    int env_idx;
+    int node_no;
+    int stop_no;
+};
 
 /* Persistent grow-only device workspace for gx_device_receiver_walk (eliminates per-call
  * hipMalloc/hipFree across symmetric corridor & oneway receiver discovery; trimmed at reclaim/shutdown). */
@@ -8072,6 +8079,10 @@ struct GxRecvDevicePool {
     size_t                       env_displs_cap = 0;
     int                         *behind_pin    = nullptr;
     size_t                       behind_pin_cap = 0;
+    GxRecvFrontierItem          *frontier_d[2] = {nullptr, nullptr};
+    size_t                       frontier_cap  = 0;
+    uint64_t                    *fast_status_d = nullptr;   /* [0]=anom,[1]=undr,[2]=emit_cnt,[3]=emit_ovf,[4]=f0_cnt,[5]=f1_cnt,[6]=f_used */
+    uint64_t                    *fast_status_pin = nullptr; /* [0..3] pinned readback */
     int                         *send_slots_d[2] = {nullptr, nullptr};
     size_t                       send_slots_cap[2] = {0, 0};
     bool                         send_slots_busy[2] = {false, false};
@@ -8089,6 +8100,8 @@ struct GxRecvDevicePool {
              + pair_cap * (sizeof(int) + 2u * sizeof(uint64_t))
              + resident_keys_cap * sizeof(uint64_t)
              + env_displs_cap * sizeof(int)
+             + 2u * frontier_cap * sizeof(GxRecvFrontierItem)
+             + (fast_status_d ? 8u * sizeof(uint64_t) : 0u)
              + (send_slots_cap[0] + send_slots_cap[1]) * sizeof(int)
              + (subpass_d ? 3u * sizeof(int64_t) : 0u)
              + (flags_d ? 4u * sizeof(int) : 0u);
@@ -8134,7 +8147,7 @@ struct GxRecvDevicePool {
         const bool free_s1 = (send_slots_d[1] && !send_slots_busy[1]);
         if(leaf_d || node_bounds_d || j_to_pool_d || env_d || env_peer_d || scratch_d || counts_d || offsets_d ||
            pairs_d || keys_d || uniq_keys_d || resident_keys_d || subpass_d || env_displs_d || flags_d ||
-           free_s0 || free_s1) {
+           frontier_d[0] || frontier_d[1] || fast_status_d || free_s0 || free_s1) {
             Kokkos::fence("gx_recv_pool_release");
         }
         if(leaf_d)          {gizmo_gpu_free_device_unfenced(leaf_d);          leaf_d = nullptr;}
@@ -8153,11 +8166,58 @@ struct GxRecvDevicePool {
         if(env_displs_d)    {gizmo_gpu_free_device_unfenced(env_displs_d);    env_displs_d = nullptr;}
         if(env_displs_pin)  {gizmo_gpu_free_pinned_host(env_displs_pin);      env_displs_pin = nullptr;}
         if(behind_pin)      {gizmo_gpu_free_pinned_host(behind_pin);          behind_pin = nullptr; behind_pin_cap = 0;}
+        if(frontier_d[0])   {gizmo_gpu_free_device_unfenced(frontier_d[0]);   frontier_d[0] = nullptr;}
+        if(frontier_d[1])   {gizmo_gpu_free_device_unfenced(frontier_d[1]);   frontier_d[1] = nullptr;}
+        frontier_cap = 0;
+        if(fast_status_d)   {gizmo_gpu_free_device_unfenced(fast_status_d);   fast_status_d = nullptr;}
+        if(fast_status_pin) {gizmo_gpu_free_pinned_host(fast_status_pin);     fast_status_pin = nullptr;}
         if(flags_d)         {gizmo_gpu_free_device_unfenced(flags_d);         flags_d = nullptr;}
         if(free_s0)         {gizmo_gpu_free_device_unfenced(send_slots_d[0]); send_slots_d[0] = nullptr; send_slots_cap[0] = 0;}
         if(free_s1)         {gizmo_gpu_free_device_unfenced(send_slots_d[1]); send_slots_d[1] = nullptr; send_slots_cap[1] = 0;}
         leaf_cap = node_cap = j2p_cap = batch_cap = pair_cap = resident_keys_cap = env_displs_cap = 0;
         j2p_epoch = 0; j2p_host_ptr = nullptr; j2p_num_local = 0; j2p_num_pool = 0;
+    }
+
+    bool ensure_fast_status() {
+        struct RecvGrowGuard {
+            bool &flag;
+            explicit RecvGrowGuard(bool &f) : flag(f) {flag = true;}
+            ~RecvGrowGuard() {flag = false;}
+        } grow_guard(growing);
+        if(!fast_status_d) {
+            fast_status_d = (uint64_t *) gizmo_gpu_alloc_device(8u * sizeof(uint64_t), "gx_recv_fast_status");
+            if(!fast_status_d) {return false;}
+        }
+        if(!fast_status_pin) {
+            fast_status_pin = (uint64_t *) gizmo_gpu_alloc_pinned_host(4u * sizeof(uint64_t), "gx_recv_fast_status_pin");
+            if(!fast_status_pin) {return false;}
+        }
+        return true;
+    }
+
+    bool ensure_frontier(size_t need_cap = (size_t)GX_RECV_FRONTIER_CAP) {
+        if(frontier_d[0] && frontier_d[1] && frontier_cap >= need_cap) {return true;}
+        const size_t bytes = 2u * need_cap * sizeof(GxRecvFrontierItem);
+        if(!gizmo_device_has_room(bytes, 0.5)) {return false;}
+        struct RecvGrowGuard {
+            bool &flag;
+            explicit RecvGrowGuard(bool &f) : flag(f) {flag = true;}
+            ~RecvGrowGuard() {flag = false;}
+        } grow_guard(growing);
+        if(frontier_d[0] || frontier_d[1]) {
+            Kokkos::fence("gx_recv_frontier_grow");
+            if(frontier_d[0]) {gizmo_gpu_free_device_unfenced(frontier_d[0]); frontier_d[0] = nullptr;}
+            if(frontier_d[1]) {gizmo_gpu_free_device_unfenced(frontier_d[1]); frontier_d[1] = nullptr;}
+            frontier_cap = 0;
+        }
+        frontier_d[0] = (GxRecvFrontierItem *) gizmo_gpu_alloc_device(need_cap * sizeof(GxRecvFrontierItem), "gx_recv_frontier0");
+        frontier_d[1] = frontier_d[0] ? (GxRecvFrontierItem *) gizmo_gpu_alloc_device(need_cap * sizeof(GxRecvFrontierItem), "gx_recv_frontier1") : nullptr;
+        if(!frontier_d[1]) {
+            if(frontier_d[0]) {gizmo_gpu_free_device_unfenced(frontier_d[0]); frontier_d[0] = nullptr;}
+            return false;
+        }
+        frontier_cap = need_cap;
+        return true;
     }
 
     bool ensure_resident(size_t need_rkeys, size_t need_tasks) {
@@ -9249,6 +9309,247 @@ static uint64_t gx_recv_owner_key(int peer, int slot)
     return ((uint64_t)(uint32_t)peer << 32) | (uint32_t)slot;
 }
 
+/* Single-pass direct-accept leaf evaluator for resident lazy-SoA symmetric receiver walks (OTH-06).
+ * Evaluates BOTH the coarse reference discovery predicate (NEAREST_XYZ + reach_with_slack) AND the
+ * exact gx_pair_accept_wrap_and_test predicate on the same loaded leaf (zero second leaf read,
+ * reusing the exact same distance/wrap helpers as the 2-pass reference path). Undrifted candidates
+ * are captured into behind_pairs/behind_ids_u64 so they are drifted on-device and accepted in parallel
+ * without discarding or repeating the tree walk. */
+KOKKOS_INLINE_FUNCTION
+static void gx_recv_visit_direct_accept(int env_idx, int j, const struct gx_export_envelope_t &e, int peer, int me,
+                                        unsigned int supply_mask, int smode, const GxRecvLazySoa &lazy,
+                                        uint64_t *resident_keys, uint64_t emit_cap,
+                                        uint64_t *behind_pairs, uint64_t *behind_ids_u64, uint64_t behind_cap,
+                                        uint64_t *fast_status)
+{
+    if(Kokkos::atomic_load(&fast_status[3]) != 0) {return;}
+    const struct gx_recv_leaf_t lf = lazy.get_leaf(j, supply_mask);
+    if(lf.type < 0 || !(supply_mask & (1u << lf.type))) {return;}
+    const double reach = (lf.h > e.h) ? lf.h : e.h;
+    if(lf.motion == PARTICLE_MOTION_CURRENT) {
+        const double q[3] = {e.pos[0], e.pos[1], e.pos[2]};
+        const double reach_with_slack = reach + motion_envelope_test_slack(lf.pos, q, reach);
+        double dx = lf.pos[0] - e.pos[0], dy = lf.pos[1] - e.pos[1], dz = lf.pos[2] - e.pos[2];
+        NEAREST_XYZ(dx, dy, dz, 1);
+        if(dx*dx + dy*dy + dz*dz < reach_with_slack * reach_with_slack) {
+            if(peer >= 0 && peer != me
+               && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
+                                               e.h, lf.h, smode)) {
+                const uint64_t pos = Kokkos::atomic_fetch_add(&fast_status[2], (uint64_t)1);
+                if(pos < emit_cap) {
+                    resident_keys[pos] = gx_recv_owner_key(peer, j);
+                } else {
+                    Kokkos::atomic_store(&fast_status[3], (uint64_t)1);
+                }
+            }
+        }
+    } else {
+        int keep = 1;
+        if(lf.motion != PARTICLE_MOTION_UNBOUNDED) {
+            const double q[3] = {e.pos[0], e.pos[1], e.pos[2]};
+            const double hw = lf.half_width + motion_envelope_test_slack(lf.pos, q, reach);
+            keep = gx_boxpair_overlap_wrap_and_test(lf.pos[0] - e.pos[0], lf.pos[1] - e.pos[1], lf.pos[2] - e.pos[2],
+                                                    hw, hw, hw, reach, reach * reach);
+        }
+        if(keep && peer >= 0 && peer != me) {
+            const uint64_t bpos = Kokkos::atomic_fetch_add(&fast_status[1], (uint64_t)1);
+            if(bpos < behind_cap) {
+                behind_pairs[bpos] = ((uint64_t)(uint32_t)env_idx << 32) | (uint32_t)j;
+                behind_ids_u64[bpos] = (uint64_t)(uint32_t)j;
+            } else {
+                Kokkos::atomic_store(&fast_status[3], (uint64_t)1);
+            }
+        }
+    }
+}
+
+/* Bounded subtree DFS walker for single-pass direct-accept receiver discovery (OTH-06).
+ * Walks from tree.node_nextnode[parent_no - node_base] until `no < 0`, `no == stop_no`, or a
+ * BITFLAG_TOPLEVEL marker (`stop_no == -2` for top-level start nodes; `stop_no == sibling[kn]`
+ * for split non-toplevel subtrees). Mirrors gx_recv_walk_symmetric index checks exactly. */
+KOKKOS_INLINE_FUNCTION
+static void gx_recv_walk_subtree_direct(int env_idx, int parent_no, int stop_no,
+                                        const struct gx_export_envelope_t *env_v, const int *peer_v, int me,
+                                        const GxDeviceTreeView &tree, unsigned int supply_mask, int smode,
+                                        int n_local_nodes, int n_topleaves, double j_reach_scale,
+                                        const GxRecvLazySoa &lazy, uint64_t *resident_keys, uint64_t emit_cap,
+                                        uint64_t *behind_pairs, uint64_t *behind_ids_u64, uint64_t behind_cap,
+                                        uint64_t *fast_status)
+{
+    const struct gx_export_envelope_t &e = env_v[env_idx];
+    const int peer = peer_v[env_idx];
+    integertime last_node_ti = lazy.ti_now;
+    double last_dt_widen = 0.0;
+    int no = tree.node_nextnode[parent_no - tree.node_base];
+    while(no >= 0 && no != stop_no) {
+        if(no < tree.particle_slots) {
+            if(no < tree.local_particle_slots) {
+                gx_recv_visit_direct_accept(env_idx, no, e, peer, me, supply_mask, smode, lazy,
+                                            resident_keys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fast_status);
+            }
+            no = tree.nextnode_aux[no];
+            continue;
+        }
+        if(no >= tree.pseudo_start && no - tree.pseudo_start < n_topleaves) {
+            no = tree.nextnode_aux[tree.particle_slots + (no - tree.pseudo_start)];
+            continue;
+        }
+        const int kn = no - tree.node_base;
+        if(kn < 0 || kn >= n_local_nodes) {
+            Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+            return;
+        }
+        const unsigned int bits = tree.node_bitflags[kn];
+        if(bits & (1u << BITFLAG_TOPLEVEL)) {break;}
+        const int sibling = tree.node_sibling[kn];
+        if(supply_mask && tree.type_mask_trusted && !(NODE_TYPE_PRESENCE(bits) & supply_mask)) {
+            no = sibling;
+            continue;
+        }
+        const GxRecvNodeBounds bounds = lazy.np_soa.get_cached(kn, last_node_ti, last_dt_widen);
+        if(bounds.hmax < 0) {
+            Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+            return;
+        }
+        const double node_h = (double)bounds.hmax * j_reach_scale;
+        const double reach = (node_h > e.h) ? node_h : e.h;
+        const double hw = 0.5 * (double)bounds.len;
+        const Vec3<MyFloat> &center = tree.node_center[kn];
+        const int child = tree.node_nextnode[kn];
+        const bool foreign_child = child >= tree.foreign_base && child < tree.pseudo_start;
+        const int do_open = gx_extended_overlap_wrap_and_test((double)center[0] - e.pos[0],
+                               (double)center[1] - e.pos[1], (double)center[2] - e.pos[2], hw, hw, hw, reach);
+        no = (do_open && !foreign_child) ? child : sibling;
+    }
+}
+
+/* Expand direct children of an already-opened node `parent_no` (bounded by `stop_no`) into
+ * `out_frontier`. Direct particle leaves are visited inline; open non-empty local internal children
+ * are pushed to `out_frontier` (or walked serially in-place on frontier saturation, zero drops).
+ * When `expand_grandchildren` is true, each open internal child is expanded one extra level into
+ * `out_frontier` so sparse tiny-nb steps saturate all GPU CUs without extra launches. */
+KOKKOS_INLINE_FUNCTION
+static void gx_recv_expand_node_direct(int env_idx, int parent_no, int stop_no, bool expand_grandchildren,
+                                       const struct gx_export_envelope_t *env_v, const int *peer_v, int me,
+                                       const GxDeviceTreeView &tree, unsigned int supply_mask, int smode,
+                                       int n_local_nodes, int n_topleaves, double j_reach_scale,
+                                       const GxRecvLazySoa &lazy, uint64_t *resident_keys, uint64_t emit_cap,
+                                       uint64_t *behind_pairs, uint64_t *behind_ids_u64, uint64_t behind_cap,
+                                       uint64_t *fast_status,
+                                       GxRecvFrontierItem *out_frontier, uint64_t out_cap, uint64_t *out_count)
+{
+    const struct gx_export_envelope_t &e = env_v[env_idx];
+    const int peer = peer_v[env_idx];
+    integertime last_node_ti = lazy.ti_now;
+    double last_dt_widen = 0.0;
+    int c = tree.node_nextnode[parent_no - tree.node_base];
+    while(c >= 0 && c != stop_no) {
+        if(c < tree.particle_slots) {
+            if(c < tree.local_particle_slots) {
+                gx_recv_visit_direct_accept(env_idx, c, e, peer, me, supply_mask, smode, lazy,
+                                            resident_keys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fast_status);
+            }
+            c = tree.nextnode_aux[c];
+            continue;
+        }
+        if(c >= tree.pseudo_start && c - tree.pseudo_start < n_topleaves) {
+            c = tree.nextnode_aux[tree.particle_slots + (c - tree.pseudo_start)];
+            continue;
+        }
+        const int ckn = c - tree.node_base;
+        if(ckn < 0 || ckn >= n_local_nodes) {
+            Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+            return;
+        }
+        const unsigned int cbits = tree.node_bitflags[ckn];
+        if(cbits & (1u << BITFLAG_TOPLEVEL)) {break;}
+        const int csib = tree.node_sibling[ckn];
+        if(supply_mask && tree.type_mask_trusted && !(NODE_TYPE_PRESENCE(cbits) & supply_mask)) {
+            c = csib;
+            continue;
+        }
+        const GxRecvNodeBounds bounds = lazy.np_soa.get_cached(ckn, last_node_ti, last_dt_widen);
+        if(bounds.hmax < 0) {
+            Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+            return;
+        }
+        const double node_h = (double)bounds.hmax * j_reach_scale;
+        const double reach = (node_h > e.h) ? node_h : e.h;
+        const double hw = 0.5 * (double)bounds.len;
+        const Vec3<MyFloat> &center = tree.node_center[ckn];
+        const int child = tree.node_nextnode[ckn];
+        const bool foreign_child = child >= tree.foreign_base && child < tree.pseudo_start;
+        const int do_open = gx_extended_overlap_wrap_and_test((double)center[0] - e.pos[0],
+                               (double)center[1] - e.pos[1], (double)center[2] - e.pos[2], hw, hw, hw, reach);
+        if(do_open && !foreign_child && child != csib) {
+            if(expand_grandchildren) {
+                /* Expand one level deeper inline (no recursion: depth strictly 1). */
+                int gc = child;
+                while(gc >= 0 && gc != csib) {
+                    if(gc < tree.particle_slots) {
+                        if(gc < tree.local_particle_slots) {
+                            gx_recv_visit_direct_accept(env_idx, gc, e, peer, me, supply_mask, smode, lazy,
+                                                        resident_keys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fast_status);
+                        }
+                        gc = tree.nextnode_aux[gc];
+                        continue;
+                    }
+                    if(gc >= tree.pseudo_start && gc - tree.pseudo_start < n_topleaves) {
+                        gc = tree.nextnode_aux[tree.particle_slots + (gc - tree.pseudo_start)];
+                        continue;
+                    }
+                    const int gkn = gc - tree.node_base;
+                    if(gkn < 0 || gkn >= n_local_nodes) {
+                        Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+                        return;
+                    }
+                    const unsigned int gbits = tree.node_bitflags[gkn];
+                    if(gbits & (1u << BITFLAG_TOPLEVEL)) {break;}
+                    const int gsib = tree.node_sibling[gkn];
+                    if(supply_mask && tree.type_mask_trusted && !(NODE_TYPE_PRESENCE(gbits) & supply_mask)) {
+                        gc = gsib;
+                        continue;
+                    }
+                    const GxRecvNodeBounds gbounds = lazy.np_soa.get_cached(gkn, last_node_ti, last_dt_widen);
+                    if(gbounds.hmax < 0) {
+                        Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+                        return;
+                    }
+                    const double gnode_h = (double)gbounds.hmax * j_reach_scale;
+                    const double greach = (gnode_h > e.h) ? gnode_h : e.h;
+                    const double ghw = 0.5 * (double)gbounds.len;
+                    const Vec3<MyFloat> &gcenter = tree.node_center[gkn];
+                    const int gchild = tree.node_nextnode[gkn];
+                    const bool gforeign = gchild >= tree.foreign_base && gchild < tree.pseudo_start;
+                    const int gopen = gx_extended_overlap_wrap_and_test((double)gcenter[0] - e.pos[0],
+                                         (double)gcenter[1] - e.pos[1], (double)gcenter[2] - e.pos[2], ghw, ghw, ghw, greach);
+                    if(gopen && !gforeign && gchild != gsib) {
+                        const uint64_t pos = Kokkos::atomic_fetch_add(out_count, (uint64_t)1);
+                        if(pos < out_cap) {
+                            out_frontier[pos] = GxRecvFrontierItem{env_idx, gc, gsib};
+                        } else {
+                            gx_recv_walk_subtree_direct(env_idx, gc, gsib, env_v, peer_v, me, tree, supply_mask, smode,
+                                                        n_local_nodes, n_topleaves, j_reach_scale, lazy,
+                                                        resident_keys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fast_status);
+                        }
+                    }
+                    gc = gsib;
+                }
+            } else {
+                const uint64_t pos = Kokkos::atomic_fetch_add(out_count, (uint64_t)1);
+                if(pos < out_cap) {
+                    out_frontier[pos] = GxRecvFrontierItem{env_idx, c, csib};
+                } else {
+                    gx_recv_walk_subtree_direct(env_idx, c, csib, env_v, peer_v, me, tree, supply_mask, smode,
+                                                n_local_nodes, n_topleaves, j_reach_scale, lazy,
+                                                resident_keys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fast_status);
+                }
+            }
+        }
+        c = csib;
+    }
+}
+
 /* Find the last row boundary that fits in the pair buffer. Offsets describe
  * the device scan, including repeated boundaries for empty rows. */
 KOKKOS_INLINE_FUNCTION
@@ -9620,6 +9921,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         }
     } extent_guard{false, outside_d};
 
+    bool fast_direct_done = false;
     for(long base = 0; base < n_env && status == GX_RECEIVER_COMPLETED; base += GX_RECV_BATCH) {
         const int nb = (int)((n_env - base < GX_RECV_BATCH) ? (n_env - base) : GX_RECV_BATCH);
         if(!resident) for(int b = 0; b < nb; b++) {
@@ -9658,6 +9960,287 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             }
         }
         const gx_export_envelope_t *const batch_env = resident ? envelopes + base : env_d;
+
+        /* OTH-06 fast path for resident lazy-SoA symmetric walks (single batch, n_env <= GX_RECV_BATCH):
+         * Multi-CU BFS frontier expansion (nb < 2048) or direct per-(env,start) DFS (nb >= 2048) fused
+         * with single-pass exact acceptance into resident_keys. Eliminates 1-thread/envelope CU starvation,
+         * 512-slot overflow re-walks, second lazy leaf evaluation, and blocking gx_recv_scan on all-current
+         * steps; any undrifted candidate or key-buffer overflow replays cleanly through the exact 2-pass path. */
+        if(lazy_soa && resident && base == 0 && n_env <= GX_RECV_BATCH && g_gx_recv_pool.ensure_fast_status()) {
+            uint64_t *const fs = g_gx_recv_pool.fast_status_d;
+            uint64_t *const rkeys = resident_keys.data();
+            const uint64_t emit_cap = (uint64_t)resident_key_cap;
+            uint64_t *const behind_pairs = keys_d;
+            uint64_t *const behind_ids_u64 = uniq_keys_d;
+            const uint64_t behind_cap = (uint64_t)pair_cap;
+            const struct gx_export_envelope_t *const env_v = batch_env;
+            const int *const peer_v = env_peer_d;
+            const int smode = search_mode;
+            Kokkos::deep_copy(recv_exec, UmDevU64(fs, 8), (uint64_t)0);
+
+            constexpr int kBfsCrossover = 2048;
+            const bool use_bfs = (nb < kBfsCrossover) && g_gx_recv_pool.ensure_frontier();
+            if(!use_bfs) {
+                Kokkos::parallel_for("gx_recv_direct_dfs", Kokkos::RangePolicy<>(recv_exec, 0, nb * NODELISTLENGTH),
+                    KOKKOS_LAMBDA(int idx) {
+                        const int b = idx / NODELISTLENGTH;
+                        const int k = idx % NODELISTLENGTH;
+                        const struct gx_export_envelope_t &e = env_v[b];
+                        if(k >= e.n_nodes) {return;}
+                        for(int prev = 0; prev < k; ++prev) {
+                            if(gx_classify_start_node(e.nodes[prev], tree_view) == GxStartNode::EndOfList) {return;}
+                        }
+                        const int start = e.nodes[k];
+                        const GxStartNode cls = gx_classify_start_node(start, tree_view);
+                        if(cls == GxStartNode::EndOfList || cls == GxStartNode::Skip) {return;}
+                        if(cls == GxStartNode::Malformed || start - tree_view.node_base >= n_local_nodes) {
+                            Kokkos::atomic_store(&fs[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+                            return;
+                        }
+                        gx_recv_walk_subtree_direct(b, start, -2, env_v, peer_v, me, tree_view, supply_mask, smode,
+                                                    n_local_nodes, n_topleaves, j_reach_scale, lazy_prov,
+                                                    rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs);
+                    });
+            } else {
+                GxRecvFrontierItem *const f0 = g_gx_recv_pool.frontier_d[0];
+                GxRecvFrontierItem *const f1 = g_gx_recv_pool.frontier_d[1];
+                const uint64_t fcap = (uint64_t)g_gx_recv_pool.frontier_cap;
+                /* Kernel 1: expand each valid (env, start_node) 1 level into frontier_d[0]. */
+                Kokkos::parallel_for("gx_recv_bfs_seed", Kokkos::RangePolicy<>(recv_exec, 0, nb * NODELISTLENGTH),
+                    KOKKOS_LAMBDA(int idx) {
+                        const int b = idx / NODELISTLENGTH;
+                        const int k = idx % NODELISTLENGTH;
+                        const struct gx_export_envelope_t &e = env_v[b];
+                        if(k >= e.n_nodes) {return;}
+                        for(int prev = 0; prev < k; ++prev) {
+                            if(gx_classify_start_node(e.nodes[prev], tree_view) == GxStartNode::EndOfList) {return;}
+                        }
+                        const int start = e.nodes[k];
+                        const GxStartNode cls = gx_classify_start_node(start, tree_view);
+                        if(cls == GxStartNode::EndOfList || cls == GxStartNode::Skip) {return;}
+                        if(cls == GxStartNode::Malformed || start - tree_view.node_base >= n_local_nodes) {
+                            Kokkos::atomic_store(&fs[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+                            return;
+                        }
+                        gx_recv_expand_node_direct(b, start, -2, /*expand_grandchildren=*/false,
+                                                   env_v, peer_v, me, tree_view, supply_mask, smode,
+                                                   n_local_nodes, n_topleaves, j_reach_scale, lazy_prov,
+                                                   rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs,
+                                                   f0, fcap, &fs[4]);
+                    });
+                /* Kernel 2: if frontier0 is sparse (< 8192 items), expand 1-2 more levels into frontier_d[1]
+                 * without an intermediate host fence. */
+                constexpr int kExpandThreads = 8192;
+                Kokkos::parallel_for("gx_recv_bfs_expand", Kokkos::RangePolicy<>(recv_exec, 0, kExpandThreads),
+                    KOKKOS_LAMBDA(int tid) {
+                        const uint64_t raw0 = fs[4];
+                        const uint64_t n0 = (raw0 < fcap) ? raw0 : fcap;
+                        if(n0 == 0 || n0 >= (uint64_t)kExpandThreads) {return;}
+                        if(tid == 0) {fs[6] = 1;}
+                        const bool two_levels = (n0 < 1024u);
+                        for(uint64_t i = (uint64_t)tid; i < n0; i += (uint64_t)kExpandThreads) {
+                            const GxRecvFrontierItem item = f0[i];
+                            gx_recv_expand_node_direct(item.env_idx, item.node_no, item.stop_no, two_levels,
+                                                       env_v, peer_v, me, tree_view, supply_mask, smode,
+                                                       n_local_nodes, n_topleaves, j_reach_scale, lazy_prov,
+                                                       rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs,
+                                                       f1, fcap, &fs[5]);
+                        }
+                    });
+                /* Kernel 3: walk all active frontier subtrees across all GPU CUs. */
+                constexpr int kWalkThreads = 32768;
+                Kokkos::parallel_for("gx_recv_bfs_walk", Kokkos::RangePolicy<>(recv_exec, 0, kWalkThreads),
+                    KOKKOS_LAMBDA(int tid) {
+                        const int use_f1 = (fs[6] != 0) ? 1 : 0;
+                        const uint64_t raw_n = fs[4 + use_f1];
+                        const uint64_t nf = (raw_n < fcap) ? raw_n : fcap;
+                        if(nf == 0) {return;}
+                        const GxRecvFrontierItem *const f_src = use_f1 ? f1 : f0;
+                        for(uint64_t i = (uint64_t)tid; i < nf; i += (uint64_t)kWalkThreads) {
+                            const GxRecvFrontierItem item = f_src[i];
+                            gx_recv_walk_subtree_direct(item.env_idx, item.node_no, item.stop_no,
+                                                        env_v, peer_v, me, tree_view, supply_mask, smode,
+                                                        n_local_nodes, n_topleaves, j_reach_scale, lazy_prov,
+                                                        rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs);
+                        }
+                    });
+            }
+            Kokkos::deep_copy(recv_exec,
+                Kokkos::View<uint64_t *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    g_gx_recv_pool.fast_status_pin, 4),
+                UmDevU64(fs, 4));
+            recv_exec.fence("gx_recv_fast_status_ready");
+            if(gizmo_gpu_check_last_error("gx_recv_fast_direct", nb) != 0) {
+                status = GX_RECEIVER_FAILED;
+                break;
+            }
+            const uint64_t fast_anom   = g_gx_recv_pool.fast_status_pin[0];
+            const uint64_t fast_behind = g_gx_recv_pool.fast_status_pin[1];
+            const uint64_t fast_emit   = g_gx_recv_pool.fast_status_pin[2];
+            const uint64_t fast_ovf    = g_gx_recv_pool.fast_status_pin[3];
+            if(fast_anom != 0) {
+                extent_guard.disarm();
+                printf("gx_device_receiver_walk: task %d encountered an invalid tree index or node bound\n",
+                       ThisTask);
+                fflush(stdout);
+                endrun(90001024);
+                return GX_RECEIVER_FAILED;
+            }
+            if(fast_ovf == 0 && fast_behind <= behind_cap && fast_emit <= emit_cap
+               && fast_behind <= emit_cap - fast_emit) {
+                if(fast_behind > 0) {
+                    /* Drift ONLY the captured behind candidates on-device and accept them in parallel
+                     * directly into resident_keys[fast_emit .. fast_emit + fast_behind - 1] — zero
+                     * second tree walk and zero extra fence on the <= 2048 LDS path. */
+                    int *const behind_d = pairs_d;
+                    int64_t n_behind_uniq = 0;
+                    const int *behind_ids_d = behind_d;
+                    int *behind_host = nullptr;
+                    constexpr uint64_t kLdsBehindMax = 2048u;
+                    if(fast_behind <= kLdsBehindMax && fast_behind < behind_cap
+                       && g_gx_recv_pool.behind_pin
+                       && g_gx_recv_pool.behind_pin_cap >= (size_t)fast_behind + 1u) {
+                        int pow2 = 1;
+                        while(pow2 < (int)fast_behind) {pow2 <<= 1;}
+                        using ExecSpace = Kokkos::DefaultExecutionSpace;
+                        using ScratchU64 = Kokkos::View<uint64_t *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                        using TeamMember = Kokkos::TeamPolicy<ExecSpace>::member_type;
+                        Kokkos::TeamPolicy<ExecSpace> bpol(recv_exec, 1, Kokkos::AUTO);
+                        bpol.set_scratch_size(0, Kokkos::PerTeam(ScratchU64::shmem_size(pow2)));
+                        const int st = (int)fast_behind;
+                        Kokkos::parallel_for("gx_recv_fast_behind_sort_unique_small", bpol,
+                            KOKKOS_LAMBDA(const TeamMember &team) {
+                                ScratchU64 s_keys(team.team_scratch(0), pow2);
+                                const int tid = team.team_rank();
+                                const int tsize = team.team_size();
+                                for(int idx = tid; idx < pow2; idx += tsize) {
+                                    s_keys(idx) = (idx < st) ? behind_ids_u64[idx] : UINT64_MAX;
+                                }
+                                team.team_barrier();
+                                if(pow2 > 1) {
+                                    for(int k = 2; k <= pow2; k <<= 1) {
+                                        for(int j = k >> 1; j > 0; j >>= 1) {
+                                            for(int i = tid; i < pow2; i += tsize) {
+                                                const int ixj = i ^ j;
+                                                if(ixj > i) {
+                                                    const bool asc = ((i & k) == 0);
+                                                    const uint64_t a = s_keys(i);
+                                                    const uint64_t b = s_keys(ixj);
+                                                    if(asc ? (a > b) : (a < b)) {
+                                                        s_keys(i) = b;
+                                                        s_keys(ixj) = a;
+                                                    }
+                                                }
+                                            }
+                                            team.team_barrier();
+                                        }
+                                    }
+                                }
+                                Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                                    int nb_uniq = 0;
+                                    uint64_t prev = UINT64_MAX;
+                                    for(int k = 0; k < st; ++k) {
+                                        const uint64_t key = s_keys(k);
+                                        if(key == UINT64_MAX) {break;}
+                                        if(nb_uniq == 0 || key != prev) {
+                                            behind_d[1 + nb_uniq++] = (int)(uint32_t)key;
+                                            prev = key;
+                                        }
+                                    }
+                                    behind_d[0] = nb_uniq;
+                                });
+                            });
+                        const int rc_indirect = !gizmo_gpu_memory_is_host_coherent()
+                            ? drift_particles_device_unique_async(behind_d + 1, (int)fast_behind, ti_now, outside_d,
+                                                                  /*mark_dirty_spatial=*/true, /*count_dev=*/behind_d)
+                            : -1;
+                        if(rc_indirect == 0) {
+                            extent_guard.arm();
+                            used_device_undrift = true;
+                            n_behind_uniq = 0;
+                        } else if(rc_indirect > 0) {
+                            status = GX_RECEIVER_FAILED;
+                            break;
+                        } else {
+                            const size_t copy_n = (size_t)fast_behind + 1u;
+                            Kokkos::deep_copy(recv_exec,
+                                Kokkos::View<int *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                                    g_gx_recv_pool.behind_pin, copy_n),
+                                UmDevI(behind_d, copy_n));
+                            recv_exec.fence("gx_recv_fast_behind_ready");
+                            n_behind_uniq = g_gx_recv_pool.behind_pin[0];
+                            behind_ids_d = behind_d + 1;
+                            behind_host = g_gx_recv_pool.behind_pin + 1;
+                        }
+                    } else {
+                        Kokkos::sort(recv_exec, UmDevU64(behind_ids_u64, (size_t)fast_behind));
+                        Kokkos::parallel_scan("gx_recv_fast_behind_unique",
+                            Kokkos::RangePolicy<Kokkos::IndexType<int64_t>>(recv_exec, 0, (int64_t)fast_behind),
+                            KOKKOS_LAMBDA(const int64_t k, int64_t &update, const bool final) {
+                                const uint64_t v = behind_ids_u64[k];
+                                const int64_t keep = (v != UINT64_MAX && (k == 0 || v != behind_ids_u64[k - 1])) ? 1 : 0;
+                                if(final && keep) {behind_d[update] = (int)(uint32_t)v;}
+                                update += keep;
+                            }, n_behind_uniq);
+                    }
+                    if(n_behind_uniq > 0) {
+                        int drift_status = drift_particles_device_unique_async(behind_ids_d, (int)n_behind_uniq, ti_now, outside_d,
+                                                                               /*mark_dirty_spatial=*/true, nullptr);
+                        if(drift_status == 0) {
+                            extent_guard.arm();
+                            used_device_undrift = true;
+                        }
+                        if(drift_status < 0) {
+                            if(!behind_host) {
+                                try {
+                                    if(peer_slots_h.size() < (size_t)n_behind_uniq) {peer_slots_h.resize((size_t)n_behind_uniq);}
+                                } catch(const std::bad_alloc &) {
+                                    status = GX_RECEIVER_FAILED;
+                                    break;
+                                }
+                                behind_host = peer_slots_h.data();
+                                Kokkos::deep_copy(UmHostI(behind_host, (size_t)n_behind_uniq),
+                                                  Kokkos::View<const int *, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(behind_ids_d, (size_t)n_behind_uniq));
+                            }
+                            drift_status = drift_particles_batch(behind_host, (int)n_behind_uniq, ti_now);
+                            if(drift_status == 0) {gizmo_mark_lazy_drift_dirty_indices(behind_host, (int)n_behind_uniq);}
+                        }
+                        if(drift_status != 0) {status = GX_RECEIVER_FAILED; break;}
+                    }
+                    /* Parallel exact accept of all newly-drifted behind pairs directly into resident_keys tail. */
+                    const int nb_pairs = (int)fast_behind;
+                    const uint64_t out_off = fast_emit;
+                    Kokkos::parallel_for("gx_recv_fast_accept_behind", Kokkos::RangePolicy<>(recv_exec, 0, nb_pairs),
+                        KOKKOS_LAMBDA(int k) {
+                            const uint64_t packed = behind_pairs[k];
+                            const int b = (int)(packed >> 32);
+                            const int j = (int)(uint32_t)packed;
+                            const struct gx_export_envelope_t &e = env_v[b];
+                            const int peer = peer_v[b];
+                            uint64_t key = UINT64_MAX;
+                            if(peer >= 0 && peer != me) {
+                                const struct gx_recv_leaf_t lf = lazy_prov.get_leaf(j, supply_mask);
+                                if(lf.type >= 0 && (supply_mask & (1u << lf.type))
+                                   && gx_pair_accept_wrap_and_test(e.pos[0] - lf.pos[0], e.pos[1] - lf.pos[1], e.pos[2] - lf.pos[2],
+                                                                   e.h, lf.h, smode)) {
+                                    key = gx_recv_owner_key(peer, j);
+                                }
+                            }
+                            rkeys[out_off + (uint64_t)k] = key;
+                        });
+                }
+                resident_used = (int)(fast_emit + fast_behind);
+                accepted_total = (int64_t)(fast_emit + fast_behind);
+                resident_sorted = false;
+                fast_direct_done = true;
+                break;
+            }
+            /* Key or behind-pair buffer overflow: discard provisional output and replay through
+             * the exact 2-pass behind-drift + subpass pipeline below. */
+            resident_used = 0;
+            accepted_total = 0;
+            resident_sorted = false;
+        }
 
         /* Walk: bounded write into the row's scratch slot, true count returned. */
         {
@@ -10200,8 +10783,11 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         }
         return GX_RECEIVER_COMPLETED;
     };
-    if(!resident_fast_epilogue) {
+    if(!resident_fast_epilogue && !fast_direct_done) {
         if(drain_device_flags() != GX_RECEIVER_COMPLETED) {return GX_RECEIVER_FAILED;}
+    }
+    if(fast_direct_done && !resident_fast_epilogue) {
+        extent_guard.disarm();
     }
     if(resident && status == GX_RECEIVER_COMPLETED && accepted_total == 0) {
         *device_send_size = 0;
