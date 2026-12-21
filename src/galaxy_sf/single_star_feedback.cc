@@ -185,6 +185,7 @@ static void single_star_event_of(int i, struct single_star_event *ev)
 #ifdef GALSF_RESOLVEDISM_WINDS
     const int has_winds = (SingleStars.M_drawn[s] >= GALSF_RESOLVEDISM_WIND_MIN_MASS); double la, owed = has_winds ? single_star_wind_owed(i, s, ev->M_death, &la) : 0;
     if(!(owed > GALSF_RESOLVEDISM_WIND_OWED_MIN)) {owed = 0;}
+    owed = DMIN(owed, ev->M_death); /* never more than the star holds (a star from initial conditions can carry less than its table's wind) */
     ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_death - owed, ev->y, has_winds);
     if(owed > 0) { /* wind that found no gas before the death: it leaves with the ejecta, with the wind's composition */
         struct single_star_event wind; single_star_wind_of(i, owed, &wind);
