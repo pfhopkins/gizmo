@@ -10,8 +10,8 @@
  * hydro/compute_finitevol_faces.h.
  *
  * Templated on the caller's local struct and kernel struct types so its callers (the hydro pair in
- * hydro_core_meshless_functions.h, the constrained-gradient faces in gradient_functions.h, the device face
- * replay in density_gpu.cc and the divergence-cleaning faces in mg_gradient_correction.cc) can pass their
+ * hydro_core_meshless_functions.h, the constrained-gradient faces in gradient_functions.h, the first transport
+ * sub-step faces in density_gpu.cc and the divergence-cleaning faces in mg_gradient_correction.cc) can pass their
  * own types without wrappers. LocalT must have NV_T; KERNEL_CRK_FACES paths
  * additionally require Tensor_CRK_Face_Corrections on both LocalT and gas_cell_data
  * (same pre-existing constraint as the old fragment).
@@ -86,8 +86,8 @@ void compute_finitevol_faces(
 #endif
 #ifdef GENERAL_RELATIVITY
     /* GR: face-area weights as in the C/C++ GR code: centered weights only for very large volume contrasts between elements not
-       mutually inside each other's kernels (kernel.wk_j = 0 where r >= h_j) */
-    if(((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 5.5) && ((kernel.r > local.KernelRadius) || (kernel.wk_j == 0))) {
+       mutually inside each other's kernels (kernel.wk = 0 outside a kernel) */
+    if(((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 5.5) && ((kernel.wk_i == 0) || (kernel.wk_j == 0))) {
         wt_i = wt_j = (V_i*Particle_Size_j + V_j*Particle_Size_i) / (Particle_Size_i + Particle_Size_j);
     } else { wt_i = V_i; wt_j = V_j; }
 #endif

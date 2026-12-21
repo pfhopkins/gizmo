@@ -440,7 +440,7 @@ static int mg_build_graph(const struct mg_csr *csr, std::vector<unsigned char> &
             double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER)*((double)CONDITION_NUMBER_DANGER) - Cd[a].ConditionNumber*Cd[a].ConditionNumber;
             Vec3<double> Face_Area_Vec; double Face_Area_Norm, Vi_inv_corr_unused, Vj_inv_corr_unused;
             compute_finitevol_faces(Cd[a], Cd[b], kernel, 1.0 / (MIN_REAL_NUMBER + kernel.r), r2, V_a, V_b,
-                                    pow(V_a, 1./NUMDIMS), pow(V_b, 1./NUMDIMS), cnumcrit2,
+                                    pow(V_a, 1./NUMDIMS) * All.cf_atime, pow(V_b, 1./NUMDIMS) * All.cf_atime, cnumcrit2,
                                     Face_Area_Vec, Face_Area_Norm, Vi_inv_corr_unused, Vj_inv_corr_unused);
             if(Face_Area_Norm <= 0) continue;
 
