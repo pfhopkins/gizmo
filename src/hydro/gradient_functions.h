@@ -549,13 +549,13 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 
 #if (NUMDIMS == 3)
     double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
-    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_i = cbrt(V_i);
 #elif (NUMDIMS == 2)
     double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
-    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_i = sqrt(V_i);
 #else
     double Particle_Size_j = P[j].Mass / CellP[j].Density;
-    double Particle_Size_i = local->Mass / local->GQuant.Density;
+    double Particle_Size_i = V_i;
 #endif
 
     /* ---- MHD constrained gradient face computation ---- */
@@ -828,13 +828,13 @@ void gradient_accumulate_neighbor_iter(struct GasGraddata_in_ *local, struct Gas
 
 #if (NUMDIMS == 3)
     double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
-    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_i = cbrt(V_i);
 #elif (NUMDIMS == 2)
     double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
-    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_i = sqrt(V_i);
 #else
     double Particle_Size_j = P[j].Mass / CellP[j].Density;
-    double Particle_Size_i = local->Mass / local->GQuant.Density;
+    double Particle_Size_i = V_i;
 #endif
 
     {
