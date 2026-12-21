@@ -974,6 +974,127 @@ bool ml_ss_kepler_propagate_3d(double gm, const double r0[3], const double v0[3]
     return ml_ss_kepler_propagate_3d_dev(gm, r0, v0, dt, r1, v1);
 }
 
+/* ============================================================================
+ * Shared Host/Device Pair-Potential Symmetrization (P0-2) & Zero-Aliasing
+ * Cycle-Decomposed COOL_DISK_BETA Quadrature (P1-1) — compiled identically in
+ * full and standalone unit builds so CPU/GPU unit suites test production code!
+ * ============================================================================ */
+KOKKOS_INLINE_FUNCTION
+static double ml_ss_soft_pot_1d_dev(double r2, double h)
+{
+    if(r2 >= h * h) {return (r2 > 1.0e-60) ? (-1.0 / sqrt(r2)) : 0.0;}
+    if(!(h > 1.0e-30)) {return 0.0;}
+    const double h_inv = 1.0 / h;
+    const double u = sqrt(r2) * h_inv;
+#ifndef GIZMO_ML_STANDALONE_TEST
+    return kernel_gravity(u, h_inv, h_inv * h_inv * h_inv, -1);
+#else
+    /* Exact GIZMO cubic-spline gravitational potential kernel (kernel.h:kernel_gravity(..., -1)) */
+    double wp = 0.0;
+    if(u < 0.5) {
+        wp = -2.8 + u * u * (5.333333333333333 + u * u * (6.4 * u - 9.6));
+    } else if(u < 1.0) {
+        wp = -3.2 + 0.06666666666666667 / u + u * u * (10.666666666666667 + u * (-16.0 + u * (9.6 - 2.1333333333333333 * u)));
+    } else {
+        wp = -1.0 / u;
+    }
+    return wp * h_inv;
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION
+static double ml_ss_native_pair_pot_dev(double r2, double hi, double hj, int ti, int tj,
+                                        bool avg_compile_on, uint32_t ags_bitflag_primary,
+                                        bool single_star_gas_only)
+{
+    if(!avg_compile_on) {
+        const double hij = (hi > hj) ? hi : hj;
+        return ml_ss_soft_pot_1d_dev(r2, hij);
+    }
+    int sym_avg = 0;
+    if(tj >= 0 && tj < 32 && (((1u << (unsigned)tj) & ags_bitflag_primary) != 0u)) {sym_avg = 1;}
+    if(single_star_gas_only && (ti != 0 || tj != 0)) {sym_avg = 0;}
+    if(sym_avg) {
+        const double wi = ml_ss_soft_pot_1d_dev(r2, hi);
+        const double wj = (hj > 0.0) ? ml_ss_soft_pot_1d_dev(r2, hj) : wi;
+        return 0.5 * (wi + wj);
+    }
+    const double hij = (hi > hj) ? hi : hj;
+    return ml_ss_soft_pot_1d_dev(r2, hij);
+}
+
+template <typename EvalInvTcAtPhaseFn, typename EvalInvTcAtTimeFn>
+KOKKOS_INLINE_FUNCTION
+static bool ml_ss_cycle_decomposed_betacool_dev(
+    double dt_w, double om_r, double lam_h, double u0_raw, double u_irr, double u_min,
+    int beta_on, double beta_v,
+    EvalInvTcAtPhaseFn &&eval_inv_tc_phase,
+    EvalInvTcAtTimeFn &&eval_inv_tc_time,
+    double &u_out, double &duc_out)
+{
+    auto strang_rate_step = [&](double &u_cur, double &duc_tot, double dt_sub, double inv_tc) -> bool {
+        const double arg_h = 0.5 * lam_h * dt_sub;
+        const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+        double u_half = u_cur * fac_h;
+        if(!isfinite(u_half)) {return false;}
+        if(u_half < u_min) {u_half = u_min;}
+        double u_cool = u_half;
+        if(beta_on && beta_v > 0.0 && inv_tc > 0.0 && isfinite(inv_tc)) {
+            const double uc_raw = u_irr + (u_half - u_irr) * exp(-dt_sub * inv_tc);
+            if(!isfinite(uc_raw)) {return false;}
+            u_cool = (uc_raw > u_min) ? uc_raw : u_min;
+            duc_tot += (u_cool - u_half);
+        }
+        const double u_next = u_cool * fac_h;
+        if(!isfinite(u_next)) {return false;}
+        u_cur = (u_next > u_min) ? u_next : u_min;
+        return true;
+    };
+
+    double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
+    double duc_tot = 0.0;
+    const double n_cyc_real = (om_r > 1.0e-18 && dt_w > 0.0) ? (om_r * dt_w / ML_SS_TWO_PI) : 0.0;
+    const double n_cyc = (n_cyc_real >= 1.0) ? floor(n_cyc_real) : 0.0;
+    const double dt_cyc = (om_r > 1.0e-18) ? (ML_SS_TWO_PI / om_r) : 0.0;
+    const double dt_full = n_cyc * dt_cyc;
+    const double dt_rem  = dt_w - dt_full;
+
+    if(n_cyc >= 1.0 && dt_full > 0.0) {
+        double inv_tc_bar = 0.0;
+        if(beta_on && beta_v > 0.0) {
+            constexpr int N_PHASE = 16;
+            double sum_r = 0.0;
+            for(int q = 0; q < N_PHASE; q++) {
+                const double dM_q = ((double)q + 0.5) * (ML_SS_TWO_PI / (double)N_PHASE);
+                double r_q = 0.0;
+                if(!eval_inv_tc_phase(dM_q, r_q)) {return false;}
+                sum_r += r_q;
+            }
+            inv_tc_bar = sum_r / (double)N_PHASE;
+        }
+        constexpr int N_FULL = 8;
+        const double dt_s = dt_full / (double)N_FULL;
+        for(int s = 0; s < N_FULL; s++) {
+            if(!strang_rate_step(u_cur, duc_tot, dt_s, inv_tc_bar)) {return false;}
+        }
+    }
+    if(dt_rem > 1.0e-15 * dt_w) {
+        constexpr int N_REM = 16;
+        const double dt_r = dt_rem / (double)N_REM;
+        for(int m = 0; m < N_REM; m++) {
+            const double tm = dt_full + ((double)m + 0.5) * dt_r;
+            double inv_tc_m = 0.0;
+            if(beta_on && beta_v > 0.0) {
+                if(!eval_inv_tc_time(tm, inv_tc_m)) {return false;}
+            }
+            if(!strang_rate_step(u_cur, duc_tot, dt_r, inv_tc_m)) {return false;}
+        }
+    }
+    u_out = u_cur;
+    duc_out = duc_tot;
+    return isfinite(u_out) && isfinite(duc_out);
+}
+
 #ifdef ML_SUPERSTEP
 /* ============================================================================
  * File-Scope External-Linkage GPU Kokkos Kernels (CUDA/HIP Extended-Lambda Safe)
@@ -1683,130 +1804,6 @@ void ml_ss_launch_secular_probe_kernel(
             if(fabs(rec[12]) > 0.5 || fabs(rec[13]) > 0.5) {ok = 0;}
             d_valid(idx) = ok;
         });
-}
-
-/* 4b. Shared Native Pair-Potential Symmetrization Kernel (P0-2, matches gravtree_force_kernel.h:318-355):
- * Supports BOTH max(h_i, h_j) AND ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING for eligible AGS types.
- * Compiled identically in full and standalone unit builds so CPU/GPU unit tests exercise production logic! */
-KOKKOS_INLINE_FUNCTION
-static double ml_ss_soft_pot_1d_dev(double r2, double h)
-{
-    if(r2 >= h * h) {return (r2 > 1.0e-60) ? (-1.0 / sqrt(r2)) : 0.0;}
-    if(!(h > 1.0e-30)) {return 0.0;}
-    const double h_inv = 1.0 / h;
-    const double u = sqrt(r2) * h_inv;
-#ifndef GIZMO_ML_STANDALONE_TEST
-    return kernel_gravity(u, h_inv, h_inv * h_inv * h_inv, -1);
-#else
-    /* Exact GIZMO cubic-spline gravitational potential kernel (kernel.h:kernel_gravity(..., -1)) */
-    double wp = 0.0;
-    if(u < 0.5) {
-        wp = -2.8 + u * u * (5.333333333333333 + u * u * (6.4 * u - 9.6));
-    } else if(u < 1.0) {
-        wp = -3.2 + 0.06666666666666667 / u + u * u * (10.666666666666667 + u * (-16.0 + u * (9.6 - 2.1333333333333333 * u)));
-    } else {
-        wp = -1.0 / u;
-    }
-    return wp * h_inv;
-#endif
-}
-
-KOKKOS_INLINE_FUNCTION
-static double ml_ss_native_pair_pot_dev(double r2, double hi, double hj, int ti, int tj,
-                                        bool avg_compile_on, uint32_t ags_bitflag_primary,
-                                        bool single_star_gas_only)
-{
-    if(!avg_compile_on) {
-        const double hij = (hi > hj) ? hi : hj;
-        return ml_ss_soft_pot_1d_dev(r2, hij);
-    }
-    int sym_avg = 0;
-    if(tj >= 0 && tj < 32 && (((1u << (unsigned)tj) & ags_bitflag_primary) != 0u)) {sym_avg = 1;}
-    if(single_star_gas_only && (ti != 0 || tj != 0)) {sym_avg = 0;}
-    if(sym_avg) {
-        const double wi = ml_ss_soft_pot_1d_dev(r2, hi);
-        const double wj = (hj > 0.0) ? ml_ss_soft_pot_1d_dev(r2, hj) : wi;
-        return 0.5 * (wi + wj);
-    }
-    const double hij = (hi > hj) ? hi : hj;
-    return ml_ss_soft_pot_1d_dev(r2, hij);
-}
-
-/* 4b-ii. Shared Cycle-Decomposed Phase-Resolved Strang-Split COOL_DISK_BETA Quadrature (P1-1):
- * Decomposes [0, dt_w] into n_cyc = floor(om_r * dt_w / 2pi) complete radial cycles + non-integer
- * remainder dt_rem in [0, dt_cyc). Complete cycles use a 16-node phase-resolved cycle-average rate
- * inv_tc_bar over [0, 2pi] integrated in 8 Strang-split substeps (ZERO commensurate-cycle aliasing
- * even at n_cyc = 16, 32, 1000!), and the sub-cycle remainder uses 16 trajectory midpoints! */
-template <typename EvalInvTcAtPhaseFn, typename EvalInvTcAtTimeFn>
-KOKKOS_INLINE_FUNCTION
-static bool ml_ss_cycle_decomposed_betacool_dev(
-    double dt_w, double om_r, double lam_h, double u0_raw, double u_irr, double u_min,
-    int beta_on, double beta_v,
-    EvalInvTcAtPhaseFn &&eval_inv_tc_phase,
-    EvalInvTcAtTimeFn &&eval_inv_tc_time,
-    double &u_out, double &duc_out)
-{
-    auto strang_rate_step = [&](double &u_cur, double &duc_tot, double dt_sub, double inv_tc) -> bool {
-        const double arg_h = 0.5 * lam_h * dt_sub;
-        const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-        double u_half = u_cur * fac_h;
-        if(!isfinite(u_half)) {return false;}
-        if(u_half < u_min) {u_half = u_min;}
-        double u_cool = u_half;
-        if(beta_on && beta_v > 0.0 && inv_tc > 0.0 && isfinite(inv_tc)) {
-            const double uc_raw = u_irr + (u_half - u_irr) * exp(-dt_sub * inv_tc);
-            if(!isfinite(uc_raw)) {return false;}
-            u_cool = (uc_raw > u_min) ? uc_raw : u_min;
-            duc_tot += (u_cool - u_half);
-        }
-        const double u_next = u_cool * fac_h;
-        if(!isfinite(u_next)) {return false;}
-        u_cur = (u_next > u_min) ? u_next : u_min;
-        return true;
-    };
-
-    double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
-    double duc_tot = 0.0;
-    const double n_cyc_real = (om_r > 1.0e-18 && dt_w > 0.0) ? (om_r * dt_w / ML_SS_TWO_PI) : 0.0;
-    const double n_cyc = (n_cyc_real >= 1.0) ? floor(n_cyc_real) : 0.0;
-    const double dt_cyc = (om_r > 1.0e-18) ? (ML_SS_TWO_PI / om_r) : 0.0;
-    const double dt_full = n_cyc * dt_cyc;
-    const double dt_rem  = dt_w - dt_full;
-
-    if(n_cyc >= 1.0 && dt_full > 0.0) {
-        double inv_tc_bar = 0.0;
-        if(beta_on && beta_v > 0.0) {
-            constexpr int N_PHASE = 16;
-            double sum_r = 0.0;
-            for(int q = 0; q < N_PHASE; q++) {
-                const double dM_q = ((double)q + 0.5) * (ML_SS_TWO_PI / (double)N_PHASE);
-                double r_q = 0.0;
-                if(!eval_inv_tc_phase(dM_q, r_q)) {return false;}
-                sum_r += r_q;
-            }
-            inv_tc_bar = sum_r / (double)N_PHASE;
-        }
-        constexpr int N_FULL = 8;
-        const double dt_s = dt_full / (double)N_FULL;
-        for(int s = 0; s < N_FULL; s++) {
-            if(!strang_rate_step(u_cur, duc_tot, dt_s, inv_tc_bar)) {return false;}
-        }
-    }
-    if(dt_rem > 1.0e-15 * dt_w) {
-        constexpr int N_REM = 16;
-        const double dt_r = dt_rem / (double)N_REM;
-        for(int m = 0; m < N_REM; m++) {
-            const double tm = dt_full + ((double)m + 0.5) * dt_r;
-            double inv_tc_m = 0.0;
-            if(beta_on && beta_v > 0.0) {
-                if(!eval_inv_tc_time(tm, inv_tc_m)) {return false;}
-            }
-            if(!strang_rate_step(u_cur, duc_tot, dt_r, inv_tc_m)) {return false;}
-        }
-    }
-    u_out = u_cur;
-    duc_out = duc_tot;
-    return isfinite(u_out) && isfinite(duc_out);
 }
 
 #ifndef GIZMO_ML_STANDALONE_TEST
