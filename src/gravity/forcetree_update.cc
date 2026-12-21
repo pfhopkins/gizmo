@@ -842,9 +842,12 @@ static inline void list_pending_topnode(int no)
     }
 }
 
-void gravity_publish_motion_leaves(const int *top, int count, bool changed)
+void gravity_publish_motion_leaves(const int *top, int count, bool changed, bool top_overflow)
 {
-    if(count) {
+    if(top_overflow) {
+        pending_topnodes_ensure();
+        for(int t = 0; t < NTopnodes; ++t) {list_pending_topnode(All.TreeNodeIndexBase + t);}
+    } else if(count) {
         pending_topnodes_ensure();
         for(int k = 0; k < count; ++k) {list_pending_topnode(top[k]);}
     }

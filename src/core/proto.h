@@ -206,6 +206,8 @@ void step_invalidate_active();
 int step_active_iteration_count();
 bool step_discrete_particle_storage();
 bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity, bool &drained);
+void gpu_step_raise_tree_bounds_begin_batch();
+void gpu_step_raise_tree_bounds_flush_batch(bool &drained);
 void gpu_finish_first_halfstep_kick(bool drained = false);
 const int *step_active_device_ids();
 void step_reset_wakeups();

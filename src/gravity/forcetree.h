@@ -202,8 +202,10 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count);
 /* Raise the kernel-length growth rate (divVmax) of every node above each of idx[0..n) to the member's
  * particle_radius_growth_rate, for particles whose dilation factor was just frozen anew; the top-level
  * nodes reached ride the same flush.  Does nothing without USE_TIMESTEP_DILATION_FOR_ZOOMS. */
-void gravity_publish_motion_leaves(const int *top, int count, bool changed);
+void gravity_publish_motion_leaves(const int *top, int count, bool changed, bool top_overflow = false);
 bool gpu_step_raise_tree_bounds(const int *ids, int count, bool raise_velocity);
+void gpu_step_raise_tree_bounds_begin_batch();
+void gpu_step_raise_tree_bounds_flush_batch(bool &drained);
 bool gpu_raise_tree_motion_bounds_from_host(const int *ids, int count);
 void gpu_step_motion_bound_release();
 

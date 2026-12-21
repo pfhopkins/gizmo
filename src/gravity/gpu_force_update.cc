@@ -1656,7 +1656,13 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
 #else
         0;
 #endif
-    auto phase = device_begin(reads | tidal_reads, fields(FG_TIMEBIN) | tidal_writes, "step_timestep_propose");
+    constexpr FieldMask sink_writes =
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+        fields(FG_SINK);
+#else
+        0;
+#endif
+    auto phase = device_begin(reads | tidal_reads, fields(FG_TIMEBIN) | tidal_writes | sink_writes, "step_timestep_propose");
     auto *pp = phase.p;
     auto *cell = phase.cell;
     const integertime now = All.Ti_Current;
@@ -1768,7 +1774,7 @@ bool gpu_timestep_commit(TimestepCommitSummary &summary, int count, double dt_di
                         const auto &entry = device_overrides(k);
                         proposals[entry.slot] = entry.proposal;
                     });
-                    auto commit = device_begin(reads, fields(FG_TIMEBIN), "step_timestep_commit");
+                    auto commit = device_begin(reads, fields(FG_TIMEBIN) | sink_writes, "step_timestep_commit");
                     try {
                         launch_commit(true);
                         OTH_CONTROL_SITE(TimestepExceptionsFence);
@@ -2178,10 +2184,68 @@ struct HostTreeBound {
 int *motion_bound_scratch = nullptr;
 size_t motion_bound_capacity = 0;
 
+struct MotionBoundBatch {
+    bool open = false;
+    bool launched = false;
+    bool mirror = false;
+    int  top_cap = 0;
+    int  changed_cap = 0;
+    int  total_launch_count = 0;
+};
+MotionBoundBatch motion_bound_batch{};
+
+void flush_motion_bound_batch(bool *drained = nullptr)
+{
+    const bool was_launched = motion_bound_batch.launched;
+    const bool mirror = motion_bound_batch.mirror;
+    const int top_cap = motion_bound_batch.top_cap;
+    const int total_launch = motion_bound_batch.total_launch_count;
+    motion_bound_batch = {};
+    if(!was_launched || !motion_bound_scratch) {return;}
+    int *status = motion_bound_scratch;
+    int *top = status + 4;
+    int *changed = top + top_cap;
+    OTH_CONTROL_SITE(BoundsFence);
+    Kokkos::DefaultExecutionSpace().fence("step_raise_tree_motion");
+    if(drained) {*drained = true;}
+    if(gizmo_gpu_check_last_error("step_raise_tree_motion", total_launch)) {return;}
+    if(status[3]) {
+        gizmo_request_controlled_stop(7741, "non-finite particle radius growth rate", __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(status[1]) {
+        if(!mirror) {gpu_node_dirty_mark_unsafe();}
+        mode_b_host_tree_refresh_nodes_from_device();
+    } else if(status[0]) {
+        if(!mirror && gpu_device_node_list_publish(changed, status[0], All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0) {
+            for(int k = 0; k < status[0]; ++k) {gpu_node_dirty_claim(changed[k]);}
+        }
+        mode_b_host_tree_sync_nodes_from_device(changed, status[0], mirror ? nullptr : changed);
+    }
+    const bool top_ovf = (status[2] > top_cap);
+    gravity_publish_motion_leaves(top, IMIN(status[2], top_cap), status[0] != 0, top_ovf);
+}
+
 } // namespace
+
+void gpu_step_raise_tree_bounds_begin_batch()
+{
+    if(motion_bound_batch.launched) {flush_motion_bound_batch(nullptr);}
+    motion_bound_batch = {};
+    motion_bound_batch.open = true;
+}
+
+void gpu_step_raise_tree_bounds_flush_batch(bool &drained)
+{
+    drained = false;
+    flush_motion_bound_batch(&drained);
+}
 
 void gpu_step_motion_bound_release()
 {
+    if(motion_bound_batch.launched) {
+        Kokkos::DefaultExecutionSpace().fence("step_motion_bound_release");
+    }
+    motion_bound_batch = {};
     if(motion_bound_scratch) {gizmo_gpu_free_shared(motion_bound_scratch); motion_bound_scratch = nullptr;}
     motion_bound_capacity = 0;
 }
@@ -2195,25 +2259,53 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
     if(!ids || !gpu_father_is_shared_ptr(Father)) {return false;}
     const bool mirror = gpu_gravity_tree_mirror_canonical();
     if(!mirror && (host_input || gpu_gravity_tree_host_aos_stale())) {return false;}
+    const bool can_defer = motion_bound_batch.open && mirror && !host_input;
     const auto tree = mirror ? *gpu_gravity_tree_soa() : gpu_gravity_tree_soa_t{};
     const int base = All.TreeNodeIndexBase;
-    const int top_cap = IMAX(NTopnodes, 1);
-    const int changed_cap = (int)std::min<long long>(Numnodestree, 64LL * count);
+    const int top_cap = can_defer ? (2 * IMAX(NTopnodes, 1)) : IMAX(NTopnodes, 1);
+    const int min_changed = can_defer ? (int)std::min<long long>(Numnodestree, std::max<long long>(64LL * count, 65536LL))
+                                      : (int)std::min<long long>(Numnodestree, 64LL * count);
+    const int changed_cap = min_changed;
     const size_t scratch_bytes = (size_t(changed_cap) + top_cap + 4) * sizeof(int);
     const size_t host_off = (scratch_bytes + alignof(HostTreeBound) - 1) & ~(size_t(alignof(HostTreeBound)) - 1);
     const size_t want = host_input ? (host_off + size_t(count) * sizeof(HostTreeBound)) / sizeof(int)
                                    : scratch_bytes / sizeof(int);
+    /* Flush any in-flight deferred batch before non-deferred use, mirror mismatch, or buffer growth. */
+    if(motion_bound_batch.launched) {
+        const bool layout_compatible = can_defer
+            && motion_bound_batch.mirror == mirror
+            && motion_bound_batch.top_cap == top_cap
+            && want <= motion_bound_capacity;
+        if(!layout_compatible) {
+            const bool reopen = motion_bound_batch.open;
+            flush_motion_bound_batch(drained);
+            motion_bound_batch.open = reopen;
+        }
+    }
     if(want > motion_bound_capacity) {
         if(!gizmo_device_has_room(want * sizeof(int), 0.5)) {return false;}
         auto *fresh = static_cast<int *>(gizmo_gpu_alloc_shared(want * sizeof(int), "step_motion_bound_nodes"));
         if(!fresh) {return false;}
-        gpu_step_motion_bound_release();
+        if(motion_bound_scratch) {gizmo_gpu_free_shared(motion_bound_scratch);}
         motion_bound_scratch = fresh;
         motion_bound_capacity = want;
     }
+    const bool append_to_batch = can_defer && motion_bound_batch.launched;
+    const int eff_top_cap = append_to_batch ? motion_bound_batch.top_cap : top_cap;
+    const int eff_changed_cap = append_to_batch ? std::max(motion_bound_batch.changed_cap, changed_cap) : changed_cap;
     int *status = motion_bound_scratch;
-    status[0] = status[1] = status[2] = status[3] = 0;
-    int *top = status + 4, *changed = top + top_cap;
+    if(!append_to_batch) {
+        if(!host_input) {
+            /* Stream-ordered device zero avoids host writes to SharedSpace while an earlier
+             * async kick kernel is in flight (CUDA concurrentManagedAccess == 0 safety). */
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace(),
+                              Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(status, 4),
+                              0);
+        } else {
+            status[0] = status[1] = status[2] = status[3] = 0;
+        }
+    }
+    int *top = status + 4, *changed = top + eff_top_cap;
     const int stamp = ++GlobFlag, nslots = IMIN(NumPart, All.TreeParticleSlots);
     auto *host_bounds = host_input ? reinterpret_cast<HostTreeBound *>(
         reinterpret_cast<unsigned char *>(status) + host_off) : nullptr;
@@ -2286,15 +2378,23 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
             if(raise_speed) {raise_speed = mirror ? gpu_atomic_raise_mygravfloat(&tree.vmax[off], speed) : gpu_atomic_raise_myfloat(&ext[no].vmax, speed);}
             if((raise_speed || raise_growth) && Kokkos::atomic_exchange(mirror ? &tree.flag[off] : &ext[no].Flag, stamp) != stamp) {
                 const int k = Kokkos::atomic_fetch_add(status, 1);
-                if(k < changed_cap) {changed[k] = no;}
+                if(k < eff_changed_cap) {changed[k] = no;}
                 else {Kokkos::atomic_store(status + 1, 1);}
                 if((mirror ? tree.bitflags[off] : nodes[no].u.d.bitflags) & (1 << BITFLAG_TOPLEVEL)) {
                     const int t = Kokkos::atomic_fetch_add(status + 2, 1);
-                    if(t < top_cap) {top[t] = no;}
+                    if(t < eff_top_cap) {top[t] = no;}
                 }
             }
         }
     });
+    if(can_defer) {
+        motion_bound_batch.launched = true;
+        motion_bound_batch.mirror = mirror;
+        motion_bound_batch.top_cap = eff_top_cap;
+        motion_bound_batch.changed_cap = eff_changed_cap;
+        motion_bound_batch.total_launch_count += launch_count;
+        return true;
+    }
     OTH_CONTROL_SITE(BoundsFence);
     Kokkos::DefaultExecutionSpace().fence("step_raise_tree_motion");
     if(drained) {*drained = true;}
@@ -2311,7 +2411,8 @@ static bool step_raise_tree_bounds(const int *ids, int count, bool raise_velocit
         }
         mode_b_host_tree_sync_nodes_from_device(changed, status[0], mirror ? nullptr : changed);
     }
-    gravity_publish_motion_leaves(top, IMIN(status[2], top_cap), status[0] != 0);
+    const bool top_ovf = (status[2] > eff_top_cap);
+    gravity_publish_motion_leaves(top, IMIN(status[2], eff_top_cap), status[0] != 0, top_ovf);
     return true;
 }
 

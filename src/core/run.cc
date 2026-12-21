@@ -456,33 +456,49 @@ void run(void)
         /* The kept neighbour index follows the kicked velocities before anything drifts on them. Every
            velocity change since the last kick -- the second half-kick and the end-of-step writers (winds,
            cooling back-reaction, sink drag) -- was to these same synchronous particles. */
+        bool bounds_batch_drained = false;
+        gpu_step_raise_tree_bounds_begin_batch();
         StepActiveDeviceView active;
         if(step_borrow_active_device(active)) {
             if(active.count) {
                 gpu_step_sidx_raise_motion_device(active.ids, active.count);
                 bool drained = false;
                 const bool raised = gpu_step_raise_tree_bounds(active.ids, active.count, false, drained);
-                gpu_finish_first_halfstep_kick(drained);
+                if(drained) {bounds_batch_drained = true;}
                 if(!raised) {
+                    bool flush_drained = false;
+                    gpu_step_raise_tree_bounds_flush_batch(flush_drained);
+                    gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
+                    bounds_batch_drained = true;
                     OTH_HOST_ACQ_SITE(ActiveBoundsHost, true);
                     step_materialize_active();
                     gravity_note_radius_growth_rates(ActiveParticleList.data(), active.count);
+                    gpu_step_raise_tree_bounds_begin_batch();
                 }
             }
         } else {
-            gpu_finish_first_halfstep_kick();
+            bool flush_drained = false;
+            gpu_step_raise_tree_bounds_flush_batch(flush_drained);
+            gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
+            bounds_batch_drained = true;
             step_materialize_active();
             const int active_count = int(ActiveParticleList.size());
             OTH_HOST_ACQ_SITE(ActiveBoundsHost, active_count > 0);
             gpu_step_sidx_raise_motion(ActiveParticleList.data(), active_count);
             gravity_note_radius_growth_rates(ActiveParticleList.data(), active_count);
+            gpu_step_raise_tree_bounds_begin_batch();
         }
         {
             int count = 0;
             const int *device_woken = step_woken_device_ids(&count);
             if(device_woken) {
                 gpu_step_sidx_raise_motion_device(device_woken, count);
-                if(!gpu_step_raise_tree_bounds(device_woken, count, true)) {
+                bool woken_drained = false;
+                if(!gpu_step_raise_tree_bounds(device_woken, count, true, woken_drained)) {
+                    bool flush_drained = false;
+                    gpu_step_raise_tree_bounds_flush_batch(flush_drained);
+                    gpu_finish_first_halfstep_kick(bounds_batch_drained || woken_drained || flush_drained);
+                    bounds_batch_drained = true;
                     try {
                         std::vector<int> woken(count);
                         if(gizmo_gpu_copy_from_device_staged(woken.data(), device_woken, size_t(count) * sizeof(int))) {
@@ -497,13 +513,24 @@ void run(void)
                     } catch(const std::bad_alloc &) {
                         gizmo_request_controlled_stop(7726, "woken list needed by host tree could not be allocated", __FILE__, __LINE__, __FUNCTION__);
                     }
+                } else if(woken_drained) {
+                    bounds_batch_drained = true;
                 }
             } else {
+                bool flush_drained = false;
+                gpu_step_raise_tree_bounds_flush_batch(flush_drained);
+                gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
+                bounds_batch_drained = true;
                 const int *woken = nullptr;
                 count = particles_woken_last(&woken);
                 gizmo_motion_bound_raise(woken, count);
                 gravity_note_radius_growth_rates(woken, count);
             }
+        }
+        {
+            bool flush_drained = false;
+            gpu_step_raise_tree_bounds_flush_batch(flush_drained);
+            gpu_finish_first_halfstep_kick(bounds_batch_drained || flush_drained);
         }
         /* Every bound raised this step reaches the other ranks' copies of the top-level tree here, before
            anything drifts on it: a copy drifted past this time under its old bound would stay too narrow for
