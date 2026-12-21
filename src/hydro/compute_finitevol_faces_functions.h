@@ -68,11 +68,22 @@ void compute_finitevol_faces(
 #endif
 
 #if (defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_MESHLESS_FINITE_VOLUME)) && !defined(HYDRO_REGULAR_GRID)
-    double wt_i = V_i, wt_j = V_j;
-    /* centered face weight when V_i/V_j differ strongly — see Lanson & Vila */
-    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {
-        wt_i = wt_j = V_i*V_j*(kernel.wk_i + kernel.wk_j) / (V_i*kernel.wk_i + V_j*kernel.wk_j);
+    double wt_i = V_i, wt_j = V_j; /* the Lanson & Vila weights, which assume h varies little between the two cells */
+    /* do not use a kernel-weighted wt = V_i V_j (W_i+W_j)/(V_i W_i+V_j W_j) from moderate volume ratios: for a pair inside only one kernel
+       (W_small = 0) it collapses to wt = V_small and shrinks the face by V_small/V_big */
+#if (SLOPE_LIMITER_TOLERANCE != 2) && !(HYDRO_FIX_MESH_MOTION >= 5)
+    /* fixed or prescribed mesh motion: limit the face-area disparity unless using the most aggressive reconstruction */
+#if defined(COOLING) || (SLOPE_LIMITER_TOLERANCE == 0)
+    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.25) {wt_i = wt_j = 2.*V_i*V_j / (V_i + V_j);}
+#else
+    if((fabs(V_i - V_j) / DMIN(V_i, V_j)) / NUMDIMS > 1.50) {wt_i = wt_j = (V_i*Particle_Size_j + V_j*Particle_Size_i) / (Particle_Size_i + Particle_Size_j);}
+#endif
+#elif defined(GALSF)
+    /* centred (linearly interpolated) face only in extreme discontinuities of cell size, between cells not inside each other's kernels */
+    if((fabs(log(V_i / V_j)) / NUMDIMS > 1.25) && ((kernel.wk_i == 0) || (kernel.wk_j == 0))) {
+        wt_i = wt_j = (V_i*Particle_Size_j + V_j*Particle_Size_i) / (Particle_Size_i + Particle_Size_j);
     }
+#endif
 #ifdef GENERAL_RELATIVITY
     /* GR: face-area weights as in the C/C++ GR code: centered weights only for very large volume contrasts between elements not
        mutually inside each other's kernels (kernel.wk_j = 0 where r >= h_j) */
