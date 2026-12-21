@@ -4404,7 +4404,7 @@ static bool ss_apply_scratch(void *vctx, const MlParticleKey *keys, int n_local,
     {
         double loc_qc = 0.0, glob_qc = 0.0;
         for(int k = 0; k < n_local; k++) {
-            if(props[k].is_gas) {loc_qc += props[k].mass * props[k].du_cool_signed;}
+            if(src[k].is_gas) {loc_qc += src[k].mass * src[k].du_cool_signed;}
         }
         MPI_Allreduce(&loc_qc, &glob_qc, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         c->stat_q_cool_tot += glob_qc;
@@ -7832,7 +7832,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             if(act_bin_by_p[(size_t)i] >= 0 && P[i].Mass > 0) {
                 const integertime t1_i = All.Ti_Current + (GET_INTEGERTIME_FROM_TIMEBIN(act_bin_by_p[(size_t)i]) >> 1);
                 dk_i = get_gravkick_factor(All.Ti_Current, t1_i, i, 0);
-                if(P[i].Type == 0) {dkh_i = get_hydrokick_factor(All.Ti_Current, t1_i, i, 0) * All.cf_atime;}
+                if(P[i].Type == 0) {dkh_i = (double)(t1_i - All.Ti_Current) * unit_integertime_in_physical(i, P) * All.cf_atime;}
             }
             const double hx_i = (P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
             const double hy_i = (P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
@@ -7862,7 +7862,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
             if(act_bin_by_p[(size_t)i] >= 0 && P[i].Mass > 0) {
                 const integertime t1_i = All.Ti_Current + (GET_INTEGERTIME_FROM_TIMEBIN(act_bin_by_p[(size_t)i]) >> 1);
                 dk_i = get_gravkick_factor(All.Ti_Current, t1_i, i, 0);
-                if(P[i].Type == 0) {dkh_i = get_hydrokick_factor(All.Ti_Current, t1_i, i, 0) * All.cf_atime;}
+                if(P[i].Type == 0) {dkh_i = (double)(t1_i - All.Ti_Current) * unit_integertime_in_physical(i, P) * All.cf_atime;}
             }
             const double hx_i = (P[i].Type == 0) ? (double)CellP[i].HydroAccel[0] : 0.0;
             const double hy_i = (P[i].Type == 0) ? (double)CellP[i].HydroAccel[1] : 0.0;
@@ -8327,7 +8327,7 @@ void ml_superstep_before_opening_kick(void)
             const integertime t1_j = P[j].Ti_begstep + ti_j / 2;
             if(t1_j > t0_j) {
                 dk_open = get_gravkick_factor(t0_j, t1_j, j, 0);
-                if(P[j].Type == 0) {dkh_open = get_hydrokick_factor(t0_j, t1_j, j, 0) * All.cf_atime;}
+                if(P[j].Type == 0) {dkh_open = (double)(t1_j - t0_j) * unit_integertime_in_physical(j, P) * All.cf_atime;}
             }
         }
         const double hx_j = (P[j].Type == 0) ? (double)CellP[j].HydroAccel[0] : 0.0;
@@ -8363,7 +8363,7 @@ void ml_superstep_before_opening_kick(void)
             const integertime t1_j = P[j].Ti_begstep + ti_j / 2;
             if(t1_j > t0_j) {
                 dk_open = get_gravkick_factor(t0_j, t1_j, j, 0);
-                if(P[j].Type == 0) {dkh_open = get_hydrokick_factor(t0_j, t1_j, j, 0) * All.cf_atime;}
+                if(P[j].Type == 0) {dkh_open = (double)(t1_j - t0_j) * unit_integertime_in_physical(j, P) * All.cf_atime;}
             }
         }
         const double hx_j = (P[j].Type == 0) ? (double)CellP[j].HydroAccel[0] : 0.0;
