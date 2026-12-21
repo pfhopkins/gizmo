@@ -258,10 +258,12 @@ const uint8_t *ml_superstep_tree_source_mask_device(void);
 bool           ml_superstep_skip_rearrange_in_gravtree(void);
 bool           ml_superstep_force_fresh_grav_walk(void);
 
-/* Domain decomposition & shutdown hooks. */
+/* Domain decomposition, snapshot write & shutdown hooks. */
 void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch);
 bool ml_superstep_handle_gravtree_recovery(int build_status, uint64_t next_topo_epoch);
 void ml_superstep_after_domain_decomp(void);
+void ml_superstep_before_snapshot_write(void);
+void ml_superstep_after_snapshot_write(void);
 void ml_superstep_finalize(void);
 
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS

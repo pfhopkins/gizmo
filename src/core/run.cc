@@ -1289,7 +1289,13 @@ void find_next_sync_point_and_drift(void)
          * legacy compute_potential() (gravity/potential.cc) and
          * OUTPUT_RECOMPUTE_POTENTIAL flag are retired. */
         gizmo_full_drift_to(All.Ti_Current); /* lazy-drift sync: snapshot writes all-particle predicted state */
+#ifdef ML_SUPERSTEP
+        ml_superstep_before_snapshot_write();
+#endif
         savepositions(All.SnapshotFileCount++);	/* write snapshot file */
+#ifdef ML_SUPERSTEP
+        ml_superstep_after_snapshot_write();
+#endif
         All.Ti_nextoutput = find_next_outputtime(All.Ti_nextoutput + 1);
     }
 
