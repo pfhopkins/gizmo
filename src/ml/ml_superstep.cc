@@ -4100,6 +4100,12 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
 #else
     g_ss_ctx.pending_b_cut = 0;
     if(g_ss_ctx.mode == 0 || g_ss_ctx.region_id < 0 || g_ss_ctx.window_open) {return;}
+#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) || defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) || \
+    defined(STELLAR_DILATION_LOCAL_FRAME)
+    /* Epoch 3 super-stepping assumes a single global drift/kick clock across core & exterior. */
+    (void)native_bins; (void)n_act;
+    return;
+#endif
     /* Strict O(1) tiny-N fast-return (ZERO NumPart scans, ZERO MPI collectives on tiny-N fallback steps!):
      * GlobNumForceUpdate is already globally synchronized in make_list_of_active_particles(). */
     if(g_ss_ctx.pot_kind == 0) {
@@ -4420,7 +4426,11 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
     !defined(PMGRID) && !defined(GRAVITY_ANALYTIC) && !defined(HERMITE_INTEGRATION) && \
     !defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && \
     !defined(COSMIC_RAYS) && !defined(TURB_DRIVING) && !defined(CBE_INTEGRATOR) && \
-    !defined(STELLAR_DILATION_LOCAL_FRAME)
+    !defined(STELLAR_DILATION_LOCAL_FRAME) && !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && \
+    !defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY) && !defined(FREEZE_HYDRO) && \
+    !(defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) && \
+    !defined(SPECIAL_BOUNDARY_CONDITIONS) && !defined(BOX_SHEARING) && \
+    !defined(GRAVITY_FEWBODY_MULTIPLES) && !defined(GENERAL_RELATIVITY)
         allow_modeb = modeb_gap_clean && far_field_ok && (glob_n_ext > 0) &&
                       (All.ComovingIntegrationOn == 0) && (glob_any_gas == 0) && (glob_bad_soft == 0);
 #else
@@ -5887,8 +5897,11 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             if(!ml_deploy_write_fence_hit_and_signal(k0, ML_DEPLOY_INT_SINK_KICK, &hit_rid) || hit_rid != rid) {ok = 0;}
             /* Pre-kick interrupt resolves cleanly before exterior closing kick: drive snapshot restore
              * -> ml_ss_finalize_pre_kick_rollback_state() -> unmasked fresh-walk gravity refresh with
-             * cross-rank key migration -> closing kick across BOTH restored core AND exterior ->
-             * production ml_superstep_clear_closing_suppression()! */
+             * TRUE cross-rank migration (rank r's restored key migrates to rank (r+1)%n_ranks!) ->
+             * closing kick across BOTH exterior and migrated restored core -> production
+             * ml_superstep_clear_closing_suppression()! */
+            int n_ranks_rb = 1;
+            MPI_Comm_size(comm, &n_ranks_rb);
             g_ss_ctx.pending_modeb_e2_close = 1;
             g_ss_ctx.is_closing_suppressed.assign(2u, 0u);
             g_ss_ctx.is_closing_suppressed[0] = 1u; /* index 0 = restored core member, index 1 = exterior */
@@ -5900,15 +5913,17 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
             if(ml_superstep_is_modeb_active() || mbctx.dp_pending[0] != 0.0 || mbctx.deferred_drained != 1) {ok = 0;}
             if(g_ss_ctx.pending_modeb_e2_close != 0 || !ml_superstep_is_kick_suppressed(0, 1) ||
                ml_superstep_is_kick_suppressed(1, 1)) {ok = 0;}
-            /* Unmasked gravity refresh (with forced fresh walk + cross-rank migration remap) */
+            /* Unmasked gravity refresh (with forced fresh walk + cross-rank transfer of restored core key) */
             g_ss_ctx.force_fresh_walk = 1;
             if(!ml_superstep_force_fresh_grav_walk()) {ok = 0;}
+            const int src_rank = (rank + n_ranks_rb - 1) % n_ranks_rb;
+            const MlParticleKey k_migrated{(uint64_t)(1200 + src_rank), 0ULL, 0ULL};
             const MlParticleKey k_ext{(uint64_t)(99000 + rank), 0ULL, 0ULL};
-            const MlParticleKey post_rb_keys[2] = {k_ext, k0}; /* index swapped after decomp! */
+            const MlParticleKey post_rb_keys[2] = {k_ext, k_migrated}; /* exterior + migrated core key from neighbor rank! */
             ml_ss_remap_closing_suppression_collective(comm, post_rb_keys, 2);
             g_ss_ctx.force_fresh_walk = 0;
-            /* Closing kick loop across exterior (index 0) and restored core (index 1):
-             * exterior MUST receive exact unmasked kick; restored core MUST receive 0 extra dv! */
+            /* Closing kick loop across exterior (index 0) and migrated restored core (index 1):
+             * exterior MUST receive exact unmasked kick; migrated restored core MUST receive 0 extra dv! */
             double vel_after[2] = {1.0, 2.5};
             const double acc_unmasked[2] = {-0.4, -0.8};
             const double dk_rb = 0.25;
