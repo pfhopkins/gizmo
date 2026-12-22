@@ -2835,6 +2835,7 @@ These flags govern snapshot outputs (what is saved and how it is saved).
 #OUTPUT_DENS_AROUND_NONGAS        # output gas density in neighborhood of stars [collisionless particle types], not just gas
 #OUTPUT_DELAY_TIME_HII          # output DelayTimeHII. Requires GALSF_FB_FIRE_RT_HIIHEATING (and corresponding flags set)
 #OUTPUT_MOLECULAR_FRACTION      # output the code-estimated molecular mass fraction [needs COOLING], for e.g. approximate molecular fraction estimators (as opposed to detailed chemistry modules, which already output this)
+#OUTPUT_DUST_TEMPERATURE        # output the dust temperature the cooling step computes (snapshot field Dust_Temperature) [needs COOLING with GALSF_FB_FIRE_STELLAREVOLUTION > 2; RADTRANSFER with RT_INFRARED writes it always]
 #OUTPUT_TEMPERATURE             # output the in-code gas temperature
 #OUTPUT_SINK_ACCRETION_HIST     # save full accretion histories of sink (BH/star/etc) particles
 #OUTPUT_SINK_FORMATION_PROPS    # save at-formation properties of sink particles
@@ -2902,6 +2903,8 @@ The remaining flags in this section all turn on/off additional (optional) output
 **OUTPUT\_DELAY\_TIME\_HII**: Outputs the `DelayTimeHII` variable representing the remaining time for which a gas cell next to a star is flagged as part of a compact HII region, according to the `GALSF_FB_FIRE_RT_HIIHEATING` module.
 
 **OUTPUT\_MOLECULAR\_FRACTION**: Output the code-estimated molecular mass fraction (needs COOLING), for e.g. approximate molecular fraction estimators (as opposed to detailed chemistry modules, which already output this).
+
+**OUTPUT\_DUST\_TEMPERATURE**: Output the dust temperature (snapshot field `Dust_Temperature`, Kelvin) that the cooling step computes for each gas cell, from the balance of dust heating by the local radiation fields (IR, CMB, high-energy) against its emission, limited to 1-2000 K. It needs `COOLING` with the FIRE-3 stellar evolution (`GALSF_FB_FIRE_STELLAREVOLUTION > 2`, e.g. `FIRE_PHYSICS_DEFAULTS=3`); with `RADTRANSFER` and `RT_INFRARED` the dust temperature is computed and written anyway. Output only, but it turns off the compact cooling staging, so cooling runs through the general path.
 
 **OUTPUT\_TEMPERATURE**: Output the in-code gas temperature. Useful when complicated equations-of-state are involved, so the internal energy (normally output) is not sufficient to calculate this.
 
