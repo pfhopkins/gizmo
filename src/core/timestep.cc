@@ -960,7 +960,7 @@ void process_wake_ups(void)
 		    P[idx_p].wakeup = 0; /* served: left set, it would be read again at sync points before the cell is next active, which may now come after the next kick, and demote it a second time */
 		    if(WakeupDirty) {WakeupDirty[idx_p] = 0;}
 		}
-#elif defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5)
+#elif !defined(HYDRO_MESHLESS_FINITE_VOLUME) || (HYDRO_FIX_MESH_MOTION >= 5) /* MFM with swept volume, or MFV with mesh steering */
 		/* Under HYDRO_MESHLESS_FINITE_VOLUME or HYDRO_EXPLICIT_SWEPT_VOLUME, do_first_halfstep_kick
 		   scans TimeBinActive || Type==0 rather than ActiveParticleList, so the woken particle will
 		   receive its new step's opening half-kick there; do not apply it a second time here. */
