@@ -241,7 +241,7 @@ static std::vector<double> g_corridor_unscaled_radii;
  * slot layout — that case must take the full rebuild path. */
 static unsigned long long g_corridor_pool_epoch = 0;
 
-static size_t corridor_plan_max_rec_bytes(void)
+static size_t corridor_plan_base_rec_bytes(void)
 {
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     return sizeof(struct gas_cell_data);
@@ -249,6 +249,16 @@ static size_t corridor_plan_max_rec_bytes(void)
     const size_t pre_hf_b = hydro_corridor_pre_hydro_force_payload_bytes();
     return (pre_hf_b > (size_t)1024) ? pre_hf_b : (size_t)1024;
 #endif
+}
+
+static void corridor_plan_build_for_corridor(void)
+{
+    const size_t base_b = corridor_plan_base_rec_bytes();
+    const size_t tsub_b = g_corridor_keep_for_substeps ? transport_subcycle_restore_max_bytes() : 0;
+    if(tsub_b > base_b) {
+        if(ghost_corridor_plan_build(tsub_b)) {return;}
+    }
+    (void)ghost_corridor_plan_build(base_b);
 }
 
 void gizmo_hydro_corridor_begin(void)
@@ -290,7 +300,7 @@ void gizmo_hydro_corridor_begin(void)
     gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
     g_corridor_csr_valid                 = true;
     g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
-    if(NTask > 1) {(void)ghost_corridor_plan_build(corridor_plan_max_rec_bytes());}
+    if(NTask > 1) {corridor_plan_build_for_corridor();}
 }
 
 /* A view of the shared symmetric gas list (gizmo_sym_*) as the runner's caller-built list:
@@ -450,7 +460,7 @@ static void corridor_refresh(const char *stage, bool values_current,
     gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro",
                                 &gizmo_sym_neighbor_list_device, gizmo_sym_num_active, &g_corridor_unscaled_radii);
     g_corridor_pool_epoch = g_corridor_csr.pool_epoch;
-    if(NTask > 1 && ghost_pool_is_live()) {(void)ghost_corridor_plan_build(corridor_plan_max_rec_bytes());}
+    if(NTask > 1 && ghost_pool_is_live()) {corridor_plan_build_for_corridor();}
 
 }
 

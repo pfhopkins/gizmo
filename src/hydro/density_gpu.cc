@@ -4461,13 +4461,13 @@ extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghost
     for(int g = 0; g < num_ghosts; g++) {P[num_local + g].wakeup = 0;}
 }
 
-#if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+#ifdef TRANSPORT_SUBCYCLE
 static bool g_transport_setup_pending = false;
 
 void transport_subcycle_gpu_finish_setup(void)
 {
     if(g_transport_setup_pending) {
-        // The pending Tier-2, transport-dt and own-step kernels use the default stream.
+        // The pending restore unpack, transport-dt and own-step kernels use the default stream.
         hydro_substep_release_fence_checked("tsub_setup_publish", "transport_subcycle_gpu_finish_setup",
                                              /*default_stream_only=*/true);
         ghost_plan_device_recv_fenced();
@@ -4931,7 +4931,7 @@ int transport_restore_tier1_pack_device(const int *d_slots, char *d_buf, int n, 
 }
 
 int transport_restore_tier1_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
-                                          const int *h_slots, int /*class_id*/)
+                                          const int *h_slots, int class_id)
 {
     if(rb != sizeof(struct transport_restore_tier1_payload)
        || gizmo_particle_storage_is_device_resident() == 0) {
@@ -4952,8 +4952,10 @@ int transport_restore_tier1_unpack_device(const int *d_slots, const char *d_buf,
                 if(s < 0 || s >= ntot) {return;}
                 transport_restore_tier1_unpack_one(P_d, C_d, ti_cur, s, src_arr[k]);
             });
-        /* The unfiltered exchange drains the stream before freeing d_slots. */
-        if(h_slots) {Kokkos::fence("tsub_restore_t1_unpack_dev_fence");}
+        /* Corridor plan receives (class_id >= 0) stay stream-ordered on the default execution
+         * space and register explicit completion; legacy unfiltered receives drain inline. */
+        if(class_id >= 0) {g_transport_setup_pending = true;}
+        else if(h_slots) {Kokkos::fence("tsub_restore_t1_unpack_dev_fence");}
         if(gizmo_gpu_check_last_error("tsub_restore_t1_unpack_dev", n, 0)) {return 1;}
     } catch(...) {
         try { Kokkos::fence("tsub_restore_t1_unpack_dev_recover"); }
@@ -5009,7 +5011,7 @@ int transport_restore_tier2_pack_device(const int *d_slots, char *d_buf, int n, 
 }
 
 int transport_restore_tier2_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
-                                          const int *h_slots, int /*class_id*/)
+                                          const int *h_slots, int class_id)
 {
     if(rb != sizeof(struct transport_restore_tier2_payload)
        || gizmo_particle_storage_is_device_resident() == 0) {
@@ -5029,9 +5031,8 @@ int transport_restore_tier2_unpack_device(const int *d_slots, const char *d_buf,
                 if(s < 0 || s >= ntot) {return;}
                 transport_restore_tier2_unpack_one(P_d, C_d, s, src_arr[k]);
             });
-        /* The generic unfiltered path owns its index-buffer fence. A
-         * corridor receive can drain with the next setup consumer. */
-        if(h_slots) {g_transport_setup_pending = true;}
+        /* Corridor receives (class_id >= 0) drain with the next setup consumer independent of h_slots. */
+        if(class_id >= 0 || h_slots) {g_transport_setup_pending = true;}
         if(gizmo_gpu_check_last_error("tsub_restore_t2_unpack_dev", n, 0)) {return 1;}
     } catch(...) {
         try { Kokkos::fence("tsub_restore_t2_unpack_dev_recover"); }
@@ -5305,7 +5306,7 @@ int transport_restore_full_pack_device(const int *d_slots, char *d_buf, int n, s
 }
 
 int transport_restore_full_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
-                                         const int *h_slots, int /*class_id*/)
+                                         const int *h_slots, int class_id)
 {
     if(rb != sizeof(struct transport_restore_full_payload)
        || gizmo_particle_storage_is_device_resident() == 0) {
@@ -5472,7 +5473,8 @@ int transport_restore_full_unpack_device(const int *d_slots, const char *d_buf, 
 #endif
                 }
             });
-        if(h_slots) {Kokkos::fence("tsub_restore_full_unpack_dev_fence");}
+        if(class_id >= 0) {g_transport_setup_pending = true;}
+        else if(h_slots) {Kokkos::fence("tsub_restore_full_unpack_dev_fence");}
         if(gizmo_gpu_check_last_error("tsub_restore_full_unpack_dev", n, 0)) {return -1;}
     } catch(...) {
         try { Kokkos::fence("tsub_restore_full_unpack_dev_recover"); }
@@ -6005,6 +6007,7 @@ static struct {
     uint64_t stamp = 0;
     bool stride_pending = false;
     bool sorted_rows = false;
+    bool borrowed_send_slots = false;
     const int *neighbors = nullptr;
     const int *active = nullptr;
     const int64_t *offsets = nullptr;
@@ -6013,11 +6016,20 @@ static struct {
 
 void transport_level_gpu_end(const int *neighbors, int64_t pairs)
 {
-    if(g_level_device.rows == 0) {return;}
+    if(g_level_device.rows == 0) {
+        if(g_level_device.borrowed_send_slots) {
+            ghost_send_slots_borrow_end();
+            g_level_device.borrowed_send_slots = false;
+        }
+        return;
+    }
     transport_subcycle_gpu_finish_setup();
     g_transport_level_gpu_active = false;
     if(g_level_device.stride_pending) {
         hydro_substep_release_fence_checked("tsub_level_release", "transport_level_gpu_end");
+    }
+    if(g_level_device.borrowed_send_slots) {
+        ghost_send_slots_borrow_end();
     }
     g_substep_uploaded_sorted_rows = (neighbors && g_level_device.sorted_rows) ? g_level_device.rows : 0;
     g_level_device = {};
@@ -6078,14 +6090,19 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
 #endif
 
     int sends = 0;
-    const int *send_slots = ghost_get_send_home_idx(&sends);
+    const int *dev_send_slots = ghost_get_send_home_idx_device(&sends);
+    if(dev_send_slots) {
+        ghost_send_slots_borrow_begin();
+        g_level_device.borrowed_send_slots = true;
+    }
+    const int *send_slots = dev_send_slots ? nullptr : ghost_get_send_home_idx(&sends);
     const int ghosts = ghost_get_num_ghosts(), ghost_base = ghost_get_num_local();
     const int gas_slots = N_gas + ghosts;
     const size_t row_int = (size_t)rows * sizeof(int);
     const size_t pair_bytes = (size_t)(pairs > 0 ? pairs : 1) * sizeof(int);
     const size_t offset_bytes = ((size_t)rows + 1) * sizeof(int64_t);
     const size_t stride_bytes = (size_t)slots * sizeof(uint64_t);
-    const size_t send_bytes = (size_t)sends * sizeof(int);
+    const size_t send_bytes = (sends > 0 && !dev_send_slots) ? ((size_t)sends * sizeof(int)) : 0;
     /* One extra device int lets smoothing append its scalar change vote to the
      * boundary export, so the pinned host result is filled by one D2H copy. */
     const size_t export_count = (size_t)IMAX(rows + ghosts, sends) + 1;
@@ -6107,6 +6124,10 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
     g_substep_dev_pool_acquiring = 1;  /* The headroom query can trim idle pools. */
     if(!gizmo_device_has_room(bytes, 0.5)) {
         g_substep_dev_pool_acquiring = 0;
+        if(g_level_device.borrowed_send_slots) {
+            ghost_send_slots_borrow_end();
+            g_level_device.borrowed_send_slots = false;
+        }
         return 0;
     }
     g_level_device.rows = rows;
@@ -6159,7 +6180,9 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
     scratch += tdt_bytes;
     g_level_device.need = (int *)scratch;
     scratch += need_bytes;
-    if(sends > 0) {g_level_device.send_slots = (int *)scratch;}
+    if(sends > 0) {
+        g_level_device.send_slots = dev_send_slots ? const_cast<int *>(dev_send_slots) : (int *)scratch;
+    }
     scratch += send_bytes;
     if(export_bytes) {g_level_device.next_stride = (int *)scratch; g_level_device.halo = g_level_device.next_stride;}
     const size_t host_count = std::max(export_count, (size_t)sends + 1);
@@ -6174,8 +6197,9 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
         transport_level_gpu_end(nullptr, 0);
         return 0;
     }
+    const bool upload_sends = (sends > 0 && !dev_send_slots);
     if(have_dev_csr) {
-        if(sends > 0 && !gizmo_gpu_copy_to_device_staged(g_level_device.send_slots, send_slots, send_bytes)) {
+        if(upload_sends && !gizmo_gpu_copy_to_device_staged(g_level_device.send_slots, send_slots, send_bytes)) {
             transport_level_gpu_end(nullptr, 0);
             return 0;
         }
@@ -6186,15 +6210,15 @@ int transport_level_gpu_begin(const int *active, const int64_t *offsets, const i
             {g_substep_dev_neighbors, neighbors, (size_t)pairs * sizeof(int)},
             {g_level_device.send_slots, send_slots, send_bytes}
         };
-        const int n_regions = sends > 0 ? 4 : 3;
+        const int n_regions = upload_sends ? 4 : 3;
         if(!gizmo_gpu_copy_to_device_staged_batch(regions, n_regions)) {
             transport_level_gpu_end(nullptr, 0);
             return 0;
         }
     }
-    if(!have_dev_csr || sends > 0) {
-        /* The staged upload drained any Tier-2 unpack. With zero sends and a
-         * device CSR, the receive events still own the slots. */
+    if(!have_dev_csr || upload_sends) {
+        /* The staged upload drained any pending restore unpack. With resident
+         * send slots and a device CSR, the default stream remains ordered. */
         g_transport_setup_pending = false;
         ghost_plan_device_recv_fenced();
     }
@@ -6513,6 +6537,11 @@ int transport_level_gpu_export_strides(const int *slots, int *host_strides, bool
     const int ng = (all_rows && include_ghosts) ? g_level_device.ghosts : 0;
     const int gb = g_level_device.ghost_base;
     if(n == 0 && ng == 0) {return 1;}
+    if(n > 0 && !slots) {
+        gizmo_request_controlled_stop(90009004, "transport_level_gpu_export_strides: missing host slot list",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
     const int *d_slots = all_rows ? g_level_device.active : g_level_device.send_slots;
     int *out = g_level_device.next_stride;
     int *host = g_level_device.host_result;
@@ -8821,6 +8850,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
     const bool exec_on_host = (run_on_host != 0 && gizmo_gpu_default_space_is_host() == 0);
     if(exec_on_host) {
+#ifdef TRANSPORT_SUBCYCLE
+        if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {transport_subcycle_gpu_finish_setup();}
+#endif
         hydro_substep_wakeup_zero_drain_if_pending();
     }
     if(!exec_on_host) {
@@ -10564,6 +10596,7 @@ bool transport_gradients_evaluate_gpu(
     (void)update_gas_and_ir_kappas;
     if(num_active <= 0) {return false;}
     const bool exec_on_host = (run_on_host != 0 && gizmo_gpu_default_space_is_host() == 0);
+    if(exec_on_host) {transport_subcycle_gpu_finish_setup();}
     struct particle_data *P_gpu = P_host;
     struct gas_cell_data *CellP_gpu = CellP_host;
     if(!exec_on_host) {

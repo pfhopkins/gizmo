@@ -1353,6 +1353,10 @@ static inline uint32_t gizmo_hash_slot_u32(int x)
     return u;
 }
 const int *ghost_get_send_home_idx(int *count_out);
+int ghost_get_send_home_count(void);
+const int *ghost_get_send_home_idx_device(int *count_out);
+void ghost_send_slots_borrow_begin(void);
+void ghost_send_slots_borrow_end(void);
 int ghost_send_home_lookup_status(int max_cold_send);
 int ghost_send_home_contains(int idx);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
@@ -1409,6 +1413,7 @@ struct ghost_compact_record {
     int (*pack_device)(const int *d_slots, char *d_buf, int n, size_t rb);
     int (*unpack_device)(const int *d_slots, const char *d_buf, int n, size_t rb, const int *h_slots, int class_id);
     bool native_hydro = false;  /* On GTL, admit both device callbacks or fail the protocol. */
+    bool device_direct = false; /* Opt verified device-native transport records into gx_corridor_run_direct without hydro diag accounting. */
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 int ghost_refresh_values_compact_restore(const struct ghost_compact_record *rec);
@@ -1461,8 +1466,15 @@ enum {
 };
 int  ghost_corridor_plan_build(size_t max_rec_bytes);
 int  ghost_corridor_plan_is_valid(void);
+int  ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range);
 int  ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id);
+int  ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id);
 void ghost_corridor_plan_clear(void);
+#ifdef TRANSPORT_SUBCYCLE
+size_t transport_subcycle_restore_max_bytes(void);
+#else
+static inline size_t transport_subcycle_restore_max_bytes(void) { return 0; }
+#endif
 /* Request-driven ghost-exchange wire query (shared by mesh/ghost_exchange.cc & hydro/density_gpu.cc). */
 struct gx_query_t {
     double pos[3];

@@ -1570,8 +1570,6 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
 
     const int num_ghosts = ghost_get_num_ghosts();
     const int num_local  = ghost_get_num_local();
-    int *home_rank  = ghost_get_home_rank();
-    int *home_index = ghost_get_home_index();
 
     /* Extract the same sparse payload on the backend that ran the fluxes when host is requested. */
     int *nz_g = nullptr, *nz_w = nullptr;
@@ -1646,14 +1644,22 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
             gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: scratch metadata allocation failed",
                                           __FILE__, __LINE__, __FUNCTION__);
         }
-        for (int k = 0; k < n_nz; k++) {
-            const int g = nz_g[k];
-            const int r = home_rank[g];
-            if (r == ThisTask || r < 0 || r >= NTask) continue;
-            const int p = find_peer_slot(r);
-            if (p >= 0) {
-                wk.nz_peer[(size_t)k] = p;
-                wk.p_send_cnt[(size_t)p]++;
+        if (n_nz > 0) {
+            int *home_rank = ghost_get_home_rank();
+            if (!home_rank) {
+                free_nz();
+                gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: owner rank map unavailable",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            for (int k = 0; k < n_nz; k++) {
+                const int g = nz_g[k];
+                const int r = home_rank[g];
+                if (r == ThisTask || r < 0 || r >= NTask) continue;
+                const int p = find_peer_slot(r);
+                if (p >= 0) {
+                    wk.nz_peer[(size_t)k] = p;
+                    wk.p_send_cnt[(size_t)p]++;
+                }
             }
         }
 
@@ -1692,6 +1698,12 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
                                           __FILE__, __LINE__, __FUNCTION__);
         }
         if (total_send > 0) {
+            int *home_index = ghost_get_home_index();
+            if (!home_index) {
+                free_nz();
+                gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: owner index map unavailable",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
             for (int k = 0; k < n_nz; k++) {
                 const int p = wk.nz_peer[(size_t)k];
                 if (p < 0) continue;
@@ -1750,9 +1762,18 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
 
     /* Fallback dense Alltoall/Alltoallv if peer topology is unavailable. */
     std::vector<int> sc((size_t)NTask, 0), rc((size_t)NTask, 0);
-    for (int k = 0; k < n_nz; k++) {
-        const int r = home_rank[nz_g[k]];
-        if (r != ThisTask && r >= 0 && r < NTask) { sc[(size_t)r]++; }
+    int *dense_home_rank = nullptr;
+    if (n_nz > 0) {
+        dense_home_rank = ghost_get_home_rank();
+        if (!dense_home_rank) {
+            free_nz();
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback (dense): owner rank map unavailable",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        for (int k = 0; k < n_nz; k++) {
+            const int r = dense_home_rank[nz_g[k]];
+            if (r != ThisTask && r >= 0 && r < NTask) { sc[(size_t)r]++; }
+        }
     }
     MPI_Alltoall(sc.data(), 1, MPI_INT, rc.data(), 1, MPI_INT, MPI_COMM_WORLD);
     std::vector<int> sd((size_t)NTask, 0), rd((size_t)NTask, 0);
@@ -1764,11 +1785,17 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
     local_records_sent = (long long) total_send;
     std::vector<WakeupWire> sbuf((size_t)total_send), rbuf((size_t)total_recv);
     if (total_send > 0) {
+        int *dense_home_index = ghost_get_home_index();
+        if (!dense_home_index) {
+            free_nz();
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback (dense): owner index map unavailable",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
         std::vector<int> cur = sd;
         for (int k = 0; k < n_nz; k++) {
-            const int r = home_rank[nz_g[k]];
+            const int r = dense_home_rank[nz_g[k]];
             if (r != ThisTask && r >= 0 && r < NTask) {
-                sbuf[(size_t)(cur[(size_t)r]++)] = {home_index[nz_g[k]], nz_w[k]};
+                sbuf[(size_t)(cur[(size_t)r]++)] = {dense_home_index[nz_g[k]], nz_w[k]};
             }
         }
     }

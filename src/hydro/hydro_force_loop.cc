@@ -296,8 +296,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
      * while active ranks stay at 1 until cleanup_device_context confirms *need_wakeup_uvm==0. */
     g_hf_last_call_had_wakeup = (args.num_active > 0) ? 1 : 0;
     if(hf_uses_native_reverse()) {
-        int exports = 0;
-        (void)ghost_get_send_home_idx(&exports);
+        const int exports = ghost_get_send_home_count();
         if((exports || ghost_get_num_ghosts()) && !gizmo_particle_storage_device_reads_in_place()) {
             gizmo_fatal_hard_exit_reviewed(90009004, "native hydro reverse requires device-readable canonical storage",
                                            __FILE__, __LINE__, __FUNCTION__);

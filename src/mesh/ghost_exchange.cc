@@ -4447,6 +4447,9 @@ int ghost_wb_peer_topology(const int **peers_out, int *n_peers_out,
 static struct {
     int parked, num_local, num_gas_live, num_ghosts, send_home_count;
     int *home_rank, *home_index, *recv_count, *recv_disp, *send_count, *send_disp, *send_home_idx;
+    int *send_home_dev, *home_dev;
+    size_t home_dev_cap;
+    int home_dev_valid;
     ghost_send_set_t send_home_set;
     integertime current_ti;
     long long identity_epoch;
@@ -4460,13 +4463,14 @@ static void gx_corridor_plan_discard_parked();
 int ghost_pool_park(void)
 {
     if(NumPart_before_ghost < 0 || g_parked_pool.parked) {return 0;}
-    if(!gx_materialize_send_slots()) {
-        gizmo_fatal_hard_exit_reviewed(90009004, "ghost park: send list materialization failed",
+    const bool has_valid_home_dev = (g_ghost_home_dev_epoch != 0
+                                     && g_ghost_home_dev_epoch == g_ghost_provenance_epoch
+                                     && g_ghost_home_dev != nullptr);
+    if(!has_valid_home_dev && !ghost_home_index_map && NumGhostParticles > 0) {
+        gizmo_fatal_hard_exit_reviewed(90009004, "ghost park: owner provenance unavailable on host or device",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
-    gx_release_send_slots_device();
-    (void)ghost_get_home_index();
-    g_ghost_home_dev_epoch = 0;   /* a restored pool is a new epoch and re-uploads its owners */
+    g_ghost_home_dev_epoch = 0;   /* live epoch cleared; ownership transfers to parked pool below */
     gpu_sidx_ghost_pool_cleanup();
     ghost_refresh_stride_plan_clear();
     gx_corridor_plan_park();
@@ -4483,6 +4487,14 @@ int ghost_pool_park(void)
     g_parked_pool.recv_count = ghost_wb_recv_count;    g_parked_pool.recv_disp = ghost_wb_recv_disp;
     g_parked_pool.send_count = ghost_wb_send_count;    g_parked_pool.send_disp = ghost_wb_send_disp;
     g_parked_pool.send_home_idx = ghost_send_home_idx;
+    g_parked_pool.send_home_dev = g_ghost_send_home_dev;
+    g_parked_pool.home_dev = has_valid_home_dev ? g_ghost_home_dev : nullptr;
+    g_parked_pool.home_dev_cap = has_valid_home_dev ? g_ghost_home_dev_cap : 0;
+    g_parked_pool.home_dev_valid = has_valid_home_dev ? 1 : 0;
+    if(has_valid_home_dev) {
+        g_ghost_home_dev = nullptr;
+        g_ghost_home_dev_cap = 0;
+    }
     g_parked_pool.send_home_set = ghost_send_home_set;
     g_parked_active_peers.swap(g_active_peers);
     g_active_peers.clear();
@@ -4490,7 +4502,7 @@ int ghost_pool_park(void)
     g_active_peers_valid = 0;
     ghost_home_rank_map = ghost_home_index_map = NULL;
     ghost_wb_recv_count = ghost_wb_recv_disp = ghost_wb_send_count = ghost_wb_send_disp = NULL;
-    ghost_send_home_idx = NULL; ghost_send_home_count = 0;
+    ghost_send_home_idx = NULL; g_ghost_send_home_dev = nullptr; ghost_send_home_count = 0;
     ghost_send_home_set = {NULL, 0u, NULL, 0, 0, 0};
     NumPart = NumPart_before_ghost; N_gas = N_gas_before_ghost;
     NumGhostParticles = 0; NumPart_before_ghost = -1; g_ghost_pool_current_ti = -1;
@@ -4509,6 +4521,9 @@ int ghost_pool_restore(void)
     ghost_wb_recv_count = g_parked_pool.recv_count;    ghost_wb_recv_disp = g_parked_pool.recv_disp;
     ghost_wb_send_count = g_parked_pool.send_count;    ghost_wb_send_disp = g_parked_pool.send_disp;
     ghost_send_home_idx = g_parked_pool.send_home_idx; ghost_send_home_count = g_parked_pool.send_home_count;
+    gx_release_send_slots_device();
+    g_ghost_send_home_dev = g_parked_pool.send_home_dev;
+    g_parked_pool.send_home_dev = nullptr;
     ghost_send_home_set = g_parked_pool.send_home_set;
     g_parked_pool.send_home_set = {NULL, 0u, NULL, 0, 0, 0};
     g_active_peers.swap(g_parked_active_peers);
@@ -4518,6 +4533,19 @@ int ghost_pool_restore(void)
     g_parked_active_peers_valid = 0;
     g_parked_pool.parked = 0;
     g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */
+    if(g_parked_pool.home_dev_valid && g_parked_pool.home_dev) {
+        if(g_ghost_home_dev) {
+            gizmo_gpu_free_device(g_ghost_home_dev);
+        }
+        g_ghost_home_dev = g_parked_pool.home_dev;
+        g_ghost_home_dev_cap = g_parked_pool.home_dev_cap;
+        g_ghost_home_dev_epoch = g_ghost_provenance_epoch;
+    } else {
+        g_ghost_home_dev_epoch = 0;
+    }
+    g_parked_pool.home_dev = nullptr;
+    g_parked_pool.home_dev_cap = 0;
+    g_parked_pool.home_dev_valid = 0;
     g_ghost_pool_current_ti = -1; /* values unspecified until refreshed */
     const bool same_owners = g_parked_pool.identity_epoch == g_supply_identity_epoch
         && g_parked_pool.layout_generation == particle_arena::layout_stamp().generation;
@@ -4533,6 +4561,16 @@ void ghost_pool_discard_parked(void)
     free(g_parked_pool.home_rank); free(g_parked_pool.home_index);
     free(g_parked_pool.recv_count);
     free(g_parked_pool.send_home_idx);
+    if(g_parked_pool.send_home_dev) {
+        gx_recv_release_send_slots(g_parked_pool.send_home_dev);
+        g_parked_pool.send_home_dev = nullptr;
+    }
+    if(g_parked_pool.home_dev) {
+        gizmo_gpu_free_device(g_parked_pool.home_dev);
+        g_parked_pool.home_dev = nullptr;
+        g_parked_pool.home_dev_cap = 0;
+    }
+    g_parked_pool.home_dev_valid = 0;
     ghost_send_set_free(&g_parked_pool.send_home_set);
     g_parked_active_peers.clear();
     g_parked_active_peers_valid = 0;
@@ -5640,13 +5678,64 @@ static void gx_corridor_plan_discard_parked()
 void ghost_corridor_plan_restore_parked(bool matching_layout)
 {
     if(matching_layout && g_parked_corridor_plan.valid
-       && g_parked_corridor_plan.built_ti == All.Ti_Current) {
+       && g_parked_corridor_plan.built_ti == All.Ti_Current
+       && g_parked_corridor_plan.layout.generation == particle_arena::layout_stamp().generation) {
         std::swap(g_corridor_plan, g_parked_corridor_plan);
         g_corridor_plan.epoch = g_ghost_provenance_epoch;
         g_corridor_plan.layout = particle_arena::layout_stamp();
     }
     gx_corridor_plan_discard_parked();
 }
+
+int ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range)
+{
+    if(rec_bytes == 0 || gizmo_controlled_stop_local_reason() != nullptr) {return 0;}
+    if(g_restored_send_slots_ti != All.Ti_Current) {return 0;}
+    if(!gizmo_mpi_gpu_direct_enabled() || !gizmo_particle_storage_device_reads_in_place()
+       || gizmo_gpu_is_host_backend()) {return 0;}
+    const GhostStridePlan &p = g_parked_corridor_plan;
+    if(!p.valid || !p.device_maps || p.built_ti != All.Ti_Current
+       || p.layout.generation != particle_arena::layout_stamp().generation
+       || p.max_rec_bytes < rec_bytes) {return 0;}
+    const size_t n_peers = p.peers.size();
+    auto check_range = [&](int r, int &max_ns, int &max_nr) -> bool {
+        if(!p.flat_built[r] || !p.dev_flat_built[r]) {return false;}
+        if(p.send_peer_off[r].size() != n_peers + 1 || p.recv_peer_off[r].size() != n_peers + 1) {return false;}
+        const int ns = p.send_peer_off[r].back();
+        const int nr = p.recv_peer_off[r].back();
+        if(ns < 0 || nr < 0) {return false;}
+        if(ns > 0 && !p.d_send_flat[r]) {return false;}
+        if(nr > 0 && !p.d_recv_flat[r]) {return false;}
+        if((size_t)ns > SIZE_MAX / rec_bytes || (size_t)nr > SIZE_MAX / rec_bytes) {return false;}
+        if(ns > max_ns) {max_ns = ns;}
+        if(nr > max_nr) {max_nr = nr;}
+        return true;
+    };
+    int max_ns = 0, max_nr = 0;
+    if(!check_range(GHOST_CORRIDOR_ALL_GHOSTS, max_ns, max_nr)) {return 0;}
+    if(require_inactive_range && !check_range(GHOST_CORRIDOR_INACTIVE_GAS, max_ns, max_nr)) {return 0;}
+    try {
+        if(g_corridor_bufs.reqs.size() < 2 * n_peers + 1) {g_corridor_bufs.reqs.resize(2 * n_peers + 1);}
+        if(g_corridor_bufs.statuses.size() < 2 * n_peers + 1) {g_corridor_bufs.statuses.resize(2 * n_peers + 1);}
+    } catch(const std::bad_alloc &) {
+        return 0;
+    }
+    const GxMpiBufferUse wire_use;
+    if(max_ns > 0 && !gx_plan_grow_wire(g_corridor_bufs, g_corridor_bufs.d_send_buf, g_corridor_bufs.d_send_cap,
+                                        (size_t)max_ns * rec_bytes, "gx_corridor_direct_send")) {
+        return 0;
+    }
+    int slot = -1;
+    if(max_nr > 0 && !gx_plan_recv_acquire(g_corridor_bufs, (size_t)max_nr * rec_bytes, slot,
+                                           "gx_corridor_direct_recv")) {
+        return 0;
+    }
+    return (gizmo_controlled_stop_local_reason() == nullptr) ? 1 : 0;
+}
+
+static int g_send_slots_borrow_count = 0;
+void ghost_send_slots_borrow_begin(void) { g_send_slots_borrow_count++; }
+void ghost_send_slots_borrow_end(void) { if(g_send_slots_borrow_count > 0) {g_send_slots_borrow_count--;} }
 
 static int gx_mpi_buffers_trim_if_idle(bool shutdown)
 {
@@ -5658,7 +5747,7 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
         g_ghost_home_dev = nullptr; g_ghost_home_dev_cap = 0; g_ghost_home_dev_epoch = 0;
         trimmed = 1;
     }
-    if(g_ghost_send_home_dev && ghost_send_home_idx) {
+    if(g_ghost_send_home_dev && ghost_send_home_idx && g_send_slots_borrow_count == 0) {
         gx_stride_fence_device_safe(dev_fenced);
         gx_release_send_slots_device();
         trimmed = 1;
@@ -5747,6 +5836,7 @@ int ghost_mpi_buffers_trim_if_idle(void)
 void ghost_refresh_stride_plan_release_all(void)
 {
     ghost_wakeup_scratch_trim_if_idle();
+    ghost_pool_discard_parked();
     ghost_refresh_stride_plan_clear();
     ghost_corridor_plan_clear();
     (void)gx_corridor_map_scratch_trim(true);
@@ -6303,12 +6393,12 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
     if(&plan == &g_stride_plan) {g_tsub_diag_sync_calls++;}
     const int n_peers = (int)plan.peers.size();
     const int tag = tag_base + (int)(wire.seq++ & 63u);
-    if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled() && rec->native_hydro) {
+    if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled() && (rec->native_hydro || rec->device_direct)) {
         return n_peers ? gx_corridor_run_direct(plan, wire, *rec, lo, hi, flat_idx, tag) : 1;
     }
     if(plan.device_maps) {
-        // Transport records may decline device pack on a rank. Their host fallback
-        // borrows these maps on demand and retains the same peer and slot order.
+        // Legacy records without device_direct may decline device pack on a rank.
+        // Their host fallback borrows these maps on demand and retains the same peer and slot order.
         const int ns = plan.send_peer_off[flat_idx].back();
         const int nr = plan.recv_peer_off[flat_idx].back();
         try {
@@ -7563,6 +7653,17 @@ int ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id
     return gx_plan_run_impl(g_corridor_plan, g_corridor_bufs, rec, lo, hi, range_id, 27464);
 }
 
+int ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id)
+{
+    gx_corridor_wire_require(ghost_corridor_plan_run(rec, range_id) != 0,
+                             "corridor direct restore failed after collective preflight");
+    if(range_id == GHOST_CORRIDOR_ALL_GHOSTS) {
+        g_ghost_pool_current_ti = All.Ti_Current;
+        ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+    }
+    return 1;
+}
+
 /* Pure P2P GPU-direct unfiltered 1-round compact ghost exchange (used by ghost_refresh_values_with
  * for compact restore_t1 and synchronous unfiltered compact refreshes). Host metadata vectors are
  * pre-allocated before the collective admission vote. Returns 1 on complete local success, 0 on abort/error. */
@@ -8088,6 +8189,19 @@ int ghost_require_no_live_pool_for_layout_change(const char *who)
     return 1;
 }
 int ghost_get_num_ghosts(void) { return NumGhostParticles; }
+int ghost_get_send_home_count(void)
+{
+    return (NumPart_before_ghost >= 0 && ghost_send_home_count > 0) ? ghost_send_home_count : 0;
+}
+const int *ghost_get_send_home_idx_device(int *count_out)
+{
+    if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || !g_ghost_send_home_dev) {
+        if(count_out) {*count_out = 0;}
+        return nullptr;
+    }
+    if(count_out) {*count_out = ghost_send_home_count;}
+    return g_ghost_send_home_dev;
+}
 const int *ghost_get_send_home_idx(int *count_out)
 {
     if(NumPart_before_ghost < 0 || ghost_send_home_count <= 0 || !gx_materialize_send_slots() || ghost_send_home_idx == NULL) {
@@ -8167,7 +8281,10 @@ int *ghost_get_home_index(void)
     std::lock_guard<std::mutex> lock(g_home_materialize_mutex);
     if(!ghost_home_index_map && NumGhostParticles > 0) {
         const int *device = ghost_get_home_index_device();
-        if(!device) {return nullptr;}
+        if(!device) {
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost provenance: owner index unavailable on host or device",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
         const size_t bytes = (size_t)NumGhostParticles * sizeof(int);
         int *map = (int *)malloc(bytes);
         if(!map || !gizmo_gpu_copy_from_device_staged(map, device, bytes)) {
