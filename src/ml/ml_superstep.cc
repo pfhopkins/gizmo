@@ -1055,26 +1055,28 @@ static double ml_ss_soft_dphi_dr_over_r_dev(double r2, double h)
     return (r2 > 1.0e-60) ? (1.0 / (r2 * sqrt(r2))) : 0.0;
 }
 
-/* Shared verified gravity softening kernel peak ceiling C_kern >= max_{u in (0,1]} u * g(u)
- * for |a_ij| <= C_kern * G * m / h^2 across all admitted GIZMO kernels (R11 P0-1). */
+/* Shared verified gravity softening kernel peak ceiling C_kern > sup_{u > 0} u * g(u)
+ * for |a_ij| <= C_kern * G * m / h^2 across all admitted GIZMO kernels (R11 P0-1).
+ * Exact analytic global maxima from kernel.h: KF1=1.3333, KF2=2.0100, KF3=2.631266 (u*=0.414155),
+ * KF4=3.2685, KF5=3.9107, KF6=2.9801, KF7=3.9430, KF9=4.9044. */
 static inline constexpr double ss_grav_kernel_peak_ceiling(void)
 {
 #if !defined(KERNEL_FUNCTION) || (KERNEL_FUNCTION == 3)
-    return 4.0; /* Cubic spline exact peak 2.6313 at u=0.4142 < 4.0 */
+    return 2.64; /* Cubic spline exact global sup = 2.63126613 at u*=0.41415532 < 2.64 */
 #elif (KERNEL_FUNCTION == 1)
-    return 2.0; /* Linear ramp exact peak 1.3333 < 2.0 */
+    return 1.34; /* Linear ramp exact global sup = 1.333333 < 1.34 */
 #elif (KERNEL_FUNCTION == 2)
-    return 3.0; /* Quadratic exact peak 2.0100 < 3.0 */
+    return 2.02; /* Quadratic exact global sup = 2.010019 < 2.02 */
 #elif (KERNEL_FUNCTION == 4)
-    return 4.0; /* Quartic spline peak < 4.0 */
+    return 3.27; /* Quartic spline exact global sup = 3.268506 < 3.27 */
 #elif (KERNEL_FUNCTION == 5)
-    return 5.0; /* Quintic spline peak < 5.0 */
+    return 3.92; /* Quintic spline exact global sup = 3.910746 < 3.92 */
 #elif (KERNEL_FUNCTION == 6)
-    return 4.0; /* Wendland C2 exact peak 2.9801 < 4.0 */
+    return 2.99; /* Wendland C2 exact global sup = 2.980085 < 2.99 */
 #elif (KERNEL_FUNCTION == 7)
-    return 5.0; /* Wendland C4 exact peak 3.9430 < 5.0 */
+    return 3.95; /* Wendland C4 exact global sup = 3.943027 < 3.95 */
 #elif (KERNEL_FUNCTION == 9)
-    return 6.0; /* Wendland C6 exact peak 4.9044 < 6.0 */
+    return 4.91; /* Wendland C6 exact global sup = 4.904402 < 4.91 */
 #else
     return 8.0; /* Conservative ceiling for any other kernel */
 #endif
@@ -13886,7 +13888,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     if(!(2.1 > r_cur_iso && 2.1 < r_swept_df && r_swept_df > 3.0 && r_swept_df < 10.0 &&
                          10.0 < r_swept_den && r_swept_den >= 52.0 &&
                          viol_den_mid && !viol_df_mid && !viol_den_ok &&
-                         peak_cubic > 2.63 && c_ceil >= peak_cubic && c_ceil >= 4.0)) {
+                         peak_cubic > 2.631 && c_ceil > peak_cubic && c_ceil >= 2.64)) {
                         ok = 0;
                     }
                 }
@@ -13999,7 +14001,11 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             u_ref[p] = uc;
                         }
                         if(b_on == 0 && !(u_ref[0] > u0_g + 0.10 && u_ref[1] < u0_g - 0.10)) {ok = 0;}
-                        const double tol_u = (b_on == 0) ? 2.0e-3 : 2.0e-2;
+                        /* Adiabatic: exact 1/gamma enthalpy-to-u parity (< 2e-3).
+                         * Beta-cooling over large-e half-orbit: O(e*dt/tc) Jensen spread (< 6e-2) vs fine substeps,
+                         * AND strict < 1e-3 cross-kernel agreement across all 4 production kernels! */
+                        const double tol_u = (b_on == 0) ? 2.0e-3 : 6.0e-2;
+                        double u_k0[2] = {0.0, 0.0};
                         for(int kind = 0; kind < 4; kind++) {
                             if(kind == 0) {
                                 ml_ss_launch_propose_gas_kdk_kernel(
@@ -14025,11 +14031,13 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             Kokkos::deep_copy(exec_g, hp_ok,   dp_ok);
                             exec_g.fence();
                             for(int p = 0; p < 2; p++) {
+                                if(kind == 0) {u_k0[p] = hp_gout(p, 0);}
                                 const double err_u = fabs(hp_gout(p, 0) - u_ref[p]) / (u_ref[p] + 1.0e-12);
-                                if(!(hp_ok(p) == 1 && err_u < tol_u)) {
+                                const double err_x = fabs(hp_gout(p, 0) - u_k0[p])  / (u_k0[p]  + 1.0e-12);
+                                if(!(hp_ok(p) == 1 && err_u < tol_u && err_x < 1.0e-3)) {
                                     if(rank == 0) {
-                                        printf("ML_SS_U8G_FAIL b=%d kind=%d p=%d ok=%d u=%.5f ref=%.5f err=%.4e\n",
-                                               b_on, kind, p, hp_ok(p), hp_gout(p,0), u_ref[p], err_u);
+                                        printf("ML_SS_U8G_FAIL b=%d kind=%d p=%d ok=%d u=%.5f ref=%.5f k0=%.5f err=%.4e err_x=%.4e\n",
+                                               b_on, kind, p, hp_ok(p), hp_gout(p,0), u_ref[p], u_k0[p], err_u, err_x);
                                         fflush(stdout);
                                     }
                                     ok = 0;
