@@ -1087,7 +1087,6 @@ void face_closure_projection_calc(void)
                             if(!phi_1red_init_dir(delta)) { need_retry = true; break; }
                             continue;
                         }
-                        if(rz_new <= cg0_tol) { rz_glob = rz_new; cg0_converged = true; break; }
                         const double beta = rz_new / rz_glob;
                         const double delta_new = gamma - (beta / alpha) * rz_new;
                         if(delta_new <= 1e-3 * gamma || !isfinite(delta_new) || !isfinite(beta)) {
@@ -1990,12 +1989,6 @@ void face_closure_projection_calc(void)
                             if(!step_col[kb] || verify_cols[kb]) continue;
                             const double rz_new = red_glob[kb];
                             const double gamma = red_glob[3 + kb];
-                            if(rz_new <= cg1_tol[kb]) {
-                                rz_glob[kb] = rz_new;
-                                col_converged[kb] = true;
-                                active_cols[kb] = 0;
-                                continue;
-                            }
                             const double beta = rz_new / rz_glob[kb];
                             const double delta_new = gamma - (beta / alpha_col[kb]) * rz_new;
                             if(delta_new <= 1e-3 * gamma || !isfinite(delta_new) || !isfinite(beta)) {
