@@ -1121,7 +1121,7 @@ struct DensitySpec {
                     }
                 } else {
                     if (scratch.right == 0 && scratch.left == 0) {
-                        printf("DensitySpec::after_iter: Right==0 && Left==0 && KernelRadius=%g (task=%d i=%d)\n", new_h, this_task, i); KOKKOS_IF_ON_HOST((fflush(stdout);))
+                        GIZMO_DEVICE_DIAG_PRINTF("DensitySpec::after_iter: Right==0 && Left==0 && KernelRadius=%g (task=%d i=%d)\n", new_h, this_task, i); KOKKOS_IF_ON_HOST((fflush(stdout);))
                         stop_code = 90001009;
                         return IterResult{IterStatus::Converged, (double)new_h};   /* graceful: bad-stop set; stop iterating this active with the last finite radius; drains at runner completion -> phase poll (per-active: NO immediate collective) */
                     }

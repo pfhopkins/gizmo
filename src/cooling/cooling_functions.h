@@ -402,7 +402,7 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     /* The value returned is the damped step, which on a one-pass convergence sits halfway between the guess and the map; a
        caller repeating the solve at a nearby temperature does better to start the next one from the undamped map. */
     if(ne_map_out) {*ne_map_out = ne_map_last;}
-    if(!converged) {printf("failed to converge in find_abundances_and_rates(): logT_input=%g  rho_input=%g  ne_input=%g n_elec=%g neold=%g niter=%d target=%d ID=%ld shieldfac=%g cooling_return=%d\n", logT_input, rho_input, ne_input, n_elec, neold, niter, target, (long)(long long)target, shieldfac, return_cooling_mode); endrun(13);}
+    if(!converged) {GIZMO_DEVICE_DIAG_PRINTF("failed to converge in find_abundances_and_rates(): logT_input=%g  rho_input=%g  ne_input=%g n_elec=%g neold=%g niter=%d target=%d ID=%ld shieldfac=%g cooling_return=%d\n", logT_input, rho_input, ne_input, n_elec, neold, niter, target, (long)(long long)target, shieldfac, return_cooling_mode); endrun(13);}
 
     *nH0_guess=nH0; *nHe0_guess=nHe0; *nHp_guess=nHp; *nHep_guess=nHep; *nHepp_guess=nHepp; *ne_guess=n_elec;
     const double gJH0_rad = sqrt(shieldfac) * (tables->cooling->gJH0 / 2.29e-10);
@@ -605,7 +605,7 @@ void report_temperature_exhaustion(double temp, double temp_old, double u, doubl
 {
     if(isfinite(temp) && isfinite(temp_old) && temp > 0. && temp_old > 0. &&
        !temperature_iteration_continues(temp, temp_old, 1)) {return;}
-    printf("failed to converge in convert_u_to_temp(): u_input=%.17g rho_input=%.17g n_elec_out=%.17g temp=%.17g temp_old=%.17g iter_cap=%d target=%d ID=%llu\n",
+    GIZMO_DEVICE_DIAG_PRINTF("failed to converge in convert_u_to_temp(): u_input=%.17g rho_input=%.17g n_elec_out=%.17g temp=%.17g temp_old=%.17g iter_cap=%d target=%d ID=%llu\n",
            u, rho, ne, temp, temp_old, MAXITER, target, id);
     endrun(12);
 }

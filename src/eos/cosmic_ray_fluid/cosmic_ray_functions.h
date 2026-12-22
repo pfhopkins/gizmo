@@ -1556,26 +1556,26 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
     {
         if(dt_target < 1.e-8*dtime_cgs)
         {
-            printf("WARNING: timestep for subcycling wants to exceed limit: dt_min_e/p=%g/%g dt_tot=%g \n",dt_min_e,dt_min_p,dtime_cgs);
+            GIZMO_DEVICE_DIAG_PRINTF("WARNING: timestep for subcycling wants to exceed limit: dt_min_e/p=%g/%g dt_tot=%g \n",dt_min_e,dt_min_p,dtime_cgs);
 #if defined(CRFLUID_ALT_REACCEL_ONLY_DIFFUSIVE)
-            printf(" ID=%llu mode=%d nH=%g ne=%g vA=%g vA_ion=%g dt=%g Utot=%g hadronic_coeff=%g coulomb_coeff=%g brems_coeff_0=%g synchIC_coeff_0=%g (U_mag_eV=%g U_rad_eV=%g) dtmin=%g signflip=%d signkey=%d \n",(unsigned long long)pp[target].ID,mode_driftkick,nHcgs,n_elec,vA,vA_ion,dtime_cgs,Ucr_tot,hadronic_coeff,coulomb_coeff,brems_coeff_0,synchIC_coeff_0,U_mag_ev,U_rad_ev,DMIN(dt_min_e,dt_min_p),sign_flip_adiabatic_terms,sign_key_for_adiabatic_loop);
+            GIZMO_DEVICE_DIAG_PRINTF(" ID=%llu mode=%d nH=%g ne=%g vA=%g vA_ion=%g dt=%g Utot=%g hadronic_coeff=%g coulomb_coeff=%g brems_coeff_0=%g synchIC_coeff_0=%g (U_mag_eV=%g U_rad_eV=%g) dtmin=%g signflip=%d signkey=%d \n",(unsigned long long)pp[target].ID,mode_driftkick,nHcgs,n_elec,vA,vA_ion,dtime_cgs,Ucr_tot,hadronic_coeff,coulomb_coeff,brems_coeff_0,synchIC_coeff_0,U_mag_ev,U_rad_ev,DMIN(dt_min_e,dt_min_p),sign_flip_adiabatic_terms,sign_key_for_adiabatic_loop);
             for(k=0;k<N_CR_PARTICLE_BINS;k++) {
                 const double R0 = All.CR_global_rigidity_at_bin_center[k];
                 const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
                 const double x_m = All.CR_global_min_rigidity_in_bin[k] / R0;
                 const double x_p = All.CR_global_max_rigidity_in_bin[k] / R0;
                 const double Z = return_CRbin_CR_charge_in_e(-1, k);
-                printf("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g kappa=%g adiabatic_coeff=%g brem_c=%g stream_c=%g reacc_c=%g delta_DxxSlope=%g IC_sync_c=%g el_ion_coul_c=%g p_ion_coul_c_R/NR=%g/%g binratec=%g \n",k,Ucr[k],Z,R0,E_GeV,CR_check_if_bin_is_nonrelativistic(k),x_m,x_p,bin_slopes[k],kappa_i[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],reaccel_coeff[k],delta_diffcoeff[k],(E_GeV/E_rest_e_GeV) * synchIC_coeff_0,(e_coulomb_coeff + (1.+0.07*log(E_GeV)) * e_ion_coeff) / R0, (fabs(Z)/R0) * coulomb_coeff,0.88/ (R0*R0*R0 * fabs(Z)) * coulomb_coeff,bin_centered_rate_coeff[k]);
+                GIZMO_DEVICE_DIAG_PRINTF("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g kappa=%g adiabatic_coeff=%g brem_c=%g stream_c=%g reacc_c=%g delta_DxxSlope=%g IC_sync_c=%g el_ion_coul_c=%g p_ion_coul_c_R/NR=%g/%g binratec=%g \n",k,Ucr[k],Z,R0,E_GeV,CR_check_if_bin_is_nonrelativistic(k),x_m,x_p,bin_slopes[k],kappa_i[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],reaccel_coeff[k],delta_diffcoeff[k],(E_GeV/E_rest_e_GeV) * synchIC_coeff_0,(e_coulomb_coeff + (1.+0.07*log(E_GeV)) * e_ion_coeff) / R0, (fabs(Z)/R0) * coulomb_coeff,0.88/ (R0*R0*R0 * fabs(Z)) * coulomb_coeff,bin_centered_rate_coeff[k]);
             }
 #else
-            printf(" ID=%llu mode=%d nH=%g ne=%g dt=%g Utot=%g hadronic_coeff=%g coulomb_coeff=%g brems_coeff_0=%g synchIC_coeff_0=%g (U_mag_eV=%g U_rad_eV=%g) dtmin=%g signflip=%d signkey=%d \n",(unsigned long long)pp[target].ID,mode_driftkick,nHcgs,n_elec,dtime_cgs,Ucr_tot,hadronic_coeff,coulomb_coeff,brems_coeff_0,synchIC_coeff_0,U_mag_ev,U_rad_ev,DMIN(dt_min_e,dt_min_p),sign_flip_adiabatic_terms,sign_key_for_adiabatic_loop);
+            GIZMO_DEVICE_DIAG_PRINTF(" ID=%llu mode=%d nH=%g ne=%g dt=%g Utot=%g hadronic_coeff=%g coulomb_coeff=%g brems_coeff_0=%g synchIC_coeff_0=%g (U_mag_eV=%g U_rad_eV=%g) dtmin=%g signflip=%d signkey=%d \n",(unsigned long long)pp[target].ID,mode_driftkick,nHcgs,n_elec,dtime_cgs,Ucr_tot,hadronic_coeff,coulomb_coeff,brems_coeff_0,synchIC_coeff_0,U_mag_ev,U_rad_ev,DMIN(dt_min_e,dt_min_p),sign_flip_adiabatic_terms,sign_key_for_adiabatic_loop);
             for(k=0;k<N_CR_PARTICLE_BINS;k++) {
                 const double R0 = All.CR_global_rigidity_at_bin_center[k];
                 const double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
                 const double x_m = All.CR_global_min_rigidity_in_bin[k] / R0;
                 const double x_p = All.CR_global_max_rigidity_in_bin[k] / R0;
                 const double Z = return_CRbin_CR_charge_in_e(-1, k);
-                printf("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g adiabatic_coeff=%g bremc=%g strmc=%g binratec=%g \n",k,Ucr[k],Z,R0,E_GeV,CR_check_if_bin_is_nonrelativistic(k),x_m,x_p,bin_slopes[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],bin_centered_rate_coeff[k]);
+                GIZMO_DEVICE_DIAG_PRINTF("  k=%d U=%g Z=%g R0=%g E=%g NR=%d xm=%g xp=%g slope=%g adiabatic_coeff=%g bremc=%g strmc=%g binratec=%g \n",k,Ucr[k],Z,R0,E_GeV,CR_check_if_bin_is_nonrelativistic(k),x_m,x_p,bin_slopes[k],adiabatic_coeff[k],brems_coeff[k],streaming_coeff[k],bin_centered_rate_coeff[k]);
             }
 #endif
         }
@@ -2588,7 +2588,7 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
         double cooled_energy;
         if(!isfinite(Ucr[k])) {
             if(CR_should_log_nonfinite_warning()) {
-                printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite energy: ID=%llu bin=%d E_init=%.3e E_cool=%.3e\n",
+                GIZMO_DEVICE_DIAG_PRINTF("WARNING: CR_cooling_and_losses_multibin repaired non-finite energy: ID=%llu bin=%d E_init=%.3e E_cool=%.3e\n",
                        (unsigned long long)pp[target].ID, k, Ucr_i[k], Ucr[k]);
             }
             cooled_energy = initial_energy;
@@ -2601,7 +2601,7 @@ KOKKOS_INLINE_FUNCTION bool CR_cooling_and_losses_multibin(int target, double n_
                 ntot_evolved[k] = 0.;
             } else if(!(ntot_evolved[k] > 0.) || !isfinite(ntot_evolved[k])) {
                 if(!isfinite(ntot_evolved[k]) && CR_should_log_nonfinite_warning()) {
-                    printf("WARNING: CR_cooling_and_losses_multibin repaired non-finite CR number: ID=%llu bin=%d E_cool=%.3e N=%.3e\n",
+                    GIZMO_DEVICE_DIAG_PRINTF("WARNING: CR_cooling_and_losses_multibin repaired non-finite CR number: ID=%llu bin=%d E_cool=%.3e N=%.3e\n",
                            (unsigned long long)pp[target].ID, k, cooled_energy, ntot_evolved[k]);
                 }
                 ntot_evolved[k] = cooled_energy / return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);
@@ -2940,7 +2940,7 @@ KOKKOS_INLINE_FUNCTION void CosmicRay_Update_DriftKick_Bin(
     if(dCR < -eCR_tmp) {dCR=-eCR_tmp;}
     if(!isfinite(dCR) || !isfinite(eCR_tmp + dCR)) {
         if(CR_should_log_nonfinite_warning()) {
-            printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy update: ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
+            GIZMO_DEVICE_DIAG_PRINTF("WARNING: CosmicRay_Update_DriftKick repaired non-finite energy update: ID=%llu bin=%d mode=%d eCR=%.3e dCR=%.3e\n",
                    (unsigned long long)pp[i].ID, k_CRegy, mode, eCR, dCR);
         }
         eCR_tmp = (isfinite(eCR) && eCR > 0.) ? eCR : 0.;
@@ -2966,7 +2966,7 @@ KOKKOS_INLINE_FUNCTION void CosmicRay_Update_DriftKick_Bin(
         double N_max = eCR_tmp / (E_GeV * xm_e * (1.+1.e-4));
         if(!isfinite(n_new)) {
             if(CR_should_log_nonfinite_warning()) {
-                printf("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
+                GIZMO_DEVICE_DIAG_PRINTF("WARNING: CosmicRay_Update_DriftKick repaired non-finite CR number: ID=%llu bin=%d n0=%.3e dN=%.3e eCR=%.3e\n",
                        (unsigned long long)pp[i].ID, k_CRegy, n0, dN, eCR_tmp);
             }
             n_new = (eCR_tmp > 0.) ? (eCR_tmp / E_GeV) : 0.;

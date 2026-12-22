@@ -1305,6 +1305,9 @@ OBJS  = $(CORE_OBJS) $(SYSTEM_OBJS) $(GRAVITY_OBJS) $(HYDRO_OBJS) $(GR_OBJS) \
 ## include files needed at compile time for the above objects
 INCL    += gr/gr.h gr/gr_functions.h gr/gr_con2prim_functions.h gr/gr_riemann_functions.h gr/gr_kick_functions.h gr/gr_source_functions.h
 INCL    += 	declarations/allvars.h \
+			declarations/macros.h \
+			declarations/gpu_device_error_sentinel.h \
+			declarations/gpu_error_check.h \
 			core/proto.h \
 			gravity/forcetree.h \
 			gravity/myfftw3.h \
@@ -1316,6 +1319,8 @@ INCL    += 	declarations/allvars.h \
 			mesh/kernel.h \
 			eos/eos.h \
 			eos/cosmic_ray_fluid/cosmic_ray_functions.h \
+			radiation/rt_functions.h \
+			cooling/cooling_functions.h \
 			declarations/gpu_all_mirror.h \
 			gravity/gravtree_moment_kernel.h \
 			sinks/sink.h \

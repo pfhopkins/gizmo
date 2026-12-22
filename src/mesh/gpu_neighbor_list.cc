@@ -12040,12 +12040,14 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                     if(slot_lease.ptr) {
                         const int chain_hint = (int)std::max<int64_t>(256,
                             std::min<int64_t>(65536, (int64_t)nb * NODELISTLENGTH * 8));
+                        const int drift_hint = (int)std::max<int64_t>(256,
+                            std::min<int64_t>(16384, (int64_t)nb * 2));
                         bool chain_refused = false;
                         try {
                             drift_guard.armed = true;
                             const int rc_ch = drift_particles_device_unique_async(
                                 pairs_d, (int)pair_cap, ti_now, outside_d, /*mark_dirty_spatial=*/true,
-                                /*count_dev=*/flags_d + 4, /*defer_shadow_dirty=*/true, /*launch_hint=*/chain_hint);
+                                /*count_dev=*/flags_d + 4, /*defer_shadow_dirty=*/true, /*launch_hint=*/drift_hint);
                             if(rc_ch < 0) {
                                 drift_guard.armed = false;
                                 slot_lease.release();

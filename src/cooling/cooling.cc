@@ -4289,7 +4289,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
                 if(!gizmo_gpu_device_has_error()) {
-                    printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+                    GIZMO_DEVICE_DIAG_PRINTF("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
                 }
                 return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
             }
@@ -4459,10 +4459,10 @@ double DoInstabilityCooling(double m_old, double u, double rho, double dt, doubl
         if(m - m_old - m * m / m_old * ratefact * LambdaNet * dt > 0) {m_upper = m;} else {m_lower = m;}
         dm = m_upper - m_lower;
         iter++;
-        if(iter >= (MAXITER - 10)) {printf("->m= %g\n", m);}
+        if(iter >= (MAXITER - 10)) {GIZMO_DEVICE_DIAG_PRINTF("->m= %g\n", m);}
     }
     while(fabs(dm / m) > 1.0e-6 && iter < MAXITER);
-    if(iter >= MAXITER) {printf("failed to converge in DoInstabilityCooling(cell): m_in=%g u_in=%g rho=%g dt=%g fac=%g ne_in=%g target=%d ID=%ld\n",m_old,u,rho,dt,fac,ne_guess,target,(long)(long long)target /* particle index */); endrun(11);}
+    if(iter >= MAXITER) {GIZMO_DEVICE_DIAG_PRINTF("failed to converge in DoInstabilityCooling(cell): m_in=%g u_in=%g rho=%g dt=%g fac=%g ne_in=%g target=%d ID=%ld\n",m_old,u,rho,dt,fac,ne_guess,target,(long)(long long)target /* particle index */); endrun(11);}
     return m;
 }
 
@@ -5584,7 +5584,7 @@ static double GetCoolingRateWSpeciesImpl(double nHcgs, double logT, int target, 
      * below and convert to a large negative table index. */
     if(!((nHcgs > 0) && isfinite(nHcgs) && isfinite(logT)))
     {
-        printf("GetCoolingRateWSpecies: cell=%d reached the metal-line tables with unusable state "
+        GIZMO_DEVICE_DIAG_PRINTF("GetCoolingRateWSpecies: cell=%d reached the metal-line tables with unusable state "
                "nHcgs=%g logT=%g -- invalid upstream, stopping\n", target, nHcgs, logT);
         endrun(90001019);
         return 0;
@@ -9850,13 +9850,15 @@ struct TsubKickLaunchDesc {
 
 struct TsubKickIRState {
     double dust_temp, radiation_temp, a0_abs;
-    double donated, net_emission, opacity, dust_opacity, gas_opacity;
+    double donated, net_emission;
 #ifdef COOLING
-    union {
-        double absorption_rate;
-        double opacity_dust_temp;
-    };
+    /* 9 doubles (72 B/lane, identical LDS footprint to baseline): holds either the
+     * pre-solve Trad gas-opacity linear coefficients (gas_abs_base >= 0) or a < 0
+     * sentinel when prepare_ir hit kir.cached_ir_* with unchanged Trad. */
+    double gas_abs_base, gas_abs_metal, gas_elec;
+    double opacity_dust_temp;
 #else
+    double opacity, dust_opacity, gas_opacity;
     double gas_temp;
 #endif
 };
@@ -10163,9 +10165,7 @@ static void transport_substep_kick_launch_slice(
                 constexpr int kf = RT_FREQ_BIN_INFRARED;
                 double ir_ktot, ir_kd_abs, ir_kgas_abs, ir_tdust_eval, ir_trad_eval;
                 double a0_abs;
-#ifdef COOLING
-                double dust_absorption_rate;
-#endif
+                bool ir_used_warm_cache = false;
                 if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                 if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                 if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
@@ -10177,6 +10177,7 @@ static void transport_substep_kick_launch_slice(
                     ir_ktot     = kir.cached_ir_ktot[lane];
                     ir_kd_abs   = kir.cached_ir_kd_abs[lane];
                     ir_kgas_abs = kir.cached_ir_kg_abs[lane];
+                    ir_used_warm_cache = true;
                 } else {
                     const double fd0 = eval_fdust_cached(ir_tdust_eval);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
@@ -10204,6 +10205,7 @@ static void transport_substep_kick_launch_slice(
                     Trad_cur = DMIN(Trad_cur, T_max);
                     Trad_cur = DMAX(Trad_cur, DMAX(T_min, MIN_REAL_NUMBER));
                     if(Trad_cur != ir_trad_eval || Tdust_cur != ir_tdust_eval) {
+                        ir_used_warm_cache = false;
                         if(isnan(Tdust_cur)) {Tdust_cur = 1.e4;}
                         if(Tdust_cur <= T_min) {Tdust_cur = T_min;}
                         if(Trad_cur  <= T_min) {Trad_cur  = T_min;}
@@ -10220,23 +10222,39 @@ static void transport_substep_kick_launch_slice(
                         a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * ks.rho_phys[lane]));
                     }
                 }
-#ifdef COOLING
-                const double total_absorption_rate = E_abs_tot_toIR + fabs(a0_abs) * e0;
-                dust_absorption_rate = total_absorption_rate * ks.vol_inv_phys[lane] * C_LIGHT_CODE / C_LIGHT_CODE_REDUCED;
-#endif
                 state.dust_temp = Tdust_cur;
                 state.radiation_temp = Trad_cur;
-#ifdef COOLING
-                state.absorption_rate = dust_absorption_rate;
-#else
-                state.gas_temp = T_gas;
-#endif
                 state.a0_abs = a0_abs;
                 state.donated = E_abs_tot_toIR;
                 state.net_emission = total_erad_emission_minus_absorption;
+#ifdef COOLING
+                {
+                    const double Trad_clamped = DMAX(Trad_cur, MIN_REAL_NUMBER);
+                    if(ir_trad_tc.Trad_eval == Trad_clamped && ir_trad_tc.have_k_electron) {
+                        double g_base = -1.0, g_metal = 0.0, g_elec = 0.0;
+                        rt_ir_gas_linear_coeffs(ks.ir_gas_st.load(lane), Trad_clamped, &ir_trad_tc,
+                                                &g_base, &g_metal, &g_elec);
+                        state.gas_abs_base  = g_base;
+                        state.gas_abs_metal = g_metal;
+                        state.gas_elec      = g_elec;
+                    } else if(ir_used_warm_cache) {
+                        /* Explicit sentinel: prepare_ir hit kir.cached_ir_* with no recompute. */
+                        state.gas_abs_base  = -2.0;
+                        state.gas_abs_metal = 0.0;
+                        state.gas_elec      = 0.0;
+                    } else {
+                        state.gas_abs_base  = -1.0;
+                        state.gas_abs_metal = 0.0;
+                        state.gas_elec      = 0.0;
+                    }
+                    state.opacity_dust_temp = Tdust_cur;
+                }
+#else
                 state.opacity = ir_ktot;
                 state.dust_opacity = ir_kd_abs;
                 state.gas_opacity = ir_kgas_abs;
+                state.gas_temp = T_gas;
+#endif
                 return true;
             };
             const bool advance = prepare_ir();
@@ -10245,8 +10263,11 @@ static void transport_substep_kick_launch_slice(
             team.team_barrier();
             if(advance) {
                 const double old_dust_temp = state.dust_temp;
+                const double e0_ir = (double)kd.Rad_E_gamma[RT_FREQ_BIN_INFRARED][lane];
+                const double total_absorption_rate = state.donated + fabs(state.a0_abs) * e0_ir;
+                const double dust_absorption_rate = total_absorption_rate * ks.vol_inv_phys[lane] * C_LIGHT_CODE / C_LIGHT_CODE_REDUCED;
                 const double dust_temp = rt_eqm_dust_temp_from_context_pure(ks.cell_idx[lane], ks.T_gas[lane],
-                    state.absorption_rate, old_dust_temp, ks.dedt_ctx.load(lane));
+                    dust_absorption_rate, old_dust_temp, ks.dedt_ctx.load(lane));
                 state.opacity_dust_temp = old_dust_temp;
                 state.dust_temp = dust_temp;
             }
@@ -10288,8 +10309,35 @@ static void transport_substep_kick_launch_slice(
                 const double dt_e_gamma_band = band_transport_rate(kf, e0);
                 if(Tdust_cur < T_min) {Tdust_cur = T_min;}
                 const double Tdust_eff = Tdust_cur, Trad_eff = Trad_cur;
+#ifdef COOLING
+                double kappa_gas = 0.0, kappa_dust_abs = 0.0, kappa_total = 0.0;
+                if(Tdust_eff == opacity_dust_temp && state.gas_abs_base == -2.0) {
+                    kappa_total    = kir.cached_ir_ktot[lane];
+                    kappa_dust_abs = kir.cached_ir_kd_abs[lane];
+                    kappa_gas      = kir.cached_ir_kg_abs[lane];
+                } else if(state.gas_abs_base != -2.0 && state.gas_abs_base != -1.0) {
+                    const double fd2 = eval_fdust_cached(Tdust_eff);
+                    const struct rt_ir_gas_cell_state gas_st = ks.ir_gas_st.load(lane);
+                    double kd_tot = 0., kd_abs = 0., kg_tot = 0., kg_abs = 0.;
+                    rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 0,
+                                                    gas_st, &ir_trad_tc, &kd_tot, &kd_abs, nullptr, nullptr);
+                    rt_ir_gas_eval_from_linear(gas_st, fd2, state.gas_abs_base, state.gas_abs_metal, state.gas_elec,
+                                               &kg_tot, &kg_abs);
+                    kappa_gas = kg_abs;
+                    kappa_dust_abs = kd_abs;
+                    kappa_total = kd_tot + kg_tot;
+                } else {
+                    const double fd2 = eval_fdust_cached(Tdust_eff);
+                    double kd_tot = 0., kd_abs = 0., kg_tot = 0., kg_abs = 0.;
+                    rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,
+                                                    ks.ir_gas_st.load(lane), &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+                    kappa_gas = kg_abs;
+                    kappa_dust_abs = kd_abs;
+                    kappa_total = kd_tot + kg_tot;
+                }
+#else
                 double kappa_gas = state.gas_opacity, kappa_dust_abs = state.dust_opacity, kappa_total = state.opacity;
-                if(Tdust_eff != opacity_dust_temp || Trad_eff != state.radiation_temp) {
+                if(Tdust_eff != opacity_dust_temp) {
                     const double fd2 = eval_fdust_cached(Tdust_eff);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                     rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,
@@ -10298,6 +10346,7 @@ static void transport_substep_kick_launch_slice(
                     kappa_dust_abs = kd_abs;
                     kappa_total = kd_tot + kg_tot;
                 }
+#endif
                 ir_last_ktot   = kappa_total;
                 ir_last_kd_abs = kappa_dust_abs;
                 ir_last_kg_abs = kappa_gas;

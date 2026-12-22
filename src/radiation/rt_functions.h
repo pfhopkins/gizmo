@@ -338,6 +338,38 @@ void rt_ir_trad_gas_eval(const struct rt_ir_gas_cell_state &st, double Trad, int
     }
 }
 
+/* SSOT linear-in-f_free gas opacity decomposition at fixed Trad (with exact
+ * COOL_MOLECFRAC_NONEQM scaling). Shared by rt_kappa_adaptive_IR_from_cache()
+ * and transport_substep_kick_launch_slice() so post-solve dust updates reuse
+ * the pre-solve Trad gas opacity without re-evaluating exp/pow/sqrt. */
+static KOKKOS_INLINE_FUNCTION
+void rt_ir_gas_linear_coeffs(const struct rt_ir_gas_cell_state &st, double Trad,
+                             const struct rt_ir_trad_gas_cache *tc,
+                             double *gas_abs_base_out, double *gas_abs_metal_out, double *gas_elec_out)
+{
+    const double fac = UNIT_SURFDEN_IN_CGS;
+    double mol_fac = 0.1 * st.f_neutral_approx;
+#if defined(COOL_MOLECFRAC_NONEQM)
+    mol_fac *= st.k_mol_scale;
+#endif
+    const double kramers_prefac = 4.0e25 * (1. + HYDROGEN_MASSFRAC) * st.rho_cgs / (tc->Trad2 * Trad * st.sqrt_Tgas);
+    const double fe_prefac = 1.5e20 * st.rho_cgs * (tc->inv_Trad * tc->inv_Trad) * tc->exp_fe;
+    *gas_abs_base_out  = (mol_fac * 3.e-9 + kramers_prefac * (0.001 * st.x_elec) + tc->k_Hminus + tc->k_Rayleigh) * fac;
+    *gas_abs_metal_out = (mol_fac + kramers_prefac * tc->exp_kr + fe_prefac) * fac;
+    *gas_elec_out      = tc->k_electron * fac;
+}
+
+static KOKKOS_INLINE_FUNCTION
+void rt_ir_gas_eval_from_linear(const struct rt_ir_gas_cell_state &st, double dust_to_metals_vs_standard,
+                                double gas_abs_base, double gas_abs_metal, double gas_elec,
+                                double *kappa_gas_tot_out, double *kappa_gas_abs_out)
+{
+    const double f_free_metals_approx = st.zmetals * DMAX(0., 1. - 0.5 * dust_to_metals_vs_standard);
+    const double kg_abs = gas_abs_base + f_free_metals_approx * gas_abs_metal;
+    if(kappa_gas_abs_out) {*kappa_gas_abs_out = kg_abs;}
+    if(kappa_gas_tot_out) {*kappa_gas_tot_out = kg_abs + gas_elec;}
+}
+
 static KOKKOS_INLINE_FUNCTION
 void rt_kappa_adaptive_IR_from_cache(double T_dust, double Trad, double dust_to_metals_vs_standard,
                                      int want_dust, int want_gas,
@@ -366,19 +398,10 @@ void rt_kappa_adaptive_IR_from_cache(double T_dust, double Trad, double dust_to_
     if(want_gas)
     {
         rt_ir_trad_gas_eval(st, Trad, (kappa_gas_tot_out != NULL) ? 1 : 0, tc);
-        const double f_free_metals_approx = st.zmetals * DMAX(0., 1. - 0.5 * dust_to_metals_vs_standard);
-        double k_molecular = 0.1 * (f_free_metals_approx + 3.e-9) * st.f_neutral_approx;
-#if defined(COOL_MOLECFRAC_NONEQM)
-        k_molecular *= st.k_mol_scale;
-#endif
-        const double k_effective_Fe = 1.5e20 * f_free_metals_approx * st.rho_cgs * (tc->inv_Trad * tc->inv_Trad) * tc->exp_fe;
-        const double k_Kramers = 4.0e25 * (1. + HYDROGEN_MASSFRAC)
-                               * (f_free_metals_approx * tc->exp_kr + 0.001 * st.x_elec)
-                               * st.rho_cgs / (tc->Trad2 * Trad * st.sqrt_Tgas)
-                               + k_effective_Fe;
-        const double k_rad_abs = k_molecular + k_Kramers + tc->k_Hminus + tc->k_Rayleigh;
-        kg_abs = k_rad_abs * fac;
-        kg_tot = (k_rad_abs + tc->k_electron) * fac;
+        double gas_abs_base = 0., gas_abs_metal = 0., gas_elec = 0.;
+        rt_ir_gas_linear_coeffs(st, Trad, tc, &gas_abs_base, &gas_abs_metal, &gas_elec);
+        rt_ir_gas_eval_from_linear(st, dust_to_metals_vs_standard, gas_abs_base, gas_abs_metal, gas_elec,
+                                   &kg_tot, &kg_abs);
     }
 
     if(kappa_dust_tot_out) {*kappa_dust_tot_out = kd_tot;}
@@ -2593,7 +2616,7 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
     } // finite timestep requirement
 #else
     double mom_fac = 1. - RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS * total_erad_emission_minus_absorption / (cell[i].Mass * C_LIGHT_CODE_REDUCED*C_LIGHT_CODE_REDUCED); // back-reaction on gas from emission, which is isotropic in the fluid frame but anisotropic in the lab frame. this effect is only important in actually semi-relativistic problems so we use "real" C here, not a RSOL, and match the corresponding term above in the radiation flux equation (if that is evolved explicitly). careful checking-through gives the single termm here, not both
-    if(fabs(mom_fac - 1) > 0.1) {printf("WARNING: Large radiation backreaction for cell %d (mom_fac=%g), check the RT solver stability if this is not a relativistic problem.\n",i,mom_fac);}
+    if(fabs(mom_fac - 1) > 0.1) {GIZMO_DEVICE_DIAG_PRINTF("WARNING: Large radiation backreaction for cell %d (mom_fac=%g), check the RT solver stability if this is not a relativistic problem.\n",i,mom_fac);}
     {int k_dir; for(k_dir=0;k_dir<3;k_dir++) {if(mode==0) {pp[i].dp[k_dir]+=pp[i].Vel[k_dir]*(mom_fac-1.)*cell[i].Mass; pp[i].Vel[k_dir]*=mom_fac;} else {cell[i].VelPred[k_dir] *= mom_fac;}}}
 #endif
 

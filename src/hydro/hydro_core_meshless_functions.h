@@ -574,7 +574,7 @@ void hydro_core_meshless_compute_pair(
             if((Riemann_out.P_M < 0) || (isnan(Riemann_out.P_M)))
             {
 #if defined(MAGNETIC) && defined(DIVBCLEANING_DEDNER)
-                printf("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g H_ij=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g BL=%g/%g/%g BR=%g/%g/%g phiL/R=%g/%g \n",
+                GIZMO_DEVICE_DIAG_PRINTF("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g H_ij=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g BL=%g/%g/%g BR=%g/%g/%g phiL/R=%g/%g \n",
                        press_tot_limiter, Riemann_vec.L.p, Riemann_out.P_M, Riemann_vec.R.p,
                        local.Mass, P[j].Mass, Riemann_vec.L.rho, Riemann_vec.R.rho,
                        local.KernelRadius, P[j].KernelRadius,
@@ -585,7 +585,7 @@ void hydro_core_meshless_compute_pair(
                        Riemann_vec.R.B[0], Riemann_vec.R.B[1], Riemann_vec.R.B[2],
                        Riemann_vec.L.phi, Riemann_vec.R.phi);
 #else
-                printf("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g \n",
+                GIZMO_DEVICE_DIAG_PRINTF("Riemann Solver Failed to Find Positive Pressure!: Pmax=%g PL/M/R=%g/%g/%g Mi/j=%g/%g rhoL/R=%g/%g vL=%g/%g/%g vR=%g/%g/%g n_unit=%g/%g/%g \n",
                        press_tot_limiter, Riemann_vec.L.p, Riemann_out.P_M, Riemann_vec.R.p,
                        local.Mass, P[j].Mass, Riemann_vec.L.rho, Riemann_vec.R.rho,
                        Riemann_vec.L.v[0], Riemann_vec.L.v[1], Riemann_vec.L.v[2],

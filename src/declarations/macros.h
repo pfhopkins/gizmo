@@ -228,31 +228,41 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
 
 #if (defined(__CUDA_ARCH__) || __HIP_DEVICE_COMPILE__)
 /* GPU-device endrun/PRINT_WARNING.  Device code cannot call MPI_Abort, but it
-   must not continue after a fatal physics/error path.  Record the code+line in
-   the per-TU sentinel and print the source location, then trap the kernel so the
-   host post-kernel error check sees the failure and routes to controlled-stop. */
+   must not continue after a fatal physics/error path.  Record the code+line+file
+   hash in the per-TU sentinel (CUDA also prints file:line:code inside the cold
+   recorder before trapping; HIP avoids device printf to eliminate ROCm hostcall
+   and buffer_wbl2 bloat), then halt the faulting wavefront/kernel so the host
+   post-kernel error check routes to controlled-stop. */
 #if defined(__CUDA_ARCH__)
 #define GIZMO_GPU_DEVICE_TRAP() asm volatile("trap;")
 #elif defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
 /* On AMD ROCm/HIP, __builtin_trap() emits `s_trap 2`, which triggers an
    unrecoverable async HSA queue abort (HSA_STATUS_ERROR_EXCEPTION 0x1016)
-   before Kokkos::fence() returns, swallowing GPU printf output and preventing
-   gizmo_gpu_check_last_error() from reading gizmo_gpu_err_sentinel.
-   __builtin_amdgcn_endpgm() emits `s_endpgm`, terminating the wavefront
-   immediately without fall-through while still flushing device printf and
-   letting the host post-fence check read gizmo_gpu_err_sentinel and route
-   the recorded device endrun through controlled-stop. */
+   before Kokkos::fence() returns, preventing gizmo_gpu_check_last_error()
+   from reading gizmo_gpu_err_sentinel. __builtin_amdgcn_endpgm() emits
+   `s_endpgm`, terminating the faulting wavefront immediately without
+   fall-through while letting the host post-fence check read the sentinel and
+   route the recorded device endrun through controlled-stop. */
 #define GIZMO_GPU_DEVICE_TRAP() __builtin_amdgcn_endpgm()
 #else
 #define GIZMO_GPU_DEVICE_TRAP() __builtin_trap()
 #endif
 #define endrun(x) do { \
     int gizmo_endrun_code = (x); \
-    printf("ENDRUN: file '%s', line %d, error %d\n", __FILE__, __LINE__, gizmo_endrun_code); \
-    gizmo_gpu_device_record_error(gizmo_endrun_code, __LINE__); \
+    constexpr unsigned int gizmo_endrun_fh = gizmo_gpu_fnv1a_basename(__FILE__); \
+    gizmo_gpu_device_record_error(gizmo_endrun_code, __FILE__, __LINE__, gizmo_endrun_fh); \
     GIZMO_GPU_DEVICE_TRAP(); \
     } while(0)
-#define PRINT_WARNING(...) do { printf(__VA_ARGS__); printf("\n"); } while(0)
+#define PRINT_WARNING(...) do { \
+    gizmo_gpu_discard_warn_args(__VA_ARGS__); \
+    constexpr unsigned int gizmo_warn_fh = gizmo_gpu_fnv1a_basename(__FILE__); \
+    gizmo_gpu_device_record_warning(gizmo_warn_fh, __LINE__); \
+    } while(0)
+#define GIZMO_DEVICE_DIAG_PRINTF(...) do { \
+    gizmo_gpu_discard_warn_args(__VA_ARGS__); \
+    constexpr unsigned int gizmo_diag_fh = gizmo_gpu_fnv1a_basename(__FILE__); \
+    gizmo_gpu_device_record_warning(gizmo_diag_fh, __LINE__); \
+    } while(0)
 #else
 /* Host endrun: endrun(0) = clean finalize (unchanged); endrun(nonzero) = soft
    bad-stop request (NO MPI call) -> first-set-wins flag drained by the next
@@ -268,7 +278,8 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
         gizmo_request_controlled_stop(gizmo_endrun_code, termbuf, __FILE__, __LINE__, __FUNCTION__); \
     } \
 } while(0)
-#define PRINT_WARNING(...) {char termbuf1[MAX_PATH_BUFFERSIZE_TOUSE], termbuf2[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(termbuf1, MAX_PATH_BUFFERSIZE_TOUSE, "WARNING issued on task=%d, function %s(), file %s, line %d", ThisTask, __FUNCTION__, __FILE__, __LINE__); snprintf(termbuf2, MAX_PATH_BUFFERSIZE_TOUSE, __VA_ARGS__); fflush(stdout); printf("%s: %s\n", termbuf1, termbuf2); fflush(stdout);}
+#define PRINT_WARNING(...) do {char termbuf1[MAX_PATH_BUFFERSIZE_TOUSE], termbuf2[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(termbuf1, MAX_PATH_BUFFERSIZE_TOUSE, "WARNING issued on task=%d, function %s(), file %s, line %d", ThisTask, __FUNCTION__, __FILE__, __LINE__); snprintf(termbuf2, MAX_PATH_BUFFERSIZE_TOUSE, __VA_ARGS__); fflush(stdout); printf("%s: %s\n", termbuf1, termbuf2); fflush(stdout);} while(0)
+#define GIZMO_DEVICE_DIAG_PRINTF(...) printf(__VA_ARGS__)
 #endif
 #ifndef OUTPUT_ADDITIONAL_RUNINFO
 #define PRINT_STATUS_THIS_STEP (All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) /* same on every task, so it may also gate a collective that only feeds a status print */
