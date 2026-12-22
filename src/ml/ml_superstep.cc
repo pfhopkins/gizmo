@@ -4192,8 +4192,8 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                     gas_slots.push_back(k);
                     double lam = 0.0;
                     const bool steady_baro_disk = (c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
-                                                   fabs(3.0 * c->open_radial_rate_core) * window_dt < 0.02 &&
-                                                   c->open_mean_abs_vr_ratio < 0.05);
+                                                   fabs(3.0 * c->open_radial_rate_core) * window_dt < 0.08 &&
+                                                   c->open_mean_abs_vr_ratio < 0.12);
                     if(!steady_baro_disk) {
                         if(has_th) {
                             const double rx = h_in(k, 0), ry = h_in(k, 1), rz = h_in(k, 2);
@@ -4439,8 +4439,8 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 const double u_safe = std::max(u0_g, (double)All.MinEgySpec);
                 double lam_cls = 0.0;
                 if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
-                     fabs(3.0 * c->open_radial_rate_core) * window_dt < 0.02 &&
-                     c->open_mean_abs_vr_ratio < 0.05)) {
+                     fabs(3.0 * c->open_radial_rate_core) * window_dt < 0.08 &&
+                     c->open_mean_abs_vr_ratio < 0.12)) {
                     const double dtu_h = ss_lookup_pre_cool_hydro_dtu(i);
                     lam_cls = (u_safe > 0.0 && std::isfinite(dtu_h)) ? (dtu_h / u_safe) : 0.0;
                     if(lam_cls >  lam_cap) {lam_cls =  lam_cap;}
@@ -4944,8 +4944,8 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
                         if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
-                             fabs(3.0 * c->open_radial_rate_core) * dt_el < 0.02 &&
-                             c->open_mean_abs_vr_ratio < 0.05)) {
+                             fabs(3.0 * c->open_radial_rate_core) * dt_el < 0.08 &&
+                             c->open_mean_abs_vr_ratio < 0.12)) {
                             const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
                                                 ? (double)gs.DtInternalEnergy
                                                 : ss_lookup_pre_cool_hydro_dtu(src[k].p_idx);
