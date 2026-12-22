@@ -73,6 +73,22 @@
 /* TILE_PERIODIC_X/Y/Z defined in sfc_tiles.h (included via gpu_neighbor_list.h) */
 
 /* Per-TU init function: sets this TU's All_ptr to the shared UVM allocation */
+static int g_substep_wakeup_zero_pending = 0;
+
+extern "C" void hydro_substep_wakeup_zero_drain_if_pending(void)
+{
+    if(!g_substep_wakeup_zero_pending) {return;}
+    g_substep_wakeup_zero_pending = 0;
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        exec.fence("hydro_substep_wakeup_zero_drain");
+        (void)gizmo_gpu_check_last_error("hydro_substep_zero_ghost_wakeup", 0, 0);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90009003,
+            "hydro_substep_wakeup_zero_drain_if_pending: drain fence failed",
+            __FILE__, __LINE__, __FUNCTION__);
+    }
+}
 
 
 /* ================================================================
@@ -4396,24 +4412,37 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
 #endif
 }
 
-extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghosts, int run_on_host)
+extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghosts, int run_on_host, int allow_async)
 {
     if(num_ghosts <= 0) {return;}
     if(!run_on_host && gizmo_particle_storage_device_reads_in_place() != 0
        && gizmo_gpu_default_space_is_host() == 0
-       && ((!gizmo_gpu_memory_is_host_coherent() && num_ghosts >= 256)
+       && (!gizmo_gpu_memory_is_host_coherent()
            || gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))) {
         struct particle_data *P_d = P;
         const int base = num_local;
         try {
+            Kokkos::DefaultExecutionSpace exec;
             Kokkos::parallel_for("hydro_substep_zero_ghost_wakeup",
-                Kokkos::RangePolicy<>(0, num_ghosts),
+                Kokkos::RangePolicy<>(exec, 0, num_ghosts),
                 KOKKOS_LAMBDA(const int g) {
                     P_d[base + g].wakeup = 0;
                 });
-            Kokkos::fence("hydro_substep_zero_ghost_wakeup_fence");
-            if(!gizmo_gpu_check_last_error("hydro_substep_zero_ghost_wakeup", num_ghosts, 0)) {
-                return;
+            if(allow_async) {
+                /* Launch-only check: stream-ordered with hydro_evaluate_gpu on the default
+                 * execution space; never read __managed__ sentinel or fall back to host unfenced. */
+                if(!gizmo_gpu_check_launch_error("hydro_substep_zero_ghost_wakeup", num_ghosts)) {
+                    g_substep_wakeup_zero_pending = 1;
+                    return;
+                }
+                exec.fence("hydro_substep_zero_ghost_wakeup_launch_err_fence");
+                g_substep_wakeup_zero_pending = 0;
+            } else {
+                exec.fence("hydro_substep_zero_ghost_wakeup_fence");
+                g_substep_wakeup_zero_pending = 0;
+                if(!gizmo_gpu_check_last_error("hydro_substep_zero_ghost_wakeup", num_ghosts, 0)) {
+                    return;
+                }
             }
         } catch(...) {
             try { Kokkos::fence("hydro_substep_zero_ghost_wakeup_recover"); }
@@ -4422,8 +4451,10 @@ extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int num_local, int num_ghost
                     "hydro_substep_zero_ghost_wakeup_gpu: recovery fence failed",
                     __FILE__, __LINE__, __FUNCTION__);
             }
+            g_substep_wakeup_zero_pending = 0;
         }
     }
+    hydro_substep_wakeup_zero_drain_if_pending();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
 #endif
@@ -8789,6 +8820,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {host_pair_starts = transport_subcycle_pair_starts();}
 #endif
     const bool exec_on_host = (run_on_host != 0 && gizmo_gpu_default_space_is_host() == 0);
+    if(exec_on_host) {
+        hydro_substep_wakeup_zero_drain_if_pending();
+    }
     if(!exec_on_host) {
         try {
             GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -8867,6 +8901,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         auto fail_first_compact = [&](const char *msg) {
             try {
                 Kokkos::fence(first_err_lbl);
+                g_substep_wakeup_zero_pending = 0;
             } catch(const std::exception &re) {
                 char fmsg[256];
                 snprintf(fmsg, sizeof(fmsg), "%s (recovery fence failed: %s)", msg, re.what());
@@ -9048,6 +9083,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     if(GizmoGpuEvent::error_pending()) {
                         exec.fence(first_k_lbl);
                         first_kernel_fenced = true;
+                        g_substep_wakeup_zero_pending = 0;
                         g_substep_dev_out_inflight = 0;
                         g_substep_first_geom_inflight = 0;
                         first_err = gizmo_gpu_check_last_error("hydro_substep_first_compact_kernel", num_active);
@@ -9055,6 +9091,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 } else {
                     exec.fence(first_k_lbl);
                     first_kernel_fenced = true;
+                    g_substep_wakeup_zero_pending = 0;
                     g_substep_first_wakeup_inflight = 0;
                     g_substep_first_geom_inflight = 0;
                     g_substep_dev_out_inflight = 0;
@@ -9227,6 +9264,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         /* Sparse wakeup-only Riemann pass for rows that actually touched an inactive neighbor j.
          * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local. */
         if(wakeup_all_rows_fallback || !wakeup_rows.empty() || resident_wake_count > 0) {
+            hydro_substep_wakeup_zero_drain_if_pending();
             const int n_wake = wakeup_all_rows_fallback ? num_active
                 : (resident_wake_count > 0 ? resident_wake_count : (int)wakeup_rows.size());
 
@@ -9966,9 +10004,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                             cr_flux_body);
                     }
                     exec.fence("hydro_substep_first_cr_bin_fence");
+                    g_substep_wakeup_zero_pending = 0;
                     gizmo_gpu_check_last_error("hydro_substep_first_cr_bin", num_active, -1);
                 } catch(...) {
-                    try { Kokkos::fence("hydro_substep_first_cr_bin_recover"); }
+                    try { Kokkos::fence("hydro_substep_first_cr_bin_recover"); g_substep_wakeup_zero_pending = 0; }
                     catch(...) {
                         gizmo_fatal_hard_exit_reviewed(90009003,
                             "hydro_evaluate_gpu: hydro_substep_first_cr_bin recovery fence failed",
@@ -10005,8 +10044,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                  * hydro pass keeps static scheduling for L1/L2 spatial locality. */
                 const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
                 gizmo_gpu_kernel_launch_host_dynamic("hydro_substep_pair_kernel", num_active, host_dynamic, hydro_body);
+                g_substep_wakeup_zero_pending = 0;
             } else {
                 gizmo_gpu_kernel_launch("hydro_kernel", num_active, hydro_body);
+                g_substep_wakeup_zero_pending = 0;
             }
         };
 #ifdef TRANSPORT_SUBCYCLE

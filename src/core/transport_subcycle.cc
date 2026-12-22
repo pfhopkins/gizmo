@@ -55,7 +55,7 @@ extern int  hydro_substep_dev_cache_unpack_ghosts_direct(const int *, const char
 extern int  hydro_substep_dev_cache_pack_ghosts_device(const int *, char *, int, size_t);
 extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char *, int, size_t, const int *, int);
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
-extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int, int);
+extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int, int, int);
 extern "C" int  transport_subcycle_check_active_subseq_gpu(const int *, int, const int *, int, int *, int *);
 bool transport_subcycle_check_resident_active_subseq(const int *, int, const int *, int, int &, int &);
 extern "C" int  transport_subcycle_check_ghosts_eligible_gpu(int, int, int *);
@@ -1226,6 +1226,58 @@ static void transport_substep_cache_acquire(void)
     }
 #endif
     }
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE)
+    else if(All.Transport_Subcycle_N == 1 && !g_substep_run_on_host && !hydro_substep_default_space_is_host()
+            && !staging_overflow && gizmo_sym_neighbor_list.total_pairs > 0) {
+        /* Rank-local pooled pair geometry for single-substep CR GPU steps so sub-step 0
+         * can run the zero-spill HydroPairRowsGeomTeam + HydroSubstepCachedCrBinTeam pair
+         * with zero MPI_Allreduce; local headroom refusal falls back cleanly to HydroPairRows<true>. */
+        struct GeomAcqGuard {
+            int &flag;
+            explicit GeomAcqGuard(int &f) : flag(f) { flag = 1; }
+            ~GeomAcqGuard() { flag = 0; }
+        } geom_acq_guard(g_substep_geom_pool_acquiring);
+        const size_t max_pairs_geom = max_sz / sizeof(struct transport_substep_pair_geom);
+        const int64_t full_pairs = gizmo_sym_neighbor_list.total_pairs;
+        if(full_pairs <= (int64_t)max_pairs_geom) {
+            const int64_t cap_pairs = ((size_t)full_pairs <= max_pairs_geom - ((size_t)full_pairs >> 2))
+                ? (full_pairs + (full_pairs >> 2)) : full_pairs;
+            const size_t cap_bytes = (size_t)cap_pairs * sizeof(struct transport_substep_pair_geom);
+            if(cap_bytes <= max_sz - substep_staging) {
+                const size_t req_bytes = cap_bytes + substep_staging;
+                if(g_substep_geom_dev_pool && g_substep_geom_dev_cap >= full_pairs) {
+                    if(gizmo_device_has_room(substep_staging, 0.5)) {
+                        g_substep_geom = g_substep_geom_dev_pool;
+                    }
+                } else {
+                    const size_t pool_bytes = g_substep_geom_dev_pool
+                        ? (size_t)g_substep_geom_dev_cap * sizeof(struct transport_substep_pair_geom) : 0;
+                    const size_t delta_bytes = (req_bytes > pool_bytes) ? (req_bytes - pool_bytes) : 0;
+                    if(gizmo_device_has_room(delta_bytes, 0.5)) {
+                        if(g_substep_geom_dev_pool) {
+                            gizmo_gpu_free_device_unfenced(g_substep_geom_dev_pool);
+                            g_substep_geom_dev_pool = NULL;
+                            g_substep_geom_dev_cap = 0;
+                        }
+                        if(gizmo_device_has_room(req_bytes, 0.5)) {
+                            g_substep_geom_dev_pool = (struct transport_substep_pair_geom *)
+                                gizmo_gpu_alloc_device(cap_bytes, "transport_substep_geom");
+                            if(g_substep_geom_dev_pool) {
+                                g_substep_geom_dev_cap = cap_pairs;
+                                g_substep_geom = g_substep_geom_dev_pool;
+                            }
+                        }
+                    }
+                }
+                if(g_substep_geom != NULL) {
+                    g_substep_geom_pairs = full_pairs;
+                    g_substep_geom_active = 1;
+                    prior_cache_bytes = (size_t)full_pairs * sizeof(struct transport_substep_pair_geom);
+                }
+            }
+        }
+    }
+#endif
 #endif
 
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
@@ -1334,6 +1386,57 @@ static void transport_substep_cache_acquire(void)
             }
         }
     }
+#if defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) && defined(COSMIC_RAY_FLUID) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) \
+    && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU) && (N_CR_PARTICLE_BINS >= 4)
+    else if(All.Transport_Subcycle_N == 1 && !g_substep_run_on_host && !hydro_substep_default_space_is_host()
+            && !staging_overflow && gizmo_sym_neighbor_list.total_pairs > 0) {
+        /* Rank-local pooled gradient pair weights for single-substep CR GPU steps so round-0
+         * gradient refresh runs TransportGradCrWeightsTeam with zero MPI_Allreduce. */
+        struct GradAcqGuard {
+            int &flag;
+            explicit GradAcqGuard(int &f) : flag(f) { flag = 1; }
+            ~GradAcqGuard() { flag = 0; }
+        } grad_acq_guard(g_substep_grad_weights_pool_acquiring);
+        const size_t max_pairs_w = max_sz / sizeof(struct transport_grad_pair_weight);
+        const int64_t full_pairs = gizmo_sym_neighbor_list.total_pairs;
+        if(full_pairs <= (int64_t)max_pairs_w) {
+            const int64_t cap_pairs = ((size_t)full_pairs <= max_pairs_w - ((size_t)full_pairs >> 2))
+                ? (full_pairs + (full_pairs >> 2)) : full_pairs;
+            const size_t cap_bytes = (size_t)cap_pairs * sizeof(struct transport_grad_pair_weight);
+            if(cap_bytes <= max_sz - substep_staging) {
+                const size_t req_bytes = cap_bytes + substep_staging;
+                if(g_substep_grad_weights_dev_pool && g_substep_grad_weights_dev_cap >= full_pairs) {
+                    if(gizmo_device_has_room(substep_staging, 0.5)) {
+                        g_substep_grad_weights = g_substep_grad_weights_dev_pool;
+                    }
+                } else {
+                    const size_t pool_bytes = g_substep_grad_weights_dev_pool
+                        ? (size_t)g_substep_grad_weights_dev_cap * sizeof(struct transport_grad_pair_weight) : 0;
+                    const size_t delta_bytes = (req_bytes > pool_bytes) ? (req_bytes - pool_bytes) : 0;
+                    if(gizmo_device_has_room(delta_bytes, 0.5)) {
+                        if(g_substep_grad_weights_dev_pool) {
+                            gizmo_gpu_free_device_unfenced(g_substep_grad_weights_dev_pool);
+                            g_substep_grad_weights_dev_pool = NULL;
+                            g_substep_grad_weights_dev_cap = 0;
+                        }
+                        if(gizmo_device_has_room(req_bytes, 0.5)) {
+                            g_substep_grad_weights_dev_pool = (struct transport_grad_pair_weight *)
+                                gizmo_gpu_alloc_device(cap_bytes, "transport_grad_weights");
+                            if(g_substep_grad_weights_dev_pool) {
+                                g_substep_grad_weights_dev_cap = cap_pairs;
+                                g_substep_grad_weights = g_substep_grad_weights_dev_pool;
+                            }
+                        }
+                    }
+                }
+                if(g_substep_grad_weights != NULL) {
+                    g_substep_grad_weight_pairs = full_pairs;
+                    prior_cache_bytes += (size_t)full_pairs * sizeof(struct transport_grad_pair_weight);
+                }
+            }
+        }
+    }
+#endif
 #endif
     if(!g_substep_run_on_host) {
         const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
@@ -2426,8 +2529,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
             const int num_ghosts_wb = ghost_get_num_ghosts();
-            if(!ghost_wakeups_zeroed) {
-                hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb, g_substep_run_on_host);
+            if(!ghost_wakeups_zeroed && !(tsub_prezeroed_gpu_wb && (n_rows_now <= 0 || g_transport_substep_flush_failed))) {
+                const int allow_async_zero = (tsub_prezeroed_gpu_wb && !g_substep_run_on_host
+                                              && !g_transport_substep_flush_failed && n_rows_now > 0) ? 1 : 0;
+                hydro_substep_zero_ghost_wakeup_gpu(num_local, num_ghosts_wb, g_substep_run_on_host, allow_async_zero);
+                if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             }
             if(tsub_prezeroed_gpu_wb) {
                 ghost_writeback_begin_wakeup_prezeroed_gpu();
@@ -2493,6 +2599,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+            hydro_substep_wakeup_zero_drain_if_pending();
+            if(gizmo_controlled_stop_local_reason() != NULL) {g_transport_substep_flush_failed = 1;}
             const int skip_local_scan = (g_transport_substep_flush_failed || n_rows_now <= 0 || !hydro_evaluate_gpu_last_call_had_wakeup()) ? 1 : 0;
             if(tsub_prezeroed_gpu_wb) {
                 ghost_writeback_end_wakeup_prezeroed_gpu("transport_substep", skip_local_scan, g_substep_run_on_host);

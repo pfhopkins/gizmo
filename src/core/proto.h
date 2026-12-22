@@ -944,6 +944,8 @@ extern "C" int  gpu_let_install_ring_trim_if_idle(void);
 extern "C" int  gpu_ngb_build_scratch_trim_if_idle(void);
 int let_w3_mpi_buffers_trim_if_idle(void);
 int ghost_mpi_buffers_trim_if_idle(void);
+void ghost_wakeup_scratch_trim_if_idle(void);
+extern "C" void hydro_substep_wakeup_zero_drain_if_pending(void);
 extern "C" int ghost_device_staging_trim_if_idle(void);
 extern "C" int gx_device_receiver_trim_if_idle(void);
 extern "C" int gx_qbuild_pool_trim_if_idle(void);
@@ -993,6 +995,17 @@ static inline int hydro_substep_use_host_omp(int n_rows, int64_t n_pairs, int n_
     (void)n_rows; (void)n_pairs; (void)n_substeps;
     return 0;
 #else
+#if defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE)
+    /* On discrete HBM (OTH-01), P[]/CellP[] and the symmetric CSR are already GPU-resident.
+     * Keep all active CR transport substeps (flux, gradients, kick, ghost pack/unpack, wakeup)
+     * on the device rather than bouncing tiny/small steps back to CPU OpenMP XNACK reads or
+     * creating rank-local GPU-vs-CPU divergence across peers. Dedicated predicate here leaves
+     * transport_substep_resident_work() amortization thresholds (compact/overlap) untouched. */
+    if(n_rows > 0 && gizmo_particle_storage_device_reads_in_place()
+       && !gizmo_gpu_memory_is_host_coherent()) {
+        return 0;
+    }
+#endif
     return n_rows > 0 && n_rows < 2048 && n_pairs < 262144
         && !transport_substep_resident_work(n_rows, n_substeps);
 #endif

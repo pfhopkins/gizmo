@@ -5733,6 +5733,7 @@ static int gx_corridor_map_scratch_trim(bool force);
 
 extern "C" int ghost_device_staging_trim_if_idle(void)
 {
+    ghost_wakeup_scratch_trim_if_idle();
     int trimmed = gx_mpi_buffers_trim_if_idle(false);
     if(gx_corridor_map_scratch_trim(false)) {trimmed = 1;}
     return trimmed;
@@ -5745,6 +5746,7 @@ int ghost_mpi_buffers_trim_if_idle(void)
 
 void ghost_refresh_stride_plan_release_all(void)
 {
+    ghost_wakeup_scratch_trim_if_idle();
     ghost_refresh_stride_plan_clear();
     ghost_corridor_plan_clear();
     (void)gx_corridor_map_scratch_trim(true);

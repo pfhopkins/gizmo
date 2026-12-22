@@ -1493,10 +1493,80 @@ void ghost_writeback_begin_wakeup_prezeroed_gpu(void)
     gpu_particles_arena_invalidate();
 }
 
+namespace {
+struct WakeupWire { int home_idx; int val; };
+struct WakeupPrezeroedScratch {
+    std::vector<int> host_nz_g;
+    std::vector<int> host_nz_w;
+    std::vector<int> p_send_cnt;
+    std::vector<int> p_recv_cnt;
+    std::vector<int> nz_peer;
+    std::vector<MPI_Request> reqs;
+    std::vector<MPI_Status> statuses;
+    std::vector<int> sdisp;
+    std::vector<int> rdisp;
+    std::vector<int> cur;
+    std::vector<WakeupWire> sbuf;
+    std::vector<WakeupWire> rbuf;
+    std::vector<int> ridx;
+    std::vector<int> rval;
+    bool in_use = false;
+
+    void trim() {
+        if (in_use) return;
+        std::vector<int>().swap(host_nz_g);
+        std::vector<int>().swap(host_nz_w);
+        std::vector<int>().swap(p_send_cnt);
+        std::vector<int>().swap(p_recv_cnt);
+        std::vector<int>().swap(nz_peer);
+        std::vector<MPI_Request>().swap(reqs);
+        std::vector<MPI_Status>().swap(statuses);
+        std::vector<int>().swap(sdisp);
+        std::vector<int>().swap(rdisp);
+        std::vector<int>().swap(cur);
+        std::vector<WakeupWire>().swap(sbuf);
+        std::vector<WakeupWire>().swap(rbuf);
+        std::vector<int>().swap(ridx);
+        std::vector<int>().swap(rval);
+    }
+    void trim_oversized(size_t max_bytes) {
+        if (in_use) return;
+        auto shrink_if = [max_bytes](auto &v) {
+            using Vec = std::decay_t<decltype(v)>;
+            if (v.capacity() * sizeof(typename Vec::value_type) > max_bytes) {
+                Vec().swap(v);
+            }
+        };
+        shrink_if(host_nz_g); shrink_if(host_nz_w);
+        shrink_if(p_send_cnt); shrink_if(p_recv_cnt); shrink_if(nz_peer);
+        shrink_if(reqs); shrink_if(statuses);
+        shrink_if(sdisp); shrink_if(rdisp); shrink_if(cur);
+        shrink_if(sbuf); shrink_if(rbuf); shrink_if(ridx); shrink_if(rval);
+    }
+};
+WakeupPrezeroedScratch g_wakeup_prezeroed_scratch;
+} // namespace
+
+void ghost_wakeup_scratch_trim_if_idle(void)
+{
+    g_wakeup_prezeroed_scratch.trim();
+}
+
 void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_local_scan, int scan_on_host)
 {
     ghost_write_detector_register_writeback();
     if (NTask <= 1) return;
+
+    static constexpr size_t kWakeupScratchRetainCapBytes = (size_t)4 << 20;
+    struct ScratchGuard {
+        WakeupPrezeroedScratch *s;
+        explicit ScratchGuard(WakeupPrezeroedScratch *p) : s(p) { s->in_use = true; }
+        ~ScratchGuard() {
+            s->in_use = false;
+            s->trim_oversized(kWakeupScratchRetainCapBytes);
+        }
+    } scratch_guard(&g_wakeup_prezeroed_scratch);
+    auto &wk = g_wakeup_prezeroed_scratch;
 
     const int num_ghosts = ghost_get_num_ghosts();
     const int num_local  = ghost_get_num_local();
@@ -1506,28 +1576,29 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
     /* Extract the same sparse payload on the backend that ran the fluxes when host is requested. */
     int *nz_g = nullptr, *nz_w = nullptr;
     int n_nz = 0;
-    std::vector<int> host_nz_g, host_nz_w;
+    wk.host_nz_g.clear();
+    wk.host_nz_w.clear();
     if (!skip_local_scan && num_ghosts > 0) {
         if (scan_on_host || !gpu_domain_extract_ghost_wakeups(num_local, num_ghosts, &nz_g, &nz_w, &n_nz)) {
+            hydro_substep_wakeup_zero_drain_if_pending();
             for (int g = 0; g < num_ghosts; g++) {
                 const int w = P[num_local + g].wakeup;
                 if (w > 0) {
-                    host_nz_g.push_back(g);
-                    host_nz_w.push_back(w);
+                    wk.host_nz_g.push_back(g);
+                    wk.host_nz_w.push_back(w);
                 }
             }
-            nz_g = host_nz_g.data();
-            nz_w = host_nz_w.data();
-            n_nz = (int) host_nz_g.size();
+            nz_g = wk.host_nz_g.data();
+            nz_w = wk.host_nz_w.data();
+            n_nz = (int) wk.host_nz_g.size();
         }
     }
     auto free_nz = [&]() {
-        if (nz_g && nz_g != host_nz_g.data()) { free(nz_g); }
-        if (nz_w && nz_w != host_nz_w.data()) { free(nz_w); }
+        if (nz_g && nz_g != wk.host_nz_g.data()) { free(nz_g); }
+        if (nz_w && nz_w != wk.host_nz_w.data()) { free(nz_w); }
         nz_g = nullptr; nz_w = nullptr;
     };
 
-    struct WakeupWire { int home_idx; int val; };
     const int *wb_peers = nullptr, *fwd_send_cnt = nullptr, *fwd_recv_cnt = nullptr;
     int n_wb_peers = 0;
     long long local_records_sent = 0;
@@ -1562,51 +1633,70 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
             return -1;
         };
 
-        std::vector<int> p_send_cnt((size_t)n_wb_peers, 0);
-        std::vector<int> p_recv_cnt((size_t)n_wb_peers, 0);
-        std::vector<int> nz_peer((size_t)n_nz, -1);
+        try {
+            wk.p_send_cnt.assign((size_t)n_wb_peers, 0);
+            wk.p_recv_cnt.assign((size_t)n_wb_peers, 0);
+            wk.nz_peer.assign((size_t)n_nz, -1);
+            wk.reqs.resize((size_t)2 * (size_t)n_wb_peers);
+            wk.statuses.resize((size_t)2 * (size_t)n_wb_peers);
+            wk.sdisp.assign((size_t)n_wb_peers, 0);
+            wk.rdisp.assign((size_t)n_wb_peers, 0);
+        } catch (const std::bad_alloc &) {
+            free_nz();
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: scratch metadata allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
         for (int k = 0; k < n_nz; k++) {
             const int g = nz_g[k];
             const int r = home_rank[g];
             if (r == ThisTask || r < 0 || r >= NTask) continue;
             const int p = find_peer_slot(r);
             if (p >= 0) {
-                nz_peer[(size_t)k] = p;
-                p_send_cnt[(size_t)p]++;
+                wk.nz_peer[(size_t)k] = p;
+                wk.p_send_cnt[(size_t)p]++;
             }
         }
 
-        std::vector<MPI_Request> reqs((size_t)2 * (size_t)n_wb_peers);
-        std::vector<MPI_Status> statuses((size_t)2 * (size_t)n_wb_peers);
         int n_req = 0;
         for (int p = 0; p < n_wb_peers; p++) {
             const int t = wb_peers[p];
             if (fwd_send_cnt[t] > 0) {
-                MPI_Irecv(&p_recv_cnt[(size_t)p], 1, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                MPI_Irecv(&wk.p_recv_cnt[(size_t)p], 1, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &wk.reqs[(size_t)n_req++]);
             }
             if (fwd_recv_cnt[t] > 0) {
-                MPI_Isend(&p_send_cnt[(size_t)p], 1, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                MPI_Isend(&wk.p_send_cnt[(size_t)p], 1, MPI_INT, t, tag_cnt, MPI_COMM_WORLD, &wk.reqs[(size_t)n_req++]);
             }
         }
-        if (n_req > 0) { MPI_Waitall(n_req, reqs.data(), statuses.data()); }
+        if (n_req > 0) { MPI_Waitall(n_req, wk.reqs.data(), wk.statuses.data()); }
 
         int total_send = 0, total_recv = 0;
-        std::vector<int> sdisp((size_t)n_wb_peers, 0), rdisp((size_t)n_wb_peers, 0);
         for (int p = 0; p < n_wb_peers; p++) {
-            sdisp[(size_t)p] = total_send; total_send += p_send_cnt[(size_t)p];
-            rdisp[(size_t)p] = total_recv; total_recv += p_recv_cnt[(size_t)p];
+            wk.sdisp[(size_t)p] = total_send; total_send += wk.p_send_cnt[(size_t)p];
+            wk.rdisp[(size_t)p] = total_recv; total_recv += wk.p_recv_cnt[(size_t)p];
         }
         local_records_sent = (long long) total_send;
 
-        std::vector<WakeupWire> sbuf((size_t)total_send);
-        std::vector<WakeupWire> rbuf((size_t)total_recv);
+        try {
+            wk.sbuf.resize((size_t)total_send);
+            wk.rbuf.resize((size_t)total_recv);
+            if (total_send > 0) {
+                wk.cur.assign(wk.sdisp.begin(), wk.sdisp.end());
+            }
+            if (total_recv > 0) {
+                wk.ridx.resize((size_t)total_recv);
+                wk.rval.resize((size_t)total_recv);
+            }
+        } catch (const std::bad_alloc &) {
+            free_nz();
+            gizmo_fatal_hard_exit_reviewed(90009004, "ghost wakeup writeback: payload scratch allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
         if (total_send > 0) {
-            std::vector<int> cur = sdisp;
             for (int k = 0; k < n_nz; k++) {
-                const int p = nz_peer[(size_t)k];
+                const int p = wk.nz_peer[(size_t)k];
                 if (p < 0) continue;
-                const int dst = cur[(size_t)p]++;
-                sbuf[(size_t)dst] = {home_index[nz_g[k]], nz_w[k]};
+                const int dst = wk.cur[(size_t)p]++;
+                wk.sbuf[(size_t)dst] = {home_index[nz_g[k]], nz_w[k]};
             }
         }
         free_nz();
@@ -1614,33 +1704,32 @@ void ghost_writeback_end_wakeup_prezeroed_gpu(const char *loop_name, int skip_lo
         if (total_send > 0 || total_recv > 0) {
             n_req = 0;
             for (int p = 0; p < n_wb_peers; p++) {
-                if (p_recv_cnt[(size_t)p] > 0) {
-                    MPI_Irecv(&rbuf[(size_t)rdisp[(size_t)p]], p_recv_cnt[(size_t)p] * (int)sizeof(WakeupWire),
-                              MPI_BYTE, wb_peers[p], tag_dat, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                if (wk.p_recv_cnt[(size_t)p] > 0) {
+                    MPI_Irecv(&wk.rbuf[(size_t)wk.rdisp[(size_t)p]], wk.p_recv_cnt[(size_t)p] * (int)sizeof(WakeupWire),
+                              MPI_BYTE, wb_peers[p], tag_dat, MPI_COMM_WORLD, &wk.reqs[(size_t)n_req++]);
                 }
-                if (p_send_cnt[(size_t)p] > 0) {
-                    MPI_Isend(&sbuf[(size_t)sdisp[(size_t)p]], p_send_cnt[(size_t)p] * (int)sizeof(WakeupWire),
-                              MPI_BYTE, wb_peers[p], tag_dat, MPI_COMM_WORLD, &reqs[(size_t)n_req++]);
+                if (wk.p_send_cnt[(size_t)p] > 0) {
+                    MPI_Isend(&wk.sbuf[(size_t)wk.sdisp[(size_t)p]], wk.p_send_cnt[(size_t)p] * (int)sizeof(WakeupWire),
+                              MPI_BYTE, wb_peers[p], tag_dat, MPI_COMM_WORLD, &wk.reqs[(size_t)n_req++]);
                 }
             }
-            if (n_req > 0) { MPI_Waitall(n_req, reqs.data(), statuses.data()); }
+            if (n_req > 0) { MPI_Waitall(n_req, wk.reqs.data(), wk.statuses.data()); }
 
             if (total_recv > 0) {
-                std::vector<int> ridx((size_t)total_recv), rval((size_t)total_recv);
                 for (int r = 0; r < total_recv; r++) {
-                    ridx[(size_t)r] = rbuf[(size_t)r].home_idx;
-                    rval[(size_t)r] = rbuf[(size_t)r].val;
+                    wk.ridx[(size_t)r] = wk.rbuf[(size_t)r].home_idx;
+                    wk.rval[(size_t)r] = wk.rbuf[(size_t)r].val;
                 }
                 constexpr int kWakeupHostDirectMax = 256;
-if ((scan_on_host && total_recv < kWakeupHostDirectMax) || !gpu_domain_apply_home_wakeups(ridx.data(), rval.data(), total_recv)) {
+                if ((scan_on_host && total_recv < kWakeupHostDirectMax) || !gpu_domain_apply_home_wakeups(wk.ridx.data(), wk.rval.data(), total_recv)) {
                     for (int r = 0; r < total_recv; r++) {
-                        if (rval[(size_t)r] > P[ridx[(size_t)r]].wakeup) {
-                            P[ridx[(size_t)r]].wakeup = rval[(size_t)r];
+                        if (wk.rval[(size_t)r] > P[wk.ridx[(size_t)r]].wakeup) {
+                            P[wk.ridx[(size_t)r]].wakeup = wk.rval[(size_t)r];
                         }
                     }
                 }
                 for (int r = 0; r < total_recv; r++) {
-                    const int hi = ridx[(size_t)r];
+                    const int hi = wk.ridx[(size_t)r];
                     wakeup_sidecar_mark(hi);
                     NeedToWakeupParticles_local = 1;
                     if (gx_motion_target_armed()) { gx_motion_target_mark_host(hi); }
