@@ -1767,6 +1767,8 @@ void ml_ss_launch_propose_kernel(
         });
 }
 
+#endif /* !GIZMO_ML_STANDALONE_TEST */
+
 /* 1b. Mode 2 Classical & Mid-Window Recovery Fine-Substep KDK + Native Gravity-Only COOL_DISK_BETA Kernel
  * (Evaluates exact moving-anchor field q(t)=r(t)-r_bh(t) AND native beta-cooling directly on EVERY fine
  * KDK substep at live propagated world-frame position & gravity-only acceleration — P1-1 + R9 P0-2!) */
@@ -1903,6 +1905,8 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             d_ok(k) = (ok && isfinite(E1) && isfinite(u_cur) && isfinite(du_cool_tot)) ? 1 : 0;
         });
 }
+
+#ifndef GIZMO_ML_STANDALONE_TEST
 
 /* 2. GPU Stratified Monopole Torus Probe Generator for Engine 1 `ss_torus_map` Training */
 void ml_ss_launch_torus_probe_kernel(
@@ -12993,9 +12997,11 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     if(!ml_ss_spline_build_ex(m_bh_t, h_s, 0.05, 1.5, zero_k, sp_bh)) {ok = 0;}
 
                     /* Partition the 35 companions across ALL MPI ranks! */
+                    int n_ranks_8e = 1;
+                    MPI_Comm_size(comm, &n_ranks_8e);
                     std::vector<int> my_j;
                     for(int j = 0; j < N_COMP; j++) {
-                        if((j % n_ranks) == rank) {my_j.push_back(j);}
+                        if((j % n_ranks_8e) == rank) {my_j.push_back(j);}
                     }
                     const int n_my = (int)my_j.size();
                     const Kokkos::DefaultExecutionSpace exec_t{};
