@@ -217,6 +217,9 @@ void savepositions(int num)
             snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/%s_%03d", outputdir, All.SnapshotFileBase, num);
 
 
+#ifdef KETJU_REGULARIZATION
+        ketju_output_states(1); /* the members of regions in the middle of their step: their state at this time, not on the chord */
+#endif
         ngroups = All.NumFilesPerSnapshot / All.NumFilesWrittenInParallel;
         if((All.NumFilesPerSnapshot % All.NumFilesWrittenInParallel)) {ngroups++;}
 
@@ -232,6 +235,9 @@ void savepositions(int num)
             gizmo_exit_bad_stop_if_requested("io:write_file_turn");
         }
 
+#ifdef KETJU_REGULARIZATION
+        ketju_output_states(0);
+#endif
         myfree(CommBuffer);
 
         if(ThisTask == 0)

@@ -380,6 +380,21 @@ static void ketju_print_integrated(const char *what, const std::vector<struct ke
 }
 #endif
 
+/* the start state of each region whose step is still running, on the task that integrated it: a snapshot or a restart in the middle of the
+   step needs it. One entry per member, a region's members in a row (Count in each) */
+struct ketju_saved {MyIDType ID, Child; integertime T0, T1; int Count; double Mass, Pos[3], Vel[3], Com[6];};
+static std::vector<struct ketju_saved> KetjuSaved;
+
+/* the physical time from t0 to t1, and the scale factor and Hubble rate at t1 */
+static double ketju_physical_time(integertime t0, integertime t1, double *a1, double *hub1)
+{
+    *a1 = All.cf_atime; *hub1 = 0;
+    if(!All.ComovingIntegrationOn) {return (t1 - t0) * All.Timebase_interval;}
+    const double a0 = All.TimeBegin * exp(t0 * All.Timebase_interval);
+    *a1 = All.TimeBegin * exp(t1 * All.Timebase_interval); *hub1 = hubble_function(*a1);
+    return get_gravkick_factor(t0, t1, -1, 0) * a0 * exp(0.5 * (t1 - t0) * All.Timebase_interval);
+}
+
 /* integrates one region on this task over its step; out gets the members' end states in the order of b */
 static void ketju_integrate_region(const std::vector<struct ketju_body> &b, integertime step, std::vector<struct ketju_result> &out)
 {
@@ -387,12 +402,8 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
     out.assign(n, {});
     for(int i = 0; i < n; i++) {out[i].ID = b[i].ID; out[i].Child = b[i].Child; out[i].Index = b[i].Index; out[i].Done = 0; out[i].Mass = b[i].Mass;}
     const integertime t0 = All.Ti_Current, t1 = t0 + step, tmid = t0 + step / 2;
-    double a0 = All.cf_atime, a1 = a0, hub0 = 0, hub1 = 0, kick0, kick1, dt;
-    if(All.ComovingIntegrationOn)
-    {
-        a1 = a0 * exp(step * All.Timebase_interval); hub0 = hubble_function(a0); hub1 = hubble_function(a1);
-        dt = get_gravkick_factor(t0, t1, -1, 0) * a0 * exp(0.5 * step * All.Timebase_interval); /* physical time of the step */
-    } else {dt = step * All.Timebase_interval;}
+    double a0 = All.cf_atime, a1, hub0 = All.ComovingIntegrationOn ? hubble_function(a0) : 0, hub1, kick0, kick1;
+    const double dt = ketju_physical_time(t0, t1, &a1, &hub1);
     kick0 = get_gravkick_factor(t0, tmid, -1, 0); kick1 = get_gravkick_factor(tmid, t1, -1, 0);
     /* centre of mass, nearest images of the first member */
     double M = 0, com[6] = {0, 0, 0, 0, 0, 0};
@@ -435,6 +446,13 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
 #ifdef TEST_KETJU_REGION_LOG
     ketju_print_integrated("start", b, &R, com);
 #endif
+    for(int i = 0; i < n; i++)
+    {
+        struct ketju_saved sv = {b[i].ID, b[i].Child, t0, t1, n, ps->mass[i], {}, {}, {}};
+        for(int k = 0; k < 3; k++) {sv.Pos[k] = ps->pos[i][k]; sv.Vel[k] = ps->vel[i][k];}
+        for(int k = 0; k < 6; k++) {sv.Com[k] = com[k];}
+        KetjuSaved.push_back(sv);
+    }
     ketju_state_change_units(&R, 1);
     const int failed = kj_mstar_run_integrator(&R, dt * KETJU_TIME_UNIT);
     ketju_state_change_units(&R, 0);
@@ -482,6 +500,7 @@ static void ketju_write_back(const struct ketju_result &r, integertime step, std
 /* at the end of do_first_halfstep_kick, on all tasks */
 void ketju_run_integration(void)
 {
+    KetjuSaved.erase(std::remove_if(KetjuSaved.begin(), KetjuSaved.end(), [](const struct ketju_saved &sv) {return sv.T1 <= All.Ti_Current;}), KetjuSaved.end());
     if(KetjuRegions.empty()) {return;} /* the same on every task */
     const int nr = (int)KetjuRegions.size();
     std::vector<std::vector<struct ketju_body>> sendb(NTask), recvb(NTask);
@@ -607,6 +626,95 @@ void ketju_set_end_velocities(void)
 #endif
     }
     if(!moved.empty()) {gizmo_motion_bound_raise(moved.data(), (int)moved.size());}
+}
+
+/* ---- snapshots and restarts ----
+   A snapshot shows the members of a region on their chord. Around the write (savepositions) they show instead the state MSTAR gives at the
+   time of the snapshot, from the start of their step to its end (where the end velocity kept for the closing kick still lacks the tree's
+   pair force): the task that integrated their region integrates it again from the saved start to that time. As members may have
+   changed tasks since, these states are gathered on all tasks: one collective per snapshot. */
+struct ketju_output {MyIDType ID, Child; double Pos[3], Vel[3];};
+static std::vector<std::pair<int, struct ketju_output>> KetjuSwapped; /* local index, the state it had before the write */
+
+static void ketju_swap(int i, double pos[3], double vel[3])
+{
+    for(int k = 0; k < 3; k++) {double x = P[i].Pos[k], v = P[i].Vel[k]; P[i].Pos[k] = pos[k]; P[i].Vel[k] = vel[k]; pos[k] = x; vel[k] = v;}
+}
+
+/* before == 1: before the write, 0: after it */
+void ketju_output_states(int before)
+{
+    if(!before)
+    {
+        for(auto &sw : KetjuSwapped) {ketju_swap(sw.first, sw.second.Pos, sw.second.Vel);}
+        KetjuSwapped.clear();
+        return;
+    }
+    const integertime t = All.Ti_Current;
+    std::vector<struct ketju_output> mine;
+    for(size_t q = 0; q < KetjuSaved.size(); q += KetjuSaved[q].Count)
+    {
+        const struct ketju_saved *sv = &KetjuSaved[q]; const int n = sv->Count;
+        if(!(sv->T0 <= t && t <= sv->T1)) {continue;}
+        double a1, hub1; const double dt = ketju_physical_time(sv->T0, t, &a1, &hub1), drift = get_drift_factor(sv->T0, t, -1, 0);
+        struct ketju_system R;
+        kj_mstar_create_system(&R, 0, n, MPI_COMM_SELF);
+        ketju_set_constants(&R);
+        if(All.KetjuUseStarStarSoftening) {R.options->star_star_softening = All.ForceSoftening[4] * All.TimeBegin * exp(sv->T0 * All.Timebase_interval) * UNIT_LENGTH_IN_PC;}
+        struct ketju_system_physical_state *ps = R.physical_state;
+        ps->time = 0;
+        for(int i = 0; i < n; i++) {ps->mass[i] = sv[i].Mass; for(int k = 0; k < 3; k++) {ps->pos[i][k] = sv[i].Pos[k]; ps->vel[i][k] = sv[i].Vel[k];}}
+        ketju_state_change_units(&R, 1);
+        const int failed = (t > sv->T0) ? kj_mstar_run_integrator(&R, dt * KETJU_TIME_UNIT) : 0; /* at the start: the saved state itself */
+        ketju_state_change_units(&R, 0);
+        for(int i = 0; i < n && !failed; i++)
+        {
+            struct ketju_output o = {sv[i].ID, sv[i].Child, {}, {}};
+            for(int k = 0; k < 3; k++)
+            {
+                o.Pos[k] = sv[i].Com[k] + sv[i].Com[3+k] * drift + ps->pos[i][k] / a1;
+                o.Vel[k] = sv[i].Com[3+k] + (ps->vel[i][k] - hub1 * ps->pos[i][k]) * a1;
+            }
+            mine.push_back(o);
+        }
+        kj_mstar_free_system(&R);
+    }
+    int n = (int)mine.size(), ntot = 0; std::vector<int> count(NTask), offset(NTask);
+    MPI_Allgather(&n, 1, MPI_INT, count.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    for(int k = 0; k < NTask; k++) {offset[k] = ntot; ntot += count[k];}
+    std::vector<struct ketju_output> all(ntot);
+    if(ntot > 0)
+    {
+        MPI_Datatype type; MPI_Type_contiguous((int)sizeof(struct ketju_output), MPI_BYTE, &type); MPI_Type_commit(&type);
+        MPI_Allgatherv(mine.data(), n, type, all.data(), count.data(), offset.data(), type, MPI_COMM_WORLD);
+        MPI_Type_free(&type);
+    }
+    std::unordered_map<MyIDType, std::vector<int>> by_id; for(int q = 0; q < ntot; q++) {by_id[all[q].ID].push_back(q);}
+    for(int i = 0; i < NumPart; i++)
+    {
+        if(!P[i].KetjuIntegrated) {continue;}
+        auto it = by_id.find(P[i].ID); int found = -1;
+        if(it != by_id.end()) {for(int q : it->second) {if(all[q].Child == P[i].ID_child_number) {found = q;}}}
+        if(found < 0) {continue;}
+        struct ketju_output o = all[found];
+        ketju_swap(i, o.Pos, o.Vel);
+        KetjuSwapped.push_back({i, o});
+    }
+}
+
+/* the saved start states in the restart files (modus 0 write, 1 read); without io: the bytes of an entry, for the layout header */
+unsigned long long ketju_restart_io(void (*io)(void *, size_t, int), int modus)
+{
+    if(!io) {return sizeof(struct ketju_saved) + sizeof(struct ketju_partner);}
+    long long n = (long long)KetjuSaved.size();
+    io(&n, sizeof(n), modus);
+    if(modus == 1) {KetjuSaved.resize(n);}
+    if(n > 0) {io(KetjuSaved.data(), n * sizeof(struct ketju_saved), modus);}
+    n = (long long)KetjuPartners.size(); /* and the end states of the members of other tasks, for the copies at the end of the step */
+    io(&n, sizeof(n), modus);
+    if(modus == 1) {KetjuPartners.resize(n);}
+    if(n > 0) {io(KetjuPartners.data(), n * sizeof(struct ketju_partner), modus);}
+    return sizeof(struct ketju_saved) + sizeof(struct ketju_partner);
 }
 
 #ifdef TEST_KETJU_MSTAR_PAIR
