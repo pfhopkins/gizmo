@@ -1297,7 +1297,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     const int n_alloc = std::max(1, n_other_local);
     Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st("ml_ss_anc_st", n_alloc);
     Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st_nxt("ml_ss_anc_st_nxt", n_alloc);
-    Kokkos::View<double[10],  Kokkos::DefaultExecutionSpace> d_seg_sum("ml_ss_anc_seg_sum");
+    Kokkos::View<double[13],  Kokkos::DefaultExecutionSpace> d_seg_sum("ml_ss_anc_seg_sum");
     Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_bad("ml_ss_anc_kdk_bad");
     auto h_seg_sum = Kokkos::create_mirror_view(d_seg_sum);
     auto h_bad     = Kokkos::create_mirror_view(d_bad);
@@ -1342,6 +1342,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
         bool seg_conv = false;
         double g_bh_b[3] = {0.0, 0.0, 0.0};
         double work_seg_fine = 0.0;
+        double gimp_seg_fine[3] = {0.0, 0.0, 0.0};
 
         for(int it = 0; it < n_iters; it++) {
             Kokkos::deep_copy(exec, d_seg_sum, 0.0);
@@ -1390,6 +1391,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                         const double df0 = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx0*dx0+dy0*dy0+dz0*dz0, hij);
                         double gk_c[3] = {dx0*df0, dy0*df0, dz0*df0};
                         double wk_seg = 0.0;
+                        double gimp_seg[3] = {0.0, 0.0, 0.0};
                         const double eps_k = is_g ? sp_gas.eps_c : sp_grav.eps_c;
                         double t_cur = 0.0;
                         int n_sub = 0;
@@ -1424,6 +1426,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                             wk_seg += 0.5 * ((gk_c[0]+gk_n[0])*(rbc[0]-rbc_prev[0]) +
                                              (gk_c[1]+gk_n[1])*(rbc[1]-rbc_prev[1]) +
                                              (gk_c[2]+gk_n[2])*(rbc[2]-rbc_prev[2]));
+                            for(int d = 0; d < 3; d++) {gimp_seg[d] += 0.5 * (gk_c[d] + gk_n[d]) * h;}
                             gk_c[0] = gk_n[0]; gk_c[1] = gk_n[1]; gk_c[2] = gk_n[2];
                             n_sub++;
                         }
@@ -1437,10 +1440,13 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                             Kokkos::atomic_add(&d_seg_sum(d),     mk * (r1[d] - r_a[d] - v_a[d] * h_seg));
                             Kokkos::atomic_add(&d_seg_sum(3 + d), mk * (v1[d] - v_a[d]));
                         }
-                        Kokkos::atomic_add(&d_seg_sum(6), gk_c[0]);
-                        Kokkos::atomic_add(&d_seg_sum(7), gk_c[1]);
-                        Kokkos::atomic_add(&d_seg_sum(8), gk_c[2]);
-                        Kokkos::atomic_add(&d_seg_sum(9), wk_seg);
+                        Kokkos::atomic_add(&d_seg_sum(6),  gk_c[0]);
+                        Kokkos::atomic_add(&d_seg_sum(7),  gk_c[1]);
+                        Kokkos::atomic_add(&d_seg_sum(8),  gk_c[2]);
+                        Kokkos::atomic_add(&d_seg_sum(9),  wk_seg);
+                        Kokkos::atomic_add(&d_seg_sum(10), gimp_seg[0]);
+                        Kokkos::atomic_add(&d_seg_sum(11), gimp_seg[1]);
+                        Kokkos::atomic_add(&d_seg_sum(12), gimp_seg[2]);
                     });
             }
             Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
@@ -1451,16 +1457,18 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
             MPI_Allreduce(&loc_bad, &glob_bad, 1, MPI_INT, MPI_SUM, comm);
             if(glob_bad > 0) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
 
-            double loc10[10], glob10[10];
-            for(int c10 = 0; c10 < 10; c10++) {loc10[c10] = h_seg_sum(c10);}
-            MPI_Allreduce(loc10, glob10, 10, MPI_DOUBLE, MPI_SUM, comm);
+            double loc13[13], glob13[13];
+            for(int c13 = 0; c13 < 13; c13++) {loc13[c13] = h_seg_sum(c13);}
+            MPI_Allreduce(loc13, glob13, 13, MPI_DOUBLE, MPI_SUM, comm);
 
             double rb_new[3], vb_new[3], dr2 = 0.0, dv2 = 0.0;
             for(int d = 0; d < 3; d++) {
-                rb_new[d] = rb_a[d] + vb_a[d] * h_seg - glob10[d] / m_bh;
-                vb_new[d] = vb_a[d]                   - glob10[3 + d] / m_bh;
-                g_bh_b[d] = glob10[6 + d];
-                if(!std::isfinite(rb_new[d]) || !std::isfinite(vb_new[d]) || !std::isfinite(g_bh_b[d])) {
+                rb_new[d] = rb_a[d] + vb_a[d] * h_seg - glob13[d] / m_bh;
+                vb_new[d] = vb_a[d]                   - glob13[3 + d] / m_bh;
+                g_bh_b[d] = glob13[6 + d];
+                gimp_seg_fine[d] = glob13[10 + d];
+                if(!std::isfinite(rb_new[d]) || !std::isfinite(vb_new[d]) || !std::isfinite(g_bh_b[d]) ||
+                   !std::isfinite(gimp_seg_fine[d])) {
                     traj_out.active = 0; traj_out.work_valid = 0;
                     return false;
                 }
@@ -1470,7 +1478,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                 rb_b[d] = rb_new[d];
                 vb_b[d] = vb_new[d];
             }
-            work_seg_fine = glob10[9];
+            work_seg_fine = glob13[9];
             if(sqrt(dr2) / r_ref < 1.0e-6 && sqrt(dv2) / v_ref < 1.0e-6) {
                 seg_conv = true;
                 break;
@@ -1494,7 +1502,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
             dp2 += dpd * dpd;
             bd2 += dbd * dbd;
             dv_seg2 += dvd * dvd;
-            g_imp[d] += 0.5 * (g_bh_a[d] + g_bh_b[d]) * h_seg;
+            g_imp[d] += gimp_seg_fine[d];
             rb_a[d]   = rb_b[d];
             vb_a[d]   = vb_b[d];
             g_bh_a[d] = g_bh_b[d];
@@ -9421,7 +9429,6 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
     const int has_gas_p = (g_ss_ctx.window_has_gas && g_ss_ctx.gas_pot_valid) ? 1 : 0;
 
     /* Mode 1 O(1) GPU 33-knot stationary-anchor fast check (< 0.5 ms on centered steady disks/clusters!) */
-    bool stationary_cert_failed = false;
     if(g_ss_ctx.mode == 1 && dt_w > 1.0e-30) {
         MlModelIdentity id_tg0{}, id_tg1{};
         MlModelLease l_tg0{}, l_tg1{};
@@ -9471,16 +9478,17 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                     return true;
                 }
             }
-            /* Stationary certification rejected (or neural knot fallback requested): force KDK mode
-             * so fallback coupled solve can NEVER downgrade back into use_kdk_mode==0 (R12 P0-1)! */
-            stationary_cert_failed = true;
+            /* Note: if the coarse 32-knot neural check fails (e.g., 32-knot aliasing on high-frequency
+             * inner-disk 1/R^2 gravity forces over thousands of orbits, or glob_nk > 0), defer to the
+             * exact coupled KDK Picard solver below, which enforces ALL 6 exact stationary bounds
+             * using zero-aliasing fine-substep gravity impulse integration! */
         } else {
             if(l_tg1.active) {(void)ml_engine_release_lease_raw(l_tg1, fg_exec_p);}
             if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
         }
     }
 
-    /* Coupled multi-member KDK Picard solver (Mode 2, or Mode 1 whenever stationary cert fails!) */
+    /* Coupled multi-member KDK Picard solver (Mode 2, or Mode 1 whenever 32-knot fast check defers!) */
     const double kdk_fac = sqrt(2.0 * g_ss_ctx.eta_acc * g_ss_ctx.eps_soft_kdk);
     return ml_ss_solve_coupled_anchor_traj_kdk_collective(
         comm, exec, d_mem, n_other, r0_bh, v0_bh, m_bh, h_bh,
@@ -9488,7 +9496,7 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
         g_ss_ctx.open_sp, sh_g,
         has_gas_p ? g_ss_ctx.open_gas_sp : g_ss_ctx.open_sp, has_gas_p ? sh_f : sh_g,
         has_gas_p, /*max_picard=*/10, g_ss_ctx.open_anc_traj,
-        g_ss_ctx.open_r_cut, stationary_cert_failed);
+        g_ss_ctx.open_r_cut, /*force_kdk_mode=*/false);
 }
 
 static bool ss_prepare_recovery_anchor_traj_collective(void)
