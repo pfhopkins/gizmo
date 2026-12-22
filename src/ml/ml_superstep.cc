@@ -1328,7 +1328,8 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     double rb_a[3] = {r0_bh[0], r0_bh[1], r0_bh[2]};
     double vb_a[3] = {v0_bh[0], v0_bh[1], v0_bh[2]};
     double work_tot = 0.0, max_disp = 0.0, max_ball_diff = 0.0, tv_v = 0.0;
-    double g_imp[3] = {0.0, 0.0, 0.0};
+    double g_imp[3] = {0.0, 0.0, 0.0}, r_gimp[3] = {0.0, 0.0, 0.0};
+    double dv_grav_max = 0.0, dr_grav_max = 0.0;
     const double dt_seg = dt_w / (double)NSEG;
     const int n_iters = (max_picard > 0) ? std::max(max_picard, 12) : 12;
 
@@ -1502,28 +1503,32 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
             dp2 += dpd * dpd;
             bd2 += dbd * dbd;
             dv_seg2 += dvd * dvd;
-            g_imp[d] += gimp_seg_fine[d];
+            r_gimp[d] += (g_imp[d] + 0.5 * gimp_seg_fine[d]) * h_seg;
+            g_imp[d]  += gimp_seg_fine[d];
             rb_a[d]   = rb_b[d];
             vb_a[d]   = vb_b[d];
             g_bh_a[d] = g_bh_b[d];
         }
         const double dm = sqrt(dp2), bm = sqrt(bd2);
+        const double dvg_c = sqrt(g_imp[0]*g_imp[0] + g_imp[1]*g_imp[1] + g_imp[2]*g_imp[2]);
+        const double drg_c = sqrt(r_gimp[0]*r_gimp[0] + r_gimp[1]*r_gimp[1] + r_gimp[2]*r_gimp[2]);
         if(dm > max_disp)      {max_disp      = dm;}
         if(bm > max_ball_diff) {max_ball_diff = bm;}
+        if(dvg_c > dv_grav_max) {dv_grav_max  = dvg_c;}
+        if(drg_c > dr_grav_max) {dr_grav_max  = drg_c;}
         tv_v += sqrt(dv_seg2);
     }
 
     if(!std::isfinite(work_tot)) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
-    const double dv_grav_imp = sqrt(g_imp[0]*g_imp[0] + g_imp[1]*g_imp[1] + g_imp[2]*g_imp[2]);
-    const double dr_grav_imp = 0.5 * dv_grav_imp * dt_w;
-    /* Enforce the EXACT SAME stationary-fast-path criteria as ml_ss_certify_stationary_anchor_knots()
-     * PLUS force_kdk_mode so a rejected stationary anchor can NEVER slip back into use_kdk_mode==0 (R12 P0-1)! */
+    /* Enforce ALL 6 stationary-fast-path criteria using exact fine-substep gravity impulse &
+     * double-integrated displacement (exact for constant acceleration AND zero-phantom-drift for
+     * oscillatory disks over thousands of orbits!) PLUS force_kdk_mode (R12 P0-1)! */
     const bool stat_ok = !force_kdk_mode &&
                          (max_disp      <= 5.0e-3 * r_ref) &&
                          (max_ball_diff <= 5.0e-3 * r_ref) &&
                          (tv_v          <= 5.0e-3 * v_cut) &&
-                         (dv_grav_imp   <= 5.0e-3 * v_cut) &&
-                         (dr_grav_imp   <= 5.0e-3 * r_ref) &&
+                         (dv_grav_max   <= 5.0e-3 * v_cut) &&
+                         (dr_grav_max   <= 5.0e-3 * r_ref) &&
                          (fabs(work_tot) <= 1.0e-4 * m_bh * v_ref * v_ref);
     traj_out.disp_max     = max_disp;
     traj_out.use_kdk_mode = stat_ok ? 0 : 1;
@@ -2070,10 +2075,9 @@ static bool ml_ss_cycle_decomposed_betacool_pdv_dev(
             bool r_periodic = true;
             const double r_base0 = r_sum0 / (double)N_Q;
             if((beta_on && beta_v > 0.0) || dp_max_abs > 1.0e-5 * u_ref_p) {
-                double h_sum0 = 0.0;
-                for(int q = 0; q < N_Q; q++) {h_sum0 += 0.5 * (h_b[q] + h_b[q + 1]);}
-                double r_k[5] = {r_base0, 0, 0, 0, 0};
-                double h_k[5] = {h_sum0 / (double)N_Q, 0, 0, 0, 0};
+                double r_k[5] = {0, 0, 0, 0, 0};
+                double h_k[5] = {0, 0, 0, 0, 0};
+                if(!cycle_avg(0.0, r_k[0], h_k[0])) {return false;}
                 int nk = 1;
                 const double t_end_c = dt_full - dt_cyc;
                 if(n_cyc >= 4.0) {
