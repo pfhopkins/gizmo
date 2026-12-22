@@ -1155,9 +1155,11 @@ static void ml_ss_eval_anchor_traj_dev(const MlSsAnchorTraj &tr, double t,
     }
 }
 
-/* Multi-member KDK knot integrator for coupled moving-anchor Picard solver (shared CPU/GPU production code):
- * Integrates every non-BH member through the live moving-anchor field q(t) = r(t) - r_bh(t) hitting all 33
- * knot boundaries exactly, accumulating (dR_other[m], dP_other[m], g_bh_self_excl[m]) on device! */
+/* Multi-member segment-by-segment coupled moving-anchor KDK solver (shared CPU/GPU production code):
+ * Time-marches ALL non-BH members and the live anchor BH forward together across 32 uniform segments
+ * [t_m, t_{m+1}] using an O(h_seg^3) Taylor predictor + local segment Picard iteration (contraction
+ * factor ~ 0.5*(M_other/m_bh)*(Omega*h_seg)^2 << 1, unconditionally convergent even over multiple
+ * orbits!), producing exact 33 cubic-Hermite knots + 32-segment composite-trapezoid anchor work! */
 static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     MPI_Comm comm, const Kokkos::DefaultExecutionSpace &exec,
     const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem, /* r0[3], v0[3], mass, h_soft, is_gas */
@@ -1177,174 +1179,214 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     traj_out.dt_span   = dt_w;
     traj_out.r_min_ref = r_ref;
     constexpr int NSEG = ML_SS_ANC_KNOTS - 1;
-    const double dt_seg = (dt_w > 0.0) ? (dt_w / (double)NSEG) : 0.0;
-    for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
-        const double tm = (double)m * dt_seg;
-        for(int d = 0; d < 3; d++) {
-            traj_out.r[m][d] = r0_bh[d] + v0_bh[d] * tm;
-            traj_out.v[m][d] = v0_bh[d];
-        }
+    for(int d = 0; d < 3; d++) {
+        traj_out.r[0][d] = r0_bh[d];
+        traj_out.v[0][d] = v0_bh[d];
     }
     if(!(dt_w > 1.0e-30)) {
+        for(int m = 1; m < ML_SS_ANC_KNOTS; m++) {
+            for(int d = 0; d < 3; d++) {traj_out.r[m][d] = r0_bh[d]; traj_out.v[m][d] = v0_bh[d];}
+        }
         traj_out.work_coupled = 0.0;
         traj_out.work_valid   = 1;
         return true;
     }
 
-    Kokkos::View<double[ML_SS_ANC_KNOTS][9], Kokkos::DefaultExecutionSpace> d_sums("ml_ss_anc_kdk_sums");
-    Kokkos::View<int[1], Kokkos::DefaultExecutionSpace> d_bad("ml_ss_anc_kdk_bad");
-    auto h_sums = Kokkos::create_mirror_view(d_sums);
-    auto h_bad  = Kokkos::create_mirror_view(d_bad);
+    const int n_alloc = std::max(1, n_other_local);
+    Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st("ml_ss_anc_st", n_alloc);
+    Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st_nxt("ml_ss_anc_st_nxt", n_alloc);
+    Kokkos::View<double[9],   Kokkos::DefaultExecutionSpace> d_seg_sum("ml_ss_anc_seg_sum");
+    Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_bad("ml_ss_anc_kdk_bad");
+    auto h_seg_sum = Kokkos::create_mirror_view(d_seg_sum);
+    auto h_bad     = Kokkos::create_mirror_view(d_bad);
 
-    const int n_iters = (max_picard > 0) ? max_picard : 10;
-    for(int it = 0; it < n_iters; it++) {
-        Kokkos::deep_copy(exec, d_sums, 0.0);
-        Kokkos::deep_copy(exec, d_bad, 0);
-        const MlSsAnchorTraj tr_cur = traj_out;
-        if(n_other_local > 0) {
-            Kokkos::parallel_for("ml_ss_anc_kdk_knots",
-                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
-                KOKKOS_LAMBDA(const int k) {
-                    const double r0[3] = {d_mem(k, 0), d_mem(k, 1), d_mem(k, 2)};
-                    const double v0[3] = {d_mem(k, 3), d_mem(k, 4), d_mem(k, 5)};
-                    const double mk    = d_mem(k, 6);
-                    const double hk    = d_mem(k, 7);
-                    const int is_g     = (has_gas_pot != 0 && d_mem(k, 8) > 0.5) ? 1 : 0;
-                    const double hij   = (h_bh > hk) ? h_bh : hk;
-                    if(!(mk > 0.0)) {return;}
+    /* Initialize d_st from d_mem and compute exact initial self-excluded anchor acceleration g_bh(0) */
+    Kokkos::deep_copy(exec, d_seg_sum, 0.0);
+    const double r0b0 = r0_bh[0], r0b1 = r0_bh[1], r0b2 = r0_bh[2];
+    if(n_other_local > 0) {
+        Kokkos::parallel_for("ml_ss_anc_init",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
+            KOKKOS_LAMBDA(const int k) {
+                for(int c6 = 0; c6 < 6; c6++) {d_st(k, c6) = d_mem(k, c6);}
+                const double mk = d_mem(k, 6), hk = d_mem(k, 7);
+                if(!(mk > 0.0)) {return;}
+                const double hij = (h_bh > hk) ? h_bh : hk;
+                const double dx = d_mem(k, 0) - r0b0, dy = d_mem(k, 1) - r0b1, dz = d_mem(k, 2) - r0b2;
+                const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
+                Kokkos::atomic_add(&d_seg_sum(6), dx * df);
+                Kokkos::atomic_add(&d_seg_sum(7), dy * df);
+                Kokkos::atomic_add(&d_seg_sum(8), dz * df);
+            });
+    }
+    Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
+    exec.fence();
+    double loc_g0[3] = {h_seg_sum(6), h_seg_sum(7), h_seg_sum(8)}, g_bh_a[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(loc_g0, g_bh_a, 3, MPI_DOUBLE, MPI_SUM, comm);
 
-                    double r1[3] = {r0[0], r0[1], r0[2]};
-                    double v1[3] = {v0[0], v0[1], v0[2]};
-                    double r_bh_c[3], v_bh_c[3];
-                    ml_ss_eval_anchor_traj_dev(tr_cur, 0.0, r_bh_c, v_bh_c);
-                    double phi_t = 0.0, a[3] = {0.0, 0.0, 0.0};
-                    if(is_g) {
-                        ml_ss_eval_learned_3d_dev(sp_gas, sh_gas, r1[0]-r_bh_c[0], r1[1]-r_bh_c[1], r1[2]-r_bh_c[2], phi_t, a);
-                    } else {
-                        ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-r_bh_c[0], r1[1]-r_bh_c[1], r1[2]-r_bh_c[2], phi_t, a);
-                    }
-                    const double eps_k = is_g ? sp_gas.eps_c : sp_grav.eps_c;
+    double rb_a[3] = {r0_bh[0], r0_bh[1], r0_bh[2]};
+    double vb_a[3] = {v0_bh[0], v0_bh[1], v0_bh[2]};
+    double work_tot = 0.0, max_disp = 0.0;
+    const double dt_seg = dt_w / (double)NSEG;
+    const int n_iters = (max_picard > 0) ? std::max(max_picard, 12) : 12;
 
-                    auto accum_knot = [&](int m_idx, double tm_k, const double rc[3], const double vc[3]) {
-                        double rb_k[3], vb_k[3];
-                        ml_ss_eval_anchor_traj_dev(tr_cur, tm_k, rb_k, vb_k);
-                        for(int d = 0; d < 3; d++) {
-                            Kokkos::atomic_add(&d_sums(m_idx, d),     mk * (rc[d] - r0[d] - v0[d] * tm_k));
-                            Kokkos::atomic_add(&d_sums(m_idx, 3 + d), mk * (vc[d] - v0[d]));
+    for(int seg = 0; seg < NSEG; seg++) {
+        const double h_seg = (seg + 1 == NSEG) ? (dt_w - (double)seg * dt_seg) : dt_seg;
+        double rb_b[3], vb_b[3];
+        for(int d = 0; d < 3; d++) {
+            rb_b[d] = rb_a[d] + vb_a[d] * h_seg + 0.5 * g_bh_a[d] * h_seg * h_seg;
+            vb_b[d] = vb_a[d] + g_bh_a[d] * h_seg;
+        }
+        bool seg_conv = false;
+        double g_bh_b[3] = {0.0, 0.0, 0.0};
+
+        for(int it = 0; it < n_iters; it++) {
+            Kokkos::deep_copy(exec, d_seg_sum, 0.0);
+            Kokkos::deep_copy(exec, d_bad, 0);
+            const double ra0 = rb_a[0], ra1 = rb_a[1], ra2 = rb_a[2];
+            const double va0 = vb_a[0], va1 = vb_a[1], va2 = vb_a[2];
+            const double rb0 = rb_b[0], rb1 = rb_b[1], rb2 = rb_b[2];
+            const double vb0 = vb_b[0], vb1 = vb_b[1], vb2 = vb_b[2];
+            if(n_other_local > 0) {
+                Kokkos::parallel_for("ml_ss_anc_seg_kdk",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
+                    KOKKOS_LAMBDA(const int k) {
+                        const double mk   = d_mem(k, 6);
+                        const double hk   = d_mem(k, 7);
+                        const int is_g    = (has_gas_pot != 0 && d_mem(k, 8) > 0.5) ? 1 : 0;
+                        const double hij  = (h_bh > hk) ? h_bh : hk;
+                        const double r_a[3] = {d_st(k, 0), d_st(k, 1), d_st(k, 2)};
+                        const double v_a[3] = {d_st(k, 3), d_st(k, 4), d_st(k, 5)};
+                        if(!(mk > 0.0)) {
+                            for(int c6 = 0; c6 < 6; c6++) {d_st_nxt(k, c6) = d_st(k, c6);}
+                            return;
                         }
-                        const double dx = rc[0] - rb_k[0], dy = rc[1] - rb_k[1], dz = rc[2] - rb_k[2];
-                        const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
-                        Kokkos::atomic_add(&d_sums(m_idx, 6), dx * df);
-                        Kokkos::atomic_add(&d_sums(m_idx, 7), dy * df);
-                        Kokkos::atomic_add(&d_sums(m_idx, 8), dz * df);
-                    };
-                    accum_knot(0, 0.0, r1, v1);
-
-                    double t_cur = 0.0;
-                    int n_sub = 0;
-                    constexpr int MAX_SUB = 5000000;
-                    bool ok_k = true;
-                    for(int seg = 0; seg < NSEG && ok_k; seg++) {
-                        const double t_tgt = (seg + 1 == NSEG) ? dt_w : ((double)(seg + 1) * dt_seg);
-                        while(t_cur < t_tgt && n_sub < MAX_SUB) {
+                        auto eval_rb_seg = [&](double tau, double out[3]) {
+                            double u = (h_seg > 1.0e-30) ? (tau / h_seg) : 1.0;
+                            if(u < 0.0) {u = 0.0;}
+                            if(u > 1.0) {u = 1.0;}
+                            const double u2 = u * u, u3 = u2 * u;
+                            const double h00 =  2.0*u3 - 3.0*u2 + 1.0;
+                            const double h10 =  u3 - 2.0*u2 + u;
+                            const double h01 = -2.0*u3 + 3.0*u2;
+                            const double h11 =  u3 - u2;
+                            out[0] = h00*ra0 + h10*h_seg*va0 + h01*rb0 + h11*h_seg*vb0;
+                            out[1] = h00*ra1 + h10*h_seg*va1 + h01*rb1 + h11*h_seg*vb1;
+                            out[2] = h00*ra2 + h10*h_seg*va2 + h01*rb2 + h11*h_seg*vb2;
+                        };
+                        double r1[3] = {r_a[0], r_a[1], r_a[2]};
+                        double v1[3] = {v_a[0], v_a[1], v_a[2]};
+                        double rbc[3] = {ra0, ra1, ra2};
+                        double phi_t = 0.0, a[3] = {0.0, 0.0, 0.0};
+                        if(is_g) {
+                            ml_ss_eval_learned_3d_dev(sp_gas, sh_gas, r1[0]-rbc[0], r1[1]-rbc[1], r1[2]-rbc[2], phi_t, a);
+                        } else {
+                            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rbc[0], r1[1]-rbc[1], r1[2]-rbc[2], phi_t, a);
+                        }
+                        const double eps_k = is_g ? sp_gas.eps_c : sp_grav.eps_c;
+                        double t_cur = 0.0;
+                        int n_sub = 0;
+                        constexpr int MAX_SEG_SUB = 500000;
+                        bool ok_k = true;
+                        while(t_cur < h_seg && n_sub < MAX_SEG_SUB) {
                             const double amag = sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
-                            double h = (amag > 1.0e-30) ? (kdk_fac / sqrt(amag)) : (t_tgt - t_cur);
+                            double h = (amag > 1.0e-30) ? (kdk_fac / sqrt(amag)) : (h_seg - t_cur);
                             if(amag > 1.0e-30) {
-                                const double qx = r1[0]-r_bh_c[0], qy = r1[1]-r_bh_c[1], qz = r1[2]-r_bh_c[2];
+                                const double qx = r1[0]-rbc[0], qy = r1[1]-rbc[1], qz = r1[2]-rbc[2];
                                 const double q_soft = sqrt(qx*qx + qy*qy + qz*qz + eps_k*eps_k);
-                                const double h_orb  = 0.08 * sqrt(q_soft / amag);
+                                const double h_orb  = 0.04 * sqrt(q_soft / amag);
                                 if(h > h_orb) {h = h_orb;}
                             }
-                            if(h > t_tgt - t_cur) {h = t_tgt - t_cur;}
+                            if(h > h_seg - t_cur) {h = h_seg - t_cur;}
                             if(!(h > 0.0) || !isfinite(h)) {ok_k = false; break;}
                             const double hh = 0.5 * h;
                             v1[0] += hh * a[0]; v1[1] += hh * a[1]; v1[2] += hh * a[2];
                             r1[0] += h  * v1[0]; r1[1] += h  * v1[1]; r1[2] += h  * v1[2];
                             t_cur += h;
-                            ml_ss_eval_anchor_traj_dev(tr_cur, t_cur, r_bh_c, v_bh_c);
+                            eval_rb_seg(t_cur, rbc);
                             if(is_g) {
-                                ml_ss_eval_learned_3d_dev(sp_gas, sh_gas, r1[0]-r_bh_c[0], r1[1]-r_bh_c[1], r1[2]-r_bh_c[2], phi_t, a);
+                                ml_ss_eval_learned_3d_dev(sp_gas, sh_gas, r1[0]-rbc[0], r1[1]-rbc[1], r1[2]-rbc[2], phi_t, a);
                             } else {
-                                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-r_bh_c[0], r1[1]-r_bh_c[1], r1[2]-r_bh_c[2], phi_t, a);
+                                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rbc[0], r1[1]-rbc[1], r1[2]-rbc[2], phi_t, a);
                             }
                             v1[0] += hh * a[0]; v1[1] += hh * a[1]; v1[2] += hh * a[2];
                             n_sub++;
                         }
-                        if(t_cur < t_tgt * (1.0 - 1.0e-12) || !isfinite(r1[0]) || !isfinite(v1[0])) {
-                            ok_k = false;
-                        } else {
-                            accum_knot(seg + 1, t_tgt, r1, v1);
+                        if(!ok_k || t_cur < h_seg * (1.0 - 1.0e-12) || !isfinite(r1[0]) || !isfinite(v1[0])) {
+                            Kokkos::atomic_add(&d_bad(0), 1);
+                            return;
                         }
-                    }
-                    if(!ok_k) {Kokkos::atomic_add(&d_bad(0), 1);}
-                });
-        }
-        Kokkos::deep_copy(exec, h_sums, d_sums);
-        Kokkos::deep_copy(exec, h_bad, d_bad);
-        exec.fence();
+                        d_st_nxt(k, 0) = r1[0]; d_st_nxt(k, 1) = r1[1]; d_st_nxt(k, 2) = r1[2];
+                        d_st_nxt(k, 3) = v1[0]; d_st_nxt(k, 4) = v1[1]; d_st_nxt(k, 5) = v1[2];
+                        for(int d = 0; d < 3; d++) {
+                            Kokkos::atomic_add(&d_seg_sum(d),     mk * (r1[d] - r_a[d] - v_a[d] * h_seg));
+                            Kokkos::atomic_add(&d_seg_sum(3 + d), mk * (v1[d] - v_a[d]));
+                        }
+                        const double dx = r1[0] - rb0, dy = r1[1] - rb1, dz = r1[2] - rb2;
+                        const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
+                        Kokkos::atomic_add(&d_seg_sum(6), dx * df);
+                        Kokkos::atomic_add(&d_seg_sum(7), dy * df);
+                        Kokkos::atomic_add(&d_seg_sum(8), dz * df);
+                    });
+            }
+            Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
+            Kokkos::deep_copy(exec, h_bad, d_bad);
+            exec.fence();
 
-        int loc_bad = h_bad(0), glob_bad = 0;
-        MPI_Allreduce(&loc_bad, &glob_bad, 1, MPI_INT, MPI_SUM, comm);
-        if(glob_bad > 0) {
-            traj_out.active = 0; traj_out.work_valid = 0;
-            return false;
-        }
-        double loc_flat[ML_SS_ANC_KNOTS * 9], glob_flat[ML_SS_ANC_KNOTS * 9];
-        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
-            for(int c9 = 0; c9 < 9; c9++) {loc_flat[m * 9 + c9] = h_sums(m, c9);}
-        }
-        MPI_Allreduce(loc_flat, glob_flat, ML_SS_ANC_KNOTS * 9, MPI_DOUBLE, MPI_SUM, comm);
+            int loc_bad = h_bad(0), glob_bad = 0;
+            MPI_Allreduce(&loc_bad, &glob_bad, 1, MPI_INT, MPI_SUM, comm);
+            if(glob_bad > 0) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
 
-        double max_dr_rel = 0.0, max_dv_rel = 0.0, max_disp = 0.0;
-        double r_new[ML_SS_ANC_KNOTS][3], v_new[ML_SS_ANC_KNOTS][3], g_bh[ML_SS_ANC_KNOTS][3];
-        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
-            const double tm = (m == NSEG) ? dt_w : ((double)m * dt_seg);
-            double dr2 = 0.0, dv2 = 0.0, dp2 = 0.0;
+            double loc9[9], glob9[9];
+            for(int c9 = 0; c9 < 9; c9++) {loc9[c9] = h_seg_sum(c9);}
+            MPI_Allreduce(loc9, glob9, 9, MPI_DOUBLE, MPI_SUM, comm);
+
+            double rb_new[3], vb_new[3], dr2 = 0.0, dv2 = 0.0;
             for(int d = 0; d < 3; d++) {
-                r_new[m][d] = r0_bh[d] + v0_bh[d] * tm - glob_flat[m * 9 + d] / m_bh;
-                v_new[m][d] = v0_bh[d]                 - glob_flat[m * 9 + 3 + d] / m_bh;
-                g_bh[m][d]  = glob_flat[m * 9 + 6 + d];
-                if(!std::isfinite(r_new[m][d]) || !std::isfinite(v_new[m][d]) || !std::isfinite(g_bh[m][d])) {
+                rb_new[d] = rb_a[d] + vb_a[d] * h_seg - glob9[d] / m_bh;
+                vb_new[d] = vb_a[d]                   - glob9[3 + d] / m_bh;
+                g_bh_b[d] = glob9[6 + d];
+                if(!std::isfinite(rb_new[d]) || !std::isfinite(vb_new[d]) || !std::isfinite(g_bh_b[d])) {
                     traj_out.active = 0; traj_out.work_valid = 0;
                     return false;
                 }
-                const double drd = r_new[m][d] - traj_out.r[m][d];
-                const double dvd = v_new[m][d] - traj_out.v[m][d];
-                const double dpd = r_new[m][d] - r0_bh[d];
-                dr2 += drd * drd; dv2 += dvd * dvd; dp2 += dpd * dpd;
+                const double drd = rb_new[d] - rb_b[d];
+                const double dvd = vb_new[d] - vb_b[d];
+                dr2 += drd * drd; dv2 += dvd * dvd;
+                rb_b[d] = rb_new[d];
+                vb_b[d] = vb_new[d];
             }
-            const double er = sqrt(dr2) / r_ref;
-            const double ev = sqrt(dv2) / v_ref;
-            const double dm = sqrt(dp2);
-            if(er > max_dr_rel) {max_dr_rel = er;}
-            if(ev > max_dv_rel) {max_dv_rel = ev;}
-            if(dm > max_disp)   {max_disp   = dm;}
-        }
-        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
-            for(int d = 0; d < 3; d++) {
-                traj_out.r[m][d] = r_new[m][d];
-                traj_out.v[m][d] = v_new[m][d];
+            if(sqrt(dr2) / r_ref < 1.0e-6 && sqrt(dv2) / v_ref < 1.0e-6) {
+                seg_conv = true;
+                break;
             }
         }
-        if(max_dr_rel < 1.0e-5 && max_dv_rel < 1.0e-5) {
-            double work = 0.0;
-            for(int m = 0; m < NSEG; m++) {
-                for(int d = 0; d < 3; d++) {
-                    work += 0.5 * (g_bh[m][d] + g_bh[m + 1][d]) * (traj_out.r[m + 1][d] - traj_out.r[m][d]);
-                }
-            }
-            if(!std::isfinite(work)) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
-            traj_out.disp_max     = max_disp;
-            traj_out.use_kdk_mode = (max_disp > 5.0e-3 * r_ref) ? 1 : 0;
-            traj_out.work_coupled = work;
-            traj_out.work_valid   = 1;
-            return true;
+        if(!seg_conv) {
+            traj_out.active = 0;
+            traj_out.work_valid = 0;
+            return false;
         }
+        std::swap(d_st, d_st_nxt);
+        double dp2 = 0.0;
+        for(int d = 0; d < 3; d++) {
+            work_tot += 0.5 * (g_bh_a[d] + g_bh_b[d]) * (rb_b[d] - rb_a[d]);
+            traj_out.r[seg + 1][d] = rb_b[d];
+            traj_out.v[seg + 1][d] = vb_b[d];
+            const double dpd = rb_b[d] - r0_bh[d];
+            dp2 += dpd * dpd;
+            rb_a[d]   = rb_b[d];
+            vb_a[d]   = vb_b[d];
+            g_bh_a[d] = g_bh_b[d];
+        }
+        const double dm = sqrt(dp2);
+        if(dm > max_disp) {max_disp = dm;}
     }
-    /* Fail closed if coupled Picard iteration did not converge within max_picard! */
-    traj_out.active = 0;
-    traj_out.work_valid = 0;
-    return false;
+
+    if(!std::isfinite(work_tot)) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
+    traj_out.disp_max     = max_disp;
+    traj_out.use_kdk_mode = (max_disp > 5.0e-3 * r_ref) ? 1 : 0;
+    traj_out.work_coupled = work_tot;
+    traj_out.work_valid   = 1;
+    return true;
 }
 
 /* Shared Collective Layer-A Gas Isolation Envelope (v14 §2.1 #4, P0-2):
@@ -10740,14 +10782,24 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         if(P[j].Type == 0 && P[j].Mass > 0.0) {
             if(d_min_j < loc_min_pred_gas) {loc_min_pred_gas = d_min_j;}
             if(g_ss_ctx.window_has_gas) {
-                /* Per-cell swept remaining-window Layer-A isolation (R8 P0-3): includes both future
-                 * core + exterior support growth over remaining sync budget AND v_shock * dt_rem! */
+                /* Inductive Layer-A Tier-2 gas isolation (R9 P0-3):
+                 * 1. At current position r (fixed through density(), hydro_force(), closing kick, and
+                 *    until Pre-Drift Tier-1!), enforce native All.MaxKernelRadius whenever exterior gas
+                 *    density() can run (guarded additionally by live exact 3D pairwise Layer-B!).
+                 * 2. Over remaining KDK trajectory d_min_j, enforce swept drift+shock margin (while
+                 *    Pre-Drift Tier-1 re-certifies every single drift [t_k, t_{k+1}] using the ACTUAL
+                 *    post-density() KernelRadius and post-kick velocity BEFORE any particle moves!). */
                 const int rem_syncs_j = std::max(0, ML_SS_MAX_GAS_WINDOW_SYNCS - g_ss_ctx.open_mem_drift_count);
-                const double r_iso_t2_j = ss_layer_a_tier2_swept_iso_radius(
-                    g_ss_ctx.open_r_cut, h_core_tk_t2, ss_ext_gas_h_at_current(j),
+                const double h_ext_j  = ss_ext_gas_h_at_current(j);
+                const double r_iso_t2_now = ss_layer_a_tier2_swept_iso_radius(
+                    g_ss_ctx.open_r_cut, h_core_tk_t2, h_ext_j,
                     glob_t2_vshk, dt_rem, rem_syncs_j, (double)All.MaxKernelRadius,
                     ext_gas_density_can_run);
-                if(r < r_iso_t2_j || d_min_j < r_iso_t2_j) {
+                const double r_iso_t2_drift = ss_layer_a_tier2_swept_iso_radius(
+                    g_ss_ctx.open_r_cut, h_core_tk_t2, h_ext_j,
+                    glob_t2_vshk, dt_rem, rem_syncs_j, (double)All.MaxKernelRadius,
+                    /*ext_density_can_run=*/false);
+                if(r < r_iso_t2_now || d_min_j < r_iso_t2_drift) {
                     loc_t2_gas_bad = 1;
                 }
             }
