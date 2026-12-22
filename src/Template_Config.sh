@@ -224,6 +224,9 @@
 #TEST_KETJU_REGION_LOG          # TESTING ONLY: print the stars every search for regions considers, the regions it finds, the steps it gives them, and the state of every region as MSTAR gets and returns it. Requires KETJU_REGULARIZATION.
 #TEST_KETJU_MASS_LOSS=1e-4    # TESTING ONLY: the stars integrated by MSTAR lose this fraction of their mass after each of their gravity calls, as with winds. Requires KETJU_REGULARIZATION.
 #KETJU_MERGE_STARS              # two live stars of a region merge inside MSTAR when they touch (the sum of their radii: from the stellar tables with GALSF_RESOLVEDISM_STELLAR_TABLES, else a main-sequence fit): the heavier takes the mass, momentum and metals of both, and the drawn and birth masses of the other's record (it keeps its age); the other is removed. Requires KETJU_REGULARIZATION.
+#KETJU_PN_REMNANTS              # stars of a region that died as neutron stars or black holes (remnant type of the stellar tables) are integrated by MSTAR with the post-Newtonian terms of KetjuPNTerms between them, and merge at 12 Schwarzschild radii of their mass. Requires KETJU_REGULARIZATION, GALSF_RESOLVEDISM_STELLAR_TABLES and GALSF_FB_MECHANICAL.
+#KETJU_MERGER_FILE              # every merger of KETJU_MERGE_STARS or KETJU_PN_REMNANTS is a row of ketju_mergers.hdf5 in the output directory (IDs, masses, time, collision or not), written at each snapshot. Requires KETJU_REGULARIZATION and one of the two.
+#TEST_KETJU_COMPACT_IDS=2       # TESTING ONLY: with KETJU_PN_REMNANTS the stars with IDs up to this are compact remnants, without the stellar tables.
 ## ----------------------------------------------------------------------------------------------------
 # -------------------------------------- arbitrary time-dependent dark energy equations-of-state, expansion histories, or gravitational constants
 #GR_TABULATED_COSMOLOGY         # enable reading tabulated cosmological/gravitational parameters (top-level switch)

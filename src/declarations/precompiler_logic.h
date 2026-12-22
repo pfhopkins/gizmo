@@ -2505,8 +2505,8 @@
 
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_precompiler_logic.h"
-#elif defined(KETJU_MERGE_STARS)
-#error "KETJU_MERGE_STARS requires KETJU_REGULARIZATION"
+#elif defined(KETJU_MERGE_STARS) || defined(KETJU_PN_REMNANTS) || defined(KETJU_MERGER_FILE)
+#error "KETJU_MERGE_STARS, KETJU_PN_REMNANTS and KETJU_MERGER_FILE require KETJU_REGULARIZATION"
 #endif
 
 /* SGChem chemistry (cooling/sgchem). Late in this file, after every block that switches on one of the modules it checks. */

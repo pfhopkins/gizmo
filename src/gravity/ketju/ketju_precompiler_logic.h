@@ -16,7 +16,13 @@
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
 #error "KETJU_REGULARIZATION integrates the stars of a region on one physical clock: not compatible with USE_TIMESTEP_DILATION_FOR_ZOOMS"
 #endif
-#if defined(KETJU_MERGE_STARS)
+#if defined(KETJU_MERGE_STARS) || defined(KETJU_PN_REMNANTS)
 #define KETJU_MERGERS /* bodies of a region merge inside MSTAR: survivors take the mass, the merged ones are removed */
+#endif
+#if defined(KETJU_PN_REMNANTS) && !(defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)) && !defined(TEST_KETJU_COMPACT_IDS)
+#error "KETJU_PN_REMNANTS takes the remnant type of a dead star from the stellar tables: it requires GALSF_RESOLVEDISM_STELLAR_TABLES and GALSF_FB_MECHANICAL"
+#endif
+#if defined(KETJU_MERGER_FILE) && !defined(KETJU_MERGERS)
+#error "KETJU_MERGER_FILE writes the mergers of KETJU_MERGE_STARS or KETJU_PN_REMNANTS: set one of them"
 #endif
 #endif

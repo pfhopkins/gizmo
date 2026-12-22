@@ -7,6 +7,9 @@
 #include <string.h>
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
+#ifdef KETJU_PN_REMNANTS
+#include "ketju_mstar_kokkos.h" /* the PN flags */
+#endif
 
 #ifdef KETJU_REGULARIZATION
 
@@ -24,6 +27,14 @@ int ketju_register_params(char (*tag)[50], void **addr, int *id, int nt, int max
         if(nt >= maxtags) {printf("Parameter registry overflow: no room for '%s' (raise MAXTAGS in begrun.cc)\n", p.name); endrun(1); return nt;}
         strcpy(tag[nt], p.name); addr[nt] = p.ptr; id[nt++] = p.type;
     }
+#ifdef KETJU_PN_REMNANTS
+    struct {const char *name; void *ptr; int type;} pn[] = {{"KetjuPNTerms", &All.KetjuPNTerms, type_int}, {"KetjuMergerKicks", &All.KetjuMergerKicks, type_int}};
+    for(const auto &p : pn)
+    {
+        if(nt >= maxtags) {printf("Parameter registry overflow: no room for '%s' (raise MAXTAGS in begrun.cc)\n", p.name); endrun(1); return nt;}
+        strcpy(tag[nt], p.name); addr[nt] = p.ptr; id[nt++] = p.type;
+    }
+#endif
     return nt;
 }
 
@@ -34,12 +45,23 @@ int ketju_param_default(const char *tag)
     if(strcmp("KetjuUseStarStarSoftening", tag) == 0) {All.KetjuUseStarStarSoftening = 0; printf("Tag %s not set in parameter file: defaulting to %d (no softening between stars of a region) \n", tag, All.KetjuUseStarStarSoftening); return 1;}
     if(strcmp("KetjuIntegrationTolerance", tag) == 0) {All.KetjuIntegrationTolerance = 1e-9; printf("Tag %s not set in parameter file: defaulting to %g \n", tag, All.KetjuIntegrationTolerance); return 1;}
     if(strcmp("KetjuMaxStepCount", tag) == 0) {All.KetjuMaxStepCount = 100000; printf("Tag %s not set in parameter file: defaulting to %d \n", tag, All.KetjuMaxStepCount); return 1;}
+#ifdef KETJU_PN_REMNANTS
+    if(strcmp("KetjuPNTerms", tag) == 0) {All.KetjuPNTerms = KETJU_PN_ALL; printf("Tag %s not set in parameter file: defaulting to %d (all PN terms) \n", tag, All.KetjuPNTerms); return 1;}
+    if(strcmp("KetjuMergerKicks", tag) == 0) {All.KetjuMergerKicks = 0; printf("Tag %s not set in parameter file: defaulting to %d (no recoil) \n", tag, All.KetjuMergerKicks); return 1;}
+#endif
     return 0;
 }
 
 /* on every task, after the parameters are read and broadcast */
 void ketju_check_params(void)
 {
+#ifdef KETJU_PN_REMNANTS
+    if(All.KetjuPNTerms < 0 || (All.KetjuPNTerms & ~KETJU_PN_ALL) || (All.KetjuMergerKicks != 0 && All.KetjuMergerKicks != 1))
+    {
+        if(ThisTask == 0) {printf("KETJU requires KetjuPNTerms to be a combination of the PN flags of MSTAR (0 to %d) and KetjuMergerKicks 0 or 1\n", (int)KETJU_PN_ALL);}
+        endrun(1);
+    }
+#endif
     if(All.KetjuRegionRadius > 0 && All.KetjuMinStarMass >= 0 && All.KetjuIntegrationTolerance > 0 && All.KetjuIntegrationTolerance < 1 && All.KetjuMaxStepCount >= 0
        && (All.KetjuUseStarStarSoftening == 0 || All.KetjuUseStarStarSoftening == 1)) {return;}
     if(ThisTask == 0) {printf("KETJU requires KetjuRegionRadius > 0, KetjuMinStarMass >= 0, 0 < KetjuIntegrationTolerance < 1, KetjuMaxStepCount >= 0 and KetjuUseStarStarSoftening 0 or 1\n");}

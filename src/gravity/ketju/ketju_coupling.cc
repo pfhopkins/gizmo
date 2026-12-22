@@ -23,6 +23,12 @@
 #include "../../galaxy_sf/stellar_evolution_tables.h"
 #endif
 #endif
+#if defined(KETJU_PN_REMNANTS) && !defined(TEST_KETJU_COMPACT_IDS)
+#include "../../galaxy_sf/stellar_evolution_tables.h" /* remnant types */
+#endif
+#ifdef KETJU_MERGER_FILE
+#include <unistd.h>
+#endif
 
 #ifdef KETJU_REGULARIZATION
 
@@ -327,6 +333,9 @@ struct ketju_body /* a member as its task sends it: the state after the first ha
 #ifdef KETJU_MERGERS
     double Radius; struct ketju_merger_data Data; /* contact radius (physical; 0: never collides) */
 #endif
+#ifdef KETJU_PN_REMNANTS
+    int Compact; /* a compact remnant: MSTAR applies the PN terms between such bodies */
+#endif
 };
 struct ketju_result /* comoving end position, end velocity (code units), mass */
 {
@@ -363,6 +372,93 @@ static int ketju_region_is_integrated(const std::vector<struct ketju_center> &re
    contact radii), at their centre of mass with mass and momentum conserved; the heavier survives. The integrating task sends the survivor
    its new mass, metals and record with its result, and the merged body mass 0: the next rearrangement of the particles removes it. Until
    then it moves with the survivor and exerts no force. */
+
+#ifdef KETJU_PN_REMNANTS
+/* Compact remnants: a star that has died as a neutron star or a black hole (the remnant type of the stellar tables for its drawn mass and
+   birth metallicity). MSTAR takes them as its PN particles: the post-Newtonian terms of KetjuPNTerms act between them, and two of them
+   merge at 12 Schwarzschild radii of their mass (with the recoil of MSTAR's fit if KetjuMergerKicks is 1). They do not collide as stars. */
+static int ketju_is_compact(int i)
+{
+    if(P[i].Type != 4) {return 0;}
+#ifdef TEST_KETJU_COMPACT_IDS /* test: the stars with these IDs and below are compact remnants */
+    return P[i].ID <= (MyIDType)(TEST_KETJU_COMPACT_IDS);
+#else
+    if(P[i].StarIdx <= 0) {return 0;}
+    const int s = single_star_slot(P[i].StarIdx), e = SingleStars.event_bits[s];
+    if(e != SINGLE_STAR_EVENT_SN_DONE && e != SINGLE_STAR_EVENT_PAST_DEATH_AT_START) {return 0;}
+    const int t = stellar_remnant_type(log10(SingleStars.M_drawn[s]), log10(DMAX(SingleStars.Z_birth[s], 1e-10)));
+    return t == REM_ECSN || t == REM_CCSN || t == REM_FSN || t == REM_PPISN || t == REM_DBH;
+#endif
+}
+#endif
+
+#ifdef KETJU_MERGER_FILE
+/* ---- the merger file ----
+   Every merger is a row of the dataset "Mergers" of OutputDir/ketju_mergers.hdf5: the IDs and child numbers of the survivor (1) and of the
+   body merged into it (2), their masses and the mass after (code units), the time of the merger (comoving runs: the start of the step) and
+   whether it was a collision of two stars (1) or a merger of compact remnants (0). The integrating task keeps its rows until the next
+   snapshot, whose existing collective brings them to task 0, which appends them in the order of time. */
+struct ketju_merger_row {MyIDType ID1, Child1, ID2, Child2; double M1, M2, MRemnant, Time; int IsCollision;};
+static std::vector<struct ketju_merger_row> KetjuMergerRows;
+static int KetjuMergerFileOpen = 0; /* the file of this run has been created */
+
+static hid_t ketju_merger_row_type(void)
+{
+    hid_t t = H5Tcreate(H5T_COMPOUND, sizeof(struct ketju_merger_row));
+    H5Tinsert(t, "ID1", HOFFSET(struct ketju_merger_row, ID1), H5T_NATIVE_ULLONG);
+    H5Tinsert(t, "Child1", HOFFSET(struct ketju_merger_row, Child1), H5T_NATIVE_ULLONG);
+    H5Tinsert(t, "ID2", HOFFSET(struct ketju_merger_row, ID2), H5T_NATIVE_ULLONG);
+    H5Tinsert(t, "Child2", HOFFSET(struct ketju_merger_row, Child2), H5T_NATIVE_ULLONG);
+    H5Tinsert(t, "M1", HOFFSET(struct ketju_merger_row, M1), H5T_NATIVE_DOUBLE);
+    H5Tinsert(t, "M2", HOFFSET(struct ketju_merger_row, M2), H5T_NATIVE_DOUBLE);
+    H5Tinsert(t, "MRemnant", HOFFSET(struct ketju_merger_row, MRemnant), H5T_NATIVE_DOUBLE);
+    H5Tinsert(t, "Time", HOFFSET(struct ketju_merger_row, Time), H5T_NATIVE_DOUBLE);
+    H5Tinsert(t, "IsCollision", HOFFSET(struct ketju_merger_row, IsCollision), H5T_NATIVE_INT);
+    return t;
+}
+
+/* collective, at each snapshot: the rows of all tasks to task 0, appended to the file (created at the first call of a run that does not
+   continue from restart files) */
+static void ketju_write_merger_rows(void)
+{
+    static_assert(sizeof(MyIDType) == sizeof(unsigned long long), "the merger file stores IDs as unsigned long long");
+    int n = (int)(KetjuMergerRows.size() * sizeof(struct ketju_merger_row)), ntot = 0; std::vector<int> count(NTask), offset(NTask);
+    MPI_Gather(&n, 1, MPI_INT, count.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+    for(int t = 0; t < NTask; t++) {offset[t] = ntot; ntot += count[t];}
+    std::vector<struct ketju_merger_row> all(ThisTask == 0 ? ntot / sizeof(struct ketju_merger_row) : 0);
+    MPI_Gatherv(KetjuMergerRows.data(), n, MPI_BYTE, all.data(), count.data(), offset.data(), MPI_BYTE, 0, MPI_COMM_WORLD);
+    KetjuMergerRows.clear();
+    if(ThisTask != 0) {return;}
+    std::sort(all.begin(), all.end(), [](const struct ketju_merger_row &a, const struct ketju_merger_row &b)
+              {return std::tie(a.Time, a.ID1, a.Child1, a.ID2, a.Child2) < std::tie(b.Time, b.ID1, b.Child1, b.ID2, b.Child2);});
+    char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sketju_mergers.hdf5", All.OutputDir);
+    const hid_t type = ketju_merger_row_type();
+    hid_t f = -1, d = -1;
+    if((KetjuMergerFileOpen || RestartFlag == 1) && access(buf, F_OK) == 0) {f = H5Fopen(buf, H5F_ACC_RDWR, H5P_DEFAULT); if(f >= 0) {d = H5Dopen2(f, "Mergers", H5P_DEFAULT);}}
+    else
+    {
+        f = H5Fcreate(buf, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+        hsize_t dims[1] = {0}, maxdims[1] = {H5S_UNLIMITED}, chunk[1] = {64};
+        const hid_t space = H5Screate_simple(1, dims, maxdims), plist = H5Pcreate(H5P_DATASET_CREATE);
+        H5Pset_chunk(plist, 1, chunk);
+        if(f >= 0) {d = H5Dcreate2(f, "Mergers", type, space, H5P_DEFAULT, plist, H5P_DEFAULT);}
+        H5Pclose(plist); H5Sclose(space);
+    }
+    KetjuMergerFileOpen = 1;
+    if(f < 0 || d < 0) {printf("KETJU: cannot write the merger file %s\n", buf); fflush(stdout); endrun(7815);}
+    if(!all.empty())
+    {
+        const hid_t old = H5Dget_space(d); hsize_t have[1]; H5Sget_simple_extent_dims(old, have, NULL); H5Sclose(old);
+        hsize_t size[1] = {have[0] + all.size()}, start[1] = {have[0]}, add[1] = {all.size()};
+        H5Dset_extent(d, size);
+        const hid_t file_space = H5Dget_space(d), mem_space = H5Screate_simple(1, add, NULL);
+        H5Sselect_hyperslab(file_space, H5S_SELECT_SET, start, NULL, add, NULL);
+        H5Dwrite(d, type, mem_space, file_space, H5P_DEFAULT, all.data());
+        H5Sclose(mem_space); H5Sclose(file_space);
+    }
+    H5Dclose(d); H5Fclose(f); H5Tclose(type);
+}
+#endif
 
 /* the contact radius (physical code length) and the merger data of local particle i */
 #ifdef KETJU_MERGE_STARS
@@ -435,8 +531,11 @@ static void ketju_take_mergers(const std::vector<struct ketju_body> &b, const st
 #endif
         w[s] = wt; out[s].Merged = 1; out[v].Merged = 2;
         const double t = All.Time + (All.ComovingIntegrationOn ? 0 : mi->t_merger / KETJU_TIME_UNIT); /* comoving: the start of the step */
+#ifdef KETJU_MERGER_FILE
+        KetjuMergerRows.push_back({b[s].ID, b[s].Child, b[v].ID, b[v].Child, mi->m1 / UNIT_MASS_IN_SOLAR, mi->m2 / UNIT_MASS_IN_SOLAR, mi->m_remnant / UNIT_MASS_IN_SOLAR, t, mi->is_collision});
+#endif
         printf("KETJU: %s: ID %llu (child %llu, mass %g) into ID %llu (child %llu, mass %g) at time %.10g, mass after %g\n",
-               mi->is_collision ? "star collision" : "merger", (unsigned long long)b[v].ID, (unsigned long long)b[v].Child, mi->m2 / UNIT_MASS_IN_SOLAR,
+               mi->is_collision ? "star collision" : "merger of compact remnants", (unsigned long long)b[v].ID, (unsigned long long)b[v].Child, mi->m2 / UNIT_MASS_IN_SOLAR,
                (unsigned long long)b[s].ID, (unsigned long long)b[s].Child, mi->m1 / UNIT_MASS_IN_SOLAR, t, mi->m_remnant / UNIT_MASS_IN_SOLAR);
 #ifdef TEST_KETJU_REGION_LOG
         printf("KETJU_MERGER %lld %.17g %llu %llu %llu %llu %.17g %.17g %.17g %d\n", (long long)All.Ti_Current, t, (unsigned long long)b[s].ID, (unsigned long long)b[s].Child,
@@ -485,6 +584,10 @@ static struct ketju_body ketju_body_of(int i)
 #endif
 #ifdef KETJU_MERGERS
     ketju_merger_body(i, b.Radius, b.Data);
+#endif
+#ifdef KETJU_PN_REMNANTS
+    b.Compact = ketju_is_compact(i);
+    if(b.Compact) {b.Radius = 0;}
 #endif
     return b;
 }
@@ -535,6 +638,9 @@ struct ketju_saved
 #ifdef KETJU_MERGERS
     double Radius; /* contact radius in the units of MSTAR */
 #endif
+#ifdef KETJU_PN_REMNANTS
+    int Compact; /* the compact remnants come first, as integrated */
+#endif
 };
 static std::vector<struct ketju_saved> KetjuSaved;
 
@@ -554,6 +660,20 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
     const int n = (int)b.size();
     out.assign(n, {});
     for(int i = 0; i < n; i++) {out[i].ID = b[i].ID; out[i].Child = b[i].Child; out[i].Index = b[i].Index; out[i].Done = 0; out[i].Mass = b[i].Mass;}
+#ifdef KETJU_PN_REMNANTS
+    int npn = 0; std::vector<int> order; /* MSTAR takes the compact remnants first: integrate in that order, give the results in the given one */
+    for(int i = 0; i < n; i++) {if(b[i].Compact) {order.push_back(i); npn++;}}
+    for(int i = 0; i < n; i++) {if(!b[i].Compact) {order.push_back(i);}}
+    for(int q = 0; q < n; q++)
+    {
+        if(order[q] == q) {continue;}
+        std::vector<struct ketju_body> bs(n); std::vector<struct ketju_result> os;
+        for(int k = 0; k < n; k++) {bs[k] = b[order[k]];}
+        ketju_integrate_region(bs, step, os);
+        for(int k = 0; k < n; k++) {out[order[k]] = os[k];}
+        return;
+    }
+#endif
     const integertime t0 = All.Ti_Current, t1 = t0 + step, tmid = t0 + step / 2;
     double a0 = All.cf_atime, a1, hub0 = All.ComovingIntegrationOn ? hubble_function(a0) : 0, hub1, kick0, kick1;
     const double dt = ketju_physical_time(t0, t1, &a1, &hub1);
@@ -582,7 +702,12 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
 #endif
     (void)r_max;
     struct ketju_system R;
+#ifdef KETJU_PN_REMNANTS
+    kj_mstar_create_system(&R, npn, n - npn, MPI_COMM_SELF);
+    R.options->PN_flags = All.KetjuPNTerms; R.options->enable_bh_mergers = 1; R.options->enable_bh_merger_kicks = All.KetjuMergerKicks;
+#else
     kj_mstar_create_system(&R, 0, n, MPI_COMM_SELF);
+#endif
     ketju_set_constants(&R);
     if(All.KetjuUseStarStarSoftening) {R.options->star_star_softening = All.ForceSoftening[4] * a0 * UNIT_LENGTH_IN_PC;}
 #ifdef KETJU_MERGERS
@@ -611,6 +736,9 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
         for(int k = 0; k < 6; k++) {sv.Com[k] = com[k];}
 #ifdef KETJU_MERGERS
         sv.Radius = radius[i];
+#endif
+#ifdef KETJU_PN_REMNANTS
+        sv.Compact = b[i].Compact;
 #endif
         KetjuSaved.push_back(sv);
     }
@@ -851,6 +979,9 @@ void ketju_output_states(int before)
         KetjuSwapped.clear();
         return;
     }
+#ifdef KETJU_MERGER_FILE
+    ketju_write_merger_rows();
+#endif
     const integertime t = All.Ti_Current;
     std::vector<struct ketju_output> mine;
     for(size_t q = 0; q < KetjuSaved.size(); q += KetjuSaved[q].Count)
@@ -859,7 +990,13 @@ void ketju_output_states(int before)
         if(!(sv->T0 <= t && t <= sv->T1)) {continue;}
         double a1, hub1; const double dt = ketju_physical_time(sv->T0, t, &a1, &hub1), drift = get_drift_factor(sv->T0, t, -1, 0);
         struct ketju_system R;
+#ifdef KETJU_PN_REMNANTS
+        int npn = 0; for(int i = 0; i < n; i++) {npn += sv[i].Compact;}
+        kj_mstar_create_system(&R, npn, n - npn, MPI_COMM_SELF);
+        R.options->PN_flags = All.KetjuPNTerms; R.options->enable_bh_mergers = 1; R.options->enable_bh_merger_kicks = All.KetjuMergerKicks;
+#else
         kj_mstar_create_system(&R, 0, n, MPI_COMM_SELF);
+#endif
         ketju_set_constants(&R);
         if(All.KetjuUseStarStarSoftening) {R.options->star_star_softening = All.ForceSoftening[4] * All.TimeBegin * exp(sv->T0 * All.Timebase_interval) * UNIT_LENGTH_IN_PC;}
         struct ketju_system_physical_state *ps = R.physical_state;
@@ -911,7 +1048,11 @@ void ketju_output_states(int before)
 /* the saved start states in the restart files (modus 0 write, 1 read); without io: the bytes of an entry, for the layout header */
 unsigned long long ketju_restart_io(void (*io)(void *, size_t, int), int modus)
 {
+#ifdef KETJU_MERGER_FILE
+    if(!io) {return sizeof(struct ketju_saved) + sizeof(struct ketju_partner) + sizeof(struct ketju_merger_row);}
+#else
     if(!io) {return sizeof(struct ketju_saved) + sizeof(struct ketju_partner);}
+#endif
     long long n = (long long)KetjuSaved.size();
     io(&n, sizeof(n), modus);
     if(modus == 1) {KetjuSaved.resize(n);}
@@ -920,6 +1061,13 @@ unsigned long long ketju_restart_io(void (*io)(void *, size_t, int), int modus)
     io(&n, sizeof(n), modus);
     if(modus == 1) {KetjuPartners.resize(n);}
     if(n > 0) {io(KetjuPartners.data(), n * sizeof(struct ketju_partner), modus);}
+#ifdef KETJU_MERGER_FILE
+    n = (long long)KetjuMergerRows.size(); /* and the rows not yet in the merger file */
+    io(&n, sizeof(n), modus);
+    if(modus == 1) {KetjuMergerRows.resize(n);}
+    if(n > 0) {io(KetjuMergerRows.data(), n * sizeof(struct ketju_merger_row), modus);}
+    return sizeof(struct ketju_saved) + sizeof(struct ketju_partner) + sizeof(struct ketju_merger_row);
+#endif
     return sizeof(struct ketju_saved) + sizeof(struct ketju_partner);
 }
 
