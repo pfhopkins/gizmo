@@ -435,13 +435,14 @@ void run(void)
          * Allreduce so every input in the outer guard is rank-uniform and steps that already
          * rebuild (or cannot reach the MG threshold) skip the extra collective. */
         /* HYDRO_EXACT_FACE_CLOSURE drifts all gas and exchanges it the same way on the steps its global projection runs (hydro_corridor.cc decide_mg_step) */
-        double all_gas_sweep_frac = 2.0; /* above 1: never */
+        double mg_sweep_frac = 2.0, fc_sweep_frac = 2.0; /* above 1: never */
 #ifdef MHD_MODIFIED_GRADIENT
-        if(All.ActiveFractionForMGSweep <= 1.0) {all_gas_sweep_frac = All.ActiveFractionForMGSweep;}
+        if(All.ActiveFractionForMGSweep <= 1.0) {mg_sweep_frac = All.ActiveFractionForMGSweep;}
 #endif
-#ifdef HYDRO_EXACT_FACE_CLOSURE
-        all_gas_sweep_frac = DMIN(all_gas_sweep_frac, (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC));
+#if defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS > 1)
+        fc_sweep_frac = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
 #endif
+        const double all_gas_sweep_frac = DMIN(mg_sweep_frac, fc_sweep_frac);
         if(!TreeReconstructFlag && All.TotN_gas > 0 && all_gas_sweep_frac <= 1.0 &&
            (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * all_gas_sweep_frac * (double)All.TotN_gas)
         {
@@ -449,7 +450,8 @@ void run(void)
             for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
             if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
             else {active_gas_glob = active_gas_loc;}
-            if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= all_gas_sweep_frac)
+            const double active_gas_frac = (double)active_gas_glob / (double)All.TotN_gas;
+            if(active_gas_glob > 0 && (active_gas_frac >= mg_sweep_frac || (active_gas_frac >= fc_sweep_frac && active_gas_glob < (long long)All.TotN_gas))) /* the closure drifts all gas only when some is inactive */
             {
                 TreeReconstructFlag = 1;
             }

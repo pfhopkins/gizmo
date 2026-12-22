@@ -6,7 +6,7 @@ set -u
 cd "$(dirname "$0")"
 CXX="${CXX:-c++}"
 # binaries go to BUILD_DIR (pytest passes its tmp_path), else to a private temporary directory, so concurrent runs do not collide
-if [ -z "${BUILD_DIR:-}" ]; then BUILD_DIR="$(mktemp -d)"; trap 'rm -rf "$BUILD_DIR"' EXIT; fi
+if [ -z "${BUILD_DIR:-}" ]; then BUILD_DIR="$(mktemp -d)" || exit 1; trap 'rm -rf "$BUILD_DIR"' EXIT; fi
 rc=0
 
 # NUMDIMS -> CBE_INTEGRATOR_NMOMENTS with SECONDMOMENT + HEATFLUX:

@@ -134,7 +134,11 @@ void hydro_core_meshless_compute_pair(
     s_star_ij = 0;
 
     double Vi_inv_corr = 1.0, Vj_inv_corr = 1.0;
+#ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
     volatile int face_from_cooling_cache = 0; /* volatile: a runtime gate in device code */
+#else
+    const int face_from_cooling_cache = 0; /* no cached faces in this build */
+#endif
 #ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
     if constexpr (IsSubstep) {
         if(cooling_face_in != nullptr) {
