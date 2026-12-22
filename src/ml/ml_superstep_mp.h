@@ -238,11 +238,11 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
                                              double &u1_out, double &du_cool_signed_out,
                                              double q_pdv = 0.0,
                                              const double du_pdv_arr[] = nullptr,
-                                             double u_ref_override = 0.0)
+                                             double pdv_scale = 1.0)
 {
     /* Reject non-finite raw inputs strictly BEFORE applying All.MinEgySpec floor! */
     if(!std::isfinite(u0_raw) || !std::isfinite(dt) || !std::isfinite(lam_hydro) ||
-       !std::isfinite(q_pdv) || !std::isfinite(u_ref_override) ||
+       !std::isfinite(q_pdv) || !std::isfinite(pdv_scale) || !(pdv_scale >= 0.0) ||
        !(dt >= 0.0) || n_sub <= 0 || !std::isfinite(u_min) || !(u_min >= 0.0)) {
         return false;
     }
@@ -250,21 +250,16 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
         return false;
     }
     double u = (u0_raw > u_min) ? u0_raw : u_min;
-    double u_ref_pdv = u;
-    if(beta_enabled && beta_cool > 0.0 && u_irr > u_ref_pdv) {u_ref_pdv = u_irr;}
-    if(u_ref_override > u_ref_pdv) {u_ref_pdv = u_ref_override;}
-    if(!(u_ref_pdv > 1.0e-30)) {u_ref_pdv = 1.0e-30;}
     double du_cool_tot = 0.0;
     const double dtm = dt / (double)n_sub;
-    const double base_half_arg = 0.5 * lam_hydro * dtm;
+    const double half_exp = exp(std::max(-2.0, std::min(2.0, 0.5 * lam_hydro * dtm)));
+    if(!std::isfinite(half_exp)) {return false;}
 
     for(int m = 0; m < n_sub; m++) {
-        const double du_pdv_m = du_pdv_arr ? du_pdv_arr[m] : (q_pdv * dtm);
+        const double du_pdv_m = pdv_scale * (du_pdv_arr ? du_pdv_arr[m] : (q_pdv * dtm));
         if(!std::isfinite(du_pdv_m)) {return false;}
-        const double half_exp = exp(std::max(-2.0, std::min(2.0, base_half_arg + 0.5 * (du_pdv_m / u_ref_pdv))));
-        if(!std::isfinite(half_exp)) {return false;}
-        /* 1. First half-step positivity-preserving ideal-gas pdV + hydro work: du/dt = (lam_h + (1/(gamma*u0))*dh/dt)*u */
-        const double u_half_raw = u * half_exp;
+        /* 1. First half-step telescoping adiabatic/barotropic pdV + hydro work */
+        const double u_half_raw = u * half_exp + 0.5 * du_pdv_m;
         if(!std::isfinite(u_half_raw)) {return false;}
         const double u_half = (u_half_raw > u_min) ? u_half_raw : u_min;
 
@@ -286,8 +281,8 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
             }
         }
 
-        /* 3. Second half-step positivity-preserving ideal-gas pdV + hydro work */
-        const double u_next_raw = u_cool * half_exp;
+        /* 3. Second half-step telescoping adiabatic/barotropic pdV + hydro work */
+        const double u_next_raw = u_cool * half_exp + 0.5 * du_pdv_m;
         if(!std::isfinite(u_next_raw)) {return false;}
         u = (u_next_raw > u_min) ? u_next_raw : u_min;
     }
