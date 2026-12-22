@@ -1476,17 +1476,6 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
             double du_cool_tot = 0.0;
             double phi_tmp = phi0;
-            double phi_g_prev = 0.0, ag_prev[3] = {0.0, 0.0, 0.0};
-            const bool use_traj_pdv = (lam_h == 0.0);
-#ifdef GAMMA
-            const double inv_gamma = 1.0 / (double)(GAMMA);
-#else
-            const double inv_gamma = 0.6;
-#endif
-            if(use_traj_pdv) {
-                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0], r0[1], r0[2], phi_g_prev, ag_prev);
-            }
-            double phi_hyd_prev = phi0 - phi_g_prev;
             double t_cur = 0.0;
             int n_sub = 0;
             constexpr int MAX_KDK_SUBSTEPS = 5000000;
@@ -1507,22 +1496,10 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                 ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1[0], r1[1], r1[2], phi_tmp, a);
                 v1[0] += half_h * a[0]; v1[1] += half_h * a[1]; v1[2] += half_h * a[2];
 
-                /* Strang-split signed hydro PdV work (exact barotropic trajectory d(Phi_eff - Phi_grav)/gamma
-                 * when lam_h == 0, or exact exp(0.5*lam_h*h) when explicit lam_h != 0) + exact COOL_DISK_BETA! */
-                double u_half = u_cur;
-                double fac_h = 1.0, du_pdv_half = 0.0;
-                if(use_traj_pdv) {
-                    double phi_g_new = 0.0, ag_new[3] = {0.0, 0.0, 0.0};
-                    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0], r1[1], r1[2], phi_g_new, ag_new);
-                    const double phi_hyd_new = phi_tmp - phi_g_new;
-                    du_pdv_half = 0.5 * inv_gamma * (phi_hyd_new - phi_hyd_prev);
-                    phi_hyd_prev = phi_hyd_new;
-                    u_half = u_cur + du_pdv_half;
-                } else {
-                    const double arg_h = 0.5 * lam_h * h;
-                    fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-                    u_half = u_cur * fac_h;
-                }
+                /* Un-damped Strang-split signed hydro PdV work + exact gravity-only COOL_DISK_BETA at live midpoint! */
+                const double arg_h = 0.5 * lam_h * h;
+                const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+                double u_half = u_cur * fac_h;
                 if(!isfinite(u_half)) {ok = false; break;}
                 if(u_half < u_min) {u_half = u_min;}
                 double u_cool = u_half;
@@ -1547,7 +1524,7 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                         }
                     }
                 }
-                const double u_next = use_traj_pdv ? (u_cool + du_pdv_half) : (u_cool * fac_h);
+                const double u_next = u_cool * fac_h;
                 if(!isfinite(u_next)) {ok = false; break;}
                 u_cur = (u_next > u_min) ? u_next : u_min;
                 t_cur += h;
@@ -2056,22 +2033,10 @@ static bool ml_ss_eval_neural_gas_one_dev(
     const double ln_a_mid  = 0.5 * (ln_a_min + ln_a_max);
     const double ln_a_half = 0.5 * (ln_a_max - ln_a_min);
 
-    const bool use_traj_pdv_nn = (lam_h == 0.0);
-#ifdef GAMMA
-    const double inv_gamma_nn = 1.0 / (double)(GAMMA);
-#else
-    const double inv_gamma_nn = 0.6;
-#endif
-    auto strang_step_at = [&](double &u_cur, double &duc_tot, double dt_sub, double tm, const double r_mid[3], double du_pdv_sub = 0.0) -> bool {
-        double u_half = u_cur;
-        double fac_h = 1.0;
-        if(use_traj_pdv_nn) {
-            u_half = u_cur + 0.5 * du_pdv_sub;
-        } else {
-            const double arg_h = 0.5 * lam_h * dt_sub;
-            fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-            u_half = u_cur * fac_h;
-        }
+    auto strang_step_at = [&](double &u_cur, double &duc_tot, double dt_sub, double tm, const double r_mid[3]) -> bool {
+        const double arg_h = 0.5 * lam_h * dt_sub;
+        const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+        double u_half = u_cur * fac_h;
         if(!isfinite(u_half)) {return false;}
         if(u_half < u_min) {u_half = u_min;}
         double u_cool = u_half;
@@ -2094,7 +2059,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 }
             }
         }
-        const double u_next = use_traj_pdv_nn ? (u_cool + 0.5 * du_pdv_sub) : (u_cool * fac_h);
+        const double u_next = u_cool * fac_h;
         if(!isfinite(u_next)) {return false;}
         u_cur = (u_next > u_min) ? u_next : u_min;
         return true;
@@ -2103,9 +2068,6 @@ static bool ml_ss_eval_neural_gas_one_dev(
     auto kdk_fallback = [&]() -> bool {
         double r1[3] = {r0[0], r0[1], r0[2]}, v1[3] = {v0[0], v0[1], v0[2]}, a[3] = {a0_l[0], a0_l[1], a0_l[2]};
         double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc = 0.0, t_cur = 0.0, ptmp = phi0_l;
-        double pg0_fb = 0.0, ag0_fb[3] = {0.0, 0.0, 0.0};
-        if(use_traj_pdv_nn) {ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0], r0[1], r0[2], pg0_fb, ag0_fb);}
-        double phi_hyd_fb = phi0_l - pg0_fb;
         int st = 0;
         while(t_cur < dt_w && st < 500000) {
             const double amag = sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
@@ -2118,16 +2080,8 @@ static bool ml_ss_eval_neural_gas_one_dev(
             for(int d = 0; d < 3; d++) {v1[d] += hh * a[d]; r1[d] += h * v1[d];}
             ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1[0], r1[1], r1[2], ptmp, a);
             for(int d = 0; d < 3; d++) {v1[d] += hh * a[d];}
-            double du_pdv_fb = 0.0;
-            if(use_traj_pdv_nn) {
-                double pg_n = 0.0, ag_n[3] = {0.0, 0.0, 0.0};
-                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0], r1[1], r1[2], pg_n, ag_n);
-                const double ph_n = ptmp - pg_n;
-                du_pdv_fb = inv_gamma_nn * (ph_n - phi_hyd_fb);
-                phi_hyd_fb = ph_n;
-            }
             const double rm[3] = {0.5*(rp[0]+r1[0]), 0.5*(rp[1]+r1[1]), 0.5*(rp[2]+r1[2])};
-            if(!strang_step_at(u_cur, duc, h, t_cur + hh, rm, du_pdv_fb)) {return false;}
+            if(!strang_step_at(u_cur, duc, h, t_cur + hh, rm)) {return false;}
             t_cur += h; st++;
         }
         if(t_cur < dt_w * (1.0 - 1.0e-12)) {return false;}
@@ -2412,20 +2366,9 @@ static bool ml_ss_eval_neural_gas_one_dev(
         if(!isfinite(E1_out) || fabs(E1_out - E0_out) > 1.0e-4 * (fabs(E0_out) + 1.0e-12)) {
             return kdk_fallback();
         }
-        double lam_disk = lam_h;
-        if(use_traj_pdv_nn && dt_w > 1.0e-30) {
-            /* Exact signed barotropic trajectory PdV work: (1/gamma) * [(Phi_eff(r1)-Phi_grav(r1)) - (Phi_eff(r0)-Phi_grav(r0))] */
-            double pg0 = 0.0, ag0[3] = {0, 0, 0}, pg1 = 0.0, ag1[3] = {0, 0, 0};
-            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0], r0[1], r0[2], pg0, ag0);
-            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1_out[0], r1_out[1], r1_out[2], pg1, ag1);
-            const double du_pdv = inv_gamma_nn * ((phi1_phys - pg1) - (phi0_l - pg0));
-            const double u0_s = (u0_raw > u_min) ? u0_raw : u_min;
-            const double u_end = (u0_s + du_pdv > u_min) ? (u0_s + du_pdv) : u_min;
-            lam_disk = log(u_end / u0_s) / dt_w;
-        }
         double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc_tot = 0.0;
         if(!ml_ss_cycle_decomposed_betacool_dev(
-                dt_w, om_r_d, lam_disk, u0_raw, u_irr, u_min, beta_on, beta_v,
+                dt_w, om_r_d, lam_h, u0_raw, u_irr, u_min, beta_on, beta_v,
                 eval_inv_tc_disk_at,
                 u_cur, duc_tot)) {
             return kdk_fallback();
@@ -3295,6 +3238,7 @@ struct MlSsLiveCtx
     double                   open_gamma_h_core  = 0.0;
     double                   open_gamma_h_ext   = 0.0;
     double                   open_v_shock_cap   = 0.0;
+    double                   open_mean_divv_core = 0.0;
     double                   open_u_ref      = 1.0;
     double                   open_v_circ_ref = 1.0;
     double                   open_m_core_expected = 0.0;
@@ -4246,8 +4190,9 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 if(P[i].Type == 0) {
                     gas_slots.push_back(k);
                     double lam = 0.0;
-                    const bool baro_traj_pdv = (c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15);
-                    if(!baro_traj_pdv) {
+                    const bool steady_baro_disk = (c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
+                                                   fabs(c->open_mean_divv_core) * window_dt < 0.02);
+                    if(!steady_baro_disk) {
                         if(has_th) {
                             const double rx = h_in(k, 0), ry = h_in(k, 1), rz = h_in(k, 2);
                             const double vx = h_in(k, 3), vy = h_in(k, 4), vz = h_in(k, 5);
@@ -4491,7 +4436,8 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 const double u0_g = (double)CellP[i].InternalEnergy;
                 const double u_safe = std::max(u0_g, (double)All.MinEgySpec);
                 double lam_cls = 0.0;
-                if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15)) {
+                if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
+                     fabs(c->open_mean_divv_core) * window_dt < 0.02)) {
                     const double dtu_h = ss_lookup_pre_cool_hydro_dtu(i);
                     lam_cls = (u_safe > 0.0 && std::isfinite(dtu_h)) ? (dtu_h / u_safe) : 0.0;
                     if(lam_cls >  lam_cap) {lam_cls =  lam_cap;}
@@ -4994,7 +4940,8 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         const struct gas_cell_data &gs = c->open_gas_snaps_local[(size_t)src[k].gas_snap_idx];
                         u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
-                        if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15)) {
+                        if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
+                             fabs(c->open_mean_divv_core) * dt_el < 0.02)) {
                             const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
                                                 ? (double)gs.DtInternalEnergy
                                                 : ss_lookup_pre_cool_hydro_dtu(src[k].p_idx);
@@ -8093,6 +8040,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
          * ONLY for certified Regime M1 fixed-mass ideal-gas MFM + adiabatic/COOL_DISK_BETA!). */
         int loc_has_gas_in = 0, loc_any_wakeup = (NeedToWakeupParticles != 0) ? 1 : 0;
         double loc_h_core_max = 0.0, loc_h_ext_max = 0.0, loc_gamma_h_core = 0.0, loc_gamma_h_ext = 0.0, loc_v_shock = 0.0;
+        double loc_core_m_divv[2] = {0.0, 0.0}, glob_core_m_divv[2] = {0.0, 0.0};
         if(glob_any_gas) {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
@@ -8104,6 +8052,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     if(P[i].wakeup != 0) {loc_any_wakeup = 1;}
                     if(P[i].Type == 0) {
                         loc_has_gas_in = 1;
+                        loc_core_m_divv[0] += (double)P[i].Mass;
+                        loc_core_m_divv[1] += (double)P[i].Mass * (double)P[i].Particle_DivVel;
                         if((double)P[i].KernelRadius > loc_h_core_max) {loc_h_core_max = (double)P[i].KernelRadius;}
                         const double gh = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
                         if(gh > loc_gamma_h_core) {loc_gamma_h_core = gh;}
@@ -8119,6 +8069,8 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 }
             }
         }
+        MPI_Allreduce(loc_core_m_divv, glob_core_m_divv, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        g_ss_ctx.open_mean_divv_core = (glob_core_m_divv[0] > 0.0) ? (glob_core_m_divv[1] / glob_core_m_divv[0]) : 0.0;
         int glob_has_gas_in = 0, glob_any_wakeup = 0;
         double glob_h_core_max = 0.0, glob_h_ext_max = 0.0, glob_gamma_h_core = 0.0, glob_gamma_h_ext = 0.0, glob_v_shock = 0.0;
         MPI_Allreduce(&loc_has_gas_in,   &glob_has_gas_in,   1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
@@ -8850,6 +8802,7 @@ void ml_superstep_before_opening_kick(void)
     double loc_t1_gam_h  = g_ss_ctx.open_gamma_h_ext;
     double loc_t1_vshk   = g_ss_ctx.open_v_shock_cap;
     double loc_t1_h_core = g_ss_ctx.open_h_core_max;
+    int64_t loc_t1_ext_gas_next = g_ss_ctx.open_ti_end;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {
             if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0 &&
@@ -8859,6 +8812,12 @@ void ml_superstep_before_opening_kick(void)
             continue;
         }
         if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
+            const int b_j = P[j].TimeBin;
+            if(b_j > 0 && b_j < TIMEBINS) {
+                const int64_t dt_b = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_j);
+                const int64_t ti_n = ((int64_t)All.Ti_Current / dt_b) * dt_b + dt_b;
+                if(ti_n < loc_t1_ext_gas_next) {loc_t1_ext_gas_next = ti_n;}
+            }
             const double h_ext_cur = ss_ext_gas_h_at_current(j);
             if(h_ext_cur > loc_t1_h_ext) {loc_t1_h_ext = h_ext_cur;}
             const double gh = std::max(0.0, (double)P[j].Particle_DivVel) / 3.0;
@@ -8889,11 +8848,20 @@ void ml_superstep_before_opening_kick(void)
     }
     double loc_t1_max5[5] = {loc_max_ext_disp, loc_t1_h_ext, loc_t1_gam_h, loc_t1_vshk, loc_t1_h_core};
     double glob_t1_max5[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    int64_t glob_t1_ext_gas_next = g_ss_ctx.open_ti_end;
     MPI_Allreduce(loc_t1_max5, glob_t1_max5, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(&loc_t1_ext_gas_next, &glob_t1_ext_gas_next, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
     const double glob_max_ext_disp = glob_t1_max5[0];
     const double glob_t1_h_ext     = glob_t1_max5[1];
     const double glob_t1_gam_h     = glob_t1_max5[2];
     const double glob_t1_vshk      = glob_t1_max5[3];
+    /* Post-find_timesteps() fixed schedule for [t_k, ti_next] AND remaining window [t_k, t_1]:
+     * find_timesteps() ALREADY committed every exterior bin, so glob_t1_ext_gas_next >= open_ti_end
+     * is a 100% provable certificate that ZERO exterior gas density() runs before window close! */
+    const double dt_rem_t1 = std::max(0.0, (double)(g_ss_ctx.open_ti_end - (int64_t)All.Ti_Current) * All.Timebase_interval);
+    const bool ext_divv_cert_t1_rem = (glob_t1_ext_gas_next >= g_ss_ctx.open_ti_end);
+    const int rem_cap_t1 = std::max(1, ML_SS_MAX_GAS_WINDOW_SYNCS - g_ss_ctx.open_mem_drift_count);
+    const int max_drifts_t1_rem = ((int64_t)ti_next >= g_ss_ctx.open_ti_end) ? 1 : rem_cap_t1;
     /* Certified common-time core support bound at t_k using exact observed sync-drift count
      * open_mem_drift_count (accounts for ALL growth since window opening t_0 without relying on
      * any assumption about future steps!). Also enforce hard sync budget ML_SS_MAX_GAS_WINDOW_SYNCS! */
@@ -8967,12 +8935,19 @@ void ml_superstep_before_opening_kick(void)
                                + 0.5 * a_com_bound * df_com * df_com;
         double sep_floor_j = 11.0 * g_ss_ctx.open_r_cut;
         if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
-            /* P0: Certified common-time core support at t_k grown over the single fixed drift [t_k, ti_next] */
+            /* P0: (a) Exact single fixed drift [t_k, ti_next] (zero density() inside (t_k, ti_next)), AND
+             *     (b) Post-find_timesteps() remaining-window certificate [t_k, open_ti_end] (uncertified
+             *         All.MaxKernelRadius ceiling if any exterior gas cell wakes before open_ti_end)! */
             const double r_iso_j = ss_layer_a_gas_iso_radius(
                 g_ss_ctx.open_r_cut, h_core_tk_t1, glob_t1_h_ext,
                 g_ss_ctx.open_gamma_h_core, glob_t1_gam_h, glob_t1_vshk, df_j,
                 (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
+            const double r_iso_rem_j = ss_layer_a_gas_iso_radius(
+                g_ss_ctx.open_r_cut, h_core_tk_t1, glob_t1_h_ext,
+                g_ss_ctx.open_gamma_h_core, glob_t1_gam_h, glob_t1_vshk, dt_rem_t1,
+                (double)All.MaxKernelRadius, ext_divv_cert_t1_rem, max_drifts_t1_rem);
             if(r_iso_j > sep_floor_j) {sep_floor_j = r_iso_j;}
+            if(r_iso_rem_j > sep_floor_j) {sep_floor_j = r_iso_rem_j;}
         }
         if(d_lin_min - reach_j < sep_floor_j) {loc_t1_ok = 0; break;}
     }
@@ -9712,15 +9687,15 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         glob_t2_h_ext    = glob_g4[0];
         glob_t2_gam_h    = glob_g4[1];
         glob_t2_vshk     = glob_g4[2];
-        const int64_t ti_rem_t2 = g_ss_ctx.open_ti_end - (int64_t)All.Ti_Current;
-        /* P0: Tier-2 runs BEFORE find_timesteps() (run.cc:375). An inactive exterior gas cell with
-         * wakeup==0 and ti_next >= open_ti_end CANNOT be touched by find_timesteps() or run density()
-         * before window close; if ANY exterior gas cell is active or woken (or next-sync < open_ti_end),
-         * use the uncertified exterior ceiling! And ALWAYS budget the full remaining enforced drift cap
-         * rem_cap_t2 (covering any active DM bin shortening)! */
-        ext_divv_cert_t2 = (ti_rem_t2 <= 0) || (!glob_ext_gas_act_wake && glob_next2[0] >= g_ss_ctx.open_ti_end);
-        const int rem_cap_t2 = ML_SS_MAX_GAS_WINDOW_SYNCS - g_ss_ctx.open_mem_drift_count;
-        max_drifts_t2 = (ti_rem_t2 <= 0) ? 1 : std::max(1, rem_cap_t2);
+        /* P0: Tier-2 executes BEFORE find_timesteps() (run.cc:375), with ZERO particle motion, kicks,
+         * or density() calls between Tier-2 and Pre-Drift Tier-1 (which runs immediately AFTER
+         * find_timesteps() when all exterior bins are fixed!). Therefore Tier-2 certifies EXACT
+         * current-time (t_k) Layer-A non-overlap (dt=0, zero reliance on pre-find_timesteps() bins!)
+         * plus the hard sync-drift cap ML_SS_MAX_GAS_WINDOW_SYNCS, while Pre-Drift Tier-1 certifies
+         * the exact post-find_timesteps() future schedule [t_k, ti_next] and [t_k, open_ti_end]! */
+        (void)glob_next2; (void)glob_ext_gas_act_wake;
+        ext_divv_cert_t2 = true;
+        max_drifts_t2 = 1;
         const double dt_el_t2 = std::max(0.0, (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval);
         const double h_core_el_cap_t2 = std::min(
             (double)All.MaxKernelRadius,
@@ -9732,8 +9707,8 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         const double h_core_tk_t2 = std::max(glob_g4[3], h_core_el_bnd_t2);
         r_iso_t2_diag = ss_layer_a_gas_iso_radius(
             g_ss_ctx.open_r_cut, h_core_tk_t2, glob_t2_h_ext,
-            g_ss_ctx.open_gamma_h_core, glob_t2_gam_h, glob_t2_vshk, dt_rem,
-            (double)All.MaxKernelRadius, ext_divv_cert_t2, max_drifts_t2);
+            g_ss_ctx.open_gamma_h_core, glob_t2_gam_h, glob_t2_vshk, /*dt_horizon=*/0.0,
+            (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/0);
     }
 
     double loc_min_d = 1.0e30, loc_min_pred = 1.0e30, loc_tide = 0.0;
