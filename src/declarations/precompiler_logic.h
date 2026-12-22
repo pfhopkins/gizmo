@@ -2585,3 +2585,7 @@
 #else
 #define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
 #endif
+
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
+#error "HYDRO_REGULAR_GRID (static, conserved update) does not carry metals across the faces correctly yet: METALS is not supported with it"
+#endif
