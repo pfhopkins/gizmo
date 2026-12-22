@@ -8394,13 +8394,14 @@ void ml_superstep_clear_closing_suppression(void)
              * hydro refresh! hydro_force_loop.h:309 reads get_particle_timestep_in_physical() which
              * returns P[idx].dt_step (NOT TimeBin!), so zeroing both ensures instantaneous dt_face = 0
              * (matching t=0 startup) instead of extrapolating Riemann faces over the promoted dt! */
-            struct SavedCoreClock { int idx; int bin; integertime dt_step; };
+            struct SavedCoreClock { int idx; int bin; integertime dt_step; double h_pre; double cond_pre; };
             std::vector<SavedCoreClock> saved_core_clocks;
             saved_core_clocks.reserve(g_ss_ctx.member_indices.size());
             for(size_t k = 0; k < g_ss_ctx.member_indices.size(); k++) {
                 const int idx = g_ss_ctx.member_indices[k];
                 if(idx >= 0 && idx < NumPart && P[idx].Type == 0) {
-                    saved_core_clocks.push_back({idx, (int)P[idx].TimeBin, P[idx].dt_step});
+                    saved_core_clocks.push_back({idx, (int)P[idx].TimeBin, P[idx].dt_step,
+                                                 (double)P[idx].KernelRadius, (double)CellP[idx].ConditionNumber});
                     P[idx].TimeBin = 0;
                     P[idx].dt_step = 0;
                 }
@@ -8419,9 +8420,12 @@ void ml_superstep_clear_closing_suppression(void)
                     if(P[idx].integertime_step() != 0) {loc_nz_dt++;}
                     dtu_inst[k] = (double)CellP[idx].DtInternalEnergy;
                 }
-                /* Probe A: temporarily restore promoted dt_step to verify non-zero dt_step WOULD alter dtu! */
+                /* Probe A: restore pre-density (h, cond) + promoted dt_step to verify non-zero dt_step WOULD corrupt dtu! */
                 for(size_t k = 0; k < saved_core_clocks.size(); k++) {
-                    P[saved_core_clocks[k].idx].dt_step = saved_core_clocks[k].dt_step;
+                    const int idx = saved_core_clocks[k].idx;
+                    P[idx].KernelRadius         = saved_core_clocks[k].h_pre;
+                    CellP[idx].ConditionNumber  = saved_core_clocks[k].cond_pre;
+                    P[idx].dt_step              = saved_core_clocks[k].dt_step;
                 }
                 if(!saved_core_clocks.empty()) {gpu_particles_arena_invalidate();}
                 compute_hydro_derived_fields_source_free();
@@ -8431,11 +8435,13 @@ void ml_superstep_clear_closing_suppression(void)
                     const double e = fabs((double)CellP[idx].DtInternalEnergy - dtu_inst[k]) / (1.0 + fabs(dtu_inst[k]));
                     if(e > loc_prom_diff) {loc_prom_diff = e;}
                 }
-                /* Probe B: re-zero TimeBin & dt_step and rerun source-free hydro to confirm exact dt_step=0 parity! */
+                /* Probe B: restore pre-density (h, cond) + zero TimeBin & dt_step and rerun -> bitwise exact parity! */
                 for(size_t k = 0; k < saved_core_clocks.size(); k++) {
                     const int idx = saved_core_clocks[k].idx;
-                    P[idx].TimeBin = 0;
-                    P[idx].dt_step = 0;
+                    P[idx].KernelRadius         = saved_core_clocks[k].h_pre;
+                    CellP[idx].ConditionNumber  = saved_core_clocks[k].cond_pre;
+                    P[idx].TimeBin              = 0;
+                    P[idx].dt_step              = 0;
                 }
                 if(!saved_core_clocks.empty()) {gpu_particles_arena_invalidate();}
                 compute_hydro_derived_fields_source_free();
@@ -8450,7 +8456,7 @@ void ml_superstep_clear_closing_suppression(void)
                 MPI_Allreduce(&loc_nz_dt,     &glob_nz_dt,     1, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_prom_diff, &glob_prom_diff, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_inst_err,  &glob_inst_err,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                const int ok_inst = (glob_n_gas > 0 && glob_nz_dt == 0 && glob_inst_err < 1.0e-12) ? 1 : 0;
+                const int ok_inst = (glob_n_gas > 0 && glob_nz_dt == 0 && glob_inst_err < 1.0e-12 && glob_prom_diff > 1.0e-3) ? 1 : 0;
                 if(ThisTask == 0) {
                     printf("ML_SS_E4_INST_DTU_LIVE ok=%d n_gas=%d nz_dt=%d max_inst_err=%.3e max_prom_diff=%.3e\n",
                            ok_inst, glob_n_gas, glob_nz_dt, glob_inst_err, glob_prom_diff);
