@@ -1076,8 +1076,9 @@ void face_closure_projection_calc(void)
                         const double rz_new = red_glob[0];
                         const double gamma = red_glob[1];
                         if(!isfinite(rz_new) || !isfinite(gamma)) { cg0_breakdown = true; break; }
-                        if(use_mixed_prec && (rz_new <= cg0_tol || ((it + 1) % 25 == 0))) {
-                            /* True double-precision residual verification before stopping or every 25 iters. */
+                        if(rz_new <= cg0_tol || ((it + 1) % 25 == 0)) {
+                            /* True double-precision residual verification before stopping or every 25 iters: the
+                               single-reduction recurrence drifts from b - Ax, in double precision too. */
                             double rz_true = 0.0;
                             if(!phi_refresh_true_double_res(rz_true)) { need_retry = true; break; }
                             if(!isfinite(rz_true)) { cg0_breakdown = true; break; }
@@ -1467,7 +1468,7 @@ void face_closure_projection_calc(void)
      * STEP 3: Simultaneous NUMDIMS-RHS Block-Preconditioned CG for 1st-order
      *         shared centroid tensor Lambda_i[NUMDIMS][NUMDIMS] on flat arrays!
      * ========================================================================= */
-    static std::vector<double> lam_p, lam_x;
+    static std::vector<double> lam_p, lam_x, lam_v; /* lam_v: the iterate with ghosts, for the true-residual checks (lam_p keeps the search directions) */
     if(lam_p.size() < comp_sz * FC_D2) lam_p.resize(comp_sz * FC_D2);
     if(n_compact > n_rows) std::fill(lam_p.begin() + (size_t)n_rows * FC_D2, lam_p.begin() + (size_t)n_compact * FC_D2, 0.0);
     if(lam_x.size() < row_sz  * FC_D2) lam_x.resize(row_sz  * FC_D2);
@@ -1665,7 +1666,7 @@ void face_closure_projection_calc(void)
             for(int kb = 0; kb < 3; kb++) pAp1_floor[kb] = 1e-32 * DMAX(r1_init_glob[kb], 1e-300);
 
             static std::vector<double> R1_rhs;
-            if(use_mixed_prec) {
+            if(use_mixed_prec | use_1red) {
                 if(R1_rhs.size() < row_sz * FC_D2) R1_rhs.resize(row_sz * FC_D2);
                 if(n_rows > 0) memcpy(R1_rhs.data(), R1.data(), (size_t)n_rows * FC_D2 * sizeof(double));
             }
@@ -1739,17 +1740,19 @@ void face_closure_projection_calc(void)
                 /* Helper to compute true double-precision residual R1 = R1_rhs - A_d * lam_x
                  * for every column in `check_cols` and return rz_true[3] in double precision. */
                 auto lam_refresh_true_double_res = [&](const int check_cols[3], double rz_true_out[3]) -> bool {
+                    if(lam_v.size() < comp_sz * FC_D2) lam_v.resize(comp_sz * FC_D2);
+                    if(n_compact > n_rows) std::fill(lam_v.begin() + (size_t)n_rows * FC_D2, lam_v.begin() + (size_t)n_compact * FC_D2, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
                     for(int aa = 0; aa < n_rows; aa++) {
-                        for(int q = 0; q < FC_D2; q++) lam_p[(size_t)aa * FC_D2 + q] = lam_x[(size_t)aa * FC_D2 + q];
+                        for(int q = 0; q < FC_D2; q++) lam_v[(size_t)aa * FC_D2 + q] = lam_x[(size_t)aa * FC_D2 + q];
                     }
                     if(NTask > 1) {
 #ifdef HYDRO_FACE_CLOSURE_PROFILE
                         const double tgr = MPI_Wtime();
 #endif
-                        if(!fc_refresh_flat_ghosts_checked("fc_cg1_refd", p2c.data(), NumPart, lam_p.data(), FC_D2 * sizeof(double), pool_epoch0, ghost_epoch0)) {
+                        if(!fc_refresh_flat_ghosts_checked("fc_cg1_refd", p2c.data(), NumPart, lam_v.data(), FC_D2 * sizeof(double), pool_epoch0, ghost_epoch0)) {
                             return false;
                         }
 #ifdef HYDRO_FACE_CLOSURE_PROFILE
@@ -1757,7 +1760,7 @@ void face_closure_projection_calc(void)
 #endif
                     }
                     double dummy_p[3];
-                    fc_lam_spmv_dot(n_rows, c_off.data(), c_lam_d.data(), lam_p.data(), Ap1.data(), check_cols, dummy_p, NULL, NULL);
+                    fc_lam_spmv_dot(n_rows, c_off.data(), c_lam_d.data(), lam_v.data(), Ap1.data(), check_cols, dummy_p, NULL, NULL);
                     double rz_ref_loc[3] = {0, 0, 0};
 #ifdef _OPENMP
 #pragma omp parallel for reduction(+:rz_ref_loc[:3]) schedule(static)
@@ -1945,7 +1948,7 @@ void face_closure_projection_calc(void)
                                 step_col[kb] = 0;
                                 continue;
                             }
-                            if(use_mixed_prec && (red_glob[kb] <= cg1_tol[kb] || ((it + 1) % 25 == 0))) {
+                            if(red_glob[kb] <= cg1_tol[kb] || ((it + 1) % 25 == 0)) { /* single-reduction: always against b - Ax */
                                 verify_cols[kb] = 1;
                                 need_verify = true;
                             }
