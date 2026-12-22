@@ -36,7 +36,7 @@ static void sink_normalize_temp_info_struct_after_environment_loop(int i)
     if(SinkTempInfo[i].Mgas_in_Kernel > 0)
     {
         SinkTempInfo[i].Sink_SurroudingGasInternalEnergy /= SinkTempInfo[i].Mgas_in_Kernel;
-#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
+#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING) || defined(CHO_JET)
         SinkTempInfo[i].Sink_SurroundingGasVel /= SinkTempInfo[i].Mgas_in_Kernel * All.cf_atime;
 #endif
     }
@@ -75,6 +75,9 @@ static void sink_env1_scatter_to_temp_info(const int *active_list,
 
         SCATTER_ADD(Sink_SurroudingGasInternalEnergy)
         SCATTER_ADD(Mgas_in_Kernel)
+#ifdef CHO_JET
+        SCATTER_ADD(Gas_CoolingRate_in_Kernel)
+#endif
 #if defined(SINK_WIND_SPAWN) && !defined(SINGLE_STAR_SINK_DYNAMICS)
         SCATTER_ADD(Mgas_available_for_inflow)
         SCATTER_ADD(Density_available_for_inflow)
@@ -92,7 +95,7 @@ static void sink_env1_scatter_to_temp_info(const int *active_list,
 #if defined(SINK_OUTPUT_MOREINFO)
         SCATTER_ADD(Sfr_in_Kernel)
 #endif
-#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
+#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING) || defined(CHO_JET)
         SCATTER_ADD_VEC3(Sink_SurroundingGasVel)
 #endif
 #if defined(JET_DIRECTION_FROM_KERNEL_AND_SINK)

@@ -709,8 +709,10 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     double k_timestep,
 #endif
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
     MyIDType k_spawn_id,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
     double k_unit_b_gauss,
 #endif
     DensityNvtFailRecord *d_fail)
@@ -1087,16 +1089,18 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
         kc[i].recent_refinement_flag = 0;
     }
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
     if (kp[i].Type == 0) {
         if (kp[i].ID == k_spawn_id && kc[i].IniDen < 0) {
             kc[i].IniDen = kc[i].Density;
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
             const MyFloat scale = (MyFloat)(
                 (k_unit_b_gauss / UNIT_B_IN_GAUSS)
                 * ((double)kp[i].Mass / (k_cf_a2inv * (double)kc[i].Density)));
             kc[i].BPred[0] = kc[i].B[0] = kc[i].IniB[0] * scale;
             kc[i].BPred[1] = kc[i].B[1] = kc[i].IniB[1] * scale;
             kc[i].BPred[2] = kc[i].B[2] = kc[i].IniB[2] * scale;
+#endif
         }
     }
 #endif
@@ -1185,8 +1189,10 @@ int DensitySpec::apply_active_writeback_iterative_device(
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     const double k_timestep = host_all->TimeStep;
 #endif
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
     const MyIDType k_spawn_id = host_all->SpawnedWindCellID;
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
     const double k_unit_b_gauss = host_all->UnitMagneticField_in_gauss;
 #endif
 
@@ -1205,8 +1211,11 @@ int DensitySpec::apply_active_writeback_iterative_device(
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                 k_timestep,
 #endif
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
-                k_spawn_id, k_unit_b_gauss,
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
+                k_spawn_id,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
+                k_unit_b_gauss,
 #endif
                 d_fail);
         });
@@ -1398,8 +1407,10 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
             const double k_timestep = host_all->TimeStep;
 #endif
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
             const MyIDType k_spawn_id = host_all->SpawnedWindCellID;
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
             const double k_unit_b_gauss = host_all->UnitMagneticField_in_gauss;
 #endif
 
@@ -1416,8 +1427,11 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                     k_timestep,
 #endif
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
-                    k_spawn_id, k_unit_b_gauss,
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
+                    k_spawn_id,
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
+                    k_unit_b_gauss,
 #endif
                     d_fail);
             });
@@ -1868,16 +1882,18 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             CellP[i].recent_refinement_flag = 0;
         }
 
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
         if (P[i].Type == 0) {
             if (P[i].ID == host_all->SpawnedWindCellID && CellP[i].IniDen < 0) {
                 CellP[i].IniDen = CellP[i].Density;
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z
                 const MyFloat scale = (MyFloat)(
                     (host_all->UnitMagneticField_in_gauss / UNIT_B_IN_GAUSS)
                     * ((double)P[i].Mass / (host_all->cf_a2inv * (double)CellP[i].Density)));
                 CellP[i].BPred[0] = CellP[i].B[0] = CellP[i].IniB[0] * scale;
                 CellP[i].BPred[1] = CellP[i].B[1] = CellP[i].IniB[1] * scale;
                 CellP[i].BPred[2] = CellP[i].B[2] = CellP[i].IniB[2] * scale;
+#endif
             }
         }
 #endif

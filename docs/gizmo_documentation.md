@@ -3038,7 +3038,7 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 #RT_REINJECT_ACCRETED_PHOTONS      # when sink particles are used, photons lost when a gas cell is accreted are reinjected into the lowest-energy frequency bin on the following photon injection from that sink
 # --------------------
 # ----- sink particle/black hole/star special options
-#SINK_WIND_SPAWN_SET_BFIELD_POLTOR  # set poloridal and toroidal magnetic field for spawn particles (should work for all particle spawning). Cite Su et al., arXiv:2102.02206, for methods.
+#SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z  # set poloidal, toroidal and uniform vertical fields for spawned particles. Cite Su et al., arXiv:2102.02206, for the poloidal and toroidal profiles.
 #SINK_WIND_SPAWN_SET_JET_PRECESSION # manually set precession in parameter file (does not work for cosmological simulations).  Cite Su et al., arXiv:2102.02206, for methods.
 #SINK_RIAF_SUBEDDINGTON_MODEL=(0.01) # modular low-Eddington radiative-efficiency and jet/outflow prescription; the value is the transition in mdot/mdot_crit. Cite Hopkins et al., arXiv:2611.38339, for the resolved low-Eddington regime; the sub-grid prescription remains specialized.
 #SINK_TEST_WIND_MIXED_FASTSLOW=(1.e5) # specialized mixed slow-wind/fast-jet model: each fast cell has 1/100 the mass of a slow cell and this speed in km/s. Cite Hopkins et al., arXiv:2611.38339, for resolved multi-regime outflows.
@@ -3973,9 +3973,10 @@ These parameters control the live ISM dust-evolution model enabled by `GALSF_ISM
     Sink_outflow_particlemass 1.e-10     % mass of 'virtual wind particles' in code units (SINK_WIND_SPAWN; use Cell_Spawn_Mass_ratio if SINGLE_STAR or SINK_SCALE_SPAWNINGMASS_WITH_INITIALMASS is active)
     Sink_CosmicRay_Injection_Efficiency 0.1   % fraction of accretion energy into cosmic rays (SINK_COSMIC_RAYS; alt name Sink_CosmicRay_Injection_Efficiency)
     Sink_outflow_jetlaunchvelscaling 0.3      % jet launch speed in units of the Keplerian speed at the protostellar radius (SINGLE_STAR_FB_JETS; alt name Sink_f_launch_v)
-    Sink_spawn_injection_radius 0.01         % radius (code units) for spawned-cell placement and B-field profile (SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
-    Sink_spawn_poloidal_B   1.e-6            % poloidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
-    Sink_spawn_toroidal_B   1.e-6            % toroidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+    Sink_spawn_injection_radius 0.01         % physical length for timestep limits; caps launch distance only with SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z on and CHO_JET off
+    Sink_spawn_poloidal_B   1.e-6            % poloidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
+    Sink_spawn_toroidal_B   1.e-6            % toroidal B amplitude of spawned cells, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
+    Sink_spawn_z_B          0.               % uniform field along the launch axis, in units of UnitMagneticField_in_gauss (SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
     Sink_jet_precession_degree 10            % jet tilt angle (degrees) from the jet axis (SINK_WIND_SPAWN_SET_JET_PRECESSION)
     Sink_jet_precession_period 0.001         % jet precession period in Gyr (SINK_WIND_SPAWN_SET_JET_PRECESSION)
 
@@ -4018,7 +4019,7 @@ These parameters control the sub-grid models for super-massive black hole partic
 
 **Sink\_outflow\_jetlaunchvelscaling** (or `Sink_f_launch_v`): If `SINGLE_STAR_FB_JETS` is on, the launch speed of spawned jet cells is this factor times the Keplerian speed $\sqrt{G\,M_{\rm sink}/R_{\ast}}$ at the protostellar radius $R_{\ast}$ (from the protostellar evolution model if `SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION` is on, otherwise a fixed $10\,R_{\odot}$). For jets this replaces `Sink_outflow_velocity`. Default =0.3.
 
-**Sink\_spawn\_injection\_radius**/**Sink\_spawn\_poloidal\_B**/**Sink\_spawn\_toroidal\_B**: If `SINK_WIND_SPAWN_SET_BFIELD_POLTOR` is on, spawned cells are given a magnetic field with poloidal and toroidal components set in the frame of the launch axis. Each component has a Gaussian radial profile of scale `Sink_spawn_injection_radius`, normalized to its amplitude at that radius. The amplitudes `Sink_spawn_poloidal_B` and `Sink_spawn_toroidal_B` are in the same units as the initial-condition magnetic fields (`UnitMagneticField_in_gauss`). `Sink_spawn_injection_radius` is in physical code length units. It also caps the distance from the sink at which cells are spawned, and limits the timestep of the sink and spawned cells to `Sink_spawn_injection_radius`/`Sink_outflow_velocity`. All three are required (no defaults); the radius can be changed on restart.
+**Sink\_spawn\_injection\_radius**/**Sink\_spawn\_poloidal\_B**/**Sink\_spawn\_toroidal\_B**/**Sink\_spawn\_z\_B**: With `SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z`, the poloidal and toroidal profiles use `Sink_spawn_injection_radius` as their radial scale. `Sink_spawn_z_B` adds a constant signed field along the local launch axis, identical for both members of a pair. All three amplitudes use `UnitMagneticField_in_gauss`. Set `Sink_spawn_z_B` to zero for the original profiles, or set both other amplitudes to zero for a purely vertical field. `Sink_spawn_injection_radius` is a physical length in code units. It caps the launch distance only when `SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z` is enabled and `CHO_JET` is disabled. With either option enabled, the radius is required and enters the timestep limits for sinks and newly spawned wind cells. With `SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z`, all three field amplitudes are required and the radius can be changed when resuming from a restart file.
 
 **Sink\_jet\_precession\_degree**/**Sink\_jet\_precession\_period**: If `SINK_WIND_SPAWN_SET_JET_PRECESSION` is on, the launch axis of spawned jets is tilted by `Sink_jet_precession_degree` (degrees) and rotated about the $z$-axis with period `Sink_jet_precession_period` (in Gyr). The phase is $2\pi\,t/P$ with $t$ the simulation time, so this is not meaningful for cosmological runs. Both are required (no defaults).
 

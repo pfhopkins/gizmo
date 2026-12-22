@@ -303,8 +303,10 @@ extern struct gas_cell_data
     MyFloat Rad_Flux_EUV;             /*!< local (ionizing/hard) UV field strength */
 #endif
     
-#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
     MyDouble IniDen;
+#endif
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z)
     Vec3<MyDouble> IniB;
 #endif
     

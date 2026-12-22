@@ -1072,6 +1072,25 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+#if defined(SINK_PARTICLES) && defined(SINK_SPIN_IN_PARAMS)
+        case IO_SINKSPIN:
+            for(n=0;n<pc;n++) {P[offset+n].Sink_Spin=*fp++;}
+            break;
+#endif
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        case IO_UNSPOVER:
+            for(n=0;n<pc;n++) {P[offset+n].unspawned_wind_over=*fp++;}
+            break;
+        case IO_UNSPKAPPA:
+            for(n=0;n<pc;n++) {P[offset+n].unspawned_wind_kappa=*fp++;}
+            break;
+        case IO_TOSP:
+            for(n=0;n<pc;n++) {P[offset+n].BH_tospawn_bin=*fp++;}
+            break;
+        case IO_KAPPA:
+            for(n=0;n<pc;n++) {P[offset+n].BH_kappa=*fp++;}
+            break;
+#endif
         case IO_UNSPMASS:
 #if defined(SINK_WIND_SPAWN)
              for(n = 0; n < pc; n++) {P[offset + n].unspawned_wind_mass = *fp++;}

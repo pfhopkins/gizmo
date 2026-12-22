@@ -546,6 +546,12 @@ void star_formation_parent_routine(void)
 #endif
 #ifdef SINK_WIND_SPAWN
                         P[i].unspawned_wind_mass = 0;
+#ifdef CHO_JET
+                        P[i].unspawned_wind_kappa=0;
+                        P[i].unspawned_wind_over=0;
+                        P[i].BH_kappa=0;
+                        P[i].BH_tospawn_bin=0;
+#endif
 #ifdef SINGLE_STAR_FB_JETS
                         P[i].unspawned_jet_mass = 0; /* slots are reused, so zeroing at allocation is not enough */
 #endif
@@ -560,6 +566,12 @@ void star_formation_parent_routine(void)
                         P[i].SinkRadius = ForceSoftening_KernelRadius(i);
 #endif
                         P[i].Sink_Mdot = 0;
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+        P[i].Sink_Mdot_ROI=0; P[i].Sink_ROI=0;
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+                        P[i].Sink_Spin=All.Sink_spin;
+#endif
                         P[i].DensityAroundParticle = CellP[i].Density;
                         host_walk_shadow_update_particle(i);
                     } else {

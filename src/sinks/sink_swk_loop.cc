@@ -168,6 +168,11 @@ void SinkSwkSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 namespace sink_swk_writeback_detail {
 
 struct SinkSwkSnap {
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+    MyFloat  unspawned_wind_mass;
+    MyFloat  unspawned_wind_kappa;
+    MyFloat  unspawned_wind_over;
+#endif
     MyDouble Mass;
     MyDouble Vel[3];
     MyFloat  dp[3];
@@ -198,6 +203,11 @@ struct SinkSwkSnap {
 };
 
 struct SinkSwkDelta {
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+    MyFloat  dunspawned_wind_mass;
+    MyFloat  dunspawned_wind_kappa;
+    MyFloat  dunspawned_wind_over;
+#endif
     int      home_index;
     MyDouble dMass;
     MyDouble dVel[3];
@@ -248,6 +258,11 @@ static void snapshot_fn(void *vctx, int num_ghosts, int num_local)
         for(int k = 0; k < 3; k++) { s.Vel[k] = P[j].Vel[k]; s.dp[k] = P[j].dp[k]; }
         s.Sink_Mass = P[j].Sink_Mass;
         s.Sink_Mdot = P[j].Sink_Mdot;
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+        s.unspawned_wind_mass  = P[j].unspawned_wind_mass;
+        s.unspawned_wind_kappa = P[j].unspawned_wind_kappa;
+        s.unspawned_wind_over  = P[j].unspawned_wind_over;
+#endif
 #ifdef SINK_ALPHADISK_ACCRETION
         s.Sink_Mass_Reservoir = P[j].Sink_Mass_Reservoir;
 #endif
@@ -331,6 +346,11 @@ static void pack_fn(void *vctx, int g, int num_local, void *out_delta)
     }
     d->dSink_Mass = P[j].Sink_Mass - s.Sink_Mass;
     d->dSink_Mdot = P[j].Sink_Mdot - s.Sink_Mdot;
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+    d->dunspawned_wind_mass  = P[j].unspawned_wind_mass  - s.unspawned_wind_mass;
+    d->dunspawned_wind_kappa = P[j].unspawned_wind_kappa - s.unspawned_wind_kappa;
+    d->dunspawned_wind_over  = P[j].unspawned_wind_over  - s.unspawned_wind_over;
+#endif
 #ifdef SINK_ALPHADISK_ACCRETION
     d->dSink_Mass_Reservoir = P[j].Sink_Mass_Reservoir - s.Sink_Mass_Reservoir;
 #endif
@@ -376,6 +396,11 @@ static void apply_fn(void *vctx, const void *in_delta)
     P[idx].Sink_Mass += d->dSink_Mass;
     if(P[idx].Sink_Mass < 0 || P[idx].Sink_Mass != P[idx].Sink_Mass) P[idx].Sink_Mass = 0;
     P[idx].Sink_Mdot += d->dSink_Mdot;
+#if defined(SINK_WIND_SPAWN) && defined(CHO_JET)
+    P[idx].unspawned_wind_mass  += d->dunspawned_wind_mass;
+    P[idx].unspawned_wind_kappa += d->dunspawned_wind_kappa;
+    P[idx].unspawned_wind_over  += d->dunspawned_wind_over;
+#endif
 #ifdef SINK_ALPHADISK_ACCRETION
     P[idx].Sink_Mass_Reservoir += d->dSink_Mass_Reservoir;
     if(P[idx].Sink_Mass_Reservoir < 0 || P[idx].Sink_Mass_Reservoir != P[idx].Sink_Mass_Reservoir)

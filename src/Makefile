@@ -128,6 +128,27 @@ endif
 
 
 #----------------------------------------------------------------------------------------------
+ifeq ($(SYSTYPE),"Anvil_CPU")
+## Purdue Anvil CPU nodes (AMD Zen3), Kokkos OpenMP backend.
+## module load gcc/14.2.0 openmpi/4.1.6 fftw/3.3.10 hdf5/1.10.7
+## Use Kokkos directly: its module requires Open MPI 5, but FFTW MPI uses 4.1.6.
+KOKKOS_HOME ?= /apps/spack/anvil-cpu-2025/apps/kokkos/4.4.01-gcc-14.2.0-iwajlfx
+CC       = mpicc
+CXX      = mpicxx -std=c++17
+FC       = mpifort
+OPTIMIZE = -O2 -g -march=znver3 -fopenmp
+KOKKOS_CPPFLAGS = -I$(KOKKOS_HOME)/include
+GPU_LDFLAGS = -L$(KOKKOS_HOME)/lib64 -Wl,-rpath,$(KOKKOS_HOME)/lib64
+KOKKOS_LIBS = -lkokkoscontainers -lkokkoscore -ldl
+FFTW_INCL= -I$(FFTW_HOME)/include
+FFTW_LIBS= -L$(FFTW_HOME)/lib -Wl,-rpath,$(FFTW_HOME)/lib
+HDF5INCL = -I$(HDF5_HOME)/include -DH5_USE_16_API
+HDF5LIB  = -L$(HDF5_HOME)/lib -Wl,-rpath,$(HDF5_HOME)/lib -lhdf5 -lz
+MPICHLIB =
+endif
+
+
+#----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Frontera")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++17

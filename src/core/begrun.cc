@@ -468,7 +468,7 @@ void begrun(void)
 #if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) && defined(SINGLE_STAR_FB_WINDS)
       All.Cell_Spawn_Mass_ratio_MS = all.Cell_Spawn_Mass_ratio_MS;
 #endif
-#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z
       All.Sink_spawn_injectionradius = all.Sink_spawn_injectionradius;
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
@@ -2946,10 +2946,12 @@ void read_parameter_file(char *fname)
 #endif
 #endif /* MAGNETIC */
 
-#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+#if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z) || defined(CHO_JET)
       strcpy(tag[nt], "Sink_spawn_injection_radius");
       addr[nt] = &All.Sink_spawn_injectionradius;
       id[nt++] = REAL;
+#endif
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR_Z
 
       strcpy(tag[nt], "Sink_spawn_poloidal_B");
       addr[nt] = &All.B_spawn_pol;
@@ -2957,6 +2959,10 @@ void read_parameter_file(char *fname)
 
       strcpy(tag[nt], "Sink_spawn_toroidal_B");
       addr[nt] = &All.B_spawn_tor;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "Sink_spawn_z_B");
+      addr[nt] = &All.B_spawn_z;
       id[nt++] = REAL;
 #endif
 #ifdef SINK_WIND_SPAWN_SET_JET_PRECESSION
@@ -2967,6 +2973,11 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "Sink_jet_precession_period");
       addr[nt] = &All.Sink_jet_precess_period;
       id[nt++] = REAL;
+#endif
+#ifdef SINK_SPIN_IN_PARAMS
+      strcpy(tag[nt],"Sink_spin");
+      addr[nt]=&All.Sink_spin;
+      id[nt++]=REAL;
 #endif
 
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
