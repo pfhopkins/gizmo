@@ -7,4 +7,10 @@
 #if defined(ADAPTIVE_GRAVSOFT_FORALL) && ((ADAPTIVE_GRAVSOFT_FORALL) & 16)
 #error "KETJU_REGULARIZATION needs a fixed softening of the stars: use ADAPTIVE_GRAVSOFT_FORALL without bit 16 (Type 4)"
 #endif
+#if defined(HERMITE_INTEGRATION) && ((HERMITE_INTEGRATION) & 16)
+#error "KETJU_REGULARIZATION integrates the stars of a region with MSTAR: use HERMITE_INTEGRATION without bit 16 (Type 4)"
+#endif
+#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+#error "KETJU_REGULARIZATION integrates the stars of a region on one physical clock: not compatible with USE_TIMESTEP_DILATION_FOR_ZOOMS"
+#endif
 #endif

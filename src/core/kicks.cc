@@ -102,12 +102,18 @@ void do_first_halfstep_kick(void)
         myfree(cbe_dt); myfree(cbe_active);
     }
 #endif
+#ifdef KETJU_REGULARIZATION
+    ketju_run_integration(); /* the regions found in this step's search, from the velocities just kicked */
+#endif
     gpu_particles_arena_invalidate(); /* host Vel/Entropy kicked; arena stale */
 }
 
 void do_second_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
+#ifdef KETJU_REGULARIZATION
+    ketju_set_end_velocities(); /* members whose step ends: the end velocity of MSTAR replaces the chord velocity they drifted with */
+#endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,

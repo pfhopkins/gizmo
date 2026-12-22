@@ -52,6 +52,7 @@ void ketju_init_particle(int i)
     P[i].KetjuChainID = 0;
     P[i].KetjuOpenRadius = 0;
     P[i].KetjuIntegrated = 0;
+    P[i].KetjuFinalVel = {};
 }
 
 #endif
