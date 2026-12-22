@@ -362,6 +362,10 @@ extern struct gas_cell_data
 #if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)
     MyFloat HII;  /*!< ionized hydrogen fraction (ionized H nuclei per H nucleus), saved by a chemistry library that tracks it as a species (with RT_CHEM_PHOTOION the radiation module declares it) */
 #endif
+#ifdef SGCHEM_ACTS_ON_GAS
+    MyFloat TracAbund[SGCHEM_NUM_TRACKED_SPECIES]; /*!< SGChem species H2, H+, CO per hydrogen nucleus (cooling/sgchem/sgchem_consts.h) */
+    MyFloat Dust_Temperature;  /*!< dust temperature of the last chemistry solve [K] */
+#endif
 #ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
     MyFloat u_anchor;  /*!< the internal energy Temperature was last computed at. The u->T read is
                             anchored: T(u) = Temperature + (Gamma-1)*mu*U_TO_TEMP*(u - u_anchor), so

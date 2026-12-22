@@ -1676,6 +1676,10 @@ void chimes_compute_depletions(double nH, double T, int thread_id);
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY > 0)
 void grackle_cache_species_state(int target);
 #endif
+#ifdef SGCHEM_ACTS_ON_GAS
+void sgchem_init(void);            /* cooling/sgchem/sgchem.cc */
+void sgchem_start_cell(int i);
+#endif
 void cooling_parent_routine(void);
 #ifdef NUCLEAR_NETWORK
 void nuclear_parent_routine(void);

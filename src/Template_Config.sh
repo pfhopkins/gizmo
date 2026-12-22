@@ -454,7 +454,7 @@
 #CHIMES_INITIALISE_IN_EQM       # initialise CHIMES abundances in equilibrium at the start of the simulation
 ## ----------------------------------------------------------------------------------------------------
 # ---- SGCHEM: alternative non-equilibrium network for H2, H+ and CO (optionally He+, He++, D+, HD) and the cooling of interstellar gas, a rewrite in C++ of the SGChem networks 5 and 17 (S. Glover; 17: S. Glover and U. Steinwandel).
-# ----   IN DEVELOPMENT: so far only library layers exist that nothing calls; with SGCHEM set, gas still cools with the default network. Origin, terms and papers to cite: cooling/sgchem/NOTICE
+# ----   IN DEVELOPMENT: network 5 cools the gas and follows its species, optically thin in a uniform far-UV field and cosmic-ray rate (parameters SGChemTablesPath, SGChemG0, SGChemCosmicRayIonRate, SGChemDustToGasRatio); not yet comoving, no shielding columns. Network 17 is a library only: with it, gas still cools with the default network. Origin, terms and papers to cite: cooling/sgchem/NOTICE
 ## ----------------------------------------------------------------------------------------------------
 #SGCHEM                         # top-level switch. Requires COOLING, METALS and CHEMISTRYNETWORK; carries the 10 element slots of COOL_METAL_LINES_BY_SPECIES, without its tables
 #CHEMISTRYNETWORK=5             # network: (5) H2, H+, CO; (17) also He+, He++, D+, HD. Requires SGCHEM

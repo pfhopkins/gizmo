@@ -79,6 +79,9 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../core/timestep_functions.h"
 KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_data *pp, struct gas_cell_data *cell);
 #include "../radiation/rt_functions.h"
+#ifdef SGCHEM_ACTS_ON_GAS
+#include "sgchem/sgchem_gas.h"
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
 #include "../radiation/rt_source_injection_loop_api.h"
 #endif
@@ -275,8 +278,9 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
    when they appear in call expressions within other KOKKOS_FUNCTION bodies in this TU.
    nvcc may issue advisory warning #20040 (consistent redeclaration) but this is harmless. */
 /* CHIMES and Grackle solve the cooling in host-only external libraries. Their builds cool on the host loop alone, and the
-   entry points that reach the library are compiled for the host only; every other build keeps them device-callable. */
-#if defined(CHIMES) || defined(COOL_GRACKLE)
+   entry points that reach the library are compiled for the host only; every other build keeps them device-callable. SGChem
+   joins them until its tables have a device copy and a device build has run it (cooling/sgchem/sgchem_gas.h). */
+#if defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM_ACTS_ON_GAS)
 #define COOLING_SOLVE_IN_HOST_LIBRARY
 #define COOLING_SOLVE_FUNCTION
 #else
@@ -2587,6 +2591,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     }
     if(ne_eval) {*ne_eval = cell[target].Ne;} /* the electron abundance grackle just solved, which CallGrackle saved; the caller stores what comes back here */
     return DMAX(u,All.MinEgySpec);
+#endif
+#ifdef SGCHEM_ACTS_ON_GAS
+    return sgchem_docooling(pp, cell, target, u_old, dt, ne_eval);
 #endif
 
 #ifdef CHIMES

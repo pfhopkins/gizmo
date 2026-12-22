@@ -186,7 +186,9 @@ void begrun(void)
 
 #ifdef COOLING
   InitCool();
-#ifdef SGCHEM
+#ifdef SGCHEM_ACTS_ON_GAS
+  sgchem_init();
+#elif defined(SGCHEM)
   if(ThisTask == 0) {printf("SGCHEM: chemistry network %d is compiled in but does not act yet: gas cools with the default network\n", CHEMISTRYNETWORK);}
 #endif
 #endif
@@ -875,6 +877,8 @@ void begrun(void)
 #endif
 #elif defined(COOL_GRACKLE)
             grackle_cache_species_state(ig);
+#elif defined(SGCHEM_ACTS_ON_GAS)
+            sgchem_start_cell(ig);
 #endif
         }
     }
@@ -2446,6 +2450,21 @@ void read_parameter_file(char *fname)
         id[nt++] = STRING;
 #endif
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        strcpy(tag[nt], "SGChemTablesPath");
+        addr[nt] = All.SGChemTablesPath;
+        strcap[nt] = sizeof(All.SGChemTablesPath);
+        id[nt++] = STRING;
+        strcpy(tag[nt], "SGChemG0");
+        addr[nt] = &All.SGChemG0;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "SGChemCosmicRayIonRate");
+        addr[nt] = &All.SGChemCosmicRayIonRate;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "SGChemDustToGasRatio");
+        addr[nt] = &All.SGChemDustToGasRatio;
+        id[nt++] = REAL;
+#endif
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         strcpy(tag[nt], "StellarTablesFile");
         addr[nt] = All.StellarTablesFile;
