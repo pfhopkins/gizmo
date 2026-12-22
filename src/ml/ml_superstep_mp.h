@@ -236,7 +236,8 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
                                              int n_sub, bool beta_enabled, double beta_cool,
                                              double u_irr, double u_min,
                                              double &u1_out, double &du_cool_signed_out,
-                                             double q_pdv = 0.0)
+                                             double q_pdv = 0.0,
+                                             const double du_pdv_arr[] = nullptr)
 {
     /* Reject non-finite raw inputs strictly BEFORE applying All.MinEgySpec floor! */
     if(!std::isfinite(u0_raw) || !std::isfinite(dt) || !std::isfinite(lam_hydro) ||
@@ -254,8 +255,10 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
     if(!std::isfinite(half_exp)) {return false;}
 
     for(int m = 0; m < n_sub; m++) {
+        const double du_pdv_m = du_pdv_arr ? du_pdv_arr[m] : (q_pdv * dtm);
+        if(!std::isfinite(du_pdv_m)) {return false;}
         /* 1. First half-step adiabatic/hydro pdV work */
-        const double u_half_raw = u * half_exp + 0.5 * q_pdv * dtm;
+        const double u_half_raw = u * half_exp + 0.5 * du_pdv_m;
         if(!std::isfinite(u_half_raw)) {return false;}
         const double u_half = (u_half_raw > u_min) ? u_half_raw : u_min;
 
@@ -278,7 +281,7 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
         }
 
         /* 3. Second half-step adiabatic/hydro pdV work */
-        const double u_next_raw = u_cool * half_exp + 0.5 * q_pdv * dtm;
+        const double u_next_raw = u_cool * half_exp + 0.5 * du_pdv_m;
         if(!std::isfinite(u_next_raw)) {return false;}
         u = (u_next_raw > u_min) ? u_next_raw : u_min;
     }
