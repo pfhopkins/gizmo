@@ -1729,6 +1729,7 @@ static bool ml_ss_rk4_learned_3d_dev(const MlSsMonopoleSpline &sp, const MlSsPot
            isfinite(v1[0]) && isfinite(v1[1]) && isfinite(v1[2]);
 }
 
+#endif /* !GIZMO_ML_STANDALONE_TEST */
 KOKKOS_INLINE_FUNCTION
 static double ml_ss_ref_omega_dev(const MlSsMonopoleSpline &sp, double a_eff)
 {
@@ -1740,6 +1741,7 @@ static double ml_ss_ref_omega_dev(const MlSsMonopoleSpline &sp, double a_eff)
     const double dp_pos = (dp_ref > 1.0e-30) ? dp_ref : 1.0e-30;
     return sqrt(dp_pos / (a_eff > 1.0e-30 ? a_eff : 1.0e-30));
 }
+#ifndef GIZMO_ML_STANDALONE_TEST
 
 void ml_ss_launch_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
@@ -2142,6 +2144,7 @@ void ml_ss_launch_torus_probe_kernel(
         });
 }
 
+#endif /* !GIZMO_ML_STANDALONE_TEST */
 /* Single-Source-of-Truth orbit-averaged 3D element extractor (used identically in secular probe
  * training AND neural proposal inference so (a_eff, e_eff, E_mono) is 100% phase-invariant!). */
 KOKKOS_INLINE_FUNCTION
@@ -2217,6 +2220,7 @@ static bool ml_ss_orbit_elements_3d_dev(const MlSsMonopoleSpline &sp, const MlSs
     e_eff_out = e_eff;
     return true;
 }
+#ifndef GIZMO_ML_STANDALONE_TEST
 
 /* 3. GPU Stratified 4-Orbit Yoshida-4 Probe Generator in LEARNED 3D Potential (`Phi_mono + ss_pot_3d`)
  *    for Engine 1 `ss_secular_3d` Training (ZERO hardcoded analytic formulas!) */
@@ -2406,7 +2410,6 @@ void ml_ss_launch_secular_probe_kernel(
         });
 }
 
-#ifndef GIZMO_ML_STANDALONE_TEST
 /* 4b-iii. Exact Interior-Only Self-Gravity Potential Kernel (v14 §2.4, P0-2 & P0-3):
  * Computes w_i = 0.5 * G * sum_{j != i, j in I} m_j * phi_pair(|x_i - x_j|, h_i, h_j, t_i, t_j)
  * using GIZMO's exact gravitational softening & pair-symmetrization rule STRICTLY over interior I! */
@@ -3062,6 +3065,7 @@ void ml_ss_launch_neural_gas_propose_kernel(
         });
 }
 
+#ifndef GIZMO_ML_STANDALONE_TEST
 /* 4. Mode 1 O(1) Companion-Pinned 3D Neural Super-Stepper GPU Inference Kernel */
 void ml_ss_launch_neural_propose_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
