@@ -9645,8 +9645,6 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     double glob_t2_h_ext = g_ss_ctx.open_h_ext_max;
     double glob_t2_gam_h = g_ss_ctx.open_gamma_h_ext;
     double glob_t2_vshk  = g_ss_ctx.open_v_shock_cap;
-    bool   ext_divv_cert_t2 = true;
-    int    max_drifts_t2 = 0;
     double r_iso_t2_diag = 0.0;
     if(g_ss_ctx.window_has_gas) {
         double loc_g4[4] = {g_ss_ctx.open_h_ext_max, g_ss_ctx.open_gamma_h_ext,
@@ -9694,8 +9692,6 @@ void ml_superstep_after_gravity_before_closing_kick(void)
          * plus the hard sync-drift cap ML_SS_MAX_GAS_WINDOW_SYNCS, while Pre-Drift Tier-1 certifies
          * the exact post-find_timesteps() future schedule [t_k, ti_next] and [t_k, open_ti_end]! */
         (void)glob_next2; (void)glob_ext_gas_act_wake;
-        ext_divv_cert_t2 = true;
-        max_drifts_t2 = 1;
         const double dt_el_t2 = std::max(0.0, (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval);
         const double h_core_el_cap_t2 = std::min(
             (double)All.MaxKernelRadius,
