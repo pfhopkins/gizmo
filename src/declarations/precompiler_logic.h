@@ -50,6 +50,9 @@
 #if defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
 #error "GENERAL_RELATIVITY does not work with the SPH solvers"
 #endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+#error "GENERAL_RELATIVITY cannot be combined with HYDRO_EXPLICIT_SWEPT_VOLUME (GR already owns DtVolume and metric volume evolution)"
+#endif
 #ifndef GR_METRIC
 #define GR_METRIC (1)                 /* default: Kerr (Schwarzschild for GR_Spin=0) */
 #endif

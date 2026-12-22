@@ -695,7 +695,7 @@ void hydro_accumulate_neighbor(
         sv_in.Volume_Target_j   = (double)CellP[j].Volume_Target;
         sv_in.dgcl_reg_alpha    = (double)(HYDRO_DGCL_REG_ALPHA);
 #endif
-        sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM;
+        sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM && !Riemann_out.S_M_is_unsigned_wavespeed;
         const hydro_swept_volume_pair_out sv_out = hydro_compute_swept_volume_pair(sv_in);
         const double wt_face_sum = sv_out.dt_volume_rate_i;
         out.dVolume += sv_out.dvolume_i;
@@ -815,7 +815,7 @@ void hydro_accumulate_neighbor(
             sv_in.Volume_Target_j   = (double)CellP[j].Volume_Target;
             sv_in.dgcl_reg_alpha    = (double)(HYDRO_DGCL_REG_ALPHA);
 #endif
-            sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM;
+            sv_in.include_mfm_sm    = HYDRO_SWEPT_VOLUME_INCLUDE_MFM_SM && !Riemann_out.S_M_is_unsigned_wavespeed;
             const hydro_swept_volume_pair_out sv_out = hydro_compute_swept_volume_pair(sv_in);
             HYDRO_ATOMIC_ADD(&CellP[j].dVolume, (MyDouble)sv_out.dvolume_j_crossbin);
         }

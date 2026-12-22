@@ -154,6 +154,66 @@ void face_closure_projection_calc(void)
         if(P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Density > 0) { n_eligible++; }
     }
 
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    std::vector<double> warm_phi((size_t)3 * (size_t)DMAX(N_gas, 1), 0.0);
+    std::vector<double> warm_lam((size_t)9 * (size_t)DMAX(N_gas, 1), 0.0);
+    for(int i = 0; i < N_gas; i++) {
+        if(P[i].Type == 0) {
+            for(int k = 0; k < 3; k++) {
+                const double pv = CellP[i].FaceClosurePhi[k];
+                warm_phi[3 * i + k] = isfinite(pv) ? pv : 0.0;
+            }
+            for(int ka = 0; ka < 3; ka++)
+                for(int kb = 0; kb < 3; kb++) {
+                    const double lv = CellP[i].FaceClosureLambda[ka][kb];
+                    warm_lam[9 * i + 3 * ka + kb] = isfinite(lv) ? lv : 0.0;
+                }
+        }
+    }
+#endif
+
+    auto fc_check_finite_rows = [](const std::vector<double> &buf, const int *r_ptr, int nr, int stride) -> bool {
+        int loc_ok = 1;
+        for(int aa = 0; aa < nr; aa++) {
+            const int i = r_ptr[aa];
+            for(int q = 0; q < stride; q++) {
+                if(!isfinite(buf[(size_t)stride * (size_t)i + (size_t)q])) {
+                    loc_ok = 0;
+                    break;
+                }
+            }
+            if(!loc_ok) break;
+        }
+        int glob_ok = loc_ok;
+        if(NTask > 1) {
+            MPI_Allreduce(&loc_ok, &glob_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        }
+        return (glob_ok != 0);
+    };
+
+    /* Pin the corridor CSR and ghost-pool epoch for the entire solve: if any mid-solve
+     * corridor refresh takes its fail-closed rebuild + republish path (reallocating
+     * offsets/neighbors or re-indexing ghost slots), abort this attempt immediately
+     * without dereferencing stale CSR/ghost arrays and restart once on the fresh graph. */
+    for(int attempt = 0; attempt < 2; attempt++) {
+    if(attempt > 0) {
+        gizmo_hydro_corridor_refresh_ghost_values("pre_face_closure_retry");
+    }
+    const unsigned long long pool_epoch0  = gizmo_hydro_corridor_pool_epoch();
+    const unsigned long long ghost_epoch0 = ghost_provenance_epoch();
+    auto fc_refresh_checked = [&](const char *stage, const struct ghost_compact_record *rec) -> bool {
+        if(NTask <= 1) return true;
+        if(rec != NULL) {
+            gizmo_hydro_corridor_refresh_ghost_values_compact(stage, rec);
+        } else {
+            gizmo_hydro_corridor_refresh_ghost_values(stage);
+        }
+        /* Both epochs mutate only inside collective calls across MPI_COMM_WORLD,
+         * so all ranks agree without an extra collective on the fast path. */
+        return (gizmo_hydro_corridor_pool_epoch() == pool_epoch0
+                && ghost_provenance_epoch() == ghost_epoch0);
+    };
+
     const int *rows = NULL;
     int n_rows = 0;
     const int64_t *offsets = NULL;
@@ -187,29 +247,13 @@ void face_closure_projection_calc(void)
 #endif
     std::vector<double> R0((size_t)3 * (size_t)DMAX(N_gas, 1), 0.0);
     std::vector<double> D((size_t)DMAX(N_gas, 1), 0.0);
-#ifdef HYDRO_DUAL_MOMENT_CLOSURE
-    std::vector<double> warm_phi((size_t)3 * (size_t)DMAX(N_gas, 1), 0.0);
-    std::vector<double> warm_lam((size_t)9 * (size_t)DMAX(N_gas, 1), 0.0);
-#endif
+    bool need_retry = false;
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type == 0) {
-#ifdef HYDRO_DUAL_MOMENT_CLOSURE
-            if(i < N_gas) {
-                for(int k = 0; k < 3; k++) {
-                    const double pv = CellP[i].FaceClosurePhi[k];
-                    warm_phi[3 * i + k] = isfinite(pv) ? pv : 0.0;
-                }
-                for(int ka = 0; ka < 3; ka++)
-                    for(int kb = 0; kb < 3; kb++) {
-                        const double lv = CellP[i].FaceClosureLambda[ka][kb];
-                        warm_lam[9 * i + 3 * ka + kb] = isfinite(lv) ? lv : 0.0;
-                    }
-            }
-#endif
             CellP[i].FaceClosurePhi[0] = 0.0;
             CellP[i].FaceClosurePhi[1] = 0.0;
             CellP[i].FaceClosurePhi[2] = 0.0;
@@ -293,10 +337,17 @@ void face_closure_projection_calc(void)
     }
 
 #ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    const char *fc_mode_label = "exact_cg";
+#ifdef HYDRO_DUAL_MOMENT_LOCAL_ONLY
+    if(All.NumCurrentTiStep > 2) { fc_mode_label = "approx_jacobi"; }
+#elif defined(HYDRO_FACE_CLOSURE_FAST_CAP)
+    if(All.NumCurrentTiStep > 2) { fc_mode_label = "approx_fast_cap"; }
+#endif
     /* =========================================================================
      * STEP 1: Preconditioned Conjugate Gradient Hodge projection for 0th-order
      *         face closure: L * phi = R0 (default squared-norm tol 1e-9,
-     *         relative residual <= 3.2e-5; or local damped Jacobi under =2).
+     *         relative residual <= 3.2e-5; or approximate fixed-sweep damped
+     *         Jacobi under =2 after startup steps).
      * ========================================================================= */
     {
         // Warm-start phi_acc from previous step's FaceClosurePhi!
@@ -307,12 +358,11 @@ void face_closure_projection_calc(void)
         }
 #ifdef HYDRO_DUAL_MOMENT_LOCAL_ONLY
         if(All.NumCurrentTiStep > 2) {
+            /* Approximate fixed-sweep damped Jacobi (not driven to a residual tolerance). */
             const int n_hops0 = (HYDRO_FACE_CLOSURE_HOPS);
             const double omega0 = 0.72;
             for(int hop = 0; hop < n_hops0; hop++) {
-                if(NTask > 1) {
-                    gizmo_hydro_corridor_refresh_ghost_values_compact("fc_loc0_hop", &fc_rec_phi);
-                }
+                if(!fc_refresh_checked("fc_loc0_hop", &fc_rec_phi)) { need_retry = true; break; }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -337,20 +387,25 @@ void face_closure_projection_calc(void)
                     phi_acc[3 * i + 1] = py + inv_d * ry;
                     phi_acc[3 * i + 2] = pz + inv_d * rz;
                 }
+                if(!fc_check_finite_rows(phi_acc, rows, n_rows, 3)) {
+                    if(ThisTask == 0) {
+                        printf("FACE_CLOSURE ERROR: non-finite Phi in approximate Jacobi step=%d hop=%d\n",
+                               (int)All.NumCurrentTiStep, hop);
+                        fflush(stdout);
+                    }
+                    endrun(90002903);
+                }
                 for(int aa = 0; aa < n_rows; aa++) {
                     const int i = rows[aa];
                     for(int k = 0; k < 3; k++) CellP[i].FaceClosurePhi[k] = phi_acc[3 * i + k];
                 }
             }
-            if(NTask > 1) {
-                gizmo_hydro_corridor_refresh_ghost_values_compact("fc_loc0_done", &fc_rec_phi);
-            }
+            if(!need_retry && !fc_refresh_checked("fc_loc0_done", &fc_rec_phi)) { need_retry = true; }
         } else
 #endif
         {
-        if(NTask > 1) {
-            gizmo_hydro_corridor_refresh_ghost_values_compact("fc_cg0_warm", &fc_rec_phi);
-        }
+        if(!fc_refresh_checked("fc_cg0_warm", &fc_rec_phi)) { need_retry = true; }
+        if(!need_retry) {
         std::vector<double> r_cg = R0;
         double r0_norm2_loc = 0.0;
 #ifdef _OPENMP
@@ -380,13 +435,15 @@ void face_closure_projection_calc(void)
         double r0_norm2_glob = 0.0;
         MPI_Allreduce(&r0_norm2_loc, &r0_norm2_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 #ifdef HYDRO_FACE_CLOSURE_FAST_CAP
+        const bool cg0_exact_required = (All.NumCurrentTiStep <= 2);
         const int cap0_scale = IMAX(18, (int)((HYDRO_FACE_CLOSURE_FAST_CAP) * 2 / 3));
-        const int max_cg0 = (All.NumCurrentTiStep <= 2) ? 60 : cap0_scale;
+        const int max_cg0 = cg0_exact_required ? IMAX(200, 4 * cap0_scale) : cap0_scale;
         const double cg0_tol = 1e-8 * r0_norm2_glob;
 #else
+        const bool cg0_exact_required = true;
         const double n_lin0 = pow(DMAX((double)All.TotN_gas, 1.0), 1.0 / (double)NUMDIMS);
         const int cap0_scale = (int)DMAX(24.0, 0.75 * n_lin0);
-        const int max_cg0 = (All.NumCurrentTiStep <= 2) ? IMAX(80, 2 * cap0_scale) : cap0_scale;
+        const int max_cg0 = IMAX(200, 4 * cap0_scale);
         const double cg0_tol = 1e-9 * r0_norm2_glob; // squared-norm tol -> relative residual <= 3.2e-5!
 #endif
         const double pAp0_floor = 1e-32 * DMAX(r0_norm2_glob, 1e-300);
@@ -409,10 +466,11 @@ void face_closure_projection_calc(void)
         double rz_glob = 0.0;
         MPI_Allreduce(&rz_loc, &rz_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
-        for(int it = 0; it < max_cg0 && rz_glob > cg0_tol; it++) {
-            if(NTask > 1) {
-                gizmo_hydro_corridor_refresh_ghost_values_compact("fc_cg0_p", &fc_rec_phi);
-            }
+        bool cg0_converged = isfinite(rz_glob) && (rz_glob <= cg0_tol);
+        bool cg0_breakdown = !isfinite(rz_glob) || !isfinite(r0_norm2_glob);
+        int cg0_iters = 0;
+        for(int it = 0; it < max_cg0 && !cg0_converged && !cg0_breakdown; it++) {
+            if(!fc_refresh_checked("fc_cg0_p", &fc_rec_phi)) { need_retry = true; break; }
             double pAp_loc = 0.0;
 #ifdef _OPENMP
 #pragma omp parallel for reduction(+:pAp_loc) schedule(static)
@@ -438,8 +496,9 @@ void face_closure_projection_calc(void)
             }
             double pAp_glob = 0.0;
             MPI_Allreduce(&pAp_loc, &pAp_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-            if(pAp_glob <= pAp0_floor) break;
+            if(!isfinite(pAp_glob) || pAp_glob <= pAp0_floor) { cg0_breakdown = true; break; }
             const double alpha = rz_glob / pAp_glob;
+            if(!isfinite(alpha)) { cg0_breakdown = true; break; }
             double rz_new_loc = 0.0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -464,8 +523,11 @@ void face_closure_projection_calc(void)
             }
             double rz_new_glob = 0.0;
             MPI_Allreduce(&rz_new_loc, &rz_new_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-            if(rz_new_glob <= cg0_tol) { rz_glob = rz_new_glob; break; }
+            cg0_iters = it + 1;
+            if(!isfinite(rz_new_glob)) { cg0_breakdown = true; break; }
+            if(rz_new_glob <= cg0_tol) { rz_glob = rz_new_glob; cg0_converged = true; break; }
             const double beta = rz_new_glob / rz_glob;
+            if(!isfinite(beta)) { cg0_breakdown = true; break; }
             for(int aa = 0; aa < n_rows; aa++) {
                 const int i = rows[aa];
                 for(int k = 0; k < 3; k++) {
@@ -475,14 +537,41 @@ void face_closure_projection_calc(void)
             }
             rz_glob = rz_new_glob;
         }
-        for(int aa = 0; aa < n_rows; aa++) {
-            const int i = rows[aa];
-            for(int k = 0; k < 3; k++) CellP[i].FaceClosurePhi[k] = phi_acc[3 * i + k];
+        if(!need_retry) {
+            const bool phi_finite = fc_check_finite_rows(phi_acc, rows, n_rows, 3);
+            if(!phi_finite || (cg0_exact_required && (cg0_breakdown || !cg0_converged))) {
+                if(ThisTask == 0) {
+                    printf("FACE_CLOSURE ERROR: 0th-moment CG failed at step=%d (iters=%d/%d finite=%d breakdown=%d converged=%d rz=%.3e tol=%.3e r0=%.3e)\n",
+                           (int)All.NumCurrentTiStep, cg0_iters, max_cg0, (int)phi_finite, (int)cg0_breakdown,
+                           (int)cg0_converged, rz_glob, cg0_tol, r0_norm2_glob);
+                    fflush(stdout);
+                }
+                endrun(90002901);
+            }
+            for(int aa = 0; aa < n_rows; aa++) {
+                const int i = rows[aa];
+                for(int k = 0; k < 3; k++) CellP[i].FaceClosurePhi[k] = phi_acc[3 * i + k];
+            }
+            if(!fc_refresh_checked("fc_cg0_done", &fc_rec_phi)) { need_retry = true; }
         }
-        if(NTask > 1) {
-            gizmo_hydro_corridor_refresh_ghost_values_compact("fc_cg0_done", &fc_rec_phi);
         }
         }
+    }
+    if(need_retry) {
+        if(!reuse_all) { gpu_ngb_list_free(&private_dev); free_neighbor_list(&private_list); }
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0) {
+                for(int k = 0; k < 3; k++) CellP[i].FaceClosurePhi[k] = warm_phi[3 * i + k];
+                for(int ka = 0; ka < 3; ka++)
+                    for(int kb = 0; kb < 3; kb++)
+                        CellP[i].FaceClosureLambda[ka][kb] = warm_lam[9 * i + 3 * ka + kb];
+            }
+        }
+        if(attempt == 1) {
+            if(ThisTask == 0) { printf("FACE_CLOSURE ERROR: corridor ghost pool epoch changed repeatedly during Step 1\n"); fflush(stdout); }
+            endrun(90002904);
+        }
+        continue;
     }
 
     /* =========================================================================
@@ -646,9 +735,8 @@ void face_closure_projection_calc(void)
                 for(int kb = 0; kb < 3; kb++)
                     CellP[i].FaceClosureLambda[ka][kb] = lam_acc[9 * i + 3 * ka + kb];
         }
-        if(NTask > 1) {
-            gizmo_hydro_corridor_refresh_ghost_values_compact("fc_cg1_warm", &fc_rec_lam);
-        }
+        if(!fc_refresh_checked("fc_cg1_warm", &fc_rec_lam)) { need_retry = true; }
+        if(!need_retry) {
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -753,12 +841,11 @@ void face_closure_projection_calc(void)
 
 #ifdef HYDRO_DUAL_MOMENT_LOCAL_ONLY
         if(All.NumCurrentTiStep > 2) {
+            /* Approximate fixed-sweep damped block-Jacobi (not driven to a residual tolerance). */
             const int n_hops1 = (HYDRO_FACE_CLOSURE_HOPS);
             const double omega1 = 0.50;
             for(int hop = 0; hop < n_hops1; hop++) {
-                if(hop > 0 && NTask > 1) {
-                    gizmo_hydro_corridor_refresh_ghost_values_compact("fc_loc1_hop", &fc_rec_lam);
-                }
+                if(hop > 0 && !fc_refresh_checked("fc_loc1_hop", &fc_rec_lam)) { need_retry = true; break; }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -792,6 +879,14 @@ void face_closure_projection_calc(void)
                         }
                     }
                 }
+                if(!fc_check_finite_rows(lam_acc, rows, n_rows, 9)) {
+                    if(ThisTask == 0) {
+                        printf("FACE_CLOSURE ERROR: non-finite Lambda in approximate Jacobi step=%d hop=%d\n",
+                               (int)All.NumCurrentTiStep, hop);
+                        fflush(stdout);
+                    }
+                    endrun(90002903);
+                }
                 for(int aa = 0; aa < n_rows; aa++) {
                     const int i = rows[aa];
                     for(int ka = 0; ka < 3; ka++)
@@ -799,9 +894,7 @@ void face_closure_projection_calc(void)
                             CellP[i].FaceClosureLambda[ka][kb] = lam_acc[9 * i + 3 * ka + kb];
                 }
             }
-            if(NTask > 1) {
-                gizmo_hydro_corridor_refresh_ghost_values("post_dual_moment_closure");
-            }
+            if(!need_retry && !fc_refresh_checked("post_dual_moment_closure", NULL)) { need_retry = true; }
         } else
 #endif
         {
@@ -835,8 +928,10 @@ void face_closure_projection_calc(void)
         MPI_Allreduce(r1_init_loc, r1_init_glob, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         double cg1_tol[3], pAp1_floor[3];
 #ifdef HYDRO_FACE_CLOSURE_FAST_CAP
+        const bool cg1_exact_required = (All.NumCurrentTiStep <= 2);
         for(int kb = 0; kb < 3; kb++) cg1_tol[kb] = 1e-6 * r1_init_glob[kb];
 #else
+        const bool cg1_exact_required = true;
         for(int kb = 0; kb < 3; kb++) cg1_tol[kb] = 1e-7 * r1_init_glob[kb]; // squared-norm tol -> relative residual <= 3.2e-4!
 #endif
         for(int kb = 0; kb < 3; kb++) pAp1_floor[kb] = 1e-32 * DMAX(r1_init_glob[kb], 1e-300);
@@ -858,17 +953,27 @@ void face_closure_projection_calc(void)
         MPI_Allreduce(rz_loc, rz_glob, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
 #ifdef HYDRO_FACE_CLOSURE_FAST_CAP
-        const int max_cg1 = (All.NumCurrentTiStep <= 2) ? 120 : (int)(HYDRO_FACE_CLOSURE_FAST_CAP);
+        const int max_cg1 = cg1_exact_required ? IMAX(300, 4 * (int)(HYDRO_FACE_CLOSURE_FAST_CAP)) : (int)(HYDRO_FACE_CLOSURE_FAST_CAP);
 #else
         const double n_lin1 = pow(DMAX((double)All.TotN_gas, 1.0), 1.0 / (double)NUMDIMS);
         const int cap1_scale = (int)DMAX(32.0, 1.25 * n_lin1);
-        const int max_cg1 = (All.NumCurrentTiStep <= 2) ? IMAX(140, 2 * cap1_scale) : cap1_scale;
+        const int max_cg1 = IMAX(300, 4 * cap1_scale);
 #endif
-        for(int it = 0; it < max_cg1; it++) {
-            if(rz_glob[0] <= cg1_tol[0] && rz_glob[1] <= cg1_tol[1] && rz_glob[2] <= cg1_tol[2]) break;
-            if(NTask > 1) {
-                gizmo_hydro_corridor_refresh_ghost_values_compact("fc_cg1_p", &fc_rec_lam);
+        bool col_converged[3] = {false, false, false};
+        bool col_breakdown[3] = {false, false, false};
+        for(int kb = 0; kb < 3; kb++) {
+            if(!isfinite(r1_init_glob[kb]) || !isfinite(rz_glob[kb])) {
+                col_breakdown[kb] = true;
+            } else if(rz_glob[kb] <= cg1_tol[kb]) {
+                col_converged[kb] = true;
             }
+        }
+        int cg1_iters = 0;
+        for(int it = 0; it < max_cg1; it++) {
+            if((col_converged[0] || col_breakdown[0])
+               && (col_converged[1] || col_breakdown[1])
+               && (col_converged[2] || col_breakdown[2])) break;
+            if(!fc_refresh_checked("fc_cg1_p", &fc_rec_lam)) { need_retry = true; break; }
             double pAp_loc[3] = {0, 0, 0}, pAp_glob[3] = {0, 0, 0};
             double pAp0 = 0, pAp1 = 0, pAp2 = 0;
 #ifdef _OPENMP
@@ -903,12 +1008,30 @@ void face_closure_projection_calc(void)
             pAp_loc[0] = pAp0; pAp_loc[1] = pAp1; pAp_loc[2] = pAp2;
             MPI_Allreduce(pAp_loc, pAp_glob, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
+            bool col_active[3] = {false, false, false};
+            double alpha_col[3] = {0.0, 0.0, 0.0};
+            for(int kb = 0; kb < 3; kb++) {
+                if(col_converged[kb] || col_breakdown[kb]) continue;
+                if(!isfinite(pAp_glob[kb]) || pAp_glob[kb] <= pAp1_floor[kb]) {
+                    col_breakdown[kb] = true;
+                    continue;
+                }
+                const double a = rz_glob[kb] / pAp_glob[kb];
+                if(!isfinite(a)) {
+                    col_breakdown[kb] = true;
+                    continue;
+                }
+                alpha_col[kb] = a;
+                col_active[kb] = true;
+            }
+            if(!col_active[0] && !col_active[1] && !col_active[2]) break;
+
             double rz_new_loc[3] = {0, 0, 0}, rz_new_glob[3] = {0, 0, 0};
             for(int aa = 0; aa < n_rows; aa++) {
                 const int i = rows[aa];
                 for(int kb = 0; kb < 3; kb++) {
-                    if(rz_glob[kb] <= cg1_tol[kb] || pAp_glob[kb] <= pAp1_floor[kb]) continue;
-                    const double alpha = rz_glob[kb] / pAp_glob[kb];
+                    if(!col_active[kb]) continue;
+                    const double alpha = alpha_col[kb];
                     double rv[3];
                     for(int ka = 0; ka < 3; ka++) {
                         const int idx9 = 9 * i + 3 * ka + kb;
@@ -925,45 +1048,96 @@ void face_closure_projection_calc(void)
                 }
             }
             MPI_Allreduce(rz_new_loc, rz_new_glob, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            cg1_iters = it + 1;
+
+            double beta_col[3] = {0.0, 0.0, 0.0};
+            bool col_continue[3] = {false, false, false};
+            for(int kb = 0; kb < 3; kb++) {
+                if(!col_active[kb]) continue;
+                if(!isfinite(rz_new_glob[kb])) {
+                    col_breakdown[kb] = true;
+                    continue;
+                }
+                if(rz_new_glob[kb] <= cg1_tol[kb]) {
+                    rz_glob[kb] = rz_new_glob[kb];
+                    col_converged[kb] = true;
+                    continue;
+                }
+                const double b = rz_new_glob[kb] / rz_glob[kb];
+                if(!isfinite(b)) {
+                    col_breakdown[kb] = true;
+                    continue;
+                }
+                beta_col[kb] = b;
+                col_continue[kb] = true;
+                rz_glob[kb] = rz_new_glob[kb];
+            }
 
             for(int aa = 0; aa < n_rows; aa++) {
                 const int i = rows[aa];
                 for(int kb = 0; kb < 3; kb++) {
-                    if(rz_glob[kb] <= cg1_tol[kb] || pAp_glob[kb] <= pAp1_floor[kb]) {
+                    if(!col_continue[kb]) {
                         for(int ka = 0; ka < 3; ka++) CellP[i].FaceClosureLambda[ka][kb] = 0.0;
-                        rz_glob[kb] = 0.0;
-                        continue;
-                    }
-                    const double beta = rz_new_glob[kb] / rz_glob[kb];
-                    for(int ka = 0; ka < 3; ka++) {
-                        CellP[i].FaceClosureLambda[ka][kb] = Z1[9 * i + 3 * ka + kb] + beta * CellP[i].FaceClosureLambda[ka][kb];
+                    } else {
+                        const double beta = beta_col[kb];
+                        for(int ka = 0; ka < 3; ka++) {
+                            CellP[i].FaceClosureLambda[ka][kb] = Z1[9 * i + 3 * ka + kb] + beta * CellP[i].FaceClosureLambda[ka][kb];
+                        }
                     }
                 }
             }
-            for(int kb = 0; kb < 3; kb++) {
-                if(rz_glob[kb] > 0.0) rz_glob[kb] = rz_new_glob[kb];
-            }
         }
 
-        for(int aa = 0; aa < n_rows; aa++) {
-            const int i = rows[aa];
-            for(int ka = 0; ka < 3; ka++)
-                for(int kb = 0; kb < 3; kb++)
-                    CellP[i].FaceClosureLambda[ka][kb] = lam_acc[9 * i + 3 * ka + kb];
+        if(!need_retry) {
+            const bool lam_finite = fc_check_finite_rows(lam_acc, rows, n_rows, 9);
+            const bool all_conv = col_converged[0] && col_converged[1] && col_converged[2];
+            const bool any_brk  = col_breakdown[0] || col_breakdown[1] || col_breakdown[2];
+            if(!lam_finite || (cg1_exact_required && (any_brk || !all_conv))) {
+                if(ThisTask == 0) {
+                    printf("FACE_CLOSURE ERROR: 1st-moment CG failed at step=%d (iters=%d/%d finite=%d brk=%d,%d,%d conv=%d,%d,%d rz=%.3e,%.3e,%.3e tol=%.3e,%.3e,%.3e)\n",
+                           (int)All.NumCurrentTiStep, cg1_iters, max_cg1, (int)lam_finite,
+                           (int)col_breakdown[0], (int)col_breakdown[1], (int)col_breakdown[2],
+                           (int)col_converged[0], (int)col_converged[1], (int)col_converged[2],
+                           rz_glob[0], rz_glob[1], rz_glob[2], cg1_tol[0], cg1_tol[1], cg1_tol[2]);
+                    fflush(stdout);
+                }
+                endrun(90002902);
+            }
+            for(int aa = 0; aa < n_rows; aa++) {
+                const int i = rows[aa];
+                for(int ka = 0; ka < 3; ka++)
+                    for(int kb = 0; kb < 3; kb++)
+                        CellP[i].FaceClosureLambda[ka][kb] = lam_acc[9 * i + 3 * ka + kb];
+            }
+            if(!fc_refresh_checked("post_dual_moment_closure", NULL)) { need_retry = true; }
         }
-        if(NTask > 1) {
-            gizmo_hydro_corridor_refresh_ghost_values("post_dual_moment_closure");
         }
+        } /* if(!need_retry) after fc_cg1_warm */
+    }
+    if(need_retry) {
+        if(!reuse_all) { gpu_ngb_list_free(&private_dev); free_neighbor_list(&private_list); }
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0) {
+                for(int k = 0; k < 3; k++) CellP[i].FaceClosurePhi[k] = warm_phi[3 * i + k];
+                for(int ka = 0; ka < 3; ka++)
+                    for(int kb = 0; kb < 3; kb++)
+                        CellP[i].FaceClosureLambda[ka][kb] = warm_lam[9 * i + 3 * ka + kb];
+            }
         }
+        if(attempt == 1) {
+            if(ThisTask == 0) { printf("FACE_CLOSURE ERROR: corridor ghost pool epoch changed repeatedly during Step 3\n"); fflush(stdout); }
+            endrun(90002904);
+        }
+        continue;
     }
 #else
+    /* Approximate fixed-sweep damped Jacobi zeroth-moment projection (not driven to a residual tolerance). */
+    const char *fc_mode_label = "approx_m0_jacobi";
     std::vector<double> phi_next((size_t)3 * (size_t)DMAX(N_gas, 1), 0.0);
     const int n_hops = (HYDRO_FACE_CLOSURE_HOPS);
     const double omega = 0.65;
     for(int hop = 0; hop < n_hops; hop++) {
-        if(hop > 0 && NTask > 1) {
-            gizmo_hydro_corridor_refresh_ghost_values("face_closure_hop");
-        }
+        if(hop > 0 && !fc_refresh_checked("face_closure_hop", NULL)) { need_retry = true; break; }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -993,6 +1167,14 @@ void face_closure_projection_calc(void)
             phi_next[3 * i + 1] = py_i + inv_d * ry;
             phi_next[3 * i + 2] = pz_i + inv_d * rz;
         }
+        if(!fc_check_finite_rows(phi_next, rows, n_rows, 3)) {
+            if(ThisTask == 0) {
+                printf("FACE_CLOSURE ERROR: non-finite Phi in approximate m0 Jacobi step=%d hop=%d\n",
+                       (int)All.NumCurrentTiStep, hop);
+                fflush(stdout);
+            }
+            endrun(90002903);
+        }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -1003,8 +1185,14 @@ void face_closure_projection_calc(void)
             CellP[i].FaceClosurePhi[2] = phi_next[3 * i + 2];
         }
     }
-    if(NTask > 1) {
-        gizmo_hydro_corridor_refresh_ghost_values("post_face_closure");
+    if(!need_retry && !fc_refresh_checked("post_face_closure", NULL)) { need_retry = true; }
+    if(need_retry) {
+        if(!reuse_all) { gpu_ngb_list_free(&private_dev); free_neighbor_list(&private_list); }
+        if(attempt == 1) {
+            if(ThisTask == 0) { printf("FACE_CLOSURE ERROR: corridor ghost pool epoch changed repeatedly during m0 projection\n"); fflush(stdout); }
+            endrun(90002904);
+        }
+        continue;
     }
 #endif
 
@@ -1084,8 +1272,8 @@ void face_closure_projection_calc(void)
         MPI_Reduce(cl, cg, 7, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 #endif
         if(ThisTask == 0) {
-            printf("FACE_CLOSURE step=%d m0_leak: %.3e -> %.3e  m1_err: %.3e\n",
-                   (int)All.NumCurrentTiStep, gg[0], gg[1], gg[2]);
+            printf("FACE_CLOSURE step=%d mode=%s m0_leak: %.3e -> %.3e  m1_err: %.3e\n",
+                   (int)All.NumCurrentTiStep, fc_mode_label, gg[0], gg[1], gg[2]);
 #ifdef HYDRO_LOG_CLOSURE_GUARDS
             printf("CLOSURE_GUARDS step=%d face_tot=%llu orient=%llu mag=%llu dc_taper=%llu dc_cap=%llu vol_tot=%llu vol_clamp=%llu\n",
                    (int)All.NumCurrentTiStep, cg[0], cg[1], cg[2], cg[3], cg[4], cg[5], cg[6]);
@@ -1098,6 +1286,8 @@ void face_closure_projection_calc(void)
         gpu_ngb_list_free(&private_dev);
         free_neighbor_list(&private_list);
     }
+    break; /* pinned-epoch solve completed cleanly */
+    } /* for(int attempt = 0; attempt < 2; attempt++) */
     gpu_particles_arena_refresh_from_host(NumPart, P, CellP, "face_closure_projection");
 }
 

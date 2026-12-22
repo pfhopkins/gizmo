@@ -218,6 +218,12 @@ struct gpu_neighbor_list_t;
 bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_t **offsets, const int **neighbors,
                                      const struct gpu_neighbor_list_t **device);
 
+/* Return the ghost-pool import epoch that the published corridor CSR was built from
+ * (0 if no corridor CSR view is currently published). Consumers that cache CSR arrays
+ * across corridor ghost refreshes can compare this epoch before and after each refresh
+ * to detect a fail-closed rebuild + republish. */
+unsigned long long gizmo_hydro_corridor_pool_epoch(void);
+
 /* Tear down the corridor at the end of hydro work for this step. Resets
  * the mode to UNSET so any unexpected read between steps is detectable.
  * Also clears the corridor's file-static external_csr view (does NOT

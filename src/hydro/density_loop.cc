@@ -2268,8 +2268,17 @@ void density(void)
     bool finalize_ok = false;
     if (runner_completed) {
         finalize_ok = (density_finalize_post_runner(active_list_concat, aux, host_all) != 0);
+    }
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1) && !defined(HYDRO_VOLUME_CORRECTIONS)
-        if (finalize_ok && !gizmo_particle_storage_is_device_resident()) {
+    {
+        /* Make admission collective across MPI_COMM_WORLD before the volume-sum Allreduce so a
+         * rank-local failure in density_finalize_post_runner (or device-residency mismatch)
+         * cannot leave some ranks entering MPI_Allreduce while others skip it. */
+        int swept_vol_ok = (runner_completed && finalize_ok && !gizmo_particle_storage_is_device_resident()) ? 1 : 0;
+        if (NTask > 1) {
+            MPI_Allreduce(MPI_IN_PLACE, &swept_vol_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        }
+        if (swept_vol_ok) {
             double local_vsum = 0.0;
             for (int i = 0; i < N_gas; i++) {
                 if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
@@ -2309,8 +2318,8 @@ void density(void)
             }
             gpu_particles_arena_refresh_from_host(NumPart, P, CellP, "density_swept_vol_from_host");
         }
-#endif
     }
+#endif
     /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
     if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
         + aux.per_active_final_h.capacity() * sizeof(double)

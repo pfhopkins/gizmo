@@ -1092,6 +1092,7 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         CellP[j].Volume_Pred = mass_of_new_particle * CellP[i].Volume_Pred; CellP[i].Volume_Pred -= CellP[j].Volume_Pred;
         CellP[j].Volume_Target = mass_of_new_particle * CellP[i].Volume_Target; CellP[i].Volume_Target -= CellP[j].Volume_Target;
         CellP[j].DtVolume = mass_of_new_particle * CellP[i].DtVolume; CellP[i].DtVolume -= CellP[j].DtVolume;
+        CellP[j].dVolume = mass_of_new_particle * CellP[i].dVolume; CellP[i].dVolume -= CellP[j].dVolume;
 #endif
 #ifdef HYDRO_EXACT_FACE_CLOSURE
         CellP[i].FaceClosurePhi[0] = CellP[i].FaceClosurePhi[1] = CellP[i].FaceClosurePhi[2] = 0;
@@ -1676,7 +1677,7 @@ int merge_particles_ij(int i, int j, double target_share)
     }
 #endif
 #ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
-    {   /* extensive swept volumes add on merge, preserving total volume and merged density */
+    {   /* extensive swept volumes and pending increments add on merge, preserving total volume and merged density */
         const double vi_exp = (CellP[i].Volume_ExplicitInt > 0) ? (double)CellP[i].Volume_ExplicitInt : volume_before_merger_i;
         const double vj_exp = (CellP[j].Volume_ExplicitInt > 0) ? (double)CellP[j].Volume_ExplicitInt : volume_before_merger_j;
         const double vtot_exp = vi_exp + vj_exp;
@@ -1685,7 +1686,12 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].Volume_Target = ((CellP[i].Volume_Target > 0) ? (double)CellP[i].Volume_Target : volume_before_merger_i)
                                + ((CellP[j].Volume_Target > 0) ? (double)CellP[j].Volume_Target : volume_before_merger_j);
         CellP[j].DtVolume += CellP[i].DtVolume;
+        CellP[j].dVolume += CellP[i].dVolume;
+        CellP[i].Volume_ExplicitInt = 0;
+        CellP[i].Volume_Pred = 0;
+        CellP[i].Volume_Target = 0;
         CellP[i].DtVolume = 0;
+        CellP[i].dVolume = 0;
         if(vtot_exp > 0) {CellP[j].Density = (mass_before_merger_i + mass_before_merger_j) / vtot_exp;}
     }
 #endif

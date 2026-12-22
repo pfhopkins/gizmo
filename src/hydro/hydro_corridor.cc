@@ -364,6 +364,11 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
     return true;
 }
 
+unsigned long long gizmo_hydro_corridor_pool_epoch(void)
+{
+    return g_corridor_csr_valid ? g_corridor_pool_epoch : 0ULL;
+}
+
 static int corridor_active_gas_ghost_pred(int slot, const void *ctx)
 {
     (void)ctx;
