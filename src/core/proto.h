@@ -2207,6 +2207,19 @@ unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus)
 int ledger_collect(double *val);
 void energy_step_trace(void);
 #endif
+#ifdef OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS /* system/mass_balance_steps.cc */
+#if defined(METALS) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#define LEDGER_MASS_NROWS 5 /* M_gas, M_stars, M_other, MZ_gas, MZ_stars */
+#else
+#define LEDGER_MASS_NROWS 3 /* MFV: metal fluxes are applied in hydro_final, mass fluxes at the kicks */
+#endif
+int ledger_mass_rows(double *val, long long *nonfinite);
+void ledger_step_checkpoint(const char *tag, int force);
+#define LEDGER_STEP(tag) ledger_step_checkpoint(tag, 0)
+#endif
+#endif
+#ifndef LEDGER_STEP
+#define LEDGER_STEP(tag)
 #endif
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_proto.h"
