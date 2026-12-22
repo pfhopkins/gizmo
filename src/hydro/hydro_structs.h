@@ -249,6 +249,9 @@ struct hydro_data_in
 #if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     MyDouble Volume_Target;
 #endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    MyFloat GammaEos;
+#endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
 #ifdef CBE_INTEGRATOR_DUST
@@ -326,6 +329,10 @@ struct hydro_data_out
     MyDouble DtMass;
     MyDouble dMass;
     Vec3<MyDouble> GravWorkTerm;
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    Vec3<MyDouble> dHydroMomentum;
+    MyDouble dHydroEnergy;
+#endif
 #endif
 
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))

@@ -244,6 +244,11 @@ void hydro_final_operations_and_cleanup(void)
 #endif
             /* ok, now: HydroAccel = dv/dt, DtInternalEnergy = du/dt (energy per unit mass) */
 #endif // GENERAL_RELATIVITY
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+            CellP[i].HydroAccel = {};
+            CellP[i].DtInternalEnergy = 0;
+            CellP[i].DtMass = 0;
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             CellP[i].GravWorkTerm /= P[i].Mass; /* now GravWorkTerm.g = du/dt from mass moved through the potential */
 #endif
@@ -427,6 +432,10 @@ void hydro_final_operations_and_cleanup(void)
                 CellP[i].DtMass = 0;
                 CellP[i].dMass = 0;
                 CellP[i].GravWorkTerm = {};
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+                CellP[i].dHydroMomentum = {};
+                CellP[i].dHydroEnergy = 0;
+#endif
 #endif
                 CellP[i].DtInternalEnergy = 0;//CellP[i].dInternalEnergy = 0;//manifest-indiv-timestep-debug//
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
@@ -556,7 +565,10 @@ void hydro_force_initial_operations_preloop(void)
 #endif
             CellP[i].HydroAccel = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-            CellP[i].DtMass = 0; CellP[i].dMass = 0; CellP[i].GravWorkTerm = {};
+            CellP[i].DtMass = 0; CellP[i].GravWorkTerm = {};
+#if !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+            CellP[i].dMass = 0;
+#endif
 #endif
 #ifdef GENERAL_RELATIVITY
             CellP[i].DtVolume = 0; CellP[i].DtMomentum = {}; CellP[i].DtEnergy = 0;

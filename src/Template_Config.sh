@@ -51,7 +51,9 @@
 # --------------------------------------- Finite-volume Godunov methods (choose one, or SPH)
 #HYDRO_MESHLESS_FINITE_MASS     # solve hydro using the mesh-free Lagrangian (fixed-mass) finite-volume Godunov method
 #HYDRO_MESHLESS_FINITE_VOLUME   # solve hydro using the mesh-free (quasi-Lagrangian) finite-volume Godunov method (control mesh motion with HYDRO_FIX_MESH_MOTION)
-#HYDRO_REGULAR_GRID             # solve hydro equations on a regular (recti-linear) Cartesian mesh (grid) with a finite-volume Godunov method
+#HYDRO_REGULAR_GRID             # solve hydro equations on a regular (recti-linear) Cartesian mesh (grid) with a MUSCL-Hancock finite-volume Godunov method
+#HYDRO_REGULAR_GRID_LIMITER=1   # slope limiter for fixed regular grids (HYDRO_REGULAR_GRID with HYDRO_FIX_MESH_MOTION=0): 0=minmod, 1=monotonized-central (MC, default), 2=van Leer, 3=MC with 5-point Colella-Sekora smooth-extrema preservation
+#HYDRO_REGULAR_GRID_HLL         # use HLL instead of the default 4-division HLLC Riemann flux on fixed regular grids
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Options to explicitly control the mesh motion (for use with the MFV or grid solvers): only set for non-standard behavior
 #HYDRO_FIX_MESH_MOTION=0        # mesh with arbitrarily-defined mesh-generating velocities: (0=non-moving, 1=fixed-v [set in ICs] cartesian, 2=fixed-v [ICs] cylindrical, 3=fixed-v [ICs] spherical, 4=analytic function, 5=smoothed-Lagrangian, 6=glass-generating, 7=fully-Lagrangian)

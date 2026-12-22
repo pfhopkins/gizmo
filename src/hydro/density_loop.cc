@@ -160,6 +160,9 @@ DensitySpec::CallScalars DensitySpec::populate_call_scalars(
     scalars.sink_ngb_factor          = host_all->SinkNgbFactor;
     scalars.sink_max_accretion_radius = host_all->SinkMaxAccretionRadius;
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+    scalars.regular_grid_kernel_radius = host_all->RegularGridKernelRadius;
+#endif
 
     return scalars;
 }
@@ -709,6 +712,9 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
     double k_time,
     double k_time_begin,
     int k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+    double k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     double k_timestep,
 #endif
@@ -1027,6 +1033,16 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
             }
         }
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+        if (k_regular_grid_cell_vol > 0.0) {
+            kc[i].Density = (MyFloat)((double)kp[i].Mass / k_regular_grid_cell_vol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+            kc[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
+            kc[i].FaceClosureError = 0;
+#endif
+        }
+#endif
         double Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
         (void)Volume_0;
 
@@ -1252,6 +1268,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
     const double k_time = host_all->Time;
     const double k_time_begin = host_all->TimeBegin;
     const int k_restart_flag = RestartFlag;
+#if HYDRO_REGULAR_GRID_STATIC
+    const double k_regular_grid_cell_vol = host_all->RegularGridCellVol;
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     const double k_timestep = host_all->TimeStep;
 #endif
@@ -1272,6 +1291,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
                 i, d_accum[slot], d_radius[slot], nvt_opt,
                 kp, kc, eos_tables,
                 k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+                k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                 k_timestep,
 #endif
@@ -1465,6 +1487,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             const double k_time = host_all->Time;
             const double k_time_begin = host_all->TimeBegin;
             const int k_restart_flag = RestartFlag;
+#if HYDRO_REGULAR_GRID_STATIC
+            const double k_regular_grid_cell_vol = host_all->RegularGridCellVol;
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
             const double k_timestep = host_all->TimeStep;
 #endif
@@ -1483,6 +1508,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                     i, d_acc[slot], d_h[slot], nvt_opt,
                     kp, kc, eos_tables,
                     k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+                    k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                     k_timestep,
 #endif
@@ -1876,6 +1904,16 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 }
             }
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+            if (host_all->RegularGridCellVol > 0.0) {
+                CellP[i].Density = (MyFloat)((double)P[i].Mass / host_all->RegularGridCellVol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+                CellP[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
+                CellP[i].FaceClosureError = 0;
+#endif
+            }
+#endif
             double Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;
 
 #ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
@@ -2146,6 +2184,9 @@ void density(void)
                 struct particle_data *kp = P;
                 const double k_max_kr = host_all->MaxKernelRadius;
                 const double k_atime = host_all->cf_atime;
+#if HYDRO_REGULAR_GRID_STATIC
+                const double k_rg_kr = host_all->RegularGridKernelRadius;
+#endif
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
                 const double k_coupling_maxsoft = 2.0 / (((host_all->UnitLength_in_cm / host_all->HubbleParam) / 3.085678e21) * k_atime);
 #endif
@@ -2167,6 +2208,12 @@ void density(void)
 #if (SINGLE_STAR_SINK_FORMATION & 8)
                         kp[i].Sink_Ngb_Flag = 0;
 #endif
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+                        if (kp[i].Type == 0 && k_rg_kr > 0.0) {
+                            kp[i].KernelRadius = (MyFloat)k_rg_kr;
+                            return;
+                        }
 #endif
                         double maxsoft = k_max_kr;
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
@@ -2233,6 +2280,11 @@ void density(void)
                 (P[i].KernelRadius > 0.99 * maxsoft)) {
                 P[i].KernelRadius = 0.99 * maxsoft;
             }
+#if HYDRO_REGULAR_GRID_STATIC
+            if (P[i].Type == 0 && host_all->RegularGridKernelRadius > 0.0) {
+                P[i].KernelRadius = (MyFloat)host_all->RegularGridKernelRadius;
+            }
+#endif
         }
         }
     }

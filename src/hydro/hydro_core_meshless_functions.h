@@ -559,6 +559,129 @@ void hydro_core_meshless_compute_pair(
     double vdotf2_phys = face_vel_i - face_vel_j;
     if(vdotf2_phys < 0) { v2_approach = DMAX(v2_approach, vdotf2_phys * vdotf2_phys); }
 
+#if HYDRO_REGULAR_GRID_LUNA_RIEMANN
+    if(!(substep_mode == HYDRO_PAIR_SUBSTEP_LATER))
+    {
+        const double inv_a  = 1.0 / All.cf_atime;
+        const double a2inv  = All.cf_a2inv;
+        const double a3inv  = All.cf_a3inv;
+        const double g_fac  = a3inv * inv_a; /* code d(rho)/dx_code -> phys d(rho_phys)/dx_phys */
+        const double dt_j_p = get_particle_timestep_in_physical(j, P);
+        double dt_pair = local.dt_hydrostep_i;
+        if(dt_j_p > 0.0 && (dt_pair <= 0.0 || dt_j_p < dt_pair)) { dt_pair = dt_j_p; }
+        const double half_dt_pair = (dt_pair > 0.0) ? (0.5 * dt_pair) : 0.0;
+
+        gizmo_regular_grid::PrimState W_i_rg{}, W_j_rg{};
+        W_i_rg.rho = (double)local.Density * a3inv;
+        W_i_rg.v   = Vec3<double>{(double)local.Vel[0] * inv_a,
+                                  (double)local.Vel[1] * inv_a,
+                                  (double)local.Vel[2] * inv_a};
+        W_i_rg.P   = Pressure_i * a3inv;
+
+        W_j_rg.rho = (double)CellP[j].Density * a3inv;
+        W_j_rg.v   = Vec3<double>{(double)VelPred_j[0] * inv_a,
+                                  (double)VelPred_j[1] * inv_a,
+                                  (double)VelPred_j[2] * inv_a};
+        W_j_rg.P   = Pressure_j * a3inv;
+        /* Strang-split gravity (G(dt/2) o H(dt) o G(dt/2)): local.Vel and VelPred_j
+         * already carry the opening half-step gravity kick from do_first_halfstep_kick
+         * (including PMGRID), so the MUSCL-Hancock predictor advances pure hydro only. */
+
+        const Vec3<double> grho_i{(double)local.Gradients.Density[0] * g_fac,
+                                  (double)local.Gradients.Density[1] * g_fac,
+                                  (double)local.Gradients.Density[2] * g_fac};
+        const Vec3<double> gP_i{(double)local.Gradients.Pressure[0] * g_fac,
+                                (double)local.Gradients.Pressure[1] * g_fac,
+                                (double)local.Gradients.Pressure[2] * g_fac};
+        const Vec3<double> grho_j{(double)CellP[j].Gradients.Density[0] * g_fac,
+                                  (double)CellP[j].Gradients.Density[1] * g_fac,
+                                  (double)CellP[j].Gradients.Density[2] * g_fac};
+        const Vec3<double> gP_j{(double)CellP[j].Gradients.Pressure[0] * g_fac,
+                                (double)CellP[j].Gradients.Pressure[1] * g_fac,
+                                (double)CellP[j].Gradients.Pressure[2] * g_fac};
+        Mat3<double> gv_i{}, gv_j{};
+        for(int kv = 0; kv < 3; kv++) {
+            for(int kd = 0; kd < 3; kd++) {
+                gv_i[kv][kd] = (double)local.Gradients.Velocity[kv][kd] * a2inv;
+                gv_j[kv][kd] = (double)CellP[j].Gradients.Velocity[kv][kd] * a2inv;
+            }
+        }
+        const Vec3<double> dp_phys = kernel.dp * All.cf_atime;
+        const double gamma_rg = (local.GammaEos > 1.0001) ? (double)local.GammaEos : (double)GAMMA_DEFAULT;
+#ifdef HYDRO_REGULAR_GRID_HLL
+        constexpr bool rg_use_hll = true;
+#else
+        constexpr bool rg_use_hll = false;
+#endif
+        double sm_face = 0.0, pm_face = 0.0, smax_face = 0.0;
+        const gizmo_regular_grid::ConsFlux rg_flux = gizmo_regular_grid::compute_pair_flux_into_i(
+            W_i_rg, grho_i, gv_i, gP_i,
+            W_j_rg, grho_j, gv_j, gP_j,
+            dp_phys, Face_Area_Vec, Face_Area_Norm,
+            gamma_rg, half_dt_pair, NUMDIMS, rg_use_hll,
+            sm_face, pm_face, smax_face);
+
+        Riemann_out.S_M = sm_face;
+        Riemann_out.P_M = pm_face;
+        Riemann_vec.L.p = W_j_rg.P / a3inv;
+        Riemann_vec.R.p = W_i_rg.P / a3inv;
+        Riemann_vec.L.rho = W_j_rg.rho / a3inv;
+        Riemann_vec.R.rho = W_i_rg.rho / a3inv;
+        if(2.0 * smax_face > kernel.vsig) { kernel.vsig = 2.0 * smax_face; }
+
+        Fluxes.rho = rg_flux.rho;
+        Fluxes.v   = rg_flux.mom;
+        Fluxes.p   = rg_flux.ene;
+#ifdef TURB_DIFF_METALS
+        mdot_estimated = fabs(rg_flux.rho);
+#endif
+#if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME)
+        for(k = 0; k < N_CR_PARTICLE_BINS; k++) {
+            if(Fluxes.rho < 0) {
+                Fluxes.CosmicRayPressure[k] = Fluxes.rho * (local.CosmicRayPressure[k] * V_i / ((GAMMA_COSMICRAY(k) - 1.) * local.Mass));
+            } else {
+                Fluxes.CosmicRayPressure[k] = Fluxes.rho * (CosmicRayPressure_j[k] * V_j / ((GAMMA_COSMICRAY(k) - 1.) * P[j].Mass));
+            }
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+            for(int kAlf = 0; kAlf < 2; kAlf++) {
+                if(Fluxes.rho < 0) {
+                    Fluxes.CosmicRayAlfvenEnergy[k][kAlf] += local.CosmicRayAlfvenEnergy[k][kAlf] * Fluxes.rho / local.Mass;
+                } else {
+                    Fluxes.CosmicRayAlfvenEnergy[k][kAlf] += CellP[j].CosmicRayAlfvenEnergyPred[k][kAlf] * Fluxes.rho / P[j].Mass;
+                }
+            }
+#endif
+        }
+#endif
+#if defined(OUTPUT_SHOCK_MACH_NUMBER)
+        {
+            double dv_face_phys = face_vel_i - face_vel_j;
+            if(dv_face_phys < 0 && Riemann_out.P_M > 0) {
+                double P_L_phys = W_j_rg.P;
+                double P_R_phys = W_i_rg.P;
+                if(P_L_phys > 0 && P_R_phys > 0) {
+                    int upstream_is_L = (P_L_phys <= P_R_phys);
+                    double P_up   = upstream_is_L ? P_L_phys : P_R_phys;
+                    double cs_up  = upstream_is_L ? kernel.sound_j : kernel.sound_i;
+                    double rho_up = upstream_is_L ? W_j_rg.rho : W_i_rg.rho;
+                    if(cs_up > 0 && rho_up > 0) {
+                        double pjump = Riemann_out.P_M / P_up;
+                        if(pjump > 1.05) {
+                            double mach2_RH = ((gamma_rg + 1.0) * pjump + (gamma_rg - 1.0)) / (2.0 * gamma_rg);
+                            double mach_RH = (mach2_RH > 1.0) ? sqrt(mach2_RH) : 1.0;
+                            if(mach_RH > 1.0 && mach_RH > out.MaxShockMachNumber) {
+                                out.MaxShockMachNumber = (MyFloat)mach_RH;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        return;
+    }
+#endif /* HYDRO_REGULAR_GRID_LUNA_RIEMANN */
+
     volatile int recon_mode = 1; /* volatile: nvc++ may otherwise fold this runtime gate to its initializer inside device code */
 #if defined(GALSF) || defined(COOLING)
     if(fabs(vdotr2_phys) * UNIT_VEL_IN_KMS > 1000.) { recon_mode = 0; }
@@ -587,6 +710,83 @@ void hydro_core_meshless_compute_pair(
     volatile int gas_solid_interface = (solid_i != solid_j) && (solid_material_of(solid_i ? local.CompositionType : CellP[j].CompositionType).ShearModulus > 0); /* volatile: a runtime gate in device code */
     if(gas_solid_interface) {scalar_recon_mode = 0;}
 #endif
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !HYDRO_REGULAR_GRID_LUNA_RIEMANN
+    {
+        /* Fixed regular grid with non-ideal EOS / KT solver (non-MHD, non-GR):
+         * linear midpoint MUSCL reconstruction with half-step primitive predictor,
+         * without reconstruct_face_states's pairwise Qmed clipping. */
+        const double dt_j_p = get_particle_timestep_in_physical(j, P);
+        double dt_pair = local.dt_hydrostep_i;
+        if(dt_j_p > 0.0 && (dt_pair <= 0.0 || dt_j_p < dt_pair)) { dt_pair = dt_j_p; }
+        const double half_dt_pair = (dt_pair > 0.0) ? (0.5 * dt_pair) : 0.0;
+        const double inv_a = 1.0 / All.cf_atime, a2inv = All.cf_a2inv, a3inv = All.cf_a3inv;
+        const double g_fac = a3inv * inv_a;
+        const double gamma_rg = (local.GammaEos > 1.0001) ? (double)local.GammaEos : (double)GAMMA_DEFAULT;
+
+        gizmo_regular_grid::PrimState W_i_rg{
+            rho_i * a3inv,
+            Vec3<double>{(double)local.Vel[0] * inv_a, (double)local.Vel[1] * inv_a, (double)local.Vel[2] * inv_a},
+            P_i * a3inv};
+        gizmo_regular_grid::PrimState W_j_rg{
+            rho_j * a3inv,
+            Vec3<double>{(double)VelPred_j[0] * inv_a, (double)VelPred_j[1] * inv_a, (double)VelPred_j[2] * inv_a},
+            P_j * a3inv};
+        Mat3<double> gv_i{}, gv_j{};
+        for(int kv = 0; kv < 3; kv++) for(int kd = 0; kd < 3; kd++) {
+            gv_i[kv][kd] = (double)local.Gradients.Velocity[kv][kd] * a2inv;
+            gv_j[kv][kd] = (double)CellP[j].Gradients.Velocity[kv][kd] * a2inv;
+        }
+        const Vec3<double> grho_i{(double)local.Gradients.Density[0] * g_fac,
+                                  (double)local.Gradients.Density[1] * g_fac,
+                                  (double)local.Gradients.Density[2] * g_fac};
+        const Vec3<double> gP_i{(double)local.Gradients.Pressure[0] * g_fac,
+                                (double)local.Gradients.Pressure[1] * g_fac,
+                                (double)local.Gradients.Pressure[2] * g_fac};
+        const Vec3<double> grho_j{(double)CellP[j].Gradients.Density[0] * g_fac,
+                                  (double)CellP[j].Gradients.Density[1] * g_fac,
+                                  (double)CellP[j].Gradients.Density[2] * g_fac};
+        const Vec3<double> gP_j{(double)CellP[j].Gradients.Pressure[0] * g_fac,
+                                (double)CellP[j].Gradients.Pressure[1] * g_fac,
+                                (double)CellP[j].Gradients.Pressure[2] * g_fac};
+        const auto Wh_i = gizmo_regular_grid::muscl_hancock_predict(W_i_rg, grho_i, gv_i, gP_i, gamma_rg, half_dt_pair, NUMDIMS);
+        const auto Wh_j = gizmo_regular_grid::muscl_hancock_predict(W_j_rg, grho_j, gv_j, gP_j, gamma_rg, half_dt_pair, NUMDIMS);
+        const Vec3<double> off_i_phys = Vec3<double>{distance_from_i[0], distance_from_i[1], distance_from_i[2]} * All.cf_atime;
+        const Vec3<double> off_j_phys = Vec3<double>{distance_from_j[0], distance_from_j[1], distance_from_j[2]} * All.cf_atime;
+        const auto Wf_i = gizmo_regular_grid::reconstruct_face_muscl(W_i_rg, Wh_i, grho_i, gv_i, gP_i, off_i_phys);
+        const auto Wf_j = gizmo_regular_grid::reconstruct_face_muscl(W_j_rg, Wh_j, grho_j, gv_j, gP_j, off_j_phys);
+
+        Riemann_vec.R.rho = Wf_i.rho / a3inv;
+        Riemann_vec.L.rho = Wf_j.rho / a3inv;
+        Riemann_vec.R.p   = Wf_i.P / a3inv;
+        Riemann_vec.L.p   = Wf_j.P / a3inv;
+        Riemann_vec.R.v   = Wf_i.v * All.cf_atime - v_frame;
+        Riemann_vec.L.v   = Wf_j.v * All.cf_atime - v_frame;
+#ifdef EOS_GENERAL
+        const Vec3<double> off_i_c{distance_from_i[0], distance_from_i[1], distance_from_i[2]};
+        const Vec3<double> off_j_c{distance_from_j[0], distance_from_j[1], distance_from_j[2]};
+        const Vec3<double> gu_i{(double)local.Gradients.InternalEnergy[0],
+                                (double)local.Gradients.InternalEnergy[1],
+                                (double)local.Gradients.InternalEnergy[2]};
+        const Vec3<double> gu_j{(double)CellP[j].Gradients.InternalEnergy[0],
+                                (double)CellP[j].Gradients.InternalEnergy[1],
+                                (double)CellP[j].Gradients.InternalEnergy[2]};
+        const Vec3<double> gcs_i{(double)local.Gradients.SoundSpeed[0],
+                                 (double)local.Gradients.SoundSpeed[1],
+                                 (double)local.Gradients.SoundSpeed[2]};
+        const Vec3<double> gcs_j{(double)CellP[j].Gradients.SoundSpeed[0],
+                                 (double)CellP[j].Gradients.SoundSpeed[1],
+                                 (double)CellP[j].Gradients.SoundSpeed[2]};
+        Riemann_vec.R.u  = local.InternalEnergyPred + dot(gu_i, off_i_c);
+        Riemann_vec.L.u  = CellP[j].InternalEnergyPred + dot(gu_j, off_j_c);
+        if(!(Riemann_vec.R.u > 0)) { Riemann_vec.R.u = local.InternalEnergyPred; }
+        if(!(Riemann_vec.L.u > 0)) { Riemann_vec.L.u = CellP[j].InternalEnergyPred; }
+        Riemann_vec.R.cs = kernel.sound_i + dot(gcs_i, off_i_c);
+        Riemann_vec.L.cs = kernel.sound_j + dot(gcs_j, off_j_c);
+        if(!(Riemann_vec.R.cs > 0)) { Riemann_vec.R.cs = kernel.sound_i; }
+        if(!(Riemann_vec.L.cs > 0)) { Riemann_vec.L.cs = kernel.sound_j; }
+#endif
+    }
+#else
 #ifdef GENERAL_RELATIVITY
     reconstruct_face_states(rho_i, local.Gradients.RestMassDensity, rho_j, CellP[j].Gradients.RestMassDensity,
                             distance_from_i, distance_from_j, &Riemann_vec.L.rho, &Riemann_vec.R.rho, scalar_recon_mode);
@@ -650,6 +850,7 @@ void hydro_core_meshless_compute_pair(
 #endif
     }
 #endif
+#endif /* HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !HYDRO_REGULAR_GRID_LUNA_RIEMANN */
 #ifdef GENERAL_RELATIVITY
     Riemann_vec.v_frame = v_frame;
 #endif

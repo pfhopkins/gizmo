@@ -33,6 +33,10 @@
 #ifndef COMPUTE_FINITEVOL_FACES_FUNCTIONS_H
 #define COMPUTE_FINITEVOL_FACES_FUNCTIONS_H
 
+#ifdef HYDRO_REGULAR_GRID
+#include "regular_grid_hydro.h"
+#endif
+
 /* the kernel-gradient (RSPH) face of a pair: a scalar along dp */
 template <typename KernelT>
 KOKKOS_INLINE_FUNCTION
@@ -64,7 +68,16 @@ void compute_finitevol_faces(
     Vj_inv_corr = 1.0;
 
 #ifdef HYDRO_REGULAR_GRID
-    Face_Area_Norm = calculate_face_area_for_cartesian_mesh(kernel.dp, rinv, Particle_Size_i, Face_Area_Vec);
+    (void)local;
+    (void)CPj;
+    (void)rinv;
+    (void)r2;
+    (void)V_i;
+    (void)V_j;
+    (void)cnumcrit2;
+    Face_Area_Norm = gizmo_regular_grid::regular_grid_face_area(
+        kernel.dp, All.RegularGridDx, NUMDIMS, All.cf_atime,
+        Particle_Size_i, Particle_Size_j, (HYDRO_FIX_MESH_MOTION == 0), Face_Area_Vec);
 #endif
 
 #if (defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_MESHLESS_FINITE_VOLUME)) && !defined(HYDRO_REGULAR_GRID)
