@@ -1030,7 +1030,7 @@ static double ml_ss_native_pair_pot_dev(double r2, double hi, double hj, int ti,
  * Tier-2 and Pre-Drift Tier-1 unconditionally interrupt/hand off the window BEFORE any
  * (ML_SS_MAX_GAS_WINDOW_SYNCS + 1)-th drift can execute, making exp(0.1 * K) a provable
  * runtime invariant independent of future adaptive exterior timestep shortening (P0-1)! */
-static constexpr int ML_SS_MAX_GAS_WINDOW_SYNCS = 8;
+static constexpr int ML_SS_MAX_GAS_WINDOW_SYNCS = 4;
 
 /* Exact derivative (1/r) dW/dr of ml_ss_soft_pot_1d_dev(r2, h) for self-excluded anchor potential gradient:
  * returns (1/r) * dW/dr >= 0 so dW/d(x_bh) = (x_bh - x_j) * ml_ss_soft_dphi_dr_over_r_dev(r2, h). */
@@ -4631,6 +4631,46 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
         }
     }
 
+    if(c->pot_kind == 0 && c->has_anchor_bh && c->open_anchor_n_other == 1 && n_local == 2) {
+        /* Exact finite-mass 2-body moving-anchor fast path (both companion and anchor on same rank):
+         * propagates companion & moving anchor simultaneously in exact reduced-mass self-excluded field! */
+        int k_bh = -1, k_c = -1;
+        for(int k = 0; k < 2; k++) {
+            if(keys[k] == c->anchor_bh_key) {k_bh = k;} else {k_c = k;}
+        }
+        if(k_bh >= 0 && k_c >= 0) {
+            const int ib = c->member_indices[(size_t)k_bh], ic = c->member_indices[(size_t)k_c];
+            const double xb0[3] = {P[ib].Pos[0], P[ib].Pos[1], P[ib].Pos[2]};
+            const double vb0[3] = {P[ib].Vel[0], P[ib].Vel[1], P[ib].Vel[2]};
+            const double xc0[3] = {P[ic].Pos[0], P[ic].Pos[1], P[ic].Pos[2]};
+            const double vc0[3] = {P[ic].Vel[0], P[ic].Vel[1], P[ic].Vel[2]};
+            const double h_s = std::max((double)ForceSoftening_KernelRadius(ib), (double)ForceSoftening_KernelRadius(ic));
+            const double u0_c = (P[ic].Type == 0) ? (double)CellP[ic].InternalEnergy : (double)All.MinEgySpec;
+            const double lam_c = (P[ic].Type == 0) ? ss_select_gas_hydro_rate(std::max(u0_c, (double)All.MinEgySpec), ss_lookup_pre_cool_hydro_dtu(ic), window_dt) : 0.0;
+#ifdef COOL_DISK_BETA
+            const int b_on = (P[ic].Type == 0 && All.BetaCool_Beta > 0.0) ? 1 : 0;
+            const double b_v = (double)All.BetaCool_Beta, u_ir = (double)All.BetaCool_u_irr;
+#else
+            const int b_on = 0; const double b_v = 0.0, u_ir = 0.0;
+#endif
+            double xb1[3], vb1[3], xc1[3], vc1[3], u1_c = u0_c, duc_c = 0.0, e0b = 0, e1b = 0, e0c = 0, e1c = 0;
+            if(ml_ss_propose_moving_anchor_2body_host(
+                    All.G, (double)P[ib].Mass, (double)P[ic].Mass, h_s,
+                    xb0, vb0, xc0, vc0, u0_c, lam_c, window_dt, kdk_fac,
+                    b_on, b_v, u_ir, (double)All.MinEgySpec,
+                    xb1, vb1, xc1, vc1, u1_c, duc_c, e0b, e1b, e0c, e1c)) {
+                for(int d = 0; d < 3; d++) {
+                    h_out(k_bh, d) = xb1[d] - x_c1[d]; h_out(k_bh, 3 + d) = vb1[d] - v_c1[d];
+                    h_out(k_c,  d) = xc1[d] - x_c1[d]; h_out(k_c,  3 + d) = vc1[d] - v_c1[d];
+                }
+                h_out(k_bh, 6) = e0b; h_out(k_bh, 7) = e1b;
+                h_out(k_c,  6) = e0c; h_out(k_c,  7) = e1c;
+                if(P[ic].Type == 0) {cls_gas_u1[(size_t)k_c] = u1_c; cls_gas_duc[(size_t)k_c] = duc_c; cls_used_kdk_cool = true;}
+                h_ok(k_bh) = 1; h_ok(k_c) = 1;
+            }
+        }
+    }
+
     MlSsMemberProp *dst = static_cast<MlSsMemberProp *>(scratch_buf);
     c->pending_chord_vel.resize((size_t)n_local * 3u);
     c->open_props_projected = 0;
@@ -4699,8 +4739,8 @@ static bool ss_reduce_scratch_moments(void *vctx, const MlParticleKey *keys, int
     double dR_other[3] = {0.0, 0.0, 0.0};
     double dP_other[3] = {0.0, 0.0, 0.0};
     double m_bh_loc = 0.0;
-    double phi0_bh_loc = 0.0, phi1_bh_ball_loc = 0.0;
-    double g1_bh_ball_loc[3] = {0.0, 0.0, 0.0};
+    double g0_bh_loc[3] = {0.0, 0.0, 0.0};
+    double g1_bh_loc[3] = {0.0, 0.0, 0.0};
     const double dt = c->open_prop_dt;
     const double x_bh_ball[3] = {
         c->open_anchor_pos0[0] + c->open_anchor_vel0[0] * dt,
@@ -4708,18 +4748,6 @@ static bool ss_reduce_scratch_moments(void *vctx, const MlParticleKey *keys, int
         c->open_anchor_pos0[2] + c->open_anchor_vel0[2] * dt
     };
     const double h_bh = (c->open_anchor_soft_h > 0.0) ? c->open_anchor_soft_h : (double)(KERNEL_CORE_SIZE * All.ForceSoftening[5]);
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
-    const bool avg_on = true;
-    const uint32_t ags_bf = (uint32_t)ADAPTIVE_GRAVSOFT_FORALL;
-#else
-    const bool avg_on = false;
-    const uint32_t ags_bf = 0u;
-#endif
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-    const bool ss_gas_only = true;
-#else
-    const bool ss_gas_only = false;
-#endif
     for(int k = 0; k < n_local; k++) {
         const int i = src[k].p_idx;
         if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
@@ -4736,24 +4764,25 @@ static bool ss_reduce_scratch_moments(void *vctx, const MlParticleKey *keys, int
                 dR_other[d] += m * (r1 - r0 - v0 * dt);
                 dP_other[d] += m * (v1 - v0);
             }
-            /* Exact self-field-excluded pair potential & gradient on anchor BH from non-BH core members! */
+            /* Exact self-field-excluded gravitational acceleration on anchor BH from non-BH core members
+             * at t_0 and t_1 (used for exact non-double-counted work-energy theorem in Stage 2!). */
             const double h_j = (double)ForceSoftening_KernelRadius(i);
+            const double hij = std::max(h_bh, h_j);
             const double dx0 = (double)P[i].Pos[0] - c->open_anchor_pos0[0];
             const double dy0 = (double)P[i].Pos[1] - c->open_anchor_pos0[1];
             const double dz0 = (double)P[i].Pos[2] - c->open_anchor_pos0[2];
-            const double r0_2 = dx0*dx0 + dy0*dy0 + dz0*dz0;
-            phi0_bh_loc += All.G * m * ml_ss_native_pair_pot_dev(r0_2, h_bh, h_j, 5, P[i].Type, avg_on, ags_bf, ss_gas_only);
+            const double df0 = All.G * m * ml_ss_soft_dphi_dr_over_r_dev(dx0*dx0 + dy0*dy0 + dz0*dz0, hij);
+            g0_bh_loc[0] += dx0 * df0;
+            g0_bh_loc[1] += dy0 * df0;
+            g0_bh_loc[2] += dz0 * df0;
 
             const double dx1 = src[k].x1[0] - x_bh_ball[0];
             const double dy1 = src[k].x1[1] - x_bh_ball[1];
             const double dz1 = src[k].x1[2] - x_bh_ball[2];
-            const double r1_2 = dx1*dx1 + dy1*dy1 + dz1*dz1;
-            phi1_bh_ball_loc += All.G * m * ml_ss_native_pair_pot_dev(r1_2, h_bh, h_j, 5, P[i].Type, avg_on, ags_bf, ss_gas_only);
-            const double hij = std::max(h_bh, h_j);
-            const double df1 = All.G * m * ml_ss_soft_dphi_dr_over_r_dev(r1_2, hij);
-            g1_bh_ball_loc[0] += -dx1 * df1;
-            g1_bh_ball_loc[1] += -dy1 * df1;
-            g1_bh_ball_loc[2] += -dz1 * df1;
+            const double df1 = All.G * m * ml_ss_soft_dphi_dr_over_r_dev(dx1*dx1 + dy1*dy1 + dz1*dz1, hij);
+            g1_bh_loc[0] += dx1 * df1;
+            g1_bh_loc[1] += dy1 * df1;
+            g1_bh_loc[2] += dz1 * df1;
         }
     }
     out_sums[0]  = dR_other[0];
@@ -4763,12 +4792,13 @@ static bool ss_reduce_scratch_moments(void *vctx, const MlParticleKey *keys, int
     out_sums[4]  = dP_other[1];
     out_sums[5]  = dP_other[2];
     out_sums[6]  = m_bh_loc;
-    out_sums[7]  = phi0_bh_loc;
-    out_sums[8]  = phi1_bh_ball_loc;
-    out_sums[9]  = g1_bh_ball_loc[0];
-    out_sums[10] = g1_bh_ball_loc[1];
-    out_sums[11] = g1_bh_ball_loc[2];
-    *out_n_dbls = 12;
+    out_sums[7]  = g0_bh_loc[0];
+    out_sums[8]  = g0_bh_loc[1];
+    out_sums[9]  = g0_bh_loc[2];
+    out_sums[10] = g1_bh_loc[0];
+    out_sums[11] = g1_bh_loc[1];
+    out_sums[12] = g1_bh_loc[2];
+    *out_n_dbls = 13;
     return true;
 }
 
@@ -4782,14 +4812,13 @@ static bool ss_apply_collective_projection(void *vctx, const MlParticleKey *keys
                                            double *out_sums, int *out_n_dbls, const void * /*fg_exec*/)
 {
     MlSsLiveCtx *c = static_cast<MlSsLiveCtx *>(vctx);
-    if(g_n != 12 || scratch_bytes != (size_t)n_local * sizeof(MlSsMemberProp)) {return false;}
+    if(g_n != 13 || scratch_bytes != (size_t)n_local * sizeof(MlSsMemberProp)) {return false;}
     MlSsMemberProp *dst = static_cast<MlSsMemberProp *>(scratch_buf);
     const double dR_other[3] = {g_sums[0], g_sums[1], g_sums[2]};
     const double dP_other[3] = {g_sums[3], g_sums[4], g_sums[5]};
     const double m_bh = g_sums[6];
-    const double phi0_bh_int = g_sums[7];
-    const double phi1_bh_ball = g_sums[8];
-    const double g1_bh_ball[3] = {g_sums[9], g_sums[10], g_sums[11]};
+    const double g0_bh[3] = {g_sums[7],  g_sums[8],  g_sums[9]};
+    const double g1_bh[3] = {g_sums[10], g_sums[11], g_sums[12]};
     const double dt = c->open_prop_dt;
     const double inv_dt = (dt > 1.0e-30) ? (1.0 / dt) : 0.0;
 
@@ -4829,18 +4858,20 @@ static bool ss_apply_collective_projection(void *vctx, const MlParticleKey *keys
                     c->pending_chord_vel[(size_t)k * 3u + (size_t)d] = (dst[k].x1[d] - (double)P[i].Pos[d]) * inv_dt;
                 }
             }
-            /* Honest live BH angular momentum & EXACT direct self-field-excluded pair potential energy
-             * (ZERO fitted-monopole sp.M_c - m_bh residual; exact parity with N-body self-gravity!) */
+            /* Honest live BH angular momentum & exact non-double-counted work-energy theorem in the
+             * self-excluded field of all non-BH core members (ZERO sp.M_c - m_bh residual, ZERO pair
+             * potential double-counting on eccentric orbits, exact parity with Newton's laws!). */
             dst[k].L0[0] = r0_bh[1]*v0_bh[2] - r0_bh[2]*v0_bh[1];
             dst[k].L0[1] = r0_bh[2]*v0_bh[0] - r0_bh[0]*v0_bh[2];
             dst[k].L0[2] = r0_bh[0]*v0_bh[1] - r0_bh[1]*v0_bh[0];
             dst[k].L1[0] = r1_bh[1]*v1_bh[2] - r1_bh[2]*v1_bh[1];
             dst[k].L1[1] = r1_bh[2]*v1_bh[0] - r1_bh[0]*v1_bh[2];
             dst[k].L1[2] = r1_bh[0]*v1_bh[1] - r1_bh[1]*v1_bh[0];
-            const double p0_c = phi0_bh_int;
-            const double p1_c = phi1_bh_ball + g1_bh_ball[0]*dR_bh[0] + g1_bh_ball[1]*dR_bh[1] + g1_bh_ball[2]*dR_bh[2];
-            dst[k].E0 = 0.5 * (v0_bh[0]*v0_bh[0] + v0_bh[1]*v0_bh[1] + v0_bh[2]*v0_bh[2]) + p0_c;
-            dst[k].E1 = 0.5 * (v1_bh[0]*v1_bh[0] + v1_bh[1]*v1_bh[1] + v1_bh[2]*v1_bh[2]) + p1_c;
+            const double work_bh = 0.5 * ((g0_bh[0] + g1_bh[0]) * (r1_bh[0] - r0_bh[0]) +
+                                          (g0_bh[1] + g1_bh[1]) * (r1_bh[1] - r0_bh[1]) +
+                                          (g0_bh[2] + g1_bh[2]) * (r1_bh[2] - r0_bh[2]));
+            dst[k].E0 = 0.5 * (v0_bh[0]*v0_bh[0] + v0_bh[1]*v0_bh[1] + v0_bh[2]*v0_bh[2]);
+            dst[k].E1 = 0.5 * (v1_bh[0]*v1_bh[0] + v1_bh[1]*v1_bh[1] + v1_bh[2]*v1_bh[2]) - work_bh;
             if(!std::isfinite(dst[k].E0) || !std::isfinite(dst[k].E1)) {return false;}
             if(k < (int)c->open_props_local.size()) {
                 c->open_props_local[(size_t)k].E0 = dst[k].E0;
@@ -9822,7 +9853,6 @@ void ml_superstep_after_gravity_before_closing_kick(void)
      * cap ONLY when the remaining schedule over [t_k, t_1] is fixed (no intermediate exterior syncs;
      * otherwise adaptive exterior steps can shorten, so pass 0 = uncapped multi_drift_radius_bound)! */
     double glob_t2_h_ext = g_ss_ctx.open_h_ext_max;
-    double glob_t2_gam_h = g_ss_ctx.open_gamma_h_ext;
     double glob_t2_vshk  = g_ss_ctx.open_v_shock_cap;
     double h_core_tk_t2  = g_ss_ctx.open_h_core_max;
     double r_iso_t2_diag = 0.0;
@@ -9863,14 +9893,13 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         MPI_Allreduce(loc_next2, glob_next2, 2, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
         MPI_Allreduce(&loc_ext_gas_act_wake, &glob_ext_gas_act_wake, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
         glob_t2_h_ext    = glob_g4[0];
-        glob_t2_gam_h    = glob_g4[1];
         glob_t2_vshk     = glob_g4[2];
         /* R8 P0-3: Swept remaining-window Layer-A Tier-2 gas isolation certificate!
          * Because hydro_force() and closing kicks execute between Tier-2 (run.cc:744) and the next
          * Pre-Drift Tier-1 check, Tier-2 certifies the unconditional swept remaining-window margin
          * using native exp(0.1) per-drift growth over the hard-enforced remaining sync budget
          * rem_syncs = max(0, ML_SS_MAX_GAS_WINDOW_SYNCS - open_mem_drift_count) plus v_shock * dt_rem! */
-        (void)glob_next2; (void)glob_ext_gas_act_wake; (void)glob_t2_gam_h;
+        (void)glob_next2; (void)glob_ext_gas_act_wake;
         const double dt_el_t2 = std::max(0.0, (double)((int64_t)All.Ti_Current - g_ss_ctx.open_ti_beg) * All.Timebase_interval);
         const double h_core_el_cap_t2 = std::min(
             (double)All.MaxKernelRadius,
