@@ -1,8 +1,8 @@
 /* Mass checkpoints (OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS): at fixed places in the step (LEDGER_STEP) the mass rows are summed exactly
    (ledger_mass_rows) and rank 0 writes a line of mass_balance_steps.txt when a row changed since the previous checkpoint by more than
    1e-14 of the total mass (metal rows: of the total metal mass), when a term was not finite, at the first checkpoint and at every
-   snapshot; a change happened between the checkpoint of its line and the one before. With TEST_MASS_BALANCE_LINE_AT_EVERY_CHECKPOINT
-   every checkpoint writes its line. No stop poll. Call numbers count from 0 in each run, also after a restart. */
+   snapshot; a change happened between the checkpoint of its line and the one before.
+   No stop poll. Call numbers count from 0 in each run, also after a restart. */
 #include <mpi.h>
 #include <stdio.h>
 #include <math.h>
@@ -31,9 +31,6 @@ void ledger_step_checkpoint(const char *tag, int force) /* collective: from plac
     if(!ledger_mass_rows(val, &nonfinite)) {calls++; return;}
     wall += MPI_Wtime() - t0;
     int log_it = force || (calls == 0) || (nonfinite > 0);
-#ifdef TEST_MASS_BALANCE_LINE_AT_EVERY_CHECKPOINT
-    log_it = 1;
-#endif
     for(int k = 0; k < LEDGER_MASS_NROWS; k++) {d[k] = (calls > 0) ? val[k] - last[k] : 0; tot[k >= 3] += val[k];}
     for(int k = 0; k < LEDGER_MASS_NROWS; k++) {if(fabs(d[k]) > 1.0e-14 * tot[k >= 3]) {log_it = 1;}}
     if(nonfinite > 0) {printf("mass checkpoint %s: %lld non-finite mass terms left out\n", tag, nonfinite);}
