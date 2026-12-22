@@ -203,8 +203,11 @@ static void run_one_diff_replay_step(void)
     find_next_sync_point_and_drift();
     gpu_step_sidx_invalidate();
     gizmo_full_drift_to(All.Ti_Current);
-    domain_Decomposition(0, 0, 0, 0);
-    DomainReconstructFlag = 0;
+    if(NTask > 1)
+    {
+        domain_Decomposition(0, 0, 0, 0);
+        DomainReconstructFlag = 0;
+    }
     TreeReconstructFlag = 1;
     gravity_clear_pending_motion_bounds();
     compute_grav_accelerations();
@@ -309,6 +312,18 @@ void run(void)
          * current -- not even for the few statements before the poll exits. */
         gizmo_exit_bad_stop_if_requested("run:restart_treebuild");
         if(gizmo_full_drift_ti() == All.Ti_Current) {gpu_gravity_tree_mark_born_current(All.Ti_Current);}
+#ifdef HYDRO_DIFFERENTIABLE
+        if(All.DiffObjectiveMode != 0 || All.DiffAdjointSeedFile[0] != '\0')
+        {
+            if(ThisTask == 0)
+            {
+                printf("HYDRO_DIFFERENTIABLE: RestartFlag == 1 cannot differentiate across a restart boundary "
+                       "(Revolve checkpoints are not persisted in restart files). Run from RestartFlag == 0.\n");
+                fflush(stdout);
+            }
+            endrun(88403);
+        }
+#endif
     }
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
     eos_limits_emit(1); /* what startup needed, before any step */

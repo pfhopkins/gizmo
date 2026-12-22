@@ -3393,6 +3393,10 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.DiffObjectiveMode;
       id[nt++] = INT;
 
+      strcpy(tag[nt], "DiffDensityTol");
+      addr[nt] = &All.DiffDensityTol;
+      id[nt++] = REAL;
+
       strcpy(tag[nt], "DiffAdjointSeedFile");
       addr[nt] = All.DiffAdjointSeedFile;
       strcap[nt] = sizeof(All.DiffAdjointSeedFile);
@@ -3856,6 +3860,7 @@ void read_parameter_file(char *fname)
 #ifdef HYDRO_DIFFERENTIABLE
                 if(strcmp("DiffRevolveSnapshots",tag[i])==0) {*((int *)addr[i])=16; continue;} /* default: 16 Revolve checkpoint slots */
                 if(strcmp("DiffObjectiveMode",tag[i])==0) {*((int *)addr[i])=0; continue;} /* default: read DiffAdjointSeedFile (or skip if empty) */
+                if(strcmp("DiffDensityTol",tag[i])==0) {*((double *)addr[i])=1.0e-11; continue;} /* default: tight 1e-11 relative density tolerance for exact FD parity (set e.g. 1e-6 for faster optimization) */
                 if(strcmp("DiffAdjointSeedFile",tag[i])==0) {strcpy((char *)addr[i], ""); continue;} /* default: empty (no seed file) */
                 if(strcmp("DiffAdjointGradFile",tag[i])==0) {strcpy((char *)addr[i], ""); continue;} /* default: empty (write to OutputDir/adjoint_grad.hdf5 if active) */
 #endif

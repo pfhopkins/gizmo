@@ -4361,17 +4361,20 @@ All numerical methods include purely numerical parameters (for example, the Cour
 **DivBcleaningParabolicSigma**/**DivBcleaningHyperbolicSigma**: Dimensionless parameters which control the normalization of the parabolic and hyperbolic components of the divergence-cleaning scheme. The "default" values =1 will use the same values recommended by Tricco+Price (for SPH) or Gaburov & Nitadori 2010 (for non-SPH); see those papers for details. 
 
 
-When running with `HYDRO_DIFFERENTIABLE`, the reverse-mode adjoint sweep at the end of `run()` is configured by four optional parameters:
+When running with `HYDRO_DIFFERENTIABLE`, the reverse-mode adjoint sweep at the end of `run()` is configured by five optional parameters:
 
     %---------- Differentiable Hydro/MHD Parameters (HYDRO_DIFFERENTIABLE on) ----------
     DiffRevolveSnapshots    16                      % max Revolve binomial checkpoints in memory
     DiffObjectiveMode       0                       % 0=external HDF5 seed file, 1=built-in L2 objective
+    DiffDensityTol          1e-11                   % relative density ngb tolerance (1e-11 for FD; ~1e-6 for fast opt)
     DiffAdjointSeedFile     seed.hdf5               % HDF5 /PartType0 seed (dL_dCoordinates, dL_dVelocities, ...)
     DiffAdjointGradFile     output/adjoint_grad.hdf5 % output HDF5 path for initial-condition gradients
 
 **DiffRevolveSnapshots**: Maximum number of full gas-state checkpoints held in memory during the forward pass and Griewank–Walther Revolve reverse sweep (default `16`). Smaller values trade additional forward replay steps for bounded $O(S)$ memory while producing identical gradients to machine precision.
 
 **DiffObjectiveMode**: Selects how final-time adjoints are seeded at the end of the forward integration: `0` (default) reads user-supplied partial derivatives from `DiffAdjointSeedFile` (skipping the reverse sweep if empty), and `1` uses a built-in smooth $L_2$ test objective on the final gas state.
+
+**DiffDensityTol**: Relative neighbor-count tolerance applied to `density()` under `HYDRO_DIFFERENTIABLE` so the implicit-function-theorem kernel-radius adjoint is accurate (default `1e-11`, matching high-precision finite-difference verification; setting `1e-6`–`1e-5` accelerates iterative optimization such as Adam/L-BFGS substantially in strong shocks).
 
 **DiffAdjointSeedFile**: Path to an HDF5 file containing `/PartType0/ParticleIDs` and any subset of `dL_dCoordinates`, `dL_dVelocities`, `dL_dMasses`, `dL_dInternalEnergy`, `dL_dMagneticField`, and `dL_dDivergenceOfMagneticField` specifying $\partial \mathcal{L}/\partial y(t_{\rm max})$ for the reverse sweep.
 

@@ -234,8 +234,10 @@ static void capture_checkpoint(int step_idx, DiffCheckpoint &ckpt)
     }
 }
 
-/* Restore local P[] / CellP[] and time counters from a saved checkpoint */
-static void restore_checkpoint(const DiffCheckpoint &ckpt)
+/* Restore local P[] / CellP[] and time counters from a saved checkpoint.
+ * Set rebuild_tree=true only when compute_hydro_densities_and_forces() will be called
+ * directly before any replay step drifts/rebuilds the tree (e.g. initial t=t0 pass). */
+static void restore_checkpoint(const DiffCheckpoint &ckpt, bool rebuild_tree)
 {
     All.Ti_Current = ckpt.ti_current;
     All.Previous_Ti_Current = ckpt.prev_ti_current;
@@ -322,9 +324,12 @@ static void restore_checkpoint(const DiffCheckpoint &ckpt)
     gizmo_full_drift_invalidate();
     gpu_particles_arena_invalidate();
     gpu_step_sidx_invalidate_full();
-    domain_Decomposition(0, 0, 0, 0);
-    TreeReconstructFlag = 1;
-    compute_grav_accelerations();
+    if(rebuild_tree)
+    {
+        if(NTask > 1) {domain_Decomposition(0, 0, 0, 0);}
+        TreeReconstructFlag = 1;
+        compute_grav_accelerations();
+    }
 }
 
 /* Remap adjoint state by invariant particle ID across local reorderings or MPI domain migrations */
@@ -3679,7 +3684,7 @@ void gizmo_diff_run_adjoint_sweep(void (*run_one_step_fn)(void))
             DiffRevolveStack.pop_back();
         }
         int cur_step = DiffRevolveStack.back().step_index;
-        restore_checkpoint(DiffRevolveStack.back());
+        restore_checkpoint(DiffRevolveStack.back(), false);
 
         /* Advance from nearest Revolve checkpoint to `target` using optimal binomial jumps */
         while(cur_step < target)
@@ -3727,7 +3732,7 @@ void gizmo_diff_run_adjoint_sweep(void (*run_one_step_fn)(void))
 
     /* Final reverse pass at t = t0: backpropagate (acc_0_bar, du_0_bar, ...) through
      * the initial compute_hydro_densities_and_forces() call in run()! */
-    restore_checkpoint(DiffIcCheckpoint);
+    restore_checkpoint(DiffIcCheckpoint, true);
     DiffCurrentReplayDt = 0.0;
     DiffCorridorAdjointMode = 2;
     compute_hydro_densities_and_forces();

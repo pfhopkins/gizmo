@@ -852,6 +852,7 @@ struct global_data_all_processes
 #ifdef HYDRO_DIFFERENTIABLE
   int    DiffRevolveSnapshots;                                /*!< Revolve binomial checkpoint slot count (default 16) */
   int    DiffObjectiveMode;                                   /*!< 0=seed from DiffAdjointSeedFile (skip if empty), 1=weighted L2 state test objective */
+  double DiffDensityTol;                                      /*!< relative density neighbor tolerance for IFT smoothness (default 1e-11; 1e-6 for fast optimization) */
   char   DiffAdjointSeedFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];  /*!< optional HDF5 file with PartType0 final-state adjoint seeds */
   char   DiffAdjointGradFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];  /*!< output HDF5 file for PartType0 initial-condition gradients */
 #endif

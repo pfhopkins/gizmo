@@ -155,6 +155,9 @@ DensitySpec::CallScalars DensitySpec::populate_call_scalars(
     scalars.max_num_ngb_dev          = host_all->MaxNumNgbDeviation;
     scalars.min_kernel_radius        = host_all->MinKernelRadius;
     scalars.max_kernel_radius        = host_all->MaxKernelRadius;
+#ifdef HYDRO_DIFFERENTIABLE
+    scalars.diff_density_tol         = host_all->DiffDensityTol;
+#endif
 
 #ifdef SINK_PARTICLES
     scalars.sink_ngb_factor          = host_all->SinkNgbFactor;

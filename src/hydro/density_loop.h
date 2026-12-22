@@ -223,6 +223,9 @@ struct DensityCallScalars {
     double       max_num_ngb_dev;    /* All.MaxNumNgbDeviation */
     double       min_kernel_radius;  /* All.MinKernelRadius */
     double       max_kernel_radius;  /* All.MaxKernelRadius */
+#ifdef HYDRO_DIFFERENTIABLE
+    double       diff_density_tol;   /* All.DiffDensityTol */
+#endif
 
     /* Sink-specific bisection overrides (only present when sinks compiled). */
 #ifdef SINK_PARTICLES
@@ -778,7 +781,8 @@ struct DensitySpec {
             if (cs.max_num_ngb_dev > 0.05) desnumngbdev = 0.05;
         }
 #ifdef HYDRO_DIFFERENTIABLE
-        if (desnumngbdev > 1.0e-11 * desnumngb) desnumngbdev = 1.0e-11 * desnumngb;
+        const double diff_tol = (cs.diff_density_tol > 0.0) ? cs.diff_density_tol : 1.0e-11;
+        if (desnumngbdev > diff_tol * desnumngb) desnumngbdev = diff_tol * desnumngb;
 #endif
         const double desnumngbdev_0 = desnumngbdev;
 
@@ -1074,7 +1078,8 @@ struct DensitySpec {
              * particle done. */
             if (scratch.left > 0 && scratch.right > 0) {
 #ifdef HYDRO_DIFFERENTIABLE
-                const double bracket_rel_tol = (iter > 50) ? 1.0e-5 : 1.0e-12;
+                const double diff_btol = DMAX(1.0e-12, 0.1 * ((cs.diff_density_tol > 0.0) ? cs.diff_density_tol : 1.0e-11));
+                const double bracket_rel_tol = (iter > 50) ? DMAX(1.0e-5, diff_btol) : diff_btol;
 #else
                 const double bracket_rel_tol = 1.0e-3;
 #endif
@@ -1104,6 +1109,7 @@ struct DensitySpec {
                 if (scratch.right > 0 && scratch.left > 0) {
                     /* both brackets set: geometric interpolation */
                     double maxjump = 0;
+                    (void)maxjump;
 #ifndef HYDRO_DIFFERENTIABLE
                     if (iter > 1) maxjump = 0.2 * log((double)scratch.right / (double)scratch.left);
 #endif
