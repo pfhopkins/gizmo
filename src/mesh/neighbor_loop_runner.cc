@@ -4433,8 +4433,8 @@ using NlrModeAEdgePolicy = Kokkos::TeamPolicy<
     Kokkos::LaunchBounds<(sizeof(AccumData) > 280 ? 768 : nlr_edge_wave), 2>>;
 
 /* Bound the resident shuffle state by the hydro accumulators in the CAAR
- * (280 B) and M13 (648 B) configurations. The 760 B gradients reduction
- * stays on the existing row-packed path. */
+ * (280 B) and M13 (648 B) configurations. GradientsSpec (760 B on M13) uses
+ * its own zero-LDS grouped shuffle reducer (reduce_row) on HIP. */
 template <typename Spec>
 constexpr bool nlr_mode_a_edge_pack_v =
     NUMDIMS == 3 && Spec::search_mode == MODE_B_SEARCH_SYMMETRIC &&
@@ -4442,6 +4442,7 @@ constexpr bool nlr_mode_a_edge_pack_v =
     Spec::sidx_cache_kind == SidxCacheKind::GasOnly &&
     std::is_same_v<typename Spec::ScatterData, NoScatter> &&
     !nlr_spec_writes_neighbour_motion_v<Spec> &&
+    !std::is_same_v<Spec, GradientsSpec> &&
     sizeof(typename Spec::AccumData) <= 648 &&
     sizeof(typename Spec::AccumData) % sizeof(uint32_t) == 0 &&
     std::is_trivially_copyable_v<typename Spec::AccumData>;
@@ -4449,7 +4450,7 @@ constexpr bool nlr_mode_a_edge_pack_v =
 long long nlr_reverse_skip_hits();
 static long long nlr_edge_calls = 0, nlr_edge_edges = 0, nlr_edge_waves = 0;
 
-KOKKOS_INLINE_FUNCTION int nlr_edge_row(const int64_t *offsets, int lo, int hi, int edge)
+KOKKOS_INLINE_FUNCTION int nlr_edge_row(const int64_t *offsets, int lo, int hi, int64_t edge)
 {
     while(lo < hi) {
         const int mid = lo + (hi - lo) / 2;
@@ -4468,17 +4469,22 @@ struct NlrModeAEdgePackedPairKernel {
     AccumData *accums, *partials;
     const int64_t *offsets;
     const int *neighbors;
-    int rows, edges;
+    int64_t slice_base_edge;
+    int rows, slice_edges;
     typename Spec::CallScalars cs;
 
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember &team) const
     {
 #if defined(__HIP_DEVICE_COMPILE__)
         const int wave = team.league_rank(), lane = team.team_rank();
-        const int wave_start = wave * nlr_edge_wave, edge = wave_start + lane;
+        const int local_wave_start = wave * nlr_edge_wave;
+        const int local_edge = local_wave_start + lane;
+        const bool valid = local_edge < slice_edges;
+        const int64_t wave_start = slice_base_edge + (int64_t)local_wave_start;
+        const int64_t slice_end  = slice_base_edge + (int64_t)slice_edges;
+        const int64_t edge = valid ? (slice_base_edge + (int64_t)local_edge) : wave_start;
         const int first_row = nlr_edge_row(offsets, 0, rows, wave_start);
-        const bool valid = edge < edges;
-        const int row = valid && edge >= offsets[first_row + 1]
+        const int row = (valid && edge >= offsets[first_row + 1])
                       ? nlr_edge_row(offsets, first_row + 1, rows, edge) : first_row;
         AccumData accum;
         Spec::zero_accum(accum);
@@ -4491,12 +4497,17 @@ struct NlrModeAEdgePackedPairKernel {
         }
 
         /* Each segment uses a left-to-right binary tree rooted at its first lane.
-         * All lanes participate in each shuffle, including padding in the last wave. */
-        const int row_start = (int)offsets[row];
-        const int lane_in_segment = edge - (row_start > wave_start ? row_start : wave_start);
-        const int available = valid ? (int)offsets[row + 1] - edge : 0;
+         * All lanes participate in each shuffle, including padding in the last wave.
+         * Keep segment indices strictly 32-bit after subtracting wave/slice bounds. */
+        const int64_t row_start = offsets[row];
+        const int64_t row_end   = offsets[row + 1];
+        const int64_t seg_start = (row_start > wave_start) ? row_start : wave_start;
+        const int64_t seg_end   = (row_end < slice_end) ? row_end : slice_end;
+        const int lane_in_segment = valid ? (int)(edge - seg_start) : 0;
+        const int64_t avail64 = valid ? (seg_end - edge) : 0;
+        const int available = (avail64 > nlr_edge_wave) ? nlr_edge_wave : (int)avail64;
         for(int stride = 1; stride < nlr_edge_wave; stride *= 2) {
-            const bool merge = (lane_in_segment & (2 * stride - 1)) == 0 &&
+            const bool merge = valid && (lane_in_segment & (2 * stride - 1)) == 0 &&
                                stride < available && lane + stride < nlr_edge_wave;
             if(!__any(merge)) {break;}
             AccumData rhs;
@@ -4530,19 +4541,30 @@ struct NlrModeAEdgeFixup {
     typename Spec::AccumData *accums;
     const typename Spec::AccumData *partials;
     const int64_t *offsets;
+    int64_t slice_base_edge;
+    int64_t slice_end_edge;
+    bool is_first_slice;
 
     KOKKOS_INLINE_FUNCTION int operator()(int row) const
     {
-        const int start = (int)offsets[row], end = (int)offsets[row + 1];
-        if(start == end) {
-            Spec::zero_accum(accums[row]);
+        const int64_t start = offsets[row], end = offsets[row + 1];
+        if(start >= end) {
+            if(is_first_slice) {Spec::zero_accum(accums[row]);}
             return 0;
         }
-        const int first = start / nlr_edge_wave, last = (end - 1) / nlr_edge_wave;
-        if(first == last) {return 0;}
+        if(end <= slice_base_edge || start >= slice_end_edge) {return 0;}
+        const int64_t s_beg = (start > slice_base_edge) ? start : slice_base_edge;
+        const int64_t s_end = (end < slice_end_edge) ? end : slice_end_edge;
+        const int first = (int)((s_beg - slice_base_edge) / nlr_edge_wave);
+        const int last  = (int)((s_end - 1 - slice_base_edge) / nlr_edge_wave);
+        /* Case 1 (start >= slice_base_edge): row began in wave `first` (wrote accums[row]);
+         * merge partials[first+1..last]. Case 2 (start < slice_base_edge): row began in an
+         * earlier slice; every intersecting wave [first..last] wrote partials[wave]. */
+        const int merge_start = (start < slice_base_edge) ? first : (first + 1);
+        if(merge_start > last) {return 0;}
         /* Merge directly into the row record to avoid a second large private
          * accumulator in the fix-up kernel. Each row has a single writer. */
-        for(int wave = first + 1; wave <= last; ++wave) {
+        for(int wave = merge_start; wave <= last; ++wave) {
             Spec::merge_accum(accums[row], partials[wave]);
         }
         return 1;
@@ -4552,14 +4574,18 @@ struct NlrModeAEdgeFixup {
 template <typename Spec, typename DeviceCtx>
 static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename Spec::ActiveData *actives,
     typename Spec::AccumData *accums, const int64_t *offsets, const int *neighbors,
-    int rows, int64_t edges, const typename Spec::CallScalars &cs)
+    int rows, int64_t base_edge, int64_t edges, const typename Spec::CallScalars &cs)
 {
     using AccumData = typename Spec::AccumData;
-    if(rows < 256 || edges < 4096 ||
-       edges > (int64_t)(nlr_edge_partial_cap / sizeof(AccumData)) * nlr_edge_wave) {return false;}
+    constexpr int64_t nlr_edge_min_edges = 256;
+    if(rows < 1 || edges < nlr_edge_min_edges) {return false;}
     if(Kokkos::HIP::hip_device_prop().warpSize != nlr_edge_wave) {return false;}
-    const int waves = (int)((edges + nlr_edge_wave - 1) / nlr_edge_wave);
-    const size_t need_bytes = (size_t)waves * sizeof(AccumData);
+    const int max_slice_waves = (int)(nlr_edge_partial_cap / sizeof(AccumData));
+    if(max_slice_waves < 1) {return false;}
+    const int64_t max_slice_edges = (int64_t)max_slice_waves * nlr_edge_wave;
+    const int64_t total_waves = (edges + nlr_edge_wave - 1) / nlr_edge_wave;
+    const int alloc_waves = (total_waves < (int64_t)max_slice_waves) ? (int)total_waves : max_slice_waves;
+    const size_t need_bytes = (size_t)alloc_waves * sizeof(AccumData);
     if(need_bytes > g_nlr_edge_partials_cap) {
         size_t alloc_bytes = need_bytes + (need_bytes >> 2);
         if(alloc_bytes > nlr_edge_partial_cap) {alloc_bytes = nlr_edge_partial_cap;}
@@ -4575,32 +4601,61 @@ static bool nlr_mode_a_launch_edge_packed(const DeviceCtx &ctx, const typename S
         g_nlr_edge_partials_cap = alloc_bytes;
     }
     auto *partials = static_cast<AccumData *>(g_nlr_edge_partials);
+    Kokkos::DefaultExecutionSpace exec;
     try {
-        const auto policy = NlrModeAEdgePolicy<AccumData>(waves, nlr_edge_wave, 1);
-        Kokkos::parallel_for("nlr_edge_pair", policy, NlrModeAEdgePackedPairKernel<Spec, DeviceCtx>{
-            ctx, actives, accums, partials, offsets, neighbors, rows, (int)edges, cs});
-        const NlrModeAEdgeFixup<Spec> fixup{accums, partials, offsets};
-        const auto fixup_policy = Kokkos::RangePolicy<Kokkos::LaunchBounds<nlr_edge_wave, 2>>(0, rows);
+        const bool single_slice = (edges <= max_slice_edges);
         const bool report = ThisTask == 0 && (++nlr_edge_calls % 128 == 1);
-        int split_rows = 0;
-        if(report) {
-            Kokkos::parallel_reduce("nlr_edge_fixup_count", fixup_policy,
-                KOKKOS_LAMBDA(int row, int &count) {count += fixup(row);}, split_rows);
-        } else {
-            Kokkos::parallel_for("nlr_edge_fixup", fixup_policy, fixup);
+        int split_rows = -1;
+        int launch_err = 0;
+        int64_t edge_off = 0;
+        for(int slice_idx = 0; edge_off < edges; ++slice_idx) {
+            const int64_t rem = edges - edge_off;
+            const int slice_edges = (rem < max_slice_edges) ? (int)rem : (int)max_slice_edges;
+            const int slice_waves = (slice_edges + nlr_edge_wave - 1) / nlr_edge_wave;
+            const int64_t slice_base = base_edge + edge_off;
+            const int64_t slice_end  = slice_base + (int64_t)slice_edges;
+            const auto policy = NlrModeAEdgePolicy<AccumData>(exec, slice_waves, nlr_edge_wave, 1);
+            Kokkos::parallel_for("nlr_edge_pair", policy, NlrModeAEdgePackedPairKernel<Spec, DeviceCtx>{
+                ctx, actives, accums, partials, offsets, neighbors, slice_base, rows, slice_edges, cs});
+            if(gizmo_gpu_check_launch_error("nlr_edge_pair", slice_waves)) {
+                launch_err = 1;
+                break;
+            }
+            const NlrModeAEdgeFixup<Spec> fixup{accums, partials, offsets, slice_base, slice_end, slice_idx == 0};
+            const auto fixup_policy = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                                                          Kokkos::LaunchBounds<nlr_edge_wave, 2>>(exec, 0, rows);
+            if(report && single_slice) {
+                split_rows = 0;
+                Kokkos::parallel_reduce("nlr_edge_fixup_count", fixup_policy,
+                    KOKKOS_LAMBDA(int row, int &count) {count += fixup(row);}, split_rows);
+            } else {
+                Kokkos::parallel_for("nlr_edge_fixup", fixup_policy, fixup);
+            }
+            if(gizmo_gpu_check_launch_error("nlr_edge_fixup", rows)) {
+                launch_err = 1;
+                break;
+            }
+            edge_off += (int64_t)slice_edges;
         }
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("nlr_edge_pair", waves, -1);
-        if(ThisTask == 0) {
-            nlr_edge_edges += edges;
-            nlr_edge_waves += waves;
-            if(report) {
-                printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=%d (sampled call) rev_skip_hits=%lld\n",
-                       nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, split_rows, nlr_reverse_skip_hits());
+        exec.fence("nlr_edge_pack");
+        if(!launch_err) {
+            gizmo_gpu_check_last_error("nlr_edge_pair", (int)std::min<int64_t>(total_waves, (int64_t)INT_MAX), -1);
+            if(ThisTask == 0) {
+                nlr_edge_edges += edges;
+                nlr_edge_waves += total_waves;
+                if(report) {
+                    if(split_rows >= 0) {
+                        printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=%d (sampled call) rev_skip_hits=%lld\n",
+                               nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, split_rows, nlr_reverse_skip_hits());
+                    } else {
+                        printf("..nlr_edge_pack rank0 calls=%lld edges=%lld waves=%lld split_rows=n/a (sampled call) rev_skip_hits=%lld\n",
+                               nlr_edge_calls, nlr_edge_edges, nlr_edge_waves, nlr_reverse_skip_hits());
+                    }
+                }
             }
         }
     } catch(...) {
-        Kokkos::fence("nlr_edge_pack recovery");
+        exec.fence("nlr_edge_pack recovery");
         throw;
     }
     return true;
@@ -4643,7 +4698,16 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
         } else {
             target = (Spec::search_mode == MODE_B_SEARCH_ONEWAY)
                      ? NLR_TEAM_WIDTH_ONEWAY : NLR_TEAM_WIDTH_SYMMETRIC;
-            if(sizeof(typename Spec::AccumData) > NLR_TEAM_FAT_ACCUM_BYTES) {
+#if defined(KOKKOS_ENABLE_HIP)
+            /* On HIP, GradientsSpec uses grouped register-shuffle reduce_row (zero
+             * accumulator LDS). When the caller supplies CSR counts (run_mode_a),
+             * exempt it from the LDS fat-accumulator clamp so it follows degree-adaptive
+             * width selection (width 32 for avg_deg<=36, width 64 for high-degree rows). */
+            const bool fat_accum_uses_lds = !(std::is_same_v<Spec, GradientsSpec> && num_active > 0 && total_pairs >= 0);
+#else
+            constexpr bool fat_accum_uses_lds = true;
+#endif
+            if(fat_accum_uses_lds && sizeof(typename Spec::AccumData) > NLR_TEAM_FAT_ACCUM_BYTES) {
                 target = NLR_TEAM_WIDTH_FAT_ACCUM;
             }
 #if defined(KOKKOS_ENABLE_HIP)
@@ -4653,7 +4717,7 @@ static int nlr_mode_a_team_width(const Functor& f, int num_active = 0, int64_t t
              * instead of leaving >50% of lanes idle:
              *   - avg_deg <= 18 and small accum (<= 64 B):                width 16 (4 rows/wf)
              *   - avg_deg <= 36 (e.g. 3D MFM hydro degree ~28-32):        width 32 (2 rows/wf)
-             *   - avg_deg >  36 (high-degree SPH / Wendland):             full width 64. */
+             *   - avg_deg >  36 (high-degree SPH / Wendland / M13):       full width 64. */
             else if(Spec::search_mode != MODE_B_SEARCH_ONEWAY && target > 32 && num_active > 0 && total_pairs >= 0) {
                 const int64_t avg_deg = total_pairs / num_active;
                 if(avg_deg <= 18 && sizeof(typename Spec::AccumData) <= 64) {
@@ -5271,9 +5335,34 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                 bool edge_packed = false;
 #if defined(KOKKOS_ENABLE_HIP)
                 if constexpr (nlr_mode_a_edge_pack_v<Spec>) {
-                    if(n == N && n >= 256 && team_width > 1) {
-                        edge_packed = nlr_mode_a_launch_edge_packed<Spec>(ctx, d_actives, d_accums,
-                            offsets, neighbors, n, gnl.total_pairs, cs);
+                    if(n >= 1 && Kokkos::HIP::hip_device_prop().warpSize == nlr_edge_wave) {
+                        int64_t chunk_base_edge = 0;
+                        int64_t chunk_edges = gnl.total_pairs;
+                        bool bounds_ok = true;
+                        if(c0 > 0 || n < N) {
+                            /* Chunked dispatch (e.g. GradientsIterSpec): read the two chunk
+                             * boundary offsets directly if host-coherent, else via deep_copy. */
+                            if(gizmo_gpu_memory_is_host_coherent()) {
+                                chunk_base_edge = offsets[c0];
+                                chunk_edges = offsets[c0 + n] - chunk_base_edge;
+                            } else {
+                                Kokkos::DefaultExecutionSpace b_exec;
+                                int64_t chunk_end_edge = 0;
+                                Kokkos::View<int64_t, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                                    h_beg(&chunk_base_edge), h_end(&chunk_end_edge);
+                                Kokkos::View<const int64_t, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+                                    d_beg(offsets + c0), d_end(offsets + c0 + n);
+                                Kokkos::deep_copy(b_exec, h_beg, d_beg);
+                                Kokkos::deep_copy(b_exec, h_end, d_end);
+                                b_exec.fence("nlr_edge_chunk_bounds");
+                                chunk_edges = chunk_end_edge - chunk_base_edge;
+                            }
+                            bounds_ok = (chunk_base_edge >= 0 && chunk_edges >= 0);
+                        }
+                        if(bounds_ok) {
+                            edge_packed = nlr_mode_a_launch_edge_packed<Spec>(ctx, d_actives, d_accums,
+                                offsets + c0, neighbors, n, chunk_base_edge, chunk_edges, cs);
+                        }
                     }
                 }
 #endif
