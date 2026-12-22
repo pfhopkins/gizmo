@@ -1,58 +1,37 @@
-/* gpu_all_mirror.h — per-TU device-visible mirror of `All`, with central
- * auto-registered sync.
+/* gpu_all_mirror.h — per-TU pure-HBM device mirror of `All`, with central
+ * auto-registered resolver sync and HBM broadcast publication.
  *
- * Each GPU TU that includes this header gets its own private
- * `static __managed__ AllDeviceMirror` plus an automatic, three-layer
- * registration of its address with a central registry owned by
- * cooling/cooling.cc:
+ * Each GPU TU that includes this header gets its own private pure-device HBM
+ * `static __device__ AllDeviceMirror` (NOT `__managed__`, avoiding unprefetched
+ * fine-grain host-DRAM fetches across every GPU kernel) plus automatic
+ * registration of a pure-host symbol-resolver callback with the central
+ * registry owned by cooling/cooling.cc:
  *
- *   1. __attribute__((constructor)) function — fires at C++ runtime
- *      startup (before main). Registers on CUDA, where the mirror's
- *      address is a link-time constant. Registers NOTHING on HIP: the
- *      address is still NULL at that point (see the note on
- *      gizmo_all_device_mirror_register_this_tu below), so on AMD this
- *      layer contributes no registrations at all.
- *   2. Dispatch-boundary forced registration — every call to
- *      GIZMO_GPU_ENSURE_ALL_FRESH() runs gizmo_all_device_mirror_register_this_tu()
- *      first, so a TU whose constructor registered nothing still registers
- *      on its first GPU dispatch. Correctness belt, and the ONLY layer
- *      that registers anything on HIP.
- *   3. Registry de-duplication — double registration is harmless.
- *
- * Because layer 2 is load-bearing on HIP, a GPU TU that launches kernels
- * without ever calling GIZMO_GPU_ENSURE_ALL_FRESH() never registers its
- * mirror, and every device-side `All.*` read in it returns ZERO — silently,
- * with no crash, correct on CPU and CUDA, wrong on HIP. Place the call at
- * an entry point that runs before every kernel launch in the TU (a coarse
- * dispatch boundary, not immediately before one kernel); helpers reached
- * only through such an entry point need no call of their own.
- * To review coverage, list the .cc files that dispatch Kokkos work and
- * confirm each has a belt call or a deliberate exemption:
- *   grep -rlE 'Kokkos::parallel_(for|reduce|scan)' --include=*.cc src
- * then check each hit for GIZMO_GPU_ENSURE_ALL_FRESH. This is a review aid,
- * not a proof: whether an existing call actually precedes every launch
- * still has to be read out of the code.
+ *   1. __attribute__((constructor)) function — fires before main() on both
+ *      HIP and CUDA, touching ZERO GPU runtime APIs (safe before MPI_Init /
+ *      Kokkos::initialize select the rank's GPU). Registers only a host
+ *      function pointer that resolves this TU's `AllDeviceMirror` via
+ *      hipGetSymbolAddress / cudaGetSymbolAddress on first sync.
+ *   2. Dispatch-boundary belt — every call to GIZMO_GPU_ENSURE_ALL_FRESH()
+ *      ensures this TU's resolver is registered and invokes gizmo_gpu_sync_all().
+ *   3. Lazy resolution & HBM broadcast — gizmo_gpu_sync_all() resolves any new
+ *      TU resolvers on the bound Kokkos GPU (failing closed on resolution or
+ *      duplicate-address errors), performs ONE single H2D copy into a staging
+ *      HBM buffer when host `All` bytes change, and broadcasts at HBM bandwidth
+ *      into all registered TU mirrors on the Kokkos execution stream.
  *
  * During the device compilation pass (__CUDA_ARCH__ /
  * __HIP_DEVICE_COMPILE__), `#define All AllDeviceMirror` redirects
- * device-side `All.*` reads to the TU's local mirror, which the central
- * `gizmo_gpu_sync_all()` copies from host `All` before GPU dispatches
- * whenever host `All` bytes or the mirror registry changed (skipping the
- * copy and fences when unchanged; callers needing an unconditional device
- * barrier call `gizmo_gpu_fence_device()`). Host-pass reads in the same TU
- * see the regular host extern `All` (no host-wrapper macro trap).
+ * device-side `All.*` reads to the TU's local HBM mirror. Host-pass reads in
+ * the same TU see the regular host extern `All`. Keeping `All` mapped to a
+ * single identifier preserves scoped enums/identifiers named `All`.
  *
  * Why per-TU mirrors rather than one shared symbol:
  * Cross-TU `extern __managed__` and `extern __device__` both require
  * CUDA Relocatable Device Code (`-rdc=true` / `-dc`), which this
- * Makefile does not enable. Without RDC, every cross-TU device-symbol
- * declaration becomes a per-TU definition with its own backing
- * allocation (`cudaGetSymbolAddress` returned err=cudaErrorInvalidSymbol
- * in non-defining TUs on Vista's nvcc/Kokkos toolchain — measured
- * 2026-05-17). Per-TU mirrors with auto-registered central sync gives
- * the same correctness and the same author-facing API as a single
- * shared mirror would, without the RDC requirement. Cost: ~30 × 33KB =
- * ~1MB managed memory per rank, all identical post-sync. Negligible.
+ * Makefile does not enable. Per-TU `static __device__` mirrors with a single
+ * H2D copy + HBM broadcast kernel give identical single-source ergonomics and
+ * pure-HBM scalar/L1-cached reads without RDC (~2–3 MB total HBM per rank).
  *
  * On host-only Kokkos backends (GIZMO_GPU_COMPILER undef): `All` is the
  * regular host extern; no mirror exists.
@@ -99,50 +78,66 @@ extern struct global_data_all_processes All;
 
 #if defined(GIZMO_GPU_COMPILER)
 
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+#include <hip/hip_runtime.h>
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+#include <cuda_runtime.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 /* Central registry entry point. Defined in cooling/cooling.cc using a
  * Meyer's-singleton vector so static-init-order across TUs is safe.
- * De-duplicates on call so multiple registrations of the same address
- * are harmless. */
-void gizmo_register_all_device_mirror(struct global_data_all_processes *mirror);
+ * Registers a pure-host per-TU symbol resolver callback (NO GPU runtime call
+ * before main()) that resolves this TU's pure-HBM `static __device__ AllDeviceMirror`
+ * address after MPI + Kokkos device selection. De-duplicates on call. */
+typedef void *(*gizmo_all_device_addr_fn_t)(void);
+void gizmo_register_all_device_resolver(gizmo_all_device_addr_fn_t resolver);
 #ifdef __cplusplus
 }
 #endif
 
-/* Per-TU private mirror in managed memory. `static __managed__` gives
-   each TU its own internal-linkage symbol. */
-static __managed__ struct global_data_all_processes AllDeviceMirror;
+/* Per-TU private mirror in pure device HBM (`static __device__`, NOT `__managed__`).
+ * Every device-side `All.*` read hits pure HBM through the GPU scalar/L1 cache with
+ * zero pointer indirection and zero fine-grain host-DRAM traffic. Keeping `All`
+ * mapped to a single identifier (`AllDeviceMirror`) preserves scoped enums/identifiers
+ * named `All` across all headers. */
+static __device__ struct global_data_all_processes AllDeviceMirror;
 
-/* Per-TU forced registration helper. Static inline + function-local
- * static bool means each TU has its own copy of both function and flag;
- * the flag fast-paths the no-op case after first call. Called by both
- * the auto-registration constructor below and by GIZMO_GPU_ENSURE_ALL_FRESH()
- * for defense-in-depth against constructor elision. */
+static void *gizmo_all_device_mirror_addr_this_tu(void)
+{
+    void *p = nullptr;
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+    if(hipGetSymbolAddress(&p, HIP_SYMBOL(AllDeviceMirror)) == hipSuccess && p) {
+        return p;
+    }
+    (void) hipGetLastError();
+    return nullptr;
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+    if(cudaGetSymbolAddress(&p, AllDeviceMirror) == cudaSuccess && p) {
+        return p;
+    }
+    (void) cudaGetLastError();
+    return nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+/* Per-TU registration helper. Touches ZERO HIP/CUDA runtime APIs, so it is safe
+ * to invoke from pre-main __attribute__((constructor)) on multi-GPU nodes before
+ * MPI_Init / Kokkos::initialize select the rank's GPU. */
 static inline void gizmo_all_device_mirror_register_this_tu(void) {
     static bool registered = false;
     if(!registered) {
-        /* HIP: &AllDeviceMirror (a static __managed__ global) is NULL until the
-         * runtime's managed-var init constructor has run, which may fire AFTER
-         * this __attribute__((constructor)). Only mark registered once a valid
-         * (non-NULL) address is captured, so the post-init call from
-         * GIZMO_GPU_ENSURE_ALL_FRESH() registers the real address. On CUDA the
-         * address is a valid link-time constant, so this registers on first call. */
-        struct global_data_all_processes *p = &AllDeviceMirror;
-        if(p) {
-            gizmo_register_all_device_mirror(p);
-            registered = true;
-        }
+        gizmo_register_all_device_resolver(&gizmo_all_device_mirror_addr_this_tu);
+        registered = true;
     }
 }
 
 /* Broad safety net. Fires before main() in every GPU TU that
- * includes this header. Per-TU anonymous-namespace + static keeps the
- * function file-local. __attribute__((constructor)) is harder to elide
- * than an anonymous-namespace static object's constructor (which was
- * observed silently dropped in ~28 of ~30 TUs on Vista's nvcc/Kokkos
- * toolchain). */
+ * includes this header. Registers only a host function pointer (no GPU API calls). */
 namespace {
     __attribute__((constructor))
     static void _gizmo_all_device_mirror_autoreg(void) {

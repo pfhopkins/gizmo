@@ -808,26 +808,26 @@ struct node_motion_prediction {
  * special-type mass for the sink centre). The momentum is then spent. Node masses and luminosities
  * are finite and non-negative; a zero weight means no particles of that kind, so there is no velocity
  * to change and the momentum is dropped. */
-template <class Node>
+template <class Node, bool kGeomOnly = false, bool kNeedSink = true>
 KOKKOS_INLINE_FUNCTION static void node_motion_fold_kick(const Node &n)
 {
     const double mass = n.mass();
     const double fac  = (mass > 0) ? (1.0 / mass) : 0.0;
     for(int j = 0; j < 3; j++) {n.vs(j) = (MyFloat)((double) n.vs(j) + fac * (double) n.dp(j)); n.dp(j) = 0;}
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    {
+    if constexpr (!kGeomOnly) {
         const double l_tot = n.lum_tot(), fac_lum = (l_tot > 0) ? (1.0 / l_tot) : 0.0;
         for(int j = 0; j < 3; j++) {n.rt_vs(j) = (MyFloat)((double) n.rt_vs(j) + fac_lum * (double) n.rt_dp(j)); n.rt_dp(j) = 0;}
     }
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    {
+    if constexpr (!kGeomOnly) {
         const double mass_dm = n.mass_dm(), fac_dm = (mass_dm > 0) ? (1.0 / mass_dm) : 0.0;
         for(int j = 0; j < 3; j++) {n.vs_dm(j) = (MyFloat)((double) n.vs_dm(j) + fac_dm * (double) n.dp_dm(j)); n.dp_dm(j) = 0;}
     }
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-    {
+    if constexpr (!kGeomOnly || kNeedSink) {
         const double sink_mass = n.sink_mass(), fac_sink = (sink_mass > 0) ? (1.0 / sink_mass) : 0.0;
         for(int j = 0; j < 3; j++) {n.sink_vel(j) = (MyFloat)((double) n.sink_vel(j) + fac_sink * (double) n.sink_dp(j)); n.sink_dp(j) = 0;}
     }
@@ -838,19 +838,19 @@ KOKKOS_INLINE_FUNCTION static void node_motion_fold_kick(const Node &n)
  * can have moved over dt_widen. Every centre moves on the same clock as s: a sink centre left behind
  * would give the nearest-sink distance, the sink timestep criteria and the direct-gravity monopole
  * subtraction a position from a different time. */
-template <class Node>
+template <class Node, bool kGeomOnly = false, bool kNeedSink = true>
 KOKKOS_INLINE_FUNCTION static void node_motion_advance(const Node &n, double dt_drift, double dt_widen)
 {
     for(int j = 0; j < 3; j++) {
         n.s(j) = (MyFloat)((double) n.s(j) + (double) n.vs(j) * dt_drift);
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        n.rt_s(j) = (MyFloat)((double) n.rt_s(j) + (double) n.rt_vs(j) * dt_drift);
+        if constexpr (!kGeomOnly) {n.rt_s(j) = (MyFloat)((double) n.rt_s(j) + (double) n.rt_vs(j) * dt_drift);}
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-        n.s_dm(j) = (MyFloat)((double) n.s_dm(j) + (double) n.vs_dm(j) * dt_drift);
+        if constexpr (!kGeomOnly) {n.s_dm(j) = (MyFloat)((double) n.s_dm(j) + (double) n.vs_dm(j) * dt_drift);}
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-        n.sink_pos(j) = (MyFloat)((double) n.sink_pos(j) + (double) n.sink_vel(j) * dt_drift);
+        if constexpr (!kGeomOnly || kNeedSink) {n.sink_pos(j) = (MyFloat)((double) n.sink_pos(j) + (double) n.sink_vel(j) * dt_drift);}
 #endif
     }
     n.len() = (MyFloat)((double) n.len() + TREE_NODE_WIDENING_DELTA(n.vmax(), dt_widen));

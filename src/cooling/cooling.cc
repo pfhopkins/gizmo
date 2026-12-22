@@ -6702,6 +6702,10 @@ void gizmo_kokkos_finalize(void)
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();
 #endif
+    {
+        void gizmo_gpu_all_mirror_release(void);
+        gizmo_gpu_all_mirror_release();
+    }
     Kokkos::finalize();
 }
 /* Best-effort drain of in-flight device work. Used by the reviewed hard-abort
@@ -6710,48 +6714,295 @@ void gizmo_kokkos_finalize(void)
  * before Kokkos init or after finalize. */
 void gizmo_kokkos_fence(void) { if(Kokkos::is_initialized() && !Kokkos::is_finalized()) { Kokkos::fence(); } }
 
-/* Central registry of per-TU AllDeviceMirror addresses.
- * Each GPU TU's gpu_all_mirror.h include instantiates a private
- * `static __managed__ AllDeviceMirror` plus auto-registration via a
- * __attribute__((constructor)) function AND via the dispatch-boundary
- * GIZMO_GPU_ENSURE_ALL_FRESH() macro. Either path lands here. The
- * registry de-duplicates so double registration is harmless.
- * Meyer's-singleton vector keeps static-init-order across TUs safe. */
+/* Central registry of per-TU AllDeviceMirror symbol resolvers and pure-HBM
+ * broadcast publication of `All`.
+ *
+ * Pre-main constructors register ONLY host function pointers (touching zero
+ * GPU runtime APIs before MPI_Init / Kokkos::initialize select the rank's GPU).
+ * On first gizmo_gpu_sync_all() after device binding, each TU's pure-HBM
+ * `static __device__ AllDeviceMirror` address is resolved once on the rank's
+ * bound GPU. When host `All` bytes or the registry change, one single 37 KB H2D
+ * DMA publishes into `g_all_device_hbm`, followed by one tiny HBM-bandwidth
+ * broadcast kernel populating every registered TU mirror. Fails closed on any
+ * allocation, resolution, copy, launch, or sync error so no kernel can ever
+ * observe stale or zero-initialized `All`. */
 #if defined(GIZMO_GPU_COMPILER)
-static std::vector<struct global_data_all_processes *> &gizmo_all_device_mirror_registry(void)
+static std::vector<gizmo_all_device_addr_fn_t> &gizmo_all_device_resolver_registry(void)
 {
-    static std::vector<struct global_data_all_processes *> reg;
+    static std::vector<gizmo_all_device_addr_fn_t> reg;
     return reg;
 }
-extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processes *m)
+extern "C" void gizmo_register_all_device_resolver(gizmo_all_device_addr_fn_t resolver)
 {
-    if(!m) return;  /* HIP: ignore a pre-managed-init NULL &AllDeviceMirror capture */
-    auto &reg = gizmo_all_device_mirror_registry();
-    for(auto *x : reg) { if(x == m) return; }
-    reg.push_back(m);
+    if(!resolver) return;
+    auto &reg = gizmo_all_device_resolver_registry();
+    for(auto fn : reg) { if(fn == resolver) return; }
+    reg.push_back(resolver);
 }
+
+static struct global_data_all_processes *g_all_device_hbm = nullptr;
+static struct global_data_all_processes *g_all_pinned_host = nullptr;
+static void **g_all_dst_ptrs_dev = nullptr;
+static void **g_all_dst_ptrs_pinned = nullptr;
+static size_t g_all_dst_ptrs_cap = 0;
+static std::vector<void *> g_all_resolved_ptrs;
+static size_t g_all_resolved_reg_count = 0;
+static int    g_all_bound_device = -1;
+static int    g_all_has_synced = 0;
+static struct global_data_all_processes g_all_last_synced;
 #endif
 
-/* Central host->device sync. Fences before updating per-TU mirrors only when host All
-   bytes or the registered mirror count changed since the previous sync, avoiding redundant
-   fences and ~1 MB UVM re-copies across repeated calls within a single step. On host-only
-   Kokkos backends there are no device mirrors, so this is a no-op. */
+void gizmo_gpu_all_mirror_release(void)
+{
+#if defined(GIZMO_GPU_COMPILER)
+    if(g_all_bound_device >= 0) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+        (void) hipSetDevice(g_all_bound_device);
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+        (void) cudaSetDevice(g_all_bound_device);
+#endif
+    }
+    if(g_all_device_hbm) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+        (void) hipFree(g_all_device_hbm);
+        (void) hipGetLastError();
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+        (void) cudaFree(g_all_device_hbm);
+        (void) cudaGetLastError();
+#endif
+        g_all_device_hbm = nullptr;
+    }
+    if(g_all_dst_ptrs_dev) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+        (void) hipFree(g_all_dst_ptrs_dev);
+        (void) hipGetLastError();
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+        (void) cudaFree(g_all_dst_ptrs_dev);
+        (void) cudaGetLastError();
+#endif
+        g_all_dst_ptrs_dev = nullptr;
+        g_all_dst_ptrs_cap = 0;
+    }
+    if(g_all_dst_ptrs_pinned) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+        (void) hipHostFree(g_all_dst_ptrs_pinned);
+        (void) hipGetLastError();
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+        (void) cudaFreeHost(g_all_dst_ptrs_pinned);
+        (void) cudaGetLastError();
+#endif
+        g_all_dst_ptrs_pinned = nullptr;
+    }
+    if(g_all_pinned_host) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+        (void) hipHostFree(g_all_pinned_host);
+        (void) hipGetLastError();
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+        (void) cudaFreeHost(g_all_pinned_host);
+        (void) cudaGetLastError();
+#endif
+        g_all_pinned_host = nullptr;
+    }
+    g_all_resolved_ptrs.clear();
+    g_all_resolved_reg_count = 0;
+    g_all_bound_device = -1;
+    g_all_has_synced = 0;
+#endif
+}
+
+/* Central host->device sync. Resolves per-TU pure-HBM AllDeviceMirror symbols
+   after Kokkos device selection, stages host All via one single H2D copy, and
+   broadcasts at HBM bandwidth to all registered TUs whenever All bytes or the
+   registry changed. On host-only Kokkos backends this is a no-op. */
 void gizmo_gpu_sync_all(void) {
 #if defined(GIZMO_GPU_COMPILER)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
-    auto &reg = gizmo_all_device_mirror_registry();
-    static struct global_data_all_processes s_last_synced_all;
-    static size_t s_last_reg_size = 0;
-    static int s_has_synced = 0;
-    if(s_has_synced && reg.size() == s_last_reg_size
-       && gizmo_all_mirror_equal(s_last_synced_all, *host_all)) {
+    auto &reg = gizmo_all_device_resolver_registry();
+    const bool need_resolve = (g_all_device_hbm == nullptr || g_all_resolved_reg_count < reg.size());
+    const bool need_copy = (!g_all_has_synced || !gizmo_all_mirror_equal(g_all_last_synced, *host_all));
+    if(!need_resolve && !need_copy) {
         return;
     }
-    Kokkos::fence();
-    for(auto *m : reg) { if(m) *m = *host_all; }  /* skip any residual NULL (HIP pre-init capture) */
-    memcpy(&s_last_synced_all, host_all, sizeof(*host_all));
-    s_last_reg_size = reg.size();
-    s_has_synced = 1;
+
+    Kokkos::DefaultExecutionSpace exec;
+    exec.fence("gizmo_gpu_sync_all");
+
+    int cur_dev = 0;
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+    if(hipGetDevice(&cur_dev) != hipSuccess) {
+        gizmo_fatal_hard_exit_reviewed(914501, "gizmo_gpu_sync_all: hipGetDevice failed", __FILE__, __LINE__, __FUNCTION__);
+    }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+    if(cudaGetDevice(&cur_dev) != cudaSuccess) {
+        gizmo_fatal_hard_exit_reviewed(914501, "gizmo_gpu_sync_all: cudaGetDevice failed", __FILE__, __LINE__, __FUNCTION__);
+    }
+#endif
+    if(g_all_bound_device >= 0 && cur_dev != g_all_bound_device) {
+        gizmo_fatal_hard_exit_reviewed(914502, "gizmo_gpu_sync_all: active GPU device changed after AllDeviceMirror resolution", __FILE__, __LINE__, __FUNCTION__);
+    }
+
+    if(g_all_device_hbm == nullptr) {
+        void *dev_buf = nullptr;
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+        if(hipMalloc(&dev_buf, sizeof(*host_all)) != hipSuccess || !dev_buf) {
+            gizmo_fatal_hard_exit_reviewed(914503, "gizmo_gpu_sync_all: hipMalloc failed for HBM All staging buffer", __FILE__, __LINE__, __FUNCTION__);
+        }
+        void *pin_buf = nullptr;
+        if(hipHostMalloc(&pin_buf, sizeof(*host_all), hipHostMallocDefault) == hipSuccess && pin_buf) {
+            g_all_pinned_host = static_cast<struct global_data_all_processes *>(pin_buf);
+        } else {
+            (void) hipGetLastError();
+        }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+        if(cudaMalloc(&dev_buf, sizeof(*host_all)) != cudaSuccess || !dev_buf) {
+            gizmo_fatal_hard_exit_reviewed(914503, "gizmo_gpu_sync_all: cudaMalloc failed for HBM All staging buffer", __FILE__, __LINE__, __FUNCTION__);
+        }
+        void *pin_buf = nullptr;
+        if(cudaMallocHost(&pin_buf, sizeof(*host_all)) == cudaSuccess && pin_buf) {
+            g_all_pinned_host = static_cast<struct global_data_all_processes *>(pin_buf);
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        g_all_device_hbm = static_cast<struct global_data_all_processes *>(dev_buf);
+        g_all_bound_device = cur_dev;
+        g_all_resolved_ptrs.clear();
+        g_all_resolved_reg_count = 0;
+    }
+
+    const size_t prev_ptrs_count = g_all_resolved_ptrs.size();
+    if(g_all_resolved_reg_count < reg.size()) {
+        for(size_t i = g_all_resolved_reg_count; i < reg.size(); ++i) {
+            void *sym_ptr = reg[i] ? reg[i]() : nullptr;
+            if(!sym_ptr) {
+                gizmo_fatal_hard_exit_reviewed(914504, "gizmo_gpu_sync_all: failed to resolve TU AllDeviceMirror symbol", __FILE__, __LINE__, __FUNCTION__);
+            }
+            bool dup = false;
+            for(void *existing : g_all_resolved_ptrs) { if(existing == sym_ptr) { dup = true; break; } }
+            if(dup) {
+                gizmo_fatal_hard_exit_reviewed(914509, "gizmo_gpu_sync_all: duplicate device symbol address resolved for distinct TU AllDeviceMirror", __FILE__, __LINE__, __FUNCTION__);
+            }
+            g_all_resolved_ptrs.push_back(sym_ptr);
+        }
+        g_all_resolved_reg_count = reg.size();
+        const size_t n_ptrs = g_all_resolved_ptrs.size();
+        if(n_ptrs > g_all_dst_ptrs_cap) {
+            if(g_all_dst_ptrs_dev) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+                (void) hipFree(g_all_dst_ptrs_dev);
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+                (void) cudaFree(g_all_dst_ptrs_dev);
+#endif
+                g_all_dst_ptrs_dev = nullptr;
+                g_all_dst_ptrs_cap = 0;
+            }
+            if(g_all_dst_ptrs_pinned) {
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+                (void) hipHostFree(g_all_dst_ptrs_pinned);
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+                (void) cudaFreeHost(g_all_dst_ptrs_pinned);
+#endif
+                g_all_dst_ptrs_pinned = nullptr;
+            }
+            void *pbuf = nullptr;
+            void *ppin = nullptr;
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+            if(hipMalloc(&pbuf, n_ptrs * sizeof(void *)) != hipSuccess || !pbuf) {
+                gizmo_fatal_hard_exit_reviewed(914506, "gizmo_gpu_sync_all: hipMalloc failed for mirror pointer table", __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(hipHostMalloc(&ppin, n_ptrs * sizeof(void *), hipHostMallocDefault) == hipSuccess && ppin) {
+                g_all_dst_ptrs_pinned = static_cast<void **>(ppin);
+            } else {
+                (void) hipGetLastError();
+            }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+            if(cudaMalloc(&pbuf, n_ptrs * sizeof(void *)) != cudaSuccess || !pbuf) {
+                gizmo_fatal_hard_exit_reviewed(914506, "gizmo_gpu_sync_all: cudaMalloc failed for mirror pointer table", __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(cudaMallocHost(&ppin, n_ptrs * sizeof(void *)) == cudaSuccess && ppin) {
+                g_all_dst_ptrs_pinned = static_cast<void **>(ppin);
+            } else {
+                (void) cudaGetLastError();
+            }
+#endif
+            g_all_dst_ptrs_dev = static_cast<void **>(pbuf);
+            g_all_dst_ptrs_cap = n_ptrs;
+        }
+        if(n_ptrs > 0) {
+            const void *ptrs_src = g_all_resolved_ptrs.data();
+            if(g_all_dst_ptrs_pinned) {
+                memcpy(g_all_dst_ptrs_pinned, g_all_resolved_ptrs.data(), n_ptrs * sizeof(void *));
+                ptrs_src = g_all_dst_ptrs_pinned;
+            }
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+            if(hipMemcpyAsync(g_all_dst_ptrs_dev, ptrs_src, n_ptrs * sizeof(void *), hipMemcpyHostToDevice, exec.hip_stream()) != hipSuccess) {
+                gizmo_fatal_hard_exit_reviewed(914507, "gizmo_gpu_sync_all: hipMemcpyAsync failed for mirror pointer table", __FILE__, __LINE__, __FUNCTION__);
+            }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+            if(cudaMemcpyAsync(g_all_dst_ptrs_dev, ptrs_src, n_ptrs * sizeof(void *), cudaMemcpyHostToDevice, exec.cuda_stream()) != cudaSuccess) {
+                gizmo_fatal_hard_exit_reviewed(914507, "gizmo_gpu_sync_all: cudaMemcpyAsync failed for mirror pointer table", __FILE__, __LINE__, __FUNCTION__);
+            }
+#endif
+        }
+    }
+
+    /* Stage host All via one single H2D copy whenever All changed. */
+    if(need_copy) {
+        const void *src = host_all;
+        if(g_all_pinned_host) {
+            memcpy(g_all_pinned_host, host_all, sizeof(*host_all));
+            src = g_all_pinned_host;
+        }
+#if defined(__HIPCC__) || defined(KOKKOS_ENABLE_HIP)
+        if(hipMemcpyAsync(g_all_device_hbm, src, sizeof(*host_all), hipMemcpyHostToDevice, exec.hip_stream()) != hipSuccess) {
+            gizmo_fatal_hard_exit_reviewed(914505, "gizmo_gpu_sync_all: hipMemcpyAsync failed for HBM All mirror", __FILE__, __LINE__, __FUNCTION__);
+        }
+#elif defined(__CUDACC__) || defined(KOKKOS_ENABLE_CUDA)
+        if(cudaMemcpyAsync(g_all_device_hbm, src, sizeof(*host_all), cudaMemcpyHostToDevice, exec.cuda_stream()) != cudaSuccess) {
+            gizmo_fatal_hard_exit_reviewed(914505, "gizmo_gpu_sync_all: cudaMemcpyAsync failed for HBM All mirror", __FILE__, __LINE__, __FUNCTION__);
+        }
+#endif
+    }
+
+    /* Broadcast from single HBM staging buffer to all registered TU mirrors at HBM bandwidth
+     * using strict-aliasing-legal byte/memcpy object-representation copies on `exec`. */
+    const size_t n_dst = g_all_resolved_ptrs.size();
+    if(n_dst > 0) {
+        constexpr size_t kAllBytes = sizeof(struct global_data_all_processes);
+        constexpr size_t kChunkBytes = sizeof(uint64_t);
+        constexpr size_t kAllChunks = (kAllBytes + kChunkBytes - 1) / kChunkBytes;
+        const unsigned char *src_b = reinterpret_cast<const unsigned char *>(g_all_device_hbm);
+        void * const *dst_ptrs = g_all_dst_ptrs_dev;
+        const size_t start_tu = need_copy ? 0 : prev_ptrs_count;
+        const size_t count_tu = (n_dst > start_tu) ? (n_dst - start_tu) : 0;
+        if(count_tu > 0) {
+            Kokkos::parallel_for("gizmo_all_mirror_bcast",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::IndexType<size_t>>(exec, 0, count_tu * kAllChunks),
+                KOKKOS_LAMBDA(const size_t idx) {
+                    const size_t t = start_tu + (idx / kAllChunks);
+                    const size_t c = idx % kAllChunks;
+                    const size_t off = c * kChunkBytes;
+                    unsigned char *dst_b = reinterpret_cast<unsigned char *>(dst_ptrs[t]);
+                    if(off + kChunkBytes <= kAllBytes) {
+                        uint64_t tmp;
+                        memcpy(&tmp, src_b + off, kChunkBytes);
+                        memcpy(dst_b + off, &tmp, kChunkBytes);
+                    } else {
+                        for(size_t b = off; b < kAllBytes; ++b) {
+                            dst_b[b] = src_b[b];
+                        }
+                    }
+                });
+        }
+    }
+    exec.fence("gizmo_gpu_sync_all_done");
+    if(gizmo_gpu_check_last_error("gizmo_all_mirror_bcast", (long long) n_dst, -1) != 0) {
+        gizmo_fatal_hard_exit_reviewed(914508, "gizmo_gpu_sync_all: HBM broadcast kernel failed", __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(need_copy) {
+        memcpy(&g_all_last_synced, host_all, sizeof(*host_all));
+        g_all_has_synced = 1;
+    }
 #endif
 }
 

@@ -1316,6 +1316,8 @@ INCL    += 	declarations/allvars.h \
 			mesh/kernel.h \
 			eos/eos.h \
 			eos/cosmic_ray_fluid/cosmic_ray_functions.h \
+			declarations/gpu_all_mirror.h \
+			gravity/gravtree_moment_kernel.h \
 			sinks/sink.h \
 			structure/fof.h \
 			structure/subfind/subfind.h \
@@ -1628,7 +1630,7 @@ galaxy_sf/radfb_rp_loop.o: galaxy_sf/radfb_rp_loop.cc $(INCL) $(CONFIG) compile_
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/gpu_particles_arena.o: system/gpu_particles_arena.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
-system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_time_info.cc
+system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
