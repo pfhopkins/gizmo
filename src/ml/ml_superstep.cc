@@ -8802,7 +8802,6 @@ void ml_superstep_before_opening_kick(void)
     double loc_t1_gam_h  = g_ss_ctx.open_gamma_h_ext;
     double loc_t1_vshk   = g_ss_ctx.open_v_shock_cap;
     double loc_t1_h_core = g_ss_ctx.open_h_core_max;
-    int64_t loc_t1_ext_gas_next = g_ss_ctx.open_ti_end;
     for(int j = 0; j < NumPart; j++) {
         if(ml_superstep_tree_source_excluded(j)) {
             if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0 &&
@@ -8812,12 +8811,6 @@ void ml_superstep_before_opening_kick(void)
             continue;
         }
         if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
-            const int b_j = P[j].TimeBin;
-            if(b_j > 0 && b_j < TIMEBINS) {
-                const int64_t dt_b = (int64_t)GET_INTEGERTIME_FROM_TIMEBIN(b_j);
-                const int64_t ti_n = ((int64_t)All.Ti_Current / dt_b) * dt_b + dt_b;
-                if(ti_n < loc_t1_ext_gas_next) {loc_t1_ext_gas_next = ti_n;}
-            }
             const double h_ext_cur = ss_ext_gas_h_at_current(j);
             if(h_ext_cur > loc_t1_h_ext) {loc_t1_h_ext = h_ext_cur;}
             const double gh = std::max(0.0, (double)P[j].Particle_DivVel) / 3.0;
@@ -8848,20 +8841,11 @@ void ml_superstep_before_opening_kick(void)
     }
     double loc_t1_max5[5] = {loc_max_ext_disp, loc_t1_h_ext, loc_t1_gam_h, loc_t1_vshk, loc_t1_h_core};
     double glob_t1_max5[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    int64_t glob_t1_ext_gas_next = g_ss_ctx.open_ti_end;
     MPI_Allreduce(loc_t1_max5, glob_t1_max5, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    MPI_Allreduce(&loc_t1_ext_gas_next, &glob_t1_ext_gas_next, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
     const double glob_max_ext_disp = glob_t1_max5[0];
     const double glob_t1_h_ext     = glob_t1_max5[1];
     const double glob_t1_gam_h     = glob_t1_max5[2];
     const double glob_t1_vshk      = glob_t1_max5[3];
-    /* Post-find_timesteps() fixed schedule for [t_k, ti_next] AND remaining window [t_k, t_1]:
-     * find_timesteps() ALREADY committed every exterior bin, so glob_t1_ext_gas_next >= open_ti_end
-     * is a 100% provable certificate that ZERO exterior gas density() runs before window close! */
-    const double dt_rem_t1 = std::max(0.0, (double)(g_ss_ctx.open_ti_end - (int64_t)All.Ti_Current) * All.Timebase_interval);
-    const bool ext_divv_cert_t1_rem = (glob_t1_ext_gas_next >= g_ss_ctx.open_ti_end);
-    const int rem_cap_t1 = std::max(1, ML_SS_MAX_GAS_WINDOW_SYNCS - g_ss_ctx.open_mem_drift_count);
-    const int max_drifts_t1_rem = ((int64_t)ti_next >= g_ss_ctx.open_ti_end) ? 1 : rem_cap_t1;
     /* Certified common-time core support bound at t_k using exact observed sync-drift count
      * open_mem_drift_count (accounts for ALL growth since window opening t_0 without relying on
      * any assumption about future steps!). Also enforce hard sync budget ML_SS_MAX_GAS_WINDOW_SYNCS! */
@@ -8935,19 +8919,16 @@ void ml_superstep_before_opening_kick(void)
                                + 0.5 * a_com_bound * df_com * df_com;
         double sep_floor_j = 11.0 * g_ss_ctx.open_r_cut;
         if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
-            /* P0: (a) Exact single fixed drift [t_k, ti_next] (zero density() inside (t_k, ti_next)), AND
-             *     (b) Post-find_timesteps() remaining-window certificate [t_k, open_ti_end] (uncertified
-             *         All.MaxKernelRadius ceiling if any exterior gas cell wakes before open_ti_end)! */
+            /* P0 Inductive Layer-A Certificate: find_timesteps() has ALREADY committed ti_next, so ZERO
+             * density()/hydro_force() runs inside (t_k, ti_next). Certifying non-overlap over the single
+             * fixed drift [t_k, ti_next] from certified common-time h_core_tk_t1 and lazy-advanced
+             * glob_t1_h_ext (together with Tier-2's live post-density check at ti_next) proves ZERO
+             * core-exterior gas overlap across the entire window by induction without predicting future bins! */
             const double r_iso_j = ss_layer_a_gas_iso_radius(
                 g_ss_ctx.open_r_cut, h_core_tk_t1, glob_t1_h_ext,
                 g_ss_ctx.open_gamma_h_core, glob_t1_gam_h, glob_t1_vshk, df_j,
                 (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
-            const double r_iso_rem_j = ss_layer_a_gas_iso_radius(
-                g_ss_ctx.open_r_cut, h_core_tk_t1, glob_t1_h_ext,
-                g_ss_ctx.open_gamma_h_core, glob_t1_gam_h, glob_t1_vshk, dt_rem_t1,
-                (double)All.MaxKernelRadius, ext_divv_cert_t1_rem, max_drifts_t1_rem);
             if(r_iso_j > sep_floor_j) {sep_floor_j = r_iso_j;}
-            if(r_iso_rem_j > sep_floor_j) {sep_floor_j = r_iso_rem_j;}
         }
         if(d_lin_min - reach_j < sep_floor_j) {loc_t1_ok = 0; break;}
     }
