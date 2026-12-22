@@ -977,7 +977,7 @@ gradient_slope_limiter_settings_for_vals(double kernel_radius, double condition_
 #if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
     s.h_lim = kernel_radius; s.stol = 0.1;
 #endif
-#if defined(HYDRO_SMOOTH_EXTREMA_LIMITER) && (NUMDIMS > 1)
+#if defined(HYDRO_SMOOTH_EXTREMA_LIMITER) && (NUMDIMS > 1) && !HYDRO_REGULAR_GRID_STATIC
     /* Limit only at actual neighbor face half-distance (~0.25 * H -> alim = 0.0625) and allow
        smooth quadratic extrema (Venkatakrishnan / relaxed overshoot stol = 0.5) without flattening
        smooth vortex cores to O(h), while preserving strict positivity via pos_preserve. */
