@@ -4145,6 +4145,62 @@ extern "C" void gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, s
                       Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device, nbytes));
 }
 
+template <bool HostToDevice>
+static int gizmo_gpu_copy_pinned_impl(void *dst, const void *src, size_t nbytes,
+                                      const char *fn_name, const char *fence_lbl,
+                                      const char *err_fence_lbl, const char *dir_tag)
+{
+    if(nbytes == 0) {return 1;}
+    try {
+        Kokkos::DefaultExecutionSpace exec;
+        if constexpr (HostToDevice) {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst, nbytes),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src, nbytes));
+        } else {
+            Kokkos::deep_copy(exec,
+                              Kokkos::View<char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst, nbytes),
+                              Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src, nbytes));
+        }
+        exec.fence(fence_lbl);
+    } catch(...) {
+        try {
+            Kokkos::DefaultExecutionSpace().fence(err_fence_lbl);
+        } catch(const std::exception &e) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s: direct %s copy failed (recovery fence failed: %s)", fn_name, dir_tag, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        } catch(...) {
+            char fmsg[256];
+            snprintf(fmsg, sizeof(fmsg), "%s: direct %s copy failed (recovery fence failed: unknown exception)", fn_name, dir_tag);
+            gizmo_fatal_hard_exit_reviewed(90009003, fmsg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        char smsg[160];
+        snprintf(smsg, sizeof(smsg), "%s: direct %s copy failed", fn_name, dir_tag);
+        gizmo_request_controlled_stop(90009001, smsg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int gizmo_gpu_copy_to_device_pinned(void *dst_device, const void *src_pinned_host, size_t nbytes)
+{
+    return gizmo_gpu_copy_pinned_impl<true>(dst_device, src_pinned_host, nbytes,
+                                            "gizmo_gpu_copy_to_device_pinned",
+                                            "gizmo_gpu_copy_to_device_pinned",
+                                            "gizmo_gpu_copy_to_device_pinned_err",
+                                            "H2D");
+}
+
+extern "C" int gizmo_gpu_copy_from_device_pinned(void *dst_pinned_host, const void *src_device, size_t nbytes)
+{
+    return gizmo_gpu_copy_pinned_impl<false>(dst_pinned_host, src_device, nbytes,
+                                             "gizmo_gpu_copy_from_device_pinned",
+                                             "gizmo_gpu_copy_from_device_pinned",
+                                             "gizmo_gpu_copy_from_device_pinned_err",
+                                             "D2H");
+}
+
 extern "C" int gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes)
 {
     if(nbytes == 0) {return 1;}

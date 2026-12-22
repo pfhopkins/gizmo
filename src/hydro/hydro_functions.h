@@ -56,10 +56,12 @@
    On CPU the caller ensures thread safety via OpenMP atomics at a higher level. */
 /* Row-invariant precomputation for active particle i (computed once per row,
  * reused across all neighbors j in hydro_accumulate_neighbor). */
+template <bool SkipCrFlux = false, typename InT = struct INPUT_STRUCT_NAME>
 KOKKOS_INLINE_FUNCTION
-struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &local)
+auto hydro_row_precomp_init(const InT &local)
 {
-    struct hydro_row_precomp p = {};
+    using PrecompT = std::conditional_t<SkipCrFlux, struct hydro_row_precomp_geom, struct hydro_row_precomp>;
+    PrecompT p = {};
     if(local.Mass > 0 && local.Density > 0) {
         p.V_i = (double)local.Mass / (double)local.Density;
 #if (NUMDIMS == 3)
@@ -73,17 +75,19 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
     if(local.KernelRadius > 0) {
         kernel_hinv(local.KernelRadius, &p.hinv_i, &p.hinv3_i, &p.hinv4_i);
     }
+    if constexpr (!SkipCrFlux) {
 #if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_EVOLVE_INTENSITIES) || !defined(RT_ENHANCED_NUMERICAL_DIFFUSION))
-    const double rho_a3inv = p.Particle_Size_i * local.Density * All.cf_a3inv;
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-        p.tau_c_i[k] = rho_a3inv * local.Rad_Kappa[k];
-    }
+        const double rho_a3inv = p.Particle_Size_i * local.Density * All.cf_a3inv;
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+            p.tau_c_i[k] = rho_a3inv * local.Rad_Kappa[k];
+        }
 #endif
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM)
-    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-        p.cr_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
-    }
+        for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+            p.cr_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
+        }
 #endif
+    }
     return p;
 }
 
@@ -101,18 +105,20 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
  * later sub-steps restore kernel.vsig and compute only the face geometry and the
  * transport fluxes. No sub-step computes the other modules, the hydro fluxes or the
  * MFV mass flux to the neighbour. */
-template <bool IsSubstep = false, bool WakeupOnly = false, bool SkipCrFlux = false>
+template <bool IsSubstep = false, bool WakeupOnly = false, bool SkipCrFlux = false,
+          typename InT = struct INPUT_STRUCT_NAME, typename OutT = struct OUTPUT_STRUCT_NAME,
+          typename PrecompT = struct hydro_row_precomp>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor(
-    struct INPUT_STRUCT_NAME &local,
-    struct OUTPUT_STRUCT_NAME &out,
+    const InT &local,
+    OutT &out,
     struct kernel_hydra &kernel,
     struct Conserved_var_Riemann &Fluxes,
     int j, double dt_hydrostep_i,
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
     const WakeupDirtyDeviceView &WakeupDirty_view, int substep_mode, double *substep_vsig,
-    const struct hydro_row_precomp &precomp,
+    const PrecompT &precomp,
     struct transport_substep_pair_geom *substep_geom = nullptr,
     struct particle_data *P_write = nullptr,
     const HydroGhostTouches &ghost_touches = {})
@@ -556,7 +562,7 @@ void hydro_accumulate_neighbor(
                                           bhat, dt_hydrostep, cr_advective_flux, out,
                                           cr_inv_gamma_m1_ptr);
     }
-    {
+    if constexpr (!SkipCrFlux) {
         const double *tau_c_i_ptr = nullptr;
 #if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_EVOLVE_INTENSITIES) || !defined(RT_ENHANCED_NUMERICAL_DIFFUSION))
         tau_c_i_ptr = precomp.tau_c_i;

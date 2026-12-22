@@ -48,10 +48,10 @@ void mg_set_common_face_normal(struct Input_vec_Riemann &Riemann_vec, const Vec3
 #endif
 
 
-template <bool IsSubstep>
+template <bool IsSubstep, typename InT = struct hydro_data_in, typename OutT = struct hydro_data_out>
 KOKKOS_INLINE_FUNCTION
 void hydro_core_meshless_compute_pair(
-    const struct hydro_data_in &local,
+    const InT &local,
     int j,
     struct particle_data *P,
     struct gas_cell_data *CellP,
@@ -84,7 +84,7 @@ void hydro_core_meshless_compute_pair(
 #if defined(COSMIC_RAY_FLUID) && defined(HYDRO_MESHLESS_FINITE_VOLUME) && !defined(HYDRO_SPH)
     bool &has_mfv_mass_flux,
 #endif
-    struct hydro_data_out &out,
+    OutT &out,
     int substep_mode,
     int *TimeBinActive_arr,
     int *NeedToWakeup_flag,
@@ -627,7 +627,10 @@ void hydro_core_meshless_compute_pair(
     kernel.vsig = 2. * Riemann_out.S_M + DMAX(0, face_vel_j - face_vel_i);
 #endif
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY)
-    if(IsSubstep || substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* transport sub-steps (and sparse wakeup-only passes) under MFM need the solve only for kernel.vsig and S_M */
+    if constexpr (IsSubstep) {
+        return; /* transport sub-steps under MFM need the solve only for kernel.vsig and S_M; compile-time discard hydro-only tail */
+    } else {
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST || substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {return;} /* sparse wakeup-only / dynamic substep passes */
 #endif
 
     /* de-boost to simulation frame (Pakmor et al. 2011) */
@@ -759,6 +762,9 @@ void hydro_core_meshless_compute_pair(
             }
         }
     }
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY)
+    } /* !IsSubstep */
 #endif
 #else
     /* HYDRO_SPH path: handled by hydro_core_sph_functions.h; this function is a no-op. */

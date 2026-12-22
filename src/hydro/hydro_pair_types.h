@@ -152,6 +152,15 @@ struct hydro_row_precomp {
 #endif
 };
 
+/* Geometry-only row precomputation for SkipCrFlux == true (omits CR/RT bin arrays). */
+struct hydro_row_precomp_geom {
+    double V_i;
+    double Particle_Size_i;
+    double hinv_i;
+    double hinv3_i;
+    double hinv4_i;
+};
+
 /* Stack-only pair reciprocals precomputed once per neighbor pair on the cached
  * transport sub-step path so CR and RT pair kernels share them without
  * repeating FP64 divisions. */

@@ -1243,6 +1243,11 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
 
 /* Forward import owns this wire pool. */
 static constexpr size_t GX_PLAN_HOST_STAGE_MAX_BYTES = 128ULL * 1024ULL;
+/* Synchronous plan refreshes with pre-allocated pinned host wire buffers (<=64 MiB)
+ * can stage up to 4 MiB directly via pinned DMA on discrete GPUs, avoiding MPICH
+ * IPC=0 intra-node NIC loopback on medium CR/transport ghost payloads without
+ * touching async GPU-direct RT overlap or allocating extra pinned memory. */
+static constexpr size_t GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
 struct GxMpiBuffers {
     char *d_send_buf = nullptr;
     size_t d_send_cap = 0;
@@ -6465,16 +6470,21 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         char *sbuf = wire.send_buf;
         char *rbuf = wire.recv_buf;
 
-        /* Keep the established synchronous small-transfer host staging path. */
+        /* Synchronous small/medium host staging on discrete GPU when the plan's pinned
+         * wire buffers are already resident (direct pinned DMA avoids the >1 MiB staging
+         * bounce and keeps MPICH IPC=0 intra-node traffic on host SHM/XPMEM; async RT
+         * overlap uses ghost_refresh_stride_plan_launch_async and stays GPU-direct). */
         const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
         const bool stage_send_host = use_dev_send && (sbuf != nullptr)
                                      && (!gpu_mpi_on
                                          || (discrete_gpu && (wire.send_pinned != 0)
-                                             && ((size_t)tot_send * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES)));
+                                             && ((size_t)tot_send * rb <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES)
+                                             && ((size_t)tot_send * rb <= wire.send_cap)));
         const bool stage_recv_host = use_dev_recv && (rbuf != nullptr)
                                      && (!gpu_mpi_on
                                          || (discrete_gpu && (wire.recv_pinned != 0)
-                                             && ((size_t)tot_recv * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES)));
+                                             && ((size_t)tot_recv * rb <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES)
+                                             && ((size_t)tot_recv * rb <= wire.recv_cap)));
 
         char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? dev_recv_buf : rbuf;
         const auto post_receives = [&]() {
@@ -6523,7 +6533,10 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 } else if(pack_rc == 0) {
                     use_dev_send = false;
                 } else if(stage_send_host) {
-                    if(!gizmo_gpu_copy_from_device_staged(sbuf, dev_send_buf, (size_t)tot_send * rb)) {
+                    const int copy_ok = (wire.send_pinned != 0)
+                        ? gizmo_gpu_copy_from_device_pinned(sbuf, dev_send_buf, (size_t)tot_send * rb)
+                        : gizmo_gpu_copy_from_device_staged(sbuf, dev_send_buf, (size_t)tot_send * rb);
+                    if(!copy_ok) {
                         use_dev_send = false;
                         local_aborted = true;
                     }
@@ -6604,7 +6617,10 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 if(!gx_plan_recv_slot_wait(wire.stage_recv)) {return 1;}
             } else {
                 if(stage_recv_host) {
-                    if(!gizmo_gpu_copy_to_device_staged(dev_recv_buf, rbuf, (size_t)tot_recv * rb)) {
+                    const int copy_ok = (wire.recv_pinned != 0)
+                        ? gizmo_gpu_copy_to_device_pinned(dev_recv_buf, rbuf, (size_t)tot_recv * rb)
+                        : gizmo_gpu_copy_to_device_staged(dev_recv_buf, rbuf, (size_t)tot_recv * rb);
+                    if(!copy_ok) {
                         return 1;
                     }
                 }

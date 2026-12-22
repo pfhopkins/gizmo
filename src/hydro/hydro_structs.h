@@ -355,5 +355,82 @@ struct hydro_data_out
 #endif
 };
 
+/* Compact input/output structs for the scalar face-geometry + MHD-Riemann + wakeup pass
+ * (HydroPairRows<true, true>, SkipCrFlux == true under TSUB_CR_BIN_CACHED_GPU).
+ * Carries ONLY the fields actually consumed when CR/RT fluxes and hydro-pass outputs are
+ * skipped, eliminating ~2 KB/lane of dead CR/Metallicity/output stack allocas on GPU. */
+struct hydro_substep_geom_in
+{
+    Vec3<MyDouble> Pos;
+    Vec3<MyFloat> Vel;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    Vec3<MyFloat> ParticleVel;
+#endif
+    MyFloat KernelRadius;
+    MyFloat Mass;
+    MyFloat Density;
+    MyFloat Pressure;
+    MyFloat ConditionNumber;
+    MyFloat FaceClosureError;
+    MyFloat InternalEnergyPred;
+    MyFloat SoundSpeed;
+    MyFloat dt_hydrostep_i;
+    MyFloat DrkernNgbFactor;
+#ifdef EOS_ANEOS
+    MyFloat Temperature;
+#endif
+    struct
+    {
+        Vec3<MyDouble> Density;
+        Vec3<MyDouble> Pressure;
+        Mat3<MyDouble> Velocity;
+#ifdef MAGNETIC
+        Mat3<MyDouble> B;
+#ifdef DIVBCLEANING_DEDNER
+        Vec3<MyDouble> Phi;
+#endif
+#endif
+#ifdef DOGRAD_INTERNAL_ENERGY
+        Vec3<MyDouble> InternalEnergy;
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+        Vec3<MyDouble> SoundSpeed;
+#endif
+    } Gradients;
+    SymmetricTensor2<MyDouble> NV_T;
+#if defined(KERNEL_CRK_FACES)
+    MyFloat Tensor_CRK_Face_Corrections[16];
+#endif
+#ifdef MAGNETIC
+    Vec3<MyFloat> BPred;
+#ifdef DIVBCLEANING_DEDNER
+    MyFloat PhiPred;
+#endif
+#ifdef MHD_MODIFIED_GRADIENT
+    MyFloat MG_cgcoeff;
+    long long MG_piece_token;
+    MyDouble MG_envelope;
+#endif
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
+    int CompositionType;
+#endif
+#ifdef EOS_ELASTIC
+    MyFloat RecentYieldMemory;
+#endif
+    int TimeBin;
+};
+
+struct hydro_substep_geom_out
+{
+    MyFloat MaxSignalVel;
+#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
+    MyFloat MaxKineticEnergyNgb;
+#endif
+#ifdef EOS_ELASTIC
+    MyDouble ElasticFaceSignalSum;
+#endif
+};
+
 
 #endif /* HYDRO_STRUCTS_H */

@@ -7121,6 +7121,9 @@ struct TransportSubstepCrKickSinkEpilogue {
 };
 #endif
 #endif /* TSUB_CR_BIN_KICK_GPU */
+#if defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE) && !defined(TSUB_CR_BIN_KICK_GPU)
+static_assert(false, "TSUB_CR_GPU_PIPELINE_ELIGIBLE requires TSUB_CR_BIN_KICK_GPU");
+#endif
 
 int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int force_gpu_backend)
 {

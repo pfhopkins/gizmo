@@ -1207,11 +1207,12 @@ static void transport_substep_cache_acquire(void)
                 }
             }
             static int geom_reported = 0;
-            if(!geom_reported && !got) {
+            if(!geom_reported && (!got || (!g_substep_run_on_host && ThisTask == 0))) {
                 geom_reported = 1;
-                printf("Transport sub-steps (task %d): no %s room for cached pair geometry (%.1f MB for %lld prefix pairs); "
+                printf("Transport sub-steps (task %d): %s for cached pair geometry (%.1f MB for %lld prefix pairs); "
                        "falling back to standard sub-step path (reported once)\n",
-                       ThisTask, g_substep_run_on_host ? "host" : "device", (double) nbytes / (1024. * 1024.), (long long) n_pairs_later);
+                       ThisTask, !got ? "no room" : "peer lacked room",
+                       (double) nbytes / (1024. * 1024.), (long long) n_pairs_later);
             }
         }
     }
@@ -1323,6 +1324,13 @@ static void transport_substep_cache_acquire(void)
                     g_substep_grad_weights_dev_pool = NULL;
                     g_substep_grad_weights_dev_cap = 0;
                 }
+            }
+            static int grad_w_reported = 0;
+            if(!grad_w_reported && (!got || (!g_substep_run_on_host && ThisTask == 0))) {
+                grad_w_reported = 1;
+                printf("Transport sub-steps (task %d): %s for cached gradient pair weights (%lld pairs); "
+                       "falling back to direct gradient recomputation (reported once)\n",
+                       ThisTask, !got ? "no room" : "peer lacked room", (long long) n_pairs_grad_req);
             }
         }
     }
@@ -1738,17 +1746,18 @@ static void transport_level_assign(void)
         }
     }
     g_tsub_topo_diag.lvl_begin += timediff(level_begin_start, my_second());
+    g_level_gpu_active_host = gpu_levels ? 1 : 0;
     if(NTask > 1 && !ghost_corridor_plan_is_valid()) {(void)ghost_corridor_plan_build(64);}
     static struct ghost_compact_record tdt_record = {
         transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack,
         NULL, transport_subcycle_gpu_finish_setup,
 #ifdef COSMIC_RAY_FLUID
         [](const int *slots, char *buf, int count, size_t bytes) -> int {
-            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N)) {return 0;}
+            if(!g_level_gpu_active_host) {return 0;}
             return transport_level_tdt_pack_device(slots, buf, count, bytes);
         },
         [](const int *slots, const char *buf, int count, size_t bytes, const int *host_slots, int cls) -> int {
-            if(hydro_substep_use_host_omp(gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N)) {return 0;}
+            if(!g_level_gpu_active_host) {return 0;}
             return transport_level_tdt_unpack_device(slots, buf, count, bytes, host_slots, cls);
         }
 #else
@@ -1758,6 +1767,7 @@ static void transport_level_assign(void)
     const double tdt_exchange_start = my_second();
     const int same_topology = transport_level_ghost_send(&tdt_record);
     g_tsub_topo_diag.tdt_exch += timediff(tdt_exchange_start, my_second());
+    g_level_gpu_active_host = 0;
     std::vector<int> need;
     int need_max_local = 1;
     int need_min_local = INT_MAX;

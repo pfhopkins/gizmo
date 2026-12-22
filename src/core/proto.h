@@ -825,6 +825,8 @@ struct gizmo_gpu_copy_region { void *dst_device; const void *src_host; size_t nb
 extern "C" int   gizmo_gpu_copy_to_device_staged_batch(const struct gizmo_gpu_copy_region *regions, int n_regions); /* batches multiple separate H2D device targets through the 2-slot pinned staging ring behind one trailing fence */
 extern "C" void  gpu_gravity_tree_prefetch_foreign_soa(int foreign_start, int n_foreign); /* bulk-migrates host-written foreign SoA slices to GPU HBM on HIP before treewalk */
 extern "C" int   gizmo_gpu_copy_from_device_staged(void *dst_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; stages large pageable D2H copies through persistent page-locked slots */
+extern "C" int   gizmo_gpu_copy_to_device_pinned(void *dst_device, const void *src_pinned_host, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; direct DMA from caller-owned pinned host memory */
+extern "C" int   gizmo_gpu_copy_from_device_pinned(void *dst_pinned_host, const void *src_device, size_t nbytes); /* returns 1 on success, 0 on transfer/sync failure; direct DMA to caller-owned pinned host memory */
 extern "C" int   gizmo_gpu_copy_staging_get_slots(void **slot0_out, void **slot1_out, size_t *slot_bytes_out); /* returns 1 + two 32 MiB pinned staging slots if available (0 on host/OOM) */
 extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
 extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
@@ -948,15 +950,36 @@ extern "C" int gx_qbuild_pool_trim_if_idle(void);
 extern "C" void gx_qbuild_pool_release(void);
 int mode_d_gpudirect_ring_trim_if_idle(void);
 void transport_substep_geom_pool_release_all(void);
-/* Lower the compact HBM cutoff when resident storage + repeated substeps amortize
- * setup (RT cached-geometry overlapped pipeline; COSMIC_RAY_FLUID <2048-row unlock
- * remains [BLOCKED_ON: OTH-06 S1/S2, OTH-07] pending async CR ghost overlap & fusion). */
+/* Shared SSOT compile-time capability predicate for the zero-spill per-(row, CR_bin)
+ * GPU transport subcycle pipeline (cached flux + cached gradients + in-place CR bin kick).
+ * Verified via static_assert in density_gpu.cc and cooling.cc so proto.h admission
+ * matches the compiled GPU fast-path kernels (runtime cache allocation failures fall
+ * back cleanly and are logged once). */
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) \
+    && defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER) \
+    && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) \
+    && !defined(COOLING_OPERATOR_SPLIT) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) \
+    && !defined(CRFLUID_INJECTION_AT_SHOCKS) && !defined(CBE_INTEGRATOR_RADIATION) \
+    && !defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) \
+    && !defined(CHIMES) && !defined(COOL_GRACKLE) \
+    && (!defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) \
+        || (!defined(GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED) && !defined(RT_COMPGRAD_ET_IN_NGB_LOOP))) \
+    && (N_CR_PARTICLE_BINS >= 4)
+#define TSUB_CR_GPU_PIPELINE_ELIGIBLE 1
+#endif
+
+/* Lower the compact/per-bin HBM cutoff when resident storage + repeated substeps amortize
+ * setup: RT cached-geometry overlapped pipeline, or full zero-spill CR bin-parallel GPU
+ * pipeline (async CR ghost overlap remains [BLOCKED_ON: OTH-07]). */
 static inline bool transport_substep_resident_work(int n_rows, int n_substeps)
 {
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_MESHLESS_FINITE_MASS) \
     && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)) \
     && !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && !defined(COSMIC_RAY_FLUID)
     return n_rows >= 256 && n_substeps >= 4 && (long long)n_rows * n_substeps >= 4096
+        && gizmo_particle_storage_is_device_resident();
+#elif defined(TSUB_CR_GPU_PIPELINE_ELIGIBLE)
+    return n_rows >= 64 && n_substeps >= 2
         && gizmo_particle_storage_is_device_resident();
 #else
     (void)n_rows; (void)n_substeps;
