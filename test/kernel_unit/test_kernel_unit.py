@@ -24,13 +24,7 @@ from os.path import dirname, abspath, join
 
 import pytest
 
-KNOWN_FAILURES = {
-    (8, 1): "KERNEL_NORM of KERNEL_FUNCTION=8 in 1D is 3/(2+KERNEL_U0); the kernel integrates to 1 with 3/(2(1+KERNEL_U0))",
-}
-
-CASES = [pytest.param(k, d, id=f"KERNEL_FUNCTION={k},NUMDIMS={d}",
-                      marks=[pytest.mark.xfail(reason=KNOWN_FAILURES[(k, d)], strict=True)] if (k, d) in KNOWN_FAILURES else [])
-         for k in range(1, 10) for d in (1, 2, 3)]
+CASES = [pytest.param(k, d, id=f"KERNEL_FUNCTION={k},NUMDIMS={d}") for k in range(1, 10) for d in (1, 2, 3)]
 
 
 @pytest.mark.parametrize("kernel_function, numdims", CASES)

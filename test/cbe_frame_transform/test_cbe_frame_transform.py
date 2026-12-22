@@ -14,9 +14,9 @@ import subprocess
 from os.path import dirname, abspath, join
 
 
-def test_cbe_frame_transform():
+def test_cbe_frame_transform(tmp_path):
     test_dir = dirname(abspath(__file__))
-    env = dict(os.environ, CXX=os.environ.get("CXX", "mpicxx"))
+    env = dict(os.environ, CXX=os.environ.get("CXX", "mpicxx"), BUILD_DIR=str(tmp_path))
     result = subprocess.run(
         ["sh", join(test_dir, "run_test.sh")],
         capture_output=True, text=True, env=env,
