@@ -293,7 +293,7 @@ void ketju_find_regions(void)
 
 /* ---- the regions are integrated ----
    After the first half-kick of the step, each region whose members share one step is integrated with MSTAR over that step, in its
-   centre-of-mass frame, on the task that holds its first member (MPI_COMM_SELF). The tree's own pair force between members is taken
+   centre-of-mass frame, on one task (MPI_COMM_SELF; ketju_region_tasks chooses it). The tree's own pair force between members is taken
    out by two negative half-kicks, with the walk's pair kernel: at the start, from the velocities the kick just set, and at the end
    positions, from the end velocities, before the host's closing kick adds it back. The members then drift on the chord to their end
    positions (the velocity trick of Mannerkoski et al. 2023), and their end velocity replaces the chord velocity at the closing kick.
@@ -497,6 +497,35 @@ static void ketju_write_back(const struct ketju_result &r, integertime step, std
     moved.push_back(i);
 }
 
+/* Which task integrates each region: the same on all tasks, from the regions alone. A region's cost is taken as the square of its size
+   (MSTAR's work per step grows with the number of pairs). Regions are taken from the costliest down; each stays on the task that holds
+   most of its members unless that would load the task beyond the mean load (or the region's own cost, if larger), in which case it
+   goes to the least loaded task. Members on other tasks travel there and back by point-to-point messages as before. -1: not integrated */
+static std::vector<int> ketju_region_tasks(void)
+{
+    const int nr = (int)KetjuRegions.size();
+    std::vector<int> task(nr, -1), order;
+    std::vector<double> load(NTask, 0.), cost(nr, 0.);
+    double total = 0;
+    for(int r = 0; r < nr; r++)
+    {
+        if(!ketju_region_is_integrated(KetjuRegions[r])) {continue;}
+        cost[r] = (double)KetjuRegions[r].size() * KetjuRegions[r].size(); total += cost[r]; order.push_back(r);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int p, int q) {return cost[p] > cost[q];});
+    const double mean = total / NTask;
+    for(int r : order)
+    {
+        std::unordered_map<int, int> held; int home = KetjuRegions[r][0].Task;
+        for(const auto &c : KetjuRegions[r]) {held[c.Task]++;}
+        for(const auto &h : held) {if(h.second > held[home] || (h.second == held[home] && h.first < home)) {home = h.first;}}
+        int t = home;
+        if(load[home] + cost[r] > std::max(mean, cost[r])) {t = (int)(std::min_element(load.begin(), load.end()) - load.begin());}
+        task[r] = t; load[t] += cost[r];
+    }
+    return task;
+}
+
 /* at the end of do_first_halfstep_kick, on all tasks */
 void ketju_run_integration(void)
 {
@@ -505,12 +534,16 @@ void ketju_run_integration(void)
     const int nr = (int)KetjuRegions.size();
     std::vector<std::vector<struct ketju_body>> sendb(NTask), recvb(NTask);
     std::vector<int> nrecv(NTask, 0), mine;
+    const std::vector<int> task = ketju_region_tasks();
     long long skipped = 0;
     for(int r = 0; r < nr; r++)
     {
         const auto &reg = KetjuRegions[r];
         if(!ketju_region_is_integrated(reg)) {skipped++; continue;}
-        const int root = reg[0].Task;
+        const int root = task[r];
+#ifdef TEST_KETJU_REGION_LOG
+        if(ThisTask == 0) {printf("KETJU_TASK %lld %d %d\n", (long long)All.Ti_Current, r, root);}
+#endif
         if(root == ThisTask) {mine.push_back(r);}
         for(const auto &c : reg)
         {
@@ -543,9 +576,10 @@ void ketju_run_integration(void)
         std::vector<int> to; /* the other tasks holding members: each gets the whole region */
         for(const auto &c : reg) {if(c.Task != ThisTask && std::find(to.begin(), to.end(), c.Task) == to.end()) {to.push_back(c.Task);}}
         for(int t : to) {sendr[t].insert(sendr[t].end(), out.begin(), out.end());}
+        const bool here = (int)to.size() < (int)reg.size() && std::any_of(reg.begin(), reg.end(), [](const struct ketju_center &c) {return c.Task == ThisTask;}); /* this task may integrate a region it holds no member of */
         for(size_t q = 0; q < reg.size(); q++)
         {
-            if(reg[q].Task == ThisTask) {ketju_write_back(out[q], reg[0].Step, moved);} else if(out[q].Done) {ketju_note_partner(out[q], All.Ti_Current + reg[0].Step);}
+            if(reg[q].Task == ThisTask) {ketju_write_back(out[q], reg[0].Step, moved);} else if(out[q].Done && here) {ketju_note_partner(out[q], All.Ti_Current + reg[0].Step);}
         }
     }
     /* the results back to the members' tasks, again in the order of the regions: every member of a region to each task holding one */
@@ -553,8 +587,8 @@ void ketju_run_integration(void)
     for(int r = 0; r < nr; r++)
     {
         const auto &reg = KetjuRegions[r];
-        if(!ketju_region_is_integrated(reg) || reg[0].Task == ThisTask) {continue;}
-        for(const auto &c : reg) {if(c.Task == ThisTask) {nback[reg[0].Task] += (int)reg.size(); break;}}
+        if(task[r] < 0 || task[r] == ThisTask) {continue;}
+        for(const auto &c : reg) {if(c.Task == ThisTask) {nback[task[r]] += (int)reg.size(); break;}}
     }
     for(int t = 0; t < NTask; t++)
     {
@@ -569,12 +603,12 @@ void ketju_run_integration(void)
     for(int r = 0; r < nr; r++)
     {
         const auto &reg = KetjuRegions[r];
-        if(!ketju_region_is_integrated(reg) || reg[0].Task == ThisTask) {continue;}
+        if(task[r] < 0 || task[r] == ThisTask) {continue;}
         int holds = 0; for(const auto &c : reg) {holds |= (c.Task == ThisTask);}
         if(!holds) {continue;}
         for(const auto &c : reg)
         {
-            const struct ketju_result &res = recvr[reg[0].Task][taken[reg[0].Task]++];
+            const struct ketju_result &res = recvr[task[r]][taken[task[r]]++];
             if(c.Task == ThisTask) {ketju_write_back(res, reg[0].Step, moved);} else if(res.Done) {ketju_note_partner(res, All.Ti_Current + reg[0].Step);}
         }
     }
