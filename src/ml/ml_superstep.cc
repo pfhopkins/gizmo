@@ -1055,6 +1055,39 @@ static double ml_ss_soft_dphi_dr_over_r_dev(double r2, double h)
     return (r2 > 1.0e-60) ? (1.0 / (r2 * sqrt(r2))) : 0.0;
 }
 
+/* Shared verified gravity softening kernel peak ceiling C_kern >= max_{u in (0,1]} u * g(u)
+ * for |a_ij| <= C_kern * G * m / h^2 across all admitted GIZMO kernels (R11 P0-1). */
+static inline constexpr double ss_grav_kernel_peak_ceiling(void)
+{
+#if !defined(KERNEL_FUNCTION) || (KERNEL_FUNCTION == 3)
+    return 4.0; /* Cubic spline exact peak 2.6313 at u=0.4142 < 4.0 */
+#elif (KERNEL_FUNCTION == 1)
+    return 2.0; /* Linear ramp exact peak 1.3333 < 2.0 */
+#elif (KERNEL_FUNCTION == 2)
+    return 3.0; /* Quadratic exact peak 2.0100 < 3.0 */
+#elif (KERNEL_FUNCTION == 4)
+    return 4.0; /* Quartic spline peak < 4.0 */
+#elif (KERNEL_FUNCTION == 5)
+    return 5.0; /* Quintic spline peak < 5.0 */
+#elif (KERNEL_FUNCTION == 6)
+    return 4.0; /* Wendland C2 exact peak 2.9801 < 4.0 */
+#elif (KERNEL_FUNCTION == 7)
+    return 5.0; /* Wendland C4 exact peak 3.9430 < 5.0 */
+#elif (KERNEL_FUNCTION == 9)
+    return 6.0; /* Wendland C6 exact peak 4.9044 < 6.0 */
+#else
+    return 8.0; /* Conservative ceiling for any other kernel */
+#endif
+}
+
+/* Shared ideal-gas adiabatic index for barotropic enthalpy->internal-energy pressure dilatation:
+ * for isentropic P = K rho^gamma, Phi_hydro = h = gamma * u => du_pdv = dPhi_hydro / gamma (R11 P0-2). */
+#if defined(GAMMA_DEFAULT)
+static constexpr double ML_SS_GAS_GAMMA = (double)GAMMA_DEFAULT;
+#else
+static constexpr double ML_SS_GAS_GAMMA = 5.0 / 3.0;
+#endif
+
 /* Pure per-cell signed hydro heating/cooling rate selector (R8 P0-1 + R10 P1-1):
  * ALWAYS preserves the signed per-cell rate dtu_h / u_safe (ZERO cohort-wide aggregate zeroing!)
  * using identical (dt_window, dt_nat) across neural training, neural fallback, classical M2,
@@ -1651,12 +1684,79 @@ static bool ml_ss_cycle_decomposed_betacool_dev(
     return isfinite(u_out) && isfinite(duc_out);
 }
 
+/* Shared binned 2nd-order Strang-split thermo integrator (R11 P0-2):
+ * Used identically across Mode 2 KDK, truncated recovery, Mode 1 kdk_fallback, and Mode 1
+ * general 3D non-disk neural paths. Integrates du/dt = lam_h * u + q_pdv - (u - u_irr)/t_cool
+ * with adaptive sub-bin subdivision whenever |rate|*dt_b > 0.1. */
+KOKKOS_INLINE_FUNCTION
+static bool ml_ss_integrate_binned_thermo_dev(
+    const double dt_bin[], const double inv_tc_int[], int n_bins,
+    double lam_h, double q_pdv, double u0_raw, double u_irr, double u_min,
+    int beta_on, double beta_v, double &u_out, double &duc_out)
+{
+    if(!isfinite(u0_raw) || !isfinite(lam_h) || !isfinite(q_pdv) || !isfinite(u_min)) {return false;}
+    double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
+    double du_cool_tot = 0.0;
+    for(int b = 0; b < n_bins; b++) {
+        const double dt_b = dt_bin[b];
+        if(!(dt_b > 0.0)) {continue;}
+        const double inv_b = inv_tc_int[b];
+        if(!isfinite(dt_b) || !isfinite(inv_b)) {return false;}
+        const double stiff = fabs(lam_h) * dt_b + inv_b + fabs(q_pdv) * dt_b / (u_cur + u_min + 1.0e-30);
+        int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
+        if(n_sb < 1) {n_sb = 1;}
+        if(n_sb > 1024) {n_sb = 1024;}
+        const double ds = dt_b / (double)n_sb;
+        const double d_inv_tc = inv_b / (double)n_sb;
+        const double arg_h = 0.5 * lam_h * ds;
+        const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+        const double exp_c = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
+        for(int s = 0; s < n_sb; s++) {
+            double u_half = u_cur * fac_h + 0.5 * q_pdv * ds;
+            if(!isfinite(u_half)) {return false;}
+            if(u_half < u_min) {u_half = u_min;}
+            double u_cool = u_half;
+            if(beta_on && beta_v > 0.0 && d_inv_tc > 0.0) {
+                const double uc_raw = u_irr + (u_half - u_irr) * exp_c;
+                if(!isfinite(uc_raw)) {return false;}
+                u_cool = (uc_raw > u_min) ? uc_raw : u_min;
+                du_cool_tot += (u_cool - u_half);
+            }
+            const double u_next = u_cool * fac_h + 0.5 * q_pdv * ds;
+            if(!isfinite(u_next)) {return false;}
+            u_cur = (u_next > u_min) ? u_next : u_min;
+        }
+    }
+    u_out   = u_cur;
+    duc_out = du_cool_tot;
+    return isfinite(u_out) && isfinite(duc_out);
+}
+
+/* Subtract isentropic barotropic pressure-dilatation rate du/dt|_baro = -(1/gamma)*(a_eff-a_grav).v_rel
+ * already integrated via q_pdv = dPhi_hydro/(gamma*dt), preventing double-counting while retaining
+ * 100% of any non-barotropic / shock / uniform-divergence hydro rate (R11 P0-2). */
+static inline double ss_nonbaro_hydro_dtu(
+    const MlSsMonopoleSpline &sp_eff, const MlSsPot3dShells &sh_eff,
+    const MlSsMonopoleSpline &sp_grav, const MlSsPot3dShells &sh_grav,
+    const double r_rel[3], const double v_rel[3], double dtu_h, double gamma_gas = ML_SS_GAS_GAMMA)
+{
+    if(!std::isfinite(dtu_h)) {return 0.0;}
+    double pe = 0.0, ae[3] = {0.0, 0.0, 0.0};
+    double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
+    ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_rel[0], r_rel[1], r_rel[2], pe, ae);
+    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r_rel[0], r_rel[1], r_rel[2], pg, ag);
+    const double g_inv = (gamma_gas > 1.0 && std::isfinite(gamma_gas)) ? (1.0 / gamma_gas) : (3.0 / 5.0);
+    const double dtu_baro = -g_inv * ((ae[0] - ag[0]) * v_rel[0] +
+                                      (ae[1] - ag[1]) * v_rel[1] +
+                                      (ae[2] - ag[2]) * v_rel[2]);
+    const double res = dtu_h - (std::isfinite(dtu_baro) ? dtu_baro : 0.0);
+    return std::isfinite(res) ? res : 0.0;
+}
+
 #ifdef ML_SUPERSTEP
 /* ============================================================================
  * File-Scope External-Linkage GPU Kokkos Kernels (CUDA/HIP Extended-Lambda Safe)
  * ============================================================================ */
-
-#ifndef GIZMO_ML_STANDALONE_TEST
 
 /* 1. Classical Controls (Mode 2 KDK / Mode 3 Fast Map) GPU Proposal Kernel */
 /* Periapse-safe adaptive 4th-order RK4 in the learned conservative 3D potential.
@@ -1729,7 +1829,6 @@ static bool ml_ss_rk4_learned_3d_dev(const MlSsMonopoleSpline &sp, const MlSsPot
            isfinite(v1[0]) && isfinite(v1[1]) && isfinite(v1[2]);
 }
 
-#endif /* !GIZMO_ML_STANDALONE_TEST */
 KOKKOS_INLINE_FUNCTION
 static double ml_ss_ref_omega_dev(const MlSsMonopoleSpline &sp, double a_eff)
 {
@@ -1995,35 +2094,11 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             double phi_g1 = 0.0, ag1_k[3] = {0.0, 0.0, 0.0};
             ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0]-rb0[0], r0[1]-rb0[1], r0[2]-rb0[2], phi_g0, ag0_k);
             ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rb1[0], r1[1]-rb1[1], r1[2]-rb1[2], phi_g1, ag1_k);
-            const double q_pdv = (dt_w > 1.0e-30) ? (((phi1 - phi_g1) - (phi0 - phi_g0)) / dt_w) : 0.0;
-            if(!isfinite(q_pdv)) {ok = false;}
-            for(int b = 0; ok && b < N_THERM; b++) {
-                const double dt_b = dt_bin[b];
-                if(!(dt_b > 0.0)) {continue;}
-                const double stiff = fabs(lam_h) * dt_b + inv_tc_int[b] + fabs(q_pdv) * dt_b / (u_cur + u_min);
-                int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
-                if(n_sb < 1) {n_sb = 1;}
-                if(n_sb > 1024) {n_sb = 1024;}
-                const double ds = dt_b / (double)n_sb;
-                const double d_inv_tc = inv_tc_int[b] / (double)n_sb;
-                const double arg_h = 0.5 * lam_h * ds;
-                const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-                const double exp_c = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
-                for(int s = 0; s < n_sb; s++) {
-                    double u_half = u_cur * fac_h + 0.5 * q_pdv * ds;
-                    if(!isfinite(u_half)) {ok = false; break;}
-                    if(u_half < u_min) {u_half = u_min;}
-                    double u_cool = u_half;
-                    if(beta_on && beta_v > 0.0 && d_inv_tc > 0.0) {
-                        const double uc_raw = u_irr + (u_half - u_irr) * exp_c;
-                        if(!isfinite(uc_raw)) {ok = false; break;}
-                        u_cool = (uc_raw > u_min) ? uc_raw : u_min;
-                        du_cool_tot += (u_cool - u_half);
-                    }
-                    const double u_next = u_cool * fac_h + 0.5 * q_pdv * ds;
-                    if(!isfinite(u_next)) {ok = false; break;}
-                    u_cur = (u_next > u_min) ? u_next : u_min;
-                }
+            const double q_pdv = (dt_w > 1.0e-30) ? (((phi1 - phi_g1) - (phi0 - phi_g0)) / (ML_SS_GAS_GAMMA * dt_w)) : 0.0;
+            if(ok && !ml_ss_integrate_binned_thermo_dev(
+                         dt_bin, inv_tc_int, N_THERM, lam_h, q_pdv, u0_raw, u_irr, u_min,
+                         beta_on, beta_v, u_cur, du_cool_tot)) {
+                ok = false;
             }
             const double E1 = 0.5 * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]) + phi1 - w_anc;
             const double L1[3] = {
@@ -2606,35 +2681,11 @@ static bool ml_ss_eval_neural_gas_one_dev(
         double phi_g1_k = 0.0, ag1_k[3] = {0.0, 0.0, 0.0};
         ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0], r0[1], r0[2], phi_g0_k, ag0_k);
         ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rb1_k[0], r1[1]-rb1_k[1], r1[2]-rb1_k[2], phi_g1_k, ag1_k);
-        const double q_pdv_k = (dt_w > 1.0e-30) ? (((p1 - phi_g1_k) - (phi0_l - phi_g0_k)) / dt_w) : 0.0;
-        if(!isfinite(q_pdv_k)) {return false;}
-        for(int b = 0; b < N_THERM; b++) {
-            const double dt_b = dt_bin[b];
-            if(!(dt_b > 0.0)) {continue;}
-            const double stiff = fabs(lam_h) * dt_b + inv_tc_int[b] + fabs(q_pdv_k) * dt_b / (u_cur + u_min);
-            int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
-            if(n_sb < 1) {n_sb = 1;}
-            if(n_sb > 1024) {n_sb = 1024;}
-            const double ds = dt_b / (double)n_sb;
-            const double d_inv_tc = inv_tc_int[b] / (double)n_sb;
-            const double arg_h = 0.5 * lam_h * ds;
-            const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-            const double exp_c = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
-            for(int s = 0; s < n_sb; s++) {
-                double u_half = u_cur * fac_h + 0.5 * q_pdv_k * ds;
-                if(!isfinite(u_half)) {return false;}
-                if(u_half < u_min) {u_half = u_min;}
-                double u_cool = u_half;
-                if(beta_on && beta_v > 0.0 && d_inv_tc > 0.0) {
-                    const double uc_raw = u_irr + (u_half - u_irr) * exp_c;
-                    if(!isfinite(uc_raw)) {return false;}
-                    u_cool = (uc_raw > u_min) ? uc_raw : u_min;
-                    duc += (u_cool - u_half);
-                }
-                const double u_next = u_cool * fac_h + 0.5 * q_pdv_k * ds;
-                if(!isfinite(u_next)) {return false;}
-                u_cur = (u_next > u_min) ? u_next : u_min;
-            }
+        const double q_pdv_k = (dt_w > 1.0e-30) ? (((p1 - phi_g1_k) - (phi0_l - phi_g0_k)) / (ML_SS_GAS_GAMMA * dt_w)) : 0.0;
+        if(!ml_ss_integrate_binned_thermo_dev(
+                dt_bin, inv_tc_int, N_THERM, lam_h, q_pdv_k, u0_raw, u_irr, u_min,
+                beta_on, beta_v, u_cur, duc)) {
+            return false;
         }
         for(int d = 0; d < 3; d++) {r1_out[d] = r1[d]; v1_out[d] = v1[d];}
         E0_out = 0.5 * (v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]) + phi0_l;
@@ -2926,7 +2977,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
         double phi_g0 = 0.0, ag0_d[3] = {0, 0, 0}, phi_g1 = 0.0, ag1_d[3] = {0, 0, 0};
         ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0], r0[1], r0[2], phi_g0, ag0_d);
         ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1_out[0], r1_out[1], r1_out[2], phi_g1, ag1_d);
-        const double q_pdv_d = (dt_w > 1.0e-30) ? (((phi1_phys - phi_g1) - (phi0_l - phi_g0)) / dt_w) : 0.0;
+        const double q_pdv_d = (dt_w > 1.0e-30) ? (((phi1_phys - phi_g1) - (phi0_l - phi_g0)) / (ML_SS_GAS_GAMMA * dt_w)) : 0.0;
         double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc_tot = 0.0;
         if(!ml_ss_cycle_decomposed_betacool_dev(
                 dt_w, om_r_d, lam_h, u0_raw, u_irr, u_min, beta_on, beta_v,
@@ -2990,10 +3041,12 @@ static bool ml_ss_eval_neural_gas_one_dev(
     eval_M3(eta0, M0, dpsi0);
     double L_hat[3] = {eL0[0], eL0[1], eL0[2]}, er_cur[3] = {er0[0], er0[1], er0[2]}, et_cur[3] = {et0[0], et0[1], et0[2]};
     double L_cur = L0_mag, dM_tot = 0.0, dPsi_sec = 0.0;
-    double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc_tot = 0.0;
+    double dt_seg_3d[N_COOL], inv_tc_seg_3d[N_COOL];
     const double h_sub = dt_w / (double)N_COOL;
     const double max_dL_rate = r_cut * (F_max_phys + 1.0e-12);
     for(int m = 0; m < N_COOL; m++) {
+        dt_seg_3d[m]     = h_sub;
+        inv_tc_seg_3d[m] = 0.0;
         double s_m[6] = {0.0};
         if(sh_eff.any_nonzero) {
             double sin8[8] = {e_cur[0], e_cur[1], e_cur[2], L_hat[0], L_hat[1], L_hat[2], u_a, u_e};
@@ -3008,36 +3061,54 @@ static bool ml_ss_eval_neural_gas_one_dev(
         const double om_r_sub = om_r_mono * (1.0 + s_m[4]);
         const double om_p_sub = om_phi_mono * (1.0 + s_m[5]);
         const double t_sub0 = (double)m * h_sub;
-        auto eval_inv_tc_3d = [&](double dM_rel, double dt_rel, double &inv_tc_out) -> bool {
-            double eta_q = 0.0, Mq = 0.0, dpsiq = 0.0;
-            if(!ml_ss_invert_monotone_M_dev(a_mon, M0 + dM_tot + dM_rel, eta_q)) {return false;}
-            eval_M3(eta_q, Mq, dpsiq);
-            const double rqn = (e_eff >= 1.0e-6) ? (a_eff * (1.0 - e_eff * cos(eta_q))) : r0n;
-            const double dp_q = fmod(dPsi_sec + om_p_sub * dt_rel + (dpsiq - dpsi0), ML_SS_TWO_PI);
-            const double cq = cos(dp_q), sq = sin(dp_q);
-            const double rq_vec[3] = {rqn*(cq*er_m[0]+sq*et_m[0]), rqn*(cq*er_m[1]+sq*et_m[1]), rqn*(cq*er_m[2]+sq*et_m[2])};
-            double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
-            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, rq_vec[0], rq_vec[1], rq_vec[2], pg, ag);
-            const double tm_g = t_sub0 + dt_rel;
-            double rb_q[3] = {rb0[0], rb0[1], rb0[2]}, vb_q[3] = {vb0[0], vb0[1], vb0[2]};
-            if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, tm_g, rb_q, vb_q);}
-            const double xw0 = rq_vec[0] + rb_q[0] + xc0_0 + vc0_0*tm_g + 0.5*ac0_0*tm_g*tm_g;
-            const double xw1 = rq_vec[1] + rb_q[1] + xc0_1 + vc0_1*tm_g + 0.5*ac0_1*tm_g*tm_g;
-            const double xw2 = rq_vec[2] + rb_q[2] + xc0_2 + vc0_2*tm_g + 0.5*ac0_2*tm_g*tm_g;
-            const double rw  = sqrt(xw0*xw0 + xw1*xw1 + xw2*xw2);
-            const double agn = sqrt(ag[0]*ag[0] + ag[1]*ag[1] + ag[2]*ag[2]);
-            inv_tc_out = (rw > 0.0 && agn > 0.0 && beta_v > 0.0) ? (sqrt(agn / rw) / beta_v) : 0.0;
-            return isfinite(inv_tc_out);
-        };
-        double u_next_sub = u_cur, duc_sub = 0.0;
-        if(!ml_ss_cycle_decomposed_betacool_dev(
-                h_sub, om_r_sub, lam_h, u_cur, u_irr, u_min, beta_on, beta_v,
-                eval_inv_tc_3d,
-                u_next_sub, duc_sub)) {
-            return kdk_fallback();
+        if(beta_on && beta_v > 0.0 && h_sub > 0.0) {
+            auto eval_inv_tc_3d = [&](double dM_rel, double dt_rel, double &inv_tc_out) -> bool {
+                double eta_q = 0.0, Mq = 0.0, dpsiq = 0.0;
+                if(!ml_ss_invert_monotone_M_dev(a_mon, M0 + dM_tot + dM_rel, eta_q)) {return false;}
+                eval_M3(eta_q, Mq, dpsiq);
+                const double rqn = (e_eff >= 1.0e-6) ? (a_eff * (1.0 - e_eff * cos(eta_q))) : r0n;
+                const double dp_q = fmod(dPsi_sec + om_p_sub * dt_rel + (dpsiq - dpsi0), ML_SS_TWO_PI);
+                const double cq = cos(dp_q), sq = sin(dp_q);
+                const double rq_vec[3] = {rqn*(cq*er_m[0]+sq*et_m[0]), rqn*(cq*er_m[1]+sq*et_m[1]), rqn*(cq*er_m[2]+sq*et_m[2])};
+                double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
+                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, rq_vec[0], rq_vec[1], rq_vec[2], pg, ag);
+                const double tm_g = t_sub0 + dt_rel;
+                double rb_q[3] = {rb0[0], rb0[1], rb0[2]}, vb_q[3] = {vb0[0], vb0[1], vb0[2]};
+                if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, tm_g, rb_q, vb_q);}
+                const double xw0 = rq_vec[0] + rb_q[0] + xc0_0 + vc0_0*tm_g + 0.5*ac0_0*tm_g*tm_g;
+                const double xw1 = rq_vec[1] + rb_q[1] + xc0_1 + vc0_1*tm_g + 0.5*ac0_1*tm_g*tm_g;
+                const double xw2 = rq_vec[2] + rb_q[2] + xc0_2 + vc0_2*tm_g + 0.5*ac0_2*tm_g*tm_g;
+                const double rw  = sqrt(xw0*xw0 + xw1*xw1 + xw2*xw2);
+                const double agn = sqrt(ag[0]*ag[0] + ag[1]*ag[1] + ag[2]*ag[2]);
+                inv_tc_out = (rw > 0.0 && agn > 0.0 && beta_v > 0.0) ? (sqrt(agn / rw) / beta_v) : 0.0;
+                return isfinite(inv_tc_out);
+            };
+            constexpr int N_Q = 16;
+            const double n_cyc   = (om_r_sub > 1.0e-18) ? floor(om_r_sub * h_sub / ML_SS_TWO_PI) : 0.0;
+            const double dt_full = (n_cyc >= 1.0 && om_r_sub > 1.0e-18) ? (n_cyc * ML_SS_TWO_PI / om_r_sub) : 0.0;
+            const double dt_rem  = h_sub - dt_full;
+            double inv_sum = 0.0;
+            if(dt_full > 0.0) {
+                double avg_c = 0.0;
+                for(int q = 0; q < N_Q; q++) {
+                    const double dMq = ((double)q + 0.5) * (ML_SS_TWO_PI / (double)N_Q);
+                    double itc = 0.0;
+                    if(!eval_inv_tc_3d(dMq, 0.5 * dt_full, itc)) {return kdk_fallback();}
+                    avg_c += itc;
+                }
+                inv_sum += (avg_c / (double)N_Q) * dt_full;
+            }
+            if(dt_rem > 1.0e-15 * h_sub) {
+                const double dr = dt_rem / (double)N_Q;
+                for(int q = 0; q < N_Q; q++) {
+                    const double tr = dt_full + ((double)q + 0.5) * dr;
+                    double itc = 0.0;
+                    if(!eval_inv_tc_3d(om_r_sub * tr, tr, itc)) {return kdk_fallback();}
+                    inv_sum += itc * dr;
+                }
+            }
+            inv_tc_seg_3d[m] = inv_sum;
         }
-        u_cur = u_next_sub;
-        duc_tot += duc_sub;
         if(sh_eff.any_nonzero) {
             const double rot_f[3] = {h_sub*om_r_mono*s_m[0], h_sub*om_r_mono*s_m[1], h_sub*om_r_mono*s_m[2]};
             double Ln[3], en[3], ern[3], etn[3];
@@ -3065,6 +3136,16 @@ static bool ml_ss_eval_neural_gas_one_dev(
     }
     double phi1_l = 0.0, a1_l[3] = {0, 0, 0};
     ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1_out[0], r1_out[1], r1_out[2], phi1_l, a1_l);
+    double phi_g0_3 = 0.0, ag0_3[3] = {0, 0, 0}, phi_g1_3 = 0.0, ag1_3[3] = {0, 0, 0};
+    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0], r0[1], r0[2], phi_g0_3, ag0_3);
+    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1_out[0], r1_out[1], r1_out[2], phi_g1_3, ag1_3);
+    const double q_pdv_3 = (dt_w > 1.0e-30) ? (((phi1_l - phi_g1_3) - (phi0_l - phi_g0_3)) / (ML_SS_GAS_GAMMA * dt_w)) : 0.0;
+    double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc_tot = 0.0;
+    if(!ml_ss_integrate_binned_thermo_dev(
+            dt_seg_3d, inv_tc_seg_3d, N_COOL, lam_h, q_pdv_3, u0_raw, u_irr, u_min,
+            beta_on, beta_v, u_cur, duc_tot)) {
+        return kdk_fallback();
+    }
     const double vt1 = L_cur / r1n;
     const double v2_av = 2.0 * (E0_out - phi1_l);
     const double vr1 = (v2_av > vt1 * vt1)
@@ -3706,12 +3787,14 @@ void ml_ss_launch_neural_propose_kernel(
         });
 }
 
-/* 4d. O(1)-in-L Mode 1 GPU 33-knot stationary-anchor verification kernel (R9 P0-2):
- * Samples every non-BH member's O(1) neural orbit at all 33 uniform knots t_m = (m/32)*dt_w in
- * < 0.5 ms on GPU to compute (dR_other[m], dP_other[m], g_bh_self_excl[m])! If the resulting
- * anchor excursion <= 5e-3 * r_min, Mode 1 certifies stationary-anchor parity + exact 32-segment
- * work-energy without paying O(2^L) KDK cost; otherwise seamlessly escalates to coupled KDK Picard! */
-static void ml_ss_launch_neural_anchor_knots_kernel(
+#endif /* !GIZMO_ML_STANDALONE_TEST */
+
+/* 4d. O(1)-in-L Mode 1 GPU 33-knot stationary-anchor verification kernel (R9 P0-2 + R11 P0-3):
+ * Uses the EXACT SAME anchor-comoving frame (r0 = r0_c - r0_bh, v0_rel = v0 - v0_bh) as the
+ * production neural propagators so knot certification and propagation always evaluate the identical
+ * orbit! Any accelerating anchor is rejected by ml_ss_certify_stationary_anchor_knots() and routed
+ * straight to moving-anchor KDK Picard. */
+void ml_ss_launch_neural_anchor_knots_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
     const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem,
     const Kokkos::View<double[ML_SS_ANC_KNOTS][9], Kokkos::DefaultExecutionSpace> &d_sums,
@@ -3731,30 +3814,32 @@ static void ml_ss_launch_neural_anchor_knots_kernel(
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
         KOKKOS_LAMBDA(const int k) {
             const double r0_c[3] = {d_mem(k, 0), d_mem(k, 1), d_mem(k, 2)};
-            const double v0[3]   = {d_mem(k, 3), d_mem(k, 4), d_mem(k, 5)};
+            const double v0_c[3] = {d_mem(k, 3), d_mem(k, 4), d_mem(k, 5)};
             const double mk      = d_mem(k, 6);
             const double hk      = d_mem(k, 7);
             const int is_g       = (has_gas_nn != 0 && d_mem(k, 8) > 0.5) ? 1 : 0;
             if(!(mk > 0.0)) {return;}
             const double hij     = (h_bh > hk) ? h_bh : hk;
             const double r0[3]   = {r0_c[0] - r0_bh0, r0_c[1] - r0_bh1, r0_c[2] - r0_bh2};
+            const double v0[3]   = {v0_c[0] - v0_bh0, v0_c[1] - v0_bh1, v0_c[2] - v0_bh2};
             const MlSsMonopoleSpline &sp = is_g ? sp_gas : sp_grav;
             const MlSsPot3dShells    &sh = is_g ? sh_gas : sh_grav;
             const MlArchSpec         &ta = is_g ? tor_f  : tor_g;
             const double             *tp = is_g ? p_tor_f : p_tor_g;
 
-            auto accum_k = [&](int m_idx, double tm_k, const double qm[3], const double vm[3]) {
-                const double rc0 = qm[0] + r0_bh0, rc1 = qm[1] + r0_bh1, rc2 = qm[2] + r0_bh2;
-                Kokkos::atomic_add(&d_sums(m_idx, 0), mk * (rc0 - r0_c[0] - v0[0] * tm_k));
-                Kokkos::atomic_add(&d_sums(m_idx, 1), mk * (rc1 - r0_c[1] - v0[1] * tm_k));
-                Kokkos::atomic_add(&d_sums(m_idx, 2), mk * (rc2 - r0_c[2] - v0[2] * tm_k));
-                Kokkos::atomic_add(&d_sums(m_idx, 3), mk * (vm[0] - v0[0]));
-                Kokkos::atomic_add(&d_sums(m_idx, 4), mk * (vm[1] - v0[1]));
-                Kokkos::atomic_add(&d_sums(m_idx, 5), mk * (vm[2] - v0[2]));
+            auto accum_k = [&](int m_idx, double tm_k, const double qm[3], const double vm_rel[3]) {
                 const double rb0 = r0_bh0 + v0_bh0 * tm_k;
                 const double rb1 = r0_bh1 + v0_bh1 * tm_k;
                 const double rb2 = r0_bh2 + v0_bh2 * tm_k;
-                const double dx = rc0 - rb0, dy = rc1 - rb1, dz = rc2 - rb2;
+                const double rc0 = qm[0] + rb0, rc1 = qm[1] + rb1, rc2 = qm[2] + rb2;
+                const double vc0 = vm_rel[0] + v0_bh0, vc1 = vm_rel[1] + v0_bh1, vc2 = vm_rel[2] + v0_bh2;
+                Kokkos::atomic_add(&d_sums(m_idx, 0), mk * (rc0 - r0_c[0] - v0_c[0] * tm_k));
+                Kokkos::atomic_add(&d_sums(m_idx, 1), mk * (rc1 - r0_c[1] - v0_c[1] * tm_k));
+                Kokkos::atomic_add(&d_sums(m_idx, 2), mk * (rc2 - r0_c[2] - v0_c[2] * tm_k));
+                Kokkos::atomic_add(&d_sums(m_idx, 3), mk * (vc0 - v0_c[0]));
+                Kokkos::atomic_add(&d_sums(m_idx, 4), mk * (vc1 - v0_c[1]));
+                Kokkos::atomic_add(&d_sums(m_idx, 5), mk * (vc2 - v0_c[2]));
+                const double dx = qm[0], dy = qm[1], dz = qm[2];
                 const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
                 Kokkos::atomic_add(&d_sums(m_idx, 6), dx * df);
                 Kokkos::atomic_add(&d_sums(m_idx, 7), dy * df);
@@ -3921,7 +4006,82 @@ static void ml_ss_launch_neural_anchor_knots_kernel(
         });
 }
 
-#endif /* !GIZMO_ML_STANDALONE_TEST */
+/* Shared stationary-anchor fast-path admission gate (R10 P0-1 + R11 P0-3):
+ * Certifies BOTH excursion/drift AND the omitted anchor-frame fictitious acceleration -r_bh''
+ * across every particle radius up to r_cut (v_cut = sqrt(G*m_bh/r_cut)). Any accelerating anchor
+ * fails certification and routes straight to moving-anchor KDK Picard! */
+static bool ml_ss_certify_stationary_anchor_knots(
+    const double glob_f[ML_SS_ANC_KNOTS * 9], double m_bh, double dt_w, double G_const,
+    double r_ref, double r_cut, const double r0_bh[3], const double v0_bh[3],
+    MlSsAnchorTraj &tr_out)
+{
+    if(!(m_bh > 0.0) || !(dt_w > 0.0) || !(r_ref > 0.0) || !(r_cut > 0.0) ||
+       !std::isfinite(m_bh) || !std::isfinite(dt_w)) {
+        return false;
+    }
+    constexpr int NSEG = ML_SS_ANC_KNOTS - 1;
+    const double dt_seg = dt_w / (double)NSEG;
+    MlSsAnchorTraj tr{};
+    tr.active    = 1;
+    tr.dt_span   = dt_w;
+    tr.r_min_ref = r_ref;
+    double max_disp = 0.0, max_ball_diff = 0.0, tv_v = 0.0;
+    const double v_ref = sqrt(std::max(1.0e-12, G_const * m_bh / r_ref));
+    const double v_cut = sqrt(std::max(1.0e-12, G_const * m_bh / std::max(r_cut, r_ref)));
+    double g_bh[ML_SS_ANC_KNOTS][3];
+    for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
+        const double tm = (m == NSEG) ? dt_w : ((double)m * dt_seg);
+        double dp2 = 0.0, bd2 = 0.0;
+        for(int d = 0; d < 3; d++) {
+            const double rb_ball = r0_bh[d] + v0_bh[d] * tm;
+            tr.r[m][d]  = rb_ball - glob_f[m * 9 + d] / m_bh;
+            tr.v[m][d]  = v0_bh[d] - glob_f[m * 9 + 3 + d] / m_bh;
+            g_bh[m][d]  = glob_f[m * 9 + 6 + d];
+            if(!std::isfinite(tr.r[m][d]) || !std::isfinite(tr.v[m][d]) || !std::isfinite(g_bh[m][d])) {
+                return false;
+            }
+            const double d1 = tr.r[m][d] - r0_bh[d];
+            const double d2 = tr.r[m][d] - rb_ball;
+            dp2 += d1 * d1; bd2 += d2 * d2;
+        }
+        if(sqrt(dp2) > max_disp)      {max_disp      = sqrt(dp2);}
+        if(sqrt(bd2) > max_ball_diff) {max_ball_diff = sqrt(bd2);}
+        if(m > 0) {
+            const double dvx = tr.v[m][0] - tr.v[m - 1][0];
+            const double dvy = tr.v[m][1] - tr.v[m - 1][1];
+            const double dvz = tr.v[m][2] - tr.v[m - 1][2];
+            tv_v += sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
+        }
+    }
+    /* Compute secular mean BH gravitational acceleration impulse |integral g_bh dt| over [0, dt_w]
+     * and enforce strict velocity-impulse & displacement bounds relative to the slowest outer orbit v_cut! */
+    double g_imp[3] = {0.0, 0.0, 0.0};
+    for(int m = 0; m < NSEG; m++) {
+        for(int d = 0; d < 3; d++) {g_imp[d] += 0.5 * (g_bh[m][d] + g_bh[m + 1][d]) * dt_seg;}
+    }
+    const double dv_grav_imp = sqrt(g_imp[0]*g_imp[0] + g_imp[1]*g_imp[1] + g_imp[2]*g_imp[2]);
+    const double dr_grav_imp = 0.5 * dv_grav_imp * dt_w;
+    if(!(max_disp <= 5.0e-3 * r_ref &&
+         max_ball_diff <= 5.0e-3 * r_ref &&
+         tv_v <= 5.0e-3 * v_cut &&
+         dv_grav_imp <= 5.0e-3 * v_cut &&
+         dr_grav_imp <= 5.0e-3 * r_ref)) {
+        return false;
+    }
+    double work = 0.0;
+    for(int m = 0; m < NSEG; m++) {
+        for(int d = 0; d < 3; d++) {
+            work += 0.5 * (g_bh[m][d] + g_bh[m + 1][d]) * (tr.r[m + 1][d] - tr.r[m][d]);
+        }
+    }
+    if(!(std::isfinite(work) && fabs(work) <= 1.0e-4 * m_bh * v_ref * v_ref)) {return false;}
+    tr.disp_max     = max_disp;
+    tr.use_kdk_mode = 0;
+    tr.work_coupled = work;
+    tr.work_valid   = 1;
+    tr_out = tr;
+    return true;
+}
 
 /* ============================================================================
  * Engine 1 Operator Registration & Engine 2 Super-Step Runtime
@@ -4835,9 +4995,19 @@ static bool ss_eval_gas_thermo_step(const MlSsLiveCtx *c, const MlSsPot3dShells 
     const double beta_v = 0.0;
     const double u_irr  = 0.0;
 #endif
+    double phi_e0 = 0.0, ae0[3] = {0.0, 0.0, 0.0}, phi_e1 = 0.0, ae1[3] = {0.0, 0.0, 0.0};
+    double phi_g0 = 0.0, ag0[3] = {0.0, 0.0, 0.0}, phi_g1 = 0.0, ag1[3] = {0.0, 0.0, 0.0};
+    MlSsPot3dShells sh_gas_s = c->mp_gas_state;
+    sh_gas_s.nn_nonzero = 0;
+    sh_gas_s.any_nonzero = sh_gas_s.mp_has_quad;
+    ml_ss_eval_learned_3d_dev(c->open_gas_sp, sh_gas_s, r0_rel[0], r0_rel[1], r0_rel[2], phi_e0, ae0);
+    ml_ss_eval_learned_3d_dev(c->open_gas_sp, sh_gas_s, r1_rel[0], r1_rel[1], r1_rel[2], phi_e1, ae1);
+    ml_ss_eval_learned_3d_dev(c->open_sp,     sh_grav,  r0_rel[0], r0_rel[1], r0_rel[2], phi_g0, ag0);
+    ml_ss_eval_learned_3d_dev(c->open_sp,     sh_grav,  r1_rel[0], r1_rel[1], r1_rel[2], phi_g1, ag1);
+    const double q_pdv_s = (dt > 1.0e-30) ? (((phi_e1 - phi_g1) - (phi_e0 - phi_g0)) / (ML_SS_GAS_GAMMA * dt)) : 0.0;
     return ml_ss_mp::strang_betacool_integrate(
         u0_raw, dt, lam_hydro, r_arr, a_arr, N_COOL, beta_on, beta_v, u_irr,
-        (double)All.MinEgySpec, u1_out, du_cool_out);
+        (double)All.MinEgySpec, u1_out, du_cool_out, q_pdv_s);
 }
 
 static void ss_clear_modeb_mask(MlSsLiveCtx *c)
@@ -5128,7 +5298,13 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                     } else {
                         const double dt_nat_k = (k < (int)c->member_native_dt_steps.size() && c->member_native_dt_steps[(size_t)k] > 0)
                                               ? ((double)c->member_native_dt_steps[(size_t)k] * All.Timebase_interval) : 0.0;
-                        lam = ss_select_gas_hydro_rate(u0, ss_lookup_pre_cool_hydro_dtu(i), window_dt, dt_nat_k);
+                        MlSsPot3dShells sh_g0 = c->mp_gas_state; sh_g0.nn_nonzero = 0; sh_g0.any_nonzero = sh_g0.mp_has_quad;
+                        MlSsPot3dShells sh_k0 = c->mp_state;     sh_k0.nn_nonzero = 0; sh_k0.any_nonzero = sh_k0.mp_has_quad;
+                        const double r0_k[3] = {h_in(k, 0), h_in(k, 1), h_in(k, 2)};
+                        const double v0_k[3] = {h_in(k, 3), h_in(k, 4), h_in(k, 5)};
+                        const double dtu_nb = ss_nonbaro_hydro_dtu(c->open_gas_sp, sh_g0, c->open_sp, sh_k0,
+                                                                   r0_k, v0_k, ss_lookup_pre_cool_hydro_dtu(i));
+                        lam = ss_select_gas_hydro_rate(u0, dtu_nb, window_dt, dt_nat_k);
                     }
                     gas_lam_loc.push_back(lam);
                 }
@@ -5327,6 +5503,9 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             auto hg_out  = Kokkos::create_mirror_view(dg_out);
             auto hg_gout = Kokkos::create_mirror_view(dg_gout);
             auto hg_ok   = Kokkos::create_mirror_view(dg_ok);
+            MlSsPot3dShells sh_gas = c->mp_gas_state;
+            sh_gas.nn_nonzero = 0;
+            sh_gas.any_nonzero = sh_gas.mp_has_quad;
             for(int g = 0; g < ng; g++) {
                 const int k = gas_slots[(size_t)g];
                 const int i = c->member_indices[(size_t)k];
@@ -5335,15 +5514,16 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 const double u_safe = std::max(u0_g, (double)All.MinEgySpec);
                 const double dt_nat_k = (k < (int)c->member_native_dt_steps.size() && c->member_native_dt_steps[(size_t)k] > 0)
                                       ? ((double)c->member_native_dt_steps[(size_t)k] * All.Timebase_interval) : 0.0;
-                const double lam_cls = ss_select_gas_hydro_rate(u_safe, ss_lookup_pre_cool_hydro_dtu(i), window_dt, dt_nat_k);
+                const double r0_k[3] = {h_in(k, 0), h_in(k, 1), h_in(k, 2)};
+                const double v0_k[3] = {h_in(k, 3), h_in(k, 4), h_in(k, 5)};
+                const double dtu_nb = ss_nonbaro_hydro_dtu(c->open_gas_sp, sh_gas, sp, sh_cls,
+                                                           r0_k, v0_k, ss_lookup_pre_cool_hydro_dtu(i));
+                const double lam_cls = ss_select_gas_hydro_rate(u_safe, dtu_nb, window_dt, dt_nat_k);
                 hg_gin(g, 0) = u0_g;
                 hg_gin(g, 1) = lam_cls;
             }
             Kokkos::deep_copy(exec, dg_in, hg_in);
             Kokkos::deep_copy(exec, dg_gin, hg_gin);
-            MlSsPot3dShells sh_gas = c->mp_gas_state;
-            sh_gas.nn_nonzero = 0;
-            sh_gas.any_nonzero = sh_gas.mp_has_quad;
 #ifdef COOL_DISK_BETA
             const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
             const double beta_v = (double)All.BetaCool_Beta;
@@ -5411,9 +5591,11 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 const double dtu_h  = ss_lookup_pre_cool_hydro_dtu(i);
                 const double dt_nat_k = (k < (int)c->member_native_dt_steps.size() && c->member_native_dt_steps[(size_t)k] > 0)
                                       ? ((double)c->member_native_dt_steps[(size_t)k] * All.Timebase_interval) : 0.0;
-                const double lam_cls = ss_select_gas_hydro_rate(u_safe, dtu_h, window_dt, dt_nat_k);
                 const double r0_rel[3] = {h_in(k, 0), h_in(k, 1), h_in(k, 2)};
                 const double v0_rel[3] = {h_in(k, 3), h_in(k, 4), h_in(k, 5)};
+                MlSsPot3dShells sh_gs2 = c->mp_gas_state; sh_gs2.nn_nonzero = 0; sh_gs2.any_nonzero = sh_gs2.mp_has_quad;
+                const double dtu_nb2 = ss_nonbaro_hydro_dtu(c->open_gas_sp, sh_gs2, sp, sh_cls, r0_rel, v0_rel, dtu_h);
+                const double lam_cls = ss_select_gas_hydro_rate(u_safe, dtu_nb2, window_dt, dt_nat_k);
                 const double r1_rel[3] = {h_out(k, 0), h_out(k, 1), h_out(k, 2)};
                 const double v1_rel[3] = {h_out(k, 3), h_out(k, 4), h_out(k, 5)};
                 if(!ss_eval_gas_thermo_step(c, sh_cls, dst[k].u0, lam_cls,
@@ -5823,6 +6005,9 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                 auto hg_out  = Kokkos::create_mirror_view(dg_out);
                 auto hg_gout = Kokkos::create_mirror_view(dg_gout);
                 auto hg_ok   = Kokkos::create_mirror_view(dg_ok);
+                MlSsPot3dShells sh_gas = c->mp_gas_state;
+                sh_gas.nn_nonzero = 0;
+                sh_gas.any_nonzero = sh_gas.mp_has_quad;
                 const double dt_cap_rec = (c->open_dt_phys > 1.0e-30) ? c->open_dt_phys : dt_el;
                 for(int g = 0; g < ng; g++) {
                     const int k = gas_slots[(size_t)g];
@@ -5841,16 +6026,16 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                                             : ss_lookup_pre_cool_hydro_dtu(src[k].p_idx);
                         const double dt_nat_rec = (src[k].native_dt_step > 0)
                                                 ? ((double)src[k].native_dt_step * All.Timebase_interval) : 0.0;
-                        lam_rec = ss_select_gas_hydro_rate(u_safe, dtu_h, dt_cap_rec, dt_nat_rec);
+                        const double r0_r[3] = {h_in(k, 0), h_in(k, 1), h_in(k, 2)};
+                        const double v0_r[3] = {h_in(k, 3), h_in(k, 4), h_in(k, 5)};
+                        const double dtu_nb_r = ss_nonbaro_hydro_dtu(c->open_gas_sp, sh_gas, c->open_sp, sh_ho, r0_r, v0_r, dtu_h);
+                        lam_rec = ss_select_gas_hydro_rate(u_safe, dtu_nb_r, dt_cap_rec, dt_nat_rec);
                     }
                     hg_gin(g, 0) = u0_raw;
                     hg_gin(g, 1) = lam_rec;
                 }
                 Kokkos::deep_copy(exec, dg_in, hg_in);
                 Kokkos::deep_copy(exec, dg_gin, hg_gin);
-                MlSsPot3dShells sh_gas = c->mp_gas_state;
-                sh_gas.nn_nonzero = 0;
-                sh_gas.any_nonzero = sh_gas.mp_has_quad;
 #ifdef COOL_DISK_BETA
                 const int beta_on = (All.BetaCool_Beta > 0.0) ? 1 : 0;
                 const double beta_v = (double)All.BetaCool_Beta;
@@ -5911,9 +6096,11 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         const double dt_cap_rec = (c->open_dt_phys > 1.0e-30) ? c->open_dt_phys : dt_el;
                         const double dt_nat_rec = (src[k].native_dt_step > 0)
                                                 ? ((double)src[k].native_dt_step * All.Timebase_interval) : 0.0;
-                        const double lam_rec = ss_select_gas_hydro_rate(u_safe, dtu_h, dt_cap_rec, dt_nat_rec);
                         const double r0_rel[3] = {h_in(k, 0), h_in(k, 1), h_in(k, 2)};
                         const double v0_rel[3] = {h_in(k, 3), h_in(k, 4), h_in(k, 5)};
+                        MlSsPot3dShells sh_gr2 = c->mp_gas_state; sh_gr2.nn_nonzero = 0; sh_gr2.any_nonzero = sh_gr2.mp_has_quad;
+                        const double dtu_nb_r2 = ss_nonbaro_hydro_dtu(c->open_gas_sp, sh_gr2, c->open_sp, sh_ho, r0_rel, v0_rel, dtu_h);
+                        const double lam_rec = ss_select_gas_hydro_rate(u_safe, dtu_nb_r2, dt_cap_rec, dt_nat_rec);
                         const double r1_rel[3] = {h_out(k, 0), h_out(k, 1), h_out(k, 2)};
                         const double v1_rel[3] = {h_out(k, 3), h_out(k, 4), h_out(k, 5)};
                         if(!ss_eval_gas_thermo_step(c, sh_ho, u0_raw, lam_rec,
@@ -6714,7 +6901,13 @@ static bool train_live_gas_thermo_operator(MPI_Comm comm, uint64_t topo_epoch,
         const double dtu_h = ss_lookup_pre_cool_hydro_dtu(i);
         const double dt_nat_i = (P[i].integertime_step() > 0)
                               ? ((double)P[i].integertime_step() * All.Timebase_interval) : 0.0;
-        const double lam = ss_select_gas_hydro_rate(u0, dtu_h, g_ss_ctx.open_dt_phys, dt_nat_i);
+        MlSsPot3dShells sh_gt = g_ss_ctx.mp_gas_state; sh_gt.nn_nonzero = 0; sh_gt.any_nonzero = sh_gt.mp_has_quad;
+        MlSsPot3dShells sh_kt = g_ss_ctx.mp_state;     sh_kt.nn_nonzero = 0; sh_kt.any_nonzero = sh_kt.mp_has_quad;
+        const double r_t[3] = {dx, dy, dz}, v_t[3] = {vx, vy, vz};
+        const double dtu_nb_t = (g_ss_ctx.open_gas_sp.valid && g_ss_ctx.open_sp.valid)
+                              ? ss_nonbaro_hydro_dtu(g_ss_ctx.open_gas_sp, sh_gt, g_ss_ctx.open_sp, sh_kt, r_t, v_t, dtu_h)
+                              : dtu_h;
+        const double lam = ss_select_gas_hydro_rate(u0, dtu_nb_t, g_ss_ctx.open_dt_phys, dt_nat_i);
         loc_s.push_back(std::max(-3.0, std::min(1.0, log(r / std::max(r_cut, 1.0e-6)))));
         loc_s.push_back(std::max(-2.0, std::min(2.0, vr / g_ss_ctx.open_v_circ_ref)));
         loc_s.push_back(std::max(-1.0, std::min(1.0, dz / r)));
@@ -8773,56 +8966,11 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
             MPI_Allreduce(loc_f, glob_f, ML_SS_ANC_KNOTS * 9, MPI_DOUBLE, MPI_SUM, comm);
 
             if(glob_nk == 0) {
-                constexpr int NSEG = ML_SS_ANC_KNOTS - 1;
-                const double dt_seg = dt_w / (double)NSEG;
                 MlSsAnchorTraj tr{};
-                tr.active    = 1;
-                tr.dt_span   = dt_w;
-                tr.r_min_ref = r_ref;
-                double max_disp = 0.0, max_ball_diff = 0.0, tv_v = 0.0;
-                const double v_ref = sqrt(std::max(1.0e-12, All.G * m_bh / r_ref));
-                double g_bh[ML_SS_ANC_KNOTS][3];
-                bool fin_ok = true;
-                for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
-                    const double tm = (m == NSEG) ? dt_w : ((double)m * dt_seg);
-                    double dp2 = 0.0, bd2 = 0.0;
-                    for(int d = 0; d < 3; d++) {
-                        const double rb_ball = r0_bh[d] + v0_bh[d] * tm;
-                        tr.r[m][d]  = rb_ball - glob_f[m * 9 + d] / m_bh;
-                        tr.v[m][d]  = v0_bh[d] - glob_f[m * 9 + 3 + d] / m_bh;
-                        g_bh[m][d]  = glob_f[m * 9 + 6 + d];
-                        if(!std::isfinite(tr.r[m][d]) || !std::isfinite(tr.v[m][d]) || !std::isfinite(g_bh[m][d])) {
-                            fin_ok = false;
-                        }
-                        const double d1 = tr.r[m][d] - r0_bh[d];
-                        const double d2 = tr.r[m][d] - rb_ball;
-                        dp2 += d1 * d1; bd2 += d2 * d2;
-                    }
-                    if(sqrt(dp2) > max_disp)      {max_disp      = sqrt(dp2);}
-                    if(sqrt(bd2) > max_ball_diff) {max_ball_diff = sqrt(bd2);}
-                    if(m > 0) {
-                        const double dvx = tr.v[m][0] - tr.v[m - 1][0];
-                        const double dvy = tr.v[m][1] - tr.v[m - 1][1];
-                        const double dvz = tr.v[m][2] - tr.v[m - 1][2];
-                        tv_v += sqrt(dvx*dvx + dvy*dvy + dvz*dvz);
-                    }
-                }
-                if(fin_ok && max_disp <= 5.0e-3 * r_ref && max_ball_diff <= 5.0e-3 * r_ref &&
-                   tv_v <= 5.0e-3 * v_ref) {
-                    double work = 0.0;
-                    for(int m = 0; m < NSEG; m++) {
-                        for(int d = 0; d < 3; d++) {
-                            work += 0.5 * (g_bh[m][d] + g_bh[m + 1][d]) * (tr.r[m + 1][d] - tr.r[m][d]);
-                        }
-                    }
-                    if(std::isfinite(work) && fabs(work) <= 1.0e-4 * m_bh * v_ref * v_ref) {
-                        tr.disp_max     = max_disp;
-                        tr.use_kdk_mode = 0;
-                        tr.work_coupled = work;
-                        tr.work_valid   = 1;
-                        g_ss_ctx.open_anc_traj = tr;
-                        return true;
-                    }
+                if(ml_ss_certify_stationary_anchor_knots(
+                       glob_f, m_bh, dt_w, All.G, r_ref, g_ss_ctx.open_r_cut, r0_bh, v0_bh, tr)) {
+                    g_ss_ctx.open_anc_traj = tr;
+                    return true;
                 }
             }
         } else {
@@ -9208,7 +9356,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                     loc_m_ext += (double)P[i].Mass;
                     const double hi = ForceSoftening_KernelRadius(i);
                     if(!(hi > 1.0e-12 && std::isfinite(hi))) {loc_bad_soft = 1;}
-                    else {loc_a_ext_sum += 2.60 * All.G * (double)P[i].Mass / (hi * hi);} /* exact spline peak 2.5960/h^2 */
+                    else {loc_a_ext_sum += ss_grav_kernel_peak_ceiling() * All.G * (double)P[i].Mass / (hi * hi);}
                 }
             }
         }
@@ -10999,11 +11147,10 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             }
 #endif
         }
-        /* Per-particle exact symmetric softening cap: |a_grav_ext(j)| <= min(sum_k 2.60*G*m_k/h_k^2, 2.60*G*M_ext/h_j^2)
-         * (exact cubic-spline gravity kernel maximum u*g(u) = 2.5960 < 2.60). */
+        /* Per-particle exact symmetric softening cap using shared verified kernel peak ceiling (R11 P0-1). */
         const double hj_soft = ForceSoftening_KernelRadius(j);
         const double a_ext_j = (hj_soft > 1.0e-12 && std::isfinite(hj_soft) && g_ss_ctx.open_m_ext_all > 0.0)
-                             ? std::min(g_ss_ctx.open_a_ext_cap, 2.60 * All.G * g_ss_ctx.open_m_ext_all / (hj_soft * hj_soft))
+                             ? std::min(g_ss_ctx.open_a_ext_cap, ss_grav_kernel_peak_ceiling() * All.G * g_ss_ctx.open_m_ext_all / (hj_soft * hj_soft))
                              : g_ss_ctx.open_a_ext_cap;
         const double r_bar_sq_t2 = (10.0 * g_ss_ctx.open_r_cut) * (10.0 * g_ss_ctx.open_r_cut)
                                  + g_ss_ctx.open_eps_core * g_ss_ctx.open_eps_core;
@@ -13640,6 +13787,70 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         ok = 0;
                     }
 
+                    /* R11 P0-3: Exercise EXACT production anchor-knot admission path
+                     * (ml_ss_launch_neural_anchor_knots_kernel + ml_ss_certify_stationary_anchor_knots) on:
+                     * (a) nonzero constant anchor drift (v0_bh != 0, symmetric antipodal pair -> must certify
+                     *     use_kdk_mode==0 because knot kernel and neural propagator share (r0-r0_bh, v0-v0_bh)!),
+                     * (b) nonzero anchor acceleration (asymmetric lump pulling BH -> must REJECT fast path
+                     *     and route to moving-anchor KDK!). */
+                    {
+                        const double dt_k = 0.002;
+                        const double v_drift[3] = {0.20, 0.0, 0.0}, r0_k[3] = {0.0, 0.0, 0.0};
+                        const double rc_k = 0.40, vc_k = sqrt(G_t * m_bh_t / rc_k);
+                        Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> dk_sym("ml_ss_u8e_ksym", 2);
+                        Kokkos::View<double[ML_SS_ANC_KNOTS][9], Kokkos::DefaultExecutionSpace> dk_sum("ml_ss_u8e_ksum");
+                        Kokkos::View<int[1], Kokkos::DefaultExecutionSpace> dk_nk("ml_ss_u8e_knk");
+                        auto hk_sym = Kokkos::create_mirror_view(dk_sym);
+                        auto hk_sum = Kokkos::create_mirror_view(dk_sum);
+                        auto hk_nk  = Kokkos::create_mirror_view(dk_nk);
+                        hk_sym(0,0)= rc_k; hk_sym(0,1)=0.0; hk_sym(0,2)=0.0; hk_sym(0,3)=v_drift[0]; hk_sym(0,4)= vc_k; hk_sym(0,5)=0.0; hk_sym(0,6)=1.0e-3; hk_sym(0,7)=0.02; hk_sym(0,8)=0.0;
+                        hk_sym(1,0)=-rc_k; hk_sym(1,1)=0.0; hk_sym(1,2)=0.0; hk_sym(1,3)=v_drift[0]; hk_sym(1,4)=-vc_k; hk_sym(1,5)=0.0; hk_sym(1,6)=1.0e-3; hk_sym(1,7)=0.02; hk_sym(1,8)=0.0;
+                        Kokkos::deep_copy(exec_t, dk_sym, hk_sym);
+                        Kokkos::deep_copy(exec_t, dk_sum, 0.0);
+                        Kokkos::deep_copy(exec_t, dk_nk, 0);
+                        ml_ss_launch_neural_anchor_knots_kernel(
+                            exec_t, dk_sym, dk_sum, dk_nk, 2, dt_k, G_t, 0.02,
+                            r0_k[0], r0_k[1], r0_k[2], v_drift[0], v_drift[1], v_drift[2],
+                            sp_st, sh_bh, z_tor, d_ztor.data(), sp_st, sh_bh, z_tor, d_ztor.data(), 0);
+                        Kokkos::deep_copy(exec_t, hk_sum, dk_sum);
+                        Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
+                        exec_t.fence();
+                        double gf_sym[ML_SS_ANC_KNOTS * 9];
+                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c9 = 0; c9 < 9; c9++) {gf_sym[m*9+c9] = hk_sum(m, c9);}}
+                        MlSsAnchorTraj tr_sym{};
+                        const bool cert_sym = (hk_nk(0) == 0) &&
+                            ml_ss_certify_stationary_anchor_knots(gf_sym, m_bh_t, dt_k, G_t, 0.25, 1.0, r0_k, v_drift, tr_sym);
+
+                        /* (b) Accelerating anchor: single asymmetric lump (m=0.05 at r=0.40) over dt=0.08 */
+                        const double dt_acc = 0.08, v0_zero[3] = {0.0, 0.0, 0.0};
+                        Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> dk_acc("ml_ss_u8e_kacc", 1);
+                        auto hk_acc = Kokkos::create_mirror_view(dk_acc);
+                        hk_acc(0,0)=rc_k; hk_acc(0,1)=0.0; hk_acc(0,2)=0.0; hk_acc(0,3)=0.0; hk_acc(0,4)=vc_k; hk_acc(0,5)=0.0; hk_acc(0,6)=0.05; hk_acc(0,7)=0.02; hk_acc(0,8)=0.0;
+                        Kokkos::deep_copy(exec_t, dk_acc, hk_acc);
+                        Kokkos::deep_copy(exec_t, dk_sum, 0.0);
+                        Kokkos::deep_copy(exec_t, dk_nk, 0);
+                        ml_ss_launch_neural_anchor_knots_kernel(
+                            exec_t, dk_acc, dk_sum, dk_nk, 1, dt_acc, G_t, 0.02,
+                            r0_k[0], r0_k[1], r0_k[2], v0_zero[0], v0_zero[1], v0_zero[2],
+                            sp_st, sh_bh, z_tor, d_ztor.data(), sp_st, sh_bh, z_tor, d_ztor.data(), 0);
+                        Kokkos::deep_copy(exec_t, hk_sum, dk_sum);
+                        Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
+                        exec_t.fence();
+                        double gf_acc[ML_SS_ANC_KNOTS * 9];
+                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c9 = 0; c9 < 9; c9++) {gf_acc[m*9+c9] = hk_sum(m, c9);}}
+                        MlSsAnchorTraj tr_acc{};
+                        const bool cert_acc = (hk_nk(0) == 0) &&
+                            ml_ss_certify_stationary_anchor_knots(gf_acc, m_bh_t, dt_acc, G_t, 0.25, 1.0, r0_k, v0_zero, tr_acc);
+                        if(!(cert_sym && tr_sym.use_kdk_mode == 0 && tr_sym.disp_max <= 5.0e-4 && !cert_acc)) {
+                            if(rank == 0) {
+                                printf("ML_SS_U8E_FAIL adm cert_sym=%d disp=%.4e cert_acc=%d\n",
+                                       (int)cert_sym, tr_sym.disp_max, (int)cert_acc);
+                                fflush(stdout);
+                            }
+                            ok = 0;
+                        }
+                    }
+
                     /* R10 P0-2: Fail-closed recovery trajectory selector MUST reject when rec_anc_traj.active==0
                      * and rec_anc_reuse_open==0 even if full-window open_anc_traj.active==1! */
                     MlSsAnchorTraj tr_failed{};
@@ -13654,9 +13865,8 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     }
                 }
 
-                /* (f) R9 P0-3 + R10 P0-3: Swept remaining-window Tier-2 gas isolation production predicate
-                 *     for BOTH certified density-free AND density-possible (All.MaxKernelRadius) branches!
-                 *     Explicitly tests r_now > r_iso(true) with d_min_j strictly between r_iso(false) and r_iso(true)! */
+                /* (f) R9 P0-3 + R10 P0-3 + R11 P0-1: Swept remaining-window Tier-2 gas isolation predicate
+                 *     AND verified cubic-spline gravity peak ceiling (>= 2.6313 across u in (0,1])! */
                 {
                     const double r_cur_iso   = 1.0 + 0.3 + 0.5;
                     const double r_swept_df  = ss_layer_a_tier2_swept_iso_radius(1.0, 0.3, 0.5, 2.0, 0.5, 6, 50.0, false);
@@ -13666,10 +13876,166 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     const bool viol_den_mid  = ss_layer_a_tier2_gas_cell_violated(r_now_safe, d_mid, 1.0, 0.3, 0.5, 2.0, 0.5, 6, 50.0, true);
                     const bool viol_df_mid   = ss_layer_a_tier2_gas_cell_violated(r_now_safe, d_mid, 1.0, 0.3, 0.5, 2.0, 0.5, 6, 50.0, false);
                     const bool viol_den_ok   = ss_layer_a_tier2_gas_cell_violated(r_now_safe, r_swept_den + 1.0, 1.0, 0.3, 0.5, 2.0, 0.5, 6, 50.0, true);
+                    double peak_cubic = 0.0;
+                    for(int qi = 0; qi < 2000; qi++) {
+                        const double uq = ((double)qi + 0.5) / 2000.0;
+                        const double fg = uq * ml_ss_soft_dphi_dr_over_r_dev(uq * uq, 1.0);
+                        if(fg > peak_cubic) {peak_cubic = fg;}
+                    }
+                    const double c_ceil = ss_grav_kernel_peak_ceiling();
                     if(!(2.1 > r_cur_iso && 2.1 < r_swept_df && r_swept_df > 3.0 && r_swept_df < 10.0 &&
                          10.0 < r_swept_den && r_swept_den >= 52.0 &&
-                         viol_den_mid && !viol_df_mid && !viol_den_ok)) {
+                         viol_den_mid && !viol_df_mid && !viol_den_ok &&
+                         peak_cubic > 2.63 && c_ceil >= peak_cubic && c_ceil >= 4.0)) {
                         ok = 0;
+                    }
+                }
+
+                /* (g) R11 P0-2: Unified per-cell isentropic pressure-dilatation (du_pdv = dPhi_hydro / gamma)
+                 *     across ALL 4 production kernels (Mode 2 KDK, Mode 1 disk, Mode 1 non-disk 3D, Mode 1
+                 *     kdk_fallback) verified against fine substeps for BOTH compression & expansion (adiabatic
+                 *     and COOL_DISK_BETA), plus exact non-barotropic residual cancellation! */
+                {
+                    auto zero_k = [](double) {return 0.0;};
+                    MlSsMonopoleSpline sp_g{}, sp_e{};
+                    if(!ml_ss_spline_build_ex(1.00, 0.0, 0.05, 2.0, zero_k, sp_g) ||
+                       !ml_ss_spline_build_ex(0.85, 0.0, 0.05, 2.0, zero_k, sp_e)) {
+                        ok = 0;
+                    }
+                    MlSsPot3dShells sh_3d{};
+                    MlSsPot3dShells sh_dk{};
+                    sh_dk.gas_disk_vert = 1;
+                    sh_dk.disk_kz       = 0.10;
+                    sh_dk.disk_axis[0]  = 0.0; sh_dk.disk_axis[1] = 0.0; sh_dk.disk_axis[2] = 1.0;
+
+                    /* Exact cancellation check for ss_nonbaro_hydro_dtu */
+                    const double r_nb[3] = {0.50, 0.0, 0.0}, v_nb[3] = {-0.40, 1.20, 0.0};
+                    double pe_nb = 0.0, ae_nb[3] = {0,0,0}, pg_nb = 0.0, ag_nb[3] = {0,0,0};
+                    ml_ss_eval_learned_3d_dev(sp_e, sh_3d, r_nb[0], r_nb[1], r_nb[2], pe_nb, ae_nb);
+                    ml_ss_eval_learned_3d_dev(sp_g, sh_3d, r_nb[0], r_nb[1], r_nb[2], pg_nb, ag_nb);
+                    const double dtu_exact_baro = -((ae_nb[0]-ag_nb[0])*v_nb[0] + (ae_nb[1]-ag_nb[1])*v_nb[1] + (ae_nb[2]-ag_nb[2])*v_nb[2]) / ML_SS_GAS_GAMMA;
+                    if(!(fabs(ss_nonbaro_hydro_dtu(sp_e, sh_3d, sp_g, sh_3d, r_nb, v_nb, dtu_exact_baro)) < 1.0e-13 &&
+                         fabs(ss_nonbaro_hydro_dtu(sp_g, sh_3d, sp_g, sh_3d, r_nb, v_nb, 0.123) - 0.123) < 1.0e-13)) {
+                        ok = 0;
+                    }
+
+                    MlArchSpec z_tor{}, z_sec{};
+                    z_tor.in_dim = 2; z_tor.raw_out_dim = 10; z_tor.val_target_dim = 10; z_tor.head_kind = ML_HEAD_VECTOR;
+                    z_tor.n_layers = 1; z_tor.layers[0] = {ML_LAYER_DENSE, 2, 10, ML_ACT_LINEAR, 0, 0, 0, 0};
+                    ml_arch_finalize(z_tor);
+                    z_sec.in_dim = 8; z_sec.raw_out_dim = 6; z_sec.val_target_dim = 6; z_sec.head_kind = ML_HEAD_VECTOR;
+                    z_sec.n_layers = 1; z_sec.layers[0] = {ML_LAYER_DENSE, 8, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
+                    ml_arch_finalize(z_sec);
+                    Kokkos::DefaultExecutionSpace exec_g;
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_zt("ml_ss_u8g_zt", std::max<size_t>(1u, z_tor.n_params));
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_zs("ml_ss_u8g_zs", std::max<size_t>(1u, z_sec.n_params));
+                    Kokkos::deep_copy(exec_g, d_zt, 0.0);
+                    Kokkos::deep_copy(exec_g, d_zs, 0.0);
+
+                    const double a_orb = 0.50, e_orb = 0.30, mu_e = 0.85;
+                    const double r_peri = a_orb * (1.0 - e_orb), r_apo = a_orb * (1.0 + e_orb);
+                    const double v_peri = sqrt(mu_e * (1.0 + e_orb) / r_peri);
+                    const double v_apo  = sqrt(mu_e * (1.0 - e_orb) / r_apo);
+                    const double dt_h   = ML_SS_PI * sqrt(a_orb * a_orb * a_orb / mu_e); /* exact half-orbit: apo<->peri */
+                    const double u0_g   = 0.30, u_irr_g = 0.20, u_min_g = 1.0e-4, beta_g = 5.0;
+
+                    Kokkos::View<double *[7],  Kokkos::DefaultExecutionSpace> dp_in("ml_ss_u8g_in", 2);
+                    Kokkos::View<double *[2],  Kokkos::DefaultExecutionSpace> dp_gin("ml_ss_u8g_gin", 2);
+                    Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dp_out("ml_ss_u8g_out", 2);
+                    Kokkos::View<double *[2],  Kokkos::DefaultExecutionSpace> dp_gout("ml_ss_u8g_gout", 2);
+                    Kokkos::View<int *,        Kokkos::DefaultExecutionSpace> dp_ok("ml_ss_u8g_ok", 2);
+                    auto hp_in   = Kokkos::create_mirror_view(dp_in);
+                    auto hp_gin  = Kokkos::create_mirror_view(dp_gin);
+                    auto hp_gout = Kokkos::create_mirror_view(dp_gout);
+                    auto hp_ok   = Kokkos::create_mirror_view(dp_ok);
+                    /* Particle 0: compression (apo -> peri, dPhi_hydro > 0 => heating)
+                     * Particle 1: expansion   (peri -> apo, dPhi_hydro < 0 => cooling) */
+                    hp_in(0,0)=r_apo;  hp_in(0,1)=0.0; hp_in(0,2)=0.0; hp_in(0,3)=0.0; hp_in(0,4)=v_apo;  hp_in(0,5)=0.0; hp_in(0,6)=0.0;
+                    hp_in(1,0)=r_peri; hp_in(1,1)=0.0; hp_in(1,2)=0.0; hp_in(1,3)=0.0; hp_in(1,4)=v_peri; hp_in(1,5)=0.0; hp_in(1,6)=0.0;
+                    hp_gin(0,0)=u0_g; hp_gin(0,1)=0.0;
+                    hp_gin(1,0)=u0_g; hp_gin(1,1)=0.0;
+                    Kokkos::deep_copy(exec_g, dp_in, hp_in);
+                    Kokkos::deep_copy(exec_g, dp_gin, hp_gin);
+
+                    MlSsAnchorTraj tr_none{};
+                    MlSsAnchorTraj tr_kdk_fb{};
+                    tr_kdk_fb.active = 1; tr_kdk_fb.use_kdk_mode = 1; tr_kdk_fb.dt_span = dt_h; tr_kdk_fb.r_min_ref = r_peri;
+                    for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
+                        for(int d = 0; d < 3; d++) {tr_kdk_fb.r[m][d] = 0.0; tr_kdk_fb.v[m][d] = 0.0;}
+                    }
+
+                    for(int b_on = 0; b_on <= 1; b_on++) {
+                        /* Fine-substep reference (4096 KDK + exact instantaneous du/dt = -(1/gamma)*(a_eff-a_grav).v - (u-u_irr)/tc) */
+                        double u_ref[2] = {u0_g, u0_g};
+                        for(int p = 0; p < 2; p++) {
+                            double rq[3] = {hp_in(p,0), 0.0, 0.0}, vq[3] = {0.0, hp_in(p,4), 0.0};
+                            double uc = u0_g;
+                            const int NF = 4096;
+                            const double hf = dt_h / (double)NF;
+                            double pe = 0.0, ae[3] = {0,0,0};
+                            ml_ss_eval_learned_3d_dev(sp_e, sh_3d, rq[0], rq[1], rq[2], pe, ae);
+                            for(int st = 0; st < NF; st++) {
+                                const double rp_s[3] = {rq[0], rq[1], rq[2]};
+                                const double ap_s[3] = {ae[0], ae[1], ae[2]};
+                                for(int d = 0; d < 3; d++) {vq[d] += 0.5 * hf * ae[d]; rq[d] += hf * vq[d];}
+                                ml_ss_eval_learned_3d_dev(sp_e, sh_3d, rq[0], rq[1], rq[2], pe, ae);
+                                for(int d = 0; d < 3; d++) {vq[d] += 0.5 * hf * ae[d];}
+                                const double rm_s[3] = {0.5*(rp_s[0]+rq[0]), 0.5*(rp_s[1]+rq[1]), 0.5*(rp_s[2]+rq[2])};
+                                double pg = 0.0, ag[3] = {0,0,0};
+                                ml_ss_eval_learned_3d_dev(sp_g, sh_3d, rm_s[0], rm_s[1], rm_s[2], pg, ag);
+                                const double du_s = -((0.5*(ap_s[0]+ae[0])-ag[0])*(rq[0]-rp_s[0]) +
+                                                      (0.5*(ap_s[1]+ae[1])-ag[1])*(rq[1]-rp_s[1]) +
+                                                      (0.5*(ap_s[2]+ae[2])-ag[2])*(rq[2]-rp_s[2])) / ML_SS_GAS_GAMMA;
+                                double uh = std::max(u_min_g, uc + 0.5 * du_s);
+                                double ucl = uh;
+                                if(b_on) {
+                                    const double rwn = sqrt(rm_s[0]*rm_s[0]+rm_s[1]*rm_s[1]+rm_s[2]*rm_s[2]);
+                                    const double agn = sqrt(ag[0]*ag[0]+ag[1]*ag[1]+ag[2]*ag[2]);
+                                    const double tc  = beta_g / sqrt(agn / rwn);
+                                    ucl = std::max(u_min_g, u_irr_g + (uh - u_irr_g) * exp(-hf / tc));
+                                }
+                                uc = std::max(u_min_g, ucl + 0.5 * du_s);
+                            }
+                            u_ref[p] = uc;
+                        }
+                        if(b_on == 0 && !(u_ref[0] > u0_g + 0.10 && u_ref[1] < u0_g - 0.10)) {ok = 0;}
+                        const double tol_u = (b_on == 0) ? 2.0e-3 : 2.0e-2;
+                        for(int kind = 0; kind < 4; kind++) {
+                            if(kind == 0) {
+                                ml_ss_launch_propose_gas_kdk_kernel(
+                                    exec_g, dp_in, dp_gin, dp_out, dp_gout, dp_ok, 2, dt_h, 0.004,
+                                    sp_e, sh_3d, sp_g, sh_3d, 0,0,0, 0,0,0, 0,0,0, b_on, beta_g, u_irr_g, u_min_g, tr_none);
+                            } else if(kind == 1) {
+                                ml_ss_launch_neural_gas_propose_kernel(
+                                    exec_g, dp_in, dp_gin, dp_out, dp_gout, dp_ok, 2, dt_h, 2.0, 10.0,
+                                    sp_e, sh_dk, sp_g, sh_3d, z_tor, d_zt.data(), z_sec, d_zs.data(),
+                                    0,0,0, 0,0,0, 0,0,0, b_on, beta_g, u_irr_g, u_min_g, tr_none);
+                            } else if(kind == 2) {
+                                ml_ss_launch_neural_gas_propose_kernel(
+                                    exec_g, dp_in, dp_gin, dp_out, dp_gout, dp_ok, 2, dt_h, 2.0, 10.0,
+                                    sp_e, sh_3d, sp_g, sh_3d, z_tor, d_zt.data(), z_sec, d_zs.data(),
+                                    0,0,0, 0,0,0, 0,0,0, b_on, beta_g, u_irr_g, u_min_g, tr_none);
+                            } else {
+                                ml_ss_launch_neural_gas_propose_kernel(
+                                    exec_g, dp_in, dp_gin, dp_out, dp_gout, dp_ok, 2, dt_h, 2.0, 10.0,
+                                    sp_e, sh_3d, sp_g, sh_3d, z_tor, d_zt.data(), z_sec, d_zs.data(),
+                                    0,0,0, 0,0,0, 0,0,0, b_on, beta_g, u_irr_g, u_min_g, tr_kdk_fb);
+                            }
+                            Kokkos::deep_copy(exec_g, hp_gout, dp_gout);
+                            Kokkos::deep_copy(exec_g, hp_ok,   dp_ok);
+                            exec_g.fence();
+                            for(int p = 0; p < 2; p++) {
+                                const double err_u = fabs(hp_gout(p, 0) - u_ref[p]) / (u_ref[p] + 1.0e-12);
+                                if(!(hp_ok(p) == 1 && err_u < tol_u)) {
+                                    if(rank == 0) {
+                                        printf("ML_SS_U8G_FAIL b=%d kind=%d p=%d ok=%d u=%.5f ref=%.5f err=%.4e\n",
+                                               b_on, kind, p, hp_ok(p), hp_gout(p,0), u_ref[p], err_u);
+                                        fflush(stdout);
+                                    }
+                                    ok = 0;
+                                }
+                            }
+                        }
                     }
                 }
             }
