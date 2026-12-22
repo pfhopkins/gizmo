@@ -1949,32 +1949,122 @@ static bool ml_ss_cycle_decomposed_betacool_pdv_dev(
             r_sum0  += itc_q;
             if(fabs(dp_c[q]) > dp_max_abs) {dp_max_abs = fabs(dp_c[q]);}
         }
-        /* Check periodicity of BOTH cooling rate AND barotropic enthalpy across multi-cycle spans:
-         * if a non-axisymmetric potential shifts h_baro across radial cycles (h_b[N_Q] != h_b[0] or
-         * cycle-mean h drifts), escalate cleanly to kdk_fallback() rather than accumulating secular error! */
-        bool periodic_ok = true;
-        if(n_cyc >= 2.0) {
-            const double u_ref_p = ((u_cur > u_irr) ? u_cur : u_irr) + u_min + 1.0e-30;
-            if(fabs(h_b[N_Q] - h_b[0]) > 1.0e-3 * ML_SS_GAS_GAMMA * u_ref_p) {
-                periodic_ok = false;
+        /* Check periodicity of BOTH cooling rate AND barotropic enthalpy across multi-cycle spans
+         * using O(1) N_AVG=16 cycle averages; if cooling rate drifts smoothly (COM motion / vertical
+         * beat) while h_baro stays periodic, use 8-panel Floquet cross-checked against independent
+         * 5-point Gauss-Legendre nodes (escalating to kdk_fallback() on >5% mismatch or alias)! */
+        constexpr int N_AVG = 16;
+        const double dM_avg = ML_SS_TWO_PI / (double)N_AVG;
+        const double dt_avg = dt_cyc / (double)N_AVG;
+        auto cycle_avg = [&](double t_base, double &r_avg_out, double &h_avg_out) -> bool {
+            double s_r = 0.0, s_h = 0.0;
+            for(int q = 0; q < N_AVG; q++) {
+                double rq = 0.0, hq = 0.0;
+                if(!eval_state_at(om_r * t_base + ((double)q + 0.5) * dM_avg,
+                                  t_base + ((double)q + 0.5) * dt_avg, rq, hq)) {return false;}
+                s_r += rq;
+                s_h += hq;
             }
-            if(periodic_ok && ((beta_on && beta_v > 0.0) || dp_max_abs > 1.0e-5 * u_ref_p)) {
-                auto cycle_avg = [&](double t_base, double &r_avg_out, double &h_avg_out) -> bool {
-                    double s_r = 0.0, s_h = 0.0;
-                    for(int q = 0; q < N_Q; q++) {
-                        double rq = 0.0, hq = 0.0;
-                        if(!eval_state_at(om_r * t_base + ((double)q + 0.5) * dM_step,
-                                          t_base + ((double)q + 0.5) * dt_q, rq, hq)) {return false;}
-                        s_r += rq;
-                        s_h += hq;
+            r_avg_out = s_r / (double)N_AVG;
+            h_avg_out = s_h / (double)N_AVG;
+            return isfinite(r_avg_out) && isfinite(h_avg_out);
+        };
+
+        auto apply_floquet_cycles = [&](double n_c, double r_scale) -> bool {
+            if(!(n_c >= 1.0)) {return true;}
+            if(n_c == 1.0) {
+                double inv_s[N_Q];
+                for(int q = 0; q < N_Q; q++) {inv_s[q] = inv_c[q] * r_scale;}
+                double uc1 = u_cur, dc1 = 0.0;
+                if(!ml_ss_integrate_binned_thermo_dev(dt_c, inv_s, dp_c, N_Q, u_scale, lam_h, u_cur, u_irr, u_min,
+                                                      beta_on, beta_v, uc1, dc1)) {return false;}
+                u_cur    = uc1;
+                duc_tot += dc1;
+                return true;
+            }
+            double A = 1.0, B = 0.0, C = 0.0, D = 0.0;
+            for(int q = 0; q < N_Q; q++) {
+                const double inv_q = inv_c[q] * r_scale;
+                const double dln_q = dp_c[q] / u_scale;
+                const double stiff = fabs(lam_h) * dt_q + inv_q + fabs(dln_q);
+                int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
+                if(n_sb < 1) {n_sb = 1;}
+                if(n_sb > 256) {n_sb = 256;}
+                const double ds       = dt_q  / (double)n_sb;
+                const double d_inv_tc = inv_q / (double)n_sb;
+                const double d_ln     = dln_q / (double)n_sb;
+                const double arg_h    = 0.5 * (lam_h * ds + d_ln);
+                const double fac_h    = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+                const double exp_c    = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
+                const double em1      = exp_c - 1.0;
+                const double a_s      = fac_h * exp_c * fac_h;
+                const double b_s      = fac_h * (1.0 - exp_c) * u_irr;
+                const double c_s      = em1 * fac_h;
+                const double d_s      = -em1 * u_irr;
+                for(int s = 0; s < n_sb; s++) {
+                    C += c_s * A;
+                    D += c_s * B + d_s;
+                    B  = a_s * B + b_s;
+                    A *= a_s;
+                }
+            }
+            if(!isfinite(A) || !isfinite(B) || !isfinite(C) || !isfinite(D)) {return false;}
+            const double A_N = pow(A, n_c);
+            const double one_m_A = 1.0 - A;
+            const double S_N = (fabs(one_m_A) > 1.0e-12) ? ((1.0 - A_N) / one_m_A) : n_c;
+            const double u_end_aff = A_N * u_cur + B * S_N;
+            if(!isfinite(u_end_aff) || u_end_aff <= 1.01 * u_min) {return false;}
+            auto check_no_floor = [&](double u_start) -> bool {
+                double ut = u_start;
+                for(int q = 0; q < N_Q; q++) {
+                    const double inv_q = inv_c[q] * r_scale;
+                    const double arg_h = 0.5 * (lam_h * dt_q + dp_c[q] / u_scale);
+                    const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+                    const double exp_c = (beta_on && beta_v > 0.0 && inv_q > 0.0) ? exp(-inv_q) : 1.0;
+                    const double uh = ut * fac_h;
+                    if(!(uh > 1.001 * u_min)) {return false;}
+                    const double uc = (beta_on && beta_v > 0.0 && inv_q > 0.0) ? (u_irr + (uh - u_irr) * exp_c) : uh;
+                    if(!(uc > 1.001 * u_min)) {return false;}
+                    ut = uc * fac_h;
+                    if(!(ut > 1.001 * u_min)) {return false;}
+                }
+                return true;
+            };
+            if(!check_no_floor(u_cur) || !check_no_floor(u_end_aff)) {
+                if(n_c <= 64.0) {
+                    double inv_s[N_Q];
+                    for(int q = 0; q < N_Q; q++) {inv_s[q] = inv_c[q] * r_scale;}
+                    const int nc_i = (int)n_c;
+                    for(int ci = 0; ci < nc_i; ci++) {
+                        double uc_i = u_cur, dc_i = 0.0;
+                        if(!ml_ss_integrate_binned_thermo_dev(dt_c, inv_s, dp_c, N_Q, u_scale, lam_h, u_cur, u_irr, u_min,
+                                                              beta_on, beta_v, uc_i, dc_i)) {return false;}
+                        u_cur = uc_i; duc_tot += dc_i;
                     }
-                    r_avg_out = s_r / (double)N_Q;
-                    h_avg_out = s_h / (double)N_Q;
-                    return isfinite(r_avg_out) && isfinite(h_avg_out);
-                };
+                    return true;
+                }
+                return false;
+            }
+            const double sum_u = u_cur * S_N +
+                B * ((fabs(one_m_A) > 1.0e-12) ? ((n_c - S_N) / one_m_A) : (0.5 * n_c * (n_c - 1.0)));
+            const double dc_N = C * sum_u + D * n_c;
+            if(!isfinite(dc_N)) {return false;}
+            u_cur    = u_end_aff;
+            duc_tot += dc_N;
+            return true;
+        };
+
+        if(n_cyc == 1.0) {
+            if(!apply_floquet_cycles(1.0, 1.0)) {return false;}
+        } else {
+            const double u_ref_p = ((u_cur > u_irr) ? u_cur : u_irr) + u_min + 1.0e-30;
+            if(fabs(h_b[N_Q] - h_b[0]) > 1.0e-3 * ML_SS_GAS_GAMMA * u_ref_p) {return false;}
+            bool r_periodic = true;
+            const double r_base0 = r_sum0 / (double)N_Q;
+            if((beta_on && beta_v > 0.0) || dp_max_abs > 1.0e-5 * u_ref_p) {
                 double h_sum0 = 0.0;
                 for(int q = 0; q < N_Q; q++) {h_sum0 += 0.5 * (h_b[q] + h_b[q + 1]);}
-                double r_k[5] = {r_sum0 / (double)N_Q, 0, 0, 0, 0};
+                double r_k[5] = {r_base0, 0, 0, 0, 0};
                 double h_k[5] = {h_sum0 / (double)N_Q, 0, 0, 0, 0};
                 int nk = 1;
                 const double t_end_c = dt_full - dt_cyc;
@@ -1999,86 +2089,66 @@ static bool ml_ss_cycle_decomposed_betacool_pdv_dev(
                     if(h_k[i] < h_mn) {h_mn = h_k[i];}
                     if(h_k[i] > h_mx) {h_mx = h_k[i];}
                 }
-                if(beta_on && beta_v > 0.0 && (r_mx - r_mn) > 1.0e-2 * (r_mx + 1.0e-30)) {periodic_ok = false;}
-                if((h_mx - h_mn) > 1.0e-2 * ML_SS_GAS_GAMMA * u_ref_p) {periodic_ok = false;}
+                if((h_mx - h_mn) > 1.0e-2 * ML_SS_GAS_GAMMA * u_ref_p) {return false;}
+                if(beta_on && beta_v > 0.0 && (r_mx - r_mn) > 1.0e-2 * (r_mx + 1.0e-30)) {r_periodic = false;}
             }
-        }
-        if(!periodic_ok) {return false;} /* Escalate non-periodic time-varying cycle cleanly to kdk_fallback() */
 
-        if(n_cyc == 1.0) {
-            double uc1 = u_cur, dc1 = 0.0;
-            if(!ml_ss_integrate_binned_thermo_dev(dt_c, inv_c, dp_c, N_Q, u_scale, lam_h, u_cur, u_irr, u_min,
-                                                  beta_on, beta_v, uc1, dc1)) {return false;}
-            u_cur    = uc1;
-            duc_tot += dc1;
-        } else {
-            /* Compose exact 1-cycle strictly-positive affine Floquet map: u_{k+1} = A * u_k + B, Q_cool(k) = C * u_k + D! */
-            double A = 1.0, B = 0.0, C = 0.0, D = 0.0;
-            for(int q = 0; q < N_Q; q++) {
-                const double dln_q = dp_c[q] / u_scale;
-                const double stiff = fabs(lam_h) * dt_q + inv_c[q] + fabs(dln_q);
-                int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
-                if(n_sb < 1) {n_sb = 1;}
-                if(n_sb > 256) {n_sb = 256;}
-                const double ds       = dt_q    / (double)n_sb;
-                const double d_inv_tc = inv_c[q] / (double)n_sb;
-                const double d_ln     = dln_q   / (double)n_sb;
-                const double arg_h    = 0.5 * (lam_h * ds + d_ln);
-                const double fac_h    = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-                const double exp_c    = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
-                const double em1      = exp_c - 1.0;
-                const double a_s      = fac_h * exp_c * fac_h;
-                const double b_s      = fac_h * (1.0 - exp_c) * u_irr;
-                const double c_s      = em1 * fac_h;
-                const double d_s      = -em1 * u_irr;
-                for(int s = 0; s < n_sb; s++) {
-                    C += c_s * A;
-                    D += c_s * B + d_s;
-                    B  = a_s * B + b_s;
-                    A *= a_s;
-                }
-            }
-            if(!isfinite(A) || !isfinite(B) || !isfinite(C) || !isfinite(D)) {return false;}
-            /* Floor-safety check: verify u stays strictly above u_min across 1 cycle from u_cur and u_end */
-            const double A_N = pow(A, n_cyc);
-            const double one_m_A = 1.0 - A;
-            const double S_N = (fabs(one_m_A) > 1.0e-12) ? ((1.0 - A_N) / one_m_A) : n_cyc;
-            const double u_end_aff = A_N * u_cur + B * S_N;
-            if(!isfinite(u_end_aff) || u_end_aff <= 1.01 * u_min) {return false;}
-            auto check_no_floor = [&](double u_start) -> bool {
-                double ut = u_start;
-                for(int q = 0; q < N_Q; q++) {
-                    const double arg_h = 0.5 * (lam_h * dt_q + dp_c[q] / u_scale);
-                    const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-                    const double exp_c = (beta_on && beta_v > 0.0 && inv_c[q] > 0.0) ? exp(-inv_c[q]) : 1.0;
-                    const double uh = ut * fac_h;
-                    if(!(uh > 1.001 * u_min)) {return false;}
-                    const double uc = (beta_on && beta_v > 0.0 && inv_c[q] > 0.0) ? (u_irr + (uh - u_irr) * exp_c) : uh;
-                    if(!(uc > 1.001 * u_min)) {return false;}
-                    ut = uc * fac_h;
-                    if(!(ut > 1.001 * u_min)) {return false;}
-                }
-                return true;
-            };
-            if(!check_no_floor(u_cur) || !check_no_floor(u_end_aff)) {
-                if(n_cyc <= 64.0) {
-                    const int nc_i = (int)n_cyc;
-                    for(int ci = 0; ci < nc_i; ci++) {
-                        double uc_i = u_cur, dc_i = 0.0;
-                        if(!ml_ss_integrate_binned_thermo_dev(dt_c, inv_c, dp_c, N_Q, u_scale, lam_h, u_cur, u_irr, u_min,
-                                                              beta_on, beta_v, uc_i, dc_i)) {return false;}
-                        u_cur = uc_i; duc_tot += dc_i;
-                    }
-                } else {
-                    return false;
-                }
+            if(r_periodic) {
+                if(!apply_floquet_cycles(n_cyc, 1.0)) {return false;}
             } else {
-                const double sum_u = u_cur * S_N +
-                    B * ((fabs(one_m_A) > 1.0e-12) ? ((n_cyc - S_N) / one_m_A) : (0.5 * n_cyc * (n_cyc - 1.0)));
-                const double dc_N = C * sum_u + D * n_cyc;
-                if(!isfinite(dc_N)) {return false;}
-                u_cur    = u_end_aff;
-                duc_tot += dc_N;
+                /* Smoothly varying cooling rate (COM motion / precession / vertical beat): 8-panel Floquet
+                 * cross-checked against independent 5-point Gauss-Legendre nodes (zero shared nodes!). */
+                constexpr int N_FULL = 8;
+                const int n_pan = (n_cyc < (double)N_FULL) ? (int)n_cyc : N_FULL;
+                double r_seg_arr[N_FULL], n_seg_arr[N_FULL];
+                double r_prev = r_base0, r_all_min = 1.0e300, r_all_max = 0.0;
+                double mean8 = 0.0;
+                for(int s = 0; s < n_pan; s++) {
+                    const double c_beg = floor((double)s * n_cyc / (double)n_pan);
+                    const double c_end = (s + 1 == n_pan) ? n_cyc : floor((double)(s + 1) * n_cyc / (double)n_pan);
+                    const double n_s   = c_end - c_beg;
+                    n_seg_arr[s] = n_s;
+                    double t_seg0 = (c_beg + 0.5 * (n_s - 1.0)) * dt_cyc;
+                    if(t_seg0 < 0.0) {t_seg0 = 0.0;}
+                    if(t_seg0 > dt_full - dt_cyc) {t_seg0 = dt_full - dt_cyc;}
+                    double r_seg = 0.0, h_seg = 0.0;
+                    if(!cycle_avg(t_seg0, r_seg, h_seg)) {return false;}
+                    const double r_hi = (r_seg > r_prev) ? r_seg : r_prev;
+                    if(s > 0 && fabs(r_seg - r_prev) > 0.5 * (r_hi + 1.0e-30)) {return false;}
+                    r_prev = r_seg;
+                    r_seg_arr[s] = r_seg;
+                    mean8 += r_seg * (n_s / n_cyc);
+                    if(r_seg < r_all_min) {r_all_min = r_seg;}
+                    if(r_seg > r_all_max) {r_all_max = r_seg;}
+                }
+                constexpr double xi_gl5[5] = {
+                    0.0469100770306680, 0.2307653449471585, 0.5000000000000000,
+                    0.7692346550528415, 0.9530899229693320
+                };
+                constexpr double wi_gl5[5] = {
+                    0.1184634425280945, 0.2393143352496832, 0.2844444444444444,
+                    0.2393143352496832, 0.1184634425280945
+                };
+                double mean_gl5 = 0.0, r_gl_min = 1.0e300, r_gl_max = 0.0;
+                for(int m = 0; m < 5; m++) {
+                    double t_gl0 = xi_gl5[m] * dt_full - 0.5 * dt_cyc;
+                    if(t_gl0 < 0.0) {t_gl0 = 0.0;}
+                    if(t_gl0 > dt_full - dt_cyc) {t_gl0 = dt_full - dt_cyc;}
+                    double r_gl = 0.0, h_gl = 0.0;
+                    if(!cycle_avg(t_gl0, r_gl, h_gl)) {return false;}
+                    mean_gl5 += wi_gl5[m] * r_gl;
+                    if(r_gl < r_gl_min) {r_gl_min = r_gl;}
+                    if(r_gl > r_gl_max) {r_gl_max = r_gl;}
+                }
+                const double ref_m = (fabs(mean_gl5) > fabs(mean8)) ? fabs(mean_gl5) : fabs(mean8);
+                if(fabs(mean8 - mean_gl5) > 0.05 * (ref_m + 1.0e-30)) {return false;}
+                const double span8  = r_all_max - r_all_min;
+                const double spanGL = r_gl_max  - r_gl_min;
+                if(spanGL > 0.10 * (ref_m + 1.0e-30) && span8 < 0.25 * spanGL) {return false;}
+                if(!(r_base0 > 1.0e-30)) {return false;}
+                for(int s = 0; s < n_pan; s++) {
+                    if(!apply_floquet_cycles(n_seg_arr[s], r_seg_arr[s] / r_base0)) {return false;}
+                }
             }
         }
     }
