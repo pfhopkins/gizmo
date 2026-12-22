@@ -13896,7 +13896,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                  *     kdk_fallback) verified against fine substeps for BOTH compression & expansion (adiabatic
                  *     and COOL_DISK_BETA), plus exact non-barotropic residual cancellation! */
                 {
-                    auto zero_k = [](double) {return 0.0;};
+                    double zero_k[ML_SS_SPLINE_KNOTS] = {0.0};
                     MlSsMonopoleSpline sp_g{}, sp_e{};
                     if(!ml_ss_spline_build_ex(1.00, 0.0, 0.05, 2.0, zero_k, sp_g) ||
                        !ml_ss_spline_build_ex(0.85, 0.0, 0.05, 2.0, zero_k, sp_e)) {
