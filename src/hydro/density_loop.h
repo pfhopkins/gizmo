@@ -292,7 +292,7 @@ struct DensityAccumData {
     MyDouble                   Gas_fion;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
     Vec3<MyDouble>             Gas_B;
-    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    #if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
     MyDouble                   Gas_BWeight;
     #endif
   #endif
@@ -728,7 +728,7 @@ struct DensitySpec {
         local.Gas_B[0] += peer.Gas_B[0];
         local.Gas_B[1] += peer.Gas_B[1];
         local.Gas_B[2] += peer.Gas_B[2];
-    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    #if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
         local.Gas_BWeight += peer.Gas_BWeight;
     #endif
   #endif
@@ -1252,7 +1252,7 @@ struct DensitySpec {
         accum.Gas_fion = 0;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
         accum.Gas_B[0] = 0; accum.Gas_B[1] = 0; accum.Gas_B[2] = 0;
-    #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    #if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
         accum.Gas_BWeight = 0;
     #endif
   #endif
@@ -1525,12 +1525,18 @@ struct DensitySpec {
                 accum.GasVel[1] += mj_wk * ((double)i_active.Vel[1] - dv[1]);
                 accum.GasVel[2] += mj_wk * ((double)i_active.Vel[2] - dv[2]);
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
-#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
-                if(CellPj->Density > 0) accum.Gas_BWeight += mj_wk / CellPj->Density;
-#endif
+#if (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)) || defined(PIC_MHD)
+                if(CellPj->Density > 0) { /* both sums of the normalised field over the same neighbours */
+                    accum.Gas_BWeight += mj_wk / CellPj->Density;
+                    accum.Gas_B[0] += wk * (double)CellPj->BPred[0];
+                    accum.Gas_B[1] += wk * (double)CellPj->BPred[1];
+                    accum.Gas_B[2] += wk * (double)CellPj->BPred[2];
+                }
+#else
                 accum.Gas_B[0] += wk * (double)CellPj->BPred[0];
                 accum.Gas_B[1] += wk * (double)CellPj->BPred[1];
                 accum.Gas_B[2] += wk * (double)CellPj->BPred[2];
+#endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
                 for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
