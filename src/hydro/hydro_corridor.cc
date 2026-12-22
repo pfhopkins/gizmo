@@ -176,7 +176,7 @@ void gizmo_hydro_corridor_import_gas_ghosts(double safety, int allow_compact)
 
 void gizmo_hydro_corridor_decide_mode(void)
 {
-#ifdef TRANSPORT_SUBCYCLE
+#if defined(TRANSPORT_SUBCYCLE) || defined(HYDRO_DIFFERENTIABLE)
 #ifdef MHD_MODIFIED_GRADIENT
     {long long sum_active_gas = 0, sum_active_all_gas = 0; int max_active_gas = 0;
      global_active_gas_counts(&sum_active_gas, &max_active_gas, &sum_active_all_gas); decide_mg_step(sum_active_gas, sum_active_all_gas);}

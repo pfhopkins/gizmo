@@ -84,6 +84,17 @@
 #define PREVENT_PARTICLE_MERGE_SPLIT  /* particle merging/splitting doesn't make sense with frozen grids */
 #endif
 
+/* Differentiable hydro/MHD requires synchronous global timesteps (before downstream checks like KETJU)
+ * and fixed particle count (no discrete merge/split). */
+#ifdef HYDRO_DIFFERENTIABLE
+#ifndef FORCE_EQUAL_TIMESTEPS
+#define FORCE_EQUAL_TIMESTEPS
+#endif
+#ifndef PREVENT_PARTICLE_MERGE_SPLIT
+#define PREVENT_PARTICLE_MERGE_SPLIT
+#endif
+#endif
+
 #if (defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) && !defined(HYDRO_SPH)
 #define HYDRO_SPH               /* top-level flag for SPH: must be enabled if any SPH method is used */
 #endif
@@ -2540,4 +2551,39 @@
 #endif
 #elif defined(CHEMISTRYNETWORK) || defined(SGCHEM_PRIMORDIAL_HELIUM)
 #error "CHEMISTRYNETWORK and SGCHEM_PRIMORDIAL_HELIUM are options of SGCHEM, which is not set"
+#endif
+
+/* Differentiable MFM/MFV Hydro & Ideal MHD (hydro/differentiable_hydro_mhd.cc):
+ * Guard unsupported physics modules at compile time. */
+#ifdef HYDRO_DIFFERENTIABLE
+#if !defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#error "HYDRO_DIFFERENTIABLE requires HYDRO_MESHLESS_FINITE_MASS or HYDRO_MESHLESS_FINITE_VOLUME"
+#endif
+#if defined(HYDRO_SPH) || defined(HYDRO_REGULAR_GRID)
+#error "HYDRO_DIFFERENTIABLE supports MFM/MFV only; incompatible with HYDRO_SPH and HYDRO_REGULAR_GRID"
+#endif
+#if !defined(SELFGRAVITY_OFF)
+#error "HYDRO_DIFFERENTIABLE requires SELFGRAVITY_OFF (self-gravity tree adjoint is not included)"
+#endif
+#if defined(EOS_GENERAL) || defined(EOS_ELASTIC) || defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+#error "HYDRO_DIFFERENTIABLE supports ideal-gas EOS only"
+#endif
+#if defined(COOLING) || defined(GALSF) || defined(SINK_PARTICLES) || defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID)
+#error "HYDRO_DIFFERENTIABLE is incompatible with COOLING, GALSF, SINK_PARTICLES, RADTRANSFER, and COSMIC_RAY_FLUID"
+#endif
+#if defined(TURB_DRIVING) || defined(TURB_DIFFUSION) || defined(CONDUCTION) || defined(VISCOSITY) || defined(MHD_NON_IDEAL)
+#error "HYDRO_DIFFERENTIABLE is incompatible with TURB_DRIVING, TURB_DIFFUSION, CONDUCTION, VISCOSITY, and MHD_NON_IDEAL"
+#endif
+#if defined(MHD_CONSTRAINED_GRADIENT) || defined(MHD_MODIFIED_GRADIENT) || defined(MHD_ALTERNATIVE_LEAPFROG_SCHEME)
+#error "HYDRO_DIFFERENTIABLE is incompatible with MHD_CONSTRAINED_GRADIENT, MHD_MODIFIED_GRADIENT, and MHD_ALTERNATIVE_LEAPFROG_SCHEME"
+#endif
+#if defined(GENERAL_RELATIVITY) || defined(GRAIN_FLUID) || defined(BOX_SHEARING) || defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE)
+#error "HYDRO_DIFFERENTIABLE is incompatible with GENERAL_RELATIVITY, GRAIN_FLUID, BOX_SHEARING, and ENERGY_ENTROPY_SWITCH_IS_ACTIVE"
+#endif
+#if defined(HYDRO_VOLUME_CORRECTIONS) || defined(HYDRO_KERNEL_SURFACE_VOLCORR) || defined(KERNEL_CRK_FACES) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || defined(HYDRO_PARTITION_UNITY_IMPROVE_FD) || defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION) || defined(HYDRO_REPLACE_RIEMANN_KT)
+#error "HYDRO_DIFFERENTIABLE is incompatible with alternate face/volume/KT hydro variants"
+#endif
+#if defined(MERGE_SPLIT_HARDCODE_MIN_MASS)
+#error "HYDRO_DIFFERENTIABLE is incompatible with MERGE_SPLIT_HARDCODE_MIN_MASS"
+#endif
 #endif

@@ -190,9 +190,36 @@ static void compute_transport_subcycle_count(void)
 }
 #endif
 
+#ifdef HYDRO_DIFFERENTIABLE
+/* Single deterministic forward step used by Revolve checkpoint replay during the reverse sweep.
+ * Mirrors the exact hydro/kick/drift sequence of run() without writing snapshots or logs. */
+static void run_one_diff_replay_step(void)
+{
+    find_timesteps();
+    do_first_halfstep_kick();
+    gpu_step_sidx_raise_motion(ActiveParticleList.data(), (int)ActiveParticleList.size());
+    gravity_note_radius_growth_rates(ActiveParticleList.data(), (int)ActiveParticleList.size());
+    gravity_flush_pending_motion_bounds();
+    find_next_sync_point_and_drift();
+    gpu_step_sidx_invalidate();
+    gizmo_full_drift_to(All.Ti_Current);
+    domain_Decomposition(0, 0, 0, 0);
+    DomainReconstructFlag = 0;
+    TreeReconstructFlag = 1;
+    gravity_clear_pending_motion_bounds();
+    compute_grav_accelerations();
+    compute_hydro_densities_and_forces();
+    source_reach_map_build_if_due_no_discovery();
+    do_second_halfstep_kick();
+}
+#endif
+
 void run(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+#ifdef HYDRO_DIFFERENTIABLE
+    int diff_step_idx = 0;
+#endif
 
     if(RestartFlag != 1)		/* need to compute forces at initial synchronization time, unless we restarted from restart files */
     {
@@ -204,11 +231,17 @@ void run(void)
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_init_and_capture_ic();
+#endif
 #ifdef TRANSPORT_SUBCYCLE
         compute_transport_subcycle_count();
 #endif
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_after_initial_forces();
 #endif
         source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef GENERAL_RELATIVITY
@@ -297,10 +330,17 @@ void run(void)
 #endif
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
             if(All.Ti_lastoutput != All.Ti_Current) {savepositions(All.SnapshotFileCount++);} /* make a snapshot at the final time in case none has produced at this time; this will be overwritten if All.TimeMax is increased and the run is continued */
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_run_adjoint_sweep(run_one_diff_replay_step);
+            gizmo_diff_finalize();
+#endif
             break;
         }
 
         gizmo_particle_storage_adaptive_step((long long)All.NumCurrentTiStep);
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_before_forward_step(diff_step_idx);
+#endif
 
         find_timesteps();		/* find-timesteps */
 
@@ -327,6 +367,9 @@ void run(void)
                        (long long)All.NumCurrentTiStep, All.Time);
                 fflush(stdout);
             }
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_finalize();
+#endif
             break;
         }
 
@@ -600,6 +643,10 @@ void run(void)
 
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
         cpu_charge(CPU_KICKS, measure_time());
+#ifdef HYDRO_DIFFERENTIABLE
+        gizmo_diff_after_forward_step(diff_step_idx);
+        diff_step_idx++;
+#endif
 
 #if defined(GALSF) && defined(GALSF_FB_MECHANICAL)
         /* mechanical feedback after the closing kick: a step ending here closes with the forces of the gas it was taken in, not with a
@@ -679,6 +726,9 @@ void run(void)
                 if(All.ResubmitOn)
                     execute_resubmit_command();
             }
+#ifdef HYDRO_DIFFERENTIABLE
+            gizmo_diff_finalize();
+#endif
             return;
         }
 

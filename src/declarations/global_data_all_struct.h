@@ -849,6 +849,12 @@ struct global_data_all_processes
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_global_fields.h"
 #endif
+#ifdef HYDRO_DIFFERENTIABLE
+  int    DiffRevolveSnapshots;                                /*!< Revolve binomial checkpoint slot count (default 16) */
+  int    DiffObjectiveMode;                                   /*!< 0=seed from DiffAdjointSeedFile (skip if empty), 1=weighted L2 state test objective */
+  char   DiffAdjointSeedFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];  /*!< optional HDF5 file with PartType0 final-state adjoint seeds */
+  char   DiffAdjointGradFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];  /*!< output HDF5 file for PartType0 initial-condition gradients */
+#endif
 };
 
 #endif /* GLOBAL_DATA_ALL_STRUCT_H */

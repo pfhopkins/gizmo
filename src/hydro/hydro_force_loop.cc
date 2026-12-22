@@ -1838,7 +1838,13 @@ void hydro_force(void)
     cr_shock_surface_reconstruction();
 
     double t_postloop_start = my_second();
+#ifdef HYDRO_DIFFERENTIABLE
+    gizmo_diff_before_hydro_final_hook();
+#endif
     hydro_final_operations_and_cleanup();
+#ifdef HYDRO_DIFFERENTIABLE
+    gizmo_diff_corridor_adjoint_hook();
+#endif
     double t_postloop = timediff(t_postloop_start, my_second());
     (void)t_postloop;
 

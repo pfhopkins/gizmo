@@ -777,6 +777,9 @@ struct DensitySpec {
         if (cs.time_now == cs.time_begin) {
             if (cs.max_num_ngb_dev > 0.05) desnumngbdev = 0.05;
         }
+#ifdef HYDRO_DIFFERENTIABLE
+        if (desnumngbdev > 1.0e-11 * desnumngb) desnumngbdev = 1.0e-11 * desnumngb;
+#endif
         const double desnumngbdev_0 = desnumngbdev;
 
         double NumNgb_eff = (double)accum.Ngb;
@@ -913,10 +916,17 @@ struct DensitySpec {
         }
         desnumngb    = cs.des_num_ngb * ncorr_ngb;
         desnumngbdev = desnumngbdev_0 * ncorr_ngb;
-    #if !defined(EOS_ELASTIC)
+    #if !defined(EOS_ELASTIC) && !defined(HYDRO_DIFFERENTIABLE)
         if (iter > 1) {
             desnumngbdev = DMIN(0.25 * desnumngb,
                                 desnumngbdev * exp(0.1 * log(desnumngb / (16.0 * desnumngbdev)) * (double)iter));
+        }
+    #elif defined(HYDRO_DIFFERENTIABLE)
+        /* Keep tight 1e-11 tolerance for smooth Newton iterations, but relax smoothly after iter > 40
+         * so extreme shock-filament cells never hit max_iters=150. */
+        if (iter > 40) {
+            desnumngbdev = DMIN(0.05 * desnumngb,
+                                desnumngbdev * exp(0.2 * log(desnumngb / (16.0 * desnumngbdev)) * (double)(iter - 40)));
         }
     #endif
 
@@ -1063,7 +1073,12 @@ struct DensitySpec {
              * P[i].TimeBin = -P[i].TimeBin - 1; continue;` which marks the
              * particle done. */
             if (scratch.left > 0 && scratch.right > 0) {
-                if ((double)(scratch.right - scratch.left) < 1.0e-3 * (double)scratch.left) {
+#ifdef HYDRO_DIFFERENTIABLE
+                const double bracket_rel_tol = (iter > 50) ? 1.0e-5 : 1.0e-12;
+#else
+                const double bracket_rel_tol = 1.0e-3;
+#endif
+                if ((double)(scratch.right - scratch.left) < bracket_rel_tol * (double)scratch.left) {
                     scratch.converged = true;
                     scratch.condition_number_current = ConditionNumber;
                     stash_nvt_cache();
@@ -1089,24 +1104,37 @@ struct DensitySpec {
                 if (scratch.right > 0 && scratch.left > 0) {
                     /* both brackets set: geometric interpolation */
                     double maxjump = 0;
+#ifndef HYDRO_DIFFERENTIABLE
                     if (iter > 1) maxjump = 0.2 * log((double)scratch.right / (double)scratch.left);
+#endif
                     if (NumNgb_eff > 1) {
                         double jumpvar = DrkernNgbFactor_eff * log(desnumngb / NumNgb_eff) / NUMDIMS;
+#ifndef HYDRO_DIFFERENTIABLE
                         if (iter > 1) {
                             if (fabs(jumpvar) < maxjump) {
                                 if (jumpvar < 0) jumpvar = -maxjump; else jumpvar = maxjump;
                             }
                         }
+#endif
                         new_h *= exp(jumpvar);
                     } else {
                         new_h *= 2.0;
                     }
+#ifdef HYDRO_DIFFERENTIABLE
+                    /* Safeguarded Newton: if not converged after 15 iterations, bisect bracket geometrically
+                     * so tight 1e-12 tolerance is guaranteed within ~55 iterations even in strong shocks. */
+                    if (iter > 15) {
+                        new_h = sqrt((double)scratch.left * (double)scratch.right);
+                    }
+#endif
                     if ((new_h < (double)scratch.right) && (new_h > (double)scratch.left)) {
+#ifndef HYDRO_DIFFERENTIABLE
                         if (iter > 1) {
                             const double hfac = exp(maxjump);
                             if (new_h > (double)scratch.right / hfac) new_h = (double)scratch.right / hfac;
                             if (new_h < (double)scratch.left  * hfac) new_h = (double)scratch.left  * hfac;
                         }
+#endif
                     } else {
                         if (new_h > (double)scratch.right) new_h = (double)scratch.right;
                         if (new_h < (double)scratch.left)  new_h = (double)scratch.left;
