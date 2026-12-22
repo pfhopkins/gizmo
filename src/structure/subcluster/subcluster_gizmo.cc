@@ -144,7 +144,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         if(hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data()) != 0)
         {printf("SUBCLUSTER: WARNING: a member key occurs twice in the previous catalogue %d; no tracking at this output\n", prevnum); tk.clear(); tsub.clear(); trank.clear(); nprevc = 0; prevnum = -1;}
         std::vector<std::vector<long> > hs(hosts.size()), hg(hosts.size());
-        for(size_t ih = 0; ih < hosts.size(); ih++) {hs[ih] = hosts[ih].stars; hg[ih] = hosts[ih].gas;}
+        for(size_t ih = 0; ih < hosts.size(); ih++) {if(unit_failed[ih]) {continue;} hs[ih] = hosts[ih].stars; hg[ih] = hosts[ih].gas;}   /* a unit that could not be searched takes no part: a whole group's stars are in its host-by-host units, a failed host's are not counted */
         subcluster_track(sp, up, tp, hp, q, pkey.data(), (long)nm, hs, hg, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprevc, phi, cat, tr);
         if(tr.status != 0) {printf("SUBCLUSTER: inconsistent previous table\n"); endrun(1212);}
     }
@@ -232,6 +232,17 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         };
         std::vector<double> clmass_unit(hosts.size() + 1, 0.), clyoung_unit(hosts.size() + 1, 0.);
         int have_elem = 0, have_tag = 0;
+        /* the analysis columns, created here so that a catalogue without clusters has the same datasets (with zero rows) as every other */
+        const std::pair<const char *, int> analysis_cols[] = {
+            {"ClusterCM", 3}, {"ClusterVelCM", 3}, {"ClusterHalfmassRadProjected", 3}, {"ClusterAngularMomentum", 3}, {"ClusterRotationAxis", 3}, {"ClusterDensityCentre", 3},
+            {"ClusterEffectiveRadius", 1}, {"ClusterSurfaceDensityEff", 1}, {"ClusterHalfmassDensity", 1}, {"ClusterVelDisp1D", 1}, {"ClusterVelDisp3D", 1}, {"ClusterCrossingTime", 1},
+            {"ClusterRelaxationTime", 1}, {"ClusterKineticEnergy", 1}, {"ClusterPotentialEnergy", 1}, {"ClusterVirialRatio", 1}, {"ClusterSpecificAngularMomentum", 1}, {"ClusterRotationVelocity", 1},
+            {"ClusterVrotOverSigma", 1}, {"ClusterRotationAngleToCentralGalaxy", 1}, {"ClusterAxisRatioB", 1}, {"ClusterAxisRatioC", 1}, {"ClusterEllipticity", 1}, {"ClusterCoreRadius", 1},
+            {"ClusterCoreDensity", 1}, {"ClusterAgePercentiles", 3}, {"ClusterSFRStars", HBT_SFR_NWIN}, {"ClusterBirthMass", 1}, {"ClusterMaxStarMass", 1}, {"ClusterMembersWithStarRecord", 1},
+            {"ClusterBirthMassAboveThreshold", HBT_STAR_NTHRESH}, {"ClusterNremnants", 1}, {"ClusterNblackholes", 1}, {"ClusterElementMean", HBT_STAR_NELEM}, {"ClusterElementStd", HBT_STAR_NELEM},
+            {"ClusterNhardBinaries", 1}, {"ClusterHardBinaryFraction", 1}, {"ClusterFOFStellarMass", 1}, {"ClusterFOFNstars", 1}, {"ClusterBoundFraction", 1}, {"ClusterMassYoung", 1}};
+        for(const auto &ac : analysis_cols) {f.col(ac.first, ac.second);}
+        const size_t n_analysis_cols = f.extra.size();
         for(long c = 0; c < cat.ncluster(); c++)
         {
             const long *cm = cat.member.data() + cat.member_offset[c]; const long ncm = cat.member_end(c) - cat.member_offset[c]; const long long g = hosts[cat.host[c]].group;
@@ -288,6 +299,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
             f.col("ClusterMassYoung", 1).push_back(myoung);
             clmass_unit[cat.host[c]] += cat.mass[c]; clyoung_unit[cat.host[c]] += myoung;
         }
+        if(f.extra.size() != n_analysis_cols) {printf("SUBCLUSTER: an analysis column is filled that is not in the list above the cluster loop\n"); endrun(1217);}
         /* per searched unit (FOF group, or host): stellar mass, recently formed stellar mass, mass in bound clusters, and of that the recently formed part */
         double tot[4] = {0, 0, 0, 0};
         for(size_t ih = 0; ih < hosts.size(); ih++)
@@ -323,8 +335,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         snprintf(pn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_prog_%03d.hdf5", All.OutputDir, num, num); remove(pn);
         if(prevnum >= 0)
         {
-            subcluster_links L; subcluster_link(hp, pkey.data(), mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprevc, L);
-            if(L.status != 0) {printf("SUBCLUSTER: links: cluster number out of range\n"); endrun(1215);}
+            const subcluster_links &L = tr.links;   /* computed once by subcluster_track: ClusterPrevNr of the catalogue above is L.prog */
             snprintf(dn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_desc_%03d.hdf5", All.OutputDir, prevnum, prevnum);
             if(subcluster_write_links(dn, pn, L, nprevc, cat.ncluster(), prevnum, num) != 0) {printf("SUBCLUSTER: cannot write the link files %s, %s\n", dn, pn); endrun(1216);}
             for(long long c = 0; c < nprevc; c++) {nwithdesc += (L.desc[c] != HBT_NONE); ndissolved += L.dissolved[c];}
