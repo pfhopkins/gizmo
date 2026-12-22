@@ -8921,11 +8921,12 @@ void ml_superstep_before_opening_kick(void)
         if(g_ss_ctx.window_has_gas && P[j].Type == 0 && P[j].Mass > 0.0) {
             /* P0 Inductive Layer-A Certificate: find_timesteps() has ALREADY committed ti_next, so ZERO
              * density()/hydro_force() runs inside (t_k, ti_next). Certifying non-overlap over the single
-             * fixed drift [t_k, ti_next] from certified common-time h_core_tk_t1 and lazy-advanced
-             * glob_t1_h_ext (together with Tier-2's live post-density check at ti_next) proves ZERO
-             * core-exterior gas overlap across the entire window by induction without predicting future bins! */
+             * fixed drift [t_k, ti_next] from certified common-time h_core_tk_t1 and cell j's own
+             * lazy-advanced support ss_ext_gas_h_at_current(j) (together with Tier-2's live post-density
+             * check at ti_next) proves ZERO core-exterior gas overlap across the entire window by induction! */
+            const double h_ext_j = ss_ext_gas_h_at_current(j);
             const double r_iso_j = ss_layer_a_gas_iso_radius(
-                g_ss_ctx.open_r_cut, h_core_tk_t1, glob_t1_h_ext,
+                g_ss_ctx.open_r_cut, h_core_tk_t1, h_ext_j,
                 g_ss_ctx.open_gamma_h_core, glob_t1_gam_h, glob_t1_vshk, df_j,
                 (double)All.MaxKernelRadius, /*ext_divv_certified=*/true, /*max_core_drifts=*/1);
             if(r_iso_j > sep_floor_j) {sep_floor_j = r_iso_j;}
@@ -9626,6 +9627,7 @@ void ml_superstep_after_gravity_before_closing_kick(void)
     double glob_t2_h_ext = g_ss_ctx.open_h_ext_max;
     double glob_t2_gam_h = g_ss_ctx.open_gamma_h_ext;
     double glob_t2_vshk  = g_ss_ctx.open_v_shock_cap;
+    double h_core_tk_t2  = g_ss_ctx.open_h_core_max;
     double r_iso_t2_diag = 0.0;
     if(g_ss_ctx.window_has_gas) {
         double loc_g4[4] = {g_ss_ctx.open_h_ext_max, g_ss_ctx.open_gamma_h_ext,
@@ -9681,7 +9683,7 @@ void ml_superstep_after_gravity_before_closing_kick(void)
             h_core_el_cap_t2,
             ml_ss_mp::multi_drift_radius_bound(g_ss_ctx.open_h_core_max, 3.0 * g_ss_ctx.open_gamma_h_core,
                                                dt_el_t2, (double)All.MaxKernelRadius, /*divv_certified_const=*/true));
-        const double h_core_tk_t2 = std::max(glob_g4[3], h_core_el_bnd_t2);
+        h_core_tk_t2 = std::max(glob_g4[3], h_core_el_bnd_t2);
         r_iso_t2_diag = ss_layer_a_gas_iso_radius(
             g_ss_ctx.open_r_cut, h_core_tk_t2, glob_t2_h_ext,
             g_ss_ctx.open_gamma_h_core, glob_t2_gam_h, glob_t2_vshk, /*dt_horizon=*/0.0,
@@ -9774,8 +9776,13 @@ void ml_superstep_after_gravity_before_closing_kick(void)
         if(d_min_j < loc_min_pred) {loc_min_pred = d_min_j;}
         if(P[j].Type == 0 && P[j].Mass > 0.0) {
             if(d_min_j < loc_min_pred_gas) {loc_min_pred_gas = d_min_j;}
-            if(g_ss_ctx.window_has_gas && (r < r_iso_t2_diag || d_min_j < r_iso_t2_diag)) {
-                loc_t2_gas_bad = 1;
+            if(g_ss_ctx.window_has_gas) {
+                /* Per-cell exact Layer-A isolation: compare cell j's separation against cell j's own
+                 * lazy-advanced support ss_ext_gas_h_at_current(j) (never a sparse outer cell's h!). */
+                const double r_iso_t2_j = g_ss_ctx.open_r_cut + h_core_tk_t2 + ss_ext_gas_h_at_current(j);
+                if(r < r_iso_t2_j || d_min_j < r_iso_t2_j) {
+                    loc_t2_gas_bad = 1;
+                }
             }
         }
     }
