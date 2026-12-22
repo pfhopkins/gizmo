@@ -134,7 +134,7 @@ void hydro_core_meshless_compute_pair(
     s_star_ij = 0;
 
     double Vi_inv_corr = 1.0, Vj_inv_corr = 1.0;
-    bool face_from_cooling_cache = false;
+    volatile int face_from_cooling_cache = 0; /* volatile: a runtime gate in device code */
 #ifdef HYDRO_PAIR_SUBSTEP_COOLING_CACHED_FACE
     if constexpr (IsSubstep) {
         if(cooling_face_in != nullptr) {
@@ -149,7 +149,7 @@ void hydro_core_meshless_compute_pair(
             Face_Area_Vec[1] = cooling_face_in->Face_Area_Vec[1];
             Face_Area_Vec[2] = cooling_face_in->Face_Area_Vec[2];
             Face_Area_Norm   = cooling_face_in->Face_Area_Norm;
-            face_from_cooling_cache = true;
+            face_from_cooling_cache = 1;
         } else {
             compute_finitevol_faces(local, CellP[j], kernel, rinv, r2, V_i, V_j,
                                     Particle_Size_i, Particle_Size_j, cnumcrit2,

@@ -30,7 +30,11 @@
 #include "../math_types/mat3.h"
 
 #ifndef KOKKOS_INLINE_FUNCTION
+#if defined(GIZMO_GPU_COMPILER)
+#define KOKKOS_INLINE_FUNCTION __host__ __device__ inline
+#else
 #define KOKKOS_INLINE_FUNCTION inline
+#endif
 #endif
 
 /* Compile-time fixed-grid slope limiter choice:

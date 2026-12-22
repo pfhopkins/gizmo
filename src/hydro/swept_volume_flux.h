@@ -4,7 +4,11 @@
 #include <math.h>
 
 #ifndef KOKKOS_INLINE_FUNCTION
+#if defined(GIZMO_GPU_COMPILER)
+#define KOKKOS_INLINE_FUNCTION __host__ __device__ inline
+#else
 #define KOKKOS_INLINE_FUNCTION inline
+#endif
 #endif
 
 struct hydro_swept_volume_pair_in {
