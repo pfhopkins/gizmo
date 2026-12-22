@@ -4246,7 +4246,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 if(P[i].Type == 0) {
                     gas_slots.push_back(k);
                     double lam = 0.0;
-                    const bool baro_traj_pdv = (c->gas_pot_valid && c->mp_gas_state.baro_rms < 0.15);
+                    const bool baro_traj_pdv = (c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15);
                     if(!baro_traj_pdv) {
                         if(has_th) {
                             const double rx = h_in(k, 0), ry = h_in(k, 1), rz = h_in(k, 2);
@@ -4491,7 +4491,7 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 const double u0_g = (double)CellP[i].InternalEnergy;
                 const double u_safe = std::max(u0_g, (double)All.MinEgySpec);
                 double lam_cls = 0.0;
-                if(!(c->gas_pot_valid && c->mp_gas_state.baro_rms < 0.15)) {
+                if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15)) {
                     const double dtu_h = ss_lookup_pre_cool_hydro_dtu(i);
                     lam_cls = (u_safe > 0.0 && std::isfinite(dtu_h)) ? (dtu_h / u_safe) : 0.0;
                     if(lam_cls >  lam_cap) {lam_cls =  lam_cap;}
@@ -4994,7 +4994,7 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         const struct gas_cell_data &gs = c->open_gas_snaps_local[(size_t)src[k].gas_snap_idx];
                         u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
-                        if(!(c->gas_pot_valid && c->mp_gas_state.baro_rms < 0.15)) {
+                        if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15)) {
                             const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
                                                 ? (double)gs.DtInternalEnergy
                                                 : ss_lookup_pre_cool_hydro_dtu(src[k].p_idx);
