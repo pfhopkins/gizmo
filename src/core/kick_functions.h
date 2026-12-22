@@ -319,15 +319,11 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                     All.MinEgySpec,
                     m_upd, v_upd, u_upd, rho_upd);
                 if(!mass_ok)
-                {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-                    Kokkos::abort("kick_functions.h: non-positive cell mass in regular-grid conserved update");
-#else
+                {   /* device: endrun records the code and the host turns it into a controlled stop */
                     PRINT_WARNING("HYDRO_REGULAR_GRID: non-positive or non-finite cell mass in conserved update "
                                   "(i=%d, MassTrue=%g, dMass=%g, dt_bin=%d); stopping instead of inventing mass.\n",
                                   i, (double)cell[i].MassTrue, (double)cell[i].dMass, (int)pp[i].TimeBin);
                     endrun(91801);
-#endif
                 }
 
                 cell[i].dMass = 0;
