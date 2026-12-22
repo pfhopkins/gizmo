@@ -423,7 +423,7 @@ void run(void)
            no longer there. */
         if(TreeReconstructFlag) {TreeReconstructFlag_local = 1;}
         MPI_Allreduce(&TreeReconstructFlag_local, &TreeReconstructFlag, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); // if one process reconstructs the tree then everbody has to
-#ifdef MHD_MODIFIED_GRADIENT
+#if defined(MHD_MODIFIED_GRADIENT) || defined(HYDRO_EXACT_FACE_CLOSURE)
         /* A global MG div(B)=0 solve drifts every inactive local gas cell to All.Ti_Current inside
          * hydro_corridor (moving Pos and rescaling KernelRadius AFTER force_update_hmax() ran on
          * active cells only) and then issues an all-gas symmetric ghost exchange that relies on
@@ -434,14 +434,22 @@ void run(void)
          * cell and node band current before hydro runs. Placed after the TreeReconstructFlag
          * Allreduce so every input in the outer guard is rank-uniform and steps that already
          * rebuild (or cannot reach the MG threshold) skip the extra collective. */
-        if(!TreeReconstructFlag && All.TotN_gas > 0 && All.ActiveFractionForMGSweep <= 1.0 &&
-           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * All.ActiveFractionForMGSweep * (double)All.TotN_gas)
+        /* HYDRO_EXACT_FACE_CLOSURE drifts all gas and exchanges it the same way on the steps its global projection runs (hydro_corridor.cc decide_mg_step) */
+        double all_gas_sweep_frac = 2.0; /* above 1: never */
+#ifdef MHD_MODIFIED_GRADIENT
+        if(All.ActiveFractionForMGSweep <= 1.0) {all_gas_sweep_frac = All.ActiveFractionForMGSweep;}
+#endif
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        all_gas_sweep_frac = DMIN(all_gas_sweep_frac, (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC));
+#endif
+        if(!TreeReconstructFlag && All.TotN_gas > 0 && all_gas_sweep_frac <= 1.0 &&
+           (double)GlobNumForceUpdate >= (1.0 - 1.0e-12) * all_gas_sweep_frac * (double)All.TotN_gas)
         {
             long long active_gas_loc = 0, active_gas_glob = 0;
             for(int b = 0; b < TIMEBINS; b++) {if(TimeBinActive[b]) {active_gas_loc += TimeBinCountGas[b];}}
             if(NTask > 1) {MPI_Allreduce(&active_gas_loc, &active_gas_glob, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
             else {active_gas_glob = active_gas_loc;}
-            if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= All.ActiveFractionForMGSweep)
+            if(active_gas_glob > 0 && ((double)active_gas_glob / (double)All.TotN_gas) >= all_gas_sweep_frac)
             {
                 TreeReconstructFlag = 1;
             }

@@ -2589,3 +2589,7 @@
 #if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
 #error "HYDRO_REGULAR_GRID (static, conserved update) does not carry metals across the faces correctly yet: METALS is not supported with it"
 #endif
+
+#if defined(HYDRO_EXACT_FACE_CLOSURE) && !defined(HYDRO_FACE_CLOSURE_ACTIVE_FRAC)
+#define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05 /* run.cc and hydro_corridor.cc read it */
+#endif
