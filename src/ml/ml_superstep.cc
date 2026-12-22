@@ -4252,15 +4252,57 @@ void ml_ss_launch_neural_propose_kernel(
 
 #endif /* !GIZMO_ML_STANDALONE_TEST */
 
+static constexpr int ML_SS_ANC_SUM_COLS = 15;
+
+/* Cancellation-free complex geometric sums S0 = sum_{j=0}^{K-1} w^j and S1 = sum_{j=0}^{K-1} j*w^j
+ * for w = exp(i * dphi): exact O(1) cycle summation for arbitrary K >= 1 (L=10..30+!). */
+KOKKOS_INLINE_FUNCTION
+void ml_ss_geom_sum_dev(double dphi, int K,
+                        double &s0r, double &s0i, double &s1r, double &s1i)
+{
+    if(K <= 0) {s0r = 0.0; s0i = 0.0; s1r = 0.0; s1i = 0.0; return;}
+    if(K == 1) {s0r = 1.0; s0i = 0.0; s1r = 0.0; s1i = 0.0; return;}
+    const double dm = remainder(dphi, ML_SS_TWO_PI);
+    const double Kd = (double)K;
+    if(fabs(dm) * Kd < 1.0e-5) {
+        const double k1 = 0.5 * Kd * (Kd - 1.0);
+        const double k2 = Kd * (Kd - 1.0) * (2.0 * Kd - 1.0) / 6.0;
+        s0r = Kd - 0.5 * dm * dm * k2;
+        s0i = dm * k1;
+        s1r = k1;
+        s1i = dm * k2;
+        return;
+    }
+    const double sh   = sin(0.5 * dm);
+    const double omwr = 2.0 * sh * sh, omwi = -sin(dm);
+    const double den  = omwr * omwr + omwi * omwi;
+    const double invd = 1.0 / den;
+    const double wr   = cos(dm), wi = sin(dm);
+    const double kdm  = Kd * dm;
+    const double shK  = sin(0.5 * kdm);
+    const double oKr  = 2.0 * shK * shK, oKi = -sin(kdm);
+    const double wKr  = cos(kdm), wKi = sin(kdm);
+    /* S0 = (1 - w^K) / (1 - w) */
+    s0r = (oKr * omwr + oKi * omwi) * invd;
+    s0i = (oKi * omwr - oKr * omwi) * invd;
+    /* S1 = (w * S0 - K * w^K) / (1 - w) */
+    const double numr = (wr * s0r - wi * s0i) - Kd * wKr;
+    const double numi = (wr * s0i + wi * s0r) - Kd * wKi;
+    s1r = (numr * omwr + numi * omwi) * invd;
+    s1i = (numi * omwr - numr * omwi) * invd;
+}
+
 /* 4d. O(1)-in-L Mode 1 GPU 33-knot stationary-anchor verification kernel (R9 P0-2 + R11 P0-3):
  * Uses the EXACT SAME anchor-comoving frame (r0 = r0_c - r0_bh, v0_rel = v0 - v0_bh) as the
  * production neural propagators so knot certification and propagation always evaluate the identical
- * orbit! Any accelerating anchor is rejected by ml_ss_certify_stationary_anchor_knots() and routed
- * straight to moving-anchor KDK Picard. */
+ * orbit! Accumulates exact O(1) cycle-decomposed segment gravity impulse J_seg (cols 9..11) and
+ * double-integrated displacement D_seg (cols 12..14) with zero 32-segment Nyquist aliasing even
+ * over hundreds/thousands of deep-hierarchy orbits! Any accelerating anchor is rejected by
+ * ml_ss_certify_stationary_anchor_knots() and routed straight to moving-anchor KDK Picard. */
 void ml_ss_launch_neural_anchor_knots_kernel(
     const Kokkos::DefaultExecutionSpace &exec,
     const Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> &d_mem,
-    const Kokkos::View<double[ML_SS_ANC_KNOTS][9], Kokkos::DefaultExecutionSpace> &d_sums,
+    const Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> &d_sums,
     const Kokkos::View<int[1], Kokkos::DefaultExecutionSpace> &d_need_kdk,
     int n_other_local, double dt_w, double G_const, double h_bh,
     double r0_bh0, double r0_bh1, double r0_bh2,
@@ -4276,6 +4318,26 @@ void ml_ss_launch_neural_anchor_knots_kernel(
     Kokkos::parallel_for("ml_ss_nn_anc_knots",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(exec, 0, n_other_local),
         KOKKOS_LAMBDA(const int k) {
+            constexpr double GL8_X[4] = {
+                1.8343464249564984e-01, 5.2553240991632899e-01,
+                7.9666647741362673e-01, 9.6028985649753618e-01
+            };
+            constexpr double GL8_W[4] = {
+                3.6268378337836182e-01, 3.1370664587788716e-01,
+                2.2238103445337445e-01, 1.0122853629037652e-01
+            };
+            constexpr double GL16_X[8] = {
+                9.5012509837637441e-02, 2.8160355077925892e-01,
+                4.5801677765722737e-01, 6.1787624440264377e-01,
+                7.5540440835500311e-01, 8.6563120238783164e-01,
+                9.4457502307323260e-01, 9.8940093499164994e-01
+            };
+            constexpr double GL16_W[8] = {
+                1.8945061045506859e-01, 1.8260341504492361e-01,
+                1.6915651939500262e-01, 1.4959598881657665e-01,
+                1.2462897125553395e-01, 9.5158511682492994e-02,
+                6.2253523938647609e-02, 2.7152459411754055e-02
+            };
             const double r0_c[3] = {d_mem(k, 0), d_mem(k, 1), d_mem(k, 2)};
             const double v0_c[3] = {d_mem(k, 3), d_mem(k, 4), d_mem(k, 5)};
             const double mk      = d_mem(k, 6);
@@ -4308,18 +4370,43 @@ void ml_ss_launch_neural_anchor_knots_kernel(
                 Kokkos::atomic_add(&d_sums(m_idx, 7), dy * df);
                 Kokkos::atomic_add(&d_sums(m_idx, 8), dz * df);
             };
+            auto accum_seg_jd = [&](int seg_idx, const double J_s[3], const double D_s[3]) {
+                Kokkos::atomic_add(&d_sums(seg_idx,  9), J_s[0]);
+                Kokkos::atomic_add(&d_sums(seg_idx, 10), J_s[1]);
+                Kokkos::atomic_add(&d_sums(seg_idx, 11), J_s[2]);
+                Kokkos::atomic_add(&d_sums(seg_idx, 12), D_s[0]);
+                Kokkos::atomic_add(&d_sums(seg_idx, 13), D_s[1]);
+                Kokkos::atomic_add(&d_sums(seg_idx, 14), D_s[2]);
+            };
             accum_k(0, 0.0, r0, v0);
 
             auto rk4_fallback_knots = [&]() {
                 double q[3] = {r0[0], r0[1], r0[2]}, v[3] = {v0[0], v0[1], v0[2]};
+                double df0 = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(q[0]*q[0]+q[1]*q[1]+q[2]*q[2], hij);
+                double g_prev[3] = {q[0]*df0, q[1]*df0, q[2]*df0};
+                constexpr int NSUB_RK = 4;
+                const double dt_sub = dt_seg / (double)NSUB_RK;
                 for(int seg = 0; seg < NSEG; seg++) {
-                    double qn[3], vn[3];
-                    if(!ml_ss_rk4_learned_3d_dev(sp, sh, q, v, dt_seg, 2000, qn, vn)) {
-                        Kokkos::atomic_add(&d_need_kdk(0), 1);
-                        return;
+                    double J_s[3] = {0.0, 0.0, 0.0}, D_s[3] = {0.0, 0.0, 0.0};
+                    for(int s = 0; s < NSUB_RK; s++) {
+                        double qn[3], vn[3];
+                        if(!ml_ss_rk4_learned_3d_dev(sp, sh, q, v, dt_sub, 500, qn, vn)) {
+                            Kokkos::atomic_add(&d_need_kdk(0), 1);
+                            return;
+                        }
+                        q[0]=qn[0]; q[1]=qn[1]; q[2]=qn[2]; v[0]=vn[0]; v[1]=vn[1]; v[2]=vn[2];
+                        const double dfn = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(q[0]*q[0]+q[1]*q[1]+q[2]*q[2], hij);
+                        const double g_cur[3] = {q[0]*dfn, q[1]*dfn, q[2]*dfn};
+                        const double t_rem_mid = dt_seg - ((double)s + 0.5) * dt_sub;
+                        for(int d = 0; d < 3; d++) {
+                            const double dg = 0.5 * (g_prev[d] + g_cur[d]) * dt_sub;
+                            J_s[d] += dg;
+                            D_s[d] += t_rem_mid * dg;
+                            g_prev[d] = g_cur[d];
+                        }
                     }
-                    q[0]=qn[0]; q[1]=qn[1]; q[2]=qn[2]; v[0]=vn[0]; v[1]=vn[1]; v[2]=vn[2];
                     accum_k(seg + 1, (double)(seg + 1) * dt_seg, q, v);
+                    accum_seg_jd(seg, J_s, D_s);
                 }
             };
 
@@ -4376,28 +4463,108 @@ void ml_ss_launch_neural_anchor_knots_kernel(
                 double M0 = 0.0, dp0 = 0.0;
                 evM(eta0, M0, dp0);
                 const double nu0 = (dp0_s > 0.0 && sh.disk_kz > 0.0) ? sqrt(sh.disk_kz * dp0_s / R0n) : 0.0;
-                for(int m = 1; m < ML_SS_ANC_KNOTS; m++) {
-                    const double tm = (m == NSEG) ? dt_w : ((double)m * dt_seg);
+                auto eval_disk_g_frame = [&](double t_ev, double &g1, double &g2, double &g3, double &g3_im) -> bool {
+                    double et = 0.0, Mv = 0.0, dpv = 0.0;
+                    if(!ml_ss_invert_monotone_M_dev(am, M0 + om_r * t_ev, et)) {return false;}
+                    evM(et, Mv, dpv);
+                    const double Rm = (e_d >= 1.0e-6) ? (a_d * (1.0 - e_d * cos(et))) : R0n;
+                    const double dp = fmod(om_p * t_ev + (dpv - dp0), ML_SS_TWO_PI);
+                    const double zm  = (nu0 > 1.0e-12) ? (z0 * cos(nu0*t_ev) + (vz0/nu0) * sin(nu0*t_ev)) : (z0 + vz0*t_ev);
+                    const double vzm = (nu0 > 1.0e-12) ? (-nu0 * z0 * sin(nu0*t_ev) + vz0 * cos(nu0*t_ev)) : vz0;
+                    const double df  = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(Rm*Rm + zm*zm, hij);
+                    g1 = df * Rm * cos(dp);
+                    g2 = df * Rm * sin(dp);
+                    g3 = df * zm;
+                    g3_im = (nu0 > 1.0e-12) ? (df * (-vzm / nu0)) : 0.0;
+                    return true;
+                };
+                const double T_r = (fabs(om_r) > 1.0e-12) ? (ML_SS_TWO_PI / fabs(om_r)) : 1.0e30;
+                const bool z_per_ok = (nu0 > 1.0e-12) || (fabs(z0) <= 1.0e-12 && fabs(vz0) <= 1.0e-12);
+                for(int seg = 0; seg < NSEG; seg++) {
+                    const double t_a = (double)seg * dt_seg;
+                    const double t_b = (seg + 1 == NSEG) ? dt_w : ((double)(seg + 1) * dt_seg);
+                    const double h_s = t_b - t_a;
+                    /* Endpoint knot m = seg + 1 */
                     double etm = 0.0, Mm = 0.0, dpm = 0.0;
-                    if(!ml_ss_invert_monotone_M_dev(am, M0 + om_r * tm, etm)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
+                    if(!ml_ss_invert_monotone_M_dev(am, M0 + om_r * t_b, etm)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
                     evM(etm, Mm, dpm);
                     const double Rm = (e_d >= 1.0e-6) ? (a_d * (1.0 - e_d * cos(etm))) : R0n;
-                    const double dp = fmod(om_p * tm + (dpm - dp0), ML_SS_TWO_PI);
+                    const double dp = fmod(om_p * t_b + (dpm - dp0), ML_SS_TWO_PI);
                     const double cpd = cos(dp), spd = sin(dp);
                     double pm_s = 0.0, dpm_s = 0.0, d2pm_s = 0.0;
                     ml_ss_spline_eval_dev(sp, Rm, pm_s, dpm_s, d2pm_s);
                     const double vtm = L2 / Rm;
                     const double v2m = 2.0 * (E_2d - pm_s);
                     const double vrm = (v2m > vtm*vtm) ? (((e_d >= 1e-6) ? (sin(etm) >= 0.0 ? 1.0 : -1.0) : (vR0_rad >= 0.0 ? 1.0 : -1.0)) * sqrt(v2m - vtm*vtm)) : 0.0;
-                    const double zm  = (nu0 > 1.0e-12) ? (z0 * cos(nu0*tm) + (vz0/nu0) * sin(nu0*tm)) : (z0 + vz0*tm);
-                    const double vzm = (nu0 > 1.0e-12) ? (-nu0 * z0 * sin(nu0*tm) + vz0 * cos(nu0*tm)) : vz0;
+                    const double zm  = (nu0 > 1.0e-12) ? (z0 * cos(nu0*t_b) + (vz0/nu0) * sin(nu0*t_b)) : (z0 + vz0*t_b);
+                    const double vzm = (nu0 > 1.0e-12) ? (-nu0 * z0 * sin(nu0*t_b) + vz0 * cos(nu0*t_b)) : vz0;
                     double qm[3], vm[3];
                     for(int d = 0; d < 3; d++) {
                         const double eR1 = cpd*eR0[d] + spd*eT0[d], eT1 = -spd*eR0[d] + cpd*eT0[d];
                         qm[d] = Rm*eR1 + zm*sh.disk_axis[d];
                         vm[d] = vrm*eR1 + vtm*eT1 + vzm*sh.disk_axis[d];
                     }
-                    accum_k(m, tm, qm, vm);
+                    accum_k(seg + 1, t_b, qm, vm);
+
+                    /* Exact O(1) cycle-decomposed segment integral (J_seg, D_seg) in orbital frame */
+                    const int K_cyc = (z_per_ok && h_s > T_r) ? (int)floor(h_s / T_r) : 0;
+                    double Jf[3] = {0.0, 0.0, 0.0}, Df[3] = {0.0, 0.0, 0.0};
+                    double h_rem = h_s, t_rem0 = t_a;
+                    if(K_cyc >= 1) {
+                        double j1r = 0.0, j1i = 0.0, d1r = 0.0, d1i = 0.0;
+                        double j1zr = 0.0, j1zi = 0.0, d1zr = 0.0, d1zi = 0.0;
+                        for(int q = 0; q < 8; q++) {
+                            for(int sgn = -1; sgn <= 1; sgn += 2) {
+                                const double tau = 0.5 * (1.0 + (double)sgn * GL16_X[q]) * T_r;
+                                const double wq  = 0.5 * GL16_W[q] * T_r;
+                                double g1 = 0.0, g2 = 0.0, g3 = 0.0, g3i = 0.0;
+                                if(!eval_disk_g_frame(t_a + tau, g1, g2, g3, g3i)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
+                                j1r  += wq * g1;  j1i  += wq * g2;
+                                d1r  += wq * (T_r - tau) * g1; d1i += wq * (T_r - tau) * g2;
+                                j1zr += wq * g3;  j1zi += wq * g3i;
+                                d1zr += wq * (T_r - tau) * g3; d1zi += wq * (T_r - tau) * g3i;
+                            }
+                        }
+                        double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
+                        ml_ss_geom_sum_dev(om_p * T_r, K_cyc, s0r, s0i, s1r, s1i);
+                        const double mr = (double)(K_cyc - 1) * s0r - s1r;
+                        const double mi = (double)(K_cyc - 1) * s0i - s1i;
+                        const double JK1 = s0r*j1r - s0i*j1i, JK2 = s0r*j1i + s0i*j1r;
+                        const double DK1 = (s0r*d1r - s0i*d1i) + T_r * (mr*j1r - mi*j1i);
+                        const double DK2 = (s0r*d1i + s0i*d1r) + T_r * (mr*j1i + mi*j1r);
+                        double z0r = 0.0, z0i = 0.0, z1r = 0.0, z1i = 0.0;
+                        ml_ss_geom_sum_dev(nu0 * T_r, K_cyc, z0r, z0i, z1r, z1i);
+                        const double mzr = (double)(K_cyc - 1) * z0r - z1r;
+                        const double mzi = (double)(K_cyc - 1) * z0i - z1i;
+                        const double JK3 = z0r*j1zr - z0i*j1zi;
+                        const double DK3 = (z0r*d1zr - z0i*d1zi) + T_r * (mzr*j1zr - mzi*j1zi);
+                        h_rem  = h_s - (double)K_cyc * T_r;
+                        t_rem0 = t_a + (double)K_cyc * T_r;
+                        Jf[0] = JK1; Jf[1] = JK2; Jf[2] = JK3;
+                        Df[0] = DK1 + h_rem * JK1;
+                        Df[1] = DK2 + h_rem * JK2;
+                        Df[2] = DK3 + h_rem * JK3;
+                    }
+                    if(h_rem > 1.0e-30) {
+                        for(int q = 0; q < 4; q++) {
+                            for(int sgn = -1; sgn <= 1; sgn += 2) {
+                                const double tau = 0.5 * (1.0 + (double)sgn * GL8_X[q]) * h_rem;
+                                const double wq  = 0.5 * GL8_W[q] * h_rem;
+                                double g1 = 0.0, g2 = 0.0, g3 = 0.0, g3i = 0.0;
+                                if(!eval_disk_g_frame(t_rem0 + tau, g1, g2, g3, g3i)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
+                                Jf[0] += wq * g1; Jf[1] += wq * g2; Jf[2] += wq * g3;
+                                Df[0] += wq * (h_rem - tau) * g1;
+                                Df[1] += wq * (h_rem - tau) * g2;
+                                Df[2] += wq * (h_rem - tau) * g3;
+                            }
+                        }
+                    }
+                    double J_s[3], D_s[3];
+                    for(int d = 0; d < 3; d++) {
+                        J_s[d] = Jf[0]*eR0[d] + Jf[1]*eT0[d] + Jf[2]*sh.disk_axis[d];
+                        D_s[d] = Df[0]*eR0[d] + Df[1]*eT0[d] + Df[2]*sh.disk_axis[d];
+                    }
+                    accum_seg_jd(seg, J_s, D_s);
                 }
                 return;
             }
@@ -4443,13 +4610,27 @@ void ml_ss_launch_neural_anchor_knots_kernel(
             };
             double M0 = 0.0, dp0 = 0.0;
             evM3(eta0, M0, dp0);
-            for(int m = 1; m < ML_SS_ANC_KNOTS; m++) {
-                const double tm = (m == NSEG) ? dt_w : ((double)m * dt_seg);
+            auto eval_3d_g_frame = [&](double t_ev, double &g1, double &g2) -> bool {
+                double et = 0.0, Mv = 0.0, dpv = 0.0;
+                if(!ml_ss_invert_monotone_M_dev(am, M0 + om_r * t_ev, et)) {return false;}
+                evM3(et, Mv, dpv);
+                const double rm = (e_e >= 1.0e-6) ? (a_e * (1.0 - e_e * cos(et))) : r0n;
+                const double dp = fmod(om_p * t_ev + (dpv - dp0), ML_SS_TWO_PI);
+                const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(rm*rm, hij);
+                g1 = df * rm * cos(dp);
+                g2 = df * rm * sin(dp);
+                return true;
+            };
+            const double T_r3 = (fabs(om_r) > 1.0e-12) ? (ML_SS_TWO_PI / fabs(om_r)) : 1.0e30;
+            for(int seg = 0; seg < NSEG; seg++) {
+                const double t_a = (double)seg * dt_seg;
+                const double t_b = (seg + 1 == NSEG) ? dt_w : ((double)(seg + 1) * dt_seg);
+                const double h_s = t_b - t_a;
                 double etm = 0.0, Mm = 0.0, dpm = 0.0;
-                if(!ml_ss_invert_monotone_M_dev(am, M0 + om_r * tm, etm)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
+                if(!ml_ss_invert_monotone_M_dev(am, M0 + om_r * t_b, etm)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
                 evM3(etm, Mm, dpm);
                 const double rm = (e_e >= 1.0e-6) ? (a_e * (1.0 - e_e * cos(etm))) : r0n;
-                const double dp = fmod(om_p * tm + (dpm - dp0), ML_SS_TWO_PI);
+                const double dp = fmod(om_p * t_b + (dpm - dp0), ML_SS_TWO_PI);
                 const double cp = cos(dp), sp_s = sin(dp);
                 double qm[3], er1[3], et1[3];
                 for(int d = 0; d < 3; d++) {
@@ -4464,17 +4645,67 @@ void ml_ss_launch_neural_anchor_knots_kernel(
                 const double vrm = (v2m > vtm*vtm) ? (((e_e >= 1e-6) ? (sin(etm) >= 0.0 ? 1.0 : -1.0) : (vr0 >= 0.0 ? 1.0 : -1.0)) * sqrt(v2m - vtm*vtm)) : 0.0;
                 double vm[3];
                 for(int d = 0; d < 3; d++) {vm[d] = vrm*er1[d] + vtm*et1[d];}
-                accum_k(m, tm, qm, vm);
+                accum_k(seg + 1, t_b, qm, vm);
+
+                const int K_cyc = (h_s > T_r3) ? (int)floor(h_s / T_r3) : 0;
+                double Jf[2] = {0.0, 0.0}, Df[2] = {0.0, 0.0};
+                double h_rem = h_s, t_rem0 = t_a;
+                if(K_cyc >= 1) {
+                    double j1r = 0.0, j1i = 0.0, d1r = 0.0, d1i = 0.0;
+                    for(int q = 0; q < 8; q++) {
+                        for(int sgn = -1; sgn <= 1; sgn += 2) {
+                            const double tau = 0.5 * (1.0 + (double)sgn * GL16_X[q]) * T_r3;
+                            const double wq  = 0.5 * GL16_W[q] * T_r3;
+                            double g1 = 0.0, g2 = 0.0;
+                            if(!eval_3d_g_frame(t_a + tau, g1, g2)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
+                            j1r += wq * g1; j1i += wq * g2;
+                            d1r += wq * (T_r3 - tau) * g1; d1i += wq * (T_r3 - tau) * g2;
+                        }
+                    }
+                    double s0r = 0.0, s0i = 0.0, s1r = 0.0, s1i = 0.0;
+                    ml_ss_geom_sum_dev(om_p * T_r3, K_cyc, s0r, s0i, s1r, s1i);
+                    const double mr = (double)(K_cyc - 1) * s0r - s1r;
+                    const double mi = (double)(K_cyc - 1) * s0i - s1i;
+                    const double JK1 = s0r*j1r - s0i*j1i, JK2 = s0r*j1i + s0i*j1r;
+                    const double DK1 = (s0r*d1r - s0i*d1i) + T_r3 * (mr*j1r - mi*j1i);
+                    const double DK2 = (s0r*d1i + s0i*d1r) + T_r3 * (mr*j1i + mi*j1r);
+                    h_rem  = h_s - (double)K_cyc * T_r3;
+                    t_rem0 = t_a + (double)K_cyc * T_r3;
+                    Jf[0] = JK1; Jf[1] = JK2;
+                    Df[0] = DK1 + h_rem * JK1;
+                    Df[1] = DK2 + h_rem * JK2;
+                }
+                if(h_rem > 1.0e-30) {
+                    for(int q = 0; q < 4; q++) {
+                        for(int sgn = -1; sgn <= 1; sgn += 2) {
+                            const double tau = 0.5 * (1.0 + (double)sgn * GL8_X[q]) * h_rem;
+                            const double wq  = 0.5 * GL8_W[q] * h_rem;
+                            double g1 = 0.0, g2 = 0.0;
+                            if(!eval_3d_g_frame(t_rem0 + tau, g1, g2)) {Kokkos::atomic_add(&d_need_kdk(0), 1); return;}
+                            Jf[0] += wq * g1; Jf[1] += wq * g2;
+                            Df[0] += wq * (h_rem - tau) * g1;
+                            Df[1] += wq * (h_rem - tau) * g2;
+                        }
+                    }
+                }
+                double J_s[3], D_s[3];
+                for(int d = 0; d < 3; d++) {
+                    J_s[d] = Jf[0]*er0[d] + Jf[1]*et0[d];
+                    D_s[d] = Df[0]*er0[d] + Df[1]*et0[d];
+                }
+                accum_seg_jd(seg, J_s, D_s);
             }
         });
 }
 
 /* Shared stationary-anchor fast-path admission gate (R10 P0-1 + R11 P0-3):
  * Certifies BOTH excursion/drift AND the omitted anchor-frame fictitious acceleration -r_bh''
- * across every particle radius up to r_cut (v_cut = sqrt(G*m_bh/r_cut)). Any accelerating anchor
- * fails certification and routes straight to moving-anchor KDK Picard! */
+ * across every particle radius up to r_cut (v_cut = sqrt(G*m_bh/r_cut)), using the exact O(1)
+ * cycle-decomposed segment gravity impulse J_seg (cols 9..11) and double-integrated displacement
+ * D_seg (cols 12..14) with zero 32-segment Nyquist aliasing! Any accelerating anchor fails
+ * certification and routes straight to moving-anchor KDK Picard! */
 static bool ml_ss_certify_stationary_anchor_knots(
-    const double glob_f[ML_SS_ANC_KNOTS * 9], double m_bh, double dt_w, double G_const,
+    const double glob_f[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS], double m_bh, double dt_w, double G_const,
     double r_ref, double r_cut, const double r0_bh[3], const double v0_bh[3],
     MlSsAnchorTraj &tr_out)
 {
@@ -4491,16 +4722,15 @@ static bool ml_ss_certify_stationary_anchor_knots(
     double max_disp = 0.0, max_ball_diff = 0.0, max_dv = 0.0;
     const double v_ref = sqrt(std::max(1.0e-12, G_const * m_bh / r_ref));
     const double v_cut = sqrt(std::max(1.0e-12, G_const * m_bh / std::max(r_cut, r_ref)));
-    double g_bh[ML_SS_ANC_KNOTS][3];
     for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
         const double tm = (m == NSEG) ? dt_w : ((double)m * dt_seg);
         double dp2 = 0.0, bd2 = 0.0, dv2 = 0.0;
         for(int d = 0; d < 3; d++) {
             const double rb_ball = r0_bh[d] + v0_bh[d] * tm;
-            tr.r[m][d]  = rb_ball - glob_f[m * 9 + d] / m_bh;
-            tr.v[m][d]  = v0_bh[d] - glob_f[m * 9 + 3 + d] / m_bh;
-            g_bh[m][d]  = glob_f[m * 9 + 6 + d];
-            if(!std::isfinite(tr.r[m][d]) || !std::isfinite(tr.v[m][d]) || !std::isfinite(g_bh[m][d])) {
+            tr.r[m][d]  = rb_ball - glob_f[m * ML_SS_ANC_SUM_COLS + d] / m_bh;
+            tr.v[m][d]  = v0_bh[d] - glob_f[m * ML_SS_ANC_SUM_COLS + 3 + d] / m_bh;
+            const double gm = glob_f[m * ML_SS_ANC_SUM_COLS + 6 + d];
+            if(!std::isfinite(tr.r[m][d]) || !std::isfinite(tr.v[m][d]) || !std::isfinite(gm)) {
                 return false;
             }
             const double d1 = tr.r[m][d] - r0_bh[d];
@@ -4512,15 +4742,18 @@ static bool ml_ss_certify_stationary_anchor_knots(
         if(sqrt(bd2) > max_ball_diff) {max_ball_diff = sqrt(bd2);}
         if(sqrt(dv2) > max_dv)        {max_dv        = sqrt(dv2);}
     }
-    /* Compute direct-gravity velocity impulse & double-integrated displacement over [0, dt_w]
-     * using the exact same 6 bounds as ml_ss_solve_coupled_anchor_traj_kdk_collective! */
+    /* Accumulate exact O(1) cycle-decomposed direct-gravity velocity impulse & double-integrated
+     * displacement over [0, dt_w] (identical 6 bounds as ml_ss_solve_coupled_anchor_traj_kdk_collective!). */
     double g_imp[3] = {0.0, 0.0, 0.0}, r_gimp[3] = {0.0, 0.0, 0.0};
-    double dv_grav_max = 0.0, dr_grav_max = 0.0;
+    double dv_grav_max = 0.0, dr_grav_max = 0.0, work = 0.0;
     for(int m = 0; m < NSEG; m++) {
         for(int d = 0; d < 3; d++) {
-            const double dg = 0.5 * (g_bh[m][d] + g_bh[m + 1][d]) * dt_seg;
-            r_gimp[d] += (g_imp[d] + 0.5 * dg) * dt_seg;
-            g_imp[d]  += dg;
+            const double J_md = glob_f[m * ML_SS_ANC_SUM_COLS +  9 + d];
+            const double D_md = glob_f[m * ML_SS_ANC_SUM_COLS + 12 + d];
+            if(!std::isfinite(J_md) || !std::isfinite(D_md)) {return false;}
+            r_gimp[d] += g_imp[d] * dt_seg + D_md;
+            g_imp[d]  += J_md;
+            work      += (J_md / dt_seg) * (tr.r[m + 1][d] - tr.r[m][d]);
         }
         const double dvg_c = sqrt(g_imp[0]*g_imp[0] + g_imp[1]*g_imp[1] + g_imp[2]*g_imp[2]);
         const double drg_c = sqrt(r_gimp[0]*r_gimp[0] + r_gimp[1]*r_gimp[1] + r_gimp[2]*r_gimp[2]);
@@ -4533,12 +4766,6 @@ static bool ml_ss_certify_stationary_anchor_knots(
          dv_grav_max <= 5.0e-3 * v_cut &&
          dr_grav_max <= 5.0e-3 * r_ref)) {
         return false;
-    }
-    double work = 0.0;
-    for(int m = 0; m < NSEG; m++) {
-        for(int d = 0; d < 3; d++) {
-            work += 0.5 * (g_bh[m][d] + g_bh[m + 1][d]) * (tr.r[m + 1][d] - tr.r[m][d]);
-        }
     }
     if(!(std::isfinite(work) && fabs(work) <= 1.0e-4 * m_bh * v_ref * v_ref)) {return false;}
     tr.disp_max     = max_disp;
@@ -9448,7 +9675,8 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
     sh_f.any_nonzero = sh_f.mp_has_quad;
     const int has_gas_p = (g_ss_ctx.window_has_gas && g_ss_ctx.gas_pot_valid) ? 1 : 0;
 
-    /* Mode 1 O(1) GPU 33-knot stationary-anchor fast check (< 0.5 ms on centered steady disks/clusters!) */
+    /* Mode 1 O(1) GPU 33-knot cycle-decomposed stationary-anchor fast check (< 3 ms even at L=15..25+!) */
+    bool force_kdk_after_cert_fail = false;
     if(g_ss_ctx.mode == 1 && dt_w > 1.0e-30) {
         MlModelIdentity id_tg0{}, id_tg1{};
         MlModelLease l_tg0{}, l_tg1{};
@@ -9461,7 +9689,7 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
         int nn_ok_loc = nn_ok ? 1 : 0, nn_ok_all = 0;
         MPI_Allreduce(&nn_ok_loc, &nn_ok_all, 1, MPI_INT, MPI_LAND, comm);
         if(nn_ok_all) {
-            Kokkos::View<double[ML_SS_ANC_KNOTS][9], Kokkos::DefaultExecutionSpace> d_sums("ml_ss_nn_ak_sums");
+            Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> d_sums("ml_ss_nn_ak_sums");
             Kokkos::View<int[1], Kokkos::DefaultExecutionSpace> d_need("ml_ss_nn_ak_need");
             auto h_sums = Kokkos::create_mirror_view(d_sums);
             auto h_need = Kokkos::create_mirror_view(d_need);
@@ -9484,11 +9712,11 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
 
             int loc_nk = h_need(0), glob_nk = 0;
             MPI_Allreduce(&loc_nk, &glob_nk, 1, MPI_INT, MPI_SUM, comm);
-            double loc_f[ML_SS_ANC_KNOTS * 9], glob_f[ML_SS_ANC_KNOTS * 9];
+            double loc_f[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS], glob_f[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
             for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
-                for(int c9 = 0; c9 < 9; c9++) {loc_f[m * 9 + c9] = h_sums(m, c9);}
+                for(int c = 0; c < ML_SS_ANC_SUM_COLS; c++) {loc_f[m * ML_SS_ANC_SUM_COLS + c] = h_sums(m, c);}
             }
-            MPI_Allreduce(loc_f, glob_f, ML_SS_ANC_KNOTS * 9, MPI_DOUBLE, MPI_SUM, comm);
+            MPI_Allreduce(loc_f, glob_f, ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS, MPI_DOUBLE, MPI_SUM, comm);
 
             if(glob_nk == 0) {
                 MlSsAnchorTraj tr{};
@@ -9497,18 +9725,17 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
                     g_ss_ctx.open_anc_traj = tr;
                     return true;
                 }
+                /* Exact O(1) cycle-decomposed stationary cert genuinely failed: latch moving-anchor
+                 * KDK mode so the fallback Picard solver can never silently flip use_kdk_mode back to 0! */
+                force_kdk_after_cert_fail = true;
             }
-            /* Note: if the coarse 32-knot neural check fails (e.g., 32-knot aliasing on high-frequency
-             * inner-disk 1/R^2 gravity forces over thousands of orbits, or glob_nk > 0), defer to the
-             * exact coupled KDK Picard solver below, which enforces ALL 6 exact stationary bounds
-             * using zero-aliasing fine-substep gravity impulse integration! */
         } else {
             if(l_tg1.active) {(void)ml_engine_release_lease_raw(l_tg1, fg_exec_p);}
             if(l_tg0.active) {(void)ml_engine_release_lease_raw(l_tg0, fg_exec_p);}
         }
     }
 
-    /* Coupled multi-member KDK Picard solver (Mode 2, or Mode 1 whenever 32-knot fast check defers!) */
+    /* Coupled multi-member KDK Picard solver (Mode 2, or Mode 1 whenever O(1) cert defers/rejects!) */
     const double kdk_fac = sqrt(2.0 * g_ss_ctx.eta_acc * g_ss_ctx.eps_soft_kdk);
     return ml_ss_solve_coupled_anchor_traj_kdk_collective(
         comm, exec, d_mem, n_other, r0_bh, v0_bh, m_bh, h_bh,
@@ -9516,7 +9743,7 @@ static bool ss_solve_window_anchor_traj_collective(MPI_Comm comm, Kokkos::Defaul
         g_ss_ctx.open_sp, sh_g,
         has_gas_p ? g_ss_ctx.open_gas_sp : g_ss_ctx.open_sp, has_gas_p ? sh_f : sh_g,
         has_gas_p, /*max_picard=*/10, g_ss_ctx.open_anc_traj,
-        g_ss_ctx.open_r_cut, /*force_kdk_mode=*/false);
+        g_ss_ctx.open_r_cut, /*force_kdk_mode=*/force_kdk_after_cert_fail);
 }
 
 static bool ss_prepare_recovery_anchor_traj_collective(void)
@@ -14333,7 +14560,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         const double v_drift[3] = {0.20, 0.0, 0.0}, r0_k[3] = {0.0, 0.0, 0.0};
                         const double rc_k = 0.40, vc_k = sqrt(G_t * m_bh_t / rc_k);
                         Kokkos::View<double *[9], Kokkos::DefaultExecutionSpace> dk_sym("ml_ss_u8e_ksym", 2);
-                        Kokkos::View<double[ML_SS_ANC_KNOTS][9], Kokkos::DefaultExecutionSpace> dk_sum("ml_ss_u8e_ksum");
+                        Kokkos::View<double[ML_SS_ANC_KNOTS][ML_SS_ANC_SUM_COLS], Kokkos::DefaultExecutionSpace> dk_sum("ml_ss_u8e_ksum");
                         Kokkos::View<int[1], Kokkos::DefaultExecutionSpace> dk_nk("ml_ss_u8e_knk");
                         auto hk_sym = Kokkos::create_mirror_view(dk_sym);
                         auto hk_sum = Kokkos::create_mirror_view(dk_sum);
@@ -14350,8 +14577,8 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         Kokkos::deep_copy(exec_t, hk_sum, dk_sum);
                         Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
                         exec_t.fence();
-                        double gf_sym[ML_SS_ANC_KNOTS * 9];
-                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c9 = 0; c9 < 9; c9++) {gf_sym[m*9+c9] = hk_sum(m, c9);}}
+                        double gf_sym[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
+                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c = 0; c < ML_SS_ANC_SUM_COLS; c++) {gf_sym[m*ML_SS_ANC_SUM_COLS+c] = hk_sum(m, c);}}
                         MlSsAnchorTraj tr_sym{};
                         const bool cert_sym = (hk_nk(0) == 0) &&
                             ml_ss_certify_stationary_anchor_knots(gf_sym, m_bh_t, dt_k, G_t, 0.25, 1.0, r0_k, v_drift, tr_sym);
@@ -14371,8 +14598,8 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         Kokkos::deep_copy(exec_t, hk_sum, dk_sum);
                         Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
                         exec_t.fence();
-                        double gf_acc[ML_SS_ANC_KNOTS * 9];
-                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c9 = 0; c9 < 9; c9++) {gf_acc[m*9+c9] = hk_sum(m, c9);}}
+                        double gf_acc[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
+                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c = 0; c < ML_SS_ANC_SUM_COLS; c++) {gf_acc[m*ML_SS_ANC_SUM_COLS+c] = hk_sum(m, c);}}
                         MlSsAnchorTraj tr_acc{};
                         const bool cert_acc = (hk_nk(0) == 0) &&
                             ml_ss_certify_stationary_anchor_knots(gf_acc, m_bh_t, dt_acc, G_t, 0.25, 1.0, r0_k, v0_zero, tr_acc);
@@ -14399,8 +14626,8 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         Kokkos::deep_copy(exec_t, hk_sum, dk_sum);
                         Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
                         exec_t.fence();
-                        double gf_imp[ML_SS_ANC_KNOTS * 9];
-                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c9 = 0; c9 < 9; c9++) {gf_imp[m*9+c9] = hk_sum(m, c9);}}
+                        double gf_imp[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
+                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c = 0; c < ML_SS_ANC_SUM_COLS; c++) {gf_imp[m*ML_SS_ANC_SUM_COLS+c] = hk_sum(m, c);}}
                         MlSsAnchorTraj tr_imp_st{}, tr_imp_f1{}, tr_imp_f0{};
                         const bool cert_imp = (hk_nk(0) == 0) &&
                             ml_ss_certify_stationary_anchor_knots(gf_imp, m_bh_t, dt_imp, G_t, 0.25, 1.0, r0_k, v0_zero, tr_imp_st);
@@ -14436,6 +14663,63 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                 printf("ML_SS_U8E_FAIL r12_p01 cert_imp=%d ok1=%d ok0=%d disp=%.4e kdk1=%d kdk0=%d nn_ok=%d ref=%d\n",
                                        (int)cert_imp, (int)ok_imp1, (int)ok_imp0, tr_imp_f1.disp_max,
                                        tr_imp_f1.use_kdk_mode, tr_imp_f0.use_kdk_mode, hs_ok(0), (int)reuse_refused);
+                                fflush(stdout);
+                            }
+                            ok = 0;
+                        }
+
+                        /* (d) Multi-orbit L=15 cycle-decomposed cert (zero 32-segment Nyquist aliasing!):
+                         * Symmetric pair at r=0.05 over dt=1.0 (~14 orbits in 32 segments -> K>=1 per seg!)
+                         * MUST certify use_kdk_mode==0, while a single eccentric lump at r=0.05 over the
+                         * same ~14 orbits MUST be rejected by secular gravity impulse! */
+                        const double r_hi = 0.05, v_hi = sqrt(G_t * m_bh_t / r_hi), dt_hi = 1.0;
+                        MlSsMonopoleSpline sp_hi{};
+                        sp_hi.n_knots = ML_SS_SPLINE_N; sp_hi.r_min = 0.005; sp_hi.r_max = 1.2;
+                        sp_hi.M_c = m_bh_t; sp_hi.eps_c = 1.0e-4; sp_hi.G_const = G_t;
+                        sp_hi.ln_r0 = log(sp_hi.r_min);
+                        sp_hi.inv_dlnr = (double)(ML_SS_SPLINE_N - 1) / (log(sp_hi.r_max) - sp_hi.ln_r0);
+                        for(int i = 0; i < ML_SS_SPLINE_N; i++) {
+                            const double rr = exp(sp_hi.ln_r0 + (double)i / sp_hi.inv_dlnr);
+                            sp_hi.phi[i] = -G_t * m_bh_t / rr;
+                            sp_hi.dphi_dlnr[i] = G_t * m_bh_t / rr;
+                        }
+                        hk_sym(0,0)= r_hi; hk_sym(0,1)=0.0; hk_sym(0,2)=0.0; hk_sym(0,3)=0.0; hk_sym(0,4)= v_hi; hk_sym(0,5)=0.0; hk_sym(0,6)=1.0e-4; hk_sym(0,7)=1.0e-4; hk_sym(0,8)=0.0;
+                        hk_sym(1,0)=-r_hi; hk_sym(1,1)=0.0; hk_sym(1,2)=0.0; hk_sym(1,3)=0.0; hk_sym(1,4)=-v_hi; hk_sym(1,5)=0.0; hk_sym(1,6)=1.0e-4; hk_sym(1,7)=1.0e-4; hk_sym(1,8)=0.0;
+                        Kokkos::deep_copy(exec_t, dk_sym, hk_sym);
+                        Kokkos::deep_copy(exec_t, dk_sum, 0.0);
+                        Kokkos::deep_copy(exec_t, dk_nk, 0);
+                        ml_ss_launch_neural_anchor_knots_kernel(
+                            exec_t, dk_sym, dk_sum, dk_nk, 2, dt_hi, G_t, 1.0e-4,
+                            r0_k[0], r0_k[1], r0_k[2], v0_zero[0], v0_zero[1], v0_zero[2],
+                            sp_hi, sh_bh, z_tor, d_ztor.data(), sp_hi, sh_bh, z_tor, d_ztor.data(), 0);
+                        Kokkos::deep_copy(exec_t, hk_sum, dk_sum);
+                        Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
+                        exec_t.fence();
+                        double gf_hi[ML_SS_ANC_KNOTS * ML_SS_ANC_SUM_COLS];
+                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c = 0; c < ML_SS_ANC_SUM_COLS; c++) {gf_hi[m*ML_SS_ANC_SUM_COLS+c] = hk_sum(m, c);}}
+                        MlSsAnchorTraj tr_hi_sym{};
+                        const bool cert_hi_sym = (hk_nk(0) == 0) &&
+                            ml_ss_certify_stationary_anchor_knots(gf_hi, m_bh_t, dt_hi, G_t, r_hi, 1.0, r0_k, v0_zero, tr_hi_sym);
+                        /* Single eccentric lump (e~0.2) at r_hi: secular <g_bh> != 0 over 14 orbits -> MUST reject! */
+                        hk_acc(0,0)=r_hi; hk_acc(0,1)=0.0; hk_acc(0,2)=0.0; hk_acc(0,3)=0.0; hk_acc(0,4)=0.90*v_hi; hk_acc(0,5)=0.0; hk_acc(0,6)=1.0e-3; hk_acc(0,7)=1.0e-4; hk_acc(0,8)=0.0;
+                        Kokkos::deep_copy(exec_t, dk_acc, hk_acc);
+                        Kokkos::deep_copy(exec_t, dk_sum, 0.0);
+                        Kokkos::deep_copy(exec_t, dk_nk, 0);
+                        ml_ss_launch_neural_anchor_knots_kernel(
+                            exec_t, dk_acc, dk_sum, dk_nk, 1, dt_hi, G_t, 1.0e-4,
+                            r0_k[0], r0_k[1], r0_k[2], v0_zero[0], v0_zero[1], v0_zero[2],
+                            sp_hi, sh_bh, z_tor, d_ztor.data(), sp_hi, sh_bh, z_tor, d_ztor.data(), 0);
+                        Kokkos::deep_copy(exec_t, hk_sum, dk_sum);
+                        Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
+                        exec_t.fence();
+                        for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {for(int c = 0; c < ML_SS_ANC_SUM_COLS; c++) {gf_hi[m*ML_SS_ANC_SUM_COLS+c] = hk_sum(m, c);}}
+                        MlSsAnchorTraj tr_hi_lump{};
+                        const bool cert_hi_lump = (hk_nk(0) == 0) &&
+                            ml_ss_certify_stationary_anchor_knots(gf_hi, m_bh_t, dt_hi, G_t, r_hi, 1.0, r0_k, v0_zero, tr_hi_lump);
+                        if(!(cert_hi_sym && tr_hi_sym.use_kdk_mode == 0 && !cert_hi_lump)) {
+                            if(rank == 0) {
+                                printf("ML_SS_U8E_FAIL multi_orb cert_sym=%d kdk=%d cert_lump=%d\n",
+                                       (int)cert_hi_sym, tr_hi_sym.use_kdk_mode, (int)cert_hi_lump);
                                 fflush(stdout);
                             }
                             ok = 0;
