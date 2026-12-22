@@ -263,6 +263,27 @@ int hbt_next_catalogue_only_number(double scheduled)
     return n;
 }
 
+/* collective: 0 if a KETJU chain member or a RUMI++ star is part-way through its step. It then sits on the chord of that step (drift velocity =
+   displacement / step, ketju_set_final_velocities, rumi_finish_drift), and its state at this time is kept for snapshot times only
+   (ketju_swap_output_velocities, rumi_swap_output_state): a catalogue-only output waits for the next synchronisation point without such a star */
+int hbt_stars_on_true_state(void)
+{
+    int loc = 1, all = 1;
+#if defined(KETJU_REGULARIZATION) || defined(STARS_INTEGRATED_BY_RUMI)
+    for(int i = 0; i < NumPart && loc; i++)
+    {
+#ifdef KETJU_REGULARIZATION
+        if(P[i].KetjuIntegrated && P[i].Mass > 0 && !TimeBinActive[P[i].TimeBin]) {loc = 0;}   /* a member on an active bin got its MSTAR velocity back after the drift */
+#endif
+#ifdef STARS_INTEGRATED_BY_RUMI
+        if(P[i].Type == 4 && P[i].RumiIntegrated) {loc = 0;}   /* the flag is cleared where the star's step ends */
+#endif
+    }
+    MPI_Allreduce(&loc, &all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+#endif
+    return all;
+}
+
 /* Spherical-overdensity masses (collective): for every group position gpos (3 per group, valid on task 0; sent to all) the radius at
    which the mean density of ALL particles inside equals rho[d] (comoving; <= 0: not computed), and the mass inside it. Every task
    builds a tree of its particles; the radii of all groups are searched together: masses of all tasks are added, then every task takes

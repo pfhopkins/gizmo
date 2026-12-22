@@ -11,6 +11,10 @@ member statistics and the tracking of the previous output's clusters (`subcluste
   is found; with tracking B is recovered from its previous members and flagged.
 - T-F4: merger: B at rest inside A gives one cluster that is the descendant of both. T-F5: a dissolved cluster is
   tried and not recovered.
+- T-CT3: stars are looked up by their own key only: a star whose key descends from a previous member's key (an earlier
+  sibling spawned by the same gas cell) gives its cluster no progenitor and is not counted as a matched star.
+- T-CT4: the catalogue's `ClusterPrevNr` is the progenitor of the link file (`ProgClusterNr`): a cluster whose 16 most
+  bound members are new stars, and two previous clusters with equal scores.
 - T-F6 (`subcluster_catalogue_driver.cc`, the standalone driver, used only for tests and comparisons): a subhalo host,
   a group-diffuse host (`ClusterHostSubhaloNr = -1`) and a host below the star threshold; a second output with the
   first file as previous catalogue.

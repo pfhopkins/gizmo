@@ -112,6 +112,17 @@ int main(int argc, char **argv)
         const int wb0 = subcluster_write((dir + "/empty.hdf5").c_str(), e0), rb0 = subcluster_read((dir + "/empty.hdf5").c_str(), e1);
         check("T-F1 catalogue without clusters: valid file, identical after the round trip", wb0 == 0 && rb0 == 0 && subcluster_file_differences(e0, e1) == 0 && e1.len.empty(), wb0 + rb0, 0);
         check("T-F1 reading a missing file fails", subcluster_read((dir + "/none.hdf5").c_str(), e1) != 0, 0, 0);
+        /* analysis columns of a catalogue without clusters (subcluster_gizmo.cc creates them before its cluster loop): written as datasets with zero rows */
+        subcluster_file e2; e2.params = f.params; e2.col("ClusterCM", 3); e2.col("ClusterMassYoung", 1);
+        const int wb2 = subcluster_write((dir + "/empty_columns.hdf5").c_str(), e2); hsize_t d3[2] = {9, 9}, d1[2] = {9, 9}; int r3 = -1, r1 = -1;
+        const hid_t fh = H5Fopen((dir + "/empty_columns.hdf5").c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        if(fh >= 0 && H5Lexists(fh, "/Cluster/ClusterCM", H5P_DEFAULT) > 0 && H5Lexists(fh, "/Cluster/ClusterMassYoung", H5P_DEFAULT) > 0)
+        {
+            const hid_t a3 = H5Dopen2(fh, "/Cluster/ClusterCM", H5P_DEFAULT), a1 = H5Dopen2(fh, "/Cluster/ClusterMassYoung", H5P_DEFAULT), s3 = H5Dget_space(a3), s1 = H5Dget_space(a1);
+            r3 = H5Sget_simple_extent_dims(s3, d3, NULL); r1 = H5Sget_simple_extent_dims(s1, d1, NULL); H5Sclose(s3); H5Sclose(s1); H5Dclose(a3); H5Dclose(a1);
+        }
+        if(fh >= 0) {H5Fclose(fh);}
+        check("T-F1 catalogue without clusters: analysis columns are datasets of shape (0, 3) and (0)", wb2 == 0 && r3 == 2 && d3[0] == 0 && d3[1] == 3 && r1 == 1 && d1[0] == 0, r3 == 2 ? (double)d3[1] : -1, 3);
     }
 
     { /* T-F2: statistics */
@@ -219,6 +230,64 @@ int main(int argc, char **argv)
         /* files */
         const std::string dn = dir + "/subcluster_desc_test.hdf5", pn = dir + "/subcluster_prog_test.hdf5";
         check("T-CT2 link files written", subcluster_write_links(dn.c_str(), pn.c_str(), L, 6, 6, 3, 4) == 0, 0, 0);
+    }
+    { /* T-CT3: no lineage rule for stars. Gas cell (100, 0) spawned star (100, 1) and then became star (100, 0) itself. Previous cluster A: stars
+         (100..109, 0). Now: C0 = A unchanged; C1 = star (100, 1), which existed outside every cluster at the previous output, and nine new stars;
+         star (101, 1), another such sibling, is in no cluster. A key descending from a member's key is no member: C1 has no progenitor. */
+        std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank;
+        for(int i = 0; i < 10; i++) {tk.push_back(hbt_key_make(100 + i, 0)); tsub.push_back(0); trank.push_back(i);}
+        std::vector<long> work(tk.size() + 1); hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data());
+        const long n = 21; std::vector<hbt_key_t> key(n); Set s; const double zero3[3] = {0, 0, 0};
+        for(long i = 0; i < n; i++) {const double x[3] = {(i < 10 ? 0. : (i < 20 ? 1000. : 2000.)) + 0.01 * i, 0, 0}; s.add(x, zero3, 1., 0.1);}
+        for(int i = 0; i < 10; i++) {key[i] = hbt_key_make(100 + i, 0);}
+        key[10] = hbt_key_make(100, 1); for(int i = 11; i < 20; i++) {key[i] = hbt_key_make(200 + i, 0);}
+        key[20] = hbt_key_make(101, 1);
+        subcluster_catalogue cat;
+        for(int c = 0; c < 2; c++) {cat.member_offset.push_back(10 * c); cat.nstar.push_back(10); for(int i = 0; i < 10; i++) {cat.member.push_back(10 * c + i);}}
+        const hbt_history_params hp = hbt_history_params_default();   /* lineage = 1, as for the subhaloes: must make no difference here */
+        subcluster_links L; subcluster_link(hp, key.data(), s.mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), 1, L);
+        subcluster_params sp = subcluster_params_default(1.0); sp.track_previous = 0; hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN;
+        std::vector<std::vector<long> > hs(1, iota(n)), hg(1); subcluster_track_result tr; subcluster_catalogue c2 = cat;
+        subcluster_track(sp, up, hbt_tree_params_default(), hp, s.view(), key.data(), n, hs, hg, tk.data(), tsub.data(), trank.data(), (long)tk.size(), 1, hbt_gizmo_pair_potential(), c2, tr);
+        printf("T-CT3: link file: progenitor of C1 %lld, rows %lld, descendant of A %lld; catalogue: previous number of C1 %lld, stars matched %ld\n", L.prog[1], L.nrows, L.desc[0], tr.prev_nr[1], tr.nmatched);
+        check("T-CT3 link file: the cluster holding a member's earlier sibling has no progenitor", L.prog[1] == HBT_NONE && L.first_prog[1] == HBT_NONE, (double)L.prog[1], (double)HBT_NONE);
+        check("T-CT3 link file: rows = the ten members of A, none through an ancestor", L.nrows == 10, (double)L.nrows, 10);
+        check("T-CT3 link file: A keeps its descendant and stays the progenitor of C0", L.desc[0] == 0 && L.prog[0] == 0 && L.next_desc[0] == HBT_NONE, (double)L.desc[0], 0);
+        check("T-CT3 catalogue: the same cluster has no previous number", tr.prev_nr.size() == 2 && tr.prev_nr[1] == HBT_NONE && tr.prev_nr[0] == 0, (double)tr.prev_nr[1], (double)HBT_NONE);
+        check("T-CT3 matched stars: the ten members of A, not their siblings in or outside a cluster", tr.nmatched == 10, tr.nmatched, 10);
+        double lin = -1; for(const auto &pp : subcluster_param_list(sp, up, hbt_tree_params_default(), hp)) {if(pp.first == "TrackLineage") {lin = pp.second;}}
+        check("T-CT3 the catalogue's TrackLineage parameter says so (0)", lin == 0, lin, 0);
+    }
+    { /* T-CT4: the catalogue's previous number is the progenitor of the link file. Previous cluster A: stars 100..139. Now one cluster of 60 stars whose
+         20 most bound are new (500..519) and whose ranks 20..59 are A: none of its 16 tracked members was in A, so its progenitor is found only by the
+         fallback over all shared members. Second case: equal scores, P0 has the lower number, P1 shares more mass. */
+        std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank;
+        for(int i = 0; i < 40; i++) {tk.push_back(hbt_key_make(100 + i, 0)); tsub.push_back(0); trank.push_back(i);}
+        std::vector<long> work(tk.size() + 1); hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data());
+        const long n = 60; std::vector<hbt_key_t> key(n); Set s; const double zero3[3] = {0, 0, 0};
+        for(long i = 0; i < n; i++) {const double x[3] = {0.01 * i, 0, 0}; s.add(x, zero3, 1., 0.1); key[i] = (i < 20) ? hbt_key_make(500 + i, 0) : hbt_key_make(100 + (i - 20), 0);}
+        subcluster_catalogue cat; cat.member_offset.push_back(0); cat.nstar.push_back(n); cat.member = iota(n);
+        const hbt_history_params hp = hbt_history_params_default(); subcluster_params sp = subcluster_params_default(1.0); sp.track_previous = 0;
+        hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN;
+        subcluster_links L; subcluster_link(hp, key.data(), s.mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), 1, L);
+        std::vector<std::vector<long> > hs(1, iota(n)), hg(1); subcluster_track_result tr; subcluster_catalogue c2 = cat;
+        subcluster_track(sp, up, hbt_tree_params_default(), hp, s.view(), key.data(), n, hs, hg, tk.data(), tsub.data(), trank.data(), (long)tk.size(), 1, hbt_gizmo_pair_potential(), c2, tr);
+        printf("T-CT4: catalogue previous number %lld; link file progenitor %lld (by fallback %d); descendant of A: tracking %lld, link file %lld\n", tr.prev_nr[0], L.prog[0], (int)L.prog_fallback[0], tr.desc[0], L.desc[0]);
+        check("T-CT4 link file: the cluster's progenitor is A, found by the fallback", L.status == 0 && L.prog[0] == 0 && L.prog_fallback[0] == 1, (double)L.prog[0], 0);
+        check("T-CT4 catalogue: the previous number is the link file's progenitor", tr.status == 0 && tr.prev_nr.size() == 1 && tr.prev_nr[0] == L.prog[0], (double)tr.prev_nr[0], (double)L.prog[0]);
+        check("T-CT4 the descendant the recovery uses is unchanged (A's tracked members are in the cluster)", tr.desc[0] == 0, (double)tr.desc[0], 0);
+        /* equal scores: current cluster = star 1 of P0 (mass 1), star 1 of P1 (mass 5); P0 = {900, 901}, P1 = {910, 911}; its two members have ranks 0 and 1 */
+        std::vector<hbt_key_t> tk2 = {hbt_key_make(900, 0), hbt_key_make(901, 0), hbt_key_make(910, 0), hbt_key_make(911, 0)}; std::vector<long long> ts2 = {0, 0, 1, 1}, tr2 = {0, 1, 0, 1};
+        std::vector<long> work2(5); hbt_history_build(tk2.data(), ts2.data(), tr2.data(), 4, work2.data());
+        Set e; const double xa[3] = {0, 0, 0}, xb[3] = {0.01, 0, 0}; e.add(xa, zero3, 1., 0.1); e.add(xb, zero3, 5., 0.1); std::vector<hbt_key_t> ke = {hbt_key_make(901, 0), hbt_key_make(911, 0)};
+        subcluster_catalogue ce; ce.member_offset.push_back(0); ce.nstar.push_back(2); ce.member = iota(2);
+        hbt_history_params he = hp; he.exponent = 0;   /* weight independent of the rank: both previous clusters score the same */
+        subcluster_links Le; subcluster_link(he, ke.data(), e.mass.data(), ce, tk2.data(), ts2.data(), tr2.data(), 4, 2, Le);
+        std::vector<std::vector<long> > hse(1, iota(2)); subcluster_track_result te; subcluster_catalogue ce2 = ce;
+        subcluster_track(sp, up, hbt_tree_params_default(), he, e.view(), ke.data(), 2, hse, hg, tk2.data(), ts2.data(), tr2.data(), 4, 2, hbt_gizmo_pair_potential(), ce2, te);
+        printf("T-CT4: equal scores: catalogue previous number %lld; link file progenitor %lld\n", te.prev_nr[0], Le.prog[0]);
+        check("T-CT4 equal scores: the link file takes the previous cluster sharing more mass", Le.prog[0] == 1, (double)Le.prog[0], 1);
+        check("T-CT4 equal scores: the catalogue names the same cluster", te.prev_nr[0] == Le.prog[0], (double)te.prev_nr[0], (double)Le.prog[0]);
     }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;

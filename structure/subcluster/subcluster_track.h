@@ -2,7 +2,10 @@
 #define SUBCLUSTER_TRACK_H
 /* SUBCLUSTER between two outputs (host code, no MPI, no GIZMO globals):
    - links between the previous and the current clusters by GADGET-4's scores over the member keys
-     (structure/hbt/hbt_history_core.h): main progenitor of every current cluster, descendant of every previous one;
+     (structure/hbt/hbt_history_core.h): main progenitor of every current cluster, descendant of every previous one
+     (subcluster_link: the links written to the link files; the catalogue's ClusterPrevNr is their main progenitor);
+     a star is looked up by its own key only (no lineage rule, whatever hbt_history_params.lineage says): stars neither
+     split nor spawn, so a key that descends from a member's key belongs to another particle, which was no member;
    - recovery (subcluster_params.track_previous): the stars of a previous cluster that are in no current cluster are
      tried again as a candidate, in the host that holds most of them, if they are at least min_stars and more than
      the cluster's stars inside its descendant (none if it has no descendant; the descendant is decided by its 16
@@ -32,14 +35,26 @@ static inline void subcluster_member_stats(const subcluster_catalogue &cat, cons
     }
 }
 
+/* tree links between the previous and the current clusters (subcluster_link, below) */
+struct subcluster_links
+{
+    std::vector<long long> desc, first_desc, next_prog;   /* per previous cluster (HBT_NONE: none) */
+    std::vector<long long> prog, first_prog, next_desc;   /* per current cluster */
+    std::vector<char> desc_fallback, prog_fallback, dissolved;
+    long long nrows = 0; int status = 0;
+};
+static inline void subcluster_link(const hbt_history_params &hp, const hbt_key_t *key, const double *mass, const subcluster_catalogue &cat,
+                                   const hbt_key_t *tk, const long long *tsub, const long long *trank, long ntable, long long nprev, subcluster_links &L);
+
 struct subcluster_track_result
 {
-    std::vector<long long> prev_nr;  /* per current cluster: main progenitor in the previous catalogue, HBT_NONE if none */
-    std::vector<long long> desc;     /* per previous cluster: descendant in the current catalogue, HBT_NONE if none */
+    std::vector<long long> prev_nr;  /* per current cluster: main progenitor in the previous catalogue = links.prog (the catalogue and the link file name the same cluster), HBT_NONE if none */
+    std::vector<long long> desc;     /* per previous cluster: descendant by its tracked members alone (the rule the recovery uses), HBT_NONE if none */
+    subcluster_links links;          /* the links for the link files, of the catalogue as it is after the recovery */
     std::vector<char> tracked;       /* per current cluster: 1 if it was recovered from the previous members */
     long nrecovered = 0, ntried = 0; /* previous clusters recovered / tried */
     long nmatched = 0;               /* current stars that were members of a previous cluster */
-    int status = 0;                  /* 1: the table names a previous cluster outside 0 .. nprev-1 (nothing done) */
+    int status = 0;                  /* 1: the table names a previous cluster outside 0 .. nprev-1 (nothing done, or no links) */
 };
 
 /* table (tkeys sorted, tsub = previous cluster, trank = rank in it; hbt_history_build) of the previous catalogue's
@@ -58,7 +73,7 @@ static inline void subcluster_track(const subcluster_params &sp, const hbt_unbin
     {
         for(long p : host_stars[h])
         {
-            int exact; long idx = hbt_history_lookup(tkeys, ntable, pkey[p], hp.lineage, &exact);
+            int exact; long idx = hbt_history_lookup(tkeys, ntable, pkey[p], 0, &exact);   /* own key only */
             if(idx >= 0 && tsub[idx] == HBT_NONE) {idx = -1;}
             if(idx >= 0 && (tsub[idx] < 0 || tsub[idx] >= nprev)) {res.status = 1; return;}   /* table does not belong to a catalogue of nprev clusters */
             if(idx >= 0) {psub[p] = tsub[idx]; prank[p] = trank[idx]; pidx[p] = idx; res.nmatched++;}
@@ -112,6 +127,10 @@ static inline void subcluster_track(const subcluster_params &sp, const hbt_unbin
         }
         if(res.nrecovered > 0) {links();}
     }
+    /* the links of the link files, once; their main progenitor (with the fallback over all shared members, equal scores to the pair sharing more mass) is the catalogue's previous number */
+    subcluster_link(hp, pkey, q.mass, cat, tkeys, tsub, trank, ntable, nprev, res.links);
+    if(res.links.status != 0) {res.status = 1; return;}
+    for(long c = 0; c < cat.ncluster(); c++) {res.prev_nr[c] = res.links.prog[c];}
 }
 
 /* Tree links between the previous clusters and the current catalogue, by the rules of the subhalo trees
@@ -121,14 +140,6 @@ static inline void subcluster_track(const subcluster_params &sp, const hbt_unbin
    without any shared member it has no descendant: dissolved. Progenitors the same way from the current side.
    Table tk, tsub, trank: the previous clusters' member keys, sorted (hbt_history_build), rank = position in the
    member list (most bound first). key, mass: per particle. Rank of a current member: its position in cat.member. */
-struct subcluster_links
-{
-    std::vector<long long> desc, first_desc, next_prog;   /* per previous cluster (HBT_NONE: none) */
-    std::vector<long long> prog, first_prog, next_desc;   /* per current cluster */
-    std::vector<char> desc_fallback, prog_fallback, dissolved;
-    long long nrows = 0; int status = 0;
-};
-
 static inline void subcluster_link(const hbt_history_params &hp, const hbt_key_t *key, const double *mass, const subcluster_catalogue &cat,
                                    const hbt_key_t *tk, const long long *tsub, const long long *trank, long ntable, long long nprev, subcluster_links &L)
 {
@@ -138,7 +149,7 @@ static inline void subcluster_link(const hbt_history_params &hp, const hbt_key_t
     {
         for(long j = cat.member_offset[c]; j < cat.member_end(c); j++)
         {
-            int exact = 0; const long ix = (ntable > 0) ? hbt_history_lookup(tk, ntable, key[cat.member[j]], hp.lineage, &exact) : -1;
+            int exact = 0; const long ix = (ntable > 0) ? hbt_history_lookup(tk, ntable, key[cat.member[j]], 0, &exact) : -1;   /* own key only */
             if(ix < 0 || tsub[ix] == HBT_NONE) {continue;}
             ps.push_back(tsub[ix]); pr.push_back(trank[ix]); cs.push_back(c); cr.push_back(j - cat.member_offset[c]); ms.push_back(mass[cat.member[j]]); ridx.push_back(ix);
         }
