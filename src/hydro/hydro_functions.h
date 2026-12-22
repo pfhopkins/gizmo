@@ -717,7 +717,11 @@ void hydro_accumulate_neighbor(
         sv_in.face_vel_j        = face_vel_j;
         sv_in.riemann_P_M       = (double)Riemann_out.P_M;
         sv_in.riemann_S_M       = (double)Riemann_out.S_M;
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+        sv_in.kernel_vsig       = kernel.sound_i + kernel.sound_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed */
+#else
         sv_in.kernel_vsig       = kernel.vsig;
+#endif
         sv_in.cf_atime          = All.cf_atime;
         sv_in.cf_a3inv          = All.cf_a3inv;
         sv_in.dt_hydrostep_i    = local.dt_hydrostep_i;
@@ -859,7 +863,11 @@ void hydro_accumulate_neighbor(
             sv_in.face_vel_j        = face_vel_j;
             sv_in.riemann_P_M       = (double)Riemann_out.P_M;
             sv_in.riemann_S_M       = (double)Riemann_out.S_M;
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+            sv_in.kernel_vsig       = kernel.sound_i + kernel.sound_j; /* kernel.vsig holds the signed contact speed here; the regulariser needs a symmetric speed */
+#else
             sv_in.kernel_vsig       = kernel.vsig;
+#endif
             sv_in.cf_atime          = All.cf_atime;
             sv_in.cf_a3inv          = All.cf_a3inv;
             sv_in.dt_hydrostep_i    = local.dt_hydrostep_i;
