@@ -1557,7 +1557,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
             for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type) {struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); *ip_int++ = (int) r.event_bits; n++;}
+                if(P[pindex].Type == type) {struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); *ip_int++ = (r.event_bits == SINGLE_STAR_EVENT_AGB_DONE && r.M_at_SN_trigger > 0) ? (int) SINGLE_STAR_EVENT_IA_PENDING_IN_FILE : (int) r.event_bits; n++;}
             break;
 #endif
         case IO_STAGE_PROTOSTAR:

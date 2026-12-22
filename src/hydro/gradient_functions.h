@@ -563,14 +563,14 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 
 #if (NUMDIMS == 3)
-    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
-    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime; /* same cell-volume definition on both sides; physical, as in the hydro faces */
+    double Particle_Size_i = cbrt(V_i) * All.cf_atime;
 #elif (NUMDIMS == 2)
-    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
-    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+    double Particle_Size_i = sqrt(V_i) * All.cf_atime;
 #else
-    double Particle_Size_j = P[j].Mass / CellP[j].Density;
-    double Particle_Size_i = local->Mass / local->GQuant.Density;
+    double Particle_Size_j = P[j].Mass / CellP[j].Density * All.cf_atime;
+    double Particle_Size_i = V_i * All.cf_atime;
 #endif
 
     /* ---- MHD constrained gradient face computation ---- */
@@ -680,7 +680,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
-    for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }
+    if(kernel->r > 0) {for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }} /* the self-pair (r = 0) is admitted under HYDRO_SPH and KERNEL_CRK_FACES */
 #endif
 
 #ifdef DOGRAD_INTERNAL_ENERGY
@@ -748,7 +748,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 #ifdef MAGNETIC
     {
-        double mji_dwk_r = P[j].Mass * kernel->dwk_i / kernel->r;
+        double mji_dwk_r = (kernel->r > 0) ? (P[j].Mass * kernel->dwk_i / kernel->r) : 0; /* the self-pair (r = 0) is admitted under HYDRO_SPH and KERNEL_CRK_FACES */
         double B_dot_dp_i = dot(local->GQuant.B, kernel->dp) * mji_dwk_r;
         out->DtB += B_dot_dp_i * dv;
 #ifdef DIVBCLEANING_DEDNER
@@ -867,14 +867,14 @@ void gradient_accumulate_neighbor_iter(struct GasGraddata_in_ *local, struct Gas
     if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
 
 #if (NUMDIMS == 3)
-    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
-    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime; /* same cell-volume definition on both sides; physical, as in the hydro faces */
+    double Particle_Size_i = cbrt(V_i) * All.cf_atime;
 #elif (NUMDIMS == 2)
-    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
-    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+    double Particle_Size_i = sqrt(V_i) * All.cf_atime;
 #else
-    double Particle_Size_j = P[j].Mass / CellP[j].Density;
-    double Particle_Size_i = local->Mass / local->GQuant.Density;
+    double Particle_Size_j = P[j].Mass / CellP[j].Density * All.cf_atime;
+    double Particle_Size_i = V_i * All.cf_atime;
 #endif
 
     {
