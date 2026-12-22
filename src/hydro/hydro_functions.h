@@ -642,7 +642,7 @@ void hydro_accumulate_neighbor(
     /* ---- Flux assignment to particle i (hydro pass only; compile-time DCE when IsSubstep == true) ---- */
     if constexpr (!IsSubstep) {
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
-#if HYDRO_REGULAR_GRID_STATIC
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     {
         /* Exact pairwise-antisymmetric conserved (Mass, Momentum, Total Energy)
          * exchange across static Cartesian faces (without the 10% mass-only clipper
@@ -772,20 +772,25 @@ void hydro_accumulate_neighbor(
        sub-steps re-evaluate the same pairs for their transport fluxes. */
     if constexpr (!IsSubstep) {
     if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
-#if HYDRO_REGULAR_GRID_STATIC
-        const double dt_j_loc = get_particle_timestep_in_physical(j, P);
-        double w_j = 0.0;
-        if(local.dt_hydrostep_i < dt_j_loc) {
-            w_j = -dt_hydrostep_i;
-        } else if(local.dt_hydrostep_i == dt_j_loc) {
-            w_j = -0.5 * dt_hydrostep_i;
-        }
-        if(w_j != 0.0) {
-            HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(w_j * Fluxes.rho));
-            HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[0], (MyDouble)(w_j * Fluxes.v[0]));
-            HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[1], (MyDouble)(w_j * Fluxes.v[1]));
-            HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[2], (MyDouble)(w_j * Fluxes.v[2]));
-            HYDRO_ATOMIC_ADD(&CellP[j].dHydroEnergy, (MyDouble)(w_j * Fluxes.p));
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+#ifdef BOX_BND_PARTICLES
+        if(P[j].ID != 0)
+#endif
+        {
+            const double dt_j_loc = get_particle_timestep_in_physical(j, P);
+            double w_j = 0.0;
+            if(local.dt_hydrostep_i < dt_j_loc) {
+                w_j = -dt_hydrostep_i;
+            } else if(local.dt_hydrostep_i == dt_j_loc) {
+                w_j = -0.5 * dt_hydrostep_i;
+            }
+            if(w_j != 0.0) {
+                HYDRO_ATOMIC_ADD(&CellP[j].dMass, (MyDouble)(w_j * Fluxes.rho));
+                HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[0], (MyDouble)(w_j * Fluxes.v[0]));
+                HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[1], (MyDouble)(w_j * Fluxes.v[1]));
+                HYDRO_ATOMIC_ADD(&CellP[j].dHydroMomentum[2], (MyDouble)(w_j * Fluxes.v[2]));
+                HYDRO_ATOMIC_ADD(&CellP[j].dHydroEnergy, (MyDouble)(w_j * Fluxes.p));
+            }
         }
 #else
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;

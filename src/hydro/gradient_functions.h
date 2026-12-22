@@ -1238,38 +1238,41 @@ gradient_finalize_ags_zeta_impl(MyFloat& ags_z, double numngb_i, double h_i, dou
 
 /* Single-source-of-truth core hydro/MHD/metal slope limiters shared by host and GPU finalize. */
 #if HYDRO_REGULAR_GRID_STATIC
+static KOKKOS_INLINE_FUNCTION MyDouble
+regular_grid_eval_axis_deriv(int d, unsigned int rg_mask, const double dx[3], const MyDouble (&arr)[3][4])
+{
+    if(d >= NUMDIMS) { return (MyDouble)0; }
+    const bool hm1 = ((rg_mask & (1u << (4 * d + 0))) != 0u);
+    const bool hp1 = ((rg_mask & (1u << (4 * d + 1))) != 0u);
+    const bool hm2 = ((rg_mask & (1u << (4 * d + 2))) != 0u);
+    const bool hp2 = ((rg_mask & (1u << (4 * d + 3))) != 0u);
+    return (MyDouble)gizmo_regular_grid::compute_axis_derivative(
+        dx[d], hm1, (double)arr[d][0], hp1, (double)arr[d][1],
+        hm2, (double)arr[d][2], hp2, (double)arr[d][3],
+        HYDRO_REGULAR_GRID_LIMITER);
+}
+
 template <class GradStruct, class Passer>
 static KOKKOS_INLINE_FUNCTION void
 regular_grid_construct_core_grads_impl(GradStruct& G, const Passer& pass, const double dx[3])
 {
     if(!(dx[0] > 0.0)) { return; }
-    auto eval_axis = [&](int d, const MyDouble (&arr)[3][4]) -> MyDouble {
-        if(d >= NUMDIMS) { return (MyDouble)0; }
-        const unsigned int m = pass.rg_mask;
-        const bool hm1 = ((m & (1u << (4 * d + 0))) != 0u);
-        const bool hp1 = ((m & (1u << (4 * d + 1))) != 0u);
-        const bool hm2 = ((m & (1u << (4 * d + 2))) != 0u);
-        const bool hp2 = ((m & (1u << (4 * d + 3))) != 0u);
-        return (MyDouble)gizmo_regular_grid::compute_axis_derivative(
-            dx[d], hm1, (double)arr[d][0], hp1, (double)arr[d][1],
-            hm2, (double)arr[d][2], hp2, (double)arr[d][3],
-            HYDRO_REGULAR_GRID_LIMITER);
-    };
+    const unsigned int m = pass.rg_mask;
     for(int d = 0; d < 3; d++) {
-        G.Density[d]  = eval_axis(d, pass.rg_drho);
-        G.Pressure[d] = eval_axis(d, pass.rg_dP);
+        G.Density[d]  = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_drho);
+        G.Pressure[d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dP);
         for(int k = 0; k < 3; k++) {
-            G.Velocity[k][d] = eval_axis(d, pass.rg_dv[k]);
+            G.Velocity[k][d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dv[k]);
         }
 #ifdef DOGRAD_INTERNAL_ENERGY
-        G.InternalEnergy[d] = eval_axis(d, pass.rg_du);
+        G.InternalEnergy[d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_du);
 #endif
 #ifdef DOGRAD_SOUNDSPEED
-        G.SoundSpeed[d] = eval_axis(d, pass.rg_dcs);
+        G.SoundSpeed[d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dcs);
 #endif
 #if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
         for(int k = 0; k < 3; k++) {
-            G.B[k][d] = eval_axis(d, pass.rg_dB[k]);
+            G.B[k][d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dB[k]);
         }
 #endif
     }

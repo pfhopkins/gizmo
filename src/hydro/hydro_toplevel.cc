@@ -244,7 +244,7 @@ void hydro_final_operations_and_cleanup(void)
 #endif
             /* ok, now: HydroAccel = dv/dt, DtInternalEnergy = du/dt (energy per unit mass) */
 #endif // GENERAL_RELATIVITY
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             CellP[i].HydroAccel = {};
             CellP[i].DtInternalEnergy = 0;
             CellP[i].DtMass = 0;
@@ -432,7 +432,7 @@ void hydro_final_operations_and_cleanup(void)
                 CellP[i].DtMass = 0;
                 CellP[i].dMass = 0;
                 CellP[i].GravWorkTerm = {};
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                 CellP[i].dHydroMomentum = {};
                 CellP[i].dHydroEnergy = 0;
 #endif
@@ -562,9 +562,9 @@ void hydro_force_initial_operations_preloop(void)
 #endif
             CellP[i].HydroAccel = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-            CellP[i].DtMass = 0; CellP[i].dMass = 0; CellP[i].GravWorkTerm = {};
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
-            CellP[i].dHydroMomentum = {}; CellP[i].dHydroEnergy = 0;
+            CellP[i].DtMass = 0; CellP[i].GravWorkTerm = {};
+#if !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+            CellP[i].dMass = 0;
 #endif
 #endif
 #ifdef GENERAL_RELATIVITY

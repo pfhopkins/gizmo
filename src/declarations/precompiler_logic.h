@@ -83,6 +83,31 @@
 #define HYDRO_REGULAR_GRID_LIMITER 1 /* 0=minmod, 1=MC (default), 2=van Leer, 3=MC with smooth-extrema preservation */
 #endif
 
+#if defined(HYDRO_REGULAR_GRID) && defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION == 0)
+#define HYDRO_REGULAR_GRID_STATIC 1
+#else
+#define HYDRO_REGULAR_GRID_STATIC 0
+#endif
+
+/* Direct pairwise-antisymmetric conserved (Mass, Momentum, Kinetic+Thermal Energy)
+ * cell update on static regular Cartesian grids. Kept off for MAGNETIC (whose HLLD
+ * total-energy flux includes magnetic energy, Powell divB, Dedner cleaning, and
+ * non-ideal heating handled by GIZMO's standard MHD path) and GENERAL_RELATIVITY
+ * (which runs its own conserved-variable kick/predict). */
+#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY)
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 1
+#else
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0
+#endif
+
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !defined(EOS_GENERAL) \
+    && !defined(EOS_TILLOTSON) && !defined(EOS_ELASTIC) && !defined(EOS_ANEOS) \
+    && !defined(HYDRO_REPLACE_RIEMANN_KT)
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 1
+#else
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
+#endif
+
 /* determine whether the mesh is adaptive via splitting/merging (refinement) or 'frozen' to the initial number of elements */
 #if !defined(PREVENT_PARTICLE_MERGE_SPLIT) && (HYDRO_FIX_MESH_MOTION<5)
 #define PREVENT_PARTICLE_MERGE_SPLIT  /* particle merging/splitting doesn't make sense with frozen grids */

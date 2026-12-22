@@ -25,6 +25,7 @@
 #define GIZMO_REGULAR_GRID_HYDRO_H
 
 #include <cmath>
+#include <math.h>
 #include "../math_types/vec3.h"
 #include "../math_types/mat3.h"
 
@@ -45,21 +46,36 @@
  * (HYDRO_FIX_MESH_MOTION == 0). Shearing/moving grids (HYDRO_FIX_MESH_MOTION > 0)
  * still receive the 1st-ring symmetric face fix while keeping moving-mesh MFV
  * volume/drift semantics. */
+#ifndef HYDRO_REGULAR_GRID_STATIC
 #if defined(HYDRO_REGULAR_GRID) && defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION == 0)
 #define HYDRO_REGULAR_GRID_STATIC 1
 #else
 #define HYDRO_REGULAR_GRID_STATIC 0
 #endif
+#endif
+
+/* Direct pairwise-antisymmetric conserved (Mass, Momentum, Kinetic+Thermal Energy)
+ * cell update on static regular Cartesian grids. Kept off for MAGNETIC and
+ * GENERAL_RELATIVITY so those builds stay on GIZMO's full MHD/GR update paths. */
+#ifndef HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY)
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 1
+#else
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0
+#endif
+#endif
 
 /* Pure ideal-gas hydro fast path for LUNA's 4-division axis-aligned HLLC/HLL
  * Riemann core (falls back to GIZMO's general Riemann solver when MHD,
  * general/solid EOS, or GR is active). */
-#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(EOS_GENERAL) \
+#ifndef HYDRO_REGULAR_GRID_LUNA_RIEMANN
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !defined(EOS_GENERAL) \
     && !defined(EOS_TILLOTSON) && !defined(EOS_ELASTIC) && !defined(EOS_ANEOS) \
-    && !defined(GENERAL_RELATIVITY) && !defined(HYDRO_REPLACE_RIEMANN_KT)
+    && !defined(HYDRO_REPLACE_RIEMANN_KT)
 #define HYDRO_REGULAR_GRID_LUNA_RIEMANN 1
 #else
 #define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
+#endif
 #endif
 
 namespace gizmo_regular_grid {
@@ -523,6 +539,17 @@ KOKKOS_INLINE_FUNCTION ConsFlux hllc_axis_flux(
     return F;
 }
 
+KOKKOS_INLINE_FUNCTION void hll_eval_side(
+    double rho, double vn, double P, double vt1, double vt2, double inv_gm1,
+    double (&F)[5], double (&U)[5])
+{
+    const double ke = 0.5 * (vn * vn + vt1 * vt1 + vt2 * vt2);
+    const double E  = P * inv_gm1 + rho * ke;
+    const double m  = rho * vn;
+    F[0] = m; F[1] = m * vn + P; F[2] = m * vt1; F[3] = m * vt2; F[4] = (E + P) * vn;
+    U[0] = rho; U[1] = m; U[2] = rho * vt1; U[3] = rho * vt2; U[4] = E;
+}
+
 /* LUNA's axis-aligned HLL Riemann flux (luna-cpp hydro::HLL::axis_core) along +e_axis. */
 KOKKOS_INLINE_FUNCTION ConsFlux hll_axis_flux(
     const PrimState &L,
@@ -551,23 +578,14 @@ KOKKOS_INLINE_FUNCTION ConsFlux hll_axis_flux(
     P_M_out = 0.5 * (L.P + R.P);
     S_max_out = rg_max(std::fabs(SL), std::fabs(SR));
 
-    auto eval_side = [&](double rho, double vn, double P, double vt1, double vt2,
-                         double (&F)[5], double (&U)[5]) {
-        const double ke = 0.5 * (vn * vn + vt1 * vt1 + vt2 * vt2);
-        const double E  = P * inv_gm1 + rho * ke;
-        const double m  = rho * vn;
-        F[0] = m; F[1] = m * vn + P; F[2] = m * vt1; F[3] = m * vt2; F[4] = (E + P) * vn;
-        U[0] = rho; U[1] = m; U[2] = rho * vt1; U[3] = rho * vt2; U[4] = E;
-    };
-
     double FL[5], UL[5], FR[5], UR[5], F_out[5];
     if(SL >= 0.0) {
-        eval_side(L.rho, vnL, L.P, vt1L, vt2L, F_out, UL);
+        hll_eval_side(L.rho, vnL, L.P, vt1L, vt2L, inv_gm1, F_out, UL);
     } else if(SR <= 0.0) {
-        eval_side(R.rho, vnR, R.P, vt1R, vt2R, F_out, UR);
+        hll_eval_side(R.rho, vnR, R.P, vt1R, vt2R, inv_gm1, F_out, UR);
     } else {
-        eval_side(L.rho, vnL, L.P, vt1L, vt2L, FL, UL);
-        eval_side(R.rho, vnR, R.P, vt1R, vt2R, FR, UR);
+        hll_eval_side(L.rho, vnL, L.P, vt1L, vt2L, inv_gm1, FL, UL);
+        hll_eval_side(R.rho, vnR, R.P, vt1R, vt2R, inv_gm1, FR, UR);
         const double inv_dS = 1.0 / rg_nonzero(SR - SL);
         for(int v = 0; v < 5; ++v) {
             F_out[v] = (SR * FL[v] - SL * FR[v] + SL * SR * (UR[v] - UL[v])) * inv_dS;
@@ -679,8 +697,10 @@ KOKKOS_INLINE_FUNCTION double directional_courant_dt(
  *   vel_code  = cf_atime * (p_phys / m_new)
  *   u_new     = (E_phys - 0.5 * m_new * |p_phys / m_new|^2) / m_new
  *   rho_code  = m_new / V_cell_code
+ * Returns true on a strictly positive, finite conservative mass update and false
+ * (leaving outputs at the old state without inventing mass) if m_new <= 0 or NaN.
  * Conserves sum_i m_i, sum_i m_i v_i, and sum_i m_i (u_i + 0.5 v_i^2) to machine precision! */
-KOKKOS_INLINE_FUNCTION void apply_conserved_cell_update(
+KOKKOS_INLINE_FUNCTION bool apply_conserved_cell_update(
     double mass_old,
     const Vec3<double> &vel_code_old,
     double u_old,
@@ -701,8 +721,14 @@ KOKKOS_INLINE_FUNCTION void apply_conserved_cell_update(
     const double E_tot_old = mass_old * u_old + ke_old;
     const Vec3<double> p_old = mass_old * v_phys_old;
 
-    double m_new = mass_old + dMass;
-    if(!(m_new > 0.01 * mass_old)) { m_new = 0.01 * mass_old; }
+    const double m_new = mass_old + dMass;
+    if(!(m_new > 0.0) || !isfinite(m_new)) {
+        mass_new_out = mass_old;
+        vel_code_new_out = vel_code_old;
+        u_new_out = u_old;
+        rho_code_new_out = (V_cell_code > 0.0) ? (mass_old / V_cell_code) : 0.0;
+        return false;
+    }
 
     const Vec3<double> p_new = p_old + dMomentum_phys;
     const double E_tot_new = E_tot_old + dEnergy_phys;
@@ -717,6 +743,7 @@ KOKKOS_INLINE_FUNCTION void apply_conserved_cell_update(
     vel_code_new_out = v_phys_new * cf_atime;
     u_new_out = u_new;
     rho_code_new_out = (V_cell_code > 0.0) ? (m_new / V_cell_code) : 0.0;
+    return true;
 }
 
 } /* namespace gizmo_regular_grid */

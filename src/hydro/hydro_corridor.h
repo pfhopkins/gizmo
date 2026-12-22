@@ -765,7 +765,7 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_one(
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     c.ParticleVel = src.ParticleVel;
     c.dMass       = 0;
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     c.dHydroMomentum = {};
     c.dHydroEnergy   = 0;
 #endif

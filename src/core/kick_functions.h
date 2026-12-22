@@ -275,14 +275,25 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
     double mass_old, mass_pred, mass_new;
     mass_old = mass_pred = mass_new = pp[i].Mass;
 
-#if HYDRO_REGULAR_GRID_STATIC
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     if(pp[i].Type == 0)
     {
-        /* In closing kick (mode != 0), commit any accumulated pairwise-antisymmetric
-         * conserved (dMass, dHydroMomentum, dHydroEnergy) updates across active AND
-         * inactive-neighbor cells so Mass, Momentum, and Total Energy remain exact
-         * across both uniform and adaptive/hierarchical timesteps. */
-        if(mode != 0 && regular_closing_kick)
+#ifdef BOX_BND_PARTICLES
+        if(pp[i].ID == 0)
+        {
+            /* Frozen boundary cells never apply or accumulate conserved increments. */
+            cell[i].dMass = 0;
+            cell[i].dHydroMomentum = {};
+            cell[i].dHydroEnergy = 0;
+        }
+        else
+#endif
+        /* In closing kick (mode != 0), commit accumulated pairwise-antisymmetric
+         * conserved (dMass, dHydroMomentum, dHydroEnergy) updates only when this
+         * cell finishes its own timestep (timebin_active). Inactive coarser-bin
+         * neighbors retain their pending face increments until their own closing
+         * kick so they never suffer unbalanced one-sided flux jumps mid-step. */
+        if(mode != 0 && regular_closing_kick && timebin_active[pp[i].TimeBin])
         {
             volatile int has_cons_flux = (cell[i].dMass != 0)
                                     || (cell[i].dHydroMomentum[0] != 0)
@@ -296,7 +307,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                 const Vec3<double> dmom_in{(double)cell[i].dHydroMomentum[0],
                                            (double)cell[i].dHydroMomentum[1],
                                            (double)cell[i].dHydroMomentum[2]};
-                gizmo_regular_grid::apply_conserved_cell_update(
+                const bool mass_ok = gizmo_regular_grid::apply_conserved_cell_update(
                     (double)cell[i].MassTrue,
                     v_upd,
                     (double)cell[i].InternalEnergy,
@@ -307,6 +318,17 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                     All.cf_atime,
                     All.MinEgySpec,
                     m_upd, v_upd, u_upd, rho_upd);
+                if(!mass_ok)
+                {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+                    Kokkos::abort("kick_functions.h: non-positive cell mass in regular-grid conserved update");
+#else
+                    PRINT_WARNING("HYDRO_REGULAR_GRID: non-positive or non-finite cell mass in conserved update "
+                                  "(i=%d, MassTrue=%g, dMass=%g, dt_bin=%d); stopping instead of inventing mass.\n",
+                                  i, (double)cell[i].MassTrue, (double)cell[i].dMass, (int)pp[i].TimeBin);
+                    endrun(91801);
+#endif
+                }
 
                 cell[i].dMass = 0;
                 cell[i].dHydroMomentum = {};
@@ -322,9 +344,6 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
                 cell[i].enforce_temperature_floor();
                 cell[i].InternalEnergyPred = cell[i].InternalEnergy;
                 mass_old = mass_pred = mass_new = m_upd;
-                if(!timebin_active[pp[i].TimeBin]) {
-                    set_eos_pressure_impl(i, pp, cell, eos_tables);
-                }
             }
         }
     }
@@ -442,7 +461,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
             bool can_pay_cr_shock = can_close_cr_shock && cell[i].CRShock.available(All.Ti_Current) > 0.;
 #endif
 
-#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
+#if defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE) && !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             double e_thermal, e_kinetic, e_potential;
             e_potential = grav_acc.norm_sq();
             e_potential = pp[i].Mass * sqrt(e_potential) * (pp[i].Get_Particle_Size() * All.cf_atime);
@@ -667,7 +686,7 @@ void do_the_kick_impl(int i, integertime tstart, integertime tend, integertime t
         {
             do_kick_for_extra_physics_impl(i, tstart, tend, dt_entr, pp, cell);
 
-#if HYDRO_REGULAR_GRID_STATIC
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             if(mode == 0)
             {
                 /* Keep VelPred in sync with post-opening-gravity-kick Vel for

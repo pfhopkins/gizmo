@@ -83,7 +83,7 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(hydro_force)
     GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     GHOST_WRITEBACK_GAS_ADD(dMass)
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     GHOST_WRITEBACK_GAS_ADD_VEC3(dHydroMomentum)
     GHOST_WRITEBACK_GAS_ADD(dHydroEnergy)
 #endif
@@ -271,7 +271,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                     const int j = nl + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     kc[j].dMass = 0;
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                     kc[j].dHydroMomentum = {};
                     kc[j].dHydroEnergy   = 0;
 #endif
@@ -298,7 +298,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                 int j = num_local + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[j].dMass = 0;
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
                 CellP[j].dHydroMomentum = {};
                 CellP[j].dHydroEnergy   = 0;
 #endif
@@ -450,7 +450,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
     CellP[i].DtMass       += out->DtMass;
     CellP[i].dMass        += out->dMass;
     CellP[i].GravWorkTerm += out->GravWorkTerm;
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     CellP[i].dHydroMomentum += out->dHydroMomentum;
     CellP[i].dHydroEnergy   += out->dHydroEnergy;
 #endif
@@ -650,7 +650,7 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
         kc[i].DtMass       += out.DtMass;
         kc[i].dMass        += out.dMass;
         kc[i].GravWorkTerm += out.GravWorkTerm;
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         kc[i].dHydroMomentum += out.dHydroMomentum;
         kc[i].dHydroEnergy   += out.dHydroEnergy;
 #endif
@@ -803,9 +803,9 @@ int hydro_force_preloop_gpu(void)
 #endif
         kc[i].HydroAccel = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        kc[i].DtMass = 0; kc[i].dMass = 0; kc[i].GravWorkTerm = {};
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
-        kc[i].dHydroMomentum = {}; kc[i].dHydroEnergy = 0;
+        kc[i].DtMass = 0; kc[i].GravWorkTerm = {};
+#if !HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+        kc[i].dMass = 0;
 #endif
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
@@ -989,7 +989,7 @@ int hydro_force_final_gpu(void)
         kc[i].DtInternalEnergy_FromConduction /= kp[i].Mass;
 #endif
 #endif
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         /* Conserved Mass/Momentum/Energy updates are applied directly in the
          * closing kick (mode == 1) via dMass/dHydroMomentum/dHydroEnergy;
          * zero primitive hydro rates here so drift/kick only integrate any
@@ -1177,7 +1177,7 @@ int hydro_force_final_gpu(void)
             kc[i].DtMass = 0;
             kc[i].dMass = 0;
             kc[i].GravWorkTerm = {};
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
             kc[i].dHydroMomentum = {};
             kc[i].dHydroEnergy = 0;
 #endif

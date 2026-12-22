@@ -29,7 +29,7 @@ extern struct gas_cell_data
     MyDouble DtMass;                /*!< rate-of-change of particle masses (for drifting) */
     Vec3<MyDouble> GravWorkTerm;    /*!< MFV: sum over faces of the transferred mass flux times the pair separation, per unit cell mass; dot with the gravitational acceleration gives the specific heating rate that repays the potential energy of the exchanged mass */
     Vec3<MyDouble> ParticleVel;     /*!< actual velocity of the mesh-generating points */
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
     Vec3<MyDouble> dHydroMomentum;  /*!< pairwise-antisymmetric conserved momentum exchange (physical units) */
     MyDouble dHydroEnergy;          /*!< pairwise-antisymmetric conserved total energy exchange (physical units) */
 #endif

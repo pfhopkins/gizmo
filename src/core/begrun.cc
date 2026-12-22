@@ -765,6 +765,20 @@ void begrun(void)
        * which of the rest the file asked for and did not get, since they were read and echoed on
        * the way in and would otherwise look as though they had been applied. */
       report_parameters_a_restart_cannot_change(&all);
+
+#ifdef HYDRO_REGULAR_GRID
+      /* Refresh grid spacing, cell volume, and compact kernel radius from the
+       * restored lattice so changing HYDRO_REGULAR_GRID_LIMITER across a binary
+       * restart never leaves a stale RegularGridKernelRadius or P[].KernelRadius. */
+      init_regular_grid_geometry();
+#if HYDRO_REGULAR_GRID_STATIC
+      if(All.RegularGridKernelRadius > 0.0) {
+          for(int i_rg = 0; i_rg < N_gas; i_rg++) {
+              if(P[i_rg].Type == 0) { P[i_rg].KernelRadius = (MyFloat)All.RegularGridKernelRadius; }
+          }
+      }
+#endif
+#endif
     }
 
 #ifdef GALSF_EFFECTIVE_EQS

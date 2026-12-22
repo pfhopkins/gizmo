@@ -727,7 +727,7 @@ void init(void)
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         CellP[i].dHydroMomentum = {};
         CellP[i].dHydroEnergy = 0;
 #endif
@@ -1317,7 +1317,7 @@ void init(void)
         CellP[i].DtMass = 0;
         CellP[i].MassTrue = P[i].Mass;
         CellP[i].GravWorkTerm = {};
-#if defined(HYDRO_REGULAR_GRID) && (HYDRO_FIX_MESH_MOTION == 0)
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
         CellP[i].dHydroMomentum = {};
         CellP[i].dHydroEnergy = 0;
 #endif
@@ -1595,25 +1595,46 @@ void init_regular_grid_geometry(void)
 
     const double box_len[3] = {boxSize_X, boxSize_Y, boxSize_Z}; /* BOX_LONG_* apply with and without periodic boundaries */
 
+    double cmin_loc_all[3] = { MAX_REAL_NUMBER,  MAX_REAL_NUMBER,  MAX_REAL_NUMBER};
+    double cmax_loc_all[3] = {-MAX_REAL_NUMBER, -MAX_REAL_NUMBER, -MAX_REAL_NUMBER};
+    for(int i = 0; i < N_gas; ++i) {
+        if(P[i].Type == 0 && P[i].Mass > 0) {
+            for(int d = 0; d < NUMDIMS; ++d) {
+                const double x = (double)P[i].Pos[d];
+                if(x < cmin_loc_all[d]) { cmin_loc_all[d] = x; }
+                if(x > cmax_loc_all[d]) { cmax_loc_all[d] = x; }
+            }
+        }
+    }
+    double cmin_all[3] = {0.0, 0.0, 0.0}, cmax_all[3] = {0.0, 0.0, 0.0};
+    MPI_Allreduce(cmin_loc_all, cmin_all, 3, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(cmax_loc_all, cmax_all, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    double axis_span[3] = {1.0, 1.0, 1.0};
     for(int d = 0; d < NUMDIMS; ++d) {
-        double cmin_loc =  MAX_REAL_NUMBER;
-        double cmax_loc = -MAX_REAL_NUMBER;
+        axis_span[d] = (box_len[d] > 0.0) ? DMAX(box_len[d], cmax_all[d] - cmin_all[d])
+                                          : DMAX(1.0e-30, cmax_all[d] - cmin_all[d]);
+    }
+
+    for(int d = 0; d < NUMDIMS; ++d) {
+        const double cmin = cmin_all[d];
+        const double cmax = cmax_all[d];
+        const double span = axis_span[d];
+        /* Keep plane-deduplication tolerance comfortably above single-precision
+         * float ULP (FLT_EPSILON * coordinate scale) while remaining << expected
+         * cell spacing dx_est so single-precision ICs never split a grid plane. */
+        const double coord_scale = DMAX(span, DMAX(fabs(cmin), fabs(cmax)));
+        const double dx_est = span / pow((double)DMAX(1LL, (long long)All.TotN_gas), 1.0 / (double)NUMDIMS);
+        const double float_ulp = 1.1920929e-7 * coord_scale;
+        const double tol = DMIN(0.1 * dx_est, DMAX(16.0 * float_ulp, 1.0e-4 * dx_est));
+
         std::vector<double> coords;
         coords.reserve((size_t)N_gas);
         for(int i = 0; i < N_gas; ++i) {
             if(P[i].Type == 0 && P[i].Mass > 0) {
-                const double x = (double)P[i].Pos[d];
-                coords.push_back(x);
-                if(x < cmin_loc) { cmin_loc = x; }
-                if(x > cmax_loc) { cmax_loc = x; }
+                coords.push_back((double)P[i].Pos[d]);
             }
         }
-        double cmin = cmin_loc, cmax = cmax_loc;
-        MPI_Allreduce(&cmin_loc, &cmin, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(&cmax_loc, &cmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        const double span = (box_len[d] > 0.0) ? DMAX(box_len[d], cmax - cmin) : DMAX(1.0e-30, cmax - cmin);
-        const double tol = 1.0e-6 * (span / cbrt((double)DMAX(1LL, (long long)All.TotN_gas)));
-
         std::sort(coords.begin(), coords.end());
         std::vector<double> uniq_loc;
         for(double x : coords) {
@@ -1625,9 +1646,9 @@ void init_regular_grid_geometry(void)
         int n_loc = (int)uniq_loc.size();
         std::vector<int> counts(NTask, 0), displs(NTask, 0);
         MPI_Allgather(&n_loc, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-        int total_gather = 0;
+        long long total_gather = 0;
         for(int r = 0; r < NTask; ++r) {
-            displs[r] = total_gather;
+            if(total_gather <= 2000000) { displs[r] = (int)total_gather; }
             total_gather += counts[r];
         }
 
@@ -1656,9 +1677,32 @@ void init_regular_grid_geometry(void)
             }
         }
         if(!(dx_d > 0.0)) {
+            /* Large-grid (>2M gathered planes) fallback without any cubic-cell
+             * assumption: reduce the minimum positive consecutive plane spacing
+             * along axis d across all ranks in O(1) MPI communication. */
+            double min_gap_loc = MAX_REAL_NUMBER;
+            for(size_t k = 1; k < uniq_loc.size(); ++k) {
+                const double gap = uniq_loc[k] - uniq_loc[k - 1];
+                if(gap > tol && gap < min_gap_loc) { min_gap_loc = gap; }
+            }
+            double min_gap_glob = MAX_REAL_NUMBER;
+            MPI_Allreduce(&min_gap_loc, &min_gap_glob, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+            if(min_gap_glob < 0.5 * MAX_REAL_NUMBER && min_gap_glob > tol) {
+#ifdef BOX_PERIODIC
+                if(box_len[d] > 0.0) {
+                    const long long n_est = llround(box_len[d] / min_gap_glob);
+                    if(n_est >= 2 && fabs(box_len[d] / (double)n_est - min_gap_glob) < 0.05 * min_gap_glob) {
+                        dx_d = box_len[d] / (double)n_est;
+                    }
+                }
+#endif
+                if(!(dx_d > 0.0)) { dx_d = min_gap_glob; }
+            }
+        }
+        if(!(dx_d > 0.0)) {
             double vol_est = 1.0;
             for(int k = 0; k < NUMDIMS; ++k) {
-                vol_est *= (box_len[k] > 0.0) ? box_len[k] : DMAX(1.0, cmax - cmin);
+                vol_est *= axis_span[k];
             }
             dx_d = pow(vol_est / (double)All.TotN_gas, 1.0 / (double)NUMDIMS);
         }
@@ -1675,10 +1719,11 @@ void init_regular_grid_geometry(void)
     gizmo_gpu_sync_all();
 
     if(ThisTask == 0) {
-        printf("HYDRO_REGULAR_GRID initialized: dx=(%g, %g, %g), V_cell=%g, h_compact=%g (limiter=%d, static=%d)\n",
+        printf("HYDRO_REGULAR_GRID initialized: dx=(%g, %g, %g), V_cell=%g, h_compact=%g (limiter=%d, static=%d, conserved=%d)\n",
                All.RegularGridDx[0], All.RegularGridDx[1], All.RegularGridDx[2],
                All.RegularGridCellVol, All.RegularGridKernelRadius,
-               (int)HYDRO_REGULAR_GRID_LIMITER, (int)HYDRO_REGULAR_GRID_STATIC);
+               (int)HYDRO_REGULAR_GRID_LIMITER, (int)HYDRO_REGULAR_GRID_STATIC,
+               (int)HYDRO_REGULAR_GRID_CONSERVED_UPDATE);
     }
 }
 #endif

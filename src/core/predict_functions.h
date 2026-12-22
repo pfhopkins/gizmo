@@ -71,23 +71,19 @@ double calculate_face_area_for_cartesian_mesh(const Vec3<double>& dp, double rin
     return area;
 #endif
 #else
-    (void)rinv;
-    Face_Area_Vec = {};
+    Face_Area_Vec = {}; double Face_Area_Norm;
 #if (NUMDIMS==1)
-    Face_Area_Vec[0] = (dp[0] >= 0) ? 1. : -1.;
-    return 1.;
+    Face_Area_Norm = 1; Face_Area_Vec[0] = Face_Area_Norm * dp[0]/fabs(dp[0]);
 #elif (NUMDIMS==2)
-    int kdir = (fabs(dp[0]) > fabs(dp[1])) ? 0 : 1, kperp = (kdir == 0) ? 1 : 0;
-    double area = DMAX(0., l_side - fabs(dp[kperp])) * All.cf_atime;
-    Face_Area_Vec[kdir] = area * ((dp[kdir] >= 0) ? 1. : -1.);
-    return area;
+    if(fabs(dp[0]) > fabs(dp[1])) {Face_Area_Vec[0] = Face_Area_Norm = DMAX(0.,l_side-fabs(dp[1])) * dp[0]/fabs(dp[0]) * All.cf_atime;} else {Face_Area_Vec[1] = Face_Area_Norm = DMAX(0.,l_side-fabs(dp[0])) * dp[1]/fabs(dp[1]) * All.cf_atime;}
 #else
-    double dp_abs[3] = {fabs(dp[0]), fabs(dp[1]), fabs(dp[2])};
-    int kdir = 0; if(dp_abs[1] > dp_abs[kdir]) {kdir = 1;} if(dp_abs[2] > dp_abs[kdir]) {kdir = 2;}
-    double area = 1.; for(int k=0; k<3; k++) {if(k != kdir) {area *= DMAX(0., l_side - dp_abs[k]) * All.cf_atime;}}
-    Face_Area_Vec[kdir] = area * ((dp[kdir] >= 0) ? 1. : -1.);
-    return area;
+    Vec3<double> dp_abs = {fabs(dp[0]), fabs(dp[1]), fabs(dp[2])};
+    int kdir;
+    if((dp_abs[0]>=dp_abs[1])&&(dp_abs[0]>=dp_abs[2])) {kdir=0;} else if ((dp_abs[1]>=dp_abs[0])&&(dp_abs[1]>=dp_abs[2])) {kdir=1;} else {kdir=2;}
+    Face_Area_Norm=1; for(int k=0;k<3;k++) {if(k!=kdir) {Face_Area_Norm *= DMAX(0.,l_side-dp_abs[k]) * All.cf_atime*All.cf_atime;}}
+    Face_Area_Vec[kdir] = Face_Area_Norm * dp[kdir]/fabs(dp[kdir]);
 #endif
+    return fabs(Face_Area_Norm);
 #endif
 }
 #endif

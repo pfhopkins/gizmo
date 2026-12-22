@@ -407,24 +407,9 @@ void hydro_core_meshless_compute_pair(
                                   (double)VelPred_j[1] * inv_a,
                                   (double)VelPred_j[2] * inv_a};
         W_j_rg.P   = Pressure_j * a3inv;
-
-#ifndef SELFGRAVITY_OFF
-        if(half_dt_pair > 0.0) {
-            Vec3<double> gi_phys{(double)local.GravAccel[0] * a2inv,
-                                 (double)local.GravAccel[1] * a2inv,
-                                 (double)local.GravAccel[2] * a2inv};
-            Vec3<double> gj_phys{(double)P[j].GravAccel[0] * a2inv,
-                                 (double)P[j].GravAccel[1] * a2inv,
-                                 (double)P[j].GravAccel[2] * a2inv};
-#ifdef PMGRID
-            gj_phys += Vec3<double>{(double)P[j].GravPM[0] * a2inv,
-                                    (double)P[j].GravPM[1] * a2inv,
-                                    (double)P[j].GravPM[2] * a2inv};
-#endif
-            W_i_rg.v += half_dt_pair * gi_phys;
-            W_j_rg.v += half_dt_pair * gj_phys;
-        }
-#endif
+        /* Strang-split gravity (G(dt/2) o H(dt) o G(dt/2)): local.Vel and VelPred_j
+         * already carry the opening half-step gravity kick from do_first_halfstep_kick
+         * (including PMGRID), so the MUSCL-Hancock predictor advances pure hydro only. */
 
         const Vec3<double> grho_i{(double)local.Gradients.Density[0] * g_fac,
                                   (double)local.Gradients.Density[1] * g_fac,
@@ -549,11 +534,11 @@ void hydro_core_meshless_compute_pair(
     volatile int gas_solid_interface = (solid_i != solid_j) && (solid_material_of(solid_i ? local.CompositionType : CellP[j].CompositionType).ShearModulus > 0); /* volatile: a runtime gate in device code */
     if(gas_solid_interface) {scalar_recon_mode = 0;}
 #endif
-#if HYDRO_REGULAR_GRID_STATIC && !HYDRO_REGULAR_GRID_LUNA_RIEMANN
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !HYDRO_REGULAR_GRID_LUNA_RIEMANN
     {
-        /* Fixed regular grid with MHD / general EOS: linear midpoint MUSCL
-         * reconstruction (with half-step primitive predictor when ideal gamma is
-         * valid) without reconstruct_face_states's pairwise Qmed clipping. */
+        /* Fixed regular grid with non-ideal EOS / KT solver (non-MHD, non-GR):
+         * linear midpoint MUSCL reconstruction with half-step primitive predictor,
+         * without reconstruct_face_states's pairwise Qmed clipping. */
         const double dt_j_p = get_particle_timestep_in_physical(j, P);
         double dt_pair = local.dt_hydrostep_i;
         if(dt_j_p > 0.0 && (dt_pair <= 0.0 || dt_j_p < dt_pair)) { dt_pair = dt_j_p; }
@@ -653,7 +638,7 @@ void hydro_core_meshless_compute_pair(
                                 distance_from_i, distance_from_j, &Riemann_vec.L.v[k], &Riemann_vec.R.v[k], recon_mode);
 #endif
     }
-#endif /* HYDRO_REGULAR_GRID_STATIC && !HYDRO_REGULAR_GRID_LUNA_RIEMANN */
+#endif /* HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !HYDRO_REGULAR_GRID_LUNA_RIEMANN */
 #ifdef GENERAL_RELATIVITY
     Riemann_vec.v_frame = v_frame;
 #endif
