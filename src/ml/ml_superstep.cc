@@ -1195,7 +1195,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     const int n_alloc = std::max(1, n_other_local);
     Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st("ml_ss_anc_st", n_alloc);
     Kokkos::View<double *[6], Kokkos::DefaultExecutionSpace> d_st_nxt("ml_ss_anc_st_nxt", n_alloc);
-    Kokkos::View<double[9],   Kokkos::DefaultExecutionSpace> d_seg_sum("ml_ss_anc_seg_sum");
+    Kokkos::View<double[10],  Kokkos::DefaultExecutionSpace> d_seg_sum("ml_ss_anc_seg_sum");
     Kokkos::View<int[1],      Kokkos::DefaultExecutionSpace> d_bad("ml_ss_anc_kdk_bad");
     auto h_seg_sum = Kokkos::create_mirror_view(d_seg_sum);
     auto h_bad     = Kokkos::create_mirror_view(d_bad);
@@ -1238,6 +1238,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
         }
         bool seg_conv = false;
         double g_bh_b[3] = {0.0, 0.0, 0.0};
+        double work_seg_fine = 0.0;
 
         for(int it = 0; it < n_iters; it++) {
             Kokkos::deep_copy(exec, d_seg_sum, 0.0);
@@ -1282,6 +1283,10 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                         } else {
                             ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rbc[0], r1[1]-rbc[1], r1[2]-rbc[2], phi_t, a);
                         }
+                        const double dx0 = r1[0]-rbc[0], dy0 = r1[1]-rbc[1], dz0 = r1[2]-rbc[2];
+                        const double df0 = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx0*dx0+dy0*dy0+dz0*dz0, hij);
+                        double gk_c[3] = {dx0*df0, dy0*df0, dz0*df0};
+                        double wk_seg = 0.0;
                         const double eps_k = is_g ? sp_gas.eps_c : sp_grav.eps_c;
                         double t_cur = 0.0;
                         int n_sub = 0;
@@ -1299,6 +1304,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                             if(h > h_seg - t_cur) {h = h_seg - t_cur;}
                             if(!(h > 0.0) || !isfinite(h)) {ok_k = false; break;}
                             const double hh = 0.5 * h;
+                            const double rbc_prev[3] = {rbc[0], rbc[1], rbc[2]};
                             v1[0] += hh * a[0]; v1[1] += hh * a[1]; v1[2] += hh * a[2];
                             r1[0] += h  * v1[0]; r1[1] += h  * v1[1]; r1[2] += h  * v1[2];
                             t_cur += h;
@@ -1309,6 +1315,13 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                                 ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rbc[0], r1[1]-rbc[1], r1[2]-rbc[2], phi_t, a);
                             }
                             v1[0] += hh * a[0]; v1[1] += hh * a[1]; v1[2] += hh * a[2];
+                            const double dxn = r1[0]-rbc[0], dyn = r1[1]-rbc[1], dzn = r1[2]-rbc[2];
+                            const double dfn = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dxn*dxn+dyn*dyn+dzn*dzn, hij);
+                            const double gk_n[3] = {dxn*dfn, dyn*dfn, dzn*dfn};
+                            wk_seg += 0.5 * ((gk_c[0]+gk_n[0])*(rbc[0]-rbc_prev[0]) +
+                                             (gk_c[1]+gk_n[1])*(rbc[1]-rbc_prev[1]) +
+                                             (gk_c[2]+gk_n[2])*(rbc[2]-rbc_prev[2]));
+                            gk_c[0] = gk_n[0]; gk_c[1] = gk_n[1]; gk_c[2] = gk_n[2];
                             n_sub++;
                         }
                         if(!ok_k || t_cur < h_seg * (1.0 - 1.0e-12) || !isfinite(r1[0]) || !isfinite(v1[0])) {
@@ -1321,11 +1334,10 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                             Kokkos::atomic_add(&d_seg_sum(d),     mk * (r1[d] - r_a[d] - v_a[d] * h_seg));
                             Kokkos::atomic_add(&d_seg_sum(3 + d), mk * (v1[d] - v_a[d]));
                         }
-                        const double dx = r1[0] - rb0, dy = r1[1] - rb1, dz = r1[2] - rb2;
-                        const double df = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
-                        Kokkos::atomic_add(&d_seg_sum(6), dx * df);
-                        Kokkos::atomic_add(&d_seg_sum(7), dy * df);
-                        Kokkos::atomic_add(&d_seg_sum(8), dz * df);
+                        Kokkos::atomic_add(&d_seg_sum(6), gk_c[0]);
+                        Kokkos::atomic_add(&d_seg_sum(7), gk_c[1]);
+                        Kokkos::atomic_add(&d_seg_sum(8), gk_c[2]);
+                        Kokkos::atomic_add(&d_seg_sum(9), wk_seg);
                     });
             }
             Kokkos::deep_copy(exec, h_seg_sum, d_seg_sum);
@@ -1336,15 +1348,15 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
             MPI_Allreduce(&loc_bad, &glob_bad, 1, MPI_INT, MPI_SUM, comm);
             if(glob_bad > 0) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
 
-            double loc9[9], glob9[9];
-            for(int c9 = 0; c9 < 9; c9++) {loc9[c9] = h_seg_sum(c9);}
-            MPI_Allreduce(loc9, glob9, 9, MPI_DOUBLE, MPI_SUM, comm);
+            double loc10[10], glob10[10];
+            for(int c10 = 0; c10 < 10; c10++) {loc10[c10] = h_seg_sum(c10);}
+            MPI_Allreduce(loc10, glob10, 10, MPI_DOUBLE, MPI_SUM, comm);
 
             double rb_new[3], vb_new[3], dr2 = 0.0, dv2 = 0.0;
             for(int d = 0; d < 3; d++) {
-                rb_new[d] = rb_a[d] + vb_a[d] * h_seg - glob9[d] / m_bh;
-                vb_new[d] = vb_a[d]                   - glob9[3 + d] / m_bh;
-                g_bh_b[d] = glob9[6 + d];
+                rb_new[d] = rb_a[d] + vb_a[d] * h_seg - glob10[d] / m_bh;
+                vb_new[d] = vb_a[d]                   - glob10[3 + d] / m_bh;
+                g_bh_b[d] = glob10[6 + d];
                 if(!std::isfinite(rb_new[d]) || !std::isfinite(vb_new[d]) || !std::isfinite(g_bh_b[d])) {
                     traj_out.active = 0; traj_out.work_valid = 0;
                     return false;
@@ -1355,6 +1367,7 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
                 rb_b[d] = rb_new[d];
                 vb_b[d] = vb_new[d];
             }
+            work_seg_fine = glob10[9];
             if(sqrt(dr2) / r_ref < 1.0e-6 && sqrt(dv2) / v_ref < 1.0e-6) {
                 seg_conv = true;
                 break;
@@ -1366,9 +1379,9 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
             return false;
         }
         std::swap(d_st, d_st_nxt);
+        work_tot += work_seg_fine;
         double dp2 = 0.0;
         for(int d = 0; d < 3; d++) {
-            work_tot += 0.5 * (g_bh_a[d] + g_bh_b[d]) * (rb_b[d] - rb_a[d]);
             traj_out.r[seg + 1][d] = rb_b[d];
             traj_out.v[seg + 1][d] = vb_b[d];
             const double dpd = rb_b[d] - r0_bh[d];
@@ -3622,7 +3635,7 @@ static void ml_ss_launch_neural_anchor_knots_kernel(
                 double q[3] = {r0[0], r0[1], r0[2]}, v[3] = {v0[0], v0[1], v0[2]};
                 for(int seg = 0; seg < NSEG; seg++) {
                     double qn[3], vn[3];
-                    if(!ml_ss_rk4_learned_3d_dev(sp, sh, q, v, dt_seg, 24, qn, vn)) {
+                    if(!ml_ss_rk4_learned_3d_dev(sp, sh, q, v, dt_seg, 2000, qn, vn)) {
                         Kokkos::atomic_add(&d_need_kdk(0), 1);
                         return;
                     }
