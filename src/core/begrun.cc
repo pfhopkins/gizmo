@@ -188,6 +188,7 @@ void begrun(void)
   InitCool();
 #ifdef SGCHEM_ACTS_ON_GAS
   sgchem_init();
+  if(gizmo_poll_controlled_stop()) {return;} /* missing tables or a comoving run stop here, before any cell is solved */
 #elif defined(SGCHEM)
   if(ThisTask == 0) {printf("SGCHEM: chemistry network %d is compiled in but does not act yet: gas cools with the default network\n", CHEMISTRYNETWORK);}
 #endif
