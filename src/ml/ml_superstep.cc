@@ -101,6 +101,12 @@ struct MlSsPot3dShells
     int           gas_disk_vert = 0;
     double        disk_axis[3]  = {0.0, 0.0, 1.0};
     double        disk_kz       = 1.0;
+    /* Log-radial background thermal scale u_bg(r) = exp(u_bg_c0 + u_bg_slope * log(r)) recorded
+     * at the exact snapshot where Phi_eff_gas was fitted so dPhi_hydro / (gamma * u_bg(r)) always
+     * matches the dimensionless compression (gamma - 1) d(ln rho) of the fitted enthalpy field! */
+    int           u_bg_valid    = 0;
+    double        u_bg_c0       = 0.0;
+    double        u_bg_slope    = 0.0;
 };
 
 KOKKOS_INLINE_FUNCTION
@@ -1802,6 +1808,33 @@ static double ml_ss_eval_hydro_enthalpy_dev(
     return isfinite(dh) ? dh : 0.0;
 }
 
+/* Evaluate the matched background thermal scale u_bg(r) of the fitted Phi_eff_gas field so
+ * dln_pdv = dPhi_hydro / (gamma * u_ref_pdv) stays invariant even after radiative cooling lowers u! */
+KOKKOS_INLINE_FUNCTION
+static double ml_ss_eval_u_ref_pdv_dev(
+    const MlSsPot3dShells &sh_eff, double qx, double qy, double qz,
+    double u_cur, int beta_on, double beta_v, double u_irr)
+{
+    double u_ref = (beta_on && beta_v > 0.0 && u_irr > u_cur) ? u_irr : u_cur;
+    if(sh_eff.u_bg_valid) {
+        double r2 = qx*qx + qy*qy + qz*qz;
+        if(sh_eff.gas_disk_vert) {
+            const double zc = qx*sh_eff.disk_axis[0] + qy*sh_eff.disk_axis[1] + qz*sh_eff.disk_axis[2];
+            const double Rx = qx - zc*sh_eff.disk_axis[0];
+            const double Ry = qy - zc*sh_eff.disk_axis[1];
+            const double Rz = qz - zc*sh_eff.disk_axis[2];
+            r2 = Rx*Rx + Ry*Ry + Rz*Rz;
+        }
+        const double r_ev = sqrt(r2 > 1.0e-24 ? r2 : 1.0e-24);
+        double lp = sh_eff.u_bg_c0 + sh_eff.u_bg_slope * log(r_ev);
+        if(lp >  30.0) {lp =  30.0;}
+        if(lp < -30.0) {lp = -30.0;}
+        const double u_bg = exp(lp);
+        if(isfinite(u_bg) && u_bg > u_ref) {u_ref = u_bg;}
+    }
+    return (u_ref > 1.0e-30) ? u_ref : 1.0e-30;
+}
+
 /* Single-interval positivity-preserving 2nd-order Strang-split ideal-gas thermo substep:
  * Integrates du/dt = (lam_h + (1/(gamma*u_ref))*dh_baro/dt)*u - (u - u_irr)/t_cool so pressure
  * dilatation -(gamma-1)*u*(div v) scales physically with instantaneous u(t), staying strictly
@@ -2379,7 +2412,8 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             double h_prev_th = ml_ss_eval_hydro_enthalpy_dev(
                 sp_eff, sh_eff, sp_grav, sh_grav, r0[0]-rb0[0], r0[1]-rb0[1], r0[2]-rb0[2]);
             double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
-            const double u_ref_pdv = (beta_on && beta_v > 0.0 && u_irr > u_cur) ? u_irr : u_cur;
+            const double u_ref_pdv = ml_ss_eval_u_ref_pdv_dev(
+                sh_eff, r0[0]-rb0[0], r0[1]-rb0[1], r0[2]-rb0[2], u_cur, beta_on, beta_v, u_irr);
             double du_cool_tot = 0.0;
             double phi_tmp = phi0;
             double t_cur = 0.0;
@@ -2983,7 +3017,8 @@ static bool ml_ss_eval_neural_gas_one_dev(
         double h_prev_th = ml_ss_eval_hydro_enthalpy_dev(
             sp_eff, sh_eff, sp_grav, sh_grav, r0[0], r0[1], r0[2]);
         double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc = 0.0, t_cur = 0.0, ptmp = phi0_l;
-        const double u_ref_pdv = (beta_on && beta_v > 0.0 && u_irr > u_cur) ? u_irr : u_cur;
+        const double u_ref_pdv = ml_ss_eval_u_ref_pdv_dev(
+            sh_eff, r0[0], r0[1], r0[2], u_cur, beta_on, beta_v, u_irr);
         int st = 0;
         while(t_cur < dt_w && st < 500000) {
             const double amag = sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
@@ -3337,7 +3372,8 @@ static bool ml_ss_eval_neural_gas_one_dev(
             return kdk_fallback();
         }
         double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc_tot = 0.0;
-        const double u_ref_pdv = (beta_on && beta_v > 0.0 && u_irr > u_cur) ? u_irr : u_cur;
+        const double u_ref_pdv = ml_ss_eval_u_ref_pdv_dev(
+            sh_eff, r0[0], r0[1], r0[2], u_cur, beta_on, beta_v, u_irr);
         if(!ml_ss_cycle_decomposed_betacool_pdv_dev(
                 dt_w, om_r_d, lam_h, u0_raw, u_ref_pdv, u_irr, u_min, beta_on, beta_v,
                 eval_state_disk_at, u_cur, duc_tot)) {
@@ -3441,7 +3477,8 @@ static bool ml_ss_eval_neural_gas_one_dev(
         };
         double u_next_sub = u_cur, duc_sub = 0.0;
         const double u0_fl = (u0_raw > u_min) ? u0_raw : u_min;
-        const double u_ref_pdv_3d = (beta_on && beta_v > 0.0 && u_irr > u0_fl) ? u_irr : u0_fl;
+        const double u_ref_pdv_3d = ml_ss_eval_u_ref_pdv_dev(
+            sh_eff, r0[0], r0[1], r0[2], u0_fl, beta_on, beta_v, u_irr);
         if(!ml_ss_cycle_decomposed_betacool_pdv_dev(
                 h_sub, om_r_sub, lam_h, u_cur, u_ref_pdv_3d, u_irr, u_min, beta_on, beta_v,
                 eval_state_3d, u_next_sub, duc_sub)) {
@@ -5342,9 +5379,12 @@ static bool ss_eval_gas_thermo_step(const MlSsLiveCtx *c, const MlSsPot3dShells 
     const double beta_v = 0.0;
     const double u_irr  = 0.0;
 #endif
+    const double u_ref_s = ml_ss_eval_u_ref_pdv_dev(
+        sh_gas_s, r0_rel[0], r0_rel[1], r0_rel[2],
+        std::max(u0_raw, (double)All.MinEgySpec), beta_on ? 1 : 0, beta_v, u_irr);
     return ml_ss_mp::strang_betacool_integrate(
         u0_raw, dt, lam_hydro, r_arr, a_arr, N_COOL, beta_on, beta_v, u_irr,
-        (double)All.MinEgySpec, u1_out, du_cool_out, 0.0, du_pdv_arr);
+        (double)All.MinEgySpec, u1_out, du_cool_out, 0.0, du_pdv_arr, u_ref_s);
 }
 
 static void ss_clear_modeb_mask(MlSsLiveCtx *c)
@@ -7168,8 +7208,10 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
         g_ss_ctx.gas_pot_valid = 0;
         return false;
     }
-    /* Compute relative baroclinic residual RMS AND core thermal energy U_fit over core gas cells! */
-    double loc_err_sum[3] = {0.0, 0.0, 0.0}, glob_err_sum[3] = {0.0, 0.0, 0.0};
+    /* Compute relative baroclinic residual RMS AND log-radial background thermal scale u_bg(r)
+     * at this exact fitting snapshot so dPhi_hydro/(gamma*u_bg(r)) stays invariant across windows! */
+    double loc_err_sum[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    double glob_err_sum[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     MlSsPot3dShells sh_g = mp_g;
     sh_g.nn_nonzero = 0;
     sh_g.any_nonzero = sh_g.mp_has_quad;
@@ -7178,7 +7220,21 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
         const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
         const double r2 = dx*dx + dy*dy + dz*dz;
         if(r2 <= 1.0e-10 || r2 > r_cut * r_cut) {continue;}
-        loc_err_sum[2] += (double)P[i].Mass * std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+        const double ui = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+        loc_err_sum[2] += (double)P[i].Mass * ui;
+        double rv2 = r2;
+        if(mp_g.gas_disk_vert) {
+            const double zc = dx*mp_g.disk_axis[0] + dy*mp_g.disk_axis[1] + dz*mp_g.disk_axis[2];
+            const double Rx = dx - zc*mp_g.disk_axis[0], Ry = dy - zc*mp_g.disk_axis[1], Rz = dz - zc*mp_g.disk_axis[2];
+            rv2 = Rx*Rx + Ry*Ry + Rz*Rz;
+        }
+        if(rv2 > 1.0e-12 && ui > 1.0e-30 && std::isfinite(ui)) {
+            const double lr = 0.5 * log(rv2), lu = log(ui);
+            loc_err_sum[3] += 1.0;
+            loc_err_sum[4] += lr;
+            loc_err_sum[5] += lr * lr;
+            loc_err_sum[6] += lu;
+        }
         const double ax = (double)P[i].GravAccel[0] + (double)CellP[i].HydroAccel[0] - a_ctr[0];
         const double ay = (double)P[i].GravAccel[1] + (double)CellP[i].HydroAccel[1] - a_ctr[1];
         const double az = (double)P[i].GravAccel[2] + (double)CellP[i].HydroAccel[2] - a_ctr[2];
@@ -7190,7 +7246,7 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
         loc_err_sum[0] += (ex*ex + ey*ey + ez*ez) / a2;
         loc_err_sum[1] += 1.0;
     }
-    MPI_Allreduce(loc_err_sum, glob_err_sum, 3, MPI_DOUBLE, MPI_SUM, comm);
+    MPI_Allreduce(loc_err_sum, glob_err_sum, 7, MPI_DOUBLE, MPI_SUM, comm);
     const double baro_rms = (glob_err_sum[1] > 0.0) ? sqrt(glob_err_sum[0] / glob_err_sum[1]) : 1.0;
     g_ss_ctx.gas_baroclinic_rms = baro_rms;
     if(!(baro_rms <= 0.15) || !std::isfinite(baro_rms)) {
@@ -7201,29 +7257,43 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
         }
         return false;
     }
+    /* Complete 2-parameter log-radial OLS fit log(u_bg(r)) = c0 + slope * log(r) */
+    if(glob_err_sum[3] >= 8.0) {
+        const double n_u  = glob_err_sum[3];
+        const double mx   = glob_err_sum[4] / n_u;
+        const double my   = glob_err_sum[6] / n_u;
+        const double sxx  = glob_err_sum[5] - n_u * mx * mx;
+        double loc_xy = 0.0, glob_xy = 0.0;
+        for(int i = 0; i < NumPart; i++) {
+            if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
+            const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
+            const double r2 = dx*dx + dy*dy + dz*dz;
+            if(r2 <= 1.0e-10 || r2 > r_cut * r_cut) {continue;}
+            const double ui = std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
+            double rv2 = r2;
+            if(mp_g.gas_disk_vert) {
+                const double zc = dx*mp_g.disk_axis[0] + dy*mp_g.disk_axis[1] + dz*mp_g.disk_axis[2];
+                const double Rx = dx - zc*mp_g.disk_axis[0], Ry = dy - zc*mp_g.disk_axis[1], Rz = dz - zc*mp_g.disk_axis[2];
+                rv2 = Rx*Rx + Ry*Ry + Rz*Rz;
+            }
+            if(rv2 > 1.0e-12 && ui > 1.0e-30 && std::isfinite(ui)) {
+                loc_xy += (0.5 * log(rv2) - mx) * (log(ui) - my);
+            }
+        }
+        MPI_Allreduce(&loc_xy, &glob_xy, 1, MPI_DOUBLE, MPI_SUM, comm);
+        const double slope = (sxx > 1.0e-8) ? std::max(-4.0, std::min(4.0, glob_xy / sxx)) : 0.0;
+        const double c0    = my - slope * mx;
+        if(std::isfinite(c0) && std::isfinite(slope)) {
+            mp_g.u_bg_valid = 1;
+            mp_g.u_bg_c0    = c0;
+            mp_g.u_bg_slope = slope;
+        }
+    }
     g_ss_ctx.mp_gas_state  = mp_g;
     g_ss_ctx.open_gas_sp   = sp_g;
     g_ss_ctx.gas_pot_fit_U = glob_err_sum[2];
     g_ss_ctx.gas_pot_valid = 1;
     return true;
-}
-
-/* Refresh gas effective potential Phi_eff_gas whenever radiative cooling/heating shifts core thermal
- * energy U by > 25% since the last fit so Phi_hydro never lags behind a cooled disk's pressure! */
-static bool ss_gas_pot_needs_refresh(MPI_Comm comm, const double ctr[3], double r_cut)
-{
-    if(!g_ss_ctx.gas_pot_valid || !(g_ss_ctx.gas_pot_fit_U > 0.0)) {return true;}
-    double loc_u = 0.0, glob_u = 0.0;
-    for(int i = 0; i < NumPart; i++) {
-        if(P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
-        const double dx = P[i].Pos[0] - ctr[0], dy = P[i].Pos[1] - ctr[1], dz = P[i].Pos[2] - ctr[2];
-        const double r2 = dx*dx + dy*dy + dz*dz;
-        if(r2 <= 1.0e-10 || r2 > r_cut * r_cut) {continue;}
-        loc_u += (double)P[i].Mass * std::max((double)All.MinEgySpec, (double)CellP[i].InternalEnergy);
-    }
-    MPI_Allreduce(&loc_u, &glob_u, 1, MPI_DOUBLE, MPI_SUM, comm);
-    const double u_scale = std::max(g_ss_ctx.gas_pot_fit_U, glob_u);
-    return (u_scale > 1.0e-30) && (fabs(glob_u - g_ss_ctx.gas_pot_fit_U) > 0.25 * u_scale);
 }
 
 /* Stage 4.1: Train Engine 1 `ss_mp_thermo_3d` (slot 0) on live gas cells' d(ln u)/dt_hydro! */
@@ -7328,14 +7398,10 @@ static bool ensure_classical_field_published(MPI_Comm comm, uint64_t topo_epoch)
     const double *ctr_fit = (g_ss_ctx.pot_kind == 0 && g_ss_ctx.has_anchor_bh)
                           ? g_ss_ctx.open_anchor_pos0 : g_ss_ctx.open_x_com;
     if(g_ss_ctx.cls_published) {
-        if(g_ss_ctx.has_gas_core && g_ss_ctx.pot_kind == 0 &&
-           ss_gas_pot_needs_refresh(comm, ctr_fit, g_ss_ctx.open_r_cut)) {
-            g_ss_ctx.gas_pot_valid = 0;
-        }
         if(!g_ss_ctx.has_gas_core || (g_ss_ctx.cls_has_gas_published && g_ss_ctx.gas_pot_valid)) {
             return true;
         }
-        /* Previously published collisionless bundle or cooled/heated gas: fit live Phi_eff_gas or veto! */
+        /* Previously published collisionless bundle now admitting gas: fit Phi_eff_gas or veto (P0-4)! */
         if(g_ss_ctx.pot_kind != 0) {return false;}
         if(!fit_live_gas_effective_potential(comm, ctr_fit, g_ss_ctx.open_a_com, g_ss_ctx.open_r_cut)) {
             return false;
@@ -7425,16 +7491,10 @@ static bool train_and_publish_neural_bundle(MPI_Comm comm, uint64_t topo_epoch,
                                             Kokkos::DefaultExecutionSpace *fg_exec)
 {
     if(g_ss_ctx.nn_published) {
-        if(g_ss_ctx.has_gas_core && g_ss_ctx.pot_kind == 0) {
-            const double *ctr_ck = g_ss_ctx.has_anchor_bh ? g_ss_ctx.open_anchor_pos0 : g_ss_ctx.open_x_com;
-            if(ss_gas_pot_needs_refresh(comm, ctr_ck, g_ss_ctx.open_r_cut)) {
-                g_ss_ctx.gas_pot_valid = 0;
-            }
-        }
         if(!g_ss_ctx.has_gas_core || (g_ss_ctx.nn_has_gas_published && g_ss_ctx.gas_pot_valid && g_ss_ctx.thermo_published)) {
             return true;
         }
-        /* Previously published collisionless bundle or cooled/heated gas -> re-publish with fresh gas slot-1 + thermo! */
+        /* Previously published collisionless bundle now admitting gas -> re-publish with gas slot-1 + thermo (P0-4)! */
         g_ss_ctx.nn_published         = 0;
         g_ss_ctx.nn_has_gas_published = 0;
     }

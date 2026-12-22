@@ -237,11 +237,12 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
                                              double u_irr, double u_min,
                                              double &u1_out, double &du_cool_signed_out,
                                              double q_pdv = 0.0,
-                                             const double du_pdv_arr[] = nullptr)
+                                             const double du_pdv_arr[] = nullptr,
+                                             double u_ref_override = 0.0)
 {
     /* Reject non-finite raw inputs strictly BEFORE applying All.MinEgySpec floor! */
     if(!std::isfinite(u0_raw) || !std::isfinite(dt) || !std::isfinite(lam_hydro) ||
-       !std::isfinite(q_pdv) ||
+       !std::isfinite(q_pdv) || !std::isfinite(u_ref_override) ||
        !(dt >= 0.0) || n_sub <= 0 || !std::isfinite(u_min) || !(u_min >= 0.0)) {
         return false;
     }
@@ -251,6 +252,7 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
     double u = (u0_raw > u_min) ? u0_raw : u_min;
     double u_ref_pdv = u;
     if(beta_enabled && beta_cool > 0.0 && u_irr > u_ref_pdv) {u_ref_pdv = u_irr;}
+    if(u_ref_override > u_ref_pdv) {u_ref_pdv = u_ref_override;}
     if(!(u_ref_pdv > 1.0e-30)) {u_ref_pdv = 1.0e-30;}
     double du_cool_tot = 0.0;
     const double dtm = dt / (double)n_sub;
