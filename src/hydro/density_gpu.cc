@@ -4733,6 +4733,7 @@ extern "C" int transport_subcycle_prune_csr_gpu(
         && gizmo_particle_storage_device_reads_in_place() != 0;
 
     if(!gpu_path) {
+        transport_subcycle_gpu_finish_setup();
         if(!host_offsets || (old_pairs > 0 && !host_neighbors)) {return 0;}
         int new_n = 0;
         int64_t new_pairs = 0;
@@ -5840,7 +5841,7 @@ int transport_level_tdt_pack_device(const int *d_slots, char *d_buf, int n, size
 }
 
 int transport_level_tdt_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
-                                      const int *h_slots, int /*class_id*/)
+                                      const int *h_slots, int class_id)
 {
     if(rb != sizeof(TsubTdtWireType)
        || gizmo_particle_storage_is_device_resident() == 0) {
@@ -5860,9 +5861,16 @@ int transport_level_tdt_unpack_device(const int *d_slots, const char *d_buf, int
                 if(s < 0 || s >= ntot || P_d[s].Type != 0) {return;}
                 C_d[s].Transport_Dt_Subcycle = src_arr[k];
             });
-        if(h_slots && g_transport_level_gpu_active) {g_transport_setup_pending = true;}
-        else if(h_slots) {Kokkos::fence("tsub_tdt_unpack_dev_fence");}
-        if(gizmo_gpu_check_last_error("tsub_tdt_unpack_dev", n, 0)) {return 1;}
+        const bool plan_async = (h_slots != nullptr || class_id >= 0);
+        if(plan_async && g_transport_level_gpu_active) {
+            g_transport_setup_pending = true;
+            if(tsub_check_launch_error_unfenced("tsub_tdt_unpack_dev", n)) {return 1;}
+        } else if(plan_async) {
+            Kokkos::fence("tsub_tdt_unpack_dev_fence");
+            if(gizmo_gpu_check_last_error("tsub_tdt_unpack_dev", n, 0)) {return 1;}
+        } else {
+            if(tsub_check_launch_error_unfenced("tsub_tdt_unpack_dev", n)) {return 1;}
+        }
     } catch(...) {
         try { Kokkos::fence("tsub_tdt_unpack_dev_recover"); }
         catch(...) {
@@ -6472,7 +6480,7 @@ int transport_level_stride_pack_device(const int *d_slots, char *d_buf, int n, s
 }
 
 int transport_level_stride_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
-                                         const int *h_slots, int /*class_id*/)
+                                         const int *h_slots, int class_id)
 {
     if(rb != sizeof(int)
        || !g_transport_level_gpu_active
@@ -6511,12 +6519,14 @@ int transport_level_stride_unpack_device(const int *d_slots, const char *d_buf, 
                 }
             });
         g_level_device.stride_pending = true;
-        if(!h_slots) {
+        if(!h_slots && class_id < 0) {
             exec.fence("tsub_stride_unpack_dev_fence");
             g_level_device.stride_pending = false;
             ghost_plan_device_recv_fenced();
+            if(gizmo_gpu_check_last_error("tsub_stride_unpack_dev", n, 0)) {return 1;}
+        } else {
+            if(tsub_check_launch_error_unfenced("tsub_stride_unpack_dev", n)) {return 1;}
         }
-        if(gizmo_gpu_check_last_error("tsub_stride_unpack_dev", n, 0)) {return 1;}
     } catch(...) {
         try { Kokkos::fence("tsub_stride_unpack_dev_recover"); }
         catch(...) {

@@ -6396,45 +6396,38 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
     if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled() && (rec->native_hydro || rec->device_direct)) {
         return n_peers ? gx_corridor_run_direct(plan, wire, *rec, lo, hi, flat_idx, tag) : 1;
     }
-    if(plan.device_maps) {
-        // Legacy records without device_direct may decline device pack on a rank.
-        // Their host fallback borrows these maps on demand and retains the same peer and slot order.
-        const int ns = plan.send_peer_off[flat_idx].back();
-        const int nr = plan.recv_peer_off[flat_idx].back();
+    auto ensure_host_slot_map = [&](bool is_send) {
+        if(!plan.device_maps) {return;}
+        const int n_need = is_send ? plan.send_peer_off[flat_idx].back() : plan.recv_peer_off[flat_idx].back();
+        auto &vec = is_send ? plan.send_flat[flat_idx] : plan.recv_flat[flat_idx];
+        if((int)vec.size() == n_need) {return;}
         try {
-            auto &send = plan.send_flat[flat_idx];
-            auto &recv = plan.recv_flat[flat_idx];
-            const bool read_send = (int)send.size() != ns, read_recv = (int)recv.size() != nr;
-            if(read_send) {send.resize(ns);}
-            if(read_recv) {recv.resize(nr);}
-            const size_t map_bytes = ((read_send ? (size_t)ns : 0) + (read_recv ? (size_t)nr : 0)) * sizeof(int);
-            if(map_bytes && map_bytes < ((size_t)1 << 20)) {
-                /* Small maps: both directions in one ordered pair of copies and a single fence. */
-                using DeviceInts = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-                try {
-                    const GxPlanExec exec;
-                    if(read_send && ns) {Kokkos::deep_copy(exec, GxPlanHostInts(send.data(), ns), DeviceInts(plan.d_send_flat[flat_idx], ns));}
-                    if(read_recv && nr) {Kokkos::deep_copy(exec, GxPlanHostInts(recv.data(), nr), DeviceInts(plan.d_recv_flat[flat_idx], nr));}
-                    exec.fence("corridor host slot maps");
-                } catch(const std::exception &) {
-                    gx_corridor_wire_require(false, "legacy transport could not read its corridor slots");
-                }
-            } else {
-                if(read_send) {
-                    gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(send.data(), plan.d_send_flat[flat_idx],
-                                                                              (size_t)ns * sizeof(int)),
-                                             "legacy transport could not read its corridor export slots");
-                }
-                if(read_recv) {
-                    gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(recv.data(), plan.d_recv_flat[flat_idx],
-                                                                              (size_t)nr * sizeof(int)),
-                                             "legacy transport could not read its corridor receive slots");
+            vec.resize(n_need);
+            if(n_need > 0) {
+                const int *d_src = is_send ? plan.d_send_flat[flat_idx] : plan.d_recv_flat[flat_idx];
+                const size_t map_bytes = (size_t)n_need * sizeof(int);
+                if(map_bytes < ((size_t)1 << 20)) {
+                    using DeviceInts = Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                    try {
+                        const GxPlanExec exec;
+                        Kokkos::deep_copy(exec, GxPlanHostInts(vec.data(), n_need), DeviceInts(d_src, n_need));
+                        exec.fence("corridor host slot map");
+                    } catch(const std::exception &) {
+                        gx_corridor_wire_require(false, is_send
+                            ? "legacy transport could not read its corridor export slots"
+                            : "legacy transport could not read its corridor receive slots");
+                    }
+                } else {
+                    gx_corridor_wire_require(gizmo_gpu_copy_from_device_staged(vec.data(), d_src, map_bytes),
+                                             is_send
+                                                 ? "legacy transport could not read its corridor export slots"
+                                                 : "legacy transport could not read its corridor receive slots");
                 }
             }
         } catch(const std::bad_alloc &) {
             gx_corridor_wire_require(false, "legacy transport could not reserve corridor slots");
         }
-    }
+    };
     if(n_peers == 0) {
         if(rec->unpack_batch && rec->unpack_batch(NULL, NULL, 0, rec->bytes)) {return 1;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
@@ -6454,20 +6447,14 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
         (void)gx_plan_build_host_flat_range(plan, flat_idx, lo, hi);
     }
 
-    if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled()) {
-        gx_corridor_wire_require(
-            gx_stride_ensure_buf(wire.send_buf, wire.send_cap, wire.send_pinned, (plan.device_maps ? (size_t)ghost_send_home_count : plan.send_slots.size()) * rb, "gx_corridor_legacy_send")
-            && gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, (plan.device_maps ? (size_t)NumGhostParticles : plan.recv_slots.size()) * rb, "gx_corridor_legacy_recv"),
-            "corridor could not reserve wire storage for its legacy record");
-    }
     if(plan.flat_built[flat_idx]) {
         const GxMpiBufferUse wire_use;
         const auto &soff = plan.send_peer_off[flat_idx];
         const auto &roff = plan.recv_peer_off[flat_idx];
         const int tot_send = soff[(size_t)n_peers];
         const int tot_recv = roff[(size_t)n_peers];
-        const int *sflat = plan.send_flat[flat_idx].data();
-        const int *rflat = plan.recv_flat[flat_idx].data();
+        const int *sflat = plan.send_flat[flat_idx].empty() ? nullptr : plan.send_flat[flat_idx].data();
+        const int *rflat = plan.recv_flat[flat_idx].empty() ? nullptr : plan.recv_flat[flat_idx].data();
 
         /* Optional portable GPU-direct MPI path, plus host-staged GPU pack/unpack when
          * GPU-direct MPI is disabled (e.g. coherent-memory GB200 where host MPI avoids
@@ -6556,9 +6543,30 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             g_gx_corridor_diag.refresh_host_send += (long long)tot_send * rb;
             g_gx_corridor_diag.refresh_host_recv += (long long)tot_recv * rb;
         }
-        /* Host staging buffers were pre-reserved at collective build admission for
-         * tot_send * max_rec_bytes and tot_recv * max_rec_bytes, so they are always valid
-         * and sized for rb <= plan.max_rec_bytes even if a rank aborts locally. */
+        /* Reserve corridor legacy host wire buffers lazily: required only when host
+         * pack/unpack runs, and non-fatal for small pinned staging when GPU-direct is active. */
+        const size_t send_req_b = (size_t)tot_send * rb;
+        const size_t recv_req_b = (size_t)tot_recv * rb;
+        if(&wire == &g_corridor_bufs && gpu_mpi_on) {
+            if(tot_send > 0) {
+                if(!use_dev_send) {
+                    gx_corridor_wire_require(
+                        gx_stride_ensure_buf(wire.send_buf, wire.send_cap, wire.send_pinned, send_req_b, "gx_corridor_legacy_send"),
+                        "corridor could not reserve host send wire storage for its legacy record");
+                } else if(send_req_b <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES) {
+                    (void)gx_stride_ensure_buf(wire.send_buf, wire.send_cap, wire.send_pinned, send_req_b, "gx_corridor_legacy_send");
+                }
+            }
+            if(tot_recv > 0) {
+                if(!use_dev_recv) {
+                    gx_corridor_wire_require(
+                        gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, recv_req_b, "gx_corridor_legacy_recv"),
+                        "corridor could not reserve host receive wire storage for its legacy record");
+                } else if(recv_req_b <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES) {
+                    (void)gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, recv_req_b, "gx_corridor_legacy_recv");
+                }
+            }
+        }
         char *sbuf = wire.send_buf;
         char *rbuf = wire.recv_buf;
 
@@ -6645,6 +6653,14 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     if(gizmo_controlled_stop_local_reason() != NULL) {local_aborted = true;}
                 }
                 if(!local_aborted) {
+                    if(&wire == &g_corridor_bufs && gpu_mpi_on && (!sbuf || wire.send_cap < send_req_b)) {
+                        gx_corridor_wire_require(
+                            gx_stride_ensure_buf(wire.send_buf, wire.send_cap, wire.send_pinned, send_req_b, "gx_corridor_legacy_send"),
+                            "corridor could not reserve late host send wire storage for its legacy record");
+                        sbuf = wire.send_buf;
+                    }
+                    ensure_host_slot_map(true);
+                    sflat = plan.send_flat[flat_idx].data();
                     OTH_HOST_ACQ_IF(&plan == &g_corridor_plan);
                     OTH_HOT_DEP_IF(&plan == &g_corridor_plan);
 #ifdef _OPENMP
@@ -6693,7 +6709,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     if(!gizmo_gpu_copy_to_device_staged(dev_recv_buf, rbuf + (size_t)off * rb,
                                                        (size_t)count * rb)) {break;}
                     const int rc = rec->unpack_device(plan.d_recv_flat[flat_idx] + off, dev_recv_buf,
-                                                      count, rb, rflat + off, -1);
+                                                      count, rb, rflat ? (rflat + off) : nullptr, flat_idx);
                     if(rc == 0) {break;}
                     if(!gx_plan_recv_reader_record(wire.stage_recv)) {return 1;}
                     if(rc < 0) {
@@ -6731,13 +6747,29 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     }
                     return 1;
                 }
-                if(!stage_recv_host
-                   && !gizmo_gpu_copy_from_device_staged(rbuf, dev_recv_buf, (size_t)tot_recv * rb)) {
-                    return 1;
+                if(!stage_recv_host) {
+                    if(&wire == &g_corridor_bufs && gpu_mpi_on && (!rbuf || wire.recv_cap < recv_req_b)) {
+                        gx_corridor_wire_require(
+                            gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, recv_req_b, "gx_corridor_legacy_recv"),
+                            "corridor could not reserve late host receive wire storage for its legacy record");
+                        rbuf = wire.recv_buf;
+                    }
+                    if(!gizmo_gpu_copy_from_device_staged(rbuf, dev_recv_buf, (size_t)tot_recv * rb)) {
+                        return 1;
+                    }
                 }
             }
         }
         const int rem_recv = tot_recv - host_unp_start;
+        if(rem_recv > 0) {
+            if(rec->unpack_device) {
+                /* Drain any prior async device unpack (e.g. restore / stride) before CPU unpack
+                 * reads host ghost metadata, without invoking send-side prepare_host_pack(). */
+                (void)rec->unpack_device(nullptr, nullptr, -2, rb, nullptr, -1);
+            }
+            ensure_host_slot_map(false);
+            rflat = plan.recv_flat[flat_idx].data();
+        }
         if(rem_recv > 0 && rec->unpack_batch
            && rec->unpack_batch(rflat + host_unp_start, rbuf + (size_t)host_unp_start * rb, rem_recv, rb)) {
             return 1;
@@ -6749,6 +6781,12 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
             for(int k = host_unp_start; k < tot_recv; k++) {rec->unpack(rflat[k], rbuf + (size_t)k * rb);}
         }
     } else {
+        if(&wire == &g_corridor_bufs && gizmo_mpi_gpu_direct_enabled()) {
+            gx_corridor_wire_require(
+                gx_stride_ensure_buf(wire.send_buf, wire.send_cap, wire.send_pinned, (plan.device_maps ? (size_t)ghost_send_home_count : plan.send_slots.size()) * rb, "gx_corridor_legacy_send")
+                && gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, (plan.device_maps ? (size_t)NumGhostParticles : plan.recv_slots.size()) * rb, "gx_corridor_legacy_recv"),
+                "corridor could not reserve wire storage for its legacy record");
+        }
         /* Fallback if flat_built hit the cap or host OOM: per-peer pack/unpack (pre-reserved buffers) */
         int tot_send = 0, tot_recv_fb = 0;
         for(int p = 0; p < n_peers; p++) {

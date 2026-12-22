@@ -79,9 +79,9 @@ global_active_gas_counts(long long *out_sum, int *out_max, long long *out_sum_al
     long long sums[2] = {local_sums[0], local_sums[1]};
     if(NTask > 1) {
         MPI_Allreduce(local_sums, sums, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(&local_max, out_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(out_max) {MPI_Allreduce(&local_max, out_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);}
     } else {
-        *out_max = local_max;
+        if(out_max) {*out_max = local_max;}
     }
     *out_sum = sums[0]; *out_sum_all_gas = sums[1];
 }
@@ -180,8 +180,8 @@ void gizmo_hydro_corridor_decide_mode(void)
 {
 #ifdef TRANSPORT_SUBCYCLE
 #ifdef MHD_MODIFIED_GRADIENT
-    {long long sum_active_gas = 0, sum_active_all_gas = 0; int max_active_gas = 0;
-     global_active_gas_counts(&sum_active_gas, &max_active_gas, &sum_active_all_gas); decide_mg_step(sum_active_gas, sum_active_all_gas);}
+    {long long sum_active_gas = 0, sum_active_all_gas = 0;
+     global_active_gas_counts(&sum_active_gas, nullptr, &sum_active_all_gas); decide_mg_step(sum_active_gas, sum_active_all_gas);}
 #endif
     /* Transport subcycling reuses the shared symmetric gas CSR
      * (gizmo_sym_neighbor_list) across every subcycle iteration

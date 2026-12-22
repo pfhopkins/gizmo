@@ -4028,6 +4028,11 @@ static int sidx_build_segment_now(const struct SidxParticleSource &src, int main
  * Leaves seg->valid = 0 until caller drains status_out_dev[0..3] ({refused, not_current, ntiles, nnodes})
  * at its end-of-build fence; caller walks seg via explicit root=0 call-local SidxSegmentView and owns an
  * unwind guard that fences before sidx_segment_free(seg) on any early exit. */
+union alignas(alignof(Morton128)) SidxLdsKeyOrScan {
+    Morton128 key;
+    int scan;
+};
+
 static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSource &src,
                                                    mode_b_radius_policy_t policy,
                                                    integertime ti_ref,
@@ -4041,7 +4046,7 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
         (void)src; (void)policy; (void)ti_ref; (void)caller_label; (void)seg; (void)status_out_dev;
         return false;
     } else {
-        if(!status_out_dev || !seg || !src.exact || src.count <= 0 || src.count > 1024
+        if(!status_out_dev || !seg || !src.exact || src.count <= 0 || src.count > 2048
            || src.P != P || !gizmo_particle_storage_device_reads_in_place()
            || gizmo_gpu_default_space_is_host()) {
             return false;
@@ -4085,12 +4090,11 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
         if(!plan.fits || max_ntiles > 33) {return false;}
 
         using UV = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-        using ScratchKey = Kokkos::View<Morton128 *, typename Exec::scratch_memory_space, UV>;
+        using ScratchSlot = Kokkos::View<SidxLdsKeyOrScan *, typename Exec::scratch_memory_space, UV>;
         using ScratchInt = Kokkos::View<int *, typename Exec::scratch_memory_space, UV>;
         using TeamMember = typename Kokkos::TeamPolicy<Exec>::member_type;
         const size_t shmem_bytes =
-            ScratchKey::shmem_size(pow2)
-            + ScratchInt::shmem_size(pow2)
+            ScratchSlot::shmem_size(pow2)
             + ScratchInt::shmem_size(pow2)
             + ScratchInt::shmem_size(65)
             + ScratchInt::shmem_size(65)
@@ -4129,9 +4133,8 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
         double *const d_rows = seg->d_compact_xyzh;
 
         const auto fused_kernel = KOKKOS_LAMBDA(const TeamMember &team) {
-            ScratchKey s_key(team.team_scratch(0), pow2);
+            ScratchSlot s_slot(team.team_scratch(0), pow2);
             ScratchInt s_member(team.team_scratch(0), pow2);
-            ScratchInt s_scan(team.team_scratch(0), pow2);
             ScratchInt s_q_t0(team.team_scratch(0), 65);
             ScratchInt s_q_t1(team.team_scratch(0), 65);
             ScratchInt s_lvl_off(team.team_scratch(0), 16);
@@ -4143,7 +4146,8 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                 Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, TILE_TARGET_SIZE), [&](int vl) {
                     const int i = blk * TILE_TARGET_SIZE + vl;
                     if(i < pow2) {
-                        s_scan(i) = (i < num_source && src.is_member(i)) ? 1 : 0;
+                        s_slot(i) = SidxLdsKeyOrScan{};
+                        s_slot(i).scan = (i < num_source && src.is_member(i)) ? 1 : 0;
                     }
                 });
             });
@@ -4156,15 +4160,15 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                         const int j = blk * TILE_TARGET_SIZE + vl;
                         if(j < pairs) {
                             const int idx = (j + 1) * 2 * stride - 1;
-                            s_scan(idx) += s_scan(idx - stride);
+                            s_slot(idx).scan += s_slot(idx - stride).scan;
                         }
                     });
                 });
                 team.team_barrier();
             }
             Kokkos::single(Kokkos::PerTeam(team), [&]() {
-                s_meta(0) = s_scan(pow2 - 1);
-                s_scan(pow2 - 1) = 0;
+                s_meta(0) = s_slot(pow2 - 1).scan;
+                s_slot(pow2 - 1).scan = 0;
                 s_meta(1) = 0;
                 s_meta(2) = 0;
                 s_meta(3) = 0;
@@ -4179,9 +4183,9 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                         const int j = blk * TILE_TARGET_SIZE + vl;
                         if(j < pairs) {
                             const int idx = (j + 1) * 2 * stride - 1;
-                            const int t = s_scan(idx - stride);
-                            s_scan(idx - stride) = s_scan(idx);
-                            s_scan(idx) += t;
+                            const int t = s_slot(idx - stride).scan;
+                            s_slot(idx - stride).scan = s_slot(idx).scan;
+                            s_slot(idx).scan += t;
                         }
                     });
                 });
@@ -4192,7 +4196,7 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                 Kokkos::parallel_for(Kokkos::ThreadVectorRange(team, TILE_TARGET_SIZE), [&](int vl) {
                     const int i = blk * TILE_TARGET_SIZE + vl;
                     if(i < num_source && src.is_member(i)) {
-                        s_member(s_scan(i)) = i;
+                        s_member(s_slot(i).scan) = i;
                     }
                 });
             });
@@ -4211,15 +4215,15 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                             int current = 0, folds_up = 0, folds_down = 0;
                             if(src.position(o, ti_ref, tables, center, &hw, &current)) {
                                 Kokkos::atomic_inc(&s_meta(2));
-                                s_key(i) = {0ULL, 0ULL};
+                                s_slot(i).key = {0ULL, 0ULL};
                             } else {
                                 sidx_member_image(center, hw, image, &box_hw, &folds_up, &folds_down);
                                 const Morton128 key = sidx_member_key(image, frame);
-                                s_key(i) = key;
+                                s_slot(i).key = key;
                                 if(key.hi & SIDX_KEY_OUTSIDE) {Kokkos::atomic_inc(&s_meta(1));}
                             }
                         } else if(i < pow2) {
-                            s_key(i) = {UINT64_MAX, UINT64_MAX};
+                            s_slot(i).key = {UINT64_MAX, UINT64_MAX};
                             s_member(i) = -1;
                         }
                     });
@@ -4240,13 +4244,13 @@ static bool sidx_try_build_ghost_small_fused_async(const struct SidxParticleSour
                                             const bool a_lt_b = (ma >= 0 && mb < 0) ? true
                                                               : (ma < 0 && mb >= 0) ? false
                                                               : (ma < 0 && mb < 0) ? false
-                                                              : less(s_key(i), s_key(ixj));
+                                                              : less(s_slot(i).key, s_slot(ixj).key);
                                             const bool b_lt_a = (mb >= 0 && ma < 0) ? true
                                                               : (mb < 0 && ma >= 0) ? false
                                                               : (ma < 0 && mb < 0) ? false
-                                                              : less(s_key(ixj), s_key(i));
+                                                              : less(s_slot(ixj).key, s_slot(i).key);
                                             if(asc ? b_lt_a : a_lt_b) {
-                                                const Morton128 tk = s_key(i); s_key(i) = s_key(ixj); s_key(ixj) = tk;
+                                                const Morton128 tk = s_slot(i).key; s_slot(i).key = s_slot(ixj).key; s_slot(ixj).key = tk;
                                                 s_member(i) = mb; s_member(ixj) = ma;
                                             }
                                         }
@@ -6862,13 +6866,13 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     if(walk_ghosts && !ghost->valid) {
         /* Built aside and published only whole: a build that fails leaves no part of a
          * segment visible, and the owned segment untouched. For small exact device ghost
-         * segments (<= 1024 ghosts), launch single-kernel fused builder and verify/publish
+         * segments (<= 2048 ghosts), launch single-kernel fused builder and verify/publish
          * at ngl_build_impl's end-of-build fence (1 launch, 0 intermediate fences). */
         const struct SidxParticleSource src = {P_shared, CellP, ghost_base, ghost_end - ghost_base, ghost_base, type_bitmask, 1, 0};
         if(!callers_array && P_shared == P) {pending.arm_status_clear(Kokkos::DefaultExecutionSpace());}
         const bool try_fused_ghost = pending.status_pinned
             && !gizmo_gpu_default_space_is_host()
-            && src.count > 0 && src.count <= 1024
+            && src.count > 0 && src.count <= 2048
             && pending.pin_small_meta();
         if(try_fused_ghost && sidx_try_build_ghost_small_fused_async(
                 src, radius_policy, t_now, caller_label, &pending.fresh_ghost, g_sidx_ghost_pool.d_small_meta)) {
@@ -7452,6 +7456,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     const bool need_trim_ch  = !own_frame.exact;
     bool used_chain = false;
 #ifndef GHOST_WRITE_DETECTOR
+    constexpr int64_t kChainCapPairs = (32LL * 1024 * 1024) / (int64_t)sizeof(int);
     if(speculate && need_trim_ch && !callers_array && P_shared == P
        && gizmo_particle_storage_is_device_resident()
        && !gizmo_gpu_default_space_is_host()
@@ -7459,10 +7464,10 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
        && (!need_drift_ch || All.GPUDriftOffloadMinCount != INT_MAX)
        && !g_ngl_scratch_pool.closed && !g_ngl_scratch_pool.drift_in_use && !g_ngl_scratch_pool.trim_in_use
        && gnl->pair_capacity >= 64
-       && gnl->pair_capacity <= (32LL * 1024 * 1024) / (int64_t)sizeof(int)) {
+       && (gnl->pair_capacity <= kChainCapPairs || num_active <= 131072)) {
         auto &pool = g_ngl_scratch_pool;
         const size_t na_p1 = (size_t)num_active + 1u;
-        const int64_t pcap = gnl->pair_capacity;
+        const int64_t pcap = std::min(gnl->pair_capacity, kChainCapPairs);
         const bool drift_tags_warm = !need_drift_ch || (num_total > 0
             && pool.drift_seen && pool.drift_seen_cap >= (size_t)num_total
             && pool.drift_behind && pool.drift_behind_cap >= (size_t)num_total
@@ -7950,6 +7955,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                         memcpy(old_off, pool.trim_off_pin, na_p1 * sizeof(int64_t));
                                         std::swap(pool.trim_spare, gnl->neighbors);
                                         std::swap(pool.trim_spare_cap, gnl->pair_capacity);
+                                        if(pool.trim_spare_cap > kChainCapPairs) {
+                                            /* Already fenced at ngb_build_chain_done: keep retained trim_spare <= 32 MiB. */
+                                            gizmo_gpu_free_device_unfenced(pool.trim_spare);
+                                            pool.trim_spare = nullptr;
+                                            pool.trim_spare_cap = 0;
+                                        }
                                         gnl->total_pairs = new_total;
                                     }
                                     chain_completed = true;
@@ -8697,6 +8708,12 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                                         if(reuse_trim) {
                                             std::swap(pool.trim_spare, gnl->neighbors);
                                             std::swap(pool.trim_spare_cap, gnl->pair_capacity);
+                                            const int64_t spare_limit = (32LL * 1024 * 1024) / (int64_t)sizeof(int);
+                                            if(pool.trim_spare_cap > spare_limit) {
+                                                gizmo_gpu_free_device_unfenced(pool.trim_spare);
+                                                pool.trim_spare = nullptr;
+                                                pool.trim_spare_cap = 0;
+                                            }
                                         } else {
                                             const int64_t spare_limit = (32LL * 1024 * 1024) / sizeof(int);
                                             if(recycle_csr && gnl->pair_capacity > pool.trim_spare_cap

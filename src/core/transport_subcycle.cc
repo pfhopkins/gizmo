@@ -295,17 +295,23 @@ static void transport_restore_full_unpack(int index, const char *src)
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 
+/* Maximum compact record size exchanged over the corridor plan during transport
+ * subcycling (covers both ghost restore and round-0 gradient refresh). */
 size_t transport_subcycle_restore_max_bytes(void)
 {
+    size_t max_b = 0;
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     const size_t t1 = transport_restore_tier1_bytes();
     const size_t t2 = transport_restore_tier2_bytes();
-    return (t1 > t2) ? t1 : t2;
+    max_b = (t1 > t2) ? t1 : t2;
 #elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
-    return transport_restore_full_bytes();
-#else
-    return 0;
+    max_b = transport_restore_full_bytes();
 #endif
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    const size_t gb = transport_gradient_ghost_record_bytes_ssot();
+    if(gb > max_b) {max_b = gb;}
+#endif
+    return max_b;
 }
 
 static int transport_subcycle_keep_allowed(void)
@@ -573,7 +579,7 @@ static int transport_subcycle_reuse_kept_topology(void)
     }
     int all_ok = (flags[rejection] == 0);
     const int any_elig_changed = flags[eligibility_changed];
-    const bool use_direct_plan_restore = (all_ok && g_kept_topology.parked && !any_elig_changed
+    const bool use_direct_plan_restore = (all_ok && g_kept_topology.parked
                                           && !flags[no_plan_restore]
                                           && !(flags[need_full] && flags[has_halo]));
     ghost_corridor_plan_restore_parked(use_direct_plan_restore);
@@ -598,7 +604,11 @@ static int transport_subcycle_reuse_kept_topology(void)
                 all_ok = 0;
             } else {
                 if(flags[has_inactive] && flags[has_halo]) {
-                    const size_t plan_max = (restore_t2.bytes > 64) ? restore_t2.bytes : 64;
+                    size_t plan_max = (restore_t2.bytes > 64) ? restore_t2.bytes : 64;
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+                    const size_t grad_b = transport_gradient_ghost_record_bytes_ssot();
+                    if(grad_b > plan_max) {plan_max = grad_b;}
+#endif
                     const double t2_plan_t0 = my_second();
                     const int t2_plan_ok = ghost_corridor_plan_build(plan_max);
                     g_tsub_reuse_diag.t2_plan += timediff(t2_plan_t0, my_second());
@@ -970,14 +980,13 @@ static void transport_gradient_ghost_unpack(int index, const char *src)
 }
 static int transport_gradient_pack_device_guarded(const int *d_slots, char *d_buf, int n, size_t rb)
 {
-    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
-    if(g_transport_substep_flush_failed) {return 0;}
+    if(g_substep_run_on_host || g_transport_substep_flush_failed) {return 0;}
     return transport_gradient_ghost_pack_device(d_slots, d_buf, n, rb);
 }
 static int transport_gradient_unpack_device_guarded(const int *d_slots, const char *d_buf, int n,
                                                     size_t rb, const int *h_slots, int class_id)
 {
-    if(g_substep_run_on_host || gizmo_sym_num_active <= 0) {return 0;}
+    if(g_substep_run_on_host) {return 0;}
     if(g_transport_substep_flush_failed) {return (n == 0) ? 0 : 1;}
     return transport_gradient_ghost_unpack_device(d_slots, d_buf, n, rb, h_slots, class_id);
 }
@@ -1913,7 +1922,14 @@ static void transport_level_assign(void)
     }
     g_tsub_topo_diag.lvl_begin += timediff(level_begin_start, my_second());
     g_level_gpu_active_host = gpu_levels ? 1 : 0;
-    if(NTask > 1 && !ghost_corridor_plan_is_valid()) {(void)ghost_corridor_plan_build(64);}
+    if(NTask > 1 && !ghost_corridor_plan_is_valid()) {
+        size_t plan_b = 64;
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+        const size_t grad_b = transport_gradient_ghost_record_bytes_ssot();
+        if(grad_b > plan_b) {plan_b = grad_b;}
+#endif
+        (void)ghost_corridor_plan_build(plan_b);
+    }
     static struct ghost_compact_record tdt_record = {
         transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack,
         NULL, transport_subcycle_gpu_finish_setup,
@@ -2466,7 +2482,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                     grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_ghost_filter, &fctx);
                 }
             } else {
-                if(transport_sub != 0 || gizmo_mpi_gpu_direct_enabled() ||
+                if(transport_sub != 0 ||
                    !ghost_corridor_plan_run(&gradient_record, GHOST_CORRIDOR_ALL_GAS)) {
                     grad_refreshed = ghost_refresh_values_compact(&gradient_record);
                 }
