@@ -194,23 +194,11 @@ void hydro_core_meshless_compute_pair(
         if(dot_orig <= 0.1 * A_norm_orig * A_new_norm) {
             Face_Area_Vec = 0.1 * A_orig;
             A_new_norm = 0.1 * A_norm_orig;
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-            extern unsigned long long g_fc_guard_face_orient;
-            __atomic_fetch_add(&g_fc_guard_face_orient, 1ULL, __ATOMIC_RELAXED);
-#endif
         } else if(A_new_norm > 2.5 * A_norm_orig) {
             const double sc_a = (2.5 * A_norm_orig) / A_new_norm;
             Face_Area_Vec *= sc_a;
             A_new_norm = 2.5 * A_norm_orig;
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-            extern unsigned long long g_fc_guard_face_mag;
-            __atomic_fetch_add(&g_fc_guard_face_mag, 1ULL, __ATOMIC_RELAXED);
-#endif
         }
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-        extern unsigned long long g_fc_guard_face_total;
-        __atomic_fetch_add(&g_fc_guard_face_total, 1ULL, __ATOMIC_RELAXED);
-#endif
         Face_Area_Norm = A_new_norm;
     }
 #endif
@@ -251,21 +239,11 @@ void hydro_core_meshless_compute_pair(
         /* Across severe >4x cell-volume jumps (e.g. 10^3 LeBlanc contact), smoothly taper shared
          * centroid shift toward the geometric midpoint so dc_ij never overshoots the smaller cell! */
         const double vol_taper = (v_hi > 2.0 * v_lo && v_hi > 0.0) ? DMIN(1.0, (2.0 * v_lo) / v_hi) : 1.0;
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-        if(vol_taper < 1.0) {
-            extern unsigned long long g_fc_guard_dc_taper;
-            __atomic_fetch_add(&g_fc_guard_dc_taper, 1ULL, __ATOMIC_RELAXED);
-        }
-#endif
         dc_ij[0] *= vol_taper; dc_ij[1] *= vol_taper; dc_ij[2] *= vol_taper;
         const double dc_cap = 0.48 * kernel.r * vol_taper;
         if(dc_norm * vol_taper > dc_cap && dc_norm > 0.0) {
             const double sc_dc = dc_cap / (dc_norm * vol_taper);
             dc_ij[0] *= sc_dc; dc_ij[1] *= sc_dc; dc_ij[2] *= sc_dc;
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-            extern unsigned long long g_fc_guard_dc_cap;
-            __atomic_fetch_add(&g_fc_guard_dc_cap, 1ULL, __ATOMIC_RELAXED);
-#endif
         }
         for(k = 0; k < 3; k++) {
             distance_from_i[k] = -0.5 * kernel.dp[k] + dc_ij[k];

@@ -18,15 +18,6 @@
 #include "compute_finitevol_faces_functions.h"
 #include "hydro_corridor.h"
 
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-unsigned long long g_fc_guard_face_total = 0;
-unsigned long long g_fc_guard_face_orient = 0;
-unsigned long long g_fc_guard_face_mag = 0;
-unsigned long long g_fc_guard_dc_taper = 0;
-unsigned long long g_fc_guard_dc_cap = 0;
-unsigned long long g_fc_guard_vol_total = 0;
-unsigned long long g_fc_guard_vol_clamp = 0;
-#endif
 
 #ifdef HYDRO_EXACT_FACE_CLOSURE
 
@@ -2452,20 +2443,9 @@ void face_closure_projection_calc(void)
         double m1s_loc[2] = {sum_m1_sq, (double)n_m1_cells}, m1s_glob[2] = {0.0, 0.0};
         MPI_Reduce(m1s_loc, m1s_glob, 2, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         const double m1_rms = (m1s_glob[1] > 0.0) ? sqrt(m1s_glob[0] / m1s_glob[1]) : 0.0;
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-        unsigned long long cl[7] = {
-            g_fc_guard_face_total, g_fc_guard_face_orient, g_fc_guard_face_mag,
-            g_fc_guard_dc_taper, g_fc_guard_dc_cap, g_fc_guard_vol_total, g_fc_guard_vol_clamp
-        }, cg[7] = {0};
-        MPI_Reduce(cl, cg, 7, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-#endif
         if(ThisTask == 0) {
             printf("FACE_CLOSURE step=%d mode=%s m0_leak: %.3e -> %.3e  m1_err: %.3e  m1_rms: %.3e\n",
                    (int)All.NumCurrentTiStep, fc_mode_label, gg[0], gg[1], gg[2], m1_rms);
-#ifdef HYDRO_LOG_CLOSURE_GUARDS
-            printf("CLOSURE_GUARDS step=%d face_tot=%llu orient=%llu mag=%llu dc_taper=%llu dc_cap=%llu vol_tot=%llu vol_clamp=%llu\n",
-                   (int)All.NumCurrentTiStep, cg[0], cg[1], cg[2], cg[3], cg[4], cg[5], cg[6]);
-#endif
             fflush(stdout);
         }
     }
