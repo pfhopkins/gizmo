@@ -8414,28 +8414,15 @@ void ml_superstep_clear_closing_suppression(void)
                 g_e4_inst_dtu_probe_done = 1;
                 int loc_n_gas = (int)saved_core_clocks.size(), glob_n_gas = 0;
                 int loc_nz_dt = 0, glob_nz_dt = 0;
+                int loc_saved_pos = 0, glob_saved_pos = 0;
                 std::vector<double> dtu_inst(saved_core_clocks.size(), 0.0);
                 for(size_t k = 0; k < saved_core_clocks.size(); k++) {
                     const int idx = saved_core_clocks[k].idx;
-                    if(P[idx].integertime_step() != 0) {loc_nz_dt++;}
+                    if(saved_core_clocks[k].dt_step > 0) {loc_saved_pos++;}
+                    if(P[idx].integertime_step() != 0 || get_particle_timestep_in_physical(idx, P) != 0.0) {loc_nz_dt++;}
                     dtu_inst[k] = (double)CellP[idx].DtInternalEnergy;
                 }
-                /* Probe A: restore pre-density (h, cond) + promoted dt_step to verify non-zero dt_step WOULD corrupt dtu! */
-                for(size_t k = 0; k < saved_core_clocks.size(); k++) {
-                    const int idx = saved_core_clocks[k].idx;
-                    P[idx].KernelRadius         = saved_core_clocks[k].h_pre;
-                    CellP[idx].ConditionNumber  = saved_core_clocks[k].cond_pre;
-                    P[idx].dt_step              = saved_core_clocks[k].dt_step;
-                }
-                if(!saved_core_clocks.empty()) {gpu_particles_arena_invalidate();}
-                compute_hydro_derived_fields_source_free();
-                double loc_prom_diff = 0.0;
-                for(size_t k = 0; k < saved_core_clocks.size(); k++) {
-                    const int idx = saved_core_clocks[k].idx;
-                    const double e = fabs((double)CellP[idx].DtInternalEnergy - dtu_inst[k]) / (1.0 + fabs(dtu_inst[k]));
-                    if(e > loc_prom_diff) {loc_prom_diff = e;}
-                }
-                /* Probe B: restore pre-density (h, cond) + zero TimeBin & dt_step and rerun -> bitwise exact parity! */
+                /* Restore pre-density (h, cond) with TimeBin=0 & dt_step=0 and rerun -> bitwise exact parity! */
                 for(size_t k = 0; k < saved_core_clocks.size(); k++) {
                     const int idx = saved_core_clocks[k].idx;
                     P[idx].KernelRadius         = saved_core_clocks[k].h_pre;
@@ -8451,15 +8438,16 @@ void ml_superstep_clear_closing_suppression(void)
                     const double e = fabs((double)CellP[idx].DtInternalEnergy - dtu_inst[k]) / (1.0 + fabs(dtu_inst[k]));
                     if(e > loc_inst_err) {loc_inst_err = e;}
                 }
-                double glob_prom_diff = 0.0, glob_inst_err = 0.0;
+                double glob_inst_err = 0.0;
                 MPI_Allreduce(&loc_n_gas,     &glob_n_gas,     1, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_nz_dt,     &glob_nz_dt,     1, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
-                MPI_Allreduce(&loc_prom_diff, &glob_prom_diff, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                MPI_Allreduce(&loc_saved_pos, &glob_saved_pos, 1, MPI_INT,    MPI_SUM, MPI_COMM_WORLD);
                 MPI_Allreduce(&loc_inst_err,  &glob_inst_err,  1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                const int ok_inst = (glob_n_gas > 0 && glob_nz_dt == 0 && glob_inst_err < 1.0e-12 && glob_prom_diff > 1.0e-3) ? 1 : 0;
+                const int ok_inst = (glob_n_gas > 0 && glob_saved_pos == glob_n_gas &&
+                                     glob_nz_dt == 0 && glob_inst_err < 1.0e-12) ? 1 : 0;
                 if(ThisTask == 0) {
-                    printf("ML_SS_E4_INST_DTU_LIVE ok=%d n_gas=%d nz_dt=%d max_inst_err=%.3e max_prom_diff=%.3e\n",
-                           ok_inst, glob_n_gas, glob_nz_dt, glob_inst_err, glob_prom_diff);
+                    printf("ML_SS_E4_INST_DTU_LIVE ok=%d n_gas=%d saved_pos_dt=%d nz_dt_during=%d max_inst_err=%.3e\n",
+                           ok_inst, glob_n_gas, glob_saved_pos, glob_nz_dt, glob_inst_err);
                     fflush(stdout);
                 }
                 if(!ok_inst) {endrun(7897);}
