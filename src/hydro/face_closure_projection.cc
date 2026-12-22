@@ -180,7 +180,8 @@ static const struct ghost_compact_record fc_rec_post = {
 #undef HYDRO_DUAL_MOMENT_CLOSURE
 #define HYDRO_DUAL_MOMENT_CLOSURE 1
 #endif
-#if (HYDRO_DUAL_MOMENT_CLOSURE == 2) && !defined(HYDRO_DUAL_MOMENT_LOCAL_ONLY)
+#undef HYDRO_DUAL_MOMENT_LOCAL_ONLY
+#if (HYDRO_DUAL_MOMENT_CLOSURE == 2)
 #define HYDRO_DUAL_MOMENT_LOCAL_ONLY 1
 #endif
 
