@@ -16,4 +16,7 @@
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
 #error "KETJU_REGULARIZATION integrates the stars of a region on one physical clock: not compatible with USE_TIMESTEP_DILATION_FOR_ZOOMS"
 #endif
+#if defined(KETJU_MERGE_STARS)
+#define KETJU_MERGERS /* bodies of a region merge inside MSTAR: survivors take the mass, the merged ones are removed */
+#endif
 #endif

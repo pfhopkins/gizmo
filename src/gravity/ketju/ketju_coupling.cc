@@ -17,6 +17,12 @@
 #include "../../mesh/gpu_neighbor_list.h" /* gizmo_motion_bound_raise */
 #include "../../system/gpu_particles_arena.h"
 #include "ketju_mstar_kokkos.h"
+#if defined(KETJU_MERGERS) && defined(GALSF_RESOLVEDISM_RECORDS)
+#include "../../galaxy_sf/single_star_record.h"
+#if defined(KETJU_MERGE_STARS) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#include "../../galaxy_sf/stellar_evolution_tables.h"
+#endif
+#endif
 
 #ifdef KETJU_REGULARIZATION
 
@@ -300,12 +306,35 @@ void ketju_find_regions(void)
    Members on other tasks travel to and from the integrating task by point-to-point messages whose sizes every task knows from the
    search: no collective and no communicator. */
 
+#ifdef KETJU_MERGERS
+/* what a body that others merged into takes from them: their metals, mass-weighted, and (a star alive) the drawn and birth masses of its
+   record; it keeps its own age */
+struct ketju_merger_data
+{
+#ifdef METALS
+    double Metal[NUM_METAL_SPECIES];
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    double Drawn, Birth; int Alive; /* Drawn, Birth: M_drawn and M_birth of its record (0 without); Alive: it has one and has not died */
+#endif
+    int Unused; /* the struct is not empty without either */
+};
+#endif
 struct ketju_body /* a member as its task sends it: the state after the first half-kick */
 {
     MyIDType ID, Child; int Index, Type;
     double Mass, TreeMass, Pos[3], Vel[3], Soft[2], Zeta[2]; /* TreeMass: the mass the last gravity call used; softening and AGS zeta as the walk uses them: [0] as target, [1] as source */
+#ifdef KETJU_MERGERS
+    double Radius; struct ketju_merger_data Data; /* contact radius (physical; 0: never collides) */
+#endif
 };
-struct ketju_result {MyIDType ID, Child; int Index, Done; double Pos[3], Vel[3], Mass;}; /* comoving end position, end velocity (code units), mass */
+struct ketju_result /* comoving end position, end velocity (code units), mass */
+{
+    MyIDType ID, Child; int Index, Done; double Pos[3], Vel[3], Mass;
+#ifdef KETJU_MERGERS
+    int Merged; struct ketju_merger_data Data; /* 1: others merged into it, Data is its new; 2: it merged into another and is removed */
+#endif
+};
 
 /* The other members of a region, as the tasks holding a member see them at the gravity call that ends the step. Another task's tree
    reaches this one as copies made at the last tree build, which between builds move on straight lines; the opening kick of the next step
@@ -328,6 +357,121 @@ static int ketju_region_is_integrated(const std::vector<struct ketju_center> &re
     return 1;
 }
 
+#ifdef KETJU_MERGERS
+/* ---- mergers ----
+   MSTAR merges two bodies of a region inside its integration: with KETJU_MERGE_STARS two live stars when they touch (the sum of their
+   contact radii), at their centre of mass with mass and momentum conserved; the heavier survives. The integrating task sends the survivor
+   its new mass, metals and record with its result, and the merged body mass 0: the next rearrangement of the particles removes it. Until
+   then it moves with the survivor and exerts no force. */
+
+/* the contact radius (physical code length) and the merger data of local particle i */
+#ifdef KETJU_MERGE_STARS
+/* the contact radius of a live star (physical code length), 0 once it has died. With the stellar tables: the table radius of its drawn mass
+   and birth metallicity at its age since the start of the main sequence (trilinear over the grid stars, dead corners left out; at least
+   100 yr), 0 without a record or past its lifetime. Without the tables: the main-sequence radius of its mass, R / Rsun = M^0.8 below
+   1 Msun, M^0.57 above (Demircan & Kahraman 1991) */
+static double ketju_contact_radius(int i, const struct ketju_merger_data &d)
+{
+    if(P[i].Mass <= 0) {return 0;}
+#if defined(GALSF_RESOLVEDISM_RECORDS) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+    if(P[i].StarIdx <= 0 || !d.Alive || d.Drawn <= 0) {return 0;}
+    const int s = single_star_slot(P[i].StarIdx);
+    const double logM = log10(d.Drawn), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));
+    const double age = DMAX(evaluate_time_since_t_initial_in_Gyr(P[i].StellarAge), 0.) * 1.e9 - stellar_t_PMS(logM, logZ); /* [yr] */
+    if(age >= stellar_lifetime(logM, logZ)) {return 0;}
+    return pow(10., stellar_log_R_cm(logM, logZ, log10(DMAX(age, 100.)))) / UNIT_LENGTH_IN_CGS;
+#else
+#if defined(GALSF_RESOLVEDISM_RECORDS)
+    if(P[i].StarIdx > 0 && !d.Alive) {return 0;}
+#endif
+    const double M = P[i].Mass * UNIT_MASS_IN_SOLAR;
+    return SOLAR_RADIUS_CGS * ((M < 1) ? pow(M, 0.8) : pow(M, 0.57)) / UNIT_LENGTH_IN_CGS;
+#endif
+}
+#endif
+
+static void ketju_merger_body(int i, double &radius, struct ketju_merger_data &d)
+{
+    memset(&d, 0, sizeof(d)); radius = 0;
+#ifdef METALS
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {d.Metal[k] = P[i].Metallicity[k];}
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    if(P[i].StarIdx > 0)
+    {
+        const int s = single_star_slot(P[i].StarIdx);
+        d.Drawn = SingleStars.M_drawn[s]; d.Alive = 1;
+#ifdef GALSF_RESOLVEDISM_WINDS
+        d.Birth = SingleStars.M_birth[s];
+#endif
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        d.Alive = (SingleStars.event_bits[s] == 0);
+#endif
+    }
+#endif
+#ifdef KETJU_MERGE_STARS
+    radius = ketju_contact_radius(i, d);
+#endif
+}
+
+/* the mergers of an integration (R, its bodies in the order of b; t0: the start of the step): each survivor's new data in out, the merged
+   ones marked, and a line in the log for each */
+static void ketju_take_mergers(const std::vector<struct ketju_body> &b, const struct ketju_system *R, std::vector<struct ketju_result> &out)
+{
+    const int n = (int)b.size();
+    std::vector<struct ketju_merger_data> d(n); std::vector<double> w(n);
+    for(int i = 0; i < n; i++) {d[i] = b[i].Data; w[i] = b[i].Mass; out[i].Merged = 0;}
+    for(int m = 0; m < R->num_mergers; m++)
+    {
+        const struct ketju_bh_merger_info *mi = &R->merger_infos[m];
+        const int s = mi->extra_index1, v = mi->extra_index2;
+        if(s < 0 || s >= n || v < 0 || v >= n) {continue;}
+        const double ws = w[s], wv = w[v], wt = ws + wv;
+#ifdef METALS
+        for(int k = 0; k < NUM_METAL_SPECIES; k++) {d[s].Metal[k] = (ws * d[s].Metal[k] + wv * d[v].Metal[k]) / wt;}
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+        if(d[s].Alive) {d[s].Drawn += d[v].Drawn; d[s].Birth += d[v].Birth;}
+#endif
+        w[s] = wt; out[s].Merged = 1; out[v].Merged = 2;
+        const double t = All.Time + (All.ComovingIntegrationOn ? 0 : mi->t_merger / KETJU_TIME_UNIT); /* comoving: the start of the step */
+        printf("KETJU: %s: ID %llu (child %llu, mass %g) into ID %llu (child %llu, mass %g) at time %.10g, mass after %g\n",
+               mi->is_collision ? "star collision" : "merger", (unsigned long long)b[v].ID, (unsigned long long)b[v].Child, mi->m2 / UNIT_MASS_IN_SOLAR,
+               (unsigned long long)b[s].ID, (unsigned long long)b[s].Child, mi->m1 / UNIT_MASS_IN_SOLAR, t, mi->m_remnant / UNIT_MASS_IN_SOLAR);
+#ifdef TEST_KETJU_REGION_LOG
+        printf("KETJU_MERGER %lld %.17g %llu %llu %llu %llu %.17g %.17g %.17g %d\n", (long long)All.Ti_Current, t, (unsigned long long)b[s].ID, (unsigned long long)b[s].Child,
+               (unsigned long long)b[v].ID, (unsigned long long)b[v].Child, mi->m1 / UNIT_MASS_IN_SOLAR, mi->m2 / UNIT_MASS_IN_SOLAR, mi->m_remnant / UNIT_MASS_IN_SOLAR, mi->is_collision);
+#endif
+    }
+    for(int i = 0; i < n; i++) {if(out[i].Merged == 1) {out[i].Data = d[i];}}
+}
+
+/* a member's own task: the mass, metals and record its region's integration gave it */
+static void ketju_apply_merger(int i, const struct ketju_result &r)
+{
+    P[i].Mass = r.Mass;
+    if(r.Merged == 1)
+    {
+#ifdef METALS
+        for(int k = 0; k < NUM_METAL_SPECIES; k++) {P[i].Metallicity[k] = r.Data.Metal[k];}
+#endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+        if(P[i].StarIdx > 0 && r.Data.Alive)
+        {
+            const int s = single_star_slot(P[i].StarIdx);
+            SingleStars.M_drawn[s] = r.Data.Drawn;
+#ifdef GALSF_RESOLVEDISM_WINDS
+            SingleStars.M_birth[s] = r.Data.Birth;
+#endif
+        }
+#endif
+    }
+    TreeMomentsStaleFlag = 1; /* the node masses follow at the next gravity call */
+    host_walk_shadow_update_particle(i);
+    gpu_particles_arena_invalidate();
+}
+#endif
+
 static struct ketju_body ketju_body_of(int i)
 {
     struct ketju_body b = {P[i].ID, P[i].ID_child_number, i, P[i].Type, P[i].Mass, P[i].KetjuTreeMass > 0 ? (double)P[i].KetjuTreeMass : P[i].Mass, {}, {}, {}, {}};
@@ -338,6 +482,9 @@ static struct ketju_body ketju_body_of(int i)
 #if defined(ADAPTIVE_GRAVSOFT_FORALL)
     b.Zeta[1] = P[i].AGS_zeta;
 #endif
+#endif
+#ifdef KETJU_MERGERS
+    ketju_merger_body(i, b.Radius, b.Data);
 #endif
     return b;
 }
@@ -382,7 +529,13 @@ static void ketju_print_integrated(const char *what, const std::vector<struct ke
 
 /* the start state of each region whose step is still running, on the task that integrated it: a snapshot or a restart in the middle of the
    step needs it. One entry per member, a region's members in a row (Count in each) */
-struct ketju_saved {MyIDType ID, Child; integertime T0, T1; int Count; double Mass, Pos[3], Vel[3], Com[6];};
+struct ketju_saved
+{
+    MyIDType ID, Child; integertime T0, T1; int Count; double Mass, Pos[3], Vel[3], Com[6];
+#ifdef KETJU_MERGERS
+    double Radius; /* contact radius in the units of MSTAR */
+#endif
+};
 static std::vector<struct ketju_saved> KetjuSaved;
 
 /* the physical time from t0 to t1, and the scale factor and Hubble rate at t1 */
@@ -432,6 +585,11 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
     kj_mstar_create_system(&R, 0, n, MPI_COMM_SELF);
     ketju_set_constants(&R);
     if(All.KetjuUseStarStarSoftening) {R.options->star_star_softening = All.ForceSoftening[4] * a0 * UNIT_LENGTH_IN_PC;}
+#ifdef KETJU_MERGERS
+    std::vector<double> radius(n); int collide = 0;
+    for(int i = 0; i < n; i++) {radius[i] = b[i].Radius * UNIT_LENGTH_IN_PC; collide |= (radius[i] > 0);}
+    if(collide) {R.collision_radius = radius.data();}
+#endif
     struct ketju_system_physical_state *ps = R.physical_state;
     ps->time = 0;
     for(int i = 0; i < n; i++)
@@ -451,6 +609,9 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
         struct ketju_saved sv = {b[i].ID, b[i].Child, t0, t1, n, ps->mass[i], {}, {}, {}};
         for(int k = 0; k < 3; k++) {sv.Pos[k] = ps->pos[i][k]; sv.Vel[k] = ps->vel[i][k];}
         for(int k = 0; k < 6; k++) {sv.Com[k] = com[k];}
+#ifdef KETJU_MERGERS
+        sv.Radius = radius[i];
+#endif
         KetjuSaved.push_back(sv);
     }
     ketju_state_change_units(&R, 1);
@@ -465,6 +626,9 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
         ketju_print_integrated("end", b, &R, com1);
 #endif
         ketju_pair_kicks(b, x, m, kick1, a1, dv);
+#ifdef KETJU_MERGERS
+        ketju_take_mergers(b, &R, out);
+#endif
         for(int i = 0; i < n; i++)
         {
             out[i].Done = 1; out[i].Mass = m[i];
@@ -493,6 +657,9 @@ static void ketju_write_back(const struct ketju_result &r, integertime step, std
         P[i].dp[k] += P[i].Mass * (chord - P[i].Vel[k]); /* the nodes' bulk velocity follows, as for a kick */
         P[i].Vel[k] = chord; P[i].KetjuFinalVel[k] = r.Vel[k];
     }
+#ifdef KETJU_MERGERS
+    if(r.Merged) {ketju_apply_merger(i, r);}
+#endif
     P[i].KetjuIntegrated = 1;
     moved.push_back(i);
 }
@@ -698,6 +865,11 @@ void ketju_output_states(int before)
         struct ketju_system_physical_state *ps = R.physical_state;
         ps->time = 0;
         for(int i = 0; i < n; i++) {ps->mass[i] = sv[i].Mass; for(int k = 0; k < 3; k++) {ps->pos[i][k] = sv[i].Pos[k]; ps->vel[i][k] = sv[i].Vel[k];}}
+#ifdef KETJU_MERGERS
+        std::vector<double> radius(n); int collide = 0; /* the same contacts as in the step */
+        for(int i = 0; i < n; i++) {radius[i] = sv[i].Radius; collide |= (radius[i] > 0);}
+        if(collide) {R.collision_radius = radius.data();}
+#endif
         ketju_state_change_units(&R, 1);
         const int failed = (t > sv->T0) ? kj_mstar_run_integrator(&R, dt * KETJU_TIME_UNIT) : 0; /* at the start: the saved state itself */
         ketju_state_change_units(&R, 0);

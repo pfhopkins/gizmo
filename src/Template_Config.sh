@@ -223,6 +223,7 @@
 #TEST_KETJU_MSTAR_PAIR          # TESTING ONLY: integrate the two particles with IDs 1 and 2 with MSTAR from TimeBegin to TimeMax at start-up and print the result (test/ketju_binary); the run itself is not changed. Requires KETJU_REGULARIZATION.
 #TEST_KETJU_REGION_LOG          # TESTING ONLY: print the stars every search for regions considers, the regions it finds, the steps it gives them, and the state of every region as MSTAR gets and returns it. Requires KETJU_REGULARIZATION.
 #TEST_KETJU_MASS_LOSS=1e-4    # TESTING ONLY: the stars integrated by MSTAR lose this fraction of their mass after each of their gravity calls, as with winds. Requires KETJU_REGULARIZATION.
+#KETJU_MERGE_STARS              # two live stars of a region merge inside MSTAR when they touch (the sum of their radii: from the stellar tables with GALSF_RESOLVEDISM_STELLAR_TABLES, else a main-sequence fit): the heavier takes the mass, momentum and metals of both, and the drawn and birth masses of the other's record (it keeps its age); the other is removed. Requires KETJU_REGULARIZATION.
 ## ----------------------------------------------------------------------------------------------------
 # -------------------------------------- arbitrary time-dependent dark energy equations-of-state, expansion histories, or gravitational constants
 #GR_TABULATED_COSMOLOGY         # enable reading tabulated cosmological/gravitational parameters (top-level switch)
