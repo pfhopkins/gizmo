@@ -15,6 +15,7 @@
 #include "../../mesh/kernel.h"
 #include "../gravtree_force_kernel.h" /* the walk's pair kernel, which the negative half-kicks take out */
 #include "../../mesh/gpu_neighbor_list.h" /* gizmo_motion_bound_raise */
+#include "../../system/gpu_particles_arena.h"
 #include "ketju_mstar_kokkos.h"
 
 #ifdef KETJU_REGULARIZATION
@@ -181,9 +182,74 @@ static std::vector<int> ketju_join_centers(const std::vector<struct ketju_center
     return first;
 }
 
+/* ---- shared steps ----
+   The members of a region take the shortest of their steps, so that MSTAR and the host cover one interval for all of them. A centre in no
+   region within twice the region radius of a member is put on the same step (and its step shortens the region's): it can then join the
+   region at the region's next step boundary, not only at its own, and the region resolves it while it approaches. Every task knows every
+   centre and its step from the search, so each moves its own stars without any communication. All these steps start now and each was
+   allowed by find_timesteps, so the shortest of them is allowed too: a star only ever moves to a shorter, active bin. */
+static void ketju_move_to_bin(int i, int bin)
+{
+    const int old = P[i].TimeBin, prev = PrevInTimeBin[i], next = NextInTimeBin[i];
+    if(bin == old) {return;}
+    TimeBinCount[old]--;
+    if(FirstInTimeBin[old] == i) {FirstInTimeBin[old] = next;}
+    if(LastInTimeBin[old] == i) {LastInTimeBin[old] = prev;}
+    if(prev >= 0) {NextInTimeBin[prev] = next;}
+    if(next >= 0) {PrevInTimeBin[next] = prev;}
+    if(TimeBinCount[bin] > 0) {PrevInTimeBin[i] = LastInTimeBin[bin]; NextInTimeBin[LastInTimeBin[bin]] = i; NextInTimeBin[i] = -1; LastInTimeBin[bin] = i;}
+    else {FirstInTimeBin[bin] = LastInTimeBin[bin] = i; PrevInTimeBin[i] = NextInTimeBin[i] = -1;}
+    TimeBinCount[bin]++;
+    P[i].TimeBin = bin;
+    P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
+}
+
+/* first: for each centre the first one of its region (as ketju_join_centers gives it); size: centres per region. Sets the shared steps in
+   centers and on the local stars; returns the steps the centres had before (for the log) */
+static std::vector<integertime> ketju_share_steps(std::vector<struct ketju_center> &centers, const std::vector<int> &first, const std::vector<int> &size)
+{
+    const int n = (int)centers.size();
+    std::vector<integertime> before(n);
+    std::vector<int> group(first); /* regions, joined with the neighbours of their members */
+    auto root = [&](int i) {while(group[i] != i) {i = group[i] = group[group[i]];} return i;};
+    const double reach = 2 * All.KetjuRegionRadius;
+    const struct ketju_grid grid(reach / All.cf_atime);
+    std::unordered_map<unsigned long long, std::vector<int>> cells; /* members only */
+    for(int i = 0; i < n; i++) {before[i] = centers[i].Step; if(size[first[i]] >= 2) {cells[grid.key(centers[i].Pos, 0, 0, 0)].push_back(i);}}
+    for(int i = 0; i < n; i++)
+    {
+        if(size[first[i]] >= 2) {continue;}
+        for(int dx = -1; dx <= 1; dx++) {for(int dy = -1; dy <= 1; dy++) {for(int dz = -1; dz <= 1; dz++)
+        {
+            auto cell = cells.find(grid.key(centers[i].Pos, dx, dy, dz));
+            if(cell == cells.end()) {continue;}
+            for(int j : cell->second)
+            {
+                double dr[3]; for(int k = 0; k < 3; k++) {dr[k] = centers[i].Pos[k] - centers[j].Pos[k];}
+                gravity_box_nearest_image(dr[0], dr[1], dr[2], -1);
+                if((dr[0]*dr[0] + dr[1]*dr[1] + dr[2]*dr[2]) * All.cf_atime * All.cf_atime >= reach * reach) {continue;}
+                const int p = root(i), q = root(j);
+                if(p != q) {group[std::max(p, q)] = std::min(p, q);}
+            }
+        }}}
+    }
+    std::vector<integertime> shortest(n, TIMEBASE); std::vector<int> count(n, 0);
+    for(int i = 0; i < n; i++) {const int g = root(i); count[g]++; if(centers[i].Step > 0) {shortest[g] = std::min(shortest[g], centers[i].Step);}}
+    int moved = 0;
+    for(int i = 0; i < n; i++)
+    {
+        const int g = root(i);
+        if(count[g] < 2 || shortest[g] >= centers[i].Step) {continue;}
+        centers[i].Step = shortest[g];
+        if(centers[i].Task == ThisTask) {ketju_move_to_bin(centers[i].Index, get_timestep_bin(shortest[g])); moved++;}
+    }
+    if(moved) {gpu_particles_arena_invalidate();} /* steps set on the host after the timestep pass: the device copy is re-uploaded */
+    return before;
+}
+
 #ifdef TEST_KETJU_REGION_LOG
 /* test: the centres a search was given and the regions it found */
-static void ketju_print_regions(const std::vector<struct ketju_center> &centers)
+static void ketju_print_regions(const std::vector<struct ketju_center> &centers, const std::vector<integertime> &before)
 {
     if(ThisTask != 0) {return;}
     printf("KETJU_SEARCH %lld %.17g %d %d\n", (long long)All.Ti_Current, All.Time, (int)centers.size(), (int)KetjuRegions.size());
@@ -193,6 +259,7 @@ static void ketju_print_regions(const std::vector<struct ketju_center> &centers)
                c.Pos[0], c.Pos[1], c.Pos[2], c.Vel[0], c.Vel[1], c.Vel[2]);
     }
     for(size_t r = 0; r < KetjuRegions.size(); r++) {for(const auto &c : KetjuRegions[r]) {printf("KETJU_MEMBER %d %llu\n", (int)r, (unsigned long long)c.ID);}}
+    for(size_t i = 0; i < centers.size(); i++) {printf("KETJU_STEP %llu %lld %lld\n", (unsigned long long)centers[i].ID, (long long)before[i], (long long)centers[i].Step);}
     fflush(stdout);
 }
 #endif
@@ -210,6 +277,8 @@ void ketju_find_regions(void)
     const std::vector<int> first = ketju_join_centers(centers);
     std::vector<int> size(centers.size(), 0), region(centers.size());
     for(int f : first) {size[f]++;}
+    const std::vector<integertime> before = ketju_share_steps(centers, first, size);
+    (void)before;
     for(size_t i = 0; i < centers.size(); i++)
     {
         const int f = first[i];
@@ -218,7 +287,7 @@ void ketju_find_regions(void)
         KetjuRegions[region[f]].push_back(centers[i]);
     }
 #ifdef TEST_KETJU_REGION_LOG
-    ketju_print_regions(centers);
+    ketju_print_regions(centers, before);
 #endif
 }
 
@@ -234,9 +303,23 @@ void ketju_find_regions(void)
 struct ketju_body /* a member as its task sends it: the state after the first half-kick */
 {
     MyIDType ID, Child; int Index, Type;
-    double Mass, Pos[3], Vel[3], Soft[2], Zeta[2]; /* softening and AGS zeta as the walk uses them: [0] as target, [1] as source */
+    double Mass, TreeMass, Pos[3], Vel[3], Soft[2], Zeta[2]; /* TreeMass: the mass the last gravity call used; softening and AGS zeta as the walk uses them: [0] as target, [1] as source */
 };
-struct ketju_result {MyIDType ID, Child; int Index, Done; double Pos[3], Vel[3];}; /* comoving end position, end velocity (code units) */
+struct ketju_result {MyIDType ID, Child; int Index, Done; double Pos[3], Vel[3], Mass;}; /* comoving end position, end velocity (code units), mass */
+
+/* The other members of a region, as the tasks holding a member see them at the gravity call that ends the step. Another task's tree
+   reaches this one as copies made at the last tree build, which between builds move on straight lines; the opening kick of the next step
+   takes out the exact pair force, so the walk must see the partners where they are. The integrating task sends every task holding a
+   member the end states of all members (with the results, no further message), and before the gravity call at the end of the step each
+   such task overwrites its copies of the members on other tasks (ketju_refresh_partner_copies). */
+struct ketju_partner {MyIDType ID; integertime Ti; double Pos[3], Vel[3], Mass;};
+static std::vector<struct ketju_partner> KetjuPartners;
+static void ketju_note_partner(const struct ketju_result &r, integertime ti)
+{
+    struct ketju_partner q = {r.ID, ti, {}, {}, r.Mass};
+    for(int k = 0; k < 3; k++) {q.Pos[k] = r.Pos[k]; q.Vel[k] = r.Vel[k];}
+    KetjuPartners.push_back(q);
+}
 
 /* a region is integrated if its members all have the same step: the same on every task (the search gathered the steps) */
 static int ketju_region_is_integrated(const std::vector<struct ketju_center> &region)
@@ -247,7 +330,7 @@ static int ketju_region_is_integrated(const std::vector<struct ketju_center> &re
 
 static struct ketju_body ketju_body_of(int i)
 {
-    struct ketju_body b = {P[i].ID, P[i].ID_child_number, i, P[i].Type, P[i].Mass, {}, {}, {}, {}};
+    struct ketju_body b = {P[i].ID, P[i].ID_child_number, i, P[i].Type, P[i].Mass, P[i].KetjuTreeMass > 0 ? (double)P[i].KetjuTreeMass : P[i].Mass, {}, {}, {}, {}};
     for(int k = 0; k < 3; k++) {b.Pos[k] = P[i].Pos[k]; b.Vel[k] = P[i].Vel[k];}
     b.Soft[0] = b.Soft[1] = ForceSoftening_KernelRadius(i);
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
@@ -302,7 +385,7 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
 {
     const int n = (int)b.size();
     out.assign(n, {});
-    for(int i = 0; i < n; i++) {out[i].ID = b[i].ID; out[i].Child = b[i].Child; out[i].Index = b[i].Index; out[i].Done = 0;}
+    for(int i = 0; i < n; i++) {out[i].ID = b[i].ID; out[i].Child = b[i].Child; out[i].Index = b[i].Index; out[i].Done = 0; out[i].Mass = b[i].Mass;}
     const integertime t0 = All.Ti_Current, t1 = t0 + step, tmid = t0 + step / 2;
     double a0 = All.cf_atime, a1 = a0, hub0 = 0, hub1 = 0, kick0, kick1, dt;
     if(All.ComovingIntegrationOn)
@@ -313,17 +396,17 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
     kick0 = get_gravkick_factor(t0, tmid, -1, 0); kick1 = get_gravkick_factor(tmid, t1, -1, 0);
     /* centre of mass, nearest images of the first member */
     double M = 0, com[6] = {0, 0, 0, 0, 0, 0};
-    std::vector<double> x(3 * n), m(n);
+    std::vector<double> x(3 * n), m(n), mt(n);
     for(int i = 0; i < n; i++)
     {
         double d[3]; for(int k = 0; k < 3; k++) {d[k] = b[i].Pos[k] - b[0].Pos[k];}
         gravity_box_nearest_image(d[0], d[1], d[2], -1);
         for(int k = 0; k < 3; k++) {x[3*i+k] = b[0].Pos[k] + d[k]; com[k] += b[i].Mass * d[k]; com[3+k] += b[i].Mass * b[i].Vel[k];}
-        m[i] = b[i].Mass; M += b[i].Mass;
+        m[i] = b[i].Mass; mt[i] = b[i].TreeMass; M += b[i].Mass;
     }
     for(int k = 0; k < 3; k++) {com[k] = b[0].Pos[k] + com[k] / M; com[3+k] /= M;}
     std::vector<double> dv;
-    const double r_max = ketju_pair_kicks(b, x, m, kick0, a0, dv);
+    const double r_max = ketju_pair_kicks(b, x, mt, kick0, a0, dv); /* the force the opening kick used: with the masses of its gravity call */
 #ifdef PMGRID
     { /* the mesh carries the long-range part of the members' mutual force, which MSTAR also has: it must be small, 1 - S(r) <= 1.1e-2 for r <= r_s / 2 */
         double rs = All.Asmth[0];
@@ -366,7 +449,7 @@ static void ketju_integrate_region(const std::vector<struct ketju_body> &b, inte
         ketju_pair_kicks(b, x, m, kick1, a1, dv);
         for(int i = 0; i < n; i++)
         {
-            out[i].Done = 1;
+            out[i].Done = 1; out[i].Mass = m[i];
             for(int k = 0; k < 3; k++)
             {
                 out[i].Pos[k] = x[3*i+k];
@@ -438,18 +521,21 @@ void ketju_run_integration(void)
         for(const auto &c : reg) {b.push_back(c.Task == ThisTask ? ketju_body_of(c.Index) : recvb[c.Task][taken[c.Task]++]);}
         std::vector<struct ketju_result> out;
         ketju_integrate_region(b, reg[0].Step, out);
+        std::vector<int> to; /* the other tasks holding members: each gets the whole region */
+        for(const auto &c : reg) {if(c.Task != ThisTask && std::find(to.begin(), to.end(), c.Task) == to.end()) {to.push_back(c.Task);}}
+        for(int t : to) {sendr[t].insert(sendr[t].end(), out.begin(), out.end());}
         for(size_t q = 0; q < reg.size(); q++)
         {
-            if(reg[q].Task == ThisTask) {ketju_write_back(out[q], reg[0].Step, moved);} else {sendr[reg[q].Task].push_back(out[q]);}
+            if(reg[q].Task == ThisTask) {ketju_write_back(out[q], reg[0].Step, moved);} else if(out[q].Done) {ketju_note_partner(out[q], All.Ti_Current + reg[0].Step);}
         }
     }
-    /* the results back to the members' tasks, again in the order of the regions */
+    /* the results back to the members' tasks, again in the order of the regions: every member of a region to each task holding one */
     std::vector<int> nback(NTask, 0);
     for(int r = 0; r < nr; r++)
     {
         const auto &reg = KetjuRegions[r];
         if(!ketju_region_is_integrated(reg) || reg[0].Task == ThisTask) {continue;}
-        for(const auto &c : reg) {if(c.Task == ThisTask) {nback[reg[0].Task]++;}}
+        for(const auto &c : reg) {if(c.Task == ThisTask) {nback[reg[0].Task] += (int)reg.size(); break;}}
     }
     for(int t = 0; t < NTask; t++)
     {
@@ -465,9 +551,43 @@ void ketju_run_integration(void)
     {
         const auto &reg = KetjuRegions[r];
         if(!ketju_region_is_integrated(reg) || reg[0].Task == ThisTask) {continue;}
-        for(const auto &c : reg) {if(c.Task == ThisTask) {ketju_write_back(recvr[reg[0].Task][taken[reg[0].Task]++], reg[0].Step, moved);}}
+        int holds = 0; for(const auto &c : reg) {holds |= (c.Task == ThisTask);}
+        if(!holds) {continue;}
+        for(const auto &c : reg)
+        {
+            const struct ketju_result &res = recvr[reg[0].Task][taken[reg[0].Task]++];
+            if(c.Task == ThisTask) {ketju_write_back(res, reg[0].Step, moved);} else if(res.Done) {ketju_note_partner(res, All.Ti_Current + reg[0].Step);}
+        }
     }
     if(!moved.empty()) {gizmo_motion_bound_raise(moved.data(), (int)moved.size());} /* velocities set outside the kick: the nodes must cover the drift */
+}
+
+/* before the gravity call: the copies of the members of other tasks (from the last tree build) take the states the integration gave them
+   for this time; work per member only. A member not imported as a single leaf here is not refreshed (counted in the log under
+   TEST_KETJU_REGION_LOG): the walk then cannot have used it as a leaf either */
+void ketju_refresh_partner_copies(void)
+{
+    if(KetjuPartners.empty()) {return;}
+    std::vector<struct ketju_partner> keep;
+    for(const auto &q : KetjuPartners)
+    {
+        if(q.Ti > All.Ti_Current) {keep.push_back(q); continue;}
+        if(q.Ti < All.Ti_Current) {continue;}
+        const int done = let_ketju_refresh_foreign_leaf(q.ID, q.Pos, q.Vel, q.Mass);
+#ifdef TEST_KETJU_REGION_LOG
+        printf("KETJU_REFRESH %d %llu %d\n", ThisTask, (unsigned long long)q.ID, done);
+#else
+        (void)done;
+#endif
+    }
+    KetjuPartners.swap(keep);
+}
+
+/* at the end of compute_grav_accelerations: the masses the force was computed with, which the opening kick of the next step will use even
+   if the stars lose mass in between (winds, feedback); the start of the integration takes this force out */
+void ketju_record_tree_mass(void)
+{
+    for(int i : ActiveParticleList) {if(P[i].Type == 4) {P[i].KetjuTreeMass = P[i].Mass;}}
 }
 
 /* at the start of do_second_halfstep_kick: members whose step ends now take their end velocity back from the chord velocity */
@@ -480,6 +600,11 @@ void ketju_set_end_velocities(void)
         for(int k = 0; k < 3; k++) {P[i].dp[k] += P[i].Mass * (P[i].KetjuFinalVel[k] - P[i].Vel[k]); P[i].Vel[k] = P[i].KetjuFinalVel[k];}
         P[i].KetjuIntegrated = 0;
         moved.push_back(i);
+#ifdef TEST_KETJU_MASS_LOSS /* test: the members lose this fraction of their mass after each gravity call, as with winds */
+        for(int k = 0; k < 3; k++) {P[i].dp[k] -= TEST_KETJU_MASS_LOSS * P[i].Mass * P[i].Vel[k];}
+        P[i].Mass *= 1 - TEST_KETJU_MASS_LOSS;
+        host_walk_shadow_update_particle(i);
+#endif
     }
     if(!moved.empty()) {gizmo_motion_bound_raise(moved.data(), (int)moved.size());}
 }

@@ -70,6 +70,9 @@ void kj_mstar_free_system(struct ketju_system *R)
 void kj_mstar_release_device_state(void)
 {
     for(ketju_mstar_side *side : ketju_live_systems) {delete side->sys; side->sys = nullptr;}
+#ifndef HERMITE_FOREIGN_SOURCE_TABLE
+    let_foreign_leaf_id_release(); /* the imported leaves' IDs (LET_FOREIGN_LEAF_IDS) are Kokkos memory too */
+#endif
 }
 
 /* integrates the state of R with MSTAR on this task; returns 0, or the code of the stop it requested, with the state unchanged */

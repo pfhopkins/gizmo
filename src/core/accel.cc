@@ -47,6 +47,9 @@ void compute_grav_accelerations(void)
 #endif
 
   {
+#ifdef KETJU_REGULARIZATION
+    ketju_refresh_partner_copies(); /* the copies of the members on other tasks, where the integration put them */
+#endif
     gravity_tree();		/* computes gravity accel. */
 
     /* For the first timestep, we redo it to allow usage of relative opening criterion for consistent accuracy.
@@ -58,6 +61,9 @@ void compute_grav_accelerations(void)
        run() asks for that build once the first step is complete. */
 #else
     if(All.TypeOfOpeningCriterion == 1 && All.Ti_Current == 0) {TreeReconstructFlag = 1; gravity_tree();}
+#endif
+#ifdef KETJU_REGULARIZATION
+    ketju_record_tree_mass();
 #endif
   }
 
