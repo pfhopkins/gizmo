@@ -2307,7 +2307,7 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     /* Reserve row capacity BEFORE cool_sc_elig mutates delayed-cooling IR cells so a
      * capacity/OOM refusal declines cleanly pre-write with zero partial state mutation. */
     if(active_gas_est > COOL_SCOPED_MAX_CAP) {return false;}
-    const int reserve_rows = (active_gas_est > 0) ? (int)active_gas_est : 1;
+    const int reserve_rows = std::min(active.count, std::max(1, (int)active_gas_est));
     if(!cooling_scoped_reserve_scan(active.count) || !cooling_scoped_reserve_rows(reserve_rows)) {return false;}
     cooling_tables_sync_host_scalars();
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -2326,7 +2326,31 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     const auto eos = eos_tables_view();
     (void) eos;
     int n_elig = 0;
-    bool scan_ok = false;
+    /* The count and the gathered prefix can share one fence. Only the CPU
+     * solver needs the exact count. A larger-than-expected list reuses the
+     * completed selection and gathers again after sizing the scratch. */
+    const auto submit_gather = [&](int rows, const particle_data *kp, const gas_cell_data *kc) {
+        const int *ids = g_cool_sc.d_ids;
+        const int *count = g_cool_sc.d_cnt;
+        auto *d_p = g_cool_sc.d_p;
+        auto *d_c = g_cool_sc.d_c;
+        Kokkos::parallel_for("cool_sc_gather", Kokkos::RangePolicy<>(exec, 0, rows),
+            KOKKOS_LAMBDA(const int j) {
+                if(j >= *count || gizmo_gpu_device_has_error()) {return;}
+                const int i = ids[j];
+                d_p[j] = kp[i];
+                d_c[j] = kc[i];
+            });
+        Kokkos::deep_copy(exec, PinP(g_cool_sc.h_p, (size_t)rows), DevP(d_p, (size_t)rows));
+        Kokkos::deep_copy(exec, PinC(g_cool_sc.h_c, (size_t)rows), DevC(d_c, (size_t)rows));
+#if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
+        using DevIds = Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        using PinIds = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+        Kokkos::deep_copy(exec, PinIds(g_cool_sc.h_ids, (size_t)rows), DevIds(ids, (size_t)rows));
+#endif
+    };
+
+    bool gather_ok = false;
     {
         auto phase = device_begin(0, all_fields, "cool_scoped_elig");
         auto *kp = phase.p;
@@ -2370,69 +2394,10 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
                     if(final && k == active.count - 1) {*packed_cnt = count;}
                 });
             Kokkos::deep_copy(exec, PinCnt(g_cool_sc.h_cnt), DevCnt(packed_cnt));
-            exec.fence("cool_sc_count");
-            scan_ok = !gizmo_gpu_check_last_error("cool_sc_compact", active.count);
-            if(scan_ok) {n_elig = *g_cool_sc.h_cnt;}
-        } catch(const std::exception &) {
-            try { exec.fence("cool_sc_elig_rec"); }
-            catch(...) {
-                gizmo_fatal_hard_exit_reviewed(90009003, "cooling_scoped_host_solve_native: elig recovery fence failed",
-                                              __FILE__, __LINE__, __FUNCTION__);
-            }
-            scan_ok = false;
-        }
-        device_end(phase);
-    }
-    if(!scan_ok) {
-#if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
-        gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: eligibility failed after potential IR mutation",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        return true;
-#else
-        return false;
-#endif
-    }
-    if(n_elig == 0) {
-        const double done_t = my_second();
-        cool_rank_totals.cool_total_s_cum += timediff(enter, done_t);
-        cool_rank_totals.pre_cool_s_cum   += timediff(cool_step_start, enter);
-        return true;
-    }
-    if(n_elig > COOL_SCOPED_MAX_CAP || !cooling_scoped_reserve_rows(n_elig)) {
-#if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
-        gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: row reserve failed after potential IR mutation",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        return true;
-#else
-        return false;
-#endif
-    }
-    OTH_CONTROL_SITE(CoolingScopedHostFallback);
-
-    bool gather_ok = false;
-    {
-        auto phase = device_begin(all_fields, 0, "cool_scoped_gather");
-        const auto *kp = phase.p;
-        const auto *kc = phase.cell;
-        const int *d_ids = g_cool_sc.d_ids;
-        auto *d_p = g_cool_sc.d_p;
-        auto *d_c = g_cool_sc.d_c;
-        try {
-            Kokkos::parallel_for("cool_sc_gather", Kokkos::RangePolicy<>(exec, 0, n_elig),
-                KOKKOS_LAMBDA(const int j) {
-                    const int i = d_ids[j];
-                    d_p[j] = kp[i];
-                    d_c[j] = kc[i];
-                });
-            Kokkos::deep_copy(exec, PinP(g_cool_sc.h_p, (size_t)n_elig), DevP(d_p, (size_t)n_elig));
-            Kokkos::deep_copy(exec, PinC(g_cool_sc.h_c, (size_t)n_elig), DevC(d_c, (size_t)n_elig));
-#if (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)) && defined(RADTRANSFER) && !defined(RT_COMOVING)
-            using DevIds = Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-            using PinIds = Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-            Kokkos::deep_copy(exec, PinIds(g_cool_sc.h_ids, (size_t)n_elig), DevIds(d_ids, (size_t)n_elig));
-#endif
+            submit_gather(reserve_rows, kp, kc);
             exec.fence("cool_sc_gather");
-            gather_ok = !gizmo_gpu_check_last_error("cool_sc_gather", n_elig);
+            gather_ok = !gizmo_gpu_check_last_error("cool_sc_gather", active.count);
+            if(gather_ok) {n_elig = *g_cool_sc.h_cnt;}
         } catch(const std::exception &) {
             try { exec.fence("cool_sc_gather_rec"); }
             catch(...) {
@@ -2445,13 +2410,54 @@ static bool cooling_scoped_host_solve_native(const StepActiveDeviceView &active,
     }
     if(!gather_ok) {
 #if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
-        gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: gather failed after potential IR mutation",
+        gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: selection or gather failed after potential IR mutation",
                                       __FILE__, __LINE__, __FUNCTION__);
         return true;
 #else
         return false;
 #endif
     }
+    if(n_elig == 0) {
+        const double done_t = my_second();
+        cool_rank_totals.cool_total_s_cum += timediff(enter, done_t);
+        cool_rank_totals.pre_cool_s_cum   += timediff(cool_step_start, enter);
+        return true;
+    }
+    if(n_elig > reserve_rows) {
+        if(n_elig > COOL_SCOPED_MAX_CAP || !cooling_scoped_reserve_rows(n_elig)) {
+#if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+            gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: row reserve failed after potential IR mutation",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return true;
+#else
+            return false;
+#endif
+        }
+        auto phase = device_begin(all_fields, 0, "cool_scoped_gather");
+        try {
+            submit_gather(n_elig, phase.p, phase.cell);
+            exec.fence("cool_sc_gather");
+            gather_ok = !gizmo_gpu_check_last_error("cool_sc_gather", n_elig);
+        } catch(const std::exception &) {
+            try { exec.fence("cool_sc_gather_rec"); }
+            catch(...) {
+                gizmo_fatal_hard_exit_reviewed(90009003, "cooling_scoped_host_solve_native: gather recovery fence failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            gather_ok = false;
+        }
+        device_end(phase);
+        if(!gather_ok) {
+#if defined(GALSF_FB_TURNOFF_COOLING) && defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+            gizmo_request_controlled_stop(90009001, "cooling_scoped_host_solve_native: gather failed after potential IR mutation",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return true;
+#else
+            return false;
+#endif
+        }
+    }
+    OTH_CONTROL_SITE(CoolingScopedHostFallback);
 
     const double t1 = my_second();
     auto *hp = g_cool_sc.h_p;
