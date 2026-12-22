@@ -2457,6 +2457,7 @@ void ml_ss_launch_interior_self_grav_pot_kernel(
             d_w_loc(k) = 0.5 * G_const * w_sum;
         });
 }
+#endif /* !GIZMO_ML_STANDALONE_TEST */
 
 /* 4c. Mode 1 O(1) Neural Gas Propagator + Exact Propagated-Trajectory COOL_DISK_BETA Quadrature (P1-1):
  * Evaluates the actual propagated orbit position r(t_m) (eccentric radial + azimuthal + vertical
@@ -3060,7 +3061,6 @@ void ml_ss_launch_neural_gas_propose_kernel(
             d_ok(k) = ok ? 1 : 0;
         });
 }
-#endif
 
 /* 4. Mode 1 O(1) Companion-Pinned 3D Neural Super-Stepper GPU Inference Kernel */
 void ml_ss_launch_neural_propose_kernel(
@@ -13423,10 +13423,14 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                      * and (ii) stationary-certified nonzero anchor trajectory (use_kdk_mode=0) verifying live
                      * anchor-trajectory cooling + endpoint (rb1, vb1) consistency against KDK reference! */
                     MlArchSpec z_tor{}, z_sec{};
-                    ml_build_mlp_arch(2, 10, 4, 1, ML_ACT_TANH, z_tor);
-                    ml_build_mlp_arch(8,  6, 4, 1, ML_ACT_TANH, z_sec);
-                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_ztor("ml_ss_u8e_ztor", std::max(1, z_tor.n_params));
-                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_zsec("ml_ss_u8e_zsec", std::max(1, z_sec.n_params));
+                    z_tor.in_dim = 2; z_tor.raw_out_dim = 10; z_tor.val_target_dim = 10; z_tor.head_kind = ML_HEAD_VECTOR;
+                    z_tor.n_layers = 1; z_tor.layers[0] = {ML_LAYER_DENSE, 2, 10, ML_ACT_LINEAR, 0, 0, 0, 0};
+                    ml_arch_finalize(z_tor);
+                    z_sec.in_dim = 8; z_sec.raw_out_dim = 6; z_sec.val_target_dim = 6; z_sec.head_kind = ML_HEAD_VECTOR;
+                    z_sec.n_layers = 1; z_sec.layers[0] = {ML_LAYER_DENSE, 8, 6, ML_ACT_LINEAR, 0, 0, 0, 0};
+                    ml_arch_finalize(z_sec);
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_ztor("ml_ss_u8e_ztor", std::max<size_t>(1u, z_tor.n_params));
+                    Kokkos::View<double *, Kokkos::DefaultExecutionSpace> d_zsec("ml_ss_u8e_zsec", std::max<size_t>(1u, z_sec.n_params));
                     Kokkos::deep_copy(exec_t, d_ztor, 0.0);
                     Kokkos::deep_copy(exec_t, d_zsec, 0.0);
                     double loc_nn_ma_err = 0.0;
