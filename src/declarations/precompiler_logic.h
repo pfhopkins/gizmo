@@ -1863,6 +1863,9 @@
 #endif
 #endif
 
+#if defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS) && !defined(OUTPUT_MASS_METAL_ENERGY_LEDGER)
+#error "OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
+#endif
 #ifdef OUTPUT_ENERGY_STEP_TRACE /* system/energy_step_trace.cc: E = the ledger's energy state rows; refused where E would miss a component */
 #ifndef OUTPUT_MASS_METAL_ENERGY_LEDGER
 #error "OUTPUT_ENERGY_STEP_TRACE reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"

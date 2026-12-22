@@ -1339,6 +1339,9 @@ endif
 ifeq (OUTPUT_ENERGY_STEP_TRACE,$(findstring OUTPUT_ENERGY_STEP_TRACE,$(CONFIGVARS)))
 GPU_OBJS += system/energy_step_trace.o
 endif
+ifeq (OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS,$(findstring OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS,$(CONFIGVARS)))
+GPU_OBJS += system/mass_balance_steps.o
+endif
 
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
@@ -1624,6 +1627,8 @@ system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/energy_step_trace.o: system/energy_step_trace.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+system/mass_balance_steps.o: system/mass_balance_steps.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

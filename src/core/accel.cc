@@ -97,7 +97,9 @@ void compute_hydro_densities_and_forces(void)
         cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
 #ifdef GALSF /* PFH set of feedback routines (thermal, photo-ionization, radiation pressure), coupled discretely just -before- the hydro force is computed; mechanical feedback is coupled after the closing kick (run.cc) */
+        LEDGER_STEP("pre_local_feedback");
         compute_stellar_feedback();
+        LEDGER_STEP("post_local_feedback");
 #endif
 
         /* Hydro corridor begin: in Mode A (any rank count) imports the gas

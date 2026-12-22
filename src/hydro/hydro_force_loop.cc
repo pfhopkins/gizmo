@@ -1898,7 +1898,9 @@ void hydro_force(void)
     cr_shock_surface_reconstruction();
 
     double t_postloop_start = my_second();
+    LEDGER_STEP("pre_hydro_final");
     hydro_final_operations_and_cleanup();
+    LEDGER_STEP("post_hydro_final");
     double t_postloop = timediff(t_postloop_start, my_second());
     (void)t_postloop;
 
