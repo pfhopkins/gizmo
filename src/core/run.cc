@@ -439,7 +439,7 @@ void run(void)
 #ifdef MHD_MODIFIED_GRADIENT
         if(All.ActiveFractionForMGSweep <= 1.0) {mg_sweep_frac = All.ActiveFractionForMGSweep;}
 #endif
-#if defined(HYDRO_EXACT_FACE_CLOSURE) && (NUMDIMS > 1)
+#ifdef HYDRO_EXACT_FACE_CLOSURE /* same gate as decide_mg_step, which drifts all gas in every dimension */
         fc_sweep_frac = (All.NumCurrentTiStep <= 2) ? 0.0 : (double)(HYDRO_FACE_CLOSURE_ACTIVE_FRAC);
 #endif
         const double all_gas_sweep_frac = DMIN(mg_sweep_frac, fc_sweep_frac);

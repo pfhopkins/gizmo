@@ -731,7 +731,8 @@ void hydro_core_meshless_compute_pair(
                                 (double)CellP[j].Gradients.Pressure[1] * g_fac,
                                 (double)CellP[j].Gradients.Pressure[2] * g_fac};
         const auto Wh_i = gizmo_regular_grid::muscl_hancock_predict(W_i_rg, grho_i, gv_i, gP_i, gamma_rg, half_dt_pair, NUMDIMS);
-        const double gamma_rg_j = (CellP[j].gamma_eos_value() > 1.0001) ? (double)CellP[j].gamma_eos_value() : (double)GAMMA_DEFAULT; /* each side with its own index */
+        const double gamma_eos_j = (double)CellP[j].gamma_eos_value();
+        const double gamma_rg_j = (gamma_eos_j > 1.0001) ? gamma_eos_j : (double)GAMMA_DEFAULT; /* each side with its own index */
         const auto Wh_j = gizmo_regular_grid::muscl_hancock_predict(W_j_rg, grho_j, gv_j, gP_j, gamma_rg_j, half_dt_pair, NUMDIMS);
         const Vec3<double> off_i_phys = Vec3<double>{distance_from_i[0], distance_from_i[1], distance_from_i[2]} * All.cf_atime;
         const Vec3<double> off_j_phys = Vec3<double>{distance_from_j[0], distance_from_j[1], distance_from_j[2]} * All.cf_atime;
