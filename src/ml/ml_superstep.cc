@@ -1720,36 +1720,127 @@ static bool ml_ss_cycle_decomposed_betacool_dev(
     return isfinite(u_out) && isfinite(duc_out);
 }
 
+/* Exact azimuthal average of gravity potential & radial gradient in the disk midplane orthogonal
+ * to n_hat = disk_axis: since every l=2 harmonic is traceless, <e^T Q e>_phi = -0.5 * (n^T Q n)
+ * = -0.5 * Phi_{2}(R * n_hat). Zero struct copies, strictly axisymmetric in R (R12 P0-2). */
+KOKKOS_INLINE_FUNCTION
+static void ml_ss_eval_grav_midplane_axisym_dev(
+    const MlSsMonopoleSpline &sp_grav, const MlSsPot3dShells &sh_grav,
+    double R_eff, const double n_hat[3], double &pg_out, double &dpg_dR_out)
+{
+    const double r = (R_eff > 1.0e-30) ? R_eff : 1.0e-30;
+    double pm = 0.0, dpm = 0.0;
+    ml_ss_eval_mono_only_dev(sp_grav, sh_grav, r, pm, dpm);
+    if(sh_grav.mp_has_quad) {
+        const double xh = n_hat[0], yh = n_hat[1], zh = n_hat[2];
+        const double Y[5] = {
+            2.0 * zh * zh - xh * xh - yh * yh,
+            xh * xh - yh * yh,
+            xh * yh,
+            yh * zh,
+            zh * xh
+        };
+        const double u = log(r);
+        const double u_max = sh_grav.mp_u0 + (double)(ML_SS_MP_KNOTS - 1) * sh_grav.mp_du;
+        int bi[4];
+        double bv[4], dbv[4];
+        ml_ss_bspline3_eval_dev(u, sh_grav.mp_u0, sh_grav.mp_du, bi, bv, dbv);
+        double p3 = 0.0, dp3_du = 0.0;
+        for(int m = 0; m < 5; m++) {
+            double c_val = 0.0, dc_du = 0.0;
+            for(int q = 0; q < 4; q++) {
+                const double w = sh_grav.mp_q[m][bi[q]];
+                c_val += w * bv[q];
+                dc_du += w * dbv[q];
+            }
+            if(u < sh_grav.mp_u0) {
+                const double sc = exp(2.0 * (u - sh_grav.mp_u0));
+                c_val *= sc;
+                dc_du  = 2.0 * c_val;
+            } else if(u > u_max) {
+                const double sc = exp(-3.0 * (u - u_max));
+                c_val *= sc;
+                dc_du  = -3.0 * c_val;
+            }
+            p3     += c_val * Y[m];
+            dp3_du += dc_du * Y[m];
+        }
+        pm  -= 0.5 * p3;
+        dpm -= 0.5 * (dp3_du / r);
+    }
+    pg_out     = pm;
+    dpg_dR_out = dpm;
+}
+
 /* Barotropic specific enthalpy potential h_baro = Phi_eff - Phi_grav evaluated along the orbit:
- * for disk vertical hydrostatic balance (gas_disk_vert=1), evaluates on the projected midplane
- * radius R so zero-mean vertical epicyclic bounces cannot clip u at u_min while preserving exact
- * time-resolved radial compression/expansion; for general 3D non-disk gas, evaluates full 3D (R12 P0-2). */
+ * for disk vertical hydrostatic balance (gas_disk_vert=1), evaluates axisymmetric midplane
+ * Phi_eff_mono(R) - <Phi_grav(R, z=0)>_phi so neither vertical bounces nor unmatched non-axisymmetric
+ * gravity quadrupole terms contaminate h_baro(R); for general 3D non-disk gas, evaluates full 3D! */
 KOKKOS_INLINE_FUNCTION
 static double ml_ss_eval_hydro_enthalpy_dev(
     const MlSsMonopoleSpline &sp_eff, const MlSsPot3dShells &sh_eff,
     const MlSsMonopoleSpline &sp_grav, const MlSsPot3dShells &sh_grav,
     double qx, double qy, double qz)
 {
-    double ex = qx, ey = qy, ez = qz;
     if(sh_eff.gas_disk_vert) {
         const double nx = sh_eff.disk_axis[0], ny = sh_eff.disk_axis[1], nz = sh_eff.disk_axis[2];
         const double zc = qx*nx + qy*ny + qz*nz;
-        ex = qx - zc * nx;
-        ey = qy - zc * ny;
-        ez = qz - zc * nz;
+        const double Rx = qx - zc * nx, Ry = qy - zc * ny, Rz = qz - zc * nz;
+        const double eps_cyl = (sp_eff.r_min > 0.0) ? (1.0e-6 * sp_eff.r_min) : 1.0e-10;
+        const double Reff = sqrt(Rx*Rx + Ry*Ry + Rz*Rz + eps_cyl*eps_cyl);
+        double pe = 0.0, dpe = 0.0, pg = 0.0, dpg = 0.0;
+        ml_ss_eval_mono_only_dev(sp_eff, sh_eff, Reff, pe, dpe);
+        ml_ss_eval_grav_midplane_axisym_dev(sp_grav, sh_grav, Reff, sh_eff.disk_axis, pg, dpg);
+        const double dh = pe - pg;
+        return isfinite(dh) ? dh : 0.0;
     }
     double pe = 0.0, ae[3] = {0.0, 0.0, 0.0};
     double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
-    ml_ss_eval_learned_3d_dev(sp_eff,  sh_eff,  ex, ey, ez, pe, ae);
-    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, ex, ey, ez, pg, ag);
+    ml_ss_eval_learned_3d_dev(sp_eff,  sh_eff,  qx, qy, qz, pe, ae);
+    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, qx, qy, qz, pg, ag);
     const double dh = pe - pg;
     return isfinite(dh) ? dh : 0.0;
 }
 
+/* Single-interval 2nd-order Strang-split thermo substep (shared by KDK inner loops & binned integrator). */
+KOKKOS_INLINE_FUNCTION
+static bool ml_ss_strang_substep_thermo_dev(
+    double dt_b, double inv_b, double dp_b, double lam_h,
+    double u_irr, double u_min, int beta_on, double beta_v,
+    double &u_cur, double &du_cool_tot)
+{
+    if(!(dt_b > 0.0)) {return true;}
+    if(!isfinite(dt_b) || !isfinite(inv_b) || !isfinite(dp_b)) {return false;}
+    const double stiff = fabs(lam_h) * dt_b + inv_b + fabs(dp_b) / (u_cur + u_min + 1.0e-30);
+    int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
+    if(n_sb < 1) {n_sb = 1;}
+    if(n_sb > 1024) {n_sb = 1024;}
+    const double ds       = dt_b  / (double)n_sb;
+    const double d_inv_tc = inv_b / (double)n_sb;
+    const double d_pdv    = dp_b  / (double)n_sb;
+    const double arg_h    = 0.5 * lam_h * ds;
+    const double fac_h    = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+    const double exp_c    = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
+    for(int s = 0; s < n_sb; s++) {
+        double u_half = u_cur * fac_h + 0.5 * d_pdv;
+        if(!isfinite(u_half)) {return false;}
+        if(u_half < u_min) {u_half = u_min;}
+        double u_cool = u_half;
+        if(beta_on && beta_v > 0.0 && d_inv_tc > 0.0) {
+            const double uc_raw = u_irr + (u_half - u_irr) * exp_c;
+            if(!isfinite(uc_raw)) {return false;}
+            u_cool = (uc_raw > u_min) ? uc_raw : u_min;
+            du_cool_tot += (u_cool - u_half);
+        }
+        const double u_next = u_cool * fac_h + 0.5 * d_pdv;
+        if(!isfinite(u_next)) {return false;}
+        u_cur = (u_next > u_min) ? u_next : u_min;
+    }
+    return isfinite(u_cur) && isfinite(du_cool_tot);
+}
+
 /* Shared time-resolved binned 2nd-order Strang-split thermo integrator (R11 P0-2 + R12 P0-2):
- * Used identically across Mode 2 KDK, truncated recovery, Mode 1 kdk_fallback, and Mode 1
- * disk/3D neural paths. Integrates du/dt = lam_h * u + du_pdv_bin[b]/dt_b - (u - u_irr)/t_cool
- * with adaptive sub-bin subdivision whenever |rate|*dt_b > 0.1. */
+ * Used by cycle-decomposed neural paths; integrates du/dt = lam_h * u + du_pdv_bin[b]/dt_b - (u - u_irr)/t_cool. */
 KOKKOS_INLINE_FUNCTION
 static bool ml_ss_integrate_binned_thermo_dev(
     const double dt_bin[], const double inv_tc_int[], const double du_pdv_bin[], int n_bins,
@@ -1760,35 +1851,10 @@ static bool ml_ss_integrate_binned_thermo_dev(
     double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
     double du_cool_tot = 0.0;
     for(int b = 0; b < n_bins; b++) {
-        const double dt_b = dt_bin[b];
-        if(!(dt_b > 0.0)) {continue;}
-        const double inv_b = inv_tc_int[b];
-        const double dp_b  = du_pdv_bin ? du_pdv_bin[b] : 0.0;
-        if(!isfinite(dt_b) || !isfinite(inv_b) || !isfinite(dp_b)) {return false;}
-        const double stiff = fabs(lam_h) * dt_b + inv_b + fabs(dp_b) / (u_cur + u_min + 1.0e-30);
-        int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
-        if(n_sb < 1) {n_sb = 1;}
-        if(n_sb > 1024) {n_sb = 1024;}
-        const double ds = dt_b / (double)n_sb;
-        const double d_inv_tc = inv_b / (double)n_sb;
-        const double d_pdv    = dp_b  / (double)n_sb;
-        const double arg_h = 0.5 * lam_h * ds;
-        const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-        const double exp_c = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
-        for(int s = 0; s < n_sb; s++) {
-            double u_half = u_cur * fac_h + 0.5 * d_pdv;
-            if(!isfinite(u_half)) {return false;}
-            if(u_half < u_min) {u_half = u_min;}
-            double u_cool = u_half;
-            if(beta_on && beta_v > 0.0 && d_inv_tc > 0.0) {
-                const double uc_raw = u_irr + (u_half - u_irr) * exp_c;
-                if(!isfinite(uc_raw)) {return false;}
-                u_cool = (uc_raw > u_min) ? uc_raw : u_min;
-                du_cool_tot += (u_cool - u_half);
-            }
-            const double u_next = u_cool * fac_h + 0.5 * d_pdv;
-            if(!isfinite(u_next)) {return false;}
-            u_cur = (u_next > u_min) ? u_next : u_min;
+        const double dp_b = du_pdv_bin ? du_pdv_bin[b] : 0.0;
+        if(!ml_ss_strang_substep_thermo_dev(dt_bin[b], inv_tc_int[b], dp_b, lam_h,
+                                            u_irr, u_min, beta_on, beta_v, u_cur, du_cool_tot)) {
+            return false;
         }
     }
     u_out   = u_cur;
@@ -1814,7 +1880,7 @@ static bool ml_ss_cycle_decomposed_betacool_pdv_dev(
     double duc_tot = 0.0;
     if(!(dt_w > 1.0e-30)) {u_out = u_cur; duc_out = 0.0; return true;}
 
-    constexpr int N_Q = 16;
+    constexpr int N_Q = 32;
     const double n_cyc_real = (om_r > 1.0e-18) ? (om_r * dt_w / ML_SS_TWO_PI) : 0.0;
     const double n_cyc      = (n_cyc_real >= 1.0) ? floor(n_cyc_real) : 0.0;
     const double dt_cyc     = (om_r > 1.0e-18) ? (ML_SS_TWO_PI / om_r) : 0.0;
@@ -2016,14 +2082,28 @@ static inline double ss_nonbaro_hydro_dtu(
     const double r_rel[3], const double v_rel[3], double dtu_h, double gamma_gas = ML_SS_GAS_GAMMA)
 {
     if(!std::isfinite(dtu_h)) {return 0.0;}
-    double pe = 0.0, ae[3] = {0.0, 0.0, 0.0};
-    double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
-    ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_rel[0], r_rel[1], r_rel[2], pe, ae);
-    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r_rel[0], r_rel[1], r_rel[2], pg, ag);
     const double g_inv = (gamma_gas > 1.0 && std::isfinite(gamma_gas)) ? (1.0 / gamma_gas) : (3.0 / 5.0);
-    const double dtu_baro = -g_inv * ((ae[0] - ag[0]) * v_rel[0] +
-                                      (ae[1] - ag[1]) * v_rel[1] +
-                                      (ae[2] - ag[2]) * v_rel[2]);
+    double dtu_baro = 0.0;
+    if(sh_eff.gas_disk_vert) {
+        const double nx = sh_eff.disk_axis[0], ny = sh_eff.disk_axis[1], nz = sh_eff.disk_axis[2];
+        const double zc = r_rel[0]*nx + r_rel[1]*ny + r_rel[2]*nz;
+        const double Rx = r_rel[0] - zc * nx, Ry = r_rel[1] - zc * ny, Rz = r_rel[2] - zc * nz;
+        const double eps_cyl = (sp_eff.r_min > 0.0) ? (1.0e-6 * sp_eff.r_min) : 1.0e-10;
+        const double Reff = sqrt(Rx*Rx + Ry*Ry + Rz*Rz + eps_cyl*eps_cyl);
+        const double vR   = (Rx*v_rel[0] + Ry*v_rel[1] + Rz*v_rel[2]) / Reff;
+        double pe = 0.0, dpe = 0.0, pg = 0.0, dpg = 0.0;
+        ml_ss_eval_mono_only_dev(sp_eff, sh_eff, Reff, pe, dpe);
+        ml_ss_eval_grav_midplane_axisym_dev(sp_grav, sh_grav, Reff, sh_eff.disk_axis, pg, dpg);
+        dtu_baro = g_inv * (dpe - dpg) * vR;
+    } else {
+        double pe = 0.0, ae[3] = {0.0, 0.0, 0.0};
+        double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
+        ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r_rel[0], r_rel[1], r_rel[2], pe, ae);
+        ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r_rel[0], r_rel[1], r_rel[2], pg, ag);
+        dtu_baro = -g_inv * ((ae[0] - ag[0]) * v_rel[0] +
+                             (ae[1] - ag[1]) * v_rel[1] +
+                             (ae[2] - ag[2]) * v_rel[2]);
+    }
     const double res = dtu_h - (std::isfinite(dtu_baro) ? dtu_baro : 0.0);
     return std::isfinite(res) ? res : 0.0;
 }
@@ -2290,11 +2370,6 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             double a[3]  = {a0[0], a0[1], a0[2]};
             double rb_c[3] = {rb0[0], rb0[1], rb0[2]}, vb_c[3] = {vb0[0], vb0[1], vb0[2]};
             double w_anc = 0.0;
-            constexpr int N_THERM = 32;
-            double dt_bin[N_THERM];
-            double inv_tc_int[N_THERM];
-            double du_pdv_bin[N_THERM];
-            for(int b = 0; b < N_THERM; b++) {dt_bin[b] = 0.0; inv_tc_int[b] = 0.0; du_pdv_bin[b] = 0.0;}
             double h_prev_th = ml_ss_eval_hydro_enthalpy_dev(
                 sp_eff, sh_eff, sp_grav, sh_grav, r0[0]-rb0[0], r0[1]-rb0[1], r0[2]-rb0[2]);
             double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
@@ -2332,17 +2407,20 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                 }
                 v1[0] += half_h * a[0]; v1[1] += half_h * a[1]; v1[2] += half_h * a[2];
 
-                /* Accumulate time-resolved COOL_DISK_BETA rate AND exact barotropic enthalpy pressure-dilatation
-                 * du_pdv_bin[b] += (h_baro(r_nxt) - h_baro(r_prev)) / GAMMA into the SAME N_THERM time bins (R12 P0-2). */
+                /* Direct per-substep 2nd-order Strang-split pressure-dilatation + COOL_DISK_BETA (zero bin aliasing!) */
                 const double tm = t_cur + half_h;
-                int b_th = (dt_w > 1.0e-30) ? (int)((tm / dt_w) * (double)N_THERM) : 0;
-                if(b_th < 0) {b_th = 0;}
-                if(b_th >= N_THERM) {b_th = N_THERM - 1;}
-                dt_bin[b_th] += h;
-                const double h_nxt_th = ml_ss_eval_hydro_enthalpy_dev(
-                    sp_eff, sh_eff, sp_grav, sh_grav, r1[0]-rb_c[0], r1[1]-rb_c[1], r1[2]-rb_c[2]);
-                du_pdv_bin[b_th] += (h_nxt_th - h_prev_th) / ML_SS_GAS_GAMMA;
+                double h_nxt_th = h_prev_th;
+                if(sh_eff.gas_disk_vert) {
+                    h_nxt_th = ml_ss_eval_hydro_enthalpy_dev(
+                        sp_eff, sh_eff, sp_grav, sh_grav, r1[0]-rb_c[0], r1[1]-rb_c[1], r1[2]-rb_c[2]);
+                } else {
+                    double pg_n = 0.0, ag_n[3] = {0.0, 0.0, 0.0};
+                    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rb_c[0], r1[1]-rb_c[1], r1[2]-rb_c[2], pg_n, ag_n);
+                    h_nxt_th = isfinite(phi_tmp - pg_n) ? (phi_tmp - pg_n) : h_prev_th;
+                }
+                const double dp_sub = (h_nxt_th - h_prev_th) / ML_SS_GAS_GAMMA;
                 h_prev_th = h_nxt_th;
+                double inv_sub = 0.0;
                 if(beta_on && beta_v > 0.0) {
                     const double r_mid[3] = {0.5*(r_prev[0]+r1[0]), 0.5*(r_prev[1]+r1[1]), 0.5*(r_prev[2]+r1[2])};
                     double rb_m[3] = {0.0, 0.0, 0.0}, vb_m[3] = {0.0, 0.0, 0.0};
@@ -2356,10 +2434,12 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                     const double agn = sqrt(ag[0]*ag[0] + ag[1]*ag[1] + ag[2]*ag[2]);
                     if(rw > 0.0 && agn > 0.0) {
                         const double om = sqrt(agn / rw);
-                        if(om > 0.0 && isfinite(om)) {
-                            inv_tc_int[b_th] += h * (om / beta_v);
-                        }
+                        if(om > 0.0 && isfinite(om)) {inv_sub = h * (om / beta_v);}
                     }
+                }
+                if(!ml_ss_strang_substep_thermo_dev(h, inv_sub, dp_sub, lam_h, u_irr, u_min,
+                                                    beta_on, beta_v, u_cur, du_cool_tot)) {
+                    ok = false; break;
                 }
                 t_cur = t_nxt;
                 n_sub++;
@@ -2370,11 +2450,7 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, dt_w, rb1, vb1);}
             double phi1 = 0.0, a1[3] = {0.0, 0.0, 0.0};
             ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1[0]-rb1[0], r1[1]-rb1[1], r1[2]-rb1[2], phi1, a1);
-            if(ok && !ml_ss_integrate_binned_thermo_dev(
-                         dt_bin, inv_tc_int, du_pdv_bin, N_THERM, lam_h, u0_raw, u_irr, u_min,
-                         beta_on, beta_v, u_cur, du_cool_tot)) {
-                ok = false;
-            }
+            if(!isfinite(u_cur) || !isfinite(du_cool_tot)) {ok = false;}
             const double E1 = 0.5 * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]) + phi1 - w_anc;
             const double L1[3] = {
                 r1[1]*v1[2] - r1[2]*v1[1],
@@ -2897,9 +2973,6 @@ static bool ml_ss_eval_neural_gas_one_dev(
         double a[3] = {a0_l[0], a0_l[1], a0_l[2]};
         double rb_c[3] = {rb0[0], rb0[1], rb0[2]}, vb_c[3] = {vb0[0], vb0[1], vb0[2]};
         double w_anc = 0.0;
-        constexpr int N_THERM = 32;
-        double dt_bin[N_THERM], inv_tc_int[N_THERM], du_pdv_bin[N_THERM];
-        for(int b = 0; b < N_THERM; b++) {dt_bin[b] = 0.0; inv_tc_int[b] = 0.0; du_pdv_bin[b] = 0.0;}
         double h_prev_th = ml_ss_eval_hydro_enthalpy_dev(
             sp_eff, sh_eff, sp_grav, sh_grav, r0[0], r0[1], r0[2]);
         double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc = 0.0, t_cur = 0.0, ptmp = phi0_l;
@@ -2927,14 +3000,18 @@ static bool ml_ss_eval_neural_gas_one_dev(
             }
             for(int d = 0; d < 3; d++) {v1[d] += hh * a[d];}
             const double tm = t_cur + hh;
-            int b_th = (dt_w > 1.0e-30) ? (int)((tm / dt_w) * (double)N_THERM) : 0;
-            if(b_th < 0) {b_th = 0;}
-            if(b_th >= N_THERM) {b_th = N_THERM - 1;}
-            dt_bin[b_th] += h;
-            const double h_nxt_th = ml_ss_eval_hydro_enthalpy_dev(
-                sp_eff, sh_eff, sp_grav, sh_grav, r1[0]-rb_c[0], r1[1]-rb_c[1], r1[2]-rb_c[2]);
-            du_pdv_bin[b_th] += (h_nxt_th - h_prev_th) / ML_SS_GAS_GAMMA;
+            double h_nxt_th = h_prev_th;
+            if(sh_eff.gas_disk_vert) {
+                h_nxt_th = ml_ss_eval_hydro_enthalpy_dev(
+                    sp_eff, sh_eff, sp_grav, sh_grav, r1[0]-rb_c[0], r1[1]-rb_c[1], r1[2]-rb_c[2]);
+            } else {
+                double pg_n = 0.0, ag_n[3] = {0.0, 0.0, 0.0};
+                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rb_c[0], r1[1]-rb_c[1], r1[2]-rb_c[2], pg_n, ag_n);
+                h_nxt_th = isfinite(ptmp - pg_n) ? (ptmp - pg_n) : h_prev_th;
+            }
+            const double dp_sub = (h_nxt_th - h_prev_th) / ML_SS_GAS_GAMMA;
             h_prev_th = h_nxt_th;
+            double inv_sub = 0.0;
             if(beta_on && beta_v > 0.0) {
                 const double rm[3] = {0.5*(rp[0]+r1[0]), 0.5*(rp[1]+r1[1]), 0.5*(rp[2]+r1[2])};
                 double rb_m[3] = {0.0, 0.0, 0.0}, vb_m[3] = {0.0, 0.0, 0.0};
@@ -2948,8 +3025,12 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 const double agn = sqrt(ag_m[0]*ag_m[0] + ag_m[1]*ag_m[1] + ag_m[2]*ag_m[2]);
                 if(rw > 0.0 && agn > 0.0) {
                     const double om = sqrt(agn / rw);
-                    if(om > 0.0 && isfinite(om)) {inv_tc_int[b_th] += h * (om / beta_v);}
+                    if(om > 0.0 && isfinite(om)) {inv_sub = h * (om / beta_v);}
                 }
+            }
+            if(!ml_ss_strang_substep_thermo_dev(h, inv_sub, dp_sub, lam_h, u_irr, u_min,
+                                                beta_on, beta_v, u_cur, duc)) {
+                return false;
             }
             t_cur = t_nxt; st++;
         }
@@ -2958,11 +3039,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
         if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, dt_w, rb1_k, vb1_k);}
         double p1 = 0.0, a1[3];
         ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1[0]-rb1_k[0], r1[1]-rb1_k[1], r1[2]-rb1_k[2], p1, a1);
-        if(!ml_ss_integrate_binned_thermo_dev(
-                dt_bin, inv_tc_int, du_pdv_bin, N_THERM, lam_h, u0_raw, u_irr, u_min,
-                beta_on, beta_v, u_cur, duc)) {
-            return false;
-        }
+        if(!isfinite(u_cur) || !isfinite(duc)) {return false;}
         for(int d = 0; d < 3; d++) {r1_out[d] = r1[d]; v1_out[d] = v1[d];}
         E0_out = 0.5 * (v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]) + phi0_l;
         E1_out = 0.5 * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]) + p1 - w_anc;
@@ -14233,14 +14310,25 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     sh_dk.disk_kz       = 0.10;
                     sh_dk.disk_axis[0]  = 0.0; sh_dk.disk_axis[1] = 0.0; sh_dk.disk_axis[2] = 1.0;
 
-                    /* Exact cancellation check for ss_nonbaro_hydro_dtu */
+                    /* Exact cancellation check for ss_nonbaro_hydro_dtu AND flat-disk axisymmetric midplane
+                     * quadrupole averaging (non-axisymmetric sh_grav m=1,2 terms MUST NOT leak into h_baro(R)!) */
                     const double r_nb[3] = {0.50, 0.0, 0.0}, v_nb[3] = {-0.40, 1.20, 0.0};
                     double pe_nb = 0.0, ae_nb[3] = {0,0,0}, pg_nb = 0.0, ag_nb[3] = {0,0,0};
                     ml_ss_eval_learned_3d_dev(sp_e, sh_3d, r_nb[0], r_nb[1], r_nb[2], pe_nb, ae_nb);
                     ml_ss_eval_learned_3d_dev(sp_g, sh_3d, r_nb[0], r_nb[1], r_nb[2], pg_nb, ag_nb);
                     const double dtu_exact_baro = -((ae_nb[0]-ag_nb[0])*v_nb[0] + (ae_nb[1]-ag_nb[1])*v_nb[1] + (ae_nb[2]-ag_nb[2])*v_nb[2]) / ML_SS_GAS_GAMMA;
+                    MlSsPot3dShells sh_gq{};
+                    sh_gq.mp_has_quad = 1; sh_gq.mp_u0 = log(0.05); sh_gq.mp_du = (log(2.0) - log(0.05)) / (double)(ML_SS_MP_KNOTS - 1);
+                    for(int bq = 0; bq < ML_SS_MP_BASIS; bq++) {sh_gq.mp_q[0][bq] = 0.02; sh_gq.mp_q[1][bq] = 0.15; sh_gq.mp_q[2][bq] = -0.10;}
+                    const double hb_x = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk, sp_g, sh_gq, 0.50, 0.0, 0.0);
+                    const double hb_y = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk, sp_g, sh_gq, 0.0, 0.50, 0.0);
+                    const double hb_0 = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk, sp_g, sh_3d, 0.50, 0.0, 0.0);
+                    /* At z=0, exact azimuthal average of Y_0 = -1 (so -0.5*Y_0(pole)*0.02 = -0.02 => hb_x - hb_0 = +0.02),
+                     * while non-axisymmetric Y_1, Y_2 average strictly to 0 (hb_x == hb_y)! */
                     if(!(fabs(ss_nonbaro_hydro_dtu(sp_e, sh_3d, sp_g, sh_3d, r_nb, v_nb, dtu_exact_baro)) < 1.0e-13 &&
-                         fabs(ss_nonbaro_hydro_dtu(sp_g, sh_3d, sp_g, sh_3d, r_nb, v_nb, 0.123) - 0.123) < 1.0e-13)) {
+                         fabs(ss_nonbaro_hydro_dtu(sp_g, sh_3d, sp_g, sh_3d, r_nb, v_nb, 0.123) - 0.123) < 1.0e-13 &&
+                         fabs(hb_x - hb_y) < 1.0e-13 &&
+                         fabs((hb_x - hb_0) - 0.02) < 1.0e-12)) {
                         ok = 0;
                     }
 
