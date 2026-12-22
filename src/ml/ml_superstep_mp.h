@@ -249,16 +249,18 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
         return false;
     }
     double u = (u0_raw > u_min) ? u0_raw : u_min;
+    const double u_ref_pdv = (u > 1.0e-30) ? u : 1.0e-30;
     double du_cool_tot = 0.0;
     const double dtm = dt / (double)n_sub;
-    const double half_exp = exp(std::max(-2.0, std::min(2.0, 0.5 * lam_hydro * dtm)));
-    if(!std::isfinite(half_exp)) {return false;}
+    const double base_half_arg = 0.5 * lam_hydro * dtm;
 
     for(int m = 0; m < n_sub; m++) {
         const double du_pdv_m = du_pdv_arr ? du_pdv_arr[m] : (q_pdv * dtm);
         if(!std::isfinite(du_pdv_m)) {return false;}
-        /* 1. First half-step adiabatic/hydro pdV work */
-        const double u_half_raw = u * half_exp + 0.5 * du_pdv_m;
+        const double half_exp = exp(std::max(-2.0, std::min(2.0, base_half_arg + 0.5 * (du_pdv_m / u_ref_pdv))));
+        if(!std::isfinite(half_exp)) {return false;}
+        /* 1. First half-step positivity-preserving ideal-gas pdV + hydro work: du/dt = (lam_h + (1/(gamma*u0))*dh/dt)*u */
+        const double u_half_raw = u * half_exp;
         if(!std::isfinite(u_half_raw)) {return false;}
         const double u_half = (u_half_raw > u_min) ? u_half_raw : u_min;
 
@@ -280,8 +282,8 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
             }
         }
 
-        /* 3. Second half-step adiabatic/hydro pdV work */
-        const double u_next_raw = u_cool * half_exp + 0.5 * du_pdv_m;
+        /* 3. Second half-step positivity-preserving ideal-gas pdV + hydro work */
+        const double u_next_raw = u_cool * half_exp;
         if(!std::isfinite(u_next_raw)) {return false;}
         u = (u_next_raw > u_min) ? u_next_raw : u_min;
     }
