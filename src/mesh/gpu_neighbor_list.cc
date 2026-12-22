@@ -5619,41 +5619,6 @@ static int ngl_walk_lanes_per_query(int num_active)
     return w;
 }
 
-/* Compact the original walk order. Overlong rows are replayed with the
- * scalar traversal used by the exact-size builder. */
-static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_rows, int stride,
-                             const int *scratch, const int *counts, const int64_t *offsets,
-                             int *neighbors, int64_t capacity, int smode,
-                             double sr_fac, double j_rad_scale, const double *radii, const double *src_pos,
-                             const SidxSegmentView &own_walk, const SidxSegmentView &ghost_walk,
-                             const int *active = nullptr, const particle_data *particles = nullptr,
-                             mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT,
-                             bool raw_query_kernel_radius = false)
-{
-    const SidxSegmentView own = own_walk, ghost = ghost_walk;
-    Kokkos::parallel_for("ngb_compact", Kokkos::RangePolicy<>(exec, 0, n_rows), KOKKOS_LAMBDA(int aa) {
-        if(offsets[n_rows] < 0 || offsets[n_rows] > capacity) {return;}
-        const int n = counts ? counts[aa] : (int)(offsets[aa + 1] - offsets[aa]);
-        if(n <= 0) {return;}
-        int64_t dst = offsets[aa];
-        if(scratch && n <= stride) {
-            for(int k = 0; k < n; k++) neighbors[dst + k] = scratch[(size_t)k * n_rows + aa];
-        } else {
-            /* Overflow path: re-walk BVH writing directly into neighbors[] */
-            double h_i, pos_i[3];
-            if(src_pos) {
-                h_i = radii[aa] * sr_fac;
-                for(int k = 0; k < 3; ++k) {pos_i[k] = src_pos[(size_t)aa * 3 + k];}
-            } else {
-                const auto &p = particles[active[aa]];
-                h_i = (radii ? radii[aa] : (raw_query_kernel_radius ? (double)p.KernelRadius : nlr_particle_symmetric_radius(p, radius_policy))) * sr_fac;
-                for(int k = 0; k < 3; ++k) {pos_i[k] = p.Pos[k];}
-            }
-            sidx_search_segments(own, ghost, pos_i, h_i, j_rad_scale, smode, &neighbors[dst], n);
-        }
-    });
-}
-
 /* Internal list-builder implementation; max_pairs/fit_sources bound is used by batched group search. */
 static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *active_indices_host, int num_active,
                            int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
@@ -5711,6 +5676,10 @@ struct NglBuildScratchPool {
     int64_t        trim_spare_cap  = 0;
     int           *ngl_status_d    = nullptr; /* [0]=raise_fault, [1]=query_not_current, [2..3]=reserved */
     int           *ngl_status_pin  = nullptr;
+    int           *ovf_rows        = nullptr; /* overflow row IDs for team-parallel BVH replay in ngl_compact_rows */
+    size_t         ovf_rows_cap    = 0;
+    int           *ovf_cnt         = nullptr; /* 4 ints; [0..1] ping-pong overflow counters (default stream only) */
+    int            ovf_slot        = 0;
     std::vector<int> drift_behind_host;
     int    *active_gas        = nullptr;
     size_t  active_gas_cap    = 0;
@@ -5776,6 +5745,79 @@ static void ngl_scratch_pool_free_status_unfenced(void)
     if(g_ngl_scratch_pool.ngl_status_pin) {gizmo_gpu_free_pinned_host(g_ngl_scratch_pool.ngl_status_pin);     g_ngl_scratch_pool.ngl_status_pin = nullptr;}
 }
 
+static constexpr size_t NGL_OVF_POOL_MAX_ACTIVE = 4194304ULL; /* 16 MiB cap */
+
+static void ngl_scratch_pool_free_ovf_unfenced(void)
+{
+    if(g_ngl_scratch_pool.ovf_rows) {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.ovf_rows); g_ngl_scratch_pool.ovf_rows = nullptr; g_ngl_scratch_pool.ovf_rows_cap = 0;}
+    if(g_ngl_scratch_pool.ovf_cnt)  {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.ovf_cnt);  g_ngl_scratch_pool.ovf_cnt  = nullptr;}
+    g_ngl_scratch_pool.ovf_slot = 0;
+}
+
+/* Default-stream only: relies on in-order execution on Kokkos::DefaultExecutionSpace()
+ * (matching gpu_ngb_build_scratch_trim_if_idle()'s default-stream fence). When allow_alloc
+ * is false (mid-chain speculative callers), succeeds only if pre-warmed buffers already fit. */
+static bool ngl_scratch_pool_ensure_ovf(const Kokkos::DefaultExecutionSpace &exec, size_t na,
+                                        int **ovf_rows_out, int **ovf_cnt_out, bool allow_alloc = true)
+{
+    if(g_ngl_scratch_pool.closed || na == 0 || na > NGL_OVF_POOL_MAX_ACTIVE) {return false;}
+    if(g_ngl_scratch_pool.ovf_cnt && g_ngl_scratch_pool.ovf_rows && na <= g_ngl_scratch_pool.ovf_rows_cap) {
+        if(ovf_rows_out) {*ovf_rows_out = g_ngl_scratch_pool.ovf_rows;}
+        if(ovf_cnt_out)  {*ovf_cnt_out  = g_ngl_scratch_pool.ovf_cnt;}
+        return true;
+    }
+    if(!allow_alloc) {return false;}
+    struct AcqGuard {
+        int &f;
+        explicit AcqGuard(int &flag) : f(flag) {f = 1;}
+        ~AcqGuard() {f = 0;}
+    } acq(g_ngl_scratch_pool.acquiring);
+
+    size_t add_bytes = 0;
+    size_t grow_r = g_ngl_scratch_pool.ovf_rows_cap;
+    if(na > grow_r || !g_ngl_scratch_pool.ovf_rows) {
+        grow_r = (grow_r > 0 && na < grow_r * 2) ? (grow_r * 2) : na;
+        if(grow_r > NGL_OVF_POOL_MAX_ACTIVE) {grow_r = NGL_OVF_POOL_MAX_ACTIVE;}
+        add_bytes += grow_r * sizeof(int);
+    }
+    if(!g_ngl_scratch_pool.ovf_cnt) {add_bytes += 4u * sizeof(int);}
+    if(add_bytes > 0 && !gizmo_device_has_room(add_bytes, 0.25)) {return false;}
+
+    struct OvfDevGuard {
+        void *ptr = nullptr;
+        ~OvfDevGuard() {if(ptr) {gizmo_gpu_free_device_unfenced(ptr);}}
+        void *release() {void *p = ptr; ptr = nullptr; return p;}
+    };
+
+    if(!g_ngl_scratch_pool.ovf_cnt) {
+        OvfDevGuard nc_g;
+        nc_g.ptr = gizmo_gpu_alloc_device(4u * sizeof(int), "ngl_pool_ovf_cnt");
+        if(!nc_g.ptr) {return false;}
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((int *)nc_g.ptr, 4), 0);
+        g_ngl_scratch_pool.ovf_cnt = (int *)nc_g.release();
+        g_ngl_scratch_pool.ovf_slot = 0;
+    }
+    if(na > g_ngl_scratch_pool.ovf_rows_cap || !g_ngl_scratch_pool.ovf_rows) {
+        OvfDevGuard nr_g;
+        nr_g.ptr = gizmo_gpu_alloc_device(grow_r * sizeof(int), "ngl_pool_ovf_rows");
+        if(!nr_g.ptr && grow_r > na) {
+            grow_r = na;
+            nr_g.ptr = gizmo_gpu_alloc_device(grow_r * sizeof(int), "ngl_pool_ovf_rows");
+        }
+        if(!nr_g.ptr) {return false;}
+        if(g_ngl_scratch_pool.ovf_rows) {
+            exec.fence("ngl_ovf_rows_grow");
+            gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.ovf_rows);
+        }
+        g_ngl_scratch_pool.ovf_rows = (int *)nr_g.release();
+        g_ngl_scratch_pool.ovf_rows_cap = grow_r;
+    }
+    if(ovf_rows_out) {*ovf_rows_out = g_ngl_scratch_pool.ovf_rows;}
+    if(ovf_cnt_out)  {*ovf_cnt_out  = g_ngl_scratch_pool.ovf_cnt;}
+    return true;
+}
+
 static bool ngl_scratch_pool_ensure_status(void)
 {
     if(g_ngl_scratch_pool.closed || g_ngl_scratch_pool.status_in_use || gizmo_gpu_default_space_is_host()) {return false;}
@@ -5805,6 +5847,7 @@ static void ngl_scratch_pool_free_unfenced(void)
     std::vector<int>().swap(g_ngl_scratch_pool.drift_behind_host);
     ngl_scratch_pool_free_trim_unfenced();
     ngl_scratch_pool_free_status_unfenced();
+    ngl_scratch_pool_free_ovf_unfenced();
 }
 
 static bool ngl_scratch_pool_ensure_query(size_t na, double **radii_out, double **src_pos_out)
@@ -5941,6 +5984,136 @@ static bool ngl_scratch_pool_ensure_scratch(size_t na, int scratch_stride, int *
 }
 
 } /* anonymous namespace */
+
+/* Compact the original walk order into CSR neighbors[].
+ * Assumes default in-order execution space (Kokkos::DefaultExecutionSpace()).
+ * On GPU backends:
+ *  - When scratch != nullptr: Phase 1 copies rows fitting within stride with coalesced
+ *    reads, resets the ping-pong counter for the next call (zero extra memset launch),
+ *    and appends overflow row IDs (n > stride) to a pooled device list; Phase 2 replays
+ *    ONLY those overflow rows with full-wavefront/warp team-parallel BVH walks (64 lanes
+ *    on HIP / 32 on CUDA, zero host sync, bit-for-bit identical CSR order).
+ *  - When scratch == nullptr (OOM recovery): Phase 2 directly replays all non-empty rows
+ *    with team-parallel BVH walks without needing the overflow list or Phase 1.
+ * Falls back cleanly to scalar RangePolicy on host backends, OOM, or team-probe refusal. */
+static void ngl_compact_rows(const Kokkos::DefaultExecutionSpace &exec, int n_rows, int stride,
+                             const int *scratch, const int *counts, const int64_t *offsets,
+                             int *neighbors, int64_t capacity, int smode,
+                             double sr_fac, double j_rad_scale, const double *radii, const double *src_pos,
+                             const SidxSegmentView &own_walk, const SidxSegmentView &ghost_walk,
+                             const int *active = nullptr, const particle_data *particles = nullptr,
+                             mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT,
+                             bool raw_query_kernel_radius = false,
+                             bool allow_ovf_alloc = true)
+{
+    if(n_rows <= 0) {return;}
+    const SidxSegmentView own = own_walk, ghost = ghost_walk;
+    const bool direct_all = (scratch == nullptr);
+
+    int *ovf_rows = nullptr;
+    int *ovf_cnt  = nullptr;
+    if(!gizmo_gpu_default_space_is_host()
+       && (direct_all || ngl_scratch_pool_ensure_ovf(exec, (size_t)n_rows, &ovf_rows, &ovf_cnt, allow_ovf_alloc))) {
+        const int vmax = Kokkos::TeamPolicy<>::vector_length_max();
+        int vlen = 1;
+        while(2 * vlen <= TILE_TARGET_SIZE && 2 * vlen <= vmax) {vlen *= 2;}
+
+        if(vlen >= 2) {
+            const int cur_slot = g_ngl_scratch_pool.ovf_slot;
+            const int next_slot = cur_slot ^ 1;
+            const auto replay_team = KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                int n_ovf = n_rows;
+                if(direct_all) {
+                    const int64_t total_pairs = offsets[n_rows];
+                    if(total_pairs < 0 || total_pairs > capacity) {return;}
+                } else {
+                    const int raw_ovf = ovf_cnt[cur_slot];
+                    n_ovf = (raw_ovf < n_rows) ? raw_ovf : n_rows;
+                    if(n_ovf <= 0) {return;}
+                }
+                const int row_id = team.league_rank() * team.team_size() + team.team_rank();
+                const int row_stride = team.league_size() * team.team_size();
+                for(int idx = row_id; idx < n_ovf; idx += row_stride) {
+                    const int aa = direct_all ? idx : ovf_rows[idx];
+                    const int n = counts ? counts[aa] : (int)(offsets[aa + 1] - offsets[aa]);
+                    if(n <= 0) {continue;}
+                    const int64_t dst = offsets[aa];
+                    double h_i, pos_i[3];
+                    if(src_pos) {
+                        h_i = radii[aa] * sr_fac;
+                        for(int k = 0; k < 3; ++k) {pos_i[k] = src_pos[(size_t)aa * 3 + k];}
+                    } else {
+                        const auto &p = particles[active[aa]];
+                        h_i = (radii ? radii[aa] : (raw_query_kernel_radius ? (double)p.KernelRadius : nlr_particle_symmetric_radius(p, radius_policy))) * sr_fac;
+                        for(int k = 0; k < 3; ++k) {pos_i[k] = p.Pos[k];}
+                    }
+                    sidx_search_segments_team(team, own, ghost, pos_i, h_i, j_rad_scale, smode, &neighbors[dst], n, 1);
+                }
+            };
+
+            static int s_ngb_compact_ovf_rows_max = -1;
+            static int s_ngb_compact_ovf_vlen = -1;
+            int rows_max = (s_ngb_compact_ovf_vlen == vlen) ? s_ngb_compact_ovf_rows_max : -1;
+            if(rows_max < 0) {
+                rows_max = gizmo_gpu_team_size_max_rows(replay_team, vlen, 0);
+                s_ngb_compact_ovf_vlen = vlen;
+                s_ngb_compact_ovf_rows_max = (rows_max > 0) ? rows_max : 0;
+            }
+            int rows = (128 / vlen > 1) ? (128 / vlen) : 1;
+            if(rows_max > 0 && rows > rows_max) {rows = rows_max;}
+
+            if(rows_max >= 1 && rows >= 1) {
+                if(!direct_all) {
+                    Kokkos::parallel_for("ngb_compact_copy", Kokkos::RangePolicy<>(exec, 0, n_rows), KOKKOS_LAMBDA(int aa) {
+                        if(aa == 0) {ovf_cnt[next_slot] = 0;}
+                        const int64_t total_pairs = offsets[n_rows];
+                        if(total_pairs < 0 || total_pairs > capacity) {return;}
+                        const int n = counts ? counts[aa] : (int)(offsets[aa + 1] - offsets[aa]);
+                        if(n <= 0) {return;}
+                        const int64_t dst = offsets[aa];
+                        if(n <= stride) {
+                            for(int k = 0; k < n; k++) {neighbors[dst + k] = scratch[(size_t)k * n_rows + aa];}
+                        } else {
+                            const int pos = Kokkos::atomic_fetch_add(&ovf_cnt[cur_slot], 1);
+                            if(pos >= 0 && pos < n_rows) {ovf_rows[pos] = aa;}
+                        }
+                    });
+                    g_ngl_scratch_pool.ovf_slot = next_slot;
+                }
+
+                const int max_useful_league = (n_rows + rows - 1) / rows;
+                const int lane_cap_league = std::max(1, gizmo_gpu_lane_count() / (rows * vlen));
+                const int league = std::min(max_useful_league, lane_cap_league);
+                Kokkos::parallel_for("ngb_compact_ovf_team",
+                    Kokkos::TeamPolicy<>(exec, league, rows, vlen), replay_team);
+                return;
+            }
+        }
+    }
+
+    /* Host backend, OOM, or probe refusal fallback: original scalar RangePolicy compaction. */
+    Kokkos::parallel_for("ngb_compact", Kokkos::RangePolicy<>(exec, 0, n_rows), KOKKOS_LAMBDA(int aa) {
+        if(offsets[n_rows] < 0 || offsets[n_rows] > capacity) {return;}
+        const int n = counts ? counts[aa] : (int)(offsets[aa + 1] - offsets[aa]);
+        if(n <= 0) {return;}
+        int64_t dst = offsets[aa];
+        if(scratch && n <= stride) {
+            for(int k = 0; k < n; k++) neighbors[dst + k] = scratch[(size_t)k * n_rows + aa];
+        } else {
+            /* Overflow path: re-walk BVH writing directly into neighbors[] */
+            double h_i, pos_i[3];
+            if(src_pos) {
+                h_i = radii[aa] * sr_fac;
+                for(int k = 0; k < 3; ++k) {pos_i[k] = src_pos[(size_t)aa * 3 + k];}
+            } else {
+                const auto &p = particles[active[aa]];
+                h_i = (radii ? radii[aa] : (raw_query_kernel_radius ? (double)p.KernelRadius : nlr_particle_symmetric_radius(p, radius_policy))) * sr_fac;
+                for(int k = 0; k < 3; ++k) {pos_i[k] = p.Pos[k];}
+            }
+            sidx_search_segments(own, ghost, pos_i, h_i, j_rad_scale, smode, &neighbors[dst], n);
+        }
+    });
+}
 
 /* Bounded 2-slot pointer-keyed pool for gnl->neighbors device buffers.
  * Eliminates per-call gizmo_gpu_alloc_device + fencing gizmo_gpu_free_device across
@@ -6159,8 +6332,10 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
     const bool trim_trim_dev  = !g_ngl_scratch_pool.trim_in_use  && (g_ngl_scratch_pool.trim_kept || g_ngl_scratch_pool.trim_keep || g_ngl_scratch_pool.trim_spare);
     const bool trim_status_dev = !g_ngl_scratch_pool.acquiring && !g_ngl_scratch_pool.status_in_use
                               && (g_ngl_scratch_pool.ngl_status_d || g_ngl_scratch_pool.ngl_status_pin);
+    const bool trim_ovf_dev    = !g_ngl_scratch_pool.acquiring
+                              && (g_ngl_scratch_pool.ovf_rows || g_ngl_scratch_pool.ovf_cnt);
     const bool trim_active_gas = !g_ngl_scratch_pool.active_gas_in_use && g_ngl_scratch_pool.active_gas;
-    const bool any_dev = (trim_scratch || trim_query || trim_drift_dev || trim_trim_dev || trim_status_dev || trim_active_gas);
+    const bool any_dev = (trim_scratch || trim_query || trim_drift_dev || trim_trim_dev || trim_status_dev || trim_ovf_dev || trim_active_gas);
     if(!any_dev && !trim_drift_host) {return trimmed;}
     if(any_dev) {
         try {
@@ -6175,6 +6350,7 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
         if(trim_drift_host) {std::vector<int>().swap(g_ngl_scratch_pool.drift_behind_host);}
         if(trim_trim_dev)   {ngl_scratch_pool_free_trim_unfenced();}
         if(trim_status_dev) {ngl_scratch_pool_free_status_unfenced();}
+        if(trim_ovf_dev)    {ngl_scratch_pool_free_ovf_unfenced();}
         return 1;
     }
     if(trim_drift_host) {std::vector<int>().swap(g_ngl_scratch_pool.drift_behind_host);}
@@ -7349,6 +7525,10 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                     } else {bufs_ok = false;}
                 }
                 if(bufs_ok) {
+                    /* Pre-warm overflow pool ahead of ngb_offsets_scan so growth never fences mid-chain. */
+                    if(!gizmo_gpu_default_space_is_host()) {
+                        (void)ngl_scratch_pool_ensure_ovf(exec, na_safe, nullptr, nullptr, /*allow_alloc=*/true);
+                    }
                     used_chain = true;
                     bool chain_drift_launched = false;
                     bool chain_drift_attempted = false;
@@ -7357,7 +7537,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
                         Kokkos::parallel_scan("ngb_offsets_scan", rows, scan);
                         ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
                                          gnl->neighbors, gnl->pair_capacity, search_mode, search_radius_factor,
-                                         j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view);
+                                         j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view,
+                                         nullptr, nullptr, MODE_B_RADIUS_DEFAULT, false, /*allow_ovf_alloc=*/false);
 
                         const int *const status_chk = pending.status_pinned ? pool.ngl_status_d : nullptr;
                         const int *const gmeta_chk  = pending.ghost_pending ? g_sidx_ghost_pool.d_small_meta : nullptr;
@@ -7811,10 +7992,14 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
 
     if(!used_chain) {
         if(speculate) {
+            if(!gizmo_gpu_default_space_is_host()) {
+                (void)ngl_scratch_pool_ensure_ovf(exec, na_safe, nullptr, nullptr, /*allow_alloc=*/true);
+            }
             Kokkos::parallel_scan("ngb_offsets_scan", rows, scan);
             ngl_compact_rows(exec, num_active, scratch_stride, d_scratch, d_counts, gnl->offsets,
                              gnl->neighbors, gnl->pair_capacity, search_mode, search_radius_factor,
-                             j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view);
+                             j_kernel_radius_scale, d_radii, d_source_pos, own_view, ghost_view,
+                             nullptr, nullptr, MODE_B_RADIUS_DEFAULT, false, /*allow_ovf_alloc=*/false);
             pending.stage_readbacks(exec);
             exec.fence("ngb_csr_publish");
             total_ll = offsets[num_active];
