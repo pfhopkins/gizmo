@@ -249,7 +249,9 @@ static inline bool strang_betacool_integrate(double u0_raw, double dt, double la
         return false;
     }
     double u = (u0_raw > u_min) ? u0_raw : u_min;
-    const double u_ref_pdv = (u > 1.0e-30) ? u : 1.0e-30;
+    double u_ref_pdv = u;
+    if(beta_enabled && beta_cool > 0.0 && u_irr > u_ref_pdv) {u_ref_pdv = u_irr;}
+    if(!(u_ref_pdv > 1.0e-30)) {u_ref_pdv = 1.0e-30;}
     double du_cool_tot = 0.0;
     const double dtm = dt / (double)n_sub;
     const double base_half_arg = 0.5 * lam_hydro * dtm;
