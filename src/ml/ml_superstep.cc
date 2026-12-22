@@ -4363,6 +4363,45 @@ static MlParticleKey make_particle_key(int i)
     return k;
 }
 
+/* Mirror GIZMO's native dual-energy entropy switch from src/core/kick_functions.h:394-420:
+ * in cold supersonic gravity-dominated flows (0.01 * e_pot > e_th), native MFM discards the
+ * gravity-noise-dominated total-energy DtInternalEnergy in favor of -(P/rho)*div(v). Applying
+ * the exact same native switch at capture, lookup, training, and recovery prevents super-stepping
+ * from ingesting raw total-energy truncation noise that native GIZMO itself discards (R10 P1-1)! */
+static inline double ss_apply_native_entropy_switch_dtu(int i, double dtu_raw,
+                                                        const double grav_acc_in[3],
+                                                        double divvel_in,
+                                                        double u_in, double p_in,
+                                                        double rho_in, double gamma_in,
+                                                        double u_pred_in)
+{
+    double dtu = std::isfinite(dtu_raw) ? dtu_raw : 0.0;
+#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
+    if(i >= 0 && i < NumPart && P[i].Type == 0 && P[i].Mass > 0.0 && rho_in > 0.0) {
+        double gx = grav_acc_in[0] * All.cf_a2inv;
+        double gy = grav_acc_in[1] * All.cf_a2inv;
+        double gz = grav_acc_in[2] * All.cf_a2inv;
+#ifdef PMGRID
+        gx += (double)P[i].GravPM[0] * All.cf_a2inv;
+        gy += (double)P[i].GravPM[1] * All.cf_a2inv;
+        gz += (double)P[i].GravPM[2] * All.cf_a2inv;
+#endif
+        const double gmag  = sqrt(gx*gx + gy*gy + gz*gz);
+        const double e_pot = (double)P[i].Mass * gmag * (P[i].Get_Particle_Size() * All.cf_atime);
+        const double e_th  = std::max(0.5 * u_in, u_in) * (double)P[i].Mass;
+        if(0.01 * e_pot > e_th) {
+            dtu = -(p_in / rho_in) * divvel_in * All.cf_a2inv;
+            if(All.ComovingIntegrationOn) {
+                dtu -= 3.0 * (gamma_in - 1.0) * u_pred_in * All.cf_hubble_a;
+            }
+        }
+    }
+#else
+    (void)i; (void)grav_acc_in; (void)divvel_in; (void)u_in; (void)p_in; (void)rho_in; (void)gamma_in; (void)u_pred_in;
+#endif
+    return std::isfinite(dtu) ? dtu : 0.0;
+}
+
 /* Capture pre-cooling hydro DtInternalEnergy for active gas cells BEFORE disk_betacool_parent_routine()
  * zeroes CellP[i].DtInternalEnergy (O(1) bounded migration-aware hash map, 0 bytes on CellP[] — P1-1/P1-2!). */
 static void ss_capture_pre_cool_hydro_dtu(void)
@@ -4376,8 +4415,11 @@ static void ss_capture_pre_cool_hydro_dtu(void)
         const int i = ActiveParticleList[(size_t)a];
         if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0.0) {continue;}
         if(ml_superstep_is_kick_suppressed(i, 1)) {continue;}
-        const double dtu = (double)CellP[i].DtInternalEnergy;
-        if(!std::isfinite(dtu)) {continue;}
+        const double ga[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
+        const double dtu = ss_apply_native_entropy_switch_dtu(
+            i, (double)CellP[i].DtInternalEnergy, ga, (double)P[i].Particle_DivVel,
+            (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
+            (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
         g_ss_ctx.cached_hydro_dtu[make_particle_key(i)] = dtu;
     }
 }
@@ -4385,15 +4427,21 @@ static void ss_capture_pre_cool_hydro_dtu(void)
 static double ss_lookup_pre_cool_hydro_dtu(int i)
 {
     if(i < 0 || i >= NumPart || P[i].Type != 0) {return 0.0;}
-    const double live_dtu = (double)CellP[i].DtInternalEnergy;
-    if(std::isfinite(live_dtu) && fabs(live_dtu) > 1.0e-30) {return live_dtu;}
+    const double live_raw = (double)CellP[i].DtInternalEnergy;
+    if(std::isfinite(live_raw) && fabs(live_raw) > 1.0e-30) {
+        const double ga[3] = {(double)P[i].GravAccel[0], (double)P[i].GravAccel[1], (double)P[i].GravAccel[2]};
+        return ss_apply_native_entropy_switch_dtu(
+            i, live_raw, ga, (double)P[i].Particle_DivVel,
+            (double)CellP[i].InternalEnergy, (double)CellP[i].Pressure,
+            (double)CellP[i].Density, (double)CellP[i].Gamma, (double)CellP[i].InternalEnergyPred);
+    }
     if(!g_ss_ctx.cached_hydro_dtu.empty()) {
         auto it = g_ss_ctx.cached_hydro_dtu.find(make_particle_key(i));
         if(it != g_ss_ctx.cached_hydro_dtu.end() && std::isfinite(it->second)) {
             return it->second;
         }
     }
-    return std::isfinite(live_dtu) ? live_dtu : 0.0;
+    return 0.0;
 }
 
 /* Exact interior-only self-gravity potential energy per unit mass U_int_self over the resolved
@@ -5730,7 +5778,10 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
                         const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
-                                            ? (double)gs.DtInternalEnergy
+                                            ? ss_apply_native_entropy_switch_dtu(
+                                                  src[k].p_idx, (double)gs.DtInternalEnergy, src[k].grav_accel, src[k].divvel,
+                                                  (double)gs.InternalEnergy, (double)gs.Pressure,
+                                                  (double)gs.Density, (double)gs.Gamma, (double)gs.InternalEnergyPred)
                                             : ss_lookup_pre_cool_hydro_dtu(src[k].p_idx);
                         const double dt_nat_rec = (src[k].native_dt_step > 0)
                                                 ? ((double)src[k].native_dt_step * All.Timebase_interval) : 0.0;
@@ -5796,7 +5847,10 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         const double u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
                         const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
-                                            ? (double)gs.DtInternalEnergy
+                                            ? ss_apply_native_entropy_switch_dtu(
+                                                  src[k].p_idx, (double)gs.DtInternalEnergy, src[k].grav_accel, src[k].divvel,
+                                                  (double)gs.InternalEnergy, (double)gs.Pressure,
+                                                  (double)gs.Density, (double)gs.Gamma, (double)gs.InternalEnergyPred)
                                             : ss_lookup_pre_cool_hydro_dtu(src[k].p_idx);
                         const double dt_cap_rec = (c->open_dt_phys > 1.0e-30) ? c->open_dt_phys : dt_el;
                         const double dt_nat_rec = (src[k].native_dt_step > 0)
@@ -13461,6 +13515,8 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     if(!(glob_nn_ma_err < 2.0e-3)) {ok = 0;}
 
                     /* (ii) Stationary-certified small nonzero anchor drift (use_kdk_mode=0) on neural fast path! */
+                    MlSsMonopoleSpline sp_st{};
+                    if(!ml_ss_spline_build_ex(m_bh_t, 0.0, 0.05, 1.5, zero_k, sp_st)) {ok = 0;}
                     MlSsAnchorTraj tr_st{};
                     tr_st.active = 1; tr_st.use_kdk_mode = 0; tr_st.dt_span = dt_t; tr_st.r_min_ref = 0.25; tr_st.work_valid = 1;
                     for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
@@ -13490,16 +13546,17 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     Kokkos::deep_copy(exec_t, ds_gin, hs_gin);
                     ml_ss_launch_neural_gas_propose_kernel(
                         exec_t, ds_in, ds_gin, ds_out_nn, ds_gout_nn, ds_ok, 1, dt_t, 1.0, 10.0,
-                        sp_bh, sh_bh, sp_bh, sh_bh, z_tor, d_ztor.data(), z_sec, d_zsec.data(),
+                        sp_st, sh_bh, sp_st, sh_bh, z_tor, d_ztor.data(), z_sec, d_zsec.data(),
                         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         1, beta_t, u_irr_t, u_min_t, tr_st);
                     Kokkos::deep_copy(exec_t, hs_onn, ds_out_nn);
                     Kokkos::deep_copy(exec_t, hs_gnn, ds_gout_nn);
                     Kokkos::deep_copy(exec_t, hs_ok,  ds_ok);
+                    exec_t.fence();
                     const int ok_st_nn = hs_ok(0);
                     ml_ss_launch_propose_gas_kdk_kernel(
                         exec_t, ds_in, ds_gin, ds_out_kd, ds_gout_kd, ds_ok, 1, dt_t, 0.004,
-                        sp_bh, sh_bh, sp_bh, sh_bh,
+                        sp_st, sh_bh, sp_st, sh_bh,
                         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         1, beta_t, u_irr_t, u_min_t, tr_st);
                     Kokkos::deep_copy(exec_t, hs_okd, ds_out_kd);
