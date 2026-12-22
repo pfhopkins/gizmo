@@ -135,6 +135,9 @@ extern struct gas_cell_data
     MyDouble ISMDustChem_Dust_Metal[NUM_ISMDUSTCHEM_ELEMENTS];  /*!< metallicity (species-by-species) of dust */
     MyDouble ISMDustChem_Dust_Species[NUM_ISMDUSTCHEM_SPECIES]; /*!< metallicity of dust species types */
     MyDouble ISMDustChem_DelayTimeSNeSputtering;       /*!< delay time for thermal sputtering due to recent SNe, used to not double count dust destruction with thermal sputtering */
+#if (!defined(RADTRANSFER) && !defined(RT_INFRARED)) && (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2))
+    MyFloat Dust_Temperature;
+#endif
 #ifdef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
     MyDouble ISMDustChem_Dust_NumberInBin[NUM_ISMDUSTCHEM_SPECIES][NUM_ISMDUSTCHEM_SIZE_BINS];
     MyDouble ISMDustChem_Dust_SlopeInBin[NUM_ISMDUSTCHEM_SPECIES][NUM_ISMDUSTCHEM_SIZE_BINS];
@@ -359,7 +362,8 @@ extern struct gas_cell_data
 #if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION)
     MyFloat HII;  /*!< ionized hydrogen fraction (ionized H nuclei per H nucleus), saved by a chemistry library that tracks it as a species (with RT_CHEM_PHOTOION the radiation module declares it) */
 #endif
-#if defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2) && !(defined(RADTRANSFER) && defined(RT_INFRARED)) && !defined(SGCHEM_ACTS_ON_GAS)
+#if defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2) && !(defined(RADTRANSFER) && defined(RT_INFRARED)) && !defined(SGCHEM_ACTS_ON_GAS) \
+    && !(defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(RADTRANSFER) && !defined(RT_INFRARED)) /* those builds declare it in the ISM dust block (restart layout) */
     MyFloat Dust_Temperature;  /*!< dust temperature from the cooling step [K], for output (with RADTRANSFER + RT_INFRARED, or SGChem, declared there) */
 #endif
 #ifdef SGCHEM_ACTS_ON_GAS
