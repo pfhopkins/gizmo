@@ -760,7 +760,7 @@ GIZMO_GPU_FUNCTION static inline double kernel_gravity(double u, double hinv, do
     }
     else if(mode == 2)
     {
-        if(u < KERNEL_U0) {wk=8.*M_PI/(5.*KERNEL_U0);} else {wk=-2.*M_PI*(KERNEL_U0*KERNEL_U0*KERNEL_U0*KERNEL_U0+u*u*u*u*(4.*u-KERNEL_U0))/(5.*(1.-KERNEL_U0)*u*u*u*u*u);}
+        if(u < KERNEL_U0) {wk=8.*M_PI/(5.*KERNEL_U0);} else {wk=-2.*M_PI*(KERNEL_U0*KERNEL_U0*KERNEL_U0*KERNEL_U0+u*u*u*u*(4.*u-5.))/(5.*(1.-KERNEL_U0)*u*u*u*u*u);}
         return KERNEL_NORM * wk * hinv3*hinv*hinv;
     }
 #endif

@@ -17,6 +17,9 @@
 #if (SINGLE_STAR_TIMESTEPPING > 0)
 #include "../gravity/binary_functions.h"   /* binary_relative_speed_bound, for the motion bound below */
 #endif
+#ifdef PIC_MHD
+#include "../solids/pic_mhd_functions.h"
+#endif
 
 KOKKOS_INLINE_FUNCTION
 double timestep_dilation_factor(int i, const struct particle_data *pp)
@@ -1890,9 +1893,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             lorentz_units *= PIC_SPEEDOFLIGHT_REDUCTION; // the rsol enters by slowing down the forces here, acts as a unit shift for time
 #endif
             double B2=(pp[p].Gas_B * All.cf_a2inv).norm_sq(), beta2=(pp[p].Vel * (1.0/(All.cf_atime*reduced_C))).norm_sq(); /* get magnitude and unit vector for B, and vector beta [-true- beta here] */
-            double gamma_lorentz = 1./sqrt(DMAX(1.-DMAX(DMIN(beta2,1.),0.),MIN_REAL_NUMBER)); // calculate lorentz factor (with safety factors included to prevent accidental nan here //
-            double dt_courant_pic = 0.5 / ((charge_to_mass_ratio_dimensionless/gamma_lorentz) * sqrt(B2) * lorentz_units); /* dt = 0.5/omega_gyro*/
-            if(dt_courant_pic < dt_courant) dt_courant = dt_courant_pic;
+            dt_courant = pic_mhd_gyro_courant_dt(dt_courant, charge_to_mass_ratio_dimensionless, B2, beta2, lorentz_units);
         }
 #endif
         if(dt_courant < dt) dt = dt_courant;

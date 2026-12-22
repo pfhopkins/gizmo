@@ -30,6 +30,9 @@
 #include "../solids/elastic_physics_functions.h"
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_ghost_safety_factor + hydro_density_redo (post-finalize downstream refresh) */
 #include "../system/gpu_particles_arena.h"   /* gpu_particles_arena_invalidate — pre-runner prepass mirrors legacy density.cc:183 */
+#ifdef PIC_MHD
+#include "../solids/pic_mhd_functions.h"
+#endif
 #include "density_loop.h"
 #include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_indices */
 
@@ -799,6 +802,8 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
         if (CBE_INTEGRATOR_MASSIVE_DOES_TYPE(kp[i].Type) && IS_DUST_GRAIN(kp[i].Type)) {
             bnorm = (accum.Gas_BWeight > 0) ? 1 / accum.Gas_BWeight : 0;
         }
+    #elif defined(PIC_MHD)
+        bnorm = pic_mhd_shepard_bnorm((double)accum.Gas_BWeight);
     #endif
         for (int k = 0; k < 3; k++) kp[i].Gas_B[k] = (MyFloat)(bnorm * accum.Gas_B[k]);
   #endif
@@ -1629,6 +1634,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 /* BPred stores the extensive field B*V. */
                 bnorm=(accum.Gas_BWeight>0)?1/accum.Gas_BWeight:0;
             }
+    #elif defined(PIC_MHD)
+            /* BPred stores the extensive field B*V; Shepard-normalize by sum_j V_j W_ij. */
+            bnorm=pic_mhd_shepard_bnorm((double)accum.Gas_BWeight);
     #endif
             for(int k=0;k<3;k++) P[i].Gas_B[k]=(MyFloat)(bnorm*accum.Gas_B[k]);
   #endif

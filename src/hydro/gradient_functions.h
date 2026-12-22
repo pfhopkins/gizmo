@@ -665,7 +665,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
-    for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }
+    if(kernel->r > 0) {for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }} /* the self-pair (r = 0) is admitted under HYDRO_SPH and KERNEL_CRK_FACES */
 #endif
 
 #ifdef DOGRAD_INTERNAL_ENERGY
@@ -733,7 +733,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 #ifdef MAGNETIC
     {
-        double mji_dwk_r = P[j].Mass * kernel->dwk_i / kernel->r;
+        double mji_dwk_r = (kernel->r > 0) ? (P[j].Mass * kernel->dwk_i / kernel->r) : 0; /* the self-pair (r = 0) is admitted under HYDRO_SPH and KERNEL_CRK_FACES */
         double B_dot_dp_i = dot(local->GQuant.B, kernel->dp) * mji_dwk_r;
         out->DtB += B_dot_dp_i * dv;
 #ifdef DIVBCLEANING_DEDNER
