@@ -143,6 +143,13 @@ void compute_hydro_densities_and_forces(void)
 
         double t_bench_grad_start = my_second(); double child0_grad = CPU_ChildCharged;
         hydro_gradient_calc(); /* calculates the gradients of hydrodynamical quantities  */
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+        if(gizmo_hydro_corridor_mg_step()) {
+            const double t_fc_solve = my_second();
+            face_closure_projection_calc();
+            cpu_charge_child(CPU_MISC, timediff(t_fc_solve, my_second()));
+        }
+#endif
 #ifdef MHD_MODIFIED_GRADIENT
         if(gizmo_hydro_corridor_mg_step()) { /* decided once for the step by gizmo_hydro_corridor_decide_mode */
             const double t_mg_solve = my_second();

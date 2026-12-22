@@ -1690,6 +1690,9 @@ int read_file(char *fname, int readTask, int lastTask)
 #ifdef INPUT_READ_KERNELRADIUS
                    && blocknr != IO_KERNELRADIUS
 #endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && defined(INPUT_READ_IC_DENSITY)
+                   && blocknr != IO_RHO
+#endif
 #ifdef INPUT_READ_EOSTEMP
                    && blocknr != IO_EOSTEMP
 #endif

@@ -84,6 +84,9 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(hydro_force)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     GHOST_WRITEBACK_GAS_ADD(dMass)
 #endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    GHOST_WRITEBACK_GAS_ADD(dVolume)
+#endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Dyield, NUM_METAL_SPECIES)
 #endif
@@ -257,7 +260,7 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
            && gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_ghosts))
         {
             struct particle_data *kp = P;
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
             struct gas_cell_data *kc = CellP;
 #endif
             const int nl = num_local;
@@ -267,6 +270,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                     const int j = nl + g;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     kc[j].dMass = 0;
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+                    kc[j].dVolume = 0;
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
                     for(int k = 0; k < NUM_METAL_SPECIES; k++) {kc[j].Dyield[k] = 0;}
@@ -291,6 +297,9 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[j].dMass = 0;
 #endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+                CellP[j].dVolume = 0;
+#endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
                 for(int k = 0; k < NUM_METAL_SPECIES; k++) {CellP[j].Dyield[k] = 0;}
 #endif
@@ -306,8 +315,8 @@ void HydroForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 void HydroForceSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
-    /* the bundle also carries CellP[j].dMass (MFV) or Dyield, which can be non-zero without any wakeup. */
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+    /* the bundle also carries CellP[j].dMass (MFV), dVolume (swept-volume), or Dyield, which can be non-zero without any wakeup. */
     const int skip_local_scan = 0;
 #else
     const int skip_local_scan = (g_hf_last_call_had_wakeup == 0) ? 1 : 0;
@@ -428,8 +437,11 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
     for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_dt[kb] += out->CBE_Rad_IR_S_dt[kb];
 #endif
 #endif
-#ifdef GENERAL_RELATIVITY
+#if defined(GENERAL_RELATIVITY) || defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
     CellP[i].DtVolume += out->DtVolume;
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    CellP[i].dVolume  += out->dVolume;
 #endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
     CellP[i].DtInternalEnergy_FromConduction += out->DtInternalEnergy_FromConduction;
@@ -624,8 +636,11 @@ void HydroForceSpec::apply_active_writeback_device(const neighbor_loop_args& /*a
 
         kc[i].HydroAccel       += out.Acc;
         kc[i].DtInternalEnergy += out.DtInternalEnergy;
-#ifdef GENERAL_RELATIVITY
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(GENERAL_RELATIVITY)
         kc[i].DtVolume         += out.DtVolume;
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        kc[i].dVolume          += out.dVolume;
 #endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
         kc[i].DtInternalEnergy_FromConduction += out.DtInternalEnergy_FromConduction;
@@ -784,6 +799,9 @@ int hydro_force_preloop_gpu(void)
         kc[i].HydroAccel = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         kc[i].DtMass = 0; kc[i].dMass = 0; kc[i].GravWorkTerm = {};
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+        kc[i].DtVolume = 0; kc[i].dVolume = 0;
 #endif
 #if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
         kc[i].ElasticImpedanceNeighbour = 0;
@@ -1146,6 +1164,10 @@ int hydro_force_final_gpu(void)
             kc[i].dMass = 0;
             kc[i].GravWorkTerm = {};
 #endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+            kc[i].DtVolume = 0;
+            kc[i].dVolume = 0;
+#endif
             kc[i].DtInternalEnergy = 0;
 #if defined(CRFLUID_INJECTION_AT_SHOCKS) && (CRFLUID_INJECTION_AT_SHOCKS == 2) && defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
             kc[i].DtInternalEnergy_FromConduction = 0;
@@ -1388,6 +1410,8 @@ int corridor_import_unpack_device(const int *d_slots, const char *d_buf, int n, 
     && !defined(HYDRO_SPH) \
     && !defined(SOLID_OWN_VELOCITY_GRADIENT) \
     && !defined(KERNEL_CRK_FACES) \
+    && !defined(HYDRO_EXPLICIT_SWEPT_VOLUME) \
+    && !defined(HYDRO_EXACT_FACE_CLOSURE) \
     && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
     && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
     && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)

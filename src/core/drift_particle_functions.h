@@ -197,6 +197,22 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
             
 #ifdef GENERAL_RELATIVITY
             cell[i].Density = pp[i].Mass / (gr_volume_before_drift * exp(gr_log_volume_change));
+#elif defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+            {
+                const double v_base = (cell[i].Volume_Pred > 0 && isfinite(cell[i].Volume_Pred))
+                                      ? (double)cell[i].Volume_Pred
+                                      : (double)cell[i].Volume_ExplicitInt;
+                if(v_base > 0 && isfinite(v_base)) {
+                    const double dv_phys = cell[i].DtVolume * dt_hydrokick * All.cf_a3inv;
+                    double v_new = v_base + dv_phys;
+                    if(v_new <= 0.1 * v_base) {v_new = v_base * exp(DMAX(-2.0, dv_phys / v_base));}
+                    cell[i].Volume_Pred = v_new;
+                    cell[i].Density = pp[i].Mass / v_new;
+                } else {
+                    double divv_fac_density = divv_fac;
+                    cell[i].Density *= exp(-divv_fac_density);
+                }
+            }
 #else
             double divv_fac_density = divv_fac; /* the predicted density follows the volume's divergence */
 #ifdef SOLID_VOLUME_FROM_SOLID_NEIGHBOURS

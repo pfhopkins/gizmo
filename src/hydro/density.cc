@@ -41,15 +41,150 @@
 /* final operations for after the updates are computed */
 void cellcorrections_final_operations_and_cleanup(void)
 {
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+    if(All.Time == All.TimeBegin && RestartFlag != 2) {
+#if !defined(INPUT_READ_IC_DENSITY)
+        double local_vsum = 0.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                local_vsum += v_est;
+            }
+        }
+        double global_vsum = 0.0;
+        MPI_Allreduce(&local_vsum, &global_vsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double v_box = (double)boxSize_X;
+#if (NUMDIMS >= 2)
+        v_box *= (double)boxSize_Y;
+#endif
+#if (NUMDIMS >= 3)
+        v_box *= (double)boxSize_Z;
+#endif
+        double v_scale = (global_vsum > 0 && v_box > 0) ? (v_box / global_vsum) : 1.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                CellP[i].Volume_1 = v_est * v_scale;
+                CellP[i].Volume_Target = CellP[i].Volume_1;
+                CellP[i].Volume_ExplicitInt = CellP[i].Volume_1;
+                CellP[i].Volume_Pred = CellP[i].Volume_1;
+                CellP[i].Density = P[i].Mass / CellP[i].Volume_Pred;
+                refresh_eos_and_project(i, STATE_COPY_PREDICTED);
+            }
+        }
+#else
+        double local_vsum = 0.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                local_vsum += v_est;
+            }
+        }
+        double global_vsum = 0.0;
+        MPI_Allreduce(&local_vsum, &global_vsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double v_box = (double)boxSize_X;
+#if (NUMDIMS >= 2)
+        v_box *= (double)boxSize_Y;
+#endif
+#if (NUMDIMS >= 3)
+        v_box *= (double)boxSize_Z;
+#endif
+        double v_scale = (global_vsum > 0 && v_box > 0) ? (v_box / global_vsum) : 1.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                CellP[i].Volume_1 = v_est * v_scale;
+                CellP[i].Volume_Target = CellP[i].Volume_1;
+                if(CellP[i].Volume_ExplicitInt > 0) {
+                    CellP[i].Volume_Pred = CellP[i].Volume_ExplicitInt;
+                    CellP[i].Density = P[i].Mass / CellP[i].Volume_Pred;
+                    refresh_eos_and_project(i, STATE_COPY_PREDICTED);
+                }
+            }
+        }
+#endif
+        return;
+    }
+#ifdef HYDRO_DGCL_REG_ALPHA
+    {
+        double local_vsum = 0.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                local_vsum += v_est;
+            }
+        }
+        double global_vsum = 0.0;
+        MPI_Allreduce(&local_vsum, &global_vsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double v_box = (double)boxSize_X;
+#if (NUMDIMS >= 2)
+        v_box *= (double)boxSize_Y;
+#endif
+#if (NUMDIMS >= 3)
+        v_box *= (double)boxSize_Z;
+#endif
+        double v_scale = (global_vsum > 0 && v_box > 0) ? (v_box / global_vsum) : 1.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                CellP[i].Volume_1 = v_est * v_scale;
+                CellP[i].Volume_Target = CellP[i].Volume_1;
+            }
+        }
+    }
+#endif
+#elif defined(HYDRO_NORMALIZE_VOLUME_1)
+    {
+        double local_vsum = 0.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                local_vsum += v_est;
+            }
+        }
+        double global_vsum = 0.0;
+        MPI_Allreduce(&local_vsum, &global_vsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double v_box = (double)boxSize_X;
+#if (NUMDIMS >= 2)
+        v_box *= (double)boxSize_Y;
+#endif
+#if (NUMDIMS >= 3)
+        v_box *= (double)boxSize_Z;
+#endif
+        double v_scale = (global_vsum > 0 && v_box > 0) ? (v_box / global_vsum) : 1.0;
+        for(int i = 0; i < N_gas; i++) {
+            if(P[i].Type == 0 && P[i].Mass > 0) {
+                double v_est = (CellP[i].Volume_1 > 0) ? (double)CellP[i].Volume_1 : (double)CellP[i].Volume_0;
+                CellP[i].Volume_1 = v_est * v_scale;
+            }
+        }
+    }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
     for (int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) { int i = ActiveParticleList[_apl]; /* check all active elements */
         if(GasGrad_isactive(i, P, CellP)) /* only cells eligible for gradients and hydro */
         {
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+            {
+                const double v_use = (CellP[i].Volume_Pred > 0 && isfinite(CellP[i].Volume_Pred))
+                                     ? (double)CellP[i].Volume_Pred
+                                     : (double)CellP[i].Volume_ExplicitInt;
+                if(v_use > 0) {
+                    CellP[i].Density = P[i].Mass / v_use;
+                }
+            }
+            refresh_eos_and_project(i, STATE_COPY_PREDICTED);
+#else
             if(CellP[i].Volume_1 > 0) {CellP[i].Density = P[i].Mass / CellP[i].Volume_1;} else {CellP[i].Volume_1 = CellP[i].Volume_0;} // set the updated density. other variables that need volumes will all scale off this, so we can rely on it to inform everything else [if bad value here, revert to the 0th-order volume quadrature]
             refresh_eos_and_project(i, STATE_COPY_PREDICTED);
+#endif
         }}
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXACT_FACE_CLOSURE)
+    gizmo_hydro_corridor_refresh_ghost_values("post_cellcorrections");
+    gpu_particles_arena_refresh_from_host(NumPart, P, CellP, "cellcorrections_swept_vol");
+#endif
 }
 
 /* cellcorrections_calc() moved to hydro/cellcorrections_loop.cc. The final

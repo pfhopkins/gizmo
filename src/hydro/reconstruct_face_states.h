@@ -20,12 +20,41 @@ static inline GIZMO_GPU_FUNCTION void reconstruct_face_states(
         *Q_L = Q_j;
         return;
     }
+#if !defined(HYDRO_STENCIL_ONLY_LIMITER) || (NUMDIMS == 1)
     /* check for the (also) trivial case of equal values on both sides */
     if(Q_i==Q_j) {*Q_L=*Q_R=Q_i; return;}
+#endif
 
     /* first order reconstruction */
     *Q_R = Q_i + Grad_Q_i[0]*distance_from_i[0] + Grad_Q_i[1]*distance_from_i[1] + Grad_Q_i[2]*distance_from_i[2];
     *Q_L = Q_j + Grad_Q_j[0]*distance_from_j[0] + Grad_Q_j[1]*distance_from_j[1] + Grad_Q_j[2]*distance_from_j[2];
+
+#if defined(HYDRO_STENCIL_ONLY_LIMITER) && (NUMDIMS > 1)
+    /* Cell gradients were already slope-limited over the neighbor stencil (Barth-Jespersen).
+     * Skip the pairwise midpoint clamp ONLY on genuinely smooth / low-contrast faces so tangential
+     * shear faces (Q_i ~ Q_j) stay 2nd order, while falling through to the TVD pairwise midpoint
+     * limiter across steep jumps or shocks (contrast > 1.25 for scalars or large jump for velocity)! */
+    {
+        bool smooth_face = false;
+        if(mode > 0 && Q_i > 0.0 && Q_j > 0.0) {
+            const double q_lo = DMIN(Q_i, Q_j), q_hi = DMAX(Q_i, Q_j);
+            if(q_hi <= 1.25 * q_lo) smooth_face = true;
+        } else if(mode <= 0) {
+            const double dq_pair = fabs(Q_j - Q_i);
+            const double dq_rec_i = fabs(*Q_R - Q_i), dq_rec_j = fabs(*Q_L - Q_j);
+            if(DMAX(dq_rec_i, dq_rec_j) <= 0.75 * dq_pair + 1e-12) smooth_face = true;
+        }
+        if(smooth_face) {
+            if(mode > 0 && Q_i > 0.0 && Q_j > 0.0) {
+                const double q_floor = 0.25 * DMIN(Q_i, Q_j);
+                if(*Q_R < q_floor) *Q_R = q_floor;
+                if(*Q_L < q_floor) *Q_L = q_floor;
+            }
+            return;
+        }
+    }
+#endif
+    if(Q_i==Q_j) {*Q_L=*Q_R=Q_i; return;}
 
     /* here we do our slightly-fancy slope-limiting */
     double Qmin,Qmax,Qmed,Qmax_eff,Qmin_eff,fac,Qmed_max,Qmed_min;
