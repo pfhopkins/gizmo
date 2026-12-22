@@ -107,13 +107,6 @@
 #define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0
 #endif
 
-#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !defined(EOS_GENERAL) \
-    && !defined(EOS_TILLOTSON) && !defined(EOS_ELASTIC) && !defined(EOS_ANEOS) \
-    && !defined(HYDRO_REPLACE_RIEMANN_KT)
-#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 1
-#else
-#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
-#endif
 
 /* determine whether the mesh is adaptive via splitting/merging (refinement) or 'frozen' to the initial number of elements */
 #if !defined(PREVENT_PARTICLE_MERGE_SPLIT) && (HYDRO_FIX_MESH_MOTION<5)
@@ -2582,4 +2575,13 @@
 #endif
 #elif defined(CHEMISTRYNETWORK) || defined(SGCHEM_PRIMORDIAL_HELIUM)
 #error "CHEMISTRYNETWORK and SGCHEM_PRIMORDIAL_HELIUM are options of SGCHEM, which is not set"
+#endif
+
+/* static regular grid: ideal-gas Riemann fast path, decided here after every block that can switch on EOS_GENERAL */
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !defined(EOS_GENERAL) \
+    && !defined(EOS_TILLOTSON) && !defined(EOS_ELASTIC) && !defined(EOS_ANEOS) \
+    && !defined(HYDRO_REPLACE_RIEMANN_KT)
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 1
+#else
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
 #endif
