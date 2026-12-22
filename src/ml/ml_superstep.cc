@@ -3238,7 +3238,8 @@ struct MlSsLiveCtx
     double                   open_gamma_h_core  = 0.0;
     double                   open_gamma_h_ext   = 0.0;
     double                   open_v_shock_cap   = 0.0;
-    double                   open_mean_divv_core = 0.0;
+    double                   open_radial_rate_core  = 0.0; /* sum(m r.v)/sum(m r^2) in COM frame (= divv/3 for homologous flow) */
+    double                   open_mean_abs_vr_ratio = 0.0; /* sum(m |v_r|)/sum(m max(|v|,c_s)) in COM frame */
     double                   open_u_ref      = 1.0;
     double                   open_v_circ_ref = 1.0;
     double                   open_m_core_expected = 0.0;
@@ -4191,7 +4192,8 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                     gas_slots.push_back(k);
                     double lam = 0.0;
                     const bool steady_baro_disk = (c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
-                                                   fabs(c->open_mean_divv_core) * window_dt < 0.02);
+                                                   fabs(3.0 * c->open_radial_rate_core) * window_dt < 0.02 &&
+                                                   c->open_mean_abs_vr_ratio < 0.05);
                     if(!steady_baro_disk) {
                         if(has_th) {
                             const double rx = h_in(k, 0), ry = h_in(k, 1), rz = h_in(k, 2);
@@ -4437,7 +4439,8 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
                 const double u_safe = std::max(u0_g, (double)All.MinEgySpec);
                 double lam_cls = 0.0;
                 if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
-                     fabs(c->open_mean_divv_core) * window_dt < 0.02)) {
+                     fabs(3.0 * c->open_radial_rate_core) * window_dt < 0.02 &&
+                     c->open_mean_abs_vr_ratio < 0.05)) {
                     const double dtu_h = ss_lookup_pre_cool_hydro_dtu(i);
                     lam_cls = (u_safe > 0.0 && std::isfinite(dtu_h)) ? (dtu_h / u_safe) : 0.0;
                     if(lam_cls >  lam_cap) {lam_cls =  lam_cap;}
@@ -4941,7 +4944,8 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
                         if(!(c->gas_pot_valid && c->gas_baroclinic_rms <= 0.15 &&
-                             fabs(c->open_mean_divv_core) * dt_el < 0.02)) {
+                             fabs(3.0 * c->open_radial_rate_core) * dt_el < 0.02 &&
+                             c->open_mean_abs_vr_ratio < 0.05)) {
                             const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
                                                 ? (double)gs.DtInternalEnergy
                                                 : ss_lookup_pre_cool_hydro_dtu(src[k].p_idx);
@@ -8040,20 +8044,32 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
          * ONLY for certified Regime M1 fixed-mass ideal-gas MFM + adiabatic/COOL_DISK_BETA!). */
         int loc_has_gas_in = 0, loc_any_wakeup = (NeedToWakeupParticles != 0) ? 1 : 0;
         double loc_h_core_max = 0.0, loc_h_ext_max = 0.0, loc_gamma_h_core = 0.0, loc_gamma_h_ext = 0.0, loc_v_shock = 0.0;
-        double loc_core_m_divv[2] = {0.0, 0.0}, glob_core_m_divv[2] = {0.0, 0.0};
+        double loc_core_rad[4] = {0.0, 0.0, 0.0, 0.0}, glob_core_rad[4] = {0.0, 0.0, 0.0, 0.0};
         if(glob_any_gas) {
             for(int i = 0; i < NumPart; i++) {
                 if(P[i].Mass <= 0.0) {continue;}
                 double pi_pos[3];
                 current_pos_i(i, pi_pos);
                 const double dx = pi_pos[0] - x_com[0], dy = pi_pos[1] - x_com[1], dz = pi_pos[2] - x_com[2];
-                const double r = sqrt(dx*dx + dy*dy + dz*dz);
+                const double r2 = dx*dx + dy*dy + dz*dz;
+                const double r  = sqrt(r2);
                 if(r <= R_CUT) {
                     if(P[i].wakeup != 0) {loc_any_wakeup = 1;}
                     if(P[i].Type == 0) {
                         loc_has_gas_in = 1;
-                        loc_core_m_divv[0] += (double)P[i].Mass;
-                        loc_core_m_divv[1] += (double)P[i].Mass * (double)P[i].Particle_DivVel;
+                        const double vx = (double)P[i].Vel[0] - v_com[0];
+                        const double vy = (double)P[i].Vel[1] - v_com[1];
+                        const double vz = (double)P[i].Vel[2] - v_com[2];
+                        const double rv = dx*vx + dy*vy + dz*vz;
+                        const double vr = (r > 1.0e-12) ? (rv / r) : 0.0;
+                        const double vmag = sqrt(vx*vx + vy*vy + vz*vz);
+                        const double cs_i = (double)CellP[i].effective_soundspeed();
+                        const double vref = std::max(vmag, std::max(cs_i, 1.0e-12));
+                        const double mi   = (double)P[i].Mass;
+                        loc_core_rad[0] += mi * r2;
+                        loc_core_rad[1] += mi * rv;
+                        loc_core_rad[2] += mi * fabs(vr);
+                        loc_core_rad[3] += mi * vref;
                         if((double)P[i].KernelRadius > loc_h_core_max) {loc_h_core_max = (double)P[i].KernelRadius;}
                         const double gh = std::max(0.0, (double)P[i].Particle_DivVel) / 3.0;
                         if(gh > loc_gamma_h_core) {loc_gamma_h_core = gh;}
@@ -8069,8 +8085,9 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
                 }
             }
         }
-        MPI_Allreduce(loc_core_m_divv, glob_core_m_divv, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        g_ss_ctx.open_mean_divv_core = (glob_core_m_divv[0] > 0.0) ? (glob_core_m_divv[1] / glob_core_m_divv[0]) : 0.0;
+        MPI_Allreduce(loc_core_rad, glob_core_rad, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        g_ss_ctx.open_radial_rate_core  = (glob_core_rad[0] > 1.0e-30) ? (glob_core_rad[1] / glob_core_rad[0]) : 0.0;
+        g_ss_ctx.open_mean_abs_vr_ratio = (glob_core_rad[3] > 1.0e-30) ? (glob_core_rad[2] / glob_core_rad[3]) : 0.0;
         int glob_has_gas_in = 0, glob_any_wakeup = 0;
         double glob_h_core_max = 0.0, glob_h_ext_max = 0.0, glob_gamma_h_core = 0.0, glob_gamma_h_ext = 0.0, glob_v_shock = 0.0;
         MPI_Allreduce(&loc_has_gas_in,   &glob_has_gas_in,   1, MPI_INT,    MPI_LOR, MPI_COMM_WORLD);
@@ -8843,7 +8860,6 @@ void ml_superstep_before_opening_kick(void)
     double glob_t1_max5[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
     MPI_Allreduce(loc_t1_max5, glob_t1_max5, 5, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     const double glob_max_ext_disp = glob_t1_max5[0];
-    const double glob_t1_h_ext     = glob_t1_max5[1];
     const double glob_t1_gam_h     = glob_t1_max5[2];
     const double glob_t1_vshk      = glob_t1_max5[3];
     /* Certified common-time core support bound at t_k using exact observed sync-drift count
@@ -11887,8 +11903,23 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                        !ml_ss_cycle_decomposed_betacool_dev(
                             0.6 * dt_c, om_c, lam_c, u_on_1, u_irr_e, u_min_e, 1, beta_e,
                             eval_const_r, u_on_2, q_on_2)) {ok = 0;}
-                    if(!(fabs(u_on_2 - u_on_full) / u_on_full < 1.0e-10 &&
-                         fabs((q_on_1 + q_on_2) - q_on_full) / (fabs(q_on_full) + 1.0e-12) < 1.0e-10)) {
+                    /* Compare BOTH single-window and 2-piece Strang split against a 4096-step fine native
+                     * substep reference (2nd-order Strang truncation error is O(lam*rate*h^2/12) ~ 6.5e-5). */
+                    constexpr int NREF_C = 4096;
+                    const double h_ref = dt_c / (double)NREF_C;
+                    double u_on_ref = u0_c, q_on_ref = 0.0;
+                    for(int s = 0; s < NREF_C; s++) {
+                        u_on_ref = std::max(u_min_e, u_on_ref * exp(0.5 * lam_c * h_ref));
+                        const double u_cool = std::max(u_min_e, u_irr_e + (u_on_ref - u_irr_e) * exp(-2.5 * h_ref));
+                        q_on_ref += (u_cool - u_on_ref);
+                        u_on_ref = std::max(u_min_e, u_cool * exp(0.5 * lam_c * h_ref));
+                    }
+                    if(!(fabs(u_on_full - u_on_ref) / u_on_ref < 1.0e-3 &&
+                         fabs(u_on_2    - u_on_ref) / u_on_ref < 1.0e-3 &&
+                         fabs(u_on_2    - u_on_full) / u_on_full < 1.0e-3 &&
+                         fabs(q_on_full - q_on_ref) / (fabs(q_on_ref) + 1.0e-12) < 1.0e-3 &&
+                         fabs((q_on_1 + q_on_2) - q_on_ref) / (fabs(q_on_ref) + 1.0e-12) < 1.0e-3 &&
+                         fabs((q_on_1 + q_on_2) - q_on_full) / (fabs(q_on_full) + 1.0e-12) < 1.0e-3)) {
                         ok = 0;
                     }
                 }
