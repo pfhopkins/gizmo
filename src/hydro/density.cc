@@ -103,6 +103,8 @@ void cellcorrections_final_operations_and_cleanup(void)
             }
         }
 #endif
+        gizmo_hydro_corridor_refresh_ghost_values("post_cellcorrections"); /* the normalised start volumes reach the ghosts and the device copy too */
+        gpu_particles_arena_refresh_from_host(NumPart, P, CellP, "cellcorrections_swept_vol");
         return;
     }
 #ifdef HYDRO_DGCL_REG_ALPHA
