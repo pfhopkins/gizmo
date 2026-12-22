@@ -1916,6 +1916,10 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             double a[3]  = {a0[0], a0[1], a0[2]};
             double rb_c[3] = {rb0[0], rb0[1], rb0[2]}, vb_c[3] = {vb0[0], vb0[1], vb0[2]};
             double w_anc = 0.0;
+            constexpr int N_THERM = 32;
+            double dt_bin[N_THERM];
+            double inv_tc_int[N_THERM];
+            for(int b = 0; b < N_THERM; b++) {dt_bin[b] = 0.0; inv_tc_int[b] = 0.0;}
             double u_cur = (u0_raw > u_min) ? u0_raw : u_min;
             double du_cool_tot = 0.0;
             double phi_tmp = phi0;
@@ -1951,28 +1955,21 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                 }
                 v1[0] += half_h * a[0]; v1[1] += half_h * a[1]; v1[2] += half_h * a[2];
 
-                /* Local exact first-law PdV work in Phi_eff = Phi_grav + Phi_hydro:
-                 * du_pdv = -(a_eff - a_grav) . dr converts mechanical pressure-gradient work
-                 * directly into cell i's own internal energy BEFORE COOL_DISK_BETA radiates it! */
+                /* Accumulate exact midpoint gravity-only COOL_DISK_BETA rate into N_THERM time bins.
+                 * Conservative endpoint PdV work q_pdv = ((Phi_eff1-Phi_grav1)-(Phi_eff0-Phi_grav0))/dt_w
+                 * is integrated across the bins after the orbit completes, canceling zero-mean vertical
+                 * oscillation transients so u never clips artificially at u_min (matching Mode 1 exactly). */
                 const double tm = t_cur + half_h;
-                const double r_mid[3] = {0.5*(r_prev[0]+r1[0]), 0.5*(r_prev[1]+r1[1]), 0.5*(r_prev[2]+r1[2])};
-                double rb_m[3] = {0.0, 0.0, 0.0}, vb_m[3] = {0.0, 0.0, 0.0};
-                if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, tm, rb_m, vb_m);}
-                double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
-                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r_mid[0]-rb_m[0], r_mid[1]-rb_m[1], r_mid[2]-rb_m[2], pg, ag);
-                const double drx = r1[0] - r_prev[0], dry = r1[1] - r_prev[1], drz = r1[2] - r_prev[2];
-                const double du_pdv = -((0.5*(a_prev[0]+a[0]) - ag[0]) * drx +
-                                        (0.5*(a_prev[1]+a[1]) - ag[1]) * dry +
-                                        (0.5*(a_prev[2]+a[2]) - ag[2]) * drz);
-
-                /* Un-damped Strang-split signed hydro PdV work + exact gravity-only COOL_DISK_BETA at live midpoint! */
-                const double arg_h = 0.5 * lam_h * h;
-                const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-                double u_half = u_cur * fac_h + 0.5 * du_pdv;
-                if(!isfinite(u_half)) {ok = false; break;}
-                if(u_half < u_min) {u_half = u_min;}
-                double u_cool = u_half;
+                int b_th = (dt_w > 1.0e-30) ? (int)((tm / dt_w) * (double)N_THERM) : 0;
+                if(b_th < 0) {b_th = 0;}
+                if(b_th >= N_THERM) {b_th = N_THERM - 1;}
+                dt_bin[b_th] += h;
                 if(beta_on && beta_v > 0.0) {
+                    const double r_mid[3] = {0.5*(r_prev[0]+r1[0]), 0.5*(r_prev[1]+r1[1]), 0.5*(r_prev[2]+r1[2])};
+                    double rb_m[3] = {0.0, 0.0, 0.0}, vb_m[3] = {0.0, 0.0, 0.0};
+                    if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, tm, rb_m, vb_m);}
+                    double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
+                    ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r_mid[0]-rb_m[0], r_mid[1]-rb_m[1], r_mid[2]-rb_m[2], pg, ag);
                     const double xw0 = r_mid[0] + xc0_0 + vc0_0*tm + 0.5*ac0_0*tm*tm;
                     const double xw1 = r_mid[1] + xc0_1 + vc0_1*tm + 0.5*ac0_1*tm*tm;
                     const double xw2 = r_mid[2] + xc0_2 + vc0_2*tm + 0.5*ac0_2*tm*tm;
@@ -1981,17 +1978,10 @@ void ml_ss_launch_propose_gas_kdk_kernel(
                     if(rw > 0.0 && agn > 0.0) {
                         const double om = sqrt(agn / rw);
                         if(om > 0.0 && isfinite(om)) {
-                            const double tc = beta_v / om;
-                            const double uc_raw = u_irr + (u_half - u_irr) * exp(-h / tc);
-                            if(!isfinite(uc_raw)) {ok = false; break;}
-                            u_cool = (uc_raw > u_min) ? uc_raw : u_min;
-                            du_cool_tot += (u_cool - u_half);
+                            inv_tc_int[b_th] += h * (om / beta_v);
                         }
                     }
                 }
-                const double u_next = u_cool * fac_h + 0.5 * du_pdv;
-                if(!isfinite(u_next)) {ok = false; break;}
-                u_cur = (u_next > u_min) ? u_next : u_min;
                 t_cur = t_nxt;
                 n_sub++;
             }
@@ -2001,6 +1991,40 @@ void ml_ss_launch_propose_gas_kdk_kernel(
             if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, dt_w, rb1, vb1);}
             double phi1 = 0.0, a1[3] = {0.0, 0.0, 0.0};
             ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1[0]-rb1[0], r1[1]-rb1[1], r1[2]-rb1[2], phi1, a1);
+            double phi_g0 = 0.0, ag0_k[3] = {0.0, 0.0, 0.0};
+            double phi_g1 = 0.0, ag1_k[3] = {0.0, 0.0, 0.0};
+            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0]-rb0[0], r0[1]-rb0[1], r0[2]-rb0[2], phi_g0, ag0_k);
+            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rb1[0], r1[1]-rb1[1], r1[2]-rb1[2], phi_g1, ag1_k);
+            const double q_pdv = (dt_w > 1.0e-30) ? (((phi1 - phi_g1) - (phi0 - phi_g0)) / dt_w) : 0.0;
+            if(!isfinite(q_pdv)) {ok = false;}
+            for(int b = 0; ok && b < N_THERM; b++) {
+                const double dt_b = dt_bin[b];
+                if(!(dt_b > 0.0)) {continue;}
+                const double stiff = fabs(lam_h) * dt_b + inv_tc_int[b] + fabs(q_pdv) * dt_b / (u_cur + u_min);
+                int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
+                if(n_sb < 1) {n_sb = 1;}
+                if(n_sb > 1024) {n_sb = 1024;}
+                const double ds = dt_b / (double)n_sb;
+                const double d_inv_tc = inv_tc_int[b] / (double)n_sb;
+                const double arg_h = 0.5 * lam_h * ds;
+                const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+                const double exp_c = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
+                for(int s = 0; s < n_sb; s++) {
+                    double u_half = u_cur * fac_h + 0.5 * q_pdv * ds;
+                    if(!isfinite(u_half)) {ok = false; break;}
+                    if(u_half < u_min) {u_half = u_min;}
+                    double u_cool = u_half;
+                    if(beta_on && beta_v > 0.0 && d_inv_tc > 0.0) {
+                        const double uc_raw = u_irr + (u_half - u_irr) * exp_c;
+                        if(!isfinite(uc_raw)) {ok = false; break;}
+                        u_cool = (uc_raw > u_min) ? uc_raw : u_min;
+                        du_cool_tot += (u_cool - u_half);
+                    }
+                    const double u_next = u_cool * fac_h + 0.5 * q_pdv * ds;
+                    if(!isfinite(u_next)) {ok = false; break;}
+                    u_cur = (u_next > u_min) ? u_next : u_min;
+                }
+            }
             const double E1 = 0.5 * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]) + phi1 - w_anc;
             const double L1[3] = {
                 r1[1]*v1[2] - r1[2]*v1[1],
@@ -2518,46 +2542,14 @@ static bool ml_ss_eval_neural_gas_one_dev(
     const double ln_a_mid  = 0.5 * (ln_a_min + ln_a_max);
     const double ln_a_half = 0.5 * (ln_a_max - ln_a_min);
 
-    auto strang_step_at = [&](double &u_cur, double &duc_tot, double dt_sub, double tm,
-                              const double r_mid_com[3], const double r_bh_m[3],
-                              double du_pdv_sub) -> bool {
-        const double arg_h = 0.5 * lam_h * dt_sub;
-        const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
-        double u_half = u_cur * fac_h + 0.5 * du_pdv_sub;
-        if(!isfinite(u_half)) {return false;}
-        if(u_half < u_min) {u_half = u_min;}
-        double u_cool = u_half;
-        if(beta_on && beta_v > 0.0) {
-            double pg = 0.0, ag[3] = {0.0, 0.0, 0.0};
-            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav,
-                                      r_mid_com[0]-r_bh_m[0], r_mid_com[1]-r_bh_m[1], r_mid_com[2]-r_bh_m[2], pg, ag);
-            const double xw0 = r_mid_com[0] + xc0_0 + vc0_0*tm + 0.5*ac0_0*tm*tm;
-            const double xw1 = r_mid_com[1] + xc0_1 + vc0_1*tm + 0.5*ac0_1*tm*tm;
-            const double xw2 = r_mid_com[2] + xc0_2 + vc0_2*tm + 0.5*ac0_2*tm*tm;
-            const double rw  = sqrt(xw0*xw0 + xw1*xw1 + xw2*xw2);
-            const double agn = sqrt(ag[0]*ag[0] + ag[1]*ag[1] + ag[2]*ag[2]);
-            if(rw > 0.0 && agn > 0.0) {
-                const double om = sqrt(agn / rw);
-                if(om > 0.0 && isfinite(om)) {
-                    const double tc = beta_v / om;
-                    const double uc_raw = u_irr + (u_half - u_irr) * exp(-dt_sub / tc);
-                    if(!isfinite(uc_raw)) {return false;}
-                    u_cool = (uc_raw > u_min) ? uc_raw : u_min;
-                    duc_tot += (u_cool - u_half);
-                }
-            }
-        }
-        const double u_next = u_cool * fac_h + 0.5 * du_pdv_sub;
-        if(!isfinite(u_next)) {return false;}
-        u_cur = (u_next > u_min) ? u_next : u_min;
-        return true;
-    };
-
     auto kdk_fallback = [&]() -> bool {
         double r1[3] = {r0_com[0], r0_com[1], r0_com[2]}, v1[3] = {v0[0], v0[1], v0[2]};
         double a[3] = {a0_l[0], a0_l[1], a0_l[2]};
         double rb_c[3] = {rb0[0], rb0[1], rb0[2]}, vb_c[3] = {vb0[0], vb0[1], vb0[2]};
         double w_anc = 0.0;
+        constexpr int N_THERM = 32;
+        double dt_bin[N_THERM], inv_tc_int[N_THERM];
+        for(int b = 0; b < N_THERM; b++) {dt_bin[b] = 0.0; inv_tc_int[b] = 0.0;}
         double u_cur = (u0_raw > u_min) ? u0_raw : u_min, duc = 0.0, t_cur = 0.0, ptmp = phi0_l;
         int st = 0;
         while(t_cur < dt_w && st < 500000) {
@@ -2582,22 +2574,68 @@ static bool ml_ss_eval_neural_gas_one_dev(
                                 (a_prev[2]+a[2])*(rb_c[2]-rb_prev[2]));
             }
             for(int d = 0; d < 3; d++) {v1[d] += hh * a[d];}
-            const double rm[3] = {0.5*(rp[0]+r1[0]), 0.5*(rp[1]+r1[1]), 0.5*(rp[2]+r1[2])};
-            double rb_m[3] = {0.0, 0.0, 0.0}, vb_m[3] = {0.0, 0.0, 0.0};
-            if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, t_cur + hh, rb_m, vb_m);}
-            double pg_m = 0.0, ag_m[3] = {0.0, 0.0, 0.0};
-            ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, rm[0]-rb_m[0], rm[1]-rb_m[1], rm[2]-rb_m[2], pg_m, ag_m);
-            const double du_pdv_k = -((0.5*(a_prev[0]+a[0]) - ag_m[0]) * (r1[0] - rp[0]) +
-                                      (0.5*(a_prev[1]+a[1]) - ag_m[1]) * (r1[1] - rp[1]) +
-                                      (0.5*(a_prev[2]+a[2]) - ag_m[2]) * (r1[2] - rp[2]));
-            if(!strang_step_at(u_cur, duc, h, t_cur + hh, rm, rb_m, du_pdv_k)) {return false;}
+            const double tm = t_cur + hh;
+            int b_th = (dt_w > 1.0e-30) ? (int)((tm / dt_w) * (double)N_THERM) : 0;
+            if(b_th < 0) {b_th = 0;}
+            if(b_th >= N_THERM) {b_th = N_THERM - 1;}
+            dt_bin[b_th] += h;
+            if(beta_on && beta_v > 0.0) {
+                const double rm[3] = {0.5*(rp[0]+r1[0]), 0.5*(rp[1]+r1[1]), 0.5*(rp[2]+r1[2])};
+                double rb_m[3] = {0.0, 0.0, 0.0}, vb_m[3] = {0.0, 0.0, 0.0};
+                if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, tm, rb_m, vb_m);}
+                double pg_m = 0.0, ag_m[3] = {0.0, 0.0, 0.0};
+                ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, rm[0]-rb_m[0], rm[1]-rb_m[1], rm[2]-rb_m[2], pg_m, ag_m);
+                const double xw0 = rm[0] + xc0_0 + vc0_0*tm + 0.5*ac0_0*tm*tm;
+                const double xw1 = rm[1] + xc0_1 + vc0_1*tm + 0.5*ac0_1*tm*tm;
+                const double xw2 = rm[2] + xc0_2 + vc0_2*tm + 0.5*ac0_2*tm*tm;
+                const double rw  = sqrt(xw0*xw0 + xw1*xw1 + xw2*xw2);
+                const double agn = sqrt(ag_m[0]*ag_m[0] + ag_m[1]*ag_m[1] + ag_m[2]*ag_m[2]);
+                if(rw > 0.0 && agn > 0.0) {
+                    const double om = sqrt(agn / rw);
+                    if(om > 0.0 && isfinite(om)) {inv_tc_int[b_th] += h * (om / beta_v);}
+                }
+            }
             t_cur = t_nxt; st++;
         }
         if(t_cur < dt_w * (1.0 - 1.0e-12)) {return false;}
-        double rb1[3] = {0.0, 0.0, 0.0}, vb1[3] = {0.0, 0.0, 0.0};
-        if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, dt_w, rb1, vb1);}
+        double rb1_k[3] = {0.0, 0.0, 0.0}, vb1_k[3] = {0.0, 0.0, 0.0};
+        if(anc_traj.active) {ml_ss_eval_anchor_traj_dev(anc_traj, dt_w, rb1_k, vb1_k);}
         double p1 = 0.0, a1[3];
-        ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1[0]-rb1[0], r1[1]-rb1[1], r1[2]-rb1[2], p1, a1);
+        ml_ss_eval_learned_3d_dev(sp_eff, sh_eff, r1[0]-rb1_k[0], r1[1]-rb1_k[1], r1[2]-rb1_k[2], p1, a1);
+        double phi_g0_k = 0.0, ag0_k[3] = {0.0, 0.0, 0.0};
+        double phi_g1_k = 0.0, ag1_k[3] = {0.0, 0.0, 0.0};
+        ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r0[0], r0[1], r0[2], phi_g0_k, ag0_k);
+        ml_ss_eval_learned_3d_dev(sp_grav, sh_grav, r1[0]-rb1_k[0], r1[1]-rb1_k[1], r1[2]-rb1_k[2], phi_g1_k, ag1_k);
+        const double q_pdv_k = (dt_w > 1.0e-30) ? (((p1 - phi_g1_k) - (phi0_l - phi_g0_k)) / dt_w) : 0.0;
+        if(!isfinite(q_pdv_k)) {return false;}
+        for(int b = 0; b < N_THERM; b++) {
+            const double dt_b = dt_bin[b];
+            if(!(dt_b > 0.0)) {continue;}
+            const double stiff = fabs(lam_h) * dt_b + inv_tc_int[b] + fabs(q_pdv_k) * dt_b / (u_cur + u_min);
+            int n_sb = (stiff > 0.1) ? (int)ceil(stiff / 0.1) : 1;
+            if(n_sb < 1) {n_sb = 1;}
+            if(n_sb > 1024) {n_sb = 1024;}
+            const double ds = dt_b / (double)n_sb;
+            const double d_inv_tc = inv_tc_int[b] / (double)n_sb;
+            const double arg_h = 0.5 * lam_h * ds;
+            const double fac_h = exp(arg_h > 2.0 ? 2.0 : (arg_h < -2.0 ? -2.0 : arg_h));
+            const double exp_c = (beta_on && beta_v > 0.0 && d_inv_tc > 0.0) ? exp(-d_inv_tc) : 1.0;
+            for(int s = 0; s < n_sb; s++) {
+                double u_half = u_cur * fac_h + 0.5 * q_pdv_k * ds;
+                if(!isfinite(u_half)) {return false;}
+                if(u_half < u_min) {u_half = u_min;}
+                double u_cool = u_half;
+                if(beta_on && beta_v > 0.0 && d_inv_tc > 0.0) {
+                    const double uc_raw = u_irr + (u_half - u_irr) * exp_c;
+                    if(!isfinite(uc_raw)) {return false;}
+                    u_cool = (uc_raw > u_min) ? uc_raw : u_min;
+                    duc += (u_cool - u_half);
+                }
+                const double u_next = u_cool * fac_h + 0.5 * q_pdv_k * ds;
+                if(!isfinite(u_next)) {return false;}
+                u_cur = (u_next > u_min) ? u_next : u_min;
+            }
+        }
         for(int d = 0; d < 3; d++) {r1_out[d] = r1[d]; v1_out[d] = v1[d];}
         E0_out = 0.5 * (v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2]) + phi0_l;
         E1_out = 0.5 * (v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2]) + p1 - w_anc;
