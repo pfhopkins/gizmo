@@ -29,6 +29,10 @@
 #define SLOPE_LIMITER_TOLERANCE 1
 #endif
 
+#if defined(HYDRO_DUAL_MOMENT_CLOSURE) && !defined(HYDRO_EXACT_FACE_CLOSURE)
+#define HYDRO_EXACT_FACE_CLOSURE /* the dual-moment closure is built on the exact zeroth-moment closure */
+#endif
+
 /* lock the 'default' hydro mode */
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) // default solver is not defined
 #if (defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 7)) || defined(HYDRO_REGULAR_GRID)
@@ -45,6 +49,9 @@
 #endif
 #if defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
 #error "GENERAL_RELATIVITY does not work with the SPH solvers"
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+#error "GENERAL_RELATIVITY cannot be combined with HYDRO_EXPLICIT_SWEPT_VOLUME (GR already owns DtVolume and metric volume evolution)"
 #endif
 #ifndef GR_METRIC
 #define GR_METRIC (1)                 /* default: Kerr (Schwarzschild for GR_Spin=0) */
@@ -78,6 +85,28 @@
 #define HYDRO_FIX_MESH_MOTION 5     /* otherwise default to smoothed motion, only relevant for MFV (MFM/SPH will always move with flow) */
 #endif
 #endif
+
+#if defined(HYDRO_REGULAR_GRID) && !defined(HYDRO_REGULAR_GRID_LIMITER)
+#define HYDRO_REGULAR_GRID_LIMITER 1 /* 0=minmod, 1=MC (default), 2=van Leer, 3=MC with smooth-extrema preservation */
+#endif
+
+#if defined(HYDRO_REGULAR_GRID) && defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION == 0)
+#define HYDRO_REGULAR_GRID_STATIC 1
+#else
+#define HYDRO_REGULAR_GRID_STATIC 0
+#endif
+
+/* Direct pairwise-antisymmetric conserved (Mass, Momentum, Kinetic+Thermal Energy)
+ * cell update on static regular Cartesian grids. Kept off for MAGNETIC (whose HLLD
+ * total-energy flux includes magnetic energy, Powell divB, Dedner cleaning, and
+ * non-ideal heating handled by GIZMO's standard MHD path) and GENERAL_RELATIVITY
+ * (which runs its own conserved-variable kick/predict). */
+#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY)
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 1
+#else
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0
+#endif
+
 
 /* determine whether the mesh is adaptive via splitting/merging (refinement) or 'frozen' to the initial number of elements */
 #if !defined(PREVENT_PARTICLE_MERGE_SPLIT) && (HYDRO_FIX_MESH_MOTION<5)
@@ -571,10 +600,13 @@
 #endif
 /* a chemistry library that tracks species hands each cell's result to the shared cache (store_solved_chemistry in cell_data.h), which is
    where every other module reads it: the species fractions, and for molecular networks the H2 fraction. A new library defines these two */
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1))
+#if defined(SGCHEM) && (CHEMISTRYNETWORK+0 == 5)
+#define SGCHEM_ACTS_ON_GAS /* SGChem network 5 cools the gas and follows its species (cooling/sgchem/sgchem_gas.h); network 17 is a library only */
+#endif
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_SPECIES
 #endif
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2))
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_H2
 #endif
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)
@@ -1411,7 +1443,7 @@
 /* the thermodynamics follows gas into the optically thick regime (cooling not restricted to optically thin gas, the infrared
    radiation that traps it, or a barotropic equation of state), so a collapsing core stalls at the opacity limit: sink formation
    and sink capture both ask this one question (after every block above that can switch on one of its inputs) */
-#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)
+#if defined(SINK_PARTICLES) && ((defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC))
 #define SINK_OPACITY_LIMIT_THERMODYNAMICS
 #endif
 
@@ -1835,6 +1867,9 @@
 #endif
 #endif
 
+#if defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS) && !defined(OUTPUT_MASS_METAL_ENERGY_LEDGER)
+#error "OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
+#endif
 #ifdef OUTPUT_ENERGY_STEP_TRACE /* system/energy_step_trace.cc: E = the ledger's energy state rows; refused where E would miss a component */
 #ifndef OUTPUT_MASS_METAL_ENERGY_LEDGER
 #error "OUTPUT_ENERGY_STEP_TRACE reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
@@ -2589,4 +2624,21 @@
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(KETJU_REGULARIZATION)
 #error "HYDRO_DIFFERENTIABLE is incompatible with SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM and KETJU_REGULARIZATION"
 #endif
+#endif
+
+/* static regular grid: ideal-gas Riemann fast path, decided here after every block that can switch on EOS_GENERAL */
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !defined(EOS_GENERAL) \
+    && !defined(EOS_TILLOTSON) && !defined(EOS_ELASTIC) && !defined(EOS_ANEOS) \
+    && !defined(HYDRO_REPLACE_RIEMANN_KT)
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 1
+#else
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
+#endif
+
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
+#error "HYDRO_REGULAR_GRID (static, conserved update) does not carry metals across the faces correctly yet: METALS is not supported with it"
+#endif
+
+#if defined(HYDRO_EXACT_FACE_CLOSURE) && !defined(HYDRO_FACE_CLOSURE_ACTIVE_FRAC)
+#define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05 /* run.cc and hydro_corridor.cc read it */
 #endif

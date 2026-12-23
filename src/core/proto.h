@@ -1687,6 +1687,10 @@ void chimes_compute_depletions(double nH, double T, int thread_id);
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY > 0)
 void grackle_cache_species_state(int target);
 #endif
+#ifdef SGCHEM_ACTS_ON_GAS
+void sgchem_init(void);            /* cooling/sgchem/sgchem.cc */
+void sgchem_start_cell(int i);
+#endif
 void cooling_parent_routine(void);
 #ifdef NUCLEAR_NETWORK
 void nuclear_parent_routine(void);
@@ -1741,6 +1745,9 @@ int metal_exchange_take_touched(const int **list);
 void metal_exchange_release_touched(void);
 #endif
 void init(void);
+#ifdef HYDRO_REGULAR_GRID
+void init_regular_grid_geometry(void);
+#endif
 double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double get_equilibrium_dust_temperature_estimate(int i, double shielding_factor_for_exgalbg, double T, struct particle_data *pp, struct gas_cell_data *cell);
@@ -2059,6 +2066,9 @@ void subtract_companion_gravity(int i);
 
 
 void hydro_gradient_calc(void);
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+void face_closure_projection_calc(void);
+#endif
 void construct_gradient(Vec3<MyDouble>& grad, int i);
 #ifdef MHD_MODIFIED_GRADIENT
 void mg_gradient_correction_calc(void);
@@ -2218,6 +2228,19 @@ unsigned long long ledger_restart_io(void (*io)(void *, size_t, int), int modus)
 int ledger_collect(double *val);
 void energy_step_trace(void);
 #endif
+#ifdef OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS /* system/mass_balance_steps.cc */
+#if defined(METALS) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#define LEDGER_MASS_NROWS 5 /* M_gas, M_stars, M_other, MZ_gas, MZ_stars */
+#else
+#define LEDGER_MASS_NROWS 3 /* MFV: metal fluxes are applied in hydro_final, mass fluxes at the kicks */
+#endif
+int ledger_mass_rows(double *val, long long *nonfinite);
+void ledger_step_checkpoint(const char *tag, int force);
+#define LEDGER_STEP(tag) ledger_step_checkpoint(tag, 0)
+#endif
+#endif
+#ifndef LEDGER_STEP
+#define LEDGER_STEP(tag)
 #endif
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_proto.h"

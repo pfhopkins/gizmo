@@ -1202,7 +1202,7 @@ HYDRO_OBJS = 	hydro/hydro_toplevel.o \
 ## Must NOT also appear in OBJS/EOSCOOL_OBJS or the pattern rule will create duplicate symbols.
 ## eos/eos.o is here because it contains yhelium/Get_Gas_Mean_Molecular_Weight_mu/
 ## Get_Gas_Molecular_Mass_Fraction which are called from device cooling functions.
-GPU_OBJS = mesh/mode_b_local_walker.o core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o gravity/star_direct_gravity.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o sidm/cbe_collisions.o radiation/rt_source_injection_loop.o radiation/cbe_rad_packet_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o domain/gpu_domain.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_let_pack.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
+GPU_OBJS = mesh/mode_b_local_walker.o core/gpu_drift.o cooling/cooling.o eos/eos.o hydro/density_gpu.o hydro/density_loop.o hydro/cellcorrections_loop.o hydro/gradients_loop.o hydro/hydro_force_loop.o hydro/mg_gradient_correction.o hydro/face_closure_projection.o mesh/gpu_neighbor_list.o mesh/neighbor_loop_runner.o radiation/rt_chem.o turb/turb_driving.o turb/difffilter_loop.o solids/grain_drag.o galaxy_sf/dm_dispersion.o galaxy_sf/dm_dispersion_loop.o gravity/ags_density_loop.o gravity/ags_force_loop.o gravity/star_direct_gravity.o sidm/dm_fuzzy_loop.o sidm/cbe_integrator_gpu.o sidm/cbe_integrator_gradients.o sidm/cbe_collisions.o radiation/rt_source_injection_loop.o radiation/cbe_rad_packet_loop.o galaxy_sf/thermal_fb.o galaxy_sf/thermal_fb_loop.o sinks/sink_feed.o sinks/sink_feed_loop.o sinks/sink_environment.o sinks/sink_env1_loop.o sinks/sink_env2_loop.o galaxy_sf/mechfb_loop.o solids/grain_physics_loop.o sinks/sink_swallow_and_kick.o sinks/sink_swk_loop.o galaxy_sf/radfb_rp_loop.o system/gpu_particles_arena.o system/kokkos_mem_telemetry.o gravity/gpu_gravity_tree.o gravity/gpu_gravtree.o gravity/gpu_moment_refresh.o gravity/gpu_nextnode_thread.o gravity/gpu_morton.o gravity/gpu_peano_walk.o domain/gpu_domain.o gravity/gpu_topology_build.o gravity/gpu_topology_finalize.o gravity/gpu_pseudo_update.o gravity/gpu_let_pack.o gravity/gpu_force_drift.o gravity/gpu_force_update.o
 ## Nuclear network files are added to GPU_OBJS below (conditional on NUCLEAR_NETWORK)
 EOSCOOL_OBJS =  \
 				cooling/grackle.o \
@@ -1342,6 +1342,9 @@ endif
 ifeq (HYDRO_DIFFERENTIABLE,$(findstring HYDRO_DIFFERENTIABLE,$(CONFIGVARS)))
 GPU_OBJS += hydro/differentiable_hydro_mhd.o
 endif
+ifeq (OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS,$(findstring OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS,$(CONFIGVARS)))
+GPU_OBJS += system/mass_balance_steps.o
+endif
 
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
@@ -1420,7 +1423,7 @@ endif
 # SGChem chemistry: no external library
 ifneq (,$(filter SGCHEM,$(CONFIGVARS)))
 OBJS    += cooling/sgchem/sgchem.o cooling/sgchem/rates_gen.o cooling/sgchem/chem_tables_build.o
-INCL    += cooling/sgchem/sgchem_consts.h cooling/sgchem/chem_types.h cooling/sgchem/sgchem_network.h cooling/sgchem/rates_gen.h cooling/sgchem/rates_registry.inc cooling/sgchem/chem_tables.h cooling/sgchem/chem_tables_data.h cooling/sgchem/chem_spline.h cooling/sgchem/chem_thermal.h cooling/sgchem/chem_photo.h cooling/sgchem/chem_cooling.h cooling/sgchem/chem_bdf.h cooling/sgchem/chem_network5.h cooling/sgchem/chem_solve.h
+INCL    += cooling/sgchem/sgchem_consts.h cooling/sgchem/chem_types.h cooling/sgchem/sgchem_network.h cooling/sgchem/rates_gen.h cooling/sgchem/rates_registry.inc cooling/sgchem/chem_tables.h cooling/sgchem/chem_tables_data.h cooling/sgchem/chem_spline.h cooling/sgchem/chem_thermal.h cooling/sgchem/chem_photo.h cooling/sgchem/chem_cooling.h cooling/sgchem/chem_bdf.h cooling/sgchem/chem_network5.h cooling/sgchem/chem_solve.h cooling/sgchem/sgchem_gas.h
 endif
 
 comma := ,
@@ -1533,6 +1536,8 @@ hydro/mg_gradient_correction.o: hydro/mg_gradient_correction.cc $(INCL) $(CONFIG
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 hydro/differentiable_hydro_mhd.o: hydro/differentiable_hydro_mhd.cc hydro/differentiable_hydro_mhd.h $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+hydro/face_closure_projection.o: hydro/face_closure_projection.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 mesh/gpu_neighbor_list.o: mesh/gpu_neighbor_list.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 mesh/neighbor_loop_runner.o: mesh/neighbor_loop_runner.cc $(INCL) $(CONFIG) compile_time_info.cc
@@ -1627,6 +1632,8 @@ system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/energy_step_trace.o: system/energy_step_trace.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+system/mass_balance_steps.o: system/mass_balance_steps.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

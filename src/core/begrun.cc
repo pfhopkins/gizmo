@@ -186,7 +186,10 @@ void begrun(void)
 
 #ifdef COOLING
   InitCool();
-#ifdef SGCHEM
+#ifdef SGCHEM_ACTS_ON_GAS
+  sgchem_init();
+  if(gizmo_poll_controlled_stop()) {return;} /* missing tables or a comoving run stop here, before any cell is solved */
+#elif defined(SGCHEM)
   if(ThisTask == 0) {printf("SGCHEM: chemistry network %d is compiled in but does not act yet: gas cools with the default network\n", CHEMISTRYNETWORK);}
 #endif
 #endif
@@ -765,6 +768,20 @@ void begrun(void)
        * which of the rest the file asked for and did not get, since they were read and echoed on
        * the way in and would otherwise look as though they had been applied. */
       report_parameters_a_restart_cannot_change(&all);
+
+#ifdef HYDRO_REGULAR_GRID
+      /* Refresh grid spacing, cell volume, and compact kernel radius from the
+       * restored lattice so changing HYDRO_REGULAR_GRID_LIMITER across a binary
+       * restart never leaves a stale RegularGridKernelRadius or P[].KernelRadius. */
+      init_regular_grid_geometry();
+#if HYDRO_REGULAR_GRID_STATIC
+      if(All.RegularGridKernelRadius > 0.0) {
+          for(int i_rg = 0; i_rg < N_gas; i_rg++) {
+              if(P[i_rg].Type == 0) { P[i_rg].KernelRadius = (MyFloat)All.RegularGridKernelRadius; }
+          }
+      }
+#endif
+#endif
     }
 
 #ifdef GALSF_EFFECTIVE_EQS
@@ -861,6 +878,8 @@ void begrun(void)
 #endif
 #elif defined(COOL_GRACKLE)
             grackle_cache_species_state(ig);
+#elif defined(SGCHEM_ACTS_ON_GAS)
+            sgchem_start_cell(ig);
 #endif
         }
     }
@@ -2432,6 +2451,21 @@ void read_parameter_file(char *fname)
         id[nt++] = STRING;
 #endif
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        strcpy(tag[nt], "SGChemTablesPath");
+        addr[nt] = All.SGChemTablesPath;
+        strcap[nt] = sizeof(All.SGChemTablesPath);
+        id[nt++] = STRING;
+        strcpy(tag[nt], "SGChemG0");
+        addr[nt] = &All.SGChemG0;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "SGChemCosmicRayIonRate");
+        addr[nt] = &All.SGChemCosmicRayIonRate;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "SGChemDustToGasRatio");
+        addr[nt] = &All.SGChemDustToGasRatio;
+        id[nt++] = REAL;
+#endif
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         strcpy(tag[nt], "StellarTablesFile");
         addr[nt] = All.StellarTablesFile;
