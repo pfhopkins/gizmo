@@ -1581,11 +1581,9 @@ These options all pertain to the gravity solver in the code. They determine how 
 #KETJU_REGULARIZATION           # regularised few-body integration (KETJU, with the MSTAR library installed by scripts/get_ketju.sh). The stars of a region (see the KETJU parameters) are put on one step and integrated with MSTAR over it. Not compatible with HERMITE_INTEGRATION for Type 4 or with USE_TIMESTEP_DILATION_FOR_ZOOMS. cite Rantala et al. 2020 (MNRAS 492, 4131), Mannerkoski et al. 2023 (MNRAS 524, 4062)
 #TEST_KETJU_MSTAR_PAIR          # TESTING ONLY: integrate the two particles with IDs 1 and 2 with MSTAR from TimeBegin to TimeMax at start-up and print the result (test/ketju_binary); the run itself is not changed. Requires KETJU_REGULARIZATION.
 #TEST_KETJU_REGION_LOG          # TESTING ONLY: print the stars every search for regions considers, the regions it finds, the steps it gives them, and the state of every region as MSTAR gets and returns it. Requires KETJU_REGULARIZATION.
-#TEST_KETJU_MASS_LOSS=1e-4    # TESTING ONLY: the stars integrated by MSTAR lose this fraction of their mass after each of their gravity calls, as with winds. Requires KETJU_REGULARIZATION.
 #KETJU_MERGE_STARS              # two live stars of a region merge inside MSTAR when they touch (the sum of their radii: from the stellar tables with GALSF_RESOLVEDISM_STELLAR_TABLES, else a main-sequence fit): the heavier takes the mass, momentum and metals of both, and the drawn and birth masses of the other's record (it keeps its age); the other is removed. Requires KETJU_REGULARIZATION.
 #KETJU_PN_REMNANTS              # stars of a region that died as neutron stars or black holes (remnant type of the stellar tables) are integrated by MSTAR with the post-Newtonian terms of KetjuPNTerms between them, and merge at 12 Schwarzschild radii of their mass. Requires KETJU_REGULARIZATION, GALSF_RESOLVEDISM_STELLAR_TABLES and GALSF_FB_MECHANICAL.
 #KETJU_MERGER_FILE              # every merger of KETJU_MERGE_STARS or KETJU_PN_REMNANTS is a row of ketju_mergers.hdf5 in the output directory (IDs, masses, time, collision or not), written at each snapshot. Requires KETJU_REGULARIZATION and one of the two.
-#TEST_KETJU_COMPACT_IDS=2       # TESTING ONLY: with KETJU_PN_REMNANTS the stars with IDs up to this are compact remnants, without the stellar tables.
 ## -----------------------------------------------------------------------------------------------------
 # --------------------------------------- Tree-Walk Precision (performance optimization)
 #GRAVITY_MIXED_PRECISION           # store selected GPU gravity-tree mirror fields and moments as float while positions and force accumulators remain double. Debug/performance option for the GPU tree path; default OFF. Follows pkdgrav3/Bonsai conventions.
@@ -1603,10 +1601,6 @@ These options all pertain to the gravity solver in the code. They determine how 
 **TEST\_KETJU\_MSTAR\_PAIR**: For testing only. At start-up, integrates the two particles with IDs 1 and 2 with MSTAR as one group from `TimeBegin` to `TimeMax`, through the interface and unit conversion KETJU uses, and prints the state before and after. The particles of the run are not changed. Used by `test/ketju_binary`.
 
 **TEST\_KETJU\_REGION\_LOG**: For testing only. Prints, for every search for regions, the stars it considers (identity, task, mass, position, velocity) and the members of the regions it finds, the steps it gives them, and the state of every region as MSTAR gets and returns it. The run is not changed.
-
-**TEST\_KETJU\_MASS\_LOSS**: For testing only. The stars integrated by MSTAR lose this fraction of their mass after each of their gravity calls, as with winds.
-
-**TEST\_KETJU\_COMPACT\_IDS**: For testing only. With `KETJU_PN_REMNANTS`, the stars with IDs up to this value are compact remnants, without the stellar tables.
 
 **GRAVITY\_MIXED\_PRECISION**: Stores selected GPU gravity-tree mirror fields and moments in single precision through `MyGravFloat`. Particle positions and force accumulators retain double precision. The host tree and its opening criteria are unchanged. The option defaults off and primarily reduces GPU memory and bandwidth. Use full precision for close-binary accuracy studies.
 

@@ -23,7 +23,7 @@
 #include "../../galaxy_sf/stellar_evolution_tables.h"
 #endif
 #endif
-#if defined(KETJU_PN_REMNANTS) && !defined(TEST_KETJU_COMPACT_IDS)
+#ifdef KETJU_PN_REMNANTS
 #include "../../galaxy_sf/stellar_evolution_tables.h" /* remnant types */
 #endif
 #ifdef KETJU_MERGER_FILE
@@ -380,15 +380,11 @@ static int ketju_region_is_integrated(const std::vector<struct ketju_center> &re
 static int ketju_is_compact(int i)
 {
     if(P[i].Type != 4) {return 0;}
-#ifdef TEST_KETJU_COMPACT_IDS /* test: the stars with these IDs and below are compact remnants */
-    return P[i].ID <= (MyIDType)(TEST_KETJU_COMPACT_IDS);
-#else
     if(P[i].StarIdx <= 0) {return 0;}
     const int s = single_star_slot(P[i].StarIdx), e = SingleStars.event_bits[s];
     if(e != SINGLE_STAR_EVENT_SN_DONE && e != SINGLE_STAR_EVENT_PAST_DEATH_AT_START) {return 0;}
     const int t = stellar_remnant_type(log10(SingleStars.M_drawn[s]), log10(DMAX(SingleStars.Z_birth[s], 1e-10)));
     return t == REM_ECSN || t == REM_CCSN || t == REM_FSN || t == REM_PPISN || t == REM_DBH;
-#endif
 }
 #endif
 
@@ -966,11 +962,6 @@ void ketju_set_end_velocities(void)
         for(int k = 0; k < 3; k++) {P[i].dp[k] += P[i].Mass * (P[i].KetjuFinalVel[k] - P[i].Vel[k]); P[i].Vel[k] = P[i].KetjuFinalVel[k];}
         P[i].KetjuIntegrated = 0;
         moved.push_back(i);
-#ifdef TEST_KETJU_MASS_LOSS /* test: the members lose this fraction of their mass after each gravity call, as with winds */
-        for(int k = 0; k < 3; k++) {P[i].dp[k] -= TEST_KETJU_MASS_LOSS * P[i].Mass * P[i].Vel[k];}
-        P[i].Mass *= 1 - TEST_KETJU_MASS_LOSS;
-        host_walk_shadow_update_particle(i);
-#endif
     }
     if(!moved.empty()) {gizmo_motion_bound_raise(moved.data(), (int)moved.size());}
 }

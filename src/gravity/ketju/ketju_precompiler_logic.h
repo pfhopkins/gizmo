@@ -19,7 +19,7 @@
 #if defined(KETJU_MERGE_STARS) || defined(KETJU_PN_REMNANTS)
 #define KETJU_MERGERS /* bodies of a region merge inside MSTAR: survivors take the mass, the merged ones are removed */
 #endif
-#if defined(KETJU_PN_REMNANTS) && !(defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)) && !defined(TEST_KETJU_COMPACT_IDS)
+#if defined(KETJU_PN_REMNANTS) && !(defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL))
 #error "KETJU_PN_REMNANTS takes the remnant type of a dead star from the stellar tables: it requires GALSF_RESOLVEDISM_STELLAR_TABLES and GALSF_FB_MECHANICAL"
 #endif
 #if defined(KETJU_MERGER_FILE) && !defined(KETJU_MERGERS)
