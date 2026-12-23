@@ -4209,7 +4209,9 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 }
                 const double fac_h_end = (H0_p > 1.0e-30 && H1_p > 1.0e-30) ? pow(H0_p / H1_p, ML_SS_GAS_GAMMA - 1.0) : 1.0;
                 const double max_dur   = (fabs(du_rad) > fabs(du_rad_min)) ? fabs(du_rad) : fabs(du_rad_min);
-                if(fabs(fac_h_end - 1.0) * max_dur > 0.02 * u_ref_s) {
+                const double damp_c    = (beta_on && beta_v > 0.0 && om_p > 1.0e-30) ? exp(-dt_w * om_p / beta_v) : 1.0;
+                const double late_h    = (H1_p > 1.0e-30) ? ((ML_SS_GAS_GAMMA - 1.0) * fabs(vH1_p) * tau_eff / H1_p) : 0.0;
+                if((fabs(fac_h_end - 1.0) * damp_c + late_h) * max_dur > 0.02 * u_ref_s) {
                     return kdk_fallback();
                 }
             }
@@ -16539,9 +16541,11 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                     MlSsPot3dShells sh_gq{};
                     sh_gq.mp_has_quad = 1; sh_gq.mp_u0 = log(0.05); sh_gq.mp_du = (log(2.0) - log(0.05)) / (double)(ML_SS_MP_KNOTS - 1);
                     for(int bq = 0; bq < ML_SS_MP_BASIS; bq++) {sh_gq.mp_q[0][bq] = 0.02; sh_gq.mp_q[1][bq] = 0.15; sh_gq.mp_q[2][bq] = -0.10;}
-                    const double hb_x = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk, sp_g, sh_gq, 0.50, 0.0, 0.0);
-                    const double hb_y = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk, sp_g, sh_gq, 0.0, 0.50, 0.0);
-                    const double hb_0 = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk, sp_g, sh_3d, 0.50, 0.0, 0.0);
+                    MlSsPot3dShells sh_dk_ax = sh_dk;
+                    sh_dk_ax.vert_slab.valid = 1;
+                    const double hb_x = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk_ax, sp_g, sh_gq, 0.50, 0.0, 0.0);
+                    const double hb_y = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk_ax, sp_g, sh_gq, 0.0, 0.50, 0.0);
+                    const double hb_0 = ml_ss_eval_hydro_enthalpy_dev(sp_e, sh_dk_ax, sp_g, sh_3d, 0.50, 0.0, 0.0);
                     /* At z=0, exact azimuthal average of Y_0 = -1 (so -0.5*Y_0(pole)*0.02 = -0.02 => hb_x - hb_0 = +0.02),
                      * while non-axisymmetric Y_1, Y_2 average strictly to 0 (hb_x == hb_y)! */
                     if(!(fabs(ss_nonbaro_hydro_dtu(sp_e, sh_3d, sp_g, sh_3d, r_nb, v_nb, dtu_exact_baro)) < 1.0e-13 &&
