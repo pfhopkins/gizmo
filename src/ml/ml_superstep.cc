@@ -4463,6 +4463,11 @@ void ml_ss_launch_neural_anchor_knots_kernel(
                 double M0 = 0.0, dp0 = 0.0;
                 evM(eta0, M0, dp0);
                 const double nu0 = (dp0_s > 0.0 && sh.disk_kz > 0.0) ? sqrt(sh.disk_kz * dp0_s / R0n) : 0.0;
+                /* Disk-consistent Newton's 3rd-law reaction matching the sh.gas_disk_vert equation of
+                 * motion (R'' = -dPhi/dR, z'' = -disk_kz*(dPhi/dR)/R * z): avoids spurious O((H/R)^2)
+                 * and (1 - disk_kz) vertical hydrostatic pressure mismatch on symmetric flared disks
+                 * while remaining strictly conservative (1/R^2 >= 1/(R^2+z^2)) for any asymmetric lump! */
+                const double kz_g = (sh.disk_kz > 0.0) ? sh.disk_kz : 1.0;
                 auto eval_disk_g_frame = [&](double t_ev, double &g1, double &g2, double &g3, double &g3_im) -> bool {
                     double et = 0.0, Mv = 0.0, dpv = 0.0;
                     if(!ml_ss_invert_monotone_M_dev(am, M0 + om_r * t_ev, et)) {return false;}
@@ -4471,11 +4476,11 @@ void ml_ss_launch_neural_anchor_knots_kernel(
                     const double dp = fmod(om_p * t_ev + (dpv - dp0), ML_SS_TWO_PI);
                     const double zm  = (nu0 > 1.0e-12) ? (z0 * cos(nu0*t_ev) + (vz0/nu0) * sin(nu0*t_ev)) : (z0 + vz0*t_ev);
                     const double vzm = (nu0 > 1.0e-12) ? (-nu0 * z0 * sin(nu0*t_ev) + vz0 * cos(nu0*t_ev)) : vz0;
-                    const double df  = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(Rm*Rm + zm*zm, hij);
+                    const double df  = G_const * mk * ml_ss_soft_dphi_dr_over_r_dev(Rm*Rm, hij);
                     g1 = df * Rm * cos(dp);
                     g2 = df * Rm * sin(dp);
-                    g3 = df * zm;
-                    g3_im = (nu0 > 1.0e-12) ? (df * (-vzm / nu0)) : 0.0;
+                    g3 = kz_g * df * zm;
+                    g3_im = (nu0 > 1.0e-12) ? (kz_g * df * (-vzm / nu0)) : 0.0;
                     return true;
                 };
                 const double T_r = (fabs(om_r) > 1.0e-12) ? (ML_SS_TWO_PI / fabs(om_r)) : 1.0e30;
