@@ -263,8 +263,8 @@ static void restore_checkpoint(const DiffCheckpoint &ckpt, bool rebuild_tree)
     {
         printf("HYDRO_DIFFERENTIABLE: task %d has room for %d gas cells, a checkpoint holds %d (raise PartAllocFactor)\n", ThisTask, DMIN(All.MaxPart, All.MaxPartGas), n_ckpt); fflush(stdout);
         endrun(88407);
-        return;
     }
+    gizmo_exit_bad_stop_if_requested("diffhydro:restore_checkpoint"); /* on all tasks, before any particle is written */
     if(n_ckpt != N_gas)
     {
         /* Restore exact per-rank particle count if domain decomposition changed local N_gas */
@@ -601,21 +601,23 @@ static bool seed_final_adjoints(std::vector<DiffAdjointParticle> &adj)
                 {
                     n_seed_ll = static_cast<long long>(h5_dataset_size(ds_id));
                     if(n_seed_ll < 0 || n_seed_ll > INT_MAX / 3) {n_seed_ll = 0; ok = 0;}
-                    ids.resize(static_cast<size_t>(n_seed_ll));
-                    if(H5Dread(ds_id, H5T_NATIVE_ULLONG, H5S_ALL, H5S_ALL, H5P_DEFAULT, ids.data()) < 0) {ok = 0;}
-                    H5Dclose(ds_id);
-
-                    const size_t n = static_cast<size_t>(n_seed_ll);
-                    if(!read_h5_seed(grp, "dL_dCoordinates", dpos, 3 * n)) {ok = 0;}
-                    if(!read_h5_seed(grp, "dL_dVelocities", dvel, 3 * n)) {ok = 0;}
-                    if(!read_h5_seed(grp, "dL_dMasses", dmass, n)) {ok = 0;}
-                    if(!read_h5_seed(grp, "dL_dInternalEnergy", du, n)) {ok = 0;}
+                    if(ok)
+                    {
+                        ids.resize(static_cast<size_t>(n_seed_ll));
+                        if(H5Dread(ds_id, H5T_NATIVE_ULLONG, H5S_ALL, H5S_ALL, H5P_DEFAULT, ids.data()) < 0) {ok = 0;}
+                        const size_t n = static_cast<size_t>(n_seed_ll);
+                        if(!read_h5_seed(grp, "dL_dCoordinates", dpos, 3 * n)) {ok = 0;}
+                        if(!read_h5_seed(grp, "dL_dVelocities", dvel, 3 * n)) {ok = 0;}
+                        if(!read_h5_seed(grp, "dL_dMasses", dmass, n)) {ok = 0;}
+                        if(!read_h5_seed(grp, "dL_dInternalEnergy", du, n)) {ok = 0;}
 #ifdef MAGNETIC
-                    if(!read_h5_seed(grp, "dL_dMagneticField", db, 3 * n)) {ok = 0;}
+                        if(!read_h5_seed(grp, "dL_dMagneticField", db, 3 * n)) {ok = 0;}
 #ifdef DIVBCLEANING_DEDNER
-                    if(!read_h5_seed(grp, "dL_dPhi", dphi, n)) {ok = 0;}
+                        if(!read_h5_seed(grp, "dL_dPhi", dphi, n)) {ok = 0;}
 #endif
 #endif
+                    }
+                    H5Dclose(ds_id);
                 }
                 H5Gclose(grp);
             }
@@ -3333,11 +3335,37 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
 #endif
         const double t_damp_r = (psize_r > 0.0) ? (All.DivBcleanParabolicSigma * fws_step / psize_r) : 0.0;
 
+        /* what the opening kick did to Phi, PhiPred and DtPhi, which the drift then uses */
+        double phi1_open = r.phi;
+        const DiffPhiDampedKick damped = diff_phi_damped_kick(r.phi, r.dt_phi, tau);
+        int open_branch = 0; /* 0=skip add, 1=linear add, 2=exp damp, 3=zero */
+        if(r.density > 0.0)
+        {
+            const double cs_r = sqrt(GAMMA_DEFAULT * (GAMMA_DEFAULT - 1.0) * r.internal_energy_pred);
+            const double fac_br = r.density / r.mass;
+            const double b2_r = (r.b_pred[0]*r.b_pred[0] + r.b_pred[1]*r.b_pred[1] + r.b_pred[2]*r.b_pred[2]) * fac_br * fac_br;
+            const double b_r = sqrt(b2_r);
+            const double vs1 = sqrt(cs_r * cs_r + b2_r / r.density);
+            const double vs2 = 0.5 * fabs(r.max_signal_vel);
+            const double vsmax = DMAX(DMAX(vs1, vs2), fws_step);
+            const double phi_abs = fabs(r.phi_pred / r.mass);
+            const double vb_abs = vsmax * b_r;
+            if(!isnan(r.dt_phi) && phi_abs > 0.0 && vb_abs > 0.0)
+            {
+                if(phi_abs > 10000.0 * vb_abs) {phi1_open = 0.0; open_branch = 3;}
+                else if(phi_abs > 10.0 * vb_abs) {phi1_open = damped.phi1; open_branch = 2;}
+                else {phi1_open = r.phi + tau * r.dt_phi; open_branch = 1;}
+            }
+        }
+        else {phi1_open = 0.0; open_branch = 3;}
+        const bool dt_phi_zeroed = (open_branch == 3) || (open_branch == 2 && damped.clamped);
+        const double dt_phi_mid = dt_phi_zeroed ? 0.0 : r.dt_phi, phi_pred_mid = (open_branch == 3) ? 0.0 : r.phi_pred;
+
         /* PhiPred drift: PhiPred_new = (PhiPred_n + dt * DtPhi_n) * exp(-dt * t_damp_r) */
         const double phip_b_i = m.dt_phi_bar;
         if(phip_b_i != 0.0)
         {
-            const double phi_pre_damp = r.phi_pred + dt * r.dt_phi;
+            const double phi_pre_damp = phi_pred_mid + dt * dt_phi_mid;
             double ef = 1.0;
             if(t_damp_r > 0.0 && !isnan(t_damp_r))
             {
@@ -3346,8 +3374,8 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
                 if(fws_step > 0.0)        {fws_bar_loc   += td_b * t_damp_r / fws_step;}
                 if(r.kernel_radius > 0.0) {out.h_ext_bar -= td_b * t_damp_r / r.kernel_radius;}
             }
-            out.phi_bar    += phip_b_i * ef;
-            out.dt_phi_bar += dt * phip_b_i * ef;
+            if(open_branch != 3) {out.phi_bar += phip_b_i * ef;}
+            if(!dt_phi_zeroed) {out.dt_phi_bar += dt * phip_b_i * ef;}
         }
 
         /* Phi opening kick (mode=0, kick_functions.h:55-97):
@@ -3356,29 +3384,6 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
         const double phim_b_i = m.phi_bar;
         if(phim_b_i != 0.0)
         {
-            double phi1_open = r.phi;
-            const DiffPhiDampedKick damped = diff_phi_damped_kick(r.phi, r.dt_phi, tau);
-            int open_branch = 0; /* 0=skip add, 1=linear add, 2=exp damp, 3=zero */
-            if(r.density > 0.0)
-            {
-                const double cs_r = sqrt(GAMMA_DEFAULT * (GAMMA_DEFAULT - 1.0) * r.internal_energy_pred);
-                const double fac_br = r.density / r.mass;
-                const double b2_r = (r.b_pred[0]*r.b_pred[0] + r.b_pred[1]*r.b_pred[1] + r.b_pred[2]*r.b_pred[2]) * fac_br * fac_br;
-                const double b_r = sqrt(b2_r);
-                const double vs1 = sqrt(cs_r * cs_r + b2_r / r.density);
-                const double vs2 = 0.5 * fabs(r.max_signal_vel);
-                const double vsmax = DMAX(DMAX(vs1, vs2), fws_step);
-                const double phi_abs = fabs(r.phi_pred / r.mass);
-                const double vb_abs = vsmax * b_r;
-                if(!isnan(r.dt_phi) && phi_abs > 0.0 && vb_abs > 0.0)
-                {
-                    if(phi_abs > 10000.0 * vb_abs) {phi1_open = 0.0; open_branch = 3;}
-                    else if(phi_abs > 10.0 * vb_abs) {phi1_open = damped.phi1; open_branch = 2;}
-                    else {phi1_open = r.phi + tau * r.dt_phi; open_branch = 1;}
-                }
-            }
-            else {phi1_open = 0.0; open_branch = 3;}
-
             double ef = 1.0;
             if(t_damp_r > 0.0 && !isnan(t_damp_r) && tau > 0.0)
             {
@@ -3395,7 +3400,7 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
             else if(open_branch == 2)
             {
                 out.phi_bar += damped.d_phi0 * phim_b_i * ef;
-                if(damped.clamped) {out.dt_phi_bar = 0.0;} else {out.dt_phi_bar += damped.d_dtphi * phim_b_i * ef;}
+                out.dt_phi_bar += damped.d_dtphi * phim_b_i * ef; /* 0 if clamped */
             }
             else if(open_branch == 0)
             {
