@@ -12330,6 +12330,15 @@ int gx_device_tree_view_build(struct GxDeviceTreeView *out, int local_particle_s
  * handful of active particles does no work proportional to the rank. */
 static struct GxTouchedSet g_touched_set;
 
+/* Lifecycle faults, counted per rank.  A caller that is permanently declining to its own safe
+ * route, or a retire that found work nobody drained, is otherwise indistinguishable from the
+ * mechanism simply working. */
+static long long g_touched_refused_epochs  = 0;
+static long long g_touched_retire_faults   = 0;
+/* Whether this epoch's claims have already been waited for.  A consume fences; retire needs to
+ * know so it does not fence a second time on every successful call. */
+static int       g_touched_consumed_this_epoch = 0;
+
 /* The mass verdicts (GX_MASS_VERDICT_NONE) live in device memory, beside the touched set and with
  * its lifetime, because every visit of a fused device walk may read one.  They are cleared only when
  * allocated and when the generation wraps; a new generation retires every verdict in O(1). */
@@ -12352,12 +12361,13 @@ int gx_touched_set_ensure(int local_particle_slots)
 {
     if(local_particle_slots <= 0) {return 1;}
     if(g_touched_set.capacity >= local_particle_slots && g_touched_set.seen) {return 0;}
+    /* Never free or reset the workspace while an epoch is actively held. */
+    if(g_touched_set.owner != GX_TOUCHED_OWNER_NONE) {g_touched_refused_epochs++; return 1;}
 
-    /* Grown, not resized in place: the stamps say which slots a PREVIOUS
-     * generation claimed, and the slots have been re-indexed underneath them by
-     * whatever grew the rank.  Re-zeroing and restarting the generation is the
-     * honest response; carrying stamps across would let a stale one suppress a
-     * particle that genuinely needs drifting. */
+    /* Reallocation is for capacity only: per-epoch generation advancement in
+     * gx_touched_set_begin_epoch_owned() already invalidates older stamps across
+     * spawns/re-indexing within existing capacity, while reallocation re-zeroes
+     * the new storage and resets gen to 0. */
     /* Ordering, not cleanup -- the same rule gpu_spatial_index_free states above:
        kokkos_free does not synchronize, so releasing storage a kernel may still
        be reading is a use-after-free. The recording kernels are fenced by
@@ -12371,48 +12381,64 @@ int gx_touched_set_ensure(int local_particle_slots)
     touched_mass_verdict_free();
     g_touched_set = GxTouchedSet{};
 
-    unsigned int *seen    = (unsigned int *) ngl_alloc_shared((size_t)local_particle_slots * sizeof(unsigned int), "touched_set_seen");
-    int          *list    = (int *)          ngl_alloc_shared((size_t)local_particle_slots * sizeof(int),          "touched_set_list");
-    int          *counter = (int *)          ngl_alloc_shared(sizeof(int),                                         "touched_set_counter");
-    if(!seen || !list || !counter) {
-        if(seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seen);}
-        if(list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(list);}
-        if(counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(counter);}
-        return 1;
+    /* Reserve small bounded spawn-growth headroom (capped at All.MaxPart and gated
+     * against the dynamic HBM cap, falling back to exact local_particle_slots under
+     * memory pressure) so modest post-producer sink/wind/star spawns do not immediately
+     * force recorder reallocation or warm-call capacity refusal. */
+    const int max_cap = (All.MaxPart > local_particle_slots) ? All.MaxPart : local_particle_slots;
+    const int slack = (local_particle_slots / 64 > 256) ? (local_particle_slots / 64) : 256;
+    int alloc_slots = (local_particle_slots <= max_cap - slack) ? (local_particle_slots + slack) : max_cap;
+    if(alloc_slots > local_particle_slots) {
+        /* Account for shared seen/list plus power-of-two allocator rounding on device mass_verdict. */
+        const size_t pad_need = (size_t)alloc_slots * (sizeof(unsigned int) + sizeof(int) + 2u * sizeof(unsigned int))
+                              + sizeof(int) + 64u;
+        if(!gizmo_device_has_room(pad_need, 0.5)) {alloc_slots = local_particle_slots;}
     }
-    for(int k = 0; k < local_particle_slots; k++) {seen[k] = 0u;}
+
+    auto alloc_touched_shared = [&](int slots, unsigned int *&s_out, int *&l_out, int *&c_out) -> bool {
+        s_out = (unsigned int *) ngl_alloc_shared((size_t)slots * sizeof(unsigned int), "touched_set_seen");
+        l_out = (int *)          ngl_alloc_shared((size_t)slots * sizeof(int),          "touched_set_list");
+        c_out = (int *)          ngl_alloc_shared(sizeof(int),                          "touched_set_counter");
+        if(s_out && l_out && c_out) {return true;}
+        if(s_out) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_out); s_out = nullptr;}
+        if(l_out) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(l_out); l_out = nullptr;}
+        if(c_out) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(c_out); c_out = nullptr;}
+        return false;
+    };
+
+    unsigned int *seen = nullptr;
+    int *list = nullptr;
+    int *counter = nullptr;
+    if(!alloc_touched_shared(alloc_slots, seen, list, counter)) {
+        if(alloc_slots == local_particle_slots || !alloc_touched_shared(local_particle_slots, seen, list, counter)) {
+            return 1;
+        }
+        alloc_slots = local_particle_slots;
+    }
+    for(int k = 0; k < alloc_slots; k++) {seen[k] = 0u;}
     *counter = 0;
 
     g_touched_set.seen     = seen;
     g_touched_set.list     = list;
     g_touched_set.counter  = counter;
-    g_touched_set.capacity = local_particle_slots;
+    g_touched_set.capacity = alloc_slots;
     g_touched_set.gen      = 0u;
 
     /* The verdicts only save reads, so a rank that cannot hold them answers the same without them and
      * nothing needs to decline.  Said once, because the walk is then slower on a host-linked GPU. */
-    g_touched_set.mass_verdict = (unsigned int *) ngl_alloc_device((size_t)local_particle_slots * sizeof(unsigned int), "ngl_mass_verdict");
+    g_touched_set.mass_verdict = (unsigned int *) ngl_alloc_device((size_t)alloc_slots * sizeof(unsigned int), "ngl_mass_verdict");
     if(!g_touched_set.mass_verdict) {
         static int reported = 0;
         if(!reported) {
             reported = 1;
             printf("touched set: task %d could not hold the mass verdicts for %d local particles; fused walks read Mass from the particle records at every visit\n",
-                   ThisTask, local_particle_slots);
+                   ThisTask, alloc_slots);
             fflush(stdout);
         }
     }
     touched_mass_verdict_clear();
     return 0;
 }
-
-/* Lifecycle faults, counted per rank.  A caller that is permanently declining to its own safe
- * route, or a retire that found work nobody drained, is otherwise indistinguishable from the
- * mechanism simply working. */
-static long long g_touched_refused_epochs  = 0;
-static long long g_touched_retire_faults   = 0;
-/* Whether this epoch's claims have already been waited for.  A consume fences; retire needs to
- * know so it does not fence a second time on every successful call. */
-static int       g_touched_consumed_this_epoch = 0;
 
 /* Each fault owns its latch.  One shared latch let the first report -- typically the benign
  * "another phase still holds it" refusal -- silence the serious one for the rest of the run,
