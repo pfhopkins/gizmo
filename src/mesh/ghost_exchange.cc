@@ -210,11 +210,15 @@ static void gx_corridor_diag_report()
            g_gx_corridor_diag.calls, g_gx_corridor_diag.query_build, g_gx_corridor_diag.supply_cache,
            g_gx_corridor_diag.walk_pro, g_gx_corridor_diag.env_prep, g_gx_corridor_diag.post_disc,
            g_gx_corridor_diag.post_pay);
+    long long rch_ok = 0, rch_sfb = 0, rch_ovf = 0, rch_2p = 0;
+    gx_device_receiver_chain_stats(&rch_ok, &rch_sfb, &rch_ovf, &rch_2p);
     printf("..gi_corridor_d3 (rank0 cum): win_ok=%lld win_rounds=%lld win_host_rounds=%lld win_GB=%.3f home_piggy=%lld "
            "rev_win_ok=%lld rev_win_rounds=%lld rev_fallback=%lld rev_win_GB=%.3f recv_gpu_undrift_dev=%lld "
+           "recv_ch[ok/sfb/ovf/nochain]=%lld/%lld/%lld/%lld "
            "caller[corridor/explicit/legacy] calls=%lld/%lld/%lld s=%.3f/%.3f/%.3f payload_GB=%.3f/%.3f/%.3f\n",
            d.win_ok, d.win_rounds, d.win_host_rounds, (double)d.win_bytes * 1e-9, d.home_piggy,
            d.rev_win_ok, d.rev_win_rounds, d.rev_fallback, (double)d.rev_win_bytes * 1e-9, d.recv_gpu_undrift_dev,
+           rch_ok, rch_sfb, rch_ovf, rch_2p,
            d.caller_calls[0], d.caller_calls[1], d.caller_calls[2], d.caller_s[0], d.caller_s[1], d.caller_s[2],
            (double)d.caller_bytes[0] * 1e-9, (double)d.caller_bytes[1] * 1e-9, (double)d.caller_bytes[2] * 1e-9);
     printf("..gi_corridor_win (rank0 cum): fullrec_win_ok=%lld fullrec_rounds=%lld lazy_prov_skips=%lld "

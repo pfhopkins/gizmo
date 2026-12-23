@@ -340,9 +340,18 @@ extern "C" int gpu_build_sender_remote_leaves(SourceReachRemoteLeafPrep *out_rem
         }
         if(!widen_allowed_host || !growth_allowed_host || !stale_host) {return 1;}
         uint64_t stat = 0ULL;
+        /* Keep host staging buffers alive across the upload catch/fence so an
+         * exception during deep_copy never destroys an in-flight DMA source. */
+        std::unique_ptr<SourceReachRemoteLeafPrep[]> packed;
+        std::unique_ptr<unsigned char[]> packed_fb;
         try {
-            std::unique_ptr<SourceReachRemoteLeafPrep[]> packed(new SourceReachRemoteLeafPrep[(size_t)n_leaves]);
-            std::unique_ptr<unsigned char[]> packed_fb(new unsigned char[(size_t)n_leaves]);
+            packed.reset(new SourceReachRemoteLeafPrep[(size_t)n_leaves]);
+            packed_fb.reset(new unsigned char[(size_t)n_leaves]);
+        } catch(...) {
+            return 1;
+        }
+        bool upload_submitted = false;
+        try {
 #ifdef _OPENMP
 #pragma omp parallel for reduction(+:stat) schedule(static) if(use_omp)
 #endif
@@ -381,6 +390,7 @@ extern "C" int gpu_build_sender_remote_leaves(SourceReachRemoteLeafPrep *out_rem
             const int fb_count = (int)(stat & 0xffffffffULL);
             using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
             const Kokkos::DefaultExecutionSpace exec;
+            upload_submitted = true;
             Kokkos::deep_copy(exec,
                 Kokkos::View<SourceReachRemoteLeafPrep *, GIZMO_KOKKOS_DEVICE_SPACE, Unmanaged>(out_remote, (size_t)n_leaves),
                 Kokkos::View<const SourceReachRemoteLeafPrep *, Kokkos::HostSpace, Unmanaged>(packed.get(), (size_t)n_leaves));
@@ -391,10 +401,18 @@ extern "C" int gpu_build_sender_remote_leaves(SourceReachRemoteLeafPrep *out_rem
             }
             /* Fence before packed/packed_fb leave scope. */
             exec.fence("gx_sender_remote_leaves_host_upload");
+            upload_submitted = false;
             *out_fb_count = fb_count;
             return 0;
         } catch(...) {
-            try {Kokkos::fence("gx_sender_remote_leaves_host_err");} catch(...) {}
+            if(upload_submitted) {
+                try {Kokkos::fence("gx_sender_remote_leaves_host_err");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "gpu_build_sender_remote_leaves: recovery fence failed while host upload buffers may still be in use",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+            }
             return 1;
         }
     }

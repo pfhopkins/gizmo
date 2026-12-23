@@ -197,6 +197,25 @@ int check_tile_particles_gpu(const double *rows, const double pos_i[3], double h
  * and every band is a drifted reach, so an index whose members have drifted
  * or been kicked since it was built still finds everything.  The walk writes
  * nothing to the index. */
+/* SSOT node opening radius for BVH traversal (shared by 1-lane and team-LDS walkers). */
+KOKKOS_INLINE_FUNCTION
+double bvh_node_search_r(const tile_bvh_node_t *node, double h_i, double j_radius_scale,
+                         int search_mode, const struct particle_data *P_gpu, unsigned int supply_mask)
+{
+    double node_hmax_eff;
+    if(P_gpu) {
+        node_hmax_eff = 0;
+        for(int t = 0; t < 6; t++) {
+            if((supply_mask & (1u << (unsigned)t)) == 0u) continue;
+            if(node->hmax_by_type[t] > node_hmax_eff) node_hmax_eff = node->hmax_by_type[t];
+        }
+    } else {
+        node_hmax_eff = node->hmax;
+    }
+    node_hmax_eff *= j_radius_scale;
+    return (search_mode == NGB_SEARCH_ONEWAY) ? h_i : ((h_i > node_hmax_eff) ? h_i : node_hmax_eff);
+}
+
 template <class TileVisitor>
 KOKKOS_INLINE_FUNCTION
 void bvh_walk_tiles(const double pos_i[3], double h_i, double j_radius_scale,
@@ -218,23 +237,7 @@ void bvh_walk_tiles(const double pos_i[3], double h_i, double j_radius_scale,
         const tile_bvh_node_t *node = &bvh[node_idx];
         if(cnt_nodes_visited) (*cnt_nodes_visited)++;
 
-        /* Compute search radius for this node. Per-type hmax filter when P_gpu given;
-         * else scalar hmax (legacy behavior). For supply_mask = 0x3f the per-type
-         * branch evaluates max over all 6 types == scalar hmax → identical result. */
-        double node_hmax_eff;
-        if(P_gpu) {
-            node_hmax_eff = 0;
-            for(int t = 0; t < 6; t++) {
-                if((supply_mask & (1u << (unsigned)t)) == 0u) continue;
-                if(node->hmax_by_type[t] > node_hmax_eff) node_hmax_eff = node->hmax_by_type[t];
-            }
-        } else {
-            node_hmax_eff = node->hmax;
-        }
-        /* The drifted band, scaled on the j side in SYMMETRIC mode
-         * (no-op when j_radius_scale == 1.0; constant-propagated for default callers). */
-        node_hmax_eff *= j_radius_scale;
-        double search_r = (search_mode == NGB_SEARCH_ONEWAY) ? h_i : ((h_i > node_hmax_eff) ? h_i : node_hmax_eff);
+        const double search_r = bvh_node_search_r(node, h_i, j_radius_scale, search_mode, P_gpu, supply_mask);
 
         /* Check if node's box, as it can be now, is within search_r of particle i */
         if(!sfc_box_may_reach(node->lo, node->hi, node->u_min, node->u_max, node->rho, frame, pos_i, search_r)) continue;
@@ -255,6 +258,74 @@ void bvh_walk_tiles(const double pos_i[3], double h_i, double j_radius_scale,
             }
             stack[sp++] = node->left;
             stack[sp++] = node->right;
+        }
+    }
+}
+
+/* Team-row BVH traversal using a per-row LDS stack with zero private-memory stack array.
+ * Lane 0 of the row is the SOLE reader and writer of row_stack[0..TILE_BVH_STACK_SIZE-1],
+ * broadcasting each popped node_idx across the row's vlen lanes via a row-scoped hardware
+ * shuffle (__shfl on HIP, __shfl_sync on CUDA). This guarantees zero LDS data races, zero
+ * barriers/fences for stack reuse (including sequential owned->ghost walks), and priv=0.
+ * Caller invariants: vlen is a power of 2 dividing the hardware wave/warp width,
+ * blockDim.x == vlen under Kokkos TeamPolicy(league, rows, vlen), and pos_i / h_i /
+ * search parameters are row-uniform across all vlen lanes (do not call with lane-dependent
+ * pos_i or h_i). */
+template <class TileVisitor>
+KOKKOS_INLINE_FUNCTION
+void bvh_walk_tiles_team_lds(const double pos_i[3], double h_i, double j_radius_scale,
+                             int search_mode,
+                             const tile_bvh_node_t *bvh, int bvh_root,
+                             const struct particle_data *P_gpu, unsigned int supply_mask,
+                             TileVisitor &visit, const struct sfc_walk_frame &frame,
+                             int *row_stack, int vlen)
+{
+    if(bvh_root < 0) {return;}
+
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int hw_lane = (int)__lane_id();
+    const int row_base = hw_lane & ~(vlen - 1);
+    const int v_lane = hw_lane & (vlen - 1);
+#elif defined(__CUDA_ARCH__)
+    const int hw_lane = (int)(threadIdx.x + threadIdx.y * blockDim.x) & 31;
+    const int row_base = hw_lane & ~(vlen - 1);
+    const int v_lane = hw_lane & (vlen - 1);
+    const unsigned int row_mask = (vlen >= 32) ? 0xffffffffu : (((1u << vlen) - 1u) << row_base);
+#else
+    (void)vlen;
+    const int v_lane = 0;
+#endif
+
+    int sp = 0;
+    if(v_lane == 0) {row_stack[0] = bvh_root;}
+    sp = 1;
+
+    while(sp > 0)
+    {
+        --sp;
+        int node_idx = (v_lane == 0) ? row_stack[sp] : 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+        node_idx = __shfl(node_idx, row_base);
+#elif defined(__CUDA_ARCH__)
+        node_idx = __shfl_sync(row_mask, node_idx, row_base);
+#endif
+        const tile_bvh_node_t *node = &bvh[node_idx];
+        const double search_r = bvh_node_search_r(node, h_i, j_radius_scale, search_mode, P_gpu, supply_mask);
+        if(!sfc_box_may_reach(node->lo, node->hi, node->u_min, node->u_max, node->rho, frame, pos_i, search_r)) continue;
+
+        if(node->left < 0)
+        {
+            const int tile_idx = -(node->left + 1);
+            visit(tile_idx);
+        }
+        else
+        {
+            if(sp + 2 > TILE_BVH_STACK_SIZE) {break;}
+            if(v_lane == 0) {
+                row_stack[sp]     = node->left;
+                row_stack[sp + 1] = node->right;
+            }
+            sp += 2;
         }
     }
 }
