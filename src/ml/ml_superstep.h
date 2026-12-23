@@ -22,6 +22,7 @@
 #ifdef ML_NEURAL_POTENTIAL
 #include "ml_engine.h"
 #include "ml_deploy_engine.h"
+#include "ml_boundary_ledger.h"
 #endif
 
 constexpr int ML_SS_MAX_REGIONS     = 4;
@@ -30,43 +31,10 @@ constexpr int ML_SS_QUAD_KNOTS      = 4;
 constexpr int ML_SS_USER_AUX_COUNT  = 64;
 constexpr int ML_SS_MAX_JUMP_DEF    = 25;
 
-/* ============================================================================
- * Minimal Epoch 4 Multiphysics Seam (Reserved Metadata & Conservation Ledger)
- * ============================================================================ */
-
-enum MlStateStorageKind : int {
-    ML_STATE_STORAGE_PARTICLE = 0, /* P[] */
-    ML_STATE_STORAGE_CELL     = 1  /* CellP[] */
-};
-
-enum MlStateFieldRole : int {
-    ML_STATE_ROLE_PRIMARY_CONSERVED = 0,
-    ML_STATE_ROLE_DERIVED_REBUILD   = 1
-};
-
-enum MlStateScalingKind : int {
-    ML_STATE_SCALING_EXTENSIVE = 0,
-    ML_STATE_SCALING_INTENSIVE = 1
-};
-
-enum MlStateTimeCenter : int {
-    ML_STATE_CENTER_START = 0,
-    ML_STATE_CENTER_MID   = 1,
-    ML_STATE_CENTER_END   = 2
-};
-
-struct MlStateFieldDesc
-{
-    int    field_id;
-    int    storage;     /* MlStateStorageKind */
-    int    role;        /* MlStateFieldRole */
-    int    scaling;     /* MlStateScalingKind */
-    int    time_center; /* MlStateTimeCenter */
-    double unit_scale;
-};
-
-/* Signed extensive boundary exchange ledger committed/consumed/rolled-back exact-once via Engine 2. */
-struct MlBoundaryExchangeLedger
+/* Mode B COM recoil accumulator (general cross-boundary flux/source/topology
+ * accounting lives in src/ml/ml_boundary_ledger.{h,cc}; state-field reflection
+ * and capture/restore live in src/ml/ml_state_registry.{h,cc}). */
+struct MlSsComRecoilLedger
 {
     int      region_id;
     uint64_t txn_id;

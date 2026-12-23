@@ -1,0 +1,964 @@
+#include "ml_state_registry.h"
+#include "../declarations/allvars.h"
+
+#ifdef ML_NEURAL_POTENTIAL
+
+#include "ml_deploy_engine.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <type_traits>
+#include <vector>
+
+namespace ml_state {
+namespace {
+
+template<class T>
+constexpr size_t element_count = sizeof(T) / sizeof(std::remove_all_extents_t<T>);
+
+#define STATE_FIELD(type, column, member, units, category, scale, clock)                       \
+    {#member, units, Storage::column, Role::category, Scaling::scale, clock,                   \
+     offsetof(type, member), sizeof(std::remove_all_extents_t<decltype(type::member)>),         \
+     element_count<decltype(type::member)>}
+#define P_FIELD(...) STATE_FIELD(particle_data, Particle, __VA_ARGS__)
+#define C_FIELD(...) STATE_FIELD(gas_cell_data, Cell, __VA_ARGS__)
+
+struct ByteRange {
+    size_t begin;
+    size_t end;
+};
+
+#define EXCL_RANGE(type, member) \
+    ByteRange{offsetof(type, member), offsetof(type, member) + sizeof(decltype(type::member))}
+
+/* Explicit native-owned particle_data exclusion ranges preserved across FullPhysics restore:
+ *  - Identity & scheduler ownership (ID, ID_child_number, ID_generation, Type, TimeBin, wakeup)
+ *  - Pending tree-momentum & per-step feedback accumulators (dp, SNe_ThisTimeStep, MassReturn_ThisTimeStep, ...)
+ *  - Live domain load-balance counters (GravWork, MinGravWorkBin, MinExtraWorkBin, ExtraWorkEstimate)
+ *  - Native handles & external-writer indices (FluidType, StarIdx, SwallowID, IndexMapToTempStruc,
+ *    Sink_Ngb_Flag, Sink_TimeBinGasNeighbor, Min_Distance_to_Sink, Min_xyz_to_Sink, Grain_CoagClaim,
+ *    SUBFIND/FOF tags, KETJU chain/integrated handles) */
+constexpr ByteRange particle_exclusions_raw[] = {
+    EXCL_RANGE(particle_data, Type),
+    EXCL_RANGE(particle_data, TimeBin),
+#ifdef HYDRO_MULTIFLUID
+    EXCL_RANGE(particle_data, FluidType),
+#endif
+    EXCL_RANGE(particle_data, ID),
+    EXCL_RANGE(particle_data, ID_child_number),
+    EXCL_RANGE(particle_data, ID_generation),
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    EXCL_RANGE(particle_data, StarIdx),
+#endif
+    EXCL_RANGE(particle_data, dp),
+#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)
+    EXCL_RANGE(particle_data, SNe_ThisTimeStep),
+#if defined(GALSF_FB_FIRE_STELLAREVOLUTION) || defined(GALSF_RESOLVEDISM_MASS_RETURN_EVENTS)
+    EXCL_RANGE(particle_data, MassReturn_ThisTimeStep),
+#ifdef GALSF_FB_FIRE_RPROCESS
+    EXCL_RANGE(particle_data, RProcessEvent_ThisTimeStep),
+#endif
+#ifdef GALSF_FB_FIRE_AGE_TRACERS
+    EXCL_RANGE(particle_data, AgeDeposition_ThisTimeStep),
+#endif
+#endif
+#endif
+#if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) && defined(GRAIN_EVOLUTION) && ((GRAIN_EVOLUTION) & 1)
+    EXCL_RANGE(particle_data, Grain_CoagClaim),
+#endif
+#ifdef SINK_PARTICLES
+    EXCL_RANGE(particle_data, SwallowID),
+    EXCL_RANGE(particle_data, IndexMapToTempStruc),
+#if (SINGLE_STAR_SINK_FORMATION & 8)
+    EXCL_RANGE(particle_data, Sink_Ngb_Flag),
+#endif
+    EXCL_RANGE(particle_data, Sink_TimeBinGasNeighbor),
+#endif
+#ifdef SINK_CALC_DISTANCES
+    EXCL_RANGE(particle_data, Min_Distance_to_Sink),
+    EXCL_RANGE(particle_data, Min_xyz_to_Sink),
+#endif
+#ifdef SUBFIND
+    EXCL_RANGE(particle_data, GrNr),
+    EXCL_RANGE(particle_data, SubNr),
+    EXCL_RANGE(particle_data, targettask),
+    EXCL_RANGE(particle_data, origintask2),
+    EXCL_RANGE(particle_data, origintask),
+    EXCL_RANGE(particle_data, submark),
+    EXCL_RANGE(particle_data, origindex),
+#endif
+    EXCL_RANGE(particle_data, GravWork),
+    EXCL_RANGE(particle_data, MinGravWorkBin),
+#if defined(GALSF) && !defined(CHIMES)
+    EXCL_RANGE(particle_data, MinExtraWorkBin),
+    EXCL_RANGE(particle_data, ExtraWorkEstimate),
+#endif
+    EXCL_RANGE(particle_data, wakeup),
+#ifdef KETJU_REGULARIZATION
+    EXCL_RANGE(particle_data, KetjuChainID),
+    EXCL_RANGE(particle_data, KetjuIntegrated),
+#endif
+};
+
+/* Explicit native-owned gas_cell_data exclusion ranges preserved across CellRestore::Physics:
+ *  - Live domain load-balance counters (HydroWorkEstimate, MinHydroWorkBin)
+ *  - External neighbor-pass pair counter (MetalExchangeNumPairs) */
+constexpr ByteRange cell_exclusions_raw[] = {
+    EXCL_RANGE(gas_cell_data, HydroWorkEstimate),
+    EXCL_RANGE(gas_cell_data, MinHydroWorkBin),
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    EXCL_RANGE(gas_cell_data, MetalExchangeNumPairs),
+#endif
+};
+
+#undef EXCL_RANGE
+
+template<size_t N>
+constexpr bool valid_exclusions(const ByteRange (&ranges)[N], size_t row_size)
+{
+    for(size_t i = 0; i < N; ++i) {
+        if(ranges[i].begin >= ranges[i].end || ranges[i].end > row_size) {return false;}
+        for(size_t j = 0; j < i; ++j) {
+            if(ranges[i].begin < ranges[j].end && ranges[j].begin < ranges[i].end) {return false;}
+        }
+    }
+    return true;
+}
+
+template<size_t N>
+constexpr std::array<ByteRange, N> sort_ranges(const ByteRange (&raw)[N])
+{
+    std::array<ByteRange, N> out{};
+    for(size_t i = 0; i < N; ++i) {out[i] = raw[i];}
+    for(size_t i = 1; i < N; ++i) {
+        ByteRange key = out[i];
+        size_t j = i;
+        while(j > 0 && out[j - 1].begin > key.begin) {
+            out[j] = out[j - 1];
+            --j;
+        }
+        out[j] = key;
+    }
+    return out;
+}
+
+static_assert(valid_exclusions(particle_exclusions_raw, sizeof(particle_data)),
+              "particle_data exclusion ranges must be in-bounds and non-overlapping.");
+static_assert(valid_exclusions(cell_exclusions_raw, sizeof(gas_cell_data)),
+              "gas_cell_data exclusion ranges must be in-bounds and non-overlapping.");
+
+constexpr auto particle_exclusions = sort_ranges(particle_exclusions_raw);
+constexpr auto cell_exclusions = sort_ranges(cell_exclusions_raw);
+
+template<size_t N>
+inline void copy_row_with_exclusions(std::byte *dst, const std::byte *src, size_t row_size,
+                                     const std::array<ByteRange, N> &exclusions)
+{
+    size_t cursor = 0;
+    for(size_t i = 0; i < N; ++i) {
+        if(exclusions[i].begin > cursor) {
+            std::memcpy(dst + cursor, src + cursor, exclusions[i].begin - cursor);
+        }
+        if(exclusions[i].end > cursor) {cursor = exclusions[i].end;}
+    }
+    if(cursor < row_size) {
+        std::memcpy(dst + cursor, src + cursor, row_size - cursor);
+    }
+}
+
+constexpr Field catalogue[] = {
+    P_FIELD(ID, "identifier", Identity, Discrete, "identity"),
+    P_FIELD(ID_child_number, "identifier", Identity, Discrete, "identity"),
+    P_FIELD(ID_generation, "lineage counter", Identity, Discrete, "identity"),
+    P_FIELD(Type, "particle type", Identity, Discrete, "identity"),
+    P_FIELD(TimeBin, "time bin", Clock, Discrete, "assigned step"),
+    P_FIELD(Ti_begstep, "integer timeline", Clock, Discrete, "opening kick"),
+    P_FIELD(Ti_current, "integer timeline", Clock, Discrete, "particle drift time"),
+    P_FIELD(dt_step, "integer timeline interval", Clock, Discrete, "assigned step"),
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    P_FIELD(TimestepDilationFactor, "dimensionless", Clock, Intensive, "assigned step"),
+#endif
+    P_FIELD(Pos, "native coordinate length", Primary, Intensive, "particle drift time"),
+    P_FIELD(Vel, "native kick velocity", Primary, Intensive, "last kick"),
+    P_FIELD(Mass, "mass", Primary, Extensive, "current particle state"),
+    P_FIELD(dp, "native momentum", Pending, Extensive, "pending tree update"),
+    P_FIELD(GravAccel, "acceleration", Rebuildable, Intensive, "last force evaluation"),
+    P_FIELD(OldAcc, "acceleration", Rebuildable, Intensive, "stored force history"),
+    P_FIELD(OldAcc_LatestWalk, "acceleration", Rebuildable, Intensive, "last tree walk"),
+#ifdef GRAVACCEL_RETAINED_ON_SKIPPED_WALK
+    P_FIELD(GravAccel_Retained, "acceleration", Rebuildable, Intensive, "last tree walk"),
+#endif
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    P_FIELD(time_since_last_treeforce, "time", Clock, Intensive, "force history"),
+    P_FIELD(tdyn_step_for_treeforce, "time", Clock, Intensive, "force history"),
+#endif
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+    P_FIELD(GravJerk, "acceleration per time", Rebuildable, Intensive, "last force evaluation"),
+#endif
+    P_FIELD(KernelRadius, "native coordinate length", Rebuildable, Intensive, "particle drift time"),
+    P_FIELD(ForceSoftening, "native coordinate length", Rebuildable, Intensive, "last force evaluation"),
+    P_FIELD(NumNgb, "cube root of neighbor count", Rebuildable, Intensive, "particle drift time"),
+    P_FIELD(DrkernNgbFactor, "dimensionless", Rebuildable, Intensive, "density evaluation"),
+    P_FIELD(Particle_DivVel, "inverse time", Rebuildable, Intensive, "density evaluation"),
+    P_FIELD(wakeup, "wakeup flag", Pending, Discrete, "pending timestep synchronization"),
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    P_FIELD(DensityAroundParticle, "native density", Rebuildable, Intensive, "neighbor evaluation"),
+#endif
+#if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) || defined(COOLING)
+    P_FIELD(GradRho, "native density gradient", Rebuildable, Intensive, "neighbor evaluation"),
+#endif
+#ifdef METALS
+    P_FIELD(Metallicity, "native composition fractions and passive scalars", Primary, Intensive, "current composition"),
+#endif
+#ifdef GALSF
+    P_FIELD(StellarAge, "simulation time or scale factor", Primary, Intensive, "formation event"),
+#endif
+#ifdef SINK_PARTICLES
+    P_FIELD(SwallowID, "identifier", Pending, Discrete, "pending sink event"),
+    P_FIELD(Sink_Mass, "mass", Primary, Extensive, "current sink state"),
+    P_FIELD(Sink_Formation_Mass, "mass", Primary, Extensive, "formation event"),
+    P_FIELD(Sink_Mdot, "mass per time", Rebuildable, Extensive, "last sink evaluation"),
+#ifdef SINK_WIND_SPAWN
+    P_FIELD(unspawned_wind_mass, "mass", Pending, Extensive, "pending wind injection"),
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+    P_FIELD(unspawned_snia_mass, "mass", Pending, Extensive, "pending supernova ejecta"),
+#endif
+#ifdef SINGLE_STAR_FB_JETS
+    P_FIELD(unspawned_jet_mass, "mass", Pending, Extensive, "pending jet injection"),
+#endif
+#endif
+#ifdef SINK_ALPHADISK_ACCRETION
+    P_FIELD(Sink_Mass_Reservoir, "mass", Primary, Extensive, "current sink state"),
+#endif
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+    P_FIELD(SwallowTime, "time", Pending, Intensive, "pending sink event"),
+#endif
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+    P_FIELD(Sink_AccretionDeficit, "mass", Pending, Extensive, "continuous inflow minus discrete catch-up"),
+#endif
+#ifdef SINK_FOLLOW_ACCRETED_ANGMOM
+    P_FIELD(Sink_Specific_AngMom, "sink angular momentum per mass or unit direction", Primary, Intensive, "current sink or stellar state"),
+#endif
+#endif
+#if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
+    P_FIELD(Potential, "native specific gravitational potential", Rebuildable, Intensive, "last gravity evaluation"),
+#endif
+#ifdef PMGRID
+    P_FIELD(GravPM, "acceleration", Rebuildable, Intensive, "last long-range particle mesh solve"),
+#if defined(EVALPOTENTIAL)
+    P_FIELD(PM_Potential, "native specific gravitational potential", Rebuildable, Intensive, "last long-range particle mesh solve"),
+#endif
+#endif
+#ifdef GALSF_SFR_IMF_VARIATION
+    P_FIELD(IMF_Mturnover, "solar masses", Primary, Intensive, "stellar formation"),
+#endif
+#ifdef GALSF_SFR_IMF_SAMPLING
+    P_FIELD(IMF_NumMassiveStars, "surviving massive stars", Primary, Extensive, "last stellar population update"),
+#ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
+    P_FIELD(TimeDistribOfStarFormation, "native physical time", Primary, Intensive, "stellar formation"),
+    P_FIELD(IMF_WeightedMeanStellarFormationTime, "simulation time or scale factor", Primary, Intensive, "last massive-star formation"),
+#endif
+#endif
+    C_FIELD(Mass, "mass", Primary, Extensive, "current gas state"),
+    C_FIELD(Density, "native density", Rebuildable, Intensive, "density evaluation or drift"),
+    C_FIELD(Pressure, "native pressure", Rebuildable, Intensive, "equation-of-state evaluation"),
+    C_FIELD(InternalEnergy, "energy per mass", Primary, Intensive, "last thermal update"),
+    C_FIELD(InternalEnergyPred, "energy per mass", Predicted, Intensive, "prediction time"),
+    C_FIELD(DtInternalEnergy, "energy per mass per time", Pending, Intensive, "hydro source interval"),
+    C_FIELD(VelPred, "native velocity", Predicted, Intensive, "prediction time"),
+    C_FIELD(HydroAccel, "acceleration", Rebuildable, Intensive, "last hydro force evaluation"),
+    C_FIELD(MaxSignalVel, "velocity", Clock, Intensive, "retained from the last native signal-speed update"),
+    C_FIELD(ConditionNumber, "dimensionless", Rebuildable, Intensive, "density evaluation"),
+    C_FIELD(FaceClosureError, "native closure measure", Rebuildable, Intensive, "last hydro force evaluation"),
+    C_FIELD(NV_T, "native moment matrix", Rebuildable, Intensive, "density evaluation"),
+    C_FIELD(NV_T_face_weights, "native face weights", Rebuildable, Intensive, "geometry evaluation"),
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+    C_FIELD(FaceClosurePhi, "native closure vector potential", Rebuildable, Intensive, "face closure projection"),
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+    C_FIELD(FaceClosureG, "native closure normalization tensor", Rebuildable, Intensive, "face closure projection"),
+    C_FIELD(FaceClosureLambda, "native closure tensor potential", Rebuildable, Intensive, "face closure projection"),
+#endif
+#endif
+#ifdef HYDRO_VOLUME_CORRECTIONS
+    C_FIELD(Volume_0, "native volume", Rebuildable, Extensive, "volume correction"),
+    C_FIELD(Volume_1, "native volume", Rebuildable, Extensive, "volume correction"),
+#endif
+#ifdef HYDRO_EXPLICIT_SWEPT_VOLUME
+    C_FIELD(Volume_ExplicitInt, "native volume", Primary, Extensive, "last volume kick"),
+    C_FIELD(Volume_Pred, "native volume", Predicted, Extensive, "prediction time"),
+    C_FIELD(Volume_Target, "native volume", Rebuildable, Extensive, "density evaluation"),
+    C_FIELD(dVolume, "native volume", Pending, Extensive, "pending pairwise volume exchange"),
+#ifndef GENERAL_RELATIVITY
+    C_FIELD(DtVolume, "native volume per time", Pending, Extensive, "hydro source interval"),
+#endif
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    C_FIELD(MassTrue, "mass", Primary, Extensive, "last mass kick"),
+    C_FIELD(dMass, "mass", Pending, Extensive, "pending hydrodynamic transfer"),
+    C_FIELD(DtMass, "mass per time", Pending, Extensive, "hydro source interval"),
+    C_FIELD(GravWorkTerm, "native length per time", Pending, Intensive, "last hydro force evaluation"),
+    C_FIELD(ParticleVel, "native mesh velocity", Primary, Intensive, "mesh motion"),
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+    C_FIELD(dHydroMomentum, "native momentum", Pending, Extensive, "pending pairwise momentum exchange"),
+    C_FIELD(dHydroEnergy, "native energy", Pending, Extensive, "pending pairwise energy exchange"),
+#endif
+#endif
+#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
+    C_FIELD(Dyield, "extensive species exchange by slot", Pending, Extensive, "pending composition update"),
+#endif
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    C_FIELD(MetalExchangeNumPairs, "pair count", Pending, Discrete, "gradient pass pair tally"),
+#endif
+    C_FIELD(Temperature, "kelvin", Rebuildable, Intensive, "thermal anchor"),
+    C_FIELD(Gamma, "dimensionless", Primary, Intensive, "composition update"),
+    C_FIELD(MeanMolecularWeight, "proton masses", Primary, Intensive, "composition update"),
+#ifdef EOS_GENERAL
+    C_FIELD(SoundSpeed, "velocity", Rebuildable, Intensive, "equation-of-state evaluation"),
+#endif
+#if defined(COOLING) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION))
+    C_FIELD(Ne, "electrons per hydrogen nucleus", Primary, Intensive, "chemistry update"),
+    C_FIELD(HI, "fraction of hydrogen nuclei", Primary, Intensive, "chemistry update"),
+#endif
+#if (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION)) || (defined(COOLING) && defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES) && !defined(RT_CHEM_PHOTOION))
+    C_FIELD(HII, "fraction of hydrogen nuclei", Primary, Intensive, "chemistry update"),
+#endif
+#if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION) && defined(RT_CHEM_PHOTOION_HE)
+    C_FIELD(HeI, "native helium abundance", Primary, Intensive, "chemistry update"),
+    C_FIELD(HeII, "native helium abundance", Primary, Intensive, "chemistry update"),
+    C_FIELD(HeIII, "native helium abundance", Primary, Intensive, "chemistry update"),
+#endif
+#if defined(COOLING) && defined(SGCHEM_ACTS_ON_GAS)
+    C_FIELD(TracAbund, "species per hydrogen nucleus", Primary, Intensive, "chemistry update"),
+#endif
+#if defined(COOLING) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS)
+    C_FIELD(u_anchor, "energy per mass", Primary, Intensive, "thermal anchor"),
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    C_FIELD(MolecularMassFraction, "mass fraction", Primary, Intensive, "chemistry update"),
+    C_FIELD(MolecularMassFraction_perNeutralH, "fraction of neutral hydrogen in molecules", Primary, Intensive, "explicit molecular chemistry"),
+#endif
+#if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+    C_FIELD(InternalEnergy_FromIR_Pending, "energy per mass", Pending, Intensive, "pending IR heating"),
+#endif
+#ifdef MAGNETIC
+    C_FIELD(B, "native magnetic field times cell volume", Primary, Extensive, "last magnetic update"),
+    C_FIELD(BPred, "native magnetic field times cell volume", Predicted, Extensive, "prediction time"),
+    C_FIELD(DtB, "native magnetic volume integral per time", Pending, Extensive, "hydro source interval"),
+    C_FIELD(BField_prerefinement, "native magnetic field", Pending, Intensive, "before volume remap"),
+#ifdef DIVBCLEANING_DEDNER
+    C_FIELD(Phi, "mass-weighted cleaning scalar", Primary, Extensive, "last cleaning kick"),
+    C_FIELD(PhiPred, "mass-weighted cleaning scalar", Predicted, Extensive, "prediction time"),
+    C_FIELD(DtPhi, "mass-weighted cleaning scalar per time", Pending, Extensive, "hydro source interval"),
+    C_FIELD(DtB_PhiCorr, "native magnetic volume integral per time", Rebuildable, Extensive, "raw correction folded into DtB"),
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    C_FIELD(CosmicRayEnergy, "energy per bin", Primary, Extensive, "last transport update"),
+    C_FIELD(CosmicRayEnergyPred, "energy per bin", Predicted, Extensive, "prediction time"),
+    C_FIELD(DtCosmicRayEnergy, "energy per bin per time", Pending, Extensive, "transport source interval"),
+#endif
+#ifdef RADTRANSFER
+    C_FIELD(ET, "dimensionless", Rebuildable, Intensive, "radiation closure evaluation"),
+    C_FIELD(Rad_Je, "radiation energy per bin per time", Pending, Extensive, "radiation source interval"),
+    C_FIELD(Rad_Kappa, "area per mass", Rebuildable, Intensive, "opacity evaluation"),
+#ifdef RT_FLUXLIMITER
+    C_FIELD(Rad_Flux_Limiter, "dimensionless", Rebuildable, Intensive, "radiation closure evaluation"),
+#endif
+#ifdef RT_INFRARED
+    C_FIELD(Radiation_Temperature, "kelvin", Primary, Intensive, "last radiation update"),
+    C_FIELD(Dt_Rad_E_gamma_T_weighted_IR, "IR energy per kelvin per time", Pending, Extensive, "transport source interval"),
+#endif
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_ENERGY)
+    C_FIELD(Rad_E_gamma, "radiation energy per bin", Primary, Extensive, "last radiation update"),
+    C_FIELD(Rad_E_gamma_Pred, "radiation energy per bin", Predicted, Extensive, "prediction time"),
+    C_FIELD(Dt_Rad_E_gamma, "radiation energy per bin per time", Pending, Extensive, "transport source interval"),
+#elif defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+    C_FIELD(Rad_E_gamma, "radiation energy per bin", Rebuildable, Extensive, "radiation estimate"),
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_FLUX)
+    C_FIELD(Rad_Flux, "volume-integrated radiation flux per bin", Primary, Extensive, "last radiation update"),
+#elif (defined(RADTRANSFER) && defined(CBE_INTEGRATOR_RADIATION)) || (defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX) && !defined(RT_EVOLVE_FLUX))
+    C_FIELD(Rad_Flux, "volume-integrated radiation flux per bin", Rebuildable, Extensive, "radiation estimate"),
+#endif
+#if defined(RADTRANSFER) && (defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION))
+    C_FIELD(Rad_Flux_Pred, "volume-integrated radiation flux per bin", Predicted, Extensive, "prediction time"),
+#ifndef RT_COMPGRAD_EDDINGTON_TENSOR
+    C_FIELD(Dt_Rad_Flux, "volume-integrated radiation flux per bin per time", Pending, Extensive, "transport source interval"),
+#endif
+#endif
+#if defined(RADTRANSFER) && defined(RT_EVOLVE_INTENSITIES)
+    C_FIELD(Rad_Intensity, "radiation energy per bin per solid angle", Primary, Extensive, "last radiation update"),
+    C_FIELD(Rad_Intensity_Pred, "radiation energy per bin per solid angle", Predicted, Extensive, "prediction time"),
+    C_FIELD(Dt_Rad_Intensity, "radiation energy per bin per solid angle per time", Pending, Extensive, "transport source interval"),
+#endif
+#ifdef TRANSPORT_SUBCYCLE
+    C_FIELD(Transport_Dt_Subcycle, "time", Clock, Intensive, "transport schedule"),
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
+    C_FIELD(Dt_Rad_E_gamma_Work, "radiation energy per bin per time", Pending, Extensive, "transport work interval"),
+#endif
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    C_FIELD(Dt_Transport_Subcycle_Saved, "energy per mass per time", Pending, Intensive, "saved thermal rate across transport substeps"),
+#endif
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    C_FIELD(Rad_Flux_UV, "code incident or shielded Habing flux", Rebuildable, Intensive, "tree and shielding updates"),
+    C_FIELD(Rad_Flux_EUV, "code incident or shielded Habing flux", Rebuildable, Intensive, "tree and shielding updates"),
+#endif
+#ifdef SINK_COMPTON_HEATING
+    C_FIELD(Rad_Flux_AGN, "code incident energy flux", Rebuildable, Intensive, "last gravity tree evaluation"),
+#endif
+    C_FIELD(recent_refinement_flag, "refinement status", Pending, Discrete, "awaiting density finalization"),
+#if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+    C_FIELD(CoolingIsOperatorSplitThisTimestep, "cooling integration mode", Primary, Discrete, "persistent mode used by kicks and cooling"),
+#endif
+#if defined(RADTRANSFER) && defined(RT_INFRARED)
+    C_FIELD(Dust_Temperature, "kelvin", Primary, Intensive, "last accepted dust equilibrium"),
+#ifdef COOLING
+    C_FIELD(Radiation_Temperature_CoolingWeighted, "kelvin", Rebuildable, Intensive, "computed and consumed in cooling call"),
+#endif
+#elif defined(COOLING) && defined(SGCHEM_ACTS_ON_GAS)
+    C_FIELD(Dust_Temperature, "kelvin", Primary, Intensive, "last chemistry dust equilibrium"),
+#elif defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(RADTRANSFER) && !defined(RT_INFRARED) && defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    C_FIELD(Dust_Temperature, "kelvin", Rebuildable, Intensive, "diagnostic dust equilibrium evaluation"),
+#elif defined(COOLING) && defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2) && !(defined(RADTRANSFER) && defined(RT_INFRARED)) && !defined(SGCHEM_ACTS_ON_GAS) && !(defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(RADTRANSFER) && !defined(RT_INFRARED))
+    C_FIELD(Dust_Temperature, "kelvin", Rebuildable, Intensive, "diagnostic dust equilibrium evaluation"),
+#endif
+#if defined(RADTRANSFER) && (defined(COOLING) || defined(RT_INFRARED))
+    C_FIELD(Lambda_RadiativeCooling_toRHDBins, "erg cm^3 per second by radiation bin", Rebuildable, Intensive, "computed and consumed in cooling call"),
+#endif
+};
+
+#undef C_FIELD
+#undef P_FIELD
+#undef STATE_FIELD
+
+static_assert(std::is_trivially_copyable_v<particle_data>);
+static_assert(std::is_trivially_copyable_v<gas_cell_data>);
+static_assert(std::is_standard_layout_v<particle_data>);
+static_assert(std::is_standard_layout_v<gas_cell_data>);
+
+constexpr size_t field_count = sizeof(catalogue) / sizeof(catalogue[0]);
+constexpr size_t wakeup_offset = offsetof(particle_data, wakeup);
+constexpr size_t timebin_offset = offsetof(particle_data, TimeBin);
+
+constexpr bool valid_catalogue()
+{
+    for(size_t i = 0; i < field_count; ++i) {
+        const Field &a = catalogue[i];
+        const size_t end = a.offset + a.element_bytes * a.elements;
+        if(end > (a.storage == Storage::Particle ? sizeof(particle_data) : sizeof(gas_cell_data))) {
+            return false;
+        }
+        for(size_t j = 0; j < i; ++j) {
+            const Field &b = catalogue[j];
+            if(a.storage == b.storage && a.offset < b.offset + b.element_bytes * b.elements &&
+               b.offset < end) {return false;}
+        }
+    }
+    return true;
+}
+
+static_assert(valid_catalogue(), "The state catalogue must describe each native byte range once.");
+
+uint64_t layout_identity()
+{
+    static const uint64_t id = [] {
+        const size_t sizes[] = {
+            sizeof(particle_data), sizeof(gas_cell_data), wakeup_offset,
+            particle_exclusions.size(), cell_exclusions.size()};
+        uint64_t h = ml_fnv1a64_bytes(sizes, sizeof(sizes));
+        h = ml_fnv1a64_bytes(particle_exclusions.data(),
+                             particle_exclusions.size() * sizeof(ByteRange), h);
+        h = ml_fnv1a64_bytes(cell_exclusions.data(),
+                             cell_exclusions.size() * sizeof(ByteRange), h);
+        for(const Field &field : catalogue) {
+            h = ml_fnv1a64_bytes(field.name, std::strlen(field.name) + 1, h);
+            const size_t extent[] = {
+                static_cast<size_t>(field.storage), field.offset, field.element_bytes, field.elements};
+            h = ml_fnv1a64_bytes(extent, sizeof(extent), h);
+        }
+        return h ? h : 1;
+    }();
+    return id;
+}
+
+template<class T>
+T read_field(const std::byte *row, size_t offset)
+{
+    T value{};
+    std::memcpy(&value, row + offset, sizeof(value));
+    return value;
+}
+
+MlParticleKey live_key(const particle_data &p)
+{
+    return {uint64_t(p.ID), uint64_t(p.ID_child_number), uint64_t(p.ID_generation)};
+}
+
+MlParticleKey captured_key(const std::byte *row)
+{
+    return {
+        uint64_t(read_field<decltype(particle_data::ID)>(row, offsetof(particle_data, ID))),
+        uint64_t(read_field<decltype(particle_data::ID_child_number)>(
+            row, offsetof(particle_data, ID_child_number))),
+        uint64_t(read_field<decltype(particle_data::ID_generation)>(
+            row, offsetof(particle_data, ID_generation)))};
+}
+
+bool unique_member_keys(const Members &members, size_t *entries)
+{
+    size_t *order = entries;
+    size_t *next = entries + members.count;
+    for(size_t i = 0; i < members.count; ++i) {order[i] = i;}
+
+    constexpr uint64_t MlParticleKey::*parts[] = {
+        &MlParticleKey::id_gen, &MlParticleKey::id_child, &MlParticleKey::id
+    };
+    for(auto part : parts) {
+        for(unsigned int shift = 0; shift < 64; shift += 8) {
+            const auto digit = [&](size_t index) {
+                return (members.keys[index].*part >> shift) & 0xffU;
+            };
+            size_t offsets[256]{};
+            for(size_t i = 0; i < members.count; ++i) {++offsets[digit(order[i])];}
+            if(offsets[digit(order[0])] == members.count) {continue;}
+
+            size_t total = 0;
+            for(size_t &offset : offsets) {
+                const size_t previous = total;
+                total += offset;
+                offset = previous;
+            }
+            for(size_t i = 0; i < members.count; ++i) {
+                const size_t index = order[i];
+                next[offsets[digit(index)]++] = index;
+            }
+            std::swap(order, next);
+        }
+    }
+    for(size_t i = 1; i < members.count; ++i) {
+        if(members.keys[order[i - 1]] == members.keys[order[i]]) {return false;}
+    }
+    return true;
+}
+
+bool validate_members(const OwnedArrays &arrays, const Members &members,
+                      const ValidationWorkspace &workspace, size_t &num_gas)
+{
+    num_gas = 0;
+    if(members.count == 0) {return true;}
+    ByteCounts bytes;
+    if(!required_bytes(members.count, 0, bytes) || !arrays.particles || !members.keys ||
+       !members.rows || !workspace.entries || workspace.capacity < bytes.validation_entries) {
+        return false;
+    }
+
+    const size_t slots = bytes.validation_entries;
+    std::fill_n(workspace.entries, slots, size_t{0});
+    bool hash_clustered = false;
+    for(size_t k = 0; k < members.count; ++k) {
+        const int row = members.rows[k];
+        if(row < 0 || size_t(row) >= arrays.num_owned) {return false;}
+        const particle_data &particle = arrays.particles[row];
+        const MlParticleKey &key = members.keys[k];
+        if(live_key(particle) != key) {return false;}
+        if(particle.Type == 0) {
+            if(!arrays.cells || size_t(row) >= arrays.cell_slots) {return false;}
+            ++num_gas;
+        }
+        if(hash_clustered) {continue;}
+        size_t slot = ml_deploy_hash_particle_key(key) % slots;
+        bool inserted = false;
+        for(int probe = 0; probe < ML_DEPLOY_MAX_PROBE; ++probe) {
+            size_t &entry = workspace.entries[slot];
+            if(entry == 0) {
+                entry = k + 1;
+                inserted = true;
+                break;
+            }
+            if(members.keys[entry - 1] == key) {return false;}
+            if(++slot == slots) {slot = 0;}
+        }
+        hash_clustered = !inserted;
+    }
+    return !hash_clustered || unique_member_keys(members, workspace.entries);
+}
+
+bool valid_snapshot(const Snapshot &snapshot)
+{
+    ByteCounts bytes;
+    return snapshot.layout == layout_identity() &&
+           required_bytes(snapshot.count, snapshot.gas_count, bytes) &&
+           snapshot.bytes.particles == bytes.particles && snapshot.bytes.cells == bytes.cells &&
+           snapshot.bytes.validation_entries == bytes.validation_entries &&
+           (bytes.particles == 0 || snapshot.particles) && (bytes.cells == 0 || snapshot.cells);
+}
+
+bool valid_selection(const RestoreFields &selection, size_t num_gas)
+{
+    if(selection.particle_mode == ParticleRestore::FullPhysics) {
+        if(selection.particle_count != 0) {return false;}
+        return num_gas == 0 || selection.cells == CellRestore::Physics;
+    }
+    if((selection.particle_count && !selection.particle_indices) ||
+       selection.particle_count > field_count) {return false;}
+    bool seen[field_count]{};
+    bool restores_mass = false;
+    for(size_t k = 0; k < selection.particle_count; ++k) {
+        const size_t index = selection.particle_indices[k];
+        if(index >= field_count || seen[index]) {return false;}
+        const Field &field = catalogue[index];
+        if(field.storage != Storage::Particle || field.role == Role::Identity ||
+           field.offset == wakeup_offset || field.offset == timebin_offset) {return false;}
+        restores_mass |= field.offset == offsetof(particle_data, Mass);
+        seen[index] = true;
+    }
+    return num_gas == 0 || restores_mass == (selection.cells == CellRestore::Physics);
+}
+
+} // namespace
+
+const Field *fields(size_t &count)
+{
+    count = field_count;
+    return catalogue;
+}
+
+const Field *find_field(const char *name, Storage storage)
+{
+    if(!name) {return nullptr;}
+    for(size_t i = 0; i < field_count; ++i) {
+        if(catalogue[i].storage == storage && std::strcmp(catalogue[i].name, name) == 0) {
+            return &catalogue[i];
+        }
+    }
+    return nullptr;
+}
+
+bool required_bytes(size_t num_members, size_t num_gas, ByteCounts &bytes)
+{
+    bytes = {};
+    constexpr size_t limit = std::numeric_limits<size_t>::max();
+    if(num_gas > num_members || num_members > limit / sizeof(particle_data) ||
+       num_gas > limit / sizeof(gas_cell_data) || num_members > limit / (2 * sizeof(size_t))) {
+        return false;
+    }
+    bytes = {num_members * sizeof(particle_data), num_gas * sizeof(gas_cell_data), 2 * num_members};
+    return true;
+}
+
+bool capture(const OwnedArrays &arrays, const Members &members,
+             const CaptureBuffers &buffers, const ValidationWorkspace &workspace, Snapshot &snapshot)
+{
+    snapshot = {};
+    size_t num_gas = 0;
+    ByteCounts bytes;
+    if(!validate_members(arrays, members, workspace, num_gas) ||
+       !required_bytes(members.count, num_gas, bytes) ||
+       bytes.particles > buffers.particle_capacity || bytes.cells > buffers.cell_capacity ||
+       (bytes.particles && !buffers.particles) || (bytes.cells && !buffers.cells)) {
+        return false;
+    }
+
+    auto *particle_bytes = static_cast<std::byte *>(buffers.particles);
+    auto *cell_bytes = static_cast<std::byte *>(buffers.cells);
+    for(size_t k = 0; k < members.count; ++k) {
+        const int row = members.rows[k];
+        const particle_data &p = arrays.particles[row];
+        std::memcpy(particle_bytes, &p, sizeof(p));
+        particle_bytes += sizeof(p);
+        if(p.Type == 0) {
+            std::memcpy(cell_bytes, arrays.cells + row, sizeof(gas_cell_data));
+            cell_bytes += sizeof(gas_cell_data);
+        }
+    }
+    snapshot = {buffers.particles, buffers.cells, bytes, members.count, num_gas, layout_identity()};
+    return true;
+}
+
+bool hash_field(const Snapshot &snapshot, size_t index, size_t row, uint64_t &hash)
+{
+    if(!valid_snapshot(snapshot) || index >= field_count) {return false;}
+    const Field &field = catalogue[index];
+    const bool gas = field.storage == Storage::Cell;
+    if(row >= (gas ? snapshot.gas_count : snapshot.count)) {return false;}
+    const size_t stride = gas ? sizeof(gas_cell_data) : sizeof(particle_data);
+    const auto *bytes = static_cast<const std::byte *>(gas ? snapshot.cells : snapshot.particles);
+    hash = ml_fnv1a64_bytes(bytes + row * stride + field.offset, field.element_bytes * field.elements);
+    return true;
+}
+
+bool captured_wakeup(const Snapshot &snapshot, size_t member, int &wakeup)
+{
+    if(!valid_snapshot(snapshot) || member >= snapshot.count) {return false;}
+    const auto *row = static_cast<const std::byte *>(snapshot.particles) + member * sizeof(particle_data);
+    wakeup = read_field<decltype(particle_data::wakeup)>(row, wakeup_offset);
+    return true;
+}
+
+bool captured_timebin(const Snapshot &snapshot, size_t member, int &timebin)
+{
+    if(!valid_snapshot(snapshot) || member >= snapshot.count) {return false;}
+    const auto *row = static_cast<const std::byte *>(snapshot.particles) + member * sizeof(particle_data);
+    timebin = read_field<decltype(particle_data::TimeBin)>(row, timebin_offset);
+    return true;
+}
+
+bool prepare_restore(const OwnedArrays &arrays, const Members &members, const Snapshot &snapshot,
+                     const RestoreFields &fields,
+                     const ValidationWorkspace &workspace, PreparedRestore &prepared)
+{
+    prepared.clear();
+    static_assert(field_count <= PreparedRestore::max_fields);
+    size_t num_gas = 0;
+    if(!valid_snapshot(snapshot) || members.count != snapshot.count ||
+       !validate_members(arrays, members, workspace, num_gas) ||
+       num_gas != snapshot.gas_count || !valid_selection(fields, num_gas)) {
+        return false;
+    }
+
+    const bool restore_cells = fields.cells == CellRestore::Physics;
+    const auto *cursor = static_cast<const std::byte *>(snapshot.particles);
+    const auto *cell = static_cast<const std::byte *>(snapshot.cells);
+    for(size_t k = 0; k < members.count; ++k) {
+        const particle_data &live_p = arrays.particles[members.rows[k]];
+        const auto type = read_field<decltype(particle_data::Type)>(
+            cursor, offsetof(particle_data, Type));
+        if(type != live_p.Type || captured_key(cursor) != members.keys[k]) {
+            return false;
+        }
+        const auto cap_mass = read_field<decltype(particle_data::Mass)>(
+            cursor, offsetof(particle_data, Mass));
+        /* Defense-in-depth: reject rows retired to zero/non-positive mass after capture. */
+        if(cap_mass > 0 && live_p.Mass <= 0) {
+            return false;
+        }
+        if(restore_cells && type == 0) {
+            const auto gas_mass = read_field<decltype(gas_cell_data::Mass)>(
+                cell, offsetof(gas_cell_data, Mass));
+            if(cap_mass != gas_mass) {return false;}
+            cell += sizeof(gas_cell_data);
+        }
+        cursor += sizeof(particle_data);
+    }
+    prepared.arrays_ = arrays;
+    prepared.rows_ = members.rows;
+    prepared.snapshot_ = snapshot;
+    prepared.particle_mode_ = fields.particle_mode;
+    for(size_t f = 0; f < fields.particle_count; ++f) {
+        prepared.fields_[f] = static_cast<uint16_t>(fields.particle_indices[f]);
+    }
+    prepared.field_count_ = fields.particle_count;
+    prepared.restore_cells_ = restore_cells;
+    prepared.ready_ = true;
+    return true;
+}
+
+void PreparedRestore::clear()
+{
+    ready_ = false;
+    arrays_ = {};
+    rows_ = nullptr;
+    snapshot_ = {};
+    field_count_ = 0;
+    particle_mode_ = ParticleRestore::FullPhysics;
+    restore_cells_ = false;
+}
+
+bool PreparedRestore::apply()
+{
+    if(!ready_) {return false;}
+    const auto *particle_bytes = static_cast<const std::byte *>(snapshot_.particles);
+    const auto *cell_bytes = static_cast<const std::byte *>(snapshot_.cells);
+    for(size_t k = 0; k < snapshot_.count; ++k) {
+        const int row = rows_[k];
+        auto &particle = arrays_.particles[row];
+        auto *target = reinterpret_cast<std::byte *>(&particle);
+        if(particle_mode_ == ParticleRestore::FullPhysics) {
+            copy_row_with_exclusions(target, particle_bytes, sizeof(particle_data), particle_exclusions);
+        } else {
+            for(size_t f = 0; f < field_count_; ++f) {
+                const Field &field = catalogue[fields_[f]];
+                std::memcpy(target + field.offset, particle_bytes + field.offset,
+                            field.element_bytes * field.elements);
+            }
+        }
+        if(restore_cells_ && read_field<decltype(particle_data::Type)>(
+                                  particle_bytes, offsetof(particle_data, Type)) == 0) {
+            copy_row_with_exclusions(reinterpret_cast<std::byte *>(&arrays_.cells[row]),
+                                     cell_bytes, sizeof(gas_cell_data), cell_exclusions);
+            cell_bytes += sizeof(gas_cell_data);
+        }
+        particle_bytes += sizeof(particle_data);
+    }
+    clear();
+    return true;
+}
+
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+bool self_test_all(MPI_Comm comm)
+{
+    int rank = 0;
+    MPI_Comm_rank(comm, &rank);
+    int ok = 1;
+
+    size_t n_cat = 0;
+    const Field *cat = fields(n_cat);
+    if(!cat || n_cat == 0 || !find_field("Pos", Storage::Particle) ||
+       !find_field("InternalEnergy", Storage::Cell) ||
+       !find_field("ConditionNumber", Storage::Cell) ||
+       !find_field("FaceClosureError", Storage::Cell) ||
+       !find_field("NV_T", Storage::Cell) ||
+       !find_field("NumNgb", Storage::Particle) ||
+       !find_field("DrkernNgbFactor", Storage::Particle)) {
+        ok = 0;
+    }
+
+    /* Full-row capture + restore verifying:
+     *  (1) Physics fields in P[] and CellP[] restore bit-identically.
+     *  (2) Excluded native fields (TimeBin, wakeup, GravWork, MinGravWorkBin,
+     *      HydroWorkEstimate, MinHydroWorkBin, SwallowID, MetalExchangeNumPairs) are preserved.
+     *  (3) Defense-in-depth live zero-mass retirement veto rejects prepare_restore(). */
+    std::vector<particle_data> p_live(3);
+    std::vector<gas_cell_data> c_live(3);
+    std::memset(p_live.data(), 0, p_live.size() * sizeof(particle_data));
+    std::memset(c_live.data(), 0, c_live.size() * sizeof(gas_cell_data));
+
+    for(int i = 0; i < 3; ++i) {
+        p_live[(size_t)i].ID = (MyIDType)(1000 + rank * 10 + i);
+        p_live[(size_t)i].ID_child_number = 0;
+        p_live[(size_t)i].ID_generation = 0;
+        p_live[(size_t)i].Type = (i < 2) ? 0 : 4;
+        p_live[(size_t)i].TimeBin = 10 + i;
+        p_live[(size_t)i].Mass = 1.5 + 0.25 * i;
+        p_live[(size_t)i].Pos[0] = 0.1 * (i + 1);
+        p_live[(size_t)i].Vel[1] = -2.0 * (i + 1);
+        p_live[(size_t)i].dp[0]  = 0.5 * (i + 1);
+        p_live[(size_t)i].vel_of_nearest_special[0] = 0.75 * (i + 1); /* uncatalogued physics field */
+        p_live[(size_t)i].GravWork = 7.0f + (float)i;
+        p_live[(size_t)i].MinGravWorkBin = 12;
+        p_live[(size_t)i].wakeup = 0;
+        if(i < 2) {
+            c_live[(size_t)i].Mass = p_live[(size_t)i].Mass;
+            c_live[(size_t)i].InternalEnergy = 0.42 + 0.1 * i;
+            c_live[(size_t)i].Density = 3.14;
+            c_live[(size_t)i].HydroWorkEstimate = 11.0f + (float)i;
+            c_live[(size_t)i].MinHydroWorkBin = 9;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+            c_live[(size_t)i].MetalExchangeNumPairs = 4;
+#endif
+        }
+    }
+
+    MlParticleKey keys[2] = {
+        {uint64_t(p_live[0].ID), 0, 0},
+        {uint64_t(p_live[2].ID), 0, 0}
+    };
+    int rows[2] = {0, 2};
+    OwnedArrays owned{p_live.data(), p_live.size(), c_live.data(), c_live.size()};
+    Members mem{keys, rows, 2};
+    ByteCounts bc{};
+    if(!required_bytes(2, 1, bc)) {ok = 0;}
+    std::vector<std::byte> p_buf(bc.particles), c_buf(bc.cells);
+    std::vector<size_t> ws_buf(bc.validation_entries);
+    CaptureBuffers cbuf{p_buf.data(), p_buf.size(), c_buf.data(), c_buf.size()};
+    ValidationWorkspace ws{ws_buf.data(), ws_buf.size()};
+    Snapshot snap{};
+    if(!capture(owned, mem, cbuf, ws, snap) || snap.count != 2 || snap.gas_count != 1) {ok = 0;}
+
+    /* Mutate both physics fields (incl. uncatalogued vel_of_nearest_special) and excluded native fields. */
+    p_live[0].Pos[0] = 99.0;
+    p_live[0].Vel[1] = 88.0;
+    p_live[0].dp[0]  = 123.0;
+    p_live[0].vel_of_nearest_special[0] = -99.0;
+    p_live[0].TimeBin = 22;
+    p_live[0].wakeup = 1;
+    p_live[0].GravWork = 55.0f;
+    p_live[0].MinGravWorkBin = 5;
+    c_live[0].InternalEnergy = 77.0;
+    c_live[0].HydroWorkEstimate = 99.0f;
+    c_live[0].MinHydroWorkBin = 4;
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    c_live[0].MetalExchangeNumPairs = 17;
+#endif
+    p_live[2].Pos[0] = -42.0;
+
+    /* Negative control 1: FullPhysics + CellRestore::Preserve with gas present MUST fail. */
+    {
+        RestoreFields rf_bad{};
+        rf_bad.particle_mode = ParticleRestore::FullPhysics;
+        rf_bad.cells = CellRestore::Preserve;
+        PreparedRestore prep_bad{};
+        if(prepare_restore(owned, mem, snap, rf_bad, ws, prep_bad)) {ok = 0;}
+    }
+
+    /* Negative control 2: duplicate member key MUST fail capture(). */
+    {
+        MlParticleKey dup_k[2] = {keys[0], keys[0]};
+        int dup_r[2] = {0, 0};
+        Members dup_m{dup_k, dup_r, 2};
+        Snapshot dup_s{};
+        if(capture(owned, dup_m, cbuf, ws, dup_s)) {ok = 0;}
+    }
+
+    /* Negative control 3: live mass dropped to zero -> prepare_restore MUST fail. */
+    const auto saved_m0 = p_live[0].Mass;
+    p_live[0].Mass = 0.0;
+    RestoreFields rf{};
+    rf.particle_mode = ParticleRestore::FullPhysics;
+    rf.cells = CellRestore::Physics;
+    PreparedRestore prep{};
+    if(prepare_restore(owned, mem, snap, rf, ws, prep)) {ok = 0;}
+    p_live[0].Mass = saved_m0;
+
+    /* Positive path: FullPhysics restore covers uncatalogued fields while preserving excluded native fields. */
+    if(!prepare_restore(owned, mem, snap, rf, ws, prep) || !prep.apply()) {ok = 0;}
+    if(p_live[0].Pos[0] != 0.1 || p_live[0].Vel[1] != -2.0 || p_live[2].Pos[0] != 0.3 ||
+       p_live[0].vel_of_nearest_special[0] != 0.75 ||
+       c_live[0].InternalEnergy != 0.42 || c_live[0].Density != 3.14) {ok = 0;}
+    if(p_live[0].dp[0] != 123.0 ||
+       p_live[0].TimeBin != 22 || p_live[0].wakeup != 1 || p_live[0].GravWork != 55.0f ||
+       p_live[0].MinGravWorkBin != 5 || c_live[0].HydroWorkEstimate != 99.0f ||
+       c_live[0].MinHydroWorkBin != 4) {ok = 0;}
+#ifdef METALS_EXACT_PAIRWISE_EXCHANGE
+    if(c_live[0].MetalExchangeNumPairs != 17) {ok = 0;}
+#endif
+    /* One-shot guard: second apply() must fail. */
+    if(prep.apply()) {ok = 0;}
+
+    /* SelectedFields mode test (restore Pos only on non-gas/gas while Preserve keeps CellP). */
+    const Field *f_pos = find_field("Pos", Storage::Particle);
+    if(!f_pos) {ok = 0;}
+    else {
+        const size_t pos_idx = (size_t)(f_pos - cat);
+        p_live[0].Pos[0] = 777.0;
+        p_live[0].Vel[1] = 888.0;
+        RestoreFields rf_sel{};
+        rf_sel.particle_mode = ParticleRestore::SelectedFields;
+        rf_sel.particle_indices = &pos_idx;
+        rf_sel.particle_count = 1;
+        rf_sel.cells = CellRestore::Preserve;
+        PreparedRestore prep_sel{};
+        if(!prepare_restore(owned, mem, snap, rf_sel, ws, prep_sel) || !prep_sel.apply() ||
+           p_live[0].Pos[0] != 0.1 || p_live[0].Vel[1] != 888.0) {ok = 0;}
+    }
+
+    int cap_tb = -1, cap_wk = -1;
+    if(!captured_timebin(snap, 0, cap_tb) || cap_tb != 10 ||
+       !captured_wakeup(snap, 0, cap_wk) || cap_wk != 0) {ok = 0;}
+
+    int all_ok = 0;
+    MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if(rank == 0) {
+        std::printf("ML_STATE_REGISTRY_UNIT ok=%d fields=%zu\n", all_ok, n_cat);
+        std::fflush(stdout);
+    }
+    return all_ok == 1;
+}
+#endif /* ML_ENGINE_ENABLE_SELF_TESTS */
+
+} // namespace ml_state
+
+#endif /* ML_NEURAL_POTENTIAL */

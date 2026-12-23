@@ -1513,12 +1513,17 @@ bool ml_deploy_write_fence_hit_and_signal_slow(const MlParticleKey &key, uint64_
 
 bool ml_deploy_is_key_fenced_slow(const MlParticleKey &key)
 {
+    return ml_deploy_find_fenced_region_slow(key) >= 0;
+}
+
+int ml_deploy_find_fenced_region_slow(const MlParticleKey &key)
+{
     for(int i = 0; i < g_ml_deploy_active_open_windows; i++) {
         const MlDeployRegionState &r = g_regions[g_open_region_stack[i]];
         int p = 0;
-        if(r.member_hash.contains(key, p)) {return true;}
+        if(r.member_hash.contains(key, p)) {return r.region_id;}
     }
-    return false;
+    return -1;
 }
 
 void ml_deploy_signal_interrupt(int region_id, uint64_t interrupt_reason)
@@ -3639,6 +3644,10 @@ bool ml_deploy_self_test_all(MPI_Comm comm)
         ctxA.deferred_queue.push_back({kB, 1.0, 5.0});
         ctxA.deferred_queue.push_back({kA, 1.0, 3.0});
         check(ml_deploy_is_key_fenced(kA) && ml_deploy_is_key_fenced(kB), "sc6d both fenced while open");
+        check(ml_deploy_find_fenced_region(kA) == rA &&
+              ml_deploy_find_fenced_region(kB) == rB &&
+              ml_deploy_find_fenced_region(MlParticleKey{999999ULL, 0ULL, 0ULL}) == -1,
+              "sc6d find_fenced_region exact read-only");
         check(ml_deploy_poll_interrupt_or_commit(comm, rA, 610ULL, ML_DEPLOY_INT_USER, false, &gint) == ML_DEPLOY_POLL_ROLLED_BACK,
               "sc6d rollback rA");
         check(!ml_deploy_is_key_fenced(kA) && ml_deploy_is_key_fenced(kB) &&
