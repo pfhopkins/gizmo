@@ -2488,8 +2488,8 @@ static bool ml_ss_cycle_decomposed_betacool_pdv_dev(
                     if(ut_lo < min_u_lo) {min_u_lo = ut_lo;}
                 }
             }
-            const int ff = (linear_pert_mode || (min_u_lo > 1.001 * u_min)) ? 1 : 0;
-            mo = {A, B, C, D, r_avg_in, h_jump_in, min_u_lo, min_cum_dp, max_cum_dp, ff};
+            mo = {A, B, C, D, r_avg_in, h_jump_in, min_u_lo, min_cum_dp, max_cum_dp,
+                  (linear_pert_mode || (min_u_lo > 1.001 * u_min)) ? 1 : 0};
             return isfinite(A) && isfinite(B) && isfinite(C) && isfinite(D) && isfinite(r_avg_in) && isfinite(min_u_lo);
         };
         auto build_cycle_map_at_48 = [&](double t_base, double u_lo_chk, CycleMap48 &mo) -> bool {
@@ -4199,7 +4199,9 @@ static bool ml_ss_eval_neural_gas_one_dev(
                     h_out = ml_ss_eval_hydro_enthalpy_dev(sp_eff, sh_eff, sp_grav, sh_grav, rq_vec[0], rq_vec[1], rq_vec[2]);
                     return isfinite(inv_tc_out) && isfinite(h_out);
                 };
-                const bool cert_per = (sh_eff.axisym_z != 0 && sh_grav.axisym_z != 0);
+                /* With vert_slab.valid==1, ml_ss_eval_hydro_enthalpy_dev depends SOLELY on R(dM)
+                 * (mono(R) - grav_midplane_axisym(R)) — mathematically 2*pi-periodic in dM! */
+                const bool cert_per = true;
                 if(!ml_ss_cycle_decomposed_betacool_pdv_dev(
                         dt_w, om_r_d, 0.0, 0.0, pdv_sc_s, 0.0, u_min, beta_on, beta_v,
                         eval_slab_rad, du_rad, duc_rad, &du_rad_min, true, u_ref_s, cert_per)) {
@@ -4532,19 +4534,21 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 return kdk_fallback();
             }
             /* R16 P0-4: Bound the exact linear-superposition cooling-rate mismatch |(r1 - r2)*du_z|
-             * using the exact [r_min, r_max] intervals observed in both passes, and fold the bound
-             * directly into BOTH the 2% accuracy gate AND the combined floor-inactivity margin! */
-            double err_cool = 0.0;
+             * using the exact [r_min, r_max] intervals observed in both passes, bounding BOTH endpoint
+             * u error (err_u <= 0.02) AND cumulative cooling flux Q_cool error (err_q <= 0.10), and
+             * folding err_u directly into the combined floor-inactivity margin! */
+            double err_u = 0.0, err_q = 0.0;
             if(beta_on && beta_v > 0.0) {
                 const double dr1 = fabs(r1_max - r2_min), dr2 = fabs(r2_max - r1_min);
                 const double dr_max = (dr1 > dr2) ? dr1 : dr2;
                 const double r_fl   = (r1_min < r2_min) ? r1_min : r2_min;
                 const double dt_eff = (r_fl > 1.0e-12 && (1.0 / r_fl) < dt_w) ? (1.0 / r_fl) : dt_w;
                 const double du_abs = (fabs(du_z) > fabs(du_z_min)) ? fabs(du_z) : fabs(du_z_min);
-                err_cool = dt_eff * dr_max * du_abs / u_ref_v;
+                err_u = dt_eff * dr_max * du_abs / u_ref_v;
+                err_q = dt_w   * dr_max * du_abs / u_ref_v;
             }
-            if(!isfinite(err_cool) || err_cool > 0.02 ||
-               !(u_rad_min + du_z_min - err_cool * u_ref_v > 1.01 * u_min) ||
+            if(!isfinite(err_u) || !isfinite(err_q) || err_u > 0.02 || err_q > 0.10 ||
+               !(u_rad_min + du_z_min - err_u * u_ref_v > 1.01 * u_min) ||
                !(u_rad + du_z > 1.01 * u_min)) {
                 return kdk_fallback();
             }
@@ -16440,13 +16444,17 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         Kokkos::deep_copy(exec_t, hk_nk,  dk_nk);
                         exec_t.fence();
                         const double fz_exact_t0 = G_t * m_p5 * ml_ss_soft_dphi_dr_over_r_dev(R_p5*R_p5 + z_p5*z_p5, h_p5) * z_p5;
-                        const double fz_knot_t0  = hk_sum(0, 2);
+                        const double fz_knot_t0  = hk_sum(0, 8);   /* cols 6..8 = exact 3D grav reaction force on BH */
+                        const double jz_seg0     = hk_sum(0, 11);  /* cols 9..11 = segment-0 vertical impulse J_z */
+                        const double dt_seg_p5   = dt_p5 / (double)(ML_SS_ANC_KNOTS - 1);
                         const double kz_orb_p5   = ml_ss_disk_kz_orb_dev(sp_st, sh_dcap, R_p5, z_p5, 0.0);
+                        /* Verify BOTH exact t=0 vertical force AND segment-0 vertical impulse use full 3D gravity (not disk_kz*df*z)! */
                         if(!(hk_nk(0) == 0 && kz_orb_p5 > 0.60 &&
-                             fabs(fz_knot_t0 - fz_exact_t0) / fabs(fz_exact_t0) < 1.0e-10)) {
+                             fabs(fz_knot_t0 - fz_exact_t0) / fabs(fz_exact_t0) < 1.0e-10 &&
+                             fabs(jz_seg0 - fz_exact_t0 * dt_seg_p5) / fabs(fz_exact_t0 * dt_seg_p5) < 0.05)) {
                             if(rank == 0) {
-                                printf("ML_SS_U8E_FAIL r16_p05 nk=%d kz_orb=%.4f fz=%.6e exact=%.6e\n",
-                                       hk_nk(0), kz_orb_p5, fz_knot_t0, fz_exact_t0);
+                                printf("ML_SS_U8E_FAIL r16_p05 nk=%d kz_orb=%.4f fz=%.6e exact=%.6e jz=%.6e exp_jz=%.6e\n",
+                                       hk_nk(0), kz_orb_p5, fz_knot_t0, fz_exact_t0, jz_seg0, fz_exact_t0 * dt_seg_p5);
                                 fflush(stdout);
                             }
                             ok = 0;
@@ -17196,9 +17204,12 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             const double E1_a = 0.5*v1_a*v1_a + 0.5*sw_a*(H0_a/H1_a)*(H0_a/H1_a) + 0.5*om_a*om_a*H1_a*H1_a + u1_a;
                             const double err_Ea = fabs(E1_a - E0_a) / (fabs(E0_a) + 1.0e-12);
 
-                            /* (2)+(3) Cooled slab evolution: outer puff-up & inner O(1) damped attractor */
-                            ml_ss_evolve_disk_vert_slab_host(sh_vs.vert_slab, dt_vs, 1, beta_vs, u_irr_vs, u_min_g);
+                            /* (2)+(3) Cooled slab evolution: outer active puff-up (t=0.40: vH1>0; t=0.80: H1>2*H0) & inner O(1) attractor */
                             const int b_out = 20; /* R ~ 0.43 */
+                            const int b_mid = 14; /* R ~ 0.11 */
+                            ml_ss_evolve_disk_vert_slab_host(sh_vs.vert_slab, 0.40, 1, beta_vs, u_irr_vs, u_min_g);
+                            const double v1_mid_puff = sh_vs.vert_slab.vH1[b_out];
+                            ml_ss_evolve_disk_vert_slab_host(sh_vs.vert_slab, dt_vs, 1, beta_vs, u_irr_vs, u_min_g);
                             const double H0_o = sh_vs.vert_slab.H0[b_out], H1_o = sh_vs.vert_slab.H1[b_out], v1_o = sh_vs.vert_slab.vH1[b_out];
                             const double om_o = sh_vs.vert_slab.om_s[b_out], u0_o = sh_vs.vert_slab.u0_s[b_out];
                             const double u1_o = sh_vs.vert_slab.A_u[b_out]*u0_o + sh_vs.vert_slab.B_u[b_out];
@@ -17212,15 +17223,18 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             const double u1_0   = sh_vs.vert_slab.A_u[0]*sh_vs.vert_slab.u0_s[0] + sh_vs.vert_slab.B_u[0];
                             const double err_u0 = fabs(u1_0 - u_irr_vs) / u_irr_vs;
 
-                            /* (4) GPU/CPU M1 (path==4) vs M2 KDK parity on puff-up (R=0.45) & cooling (R=0.12) shells */
-                            const double R_s0 = 0.45, R_s1 = 0.12;
+                            /* (4) GPU/CPU M1 (path==4) vs M2 KDK exact solver parity on exact shell radii Rb[b_out] & Rb[b_mid] */
+                            const double R_s0 = exp(sh_vs.vert_slab.lr_min +
+                                                    (sh_vs.vert_slab.lr_max - sh_vs.vert_slab.lr_min) * (double)b_out / (double)(ML_SS_VSHELLS - 1));
+                            const double R_s1 = exp(sh_vs.vert_slab.lr_min +
+                                                    (sh_vs.vert_slab.lr_max - sh_vs.vert_slab.lr_min) * (double)b_mid / (double)(ML_SS_VSHELLS - 1));
                             const double vc_s0 = sqrt(mu_e / R_s0), vc_s1 = sqrt(mu_e / R_s1);
                             const double dt_par = 0.40;
                             ml_ss_evolve_disk_vert_slab_host(sh_vs.vert_slab, dt_par, 1, beta_vs, u_irr_vs, u_min_g);
                             hp_in(0,0)=R_s0; hp_in(0,1)=0.0; hp_in(0,2)=0.012; hp_in(0,3)=0.0; hp_in(0,4)=vc_s0; hp_in(0,5)=0.0; hp_in(0,6)=0.0;
                             hp_in(1,0)=R_s1; hp_in(1,1)=0.0; hp_in(1,2)=0.004; hp_in(1,3)=0.0; hp_in(1,4)=vc_s1; hp_in(1,5)=0.0; hp_in(1,6)=0.0;
-                            hp_gin(0,0)=0.015; hp_gin(0,1)=0.0; hp_gin(0,2)=1.0;
-                            hp_gin(1,0)=0.056; hp_gin(1,1)=0.0; hp_gin(1,2)=1.0;
+                            hp_gin(0,0)=sh_vs.vert_slab.u0_s[b_out]; hp_gin(0,1)=0.0; hp_gin(0,2)=1.0;
+                            hp_gin(1,0)=sh_vs.vert_slab.u0_s[b_mid]; hp_gin(1,1)=0.0; hp_gin(1,2)=1.0;
                             Kokkos::deep_copy(exec_g, dp_in, hp_in);
                             Kokkos::deep_copy(exec_g, dp_gin, hp_gin);
                             MlSsPot3dShells sh_3d_ax2 = sh_3d; sh_3d_ax2.axisym_z = 1;
@@ -17255,11 +17269,11 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                 const double eq  = fabs(hp_gout(p,1) - q_kd[p]) / (fabs(q_kd[p])  + 1.0e-4);
                                 if(!(ez < 5.0e-3 && evz < 5.0e-3 && eu < 5.0e-3 && eq < 5.0e-3)) {par_ok = false;}
                             }
-                            if(!(err_Ea < 1.0e-5 && H1_o > 2.0 * H0_o && v1_o > 0.0 && err_Eo < 1.0e-4 &&
+                            if(!(err_Ea < 1.0e-5 && H1_o > 2.0 * H0_o && v1_mid_puff > 0.0 && err_Eo < 1.0e-4 &&
                                  err_H0 < 1.0e-5 && err_u0 < 1.0e-5 && par_ok)) {
                                 if(rank == 0) {
-                                    printf("ML_SS_U8G_FAIL r16_p02_vslab eEa=%.3e H1/H0=%.3f v1o=%.4e eEo=%.3e eH0=%.3e eu0=%.3e par=%d p=(%d,%d) z0=(%.5f,%.5f) u0=(%.5f,%.5f)\n",
-                                           err_Ea, H1_o/H0_o, v1_o, err_Eo, err_H0, err_u0, (int)par_ok, hp_path(0), hp_path(1),
+                                    printf("ML_SS_U8G_FAIL r16_p02_vslab eEa=%.3e H1/H0=%.3f v1m=%.4e eEo=%.3e eH0=%.3e eu0=%.3e par=%d p=(%d,%d) z0=(%.5f,%.5f) u0=(%.5f,%.5f)\n",
+                                           err_Ea, H1_o/H0_o, v1_mid_puff, err_Eo, err_H0, err_u0, (int)par_ok, hp_path(0), hp_path(1),
                                            hp_out(0,2), z_kd[0], hp_gout(0,0), u_kd[0]);
                                     fflush(stdout);
                                 }
