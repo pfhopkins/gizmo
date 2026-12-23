@@ -600,7 +600,7 @@ static bool seed_final_adjoints(std::vector<DiffAdjointParticle> &adj)
                 else
                 {
                     n_seed_ll = static_cast<long long>(h5_dataset_size(ds_id));
-                    if(n_seed_ll < 0 || n_seed_ll > INT_MAX / 3) {n_seed_ll = 0; ok = 0;}
+                    if(n_seed_ll < 0 || n_seed_ll > (long long)All.TotN_gas) {n_seed_ll = 0; ok = 0;} /* one row per gas cell at most */
                     if(ok)
                     {
                         ids.resize(static_cast<size_t>(n_seed_ll));
@@ -3729,7 +3729,7 @@ void gizmo_diff_run_adjoint_sweep(void (*run_one_step_fn)(void))
     if(!DiffInitialized) {return;}
     if(!seed_final_adjoints(DiffAdjointState))
     {
-        if(ThisTask == 0)
+        if(ThisTask == 0 && All.DiffAdjointSeedFile[0] == '\0')
         {
             printf("HYDRO_DIFFERENTIABLE: no adjoint seed configured (DiffObjectiveMode=0, DiffAdjointSeedFile empty); skipping reverse sweep.\n");
             fflush(stdout);
