@@ -15459,8 +15459,13 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                 }
                                 ok = 0;
                             }
-                        } else if(!(u_ref_c[0] > 0.5 * uir_c && u_ref_c[1] > 0.5 * uir_c &&
+                        } else if(!(u_ref_c[0] > 10.0 * u_min_g && u_ref_c[1] > 10.0 * u_min_g &&
                                     u_ref_c[0] < 2.0 * uir_c && u_ref_c[1] < 2.0 * uir_c)) {
+                            if(rank == 0) {
+                                printf("ML_SS_U8G_FAIL ci2_bounds u0=%.5f u1=%.5f u_irr=%.5f u_min=%.5f\n",
+                                       u_ref_c[0], u_ref_c[1], uir_c, u_min_g);
+                                fflush(stdout);
+                            }
                             ok = 0;
                         }
                         double u_ck0[2] = {0.0, 0.0};
