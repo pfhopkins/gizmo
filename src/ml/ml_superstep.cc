@@ -1534,8 +1534,9 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
     /* Enforce ALL 6 stationary-fast-path criteria using exact L_inf velocity deviation, fine-substep
      * gravity impulse, and double-integrated displacement (exact for accelerating lumps while immune
      * to O(NSEG) high-frequency finite-N jitter on symmetric disks!) PLUS force_kdk_mode (R12 P0-1)! */
+    const double r_cut_eff = std::max(r_cut_cert, r_ref);
     const bool stat_ok = !force_kdk_mode &&
-                         (max_disp      <= 5.0e-3 * r_ref) &&
+                         (max_disp      <= 5.0e-3 * r_cut_eff) &&
                          (max_ball_diff <= 5.0e-3 * r_ref) &&
                          (max_dv        <= 5.0e-3 * v_cut) &&
                          (dv_grav_max   <= 5.0e-3 * v_cut) &&
@@ -4765,7 +4766,8 @@ static bool ml_ss_certify_stationary_anchor_knots(
         if(dvg_c > dv_grav_max) {dv_grav_max = dvg_c;}
         if(drg_c > dr_grav_max) {dr_grav_max = drg_c;}
     }
-    if(!(max_disp <= 5.0e-3 * r_ref &&
+    const double r_cut_eff = std::max(r_cut, r_ref);
+    if(!(max_disp <= 5.0e-3 * r_cut_eff &&
          max_ball_diff <= 5.0e-3 * r_ref &&
          max_dv <= 5.0e-3 * v_cut &&
          dv_grav_max <= 5.0e-3 * v_cut &&
