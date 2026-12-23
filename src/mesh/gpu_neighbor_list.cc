@@ -11704,8 +11704,6 @@ struct GxRecvLazySoa {
     GxRecvSoaNodeProvider np_soa{};
     const struct particle_data *pp = nullptr;
     const struct gas_cell_data *cell = nullptr;
-    integertime ti_now = 0;
-    struct DriftKickTableView tables{};
     mode_b_radius_policy_t radius_policy = MODE_B_RADIUS_DEFAULT;
     double j_radius_scale = 1.0;
     double safety_factor = 1.0;
@@ -11714,7 +11712,7 @@ struct GxRecvLazySoa {
 
     KOKKOS_INLINE_FUNCTION
     struct gx_recv_leaf_t get_leaf(int j, unsigned int supply_mask) const {
-        return gx_recv_symmetric_leaf(j, pp, cell, supply_mask, ti_now, tables, radius_policy,
+        return gx_recv_symmetric_leaf(j, pp, cell, supply_mask, np_soa.ti_now, np_soa.tables, radius_policy,
                                       j_radius_scale, safety_factor, growth, min_kr);
     }
 };
@@ -11769,7 +11767,7 @@ static void gx_recv_walk_symmetric(const struct gx_export_envelope_t &env, const
                                    const GxRecvNodeBounds *node_bounds, int n_local_nodes, int n_topleaves,
                                    double j_reach_scale, GxRecvCandidates &emit, int *anomaly)
 {
-    integertime last_node_ti = emit.lazy.ti_now;
+    integertime last_node_ti = emit.lazy.np_soa.ti_now;
     double last_dt_widen = 0.0;
     for(int k = 0; k < env.n_nodes; k++) {
         const int start = env.nodes[k];
@@ -13399,7 +13397,7 @@ static void gx_recv_visit_direct_accept(int env_idx, int j, const struct gx_expo
         if(keep && peer >= 0 && peer != me) {
             /* Guard against ahead-of-time particles (UNBOUNDED motion): route to exact replay
              * rather than capturing an illegal backward-drift index into behind_uniq_ids. */
-            if(lazy.pp[j].Ti_current > lazy.ti_now) {
+            if(lazy.pp[j].Ti_current > lazy.np_soa.ti_now) {
                 Kokkos::atomic_store(&fast_status[3], (uint64_t)1);
                 return;
             }
@@ -13473,7 +13471,7 @@ static void gx_recv_walk_subtree_direct(int env_idx, int parent_no, int stop_no,
                                         uint64_t *fast_status, const GxRecvFastDedup &dedup)
 {
     const struct gx_export_envelope_t &e = env_v[env_idx];
-    integertime last_node_ti = lazy.ti_now;
+    integertime last_node_ti = lazy.np_soa.ti_now;
     double last_dt_widen = 0.0;
     int no = tree.node_nextnode[parent_no - tree.node_base];
     while(no >= 0 && no != stop_no) {
@@ -13732,8 +13730,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         lazy_prov.np_soa = GxRecvSoaNodeProvider{soa->len, soa->node_ti, soa->vmax, soa->hmax, soa->divVmax, ti_now, tables, max_kr, pad_fp32};
         lazy_prov.pp = P;
         lazy_prov.cell = CellP;
-        lazy_prov.ti_now = ti_now;
-        lazy_prov.tables = tables;
         lazy_prov.radius_policy = radius_policy;
         lazy_prov.j_radius_scale = j_radius_scale;
         lazy_prov.safety_factor = safety_factor;
@@ -14003,7 +13999,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
             }
 
             bool dfs_fanout_launched = false;
-            if(!gizmo_gpu_default_space_is_host() && nb <= 256) {
+            if(!gizmo_gpu_default_space_is_host() && nb <= 2048) {
                 using ExecSpace = Kokkos::DefaultExecutionSpace;
                 using ScratchI = Kokkos::View<int *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
                 using TeamMember = Kokkos::TeamPolicy<ExecSpace>::member_type;
@@ -14040,7 +14036,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                         }
                         meta[0] = 1;
                         meta[4] = gx_recv_envelope_peer(env_displs_v, n_tasks, b);
-                        integertime last_node_ti = lazy_prov.ti_now;
+                        integertime last_node_ti = lazy_prov.np_soa.ti_now;
                         double last_dt_widen = 0.0;
                         int n_lvl1 = 0, n_work = 0, n_leaf = 0;
                         int part_ok = 1;

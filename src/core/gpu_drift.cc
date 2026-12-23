@@ -463,7 +463,7 @@ int drift_particles_device_unique_async(const int *idx_dev, int n_idx, integerti
                 for(int64_t k = (int64_t)tid; k < (int64_t)n_live; k += (int64_t)launch_n) {
                     const int i = idx_dev[k];
                     if(i < 0 || kp[i].Ti_current == time1) {continue;}
-                    drift_particle_impl(i, time1, kp, kc, &tables, &eos_tables);
+                    drift_particle_impl<true>(i, time1, kp, kc, &tables, &eos_tables);
                     if(do_dirty) {gpu_dirty_mark_device(dirty_targets, i);}
                     if(outside_flag_dev && position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {
                         Kokkos::atomic_store(outside_flag_dev, 1);
