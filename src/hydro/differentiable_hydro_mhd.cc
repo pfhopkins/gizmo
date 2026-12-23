@@ -154,6 +154,10 @@ struct DiffRawHydroPreFinal {
 #endif
 };
 
+/* The adjoint loops run on the host: their work arrays are std::vector, and they read P[], CellP[] and the host copy of the corridor list,
+ * which hydro_final_operations_and_cleanup has just updated there. */
+using DiffHostRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
+
 /* File-static runtime state for HYDRO_DIFFERENTIABLE (UpperCamelCase globals per GIZMO style) */
 static bool DiffInitialized = false;                /*!< tracks whether differentiable runtime is initialized */
 static bool DiffReplaying = false;                  /*!< true during Revolve replay in the reverse sweep */
@@ -967,7 +971,7 @@ static void execute_corridor_adjoint_kernels(const nlr_external_csr *csr, DiffCo
     const double divb_hyp_sig = All.DivBcleanHyperbolicSigma;
 #endif
 
-    Kokkos::parallel_for("diff_hydro_final_adj", n_act, KOKKOS_LAMBDA(int slot) {
+    Kokkos::parallel_for("diff_hydro_final_adj", DiffHostRange(0, n_act), [=](int slot) {
         const int i = act_idx[slot];
         if(P[i].Type != 0 || P[i].Mass <= 0.0) {return;}
         const double m_i = P[i].Mass;
@@ -1314,7 +1318,7 @@ static void execute_corridor_adjoint_kernels(const nlr_external_csr *csr, DiffCo
     (void)eps_ent_big; (void)eps_ent_small;
     const double gamma = GAMMA_DEFAULT;
 
-    Kokkos::parallel_for("diff_hydro_force_adj", n_act, KOKKOS_LAMBDA(int slot) {
+    Kokkos::parallel_for("diff_hydro_force_adj", DiffHostRange(0, n_act), [=](int slot) {
         const int i = act_idx[slot];
         if(P[i].Type != 0 || P[i].Mass <= 0.0 || CellP[i].Density <= 0.0) {return;}
 
@@ -2244,7 +2248,7 @@ static void execute_corridor_adjoint_kernels(const nlr_external_csr *csr, DiffCo
 #else
     constexpr int kNumGradFields = 5; /* rho, P, vx, vy, vz */
 #endif
-    Kokkos::parallel_for("diff_gradients_adj", n_act, KOKKOS_LAMBDA(int slot) {
+    Kokkos::parallel_for("diff_gradients_adj", DiffHostRange(0, n_act), [=](int slot) {
         const int i = act_idx[slot];
         if(P[i].Type != 0 || P[i].Mass <= 0.0 || CellP[i].Density <= 0.0) {return;}
 
@@ -2620,7 +2624,7 @@ static void execute_corridor_adjoint_kernels(const nlr_external_csr *csr, DiffCo
 
     /* EOS adjoint: Pressure_i = (gamma - 1) * Density_i * InternalEnergyPred_i */
     const double gm1 = gamma - 1.0;
-    Kokkos::parallel_for("diff_eos_adj", n_act, KOKKOS_LAMBDA(int slot) {
+    Kokkos::parallel_for("diff_eos_adj", DiffHostRange(0, n_act), [=](int slot) {
         const int i = act_idx[slot];
         if(P[i].Type != 0 || P[i].Mass <= 0.0) {return;}
         const double pb = p_p_b[i];
@@ -2636,7 +2640,7 @@ static void execute_corridor_adjoint_kernels(const nlr_external_csr *csr, DiffCo
      *   (c) NV_T_i = E_i^{-1}, E_i = sum_{j: 0 < r < h_i} W(r_ij, h_i) dp dp^T
      *   (d) DrkernNgbFactor_i = 1 / (1 + (h_i / (d * N_sum)) * sum dW/dh)
      *   (e) Implicit Function Theorem (IFT) adjoint of KernelRadius h_i */
-    Kokkos::parallel_for("diff_density_adj", n_act, KOKKOS_LAMBDA(int slot) {
+    Kokkos::parallel_for("diff_density_adj", DiffHostRange(0, n_act), [=](int slot) {
         const int i = act_idx[slot];
         if(P[i].Type != 0 || P[i].Mass <= 0.0 || CellP[i].Density <= 0.0) {return;}
 
@@ -3536,6 +3540,13 @@ void gizmo_diff_init_and_capture_ic(void)
     {
         if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: ComovingIntegrationOn != 0 is unsupported.\n");}
         endrun(88401);
+    }
+    long long not_gas = NumPart - N_gas;
+    MPI_Allreduce(MPI_IN_PLACE, &not_gas, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(not_gas != 0)
+    {
+        if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: the run has %lld particles that are not gas; the checkpoints hold gas only.\n", not_gas);}
+        endrun(88404);
     }
     DiffInitialized = true;
     DiffReplaying = false;
