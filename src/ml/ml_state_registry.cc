@@ -99,7 +99,7 @@ constexpr Field catalogue[] = {
     C_FIELD(DtInternalEnergy, "energy per mass per time", Pending, Intensive, "hydro source interval"),
     C_FIELD(VelPred, "native velocity", Predicted, Intensive, "prediction time"),
     C_FIELD(HydroAccel, "acceleration", Rebuildable, Intensive, "last hydro force evaluation"),
-    C_FIELD(MaxSignalVel, "velocity", Clock, Intensive, "retained signal speed after hydro or active feedback"),
+    C_FIELD(MaxSignalVel, "velocity", Clock, Intensive, "retained from the last native signal-speed update"),
     C_FIELD(ConditionNumber, "dimensionless", Rebuildable, Intensive, "density evaluation"),
     C_FIELD(FaceClosureError, "native closure measure", Rebuildable, Intensive, "last hydro force evaluation"),
     C_FIELD(NV_T, "native moment matrix", Rebuildable, Intensive, "density evaluation"),
