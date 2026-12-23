@@ -262,6 +262,38 @@ void bvh_walk_tiles(const double pos_i[3], double h_i, double j_radius_scale,
     }
 }
 
+/* Descend a binary tile BVH `depth` levels for slice `slice_idx in [0, 1 << depth)` so that
+ * visiting slices 0..(1 << depth)-1 reproduces the exact LIFO DFS visit order of
+ * bvh_walk_tiles_team_lds (which pushes left then right -> visits right before left):
+ * bit=0 descends right, bit=1 descends left. A leaf reached above `depth` is assigned
+ * exclusively to the first slice covering it (`(slice_idx & ((1 << (d + 1)) - 1)) == 0`),
+ * and any non-overlapping ancestor returns -1 immediately. */
+KOKKOS_INLINE_FUNCTION
+int bvh_subtree_root_for_slice(const double pos_i[3], double h_i, double j_radius_scale,
+                               int search_mode,
+                               const tile_bvh_node_t *bvh, int bvh_root,
+                               const struct particle_data *P_gpu, unsigned int supply_mask,
+                               const struct sfc_walk_frame &frame,
+                               int depth, int slice_idx)
+{
+    if(bvh_root < 0) {return -1;}
+    int node_idx = bvh_root;
+    for(int d = depth - 1; d >= 0; --d) {
+        const tile_bvh_node_t *node = &bvh[node_idx];
+        const double search_r = bvh_node_search_r(node, h_i, j_radius_scale, search_mode, P_gpu, supply_mask);
+        if(!sfc_box_may_reach(node->lo, node->hi, node->u_min, node->u_max, node->rho, frame, pos_i, search_r)) {
+            return -1;
+        }
+        if(node->left < 0) {
+            const int low_mask = (1 << (d + 1)) - 1;
+            return ((slice_idx & low_mask) == 0) ? node_idx : -1;
+        }
+        const int go_left = (slice_idx >> d) & 1;
+        node_idx = go_left ? node->left : node->right;
+    }
+    return node_idx;
+}
+
 /* Team-row BVH traversal using a per-row LDS stack with zero private-memory stack array.
  * Lane 0 of the row is the SOLE reader and writer of row_stack[0..TILE_BVH_STACK_SIZE-1],
  * broadcasting each popped node_idx across the row's vlen lanes via a row-scoped hardware

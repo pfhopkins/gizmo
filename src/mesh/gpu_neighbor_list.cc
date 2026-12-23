@@ -6344,16 +6344,27 @@ int sidx_search_segment_team(const Member &team, const struct SidxSegmentView &s
 
 template <class Member>
 KOKKOS_INLINE_FUNCTION
+int sidx_search_segment_root_team_lds(const Member &team, const struct SidxSegmentView &seg, int root,
+                                      const double pos[3], double h,
+                                      double j_radius_scale, int search_mode, int *store, int capacity,
+                                      int *row_stack, int vlen, size_t out_stride = 1)
+{
+    if(root < 0) return 0;
+    TileCandidateStoreTeam<Member> visit{team, seg.rows, pos, h, h * h, j_radius_scale, seg.tiles, seg.pool, search_mode,
+                                         seg.frame, store, capacity, 0, out_stride, vlen};
+    bvh_walk_tiles_team_lds(pos, h, j_radius_scale, search_mode, seg.bvh, root, nullptr, (1u << 6) - 1u,
+                            visit, seg.frame, row_stack, vlen);
+    return visit.count;
+}
+
+template <class Member>
+KOKKOS_INLINE_FUNCTION
 int sidx_search_segment_team_lds(const Member &team, const struct SidxSegmentView &seg, const double pos[3], double h,
                                  double j_radius_scale, int search_mode, int *store, int capacity,
                                  int *row_stack, int vlen, size_t out_stride = 1)
 {
-    if(seg.root < 0) return 0;
-    TileCandidateStoreTeam<Member> visit{team, seg.rows, pos, h, h * h, j_radius_scale, seg.tiles, seg.pool, search_mode,
-                                         seg.frame, store, capacity, 0, out_stride, vlen};
-    bvh_walk_tiles_team_lds(pos, h, j_radius_scale, search_mode, seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
-                            visit, seg.frame, row_stack, vlen);
-    return visit.count;
+    return sidx_search_segment_root_team_lds(team, seg, seg.root, pos, h, j_radius_scale, search_mode,
+                                             store, capacity, row_stack, vlen, out_stride);
 }
 
 /* sidx_search_segments with a row of lanes per query: the owned segment, then the ghost segment, as the one-lane form. */
@@ -6462,6 +6473,7 @@ struct NglBuildScratchPool {
     size_t         ovf_rows_cap    = 0;
     int           *ovf_cnt         = nullptr; /* 4 ints; [0..1] ping-pong overflow counters (default stream only) */
     int            ovf_slot        = 0;
+    void          *slice_buf       = nullptr; /* single <=64 KiB alloc: int64_t offsets[4097] + int counts[4096] */
     std::vector<int> drift_behind_host;
     int    *active_gas        = nullptr;
     size_t  active_gas_cap    = 0;
@@ -6472,6 +6484,7 @@ struct NglBuildScratchPool {
     int     drift_host_in_use = 0;
     int     trim_in_use       = 0;
     int     status_in_use     = 0;
+    int     slice_in_use      = 0;
     int     acquiring         = 0;
     int     closed            = 0;
 };
@@ -6528,6 +6541,35 @@ static void ngl_scratch_pool_free_status_unfenced(void)
 }
 
 static constexpr size_t NGL_OVF_POOL_MAX_ACTIVE = 4194304ULL; /* 16 MiB cap */
+static constexpr int    NGL_SLICE_MAX_TOTAL     = 4096;
+
+static void ngl_scratch_pool_free_slice_unfenced(void)
+{
+    if(g_ngl_scratch_pool.slice_buf) {gizmo_gpu_free_device_unfenced(g_ngl_scratch_pool.slice_buf); g_ngl_scratch_pool.slice_buf = nullptr;}
+}
+
+static bool ngl_scratch_pool_ensure_slice(int **counts_out, int64_t **offsets_out)
+{
+    if(g_ngl_scratch_pool.closed || g_ngl_scratch_pool.slice_in_use || gizmo_gpu_default_space_is_host()) {return false;}
+    constexpr size_t kOffsetsBytes = (size_t)(NGL_SLICE_MAX_TOTAL + 1) * sizeof(int64_t);
+    constexpr size_t kCountsBytes  = (size_t)NGL_SLICE_MAX_TOTAL * sizeof(int);
+    constexpr size_t kTotalBytes   = kOffsetsBytes + kCountsBytes; /* 49,160 B <= single 64 KiB pool class */
+    constexpr size_t kBudgetBytes  = (kTotalBytes + 65535ULL) & ~65535ULL;
+    if(!g_ngl_scratch_pool.slice_buf) {
+        struct AcqGuard {
+            int &f;
+            explicit AcqGuard(int &flag) : f(flag) {f = 1;}
+            ~AcqGuard() {f = 0;}
+        } acq(g_ngl_scratch_pool.acquiring);
+        if(!gizmo_device_has_room(kBudgetBytes, 0.25)) {return false;}
+        g_ngl_scratch_pool.slice_buf = gizmo_gpu_alloc_device(kTotalBytes, "ngl_slice_buf");
+        if(!g_ngl_scratch_pool.slice_buf) {return false;}
+    }
+    int64_t *off_ptr = static_cast<int64_t *>(g_ngl_scratch_pool.slice_buf);
+    *offsets_out = off_ptr;
+    *counts_out  = reinterpret_cast<int *>(off_ptr + (NGL_SLICE_MAX_TOTAL + 1));
+    return true;
+}
 
 static void ngl_scratch_pool_free_ovf_unfenced(void)
 {
@@ -6630,6 +6672,7 @@ static void ngl_scratch_pool_free_unfenced(void)
     ngl_scratch_pool_free_trim_unfenced();
     ngl_scratch_pool_free_status_unfenced();
     ngl_scratch_pool_free_ovf_unfenced();
+    ngl_scratch_pool_free_slice_unfenced();
 }
 
 static bool ngl_scratch_pool_ensure_query(size_t na, double **radii_out, double **src_pos_out)
@@ -7122,8 +7165,10 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
                               && (g_ngl_scratch_pool.ngl_status_d || g_ngl_scratch_pool.ngl_status_pin);
     const bool trim_ovf_dev    = !g_ngl_scratch_pool.acquiring
                               && (g_ngl_scratch_pool.ovf_rows || g_ngl_scratch_pool.ovf_cnt);
+    const bool trim_slice_dev  = !g_ngl_scratch_pool.acquiring && !g_ngl_scratch_pool.slice_in_use
+                              && (g_ngl_scratch_pool.slice_buf != nullptr);
     const bool trim_active_gas = !g_ngl_scratch_pool.active_gas_in_use && g_ngl_scratch_pool.active_gas;
-    const bool any_dev = (trim_scratch || trim_query || trim_drift_dev || trim_trim_dev || trim_status_dev || trim_ovf_dev || trim_active_gas);
+    const bool any_dev = (trim_scratch || trim_query || trim_drift_dev || trim_trim_dev || trim_status_dev || trim_ovf_dev || trim_slice_dev || trim_active_gas);
     if(!any_dev && !trim_drift_host) {return trimmed;}
     if(any_dev) {
         try {
@@ -7139,6 +7184,7 @@ extern "C" int gpu_ngb_build_scratch_trim_if_idle(void)
         if(trim_trim_dev)   {ngl_scratch_pool_free_trim_unfenced();}
         if(trim_status_dev) {ngl_scratch_pool_free_status_unfenced();}
         if(trim_ovf_dev)    {ngl_scratch_pool_free_ovf_unfenced();}
+        if(trim_slice_dev)  {ngl_scratch_pool_free_slice_unfenced();}
         return 1;
     }
     if(trim_drift_host) {std::vector<int>().swap(g_ngl_scratch_pool.drift_behind_host);}
@@ -8124,6 +8170,256 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
         }
     } else {
+    const Kokkos::DefaultExecutionSpace slice_exec;
+    bool slice_done = false;
+    {
+        const bool has_own_seg   = (own_view.ntiles > 0 && own_view.root >= 0);
+        const bool has_ghost_seg = (ghost_view.ntiles > 0 && ghost_view.root >= 0);
+        const int enabled_tiles  = (has_own_seg ? own_view.ntiles : 0)
+                                 + ((has_ghost_seg && !pending.ghost_pending) ? ghost_view.ntiles : 0);
+        const bool want_slice_mode = !gizmo_gpu_default_space_is_host()
+            && max_pairs < 0 && fit_sources == nullptr
+            && d_radii != nullptr && d_source_pos != nullptr
+            && num_active >= 1 && num_active <= 64
+            && enabled_tiles >= 64;
+        if(want_slice_mode) {
+            auto max_seg_depth = [](int ntiles) {
+                int d = 0;
+                while((1 << (d + 1)) <= ntiles && d < 10) {++d;}
+                return d;
+            };
+            const int own_max_d   = has_own_seg   ? max_seg_depth(own_view.ntiles)   : 0;
+            /* Never descend into an async pending ghost BVH (host max_ntiles may exceed actual device ntiles):
+             * walk it unsliced from root 0 (ghost_d = 0 -> 1 slice) while slicing own_view across CUs. */
+            const int ghost_max_d = (has_ghost_seg && !pending.ghost_pending) ? max_seg_depth(ghost_view.ntiles) : 0;
+            int own_d   = has_own_seg   ? (own_max_d < 3 ? own_max_d : 3)     : 0;
+            int ghost_d = (has_ghost_seg && !pending.ghost_pending) ? (ghost_max_d < 3 ? ghost_max_d : 3) : 0;
+            auto seg_slices = [&](bool en, int d) { return en ? (1 << d) : 0; };
+            while(num_active * (seg_slices(has_own_seg, own_d) + seg_slices(has_ghost_seg, ghost_d)) < 2048) {
+                const bool can_own   = has_own_seg   && (own_d < own_max_d)
+                    && (num_active * ((1 << (own_d + 1)) + seg_slices(has_ghost_seg, ghost_d)) <= NGL_SLICE_MAX_TOTAL);
+                const bool can_ghost = has_ghost_seg && (ghost_d < ghost_max_d)
+                    && (num_active * (seg_slices(has_own_seg, own_d) + (1 << (ghost_d + 1))) <= NGL_SLICE_MAX_TOTAL);
+                if(!can_own && !can_ghost) {break;}
+                if(can_own && (!can_ghost || (own_view.ntiles >> own_d) >= (ghost_view.ntiles >> ghost_d))) {
+                    ++own_d;
+                } else {
+                    ++ghost_d;
+                }
+            }
+            const int own_S = seg_slices(has_own_seg, own_d);
+            const int ghost_S = seg_slices(has_ghost_seg, ghost_d);
+            const int slices_per_row = own_S + ghost_S;
+            const int total_slices = num_active * slices_per_row;
+            const int vlen = ngl_walk_lanes_per_query(num_active);
+            int *d_sc = nullptr;
+            int64_t *d_so = nullptr;
+            if((own_d >= 1 || ghost_d >= 1) && slices_per_row >= 2
+               && total_slices > 0 && total_slices <= NGL_SLICE_MAX_TOTAL && vlen >= 8
+               && ngl_scratch_pool_ensure_slice(&d_sc, &d_so)) {
+                NglPoolBorrowGuard slice_guard(g_ngl_scratch_pool.slice_in_use);
+                slice_guard.engage();
+                const int smode = search_mode;
+                const double sr_fac = search_radius_factor;
+                const double j_rad_scale = j_kernel_radius_scale;
+                const double *radii = d_radii;
+                const double *src_pos = d_source_pos;
+                const struct SidxSegmentView own_walk = own_view, ghost_walk = ghost_view;
+                using NglScratchI = Kokkos::View<int *, Kokkos::DefaultExecutionSpace::scratch_memory_space,
+                                                 Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                const size_t per_row_sh = NglScratchI::shmem_size(TILE_BVH_STACK_SIZE);
+                const auto slice_count_fn = KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                    const int idx = team.league_rank();
+                    const int aa = idx / slices_per_row;
+                    const int rem = idx - aa * slices_per_row;
+                    const bool is_ghost = (rem >= own_S);
+                    const int s = is_ghost ? (rem - own_S) : rem;
+                    const int s_depth = is_ghost ? ghost_d : own_d;
+                    const struct SidxSegmentView &seg = is_ghost ? ghost_walk : own_walk;
+                    const double h_i = radii[aa] * sr_fac;
+                    const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+                    const int root = bvh_subtree_root_for_slice(pos_i, h_i, j_rad_scale, smode,
+                                                                seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
+                                                                seg.frame, s_depth, s);
+                    NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
+                    const int cnt = (root >= 0)
+                        ? sidx_search_segment_root_team_lds(team, seg, root, pos_i, h_i, j_rad_scale, smode,
+                                                            nullptr, 0, row_stack.data(), vlen, 1)
+                        : 0;
+                    Kokkos::single(Kokkos::PerThread(team), [&]() {d_sc[idx] = cnt;});
+                };
+                const auto make_slice_fill = [&](int *neighbors_ptr) {
+                    return KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                        const int idx = team.league_rank();
+                        const int sc = d_sc[idx];
+                        if(sc <= 0) {return;}
+                        const int64_t dst = d_so[idx];
+                        const int aa = idx / slices_per_row;
+                        const int rem = idx - aa * slices_per_row;
+                        const bool is_ghost = (rem >= own_S);
+                        const int s = is_ghost ? (rem - own_S) : rem;
+                        const int s_depth = is_ghost ? ghost_d : own_d;
+                        const struct SidxSegmentView &seg = is_ghost ? ghost_walk : own_walk;
+                        const double h_i = radii[aa] * sr_fac;
+                        const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+                        const int root = bvh_subtree_root_for_slice(pos_i, h_i, j_rad_scale, smode,
+                                                                    seg.bvh, seg.root, nullptr, (1u << 6) - 1u,
+                                                                    seg.frame, s_depth, s);
+                        if(root < 0) {return;}
+                        NglScratchI row_stack(team.thread_scratch(0), TILE_BVH_STACK_SIZE);
+                        (void)sidx_search_segment_root_team_lds(team, seg, root, pos_i, h_i, j_rad_scale, smode,
+                                                                &neighbors_ptr[dst], sc, row_stack.data(), vlen, 1);
+                    };
+                };
+                static int s_ngb_slice_rows_max[7] = {-1, -1, -1, -1, -1, -1, -1};
+                int vslot = 0;
+                for(int w = vlen; w > 1 && vslot < 6; w >>= 1) {++vslot;}
+                int rows_max = s_ngb_slice_rows_max[vslot];
+                if(rows_max < 0) {
+                    const int cmax = gizmo_gpu_team_size_max_rows(slice_count_fn, vlen, per_row_sh);
+                    const int fmax = (cmax >= 1) ? gizmo_gpu_team_size_max_rows(make_slice_fill(nullptr), vlen, per_row_sh) : 0;
+                    rows_max = (cmax < fmax) ? cmax : fmax;
+                    if(rows_max > 0) {s_ngb_slice_rows_max[vslot] = rows_max;}
+                }
+                if(rows_max >= 1) {
+                    Kokkos::TeamPolicy<> cpol(slice_exec, total_slices, 1, vlen);
+                    cpol.set_scratch_size(0, Kokkos::PerThread(per_row_sh));
+                    Kokkos::parallel_for("ngb_slice_count", cpol, slice_count_fn);
+                    if(gizmo_gpu_check_launch_error("ngb_slice_count", num_active) != 0) {
+                        slice_guard.release();
+                        ngl_leave_csr_empty(gnl, num_active);
+                        cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+                        return;
+                    }
+
+                    using NglScratchI64 = Kokkos::View<int64_t *, Kokkos::DefaultExecutionSpace::scratch_memory_space,
+                                                       Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                    int64_t *offsets = gnl->offsets;
+                    const int n_rows = num_active;
+                    constexpr int kScanTeam = 256;
+                    Kokkos::TeamPolicy<> spol(slice_exec, 1, kScanTeam, 1);
+                    spol.set_scratch_size(0, Kokkos::PerTeam(NglScratchI64::shmem_size(kScanTeam)));
+                    Kokkos::parallel_for("ngb_slice_scan", spol,
+                        KOKKOS_LAMBDA(const Kokkos::TeamPolicy<>::member_type &team) {
+                            const int tid = team.team_rank();
+                            const int tsize = team.team_size();
+                            NglScratchI64 s_blk(team.team_scratch(0), tsize);
+                            const int chunk = (total_slices + tsize - 1) / tsize;
+                            const int lo = tid * chunk;
+                            const int hi = (lo + chunk < total_slices) ? (lo + chunk) : total_slices;
+                            int64_t my_sum = 0;
+                            for(int k = lo; k < hi; ++k) {my_sum += (int64_t)d_sc[k];}
+                            s_blk(tid) = my_sum;
+                            team.team_barrier();
+                            int64_t grand = 0;
+                            Kokkos::parallel_scan(Kokkos::TeamThreadRange(team, tsize),
+                                [&](int i, int64_t &upd, bool final) {
+                                    const int64_t v = s_blk(i);
+                                    if(final) {s_blk(i) = upd;}
+                                    upd += v;
+                                }, grand);
+                            team.team_barrier();
+                            int64_t cur = s_blk(tid);
+                            for(int k = lo; k < hi; ++k) {
+                                d_so[k] = cur;
+                                cur += (int64_t)d_sc[k];
+                            }
+                            if(tid == 0) {
+                                offsets[n_rows] = grand;
+                            }
+                            team.team_barrier();
+                            for(int aa = tid; aa < n_rows; aa += tsize) {
+                                offsets[aa] = d_so[aa * slices_per_row];
+                            }
+                        });
+
+                    if(pending.has_pending()) {pending.stage_readbacks(slice_exec);}
+                    OTH_CONTROL_SITE(NglBuildFence);
+                    slice_exec.fence("ngb_slice_counts");
+                    if(gizmo_gpu_check_last_error("ngb_slice_count", num_active) != 0) {
+                        slice_guard.release();
+                        ngl_leave_csr_empty(gnl, num_active);
+                        cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+                        return;
+                    }
+                    if(pending.has_pending()) {
+                        const int drc = pending.drain_and_verify(slice_exec, /*already_fenced=*/true);
+                        if(drc == 2) {
+                            slice_guard.release();
+                            ngl_stop_empty(gnl, num_active, 7743, __LINE__,
+                                "gpu_ngb_list_build (caller '%s'): %ld of %d queries named by "
+                                "particle index are not at the time of the search, so they have no position the rest of the step "
+                                "agrees on; neighbour list left empty", caller_label ? caller_label : "?",
+                                pending.queries_bad_out, num_active);
+                            return;
+                        }
+                        if(drc != 0) {slice_guard.release(); ngl_leave_csr_empty(gnl, num_active); return;}
+                    }
+                    const int64_t total = gnl->offsets[num_active];
+                    if(total < 0 || (uint64_t)total > (uint64_t)(SIZE_MAX / sizeof(int))) {
+                        fprintf(stderr,
+                            "[NGL FATAL rank=%d] CSR total_pairs implausible (slice): caller=%s num_active=%d "
+                            "total_pairs=%lld  search_radius_factor=%g j_kernel_radius_scale=%g\n",
+                            ThisTask, caller_label ? caller_label : "?", num_active, (long long)total,
+                            search_radius_factor, j_kernel_radius_scale);
+                        fflush(stderr);
+                        endrun(915100);
+                    }
+                    const int64_t required_pairs = total > 0 ? total : 1;
+                    if(!gnl->neighbors || gnl->pair_capacity < required_pairs) {
+                        if(gnl->neighbors) {ngl_ngb_pool_release(gnl->neighbors, true); gnl->neighbors = nullptr;}
+                        const size_t row_bytes = gpu_ngb_list_storage_bytes(*gnl);
+                        const int64_t retain_pairs = row_bytes < NGL_CSR_RETAIN_CAP
+                            ? (int64_t)((NGL_CSR_RETAIN_CAP - row_bytes) / sizeof(int)) : 0;
+                        int64_t capacity = (recycle_csr && required_pairs < retain_pairs)
+                            ? std::min(retain_pairs, required_pairs + required_pairs / 4) : required_pairs;
+                        size_t neighbors_bytes = (size_t)capacity * sizeof(int);
+                        gnl->neighbors = (int *)(recycle_csr ? ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors")
+                                                             : ngl_ngb_pool_acquire(neighbors_bytes, "ngl_pairs_neighbors"));
+                        if(!gnl->neighbors && capacity != required_pairs) {
+                            capacity = required_pairs;
+                            neighbors_bytes = (size_t)capacity * sizeof(int);
+                            gnl->neighbors = (int *)(recycle_csr ? ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors_exact")
+                                                                 : ngl_ngb_pool_acquire(neighbors_bytes, "ngl_pairs_neighbors_exact"));
+                        }
+                        if(!gnl->neighbors) {
+                            (void)gpu_ngb_build_scratch_trim_if_idle();
+                            capacity = required_pairs;
+                            neighbors_bytes = (size_t)capacity * sizeof(int);
+                            gnl->neighbors = (int *)(recycle_csr ? ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors_reclaim")
+                                                                 : ngl_ngb_pool_acquire(neighbors_bytes, "ngl_pairs_neighbors_reclaim"));
+                        }
+                        gnl->pair_capacity = (recycle_csr && gnl->neighbors) ? capacity : 0;
+                    }
+                    if(!gnl->neighbors) {
+                        /* Fall through to the full path, which can release the query lease and retry. */
+                        gnl->total_pairs = 0;
+                        slice_guard.release();
+                    } else {
+                        gnl->total_pairs = total;
+                        if(total > 0) {
+                            Kokkos::TeamPolicy<> fpol(slice_exec, total_slices, 1, vlen);
+                            fpol.set_scratch_size(0, Kokkos::PerThread(per_row_sh));
+                            Kokkos::parallel_for("ngb_slice_fill", fpol, make_slice_fill(gnl->neighbors));
+                            OTH_CONTROL_SITE(NglBuildFence);
+                            slice_exec.fence("ngb_slice_fill");
+                            if(gizmo_gpu_check_last_error("ngb_slice_fill", num_active) != 0) {
+                                slice_guard.release();
+                                ngl_leave_csr_empty(gnl, num_active);
+                                cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+                                return;
+                            }
+                        }
+                        slice_guard.release();
+                        slice_done = true;
+                    }
+                } else {
+                    slice_guard.release();
+                }
+            }
+        }
+    }
+    if(!slice_done) {
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i
      * gas-per-rank), wrapping to negative int → ~UINT64_MAX after promotion to size_t. */
     int *d_scratch = nullptr;
@@ -8934,6 +9230,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
     }
 
     scratch_lease.release();
+    } /* if(!slice_done) */
     }
 
 
@@ -12107,6 +12404,39 @@ static void gx_recv_visit_direct_accept(int env_idx, int j, const struct gx_expo
     }
 }
 
+enum class GxRecvNodeAction : int { Skip = 0, Open = 1, BreakTopLevel = 2, Malformed = 3 };
+
+/* SSOT internal-node classification & overlap test shared by gx_recv_walk_subtree_direct
+ * and the 2-level team-parallel octree fanout kernel. */
+KOKKOS_INLINE_FUNCTION
+static GxRecvNodeAction gx_recv_eval_internal_node(int no, const struct gx_export_envelope_t &e,
+                                                   const GxDeviceTreeView &tree, unsigned int supply_mask,
+                                                   int n_local_nodes, double j_reach_scale,
+                                                   const GxRecvLazySoa &lazy,
+                                                   integertime &last_node_ti, double &last_dt_widen,
+                                                   int &sibling_out, int &child_out)
+{
+    const int kn = no - tree.node_base;
+    if(kn < 0 || kn >= n_local_nodes) {return GxRecvNodeAction::Malformed;}
+    const unsigned int bits = tree.node_bitflags[kn];
+    if(bits & (1u << BITFLAG_TOPLEVEL)) {return GxRecvNodeAction::BreakTopLevel;}
+    sibling_out = tree.node_sibling[kn];
+    if(supply_mask && tree.type_mask_trusted && !(NODE_TYPE_PRESENCE(bits) & supply_mask)) {
+        return GxRecvNodeAction::Skip;
+    }
+    const GxRecvNodeBounds bounds = lazy.np_soa.get_cached(kn, last_node_ti, last_dt_widen);
+    if(bounds.hmax < 0) {return GxRecvNodeAction::Malformed;}
+    const double node_h = (double)bounds.hmax * j_reach_scale;
+    const double reach = (node_h > e.h) ? node_h : e.h;
+    const double hw = 0.5 * (double)bounds.len;
+    const Vec3<MyFloat> &center = tree.node_center[kn];
+    child_out = tree.node_nextnode[kn];
+    const bool foreign_child = child_out >= tree.foreign_base && child_out < tree.pseudo_start;
+    const int do_open = gx_extended_overlap_wrap_and_test((double)center[0] - e.pos[0],
+                           (double)center[1] - e.pos[1], (double)center[2] - e.pos[2], hw, hw, hw, reach);
+    return (do_open && !foreign_child) ? GxRecvNodeAction::Open : GxRecvNodeAction::Skip;
+}
+
 /* Bounded subtree DFS walker for single-pass direct-accept receiver discovery (OTH-06).
  * Walks from tree.node_nextnode[parent_no - node_base] until `no < 0`, `no == stop_no`, or a
  * BITFLAG_TOPLEVEL marker (`stop_no == -2` for top-level start nodes). Mirrors gx_recv_walk_symmetric
@@ -12137,32 +12467,21 @@ static void gx_recv_walk_subtree_direct(int env_idx, int parent_no, int stop_no,
             no = tree.nextnode_aux[tree.particle_slots + (no - tree.pseudo_start)];
             continue;
         }
-        const int kn = no - tree.node_base;
-        if(kn < 0 || kn >= n_local_nodes) {
+        int sibling = -1, child = -1;
+        const GxRecvNodeAction act = gx_recv_eval_internal_node(no, e, tree, supply_mask, n_local_nodes,
+                                                                j_reach_scale, lazy, last_node_ti, last_dt_widen,
+                                                                sibling, child);
+        if(act == GxRecvNodeAction::Malformed) {
             Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
             return;
         }
-        const unsigned int bits = tree.node_bitflags[kn];
-        if(bits & (1u << BITFLAG_TOPLEVEL)) {break;}
-        const int sibling = tree.node_sibling[kn];
-        if(supply_mask && tree.type_mask_trusted && !(NODE_TYPE_PRESENCE(bits) & supply_mask)) {
-            no = sibling;
-            continue;
+        if(act == GxRecvNodeAction::BreakTopLevel) {
+            /* Inside a fanout sub-walk (stop_no != -2), hitting BITFLAG_TOPLEVEL before stop_no
+             * would terminate only this work item instead of the whole start walk: flag malformed. */
+            if(stop_no != -2) {Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);}
+            break;
         }
-        const GxRecvNodeBounds bounds = lazy.np_soa.get_cached(kn, last_node_ti, last_dt_widen);
-        if(bounds.hmax < 0) {
-            Kokkos::atomic_store(&fast_status[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
-            return;
-        }
-        const double node_h = (double)bounds.hmax * j_reach_scale;
-        const double reach = (node_h > e.h) ? node_h : e.h;
-        const double hw = 0.5 * (double)bounds.len;
-        const Vec3<MyFloat> &center = tree.node_center[kn];
-        const int child = tree.node_nextnode[kn];
-        const bool foreign_child = child >= tree.foreign_base && child < tree.pseudo_start;
-        const int do_open = gx_extended_overlap_wrap_and_test((double)center[0] - e.pos[0],
-                               (double)center[1] - e.pos[1], (double)center[2] - e.pos[2], hw, hw, hw, reach);
-        no = (do_open && !foreign_child) ? child : sibling;
+        no = (act == GxRecvNodeAction::Open) ? child : sibling;
     }
 }
 
@@ -12661,6 +12980,174 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                 dedup.behind_uniq_cnt = flags_d + 4;
             }
 
+            bool dfs_fanout_launched = false;
+            if(!gizmo_gpu_default_space_is_host() && nb <= 256) {
+                using ExecSpace = Kokkos::DefaultExecutionSpace;
+                using ScratchI = Kokkos::View<int *, ExecSpace::scratch_memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                using TeamMember = Kokkos::TeamPolicy<ExecSpace>::member_type;
+                constexpr int kRecvFanoutLdsInts = 213; /* 8+8 lvl1 + 64+64 work + 64 leaf + 5 meta */
+                const size_t fanout_sh = ScratchI::shmem_size(kRecvFanoutLdsInts);
+                const auto dfs_team_fn = KOKKOS_LAMBDA(const TeamMember &team) {
+                    const int idx = team.league_rank();
+                    const int b = idx / NODELISTLENGTH;
+                    const int k = idx - b * NODELISTLENGTH;
+                    const struct gx_export_envelope_t &e = env_v[b];
+                    if(k >= e.n_nodes) {return;}
+                    ScratchI s_buf(team.team_scratch(0), kRecvFanoutLdsInts);
+                    int *lvl1_node = s_buf.data();
+                    int *lvl1_stop = lvl1_node + 8;
+                    int *work_node = lvl1_stop + 8;
+                    int *work_stop = work_node + 64;
+                    int *leaf_p    = work_stop + 64;
+                    int *meta      = leaf_p + 64; /* [0]=valid, [1]=part_ok, [2]=n_leaf, [3]=n_work, [4]=peer */
+
+                    /* Strictly side-effect-free 2-level partition on lane 0: any capacity miss
+                     * (including >64 multi-particle bucket leaves) or inner BITFLAG_TOPLEVEL
+                     * aborts cleanly BEFORE any emission and replays once via scalar walk. */
+                    Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                        meta[0] = 0; meta[1] = 1; meta[2] = 0; meta[3] = 0; meta[4] = -1;
+                        for(int prev = 0; prev < k; ++prev) {
+                            if(gx_classify_start_node(e.nodes[prev], tree_view) == GxStartNode::EndOfList) {return;}
+                        }
+                        const int start = e.nodes[k];
+                        const GxStartNode cls = gx_classify_start_node(start, tree_view);
+                        if(cls == GxStartNode::EndOfList || cls == GxStartNode::Skip) {return;}
+                        if(cls == GxStartNode::Malformed || start - tree_view.node_base >= n_local_nodes) {
+                            Kokkos::atomic_store(&fs[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+                            return;
+                        }
+                        meta[0] = 1;
+                        meta[4] = gx_recv_envelope_peer(env_displs_v, n_tasks, b);
+                        integertime last_node_ti = lazy_prov.ti_now;
+                        double last_dt_widen = 0.0;
+                        int n_lvl1 = 0, n_work = 0, n_leaf = 0;
+                        int part_ok = 1;
+                        int no = tree_view.node_nextnode[start - tree_view.node_base];
+                        while(no >= 0) {
+                            if(no < tree_view.particle_slots) {
+                                if(no < tree_view.local_particle_slots) {
+                                    if(n_leaf < 64) {leaf_p[n_leaf++] = no;}
+                                    else {part_ok = 0; break;}
+                                }
+                                no = tree_view.nextnode_aux[no];
+                                continue;
+                            }
+                            if(no >= tree_view.pseudo_start && no - tree_view.pseudo_start < n_topleaves) {
+                                no = tree_view.nextnode_aux[tree_view.particle_slots + (no - tree_view.pseudo_start)];
+                                continue;
+                            }
+                            int sibling = -1, child = -1;
+                            const GxRecvNodeAction act = gx_recv_eval_internal_node(no, e, tree_view, supply_mask,
+                                                                                    n_local_nodes, j_reach_scale, lazy_prov,
+                                                                                    last_node_ti, last_dt_widen, sibling, child);
+                            if(act == GxRecvNodeAction::Malformed) {
+                                Kokkos::atomic_store(&fs[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+                                meta[0] = 0;
+                                return;
+                            }
+                            if(act == GxRecvNodeAction::BreakTopLevel) {break;}
+                            if(act == GxRecvNodeAction::Open) {
+                                if(n_lvl1 < 8) {lvl1_node[n_lvl1] = no; lvl1_stop[n_lvl1] = sibling; ++n_lvl1;}
+                                else {part_ok = 0; break;}
+                            }
+                            no = sibling;
+                        }
+                        for(int m = 0; m < n_lvl1 && part_ok; ++m) {
+                            int cno = tree_view.node_nextnode[lvl1_node[m] - tree_view.node_base];
+                            const int cstop = lvl1_stop[m];
+                            while(cno >= 0 && cno != cstop) {
+                                if(cno < tree_view.particle_slots) {
+                                    if(cno < tree_view.local_particle_slots) {
+                                        if(n_leaf < 64) {leaf_p[n_leaf++] = cno;}
+                                        else {part_ok = 0; break;}
+                                    }
+                                    cno = tree_view.nextnode_aux[cno];
+                                    continue;
+                                }
+                                if(cno >= tree_view.pseudo_start && cno - tree_view.pseudo_start < n_topleaves) {
+                                    cno = tree_view.nextnode_aux[tree_view.particle_slots + (cno - tree_view.pseudo_start)];
+                                    continue;
+                                }
+                                int sibling = -1, child = -1;
+                                const GxRecvNodeAction act = gx_recv_eval_internal_node(cno, e, tree_view, supply_mask,
+                                                                                        n_local_nodes, j_reach_scale, lazy_prov,
+                                                                                        last_node_ti, last_dt_widen, sibling, child);
+                                if(act == GxRecvNodeAction::Malformed) {
+                                    Kokkos::atomic_store(&fs[0], (uint64_t)GX_WALK_ANOMALY_MALFORMED_TREE);
+                                    meta[0] = 0;
+                                    return;
+                                }
+                                if(act == GxRecvNodeAction::BreakTopLevel) {
+                                    /* Inner TOPLEVEL before declared sibling would end scalar walk early: replay scalar. */
+                                    part_ok = 0;
+                                    break;
+                                }
+                                if(act == GxRecvNodeAction::Open) {
+                                    if(n_work < 64) {work_node[n_work] = cno; work_stop[n_work] = sibling; ++n_work;}
+                                    else {part_ok = 0; break;}
+                                }
+                                cno = sibling;
+                            }
+                        }
+                        meta[1] = part_ok;
+                        meta[2] = n_leaf;
+                        meta[3] = n_work;
+                    });
+                    team.team_barrier();
+                    if(!meta[0]) {return;}
+                    const int peer = meta[4];
+                    if(!meta[1]) {
+                        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+                            gx_recv_walk_subtree_direct(b, e.nodes[k], -2, env_v, peer, me, tree_view, supply_mask, smode,
+                                                        n_local_nodes, n_topleaves, j_reach_scale, lazy_prov,
+                                                        rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs, dedup);
+                        });
+                        return;
+                    }
+                    const int n_leaf = meta[2];
+                    const int n_work = meta[3];
+                    if(n_leaf > 0) {
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_leaf), [&](int li) {
+                            gx_recv_visit_direct_accept(b, leaf_p[li], e, peer, me, supply_mask, smode, lazy_prov,
+                                                        rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs, dedup);
+                        });
+                    }
+                    if(n_work > 0) {
+                        Kokkos::parallel_for(Kokkos::TeamThreadRange(team, n_work), [&](int w) {
+                            gx_recv_walk_subtree_direct(b, work_node[w], work_stop[w], env_v, peer, me, tree_view, supply_mask, smode,
+                                                        n_local_nodes, n_topleaves, j_reach_scale, lazy_prov,
+                                                        rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs, dedup);
+                        });
+                    }
+                };
+                static int s_recv_fanout_team_max = -1;
+                int fanout_max = s_recv_fanout_team_max;
+                if(fanout_max < 0) {
+                    try {
+                        Kokkos::TeamPolicy<ExecSpace> ppol(recv_exec, 1, 64, 1);
+                        if((size_t)ppol.scratch_size_max(0) >= fanout_sh) {
+                            ppol.set_scratch_size(0, Kokkos::PerTeam(fanout_sh));
+                            const int mt = ppol.team_size_max(dfs_team_fn, Kokkos::ParallelForTag());
+                            fanout_max = (mt >= 32) ? mt : 0;
+                        } else {
+                            fanout_max = 0;
+                        }
+                        s_recv_fanout_team_max = fanout_max;
+                    } catch(...) {
+                        fanout_max = 0;
+                        s_recv_fanout_team_max = 0;
+                    }
+                }
+                const int want_team = (nb <= 64) ? 64 : 32;
+                const int use_team = (fanout_max >= want_team) ? want_team : (fanout_max >= 32 ? 32 : 0);
+                if(use_team >= 32) {
+                    Kokkos::TeamPolicy<ExecSpace> fpol(recv_exec, nb * NODELISTLENGTH, use_team, 1);
+                    fpol.set_scratch_size(0, Kokkos::PerTeam(fanout_sh));
+                    Kokkos::parallel_for("gx_recv_direct_dfs_team", fpol, dfs_team_fn);
+                    dfs_fanout_launched = true;
+                }
+            }
+            if(!dfs_fanout_launched) {
             Kokkos::parallel_for("gx_recv_direct_dfs", Kokkos::RangePolicy<>(recv_exec, 0, nb * NODELISTLENGTH),
                 KOKKOS_LAMBDA(int idx) {
                     const int b = idx / NODELISTLENGTH;
@@ -12682,6 +13169,7 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
                                                 n_local_nodes, n_topleaves, j_reach_scale, lazy_prov,
                                                 rkeys, emit_cap, behind_pairs, behind_ids_u64, behind_cap, fs, dedup);
                 });
+            }
 
             /* Speculative single-fence chain (discrete HBM): queues indirect drift + behind-accept +
              * dynamic-pow2 LDS epilogue behind ONE terminal fence (gx_recv_direct_chain_done). */
