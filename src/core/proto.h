@@ -1404,8 +1404,11 @@ struct ghost_compact_record {
     int (*unpack_batch)(const int *slots, const char *buf, int n, size_t rb); /* optional batch unpack; returns 1 if handled directly */
     /* Optional GPU-direct MPI callbacks (active only when gizmo_mpi_gpu_direct_enabled() != 0).
      *  - prepare_host_pack(): invoked outside OpenMP before any host-pack fallback so deferred GPU exports materialize safely.
-     *  - pack_device(d_slots, d_buf, n, rb): probe with (NULL, NULL, 0, rb); actual call packs n slots into device d_buf,
-     *    fences once before returning 1 so d_buf is ready for GPU-aware MPI_Isend (or returns 0 to fall back to host pack).
+     *  - pack_device(d_slots, d_buf, n, rb): probe with (NULL, NULL, 0, rb); actual call packs n slots into device d_buf
+     *    on Kokkos::DefaultExecutionSpace. Normally fences once and checks device errors before returning 1 (or returns 0
+     *    to fall back to host pack, <0 on error). When ghost_pack_fence_deferred() is non-zero, a callback may instead
+     *    check launch errors unfenced, register its TU-local post-fence error check via ghost_pack_note_deferred_launch(),
+     *    and return 1 so the caller's same-stream D2H + fence completes both pack and staging in one synchronization.
      *  - unpack_device(d_slots, d_buf, n, rb, h_slots, class_id): probe with (NULL, NULL, 0, rb, NULL, -1); drain prior async
      *    device unpack before MPI_Irecv with (NULL, NULL, -2, rb, NULL, -1); actual call scatters n records from device d_buf
      *    asynchronously on Kokkos::DefaultExecutionSpace and returns 1 (or 0 to D2H-copy d_buf->rbuf and fall back). */
@@ -1474,6 +1477,8 @@ int  ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_i
 int  ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id,
                                      int pool_intact = 0);
 int  ghost_pack_fence_deferred(void);
+typedef int (*ghost_deferred_pack_finish_fn)(int n);
+void ghost_pack_note_deferred_launch(ghost_deferred_pack_finish_fn finish_fn, int n);
 int  transport_subcycle_note_deferred_pack_fenced(void);
 void ghost_corridor_plan_clear(void);
 #ifdef TRANSPORT_SUBCYCLE

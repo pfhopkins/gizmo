@@ -1668,6 +1668,11 @@ static void mhd_cg_iter_ghost_unpack(int index, const char *src)
     mhd_cg_iter_unpack_one(P, CellP, index, p);
 }
 
+static int mhd_cg_iter_pack_finish_deferred(int n)
+{
+    return gizmo_gpu_check_last_error("mhd_cg_iter_pack_dev", n, 0);
+}
+
 static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(struct mhd_cg_iter_ghost_payload)
@@ -1683,12 +1688,27 @@ static int mhd_cg_iter_ghost_pack_device(const int *d_slots, char *d_buf, int n,
     const int ngas = N_gas;
     auto *dst_arr = reinterpret_cast<struct mhd_cg_iter_ghost_payload *>(d_buf);
     try {
-        Kokkos::parallel_for("mhd_cg_iter_pack_dev", Kokkos::RangePolicy<>(0, n),
+        const Kokkos::DefaultExecutionSpace exec;
+        Kokkos::parallel_for("mhd_cg_iter_pack_dev", Kokkos::RangePolicy<>(exec, 0, n),
             KOKKOS_LAMBDA(const int k) {
                 mhd_cg_iter_pack_one(P_d, C_d, ngas, d_slots[k], dst_arr[k]);
             });
-        Kokkos::fence("mhd_cg_iter_pack_dev_fence");
         device_end(phase);
+        if(ghost_pack_fence_deferred()) {
+            /* Caller immediately chains same-stream D2H + fence + deferred finish (no intervening host acquire). */
+            if(gizmo_gpu_check_launch_error("mhd_cg_iter_pack_dev", n)) {
+                try {exec.fence("mhd_cg_iter_pack_launch_err");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "mhd_cg_iter_ghost_pack_device: launch-error recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                return -1;
+            }
+            ghost_pack_note_deferred_launch(mhd_cg_iter_pack_finish_deferred, n);
+            return 1;
+        }
+        exec.fence("mhd_cg_iter_pack_dev_fence");
         if(gizmo_gpu_check_last_error("mhd_cg_iter_pack_dev", n, 0)) {return -1;}
     } catch(...) {
         if(phase.p) {device_end(phase);}

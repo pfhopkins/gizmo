@@ -1559,6 +1559,11 @@ static inline bool corridor_import_stride_ok(size_t rb)
     return rb >= sizeof(struct corridor_import_payload) && rb % alignof(struct corridor_import_payload) == 0;
 }
 
+static int corridor_import_pack_finish_deferred(int n)
+{
+    return gizmo_gpu_check_last_error("corridor_import_pack_dev", n, 0);
+}
+
 int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(!corridor_import_stride_ok(rb)
@@ -1599,6 +1604,20 @@ int corridor_import_pack_device(const int *d_slots, char *d_buf, int n, size_t r
                                                  HfTeamCopyPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
             });
         device_end(phase);
+        if(ghost_pack_fence_deferred()) {
+            /* Caller immediately chains same-stream D2H + fence + deferred finish (no intervening host acquire). */
+            if(gizmo_gpu_check_launch_error("corridor_import_pack_dev", n)) {
+                try {exec.fence("corridor_import_pack_launch_err");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "corridor_import_pack_device: launch-error recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                return -1;
+            }
+            ghost_pack_note_deferred_launch(corridor_import_pack_finish_deferred, n);
+            return 1;
+        }
         exec.fence("corridor_import_pack_dev_fence");
         if(gizmo_gpu_check_last_error("corridor_import_pack_dev", n, 0)) { return -1; }
     } catch(...) {
@@ -2103,6 +2122,11 @@ constexpr FieldMask hf_refresh_fields = fields(FG_GRAD) | fields(FG_TIMEBIN) | f
 #endif
     ;
 
+static int pre_hydro_force_pack_finish_deferred(int n)
+{
+    return gizmo_gpu_check_last_error("pre_hydro_force_pack_dev", n, 0);
+}
+
 static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
     if(rb != sizeof(struct pre_hydro_force_ghost_payload)
@@ -2138,10 +2162,30 @@ static int pre_hydro_force_ghost_pack_device(const int *d_slots, char *d_buf, in
                                                  HfTeamCopyPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
             });
         device_end(phase);
+        if(ghost_pack_fence_deferred()) {
+            /* Caller immediately chains same-stream D2H + fence + deferred finish (no intervening host acquire). */
+            if(gizmo_gpu_check_launch_error("pre_hydro_force_pack_dev", n)) {
+                try {exec.fence("pre_hydro_force_pack_launch_err");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003,
+                        "pre_hydro_force_ghost_pack_device: launch-error recovery fence failed",
+                        __FILE__, __LINE__, __FUNCTION__);
+                }
+                return -1;
+            }
+            ghost_pack_note_deferred_launch(pre_hydro_force_pack_finish_deferred, n);
+            return 1;
+        }
         exec.fence("pre_hydro_force_pack_mpi");
         if(gizmo_gpu_check_last_error("pre_hydro_force_pack_dev", n, 0)) {return -1;}
     } catch(...) {
         if(phase.p) {device_end(phase);}
+        try { Kokkos::DefaultExecutionSpace().fence("pre_hydro_force_pack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "pre_hydro_force_ghost_pack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
         gizmo_request_controlled_stop(90009001, "pre_hydro_force_ghost_pack_device: kernel failed", __FILE__, __LINE__, __FUNCTION__);
         return -1;
     }

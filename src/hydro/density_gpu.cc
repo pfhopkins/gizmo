@@ -4925,6 +4925,11 @@ static inline int tsub_check_launch_error_unfenced(const char *tag, int n)
     return 0;
 }
 
+static int transport_subcycle_pack_finish_deferred(int /*n*/)
+{
+    return transport_subcycle_note_deferred_pack_fenced() ? 0 : 1;
+}
+
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
 int transport_restore_tier1_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
 {
@@ -4949,6 +4954,7 @@ int transport_restore_tier1_pack_device(const int *d_slots, char *d_buf, int n, 
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_restore_t1_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_restore_t1_pack_dev_fence");
             ghost_plan_device_recv_fenced();
@@ -5038,6 +5044,7 @@ int transport_restore_tier2_pack_device(const int *d_slots, char *d_buf, int n, 
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_restore_t2_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_restore_t2_pack_dev_fence");
             g_transport_setup_pending = false;
@@ -5341,6 +5348,7 @@ int transport_restore_full_pack_device(const int *d_slots, char *d_buf, int n, s
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_restore_full_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_restore_full_pack_dev_fence");
             ghost_plan_device_recv_fenced();
@@ -5609,6 +5617,7 @@ int transport_restore_delta_pack_device(const int *d_slots, char *d_buf, int n, 
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_restore_delta_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_restore_delta_pack_dev_fence");
             ghost_plan_device_recv_fenced();
@@ -5763,6 +5772,7 @@ int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf,
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_ghost_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_ghost_pack_dev_fence");
             ghost_plan_device_recv_fenced();
@@ -5868,6 +5878,7 @@ int transport_gradient_ghost_pack_device(const int *d_slots, char *d_buf, int n,
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_grad_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_grad_pack_dev_fence");
             ghost_plan_device_recv_fenced();
@@ -6002,6 +6013,7 @@ int transport_level_tdt_pack_device(const int *d_slots, char *d_buf, int n, size
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_tdt_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_tdt_pack_dev_fence");
             g_transport_setup_pending = false;
@@ -6738,6 +6750,7 @@ int transport_level_stride_pack_device(const int *d_slots, char *d_buf, int n, s
             });
         if(ghost_pack_fence_deferred()) {
             if(tsub_check_launch_error_unfenced("tsub_stride_pack_dev", n)) {return -1;}
+            ghost_pack_note_deferred_launch(transport_subcycle_pack_finish_deferred, n);
         } else {
             exec.fence("tsub_stride_pack_dev_fence");
             g_level_device.stride_pending = false;

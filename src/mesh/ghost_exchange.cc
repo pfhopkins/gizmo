@@ -1276,6 +1276,7 @@ struct GxMpiBuffers {
     size_t pin_send_cap = 0;
     char *pin_recv_buf = nullptr;
     size_t pin_recv_cap = 0;
+    void *unpack_done_event = nullptr;
 };
 static GxMpiBuffers g_forward_mpi_bufs;
 static GxMpiBuffers g_forward_coherent_bufs;
@@ -1348,6 +1349,47 @@ static size_t gx_import_window_bytes(size_t wire_bytes, size_t chunk_bytes, bool
                        : (size_t)GIZMO_LET_WINDOW_BYTES;
 }
 
+static thread_local bool g_gx_pack_fence_deferred = false;
+static thread_local ghost_deferred_pack_finish_fn g_gx_deferred_pack_fn = nullptr;
+static thread_local int g_gx_deferred_pack_n = 0;
+
+struct GxPackFenceDeferScope {
+    bool prev;
+    explicit GxPackFenceDeferScope(bool enable) : prev(g_gx_pack_fence_deferred) {
+        if(enable) {
+            g_gx_deferred_pack_fn = nullptr;
+            g_gx_deferred_pack_n = 0;
+        }
+        g_gx_pack_fence_deferred = enable;
+    }
+    ~GxPackFenceDeferScope() {g_gx_pack_fence_deferred = prev;}
+};
+
+int ghost_pack_fence_deferred(void)
+{
+    return g_gx_pack_fence_deferred ? 1 : 0;
+}
+
+void ghost_pack_note_deferred_launch(ghost_deferred_pack_finish_fn finish_fn, int n)
+{
+    g_gx_deferred_pack_fn = finish_fn;
+    g_gx_deferred_pack_n = n;
+}
+
+/* Complete a deferred device pack after the caller's stream fence/drain.
+ * Every callback that defers its fence registers a TU-local finish function so
+ * gizmo_gpu_check_last_error inspects that translation unit's device sentinel;
+ * synchronous callbacks (or n<=0 early returns) leave fn==nullptr and succeed cleanly. */
+static int gx_pack_finish_deferred_after_fence(void)
+{
+    ghost_deferred_pack_finish_fn fn = g_gx_deferred_pack_fn;
+    const int n = g_gx_deferred_pack_n;
+    g_gx_deferred_pack_fn = nullptr;
+    g_gx_deferred_pack_n = 0;
+    if(fn != nullptr) {return (fn(n) == 0) ? 1 : 0;}
+    return 1;
+}
+
 namespace {
 constexpr size_t gx_full_cell_off = sizeof(particle_data);
 constexpr size_t gx_full_home_off = sizeof(particle_data) + sizeof(gas_cell_data);
@@ -1372,6 +1414,11 @@ void gx_full_unpack(particle_data *p, gas_cell_data *cell, int j, const char *sr
     memcpy(cell + j, src + gx_full_cell_off, sizeof(*cell));
 }
 
+static int gx_full_pack_finish_deferred(int n)
+{
+    return gizmo_gpu_check_last_error("gx_full_pack", n, 0);
+}
+
 void gx_full_pack_host(int j, char *dst) {gx_full_pack(P, CellP, N_gas, j, dst);}
 void gx_full_unpack_host(int j, const char *src) {gx_full_unpack(P, CellP, j, src);}
 
@@ -1390,12 +1437,13 @@ int gx_full_pack_device(const int *slots, char *buf, int n, size_t stride)
     constexpr size_t c_words = c_bytes / sizeof(uint32_t);
     constexpr size_t tot_words = gx_full_home_off / sizeof(uint32_t);
     try {
+        const Exec exec;
 #if defined(KOKKOS_ENABLE_HIP)
-        const Kokkos::TeamPolicy<Exec> policy(n, 64);
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 64);
 #elif defined(KOKKOS_ENABLE_CUDA)
-        const Kokkos::TeamPolicy<Exec> policy(n, 128);
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 128);
 #else
-        const Kokkos::TeamPolicy<Exec> policy(n, Kokkos::AUTO);
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
 #endif
         Kokkos::parallel_for("gx_full_pack", policy,
             KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
@@ -1441,7 +1489,19 @@ int gx_full_pack_device(const int *slots, char *buf, int n, size_t stride)
                 }
             });
         device_end(phase);
-        Kokkos::DefaultExecutionSpace().fence("gx_full_pack_ready");
+        if(ghost_pack_fence_deferred()) {
+            if(gizmo_gpu_check_launch_error("gx_full_pack", n)) {
+                try {exec.fence("gx_full_pack_launch_err");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009003, "full-record ghost pack launch-error fence failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                return -1;
+            }
+            ghost_pack_note_deferred_launch(gx_full_pack_finish_deferred, n);
+            return 1;
+        }
+        exec.fence("gx_full_pack_ready");
     } catch(...) {
         if(phase.p) {device_end(phase);}
         try {gizmo_gpu_fence_device();}
@@ -1451,7 +1511,7 @@ int gx_full_pack_device(const int *slots, char *buf, int n, size_t stride)
         }
         return -1;
     }
-    return gizmo_gpu_check_last_error("gx_full_pack", n) == 0 ? 1 : -1;
+    return gizmo_gpu_check_last_error("gx_full_pack", n, 0) == 0 ? 1 : -1;
 }
 
 int gx_full_unpack_device(const int *slots, const char *buf, int n, size_t stride, const int *, int)
@@ -1970,7 +2030,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     int *round_recv_count = (int *) mymalloc("gx_fwd_rc", NTask * sizeof(int));
     int *round_recv_disp  = (int *) mymalloc("gx_fwd_rd", NTask * sizeof(int));
     int *staged_disp      = recv_staged ? (int *) mymalloc("gx_fwd_rsd", NTask * sizeof(int)) : NULL;
-    void *unpack_done_event = NULL;
+    bool unpack_event_pending = false;
+    GxMpiBuffers *unpack_event_owner = nullptr;
 
     int *schedule = window_greedy ? window_schedule.data() : nullptr;
     int *pending = schedule, *offers = schedule ? schedule + NTask : nullptr;
@@ -1984,18 +2045,22 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     {
         /* A device unpack writes the persistent receive buffer's destinations asynchronously.
          * Drain that work only before the next round can reuse d_rbuf. */
-        if(unpack_done_event) {
-            if(gizmo_gpu_stream_event_sync(unpack_done_event) != 0) {
+        if(unpack_event_pending) {
+            unpack_event_pending = false;
+            if(!unpack_event_owner || !unpack_event_owner->unpack_done_event
+               || gizmo_gpu_stream_event_sync(unpack_event_owner->unpack_done_event) != 0) {
                 /* Event sync failed: drain device unconditionally before allowing any buffer reuse,
-                 * disable device-receive for remaining rounds, and request controlled stop. */
+                 * mark the exchange failed (disabling device-unpack completion), and request controlled stop. */
                 try { gizmo_gpu_fence_device(); }
                 catch(...) {
                     gizmo_fatal_hard_exit_reviewed(90009003,
                         "gx_pack_and_forward_particle_exchange: unpack event recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
-                gizmo_gpu_stream_event_destroy(unpack_done_event);
-                unpack_done_event = NULL;
+                if(unpack_event_owner && unpack_event_owner->unpack_done_event) {
+                    gizmo_gpu_stream_event_destroy(unpack_event_owner->unpack_done_event);
+                    unpack_event_owner->unpack_done_event = nullptr;
+                }
                 local_exchange_ok = false;
                 all_rounds_unpacked_on_device = false;
                 gizmo_request_controlled_stop(90009001,
@@ -2228,37 +2293,10 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 if(use_dev_send) {use_dev_send = false;}
                 if(use_dev_recv) {use_dev_recv = false;}
             }
-            if(use_dev_send) {
-                /* The home tail goes in first; pack_device's own fence completes both before the send. */
-                int pack_rc = -1;
-                try {
-                    if(piggyback_home) {gx_wire_home_tail_write(d_sbuf, d_send_slots, staged, rb, home_off, sender_locals);}
-                    pack_rc = rec->pack_device(d_send_slots, d_sbuf, staged, rb);
-                } catch(...) {
-                    try {gizmo_gpu_fence_device();}
-                    catch(...) {
-                        gizmo_fatal_hard_exit_reviewed(90009003, "ghost import: pack recovery fence failed",
-                                                      __FILE__, __LINE__, __FUNCTION__);
-                    }
-                }
-                if(pack_rc < 0) {
-                    use_dev_send = false;
-                    pack_aborted = true;
-                    local_exchange_ok = false;
-                    if(gizmo_controlled_stop_local_reason() == NULL) {
-                        gizmo_request_controlled_stop(90009001,
-                            "gx_pack_and_forward_particle_exchange: device pack failed",
-                            __FILE__, __LINE__, __FUNCTION__);
-                    }
-                } else if(pack_rc == 0) {
-                    use_dev_send = false;
-                } else {
-                    win_fenced = true;
-                }
-            }
             /* Small-payload pinned-host MPI staging on discrete GPU (MPICH_GPU_IPC_ENABLED=0):
              * keeps pack/unpack at full HBM bandwidth while moving <=128 KiB MPI traffic off
-             * GTL copy-staging onto host shared-memory MPI. */
+             * GTL copy-staging onto host shared-memory MPI. Reserve pinned storage BEFORE any
+             * deferred pack launch so pack + D2H share one fence on the default stream. */
             const bool discrete_pin_mpi = gpu_direct_elig && !gizmo_gpu_memory_is_host_coherent()
                 && !gizmo_gpu_is_host_backend();
             bool stage_send_pin = discrete_pin_mpi && use_dev_send && staged > 0
@@ -2269,6 +2307,60 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 && (size_t)staged_total * rb <= GX_PLAN_HOST_STAGE_MAX_BYTES
                 && gx_ensure_pin_small(g_forward_mpi_bufs.pin_recv_buf, g_forward_mpi_bufs.pin_recv_cap,
                                        (size_t)staged_total * rb, "gx_fwd_pin_recv") != 0;
+            if(use_dev_send) {
+                /* The home tail goes in first; either pack_device's own fence (unstaged) or
+                 * gx_fwd_pin_send_ready (deferred pinned send) completes both before MPI. */
+                int pack_rc = -1;
+                bool pack_fenced_recover = false;
+                try {
+                    if(piggyback_home) {gx_wire_home_tail_write(d_sbuf, d_send_slots, staged, rb, home_off, sender_locals);}
+                    const GxPackFenceDeferScope defer_fence(stage_send_pin);
+                    pack_rc = rec->pack_device(d_send_slots, d_sbuf, staged, rb);
+                } catch(...) {
+                    try {gizmo_gpu_fence_device();}
+                    catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(90009003, "ghost import: pack recovery fence failed",
+                                                      __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    pack_fenced_recover = true;
+                    win_fenced = true;
+                    (void)gx_pack_finish_deferred_after_fence();
+                }
+                if(pack_rc < 0) {
+                    if(!pack_fenced_recover && (stage_send_pin || g_gx_deferred_pack_fn != nullptr)) {
+                        try {gizmo_gpu_fence_device();}
+                        catch(...) {
+                            gizmo_fatal_hard_exit_reviewed(90009003, "ghost import: failed deferred pack drain failed",
+                                                          __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        win_fenced = true;
+                        (void)gx_pack_finish_deferred_after_fence();
+                    }
+                    stage_send_pin = false;
+                    use_dev_send = false;
+                    pack_aborted = true;
+                    local_exchange_ok = false;
+                    if(gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(90009001,
+                            "gx_pack_and_forward_particle_exchange: device pack failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                } else if(pack_rc == 0) {
+                    if(!pack_fenced_recover && g_gx_deferred_pack_fn != nullptr) {
+                        try {gizmo_gpu_fence_device();}
+                        catch(...) {
+                            gizmo_fatal_hard_exit_reviewed(90009003, "ghost import: declined deferred pack drain failed",
+                                                          __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        win_fenced = true;
+                        (void)gx_pack_finish_deferred_after_fence();
+                    }
+                    stage_send_pin = false;
+                    use_dev_send = false;
+                } else if(!stage_send_pin) {
+                    win_fenced = true;
+                }
+            }
             if(stage_send_pin) {
                 try {
                     const Kokkos::DefaultExecutionSpace exec;
@@ -2277,6 +2369,18 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                         Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(g_forward_mpi_bufs.pin_send_buf, (size_t)staged * rb),
                         Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(d_sbuf, (size_t)staged * rb));
                     exec.fence("gx_fwd_pin_send_ready");
+                    win_fenced = true;
+                    if(!gx_pack_finish_deferred_after_fence() || gizmo_controlled_stop_local_reason() != NULL) {
+                        stage_send_pin = false;
+                        use_dev_send = false;
+                        pack_aborted = true;
+                        local_exchange_ok = false;
+                        if(gizmo_controlled_stop_local_reason() == NULL) {
+                            gizmo_request_controlled_stop(90009001,
+                                "gx_pack_and_forward_particle_exchange: deferred device pack failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                    }
                 } catch(...) {
                     try {gizmo_gpu_fence_device();}
                     catch(...) {
@@ -2284,6 +2388,8 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                             "gx_pack_and_forward_particle_exchange: pinned send staging recovery fence failed",
                             __FILE__, __LINE__, __FUNCTION__);
                     }
+                    win_fenced = true;
+                    (void)gx_pack_finish_deferred_after_fence();
                     stage_send_pin = false;
                     use_dev_send = false;
                     pack_aborted = true;
@@ -2322,6 +2428,12 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                     }
                 } else if(pack_aborted || !local_exchange_ok) {
                     memset(send_rec, 0, staging_slots * rb);
+                    if(piggyback_home) {
+                        const int invalid_owner = INT_MIN;
+                        for(size_t k = 0; k < staging_slots; ++k) {
+                            memcpy(send_rec + k * rb + home_off, &invalid_owner, sizeof(int));
+                        }
+                    }
                 } else if(staged > 0) {
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged))
@@ -2563,19 +2675,31 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                         dev_home_fast_check = false;
                     }
                 }
-                if(!unpack_done_event) {unpack_done_event = gizmo_gpu_stream_event_create();}
-                if(!unpack_done_event || gizmo_gpu_stream_event_record(unpack_done_event) != 0) {
-                    if(unpack_done_event) {
-                        gizmo_gpu_stream_event_destroy(unpack_done_event);
-                        unpack_done_event = NULL;
+                if(!gizmo_gpu_is_host_backend() && wire_bufs) {
+                    if(!wire_bufs->unpack_done_event) {wire_bufs->unpack_done_event = gizmo_gpu_stream_event_create();}
+                    if(wire_bufs->unpack_done_event && gizmo_gpu_stream_event_record(wire_bufs->unpack_done_event) == 0) {
+                        unpack_event_pending = true;
+                        unpack_event_owner = wire_bufs;
+                    } else {
+                        if(wire_bufs->unpack_done_event) {
+                            gizmo_gpu_stream_event_destroy(wire_bufs->unpack_done_event);
+                            wire_bufs->unpack_done_event = nullptr;
+                        }
+                        try { gizmo_gpu_fence_device(); }
+                        catch(...) {
+                            gizmo_fatal_hard_exit_reviewed(90009003,
+                                "gx_pack_and_forward_particle_exchange: device cleanup fence failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        all_rounds_unpacked_on_device = false;
                     }
+                } else {
                     try { gizmo_gpu_fence_device(); }
                     catch(...) {
                         gizmo_fatal_hard_exit_reviewed(90009003,
                             "gx_pack_and_forward_particle_exchange: device cleanup fence failed",
                             __FILE__, __LINE__, __FUNCTION__);
                     }
-                    all_rounds_unpacked_on_device = false;
                 }
             }
             continue;
@@ -2675,17 +2799,22 @@ static int gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     }
 
     if(staged_disp) {myfree(staged_disp);}
-    if(unpack_done_event) {
-        if(gizmo_gpu_stream_event_sync(unpack_done_event) != 0) {
+    if(unpack_event_pending) {
+        unpack_event_pending = false;
+        if(!unpack_event_owner || !unpack_event_owner->unpack_done_event
+           || gizmo_gpu_stream_event_sync(unpack_event_owner->unpack_done_event) != 0) {
             try {gizmo_gpu_fence_device();}
             catch(...) {
                 gizmo_fatal_hard_exit_reviewed(90009003, "ghost import: final device cleanup fence failed",
                                               __FILE__, __LINE__, __FUNCTION__);
             }
+            if(unpack_event_owner && unpack_event_owner->unpack_done_event) {
+                gizmo_gpu_stream_event_destroy(unpack_event_owner->unpack_done_event);
+                unpack_event_owner->unpack_done_event = nullptr;
+            }
             local_exchange_ok = false;
             all_rounds_unpacked_on_device = false;
         }
-        gizmo_gpu_stream_event_destroy(unpack_done_event);
     }
     myfree(round_recv_disp);
     myfree(round_recv_count);
@@ -5948,6 +6077,12 @@ static int gx_mpi_buffers_trim_if_idle(bool shutdown)
             gx_stride_free_dev_buf(pool->d_recv_buf, pool->d_recv_cap, dev_fenced);
         }
         if(shutdown) {
+            if(pool->unpack_done_event) {
+                gx_stride_fence_device_safe(dev_fenced);
+                gizmo_gpu_stream_event_destroy(pool->unpack_done_event);
+                pool->unpack_done_event = nullptr;
+                trimmed = 1;
+            }
             if(pool->pin_send_buf || pool->pin_recv_buf) {
                 gx_stride_fence_device_safe(dev_fenced);
                 if(pool->pin_send_buf) {
@@ -6436,21 +6571,6 @@ static void gx_corridor_wire_require(bool success, const char *reason)
     }
 }
 
-static thread_local bool g_gx_pack_fence_deferred = false;
-
-struct GxPackFenceDeferScope {
-    bool prev;
-    explicit GxPackFenceDeferScope(bool enable) : prev(g_gx_pack_fence_deferred) {
-        g_gx_pack_fence_deferred = enable;
-    }
-    ~GxPackFenceDeferScope() {g_gx_pack_fence_deferred = prev;}
-};
-
-int ghost_pack_fence_deferred(void)
-{
-    return g_gx_pack_fence_deferred ? 1 : 0;
-}
-
 static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                                   const ghost_compact_record &rec, int lo, int hi, int flat_idx, int tag)
 {
@@ -6508,9 +6628,17 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
     }
     if(ns) {
         {
-            const GxPackFenceDeferScope defer_fence(stage_send_pin);
-            gx_corridor_wire_require(rec.pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb) > 0
-                                     && gizmo_controlled_stop_local_reason() == nullptr,
+            int pack_rc = -1;
+            try {
+                const GxPackFenceDeferScope defer_fence(stage_send_pin);
+                pack_rc = rec.pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb);
+            } catch(...) {
+                int fenced = 0;
+                (void)gx_stride_fence_device_safe(fenced);
+                (void)gx_pack_finish_deferred_after_fence();
+                pack_rc = -1;
+            }
+            gx_corridor_wire_require(pack_rc > 0 && gizmo_controlled_stop_local_reason() == nullptr,
                                      "corridor GPU-direct pack failed after receive posting");
         }
         if(stage_send_pin) {
@@ -6523,7 +6651,7 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                     Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(wire.d_send_buf, send_bytes));
                 exec.fence("gx_corridor_pin_send_ready");
                 ghost_plan_device_recv_fenced();
-                gx_corridor_wire_require(transport_subcycle_note_deferred_pack_fenced() != 0
+                gx_corridor_wire_require(gx_pack_finish_deferred_after_fence() != 0
                                          && gizmo_controlled_stop_local_reason() == nullptr,
                                          "corridor GPU-direct pack reported a device error");
             } catch(...) {
@@ -6534,6 +6662,9 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                         "corridor pinned send staging recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
                 }
+                gx_corridor_wire_require(gx_pack_finish_deferred_after_fence() != 0
+                                         && gizmo_controlled_stop_local_reason() == nullptr,
+                                         "corridor GPU-direct pack failed during pinned send recovery");
                 d2h_ok = false;
             }
             if(!d2h_ok) {stage_send_pin = false;}
@@ -6847,15 +6978,44 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 use_dev_send = false;
             } else {
                 const bool defer_pack_fence = stage_send_host && (wire.send_pinned != 0);
-                int pack_rc = 0;
-                {
+                int pack_rc = -1;
+                bool pack_fenced_recover = false;
+                try {
                     const GxPackFenceDeferScope defer_fence(defer_pack_fence);
                     pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], dev_send_buf, tot_send, rb);
+                } catch(...) {
+                    int fenced = 0;
+                    if(!gx_stride_fence_device_safe(fenced)) {
+                        gizmo_fatal_hard_exit_reviewed(90009003,
+                            "gx_plan_run_impl: pack exception recovery fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    pack_fenced_recover = true;
+                    (void)gx_pack_finish_deferred_after_fence();
+                    pack_rc = -1;
                 }
                 if(pack_rc < 0) {
+                    if(!pack_fenced_recover && (defer_pack_fence || g_gx_deferred_pack_fn != nullptr)) {
+                        int fenced = 0;
+                        if(!gx_stride_fence_device_safe(fenced)) {
+                            gizmo_fatal_hard_exit_reviewed(90009003,
+                                "gx_plan_run_impl: failed deferred pack drain failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        (void)gx_pack_finish_deferred_after_fence();
+                    }
                     use_dev_send = false;
                     local_aborted = true;
                 } else if(pack_rc == 0) {
+                    if(!pack_fenced_recover && g_gx_deferred_pack_fn != nullptr) {
+                        int fenced = 0;
+                        if(!gx_stride_fence_device_safe(fenced)) {
+                            gizmo_fatal_hard_exit_reviewed(90009003,
+                                "gx_plan_run_impl: declined deferred pack drain failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        (void)gx_pack_finish_deferred_after_fence();
+                    }
                     use_dev_send = false;
                 } else if(defer_pack_fence) {
                     bool copy_ok = true;
@@ -6867,7 +7027,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                             Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(dev_send_buf, (size_t)tot_send * rb));
                         exec.fence("gx_plan_pin_send_ready");
                         ghost_plan_device_recv_fenced();
-                        if(!transport_subcycle_note_deferred_pack_fenced()) {copy_ok = false;}
+                        if(!gx_pack_finish_deferred_after_fence()) {copy_ok = false;}
                     } catch(...) {
                         int fenced = 0;
                         (void)gx_stride_fence_device_safe(fenced);
@@ -6876,6 +7036,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                                 "gx_plan_run_impl: pinned send staging recovery fence failed",
                                 __FILE__, __LINE__, __FUNCTION__);
                         }
+                        (void)gx_pack_finish_deferred_after_fence();
                         if(gizmo_controlled_stop_local_reason() == NULL) {
                             gizmo_request_controlled_stop(90009001,
                                 "gx_plan_run_impl: pinned send staging copy failed",
