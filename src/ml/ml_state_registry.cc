@@ -195,6 +195,13 @@ constexpr Field catalogue[] = {
     C_FIELD(Dt_Rad_E_gamma_Work, "radiation energy per bin per time", Pending, Extensive, "transport work interval"),
 #endif
 #endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    C_FIELD(Rad_Flux_UV, "code incident flux or shielded Habing flux", Rebuildable, Intensive, "tree estimate then self-shielding"),
+    C_FIELD(Rad_Flux_EUV, "code incident flux or shielded Habing flux", Rebuildable, Intensive, "tree estimate then self-shielding"),
+#endif
+#ifdef SINK_COMPTON_HEATING
+    C_FIELD(Rad_Flux_AGN, "code incident energy flux", Rebuildable, Intensive, "last gravity tree evaluation"),
+#endif
 };
 
 #undef C_FIELD
