@@ -6056,6 +6056,31 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 if(kc[ii].FlagForConstrainedGradients == 0) {local.ConditionNumber *= -1;}
 #endif
                 local.FaceClosureError = kc[ii].FaceClosureError;
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+                local.FaceClosurePhi[0] = kc[ii].FaceClosurePhi[0];
+                local.FaceClosurePhi[1] = kc[ii].FaceClosurePhi[1];
+                local.FaceClosurePhi[2] = kc[ii].FaceClosurePhi[2];
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+                for(int ka = 0; ka < 3; ka++) {
+                    for(int kb = 0; kb < 3; kb++) {
+                        local.FaceClosureG[ka][kb] = kc[ii].FaceClosureG[ka][kb];
+                        local.FaceClosureLambda[ka][kb] = kc[ii].FaceClosureLambda[ka][kb];
+                    }
+                }
+#endif
+#endif
+#ifdef HYDRO_SHIFTED_FACE_CENTROID
+                {
+                    const double h_sc = (double)kp[ii].KernelRadius;
+                    double h_nd_sc = h_sc;
+                    for(int kd = 1; kd < NUMDIMS; kd++) h_nd_sc *= h_sc;
+                    const double V0_sc = VOLUME_NORM_COEFF_FOR_NDIMS * h_nd_sc / DMAX((double)kp[ii].NumNgb, 1.0);
+                    const double dfac_sc = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+                    local.CavityOffset[0] = V0_sc * dfac_sc * (double)kc[ii].NV_T_face_weights[0];
+                    local.CavityOffset[1] = V0_sc * dfac_sc * (double)kc[ii].NV_T_face_weights[1];
+                    local.CavityOffset[2] = V0_sc * dfac_sc * (double)kc[ii].NV_T_face_weights[2];
+                }
+#endif
                 local.InternalEnergyPred = kc[ii].InternalEnergyPred;
                 local.SoundSpeed = kc[ii].effective_soundspeed();
                 local.dt_hydrostep_i = get_particle_timestep_in_physical(ii, kp)
@@ -6069,6 +6094,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 local.Gradients.Velocity = kc[ii].Gradients.Velocity;
                 local.NV_T = kc[ii].NV_T;
                 local.TimeBin = kp[ii].TimeBin;
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+                local.GammaEos = (MyFloat)kc[ii].gamma_eos_value();
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+                local.Volume_Target = kc[ii].Volume_Target;
+#endif
 #ifdef MAGNETIC
                 local.BPred = kc[ii].Bfield();
                 local.Gradients.B = kc[ii].Gradients.B;
@@ -6818,6 +6849,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 local.Gradients.Velocity = kc[ii].Gradients.Velocity;
                 local.NV_T = kc[ii].NV_T;
                 local.TimeBin = kp[ii].TimeBin;
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+                local.GammaEos = (MyFloat)kc[ii].gamma_eos_value();
+#endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
                 local.CBE_Rad_dt_face=get_particle_timestep_in_physical(ii,kp);
                 for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
@@ -7081,6 +7115,31 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(kc[ii].FlagForConstrainedGradients == 0) {local.ConditionNumber *= -1;} /* sign encodes gradient flag status, matching particle2in_hydra */
 #endif
             local.FaceClosureError = kc[ii].FaceClosureError;
+#ifdef HYDRO_EXACT_FACE_CLOSURE
+            local.FaceClosurePhi[0] = kc[ii].FaceClosurePhi[0];
+            local.FaceClosurePhi[1] = kc[ii].FaceClosurePhi[1];
+            local.FaceClosurePhi[2] = kc[ii].FaceClosurePhi[2];
+#ifdef HYDRO_DUAL_MOMENT_CLOSURE
+            for(int ka = 0; ka < 3; ka++) {
+                for(int kb = 0; kb < 3; kb++) {
+                    local.FaceClosureG[ka][kb] = kc[ii].FaceClosureG[ka][kb];
+                    local.FaceClosureLambda[ka][kb] = kc[ii].FaceClosureLambda[ka][kb];
+                }
+            }
+#endif
+#endif
+#ifdef HYDRO_SHIFTED_FACE_CENTROID
+            {
+                const double h_sc = (double)kp[ii].KernelRadius;
+                double h_nd_sc = h_sc;
+                for(int kd = 1; kd < NUMDIMS; kd++) h_nd_sc *= h_sc;
+                const double V0_sc = VOLUME_NORM_COEFF_FOR_NDIMS * h_nd_sc / DMAX((double)kp[ii].NumNgb, 1.0);
+                const double dfac_sc = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+                local.CavityOffset[0] = V0_sc * dfac_sc * (double)kc[ii].NV_T_face_weights[0];
+                local.CavityOffset[1] = V0_sc * dfac_sc * (double)kc[ii].NV_T_face_weights[1];
+                local.CavityOffset[2] = V0_sc * dfac_sc * (double)kc[ii].NV_T_face_weights[2];
+            }
+#endif
             local.InternalEnergyPred = kc[ii].InternalEnergyPred;
             local.SoundSpeed = kc[ii].effective_soundspeed();
             local.dt_hydrostep_i = get_particle_timestep_in_physical(ii, kp);
@@ -7094,6 +7153,12 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             local.Gradients.Velocity = kc[ii].Gradients.Velocity;
             local.NV_T = kc[ii].NV_T;
             local.TimeBin = kp[ii].TimeBin;
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE
+            local.GammaEos = (MyFloat)kc[ii].gamma_eos_value();
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+            local.Volume_Target = kc[ii].Volume_Target;
+#endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
             local.CBE_Rad_dt_face=get_particle_timestep_in_physical(ii,kp);
             for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {

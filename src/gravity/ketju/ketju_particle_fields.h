@@ -4,3 +4,4 @@
     MyIDType KetjuChainID;       /*!< identifies the chain this particle is a member of, the same on all its members; 0: in no chain */
     float KetjuOpenRadius;       /*!< the tree walk opens nodes within this (comoving) distance of a chain member; 0: none */
     short int KetjuIntegrated;   /*!< 1 while the current step of this particle is integrated by MSTAR */
+    Vec3<MyDouble> KetjuFinalVel; /*!< while KetjuIntegrated: the velocity it takes at the end of its step (it drifts on the chord until then) */

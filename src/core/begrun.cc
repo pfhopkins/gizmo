@@ -197,7 +197,10 @@ void begrun(void)
 
 #ifdef COOLING
   InitCool();
-#ifdef SGCHEM
+#ifdef SGCHEM_ACTS_ON_GAS
+  sgchem_init();
+  if(gizmo_poll_controlled_stop()) {return;} /* missing tables or a comoving run stop here, before any cell is solved */
+#elif defined(SGCHEM)
   if(ThisTask == 0) {printf("SGCHEM: chemistry network %d is compiled in but does not act yet: gas cools with the default network\n", CHEMISTRYNETWORK);}
 #endif
 #endif
@@ -400,7 +403,7 @@ void begrun(void)
     {
       init();			/* ... read in initial model */
       if(gizmo_poll_controlled_stop()) return; /* initial conditions refused while being set up (e.g. a CompositionType naming no material) */
-#ifdef TEST_KETJU_MSTAR_PAIR
+#ifdef KETJU_TEST_MSTAR_PAIR
       ketju_test_mstar_pair();
       if(gizmo_poll_controlled_stop()) return;
 #endif
@@ -808,6 +811,20 @@ void begrun(void)
        * which of the rest the file asked for and did not get, since they were read and echoed on
        * the way in and would otherwise look as though they had been applied. */
       report_parameters_a_restart_cannot_change(&all);
+
+#ifdef HYDRO_REGULAR_GRID
+      /* Refresh grid spacing, cell volume, and compact kernel radius from the
+       * restored lattice so changing HYDRO_REGULAR_GRID_LIMITER across a binary
+       * restart never leaves a stale RegularGridKernelRadius or P[].KernelRadius. */
+      init_regular_grid_geometry();
+#if HYDRO_REGULAR_GRID_STATIC
+      if(All.RegularGridKernelRadius > 0.0) {
+          for(int i_rg = 0; i_rg < N_gas; i_rg++) {
+              if(P[i_rg].Type == 0) { P[i_rg].KernelRadius = (MyFloat)All.RegularGridKernelRadius; }
+          }
+      }
+#endif
+#endif
     }
 
 #ifdef GALSF_EFFECTIVE_EQS
@@ -904,6 +921,8 @@ void begrun(void)
 #endif
 #elif defined(COOL_GRACKLE)
             grackle_cache_species_state(ig);
+#elif defined(SGCHEM_ACTS_ON_GAS)
+            sgchem_start_cell(ig);
 #endif
         }
     }
@@ -2536,6 +2555,21 @@ void read_parameter_file(char *fname)
         id[nt++] = STRING;
 #endif
 
+#ifdef SGCHEM_ACTS_ON_GAS
+        strcpy(tag[nt], "SGChemTablesPath");
+        addr[nt] = All.SGChemTablesPath;
+        strcap[nt] = sizeof(All.SGChemTablesPath);
+        id[nt++] = STRING;
+        strcpy(tag[nt], "SGChemG0");
+        addr[nt] = &All.SGChemG0;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "SGChemCosmicRayIonRate");
+        addr[nt] = &All.SGChemCosmicRayIonRate;
+        id[nt++] = REAL;
+        strcpy(tag[nt], "SGChemDustToGasRatio");
+        addr[nt] = &All.SGChemDustToGasRatio;
+        id[nt++] = REAL;
+#endif
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         strcpy(tag[nt], "StellarTablesFile");
         addr[nt] = All.StellarTablesFile;
@@ -3488,6 +3522,29 @@ void read_parameter_file(char *fname)
 #ifdef KETJU_REGULARIZATION
       nt = ketju_register_params(tag, addr, id, nt, MAXTAGS, REAL, INT);
 #endif
+#ifdef HYDRO_DIFFERENTIABLE
+      strcpy(tag[nt], "DiffRevolveSnapshots");
+      addr[nt] = &All.DiffRevolveSnapshots;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "DiffObjectiveMode");
+      addr[nt] = &All.DiffObjectiveMode;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "DiffDensityTol");
+      addr[nt] = &All.DiffDensityTol;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "DiffAdjointSeedFile");
+      addr[nt] = All.DiffAdjointSeedFile;
+      strcap[nt] = sizeof(All.DiffAdjointSeedFile);
+      id[nt++] = STRING;
+
+      strcpy(tag[nt], "DiffAdjointGradFile");
+      addr[nt] = All.DiffAdjointGradFile;
+      strcap[nt] = sizeof(All.DiffAdjointGradFile);
+      id[nt++] = STRING;
+#endif
 
         if(nt > MAXTAGS) {printf("Parameter registry overflow: %d tags for room for %d (raise MAXTAGS in begrun.cc)\n", nt, MAXTAGS); errorFlag = 1;}
 
@@ -3944,6 +4001,13 @@ void read_parameter_file(char *fname)
 #endif
 #ifdef KETJU_REGULARIZATION
                 if(ketju_param_default(tag[i])) {continue;}
+#endif
+#ifdef HYDRO_DIFFERENTIABLE
+                if(strcmp("DiffRevolveSnapshots",tag[i])==0) {*((int *)addr[i])=16; continue;} /* default: 16 Revolve checkpoint slots */
+                if(strcmp("DiffObjectiveMode",tag[i])==0) {*((int *)addr[i])=0; continue;} /* default: read DiffAdjointSeedFile (or skip if empty) */
+                if(strcmp("DiffDensityTol",tag[i])==0) {*((double *)addr[i])=1.0e-11; continue;} /* default: tight 1e-11 relative density tolerance for exact FD parity (set e.g. 1e-6 for faster optimization) */
+                if(strcmp("DiffAdjointSeedFile",tag[i])==0) {strcpy((char *)addr[i], ""); continue;} /* default: empty (no seed file) */
+                if(strcmp("DiffAdjointGradFile",tag[i])==0) {strcpy((char *)addr[i], ""); continue;} /* default: empty (write to OutputDir/adjoint_grad.hdf5 if active) */
 #endif
 #ifdef DEVELOPER_MODE
                 if(RestartFlag == 1 && strcmp(tag[i], "MaxNumNgbDeviation") == 0) {continue;}
@@ -4483,6 +4547,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
 #ifdef TURB_DRIVING
       StTPrev /= 2;
       StTUpdatedAt /= 2;
+#endif
+#ifdef KETJU_REGULARIZATION
+      ketju_halve_integer_times();
 #endif
       if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* every occupied bin moves down by one below */
       if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}

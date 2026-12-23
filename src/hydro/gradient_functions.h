@@ -204,6 +204,21 @@ struct GasGraddata_out_
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
     MyFloat AGS_zeta;
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+    unsigned int rg_mask;
+    MyDouble rg_drho[3][4];
+    MyDouble rg_dP[3][4];
+    MyDouble rg_dv[3][3][4];
+#ifdef DOGRAD_INTERNAL_ENERGY
+    MyDouble rg_du[3][4];
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+    MyDouble rg_dcs[3][4];
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+    MyDouble rg_dB[3][3][4];
+#endif
+#endif
 };
 
 
@@ -548,14 +563,14 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 
 #if (NUMDIMS == 3)
-    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
-    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime; /* same cell-volume definition on both sides; physical, as in the hydro faces */
+    double Particle_Size_i = cbrt(V_i) * All.cf_atime;
 #elif (NUMDIMS == 2)
-    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
-    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+    double Particle_Size_i = sqrt(V_i) * All.cf_atime;
 #else
-    double Particle_Size_j = P[j].Mass / CellP[j].Density;
-    double Particle_Size_i = local->Mass / local->GQuant.Density;
+    double Particle_Size_j = P[j].Mass / CellP[j].Density * All.cf_atime;
+    double Particle_Size_i = V_i * All.cf_atime;
 #endif
 
     /* ---- MHD constrained gradient face computation ---- */
@@ -665,7 +680,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
-    for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }
+    if(kernel->r > 0) {for(int k=0;k<3;k++) { out->GlassAcc[k] += kernel->dp[k] / (kernel->r*kernel->r*kernel->r); }} /* the self-pair (r = 0) is admitted under HYDRO_SPH and KERNEL_CRK_FACES */
 #endif
 
 #ifdef DOGRAD_INTERNAL_ENERGY
@@ -733,7 +748,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 #ifdef MAGNETIC
     {
-        double mji_dwk_r = P[j].Mass * kernel->dwk_i / kernel->r;
+        double mji_dwk_r = (kernel->r > 0) ? (P[j].Mass * kernel->dwk_i / kernel->r) : 0; /* the self-pair (r = 0) is admitted under HYDRO_SPH and KERNEL_CRK_FACES */
         double B_dot_dp_i = dot(local->GQuant.B, kernel->dp) * mji_dwk_r;
         out->DtB += B_dot_dp_i * dv;
 #ifdef DIVBCLEANING_DEDNER
@@ -745,6 +760,31 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 
 
     /* ---- GRADIENT ACCUMULATION ---- */
+#if HYDRO_REGULAR_GRID_STATIC
+    if(All.RegularGridDx[0] > 0.0)
+    {
+        int rg_ring = 0, rg_plus = 0;
+        const int rg_axis = gizmo_regular_grid::classify_orthogonal_neighbor(
+            kernel->dp, All.RegularGridDx, NUMDIMS, rg_ring, rg_plus);
+        if(rg_axis >= 0 && (rg_ring == 1 || rg_ring == 2))
+        {
+            const int slot = (rg_ring - 1) * 2 + rg_plus;
+            out->rg_mask |= (1u << (4 * rg_axis + slot));
+            out->rg_drho[rg_axis][slot] = d_rho;
+            out->rg_dP[rg_axis][slot]   = dp_pres;
+            for(int k2 = 0; k2 < 3; k2++) { out->rg_dv[k2][rg_axis][slot] = dv[k2]; }
+#ifdef DOGRAD_INTERNAL_ENERGY
+            out->rg_du[rg_axis][slot]  = du;
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+            out->rg_dcs[rg_axis][slot] = dc;
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+            for(int k2 = 0; k2 < 3; k2++) { out->rg_dB[k2][rg_axis][slot] = dB[k2]; }
+#endif
+        }
+    }
+#endif
     if(kernel->r < kernel->h_i)
     {
         double wk_for_grad = gradient_pair_weight(kernel, sph_gradients_flag_i, P[j].Mass);
@@ -827,14 +867,14 @@ void gradient_accumulate_neighbor_iter(struct GasGraddata_in_ *local, struct Gas
     if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
 
 #if (NUMDIMS == 3)
-    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density); /* same cell-volume definition on both sides */
-    double Particle_Size_i = cbrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime; /* same cell-volume definition on both sides; physical, as in the hydro faces */
+    double Particle_Size_i = cbrt(V_i) * All.cf_atime;
 #elif (NUMDIMS == 2)
-    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density);
-    double Particle_Size_i = sqrt(local->Mass / local->GQuant.Density);
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+    double Particle_Size_i = sqrt(V_i) * All.cf_atime;
 #else
-    double Particle_Size_j = P[j].Mass / CellP[j].Density;
-    double Particle_Size_i = local->Mass / local->GQuant.Density;
+    double Particle_Size_j = P[j].Mass / CellP[j].Density * All.cf_atime;
+    double Particle_Size_i = V_i * All.cf_atime;
 #endif
 
     {
@@ -937,7 +977,12 @@ gradient_slope_limiter_settings_for_vals(double kernel_radius, double condition_
 #if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
     s.h_lim = kernel_radius; s.stol = 0.1;
 #endif
-#if (SLOPE_LIMITER_TOLERANCE == 2)
+#if defined(HYDRO_SMOOTH_EXTREMA_LIMITER) && (NUMDIMS > 1) && !HYDRO_REGULAR_GRID_STATIC
+    /* Limit only at actual neighbor face half-distance (~0.25 * H -> alim = 0.0625) and allow
+       smooth quadratic extrema (Venkatakrishnan / relaxed overshoot stol = 0.5) without flattening
+       smooth vortex cores to O(h), while preserving strict positivity via pos_preserve. */
+    s.h_lim = kernel_radius; s.a_limiter = 0.0625; s.stol = 0.5;
+#elif (SLOPE_LIMITER_TOLERANCE == 2)
     s.h_lim = kernel_radius; s.a_limiter *= 0.5; s.stol = 0.125;
 #endif
 #if (SLOPE_LIMITER_TOLERANCE == 0)
@@ -1197,6 +1242,48 @@ gradient_finalize_ags_zeta_impl(MyFloat& ags_z, double numngb_i, double h_i, dou
 #endif
 
 /* Single-source-of-truth core hydro/MHD/metal slope limiters shared by host and GPU finalize. */
+#if HYDRO_REGULAR_GRID_STATIC
+static KOKKOS_INLINE_FUNCTION MyDouble
+regular_grid_eval_axis_deriv(int d, unsigned int rg_mask, const double dx[3], const MyDouble (&arr)[3][4])
+{
+    if(d >= NUMDIMS) { return (MyDouble)0; }
+    const bool hm1 = ((rg_mask & (1u << (4 * d + 0))) != 0u);
+    const bool hp1 = ((rg_mask & (1u << (4 * d + 1))) != 0u);
+    const bool hm2 = ((rg_mask & (1u << (4 * d + 2))) != 0u);
+    const bool hp2 = ((rg_mask & (1u << (4 * d + 3))) != 0u);
+    return (MyDouble)gizmo_regular_grid::compute_axis_derivative(
+        dx[d], hm1, (double)arr[d][0], hp1, (double)arr[d][1],
+        hm2, (double)arr[d][2], hp2, (double)arr[d][3],
+        HYDRO_REGULAR_GRID_LIMITER);
+}
+
+template <class GradStruct, class Passer>
+static KOKKOS_INLINE_FUNCTION void
+regular_grid_construct_core_grads_impl(GradStruct& G, const Passer& pass, const double dx[3])
+{
+    if(!(dx[0] > 0.0)) { return; }
+    const unsigned int m = pass.rg_mask;
+    for(int d = 0; d < 3; d++) {
+        G.Density[d]  = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_drho);
+        G.Pressure[d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dP);
+        for(int k = 0; k < 3; k++) {
+            G.Velocity[k][d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dv[k]);
+        }
+#ifdef DOGRAD_INTERNAL_ENERGY
+        G.InternalEnergy[d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_du);
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+        G.SoundSpeed[d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dcs);
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+        for(int k = 0; k < 3; k++) {
+            G.B[k][d] = regular_grid_eval_axis_deriv(d, m, dx, pass.rg_dB[k]);
+        }
+#endif
+    }
+}
+#endif
+
 template <class GradStruct, class Passer, class MetalArr>
 static KOKKOS_INLINE_FUNCTION void
 gradient_apply_core_slopelimiters_impl(GradStruct& G, const Passer& pass,
@@ -1212,33 +1299,52 @@ gradient_apply_core_slopelimiters_impl(GradStruct& G, const Passer& pass,
     (void)stol_diffusion; (void)stol_tmp; (void)mass_i; (void)u_pred_i; (void)cs_eff_i; (void)h_i;
     (void)divB_i; (void)BPred_i; (void)metals_i;
 
+#if !HYDRO_REGULAR_GRID_STATIC
+#if defined(HYDRO_SMOOTH_EXTREMA_LIMITER) && (NUMDIMS > 1)
+    /* Smooth quadratic extrema limiter: relax alim (0.0625) and overshoot stol (0.5) ONLY on smooth
+     * local stencils; whenever a stencil spans a shock/contact contrast (> 2x in Pressure or Density),
+     * revert to GIZMO's standard shock-safe Barth-Jespersen parameters so extreme blast waves stay TVD! */
+    const bool shock_stencil = (P_i > 0.0 && (pass.Maxima.Pressure - pass.Minima.Pressure > 0.75 * P_i))
+                            || (rho_i > 0.0 && (pass.Maxima.Density - pass.Minima.Density > 0.75 * rho_i));
+    const double alim_use = shock_stencil ? (0.25) : a_limiter;
+    const double stol_use = shock_stencil ? (0.05) : stol;
+    const double stol_rho = shock_stencil ? (0.0)  : stol;
+    local_slopelimiter_impl(G.Density, pass.Maxima.Density, pass.Minima.Density,
+                            alim_use, h_lim, stol_rho, 1, d_max, rho_i);
+#else
+    const double alim_use = a_limiter;
+    const double stol_use = stol;
     local_slopelimiter_impl(G.Density, pass.Maxima.Density, pass.Minima.Density,
                             a_limiter, h_lim, 0.0, 1, d_max, rho_i);
+#endif
     int pressure_is_positive_definite = 1;
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
     pressure_is_positive_definite = 0;
 #endif
     local_slopelimiter_impl(G.Pressure, pass.Maxima.Pressure, pass.Minima.Pressure,
-                            a_limiter, h_lim, stol, pressure_is_positive_definite, d_max, P_i);
-    stol_tmp = stol;
+                            alim_use, h_lim, stol_use, pressure_is_positive_definite, d_max, P_i);
+    stol_tmp = stol_use;
 #if defined(VISCOSITY)
-    stol_tmp = DMAX(stol, stol_diffusion);
+    stol_tmp = DMAX(stol_use, stol_diffusion);
 #endif
     for(int k1 = 0; k1 < 3; k1++) {
         local_slopelimiter_impl(G.Velocity[k1], pass.Maxima.Velocity[k1], pass.Minima.Velocity[k1],
-                                a_limiter, h_lim, stol_tmp, 0, 0, 0);
+                                alim_use, h_lim, stol_tmp, 0, 0, 0);
     }
 #ifdef DOGRAD_INTERNAL_ENERGY
-    stol_tmp = stol;
+    stol_tmp = stol_use;
 #if defined(CONDUCTION)
-    stol_tmp = DMAX(stol, stol_diffusion);
+    stol_tmp = DMAX(stol_use, stol_diffusion);
 #endif
     local_slopelimiter_impl(G.InternalEnergy, pass.Maxima.InternalEnergy, pass.Minima.InternalEnergy,
-                            a_limiter, h_lim, stol_tmp, 1, d_max, u_pred_i);
+                            alim_use, h_lim, stol_tmp, 1, d_max, u_pred_i);
 #endif
 #ifdef DOGRAD_SOUNDSPEED
     local_slopelimiter_impl(G.SoundSpeed, pass.Maxima.SoundSpeed, pass.Minima.SoundSpeed,
-                            a_limiter, h_lim, stol, 1, d_max, cs_eff_i);
+                            alim_use, h_lim, stol_use, 1, d_max, cs_eff_i);
+#endif
+#else
+    (void)G; (void)pass; (void)a_limiter; (void)h_lim; (void)d_max; (void)rho_i; (void)P_i; (void)stol;
 #endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
     for(int k1 = 0; k1 < NUM_METAL_SPECIES; k1++) {
@@ -1247,7 +1353,7 @@ gradient_apply_core_slopelimiters_impl(GradStruct& G, const Passer& pass,
     }
 #endif
 #ifdef MAGNETIC
-#ifndef MHD_CONSTRAINED_GRADIENT
+#if !defined(MHD_CONSTRAINED_GRADIENT) && !HYDRO_REGULAR_GRID_STATIC
     {
         const double v_tmp = mass_i / rho_i;
         const double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * P_i * v_tmp * v_tmp) + BPred_i.norm_sq());

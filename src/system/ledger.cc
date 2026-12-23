@@ -28,6 +28,10 @@ struct ledger_sum {int64_t limb[LEDGER_NLIMB]; int64_t n_add;};
 static struct ledger_sum *ledger_thread = NULL;      /* [thread][row]: since the last fold */
 static struct ledger_sum ledger_total[LEDGER_NROWS]; /* this rank, cumulative: carried in the restart files */
 static int ledger_nthreads = 0;
+#ifdef OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS
+static struct ledger_sum *ledger_mass_sum = NULL;   /* [thread][mass row] of the checkpoints, allocated in ledger_init */
+static int64_t *ledger_mass_bad = NULL;             /* [thread] non-finite terms left out */
+#endif
 
 static void ledger_normalize(struct ledger_sum *s)  /* carries: limbs 0..N-2 in [0, 2^32), the sign in the top limb */
 {
@@ -72,6 +76,11 @@ void ledger_init(void)
 #endif
     ledger_thread = (struct ledger_sum *) calloc((size_t) ledger_nthreads * LEDGER_NROWS, sizeof(struct ledger_sum));
     if(!ledger_thread) {printf("ledger: no memory for the rows on task %d\n", ThisTask); endrun(78201);} /* begrun polls for the stop: no task goes on without its rows */
+#ifdef OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS
+    ledger_mass_sum = (struct ledger_sum *) calloc((size_t) ledger_nthreads * LEDGER_MASS_NROWS, sizeof(struct ledger_sum));
+    ledger_mass_bad = (int64_t *) calloc((size_t) ledger_nthreads, sizeof(int64_t));
+    if(!ledger_mass_sum || !ledger_mass_bad) {printf("ledger: no memory for the mass rows on task %d\n", ThisTask); endrun(78205);} /* here, not at the first checkpoint: every task reaches its MPI_Reduce */
+#endif
 }
 
 void ledger_add(int row, double x, MyIDType id) /* from inside a module's (threaded) loop; no communication. id: the particle the term comes from */
@@ -139,15 +148,62 @@ static int ledger_collect_rows(double *val) /* state rows, fold the threads, one
 int ledger_collect(double *val) {return ledger_collect_rows(val);} /* the energy step trace, at full syncs */
 #endif
 
+#ifdef OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS
+/* the mass rows of the checkpoints (system/mass_balance_steps.cc): exact sums, one MPI_Reduce, no stop poll; a non-finite term is
+   left out and counted. Under MFV the gas mass is MassTrue plus the flux booked but not kicked yet (dMass); no metal rows there */
+int ledger_mass_rows(double *val, long long *nonfinite) /* collective; rank 0 gets the rows [Msun] and returns 1 */
+{
+    struct ledger_sum *s = ledger_mass_sum; int64_t *bad = ledger_mass_bad;
+    if(!ledger_thread || !s || !bad) {return 0;} /* not reached: begrun stops every task when ledger_init could not allocate */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, ghost_get_num_local()))
+#endif
+    for(int i = 0; i < ghost_get_num_local(); i++) /* a live ghost pool sits above the local particles */
+    {
+        int t = 0;
+#ifdef _OPENMP
+        t = omp_get_thread_num();
+#endif
+        struct ledger_sum *st = s + (size_t) t * LEDGER_MASS_NROWS;
+        double x[2] = {P[i].Mass, 0}; int r = (P[i].Type == 0) ? 0 : ((P[i].Type == 4) ? 1 : 2), nx = 1;
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        if(P[i].Type == 0) {x[0] = CellP[i].MassTrue; x[1] = CellP[i].dMass; nx = 2;} /* P.Mass is the drifted prediction */
+#endif
+        for(int k = 0; k < nx; k++) {if(isfinite(x[k])) {ledger_add_exact(st + r, x[k]);} else {bad[t]++;}}
+#if LEDGER_MASS_NROWS == 5
+        if(P[i].Type == 0 || P[i].Type == 4) {const double z = P[i].Mass * P[i].Metallicity[0]; if(isfinite(z)) {ledger_add_exact(st + ((P[i].Type == 0) ? 3 : 4), z);} else {bad[t]++;}}
+#endif
+    }
+    const int nl = LEDGER_MASS_NROWS * LEDGER_NLIMB;
+    static int64_t loc[LEDGER_MASS_NROWS * LEDGER_NLIMB + 1], glob[LEDGER_MASS_NROWS * LEDGER_NLIMB + 1];
+    loc[nl] = 0;
+    for(int t = 0; t < ledger_nthreads; t++) {loc[nl] += bad[t]; bad[t] = 0;}
+    for(int t = 1; t < ledger_nthreads; t++) {for(int r = 0; r < LEDGER_MASS_NROWS; r++) {ledger_merge(s + r, s + (size_t) t * LEDGER_MASS_NROWS + r);}}
+    for(int r = 0; r < LEDGER_MASS_NROWS; r++) {ledger_normalize(s + r); memcpy(loc + r * LEDGER_NLIMB, s[r].limb, sizeof(s[r].limb)); memset(s + r, 0, sizeof(s[r]));}
+    MPI_Reduce(loc, glob, nl + 1, MPI_INT64_T, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask != 0) {return 0;}
+    for(int r = 0; r < LEDGER_MASS_NROWS; r++)
+    {
+        struct ledger_sum c; memcpy(c.limb, glob + r * LEDGER_NLIMB, sizeof(c.limb)); ledger_normalize(&c);
+        val[r] = ledger_value(&c) * UNIT_MASS_IN_SOLAR;
+    }
+    *nonfinite = glob[nl];
+    return 1;
+}
+#endif
+
 void ledger_output(void) /* at every snapshot: rank 0 writes a line */
 {
     double val[LEDGER_NROWS];
+#ifdef OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS
+    ledger_step_checkpoint("snapshot", 1);
+#endif
     if(!ledger_collect_rows(val)) {return;}
     static FILE *fd = NULL;
     if(!fd)
     {
         char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
-        snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sledger.txt", All.OutputDir);
+        if(snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sledger.txt", All.OutputDir) >= DEFAULT_PATH_BUFFERSIZE_TOUSE) {printf("ledger: output path too long for ledger.txt\n"); endrun(78202); return;}
         if(!(fd = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("ledger: cannot open '%s'\n", buf); endrun(78202); return;}
         fseek(fd, 0, SEEK_END);
         if(ftell(fd) == 0) {fprintf(fd, "# time"); for(int r = 0; r < LEDGER_NROWS; r++) {fprintf(fd, " %s", ledger_row_names[r]);} fprintf(fd, "\n");}

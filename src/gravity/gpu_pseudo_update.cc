@@ -881,7 +881,7 @@ struct let_install_rec_view {
     MyFloat         leaf_ags_zeta;
     MyFloat         leaf_force_softening;
     int             leaf_type;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     MyIDType        leaf_id;
 #endif
 };
@@ -900,7 +900,7 @@ static KOKKOS_INLINE_FUNCTION int let_wire_decode_in_place(int kind, let_wire_re
     w.leaf_ags_zeta        = (MyFloat) 0;
     w.leaf_force_softening = (MyFloat) 0;
     w.leaf_type            = 0;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
     w.leaf_id              = (MyIDType) 0;
 #endif
     let_wire_fields(rd, w, kind);
@@ -1329,7 +1329,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         int     *f_type = ForeignLeafType;
         MyFloat *f_zeta = ForeignLeafZeta;
         MyFloat *f_soft = ForeignLeafSoft;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
         MyIDType *f_id = ForeignLeafID;
         const int f_id_cap = foreign_id_cap;
 #else
@@ -1370,7 +1370,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
                             f_type[foreign_slot] = rec.leaf_type;
                             f_zeta[foreign_slot] = rec.leaf_ags_zeta;
                             f_soft[foreign_slot] = rec.leaf_force_softening;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
                             if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
 #endif
                         }
@@ -1676,7 +1676,7 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
         int     *f_type = ForeignLeafType;
         MyFloat *f_zeta = ForeignLeafZeta;
         MyFloat *f_soft = ForeignLeafSoft;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
         MyIDType *f_id = ForeignLeafID;
         const int f_id_cap = foreign_id_cap;
 #else
@@ -1716,7 +1716,7 @@ extern "C" long long gpu_let_install_device_window(const unsigned char *d_recv_b
                             f_type[foreign_slot] = rec.leaf_type;
                             f_zeta[foreign_slot] = rec.leaf_ags_zeta;
                             f_soft[foreign_slot] = rec.leaf_force_softening;
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+#ifdef LET_FOREIGN_LEAF_IDS
                             if(f_id && foreign_slot < f_id_cap) {f_id[foreign_slot] = rec.leaf_id;}
 #endif
                         }

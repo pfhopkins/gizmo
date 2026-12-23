@@ -63,6 +63,9 @@ void kj_mstar_free_system(struct ketju_system *R)
     ketju_live_systems.erase(side); delete side->sys; delete side;
     free(R->physical_state->mass); free(R->physical_state->pos); free(R->physical_state->vel); free(R->physical_state->spin);
     free(R->physical_state); free(R->perf); free(R->options); free(R->constants);
+#ifdef KETJU_MERGERS
+    free(R->merger_infos);
+#endif
     memset(R, 0, sizeof(*R));
 }
 
@@ -70,7 +73,42 @@ void kj_mstar_free_system(struct ketju_system *R)
 void kj_mstar_release_device_state(void)
 {
     for(ketju_mstar_side *side : ketju_live_systems) {delete side->sys; side->sys = nullptr;}
+#ifndef HERMITE_FOREIGN_SOURCE_TABLE
+    let_foreign_leaf_id_release(); /* the imported leaves' IDs (LET_FOREIGN_LEAF_IDS) are Kokkos memory too */
+#endif
 }
+
+#ifdef KETJU_MERGERS
+/* the state after a run with mergers: MSTAR keeps the bodies left after mergers first, and the merged ones behind them (S.extra_index:
+   the caller's index of each slot). The state goes back in the caller's order: a merged body has mass 0 and the position and velocity of
+   the body it went into. The mergers are appended to R->merger_infos, with the caller's indices and times from the start of the call */
+static void ketju_take_state(struct ketju_system *R, const mstar::System &S, int n, int npn)
+{
+    struct ketju_system_physical_state *ps = R->physical_state;
+    const int live = S.num_particles; const double t_start = ps->time;
+    std::vector<int> slot(n), into(n, -1);
+    for(int q = 0; q < n; q++) {slot[S.extra_index[q]] = q;}
+    for(const mstar::MergerInfo &mi : S.mergers) {into[mi.extra_index2] = mi.extra_index1;}
+    ps->time = S.time;
+    for(int e = 0; e < n; e++)
+    {
+        int f = e; for(int hop = 0; hop < n && slot[f] >= live && into[f] >= 0; hop++) {f = into[f];}
+        const int q = slot[e], s = slot[f];
+        ps->mass[e] = (q < live) ? S.mass[q] : 0;
+        for(int k = 0; k < 3; k++) {ps->pos[e][k] = S.pos[3*s+k]; ps->vel[e][k] = S.vel[3*s+k]; if(e < npn) {ps->spin[e][k] = (q < S.num_pn_particles) ? S.spin[3*q+k] : 0;}}
+    }
+    const int nm = (int)S.mergers.size();
+    if(nm > 0) {R->merger_infos = (struct ketju_bh_merger_info *)realloc(R->merger_infos, (R->num_mergers + nm) * sizeof(struct ketju_bh_merger_info));}
+    for(int m = 0; m < nm; m++)
+    {
+        const mstar::MergerInfo &mi = S.mergers[m]; struct ketju_bh_merger_info &c = R->merger_infos[R->num_mergers + m];
+        c.t_merger = mi.t_merger - t_start; c.m1 = mi.m1; c.m2 = mi.m2; c.m_remnant = mi.m_remnant; c.chi1 = mi.chi1; c.chi2 = mi.chi2;
+        c.chi_remnant = mi.chi_remnant; c.v_kick = mi.v_kick; c.extra_index1 = mi.extra_index1; c.extra_index2 = mi.extra_index2;
+        c.is_collision = mi.is_collision; c.dE_collision = mi.dE_collision;
+    }
+    R->num_mergers += nm;
+}
+#endif
 
 /* integrates the state of R with MSTAR on this task; returns 0, or the code of the stop it requested, with the state unchanged */
 static int ketju_integrate_here(struct ketju_system *R, mstar::System &S, double time_interval)
@@ -112,19 +150,33 @@ static int ketju_integrate_here(struct ketju_system *R, mstar::System &S, double
     }
     const char *why = NULL;
     if(!(mtot > 0) || !std::isfinite(mtot + size)) {why = "no mass, or a mass, position or velocity that is not finite";} /* MSTAR finds no root of its tree then */
+#ifdef KETJU_MERGERS
+    else if(o->mst_algorithm != KETJU_MST_PRIM) {why = "the only mst_algorithm of this MSTAR is KETJU_MST_PRIM";}
+    else try
+    {
+        if(R->collision_radius) {S.collision_radius.assign(R->collision_radius, R->collision_radius + n);}
+        if(!S.run(time_interval)) {why = "more steps than KetjuMaxStepCount";}
+    }
+    catch(const std::exception &e) {fprintf(stderr, "KETJU: MSTAR: %s\n", e.what()); why = "MSTAR reported an error";}
+#else
     else if(R->collision_radius) {why = "collisions are not supported";}
     else if(o->mst_algorithm != KETJU_MST_PRIM) {why = "the only mst_algorithm of this MSTAR is KETJU_MST_PRIM";}
     else try {if(!S.run(time_interval)) {why = "more steps than KetjuMaxStepCount";}}
     catch(const std::exception &e) {fprintf(stderr, "KETJU: MSTAR: %s\n", e.what()); why = "MSTAR reported an error";}
     if(!why && S.num_particles != n) {why = "black holes merged, which is not handled";}
+#endif
     if(why) {fprintf(stderr, "KETJU: integration of %d bodies failed on task %d: %s\n", n, ThisTask, why); fflush(stderr); endrun(7812); return 7812;}
 
+#ifdef KETJU_MERGERS
+    ketju_take_state(R, S, n, npn);
+#else
     ps->time = S.time;
     for(int i = 0; i < n; i++)
     {
         ps->mass[i] = S.mass[i];
         for(int k = 0; k < 3; k++) {ps->pos[i][k] = S.pos[3*i+k]; ps->vel[i][k] = S.vel[3*i+k]; if(i < npn) {ps->spin[i][k] = S.spin[3*i+k];}}
     }
+#endif
     R->perf->successful_steps += (int)S.perf.successful_steps; /* the counters add up over the calls */
     R->perf->failed_steps += (int)S.perf.failed_steps;
     R->perf->kink_landings += (int)S.perf.kink_landings;
@@ -153,6 +205,12 @@ int kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
     MPI_Bcast(ps->vel, 3 * n, MPI_DOUBLE, 0, side->comm);
     MPI_Bcast(ps->spin, 3 * npn, MPI_DOUBLE, 0, side->comm);
     MPI_Bcast(R->perf, sizeof(*R->perf), MPI_BYTE, 0, side->comm);
+#ifdef KETJU_MERGERS
+    int nm = R->num_mergers; MPI_Bcast(&nm, 1, MPI_INT, 0, side->comm);
+    if(rank != 0 && nm > R->num_mergers) {R->merger_infos = (struct ketju_bh_merger_info *)realloc(R->merger_infos, nm * sizeof(struct ketju_bh_merger_info));}
+    R->num_mergers = nm;
+    if(nm > 0) {MPI_Bcast(R->merger_infos, (int)(nm * sizeof(struct ketju_bh_merger_info)), MPI_BYTE, 0, side->comm);}
+#endif
     return failed;
 }
 

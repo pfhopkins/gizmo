@@ -172,7 +172,7 @@
 #define KERNEL_U0        (0.2) // set to anything between 0 (most 'peaked') to 1 ('flattest'): values ~0.55-0.59 minimize second derivative
 #endif
 #if (NUMDIMS==1)
-#define  KERNEL_NORM  (3.0/(2.0 + KERNEL_U0)) /*!< For 1D-normalized kernel */
+#define  KERNEL_NORM  (3.0/(2.0*(1.0 + KERNEL_U0))) /*!< For 1D-normalized kernel: int_0^1 W du = (1+KERNEL_U0)/3 */
 #define  KERNEL_NMIN  2 // minimum number of neighbors for this kernel and dimension
 #define  KERNEL_NDEF  4 // default recommended number of neighbors for this kernel and dimension
 #define  KERNEL_NMAX  8 // maximum number of neighbors for this kernel and dimension
@@ -760,7 +760,7 @@ GIZMO_GPU_FUNCTION static inline double kernel_gravity(double u, double hinv, do
     }
     else if(mode == 2)
     {
-        if(u < KERNEL_U0) {wk=8.*M_PI/(5.*KERNEL_U0);} else {wk=-2.*M_PI*(KERNEL_U0*KERNEL_U0*KERNEL_U0*KERNEL_U0+u*u*u*u*(4.*u-KERNEL_U0))/(5.*(1.-KERNEL_U0)*u*u*u*u*u);}
+        if(u < KERNEL_U0) {wk=8.*M_PI/(5.*KERNEL_U0);} else {wk=-2.*M_PI*(KERNEL_U0*KERNEL_U0*KERNEL_U0*KERNEL_U0+u*u*u*u*(4.*u-5.))/(5.*(1.-KERNEL_U0)*u*u*u*u*u);}
         return KERNEL_NORM * wk * hinv3*hinv*hinv;
     }
 #endif

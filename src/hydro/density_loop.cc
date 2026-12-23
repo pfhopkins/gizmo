@@ -30,6 +30,9 @@
 #include "../solids/elastic_physics_functions.h"
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_ghost_safety_factor + hydro_density_redo (post-finalize downstream refresh) */
 #include "../system/gpu_particles_arena.h"   /* gpu_particles_arena_invalidate — pre-runner prepass mirrors legacy density.cc:183 */
+#ifdef PIC_MHD
+#include "../solids/pic_mhd_functions.h"
+#endif
 #include "density_loop.h"
 #include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_indices */
 #ifdef ML_SUPERSTEP
@@ -155,10 +158,16 @@ DensitySpec::CallScalars DensitySpec::populate_call_scalars(
     scalars.max_num_ngb_dev          = host_all->MaxNumNgbDeviation;
     scalars.min_kernel_radius        = host_all->MinKernelRadius;
     scalars.max_kernel_radius        = host_all->MaxKernelRadius;
+#ifdef HYDRO_DIFFERENTIABLE
+    scalars.diff_density_tol         = host_all->DiffDensityTol;
+#endif
 
 #ifdef SINK_PARTICLES
     scalars.sink_ngb_factor          = host_all->SinkNgbFactor;
     scalars.sink_max_accretion_radius = host_all->SinkMaxAccretionRadius;
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+    scalars.regular_grid_kernel_radius = host_all->RegularGridKernelRadius;
 #endif
 
     return scalars;
@@ -721,6 +730,9 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
     double k_time,
     double k_time_begin,
     int k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+    double k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     double k_timestep,
 #endif
@@ -814,6 +826,8 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
         if (CBE_INTEGRATOR_MASSIVE_DOES_TYPE(kp[i].Type) && IS_DUST_GRAIN(kp[i].Type)) {
             bnorm = (accum.Gas_BWeight > 0) ? 1 / accum.Gas_BWeight : 0;
         }
+    #elif defined(PIC_MHD)
+        bnorm = pic_mhd_shepard_bnorm((double)accum.Gas_BWeight);
     #endif
         for (int k = 0; k < 3; k++) kp[i].Gas_B[k] = (MyFloat)(bnorm * accum.Gas_B[k]);
   #endif
@@ -911,12 +925,46 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
   #if ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
             {
+    #if defined(HYDRO_UNSMOOTHED_MESH_VEL)
+                const double eps_pvel = 0.0;
+    #elif defined(HYDRO_EPS_PVEL_VAL)
+                const double eps_pvel = (double)(HYDRO_EPS_PVEL_VAL);
+    #else
                 const double eps_pvel = 0.3;
+    #endif
                 for (int k = 0; k < 3; ++k) {
                     kc[i].ParticleVel[k] = (MyFloat)(
                         (double)kc[i].VelPred[k] * (1.0 - eps_pvel)
                         + (double)kc[i].ParticleVel[k] * (eps_pvel / (double)kc[i].Density));
                 }
+  #if defined(HYDRO_LLOYD_STEERING_CHI)
+                {
+                    const double h_ll = (double)kp[i].KernelRadius;
+                    const double ngb_ll = DMAX((double)kp[i].NumNgb, 1.0);
+                    const double V0_ll = VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims(h_ll) / ngb_ll;
+                    const double R_ll = pow(V0_ll, 1.0 / (double)NUMDIMS);
+                    const double dfac_ll = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+                    const double dxc0 = V0_ll * dfac_ll * (double)kc[i].NV_T_face_weights[0];
+                    const double dxc1 = V0_ll * dfac_ll * (double)kc[i].NV_T_face_weights[1];
+                    const double dxc2 = V0_ll * dfac_ll * (double)kc[i].NV_T_face_weights[2];
+                    const double d_norm = sqrt(dxc0 * dxc0 + dxc1 * dxc1 + dxc2 * dxc2);
+#ifdef HYDRO_LLOYD_DEADZONE_ETA
+                    const double eta_ll = (double)(HYDRO_LLOYD_DEADZONE_ETA);
+#else
+                    const double eta_ll = 0.03;
+#endif
+                    if (d_norm > 0.5 * eta_ll * R_ll && R_ll > 0.0) {
+                        double f_ramp = (d_norm / (eta_ll * R_ll)) - 0.5;
+                        if (f_ramp > 1.0) f_ramp = 1.0;
+                        const double g_ll = (double)(EOS_GAMMA);
+                        const double cs_ll = sqrt(g_ll * (g_ll - 1.0) * DMAX((double)kc[i].InternalEnergyPred, 0.0)) * k_cf_atime;
+                        const double mag_ll = ((double)(HYDRO_LLOYD_STEERING_CHI)) * cs_ll * f_ramp * DMIN(d_norm / (0.25 * R_ll), 1.0);
+                        kc[i].ParticleVel[0] += (MyFloat)(mag_ll * (dxc0 / d_norm));
+                        if (NUMDIMS >= 2) kc[i].ParticleVel[1] += (MyFloat)(mag_ll * (dxc1 / d_norm));
+                        if (NUMDIMS >= 3) kc[i].ParticleVel[2] += (MyFloat)(mag_ll * (dxc2 / d_norm));
+                    }
+                }
+  #endif
             }
   #elif (HYDRO_FIX_MESH_MOTION==7)
             kc[i].ParticleVel[0] = kc[i].VelPred[0];
@@ -1003,6 +1051,16 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
             }
         }
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+        if (k_regular_grid_cell_vol > 0.0) {
+            kc[i].Density = (MyFloat)((double)kp[i].Mass / k_regular_grid_cell_vol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+            kc[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
+            kc[i].FaceClosureError = 0;
+#endif
+        }
+#endif
         double Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
         (void)Volume_0;
 
@@ -1021,6 +1079,37 @@ KOKKOS_INLINE_FUNCTION static void density_finalize_one_slot_device(
 
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR)
         kc[i].Density /= kc[i].FaceClosureError;
+#endif
+
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+        Volume_0 = (double)kp[i].Mass / (double)kc[i].Density;
+        kc[i].Volume_Target = Volume_0;
+        if ((k_time == k_time_begin && k_restart_flag != 2 && !(kc[i].Volume_ExplicitInt > 0))
+            || !(kc[i].Volume_ExplicitInt > 0) || !isfinite(kc[i].Volume_ExplicitInt)) {
+            kc[i].Volume_ExplicitInt = Volume_0;
+            kc[i].Volume_Pred = Volume_0;
+        } else {
+            double v_use = (kc[i].Volume_Pred > 0 && isfinite(kc[i].Volume_Pred))
+                                 ? (double)kc[i].Volume_Pred
+                                 : (double)kc[i].Volume_ExplicitInt;
+#if (NUMDIMS == 1)
+            const double v_clamp_lo = 0.50 * Volume_0, v_clamp_hi = 2.00 * Volume_0;
+#else
+            const double v_clamp_lo = 0.15 * Volume_0, v_clamp_hi = 6.00 * Volume_0;
+#endif
+            if (Volume_0 > 0.0) {
+                if (v_use < v_clamp_lo) {
+                    v_use = v_clamp_lo;
+                    kc[i].Volume_Pred = v_use;
+                    kc[i].Volume_ExplicitInt = v_use;
+                } else if (v_use > v_clamp_hi) {
+                    v_use = v_clamp_hi;
+                    kc[i].Volume_Pred = v_use;
+                    kc[i].Volume_ExplicitInt = v_use;
+                }
+            }
+            kc[i].Density = (MyFloat)((double)kp[i].Mass / v_use);
+        }
 #endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
@@ -1197,6 +1286,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
     const double k_time = host_all->Time;
     const double k_time_begin = host_all->TimeBegin;
     const int k_restart_flag = RestartFlag;
+#if HYDRO_REGULAR_GRID_STATIC
+    const double k_regular_grid_cell_vol = host_all->RegularGridCellVol;
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
     const double k_timestep = host_all->TimeStep;
 #endif
@@ -1231,6 +1323,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
                 i, d_accum[slot], d_radius[slot], nvt_opt,
                 kp, kc, eos_tables,
                 k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+                k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                 k_timestep,
 #endif
@@ -1435,6 +1530,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             const double k_time = host_all->Time;
             const double k_time_begin = host_all->TimeBegin;
             const int k_restart_flag = RestartFlag;
+#if HYDRO_REGULAR_GRID_STATIC
+            const double k_regular_grid_cell_vol = host_all->RegularGridCellVol;
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
             const double k_timestep = host_all->TimeStep;
 #endif
@@ -1453,6 +1551,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                     i, d_acc[slot], d_h[slot], nvt_opt,
                     kp, kc, eos_tables,
                     k_cf_a2inv, k_cf_atime, k_time, k_time_begin, k_restart_flag,
+#if HYDRO_REGULAR_GRID_STATIC
+                    k_regular_grid_cell_vol,
+#endif
 #if defined(RT_SOURCE_INJECTION) && defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
                     k_timestep,
 #endif
@@ -1604,6 +1705,9 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 /* BPred stores the extensive field B*V. */
                 bnorm=(accum.Gas_BWeight>0)?1/accum.Gas_BWeight:0;
             }
+    #elif defined(PIC_MHD)
+            /* BPred stores the extensive field B*V; Shepard-normalize by sum_j V_j W_ij. */
+            bnorm=pic_mhd_shepard_bnorm((double)accum.Gas_BWeight);
     #endif
             for(int k=0;k<3;k++) P[i].Gas_B[k]=(MyFloat)(bnorm*accum.Gas_B[k]);
   #endif
@@ -1714,13 +1818,47 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 set_mesh_motion(i);
   #elif ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
                 {
+    #if defined(HYDRO_UNSMOOTHED_MESH_VEL)
+                    const double eps_pvel = 0.0;
+    #elif defined(HYDRO_EPS_PVEL_VAL)
+                    const double eps_pvel = (double)(HYDRO_EPS_PVEL_VAL);
+    #else
                     const double eps_pvel = 0.3;
+    #endif
                     /* legacy: CellP[i].ParticleVel = CellP[i].VelPred*(1-eps) + CellP[i].ParticleVel*(eps/Density) */
                     for (int k = 0; k < 3; ++k) {
                         CellP[i].ParticleVel[k] = (MyFloat)(
                             (double)CellP[i].VelPred[k] * (1.0 - eps_pvel)
                             + (double)CellP[i].ParticleVel[k] * (eps_pvel / (double)CellP[i].Density));
                     }
+  #if defined(HYDRO_LLOYD_STEERING_CHI)
+                    {
+                        const double h_ll = (double)P[i].KernelRadius;
+                        const double ngb_ll = DMAX((double)P[i].NumNgb, 1.0);
+                        const double V0_ll = VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims(h_ll) / ngb_ll;
+                        const double R_ll = pow(V0_ll, 1.0 / (double)NUMDIMS);
+                        const double dfac_ll = (NUMDIMS > 1) ? (1.0 / (double)(NUMDIMS - 1)) : 1.0;
+                        const double dxc0 = V0_ll * dfac_ll * (double)CellP[i].NV_T_face_weights[0];
+                        const double dxc1 = V0_ll * dfac_ll * (double)CellP[i].NV_T_face_weights[1];
+                        const double dxc2 = V0_ll * dfac_ll * (double)CellP[i].NV_T_face_weights[2];
+                        const double d_norm = sqrt(dxc0 * dxc0 + dxc1 * dxc1 + dxc2 * dxc2);
+#ifdef HYDRO_LLOYD_DEADZONE_ETA
+                        const double eta_ll = (double)(HYDRO_LLOYD_DEADZONE_ETA);
+#else
+                        const double eta_ll = 0.03;
+#endif
+                        if (d_norm > 0.5 * eta_ll * R_ll && R_ll > 0.0) {
+                            double f_ramp = (d_norm / (eta_ll * R_ll)) - 0.5;
+                            if (f_ramp > 1.0) f_ramp = 1.0;
+                            const double g_ll = (double)(EOS_GAMMA);
+                            const double cs_ll = sqrt(g_ll * (g_ll - 1.0) * DMAX((double)CellP[i].InternalEnergyPred, 0.0)) * host_all->cf_atime;
+                            const double mag_ll = ((double)(HYDRO_LLOYD_STEERING_CHI)) * cs_ll * f_ramp * DMIN(d_norm / (0.25 * R_ll), 1.0);
+                            CellP[i].ParticleVel[0] += (MyFloat)(mag_ll * (dxc0 / d_norm));
+                            if (NUMDIMS >= 2) CellP[i].ParticleVel[1] += (MyFloat)(mag_ll * (dxc1 / d_norm));
+                            if (NUMDIMS >= 3) CellP[i].ParticleVel[2] += (MyFloat)(mag_ll * (dxc2 / d_norm));
+                        }
+                    }
+  #endif
                 }
   #elif (HYDRO_FIX_MESH_MOTION==7)
                 CellP[i].ParticleVel[0] = CellP[i].VelPred[0];
@@ -1809,6 +1947,16 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 }
             }
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+            if (host_all->RegularGridCellVol > 0.0) {
+                CellP[i].Density = (MyFloat)((double)P[i].Mass / host_all->RegularGridCellVol);
+#ifdef HYDRO_KERNEL_SURFACE_VOLCORR
+                CellP[i].FaceClosureError = 1; /* the surface volume factor: no correction on the grid */
+#else
+                CellP[i].FaceClosureError = 0;
+#endif
+            }
+#endif
             double Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;
 
 #ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
@@ -1830,6 +1978,40 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             /* FaceClosureError stays dimensionless and must not be overwritten with a cell volume: without the surface
                correction the face reconstruction reads it as a leak fraction (a volume there forced first-order faces
                everywhere); with it, it holds the surface volume factor applied above */
+
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1)
+            Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;
+            CellP[i].Volume_Target = Volume_0;
+            if ((host_all->Time == host_all->TimeBegin && RestartFlag != 2 && !(CellP[i].Volume_ExplicitInt > 0))
+                || !(CellP[i].Volume_ExplicitInt > 0) || !isfinite(CellP[i].Volume_ExplicitInt)) {
+                CellP[i].Volume_ExplicitInt = Volume_0;
+                CellP[i].Volume_Pred = Volume_0;
+            } else {
+                double v_use = (CellP[i].Volume_Pred > 0 && isfinite(CellP[i].Volume_Pred))
+                                     ? (double)CellP[i].Volume_Pred
+                                     : (double)CellP[i].Volume_ExplicitInt;
+                /* Guard against extreme shock-front volume divergence vs kernel volume (e.g. 10^9 LeBlanc blast
+                 * where h_i changes by 10^3 across 4 neighbors in a single step), while remaining 100% inactive
+                 * across all smooth / subsonic / moderate-Mach and sheared 2D/3D flows! */
+#if (NUMDIMS == 1)
+                const double v_clamp_lo = 0.50 * Volume_0, v_clamp_hi = 2.00 * Volume_0;
+#else
+                const double v_clamp_lo = 0.15 * Volume_0, v_clamp_hi = 6.00 * Volume_0;
+#endif
+                if (Volume_0 > 0.0) {
+                    if (v_use < v_clamp_lo) {
+                        v_use = v_clamp_lo;
+                        CellP[i].Volume_Pred = v_use;
+                        CellP[i].Volume_ExplicitInt = v_use;
+                    } else if (v_use > v_clamp_hi) {
+                        v_use = v_clamp_hi;
+                        CellP[i].Volume_Pred = v_use;
+                        CellP[i].Volume_ExplicitInt = v_use;
+                    }
+                }
+                CellP[i].Density = (MyFloat)((double)P[i].Mass / v_use);
+            }
+#endif
 
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
             Volume_0 = (double)P[i].Mass / (double)CellP[i].Density;
@@ -2045,6 +2227,9 @@ void density(void)
                 struct particle_data *kp = P;
                 const double k_max_kr = host_all->MaxKernelRadius;
                 const double k_atime = host_all->cf_atime;
+#if HYDRO_REGULAR_GRID_STATIC
+                const double k_rg_kr = host_all->RegularGridKernelRadius;
+#endif
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
                 const double k_coupling_maxsoft = 2.0 / (((host_all->UnitLength_in_cm / host_all->HubbleParam) / 3.085678e21) * k_atime);
 #endif
@@ -2066,6 +2251,12 @@ void density(void)
 #if (SINGLE_STAR_SINK_FORMATION & 8)
                         kp[i].Sink_Ngb_Flag = 0;
 #endif
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+                        if (kp[i].Type == 0 && k_rg_kr > 0.0) {
+                            kp[i].KernelRadius = (MyFloat)k_rg_kr;
+                            return;
+                        }
 #endif
                         double maxsoft = k_max_kr;
 #if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) && defined(GALSF)
@@ -2132,6 +2323,11 @@ void density(void)
                 (P[i].KernelRadius > 0.99 * maxsoft)) {
                 P[i].KernelRadius = 0.99 * maxsoft;
             }
+#if HYDRO_REGULAR_GRID_STATIC
+            if (P[i].Type == 0 && host_all->RegularGridKernelRadius > 0.0) {
+                P[i].KernelRadius = (MyFloat)host_all->RegularGridKernelRadius;
+            }
+#endif
         }
         }
     }
@@ -2176,6 +2372,57 @@ void density(void)
     if (runner_completed) {
         finalize_ok = (density_finalize_post_runner(active_list_concat, aux, host_all) != 0);
     }
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) && (NUMDIMS > 1) && !defined(HYDRO_VOLUME_CORRECTIONS)
+    {
+        /* Make admission collective across MPI_COMM_WORLD before the volume-sum Allreduce so a
+         * rank-local failure in density_finalize_post_runner (or device-residency mismatch)
+         * cannot leave some ranks entering MPI_Allreduce while others skip it. */
+        int swept_vol_ok = (runner_completed && finalize_ok && !gizmo_particle_storage_is_device_resident()) ? 1 : 0;
+        if (NTask > 1) {
+            MPI_Allreduce(MPI_IN_PLACE, &swept_vol_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        }
+        if (swept_vol_ok) {
+            double local_vsum = 0.0;
+            for (int i = 0; i < N_gas; i++) {
+                if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
+                    local_vsum += (double)CellP[i].Volume_Target;
+                }
+            }
+            double global_vsum = 0.0;
+            MPI_Allreduce(&local_vsum, &global_vsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+            double v_box = (double)boxSize_X;
+#if (NUMDIMS >= 2)
+            v_box *= (double)boxSize_Y;
+#endif
+#if (NUMDIMS >= 3)
+            v_box *= (double)boxSize_Z;
+#endif
+            double v_scale = (global_vsum > 0 && v_box > 0) ? (v_box / global_vsum) : 1.0;
+            /* Only apply global box-volume normalization when total kernel volume agrees with v_box to within 0.5%
+             * (smooth periodic boxes); across extreme unresolved 10^3 shock jumps (e.g. 1D LeBlanc contact where the
+             * 2 unsmoothed jump cells inflate global_vsum by ~2%), rescaling every cell globally would shift the
+             * uniform upstream plateau rho = 1 by -2%! */
+            if (fabs(v_scale - 1.0) > 5.0e-3) {
+                v_scale = 1.0;
+            }
+            const bool init_step = (host_all->Time == host_all->TimeBegin && RestartFlag != 2);
+            for (int i = 0; i < N_gas; i++) {
+                if (P[i].Type == 0 && P[i].Mass > 0 && CellP[i].Volume_Target > 0) {
+                    CellP[i].Volume_Target *= v_scale;
+#if !defined(INPUT_READ_IC_DENSITY)
+                    if (init_step) {
+                        CellP[i].Volume_ExplicitInt = CellP[i].Volume_Target;
+                        CellP[i].Volume_Pred = CellP[i].Volume_Target;
+                        CellP[i].Density = (MyFloat)((double)P[i].Mass / (double)CellP[i].Volume_Pred);
+                        refresh_eos_and_project(i, STATE_COPY_PREDICTED);
+                    }
+#endif
+                }
+            }
+            gpu_particles_arena_refresh_from_host(NumPart, P, CellP, "density_swept_vol_from_host");
+        }
+    }
+#endif
     /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
     if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
         + aux.per_active_final_h.capacity() * sizeof(double)

@@ -14,8 +14,10 @@
    when it runs: the state (ketju_state_change_units), G and c (ketju_set_constants), and the options with a dimension, which the
    caller sets: star_star_softening (length) and external_tidal_tensor (1 / time^2). Positions and velocities are best given
    relative to the centre of mass: the caller knows it, in comoving and periodic coordinates too, and moves it.
-   comm is not copied: it has to exist until the last run of the group. collision_radius, mergers and an mst_algorithm other than
-   KETJU_MST_PRIM are not supported: such a group is not integrated. */
+   comm is not copied: it has to exist until the last run of the group. An mst_algorithm other than KETJU_MST_PRIM is not supported, and
+   without KETJU_MERGERS neither are collision_radius and mergers: such a group is not integrated. With KETJU_MERGERS the state comes back
+   in the order it was given, a merged body with mass 0 and the position and velocity of the body it went into, and the mergers of the
+   run are appended to merger_infos (indices in that order, times from the start of the run). */
 void kj_mstar_create_system(struct ketju_system *R, int num_pn_particles, int num_other_particles, MPI_Comm comm);
 /* advances the state by time_interval; MSTAR ends within options->output_time_relative_tolerance x time_interval of it, and
    physical_state->time is the time reached. Returns 0, or on all tasks of comm a code > 0 if the integration failed: the state is then
