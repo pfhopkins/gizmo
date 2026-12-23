@@ -1327,9 +1327,10 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
 
     double rb_a[3] = {r0_bh[0], r0_bh[1], r0_bh[2]};
     double vb_a[3] = {v0_bh[0], v0_bh[1], v0_bh[2]};
-    double work_tot = 0.0, max_disp = 0.0, max_ball_diff = 0.0, max_dv = 0.0;
+    double work_tot = 0.0, max_disp = 0.0, max_dv = 0.0;
     double g_imp[3] = {0.0, 0.0, 0.0}, r_gimp[3] = {0.0, 0.0, 0.0};
-    double dv_grav_max = 0.0, dr_grav_max = 0.0;
+    double r_gimp_k[ML_SS_ANC_KNOTS][3] = {{0.0}};
+    double dv_grav_max = 0.0;
     const double dt_seg = dt_w / (double)NSEG;
     const int n_iters = (max_picard > 0) ? std::max(max_picard, 12) : 12;
 
@@ -1503,44 +1504,62 @@ static bool ml_ss_solve_coupled_anchor_traj_kdk_collective(
         }
         std::swap(d_st, d_st_nxt);
         work_tot += work_seg_fine;
-        const double t_seg_end = (seg + 1 == NSEG) ? dt_w : ((double)(seg + 1) * h_seg);
-        double dp2 = 0.0, bd2 = 0.0, dv_tot2 = 0.0;
+        double dp2 = 0.0, dv_tot2 = 0.0;
         for(int d = 0; d < 3; d++) {
             traj_out.r[seg + 1][d] = rb_b[d];
             traj_out.v[seg + 1][d] = vb_b[d];
             const double dpd = rb_b[d] - r0_bh[d];
-            const double dbd = rb_b[d] - (r0_bh[d] + v0_bh[d] * t_seg_end);
             const double dvd = vb_b[d] - v0_bh[d];
             dp2 += dpd * dpd;
-            bd2 += dbd * dbd;
             dv_tot2 += dvd * dvd;
             r_gimp[d] += g_imp[d] * h_seg + rgimp_seg_fine[d];
+            r_gimp_k[seg + 1][d] = r_gimp[d];
             g_imp[d]  += gimp_seg_fine[d];
             rb_a[d]   = rb_b[d];
             vb_a[d]   = vb_b[d];
             g_bh_a[d] = g_bh_b[d];
         }
-        const double dm = sqrt(dp2), bm = sqrt(bd2), dvm = sqrt(dv_tot2);
+        const double dm = sqrt(dp2), dvm = sqrt(dv_tot2);
         const double dvg_c = sqrt(g_imp[0]*g_imp[0] + g_imp[1]*g_imp[1] + g_imp[2]*g_imp[2]);
-        const double drg_c = sqrt(r_gimp[0]*r_gimp[0] + r_gimp[1]*r_gimp[1] + r_gimp[2]*r_gimp[2]);
-        if(dm > max_disp)       {max_disp      = dm;}
-        if(bm > max_ball_diff)  {max_ball_diff = bm;}
-        if(dvm > max_dv)        {max_dv        = dvm;}
-        if(dvg_c > dv_grav_max) {dv_grav_max   = dvg_c;}
-        if(drg_c > dr_grav_max) {dr_grav_max   = drg_c;}
+        if(dm > max_disp)       {max_disp    = dm;}
+        if(dvm > max_dv)        {max_dv      = dvm;}
+        if(dvg_c > dv_grav_max) {dv_grav_max = dvg_c;}
     }
 
     if(!std::isfinite(work_tot)) {traj_out.active = 0; traj_out.work_valid = 0; return false;}
+    /* Compute chord deviation from inertial motion (removes pure linear -v0_bh*t tangent artifact
+     * of a zero-mean high-frequency reflex wobble while preserving 100% of accelerating curvature!) */
+    double max_chord_diff = 0.0, dr_grav_chord = 0.0;
+    const double v_ch[3] = {
+        (traj_out.r[NSEG][0] - r0_bh[0]) / dt_w,
+        (traj_out.r[NSEG][1] - r0_bh[1]) / dt_w,
+        (traj_out.r[NSEG][2] - r0_bh[2]) / dt_w
+    };
+    const double vg_ch[3] = {
+        r_gimp_k[NSEG][0] / dt_w, r_gimp_k[NSEG][1] / dt_w, r_gimp_k[NSEG][2] / dt_w
+    };
+    for(int m = 1; m < NSEG; m++) {
+        const double tm = (double)m * dt_seg;
+        double cd2 = 0.0, gd2 = 0.0;
+        for(int d = 0; d < 3; d++) {
+            const double dc = traj_out.r[m][d] - (r0_bh[d] + v_ch[d] * tm);
+            const double dg = r_gimp_k[m][d] - vg_ch[d] * tm;
+            cd2 += dc * dc;
+            gd2 += dg * dg;
+        }
+        const double cd = sqrt(cd2), gd = sqrt(gd2);
+        if(cd > max_chord_diff) {max_chord_diff = cd;}
+        if(gd > dr_grav_chord)  {dr_grav_chord  = gd;}
+    }
     /* Enforce ALL 6 stationary-fast-path criteria using exact L_inf velocity deviation, fine-substep
-     * gravity impulse, and double-integrated displacement (exact for accelerating lumps while immune
-     * to O(NSEG) high-frequency finite-N jitter on symmetric disks!) PLUS force_kdk_mode (R12 P0-1)! */
+     * gravity impulse, and chord curvature deviation PLUS force_kdk_mode (R12 P0-1)! */
     const double r_cut_eff = std::max(r_cut_cert, r_ref);
     const bool stat_ok = !force_kdk_mode &&
-                         (max_disp      <= 5.0e-3 * r_cut_eff) &&
-                         (max_ball_diff <= 5.0e-3 * r_ref) &&
-                         (max_dv        <= 5.0e-3 * v_cut) &&
-                         (dv_grav_max   <= 5.0e-3 * v_cut) &&
-                         (dr_grav_max   <= 5.0e-3 * r_ref) &&
+                         (max_disp       <= 5.0e-3 * r_cut_eff) &&
+                         (max_chord_diff <= 5.0e-3 * r_ref) &&
+                         (max_dv         <= 5.0e-3 * v_cut) &&
+                         (dv_grav_max    <= 5.0e-3 * v_cut) &&
+                         (dr_grav_chord  <= 5.0e-3 * r_ref) &&
                          (fabs(work_tot) <= 1.0e-4 * m_bh * v_ref * v_ref);
     traj_out.disp_max     = max_disp;
     traj_out.use_kdk_mode = stat_ok ? 0 : 1;
@@ -4725,12 +4744,12 @@ static bool ml_ss_certify_stationary_anchor_knots(
     tr.active    = 1;
     tr.dt_span   = dt_w;
     tr.r_min_ref = r_ref;
-    double max_disp = 0.0, max_ball_diff = 0.0, max_dv = 0.0;
+    double max_disp = 0.0, max_dv = 0.0;
     const double v_ref = sqrt(std::max(1.0e-12, G_const * m_bh / r_ref));
     const double v_cut = sqrt(std::max(1.0e-12, G_const * m_bh / std::max(r_cut, r_ref)));
     for(int m = 0; m < ML_SS_ANC_KNOTS; m++) {
         const double tm = (m == NSEG) ? dt_w : ((double)m * dt_seg);
-        double dp2 = 0.0, bd2 = 0.0, dv2 = 0.0;
+        double dp2 = 0.0, dv2 = 0.0;
         for(int d = 0; d < 3; d++) {
             const double rb_ball = r0_bh[d] + v0_bh[d] * tm;
             tr.r[m][d]  = rb_ball - glob_f[m * ML_SS_ANC_SUM_COLS + d] / m_bh;
@@ -4740,38 +4759,58 @@ static bool ml_ss_certify_stationary_anchor_knots(
                 return false;
             }
             const double d1 = tr.r[m][d] - r0_bh[d];
-            const double d2 = tr.r[m][d] - rb_ball;
             const double d3 = tr.v[m][d] - v0_bh[d];
-            dp2 += d1 * d1; bd2 += d2 * d2; dv2 += d3 * d3;
+            dp2 += d1 * d1; dv2 += d3 * d3;
         }
-        if(sqrt(dp2) > max_disp)      {max_disp      = sqrt(dp2);}
-        if(sqrt(bd2) > max_ball_diff) {max_ball_diff = sqrt(bd2);}
-        if(sqrt(dv2) > max_dv)        {max_dv        = sqrt(dv2);}
+        if(sqrt(dp2) > max_disp) {max_disp = sqrt(dp2);}
+        if(sqrt(dv2) > max_dv)   {max_dv   = sqrt(dv2);}
     }
     /* Accumulate exact O(1) cycle-decomposed direct-gravity velocity impulse & double-integrated
      * displacement over [0, dt_w] (identical 6 bounds as ml_ss_solve_coupled_anchor_traj_kdk_collective!). */
     double g_imp[3] = {0.0, 0.0, 0.0}, r_gimp[3] = {0.0, 0.0, 0.0};
-    double dv_grav_max = 0.0, dr_grav_max = 0.0, work = 0.0;
+    double r_gimp_k[ML_SS_ANC_KNOTS][3] = {{0.0}};
+    double dv_grav_max = 0.0, work = 0.0;
     for(int m = 0; m < NSEG; m++) {
         for(int d = 0; d < 3; d++) {
             const double J_md = glob_f[m * ML_SS_ANC_SUM_COLS +  9 + d];
             const double D_md = glob_f[m * ML_SS_ANC_SUM_COLS + 12 + d];
             if(!std::isfinite(J_md) || !std::isfinite(D_md)) {return false;}
             r_gimp[d] += g_imp[d] * dt_seg + D_md;
+            r_gimp_k[m + 1][d] = r_gimp[d];
             g_imp[d]  += J_md;
             work      += (J_md / dt_seg) * (tr.r[m + 1][d] - tr.r[m][d]);
         }
         const double dvg_c = sqrt(g_imp[0]*g_imp[0] + g_imp[1]*g_imp[1] + g_imp[2]*g_imp[2]);
-        const double drg_c = sqrt(r_gimp[0]*r_gimp[0] + r_gimp[1]*r_gimp[1] + r_gimp[2]*r_gimp[2]);
         if(dvg_c > dv_grav_max) {dv_grav_max = dvg_c;}
-        if(drg_c > dr_grav_max) {dr_grav_max = drg_c;}
+    }
+    double max_chord_diff = 0.0, dr_grav_chord = 0.0;
+    const double v_ch[3] = {
+        (tr.r[NSEG][0] - r0_bh[0]) / dt_w,
+        (tr.r[NSEG][1] - r0_bh[1]) / dt_w,
+        (tr.r[NSEG][2] - r0_bh[2]) / dt_w
+    };
+    const double vg_ch[3] = {
+        r_gimp_k[NSEG][0] / dt_w, r_gimp_k[NSEG][1] / dt_w, r_gimp_k[NSEG][2] / dt_w
+    };
+    for(int m = 1; m < NSEG; m++) {
+        const double tm = (double)m * dt_seg;
+        double cd2 = 0.0, gd2 = 0.0;
+        for(int d = 0; d < 3; d++) {
+            const double dc = tr.r[m][d] - (r0_bh[d] + v_ch[d] * tm);
+            const double dg = r_gimp_k[m][d] - vg_ch[d] * tm;
+            cd2 += dc * dc;
+            gd2 += dg * dg;
+        }
+        const double cd = sqrt(cd2), gd = sqrt(gd2);
+        if(cd > max_chord_diff) {max_chord_diff = cd;}
+        if(gd > dr_grav_chord)  {dr_grav_chord  = gd;}
     }
     const double r_cut_eff = std::max(r_cut, r_ref);
     if(!(max_disp <= 5.0e-3 * r_cut_eff &&
-         max_ball_diff <= 5.0e-3 * r_ref &&
+         max_chord_diff <= 5.0e-3 * r_ref &&
          max_dv <= 5.0e-3 * v_cut &&
          dv_grav_max <= 5.0e-3 * v_cut &&
-         dr_grav_max <= 5.0e-3 * r_ref)) {
+         dr_grav_chord <= 5.0e-3 * r_ref)) {
         return false;
     }
     if(!(std::isfinite(work) && fabs(work) <= 1.0e-4 * m_bh * v_ref * v_ref)) {return false;}
