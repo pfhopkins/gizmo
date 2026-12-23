@@ -797,6 +797,7 @@ static void ketju_write_back(const struct ketju_result &r, integertime step, std
 #ifdef KETJU_MERGERS
     if(r.Merged) {ketju_apply_merger(i, r);}
 #endif
+    host_walk_shadow_update_particle(i); /* other particles' walks drift the member with the chord velocity */
     P[i].KetjuIntegrated = 1;
     moved.push_back(i);
 }

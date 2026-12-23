@@ -6895,7 +6895,9 @@ int let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos
 {
     const MyIDType key = let_ketju_leaf_key(id, child);
     const int base = All.TreeNodeIndexBase + MaxNodes;
-    if(KetjuForeignLeafGeneration != force_treebuild_generation()) {KetjuForeignLeaf.clear(); KetjuForeignLeafScanned = 0; KetjuForeignLeafGeneration = force_treebuild_generation();}
+    if(KetjuForeignLeafGeneration != force_treebuild_generation() || Numforeignnodes < KetjuForeignLeafScanned) { /* a new tree, or the old one retired by a domain decomposition: its leaves are gone */
+        KetjuForeignLeaf.clear(); KetjuForeignLeafScanned = 0; KetjuForeignLeafGeneration = force_treebuild_generation();
+    }
     for(int slot = KetjuForeignLeafScanned; slot < Numforeignnodes && ForeignLeafID && slot < ForeignLeafIDCap; slot++)
     {
         if(ForeignLeafTag[slot] != LET_LEAF_TAG_REAL_LEAF || ForeignLeafType[slot] != 4) {continue;}
