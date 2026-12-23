@@ -8,6 +8,7 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <Kokkos_Core.hpp> /* before the GIZMO headers, as in every GPU-compiled file: the device pass needs the backend's atomics (gpu_device_error_sentinel.h) */
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
