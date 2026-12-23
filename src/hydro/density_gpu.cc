@@ -5555,6 +5555,140 @@ int transport_restore_full_unpack_device(const int *d_slots, const char *d_buf, 
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL */
 
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+
+template <typename TeamMember>
+struct TsubRestoreDeltaTeamPolicy {
+    const TeamMember &team;
+    template <typename Fn>
+    KOKKOS_INLINE_FUNCTION void single(Fn &&fn) const {
+        Kokkos::single(Kokkos::PerTeam(team), fn);
+    }
+    KOKKOS_INLINE_FUNCTION void copy_bytes(void *dst, const void *src, size_t n) const {
+        tsub_team_copy_bytes(team, dst, src, n);
+    }
+};
+
+int transport_restore_delta_pack_device(const int *d_slots, char *d_buf, int n, size_t rb)
+{
+    if(rb != sizeof(struct transport_restore_delta_payload)
+       || gizmo_particle_storage_is_device_resident() == 0) {
+        return 0;
+    }
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    if((reinterpret_cast<uintptr_t>(d_buf) % alignof(struct transport_restore_delta_payload)) != 0u) {return 0;}
+    const struct particle_data *P_d = P;
+    const struct gas_cell_data *C_d = CellP;
+    const int ngas = N_gas;
+    const int ntot = NumPart;
+    auto *dst_arr = reinterpret_cast<struct transport_restore_delta_payload *>(d_buf);
+    try {
+        using Exec = Kokkos::DefaultExecutionSpace;
+        const Exec exec;
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(exec, n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("tsub_restore_delta_pack_dev", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
+                const int s = d_slots[k];
+                auto &dst = dst_arr[k];
+                tsub_team_zero_bytes(team, &dst, sizeof(dst));
+                if(s < 0 || s >= ntot) {return;}
+                team.team_barrier();
+                const struct particle_data &p = P_d[s];
+                const bool is_gas = (p.Type == 0 && s < ngas);
+                transport_restore_delta_pack_with_policy(
+                    p, is_gas ? &C_d[s] : nullptr, is_gas, dst,
+                    TsubRestoreDeltaTeamPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
+            });
+        if(ghost_pack_fence_deferred()) {
+            if(tsub_check_launch_error_unfenced("tsub_restore_delta_pack_dev", n)) {return -1;}
+        } else {
+            exec.fence("tsub_restore_delta_pack_dev_fence");
+            ghost_plan_device_recv_fenced();
+            if(gizmo_gpu_check_last_error("tsub_restore_delta_pack_dev", n, 0)) {return -1;}
+        }
+    } catch(...) {
+        try { Kokkos::fence("tsub_restore_delta_pack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_restore_delta_pack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_restore_delta_pack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+
+int transport_restore_delta_unpack_device(const int *d_slots, const char *d_buf, int n, size_t rb,
+                                          const int *h_slots, int class_id)
+{
+    if(rb != sizeof(struct transport_restore_delta_payload)
+       || gizmo_particle_storage_is_device_resident() == 0) {
+        return 0;
+    }
+    if(n == -2) {return 1;}
+    if(!d_slots && !d_buf && n == 0) {return 1;}
+    if(n <= 0) {return 1;}
+    if((reinterpret_cast<uintptr_t>(d_buf) % alignof(struct transport_restore_delta_payload)) != 0u) {return 0;}
+    struct particle_data *P_d = P;
+    struct gas_cell_data *C_d = CellP;
+    const int ntot = NumPart;
+    const int max_gas = All.MaxPartGas;
+    const integertime ti_cur = All.Ti_Current;
+    const auto *src_arr = reinterpret_cast<const struct transport_restore_delta_payload *>(d_buf);
+    try {
+        using Exec = Kokkos::DefaultExecutionSpace;
+#if defined(KOKKOS_ENABLE_HIP)
+        const Kokkos::TeamPolicy<Exec> policy(n, 64);
+#elif defined(KOKKOS_ENABLE_CUDA)
+        const Kokkos::TeamPolicy<Exec> policy(n, 128);
+#else
+        const Kokkos::TeamPolicy<Exec> policy(n, Kokkos::AUTO);
+#endif
+        Kokkos::parallel_for("tsub_restore_delta_unpack_dev", policy,
+            KOKKOS_LAMBDA(const Kokkos::TeamPolicy<Exec>::member_type &team) {
+                const int k = team.league_rank();
+                const int s = d_slots[k];
+                if(s < 0 || s >= ntot) {return;}
+                const auto &src = src_arr[k];
+                const bool is_gas = (src.Type == 0 && s < max_gas);
+                transport_restore_delta_unpack_with_policy(
+                    P_d[s], is_gas ? &C_d[s] : nullptr, is_gas, ti_cur, src,
+                    TsubRestoreDeltaTeamPolicy<Kokkos::TeamPolicy<Exec>::member_type>{team});
+            });
+        if(class_id >= 0) {
+            g_transport_setup_pending = true;
+            if(tsub_check_launch_error_unfenced("tsub_restore_delta_unpack_dev", n)) {return -1;}
+        } else if(h_slots) {
+            Kokkos::fence("tsub_restore_delta_unpack_dev_fence");
+            if(gizmo_gpu_check_last_error("tsub_restore_delta_unpack_dev", n, 0)) {return -1;}
+        } else {
+            if(tsub_check_launch_error_unfenced("tsub_restore_delta_unpack_dev", n)) {return -1;}
+        }
+    } catch(...) {
+        try { Kokkos::fence("tsub_restore_delta_unpack_dev_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003,
+                "transport_restore_delta_unpack_device: recovery fence failed",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        gizmo_request_controlled_stop(90009001, "transport_restore_delta_unpack_device: kernel failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return -1;
+    }
+    return 1;
+}
+#endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA */
+
 #ifdef TRANSPORT_SUBCYCLE
 /* Coalesced team visitors sharing the exact SSOT field order of transport_substep_ghost_fields
  * and transport_gradient_ghost_fields (hydro_pair_types.h). Every lane in a team takes the

@@ -102,6 +102,8 @@ struct GxCorridorDiag {
     long long gpu_sender_ok = 0, gpu_sender_declined = 0, gpu_sender_fb_q = 0, vol_aborts = 0;
     long long sender_declines[GX_SENDER_DECLINE_COUNT] = {};
     long long fb3_indexed_rows = 0;
+    long long fb3_reasons[4] = {};
+    long long hybrid_direct_ok = 0;
     long long sender_captured_envelopes = 0, sender_capture_overflows = 0;
     long long gpu_sender_flat_ok = 0;
     long long fullrec_win_ok = 0, fullrec_rounds = 0, lazy_prov_skips = 0;
@@ -176,7 +178,9 @@ static void gx_corridor_diag_report()
         d.sender_declines[GX_SENDER_TREE_TIME], d.sender_declines[GX_SENDER_REACH],
         d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_declines[GX_SENDER_FLAT],
         d.sender_retry, d.sender_retry_reach,
-        d.sender_captured_envelopes, d.sender_capture_overflows};
+        d.sender_captured_envelopes, d.sender_capture_overflows,
+        d.fb3_reasons[0], d.fb3_reasons[1], d.fb3_reasons[2], d.fb3_reasons[3],
+        d.hybrid_direct_ok};
     long long global_sender[sizeof(local_sender) / sizeof(local_sender[0])] = {};
     double sum_times[4], max_times[4];
     long long max_counts[5];
@@ -236,9 +240,11 @@ static void gx_corridor_diag_report()
            local_counts[2], max_counts[2], local_counts[3], max_counts[3], local_counts[4], max_counts[4]);
     printf("..gi_corridor_sender (cumulative, rank sum except fb3_indexed_rows rank0): setup=%lld tree_view=%lld tree_time=%lld "
            "reach=%lld reach_upload=%lld flat=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld "
+           "fb3_r[noslot/badspan/norev/lin]=%lld/%lld/%lld/%lld hybrid_direct_ok=%lld "
            "captured_envelopes=%lld capture_overflows=%lld\n",
            global_sender[0], global_sender[1], global_sender[2], global_sender[3],
            global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows,
+           global_sender[10], global_sender[11], global_sender[12], global_sender[13], global_sender[14],
            global_sender[8], global_sender[9]);
     fflush(stdout);
 }
@@ -778,6 +784,9 @@ static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec,
      * function. Counts even single-rank early-out cases by design. See
      * declarations/lifecycle_counters.h. */
     g_ghost_import_counter++;
+    /* Any intervening ghost import may overwrite the ghost tail slots P[NumPart..];
+     * fail-closed mark any parked pool's tail slots as clobbered. */
+    ghost_pool_note_parked_mutation(1, 0);
 
     /* Every request is answered by request-driven discovery, whatever its search
      * mode: ONEWAY opens on the query's own radius, SYMMETRIC on the per-type
@@ -3019,6 +3028,7 @@ static void gx_walk_export_discover(
     auto &tsend = s_tsend;
     struct gx_walk_export_device_result device_sender_result{};
     int device_sender_done = 0;
+    bool hybrid_gpu_in_window = false;
     GizmoLetMpiWindows envelope_windows{};
     const bool symmetric_gpu_receiver = search_mode == NGB_SEARCH_SYMMETRIC && !gizmo_gpu_memory_is_host_coherent();
     const bool envelope_direct = allow_resident && res && symmetric_gpu_receiver && NTask <= (1 << 16)
@@ -3050,23 +3060,56 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.sender_retry += device_sender_result.retry_queries;
             g_gx_corridor_diag.sender_retry_reach += device_sender_result.retry_reach_queries;
             g_gx_corridor_diag.fb3_indexed_rows += device_sender_result.fb3_indexed_rows;
+            for(int r = 0; r < 4; ++r) {g_gx_corridor_diag.fb3_reasons[r] += device_sender_result.fb3_reasons[r];}
             g_gx_corridor_diag.sender_captured_envelopes += device_sender_result.captured_envelopes;
             g_gx_corridor_diag.sender_capture_overflows += device_sender_result.capture_overflow;
             device_sender_done = 1;
             if(device_sender_result.fallback_pin != nullptr) {
                 prepare_host_sender();
                 g_gx_corridor_diag.gpu_sender_fb_q += device_sender_result.fallback_queries;
-                try {
-                    for(int peer = 0; walk_alloc_ok && peer < NTask; peer++) {
-                        const int count = device_sender_result.send_counts_pin[peer];
-                        if(peer == ThisTask || count <= 0) continue;
-                        std::vector<struct gx_export_envelope_t> &dst = tsend[0][(size_t)peer];
-                        dst.reserve(dst.size() + (size_t)count);
-                        const struct gx_export_envelope_t *src = device_sender_result.envelopes_pin +
-                            device_sender_result.send_displs_pin[peer];
-                        for(int k = 0; k < count; k++) dst.push_back(src[k]);
+                if(device_sender_result.envelopes_device != nullptr && envelope_windows.send[1] != nullptr) {
+                    /* Hybrid GPU-direct path: keep GPU-emitted envelopes resident in send[0] and
+                     * walk only the fallback_pin[qi] rows on host, then splice on device into send[1]. */
+                    hybrid_gpu_in_window = true;
+                } else if(device_sender_result.envelopes_device != nullptr) {
+                    /* Fail-closed: envelopes live on device without a second window slab; stage to host. */
+                    const long tot_gpu = device_sender_result.n_envelopes;
+                    if(tot_gpu > 0) {
+                        try {
+                            std::vector<struct gx_export_envelope_t> gpu_h((size_t)tot_gpu);
+                            if(!gizmo_gpu_copy_from_device_staged(gpu_h.data(), device_sender_result.envelopes_device,
+                                                                  (size_t)tot_gpu * sizeof(gx_export_envelope_t))) {
+                                walk_alloc_ok = 0;
+                            } else {
+                                for(int peer = 0; walk_alloc_ok && peer < NTask; peer++) {
+                                    const int count = device_sender_result.send_counts_pin[peer];
+                                    if(peer == ThisTask || count <= 0) continue;
+                                    std::vector<struct gx_export_envelope_t> &dst = tsend[0][(size_t)peer];
+                                    dst.reserve(dst.size() + (size_t)count);
+                                    const struct gx_export_envelope_t *src = gpu_h.data() +
+                                        device_sender_result.send_displs_pin[peer];
+                                    for(int k = 0; k < count; k++) dst.push_back(src[k]);
+                                }
+                            }
+                        } catch(const std::bad_alloc &) {
+                            walk_alloc_ok = 0;
+                        }
                     }
-                } catch(const std::bad_alloc &) {
+                } else if(device_sender_result.envelopes_pin != nullptr) {
+                    try {
+                        for(int peer = 0; walk_alloc_ok && peer < NTask; peer++) {
+                            const int count = device_sender_result.send_counts_pin[peer];
+                            if(peer == ThisTask || count <= 0) continue;
+                            std::vector<struct gx_export_envelope_t> &dst = tsend[0][(size_t)peer];
+                            dst.reserve(dst.size() + (size_t)count);
+                            const struct gx_export_envelope_t *src = device_sender_result.envelopes_pin +
+                                device_sender_result.send_displs_pin[peer];
+                            for(int k = 0; k < count; k++) dst.push_back(src[k]);
+                        }
+                    } catch(const std::bad_alloc &) {
+                        walk_alloc_ok = 0;
+                    }
+                } else if(device_sender_result.n_envelopes > 0) {
                     walk_alloc_ok = 0;
                 }
             }
@@ -3174,6 +3217,93 @@ static void gx_walk_export_discover(
             }
         }
     }
+    bool hybrid_direct_ok = false;
+    if(hybrid_gpu_in_window && walk_alloc_ok && !probe_stopped) {
+        const long tot_gpu = device_sender_result.n_envelopes;
+        long tot_fb = 0;
+        bool fb_counts_ok = true;
+        std::vector<int> fb_sc, fb_sd, merged_sc, merged_sd;
+        try {
+            fb_sc.assign((size_t)NTask, 0);
+            fb_sd.assign((size_t)NTask, 0);
+            merged_sc.assign((size_t)NTask, 0);
+            merged_sd.assign((size_t)NTask, 0);
+            for(int t = 0; t < NTask; ++t) {
+                long n = 0;
+                for(int th = 0; th < nthr; ++th) {n += (long)tsend[(size_t)th][(size_t)t].size();}
+                if(n > INT_MAX || tot_fb > LONG_MAX - n) {fb_counts_ok = false; break;}
+                fb_sc[(size_t)t] = (int)n;
+                fb_sd[(size_t)t] = (int)tot_fb;
+                tot_fb += n;
+            }
+            if(fb_counts_ok && tot_fb == 0) {
+                hybrid_direct_ok = true;
+                g_gx_corridor_diag.hybrid_direct_ok++;
+            } else if(fb_counts_ok && tot_fb > 0 && tot_gpu >= 0
+                      && (uint64_t)tot_gpu + (uint64_t)tot_fb <= window_envelopes
+                      && tot_gpu + tot_fb <= INT_MAX) {
+                long cursor = 0;
+                for(int t = 0; t < NTask; ++t) {
+                    const long m = (long)device_sender_result.send_counts_pin[t] + (long)fb_sc[(size_t)t];
+                    if(m > INT_MAX || cursor > INT_MAX - m) {fb_counts_ok = false; break;}
+                    merged_sc[(size_t)t] = (int)m;
+                    merged_sd[(size_t)t] = (int)cursor;
+                    cursor += m;
+                }
+                if(fb_counts_ok) {
+                    std::vector<struct gx_export_envelope_t> fb_flat((size_t)tot_fb);
+                    for(int t = 0; t < NTask; ++t) {
+                        if(fb_sc[(size_t)t] <= 0) {continue;}
+                        size_t dst = (size_t)fb_sd[(size_t)t];
+                        for(int th = 0; th < nthr; ++th) {
+                            const auto &v = tsend[(size_t)th][(size_t)t];
+                            if(!v.empty()) {
+                                memcpy(fb_flat.data() + dst, v.data(), v.size() * sizeof(gx_export_envelope_t));
+                                dst += v.size();
+                            }
+                        }
+                    }
+                    auto *dst_win = reinterpret_cast<gx_export_envelope_t *>(envelope_windows.send[1]);
+                    if(gx_device_sender_merge_hybrid_window(device_sender_result.envelopes_device, dst_win,
+                                                            device_sender_result.send_counts_pin,
+                                                            device_sender_result.send_displs_pin,
+                                                            fb_flat.data(), fb_sc.data(), fb_sd.data(),
+                                                            merged_sd.data(), NTask, tot_gpu, tot_fb,
+                                                            (long)window_envelopes, tot_gpu)) {
+                        device_sender_result.envelopes_device = dst_win;
+                        device_sender_result.n_envelopes = tot_gpu + tot_fb;
+                        memcpy(device_sender_result.send_counts_pin, merged_sc.data(), (size_t)NTask * sizeof(int));
+                        memcpy(device_sender_result.send_displs_pin, merged_sd.data(), (size_t)NTask * sizeof(int));
+                        hybrid_direct_ok = true;
+                        g_gx_corridor_diag.hybrid_direct_ok++;
+                    }
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            hybrid_direct_ok = false;
+        }
+        if(!hybrid_direct_ok && tot_gpu > 0) {
+            /* Fail-closed fallback: pull GPU-emitted envelopes from send[0] into host tsend[0]. */
+            try {
+                std::vector<struct gx_export_envelope_t> gpu_host((size_t)tot_gpu);
+                if(!gizmo_gpu_copy_from_device_staged(gpu_host.data(), device_sender_result.envelopes_device,
+                                                      (size_t)tot_gpu * sizeof(gx_export_envelope_t))) {
+                    walk_alloc_ok = 0;
+                } else {
+                    for(int peer = 0; peer < NTask; ++peer) {
+                        const int count = device_sender_result.send_counts_pin[peer];
+                        if(peer == ThisTask || count <= 0) {continue;}
+                        auto &dst = tsend[0][(size_t)peer];
+                        dst.reserve(dst.size() + (size_t)count);
+                        const auto *src = gpu_host.data() + device_sender_result.send_displs_pin[peer];
+                        dst.insert(dst.end(), src, src + count);
+                    }
+                }
+            } catch(const std::bad_alloc &) {
+                walk_alloc_ok = 0;
+            }
+        }
+    }
     g_gx_corridor_diag.sender_walk += MPI_Wtime() - diag_sender_t0;
 
     /* (c) EXCHANGE: counts Alltoall + typed Alltoallv of fixed-size envelopes. */
@@ -3188,7 +3318,8 @@ static void gx_walk_export_discover(
         sc = sd = rc = rd = nullptr;
     }
     const double env_prep_t0 = MPI_Wtime();
-    const bool direct_device_send = device_sender_done && device_sender_result.fallback_pin == nullptr;
+    const bool direct_device_send = device_sender_done
+        && (device_sender_result.fallback_pin == nullptr || hybrid_direct_ok);
     /* Keep two int words per peer. The second word is zero on scratch failure,
      * negative for the ordinary agreement, and max_peer_send + 1 when the
      * sender and receive capacity have both been secured. */
@@ -4468,6 +4599,8 @@ static struct {
     long long identity_epoch;
     long long wb_max_rank_slots;
     uint64_t layout_generation;
+    int slots_unclobbered;
+    int inactive_gas_dirty;
 } g_parked_pool = {};
 
 static void gx_corridor_plan_park();
@@ -4494,6 +4627,9 @@ int ghost_pool_park(void)
     g_ghost_wb_max_rank_slots = -1;
     g_parked_pool.identity_epoch = g_supply_identity_epoch;
     g_parked_pool.layout_generation = particle_arena::layout_stamp().generation;
+    g_parked_pool.slots_unclobbered = (g_ghost_pool_current_ti == All.Ti_Current
+                                       && g_ghost_provenance_epoch != 0) ? 1 : 0;
+    g_parked_pool.inactive_gas_dirty = 0;
     g_parked_pool.num_local = NumPart_before_ghost;    g_parked_pool.num_gas_live = N_gas;
     g_parked_pool.num_ghosts = NumGhostParticles;      g_parked_pool.send_home_count = ghost_send_home_count;
     g_parked_pool.home_rank = ghost_home_rank_map;     g_parked_pool.home_index = ghost_home_index_map;
@@ -4523,6 +4659,29 @@ int ghost_pool_park(void)
     return 1;
 }
 
+void ghost_pool_note_parked_mutation(int slots_clobbered, int inactive_gas_dirty)
+{
+    if(!g_parked_pool.parked) {return;}
+    if(slots_clobbered) {g_parked_pool.slots_unclobbered = 0;}
+    if(inactive_gas_dirty) {g_parked_pool.inactive_gas_dirty = 1;}
+}
+
+int ghost_pool_parked_certificate(int *slots_unclobbered_out, int *inactive_gas_dirty_out)
+{
+    if(slots_unclobbered_out) {*slots_unclobbered_out = 0;}
+    if(inactive_gas_dirty_out) {*inactive_gas_dirty_out = 1;}
+    if(!g_parked_pool.parked || NumPart_before_ghost >= 0) {return 0;}
+    const bool same_owners = (g_parked_pool.current_ti == All.Ti_Current
+                              && g_parked_pool.identity_epoch == g_supply_identity_epoch
+                              && g_parked_pool.layout_generation == particle_arena::layout_stamp().generation
+                              && g_parked_pool.num_local == NumPart
+                              && g_parked_pool.num_gas_live == N_gas);
+    const int intact = (same_owners && g_parked_pool.slots_unclobbered) ? 1 : 0;
+    if(slots_unclobbered_out) {*slots_unclobbered_out = intact;}
+    if(inactive_gas_dirty_out) {*inactive_gas_dirty_out = intact ? g_parked_pool.inactive_gas_dirty : 1;}
+    return intact;
+}
+
 int ghost_pool_restore(void)
 {
     if(!g_parked_pool.parked || NumPart_before_ghost >= 0 || NumPart != g_parked_pool.num_local) {return 0;}
@@ -4545,6 +4704,8 @@ int ghost_pool_restore(void)
     g_ghost_wb_max_rank_slots = g_parked_pool.wb_max_rank_slots;
     g_parked_active_peers_valid = 0;
     g_parked_pool.parked = 0;
+    g_parked_pool.slots_unclobbered = 0;
+    g_parked_pool.inactive_gas_dirty = 1;
     g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */
     if(g_parked_pool.home_dev_valid && g_parked_pool.home_dev) {
         if(g_ghost_home_dev) {
@@ -4588,6 +4749,8 @@ void ghost_pool_discard_parked(void)
     g_parked_active_peers.clear();
     g_parked_active_peers_valid = 0;
     g_parked_pool.parked = 0;
+    g_parked_pool.slots_unclobbered = 0;
+    g_parked_pool.inactive_gas_dirty = 1;
 }
 
 /* Make refreshed host ghost values visible to the device. With unified-memory
@@ -4640,7 +4803,8 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
            (compact restore of a parked pool, carrying Pos/KernelRadius/Mass/Type/TimeBin/etc.)
            which certifies/drifts send slots to All.Ti_Current below before the status collective. */
         if(rec && !restore_mode && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
-        if(restore_mode && (!rec || pred != NULL)) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        if(restore_mode == 1 && (!rec || pred != NULL)) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        if(restore_mode == 2 && (!rec || pred == NULL)) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
     }
     if(rc == GHOST_REFRESH_OK && restore_mode && g_restored_send_slots_ti != All.Ti_Current) {
         if(gx_certify_send_list_current(ghost_send_home_idx, ghost_send_home_count, All.Ti_Current) != 0) {
@@ -4921,6 +5085,7 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
                 return local_exch_ok ? GHOST_REFRESH_FAIL_ON_PEER : GHOST_REFRESH_FAIL_POOL_MUTATED;
             }
         }
+        if(restore_mode) {g_ghost_pool_current_ti = All.Ti_Current;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
         return GHOST_REFRESH_OK;
     }
@@ -4971,6 +5136,11 @@ int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec
                                           ghost_slot_predicate_fn pred, const void *ctx)
 {
     return ghost_refresh_values_with(rec, pred, ctx);
+}
+int ghost_refresh_values_compact_filtered_restore(const struct ghost_compact_record *rec,
+                                                  ghost_slot_predicate_fn pred, const void *ctx)
+{
+    return ghost_refresh_values_with(rec, pred, ctx, /*restore_mode=*/2);
 }
 
 /* =========================================================================
@@ -5700,7 +5870,8 @@ void ghost_corridor_plan_restore_parked(bool matching_layout)
     gx_corridor_plan_discard_parked();
 }
 
-int ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range)
+int ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range,
+                                                 int require_active_range, int require_all_range)
 {
     if(rec_bytes == 0 || gizmo_controlled_stop_local_reason() != nullptr) {return 0;}
     if(g_restored_send_slots_ti != All.Ti_Current) {return 0;}
@@ -5725,8 +5896,9 @@ int ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_i
         return true;
     };
     int max_ns = 0, max_nr = 0;
-    if(!check_range(GHOST_CORRIDOR_ALL_GHOSTS, max_ns, max_nr)) {return 0;}
+    if(require_all_range && !check_range(GHOST_CORRIDOR_ALL_GHOSTS, max_ns, max_nr)) {return 0;}
     if(require_inactive_range && !check_range(GHOST_CORRIDOR_INACTIVE_GAS, max_ns, max_nr)) {return 0;}
+    if(require_active_range && !check_range(GHOST_CORRIDOR_ACTIVE_GAS, max_ns, max_nr)) {return 0;}
     try {
         if(g_corridor_bufs.reqs.size() < 2 * n_peers + 1) {g_corridor_bufs.reqs.resize(2 * n_peers + 1);}
         if(g_corridor_bufs.statuses.size() < 2 * n_peers + 1) {g_corridor_bufs.statuses.resize(2 * n_peers + 1);}
@@ -7801,11 +7973,11 @@ int ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id
     return gx_plan_run_impl(g_corridor_plan, g_corridor_bufs, rec, lo, hi, range_id, 27464);
 }
 
-int ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id)
+int ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id, int pool_intact)
 {
     gx_corridor_wire_require(ghost_corridor_plan_run(rec, range_id) != 0,
                              "corridor direct restore failed after collective preflight");
-    if(range_id == GHOST_CORRIDOR_ALL_GHOSTS) {
+    if(range_id == GHOST_CORRIDOR_ALL_GHOSTS || (pool_intact && range_id == GHOST_CORRIDOR_ACTIVE_GAS)) {
         g_ghost_pool_current_ti = All.Ti_Current;
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
     }

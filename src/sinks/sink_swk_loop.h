@@ -142,6 +142,7 @@ struct SinkSwallowOut {
     int n_sink_swallowed;
     int n_star_swallowed;
     int n_dm_swallowed;
+    unsigned char gas_mutated; /* nonzero if any gas cell field was written in this sink pass */
     /* Per-bin deltas for TimeBin_Sink_* (sink-sink merger Type-5 swallow);
      * scattered into globals on the host since those globals are not
      * device-accessible. */
@@ -323,6 +324,7 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Kokkos::atomic_add(&neighbor_cell->BPred[k], (MyFloat)dB);
             out.accreted_B[k] -= dB;
         }
+        out.gas_mutated = 1;
     }
 #endif
 
@@ -556,6 +558,7 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
                             double dEcr_k = evaluate_cr_transport_reductionfactor(0, kc, 0, neighbor_cell)
                                             * dEcr * f_inj[kc];
                             if(dEcr_k <= 0) continue;
+                            out.gas_mutated = 1;
                             Kokkos::atomic_add(&neighbor_cell->CosmicRayEnergy[kc],     dEcr_k);
                             Kokkos::atomic_add(&neighbor_cell->CosmicRayEnergyPred[kc], dEcr_k);
                             double flux_mag = dEcr_k * CRFLUID_REDUCED_C_CODE(kc);
@@ -574,12 +577,14 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
                 for(int k = 0; k < 3; k++) { Vel_j[k] += v_kick * scalars.common.cf_atime * dir[k]; }
 #ifdef GALSF_SUBGRID_WINDS
                 if(neighbor_cell) {
+                    out.gas_mutated = 1;
                     Kokkos::atomic_store(&neighbor_cell->DelayTime,
                         (MyFloat)(scalars.wind_free_travel_max_time_factor / scalars.common.cf_hubble_a));
                 }
 #endif
             }
 #endif
+            out.gas_mutated = 1;
             out.n_gas_swallowed++;
         }
     } /* end of (SwallowID matches) branch */
@@ -625,6 +630,7 @@ static bool sink_swk_pair_kernel(const SinkSwkActiveState& active,
             Kokkos::atomic_add(&neighbor_particle.dp[k],  (MyFloat)dpk);
         }
         if(neighbor_particle.Type == 0 && neighbor_cell) {
+            out.gas_mutated = 1;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             if(Mass_j > 0) {
                 Kokkos::atomic_add(&neighbor_cell->MassTrue, (MyDouble)(Mass_j - Mass_j_0));
@@ -872,6 +878,7 @@ struct SinkSwkSpec {
         ACCUM_ADD(n_sink_swallowed)
         ACCUM_ADD(n_star_swallowed)
         ACCUM_ADD(n_dm_swallowed)
+        if(peer_accum.gas_mutated) {local_accum.gas_mutated = 1;}
         ACCUM_ADD_ARRAY(delta_TimeBin_Sink_mass,          TIMEBINS)
         ACCUM_ADD_ARRAY(delta_TimeBin_Sink_dynamicalmass, TIMEBINS)
         ACCUM_ADD_ARRAY(delta_TimeBin_Sink_Mdot,          TIMEBINS)

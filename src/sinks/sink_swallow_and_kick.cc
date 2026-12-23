@@ -181,6 +181,7 @@ static void sink_swk_scatter(const int *active_list, int num_active,
         *N_sink_sw += out.n_sink_swallowed;
         *N_star_sw += out.n_star_swallowed;
         *N_dm_sw   += out.n_dm_swallowed;
+        if(out.gas_mutated) {ghost_pool_note_parked_mutation(0, 1);}
 
 #undef SCATTER_ADD
 #undef SCATTER_ADD_VEC3

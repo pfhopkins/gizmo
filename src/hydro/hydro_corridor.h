@@ -268,8 +268,8 @@ struct corridor_import_payload {
 #ifdef HYDRO_MESHLESS_FINITE_MASS
     decltype(particle_data::DrkernNgbFactor) DrkernNgbFactor;
 #endif
-#if defined(MHD_MODIFIED_GRADIENT) && ((SLOPE_LIMITER_TOLERANCE == 0) || (defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION >= 5)))
-    /* Consumed by Pd[b].Get_Particle_Size() in mg_gradient_correction.cc -> compute_finitevol_faces_functions.h on all-active MG steps. */
+#if defined(TRANSPORT_SUBCYCLE) || (defined(MHD_MODIFIED_GRADIENT) && ((SLOPE_LIMITER_TOLERANCE == 0) || (defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION >= 5))))
+    /* Consumed by Pd[b].Get_Particle_Size() in mg_gradient_correction.cc and by transport_restore tier2/substeps. */
     decltype(particle_data::NumNgb) NumNgb;
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
@@ -277,6 +277,12 @@ struct corridor_import_payload {
 #endif
 #if defined(SINK_WIND_SPAWN) || defined(BOX_BND_PARTICLES)
     decltype(particle_data::ID) ID;
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && (defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1))
+    decltype(particle_data::AGS_zeta) AGS_zeta;
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)
+    decltype(particle_data::GradRho) GradRho;
 #endif
     decltype(gas_cell_data::Density) Density;
     decltype(gas_cell_data::Pressure) Pressure;
@@ -304,8 +310,11 @@ struct corridor_import_payload {
 #ifdef EOS_ANEOS
     decltype(gas_cell_data::PhaseID) PhaseID;
 #endif
-#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ) || defined(TRANSPORT_SUBCYCLE) || (defined(COOL_MOLECFRAC_NONEQM) && defined(EOS_SUBSTELLAR_ISM))
     decltype(gas_cell_data::Temperature) Temperature;
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS)
+    decltype(gas_cell_data::u_anchor) u_anchor;
 #endif
 #ifdef EOS_ELASTIC
     decltype(gas_cell_data::Elastic_Stress_Tensor_Pred) Elastic_Stress_Tensor_Pred;
@@ -322,27 +331,29 @@ struct corridor_import_payload {
 #endif
 #endif
 #endif
-#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID) || defined(TRANSPORT_SUBCYCLE)
     decltype(gas_cell_data::Mass) CellMass;
 #endif
 #ifdef EOS_GENERAL
     decltype(gas_cell_data::SoundSpeed) SoundSpeed;
 #endif
-#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
+#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || defined(TRANSPORT_SUBCYCLE)
     decltype(gas_cell_data::Gamma) Gamma;
+#endif
+#if defined(TRANSPORT_SUBCYCLE) || (defined(COOL_MOLECFRAC_NONEQM) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS))
+    decltype(gas_cell_data::MeanMolecularWeight) MeanMolecularWeight;
 #endif
 #ifdef COOL_MOLECFRAC_NONEQM
     decltype(gas_cell_data::MolecularMassFraction) MolecularMassFraction;
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM) || (defined(TRANSPORT_SUBCYCLE) && defined(RT_CHEM_PHOTOION))
     decltype(gas_cell_data::Ne) Ne;
-#ifdef EOS_SUBSTELLAR_ISM
-    decltype(gas_cell_data::Temperature) Temperature;
-#endif
-#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
-    decltype(gas_cell_data::MeanMolecularWeight) MeanMolecularWeight;
-#endif
 #endif
 #ifdef MAGNETIC
     decltype(gas_cell_data::BPred) BPred;
+#if defined(TRANSPORT_SUBCYCLE) && defined(MHD_CONSTRAINED_GRADIENT)
+    decltype(gas_cell_data::Face_Area) Face_Area;
+#endif
 #ifdef DIVBCLEANING_DEDNER
     decltype(gas_cell_data::PhiPred) PhiPred;
 #endif
@@ -393,12 +404,22 @@ struct corridor_import_payload {
 #endif
 #ifdef RT_SOLVER_EXPLICIT
     decltype(gas_cell_data::Rad_Kappa) Rad_Kappa;
-#ifdef RT_FLUXLIMITER
-    decltype(gas_cell_data::Rad_Flux_Limiter) Rad_Flux_Limiter;
-#endif
 #ifdef RT_INFRARED
     decltype(gas_cell_data::Radiation_Temperature) Radiation_Temperature;
+#ifdef TRANSPORT_SUBCYCLE
+    decltype(gas_cell_data::Dust_Temperature) Dust_Temperature;
 #endif
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && (defined(RT_SOLVER_EXPLICIT) || (defined(TRANSPORT_SUBCYCLE) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)))
+    decltype(gas_cell_data::Rad_Flux_Limiter) Rad_Flux_Limiter;
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    decltype(gas_cell_data::Rad_Flux_UV) Rad_Flux_UV;
+    decltype(gas_cell_data::Rad_Flux_EUV) Rad_Flux_EUV;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    decltype(gas_cell_data::Transport_Dt_Subcycle) Transport_Dt_Subcycle;
 #endif
 #ifdef GALSF_SUBGRID_WINDS
     decltype(gas_cell_data::DelayTime) DelayTime;
@@ -473,7 +494,7 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_with_policy(
 #ifdef HYDRO_MESHLESS_FINITE_MASS
     cp.copy(dst.DrkernNgbFactor, p.DrkernNgbFactor);
 #endif
-#if defined(MHD_MODIFIED_GRADIENT) && ((SLOPE_LIMITER_TOLERANCE == 0) || (defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION >= 5)))
+#if defined(TRANSPORT_SUBCYCLE) || (defined(MHD_MODIFIED_GRADIENT) && ((SLOPE_LIMITER_TOLERANCE == 0) || (defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION >= 5))))
     cp.copy(dst.NumNgb, p.NumNgb);
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
@@ -481,6 +502,12 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_with_policy(
 #endif
 #if defined(SINK_WIND_SPAWN) || defined(BOX_BND_PARTICLES)
     cp.copy(dst.ID, p.ID);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && (defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1))
+    cp.copy(dst.AGS_zeta, p.AGS_zeta);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)
+    cp.copy(dst.GradRho, p.GradRho);
 #endif
 #ifdef HYDRO_MULTIFLUID
     cp.copy(dst.FluidType, p.FluidType);
@@ -513,8 +540,11 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_with_policy(
 #ifdef EOS_ANEOS
     cp.copy(dst.PhaseID, c.PhaseID);
 #endif
-#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ) || defined(TRANSPORT_SUBCYCLE) || (defined(COOL_MOLECFRAC_NONEQM) && defined(EOS_SUBSTELLAR_ISM))
     cp.copy(dst.Temperature, c.Temperature);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS)
+    cp.copy(dst.u_anchor, c.u_anchor);
 #endif
 #ifdef EOS_ELASTIC
     cp.copy(dst.Elastic_Stress_Tensor_Pred, c.Elastic_Stress_Tensor_Pred);
@@ -531,29 +561,31 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_with_policy(
 #endif
 #endif
 #endif
-#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID) || defined(TRANSPORT_SUBCYCLE)
     cp.copy(dst.CellMass, c.Mass);
 #endif
 #ifdef EOS_GENERAL
     cp.copy(dst.SoundSpeed, c.SoundSpeed);
 #endif
-#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
+#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || defined(TRANSPORT_SUBCYCLE)
     cp.copy(dst.Gamma, c.Gamma);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) || (defined(COOL_MOLECFRAC_NONEQM) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS))
+    cp.copy(dst.MeanMolecularWeight, c.MeanMolecularWeight);
 #endif
 #ifdef COOL_MOLECFRAC_NONEQM
     cp.copy(dst.MolecularMassFraction, c.MolecularMassFraction);
-    cp.copy(dst.Ne,                    c.Ne);
-#ifdef EOS_SUBSTELLAR_ISM
-    cp.copy(dst.Temperature, c.Temperature);
 #endif
-#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
-    cp.copy(dst.MeanMolecularWeight, c.MeanMolecularWeight);
-#endif
+#if defined(COOL_MOLECFRAC_NONEQM) || (defined(TRANSPORT_SUBCYCLE) && defined(RT_CHEM_PHOTOION))
+    cp.copy(dst.Ne, c.Ne);
 #endif
 #ifdef MAGNETIC
     cp.copy(dst.BPred, c.BPred);
 #ifdef MHD_CONSTRAINED_GRADIENT
     cp.copy(dst.FlagForConstrainedGradients, c.FlagForConstrainedGradients);
+#ifdef TRANSPORT_SUBCYCLE
+    cp.copy(dst.Face_Area, c.Face_Area);
+#endif
 #endif
 #ifdef DIVBCLEANING_DEDNER
     cp.copy(dst.PhiPred, c.PhiPred);
@@ -605,12 +637,22 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_pack_with_policy(
 #endif
 #ifdef RT_SOLVER_EXPLICIT
     cp.copy_bytes(dst.Rad_Kappa, c.Rad_Kappa, sizeof(dst.Rad_Kappa));
-#ifdef RT_FLUXLIMITER
-    cp.copy_bytes(dst.Rad_Flux_Limiter, c.Rad_Flux_Limiter, sizeof(dst.Rad_Flux_Limiter));
-#endif
 #ifdef RT_INFRARED
     cp.copy(dst.Radiation_Temperature, c.Radiation_Temperature);
+#ifdef TRANSPORT_SUBCYCLE
+    cp.copy(dst.Dust_Temperature, c.Dust_Temperature);
 #endif
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && (defined(RT_SOLVER_EXPLICIT) || (defined(TRANSPORT_SUBCYCLE) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)))
+    cp.copy_bytes(dst.Rad_Flux_Limiter, c.Rad_Flux_Limiter, sizeof(dst.Rad_Flux_Limiter));
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    cp.copy(dst.Rad_Flux_UV, c.Rad_Flux_UV);
+    cp.copy(dst.Rad_Flux_EUV, c.Rad_Flux_EUV);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    cp.copy(dst.Transport_Dt_Subcycle, c.Transport_Dt_Subcycle);
 #endif
 #ifdef GALSF_SUBGRID_WINDS
     cp.copy(dst.DelayTime, c.DelayTime);
@@ -658,7 +700,7 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_with_policy(
 #ifdef HYDRO_MESHLESS_FINITE_MASS
     cp.copy(p.DrkernNgbFactor, src.DrkernNgbFactor);
 #endif
-#if defined(MHD_MODIFIED_GRADIENT) && ((SLOPE_LIMITER_TOLERANCE == 0) || (defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION >= 5)))
+#if defined(TRANSPORT_SUBCYCLE) || (defined(MHD_MODIFIED_GRADIENT) && ((SLOPE_LIMITER_TOLERANCE == 0) || (defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION >= 5))))
     cp.copy(p.NumNgb, src.NumNgb);
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
@@ -666,6 +708,12 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_with_policy(
 #endif
 #if defined(SINK_WIND_SPAWN) || defined(BOX_BND_PARTICLES)
     cp.copy(p.ID, src.ID);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && (defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1))
+    cp.copy(p.AGS_zeta, src.AGS_zeta);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(DO_DENSITY_AROUND_NONGAS_PARTICLES)
+    cp.copy(p.GradRho, src.GradRho);
 #endif
 #ifdef HYDRO_MULTIFLUID
     cp.copy(p.FluidType, src.FluidType);
@@ -707,8 +755,11 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_with_policy(
 #ifdef EOS_ANEOS
     cp.copy(c.PhaseID, src.PhaseID);
 #endif
-#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ)
+#if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS) || defined(EOS_HELMHOLTZ) || defined(TRANSPORT_SUBCYCLE) || (defined(COOL_MOLECFRAC_NONEQM) && defined(EOS_SUBSTELLAR_ISM))
     cp.copy(c.Temperature, src.Temperature);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS)
+    cp.copy(c.u_anchor, src.u_anchor);
 #endif
 #ifdef EOS_ELASTIC
     cp.copy(c.Elastic_Stress_Tensor_Pred, src.Elastic_Stress_Tensor_Pred);
@@ -725,29 +776,31 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_with_policy(
 #endif
 #endif
 #endif
-#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID)
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(COSMIC_RAY_FLUID) || defined(TRANSPORT_SUBCYCLE)
     cp.copy(c.Mass, src.CellMass);
 #endif
 #ifdef EOS_GENERAL
     cp.copy(c.SoundSpeed, src.SoundSpeed);
 #endif
-#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
+#if defined(EOS_CHEMISTRY_PROVIDES_GAMMA) || defined(TRANSPORT_SUBCYCLE)
     cp.copy(c.Gamma, src.Gamma);
+#endif
+#if defined(TRANSPORT_SUBCYCLE) || (defined(COOL_MOLECFRAC_NONEQM) && defined(EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS))
+    cp.copy(c.MeanMolecularWeight, src.MeanMolecularWeight);
 #endif
 #ifdef COOL_MOLECFRAC_NONEQM
     cp.copy(c.MolecularMassFraction, src.MolecularMassFraction);
-    cp.copy(c.Ne,                    src.Ne);
-#ifdef EOS_SUBSTELLAR_ISM
-    cp.copy(c.Temperature, src.Temperature);
 #endif
-#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
-    cp.copy(c.MeanMolecularWeight, src.MeanMolecularWeight);
-#endif
+#if defined(COOL_MOLECFRAC_NONEQM) || (defined(TRANSPORT_SUBCYCLE) && defined(RT_CHEM_PHOTOION))
+    cp.copy(c.Ne, src.Ne);
 #endif
 #ifdef MAGNETIC
     cp.copy(c.BPred, src.BPred);
 #ifdef MHD_CONSTRAINED_GRADIENT
     cp.copy(c.FlagForConstrainedGradients, src.FlagForConstrainedGradients);
+#ifdef TRANSPORT_SUBCYCLE
+    cp.copy(c.Face_Area, src.Face_Area);
+#endif
 #endif
 #ifdef DIVBCLEANING_DEDNER
     cp.copy(c.PhiPred, src.PhiPred);
@@ -799,12 +852,22 @@ static KOKKOS_INLINE_FUNCTION void corridor_import_unpack_with_policy(
 #endif
 #ifdef RT_SOLVER_EXPLICIT
     cp.copy_bytes(c.Rad_Kappa, src.Rad_Kappa, sizeof(c.Rad_Kappa));
-#ifdef RT_FLUXLIMITER
-    cp.copy_bytes(c.Rad_Flux_Limiter, src.Rad_Flux_Limiter, sizeof(c.Rad_Flux_Limiter));
-#endif
 #ifdef RT_INFRARED
     cp.copy(c.Radiation_Temperature, src.Radiation_Temperature);
+#ifdef TRANSPORT_SUBCYCLE
+    cp.copy(c.Dust_Temperature, src.Dust_Temperature);
 #endif
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && (defined(RT_SOLVER_EXPLICIT) || (defined(TRANSPORT_SUBCYCLE) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)))
+    cp.copy_bytes(c.Rad_Flux_Limiter, src.Rad_Flux_Limiter, sizeof(c.Rad_Flux_Limiter));
+#endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    cp.copy(c.Rad_Flux_UV, src.Rad_Flux_UV);
+    cp.copy(c.Rad_Flux_EUV, src.Rad_Flux_EUV);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    cp.copy(c.Transport_Dt_Subcycle, src.Transport_Dt_Subcycle);
 #endif
 #ifdef GALSF_SUBGRID_WINDS
     cp.copy(c.DelayTime, src.DelayTime);

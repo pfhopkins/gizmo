@@ -1003,7 +1003,7 @@ void hbt_run_cadence(void)
 {
     if(!(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind)) {return;}
     const int nr = hbt_next_catalogue_only_number(All.TimeNextOnTheFlySubfind);   /* -1: a snapshot's catalogue was written since the scheduled time */
-    if(nr >= 0) {gizmo_full_drift_to(All.Ti_Current); fof_fof(nr);}
+    if(nr >= 0) {ghost_pool_note_parked_mutation(1, 1); gizmo_full_drift_to(All.Ti_Current); fof_fof(nr);}
     while(All.Time >= All.TimeNextOnTheFlySubfind) {if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlySubfind *= All.TimeBetOnTheFlySubfind;} else {All.TimeNextOnTheFlySubfind += All.TimeBetOnTheFlySubfind;}}
     gizmo_exit_bad_stop_if_requested("run:after_hbt_catalogue");
 }

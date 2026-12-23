@@ -103,6 +103,10 @@ void sink_accretion(void)
      Use the above info to determine the weight functions for feedback
      ----------------------------------------------------------------------*/
     sink_feed_loop();       /* sink mergers and gas/star/dm accretion events are evaluated - P[j].SwallowID's are set */
+#ifdef SINK_THERMALFEEDBACK
+    /* sink_feed writes Injected_Sink_Energy into neighboring gas cells (possibly inactive). */
+    ghost_pool_note_parked_mutation(0, 1);
+#endif
     /*----------------------------------------------------------------------
      Now we do a THIRD pass over the particles, and
      this is where we can do the actual 'swallowing' operations

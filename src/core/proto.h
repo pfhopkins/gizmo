@@ -1424,6 +1424,8 @@ typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
    so both sides compute matching per-peer counts with zero extra collectives. */
 int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
                                           ghost_slot_predicate_fn pred, const void *ctx);
+int ghost_refresh_values_compact_filtered_restore(const struct ghost_compact_record *rec,
+                                                  ghost_slot_predicate_fn pred, const void *ctx);
 /* Pre-bucketed power-of-two stride refresh plan: built once per subcycle step with a single
    collective validation, then executed per sub-step as pure nearest-neighbor P2P with zero
    per-substep MPI_Allreduce or NTask scans. */
@@ -1466,9 +1468,11 @@ enum {
 };
 int  ghost_corridor_plan_build(size_t max_rec_bytes);
 int  ghost_corridor_plan_is_valid(void);
-int  ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range);
+int  ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range,
+                                                  int require_active_range = 0, int require_all_range = 1);
 int  ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id);
-int  ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id);
+int  ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id,
+                                     int pool_intact = 0);
 int  ghost_pack_fence_deferred(void);
 int  transport_subcycle_note_deferred_pack_fenced(void);
 void ghost_corridor_plan_clear(void);
@@ -1516,6 +1520,8 @@ int  hydro_evaluate_gpu_last_call_had_wakeup(void);
  * collectively. */
 int ghost_pool_park(void);
 int ghost_pool_restore(void);
+void ghost_pool_note_parked_mutation(int slots_clobbered, int inactive_gas_dirty);
+int ghost_pool_parked_certificate(int *slots_unclobbered_out, int *inactive_gas_dirty_out);
 void ghost_corridor_plan_restore_parked(bool matching_layout);
 void ghost_pool_discard_parked(void);
 /* Monotonic count of completed ghost imports. Read by the hydro corridor, which

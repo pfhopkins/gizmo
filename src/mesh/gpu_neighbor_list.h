@@ -496,6 +496,7 @@ struct gx_walk_export_device_result {
     int retry_queries;
     int retry_reach_queries;
     int fb3_indexed_rows;
+    int fb3_reasons[4]; /* [0]=no_slot, [1]=bad_span, [2]=no_rev_span, [3]=linear_over */
     bool widened_tree;
     bool used_flat_sym;
 };
@@ -504,6 +505,14 @@ struct gx_walk_export_device_result {
 bool gx_sender_mirror_is_current(unsigned int supply_mask, double j_reach_scale);
 bool gx_sender_admit_discrete_hbm_sym(int n_queries, unsigned int supply_mask, double j_reach_scale);
 bool gx_sender_admit_flat_sym(int n_queries);
+bool gx_device_sender_merge_hybrid_window(const struct gx_export_envelope_t *gpu_src,
+                                          struct gx_export_envelope_t *dst_win,
+                                          const int *gpu_sc, const int *gpu_sd,
+                                          const struct gx_export_envelope_t *fb_flat,
+                                          const int *fb_sc, const int *fb_sd,
+                                          const int *merged_sd, int ntask,
+                                          long tot_gpu, long tot_fb,
+                                          long dst_cap, long gpu_cap);
 const struct gx_query_t *gx_sender_build_active_queries(const int *device_active, int n_active,
                                                          double safety, int *n_queries, bool all_gas = false);
 int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,

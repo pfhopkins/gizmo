@@ -160,6 +160,7 @@ void verify_and_assign_local_mechfb_integrals(void)
         return;
     }
     if(n_touched == 0) {return;}
+    ghost_pool_note_parked_mutation(0, 1);
 
     /* Per-cell drain body. Returns 1 if cell j was kicked and needs its motion bound raised. */
     auto drain_one_cell = [&](int j, int &local_wakeup) -> int {

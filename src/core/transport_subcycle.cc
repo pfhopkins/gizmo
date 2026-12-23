@@ -69,6 +69,10 @@ extern int  transport_restore_tier2_unpack_device(const int *, const char *, int
 extern int  transport_restore_full_pack_device(const int *, char *, int, size_t);
 extern int  transport_restore_full_unpack_device(const int *, const char *, int, size_t, const int *, int);
 #endif
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+extern int  transport_restore_delta_pack_device(const int *, char *, int, size_t);
+extern int  transport_restore_delta_unpack_device(const int *, const char *, int, size_t, const int *, int);
+#endif
 extern int  transport_substep_generic_ghost_pack_device(const int *, char *, int, size_t);
 extern int  transport_substep_generic_ghost_unpack_device(const int *, const char *, int, size_t, const int *, int);
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
@@ -139,6 +143,7 @@ enum TsubReuseRejection {
 struct TsubReuseDiag {
     unsigned long long ok = 0, miss = 0, refresh_failed = 0, prune_failed = 0;
     unsigned long long no_scan = 0;
+    unsigned long long delta_act = 0, delta_all = 0;
     unsigned long long rejected[TSUB_REJECT_N] = {};
     double subseq = 0, restore = 0, allred = 0, t1 = 0;
     double t2_plan = 0, t2_run = 0, full_ref = 0, prune = 0, fresh = 0;
@@ -154,11 +159,12 @@ static void transport_subcycle_topo_diag_print(void)
            g_tsub_topo_diag.smooth_gpu, g_tsub_topo_diag.smooth_mpi,
            g_tsub_topo_diag.sort_rows, g_tsub_topo_diag.plan_build,
            g_tsub_topo_diag.finish, g_tsub_topo_diag.single_cls);
-    printf("..tsub_reuse split (rank0, cum s): ok=%llu miss=%llu subseq=%.3f restore=%.3f allred=%.3f t1=%.3f t2_plan=%.3f t2_run=%.3f full_ref=%.3f prune=%.3f fresh=%.3f no_scan=%llu\n",
+    printf("..tsub_reuse split (rank0, cum s): ok=%llu miss=%llu subseq=%.3f restore=%.3f allred=%.3f t1=%.3f t2_plan=%.3f t2_run=%.3f full_ref=%.3f prune=%.3f fresh=%.3f no_scan=%llu d_act=%llu d_all=%llu\n",
            g_tsub_reuse_diag.ok, g_tsub_reuse_diag.miss, g_tsub_reuse_diag.subseq,
            g_tsub_reuse_diag.restore, g_tsub_reuse_diag.allred, g_tsub_reuse_diag.t1,
            g_tsub_reuse_diag.t2_plan, g_tsub_reuse_diag.t2_run,
-           g_tsub_reuse_diag.full_ref, g_tsub_reuse_diag.prune, g_tsub_reuse_diag.fresh, g_tsub_reuse_diag.no_scan);
+           g_tsub_reuse_diag.full_ref, g_tsub_reuse_diag.prune, g_tsub_reuse_diag.fresh,
+           g_tsub_reuse_diag.no_scan, g_tsub_reuse_diag.delta_act, g_tsub_reuse_diag.delta_all);
     const auto &r = g_tsub_reuse_diag;
     const auto &why = r.rejected;
     printf("..tsub_reuse rejects (any rank, cum calls): identity=%llu geometry=%llu time=%llu counts=%llu live_pool=%llu active=%llu restore=%llu stop=%llu refresh=%llu prune=%llu\n",
@@ -299,6 +305,36 @@ static void transport_restore_full_unpack(int index, const char *src)
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE */
 
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+static size_t transport_restore_delta_bytes(void)
+{
+    return sizeof(struct transport_restore_delta_payload);
+}
+
+static void transport_restore_delta_pack(int index, char *dst)
+{
+    struct transport_restore_delta_payload rec;
+    transport_restore_delta_pack_one(P, CellP, N_gas, index, rec);
+    memcpy(dst, &rec, sizeof(rec));
+}
+
+static void transport_restore_delta_unpack(int index, const char *src)
+{
+    struct transport_restore_delta_payload rec;
+    memcpy(&rec, src, sizeof(rec));
+    transport_restore_delta_unpack_one(P, CellP, All.MaxPartGas, All.Ti_Current, index, rec);
+}
+
+static int transport_restore_active_filter(int slot, const void *vctx)
+{
+    (void)vctx;
+    if(slot < 0 || slot >= NumPart || P[slot].Type != 0) {return 0;}
+    const int tb = P[slot].TimeBin;
+    if(tb < 0 || tb >= TIMEBINS) {return 0;}
+    return TimeBinActive[tb] ? 1 : 0;
+}
+#endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA */
+
 /* Maximum compact record size exchanged over the corridor plan during transport
  * subcycling (covers both ghost restore and round-0 gradient refresh). */
 size_t transport_subcycle_restore_max_bytes(void)
@@ -310,6 +346,10 @@ size_t transport_subcycle_restore_max_bytes(void)
     max_b = (t1 > t2) ? t1 : t2;
 #elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
     max_b = transport_restore_full_bytes();
+#endif
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+    const size_t db = transport_restore_delta_bytes();
+    if(db > max_b) {max_b = db;}
 #endif
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
     const size_t gb = transport_gradient_ghost_record_bytes_ssot();
@@ -397,7 +437,11 @@ int transport_subcycle_keep_topology(void)
         gizmo_sym_active_heap_bytes = active_bytes;
         gizmo_kept_list_grow((long long)active_bytes);
     }
-    if(need_pool) {ghost_pool_park();}
+    if(need_pool && !ghost_pool_park()) {
+        gizmo_fatal_hard_exit_reviewed(90009004,
+            "transport_subcycle_keep_topology: ghost_pool_park failed after collective admission",
+            __FILE__, __LINE__, __FUNCTION__);
+    }
     g_kept_topology.parked = need_pool;
     g_kept_topology.num_local = NumPart; g_kept_topology.num_gas_local = N_gas;
     ghost_exchange_topology_stamp(&g_kept_topology.identity_epoch, &g_kept_topology.eligibility_epoch);
@@ -511,7 +555,9 @@ static int transport_subcycle_reuse_kept_topology(void)
     if(!ok && !rejected) {rejected |= 1u << TSUB_REJECT_ACTIVE;}
     if(gizmo_controlled_stop_local_reason()) {rejected |= 1u << TSUB_REJECT_SETUP_STOP;}
     int restored = 0;
+    int parked_intact_local = 0, parked_inactive_dirty_local = 1;
     if(!rejected && g_kept_topology.parked) {
+        (void)ghost_pool_parked_certificate(&parked_intact_local, &parked_inactive_dirty_local);
         const double restore_t0 = my_second();
         restored = ghost_pool_restore();
         if(!restored) {rejected |= 1u << TSUB_REJECT_RESTORE;}
@@ -547,8 +593,24 @@ static int transport_subcycle_reuse_kept_topology(void)
     }
 #endif
     const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
-    enum { rejection, eligibility_changed, has_inactive, need_full, has_halo, no_plan_restore, reuse_flag_count };
+    enum {
+        rejection, eligibility_changed, has_inactive, need_full, has_halo,
+        no_plan_restore, parked_clobbered, parked_inactive_dirty,
+        no_delta_active_plan, reuse_flag_count
+    };
     unsigned int flags[reuse_flag_count] = {rejected, (unsigned int)local_elig_changed};
+    flags[parked_clobbered]      = (!parked_intact_local) ? 1u : 0u;
+    flags[parked_inactive_dirty] = (parked_inactive_dirty_local || local_elig_changed) ? 1u : 0u;
+    flags[no_delta_active_plan]  = 1u;
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+    static struct ghost_compact_record restore_delta = {
+        transport_restore_delta_bytes(), transport_restore_delta_pack, transport_restore_delta_unpack,
+        NULL, NULL,
+        transport_restore_delta_pack_device, transport_restore_delta_unpack_device
+    };
+    const bool delta_cb_ok = (restore_delta.pack_device(nullptr, nullptr, 0, restore_delta.bytes) > 0
+                              && restore_delta.unpack_device(nullptr, nullptr, 0, restore_delta.bytes, nullptr, -1) > 0);
+#endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     static struct ghost_compact_record restore_t1 = {
         transport_restore_tier1_bytes(), transport_restore_tier1_pack, transport_restore_tier1_unpack,
@@ -567,6 +629,33 @@ static int transport_subcycle_reuse_kept_topology(void)
     flags[need_full] = hydro_substep_dev_cache_needs_full_ghosts_early(
         gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs, n_slots_est,
         ghost_get_num_ghosts(), All.Transport_Subcycle_N);
+#elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
+    static struct ghost_compact_record restore_full = {
+        transport_restore_full_bytes(), transport_restore_full_pack, transport_restore_full_unpack,
+        NULL, NULL,
+        transport_restore_full_pack_device, transport_restore_full_unpack_device
+    };
+    const int sends = ghost_get_send_home_count();
+    flags[has_halo] = sends > 0 || ghost_get_num_ghosts() > 0;
+#endif
+    /* Hot-path single-collective preflight: when the parked pool is locally intact and
+     * inactive gas is clean (99.5%-100% of steps), preflight ONLY GHOST_CORRIDOR_ACTIVE_GAS
+     * so we never grow full-halo wire slabs for an active-only restore. Rare fallback routes
+     * (delta_all or legacy t1/t2/full) preflight only their exact selected range below. */
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+    if(g_kept_topology.parked && !rejected && parked_intact_local
+       && !flags[parked_inactive_dirty] && !(flags[need_full] && flags[has_halo])
+       && delta_cb_ok) {
+        if(ghost_corridor_plan_preflight_parked_restore(restore_delta.bytes,
+                                                        /*require_inactive_range=*/0,
+                                                        /*require_active_range=*/1,
+                                                        /*require_all_range=*/0) != 0) {
+            flags[no_delta_active_plan] = 0u;
+        }
+    }
+    flags[no_plan_restore] = 1u;
+#else
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     if(g_kept_topology.parked && !rejected) {
         const size_t plan_req_b = (restore_t1.bytes > restore_t2.bytes) ? restore_t1.bytes : restore_t2.bytes;
         const bool cb_ok = (restore_t1.pack_device(nullptr, nullptr, 0, restore_t1.bytes) > 0
@@ -580,13 +669,6 @@ static int transport_subcycle_reuse_kept_topology(void)
         flags[no_plan_restore] = 1u;
     }
 #elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
-    static struct ghost_compact_record restore_full = {
-        transport_restore_full_bytes(), transport_restore_full_pack, transport_restore_full_unpack,
-        NULL, NULL,
-        transport_restore_full_pack_device, transport_restore_full_unpack_device
-    };
-    const int sends = ghost_get_send_home_count();
-    flags[has_halo] = sends > 0 || ghost_get_num_ghosts() > 0;
     if(g_kept_topology.parked && !rejected) {
         const bool cb_ok = (restore_full.pack_device(nullptr, nullptr, 0, restore_full.bytes) > 0
                             && restore_full.unpack_device(nullptr, nullptr, 0, restore_full.bytes, nullptr, -1) > 0);
@@ -598,6 +680,7 @@ static int transport_subcycle_reuse_kept_topology(void)
     }
 #else
     flags[no_plan_restore] = 1u;
+#endif
 #endif
     if(NTask > 1) {
         const double allred_t0 = my_second();
@@ -612,9 +695,61 @@ static int transport_subcycle_reuse_kept_topology(void)
     }
     int all_ok = (flags[rejection] == 0);
     const int any_elig_changed = flags[eligibility_changed];
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+    const bool allow_delta = all_ok && g_kept_topology.parked
+        && !flags[parked_clobbered]
+        && !(flags[need_full] && flags[has_halo]);
+    const bool use_delta_active = allow_delta && !flags[parked_inactive_dirty];
+    const bool use_delta_all    = allow_delta && flags[parked_inactive_dirty];
+    bool use_direct_plan_restore = false;
+    if(use_delta_active) {
+        use_direct_plan_restore = !flags[no_delta_active_plan];
+    } else if(use_delta_all) {
+        unsigned int fb_fail = (delta_cb_ok
+            && ghost_corridor_plan_preflight_parked_restore(restore_delta.bytes,
+                                                            /*require_inactive_range=*/0,
+                                                            /*require_active_range=*/0,
+                                                            /*require_all_range=*/1) != 0) ? 0u : 1u;
+        if(NTask > 1) {
+            const double allred_t0 = my_second();
+            MPI_Allreduce(MPI_IN_PLACE, &fb_fail, 1, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+            g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
+        }
+        use_direct_plan_restore = (fb_fail == 0u);
+    } else if(all_ok && g_kept_topology.parked && !(flags[need_full] && flags[has_halo])) {
+        unsigned int fb_fail = 1u;
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
+        const size_t plan_req_b = (restore_t1.bytes > restore_t2.bytes) ? restore_t1.bytes : restore_t2.bytes;
+        const bool cb_ok = (restore_t1.pack_device(nullptr, nullptr, 0, restore_t1.bytes) > 0
+                            && restore_t1.unpack_device(nullptr, nullptr, 0, restore_t1.bytes, nullptr, -1) > 0
+                            && restore_t2.pack_device(nullptr, nullptr, 0, restore_t2.bytes) > 0
+                            && restore_t2.unpack_device(nullptr, nullptr, 0, restore_t2.bytes, nullptr, -1) > 0);
+        if(cb_ok && ghost_corridor_plan_preflight_parked_restore(plan_req_b, /*require_inactive_range=*/1,
+                                                                 /*require_active_range=*/0,
+                                                                 /*require_all_range=*/1) != 0) {
+            fb_fail = 0u;
+        }
+#elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
+        const bool cb_ok = (restore_full.pack_device(nullptr, nullptr, 0, restore_full.bytes) > 0
+                            && restore_full.unpack_device(nullptr, nullptr, 0, restore_full.bytes, nullptr, -1) > 0);
+        if(cb_ok && ghost_corridor_plan_preflight_parked_restore(restore_full.bytes, /*require_inactive_range=*/0,
+                                                                 /*require_active_range=*/0,
+                                                                 /*require_all_range=*/1) != 0) {
+            fb_fail = 0u;
+        }
+#endif
+        if(NTask > 1) {
+            const double allred_t0 = my_second();
+            MPI_Allreduce(MPI_IN_PLACE, &fb_fail, 1, MPI_UNSIGNED, MPI_BOR, MPI_COMM_WORLD);
+            g_tsub_reuse_diag.allred += timediff(allred_t0, my_second());
+        }
+        use_direct_plan_restore = (fb_fail == 0u);
+    }
+#else
     const bool use_direct_plan_restore = (all_ok && g_kept_topology.parked
                                           && !flags[no_plan_restore]
                                           && !(flags[need_full] && flags[has_halo]));
+#endif
     ghost_corridor_plan_restore_parked(use_direct_plan_restore);
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     if(tdt_pre_gpu_pending) {
@@ -629,6 +764,34 @@ static int transport_subcycle_reuse_kept_topology(void)
             transport_subcycle_gpu_finish_setup();
         }
     }
+#endif
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_DELTA
+    if(use_delta_active || use_delta_all) {
+        const double t1_plan_t0 = my_second();
+        int delta_ok = 0;
+        if(use_direct_plan_restore) {
+            struct ghost_compact_record d_rec = restore_delta;
+            d_rec.device_direct = true;
+            delta_ok = ghost_corridor_plan_run_restore(
+                &d_rec, use_delta_active ? GHOST_CORRIDOR_ACTIVE_GAS : GHOST_CORRIDOR_ALL_GHOSTS,
+                /*pool_intact=*/1);
+        } else if(use_delta_active) {
+            delta_ok = (ghost_refresh_values_compact_filtered_restore(&restore_delta, transport_restore_active_filter, NULL) == GHOST_REFRESH_OK) ? 1 : 0;
+        } else {
+            delta_ok = (ghost_refresh_values_compact_restore(&restore_delta) == GHOST_REFRESH_OK) ? 1 : 0;
+        }
+        g_tsub_reuse_diag.t1 += timediff(t1_plan_t0, my_second());
+        if(!delta_ok) {
+            all_ok = 0;
+        } else {
+            if(use_delta_active) {g_tsub_reuse_diag.delta_act++;} else {g_tsub_reuse_diag.delta_all++;}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
+            if(flags[has_halo]) {g_substep_ghosts_compact_only = 1;}
+#elif defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
+            g_substep_ghosts_compact_only = 0;
+#endif
+        }
+    } else
 #endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     if(all_ok && g_kept_topology.parked) {

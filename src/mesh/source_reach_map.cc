@@ -3436,7 +3436,7 @@ void source_reach_map_build_split_prep(SourceReachSplitPrep &prep, unsigned int 
                 }
             }
         }
-        if((long long) prep.fallback_leaves.size() > SOURCE_REACH_SPLIT_MAX_LINEAR_WORK) {
+        if((long long) prep.fallback_leaves.size() > SOURCE_REACH_FB_CLUSTER_FANOUT) {
             /* Preserve Peano order and bound each child's expanded box. Nearest-image
              * overlap with the parent is conservative on both periodic and open axes. */
             const bool bounded =

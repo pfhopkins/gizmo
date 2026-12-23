@@ -1065,7 +1065,7 @@ void calculate_non_standard_physics(void)
 
 
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
-    if(All.Time >= All.TimeNextOnTheFlyFoF) {gizmo_full_drift_to(All.Ti_Current); fof_fof(-1); /* this will find new sink seed halos and/or assign host halo masses for the variable wind model */
+    if(All.Time >= All.TimeNextOnTheFlyFoF) {ghost_pool_note_parked_mutation(1, 1); gizmo_full_drift_to(All.Ti_Current); fof_fof(-1); /* this will find new sink seed halos and/or assign host halo masses for the variable wind model */
         if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlyFoF *= All.TimeBetOnTheFlyFoF;} else {All.TimeNextOnTheFlyFoF += All.TimeBetOnTheFlyFoF;}}
 #endif
 #ifdef SUBFIND_HBT
@@ -1111,6 +1111,7 @@ void calculate_non_standard_physics(void)
     gizmo_exit_bad_stop_if_requested("run:after_rt_nonflux"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif // RADTRANSFER block
 #ifdef GALSF_RESOLVEDISM_PHOTOION_PER_DIRECTION
+    ghost_pool_note_parked_mutation(0, 1);
     photoionization_per_direction(); cpu_charge(CPU_PHOTOION_PER_DIRECTION, measure_time()); /* marks the cells ionised by single stars until the next step */
 #endif
 
