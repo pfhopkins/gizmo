@@ -244,6 +244,16 @@ constexpr Field catalogue[] = {
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     C_FIELD(GravWorkTerm, "native length per time", Pending, Intensive, "mass-flux gravity work coefficient from the last hydro force evaluation"),
+    C_FIELD(ParticleVel, "native mesh velocity", Primary, Intensive, "mesh motion updated by density, gradients and kicks"),
+#endif
+#if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY) || defined(OUTPUT_POTENTIAL)
+    P_FIELD(Potential, "native specific gravitational potential", Rebuildable, Intensive, "last gravity evaluation and subsequent updates"),
+#endif
+#ifdef PMGRID
+    P_FIELD(GravPM, "acceleration", Rebuildable, Intensive, "last long-range particle mesh solve"),
+#if defined(EVALPOTENTIAL)
+    P_FIELD(PM_Potential, "native specific gravitational potential", Rebuildable, Intensive, "last long-range particle mesh solve"),
+#endif
 #endif
 };
 
