@@ -445,7 +445,15 @@ static void ketju_write_merger_rows(void)
         H5Pclose(plist); H5Sclose(space);
     }
     KetjuMergerFileOpen = 1;
-    if(f < 0 || d < 0) {printf("KETJU: cannot write the merger file %s\n", buf); fflush(stdout); endrun(7815);}
+    if(f < 0 || d < 0)
+    {
+        printf("KETJU: cannot write the merger file %s\n", buf); fflush(stdout);
+        if(d >= 0) {H5Dclose(d);}
+        if(f >= 0) {H5Fclose(f);}
+        H5Tclose(type);
+        endrun(7815);
+        return; /* to the collective of ketju_output_states, which every task enters */
+    }
     const hid_t old = H5Dget_space(d); hsize_t have[1]; H5Sget_simple_extent_dims(old, have, NULL); H5Sclose(old);
     if(RestartFlag != 0 && have[0] > 0 && !all.empty()) /* a resumed run can bring rows the file has already: the final restart files are written before the final snapshot */
     {
