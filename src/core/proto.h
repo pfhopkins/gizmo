@@ -1469,6 +1469,8 @@ int  ghost_corridor_plan_is_valid(void);
 int  ghost_corridor_plan_preflight_parked_restore(size_t rec_bytes, int require_inactive_range);
 int  ghost_corridor_plan_run(const struct ghost_compact_record *rec, int range_id);
 int  ghost_corridor_plan_run_restore(const struct ghost_compact_record *rec, int range_id);
+int  ghost_pack_fence_deferred(void);
+int  transport_subcycle_note_deferred_pack_fenced(void);
 void ghost_corridor_plan_clear(void);
 #ifdef TRANSPORT_SUBCYCLE
 size_t transport_subcycle_restore_max_bytes(void);

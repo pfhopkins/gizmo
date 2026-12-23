@@ -371,6 +371,9 @@ struct transport_restore_tier1_payload {
 #ifdef GALSF_SUBGRID_WINDS
     decltype(gas_cell_data::DelayTime) DelayTime;
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    decltype(gas_cell_data::Transport_Dt_Subcycle) Transport_Dt_Subcycle;
+#endif
     decltype(particle_data::Type) Type;
 #ifdef MHD_CONSTRAINED_GRADIENT
     decltype(gas_cell_data::FlagForConstrainedGradients) FlagForConstrainedGradients;
@@ -421,6 +424,9 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_pack_one(
 #endif
 #ifdef GALSF_SUBGRID_WINDS
     dst.DelayTime = c.DelayTime;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    dst.Transport_Dt_Subcycle = c.Transport_Dt_Subcycle;
 #endif
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
         dst.Rad_E_gamma_Pred[kf] = c.Rad_E_gamma_Pred[kf];
@@ -478,6 +484,9 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_tier1_unpack_one(
 #endif
 #ifdef GALSF_SUBGRID_WINDS
     c.DelayTime = src.DelayTime;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    c.Transport_Dt_Subcycle = src.Transport_Dt_Subcycle;
 #endif
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
         c.Rad_E_gamma_Pred[kf] = src.Rad_E_gamma_Pred[kf];
@@ -1007,6 +1016,9 @@ struct transport_restore_full_payload {
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
     decltype(gas_cell_data::E_battery_T2_cell) E_battery_T2_cell;
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    decltype(gas_cell_data::Transport_Dt_Subcycle) Transport_Dt_Subcycle;
+#endif
     decltype(particle_data::Type) Type;
     decltype(particle_data::TimeBin) TimeBin;
 #ifdef HYDRO_MULTIFLUID
@@ -1147,6 +1159,9 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_full_pack_one(
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
     dst.E_battery_T2_cell = c.E_battery_T2_cell;
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    dst.Transport_Dt_Subcycle = c.Transport_Dt_Subcycle;
+#endif
 }
 
 static KOKKOS_INLINE_FUNCTION void transport_restore_full_unpack_one(
@@ -1281,6 +1296,9 @@ static KOKKOS_INLINE_FUNCTION void transport_restore_full_unpack_one(
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
     c.E_battery_T2_cell = src.E_battery_T2_cell;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    c.Transport_Dt_Subcycle = src.Transport_Dt_Subcycle;
 #endif
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL */

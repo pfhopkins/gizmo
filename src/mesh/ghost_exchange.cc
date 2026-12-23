@@ -6264,6 +6264,21 @@ static void gx_corridor_wire_require(bool success, const char *reason)
     }
 }
 
+static thread_local bool g_gx_pack_fence_deferred = false;
+
+struct GxPackFenceDeferScope {
+    bool prev;
+    explicit GxPackFenceDeferScope(bool enable) : prev(g_gx_pack_fence_deferred) {
+        g_gx_pack_fence_deferred = enable;
+    }
+    ~GxPackFenceDeferScope() {g_gx_pack_fence_deferred = prev;}
+};
+
+int ghost_pack_fence_deferred(void)
+{
+    return g_gx_pack_fence_deferred ? 1 : 0;
+}
+
 static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                                   const ghost_compact_record &rec, int lo, int hi, int flat_idx, int tag)
 {
@@ -6320,9 +6335,12 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
         }
     }
     if(ns) {
-        gx_corridor_wire_require(rec.pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb) > 0
-                                 && gizmo_controlled_stop_local_reason() == nullptr,
-                                 "corridor GPU-direct pack failed after receive posting");
+        {
+            const GxPackFenceDeferScope defer_fence(stage_send_pin);
+            gx_corridor_wire_require(rec.pack_device(plan.d_send_flat[flat_idx], wire.d_send_buf, ns, rb) > 0
+                                     && gizmo_controlled_stop_local_reason() == nullptr,
+                                     "corridor GPU-direct pack failed after receive posting");
+        }
         if(stage_send_pin) {
             bool d2h_ok = true;
             try {
@@ -6332,9 +6350,14 @@ static int gx_corridor_run_direct(GhostStridePlan &plan, GhostPlanBuffers &wire,
                     Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(wire.pin_send_buf, send_bytes),
                     Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(wire.d_send_buf, send_bytes));
                 exec.fence("gx_corridor_pin_send_ready");
+                ghost_plan_device_recv_fenced();
+                gx_corridor_wire_require(transport_subcycle_note_deferred_pack_fenced() != 0
+                                         && gizmo_controlled_stop_local_reason() == nullptr,
+                                         "corridor GPU-direct pack reported a device error");
             } catch(...) {
                 int fenced = 0;
-                if(!gx_stride_fence_device_safe(fenced)) {
+                (void)gx_stride_fence_device_safe(fenced);
+                if(!fenced) {
                     gizmo_fatal_hard_exit_reviewed(90009003,
                         "corridor pinned send staging recovery fence failed",
                         __FILE__, __LINE__, __FUNCTION__);
@@ -6560,6 +6583,16 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
          * pack/unpack runs, and non-fatal for small pinned staging when GPU-direct is active. */
         const size_t send_req_b = (size_t)tot_send * rb;
         const size_t recv_req_b = (size_t)tot_recv * rb;
+        const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
+        const bool slot_pin_recv_elig = gpu_mpi_on && discrete_gpu && use_dev_recv && recv_slot_idx >= 0
+                                        && tot_recv > 0 && recv_chunk_n >= tot_recv
+                                        && recv_req_b <= GX_PLAN_HOST_STAGE_MAX_BYTES;
+        bool stage_recv_slot_pin = false;
+        if(slot_pin_recv_elig) {
+            stage_recv_slot_pin = (gx_ensure_pin_small(wire.recv[recv_slot_idx].pin_buf,
+                                                       wire.recv[recv_slot_idx].pin_cap,
+                                                       recv_req_b, "gx_plan_pin_recv") != 0);
+        }
         if(&wire == &g_corridor_bufs && gpu_mpi_on) {
             if(tot_send > 0) {
                 if(!use_dev_send) {
@@ -6570,7 +6603,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     (void)gx_stride_ensure_buf(wire.send_buf, wire.send_cap, wire.send_pinned, send_req_b, "gx_corridor_legacy_send");
                 }
             }
-            if(tot_recv > 0) {
+            if(tot_recv > 0 && !stage_recv_slot_pin) {
                 if(!use_dev_recv) {
                     gx_corridor_wire_require(
                         gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, recv_req_b, "gx_corridor_legacy_recv"),
@@ -6587,19 +6620,21 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
          * wire buffers are already resident (direct pinned DMA avoids the >1 MiB staging
          * bounce and keeps MPICH IPC=0 intra-node traffic on host SHM/XPMEM; async RT
          * overlap uses ghost_refresh_stride_plan_launch_async and stays GPU-direct). */
-        const bool discrete_gpu = !gizmo_gpu_memory_is_host_coherent();
         const bool stage_send_host = use_dev_send && (sbuf != nullptr)
                                      && (!gpu_mpi_on
                                          || (discrete_gpu && (wire.send_pinned != 0)
                                              && ((size_t)tot_send * rb <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES)
                                              && ((size_t)tot_send * rb <= wire.send_cap)));
-        const bool stage_recv_host = use_dev_recv && (rbuf != nullptr)
-                                     && (!gpu_mpi_on
-                                         || (discrete_gpu && (wire.recv_pinned != 0)
-                                             && ((size_t)tot_recv * rb <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES)
-                                             && ((size_t)tot_recv * rb <= wire.recv_cap)));
+        const bool stage_recv_host = stage_recv_slot_pin
+                                     || (use_dev_recv && (rbuf != nullptr)
+                                         && (!gpu_mpi_on
+                                             || (discrete_gpu && (wire.recv_pinned != 0)
+                                                 && ((size_t)tot_recv * rb <= GX_PLAN_SYNC_PINNED_STAGE_MAX_BYTES)
+                                                 && ((size_t)tot_recv * rb <= wire.recv_cap))));
 
-        char *const recv_mpi_buf = (use_dev_recv && !stage_recv_host) ? dev_recv_buf : rbuf;
+        char *const recv_mpi_buf = stage_recv_slot_pin
+            ? wire.recv[recv_slot_idx].pin_buf
+            : ((use_dev_recv && !stage_recv_host) ? dev_recv_buf : rbuf);
         const auto post_receives = [&]() {
             for(int p = 0; p < n_peers; p++) {
                 const int nr = roff[(size_t)p + 1] - roff[(size_t)p];
@@ -6639,17 +6674,49 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 /* Defensive guard: never launch a full-size pack into a chunk-sized device buffer. */
                 use_dev_send = false;
             } else {
-                const int pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], dev_send_buf, tot_send, rb);
+                const bool defer_pack_fence = stage_send_host && (wire.send_pinned != 0);
+                int pack_rc = 0;
+                {
+                    const GxPackFenceDeferScope defer_fence(defer_pack_fence);
+                    pack_rc = rec->pack_device(plan.d_send_flat[flat_idx], dev_send_buf, tot_send, rb);
+                }
                 if(pack_rc < 0) {
                     use_dev_send = false;
                     local_aborted = true;
                 } else if(pack_rc == 0) {
                     use_dev_send = false;
-                } else if(stage_send_host) {
-                    const int copy_ok = (wire.send_pinned != 0)
-                        ? gizmo_gpu_copy_from_device_pinned(sbuf, dev_send_buf, (size_t)tot_send * rb)
-                        : gizmo_gpu_copy_from_device_staged(sbuf, dev_send_buf, (size_t)tot_send * rb);
+                } else if(defer_pack_fence) {
+                    bool copy_ok = true;
+                    try {
+                        const GxPlanExec exec;
+                        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(sbuf, (size_t)tot_send * rb),
+                            Kokkos::View<const char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(dev_send_buf, (size_t)tot_send * rb));
+                        exec.fence("gx_plan_pin_send_ready");
+                        ghost_plan_device_recv_fenced();
+                        if(!transport_subcycle_note_deferred_pack_fenced()) {copy_ok = false;}
+                    } catch(...) {
+                        int fenced = 0;
+                        (void)gx_stride_fence_device_safe(fenced);
+                        if(!fenced) {
+                            gizmo_fatal_hard_exit_reviewed(90009003,
+                                "gx_plan_run_impl: pinned send staging recovery fence failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        if(gizmo_controlled_stop_local_reason() == NULL) {
+                            gizmo_request_controlled_stop(90009001,
+                                "gx_plan_run_impl: pinned send staging copy failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        copy_ok = false;
+                    }
                     if(!copy_ok) {
+                        use_dev_send = false;
+                        local_aborted = true;
+                    }
+                } else if(stage_send_host) {
+                    if(!gizmo_gpu_copy_from_device_staged(sbuf, dev_send_buf, (size_t)tot_send * rb)) {
                         use_dev_send = false;
                         local_aborted = true;
                     }
@@ -6737,7 +6804,33 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 if(host_unp_start == tot_recv || gizmo_controlled_stop_local_reason() != NULL) {return 1;}
                 if(!gx_plan_recv_slot_wait(wire.stage_recv)) {return 1;}
             } else {
-                if(stage_recv_host) {
+                bool slot_pin_h2d_submitted = false;
+                if(stage_recv_slot_pin) {
+                    bool h2d_ok = true;
+                    try {
+                        const GxPlanExec exec;
+                        using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                        Kokkos::deep_copy(exec,
+                            Kokkos::View<char *, GIZMO_KOKKOS_DEVICE_SPACE, Unm>(dev_recv_buf, (size_t)tot_recv * rb),
+                            Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Unm>(wire.recv[recv_slot_idx].pin_buf, (size_t)tot_recv * rb));
+                        slot_pin_h2d_submitted = true;
+                    } catch(...) {
+                        int fenced = 0;
+                        (void)gx_stride_fence_device_safe(fenced);
+                        if(!fenced) {
+                            gizmo_fatal_hard_exit_reviewed(90009003,
+                                "gx_plan_run_impl: pinned receive H2D recovery fence failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        if(gizmo_controlled_stop_local_reason() == NULL) {
+                            gizmo_request_controlled_stop(90009001,
+                                "gx_plan_run_impl: pinned receive H2D staging failed",
+                                __FILE__, __LINE__, __FUNCTION__);
+                        }
+                        h2d_ok = false;
+                    }
+                    if(!h2d_ok) {return 1;}
+                } else if(stage_recv_host) {
                     const int copy_ok = (wire.recv_pinned != 0)
                         ? gizmo_gpu_copy_to_device_pinned(dev_recv_buf, rbuf, (size_t)tot_recv * rb)
                         : gizmo_gpu_copy_to_device_staged(dev_recv_buf, rbuf, (size_t)tot_recv * rb);
@@ -6747,7 +6840,7 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                 }
                 const int urc = rec->unpack_device(plan.d_recv_flat[flat_idx], dev_recv_buf,
                                                    tot_recv, rb, rflat, flat_idx);
-                if(urc != 0) {
+                if(urc != 0 || slot_pin_h2d_submitted) {
                     const int recorded = gpu_mpi_on ? gx_plan_recv_slot_record(wire, recv_slot_idx)
                                                     : gx_plan_recv_reader_record(wire.stage_recv);
                     if(!recorded) {return 1;}
@@ -6760,7 +6853,11 @@ static int gx_plan_run_impl(GhostStridePlan &plan, GhostPlanBuffers &wire, const
                     }
                     return 1;
                 }
-                if(!stage_recv_host) {
+                if(stage_recv_slot_pin) {
+                    /* Host fallback after unpack decline: received bytes already sit in slot pin_buf
+                     * and gx_plan_recv_slot_record() above protects the in-flight H2D reader. */
+                    rbuf = wire.recv[recv_slot_idx].pin_buf;
+                } else if(!stage_recv_host) {
                     if(&wire == &g_corridor_bufs && gpu_mpi_on && (!rbuf || wire.recv_cap < recv_req_b)) {
                         gx_corridor_wire_require(
                             gx_stride_ensure_buf(wire.recv_buf, wire.recv_cap, wire.recv_pinned, recv_req_b, "gx_corridor_legacy_recv"),

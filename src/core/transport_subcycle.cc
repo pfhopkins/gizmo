@@ -80,10 +80,14 @@ extern int  transport_level_tdt_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_tdt_unpack_device(const int *, const char *, int, size_t, const int *, int);
 extern int  transport_level_stride_pack_device(const int *, char *, int, size_t);
 extern int  transport_level_stride_unpack_device(const int *, const char *, int, size_t, const int *, int);
-extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int, const struct gpu_neighbor_list_t *);
-extern int transport_level_gpu_needs(int, int *, int *);
+extern int transport_level_precompute_own_tdt_gpu(const int *, int);
+extern int transport_level_gpu_begin(const int *, const int64_t *, const int *, int, int64_t, int, const struct gpu_neighbor_list_t *, int);
+extern int transport_level_gpu_needs(int, int *, int *, int);
 extern int transport_level_gpu_copy_steps(double *, double *);
+extern int transport_level_gpu_copy_needs(int *);
 extern int transport_level_gpu_init_strides(int, int, int);
+static int g_tsub_tdt_precomputed_in_restore = 0;
+static double transport_level_own_step(int i, double dt_i);
 extern int transport_level_gpu_export_strides(const int *, int *, bool, bool);
 extern int transport_level_gpu_smooth(int *, const int *, int *, bool, bool);
 extern void transport_level_gpu_end(const int *, int64_t);
@@ -513,6 +517,35 @@ static int transport_subcycle_reuse_kept_topology(void)
         if(!restored) {rejected |= 1u << TSUB_REJECT_RESTORE;}
         g_tsub_reuse_diag.restore += timediff(restore_t0, my_second());
     }
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    int tdt_pre_gpu_pending = 0;
+    int tdt_precomputed_local = 0;
+    if(!rejected && g_kept_topology.parked) {
+        const int n_pre = gizmo_sym_num_active;
+        const auto &dcsr = gizmo_sym_neighbor_list_device;
+        const bool prefer_gpu_pre = !hydro_substep_use_host_omp(
+            n_pre, gizmo_sym_neighbor_list.total_pairs, All.Transport_Subcycle_N);
+        const int pre_rc = (prefer_gpu_pre && dcsr.d_active && dcsr.num_active == n_pre)
+            ? transport_level_precompute_own_tdt_gpu(dcsr.d_active, n_pre) : 0;
+        if(pre_rc < 0) {
+            rejected |= 1u << TSUB_REJECT_SETUP_STOP;
+        } else {
+            if(pre_rc == 0 && n_pre > 0) {
+                transport_subcycle_gpu_finish_setup();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_pre))
+#endif
+                for(int aa = 0; aa < n_pre; aa++) {
+                    const int i = gizmo_sym_active_indices[aa];
+                    if(i < 0 || i >= N_gas || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+                    CellP[i].Transport_Dt_Subcycle = transport_level_own_step(i, get_particle_timestep_in_physical(i, P));
+                }
+            }
+            tdt_pre_gpu_pending = (pre_rc > 0) ? 1 : 0;
+            tdt_precomputed_local = 1;
+        }
+    }
+#endif
     const int local_elig_changed = (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0;
     enum { rejection, eligibility_changed, has_inactive, need_full, has_halo, no_plan_restore, reuse_flag_count };
     unsigned int flags[reuse_flag_count] = {rejected, (unsigned int)local_elig_changed};
@@ -583,6 +616,20 @@ static int transport_subcycle_reuse_kept_topology(void)
                                           && !flags[no_plan_restore]
                                           && !(flags[need_full] && flags[has_halo]));
     ghost_corridor_plan_restore_parked(use_direct_plan_restore);
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(tdt_pre_gpu_pending) {
+        const bool restore_needs_host_drain = !all_ok || !use_direct_plan_restore
+#ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
+            || (flags[need_full] && flags[has_halo])
+#elif !defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE_FULL)
+            || true
+#endif
+            ;
+        if(restore_needs_host_drain) {
+            transport_subcycle_gpu_finish_setup();
+        }
+    }
+#endif
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
     if(all_ok && g_kept_topology.parked) {
         if(flags[need_full] && flags[has_halo]) {
@@ -753,6 +800,13 @@ static int transport_subcycle_reuse_kept_topology(void)
         g_tsub_reuse_diag.prune += timediff(prune_t0, my_second());
     }
     g_tsub_reuse_diag.ok++;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    /* Collective agreement: every rank passed the flags vote (including TDT precompute status)
+     * and restore/prune checks, so tdt_precomputed_local is uniform across all ranks here. */
+    if(g_kept_topology.parked && tdt_precomputed_local) {
+        g_tsub_tdt_precomputed_in_restore = 1;
+    }
+#endif
     return 1;
 }
 
@@ -771,6 +825,9 @@ void transport_subcycle_prepare_topology(void)
     cpu_charge(CPU_MISC, measure_time());
     tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    g_tsub_tdt_precomputed_in_restore = 0;
+#endif
     g_transport_pair_starts.clear();
     if(!transport_subcycle_reuse_kept_topology())
     {
@@ -1525,6 +1582,9 @@ static void transport_substep_rebuild_topology(void)
 {
     tsub_hbm_mirror_invalidate();
     g_substep_ghosts_compact_only = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    g_tsub_tdt_precomputed_in_restore = 0;
+#endif
     g_transport_pair_starts.clear();
 #if defined(TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
     transport_subcycle_gpu_finish_setup();
@@ -1884,6 +1944,8 @@ static double transport_level_own_step(int i, double dt_i)
    2:1 smoothing over the list, the rows sorted by stride, and the smallest stride on any rank. Work O(rows + their pairs + ghosts). */
 static void transport_level_assign(void)
 {
+    const int tdt_precomputed = g_tsub_tdt_precomputed_in_restore;
+    g_tsub_tdt_precomputed_in_restore = 0;
     transport_level_clear_strides();
     g_level_rows.n_classes = 0; g_level_round_step = 1;
     if(!gizmo_sym_any_active_global) {return;}   /* no active gas anywhere (the same on every rank) */
@@ -1901,7 +1963,7 @@ static void transport_level_assign(void)
         gpu_levels = transport_level_gpu_begin(gizmo_sym_active_indices,
             gizmo_sym_csr_offsets(), gizmo_sym_neighbor_list.neighbors, n_rows, n_pairs,
             IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts()),
-            &gizmo_sym_neighbor_list_device);
+            &gizmo_sym_neighbor_list_device, tdt_precomputed);
     }
     std::vector<double> own_step, hydro_dt;
     if(!gpu_levels) {
@@ -1916,8 +1978,12 @@ static void transport_level_assign(void)
         for(int aa = 0; aa < n_rows; aa++) {
             const int i = gizmo_sym_active_indices[aa];
             hydro_dt[aa] = get_particle_timestep_in_physical(i, P);
-            own_step[aa] = transport_level_own_step(i, hydro_dt[aa]);
-            CellP[i].Transport_Dt_Subcycle = own_step[aa];
+            if(tdt_precomputed) {
+                own_step[aa] = CellP[i].Transport_Dt_Subcycle;
+            } else {
+                own_step[aa] = transport_level_own_step(i, hydro_dt[aa]);
+                CellP[i].Transport_Dt_Subcycle = own_step[aa];
+            }
         }
     }
     g_tsub_topo_diag.lvl_begin += timediff(level_begin_start, my_second());
@@ -1947,7 +2013,7 @@ static void transport_level_assign(void)
 #endif
     };
     const double tdt_exchange_start = my_second();
-    const int same_topology = transport_level_ghost_send(&tdt_record);
+    const int same_topology = tdt_precomputed ? 1 : transport_level_ghost_send(&tdt_record);
     g_tsub_topo_diag.tdt_exch += timediff(tdt_exchange_start, my_second());
     g_level_gpu_active_host = 0;
     std::vector<int> need;
@@ -1955,7 +2021,7 @@ static void transport_level_assign(void)
     int need_min_local = INT_MAX;
     int need_failed = 0;
     if(gpu_levels && same_topology) {
-        need_failed = !transport_level_gpu_needs(TRANSPORT_SUBCYCLE, &need_max_local, &need_min_local);
+        need_failed = !transport_level_gpu_needs(TRANSPORT_SUBCYCLE, &need_max_local, &need_min_local, tdt_precomputed);
     } else {
         transport_subcycle_gpu_finish_setup();
         if(gpu_levels) {
@@ -2029,14 +2095,29 @@ static void transport_level_assign(void)
     g_level_gpu_active_host = gpu_levels ? 1 : 0;
     g_level_host_ghosts_dirty.store(0, std::memory_order_relaxed);
     if(gpu_levels) {
-        (void)transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1);
-    } else {
+        if(!transport_level_gpu_init_strides(n_sub, sentinel, n_classes - 1)) {
+            int fb_ok = 1;
+            try {need.resize((size_t)n_rows);}
+            catch(const std::bad_alloc &) {fb_ok = 0; need.clear();}
+            if(fb_ok && n_rows > 0 && !transport_level_gpu_copy_needs(need.data())) {fb_ok = 0;}
+            if(fb_ok && n_rows > 0 && !gizmo_sym_ensure_host_csr()) {fb_ok = 0;}
+            transport_level_gpu_end(nullptr, 0);
+            gpu_levels = 0;
+            g_level_gpu_active_host = 0;
+            if(!fb_ok && gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(7716, "transport level lazy stride fallback failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
+    }
+    if(!gpu_levels) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
         for(int aa = 0; aa < n_rows; aa++) {
+            const int nd = (aa < (int)need.size()) ? need[aa] : n_sub;
             int stride = sentinel;
-            if(need[aa] > 1) {stride = 1; while(2LL * stride * need[aa] <= n_sub) {stride <<= 1;}}
+            if(nd > 1) {stride = 1; while(2LL * stride * nd <= n_sub) {stride <<= 1;}}
             g_level_slot_stride[gizmo_sym_active_indices[aa]] = stride;
         }
     }
@@ -2079,6 +2160,8 @@ static void transport_level_assign(void)
             const double smooth_gpu_start = my_second();
             (void)transport_level_gpu_smooth(stride_rw, nullptr, &changed, import_host_gh, /*export_host_sends=*/false);
             g_tsub_topo_diag.smooth_gpu += timediff(smooth_gpu_start, my_second());
+        } else if(gizmo_controlled_stop_local_reason() != NULL || (n_rows > 0 && !ngb_p)) {
+            /* Deferred fallback stop: skip host CSR dereference and let smooth_in[1] drain collectively. */
         } else if(next_stride != NULL) {
             for(int local_iter = 0; local_iter < 32; local_iter++) {
                 int local_changed = 0;
