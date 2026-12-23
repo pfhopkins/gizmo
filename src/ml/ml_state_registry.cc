@@ -234,13 +234,13 @@ constexpr Field catalogue[] = {
 #if defined(RADTRANSFER) && defined(RT_INFRARED)
     C_FIELD(Dust_Temperature, "kelvin", Primary, Intensive, "last accepted dust equilibrium"),
 #if defined(COOLING)
-    C_FIELD(Radiation_Temperature_CoolingWeighted, "kelvin", Pending, Intensive, "cooling spectrum before IR exchange"),
+    C_FIELD(Radiation_Temperature_CoolingWeighted, "kelvin", Rebuildable, Intensive, "computed and consumed in the cooling call"),
 #endif
 #elif defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(RADTRANSFER) && !defined(RT_INFRARED) && (defined(OUTPUT_DUST_TEMPERATURE) && (GALSF_FB_FIRE_STELLAREVOLUTION > 2))
     C_FIELD(Dust_Temperature, "kelvin", Rebuildable, Intensive, "diagnostic dust equilibrium evaluation"),
 #endif
 #if defined(RADTRANSFER) && (defined(COOLING) || defined(RT_INFRARED))
-    C_FIELD(Lambda_RadiativeCooling_toRHDBins, "erg cm^3 per second by radiation bin", Pending, Intensive, "cooling coefficient before photon exchange"),
+    C_FIELD(Lambda_RadiativeCooling_toRHDBins, "erg cm^3 per second by radiation bin", Rebuildable, Intensive, "computed and consumed in the cooling call"),
 #endif
 };
 
