@@ -255,6 +255,16 @@ constexpr Field catalogue[] = {
     P_FIELD(PM_Potential, "native specific gravitational potential", Rebuildable, Intensive, "last long-range particle mesh solve"),
 #endif
 #endif
+#ifdef GALSF_SFR_IMF_VARIATION
+    P_FIELD(IMF_Mturnover, "solar masses", Primary, Intensive, "stellar formation"),
+#endif
+#ifdef GALSF_SFR_IMF_SAMPLING
+    P_FIELD(IMF_NumMassiveStars, "surviving massive stars", Primary, Extensive, "last stellar population update"),
+#ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
+    P_FIELD(TimeDistribOfStarFormation, "native physical time", Primary, Intensive, "stellar formation"),
+    P_FIELD(IMF_WeightedMeanStellarFormationTime, "simulation time or scale factor", Primary, Intensive, "last massive-star formation"),
+#endif
+#endif
 };
 
 #undef C_FIELD
