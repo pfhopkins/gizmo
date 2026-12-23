@@ -142,6 +142,9 @@ static void gravity_walk_workspace_free(void)
  *  whose walk measured nothing new this rewrites the identical value.
  */
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
+void gpu_gravtree_begin_active_receipt(const StepActiveDeviceView &view);
+void gpu_gravtree_end_active_receipt();
+
 /*! The one needs_new_treeforce() answer for this gravity_tree() call, indexed by position in
  *  ActiveParticleList.  Frozen before any walk runs, because the walk writes the fields that
  *  predicate reads; see the call site for what disagrees if it is asked twice.  Sized to the
@@ -493,6 +496,13 @@ void gravity_tree(void)
        pass re-selects after the primary pass has already written those fields, and an import repair
        redoes both passes. */
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
+    StepActiveDeviceView receipt_view;
+#ifdef HERMITE_INTEGRATION
+    if(!HermiteOnlyFlag) {step_borrow_active_device(receipt_view);}
+#else
+    step_borrow_active_device(receipt_view);
+#endif
+    gpu_gravtree_begin_active_receipt(receipt_view);
     gravity_freeze_treeforce_candidates();
 #endif
 
@@ -819,6 +829,10 @@ gravity_walk_attempt:
                 if(let_patch_shortfalls(&patched_nodes, &patched_roots))
                 {
                     gravity_let_patch_attempts++;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                    /* Retry passes use the original host snapshots. */
+                    gpu_gravtree_end_active_receipt();
+#endif
                     if(ThisTask == 0)
                     {
                         printf("LET targeted patch (%d/%d): patched %lld truncated node(s) (%lld encounter(s)) across %lld of %d ranks in place (+%lld imported nodes).\n",
@@ -907,6 +921,9 @@ gravity_walk_attempt:
                  * It also stands on the domain frame already in force, so under RANDOMIZE_GRAVTREE
                  * it does not draw a new one: a repair is not a scheduled rebuild, and re-keying
                  * the particles here would move them out from under the walk in progress. */
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                gpu_gravtree_end_active_receipt();
+#endif
                 gizmo_full_drift_to(All.Ti_Current);
                 refresh_old_acceleration_for_tree_opening();
                 gizmo_exit_bad_stop_if_requested("gravtree:before_repair_treebuild");
@@ -1280,6 +1297,10 @@ gravity_walk_attempt:
         gravity_last_ninter_note_active_means(work_resident ? NULL : ActiveParticleList.data(), n_work,
                                               grav_work_at_call_start.data(), &gravwork_new);
     }
+#endif
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+    /* The after-gravity UV reader still borrows the independent host mask. */
+    gpu_gravtree_end_active_receipt();
 #endif
 
     /* Accumulate substantial GPU walks throughout the window. Sampling only
