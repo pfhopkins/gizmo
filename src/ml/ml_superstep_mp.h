@@ -26,92 +26,15 @@
 #include <vector>
 
 #include "ml_superstep.h"
+#ifndef GIZMO_ML_STANDALONE_TEST
+#include "ml_state_registry.h"
+#endif
 
 namespace ml_ss_mp {
 
 /* ============================================================================
- * 1. Authoritative MlStateFieldRegistry (Stage 4.1 Regime M1)
- * ============================================================================ */
-
-enum MlStateFieldId : int {
-    ML_SF_P_POS = 0,
-    ML_SF_P_VEL,
-    ML_SF_P_MASS,
-    ML_SF_CELL_MASS,
-    ML_SF_CELL_U,
-    ML_SF_P_GRAVACCEL,
-    ML_SF_P_OLDACC,
-    ML_SF_P_OLDACC_LATEST,
-    ML_SF_P_KERNELRADIUS,
-    ML_SF_P_NUMNGB,
-    ML_SF_P_DRKERNNGBFAC,
-    ML_SF_P_DIVVEL,
-    ML_SF_P_WAKEUP,
-    ML_SF_P_DENS_AROUND,
-    ML_SF_P_GRADRHO,
-    ML_SF_CELL_DENSITY,
-    ML_SF_CELL_PRESSURE,
-    ML_SF_CELL_CONDNUM,
-    ML_SF_CELL_FACECLOSURE,
-    ML_SF_CELL_NVT,
-    ML_SF_CELL_NVT_FW,
-    ML_SF_CELL_UPRED,
-    ML_SF_CELL_DTU,
-    ML_SF_CELL_VELPRED,
-    ML_SF_CELL_HYDROACCEL,
-    ML_SF_CELL_MAXSIGVEL,
-    ML_SF_CELL_VOL0,
-    ML_SF_CELL_VOL1
-};
-
-static constexpr MlStateFieldDesc g_ml_state_registry[] = {
-    /* PRIMARY_CONSERVED */
-    {ML_SF_P_POS,            ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_PRIMARY_CONSERVED, ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_VEL,            ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_PRIMARY_CONSERVED, ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_MASS,           ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_PRIMARY_CONSERVED, ML_STATE_SCALING_EXTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_MASS,        ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_PRIMARY_CONSERVED, ML_STATE_SCALING_EXTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_U,           ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_PRIMARY_CONSERVED, ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    /* DERIVED_REBUILD */
-    {ML_SF_P_GRAVACCEL,      ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_OLDACC,         ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_OLDACC_LATEST,  ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_KERNELRADIUS,   ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_NUMNGB,         ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_DRKERNNGBFAC,   ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_DIVVEL,         ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_WAKEUP,         ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-    {ML_SF_P_DENS_AROUND,    ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_P_GRADRHO,        ML_STATE_STORAGE_PARTICLE, ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-#endif
-    {ML_SF_CELL_DENSITY,     ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_PRESSURE,    ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_CONDNUM,     ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_FACECLOSURE, ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_NVT,         ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_NVT_FW,      ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_UPRED,       ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_MID,   1.0},
-    {ML_SF_CELL_DTU,         ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_MID,   1.0},
-    {ML_SF_CELL_VELPRED,     ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_MID,   1.0},
-    {ML_SF_CELL_HYDROACCEL,  ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_MAXSIGVEL,   ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_INTENSIVE, ML_STATE_CENTER_END,   1.0},
-#ifdef HYDRO_VOLUME_CORRECTIONS
-    {ML_SF_CELL_VOL0,        ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_EXTENSIVE, ML_STATE_CENTER_END,   1.0},
-    {ML_SF_CELL_VOL1,        ML_STATE_STORAGE_CELL,     ML_STATE_ROLE_DERIVED_REBUILD,   ML_STATE_SCALING_EXTENSIVE, ML_STATE_CENTER_END,   1.0},
-#endif
-};
-
-static inline bool registry_contains_field(int field_id)
-{
-    const size_t n = sizeof(g_ml_state_registry) / sizeof(g_ml_state_registry[0]);
-    for(size_t i = 0; i < n; i++) {
-        if(g_ml_state_registry[i].field_id == field_id) {return true;}
-    }
-    return false;
-}
-
-/* ============================================================================
- * 2. Positive Stage 4.1 Multiphysics Admission Whitelist
+ * 1. Positive Multiphysics Admission Whitelist (State-Field Registry SSOT lives
+ *    in src/ml/ml_state_registry.{h,cc})
  * ============================================================================ */
 
 struct Stage41ConfigFlags
@@ -693,20 +616,12 @@ static inline bool self_test_all(MPI_Comm comm)
     MPI_Comm_size(comm, &n_ranks);
     int ok = 1;
 
-    /* Test 1: MlStateFieldRegistry completeness (including ConditionNumber, FaceClosureError,
-     * NV_T, NumNgb, DrkernNgbFactor, plus DensityAroundParticle/GradRho when compiled). */
+    /* Test 1: Authoritative state registry & boundary ledger unit suites. */
     {
-        if(!registry_contains_field(ML_SF_P_POS) ||
-           !registry_contains_field(ML_SF_CELL_U) ||
-           !registry_contains_field(ML_SF_CELL_CONDNUM) ||
-           !registry_contains_field(ML_SF_CELL_FACECLOSURE) ||
-           !registry_contains_field(ML_SF_CELL_NVT) ||
-           !registry_contains_field(ML_SF_P_NUMNGB) ||
-           !registry_contains_field(ML_SF_P_DRKERNNGBFAC)) {ok = 0;}
-#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-        if(!registry_contains_field(ML_SF_P_DENS_AROUND) ||
-           !registry_contains_field(ML_SF_P_GRADRHO)) {ok = 0;}
+#ifndef GIZMO_ML_STANDALONE_TEST
+        if(!ml_state::self_test_all(comm)) {ok = 0;}
 #endif
+        if(!ml_boundary::self_test_all(comm)) {ok = 0;}
     }
 
     /* Test 2: Stage 4.1 admission whitelist (adiabatic & COOL_DISK_BETA allowed; static metal

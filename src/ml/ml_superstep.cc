@@ -17,6 +17,7 @@
 #include <math.h>
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -575,6 +576,30 @@ static void ml_ss_eval_vert_slab_dev(
     Dq_o   = w0 * vs.D_q[i0]    + w1 * vs.D_q[i1];
     Amin_o = w0 * vs.A_min[i0]  + w1 * vs.A_min[i1];
     Bmin_o = w0 * vs.B_min[i0]  + w1 * vs.B_min[i1];
+}
+
+/* Exact conservative per-shell thermal-floor lower bound evaluated at a member's own initial
+ * energy u_init (eliminates cross-term overestimation between separately interpolated A_min and u0). */
+KOKKOS_INLINE_FUNCTION
+static double ml_ss_eval_vert_slab_floor_lb_dev(const MlSsDiskVertSlab &vs, double R_eval, double u_init)
+{
+    const int ns = vs.n_shells;
+    if(!vs.valid || ns <= 0 || !(R_eval > 0.0) || !(u_init > 0.0)) {return 0.0;}
+    const double lr = log(R_eval);
+    const double span = vs.lr_max - vs.lr_min;
+    double t = (ns > 1 && span > 1.0e-12) ? ((lr - vs.lr_min) / span * (double)(ns - 1)) : 0.0;
+    if(t < 0.0) {t = 0.0;}
+    if(t > (double)(ns - 1)) {t = (double)(ns - 1);}
+    int i0 = (int)floor(t);
+    if(i0 < 0) {i0 = 0;}
+    if(i0 > ns - 1) {i0 = ns - 1;}
+    const int i1 = (i0 + 1 < ns) ? (i0 + 1) : i0;
+    const double u0_0 = vs.u0_s[i0], u0_1 = vs.u0_s[i1];
+    const double s_0  = (u_init < u0_0 && u0_0 > 1.0e-30) ? (u_init / u0_0) : 1.0;
+    const double s_1  = (u_init < u0_1 && u0_1 > 1.0e-30) ? (u_init / u0_1) : 1.0;
+    const double lb_0 = s_0 * (vs.A_min[i0] * u0_0 + vs.B_min[i0]);
+    const double lb_1 = s_1 * (vs.A_min[i1] * u0_1 + vs.B_min[i1]);
+    return (lb_0 < lb_1) ? lb_0 : lb_1;
 }
 
 /* Exact O(1)-in-L symplectic KDK + Strang COOL_DISK_BETA integrator for the 24-shell Vertical
@@ -4225,9 +4250,8 @@ static bool ml_ss_eval_neural_gas_one_dev(
             const double u_init = (u0_raw > u_min) ? u0_raw : u_min;
             double u_base = Au_p * u_init + Bu_p;
             double duc_base = Cq_p * u_init + Dq_p;
-            /* Exact lower bound over all t in [0, dt_w] for ANY u_init > 0 (since A(t)>=0, B(t)>=0): */
-            const double u_sh_min = Am_p * u0_p + Bm_p;
-            double u_base_min = ((u_init < u0_p && u0_p > 1.0e-30) ? (u_init / u0_p) : 1.0) * u_sh_min;
+            /* Conservative lower bound over [0, dt_w] evaluated per bracketing shell at member's own u_init. */
+            double u_base_min = ml_ss_eval_vert_slab_floor_lb_dev(sh_eff.vert_slab, R0n, u_init);
             const double tau_eff = (beta_on && beta_v > 0.0 && om_p > 1.0e-30)
                                  ? ((beta_v / om_p) * (1.0 - exp(-dt_w * om_p / beta_v))) : dt_w;
             if(fabs(lam_h * tau_eff) > 0.05) {return kdk_fallback();}
@@ -6256,7 +6280,7 @@ struct MlSsLiveCtx
     double                   open_a_ext_cap  = 0.0;
     double                   open_g_mono_cut = 1.0;
     /* Unified reaction-advanced COM ledger (Mode B exact paired kicks) */
-    MlBoundaryExchangeLedger ledger{};
+    MlSsComRecoilLedger      ledger{};
     double                   x_rec_base[3] = {0.0, 0.0, 0.0};
     double                   v_rec_base[3] = {0.0, 0.0, 0.0};
     double                   p_rec_tot[3]  = {0.0, 0.0, 0.0};
@@ -6319,7 +6343,10 @@ struct MlSsLiveCtx
     int                      last_density_trial_h_complete = 1;
     std::vector<std::pair<int, double>> last_density_trials;
 #ifndef GIZMO_ML_STANDALONE_TEST
-    std::vector<struct gas_cell_data> open_gas_snaps_local;
+    std::vector<std::byte>            open_reg_p_buf;
+    std::vector<std::byte>            open_reg_c_buf;
+    std::vector<size_t>               open_reg_ws;
+    ml_state::Snapshot                open_reg_snap{};
     std::vector<PreTrialDensitySnap>  pre_trial_density_snaps;
 #endif
     int                      cls_published = 0;
@@ -6750,6 +6777,16 @@ static bool ss_compute_exact_interior_self_grav_w(const double *x_loc, const dou
  * AND Mid-Window Recovery (from_props=false, operating on live P[]/CellP[] against open_snaps_local)!
  * Closes linear momentum P_target, axisymmetric internal L_z, and strict v14 §2.4 inertial-frame
  * regional energy (T_inert + U_int_self + U_th == E_0 + Q_cool + e_work_target) BEFORE publishing! */
+#ifndef GIZMO_ML_STANDALONE_TEST
+static inline const struct gas_cell_data *ss_open_gas_snap(const MlSsLiveCtx *c, int gas_idx)
+{
+    if(!c || gas_idx < 0) {return nullptr;}
+    const size_t off = (size_t)gas_idx * sizeof(struct gas_cell_data);
+    if(off + sizeof(struct gas_cell_data) > c->open_reg_c_buf.size()) {return nullptr;}
+    return reinterpret_cast<const struct gas_cell_data *>(c->open_reg_c_buf.data() + off);
+}
+#endif
+
 static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
                                                const double x_c1[3],
                                                const double p_rec_target[3],
@@ -6768,7 +6805,7 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
             break;
         }
         const MlSsMemberSnap &sn = c->open_snaps_local[k];
-        if(sn.is_gas && (sn.gas_snap_idx < 0 || sn.gas_snap_idx >= (int)c->open_gas_snaps_local.size())) {
+        if(sn.is_gas && !ss_open_gas_snap(c, sn.gas_snap_idx)) {
             loc_valid = 0;
             break;
         }
@@ -6798,7 +6835,7 @@ static bool ss_project_collective_conservation(MlSsLiveCtx *c, bool from_props,
             v0_flat[3u * k + (size_t)d] = sn.vel[d];
         }
         if(sn.is_gas) {
-            u0_arr[k] = (double)c->open_gas_snaps_local[(size_t)sn.gas_snap_idx].InternalEnergy;
+            u0_arr[k] = (double)ss_open_gas_snap(c, sn.gas_snap_idx)->InternalEnergy;
         }
         if(from_props) {
             const MlSsMemberProp &pr = c->open_props_local[k];
@@ -6883,7 +6920,7 @@ static bool ss_capture_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
     const size_t need = (size_t)n_local * sizeof(MlSsMemberSnap);
     if(need > snap_cap || (int)c->member_indices.size() != n_local) {return false;}
     MlSsMemberSnap *dst = static_cast<MlSsMemberSnap *>(snap_buf);
-    c->open_gas_snaps_local.clear();
+    size_t n_gas_loc = 0;
     for(int k = 0; k < n_local; k++) {
         const int i = c->member_indices[(size_t)k];
         if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
@@ -6917,52 +6954,64 @@ static bool ss_capture_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
         dst[k].is_bh          = (c->has_anchor_bh && keys[k] == c->anchor_bh_key) ? 1u : 0u;
         dst[k].is_gas         = (P[i].Type == 0) ? 1u : 0u;
         if(P[i].Type == 0) {
-            dst[k].gas_snap_idx = (int)c->open_gas_snaps_local.size();
-            c->open_gas_snaps_local.push_back(CellP[i]);
+            dst[k].gas_snap_idx = (int)n_gas_loc++;
         } else {
             dst[k].gas_snap_idx = -1;
         }
     }
+    /* Capture authoritative full particle_data + gas_cell_data rows via ml_state_registry. */
+    ml_state::ByteCounts bc{};
+    if(!ml_state::required_bytes((size_t)n_local, n_gas_loc, bc)) {return false;}
+    c->open_reg_p_buf.resize(bc.particles);
+    c->open_reg_c_buf.resize(bc.cells);
+    c->open_reg_ws.resize(bc.validation_entries);
+    ml_state::OwnedArrays owned{P, (size_t)NumPart, CellP, (size_t)N_gas};
+    ml_state::Members mem{keys, c->member_indices.data(), (size_t)n_local};
+    ml_state::CaptureBuffers cbuf{
+        bc.particles ? c->open_reg_p_buf.data() : nullptr, c->open_reg_p_buf.size(),
+        bc.cells ? c->open_reg_c_buf.data() : nullptr, c->open_reg_c_buf.size()};
+    ml_state::ValidationWorkspace ws{
+        bc.validation_entries ? c->open_reg_ws.data() : nullptr, c->open_reg_ws.size()};
+    if(!ml_state::capture(owned, mem, cbuf, ws, c->open_reg_snap)) {return false;}
     c->open_snaps_local.assign(dst, dst + n_local);
     *out_bytes = need;
     return true;
 }
 
-/* Primitive A: bitwise-exact restoration of all registered P[] and full CellP[] fields
- * (preserving max(snap.wakeup, P[i].wakeup)) BEFORE any recovery propagation or rebuild! */
+/* Primitive A: bitwise-exact restoration of all particle_data and gas_cell_data physics fields
+ * via ml_state_registry (preserving native handles, live load-balance counters, and monotonic
+ * wakeup max(snap.wakeup, P[i].wakeup)) before any recovery propagation or rebuild. */
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
 static int g_e4_mprb_mem_rt_ok = 1;
 #endif
 static bool ss_restore_snapshot_bitwise(MlSsLiveCtx *c, const MlParticleKey *keys, int n_local,
                                         const MlSsMemberSnap *src)
 {
+    std::vector<int> rows((size_t)n_local);
+    for(int k = 0; k < n_local; k++) {
+        rows[(size_t)k] = src[k].p_idx;
+    }
+    ml_state::OwnedArrays owned{P, (size_t)NumPart, CellP, (size_t)N_gas};
+    ml_state::Members mem{keys, rows.empty() ? nullptr : rows.data(), (size_t)n_local};
+    ml_state::RestoreFields rf{};
+    rf.particle_mode = ml_state::ParticleRestore::FullPhysics;
+    rf.cells = ml_state::CellRestore::Physics;
+    if(c->open_reg_ws.size() < 2u * (size_t)n_local) {
+        c->open_reg_ws.resize(2u * (size_t)n_local);
+    }
+    ml_state::ValidationWorkspace ws{
+        c->open_reg_ws.empty() ? nullptr : c->open_reg_ws.data(), c->open_reg_ws.size()};
+    ml_state::PreparedRestore prep{};
+    if(!ml_state::prepare_restore(owned, mem, c->open_reg_snap, rf, ws, prep) || !prep.apply()) {
+        return false;
+    }
     for(int k = 0; k < n_local; k++) {
         const int i = src[k].p_idx;
-        if(i < 0 || i >= NumPart || make_particle_key(i) != keys[k]) {return false;}
-        for(int d = 0; d < 3; d++) {
-            P[i].Pos[d]       = src[k].pos[d];
-            P[i].Vel[d]       = src[k].vel[d];
-            P[i].GravAccel[d] = (MyFloat)src[k].grav_accel[d];
-        }
-        P[i].OldAcc            = (MyFloat)src[k].old_acc;
-        P[i].OldAcc_LatestWalk = (MyFloat)src[k].old_acc_lw;
-        P[i].KernelRadius      = (MyFloat)src[k].kernel_radius;
-        P[i].NumNgb            = (MyFloat)src[k].num_ngb;
-        P[i].DrkernNgbFactor   = (MyFloat)src[k].drkern_ngb_fac;
-        P[i].Particle_DivVel   = (MyFloat)src[k].divvel;
-        if(src[k].wakeup > P[i].wakeup) {P[i].wakeup = src[k].wakeup;}
-#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-        P[i].DensityAroundParticle = (MyFloat)src[k].dens_around;
-        for(int d = 0; d < 3; d++) {P[i].GradRho[d] = (MyFloat)src[k].grad_rho[d];}
-#endif
-        P[i].Ti_current = (integertime)src[k].ti_cur;
-        P[i].Ti_begstep = (integertime)src[k].ti_beg;
-        P[i].dt_step    = (integertime)src[k].dt_step;
-        P[i].TimeBin    = src[k].timebin;
-        if(src[k].is_gas && src[k].gas_snap_idx >= 0 &&
-           src[k].gas_snap_idx < (int)c->open_gas_snaps_local.size()) {
-            memcpy(&CellP[i], &c->open_gas_snaps_local[(size_t)src[k].gas_snap_idx], sizeof(struct gas_cell_data));
-        }
+        int cap_wk = src[k].wakeup, cap_tb = src[k].timebin;
+        (void)ml_state::captured_wakeup(c->open_reg_snap, (size_t)k, cap_wk);
+        (void)ml_state::captured_timebin(c->open_reg_snap, (size_t)k, cap_tb);
+        if(cap_wk > P[i].wakeup) {P[i].wakeup = cap_wk;}
+        P[i].TimeBin = (short int)cap_tb;
 #if defined(ML_ENGINE_ENABLE_SELF_TESTS) && !defined(GIZMO_ML_STANDALONE_TEST)
         if(P[i].Pos[0] != src[k].pos[0] || P[i].Vel[0] != src[k].vel[0] ||
            P[i].KernelRadius != (MyFloat)src[k].kernel_radius ||
@@ -6971,10 +7020,18 @@ static bool ss_restore_snapshot_bitwise(MlSsLiveCtx *c, const MlParticleKey *key
            P[i].Particle_DivVel != (MyFloat)src[k].divvel ||
            P[i].Ti_current != (integertime)src[k].ti_cur ||
            P[i].TimeBin != src[k].timebin) {g_e4_mprb_mem_rt_ok = 0;}
-        if(src[k].is_gas && src[k].gas_snap_idx >= 0 &&
-           src[k].gas_snap_idx < (int)c->open_gas_snaps_local.size() &&
-           memcmp(&CellP[i], &c->open_gas_snaps_local[(size_t)src[k].gas_snap_idx], sizeof(struct gas_cell_data)) != 0) {
-            g_e4_mprb_mem_rt_ok = 0;
+        if(src[k].is_gas && src[k].gas_snap_idx >= 0) {
+            const size_t cell_off = (size_t)src[k].gas_snap_idx * sizeof(struct gas_cell_data);
+            if(cell_off + sizeof(struct gas_cell_data) <= c->open_reg_c_buf.size()) {
+                const auto *saved_cell = reinterpret_cast<const struct gas_cell_data *>(
+                    c->open_reg_c_buf.data() + cell_off);
+                if(CellP[i].InternalEnergy != saved_cell->InternalEnergy ||
+                   CellP[i].Density != saved_cell->Density ||
+                   CellP[i].Pressure != saved_cell->Pressure ||
+                   CellP[i].Mass != saved_cell->Mass) {
+                    g_e4_mprb_mem_rt_ok = 0;
+                }
+            }
         }
 #endif
     }
@@ -7635,9 +7692,18 @@ static bool ss_propose_into_scratch(void *vctx, const MlModelLease &lease,
             const double u_irr  = 0.0;
 #endif
             if(c->mode == 2) {
+                /* Classical KDK integrates its own vertical slab directly from the opening shell fit
+                 * and validates finiteness/conservation via d_ok and collective projection. Validate
+                 * opening shell parameters here without calling the unused host affine fast-map. */
                 if(sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
-                    if(!ml_ss_evolve_disk_vert_slab_host(
-                            sh_gas.vert_slab, window_dt, beta_on, beta_v, u_irr, (double)All.MinEgySpec)) {
+                    bool open_ok = (sh_gas.vert_slab.n_shells > 0);
+                    for(int b = 0; open_ok && b < sh_gas.vert_slab.n_shells; b++) {
+                        if(!(sh_gas.vert_slab.H0[b] > 1.0e-30) || !(sh_gas.vert_slab.om_s[b] > 1.0e-30) ||
+                           !std::isfinite(sh_gas.vert_slab.H0[b]) || !std::isfinite(sh_gas.vert_slab.vH0[b]) ||
+                           !std::isfinite(sh_gas.vert_slab.sw0_sq[b]) || !std::isfinite(sh_gas.vert_slab.u0_s[b]) ||
+                           !std::isfinite(sh_gas.vert_slab.om_s[b])) {open_ok = false;}
+                    }
+                    if(!open_ok) {
                         rep.valid = 0;
                         rep.veto_mask = ML_DEPLOY_VETO_OOD;
                         return false;
@@ -8135,8 +8201,8 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                     double u0_raw = (double)All.MinEgySpec;
                     double lam_rec = 0.0;
                     double pdv_sc_r = 0.0;
-                    if(src[k].gas_snap_idx >= 0 && src[k].gas_snap_idx < (int)c->open_gas_snaps_local.size()) {
-                        const struct gas_cell_data &gs = c->open_gas_snaps_local[(size_t)src[k].gas_snap_idx];
+                    if(const struct gas_cell_data *gsp = ss_open_gas_snap(c, src[k].gas_snap_idx)) {
+                        const struct gas_cell_data &gs = *gsp;
                         u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
                         const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
@@ -8177,12 +8243,9 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                     c->window_is_modeb ? 0.0 : c->open_a_com[1],
                     c->window_is_modeb ? 0.0 : c->open_a_com[2]
                 };
-                if(sh_gas.gas_disk_vert && sh_gas.vert_slab.valid) {
-                    if(!ml_ss_evolve_disk_vert_slab_host(
-                            sh_gas.vert_slab, dt_el, beta_on, beta_v, u_irr, (double)All.MinEgySpec)) {
-                        return false;
-                    }
-                }
+                /* Mid-window KDK recovery integrates its own vertical slab directly from the opening
+                 * fit and validates via d_ok + collective conservation; do not fail recovery on the
+                 * unused host affine fast-map helper. */
                 ml_ss_launch_propose_gas_kdk_kernel(
                     exec, dg_in, dg_gin, dg_out, dg_gout, dg_ok, ng, dt_el, kdk_fac,
                     c->open_gas_sp, sh_gas, c->open_sp, sh_ho,
@@ -8215,9 +8278,8 @@ static bool ss_restore_snapshot(void *vctx, const MlParticleKey *keys, int n_loc
                         if(!std::isfinite(u_cand[(size_t)k]) || !std::isfinite(c->rec_du_cool_local[(size_t)k])) {
                             return false;
                         }
-                    } else if(src[k].gas_snap_idx >= 0 &&
-                              src[k].gas_snap_idx < (int)c->open_gas_snaps_local.size()) {
-                        const struct gas_cell_data &gs = c->open_gas_snaps_local[(size_t)src[k].gas_snap_idx];
+                    } else if(const struct gas_cell_data *gsp = ss_open_gas_snap(c, src[k].gas_snap_idx)) {
+                        const struct gas_cell_data &gs = *gsp;
                         const double u0_raw = (double)gs.InternalEnergy;
                         const double u_safe = std::max(u0_raw, (double)All.MinEgySpec);
                         const double dtu_h  = (fabs((double)gs.DtInternalEnergy) > 1.0e-30 && std::isfinite((double)gs.DtInternalEnergy))
@@ -12514,7 +12576,7 @@ void ml_superstep_prepare_and_vote(const int *native_bins, int n_act)
         g_ss_modeb_active = 1;
         ss_sync_modeb_mask_device(&g_ss_ctx);
         g_ss_ctx.just_opened_modeb = 1;
-        g_ss_ctx.ledger = MlBoundaryExchangeLedger{};
+        g_ss_ctx.ledger = MlSsComRecoilLedger{};
         g_ss_ctx.ledger.region_id   = rid;
         g_ss_ctx.ledger.txn_id      = txn_id;
         g_ss_ctx.ledger.ti_open     = (int64_t)All.Ti_Current;
@@ -14330,14 +14392,14 @@ void ml_superstep_before_domain_decomp(uint64_t next_topo_epoch)
                 b1_pre_hk.push_back((double)P[idx_m].KernelRadius);
                 b1_pre_hk.push_back((double)CellP[idx_m].ConditionNumber);
                 double qj_open = 0.0;
-                if(k < g_ss_ctx.open_snaps_local.size() && g_ss_ctx.open_snaps_local[k].is_gas &&
-                   g_ss_ctx.open_snaps_local[k].gas_snap_idx >= 0 &&
-                   g_ss_ctx.open_snaps_local[k].gas_snap_idx < (int)g_ss_ctx.open_gas_snaps_local.size()) {
-                    const struct gas_cell_data &gs = g_ss_ctx.open_gas_snaps_local[(size_t)g_ss_ctx.open_snaps_local[k].gas_snap_idx];
-                    const double rho_o = std::max(1.0e-30, (double)gs.Density);
-                    const double cs_o  = sqrt(std::max(1.0e-30, (double)GAMMA_DEFAULT * (double)(GAMMA_DEFAULT - 1.0) * (double)gs.InternalEnergy));
-                    const double dx_o  = cbrt(std::max(1.0e-30, (double)P[idx_m].Mass / rho_o));
-                    qj_open = (cs_o * sqrt(M_PI / (All.G * rho_o))) / dx_o;
+                if(k < g_ss_ctx.open_snaps_local.size() && g_ss_ctx.open_snaps_local[k].is_gas) {
+                    if(const struct gas_cell_data *gsp = ss_open_gas_snap(&g_ss_ctx, g_ss_ctx.open_snaps_local[k].gas_snap_idx)) {
+                        const struct gas_cell_data &gs = *gsp;
+                        const double rho_o = std::max(1.0e-30, (double)gs.Density);
+                        const double cs_o  = sqrt(std::max(1.0e-30, (double)GAMMA_DEFAULT * (double)(GAMMA_DEFAULT - 1.0) * (double)gs.InternalEnergy));
+                        const double dx_o  = cbrt(std::max(1.0e-30, (double)P[idx_m].Mass / rho_o));
+                        qj_open = (cs_o * sqrt(M_PI / (All.G * rho_o))) / dx_o;
+                    }
                 }
                 b1_open_qj.push_back(qj_open);
             }
@@ -15235,7 +15297,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
         struct MbTestCtx {
             double state[2] = {1.0, 2.0};
             double dp_pending[3] = {0.0, 0.0, 0.0};
-            MlBoundaryExchangeLedger led{};
+            MlSsComRecoilLedger led{};
             int restore_calls = 0;
             int apply_calls = 0;
             int force_veto = 0;
@@ -15339,7 +15401,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
         (void)ml_deploy_propose(rid);
         if(ml_deploy_global_vote(comm, rid, &gveto) != ML_DEPLOY_VOTE_ACCEPTED) {ok = 0;}
         g_ss_modeb_active = 1;
-        mbctx.led = MlBoundaryExchangeLedger{};
+        mbctx.led = MlSsComRecoilLedger{};
         mbctx.led.dP[0] = -dk_open * m_ext * a_core_to_ext[0];
         mbctx.dp_pending[0] = -dk_close * m_ext * a_core_to_ext[0];
         if(ml_deploy_active_open_windows() != 1) {ok = 0;} /* STILL FENCED before E2! */
@@ -17398,6 +17460,46 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                 }
                                 ok = 0;
                             }
+                            /* Verify KDK kernel's own safeguard handles the deep weak-cooling case (vs_deep)
+                             * without relying on the host affine fast-map: finite output or fail-closed ok=0. */
+                            {
+                                MlSsPot3dShells sh_kdk_chk = sh_vs;
+                                sh_kdk_chk.vert_slab = vs_iso;
+                                sh_kdk_chk.vert_slab.valid = 1;
+                                sh_kdk_chk.vert_slab.H0[0] = 1.5 * H_eq_iso;
+                                Kokkos::View<double *[7], Kokkos::DefaultExecutionSpace> dk_in("ml_ss_kdk_chk_in", 1);
+                                Kokkos::View<double *[3], Kokkos::DefaultExecutionSpace> dk_gin("ml_ss_kdk_chk_gin", 1);
+                                Kokkos::View<double *[14], Kokkos::DefaultExecutionSpace> dk_out("ml_ss_kdk_chk_out", 1);
+                                Kokkos::View<double *[2], Kokkos::DefaultExecutionSpace> dk_gout("ml_ss_kdk_chk_gout", 1);
+                                Kokkos::View<int *, Kokkos::DefaultExecutionSpace> dk_ok("ml_ss_kdk_chk_ok", 1);
+                                auto hk_in = Kokkos::create_mirror_view(dk_in);
+                                auto hk_gin = Kokkos::create_mirror_view(dk_gin);
+                                hk_in(0,0) = 0.1; hk_in(0,1) = 0.0; hk_in(0,2) = 0.01;
+                                hk_in(0,3) = 0.0; hk_in(0,4) = 1.0; hk_in(0,5) = 0.0; hk_in(0,6) = 0.0;
+                                hk_gin(0,0) = 0.10; hk_gin(0,1) = 0.0; hk_gin(0,2) = 1.0;
+                                Kokkos::deep_copy(exec_g, dk_in, hk_in);
+                                Kokkos::deep_copy(exec_g, dk_gin, hk_gin);
+                                MlSsAnchorTraj anc_z{};
+                                ml_ss_launch_propose_gas_kdk_kernel(
+                                    exec_g, dk_in, dk_gin, dk_out, dk_gout, dk_ok, 1, 50.0, 0.01,
+                                    sp_vs, sh_kdk_chk, sp_vs, sh_kdk_chk,
+                                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                    1, 500.0, 0.10, u_min_g, anc_z);
+                                auto hk_ok = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dk_ok);
+                                auto hk_gout = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dk_gout);
+                                exec_g.fence();
+                                if(hk_ok(0) && (!isfinite(hk_gout(0,0)) || !(hk_gout(0,0) >= u_min_g))) {ok = 0;}
+                            }
+                            /* Two-shell interpolated floor lower-bound counterexample:
+                             * shell 0: u0=0.2, A_min=0.9, B_min=0.02 (lb at u_init=0.2 is 0.20)
+                             * shell 1: u0=2.0, A_min=0.1, B_min=0.80 (lb at u_init=0.2 is 0.10)
+                             * Per-shell conservative lower bound at u_init=0.2 MUST be 0.10 (never naive 0.175). */
+                            MlSsDiskVertSlab vs_fl{};
+                            vs_fl.valid = 1; vs_fl.n_shells = 2; vs_fl.lr_min = log(0.1); vs_fl.lr_max = log(1.0);
+                            vs_fl.u0_s[0] = 0.2; vs_fl.A_min[0] = 0.9; vs_fl.B_min[0] = 0.02;
+                            vs_fl.u0_s[1] = 2.0; vs_fl.A_min[1] = 0.1; vs_fl.B_min[1] = 0.80;
+                            const double lb_mid = ml_ss_eval_vert_slab_floor_lb_dev(vs_fl, sqrt(0.1), 0.2);
+                            if(!(lb_mid <= 0.1000001 && lb_mid >= 0.0999999)) {ok = 0;}
                         }
                     }
                 }

@@ -340,6 +340,13 @@ inline bool ml_deploy_is_key_fenced(const MlParticleKey &key)
     if(g_ml_deploy_active_open_windows == 0) {return false;}
     return ml_deploy_is_key_fenced_slow(key);
 }
+/* Strictly read-only lookup returning the owning open region ID or -1 (zero RMW on interrupt masks). */
+int ml_deploy_find_fenced_region_slow(const MlParticleKey &key);
+inline int ml_deploy_find_fenced_region(const MlParticleKey &key)
+{
+    if(g_ml_deploy_active_open_windows == 0) {return -1;}
+    return ml_deploy_find_fenced_region_slow(key);
+}
 void ml_deploy_signal_interrupt(int region_id, uint64_t interrupt_reason);
 #ifdef ML_ENGINE_ENABLE_SELF_TESTS
 int  ml_deploy_last_fence_probes(void);

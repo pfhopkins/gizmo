@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mpi.h>
 
 struct particle_data;
 struct gas_cell_data;
@@ -17,9 +18,19 @@ struct MlParticleKey;
 
 namespace ml_state {
 
-/* Standalone host primitives. The integrator adds the build and Engine 2
- * wiring, holds the topology fence, makes the collective prepare decision,
- * reconciles native scheduler state and invalidates affected caches. */
+/* Standalone host-coherent multiphysics state registry for P[] and CellP[].
+ *
+ * Capture saves full particle_data and gas_cell_data rows in O(M_local) memory
+ * with zero bytes added to either struct. Restore supports BOTH:
+ *  - ParticleRestore::FullPhysics (default): restores the full particle_data row
+ *    minus a compile-time-verified exclusion table of native-owned fields
+ *    (identity, TimeBin, wakeup, live domain load-balance work counters, and
+ *    native handles / external-writer indices), so newly added physics fields
+ *    can never silently escape restore.
+ *  - ParticleRestore::SelectedFields: restores an explicit subset of catalogued
+ *    particle fields (for targeted unit validation or partial field rollbacks).
+ * Gas cell restore (CellRestore::Physics) likewise restores the full gas_cell_data
+ * row minus live load-balance counters and external neighbor-pass counters. */
 
 enum class Storage : uint8_t { Particle, Cell };
 enum class Role : uint8_t { Primary, Rebuildable, Predicted, Pending, Identity, Clock };
@@ -33,14 +44,14 @@ struct Field {
     Scaling scaling;
     const char *time_center;
     size_t offset;
-    /* Native C-array elements. Vectors and tensors each count as one element. */
+    /* Native C-array elements; Vec3/Mat3/SymmetricTensor2 count as one element. */
     size_t element_bytes;
     size_t elements;
 };
 
-/* Each entry describes one native byte range for ML and conservation.
- * Capture saves full rows. Apply writes the transaction-owned subset below. */
+/* Compile-time catalogue describing native particle and gas-cell byte ranges. */
 const Field *fields(size_t &count);
+const Field *find_field(const char *name, Storage storage);
 
 struct OwnedArrays {
     particle_data *particles = nullptr;
@@ -74,16 +85,17 @@ struct ValidationWorkspace {
     size_t capacity = 0;
 };
 
+enum class ParticleRestore : uint8_t { FullPhysics, SelectedFields };
 enum class CellRestore : uint8_t { Preserve, Physics };
 
 struct RestoreFields {
-    /* Catalogued particle fields owned by this transaction. Identity, TimeBin
-     * and wakeup remain under native ownership. */
+    ParticleRestore particle_mode = ParticleRestore::FullPhysics;
+    /* Used only when particle_mode == ParticleRestore::SelectedFields. */
     const size_t *particle_indices = nullptr;
     size_t particle_count = 0;
-    /* Physics restores the gas row while retaining live load-balancing
-     * counters. For gas, the Mass selection and Physics mode must agree. */
-    CellRestore cells = CellRestore::Preserve;
+    /* Physics restores full gas rows minus live load-balance/external-pass counters.
+     * In SelectedFields mode with gas present, Mass selection and Physics mode must agree. */
+    CellRestore cells = CellRestore::Physics;
 };
 
 struct Snapshot {
@@ -97,17 +109,15 @@ struct Snapshot {
 
 bool required_bytes(size_t num_members, size_t num_gas, ByteCounts &bytes);
 
-/* Host-coherent access only. Buffer spans, workspace and live arrays must not
- * overlap. The caller owns storage and data coherence in both directions. */
+/* Host-coherent access only. Buffer spans, workspace, and live arrays must not overlap. */
 bool capture(const OwnedArrays &arrays, const Members &members,
              const CaptureBuffers &buffers, const ValidationWorkspace &workspace,
              Snapshot &snapshot);
-/* Hash one initialized field in a snapshot row. Cell row ordinals follow the
- * gas-only subsequence of the member list. Padding outside the field is ignored. */
+
+/* Hash one initialized field in a snapshot row (cell rows follow the gas-only subsequence). */
 bool hash_field(const Snapshot &snapshot, size_t field, size_t row, uint64_t &hash);
 
-/* May be queried before or after apply while the captured image is alive.
- * The caller uses native wakeup bookkeeping and time-bin list operations. */
+/* Read captured scheduler fields while the snapshot image is alive. */
 bool captured_wakeup(const Snapshot &snapshot, size_t member, int &wakeup);
 bool captured_timebin(const Snapshot &snapshot, size_t member, int &timebin);
 
@@ -117,7 +127,7 @@ public:
     PreparedRestore(const PreparedRestore &) = delete;
     PreparedRestore &operator=(const PreparedRestore &) = delete;
 
-    /* One shot. Reconcile scheduler sidecars and cache coherence at the caller. */
+    /* One-shot apply. Caller reconciles scheduler sidecars and device coherence. */
     bool apply();
 
 private:
@@ -125,28 +135,30 @@ private:
                                 const RestoreFields &, const ValidationWorkspace &, PreparedRestore &);
     void clear();
 
-    static constexpr size_t max_fields = 128;
+    static constexpr size_t max_fields = 256;
     OwnedArrays arrays_{};
     const int *rows_ = nullptr;
     Snapshot snapshot_{};
-    std::array<uint8_t, max_fields> fields_{};
+    std::array<uint16_t, max_fields> fields_{};
     size_t field_count_ = 0;
+    ParticleRestore particle_mode_ = ParticleRestore::FullPhysics;
     bool restore_cells_ = false;
     bool ready_ = false;
 };
 
-/* Read-only preflight. Vote before applying. Until apply, keep arrays and image
- * storage alive, host-coherent and disjoint from the workspace and input
- * spans. Pin member rows, live identity/type and snapshot bytes. Selection and
- * keys are consumed during prepare; only the row span is retained. A failed
- * preflight invalidates the plan. Full gas capture expects the native mass
- * mirror to agree at any phase that may be restored in Physics mode. */
+/* Read-only preflight before collective vote/apply. Pins member rows, live identity/type,
+ * live positive-mass defense-in-depth (rejects rows whose live mass dropped to <= 0 when
+ * captured mass was > 0), and snapshot mass consistency. */
 bool prepare_restore(const OwnedArrays &arrays, const Members &members,
                      const Snapshot &snapshot, const RestoreFields &fields,
                      const ValidationWorkspace &workspace, PreparedRestore &prepared);
 
+#ifdef ML_ENGINE_ENABLE_SELF_TESTS
+bool self_test_all(MPI_Comm comm);
+#endif
+
 } // namespace ml_state
 
-#endif
+#endif /* ML_NEURAL_POTENTIAL */
 
-#endif
+#endif /* GIZMO_ML_STATE_REGISTRY_H */
