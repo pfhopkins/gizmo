@@ -738,6 +738,13 @@ struct GxTopLeafMapView {
    for again until the next build.  MALFORMED: the domain mirrors do not describe this tree (a top leaf
    outside the node range, not a top-level node, mapped twice, or owned by no task). */
 int  gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLeafMapView *out);
+/* Read-only readiness peek for an already-current device tree mirror and (when NTask > 1)
+ * already-built top-leaf map (generation-certified via gpu_gravity_tree_nodes_current_at(All.Ti_Current)).
+ * Certifies ONLY tree-mirror and top-leaf-map currency (no touched-set workspace/epoch setup and
+ * drift_tables_ok == 0); any walk launch still needs gx_device_fused_walk_prepare or its own epoch.
+ * Zero widening refresh, map construction, allocation, fence, MPI, or diagnostic mutation.
+ * Returns 0 on ready (at NTask == 1, *map is left zeroed), 1 on optional refusal with zeroed outputs. */
+int  gx_device_fused_walk_peek_current(struct GxDeviceTreeView *tree, struct GxTopLeafMapView *map);
 /* Every rank gives the map up for the rest of this tree's life (a refusal anywhere, or a malformed map). */
 void gx_top_leaf_map_discard_for_tree(void);
 void gx_top_leaf_map_tree_rebuilt(void);   /* a build began: the map no longer describes the tree */

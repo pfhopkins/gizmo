@@ -11570,12 +11570,14 @@ static int gx_device_tree_view_build_impl(struct GxDeviceTreeView *out, int loca
     if(!soa || !soa->center || !soa->len || !soa->sibling || !soa->nextnode ||
        !soa->bitflags || !soa->nextnode_aux ||
        All.TreeNodeIndexBase <= 0 || Numnodestree <= 0) {
-        static int reported = 0;
-        if(!reported) {
-            reported = 1;
-            printf("%s: task %d has no usable tree mirror; answering on the host\n",
-                   caller, ThisTask);
-            fflush(stdout);
+        if(caller) {
+            static int reported = 0;
+            if(!reported) {
+                reported = 1;
+                printf("%s: task %d has no usable tree mirror; answering on the host\n",
+                       caller, ThisTask);
+                fflush(stdout);
+            }
         }
         return 1;
     }
@@ -11595,17 +11597,20 @@ static int gx_device_tree_view_build_impl(struct GxDeviceTreeView *out, int loca
      * smaller than the largest, which is nearly all of them.  A short mirror is a
      * precondition failure, not a malformed tree: decline, and the host answers --
      * but say so, because a run that quietly answered everything on the host would
-     * otherwise look exactly like a run where the device did the work.  This says
+     * otherwise look exactly like a run where the device did the work (passing a
+     * null `caller` makes the decline silent for read-only peeks).  This says
      * nothing about whether the geometry is current; that is the caller's. */
     if(node_capacity < MaxNodes + AllocatedForeignNodes ||
        soa->nextnode_aux_size < tree_slots + NTopleaves) {
-        static int reported = 0;
-        if(!reported) {
-            reported = 1;
-            printf("%s: task %d tree mirror covers %d nodes and %d particle links, short of the %d nodes and %d links the walk can reach; answering on the host\n",
-                   caller, ThisTask, node_capacity, soa->nextnode_aux_size,
-                   MaxNodes + AllocatedForeignNodes, tree_slots + NTopleaves);
-            fflush(stdout);
+        if(caller) {
+            static int reported = 0;
+            if(!reported) {
+                reported = 1;
+                printf("%s: task %d tree mirror covers %d nodes and %d particle links, short of the %d nodes and %d links the walk can reach; answering on the host\n",
+                       caller, ThisTask, node_capacity, soa->nextnode_aux_size,
+                       MaxNodes + AllocatedForeignNodes, tree_slots + NTopleaves);
+                fflush(stdout);
+            }
         }
         return 1;
     }
@@ -11993,17 +11998,20 @@ static int *gx_top_leaf_map       = NULL;
 static int  gx_top_leaf_map_cap   = 0;   /* entries allocated */
 static int  gx_top_leaf_map_span  = 0;   /* entries describing the current tree */
 static int  gx_top_leaf_map_built = 0;   /* describes the current tree */
+static long gx_top_leaf_map_tree_gen = -1; /* treebuild generation that built gx_top_leaf_map */
 static int  gx_top_leaf_map_given_up = 0;   /* refused or discarded for the current tree */
 
 void gx_top_leaf_map_release(void)
 {
     if(gx_top_leaf_map) {Kokkos::fence("gx_top_leaf_map_release"); gizmo_gpu_free_device_unfenced(gx_top_leaf_map);}
     gx_top_leaf_map = NULL; gx_top_leaf_map_cap = 0; gx_top_leaf_map_span = 0; gx_top_leaf_map_built = 0;
+    gx_top_leaf_map_tree_gen = -1;
 }
 
 void gx_top_leaf_map_tree_rebuilt(void)
 {
     gx_top_leaf_map_built = 0;
+    gx_top_leaf_map_tree_gen = -1;
     gx_top_leaf_map_given_up = 0;
 }
 
@@ -12070,10 +12078,43 @@ int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLea
             return GX_TOP_LEAF_MAP_MALFORMED;
         }
         gx_top_leaf_map_built = 1;
+        gx_top_leaf_map_tree_gen = force_treebuild_generation();
     }
     out->leaf_of_node = gx_top_leaf_map; out->span = gx_top_leaf_map_span;
     out->domain_task = dtask; out->domain_node_index = dni; out->n_topleaves = n_leaves;
     return GX_TOP_LEAF_MAP_OK;
+}
+
+int gx_device_fused_walk_peek_current(struct GxDeviceTreeView *tree, struct GxTopLeafMapView *map)
+{
+    if(tree) {*tree = GxDeviceTreeView{}; tree->local_particle_slots = 0;}
+    if(map)  {*map  = GxTopLeafMapView{};}
+    if(!tree || !map) {return 1;}
+    if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current)) {return 1;}
+    const int num_local = ghost_get_num_local();
+    if(num_local <= 0) {return 1;}
+    struct GxDeviceTreeView tview{};
+    if(gx_device_tree_view_build_impl(&tview, num_local, nullptr, /*widen_on_open=*/false) != 0) {return 1;}
+    if(Numnodestree <= 0 || tview.node_base >= tview.pseudo_start) {return 1;}
+    if(NTask > 1) {
+        if(gx_top_leaf_map_given_up || !gx_top_leaf_map_built || !gx_top_leaf_map) {return 1;}
+        if(gx_top_leaf_map_tree_gen != force_treebuild_generation()) {return 1;}
+        const int *dni = gpu_peano_walk_domain_node_index();
+        const int *dtask = gpu_peano_walk_domain_task();
+        const int n_leaves = NTopleaves;
+        const int span = NTopnodes;
+        if(!dni || !dtask || n_leaves <= 0 || span < n_leaves || span > tview.node_capacity
+           || gx_top_leaf_map_span != span || gx_top_leaf_map_cap < span) {
+            return 1;
+        }
+        map->leaf_of_node = gx_top_leaf_map;
+        map->span = gx_top_leaf_map_span;
+        map->domain_task = dtask;
+        map->domain_node_index = dni;
+        map->n_topleaves = n_leaves;
+    }
+    *tree = tview;
+    return 0;
 }
 
 /* Give the workspace back.  Called once, at shutdown, before Kokkos is

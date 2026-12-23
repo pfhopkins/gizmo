@@ -27,6 +27,7 @@ struct GizmoDomainMpiWindows {
 };
 /* LET, ghost corridor, and domain exchange use these windows serially. Successful allocations live until GPU/MPI shutdown. */
 int gizmo_gpu_let_mpi_windows(struct GizmoLetMpiWindows *windows);
+int gizmo_gpu_let_mpi_windows_peek(struct GizmoLetMpiWindows *windows);
 int gizmo_gpu_domain_mpi_windows(struct GizmoDomainMpiWindows *windows);
 int gizmo_gpu_let_hbm_fits(size_t bytes);
 

@@ -3682,6 +3682,25 @@ extern "C" int gizmo_gpu_let_mpi_windows(GizmoLetMpiWindows *windows)
     return 1;
 }
 
+/* Read-only readiness peek for the first two send/recv GPU-direct windows.
+ * Never allocates, initializes, or grows the pool; returns 1 on ready, 0 with
+ * zeroed output otherwise. */
+extern "C" int gizmo_gpu_let_mpi_windows_peek(GizmoLetMpiWindows *windows)
+{
+    if(!windows) {return 0;}
+    *windows = {};
+    if(!gizmo_mpi_gpu_direct_enabled() || gizmo_gpu_default_space_is_host()) {return 0;}
+    if(!g_let_mpi_windows.recv[GIZMO_DOMAIN_WINDOW_SLABS - 1]) {return 0;}
+    for(int i = 0; i < 2; ++i) {
+        if(!g_let_mpi_windows.send[i] || !g_let_mpi_windows.recv[i]) {return 0;}
+    }
+    for(int i = 0; i < 2; ++i) {
+        windows->send[i] = g_let_mpi_windows.send[i];
+        windows->recv[i] = g_let_mpi_windows.recv[i];
+    }
+    return 1;
+}
+
 extern "C" int gizmo_gpu_domain_mpi_windows(GizmoDomainMpiWindows *windows)
 {
     *windows = {};
