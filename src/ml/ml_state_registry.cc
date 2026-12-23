@@ -868,6 +868,13 @@ bool self_test_all(MPI_Comm comm)
     Snapshot snap{};
     if(!capture(owned, mem, cbuf, ws, snap) || snap.count != 2 || snap.gas_count != 1) {ok = 0;}
 
+    const auto orig_p0_pos0 = p_live[0].Pos[0];
+    const auto orig_p0_vel1 = p_live[0].Vel[1];
+    const auto orig_p2_pos0 = p_live[2].Pos[0];
+    const auto orig_p0_vns0 = p_live[0].vel_of_nearest_special[0];
+    const auto orig_c0_u    = c_live[0].InternalEnergy;
+    const auto orig_c0_rho  = c_live[0].Density;
+
     /* Mutate both physics fields (incl. uncatalogued vel_of_nearest_special) and excluded native fields. */
     p_live[0].Pos[0] = 99.0;
     p_live[0].Vel[1] = 88.0;
@@ -915,9 +922,9 @@ bool self_test_all(MPI_Comm comm)
 
     /* Positive path: FullPhysics restore covers uncatalogued fields while preserving excluded native fields. */
     if(!prepare_restore(owned, mem, snap, rf, ws, prep) || !prep.apply()) {ok = 0;}
-    if(p_live[0].Pos[0] != 0.1 || p_live[0].Vel[1] != -2.0 || p_live[2].Pos[0] != 0.3 ||
-       p_live[0].vel_of_nearest_special[0] != 0.75 ||
-       c_live[0].InternalEnergy != 0.42 || c_live[0].Density != 3.14) {ok = 0;}
+    if(p_live[0].Pos[0] != orig_p0_pos0 || p_live[0].Vel[1] != orig_p0_vel1 || p_live[2].Pos[0] != orig_p2_pos0 ||
+       p_live[0].vel_of_nearest_special[0] != orig_p0_vns0 ||
+       c_live[0].InternalEnergy != orig_c0_u || c_live[0].Density != orig_c0_rho) {ok = 0;}
     if(p_live[0].dp[0] != 123.0 ||
        p_live[0].TimeBin != 22 || p_live[0].wakeup != 1 || p_live[0].GravWork != 55.0f ||
        p_live[0].MinGravWorkBin != 5 || c_live[0].HydroWorkEstimate != 99.0f ||
@@ -942,7 +949,7 @@ bool self_test_all(MPI_Comm comm)
         rf_sel.cells = CellRestore::Preserve;
         PreparedRestore prep_sel{};
         if(!prepare_restore(owned, mem, snap, rf_sel, ws, prep_sel) || !prep_sel.apply() ||
-           p_live[0].Pos[0] != 0.1 || p_live[0].Vel[1] != 888.0) {ok = 0;}
+           p_live[0].Pos[0] != orig_p0_pos0 || p_live[0].Vel[1] != 888.0) {ok = 0;}
     }
 
     int cap_tb = -1, cap_wk = -1;
