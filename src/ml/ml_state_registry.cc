@@ -242,6 +242,9 @@ constexpr Field catalogue[] = {
 #if defined(RADTRANSFER) && (defined(COOLING) || defined(RT_INFRARED))
     C_FIELD(Lambda_RadiativeCooling_toRHDBins, "erg cm^3 per second by radiation bin", Rebuildable, Intensive, "computed and consumed in the cooling call"),
 #endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    C_FIELD(GravWorkTerm, "native length per time", Pending, Intensive, "mass-flux gravity work coefficient from the last hydro force evaluation"),
+#endif
 };
 
 #undef C_FIELD
