@@ -76,8 +76,11 @@ struct SrmDecaySample {
     double reach_scale = 0;
     long long workload[4] = {};  /* global queries, peak queries, peak sent and received envelopes */
     double fresh_time = 0, debt = 0;
+    uint64_t last_used_seq = 0;
 };
-SrmDecaySample g_decay_samples[8];
+static constexpr int SRM_DECAY_SLOTS = 16;
+SrmDecaySample g_decay_samples[SRM_DECAY_SLOTS];
+uint64_t g_decay_use_seq = 0;
 int g_cur_censored = 0;           /* the current tree's no-map imbalance includes a stopped cold call (a lower bound) */
 int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such a lower bound */
 int g_cur_vol_censored = 0;       /* the current tree's cold call aborted early on envelope volume before Alltoallv */
@@ -2775,6 +2778,7 @@ void build_now(int usable)
     g_split_prep_cache.valid = 0;
     g_build_hmax_gen = force_hmax_refresh_generation();
     for(auto &sample : g_decay_samples) {sample = {};}
+    g_decay_use_seq = 0;
     const double t_build = MPI_Wtime() - t_call;
     g_b_local = g_map_this_tree ? g_b_local + t_build : t_build;   /* every map build of this tree (moment refreshes too) */
     const double list_work = device_lists ? 0.0 : t_device_attempt + t_lists_done - t_stage_done;
@@ -3072,18 +3076,44 @@ void source_reach_map_measure_decay(const long long *a, const char *caller,
     MPI_Allreduce(&local_queries, &global_queries, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(global_queries < std::max(min_queries, min_activity) || !caller) {return;}
 
-    /* The caller name and policy are collective inputs. A fixed cache keeps
-     * histories independent without allocating on the discovery path. */
+    /* The caller name, policy, and reach scale are collective inputs. A fixed
+     * 16-entry associative table keeps up to 16 distinct qualifying
+     * (caller, radius_policy, supply_mask, reach_scale) histories independent
+     * per tree without allocating or aliasing distinct scales (e.g. 1.0 vs 1.25),
+     * with deterministic rank-uniform LRU eviction if capacity is exceeded. */
     uint64_t caller_hash = 14695981039346656037ULL;
     for(const unsigned char *c = reinterpret_cast<const unsigned char *>(caller); *c; ++c) {
         caller_hash = (caller_hash ^ *c) * 1099511628211ULL;
     }
-    auto &sample = g_decay_samples[(caller_hash ^ radius_policy ^ supply_mask) % 8];
+    int slot = -1;
+    int empty_slot = -1;
+    int lru_slot = 0;
+    for(int s = 0; s < SRM_DECAY_SLOTS; ++s) {
+        const auto &e = g_decay_samples[s];
+        if(e.workload[0] <= 0) {
+            if(empty_slot < 0) {empty_slot = s;}
+            continue;
+        }
+        if(e.caller == caller_hash && e.radius_policy == radius_policy
+           && e.supply_mask == supply_mask && e.reach_scale == reach_scale) {
+            slot = s;
+            break;
+        }
+        if(g_decay_samples[lru_slot].workload[0] <= 0
+           || e.last_used_seq < g_decay_samples[lru_slot].last_used_seq) {
+            lru_slot = s;
+        }
+    }
+    const uint64_t use_seq = ++g_decay_use_seq;
     const SrmDecaySample current{caller_hash, radius_policy, supply_mask, reach_scale,
-                                 {global_queries, -a[5], max_sent, max_received}, -a[0] * 1.e-6, 0};
-    const bool same_caller = sample.caller == caller_hash && sample.radius_policy == radius_policy &&
-        sample.supply_mask == supply_mask && sample.reach_scale == reach_scale;
-    if(!same_caller || sample.workload[0] <= 0) {sample = current; return;}
+                                 {global_queries, -a[5], max_sent, max_received}, -a[0] * 1.e-6, 0, use_seq};
+    if(slot < 0) {
+        const int dst = (empty_slot >= 0) ? empty_slot : lru_slot;
+        g_decay_samples[dst] = current;
+        return;
+    }
+    auto &sample = g_decay_samples[slot];
+    sample.last_used_seq = use_seq;
     if(All.Ti_Current == g_build_ti) {
         /* Refresh baseline on same-timestamp fresh-tree calls (never charge decay on a fresh tree). */
         if(global_queries >= sample.workload[0]) {sample = current;}

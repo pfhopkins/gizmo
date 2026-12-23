@@ -1339,6 +1339,32 @@ extern "C" void tsub_hbm_mirror_mark_dirty_list(const int *, int) {}
 #endif
 #endif
 
+static bool g_transport_substep_async_pending = false;
+
+void transport_substep_async_note_pending(void)
+{
+    g_transport_substep_async_pending = true;
+}
+
+void transport_substep_async_note_fenced(void)
+{
+    g_transport_substep_async_pending = false;
+}
+
+void transport_substep_async_drain(const char *who)
+{
+    if(!g_transport_substep_async_pending) {return;}
+    const char *label = (who && who[0]) ? who : "transport_substep_async_drain";
+    hydro_substep_release_fence_checked("tsub_async_drain", label, /*default_stream_only=*/true);
+    ghost_plan_device_recv_fenced();
+    if(gizmo_gpu_check_last_error(label, 0, 0) != 0) {
+        gizmo_request_controlled_stop(90009001,
+            "transport_substep_async_drain: deferred substep kernel GPU error",
+            __FILE__, __LINE__, __FUNCTION__);
+    }
+    g_transport_substep_async_pending = false;
+}
+
 bool hydro_substep_dev_cache_release(void)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -1348,10 +1374,11 @@ bool hydro_substep_dev_cache_release(void)
     bool did_fence = false;
     const bool free_csr_pool = hydro_substep_dev_csr_has_storage() && !g_substep_dev_pool_acquiring
                             && !g_substep_uploaded_neighbors && hydro_substep_dev_csr_pool_bytes() > GIZMO_SUBSTEP_CSR_RETAIN_CAP_BYTES;
+    const bool was_async_pending = g_transport_substep_async_pending;
     /* Fence only when live/in-flight device work or buffers being freed exist; idle retained
      * pool storage (CSR / g_substep_dev_cells / g_substep_dev_geom_cells with active==0) must
      * not trigger a global Kokkos fence on subsequent host-only tiny steps. */
-    const bool any_dev = (g_substep_dev_csr_active != 0 || free_csr_pool)
+    const bool any_dev = (g_substep_dev_csr_active != 0 || free_csr_pool || was_async_pending)
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
         || (g_substep_dev_cells_active != 0 || g_substep_host_dyn_inflight != 0 || g_substep_dev_recv_inflight != 0 || g_substep_dev_out_inflight != 0)
 #endif
@@ -1361,6 +1388,13 @@ bool hydro_substep_dev_cache_release(void)
         ;
     if(any_dev) {
         hydro_substep_release_fence_checked(g_substep_dev_cache_release_lbl, "hydro_substep_dev_cache_release");
+        ghost_plan_device_recv_fenced();
+        if(was_async_pending && gizmo_gpu_check_last_error("hydro_substep_dev_cache_release", 0, 0) != 0) {
+            gizmo_request_controlled_stop(90009001,
+                "hydro_substep_dev_cache_release: deferred substep kernel GPU error",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
+        g_transport_substep_async_pending = false;
         did_fence = true;
     }
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
@@ -4533,12 +4567,19 @@ static bool g_transport_setup_pending = false;
 
 void transport_subcycle_gpu_finish_setup(void)
 {
-    if(g_transport_setup_pending) {
-        // The pending restore unpack, transport-dt and own-step kernels use the default stream.
+    if(g_transport_setup_pending || g_transport_substep_async_pending) {
+        const bool was_async = g_transport_substep_async_pending;
+        // The pending restore unpack, transport-dt, own-step, and deferred substep kernels use the default stream.
         hydro_substep_release_fence_checked("tsub_setup_publish", "transport_subcycle_gpu_finish_setup",
                                              /*default_stream_only=*/true);
         ghost_plan_device_recv_fenced();
+        if(was_async && gizmo_gpu_check_last_error("transport_subcycle_gpu_finish_setup", 0, 0) != 0) {
+            gizmo_request_controlled_stop(90009001,
+                "transport_subcycle_gpu_finish_setup: deferred substep kernel GPU error",
+                __FILE__, __LINE__, __FUNCTION__);
+        }
         g_transport_setup_pending = false;
+        g_transport_substep_async_pending = false;
     }
 }
 #endif
@@ -5135,7 +5176,13 @@ static inline int tsub_check_launch_error_unfenced(const char *tag, int n)
 
 static int transport_subcycle_pack_finish_deferred(int /*n*/)
 {
+    transport_substep_async_note_fenced();
     return transport_subcycle_note_deferred_pack_fenced() ? 0 : 1;
+}
+
+int transport_substep_check_launch_error_unfenced(const char *tag, int n)
+{
+    return tsub_check_launch_error_unfenced(tag, n);
 }
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_GHOST_RESTORE
@@ -5987,6 +6034,7 @@ int transport_substep_generic_ghost_pack_device(const int *d_slots, char *d_buf,
         } else {
             exec.fence("tsub_ghost_pack_dev_fence");
             ghost_plan_device_recv_fenced();
+            transport_substep_async_note_fenced();
             if(gizmo_gpu_check_last_error("tsub_ghost_pack_dev", n, 0)) {return -1;}
         }
     } catch(...) {
@@ -6012,7 +6060,7 @@ int transport_substep_generic_ghost_unpack_device(const int *d_slots, const char
        || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
-    if(n == -2) {return 1;}
+    if(n == -2) {transport_substep_async_drain("tsub_ghost_unpack_host_fb"); return 1;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     struct particle_data *P_d = P;
@@ -6093,6 +6141,7 @@ int transport_gradient_ghost_pack_device(const int *d_slots, char *d_buf, int n,
         } else {
             exec.fence("tsub_grad_pack_dev_fence");
             ghost_plan_device_recv_fenced();
+            transport_substep_async_note_fenced();
             if(gizmo_gpu_check_last_error("tsub_grad_pack_dev", n, 0)) {return -1;}
         }
     } catch(...) {
@@ -6118,7 +6167,7 @@ int transport_gradient_ghost_unpack_device(const int *d_slots, const char *d_buf
        || gizmo_particle_storage_is_device_resident() == 0) {
         return 0;
     }
-    if(n == -2) {return 1;}
+    if(n == -2) {transport_substep_async_drain("tsub_grad_unpack_host_fb"); return 1;}
     if(!d_slots && !d_buf && n == 0) {return 1;}
     if(n <= 0) {return 1;}
     const struct particle_data *P_d = P;
@@ -10369,8 +10418,22 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                                     exec, 0, n_flat),
                                 cr_cached_body);
                         }
-                        exec.fence("hydro_substep_cached_cr_bin_fence");
-                        if(gizmo_gpu_check_last_error("hydro_substep_cached_cr_bin", num_active, -1)) {eval_ok = false;}
+                        const bool can_defer_cached_fence = kdirect_out && !wakeup_from_pool
+                            && (d_NeedToWakeup == nullptr) && use_dev_csr
+                            && gizmo_particle_storage_device_reads_in_place()
+                            && P_gpu == P_host && CellP_gpu == CellP_host
+#ifdef KOKKOS_ENABLE_CUDA
+                            && (kp == P_gpu && kc == CellP_gpu)
+#endif
+                            ;
+                        if(can_defer_cached_fence) {
+                            if(tsub_check_launch_error_unfenced("hydro_substep_cached_cr_bin", num_active)) {eval_ok = false;}
+                            transport_substep_async_note_pending();
+                        } else {
+                            exec.fence("hydro_substep_cached_cr_bin_fence");
+                            transport_substep_async_note_fenced();
+                            if(gizmo_gpu_check_last_error("hydro_substep_cached_cr_bin", num_active, -1)) {eval_ok = false;}
+                        }
                     } catch(...) {
                         eval_ok = false;
                         try { Kokkos::fence("hydro_substep_cached_cr_bin_recover"); }
@@ -11370,8 +11433,29 @@ bool transport_gradients_evaluate_gpu(
                 Kokkos::parallel_for("transport_grad_cr_diff_kernel",
                     Kokkos::RangePolicy<>(exec, 0, num_active), diff_body);
 #endif
-                exec.fence("transport_grad_cr_bin_fence");
-                gizmo_gpu_check_last_error("transport_grad_cr_bin_kernel", num_active, -1);
+                const bool grad_caller_has_host_postloop =
+#if defined(RADTRANSFER) && !defined(TRANSPORT_GRADIENTS_FUSE_RT_KAPPAS_GPU)
+                    (!device_opacity) ||
+#endif
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_DEVICE_SUPPORTED)
+                    true ||
+#endif
+                    false;
+                const bool can_defer_grad_fence = !grad_caller_has_host_postloop
+                    && use_dev_csr && gizmo_particle_storage_device_reads_in_place()
+                    && P_gpu == P_host && CellP_gpu == CellP_host
+#ifdef KOKKOS_ENABLE_CUDA
+                    && (kp == P_gpu && kc == CellP_gpu)
+#endif
+                    ;
+                if(can_defer_grad_fence) {
+                    (void)tsub_check_launch_error_unfenced("transport_grad_cr_bin_kernel", num_active);
+                    transport_substep_async_note_pending();
+                } else {
+                    exec.fence("transport_grad_cr_bin_fence");
+                    transport_substep_async_note_fenced();
+                    gizmo_gpu_check_last_error("transport_grad_cr_bin_kernel", num_active, -1);
+                }
             } catch(...) {
                 try { Kokkos::fence("transport_grad_cr_bin_recover"); }
                 catch(...) {

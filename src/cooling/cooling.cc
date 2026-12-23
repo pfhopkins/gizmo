@@ -124,6 +124,10 @@ void transport_subcycle_inplace_kick_gpu_buffers_release(void);
 extern void hydro_substep_dev_cache_set_defer_out_dl(int);
 extern int  hydro_substep_dev_cache_note_stream_fenced(void);
 extern void hydro_substep_dev_cache_get_kick_views(int *, int **, void **, int *, void **, int *, int *, int *);
+extern void transport_substep_async_note_pending(void);
+extern void transport_substep_async_note_fenced(void);
+extern void transport_substep_async_drain(const char *);
+extern int  transport_substep_check_launch_error_unfenced(const char *, int);
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device(void);
 extern int  hydro_substep_dev_cache_can_pack_ghosts_device_pre_kick(void);
 extern int  hydro_substep_dev_cache_is_cells_active(void);
@@ -7039,6 +7043,7 @@ struct PhysicsTablesView gizmo_physics_tables_view(void)
  * ============================================================================ */
 #ifdef TRANSPORT_SUBSTEP_KICK_INPLACE_GPU
 static int *g_tsub_inplace_active_device = nullptr;
+static int g_tsub_inplace_borrow_dev_csr = 0;
 static int g_tsub_inplace_active_cap = 0;
 static int g_tsub_inplace_active_n = 0;
 static int g_tsub_inplace_kick_valid = 0;
@@ -7046,6 +7051,8 @@ static constexpr int TSUB_INPLACE_ACTIVE_RETAIN_CAP = 4 * 1024 * 1024; /* 16 MiB
 
 static void transport_substep_kick_inplace_gpu_release(void)
 {
+    transport_substep_async_drain("tsub_inplace_release");
+    g_tsub_inplace_borrow_dev_csr = 0;
     if(g_tsub_inplace_active_device) {gizmo_gpu_free_device(g_tsub_inplace_active_device);}
     g_tsub_inplace_active_device = nullptr;
     g_tsub_inplace_active_cap = 0;
@@ -7055,13 +7062,20 @@ static void transport_substep_kick_inplace_gpu_release(void)
 
 void transport_substep_kick_inplace_gpu_invalidate(void)
 {
+    transport_substep_async_drain("tsub_inplace_invalidate");
     g_tsub_inplace_kick_valid = 0;
     g_tsub_inplace_active_n = 0;
+    g_tsub_inplace_borrow_dev_csr = 0;
     if(g_tsub_inplace_active_device && g_tsub_inplace_active_cap > TSUB_INPLACE_ACTIVE_RETAIN_CAP) {
         gizmo_gpu_free_device(g_tsub_inplace_active_device);
         g_tsub_inplace_active_device = nullptr;
         g_tsub_inplace_active_cap = 0;
     }
+}
+
+int transport_substep_kick_inplace_gpu_is_valid(void)
+{
+    return g_tsub_inplace_kick_valid;
 }
 
 #if defined(COSMIC_RAY_FLUID) && !defined(RADTRANSFER) && !defined(COOLING_OPERATOR_SPLIT) \
@@ -7131,10 +7145,11 @@ struct TransportSubstepCrKickSinkEpilogue {
 static_assert(false, "TSUB_CR_GPU_PIPELINE_ELIGIBLE requires TSUB_CR_BIN_KICK_GPU");
 #endif
 
-int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int force_gpu_backend)
+int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int force_gpu_backend, int can_borrow_dev_csr)
 {
     g_tsub_inplace_kick_valid = 0;
     g_tsub_inplace_active_n = 0;
+    g_tsub_inplace_borrow_dev_csr = 0;
     if(force_gpu_backend < 0) {return 0;}
     const bool offload_ok = (force_gpu_backend > 0)
         ? (All.GPUParticleLoopOffloadMinCount != INT_MAX)
@@ -7145,6 +7160,21 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int
        || gizmo_particle_storage_is_host_resident()
        || gizmo_gpu_default_space_is_host()
        || hydro_substep_dev_cache_is_cells_active()) {return 0;}
+    if(can_borrow_dev_csr) {
+        int csr_rows = 0;
+        int *dev_active = nullptr;
+        hydro_substep_dev_cache_get_kick_views(&csr_rows, &dev_active, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr, nullptr);
+        if(dev_active && csr_rows == n_act) {
+            /* hydro_substep_dev_cache_acquire() populates dev_active after transport_level_assign()
+             * sorts gizmo_sym_active_indices, so dev_active matches post-sort row order exactly.
+             * Resolve the live pointer at each launch so any direct CSR release can never dangle. */
+            g_tsub_inplace_borrow_dev_csr = 1;
+            g_tsub_inplace_active_n = n_act;
+            g_tsub_inplace_kick_valid = 1;
+            return 1;
+        }
+    }
     if(n_act > g_tsub_inplace_active_cap) {
         int *next = (int *) gizmo_gpu_alloc_device((size_t)n_act * sizeof(int), "tsub_inplace_active");
         if(!next) {return 0;}
@@ -7153,8 +7183,8 @@ int transport_substep_kick_inplace_gpu_prepare(const int *active, int n_act, int
         g_tsub_inplace_active_cap = n_act;
     }
     /* The host list is reused and transport_level_sort_rows may permute it in
-     * place between macro-steps; prepare() is called once at sub-step 0, so
-     * this is exactly one H2D copy per macro-step. */
+     * place between macro-steps; prepare() is called once at sub-step 0 (or after
+     * a mid-subcycle rebuild), so this is one H2D copy when CSR borrow is unavailable. */
     if(!gizmo_gpu_copy_to_device_staged(g_tsub_inplace_active_device, active, (size_t)n_act * sizeof(int))) {return 0;}
     g_tsub_inplace_active_n = n_act;
     g_tsub_inplace_kick_valid = 1;
@@ -7165,8 +7195,19 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
 {
     if(force_gpu_backend < 0) {return 0;}
     if(!g_tsub_inplace_kick_valid || n_act <= 0 || n_act > g_tsub_inplace_active_n
-       || n_act > g_tsub_inplace_active_cap || !g_tsub_inplace_active_device
        || hydro_substep_dev_cache_is_cells_active()) {return 0;}
+    const int *active_d = nullptr;
+    if(g_tsub_inplace_borrow_dev_csr) {
+        int csr_rows = 0;
+        int *dev_active = nullptr;
+        hydro_substep_dev_cache_get_kick_views(&csr_rows, &dev_active, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr, nullptr);
+        if(!dev_active || csr_rows != g_tsub_inplace_active_n) {return 0;}
+        active_d = dev_active;
+    } else {
+        if(!g_tsub_inplace_active_device || n_act > g_tsub_inplace_active_cap) {return 0;}
+        active_d = g_tsub_inplace_active_device;
+    }
     const bool offload_ok = (force_gpu_backend > 0)
         ? (All.GPUParticleLoopOffloadMinCount != INT_MAX)
         : ((!gizmo_gpu_memory_is_host_coherent() ? (n_act >= 256) : true)
@@ -7177,7 +7218,6 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct particle_data *P_d = P;
     struct gas_cell_data *C_d = CellP;
-    const int *active_d = g_tsub_inplace_active_device;
     const int use_levels_d = use_levels;
     Kokkos::DefaultExecutionSpace exec;
     try {
@@ -7243,13 +7283,29 @@ int transport_subcycle_kick_inplace_gpu(int n_act, double sub_frac, struct trans
 #endif
             });
 #endif
-        exec.fence("transport_substep_inplace_kick_fence");
+        const bool kick_needs_host_shadow =
+#if defined(RADTRANSFER) && (defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE))
+            true;
+#else
+            false;
+#endif
+        if(!kick_needs_host_shadow) {
+            (void)transport_substep_check_launch_error_unfenced("transport_substep_inplace_kick", n_act);
+            transport_substep_async_note_pending();
+        } else {
+            exec.fence("transport_substep_inplace_kick_fence");
+            transport_substep_async_note_fenced();
+            if(gizmo_gpu_check_last_error("transport_substep_inplace_kick", n_act, 0) != 0) {
+                gizmo_request_controlled_stop(90009001, "transport_subcycle_kick_inplace_gpu: post-launch GPU error", __FILE__, __LINE__, __FUNCTION__);
+            }
+        }
     } catch(...) {
+        try { Kokkos::fence("transport_substep_inplace_kick_recover"); }
+        catch(...) {
+            gizmo_fatal_hard_exit_reviewed(90009003, "transport_subcycle_kick_inplace_gpu: recovery fence failed", __FILE__, __LINE__, __FUNCTION__);
+        }
+        transport_substep_async_note_fenced();
         gizmo_request_controlled_stop(90009001, "transport_subcycle_kick_inplace_gpu: kernel failed", __FILE__, __LINE__, __FUNCTION__);
-        return 1;
-    }
-    if(gizmo_gpu_check_last_error("transport_substep_inplace_kick", n_act, 0) != 0) {
-        gizmo_request_controlled_stop(90009001, "transport_subcycle_kick_inplace_gpu: post-launch GPU error", __FILE__, __LINE__, __FUNCTION__);
         return 1;
     }
     return 1;
@@ -11204,6 +11260,7 @@ int transport_substep_kick_hbm_check_warn_fenced(void)
 
 void transport_substep_kick_hbm_ensure_host_export(void)
 {
+    transport_substep_async_drain("tsub_hbm_ensure_host_export");
 #ifdef TRANSPORT_SUBSTEP_DIRECT_GHOST_WIRE
     if(!g_kick_hbm_active) {return;}
     /* Materialize deferred host export lookup table BEFORE any host-pack path runs;
@@ -11313,7 +11370,10 @@ int  transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cel
 int  transport_substep_kick_hbm_try_pack_ghost(int index, char *dst, size_t rb) {(void)index; (void)dst; (void)rb; return 0;}
 void transport_substep_kick_hbm_copy_warn_async(const Kokkos::DefaultExecutionSpace *) {}
 int  transport_substep_kick_hbm_check_warn_fenced(void) {return 1;}
-void transport_substep_kick_hbm_ensure_host_export(void) {}
+void transport_substep_kick_hbm_ensure_host_export(void)
+{
+    transport_substep_async_drain("tsub_hbm_ensure_host_export");
+}
 void transport_substep_kick_init_causal_trace(void) {}
 void transport_substep_kick_note_causal_round(void) {}
 void transport_substep_kick_report_causal_window(unsigned long long topo_calls) {(void)topo_calls;}
