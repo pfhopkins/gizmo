@@ -404,6 +404,13 @@ void force_update_tree(void)
         DomainList = (int *) mymalloc("DomainList", (size_t)(domain_list_cap > 0 ? domain_list_cap : 1) * sizeof(int));
         if(tree_readable)
         {
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            {
+                using namespace particle_arena;
+                wait_host_ready(fields(FG_GEOM) | fields(FG_STELLAR) | fields(FG_RT) | fields(FG_SINK),
+                                "force_update_tree_rt_lumpos");
+            }
+#endif
             if(n_kicks >= FORCE_UPDATE_HOST_OMP_MIN_KICKS)
             {
                 force_update_tree_local_host_omp(domain_list_cap);
@@ -1993,7 +2000,7 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
   if(gpu_force_update_hmax_local() != 0) {return 1;}
   for(int k = 0; k < DomainNumChanged; ++k) {
       const int no = DomainList[k];
-      if(gpu_force_hmax_reach_changed(no)) {source_reach_map_mark_stale(map.topleaf_of(no, All.TreeNodeIndexBase));}
+      if(gpu_force_hmax_reach_changed_slot(k, no)) {source_reach_map_mark_stale(map.topleaf_of(no, All.TreeNodeIndexBase));}
   }
   return 0;
 }
@@ -2109,7 +2116,7 @@ void force_update_hmax(void)
               if(rec_all[idx].reach_map_stale) {source_reach_map_mark_stale(topleaf_map.topleaf_of(rec_all[idx].node, All.TreeNodeIndexBase));}
           }
           if(!gizmo_controlled_stop_local_reason() && !gpu_hmax_apply_top_bounds(rec_all, totDomainNumChanged)) {endrun(929713);}
-      } else if(tree_readable) {
+      } else if(tree_readable && !gizmo_controlled_stop_local_reason()) {
       /* Two-phase OpenMP remote top-tree climb (mirrors force_update_hmax_local_host):
        * Phase 1 brings every ancestor along changed topleaf chains to All.Ti_Current
        * via tree_node_bring_current_locked; Phase 2 propagates hmax/divVmax/per-type

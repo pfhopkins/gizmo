@@ -440,6 +440,7 @@ int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);
  * mirrors and frees the list. */
 int gpu_force_update_hmax_local(void);
 int gpu_force_hmax_reach_changed(int no);
+int gpu_force_hmax_reach_changed_slot(int slot, int no);
 int  gpu_force_update_hmax_available(void);   /* 1 when the local part runs on the device (GPU_TREE_PASSES_ON_DEVICE, not a host backend) */
 /* The per-type bands of a fresh tree on the device (force_refresh_hmax_per_type_host's result): 0 = done, 1 = not taken. */
 int  gpu_refresh_hmax_per_type(int numnodestree);

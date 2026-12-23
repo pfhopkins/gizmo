@@ -133,11 +133,62 @@ static int hmax_reach_capacity = 0;
 static int hmax_reach_stamp = 0;
 static bool hmax_tested_reach = false;
 
+/* Canonical-mirror discrete-HBM device-local scratch + pinned-host staging for hmaxupdate
+ * and the four *_top_bounds helpers (zero per-call allocs and zero UVM faults on Frontier). */
+static constexpr size_t GIZMO_TOP_BOUNDS_RETAIN_CAP = 8ULL * 1024ULL * 1024ULL;
+static char *g_hmax_dev_scratch = nullptr;
+static size_t g_hmax_dev_scratch_cap = 0;
+static int *g_hmax_reach_stamps_dev = nullptr;
+static int g_hmax_reach_dev_cap = 0;
+static int g_hmax_reach_dev_stamp = 0;
+static int *g_hmax_counters_pin = nullptr;
+static int *g_hmax_domain_list_pin = nullptr;
+static int g_hmax_domain_list_pin_cap = 0;
+static unsigned char *g_hmax_reach_flags_pin = nullptr;
+static int g_hmax_reach_flags_pin_cap = 0;
+static int *g_hmax_domain_list_dev_active = nullptr;
+static int g_hmax_domain_list_dev_count = 0;
+static bool g_hmax_dev_mode_active = false;
+static int g_hmax_dev_in_use = 0;
+
+static char *g_top_bounds_dev = nullptr;
+static size_t g_top_bounds_dev_cap = 0;
+static int *g_top_bounds_changed_dev = nullptr;
+static size_t g_top_bounds_changed_cap = 0;
+static int *g_top_bounds_cursor_pin = nullptr;
+
+struct ForceArenaPhaseGuard {
+    particle_arena::DevicePhase phase;
+    bool active = false;
+    void begin(particle_arena::FieldMask reads, particle_arena::FieldMask writes, const char *site)
+    {
+        phase = particle_arena::device_begin(reads, writes, site);
+        active = true;
+    }
+    void end()
+    {
+        if(active) {
+            particle_arena::device_end(phase);
+            active = false;
+        }
+    }
+    ~ForceArenaPhaseGuard() { end(); }
+};
+
 int gpu_force_hmax_reach_changed(int no)
 {
     const int offset = no - All.TreeNodeIndexBase;
     return hmax_tested_reach && offset >= 0 && offset < hmax_reach_capacity
-        && hmax_reach_stamps[offset] == hmax_reach_stamp;
+        && hmax_reach_stamps && hmax_reach_stamps[offset] == hmax_reach_stamp;
+}
+
+int gpu_force_hmax_reach_changed_slot(int slot, int no)
+{
+    if(g_hmax_dev_mode_active) {
+        return hmax_tested_reach && slot >= 0 && slot < g_hmax_domain_list_dev_count
+            && g_hmax_reach_flags_pin && g_hmax_reach_flags_pin[slot] != 0;
+    }
+    return gpu_force_hmax_reach_changed(no);
 }
 
 extern "C" void gpu_force_update_hmax_scratch_release(void);
@@ -738,6 +789,11 @@ bool gpu_force_update_tree_wave65a(void)
         const bool sweep = !certified && nuniq > 0 && fraction >= All.TreeUpdateFullSweep_ActiveFraction;
 
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
+        {
+            using namespace particle_arena;
+            wait_host_ready(fields(FG_GEOM) | fields(FG_STELLAR) | fields(FG_RT) | fields(FG_SINK),
+                            "gpu_force_update_tree_rt_lumpos");
+        }
         step_materialize_active();
         if(ActiveParticleList.size() != (size_t)nactive) {return false;}
         if(!kick_rt.reserve(nactive, "force_kick_rt")) {return false;}
@@ -753,6 +809,17 @@ bool gpu_force_update_tree_wave65a(void)
         }
         gizmo_gpu_copy_to_device(rt, rt_host.data(), nactive);
 #endif
+        ForceArenaPhaseGuard kick_phase;
+        {
+            using namespace particle_arena;
+            FieldMask kick_reads = fields(FG_GEOM) | fields(FG_TIMEBIN);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0))
+            kick_reads |= fields(FG_COLD_ALL);
+#endif
+            kick_phase.begin(kick_reads, fields(FG_GEOM), "gpu_force_update_tree_wave65a");
+            particles = kick_phase.phase.p;
+            cells = kick_phase.phase.cell;
+        }
         const ForceKickModeB publication = sweep ? ForceKickModeB{} : force_kick_modeb_prepare(nuniq, !certified);
         force_kick_hbm_high_water();
         Kokkos::parallel_for("gpu_force_kick_prepare_reduction", nuniq, KOKKOS_LAMBDA(int i) {
@@ -860,6 +927,7 @@ bool gpu_force_update_tree_wave65a(void)
         }
         publication.copy_counts(exec, modeb_counts);
         exec.fence("gpu_force_kick_apply_pack");
+        kick_phase.end();
         if(gizmo_gpu_check_last_error("gpu_force_kick_apply_pack", apply_count) != 0) {throw std::runtime_error(failure);}
         kick_diag.wave65a_local_applies++;
         if(nsend > 0) {
@@ -2150,15 +2218,37 @@ extern "C" int gpu_force_update_hmax_available(void)
 /* Free the persistent hmax scratch buffer (called from gpu_force_update_release at shutdown). */
 extern "C" void gpu_force_update_hmax_scratch_release(void)
 {
-    if(g_hmax_update_scratch) {
+    if(g_hmax_dev_in_use) {return;}
+    if(g_hmax_update_scratch || g_hmax_dev_scratch || g_hmax_reach_stamps_dev
+       || g_top_bounds_dev || g_top_bounds_changed_dev) {
         Kokkos::fence();
+    }
+    if(g_hmax_update_scratch) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch);
         g_hmax_update_scratch = NULL;
     }
     if(hmax_reach_stamps) {gizmo_gpu_free_shared(hmax_reach_stamps); hmax_reach_stamps = nullptr;}
+    if(g_hmax_dev_scratch) {gizmo_gpu_free_device_unfenced(g_hmax_dev_scratch); g_hmax_dev_scratch = nullptr;}
+    if(g_hmax_reach_stamps_dev) {gizmo_gpu_free_device_unfenced(g_hmax_reach_stamps_dev); g_hmax_reach_stamps_dev = nullptr;}
+    if(g_hmax_counters_pin) {gizmo_gpu_free_pinned_host(g_hmax_counters_pin); g_hmax_counters_pin = nullptr;}
+    if(g_hmax_domain_list_pin) {gizmo_gpu_free_pinned_host(g_hmax_domain_list_pin); g_hmax_domain_list_pin = nullptr;}
+    if(g_hmax_reach_flags_pin) {gizmo_gpu_free_pinned_host(g_hmax_reach_flags_pin); g_hmax_reach_flags_pin = nullptr;}
+    if(g_top_bounds_dev) {gizmo_gpu_free_device_unfenced(g_top_bounds_dev); g_top_bounds_dev = nullptr;}
+    if(g_top_bounds_changed_dev) {gizmo_gpu_free_device_unfenced(g_top_bounds_changed_dev); g_top_bounds_changed_dev = nullptr;}
+    if(g_top_bounds_cursor_pin) {gizmo_gpu_free_pinned_host(g_top_bounds_cursor_pin); g_top_bounds_cursor_pin = nullptr;}
     hmax_reach_capacity = 0;
     hmax_tested_reach = false;
     g_hmax_update_scratch_cap = 0;
+    g_hmax_dev_scratch_cap = 0;
+    g_hmax_reach_dev_cap = 0;
+    g_hmax_reach_dev_stamp = 0;
+    g_hmax_domain_list_pin_cap = 0;
+    g_hmax_reach_flags_pin_cap = 0;
+    g_hmax_domain_list_dev_active = nullptr;
+    g_hmax_domain_list_dev_count = 0;
+    g_hmax_dev_mode_active = false;
+    g_top_bounds_dev_cap = 0;
+    g_top_bounds_changed_cap = 0;
 }
 
 /* After the exchange: claimed (drifted) nodes were already published by
@@ -2168,9 +2258,27 @@ extern "C" void gpu_force_update_hmax_scratch_release(void)
 extern "C" void gpu_force_update_hmax_release(void)
 {
     DomainList = NULL;
-    if(g_hmax_update_scratch_cap > GIZMO_FORCE_UPDATE_RETAIN_CAP && gizmo_controlled_stop_local_reason() == NULL)
-    {
-        gpu_force_update_hmax_scratch_release();
+    g_hmax_domain_list_dev_active = nullptr;
+    g_hmax_domain_list_dev_count = 0;
+    g_hmax_dev_mode_active = false;
+    if(gizmo_controlled_stop_local_reason() == NULL) {
+        if(g_hmax_update_scratch_cap > GIZMO_FORCE_UPDATE_RETAIN_CAP
+           || g_hmax_dev_scratch_cap > GIZMO_FORCE_UPDATE_RETAIN_CAP) {
+            gpu_force_update_hmax_scratch_release();
+        } else if(g_top_bounds_dev_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP
+                  || g_top_bounds_changed_cap * sizeof(int) > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+            Kokkos::fence("top_bounds_trim");
+            if(g_top_bounds_dev && g_top_bounds_dev_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+                gizmo_gpu_free_device_unfenced(g_top_bounds_dev);
+                g_top_bounds_dev = nullptr;
+                g_top_bounds_dev_cap = 0;
+            }
+            if(g_top_bounds_changed_dev && g_top_bounds_changed_cap * sizeof(int) > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+                gizmo_gpu_free_device_unfenced(g_top_bounds_changed_dev);
+                g_top_bounds_changed_dev = nullptr;
+                g_top_bounds_changed_cap = 0;
+            }
+        }
     }
 }
 
@@ -2442,6 +2550,9 @@ bool gpu_raise_tree_radius_growth_from_host(const int *ids, int count)
 extern "C" int gpu_force_update_hmax_local(void)
 {
     hmax_tested_reach = false;
+    g_hmax_dev_mode_active = false;
+    g_hmax_domain_list_dev_active = nullptr;
+    g_hmax_domain_list_dev_count = 0;
     if(!P || !Father || !Nodes || !Extnodes || !gpu_father_is_shared_ptr(Father)) {return 1;}
     const bool mirror = gpu_gravity_tree_mirror_canonical();
     const integertime ti_now = gizmo_host_ti_current();
@@ -2466,54 +2577,213 @@ extern "C" int gpu_force_update_hmax_local(void)
     const int ntop = (NTopleaves > 0) ? NTopleaves : 1;
     const int *active_dev = resident ? active.ids : step_active_device_ids();
     if(!active_dev) {return 1;}
-    /* The claim list never needs more than the local node count; below it, the active count times a depth ordinary
-       trees stay under.  A longer chain overflows it, and the update then takes the host form, before any node has
-       changed. */
     const size_t claim_depth = 48;
     size_t claim_cap = (size_t)n_active * claim_depth;
     if(claim_cap > (size_t) Numnodestree) {claim_cap = (size_t) Numnodestree;}
     if(claim_cap < 1) {claim_cap = 1;}
-    /* Every node the raise grows goes on a second list (repeats allowed), so its mirror is repaired like a node the host drifted
-       (the node dirty set).  Same bound as the claim list; a longer one marks the set unsafe and the next repair sweeps. */
     const size_t raised_cap = claim_cap;
-    /* changed-node list, its count, the active list, claim cursor + overflow flag, the claim list, raised cursor + overflow flag,
-       the raised list */
-    const size_t int_bytes = ((size_t) ntop + 1 + 2 + claim_cap + 2 + raised_cap) * sizeof(int);
-    const size_t need_bytes = int_bytes;
-    if(need_bytes > g_hmax_update_scratch_cap || !g_hmax_update_scratch)
-    {
-        gpu_force_update_hmax_scratch_release();
-        if(!gizmo_gpu_memory_is_host_coherent() && !gizmo_device_has_room(need_bytes, 0.5)) {return 1;}
-        g_hmax_update_scratch = (char *) gizmo_gpu_alloc_shared(need_bytes, "hmax_update_scratch");
-        if(!g_hmax_update_scratch) {return 1;}
-        if(gizmo_particle_storage_is_host_resident()) {
-            gizmo_gpu_place_shared(g_hmax_update_scratch, need_bytes, /*host*/ 1, "hmax_update_scratch");
-        }
-        g_hmax_update_scratch_cap = need_bytes;
-    }
-    char *scratch = g_hmax_update_scratch;
-    int *domain_list_dev  = (int *) scratch;
-    int *domain_count_dev = domain_list_dev + ntop;
-    int *flags_dev        = domain_count_dev + 1;
-    int *claim_list_dev   = flags_dev + 2;
-    int *raised_flags_dev = claim_list_dev + claim_cap;
-    int *raised_list_dev  = raised_flags_dev + 2;
-    domain_count_dev[0] = 0;
-    flags_dev[0] = flags_dev[1] = 0;
-    raised_flags_dev[0] = raised_flags_dev[1] = 0;
     const auto coverage = source_reach_map_coverage();
-    if(coverage.radius && NTopnodes > hmax_reach_capacity) {
-        auto *fresh = static_cast<int *>(gizmo_gpu_alloc_shared(size_t(NTopnodes) * sizeof(int), "hmax_reach_leaf_stamps"));
-        if(!fresh) {return 1;}
-        if(hmax_reach_stamps) {gizmo_gpu_free_shared(hmax_reach_stamps);}
-        hmax_reach_stamps = fresh;
-        hmax_reach_capacity = NTopnodes;
-        memset(hmax_reach_stamps, 0, size_t(NTopnodes) * sizeof(int));
-        hmax_reach_stamp = 0;
+
+    struct HmaxUseGuard {
+        int &flag;
+        explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
+        ~HmaxUseGuard() { flag = 0; }
+    } use_guard(g_hmax_dev_in_use);
+
+    const bool dev_scratch_mode = mirror && !gizmo_gpu_memory_is_host_coherent();
+    const Kokkos::DefaultExecutionSpace exec;
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+
+    int *domain_list_dev  = nullptr;
+    int *domain_count_dev = nullptr;
+    int *flags_dev        = nullptr;
+    int *claim_list_dev   = nullptr;
+    int *raised_flags_dev = nullptr;
+    int *raised_list_dev  = nullptr;
+    unsigned char *reach_flags_dev = nullptr;
+
+    if(dev_scratch_mode) {
+        /* Canonical-mirror discrete-HBM route: all scratch, reach stamps, and counters live
+         * in device-local HBM, with pinned host staging ONLY for the 5 scalar counters and
+         * the compact changed top-leaf export list. Zero UVM page faults and zero host
+         * dereferences of device memory (non-mirror routes remain on SharedSpace below). */
+        const size_t int_words = (size_t)ntop + 5u + claim_cap + raised_cap;
+        const size_t reach_bytes = (size_t)ntop * sizeof(unsigned char);
+        const size_t need_bytes = int_words * sizeof(int) + reach_bytes;
+        auto fail_dev_runtime = [&](const char *msg, const char *rec_lbl) -> int {
+            try {
+                exec.fence(rec_lbl);
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(929714, msg, __FILE__, __LINE__, __FUNCTION__);
+            }
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(929714, msg, __FILE__, __LINE__, __FUNCTION__);
+            }
+            DomainList = NULL;
+            DomainNumChanged = 0;
+            return 0;
+        };
+        auto decline_dev_setup = [&]() -> int {
+            if(g_hmax_dev_scratch && g_hmax_dev_scratch_cap > GIZMO_FORCE_UPDATE_RETAIN_CAP) {
+                try {
+                    exec.fence("hmax_dev_scratch_decline_trim");
+                } catch(...) {
+                    return fail_dev_runtime("gpu_force_update_hmax_local: decline trim fence failed",
+                                            "hmax_dev_scratch_decline_trim_recover");
+                }
+                gizmo_gpu_free_device_unfenced(g_hmax_dev_scratch);
+                g_hmax_dev_scratch = nullptr;
+                g_hmax_dev_scratch_cap = 0;
+            }
+            return 1;
+        };
+        if(need_bytes > g_hmax_dev_scratch_cap || !g_hmax_dev_scratch) {
+            if(!gizmo_gpu_let_hbm_fits(need_bytes) || !gizmo_device_has_room(need_bytes, 0.5)) {return decline_dev_setup();}
+            char *fresh = (char *)gizmo_gpu_alloc_device(need_bytes, "hmax_dev_scratch");
+            if(!fresh) {return decline_dev_setup();}
+            if(g_hmax_dev_scratch) {
+                try {
+                    exec.fence("hmax_dev_scratch_grow");
+                } catch(...) {
+                    const int rc = fail_dev_runtime("gpu_force_update_hmax_local: scratch grow fence failed",
+                                                    "hmax_dev_scratch_grow_recover");
+                    gizmo_gpu_free_device_unfenced(fresh);
+                    return rc;
+                }
+                gizmo_gpu_free_device_unfenced(g_hmax_dev_scratch);
+            }
+            g_hmax_dev_scratch = fresh;
+            g_hmax_dev_scratch_cap = need_bytes;
+        }
+        if(!g_hmax_counters_pin) {
+            g_hmax_counters_pin = (int *)gizmo_gpu_alloc_pinned_host(5u * sizeof(int), "hmax_counters_pin");
+            if(!g_hmax_counters_pin) {return decline_dev_setup();}
+        }
+        if(ntop > g_hmax_domain_list_pin_cap || !g_hmax_domain_list_pin) {
+            int *fresh = (int *)gizmo_gpu_alloc_pinned_host((size_t)ntop * sizeof(int), "hmax_domain_list_pin");
+            if(!fresh) {return decline_dev_setup();}
+            if(g_hmax_domain_list_pin) {gizmo_gpu_free_pinned_host(g_hmax_domain_list_pin);}
+            g_hmax_domain_list_pin = fresh;
+            g_hmax_domain_list_pin_cap = ntop;
+        }
+        if(coverage.radius) {
+            if(ntop > g_hmax_reach_flags_pin_cap || !g_hmax_reach_flags_pin) {
+                unsigned char *fresh = (unsigned char *)gizmo_gpu_alloc_pinned_host((size_t)ntop * sizeof(unsigned char), "hmax_reach_flags_pin");
+                if(!fresh) {return decline_dev_setup();}
+                if(g_hmax_reach_flags_pin) {gizmo_gpu_free_pinned_host(g_hmax_reach_flags_pin);}
+                g_hmax_reach_flags_pin = fresh;
+                g_hmax_reach_flags_pin_cap = ntop;
+            }
+            if(NTopnodes > g_hmax_reach_dev_cap || !g_hmax_reach_stamps_dev) {
+                const size_t st_bytes = (size_t)NTopnodes * sizeof(int);
+                if(!gizmo_gpu_let_hbm_fits(st_bytes) || !gizmo_device_has_room(st_bytes, 0.5)) {return decline_dev_setup();}
+                int *fresh = (int *)gizmo_gpu_alloc_device(st_bytes, "hmax_reach_stamps_dev");
+                if(!fresh) {return decline_dev_setup();}
+                if(g_hmax_reach_stamps_dev) {
+                    try {
+                        exec.fence("hmax_reach_stamps_grow");
+                    } catch(...) {
+                        const int rc = fail_dev_runtime("gpu_force_update_hmax_local: reach stamps grow fence failed",
+                                                        "hmax_reach_stamps_grow_recover");
+                        gizmo_gpu_free_device_unfenced(fresh);
+                        return rc;
+                    }
+                    gizmo_gpu_free_device_unfenced(g_hmax_reach_stamps_dev);
+                }
+                g_hmax_reach_stamps_dev = fresh;
+                g_hmax_reach_dev_cap = NTopnodes;
+                g_hmax_reach_dev_stamp = 0;
+                try {
+                    Kokkos::deep_copy(exec, Kokkos::View<int *, DevSp, Unm>(g_hmax_reach_stamps_dev, (size_t)NTopnodes), 0);
+                } catch(...) {
+                    return fail_dev_runtime("gpu_force_update_hmax_local: reach stamps zero failed",
+                                            "hmax_reach_zero_recover");
+                }
+            }
+        }
+        int *base_i = reinterpret_cast<int *>(g_hmax_dev_scratch);
+        /* Layout: [5 counters: claim_cnt, claim_ovf, domain_cnt, raised_cnt, raised_ovf],
+         * domain_list[ntop], claim_list[claim_cap], raised_list[raised_cap], reach_flags[ntop]. */
+        flags_dev        = base_i;              /* [0..1] */
+        domain_count_dev = base_i + 2;          /* [2] */
+        raised_flags_dev = base_i + 3;          /* [3..4] */
+        domain_list_dev  = base_i + 5;
+        claim_list_dev   = domain_list_dev + ntop;
+        raised_list_dev  = claim_list_dev + claim_cap;
+        reach_flags_dev  = reinterpret_cast<unsigned char *>(raised_list_dev + raised_cap);
+        try {
+            Kokkos::deep_copy(exec, Kokkos::View<int *, DevSp, Unm>(flags_dev, 5u), 0);
+        } catch(...) {
+            return fail_dev_runtime("gpu_force_update_hmax_local: counter zero failed",
+                                    "hmax_counters_zero_recover");
+        }
+    } else {
+        const size_t int_bytes = ((size_t) ntop + 1 + 2 + claim_cap + 2 + raised_cap) * sizeof(int);
+        const size_t need_bytes = int_bytes;
+        if(need_bytes > g_hmax_update_scratch_cap || !g_hmax_update_scratch)
+        {
+            if(g_hmax_update_scratch) {
+                try {
+                    Kokkos::fence("hmax_shared_scratch_grow");
+                } catch(...) {
+                    try {
+                        Kokkos::fence("hmax_shared_scratch_grow_recover");
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(929714,
+                            "gpu_force_update_hmax_local: shared scratch grow recovery fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    if(gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(929714,
+                            "gpu_force_update_hmax_local: shared scratch grow fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    DomainList = NULL;
+                    DomainNumChanged = 0;
+                    return 0;
+                }
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch);
+                g_hmax_update_scratch = NULL;
+                g_hmax_update_scratch_cap = 0;
+            }
+            if(!gizmo_gpu_memory_is_host_coherent() && !gizmo_device_has_room(need_bytes, 0.5)) {return 1;}
+            g_hmax_update_scratch = (char *) gizmo_gpu_alloc_shared(need_bytes, "hmax_update_scratch");
+            if(!g_hmax_update_scratch) {return 1;}
+            if(gizmo_particle_storage_is_host_resident()) {
+                gizmo_gpu_place_shared(g_hmax_update_scratch, need_bytes, /*host*/ 1, "hmax_update_scratch");
+            }
+            g_hmax_update_scratch_cap = need_bytes;
+        }
+        char *scratch = g_hmax_update_scratch;
+        domain_list_dev  = (int *) scratch;
+        domain_count_dev = domain_list_dev + ntop;
+        flags_dev        = domain_count_dev + 1;
+        claim_list_dev   = flags_dev + 2;
+        raised_flags_dev = claim_list_dev + claim_cap;
+        raised_list_dev  = raised_flags_dev + 2;
+        domain_count_dev[0] = 0;
+        flags_dev[0] = flags_dev[1] = 0;
+        raised_flags_dev[0] = raised_flags_dev[1] = 0;
+        if(coverage.radius && NTopnodes > hmax_reach_capacity) {
+            auto *fresh = static_cast<int *>(gizmo_gpu_alloc_shared(size_t(NTopnodes) * sizeof(int), "hmax_reach_leaf_stamps"));
+            if(!fresh) {return 1;}
+            if(hmax_reach_stamps) {gizmo_gpu_free_shared(hmax_reach_stamps);}
+            hmax_reach_stamps = fresh;
+            hmax_reach_capacity = NTopnodes;
+            memset(hmax_reach_stamps, 0, size_t(NTopnodes) * sizeof(int));
+            hmax_reach_stamp = 0;
+        }
     }
 
+    ForceArenaPhaseGuard hmax_phase;
     const particle_data *Pp = P;
-    if(!resident || !step_discrete_particle_storage()) {
+    if(resident && step_discrete_particle_storage()) {
+        using namespace particle_arena;
+        hmax_phase.begin(fields(FG_GEOM) | fields(FG_TIMEBIN), 0, "gpu_force_update_hmax");
+        Pp = hmax_phase.phase.p;
+    } else {
         gpu_particles_arena_set_site("gpu_force_update_hmax");
         gpu_particles_arena_acquire(NumPart, P, CellP);
         Pp = gpu_particles_arena_P();
@@ -2525,20 +2795,22 @@ extern "C" int gpu_force_update_hmax_local(void)
 
     /* 1-2. claim and bring current any stale ancestor chains (skipped when the tree is already
      * certified current at ti_now, where every node's Ti_current == ti_now and mirror is fresh). */
-    DomainList = domain_list_dev;
+    DomainList = dev_scratch_mode ? g_hmax_domain_list_pin : domain_list_dev;
     DomainNumChanged = 0;
     if(!gpu_gravity_tree_nodes_current_at(ti_now) && n_active > 0)
     {
         GlobFlag++;
         const int gclaim = GlobFlag;
         const int claim_cap_i = (int) claim_cap;
+        int claim_count_h = 0, claim_ovf_h = 0;
         {
             int *claim_cursor = flags_dev, *claim_overflow = flags_dev + 1, *claim_list = claim_list_dev;
             const int *act = active_dev;
             const integertime ti = ti_now;
             bool claim_ok = false;
             try {
-                Kokkos::parallel_for("gpu_hmax_claim_chains", n_active, KOKKOS_LAMBDA(const int idx) {
+                Kokkos::parallel_for("gpu_hmax_claim_chains", Kokkos::RangePolicy<>(exec, 0, n_active),
+                                     KOKKOS_LAMBDA(const int idx) {
                     const int i = act[idx];
                     if(!(Pp[i].Mass > 0)) {return;}
                     int no = Fa[i];
@@ -2552,11 +2824,16 @@ extern "C" int gpu_force_update_hmax_local(void)
                         no = mirror ? tree.father[off] : No[no].u.d.father;
                     }
                 });
+                if(dev_scratch_mode) {
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin, 2u),
+                        Kokkos::View<const int *, DevSp, Unm>(flags_dev, 2u));
+                }
                 OTH_CONTROL_SITE(HmaxClaimFence);
-                Kokkos::fence("gpu_hmax_claim_chains");
+                exec.fence("gpu_hmax_claim_chains");
                 claim_ok = !gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
             } catch(...) {
-                try { Kokkos::fence("gpu_hmax_claim_chains_recover"); } catch(...) {}
+                try { exec.fence("gpu_hmax_claim_chains_recover"); } catch(...) {}
                 if(gizmo_controlled_stop_local_reason() == NULL) {
                     gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: claim chains threw",
                                                   __FILE__, __LINE__, __FUNCTION__);
@@ -2564,13 +2841,16 @@ extern "C" int gpu_force_update_hmax_local(void)
                 claim_ok = false;
             }
             if(!claim_ok) {
+                if(!mirror) {gpu_node_dirty_mark_unsafe();}
                 DomainList = NULL;
                 DomainNumChanged = 0;
-                return 1;
+                return 0;
             }
         }
-        if(flags_dev[1]) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
-        const int n_claimed = flags_dev[0];
+        claim_count_h = dev_scratch_mode ? g_hmax_counters_pin[0] : flags_dev[0];
+        claim_ovf_h   = dev_scratch_mode ? g_hmax_counters_pin[1] : flags_dev[1];
+        if(claim_ovf_h) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
+        const int n_claimed = claim_count_h;
 
         if(n_claimed > 0) {
             if(gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) == 0) {
@@ -2586,23 +2866,54 @@ extern "C" int gpu_force_update_hmax_local(void)
     /* 3. raise the bands */
     GlobFlag++;
     const int gband = GlobFlag;
+    int domain_count_h = 0, raised_count_h = 0, raised_ovf_h = 0;
     {
         const int *act = active_dev;
         int *dlist = domain_list_dev, *dcount = domain_count_dev;
         int *raised_cursor = raised_flags_dev, *raised_overflow = raised_flags_dev + 1, *raised = raised_list_dev;
         const int raised_cap_i = (int) raised_cap;
-        if(coverage.radius && hmax_reach_stamp == INT_MAX) {
-            memset(hmax_reach_stamps, 0, size_t(hmax_reach_capacity) * sizeof(int));
-            hmax_reach_stamp = 0;
+        int reach_stamp = 0;
+        int *reach_stamps = nullptr;
+        if(dev_scratch_mode) {
+            if(coverage.radius && g_hmax_reach_dev_stamp == INT_MAX) {
+                try {
+                    Kokkos::deep_copy(exec, Kokkos::View<int *, DevSp, Unm>(g_hmax_reach_stamps_dev, (size_t)g_hmax_reach_dev_cap), 0);
+                } catch(...) {
+                    try {
+                        exec.fence("hmax_reach_wrap_recover");
+                    } catch(...) {
+                        gizmo_fatal_hard_exit_reviewed(929714,
+                            "gpu_force_update_hmax_local: reach wrap recovery fence failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    if(gizmo_controlled_stop_local_reason() == NULL) {
+                        gizmo_request_controlled_stop(929714,
+                            "gpu_force_update_hmax_local: reach wrap zero failed",
+                            __FILE__, __LINE__, __FUNCTION__);
+                    }
+                    DomainList = NULL;
+                    DomainNumChanged = 0;
+                    return 0;
+                }
+                g_hmax_reach_dev_stamp = 0;
+            }
+            hmax_tested_reach = coverage.radius && g_hmax_reach_stamps_dev;
+            reach_stamp = hmax_tested_reach ? ++g_hmax_reach_dev_stamp : 0;
+            reach_stamps = hmax_tested_reach ? g_hmax_reach_stamps_dev : nullptr;
+        } else {
+            if(coverage.radius && hmax_reach_stamp == INT_MAX) {
+                memset(hmax_reach_stamps, 0, size_t(hmax_reach_capacity) * sizeof(int));
+                hmax_reach_stamp = 0;
+            }
+            hmax_tested_reach = coverage.radius && hmax_reach_stamps;
+            reach_stamp = hmax_tested_reach ? ++hmax_reach_stamp : 0;
+            reach_stamps = hmax_tested_reach ? hmax_reach_stamps : nullptr;
         }
-        hmax_tested_reach = coverage.radius && hmax_reach_stamps;
-        const int reach_stamp = hmax_tested_reach ? ++hmax_reach_stamp : 0;
-        int *reach_stamps = hmax_tested_reach ? hmax_reach_stamps : nullptr;
         const int top_count = NTopnodes;
         const double max_kernel_radius = (double) All.MaxKernelRadius;
         bool raise_ok = false;
         try {
-            Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(0, n_active),
+            Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(exec, 0, n_active),
                                  KOKKOS_LAMBDA(const int idx) {
                 const int i = act[idx];
                 const GpuHmaxParticle p = hmax_particle(i, Pp, max_kernel_radius);
@@ -2662,11 +2973,16 @@ extern "C" int gpu_force_update_hmax_local(void)
                     }
                 }
             });
+            if(dev_scratch_mode) {
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, PinSp, Unm>(g_hmax_counters_pin + 2, 3u),
+                    Kokkos::View<const int *, DevSp, Unm>(domain_count_dev, 3u));
+            }
             OTH_CONTROL_SITE(HmaxRaiseFence);
-            Kokkos::fence("gpu_hmax_raise_bands");
+            exec.fence("gpu_hmax_raise_bands");
             raise_ok = !gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active);
         } catch(...) {
-            try { Kokkos::fence("gpu_hmax_raise_bands_recover"); } catch(...) {}
+            try { exec.fence("gpu_hmax_raise_bands_recover"); } catch(...) {}
             if(gizmo_controlled_stop_local_reason() == NULL) {
                 gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: raise bands threw",
                                               __FILE__, __LINE__, __FUNCTION__);
@@ -2674,21 +2990,53 @@ extern "C" int gpu_force_update_hmax_local(void)
             raise_ok = false;
         }
         if(!raise_ok) {
-            /* A partial raise may have grown child bounds without ancestors; do NOT fall back to
-             * host replay (which stops at already-grown children) or launch another GPU kernel.
-             * A controlled stop is already requested; return 0 with 0 changed leaves so
-             * MPI_Allgather completes cleanly and the run stops at accel:after_hmax. */
             if(!mirror) {gpu_node_dirty_mark_unsafe();}
             DomainList = NULL;
             DomainNumChanged = 0;
             return 0;
         }
+        domain_count_h = dev_scratch_mode ? g_hmax_counters_pin[2] : domain_count_dev[0];
+        raised_count_h = dev_scratch_mode ? g_hmax_counters_pin[3] : raised_flags_dev[0];
+        raised_ovf_h   = dev_scratch_mode ? g_hmax_counters_pin[4] : raised_flags_dev[1];
+        if(dev_scratch_mode && domain_count_h > 0) {
+            const int n_export = (domain_count_h < ntop) ? domain_count_h : ntop;
+            try {
+                if(hmax_tested_reach) {
+                    Kokkos::parallel_for("gpu_hmax_gather_reach_flags", Kokkos::RangePolicy<>(exec, 0, n_export),
+                        KOKKOS_LAMBDA(const int k) {
+                            const int off = dlist[k] - base;
+                            reach_flags_dev[k] = (off >= 0 && off < top_count && reach_stamps[off] == reach_stamp)
+                                ? (unsigned char)1 : (unsigned char)0;
+                        });
+                    Kokkos::deep_copy(exec,
+                        Kokkos::View<unsigned char *, PinSp, Unm>(g_hmax_reach_flags_pin, (size_t)n_export),
+                        Kokkos::View<const unsigned char *, DevSp, Unm>(reach_flags_dev, (size_t)n_export));
+                }
+                Kokkos::deep_copy(exec,
+                    Kokkos::View<int *, PinSp, Unm>(g_hmax_domain_list_pin, (size_t)n_export),
+                    Kokkos::View<const int *, DevSp, Unm>(dlist, (size_t)n_export));
+                exec.fence("gpu_hmax_export_domain_list");
+                if(gizmo_gpu_check_last_error("gpu_hmax_export_domain_list", n_export)) {
+                    DomainList = NULL;
+                    DomainNumChanged = 0;
+                    return 0;
+                }
+            } catch(...) {
+                try { exec.fence("gpu_hmax_export_domain_list_recover"); } catch(...) {}
+                if(gizmo_controlled_stop_local_reason() == NULL) {
+                    gizmo_request_controlled_stop(929714, "gpu_force_update_hmax_local: domain export threw",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                DomainList = NULL;
+                DomainNumChanged = 0;
+                return 0;
+            }
+        }
     }
-    /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical
-       nodes; a list that overflowed leaves the set unsafe, which the repair answers with a whole-tree sweep */
+    hmax_phase.end();
     {
-        const int n_raised = (raised_flags_dev[0] < (int) raised_cap) ? raised_flags_dev[0] : (int) raised_cap;
-        if(raised_flags_dev[1]) {
+        const int n_raised = (raised_count_h < (int) raised_cap) ? raised_count_h : (int) raised_cap;
+        if(raised_ovf_h) {
             if(!mirror) {gpu_node_dirty_mark_unsafe();}
             mode_b_host_tree_refresh_nodes_from_device();
         } else if(n_raised > 0) {
@@ -2698,7 +3046,7 @@ extern "C" int gpu_force_update_hmax_local(void)
             mode_b_host_tree_sync_nodes_from_device(raised_list_dev, n_raised, mirror ? nullptr : raised_list_dev, false);
         }
     }
-    DomainNumChanged = domain_count_dev[0];
+    DomainNumChanged = domain_count_h;
     if(DomainNumChanged > ntop)
     {
         printf("Task=%d force_update_hmax (device): %d changed top-level nodes exceeds the %d-entry list\n", ThisTask, DomainNumChanged, ntop);
@@ -2706,24 +3054,125 @@ extern "C" int gpu_force_update_hmax_local(void)
         DomainNumChanged = ntop;
         endrun(929713);
     }
+    if(dev_scratch_mode) {
+        g_hmax_dev_mode_active = true;
+        g_hmax_domain_list_dev_active = domain_list_dev;
+        g_hmax_domain_list_dev_count = DomainNumChanged;
+    }
     return 0;
 }
 
+static void top_bounds_trim_oversize_unfenced(void)
+{
+    if(g_top_bounds_dev && g_top_bounds_dev_cap > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+        gizmo_gpu_free_device_unfenced(g_top_bounds_dev);
+        g_top_bounds_dev = nullptr;
+        g_top_bounds_dev_cap = 0;
+    }
+    if(g_top_bounds_changed_dev && g_top_bounds_changed_cap * sizeof(int) > GIZMO_TOP_BOUNDS_RETAIN_CAP) {
+        gizmo_gpu_free_device_unfenced(g_top_bounds_changed_dev);
+        g_top_bounds_changed_dev = nullptr;
+        g_top_bounds_changed_cap = 0;
+    }
+}
+
+static bool top_bounds_ensure_payload(size_t bytes)
+{
+    if(bytes <= g_top_bounds_dev_cap && g_top_bounds_dev) {return true;}
+    if(!gizmo_gpu_let_hbm_fits(bytes) || !gizmo_device_has_room(bytes, 0.5)) {return false;}
+    char *fresh = (char *)gizmo_gpu_alloc_device(bytes, "top_bounds_dev");
+    if(!fresh) {return false;}
+    if(g_top_bounds_dev) {
+        try {
+            Kokkos::DefaultExecutionSpace().fence("top_bounds_dev_grow");
+        } catch(...) {
+            try {
+                Kokkos::DefaultExecutionSpace().fence("top_bounds_dev_grow_recover");
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(929714,
+                    "top_bounds_ensure_payload: grow recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_gpu_free_device_unfenced(fresh);
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(929714,
+                    "top_bounds_ensure_payload: grow fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            return false;
+        }
+        gizmo_gpu_free_device_unfenced(g_top_bounds_dev);
+    }
+    g_top_bounds_dev = fresh;
+    g_top_bounds_dev_cap = bytes;
+    return true;
+}
+
+static bool top_bounds_ensure_changed(size_t ints)
+{
+    if(!g_top_bounds_cursor_pin) {
+        g_top_bounds_cursor_pin = (int *)gizmo_gpu_alloc_pinned_host(sizeof(int), "top_bounds_cursor_pin");
+        if(!g_top_bounds_cursor_pin) {return false;}
+    }
+    if(ints <= g_top_bounds_changed_cap && g_top_bounds_changed_dev) {return true;}
+    const size_t bytes = ints * sizeof(int);
+    if(!gizmo_gpu_let_hbm_fits(bytes) || !gizmo_device_has_room(bytes, 0.5)) {return false;}
+    int *fresh = (int *)gizmo_gpu_alloc_device(bytes, "top_bounds_changed_dev");
+    if(!fresh) {return false;}
+    if(g_top_bounds_changed_dev) {
+        try {
+            Kokkos::DefaultExecutionSpace().fence("top_bounds_changed_grow");
+        } catch(...) {
+            try {
+                Kokkos::DefaultExecutionSpace().fence("top_bounds_changed_grow_recover");
+            } catch(...) {
+                gizmo_fatal_hard_exit_reviewed(929714,
+                    "top_bounds_ensure_changed: grow recovery fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            gizmo_gpu_free_device_unfenced(fresh);
+            if(gizmo_controlled_stop_local_reason() == NULL) {
+                gizmo_request_controlled_stop(929714,
+                    "top_bounds_ensure_changed: grow fence failed",
+                    __FILE__, __LINE__, __FUNCTION__);
+            }
+            return false;
+        }
+        gizmo_gpu_free_device_unfenced(g_top_bounds_changed_dev);
+    }
+    g_top_bounds_changed_dev = fresh;
+    g_top_bounds_changed_cap = ints;
+    return true;
+}
 
 /* Stage only the exchanged top nodes. MPI sees the same records as the host
  * route; the mirror remains authoritative on ranks that have retired AoS. */
 bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int count)
 {
     if(!count) {return true;}
+    struct HmaxUseGuard {
+        int &flag;
+        explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
+        ~HmaxUseGuard() { flag = 0; }
+    } use_guard(g_hmax_dev_in_use);
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase;
     const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_pack_top"), gpu_force_update_safe_free_device);
-    auto *out = static_cast<DomainHmaxPacked *>(device.get());
-    if(!out) {return false;}
+    if(!top_bounds_ensure_payload(bytes)) {return false;}
+    auto *out = reinterpret_cast<DomainHmaxPacked *>(g_top_bounds_dev);
+    const int *nodes_dev = nodes;
+    if(g_hmax_dev_mode_active && nodes == g_hmax_domain_list_pin
+       && count <= g_hmax_domain_list_dev_count && g_hmax_domain_list_dev_active) {
+        nodes_dev = g_hmax_domain_list_dev_active;
+    } else if(!gizmo_gpu_memory_is_host_coherent()) {
+        if(!top_bounds_ensure_changed((size_t)count)) {return false;}
+        if(!gizmo_gpu_copy_to_device_staged(g_top_bounds_changed_dev, nodes, (size_t)count * sizeof(int))) {return false;}
+        nodes_dev = g_top_bounds_changed_dev;
+    }
+    const Kokkos::DefaultExecutionSpace exec;
     try {
-        Kokkos::parallel_for("hmax_pack_top", count, KOKKOS_LAMBDA(int i) {
-            const int node = nodes[i], k = node - base;
+        Kokkos::parallel_for("hmax_pack_top", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
+            const int node = nodes_dev[i], k = node - base;
             out[i].node = node;
             out[i].reach_map_stale = 0;   /* assigned from the host reach map before exchange */
             out[i].hmax = tree.hmax[k];
@@ -2733,29 +3182,36 @@ bool gpu_hmax_pack_top_bounds(DomainHmaxPacked *host, const int *nodes, int coun
         const bool copied = gizmo_gpu_copy_from_device_staged(host, out, bytes);
         return copied && !gizmo_gpu_check_last_error("hmax_pack_top", count);
     } catch(...) {
-        try {Kokkos::fence("hmax_pack_top_recover");} catch(...) {}
+        try {exec.fence("hmax_pack_top_recover");} catch(...) {}
         return false;
     }
 }
 
 bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
 {
+    struct HmaxUseGuard {
+        int &flag;
+        explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
+        ~HmaxUseGuard() { flag = 0; }
+    } use_guard(g_hmax_dev_in_use);
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
     const integertime ti = All.Ti_Current;
     const size_t bytes = (size_t)count * sizeof(DomainHmaxPacked);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "hmax_apply_top"), gpu_force_update_safe_free_device);
-    std::unique_ptr<void, decltype(&gizmo_gpu_free_shared)> scratch(
-        gizmo_gpu_alloc_shared(((size_t)ntop + 1) * sizeof(int), "hmax_changed_top"), gizmo_gpu_free_shared);
-    auto *records = static_cast<const DomainHmaxPacked *>(device.get());
-    auto *cursor = static_cast<int *>(scratch.get());
-    if(!records || !cursor || !gizmo_gpu_copy_to_device_staged(device.get(), host, bytes)) {return false;}
+    if(!top_bounds_ensure_payload(bytes) || !top_bounds_ensure_changed((size_t)ntop + 1u)) {return false;}
+    auto *records = reinterpret_cast<const DomainHmaxPacked *>(g_top_bounds_dev);
+    int *cursor = g_top_bounds_changed_dev;
     int *changed = cursor + 1;
-    *cursor = 0;
+    if(!gizmo_gpu_copy_to_device_staged(g_top_bounds_dev, host, bytes)) {return false;}
+    const Kokkos::DefaultExecutionSpace exec;
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     try {
         if(!gpu_gravity_tree_nodes_current_at(ti)) {
+            Kokkos::deep_copy(exec, Kokkos::View<int, DevSp, Unm>(cursor), 0);
             const int claim = ++GlobFlag;
-            Kokkos::parallel_for("hmax_claim_top", count, KOKKOS_LAMBDA(int i) {
+            Kokkos::parallel_for("hmax_claim_top", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
                 int k = records[i].node - base;
                 if(k < 0 || k >= ntop) {return;}
                 if(tree.bitflags[k] & (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {k = tree.father[k] - base;}
@@ -2764,17 +3220,20 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
                     changed[Kokkos::atomic_fetch_add(cursor, 1)] = base + k;
                 }
             });
-            Kokkos::fence("hmax_claim_top");
+            Kokkos::deep_copy(exec,
+                Kokkos::View<int, PinSp, Unm>(g_top_bounds_cursor_pin),
+                Kokkos::View<const int, DevSp, Unm>(cursor));
+            exec.fence("hmax_claim_top");
             if(gizmo_gpu_check_last_error("hmax_claim_top", count)) {return false;}
-            const int drifted = *cursor;
+            const int drifted = *g_top_bounds_cursor_pin;
             if(drifted) {
                 if(gpu_device_node_list_bring_current(changed, drifted, base, gpu_gravity_tree_capacity(), ti)) {return false;}
                 mode_b_host_tree_sync_nodes_from_device(changed, drifted, nullptr);
             }
-            *cursor = 0;
         }
+        Kokkos::deep_copy(exec, Kokkos::View<int, DevSp, Unm>(cursor), 0);
         const int stamp = ++GlobFlag;
-        Kokkos::parallel_for("hmax_raise_top", count, KOKKOS_LAMBDA(int i) {
+        Kokkos::parallel_for("hmax_raise_top", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
             const auto &r = records[i];
             int k = r.node - base;
             if(k < 0 || k >= ntop) {return;}
@@ -2791,12 +3250,15 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
                 }
             }
         });
-        Kokkos::fence("hmax_raise_top");
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int, PinSp, Unm>(g_top_bounds_cursor_pin),
+            Kokkos::View<const int, DevSp, Unm>(cursor));
+        exec.fence("hmax_raise_top");
         if(gizmo_gpu_check_last_error("hmax_raise_top", count)) {return false;}
-        mode_b_host_tree_sync_nodes_from_device(changed, *cursor, nullptr);
+        if(*g_top_bounds_cursor_pin) {mode_b_host_tree_sync_nodes_from_device(changed, *g_top_bounds_cursor_pin, nullptr);}
         return true;
     } catch(...) {
-        try {Kokkos::fence("hmax_apply_top_recover");} catch(...) {}
+        try {exec.fence("hmax_apply_top_recover");} catch(...) {}
         return false;
     }
 }
@@ -2804,14 +3266,20 @@ bool gpu_hmax_apply_top_bounds(const DomainHmaxPacked *host, int count)
 bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
 {
     if(!count) {return true;}
+    struct HmaxUseGuard {
+        int &flag;
+        explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
+        ~HmaxUseGuard() { flag = 0; }
+    } use_guard(g_hmax_dev_in_use);
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase;
     const size_t bytes = (size_t)count * sizeof(NodeMotionBound);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_pack_top"), gpu_force_update_safe_free_device);
-    auto *records = static_cast<NodeMotionBound *>(device.get());
-    if(!records || !gizmo_gpu_copy_to_device_staged(records, host, bytes)) {return false;}
+    if(!top_bounds_ensure_payload(bytes)) {return false;}
+    auto *records = reinterpret_cast<NodeMotionBound *>(g_top_bounds_dev);
+    if(!gizmo_gpu_copy_to_device_staged(records, host, bytes)) {return false;}
+    const Kokkos::DefaultExecutionSpace exec;
     try {
-        Kokkos::parallel_for("motion_pack_top", count, KOKKOS_LAMBDA(int i) {
+        Kokkos::parallel_for("motion_pack_top", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
             auto &r = records[i];
             const int k = r.node - base;
             r.vmax = tree.vmax[k];
@@ -2826,27 +3294,34 @@ bool gpu_motion_pack_top_bounds(NodeMotionBound *host, int count)
         const bool copied = gizmo_gpu_copy_from_device_staged(host, records, bytes);
         return copied && !gizmo_gpu_check_last_error("motion_pack_top", count);
     } catch(...) {
-        try {Kokkos::fence("motion_pack_top_recover");} catch(...) {}
+        try {exec.fence("motion_pack_top_recover");} catch(...) {}
         return false;
     }
 }
 
 bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
 {
+    struct HmaxUseGuard {
+        int &flag;
+        explicit HmaxUseGuard(int &f) : flag(f) { flag = 1; }
+        ~HmaxUseGuard() { flag = 0; }
+    } use_guard(g_hmax_dev_in_use);
     const auto tree = *gpu_gravity_tree_soa();
     const int base = All.TreeNodeIndexBase, ntop = NTopnodes;
     const size_t bytes = (size_t)count * sizeof(NodeMotionBound);
-    DeviceBuffer device(gizmo_gpu_alloc_device(bytes, "motion_apply_top"), gpu_force_update_safe_free_device);
-    std::unique_ptr<void, decltype(&gizmo_gpu_free_shared)> scratch(
-        gizmo_gpu_alloc_shared(((size_t)ntop + 1) * sizeof(int), "motion_changed_top"), gizmo_gpu_free_shared);
-    const auto *records = static_cast<const NodeMotionBound *>(device.get());
-    auto *cursor = static_cast<int *>(scratch.get());
-    if(!records || !cursor || !gizmo_gpu_copy_to_device_staged(device.get(), host, bytes)) {return false;}
+    if(!top_bounds_ensure_payload(bytes) || !top_bounds_ensure_changed((size_t)ntop + 1u)) {return false;}
+    const auto *records = reinterpret_cast<const NodeMotionBound *>(g_top_bounds_dev);
+    int *cursor = g_top_bounds_changed_dev;
     int *changed = cursor + 1;
-    *cursor = 0;
+    if(!gizmo_gpu_copy_to_device_staged(g_top_bounds_dev, host, bytes)) {return false;}
+    const Kokkos::DefaultExecutionSpace exec;
+    using DevSp = GIZMO_KOKKOS_DEVICE_SPACE;
+    using PinSp = GIZMO_KOKKOS_PINNED_HOST_SPACE;
+    using Unm = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     const int stamp = ++GlobFlag;
     try {
-        Kokkos::parallel_for("motion_raise_top", count, KOKKOS_LAMBDA(int i) {
+        Kokkos::deep_copy(exec, Kokkos::View<int, DevSp, Unm>(cursor), 0);
+        Kokkos::parallel_for("motion_raise_top", Kokkos::RangePolicy<>(exec, 0, count), KOKKOS_LAMBDA(int i) {
             const auto &r = records[i];
             int k = r.node - base;
             if(k < 0 || k >= ntop) {return;}
@@ -2869,12 +3344,19 @@ bool gpu_motion_apply_top_bounds(const NodeMotionBound *host, int count)
                 grew_len = 0;
             }
         });
-        Kokkos::fence("motion_raise_top");
-        if(gizmo_gpu_check_last_error("motion_raise_top", count)) {return false;}
-        if(*cursor) {mode_b_host_tree_sync_nodes_from_device(changed, *cursor, nullptr);}
+        Kokkos::deep_copy(exec,
+            Kokkos::View<int, PinSp, Unm>(g_top_bounds_cursor_pin),
+            Kokkos::View<const int, DevSp, Unm>(cursor));
+        exec.fence("motion_raise_top");
+        if(gizmo_gpu_check_last_error("motion_raise_top", count)) {
+            top_bounds_trim_oversize_unfenced();
+            return false;
+        }
+        if(*g_top_bounds_cursor_pin) {mode_b_host_tree_sync_nodes_from_device(changed, *g_top_bounds_cursor_pin, nullptr);}
+        top_bounds_trim_oversize_unfenced();
         return true;
     } catch(...) {
-        try {Kokkos::fence("motion_apply_top_recover");} catch(...) {}
+        try {exec.fence("motion_apply_top_recover"); top_bounds_trim_oversize_unfenced();} catch(...) {}
         return false;
     }
 }

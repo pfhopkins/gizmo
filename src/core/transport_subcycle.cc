@@ -57,6 +57,7 @@ extern int  hydro_substep_dev_cache_unpack_ghosts_device(const int *, const char
 extern int  hydro_substep_dev_cache_flush_ghosts_to_host(struct gas_cell_data *, int, int);
 extern "C" void hydro_substep_zero_ghost_wakeup_gpu(int, int, int, int);
 extern "C" int  transport_subcycle_check_active_subseq_gpu(const int *, int, const int *, int, int *, int *);
+int transport_subcycle_check_kept_alive_gpu(const int *, int, int &);
 bool transport_subcycle_check_resident_active_subseq(const int *, int, const int *, int, int &, int &);
 extern "C" int  transport_subcycle_check_ghosts_eligible_gpu(int, int, int *);
 extern "C" int  transport_subcycle_prune_csr_gpu(int, int, int64_t, int *, int64_t *, int *, struct gpu_neighbor_list_t *, int *, int64_t *);
@@ -221,6 +222,18 @@ static struct {
     int row_count;
 } g_kept_host_rows = {};
 
+static struct {
+    const int *active_ids;
+    int active_count;
+    uint64_t layout;
+    long long step, identity, eligibility;
+    integertime time;
+    long tree, hmax;
+    const int *kept_d_active;
+    int kept_count;
+    bool all_gas_eligible;
+} g_kept_native_rows = {};
+
 /* Logical CSR offsets index pair caches. The optional row starts index the
  * unchanged canonical neighbor array. */
 static std::vector<int64_t> g_transport_pair_starts;
@@ -373,15 +386,27 @@ int transport_subcycle_keep_wanted(void)
 {
     const int wanted = transport_subcycle_keep_allowed();
     g_kept_host_rows = {};
+    g_kept_native_rows = {};
     StepActiveDeviceView active;
-    if(wanted && !step_borrow_active_device(active) && ActiveParticleList.data()) {
-        g_kept_host_rows.active = ActiveParticleList.data();
-        g_kept_host_rows.count = ActiveParticleList.size();
-        g_kept_host_rows.layout = particle_arena::layout_stamp().generation;
-        g_kept_host_rows.step = All.NumCurrentTiStep;
-        g_kept_host_rows.tree = force_treebuild_generation();
-        g_kept_host_rows.hmax = force_hmax_refresh_generation();
-        ghost_exchange_topology_stamp(&g_kept_host_rows.identity, &g_kept_host_rows.eligibility);
+    if(wanted) {
+        if(step_borrow_active_device(active)) {
+            g_kept_native_rows.active_ids = active.ids;
+            g_kept_native_rows.active_count = active.count;
+            g_kept_native_rows.layout = active.layout.generation;
+            g_kept_native_rows.step = active.step;
+            g_kept_native_rows.time = active.time;
+            g_kept_native_rows.tree = force_treebuild_generation();
+            g_kept_native_rows.hmax = force_hmax_refresh_generation();
+            ghost_exchange_topology_stamp(&g_kept_native_rows.identity, &g_kept_native_rows.eligibility);
+        } else if(ActiveParticleList.data()) {
+            g_kept_host_rows.active = ActiveParticleList.data();
+            g_kept_host_rows.count = ActiveParticleList.size();
+            g_kept_host_rows.layout = particle_arena::layout_stamp().generation;
+            g_kept_host_rows.step = All.NumCurrentTiStep;
+            g_kept_host_rows.tree = force_treebuild_generation();
+            g_kept_host_rows.hmax = force_hmax_refresh_generation();
+            ghost_exchange_topology_stamp(&g_kept_host_rows.identity, &g_kept_host_rows.eligibility);
+        }
     }
     return wanted;
 }
@@ -451,6 +476,13 @@ int transport_subcycle_keep_topology(void)
      * eligibility epoch. It can only remove gas rows. Empty selections are
      * still provable when the builder found no ineligible active gas. */
     const bool eligibility_proven = gizmo_sym_all_active_gas_eligible;
+    if(dev.num_active == gizmo_sym_num_active && (gizmo_sym_num_active == 0 || dev.d_active)) {
+        g_kept_native_rows.kept_d_active = dev.d_active;
+        g_kept_native_rows.kept_count = gizmo_sym_num_active;
+        g_kept_native_rows.all_gas_eligible = eligibility_proven;
+    } else {
+        g_kept_native_rows = {};
+    }
 #if defined(SINK_PARTICLES) || (defined(GRAIN_FLUID) && defined(GRAIN_BACKREACTION))
     if(eligibility_proven && gizmo_sym_num_active == 0) {
 #else
@@ -491,18 +523,48 @@ static int transport_subcycle_reuse_kept_topology(void)
     const auto &device_csr = gizmo_sym_neighbor_list_device;
     const bool native_active = ok && step_borrow_active_device(active);
     const auto host = g_kept_host_rows;
+    const auto native_kept = g_kept_native_rows;
     g_kept_host_rows = {};
+    g_kept_native_rows = {};
     const bool checked_host = ok && !native_active && host.active
         && host.active == ActiveParticleList.data() && host.count == ActiveParticleList.size()
         && host.step == All.NumCurrentTiStep && host.layout == particle_arena::layout_stamp().generation
         && host.identity == identity && host.eligibility == eligibility
         && host.tree == force_treebuild_generation() && host.hmax == force_hmax_refresh_generation()
         && host.rows == gizmo_sym_active_indices && host.row_count == gizmo_sym_num_active;
-    if(checked_host) {g_tsub_reuse_diag.no_scan++;}
-    const bool checked_resident = native_active
+    const bool native_stamp_matches = ok && native_active && native_kept.all_gas_eligible
+        && native_kept.active_ids == active.ids && native_kept.active_count == active.count
+        && native_kept.layout == active.layout.generation && native_kept.step == active.step
+        && native_kept.time == active.time && native_kept.identity == identity
+        && native_kept.eligibility == eligibility
+        && native_kept.tree == force_treebuild_generation() && native_kept.hmax == force_hmax_refresh_generation()
         && device_csr.num_active == gizmo_sym_num_active
-        && transport_subcycle_check_resident_active_subseq(active.ids, active.count, device_csr.d_active,
-                                                           gizmo_sym_num_active, ok, local_pruned);
+        && native_kept.kept_d_active == device_csr.d_active && native_kept.kept_count == gizmo_sym_num_active;
+#if defined(SINK_PARTICLES) || (defined(GRAIN_FLUID) && defined(GRAIN_BACKREACTION))
+    const bool checked_native_noscan = native_stamp_matches && gizmo_sym_num_active == 0;
+#else
+    const bool checked_native_noscan = native_stamp_matches;
+#endif
+    bool checked_native_alive = false;
+    if(native_stamp_matches && !checked_native_noscan && gizmo_sym_num_active > 0 && device_csr.d_active) {
+        int all_alive = 0;
+        const int alive_rc = transport_subcycle_check_kept_alive_gpu(
+            device_csr.d_active, gizmo_sym_num_active, all_alive);
+        if(alive_rc < 0) {
+            ok = 0;
+            checked_native_alive = true;
+        } else if(alive_rc > 0 && all_alive) {
+            ok = 1;
+            local_pruned = 0;
+            checked_native_alive = true;
+        }
+    }
+    if(checked_host || checked_native_noscan) {g_tsub_reuse_diag.no_scan++;}
+    const bool checked_resident = checked_native_noscan || checked_native_alive
+        || (ok && native_active
+            && device_csr.num_active == gizmo_sym_num_active
+            && transport_subcycle_check_resident_active_subseq(active.ids, active.count, device_csr.d_active,
+                                                               gizmo_sym_num_active, ok, local_pruned));
     if(ok && !checked_host && !checked_resident && !gizmo_controlled_stop_local_reason()) {
         /* Surviving active gas must be an exact subsequence of the kept rows. */
         step_materialize_active();
@@ -551,7 +613,7 @@ static int transport_subcycle_reuse_kept_topology(void)
             }
         }
     }
-    if(!checked_host) {g_tsub_reuse_diag.subseq += timediff(subseq_t0, my_second());}
+    if(!checked_host && !checked_native_noscan) {g_tsub_reuse_diag.subseq += timediff(subseq_t0, my_second());}
     if(!ok && !rejected) {rejected |= 1u << TSUB_REJECT_ACTIVE;}
     if(gizmo_controlled_stop_local_reason()) {rejected |= 1u << TSUB_REJECT_SETUP_STOP;}
     int restored = 0;
