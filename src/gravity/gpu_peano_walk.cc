@@ -56,6 +56,10 @@ static uint64_t             g_domain_task_epoch        = 1;
 static uint64_t             g_topnodes_uploaded_epoch  = 0;
 static uint64_t             g_domain_idx_uploaded_epoch = 0;
 static uint64_t             g_domain_task_uploaded_epoch = 0;
+static uint64_t             g_domain_idx_upload_seq_next = 0;
+static uint64_t             g_domain_task_upload_seq_next = 0;
+static uint64_t             g_domain_idx_uploaded_seq    = 0;
+static uint64_t             g_domain_task_uploaded_seq   = 0;
 static int                  g_topnodes_uploaded_n      = -1;
 static int                  g_domain_idx_uploaded_n    = -1;
 static int                  g_domain_task_uploaded_n   = -1;
@@ -66,8 +70,8 @@ static const void          *g_domain_task_uploaded_src = NULL;
 static void peano_invalidate_uploaded(void)
 {
     g_topnodes_uploaded_epoch    = 0; g_topnodes_uploaded_n    = -1; g_topnodes_uploaded_src    = NULL;
-    g_domain_idx_uploaded_epoch  = 0; g_domain_idx_uploaded_n  = -1; g_domain_idx_uploaded_src  = NULL;
-    g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
+    g_domain_idx_uploaded_epoch  = 0; g_domain_idx_uploaded_seq  = 0; g_domain_idx_uploaded_n  = -1; g_domain_idx_uploaded_src  = NULL;
+    g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_seq = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
 }
 
 static void peano_free_buf(void *ptr, int is_hbm)
@@ -184,7 +188,7 @@ static int peano_walk_acquire(bool allow_padding)
     if(grow_di) {
         peano_free_buf(g_domain_idx_dev, g_domain_idx_hbm);
         g_domain_idx_dev = NULL; g_domain_idx_hbm = 0; g_domain_idx_cap = 0;
-        g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;
+        g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_seq = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
         g_domain_idx_dev = (int *) peano_alloc_mirror(NTopleaves, sizeof(int), "treescratch_build_domainidx",
                                                             want_hbm, &g_domain_idx_hbm, &g_domain_idx_cap, allow_padding);
@@ -198,7 +202,7 @@ static int peano_walk_acquire(bool allow_padding)
     if(grow_dt) {
         peano_free_buf(g_domain_task_dev, g_domain_task_hbm);
         g_domain_task_dev = NULL; g_domain_task_hbm = 0; g_domain_task_cap = 0;
-        g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
+        g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_seq = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;
         long bytes = (long)NTopleaves * (long)sizeof(int);
         g_domain_task_dev = (int *) peano_alloc_mirror(NTopleaves, sizeof(int), "treescratch_build_domaintask",
                                                             want_hbm, &g_domain_task_hbm, &g_domain_task_cap, allow_padding);
@@ -248,12 +252,24 @@ static int peano_walk_acquire(bool allow_padding)
     }
     if(upload_err) {
         if(need_tn) {g_topnodes_uploaded_epoch = 0; g_topnodes_uploaded_n = -1; g_topnodes_uploaded_src = NULL;}
-        if(need_di) {g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;}
-        if(need_dt) {g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;}
+        if(need_di) {g_domain_idx_uploaded_epoch = 0; g_domain_idx_uploaded_seq = 0; g_domain_idx_uploaded_n = -1; g_domain_idx_uploaded_src = NULL;}
+        if(need_dt) {g_domain_task_uploaded_epoch = 0; g_domain_task_uploaded_seq = 0; g_domain_task_uploaded_n = -1; g_domain_task_uploaded_src = NULL;}
     } else {
         if(need_tn) {g_topnodes_uploaded_epoch = g_topnodes_epoch; g_topnodes_uploaded_n = NTopnodes; g_topnodes_uploaded_src = (const void *)TopNodes;}
-        if(need_di) {g_domain_idx_uploaded_epoch = g_domain_idx_epoch; g_domain_idx_uploaded_n = NTopleaves; g_domain_idx_uploaded_src = (const void *)DomainNodeIndex;}
-        if(need_dt) {g_domain_task_uploaded_epoch = g_domain_task_epoch; g_domain_task_uploaded_n = NTopleaves; g_domain_task_uploaded_src = (const void *)DomainTask;}
+        if(need_di) {
+            g_domain_idx_uploaded_epoch = g_domain_idx_epoch;
+            g_domain_idx_uploaded_seq = ++g_domain_idx_upload_seq_next;
+            if(g_domain_idx_uploaded_seq == 0) {g_domain_idx_uploaded_seq = ++g_domain_idx_upload_seq_next;}
+            g_domain_idx_uploaded_n = NTopleaves;
+            g_domain_idx_uploaded_src = (const void *)DomainNodeIndex;
+        }
+        if(need_dt) {
+            g_domain_task_uploaded_epoch = g_domain_task_epoch;
+            g_domain_task_uploaded_seq = ++g_domain_task_upload_seq_next;
+            if(g_domain_task_uploaded_seq == 0) {g_domain_task_uploaded_seq = ++g_domain_task_upload_seq_next;}
+            g_domain_task_uploaded_n = NTopleaves;
+            g_domain_task_uploaded_src = (const void *)DomainTask;
+        }
     }
     return upload_err;
 }
@@ -340,6 +356,30 @@ extern "C" const int *gpu_peano_walk_domain_node_index(void)
 extern "C" const int *gpu_peano_walk_domain_task(void)
 {
     return g_domain_task_dev;
+}
+
+extern "C" int gpu_peano_walk_domain_node_index_current(uint64_t *upload_seq_out)
+{
+    if(upload_seq_out) {*upload_seq_out = 0;}
+    if(NTopleaves <= 0 || !DomainNodeIndex || !g_domain_idx_dev) {return 0;}
+    if(g_domain_idx_cap < NTopleaves) {return 0;}
+    if(g_domain_idx_uploaded_epoch == 0 || g_domain_idx_uploaded_epoch != g_domain_idx_epoch) {return 0;}
+    if(g_domain_idx_uploaded_seq == 0) {return 0;}
+    if(g_domain_idx_uploaded_n != NTopleaves || g_domain_idx_uploaded_src != (const void *)DomainNodeIndex) {return 0;}
+    if(upload_seq_out) {*upload_seq_out = g_domain_idx_uploaded_seq;}
+    return 1;
+}
+
+extern "C" int gpu_peano_walk_domain_task_current(uint64_t *upload_seq_out)
+{
+    if(upload_seq_out) {*upload_seq_out = 0;}
+    if(NTopleaves <= 0 || !DomainTask || !g_domain_task_dev) {return 0;}
+    if(g_domain_task_cap < NTopleaves) {return 0;}
+    if(g_domain_task_uploaded_epoch == 0 || g_domain_task_uploaded_epoch != g_domain_task_epoch) {return 0;}
+    if(g_domain_task_uploaded_seq == 0) {return 0;}
+    if(g_domain_task_uploaded_n != NTopleaves || g_domain_task_uploaded_src != (const void *)DomainTask) {return 0;}
+    if(upload_seq_out) {*upload_seq_out = g_domain_task_uploaded_seq;}
+    return 1;
 }
 
 

@@ -62,6 +62,17 @@ const struct topnode_data *gpu_peano_walk_topnodes(void);
 const int                 *gpu_peano_walk_domain_node_index(void);
 const int                 *gpu_peano_walk_domain_task(void);
 
+/* Pure read-only currency checks for the already-uploaded DomainNodeIndex / DomainTask
+ * device mirrors (live device ptr, live host src ptr identity, capacity >= NTopleaves,
+ * uploaded length == NTopleaves, nonzero uploaded epoch == current host-mutation epoch).
+ * Assumes host arrays are live (not called mid-teardown). Zero allocation, upload, fence,
+ * or state mutation. Returns 1 if current (writing the strictly monotonic upload sequence
+ * ID of the live uploaded mirror to *upload_seq_out when non-null, distinguishing every
+ * replacement upload even at the same device address/length/host epoch), 0 otherwise
+ * (*upload_seq_out = 0). */
+int gpu_peano_walk_domain_node_index_current(uint64_t *upload_seq_out);
+int gpu_peano_walk_domain_task_current(uint64_t *upload_seq_out);
+
 #ifdef __cplusplus
 }
 #endif

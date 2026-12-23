@@ -745,6 +745,30 @@ int  gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLe
  * Zero widening refresh, map construction, allocation, fence, MPI, or diagnostic mutation.
  * Returns 0 on ready (at NTask == 1, *map is left zeroed), 1 on optional refusal with zeroed outputs. */
 int  gx_device_fused_walk_peek_current(struct GxDeviceTreeView *tree, struct GxTopLeafMapView *map);
+
+/* Independent capability failure bits reported by gx_device_fused_walk_peek_oneway(). */
+enum GxFusedWalkPeekFailBit : unsigned int {
+    GX_WALK_PEEK_FAIL_VIEW_OR_ROOT     = 1u << 0, /* missing/short tree mirror, root, or num_local <= 0 */
+    GX_WALK_PEEK_FAIL_NODES_NOT_STRICT = 1u << 1, /* !gpu_gravity_tree_nodes_current_at(All.Ti_Current) */
+    GX_WALK_PEEK_FAIL_ONEWAY_UNSAFE    = 1u << 2, /* !gpu_gravity_tree_oneway_safe_at(All.Ti_Current) or missing node_ti/node_vmax */
+    GX_WALK_PEEK_FAIL_DRIFT_TABLES     = 1u << 3, /* cached g_walk_drift_tables not live/current for widening */
+    GX_WALK_PEEK_FAIL_TOP_LEAF_MAP     = 1u << 4  /* NTask > 1 map missing/stale or Peano domain mirrors not current */
+};
+
+/* Pure read-only readiness peek for one-way DensitySpec geometry (strict-current OR widened one-way).
+ * Evaluates view/root, strict node currency, one-way safety (gpu_gravity_tree_oneway_safe_at +
+ * node_ti/node_vmax), cached g_walk_drift_tables currency, and (when NTask > 1) top-leaf map +
+ * uploaded Peano DomainNodeIndex/DomainTask mirror currency independently without short-circuiting.
+ * Zero widening refresh, dirty repair, node sweep, map construction, touched-set epoch open,
+ * allocation, fence, MPI, or diagnostic mutation.
+ * Returns 0 on ready (strict-current OR widened one-way with cached drift tables; sets
+ * tree->drift_tables_ok=1 and tree->drift_tables only when widening is required and provably valid;
+ * leaves *map zeroed at NTask == 1), 1 on refusal with zeroed outputs (incl. local_particle_slots=0).
+ * When reason_bits_out is non-null, writes all observed GxFusedWalkPeekFailBit flags even on return 0
+ * (callers MUST branch on the return code, not reason_bits != 0: a widened one-way hit reports
+ * GX_WALK_PEEK_FAIL_NODES_NOT_STRICT, and a strict-current hit may report ONEWAY_UNSAFE/DRIFT_TABLES). */
+int  gx_device_fused_walk_peek_oneway(struct GxDeviceTreeView *tree, struct GxTopLeafMapView *map,
+                                      unsigned int *reason_bits_out);
 /* Every rank gives the map up for the rest of this tree's life (a refusal anywhere, or a malformed map). */
 void gx_top_leaf_map_discard_for_tree(void);
 void gx_top_leaf_map_tree_rebuilt(void);   /* a build began: the map no longer describes the tree */

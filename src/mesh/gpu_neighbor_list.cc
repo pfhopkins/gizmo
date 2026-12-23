@@ -12665,6 +12665,7 @@ static int  gx_top_leaf_map_cap   = 0;   /* entries allocated */
 static int  gx_top_leaf_map_span  = 0;   /* entries describing the current tree */
 static int  gx_top_leaf_map_built = 0;   /* describes the current tree */
 static long gx_top_leaf_map_tree_gen = -1; /* treebuild generation that built gx_top_leaf_map */
+static uint64_t gx_top_leaf_map_dni_seq = 0; /* monotonic DomainNodeIndex upload seq consumed by gx_top_leaf_map */
 static int  gx_top_leaf_map_given_up = 0;   /* refused or discarded for the current tree */
 
 void gx_top_leaf_map_release(void)
@@ -12672,12 +12673,14 @@ void gx_top_leaf_map_release(void)
     if(gx_top_leaf_map) {Kokkos::fence("gx_top_leaf_map_release"); gizmo_gpu_free_device_unfenced(gx_top_leaf_map);}
     gx_top_leaf_map = NULL; gx_top_leaf_map_cap = 0; gx_top_leaf_map_span = 0; gx_top_leaf_map_built = 0;
     gx_top_leaf_map_tree_gen = -1;
+    gx_top_leaf_map_dni_seq = 0;
 }
 
 void gx_top_leaf_map_tree_rebuilt(void)
 {
     gx_top_leaf_map_built = 0;
     gx_top_leaf_map_tree_gen = -1;
+    gx_top_leaf_map_dni_seq = 0;
     gx_top_leaf_map_given_up = 0;
 }
 
@@ -12704,6 +12707,8 @@ int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLea
     const int n_leaves = NTopleaves;
     if(!dni || !dtask || n_leaves <= 0) {return GX_TOP_LEAF_MAP_MALFORMED;}
     if(!gx_top_leaf_map_built) {
+        uint64_t dni_seq = 0;
+        (void)gpu_peano_walk_domain_node_index_current(&dni_seq);
         const int node_base = tree->node_base, ntask = NTask;
         const unsigned int *flags = tree->node_bitflags;
         /* The top-tree skeleton occupies the first NTopnodes local slots, before
@@ -12741,10 +12746,13 @@ int gx_top_leaf_map_acquire(const struct GxDeviceTreeView *tree, struct GxTopLea
             gizmo_gpu_free_device_unfenced(gx_top_leaf_map);
             gx_top_leaf_map = nullptr;
             gx_top_leaf_map_cap = gx_top_leaf_map_span = 0;
+            gx_top_leaf_map_tree_gen = -1;
+            gx_top_leaf_map_dni_seq = 0;
             return GX_TOP_LEAF_MAP_MALFORMED;
         }
         gx_top_leaf_map_built = 1;
         gx_top_leaf_map_tree_gen = force_treebuild_generation();
+        gx_top_leaf_map_dni_seq = dni_seq;
     }
     out->leaf_of_node = gx_top_leaf_map; out->span = gx_top_leaf_map_span;
     out->domain_task = dtask; out->domain_node_index = dni; out->n_topleaves = n_leaves;
@@ -12780,6 +12788,95 @@ int gx_device_fused_walk_peek_current(struct GxDeviceTreeView *tree, struct GxTo
         map->n_topleaves = n_leaves;
     }
     *tree = tview;
+    return 0;
+}
+
+int gx_device_fused_walk_peek_oneway(struct GxDeviceTreeView *tree, struct GxTopLeafMapView *map,
+                                     unsigned int *reason_bits_out)
+{
+    if(tree) {*tree = GxDeviceTreeView{}; tree->local_particle_slots = 0;}
+    if(map)  {*map  = GxTopLeafMapView{};}
+    if(reason_bits_out) {*reason_bits_out = 0u;}
+
+    unsigned int reasons = 0u;
+
+    /* 1. Pure device tree view and root check (no widening refresh). */
+    const int num_local = ghost_get_num_local();
+    struct GxDeviceTreeView tview{};
+    const bool view_ok = (num_local > 0)
+        && (gx_device_tree_view_build_impl(&tview, num_local, nullptr, /*widen_on_open=*/false) == 0)
+        && (Numnodestree > 0) && (tview.node_base < tview.pseudo_start);
+    if(!view_ok) {reasons |= GX_WALK_PEEK_FAIL_VIEW_OR_ROOT;}
+
+    /* 2. Strict node currency vs guarded one-way widening safety (independent bits). */
+    const integertime ti = All.Ti_Current;
+    const bool strict_ok = (gpu_gravity_tree_nodes_current_at(ti) != 0);
+    if(!strict_ok) {reasons |= GX_WALK_PEEK_FAIL_NODES_NOT_STRICT;}
+
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const bool oneway_ok = (gpu_gravity_tree_oneway_safe_at(ti) != 0)
+        && soa && soa->node_ti && soa->vmax;
+    if(!oneway_ok) {reasons |= GX_WALK_PEEK_FAIL_ONEWAY_UNSAFE;}
+
+    /* 3. Already-published cached g_walk_drift_tables currency check (zero refresh/alloc). */
+    const int want_comoving = All.ComovingIntegrationOn ? 1 : 0;
+    bool drift_tables_ready = (g_walk_drift_tables_ok != 0)
+        && (g_walk_drift_tables.comoving == want_comoving)
+        && (g_walk_drift_tables.timebase_interval == All.Timebase_interval);
+    if(drift_tables_ready) {
+        if(want_comoving) {
+            drift_tables_ready = (g_walk_drift_storage != NULL)
+                && (g_walk_drift_tables.drift == g_walk_drift_storage)
+                && (g_walk_drift_tables.gravkick == g_walk_drift_storage + DRIFT_TABLE_LENGTH)
+                && (g_walk_drift_tables.logTimeBegin == DriftTable_logTimeBegin)
+                && (g_walk_drift_tables.logTimeMax == DriftTable_logTimeMax);
+        } else {
+            drift_tables_ready = (g_walk_drift_tables.drift == NULL)
+                && (g_walk_drift_tables.gravkick == NULL);
+        }
+    }
+    if(!drift_tables_ready) {reasons |= GX_WALK_PEEK_FAIL_DRIFT_TABLES;}
+
+    /* 4. Independent top-leaf map + uploaded Peano DomainNodeIndex/DomainTask currency check. */
+    struct GxTopLeafMapView mview{};
+    bool map_ok = true;
+    if(NTask > 1) {
+        uint64_t cur_dni_seq = 0, cur_dtask_seq = 0;
+        const bool dni_cur = (gpu_peano_walk_domain_node_index_current(&cur_dni_seq) != 0);
+        const bool dtask_cur = (gpu_peano_walk_domain_task_current(&cur_dtask_seq) != 0);
+        const int *dni = gpu_peano_walk_domain_node_index();
+        const int *dtask = gpu_peano_walk_domain_task();
+        const int n_leaves = NTopleaves;
+        const int span = NTopnodes;
+        const int cap_bound = view_ok ? tview.node_capacity : gpu_gravity_tree_capacity();
+        map_ok = !gx_top_leaf_map_given_up && gx_top_leaf_map_built && (gx_top_leaf_map != NULL)
+            && (gx_top_leaf_map_tree_gen == force_treebuild_generation())
+            && dni_cur && dtask_cur
+            && (cur_dni_seq != 0) && (gx_top_leaf_map_dni_seq == cur_dni_seq)
+            && (cur_dtask_seq != 0)
+            && (dni != NULL) && (dtask != NULL)
+            && (n_leaves > 0) && (span >= n_leaves) && (span <= cap_bound)
+            && (gx_top_leaf_map_span == span) && (gx_top_leaf_map_cap >= span);
+        if(!map_ok) {
+            reasons |= GX_WALK_PEEK_FAIL_TOP_LEAF_MAP;
+        } else {
+            mview.leaf_of_node = gx_top_leaf_map;
+            mview.span = gx_top_leaf_map_span;
+            mview.domain_task = dtask;
+            mview.domain_node_index = dni;
+            mview.n_topleaves = n_leaves;
+        }
+    }
+
+    if(reason_bits_out) {*reason_bits_out = reasons;}
+    if(!tree || !map || !view_ok || !map_ok) {return 1;}
+    if(!strict_ok) {
+        if(!oneway_ok || !drift_tables_ready) {return 1;}
+        tview.drift_tables_ok = 1;
+        tview.drift_tables = g_walk_drift_tables;
+    }
+    *tree = tview;
+    if(NTask > 1) {*map = mview;}
     return 0;
 }
 
