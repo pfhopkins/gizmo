@@ -225,6 +225,7 @@ static int precompute_ensure_(int N)
 static void precompute_fill_(int N)
 {
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_STELLAR), "gpu_moment_refresh_precompute");
     precomputed_t& pre = pre_persist_;
     /* Single OpenMP host pass: compute gated physics via the shared SSOT helper and
      * write/zero each particle's slice in one pass (avoids a separate serial memset pass

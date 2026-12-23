@@ -1576,6 +1576,16 @@ void reduce_host_lease_sites()
 }
 #endif
 
+void wait_host_ready(FieldMask mask, const char *site)
+{
+    (void)site;
+    const FieldMask expanded = expand(mask);
+    for_groups(expanded, [](const GroupState &state) {
+        require(!state.device_writer, "host readiness wait with an active device writer");
+    });
+    if(Kokkos::is_initialized()) {wait_for_groups(expanded, false);}
+}
+
 void layout_drain(const char *site)
 {
     (void)site;

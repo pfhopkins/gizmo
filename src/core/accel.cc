@@ -8,6 +8,7 @@
 #include "../core/proto.h"
 #include "../hydro/hydro_corridor.h" /* gizmo_hydro_corridor_mg_step */
 #include "../mesh/source_reach_map.h" /* source_reach_map_build_if_due: post-hmax build for both Mode A and Mode B hydro */
+#include "../system/gpu_particles_arena.h" /* particle_arena::wait_host_ready */
 
 /*! \file accel.c
  *  \brief driver routines to carry out force computation
@@ -282,6 +283,7 @@ void compute_additional_forces_for_all_particles(void)
 void compute_stellar_feedback(void)
 {
     cpu_charge(CPU_MISC, measure_time());
+    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_STELLAR), "compute_stellar_feedback");
 #ifdef GALSF_LIMIT_FBTIMESTEPS_FROM_BELOW
     if(All.Dt_Since_LastFBCalc_Gyr > All.Dt_Min_Between_FBCalc_Gyr) {All.Dt_Since_LastFBCalc_Gyr = 0;}
     All.Dt_Since_LastFBCalc_Gyr += All.TimeStep / All.cf_hubble_a * UNIT_TIME_IN_GYR; // augment by timestep

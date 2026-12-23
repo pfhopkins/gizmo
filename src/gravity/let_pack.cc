@@ -10086,6 +10086,7 @@ static let_exchange_status_t let_run_exchange_impl(long long *foreign_needed_out
 
 extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out, int native_eligible)
 {
+    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_STELLAR), "let_run_exchange");
     const bool refreshed = gpu_particles_arena_take_let_moment_refresh();
     return let_run_exchange_impl(foreign_needed_out, native_eligible, LetWindowAttempt::Preferred, refreshed);
 }

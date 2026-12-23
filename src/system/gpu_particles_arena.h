@@ -365,6 +365,9 @@ DevicePhase device_begin(FieldMask reads, FieldMask writes, const char *site);
 void device_end(DevicePhase &phase);
 bool host_acquire(FieldGroup group, Slots slots, Side index_side,
                   Access access, HostUse use, const char *site, HostFields &out);
+// Readiness-only host wait for pending async device writers on the given field group(s).
+// Fast no-op when already retired; polls/synchronizes the recorded event without forcing an unconditional fence.
+void wait_host_ready(FieldMask mask, const char *site);
 void layout_drain(const char *site);
 void layout_changed(const char *site);
 

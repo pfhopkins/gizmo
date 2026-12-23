@@ -1282,6 +1282,7 @@ static void force_toptree_skel_cache_release(void)
 
 int force_treebuild_single(int npart, struct unbind_data *mp)
 {
+    particle_arena::wait_host_ready(particle_arena::fields(particle_arena::FG_STELLAR), "force_treebuild_single");
     int i, j, k, subnode = 0, shift, parent, numnodes, rep, nfree, th, nn, no;
     struct NODE *nfreep;
     MyFloat lenhalf;
