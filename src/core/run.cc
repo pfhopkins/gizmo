@@ -197,17 +197,11 @@ static void run_one_diff_replay_step(void)
 {
     find_timesteps();
     do_first_halfstep_kick();
-    gpu_step_sidx_raise_motion(ActiveParticleList.data(), (int)ActiveParticleList.size());
-    gravity_note_radius_growth_rates(ActiveParticleList.data(), (int)ActiveParticleList.size());
-    gravity_flush_pending_motion_bounds();
-    find_next_sync_point_and_drift();
+    find_next_sync_point_and_drift(); /* no motion bounds: the tree is that of another state, and is rebuilt below */
     gpu_step_sidx_invalidate();
     gizmo_full_drift_to(All.Ti_Current);
-    if(NTask > 1)
-    {
-        domain_Decomposition(0, 0, 0, 0);
-        DomainReconstructFlag = 0;
-    }
+    domain_Decomposition(0, 0, 0, 0); /* on one task too: it wraps the box and follows the domain extent */
+    DomainReconstructFlag = 0;
     TreeReconstructFlag = 1;
     gravity_clear_pending_motion_bounds();
     compute_grav_accelerations();

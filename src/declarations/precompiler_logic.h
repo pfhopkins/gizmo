@@ -2629,6 +2629,10 @@
     || (SLOPE_LIMITER_TOLERANCE == 0) || (defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION != 5) && (HYDRO_FIX_MESH_MOTION != 7))
 #error "HYDRO_DIFFERENTIABLE has no adjoint of analytic gravity, an imposed adiabat, target-mesh generation, reflecting walls, SLOPE_LIMITER_TOLERANCE=0, or mesh motions other than 5 and 7"
 #endif
+#if defined(GAMMA_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_TRUELOVE_PRESSURE) || defined(TRUELOVE_CRITERION_PRESSURE) || defined(FORCE_ENTROPIC_EOS_BELOW) \
+    || defined(FREEZE_HYDRO) || defined(BOX_BND_PARTICLES) || defined(MHD_BATTERY_MECHANISMS) || defined(COOL_DISK_BETA) || defined(CBE_INTEGRATOR) || defined(DM_HEATING)
+#error "HYDRO_DIFFERENTIABLE has no adjoint of modified equations of state, FREEZE_HYDRO, BOX_BND_PARTICLES, MHD_BATTERY_MECHANISMS, COOL_DISK_BETA, CBE_INTEGRATOR or DM_HEATING"
+#endif
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(KETJU_REGULARIZATION)
 #error "HYDRO_DIFFERENTIABLE is incompatible with SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM and KETJU_REGULARIZATION"
 #endif

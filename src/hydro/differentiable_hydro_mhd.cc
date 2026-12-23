@@ -259,6 +259,12 @@ static void restore_checkpoint(const DiffCheckpoint &ckpt, bool rebuild_tree)
     set_cosmo_factors_for_current_time();
 
     const int n_ckpt = static_cast<int>(ckpt.gas.size());
+    if(n_ckpt > All.MaxPart || n_ckpt > All.MaxPartGas)
+    {
+        printf("HYDRO_DIFFERENTIABLE: task %d has room for %d gas cells, a checkpoint holds %d (raise PartAllocFactor)\n", ThisTask, DMIN(All.MaxPart, All.MaxPartGas), n_ckpt); fflush(stdout);
+        endrun(88407);
+        return;
+    }
     if(n_ckpt != N_gas)
     {
         /* Restore exact per-rank particle count if domain decomposition changed local N_gas */
@@ -296,9 +302,7 @@ static void restore_checkpoint(const DiffCheckpoint &ckpt, bool rebuild_tree)
         P[i].Ti_begstep = r.ti_begstep;
         P[i].dt_step = r.dt_step;
         P[i].wakeup = 0;
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(MAGNETIC) || defined(COSMIC_RAY_FLUID)
         CellP[i].Mass = r.mass;
-#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         CellP[i].MassTrue = r.mass_true;
         CellP[i].DtMass = r.dt_mass;
@@ -596,7 +600,7 @@ static bool seed_final_adjoints(std::vector<DiffAdjointParticle> &adj)
                 else
                 {
                     n_seed_ll = static_cast<long long>(h5_dataset_size(ds_id));
-                    if(n_seed_ll < 0) {n_seed_ll = 0; ok = 0;}
+                    if(n_seed_ll < 0 || n_seed_ll > INT_MAX / 3) {n_seed_ll = 0; ok = 0;}
                     ids.resize(static_cast<size_t>(n_seed_ll));
                     if(H5Dread(ds_id, H5T_NATIVE_ULLONG, H5S_ALL, H5S_ALL, H5P_DEFAULT, ids.data()) < 0) {ok = 0;}
                     H5Dclose(ds_id);
@@ -786,6 +790,7 @@ static void write_adjoint_gradients_hdf5(const std::vector<DiffAdjointParticle> 
     if(f < 0)
     {
         printf("HYDRO_DIFFERENTIABLE: failed to create DiffAdjointGradFile '%s'\n", out_path);
+        endrun(88408);
         return;
     }
     hid_t grp = H5Gcreate2(f, "/PartType0", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
@@ -817,6 +822,19 @@ static void write_adjoint_gradients_hdf5(const std::vector<DiffAdjointParticle> 
  * Reverse Pass Core: Exact Kokkos Adjoints on GIZMO's Live P[], CellP[], and
  * gizmo_hydro_corridor_external_csr()
  * ============================================================================ */
+
+#if defined(MAGNETIC) && defined(DIVBCLEANING_DEDNER)
+/* The Phi kick where |Phi| is far above the wave speed times |B| (kick_functions.h): DtPhi may only reduce |Phi|, and
+   Phi1 = Phi0 exp(-|tau DtPhi| / |Phi0|). Returns Phi1 with its derivatives; clamped: DtPhi was set to zero. */
+struct DiffPhiDampedKick {double phi1, d_phi0, d_dtphi; bool clamped;};
+static DiffPhiDampedKick diff_phi_damped_kick(double phi0, double dtphi, double tau)
+{
+    const double dt_eff = (phi0 > 0.0) ? DMIN(dtphi, 0.0) : DMAX(dtphi, 0.0);
+    if(phi0 == 0.0 || dt_eff == 0.0) {return {phi0, 1.0, 0.0, dt_eff != dtphi};}
+    const double q = fabs(tau * dt_eff) / fabs(phi0), e = exp(-q);
+    return {phi0 * e, (1.0 + q) * e, tau * e, false};
+}
+#endif
 
 /* Argument bundle for execute_corridor_adjoint_kernels (avoids #ifdef inside parameter lists) */
 struct DiffCorridorAdjointArgs {
@@ -3058,6 +3076,7 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
          *   Phi_new = Phi1 * exp(-tau * t_damp) */
         dt_phi_n1_b[i] = a.dt_phi_bar;
         double phi_after_add = CellP[i].Phi;
+        const DiffPhiDampedKick damped = diff_phi_damped_kick(CellP[i].Phi, CellP[i].DtPhi, tau);
         int phi_k_branch = 0; /* 0=skip, 1=linear add, 2=exp damp, 3=zero */
         if(CellP[i].Density > 0.0)
         {
@@ -3071,7 +3090,7 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
             if(!isnan(CellP[i].DtPhi) && phi_abs > 0.0 && vb_abs > 0.0)
             {
                 if(phi_abs > 10000.0 * vb_abs) {phi_after_add = 0.0; phi_k_branch = 3;}
-                else if(phi_abs > 10.0 * vb_abs) {phi_k_branch = 2;}
+                else if(phi_abs > 10.0 * vb_abs) {phi_after_add = damped.phi1; phi_k_branch = 2;}
                 else {phi_after_add = CellP[i].Phi + tau * CellP[i].DtPhi; phi_k_branch = 1;}
             }
         }
@@ -3093,10 +3112,16 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
             phi_mid_b[i]   += phi1_b;
             dt_phi_n1_b[i] += tau * phi1_b;
         }
+        else if(phi_k_branch == 2)
+        {
+            phi_mid_b[i] += damped.d_phi0 * phi1_b;
+            if(damped.clamped) {dt_phi_n1_b[i] = 0.0;} else {dt_phi_n1_b[i] += damped.d_dtphi * phi1_b;}
+        }
         else if(phi_k_branch == 0)
         {
             phi_mid_b[i] += phi1_b;
         }
+        else {dt_phi_n1_b[i] = 0.0;}
 #endif
 #endif
     }
@@ -3332,6 +3357,7 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
         if(phim_b_i != 0.0)
         {
             double phi1_open = r.phi;
+            const DiffPhiDampedKick damped = diff_phi_damped_kick(r.phi, r.dt_phi, tau);
             int open_branch = 0; /* 0=skip add, 1=linear add, 2=exp damp, 3=zero */
             if(r.density > 0.0)
             {
@@ -3347,7 +3373,7 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
                 if(!isnan(r.dt_phi) && phi_abs > 0.0 && vb_abs > 0.0)
                 {
                     if(phi_abs > 10000.0 * vb_abs) {phi1_open = 0.0; open_branch = 3;}
-                    else if(phi_abs > 10.0 * vb_abs) {open_branch = 2;}
+                    else if(phi_abs > 10.0 * vb_abs) {phi1_open = damped.phi1; open_branch = 2;}
                     else {phi1_open = r.phi + tau * r.dt_phi; open_branch = 1;}
                 }
             }
@@ -3365,6 +3391,11 @@ static void execute_full_step_adjoint(const nlr_external_csr *csr)
             {
                 out.phi_bar    += phim_b_i * ef;
                 out.dt_phi_bar += tau * phim_b_i * ef;
+            }
+            else if(open_branch == 2)
+            {
+                out.phi_bar += damped.d_phi0 * phim_b_i * ef;
+                if(damped.clamped) {out.dt_phi_bar = 0.0;} else {out.dt_phi_bar += damped.d_dtphi * phim_b_i * ef;}
             }
             else if(open_branch == 0)
             {
@@ -3555,6 +3586,7 @@ void gizmo_diff_init_and_capture_ic(void)
     {
         if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: ComovingIntegrationOn != 0 is unsupported.\n");}
         endrun(88401);
+        return;
     }
     long long not_gas = NumPart - N_gas;
     MPI_Allreduce(MPI_IN_PLACE, &not_gas, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -3562,11 +3594,13 @@ void gizmo_diff_init_and_capture_ic(void)
     {
         if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: the run has %lld particles that are not gas; the checkpoints hold gas only.\n", not_gas);}
         endrun(88404);
+        return;
     }
     if(static_cast<double>(All.TotN_gas) * sizeof(DiffAdjointParticle) > static_cast<double>(INT_MAX))
     {
         if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: %lld gas cells; at most %lld are possible (every task holds the adjoints of all cells).\n", (long long)All.TotN_gas, (long long)(INT_MAX / sizeof(DiffAdjointParticle)));}
         endrun(88406);
+        return;
     }
     DiffInitialized = true;
     DiffReplaying = false;
@@ -3670,6 +3704,8 @@ void gizmo_diff_corridor_adjoint_hook(void)
     {
         if(ThisTask == 0) {printf("FATAL: HYDRO_DIFFERENTIABLE corridor adjoint requires published corridor_csr.\n");}
         endrun(88402);
+        DiffCorridorAdjointMode = 0;
+        return;
     }
     if(DiffCorridorAdjointMode == 1)
     {
