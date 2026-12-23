@@ -276,7 +276,8 @@ struct LETNodeWire {
     int     _pad1;         /* explicit tail pad: keeps an array of these records 8-byte aligned */
 #ifdef LET_FOREIGN_LEAF_IDS
     MyIDType leaf_id;      /* source particle ID for a real leaf, 0 otherwise: the key into the Hermite
-                            * passes' owner-side source table (HermiteGhostTab) */
+                            * passes' owner-side source table (HermiteGhostTab). KETJU_REGULARIZATION: a star's
+                            * leaf carries its ID and child number combined (let_leaf_identity) */
 #endif
 };
 #ifdef __cplusplus

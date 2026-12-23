@@ -350,11 +350,11 @@ struct ketju_result /* comoving end position, end velocity (code units), mass */
    takes out the exact pair force, so the walk must see the partners where they are. The integrating task sends every task holding a
    member the end states of all members (with the results, no further message), and before the gravity call at the end of the step each
    such task overwrites its copies of the members on other tasks (ketju_refresh_partner_copies). */
-struct ketju_partner {MyIDType ID; integertime Ti; double Pos[3], Vel[3], Mass;};
+struct ketju_partner {MyIDType ID, Child; integertime Ti; double Pos[3], Vel[3], Mass;};
 static std::vector<struct ketju_partner> KetjuPartners;
 static void ketju_note_partner(const struct ketju_result &r, integertime ti)
 {
-    struct ketju_partner q = {r.ID, ti, {}, {}, r.Mass};
+    struct ketju_partner q = {r.ID, r.Child, ti, {}, {}, r.Mass};
     for(int k = 0; k < 3; k++) {q.Pos[k] = r.Pos[k]; q.Vel[k] = r.Vel[k];}
     KetjuPartners.push_back(q);
 }
@@ -921,7 +921,7 @@ void ketju_refresh_partner_copies(void)
     {
         if(q.Ti > All.Ti_Current) {keep.push_back(q); continue;}
         if(q.Ti < All.Ti_Current) {continue;}
-        const int done = let_ketju_refresh_foreign_leaf(q.ID, q.Pos, q.Vel, q.Mass);
+        const int done = let_ketju_refresh_foreign_leaf(q.ID, q.Child, q.Pos, q.Vel, q.Mass);
 #ifdef TEST_KETJU_REGION_LOG
         printf("KETJU_REFRESH %d %llu %d\n", ThisTask, (unsigned long long)q.ID, done);
 #else

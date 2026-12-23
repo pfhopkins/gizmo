@@ -53,6 +53,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_rng.h"
 #include "../system/gpu_particles_arena.h"  /* gpu_particles_arena_invalidate */
 #include "../system/mpi_alltoallv_typed.h"   /* int-overflow-safe MPI_Alltoallv wrapper */
 #include "let_data.h"
@@ -1762,6 +1763,21 @@ static void let_fill_particle_src(int p_idx, moment_particle_src<MyFloat> *src_o
 
 }
 
+#ifdef LET_FOREIGN_LEAF_IDS
+#ifdef KETJU_REGULARIZATION
+/* stars made from one gas cell, or from cells split from one, share the ID and differ in the child number */
+static MyIDType let_ketju_leaf_key(MyIDType id, MyIDType child) {return (MyIDType) gizmo_rng_particle_identity((uint64_t) id, (uint64_t) child, 0);}
+#endif
+/* the identity a single-particle leaf carries to other tasks */
+static MyIDType let_leaf_identity(const struct particle_data *pa)
+{
+#ifdef KETJU_REGULARIZATION
+    if(pa->Type == 4) {return let_ketju_leaf_key(pa->ID, pa->ID_child_number);}
+#endif
+    return pa->ID;
+}
+#endif
+
 
 /* Emit ONE particle's leaf wire from an already-gathered source POD. */
 static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src<MyFloat> *src_in,
@@ -1806,7 +1822,7 @@ static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src
      * EXACTLY: Type always, zeta only when the adaptive-softening field exists, else 0. */
     w->leaf_type     = pa->Type;
 #ifdef LET_FOREIGN_LEAF_IDS
-    w->leaf_id       = pa->ID;
+    w->leaf_id       = let_leaf_identity(pa);
 #endif
     w->leaf_force_softening = (MyFloat) src.force_softening;  /* pure ForceSoftening, NOT the node's
                                                               * conflated maxsoft=max(soft,kernel) */
@@ -2542,7 +2558,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
             w->leaf_tag      = LET_LEAF_TAG_REAL_LEAF;
             w->leaf_type     = pa->Type;
 #ifdef LET_FOREIGN_LEAF_IDS
-            w->leaf_id       = pa->ID;
+            w->leaf_id       = let_leaf_identity(pa);
 #endif
             w->leaf_force_softening = (MyFloat) ForceSoftening_KernelRadius(p);
             w->leaf_ags_zeta = 0;
@@ -6870,13 +6886,14 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
 #ifdef KETJU_REGULARIZATION
 /* KETJU (ketju_coupling.cc, ketju_refresh_partner_copies): overwrite this task's imported copy of a region member, a single-particle
    leaf made at the last tree build, with the state the integration gave the member for this time, in the node arrays, the host walk's
-   compact copy and the device mirror. The copies are found by the particle ID the leaves carry (LET_FOREIGN_LEAF_IDS): an index of the
+   compact copy and the device mirror. The copies are found by the identity the leaves carry (LET_FOREIGN_LEAF_IDS, let_leaf_identity): an index of the
    imported star leaves, made once per tree build and extended by the leaves a patch adds. Returns 1 if the copy was overwritten. */
-static std::unordered_map<MyIDType, int> KetjuForeignLeaf; /* ID -> node; -1: more than one leaf with this ID */
+static std::unordered_map<MyIDType, int> KetjuForeignLeaf; /* identity -> node; -1: more than one leaf with it */
 static long KetjuForeignLeafGeneration = -1;
 static int KetjuForeignLeafScanned = 0;
-int let_ketju_refresh_foreign_leaf(MyIDType id, const double pos[3], const double vel[3], double mass)
+int let_ketju_refresh_foreign_leaf(MyIDType id, MyIDType child, const double pos[3], const double vel[3], double mass)
 {
+    const MyIDType key = let_ketju_leaf_key(id, child);
     const int base = All.TreeNodeIndexBase + MaxNodes;
     if(KetjuForeignLeafGeneration != force_treebuild_generation()) {KetjuForeignLeaf.clear(); KetjuForeignLeafScanned = 0; KetjuForeignLeafGeneration = force_treebuild_generation();}
     for(int slot = KetjuForeignLeafScanned; slot < Numforeignnodes && ForeignLeafID && slot < ForeignLeafIDCap; slot++)
@@ -6886,7 +6903,7 @@ int let_ketju_refresh_foreign_leaf(MyIDType id, const double pos[3], const doubl
         if(!ins.second) {ins.first->second = -1;}
     }
     if(Numforeignnodes > KetjuForeignLeafScanned) {KetjuForeignLeafScanned = Numforeignnodes;}
-    auto it = KetjuForeignLeaf.find(id);
+    auto it = KetjuForeignLeaf.find(key);
     if(it == KetjuForeignLeaf.end() || it->second < 0) {return 0;}
     const int no = it->second, slot = no - base;
     struct NODE &n = Nodes[no]; struct extNODE &e = Extnodes[no];
@@ -6896,7 +6913,7 @@ int let_ketju_refresh_foreign_leaf(MyIDType id, const double pos[3], const doubl
     n.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
     struct LETNodeWire rec; memset(&rec, 0, sizeof(rec));
     rec.node = n; rec.extnode = e; rec.leaf_tag = ForeignLeafTag[slot]; rec.leaf_type = ForeignLeafType[slot];
-    rec.leaf_ags_zeta = ForeignLeafZeta[slot]; rec.leaf_force_softening = ForeignLeafSoft[slot]; rec.leaf_id = id;
+    rec.leaf_ags_zeta = ForeignLeafZeta[slot]; rec.leaf_force_softening = ForeignLeafSoft[slot]; rec.leaf_id = key;
     struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
     if(mirror) {gpu_mirror_publish_imported_node(mirror, no, &rec);}
     grav_host_tree_sync_node(no);
