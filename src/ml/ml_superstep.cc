@@ -17482,7 +17482,7 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                                 MlSsAnchorTraj anc_z{};
                                 ml_ss_launch_propose_gas_kdk_kernel(
                                     exec_g, dk_in, dk_gin, dk_out, dk_gout, dk_ok, 1, 50.0, 0.01,
-                                    sp_vs, sh_kdk_chk, sp_vs, sh_kdk_chk,
+                                    sp_e, sh_kdk_chk, sp_e, sh_kdk_chk,
                                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                                     1, 500.0, 0.10, u_min_g, anc_z);
                                 auto hk_ok = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), dk_ok);
