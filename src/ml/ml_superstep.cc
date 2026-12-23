@@ -101,6 +101,7 @@ struct MlSsPot3dShells
     int           gas_disk_vert = 0;
     double        disk_axis[3]  = {0.0, 0.0, 1.0};
     double        disk_kz       = 1.0;
+    double        disk_hz_cap   = 0.0; /* >0: smooth conservative thermal cap on |h_z| (COOL_DISK_BETA) */
     /* Log-radial background thermal scale u_bg(r) = exp(u_bg_c0 + u_bg_slope * log(r)) recorded
      * at the exact snapshot where Phi_eff_gas was fitted so dPhi_hydro / (gamma * u_bg(r)) always
      * matches the dimensionless compression (gamma - 1) d(ln rho) of the fitted enthalpy field! */
@@ -441,9 +442,36 @@ static void ml_ss_eval_mono_only_dev(const MlSsMonopoleSpline &sp, const MlSsPot
     }
 }
 
+/* Exact conservative vertical hydrostatic enthalpy h_z(R,z) = -(1-kz)*dPhi_z / (1 + dPhi_z/hz_cap)
+ * where dPhi_z = Phi_0(r) - Phi_0(R) >= 0:
+ *  - For hz_cap <= 0 (adiabatic / uncapped): reduces identically to h_z = -(1-kz)*dPhi_z, fs = 1.
+ *  - For hz_cap > 0 (COOL_DISK_BETA): smoothly saturates vertical pressure support at the cooled
+ *    thermal floor scale so Phi_eff(R,z) = Phi_0(r) + h_z(R,z) stays C^infty, exactly conservative
+ *    (a = -grad Phi_eff with exact chain-rule factor fs = 1/(1 + dPhi_z/hz_cap)^2), and axisymmetric,
+ *    preserving full hydrostatic vertical support where dPhi_z << hz_cap while shutting off phantom
+ *    hot-IC vertical barriers where rapid cooling collapses H/R << H_0/R! */
+KOKKOS_INLINE_FUNCTION
+static void ml_ss_disk_hz_eval_dev(double dPhi_z, double kz, double hz_cap,
+                                   double &hz_out, double &fs_out)
+{
+    if(!(kz < 1.0 - 1.0e-12) || !(dPhi_z > 0.0)) {
+        hz_out = 0.0;
+        fs_out = 1.0;
+        return;
+    }
+    if(hz_cap > 0.0) {
+        const double inv_d = 1.0 / (1.0 + dPhi_z / hz_cap);
+        hz_out = -(1.0 - kz) * dPhi_z * inv_d;
+        fs_out = inv_d * inv_d;
+    } else {
+        hz_out = -(1.0 - kz) * dPhi_z;
+        fs_out = 1.0;
+    }
+}
+
 /* Total learned 3D potential & conservative force: Phi_mono(r) + Phi_3d(x),
- * or (when sh.gas_disk_vert != 0) exact cylindrical-spherical interpolation
- * Phi_eff(r) = (1 - kz) * Phi_mono(R_eff) + kz * Phi_mono(r). */
+ * or (when sh.gas_disk_vert != 0) exact conservative cylindrical-spherical hydrostatic potential
+ * Phi_eff(R,z) = Phi_mono(r) + h_z(R,z). */
 KOKKOS_INLINE_FUNCTION
 static void ml_ss_eval_learned_3d_dev(const MlSsMonopoleSpline &sp, const MlSsPot3dShells &sh,
                                       double x, double y, double z,
@@ -458,13 +486,18 @@ static void ml_ss_eval_learned_3d_dev(const MlSsMonopoleSpline &sp, const MlSsPo
         const double R2 = Rx * Rx + Ry * Ry + Rz * Rz;
         const double eps_cyl = (sp.r_min > 0.0) ? (1.0e-6 * sp.r_min) : 1.0e-10;
         const double Reff = sqrt(R2 + eps_cyl * eps_cyl);
-        const double kz   = sh.disk_kz;
+        const double reff = sqrt(R2 + zd * zd + eps_cyl * eps_cyl);
         double pR = 0.0, dpR = 0.0, pr = 0.0, dpr = 0.0;
         ml_ss_eval_mono_only_dev(sp, sh, Reff, pR, dpR);
-        ml_ss_eval_mono_only_dev(sp, sh, r,    pr, dpr);
-        const double fR = -(1.0 - kz) * (dpR / Reff);
-        const double fr = -kz * (dpr / r);
-        phi_out  = (1.0 - kz) * pR + kz * pr;
+        ml_ss_eval_mono_only_dev(sp, sh, reff, pr, dpr);
+        const double dPhi_z = (pr > pR) ? (pr - pR) : 0.0;
+        double hz = 0.0, fs = 1.0;
+        ml_ss_disk_hz_eval_dev(dPhi_z, sh.disk_kz, sh.disk_hz_cap, hz, fs);
+        const double w_R = (1.0 - sh.disk_kz) * fs;
+        const double w_r = 1.0 - w_R;
+        const double fR  = -w_R * (dpR / Reff);
+        const double fr  = -w_r * (dpr / reff);
+        phi_out  = pr + hz;
         a_out[0] = fR * Rx + fr * x;
         a_out[1] = fR * Ry + fr * y;
         a_out[2] = fR * Rz + fr * z;
@@ -1990,7 +2023,9 @@ static double ml_ss_eval_hydro_enthalpy_dev(
             const double reff = sqrt(R2 + zc*zc + eps_cyl*eps_cyl);
             double pr = 0.0, dpr = 0.0;
             ml_ss_eval_mono_only_dev(sp_eff, sh_eff, reff, pr, dpr);
-            hz = (1.0 - sh_eff.disk_kz) * (pe - pr);
+            const double dPhi_z = (pr > pe) ? (pr - pe) : 0.0;
+            double fs = 1.0;
+            ml_ss_disk_hz_eval_dev(dPhi_z, sh_eff.disk_kz, sh_eff.disk_hz_cap, hz, fs);
         }
         const double dh = (pe - pg) + hz;
         return isfinite(dh) ? dh : 0.0;
@@ -2537,7 +2572,10 @@ static inline double ss_nonbaro_hydro_dtu(
             const double vr   = (Rx*v_rel[0] + Ry*v_rel[1] + Rz*v_rel[2] + zc*vz) / reff;
             double pr = 0.0, dpr = 0.0;
             ml_ss_eval_mono_only_dev(sp_eff, sh_eff, reff, pr, dpr);
-            dhz_dt = (1.0 - sh_eff.disk_kz) * (dpe * vR - dpr * vr);
+            const double dPhi_z = (pr > pe) ? (pr - pe) : 0.0;
+            double hz_t = 0.0, fs = 1.0;
+            ml_ss_disk_hz_eval_dev(dPhi_z, sh_eff.disk_kz, sh_eff.disk_hz_cap, hz_t, fs);
+            dhz_dt = (1.0 - sh_eff.disk_kz) * fs * (dpe * vR - dpr * vr);
         }
         dtu_baro = sc * g_inv * ((dpe - dpg) * vR + dhz_dt);
     } else {
@@ -3581,7 +3619,32 @@ static bool ml_ss_eval_neural_gas_one_dev(
         };
         double M0_d = 0.0, dpsi0_d = 0.0;
         eval_Md(eta0_d, M0_d, dpsi0_d);
-        const double nu0 = (dp0_s > 0.0 && sh_eff.disk_kz > 0.0) ? sqrt(sh_eff.disk_kz * dp0_s / R0n) : 0.0;
+        /* Energy-matched effective vertical stiffness kz_orb in [disk_kz, 1.0]: equals disk_kz when
+         * disk_hz_cap <= 0 or E_z << disk_hz_cap, and smoothly approaches 1.0 when E_z >> disk_hz_cap! */
+        double kz_orb = sh_eff.disk_kz;
+        if(sh_eff.disk_hz_cap > 0.0 && sh_eff.disk_kz < 1.0 - 1.0e-12) {
+            const double eps_c0 = (sp_eff.r_min > 0.0) ? (1.0e-6 * sp_eff.r_min) : 1.0e-10;
+            const double R0_eff = sqrt(R0n*R0n + eps_c0*eps_c0);
+            const double r0_eff = sqrt(R0n*R0n + z0*z0 + eps_c0*eps_c0);
+            double pR0_m = 0.0, dpR0_m = 0.0, pr0_m = 0.0, dpr0_m = 0.0;
+            ml_ss_eval_mono_only_dev(sp_eff, sh_eff, R0_eff, pR0_m, dpR0_m);
+            ml_ss_eval_mono_only_dev(sp_eff, sh_eff, r0_eff, pr0_m, dpr0_m);
+            const double dP0 = (pr0_m > pR0_m) ? (pr0_m - pR0_m) : 0.0;
+            double hz0_m = 0.0, fs0_m = 1.0;
+            ml_ss_disk_hz_eval_dev(dP0, sh_eff.disk_kz, sh_eff.disk_hz_cap, hz0_m, fs0_m);
+            const double Ez0 = 0.5 * vz0 * vz0 + (dP0 + hz0_m);
+            if(Ez0 > 1.0e-30) {
+                const double hc = sh_eff.disk_hz_cap;
+                const double bq = Ez0 - sh_eff.disk_kz * hc;
+                const double dP_max = 0.5 * (bq + sqrt(bq * bq + 4.0 * Ez0 * hc));
+                if(dP_max > 1.0e-30) {
+                    kz_orb = Ez0 / dP_max;
+                    if(kz_orb < sh_eff.disk_kz) {kz_orb = sh_eff.disk_kz;}
+                    if(kz_orb > 1.0)            {kz_orb = 1.0;}
+                }
+            }
+        }
+        const double nu0 = (dp0_s > 0.0 && kz_orb > 0.0) ? sqrt(kz_orb * dp0_s / R0n) : 0.0;
 
         /* Phase-averaged radial-periodic vertical frequency + remainder (P1-1: ZERO 16-cycle aliasing!) */
         const double n_cyc_z = (om_r_d > 1.0e-18 && dt_w > 0.0) ? floor(om_r_d * dt_w / ML_SS_TWO_PI) : 0.0;
@@ -3598,7 +3661,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 const double Rqn = (e_d >= 1.0e-6) ? (a_d * (1.0 - e_d * cos(eta_q))) : R0n;
                 double pq_s = 0.0, dpq_s = 0.0, d2pq_s = 0.0;
                 ml_ss_spline_eval_dev(sp_eff, Rqn, pq_s, dpq_s, d2pq_s);
-                sum_nu += (dpq_s > 0.0 && sh_eff.disk_kz > 0.0) ? sqrt(sh_eff.disk_kz * dpq_s / Rqn) : 0.0;
+                sum_nu += (dpq_s > 0.0 && kz_orb > 0.0) ? sqrt(kz_orb * dpq_s / Rqn) : 0.0;
             }
             nu_cyc_bar = sum_nu / (double)N_COOL;
             th_z_cum += nu_cyc_bar * dt_full_z;
@@ -3612,7 +3675,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 const double Rmn = (e_d >= 1.0e-6) ? (a_d * (1.0 - e_d * cos(eta_m))) : R0n;
                 double pm_s = 0.0, dpm_s = 0.0, d2pm_s = 0.0;
                 ml_ss_spline_eval_dev(sp_eff, Rmn, pm_s, dpm_s, d2pm_s);
-                const double nu_m = (dpm_s > 0.0 && sh_eff.disk_kz > 0.0) ? sqrt(sh_eff.disk_kz * dpm_s / Rmn) : 0.0;
+                const double nu_m = (dpm_s > 0.0 && kz_orb > 0.0) ? sqrt(kz_orb * dpm_s / Rmn) : 0.0;
                 th_z_cum += nu_m * dt_rz;
             }
         }
@@ -3626,7 +3689,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
             const double cpq = cos(dpsi_q), spq = sin(dpsi_q);
             double pq_s = 0.0, dpq_s = 0.0, d2pq_s = 0.0;
             ml_ss_spline_eval_dev(sp_eff, Rqn, pq_s, dpq_s, d2pq_s);
-            const double nu_q = (dpq_s > 0.0 && sh_eff.disk_kz > 0.0) ? sqrt(sh_eff.disk_kz * dpq_s / Rqn) : 0.0;
+            const double nu_q = (dpq_s > 0.0 && kz_orb > 0.0) ? sqrt(kz_orb * dpq_s / Rqn) : 0.0;
             double zq = z0 + vz0 * tm_eval;
             if(nu0 > 1.0e-12 && nu_q > 1.0e-12) {
                 double s_q = sqrt(nu0 / nu_q);
@@ -3668,7 +3731,7 @@ static bool ml_ss_eval_neural_gas_one_dev(
             ? (((e_d >= 1.0e-6) ? (sin(eta1_d) >= 0.0 ? 1.0 : -1.0) : (vR0_rad >= 0.0 ? 1.0 : -1.0))
                * sqrt(v2_2d - vt1_d * vt1_d))
             : 0.0;
-        const double nu1 = (dp1_s > 0.0 && sh_eff.disk_kz > 0.0) ? sqrt(sh_eff.disk_kz * dp1_s / R1n) : 0.0;
+        const double nu1 = (dp1_s > 0.0 && kz_orb > 0.0) ? sqrt(kz_orb * dp1_s / R1n) : 0.0;
         double z1 = z0 + vz0 * dt_w, vz1 = vz0;
         if(nu0 > 1.0e-12 && nu1 > 1.0e-12) {
             double s_ad = sqrt(nu0 / nu1);
@@ -3803,8 +3866,18 @@ static bool ml_ss_eval_neural_gas_one_dev(
             /* Certified 2-frequency (om_r_d, 2*nu_bar) linear superposition for pressure-supported
              * hydrostatic disks (R15 P0-2): integrates radial h_R(R) at om_r_d AND vertical h_z(a_d, z)
              * at 2*nu_bar time-resolved in the exact same intervals as COOL_DISK_BETA, failing closed
-             * to kdk_fallback() if e_d > 0.08 or if the combined lower envelope approaches u_min! */
-            if(e_d > 0.08) {return kdk_fallback();}
+             * to kdk_fallback() if e_d > 0.20, if radial-vertical cross-coupling sidebands exceed 5%
+             * of u_ref with e_d > 0.08, or if the combined lower envelope approaches u_min! */
+            double pa_s = 0.0, dpa_s = 0.0, d2pa_s = 0.0;
+            ml_ss_spline_eval_dev(sp_eff, a_d, pa_s, dpa_s, d2pa_s);
+            const double nu_a = (dpa_s > 0.0 && kz_orb > 0.0) ? sqrt(kz_orb * dpa_s / a_d) : nu0;
+            const double u_ref_v = ((u_cur > u_irr) ? u_cur : u_irr) + u_min + 1.0e-30;
+            const double z_amp2 = z0*z0 + ((nu0 > 1.0e-12) ? (vz0*vz0 / (nu0*nu0)) : 0.0);
+            const double hz_amp_est = (sh_eff.disk_hz_cap > 0.0)
+                ? ((1.0 - sh_eff.disk_kz) * sh_eff.disk_hz_cap)
+                : ((1.0 - sh_eff.disk_kz) * 0.5 * (dpa_s > 0.0 ? dpa_s : 0.0) * z_amp2 / (a_d + 1.0e-30));
+            const double sideband_est = 1.5 * e_d * pdv_scale * hz_amp_est / (ML_SS_GAS_GAMMA * u_ref_v);
+            if(e_d > 0.20 || (sideband_est > 0.05 && e_d > 0.08)) {return kdk_fallback();}
             auto eval_state_disk_rad_at = [&](double dM_arg, double tm_eval, double &inv_tc_out, double &h_baro_out) -> bool {
                 double eta_q = 0.0, Mq = 0.0, dpsiq = 0.0;
                 if(!ml_ss_invert_monotone_M_dev(a_mon_d, M0_d + dM_arg, eta_q)) {return false;}
@@ -3830,9 +3903,6 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 h_baro_out = ml_ss_eval_hydro_enthalpy_dev(sp_eff, sh_eff, sp_grav, sh_grav, rq_vec[0], rq_vec[1], rq_vec[2]);
                 return isfinite(inv_tc_out) && isfinite(h_baro_out);
             };
-            double pa_s = 0.0, dpa_s = 0.0, d2pa_s = 0.0;
-            ml_ss_spline_eval_dev(sp_eff, a_d, pa_s, dpa_s, d2pa_s);
-            const double nu_a = (dpa_s > 0.0 && sh_eff.disk_kz > 0.0) ? sqrt(sh_eff.disk_kz * dpa_s / a_d) : nu0;
             double s_a = (nu0 > 1.0e-12 && nu_a > 1.0e-12) ? sqrt(nu0 / nu_a) : 1.0;
             if(s_a > 2.0) {s_a = 2.0;} if(s_a < 0.5) {s_a = 0.5;}
             auto eval_state_disk_vert_at = [&](double /*dM_arg*/, double tm_eval, double &inv_tc_out, double &h_z_out) -> bool {
@@ -3859,7 +3929,9 @@ static bool ml_ss_eval_neural_gas_one_dev(
                 double pe_R = 0.0, dpe_R = 0.0, pe_r = 0.0, dpe_r = 0.0;
                 ml_ss_eval_mono_only_dev(sp_eff, sh_eff, Reff, pe_R, dpe_R);
                 ml_ss_eval_mono_only_dev(sp_eff, sh_eff, reff, pe_r, dpe_r);
-                h_z_out = (1.0 - sh_eff.disk_kz) * (pe_R - pe_r);
+                const double dPhi_z = (pe_r > pe_R) ? (pe_r - pe_R) : 0.0;
+                double fs_v = 1.0;
+                ml_ss_disk_hz_eval_dev(dPhi_z, sh_eff.disk_kz, sh_eff.disk_hz_cap, h_z_out, fs_v);
                 return isfinite(inv_tc_out) && isfinite(h_z_out);
             };
             double u_rad = u_cur, duc_rad = 0.0, u_rad_min = u_cur;
@@ -3868,7 +3940,6 @@ static bool ml_ss_eval_neural_gas_one_dev(
                     eval_state_disk_rad_at, u_rad, duc_rad, &u_rad_min, false, 0.0)) {
                 return kdk_fallback();
             }
-            const double u_ref_v = ((u_cur > u_irr) ? u_cur : u_irr) + u_min + 1.0e-30;
             double du_z = 0.0, duc_z = 0.0, du_z_min = 0.0;
             if(!ml_ss_cycle_decomposed_betacool_pdv_dev(
                     dt_w, 2.0 * nu_bar, lam_h, 0.0, pdv_scale, 0.0, u_min, beta_on, beta_v,
@@ -8185,6 +8256,12 @@ static bool fit_live_gas_effective_potential(MPI_Comm comm, const double ctr[3],
         mp_g.gas_disk_vert = 1;
         for(int d = 0; d < 3; d++) {mp_g.disk_axis[d] = n_hat[d];}
         mp_g.disk_kz       = kappa_z;
+        mp_g.disk_hz_cap   = 0.0;
+#ifdef COOL_DISK_BETA
+        if(All.BetaCool_Beta > 0.0 && All.BetaCool_u_irr > 0.0) {
+            mp_g.disk_hz_cap = 0.25 * (double)All.BetaCool_u_irr;
+        }
+#endif
         mp_g.mp_has_quad   = 0;
         mp_g.any_nonzero   = 0;
         mp_g.axisym_z      = 1;
@@ -15983,19 +16060,37 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         sh_vz.disk_kz = 0.35;
                         const double R_vz = 0.50, z_vz = 0.05, vc_vz = sqrt(mu_e / R_vz);
                         const double nu_vz = sqrt(sh_vz.disk_kz * mu_e / (R_vz * R_vz * R_vz));
-                        /* Verify exact vertical derivative parity in ss_nonbaro_hydro_dtu! */
+                        /* Verify exact conservative gradient & vertical derivative parity for BOTH uncapped
+                         * (disk_hz_cap == 0) AND thermally-saturated (disk_hz_cap > 0) potentials! */
                         const double r_vnb[3] = {R_vz, 0.0, z_vz}, v_vnb[3] = {0.0, vc_vz, -0.25};
-                        double pe_v = 0.0, ae_v[3] = {0,0,0}, pg_v = 0.0, ag_v[3] = {0,0,0};
-                        ml_ss_eval_learned_3d_dev(sp_e, sh_vz, r_vnb[0], r_vnb[1], r_vnb[2], pe_v, ae_v);
-                        ml_ss_eval_learned_3d_dev(sp_e, sh_3d, r_vnb[0], r_vnb[1], r_vnb[2], pg_v, ag_v);
-                        const double dtu_v_baro = -((ae_v[0]-ag_v[0])*v_vnb[0] + (ae_v[1]-ag_v[1])*v_vnb[1] + (ae_v[2]-ag_v[2])*v_vnb[2]) / ML_SS_GAS_GAMMA;
-                        const double nb_v_res   = ss_nonbaro_hydro_dtu(sp_e, sh_vz, sp_e, sh_3d, r_vnb, v_vnb, dtu_v_baro, 1.0);
-                        if(!(fabs(dtu_v_baro) > 1.0e-3 && fabs(nb_v_res) < 1.0e-12)) {
-                            if(rank == 0) {
-                                printf("ML_SS_U8G_FAIL r14_p03_vnb dtu=%.4e res=%.4e\n", dtu_v_baro, nb_v_res);
-                                fflush(stdout);
+                        for(int c_cap = 0; c_cap < 2; c_cap++) {
+                            MlSsPot3dShells sh_chk = sh_vz;
+                            sh_chk.disk_hz_cap = (c_cap == 0) ? 0.0 : 0.005;
+                            double pe_v = 0.0, ae_v[3] = {0,0,0}, pg_v = 0.0, ag_v[3] = {0,0,0};
+                            ml_ss_eval_learned_3d_dev(sp_e, sh_chk, r_vnb[0], r_vnb[1], r_vnb[2], pe_v, ae_v);
+                            ml_ss_eval_learned_3d_dev(sp_e, sh_3d,  r_vnb[0], r_vnb[1], r_vnb[2], pg_v, ag_v);
+                            const double dtu_v_baro = -((ae_v[0]-ag_v[0])*v_vnb[0] + (ae_v[1]-ag_v[1])*v_vnb[1] + (ae_v[2]-ag_v[2])*v_vnb[2]) / ML_SS_GAS_GAMMA;
+                            const double nb_v_res   = ss_nonbaro_hydro_dtu(sp_e, sh_chk, sp_e, sh_3d, r_vnb, v_vnb, dtu_v_baro, 1.0);
+                            double fd_err = 0.0;
+                            const double h_fd = 1.0e-6;
+                            for(int d = 0; d < 3; d++) {
+                                double rp[3] = {r_vnb[0], r_vnb[1], r_vnb[2]}, rm[3] = {r_vnb[0], r_vnb[1], r_vnb[2]};
+                                rp[d] += h_fd; rm[d] -= h_fd;
+                                double pp = 0.0, pm = 0.0, ap_t[3], am_t[3];
+                                ml_ss_eval_learned_3d_dev(sp_e, sh_chk, rp[0], rp[1], rp[2], pp, ap_t);
+                                ml_ss_eval_learned_3d_dev(sp_e, sh_chk, rm[0], rm[1], rm[2], pm, am_t);
+                                const double g_fd = -(pp - pm) / (2.0 * h_fd);
+                                const double err_d = fabs(ae_v[d] - g_fd) / (fabs(ae_v[d]) + 1.0);
+                                if(err_d > fd_err) {fd_err = err_d;}
                             }
-                            ok = 0;
+                            if(!(fabs(dtu_v_baro) > 1.0e-4 && fabs(nb_v_res) < 1.0e-12 && fd_err < 1.0e-7)) {
+                                if(rank == 0) {
+                                    printf("ML_SS_U8G_FAIL r15_p02_vnb cap=%d dtu=%.4e res=%.4e fd=%.4e\n",
+                                           c_cap, dtu_v_baro, nb_v_res, fd_err);
+                                    fflush(stdout);
+                                }
+                                ok = 0;
+                            }
                         }
 
                         auto run_fine_vert = [&](const MlSsPot3dShells &sh_v, double R_init, double vy_init,
@@ -16035,29 +16130,33 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                         const double vy0_c4 = sqrt((mu_e / R_vz) * (1.0 + e_c4) / (1.0 - e_c4));
                         const double nu_c4 = sqrt(0.05 * mu_e / (R_vz * R_vz * R_vz));
                         struct VertCase {
-                            double R0, vy0, z0, vz0, kz_v, dt_v, u0, u_irr_v, u_min_v, beta_v;
+                            double R0, vy0, z0, vz0, kz_v, hz_cap_v, dt_v, u0, u_irr_v, u_min_v, beta_v;
                             int    b_on, id;
                         };
-                        const VertCase vcases[6] = {
+                        const VertCase vcases[7] = {
                             /* 0: adiabatic quarter bounce */
-                            {R_vz,  vc_vz,  z_vz, 0.0,         0.35, 0.5 * ML_SS_PI / nu_vz, 0.30,   0.10,   1.0e-4, 2.0, 0, 0},
+                            {R_vz,  vc_vz,  z_vz, 0.0,         0.35, 0.0,     0.5 * ML_SS_PI / nu_vz, 0.30,   0.10,   1.0e-4, 2.0, 0, 0},
                             /* 1: cooled quarter bounce */
-                            {R_vz,  vc_vz,  z_vz, 0.0,         0.35, 0.5 * ML_SS_PI / nu_vz, 0.30,   0.10,   1.0e-4, 2.0, 1, 1},
+                            {R_vz,  vc_vz,  z_vz, 0.0,         0.35, 0.0,     0.5 * ML_SS_PI / nu_vz, 0.30,   0.10,   1.0e-4, 2.0, 1, 1},
                             /* 2: cooled FULL bounce (hz1==hz0, u0==u_irr -> 6.2% asymmetric shift, small z/R=0.04!) */
-                            {R_vz,  vc_vz,  0.02, 0.0,         0.35, 2.0 * ML_SS_PI / nu_vz, 0.0025, 0.0025, 1.0e-4, 1.0, 1, 2},
+                            {R_vz,  vc_vz,  0.02, 0.0,         0.35, 0.0,     2.0 * ML_SS_PI / nu_vz, 0.0025, 0.0025, 1.0e-4, 1.0, 1, 2},
                             /* 3: FLOOR-CROSSING FULL bounce (expands into u_min=0.001 mid-bounce; wrong affine off 31%!) */
-                            {R_vz,  vc_vz,  0.0,  nu_vz*0.025, 0.35, 2.0 * ML_SS_PI / nu_vz, 0.0013, 0.0013, 0.001,  1.0, 1, 3},
+                            {R_vz,  vc_vz,  0.0,  nu_vz*0.025, 0.35, 0.0,     2.0 * ML_SS_PI / nu_vz, 0.0013, 0.0013, 0.001,  1.0, 1, 3},
                             /* 4 (R15 P0-2): Coupled eccentric (e=0.04) + vertical pressure-supported disk (kz=0.05) ->
                              * certified 2-frequency (om_r, 2*nu_bar) superposition over ~4.47 radial orbits! */
-                            {R0_c4, vy0_c4, 0.02, 0.0,         0.05, 2.0 * ML_SS_PI / nu_c4, 0.020,  0.015,  1.0e-4, 2.0, 1, 4},
+                            {R0_c4, vy0_c4, 0.02, 0.0,         0.05, 0.0,     2.0 * ML_SS_PI / nu_c4, 0.020,  0.015,  1.0e-4, 2.0, 1, 4},
                             /* 5 (R15 P0-2): Floor-crossing coupled eccentric + vertical -> combined envelope
                              * u_rad_min + du_z_min <= 1.01*u_min fails closed to kdk_fallback! */
-                            {R0_c4, vy0_c4, 0.0,  nu_vz*0.025, 0.35, 2.0 * ML_SS_PI / nu_vz, 0.0013, 0.0013, 0.001,  1.0, 1, 5}
+                            {R0_c4, vy0_c4, 0.0,  nu_vz*0.025, 0.35, 0.0,     2.0 * ML_SS_PI / nu_vz, 0.0013, 0.0013, 0.001,  1.0, 1, 5},
+                            /* 6 (R15 P0-2): Thermally-saturated conservative vertical potential (disk_hz_cap=0.25*u_irr)
+                             * on cooled eccentric high-z particle (dPhi_z > hz_cap): BOTH M2 KDK & M1 Disk match fine ref! */
+                            {R0_c4, vy0_c4, 0.05, 0.0,         0.35, 0.00375, 2.0 * ML_SS_PI / nu_vz, 0.020,  0.015,  1.0e-4, 2.0, 1, 6}
                         };
-                        for(int vc = 0; vc < 6; vc++) {
+                        for(int vc = 0; vc < 7; vc++) {
                             const VertCase &C = vcases[vc];
                             MlSsPot3dShells sh_vc = sh_dk;
-                            sh_vc.disk_kz = C.kz_v;
+                            sh_vc.disk_kz     = C.kz_v;
+                            sh_vc.disk_hz_cap = C.hz_cap_v;
                             double u_ref_v = 0.0, duc_ref_v = 0.0;
                             run_fine_vert(sh_vc, C.R0, C.vy0, C.z0, C.vz0, C.dt_v, C.u0, C.u_irr_v, C.u_min_v, C.b_on, C.beta_v, u_ref_v, duc_ref_v);
                             if(vc == 2 && !(fabs(u_ref_v - C.u_irr_v) / C.u_irr_v > 0.005 && fabs(duc_ref_v) > 1.0e-4)) {
@@ -16101,9 +16200,9 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             const double eu_n = fabs(u_nn_v  - u_ref_v) / (u_ref_v + 1.0e-12);
                             const double ed_k = fabs(duc_kdk_v - duc_ref_v) / (fabs(duc_ref_v) + 1.0e-4);
                             const double ed_n = fabs(duc_nn_v  - duc_ref_v) / (fabs(duc_ref_v) + 1.0e-4);
-                            const double eu_n_tol = (vc == 4) ? 1.0e-2 : 5.0e-3;
+                            const double eu_n_tol = (vc == 4 || vc == 6) ? 1.0e-2 : 5.0e-3;
                             const double ed_k_tol = (vc == 3 || vc == 5) ? 4.0e-2 : 1.0e-2;
-                            const double ed_n_tol = (vc == 4) ? 5.0e-2 : ed_k_tol;
+                            const double ed_n_tol = (vc == 4 || vc == 6) ? 5.0e-2 : ed_k_tol;
                             if(!(ok_kdk_v == 1 && ok_nn_v == 1 &&
                                  eu_k < 5.0e-3 && eu_n < eu_n_tol &&
                                  ed_k < ed_k_tol && ed_n < ed_n_tol)) {
