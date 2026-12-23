@@ -202,6 +202,12 @@ constexpr Field catalogue[] = {
 #ifdef SINK_COMPTON_HEATING
     C_FIELD(Rad_Flux_AGN, "code incident energy flux", Rebuildable, Intensive, "last gravity tree evaluation"),
 #endif
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+    P_FIELD(Sink_AccretionDeficit, "mass", Pending, Extensive, "continuous inflow minus discrete catch-up"),
+#endif
+#ifdef SINK_FOLLOW_ACCRETED_ANGMOM
+    P_FIELD(Sink_Specific_AngMom, "angular momentum per mass", Primary, Intensive, "current sink state"),
+#endif
 };
 
 #undef C_FIELD
