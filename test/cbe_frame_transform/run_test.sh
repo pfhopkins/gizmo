@@ -5,6 +5,8 @@
 set -u
 cd "$(dirname "$0")"
 CXX="${CXX:-c++}"
+# binaries go to BUILD_DIR (pytest passes its tmp_path), else to a private temporary directory, so concurrent runs do not collide
+if [ -z "${BUILD_DIR:-}" ]; then BUILD_DIR="$(mktemp -d)" || exit 1; trap 'rm -rf "$BUILD_DIR"' EXIT; fi
 rc=0
 
 # NUMDIMS -> CBE_INTEGRATOR_NMOMENTS with SECONDMOMENT + HEATFLUX:
@@ -12,7 +14,7 @@ rc=0
 # Optional 3rd arg = extra -D flags (used to exercise the Gaussian flux arm).
 run_dim() {
     D="$1"; NM="$2"; XFLAGS="${3:-}"
-    bin="./_ft_test_${D}d"
+    bin="$BUILD_DIR/_ft_test_${D}d"
     "$CXX" -std=c++17 -O2 -Wall -Wextra \
         -DNUMDIMS="$D" -DCBE_INTEGRATOR_NMOMENTS="$NM" $XFLAGS \
         cbe_frame_transform_test.cc -o "$bin" || { echo "BUILD FAIL ${D}D $XFLAGS"; rc=1; return; }

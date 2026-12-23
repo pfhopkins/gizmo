@@ -31,6 +31,9 @@
 #endif
 #include "grain_helper_functions.h"
 #include "grain_physics_functions.h"
+#ifdef PIC_MHD
+#include "pic_mhd_functions.h"
+#endif
 #ifdef CBE_INTEGRATOR_DUST
 #include "../sidm/cbe_integrator_functions.h"
 #endif
@@ -317,48 +320,28 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
 
 #ifdef PIC_MHD
     /* PIC_SPEEDOFLIGHT_REDUCTION default is set globally in precompiler_logic.h
-     * so this and the PIC timestep limiter (core/timestep.cc) stay consistent. */
-    if((grain_subtype >= 3) && (dt > 0) && (pp[idx].Gas_Density>0) && (vgas_mag > 0))
+     * so this and the PIC timestep limiter (core/timestep_functions.h) stay consistent. */
+    if((grain_subtype >= 3) && (dt > 0) && (pp[idx].Gas_Density > 0))
     {
-        double reduced_C = PIC_SPEEDOFLIGHT_REDUCTION * C_LIGHT_CODE;
-        double charge_to_mass_ratio_dimensionless = All.PIC_Charge_to_Mass_Ratio;
-        double dt_cgs = dt * UNIT_TIME_IN_CGS;
-        double lorentz_units = 1./C_LIGHT_CGS;
 #ifdef PIC_MHD_NEW_RSOL_METHOD
-        lorentz_units *= PIC_SPEEDOFLIGHT_REDUCTION;
+        const bool use_new_rsol = true;
+#else
+        const bool use_new_rsol = false;
 #endif
-        Vec3<double> bhat={}; double Bmag=0;
-        bhat = pp[idx].Gas_B * All.cf_a2inv; Bmag = bhat.norm_sq();
-        Vec3<double> beta_true_gas = pp[idx].Gas_Velocity / (All.cf_atime*C_LIGHT_CODE);
-        if(Bmag>0) {Bmag=sqrt(Bmag); bhat /= Bmag;} else {Bmag=0;}
-        double Bmag_cgs = Bmag * UNIT_B_IN_GAUSS;
-        double efield_coeff = (0.5*dt_cgs) * (charge_to_mass_ratio_dimensionless * ELECTRONCHARGE_CGS/PROTONMASS_CGS) * Bmag_cgs * lorentz_units;
-        Vec3<double> efield = cross(beta_true_gas, bhat) * (-1.0);
-        Vec3<double> beta_true_cr_0 = pp[idx].Vel / (All.cf_atime*reduced_C);
-        double beta2_true_cr = beta_true_cr_0.norm_sq();
-        double gamma_0 = 1/sqrt(1-beta2_true_cr);
-        Vec3<double> betagamma_0 = beta_true_cr_0 * gamma_0;
-
-        Vec3<double> betagamma_m = betagamma_0 + efield * efield_coeff;
-        double lorentz_coeff_tau = efield_coeff / sqrt(1+betagamma_m.norm_sq());
-        Vec3<double> beta_b_crosst = cross(betagamma_m, bhat);
-        Vec3<double> betagamma_t = betagamma_m + beta_b_crosst * lorentz_coeff_tau;
-        beta_b_crosst = cross(betagamma_t, bhat);
-        Vec3<double> betagamma_p = betagamma_m + beta_b_crosst * (2.*lorentz_coeff_tau/(1.+lorentz_coeff_tau*lorentz_coeff_tau));
-        betagamma_p += efield * efield_coeff;
-        double betagamma2_p = betagamma_p.norm_sq(), gamma_f = sqrt(1+betagamma2_p);
-        Vec3<double> beta_true_cr_f = betagamma_p / gamma_f;
-
-        for(k=0;k<3;k++)
+        const PicMhdBorisStepOut pic_out = pic_mhd_boris_step(
+            dt, pp[idx].Mass, pp[idx].Get_Particle_Size(),
+            All.cf_atime, All.cf_a2inv,
+            pp[idx].Vel, pp[idx].Gas_Velocity, pp[idx].Gas_B,
+            All.PIC_Charge_to_Mass_Ratio,
+            C_LIGHT_CODE, C_LIGHT_CGS, PIC_SPEEDOFLIGHT_REDUCTION, use_new_rsol,
+            UNIT_TIME_IN_CGS, UNIT_B_IN_GAUSS, ELECTRONCHARGE_CGS, PROTONMASS_CGS);
+        pp[idx].Grain_AccelTimeMin = DMIN(pp[idx].Grain_AccelTimeMin, pic_out.accel_time_min);
+        for(k = 0; k < 3; k++)
         {
 #ifdef GRAIN_BACKREACTION
-            double delta_momentum = pp[idx].Mass * C_LIGHT_CODE * (beta_true_cr_f[k]*gamma_f - beta_true_cr_0[k]*gamma_0) * All.cf_atime;
-#ifdef PIC_MHD_NEW_RSOL_METHOD
-            delta_momentum /= PIC_SPEEDOFLIGHT_REDUCTION;
+            pp[idx].Grain_DeltaMomentum[k] += pic_out.delta_momentum_code[k];
 #endif
-            pp[idx].Grain_DeltaMomentum[k] += delta_momentum;
-#endif
-            pp[idx].GravAccel[k] += (beta_true_cr_f[k]-beta_true_cr_0[k]) * reduced_C / (dt * All.cf_a2inv);
+            pp[idx].GravAccel[k] += pic_out.grav_accel_add[k];
         }
     }
 #endif

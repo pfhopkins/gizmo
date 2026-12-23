@@ -126,6 +126,21 @@ struct temporary_data_topass
 #ifdef TURB_DIFF_DYNAMIC
     Vec3<MyDouble> GradVelocity_bar[3];
 #endif
+#if HYDRO_REGULAR_GRID_STATIC
+    unsigned int rg_mask;
+    MyDouble rg_drho[3][4];
+    MyDouble rg_dP[3][4];
+    MyDouble rg_dv[3][3][4];
+#ifdef DOGRAD_INTERNAL_ENERGY
+    MyDouble rg_du[3][4];
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+    MyDouble rg_dcs[3][4];
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+    MyDouble rg_dB[3][3][4];
+#endif
+#endif
 };
 
 /* ============================================================================
@@ -757,6 +772,30 @@ struct GradientsSpec
 #endif
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
         MERGE_ADD(AGS_zeta);
+#endif
+#if HYDRO_REGULAR_GRID_STATIC
+        if(src.rg_mask != 0u) {
+            for(int d = 0; d < 3; d++) {
+                for(int s = 0; s < 4; s++) {
+                    const unsigned int bit = (1u << (4 * d + s));
+                    if((src.rg_mask & bit) != 0u) {
+                        dst.rg_mask |= bit;
+                        dst.rg_drho[d][s] = src.rg_drho[d][s];
+                        dst.rg_dP[d][s]   = src.rg_dP[d][s];
+                        for(int k2 = 0; k2 < 3; k2++) { dst.rg_dv[k2][d][s] = src.rg_dv[k2][d][s]; }
+#ifdef DOGRAD_INTERNAL_ENERGY
+                        dst.rg_du[d][s]  = src.rg_du[d][s];
+#endif
+#ifdef DOGRAD_SOUNDSPEED
+                        dst.rg_dcs[d][s] = src.rg_dcs[d][s];
+#endif
+#if defined(MAGNETIC) && !defined(MHD_CONSTRAINED_GRADIENT)
+                        for(int k2 = 0; k2 < 3; k2++) { dst.rg_dB[k2][d][s] = src.rg_dB[k2][d][s]; }
+#endif
+                    }
+                }
+            }
+        }
 #endif
 
 #undef MERGE_ADD

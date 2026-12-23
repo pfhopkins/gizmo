@@ -105,7 +105,7 @@ def test_kepler_orbit(mstar_commit, units):
     override = {k: repr(v) for k, v in units.items()}
     override.update({k: repr(float(v) * to_time) for k, v in params.items() if k in ("TimeMax", "TimeBetSnapshot", "TimeBetStatistics", "MaxSizeTimestep")})
     override.update({k: repr(float(v) * to_length) for k, v in params.items() if k.startswith("Softening") or k in ("BoxSize", "KetjuRegionRadius")})
-    log = run(("TEST_KETJU_MSTAR_PAIR",), {**override, "KetjuIntegrationTolerance": 1e-12}, units)
+    log = run(("KETJU_TEST_MSTAR_PAIR",), {**override, "KetjuIntegrationTolerance": 1e-12}, units)
 
     def printed(what):
         return [[float(x) for x in line.split()] for line in re.findall(rf"^KETJU_MSTAR_PAIR {what} \d+ (.*)$", log, re.M)]

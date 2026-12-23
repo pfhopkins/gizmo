@@ -1,38 +1,44 @@
-# This workflow will install Python dependencies, run tests and lint with a variety of Python versions
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
+# CI cannot RUN the test problems: each one builds GIZMO with MPI and then integrates a
+# simulation for minutes to hours on many cores; the real runs happen on the clusters.
+# What a runner CAN do cheaply is prove the suite is intact: every Python file compiles,
+# every test module imports and pytest can enumerate the tests (--collect-only builds and
+# runs nothing), and the header-only C++ unit tests in test/unit compile and pass (seconds).
+# Same idea as starforge_dev's pytest.yml, for the branch that had no CI.
 
 name: pytest
 
 on:
   pull_request:
-    branches: ["starforge_dev"]
+    branches: ["gpu_kokkos_unified"]
+  push:
+    branches: ["gpu_kokkos_unified"]
+  workflow_dispatch:
+
+concurrency:
+  group: pytest-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # superseded PR pushes only; every landing is checked
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.13"]
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v3
+    - uses: actions/checkout@v5
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v6
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: "3.13"
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
         python -m pip install .
-        if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-    - name: Setup MPI
-      uses: mpi4py/setup-mpi@v1
-      with:
-        mpi: openmpi
-    - name: Install libraries
-      run: sudo apt install libhdf5-openmpi-dev libgsl-dev
-    - name: Test with pytest
-      run: |
-        pytest
+    - name: Compile all Python sources
+      run: python -m compileall -q test analysis initial_conditions
+    - name: Collect the test suite (builds and runs nothing)
+      run: pytest --collect-only -q test/
+    - name: C++ unit tests (test/unit)
+      run: pytest -q test/unit

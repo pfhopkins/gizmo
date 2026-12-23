@@ -4,3 +4,7 @@
   double KetjuIntegrationTolerance; /*!< relative tolerance of the MSTAR integration */
   int    KetjuUseStarStarSoftening; /*!< 1: the gravitational softening also acts between the stars of a region */
   int    KetjuMaxStepCount;         /*!< largest number of steps of one MSTAR integration; 0: no limit */
+#ifdef KETJU_PN_REMNANTS
+  int    KetjuPNTerms;              /*!< post-Newtonian terms between compact remnants: the bits of MSTAR's PN flags (ketju_PN_flags) */
+  int    KetjuMergerKicks;          /*!< 1: two compact remnants that merge give the product the recoil of MSTAR's fit */
+#endif

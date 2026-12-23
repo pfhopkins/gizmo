@@ -26,6 +26,7 @@
 #define CBE_INTEGRATOR_SECONDMOMENT
 #define CBE_INTEGRATOR_HEATFLUX
 #define MIN_REAL_NUMBER 1.0e-37
+#include <math.h> /* allvars.h supplies the C math library; the header calls isfinite() unqualified */
 
 #include "../../src/sidm/cbe_moment_algebra.h"
 

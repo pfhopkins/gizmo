@@ -29,6 +29,10 @@
 #define SLOPE_LIMITER_TOLERANCE 1
 #endif
 
+#if defined(HYDRO_DUAL_MOMENT_CLOSURE) && !defined(HYDRO_EXACT_FACE_CLOSURE)
+#define HYDRO_EXACT_FACE_CLOSURE /* the dual-moment closure is built on the exact zeroth-moment closure */
+#endif
+
 /* lock the 'default' hydro mode */
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(HYDRO_MESHLESS_FINITE_MASS) || defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) // default solver is not defined
 #if (defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION != 7)) || defined(HYDRO_REGULAR_GRID)
@@ -45,6 +49,9 @@
 #endif
 #if defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
 #error "GENERAL_RELATIVITY does not work with the SPH solvers"
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME)
+#error "GENERAL_RELATIVITY cannot be combined with HYDRO_EXPLICIT_SWEPT_VOLUME (GR already owns DtVolume and metric volume evolution)"
 #endif
 #ifndef GR_METRIC
 #define GR_METRIC (1)                 /* default: Kerr (Schwarzschild for GR_Spin=0) */
@@ -79,9 +86,42 @@
 #endif
 #endif
 
+#if defined(HYDRO_REGULAR_GRID) && !defined(HYDRO_REGULAR_GRID_LIMITER)
+#define HYDRO_REGULAR_GRID_LIMITER 1 /* 0=minmod, 1=MC (default), 2=van Leer, 3=MC with smooth-extrema preservation */
+#endif
+
+#if defined(HYDRO_REGULAR_GRID) && defined(HYDRO_FIX_MESH_MOTION) && (HYDRO_FIX_MESH_MOTION == 0)
+#define HYDRO_REGULAR_GRID_STATIC 1
+#else
+#define HYDRO_REGULAR_GRID_STATIC 0
+#endif
+
+/* Direct pairwise-antisymmetric conserved (Mass, Momentum, Kinetic+Thermal Energy)
+ * cell update on static regular Cartesian grids. Kept off for MAGNETIC (whose HLLD
+ * total-energy flux includes magnetic energy, Powell divB, Dedner cleaning, and
+ * non-ideal heating handled by GIZMO's standard MHD path) and GENERAL_RELATIVITY
+ * (which runs its own conserved-variable kick/predict). */
+#if HYDRO_REGULAR_GRID_STATIC && !defined(MAGNETIC) && !defined(GENERAL_RELATIVITY)
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 1
+#else
+#define HYDRO_REGULAR_GRID_CONSERVED_UPDATE 0
+#endif
+
+
 /* determine whether the mesh is adaptive via splitting/merging (refinement) or 'frozen' to the initial number of elements */
 #if !defined(PREVENT_PARTICLE_MERGE_SPLIT) && (HYDRO_FIX_MESH_MOTION<5)
 #define PREVENT_PARTICLE_MERGE_SPLIT  /* particle merging/splitting doesn't make sense with frozen grids */
+#endif
+
+/* Differentiable hydro/MHD requires synchronous global timesteps (before downstream checks like KETJU)
+ * and fixed particle count (no discrete merge/split). */
+#ifdef HYDRO_DIFFERENTIABLE
+#ifndef FORCE_EQUAL_TIMESTEPS
+#define FORCE_EQUAL_TIMESTEPS
+#endif
+#ifndef PREVENT_PARTICLE_MERGE_SPLIT
+#define PREVENT_PARTICLE_MERGE_SPLIT
+#endif
 #endif
 
 #if (defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) && !defined(HYDRO_SPH)
@@ -560,10 +600,13 @@
 #endif
 /* a chemistry library that tracks species hands each cell's result to the shared cache (store_solved_chemistry in cell_data.h), which is
    where every other module reads it: the species fractions, and for molecular networks the H2 fraction. A new library defines these two */
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1))
+#if defined(SGCHEM) && (CHEMISTRYNETWORK+0 == 5)
+#define SGCHEM_ACTS_ON_GAS /* SGChem network 5 cools the gas and follows its species (cooling/sgchem/sgchem_gas.h); network 17 is a library only */
+#endif
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_SPECIES
 #endif
-#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2))
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)) || defined(SGCHEM_ACTS_ON_GAS)
 #define EXTERNAL_CHEMISTRY_REPORTS_H2
 #endif
 #if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)
@@ -1116,6 +1159,7 @@
 #define COMPUTE_JERK_IN_GRAVTREE /* needs to be computed in order to do the Hermite integration */
 #if !(defined(SINGLE_STAR_DIRECT_GRAVITY) && ((HERMITE_INTEGRATION) == 32))
 #define HERMITE_FOREIGN_SOURCE_TABLE /* Hermite passes take a foreign Hermite-type leaf at its owner's predicted state (gravtree.cc). Not needed when Hermite covers only sinks and their mutual gravity is the direct sum, which the tree never evaluates */
+#define LET_FOREIGN_LEAF_IDS /* the imported single-particle leaves carry their particle ID (ForeignLeafID, let_data.h) */
 #endif
 #if defined(SINK_WIND_SPAWN) && !defined(MAINTAIN_TREE_IN_REARRANGE)
 #define MAINTAIN_TREE_IN_REARRANGE /* spawning winds is the one thing that re-sequences the particles while the tree is still standing, and the Hermite pass walks that tree after the source terms have run, deliberately skipping the rebuild they asked for.  Together they need a tree whose links are repaired as particles move rather than one waiting to be rebuilt.  Every other caller re-sequences either inside a decomposition or immediately before a build, so this asks nothing of a run that does not spawn. */
@@ -1429,7 +1473,7 @@
 /* the thermodynamics follows gas into the optically thick regime (cooling not restricted to optically thin gas, the infrared
    radiation that traps it, or a barotropic equation of state), so a collapsing core stalls at the opacity limit: sink formation
    and sink capture both ask this one question (after every block above that can switch on one of its inputs) */
-#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)
+#if defined(SINK_PARTICLES) && ((defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC))
 #define SINK_OPACITY_LIMIT_THERMODYNAMICS
 #endif
 
@@ -1853,6 +1897,9 @@
 #endif
 #endif
 
+#if defined(OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS) && !defined(OUTPUT_MASS_METAL_ENERGY_LEDGER)
+#error "OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
+#endif
 #ifdef OUTPUT_ENERGY_STEP_TRACE /* system/energy_step_trace.cc: E = the ledger's energy state rows; refused where E would miss a component */
 #ifndef OUTPUT_MASS_METAL_ENERGY_LEDGER
 #error "OUTPUT_ENERGY_STEP_TRACE reads the rows of OUTPUT_MASS_METAL_ENERGY_LEDGER: enable both"
@@ -2533,6 +2580,8 @@
 
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_precompiler_logic.h"
+#elif defined(KETJU_MERGE_STARS) || defined(KETJU_PN_REMNANTS) || defined(KETJU_MERGER_FILE)
+#error "KETJU_MERGE_STARS, KETJU_PN_REMNANTS and KETJU_MERGER_FILE require KETJU_REGULARIZATION"
 #endif
 
 /* SGChem chemistry (cooling/sgchem). Late in this file, after every block that switches on one of the modules it checks. */
@@ -2569,4 +2618,71 @@
 #endif
 #elif defined(CHEMISTRYNETWORK) || defined(SGCHEM_PRIMORDIAL_HELIUM)
 #error "CHEMISTRYNETWORK and SGCHEM_PRIMORDIAL_HELIUM are options of SGCHEM, which is not set"
+#endif
+
+/* Differentiable MFM/MFV Hydro & Ideal MHD (hydro/differentiable_hydro_mhd.cc):
+ * Guard unsupported physics modules at compile time. */
+#ifdef HYDRO_DIFFERENTIABLE
+#if !defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+#error "HYDRO_DIFFERENTIABLE requires HYDRO_MESHLESS_FINITE_MASS or HYDRO_MESHLESS_FINITE_VOLUME"
+#endif
+#if defined(HYDRO_SPH) || defined(HYDRO_REGULAR_GRID)
+#error "HYDRO_DIFFERENTIABLE supports MFM/MFV only; incompatible with HYDRO_SPH and HYDRO_REGULAR_GRID"
+#endif
+#if !defined(SELFGRAVITY_OFF)
+#error "HYDRO_DIFFERENTIABLE requires SELFGRAVITY_OFF (self-gravity tree adjoint is not included)"
+#endif
+#if defined(EOS_GENERAL) || defined(EOS_ELASTIC) || defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+#error "HYDRO_DIFFERENTIABLE supports ideal-gas EOS only"
+#endif
+#if defined(COOLING) || defined(GALSF) || defined(SINK_PARTICLES) || defined(RADTRANSFER) || defined(COSMIC_RAY_FLUID)
+#error "HYDRO_DIFFERENTIABLE is incompatible with COOLING, GALSF, SINK_PARTICLES, RADTRANSFER, and COSMIC_RAY_FLUID"
+#endif
+#if defined(TURB_DRIVING) || defined(TURB_DIFFUSION) || defined(CONDUCTION) || defined(VISCOSITY) || defined(MHD_NON_IDEAL)
+#error "HYDRO_DIFFERENTIABLE is incompatible with TURB_DRIVING, TURB_DIFFUSION, CONDUCTION, VISCOSITY, and MHD_NON_IDEAL"
+#endif
+#if defined(MHD_CONSTRAINED_GRADIENT) || defined(MHD_MODIFIED_GRADIENT) || defined(MHD_ALTERNATIVE_LEAPFROG_SCHEME)
+#error "HYDRO_DIFFERENTIABLE is incompatible with MHD_CONSTRAINED_GRADIENT, MHD_MODIFIED_GRADIENT, and MHD_ALTERNATIVE_LEAPFROG_SCHEME"
+#endif
+#if defined(GENERAL_RELATIVITY) || defined(GRAIN_FLUID) || defined(BOX_SHEARING) || defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE)
+#error "HYDRO_DIFFERENTIABLE is incompatible with GENERAL_RELATIVITY, GRAIN_FLUID, BOX_SHEARING, and ENERGY_ENTROPY_SWITCH_IS_ACTIVE"
+#endif
+#if defined(HYDRO_VOLUME_CORRECTIONS) || defined(HYDRO_KERNEL_SURFACE_VOLCORR) || defined(KERNEL_CRK_FACES) || defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) || defined(HYDRO_PARTITION_UNITY_IMPROVE_FD) || defined(HYDRO_FACE_VOLUME_RECONSTRUCTION_CORRECTION) || defined(HYDRO_REPLACE_RIEMANN_KT)
+#error "HYDRO_DIFFERENTIABLE is incompatible with alternate face/volume/KT hydro variants"
+#endif
+#if defined(MERGE_SPLIT_HARDCODE_MIN_MASS) || defined(PARTICLE_EXCISION) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+#error "HYDRO_DIFFERENTIABLE is incompatible with particle creation/removal flags (MERGE_SPLIT_HARDCODE_MIN_MASS, PARTICLE_EXCISION, BOX_OUTFLOW_*)"
+#endif
+#if defined(HYDRO_EXPLICIT_SWEPT_VOLUME) || defined(HYDRO_EXACT_FACE_CLOSURE) || defined(HYDRO_SHIFTED_FACE_CENTROID) || defined(HYDRO_STENCIL_ONLY_LIMITER) || defined(HYDRO_SMOOTH_EXTREMA_LIMITER) \
+    || defined(HYDRO_LLOYD_STEERING_CHI) || defined(HYDRO_EPS_PVEL_VAL) || defined(HYDRO_UNSMOOTHED_MESH_VEL) || defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) || defined(TRANSPORT_SUBCYCLE)
+#error "HYDRO_DIFFERENTIABLE has no adjoint of the swept-volume, face-closure, limiter and mesh-velocity options, or of TRANSPORT_SUBCYCLE"
+#endif
+#if defined(GRAVITY_ANALYTIC) || defined(EOS_ENFORCE_ADIABAT) || defined(HYDRO_GENERATE_TARGET_MESH) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) \
+    || (SLOPE_LIMITER_TOLERANCE == 0) || (defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION != 5) && (HYDRO_FIX_MESH_MOTION != 7))
+#error "HYDRO_DIFFERENTIABLE has no adjoint of analytic gravity, an imposed adiabat, target-mesh generation, reflecting walls, SLOPE_LIMITER_TOLERANCE=0, or mesh motions other than 5 and 7"
+#endif
+#if defined(GAMMA_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC) || defined(EOS_SUBSTELLAR_ISM) || defined(EOS_TRUELOVE_PRESSURE) || defined(TRUELOVE_CRITERION_PRESSURE) || defined(FORCE_ENTROPIC_EOS_BELOW) \
+    || defined(FREEZE_HYDRO) || defined(BOX_BND_PARTICLES) || defined(MHD_BATTERY_MECHANISMS) || defined(COOL_DISK_BETA) || defined(CBE_INTEGRATOR) || defined(DM_HEATING)
+#error "HYDRO_DIFFERENTIABLE has no adjoint of modified equations of state, FREEZE_HYDRO, BOX_BND_PARTICLES, MHD_BATTERY_MECHANISMS, COOL_DISK_BETA, CBE_INTEGRATOR or DM_HEATING"
+#endif
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(KETJU_REGULARIZATION)
+#error "HYDRO_DIFFERENTIABLE is incompatible with SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM and KETJU_REGULARIZATION"
+#endif
+#endif
+
+/* static regular grid: ideal-gas Riemann fast path, decided here after every block that can switch on EOS_GENERAL */
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && !defined(EOS_GENERAL) \
+    && !defined(EOS_TILLOTSON) && !defined(EOS_ELASTIC) && !defined(EOS_ANEOS) \
+    && !defined(HYDRO_REPLACE_RIEMANN_KT)
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 1
+#else
+#define HYDRO_REGULAR_GRID_LUNA_RIEMANN 0
+#endif
+
+#if HYDRO_REGULAR_GRID_CONSERVED_UPDATE && defined(METALS)
+#error "HYDRO_REGULAR_GRID (static, conserved update) does not carry metals across the faces correctly yet: METALS is not supported with it"
+#endif
+
+#if defined(HYDRO_EXACT_FACE_CLOSURE) && !defined(HYDRO_FACE_CLOSURE_ACTIVE_FRAC)
+#define HYDRO_FACE_CLOSURE_ACTIVE_FRAC 0.05 /* run.cc and hydro_corridor.cc read it */
 #endif

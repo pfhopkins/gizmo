@@ -87,8 +87,8 @@ static long scan_block_for_coincident(struct peano_hilbert_data *m, int n, long 
  *  particle's own kernel/softening scale when that is available, and why the displacement is a
  *  small fraction of it rather than a fraction of order one.
  */
-/*! The separation below which two coordinates carry no information: displacing by less than this
- *  is lost in the mantissa, so particles this close cannot be told apart or pushed apart. */
+/*! Conservative minimum repair displacement scaled by the coordinate magnitude.
+ *  Use it also to exclude very close particles when estimating the local separation scale. */
 static double coordinate_resolution_floor(int i)
 {
     double xmax = fabs(P[i].Pos[0]);
@@ -150,9 +150,10 @@ static int positions_are_coincident(int iu, int iv, int blk_lo, int blk_hi)
 {
     if(P[iu].Pos[0] == P[iv].Pos[0] && P[iu].Pos[1] == P[iv].Pos[1] && P[iu].Pos[2] == P[iv].Pos[2]) {return 1;}
     const char *src; double s = coincident_local_scale(iu, blk_lo, blk_hi, &src);
-    if(!(s > 0)) {return 0;}
-    double tol = COINCIDENT_DETECT_FRACTION * EPSILON_FOR_TREERND_SUBNODE_SPLITTING * s;
-    if(tol < coordinate_resolution_floor(iu)) {return 0;}   /* below this nothing can be separated anyway */
+    if(!(s > 0) || !std::isfinite(s)) {return 0;}
+    /* Detect close pairs even when the proposed displacement is too small to repair them.
+     * The repair pass checks that floor and reports failures through the normal startup stop. */
+    const double tol = COINCIDENT_DETECT_FRACTION * EPSILON_FOR_TREERND_SUBNODE_SPLITTING * s;
     double dx = P[iu].Pos[0] - P[iv].Pos[0], dy = P[iu].Pos[1] - P[iv].Pos[1], dz = P[iu].Pos[2] - P[iv].Pos[2];
     return (dx*dx + dy*dy + dz*dz) < tol*tol;
 }
@@ -194,10 +195,10 @@ static void coincident_repair_direction(MyIDType id, unsigned long long ordinal,
 static int repair_coincident_pair(int iu, int iv, int blk_lo, int blk_hi)
 {
     const char *src; double s = coincident_local_scale(iu, blk_lo, blk_hi, &src);
-    if(s <= 0) {return 1;}
+    if(!(s > 0) || !std::isfinite(s)) {return 1;}
 
     double delta = EPSILON_FOR_TREERND_SUBNODE_SPLITTING * s;
-    if(delta < coordinate_resolution_floor(iu)) {return 2;}   /* would be lost in the mantissa */
+    if(delta < coordinate_resolution_floor(iu)) {return 2;}   /* below the minimum safe repair displacement */
     if(delta > 0.1 * s) {return 3;}                        /* must not reorder against the neighbours */
 
     /* One ordinal per repair on this rank, so the members of a single degenerate group -- which
@@ -481,36 +482,39 @@ int peano_hilbert_order(void)
       if(ndup_local > 0)
         {
           coincident_pass(1, 0, &nfailed);          /* separate them, preserving each pair's centre of mass */
-          ndup_local = coincident_pass(0, 0, &nfailed) + nfailed;   /* whatever could not be repaired remains fatal */
+          ndup_local = coincident_pass(0, 0, &nfailed); /* keep diagnostics for pairs that remain after repair */
         }
 #endif
     }
 
-  /* every rank reduces the same total and so stops together: no peer is left in a collective */
-  long ndup_total = 0;
-  MPI_Allreduce(&ndup_local, &ndup_total, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
-  if(ndup_total > 0)
+  /* Keep remaining pairs and failed repair attempts separate. Either requires a collective stop. */
+  const long local_counts[2] = {ndup_local, nfailed};
+  long total_counts[2];
+  MPI_Allreduce(local_counts, total_counts, 2, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+  const long ndup_total = total_counts[0], nfailed_total = total_counts[1];
+  if(ndup_total > 0 || nfailed_total > 0)
     {
       if(ThisTask == 0)
         {
-          printf("\nProblem: found %ld coincident particle pair%s (first few listed above).\n"
-                 "Coincident particles are never valid: they have no relative geometry for a neighbor search or an\n"
-                 "opening criterion to act on, and any pair term that divides by their separation is undefined.\n",
-                 ndup_total, (ndup_total == 1) ? "" : "s");
+          if(ndup_total > 0)
+            {printf("\nProblem: %ld coincident particle pair%s still present (first few listed above).\n",
+                    ndup_total, (ndup_total == 1) ? "" : "s");}
+          if(nfailed_total > 0)
+            {printf("Could not safely apply %ld coincident-pair repair%s.\n",
+                    nfailed_total, (nfailed_total == 1) ? "" : "s");}
+          printf("Coincident particles have no relative geometry for a neighbor search or an opening criterion,\n"
+                 "and pair terms that divide by their separation are undefined.\n");
           if(first_ordering)
             {
               printf("The input check also counts pairs that are not identical to the bit but sit far below the local\n"
                      "scale: with equal mass and velocity such a pair co-moves, and roundoff erases the offset until\n"
                      "the positions collapse onto each other mid-run.\n");
 #ifdef IO_REPAIR_COINCIDENT_POSITIONS
-              printf("IO_REPAIR_COINCIDENT_POSITIONS is enabled, but these could not be repaired: no displacement\n"
-                     "exists that is at once above the resolution of the coordinates and below the local physical\n"
-                     "scale, so separating them would change the problem. Fix the input file.\n");
+              printf("IO_REPAIR_COINCIDENT_POSITIONS could not clear the startup check.\n"
+                     "Check the input or checkpoint for near-coincident positions and invalid local scales.\n");
 #else
-              printf("These came in with the initial conditions: separate or merge them and rerun, or build with\n"
-                     "IO_REPAIR_COINCIDENT_POSITIONS to have the code separate them at startup. Separating them by\n"
-                     "hand only works if the displacement is a real fraction of the local spacing -- a nudge of a\n"
-                     "few ulp is undone by roundoff within a few hundred steps.\n");
+              printf("These pairs are present at startup. Fix the input or checkpoint, or use\n"
+                     "IO_REPAIR_COINCIDENT_POSITIONS when the local scale permits a safe displacement.\n");
 #endif
             }
           else

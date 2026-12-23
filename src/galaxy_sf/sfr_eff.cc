@@ -999,7 +999,9 @@ void star_formation_parent_routine(void)
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
     } //(tot_spawned > 0 || tot_converted > 0)
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    LEDGER_STEP("pre_collect_gas");
     sum_mass_stars += single_stars_collect_gas(tot_spawned, tot_awaiting_gas_collection); /* new single stars take their drawn mass from the gas around them */
+    LEDGER_STEP("post_collect_gas");
 #endif
     
     for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}

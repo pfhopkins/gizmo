@@ -209,7 +209,9 @@
 #endif
 
 
-#if !(defined(RT_HYDROGEN_GAS_ONLY) || (defined(CHIMES_HYDROGEN_ONLY) && !defined(METALS))) || defined(RT_CHEM_PHOTOION_HE)
+#if defined(SGCHEM_ACTS_ON_GAS) && !defined(SGCHEM_PRIMORDIAL_HELIUM)
+#define  HYDROGEN_MASSFRAC 0.7065 /*!< the chemistry's helium, 0.1 per hydrogen nucleus, and about solar metals */
+#elif !(defined(RT_HYDROGEN_GAS_ONLY) || (defined(CHIMES_HYDROGEN_ONLY) && !defined(METALS))) || defined(RT_CHEM_PHOTOION_HE)
 #define  HYDROGEN_MASSFRAC 0.76 /*!< mass fraction of hydrogen, relevant only for radiative cooling */
 #else
 #define  HYDROGEN_MASSFRAC 1.0  /*!< mass fraction of hydrogen, relevant only for radiative cooling */
