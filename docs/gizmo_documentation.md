@@ -4394,9 +4394,9 @@ When running with `HYDRO_DIFFERENTIABLE`, the reverse-mode adjoint sweep at the 
 
 **DiffDensityTol**: Relative neighbor-count tolerance applied to `density()` under `HYDRO_DIFFERENTIABLE` so the implicit-function-theorem kernel-radius adjoint is accurate (default `1e-11`, matching high-precision finite-difference verification; setting `1e-6`–`1e-5` accelerates iterative optimization such as Adam/L-BFGS substantially in strong shocks).
 
-**DiffAdjointSeedFile**: Path to an HDF5 file containing `/PartType0/ParticleIDs` and any subset of `dL_dCoordinates`, `dL_dVelocities`, `dL_dMasses`, `dL_dInternalEnergy`, `dL_dMagneticField`, and `dL_dDivergenceOfMagneticField` specifying $\partial \mathcal{L}/\partial y(t_{\rm max})$ for the reverse sweep.
+**DiffAdjointSeedFile**: Path to an HDF5 file containing `/PartType0/ParticleIDs` and any subset of `dL_dCoordinates`, `dL_dVelocities`, `dL_dMasses`, `dL_dInternalEnergy`, `dL_dMagneticField`, and `dL_dPhi` (the Dedner cleaning field as the code stores it, not the divergence) specifying $\partial \mathcal{L}/\partial y(t_{\rm max})$ for the reverse sweep.
 
-**DiffAdjointGradFile**: Output HDF5 path where the reverse sweep writes initial-condition sensitivities (`ParticleIDs`, `dL_dCoordinates`, `dL_dVelocities`, `dL_dMasses`, `dL_dInternalEnergy`, and under `MAGNETIC`, `dL_dMagneticField` / `dL_dDivergenceOfMagneticField`) sorted by `ParticleIDs` (defaults to `<OutputDir>/adjoint_grad.hdf5`).
+**DiffAdjointGradFile**: Output HDF5 path where the reverse sweep writes initial-condition sensitivities (`ParticleIDs`, `dL_dCoordinates`, `dL_dVelocities`, `dL_dMasses`, `dL_dInternalEnergy`, and under `MAGNETIC`, `dL_dMagneticField` / `dL_dPhi`) sorted by `ParticleIDs` (defaults to `<OutputDir>/adjoint_grad.hdf5`).
 
 
 When running the code with an SPH hydro solver, some additional parameters are required to control the artificial dissipation terms needed to stabilize all SPH methods. These are usually set to recommended values, unless `DEVELOPER_MODE` is enabled, then they can be set manually

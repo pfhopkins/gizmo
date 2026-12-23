@@ -2625,6 +2625,10 @@
     || defined(HYDRO_LLOYD_STEERING_CHI) || defined(HYDRO_EPS_PVEL_VAL) || defined(HYDRO_UNSMOOTHED_MESH_VEL) || defined(HYDRO_DISABLE_ENTROPIC_FACE_SWITCH) || defined(TRANSPORT_SUBCYCLE)
 #error "HYDRO_DIFFERENTIABLE has no adjoint of the swept-volume, face-closure, limiter and mesh-velocity options, or of TRANSPORT_SUBCYCLE"
 #endif
+#if defined(GRAVITY_ANALYTIC) || defined(EOS_ENFORCE_ADIABAT) || defined(HYDRO_GENERATE_TARGET_MESH) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) \
+    || (SLOPE_LIMITER_TOLERANCE == 0) || (defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION != 5) && (HYDRO_FIX_MESH_MOTION != 7))
+#error "HYDRO_DIFFERENTIABLE has no adjoint of analytic gravity, an imposed adiabat, target-mesh generation, reflecting walls, SLOPE_LIMITER_TOLERANCE=0, or mesh motions other than 5 and 7"
+#endif
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) || defined(KETJU_REGULARIZATION)
 #error "HYDRO_DIFFERENTIABLE is incompatible with SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM and KETJU_REGULARIZATION"
 #endif

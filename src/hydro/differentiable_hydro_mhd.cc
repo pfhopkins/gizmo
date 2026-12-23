@@ -16,6 +16,7 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <climits>
 #include <unordered_map>
 #include <vector>
 
@@ -512,13 +513,24 @@ static void ghost_forward_sync_scalar(double *buf)
 /* ============================================================================
  * HDF5 Adjoint Seed Reader & Gradient Snapshot Writer (ordered by ParticleIDs)
  * ============================================================================ */
-static bool read_h5_dataset_if_present(hid_t grp, const char *name, std::vector<double> &out, size_t expected_elems)
+static hssize_t h5_dataset_size(hid_t dset)
 {
-    if(H5Lexists(grp, name, H5P_DEFAULT) <= 0) {return false;}
+    hid_t sp = H5Dget_space(dset);
+    const hssize_t n = (sp < 0) ? -1 : H5Sget_simple_extent_npoints(sp);
+    if(sp >= 0) {H5Sclose(sp);}
+    return n;
+}
+
+/* a seed field the file does not have is zero; returns false for one of the wrong size or that cannot be read */
+static bool read_h5_seed(hid_t grp, const char *name, std::vector<double> &out, size_t expected_elems)
+{
+    out.assign(expected_elems, 0.0);
+    if(H5Lexists(grp, name, H5P_DEFAULT) <= 0) {return true;}
     hid_t dset = H5Dopen2(grp, name, H5P_DEFAULT);
     if(dset < 0) {return false;}
-    out.resize(expected_elems);
-    herr_t status = H5Dread(dset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, out.data());
+    const bool fits = (h5_dataset_size(dset) == static_cast<hssize_t>(expected_elems));
+    if(!fits) {printf("HYDRO_DIFFERENTIABLE: %s in the seed file does not have %zu values\n", name, expected_elems);}
+    const herr_t status = fits ? H5Dread(dset, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, out.data()) : -1;
     H5Dclose(dset);
     return (status >= 0);
 }
@@ -536,11 +548,12 @@ static bool seed_final_adjoints(std::vector<DiffAdjointParticle> &adj)
         {
             for(int d = 0; d < NUMDIMS; ++d) {adj[i].pos_bar[d] = P[i].Pos[d];}
             for(int d = 0; d < 3; ++d)       {adj[i].vel_bar[d] = P[i].Vel[d];}
-            adj[i].mass_bar = P[i].Mass;
-            adj[i].u_bar    = CellP[i].InternalEnergy;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-            adj[i].mass_true_bar = CellP[i].MassTrue;
+            adj[i].mass_true_bar = CellP[i].MassTrue; /* the same mass as P.Mass here: seeded once */
+#else
+            adj[i].mass_bar = P[i].Mass;
 #endif
+            adj[i].u_bar    = CellP[i].InternalEnergy;
 #ifdef MAGNETIC
             for(int d = 0; d < 3; ++d) {adj[i].b_bar[d] = CellP[i].B[d];}
 #ifdef DIVBCLEANING_DEDNER
@@ -582,24 +595,21 @@ static bool seed_final_adjoints(std::vector<DiffAdjointParticle> &adj)
                 }
                 else
                 {
-                    hid_t sp = H5Dget_space(ds_id);
-                    hsize_t dims[2] = {0, 0};
-                    H5Sget_simple_extent_dims(sp, dims, nullptr);
-                    n_seed_ll = static_cast<long long>(dims[0]);
+                    n_seed_ll = static_cast<long long>(h5_dataset_size(ds_id));
+                    if(n_seed_ll < 0) {n_seed_ll = 0; ok = 0;}
                     ids.resize(static_cast<size_t>(n_seed_ll));
-                    H5Dread(ds_id, H5T_NATIVE_ULLONG, H5S_ALL, H5S_ALL, H5P_DEFAULT, ids.data());
-                    H5Sclose(sp);
+                    if(H5Dread(ds_id, H5T_NATIVE_ULLONG, H5S_ALL, H5S_ALL, H5P_DEFAULT, ids.data()) < 0) {ok = 0;}
                     H5Dclose(ds_id);
 
                     const size_t n = static_cast<size_t>(n_seed_ll);
-                    if(!read_h5_dataset_if_present(grp, "dL_dCoordinates", dpos, 3 * n)) {dpos.assign(3 * n, 0.0);}
-                    if(!read_h5_dataset_if_present(grp, "dL_dVelocities", dvel, 3 * n))  {dvel.assign(3 * n, 0.0);}
-                    if(!read_h5_dataset_if_present(grp, "dL_dMasses", dmass, n))         {dmass.assign(n, 0.0);}
-                    if(!read_h5_dataset_if_present(grp, "dL_dInternalEnergy", du, n))    {du.assign(n, 0.0);}
+                    if(!read_h5_seed(grp, "dL_dCoordinates", dpos, 3 * n)) {ok = 0;}
+                    if(!read_h5_seed(grp, "dL_dVelocities", dvel, 3 * n)) {ok = 0;}
+                    if(!read_h5_seed(grp, "dL_dMasses", dmass, n)) {ok = 0;}
+                    if(!read_h5_seed(grp, "dL_dInternalEnergy", du, n)) {ok = 0;}
 #ifdef MAGNETIC
-                    if(!read_h5_dataset_if_present(grp, "dL_dMagneticField", db, 3 * n)) {db.assign(3 * n, 0.0);}
+                    if(!read_h5_seed(grp, "dL_dMagneticField", db, 3 * n)) {ok = 0;}
 #ifdef DIVBCLEANING_DEDNER
-                    if(!read_h5_dataset_if_present(grp, "dL_dDivergenceOfMagneticField", dphi, n)) {dphi.assign(n, 0.0);}
+                    if(!read_h5_seed(grp, "dL_dPhi", dphi, n)) {ok = 0;}
 #endif
 #endif
                 }
@@ -609,7 +619,12 @@ static bool seed_final_adjoints(std::vector<DiffAdjointParticle> &adj)
         }
     }
     MPI_Bcast(&ok, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(!ok) {return false;}
+    if(!ok)
+    {
+        if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: the seed file '%s' could not be used; no gradients are written.\n", All.DiffAdjointSeedFile); fflush(stdout);}
+        endrun(88405);
+        return false;
+    }
     MPI_Bcast(&n_seed_ll, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
     const size_t n = static_cast<size_t>(n_seed_ll);
     if(ThisTask != 0)
@@ -788,7 +803,7 @@ static void write_adjoint_gradients_hdf5(const std::vector<DiffAdjointParticle> 
 #ifdef MAGNETIC
     write_h5_dataset_2d(grp, "dL_dMagneticField", db, n);
 #ifdef DIVBCLEANING_DEDNER
-    write_h5_dataset_1d(grp, "dL_dDivergenceOfMagneticField", dphi);
+    write_h5_dataset_1d(grp, "dL_dPhi", dphi);
 #endif
 #endif
     H5Gclose(grp);
@@ -2199,7 +2214,7 @@ static void execute_corridor_adjoint_kernels(const nlr_external_csr *csr, DiffCo
 #endif
     /* Build pre-hydro_force divB values for current local particles (needed by gradients' alim2) */
     std::vector<double> div_b_prev_vals(n_local, 0.0);
-    if(!apply_init_b_conversion && !DiffPreStepSnapshot.gas.empty())
+    if(!apply_init_b_conversion) /* the same on all tasks: the gather below is collective, also for a task without gas */
     {
         if(NTask == 1)
         {
@@ -3547,6 +3562,11 @@ void gizmo_diff_init_and_capture_ic(void)
     {
         if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: the run has %lld particles that are not gas; the checkpoints hold gas only.\n", not_gas);}
         endrun(88404);
+    }
+    if(static_cast<double>(All.TotN_gas) * sizeof(DiffAdjointParticle) > static_cast<double>(INT_MAX))
+    {
+        if(ThisTask == 0) {printf("HYDRO_DIFFERENTIABLE: %lld gas cells; at most %lld are possible (every task holds the adjoints of all cells).\n", (long long)All.TotN_gas, (long long)(INT_MAX / sizeof(DiffAdjointParticle)));}
+        endrun(88406);
     }
     DiffInitialized = true;
     DiffReplaying = false;
