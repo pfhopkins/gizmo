@@ -196,17 +196,24 @@ constexpr Field catalogue[] = {
 #endif
 #endif
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
-    C_FIELD(Rad_Flux_UV, "code incident flux or shielded Habing flux", Rebuildable, Intensive, "tree estimate then self-shielding"),
-    C_FIELD(Rad_Flux_EUV, "code incident flux or shielded Habing flux", Rebuildable, Intensive, "tree estimate then self-shielding"),
+#ifdef COOLING
+    C_FIELD(Rad_Flux_UV, "code incident flux or shielded Habing flux", Rebuildable, Intensive, "tree, shielding and optional local HII updates"),
+    C_FIELD(Rad_Flux_EUV, "code incident flux or shielded Habing flux", Rebuildable, Intensive, "tree, shielding and optional local HII updates"),
+#else
+    C_FIELD(Rad_Flux_UV, "code tree flux with optional local HII increment", Rebuildable, Intensive, "tree and optional local HII updates"),
+    C_FIELD(Rad_Flux_EUV, "code tree flux with optional local HII increment", Rebuildable, Intensive, "tree and optional local HII updates"),
+#endif
 #endif
 #ifdef SINK_COMPTON_HEATING
     C_FIELD(Rad_Flux_AGN, "code incident energy flux", Rebuildable, Intensive, "last gravity tree evaluation"),
 #endif
+#ifdef SINK_PARTICLES
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
     P_FIELD(Sink_AccretionDeficit, "mass", Pending, Extensive, "continuous inflow minus discrete catch-up"),
 #endif
 #ifdef SINK_FOLLOW_ACCRETED_ANGMOM
-    P_FIELD(Sink_Specific_AngMom, "angular momentum per mass", Primary, Intensive, "current sink state"),
+    P_FIELD(Sink_Specific_AngMom, "sink angular momentum per mass or initialized unit direction", Primary, Intensive, "current sink or stellar state"),
+#endif
 #endif
 #ifdef MAGNETIC
     C_FIELD(BField_prerefinement, "native magnetic field", Pending, Intensive, "before volume remap"),
@@ -214,9 +221,10 @@ constexpr Field catalogue[] = {
     C_FIELD(Phi, "mass-weighted cleaning scalar", Primary, Extensive, "last cleaning kick"),
     C_FIELD(PhiPred, "mass-weighted cleaning scalar", Predicted, Extensive, "prediction time"),
     C_FIELD(DtPhi, "mass-weighted cleaning scalar per time", Pending, Extensive, "hydro source interval"),
-    C_FIELD(DtB_PhiCorr, "native magnetic volume integral per time", Pending, Extensive, "raw face cleaning interval"),
+    C_FIELD(DtB_PhiCorr, "native magnetic volume integral per time", Rebuildable, Extensive, "raw correction folded into DtB at finalization"),
 #endif
 #endif
+    C_FIELD(recent_refinement_flag, "refinement status", Pending, Discrete, "awaiting density finalization"),
 };
 
 #undef C_FIELD
