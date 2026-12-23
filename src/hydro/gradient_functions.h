@@ -1229,7 +1229,7 @@ gradient_finalize_ags_zeta_impl(MyFloat& ags_z, double numngb_i, double h_i, dou
     const double ngb_eff = pow(numngb_i, NUMDIMS);
     /* zeta carries dh/dn: it vanishes where the softening is held at the floor or at an upper limit (the hard limit or the
        PM split scale, gas_adaptive_softening_upper_limit) instead of following the kernel radius */
-    int softening_is_free = (h_i > All.ForceSoftening[0]) && (h_i < gas_adaptive_softening_upper_limit(pos_i));
+    volatile int softening_is_free = (h_i > All.ForceSoftening[0]) && (h_i < gas_adaptive_softening_upper_limit(pos_i));   /* volatile: a runtime gate in device code */
     if((fabs(ngb_eff - All.DesNumNgb) / All.DesNumNgb < 0.05)
        && (h_i > 1.001 * All.MinKernelRadius)
        && (h_i < 0.999 * All.MaxKernelRadius) && softening_is_free) {
