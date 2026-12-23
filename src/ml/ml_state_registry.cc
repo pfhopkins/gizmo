@@ -208,6 +208,15 @@ constexpr Field catalogue[] = {
 #ifdef SINK_FOLLOW_ACCRETED_ANGMOM
     P_FIELD(Sink_Specific_AngMom, "angular momentum per mass", Primary, Intensive, "current sink state"),
 #endif
+#ifdef MAGNETIC
+    C_FIELD(BField_prerefinement, "native magnetic field", Pending, Intensive, "before volume remap"),
+#ifdef DIVBCLEANING_DEDNER
+    C_FIELD(Phi, "mass-weighted cleaning scalar", Primary, Extensive, "last cleaning kick"),
+    C_FIELD(PhiPred, "mass-weighted cleaning scalar", Predicted, Extensive, "prediction time"),
+    C_FIELD(DtPhi, "mass-weighted cleaning scalar per time", Pending, Extensive, "hydro source interval"),
+    C_FIELD(DtB_PhiCorr, "native magnetic volume integral per time", Pending, Extensive, "raw face cleaning interval"),
+#endif
+#endif
 };
 
 #undef C_FIELD
