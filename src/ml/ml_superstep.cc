@@ -2248,25 +2248,8 @@ static bool ml_ss_cycle_decomposed_betacool_pdv_dev(
 
         auto apply_floquet_cycles = [&](double n_c, double r_scale) -> bool {
             if(!(n_c >= 1.0)) {return true;}
-            if(n_c == 1.0) {
-                double inv_s[N_Q];
-                for(int q = 0; q < N_Q; q++) {inv_s[q] = inv_c[q] * r_scale;}
-                double uc1 = u_cur, dc1 = 0.0;
-                if(!ml_ss_integrate_binned_thermo_dev(dt_c, inv_s, dp_c, N_Q, pdv_scale, lam_h, u_cur, u_irr, u_min,
-                                                      beta_on, beta_v, uc1, dc1)) {return false;}
-                u_cur    = uc1;
-                duc_tot += dc1;
-                return true;
-            }
-            CycleMap48 cm{};
-            if(!build_rescaled_c0_map_48(r_scale, cm)) {return false;}
-            const double A = cm.A, B = cm.B, C = cm.C, D = cm.D;
-            const double A_N = pow(A, n_c);
-            const double one_m_A = 1.0 - A;
-            const double S_N = (fabs(one_m_A) > 1.0e-12) ? ((1.0 - A_N) / one_m_A) : n_c;
-            const double u_end_aff = A_N * u_cur + B * S_N;
-            if(!isfinite(u_end_aff) || u_end_aff <= 1.01 * u_min) {return false;}
-            /* Certify microstep-level floor inactivity across ALL 48 bins BEFORE accepting affine shortcut (R14 P0-3) */
+            /* Certify microstep-level floor inactivity across ALL 48 bins BEFORE accepting Floquet
+             * or binned cycle integration (R14 P0-3: any floor-crossing cycle routes to exact kdk_fallback!) */
             const double u_sc_f = ((u_cur > u_irr) ? u_cur : u_irr) + u_min + 1.0e-30;
             auto check_no_floor = [&](double u_start) -> bool {
                 double ut = u_start;
@@ -2292,21 +2275,26 @@ static bool ml_ss_cycle_decomposed_betacool_pdv_dev(
                 }
                 return true;
             };
-            if(!check_no_floor(u_cur) || !check_no_floor(u_end_aff)) {
-                if(n_c <= 64.0) {
-                    double inv_s[N_Q];
-                    for(int q = 0; q < N_Q; q++) {inv_s[q] = inv_c[q] * r_scale;}
-                    const int nc_i = (int)n_c;
-                    for(int ci = 0; ci < nc_i; ci++) {
-                        double uc_i = u_cur, dc_i = 0.0;
-                        if(!ml_ss_integrate_binned_thermo_dev(dt_c, inv_s, dp_c, N_Q, pdv_scale, lam_h, u_cur, u_irr, u_min,
-                                                              beta_on, beta_v, uc_i, dc_i)) {return false;}
-                        u_cur = uc_i; duc_tot += dc_i;
-                    }
-                    return true;
-                }
-                return false;
+            if(n_c == 1.0) {
+                if(!check_no_floor(u_cur)) {return false;}
+                double inv_s[N_Q];
+                for(int q = 0; q < N_Q; q++) {inv_s[q] = inv_c[q] * r_scale;}
+                double uc1 = u_cur, dc1 = 0.0;
+                if(!ml_ss_integrate_binned_thermo_dev(dt_c, inv_s, dp_c, N_Q, pdv_scale, lam_h, u_cur, u_irr, u_min,
+                                                      beta_on, beta_v, uc1, dc1)) {return false;}
+                u_cur    = uc1;
+                duc_tot += dc1;
+                return true;
             }
+            CycleMap48 cm{};
+            if(!build_rescaled_c0_map_48(r_scale, cm)) {return false;}
+            const double A = cm.A, B = cm.B, C = cm.C, D = cm.D;
+            const double A_N = pow(A, n_c);
+            const double one_m_A = 1.0 - A;
+            const double S_N = (fabs(one_m_A) > 1.0e-12) ? ((1.0 - A_N) / one_m_A) : n_c;
+            const double u_end_aff = A_N * u_cur + B * S_N;
+            if(!isfinite(u_end_aff) || u_end_aff <= 1.01 * u_min) {return false;}
+            if(!check_no_floor(u_cur) || !check_no_floor(u_end_aff)) {return false;}
             const double sum_u = u_cur * S_N +
                 B * ((fabs(one_m_A) > 1.0e-12) ? ((n_c - S_N) / one_m_A) : (0.5 * n_c * (n_c - 1.0)));
             const double dc_N = C * sum_u + D * n_c;
@@ -15868,8 +15856,8 @@ bool ml_superstep_self_test_all(MPI_Comm comm)
                             {z_vz, 0.0,         0.5 * ML_SS_PI / nu_vz, 0.30,  0.10,  1.0e-4, 2.0, 0, 0},
                             /* 1: cooled quarter bounce */
                             {z_vz, 0.0,         0.5 * ML_SS_PI / nu_vz, 0.30,  0.10,  1.0e-4, 2.0, 1, 1},
-                            /* 2: cooled FULL bounce (hz1==hz0, u0==u_irr -> nonzero asymmetric shift!) */
-                            {z_vz, 0.0,         2.0 * ML_SS_PI / nu_vz, 0.01,  0.01,  1.0e-4, 1.0, 1, 2},
+                            /* 2: cooled FULL bounce (hz1==hz0, u0==u_irr -> 6.2% asymmetric shift, small z/R=0.04!) */
+                            {0.02, 0.0,         2.0 * ML_SS_PI / nu_vz, 0.0025, 0.0025, 1.0e-4, 1.0, 1, 2},
                             /* 3: FLOOR-CROSSING FULL bounce (expands into u_min=0.001 mid-bounce!) */
                             {0.0,  nu_vz*z_vz,  2.0 * ML_SS_PI / nu_vz, 0.002, 0.002, 0.001,  1.0, 1, 3}
                         };
