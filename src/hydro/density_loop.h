@@ -58,6 +58,19 @@
 
 #include <vector>
 
+enum class DensityOutputAuthority : unsigned char { Unavailable, LocalEmpty, Host, Mixed, Device };
+
+struct DensityOutputReceipt {
+    long long step = -1;
+    integertime time = -1;
+    particle_arena::LayoutStamp layout{};
+    int finalized_count = 0;
+    DensityOutputAuthority authority = DensityOutputAuthority::Unavailable;
+};
+
+// Valid for the current density call only. Consumers first pass the existing after-density stop vote.
+DensityOutputReceipt density_output_receipt();
+
 /* Shared host+device power helpers for NUMDIMS-dependent density normalization (single source of truth
  * shared between DensitySpec::after_iter_body and density_finalize_post_runner). */
 KOKKOS_INLINE_FUNCTION static double density_pow_ndims(double x)
@@ -594,6 +607,9 @@ struct DensitySpec {
         int partial_finalized_on_device = 0;
         int device_finalize_failed     = 0;
         int host_buffers_ready         = 0;
+        int device_finalized_count     = 0;
+        bool native_radius_marked      = false;
+        bool staged_radius_marked      = false;
     };
 
     /* J-side write invariant. */
@@ -613,6 +629,7 @@ struct DensitySpec {
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
 
     static bool prepare_host_writeback(const neighbor_loop_args& args, int num_active);
+    static void note_masked_device_finalized(const neighbor_loop_args& args, int count);
     static bool device_iterative_writeback_enabled(const neighbor_loop_args& args, int num_active);
     static int  apply_active_writeback_iterative_device(const neighbor_loop_args& args,
                                                         const DeviceContext& ctx,

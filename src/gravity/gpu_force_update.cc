@@ -62,6 +62,9 @@
 #include "forcetree.h"
 #include "pm_highres_region.h"          /* pmforce_is_particle_high_res + compute_force_softening_kernel_radius_P SSOT */
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound; particle_radius_growth_rate */
+#define GIZMO_TIMESTEP_CONTROL_DEVICE
+#include "../core/timestep_control.h"
+#undef GIZMO_TIMESTEP_CONTROL_DEVICE
 #include "../domain/domain_cost_functions.h" /* domain_gas_work_weight_core for fused GPU timestep work record */
 #include "ags_functions.h"                /* particle_radius_drifts_with_divergence_P */
 #include "../mesh/nlr_radius_policy.h"    /* force_hmax_per_type_radius */
@@ -633,12 +636,12 @@ void gpu_force_kick_prepare_treebuild()
     }
 }
 
-bool gpu_force_update_tree_wave65a(void)
+bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous)
 {
     kick_diag.wave65a_attempts++;
     const int n = Numnodestree, ntop = NTopnodes, base = All.TreeNodeIndexBase;
     const int np = NumPart;
-    const int nactive = step_active_iteration_count();
+    const int nactive = previous ? previous->count : step_active_iteration_count();
     const integertime ti = gizmo_host_ti_current();
     const auto *soa = gpu_gravity_tree_soa();
     if(!Nodes || !Extnodes || !Father || !soa || !soa->father || !soa->vmax || !soa->bitflags ||
@@ -665,7 +668,7 @@ bool gpu_force_update_tree_wave65a(void)
         const auto *cells = gpu_particles_arena_CellP();
         auto *soa_vmax = soa->vmax;
         auto *soa_flags = soa->bitflags;
-        const int *ids = step_active_device_ids();
+        const int *ids = previous ? previous->ids : step_active_device_ids();
         const auto fraction = (double)nactive / std::max(1, ghost_get_num_local());
         const bool sparse = nactive <= 512 && fraction < All.TreeUpdateFullSweep_ActiveFraction;
         const int send_capacity = sparse ? std::min(ntop, nactive) : ntop;
@@ -791,7 +794,8 @@ bool gpu_force_update_tree_wave65a(void)
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
         {
             using namespace particle_arena;
-            wait_host_ready(fields(FG_GEOM) | fields(FG_STELLAR) | fields(FG_RT) | fields(FG_SINK),
+            wait_host_ready(fields(FG_GEOM) | fields(FG_STELLAR) | fields(FG_RT) | fields(FG_SINK)
+                            | fields(FG_THERM_COOL) | fields(FG_COLD_ALL),
                             "gpu_force_update_tree_rt_lumpos");
         }
         step_materialize_active();
@@ -813,7 +817,7 @@ bool gpu_force_update_tree_wave65a(void)
         {
             using namespace particle_arena;
             FieldMask kick_reads = fields(FG_GEOM) | fields(FG_TIMEBIN);
-#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0))
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) || (defined(SINGLE_STAR_TIMESTEPPING) && (SINGLE_STAR_TIMESTEPPING > 0)) || defined(DILATION_FOR_STELLAR_KINEMATICS_ONLY)
             kick_reads |= fields(FG_COLD_ALL);
 #endif
             kick_phase.begin(kick_reads, fields(FG_GEOM), "gpu_force_update_tree_wave65a");
@@ -1632,9 +1636,6 @@ struct ActiveBins {
 #include "../core/timestep_functions.h"
 #undef GIZMO_TIMESTEP_ASSIGN_DEVICE
 
-#define GIZMO_TIMESTEP_CONTROL_DEVICE
-#include "../core/timestep_control.h"
-#undef GIZMO_TIMESTEP_CONTROL_DEVICE
 #include "../domain/domain_cost_functions.h"
 
 namespace {

@@ -477,40 +477,13 @@ double Z_for_stellar_evol(int i)
 
 
 #if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
+bool step_consume_distributed_imf_update();
+
 void update_stellarnumber_and_timedistribofstarformation(void)
 {
+    if(step_consume_distributed_imf_update()) {return;}
     step_materialize_active();
-    int i; for (int i : ActiveParticleList)
-    {
-        if(P[i].Type == 4 && P[i].Mass > 0)
-        {
-            double dt_since_form_code = evaluate_time_since_t_initial_in_Gyr(P[i].StellarAge) / UNIT_TIME_IN_GYR; // time since spawn in code [physical] units
-            if((dt_since_form_code < P[i].TimeDistribOfStarFormation) && (P[i].TimeDistribOfStarFormation > 0)) // candidate for 'spawning'
-            {
-                double dt_remaining = P[i].TimeDistribOfStarFormation - dt_since_form_code; // time remaining to spawn
-                double dt_timestep = get_particle_feedback_timestep_in_physical(i, P); // timestep being taken [code units]
-                double d_tau = DMAX(DMIN( dt_timestep , dt_remaining) , 0) / P[i].TimeDistribOfStarFormation; // effective step size in dimensionless units
-                double f_highz=0.0115, f_m; f_m = f_highz; // 1/mass in solar per O-star number
-#ifdef FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT // SIMPLE_POPTHREE_MODEL
-                double f_lowz=2., zmin=-7, zmax=-5, z0=log10(P[i].Metallicity[0]/0.01 + 1.e-15);
-#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 3)
-                zmin=-5.; zmax=-3.;
-#endif
-                if(z0<=zmin) {f_m=f_lowz;} else if(z0<zmax) {f_m=f_lowz + (f_highz-f_lowz)*(z0-zmin)/(zmax-zmin);}
-                f_m = DMIN(f_m , 0.1); // the target above can exceed what the mass allows: each massive star uses up ~10 Msun of the particle
-#endif
-                double n_expected_total = f_m * P[i].Mass * UNIT_MASS_IN_SOLAR; // default f_m above is 1 O-star per 100 Msun [more exactly calculated here as number of stars per solar mass with mass > 8 Msun, from our adopted Kroupa IMF from 0.01-100 Msun]
-                double dn_expected_in_dt = n_expected_total * d_tau; // expected number to spawn in this particular interval
-                static constexpr uint64_t NEW_MASSIVE_STARS_RNG_SALT = gizmo_loop_rng_salt("massive_star_count_during_evolution");
-                unsigned int n_to_add = (unsigned int)gizmo_gpu_rand_poisson(particle_event_rng_key(i), gizmo_rng_event_counter(NEW_MASSIVE_STARS_RNG_SALT, (uint64_t)All.Ti_Current, 0), dn_expected_in_dt);
-                if(n_to_add > 0) // hey, new stars!
-                {
-                    P[i].IMF_WeightedMeanStellarFormationTime = (P[i].IMF_NumMassiveStars * P[i].IMF_WeightedMeanStellarFormationTime + n_to_add * All.Time) / (P[i].IMF_NumMassiveStars + n_to_add); // update the effective stellar age (so e.g. if we lose stars, this can keep updating)
-                    P[i].IMF_NumMassiveStars += n_to_add; // add this to the number of massive stars that we are tracking explicitly
-                }
-            }
-        }
-    }
+    for(int i : ActiveParticleList) {update_distributed_imf_particle_core(i, P);}
 }
 #endif
 

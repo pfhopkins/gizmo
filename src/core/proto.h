@@ -1872,6 +1872,7 @@ void nuclear_parent_routine(void);
 void InitNuclearNetwork(void);
 #endif
 void density(void);
+int density_output_is_device_current(void);
 void do_box_wrapping(bool refresh_unchanged_shadow = true);
 void energy_statistics(void);
 void ensure_neighbours(void);

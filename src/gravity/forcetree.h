@@ -160,10 +160,11 @@ struct DomainKickPacked
     struct TopNodeKick kick;
 };
 
+struct StepActiveDeviceView;
 void force_finish_kick_nodes(const struct DomainKickPacked *rec_loc = nullptr, bool apply = true);
 constexpr int FORCE_UPDATE_DEVICE_DEFAULT = 8192;
 int force_update_tree_wave65a_storage(void);
-bool gpu_force_update_tree_wave65a(void);
+bool gpu_force_update_tree_wave65a(const StepActiveDeviceView *previous = nullptr);
 void gpu_force_update_diag(bool on_gpu, bool legacy_gpu, bool host_lazy_refusal);
 
 #ifdef __cplusplus

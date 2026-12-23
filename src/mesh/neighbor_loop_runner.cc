@@ -12154,8 +12154,15 @@ static void nlr_mode_d_deferred_device_finalize(NlrIterDriver<Spec>& drv,
             drv.args, drv.ctx, L.iter_slot_index, dev_accum, dev_radius, dev_scratch,
             any_tail ? L.iter_keep : nullptr, n_all);
         if(dev_wb_rc > 0) {
+            [[maybe_unused]] int device_finalized = 0;
             for(int slot = 0; slot < n_all; slot++) {
-                if(slot_state[(size_t) slot] == 0) { slot_state[(size_t) slot] = 2; }
+                if(slot_state[(size_t) slot] == 0) {
+                    slot_state[(size_t) slot] = 2;
+                    if constexpr (std::is_same_v<Spec, DensitySpec>) {++device_finalized;}
+                }
+            }
+            if constexpr (std::is_same_v<Spec, DensitySpec>) {
+                if(any_tail) {DensitySpec::note_masked_device_finalized(drv.args, device_finalized);}
             }
             return;
         }

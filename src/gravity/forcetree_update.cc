@@ -368,23 +368,31 @@ void force_update_tree(void)
             reported = true;
         }
     }
-    const long long n_kicks = step_active_iteration_count();
+    StepActiveDeviceView prev_view;
+    const bool has_prev_dev = step_borrow_previous_active_device(prev_view);
+    const long long n_kicks = has_prev_dev ? (long long)prev_view.count : step_active_iteration_count();
     const long long n_update = wave65a ? n_kicks :
         (gpu_force_update_backend_is_device() ? std::max(n_kicks, (long long) NumForceUpdateAtSyncPoint)
                                               : (long long) NumForceUpdateAtSyncPoint);
     const int cutoff = wave65a && g_tree_update_host_below_omitted
                        ? FORCE_UPDATE_DEVICE_DEFAULT : All.TreeUpdateHostBelowActive;
     const bool device_backend = gpu_force_update_backend_is_device();
+    const bool tiny_yield = wave65a && gpu_gravity_tree_mirror_canonical()
+                            && force_update_discrete_tiny_yield_host(n_kicks, 0);
     /* Host AoS retired: W65A updates the canonical mirror at every size; the host route below would first
      * have to materialize the whole tree, which no step size repays.  An explicit host-only setting
      * (TreeUpdateHostBelowActive = INT_MAX, begrun) is still honoured: the host route materializes the AoS. */
-    const bool in_mirror = wave65a && gpu_gravity_tree_mirror_canonical()
-                           && !force_update_discrete_tiny_yield_host(n_kicks, 0);
-    const bool device_candidate = device_backend && cutoff != INT_MAX && (in_mirror || n_update >= cutoff);
+    const bool in_mirror = wave65a && gpu_gravity_tree_mirror_canonical() && !tiny_yield;
+    const bool prev_dev_eligible = has_prev_dev && prev_view.is_discrete_device() && wave65a
+                                   && n_kicks >= 256 && g_tree_update_host_below_omitted
+                                   && (in_mirror || (!gpu_gravity_tree_host_aos_stale()
+                                                     && gpu_gravity_tree_nodes_current_at(All.Ti_Current)));
+    const bool device_candidate = device_backend && cutoff != INT_MAX
+                                  && (in_mirror || prev_dev_eligible || n_update >= cutoff);
     bool on_gpu = false;
     if(device_candidate && !host_lazy) {
         if(wave65a) {
-            if(n_kicks > 0) {on_gpu = gpu_force_update_tree_wave65a();}
+            if(n_kicks > 0) {on_gpu = gpu_force_update_tree_wave65a(has_prev_dev ? &prev_view : nullptr);}
         } else {
             step_materialize_active();
             gpu_force_update_tree();
@@ -407,7 +415,8 @@ void force_update_tree(void)
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
             {
                 using namespace particle_arena;
-                wait_host_ready(fields(FG_GEOM) | fields(FG_STELLAR) | fields(FG_RT) | fields(FG_SINK),
+                wait_host_ready(fields(FG_GEOM) | fields(FG_STELLAR) | fields(FG_RT) | fields(FG_SINK)
+                                | fields(FG_THERM_COOL) | fields(FG_COLD_ALL),
                                 "force_update_tree_rt_lumpos");
             }
 #endif
@@ -2016,6 +2025,12 @@ static int force_update_hmax_on_device(void)
   const long long n_act = resident ? active.count : step_active_iteration_count();
   if(n_act == 0) {return 0;}
   const bool canonical = gpu_gravity_tree_mirror_canonical();
+#ifndef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
+  if(All.TotN_gas > 0 && resident && step_discrete_particle_storage()
+     && (g_tree_update_host_below_omitted || All.TreeUpdateHostBelowActive == 0)
+     && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))
+     && density_output_is_device_current()) {return 1;}
+#endif
   if(resident && step_discrete_particle_storage() && n_act >= 256
      && (All.TreeUpdateHostBelowActive != INT_MAX || g_tree_update_host_below_omitted)
      && (canonical || gpu_gravity_tree_nodes_current_at(All.Ti_Current))) {return 1;}

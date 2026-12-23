@@ -424,9 +424,11 @@ static std::vector<int> density_build_active_list(const int *&resident, int &res
             GIZMO_GPU_ENSURE_ALL_FRESH();
             const Kokkos::DefaultExecutionSpace exec;
             using namespace particle_arena;
-            auto phase = device_begin(fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM)
-                                      | fields(FG_THERM_COOL), native ? density_prepass_writes() : 0,
-                                      "density_active_filter");
+            FieldMask reads = fields(FG_GEOM) | fields(FG_TIMEBIN) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL);
+#if defined(DO_DENSITY_AROUND_NONGAS_PARTICLES) || (defined(GALSF) && defined(RT_SOURCE_INJECTION))
+            reads |= fields(FG_STELLAR);
+#endif
+            auto phase = device_begin(reads, native ? density_prepass_writes() : 0, "density_active_filter");
             auto *kp = phase.p;
             const auto *kc = phase.cell;
             const bool prepass = native;
@@ -1318,26 +1320,77 @@ bool DensitySpec::device_iterative_writeback_enabled(const neighbor_loop_args& a
 #endif
 }
 
-static bool density_publish_device_radii(const int *ids, int count)
+static void density_mark_device_radii(const Kokkos::DefaultExecutionSpace &exec,
+                                     const GpuDirtyDeviceTargets &dirty,
+                                     const int *ids, int count, const int *still_iterating = nullptr)
 {
-    const auto dirty = gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_RADIUS);
-    const Kokkos::DefaultExecutionSpace exec;
-    /* No registered radius cache or no rows: nothing to mark, so no launch and no fence. */
-    if(count > 0 && dirty.size > 0) {
-        try {
-            Kokkos::parallel_for("density_mark_final_radii", Kokkos::RangePolicy<>(exec, 0, count),
-                                 KOKKOS_LAMBDA(int slot) {gpu_dirty_mark_device(dirty, ids[slot]);});
-            exec.fence("density_mark_final_radii");
-            if(gizmo_gpu_check_last_error("density_mark_final_radii", count)) {return false;}
-        } catch(const std::exception &e) {
-            gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
-            return false;
+    if(count <= 0 || dirty.size <= 0) {return;}
+    Kokkos::parallel_for("density_mark_final_radii", Kokkos::RangePolicy<>(exec, 0, count),
+                         KOKKOS_LAMBDA(int slot) {
+        if(!still_iterating || !still_iterating[slot]) {gpu_dirty_mark_device(dirty, ids[slot]);}
+    });
+}
+
+static void density_radius_publication_failed()
+{
+    host_walk_shadow_invalidate();
+    nlr_mode_b_sym_step_cache_invalidate();
+    gizmo_request_controlled_stop(90009001, "density radius publication failed", __FILE__, __LINE__, __FUNCTION__);
+}
+
+static bool density_publish_device_radii(const int *ids, int count, bool marked)
+{
+    if(!marked) {
+        const auto dirty = gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_RADIUS);
+        const Kokkos::DefaultExecutionSpace exec;
+        if(count > 0 && dirty.size > 0) {
+            try {
+                density_mark_device_radii(exec, dirty, ids, count);
+                exec.fence("density_mark_final_radii");
+                if(gizmo_gpu_check_last_error("density_mark_final_radii", count)) {
+                    density_radius_publication_failed();
+                    return false;
+                }
+            } catch(const std::exception &) {
+                try {exec.fence("density_mark_final_radii_recovery");}
+                catch(...) {
+                    gizmo_fatal_hard_exit_reviewed(90009005, "density radius publication recovery failed",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                }
+                density_radius_publication_failed();
+                return false;
+            }
         }
     }
     gizmo_note_device_geometry_write();
     host_walk_shadow_update_device_indices(ids, count);
     nlr_mode_b_sym_step_cache_invalidate();
     return true;
+}
+
+#if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
+static particle_arena::DevicePhase density_finalize_device_begin(const char *site)
+{
+    using namespace particle_arena;
+    const FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_TIMEBIN) | fields(FG_THERM_COOL);
+    const FieldMask writes = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL)
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+        | fields(FG_GRAD)
+#endif
+#ifdef SINK_PARTICLES
+        | fields(FG_TIMEBIN)
+#endif
+#ifdef RT_SOURCE_INJECTION
+        | fields(FG_RT)
+#endif
+        ;
+    return device_begin(reads, writes, site);
+}
+#endif
+
+void DensitySpec::note_masked_device_finalized(const neighbor_loop_args& args, int count)
+{
+    static_cast<Aux *>(args.aux)->device_finalized_count = count;
 }
 
 int DensitySpec::apply_active_writeback_iterative_device(
@@ -1375,19 +1428,9 @@ int DensitySpec::apply_active_writeback_iterative_device(
     }
 
     using namespace particle_arena;
-    const FieldMask reads = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_TIMEBIN) | fields(FG_THERM_COOL);
-    const FieldMask writes = fields(FG_GEOM) | fields(FG_HYDRO_PRIM) | fields(FG_THERM_COOL)
-#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-        | fields(FG_GRAD)
-#endif
-#ifdef SINK_PARTICLES
-        | fields(FG_TIMEBIN)
-#endif
-#ifdef RT_SOURCE_INJECTION
-        | fields(FG_RT)
-#endif
-        ;
-    auto phase = device_begin(reads, writes, "density_finalize_mode_d_gpu");
+    auto phase = density_finalize_device_begin("density_finalize_mode_d_gpu");
+    const bool ordered_mark = !gizmo_gpu_default_space_is_host() && !ghost_pool_is_live()
+        && args.active_layout.generation == phase.layout.generation;
     auto *kp = phase.p;
     auto *kc = phase.cell;
     const double k_cf_a2inv = host_all->cf_a2inv;
@@ -1423,6 +1466,10 @@ int DensitySpec::apply_active_writeback_iterative_device(
 #endif
                 d_fail);
         });
+        if(ordered_mark) {
+            density_mark_device_radii(exec, gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_RADIUS),
+                                      d_index, n_all, d_still_iterating);
+        }
         Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
         Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
         Kokkos::deep_copy(exec, h_fail_v, d_fail_v);
@@ -1458,11 +1505,13 @@ int DensitySpec::apply_active_writeback_iterative_device(
         aux->device_finalize_failed = 1;
         return -1;
     }
-    if (!d_still_iterating && !args.device_active_list && !density_publish_device_radii(d_index, n_all)) {
+    if (!d_still_iterating && !args.device_active_list && !density_publish_device_radii(d_index, n_all, ordered_mark)) {
         aux->device_finalize_failed = 1;
         return -1;
     }
+    aux->native_radius_marked = ordered_mark;
     if (d_still_iterating == nullptr) {
+        aux->device_finalized_count = n_all;
         aux->all_finalized_on_device = 1;
     } else {
         aux->partial_finalized_on_device = 1;
@@ -1476,15 +1525,28 @@ int DensitySpec::apply_active_writeback_iterative_device(
 
 int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                                  DensitySpec::Aux& aux,
-                                 const struct global_data_all_processes* host_all)
+                                 const struct global_data_all_processes* host_all,
+                                 particle_arena::LayoutStamp entry_layout)
 {
+    (void)entry_layout;
     const int N = (int)active_list_concat.size();
     if (aux.device_finalize_failed != 0) { return 0; }
-    if (N <= 0 || aux.all_finalized_on_device != 0) { return 1; }
+    if (aux.all_finalized_on_device) {return aux.device_finalized_count == aux.num_active_total;}
+    if (N != aux.num_active_total) {return 0;}
+    if (N == 0) {return 1;}
 
 #if !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 4))
     const bool partial_dev = aux.partial_finalized_on_device != 0;
-    if(partial_dev && (!aux.host_buffers_ready || (int)aux.slot_needs_host_finalize.size() < N)) {return 1;}
+    int tail_count = N;
+    if(partial_dev) {
+        const int expected = N - aux.device_finalized_count;
+        if(expected < 0 || expected > N) {return 0;}
+        if(expected == 0) {return 1;}
+        if(!aux.host_buffers_ready || (int)aux.slot_needs_host_finalize.size() < N) {return 0;}
+        tail_count = 0;
+        for(int slot = 0; slot < N; ++slot) {tail_count += aux.slot_needs_host_finalize[slot] != 0;}
+        if(tail_count != expected) {return 0;}
+    }
     const bool discrete = step_discrete_particle_storage()
         && N >= 256
         && host_all->GPUParticleLoopOffloadMinCount != INT_MAX;
@@ -1507,9 +1569,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
         const DensityNvtCache *host_nvt = aux.per_active_final_nvt.data();
         bool tail_compact_ok = true;
         if(partial_dev) {
-            int n_tail = 0;
-            for(int slot = 0; slot < N; ++slot) {if(aux.slot_needs_host_finalize[slot]) {++n_tail;}}
-            if(n_tail == 0) {return 1;}
+            const int n_tail = tail_count;
             try {
                 tail_ids.reserve((size_t)n_tail);
                 tail_acc.reserve((size_t)n_tail);
@@ -1585,8 +1645,10 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
             }
 
             if (stage_ok) {
-            struct particle_data *kp = P;
-            struct gas_cell_data *kc = CellP;
+            auto phase = density_finalize_device_begin("density_finalize_gpu");
+            auto *kp = phase.p;
+            auto *kc = phase.cell;
+            const bool ordered_mark = !ghost_pool_is_live() && phase.layout.generation == entry_layout.generation;
             const int k_nvt_size = nvt_size;
             const double k_cf_a2inv = host_all->cf_a2inv;
             const double k_cf_atime = host_all->cf_atime;
@@ -1619,6 +1681,10 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #endif
                     d_fail);
             });
+            if(ordered_mark) {
+                density_mark_device_radii(exec, gpu_dirty_tracker_device_targets(GPU_DIRTY_FIELD_RADIUS),
+                                          d_idx, n_work);
+            }
 
             Kokkos::View<DensityNvtFailRecord, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_fail_v(&h_fail);
             Kokkos::View<DensityNvtFailRecord, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_fail_v(d_fail);
@@ -1633,6 +1699,7 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 }
                 launch_ok = false;
             }
+            particle_arena::device_end(phase);
 
             if (!pooled) {
                 gizmo_gpu_free_device_unfenced(d_fail); d_fail = nullptr;
@@ -1656,9 +1723,11 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 gizmo_request_controlled_stop(90001057, "density NV_T conditioning failed", __FILE__, __LINE__, __FUNCTION__);
                 return 0;
             }
-            if (gizmo_gpu_check_last_error("density_finalize_gpu", N, 0)) {
+            if (gizmo_gpu_check_last_error("density_finalize_gpu", n_work, 0)) {
                 return 0;
             }
+            aux.device_finalized_count += n_work;
+            aux.staged_radius_marked = ordered_mark;
             return 1;
             }
             if (!pooled) { gizmo_gpu_free_device_unfenced(d_fail); }
@@ -1671,11 +1740,8 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
         }
     }
     if (partial_dev) {
-        int M = 0;
-        for (int s = 0; s < N; s++) {
-            if (aux.slot_needs_host_finalize[(size_t)s] != 0) { M++; }
-        }
-        if (M == 0) { return 1; }
+        const int M = tail_count;
+        (void)M;
         std::atomic<int> host_nvt_failed_tail{0};
 #ifdef _OPENMP
         const int tail_chunk = gizmo_omp_particle_chunk((long long) N);
@@ -2169,8 +2235,26 @@ int density_finalize_post_runner(const std::vector<int>& active_list_concat,
  *   (8) Timing: cpu_charge(CPU_MISC, measure_time()) at entry; PRINT_STATUS
  *       at end mirroring legacy line 800-802.
  * ==================================================================== */
+static DensityOutputReceipt density_last_output;
+
+DensityOutputReceipt density_output_receipt()
+{
+    const auto *host_all = nlr_host_all_ptr();
+    if(density_last_output.step != host_all->NumCurrentTiStep
+       || density_last_output.time != host_all->Ti_Current
+       || density_last_output.layout.generation != particle_arena::layout_stamp().generation
+       || gizmo_controlled_stop_local_reason() || gizmo_controlled_stop_code()) {return {};}
+    return density_last_output;
+}
+
+int density_output_is_device_current(void)
+{
+    return (density_output_receipt().authority == DensityOutputAuthority::Device) ? 1 : 0;
+}
+
 void density(void)
 {
+    density_last_output = {};
     const struct global_data_all_processes *host_all = nlr_host_all_ptr();
     if (host_all->TotN_gas <= 0) return;
 
@@ -2321,6 +2405,9 @@ void density(void)
     aux.partial_finalized_on_device = 0;
     aux.device_finalize_failed     = 0;
     aux.host_buffers_ready         = 0;
+    aux.device_finalized_count     = 0;
+    aux.native_radius_marked       = false;
+    aux.staged_radius_marked       = false;
     aux.slot_needs_host_finalize.clear();
 
     /* (4) Single gas-only subgroup (design §1b). */
@@ -2354,7 +2441,11 @@ void density(void)
      *     so retained Aux entries from a prior step are never published into P/CellP. */
     bool finalize_ok = false;
     if (runner_completed) {
-        finalize_ok = (density_finalize_post_runner(active_list_concat, aux, host_all) != 0);
+        finalize_ok = (density_finalize_post_runner(active_list_concat, aux, host_all, args.active_layout) != 0);
+        if(!finalize_ok && !gizmo_controlled_stop_local_reason()) {
+            gizmo_request_controlled_stop(90009001, "density finalization did not cover the selected rows",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
     }
     /* Trim retained Aux capacity if an abnormally huge step exceeded 320 MiB. */
     if (aux.per_active_final_accum.capacity() * sizeof(DensitySpec::AccumData)
@@ -2367,24 +2458,48 @@ void density(void)
     // Finalize failures are rank-local until this vote. No consumer may use
     // the new radius epoch until every rank has conditioned its NV_T matrices.
     gizmo_exit_bad_stop_if_requested("density:finalize");
+    const bool same_layout = args.active_layout.generation == particle_arena::layout_stamp().generation;
+    bool published = runner_completed && finalize_ok;
     if(resident) {
-        if(runner_completed && finalize_ok && aux.all_finalized_on_device) {
-            density_publish_device_radii(resident, resident_count);
+        if(published && aux.all_finalized_on_device) {
+            published = density_publish_device_radii(resident, resident_count, same_layout && aux.native_radius_marked);
         }
         g_density_act_pool.in_use = false;
         if(g_density_act_pool.cap > DENSITY_ACT_POOL_MAX_CAP) {g_density_act_pool.release();}
     }
     /* The finalize wrote each active's converged KernelRadius: a kept neighbour index takes the new
      * reaches before its next walk. Skip on finalize failure so unconditioned state is not published. */
-    if (runner_completed && finalize_ok && !aux.all_finalized_on_device) {
+    if (published && !aux.all_finalized_on_device) {
         host_walk_shadow_update_indices(active_list_concat.data(), (int)active_list_concat.size());
-        gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
+        if(same_layout && aux.partial_finalized_on_device && aux.native_radius_marked) {
+            if(!aux.staged_radius_marked) {
+                for(int slot = 0; slot < (int)aux.slot_needs_host_finalize.size(); ++slot) {
+                    if(aux.slot_needs_host_finalize[slot]) {
+                        gpu_dirty_tracker_mark_indices(&active_list_concat[slot], 1, GPU_DIRTY_FIELD_RADIUS);
+                    }
+                }
+            }
+            gizmo_note_device_geometry_write();
+            nlr_mode_b_sym_step_cache_invalidate();
+        } else if(same_layout && !aux.partial_finalized_on_device && aux.staged_radius_marked) {
+            gizmo_note_device_geometry_write();
+            nlr_mode_b_sym_step_cache_invalidate();
+        } else {
+            gizmo_mark_kernel_radius_only_dirty_indices(active_list_concat.data(), (int)active_list_concat.size());
+        }
     }
 
-    if(native && args.active_layout.generation != particle_arena::layout_stamp().generation
-       && !step_publish_active()) {
+    if(native && !same_layout && !step_publish_active()) {
         gizmo_request_controlled_stop(7726, "density: could not republish active slots after ghost storage growth",
                                       __FILE__, __LINE__, __FUNCTION__);
+    }
+    const auto final_layout = particle_arena::layout_stamp();
+    if(published && final_layout.generation == args.active_layout.generation
+       && !gizmo_controlled_stop_local_reason() && !gizmo_controlled_stop_code()) {
+        const auto authority = active_count == 0 ? DensityOutputAuthority::LocalEmpty
+            : aux.device_finalized_count == active_count ? DensityOutputAuthority::Device
+            : aux.device_finalized_count == 0 ? DensityOutputAuthority::Host : DensityOutputAuthority::Mixed;
+        density_last_output = {host_all->NumCurrentTiStep, host_all->Ti_Current, final_layout, active_count, authority};
     }
 
     /* (7) NO downstream ghost-pool handoff here. Every downstream consumer owns

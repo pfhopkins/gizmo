@@ -230,10 +230,18 @@ void reconstruct_timebins(int prefer_host)
         rebuilt = step_rebuild_timebins_device();
     }
     if(!rebuilt) {reconstruct_timebins_host(prefer_host);}
-    step_materialize_active();
 
     long long glob_sum;
-    NumForceUpdate = (int) ActiveParticleList.size();
+    StepActiveDeviceView native_view;
+    if(rebuilt && step_borrow_active_device(native_view))
+    {
+        NumForceUpdate = native_view.count;
+    }
+    else
+    {
+        step_materialize_active();
+        NumForceUpdate = (int) ActiveParticleList.size();
+    }
     if(!rebuilt)
     {
         for(int i : ActiveParticleList)

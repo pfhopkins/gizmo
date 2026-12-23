@@ -31,6 +31,53 @@
 
 #ifdef GALSF
 
+#if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF) && \
+    (defined(GRAVTREE_SOURCE_HOST_OWNER_TU) || defined(GIZMO_DISTRIBUTED_IMF_DEVICE_TU))
+#include "../declarations/gpu_rng.h"
+
+/* The draw is keyed at the current sync time even when its active slots come
+ * from the previous kick. The interval starts at the actual birth time. */
+static constexpr uint64_t NEW_MASSIVE_STARS_RNG_SALT = gizmo_loop_rng_salt("massive_star_count_during_evolution");
+
+KOKKOS_INLINE_FUNCTION void update_distributed_imf_particle_core(int i, struct particle_data *pp)
+{
+    auto &p = pp[i];
+    if(!(p.Type == 4 && p.Mass > 0)) {return;}
+
+    const double dt_since_form_code = evaluate_time_since_t_initial_in_Gyr_core(p.StellarAge) / UNIT_TIME_IN_GYR;
+    if(!(dt_since_form_code < p.TimeDistribOfStarFormation && p.TimeDistribOfStarFormation > 0)) {return;}
+
+    const double dt_remaining = p.TimeDistribOfStarFormation - dt_since_form_code;
+    const double dt_timestep = get_particle_feedback_timestep_in_physical(i, pp);
+    const double d_tau = DMAX(DMIN(dt_timestep, dt_remaining), 0) / p.TimeDistribOfStarFormation;
+    const double f_highz = 0.0115;
+    double f_m = f_highz;
+#ifdef FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT
+    const double f_lowz = 2.;
+    double zmin = -7, zmax = -5;
+    const double z0 = log10(p.Metallicity[0] / 0.01 + 1.e-15);
+#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 3)
+    zmin = -5.;
+    zmax = -3.;
+#endif
+    if(z0 <= zmin) {f_m = f_lowz;}
+    else if(z0 < zmax) {f_m = f_lowz + (f_highz - f_lowz) * (z0 - zmin) / (zmax - zmin);}
+    f_m = DMIN(f_m, 0.1);  /* each massive star uses up about 10 solar masses of the particle */
+#endif
+    const double n_expected_total = f_m * p.Mass * UNIT_MASS_IN_SOLAR;
+    const double dn_expected_in_dt = n_expected_total * d_tau;
+    const unsigned int n_to_add = (unsigned int)gizmo_gpu_rand_poisson(
+        gizmo_rng_particle_event_key(p), gizmo_rng_event_counter(NEW_MASSIVE_STARS_RNG_SALT, (uint64_t)All.Ti_Current, 0),
+        dn_expected_in_dt);
+    if(n_to_add > 0) {
+        p.IMF_WeightedMeanStellarFormationTime =
+            (p.IMF_NumMassiveStars * p.IMF_WeightedMeanStellarFormationTime + n_to_add * All.Time) /
+            (p.IMF_NumMassiveStars + n_to_add);
+        p.IMF_NumMassiveStars += n_to_add;
+    }
+}
+#endif
+
 /* The mechanical-feedback event draws below can run on the device unless the model's rates read host-only state:
  * single-star winds and luminosities, the AGORA thermal model, or custom age-tracer bins (searched on the host). */
 #if defined(GALSF_FB_MECHANICAL) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && !defined(GALSF_FB_THERMAL) \
