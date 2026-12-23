@@ -268,6 +268,47 @@ MlParticleKey captured_key(const std::byte *row)
             row, offsetof(particle_data, ID_generation)))};
 }
 
+/* Confirm full-key uniqueness when the bounded hash table clusters. The
+ * workspace already holds two indices per member. Sorting each of the 24
+ * fixed-width digits keeps this validation linear and independent of particle
+ * array size, without touching any snapshot or live particle storage. */
+bool unique_member_keys(const Members &members, size_t *entries)
+{
+    size_t *order = entries;
+    size_t *next = entries + members.count;
+    for(size_t i = 0; i < members.count; ++i) {order[i] = i;}
+
+    constexpr uint64_t MlParticleKey::*parts[] = {
+        &MlParticleKey::id_gen, &MlParticleKey::id_child, &MlParticleKey::id
+    };
+    for(auto part : parts) {
+        for(unsigned int shift = 0; shift < 64; shift += 8) {
+            const auto digit = [&](size_t index) {
+                return (members.keys[index].*part >> shift) & 0xffU;
+            };
+            size_t offsets[256]{};
+            for(size_t i = 0; i < members.count; ++i) {++offsets[digit(order[i])];}
+            if(offsets[digit(order[0])] == members.count) {continue;}
+
+            size_t total = 0;
+            for(size_t &offset : offsets) {
+                const size_t previous = total;
+                total += offset;
+                offset = previous;
+            }
+            for(size_t i = 0; i < members.count; ++i) {
+                const size_t index = order[i];
+                next[offsets[digit(index)]++] = index;
+            }
+            std::swap(order, next);
+        }
+    }
+    for(size_t i = 1; i < members.count; ++i) {
+        if(members.keys[order[i - 1]] == members.keys[order[i]]) {return false;}
+    }
+    return true;
+}
+
 bool validate_members(const OwnedArrays &arrays, const Members &members,
                       const ValidationWorkspace &workspace, size_t &num_gas)
 {
@@ -281,6 +322,7 @@ bool validate_members(const OwnedArrays &arrays, const Members &members,
 
     const size_t slots = bytes.validation_entries;
     std::fill_n(workspace.entries, slots, size_t{0});
+    bool hash_clustered = false;
     for(size_t k = 0; k < members.count; ++k) {
         const int row = members.rows[k];
         if(row < 0 || size_t(row) >= arrays.num_owned) {return false;}
@@ -291,8 +333,9 @@ bool validate_members(const OwnedArrays &arrays, const Members &members,
             if(!arrays.cells || size_t(row) >= arrays.cell_slots) {return false;}
             ++num_gas;
         }
-        /* Reuse Engine 2's key mixer and probe bound. Capacity exhaustion or
-         * clustering refuses a proposal before either destination is written. */
+        if(hash_clustered) {continue;}
+        /* Reuse Engine 2's key mixer and probe bound for the usual path. A
+         * cluster is not a duplicate; validate all keys before range writes. */
         size_t slot = ml_deploy_hash_particle_key(key) % slots;
         bool inserted = false;
         for(int probe = 0; probe < ML_DEPLOY_MAX_PROBE; ++probe) {
@@ -305,9 +348,9 @@ bool validate_members(const OwnedArrays &arrays, const Members &members,
             if(members.keys[entry - 1] == key) {return false;}
             if(++slot == slots) {slot = 0;}
         }
-        if(!inserted) {return false;}
+        hash_clustered = !inserted;
     }
-    return true;
+    return !hash_clustered || unique_member_keys(members, workspace.entries);
 }
 
 bool valid_snapshot(const Snapshot &snapshot)
