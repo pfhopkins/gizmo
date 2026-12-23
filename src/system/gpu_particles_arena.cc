@@ -219,6 +219,7 @@ constexpr Member members[] = {
 #ifdef GALSF_SFR_IMF_SAMPLING
     PMEMBER(FG_STELLAR, IMF_NumMassiveStars),
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
+    PMEMBER(FG_STELLAR, TimeDistribOfStarFormation),
     PMEMBER(FG_STELLAR, IMF_WeightedMeanStellarFormationTime),
 #endif
 #endif
