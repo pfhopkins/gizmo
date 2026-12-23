@@ -417,8 +417,8 @@ static hid_t ketju_merger_row_type(void)
     return t;
 }
 
-/* collective, at each snapshot: the rows of all tasks to task 0, appended to the file (created at the first call of a run that does not
-   continue from restart files) */
+/* collective, at each snapshot: the rows of all tasks to task 0, appended to the file (created at the first call of a run from initial
+   conditions; a restart, from restart files or a snapshot, appends to an existing one) */
 static void ketju_write_merger_rows(void)
 {
     static_assert(sizeof(MyIDType) == sizeof(unsigned long long), "the merger file stores IDs as unsigned long long");
@@ -434,7 +434,7 @@ static void ketju_write_merger_rows(void)
     char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%sketju_mergers.hdf5", All.OutputDir);
     const hid_t type = ketju_merger_row_type();
     hid_t f = -1, d = -1;
-    if((KetjuMergerFileOpen || RestartFlag == 1) && access(buf, F_OK) == 0) {f = H5Fopen(buf, H5F_ACC_RDWR, H5P_DEFAULT); if(f >= 0) {d = H5Dopen2(f, "Mergers", H5P_DEFAULT);}}
+    if((KetjuMergerFileOpen || RestartFlag != 0) && access(buf, F_OK) == 0) {f = H5Fopen(buf, H5F_ACC_RDWR, H5P_DEFAULT); if(f >= 0) {d = H5Dopen2(f, "Mergers", H5P_DEFAULT);}}
     else
     {
         f = H5Fcreate(buf, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
@@ -446,9 +446,18 @@ static void ketju_write_merger_rows(void)
     }
     KetjuMergerFileOpen = 1;
     if(f < 0 || d < 0) {printf("KETJU: cannot write the merger file %s\n", buf); fflush(stdout); endrun(7815);}
+    const hid_t old = H5Dget_space(d); hsize_t have[1]; H5Sget_simple_extent_dims(old, have, NULL); H5Sclose(old);
+    if(RestartFlag != 0 && have[0] > 0 && !all.empty()) /* a resumed run can bring rows the file has already: the final restart files are written before the final snapshot */
+    {
+        std::vector<struct ketju_merger_row> rows(have[0]);
+        if(H5Dread(d, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, rows.data()) >= 0)
+        {
+            auto key = [](const struct ketju_merger_row &q) {return std::tie(q.ID1, q.Child1, q.ID2, q.Child2, q.M1, q.M2, q.MRemnant, q.Time, q.IsCollision);};
+            all.erase(std::remove_if(all.begin(), all.end(), [&](const struct ketju_merger_row &a) {return std::any_of(rows.begin(), rows.end(), [&](const struct ketju_merger_row &b) {return key(a) == key(b);});}), all.end());
+        }
+    }
     if(!all.empty())
     {
-        const hid_t old = H5Dget_space(d); hsize_t have[1]; H5Sget_simple_extent_dims(old, have, NULL); H5Sclose(old);
         hsize_t size[1] = {have[0] + all.size()}, start[1] = {have[0]}, add[1] = {all.size()};
         H5Dset_extent(d, size);
         const hid_t file_space = H5Dget_space(d), mem_space = H5Screate_simple(1, add, NULL);
@@ -998,7 +1007,7 @@ void ketju_output_states(int before)
         kj_mstar_create_system(&R, 0, n, MPI_COMM_SELF);
 #endif
         ketju_set_constants(&R);
-        if(All.KetjuUseStarStarSoftening) {R.options->star_star_softening = All.ForceSoftening[4] * All.TimeBegin * exp(sv->T0 * All.Timebase_interval) * UNIT_LENGTH_IN_PC;}
+        if(All.KetjuUseStarStarSoftening) {R.options->star_star_softening = All.ForceSoftening[4] * (All.ComovingIntegrationOn ? All.TimeBegin * exp(sv->T0 * All.Timebase_interval) : 1) * UNIT_LENGTH_IN_PC;}
         struct ketju_system_physical_state *ps = R.physical_state;
         ps->time = 0;
         for(int i = 0; i < n; i++) {ps->mass[i] = sv[i].Mass; for(int k = 0; k < 3; k++) {ps->pos[i][k] = sv[i].Pos[k]; ps->vel[i][k] = sv[i].Vel[k];}}
@@ -1043,6 +1052,13 @@ void ketju_output_states(int before)
         ketju_swap(i, o.Pos, o.Vel);
         KetjuSwapped.push_back({i, o});
     }
+}
+
+/* a restart with a larger TimeMax halves the integer times (readjust_timebase): those of the running steps kept here follow */
+void ketju_halve_integer_times(void)
+{
+    for(auto &sv : KetjuSaved) {sv.T0 /= 2; sv.T1 /= 2;}
+    for(auto &q : KetjuPartners) {q.Ti /= 2;}
 }
 
 /* the saved start states in the restart files (modus 0 write, 1 read); without io: the bytes of an entry, for the layout header */

@@ -4400,6 +4400,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       StTPrev /= 2;
       StTUpdatedAt /= 2;
 #endif
+#ifdef KETJU_REGULARIZATION
+      ketju_halve_integer_times();
+#endif
       if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* every occupied bin moves down by one below */
       if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}
 
