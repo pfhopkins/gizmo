@@ -17,7 +17,7 @@ void ketju_set_end_velocities(void); /* start of do_second_halfstep_kick: member
 void ketju_output_states(int before); /* around the write of a snapshot: members show their state at its time (1 before, 0 after) */
 unsigned long long ketju_restart_io(void (*io)(void *, size_t, int), int modus); /* the saved start states of running regions */
 void ketju_halve_integer_times(void); /* the integer times of those states, when a restart with a larger TimeMax halves the timeline */
-#ifdef TEST_KETJU_MSTAR_PAIR
+#ifdef KETJU_TEST_MSTAR_PAIR
 void ketju_test_mstar_pair(void);
 #endif
 #endif
