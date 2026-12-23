@@ -1264,7 +1264,7 @@ static int ml_ss_choose_anchor_subgrid_collective(
 {
     constexpr int NSEG = ML_SS_ANC_KNOTS - 1;
     constexpr int M_MIN = 4 * NSEG;     /* 128 */
-    constexpr int M_MAX = 128 * NSEG;   /* 4096 */
+    constexpr int M_MAX = 192 * NSEG;   /* 6144 */
     if(!(dt_w > 1.0e-30) || !(m_bh > 0.0) || !(G_const > 0.0)) {return M_MIN;}
     double loc_om_max = 0.0;
     const double r0b0 = r0_bh[0], r0b1 = r0_bh[1], r0b2 = r0_bh[2];
@@ -1276,7 +1276,11 @@ static int ml_ss_choose_anchor_subgrid_collective(
                 if(!(mk > 0.0)) {return;}
                 const double dx = d_mem(k, 0) - r0b0, dy = d_mem(k, 1) - r0b1, dz = d_mem(k, 2) - r0b2;
                 const double hij = (h_bh > hk) ? h_bh : hk;
-                const double om2 = G_const * m_bh * ml_ss_soft_dphi_dr_over_r_dev(dx*dx + dy*dy + dz*dz, hij);
+                const double r2  = dx*dx + dy*dy + dz*dz;
+                const double r_u = sqrt(r2 + (0.25 * hij) * (0.25 * hij));
+                const double om_soft2 = G_const * m_bh * ml_ss_soft_dphi_dr_over_r_dev(r2, hij);
+                const double om_un2   = (r_u > 1.0e-12) ? (G_const * m_bh / (r_u * r_u * r_u)) : 0.0;
+                const double om2 = (om_un2 > om_soft2) ? om_un2 : om_soft2;
                 const double om  = (om2 > 0.0 && isfinite(om2)) ? sqrt(om2) : 0.0;
                 if(om > om_mx) {om_mx = om;}
             }, Kokkos::Max<double>(loc_om_max));
@@ -1286,7 +1290,9 @@ static int ml_ss_choose_anchor_subgrid_collective(
     MPI_Allreduce(&loc_om_max, &glob_om_max, 1, MPI_DOUBLE, MPI_MAX, comm);
     if(!(glob_om_max > 1.0e-18) || !std::isfinite(glob_om_max)) {return M_MIN;}
     const double T_min = ML_SS_TWO_PI / glob_om_max;
-    const double raw_m = ceil(4.0 * dt_w / T_min);
+    /* 6.0x Nyquist margin (1.5x above the 4*h_sub kernel cutoff) prevents apoapse eccentric
+     * particles (a < r0 => om_r > om(r0)) from spilling into the unresolved triangle tail! */
+    const double raw_m = ceil(6.0 * dt_w / T_min);
     int m_use = (raw_m >= (double)M_MAX) ? M_MAX : (int)raw_m;
     if(m_use < M_MIN) {m_use = M_MIN;}
     m_use = ((m_use + NSEG - 1) / NSEG) * NSEG;
