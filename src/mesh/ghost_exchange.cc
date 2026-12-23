@@ -103,6 +103,7 @@ struct GxCorridorDiag {
     long long sender_declines[GX_SENDER_DECLINE_COUNT] = {};
     long long fb3_indexed_rows = 0;
     long long sender_captured_envelopes = 0, sender_capture_overflows = 0;
+    long long gpu_sender_flat_ok = 0;
     long long fullrec_win_ok = 0, fullrec_rounds = 0, lazy_prov_skips = 0;
     double forward_s = 0, reverse_s = 0;
     long long sender_retry = 0, sender_retry_reach = 0;
@@ -167,20 +168,21 @@ static void gx_corridor_diag_report()
     const GxCorridorDiag &d = g_gx_corridor_diag;
     if(d.calls % 100 != 0) {return;}
     const double local_times[4] = {d.sender_walk, d.env_prep, d.recv_gpu, d.post_pay};
-    const long long local_counts[4] = {d.gpu_sender_ok, d.gpu_sender_declined, d.gpu_sender_fb_q, d.vol_aborts};
+    const long long local_counts[5] = {d.gpu_sender_ok, d.gpu_sender_declined, d.gpu_sender_fb_q, d.vol_aborts, d.gpu_sender_flat_ok};
     const long long local_wire[5] = {d.refresh_device_send, d.refresh_device_recv,
         d.refresh_host_send, d.refresh_host_recv, d.refresh_payload_copy};
     long long sum_wire[5], max_wire[5];
     const long long local_sender[] = {d.sender_declines[GX_SENDER_SETUP], d.sender_declines[GX_SENDER_TREE_VIEW],
         d.sender_declines[GX_SENDER_TREE_TIME], d.sender_declines[GX_SENDER_REACH],
-        d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_retry, d.sender_retry_reach,
+        d.sender_declines[GX_SENDER_REACH_UPLOAD], d.sender_declines[GX_SENDER_FLAT],
+        d.sender_retry, d.sender_retry_reach,
         d.sender_captured_envelopes, d.sender_capture_overflows};
     long long global_sender[sizeof(local_sender) / sizeof(local_sender[0])] = {};
     double sum_times[4], max_times[4];
-    long long max_counts[4];
+    long long max_counts[5];
     MPI_Reduce(local_times, sum_times, 4, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(local_times, max_times, 4, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
-    MPI_Reduce(local_counts, max_counts, 4, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
+    MPI_Reduce(local_counts, max_counts, 5, MPI_LONG_LONG, MPI_MAX, 0, MPI_COMM_WORLD);
     MPI_Reduce(local_sender, global_sender, (int)(sizeof(local_sender) / sizeof(local_sender[0])),
                MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 #ifdef OTH_P0_SCOREBOARD
@@ -221,19 +223,19 @@ static void gx_corridor_diag_report()
            d.env_agreed_ok, d.env_pin_recv_ok);
     printf("..gi_corridor_skew (cum s rank0/mean/max, counts rank0/max, calls=%lld): "
            "sender_walk=%.6f/%.6f/%.6f env_prep=%.6f/%.6f/%.6f recv_gpu=%.6f/%.6f/%.6f post_pay=%.6f/%.6f/%.6f "
-           "gpu_sender_ok=%lld/%lld gpu_sender_declined=%lld/%lld gpu_sender_fb_q=%lld/%lld vol_aborts=%lld/%lld\n",
+           "gpu_sender_ok=%lld/%lld gpu_sender_declined=%lld/%lld gpu_sender_fb_q=%lld/%lld vol_aborts=%lld/%lld gpu_sender_flat_ok=%lld/%lld\n",
            d.calls, local_times[0], sum_times[0] / NTask, max_times[0],
            local_times[1], sum_times[1] / NTask, max_times[1],
            local_times[2], sum_times[2] / NTask, max_times[2],
            local_times[3], sum_times[3] / NTask, max_times[3],
            local_counts[0], max_counts[0], local_counts[1], max_counts[1],
-           local_counts[2], max_counts[2], local_counts[3], max_counts[3]);
+           local_counts[2], max_counts[2], local_counts[3], max_counts[3], local_counts[4], max_counts[4]);
     printf("..gi_corridor_sender (cumulative, rank sum except fb3_indexed_rows rank0): setup=%lld tree_view=%lld tree_time=%lld "
-           "reach=%lld reach_upload=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld "
+           "reach=%lld reach_upload=%lld flat=%lld retry_rows=%lld retry_reach_rows=%lld fb3_indexed_rows=%lld "
            "captured_envelopes=%lld capture_overflows=%lld\n",
            global_sender[0], global_sender[1], global_sender[2], global_sender[3],
-           global_sender[4], global_sender[5], global_sender[6], d.fb3_indexed_rows,
-           global_sender[7], global_sender[8]);
+           global_sender[4], global_sender[5], global_sender[6], global_sender[7], d.fb3_indexed_rows,
+           global_sender[8], global_sender[9]);
     fflush(stdout);
 }
 /* The largest ghost import this rank has completed, over the epoch running now and the one before
@@ -3019,11 +3021,15 @@ static void gx_walk_export_discover(
         && GizmoRanksPerGpu > 0 && GizmoRanksPerGpu <= 2;
     const bool discrete_hbm_sender = gizmo_particle_storage_device_reads_in_place()
         && !gizmo_gpu_is_host_backend() && !gizmo_gpu_memory_is_host_coherent();
+    const bool vol_probe_armed = allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
     const bool srm_gpu_ready = (search_mode == NGB_SEARCH_SYMMETRIC)
         && source_reach_map_is_valid_for_gpu_sender(supply_mask, walker_j_reach_scale);
     const bool srm_work_ok = gx_sender_admit_discrete_hbm_sym(n_local_queries, supply_mask, walker_j_reach_scale);
+    const bool flat_sym_ok = !vol_probe_armed && (search_mode == NGB_SEARCH_SYMMETRIC)
+        && !source_reach_map_is_active() && gx_sender_admit_flat_sym(n_local_queries);
     const bool try_gpu_sender = walk_alloc_ok && map_ptr && probe_budget <= 0.0 &&
-        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0 && srm_gpu_ready && srm_work_ok)
+        ((discrete_hbm_sender && symmetric_gpu_receiver && n_local_queries > 0
+          && ((srm_gpu_ready && srm_work_ok) || flat_sym_ok))
          || (n_local_queries >= GX_SENDER_MIN_QUERIES && (long long)n_local_queries * 16 >= NTopnodes));
     const bool sender_window = (try_gpu_sender || (n_local_queries == 0 && walk_alloc_ok && probe_budget <= 0.0))
         && envelope_direct && gizmo_gpu_let_mpi_windows(&envelope_windows);
@@ -3033,9 +3039,10 @@ static void gx_walk_export_discover(
                                              supply_mask, search_mode, spec->radius_policy, walker_j_reach_scale, 1.0,
                                              &device_sender_result, device_queries != nullptr,
                                              sender_window ? reinterpret_cast<gx_export_envelope_t *>(envelope_windows.send[0]) : nullptr,
-                                             window_envelopes);
+                                             window_envelopes, flat_sym_ok);
         if(ds == GX_SENDER_COMPLETED) {
             g_gx_corridor_diag.gpu_sender_ok++;
+            if(device_sender_result.used_flat_sym) {g_gx_corridor_diag.gpu_sender_flat_ok++;}
             g_gx_corridor_diag.sender_retry += device_sender_result.retry_queries;
             g_gx_corridor_diag.sender_retry_reach += device_sender_result.retry_reach_queries;
             g_gx_corridor_diag.fb3_indexed_rows += device_sender_result.fb3_indexed_rows;
@@ -3060,6 +3067,7 @@ static void gx_walk_export_discover(
                 }
             }
         } else if(ds == GX_SENDER_FAILED) {
+            walk_alloc_ok = 0;
             gizmo_request_controlled_stop(90001024, "gx_device_sender_walk: malformed tree or invalid device traversal",
                                           __FILE__, __LINE__, __FUNCTION__);
         } else if(ds == GX_SENDER_DECLINED) {
@@ -3067,7 +3075,6 @@ static void gx_walk_export_discover(
             g_gx_corridor_diag.sender_declines[device_sender_result.decline_reason]++;
         }
     }
-    const bool vol_probe_armed = allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY && source_reach_map_can_build_now();
     const bool frontier_probe = !gizmo_gpu_memory_is_host_coherent();
     const long long vol_env_limit = vol_probe_armed
         ? ((frontier_probe ? (probe_budget > 0.0 ? (64LL << 20) : (256LL << 20)) : (1024LL << 20))
@@ -3866,8 +3873,10 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
         const int n_active_q_cap = (n_active > (size_t)INT_MAX) ? INT_MAX : (int)n_active;
         const bool srm_gpu_q_ready = discrete_hbm_q && request_mask == GHOST_TYPE_0
             && search_mode == NGB_SEARCH_SYMMETRIC
-            && source_reach_map_is_valid_for_gpu_sender(supply_mask, q_jscale)
-            && gx_sender_admit_discrete_hbm_sym(n_active_q_cap, supply_mask, q_jscale);
+            && ((source_reach_map_is_valid_for_gpu_sender(supply_mask, q_jscale)
+                 && gx_sender_admit_discrete_hbm_sym(n_active_q_cap, supply_mask, q_jscale))
+                || (!source_reach_map_is_active() && !source_reach_map_can_build_now()
+                    && gx_sender_admit_flat_sym(n_active_q_cap)));
         if(gizmo_particle_storage_is_device_resident() && n_active >= 4096u
            && !(borrow_active && !gizmo_gpu_memory_is_host_coherent()
                 && ((import_rec && import_rec->native_hydro) || srm_gpu_q_ready))) {

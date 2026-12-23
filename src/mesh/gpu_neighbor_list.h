@@ -472,7 +472,7 @@ struct gx_query_t;
 
 enum { GX_SENDER_DECLINED = 0, GX_SENDER_COMPLETED = 1, GX_SENDER_FAILED = 2 };
 enum { GX_SENDER_SETUP, GX_SENDER_TREE_VIEW, GX_SENDER_TREE_TIME, GX_SENDER_REACH,
-       GX_SENDER_REACH_UPLOAD, GX_SENDER_DECLINE_COUNT };
+       GX_SENDER_REACH_UPLOAD, GX_SENDER_FLAT, GX_SENDER_DECLINE_COUNT };
 static constexpr int GX_SENDER_MIN_QUERIES = 4096;
 static constexpr long GX_RECV_HBM_SOA_MIN_ENVELOPES = 12288;
 static constexpr int GX_SENDER_LANE_CAP = 32;
@@ -497,11 +497,13 @@ struct gx_walk_export_device_result {
     int retry_reach_queries;
     int fb3_indexed_rows;
     bool widened_tree;
+    bool used_flat_sym;
 };
 
 /* Borrowed from the sender workspace until this discovery completes. */
 bool gx_sender_mirror_is_current(unsigned int supply_mask, double j_reach_scale);
 bool gx_sender_admit_discrete_hbm_sym(int n_queries, unsigned int supply_mask, double j_reach_scale);
+bool gx_sender_admit_flat_sym(int n_queries);
 const struct gx_query_t *gx_sender_build_active_queries(const int *device_active, int n_active,
                                                          double safety, int *n_queries, bool all_gas = false);
 int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
@@ -509,7 +511,8 @@ int gx_device_sender_walk(const struct gx_query_t *queries, int n_queries,
                           mode_b_radius_policy_t radius_policy,
                           double j_radius_scale, double safety_factor,
                           struct gx_walk_export_device_result *out, bool queries_device,
-                          struct gx_export_envelope_t *send_window = nullptr, size_t window_records = 0);
+                          struct gx_export_envelope_t *send_window = nullptr, size_t window_records = 0,
+                          bool allow_flat_sym = false);
 void gx_sender_invalidate_srm_recv();
 void gx_device_sender_result_release(struct gx_walk_export_device_result *out);
 struct gx_candidate_row {

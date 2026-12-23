@@ -262,7 +262,9 @@ int gpu_build_sender_remote_leaves(struct SourceReachRemoteLeafPrep *out_remote,
                                    unsigned int type_mask,
                                    double j_reach_scale,
                                    double now_drift,
-                                   int *out_fb_count);
+                                   int *out_fb_count,
+                                   const int *leaf_node_off_host,
+                                   struct SourceReachRemoteLeafPrep *remote_pin_host);
 int gpu_gravity_tree_read_root_count(long *count);
 int gpu_gravity_tree_read_node_soa(int no, struct gpu_tree_node_view_t *out);
 

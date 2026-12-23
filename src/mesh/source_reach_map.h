@@ -183,6 +183,7 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
                                           double j_reach_scale);
 int source_reach_map_is_valid_for_gpu_sender(unsigned int type_mask,
                                              double j_reach_scale);
+int source_reach_map_is_active(void);
 int source_reach_map_get_device_raw_snapshot(SourceReachDeviceSnapshot *out,
                                              unsigned int type_mask,
                                              double j_reach_scale,

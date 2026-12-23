@@ -3555,6 +3555,11 @@ int source_reach_map_get_device_snapshot(SourceReachDeviceSnapshot *out,
     return 1;
 }
 
+int source_reach_map_is_active(void)
+{
+    return g_valid ? 1 : 0;
+}
+
 int source_reach_map_is_valid_for_gpu_sender(unsigned int type_mask,
                                              double j_reach_scale)
 {

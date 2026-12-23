@@ -622,13 +622,14 @@ static inline void mode_b_predict_node_bounds(int no,
     for(int t = 0; t < 6; t++) {
         if(!(type_mask & (1u << t))) continue;
         double v = (double) Extnodes[no].hmax_per_type[t];
-        if(node_ti != ti_now) {
-            if(!(v >= 0.0)) { invalid = 1; v = max_kr; }
+        if(!(v >= 0.0)) { invalid = 1; v = max_kr; }
+        else if(node_ti != ti_now) {
 #if defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION > 0)
             /* GR moving-mesh/MFV drifts gas KernelRadius from DtVolume rather than Particle_DivVel. */
-            else if(t == 0 && v > 0.0 && v < max_kr) { v = (double)(MyFloat) max_kr; }
+            if(t == 0 && v > 0.0 && v < max_kr) { v = (double)(MyFloat) max_kr; }
+            else
 #endif
-            else if(v > 0.0) { v = (double)(MyFloat) aggregate_radius_bound(v, divvmax, dt_widen, max_kr, &invalid); }
+            if(v > 0.0) { v = (double)(MyFloat) aggregate_radius_bound(v, divvmax, dt_widen, max_kr, &invalid); }
         }
         if(v > rmax) rmax = v;
     }
@@ -705,13 +706,14 @@ static inline void mode_b_predict_host_node_bounds(const ModeBHostNode &hn,
     for(int t = 0; t < 6; t++) {
         if(!(type_mask & (1u << t))) continue;
         double v = hn.hmax_per_type[t];
-        if(node_ti != ti_now) {
-            if(!(v >= 0.0)) { invalid = 1; v = max_kr; }
+        if(!(v >= 0.0)) { invalid = 1; v = max_kr; }
+        else if(node_ti != ti_now) {
 #if defined(GENERAL_RELATIVITY) && (HYDRO_FIX_MESH_MOTION > 0)
             /* GR moving-mesh/MFV drifts gas KernelRadius from DtVolume rather than Particle_DivVel. */
-            else if(t == 0 && v > 0.0 && v < max_kr) { v = (double)(MyFloat) max_kr; }
+            if(t == 0 && v > 0.0 && v < max_kr) { v = (double)(MyFloat) max_kr; }
+            else
 #endif
-            else if(v > 0.0) { v = (double)(MyFloat) aggregate_radius_bound(v, divvmax, dt_widen, max_kr, &invalid); }
+            if(v > 0.0) { v = (double)(MyFloat) aggregate_radius_bound(v, divvmax, dt_widen, max_kr, &invalid); }
         }
         if(v > rmax) rmax = v;
     }
